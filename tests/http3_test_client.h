@@ -28,7 +28,7 @@ using http3_test_fields = std::vector<std::pair<std::string, std::string>>;
 struct http3_test_resumption final {
     std::shared_ptr<SSL_SESSION> session_;
     std::vector<std::byte> transport_parameters_{};
-    http3_peer_settings settings_;
+    http3_wire_settings settings_;
 
     [[nodiscard]] bool permits_early_data() const noexcept;
 };
@@ -98,7 +98,7 @@ public:
     void send_stream_data(http_stream_id stream_id, std::span<const std::byte> payload, bool finish = false);
     void send_datagram(http_stream_id stream_id, std::span<const std::byte> payload);
     [[nodiscard]] std::string receive_datagram(http_stream_id stream_id);
-    [[nodiscard]] http3_peer_settings peer_settings();
+    [[nodiscard]] http3_wire_settings peer_settings();
     [[nodiscard]] std::uint16_t local_port() const;
     void rebind();
     void migrate();

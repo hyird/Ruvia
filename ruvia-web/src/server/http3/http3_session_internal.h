@@ -14,6 +14,7 @@
 #include "ruvia/http_tunnel.h"
 #include "ruvia/task.h"
 #include "server/http3/http3_session.h"
+#include "server/multiplexed/multiplexed_response_output.h"
 #include "server/multiplexed/multiplexed_session_dispatch.h"
 
 // Internal stream I/O adapters shared only by http3_stream_io.cpp and
@@ -39,52 +40,59 @@ private:
     friend class multiplexed_request_body_reader_base<http3_request_body_reader>;
 
     [[nodiscard]] bool stream_aborted() const noexcept;
-    [[nodiscard]] std::string_view pop_chunk() noexcept;
     void on_credit_returned() noexcept;
 
     http3_session& session_;
     http3_stream& stream_;
 };
 
-// Streaming response sink of one HTTP/3 request stream, the method set
-// dispatch_response_stream_with drives: commit() submits the streaming final
-// head (an application Content-Length becomes the exact content total),
-// write() submits DATA within the stream's output budget, waiting for
-// acknowledgements when it is spent, and end() finishes the content or sends
-// the trailer section. The HTTP/3 core owns the field mapping and framing.
-class http3_response_stream_sink final : public multiplexed_response_stream_sink_base<http3_response_stream_sink, http3_stream> {
-public:
-    http3_response_stream_sink(http3_session& session, http3_stream& stream, multiplexed_stream_signal& signal, http_known_method request_method, worker_codecs& codecs, http_response_coding_selection response_coding, const compression_config* compression) noexcept;
+class http3_tunnel_transport;
 
-    [[nodiscard]] task<multiplexed_buffered_response_write_result> write_response(http_response& response, http_buffered_response_write_plan plan);
-    [[nodiscard]] task<void> await_response_write();
-    [[nodiscard]] task<void> settle_aborted_response();
-    [[nodiscard]] task<std::size_t> await_send_capacity();
+struct http3_session::dispatch_adapter final {
+    using body_reader_type = http3_request_body_reader;
+    using tunnel_transport_type = http3_tunnel_transport;
+    using error_type = http3_error_code;
+    static constexpr auto cancel_code = error_type::request_cancelled;
+
+    http3_session& engine_;
+    http3_stream& stream_;
+
+    [[nodiscard]] http3_quic_connection& codec() const noexcept {
+        return engine_.quic();
+    }
+    void emplace_body_reader(std::optional<body_reader_binding<body_reader_type>>& storage, http_interim_response_output* continue_output) const {
+        storage.emplace(engine_.worker(), engine_, stream_, *stream_.signal(), continue_output);
+    }
+    void reset_stream(error_type code) const noexcept {
+        engine_.reset_stream(stream_.id(), code);
+    }
+    [[nodiscard]] bool stream_aborted() const noexcept {
+        return stream_.signal()->stopped() || stream_.aborted();
+    }
+    void finish() const noexcept {
+        engine_.finish_stream_handler(stream_);
+    }
+
+    [[nodiscard]] std::size_t available_send_capacity() const noexcept {
+        return engine_.http3().available_output_bytes(stream_.id());
+    }
+    [[nodiscard]] task<std::size_t> await_send_capacity(bool payload = true) const;
+    [[nodiscard]] http_data_submit_result submit_data(const multiplexed_data& data) const;
+#if defined(_WIN32)
+    void prepare_response_write() const;
+#endif
+    [[nodiscard]] task<void> await_response_write() const;
+    [[nodiscard]] task<void> settle_aborted_response() const;
 
 private:
-    friend class multiplexed_response_stream_sink_base<http3_response_stream_sink, http3_stream>;
-
-    static constexpr const char* terminated_error_message = "HTTP/3 connection ended during response stream";
-    static constexpr const char* sleep_terminated_error_message = "HTTP/3 connection ended during response stream";
-    static constexpr const char* reset_error_message = "HTTP/3 response stream reset";
-    static constexpr const char* sleep_reset_error_message = "HTTP/3 response stream reset during sleep";
-
-    [[nodiscard]] task<void> settle_response_write(bool abort_response);
-    [[nodiscard]] bool stream_aborted() const noexcept;
-    void wake_writer() noexcept;
-    [[nodiscard]] http_response_stream_commit_plan submit_streaming_head(http_response&& response, http_response_trailer_intent trailer_intent);
-    [[nodiscard]] task<http3_data_write_status> write_encoded_data(std::string_view chunk, const shared_bytes* shared);
-    void check_encoded_data_write(http3_data_write_status status);
-    void finish_stream_response(const http_response_trailer_section& trailer_section);
-
-    http3_session& session_;
+    [[nodiscard]] task<void> settle_response_write(bool abort_response) const;
 };
 
 // One duplex HTTP/3 request stream. The session remains its sole QUIC reader
 // and writer; this adapter returns flow credit only after consuming DATA.
 class http3_tunnel_transport final : public multiplexed_tunnel_transport_base<http3_tunnel_transport> {
 public:
-    http3_tunnel_transport(http3_session& session, http3_stream& stream, multiplexed_stream_signal& signal) noexcept;
+    explicit http3_tunnel_transport(http3_session::dispatch_adapter& io) noexcept;
 
     // Like read_more(): a cancellation emitted on `slot` wakes the wait and
     // `check` runs before every wait; unread input stays queued.
@@ -95,13 +103,13 @@ public:
             require_live();
             // Reliable input is not starved by a native datagram flood.
             if (auto bytes = body_queue_.take_queued(); !bytes.empty()) {
-                session_.wake_writer();
+                io_.engine_.wake_writer();
                 co_return http_tunnel_input{std::move(bytes), false};
             }
-            if (auto payload = stream_.pop_datagram()) {
+            if (auto payload = io_.stream_.pop_datagram()) {
                 co_return http_tunnel_input{std::move(*payload), true};
             }
-            if (stream_.request_ended()) {
+            if (io_.stream_.request_ended()) {
                 co_return std::nullopt;
             }
             check();
@@ -110,18 +118,14 @@ public:
     }
 
     [[nodiscard]] task<bool> write_datagram(std::string_view payload);
-    [[nodiscard]] task<std::error_code> write_bytes(std::string_view bytes, http_stream_end disposition);
-    void abort(duplex_abort_mode mode = duplex_abort_mode::normal) noexcept;
 
 private:
     friend class multiplexed_tunnel_transport_base<http3_tunnel_transport>;
 
+    static constexpr auto malformed_code = http3_error_code::message_error;
     void require_live() const;
-    void wake_writer() noexcept;
-    [[nodiscard]] bool receive_ended() const noexcept;
 
-    http3_session& session_;
-    http3_stream& stream_;
+    http3_session::dispatch_adapter& io_;
 };
 
 }  // namespace ruvia::detail

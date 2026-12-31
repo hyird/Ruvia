@@ -77,6 +77,16 @@ public:
         r.header("x-file-backed", r.file_body() ? "yes" : "no");
         co_return r;
     }
+    ruvia::task<ruvia::http_response> file_tail(ruvia::buffered_context& c) {
+        ruvia::response_body_sequence body;
+        const auto unchecked = ruvia::http_response_file_identity::unchecked();
+        body.append_file(file_path().native(), {file_size, 7, 5}, unchecked);
+        body.append_file(file_path().native(), {file_size, file_size, 0}, unchecked);
+        if (c.request().param("name") == "missing") {
+            body.append_file(mutated_file_path("absent").native(), {}, unchecked);
+        }
+        co_return ruvia::response::body(std::move(body));
+    }
     ruvia::task<ruvia::http_response> mutated_file(ruvia::buffered_context& c) {
         const auto p = mutated_file_path(c.request().param("name").value_or(""));
         co_return co_await c.response().file({.path_ = p});
@@ -102,6 +112,7 @@ public:
 [[maybe_unused]] const bool file_routes_reg = [] {
     ruvia::app().routes([](ruvia::routes& r) {
         r.get("/http2-file-flow-control", &file_routes::file);
+        r.get("/http2-file-tail/:name", &file_routes::file_tail);
         r.get("/http2-file-mutated/:name", &file_routes::mutated_file);
         r.get("/http2-file-ok", &file_routes::ok_text);
         r.get("/http2-buffered-credit", &file_routes::buffered);
@@ -309,14 +320,9 @@ TEST(Ruvia, http2_awaited_file_waits_for_end_stream_and_fails_on_cancel_or_mutat
         const auto ok = co_await collect_stream(s, dec, 3, [&](const received_frame&, stream_result&) -> ruvia::task<void> {
             EXPECT_FALSE(sent);
             co_await send_window_update(s, 3, std::string_view("\0\0\xff\xff", 4));
-        }, [&](const received_frame&, stream_result& r) -> ruvia::task<void> {
-            if (!r.ended_ && r.body_.size() == file_size) {
-                EXPECT_FALSE(sent);
-                co_await send_window_update(s, 0, std::string_view("\0\1\0\0", 4));
-                co_await send_window_update(s, 3, std::string_view("\0\0\0\1", 4));
-            }
-        });
+        }, noop);
         EXPECT_TRUE(ok.ended_ && !ok.reset_ && ok.body_ == std::string(file_size, 'f'));
+        co_await send_window_update(s, 0, std::string_view("\0\1\0\0", 4));
         co_await send_bytes(s, get_headers_frame(5, "/send/change"));
         const auto failed = co_await collect_stream(s, dec, 5, [&](const received_frame&, stream_result&) -> ruvia::task<void> {
             co_await send_window_update(s, 5, std::string_view("\0\0\0\7", 4));
@@ -346,9 +352,9 @@ TEST(Ruvia, http2_file_and_buffered_flow_control_mutation_and_empty_validation) 
     const auto noop = [](const received_frame&, stream_result&) -> ruvia::task<void> {
         co_return;
     };
-    // 1. File END_STREAM waits on exhausted connection/stream windows.
+    // 1. The last file bytes exhaust one window. The client need not grant
+    // more credit just to learn that the response has ended.
     for (const bool exhaust_conn : {true, false}) {
-        bool credited = false;
         stream_result res;
         run_h2_wire([&](asio::ip::tcp::socket& s) -> ruvia::task<void> {
             std::string wire(ruvia::http2_client_preface);
@@ -359,17 +365,24 @@ TEST(Ruvia, http2_file_and_buffered_flow_control_mutation_and_empty_validation) 
             wire.append(get_headers_frame(1, "/http2-file-flow-control"));
             co_await send_bytes(s, wire);
             ruvia::test::hpack_decoder dec;
-            res = co_await collect_stream(s, dec, 1, noop, [&](const received_frame& f, stream_result& r) -> ruvia::task<void> {
-                if (r.ended_) {
-                    EXPECT_TRUE(f.payload_.empty() && credited);
-                } else if (!credited && r.body_.size() == file_size) {
-                    credited = true;
-                    co_await send_window_update(s, exhaust_conn ? 0 : 1, std::string_view("\0\0\0\1", 4));
-                }
-            });
+            res = co_await collect_stream(s, dec, 1, noop, noop);
         });
         EXPECT_TRUE(res.status_ == "200" && res.file_backed_ && res.ended_ && !res.reset_ && res.body_ == std::string(file_size, 'f'));
     }
+    // A trailing empty range still names a file. A missing one prevents
+    // success after HEADERS; its sibling can finish on the exact window.
+    run_h2_wire([&](asio::ip::tcp::socket& s) -> ruvia::task<void> {
+        std::string wire(ruvia::http2_client_preface);
+        append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, std::string_view("\0\4\0\0\0\5", 6));
+        wire.append(get_headers_frame(1, "/http2-file-tail/missing"));
+        co_await send_bytes(s, wire);
+        ruvia::test::hpack_decoder dec;
+        const auto failed = co_await collect_stream(s, dec, 1, noop, noop);
+        EXPECT_TRUE(failed.status_ == "200" && failed.reset_ && !failed.ended_ && failed.body_.size() < 5);
+        co_await send_bytes(s, get_headers_frame(3, "/http2-file-tail/ok"));
+        const auto ok = co_await collect_stream(s, dec, 3, noop, noop);
+        EXPECT_TRUE(ok.status_ == "200" && ok.ended_ && !ok.reset_ && ok.body_ == "fffff");
+    });
     // 2. Buffered response resumes after WINDOW_UPDATE; lazy file read resets on truncation before grant.
     {
         bool credited = false;

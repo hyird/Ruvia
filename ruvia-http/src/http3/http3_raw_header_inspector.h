@@ -15,6 +15,7 @@
 #include "multiplexed/http_binary_message.h"
 #include "multiplexed/http_c_library_memory.h"
 #include "ruvia/detail/indexed_stream_table.h"
+#include "ruvia/http3_connection.h"
 #include "ruvia/http3_observation.h"
 #include "ruvia/http_multiplexed_stream.h"
 
@@ -123,16 +124,6 @@ private:
     std::uint64_t remaining_{0};
 };
 
-struct http3_raw_header_inspector_config final {
-    http_connection_role role_{http_connection_role::server};
-    std::uint64_t max_field_section_size_{0};
-    std::size_t qpack_max_dtable_capacity_{0};
-    std::size_t qpack_blocked_streams_{0};
-    http3_frame_observer frame_observer_{nullptr};
-    http3_field_observer field_observer_{nullptr};
-    void* observer_context_{nullptr};
-};
-
 // Charge and observe QPACK fields before nghttp3's HTTP validator can drop
 // them. Keep only the information the HTTP callbacks cannot reconstruct.
 class http3_raw_header_inspector final {
@@ -149,7 +140,7 @@ public:
         rcbuf_owner connect_length_;
     };
 
-    http3_raw_header_inspector(const http3_raw_header_inspector_config& config, http_c_library_memory& memory, const nghttp3_mem& memory_table) noexcept;
+    http3_raw_header_inspector(http_connection_role role, const http3_settings& settings, const http3_observers& observers, http_c_library_memory& memory, const nghttp3_mem& memory_table) noexcept;
     ~http3_raw_header_inspector() = default;
     http3_raw_header_inspector(const http3_raw_header_inspector&) = delete;
     http3_raw_header_inspector& operator=(const http3_raw_header_inspector&) = delete;
@@ -218,7 +209,7 @@ private:
     void observe_frame(std::int64_t stream_id, std::uint64_t type, std::uint64_t length) noexcept;
     void inspect_unidirectional(std::int64_t stream_id, std::span<const std::byte> bytes);
     void feed_qpack_encoder(std::span<const std::byte> payload);
-    void observe_field(bidi_stream_state& stream, http3_field_observation_phase phase, std::string_view name = {}, std::string_view value = {}) const noexcept;
+    void observe_field(bidi_stream_state& stream, http_field_observation_phase phase, std::string_view name = {}, std::string_view value = {}) const noexcept;
     void check_raw_qpack_field(bidi_stream_state& stream, std::string_view name, rcbuf_owner value_buffer) noexcept;
     [[nodiscard]] bool decode_qpack_span(bidi_stream_state& stream, std::span<const std::byte> input, bool fin, std::size_t& consumed);
     void inspect_qpack_headers(bidi_stream_state& stream, std::span<const std::byte> bytes, bool frame_ended);
@@ -226,14 +217,10 @@ private:
     void clear_blocked(bidi_stream_state& stream) noexcept;
 
     http_connection_role role_;
-    std::uint64_t max_field_section_size_;
-    std::size_t qpack_max_dtable_capacity_;
-    std::size_t qpack_blocked_streams_;
+    const http3_settings& settings_;
+    const http3_observers& observers_;
     http_c_library_memory* memory_;
     const nghttp3_mem* memory_table_;
-    http3_frame_observer frame_observer_;
-    http3_field_observer field_observer_;
-    void* observer_context_;
     int protocol_error_{0};
     std::optional<std::int64_t> peer_control_stream_id_;
     std::optional<std::int64_t> qpack_encoder_stream_id_;

@@ -149,24 +149,24 @@ void http2_wire_observer::on_begin_headers(std::uint32_t stream_id) noexcept {
     header_sequence_ = frame_.observation_sequence_;
     header_stream_ = stream_id;
     field_index_ = 0;
-    emit_header(http2_header_observation_phase::begin);
+    emit_header(http_field_observation_phase::begin);
 }
 
 void http2_wire_observer::on_header(std::string_view name, std::string_view value) noexcept {
-    emit_header(http2_header_observation_phase::field, name, value);
+    emit_header(http_field_observation_phase::field, name, value);
 }
 
 void http2_wire_observer::on_end_headers() noexcept {
-    emit_header(http2_header_observation_phase::end);
+    emit_header(http_field_observation_phase::end);
 }
 
-void http2_wire_observer::emit_header(http2_header_observation_phase phase, std::string_view name, std::string_view value) noexcept {
+void http2_wire_observer::emit_header(http_field_observation_phase phase, std::string_view name, std::string_view value) noexcept {
     if (header_observer_ == nullptr) {
         return;
     }
     const http2_header_metadata metadata{.first_frame_observation_sequence_ = header_sequence_, .frame_observation_sequence_ = frame_.observation_sequence_, .stream_id_ = header_stream_, .field_index_ = field_index_, .phase_ = phase, .name_ = name, .value_ = value};
     header_observer_(context_, metadata);
-    if (phase == http2_header_observation_phase::field) {
+    if (phase == http_field_observation_phase::field) {
         ++field_index_;
     }
 }
@@ -217,7 +217,7 @@ int http2_engine::on_frame_recv(const nghttp2_frame& frame) {
             if (end_stream) {
                 ++received_stream_progress_;
                 if (auto* stream = streams_.find(frame.hd.stream_id); stream != nullptr && !stream->is_aborted()) {
-                    finish_data_frame(*stream);
+                    finish_remote_stream(*stream);
                 }
             }
             break;
@@ -274,6 +274,7 @@ void http2_engine::on_settings_frame(const nghttp2_frame& frame) {
         .no_rfc7540_priorities_ = peer_setting(NGHTTP2_SETTINGS_NO_RFC7540_PRIORITIES) != 0,
         .max_concurrent_streams_ = peer_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS),
         .max_frame_size_ = peer_setting(NGHTTP2_SETTINGS_MAX_FRAME_SIZE),
+        .max_header_list_size_ = peer_setting(NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE),
     };
     if (!receive_frame_metadata_) {
         return;
@@ -325,7 +326,7 @@ void http2_engine::on_goaway_frame(const nghttp2_frame& frame) {
             }
             // A response head proves that the peer acted on this request; calling
             // it unprocessed would make replay unsafe (RFC 9113 §8.7).
-            if (!stream.remote_head_pending() || stream.has_informational_response()) {
+            if (stream.message_.received_any_response_head()) {
                 response_started_above_last = true;
                 return;
             }
@@ -396,7 +397,7 @@ void http2_engine::on_advertisement_frame(const nghttp2_frame_hd& header) {
     if (stream_id != 0) {
         // ALTSVC is ignored on a CONNECT tunnel or a still-reserved push stream (RFC 7838 §4).
         const auto* stream = streams_.find(stream_id);
-        if (stream == nullptr || stream->closed() || stream->push_reservation() != http2_push_reservation::none || stream->is_connect()) {
+        if (stream == nullptr || stream->closed() || stream->push_reservation() != http2_push_reservation::none || stream->message_.is_connect()) {
             return;
         }
     }
@@ -441,7 +442,7 @@ void http2_engine::on_priority_update_frame(const nghttp2_frame& frame) {
         // A PRIORITY_UPDATE cannot interrupt a field block (RFC 9113 §4.3).
         // An open stream's snapshot is final; only the event changes priority.
         const auto* stream = streams_.find(id);
-        if (stream == nullptr || stream->is_aborted() || stream->local_send() == http2_send_phase::ended) {
+        if (stream == nullptr || stream->is_aborted() || stream->message_.send_ended()) {
             return;
         }
     }
@@ -456,7 +457,7 @@ void http2_engine::on_rst_stream_frame(const nghttp2_frame& frame) {
     // RFC 9113 §8.7: REFUSED_STREAM on a stream this client opened means the
     // server did no processing; the owner may replay the request. A refusal
     // after a response head contradicts that and stays a reset.
-    const bool refused_request = role_ == http_connection_role::client && error == http2_error_code::refused_stream && (stream_id & 1U) != 0 && stream != nullptr && stream->remote_head_pending() && !stream->has_informational_response();
+    const bool refused_request = role_ == http_connection_role::client && error == http2_error_code::refused_stream && (stream_id & 1U) != 0 && stream != nullptr && !stream->message_.received_any_response_head();
     if (stream != nullptr && !stream->closed()) {
         if (refused_request) {
             if (close_stream(stream, http_stream_close_source::peer, error, close_notification_type::owner_already_knows)) {
@@ -544,8 +545,7 @@ int http2_engine::on_frame_send(const nghttp2_frame& frame) {
     } else if (frame.hd.type == NGHTTP2_DATA && frame.hd.length == 0 && (frame.hd.flags & NGHTTP2_FLAG_END_STREAM) != 0) {
         // Only a rejected client CONNECT can owe a deferred empty FIN.
         const auto stream_id = static_cast<std::uint32_t>(frame.hd.stream_id);
-        if (auto* stream = streams_.find(stream_id); stream != nullptr && stream->local_send() == http2_send_phase::connect_fin_pending) {
-            stream->commit_local_end_stream();
+        if (auto* stream = streams_.find(stream_id); stream != nullptr && stream->take_deferred_fin()) {
             retire_stream_if_complete(*stream);
         }
     }

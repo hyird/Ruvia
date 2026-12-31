@@ -6,7 +6,6 @@
 #include <memory>
 #include <string_view>
 
-#include "ruvia/http3_connection.h"
 #include "ruvia/http3_quic_connection.h"
 #include "ruvia/lifetimebound.h"
 
@@ -20,7 +19,7 @@ struct ngtcp2_callbacks;
 // backed by ngtcp2_crypto_ossl. A driver configures one SSL_CTX per role at
 // startup, creates one http3_quic_tls_session per connection from it, passes
 // the role's install_http3_quic_*_crypto_callbacks as
-// configure_crypto_callbacks_, and binds the
+// transport_.configure_crypto_callbacks_, and binds the
 // session to the connection before the connection handles its first datagram.
 namespace ruvia {
 
@@ -47,8 +46,7 @@ void configure_http3_client_tls_context(ssl_ctx_st& context, const client_tls_co
 // Startup only, before `context` creates a session. Restricts the context to
 // TLS 1.3 (RFC 9001 §4.2) and ALPN "h3" (RFC 9114 §3.1; an offer without it
 // fails the handshake, RFC 9001 §8.1), and binds every session ticket to the
-// resumption context of the session that issued it, so every session created
-// from `context` calls http3_quic_tls_session::bind_server_resumption().
+// resumption context derived from the connection by bind().
 // `early_data` admits 0-RTT and turns off OpenSSL's single-process
 // anti-replay cache: the caller bounds replay itself (for example RFC 8470
 // admission). Certificates, client verification, server-name handling and
@@ -88,21 +86,13 @@ public:
     [[nodiscard]] const ssl_st& native() const& noexcept RUVIA_LIFETIMEBOUND;
     const ssl_st& native() const&& = delete;
 
-    // Makes `connection` the connection this session protects
-    // (http3_quic_connection::set_tls_session plus the adapter's connection
-    // reference). `connection` keeps its address while bound; binding again
-    // replaces it.
-    void bind(http3_quic_connection& connection) noexcept;
-
-    // Server only, after bind() and before the first datagram. Binds tickets
-    // this session issues and accepts to `version`, `options`' SETTINGS, the
-    // bound connection's remembered transport parameters and `early_data`,
-    // so a ticket issued under other limits never resumes 0-RTT
-    // (RFC 9001 §4.6.1, RFC 9114 §7.2.8), and enables or disables 0-RTT on
-    // this session. Throws std::logic_error on a client or unbound session
-    // and std::runtime_error when encoding or OpenSSL fails.
-    void bind_server_resumption(std::uint32_t version, const http3_server_options& options, http3_quic_early_data early_data = http3_quic_early_data::disabled);
-    void bind_server_resumption(std::uint32_t version, const http3_quic_server_http_options& options, http3_quic_early_data early_data = http3_quic_early_data::disabled);
+    // Bind once, before the first datagram. The connection keeps its address
+    // until retired. On a server, tickets are scoped to this connection's QUIC
+    // version, remembered transport parameters, HTTP/3 SETTINGS and 0-RTT
+    // policy. A mismatch requires a new handshake (RFC 9001 §4.6.1).
+    // Throws std::logic_error for a role mismatch or duplicate binding and
+    // std::runtime_error when encoding or OpenSSL fails.
+    void bind(http3_quic_connection& connection);
 
     // The connection bound to the session owning `tls`, or null while none
     // is bound; for OpenSSL callbacks (such as a new-session callback) that

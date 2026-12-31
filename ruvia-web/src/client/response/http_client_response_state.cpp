@@ -66,9 +66,13 @@ http_client_output_queue::http_client_output_queue(const worker_ref& worker_valu
     output_scope_(worker_value) {}
 
 void http_client_output_queue::notify_chunk() noexcept {
-    chunk_signal_.notify();
-    if (wake_ != nullptr) {
-        wake_(wake_target_);
+    if (stream_signal_ == nullptr) {
+        chunk_signal_.notify();
+        return;
+    }
+    stream_signal_->notify();
+    if (stopped_) {
+        write_signal_->notify();
     }
 }
 
@@ -396,10 +400,6 @@ http_client_exchange_control_state::~http_client_exchange_control_state() {
     response_.body_signal_.notify();
 }
 
-http_client_attempt& http_client_exchange_control_state::begin_attempt(http_client_response_transport transport) {
-    return attempt_.emplace(transport, response_.memory_domain().worker());
-}
-
 void http_client_exchange_control_state::prepare_retry() {
     // No final head or DATA may be rolled back, even if a peer subsequently
     // claims that the request was not processed.
@@ -488,33 +488,6 @@ bool http_client_response_state::append_received_data_event(http_stream_data_eve
     }
     body_.adopt_pending(memory_domain_, std::move(event).take_bytes());
     body_signal_.notify();
-    return true;
-}
-
-http_client_attempt::http_client_attempt(http_client_response_transport transport, const worker_ref& worker) :
-    transport_(transport) {
-    if (transport == http_client_response_transport::http1) {
-        flow_.emplace<worker_signal>(worker);
-    }
-}
-
-bool http_client_attempt::retain_data_credit(http_received_data_credit&& credit) {
-    if (!credit.valid()) {
-        return false;
-    }
-    if (auto* pending = std::get_if<http_received_data_credit>(&flow_)) {
-        pending->merge(std::move(credit));
-    } else {
-        flow_.emplace<http_received_data_credit>(std::move(credit));
-    }
-    return true;
-}
-
-bool http_client_attempt::release_data_credit() noexcept {
-    if (!holds_credit()) {
-        return false;
-    }
-    flow_.emplace<std::monostate>();
     return true;
 }
 

@@ -709,6 +709,7 @@ ruvia::task<void> run_awaited_sends(asio::io_context& io, const ruvia::event_loo
             body.append_file(empty.native(), {}, ruvia::http_response_file_identity::unchecked());
             body.append_file(path.native(), {bytes.size(), 3, 5}, ruvia::http_response_file_identity::unchecked());
             body.append("!");
+            body.append_file(empty.native(), {}, ruvia::http_response_file_identity::unchecked());
             auto sending = stream.response().send(ruvia::response::body(std::move(body)));
             cache.reset();
             sent = co_await std::move(sending);
@@ -746,9 +747,14 @@ ruvia::task<void> run_awaited_sends(asio::io_context& io, const ruvia::event_loo
             (void)co_await writer->write_reusable(std::move(buffer));
             EXPECT_EQ(co_await writer->wait_writable(), 0U);
             co_await std::move(*writer).finish();
-        } else if (target == "/shared" || target == "/write") {
+        } else if (target == "/shared" || target == "/write" || target == "/buffered") {
             auto cache = std::make_shared<const std::string>("[" + bytes + bytes + bytes + "]");
             const auto length = cache->size() - 2;
+            if (target == "/buffered") {
+                stream.response().set(ruvia::response::body(ruvia::shared_bytes(std::move(cache), 1, length)));
+                done = true;
+                co_return;
+            }
             if (target == "/write") {
                 auto writer = co_await stream.response().stream().commit();
                 auto writing = writer->write(ruvia::shared_bytes(cache, 1, length));
@@ -794,15 +800,22 @@ ruvia::task<void> run_awaited_sends(asio::io_context& io, const ruvia::event_loo
     }},
         true, 5s, [&](ruvia::http_server&, std::uint16_t, ruvia::http_client& client, const request_stream_test::client_target& tgt) -> ruvia::task<void> {
         SCOPED_TRACE(tgt.label_);
-        const auto receive = [&](ruvia::http_client_response& response, ruvia::http_status_code expected, bool streamed = false) -> ruvia::task<std::string> {
+        enum class delivery {
+            awaited,
+            buffered,
+            streamed,
+        };
+        const auto receive = [&](ruvia::http_client_response& response, ruvia::http_status_code expected, delivery mode = delivery::awaited) -> ruvia::task<std::string> {
             auto body = co_await read_response_text(response);
             EXPECT_TRUE(co_await request_stream_test::await_condition(client.worker(), [&] {
                 return done && logged.has_value();
             }));
             EXPECT_TRUE(response.protocol_version() == tgt.version_ && response.status() == expected && response.header("x-send") == "final");
             EXPECT_TRUE(logged && logged->state_ == ruvia::response_send_state::completed && logged->body_bytes_ == body.size());
-            if (!streamed) {
+            if (mode == delivery::awaited) {
                 EXPECT_TRUE(sent && sent->status_ == expected && sent->body_bytes_ == body.size());
+            } else if (mode == delivery::buffered) {
+                EXPECT_TRUE(logged && logged->expected_body_bytes_ == body.size());
             }
             logged.reset();
             sent.reset();
@@ -831,6 +844,8 @@ ruvia::task<void> run_awaited_sends(asio::io_context& io, const ruvia::event_loo
         EXPECT_NE((co_await receive(missing, ruvia::http_status::not_found)).find("not_found"), std::string::npos);
         auto shared = unwrap_client(co_await client.executor().get("/shared").send());
         EXPECT_EQ(co_await receive(shared, ruvia::http_status::ok), bytes + bytes + bytes);
+        auto buffered = unwrap_client(co_await client.executor().get("/buffered").send());
+        EXPECT_EQ(co_await receive(buffered, ruvia::http_status::ok, delivery::buffered), bytes + bytes + bytes);
         auto segments = unwrap_client(co_await client.executor().get("/segments").send());
         EXPECT_EQ(segments.header("content-length"), std::to_string(2 * bytes.size() + 2));
         EXPECT_EQ(co_await receive(segments, ruvia::http_status::ok), "<" + bytes + bytes + ">");
@@ -839,9 +854,9 @@ ruvia::task<void> run_awaited_sends(asio::io_context& io, const ruvia::event_loo
         auto invalid = unwrap_client(co_await client.executor().get("/invalid-empty").send());
         EXPECT_EQ(co_await receive(invalid, ruvia::http_status::ok), "recovered");
         auto batch = unwrap_client(co_await client.executor().get("/batch").send());
-        EXPECT_EQ(co_await receive(batch, ruvia::http_status::ok, true), "ab" + std::string(20, 'x') + "Z1234tail");
+        EXPECT_EQ(co_await receive(batch, ruvia::http_status::ok, delivery::streamed), "ab" + std::string(20, 'x') + "Z1234tail");
         auto chunks = unwrap_client(co_await client.executor().get("/write").send());
-        EXPECT_EQ(co_await receive(chunks, ruvia::http_status::ok, true), bytes + bytes + bytes);
+        EXPECT_EQ(co_await receive(chunks, ruvia::http_status::ok, delivery::streamed), bytes + bytes + bytes);
         auto owned = unwrap_client(co_await client.executor().get("/owned").send());
         EXPECT_EQ(co_await receive(owned, ruvia::http_status::created), "still open");
     });

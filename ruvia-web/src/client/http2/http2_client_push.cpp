@@ -12,6 +12,7 @@
 #include <tl/expected.hpp>
 
 #include "client/exchange/http_client_deadlines.h"
+#include "client/http2/http2_client_stream.h"
 #include "client/pool/http_client_connection.h"
 #include "client/pool/http_client_pool.h"
 #include "client/response/http_client_response_state.h"
@@ -49,36 +50,29 @@ http_client_push_state& http_client_response_state::emplace_push_mode(http2_push
 }
 
 struct http2_push_inbox::driver final {
-    driver(http2_push_inbox& inbox, http_client_pool& pool, http_client_connection& connection, http_client_response response, http_client_response_state& state_value) :
+    driver(http2_push_inbox& inbox, http_client_pool& pool, http_client_connection& connection, http_client_response response, http_client_response_state& state_value, http_stream_id promised_id) :
         inbox_(inbox),
-        connection_(connection),
         response_(std::move(response)),
         exchange_(state_value, http_client_exchange_control_state::reserve(state_value), nullptr),
         stream_(
             connection,
-            pool.worker(),
             state_value,
             client_exchange_deadline_tracker(
                 operation_deadline(pool.config().push_.timeout_),
-                client_exchange_timeouts{.read_ = pool.config().read_timeout_})) {
-        exchange_.connection_index_ = connection.index();
-        exchange_.connection_serial_ = connection.serial();
+                client_exchange_timeouts{.read_ = pool.config().read_timeout_}),
+            promised_id) {
+        ++inbox_.active_;
     }
     ~driver() {
-        if (registered_) {
-            connection_.remove_http2_stream(stream_);
-            --inbox_.active_;
-        }
+        --inbox_.active_;
     }
     driver(const driver&) = delete;
     driver& operator=(const driver&) = delete;
 
     http2_push_inbox& inbox_;
-    http_client_connection& connection_;
     http_client_response response_;
     http_client_exchange_control_state exchange_;
     http2_client_stream stream_;
-    bool registered_{false};
 };
 
 std::optional<http_client_push> http2_push_inbox::next(const worker_ref& worker) {
@@ -101,18 +95,15 @@ void http2_push_inbox::accept(http_client_pool& pool, http_client_connection& co
         connection.http2_.submit_reset(promise.promised_stream_id_);
         return;
     }
+    bool claimed = false;
     try {
         http_client_response response(pool);
         auto& state_value = *response.state_;
         state_value.head_.request_method_ = classify_http_method(promise.request_.method_);
         const auto& push_mode = state_value.emplace_push_mode(std::move(promise.request_));
-        auto owned_driver = std::make_unique<driver>(*this, pool, connection, http_client_response(response.state_), state_value);
-        owned_driver->stream_.request_target_ = push_mode.promised_request_.target_;
-        owned_driver->stream_.stream_id_ = promise.promised_stream_id_;
-        owned_driver->stream_.input_mark_ = connection.http2_.input_reads();
-        connection.register_http2_stream(owned_driver->stream_);
-        owned_driver->registered_ = true;
-        ++active_;
+        auto owned_driver = std::make_unique<driver>(*this, pool, connection, http_client_response(response.state_), state_value, promise.promised_stream_id_);
+        claimed = true;
+        owned_driver->stream_.origin_target_ = push_mode.promised_request_.target_;
         pushes_.push_back(http_client_push(std::move(response)));
         try {
             pool.tasks().spawn(run(std::move(owned_driver)));
@@ -123,7 +114,9 @@ void http2_push_inbox::accept(http_client_pool& pool, http_client_connection& co
         ++received_;
     } catch (...) {
         ++rejected_;
-        connection.http2_.submit_reset(promise.promised_stream_id_);
+        if (!claimed) {
+            connection.http2_.submit_reset(promise.promised_stream_id_);
+        }
     }
 }
 
@@ -131,7 +124,7 @@ task<void> http2_push_inbox::run(std::unique_ptr<driver> driver_value) {
     auto& stream = driver_value->stream_;
     auto& state_value = driver_value->exchange_.response_;
     try {
-        while ((!stream.complete_ || state_value.informational_active()) && !stream.failed()) {
+        while (stream.pending()) {
             co_await stream.signal_.wait();
         }
         state_value.failure_ = stream.failure_;
@@ -140,7 +133,7 @@ task<void> http2_push_inbox::run(std::unique_ptr<driver> driver_value) {
         }
     } catch (...) {
         state_value.failure_ = std::current_exception();
-        driver_value->connection_.http2_.submit_reset(stream.stream_id_);
+        stream.reset();
     }
     if (state_value.failure_ != nullptr) {
         state_value.discard_failed_encoded_response();

@@ -409,7 +409,7 @@ task<tl::expected<void, http_client_failure>> http_client_request::proxy_owned(h
         if (pending == nullptr) {
             continue;
         }
-        const bool interrupted_write = pending == &state && !output.complete() && pending->transport() == detail::http_client_response_transport::http1;
+        const bool interrupted_write = pending == &state && !output.complete() && pending->uses_http1();
         if (pending->pool_ && (!pending->flags_.complete_ || interrupted_write)) {
             pending->pool_->abandon_response(*pending);
         }

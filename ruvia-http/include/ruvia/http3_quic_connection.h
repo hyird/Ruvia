@@ -8,7 +8,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -18,6 +17,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http3_connection.h"
+#include "ruvia/http_codec_memory.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/quic_types.h"
 
@@ -27,8 +27,6 @@ struct ngtcp2_callbacks;
 }
 
 namespace ruvia {
-
-class http_codec_memory;
 
 namespace detail {
 struct http3_quic_output_access;
@@ -89,97 +87,45 @@ struct http3_quic_owner_callbacks final {
     bool (*tls_early_data_rejected_)(void* context) noexcept {nullptr};
 };
 
-// HTTP/3 protocol settings owned by http3_quic_connection (which supplies its
-// own DATA credit sink, event payload ownership, and shared native memory budget).
-struct http3_quic_server_http_options final {
-    std::uint64_t max_field_section_size_{64 * 1024};
-    std::size_t max_concurrent_streams_{100};
-    std::uint64_t qpack_max_dtable_capacity_{4096};
-    std::uint64_t qpack_blocked_streams_{16};
-    std::size_t max_stream_output_bytes_{256 * 1024};
-    bool enable_connect_protocol_{false};
-    bool enable_h3_datagram_{false};
-    borrowed_span<std::string_view> origins_{};
-    http3_frame_observer frame_observer_{nullptr};
-    http3_field_observer field_observer_{nullptr};
-    void* observer_context_{nullptr};
-    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
-};
-
-struct http3_quic_client_http_options final {
-    std::uint64_t max_field_section_size_{64 * 1024};
-    std::size_t max_concurrent_streams_{100};
-    std::uint64_t qpack_max_dtable_capacity_{4096};
-    std::uint64_t qpack_blocked_streams_{16};
-    std::size_t max_stream_output_bytes_{256 * 1024};
-    bool enable_h3_datagram_{false};
-    http3_frame_observer frame_observer_{nullptr};
-    http3_field_observer field_observer_{nullptr};
-    void* observer_context_{nullptr};
-    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
+// Transport state shared by both roles. The native budget covers ngtcp2
+// and nghttp3 together; the HTTP/3 protocol policy is transport-independent.
+struct http3_quic_transport_options final {
+    http3_quic_configure_crypto_callbacks configure_crypto_callbacks_{nullptr};
+    http3_quic_owner_callbacks owner_callbacks_{};
+    quic_cid source_connection_id_{};
+    quic_cid destination_connection_id_{};
+    http3_quic_path initial_path_{};
+    std::uint32_t version_{quic_version_v1};
+    quic_timestamp initial_timestamp_{0};
+    // Positive duration or std::nullopt to disable; zero or negative throws std::invalid_argument.
+    std::optional<std::chrono::nanoseconds> handshake_timeout_{std::chrono::seconds{30}};
+    std::optional<std::chrono::nanoseconds> idle_timeout_{std::chrono::seconds{30}};
+    std::uint64_t initial_max_data_{16 * 1024 * 1024};
+    std::uint64_t initial_max_stream_data_{1024 * 1024};
+    std::uint64_t initial_max_streams_bidi_{100};
+    std::uint64_t initial_max_streams_uni_{16};
+    std::uint64_t active_connection_id_limit_{4};
+    std::size_t max_udp_payload_size_{1350};
+    std::size_t max_pending_datagram_bytes_{64 * 1024};
+    void* callback_context_{nullptr};
+    http_codec_memory_options memory_{};
 };
 
 struct http3_quic_server_options final {
-    http3_quic_configure_crypto_callbacks configure_crypto_callbacks_{nullptr};
-    http3_quic_owner_callbacks owner_callbacks_{};
-    quic_cid source_connection_id_{};
-    quic_cid destination_connection_id_{};
-    // Required (RFC 9000 §7.3): the Destination Connection ID of the client's
-    // first Initial packet (extracted from the Retry token when Retry was used).
+    http3_quic_transport_options transport_{};
+    // Required: DCID of the client's first Initial, from the token after Retry.
     quic_cid original_destination_connection_id_{};
-    // The Source Connection ID sent in the Retry packet that the client echoed
-    // as the Destination Connection ID of its second Initial (RFC 9000 §7.3,
-    // §18.2). Requires retry_token_ to be non-empty.
+    // Retry SCID and validated token must be supplied together (RFC 9000 §7.3).
     std::optional<quic_cid> retry_source_connection_id_{};
-    // Validated Retry token from the client's second Initial (RFC 9000 §8.1.2).
-    // Lifts the anti-amplification limit in ngtcp2.
     borrowed_bytes retry_token_{};
-    // Stateless reset token of source_connection_id_ (RFC 9000 §10.3), sent as
-    // a transport parameter.
     std::optional<http3_quic_stateless_reset_token> stateless_reset_token_{};
-    // Forbids client connection migration (RFC 9000 §9).
     bool disable_active_migration_{false};
-    http3_quic_path initial_path_{};
-    std::uint32_t version_{quic_version_v1};
-    quic_timestamp initial_timestamp_{0};
-    // Positive duration or std::nullopt to disable; zero or negative throws std::invalid_argument.
-    std::optional<std::chrono::nanoseconds> handshake_timeout_{std::chrono::seconds{30}};
-    std::optional<std::chrono::nanoseconds> idle_timeout_{std::chrono::seconds{30}};
-    std::uint64_t initial_max_data_{16 * 1024 * 1024};
-    std::uint64_t initial_max_stream_data_{1024 * 1024};
-    std::uint64_t initial_max_streams_bidi_{100};
-    std::uint64_t initial_max_streams_uni_{16};
-    std::uint64_t active_connection_id_limit_{4};
-    std::size_t max_udp_payload_size_{1350};
-    std::size_t max_pending_datagram_bytes_{64 * 1024};
-    void* callback_context_{nullptr};
-    http3_quic_server_http_options http3_{};
-    http_codec_memory* memory_{nullptr};
-    std::size_t max_native_memory_bytes_{(std::numeric_limits<std::size_t>::max)()};
+    http3_server_options http3_{};
 };
 
 struct http3_quic_client_options final {
-    http3_quic_configure_crypto_callbacks configure_crypto_callbacks_{nullptr};
-    http3_quic_owner_callbacks owner_callbacks_{};
-    quic_cid source_connection_id_{};
-    quic_cid destination_connection_id_{};
-    http3_quic_path initial_path_{};
-    std::uint32_t version_{quic_version_v1};
-    quic_timestamp initial_timestamp_{0};
-    // Positive duration or std::nullopt to disable; zero or negative throws std::invalid_argument.
-    std::optional<std::chrono::nanoseconds> handshake_timeout_{std::chrono::seconds{30}};
-    std::optional<std::chrono::nanoseconds> idle_timeout_{std::chrono::seconds{30}};
-    std::uint64_t initial_max_data_{16 * 1024 * 1024};
-    std::uint64_t initial_max_stream_data_{1024 * 1024};
-    std::uint64_t initial_max_streams_bidi_{100};
-    std::uint64_t initial_max_streams_uni_{16};
-    std::uint64_t active_connection_id_limit_{4};
-    std::size_t max_udp_payload_size_{1350};
-    std::size_t max_pending_datagram_bytes_{64 * 1024};
-    void* callback_context_{nullptr};
-    http3_quic_client_http_options http3_{};
-    http_codec_memory* memory_{nullptr};
-    std::size_t max_native_memory_bytes_{(std::numeric_limits<std::size_t>::max)()};
+    http3_quic_transport_options transport_{};
+    http3_client_options http3_{};
 };
 
 // One QUIC v1 + HTTP/3 connection. ngtcp2 owns packet, loss recovery and flow
@@ -214,7 +160,7 @@ public:
     // Returns no stream while HTTP/3 is draining, even with available QUIC credit.
     [[nodiscard]] std::optional<http_stream_id> open_request_stream();
 
-    [[nodiscard]] http3_quic_status start_early_http3(byte_view transport_parameters, http3_peer_settings settings);
+    [[nodiscard]] http3_quic_status start_early_http3(byte_view transport_parameters, http3_wire_settings settings);
     [[nodiscard]] http3_quic_status reject_early_data();
     [[nodiscard]] bool early_data_rejected() const noexcept;
     [[nodiscard]] std::optional<std::size_t> encode_early_transport_parameters(mutable_byte_view output) const noexcept;
@@ -267,11 +213,11 @@ public:
     [[nodiscard]] http_request_content_release_status release_request_content(http_stream_id stream_id) noexcept;
     [[nodiscard]] http_finish_status finish_stream(http_stream_id stream_id);
     [[nodiscard]] http_finish_status finish_request(http_stream_id stream_id, argument_list<http_header_view> trailers = {});
-    [[nodiscard]] tl::expected<http_buffered_response_write_plan, http_response_head_error> submit_response_head(http_stream_id stream_id, const http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::time_t> generated_date = std::nullopt);
+    [[nodiscard]] tl::expected<http_buffered_response_write_plan, http_response_head_error> submit_response_head(http_stream_id stream_id, const http_response& response, std::optional<std::time_t> generated_date = std::nullopt);
     [[nodiscard]] tl::expected<http_response_stream_commit_plan, http_response_head_error> submit_streaming_response_head(http_stream_id stream_id, http_response response, http_response_trailer_intent trailer_intent = http_response_trailer_intent::none, std::optional<std::time_t> generated_date = std::nullopt);
-    [[nodiscard]] http_submit_status submit_interim_response_head(http_stream_id stream_id, const http_interim_response_head& response);
+    [[nodiscard]] tl::expected<void, http_response_head_error> submit_interim_response_head(http_stream_id stream_id, const http_interim_response_head& response);
     [[nodiscard]] http_finish_status finish_response(http_stream_id stream_id, const http_response_trailer_section& trailers);
-    [[nodiscard]] http_submit_status submit_connect_response_head(http_stream_id stream_id, const http_response& response, std::optional<std::time_t> generated_date = std::nullopt);
+    [[nodiscard]] tl::expected<void, http_response_head_error> submit_connect_response_head(http_stream_id stream_id, const http_response& response, std::optional<std::time_t> generated_date = std::nullopt);
     [[nodiscard]] tl::expected<websocket_extended_connect_negotiation, http_response_head_error> submit_websocket_handshake(http_stream_id stream_id, const http_request& request, const websocket_handshake_validation_result& validation, websocket_server_handshake_options options = {}, std::optional<std::time_t> generated_date = std::nullopt);
     [[nodiscard]] http_submit_status submit_origin_advertisement(argument_list<std::string_view> origins);
     [[nodiscard]] http_submit_status submit_priority_update(http_stream_id stream_id, http_priority_fields fields);
@@ -287,9 +233,8 @@ private:
     friend struct detail::http3_quic_output_access;
     friend struct detail::http_multiplex_progress_access;
     [[nodiscard]] http_data_submit_result submit_data_owned(http_stream_id stream_id, outbound_bytes&& bytes, http_stream_end end_stream);
-    struct engine_options;
     class impl;
-    explicit http3_quic_connection(http_connection_role role, const engine_options& options);
+    explicit http3_quic_connection(std::unique_ptr<impl> connection) noexcept;
     std::unique_ptr<impl> impl_;
 };
 

@@ -90,6 +90,13 @@ void write_allocation_header(std::byte* base, std::size_t total) noexcept {
 
 }  // namespace
 
+http_c_library_memory::http_c_library_memory(const http_codec_memory_options& options) :
+    http_c_library_memory(options.max_bytes_, false, options.budget_) {
+    if (options.max_bytes_ == 0) {
+        throw std::invalid_argument("native protocol memory budget must be positive");
+    }
+}
+
 http_c_library_memory::http_c_library_memory(std::size_t max_bytes, bool throw_on_budget_exceeded, http_codec_memory* memory) noexcept :
     native_budget_(max_bytes),
     throw_on_budget_exceeded_(throw_on_budget_exceeded),

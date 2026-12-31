@@ -195,6 +195,8 @@ struct http3_quic_tls_session::state final {
         crypto_.reset(crypto);
     }
 
+    void prepare_server_resumption(const http3_quic_connection& connection);
+
     ngtcp2_crypto_conn_ref reference_{};
     std::unique_ptr<SSL, free_tls> tls_;
     // Destroyed before tls_, which it wraps.
@@ -252,36 +254,33 @@ const ssl_st& http3_quic_tls_session::native() const& noexcept {
     return *state_->tls_;
 }
 
-void http3_quic_tls_session::bind(http3_quic_connection& connection) noexcept {
+void http3_quic_tls_session::bind(http3_quic_connection& connection) {
+    if (state_->server_ != (connection.role() == http_connection_role::server)) {
+        throw std::logic_error("QUIC and TLS roles must match");
+    }
+    if (state_->connection_ != nullptr || ngtcp2_conn_get_tls_native_handle2(connection.native()) != nullptr) {
+        throw std::logic_error("QUIC TLS binding is single-use");
+    }
+    if (state_->server_) {
+        state_->prepare_server_resumption(connection);
+    }
     state_->connection_ = &connection;
     connection.set_tls_session(state_->crypto_.get());
 }
 
-void http3_quic_tls_session::bind_server_resumption(std::uint32_t version, const http3_server_options& options, http3_quic_early_data early_data) {
-    bind_server_resumption(version, http3_quic_server_http_options{
-                                        .max_field_section_size_ = options.max_field_section_size_,
-                                        .qpack_max_dtable_capacity_ = options.qpack_max_dtable_capacity_,
-                                        .qpack_blocked_streams_ = options.qpack_blocked_streams_,
-                                        .enable_connect_protocol_ = options.enable_connect_protocol_,
-                                        .enable_h3_datagram_ = options.enable_h3_datagram_,
-                                    },
-        early_data);
-}
-
-void http3_quic_tls_session::bind_server_resumption(std::uint32_t version, const http3_quic_server_http_options& options, http3_quic_early_data early_data) {
-    if (!state_->server_ || state_->connection_ == nullptr) {
-        throw std::logic_error("QUIC TLS resumption requires a bound server session");
-    }
-    const bool allow_early_data = early_data == http3_quic_early_data::enabled;
+void http3_quic_tls_session::state::prepare_server_resumption(const http3_quic_connection& connection) {
+    const auto version = ngtcp2_conn_get_client_chosen_version2(connection.native());
+    const auto options = connection.http3().local_settings();
+    const bool allow_early_data = SSL_get_max_early_data(tls_.get()) != 0;
     // Only remembered limits (RFC 9000 §7.4.1): connection IDs and reset
     // tokens change for each connection and must not prevent legitimate
     // ticket resumption.
     std::array<std::byte, 256> parameters{};
-    const auto parameter_bytes = state_->connection_->encode_early_transport_parameters(parameters);
+    const auto parameter_bytes = connection.encode_early_transport_parameters(parameters);
     if (!parameter_bytes.has_value()) {
         throw std::runtime_error("failed to encode QUIC early transport parameters");
     }
-    const std::array<std::uint64_t, 7> values{version, options.max_field_section_size_, options.qpack_max_dtable_capacity_, options.qpack_blocked_streams_, static_cast<std::uint64_t>(options.enable_connect_protocol_), static_cast<std::uint64_t>(options.enable_h3_datagram_), static_cast<std::uint64_t>(allow_early_data)};
+    const std::array<std::uint64_t, 7> values{version, options.max_field_section_size_, options.qpack_max_dtable_capacity_, options.qpack_blocked_streams_, static_cast<std::uint64_t>(options.enable_connect_protocol_), static_cast<std::uint64_t>(options.h3_datagram_), static_cast<std::uint64_t>(allow_early_data)};
     std::array<std::byte, values.size() * sizeof(std::uint64_t) + parameters.size()> encoded{};
     for (std::size_t i = 0; i < values.size(); ++i) {
         for (std::size_t byte = 0; byte < sizeof(std::uint64_t); ++byte) {
@@ -290,9 +289,8 @@ void http3_quic_tls_session::bind_server_resumption(std::uint32_t version, const
     }
     const auto encoded_size = values.size() * sizeof(std::uint64_t) + *parameter_bytes;
     std::memcpy(encoded.data() + values.size() * sizeof(std::uint64_t), parameters.data(), *parameter_bytes);
-    auto& tls = *state_->tls_;
     const auto index = resumption_context_index();
-    if (index < 0 || !compute_sha256(byte_view(encoded.data(), encoded_size), state_->resumption_) || SSL_set_ex_data(&tls, index, &state_->resumption_) != 1 || SSL_set_quic_tls_early_data_enabled(&tls, allow_early_data ? 1 : 0) != 1) {
+    if (index < 0 || !compute_sha256(byte_view(encoded.data(), encoded_size), resumption_) || SSL_set_quic_tls_early_data_enabled(tls_.get(), allow_early_data ? 1 : 0) != 1 || SSL_set_ex_data(tls_.get(), index, &resumption_) != 1) {
         ERR_clear_error();
         throw std::runtime_error("failed to bind QUIC TLS resumption settings");
     }

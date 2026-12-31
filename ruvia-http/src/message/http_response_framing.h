@@ -201,19 +201,21 @@ struct http_binary_response_head_plan final {
     }
 };
 
-[[nodiscard]] inline tl::expected<http_binary_response_head_plan, http_response_head_error> plan_http_binary_buffered_response_head(http_known_method request_method, const http_buffered_response_write_plan& write_plan, const http_response& response) noexcept {
-    const auto body_plan = write_plan.body_plan();
-    if (body_plan.request_method() != request_method || !write_plan.matches_response(response)) {
-        return tl::unexpected(http_response_head_error::response_plan_mismatch);
-    }
+struct http_binary_buffered_response_head final {
+    http_buffered_response_write_plan write_plan_;
+    http_binary_response_head_plan plan_;
+};
+
+[[nodiscard]] inline tl::expected<http_binary_buffered_response_head, http_response_head_error> plan_http_binary_buffered_response_head(http_known_method request_method, const http_response& response) noexcept {
     if (!valid_http_binary_response_control(response)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
-    const auto fields = plan_framed_buffered_response_fields(body_plan, write_plan.content_length(), response);
+    const auto write_plan = plan_buffered_http_response_write(request_method, response);
+    const auto fields = plan_framed_buffered_response_fields(write_plan.body_plan(), write_plan.content_length(), response);
     if (!fields) {
         return tl::unexpected(fields.error());
     }
-    return http_binary_response_head_plan{*fields, write_plan.send_body() ? http_stream_end::keep_open : http_stream_end::end_stream};
+    return http_binary_buffered_response_head{write_plan, {*fields, write_plan.send_body() ? http_stream_end::keep_open : http_stream_end::end_stream}};
 }
 
 [[nodiscard]] inline http_framed_response_head_plan_result plan_framed_streaming_response_fields(http_response_body_plan body_plan, const http_response& response) noexcept {

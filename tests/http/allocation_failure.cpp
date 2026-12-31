@@ -17,6 +17,7 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#include <tl/expected.hpp>
 
 #include "content_decoding_fixture.h"
 #include "ruvia/http1_chunked_body.h"
@@ -178,26 +179,25 @@ outbound_hpack_result exercise_warmed_outbound_hpack(std::size_t failure) {
             http_response response;
             response.header("x-fault", value);
             response.header("Date", "Wed, 21 Oct 2015 07:28:00 GMT");
-            const auto plan = plan_buffered_http_response_write(http_known_method::get, response);
             bool committed = false;
             if (round == 1) {
                 allocation_scope scope(failure);
                 try {
-                    committed = server.submit_response_head(head->stream_id(), response, plan).has_value();
+                    committed = server.submit_response_head(head->stream_id(), response).has_value();
                 } catch (const std::bad_alloc&) {
                     obs.failed_ = true;
                 }
                 obs.allocations_ = allocation_index;
             } else {
-                committed = server.submit_response_head(head->stream_id(), response, plan).has_value();
+                committed = server.submit_response_head(head->stream_id(), response).has_value();
             }
             obs.terminal_ = server.connection_error().has_value();
             if (obs.failed_ && obs.terminal_) {
-                const auto retry = server.submit_response_head(head->stream_id(), response, plan);
+                const auto retry = server.submit_response_head(head->stream_id(), response);
                 EXPECT_TRUE(!retry && retry.error() == http_response_head_error::closed);
             } else {
                 if (obs.failed_) {
-                    committed = server.submit_response_head(head->stream_id(), response, plan).has_value();
+                    committed = server.submit_response_head(head->stream_id(), response).has_value();
                 }
                 EXPECT_TRUE(committed);
                 relay.transfer(server, client);
@@ -806,11 +806,11 @@ TEST(Ruvia, http2_cookie_completion_and_batch_drain_allocation_failures) {
 
     SKIP_IF_MSVC_DEBUG_PROXIES();
     std::optional<allocation_scope> fault;
-    auto server = http2_connection::server({.header_observer_ = [](void* ctx, const http2_header_metadata& h) noexcept {
-        if (h.phase_ == http2_header_observation_phase::end) {
+    auto server = http2_connection::server({.observers_ = {.header_observer_ = [](void* ctx, const http2_header_metadata& h) noexcept {
+        if (h.phase_ == http_field_observation_phase::end) {
             static_cast<std::optional<allocation_scope>*>(ctx)->emplace(0);
         }
-    }, .observer_context_ = &fault});
+    }, .context_ = &fault}});
     auto client = http2_connection::client({});
     const std::string second = "b=" + std::string(1024, 'c');
     const std::array fields{http_header_view{"cookie", "a=1"}, http_header_view{"x-tag", "kept"}, http_header_view{"cookie", second}};
@@ -839,7 +839,7 @@ TEST(Ruvia, http2_connect_acceptance_allocation_failure_preserves_tunnel_end_con
         http_response response;
         response.header("Date", "Wed, 21 Oct 2015 07:28:00 GMT");
 
-        std::optional<http_submit_status> submitted;
+        std::optional<tl::expected<void, http_response_head_error>> submitted;
         std::size_t allocations = 0;
         {
             allocation_scope fault(failure);
@@ -851,13 +851,14 @@ TEST(Ruvia, http2_connect_acceptance_allocation_failure_preserves_tunnel_end_con
         }
         if (!submitted) {
             if (server.connection_error()) {
-                EXPECT_EQ(server.submit_connect_response_head(1, response), http_submit_status::closed);
+                const auto retry = server.submit_connect_response_head(1, response);
+                EXPECT_TRUE(!retry && retry.error() == http_response_head_error::closed);
                 return allocations;
             }
             EXPECT_FALSE(server.wants_write());
             submitted = server.submit_connect_response_head(1, response);
         }
-        EXPECT_EQ(submitted, http_submit_status::accepted);
+        EXPECT_TRUE(submitted->has_value());
         const auto post = server.next_event(), data = server.next_event(), post_end = server.next_event(), end = server.next_event();
         EXPECT_TRUE(post && post->request_head() && post->request_head()->stream_id() == 3);
         EXPECT_TRUE(data && data->data() && data->data()->text() == "x");
@@ -909,8 +910,8 @@ TEST(Ruvia, http2_outbound_hpack_and_shared_codec_memory_budget_failures) {
         tracker.memory_ = &memory;
         {
             test::output_relay relay;
-            auto client = http2_connection::client({.max_concurrent_streams_ = 64, .memory_ = &memory});
-            auto server = http2_connection::server({.max_concurrent_streams_ = 64});
+            auto client = http2_connection::client({.settings_ = {.max_concurrent_streams_ = 64}, .memory_ = {.budget_ = &memory}});
+            auto server = http2_connection::server({.settings_ = {.max_concurrent_streams_ = 64}});
             relay.transfer(client, server);
             relay.transfer(server, client);
             const auto hs_peak = (std::max)(tracker.peak_budget_, memory.live_bytes());
@@ -946,7 +947,7 @@ TEST(Ruvia, http3_stream_data_and_body_growth_allocation_failures) {
         const auto return_credit = [](void* ctx, http_stream_id, std::size_t bytes) noexcept {
             *static_cast<std::size_t*>(ctx) += bytes;
         };
-        auto client = http3_connection::client({.own_data_events_ = true, .received_data_credit_sink_ = return_credit, .received_data_credit_context_ = &returned});
+        auto client = http3_connection::client({}, {.own_data_events_ = true, .received_data_credit_sink_ = return_credit, .received_data_credit_context_ = &returned});
         ASSERT_EQ(client.bind_control_streams(2, 6, 10), http3_transport_status::accepted);
         ASSERT_EQ(client.submit_request_head(0, {.authority_ = "example.test"}), http_submit_status::accepted);
         constexpr std::string_view prefix{"\x01\x03\x00\x00\xd9\x00\x03", 7};
@@ -961,7 +962,7 @@ TEST(Ruvia, http3_stream_data_and_body_growth_allocation_failures) {
     for (const auto prefix_size : {3U, 8192U}) {
         const std::string prefix(prefix_size, 'a');
         const auto size = prefix.size() + suffix.size();
-        auto client = http3_connection::client({.max_stream_output_bytes_ = size});
+        auto client = http3_connection::client({.settings_ = {.max_stream_output_bytes_ = size}});
         ASSERT_EQ(client.bind_control_streams(2, 6, 10), http3_transport_status::accepted);
         ASSERT_EQ(client.submit_request_head(0, {.method_ = "POST", .authority_ = "example.test", .target_ = "/", .content_ = http_request_content_plan::known_length(size)}), http_submit_status::accepted);
         ASSERT_EQ(client.submit_data(0, prefix).consumed_bytes_, prefix.size());
@@ -1031,7 +1032,7 @@ TEST(Ruvia, http3_control_streams_and_quic_memory_allocation_failures) {
             if (client.closed()) {
                 ++quic_failures;
                 std::array<std::byte, 1350> egress{};
-                EXPECT_THROW((void)client.next_datagram(egress, options.initial_timestamp_ + 1000), std::bad_alloc);
+                EXPECT_THROW((void)client.next_datagram(egress, options.transport_.initial_timestamp_ + 1000), std::bad_alloc);
                 continue;
             }
             break;
@@ -1039,9 +1040,9 @@ TEST(Ruvia, http3_control_streams_and_quic_memory_allocation_failures) {
         auto base = http3_quic_connection::client(options);
         const auto live_before = base.live_native_memory_bytes();
         ASSERT_TRUE(live_before > 0U && base.start_early_http3(early_params, {}) == http3_quic_status::accepted && base.live_native_memory_bytes() > live_before);
-        options.max_native_memory_bytes_ = 0;
+        options.transport_.memory_.max_bytes_ = 0;
         EXPECT_THROW((void)http3_quic_connection::client(options), std::invalid_argument);
-        options.max_native_memory_bytes_ = 64;
+        options.transport_.memory_.max_bytes_ = 64;
         EXPECT_THROW((void)http3_quic_connection::client(options), std::bad_alloc);
     }
     EXPECT_TRUE(quic_failures > 0U && live_allocations.load(std::memory_order_relaxed) == baseline_live);

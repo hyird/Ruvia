@@ -78,7 +78,7 @@ constexpr auto reserved_error = static_cast<ruvia::http3_error_code>(0x1f * 7 + 
 }  // namespace
 
 TEST(Ruvia, http3_transport_offsets_reject_unaccepted_bytes_without_losing_output) {
-    http3_peers peers({.qpack_max_dtable_capacity_ = 0});
+    http3_peers peers({.settings_ = {.qpack_max_dtable_capacity_ = 0}});
     ASSERT_TRUE(peers.exchange_settings());
     ASSERT_EQ(peers.client_.submit_request_head(0, get_request_head), ruvia::http_submit_status::accepted);
     ruvia::http3_stream_output out;
@@ -345,7 +345,7 @@ TEST(Ruvia, http3_received_data_credit_merge_move_and_owned_data_contracts) {
     // 1. Linear credit merge, move, single return, and owned-data scrubbing.
     {
         http3_credit_sink sink;
-        http3_peers peers({.own_data_events_ = true, .received_data_credit_sink_ = &http3_credit_sink::record, .received_data_credit_context_ = &sink});
+        http3_peers peers(ruvia::http3_connection::server({}, {.own_data_events_ = true, .received_data_credit_sink_ = &http3_credit_sink::record, .received_data_credit_context_ = &sink}), ruvia::http3_connection::client());
         ASSERT_EQ(peers.client_.submit_request_head(0, {.method_ = "POST", .authority_ = "example.test", .target_ = "/upload", .content_ = ruvia::http_request_content_plan::streaming()}), ruvia::http_submit_status::accepted);
         std::vector<ruvia::http_stream_data_event> chunks;
         bool ended = false;
@@ -389,7 +389,7 @@ TEST(Ruvia, http3_received_data_credit_merge_move_and_owned_data_contracts) {
     // 2. Peer STOP_SENDING follows all queued owned data; move-assignment returns target credit.
     {
         http3_credit_sink sink;
-        http3_peers peers({.own_data_events_ = true, .received_data_credit_sink_ = &http3_credit_sink::record, .received_data_credit_context_ = &sink});
+        http3_peers peers(ruvia::http3_connection::server({}, {.own_data_events_ = true, .received_data_credit_sink_ = &http3_credit_sink::record, .received_data_credit_context_ = &sink}), ruvia::http3_connection::client());
         http3_event_log log;
         ASSERT_TRUE(peers.send_request(0, {.method_ = "POST", .authority_ = "example.test"}, false, log));
         auto wire = wire_data("one") + wire_data("two") + wire_data("three");
@@ -417,7 +417,7 @@ TEST(Ruvia, http3_received_data_credit_merge_move_and_owned_data_contracts) {
         http3_credit_sink sink;
         std::optional<ruvia::http_received_data_credit> c0, c4;
         {
-            http3_peers peers({.received_data_credit_sink_ = &http3_credit_sink::record, .received_data_credit_context_ = &sink});
+            http3_peers peers(ruvia::http3_connection::server({}, {.received_data_credit_sink_ = &http3_credit_sink::record, .received_data_credit_context_ = &sink}), ruvia::http3_connection::client());
             ASSERT_TRUE(submit_post(peers, 0, "ab") && submit_post(peers, 4, "cde"));
             ASSERT_TRUE(peers.to_server([&](ruvia::http3_event& ev) {
                 if (auto* d = ev.data()) {
@@ -465,9 +465,9 @@ TEST(Ruvia, http3_control_bind_settings_limits_and_unbound_drain_checks) {
     EXPECT_EQ(client.bind_control_streams(2, 6, 10), ruvia::http3_transport_status::accepted);
 
     constexpr auto too_large = std::uint64_t{1} << 62;
-    EXPECT_THROW((void)ruvia::http3_connection::server({.max_field_section_size_ = too_large}), std::invalid_argument);
-    EXPECT_THROW((void)ruvia::http3_connection::server({.qpack_max_dtable_capacity_ = too_large}), std::invalid_argument);
-    EXPECT_THROW((void)ruvia::http3_connection::server({.qpack_blocked_streams_ = too_large}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::http3_connection::server({.settings_ = {.max_field_section_size_ = too_large}}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::http3_connection::server({.settings_ = {.qpack_max_dtable_capacity_ = too_large}}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::http3_connection::server({.settings_ = {.qpack_blocked_streams_ = too_large}}), std::invalid_argument);
 
     http3_peers peers({}, {}, http3_peers::control_streams::unbound);
     EXPECT_EQ(peers.client_.begin_drain(), ruvia::http_submit_status::invalid_state);
@@ -513,7 +513,7 @@ TEST(Ruvia, http3_server_and_client_drain_goaway_state_machines) {
         ASSERT_TRUE(peers.send_request(0, get_request_head, true, server));
         ruvia::http_response resp;
         resp.body("hello");
-        ASSERT_TRUE(peers.server_.submit_response_head(0, resp, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, resp)).has_value());
+        ASSERT_TRUE(peers.server_.submit_response_head(0, resp).has_value());
         ASSERT_EQ(peers.server_.submit_data(0, "he").consumed_bytes_, 2U);
         ASSERT_TRUE(peers.to_client(client));
 
@@ -612,7 +612,7 @@ TEST(Ruvia, http3_client_reports_requests_beyond_goaway_and_decreasing_cutoffs_a
         ASSERT_EQ(peers.client_.submit_request_head(8, get_request_head), ruvia::http_submit_status::accepted);
         ruvia::http_response resp;
         resp.body("hello");
-        ASSERT_TRUE(peers.server_.submit_response_head(0, resp, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, resp)).has_value());
+        ASSERT_TRUE(peers.server_.submit_response_head(0, resp).has_value());
         ASSERT_EQ(peers.server_.submit_data(0, "he").consumed_bytes_, 2U);
         ASSERT_TRUE(peers.to_client(client));
 
@@ -636,7 +636,7 @@ TEST(Ruvia, http3_client_reports_requests_beyond_goaway_and_decreasing_cutoffs_a
     }
     // 3. GOAWAY after client request FIN cancels only receive half (STOP_SENDING).
     {
-        http3_peers peers({.qpack_max_dtable_capacity_ = 0});
+        http3_peers peers({.settings_ = {.qpack_max_dtable_capacity_ = 0}});
         ASSERT_TRUE(peers.exchange_settings());
         ASSERT_EQ(peers.client_.submit_request_head(0, get_request_head), ruvia::http_submit_status::accepted);
         ruvia::http3_stream_output out;
@@ -661,7 +661,7 @@ TEST(Ruvia, http3_request_rejected_retryability_depends_on_response_head) {
         http3_peers peers;
         http3_event_log server, client;
         ASSERT_TRUE(peers.send_request(0, get_request_head, false, server));
-        ASSERT_EQ(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::early_hints)), ruvia::http_submit_status::accepted);
+        ASSERT_TRUE(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::early_hints)).has_value());
         ASSERT_TRUE(peers.to_client(client));
         ASSERT_EQ(client.headers_.front().status_->value(), 103U);
         ASSERT_EQ(peers.client_.shutdown_stream_read(0, ruvia::http3_error_code::request_rejected), ruvia::http3_transport_status::accepted);
@@ -704,7 +704,7 @@ TEST(Ruvia, http3_request_rejected_retryability_depends_on_response_head) {
 
 TEST(Ruvia, http3_frame_and_field_observers_report_received_wire_order) {
     http3_observation obs;
-    http3_peers peers({.frame_observer_ = &http3_observation::frame, .field_observer_ = &http3_observation::field, .observer_context_ = &obs});
+    http3_peers peers({.observers_ = {.frame_observer_ = &http3_observation::frame, .field_observer_ = &http3_observation::field, .context_ = &obs}});
     ASSERT_EQ(peers.client_.submit_request_head(0, {.method_ = "POST", .authority_ = "example.test", .target_ = "/upload", .content_ = ruvia::http_request_content_plan::streaming()}), ruvia::http_submit_status::accepted);
     ASSERT_EQ(peers.client_.submit_data(0, "abc").status_, ruvia::http_data_submit_status::complete);
     constexpr std::array trailers{ruvia::http_header_view{"x-checksum", "c2f1"}};
@@ -734,7 +734,7 @@ TEST(Ruvia, http3_frame_and_field_observers_report_received_wire_order) {
         return f.stream_id_ == 6 || f.stream_id_ == 10;
     }));
 
-    using phase = ruvia::http3_field_observation_phase;
+    using phase = ruvia::http_field_observation_phase;
     using sec = ruvia::http3_field_section_kind;
     const auto hdr_end = std::ranges::find_if(obs.fields_, [](const auto& r) {
         return r.phase_ == phase::end;
@@ -754,10 +754,14 @@ TEST(Ruvia, http3_frame_and_field_observers_report_received_wire_order) {
 TEST(Ruvia, http3_datagrams_negotiation_ownership_and_errors) {
     // 1. Negotiated, stream-scoped, zero-copy borrowed read + events_pending + close drops.
     {
-        http3_peers peers({.enable_connect_protocol_ = true, .enable_h3_datagram_ = true}, {.enable_h3_datagram_ = true});
+        http3_peers peers({.settings_ = {.max_field_section_size_ = 8192, .qpack_max_dtable_capacity_ = 256, .qpack_blocked_streams_ = 3, .enable_h3_datagram_ = true}, .enable_connect_protocol_ = true}, {.settings_ = {.enable_h3_datagram_ = true}});
+        const auto advertised = peers.server_.local_settings();
         EXPECT_FALSE(peers.client_.peer_settings());
         ASSERT_TRUE(peers.exchange_settings());
-        ASSERT_TRUE(peers.client_.peer_settings()->enable_connect_protocol_ && peers.client_.peer_settings()->h3_datagram_);
+        const auto received = peers.client_.peer_settings();
+        ASSERT_TRUE(received && received->enable_connect_protocol_ && received->h3_datagram_);
+        EXPECT_EQ(*received, advertised);
+        EXPECT_EQ(peers.server_.peer_settings(), peers.client_.local_settings());
         EXPECT_FALSE(peers.client_.datagram_prefix(0));
         http3_event_log log;
         ASSERT_TRUE(peers.send_request(0, get_request_head, false, log));
@@ -782,7 +786,7 @@ TEST(Ruvia, http3_datagrams_negotiation_ownership_and_errors) {
     }
     // 2. Owned datagrams survive input overwrite and transfer binary payloads.
     {
-        http3_peers peers({.enable_h3_datagram_ = true, .own_data_events_ = true}, {.enable_h3_datagram_ = true});
+        http3_peers peers(ruvia::http3_connection::server({.settings_ = {.enable_h3_datagram_ = true}}, {.own_data_events_ = true}), ruvia::http3_connection::client({.settings_ = {.enable_h3_datagram_ = true}}));
         http3_event_log log;
         ASSERT_TRUE(peers.send_request(0, get_request_head, false, log));
         for (const auto size : {0U, 8U, 1024U}) {
@@ -802,7 +806,7 @@ TEST(Ruvia, http3_datagrams_negotiation_ownership_and_errors) {
         }
     }
     // 3. Truncated prefix and disabled setting are connection errors.
-    auto enabled = ruvia::http3_connection::server({.enable_h3_datagram_ = true});
+    auto enabled = ruvia::http3_connection::server({.settings_ = {.enable_h3_datagram_ = true}});
     const auto trunc = enabled.read_datagram(ruvia::as_bytes("\x40"));
     EXPECT_EQ(trunc.status_, ruvia::http3_transport_status::protocol_error);
     EXPECT_EQ(trunc.error_code_, ruvia::http3_error_code::datagram_error);
@@ -834,7 +838,7 @@ TEST(Ruvia, http3_origin_frame_advertising_budget_offer_and_drain) {
         constexpr std::array<std::string_view, 1> init{"https://initial.example.test"};
         constexpr std::array<std::string_view, 3> dyn{"https://example.test", "https://api.example.test:8443", "https://cdn.example.test"};
         constexpr auto budget = 3 + 2 * dyn.size() + dyn[0].size() + dyn[1].size() + dyn[2].size() + 2;
-        http3_peers peers({.max_stream_output_bytes_ = budget, .origins_ = init});
+        http3_peers peers({.settings_ = {.max_stream_output_bytes_ = budget}, .origins_ = init});
         ASSERT_EQ(peers.server_.submit_origin_advertisement(dyn), ruvia::http_submit_status::accepted);
         ASSERT_EQ(peers.server_.submit_origin_advertisement({}), ruvia::http_submit_status::accepted);
         http3_event_log clog;
@@ -882,7 +886,7 @@ TEST(Ruvia, http3_origin_frame_advertising_budget_offer_and_drain) {
     }
     // 4. ORIGIN ACK skips GOAWAY between advertisements & drain waits for queued control output.
     {
-        http3_peers peers({.max_stream_output_bytes_ = 3});
+        http3_peers peers({.settings_ = {.max_stream_output_bytes_ = 3}});
         ASSERT_TRUE(peers.exchange_settings());
         ASSERT_EQ(peers.server_.submit_origin_advertisement({}), ruvia::http_submit_status::accepted);
         ruvia::http3_stream_output out;

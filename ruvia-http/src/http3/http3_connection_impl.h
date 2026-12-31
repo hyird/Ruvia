@@ -18,8 +18,8 @@
 #include "http3/http3_options.h"
 #include "http3/http3_output_queue.h"
 #include "http3/http3_raw_header_inspector.h"
-#include "message/http_response_framing.h"
 #include "multiplexed/http_binary_message.h"
+#include "multiplexed/http_binary_stream.h"
 #include "multiplexed/http_c_library_memory.h"
 #include "multiplexed/http_received_data_target.h"
 #include "multiplexed/http_stream_event_queue.h"
@@ -32,8 +32,9 @@
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_multiplexed_stream.h"
+#include "ruvia/http_priority.h"
 #include "ruvia/http_request_head_view.h"
-#include "ruvia/http_response.h"
+#include "ruvia/http_response_head_error.h"
 #include "ruvia/http_status.h"
 #include "ruvia/outbound_bytes.h"
 
@@ -127,13 +128,11 @@ namespace ruvia {
 
 class http3_connection::impl final {
 public:
-    enum class send_phase : std::uint8_t {
-        head_pending,
-        head_ended,
-        body_open,
-        body_stalled,
-        body_ended,
-        trailers_ended,
+    // nghttp3 pull scheduling only. The message owns DATA admission and EOF.
+    enum class reader_phase : std::uint8_t {
+        ready,
+        stalled,
+        trailers,
     };
 
     // Application submission and QUIC acceptance advance independently.
@@ -144,20 +143,6 @@ public:
         fin_blocked,
         fin_committed,
         aborted,
-    };
-
-    enum class receive_phase : std::uint8_t {
-        head_pending,
-        informational_head,
-        content,
-        tunnel,
-        rejected_connect,
-        ended,
-        tunnel_ended,
-        aborted_before_head,
-        aborted_after_informational,
-        aborted_after_head,
-        aborted_tunnel,
     };
 
     enum class stream_disposition : std::uint8_t {
@@ -258,118 +243,26 @@ public:
         detail::http3_frame_scanner output_scanner_;
         // One section at a time. Completed trailers retain their budget until FIN.
         std::variant<std::monostate, head_section, trailer_section> section_;
-        detail::http_local_content_state local_content_;
-        detail::http_remote_content_state remote_content_;
+        detail::binary_stream_state message_;
         std::optional<http_stream_close_source> abort_source_;
         // The native callbacks can finish a section after its decoder was abandoned.
         std::optional<http3_field_section_kind> decoding_section_;
-        http_known_method request_method_{http_known_method::unknown};
-        send_phase send_phase_{send_phase::head_pending};
-        detail::http_request_continue_gate request_continue_gate_;
+        reader_phase reader_{reader_phase::ready};
         write_phase write_phase_{write_phase::open};
-        receive_phase receive_phase_{receive_phase::head_pending};
         stream_disposition disposition_{stream_disposition::normal};
-        // Server: the decoded WebSocket request head did not carry FIN.
-        bool websocket_bootstrap_ : 1 {false};
-        bool early_data_ : 1 {false};
+        bool early_data_{false};
 
-        [[nodiscard]] bool is_connect_request() const noexcept {
-            return request_method_ == http_known_method::connect;
-        }
-        [[nodiscard]] bool head_submitted() const noexcept {
-            return send_phase_ != send_phase::head_pending;
-        }
         [[nodiscard]] bool write_aborted() const noexcept {
             return write_phase_ == write_phase::aborted;
         }
-        [[nodiscard]] bool body_reader_blocked() const noexcept {
-            return send_phase_ == send_phase::body_stalled;
-        }
-        [[nodiscard]] bool body_open() const noexcept {
-            return !write_aborted() && (send_phase_ == send_phase::body_open || send_phase_ == send_phase::body_stalled);
-        }
-        [[nodiscard]] bool read_aborted() const noexcept {
-            return receive_phase_ == receive_phase::aborted_before_head || receive_phase_ == receive_phase::aborted_after_informational || receive_phase_ == receive_phase::aborted_after_head || receive_phase_ == receive_phase::aborted_tunnel;
-        }
-        [[nodiscard]] bool received_head() const noexcept {
-            return receive_phase_ != receive_phase::head_pending && receive_phase_ != receive_phase::informational_head && receive_phase_ != receive_phase::aborted_before_head && receive_phase_ != receive_phase::aborted_after_informational;
-        }
-        [[nodiscard]] bool received_any_response_head() const noexcept {
-            return receive_phase_ != receive_phase::head_pending && receive_phase_ != receive_phase::aborted_before_head;
-        }
-        [[nodiscard]] bool tunnel_active() const noexcept {
-            return receive_phase_ == receive_phase::tunnel || receive_phase_ == receive_phase::tunnel_ended || receive_phase_ == receive_phase::aborted_tunnel;
-        }
-        // A pending client CONNECT may send FIN, but not DATA before the 2xx.
-        [[nodiscard]] bool data_allowed(http_connection_role role) const noexcept {
-            return role != http_connection_role::client || !is_connect_request() || tunnel_active();
-        }
-        [[nodiscard]] bool body_finished() const noexcept {
-            return send_phase_ == send_phase::body_ended || send_phase_ == send_phase::trailers_ended;
-        }
         [[nodiscard]] bool write_open_on_transport() const noexcept {
             return !write_aborted() && write_phase_ != write_phase::fin_committed;
-        }
-        [[nodiscard]] bool read_open_on_transport() const noexcept {
-            return receive_phase_ == receive_phase::head_pending || receive_phase_ == receive_phase::informational_head || receive_phase_ == receive_phase::content || receive_phase_ == receive_phase::tunnel || receive_phase_ == receive_phase::rejected_connect;
-        }
-        [[nodiscard]] bool websocket_bootstrap_pending() const noexcept {
-            return websocket_bootstrap_ && !head_submitted() && read_open_on_transport() && write_open_on_transport();
         }
         [[nodiscard]] bool unprocessed() const noexcept {
             return disposition_ == stream_disposition::unprocessed;
         }
         [[nodiscard]] bool rejected_message() const noexcept {
             return disposition_ == stream_disposition::rejected_message;
-        }
-
-        void receive_informational_head() noexcept {
-            receive_phase_ = receive_phase::informational_head;
-        }
-        void receive_final_head(bool tunnel) noexcept {
-            receive_phase_ = tunnel ? receive_phase::tunnel : receive_phase::content;
-        }
-        void reject_connect_tunnel() noexcept {
-            switch (receive_phase_) {
-                case receive_phase::tunnel:
-                    receive_phase_ = receive_phase::rejected_connect;
-                    break;
-                case receive_phase::tunnel_ended:
-                    receive_phase_ = receive_phase::ended;
-                    break;
-                case receive_phase::aborted_tunnel:
-                    receive_phase_ = receive_phase::aborted_after_head;
-                    break;
-                default:
-                    break;
-            }
-        }
-        void finish_read() noexcept {
-            receive_phase_ = receive_phase_ == receive_phase::tunnel ? receive_phase::tunnel_ended : receive_phase::ended;
-        }
-        void abort_read() noexcept {
-            switch (receive_phase_) {
-                case receive_phase::head_pending:
-                    receive_phase_ = receive_phase::aborted_before_head;
-                    break;
-                case receive_phase::informational_head:
-                    receive_phase_ = receive_phase::aborted_after_informational;
-                    break;
-                case receive_phase::content:
-                case receive_phase::rejected_connect:
-                case receive_phase::ended:
-                    receive_phase_ = receive_phase::aborted_after_head;
-                    break;
-                case receive_phase::tunnel:
-                case receive_phase::tunnel_ended:
-                    receive_phase_ = receive_phase::aborted_tunnel;
-                    break;
-                case receive_phase::aborted_before_head:
-                case receive_phase::aborted_after_informational:
-                case receive_phase::aborted_after_head:
-                case receive_phase::aborted_tunnel:
-                    break;
-            }
         }
     };
 
@@ -381,7 +274,8 @@ public:
         }
     };
 
-    impl(http_connection_role role, const detail::http3_engine_options& options, std::uint64_t initial_client_stream_limit, detail::http_c_library_memory* shared_memory = nullptr);
+    impl(const detail::http3_engine_options& options, const http3_codec_options& codec, detail::http_c_library_memory* shared_memory, std::size_t origin_bytes);
+    [[nodiscard]] http3_wire_settings wire_settings() const noexcept;
     ~impl();
     impl(const impl&) = delete;
     impl& operator=(const impl&) = delete;
@@ -426,7 +320,7 @@ public:
     }
     void mark_stream_read_aborted(stream_state& stream) noexcept {
         abandon_header_block(stream);
-        stream.abort_read();
+        stream.message_.abort_read();
         raw_header_inspector_.abort_stream_read(stream.id_);
     }
     void abort_stream_read(stream_state& stream);
@@ -460,7 +354,7 @@ public:
     }
 
     [[nodiscard]] bool can_send_datagram(http_stream_id stream_id) const noexcept {
-        if (connection_error_ || !enable_h3_datagram_ || !peer_settings_ || !peer_settings_->h3_datagram_ || (stream_id & 3U) != 0) {
+        if (connection_error_ || !local_settings_.enable_h3_datagram_ || !peer_settings_ || !peer_settings_->h3_datagram_ || (stream_id & 3U) != 0) {
             return false;
         }
         const auto native_id = detail::try_http3_stream_id(stream_id);
@@ -479,8 +373,6 @@ public:
 
     void reject_received_message(stream_state& stream);
     void report_unprocessed(stream_state& stream, open_stream_halves open_halves);
-    [[nodiscard]] bool publish_received_response_head(stream_state& stream, detail::binary_response_head_decoder& decoder, bool stream_ended);
-    void finalize_request_head_section(stream_state& stream, detail::binary_request_head_decoder& decoder, bool stream_ended);
     void report_goaway_unprocessed(std::int64_t goaway_id);
     [[nodiscard]] http3_transport_status publish_peer_termination(std::int64_t stream_id, std::optional<http3_error_code> peer_error, http3_transport_action action, open_stream_halves remaining_open);
 
@@ -504,43 +396,29 @@ public:
     static int acked_stream_data_callback(nghttp3_conn*, std::int64_t stream_id, std::uint64_t bytes, void* user_data, void* stream_user_data) noexcept;
     static nghttp3_ssize read_body_callback(nghttp3_conn*, std::int64_t, nghttp3_vec* vectors, std::size_t vector_count, std::uint32_t* flags, void*, void* stream_user_data) noexcept;
 
-    struct head_content final {
-        bool ends_with_head_;
-        std::optional<std::uint64_t> content_length_{};
-    };
-
-    [[nodiscard]] http_submit_status submit_head(stream_state& stream, std::span<const nghttp3_nv> fields, head_content content);
-    [[nodiscard]] http_submit_status submit_request_head(http_stream_id stream_id, const http_request_head_view& request, std::span<const http_header> offer = {});
-    [[nodiscard]] tl::expected<stream_state*, http_response_head_error> response_submission_stream(http_stream_id stream_id, std::optional<http_status_code> final_status = std::nullopt) noexcept;
-    [[nodiscard]] static http_response_head_error head_error_from(http_submit_status status) noexcept;
+    using outbound_fields = detail::http_binary_field_section<nghttp3_nv, NGHTTP3_NV_FLAG_NEVER_INDEX, NGHTTP3_NV_FLAG_NO_COPY_NAME>;
     [[nodiscard]] std::uint64_t outbound_field_limit() const noexcept;
-    [[nodiscard]] std::optional<http_response_head_error> submit_final_response(stream_state& stream, const http_response& response, const detail::http_binary_response_head_plan& plan, std::optional<std::time_t> generated_date);
-    enum class content_submission_block : std::uint8_t {
-        closed,
-        expectation_pending,
-    };
-
-    [[nodiscard]] tl::expected<stream_state*, content_submission_block> content_submission_stream(std::int64_t stream_id);
-    [[nodiscard]] tl::expected<stream_state*, http_finish_status> finishable_stream(std::int64_t stream_id);
-    [[nodiscard]] http_finish_status finish_status_from(int result) noexcept;
-    [[nodiscard]] int resume_body_stream(stream_state& stream, bool resume_reader) noexcept;
-    [[nodiscard]] http_finish_status end_body_stream(stream_state& stream);
-    template <typename trailers_type>
-    [[nodiscard]] http_finish_status submit_trailers(http_stream_id stream_id, const trailers_type& trailers);
+    [[nodiscard]] http_submit_status submit_request_head(http_stream_id stream_id, const http_request_head_view& request, std::span<const http_header> offer = {});
+    [[nodiscard]] tl::expected<stream_state*, http_response_head_error> response_submission_stream(http_stream_id stream_id) noexcept;
+    [[nodiscard]] tl::expected<void, http_response_head_error> submit_interim_fields(stream_state& stream, std::span<const nghttp3_nv> fields);
+    [[nodiscard]] tl::expected<void, http_response_head_error> submit_response_fields(stream_state& stream, std::span<const nghttp3_nv> fields, http_stream_end end_stream);
+    [[nodiscard]] tl::expected<void, http_response_head_error> response_head_result(int result);
+    void schedule_response(stream_state& stream, const std::optional<http_priority_fields>& overrides);
+    [[nodiscard]] stream_state* find_outbound_stream(http_stream_id stream_id) noexcept;
+    [[nodiscard]] int resume_body_stream(stream_state& stream) noexcept;
+    [[nodiscard]] http_finish_status end_body_stream(stream_state& stream, std::span<const nghttp3_nv> trailers = {});
 
     http_connection_role role_;
     detail::http_received_data_target::owner credit_ledger_;
     std::optional<detail::http_c_library_memory> owned_memory_;
     detail::http_c_library_memory* memory_{nullptr};
     nghttp3_mem memory_table_{};
-    std::uint64_t max_field_section_size_;
-    std::size_t max_stream_output_bytes_;
+    const http3_settings local_settings_;
+    const http3_observers observers_;
     bool enable_connect_protocol_;
     bool own_data_events_;
-    bool enable_h3_datagram_;
-    http_request_target_policy request_target_policy_;
-    std::optional<http3_peer_settings> peer_settings_;
-    std::optional<http3_peer_settings> remembered_settings_;
+    std::optional<http3_wire_settings> peer_settings_;
+    std::optional<http3_wire_settings> remembered_settings_;
     // nghttp3 copies the vector descriptor but borrows the bytes until deletion.
     std::unique_ptr<std::uint8_t[]> initial_origin_payload_;
     std::unique_ptr<nghttp3_conn, conn_deleter> connection_;

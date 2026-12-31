@@ -543,18 +543,27 @@ template <std::ranges::input_range range_type>
     });
 }
 
+template <typename value_type, typename error_type>
+[[nodiscard]] bool rejected_with(const tl::expected<value_type, error_type>& result, error_type error) {
+    return !result && result.error() == error;
+}
+
+inline void apply_peer_header_limit(http2_connection& connection, std::uint32_t limit) {
+    ASSERT_EQ(feed_wire(connection, settings_frame(setting_payload(http2_setting_id::max_header_list_size, limit))), http2_feed_status::accepted);
+    ASSERT_TRUE(connection.peer_settings().has_value());
+    EXPECT_EQ(connection.peer_settings()->max_header_list_size_, limit);
+    EXPECT_EQ(drain_output(connection), make_frame(http2_frame_type::settings, flag_ack, 0));
+}
+
 [[nodiscard]] inline http_submit_status submit_buffered_response(http2_connection& server, http_stream_id stream_id, const http_response& response) {
-    tl::expected<http_buffered_response_write_plan, http_response_head_error> head = tl::unexpected(http_response_head_error::response_plan_mismatch);
-    for (const auto method : {http_known_method::get, http_known_method::post, http_known_method::options, http_known_method::head, http_known_method::put, http_known_method::delete_, http_known_method::patch, http_known_method::connect, http_known_method::unknown}) {
-        head = server.submit_response_head(stream_id, response, plan_buffered_http_response_write(method, response));
-        if (head || head.error() != http_response_head_error::response_plan_mismatch) {
-            break;
-        }
-    }
+    const auto head = server.submit_response_head(stream_id, response);
     if (!head) {
         const auto error = head.error();
         if (error == http_response_head_error::closed) {
             return http_submit_status::closed;
+        }
+        if (error == http_response_head_error::invalid_message) {
+            return http_submit_status::invalid_message;
         }
         if (error == http_response_head_error::peer_stream_limit_reached) {
             return http_submit_status::peer_stream_limit_reached;

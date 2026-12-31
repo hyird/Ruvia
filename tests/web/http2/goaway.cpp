@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -328,17 +329,58 @@ TEST(Ruvia, http2_handler_timeout_resets_only_the_stalled_stream) {
     EXPECT_EQ(body, "brief");
 }
 
-TEST(Ruvia, http2_request_body_and_write_timeouts_reset_only_the_stalled_stream) {
-    {
-        silent_peer_run run({.connection_scan_interval_ = 5ms, .request_body_timeout_ = 300ms}, request(1, "/upload", "POST") + data_frame(1, "a", false) + request(3, "/upload", "POST"));
-        const auto frames = run.send_until(data_frame(3, "b", false), true, [](const frame& f) {
-            return is_frame(f, ruvia::http2_frame_type::rst_stream, 1);
-        });
-        EXPECT_TRUE(reset_code(frames, 1) == 8U && reset_code(frames, 3) == 0xffffffffU);
-        asio::write(run.socket_, asio::buffer(data_frame(3, {}, true)));
-        run.expect_stream_end(3);
-        EXPECT_TRUE(run.state_.uploads_.load() == 1 && run.state_.uploaded_bytes_.load() != 0U);
-    }
+TEST(Ruvia, http2_immediate_upload_reset_does_not_block_sibling_or_connection_close) {
+    // The reset may arrive before dispatch or while the handler awaits more
+    // body bytes. Neither ordering may leave a live stream behind.
+    auto batch = request(1, "/upload", "POST") + data_frame(1, "partial", false);
+    append_frame(batch, ruvia::http2_frame_type::rst_stream, 0, 1, std::string_view("\0\0\0\x08", 4));
+    batch.append(request(3, "/brief"));
+    silent_peer_run run({}, batch);
+    run.expect_stream_end(3);
+    run.socket_.shutdown(asio::ip::tcp::socket::shutdown_send);
+    run.expect_round_trip_and_final(3, false);
+    EXPECT_EQ(run.state_.uploads_.load(), 0);
+}
+
+TEST(Ruvia, http2_body_deadlines_start_at_each_head_and_only_data_renews_inactivity) {
+    // Keep the connection in the active phase but let the last read age past
+    // a whole body timeout before opening two more streams.
+    silent_peer_run run({.connection_scan_interval_ = 5ms, .request_body_timeout_ = 300ms}, request(1, "/held"));
+    ruvia::test::wait_until([&run] {
+        return run.state_.entered_.load();
+    }, 3s);
+    std::this_thread::sleep_for(350ms);
+    const auto heads = request(3, "/upload", "POST") + request(5, "/upload", "POST");
+    const auto start = std::chrono::steady_clock::now();
+    asio::write(run.socket_, asio::buffer(heads));
+    const auto frames = run.send_until(data_frame(3, {}, false) + data_frame(5, "b", false), true, [](const frame& f) {
+        return is_frame(f, ruvia::http2_frame_type::rst_stream, 3);
+    });
+    EXPECT_GE(std::chrono::steady_clock::now() - start, 290ms);
+    EXPECT_EQ(reset_code(frames, 3), 8U);
+    ASSERT_EQ(reset_code(frames, 5), 0xffffffffU);
+    asio::write(run.socket_, asio::buffer(data_frame(5, {}, true)));
+    run.expect_stream_end(5);
+    EXPECT_EQ(run.state_.uploads_.load(), 1);
+    const auto sent = std::count_if(frames.begin(), frames.end(), [](const frame& f) {
+        return is_frame(f, ruvia::http2_frame_type::ping, 0) && (f.header_.flags_ & 0x1) != 0;
+    });
+    EXPECT_EQ(run.state_.uploaded_bytes_.load(), static_cast<std::size_t>(sent));
+    EXPECT_FALSE(run.state_.cancelled_.load());
+}
+
+TEST(Ruvia, http2_body_completion_deadline_bounds_a_continuous_upload) {
+    silent_peer_run run({.connection_scan_interval_ = 5ms, .request_body_timeout_ = std::nullopt, .body_completion_timeout_ = 300ms}, request(1, "/upload", "POST"));
+    const auto frames = run.send_until(data_frame(1, "a", false), true, [](const frame& f) {
+        return is_frame(f, ruvia::http2_frame_type::rst_stream, 1);
+    });
+    EXPECT_EQ(reset_code(frames, 1), 8U);
+    EXPECT_EQ(run.state_.uploads_.load(), 0);
+    asio::write(run.socket_, asio::buffer(request(3, "/brief")));
+    run.expect_stream_end(3);
+}
+
+TEST(Ruvia, http2_write_timeouts_reset_only_the_stalled_stream) {
     for (const bool trickle : {false, true}) {
         ruvia::server_config cfg{.connection_scan_interval_ = 5ms, .write_timeout_ = 300ms};
         if (trickle) {

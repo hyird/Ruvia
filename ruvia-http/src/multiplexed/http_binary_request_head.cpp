@@ -166,14 +166,14 @@ http_submit_status binary_request_plan::prepare(std::uint64_t limit, http_reques
     return prepare_fields(budget, content) ? http_submit_status::accepted : invalid;
 }
 
-bool binary_request_plan::prepare_push(http_request_target_policy target_policy) noexcept {
+bool binary_request_plan::prepare_push(std::uint64_t limit, http_request_target_policy target_policy) noexcept {
     if ((method_ != http_known_method::get && method_ != http_known_method::head) || request_.protocol_ || !request_.content_.without_content()) {
         return false;
     }
     if (!authority_) {
         authority_.emplace();
     }
-    return prepare(max_http_header_bytes, target_policy, http_submit_status::accepted) == http_submit_status::accepted;
+    return prepare(limit, target_policy, http_submit_status::accepted) == http_submit_status::accepted;
 }
 
 bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http_request_content_indication content) noexcept {

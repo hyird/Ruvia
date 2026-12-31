@@ -143,7 +143,7 @@ TEST(Ruvia, http2_interleaved_uploads_large_frame_and_empty_end_gating) {
     {
         constexpr std::uint32_t frame_size = 65536;
         constexpr ruvia::http_stream_id id = 0x7fffffffU;
-        auto server = ruvia::http2_connection::server({.initial_window_size_ = frame_size, .max_frame_size_ = frame_size});
+        auto server = ruvia::http2_connection::server({.settings_ = {.initial_window_size_ = frame_size, .max_frame_size_ = frame_size}});
         (void)ruvia::test::drain_output(server);
         const std::string payload(frame_size, 'x');
         const auto large_wire = client_preface() + make_frame(ruvia::http2_frame_type::settings, flag_ack, 0) + make_frame(ruvia::http2_frame_type::headers, flag_end_headers, id, request_block("POST", "/")) + make_frame(ruvia::http2_frame_type::data, flag_end_stream, id, payload);
@@ -289,7 +289,7 @@ TEST(Ruvia, http2_public_concurrency_limits_and_held_credit_capacity) {
     }
     // 3. Closed streams with held credit count toward local stream capacity and block drained().
     {
-        http2_pair peers({.max_concurrent_streams_ = 1});
+        http2_pair peers({.settings_ = {.max_concurrent_streams_ = 1}});
         const ruvia::http_request_head_view req{.authority_ = "example.test"};
         std::array<std::optional<ruvia::http_received_data_credit>, 4> credits;
         for (auto& credit : credits) {
@@ -320,7 +320,7 @@ TEST(Ruvia, http2_public_concurrency_limits_and_held_credit_capacity) {
 TEST(Ruvia, http2_public_lowered_peer_stream_limit_and_goaway_do_not_reopen) {
     // 1. Lowering peer max_concurrent_streams 2 -> 1 preserves open/half-closed streams; raising to 2 reopens.
     {
-        http2_pair peers({}, {.max_concurrent_streams_ = 2});
+        http2_pair peers({}, {.settings_ = {.max_concurrent_streams_ = 2}});
         const ruvia::http_request_head_view req{.authority_ = "example.test"};
         ASSERT_EQ(peers.client_.submit_request_head(req), submission{1U});
         ASSERT_EQ(peers.client_.submit_request_head({.method_ = "POST", .authority_ = "example.test", .target_ = "/upload", .content_ = ruvia::http_request_content_plan::streaming()}), submission{3U});
@@ -347,7 +347,7 @@ TEST(Ruvia, http2_public_lowered_peer_stream_limit_and_goaway_do_not_reopen) {
     }
     // 2. Raising peer limit from 0 after GOAWAY does not reopen submissions.
     {
-        http2_pair peers({}, {.max_concurrent_streams_ = 2});
+        http2_pair peers({}, {.settings_ = {.max_concurrent_streams_ = 2}});
         const ruvia::http_request_head_view req{.authority_ = "example.test"};
         ASSERT_EQ(peers.send_request(req), 1U);
         drain_events(peers.server_);

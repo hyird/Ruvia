@@ -164,7 +164,7 @@ asio::awaitable<void> serve_h2_connect_peer(asio::ip::tcp::socket socket, const 
                     ruvia::http_response ok;
                     ok.status(ruvia::http_status::ok);
                     ok.header("capsule-protocol", "?1");
-                    EXPECT_EQ(conn.submit_connect_response_head(head->stream_id(), ok), ruvia::http_submit_status::accepted);
+                    EXPECT_TRUE(conn.submit_connect_response_head(head->stream_id(), ok).has_value());
                     on_event(conn, *ev);
                     req.emplace(std::move(*head));
                 } else {

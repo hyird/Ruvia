@@ -97,34 +97,17 @@ private:
     std::size_t observer_depth_{0};
 };
 
-struct http2_local_settings final {
-    std::uint32_t header_table_size_{4096};
-    std::uint32_t max_concurrent_streams_{128};
-    std::uint32_t initial_window_size_{1024 * 1024};
-    std::uint32_t max_frame_size_{http2_default_max_frame_size};
-    std::uint32_t max_header_list_size_{static_cast<std::uint32_t>(max_http_header_bytes)};
-    std::uint32_t enable_connect_protocol_{1};
-};
-
-struct http2_observer_options final {
-    http2_frame_observer frame_observer_{nullptr};
-    http2_header_observer header_observer_{nullptr};
-    void* observer_context_{nullptr};
-};
-
+// Synchronous factory view. Role-only capabilities cannot be supplied to
+// the other public factory; the engine never retains the borrowed options.
 struct http2_engine_options final {
-    http2_local_settings settings_{};
-    http2_observer_options observers_{};
-    std::uint32_t max_non_progress_frames_{1000};
-    http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};
-    http_codec_memory* memory_{nullptr};
-    std::size_t max_native_memory_bytes_{(std::numeric_limits<std::size_t>::max)()};
+    http_connection_role role_;
+    const http2_settings& settings_;
+    const http2_observers& observers_;
+    const http_codec_memory_options& memory_;
+    bool enable_connect_protocol_{false};
     bool enable_push_{false};
     bool receive_origin_advertisements_{false};
-    bool receive_frame_metadata_{false};
 };
-
-void validate_http2_engine_options(const http2_engine_options& options);
 
 class http2_stream_table final {
 public:
@@ -197,7 +180,7 @@ private:
 // The local SETTINGS frame of the connection preface. Only a client may
 // advertise ENABLE_PUSH=1 (RFC 9113 §6.5.2), and only a server may advertise
 // ENABLE_CONNECT_PROTOCOL (RFC 8441 §3).
-[[nodiscard]] inline std::size_t http2_local_settings_entries(http_connection_role role, bool enable_push, const http2_local_settings& settings, std::array<nghttp2_settings_entry, 8>& out) noexcept {
+[[nodiscard]] inline std::size_t http2_local_settings_entries(http_connection_role role, bool enable_push, bool enable_connect, const http2_settings& settings, std::array<nghttp2_settings_entry, 8>& out) noexcept {
     std::size_t count = 0;
     out[count++] = {NGHTTP2_SETTINGS_HEADER_TABLE_SIZE, settings.header_table_size_};
     out[count++] = {NGHTTP2_SETTINGS_ENABLE_PUSH, enable_push ? 1U : 0U};
@@ -206,7 +189,7 @@ private:
     out[count++] = {NGHTTP2_SETTINGS_MAX_FRAME_SIZE, settings.max_frame_size_};
     out[count++] = {NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, settings.max_header_list_size_};
     if (role == http_connection_role::server) {
-        out[count++] = {NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL, settings.enable_connect_protocol_};
+        out[count++] = {NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL, enable_connect ? 1U : 0U};
     }
     out[count++] = {NGHTTP2_SETTINGS_NO_RFC7540_PRIORITIES, 1};
     return count;
@@ -358,10 +341,10 @@ private:
 // fingerprinting observers without coupling the core engine to payload parsing.
 class http2_wire_observer final {
 public:
-    http2_wire_observer(http2_frame_observer frame_observer, http2_header_observer header_observer, void* context) noexcept :
-        frame_observer_(frame_observer),
-        header_observer_(header_observer),
-        context_(context) {}
+    explicit http2_wire_observer(const http2_observers& observers) noexcept :
+        frame_observer_(observers.frame_observer_),
+        header_observer_(observers.header_observer_),
+        context_(observers.context_) {}
 
     [[nodiscard]] bool observes_frames() const noexcept {
         return frame_observer_ != nullptr;
@@ -375,7 +358,7 @@ public:
 
 private:
     void observe_frame_payload(std::string_view input) noexcept;
-    void emit_header(http2_header_observation_phase phase, std::string_view name = {}, std::string_view value = {}) noexcept;
+    void emit_header(http_field_observation_phase phase, std::string_view name = {}, std::string_view value = {}) noexcept;
 
     http2_frame_observer frame_observer_{nullptr};
     http2_header_observer header_observer_{nullptr};

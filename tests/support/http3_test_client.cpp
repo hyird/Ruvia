@@ -281,14 +281,16 @@ struct http3_test_client::impl final {
         tls_(ca_file, server_name_, resumption, early_data),
         input_(64 * 1024) {
         connection_.emplace(http3_quic_connection::client({
-            .configure_crypto_callbacks_ = install_http3_quic_client_crypto_callbacks,
-            .owner_callbacks_ = {.get_new_connection_id_ = http3_test_new_connection_id, .handshake_completed_ = handshake_complete, .handshake_confirmed_ = handshake_confirmed},
-            .source_connection_id_ = http3_test_random_connection_id(16),
-            .destination_connection_id_ = http3_test_random_connection_id(18),
-            .initial_path_ = path(),
-            .initial_timestamp_ = quic_now(),
-            .callback_context_ = this,
-            .http3_ = {.max_stream_output_bytes_ = max_stream_output_bytes, .enable_h3_datagram_ = datagrams},
+            .transport_ = {
+                .configure_crypto_callbacks_ = install_http3_quic_client_crypto_callbacks,
+                .owner_callbacks_ = {.get_new_connection_id_ = http3_test_new_connection_id, .handshake_completed_ = handshake_complete, .handshake_confirmed_ = handshake_confirmed},
+                .source_connection_id_ = http3_test_random_connection_id(16),
+                .destination_connection_id_ = http3_test_random_connection_id(18),
+                .initial_path_ = path(),
+                .initial_timestamp_ = quic_now(),
+                .callback_context_ = this,
+            },
+            .http3_ = {.settings_ = {.max_stream_output_bytes_ = max_stream_output_bytes, .enable_h3_datagram_ = datagrams}},
         }));
         tls_.bind(*connection_);
         early_attempted_ = early_data && resumption != nullptr && resumption->permits_early_data();
@@ -589,7 +591,7 @@ struct http3_test_client::impl final {
         return fields;
     }
 
-    [[nodiscard]] http3_peer_settings peer_settings() {
+    [[nodiscard]] http3_wire_settings peer_settings() {
         wait_or_throw([this] {
             return connection_->http3().peer_settings().has_value();
         }, "HTTP/3 peer SETTINGS did not arrive");
@@ -742,7 +744,7 @@ std::string http3_test_client::receive_datagram(http_stream_id stream_id) {
     return payload;
 }
 
-http3_peer_settings http3_test_client::peer_settings() {
+http3_wire_settings http3_test_client::peer_settings() {
     return impl_->peer_settings();
 }
 std::uint16_t http3_test_client::local_port() const {

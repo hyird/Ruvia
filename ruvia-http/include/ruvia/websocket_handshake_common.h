@@ -16,8 +16,6 @@
 
 namespace ruvia {
 
-class http2_connection;
-class http3_connection;
 class http_response;
 
 // Server handshake policy shared by HTTP/1.1 Upgrade and RFC 8441 Extended
@@ -106,7 +104,8 @@ private:
     std::size_t size_{0};
 };
 
-class http2_engine;
+template <typename connection_type>
+class http_stream_submission;
 
 }  // namespace detail
 
@@ -128,9 +127,8 @@ public:
     }
 
 private:
-    friend class http2_connection;
-    friend class detail::http2_engine;
-    friend class http3_connection;
+    template <typename connection_type>
+    friend class detail::http_stream_submission;
     websocket_extended_connect_negotiation(std::string subprotocol, websocket_compression compression) noexcept :
         subprotocol_(std::move(subprotocol)),
         compression_(compression) {}

@@ -124,7 +124,7 @@ public:
             }
             ++field_count;
         }
-        const auto date = prepare_date(response_has_known_header(headers, response_header_date) ? std::nullopt : generated_date);
+        const auto date = prepare_date(generated_date, response_has_known_header(headers, response_header_date));
         if (!date.empty()) {
             if (!section_size.add("date", date)) {
                 return false;
@@ -171,17 +171,16 @@ public:
             return false;
         }
         binary_field_names names;
+        bool has_date = false;
         for (const auto& field : headers) {
             const auto& classification = validate_websocket_response_header(field);
             if (!section_size.add(field.name(), field.value())) {
                 return false;
             }
             names.record(classification);
-            if (classification.response_bit_ == response_header_date) {
-                generated_date.reset();
-            }
+            has_date = has_date || classification.response_bit_ == response_header_date;
         }
-        const auto date = prepare_date(generated_date);
+        const auto date = prepare_date(generated_date, has_date);
         const auto field_count = headers.size() + static_cast<std::size_t>(!date.empty()) + static_cast<std::size_t>(!subprotocol.empty()) + static_cast<std::size_t>(!extensions.empty());
         if (field_count > max_http_header_fields || (!date.empty() && !section_size.add("date", date))) {
             return false;
@@ -218,8 +217,8 @@ public:
     }
 
 private:
-    [[nodiscard]] std::string_view prepare_date(std::optional<std::time_t> generated_date) & noexcept RUVIA_LIFETIMEBOUND {
-        if (!generated_date) {
+    [[nodiscard]] std::string_view prepare_date(std::optional<std::time_t> generated_date, bool has_date) & noexcept RUVIA_LIFETIMEBOUND {
+        if (has_date || !generated_date) {
             return {};
         }
         date_ = format_http_date(*generated_date);

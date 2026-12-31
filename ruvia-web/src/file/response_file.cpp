@@ -8,6 +8,7 @@
 #include <cstring>
 #include <exception>
 #include <new>
+#include <stdexcept>
 #include <string_view>
 #include <system_error>
 #include <utility>
@@ -474,6 +475,18 @@ task<response_body_chunk> response_file_source::next(std::size_t max_bytes, oper
             co_return response_body_chunk::data(bytes, segment.shared());
         }
     }
+}
+
+task<bool> response_file_source::validate_empty_tail() {
+    // A cancelled read may leave the entire read state with a pool job.
+    // Keep the last payload here; empty ranges need no read buffer.
+    auto payload = std::move(state_.buffer_);
+    const auto tail = co_await next();
+    state_.buffer_ = std::move(payload);
+    if (tail.kind() == response_body_chunk::kind_type::data) {
+        throw std::logic_error("response source exceeds its framed length");
+    }
+    co_return tail.kind() == response_body_chunk::kind_type::end;
 }
 
 std::string_view response_file_source::take_next_memory() noexcept {

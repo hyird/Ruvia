@@ -49,4 +49,11 @@ private:
     http_codec_allocation_callbacks callbacks_;
 };
 
+// One connection's native allocation ceiling, optionally charged against a
+// longer-lived shared budget. QUIC and its HTTP/3 codec use one ceiling.
+struct http_codec_memory_options final {
+    http_codec_memory* budget_{nullptr};
+    std::size_t max_bytes_{(std::numeric_limits<std::size_t>::max)()};
+};
+
 }  // namespace ruvia

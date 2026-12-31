@@ -22,6 +22,8 @@
 #include <tl/expected.hpp>
 
 #include "client/exchange/http_client_request_storage.h"
+#include "client/http2/http2_client_stream.h"
+#include "client/http3/http3_client_stream.h"
 #include "client/pool/http_client_pool.h"
 #include "client/response/http_client_response_state.h"
 #include "ruvia/borrowed_text.h"
@@ -801,7 +803,11 @@ tl::expected<void, http_client_failure> http_client_response::reprioritize(http_
         return tl::unexpected(http_client_failure::from_error(state_value.make_response_error(make_error_code(http_client_errc::closing), "response transport is retired")));
     }
     try {
-        state_value.pool_->reprioritize(state_value, priority);
+        if (!state_value.visit_stream([priority](auto& stream) {
+            stream.reprioritize(priority);
+        })) {
+            throw http_client_error(make_error_code(http_client_errc::protocol_unavailable), "priority updates require HTTP/2 or HTTP/3");
+        }
         return {};
     } catch (const http_client_error& error) {
         return tl::unexpected(http_client_failure::from_error(error));
@@ -843,9 +849,15 @@ void detail::http_client_response_state::release_reference() noexcept {
 }
 
 void detail::http_client_response_state::notify_producer_space() noexcept {
-    if (transport() == http_client_response_transport::http1) {
+    if (uses_http1()) {
         attempt().space_signal().notify();
     }
+}
+
+void detail::http_client_response_state::release_response_credit() noexcept {
+    visit_stream([](auto& stream) noexcept {
+        stream.release_credit();
+    });
 }
 
 void detail::http_client_response_state::rethrow_response_failure() const {
@@ -1107,9 +1119,7 @@ void detail::http_client_response_state::promote_pending_body(std::optional<std:
         if (collection_limit || body_.pending_.empty()) {
             return;
         }
-        if (pool_ != nullptr) {
-            pool_->release_response_data(*this);
-        }
+        release_response_credit();
         body_.buffered_.swap(body_.pending_);
         notify_producer_space();
         return;
@@ -1140,9 +1150,7 @@ void detail::http_client_response_state::promote_pending_body(std::optional<std:
         rethrow_response_failure();
     }
     if (body_.pending_.empty() && !body_.content_decoder_->has_pending_work()) {
-        if (pool_ != nullptr) {
-            pool_->release_response_data(*this);
-        }
+        release_response_credit();
         notify_producer_space();
     }
 }
@@ -1334,8 +1342,8 @@ task<tl::expected<result_type, http_client_failure>> detail::http_client_respons
             };
             const collection_limit_guard reset_collection_limit(state_value.body_.collection_limit_);
             while (!state_value.receive_complete() && !state_value.exceeds_body_limit(effective_limit) && !state_value.read_interrupted() && !deadline.expired()) {
-                if (state_value.pool_ != nullptr && (!state_value.body_.content_decoder_ || (state_value.body_.pending_offset_ == state_value.body_.pending_.size() && !state_value.has_pending_decoder_work()))) {
-                    state_value.pool_->release_response_data(state_value);
+                if (!state_value.body_.content_decoder_ || (state_value.body_.pending_offset_ == state_value.body_.pending_.size() && !state_value.has_pending_decoder_work())) {
+                    state_value.release_response_credit();
                 }
                 state_value.notify_producer_space();
                 co_await state_value.body_signal_.wait();

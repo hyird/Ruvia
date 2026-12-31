@@ -22,15 +22,12 @@
 #include <openssl/ssl.h>
 
 #include "context/context_access.h"
-#include "context/http_request_admission.h"
-#include "file/response_file.h"
 #include "routing/route_table.h"
 #include "ruvia/detail/indexed_stream_table.h"
 #include "ruvia/http3_quic_connection.h"
 #include "ruvia/http3_quic_tls.h"
 #include "ruvia/http_request_body_failure.h"
 #include "ruvia/inbound_buffer.h"
-#include "ruvia/outbound_bytes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
@@ -47,37 +44,15 @@
 #include "transport/quic/http3_quic_driver.h"
 #include "transport/tls/tls_server.h"
 
-// One HTTP/3 connection on the worker that accepted it: its request streams,
-// buffered response writer and QUIC/HTTP/3 session driver.
+// One HTTP/3 connection and its request streams on the accepting worker.
 namespace ruvia::detail {
 
-// Web-side state of one HTTP/3 request stream. The QUIC/HTTP/3 core owns
-// framing, QPACK and flow control; to the request stream state shared with
-// HTTP/2 this adds what HTTP/3 alone needs: the validated head it owns, a
-// tunnel's stored HTTP Datagrams, dispatch deferred until the handshake
-// completed (0-RTT), and the abort/close lifecycle of the QUIC stream.
+// Before authentication the stream table owns bounded 0-RTT input without
+// a handler. QUIC also tracks datagrams and outstanding local packet writes.
 class http3_stream final : public multiplexed_request_stream_state {
 public:
-    http3_stream(http_stream_request_head_event&& head, const route_table& routes, bool request_stream, inbound_buffer_account* inbound = nullptr) noexcept :
-        multiplexed_request_stream_state(inbound),
-        head_(std::move(head)),
-        inbound_(inbound) {
-        (void)select_route(routes, request_stream, head_);
-    }
-
-    [[nodiscard]] http_stream_id id() const noexcept {
-        return head_.stream_id();
-    }
-    [[nodiscard]] const http_stream_request_head_event& head() const& noexcept RUVIA_LIFETIMEBOUND {
-        return head_;
-    }
-    const http_stream_request_head_event& head() const&& = delete;
-    void defer_dispatch() noexcept {
-        dispatch_pending_ = true;
-    }
-    [[nodiscard]] bool dispatch_pending() const noexcept {
-        return dispatch_pending_ && !dispatched();
-    }
+    http3_stream(http_stream_request_head_event&& head, multiplexed_session& session) noexcept :
+        multiplexed_request_stream_state(std::move(head), session) {}
 
     // HTTP Datagrams of a tunnel (RFC 9297) waiting for its reader, their
     // heap capacity charged to the inbound budget like body storage. One that
@@ -88,7 +63,7 @@ public:
         if (!datagrams_.can_push(payload.size(), byte_limit)) {
             return;
         }
-        inbound_buffer_reservation reservation(inbound_);
+        inbound_buffer_reservation reservation(&session_.inbound_buffers_);
         try {
             // A datagram arrives whole. Precharge before copying, then
             // account for any capacity the string added beyond its size.
@@ -111,26 +86,12 @@ public:
         return datagrams_.take_payload();
     }
 
-    // The handler finished or the stream was abandoned: body content and
-    // stored datagrams go back to the inbound budget. True when receive
-    // credit returned with them.
-    bool discard_inbound() noexcept {
-        datagrams_.clear();
-        return discard_body();
-    }
-
-    // The request content ended (the peer's FIN, or no content at all).
-    void mark_request_ended() noexcept {
-        body_queue().mark_ended();
-        mark_request_body_closed();
-    }
-    [[nodiscard]] bool request_ended() const noexcept {
-        return body_queue().ended();
-    }
-
-    // The peer reset the stream, or this side did: no response byte may follow.
+    // A reset releases unread credit immediately, but must not invalidate
+    // a chunk still borrowed by the handler.
     void mark_aborted() noexcept {
         aborted_ = true;
+        discard_unread_body();
+        datagrams_.clear();
         if (auto* stream_signal = signal()) {
             stream_signal->stop();
         }
@@ -142,14 +103,6 @@ public:
     // peer's other direction already did.
     [[nodiscard]] bool note_peer_abandoned() noexcept {
         return !std::exchange(peer_abandoned_, true);
-    }
-
-    // The QUIC stream closed in both directions.
-    void mark_closed() noexcept {
-        closed_ = true;
-    }
-    [[nodiscard]] bool closed() const noexcept {
-        return closed_;
     }
 
     // Track buffered and streaming responses from head submission, not just
@@ -170,82 +123,17 @@ public:
     std::shared_ptr<http3_datagram_writes> writes_;
 #endif
 
-    void mark_handler_done() noexcept {
-        handler_done_ = true;
-    }
-    [[nodiscard]] bool handler_done() const noexcept {
-        return handler_done_;
-    }
-
 private:
-    http_stream_request_head_event head_;
-    inbound_buffer_account* inbound_;
     http3_datagram_queue<inbound_buffer_reservation> datagrams_;
     bool aborted_{false};
-    bool closed_{false};
     bool peer_abandoned_{false};
-    bool handler_done_{false};
-    bool dispatch_pending_{false};
     bool response_write_pending_{false};
-};
-
-}  // namespace ruvia::detail
-
-namespace ruvia {
-class http_response;
-class http_buffered_response_write_plan;
-}  // namespace ruvia
-
-namespace ruvia::detail {
-
-class http3_stream;
-class response_stream_state;
-enum class http3_data_write_status : std::uint8_t {
-    completed,
-    // The stream was reset (by either side) or stopped.
-    stream_aborted,
-    // The connection ended.
-    terminated,
-};
-
-// Submits all of `bytes` as DATA of a stream, at most the stream's output
-// budget at a time (http3_connection::submit_data): when the budget is
-// spent it waits for the peer's acknowledgements, timed by the session
-// against write_timeout_. A Content-Length overrun throws std::length_error.
-// A shared owner, when present, backs the entire view through this operation.
-[[nodiscard]] task<http3_data_write_status> write_http3_stream_data(http3_session& session, http_stream_id stream_id, multiplexed_stream_signal& signal, std::string_view bytes, const shared_bytes* shared = nullptr);
-
-// Writes a buffered or file response on one request stream: the head with its
-// write plan's Content-Length, then the content within the stream's output
-// budget. A file body is opened and validated before the head without being
-// read; each later chunk is read only once output budget is free, at most that
-// much, while holding one of multiplexed_file_read_slots through its submission. A
-// stream it cannot complete is reset through the session.
-class http3_buffered_response_writer final {
-public:
-    http3_buffered_response_writer(http3_session& session, response_file_io file_io);
-
-    http3_buffered_response_writer(const http3_buffered_response_writer&) = delete;
-    http3_buffered_response_writer& operator=(const http3_buffered_response_writer&) = delete;
-    http3_buffered_response_writer(http3_buffered_response_writer&&) = delete;
-    http3_buffered_response_writer& operator=(http3_buffered_response_writer&&) = delete;
-
-    [[nodiscard]] bool try_write_prepared_sync(http_stream_id stream_id, http_response& response, http_buffered_response_write_plan write_plan, std::optional<std::string_view>& remaining_body, std::optional<http_status_code>& committed_status);
-    [[nodiscard]] task<multiplexed_buffered_response_write_result> finish_remaining_body(http_stream_id stream_id, std::string_view remaining_body, http_status_code committed_status);
-    [[nodiscard]] task<multiplexed_buffered_response_write_result> write(http_stream_id stream_id, http_response& response, http_buffered_response_write_plan write_plan, response_stream_state* state = nullptr);
-
-private:
-    [[nodiscard]] bool stream_ended(http_stream_id stream_id) noexcept;
-
-    http3_session& session_;
-    response_file_io file_io_;
-    multiplexed_file_read_limiter file_reads_;
 };
 
 struct http3_worker_services;
 
 // Per-stream DATA a connection holds between submission and the peer's
-// acknowledgement (http3_quic_server_http_options::max_stream_output_bytes_).
+// acknowledgement (http3_settings::max_stream_output_bytes_).
 inline constexpr std::size_t http3_stream_output_bytes = 256 * 1024;
 // Largest UDP payload this server sends: fits a 1500-byte Ethernet MTU behind
 // IPv6, UDP and common tunnel headers, without path MTU discovery.
@@ -287,20 +175,17 @@ public:
     // cancelled, no closing period. The scanner's close action.
     void close_now() noexcept;
 
-    // Stream I/O for the response writers, the streaming sink and the request
-    // body reader of this connection's handlers.
+    struct dispatch_adapter;
     [[nodiscard]] http3_quic_connection& quic() noexcept {
         return *connection_;
     }
     [[nodiscard]] const http3_connection& http3() const noexcept {
         return connection_->http3();
     }
-    [[nodiscard]] http3_buffered_response_writer& writer() & noexcept RUVIA_LIFETIMEBOUND {
-        return buffered_response_writer_;
-    }
     [[nodiscard]] http3_stream* find_stream(http_stream_id stream_id) noexcept;
     // Queues the stream's output for the writer.
     void wake_writer() noexcept;
+    void set_inactivity_phase() noexcept;
     // Abandons both directions of a request stream (RFC 9114 §4.1.1) and
     // stops every wait of its handler.
     void reset_stream(http_stream_id stream_id, http3_error_code error) noexcept;
@@ -336,21 +221,15 @@ private:
     void dispatch_events();
     void start_application();
     void on_request_head(http_stream_request_head_event& event);
-    void on_data(http_stream_data_event& event);
     void on_datagram(const http3_datagram_event& event);
-    void on_message_end(http_stream_message_end_event& event);
-    void on_tunnel_end(const http_stream_tunnel_end_event& tunnel_end);
-    void on_stream_end(http_stream_id stream_id);
     void on_stream_abort(const http3_transport_action_event& event) noexcept;
     void on_stream_close(const http_stream_closed_event& event) noexcept;
     void wake_output_waiters() noexcept;
 
     // Requests.
-    [[nodiscard]] bool admit_stream(http_stream_id stream_id);
-    [[nodiscard]] task<void> dispatch_one(http_stream_id stream_id);
-    void finish_stream_handler(http_stream_id stream_id) noexcept;
-    void remove_stream_if_done(http_stream_id stream_id) noexcept;
-    void set_inactivity_phase() noexcept;
+    void admit_stream(http3_stream& stream) noexcept;
+    void finish_stream_handler(http3_stream& stream) noexcept;
+    void remove_stream(http_stream_id stream_id) noexcept;
     void expire_stream_deadlines(std::int64_t now_ms) noexcept;
 
     // Output and timers.
@@ -394,22 +273,15 @@ private:
     std::array<std::byte, http3_max_datagram_bytes> datagram_bytes_{};
     std::string client_certificate_;
     std::optional<tls_served_certificate> served_certificate_;
-    inbound_buffer_account& inbound_buffers_;
+    connection_scanner::entry scanner_entry_;
+    multiplexed_session session_;
     std::optional<connection_context_services> base_services_;
-    http_request_admission_policy admission_policy_;
-    multiplexed_session_termination termination_;
     worker_signal write_signal_;
-    worker_signal handler_finished_;
-    // Declared after the inbound buffers their bodies borrow.
     http3_stream_table streams_;
-    http3_buffered_response_writer buffered_response_writer_;
-    std::size_t active_handler_tasks_{0};
-    std::size_t accepted_request_heads_{0};
     // Rapid Reset (CVE-2023-44487), as HTTP/2 counts it: request streams the
     // peer abandoned against responses this connection completed.
     std::uint64_t peer_reset_streams_{0};
     std::uint64_t completed_responses_{0};
-    std::size_t tunnel_streams_{0};
     lifecycle_type lifecycle_{lifecycle_type::open};
     std::optional<connection_scanner::phase> inactivity_phase_{};
     bool drain_begun_{false};
@@ -419,7 +291,6 @@ private:
     bool datagram_output_blocked_{false};
     // The deadline the expiry timer is armed for, in ngtcp2 time.
     ngtcp2_tstamp armed_expiry_{UINT64_MAX};
-    connection_scanner::entry scanner_entry_;
     std::optional<connection_scanner::guard> scanner_guard_;
     connection_scanner::periodic_check_registration scanner_checks_;
     // Declared last: unregistered before the state their completions touch.

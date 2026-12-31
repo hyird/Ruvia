@@ -175,7 +175,9 @@ task<std::unique_ptr<http3_client_connection::session>> http3_client_connection:
         co_return nullptr;
     }
     active_session->race_signal_ = &scheduler_.signal();
-    while (active_session->open_ && !active_session->has_no_streams() && !reason_ && !response.flags_.abandoned_) {
+    // Closing the socket does not retire an exchange suspended on a worker
+    // signal. Its stream owner must detach before the session can be moved.
+    while (!active_session->streams_.empty() && !reason_ && !response.flags_.abandoned_) {
         co_await scheduler_.signal().wait();
     }
     if (reason_ || response.flags_.abandoned_ || stop.stop_requested()) {
@@ -284,7 +286,7 @@ task<void> http3_client_connection::select_endpoint(bool allow_early, client_exc
         co_return;
     }
     unlink_idle();
-    if (session_ && session_->has_no_streams() && allow_early && race.pool_.config().http3_.enable_early_data_) {
+    if (session_ && session_->streams_.empty() && allow_early && race.pool_.config().http3_.enable_early_data_) {
         if (const auto* ticket = tls_.find(route_); ticket != nullptr && ticket->session_ && ticket->endpoint_) {
             session_->connect_endpoint_ = *ticket->endpoint_;
             co_return;
@@ -321,7 +323,7 @@ task<void> http3_client_connection::select_endpoint(bool allow_early, client_exc
     std::unique_ptr<session> retained;
     std::exception_ptr failure;
     try {
-        if (session_ && (!session_->has_no_streams() || session_->io_tasks_ != 0 || session_->borrowed_operations_ != 0)) {
+        if (session_ && (!session_->streams_.empty() || session_->io_tasks_ != 0 || session_->borrowed_operations_ != 0)) {
             arm_timeout(deadlines.active_deadline());
         }
         retained = co_await race.retire_session(session_, stop, response);

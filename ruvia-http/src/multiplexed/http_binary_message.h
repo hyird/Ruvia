@@ -12,6 +12,8 @@
 #include <utility>
 #include <variant>
 
+#include <tl/expected.hpp>
+
 #include "fields/http_field_kind.h"
 #include "fields/http_field_text.h"
 #include "fields/http_field_validation.h"
@@ -121,86 +123,6 @@ struct binary_trailer_decoder final {
     }
 };
 
-// RFC 9110 §10.1.1: only 100 (or the caller's timeout) releases pending
-// content. A final response closes the gate only if the content still waits.
-class http_request_continue_gate final {
-public:
-    void begin(http_client_request_expectation expectation) noexcept {
-        state_ = expectation == http_client_request_expectation::continue_ ? state_type::awaiting_continue : state_type::open;
-    }
-
-    [[nodiscard]] bool open() const noexcept {
-        return state_ == state_type::open;
-    }
-
-    [[nodiscard]] bool pending() const noexcept {
-        return state_ == state_type::awaiting_continue;
-    }
-
-    [[nodiscard]] bool canceled() const noexcept {
-        return state_ == state_type::canceled;
-    }
-
-    [[nodiscard]] http_request_content_release_status release() noexcept {
-        if (!pending()) {
-            return http_request_content_release_status::not_pending;
-        }
-        state_ = state_type::open;
-        return http_request_content_release_status::released;
-    }
-
-    [[nodiscard]] std::optional<http_client_request_content_signal> on_informational(http_status_code status) noexcept {
-        if (status == http_status::continue_ && release() == http_request_content_release_status::released) {
-            return http_client_request_content_signal::continue_;
-        }
-        return std::nullopt;
-    }
-
-    [[nodiscard]] std::optional<http_client_request_content_signal> on_final() noexcept {
-        if (!pending()) {
-            return std::nullopt;
-        }
-        state_ = state_type::canceled;
-        return http_client_request_content_signal::exchange_complete;
-    }
-
-private:
-    enum class state_type : std::uint8_t {
-        open,
-        awaiting_continue,
-        canceled,
-    };
-
-    state_type state_{state_type::open};
-};
-
-// Stream phases decide whether DATA is allowed. This budget only tracks the
-// length of an open send half. UINT64_MAX is also a valid exact length.
-class http_local_content_state final {
-public:
-    explicit constexpr http_local_content_state(std::optional<std::uint64_t> length = std::nullopt) noexcept :
-        remaining_(length.value_or((std::numeric_limits<std::uint64_t>::max)())),
-        exact_(length.has_value()) {}
-
-    // Validate the entire offer before flow control selects a prefix. Only
-    // commit the bytes accepted by the transport; the suffix may be retried.
-    [[nodiscard]] bool accepts(std::size_t bytes, http_stream_end end) const noexcept {
-        return bytes <= remaining_ && (!exact_ || !http_stream_ends(end) || bytes == remaining_);
-    }
-
-    void commit(std::size_t bytes) noexcept {
-        remaining_ -= bytes;
-    }
-
-    [[nodiscard]] bool length_complete() const noexcept {
-        return !exact_ || remaining_ == 0;
-    }
-
-private:
-    std::uint64_t remaining_;
-    bool exact_;
-};
-
 // Cross-field constraints only. Decoded :path syntax is already checked;
 // senders also check the origin-form grammar.
 [[nodiscard]] inline bool http_binary_request_path_matches_method_and_scheme(http_known_method method, std::string_view scheme, std::string_view path) noexcept {
@@ -229,6 +151,9 @@ private:
     std::size_t size_{0};
 };
 
+template <typename nv_type, std::uint8_t never_index_flag, std::uint8_t no_copy_name_flag>
+class http_binary_field_section;
+
 // One synchronous submission. The WebSocket offer precedes application
 // fields on the wire, but each stays in its original owner's storage.
 struct binary_request_plan final {
@@ -239,7 +164,7 @@ struct binary_request_plan final {
         authority_(request.authority_ ? std::optional(request.authority_->view()) : std::nullopt) {}
 
     [[nodiscard]] http_submit_status prepare(std::uint64_t limit, http_request_target_policy target_policy, http_submit_status extended_connect) noexcept;
-    [[nodiscard]] bool prepare_push(http_request_target_policy target_policy) noexcept;
+    [[nodiscard]] bool prepare_push(std::uint64_t limit, http_request_target_policy target_policy) noexcept;
 
     [[nodiscard]] std::string_view content_length() const& noexcept RUVIA_LIFETIMEBOUND {
         return {length_.data(), length_size_};
@@ -367,12 +292,16 @@ private:
     bool regular_seen_{false};
 };
 
-enum class http_remote_content_accounting_result : std::uint8_t {
-    deliver,
+// Non-delivery always returns credit to the transport, including a deliberate
+// discard (205 content or DATA arriving after a rejected CONNECT).
+enum class binary_data_rejection : std::uint8_t {
     discard,
     counter_overflow,
     invalid_message,
+    stream_closed,
 };
+
+using binary_data_delivery = tl::expected<http_stream_data_kind, binary_data_rejection>;
 
 // The head owns representation metadata. Only a content-bearing message
 // binds its DATA total to Content-Length (RFC 9113 §8.1.1 / RFC 9114 §4.1.2).
@@ -387,16 +316,19 @@ public:
         mode_(mode),
         exact_(mode != delivery::metadata_only && length.has_value()) {}
 
-    [[nodiscard]] http_remote_content_accounting_result account(std::size_t bytes) noexcept {
+    [[nodiscard]] binary_data_delivery account(std::size_t bytes) noexcept {
         if (bytes > limit_ - received_) {
             // HTTP/2 distinguishes counter overflow from a framing error.
             if (bytes > (std::numeric_limits<std::uint64_t>::max)() - received_) {
-                return http_remote_content_accounting_result::counter_overflow;
+                return tl::unexpected(binary_data_rejection::counter_overflow);
             }
-            return http_remote_content_accounting_result::invalid_message;
+            return tl::unexpected(binary_data_rejection::invalid_message);
         }
         received_ += bytes;
-        return mode_ == delivery::content ? http_remote_content_accounting_result::deliver : http_remote_content_accounting_result::discard;
+        if (mode_ != delivery::content) {
+            return tl::unexpected(binary_data_rejection::discard);
+        }
+        return http_stream_data_kind::message;
     }
 
     [[nodiscard]] constexpr http_message_content_semantics message_content_semantics() const noexcept {
@@ -466,9 +398,6 @@ public:
         return true;
     }
 
-    [[nodiscard]] std::optional<http_received_status> status() const noexcept {
-        return status_;
-    }
     [[nodiscard]] bool is_informational() const noexcept {
         return status_.has_value() && status_->status().is_informational();
     }

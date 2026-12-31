@@ -14,7 +14,6 @@
 
 #include "client/exchange/http_client_request_storage.h"
 #include "client/pool/http_client_idle_lru.h"
-#include "ruvia/http_priority.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
@@ -79,9 +78,6 @@ public:
     [[nodiscard]] std::uint64_t connection_id() const noexcept;
     void shutdown() noexcept;
     [[nodiscard]] task<void> join();
-    void abandon(http_client_response_state& response, bool malformed) noexcept;
-    void release_response_credit(http_client_response_state& response) noexcept;
-    void reprioritize(http_client_response_state& response, http_priority priority);
     [[nodiscard]] std::size_t available() const noexcept;
     [[nodiscard]] bool active() const noexcept;
     [[nodiscard]] task<void> migrate(ip_address local_address, std::uint16_t port, const operation_deadline& timeout, stop_token stop);
@@ -112,6 +108,7 @@ public:
     http_client_idle_node idle_node_{};
 
 private:
+    friend struct http3_client_stream;
     class session;
     class address_race;
     static void evict_idle_callback(void* owner) noexcept;

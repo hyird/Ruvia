@@ -71,43 +71,43 @@ inline int quic_test_client_initial(ngtcp2_conn* conn, void*) noexcept {
 
 [[nodiscard]] inline http3_quic_client_options quic_client_options() {
     http3_quic_client_options client;
-    client.configure_crypto_callbacks_ = [](ngtcp2_callbacks& callbacks) noexcept {
+    client.transport_.configure_crypto_callbacks_ = [](ngtcp2_callbacks& callbacks) noexcept {
         install_quic_test_crypto(callbacks);
         callbacks.client_initial = quic_test_client_initial;
         callbacks.recv_retry = [](ngtcp2_conn*, const ngtcp2_pkt_hd*, void*) noexcept {
             return 0;
         };
     };
-    client.owner_callbacks_.get_new_connection_id_ = [](quic_cid& cid, http3_quic_stateless_reset_token& token, std::size_t size, void*) noexcept {
+    client.transport_.owner_callbacks_.get_new_connection_id_ = [](quic_cid& cid, http3_quic_stateless_reset_token& token, std::size_t size, void*) noexcept {
         std::array<std::byte, quic_cid::max_bytes> bytes{};
         bytes.fill(std::byte{0x44});
         cid = quic_cid(std::span(bytes).first(size));
         token.fill(std::byte{0x55});
         return true;
     };
-    client.source_connection_id_ = quic_cid(as_bytes("\x01\x02\x03\x04\x05\x06\x07\x08"));
-    client.destination_connection_id_ = quic_cid(as_bytes("\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10"));
+    client.transport_.source_connection_id_ = quic_cid(as_bytes("\x01\x02\x03\x04\x05\x06\x07\x08"));
+    client.transport_.destination_connection_id_ = quic_cid(as_bytes("\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10"));
     const auto loopback = ip_address::ipv4({127, 0, 0, 1});
-    client.initial_path_ = {.local_ = ip_endpoint(loopback, port_number{12345}), .remote_ = ip_endpoint(loopback, port_number{443})};
-    client.initial_timestamp_ = 1'000'000'000ULL;
+    client.transport_.initial_path_ = {.local_ = ip_endpoint(loopback, port_number{12345}), .remote_ = ip_endpoint(loopback, port_number{443})};
+    client.transport_.initial_timestamp_ = 1'000'000'000ULL;
     return client;
 }
 
 [[nodiscard]] inline http3_quic_server_options quic_server_options(const http3_quic_client_options& client) {
     http3_quic_server_options server;
-    server.configure_crypto_callbacks_ = [](ngtcp2_callbacks& callbacks) noexcept {
+    server.transport_.configure_crypto_callbacks_ = [](ngtcp2_callbacks& callbacks) noexcept {
         install_quic_test_crypto(callbacks);
         callbacks.recv_client_initial = [](ngtcp2_conn*, const ngtcp2_cid*, void*) noexcept {
             return 0;
         };
     };
-    server.owner_callbacks_ = client.owner_callbacks_;
-    server.source_connection_id_ = client.destination_connection_id_;
-    server.destination_connection_id_ = client.source_connection_id_;
+    server.transport_.owner_callbacks_ = client.transport_.owner_callbacks_;
+    server.transport_.source_connection_id_ = client.transport_.destination_connection_id_;
+    server.transport_.destination_connection_id_ = client.transport_.source_connection_id_;
     server.original_destination_connection_id_ = quic_cid(as_bytes("\x15\x16\x17\x18\x19\x1a\x1b\x1c"));
     server.stateless_reset_token_.emplace().fill(std::byte{0x77});
-    server.initial_path_ = {.local_ = client.initial_path_.remote_, .remote_ = client.initial_path_.local_};
-    server.initial_timestamp_ = client.initial_timestamp_;
+    server.transport_.initial_path_ = {.local_ = client.transport_.initial_path_.remote_, .remote_ = client.transport_.initial_path_.local_};
+    server.transport_.initial_timestamp_ = client.transport_.initial_timestamp_;
     return server;
 }
 

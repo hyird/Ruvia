@@ -19,6 +19,8 @@
 #include <asio/read_until.hpp>
 #include <asio/redirect_error.hpp>
 #include <asio/ssl/stream.hpp>
+#include <asio/steady_timer.hpp>
+#include <asio/this_coro.hpp>
 #include <asio/use_awaitable.hpp>
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
@@ -170,13 +172,11 @@ public:
 
     void respond(ruvia::http_stream_request_head_event&& request, std::string_view body, ruvia::http_status_code status = ruvia::http_status::ok) {
         const auto sid = request.stream_id();
-        const auto built = request.build_request();
         ruvia::http_response response;
         response.status(status);
         response.body(body);
-        const auto plan = ruvia::plan_buffered_http_response_write(built.known_method(), response);
-        if (!connection_.submit_response_head(sid, response, plan) ||
-            (plan.send_body() && connection_.submit_data(sid, response.body(), ruvia::http_stream_end::end_stream, 65535).status_ != ruvia::http_data_submit_status::complete)) {
+        const auto plan = connection_.submit_response_head(sid, response);
+        if (!plan || (plan->send_body() && connection_.submit_data(sid, response.body(), ruvia::http_stream_end::end_stream, 65535).status_ != ruvia::http_data_submit_status::complete)) {
             throw std::runtime_error("scripted HTTP/2 response rejected");
         }
     }
@@ -535,7 +535,7 @@ TEST(Ruvia, http2_client_distinguishes_bodyless_requests_from_zero_length_and_st
         const auto reply_204 = [&](const ruvia::http_stream_request_head_event& req) {
             ruvia::http_response resp;
             resp.status(ruvia::http_status::no_content);
-            if (!peer.connection().submit_response_head(req.stream_id(), resp, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::post, resp))) {
+            if (!peer.connection().submit_response_head(req.stream_id(), resp)) {
                 throw std::runtime_error("204 rejected");
             }
         };
@@ -609,11 +609,11 @@ TEST(Ruvia, http2_client_expect_continue_and_early_hints_isolation_across_stream
             const auto upload_req = upload.build_request();
             EXPECT_EQ(upload_req.header("expect"), "100-continue");
             const std::array fields{ruvia::http_header_view{"link", preload}};
-            if (peer.connection().submit_interim_response_head(upload.stream_id(), ruvia::http_interim_response_head(ruvia::http_status::early_hints, fields)) != ruvia::http_submit_status::accepted) {
+            if (!peer.connection().submit_interim_response_head(upload.stream_id(), ruvia::http_interim_response_head(ruvia::http_status::early_hints, fields))) {
                 throw std::runtime_error("103 rejected");
             }
             if (accept_upload) {
-                if (peer.connection().submit_interim_response_head(upload.stream_id(), ruvia::http_interim_response_head(ruvia::http_status::continue_)) != ruvia::http_submit_status::accepted) {
+                if (!peer.connection().submit_interim_response_head(upload.stream_id(), ruvia::http_interim_response_head(ruvia::http_status::continue_))) {
                     throw std::runtime_error("100 rejected");
                 }
                 EXPECT_EQ(co_await peer.read_request_body(upload.stream_id()), "abcdef");
@@ -661,15 +661,15 @@ TEST(Ruvia, http2_client_expect_continue_and_early_hints_isolation_across_stream
         tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
         const auto hinted = co_await peer.next_request();
         auto& conn = peer.connection();
-        if (conn.submit_interim_response_head(hinted.stream_id(), ruvia::http_interim_response_head(ruvia::http_status::early_hints, first_fields)) != ruvia::http_submit_status::accepted || !co_await peer.flush()) {
+        if (!conn.submit_interim_response_head(hinted.stream_id(), ruvia::http_interim_response_head(ruvia::http_status::early_hints, first_fields)) || !co_await peer.flush()) {
             throw std::runtime_error("first 103 rejected");
         }
         auto sibling = co_await peer.next_request();
         ruvia::http_response final;
         final.header("link", "</index>; rel=canonical");
         final.body("hinted response");
-        if (conn.submit_interim_response_head(hinted.stream_id(), ruvia::http_interim_response_head(ruvia::http_status::early_hints, second_fields)) != ruvia::http_submit_status::accepted ||
-            !conn.submit_response_head(hinted.stream_id(), final, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, final)) ||
+        if (!conn.submit_interim_response_head(hinted.stream_id(), ruvia::http_interim_response_head(ruvia::http_status::early_hints, second_fields)) ||
+            !conn.submit_response_head(hinted.stream_id(), final) ||
             conn.submit_data(hinted.stream_id(), final.body(), ruvia::http_stream_end::end_stream, final.body().size()).status_ != ruvia::http_data_submit_status::complete ||
             !co_await peer.flush()) {
             throw std::runtime_error("remaining response rejected");
@@ -804,6 +804,46 @@ TEST(Ruvia, http2_client_drains_trailered_stream_after_dropping_sibling) {
         EXPECT_TRUE(!unwrap_client(co_await slow.body().read_text()) && unwrap_client(slow.body().verify_complete()));
     });
     EXPECT_EQ(dropped_reset, ruvia::http2_error_code::cancel);
+}
+
+TEST(Ruvia, http2_client_upload_progress_renews_write_and_response_inactivity) {
+    const std::string payload(128 * 1024, 'w');
+    run_h2(
+        [&payload](scripted_origin& origin) -> asio::awaitable<void> {
+        tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable), {.settings_ = {.initial_window_size_ = 8192}});
+        std::string received;
+        bool ended = false;
+        const auto consume = [&received, &ended](const ruvia::http2_event& event) {
+            if (const auto* data = event.data()) {
+                received.append(data->text());
+            }
+            ended = ended || event.message_end() != nullptr;
+        };
+        auto request = co_await peer.next_request(consume);
+        // The window bounds each round. The entire upload outlasts both
+        // inactivity limits, but each individual window advances in time.
+        asio::steady_timer delay(co_await asio::this_coro::executor);
+        while (!ended) {
+            delay.expires_after(30ms);
+            co_await delay.async_wait(asio::use_awaitable);
+            if (!co_await peer.read(consume)) {
+                co_return;
+            }
+        }
+        EXPECT_EQ(received, payload);
+        peer.respond(std::move(request), "received");
+        co_await peer.read_until_end();
+    },
+        [](ruvia::http_client_config& cfg) {
+        cfg.write_timeout_ = cfg.read_timeout_ = 200ms;
+    },
+        [&payload](ruvia::http_client& client) -> ruvia::task<void> {
+        auto exchange = unwrap_client(co_await client.executor().post("/upload").upload({.max_chunk_bytes_ = payload.size()}));
+        check_client(co_await exchange.body().write(std::string_view(payload)));
+        check_client(co_await exchange.body().finish());
+        auto response = unwrap_client(co_await exchange.response());
+        EXPECT_EQ(response_text(unwrap_client(co_await response.bytes())), "received");
+    });
 }
 
 TEST(Ruvia, http2_client_stream_timeout_idle_goaway_and_ping_liveness) {
@@ -1066,7 +1106,7 @@ TEST(Ruvia, http2_client_retries_idempotent_only_preserves_headers_and_handles_h
                 ++*static_cast<std::size_t*>(ctx);
             }
         };
-        tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable), {.frame_observer_ = observe, .observer_context_ = &acks});
+        tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable), {.observers_ = {.frame_observer_ = observe, .context_ = &acks}});
         (void)co_await peer.flush(0U);
         while (acks < 2) {
             if (!co_await peer.read()) {
@@ -1143,7 +1183,7 @@ TEST(Ruvia, http2_client_retries_idempotent_only_preserves_headers_and_handles_h
             (void)co_await refusing.flush();
             auto req = co_await refusing.next_request();
             const std::array hints{ruvia::http_header_view{"link", "</stale.css>; rel=preload"}};
-            if (refusing.connection().submit_interim_response_head(req.stream_id(), ruvia::http_interim_response_head(ruvia::http_status::early_hints, hints)) != ruvia::http_submit_status::accepted) {
+            if (!refusing.connection().submit_interim_response_head(req.stream_id(), ruvia::http_interim_response_head(ruvia::http_status::early_hints, hints))) {
                 throw std::runtime_error("103 rejected");
             }
             (void)co_await refusing.flush();

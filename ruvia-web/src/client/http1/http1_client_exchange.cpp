@@ -200,7 +200,7 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
     } cancel_context{connection, connection.generation_};
     http_client_response_cancellation cancellation(pool_, state_value, &cancel_context, &exchange_cancel_context::cancel);
     connection.http1_response_ = &state_value;
-    state_value.exchange_control()->begin_attempt(http_client_response_transport::http1);
+    state_value.exchange_control()->attempt_.emplace(pool_.worker());
     cancellation.arm(stop_token_value);
 
     auto* const upload = state_value.upload();

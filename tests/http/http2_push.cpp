@@ -46,8 +46,9 @@ TEST(Ruvia, http2_push_head_empty_non_http_path_and_owned_metadata) {
 
         ruvia::http_response repr;
         repr.body("body that a GET would send");
-        const auto write = peers.server_.submit_response_head(id, repr, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::head, repr));
-        ASSERT_TRUE(write && !write->send_body());
+        const auto write = peers.server_.submit_response_head(id, repr);
+        ASSERT_TRUE(write.has_value());
+        EXPECT_FALSE(write->send_body());
         peers.to_client();
         const auto rlog = drain_log(peers.client_);
         ASSERT_EQ(rlog.sequence_, "HE");
@@ -146,7 +147,13 @@ TEST(Ruvia, http2_push_lifecycle_cancellation_batch_reset_and_disabled_peer) {
         http2_pair peers({.enable_push_ = true});
         const auto pid = peers.send_request({.authority_ = "example.test", .target_ = "/page"});
         drain_events(peers.server_);
-        const auto c_id = peers.server_.submit_push_request(pid, {.authority_ = "example.test", .target_ = "/skip.css"}).value().stream_id();
+        const ruvia::http_request_head_view push{.authority_ = "example.test", .target_ = "/skip.css"};
+        apply_peer_header_limit(peers.server_, 0);
+        EXPECT_TRUE(rejected_with(peers.server_.submit_push_request(pid, push), ruvia::http2_push_submit_error::invalid_request));
+        EXPECT_FALSE(peers.server_.wants_write());
+        apply_peer_header_limit(peers.server_, 1024);
+        const auto c_id = peers.server_.submit_push_request(pid, push).value().stream_id();
+        EXPECT_EQ(c_id, 2U);
         const auto k_id = peers.server_.submit_push_request(pid, {.authority_ = "example.test", .target_ = "/keep.css"}).value().stream_id();
         ASSERT_EQ(submit_buffered_response(peers.server_, pid, ruvia::http_response{}), ruvia::http_submit_status::accepted);
         peers.to_client();
@@ -191,7 +198,7 @@ TEST(Ruvia, http2_push_lifecycle_cancellation_batch_reset_and_disabled_peer) {
 TEST(Ruvia, http2_push_concurrency_reservation_abandonment_and_lease_retention) {
     // 1. Reservations do not consume peer concurrency until response HEADERS (1xx/2xx); declining an unopened push does not free the active slot.
     {
-        http2_pair peers({.enable_push_ = true, .max_concurrent_streams_ = 1}, {.max_concurrent_streams_ = 1});
+        http2_pair peers({.settings_ = {.max_concurrent_streams_ = 1}, .enable_push_ = true}, {.settings_ = {.max_concurrent_streams_ = 1}});
         const auto pid = peers.send_request();
         drain_events(peers.server_);
 
@@ -204,13 +211,14 @@ TEST(Ruvia, http2_push_concurrency_reservation_abandonment_and_lease_retention) 
         peers.to_client();
         ASSERT_EQ(drain_log(peers.client_).sequence_, "PPP");
         const ruvia::http_interim_response_head hints(ruvia::http_status::early_hints);
-        EXPECT_EQ(peers.server_.submit_interim_response_head(p1, hints), ruvia::http_submit_status::peer_stream_limit_reached);
+        EXPECT_TRUE(rejected_with(peers.server_.submit_interim_response_head(p1, hints), ruvia::http_response_head_error::peer_stream_limit_reached));
+        EXPECT_FALSE(peers.server_.wants_write());
 
         ASSERT_EQ(peers.client_.submit_max_concurrent_streams(1), ruvia::http_submit_status::accepted);
         peers.to_server();
         peers.to_client();
-        ASSERT_EQ(peers.server_.submit_interim_response_head(p1, hints), ruvia::http_submit_status::accepted);
-        EXPECT_EQ(peers.server_.submit_streaming_response_head(p2, ruvia::http_response{}).error(), ruvia::http_response_head_error::peer_stream_limit_reached);
+        ASSERT_TRUE(peers.server_.submit_interim_response_head(p1, hints).has_value());
+        EXPECT_TRUE(rejected_with(peers.server_.submit_streaming_response_head(p2, ruvia::http_response{}), ruvia::http_response_head_error::peer_stream_limit_reached));
         peers.to_client();
         ASSERT_EQ(drain_log(peers.client_).sequence_, "I");
 
@@ -218,7 +226,7 @@ TEST(Ruvia, http2_push_concurrency_reservation_abandonment_and_lease_retention) 
         ASSERT_EQ(peers.client_.submit_reset(p2, ruvia::http2_error_code::refused_stream), ruvia::http_submit_status::accepted);
         peers.to_server();
         ASSERT_EQ(drain_log(peers.server_).closes_[0].try_http2_error(), ruvia::http2_error_code::refused_stream);
-        EXPECT_EQ(peers.server_.submit_streaming_response_head(p3, ruvia::http_response{}).error(), ruvia::http_response_head_error::peer_stream_limit_reached);
+        EXPECT_TRUE(rejected_with(peers.server_.submit_streaming_response_head(p3, ruvia::http_response{}), ruvia::http_response_head_error::peer_stream_limit_reached));
 
         ASSERT_EQ(submit_buffered_response(peers.server_, p1, ruvia::http_response{}), ruvia::http_submit_status::accepted);
         ASSERT_EQ(submit_buffered_response(peers.server_, p3, ruvia::http_response{}), ruvia::http_submit_status::accepted);
@@ -235,7 +243,7 @@ TEST(Ruvia, http2_push_concurrency_reservation_abandonment_and_lease_retention) 
         const auto second = peers.server_.submit_push_request(pid, {.authority_ = "example.test", .target_ = "/two"});
         ASSERT_TRUE(first && second);
         ASSERT_TRUE(peers.server_.submit_streaming_response_head(first->stream_id(), ruvia::http_response{}, with_trailers ? ruvia::http_response_trailer_intent::present : ruvia::http_response_trailer_intent::none).has_value());
-        EXPECT_EQ(peers.server_.submit_streaming_response_head(second->stream_id(), ruvia::http_response{}).error(), ruvia::http_response_head_error::peer_stream_limit_reached);
+        EXPECT_TRUE(rejected_with(peers.server_.submit_streaming_response_head(second->stream_id(), ruvia::http_response{}), ruvia::http_response_head_error::peer_stream_limit_reached));
         const std::array f{ruvia::http_header_view{"x-final", "done"}};
         EXPECT_EQ(peers.server_.finish_response(first->stream_id(), ruvia::validate_http_response_trailers(with_trailers ? std::span<const ruvia::http_header_view>(f) : std::span<const ruvia::http_header_view>{})), ruvia::http_finish_status::accepted);
         EXPECT_TRUE(peers.server_.submit_streaming_response_head(second->stream_id(), ruvia::http_response{}).has_value());
@@ -257,7 +265,7 @@ TEST(Ruvia, http2_push_goaway_repeated_promises_and_flood_isolation) {
         ASSERT_EQ(submit_buffered_response(peers.server_, done->stream_id(), r), ruvia::http_submit_status::accepted);
         const auto g = feed_and_log(peers.server_, goaway_frame_wire(0));
         ASSERT_TRUE(g.log_.sequence_ == "GC" && g.log_.closes_[0].stream_id() == pending->stream_id());
-        EXPECT_EQ(peers.server_.submit_streaming_response_head(pending->stream_id(), ruvia::http_response{}).error(), ruvia::http_response_head_error::closed);
+        EXPECT_TRUE(rejected_with(peers.server_.submit_streaming_response_head(pending->stream_id(), ruvia::http_response{}), ruvia::http_response_head_error::closed));
         EXPECT_EQ(done->request_view().path_, "/done");
     }
     for (const bool drop_before_drain : {false, true}) {
@@ -366,7 +374,7 @@ TEST(Ruvia, http2_push_rejects_incomplete_connect_and_discards_after_goaway) {
         EXPECT_EQ(peers.server_.submit_push_request(cid, {.authority_ = "example.test", .target_ = "/a"}).error(), ruvia::http2_push_submit_error::invalid_state);
         EXPECT_EQ(feed_and_log(peers.client_, push_promise_frame(cid, 2, request_block("GET", "/pushed"))).log_.sequence_, "P");
 
-        ASSERT_EQ(peers.server_.submit_connect_response_head(cid, ruvia::http_response{}), ruvia::http_submit_status::accepted);
+        ASSERT_TRUE(peers.server_.submit_connect_response_head(cid, ruvia::http_response{}).has_value());
         peers.to_client();
         drain_events(peers.client_);
         const auto fed = feed_and_log(peers.client_, push_promise_frame(cid, 4, request_block("GET", "/bad")));
@@ -428,7 +436,7 @@ TEST(Ruvia, http2_connection_advertisements_state_validation_and_role_checks) {
 
     const auto pushed_id = peers.server_.submit_push_request(1, {.authority_ = "example.test", .target_ = "/pushed"}).value().stream_id();
     EXPECT_EQ(peers.server_.submit_alternative_service_advertisement(pushed_id, "", "h3=\":443\""), ruvia::http_submit_status::invalid_state);
-    ASSERT_EQ(peers.server_.submit_interim_response_head(pushed_id, ruvia::http_interim_response_head(ruvia::http_status::early_hints)), ruvia::http_submit_status::accepted);
+    ASSERT_TRUE(peers.server_.submit_interim_response_head(pushed_id, ruvia::http_interim_response_head(ruvia::http_status::early_hints)).has_value());
     EXPECT_EQ(peers.server_.submit_alternative_service_advertisement(pushed_id, "", "h3=\":443\""), ruvia::http_submit_status::accepted);
     ruvia::http_response nc;
     nc.status(ruvia::http_status::no_content);
@@ -444,7 +452,7 @@ TEST(Ruvia, http2_connection_advertisements_state_validation_and_role_checks) {
     const auto cid = peers.send_request({.method_ = "CONNECT", .authority_ = "example.test:443"});
     drain_events(peers.server_);
     EXPECT_EQ(peers.server_.submit_alternative_service_advertisement(cid, "", "h3=\":443\""), ruvia::http_submit_status::invalid_state);
-    ASSERT_EQ(peers.server_.submit_connect_response_head(cid, ruvia::http_response{}), ruvia::http_submit_status::accepted);
+    ASSERT_TRUE(peers.server_.submit_connect_response_head(cid, ruvia::http_response{}).has_value());
     EXPECT_EQ(peers.server_.submit_alternative_service_advertisement(cid, "", "h3=\":443\""), ruvia::http_submit_status::invalid_state);
     const auto res_id = peers.server_.submit_push_request(get_id, {.authority_ = "example.test", .target_ = "/reserved"}).value().stream_id();
     peers.to_client();
@@ -479,7 +487,7 @@ TEST(Ruvia, http2_priority_update_and_snapshot_wire_order) {
         EXPECT_EQ(peers.server_.connection_error(), ruvia::http2_error_code::protocol_error);
     }
     {
-        http2_pair active_peers({}, {.max_concurrent_streams_ = 2});
+        http2_pair active_peers({}, {.settings_ = {.max_concurrent_streams_ = 2}});
         ASSERT_EQ(active_peers.send_request(), 1U);
         EXPECT_EQ(drain_log(active_peers.server_).sequence_, "RE");
         ASSERT_EQ(active_peers.client_.submit_priority_update(3, {.urgency_ = 2}), ruvia::http_submit_status::accepted);
@@ -489,7 +497,7 @@ TEST(Ruvia, http2_priority_update_and_snapshot_wire_order) {
         EXPECT_EQ(active_peers.feed_to_server(), ruvia::http2_feed_status::protocol_failure);
         EXPECT_EQ(active_peers.server_.connection_error(), ruvia::http2_error_code::protocol_error);
 
-        http2_pair released_peers({}, {.max_concurrent_streams_ = 2});
+        http2_pair released_peers({}, {.settings_ = {.max_concurrent_streams_ = 2}});
         ASSERT_EQ(released_peers.send_request(), 1U);
         EXPECT_EQ(drain_log(released_peers.server_).sequence_, "RE");
         ASSERT_EQ(released_peers.client_.submit_priority_update(3, {.urgency_ = 2}), ruvia::http_submit_status::accepted);

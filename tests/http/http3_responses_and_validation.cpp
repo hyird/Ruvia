@@ -38,10 +38,6 @@ using namespace ruvia::test::http3;
 
 constexpr ruvia::http_request_head_view head_request_head{.method_ = "HEAD", .authority_ = "example.test", .target_ = "/resource"};
 
-[[nodiscard]] bool rejected_with(const auto& result, ruvia::http_response_head_error error) {
-    return !result && result.error() == error;
-}
-
 }  // namespace
 
 TEST(Ruvia, http3_buffered_response_head_maps_status_fields_and_content_length) {
@@ -52,11 +48,11 @@ TEST(Ruvia, http3_buffered_response_head_maps_status_fields_and_content_length) 
     ruvia::http_response response;
     response.header("X-Trace-Id", "trace-7");
     response.body("hello world");
-    const auto plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response);
-    EXPECT_TRUE(plan.send_body());
-    EXPECT_EQ(plan.content_length(), 11U);
-    ASSERT_TRUE(peers.server_.submit_response_head(0, response, plan, std::time_t{1'700'000'000}).has_value());
-    EXPECT_TRUE(rejected_with(peers.server_.submit_response_head(0, response, plan, std::time_t{1'700'000'000}), ruvia::http_response_head_error::invalid_state));
+    const auto plan = peers.server_.submit_response_head(0, response, std::time_t{1'700'000'000});
+    ASSERT_TRUE(plan.has_value());
+    EXPECT_TRUE(plan->send_body());
+    EXPECT_EQ(plan->content_length(), 11U);
+    EXPECT_TRUE(rejected_with(peers.server_.submit_response_head(0, response, std::time_t{1'700'000'000}), ruvia::http_response_head_error::invalid_state));
     ASSERT_EQ(peers.server_.submit_data(0, response.body()).consumed_bytes_, 11U);
     ASSERT_EQ(peers.server_.finish_stream(0), ruvia::http_finish_status::accepted);
 
@@ -86,8 +82,8 @@ TEST(Ruvia, http3_response_field_count_includes_generated_regular_fields) {
     std::array<ruvia::http_header_view, ruvia::max_http_header_fields + 1> hints;
     hints.fill({"link", "</style.css>; rel=preload; as=style"});
     const auto all_hints = std::span<const ruvia::http_header_view>(hints);
-    EXPECT_EQ(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::early_hints, all_hints)), ruvia::http_submit_status::invalid_message);
-    ASSERT_EQ(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::early_hints, all_hints.first(ruvia::max_http_header_fields))), ruvia::http_submit_status::accepted);
+    EXPECT_TRUE(rejected_with(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::early_hints, all_hints)), ruvia::http_response_head_error::invalid_message));
+    ASSERT_TRUE(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::early_hints, all_hints.first(ruvia::max_http_header_fields))).has_value());
 
     ruvia::http_response response;
     response.body("hello");
@@ -95,10 +91,9 @@ TEST(Ruvia, http3_response_field_count_includes_generated_regular_fields) {
         response.header("X-Extra", "value", ruvia::http_response_header_mode::append);
     }
     response.header("X-Overflow", "one extra regular field");
-    const auto plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response);
-    EXPECT_TRUE(rejected_with(peers.server_.submit_response_head(0, response, plan, std::time_t{1'700'000'000}), ruvia::http_response_head_error::invalid_message));
+    EXPECT_TRUE(rejected_with(peers.server_.submit_response_head(0, response, std::time_t{1'700'000'000}), ruvia::http_response_head_error::invalid_message));
     response.remove_header("X-Overflow");
-    ASSERT_TRUE(submit_buffered_response(peers.server_, 0, response, ruvia::http_known_method::get, std::time_t{1'700'000'000}));
+    ASSERT_TRUE(submit_buffered_response(peers.server_, 0, response, std::time_t{1'700'000'000}));
 
     ASSERT_TRUE(peers.to_client(client));
     ASSERT_EQ(client.headers_.size(), 2U);
@@ -128,7 +123,7 @@ TEST(Ruvia, http3_field_sections_keep_interleaved_names_and_values_after_submiss
         for (std::size_t i = 0; i < names.size(); ++i) {
             fields.emplace_back(names[i], values[i]);
         }
-        ASSERT_EQ(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::early_hints, fields)), ruvia::http_submit_status::accepted);
+        ASSERT_TRUE(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::early_hints, fields)).has_value());
         ruvia::http_response response;
         for (const auto& f : fields) {
             response.header(f.name(), f.value());
@@ -168,9 +163,10 @@ TEST(Ruvia, http3_bodyless_head_304_and_204_responses_end_without_data) {
         ASSERT_TRUE(peers.send_request(0, head_request_head, true, request));
         ruvia::http_response response;
         response.body("hello world");
-        const auto plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::head, response);
-        EXPECT_FALSE(plan.send_body());
-        ASSERT_TRUE(peers.server_.submit_response_head(0, response, plan).has_value());
+        const auto plan = peers.server_.submit_response_head(0, response);
+        ASSERT_TRUE(plan.has_value());
+        EXPECT_FALSE(plan->send_body());
+        EXPECT_EQ(plan->content_length(), 11U);
         EXPECT_THROW((void)peers.server_.submit_data(0, "x"), std::logic_error);
         EXPECT_THROW((void)peers.server_.finish_stream(0), std::logic_error);
         ASSERT_TRUE(peers.to_client([&](const ruvia::http3_event& ev) {
@@ -199,7 +195,7 @@ TEST(Ruvia, http3_bodyless_head_304_and_204_responses_end_without_data) {
         ruvia::http_response orig;
         orig.header("etag", etag);
         orig.body("original");
-        ASSERT_TRUE(peers.server_.submit_response_head(0, orig, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, orig)).has_value());
+        ASSERT_TRUE(peers.server_.submit_response_head(0, orig).has_value());
         ASSERT_EQ(peers.server_.submit_data(0, "ori").consumed_bytes_, 3U);
         ASSERT_TRUE(peers.to_client(full));
         EXPECT_EQ(full.data(0), "ori");
@@ -210,7 +206,7 @@ TEST(Ruvia, http3_bodyless_head_304_and_204_responses_end_without_data) {
         not_mod.header("content-length", "8");
         del.status(ruvia::http_status::no_content);
         ASSERT_TRUE(submit_buffered_response(peers.server_, 4, not_mod));
-        ASSERT_TRUE(submit_buffered_response(peers.server_, 8, del, ruvia::http_known_method::delete_));
+        ASSERT_TRUE(submit_buffered_response(peers.server_, 8, del));
 
         ASSERT_TRUE(peers.to_client([&](const ruvia::http3_event& ev) {
             bodyless(ev);
@@ -242,8 +238,8 @@ TEST(Ruvia, http3_response_head_rejects_connection_specific_fields_and_content_l
 
     ruvia::http_response bad_conn;
     bad_conn.header("Connection", "close");
-    bad_conn.body("hello");
-    EXPECT_TRUE(rejected_with(peers.server_.submit_response_head(0, bad_conn, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, bad_conn)), ruvia::http_response_head_error::invalid_message));
+    bad_conn.body("obsolete");
+    EXPECT_TRUE(rejected_with(peers.server_.submit_response_head(0, bad_conn), ruvia::http_response_head_error::invalid_message));
     ruvia::http_response bad_ka;
     bad_ka.header("Keep-Alive", "timeout=5");
     EXPECT_TRUE(rejected_with(peers.server_.submit_streaming_response_head(0, std::move(bad_ka)), ruvia::http_response_head_error::invalid_message));
@@ -251,9 +247,11 @@ TEST(Ruvia, http3_response_head_rejects_connection_specific_fields_and_content_l
     EXPECT_TRUE(client.headers_.empty());
 
     bad_conn.remove_header("Connection");
-    const auto plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, bad_conn);
-    ASSERT_TRUE(peers.server_.submit_response_head(0, bad_conn, plan).has_value());
-    ASSERT_TRUE(peers.server_.submit_response_head(4, bad_conn, plan).has_value());
+    bad_conn.body("hello");
+    const auto retried = peers.server_.submit_response_head(0, bad_conn);
+    ASSERT_TRUE(retried.has_value());
+    EXPECT_EQ(retried->content_length(), 5U);
+    ASSERT_TRUE(peers.server_.submit_response_head(4, bad_conn).has_value());
 
     EXPECT_EQ(peers.server_.submit_data(0, "hello!").status_, ruvia::http_data_submit_status::invalid_message);
     EXPECT_EQ(peers.server_.unacknowledged_data_bytes(0), 0U);
@@ -324,20 +322,20 @@ TEST(Ruvia, http3_streaming_response_trailers_and_interleaved_content_digest) {
 TEST(Ruvia, http3_interim_response_ordering_peer_limit_and_stop_sending) {
     // 1. 103 precedes 200; interim after final is invalid_state; oversized 1xx is invalid_message.
     {
-        http3_peers peers({}, {.max_field_section_size_ = 256});
+        http3_peers peers({}, {.settings_ = {.max_field_section_size_ = 256}});
         http3_event_log req, client;
         ASSERT_TRUE(peers.send_request(0, get_request_head, true, req));
         const std::string large(512, 'x');
         const std::array oversized{ruvia::http_header_view{"link", large}};
-        EXPECT_EQ(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::early_hints, oversized)), ruvia::http_submit_status::invalid_message);
+        EXPECT_TRUE(rejected_with(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::early_hints, oversized)), ruvia::http_response_head_error::invalid_message));
 
         const std::array links{ruvia::http_header_view{"Link", "</style.css>; rel=preload; as=style"}};
         const ruvia::http_interim_response_head hints(ruvia::http_status::early_hints, links);
-        ASSERT_EQ(peers.server_.submit_interim_response_head(0, hints), ruvia::http_submit_status::accepted);
+        ASSERT_TRUE(peers.server_.submit_interim_response_head(0, hints).has_value());
         ruvia::http_response resp;
         resp.body("page");
         ASSERT_TRUE(submit_buffered_response(peers.server_, 0, resp));
-        EXPECT_EQ(peers.server_.submit_interim_response_head(0, hints), ruvia::http_submit_status::invalid_state);
+        EXPECT_TRUE(rejected_with(peers.server_.submit_interim_response_head(0, hints), ruvia::http_response_head_error::invalid_state));
 
         ASSERT_TRUE(peers.to_client(client));
         ASSERT_EQ(client.sequence_, "HHDE");
@@ -355,7 +353,7 @@ TEST(Ruvia, http3_interim_response_ordering_peer_limit_and_stop_sending) {
         ASSERT_EQ(peers.server_.shutdown_stream_write(0, ruvia::http3_error_code::request_cancelled), ruvia::http3_transport_status::accepted);
         const auto stop = peers.server_.next_event();
         ASSERT_TRUE(stop && stop->transport_action() && stop->transport_action()->action() == ruvia::http3_transport_action::stop_sending);
-        EXPECT_EQ(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::early_hints)), ruvia::http_submit_status::closed);
+        EXPECT_TRUE(rejected_with(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::early_hints)), ruvia::http_response_head_error::closed));
 
         ASSERT_TRUE(peers.send_request(4, get_request_head, true, req));
         ASSERT_TRUE(submit_no_content_response(peers.server_, 4).has_value());
@@ -383,7 +381,7 @@ TEST(Ruvia, http3_early_complete_response_survives_stop_sending_for_request) {
     EXPECT_EQ(response.sequence_, "T");
     ruvia::http_response head;
     head.status(ruvia::http_status::no_content);
-    ASSERT_TRUE(submit_buffered_response(peers.server_, 0, head, ruvia::http_known_method::post));
+    ASSERT_TRUE(submit_buffered_response(peers.server_, 0, head));
     ASSERT_TRUE(peers.to_client(response));
     ASSERT_EQ(response.sequence_, "THE");
     EXPECT_EQ(response.headers_.front().status_->value(), 204);
@@ -391,7 +389,7 @@ TEST(Ruvia, http3_early_complete_response_survives_stop_sending_for_request) {
 }
 
 TEST(Ruvia, http3_submit_data_is_bounded_by_unacknowledged_output) {
-    http3_peers peers({.max_stream_output_bytes_ = 8});
+    http3_peers peers({.settings_ = {.max_stream_output_bytes_ = 8}});
     http3_event_log request, client;
     ASSERT_TRUE(peers.send_request(0, get_request_head, true, request));
     ASSERT_TRUE(peers.server_.submit_streaming_response_head(0, ruvia::http_response{}).has_value());
@@ -424,7 +422,7 @@ TEST(Ruvia, http3_submit_data_is_bounded_by_unacknowledged_output) {
 }
 
 TEST(Ruvia, http3_shared_response_slices_stay_pinned_until_ack_not_just_fin) {
-    http3_peers peers({.max_stream_output_bytes_ = 128}, {.qpack_max_dtable_capacity_ = 0});
+    http3_peers peers({.settings_ = {.max_stream_output_bytes_ = 128}}, {.settings_ = {.qpack_max_dtable_capacity_ = 0}});
     http3_event_log request, client;
     ASSERT_TRUE(peers.send_request(0, get_request_head, true, request));
     auto owner = std::make_shared<const std::string>(256, 'x');
@@ -433,8 +431,7 @@ TEST(Ruvia, http3_shared_response_slices_stay_pinned_until_ack_not_just_fin) {
     {
         ruvia::http_response response;
         response.body(std::move(owner));
-        const auto plan = ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, response);
-        ASSERT_TRUE(peers.server_.submit_response_head(0, response, plan).has_value());
+        ASSERT_TRUE(peers.server_.submit_response_head(0, response).has_value());
         ASSERT_TRUE(peers.to_client(client));
         const auto body = std::move(response).take_body_bytes();
         ASSERT_NE(body.shared(), nullptr);
@@ -496,7 +493,7 @@ TEST(Ruvia, http3_appending_during_an_output_offer_preserves_the_borrow_and_fin)
 TEST(Ruvia, http3_partial_and_rolling_acks_preserve_pinned_chunks_across_write_reset) {
     // 1. Partial ACK leaves 2 bytes in flight while queuing more chunks.
     {
-        http3_peers peers({}, {.max_stream_output_bytes_ = 8});
+        http3_peers peers({}, {.settings_ = {.max_stream_output_bytes_ = 8}});
         http3_event_log server;
         ASSERT_TRUE(peers.send_request(0, get_request_head, false, server));
         std::string prefix("a\0b", 3);
@@ -559,7 +556,7 @@ TEST(Ruvia, http3_partial_and_rolling_acks_preserve_pinned_chunks_across_write_r
 }
 
 TEST(Ruvia, http3_transport_backpressure_preserves_data_trailers_and_fin) {
-    http3_peers peers({.max_stream_output_bytes_ = 4}, {.qpack_max_dtable_capacity_ = 0});
+    http3_peers peers({.settings_ = {.max_stream_output_bytes_ = 4}}, {.settings_ = {.qpack_max_dtable_capacity_ = 0}});
     constexpr std::array te{ruvia::http_header_view{"TE", "trailers"}};
     auto req = get_request_head;
     req.headers_ = te;
@@ -620,8 +617,8 @@ TEST(Ruvia, http3_connect_response_has_no_content_framing_and_preserves_half_clo
     ASSERT_TRUE(peers.to_server(server));
     ruvia::http_response bad, ok;
     bad.header("content-length", "0");
-    EXPECT_EQ(peers.server_.submit_connect_response_head(0, bad), ruvia::http_submit_status::invalid_message);
-    ASSERT_EQ(peers.server_.submit_connect_response_head(0, ok), ruvia::http_submit_status::accepted);
+    EXPECT_TRUE(rejected_with(peers.server_.submit_connect_response_head(0, bad), ruvia::http_response_head_error::invalid_message));
+    ASSERT_TRUE(peers.server_.submit_connect_response_head(0, ok).has_value());
     ASSERT_TRUE(peers.to_client(client));
     EXPECT_FALSE(client.headers_[0].stream_ended_ || client.headers_[0].field("content-length") || client.headers_[0].field("transfer-encoding"));
     constexpr std::array trailers{ruvia::http_header_view{"ETag", "\"tunnel\""}};
@@ -651,17 +648,19 @@ TEST(Ruvia, http3_websocket_extended_connect_budget_and_round_trip) {
         const auto val = peers.server_.validate_websocket_handshake(0, req);
         ASSERT_TRUE(val.has_value());
         constexpr std::string_view name = "x-budget";
-        constexpr auto exact_size = ruvia::max_http_header_bytes - name.size() - std::string_view(":status").size() - std::string_view("200").size() - 2U * 32U;
+        constexpr std::string_view date = "Sun, 06 Nov 1994 08:49:37 GMT";
+        constexpr auto exact_size = ruvia::max_http_header_bytes - name.size() - std::string_view(":status").size() - std::string_view("200").size() - std::string_view("date").size() - date.size() - 3U * 32U;
         const std::string value(exact_size + 1, 'a');
         const std::array over{ruvia::http_header_view{name, value}};
-        EXPECT_TRUE(rejected_with(peers.server_.submit_websocket_handshake(0, req, val, {.response_headers_ = over}), ruvia::http_response_head_error::invalid_message));
-        const std::array fits{ruvia::http_header_view{name, std::string_view(value.data(), exact_size)}};
-        ASSERT_TRUE(peers.server_.submit_websocket_handshake(0, req, val, {.response_headers_ = fits}).has_value());
+        EXPECT_TRUE(rejected_with(peers.server_.submit_websocket_handshake(0, req, val, {.response_headers_ = over}, 0), ruvia::http_response_head_error::invalid_message));
+        const std::array fits{ruvia::http_header_view{name, std::string_view(value.data(), exact_size)}, ruvia::http_header_view{"Date", date}};
+        ASSERT_TRUE(peers.server_.submit_websocket_handshake(0, req, val, {.response_headers_ = fits}, 0).has_value());
         http3_event_log client;
         ASSERT_TRUE(peers.to_client(client));
         EXPECT_EQ(client.headers_[0].status_->value(), 200);
         EXPECT_FALSE(client.headers_[0].field("content-length") || client.headers_[0].field("sec-websocket-accept"));
         EXPECT_EQ(client.headers_[0].field(name), std::string_view(value.data(), exact_size));
+        EXPECT_EQ(client.headers_[0].field("date"), date);
     }
     // 2. Client negotiation convenience API round-trips subprotocol & tunnel close.
     {
@@ -711,7 +710,26 @@ TEST(Ruvia, http3_websocket_extended_connect_budget_and_round_trip) {
     }
 }
 
-TEST(Ruvia, http3_websocket_bootstrap_requires_a_pending_open_stream) {
+TEST(Ruvia, http3_websocket_acceptance_queues_fin_after_optimistic_close_data) {
+    http3_peers peers({.enable_connect_protocol_ = true});
+    ASSERT_TRUE(peers.exchange_settings());
+    constexpr std::string_view close_frame("\x88\x82\x00\x00\x00\x00\x03\xe8", 8);
+    const auto wire = wire_headers({{":method", "CONNECT"}, {":protocol", "websocket"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/ws"}, {"sec-websocket-version", "13"}}) + wire_data(close_frame);
+    ASSERT_EQ(peers.server_.read_stream(0, ruvia::as_bytes(wire), ruvia::http_stream_end::end_stream, peers.timestamp_++).status_, ruvia::http3_transport_status::accepted);
+    const auto event = peers.server_.next_event();
+    ASSERT_TRUE(event && event->request_head());
+    const auto request = event->request_head()->build_request();
+    const auto validation = peers.server_.validate_websocket_handshake(0, request);
+    ASSERT_TRUE(validation);
+    ASSERT_TRUE(peers.server_.submit_websocket_handshake(0, request, validation));
+    http3_event_log log;
+    drain_events(peers.server_, log);
+    EXPECT_EQ(log.sequence_, "DE");
+    EXPECT_EQ(log.data(0), close_frame);
+    EXPECT_TRUE(log.tunnel_ended(0));
+}
+
+TEST(Ruvia, http3_websocket_bootstrap_rejects_bare_fin_reset_stop_or_an_answered_request) {
     enum class cause_t : std::uint8_t { fin_with_head,
         fin_after_head,
         receive_reset,
@@ -749,7 +767,7 @@ TEST(Ruvia, http3_websocket_bootstrap_requires_a_pending_open_stream) {
         } else if (cause == cause_t::rejected) {
             ruvia::http_response r;
             r.status(ruvia::http_status::forbidden);
-            ASSERT_TRUE(submit_buffered_response(peers.server_, 0, r, ruvia::http_known_method::connect));
+            ASSERT_TRUE(submit_buffered_response(peers.server_, 0, r));
         }
         EXPECT_EQ(peers.server_.validate_websocket_handshake(0, req).error(), ruvia::websocket_handshake_error::invalid_request);
         EXPECT_TRUE(rejected_with(peers.server_.submit_websocket_handshake(0, req, val), cause == cause_t::send_stop || cause == cause_t::send_stop_before_head ? ruvia::http_response_head_error::closed : ruvia::http_response_head_error::invalid_state));
@@ -868,7 +886,7 @@ TEST(Ruvia, http3_wire_trailers_filtering_separate_fin_rejection_and_budget) {
     }
     // 4. Received request trailers obey shared byte budget.
     for (const bool over : {false, true}) {
-        http3_peers peers({.max_field_section_size_ = 2 * ruvia::max_http_header_bytes});
+        http3_peers peers({.settings_ = {.max_field_section_size_ = 2 * ruvia::max_http_header_bytes}});
         http3_event_log server;
         ASSERT_TRUE(peers.send_request(0, {.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::streaming()}, false, server));
         constexpr std::string_view n1 = "x-first", n2 = "x-final";
@@ -888,7 +906,7 @@ TEST(Ruvia, http3_wire_trailers_filtering_separate_fin_rejection_and_budget) {
 }
 
 TEST(Ruvia, http3_response_submission_method_plan_and_expectation_signals) {
-    // 1. Streaming HEAD uses received method; mismatched plan & non-CONNECT on CONNECT rejected.
+    // 1. Both HEAD paths end at headers; a successful CONNECT requires tunnel acceptance.
     {
         http3_peers peers;
         http3_event_log server, client;
@@ -905,15 +923,26 @@ TEST(Ruvia, http3_response_submission_method_plan_and_expectation_signals) {
 
         ruvia::http_response h4;
         h4.static_body(ruvia::static_text{"hello"});
-        EXPECT_TRUE(rejected_with(peers.server_.submit_response_head(4, h4, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::get, h4)), ruvia::http_response_head_error::response_plan_mismatch));
+        const auto s4 = peers.server_.submit_response_head(4, h4);
+        ASSERT_TRUE(s4.has_value());
+        EXPECT_FALSE(s4->send_body());
+        EXPECT_EQ(s4->content_length(), 5U);
 
         ruvia::http_response h8;
-        EXPECT_TRUE(rejected_with(peers.server_.submit_response_head(8, h8, ruvia::plan_buffered_http_response_write(ruvia::http_known_method::connect, h8)), ruvia::http_response_head_error::invalid_state));
+        EXPECT_TRUE(rejected_with(peers.server_.submit_response_head(8, h8), ruvia::http_response_head_error::invalid_state));
         EXPECT_TRUE(rejected_with(peers.server_.submit_streaming_response_head(8, std::move(h8)), ruvia::http_response_head_error::invalid_state));
-        EXPECT_EQ(peers.server_.submit_connect_response_head(8, ruvia::http_response{}), ruvia::http_submit_status::accepted);
+        ASSERT_TRUE(peers.server_.submit_connect_response_head(8, ruvia::http_response{}).has_value());
 
         ASSERT_TRUE(peers.to_client(client));
-        EXPECT_TRUE(client.header(0)->stream_ended_ && client.ended(0));
+        for (const auto id : {0U, 4U}) {
+            const auto* head = client.header(id);
+            ASSERT_NE(head, nullptr);
+            EXPECT_EQ(head->field("content-length"), "5");
+            EXPECT_TRUE(head->stream_ended_ && client.ended(id));
+        }
+        ASSERT_NE(client.header(8), nullptr);
+        EXPECT_FALSE(client.header(8)->stream_ended_ || client.ended(8));
+        EXPECT_TRUE(client.body_.empty());
     }
     // 2. 100-continue and final response carry request content signals.
     for (const bool continue_first : {true, false}) {
@@ -921,14 +950,14 @@ TEST(Ruvia, http3_response_submission_method_plan_and_expectation_signals) {
         http3_event_log req;
         ASSERT_EQ(peers.client_.submit_request_head(0, {.method_ = "POST", .authority_ = "example.test", .target_ = "/upload", .content_ = ruvia::http_request_content_plan::streaming(3), .expectation_ = ruvia::http_client_request_expectation::continue_}), ruvia::http_submit_status::accepted);
         ASSERT_TRUE(peers.to_server(req));
-        ASSERT_EQ(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::early_hints)), ruvia::http_submit_status::accepted);
+        ASSERT_TRUE(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::early_hints)).has_value());
         if (continue_first) {
-            ASSERT_EQ(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::continue_)), ruvia::http_submit_status::accepted);
-            ASSERT_EQ(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::continue_)), ruvia::http_submit_status::accepted);
+            ASSERT_TRUE(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::continue_)).has_value());
+            ASSERT_TRUE(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::continue_)).has_value());
         }
         ruvia::http_response no_content;
         no_content.status(ruvia::http_status::no_content);
-        ASSERT_TRUE(submit_buffered_response(peers.server_, 0, no_content, ruvia::http_known_method::post));
+        ASSERT_TRUE(submit_buffered_response(peers.server_, 0, no_content));
         std::vector<std::optional<ruvia::http_client_request_content_signal>> interims;
         std::optional<ruvia::http_client_request_content_signal> final_sig;
         bool final_ended = false;
@@ -957,7 +986,7 @@ TEST(Ruvia, http3_response_submission_method_plan_and_expectation_signals) {
 }
 
 TEST(RuviaHttpPublicApi, http3_fingerprint_collector_formats_settings_and_pseudo_order) {
-    using phase = ruvia::http3_field_observation_phase;
+    using phase = ruvia::http_field_observation_phase;
     ruvia::http3_fingerprint_collector collector;
     collector.observe_frame({.stream_id_ = 2, .type_ = ruvia::http3_frame_type::settings, .payload_length_ = 12});
     collector.observe_field({.stream_id_ = 0, .phase_ = phase::begin});
@@ -973,6 +1002,30 @@ TEST(RuviaHttpPublicApi, http3_fingerprint_collector_formats_settings_and_pseudo
     ASSERT_FALSE(overflow.failed());
     overflow.observe_frame({.stream_id_ = 2, .type_ = ruvia::http3_frame_type::goaway, .payload_length_ = (~std::uint64_t{0})});
     EXPECT_TRUE(overflow.failed());
+
+    collector.reset();
+    collector.observe_field({.stream_id_ = 0, .phase_ = phase::begin});
+    collector.observe_field({.stream_id_ = 4, .phase_ = phase::field, .name_ = ":authority"});
+    collector.observe_field({.stream_id_ = 4, .phase_ = phase::end});
+    collector.observe_field({.stream_id_ = 0, .section_ = ruvia::http3_field_section_kind::trailer, .phase_ = phase::end});
+    collector.observe_field({.stream_id_ = 0, .phase_ = phase::field, .name_ = ":method"});
+    collector.observe_field({.stream_id_ = 0, .phase_ = phase::end});
+    EXPECT_EQ(std::move(collector).take_fingerprint(), "|0|m");
+    EXPECT_TRUE(collector.complete() && collector.fingerprint().empty());
+
+    collector.reset();
+    collector.observe_field({.stream_id_ = 4, .phase_ = phase::field, .name_ = "host"});
+    collector.observe_field({.stream_id_ = 4, .phase_ = phase::field, .name_ = ":method"});
+    collector.observe_field({.stream_id_ = 4, .phase_ = phase::end});
+    EXPECT_TRUE(collector.failed() && collector.fingerprint().empty());
+
+    // A fully decoded section can be fingerprinted even when its HTTP
+    // semantics fail. The conflicting Host is not a QPACK error.
+    collector.reset();
+    http3_peers peers({.observers_ = collector.observers()});
+    const auto fields = std::to_array<http3_wire_field>({{":method", "GET"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/"}, {"host", "other.test"}});
+    EXPECT_TRUE(rejected(receive_request(peers, fields, true), peers.server_));
+    EXPECT_EQ(collector.fingerprint(), "|0|m,s,a,p");
 }
 
 TEST(Ruvia, http3_request_target_policy_and_zero_max_field_section_size) {
@@ -984,7 +1037,7 @@ TEST(Ruvia, http3_request_target_policy_and_zero_max_field_section_size) {
         EXPECT_TRUE(rejected(receive_request(strict, fields, true), strict.server_));
     }
     {
-        http3_peers proxy({.request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8}, {.request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8});
+        http3_peers proxy({.settings_ = {.request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8}}, {.settings_ = {.request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8}});
         const auto head = proxy.deliver_request_head(0, {.authority_ = "example.test", .target_ = utf8_path});
         ASSERT_TRUE(head.has_value());
         EXPECT_EQ(head->path(), utf8_path);
@@ -993,14 +1046,14 @@ TEST(Ruvia, http3_request_target_policy_and_zero_max_field_section_size) {
         EXPECT_EQ(req.raw_query(), "k=\xE5\x80\xBC|2");
     }
     for (const std::string_view bad : {"relative", "/a b", "/a#frag", "/a\\b", "/%ZZ", "/%00", "/\x80"}) {
-        http3_peers proxy({.request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8});
+        http3_peers proxy({.settings_ = {.request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8}});
         const auto fields = std::to_array<http3_wire_field>({{":method", "GET"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", bad}});
         EXPECT_TRUE(rejected(receive_request(proxy, fields, true), proxy.server_)) << bad;
     }
-    EXPECT_THROW((void)ruvia::http3_connection::server({.request_target_policy_ = static_cast<ruvia::http_request_target_policy>(99)}), std::invalid_argument);
-    EXPECT_THROW((void)ruvia::http3_connection::client({.request_target_policy_ = static_cast<ruvia::http_request_target_policy>(99)}), std::invalid_argument);
-    EXPECT_THROW((void)ruvia::http3_connection::server({.max_field_section_size_ = 0}), std::invalid_argument);
-    EXPECT_THROW((void)ruvia::http3_connection::client({.max_field_section_size_ = 0}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::http3_connection::server({.settings_ = {.request_target_policy_ = static_cast<ruvia::http_request_target_policy>(99)}}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::http3_connection::client({.settings_ = {.request_target_policy_ = static_cast<ruvia::http_request_target_policy>(99)}}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::http3_connection::server({.settings_ = {.max_field_section_size_ = 0}}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::http3_connection::client({.settings_ = {.max_field_section_size_ = 0}}), std::invalid_argument);
 }
 
 TEST(Ruvia, http3_large_uppercase_outbound_field_names_205_data_discard_and_stream_progress) {
@@ -1031,69 +1084,69 @@ TEST(Ruvia, http3_large_uppercase_outbound_field_names_205_data_discard_and_stre
 }
 
 TEST(Ruvia, http3_quic_connection_options_credit_sink_and_initial_datagram) {
-    static_assert(![]<typename T = ruvia::http3_quic_client_http_options> {
+    static_assert(![]<typename T = ruvia::http3_client_options> {
         return requires(T o) { o.received_data_credit_sink_; };
     }());
-    static_assert(![]<typename T = ruvia::http3_quic_server_http_options> {
+    static_assert(![]<typename T = ruvia::http3_server_options> {
         return requires(T o) { o.received_data_credit_sink_; };
     }());
-    static_assert([]<typename T = ruvia::http3_server_options> {
+    static_assert([]<typename T = ruvia::http3_codec_options> {
         return requires(T o) { o.received_data_credit_sink_ = static_cast<ruvia::http3_received_data_credit_sink>(nullptr); };
     }());
 
     using namespace std::chrono_literals;
     auto client_opts = ruvia::test::quic_client_options();
     auto server_opts = ruvia::test::quic_server_options(client_opts);
-    client_opts.handshake_timeout_ = client_opts.idle_timeout_ = std::nullopt;
-    server_opts.handshake_timeout_ = server_opts.idle_timeout_ = std::nullopt;
+    client_opts.transport_.handshake_timeout_ = client_opts.transport_.idle_timeout_ = std::nullopt;
+    server_opts.transport_.handshake_timeout_ = server_opts.transport_.idle_timeout_ = std::nullopt;
     auto client_conn = ruvia::http3_quic_connection::client(client_opts);
     const auto server_conn = ruvia::http3_quic_connection::server(server_opts);
     EXPECT_FALSE(client_conn.handshake_completed() || server_conn.handshake_completed());
-    EXPECT_EQ(client_conn.receive_datagram(client_opts.initial_path_, 256, {}, client_opts.initial_timestamp_).status_, ruvia::http3_quic_status::invalid_state);
+    EXPECT_EQ(client_conn.receive_datagram(client_opts.transport_.initial_path_, 256, {}, client_opts.transport_.initial_timestamp_).status_, ruvia::http3_quic_status::invalid_state);
 
     for (const auto size : {1199U, 65528U}) {
         auto bad = client_opts;
-        bad.max_udp_payload_size_ = size;
+        bad.transport_.max_udp_payload_size_ = size;
         EXPECT_THROW((void)ruvia::http3_quic_connection::client(bad), std::invalid_argument);
     }
     auto bad = client_opts;
-    bad.initial_max_streams_uni_ = (std::uint64_t{1} << 60) + 1;
+    bad.transport_.initial_max_streams_uni_ = (std::uint64_t{1} << 60) + 1;
     EXPECT_THROW((void)ruvia::http3_quic_connection::client(bad), std::invalid_argument);
     bad = client_opts;
-    bad.initial_max_data_ = std::uint64_t{1} << 62;
+    bad.transport_.initial_max_data_ = std::uint64_t{1} << 62;
     EXPECT_THROW((void)ruvia::http3_quic_connection::client(bad), std::invalid_argument);
     bad = client_opts;
-    bad.configure_crypto_callbacks_ = server_opts.configure_crypto_callbacks_;
+    bad.transport_.configure_crypto_callbacks_ = server_opts.transport_.configure_crypto_callbacks_;
     EXPECT_THROW((void)ruvia::http3_quic_connection::client(bad), std::invalid_argument);
     for (const auto d : {0ns, -1ns}) {
         auto c = client_opts;
-        c.handshake_timeout_ = d;
+        c.transport_.handshake_timeout_ = d;
         EXPECT_THROW((void)ruvia::http3_quic_connection::client(c), std::invalid_argument);
         c = client_opts;
-        c.idle_timeout_ = d;
+        c.transport_.idle_timeout_ = d;
         EXPECT_THROW((void)ruvia::http3_quic_connection::client(c), std::invalid_argument);
         auto s = server_opts;
-        s.handshake_timeout_ = d;
+        s.transport_.handshake_timeout_ = d;
         EXPECT_THROW((void)ruvia::http3_quic_connection::server(s), std::invalid_argument);
         s = server_opts;
-        s.idle_timeout_ = d;
+        s.transport_.idle_timeout_ = d;
         EXPECT_THROW((void)ruvia::http3_quic_connection::server(s), std::invalid_argument);
     }
 
     // next_datagram writes Initial packet directly into caller span; decode rejects short/non-Initial.
-    EXPECT_EQ(client_conn.next_datagram({}, client_opts.initial_timestamp_).status_, ruvia::http3_quic_status::invalid_state);
+    EXPECT_EQ(client_conn.next_datagram({}, client_opts.transport_.initial_timestamp_).status_, ruvia::http3_quic_status::invalid_state);
     std::array<std::byte, 1350> buf{};
-    const auto init = client_conn.next_datagram(buf, client_opts.initial_timestamp_);
+    const auto init = client_conn.next_datagram(buf, client_opts.transport_.initial_timestamp_);
     ASSERT_EQ(init.status_, ruvia::http3_quic_status::accepted);
     EXPECT_GT(init.written_bytes_, 0U);
     EXPECT_LE(init.written_bytes_, buf.size());
-    EXPECT_EQ(init.path_, client_opts.initial_path_);
+    EXPECT_EQ(init.path_, client_opts.transport_.initial_path_);
     const ruvia::byte_view pkt(buf.data(), init.written_bytes_);
     const auto dec = ruvia::decode_quic_initial_packet(pkt);
     ASSERT_TRUE(dec.has_value());
     EXPECT_NE(dec->version_, 0U);
-    EXPECT_EQ(dec->dcid_, client_opts.destination_connection_id_);
-    EXPECT_EQ(dec->scid_, client_opts.source_connection_id_);
+    EXPECT_EQ(dec->dcid_, client_opts.transport_.destination_connection_id_);
+    EXPECT_EQ(dec->scid_, client_opts.transport_.source_connection_id_);
     EXPECT_TRUE(dec->token_.empty());
     EXPECT_FALSE(ruvia::decode_quic_initial_packet(ruvia::byte_view{}));
     EXPECT_FALSE(ruvia::decode_quic_initial_packet(pkt.subspan(0, 1199)));
@@ -1136,10 +1189,11 @@ TEST(Ruvia, http3_stop_sending_and_reset_callbacks_abort_partial_header_block_an
 }
 
 TEST(Ruvia, http3_connection_exposes_native_memory_budget_and_unified_data_end_stream) {
-    EXPECT_THROW((void)ruvia::http3_connection::server({.max_native_memory_bytes_ = 0}), std::invalid_argument);
-    EXPECT_THROW((void)ruvia::http3_connection::server({.max_native_memory_bytes_ = 64}), std::bad_alloc);
+    EXPECT_THROW((void)ruvia::http3_connection::server({}, {.memory_ = {.max_bytes_ = 0}}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::http3_connection::server({}, {.memory_ = {.max_bytes_ = 64}}), std::bad_alloc);
 
-    http3_peers peers({.max_native_memory_bytes_ = 512 * 1024}, {.max_stream_output_bytes_ = 4, .max_native_memory_bytes_ = 512 * 1024}, http3_peers::control_streams::unbound);
+    const ruvia::http3_codec_options codec{.memory_ = {.max_bytes_ = 512 * 1024}};
+    http3_peers peers(ruvia::http3_connection::server({}, codec), ruvia::http3_connection::client({.settings_ = {.max_stream_output_bytes_ = 4}}, codec), http3_peers::control_streams::unbound);
     EXPECT_GT(peers.server_.live_native_memory_bytes(), 0U);
     EXPECT_GT(peers.client_.live_native_memory_bytes(), 0U);
     peers.bind();
@@ -1168,16 +1222,16 @@ TEST(Ruvia, http3_connection_exposes_native_memory_budget_and_unified_data_end_s
 
 TEST(Ruvia, http3_inbound_rejects_invalid_request_and_response_fields_incrementally) {
     http3_observation obs;
-    http3_peers peers({.field_observer_ = &http3_observation::field, .observer_context_ = &obs});
+    http3_peers peers({.observers_ = {.field_observer_ = &http3_observation::field, .context_ = &obs}});
     const std::string noise(512, 'z');
     const auto bad_req = std::to_array<http3_wire_field>({{":method", "GET"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/"}, {"host", "mismatch.test"}, {"x-trailing", noise}});
     EXPECT_TRUE(rejected(receive_request(peers, bad_req, true, 0), peers.server_, 0));
     EXPECT_FALSE(peers.server_.header_block_in_progress() || peers.server_.connection_error());
     ASSERT_EQ(obs.fields_.size(), bad_req.size() + 2);
-    EXPECT_EQ(obs.fields_.back().phase_, ruvia::http3_field_observation_phase::end);
+    EXPECT_EQ(obs.fields_.back().phase_, ruvia::http_field_observation_phase::end);
     EXPECT_EQ(obs.fields_.back().field_index_, bad_req.size());
 
-    http3_peers limited({.max_field_section_size_ = 600});
+    http3_peers limited({.settings_ = {.max_field_section_size_ = 600}});
     EXPECT_EQ(receive_request(limited, bad_req, true).result_.status_, ruvia::http3_transport_status::protocol_error);
     EXPECT_EQ(limited.server_.connection_error(), ruvia::http3_error_code::excessive_load);
 
@@ -1194,9 +1248,9 @@ TEST(Ruvia, http3_field_section_budget_counts_filtered_fields_and_resets_between
     for (const auto& field : fields) {
         cost += 32 + field.name_.size() + field.value_.size();
     }
-    http3_peers exact({.max_field_section_size_ = cost});
+    http3_peers exact({.settings_ = {.max_field_section_size_ = cost}});
     ASSERT_TRUE(receive_request(exact, fields, false).head_);
-    http3_peers limited({.max_field_section_size_ = cost - 1});
+    http3_peers limited({.settings_ = {.max_field_section_size_ = cost - 1}});
     const auto wire = wire_headers(fields);
     http3_event_log log;
     const std::string_view bytes(wire);
@@ -1206,7 +1260,7 @@ TEST(Ruvia, http3_field_section_budget_counts_filtered_fields_and_resets_between
     EXPECT_EQ(result.error_code_, ruvia::http3_error_code::excessive_load);
     EXPECT_FALSE(log.names_message(0) || limited.server_.header_block_in_progress());
 
-    http3_peers peers({}, {.max_field_section_size_ = 256});
+    http3_peers peers({}, {.settings_ = {.max_field_section_size_ = 256}});
     ASSERT_EQ(peers.client_.submit_request_head(0, get_request_head), ruvia::http_submit_status::accepted);
     const std::string value(150, 'x');
     const auto response = wire_headers({{":status", "103"}, {"x-hint", value}}) + wire_headers({{":status", "200"}, {"x-final", value}}) + wire_headers({{"x-tail", value}});
@@ -1280,12 +1334,12 @@ TEST(Ruvia, http3_rejects_malformed_headers_nghttp3_would_silently_strip) {
             bool observed = false;
             ruvia::http3_server_options opts;
             if (with_observer) {
-                opts.field_observer_ = +[](void* ctx, const ruvia::http3_field_metadata& f) noexcept {
-                    if (f.phase_ == ruvia::http3_field_observation_phase::field && (f.name_.empty() || f.name_ == "bad name" || f.name_ == "x-ctrl" || f.name_ == "host")) {
+                opts.observers_.field_observer_ = +[](void* ctx, const ruvia::http3_field_metadata& f) noexcept {
+                    if (f.phase_ == ruvia::http_field_observation_phase::field && (f.name_.empty() || f.name_ == "bad name" || f.name_ == "x-ctrl" || f.name_ == "host")) {
                         *static_cast<bool*>(ctx) = true;
                     }
                 };
-                opts.observer_context_ = &observed;
+                opts.observers_.context_ = &observed;
             }
             http3_peers peers(opts);
             const auto fields = std::to_array<http3_wire_field>({{":method", "GET"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/"}, bad});
@@ -1298,7 +1352,7 @@ TEST(Ruvia, http3_rejects_malformed_headers_nghttp3_would_silently_strip) {
 TEST(Ruvia, http3_blocked_qpack_streams_unblock_incrementally_and_malformed_encoder_fails) {
     // 1. Blocked streams unblock incrementally as QPACK encoder inserts arrive; malformed stream 4 still fails closed.
     {
-        http3_peers peers({.max_field_section_size_ = 320, .qpack_max_dtable_capacity_ = 4096, .qpack_blocked_streams_ = 16});
+        http3_peers peers({.settings_ = {.max_field_section_size_ = 320, .qpack_max_dtable_capacity_ = 4096, .qpack_blocked_streams_ = 16}});
         http3_event_log slog;
         std::string control(1, '\x00');
         append_http3_wire_frame(control, 4, "");
@@ -1352,10 +1406,10 @@ TEST(Ruvia, http3_blocked_qpack_streams_unblock_incrementally_and_malformed_enco
     // 2. Malformed QPACK encoder stream fails connection with or without frame observer.
     for (const bool with_obs : {false, true}) {
         http3_observation obs;
-        ruvia::http3_server_options opts{.qpack_max_dtable_capacity_ = 64};
+        ruvia::http3_server_options opts{.settings_ = {.qpack_max_dtable_capacity_ = 64}};
         if (with_obs) {
-            opts.frame_observer_ = &http3_observation::frame;
-            opts.observer_context_ = &obs;
+            opts.observers_.frame_observer_ = &http3_observation::frame;
+            opts.observers_.context_ = &obs;
         }
         auto server = ruvia::http3_connection::server(opts);
         ASSERT_EQ(server.bind_control_streams(3, 7, 11), ruvia::http3_transport_status::accepted);

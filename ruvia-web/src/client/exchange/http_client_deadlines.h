@@ -2,13 +2,10 @@
 
 #include <chrono>
 #include <cstdint>
-#include <exception>
 #include <optional>
 
 #include "ruvia/operation_options.h"
 #include "ruvia/timeout_duration.h"
-#include "ruvia/worker_ref.h"
-#include "ruvia/worker_timer.h"
 
 namespace ruvia::detail {
 
@@ -87,41 +84,6 @@ private:
     std::optional<time_point> write_deadline_{};
     client_exchange_deadline_phase phase_{client_exchange_deadline_phase::acquiring};
     bool receive_complete_{false};
-};
-
-// Composite per-stream timer armed from client_exchange_deadline_tracker;
-// reschedules lazily when a deadline only moves later and cancels immediately
-// once no deadline remains (e.g. an accepted WebSocket session).
-class http_client_stream_timer final {
-public:
-    using time_point = std::chrono::steady_clock::time_point;
-    using expired_callback = void (*)(void*) noexcept;
-    using error_callback = void (*)(void*, std::exception_ptr) noexcept;
-
-    http_client_stream_timer() noexcept = default;
-    http_client_stream_timer(const http_client_stream_timer&) = delete;
-    http_client_stream_timer& operator=(const http_client_stream_timer&) = delete;
-    http_client_stream_timer(http_client_stream_timer&&) = delete;
-    http_client_stream_timer& operator=(http_client_stream_timer&&) = delete;
-    ~http_client_stream_timer() = default;
-
-    void cancel() noexcept;
-    void schedule_with_retry(const worker_ref& worker, const client_exchange_deadline_tracker& deadlines, void* context, expired_callback on_expired, error_callback on_error);
-    void schedule_with_retry(worker_ref&&, const client_exchange_deadline_tracker&, void*, expired_callback, error_callback) = delete;
-    void schedule_with_retry(const worker_ref&&, const client_exchange_deadline_tracker&, void*, expired_callback, error_callback) = delete;
-
-private:
-    void arm();
-    void on_timer(worker_timer_status outcome) noexcept;
-
-    const worker_ref* worker_{nullptr};
-    const client_exchange_deadline_tracker* deadlines_{nullptr};
-    void* context_{nullptr};
-    expired_callback on_expired_{nullptr};
-    error_callback on_error_{nullptr};
-    std::optional<time_point> timer_at_{};
-    // Declared last so timer cancellation runs before the state its callback touches.
-    worker_timer_registration timer_{};
 };
 
 }  // namespace ruvia::detail
