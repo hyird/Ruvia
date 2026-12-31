@@ -36,20 +36,20 @@ const fs::path& pipelined_file() {
 class pipelining_routes final {
 public:
     ruvia::task<ruvia::http_response> item(ruvia::buffered_context& c) {
-        co_return c.text("item-" + std::string(c.request().param("id").value_or("")));
+        co_return ruvia::response::text("item-" + std::string(c.request().param("id").value_or("")));
     }
-    ruvia::task<ruvia::http_response> large(ruvia::buffered_context& c) {
-        co_return c.text(std::string(64 * 1024, 'L') + "large-end");
+    ruvia::task<ruvia::http_response> large(ruvia::buffered_context&) {
+        co_return ruvia::response::text(std::string(64 * 1024, 'L') + "large-end");
     }
     ruvia::task<ruvia::http_response> hint(ruvia::buffered_context& c) {
         const std::string val(2000, 'h');
         const ruvia::http_header_view h[] = {{"X-Hint", val}};
         const bool big = c.request().query("long").has_value();
-        co_await c.inform(big ? ruvia::http_interim_response_head(ruvia::http_status::early_hints, h) : ruvia::http_interim_response_head(ruvia::http_status::early_hints));
-        co_return c.text(big ? "long-hinted" : "hinted");
+        co_await c.transport().inform(big ? ruvia::http_interim_response_head(ruvia::http_status::early_hints, h) : ruvia::http_interim_response_head(ruvia::http_status::early_hints));
+        co_return ruvia::response::text(big ? "long-hinted" : "hinted");
     }
-    ruvia::task<ruvia::http_response> too_many(ruvia::buffered_context& c) {
-        auto r = c.text("unsendable");
+    ruvia::task<ruvia::http_response> too_many(ruvia::buffered_context&) {
+        auto r = ruvia::response::text("unsendable");
         const std::string val(1024, 'v');
         for (int i = 0; i < 70; ++i) {
             r.header("X-Field-" + std::to_string(i), val);
@@ -57,15 +57,15 @@ public:
         co_return r;
     }
     ruvia::task<ruvia::http_response> file(ruvia::buffered_context& c) {
-        co_return co_await c.file({.path_ = pipelined_file()});
+        co_return co_await c.response().file({.path_ = pipelined_file()});
     }
     ruvia::task<ruvia::http_response> echo(ruvia::buffered_context& c) {
-        const auto a = co_await c.read_body_text_view(), b = co_await c.read_body_text_view();
-        co_return c.text(a == b ? "echo-" + std::string(b) : std::string("mismatch"));
+        const auto a = co_await c.body().read_text(), b = co_await c.body().read_text();
+        co_return ruvia::response::text(a == b ? "echo-" + std::string(b) : std::string("mismatch"));
     }
     ruvia::task<void> stream(ruvia::stream_context& c) {
-        const std::string body = c.request().query("echo") ? "stream-echo-" + std::string(co_await c.read_body_text_view()) : std::string("streamed-chunk");
-        if (auto writer = co_await c.stream().commit()) {
+        const std::string body = c.request().query("echo") ? "stream-echo-" + std::string(co_await c.body().read_text()) : std::string("streamed-chunk");
+        if (auto writer = co_await c.response().stream().commit()) {
             co_await writer->write(body);
         }
     }

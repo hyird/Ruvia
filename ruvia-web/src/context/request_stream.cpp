@@ -122,8 +122,16 @@ const http_request& request_stream::request() const& noexcept {
     return detail::context_access::request(context_);
 }
 
-request_body_state request_stream::body_state() const noexcept {
-    return detail::context_access::services(context_).io().body_state();
+const worker_ref& request_stream::worker() const& noexcept {
+    return context_.worker();
+}
+
+::ruvia::stop_token request_stream::stop_token() const noexcept {
+    return context_.stop_token();
+}
+
+::ruvia::stop_token request_stream::worker_stop_token() const noexcept {
+    return context_.worker_stop_token();
 }
 
 void request_stream::reset_stream() & {
@@ -144,22 +152,101 @@ void request_stream::reset_stream(http3_error_code error) & {
     detail::context_access::services(context_).reset_request(error);
 }
 
-body_reader& request_stream::body_stream() & {
-    if (accept_tunnel_ != nullptr) {
+body_reader& request_stream_body::stream() const {
+    if (owner_->accept_tunnel_ != nullptr) {
         throw std::logic_error("a tunnel request carries no content: its bytes belong to accept_tunnel()");
     }
-    return context_.body_stream();
+    return owner_->context_.body().stream();
 }
 
-void request_stream::respond(http_response&& response) & {
-    require_unselected_response();
-    if (tunnel_requested() && request().known_method() == http_known_method::connect && response.status().is_successful()) {
+request_body_state request_stream_body::state() const noexcept {
+    return detail::context_access::services(owner_->context_).io().body_state();
+}
+
+multipart_reader request_stream_body::multipart_stream() const {
+    return detail::make_request_multipart_reader(detail::context_access::request(owner_->context_), stream());
+}
+
+const http_header_block& request_stream_body::trailers() const noexcept {
+    return owner_->context_.body().trailers();
+}
+
+std::optional<std::string_view> request_stream_body::trailer(std::string_view name) const noexcept {
+    return owner_->context_.body().trailer(name);
+}
+
+http_unique_field_lookup request_stream_body::unique_trailer(std::string_view name) const noexcept {
+    return owner_->context_.body().unique_trailer(name);
+}
+
+void request_stream_response::set(http_response&& response_value) const {
+    owner_->require_unselected_response();
+    if (owner_->tunnel_requested() && owner_->request().known_method() == http_known_method::connect && response_value.status().is_successful()) {
         throw std::logic_error("a 2xx response to CONNECT establishes the tunnel; use accept_tunnel()");
     }
-    if (response.status() == http_status::switching_protocols) {
+    if (response_value.status() == http_status::switching_protocols) {
         throw std::logic_error("a 101 response requires accept_tunnel() or accept_websocket()");
     }
-    context_.respond(std::move(response));
+    owner_->context_.response().set(std::move(response_value));
+}
+
+context_response_editor request_stream_response::overrides() const noexcept {
+    return owner_->context_.response().overrides();
+}
+
+bool request_stream_response::committed() const noexcept {
+    return owner_->context_.response().committed();
+}
+
+task<http_response> request_stream_response::file(file_response_options options, response_options head) const {
+    return owner_->operation_scope_.attach(detail::context_access::file(owner_->context_, options, head));
+}
+
+task<http_response> request_stream_response::static_file(const static_root_snapshot& root, static_file_response_options options, response_options head) const {
+    return owner_->operation_scope_.attach(detail::context_access::static_file(owner_->context_, root, options, head));
+}
+
+task<http_response> request_stream_response::invoke_error(http_status_code status, response_options extra) const {
+    return invoke_error(http_error_view{.status_ = status}, extra);
+}
+
+task<http_response> request_stream_response::invoke_error(http_error_view info, response_options extra) const {
+    return owner_->operation_scope_.attach(owner_->context_.response().invoke_error(info, extra));
+}
+
+task<void> request_stream_response::respond_error(http_status_code status, response_options extra) const {
+    return respond_error(http_error_view{.status_ = status}, extra);
+}
+
+task<void> request_stream_response::respond_error(http_error_view info, response_options extra) const {
+    owner_->require_unselected_response();
+    return owner_->operation_scope_.attach(owner_->context_.response().respond_error(info, extra));
+}
+
+task<response_send_result> request_stream_response::send(http_response&& response_value, operation_options operation) const {
+    owner_->require_unselected_response();
+    return owner_->context_.response().send(std::move(response_value), std::move(operation));
+}
+
+task<response_send_result> request_stream_response::send_file(file_response_options options, response_options head, operation_options operation) const {
+    owner_->require_unselected_response();
+    return owner_->context_.response().send_file(options, head, std::move(operation));
+}
+
+response_send_progress request_stream_response::send_progress() const noexcept {
+    return owner_->context_.response().send_progress();
+}
+
+response_stream_head request_stream_response::stream(response_options head) const {
+    return owner_->context_.response().stream(head);
+}
+
+response_stream_head request_stream_response::stream_text(response_options head) const {
+    return owner_->context_.response().stream_text(head);
+}
+
+sse_head request_stream_response::stream_sse(response_options head) const {
+    return owner_->context_.response().stream_sse(head);
 }
 
 bool request_stream::tunnel_requested() const noexcept {

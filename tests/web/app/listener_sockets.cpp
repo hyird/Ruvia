@@ -86,11 +86,11 @@ struct running_app final {
 
 class listener_controller final {
 public:
-    ruvia::task<ruvia::http_response> hello(ruvia::buffered_context& c) {
-        co_return c.text(std::string_view("hello"));
+    ruvia::task<ruvia::http_response> hello(ruvia::buffered_context&) {
+        co_return ruvia::response::text(std::string_view("hello"));
     }
     ruvia::task<ruvia::http_response> worker(ruvia::buffered_context& c) {
-        co_return c.text(std::to_string(c.worker().id()));
+        co_return ruvia::response::text(std::to_string(c.worker().id()));
     }
     ruvia::task<ruvia::http_response> control(ruvia::buffered_context& c) {
         const ruvia::listener_endpoint ep{.address_ = "127.0.0.1", .port_ = g_controlled_port.load()};
@@ -101,9 +101,9 @@ public:
         co_await ruvia::app().add_listener(c.worker(), {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port}});
         co_await ruvia::app().remove_listener(c.worker(), {.address_ = "127.0.0.1", .port_ = port});
 #if defined(_WIN32)
-        co_return c.text("added removed");
+        co_return ruvia::response::text("added removed");
 #else
-        co_return c.text("added removed duplicated");
+        co_return ruvia::response::text("added removed duplicated");
 #endif
     }
 };
@@ -167,7 +167,7 @@ std::string https_served_name(asio::io_context& io, asio::ssl::context& cli, con
 
 ruvia::http_server_callbacks hello_callbacks(const ruvia::worker_ref&) {
     return {.request_stream_ = [](ruvia::request_stream& stream) -> ruvia::task<void> {
-        stream.respond(stream.text(std::string_view("hello")));
+        stream.response().set(ruvia::response::text(std::string_view("hello")));
         co_return;
     }};
 }

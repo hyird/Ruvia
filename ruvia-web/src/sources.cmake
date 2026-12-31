@@ -116,7 +116,6 @@ ruvia_feature(WEB
         include/ruvia/model_schema.h
         include/ruvia/detail/model_wire_dispatch.h
         include/ruvia/rate_limiting.h
-        include/ruvia/request_exchange.h
         include/ruvia/request_state.h
         include/ruvia/request_stream.h
         include/ruvia/response_send.h

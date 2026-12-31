@@ -49,7 +49,7 @@ public:
         body.append(" dispatched=");
         body.append(std::to_string(state_value.dispatched_));
         body.push_back('\n');
-        co_return c.text(std::move(body));
+        co_return ruvia::response::text(std::move(body));
     }
 
     // Blocking escape hatch. The callable runs on a pool thread, so it must own
@@ -67,7 +67,7 @@ public:
         body.append("checksum=");
         body.append(std::to_string(checksum));
         body.push_back('\n');
-        co_return c.text(std::move(body));
+        co_return ruvia::response::text(std::move(body));
     }
 
     // The same work, with the overload answered by this handler instead of by
@@ -78,19 +78,19 @@ public:
             return slow_checksum(input);
         }, {.timeout_ = std::chrono::seconds(2)});
         if (!result_value.completed()) {
-            co_return c.error_response({.status_ = ruvia::http_status::service_unavailable, .code_ = "busy", .message_ = ruvia::describe_blocking_status(result_value.status())});
+            co_return ruvia::response::error({.status_ = ruvia::http_status::service_unavailable, .code_ = "busy", .message_ = ruvia::describe_blocking_status(result_value.status())});
         }
         std::string body;
         body.append("checksum=");
         body.append(std::to_string(std::move(result_value).take_value()));
         body.push_back('\n');
-        co_return c.text(std::move(body));
+        co_return ruvia::response::text(std::move(body));
     }
 
     // Cross-worker dispatch: pick a worker by key and post a job onto its
     // event loop. The job sees the SAME per-worker state instance that
     // worker's HTTP requests see.
-    ruvia::task<ruvia::http_response> fanout(ruvia::buffered_context& c) {
+    ruvia::task<ruvia::http_response> fanout(ruvia::buffered_context&) {
         std::size_t accepted = 0;
         for (const auto& worker : ruvia::app().worker_refs()) {
             const auto posted = worker.post([](ruvia::web_worker_context& ctx) -> ruvia::task<void> {
@@ -105,7 +105,7 @@ public:
         body.append("posted=");
         body.append(std::to_string(accepted));
         body.push_back('\n');
-        co_return c.text(std::move(body));
+        co_return ruvia::response::text(std::move(body));
     }
 };
 

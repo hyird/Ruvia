@@ -1331,19 +1331,11 @@ template <typename field_type, bytes_encoding bin_encoding, bool allow_stringifi
         if (!budget.coerce_scalars()) {
             return std::nullopt;
         }
-        auto parse_bool_text = [](std::string_view text_value) noexcept -> std::optional<bool> {
-            if (text_value == "true" || text_value == "1") {
-                return true;
-            }
-            if (text_value == "false" || text_value == "0") {
-                return false;
-            }
-            return std::nullopt;
-        };
+        [[nodiscard]] extern std::optional<bool> parse_request_bool(std::string_view decoded) noexcept;
         if constexpr (text) {
             skip_json_whitespace(input);
             if (input.starts_with('"')) {
-                return parse_json_string_as(input, budget, json_text_charge::once, parse_bool_text);
+                return parse_json_string_as(input, budget, json_text_charge::once, parse_request_bool);
             }
             const auto token = scan_json_number_token(input);
             if (token.length_ == 1) {
@@ -1356,7 +1348,7 @@ template <typename field_type, bytes_encoding bin_encoding, bool allow_stringifi
             return std::nullopt;
         } else {
             if (input.kind() == json_node_kind::string) {
-                return parse_json_string_as(input, budget, json_text_charge::once, parse_bool_text);
+                return parse_json_string_as(input, budget, json_text_charge::once, parse_request_bool);
             }
             if (const auto number = input.read_number()) {
                 if (number->slice_ == "1") {

@@ -8,11 +8,11 @@
 namespace startup_test {
 
 ruvia::task<ruvia::http_response> connection_controller::connection(ruvia::buffered_context& context) {
-    const auto info = context.connection();
+    const auto info = context.transport().connection();
     std::string result = info.client().address().to_string();
     result += info.via_trusted_proxy() ? ":proxy" : ":direct";
     result += info.scheme() == ruvia::http_scheme::https ? ":https" : ":http";
-    co_return context.text(std::string_view(result));
+    co_return ruvia::response::text(std::string_view(result));
 }
 
 }  // namespace startup_test

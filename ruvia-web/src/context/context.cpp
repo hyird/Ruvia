@@ -20,6 +20,22 @@ namespace ruvia {
     return request_storage_.operation_scope_;
 }
 
+::ruvia::capability_scope& detail::context_operation_scope(context& context_value) noexcept {
+    return detail::context_access::capability_scope(context_value);
+}
+
+const worker_ref& context::worker() const& noexcept {
+    return runtime_services().worker();
+}
+
+::ruvia::stop_token context::stop_token() const noexcept {
+    return runtime_services().stop_token();
+}
+
+::ruvia::stop_token context::worker_stop_token() const noexcept {
+    return runtime_services().worker_stop_token();
+}
+
 std::exception_ptr context::exception() const noexcept {
     return request_storage_.dispatch_.error_;
 }
@@ -74,22 +90,6 @@ const worker_ref& upgraded_context::worker() const& noexcept {
 
 ruvia::worker_services upgraded_context::services() const noexcept {
     return context_->services();
-}
-
-const connection_info& upgraded_context::connection() const& noexcept {
-    return context_->connection();
-}
-
-std::shared_ptr<void> upgraded_context::connection_state() const noexcept {
-    return context_->connection_state();
-}
-
-void upgraded_context::abort_connection() noexcept {
-    context_->abort_connection();
-}
-
-bool upgraded_context::early_data() const noexcept {
-    return context_->early_data();
 }
 
 std::string upgraded_context::url_for(std::string_view pattern, argument_list<std::string_view> values) const {

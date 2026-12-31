@@ -31,6 +31,11 @@ enum class validation_target : std::uint8_t {
     input,
 };
 
+struct request_model_parse_options final {
+    model_parse_options parse_{};
+    http_status_code validation_error_status_{http_status::bad_request};
+};
+
 // Structural NTTP wrapper ensuring route model validation error status codes
 // are checked 4xx/5xx http_status_code values at compile time.
 struct validation_error_status final {
@@ -51,6 +56,8 @@ struct validation_error_status final {
 [[nodiscard]] bool is_form_urlencoded_media_type(std::string_view content_type) noexcept;
 
 namespace detail {
+
+[[nodiscard]] task<tl::expected<std::string_view, request_bind_error>> try_read_unscoped_request_body_text(context& context_value, operation_options operation);
 
 [[nodiscard]] std::optional<validation_target> request_body_media_type(context_request request, validation_target target);
 
@@ -81,6 +88,7 @@ template <typename model_type>
 struct request_model_reader final {
     static constexpr bool json_input = std::same_as<model_type, std::remove_cvref_t<model_type>> && model_input_field<model_type>;
     static constexpr bool object_input = json_input && ruvia_model<model_type>;
+    static constexpr bool form_input = object_input && is_form_parsable_model<model_type>;
 
     template <validation_target target>
         requires(!reads_request_body<target>)
@@ -91,9 +99,9 @@ struct request_model_reader final {
     }
 
     template <validation_target target, typename result_type = model_type>
-    [[nodiscard]] static auto read_scoped(context& c, capability_scope& scope, operation_options operation, const request_model_parse_options& options) {
+    [[nodiscard]] static auto read_scoped(context& c, operation_options operation, const request_model_parse_options& options) {
         validate_request_model_parse_options(options);
-        return scope.attach(read<target, result_type>(c, std::move(operation), options));
+        return context_operation_scope(c).attach(read<target, result_type>(c, std::move(operation), options));
     }
 
     template <validation_target target>
@@ -106,7 +114,7 @@ struct request_model_reader final {
         }
         auto parsed = source.parse(options);
         if (!parsed) {
-            co_await c.respond_error(parsed.error());
+            co_await c.response().respond_error(parsed.error());
             co_return;
         }
         auto binding = bind_validated_model(c, *parsed);
@@ -175,9 +183,6 @@ private:
     [[nodiscard]] static task<tl::expected<result_type, request_bind_error>> read(context& c, operation_options operation, request_model_parse_options options) {
         input<target> source(c.request());
         if constexpr (target == validation_target::input && std::same_as<result_type, std::optional<model_type>>) {
-            // If Content-Type is explicitly present and neither JSON nor form,
-            // only an empty decoded body can match query; a non-empty unmatched
-            // body stays cached on context for downstream readers.
             source.body_ = co_await try_read_unscoped_request_body_text(c, std::move(operation));
         } else if (source.type_) {
             source.body_ = co_await try_read_unscoped_request_body_text(c, std::move(operation));
@@ -189,10 +194,19 @@ private:
     }
 };
 
+template <typename t_type>
+concept request_json_input = request_model_reader<t_type>::json_input;
+
+template <typename t_type>
+concept request_object_input = request_model_reader<t_type>::object_input;
+
+template <typename t_type>
+concept request_form_input = request_model_reader<t_type>::form_input;
+
 }  // namespace detail
 
 template <validation_target target, typename body_type, model_parse_options options = model_parse_options{}, validation_error_status error_status = http_status::bad_request>
-    requires((target == validation_target::json ? detail::request_json_input<body_type> : detail::request_object_input<body_type>) &&
+    requires((target == validation_target::json ? detail::request_json_input<body_type> : detail::request_form_input<body_type>) &&
         options.max_array_elements_ > 0 && options.max_representation_bytes_ > 0 && options.max_scanned_tokens_ > 0 && error_status.status().is_error())
 class request_model_binder final {
 public:
@@ -229,64 +243,67 @@ using header_model = request_model_binder<validation_target::header, body_type, 
 template <typename body_type, model_parse_options options = model_parse_options{}, validation_error_status error_status = http_status::bad_request>
 using cookie_model = request_model_binder<validation_target::cookie, body_type, options, error_status>;
 
+// Free-function typed model readers over `context`. Conditional `_if` readers
+// leave an unmatched body untouched. Only `read_input` falls back to query
+// fields, and only when the successfully decoded body is empty.
 template <detail::request_json_input t_type>
-task<tl::expected<t_type, request_bind_error>> context::read_json(operation_options operation, request_model_parse_options parse_options) & {
-    return detail::request_model_reader<t_type>::template read_scoped<validation_target::json>(*this, operation_scope(), std::move(operation), parse_options);
+[[nodiscard]] inline task<tl::expected<t_type, request_bind_error>> read_json(context& c, operation_options operation = {}, request_model_parse_options parse_options = {}) {
+    return detail::request_model_reader<t_type>::template read_scoped<validation_target::json>(c, std::move(operation), parse_options);
 }
 
-template <detail::request_object_input t_type>
-task<tl::expected<t_type, request_bind_error>> context::read_form(operation_options operation, request_model_parse_options parse_options) & {
-    return detail::request_model_reader<t_type>::template read_scoped<validation_target::form>(*this, operation_scope(), std::move(operation), parse_options);
+template <detail::request_form_input t_type>
+[[nodiscard]] inline task<tl::expected<t_type, request_bind_error>> read_form(context& c, operation_options operation = {}, request_model_parse_options parse_options = {}) {
+    return detail::request_model_reader<t_type>::template read_scoped<validation_target::form>(c, std::move(operation), parse_options);
 }
 
-template <detail::request_object_input t_type>
-task<tl::expected<t_type, request_bind_error>> context::read_body_model(operation_options operation, request_model_parse_options parse_options) & {
-    return detail::request_model_reader<t_type>::template read_scoped<validation_target::body>(*this, operation_scope(), std::move(operation), parse_options);
+template <detail::request_form_input t_type>
+[[nodiscard]] inline task<tl::expected<t_type, request_bind_error>> read_body_model(context& c, operation_options operation = {}, request_model_parse_options parse_options = {}) {
+    return detail::request_model_reader<t_type>::template read_scoped<validation_target::body>(c, std::move(operation), parse_options);
 }
 
-template <detail::request_object_input t_type>
-task<tl::expected<t_type, request_bind_error>> context::read_input(operation_options operation, request_model_parse_options parse_options) & {
-    return detail::request_model_reader<t_type>::template read_scoped<validation_target::input>(*this, operation_scope(), std::move(operation), parse_options);
+template <detail::request_form_input t_type>
+[[nodiscard]] inline task<tl::expected<t_type, request_bind_error>> read_input(context& c, operation_options operation = {}, request_model_parse_options parse_options = {}) {
+    return detail::request_model_reader<t_type>::template read_scoped<validation_target::input>(c, std::move(operation), parse_options);
 }
 
 template <detail::request_json_input t_type>
-task<tl::expected<std::optional<t_type>, request_bind_error>> context::read_json_if(operation_options operation, request_model_parse_options parse_options) & {
-    return detail::request_model_reader<t_type>::template read_scoped<validation_target::json, std::optional<t_type>>(*this, operation_scope(), std::move(operation), parse_options);
+[[nodiscard]] inline task<tl::expected<std::optional<t_type>, request_bind_error>> read_json_if(context& c, operation_options operation = {}, request_model_parse_options parse_options = {}) {
+    return detail::request_model_reader<t_type>::template read_scoped<validation_target::json, std::optional<t_type>>(c, std::move(operation), parse_options);
 }
 
-template <detail::request_object_input t_type>
-task<tl::expected<std::optional<t_type>, request_bind_error>> context::read_form_if(operation_options operation, request_model_parse_options parse_options) & {
-    return detail::request_model_reader<t_type>::template read_scoped<validation_target::form, std::optional<t_type>>(*this, operation_scope(), std::move(operation), parse_options);
+template <detail::request_form_input t_type>
+[[nodiscard]] inline task<tl::expected<std::optional<t_type>, request_bind_error>> read_form_if(context& c, operation_options operation = {}, request_model_parse_options parse_options = {}) {
+    return detail::request_model_reader<t_type>::template read_scoped<validation_target::form, std::optional<t_type>>(c, std::move(operation), parse_options);
 }
 
-template <detail::request_object_input t_type>
-task<tl::expected<std::optional<t_type>, request_bind_error>> context::read_body_model_if(operation_options operation, request_model_parse_options parse_options) & {
-    return detail::request_model_reader<t_type>::template read_scoped<validation_target::body, std::optional<t_type>>(*this, operation_scope(), std::move(operation), parse_options);
+template <detail::request_form_input t_type>
+[[nodiscard]] inline task<tl::expected<std::optional<t_type>, request_bind_error>> read_body_model_if(context& c, operation_options operation = {}, request_model_parse_options parse_options = {}) {
+    return detail::request_model_reader<t_type>::template read_scoped<validation_target::body, std::optional<t_type>>(c, std::move(operation), parse_options);
 }
 
-template <detail::request_object_input t_type>
-task<tl::expected<std::optional<t_type>, request_bind_error>> context::read_input_if(operation_options operation, request_model_parse_options parse_options) & {
-    return detail::request_model_reader<t_type>::template read_scoped<validation_target::input, std::optional<t_type>>(*this, operation_scope(), std::move(operation), parse_options);
+template <detail::request_form_input t_type>
+[[nodiscard]] inline task<tl::expected<std::optional<t_type>, request_bind_error>> read_input_if(context& c, operation_options operation = {}, request_model_parse_options parse_options = {}) {
+    return detail::request_model_reader<t_type>::template read_scoped<validation_target::input, std::optional<t_type>>(c, std::move(operation), parse_options);
 }
 
-template <detail::request_object_input t_type>
-tl::expected<t_type, request_bind_error> context::read_query(request_model_parse_options parse_options) const {
-    return detail::request_model_reader<t_type>::template read_fields_sync<validation_target::query>(request(), parse_options);
+template <detail::request_form_input t_type>
+[[nodiscard]] inline tl::expected<t_type, request_bind_error> read_query(const context& c, request_model_parse_options parse_options = {}) {
+    return detail::request_model_reader<t_type>::template read_fields_sync<validation_target::query>(c.request(), parse_options);
 }
 
-template <detail::request_object_input t_type>
-tl::expected<t_type, request_bind_error> context::read_params(request_model_parse_options parse_options) const {
-    return detail::request_model_reader<t_type>::template read_fields_sync<validation_target::param>(request(), parse_options);
+template <detail::request_form_input t_type>
+[[nodiscard]] inline tl::expected<t_type, request_bind_error> read_params(const context& c, request_model_parse_options parse_options = {}) {
+    return detail::request_model_reader<t_type>::template read_fields_sync<validation_target::param>(c.request(), parse_options);
 }
 
-template <detail::request_object_input t_type>
-tl::expected<t_type, request_bind_error> context::read_headers(request_model_parse_options parse_options) const {
-    return detail::request_model_reader<t_type>::template read_fields_sync<validation_target::header>(request(), parse_options);
+template <detail::request_form_input t_type>
+[[nodiscard]] inline tl::expected<t_type, request_bind_error> read_headers(const context& c, request_model_parse_options parse_options = {}) {
+    return detail::request_model_reader<t_type>::template read_fields_sync<validation_target::header>(c.request(), parse_options);
 }
 
-template <detail::request_object_input t_type>
-tl::expected<t_type, request_bind_error> context::read_cookies(request_model_parse_options parse_options) const {
-    return detail::request_model_reader<t_type>::template read_fields_sync<validation_target::cookie>(request(), parse_options);
+template <detail::request_form_input t_type>
+[[nodiscard]] inline tl::expected<t_type, request_bind_error> read_cookies(const context& c, request_model_parse_options parse_options = {}) {
+    return detail::request_model_reader<t_type>::template read_fields_sync<validation_target::cookie>(c.request(), parse_options);
 }
 
 }  // namespace ruvia

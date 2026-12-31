@@ -50,8 +50,8 @@ public:
 
 class lifecycle_controller final {
 public:
-    ruvia::task<ruvia::http_response> fast(ruvia::buffered_context& c) {
-        co_return c.text(std::string_view("fast"));
+    ruvia::task<ruvia::http_response> fast(ruvia::buffered_context&) {
+        co_return ruvia::response::text(std::string_view("fast"));
     }
     ruvia::task<ruvia::http_response> slow(ruvia::buffered_context& c) {
         auto& s = state();
@@ -61,13 +61,13 @@ public:
             (void)co_await ruvia::sleep_for(c.worker(), 1ms, stop);
         }
         s.slow_saw_stop_ = stop.stop_requested();
-        co_return c.text(std::string_view("slow-done"));
+        co_return ruvia::response::text(std::string_view("slow-done"));
     }
     ruvia::task<ruvia::http_response> stuck(ruvia::buffered_context& c) {
         auto& s = state();
         s.stuck_entered_ = true;
         s.stuck_cancelled_ = co_await ruvia::sleep_for(c.worker(), 1h, c.stop_token()) == ruvia::sleep_status::cancelled;
-        co_return c.text(std::string_view("stuck-done"));
+        co_return ruvia::response::text(std::string_view("stuck-done"));
     }
     ruvia::task<void> held_socket(ruvia::upgraded_context&, ruvia::websocket& ws) {
         state().upgrade_handler_ran_ = true;

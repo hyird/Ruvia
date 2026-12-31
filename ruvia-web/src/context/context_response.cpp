@@ -89,13 +89,13 @@ void validate_error_response_options(const response_options& extra) {
 
 [[nodiscard]] task<bool> respond_error_owned_outcome(context& context_value, http_error_value owned_info) {
     auto outcome = co_await make_error_response_outcome_owned(context_value, std::move(owned_info));
-    context_value.respond(std::move(outcome.response_));
+    context_value.response().set(std::move(outcome.response_));
     co_return !outcome.handler_failed_;
 }
 
 [[nodiscard]] task<void> respond_error_owned(context& context_value, http_error_value owned_info, http_response_headers extra_headers) {
     auto outcome = co_await make_error_response_outcome_owned(context_value, std::move(owned_info), std::move(extra_headers));
-    context_value.respond(std::move(outcome.response_));
+    context_value.response().set(std::move(outcome.response_));
 }
 
 }  // namespace
@@ -162,10 +162,6 @@ void context_response_editor::status(http_status_code status_code) {
     }
 }
 
-bool context::committed() const noexcept {
-    return response_output().committed();
-}
-
 void context_response_editor::remove_header(std::string_view name) {
     target().remove_header(name);
 }
@@ -200,15 +196,11 @@ const detail::context_response_state& context::response_state() const noexcept {
     return request_storage_.response_state_;
 }
 
-const http_response* context::response() const& noexcept {
-    return response_state().final();
-}
-
 bool context::has_response() const noexcept {
     return response_state().final() != nullptr;
 }
 
-void context::respond(http_response&& response) & {
+void context::set_response_checked(http_response&& response) {
     if (auto* channel = response_output().response_stream()) {
         auto lease = acquire_lane(detail::streaming_access::output_lane(*channel), "response stream output operation is already in progress");
         store_response(std::move(response));
@@ -225,94 +217,139 @@ bool detail::context_response_output::committed() const noexcept {
     return writer == nullptr || writer->committed();
 }
 
-template <typename host_type>
-context& request_exchange<host_type>::exchange() noexcept {
-    return static_cast<host_type&>(*this).exchange_context();
-}
-
-template <typename host_type>
-const context& request_exchange<host_type>::exchange() const noexcept {
-    return static_cast<const host_type&>(*this).exchange_context();
-}
-
-template <typename host_type>
-http_response request_exchange<host_type>::response_body(response_options options) const {
+http_response response::body(response_options options) {
     return detail::make_response(options);
 }
 
-template <typename host_type>
-http_response request_exchange<host_type>::response_body(outbound_bytes body, response_options options) const {
-    auto response = detail::make_response(options);
-    response.body(std::move(body));
-    return response;
+http_response response::body(outbound_bytes content, response_options options) {
+    auto result = detail::make_response(options);
+    result.body(std::move(content));
+    return result;
 }
 
-template <typename host_type>
-http_response request_exchange<host_type>::response_body(static_text body, response_options options) const {
-    auto response = detail::make_response(options);
-    response.static_body(body);
-    return response;
+http_response response::body(static_text content, response_options options) {
+    auto result = detail::make_response(options);
+    result.static_body(content);
+    return result;
 }
 
-template <typename host_type>
-http_response request_exchange<host_type>::text(outbound_bytes body, response_options options) const {
-    auto response = detail::make_response(options, http_content_type::text_plain_utf8);
-    response.body(std::move(body));
-    return response;
+http_response response::text(outbound_bytes content, response_options options) {
+    auto result = detail::make_response(options, http_content_type::text_plain_utf8);
+    result.body(std::move(content));
+    return result;
 }
 
-template <typename host_type>
-http_response request_exchange<host_type>::text(static_text body, response_options options) const {
-    auto response = detail::make_response(options, http_content_type::text_plain_utf8);
-    response.static_body(body);
-    return response;
+http_response response::text(static_text content, response_options options) {
+    auto result = detail::make_response(options, http_content_type::text_plain_utf8);
+    result.static_body(content);
+    return result;
 }
 
-template <typename host_type>
-context_response_editor request_exchange<host_type>::response_overrides() & noexcept {
-    return context_response_editor(exchange(), context_response_editor::target_type::policy);
+http_response response::json_serialized(std::string&& body_text, const response_options& options) {
+    return make_owned_json_response(std::move(body_text), options);
 }
 
-template <typename host_type>
-response_send_progress stream_response_access<host_type>::send_progress() const noexcept {
-    const auto* channel = static_cast<const host_type&>(*this).exchange_context().response_output().response_stream();
+http_response response::json_raw(outbound_bytes content, response_options options) {
+    return make_owned_json_response(std::move(content), options);
+}
+
+http_response response::json_raw(static_text content, response_options options) {
+    return make_static_json_response(content, options);
+}
+
+http_response response::html(outbound_bytes content, response_options options) {
+    auto result = detail::make_response(options, http_content_type::text_html_utf8);
+    result.body(std::move(content));
+    return result;
+}
+
+http_response response::html(static_text content, response_options options) {
+    auto result = detail::make_response(options, http_content_type::text_html_utf8);
+    result.static_body(content);
+    return result;
+}
+
+http_response response::error(http_error_view info, response_options extra) {
+    validate_error_response_options(extra);
+    auto result = detail::make_default_error_response(info);
+    apply_response_options(result, extra);
+    return result;
+}
+
+http_response response::error(http_status_code status, response_options extra) {
+    return error(http_error_view{.status_ = status}, extra);
+}
+
+void context_response::set(http_response&& response_value) const {
+    owner_->set_response_checked(std::move(response_value));
+}
+
+const http_response* context_response::current() const noexcept {
+    return owner_->response_state().final();
+}
+
+bool context_response::committed() const noexcept {
+    return owner_->response_output().committed();
+}
+
+task<http_response> context_response::file(file_response_options options, response_options head) const {
+    return owner_->operation_scope().attach(detail::context_access::file(*owner_, options, head));
+}
+
+task<http_response> context_response::static_file(const static_root_snapshot& root, static_file_response_options options, response_options head) const {
+    return owner_->operation_scope().attach(detail::context_access::static_file(*owner_, root, options, head));
+}
+
+task<http_response> context_response::invoke_error(http_error_view info, response_options extra) const {
+    validate_error_response_options(extra);
+    return owner_->operation_scope().attach(make_error_response_owned(*owner_, info.to_owned(), detail::make_response(extra).take_headers()));
+}
+
+task<http_response> context_response::invoke_error(http_status_code status, response_options extra) const {
+    return invoke_error(http_error_view{.status_ = status}, extra);
+}
+
+task<void> context_response::respond_error(http_error_view info, response_options extra) const {
+    validate_error_response_options(extra);
+    if (committed()) {
+        throw std::logic_error("response is already committed");
+    }
+    return owner_->operation_scope().attach(respond_error_owned(*owner_, info.to_owned(), detail::make_response(extra).take_headers()));
+}
+
+task<void> context_response::respond_error(http_status_code status, response_options extra) const {
+    return respond_error(http_error_view{.status_ = status}, extra);
+}
+
+response_send_progress stream_context_response::send_progress() const noexcept {
+    const auto* channel = owner_->response_output().response_stream();
     return channel ? channel->send_progress() : response_send_progress{};
 }
 
-template <typename host_type>
-task<response_send_result> stream_response_access<host_type>::send(http_response&& response, operation_options operation) & {
-    auto& context_value = static_cast<host_type&>(*this).exchange_context();
-    return context_value.stage_stream_head({}).send(std::move(response), std::move(operation));
+task<response_send_result> stream_context_response::send(http_response&& response_value, operation_options operation) const {
+    return owner_->stage_stream_head({}).send(std::move(response_value), std::move(operation));
 }
 
-template <typename host_type>
-task<response_send_result> stream_response_access<host_type>::send_file(file_response_options options, response_options head, operation_options operation) & {
-    auto& context_value = static_cast<host_type&>(*this).exchange_context();
-    return context_value.stage_stream_head({}).send(detail::context_access::file(context_value, options, head), std::move(operation));
+task<response_send_result> stream_context_response::send_file(file_response_options options, response_options head, operation_options operation) const {
+    return owner_->stage_stream_head({}).send(detail::context_access::file(*owner_, options, head), std::move(operation));
 }
 
-template <typename host_type>
-response_stream_head stream_response_access<host_type>::stream(response_options head) & {
-    auto& context_value = static_cast<host_type&>(*this).exchange_context();
-    return response_stream_head(context_value.stage_stream_head(head));
+response_stream_head stream_context_response::stream(response_options head) const {
+    return response_stream_head(owner_->stage_stream_head(head));
 }
 
-template <typename host_type>
-response_stream_head stream_response_access<host_type>::stream_text(response_options head) & {
-    auto& context_value = static_cast<host_type&>(*this).exchange_context();
-    auto& channel = context_value.stage_stream_head(head);
-    detail::http_response_header_batch_access::set_plain_text(context_value.response_state().stream_head());
+response_stream_head stream_context_response::stream_text(response_options head) const {
+    auto& channel = owner_->stage_stream_head(head);
+    detail::http_response_header_batch_access::set_plain_text(owner_->response_state().stream_head());
     return response_stream_head(channel);
 }
 
-template <typename host_type>
-sse_head stream_response_access<host_type>::stream_sse(response_options head) & {
+sse_head stream_context_response::stream_sse(response_options head) const {
     if (detail::response_options_carry_header(head, "Content-Type")) {
         throw std::invalid_argument("stream_sse() owns the Content-Type field");
     }
-    auto& context_value = static_cast<host_type&>(*this).exchange_context();
-    auto& channel = context_value.stage_stream_head(head);
-    auto& staged = context_value.response_state().stream_head();
+    auto& channel = owner_->stage_stream_head(head);
+    auto& staged = owner_->response_state().stream_head();
     staged.header("Content-Type", sse_media_type);
     if (!staged.header("Cache-Control")) {
         staged.header("Cache-Control", "no-cache");
@@ -320,96 +357,16 @@ sse_head stream_response_access<host_type>::stream_sse(response_options head) & 
     return sse_head(channel);
 }
 
-template <typename host_type>
-http_response request_exchange<host_type>::json_serialized(std::string&& body, const response_options& options) {
-    return make_owned_json_response(std::move(body), options);
-}
-
-template <typename host_type>
-http_response request_exchange<host_type>::json_raw(outbound_bytes body, response_options options) const {
-    return make_owned_json_response(std::move(body), options);
-}
-
-template <typename host_type>
-http_response request_exchange<host_type>::json_raw(static_text body, response_options options) const {
-    return make_static_json_response(body, options);
-}
-
-template <typename host_type>
-http_response request_exchange<host_type>::html(outbound_bytes body, response_options options) const {
-    auto response = detail::make_response(options, http_content_type::text_html_utf8);
-    response.body(std::move(body));
-    return response;
-}
-
-template <typename host_type>
-http_response request_exchange<host_type>::html(static_text body, response_options options) const {
-    auto response = detail::make_response(options, http_content_type::text_html_utf8);
-    response.static_body(body);
-    return response;
-}
-
-// The cold task joins the host's request scope, which discards it unstarted.
-template <typename host_type>
-task<http_response> request_exchange<host_type>::file(file_response_options options, response_options head) & {
-    return static_cast<host_type&>(*this).operation_scope().attach(detail::context_access::file(exchange(), options, head));
-}
-
-template <typename host_type>
-task<http_response> request_exchange<host_type>::static_file(const static_root_snapshot& root, static_file_response_options options, response_options head) & {
-    return static_cast<host_type&>(*this).operation_scope().attach(detail::context_access::static_file(exchange(), root, options, head));
-}
-
-template <typename host_type>
-http_response request_exchange<host_type>::error_response(http_error_view info, response_options extra) const {
-    validate_error_response_options(extra);
-    auto response = detail::make_default_error_response(info);
-    apply_response_options(response, extra);
-    return response;
-}
-
-template <typename host_type>
-http_response request_exchange<host_type>::error_response(http_status_code status, response_options extra) const {
-    return error_response(http_error_view{.status_ = status}, extra);
-}
-
-template <typename host_type>
-task<http_response> request_exchange<host_type>::invoke_error(http_error_view info, response_options extra) & {
-    auto& context_value = exchange();
-    validate_error_response_options(extra);
-    return static_cast<host_type&>(*this).operation_scope().attach(make_error_response_owned(context_value, info.to_owned(), detail::make_response(extra).take_headers()));
-}
-
-template <typename host_type>
-task<http_response> request_exchange<host_type>::invoke_error(http_status_code status, response_options extra) & {
-    return invoke_error(http_error_view{.status_ = status}, extra);
-}
-
-template <typename host_type>
-task<void> request_exchange<host_type>::respond_error(http_error_view info, response_options extra) & {
-    auto& context_value = exchange();
-    validate_error_response_options(extra);
-    if (context_value.committed()) {
-        throw std::logic_error("response is already committed");
-    }
-    return static_cast<host_type&>(*this).operation_scope().attach(respond_error_owned(context_value, info.to_owned(), detail::make_response(extra).take_headers()));
-}
-
-template <typename host_type>
-task<void> request_exchange<host_type>::respond_error(http_status_code status, response_options extra) & {
-    return respond_error(http_error_view{.status_ = status}, extra);
-}
-
 task<http_response> detail::context_access::make_error_response(context& context_value, http_error_view info) {
     return make_error_response_owned(context_value, info.to_owned());
 }
 
 task<void> detail::context_access::respond_error(context& context_value, http_error_view info, response_options extra) {
-    return context_value.respond_error(info, extra);
+    return context_value.response().respond_error(info, extra);
 }
 
 task<bool> detail::context_access::respond_error_outcome(context& context_value, http_error_view info) {
-    if (context_value.committed()) {
+    if (context_value.response().committed()) {
         throw std::logic_error("response is already committed");
     }
     return context_value.operation_scope().attach(respond_error_owned_outcome(context_value, info.to_owned()));
@@ -560,8 +517,7 @@ void context_response_editor::priority(http_priority_fields fields_value) {
     write_priority(target(), fields_value);
 }
 
-template <typename host_type>
-http_response request_exchange<host_type>::redirect(redirect_response_options options, response_options extra) const {
+http_response response::redirect(redirect_response_options options, response_options extra) {
     const auto location = options.location_.view();
     const auto status_code = options.status_;
     if (!is_http_redirect_status(status_code)) {
@@ -579,11 +535,11 @@ http_response request_exchange<host_type>::redirect(redirect_response_options op
     if (detail::response_options_carry_header(extra, "Location")) {
         throw std::invalid_argument("redirect() owns the Location field");
     }
-    auto response = detail::make_response(extra);
-    response.status(status_code);
+    auto result = detail::make_response(extra);
+    result.status(status_code);
     std::string encoded_location;
-    response.header("Location", percent_encode_uri_reference(location, encoded_location));
-    return response;
+    result.header("Location", percent_encode_uri_reference(location, encoded_location));
+    return result;
 }
 
 namespace {
@@ -596,12 +552,12 @@ void require_probe_status(const response_options& extra) {
 
 }  // namespace
 
-http_response make_health_response(response_options extra) {
+http_response response::health(response_options extra) {
     require_probe_status(extra);
     return make_static_json_response(static_text{R"({"status":"ok"})"}, extra);
 }
 
-http_response make_readiness_response(readiness_response_options options, response_options extra) {
+http_response response::readiness(readiness_response_options options, response_options extra) {
     require_probe_status(extra);
     switch (options.state_) {
         case readiness_state::ready:
@@ -614,130 +570,67 @@ http_response make_readiness_response(readiness_response_options options, respon
 
     const auto reason = options.unavailable_reason_.view();
     if (reason.empty()) {
-        auto response = make_static_json_response(static_text{R"({"status":"not_ready"})"}, extra);
-        response.status(http_status::service_unavailable);
-        return response;
+        auto result = make_static_json_response(static_text{R"({"status":"not_ready"})"}, extra);
+        result.status(http_status::service_unavailable);
+        return result;
     }
 
     static constexpr std::string_view prefix = R"({"status":"not_ready","reason":)";
-    std::string body;
-    body.reserve(prefix.size() + json_string_size_hint(reason) + 1U);
-    body.append(prefix);
-    append_json_string(body, reason);
-    body.push_back('}');
-    auto response = make_owned_json_response(std::move(body), extra);
-    response.status(http_status::service_unavailable);
-    return response;
+    std::string body_text;
+    body_text.reserve(prefix.size() + json_string_size_hint(reason) + 1U);
+    body_text.append(prefix);
+    append_json_string(body_text, reason);
+    body_text.push_back('}');
+    auto result = make_owned_json_response(std::move(body_text), extra);
+    result.status(http_status::service_unavailable);
+    return result;
 }
 
-template <typename host_type>
-bool request_exchange<host_type>::advertise_origins(argument_list<std::string_view> origins) {
-    auto& services = exchange().runtime_services();
+const connection_info& context_transport::connection() const noexcept {
+    return owner_->runtime_services().get_connection_info();
+}
+
+std::shared_ptr<void> context_transport::connection_state() const noexcept {
+    return owner_->runtime_services().connection_state();
+}
+
+bool context_transport::early_data() const noexcept {
+    return owner_->runtime_services().early_data();
+}
+
+void context_transport::abort() const noexcept {
+    owner_->runtime_services().abort_connection();
+}
+
+bool http_context_transport::advertise_origins(argument_list<std::string_view> origins) const {
+    auto& services = owner_->runtime_services();
     if (services.io().connection_advertisements() == nullptr || connection().tls() == nullptr) {
         return false;
     }
     return services.io().connection_advertisements()->advertise_origins(origins.span());
 }
 
-template <typename host_type>
-bool request_exchange<host_type>::advertise_alternative_service(std::string_view value) {
-    auto& services = exchange().runtime_services();
+bool http_context_transport::advertise_alternative_service(std::string_view value) const {
+    auto& services = owner_->runtime_services();
     if (services.io().connection_advertisements() == nullptr) {
         return false;
     }
     return services.io().connection_advertisements()->advertise_alternative_service(value);
 }
 
-template <typename host_type>
-bool request_exchange<host_type>::push(http_request_head_view request) {
-    auto& services = exchange().runtime_services();
+bool http_context_transport::push(http_request_head_view request) const {
+    auto& services = owner_->runtime_services();
     if (services.io().push_output() == nullptr) {
         return false;
     }
     return services.io().push_output()->push(request);
 }
 
-template <typename host_type>
-task<void> request_exchange<host_type>::inform(const http_interim_response_head& response, operation_options operation) & {
-    auto& context_value = exchange();
-    if (context_value.runtime_services().io().interim_output() == nullptr) {
+task<void> http_context_transport::inform(const http_interim_response_head& response_head, operation_options operation) const {
+    if (owner_->runtime_services().io().interim_output() == nullptr) {
         throw std::logic_error("this dispatch has no transport response output");
     }
-    return context_value.runtime_services().io().interim_output()->inform(response, std::move(operation), context_value);
+    return owner_->runtime_services().io().interim_output()->inform(response_head, std::move(operation), *owner_);
 }
-
-template <typename host_type>
-const connection_info& request_exchange<host_type>::connection() const& noexcept {
-    return exchange().runtime_services().get_connection_info();
-}
-
-template <typename host_type>
-std::shared_ptr<void> request_exchange<host_type>::connection_state() const noexcept {
-    return exchange().runtime_services().connection_state();
-}
-
-template <typename host_type>
-void request_exchange<host_type>::abort_connection() noexcept {
-    exchange().runtime_services().abort_connection();
-}
-
-template <typename host_type>
-bool request_exchange<host_type>::early_data() const noexcept {
-    return exchange().runtime_services().early_data();
-}
-
-template <typename host_type>
-const worker_ref& request_exchange<host_type>::worker() const& noexcept {
-    return exchange().runtime_services().worker();
-}
-
-template <typename host_type>
-ruvia::stop_token request_exchange<host_type>::stop_token() const noexcept {
-    return exchange().runtime_services().stop_token();
-}
-
-template <typename host_type>
-ruvia::stop_token request_exchange<host_type>::worker_stop_token() const noexcept {
-    return exchange().runtime_services().worker_stop_token();
-}
-
-template <typename host_type>
-const http_header_block& request_exchange<host_type>::trailers() const& noexcept {
-    if (const auto* trailers = exchange().runtime_services().io().request_trailers()) {
-        return trailers->fields();
-    }
-    static const http_header_block empty;
-    return empty;
-}
-
-template <typename host_type>
-std::optional<std::string_view> request_exchange<host_type>::trailer(std::string_view name) const& noexcept {
-    const auto* trailers = exchange().runtime_services().io().request_trailers();
-    return trailers != nullptr ? trailers->field(name) : std::nullopt;
-}
-
-template <typename host_type>
-http_unique_field_lookup request_exchange<host_type>::unique_trailer(std::string_view name) const& noexcept {
-    http_unique_field_lookup result;
-    for (const auto field : trailers()) {
-        if (http_ascii_equals_ignore_case(field.name(), name)) {
-            result.add_occurrence(field.value());
-            if (result.status_ == unique_lookup_status::repeated) {
-                break;
-            }
-        }
-    }
-    return result;
-}
-
-template <typename host_type>
-multipart_reader request_exchange<host_type>::multipart_stream() & {
-    return detail::make_request_multipart_reader(detail::context_access::request(exchange()), static_cast<host_type&>(*this).body_stream());
-}
-
-template class request_exchange<context>;
-template class request_exchange<request_stream>;
-template class stream_response_access<stream_context>;
-template class stream_response_access<request_stream>;
 
 }  // namespace ruvia

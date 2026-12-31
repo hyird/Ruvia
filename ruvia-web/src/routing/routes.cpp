@@ -235,6 +235,12 @@ void app_configuration::add_middleware(owned_middleware_descriptor&& descriptor)
     middlewares_.push_back(std::move(descriptor));
 }
 
+std::vector<owned_middleware_descriptor> app_configuration::clear_middlewares() noexcept {
+    std::vector<owned_middleware_descriptor> retired;
+    retired.swap(middlewares_);
+    return retired;
+}
+
 void app_configuration::add_worker_state(worker_state_definition&& definition) {
     for (const auto& existing : worker_states_) {
         if (existing.type_key() == definition.type_key()) {
@@ -242,6 +248,12 @@ void app_configuration::add_worker_state(worker_state_definition&& definition) {
         }
     }
     worker_states_.push_back(std::move(definition));
+}
+
+std::vector<worker_state_definition> app_configuration::clear_worker_states() noexcept {
+    std::vector<worker_state_definition> retired;
+    retired.swap(worker_states_);
+    return retired;
 }
 
 void app_configuration::on_error(callback_registration<http_error_handler>&& handler) {
@@ -262,6 +274,12 @@ void app_configuration::on_error(scoped_fallback<http_error_handler>&& registrat
     insert_scoped_fallback(prefix_error_handlers_, std::move(registration));
 }
 
+std::vector<scoped_fallback<http_error_handler>> app_configuration::clear_scoped_errors() noexcept {
+    std::vector<scoped_fallback<http_error_handler>> retired;
+    retired.swap(prefix_error_handlers_);
+    return retired;
+}
+
 void app_configuration::on_not_found(callback_registration<http_not_found_handler>&& handler) {
     if (!handler) {
         throw std::invalid_argument("not found handler must not be null");
@@ -278,6 +296,12 @@ callback_registration<http_not_found_handler> app_configuration::on_not_found(st
 
 void app_configuration::on_not_found(scoped_fallback<http_not_found_handler>&& registration) {
     insert_scoped_fallback(prefix_not_found_handlers_, std::move(registration));
+}
+
+std::vector<scoped_fallback<http_not_found_handler>> app_configuration::clear_scoped_not_found() noexcept {
+    std::vector<scoped_fallback<http_not_found_handler>> retired;
+    retired.swap(prefix_not_found_handlers_);
+    return retired;
 }
 
 void app_configuration::rate_limit(const rate_limit_config& config) {
@@ -337,6 +361,22 @@ host_type& dispatch_configuration<host_type>::on_not_found(http_not_found_handle
 }
 
 template <typename host_type>
+host_type& dispatch_configuration<host_type>::clear_middlewares() & {
+    std::vector<detail::owned_middleware_descriptor> retired;
+    return edit([&retired](detail::app_configuration& configuration) {
+        retired = configuration.clear_middlewares();
+    });
+}
+
+template <typename host_type>
+host_type& dispatch_configuration<host_type>::clear_worker_states() & {
+    std::vector<detail::worker_state_definition> retired;
+    return edit([&retired](detail::app_configuration& configuration) {
+        retired = configuration.clear_worker_states();
+    });
+}
+
+template <typename host_type>
 host_type& dispatch_configuration<host_type>::clear_error_handler() & {
     detail::callback_registration<http_error_handler> retired;
     return edit([&retired](detail::app_configuration& configuration) {
@@ -349,6 +389,26 @@ host_type& dispatch_configuration<host_type>::clear_not_found_handler() & {
     detail::callback_registration<http_not_found_handler> retired;
     return edit([&retired](detail::app_configuration& configuration) {
         retired = configuration.on_not_found(nullptr);
+    });
+}
+
+template <typename host_type>
+host_type& dispatch_configuration<host_type>::clear_error_handlers() & {
+    detail::callback_registration<http_error_handler> retired_global;
+    std::vector<detail::scoped_fallback<http_error_handler>> retired_scoped;
+    return edit([&](detail::app_configuration& configuration) {
+        retired_global = configuration.on_error(nullptr);
+        retired_scoped = configuration.clear_scoped_errors();
+    });
+}
+
+template <typename host_type>
+host_type& dispatch_configuration<host_type>::clear_not_found_handlers() & {
+    detail::callback_registration<http_not_found_handler> retired_global;
+    std::vector<detail::scoped_fallback<http_not_found_handler>> retired_scoped;
+    return edit([&](detail::app_configuration& configuration) {
+        retired_global = configuration.on_not_found(nullptr);
+        retired_scoped = configuration.clear_scoped_not_found();
     });
 }
 

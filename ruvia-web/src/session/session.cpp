@@ -714,7 +714,7 @@ task<void> detail::session_access::commit(context& context_value, context_sessio
     try {
         const auto& policy = state_value.policy_;
         const auto loaded_id = state_value.loaded_id_;
-        const auto scheme = context_value.connection().scheme();
+        const auto scheme = context_value.transport().connection().scheme();
         const operation_options store_options{.stop_token_ = context_value.stop_token()};
         // Validate the cookie before changing the store. Publish its headers
         // only after the store accepts the write.
@@ -755,7 +755,7 @@ task<void> detail::session_access::commit(context& context_value, context_sessio
                     // Let the head transaction render the failure before sending bytes.
                     throw conflict;
                 }
-                co_await context_value.respond_error(http_error_view{.status_ = conflict.status(), .code_ = conflict.code(), .message_ = std::string_view(conflict.what())});
+                co_await context_value.response().respond_error(http_error_view{.status_ = conflict.status(), .code_ = conflict.code(), .message_ = std::string_view(conflict.what())});
                 state_value.finish_commit();
                 co_return;
             }

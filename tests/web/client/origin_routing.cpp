@@ -581,8 +581,8 @@ TEST(Ruvia, http3_direct_dial_excludes_admission_timeout_from_quic_handshake) {
     ruvia::test::udp_port_reservation udp(ports);
     const ruvia::https_service service{.port_ = tcp.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}, .transport_ = ruvia::http3_service{.port_ = udp.endpoint().port()}};
     ruvia::test::standalone_server_runner server([](ruvia::router& router) {
-        router.get("/direct", [](ruvia::buffered_context& context) -> ruvia::task<ruvia::http_response> {
-            co_return context.text("direct");
+        router.get("/direct", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
+            co_return ruvia::response::text("direct");
         });
     }, {.workers_ = {.loop_count_ = 1, .blocking_pool_ = &prep}, .listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .service_ = service}});
     const auto url = make_url(udp.endpoint().port(), true);

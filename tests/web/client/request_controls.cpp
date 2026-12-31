@@ -674,7 +674,7 @@ TEST(Ruvia, http1_client_empty_accept_encoding_requests_identity) {
             ruvia::router routes(worker_val);
             routes.add("GET", "/representation", [&](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
                 encs.emplace_back(c.request().header("Accept-Encoding"));
-                co_return c.text(rep);
+                co_return ruvia::response::text(rep);
             });
             routes.freeze();
             ruvia::http_server server(loop_ref, {.request_stream_ = [&](ruvia::request_stream& s) {

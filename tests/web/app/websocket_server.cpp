@@ -146,7 +146,7 @@ ruvia::task<void> serve(ruvia::request_stream& req, observation& obs) {
         if (path == "/cold") {
             obs.expired_accept_.emplace(req.accept_websocket());
         }
-        co_await req.stream({.status_ = ruvia::http_status::forbidden}).finish();
+        co_await req.response().stream({.status_ = ruvia::http_status::forbidden}).finish();
         if (path == "/forbidden") {
             obs.exclusive_ += co_await throws_as<std::logic_error>([&] {
                 return req.accept_websocket();
@@ -156,7 +156,7 @@ ruvia::task<void> serve(ruvia::request_stream& req, observation& obs) {
     }
     if (path == "/wire") {
         for (unsigned i = 0; i < 20; ++i) {
-            req.response_overrides().header("X-Scatter-" + std::to_string(i), "owned-handshake-field");
+            req.response().overrides().header("X-Scatter-" + std::to_string(i), "owned-handshake-field");
         }
     } else if (path == "/exchange") {
         EXPECT_TRUE(co_await throws_as<std::invalid_argument>([&] {
@@ -191,7 +191,7 @@ ruvia::task<void> serve(ruvia::request_stream& req, observation& obs) {
         return req.accept_websocket();
     });
     obs.exclusive_ += co_await throws_as<std::logic_error>([&] {
-        return req.stream().commit();
+        return req.response().stream().commit();
     });
 
     if (path == "/limit") {

@@ -38,7 +38,7 @@ class redis_controller final {
 public:
     task<http_response> ping(buffered_context& c) {
         co_await redis(c).with_options({.timeout_ = std::chrono::seconds(2), .stop_token_ = c.stop_token()}).ping();
-        co_return c.text(co_await redis(c).ping("hello"));
+        co_return response::text(co_await redis(c).ping("hello"));
     }
 
     task<http_response> get_value(buffered_context& c) {
@@ -46,21 +46,21 @@ public:
         auto r = redis(c);
         auto value = co_await r.get(key);
         if (!value) {
-            co_return c.error_response({.status_ = http_status::not_found, .code_ = "not_found", .message_ = "key not found"});
+            co_return response::error({.status_ = http_status::not_found, .code_ = "not_found", .message_ = "key not found"});
         }
         const auto ttl = co_await r.ttl(key);
         std::string out(std::move(*value));
         out.append(" ttl_state=");
         append_decimal(out, static_cast<std::int64_t>(ttl.state()));
         out.push_back('\n');
-        co_return c.text(std::move(out));
+        co_return response::text(std::move(out));
     }
 
     task<http_response> set_value(buffered_context& c) {
         redis_set_options opts;
         opts.expiration_ = redis_set_expiration::expires_after(std::chrono::seconds(60));
-        (void)co_await redis(c).set(c.request().param("key").value_or(""), co_await c.read_body_text_view(), opts);
-        co_return c.text("OK\n");
+        (void)co_await redis(c).set(c.request().param("key").value_or(""), co_await c.body().read_text(), opts);
+        co_return response::text("OK\n");
     }
 
     task<http_response> collections(buffered_context& c) {
@@ -74,7 +74,7 @@ public:
         const auto scard = co_await r.scard(base + ":s");
         (void)co_await r.zadd(base + ":z", 1.0, "one");
         const auto zcard = co_await r.zcard(base + ":z");
-        co_return c.text("h=" + std::to_string(hcount) + " l=" + popped.value_or("") + " s=" + std::to_string(scard) + " z=" + std::to_string(zcard) + '\n');
+        co_return response::text("h=" + std::to_string(hcount) + " l=" + popped.value_or("") + " s=" + std::to_string(scard) + " z=" + std::to_string(zcard) + '\n');
     }
 
     task<http_response> batch(buffered_context& c) {
@@ -92,18 +92,18 @@ public:
         scan_opts.match_ = "ruvia:example:*";
         scan_opts.count_ = 16;
         const auto scanned = co_await r.scan(scan_opts);
-        co_return c.text("pipe=" + std::to_string(pres.size()) + " tx=" + std::to_string(tres.size()) + " lua=" + std::to_string(static_cast<int>(sres.kind())) + " scan=" + std::to_string(scanned.entries().size()) + '\n');
+        co_return response::text("pipe=" + std::to_string(pres.size()) + " tx=" + std::to_string(tres.size()) + " lua=" + std::to_string(static_cast<int>(sres.kind())) + " scan=" + std::to_string(scanned.entries().size()) + '\n');
     }
 
     task<http_response> blocking_pop(buffered_context& c) {
         const std::array<std::string_view, 1> keys{"ruvia:example:blocking"};
         const auto popped = co_await redis(c).blpop(keys, redis_block_wait::for_duration(std::chrono::seconds(1)));
-        co_return c.text(popped ? "popped\n" : "timeout\n");
+        co_return response::text(popped ? "popped\n" : "timeout\n");
     }
 
     task<http_response> alias_value(buffered_context& c) {
         auto value = co_await redis(c, "cache").get(c.request().param("key").value_or(""));
-        co_return c.text(value.value_or(""));
+        co_return response::text(value.value_or(""));
     }
 };
 
@@ -113,14 +113,14 @@ public:
         auto created = co_await redis(c).command("XGROUP", "CREATE", stream_key, group_name, "0", "MKSTREAM");
         if (created.is_error()) {
             const auto status = created.error().starts_with("BUSYGROUP") ? http_status::conflict : http_status::bad_gateway;
-            co_return c.error_response({.status_ = status, .message_ = created.error()});
+            co_return response::error({.status_ = status, .message_ = created.error()});
         }
-        co_return c.text(created.string());
+        co_return response::text(created.string());
     }
 
     task<http_response> publish(buffered_context& c) {
-        auto id = co_await redis(c).command("XADD", stream_key, "*", "body", co_await c.read_body_text_view());
-        co_return c.text(id.string());
+        auto id = co_await redis(c).command("XADD", stream_key, "*", "body", co_await c.body().read_text());
+        co_return response::text(id.string());
     }
 
     task<http_response> consume(buffered_context& c) {
@@ -128,7 +128,7 @@ public:
         const std::array<redis_stream_read_view, 1> streams{{{stream_key, ">"}}};
         auto batch = co_await r.xread_group(group_name, "example-consumer", streams, {.count_ = 10, .block_ = redis_block_wait::for_duration(std::chrono::milliseconds(500))});
         if (!batch) {
-            co_return c.text("no messages\n");
+            co_return response::text("no messages\n");
         }
         std::string output;
         for (const auto& stream : *batch) {
@@ -141,7 +141,7 @@ public:
                 output.append("ack=").append(std::to_string(ack.integer())).push_back('\n');
             }
         }
-        co_return c.text(std::move(output));
+        co_return response::text(std::move(output));
     }
 };
 
@@ -149,13 +149,13 @@ class pubsub_controller final {
 public:
     task<http_response> publish(buffered_context& c) {
         std::string out("receivers=");
-        append_decimal(out, co_await redis(c).publish(channel_name, co_await c.read_body_text_view()));
+        append_decimal(out, co_await redis(c).publish(channel_name, co_await c.body().read_text()));
         out.push_back('\n');
-        co_return c.text(std::move(out));
+        co_return response::text(std::move(out));
     }
 
     task<void> events(stream_context& c) {
-        auto sse = co_await c.stream_sse().commit();
+        auto sse = co_await c.response().stream_sse().commit();
         if (!sse) {
             co_return;
         }
@@ -182,19 +182,19 @@ class session_controller final {
 public:
     task<http_response> read(buffered_context& c) {
         const auto& s = session(c);
-        co_return c.text(s.payload().empty() ? "no preference\n" : s.payload());
+        co_return response::text(s.payload().empty() ? "no preference\n" : s.payload());
     }
     task<http_response> write(buffered_context& c) {
-        session(c).set_raw_payload(co_await c.read_body_text_view());
-        co_return c.text("preference saved\n");
+        session(c).set_raw_payload(co_await c.body().read_text());
+        co_return response::text("preference saved\n");
     }
     task<http_response> rotate(buffered_context& c) {
         session(c).regenerate();
-        co_return c.text("session rotated\n");
+        co_return response::text("session rotated\n");
     }
     task<http_response> clear(buffered_context& c) {
         session(c).clear();
-        co_return c.text("session cleared\n");
+        co_return response::text("session cleared\n");
     }
 };
 

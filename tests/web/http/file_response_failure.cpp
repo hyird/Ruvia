@@ -74,14 +74,14 @@ public:
             return 0;
         });
         (void)std::move(held).take_value();
-        co_return c.text("released");
+        co_return ruvia::response::text("released");
     }
     ruvia::task<ruvia::http_response> file(ruvia::buffered_context& c) {
         const auto p = failure_dir() / "body.bin";
-        co_return co_await c.file({.path_ = p});
+        co_return co_await c.response().file({.path_ = p});
     }
     ruvia::task<ruvia::http_response> static_file(ruvia::buffered_context& c) {
-        co_return co_await c.static_file(*static_files, {.relative_path_ = "asset.txt"});
+        co_return co_await c.response().static_file(*static_files, {.relative_path_ = "asset.txt"});
     }
     ruvia::http_response slice(ruvia::buffered_context&) {
         ruvia::http_response response;
@@ -91,7 +91,7 @@ public:
     ruvia::task<ruvia::http_response> changed(ruvia::buffered_context& c) {
         const auto p = failure_dir() / "changed.bin";
         write_file(p, std::string(4096, 'c'));
-        auto resp = co_await c.file({.path_ = p});
+        auto resp = co_await c.response().file({.path_ = p});
         write_file(p, "x");
         co_return resp;
     }
@@ -226,11 +226,11 @@ TEST(Ruvia, http1_static_and_streamed_file_ranges_keep_the_framed_offset_and_len
     ruvia::response_send_progress progress;
     ruvia::test::standalone_server_runner server([&root, &path, &progress](ruvia::router& routes) {
         routes.get("/static", [&root](ruvia::buffered_context& c) {
-            return c.static_file(root, {.relative_path_ = "asset.txt"});
+            return c.response().static_file(root, {.relative_path_ = "asset.txt"});
         });
         routes.get("/stream", [&path, &progress](ruvia::stream_context& c) -> ruvia::task<void> {
-            (void)co_await c.send_file({.path_ = path});
-            progress = c.send_progress();
+            (void)co_await c.response().send_file({.path_ = path});
+            progress = c.response().send_progress();
         });
     });
     asio::io_context io;
@@ -263,10 +263,10 @@ TEST(Ruvia, http1_send_file_timeout_includes_socket_backpressure) {
         [&path, &reason, &failed, &returned](ruvia::router& routes) {
         routes.get("/large", [&path, &reason, &failed, &returned](ruvia::stream_context& c) -> ruvia::task<void> {
             try {
-                (void)co_await c.send_file({.path_ = path});
+                (void)co_await c.response().send_file({.path_ = path});
             } catch (const std::system_error& error) {
                 reason = error.code();
-                failed = c.send_progress();
+                failed = c.response().send_progress();
             }
             returned.release();
         });
@@ -314,7 +314,7 @@ struct native_write_probe final {
 
     ruvia::task<void> run(ruvia::stream_context& c) {
         constexpr std::array headers{ruvia::http_header_view{"Content-Length", "3"}};
-        auto writer = co_await c.stream({.headers_ = headers}).commit();
+        auto writer = co_await c.response().stream({.headers_ = headers}).commit();
         co_await writer->write("p");
         const bool fallback = scenario_ == native_write_case::fallback;
         if (fallback) {
@@ -337,7 +337,7 @@ struct native_write_probe final {
                 });
                 start_.release();
                 if (marker.accepted() && returned_.try_acquire_for(2s) && pending_) {
-                    pending_->abort_connection();
+                    pending_->transport().abort();
                 }
             })) {
                 throw std::runtime_error("failed to schedule the connection abort");
@@ -359,7 +359,7 @@ struct native_write_probe final {
         } catch (const std::system_error& error) {
             error_ = error.code();
         }
-        handler_ = c.send_progress();
+        handler_ = c.response().send_progress();
         finished_.release();
     }
 };

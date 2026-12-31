@@ -28,7 +28,7 @@ class audit_middleware final {
 public:
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) {
         co_await next_value();
-        c.edit_response().header("X-Audited", "yes");
+        c.response().edit().header("X-Audited", "yes");
     }
 };
 
@@ -42,19 +42,19 @@ public:
         body.append(c.request().param("id").value_or("?"));
         body.append(" self=");
         body.append(c.url_for("/notes/:id", {c.request().param("id").value_or("0")}));
-        co_return c.text(std::move(body));
+        co_return ruvia::response::text(std::move(body));
     }
 
     ruvia::task<ruvia::http_response> create(ruvia::buffered_context& c, const note_request& note) {
         ++c.worker_state<note_counter>().stored_;
-        co_return c.response_body(note.get<"text">().has_value() ? note.get<"text">()->view() : "empty", {.status_ = ruvia::http_status::created});
+        co_return ruvia::response::body(note.get<"text">().has_value() ? note.get<"text">()->view() : "empty", {.status_ = ruvia::http_status::created});
     }
 
     ruvia::task<ruvia::http_response> stats(ruvia::buffered_context& c) {
         std::string body;
         body.append("stored=");
         body.append(std::to_string(c.worker_state<note_counter>().stored_));
-        co_return c.text(std::move(body));
+        co_return ruvia::response::text(std::move(body));
     }
 };
 
@@ -65,8 +65,8 @@ void notes_routes(ruvia::routes& r) {
     notes.get("/", &notes_controller::stats);
 }
 
-ruvia::task<ruvia::http_response> notes_missing(ruvia::context& c) {
-    co_return c.text("no such note", {.status_ = ruvia::http_status::not_found});
+ruvia::task<ruvia::http_response> notes_missing(ruvia::context&) {
+    co_return ruvia::response::text("no such note", {.status_ = ruvia::http_status::not_found});
 }
 
 int failures = 0;

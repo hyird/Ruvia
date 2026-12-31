@@ -49,10 +49,10 @@ constexpr std::string_view default_sts = "max-age=31536000; includeSubDomains";
 [[nodiscard]] ruvia::dispatch_response security_response(const security_headers_config& opts = {}, std::string_view existing_xfo = {}) {
     auto cb = [&](ruvia::context& c) -> ruvia::task<void> {
         if (existing_xfo.empty()) {
-            c.respond(c.text("ok"));
+            c.response().set(ruvia::response::text("ok"));
         } else {
             const std::array h{ruvia::http_header_view{"X-Frame-Options", existing_xfo}};
-            c.respond(c.text("ok", {.headers_ = h}));
+            c.response().set(ruvia::response::text("ok", {.headers_ = h}));
         }
         co_return;
     };
@@ -80,7 +80,7 @@ bool active_tenant(std::string_view tenant) noexcept {
 
 class cors_controller final {
 public:
-    ruvia::task<ruvia::http_response> data(ruvia::buffered_context& c) {
+    ruvia::task<ruvia::http_response> data(ruvia::buffered_context&) {
         const std::array headers{
             ruvia::http_header_view{"Vary", "Accept-Language"},
             ruvia::http_header_view{"vArY", "origin, Accept-Encoding"},
@@ -88,14 +88,14 @@ public:
             ruvia::http_header_view{"Access-Control-Allow-Credentials", "true"},
             ruvia::http_header_view{"X-Data", "visible"},
         };
-        co_return c.text("data", {.headers_ = headers});
+        co_return ruvia::response::text("data", {.headers_ = headers});
     }
 
     ruvia::task<ruvia::http_response> nested(ruvia::buffered_context& c) {
         const std::array headers{ruvia::http_header_view{"Origin", "https://app.test"}};
         auto pending = c.dispatch({.method_ = "GET", .target_ = "/cors/data", .headers_ = headers});
         const auto child = co_await std::move(pending);
-        co_return c.text(child.header("Access-Control-Allow-Origin").value_or("denied"));
+        co_return ruvia::response::text(child.header("Access-Control-Allow-Origin").value_or("denied"));
     }
 };
 
@@ -180,11 +180,11 @@ TEST(Ruvia, cors_middleware_preflight_respects_route_constraints_before_response
         ruvia::test_app app;
         configure_cors(app, host, {.allowed_origins_ = {"https://app.test"}});
         app.use<ruvia::security_headers_middleware>(security_headers_config{.custom_headers_ = {{"Allow", "GET, POST"}, {"Access-Control-Allow-Origin", "*"}}, .existing_headers_ = security_header_conflict_policy::replace_existing})
-            .on_not_found([](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
-            co_return c.text("fallback");
+            .on_not_found([](ruvia::context&) -> ruvia::task<ruvia::http_response> {
+            co_return ruvia::response::text("fallback");
         });
-        app.on_error([](ruvia::context& c, ruvia::http_error_view) -> ruvia::task<ruvia::http_response> {
-            co_return c.text("rejection");
+        app.on_error([](ruvia::context&, ruvia::http_error_view) -> ruvia::task<ruvia::http_response> {
+            co_return ruvia::response::text("rejection");
         });
         const auto rejected = app.dispatch(ruvia::test_request::options("/cors/manual").set_header("Origin", "https://app.test").set_header("Access-Control-Request-Method", "GET").set_header("Expect", "unsupported"));
         EXPECT_EQ(rejected.body(), "rejection");
@@ -322,7 +322,7 @@ struct no_content_mw final {
     static constexpr bool ruvia_runs_on_unmatched_requests = true;
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& n) {
         if (c.request().path() == "/empty") {
-            c.respond(c.text("", {.status_ = ruvia::http_status::no_content}));
+            c.response().set(ruvia::response::text("", {.status_ = ruvia::http_status::no_content}));
         } else {
             co_await n();
         }
@@ -352,7 +352,7 @@ struct forward_csrf final {
 struct accepted_mw final {
     static constexpr bool ruvia_runs_on_unmatched_requests = true;
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next&) {
-        c.respond(c.text("accepted"));
+        c.response().set(ruvia::response::text("accepted"));
         co_return;
     }
 };
@@ -417,10 +417,10 @@ TEST(Ruvia, security_headers_defaults_policies_hsts_stacking_and_copy) {
     {
         auto serve = [](ruvia::context& c) -> ruvia::task<void> {
             if (c.request().path() == "/edit") {
-                c.response_overrides().remove_header("x-frame-options");
-                c.response_overrides().header("X-Report", "edited");
+                c.response().overrides().remove_header("x-frame-options");
+                c.response().overrides().header("X-Report", "edited");
             }
-            c.respond(c.text("ok"));
+            c.response().set(ruvia::response::text("ok"));
             co_return;
         };
         ruvia::test_app app;
@@ -442,7 +442,7 @@ TEST(Ruvia, security_headers_defaults_policies_hsts_stacking_and_copy) {
     for (const auto conflict : {security_header_conflict_policy::preserve_existing, security_header_conflict_policy::replace_existing}) {
         auto redir = [](ruvia::context& c) -> ruvia::task<void> {
             const std::array h{ruvia::http_header_view{"strict-transport-security", "max-age=0"}};
-            c.respond(c.redirect({.location_ = "https://example.test/docs", .status_ = ruvia::http_status::permanent_redirect}, {.headers_ = h}));
+            c.response().set(ruvia::response::redirect({.location_ = "https://example.test/docs", .status_ = ruvia::http_status::permanent_redirect}, {.headers_ = h}));
             co_return;
         };
         ruvia::test_app app;
@@ -475,7 +475,7 @@ TEST(Ruvia, security_headers_defaults_policies_hsts_stacking_and_copy) {
         const ruvia::security_headers_middleware copy(orig);
         for (const auto* inst : {&orig, &copy}) {
             auto ok_h = [](ruvia::context& c) -> ruvia::task<void> {
-                c.respond(c.text("ok"));
+                c.response().set(ruvia::response::text("ok"));
                 co_return;
             };
             ruvia::test_app app;
@@ -572,9 +572,9 @@ TEST(Ruvia, csrf_format_config_validation_double_submit_ipv6_and_secret_isolatio
         const auto t = issue_csrf(ipv6_csrf);
         std::string seen_code;
         ruvia::test_app app;
-        app.on_error([&seen_code](ruvia::context& c, ruvia::http_error_view e) -> ruvia::task<ruvia::http_response> {
+        app.on_error([&seen_code](ruvia::context&, ruvia::http_error_view e) -> ruvia::task<ruvia::http_response> {
             seen_code = std::string(e.code());
-            co_return c.text("handled", {.status_ = e.status()});
+            co_return ruvia::response::text("handled", {.status_ = e.status()});
         });
         app.use<forward_csrf>(&ipv6_csrf).use<accepted_mw>();
         EXPECT_EQ(app.dispatch(ruvia::test_request::post("/").cookie("XSRF-TOKEN", t).set_header("X-XSRF-TOKEN", t).set_header("Host", "other.internal:8080").set_header("Origin", "http://[::1]:8080")).status(), ruvia::http_status::ok);
@@ -609,8 +609,8 @@ namespace rate_limit_header_tests {
 
 class rl_controller final {
 public:
-    ruvia::task<ruvia::http_response> ok(ruvia::buffered_context& c) {
-        co_return c.text("ok");
+    ruvia::task<ruvia::http_response> ok(ruvia::buffered_context&) {
+        co_return ruvia::response::text("ok");
     }
 };
 
@@ -755,9 +755,9 @@ struct served_info final {
 served_info serve_static(const ruvia::static_root_snapshot& root, std::string_view path, const ruvia::test_request& req = ruvia::test_request::get("/")) {
     served_info out;
     (void)ruvia::test::with_context(req, [&](ruvia::context& c) -> ruvia::task<void> {
-        const auto r = co_await c.static_file(root, {.relative_path_ = path});
+        const auto r = co_await c.response().static_file(root, {.relative_path_ = path});
         out = {r.status(), r.file_body().has_value(), std::string(r.body())};
-        c.respond(c.text("ok"));
+        c.response().set(ruvia::response::text("ok"));
     });
     return out;
 }

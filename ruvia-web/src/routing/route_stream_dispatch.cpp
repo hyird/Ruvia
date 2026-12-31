@@ -112,7 +112,7 @@ task<websocket_rejection> reject_request_stream_websocket(context& context_value
     const auto& services = context_access::services(context_value);
     http_response response = !services.request_stream() && services.routes() != nullptr
         ? co_await context_access::make_error_response(context_value, borrow_http_protocol_error_info(error))
-        : context_value.error_response(borrow_http_protocol_error_info(error));
+        : response::error(borrow_http_protocol_error_info(error));
     apply_websocket_handshake_error_headers(failure, response);
     const websocket_rejection rejection{response.status(), error.code()};
     context_access::set_response(context_value, std::move(response));

@@ -42,16 +42,16 @@ std::atomic<std::chrono::milliseconds::rep> bulk_write_duration_ms{0};
 
 class interim_phase_routes final {
 public:
-    ruvia::task<ruvia::http_response> item(ruvia::buffered_context& c) {
-        co_return c.text("item");
+    ruvia::task<ruvia::http_response> item(ruvia::buffered_context&) {
+        co_return ruvia::response::text("item");
     }
     ruvia::task<ruvia::http_response> hinted(ruvia::buffered_context& c) {
-        co_await c.inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints));
+        co_await c.transport().inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints));
         (void)co_await ruvia::sleep_for(c.worker(), handler_pause);
-        co_return c.text("hinted");
+        co_return ruvia::response::text("hinted");
     }
     ruvia::task<void> stream(ruvia::stream_context& c) {
-        auto writer = co_await c.stream().commit();
+        auto writer = co_await c.response().stream().commit();
         if (!writer) {
             co_return;
         }
@@ -62,7 +62,7 @@ public:
     ruvia::task<void> bulk(ruvia::stream_context& c) {
         const auto len = std::to_string(bulk_bytes);
         const std::array headers{ruvia::http_header_view{"content-length", len}};
-        auto head = c.stream({.headers_ = std::span(headers).first(c.request().path() == "/interim-phase/bulk-fixed" ? 1 : 0)});
+        auto head = c.response().stream({.headers_ = std::span(headers).first(c.request().path() == "/interim-phase/bulk-fixed" ? 1 : 0)});
         const auto t0 = std::chrono::steady_clock::now();
         auto out = co_await std::move(head).commit();
         if (!out) {
@@ -108,7 +108,7 @@ TEST(Ruvia, a_handler_after_its_interim_head_is_timed_as_a_handler_not_a_write) 
         [](ruvia::router& routes) {
         routes.on_error([](ruvia::context& c, ruvia::http_error_view err) -> ruvia::task<ruvia::http_response> {
             (void)co_await ruvia::sleep_for(c.worker(), handler_pause);
-            co_return c.text("refused", {.status_ = err.status()});
+            co_return ruvia::response::text("refused", {.status_ = err.status()});
         });
         routes.routes([](ruvia::routes& r) {
             r.get("/interim-phase/item", &interim_phase_routes::item);
@@ -174,7 +174,7 @@ TEST(Ruvia, a_trickling_reader_cannot_hold_a_write_past_write_completion_timeout
         ruvia::http_server srv(l, {.request_stream_ = [](ruvia::request_stream& s) -> ruvia::task<void> {
             ruvia::http_response r;
             r.body(std::string(body_bytes, 'w'));
-            s.respond(std::move(r));
+            s.response().set(std::move(r));
             co_return;
         }, .connection_close_ = [&reason](const ruvia::connection_event&, const std::shared_ptr<void>&, const ruvia::connection_close_info& info) noexcept {
             reason = info.reason_;

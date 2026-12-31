@@ -33,26 +33,26 @@ constexpr std::size_t admitted_requests = 4;
 constexpr auto phase_timeout = std::chrono::milliseconds(200);
 std::atomic<int> error_handler_calls{0};
 
-ruvia::task<ruvia::http_response> counted_error(ruvia::context& c, ruvia::http_error_view e) {
+ruvia::task<ruvia::http_response> counted_error(ruvia::context&, ruvia::http_error_view e) {
     ++error_handler_calls;
-    co_return c.text("rejected", {.status_ = e.status()});
+    co_return ruvia::response::text("rejected", {.status_ = e.status()});
 }
 
 class admission_controller final {
 public:
-    ruvia::task<ruvia::http_response> plain(ruvia::buffered_context& c) {
-        co_return c.text("plain");
+    ruvia::task<ruvia::http_response> plain(ruvia::buffered_context&) {
+        co_return ruvia::response::text("plain");
     }
     ruvia::task<ruvia::http_response> upload(ruvia::buffered_context& c) {
-        (void)co_await c.read_body_text_view();
-        co_return c.text("uploaded");
+        (void)co_await c.body().read_text();
+        co_return ruvia::response::text("uploaded");
     }
     ruvia::task<ruvia::http_response> boom(ruvia::buffered_context&) {
         throw std::runtime_error("boom");
         co_return ruvia::http_response{};
     }
     ruvia::task<void> events(ruvia::stream_context& c) {
-        auto writer = co_await c.stream().commit();
+        auto writer = co_await c.response().stream().commit();
         if (!writer) {
             co_return;
         }

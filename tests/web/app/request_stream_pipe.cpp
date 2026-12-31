@@ -118,7 +118,7 @@ ruvia::task<void> run_stream_tunnel_and_pipe_bounds(asio::io_context& io, const 
             const ruvia::operation_options stopped{.stop_token_ = pre_stop.token()};
 
             if (path == "/read") {
-                auto& body = req.body_stream();
+                auto& body = req.body().stream();
                 rejected += throws_invalid_arg([&] {
                     (void)body.read({.timeout_ = 0ms});
                 }) + throws_invalid_arg([&] {
@@ -127,20 +127,20 @@ ruvia::task<void> run_stream_tunnel_and_pipe_bounds(asio::io_context& io, const 
                 auto recv = co_await exercise_read_bounds(body, w, phase, read_int);
                 phase = 2;
                 recv += co_await read_all_text(body);
-                auto resp = co_await req.stream().commit();
+                auto resp = co_await req.response().stream().commit();
                 EXPECT_TRUE(resp);
                 co_await resp.value().write(recv);
                 co_await std::move(*resp).finish();
             } else if (path == "/prestopped") {
                 const ruvia::http_interim_response_head hints(ruvia::http_status::early_hints);
                 rejected += throws_invalid_arg([&] {
-                    (void)req.stream().commit({.timeout_ = 0ms});
+                    (void)req.response().stream().commit({.timeout_ = 0ms});
                 }) + throws_invalid_arg([&] {
-                    (void)req.inform(hints, {.timeout_ = 0ms});
+                    (void)req.transport().inform(hints, {.timeout_ = 0ms});
                 });
-                prestopped += co_await fails_with_errc(req.inform(hints, stopped), std::errc::operation_canceled);
-                prestopped += co_await fails_with_errc(req.stream().commit(stopped), std::errc::operation_canceled);
-                auto resp = co_await req.stream().commit();
+                prestopped += co_await fails_with_errc(req.transport().inform(hints, stopped), std::errc::operation_canceled);
+                prestopped += co_await fails_with_errc(req.response().stream().commit(stopped), std::errc::operation_canceled);
+                auto resp = co_await req.response().stream().commit();
                 EXPECT_TRUE(resp);
                 auto& writer = resp.value();
                 rejected += throws_invalid_arg([&] {
@@ -156,13 +156,13 @@ ruvia::task<void> run_stream_tunnel_and_pipe_bounds(asio::io_context& io, const 
                 prestopped += co_await fails_with_errc(std::move(writer).finish({}, stopped), std::errc::operation_canceled);
                 EXPECT_THROW((void)writer.write("consumed"), std::logic_error);
             } else if (path == "/write/timeout" || path == "/write/stop") {
-                auto resp = co_await req.stream().commit();
+                auto resp = co_await req.response().stream().commit();
                 EXPECT_TRUE(resp);
                 write_int += co_await exercise_stalled_write(w, resp.value(), path == "/write/timeout");
                 EXPECT_TRUE(resp->aborted());
                 phase = 3;
             } else if (path == "/pipe-stalled" || path == "/pipe-large") {
-                auto out = co_await req.stream().commit();
+                auto out = co_await req.response().stream().commit();
                 if (!out) {
                     co_return;
                 }
@@ -183,7 +183,7 @@ ruvia::task<void> run_stream_tunnel_and_pipe_bounds(asio::io_context& io, const 
                 ruvia::stop_source rel;
                 up_release = rel.token();
                 auto src = unwrap_client(co_await upstream->executor().get(downstream ? "/pipe-large" : "/pipe-stalled").send());
-                auto out = co_await req.stream().commit();
+                auto out = co_await req.response().stream().commit();
                 if (!out) {
                     co_return;
                 }
@@ -390,25 +390,25 @@ struct proxy_scenario final {
     ruvia::task<void> origin(ruvia::request_stream& req) {
         const auto path = req.request().path();
         if (path == "/reject") {
-            EXPECT_EQ(co_await read_stream_at_least(req.body_stream(), 5), "first");
-            req.respond(req.text("refused", {.status_ = ruvia::http_status::forbidden}));
+            EXPECT_EQ(co_await read_stream_at_least(req.body().stream(), 5), "first");
+            req.response().set(ruvia::response::text("refused", {.status_ = ruvia::http_status::forbidden}));
         } else if (path == "/duplex") {
-            EXPECT_EQ(co_await read_stream_at_least(req.body_stream(), 5), "first");
-            auto writer = co_await req.stream().commit();
+            EXPECT_EQ(co_await read_stream_at_least(req.body().stream(), 5), "first");
+            auto writer = co_await req.response().stream().commit();
             co_await writer.value().write("ready");
-            EXPECT_EQ(co_await read_all_text(req.body_stream()), "last");
+            EXPECT_EQ(co_await read_all_text(req.body().stream()), "last");
             const std::array trailers{ruvia::http_header_view{"x-accepted", "9"}};
             co_await std::move(*writer).finish(trailers);
         } else if (path == "/cut") {
-            (void)co_await read_all_text(req.body_stream());
-            auto writer = co_await req.stream().commit();
+            (void)co_await read_all_text(req.body().stream());
+            auto writer = co_await req.response().stream().commit();
             co_await writer.value().write("prefix");
             (void)co_await writer->sleep(5s);
         } else {
             if (path == "/cancel") {
                 cancel_.request_stop();
             }
-            (void)co_await read_all_text(req.body_stream());
+            (void)co_await read_all_text(req.body().stream());
             ADD_FAILURE() << "cancelled upstream request ended cleanly";
         }
     }
@@ -418,7 +418,7 @@ struct proxy_scenario final {
         auto request = upstream.executor().post(path);
         if (path == "/cold") {
             cold_.emplace(std::move(request).proxy_to(req));
-            req.respond(req.text("unused"));
+            req.response().set(ruvia::response::text("unused"));
             co_return;
         }
         if (path == "/duplex") {
@@ -452,8 +452,8 @@ struct proxy_scenario final {
         }
         // Once proxy_to returns, nobody else can be reading this lane.
         resumed_ = true;
-        EXPECT_EQ(co_await read_all_text(req.body_stream()), "tail");
-        req.respond(req.text("recovered"));
+        EXPECT_EQ(co_await read_all_text(req.body().stream()), "tail");
+        req.response().set(ruvia::response::text("recovered"));
     }
 
     ruvia::task<void> exercise(ruvia::http_client& downstream) {
@@ -531,20 +531,20 @@ ruvia::task<void> run_pipe_forwarding_builders_and_sse(asio::io_context& io, con
 
     ruvia::http_server server(loop, {.request_stream_ = [&](ruvia::request_stream& req) -> ruvia::task<void> {
         if (req.tunnel_requested()) {
-            req.response_overrides().header("x-tunnel-policy", "applied");
+            req.response().overrides().header("x-tunnel-policy", "applied");
             co_await echo_tunnel(*co_await req.accept_tunnel(ruvia::http_status::ok));
             co_return;
         }
         const auto path = req.request().path();
         if (path == "/trunc-src") {
             const auto stop = break_src;
-            if (auto w = co_await req.stream().commit()) {
+            if (auto w = co_await req.response().stream().commit()) {
                 co_await w->write("prefix");
                 (void)co_await w->sleep(3s, stop);
             }
             req.reset_stream();
         } else if (path == "/ping") {
-            co_await req.stream().finish();
+            co_await req.response().stream().finish();
         } else if (path == "/preflight" || path == "/body" || path == "/full") {
             ruvia::stop_source stop;
             if (path == "/preflight") {
@@ -561,13 +561,13 @@ ruvia::task<void> run_pipe_forwarding_builders_and_sse(asio::io_context& io, con
                     EXPECT_TRUE(part->has_value());
                 }
                 EXPECT_FALSE(co_await resp.pipe_to(req));
-                if (auto w = co_await req.stream().commit()) {
+                if (auto w = co_await req.response().stream().commit()) {
                     EXPECT_FALSE(w->aborted());
                     co_await w->write("fallback");
                     co_await std::move(*w).finish();
                 }
             } else if (path == "/body") {
-                if (auto w = co_await req.stream().commit()) {
+                if (auto w = co_await req.response().stream().commit()) {
                     EXPECT_FALSE(co_await resp.body().pipe_to(*w));
                 }
             } else {
@@ -578,23 +578,23 @@ ruvia::task<void> run_pipe_forwarding_builders_and_sse(asio::io_context& io, con
             static const std::array hdrs{ruvia::http_header_view{"x-end-to-end", "retained"}, ruvia::http_header_view{"connection", "x-private"}, ruvia::http_header_view{"x-private", "removed"}, ruvia::http_header_view{"content-length", "14"}};
             static const std::array mhdrs{ruvia::http_header_view{"content-length", "14"}, ruvia::http_header_view{"trailer", "x-checksum"}};
             if (!fixed) {
-                req.response_overrides().header("trailer", "x-checksum, x-private, x-complete");
+                req.response().overrides().header("trailer", "x-checksum, x-private, x-complete");
             }
-            if (auto writer = co_await req.stream({.status_ = ruvia::http_status::created, .headers_ = tf ? std::span<const ruvia::http_header_view>(mhdrs) : std::span(hdrs).first(fixed ? 4 : 3)}).commit()) {
+            if (auto writer = co_await req.response().stream({.status_ = ruvia::http_status::created, .headers_ = tf ? std::span<const ruvia::http_header_view>(mhdrs) : std::span(hdrs).first(fixed ? 4 : 3)}).commit()) {
                 co_await writer->write("forwarded-body");
                 const std::array trailers{ruvia::http_header_view{"x-checksum", "complete"}, ruvia::http_header_view{"x-private", "internal-trailer"}, ruvia::http_header_view{"x-complete", "yes"}};
                 co_await std::move(*writer).finish(std::span(trailers).first(fixed ? static_cast<std::size_t>(tf) : trailers.size()));
             }
         } else if (path == "/fwd-empty" || path == "/fwd-cond") {
-            req.response_overrides().header("cache-control", "no-transform");
+            req.response().overrides().header("cache-control", "no-transform");
             if (path == "/fwd-empty") {
-                (void)co_await req.stream({.status_ = ruvia::http_status::no_content}).commit();
+                (void)co_await req.response().stream({.status_ = ruvia::http_status::no_content}).commit();
             } else {
                 const std::array fields{ruvia::http_header_view{"etag", "\"fixed\""}, ruvia::http_header_view{"content-length", "14"}};
                 if (req.request().header("if-none-match") == "\"fixed\"") {
-                    (void)co_await req.stream({.status_ = ruvia::http_status::not_modified, .headers_ = fields}).commit();
+                    (void)co_await req.response().stream({.status_ = ruvia::http_status::not_modified, .headers_ = fields}).commit();
                 } else {
-                    auto writer = co_await req.stream({.headers_ = fields}).commit();
+                    auto writer = co_await req.response().stream({.headers_ = fields}).commit();
                     if (!writer) {
                         co_return;
                     }
@@ -625,10 +625,10 @@ ruvia::task<void> run_pipe_forwarding_builders_and_sse(asio::io_context& io, con
             check_client(co_await r.pipe_to(req));
             EXPECT_FALSE(unwrap_client(co_await r.body().read()));
         } else if (path == "/gz-src") {
-            auto r = req.response_body(gzip_body);
+            auto r = ruvia::response::body(gzip_body);
             r.header("cache-control", "public, no-transform");
             r.header("content-encoding", "gzip");
-            req.respond(std::move(r));
+            req.response().set(std::move(r));
         } else if (path.starts_with("/gz-")) {
             auto src = upstream.executor().get("/gz-src").set_header("accept-encoding", "gzip");
             if (path == "/gz-raw") {
@@ -642,41 +642,41 @@ ruvia::task<void> run_pipe_forwarding_builders_and_sse(asio::io_context& io, con
                 check_client(co_await r.pipe_to(req));
             } catch (const std::logic_error& e) {
                 EXPECT_NE(std::string_view(e.what()).find("decode_content_ = false"), std::string_view::npos);
-                auto fb = req.text("upstream data unavailable without transformation");
+                auto fb = ruvia::response::text("upstream data unavailable without transformation");
                 fb.status(ruvia::http_status::bad_gateway);
-                req.respond(std::move(fb));
+                req.response().set(std::move(fb));
             }
         } else if (path == "/items/7") {
-            req.response_overrides().header("x-policy", "applied");
+            req.response().overrides().header("x-policy", "applied");
             if (const auto tenant = req.request().header("x-tenant")) {
                 request_stream_builder_reply reply;
                 reply.set<"path">(path);
                 reply.set<"tenant">(*tenant);
-                req.respond(req.json(reply, {.status_ = ruvia::http_status::created}));
+                req.response().set(ruvia::response::json(reply, {.status_ = ruvia::http_status::created}));
             } else {
-                req.respond(req.error_response({.status_ = ruvia::http_status::unprocessable_content, .code_ = "tenant_required", .message_ = "x-tenant is required"}));
+                req.response().set(ruvia::response::error({.status_ = ruvia::http_status::unprocessable_content, .code_ = "tenant_required", .message_ = "x-tenant is required"}));
             }
         } else if (path == "/events") {
-            if (auto ev = co_await req.stream_sse().commit()) {
+            if (auto ev = co_await req.response().stream_sse().commit()) {
                 co_await ev->write({.data_ = " caf\xc3\xa9\r\n\xf0\x9f\x98\x80\r", .event_ = "update", .id_ = "\xe2\x82\xac", .retry_ = 25ms});
                 auto resumed = std::move(*ev);
                 EXPECT_THROW((void)ev->write({.data_ = "moved"}), std::logic_error);
-                EXPECT_THROW((void)req.stream_sse(), std::logic_error);
+                EXPECT_THROW((void)req.response().stream_sse(), std::logic_error);
                 co_await resumed.write({.id_ = std::string_view{}, .retry_ = 0ms});
                 co_await std::move(resumed).finish();
             }
         } else if (path == "/events-params") {
-            req.response_overrides().header("Content-Type", "Text/Event-Stream; charset=UTF-8");
-            if (auto w = co_await req.stream().commit()) {
+            req.response().overrides().header("Content-Type", "Text/Event-Stream; charset=UTF-8");
+            if (auto w = co_await req.response().stream().commit()) {
                 co_await w->write(": keep-alive\n\n");
                 co_await w->write(ruvia::format_sse_message({.data_ = "tick"}));
                 co_await std::move(*w).finish();
             }
         } else if (path == "/events-end") {
-            EXPECT_FALSE(co_await req.stream_sse({.status_ = ruvia::http_status::no_content}).commit());
+            EXPECT_FALSE(co_await req.response().stream_sse({.status_ = ruvia::http_status::no_content}).commit());
         } else {
-            if (auto text = co_await req.stream_text({.status_ = ruvia::http_status::accepted}).commit()) {
-                EXPECT_THROW((void)req.stream_sse(), std::logic_error);
+            if (auto text = co_await req.response().stream_text({.status_ = ruvia::http_status::accepted}).commit()) {
+                EXPECT_THROW((void)req.response().stream_sse(), std::logic_error);
                 co_await text->write("streamed-text");
                 co_await std::move(*text).finish();
             }
@@ -784,7 +784,7 @@ ruvia::task<void> run_blocked_pipe_shutdown(asio::io_context& io, const ruvia::e
         if (req.request().path() == "/source") {
             const auto len = std::to_string(payload.size());
             const std::array fields{ruvia::http_header_view{"content-length", len}};
-            auto writer = co_await req.stream({.headers_ = fields}).commit();
+            auto writer = co_await req.response().stream({.headers_ = fields}).commit();
             if (!writer) {
                 co_return;
             }

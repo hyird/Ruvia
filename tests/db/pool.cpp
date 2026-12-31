@@ -754,17 +754,17 @@ public:
     task<http_response> check_default(buffered_context& c) {
         try {
             (void)db(c);
-            co_return c.text("configured");
+            co_return response::text("configured");
         } catch (const db_error& err) {
             if (err.code() == backend_error_code::not_configured) {
-                co_return c.text("not_configured");
+                co_return response::text("not_configured");
             }
             throw;
         }
     }
     task<http_response> query_borrowed(buffered_context& c) {
         const auto rows = co_await db(c, "borrowed").query("SELECT 'bound-ok' AS v");
-        co_return c.text(rows.front().at("v").as<std::string_view>().value_or(""));
+        co_return response::text(rows.front().at("v").as<std::string_view>().value_or(""));
     }
 };
 

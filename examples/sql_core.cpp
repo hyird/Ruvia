@@ -119,7 +119,7 @@ public:
 
     task<http_response> find_user(buffered_context& c) {
         auto result = co_await db(c).query(driver_ == db_driver::postgresql ? "SELECT id, name FROM users WHERE id = $1" : "SELECT id, name FROM users WHERE id = ?", c.request().param("id").value_or(""));
-        co_return c.text(result.empty() ? "not found\n" : "found\n", {.status_ = result.empty() ? http_status::not_found : http_status::ok});
+        co_return response::text(result.empty() ? "not found\n" : "found\n", {.status_ = result.empty() ? http_status::not_found : http_status::ok});
     }
 
     task<http_response> stream_users(buffered_context& c) {
@@ -132,11 +132,11 @@ public:
             }
             body.append(name.value_.as<std::string_view>().value_or("")).push_back('\n');
         }
-        co_return c.text(std::move(body));
+        co_return response::text(std::move(body));
     }
 
     task<http_response> create_user(buffered_context& c) {
-        const auto name = co_await c.read_body_text_view();
+        const auto name = co_await c.body().read_text();
         std::uint64_t id = 0;
         if (driver_ == db_driver::postgresql) {
             auto res = co_await db(c).query<"INSERT INTO users(name) VALUES ($1) RETURNING id", db_driver::postgresql>(name);
@@ -151,7 +151,7 @@ public:
         std::string body("created id=");
         append_decimal(body, id);
         body.push_back('\n');
-        co_return c.text(std::move(body), {.status_ = http_status::created});
+        co_return response::text(std::move(body), {.status_ = http_status::created});
     }
 
     task<http_response> transfer(buffered_context& c) {
@@ -159,7 +159,7 @@ public:
             (void)co_await tx.execute(driver_ == db_driver::postgresql ? "UPDATE accounts SET balance = balance - $1 WHERE id = $2" : "UPDATE accounts SET balance = balance - ? WHERE id = ?", 100, 1);
             (void)co_await tx.execute(driver_ == db_driver::postgresql ? "UPDATE accounts SET balance = balance + $1 WHERE id = $2" : "UPDATE accounts SET balance = balance + ? WHERE id = ?", 100, 2);
         });
-        co_return c.text("transfer committed\n");
+        co_return response::text("transfer committed\n");
     }
 
 private:

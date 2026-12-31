@@ -27,11 +27,11 @@ public:
         throw std::runtime_error("controller constructed before route validation");
     }
 
-    ruvia::task<ruvia::http_response> first(ruvia::buffered_context& c) {
-        co_return c.text("first");
+    ruvia::task<ruvia::http_response> first(ruvia::buffered_context&) {
+        co_return ruvia::response::text("first");
     }
-    ruvia::task<ruvia::http_response> second(ruvia::buffered_context& c) {
-        co_return c.text("second");
+    ruvia::task<ruvia::http_response> second(ruvia::buffered_context&) {
+        co_return ruvia::response::text("second");
     }
 };
 
@@ -59,7 +59,7 @@ ruvia::task<void> serve_connection(ruvia::server_connection& conn) {
 }
 
 ruvia::task<void> serve_request(ruvia::request_stream& req) {
-    auto writer = co_await req.stream().commit();
+    auto writer = co_await req.response().stream().commit();
     if (!writer) {
         co_return;
     }

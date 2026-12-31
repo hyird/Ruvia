@@ -1268,20 +1268,20 @@ TEST(Ruvia, db_query_result_cache_sql_lexer_invalidates_affected_tables) {
 class borrowed_fallback_controller final {
 public:
     ruvia::task<ruvia::http_response> query_borrowed(ruvia::buffered_context& c) {
-        co_return c.text(first_cell_str(co_await ruvia::db(c, "borrowed").query("SELECT v FROM records")));
+        co_return ruvia::response::text(first_cell_str(co_await ruvia::db(c, "borrowed").query("SELECT v FROM records")));
     }
     ruvia::task<ruvia::http_response> query_default(ruvia::buffered_context& c) {
-        co_return c.text(first_cell_str(co_await ruvia::db(c).query("SELECT v FROM records")));
+        co_return ruvia::response::text(first_cell_str(co_await ruvia::db(c).query("SELECT v FROM records")));
     }
     ruvia::task<ruvia::http_response> query_analytics(ruvia::buffered_context& c) {
-        co_return c.text(first_cell_str(co_await ruvia::db(c, "analytics").query("SELECT v FROM records")));
+        co_return ruvia::response::text(first_cell_str(co_await ruvia::db(c, "analytics").query("SELECT v FROM records")));
     }
     ruvia::task<ruvia::http_response> query_missing(ruvia::buffered_context& c) {
         try {
             (void)ruvia::db(c, "missing");
-            co_return c.text("unexpected");
+            co_return ruvia::response::text("unexpected");
         } catch (const ruvia::db_error& e) {
-            co_return c.text(e.code() == ruvia::backend_error_code::not_configured ? "not_configured" : "wrong");
+            co_return ruvia::response::text(e.code() == ruvia::backend_error_code::not_configured ? "not_configured" : "wrong");
         }
     }
 };

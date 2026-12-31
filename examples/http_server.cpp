@@ -42,20 +42,20 @@ RUVIA_MODEL(user_response, RUVIA_OPTIONAL_FIELD(id, model_string), RUVIA_OPTIONA
 class request_trace_middleware final {
 public:
     task<void> invoke(context& c, next& next_value) {
-        c.response_overrides().header("X-Before", "set");
+        c.response().overrides().header("X-Before", "set");
         const request_label label{c.request().header("X-Demo-Name").value_or("guest")};
         auto binding = c.state().bind(label);
         co_await next_value();
-        if (c.committed()) {
+        if (c.response().committed()) {
             co_return;
         }
         if (c.exception()) {
-            const auto* downstream = c.response();
+            const auto* downstream = c.response().current();
             const std::array headers{http_header_view{"X-Caught-By-Middleware", "true"}};
-            c.respond(c.text("caught by middleware\n", {.status_ = downstream ? downstream->status() : http_status::internal_server_error, .headers_ = headers}));
+            c.response().set(response::text("caught by middleware\n", {.status_ = downstream ? downstream->status() : http_status::internal_server_error, .headers_ = headers}));
             co_return;
         }
-        c.edit_response().header("X-Example", "http-server");
+        c.response().edit().header("X-Example", "http-server");
     }
 };
 
@@ -64,7 +64,7 @@ public:
     task<void> invoke(context& c, next& next_value) {
         if (!token_.matches(c.request().unique_header("X-Admin-Token"))) {
             const std::array headers{http_header_view{"WWW-Authenticate", R"(AdminToken realm="http-server")"}};
-            c.respond(c.error_response({.status_ = http_status::unauthorized, .code_ = "unauthorized", .message_ = "missing admin token"}, {.headers_ = headers}));
+            c.response().set(response::error({.status_ = http_status::unauthorized, .code_ = "unauthorized", .message_ = "missing admin token"}, {.headers_ = headers}));
             co_return;
         }
         co_await next_value();
@@ -74,45 +74,45 @@ private:
     example::header_token token_{"RUVIA_ADMIN_TOKEN"};
 };
 
-task<http_response> app_error_handler(context& c, http_error_view error) {
-    co_return c.error_response(error);
+task<http_response> app_error_handler(context&, http_error_view error) {
+    co_return response::error(error);
 }
-task<http_response> api_not_found(context& c) {
-    co_return c.error_response({.status_ = http_status::not_found, .code_ = "api_not_found", .message_ = "no such API endpoint"});
+task<http_response> api_not_found(context&) {
+    co_return response::error({.status_ = http_status::not_found, .code_ = "api_not_found", .message_ = "no such API endpoint"});
 }
 task<http_response> api_error(context& c, http_error_view error) {
-    c.response_overrides().header("X-Api-Error", "true");
-    co_return c.error_response(error);
+    c.response().overrides().header("X-Api-Error", "true");
+    co_return response::error(error);
 }
 
 class http_server_controller final {
 public:
-    task<http_response> hello(buffered_context& c) {
-        co_return c.text(static_text("hello from ruvia\n"));
+    task<http_response> hello(buffered_context&) {
+        co_return response::text(static_text("hello from ruvia\n"));
     }
 
     task<http_response> user(buffered_context& c) {
         user_response resp;
         resp.set<"id">(c.request().param("id").value_or("unknown")).set<"name">("example-user").set<"active">(true);
-        co_return c.json(resp);
+        co_return response::json(resp);
     }
 
     task<http_response> inputs(buffered_context& c) {
         const auto& req = c.request();
         const auto page = req.query<std::uint32_t>("page");
         if (!page) {
-            co_return c.error_response(page.error());
+            co_return response::error(page.error());
         }
         std::string body("remote=");
-        body.append(c.connection().remote().address().to_string()).append("\nwildcard=").append(req.param("*").value_or("")).append("\nlink=").append(c.url_for("/api/users/:id", {"42"})).append("\npage=");
+        body.append(c.transport().connection().remote().address().to_string()).append("\nwildcard=").append(req.param("*").value_or("")).append("\nlink=").append(c.url_for("/api/users/:id", {"42"})).append("\npage=");
         append_decimal(body, (std::max)(std::uint32_t{1}, page->value_or(1)));
         body.append("\njson=").append(req.negotiate(context_request::negotiable_field::media_type, {"application/json"}) ? "true\n" : "false\n");
-        co_return c.text(std::move(body));
+        co_return response::text(std::move(body));
     }
 
     task<http_response> echo(buffered_context& c) {
         const std::array headers{http_header_view{"X-Echo", "true"}};
-        co_return c.text(co_await c.read_body(), {.status_ = http_status::created, .headers_ = headers});
+        co_return response::text(co_await c.body().read_string(), {.status_ = http_status::created, .headers_ = headers});
     }
 
     task<http_response> cookies(buffered_context& c) {
@@ -121,59 +121,59 @@ public:
             set_cookie_options{.name_ = "session", .value_ = "example", .attributes_ = {.same_site_ = cookie_same_site::lax, .max_age_ = std::chrono::seconds(3600), .http_only_ = cookie_attribute_policy::emit}},
             set_cookie_options{.name_ = "signed", .value_ = "verified", .secret_ = secret},
         };
-        co_return c.text(c.request().signed_cookie({.name_ = "signed", .secret_ = secret}).value_or("missing"), {.cookies_ = outgoing});
+        co_return response::text(c.request().signed_cookie({.name_ = "signed", .secret_ = secret}).value_or("missing"), {.cookies_ = outgoing});
     }
 
-    task<http_response> redirect(buffered_context& c) {
-        co_return c.redirect({.location_ = "/api/hello", .status_ = http_status::see_other});
+    task<http_response> redirect(buffered_context&) {
+        co_return response::redirect({.location_ = "/api/hello", .status_ = http_status::see_other});
     }
-    task<http_response> csrf(buffered_context& c) {
-        co_return c.text("CSRF check passed\n");
+    task<http_response> csrf(buffered_context&) {
+        co_return response::text("CSRF check passed\n");
     }
-    task<http_response> admin_status(buffered_context& c) {
-        co_return c.text("admin ok\n");
+    task<http_response> admin_status(buffered_context&) {
+        co_return response::text("admin ok\n");
     }
-    task<http_response> features_asset(buffered_context& c) {
+    task<http_response> features_asset(buffered_context&) {
         const std::array headers{http_header_view{"content-type", "text/css"}};
-        co_return c.response_body(static_text("body { color: #234; }\n"), {.headers_ = headers});
+        co_return response::body(static_text("body { color: #234; }\n"), {.headers_ = headers});
     }
 
     task<http_response> label(buffered_context& c) {
         std::string text(c.state().get<request_label>().name_);
         text.append(c.is_subrequest() ? " (subrequest)\n" : " (network request)\n");
-        co_return c.text(std::move(text));
+        co_return response::text(std::move(text));
     }
 
     task<http_response> dispatch(buffered_context& c) {
         const std::array<http_header_view, 1> headers{{{"X-Demo-Name", c.state().get<request_label>().name_}}};
         auto resp = co_await c.dispatch({.method_ = "GET", .target_ = "/api/label", .headers_ = headers});
-        co_return c.text(std::move(resp).take_body(), {.status_ = resp.status()});
+        co_return response::text(std::move(resp).take_body(), {.status_ = resp.status()});
     }
 
     task<http_response> on_item(buffered_context& c) {
         std::string body(c.request().method());
         body.append(" id=").append(c.request().param("id").value_or("")).push_back('\n');
-        co_return c.text(std::move(body));
+        co_return response::text(std::move(body));
     }
 
     task<http_response> upload_raw(buffered_context& c) {
         std::size_t bytes = 0;
-        auto& reader = c.body_stream();
+        auto& reader = c.body().stream();
         while (const auto chunk = co_await reader.read({.timeout_ = std::chrono::seconds(30)})) {
             bytes += chunk->size();
         }
         std::string body("uploaded=");
         append_decimal(body, bytes);
         body.append(" trailers=");
-        append_decimal(body, c.trailers().size());
+        append_decimal(body, c.body().trailers().size());
         body.push_back('\n');
-        co_return c.text(std::move(body));
+        co_return response::text(std::move(body));
     }
 
     task<http_response> upload_multipart(buffered_context& c) {
         std::size_t parts = 0;
         std::size_t bytes = 0;
-        auto reader = c.multipart_stream();
+        auto reader = c.body().multipart_stream();
         while (const auto part = co_await reader.read()) {
             if (part->phase() == multipart_chunk_phase::first || part->phase() == multipart_chunk_phase::complete) {
                 ++parts;
@@ -185,12 +185,12 @@ public:
         body.append(" bytes=");
         append_decimal(body, bytes);
         body.push_back('\n');
-        co_return c.text(std::move(body));
+        co_return response::text(std::move(body));
     }
 
     task<void> stream_chunks(stream_context& c) {
         const std::array headers{http_header_view{"Trailer", "X-Example-Complete"}};
-        auto stream = co_await c.stream_text({.headers_ = headers}).commit();
+        auto stream = co_await c.response().stream_text({.headers_ = headers}).commit();
         if (!stream) {
             co_return;
         }
@@ -204,7 +204,7 @@ public:
     }
 
     task<void> stream_events(stream_context& c) {
-        auto events = co_await c.stream_sse().commit();
+        auto events = co_await c.response().stream_sse().commit();
         if (!events) {
             co_return;
         }
@@ -215,25 +215,25 @@ public:
     }
 
     task<http_response> features_info(buffered_context& c) {
-        const auto conn = c.connection();
+        const auto conn = c.transport().connection();
         const std::array<http_header_view, 1> hints{{{"link", "</api/features/asset>; rel=preload; as=style"}}};
-        co_await c.inform(http_interim_response_head(http_status::early_hints, hints));
+        co_await c.transport().inform(http_interim_response_head(http_status::early_hints, hints));
         const auto proto = c.request().protocol_version();
         if ((proto == http_protocol_version::http2 || proto == http_protocol_version::http3) && conn.tls()) {
             const std::array<std::string_view, 1> origins{"https://localhost:8444"};
-            (void)c.advertise_origins(origins);
+            (void)c.transport().advertise_origins(origins);
             if (proto == http_protocol_version::http2) {
-                (void)c.advertise_alternative_service("h2=\":8444\"; ma=60");
+                (void)c.transport().advertise_alternative_service("h2=\":8444\"; ma=60");
             }
         }
         std::array<http_header_view, 1> push_hdr{};
         std::size_t n = 0;
         if (proto == http_protocol_version::http2) {
             const auto host = c.request().host();
-            const bool pushed = c.push({.scheme_ = conn.tls() ? "https" : "http", .authority_ = !host.empty() ? host : (conn.tls() ? "localhost:8444" : "localhost:8080"), .target_ = "/api/features/asset"});
+            const bool pushed = c.transport().push({.scheme_ = conn.tls() ? "https" : "http", .authority_ = !host.empty() ? host : (conn.tls() ? "localhost:8444" : "localhost:8080"), .target_ = "/api/features/asset"});
             push_hdr[n++] = {"X-Push-Accepted", pushed ? "yes" : "no"};
         }
-        co_return c.text("interim, priorities, advertisements, and push\n", {.headers_ = std::span(push_hdr).first(n), .priority_ = http_priority_fields{.urgency_ = 2, .incremental_ = true}});
+        co_return response::text("interim, priorities, advertisements, and push\n", {.headers_ = std::span(push_hdr).first(n), .priority_ = http_priority_fields{.urgency_ = 2, .incremental_ = true}});
     }
 };
 

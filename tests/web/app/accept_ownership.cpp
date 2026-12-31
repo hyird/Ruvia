@@ -137,7 +137,7 @@ TEST(Ruvia, multi_listener_tcp_tls_preserves_connection_worker_and_joins_pending
                 owner.check(c);
                 const auto worker_id = c.worker().id();
                 std::string body;
-                auto& reader = c.body_stream();
+                auto& reader = c.body().stream();
                 while (const auto chunk = co_await reader.read_text()) {
                     owner.check(c);
                     body.append(*chunk);
@@ -147,7 +147,7 @@ TEST(Ruvia, multi_listener_tcp_tls_preserves_connection_worker_and_joins_pending
                 owner.check(c);
                 const auto id_text = std::to_string(worker_id);
                 const std::array headers{ruvia::http_header_view{"X-Connection-Worker", id_text}};
-                co_return c.text(std::move(body), {.headers_ = headers});
+                co_return ruvia::response::text(std::move(body), {.headers_ = headers});
             });
             routes->freeze();
             return ruvia::http_server_callbacks{.request_stream_ = [r = std::move(routes)](ruvia::request_stream& s) {

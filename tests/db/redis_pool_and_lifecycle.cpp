@@ -222,16 +222,16 @@ public:
     ruvia::task<ruvia::http_response> check_default(ruvia::buffered_context& c) {
         try {
             (void)ruvia::redis(c);
-            co_return c.text("configured");
+            co_return ruvia::response::text("configured");
         } catch (const ruvia::redis_error& err) {
             if (err.code() == ruvia::backend_error_code::not_configured) {
-                co_return c.text("not_configured");
+                co_return ruvia::response::text("not_configured");
             }
             throw;
         }
     }
     ruvia::task<ruvia::http_response> ping_borrowed(ruvia::buffered_context& c) {
-        co_return c.text(co_await ruvia::redis(c, "borrowed").ping("bound-pong"));
+        co_return ruvia::response::text(co_await ruvia::redis(c, "borrowed").ping("bound-pong"));
     }
 };
 
@@ -354,7 +354,7 @@ TEST(Ruvia, redis_request_cancellation_preserved_with_user_token) {
                 } catch (const ruvia::redis_error& err) {
                     by_request = err.code() == ruvia::backend_error_code::cancelled && !user.stop_requested();
                 }
-                co_return c.text("done");
+                co_return ruvia::response::text("done");
             });
             routes.freeze();
             ruvia::http_server server(loop, {.request_stream_ = [&routes](ruvia::request_stream& s) {

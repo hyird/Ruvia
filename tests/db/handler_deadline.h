@@ -43,7 +43,7 @@ void check_backend_handler_deadline(const config_type& config, install_type inst
                     errors[i] = error.code();
                 }
             }
-            co_return c.text("late response");
+            co_return response::text("late response");
         });
         const auto response = app.dispatch(test_request::get("/deadline"));
         EXPECT_EQ(response.status(), http_status::service_unavailable);

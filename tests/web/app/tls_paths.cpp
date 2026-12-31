@@ -37,15 +37,15 @@ constexpr std::size_t hot_stream_writes = std::size_t{16} * 1024;
 constexpr std::size_t hot_stream_tail_bytes = std::size_t{1024} * 1024;
 
 void register_tls_routes(ruvia::router& r) {
-    r.get("/tls", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-        co_return c.text("secure");
+    r.get("/tls", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
+        co_return ruvia::response::text("secure");
     });
     r.get("/tls-peer", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-        const auto subject = c.connection().tls()->client_certificate_subject();
-        co_return c.text(!subject ? std::string_view("absent") : (subject->empty() ? std::string_view("present-empty") : *subject));
+        const auto subject = c.transport().connection().tls()->client_certificate_subject();
+        co_return ruvia::response::text(!subject ? std::string_view("absent") : (subject->empty() ? std::string_view("present-empty") : *subject));
     });
     r.get("/tls-truncated", [](ruvia::stream_context& c) -> ruvia::task<void> {
-        auto writer = co_await c.stream_text().commit();
+        auto writer = co_await c.response().stream_text().commit();
         if (!writer) {
             co_return;
         }
@@ -53,7 +53,7 @@ void register_tls_routes(ruvia::router& r) {
         throw std::runtime_error("upstream failed");
     });
     r.get("/tls-hot-stream", [](ruvia::stream_context& c) -> ruvia::task<void> {
-        auto w = co_await c.stream_text().commit();
+        auto w = co_await c.response().stream_text().commit();
         if (!w) {
             co_return;
         }
@@ -589,19 +589,19 @@ TEST(Ruvia, ktls_offload_zero_copy_sendfile_opt_out_and_record_budget) {
     rt.call0([&]() -> ruvia::task<void> {
         router_ptr = std::make_shared<ruvia::router>(rt.w0());
         router_ptr->get("/ktls-state", [&large_payload](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-            co_return c.text(format_ktls_flags(c.connection().tls()) + "|" + large_payload);
+            co_return ruvia::response::text(format_ktls_flags(c.transport().connection().tls()) + "|" + large_payload);
         });
         router_ptr->get("/ktls-file", [file_path](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-            co_return co_await c.file({.path_ = file_path});
+            co_return co_await c.response().file({.path_ = file_path});
         });
         router_ptr->get("/ktls-stream", [&stream_file_path, &stream_slice](ruvia::stream_context& c) -> ruvia::task<void> {
-            const auto prefix = format_ktls_flags(c.connection().tls()) + "|";
+            const auto prefix = format_ktls_flags(c.transport().connection().tls()) + "|";
             const std::string tail_a(9000, 'M');
             const std::string tail_b(9000, 'N');
             const std::size_t total = prefix.size() + stream_slice.size() + tail_a.size() + tail_b.size();
             const auto len_str = std::to_string(total);
             const std::array<ruvia::http_header_view, 1> headers{ruvia::http_header_view{"Content-Length", len_str}};
-            auto writer = co_await c.stream({.headers_ = headers}).commit();
+            auto writer = co_await c.response().stream({.headers_ = headers}).commit();
             if (!writer) {
                 co_return;
             }
@@ -618,7 +618,7 @@ TEST(Ruvia, ktls_offload_zero_copy_sendfile_opt_out_and_record_budget) {
                     ::close(fd_);
                 }
             } guard{fd};
-            const bool server_ktls_tx = c.connection().tls() != nullptr && c.connection().tls()->ktls_send();
+            const bool server_ktls_tx = c.transport().connection().tls() != nullptr && c.transport().connection().tls()->ktls_send();
             const bool is_h1 = c.request().protocol_version() == ruvia::http_protocol_version::http11;
             while (sent_from_file < stream_slice.size()) {
                 const auto step = co_await writer->write_file_some(fd, sent_from_file, stream_slice.size() - sent_from_file);
@@ -643,7 +643,7 @@ TEST(Ruvia, ktls_offload_zero_copy_sendfile_opt_out_and_record_budget) {
             co_await std::move(*writer).finish();
         });
         router_ptr->websocket("/ktls-ws", [](ruvia::upgraded_context& c, ruvia::websocket& ws) -> ruvia::task<void> {
-            co_await ws.text(format_ktls_flags(c.connection().tls()));
+            co_await ws.text(format_ktls_flags(c.transport().connection().tls()));
             while (auto msg = co_await ws.read()) {
                 if (msg->is_text()) {
                     co_await ws.text(msg->text());
@@ -654,7 +654,7 @@ TEST(Ruvia, ktls_offload_zero_copy_sendfile_opt_out_and_record_budget) {
             co_await ws.close();
         });
         router_ptr->connect("echo.test:443", [](ruvia::upgraded_context& c, ruvia::http_tunnel& tunnel) -> ruvia::task<void> {
-            co_await tunnel.write(format_ktls_flags(c.connection().tls()) + "|");
+            co_await tunnel.write(format_ktls_flags(c.transport().connection().tls()) + "|");
             while (auto chunk = co_await tunnel.read()) {
                 co_await tunnel.write(*chunk);
             }

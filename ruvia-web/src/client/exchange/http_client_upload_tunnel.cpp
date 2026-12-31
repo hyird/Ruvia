@@ -370,7 +370,7 @@ task<tl::expected<void, http_client_failure>> http_client_request::proxy_owned(h
         co_return tl::unexpected(http_client_failure(std::make_error_code(reason), "HTTP proxy could not start", std::nullopt, nullptr, false));
     }
 
-    auto& input = downstream.stream_.body_stream();
+    auto& input = downstream.stream_.body().stream();
     request.client_.options_ = options;
     auto exchange = co_await upload_owned(std::move(request), config);
     if (!exchange) {

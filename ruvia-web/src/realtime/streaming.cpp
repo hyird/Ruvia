@@ -120,7 +120,7 @@ bool detail::response_stream_channel::committed() const noexcept {
 void detail::response_stream_channel::require_uncommitted() const {
     // Another cold head operation may have committed a response or upgraded
     // the request since the caller acquired its head. Check under the lane.
-    if (context_->committed()) {
+    if (context_->response().committed()) {
         throw std::logic_error("response stream is already committed");
     }
 }

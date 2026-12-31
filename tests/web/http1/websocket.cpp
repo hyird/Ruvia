@@ -155,7 +155,7 @@ public:
     ruvia::task<void> read_until_eof(ruvia::upgraded_context& c, ruvia::websocket& ws) {
         auto& o = *c.worker_state<std::shared_ptr<ws_obs>>();
         static_assert([]<typename ctx>(ctx*) {
-            return !requires(ctx& u) { u.inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints)); };
+            return !requires(ctx& u) { u.transport().inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints)); };
         }(static_cast<ruvia::upgraded_context*>(nullptr)));
         try {
             auto r1 = ws.read(), r2 = ws.read();
@@ -590,15 +590,15 @@ public:
     ruvia::task<ruvia::http_response> hints(ruvia::buffered_context& c) {
         std::string link("</asset>; rel=preload");
         const std::array links{ruvia::http_header_view{"link", link}};
-        auto first = c.inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints, links));
-        auto second = c.inform(ruvia::http_interim_response_head(ruvia::http_status::processing));
+        auto first = c.transport().inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints, links));
+        auto second = c.transport().inform(ruvia::http_interim_response_head(ruvia::http_status::processing));
         link.assign("changed");
         if (c.request().protocol_version() == ruvia::http_protocol_version::http11) {
             ruvia::task_group out(c.worker());
             out.spawn(std::move(first));
             bool rejected = false;
             try {
-                co_await c.inform(ruvia::http_interim_response_head(ruvia::http_status::processing));
+                co_await c.transport().inform(ruvia::http_interim_response_head(ruvia::http_status::processing));
             } catch (const std::logic_error&) {
                 rejected = true;
             }
@@ -610,12 +610,12 @@ public:
             co_await std::move(first);
         }
         co_await std::move(second);
-        co_return c.text("final");
+        co_return ruvia::response::text("final");
     }
     ruvia::task<void> cold_hints(ruvia::stream_context& c) {
-        auto cold = c.inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints));
-        (void)c.inform(ruvia::http_interim_response_head(ruvia::http_status::processing));
-        auto writer = co_await c.stream().commit();
+        auto cold = c.transport().inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints));
+        (void)c.transport().inform(ruvia::http_interim_response_head(ruvia::http_status::processing));
+        auto writer = co_await c.response().stream().commit();
         if (!writer) {
             co_return;
         }

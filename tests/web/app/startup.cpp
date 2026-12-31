@@ -47,10 +47,10 @@ public:
     ruvia::task<ruvia::http_response> ready(ruvia::buffered_context& c) {
         auto& s = *c.worker_state<worker_state>().state_;
         s.requests_.fetch_add(1);
-        co_return c.text(std::string_view(s.initialized_.load() ? "initialized" : "premature"));
+        co_return ruvia::response::text(std::string_view(s.initialized_.load() ? "initialized" : "premature"));
     }
-    ruvia::task<ruvia::http_response> limited(ruvia::buffered_context& c) {
-        co_return c.text(std::string_view("accepted"));
+    ruvia::task<ruvia::http_response> limited(ruvia::buffered_context&) {
+        co_return ruvia::response::text(std::string_view("accepted"));
     }
     ruvia::task<void> read_websocket(ruvia::upgraded_context& c, ruvia::websocket& ws) {
         auto& s = *c.worker_state<worker_state>().state_;
@@ -67,7 +67,7 @@ public:
 class trusted_proxy_client_controller final {
 public:
     ruvia::task<ruvia::http_response> client_ip(ruvia::buffered_context& c) {
-        co_return c.text(c.connection().client().address().to_string());
+        co_return ruvia::response::text(c.transport().connection().client().address().to_string());
     }
 };
 

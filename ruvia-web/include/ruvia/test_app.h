@@ -39,6 +39,9 @@
 namespace ruvia {
 
 class http_client;
+namespace detail {
+struct client_extension_access;
+}  // namespace detail
 // In-memory testing facade for applications built on Ruvia -- the actix
 // test_request / Hono app.request() analog. test_app serves exactly the
 // controllers named through controllers<...>() (none by default),
@@ -246,13 +249,6 @@ public:
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
     const worker_ref& worker() const&& = delete;
 
-    template <typename client_type>
-    test_app& bind_client_extension(const worker_ref& client_worker, borrowed_text alias, const client_type& client RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND {
-        return bind_erased_client_extension(type_key<client_type>(), client_worker, alias.view(), std::addressof(client));
-    }
-    template <typename client_type>
-    test_app& bind_client_extension(const worker_ref&, borrowed_text, const client_type&&) = delete;
-
     template <typename state_type>
     test_app& bind_worker_state(state_type& state RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND {
         return add_worker_state(detail::worker_state_definition::borrow(state));
@@ -266,6 +262,7 @@ public:
 
 private:
     friend class dispatch_configuration<test_app>;
+    friend struct detail::client_extension_access;
 
     test_app& bind_erased_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) &;
     test_app& apply_routes(route_configurator configure) &;

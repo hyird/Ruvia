@@ -110,12 +110,17 @@ public:
         return add_worker_state(detail::worker_state_definition::make<state_type>());
     }
 
+    host_type& clear_middlewares() & RUVIA_LIFETIMEBOUND;
+    host_type& clear_worker_states() & RUVIA_LIFETIMEBOUND;
+
     // The host-wide fallbacks; registering one a second time throws
     // std::invalid_argument instead of silently replacing the first.
     host_type& on_error(http_error_handler handler) & RUVIA_LIFETIMEBOUND;
     host_type& on_not_found(http_not_found_handler handler) & RUVIA_LIFETIMEBOUND;
     host_type& clear_error_handler() & RUVIA_LIFETIMEBOUND;
     host_type& clear_not_found_handler() & RUVIA_LIFETIMEBOUND;
+    host_type& clear_error_handlers() & RUVIA_LIFETIMEBOUND;
+    host_type& clear_not_found_handlers() & RUVIA_LIFETIMEBOUND;
     // Path-prefix-scoped fallbacks, the Hono sub-app scoping analog: the
     // deepest matching registered prefix wins, matching on whole path
     // segments ("/api" scopes "/api" and "/api/x", never "/apix") compared

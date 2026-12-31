@@ -96,13 +96,13 @@ ruvia::json_value dynamic_null_default() {
     return ++evaluations, ruvia::json_value::parse("null").value();
 }
 
-RUVIA_MODEL(optional_default, RUVIA_OPTIONAL_FIELD(value, std::int32_t, RUVIA_DEFAULT(evaluated_default()), RUVIA_MIN(5, "too small")));
-RUVIA_MODEL(nullable_default, RUVIA_OPTIONAL_FIELD(value, std::int32_t, RUVIA_NULLABLE, RUVIA_DEFAULT(evaluated_default())));
-RUVIA_MODEL(null_default, RUVIA_OPTIONAL_FIELD(value, std::int32_t, RUVIA_NULLABLE, RUVIA_DEFAULT(nullptr)));
-RUVIA_MODEL(nullable_dynamic_default, RUVIA_OPTIONAL_FIELD(value, ruvia::json_value, RUVIA_NULLABLE, RUVIA_DEFAULT(dynamic_null_default())));
-RUVIA_MODEL(nonnullable_dynamic_default, RUVIA_OPTIONAL_FIELD(value, ruvia::json_value, RUVIA_DEFAULT(dynamic_null_default())));
-RUVIA_MODEL(failing_default_model, RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(value, std::int32_t, RUVIA_DEFAULT(failing_default_value())));
-RUVIA_MODEL(owned_default_model, RUVIA_OPTIONAL_FIELD(value, ruvia::model_string, RUVIA_DEFAULT(owned_default_value())));
+RUVIA_MODEL(optional_default, RUVIA_OPTIONAL_FIELD(value, std::int32_t, RUVIA_DEFAULT_FN(evaluated_default), RUVIA_MIN(5, "too small")));
+RUVIA_MODEL(nullable_default, RUVIA_OPTIONAL_FIELD(value, std::int32_t, RUVIA_NULLABLE, RUVIA_DEFAULT_FN(evaluated_default)));
+RUVIA_MODEL(null_default, RUVIA_OPTIONAL_FIELD(value, std::int32_t, RUVIA_NULLABLE, RUVIA_DEFAULT_VALUE(nullptr)));
+RUVIA_MODEL(nullable_dynamic_default, RUVIA_OPTIONAL_FIELD(value, ruvia::json_value, RUVIA_NULLABLE, RUVIA_DEFAULT_FN(dynamic_null_default)));
+RUVIA_MODEL(nonnullable_dynamic_default, RUVIA_OPTIONAL_FIELD(value, ruvia::json_value, RUVIA_DEFAULT_FN(dynamic_null_default)));
+RUVIA_MODEL(failing_default_model, RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(value, std::int32_t, RUVIA_DEFAULT_FN(failing_default_value)));
+RUVIA_MODEL(owned_default_model, RUVIA_OPTIONAL_FIELD(value, ruvia::model_string, RUVIA_DEFAULT_FN(owned_default_value)));
 
 RUVIA_MODEL(json_bag_request, RUVIA_OPTIONAL_FIELD(payload, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(object, ruvia::json_object, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(items, ruvia::model_array<ruvia::json_value>));
 RUVIA_MODEL(emission_options, RUVIA_OPTIONAL_FIELD_NAME("p\"lain", plain, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(omitted, ruvia::model_string, RUVIA_NULLABLE, RUVIA_OMIT_EMPTY), RUVIA_OPTIONAL_FIELD(emitted, ruvia::model_string, RUVIA_NULLABLE, RUVIA_EMIT_NULL), RUVIA_OPTIONAL_FIELD(trailing, ruvia::model_string, RUVIA_NULLABLE, RUVIA_OMIT_EMPTY));
@@ -111,10 +111,10 @@ RUVIA_MODEL(required_value, RUVIA_REQUIRED_FIELD(value, ruvia::model_string));
 RUVIA_MODEL(optional_value, RUVIA_OPTIONAL_FIELD(value, ruvia::model_string));
 RUVIA_MODEL(required_nullable_value, RUVIA_REQUIRED_FIELD(value, ruvia::model_string, RUVIA_NULLABLE));
 RUVIA_MODEL(optional_nullable_value, RUVIA_OPTIONAL_FIELD(value, ruvia::model_string, RUVIA_NULLABLE));
-RUVIA_MODEL(default_value, RUVIA_OPTIONAL_FIELD(value, ruvia::model_string, RUVIA_DEFAULT("fallback"), RUVIA_MIN_BYTES(2, "too short")));
-RUVIA_MODEL(nullable_default_value, RUVIA_OPTIONAL_FIELD(value, ruvia::model_string, RUVIA_NULLABLE, RUVIA_DEFAULT("fallback"), RUVIA_MIN_BYTES(2, "too short")));
-RUVIA_MODEL(invalid_default_value, RUVIA_OPTIONAL_FIELD(value, std::uint32_t, RUVIA_DEFAULT(3), RUVIA_MIN(5, "too small")));
-RUVIA_MODEL(named_value, RUVIA_OPTIONAL_FIELD_NAME("wire_value", value, ruvia::model_string, RUVIA_NULLABLE, RUVIA_DEFAULT("fallback")));
+RUVIA_MODEL(default_value, RUVIA_OPTIONAL_FIELD(value, ruvia::model_string, RUVIA_DEFAULT_VALUE("fallback"), RUVIA_MIN_BYTES(2, "too short")));
+RUVIA_MODEL(nullable_default_value, RUVIA_OPTIONAL_FIELD(value, ruvia::model_string, RUVIA_NULLABLE, RUVIA_DEFAULT_VALUE("fallback"), RUVIA_MIN_BYTES(2, "too short")));
+RUVIA_MODEL(invalid_default_value, RUVIA_OPTIONAL_FIELD(value, std::uint32_t, RUVIA_DEFAULT_VALUE(3), RUVIA_MIN(5, "too small")));
+RUVIA_MODEL(named_value, RUVIA_OPTIONAL_FIELD_NAME("wire_value", value, ruvia::model_string, RUVIA_NULLABLE, RUVIA_DEFAULT_VALUE("fallback")));
 RUVIA_MODEL(patch_value, RUVIA_OPTIONAL_FIELD(enabled, bool), RUVIA_OPTIONAL_FIELD(remark, ruvia::model_string, RUVIA_NULLABLE));
 RUVIA_MODEL(nested_values, RUVIA_REQUIRED_FIELD(children, ruvia::model_array<nullable_default_value>));
 RUVIA_MODEL(nullable_kinds, RUVIA_REQUIRED_FIELD(flag, bool, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(number, std::uint32_t, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(child, required_value, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(items, ruvia::model_array<ruvia::model_string>, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(boxes, ruvia::model_boxed_array<required_value>, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(payload, ruvia::json_value, RUVIA_NULLABLE), RUVIA_REQUIRED_FIELD(object, ruvia::json_object, RUVIA_NULLABLE));
@@ -123,9 +123,9 @@ RUVIA_MODEL(nullable_dynamic_value, RUVIA_OPTIONAL_FIELD(value, ruvia::json_valu
 RUVIA_MODEL(required_dynamic_value, RUVIA_REQUIRED_FIELD(value, ruvia::json_value));
 RUVIA_MODEL(required_nullable_dynamic_value, RUVIA_REQUIRED_FIELD(value, ruvia::json_value, RUVIA_NULLABLE));
 RUVIA_MODEL(dynamic_object, RUVIA_OPTIONAL_FIELD(value, ruvia::json_object));
-RUVIA_MODEL(owned_values, RUVIA_OPTIONAL_FIELD(value, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(object, ruvia::json_object, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(note, ruvia::model_string, RUVIA_DEFAULT("a default string long enough to allocate storage")));
+RUVIA_MODEL(owned_values, RUVIA_OPTIONAL_FIELD(value, ruvia::json_value, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(object, ruvia::json_object, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(note, ruvia::model_string, RUVIA_DEFAULT_VALUE("a default string long enough to allocate storage")));
 RUVIA_MODEL(nullable_response, RUVIA_REQUIRED_FIELD(required, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(optional, ruvia::model_string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(dynamic, ruvia::json_value, RUVIA_NULLABLE));
-RUVIA_MODEL(form_unrepresentable_values, RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<ruvia::model_string>), RUVIA_OPTIONAL_FIELD(children, ruvia::model_array<required_value>), RUVIA_OPTIONAL_FIELD(boxed, ruvia::model_boxed_array<ruvia::model_string>), RUVIA_OPTIONAL_FIELD(data, ruvia::model_bytes), RUVIA_OPTIONAL_FIELD(child, required_value), RUVIA_OPTIONAL_FIELD(payload, ruvia::json_value), RUVIA_OPTIONAL_FIELD(object, ruvia::json_object), RUVIA_OPTIONAL_FIELD(note, ruvia::model_string));
+RUVIA_MODEL(form_unrepresentable_values, RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<ruvia::model_string>), RUVIA_OPTIONAL_FIELD(children, ruvia::model_array<required_value>), RUVIA_OPTIONAL_FIELD(boxed, ruvia::model_boxed_array<ruvia::model_string>), RUVIA_OPTIONAL_FIELD(data, ruvia::model_bytes), RUVIA_OPTIONAL_FIELD(child, required_value), RUVIA_OPTIONAL_FIELD(note, ruvia::model_string));
 
 RUVIA_MODEL(resource_child, RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<ruvia::model_string>));
 RUVIA_MODEL(resource_parent, RUVIA_REQUIRED_FIELD(title, ruvia::model_string), RUVIA_OPTIONAL_FIELD(child, resource_child), RUVIA_OPTIONAL_FIELD(children, ruvia::model_array<resource_child>), RUVIA_OPTIONAL_FIELD(boxed, ruvia::model_boxed_array<resource_child>));
@@ -142,7 +142,10 @@ template <typename m>
 concept model_offers_has_value = requires(const m& x) { x.template has_value<"optional">(); };
 template <typename m>
 concept model_offers_is_set = requires(const m& x) { x.template is_set<"optional">(); };
+template <typename m>
+concept form_parsable_model = requires { ruvia::parse_form<m>(""); };
 static_assert(model_offers_has_value<nullable_response> && !model_offers_is_set<nullable_response>);
+static_assert(!form_parsable_model<json_bag_request> && !form_parsable_model<dynamic_value> && !form_parsable_model<dynamic_object> && !form_parsable_model<resource_variant_node>);
 
 using compact_tagged_union = ruvia::tagged_variant<"kind", ruvia::tagged_case<"a", resource_parent>, ruvia::tagged_case<"b", resource_node>>;
 static_assert(!std::is_copy_constructible_v<resource_parent> && !std::is_move_assignable_v<ruvia::json_field_lookup<ruvia::model_string>>);
@@ -532,7 +535,7 @@ TEST(Ruvia, model_presence_nullability_patch_form_and_256_state_emission) {
     const auto named_f = ruvia::parse_form<named_value>("wire_value=null").value();
     const auto tags_f = ruvia::parse_form<form_unrepresentable_values>("tags=a&tags=b&data=YQ%3D%3D").value();
     EXPECT_TRUE(ruvia::parse_json<named_value>(R"({"wire_value":null})").value().is_null<"value">() && named_f.get<"value">()->view() == "null" && invalid_format(ruvia::parse_form<named_value>("wire_value=a&wire_value=b")) && !nested.get<"children">()[0].is_present<"value">() && nested.get<"children">()[1].is_null<"value">() && !nested.get<"children">()[2].is_null<"value">() && tags_f.get<"tags">()->size() == 2U && tags_f.get<"data">()->size() == 1U);
-    for (const auto body : {"children=a", "children=a&children=b", "boxed=a", "data=a", "child=a", "payload=1", "object=%7B%7D"}) {
+    for (const auto body : {"children=a", "children=a&children=b", "boxed=a", "data=a", "child=a"}) {
         EXPECT_TRUE(invalid_format(ruvia::parse_form<form_unrepresentable_values>(body))) << body;
     }
 

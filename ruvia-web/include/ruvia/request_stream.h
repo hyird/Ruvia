@@ -2,10 +2,12 @@
 
 #include <cstdint>
 #include <optional>
+#include <string_view>
 
 #include "ruvia/capability_scope.h"
 #include "ruvia/context.h"
 #include "ruvia/function_ref.h"
+#include "ruvia/http_header.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_status.h"
 #include "ruvia/http_tunnel.h"
@@ -49,97 +51,110 @@ using request_stream_tunnel_accept = function_ref<task<http_tunnel*>(http_status
 using request_stream_websocket_accept = function_ref<task<websocket_accept_result>(const websocket_route_endpoint&)>;
 }  // namespace detail
 
+// Body streaming and trailer facet returned by `request_stream::body()`.
+class request_stream_body final {
+public:
+    // The streamed request content. Its first read sends a pending 100 Continue.
+    // Throws std::logic_error for a tunnel request, whose bytes belong to accept_tunnel().
+    [[nodiscard]] body_reader& stream() const;
+    [[nodiscard]] request_body_state state() const noexcept;
+    [[nodiscard]] multipart_reader multipart_stream() const;
+    [[nodiscard]] const http_header_block& trailers() const noexcept;
+    [[nodiscard]] std::optional<std::string_view> trailer(std::string_view name) const noexcept;
+    [[nodiscard]] http_unique_field_lookup unique_trailer(std::string_view name) const noexcept;
+
+private:
+    friend class request_stream;
+
+    explicit request_stream_body(request_stream& owner) noexcept :
+        owner_(&owner) {}
+
+    request_stream* owner_;
+};
+
+// Response selection, streaming, file, and error facet returned by
+// `request_stream::response()`. Enforces single response selection across
+// set(), respond_error(), send(), send_file(), stream(), accept_tunnel(),
+// and accept_websocket().
+class request_stream_response final {
+public:
+    void set(http_response&& response) const;
+    [[nodiscard]] context_response_editor overrides() const noexcept;
+    [[nodiscard]] bool committed() const noexcept;
+
+    [[nodiscard]] task<http_response> file(file_response_options options, response_options head = {}) const;
+    [[nodiscard]] task<http_response> static_file(const static_root_snapshot& root, static_file_response_options options, response_options head = {}) const;
+    task<http_response> static_file(const static_root_snapshot&&, static_file_response_options, response_options = {}) const = delete;
+
+    [[nodiscard]] task<http_response> invoke_error(http_status_code status, response_options extra = {}) const;
+    [[nodiscard]] task<http_response> invoke_error(http_error_view info, response_options extra = {}) const;
+    [[nodiscard]] task<void> respond_error(http_status_code status, response_options extra = {}) const;
+    [[nodiscard]] task<void> respond_error(http_error_view info, response_options extra = {}) const;
+
+    [[nodiscard]] task<response_send_result> send(http_response&& response, operation_options operation = {}) const;
+    [[nodiscard]] task<response_send_result> send_file(file_response_options options, response_options head = {}, operation_options operation = {}) const;
+    [[nodiscard]] response_send_progress send_progress() const noexcept;
+    [[nodiscard]] response_stream_head stream(response_options head = {}) const;
+    [[nodiscard]] response_stream_head stream_text(response_options head = {}) const;
+    [[nodiscard]] sse_head stream_sse(response_options head = {}) const;
+
+private:
+    friend class request_stream;
+
+    explicit request_stream_response(request_stream& owner) noexcept :
+        owner_(&owner) {}
+
+    request_stream* owner_;
+};
+
 // One HTTP request an http_dispatch::request_stream listener received over
 // HTTP/1.1, HTTP/2 or HTTP/3, handed to its host's request callback instead of
-// application routes. The host owns it only while the callback task runs;
-// every member runs on that callback's worker.
-//
-// The server still frames and validates the request, answers a target this
-// connection cannot carry with 421, an unsupported Expect with 417 and a
-// declared body over server_config::max_stream_body_bytes_ with 413, applies
-// flow control, the server timeouts and the HTTP/3 0-RTT 425 rule; these
-// answers use the framework's default error representation. The host's
-// server_config::cors_ and compression_ policies apply to every response, as
-// to routed ones. No route, middleware, document root, rate limit or on_error
-// handler takes part automatically. A callback may explicitly await
-// router::dispatch() to apply its own frozen routes and middleware.
-//
-// The callback selects exactly one response: respond(), send()/send_file(),
-// stream().commit(), accept_tunnel(), accept_websocket(), or terminal
-// reset_stream()/abort_connection(). respond() defers delivery until the
-// callback returns; send() and send_file() await the final local write.
-// Before wire commitment, callback failures replace the selected response
-// with the framework's error answer. After wire
-// commitment, a callback exception aborts the stream (HTTP/1: the connection)
-// and reaches connection_failure_. A callback returning without a response
-// answers 500; a committed response stream not explicitly ended is ended.
-// Shares the exchange and output capabilities of stream_context, bound to
-// this request's cancellation, including client abandonment.
-class request_stream final : public worker_services_access<request_stream>, public request_exchange<request_stream>, public stream_response_access<request_stream> {
+// application routes.
+class request_stream final : public worker_services_access<request_stream> {
 public:
     request_stream(const request_stream&) = delete;
     request_stream& operator=(const request_stream&) = delete;
     request_stream(request_stream&&) = delete;
     request_stream& operator=(request_stream&&) = delete;
 
-    // Method, target and header fields; the body arrives through body_stream().
+    // Method, target and header fields; the body arrives through body().stream().
     [[nodiscard]] const http_request& request() const& noexcept RUVIA_LIFETIMEBOUND;
     const http_request& request() const&& = delete;
 
+    [[nodiscard]] request_stream_body body() & noexcept RUVIA_LIFETIMEBOUND {
+        return request_stream_body(*this);
+    }
+    request_stream_body body() && = delete;
+
+    [[nodiscard]] request_stream_response response() & noexcept RUVIA_LIFETIMEBOUND {
+        return request_stream_response(*this);
+    }
+    request_stream_response response() && = delete;
+
+    [[nodiscard]] http_context_transport transport() & noexcept RUVIA_LIFETIMEBOUND {
+        return http_context_transport(context_);
+    }
+    http_context_transport transport() && = delete;
+
+    [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
+    const worker_ref& worker() const&& = delete;
+    [[nodiscard]] ::ruvia::stop_token stop_token() const noexcept;
+    [[nodiscard]] ::ruvia::stop_token worker_stop_token() const noexcept;
+
     // 终结当前请求；HTTP/2、HTTP/3 只重置本流，HTTP/1 关闭连接。
-    // 默认分别使用 CANCEL / H3_REQUEST_CANCELLED。正常返回不再自动生成响应；
-    // 后续异常仍上报。显式协议错误码与当前协议不匹配时抛 invalid_argument。
     void reset_stream() &;
     void reset_stream(http2_error_code error) &;
     void reset_stream(http3_error_code error) &;
 
-    [[nodiscard]] request_body_state body_state() const noexcept;
-
-    // The streamed request content. Its first read sends a pending
-    // 100 Continue. Throws std::logic_error for a tunnel request, whose bytes
-    // after the head belong to the tunnel.
-    [[nodiscard]] body_reader& body_stream() & RUVIA_LIFETIMEBOUND;
-
-    // Transfers all response metadata and body ownership without sending yet.
-    // The existing final-response driver sends buffers, files and multipart
-    // ranges after the callback returns. Throws logic_error once any response
-    // is selected or output committed. Failure before wire commitment still
-    // replaces it with an error response, releasing its file/body resources.
-    void respond(http_response&& response) &;
-
-    // Whether accept_tunnel() can establish a tunnel: a CONNECT or extended
-    // CONNECT (RFC 9110 §9.3.6, RFC 8441, RFC 9220), or an HTTP/1.1 request
-    // without content offering Upgrade (RFC 9110 §7.8).
     [[nodiscard]] bool tunnel_requested() const noexcept;
-
-    // Commits the success head (policy() included) and returns the byte stream
-    // that follows it: `status` must be 2xx for CONNECT and 101 (Switching
-    // Protocols) for an HTTP/1.1 Upgrade, which names the response's Upgrade
-    // field or else the first protocol the client offered (std::invalid_argument
-    // otherwise). Throws std::logic_error unless tunnel_requested(), or once a
-    // response or tunnel was committed. The tunnel stays valid until the
-    // callback returns; the server then ends its send direction and drains the
-    // peer's for up to http_tunnel_route_config::peer_transport_fin_timeout_;
-    // config.idle_timeout_ aborts it once no tunnel byte moves for that long.
-    // config.datagrams_ explicitly enables Capsule/HTTP Datagram semantics
-    // for an upgrade protocol; plain CONNECT rejects it. CONNECT-UDP enables
-    // them automatically and uses the protocol's existing handshake checks.
     [[nodiscard]] task<http_tunnel*> accept_tunnel(http_status_code status = http_status::ok, http_tunnel_route_config config = {}) &;
-
-    // Negotiates a WebSocket on an offered HTTP/1.1 Upgrade or extended
-    // CONNECT through the server's normal handshake and session driver.
-    // The cold task has no effects until awaited. On handshake rejection it
-    // returns a rejection and selects the error response the server sends after
-    // the callback returns. Any response/acceptance already selected throws
-    // logic_error. The returned session is borrowed until the callback ends.
     [[nodiscard]] task<websocket_accept_result> accept_websocket(websocket_route_config config = {}) &;
 
 private:
     friend struct detail::request_stream_access;
     friend class worker_services_access<request_stream>;
-    friend class request_exchange<request_stream>;
-    friend class stream_response_access<request_stream>;
-    // http_client_response::pipe_to() binds its forward to operation_scope_.
+    friend class request_stream_body;
+    friend class request_stream_response;
     friend class http_client_response;
     friend class router;
     friend class detail::router_state;
@@ -178,9 +193,6 @@ private:
 };
 
 // Host-owned handler of every http_dispatch::request_stream listener.
-// application may share one target across workers; http_server_group builds
-// a target per worker. The request ends when its returned task completes.
-// 空函数指针与目标析构重入的契约同 access_log_callback。
 using request_stream_callback = move_only_function<task<void>(request_stream&) const>;
 
 }  // namespace ruvia

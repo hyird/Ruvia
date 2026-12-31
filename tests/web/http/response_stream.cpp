@@ -209,7 +209,7 @@ struct stream_lane_observation final {
 
 struct stream_early_respond_middleware final {
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next&) {
-        c.respond(c.text("early:" + std::string(co_await c.read_body_text_view())));
+        c.response().set(ruvia::response::text("early:" + std::string(co_await c.body().read_text())));
     }
 };
 
@@ -219,10 +219,10 @@ class stream_lane_controller final {
 public:
     ruvia::task<void> output(ruvia::stream_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<stream_lane_observation>>();
-        auto head = c.stream_text();
-        auto duplicate = c.stream().commit();
-        auto stale_end = c.stream().finish();
-        auto policy = c.response_overrides(), selected = c.edit_response();
+        auto head = c.response().stream_text();
+        auto duplicate = c.response().stream().commit();
+        auto stale_end = c.response().stream().finish();
+        auto policy = c.response().overrides(), selected = c.response().edit();
         auto commit = std::move(head).commit();
         EXPECT_THROW((void)std::move(head).finish(), std::logic_error);
         auto writer = co_await std::move(commit);
@@ -260,7 +260,7 @@ public:
 
     ruvia::task<void> endless(ruvia::stream_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<stream_lane_observation>>();
-        auto w = co_await c.stream_text().commit();
+        auto w = co_await c.response().stream_text().commit();
         if (!w) {
             co_return;
         }
@@ -276,7 +276,7 @@ public:
     }
 
     ruvia::task<void> upstream_timeout(ruvia::stream_context& c) {
-        auto writer = co_await c.stream_text().commit();
+        auto writer = co_await c.response().stream_text().commit();
         if (!writer) {
             co_return;
         }
@@ -285,28 +285,28 @@ public:
     }
 
     ruvia::task<void> stream_then_read_body(ruvia::stream_context& c) {
-        auto w = co_await c.stream_text().commit();
+        auto w = co_await c.response().stream_text().commit();
         if (!w) {
             co_return;
         }
         co_await w->write("x");
-        co_await w->write(co_await c.read_body_text_view());
+        co_await w->write(co_await c.body().read_text());
     }
 
     ruvia::task<void> never_stream(ruvia::stream_context& c) {
-        if (auto writer = co_await c.stream_text().commit()) {
+        if (auto writer = co_await c.response().stream_text().commit()) {
             co_await writer->write("never");
         }
     }
 
-    ruvia::task<ruvia::http_response> plain(ruvia::buffered_context& c) {
-        co_return c.text("plain-ok");
+    ruvia::task<ruvia::http_response> plain(ruvia::buffered_context&) {
+        co_return ruvia::response::text("plain-ok");
     }
 
     ruvia::task<void> length_stream(ruvia::stream_context& c) {
         const auto mode = c.request().param("mode").value_or("");
         const std::array h{ruvia::http_header_view{"Content-Length", mode == "over" ? "4" : "10"}};
-        auto w = co_await c.stream_text({.headers_ = h}).commit();
+        auto w = co_await c.response().stream_text({.headers_ = h}).commit();
         if (!w) {
             co_return;
         }
@@ -323,10 +323,10 @@ public:
         auto& obs = *c.worker_state<std::shared_ptr<stream_lane_observation>>();
         const std::array invalid{ruvia::http_header_view{"X-Candidate", "staged"}, ruvia::http_header_view{"Bad Name", "value"}};
         obs.head_candidate_rejected_ = throws_ex<std::invalid_argument>([&] {
-            (void)c.stream({.headers_ = invalid});
+            (void)c.response().stream({.headers_ = invalid});
         }) &&
-            !c.committed();
-        if (auto w = co_await c.stream_text().commit()) {
+            !c.response().committed();
+        if (auto w = co_await c.response().stream_text().commit()) {
             co_await w->write("atomic");
             co_await std::move(*w).finish();
         }
@@ -334,11 +334,11 @@ public:
 
     ruvia::task<void> typed_head(ruvia::stream_context& c) {
         const std::array initial{ruvia::http_header_view{"X-Tag", "first"}, ruvia::http_header_view{"Content-Type", "application/json"}};
-        auto head = c.stream({.status_ = ruvia::http_status::created, .headers_ = initial});
+        auto head = c.response().stream({.status_ = ruvia::http_status::created, .headers_ = initial});
         {
             const std::string extra = "second occurrence from the temporary head";
             const std::array h{ruvia::http_header_view{"Content-Type", "text/csv"}, ruvia::http_header_view{"X-Content-Type-Options", "nosniff"}, ruvia::http_header_view{"x-tag", "first"}, ruvia::http_header_view{"X-Tag", extra}};
-            (void)c.stream_text({.headers_ = h});
+            (void)c.response().stream_text({.headers_ = h});
         }
         if (auto w = co_await std::move(head).commit()) {
             co_await w->write("a,b\n");
@@ -350,24 +350,24 @@ public:
         auto& obs = *c.worker_state<std::shared_ptr<stream_lane_observation>>();
         const std::array ct{ruvia::http_header_view{"Content-Type", "text/plain"}};
         obs.sse_content_type_rejected_ = throws_ex<std::invalid_argument>([&] {
-            (void)c.stream_sse({.headers_ = ct});
+            (void)c.response().stream_sse({.headers_ = ct});
         }) &&
-            !c.committed();
+            !c.response().committed();
         const std::array cc{ruvia::http_header_view{"Cache-Control", "no-store"}};
-        if (auto w = co_await c.stream_sse({.headers_ = cc}).commit()) {
+        if (auto w = co_await c.response().stream_sse({.headers_ = cc}).commit()) {
             co_await w->write({.data_ = "tick"});
             co_await std::move(*w).finish();
         }
     }
 
     ruvia::task<void> trailer_budget(ruvia::stream_context& c) {
-        auto w = c.stream_text();
+        auto w = c.response().stream_text();
         const std::vector<ruvia::http_header_view> too_many(ruvia::max_http_header_fields + 1, {"X-Trailer", "v"});
         EXPECT_THROW((void)std::move(w).finish(too_many), std::invalid_argument);
         const std::string val(ruvia::max_http_header_bytes / 2, 'v');
         const std::array too_large{ruvia::http_header_view{"X-One", val}, ruvia::http_header_view{"X-Two", val}};
         EXPECT_THROW((void)std::move(w).finish(too_large), std::invalid_argument);
-        EXPECT_FALSE(c.committed());
+        EXPECT_FALSE(c.response().committed());
         auto finish = [&w] {
             const std::string v(retained_trailer_value);
             return std::move(w).finish(std::vector<ruvia::http_header_view>(retained_trailer_count, {"X-Trailer", v}));
@@ -377,9 +377,9 @@ public:
 
     ruvia::task<void> uaf_head_stream(ruvia::stream_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<stream_lane_observation>>();
-        auto& reader = c.body_stream();
+        auto& reader = c.body().stream();
         try {
-            auto out = co_await c.stream_text().commit();
+            auto out = co_await c.response().stream_text().commit();
             const auto step = [](std::optional<ruvia::response_stream_writer>& s, stream_lane_observation& o, ruvia::worker_ref w, int phase, std::string_view tag) -> ruvia::task<void> {
                 if (s) {
                     co_await s->write(tag);
@@ -637,17 +637,17 @@ class file_transfer_controller final {
 public:
     ruvia::task<ruvia::http_response> direct_file(ruvia::buffered_context& c) {
         const auto p = transfer_dir() / std::string(c.request().param("name").value_or(""));
-        co_return co_await c.file({.path_ = p});
+        co_return co_await c.response().file({.path_ = p});
     }
     ruvia::task<ruvia::http_response> indexed_file(ruvia::buffered_context& c) {
-        co_return co_await c.static_file(*indexed_root, {.relative_path_ = c.request().param("name").value_or("")});
+        co_return co_await c.response().static_file(*indexed_root, {.relative_path_ = c.request().param("name").value_or("")});
     }
-    ruvia::task<ruvia::http_response> text(ruvia::buffered_context& c) {
-        co_return c.text("between");
+    ruvia::task<ruvia::http_response> text(ruvia::buffered_context&) {
+        co_return ruvia::response::text("between");
     }
     ruvia::task<ruvia::http_response> held(ruvia::buffered_context& c) {
         const auto p = transfer_dir() / std::string(c.request().param("name").value_or(""));
-        auto response = co_await c.file({.path_ = p});
+        auto response = co_await c.response().file({.path_ = p});
         held_response_framed.release();
         for (int wait = 0; wait < 1000 && !rewritten.load(); ++wait) {
             (void)co_await ruvia::sleep_for(c.worker(), std::chrono::milliseconds(5));
@@ -875,18 +875,18 @@ class body_lane_controller final {
 public:
     ruvia::task<ruvia::http_response> read_multipart_reader(ruvia::buffered_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<body_lane_observation>>();
-        auto reader = c.multipart_stream();
+        auto reader = c.body().multipart_stream();
         std::string body;
         while (auto part = co_await reader.read()) {
             obs.multipart_reader_parts_.fetch_add(1);
             body.append(part->body());
         }
-        co_return c.text(std::move(body));
+        co_return ruvia::response::text(std::move(body));
     }
 
     ruvia::task<ruvia::http_response> read_interrupted_multipart(ruvia::buffered_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<body_lane_observation>>();
-        ruvia::multipart_reader reader(c.body_stream(), {.boundary_ = make_multipart_boundary("cut")});
+        ruvia::multipart_reader reader(c.body().stream(), {.boundary_ = make_multipart_boundary("cut")});
         obs.multipart_rejected_ = throws_ex<std::invalid_argument>([&] {
             (void)reader.read({.timeout_ = std::chrono::milliseconds(0)});
         });
@@ -912,24 +912,24 @@ public:
                 obs.multipart_waiting_ = true;
             }
         }
-        co_return c.text(std::move(body));
+        co_return ruvia::response::text(std::move(body));
     }
 
     ruvia::task<ruvia::http_response> read_interrupted_buffered(ruvia::buffered_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<body_lane_observation>>();
         obs.buffered_rejected_ += throws_ex<std::invalid_argument>([&] {
-            (void)c.read_body_text_view({.timeout_ = std::chrono::milliseconds(0)});
+            (void)c.body().read_text({.timeout_ = std::chrono::milliseconds(0)});
         });
         ruvia::stop_source stopped;
         stopped.request_stop();
-        obs.buffered_prestopped_ += co_await co_throws_errc(c.read_body_text_view({.stop_token_ = stopped.token()}), std::errc::operation_canceled);
-        obs.buffered_waiting_ = co_await co_throws_errc(c.read_body_text_view({.timeout_ = std::chrono::milliseconds(100)}), std::errc::timed_out);
-        co_return c.text(co_await c.read_body_text_view());
+        obs.buffered_prestopped_ += co_await co_throws_errc(c.body().read_text({.stop_token_ = stopped.token()}), std::errc::operation_canceled);
+        obs.buffered_waiting_ = co_await co_throws_errc(c.body().read_text({.timeout_ = std::chrono::milliseconds(100)}), std::errc::timed_out);
+        co_return ruvia::response::text(co_await c.body().read_text());
     }
 
     ruvia::task<ruvia::http_response> read(ruvia::buffered_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<body_lane_observation>>();
-        auto& r = c.body_stream();
+        auto& r = c.body().stream();
         (void)r.read();
         auto first = r.read_text();
         auto last = r.read();
@@ -939,15 +939,15 @@ public:
             o.first_read_ = ch && *ch == "body";
         }(std::move(first), obs));
         obs.overlap_rejected_ = co_await co_throws<std::logic_error>(r.read());
-        co_await c.inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints));
+        co_await c.transport().inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints));
         co_await reads.join();
         obs.eof_ = !(co_await std::move(last));
-        co_return c.text("read-complete");
+        co_return ruvia::response::text("read-complete");
     }
 
     ruvia::task<ruvia::http_response> read_multipart(ruvia::buffered_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<body_lane_observation>>();
-        ruvia::multipart_reader reader(c.body_stream(), {.boundary_ = make_multipart_boundary("lazy")});
+        ruvia::multipart_reader reader(c.body().stream(), {.boundary_ = make_multipart_boundary("lazy")});
         auto first = reader.read(), last = reader.read();
         std::string body;
         ruvia::task_group reads(c.worker());
@@ -957,41 +957,41 @@ public:
             }
         }(std::move(first), body));
         obs.multipart_overlap_rejected_ = co_await co_throws<std::logic_error>(reader.read());
-        co_await c.inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints));
+        co_await c.transport().inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints));
         co_await reads.join();
         for (auto p = co_await std::move(last); p; p = co_await reader.read()) {
             body.append(p->body());
         }
         obs.multipart_eof_ = true;
-        co_return c.text(std::move(body));
+        co_return ruvia::response::text(std::move(body));
     }
 
     ruvia::task<ruvia::http_response> reread_truncated(ruvia::buffered_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<body_lane_observation>>();
-        auto& r = c.body_stream();
+        auto& r = c.body().stream();
         obs.truncated_read_failed_ = co_await co_throws<ruvia::http_protocol_error>(r.read());
         try {
             obs.truncated_reread_yielded_ = (co_await r.read()).has_value();
         } catch (const std::logic_error&) {
             obs.truncated_reread_rejected_ = true;
         }
-        co_return c.text("reread-observed");
+        co_return ruvia::response::text("reread-observed");
     }
 
     ruvia::task<ruvia::http_response> read_small_chunks(ruvia::buffered_context& c) {
         std::string body;
-        while (const auto ch = co_await c.body_stream().read_text()) {
+        while (const auto ch = co_await c.body().stream().read_text()) {
             body.append(*ch);
         }
-        co_return c.text(body + ";" + std::string(c.trailer("X-Sum").value_or("missing")));
+        co_return ruvia::response::text(body + ";" + std::string(c.body().trailer("X-Sum").value_or("missing")));
     }
 
-    ruvia::task<ruvia::http_response> small_chunk_next(ruvia::buffered_context& c) {
-        co_return c.text("next");
+    ruvia::task<ruvia::http_response> small_chunk_next(ruvia::buffered_context&) {
+        co_return ruvia::response::text("next");
     }
 
     ruvia::task<ruvia::http_response> pipelined_echo(ruvia::buffered_context& c) {
-        co_return c.text(co_await c.read_body_text_view());
+        co_return ruvia::response::text(co_await c.body().read_text());
     }
 
     ruvia::task<ruvia::http_response> consume_buffered(ruvia::buffered_context& c) {
@@ -1000,30 +1000,30 @@ public:
         ruvia::task_group consumers(c.worker());
         consumers.spawn([](ruvia::context& ctx, bool disc, std::string_view& out) -> ruvia::task<void> {
             if (disc) {
-                co_await ctx.discard_body();
+                co_await ctx.body().discard();
             } else {
-                out = co_await ctx.read_body_text_view();
+                out = co_await ctx.body().read_text();
             }
         }(c, discard, buffered));
-        const bool ov1 = co_await co_throws<std::logic_error>(c.read_body_text_view());
-        const bool ov2 = co_await co_throws<std::logic_error>(c.discard_body());
-        co_await c.inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints));
+        const bool ov1 = co_await co_throws<std::logic_error>(c.body().read_text());
+        const bool ov2 = co_await co_throws<std::logic_error>(c.body().discard());
+        co_await c.transport().inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints));
         co_await consumers.join();
-        co_await c.discard_body();
+        co_await c.body().discard();
         if (discard) {
-            const bool reread_rej = co_await co_throws<std::logic_error>(c.read_body_text_view());
-            co_return c.text(ov1 && ov2 && reread_rej ? "discarded" : "invalid-discard");
+            const bool reread_rej = co_await co_throws<std::logic_error>(c.body().read_text());
+            co_return ruvia::response::text(ov1 && ov2 && reread_rej ? "discarded" : "invalid-discard");
         }
-        const auto retained = co_await c.read_body_text_view();
-        co_return c.text(ov1 && ov2 && retained == buffered ? retained : std::string_view("invalid-read"));
+        const auto retained = co_await c.body().read_text();
+        co_return ruvia::response::text(ov1 && ov2 && retained == buffered ? retained : std::string_view("invalid-read"));
     }
 
     ruvia::task<ruvia::http_response> fail_buffered(ruvia::buffered_context& c) {
         const bool disc = c.request().param("operation") == "discard";
-        const bool failed = disc ? co_await co_throws<ruvia::http_protocol_error>(c.discard_body()) : co_await co_throws<ruvia::http_protocol_error>(c.read_body_text_view());
-        const bool r1 = co_await co_throws<std::logic_error>(c.read_body_text_view());
-        const bool r2 = co_await co_throws<std::logic_error>(c.discard_body());
-        co_return c.text(failed && r1 && r2 ? "failed" : "invalid-failure");
+        const bool failed = disc ? co_await co_throws<ruvia::http_protocol_error>(c.body().discard()) : co_await co_throws<ruvia::http_protocol_error>(c.body().read_text());
+        const bool r1 = co_await co_throws<std::logic_error>(c.body().read_text());
+        const bool r2 = co_await co_throws<std::logic_error>(c.body().discard());
+        co_return ruvia::response::text(failed && r1 && r2 ? "failed" : "invalid-failure");
     }
 };
 
@@ -1076,7 +1076,7 @@ TEST(Ruvia, web_request_decode_gzip_stack_stop_eof_and_expired_scope) {
     for (const std::size_t sz : {std::size_t{0}, std::size_t{2048}, std::size_t{96 * 1024}}) {
         const std::string plain(sz, 'x');
         (void)with_context(ruvia::test_request::post("/").set_header("Content-Encoding", "gzip").body(sz == 0 ? std::string{} : gzip_compress(plain)), [&](ruvia::context& c) -> ruvia::task<void> {
-            EXPECT_EQ(co_await c.read_body_text_view(), plain);
+            EXPECT_EQ(co_await c.body().read_text(), plain);
         });
     }
     {
@@ -1086,7 +1086,7 @@ TEST(Ruvia, web_request_decode_gzip_stack_stop_eof_and_expired_scope) {
         const auto enc = ruvia::encode_http_content(ruvia::http_content_coding::deflate, *gz, {.max_encoded_bytes_ = plain.size()});
         ASSERT_TRUE(enc.has_value());
         (void)with_context(ruvia::test_request::post("/").set_header("Content-Encoding", "gzip, deflate").body(*enc), [&](ruvia::context& c) -> ruvia::task<void> {
-            EXPECT_EQ(co_await c.read_body_text_view(), plain);
+            EXPECT_EQ(co_await c.body().read_text(), plain);
         });
     }
 
@@ -1094,7 +1094,7 @@ TEST(Ruvia, web_request_decode_gzip_stack_stop_eof_and_expired_scope) {
     {
         const std::string plain(96 * 1024, 'x');
         const auto resp = with_context(ruvia::test_request::post("/").set_header("Content-Encoding", "gzip").body(gzip_compress(plain)), [](ruvia::context& c) -> ruvia::task<void> {
-            auto& r = c.body_stream();
+            auto& r = c.body().stream();
             const auto first = co_await r.read_text();
             EXPECT_TRUE(first.has_value());
             if (!first) {
@@ -1104,10 +1104,10 @@ TEST(Ruvia, web_request_decode_gzip_stack_stop_eof_and_expired_scope) {
             ruvia::stop_source stopped;
             stopped.request_stop();
             EXPECT_TRUE(co_await co_throws_errc(r.read_text({.stop_token_ = stopped.token()}), std::errc::operation_canceled));
-            body.append(co_await c.read_body_text_view());
+            body.append(co_await c.body().read_text());
             EXPECT_TRUE(co_await co_throws_errc(r.read({.stop_token_ = stopped.token()}), std::errc::operation_canceled));
             EXPECT_FALSE((co_await r.read()).has_value());
-            c.respond(c.text(std::move(body)));
+            c.response().set(ruvia::response::text(std::move(body)));
         });
         EXPECT_TRUE(resp.status() == ruvia::http_status::ok && resp.body() == plain);
     }
@@ -1115,17 +1115,17 @@ TEST(Ruvia, web_request_decode_gzip_stack_stop_eof_and_expired_scope) {
     // Buffering after decoded EOF returns empty remainder immediately; expired scope rejects cold op.
     const auto eof_resp = with_context(ruvia::test_request::post("/").set_header("Content-Encoding", "gzip").body(gzip_compress("already consumed")), [](ruvia::context& c) -> ruvia::task<void> {
         std::string consumed;
-        while (const auto ch = co_await c.body_stream().read_text()) {
+        while (const auto ch = co_await c.body().stream().read_text()) {
             consumed.append(*ch);
         }
-        const auto rem = co_await c.read_body_text_view({.timeout_ = std::chrono::seconds(1)});
-        c.respond(c.text(consumed + "|" + std::string(rem) + "|" + co_await c.read_body()));
+        const auto rem = co_await c.body().read_text({.timeout_ = std::chrono::seconds(1)});
+        c.response().set(ruvia::response::text(consumed + "|" + std::string(rem) + "|" + co_await c.body().read_string()));
     });
     EXPECT_TRUE(eof_resp.status() == ruvia::http_status::ok && eof_resp.body() == "already consumed||");
 
     std::unique_ptr<ruvia::task<std::string_view>> op;
     (void)with_context(ruvia::test_request::post("/").body("body"), [&](ruvia::context& c) -> ruvia::task<void> {
-        op = std::make_unique<ruvia::task<std::string_view>>(c.read_body_text_view());
+        op = std::make_unique<ruvia::task<std::string_view>>(c.body().read_text());
         co_return;
     });
     bool rejected = false;
@@ -1274,7 +1274,7 @@ TEST(Ruvia, request_stream_services_run_blocking_binds_request_operation_scope) 
             *out = std::make_unique<ruvia::task<ruvia::blocking_result<int>>>(st.run_blocking([] {
                 return 9;
             }));
-            if (auto w = co_await st.stream_text().commit()) {
+            if (auto w = co_await st.response().stream_text().commit()) {
                 co_await w->write("ok");
                 co_await std::move(*w).finish();
             }

@@ -700,24 +700,28 @@ task<std::string_view> read_unscoped_request_body_text(context& context_value, o
 
 }  // namespace detail
 
-task<std::string_view> context::read_body_text_view(operation_options operation) & {
-    return operation_scope().attach(detail::read_unscoped_request_body_text(*this, std::move(operation)));
+task<std::string_view> context_body::read_text(operation_options operation) const {
+    return owner_->operation_scope().attach(detail::read_unscoped_request_body_text(*owner_, std::move(operation)));
 }
 
-task<std::span<const std::byte>> context::read_body_bytes_view(operation_options operation) & {
-    return operation_scope().attach(read_request_body<std::span<const std::byte>>(*this, std::move(operation)));
+task<std::span<const std::byte>> context_body::read_bytes(operation_options operation) const {
+    return owner_->operation_scope().attach(read_request_body<std::span<const std::byte>>(*owner_, std::move(operation)));
 }
 
-task<std::string> context::read_body(operation_options operation) & {
-    return operation_scope().attach(read_request_body<std::string>(*this, std::move(operation)));
+task<std::string> context_body::read_string(operation_options operation) const {
+    return owner_->operation_scope().attach(read_request_body<std::string>(*owner_, std::move(operation)));
 }
 
-task<std::vector<multipart_part>> context::read_multipart(operation_options operation) & {
-    return operation_scope().attach(read_request_multipart(*this, std::move(operation)));
+task<std::vector<multipart_part>> context_body::multipart(operation_options operation) const {
+    return owner_->operation_scope().attach(read_request_multipart(*owner_, std::move(operation)));
 }
 
-task<void> context::discard_body(operation_options operation) & {
-    return operation_scope().attach(request_storage_.body_stream_.discard(std::move(operation)));
+multipart_reader context_body::multipart_stream() const {
+    return detail::make_request_multipart_reader(detail::context_access::request(*owner_), stream());
+}
+
+task<void> context_body::discard(operation_options operation) const {
+    return owner_->operation_scope().attach(owner_->request_storage_.body_stream_.discard(std::move(operation)));
 }
 
 namespace {
@@ -739,12 +743,38 @@ task<bool> discard_body_or_close_task(context& request, operation_options operat
 
 }  // namespace
 
-task<bool> context::discard_body_or_close(operation_options operation) & {
-    return operation_scope().attach(discard_body_or_close_task(*this, std::move(operation)));
+task<bool> context_body::discard_or_close(operation_options operation) const {
+    return owner_->operation_scope().attach(discard_body_or_close_task(*owner_, std::move(operation)));
 }
 
-body_reader& context::body_stream() & {
-    return request_storage_.body_stream_.facade();
+body_reader& context_body::stream() const {
+    return owner_->request_storage_.body_stream_.facade();
+}
+
+const http_header_block& context_body::trailers() const noexcept {
+    if (const auto* block = owner_->runtime_services().io().request_trailers()) {
+        return block->fields();
+    }
+    static const http_header_block empty;
+    return empty;
+}
+
+std::optional<std::string_view> context_body::trailer(std::string_view name) const noexcept {
+    const auto* block = owner_->runtime_services().io().request_trailers();
+    return block != nullptr ? block->field(name) : std::nullopt;
+}
+
+http_unique_field_lookup context_body::unique_trailer(std::string_view name) const noexcept {
+    http_unique_field_lookup result;
+    for (const auto field : trailers()) {
+        if (http_ascii_equals_ignore_case(field.name(), name)) {
+            result.add_occurrence(field.value());
+            if (result.status_ == unique_lookup_status::repeated) {
+                break;
+            }
+        }
+    }
+    return result;
 }
 
 }  // namespace ruvia

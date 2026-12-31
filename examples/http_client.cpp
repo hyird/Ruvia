@@ -64,7 +64,7 @@ void check_client(tl::expected<void, http_client_failure> result) {
 
 task<void> write_stream_error(stream_context& c, const http_client_failure& err) {
     const auto [status, msg] = report_upstream_failure(err);
-    if (auto writer = co_await c.stream_text({.status_ = status}).commit()) {
+    if (auto writer = co_await c.response().stream_text({.status_ = status}).commit()) {
         co_await writer->write(msg);
     }
 }
@@ -72,7 +72,7 @@ task<void> write_stream_error(stream_context& c, const http_client_failure& err)
 class gateway_controller final {
 public:
     task<http_response> forward(buffered_context& c) {
-        const auto incoming = co_await c.read_body_bytes_view();
+        const auto incoming = co_await c.body().read_bytes();
         std::array<http_header_view, 2> headers{{{"content-type", c.request().header("content-type").value_or("application/octet-stream")}}};
         std::size_t n = 1;
         if (const auto auth = c.request().header("authorization")) {
@@ -81,11 +81,11 @@ public:
         auto resp = co_await c.http_client().with_options({.timeout_ = std::chrono::seconds(5)}).post("/api/upload/raw").append_headers(std::span(headers).first(n)).body(incoming).send();
         if (!resp) {
             const auto [status, msg] = report_upstream_failure(resp.error());
-            co_return c.error_response({.status_ = status, .code_ = "upstream_error", .message_ = msg});
+            co_return response::error({.status_ = status, .code_ = "upstream_error", .message_ = msg});
         }
         const auto ct = resp->unique_header("content-type");
         if (ct.status_ == unique_lookup_status::repeated) {
-            co_return c.error_response({.status_ = http_status::bad_gateway, .code_ = "upstream_error", .message_ = "repeated Content-Type"});
+            co_return response::error({.status_ = http_status::bad_gateway, .code_ = "upstream_error", .message_ = "repeated Content-Type"});
         }
         std::array<http_header_view, 1> out_headers{};
         std::size_t out_n = 0;
@@ -95,9 +95,9 @@ public:
         auto body = co_await resp->bytes();
         if (!body) {
             const auto [status, msg] = report_upstream_failure(body.error());
-            co_return c.error_response({.status_ = status, .code_ = "upstream_error", .message_ = msg});
+            co_return response::error({.status_ = status, .code_ = "upstream_error", .message_ = msg});
         }
-        co_return c.response_body(body->bytes(), {.status_ = resp->status(), .headers_ = std::span(out_headers).first(out_n)});
+        co_return response::body(body->bytes(), {.status_ = resp->status(), .headers_ = std::span(out_headers).first(out_n)});
     }
 
     task<void> duplex(stream_context& c) {
@@ -106,7 +106,7 @@ public:
         const auto type = c.request().header("content-type").value_or("application/octet-stream");
         const auto result = co_await c.http_client().post("/api/upload/raw").set_header("content-type", type).proxy_to(c, {}, {.timeout_ = std::chrono::seconds(5)});
         if (!result) {
-            if (c.committed()) {
+            if (c.response().committed()) {
                 throw_client_error(result.error());
             }
             co_await write_stream_error(c, result.error());
@@ -120,7 +120,7 @@ public:
             co_return;
         }
         if (const auto piped = co_await resp->pipe_to(c); !piped) {
-            if (!c.committed()) {
+            if (!c.response().committed()) {
                 co_await write_stream_error(c, piped.error());
                 co_return;
             }

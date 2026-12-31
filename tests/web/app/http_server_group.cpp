@@ -140,9 +140,9 @@ void expect_closed(asio::ip::tcp::socket& sock, bool non_blocking = false) {
 
 ruvia::task<void> answer(ruvia::request_stream& s) {
     std::string body = s.request().path() == "/proxy"
-        ? std::string(s.connection().client().address().to_string()) + (s.connection().via_trusted_proxy() ? ":proxy:" : ":direct:") + (s.connection().scheme() == ruvia::http_scheme::https ? "https" : "http")
-        : std::to_string(s.worker().id()) + ":" + std::to_string(s.connection().connection_id());
-    if (auto writer = co_await s.stream().commit()) {
+        ? std::string(s.transport().connection().client().address().to_string()) + (s.transport().connection().via_trusted_proxy() ? ":proxy:" : ":direct:") + (s.transport().connection().scheme() == ruvia::http_scheme::https ? "https" : "http")
+        : std::to_string(s.worker().id()) + ":" + std::to_string(s.transport().connection().connection_id());
+    if (auto writer = co_await s.response().stream().commit()) {
         co_await writer->write(body);
         co_await std::move(*writer).finish();
     }
@@ -878,8 +878,8 @@ TEST(Ruvia, independent_group_factory_builds_per_worker_routers_and_rolls_back_o
         EXPECT_TRUE(w.is_current());
         built.push_back(w.id());
         auto routes = std::make_unique<ruvia::router>(w);
-        routes->add("GET", "/who", [id = w.id()](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-            co_return c.text(std::to_string(id));
+        routes->add("GET", "/who", [id = w.id()](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
+            co_return ruvia::response::text(std::to_string(id));
         });
         routes->freeze();
         return ruvia::http_server_callbacks{.request_stream_ = [r = std::move(routes)](ruvia::request_stream& s) {

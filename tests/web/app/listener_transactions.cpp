@@ -36,8 +36,8 @@ public:
             throw std::logic_error("route preparation blocked the caller worker");
         }
     }
-    ruvia::task<ruvia::http_response> ready(ruvia::buffered_context& c) {
-        co_return c.text("ready");
+    ruvia::task<ruvia::http_response> ready(ruvia::buffered_context&) {
+        co_return ruvia::response::text("ready");
     }
 };
 

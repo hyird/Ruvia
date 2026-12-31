@@ -192,10 +192,10 @@ private:
 std::atomic<std::size_t> unsafe_requests{0}, early_retries{0};
 
 ruvia::http_response make_route_response(ruvia::context& c) {
-    const auto* tls = c.connection().tls();
+    const auto* tls = c.transport().connection().tls();
     std::string out(tls ? tls->server_name() : std::string_view());
-    out.append("|").append(c.request().authority()).append("|").append(std::to_string(c.connection().connection_id())).append("|").append(c.early_data() ? "early" : "one-rtt");
-    auto resp = c.text(std::move(out));
+    out.append("|").append(c.request().authority()).append("|").append(std::to_string(c.transport().connection().connection_id())).append("|").append(c.transport().early_data() ? "early" : "one-rtt");
+    auto resp = ruvia::response::text(std::move(out));
     if (const auto alt = c.request().header("alt-used")) {
         resp.header("x-received-alt-used", *alt);
     }
@@ -207,41 +207,41 @@ ruvia::http_response make_route_response(ruvia::context& c) {
 
 void register_resumption_routes(ruvia::router& routes) {
     routes.get("/resumption/safe", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-        co_return c.text(c.early_data() ? "early" : "one-rtt");
+        co_return ruvia::response::text(c.transport().early_data() ? "early" : "one-rtt");
     });
     routes.post("/resumption/unsafe", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         ++unsafe_requests;
-        co_return c.text(c.early_data() ? "unsafe-early" : "unsafe-one-rtt");
+        co_return ruvia::response::text(c.transport().early_data() ? "unsafe-early" : "unsafe-one-rtt");
     });
     routes.get("/resumption/worker", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-        co_return c.text(std::to_string(c.worker().id()));
+        co_return ruvia::response::text(std::to_string(c.worker().id()));
     });
-    routes.get("/resumption/gzip", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+    routes.get("/resumption/gzip", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
         const std::array hdr{ruvia::http_header_view{"content-encoding", "gzip"}};
-        co_return c.text(ruvia::encode_http_content(ruvia::http_content_coding::gzip, std::string(128, 'a')).value(), {.headers_ = hdr});
+        co_return ruvia::response::text(ruvia::encode_http_content(ruvia::http_content_coding::gzip, std::string(128, 'a')).value(), {.headers_ = hdr});
     });
     routes.get("/resumption/retry", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-        if (c.early_data()) {
+        if (c.transport().early_data()) {
             ++early_retries;
             if (c.request().query("slow").has_value()) {
                 (void)co_await ruvia::sleep_for(c.worker(), 300ms, c.stop_token());
             }
-            co_return c.text("retry", {.status_ = ruvia::http_status::too_early});
+            co_return ruvia::response::text("retry", {.status_ = ruvia::http_status::too_early});
         }
-        co_return c.text("retried");
+        co_return ruvia::response::text("retried");
     });
     routes.get("/resumption/body", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-        const auto bytes = co_await c.read_body_text_view();
-        co_return c.text(std::string(c.early_data() ? "early:" : "one-rtt:").append(bytes));
+        const auto bytes = co_await c.body().read_text();
+        co_return ruvia::response::text(std::string(c.transport().early_data() ? "early:" : "one-rtt:").append(bytes));
     });
     routes.get("/resumption/advertise", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         constexpr std::array<std::string_view, 2> origins{"https://localhost:8443", "https://api.localhost:8443"};
-        EXPECT_TRUE(c.advertise_origins(origins));
+        EXPECT_TRUE(c.transport().advertise_origins(origins));
         const auto pri = c.request().priority();
-        co_return c.text("u=" + std::to_string(pri.urgency_.value()) + ",i=" + (pri.incremental_ ? "1" : "0"), {.priority_ = ruvia::http_priority_fields{.urgency_ = ruvia::http_priority_urgency(2), .incremental_ = true}});
+        co_return ruvia::response::text("u=" + std::to_string(pri.urgency_.value()) + ",i=" + (pri.incremental_ ? "1" : "0"), {.priority_ = ruvia::http_priority_fields{.urgency_ = ruvia::http_priority_urgency(2), .incremental_ = true}});
     });
     routes.get("/resumption/reprioritize", [](ruvia::stream_context& c) -> ruvia::task<void> {
-        auto s = co_await c.stream_text().commit();
+        auto s = co_await c.response().stream_text().commit();
         if (!s) {
             co_return;
         }
@@ -258,7 +258,7 @@ void register_resumption_routes(ruvia::router& routes) {
         co_return make_route_response(c);
     });
     routes.post("/resumption/route", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-        (void)co_await c.read_body_text_view();
+        (void)co_await c.body().read_text();
         co_return make_route_response(c);
     });
 }

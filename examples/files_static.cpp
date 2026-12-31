@@ -1,4 +1,4 @@
-// Static files: c.send_file(...), c.static_file(...), static_root_snapshot, a document root,
+// Static files: c.response().send_file(...), c.response().static_file(...), static_root_snapshot, a document root,
 // response-validator/range-request policies and gzip configuration.
 //
 // A standalone static_root_snapshot is immutable. application document roots refresh every
@@ -30,7 +30,7 @@ std::filesystem::path examples_root() {
     return std::filesystem::path(RUVIA_EXAMPLES_SOURCE_DIR);
 }
 
-// c.send_file() copies its path before returning its task; still build a fixed path
+// c.response().send_file() copies its path before returning its task; still build a fixed path
 // once, not per request. UTF-8 text such as a std::string or a literal works too.
 const std::filesystem::path& download_path() {
     static const std::filesystem::path path = examples_root() / "public" / "hello.txt";
@@ -44,13 +44,13 @@ public:
     // Unlike file(), send_file() returns only after the transport write.
     // The result counts response content, not bytes acknowledged by the peer.
     ruvia::task<void> download(ruvia::stream_context& stream) {
-        const auto sent = co_await stream.send_file({.path_ = download_path(), .content_type_ = "text/plain; charset=utf-8"});
-        const auto progress = stream.send_progress();
+        const auto sent = co_await stream.response().send_file({.path_ = download_path(), .content_type_ = "text/plain; charset=utf-8"});
+        const auto progress = stream.response().send_progress();
         std::cout << "download: " << sent.body_bytes_ << " body bytes, file I/O " << progress.file_io_micros_ << " us, backpressure " << progress.backpressure_micros_ << " us\n";
     }
 
     ruvia::task<ruvia::http_response> asset(ruvia::buffered_context& c) {
-        return c.static_file(*c.worker_state<asset_snapshot>(), {.relative_path_ = c.request().param("*").value_or("index.html")});
+        return c.response().static_file(*c.worker_state<asset_snapshot>(), {.relative_path_ = c.request().param("*").value_or("index.html")});
     }
 };
 

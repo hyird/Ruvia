@@ -26,7 +26,7 @@ namespace fs = std::filesystem;
 struct document_root_guard final {
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) {
         if (!c.request().header("X-Test-Credential").has_value()) {
-            co_await c.respond_error({.status_ = ruvia::http_status::unauthorized});
+            co_await c.response().respond_error({.status_ = ruvia::http_status::unauthorized});
             co_return;
         }
         co_await next();
@@ -36,10 +36,10 @@ struct document_root_guard final {
 struct document_root_stamp final {
     static constexpr bool ruvia_runs_on_unmatched_requests = true;
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) {
-        c.response_overrides().header("X-Static-Middleware", "entered");
+        c.response().overrides().header("X-Static-Middleware", "entered");
         co_await next();
-        if (const auto* s = c.response(); s && s->status() == ruvia::http_status::precondition_failed) {
-            c.edit_response().header("X-Static-Status", "precondition-failed");
+        if (const auto* s = c.response().current(); s && s->status() == ruvia::http_status::precondition_failed) {
+            c.response().edit().header("X-Static-Status", "precondition-failed");
         }
     }
 };
@@ -65,26 +65,26 @@ constexpr std::string_view pub_date = "Wed, 01 Jan 2020 00:00:00 GMT";
 
 class document_root_controller final {
 public:
-    ruvia::task<ruvia::http_response> guarded(ruvia::buffered_context& c) {
-        co_return c.text("guarded");
+    ruvia::task<ruvia::http_response> guarded(ruvia::buffered_context&) {
+        co_return ruvia::response::text("guarded");
     }
     ruvia::task<ruvia::http_response> post_slug(ruvia::buffered_context& c) {
-        co_return c.text("posted:" + std::string(c.request().param("slug").value_or("")));
+        co_return ruvia::response::text("posted:" + std::string(c.request().param("slug").value_or("")));
     }
-    ruvia::task<ruvia::http_response> get_space(ruvia::buffered_context& c) {
-        co_return c.text("from-route");
+    ruvia::task<ruvia::http_response> get_space(ruvia::buffered_context&) {
+        co_return ruvia::response::text("from-route");
     }
     ruvia::task<ruvia::http_response> val_file(ruvia::buffered_context& c) {
         constexpr std::array h{ruvia::http_header_view{"ETag", strong_etag}, ruvia::http_header_view{"Last-Modified", pub_date}, ruvia::http_header_view{"Cache-Control", "max-age=120"}};
-        return c.file({.path_ = root_files().public_path_}, {.headers_ = h});
+        return c.response().file({.path_ = root_files().public_path_}, {.headers_ = h});
     }
     ruvia::task<ruvia::http_response> val_static(ruvia::buffered_context& c) {
         constexpr std::array h{ruvia::http_header_view{"ETag", weak_etag}, ruvia::http_header_view{"Last-Modified", pub_date}, ruvia::http_header_view{"Cache-Control", "max-age=120"}};
-        return c.static_file(root_files().index_, {.relative_path_ = "public.txt"}, {.headers_ = h});
+        return c.response().static_file(root_files().index_, {.relative_path_ = "public.txt"}, {.headers_ = h});
     }
     ruvia::task<ruvia::http_response> gz_file(ruvia::buffered_context& c) {
         constexpr std::array h{ruvia::http_header_view{"Content-Encoding", "gzip"}};
-        return c.file({.path_ = root_files().gzip_path_, .content_type_ = "text/plain"}, {.headers_ = h});
+        return c.response().file({.path_ = root_files().gzip_path_, .content_type_ = "text/plain"}, {.headers_ = h});
     }
 };
 

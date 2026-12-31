@@ -216,7 +216,7 @@ enum class csrf_verification_result : std::uint8_t {
 }
 
 [[nodiscard]] task<void> reject_csrf(context& c, std::string_view code, std::string_view message) {
-    return c.respond_error(http_error_view{.status_ = http_status::forbidden, .code_ = code, .message_ = message});
+    return c.response().respond_error(http_error_view{.status_ = http_status::forbidden, .code_ = code, .message_ = message});
 }
 
 }  // namespace
@@ -299,7 +299,7 @@ csrf_middleware::csrf_middleware(const csrf_config& config) :
 task<void> csrf_middleware::invoke(context& c, next& next_value) const {
     const auto method = c.request().known_method();
     const bool safe = method == http_known_method::get || method == http_known_method::head || method == http_known_method::options;
-    const auto connection = c.connection();
+    const auto connection = c.transport().connection();
     const bool secure_transport = connection.scheme() == http_scheme::https;
     const bool use_host_prefix = secure_transport && host_prefix_on_https_;
     const std::string_view wire_cookie_name = use_host_prefix ? std::string_view(https_wire_cookie_name_) : std::string_view(cookie_name_);
@@ -412,7 +412,7 @@ task<void> csrf_middleware::invoke(context& c, next& next_value) const {
             .http_only_ = http_only_ ? cookie_attribute_policy::emit : cookie_attribute_policy::omit,
             .secure_ = secure_transport ? cookie_attribute_policy::emit : cookie_attribute_policy::omit,
         };
-        c.response_overrides().set_cookie({.name_ = cookie_name_, .value_ = active_token, .attributes_ = options});
+        c.response().overrides().set_cookie({.name_ = cookie_name_, .value_ = active_token, .attributes_ = options});
     }
 
     const csrf_token_binding binding{active_token};
@@ -520,7 +520,7 @@ security_headers_middleware::security_headers_middleware(const security_headers_
 
 task<void> security_headers_middleware::invoke(context& context_value, next& next_value) const {
     auto& state = detail::context_access::response_state(context_value);
-    const bool secure = context_value.connection().scheme() == http_scheme::https;
+    const bool secure = context_value.transport().connection().scheme() == http_scheme::https;
     if (!secure) {
         // The selected response or a later middleware may supply STS too.
         state.omit_strict_transport_security();

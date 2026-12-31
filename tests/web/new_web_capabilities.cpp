@@ -3,12 +3,14 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -25,6 +27,7 @@
 #include "ruvia/jwt_model.h"
 #include "ruvia/listen_config.h"
 #include "ruvia/log.h"
+#include "ruvia/model_binding.h"
 #include "ruvia/model_json.h"
 #include "ruvia/model_scalars.h"
 #include "ruvia/model_schema.h"
@@ -60,13 +63,13 @@ class jwt_test_controller final {
 public:
     ruvia::http_response handle_subject(ruvia::buffered_context& c) {
         const auto* verified = ruvia::try_jwt_payload(c);
-        return c.text(verified ? verified->subject() : "unbound");
+        return ruvia::response::text(verified ? verified->subject() : "unbound");
     }
 
     ruvia::http_response handle_protected(ruvia::buffered_context& c) {
         const auto* verified = ruvia::try_jwt_claims<auth_claims>(c);
         EXPECT_NE(verified, nullptr);
-        return c.text(std::string(verified->claims().get<"role">().view()) + ":" + std::to_string(verified->claims().get<"tenant">()));
+        return ruvia::response::text(std::string(verified->claims().get<"role">().view()) + ":" + std::to_string(verified->claims().get<"tenant">()));
     }
 };
 
@@ -90,8 +93,8 @@ ruvia::task<void> run_spa_fallback_test(const std::filesystem::path& root_dir, c
 
     ruvia::router routes(worker);
     routes.set_static_root(publisher);
-    routes.get("/api/ping", [](ruvia::buffered_context& c) -> ruvia::http_response {
-        return c.text("pong");
+    routes.get("/api/ping", [](ruvia::buffered_context&) -> ruvia::http_response {
+        return ruvia::response::text("pong");
     });
     routes.freeze();
 
@@ -144,7 +147,7 @@ ruvia::task<void> run_insecure_tls_client_test(const ruvia::test::tls_identity& 
     ruvia::router routes(worker);
     routes.get("/check", [](ruvia::buffered_context& c) -> ruvia::http_response {
         const auto auth = c.request().header("Authorization").value_or("");
-        return c.text(std::string(auth));
+        return ruvia::response::text(std::string(auth));
     });
     routes.freeze();
 
@@ -264,6 +267,19 @@ TEST(Ruvia, MutableJsonAndRfc7396MergePatch) {
     const auto scalar_patch = ruvia::json_value::parse(R"("replaced")").value();
     const auto scalar_merged = ruvia::json_merge_patch(scalar_target, scalar_patch);
     EXPECT_EQ(scalar_merged.view(), R"("replaced")");
+
+    // Invariants: character types excluded at compile time; null C-strings, non-finite numbers, and invalid UTF-8 rejected eagerly.
+    static_assert(!std::constructible_from<ruvia::mutable_json, char>);
+    static_assert(!std::constructible_from<ruvia::mutable_json, signed char>);
+    static_assert(!std::constructible_from<ruvia::mutable_json, unsigned char>);
+    EXPECT_THROW((void)ruvia::mutable_json(static_cast<const char*>(nullptr)), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::mutable_json(std::numeric_limits<double>::quiet_NaN()), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::mutable_json(std::numeric_limits<double>::infinity()), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::mutable_json(-std::numeric_limits<float>::infinity()), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::mutable_json(std::string_view("\xFF\xFE", 2)), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::mutable_json(std::string("\xE2\x82", 2)), std::invalid_argument);
+    auto invalid_key_obj = ruvia::mutable_json::object();
+    EXPECT_THROW((void)invalid_key_obj.set(std::string_view("bad\xFF", 4), 1), std::invalid_argument);
 }
 
 TEST(Ruvia, JsonRejectDuplicateKeysOption) {
@@ -521,6 +537,84 @@ TEST(Ruvia, HttpClientInsecureSkipVerifyAuthHelpersAndClassify) {
     ASSERT_TRUE(classified.has_value());
     EXPECT_EQ(classified->code(), ruvia::make_error_code(ruvia::http_client_errc::connect_failed));
     EXPECT_FALSE(ruvia::classify_http_client_exception(std::make_exception_ptr(std::runtime_error("other"))).has_value());
+}
+
+RUVIA_MODEL(header_bracket_model,
+    RUVIA_REQUIRED_FIELD_NAME("x-tag", tags, ruvia::model_array<ruvia::model_string>));
+
+struct clear_test_middleware final {
+    ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) {
+        c.response().overrides().header("X-MW", "active");
+        co_await next();
+    }
+};
+
+struct clear_test_state final {
+    int value_{42};
+};
+
+class capability_check_controller final {
+public:
+    ruvia::http_response header_bracket(ruvia::buffered_context& c) {
+        const auto parsed = ruvia::read_headers<header_bracket_model>(c, {.parse_ = {.bracket_notation_ = true}});
+        if (!parsed) {
+            return ruvia::response::error(parsed.error());
+        }
+        return ruvia::response::json(*parsed);
+    }
+
+    ruvia::http_response clear_check(ruvia::buffered_context& c) {
+        EXPECT_THROW((void)c.worker_state<clear_test_state>(), std::logic_error);
+        return ruvia::response::text("ok");
+    }
+};
+
+void capability_check_routes(ruvia::routes& r) {
+    r.get("/hdr", &capability_check_controller::header_bracket);
+    r.get("/ok", &capability_check_controller::clear_check);
+}
+
+TEST(Ruvia, HeaderBracketCaseFoldingAndDispatchConfigurationClears) {
+    // Header bracket mode folds root header names ASCII case-insensitively.
+    {
+        ruvia::test_app app;
+        app.routes(capability_check_routes);
+        const auto resp = app.dispatch(ruvia::test_request::get("/hdr").append_header("X-Tag", "alpha").append_header("x-tag", "beta"));
+        EXPECT_EQ(resp.status(), ruvia::http_status::ok);
+        EXPECT_EQ(resp.body(), R"({"x-tag":["alpha","beta"]})");
+    }
+
+    // dispatch_configuration::clear_* drops staged middlewares, worker states, handlers, and rate limits.
+    {
+        ruvia::test_app app;
+        app.routes(capability_check_routes)
+            .use<clear_test_middleware>()
+            .use_worker_state<clear_test_state>()
+            .on_error([](ruvia::context&, ruvia::http_error_view) -> ruvia::task<ruvia::http_response> {
+            co_return ruvia::response::text("custom-err", {.status_ = ruvia::http_status::internal_server_error});
+        })
+            .on_error_at({.prefix_ = "/api", .handler_ = [](ruvia::context&, ruvia::http_error_view) -> ruvia::task<ruvia::http_response> {
+            co_return ruvia::response::text("api-err", {.status_ = ruvia::http_status::internal_server_error});
+        }}).on_not_found([](ruvia::context&) -> ruvia::task<ruvia::http_response> {
+            co_return ruvia::response::text("custom-404", {.status_ = ruvia::http_status::not_found});
+        }).on_not_found_at({.prefix_ = "/api", .handler_ = [](ruvia::context&) -> ruvia::task<ruvia::http_response> {
+            co_return ruvia::response::text("api-404", {.status_ = ruvia::http_status::not_found});
+        }}).set_rate_limit({.rule_ = {.max_requests_ = 1, .window_ = std::chrono::minutes(1)}})
+            .clear_middlewares()
+            .clear_worker_states()
+            .clear_error_handler()
+            .clear_error_handlers()
+            .clear_not_found_handler()
+            .clear_not_found_handlers()
+            .clear_rate_limit();
+
+        const auto r1 = app.dispatch(ruvia::test_request::get("/ok"));
+        const auto r2 = app.dispatch(ruvia::test_request::get("/ok"));
+        EXPECT_TRUE(r1.status() == ruvia::http_status::ok && !r1.header("X-MW").has_value());
+        EXPECT_EQ(r2.status(), ruvia::http_status::ok);
+        const auto miss = app.dispatch(ruvia::test_request::get("/api/missing"));
+        EXPECT_TRUE(miss.status() == ruvia::http_status::not_found && miss.body() != "api-404" && miss.body() != "custom-404");
+    }
 }
 
 }  // namespace new_web_capabilities_test

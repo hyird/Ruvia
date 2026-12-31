@@ -75,12 +75,21 @@ void redis_installer::operator()(worker_capability_catalog& catalog) const {
     catalog.provide<detail::redis_registry>(detail::redis_registry_factory{std::move(definitions)});
 }
 
+namespace detail {
+struct client_extension_access final {
+    template <typename host_type, typename client_type>
+    static void bind(host_type& target, const worker_ref& client_worker, std::string_view alias, const client_type& client) {
+        (void)target.bind_erased_client_extension(type_key<client_type>(), client_worker, alias, std::addressof(client));
+    }
+};
+}  // namespace detail
+
 void borrowed_redis_installer::operator()(::ruvia::router& target) && {
-    (void)target.bind_client_extension(client_->worker(), alias_.view(), *client_);
+    detail::client_extension_access::bind(target, client_->worker(), alias_.view(), *client_);
 }
 
 void borrowed_redis_installer::operator()(test_app& target) && {
-    (void)target.bind_client_extension(client_->worker(), alias_.view(), *client_);
+    detail::client_extension_access::bind(target, client_->worker(), alias_.view(), *client_);
 }
 
 }  // namespace ruvia

@@ -33,10 +33,10 @@ namespace ruvia::examples::models_example {
 
 RUVIA_MODEL(profile_request, RUVIA_REQUIRED_FIELD_NAME("displayName", display_name, ruvia::model_string, RUVIA_MIN_CHARS(2, "display name is too short"), RUVIA_MAX_CHARS(64, "display name is too long")), RUVIA_REQUIRED_FIELD(email, ruvia::model_string, RUVIA_EMAIL("email format is invalid")), RUVIA_OPTIONAL_FIELD(age, std::uint32_t, RUVIA_MIN(0, "age is too small"), RUVIA_MAX(130, "age is too large")));
 RUVIA_MODEL(role_request, RUVIA_REQUIRED_FIELD(name, ruvia::model_string, RUVIA_ONE_OF("role is not allowed", "admin", "user", "editor")), RUVIA_OPTIONAL_FIELD(level, std::uint32_t, RUVIA_MIN(1, "level is too small"), RUVIA_MAX(10, "level is too large")));
-RUVIA_MODEL(register_request, RUVIA_OPTIONAL_FIELD_NAME("user_name", username, ruvia::model_string, RUVIA_DEFAULT("guest"), RUVIA_PATTERN("^[a-z][a-z0-9_]*$", "username format is invalid")), RUVIA_REQUIRED_FIELD(password, ruvia::model_string, RUVIA_MIN_BYTES(8, "password is too short")), RUVIA_OPTIONAL_FIELD(code, ruvia::model_string, RUVIA_CUSTOM(has_ruvia_code_prefix, "code must use CY- prefix")), RUVIA_REQUIRED_FIELD(profile, profile_request), RUVIA_REQUIRED_FIELD(roles, ruvia::model_array<role_request>, RUVIA_MIN(1, "too few roles"), RUVIA_MAX(5, "too many roles")), RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<ruvia::model_string>), RUVIA_OPTIONAL_FIELD(newsletter, bool));
+RUVIA_MODEL(register_request, RUVIA_OPTIONAL_FIELD_NAME("user_name", username, ruvia::model_string, RUVIA_DEFAULT_VALUE("guest"), RUVIA_PATTERN("^[a-z][a-z0-9_]*$", "username format is invalid")), RUVIA_REQUIRED_FIELD(password, ruvia::model_string, RUVIA_MIN_BYTES(8, "password is too short")), RUVIA_OPTIONAL_FIELD(code, ruvia::model_string, RUVIA_CUSTOM(has_ruvia_code_prefix, "code must use CY- prefix")), RUVIA_REQUIRED_FIELD(profile, profile_request), RUVIA_REQUIRED_FIELD(roles, ruvia::model_array<role_request>, RUVIA_MIN(1, "too few roles"), RUVIA_MAX(5, "too many roles")), RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<ruvia::model_string>), RUVIA_OPTIONAL_FIELD(newsletter, bool));
 RUVIA_MODEL(register_response, RUVIA_OPTIONAL_FIELD(username, ruvia::model_string), RUVIA_OPTIONAL_FIELD_NAME("roleCount", role_count, std::uint32_t), RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<ruvia::model_string>));
 RUVIA_MODEL(profile_changes, RUVIA_OPTIONAL_FIELD(enabled, bool), RUVIA_OPTIONAL_FIELD(remark, ruvia::model_string, RUVIA_NULLABLE));
-RUVIA_MODEL(model_config, RUVIA_OPTIONAL_FIELD(retries, std::uint8_t, RUVIA_INITIAL(3)), RUVIA_OPTIONAL_FIELD_NAME("timeoutMs", timeout_ms, std::uint16_t, RUVIA_INITIAL(250)), RUVIA_OPTIONAL_FIELD(payload, ruvia::model_bytes));
+RUVIA_MODEL(model_config, RUVIA_OPTIONAL_FIELD(retries, std::uint8_t, RUVIA_INITIAL_VALUE(3)), RUVIA_OPTIONAL_FIELD_NAME("timeoutMs", timeout_ms, std::uint16_t, RUVIA_INITIAL_VALUE(250)), RUVIA_OPTIONAL_FIELD(payload, ruvia::model_bytes));
 RUVIA_MODEL(contact_form, RUVIA_OPTIONAL_FIELD(name, ruvia::model_string, RUVIA_MIN_CHARS(2, "name is too short")), RUVIA_OPTIONAL_FIELD(email, ruvia::model_string, RUVIA_EMAIL("email format is invalid")), RUVIA_OPTIONAL_FIELD(message, ruvia::model_string, RUVIA_MIN_CHARS(10, "message is too short")));
 RUVIA_MODEL(search_query, RUVIA_REQUIRED_FIELD(q, ruvia::model_string, RUVIA_MIN_BYTES(2, "query is too short")), RUVIA_OPTIONAL_FIELD(page, std::uint32_t, RUVIA_MIN(1, "page is too small")));
 RUVIA_MODEL(category_params, RUVIA_REQUIRED_FIELD(id, ruvia::model_string, RUVIA_MIN_BYTES(2, "category id is too short")));
@@ -47,50 +47,50 @@ RUVIA_MODEL(import_record, RUVIA_REQUIRED_FIELD(name, ruvia::model_string), RUVI
 
 class model_controller final {
 public:
-    ruvia::task<ruvia::http_response> config(ruvia::buffered_context& c) {
+    ruvia::task<ruvia::http_response> config(ruvia::buffered_context&) {
         model_config value;
         constexpr std::array<std::byte, 4> bytes_value{std::byte{0}, std::byte{1}, std::byte{2}, std::byte{255}};
         value.set<"payload">(ruvia::byte_view(bytes_value));
-        co_return c.json(value);
+        co_return ruvia::response::json(value);
     }
 
-    ruvia::task<ruvia::http_response> patch_profile(ruvia::buffered_context& c, const profile_changes& patch) {
-        co_return c.json(patch);
+    ruvia::task<ruvia::http_response> patch_profile(ruvia::buffered_context&, const profile_changes& patch) {
+        co_return ruvia::response::json(patch);
     }
 
-    ruvia::task<ruvia::http_response> register_user(ruvia::buffered_context& c, const register_request& request) {
+    ruvia::task<ruvia::http_response> register_user(ruvia::buffered_context&, const register_request& request) {
         register_response response;
         response.set<"username">(request.get<"username">().view());
         response.set<"role_count">(static_cast<std::uint32_t>(request.get<"roles">().size()));
         response.ensure<"tags">().emplace_back(ruvia::model_string("created"));
         response.ensure<"tags">().emplace_back(ruvia::model_string("validated"));
-        co_return c.json(response, {.status_ = ruvia::http_status::created});
+        co_return ruvia::response::json(response, {.status_ = ruvia::http_status::created});
     }
 
     ruvia::task<ruvia::http_response> feedback(ruvia::buffered_context& c) {
-        auto reply = [&](std::string_view kind, const contact_form& f) {
+        auto reply = [](std::string_view kind, const contact_form& f) {
             std::string body(kind);
             body.append(" feedback from ").append(f.get<"name">() ? f.get<"name">()->view() : "anonymous").push_back('\n');
-            return c.text(std::move(body));
+            return ruvia::response::text(std::move(body));
         };
-        if (const auto json = co_await c.read_json_if<contact_form>(); !json) {
-            co_return c.error_response(json.error());
+        if (const auto json = co_await ruvia::read_json_if<contact_form>(c); !json) {
+            co_return ruvia::response::error(json.error());
         } else if (*json) {
             co_return reply("json", **json);
         }
-        if (const auto form = co_await c.read_form_if<contact_form>(); !form) {
-            co_return c.error_response(form.error());
+        if (const auto form = co_await ruvia::read_form_if<contact_form>(c); !form) {
+            co_return ruvia::response::error(form.error());
         } else if (*form) {
             co_return reply("form", **form);
         }
-        co_return c.text("no feedback body\n");
+        co_return ruvia::response::text("no feedback body\n");
     }
 
-    ruvia::task<ruvia::http_response> contact(ruvia::buffered_context& c, const contact_form& f) {
-        co_return c.text(f.get<"name">() ? f.get<"name">()->view() : "anonymous");
+    ruvia::task<ruvia::http_response> contact(ruvia::buffered_context&, const contact_form& f) {
+        co_return ruvia::response::text(f.get<"name">() ? f.get<"name">()->view() : "anonymous");
     }
 
-    ruvia::task<ruvia::http_response> search(ruvia::buffered_context& c, const search_query& q) {
+    ruvia::task<ruvia::http_response> search(ruvia::buffered_context&, const search_query& q) {
         std::string body("search=");
         body.append(q.get<"q">().view());
         if (const auto page = q.get<"page">()) {
@@ -98,24 +98,24 @@ public:
             ruvia::append_decimal(body, *page);
         }
         body.push_back('\n');
-        co_return c.text(std::move(body));
+        co_return ruvia::response::text(std::move(body));
     }
 
-    ruvia::task<ruvia::http_response> category_tree(ruvia::buffered_context& c) {
+    ruvia::task<ruvia::http_response> category_tree(ruvia::buffered_context&) {
         category root;
         root.set<"name">("root");
         root.ensure<"children">().emplace_back().set<"name">("leaf");
-        co_return c.json(root);
+        co_return ruvia::response::json(root);
     }
 
-    ruvia::task<ruvia::http_response> category_by_id(ruvia::buffered_context& c, const category_params& p) {
-        co_return c.text(p.get<"id">().view());
+    ruvia::task<ruvia::http_response> category_by_id(ruvia::buffered_context&, const category_params& p) {
+        co_return ruvia::response::text(p.get<"id">().view());
     }
-    ruvia::task<ruvia::http_response> headers(ruvia::buffered_context& c, const request_headers& h) {
-        co_return c.text(h.get<"request_id">().view());
+    ruvia::task<ruvia::http_response> headers(ruvia::buffered_context&, const request_headers& h) {
+        co_return ruvia::response::text(h.get<"request_id">().view());
     }
-    ruvia::task<ruvia::http_response> cookies(ruvia::buffered_context& c, const preferences_cookie& p) {
-        co_return c.text(p.get<"theme">().view());
+    ruvia::task<ruvia::http_response> cookies(ruvia::buffered_context&, const preferences_cookie& p) {
+        co_return ruvia::response::text(p.get<"theme">().view());
     }
 };
 
@@ -183,7 +183,7 @@ int run_offline_demo() {
         return 1;
     }
     std::cout << ruvia::to_json(owned) << '\n';
-    if (const auto form = ruvia::parse_form<import_record>("name=form+record&count=8"); !form) {
+    if (const auto form = ruvia::parse_form<contact_form>("name=Form+User&email=form@example.com&message=hello+from+form"); !form) {
         print_parse_error(form.error());
         return 1;
     } else {

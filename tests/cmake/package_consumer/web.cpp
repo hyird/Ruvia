@@ -32,7 +32,7 @@ class audit_middleware final {
 public:
     ruvia::task<void> invoke(ruvia::context& context, ruvia::next& next) {
         co_await next();
-        context.edit_response().header("X-Audited", "yes");
+        context.response().edit().header("X-Audited", "yes");
     }
 };
 
@@ -44,21 +44,21 @@ public:
         body.append(id);
         body.append(" self=");
         body.append(context.url_for("/notes/:id", {id}));
-        co_return context.text(std::move(body));
+        co_return ruvia::response::text(std::move(body));
     }
 
-    ruvia::task<ruvia::http_response> create(ruvia::buffered_context& context, const note_request& request) {
+    ruvia::task<ruvia::http_response> create(ruvia::buffered_context&, const note_request& request) {
         const auto& text = request.get<"text">();
-        co_return context.response_body(text.has_value() ? text->view() : "empty", {.status_ = ruvia::http_status::created});
+        co_return ruvia::response::body(text.has_value() ? text->view() : "empty", {.status_ = ruvia::http_status::created});
     }
 
     ruvia::task<ruvia::http_response> replace_note(ruvia::buffered_context& context) {
-        const auto body = co_await context.read_body_text_view();
+        const auto body = co_await context.body().read_text();
         std::string output = "replace id=";
         output.append(context.request().param("id").value_or(""));
         output.append(" text=");
         output.append(body);
-        co_return context.text(std::move(output));
+        co_return ruvia::response::text(std::move(output));
     }
 };
 
@@ -69,12 +69,12 @@ void notes_routes(ruvia::routes& r) {
     notes.put("/:id", &notes_controller::replace_note);
 }
 
-ruvia::task<ruvia::http_response> notes_missing(ruvia::context& context) {
-    co_return context.text("no such note", {.status_ = ruvia::http_status::not_found});
+ruvia::task<ruvia::http_response> notes_missing(ruvia::context&) {
+    co_return ruvia::response::text("no such note", {.status_ = ruvia::http_status::not_found});
 }
 
-ruvia::task<ruvia::http_response> not_found(ruvia::context& context) {
-    co_return context.response_body("installed fallback", {.status_ = ruvia::http_status::not_found});
+ruvia::task<ruvia::http_response> not_found(ruvia::context&) {
+    co_return ruvia::response::body("installed fallback", {.status_ = ruvia::http_status::not_found});
 }
 
 }  // namespace

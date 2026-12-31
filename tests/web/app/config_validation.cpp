@@ -220,7 +220,7 @@ struct route_shapes_hdr final {
         v_(v) {}
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) {
         co_await next();
-        c.edit_response().header(k_, v_);
+        c.response().edit().header(k_, v_);
     }
 };
 struct route_shapes_double_next final {
@@ -237,7 +237,7 @@ struct route_shapes_unfinished final {
 };
 struct route_shapes_deny final {
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next&) {
-        co_await c.respond_error(ruvia::http_status::forbidden);
+        co_await c.response().respond_error(ruvia::http_status::forbidden);
     }
 };
 
@@ -251,7 +251,7 @@ public:
         if (!p2.empty()) {
             body.append("/").append(c.request().param(p2).value_or("?"));
         }
-        co_return c.response_body(std::move(body));
+        co_return ruvia::response::body(std::move(body));
     }
     ruvia::task<ruvia::http_response> slash_links(ruvia::buffered_context& c) {
         std::string body = c.url_for("/") + " " + c.url_for("/slash/static/") + " " + c.url_for("/slash/:id/", {"7"}) + " " + c.url_for("/slash/:id", {"7"});
@@ -261,7 +261,7 @@ public:
         } catch (const std::invalid_argument&) {
             body.append(" rejected");
         }
-        co_return c.response_body(std::move(body));
+        co_return ruvia::response::body(std::move(body));
     }
 };
 
@@ -287,17 +287,17 @@ void route_shapes_routes(ruvia::routes& r) {
 
 class route_shapes_equivalence_controller final {
 public:
-    ruvia::task<ruvia::http_response> guarded(ruvia::buffered_context& c) {
-        co_return c.response_body("guarded");
+    ruvia::task<ruvia::http_response> guarded(ruvia::buffered_context&) {
+        co_return ruvia::response::body("guarded");
     }
     ruvia::task<ruvia::http_response> user(ruvia::buffered_context& c) {
-        co_return c.response_body("user:" + std::string(c.request().param("id").value_or("-")));
+        co_return ruvia::response::body("user:" + std::string(c.request().param("id").value_or("-")));
     }
     ruvia::task<ruvia::http_response> file(ruvia::buffered_context& c) {
-        co_return c.response_body("file:" + std::string(c.request().param("name").value_or("-")));
+        co_return ruvia::response::body("file:" + std::string(c.request().param("name").value_or("-")));
     }
     ruvia::task<void> stream(ruvia::stream_context& c) {
-        if (auto writer = co_await c.stream().commit()) {
+        if (auto writer = co_await c.response().stream().commit()) {
             co_await writer->write("chunk");
         }
     }
@@ -348,14 +348,14 @@ public:
         throw std::runtime_error("unavailable path configuration");
     }
 
-    ruvia::http_response ordinary(ruvia::buffered_context& c) {
-        return c.text("ordinary");
+    ruvia::http_response ordinary(ruvia::buffered_context&) {
+        return ruvia::response::text("ordinary");
     }
     ruvia::http_response manage(ruvia::buffered_context& c) {
-        return c.text(c.request().param("admin").value());
+        return ruvia::response::text(c.request().param("admin").value());
     }
     ruvia::http_response tail(ruvia::buffered_context& c) {
-        return c.text(std::string(c.request().param("admin").value_or("-")).append(":").append(c.request().param("*").value()));
+        return ruvia::response::text(std::string(c.request().param("admin").value_or("-")).append(":").append(c.request().param("*").value()));
     }
 };
 
@@ -441,8 +441,8 @@ std::multiset<std::string_view> allow_methods(std::string_view v) {
     return methods;
 }
 
-ruvia::task<ruvia::http_response> api_miss(ruvia::context& c) {
-    co_return c.response_body("api-miss", {.status_ = ruvia::http_status::not_found});
+ruvia::task<ruvia::http_response> api_miss(ruvia::context&) {
+    co_return ruvia::response::body("api-miss", {.status_ = ruvia::http_status::not_found});
 }
 
 TEST(Ruvia, route_shapes_precedence_trailing_slash_scopes_dot_segments_and_url_for) {
@@ -476,10 +476,10 @@ TEST(Ruvia, route_shapes_precedence_trailing_slash_scopes_dot_segments_and_url_f
     unfin_app.use<route_shapes_unfinished>();
     fb_app.on_not_found_at({.prefix_ = "/api", .handler_ = &api_miss});
     EXPECT_THROW(fb_app.on_not_found_at({.prefix_ = "/%61pi/", .handler_ = &api_miss}), std::invalid_argument);
-    fb_app.on_not_found_at({.prefix_ = "/%61pi/private", .handler_ = [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
-        co_return c.response_body("private-miss", {.status_ = ruvia::http_status::not_found});
-    }}).on_not_found_at({.prefix_ = "/api%2Fprivate", .handler_ = [](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
-        co_return c.response_body("encoded-slash-miss", {.status_ = ruvia::http_status::not_found});
+    fb_app.on_not_found_at({.prefix_ = "/%61pi/private", .handler_ = [](ruvia::context&) -> ruvia::task<ruvia::http_response> {
+        co_return ruvia::response::body("private-miss", {.status_ = ruvia::http_status::not_found});
+    }}).on_not_found_at({.prefix_ = "/api%2Fprivate", .handler_ = [](ruvia::context&) -> ruvia::task<ruvia::http_response> {
+        co_return ruvia::response::body("encoded-slash-miss", {.status_ = ruvia::http_status::not_found});
     }});
     EXPECT_TRUE(double_app.dispatch(ruvia::test_request::get("/admin/panel")).status() == ruvia::http_status::internal_server_error && body_of(double_app, "/other/panel") == "panel:other" && unfin_app.dispatch(ruvia::test_request::get("/missing").set_header("Accept-Encoding", "*;q=0")).status() == ruvia::http_status::internal_server_error && body_of(fb_app, "/%61pi/missing") == "api-miss" && body_of(fb_app, "/api/private/missing") == "private-miss" && body_of(fb_app, "/api%2fprivate/missing") == "encoded-slash-miss");
 }
@@ -491,7 +491,7 @@ struct observe_unmatched_allow final {
         observed_(out) {}
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) const {
         co_await next();
-        if (const auto* r = c.response()) {
+        if (const auto* r = c.response().current()) {
             if (const auto allow = r->header("Allow")) {
                 *observed_ = std::string(*allow);
             } else {
@@ -512,15 +512,15 @@ TEST(Ruvia, route_405_exposes_methods_and_respects_the_final_response) {
         saved = error.to_owned();
         const auto policy = c.request().header("X-Method-Policy");
         if (policy == "hide" && error.allowed_methods() == stream_allowed && error.extension_methods().empty()) {
-            co_return c.error_response(ruvia::http_status::not_found);
+            co_return ruvia::response::error(ruvia::http_status::not_found);
         }
-        auto response = c.error_response(error);
+        auto response = ruvia::response::error(error);
         if (policy == "custom") {
             response.header("aLLoW", "GET");
         } else if (policy == "disabled") {
-            c.response_overrides().header("Allow", "");
+            c.response().overrides().header("Allow", "");
         } else if (policy == "override") {
-            c.response_overrides().status(ruvia::http_status::not_found);
+            c.response().overrides().status(ruvia::http_status::not_found);
         }
         co_return response;
     });
@@ -609,9 +609,9 @@ struct runtime final {
 };
 
 ruvia::task<void> identify(ruvia::request_stream& stream) {
-    const auto remote = stream.connection().endpoint_snapshot().remote();
-    const std::string body = std::string(remote.address().to_string()) + ":" + std::to_string(remote.port().value()) + ":" + std::string(stream.connection().client().address().to_string()) + (stream.connection().via_trusted_proxy() ? ":trusted" : ":direct");
-    if (auto writer = co_await stream.stream().commit()) {
+    const auto remote = stream.transport().connection().endpoint_snapshot().remote();
+    const std::string body = std::string(remote.address().to_string()) + ":" + std::to_string(remote.port().value()) + ":" + std::string(stream.transport().connection().client().address().to_string()) + (stream.transport().connection().via_trusted_proxy() ? ":trusted" : ":direct");
+    if (auto writer = co_await stream.response().stream().commit()) {
         co_await writer->write(body);
         co_await std::move(*writer).finish();
     }
@@ -898,8 +898,8 @@ TEST(Ruvia, standalone_dispatch_proxy_rate_limit_and_cross_host_listener_validat
     rt.run([](ruvia::event_loop_ref loop, std::unique_ptr<ruvia::http_server>& target, std::uint16_t p) -> ruvia::task<void> {
         auto routes = std::make_shared<ruvia::router>(loop.worker());
         routes->use<ruvia::rate_limit<1, 60000>>();
-        routes->add("GET", "/", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-            co_return c.text("allowed");
+        routes->add("GET", "/", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
+            co_return ruvia::response::text("allowed");
         });
         routes->freeze();
         target = std::make_unique<ruvia::http_server>(loop, ruvia::http_server_callbacks{.request_stream_ = [routes](ruvia::request_stream& s) {

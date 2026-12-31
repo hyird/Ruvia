@@ -34,6 +34,7 @@ class static_root_publisher;
 
 namespace detail {
 class router_state;
+struct client_extension_access;
 }  // namespace detail
 
 // An explicitly owned, worker-local route engine, independent of application.
@@ -64,15 +65,7 @@ public:
         return apply_routes(detail::bind_route_configurator(ref));
     }
 
-    // Lend caller-owned clients and per-worker state to the requests this
-    // router dispatches.
-    template <typename client_type>
-    router& bind_client_extension(const worker_ref& client_worker, borrowed_text alias, const client_type& client RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND {
-        return bind_erased_client_extension(type_key<client_type>(), client_worker, alias.view(), std::addressof(client));
-    }
-    template <typename client_type>
-    router& bind_client_extension(const worker_ref&, borrowed_text, const client_type&&) = delete;
-
+    // Lend caller-owned per-worker state to the requests this router dispatches.
     template <typename state_type>
     router& bind_worker_state(state_type& state RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND {
         return add_worker_state(detail::worker_state_definition::borrow(state));
@@ -92,6 +85,7 @@ public:
 
 private:
     friend class dispatch_configuration<router>;
+    friend struct detail::client_extension_access;
     template <typename, typename>
     friend class detail::route_registration_api;
 

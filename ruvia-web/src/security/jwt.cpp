@@ -1252,7 +1252,7 @@ verified_jwt verify_jwt_request(const jwt_auth_state& state, const context& c) {
 
 task<void> reject_jwt_request(const jwt_auth_state& state, context& c, const jwt_error&) {
     const std::array<http_header_view, 1> headers{http_header_view{"WWW-Authenticate", state.challenge_}};
-    co_await c.respond_error(http_error_view{.status_ = http_status::unauthorized, .code_ = "unauthorized", .message_ = "missing, invalid or expired token"}, response_options{.headers_ = headers});
+    co_await c.response().respond_error(http_error_view{.status_ = http_status::unauthorized, .code_ = "unauthorized", .message_ = "missing, invalid or expired token"}, response_options{.headers_ = headers});
 }
 
 }  // namespace detail

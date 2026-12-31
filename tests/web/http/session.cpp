@@ -58,7 +58,7 @@ struct forward_csrf final {
 struct csrf_accepted final {
     static constexpr bool ruvia_runs_on_unmatched_requests = true;
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next&) {
-        c.respond(c.text("accepted"));
+        c.response().set(ruvia::response::text("accepted"));
         co_return;
     }
 };
@@ -127,7 +127,7 @@ struct revoke_loaded_session final {
 class session_commit_controller final {
 public:
     ruvia::task<void> stream(ruvia::stream_context& c) {
-        if (auto w = co_await c.stream_text().commit()) {
+        if (auto w = co_await c.response().stream_text().commit()) {
             co_await w->write("stream opened");
         }
     }
@@ -151,18 +151,18 @@ class memory_session_controller final {
 public:
     ruvia::task<ruvia::http_response> read(ruvia::buffered_context& c) {
         const auto& s = ruvia::session(c);
-        co_return c.text(s.empty() ? "empty" : s.payload());
+        co_return ruvia::response::text(s.empty() ? "empty" : s.payload());
     }
     ruvia::task<ruvia::http_response> write(ruvia::buffered_context& c) {
         auto& s = ruvia::session(c);
-        s.set_raw_payload(co_await c.read_body_text_view());
+        s.set_raw_payload(co_await c.body().read_text());
         EXPECT_TRUE(ruvia::session_cookie_policy::is_valid_id(s.id()));
-        co_return c.text("written");
+        co_return ruvia::response::text("written");
     }
     ruvia::task<ruvia::http_response> promote(ruvia::buffered_context& c) {
         auto& s = ruvia::session(c);
         s.set_raw_payload(s.get("payload").value());
-        co_return c.text("promoted");
+        co_return ruvia::response::text("promoted");
     }
     ruvia::task<ruvia::http_response> remove_entry(ruvia::buffered_context& c) {
         auto& s = ruvia::session(c);
@@ -170,20 +170,20 @@ public:
         if (s.remove("entry") && s.size() == 0) {
             EXPECT_TRUE(s.empty());
         }
-        co_return c.text(s.empty() ? "empty" : s.payload());
+        co_return ruvia::response::text(s.empty() ? "empty" : s.payload());
     }
     ruvia::task<ruvia::http_response> rotate(ruvia::buffered_context& c) {
         ruvia::session(c).regenerate();
-        co_return c.text("rotated");
+        co_return ruvia::response::text("rotated");
     }
     ruvia::task<ruvia::http_response> stale(ruvia::buffered_context& c) {
         c.worker_state<std::shared_ptr<memory_session_store>>()->entries_.clear();
         ruvia::session(c).regenerate();
-        co_return c.text("stale");
+        co_return ruvia::response::text("stale");
     }
     ruvia::task<ruvia::http_response> clear(ruvia::buffered_context& c) {
         ruvia::session(c).clear();
-        co_return c.text("cleared");
+        co_return ruvia::response::text("cleared");
     }
 };
 
@@ -307,7 +307,7 @@ TEST(Ruvia, session_middleware_lifecycle_csrf_buffered_conflict_and_factory) {
         s2->entries_.emplace(id, "active");
         ruvia::test_app a2;
         a2.routes(memory_session_routes).bind_worker_state(s2).use<ruvia::session_middleware>(s2, ruvia::session_config{}).on_error([](ruvia::context& c, ruvia::http_error_view e) -> ruvia::task<ruvia::http_response> {
-            co_return c.text(c.exception() ? std::string_view("unexpected") : e.code(), {.status_ = e.status()});
+            co_return ruvia::response::text(c.exception() ? std::string_view("unexpected") : e.code(), {.status_ = e.status()});
         });
         const auto r = a2.dispatch(ruvia::test_request::post("/mem-session/stale").cookie("sid", id));
         EXPECT_TRUE(r.status() == ruvia::http_status::conflict && r.body() == "session_conflict" && !r.header("Set-Cookie").has_value());
@@ -388,7 +388,7 @@ TEST(Ruvia, session_dictionary_semantics_and_startup_config_validation) {
             const std::string after_clear_id(s.id());
             s.regenerate();
             EXPECT_TRUE(ruvia::session_cookie_policy::is_valid_id(s.id()) && s.id() != id && s.id() != after_clear_id);
-            c.respond(c.text("edited"));
+            c.response().set(ruvia::response::text("edited"));
             co_return;
         };
         const auto resp = with_loaded_session(store, id, edit);
@@ -404,7 +404,7 @@ TEST(Ruvia, session_dictionary_semantics_and_startup_config_validation) {
             auto& s = ruvia::session(c);
             s.set("user", s.get("user").value());
             EXPECT_EQ(s.id(), id);
-            c.respond(c.text("ok"));
+            c.response().set(ruvia::response::text("ok"));
             co_return;
         };
         const auto refreshed = set_cookie_val(with_loaded_session(store, id, rw), "sid");
@@ -419,7 +419,7 @@ TEST(Ruvia, session_dictionary_semantics_and_startup_config_validation) {
             auto& s = ruvia::session(c);
             EXPECT_THROW((void)s.get("a"), std::logic_error);
             EXPECT_THROW(s.set("new", "v"), std::logic_error);
-            c.respond(c.text(s.payload()));
+            c.response().set(ruvia::response::text(s.payload()));
             co_return;
         };
         const auto r = with_loaded_session(store, id, insp);
@@ -445,7 +445,7 @@ TEST(Ruvia, session_dictionary_semantics_and_startup_config_validation) {
             auto& s = ruvia::session(c);
             s.set("only", "one");
             EXPECT_TRUE(s.size() == 1U && !s.empty() && s.remove("only") && s.size() == 0U && s.empty() && s.payload().empty());
-            c.respond(c.text("ok"));
+            c.response().set(ruvia::response::text("ok"));
             co_return;
         };
         EXPECT_EQ(with_loaded_session(store, "missing", check_inline).status(), ruvia::http_status::ok);

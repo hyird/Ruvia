@@ -224,7 +224,7 @@ namespace {
     return parse_integer<std::size_t>(segment);
 }
 
-[[nodiscard]] form_bracket_node* find_or_insert_object_member(form_bracket_node& node, std::string_view key, form_parse_budget& budget) {
+[[nodiscard]] form_bracket_node* find_or_insert_object_member(form_bracket_node& node, std::string_view key, form_parse_budget& budget, bool case_insensitive = false) {
     if (node.is_empty()) {
         node.storage_.emplace<form_bracket_node::object_entries>();
     }
@@ -233,7 +233,7 @@ namespace {
         return nullptr;
     }
     for (auto& entry : *entries) {
-        if (entry.key_ == key) {
+        if (case_insensitive ? http_ascii_equals_ignore_case(entry.key_, key) : entry.key_ == key) {
             return entry.value_.get();
         }
     }
@@ -276,7 +276,7 @@ namespace {
 
 }  // namespace
 
-bool insert_form_bracket_entry(form_bracket_node& root, std::string_view key, std::string_view value, form_value_encoding encoding, form_parse_budget& budget) {
+bool insert_form_bracket_entry(form_bracket_node& root, std::string_view key, std::string_view value, form_value_encoding encoding, form_parse_budget& budget, bool case_insensitive_root) {
     if (key.empty()) {
         return false;
     }
@@ -286,7 +286,7 @@ bool insert_form_bracket_entry(form_bracket_node& root, std::string_view key, st
         return false;
     }
 
-    auto* current = find_or_insert_object_member(root, root_key, budget);
+    auto* current = find_or_insert_object_member(root, root_key, budget, case_insensitive_root);
     if (!current) {
         return false;
     }

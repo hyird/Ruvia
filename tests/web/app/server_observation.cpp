@@ -129,7 +129,7 @@ group_host make_observer_group(const ruvia::listen_config& listener, observed_re
         [sink, typed_h2](const ruvia::worker_ref& worker) {
         auto routes = std::make_shared<ruvia::router>(worker);
         routes->get("/id", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-            co_return c.text(std::to_string(c.connection().connection_id()));
+            co_return ruvia::response::text(std::to_string(c.transport().connection().connection_id()));
         });
         routes->freeze();
         ruvia::http_server_callbacks cb{.request_stream_ = [r = std::move(routes)](ruvia::request_stream& s) {
@@ -483,7 +483,7 @@ TEST(Ruvia, access_log_record_exposes_observability_fields_and_outbound_io_metri
     ruvia::test::standalone_server_runner server(
         [](ruvia::router& r) {
         r.get("/users/:id", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-            co_return c.text("user-" + std::string(c.request().param("id").value_or("")));
+            co_return ruvia::response::text("user-" + std::string(c.request().param("id").value_or("")));
         });
         r.get("/metrics", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
             auto* const m = c.worker_services().io_metrics();
@@ -496,7 +496,7 @@ TEST(Ruvia, access_log_record_exposes_observability_fields_and_outbound_io_metri
             {
                 const ruvia::scoped_request_io_timer t3(m, "db");
             }
-            co_return c.text("ok");
+            co_return ruvia::response::text("ok");
         });
     },
         {.callbacks_ = {.access_ = [&](const ruvia::access_log_record& rec) noexcept {

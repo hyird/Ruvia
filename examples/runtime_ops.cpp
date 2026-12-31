@@ -31,7 +31,7 @@ class global_header_middleware final {
 public:
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) {
         co_await next_value();
-        c.edit_response().header("X-Runtime-Example", "true");
+        c.response().edit().header("X-Runtime-Example", "true");
     }
 };
 
@@ -42,7 +42,7 @@ public:
 
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) {
         co_await next_value();
-        c.edit_response().header("X-Scoped-Example", value_);
+        c.response().edit().header("X-Scoped-Example", value_);
     }
 
 private:
@@ -51,34 +51,34 @@ private:
 
 class runtime_ops_controller final {
 public:
-    ruvia::task<ruvia::http_response> runtime(ruvia::buffered_context& c) {
-        co_return c.text("runtime configured\n");
+    ruvia::task<ruvia::http_response> runtime(ruvia::buffered_context&) {
+        co_return ruvia::response::text("runtime configured\n");
     }
 
     ruvia::task<ruvia::http_response> health(ruvia::buffered_context&) {
-        co_return ruvia::make_health_response();
+        co_return ruvia::response::health();
     }
 
     ruvia::task<ruvia::http_response> ready(ruvia::buffered_context& c) {
         const bool database_ready = c.request().query("db").value_or("up") != "down";
-        co_return ruvia::make_readiness_response({
+        co_return ruvia::response::readiness({
             .state_ = database_ready ? ruvia::readiness_state::ready : ruvia::readiness_state::unavailable,
             .unavailable_reason_ = "database is not ready",
         });
     }
 
-    ruvia::task<ruvia::http_response> stats(ruvia::buffered_context& c) {
+    ruvia::task<ruvia::http_response> stats(ruvia::buffered_context&) {
         const auto s = ruvia::app().stats();
-        co_return c.text("connections=" + std::to_string(s.active_connections_) + " refused=" + std::to_string(s.connections_refused_) + " failures=" + std::to_string(s.connection_failures_) + '\n');
+        co_return ruvia::response::text("connections=" + std::to_string(s.active_connections_) + " refused=" + std::to_string(s.connections_refused_) + " failures=" + std::to_string(s.connection_failures_) + '\n');
     }
 
     ruvia::task<ruvia::http_response> peer(ruvia::buffered_context& c) {
-        const auto conn = c.connection();
-        co_return c.text(std::string("proxy=") + (conn.via_trusted_proxy() ? "trusted" : "none") + " scheme=" + (conn.scheme() == ruvia::http_scheme::https ? "https" : "http") + " local_tls=" + (conn.tls() ? "yes\n" : "no\n"));
+        const auto conn = c.transport().connection();
+        co_return ruvia::response::text(std::string("proxy=") + (conn.via_trusted_proxy() ? "trusted" : "none") + " scheme=" + (conn.scheme() == ruvia::http_scheme::https ? "https" : "http") + " local_tls=" + (conn.tls() ? "yes\n" : "no\n"));
     }
 
     ruvia::task<void> fail_after_head(ruvia::stream_context& c) {
-        auto writer = co_await c.stream_text().commit();
+        auto writer = co_await c.response().stream_text().commit();
         if (!writer) {
             co_return;
         }

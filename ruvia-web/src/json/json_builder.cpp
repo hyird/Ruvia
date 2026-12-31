@@ -129,6 +129,41 @@ template json_object merge_json_documents<json_object>(indexed_json_cursor, inde
 
 }  // namespace detail
 
+mutable_json::mutable_json(double value) :
+    storage_(std::isfinite(value) ? value : throw std::invalid_argument("mutable_json floating-point value must be finite")) {}
+
+mutable_json::mutable_json(float value) :
+    mutable_json(static_cast<double>(value)) {}
+
+mutable_json::mutable_json(std::string value) :
+    storage_([&value]() -> std::string {
+        if (!is_valid_utf8(value)) {
+            throw std::invalid_argument("mutable_json string must be valid UTF-8");
+        }
+        return std::move(value);
+    }()) {}
+
+mutable_json::mutable_json(std::string_view value) :
+    storage_([value]() -> std::string {
+        if (!is_valid_utf8(value)) {
+            throw std::invalid_argument("mutable_json string must be valid UTF-8");
+        }
+        return std::string(value);
+    }()) {}
+
+mutable_json::mutable_json(const char* value) :
+    mutable_json(value != nullptr ? std::string_view(value) : throw std::invalid_argument("mutable_json string pointer must not be null")) {}
+
+mutable_json::mutable_json(object_type members) :
+    storage_([&members]() -> object_type {
+        for (const auto& entry : members) {
+            if (!is_valid_utf8(entry.first)) {
+                throw std::invalid_argument("mutable_json object key must be valid UTF-8");
+            }
+        }
+        return std::move(members);
+    }()) {}
+
 mutable_json mutable_json::materialize(indexed_json_cursor cursor) {
     const auto kind = cursor.kind();
     if (kind == json_node_kind::array) {
@@ -148,22 +183,9 @@ mutable_json mutable_json::materialize(indexed_json_cursor cursor) {
             return true;
         };
         (void)cursor.visit_members(add);
-        return mutable_json(std::move(members));
+        return mutable_json(trusted_object_tag{}, std::move(members));
     }
     return mutable_json(raw_token{std::string(cursor.view()), kind});
-}
-
-mutable_json mutable_json::from_serialized_object(std::string wire) {
-    model_parse_options unbounded{
-        .max_array_elements_ = (std::numeric_limits<std::size_t>::max)(),
-        .max_representation_bytes_ = (std::numeric_limits<std::size_t>::max)(),
-        .max_scanned_tokens_ = (std::numeric_limits<std::size_t>::max)(),
-    };
-    const auto parsed = json_object_view::parse(wire, unbounded);
-    if (!parsed) {
-        throw std::runtime_error(std::string(parsed.error().message()));
-    }
-    return materialize(detail::json_token_options_access::cursor(*parsed));
 }
 
 json_node_kind mutable_json::kind() const noexcept {
@@ -222,6 +244,9 @@ const mutable_json::array_type& mutable_json::as_array() const& {
 }
 
 mutable_json& mutable_json::set(std::string_view key, mutable_json value) & {
+    if (!is_valid_utf8(key)) {
+        throw std::invalid_argument("mutable_json object key must be valid UTF-8");
+    }
     auto& members = as_object();
     const auto entry = unique_mutation_slot(members, key);
     if (entry != members.end()) {

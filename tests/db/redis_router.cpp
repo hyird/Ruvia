@@ -62,25 +62,25 @@ ruvia::task<void> run_router_lending(asio::io_context& io, ruvia::event_loop_ref
         routes.add("GET", "/set", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
             ++c.worker_state<visit_counter>().visits_;
             ruvia::session(c).set_raw_payload("private");
-            co_return c.text("set");
+            co_return ruvia::response::text("set");
         });
         routes.add("GET", "/read", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
             ++c.worker_state<visit_counter>().visits_;
             const auto& v = ruvia::session(c);
-            co_return c.text(v.payload().empty() ? "empty" : v.payload());
+            co_return ruvia::response::text(v.payload().empty() ? "empty" : v.payload());
         });
         routes.add("GET", "/rotate", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
             ruvia::session(c).regenerate();
-            co_return c.text("rotate");
+            co_return ruvia::response::text("rotate");
         });
-        routes.add("GET", "/plain", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-            co_return c.text("plain");
+        routes.add("GET", "/plain", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
+            co_return ruvia::response::text("plain");
         });
         routes.add("GET", "/relay", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
             auto up = co_await c.http_client().get("/plain").send();
             const auto body = co_await up.value().bytes();
             const auto stored = co_await ruvia::redis(c).get("absent");
-            co_return c.text(std::string(body.value().text()) + (stored ? ":stored" : ":absent"));
+            co_return ruvia::response::text(std::string(body.value().text()) + (stored ? ":stored" : ":absent"));
         });
         routes.freeze();
         EXPECT_THROW(routes.install(ruvia::bind_redis("other", redis)), std::logic_error);

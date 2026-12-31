@@ -33,9 +33,9 @@ using namespace std::chrono_literals;
 
 std::atomic<int> error_handler_calls{0};
 
-ruvia::task<ruvia::http_response> counted_error(ruvia::context& c, ruvia::http_error_view error) {
+ruvia::task<ruvia::http_response> counted_error(ruvia::context&, ruvia::http_error_view error) {
     ++error_handler_calls;
-    co_return c.text("rejected", {.status_ = error.status()});
+    co_return ruvia::response::text("rejected", {.status_ = error.status()});
 }
 
 using ruvia::test::exchange;

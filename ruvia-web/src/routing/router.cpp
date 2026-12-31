@@ -161,7 +161,7 @@ public:
         services.dispatch_router(self, {&table, self->limiter_.get(), clients, states});
         // Only this router's own rule: the host's application-wide rule never
         // covers a request stream.
-        if (const auto rejection = decide_request_rate_limit(self->limiter_.get(), context_value.connection().client().address(), services.pinned_arrival())) {
+        if (const auto rejection = decide_request_rate_limit(self->limiter_.get(), context_value.transport().connection().client().address(), services.pinned_arrival())) {
             services.disable_response_coding();
             // Retire the by-value call arguments before the symmetric transfer.
             auto pending_response = respond_http_request_rejection(table, request, http_request_rejection::rate_limited(*rejection), services);
@@ -176,7 +176,7 @@ public:
                 auto pending_response = table.dispatch_buffered_response(request, resolution, self->bind_document_root(), services, static_mode, response);
                 co_await std::move(pending_response);
             }
-            stream.respond(std::move(response));
+            stream.response().set(std::move(response));
             co_return;
         }
 

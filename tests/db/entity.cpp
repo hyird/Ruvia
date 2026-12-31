@@ -133,10 +133,10 @@ static_assert(ruvia::valid_http_handler_return<data_response<account_rows>> && !
 
 class account_view_controller final {
 public:
-    ruvia::http_response immediate(ruvia::buffered_context& c) {
+    ruvia::http_response immediate(ruvia::buffered_context&) {
         surface_account_entity account;
         account.set<"handle">("local").set<"metadata">(R"({"enabled":true})");
-        return c.json(ruvia::from_entity_view<account_output>(account));
+        return ruvia::response::json(ruvia::from_entity_view<account_output>(account));
     }
 
     account_metadata metadata(ruvia::buffered_context&) {
@@ -223,8 +223,8 @@ static_assert(!accepts_in_transaction<db_executor, async_tx_fn, db_transaction_o
 
 RUVIA_DB_ENTITY(ent_user, "users", db_column<"id", int>, db_column<"name", std::string, db_column_options{.nullable_ = true}>);
 RUVIA_MODEL(user_patch,
-    RUVIA_OPTIONAL_FIELD(id, int, RUVIA_INITIAL(42)),
-    RUVIA_OPTIONAL_FIELD(name, model_string, RUVIA_DEFAULT("fallback"), RUVIA_NULLABLE));
+    RUVIA_OPTIONAL_FIELD(id, int, RUVIA_INITIAL_VALUE(42)),
+    RUVIA_OPTIONAL_FIELD(name, model_string, RUVIA_DEFAULT_VALUE("fallback"), RUVIA_NULLABLE));
 RUVIA_DB_PROJECTION(wide_numbers, RUVIA_DB_COLUMN(count, std::int64_t), RUVIA_DB_COLUMN(counts, std::vector<std::int64_t>), RUVIA_DB_COLUMN(ratio, double), RUVIA_DB_COLUMN(ratios, std::vector<double>));
 RUVIA_MODEL(narrow_numbers, RUVIA_OPTIONAL_FIELD(count, std::uint8_t), RUVIA_OPTIONAL_FIELD(counts, model_array<std::uint8_t>), RUVIA_OPTIONAL_FIELD(ratio, float), RUVIA_OPTIONAL_FIELD(ratios, model_boxed_array<float>));
 RUVIA_MODEL(floating_counts, RUVIA_REQUIRED_FIELD(count, double), RUVIA_REQUIRED_FIELD(counts, model_array<float>));
@@ -1542,7 +1542,7 @@ TEST(Ruvia, db_postgresql_cold_tx_stream_stop_token_and_client_lifecycle_races) 
                 } catch (const db_error& e) {
                     observed = e.code();
                 }
-                co_return c.text("done");
+                co_return response::text("done");
             });
             routes.freeze();
             http_server server(loop, {.request_stream_ = [&](request_stream& rs) {

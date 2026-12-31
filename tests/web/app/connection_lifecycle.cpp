@@ -62,14 +62,14 @@ ruvia::task<void> start_single_raw(ruvia::http_server& host, std::uint16_t port)
 ruvia::http_server_callbacks make_abort_wait_callbacks(std::uint16_t port, std::counting_semaphore<>& entered, std::counting_semaphore<>& left, std::atomic<unsigned>& opens, std::atomic<unsigned>& closes, std::atomic<unsigned>& failures) {
     return {
         .request_stream_ = [port, &entered, &left](ruvia::request_stream& s) -> ruvia::task<void> {
-        EXPECT_EQ(s.connection().local().port(), port);
+        EXPECT_EQ(s.transport().connection().local().port(), port);
         if (s.request().path() == "/abort") {
-            s.abort_connection();
+            s.transport().abort();
             co_return;
         }
         entered.release();
         try {
-            (void)co_await s.body_stream().read_text();
+            (void)co_await s.body().stream().read_text();
         } catch (const std::system_error&) {
         }
         left.release();
@@ -270,9 +270,9 @@ TEST(Ruvia, connection_endpoint_snapshots_outlive_callbacks_and_single_owner_clo
                 .request_stream_ = [&](ruvia::request_stream& s) -> ruvia::task<void> {
                 {
                     const std::scoped_lock lk(m);
-                    served.push_back(s.connection().endpoint_snapshot());
+                    served.push_back(s.transport().connection().endpoint_snapshot());
                 }
-                co_await s.stream().finish();
+                co_await s.response().stream().finish();
                 handled.release();
             },
                 .connection_ = [&](ruvia::server_connection& c) -> ruvia::task<void> {
@@ -371,9 +371,9 @@ TEST(Ruvia, quic_wildcard_connections_report_destination_and_reply_from_that_add
         ruvia::http_server_group server(rt.loops_, [&](const ruvia::worker_ref&) {
             return ruvia::http_server_callbacks{
                 .request_stream_ = [udp_port](ruvia::request_stream& s) -> ruvia::task<void> {
-                EXPECT_TRUE(s.connection().local().port() == udp_port && *std::static_pointer_cast<int>(s.connection_state()) == 7);
-                if (auto writer = co_await s.stream().commit()) {
-                    co_await writer->write(s.connection().local().address().to_string());
+                EXPECT_TRUE(s.transport().connection().local().port() == udp_port && *std::static_pointer_cast<int>(s.transport().connection_state()) == 7);
+                if (auto writer = co_await s.response().stream().commit()) {
+                    co_await writer->write(s.transport().connection().local().address().to_string());
                     co_await std::move(*writer).finish();
                 }
             },
@@ -572,16 +572,16 @@ TEST(Ruvia, routed_hooks_connection_id_control_context_abort_and_virtual_local_a
     ruvia::http_server_group server(rt.loops_, [&](const ruvia::worker_ref& worker) {
         auto r = std::make_shared<ruvia::router>(worker);
         r->get("/lifecycle/info", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-            const auto st = std::static_pointer_cast<int>(c.connection_state());
-            co_return c.text(c.connection().local().address().to_string() + ":" + std::to_string(c.connection().local().port().value()) + ":" + std::to_string(st ? *st : 0));
+            const auto st = std::static_pointer_cast<int>(c.transport().connection_state());
+            co_return ruvia::response::text(c.transport().connection().local().address().to_string() + ":" + std::to_string(c.transport().connection().local().port().value()) + ":" + std::to_string(st ? *st : 0));
         });
         r->get("/lifecycle/virtual", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
             auto resp = co_await c.dispatch({.method_ = "GET", .target_ = "/lifecycle/info"});
-            co_return c.text(std::move(resp).take_body());
+            co_return ruvia::response::text(std::move(resp).take_body());
         });
         r->get("/lifecycle/abort", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-            c.abort_connection();
-            co_return c.text("must not reach the peer");
+            c.transport().abort();
+            co_return ruvia::response::text("must not reach the peer");
         });
         r->freeze();
         return ruvia::http_server_callbacks{
@@ -639,8 +639,8 @@ TEST(Ruvia, request_stream_abort_connection_prevents_pipelining_and_preserves_ca
                 return ruvia::http_server_callbacks{
                     .request_stream_ = [fail, p = port.endpoint().port(), &dispatched](ruvia::request_stream& s) -> ruvia::task<void> {
                     ++dispatched;
-                    EXPECT_TRUE(s.connection_state() == nullptr && s.connection().local().address().to_string() == "127.0.0.1" && s.connection().local().port() == p);
-                    s.abort_connection();
+                    EXPECT_TRUE(s.transport().connection_state() == nullptr && s.transport().connection().local().address().to_string() == "127.0.0.1" && s.transport().connection().local().port() == p);
+                    s.transport().abort();
                     if (fail) {
                         throw std::runtime_error("callback failed after abort");
                     }

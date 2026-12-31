@@ -168,8 +168,7 @@ public:
     [[nodiscard]] task<void> finish(argument_list<http_header_view> trailers = {}, operation_options operation = {}) &&;
 
 private:
-    template <typename host_type>
-    friend class stream_response_access;
+    friend class stream_context_response;
     friend class sse_head;
     explicit response_stream_head(detail::response_stream_channel& channel);
     detail::response_stream_handle handle_;
@@ -181,8 +180,7 @@ public:
     [[nodiscard]] task<void> finish(argument_list<http_header_view> trailers = {}, operation_options operation = {}) &&;
 
 private:
-    template <typename host_type>
-    friend class stream_response_access;
+    friend class stream_context_response;
     explicit sse_head(detail::response_stream_channel& channel);
     response_stream_head head_;
 };

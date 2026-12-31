@@ -41,26 +41,26 @@ public:
     ruvia::task<ruvia::http_response> inform(ruvia::buffered_context& c) {
         co_await wait_for_peer_close(c);
         for (int i = 0; i < 4; ++i) {
-            co_await c.inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints));
+            co_await c.transport().inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints));
             (void)co_await ruvia::sleep_for(c.worker(), 20ms);
         }
         handlers_finished.fetch_add(1);
-        co_return c.text("informed");
+        co_return ruvia::response::text("informed");
     }
     ruvia::task<void> body(ruvia::stream_context& c) {
         if (!c.request().query("during-read")) {
             co_await wait_for_peer_close(c);
         }
-        const auto parsed = co_await c.read_json<ruvia::json_object>();
+        const auto parsed = co_await ruvia::read_json<ruvia::json_object>(c);
         if (!parsed) {
-            co_await c.respond_error(parsed.error());
+            co_await c.response().respond_error(parsed.error());
             co_return;
         }
         handlers_finished.fetch_add(1);
-        c.respond(c.text("read"));
+        c.response().set(ruvia::response::text("read"));
     }
     ruvia::task<void> idle_stream(ruvia::stream_context& c) {
-        auto writer = co_await c.stream_text().commit();
+        auto writer = co_await c.response().stream_text().commit();
         if (!writer) {
             co_return;
         }
@@ -72,7 +72,7 @@ public:
     ruvia::task<void> head_only(ruvia::stream_context& c) {
         (void)co_await ruvia::sleep_for(c.worker(), idle_timeout + 500ms);
         try {
-            co_await c.stream({.status_ = ruvia::http_status::no_content}).finish();
+            co_await c.response().stream({.status_ = ruvia::http_status::no_content}).finish();
         } catch (const std::exception&) {
             head_write_failed = true;
             head_write_aborted = c.stop_token().stop_requested();
@@ -90,9 +90,9 @@ TEST(Ruvia, a_peer_reset_during_a_handlers_transport_write_is_a_normal_connectio
     asio::io_context io;
     ruvia::test::standalone_server_runner server(
         [](ruvia::router& routes) {
-        routes.on_error([](ruvia::context& c, ruvia::http_error_view err) -> ruvia::task<ruvia::http_response> {
+        routes.on_error([](ruvia::context&, ruvia::http_error_view err) -> ruvia::task<ruvia::http_response> {
             error_handler_calls.fetch_add(1);
-            co_return c.text("error", {.status_ = err.status()});
+            co_return ruvia::response::text("error", {.status_ = err.status()});
         });
         routes.routes([](ruvia::routes& r) {
             r.get("/peer-reset/inform", &peer_reset_routes::inform);

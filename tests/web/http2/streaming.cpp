@@ -57,26 +57,26 @@ public:
         auto& obs = *c.worker_state<std::shared_ptr<stream_obs>>();
         const ruvia::http_header_view th[] = {{"Trailer", "X-Complete"}};
         const auto status = c.request().query("not-modified").has_value() ? std::optional(ruvia::http_status::not_modified) : std::nullopt;
-        auto w = co_await c.stream_sse({.status_ = status, .headers_ = th}).commit();
-        obs.head_rejected_ = !w && c.committed() && !c.stop_token().stop_requested();
+        auto w = co_await c.response().stream_sse({.status_ = status, .headers_ = th}).commit();
+        obs.head_rejected_ = !w && c.response().committed() && !c.stop_token().stop_requested();
         if (w) {
             co_await std::move(*w).finish();
         }
         obs.head_done_ = true;
     }
     ruvia::task<ruvia::http_response> bounded_buffered(ruvia::buffered_context& c) {
-        co_return c.text(co_await c.read_body_text_view());
+        co_return ruvia::response::text(co_await c.body().read_text());
     }
     ruvia::task<ruvia::http_response> bounded_delayed(ruvia::buffered_context& c) {
         (void)co_await ruvia::sleep_for(c.worker(), 40ms);
         if (c.request().query("read").has_value()) {
-            (void)co_await c.body_stream().read();
+            (void)co_await c.body().stream().read();
         }
-        co_return c.text("accepted");
+        co_return ruvia::response::text("accepted");
     }
     ruvia::task<void> late_upload(ruvia::stream_context& c) {
-        auto& reader = c.body_stream();
-        co_await c.stream_text().finish();
+        auto& reader = c.body().stream();
+        co_await c.response().stream_text().finish();
         std::string body;
         while (auto chunk = co_await reader.read()) {
             body.append(ruvia::as_chars(*chunk));
@@ -84,13 +84,13 @@ public:
         c.worker_state<std::shared_ptr<stream_obs>>()->late_upload_result_ = body == "late upload" ? 1 : -1;
     }
     ruvia::task<void> post_sse(ruvia::stream_context& c) {
-        const auto received = co_await c.read_body_text_view();
-        if (auto w = co_await c.stream_sse().commit()) {
+        const auto received = co_await c.body().read_text();
+        if (auto w = co_await c.response().stream_sse().commit()) {
             co_await w->write({.data_ = received});
         }
     }
     ruvia::task<void> paced_sse(ruvia::stream_context& c) {
-        auto w = co_await c.stream_sse().commit();
+        auto w = co_await c.response().stream_sse().commit();
         if (!w) {
             co_return;
         }
@@ -101,14 +101,14 @@ public:
     }
     ruvia::task<ruvia::http_response> count_upload(ruvia::buffered_context& c) {
         std::size_t n = 0;
-        while (auto chunk = co_await c.body_stream().read()) {
+        while (auto chunk = co_await c.body().stream().read()) {
             n += chunk->size();
         }
-        co_return c.text(std::to_string(n));
+        co_return ruvia::response::text(std::to_string(n));
     }
     ruvia::task<void> quiet_sse(ruvia::stream_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<stream_obs>>();
-        auto w = co_await c.stream_sse().commit();
+        auto w = co_await c.response().stream_sse().commit();
         if (!w) {
             co_return;
         }
@@ -133,7 +133,7 @@ public:
     }
     ruvia::task<void> sleeping(ruvia::stream_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<stream_obs>>();
-        auto w = co_await c.stream_text().commit();
+        auto w = co_await c.response().stream_text().commit();
         if (!w) {
             co_return;
         }
@@ -452,25 +452,25 @@ public:
         const std::string_view target = kind == "large" ? "/large-asset" : (kind == "delayed" ? "/delayed-asset" : "/asset");
         const std::array headers{ruvia::http_header_view{"x-promise", "owned-request"}};
         for (unsigned i = 0; i != count; ++i) {
-            ++(c.push({.scheme_ = "http", .authority_ = c.request().authority(), .target_ = target, .headers_ = headers}) ? o.promised_ : o.refused_);
+            ++(c.transport().push({.scheme_ = "http", .authority_ = c.request().authority(), .target_ = target, .headers_ = headers}) ? o.promised_ : o.refused_);
         }
-        co_return c.text("parent");
+        co_return ruvia::response::text("parent");
     }
     ruvia::task<ruvia::http_response> asset(ruvia::buffered_context& c) {
         if (c.request().header("x-promise") != "owned-request") {
             throw std::runtime_error("lost push header");
         }
         const ruvia::http_header_view headers[] = {{"x-asset", "metadata"}};
-        co_return c.text("pushed-body", {.headers_ = headers});
+        co_return ruvia::response::text("pushed-body", {.headers_ = headers});
     }
     ruvia::task<ruvia::http_response> delayed(ruvia::buffered_context& c) {
         (void)co_await ruvia::sleep_for(c.worker(), 150ms, c.stop_token());
-        co_return c.text("late-asset");
+        co_return ruvia::response::text("late-asset");
     }
     ruvia::task<void> large(ruvia::stream_context& c) {
         auto& o = *c.worker_state<std::shared_ptr<push_obs>>();
         const std::string chunk(16384, 'p');
-        auto writer = co_await c.stream().commit();
+        auto writer = co_await c.response().stream().commit();
         if (!writer) {
             co_return;
         }

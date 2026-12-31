@@ -41,7 +41,7 @@ RUVIA_MODEL(scalar_and_rich_model,
     RUVIA_OPTIONAL_FIELD(raw_b64, ruvia::model_bytes, RUVIA_BYTES_BASE64),
     RUVIA_OPTIONAL_FIELD(raw_b64url, ruvia::model_bytes, RUVIA_BYTES_BASE64URL),
     RUVIA_OPTIONAL_FIELD(raw_hex, ruvia::model_bytes, RUVIA_BYTES_HEX),
-    RUVIA_OPTIONAL_FIELD(page_size, std::uint32_t, RUVIA_DEFAULT(20U)));
+    RUVIA_OPTIONAL_FIELD(page_size, std::uint32_t, RUVIA_DEFAULT_VALUE(20U)));
 
 RUVIA_MODEL(string_rules_model,
     RUVIA_REQUIRED_FIELD(display_name, ruvia::model_string, RUVIA_ALIAS("legacy_name", "nick"), RUVIA_MIN_CHARS(2, "at least 2 chars"), RUVIA_MAX_CHARS(4, "at most 4 chars"), RUVIA_MAX_BYTES(12, "at most 12 bytes")),
@@ -50,11 +50,14 @@ RUVIA_MODEL(string_rules_model,
     RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<ruvia::model_string>, RUVIA_NOT_EMPTY("tags required"), RUVIA_EACH(RUVIA_MIN_BYTES(2, "tag too short"))),
     RUVIA_OPTIONAL_FIELD(scores, ruvia::model_map<std::int32_t>, RUVIA_NOT_EMPTY("scores required"), RUVIA_EACH(RUVIA_MIN(0, "score must be >= 0"))));
 
-inline void validate_range_order(const auto& m, auto& v) {
-    if (m.template has_value<"min_val">() && m.template has_value<"max_val">() && m.template get<"min_val">() > m.template get<"max_val">()) {
-        v.add("max_val", "invalid_range", "max_val must be >= min_val");
+struct validate_range_order_fn final {
+    void operator()(const auto& m, auto& v) const {
+        if (m.template has_value<"min_val">() && m.template has_value<"max_val">() && m.template get<"min_val">() > m.template get<"max_val">()) {
+            v.add("max_val", "invalid_range", "max_val must be >= min_val");
+        }
     }
-}
+};
+inline constexpr validate_range_order_fn validate_range_order{};
 
 RUVIA_MODEL(range_filter_model,
     RUVIA_MODEL_VALIDATE(validate_range_order),
@@ -85,7 +88,7 @@ RUVIA_MODEL(enabled_flags_model,
 
 RUVIA_MODEL(named_tag_entry,
     RUVIA_REQUIRED_FIELD_NAME("kind", record_kind, ruvia::model_string),
-    RUVIA_OPTIONAL_FIELD(limit, std::int64_t, RUVIA_NULLABLE, RUVIA_DEFAULT(7)),
+    RUVIA_OPTIONAL_FIELD(limit, std::int64_t, RUVIA_NULLABLE, RUVIA_DEFAULT_VALUE(7)),
     RUVIA_OPTIONAL_FIELD(title, ruvia::model_string));
 
 using named_tag_variant = ruvia::tagged_variant<"kind", ruvia::tagged_case<"note😀", named_tag_entry>>;
@@ -93,7 +96,10 @@ RUVIA_MODEL(variant_alpha, RUVIA_REQUIRED_FIELD(text, ruvia::model_string));
 using empty_key_variant = ruvia::tagged_variant<"", ruvia::tagged_case<"alpha", variant_alpha>>;
 
 std::int32_t initial_rank_reads = 0;
-RUVIA_MODEL(ranked_entry, RUVIA_REQUIRED_FIELD(title, ruvia::model_string), RUVIA_OPTIONAL_FIELD(rank, std::int32_t, RUVIA_INITIAL(++initial_rank_reads)));
+inline std::int32_t next_initial_rank() noexcept {
+    return ++initial_rank_reads;
+}
+RUVIA_MODEL(ranked_entry, RUVIA_REQUIRED_FIELD(title, ruvia::model_string), RUVIA_OPTIONAL_FIELD(rank, std::int32_t, RUVIA_INITIAL_FN(next_initial_rank)));
 using ranked_variant = ruvia::tagged_variant<"kind", ruvia::tagged_case<"ranked", ranked_entry>>;
 RUVIA_MODEL(ranked_list, RUVIA_REQUIRED_FIELD(items, ruvia::model_array<ranked_variant>), RUVIA_REQUIRED_FIELD(total, std::int32_t));
 

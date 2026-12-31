@@ -29,8 +29,8 @@ using ruvia::http_client_test::check_client;
 using ruvia::http_client_test::unwrap_client;
 
 template <typename T>
-concept can_borrow_trailers = requires(T&& x) { std::forward<T>(x).trailers(); } || requires(T&& x) { std::forward<T>(x).trailer("x-upload-checksum"); };
-static_assert(can_borrow_trailers<const ruvia::context&> && can_borrow_trailers<const ruvia::request_stream&> && !can_borrow_trailers<ruvia::context> && !can_borrow_trailers<ruvia::request_stream>);
+concept can_borrow_trailers = requires(T&& x) { std::forward<T>(x).body().trailers(); } || requires(T&& x) { std::forward<T>(x).body().trailer("x-upload-checksum"); };
+static_assert(can_borrow_trailers<ruvia::context&> && can_borrow_trailers<ruvia::request_stream&> && !can_borrow_trailers<ruvia::context> && !can_borrow_trailers<ruvia::request_stream>);
 
 constexpr unsigned proxy_chunk_count = 512;
 constexpr std::string_view refused_authority = "deny.test:443";
@@ -50,9 +50,9 @@ struct runtime_state final {
     unsigned requests_{};
 };
 
-ruvia::task<ruvia::http_response> answer_error(ruvia::context& c, ruvia::http_error_view) {
+ruvia::task<ruvia::http_response> answer_error(ruvia::context&, ruvia::http_error_view) {
     ++error_handler_runs;
-    auto r = c.text("handled");
+    auto r = ruvia::response::text("handled");
     r.status(ruvia::http_status::service_unavailable);
     co_return r;
 }
@@ -61,23 +61,23 @@ class marking_middleware final {
 public:
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) {
         ++middleware_runs;
-        c.response_overrides().header("x-middleware", "ran");
+        c.response().overrides().header("x-middleware", "ran");
         co_await next();
     }
 };
 
 class ping_controller final {
 public:
-    ruvia::task<ruvia::http_response> ping(ruvia::buffered_context& c) {
+    ruvia::task<ruvia::http_response> ping(ruvia::buffered_context&) {
         std::string body;
         body.reserve(2048);
         for (int i = 0; i < 512; ++i) {
             body.append("pong");
         }
-        co_return c.text(body);
+        co_return ruvia::response::text(body);
     }
     ruvia::task<void> refusal_source(ruvia::stream_context& c) {
-        auto writer = co_await c.stream({.status_ = ruvia::http_status::forbidden}).commit();
+        auto writer = co_await c.response().stream({.status_ = ruvia::http_status::forbidden}).commit();
         if (!writer) {
             co_return;
         }
@@ -93,7 +93,7 @@ public:
         co_await std::move(*writer).finish();
     }
     ruvia::task<void> abort_refusal_source(ruvia::stream_context& c) {
-        auto writer = co_await c.stream({.status_ = ruvia::http_status::forbidden}).commit();
+        auto writer = co_await c.response().stream({.status_ = ruvia::http_status::forbidden}).commit();
         if (!writer) {
             co_return;
         }
@@ -102,17 +102,17 @@ public:
             return refusal_read.load();
         }, c.stop_token()));
         ++abort_src_aborted;
-        c.abort_connection();
+        c.transport().abort();
     }
     ruvia::task<void> relay_route(ruvia::stream_context& c) {
         check_client(co_await c.http_client().post("/relay-target").proxy_to(c, {.max_chunk_bytes_ = 1024}, {.timeout_ = 5s}));
     }
     ruvia::task<ruvia::http_response> relay_target(ruvia::buffered_context& c) {
-        co_return c.response_body(co_await read_all_text(c.body_stream()));
+        co_return ruvia::response::body(co_await read_all_text(c.body().stream()));
     }
     ruvia::task<ruvia::http_response> relay_stalled(ruvia::buffered_context& c) {
         (void)co_await ruvia::sleep_for(c.worker(), 2s, c.stop_token());
-        co_return c.response_body();
+        co_return ruvia::response::body();
     }
 };
 
@@ -145,18 +145,18 @@ std::size_t failures_with(std::string_view msg) {
 ruvia::task<void> serve(ruvia::request_stream& stream) {
     const auto& req = stream.request();
     const auto path = req.path();
-    const auto init_body = stream.body_state();
+    const auto init_body = stream.body().state();
 
     if (path == "/relay" || path == "/relay-timeout") {
         const bool stalled = path == "/relay-timeout";
         auto ex = unwrap_client(co_await stream.http_client().post(stalled ? "/relay-stalled" : "/relay-route").upload({.expectation_ = stalled ? ruvia::http_client_request_expectation::continue_ : ruvia::http_client_request_expectation::none, .max_chunk_bytes_ = 1024, .continue_timeout_ = 1s}));
         try {
-            co_await stream.body_stream().pipe_to(ex.body(), {.timeout_ = stalled ? 100ms : 5s});
+            co_await stream.body().stream().pipe_to(ex.body(), {.timeout_ = stalled ? 100ms : 5s});
         } catch (const std::system_error& e) {
             if (!stalled || e.code() != std::errc::timed_out) {
                 throw;
             }
-            stream.respond(stream.text("relay timed out"));
+            stream.response().set(ruvia::response::text("relay timed out"));
             co_return;
         }
         check_client(co_await ex.body().finish());
@@ -172,10 +172,10 @@ ruvia::task<void> serve(ruvia::request_stream& stream) {
         }
         EXPECT_EQ(init_body.content_length_, path == "/state-zero" ? std::optional<std::uint64_t>(0) : std::nullopt);
     }
-    EXPECT_TRUE(stream.connection().local().address() != ruvia::ip_address{} && stream.connection().local().port() != 0);
+    EXPECT_TRUE(stream.transport().connection().local().address() != ruvia::ip_address{} && stream.transport().connection().local().port() != 0);
     if (path == "/runtime-cancel") {
-        (void)co_await read_all_text(stream.body_stream());
-        (void)co_await stream.stream().commit();
+        (void)co_await read_all_text(stream.body().stream());
+        (void)co_await stream.response().stream().commit();
         if ((co_await stream.run_blocking([] {
             blocking_entered.release();
             blocking_release.acquire();
@@ -203,7 +203,7 @@ ruvia::task<void> serve(ruvia::request_stream& stream) {
         const std::array hdrs{ruvia::http_header_view{"x-runtime-count", cnt}, ruvia::http_header_view{"x-worker", wid}};
         auto up = unwrap_client(co_await stream.http_client().get("/ping").send());
         EXPECT_EQ(unwrap_client(co_await up.bytes()).size(), 2048U);
-        auto writer = co_await stream.stream({.headers_ = hdrs}).commit();
+        auto writer = co_await stream.response().stream({.headers_ = hdrs}).commit();
         if (!writer) {
             co_return;
         }
@@ -213,7 +213,7 @@ ruvia::task<void> serve(ruvia::request_stream& stream) {
     }
     if (stream.tunnel_requested()) {
         if (req.target() == "reset-deny.test:443") {
-            auto writer = co_await stream.stream({.status_ = ruvia::http_status::forbidden}).commit();
+            auto writer = co_await stream.response().stream({.status_ = ruvia::http_status::forbidden}).commit();
             if (!writer) {
                 co_return;
             }
@@ -231,15 +231,15 @@ ruvia::task<void> serve(ruvia::request_stream& stream) {
         }
         if (req.target() == "abort-deny.test:443") {
             auto up = unwrap_client(co_await stream.http_client().get("/abort-refusal-source").set_header("accept-encoding", "identity").send());
-            if (auto writer = co_await stream.stream({.status_ = up.status()}).commit()) {
+            if (auto writer = co_await stream.response().stream({.status_ = up.status()}).commit()) {
                 (void)co_await up.body().pipe_to(*writer);
             }
             refusal_returned = true;
             co_return;
         }
         if (req.target() == refused_authority || path == "/deny-stream" || req.target() == "pipe-deny.test:443") {
-            stream.response_overrides().header("x-denied", "yes");
-            EXPECT_THROW((void)stream.body_stream(), std::logic_error);
+            stream.response().overrides().header("x-denied", "yes");
+            EXPECT_THROW((void)stream.body().stream(), std::logic_error);
             if (req.target() == "pipe-deny.test:443") {
                 auto up = unwrap_client(co_await stream.http_client().get("/refusal-source").set_header("accept-encoding", "identity").send());
                 EXPECT_EQ(up.status(), ruvia::http_status::forbidden);
@@ -247,7 +247,7 @@ ruvia::task<void> serve(ruvia::request_stream& stream) {
                 refusal_returned = true;
                 co_return;
             }
-            auto writer = co_await stream.stream({.status_ = ruvia::http_status::forbidden}).commit();
+            auto writer = co_await stream.response().stream({.status_ = ruvia::http_status::forbidden}).commit();
             if (!writer) {
                 co_return;
             }
@@ -300,7 +300,7 @@ ruvia::task<void> serve(ruvia::request_stream& stream) {
         co_return;
     }
     if (path == "/abort" || path == "/pushed") {
-        auto writer = co_await stream.stream().commit();
+        auto writer = co_await stream.response().stream().commit();
         if (!writer) {
             co_return;
         }
@@ -315,44 +315,44 @@ ruvia::task<void> serve(ruvia::request_stream& stream) {
     std::vector<ruvia::http_header_view> hdrs;
     std::string adv_origin, tr_count;
     if (path == "/push") {
-        hdrs.emplace_back("x-push", stream.push({.scheme_ = req.scheme(), .authority_ = req.authority(), .target_ = "/pushed"}) ? "yes" : "no");
+        hdrs.emplace_back("x-push", stream.transport().push({.scheme_ = req.scheme(), .authority_ = req.authority(), .target_ = "/pushed"}) ? "yes" : "no");
     }
     if (path == "/advertise") {
         adv_origin = "https://" + std::string(req.authority());
         const std::array<std::string_view, 1> origins{adv_origin};
-        (void)stream.advertise_origins(origins);
+        (void)stream.transport().advertise_origins(origins);
         if (req.protocol_version() == ruvia::http_protocol_version::http2) {
-            (void)stream.advertise_alternative_service("h2=\":8443\"; ma=60");
+            (void)stream.transport().advertise_alternative_service("h2=\":8443\"; ma=60");
         }
         hdrs.emplace_back("x-advertised-origin", adv_origin);
     }
     if (path == "/upload-trailer") {
-        EXPECT_TRUE(stream.trailers().empty());
+        EXPECT_TRUE(stream.body().trailers().empty());
         const std::array hints{ruvia::http_header_view{"link", "</style.css>; rel=preload"}};
-        co_await stream.inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints, hints));
+        co_await stream.transport().inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints, hints));
     }
     const bool not_tunnel = co_await throws_as<std::logic_error>([&] {
         return stream.accept_tunnel();
     });
     std::string body;
-    while (auto ch = co_await stream.body_stream().read()) {
+    while (auto ch = co_await stream.body().stream().read()) {
         if (path == "/upload-trailer") {
-            EXPECT_TRUE(stream.trailers().empty());
+            EXPECT_TRUE(stream.body().trailers().empty());
         }
         body.append(reinterpret_cast<const char*>(ch->data()), ch->size());
     }
-    EXPECT_TRUE(stream.body_state().framing_ == init_body.framing_ && stream.body_state().content_length_ == init_body.content_length_ && stream.body_state().initial_end_stream_ == init_body.initial_end_stream_);
+    EXPECT_TRUE(stream.body().state().framing_ == init_body.framing_ && stream.body().state().content_length_ == init_body.content_length_ && stream.body().state().initial_end_stream_ == init_body.initial_end_stream_);
     if (path == "/upload-trailer") {
-        tr_count = std::to_string(stream.trailers().size());
-        hdrs.emplace_back("x-upload-checksum", stream.trailer("x-upload-checksum").value_or("missing"));
+        tr_count = std::to_string(stream.body().trailers().size());
+        hdrs.emplace_back("x-upload-checksum", stream.body().trailer("x-upload-checksum").value_or("missing"));
         hdrs.emplace_back("x-upload-trailers", tr_count);
     }
-    const auto cid = std::to_string(stream.connection().connection_id());
-    hdrs.emplace_back("x-early-data", stream.early_data() ? "yes" : "no");
+    const auto cid = std::to_string(stream.transport().connection().connection_id());
+    hdrs.emplace_back("x-early-data", stream.transport().early_data() ? "yes" : "no");
     hdrs.emplace_back("x-connection-id", cid);
     hdrs.emplace_back("x-not-a-tunnel", not_tunnel ? "yes" : "no");
     hdrs.emplace_back("content-type", "text/plain");
-    auto writer = co_await stream.stream({.headers_ = hdrs}).commit();
+    auto writer = co_await stream.response().stream({.headers_ = hdrs}).commit();
     if (!writer) {
         co_return;
     }
@@ -789,18 +789,18 @@ ruvia::task<void> run_body_wait_cancel_and_reset(asio::io_context& io, const ruv
         io,
         loop,
         {.request_stream_ = [&](ruvia::request_stream& req) -> ruvia::task<void> {
-        const auto init = req.body_state();
+        const auto init = req.body().state();
         const bool mux = req.request().protocol_version() != ruvia::http_protocol_version::http11;
         std::optional<ruvia::http_status_code> st;
         if (req.request().path() == "/survivor") {
             survivor_pending = true;
-            EXPECT_EQ(co_await read_all_text(req.body_stream()), "alive");
+            EXPECT_EQ(co_await read_all_text(req.body().stream()), "alive");
         } else if (req.request().path() == "/pending") {
             EXPECT_TRUE(init.framing_ == (mux ? ruvia::request_body_framing::multiplexed : ruvia::request_body_framing::chunked) && !init.content_length_ && init.initial_end_stream_ == (mux ? std::optional(false) : std::nullopt));
             pending = &req;
-            pending_conn = req.connection().connection_id();
+            pending_conn = req.transport().connection().connection_id();
             try {
-                (void)co_await req.body_stream().read({.stop_token_ = stop->token()});
+                (void)co_await req.body().stream().read({.stop_token_ = stop->token()});
                 ADD_FAILURE();
             } catch (const std::system_error& e) {
                 if (!reset_req) {
@@ -813,7 +813,7 @@ ruvia::task<void> run_body_wait_cancel_and_reset(asio::io_context& io, const ruv
                 }
             }
             pending = nullptr;
-            EXPECT_TRUE(req.body_state().framing_ == init.framing_ && req.body_state().initial_end_stream_ == init.initial_end_stream_);
+            EXPECT_TRUE(req.body().state().framing_ == init.framing_ && req.body().state().initial_end_stream_ == init.initial_end_stream_);
             if (reset_req) {
                 if (throw_after_reset) {
                     throw std::runtime_error("failure after explicit stream reset");
@@ -821,18 +821,18 @@ ruvia::task<void> run_body_wait_cancel_and_reset(asio::io_context& io, const ruv
                 co_return;
             }
             if (resume_body) {
-                EXPECT_EQ(co_await read_all_text(req.body_stream()), "resumed");
+                EXPECT_EQ(co_await read_all_text(req.body().stream()), "resumed");
             }
             st = ruvia::http_status::forbidden;
         } else {
             EXPECT_EQ(init.initial_end_stream_, mux ? std::optional(true) : std::nullopt);
             if (req.request().path() == "/cold") {
-                cold.emplace(req.body_stream().read());
+                cold.emplace(req.body().stream().read());
             }
         }
-        const auto cid = std::to_string(req.connection().connection_id());
+        const auto cid = std::to_string(req.transport().connection().connection_id());
         const std::array hdrs{ruvia::http_header_view{"x-connection-id", cid}};
-        co_await req.stream({.status_ = st, .headers_ = hdrs}).finish();
+        co_await req.response().stream({.status_ = st, .headers_ = hdrs}).finish();
     },
             .connection_failure_ = [&](const ruvia::connection_failure_record& rec) noexcept {
         try {

@@ -101,12 +101,21 @@ void db_installer::operator()(worker_capability_catalog& catalog) const {
     catalog.provide<detail::db_registry>(std::move(factory));
 }
 
+namespace detail {
+struct client_extension_access final {
+    template <typename host_type, typename client_type>
+    static void bind(host_type& target, const worker_ref& client_worker, std::string_view alias, const client_type& client) {
+        (void)target.bind_erased_client_extension(type_key<client_type>(), client_worker, alias, std::addressof(client));
+    }
+};
+}  // namespace detail
+
 void borrowed_db_installer::operator()(router& target) && {
-    target.bind_client_extension(client_->worker(), alias_.view(), *client_);
+    detail::client_extension_access::bind(target, client_->worker(), alias_.view(), *client_);
 }
 
 void borrowed_db_installer::operator()(test_app& target) && {
-    target.bind_client_extension(client_->worker(), alias_.view(), *client_);
+    detail::client_extension_access::bind(target, client_->worker(), alias_.view(), *client_);
 }
 
 }  // namespace ruvia

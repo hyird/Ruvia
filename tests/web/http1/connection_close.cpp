@@ -32,11 +32,11 @@ constexpr std::size_t large_response_bytes = std::size_t{4} * 1024 * 1024;
 
 class connection_close_routes final {
 public:
-    ruvia::task<ruvia::http_response> item(ruvia::buffered_context& c) {
-        co_return c.text("item");
+    ruvia::task<ruvia::http_response> item(ruvia::buffered_context&) {
+        co_return ruvia::response::text("item");
     }
-    ruvia::task<ruvia::http_response> large(ruvia::buffered_context& c) {
-        co_return c.text(std::string(large_response_bytes, 'L'));
+    ruvia::task<ruvia::http_response> large(ruvia::buffered_context&) {
+        co_return ruvia::response::text(std::string(large_response_bytes, 'L'));
     }
     ruvia::task<void> ws_close(ruvia::upgraded_context&, ruvia::websocket&) {
         co_return;

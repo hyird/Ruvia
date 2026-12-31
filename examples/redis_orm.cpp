@@ -55,20 +55,20 @@ public:
         auto users = ruvia::redis(c).repository<cached_user>(cached_user_mapping());
         const auto result_value = co_await users.insert(user_value, {.ttl_ = std::chrono::hours(1)});
         if (result_value.affected_entities() == 0) {
-            co_return c.error_response({.status_ = ruvia::http_status::conflict, .message_ = "user already exists"});
+            co_return ruvia::response::error({.status_ = ruvia::http_status::conflict, .message_ = "user already exists"});
         }
         cached_user_response response;
         fill(response, user_value);
-        co_return c.json(response, {.status_ = ruvia::http_status::created});
+        co_return ruvia::response::json(response, {.status_ = ruvia::http_status::created});
     }
     ruvia::task<ruvia::http_response> find(ruvia::buffered_context& c) {
         auto user_value = co_await ruvia::redis(c).repository<cached_user>(cached_user_mapping()).find_first({.where_ = cached_user::column<"id">() == c.request().param("id").value_or("")});
         if (!user_value) {
-            co_return c.error_response({.status_ = ruvia::http_status::not_found, .message_ = "user not found"});
+            co_return ruvia::response::error({.status_ = ruvia::http_status::not_found, .message_ = "user not found"});
         }
         cached_user_response response;
         fill(response, *user_value);
-        co_return c.json(response);
+        co_return ruvia::response::json(response);
     }
     ruvia::task<ruvia::http_response> adults(ruvia::buffered_context& c) {
         const ruvia::redis_find_options find_options{.where_ = cached_user::column<"age">() >= 18, .order_ = cached_user::column<"name">().asc(), .limit_ = 20};
@@ -79,7 +79,7 @@ public:
             auto& item = output.emplace_back();
             fill(item, user);
         }
-        co_return c.json(response);
+        co_return ruvia::response::json(response);
     }
 
 private:

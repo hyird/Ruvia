@@ -13,21 +13,21 @@ namespace route_conflict_tests {
 
 class route_conflict_controller final {
 public:
-    ruvia::task<ruvia::http_response> first(ruvia::buffered_context& c) {
-        co_return c.text("first");
+    ruvia::task<ruvia::http_response> first(ruvia::buffered_context&) {
+        co_return ruvia::response::text("first");
     }
-    ruvia::task<ruvia::http_response> second(ruvia::buffered_context& c) {
-        co_return c.text("second");
+    ruvia::task<ruvia::http_response> second(ruvia::buffered_context&) {
+        co_return ruvia::response::text("second");
     }
 };
 
 class route_encoded_duplicate_controller final {
 public:
-    ruvia::task<ruvia::http_response> first(ruvia::buffered_context& c) {
-        co_return c.text("first");
+    ruvia::task<ruvia::http_response> first(ruvia::buffered_context&) {
+        co_return ruvia::response::text("first");
     }
-    ruvia::task<ruvia::http_response> second(ruvia::buffered_context& c) {
-        co_return c.text("second");
+    ruvia::task<ruvia::http_response> second(ruvia::buffered_context&) {
+        co_return ruvia::response::text("second");
     }
 };
 
@@ -40,15 +40,15 @@ public:
 
 class route_dot_segment_controller final {
 public:
-    ruvia::task<ruvia::http_response> unreachable(ruvia::buffered_context& c) {
-        co_return c.text("unreachable");
+    ruvia::task<ruvia::http_response> unreachable(ruvia::buffered_context&) {
+        co_return ruvia::response::text("unreachable");
     }
 };
 
 class route_valid_controller final {
 public:
-    ruvia::task<ruvia::http_response> valid(ruvia::buffered_context& c) {
-        co_return c.text("valid");
+    ruvia::task<ruvia::http_response> valid(ruvia::buffered_context&) {
+        co_return ruvia::response::text("valid");
     }
 };
 

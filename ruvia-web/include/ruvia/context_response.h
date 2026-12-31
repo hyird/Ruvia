@@ -3,23 +3,27 @@
 #include <concepts>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_cookie.h"
+#include "ruvia/http_error.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_priority.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_status.h"
+#include "ruvia/outbound_bytes.h"
 #include "ruvia/response_send.h"
+#include "ruvia/validation_issue.h"
 
 namespace ruvia {
 
 class context;
-template <typename host_type>
-class request_exchange;
+class context_response;
+class request_stream_response;
 
 namespace detail {
 
@@ -80,9 +84,9 @@ public:
 
 private:
     friend class context;
+    friend class context_response;
+    friend class request_stream_response;
     friend struct detail::context_access;
-    template <typename host_type>
-    friend class request_exchange;
     enum class target_type : std::uint8_t { selected,
         policy };
     context_response_editor(context& owner, target_type target) noexcept :
@@ -103,13 +107,13 @@ struct static_file_response_options final {
     std::optional<bool> negotiate_precompressed_{};
 };
 
-// The file context::file() serves, read only by that call: UTF-8 text, or a
-// std::filesystem::path lvalue whose native string is used as is. Neither form
-// builds a std::filesystem::path per request; file() copies the native form
-// once before returning its task, NUL-terminating text (and widening it to
-// UTF-16 on Windows). Like borrowed_text, it refuses owning temporaries, so a
-// path assembled per request has to be named by the caller -- hoist it out of
-// the handler when it is fixed.
+// The file context_response::file() serves, read only by that call: UTF-8 text,
+// or a std::filesystem::path lvalue whose native string is used as is. Neither
+// form builds a std::filesystem::path per request; file() copies the native
+// form once before returning its task, NUL-terminating text (and widening it
+// to UTF-16 on Windows). Like borrowed_text, it refuses owning temporaries, so
+// a path assembled per request has to be named by the caller -- hoist it out
+// of the handler when it is fixed.
 class borrowed_file_path final {
 public:
     constexpr borrowed_file_path() noexcept = default;
@@ -161,10 +165,54 @@ struct readiness_response_options final {
     borrowed_text unavailable_reason_{"service is not ready"};
 };
 
-// The status is the probe's own (200, or 503 when unavailable); extra.status_
-// throws std::invalid_argument.
-[[nodiscard]] http_response make_health_response(response_options extra = {});
+// Stateless HTTP response factories. Independent of any request context so
+// handlers, services, middlewares, and unit tests construct responses directly.
+struct response final {
+    response() = delete;
 
-[[nodiscard]] http_response make_readiness_response(readiness_response_options options = {}, response_options extra = {});
+    // Body builders copy views, keep shared_bytes alive, take owned buffers
+    // and borrow static_text without copying.
+    [[nodiscard]] static http_response body(response_options options = {});
+    [[nodiscard]] static http_response body(outbound_bytes content, response_options options = {});
+    [[nodiscard]] static http_response body(static_text content, response_options options = {});
+    template <std::same_as<response_body_sequence> sequence_type>
+    [[nodiscard]] static http_response body(sequence_type&& content, response_options options = {}) {
+        auto result = body(options);
+        result.body(std::move(content));
+        return result;
+    }
+
+    // text/plain; charset=UTF-8 with X-Content-Type-Options: nosniff; a
+    // Content-Type or X-Content-Type-Options in options is kept.
+    [[nodiscard]] static http_response text(outbound_bytes content, response_options options = {});
+    [[nodiscard]] static http_response text(static_text content, response_options options = {});
+
+    template <json_serializable t_type>
+    [[nodiscard]] static http_response json(const t_type& value, response_options options = {}) {
+        return json_serialized(detail::serialize_json_value(value), options);
+    }
+    [[nodiscard]] static http_response json_raw(outbound_bytes content, response_options options = {});
+    [[nodiscard]] static http_response json_raw(static_text content, response_options options = {});
+
+    [[nodiscard]] static http_response html(outbound_bytes content, response_options options = {});
+    [[nodiscard]] static http_response html(static_text content, response_options options = {});
+
+    // The status comes from `options`; extra.status_ or a Location in
+    // extra.headers_ throws std::invalid_argument.
+    [[nodiscard]] static http_response redirect(redirect_response_options options, response_options extra = {});
+
+    // The status and Content-Type come from `info`; extra.status_ or a
+    // Content-Type in extra.headers_ throws std::invalid_argument.
+    [[nodiscard]] static http_response error(http_status_code status, response_options extra = {});
+    [[nodiscard]] static http_response error(http_error_view info, response_options extra = {});
+
+    // The status is the probe's own (200, or 503 when unavailable); extra.status_
+    // throws std::invalid_argument.
+    [[nodiscard]] static http_response health(response_options extra = {});
+    [[nodiscard]] static http_response readiness(readiness_response_options options = {}, response_options extra = {});
+
+private:
+    [[nodiscard]] static http_response json_serialized(std::string&& body_text, const response_options& options);
+};
 
 }  // namespace ruvia

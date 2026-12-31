@@ -42,6 +42,31 @@ inline constexpr bool is_form_field = is_form_scalar_or_text<t_type> || (is_ruvi
     return false;
 }());
 
+template <typename t_type, typename... ancestors>
+[[nodiscard]] consteval bool is_form_parsable_value_fn() noexcept {
+    using value_type = std::remove_cvref_t<t_type>;
+    if constexpr (is_form_scalar_or_text<value_type>) {
+        return true;
+    } else if constexpr (is_ruvia_array<value_type> || is_ruvia_boxed_array<value_type>) {
+        return is_form_parsable_value_fn<typename value_type::value_type, ancestors...>();
+    } else if constexpr (is_ruvia_map<value_type>) {
+        return is_form_parsable_value_fn<typename value_type::mapped_type, ancestors...>();
+    } else if constexpr (is_model<value_type>) {
+        if constexpr ((std::same_as<value_type, ancestors> || ...)) {
+            return true;
+        } else {
+            return []<typename... fields>(model_schema<fields...>) {
+                return (is_form_parsable_value_fn<typename fields::value_type, ancestors..., value_type>() && ...);
+            }(typename value_type::ruvia_model_schema_type{});
+        }
+    } else {
+        return false;
+    }
+}
+
+template <typename model_type>
+concept is_form_parsable_model = ruvia_model<model_type> && model_input_field<model_type> && is_form_parsable_value_fn<std::remove_cvref_t<model_type>>();
+
 struct request_fields_input final {
     std::span<const http_header_view> fields_;
     bool case_insensitive_names_{false};
@@ -155,7 +180,7 @@ enum class form_value_encoding : std::uint8_t {
     decoded,
 };
 
-[[nodiscard]] bool insert_form_bracket_entry(form_bracket_node& root, std::string_view key, std::string_view value, form_value_encoding encoding, form_parse_budget& budget);
+[[nodiscard]] bool insert_form_bracket_entry(form_bracket_node& root, std::string_view key, std::string_view value, form_value_encoding encoding, form_parse_budget& budget, bool case_insensitive_root = false);
 
 [[nodiscard]] std::optional<bool> parse_request_bool(std::string_view decoded) noexcept;
 
@@ -276,7 +301,7 @@ private:
                 if (!budget_.consume_scanned_token()) {
                     return false;
                 }
-                if (!insert_form_bracket_entry(root, field.name(), field.value(), form_value_encoding::decoded, budget_)) {
+                if (!insert_form_bracket_entry(root, field.name(), field.value(), form_value_encoding::decoded, budget_, input.case_insensitive_names_)) {
                     return false;
                 }
             }
@@ -414,7 +439,7 @@ private:
                     }
                     const model_path entry_path(path, entry.key_);
                     std::optional<mapped_type> parsed_elem;
-                    if (!parse_bracket_value<mapped_type, bytes_encoding::base64>(*entry.value_, parsed_elem, entry_path, depth + 1)) {
+                    if (!parse_bracket_value<mapped_type, bin_encoding>(*entry.value_, parsed_elem, entry_path, depth + 1)) {
                         return false;
                     }
                     if (parsed_elem) {
@@ -434,7 +459,7 @@ private:
                     }
                     const model_path entry_path(path, key_text);
                     std::optional<mapped_type> parsed_elem;
-                    if (!parse_bracket_value<mapped_type, bytes_encoding::base64>(*(*items)[i], parsed_elem, entry_path, depth + 1)) {
+                    if (!parse_bracket_value<mapped_type, bin_encoding>(*(*items)[i], parsed_elem, entry_path, depth + 1)) {
                         return false;
                     }
                     if (parsed_elem) {
@@ -757,7 +782,7 @@ struct form_model_codec<t_type> final {
 };
 
 template <ruvia_model t_type>
-    requires model_input_field<t_type>
+    requires detail::is_form_parsable_model<t_type>
 [[nodiscard]] tl::expected<t_type, model_parse_error> parse_form(std::string_view body, model_parse_options options = {}) {
     detail::validate_model_parse_options(options);
     return detail::form_model_parser<t_type>::parse(body, options);

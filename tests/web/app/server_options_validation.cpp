@@ -89,11 +89,11 @@ struct reentrant_target final {
     void operator()() const {}
     void operator()(const ruvia::access_log_record&) const noexcept {}
     void operator()(const ruvia::connection_failure_record&) const noexcept {}
-    ruvia::task<ruvia::http_response> operator()(ruvia::context& c, ruvia::http_error_view) const {
-        co_return c.text("error");
+    ruvia::task<ruvia::http_response> operator()(ruvia::context&, ruvia::http_error_view) const {
+        co_return ruvia::response::text("error");
     }
-    ruvia::task<ruvia::http_response> operator()(ruvia::context& c) const {
-        co_return c.text("not found");
+    ruvia::task<ruvia::http_response> operator()(ruvia::context&) const {
+        co_return ruvia::response::text("not found");
     }
 };
 
@@ -189,11 +189,11 @@ TEST(Ruvia, application_callbacks_and_hooks_retire_outside_lock_own_state_and_re
     EXPECT_THROW(app.add_stop_hook(ruvia::app_hook{}), std::invalid_argument);
     EXPECT_THROW(app.on_error(ruvia::http_error_handler{nullptr}), std::invalid_argument);
     EXPECT_THROW(app.on_not_found(ruvia::http_not_found_handler{nullptr}), std::invalid_argument);
-    app.add_start_hook([] {}).clear_start_hooks().add_stop_hook([] {}).clear_stop_hooks().on_error([](ruvia::context& c, ruvia::http_error_view info) -> ruvia::task<ruvia::http_response> {
-        co_return c.error_response(info);
+    app.add_start_hook([] {}).clear_start_hooks().add_stop_hook([] {}).clear_stop_hooks().on_error([](ruvia::context&, ruvia::http_error_view info) -> ruvia::task<ruvia::http_response> {
+        co_return ruvia::response::error(info);
     }).clear_error_handler()
-        .on_not_found([](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
-        co_return c.text("missing");
+        .on_not_found([](ruvia::context&) -> ruvia::task<ruvia::http_response> {
+        co_return ruvia::response::text("missing");
     }).clear_not_found_handler();
 }
 
@@ -272,13 +272,13 @@ template <int a, int b = 0>
 struct typed_header_mw final {
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) {
         co_await next();
-        c.edit_response().header(b == 0 ? (a == 0 ? "X-Plain" : "X-Config") : "X-Config-Pair", b == 0 ? (a == 0 ? "on" : (a == 2 ? "two" : "other")) : (a == 10 && b == 1000 ? "ok" : "bad"));
+        c.response().edit().header(b == 0 ? (a == 0 ? "X-Plain" : "X-Config") : "X-Config-Pair", b == 0 ? (a == 0 ? "on" : (a == 2 ? "two" : "other")) : (a == 10 && b == 1000 ? "ok" : "bad"));
     }
 };
 
 struct response_middleware final {
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next&) {
-        c.respond(c.text("returned by middleware", {.status_ = ruvia::http_status::accepted}));
+        c.response().set(ruvia::response::text("returned by middleware", {.status_ = ruvia::http_status::accepted}));
         co_return;
     }
 };
@@ -315,14 +315,14 @@ struct lifetime_middleware final {
 
 class configured_by_type_controller final {
 public:
-    ruvia::task<ruvia::http_response> one(ruvia::buffered_context& c) {
-        co_return c.text("one");
+    ruvia::task<ruvia::http_response> one(ruvia::buffered_context&) {
+        co_return ruvia::response::text("one");
     }
-    ruvia::task<ruvia::http_response> mixed(ruvia::buffered_context& c) {
-        co_return c.text("mixed");
+    ruvia::task<ruvia::http_response> mixed(ruvia::buffered_context&) {
+        co_return ruvia::response::text("mixed");
     }
     ruvia::task<ruvia::http_response> echo_body(ruvia::buffered_context& c) {
-        co_return c.response_body(co_await c.read_body_text_view());
+        co_return ruvia::response::body(co_await c.body().read_text());
     }
 };
 
@@ -340,8 +340,8 @@ void configured_by_type_routes(ruvia::routes& r) {
 
 class stacked_rate_limit_controller final {
 public:
-    ruvia::task<ruvia::http_response> limited(ruvia::buffered_context& c) {
-        co_return c.text("limited");
+    ruvia::task<ruvia::http_response> limited(ruvia::buffered_context&) {
+        co_return ruvia::response::text("limited");
     }
 };
 
@@ -377,9 +377,9 @@ TEST(Ruvia, route_rate_limits_error_handler_stacking_and_middleware_lifetime) {
         ruvia::test_app app;
         app.routes(configured_by_type_routes);
         int calls = 0;
-        app.on_error([&calls](ruvia::context& c, ruvia::http_error_view err) -> ruvia::task<ruvia::http_response> {
+        app.on_error([&calls](ruvia::context&, ruvia::http_error_view err) -> ruvia::task<ruvia::http_response> {
             ++calls;
-            auto r = c.text(err.code(), {.status_ = err.status()});
+            auto r = ruvia::response::text(err.code(), {.status_ = err.status()});
             r.header("Cache-Control", "public, max-age=60");
             co_return r;
         });
@@ -583,7 +583,7 @@ TEST(Ruvia, ocsp_stapling_selects_identity_and_replaces_certificate_status_pairs
     };
     ruvia::http_server_group srv(rt.loops_, [](const ruvia::worker_ref&) {
         return ruvia::http_server_callbacks{.request_stream_ = [](ruvia::request_stream& s) -> ruvia::task<void> {
-            if (auto writer = co_await s.stream().commit()) {
+            if (auto writer = co_await s.response().stream().commit()) {
                 co_await writer->write("ocsp");
                 co_await std::move(*writer).finish();
             }

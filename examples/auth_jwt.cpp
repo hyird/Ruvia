@@ -60,8 +60,8 @@ public:
         const auto token = authorization.status_ == ruvia::unique_lookup_status::found ? ruvia::extract_bearer_token(authorization.value_) : std::nullopt;
         if (!token) {
             // RFC 9110 15.5.2: a 401 names the scheme that would succeed.
-            c.response_overrides().header("WWW-Authenticate", "Bearer");
-            c.respond(c.error_response({.status_ = ruvia::http_status::unauthorized, .code_ = "missing_token", .message_ = "missing bearer token"}));
+            c.response().overrides().header("WWW-Authenticate", "Bearer");
+            c.response().set(ruvia::response::error({.status_ = ruvia::http_status::unauthorized, .code_ = "missing_token", .message_ = "missing bearer token"}));
             co_return;
         }
 
@@ -70,8 +70,8 @@ public:
         auto verified = ruvia::verify_jwt(verify_options(*token));
         if (!verified.has_value()) {
             // RFC 6750 3.1: a presented but unusable token is invalid_token.
-            c.response_overrides().header("WWW-Authenticate", R"(Bearer error="invalid_token")");
-            c.respond(c.error_response({.status_ = ruvia::http_status::unauthorized, .code_ = "invalid_token", .message_ = "invalid bearer token"}));
+            c.response().overrides().header("WWW-Authenticate", R"(Bearer error="invalid_token")");
+            c.response().set(ruvia::response::error({.status_ = ruvia::http_status::unauthorized, .code_ = "invalid_token", .message_ = "invalid bearer token"}));
             co_return;
         }
 
@@ -90,7 +90,7 @@ public:
     ruvia::task<ruvia::http_response> token(ruvia::buffered_context& c) {
         auto options = sign_options();
         options.subject_ = c.request().query("sub").value_or("example-user");
-        co_return c.text(ruvia::sign_jwt(options));
+        co_return ruvia::response::text(ruvia::sign_jwt(options));
     }
 
     // The middleware published the verified identity as request state; the
@@ -101,7 +101,7 @@ public:
         reply.append("authenticated as ");
         reply.append(user_value.subject_);
         reply.push_back('\n');
-        co_return c.text(std::move(reply));
+        co_return ruvia::response::text(std::move(reply));
     }
 };
 

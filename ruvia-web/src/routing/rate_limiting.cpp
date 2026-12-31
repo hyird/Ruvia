@@ -353,7 +353,7 @@ std::optional<rate_limit_decision> check_route_rate_limit(context& context_value
         return id == 0 ? fallback_route_scope : id;
     }();
     const rate_limit_scope scope{.route_ = route, .rule_ = reinterpret_cast<std::uintptr_t>(declaration)};
-    return limiter->admit(scope, context_value.connection().client().address(), rule, rate_limit_instant(context_access::rate_limit_arrival(context_value)));
+    return limiter->admit(scope, context_value.transport().connection().client().address(), rule, rate_limit_instant(context_access::rate_limit_arrival(context_value)));
 }
 
 namespace {

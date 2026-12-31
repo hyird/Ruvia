@@ -427,9 +427,9 @@ private:
         } else if constexpr (std::same_as<result, http_response>) {
             co_return invoke_with_models(fn, c, requested_list{});
         } else if constexpr (unwrapped_task<result>::is_task) {
-            co_return c.json(co_await invoke_with_models(fn, c, requested_list{}));
+            co_return response::json(co_await invoke_with_models(fn, c, requested_list{}));
         } else {
-            co_return c.json(invoke_with_models(fn, c, requested_list{}));
+            co_return response::json(invoke_with_models(fn, c, requested_list{}));
         }
     }
 

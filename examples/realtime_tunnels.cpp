@@ -28,8 +28,8 @@ namespace ruvia::examples::realtime_tunnels_example {
 
 class realtime_controller final {
 public:
-    ruvia::task<ruvia::http_response> health(ruvia::buffered_context& c) {
-        co_return c.text("ready\n");
+    ruvia::task<ruvia::http_response> health(ruvia::buffered_context&) {
+        co_return ruvia::response::text("ready\n");
     }
 
     ruvia::task<void> ws_echo(ruvia::upgraded_context&, ruvia::websocket& ws) {

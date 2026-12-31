@@ -183,7 +183,7 @@ public:
     ruvia::task<void> stream(ruvia::stream_context& c) {
         const bool with_trailers = c.request().query("end") != "data";
         const std::array headers{ruvia::http_header_view{"Trailer", "X-Finished"}};
-        auto output = co_await c.stream_text({.headers_ = with_trailers ? std::span<const ruvia::http_header_view>(headers) : std::span<const ruvia::http_header_view>{}}).commit();
+        auto output = co_await c.response().stream_text({.headers_ = with_trailers ? std::span<const ruvia::http_header_view>(headers) : std::span<const ruvia::http_header_view>{}}).commit();
         if (!output) {
             throw std::logic_error("expected an open response body");
         }

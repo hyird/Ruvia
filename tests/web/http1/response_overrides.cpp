@@ -52,7 +52,7 @@ std::vector<access_entry> take_access_entries() {
 class connect_denying_mw final {
 public:
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next&) {
-        co_await c.respond_error({.status_ = ruvia::http_status::forbidden, .message_ = "denied"});
+        co_await c.response().respond_error({.status_ = ruvia::http_status::forbidden, .message_ = "denied"});
     }
 };
 
@@ -102,13 +102,13 @@ public:
         try {
             co_await next();
         } catch (...) {
-            if (c.committed()) {
+            if (c.response().committed()) {
                 throw;
             }
             convert = true;
         }
         if (convert) {
-            co_await c.respond_error({.status_ = ruvia::http_status::internal_server_error, .message_ = "converted"});
+            co_await c.response().respond_error({.status_ = ruvia::http_status::internal_server_error, .message_ = "converted"});
         }
     }
 };
@@ -118,22 +118,22 @@ public:
     ruvia::task<void> stream(ruvia::stream_context& c) {
         if (c.request().query("fail").has_value()) {
             const std::array h{ruvia::http_header_view{"Content-Range", "bytes 0-2/10"}};
-            (void)c.stream({.headers_ = h});
+            (void)c.response().stream({.headers_ = h});
             auto err = [&c] {
                 const std::string val = "owned before the error task starts";
                 const std::array extra{ruvia::http_header_view{"X-Error", val}, ruvia::http_header_view{"X-Reason", "conflict"}};
-                return c.respond_error({.status_ = ruvia::http_status::conflict}, {.headers_ = extra});
+                return c.response().respond_error({.status_ = ruvia::http_status::conflict}, {.headers_ = extra});
             }();
             co_await std::move(err);
             co_return;
         }
-        if (auto writer = co_await c.stream().commit()) {
+        if (auto writer = co_await c.response().stream().commit()) {
             co_await writer->write("chunk");
         }
     }
     ruvia::task<void> stream_fail_after_commit(ruvia::stream_context& c) {
-        auto out = co_await c.stream_text().commit();
-        if (!out || !c.committed()) {
+        auto out = co_await c.response().stream_text().commit();
+        if (!out || !c.response().committed()) {
             co_return;
         }
         co_await out->write("partial");
@@ -141,17 +141,17 @@ public:
     }
     ruvia::task<void> head_loop(ruvia::stream_context& c) {
         const auto status = c.request().query("not-modified").has_value() ? std::optional(ruvia::http_status::not_modified) : std::nullopt;
-        auto out = co_await c.stream_text({.status_ = status}).commit();
-        head_loop_ok = !out && c.committed() && !c.stop_token().stop_requested();
+        auto out = co_await c.response().stream_text({.status_ = status}).commit();
+        head_loop_ok = !out && c.response().committed() && !c.stop_token().stop_requested();
         if (out) {
             co_await std::move(*out).finish();
         }
     }
     ruvia::task<void> head_read_after_write(ruvia::stream_context& c) {
-        if (auto out = co_await c.stream_text().commit()) {
+        if (auto out = co_await c.response().stream_text().commit()) {
             co_await out->write("first");
         }
-        const auto body = co_await c.read_body_text_view();
+        const auto body = co_await c.body().read_text();
         {
             std::lock_guard lock(raw_body_mutex);
             read_after_write_body.assign(body);
@@ -160,7 +160,7 @@ public:
     }
     ruvia::task<void> trailer_stream(ruvia::stream_context& c) {
         const std::array th{ruvia::http_header_view{"Trailer", "X-Complete"}};
-        auto out = co_await c.stream_text({.headers_ = th}).commit();
+        auto out = co_await c.response().stream_text({.headers_ = th}).commit();
         if (!out) {
             co_return;
         }
@@ -168,8 +168,8 @@ public:
         const std::array trailers{ruvia::http_header_view{"X-Complete", "yes"}};
         co_await std::move(*out).finish(trailers);
     }
-    ruvia::task<ruvia::http_response> plain(ruvia::buffered_context& c) {
-        co_return c.text("plain");
+    ruvia::task<ruvia::http_response> plain(ruvia::buffered_context&) {
+        co_return ruvia::response::text("plain");
     }
     ruvia::task<void> websocket(ruvia::upgraded_context&, ruvia::websocket&) {
         co_return;
@@ -219,9 +219,9 @@ TEST(Ruvia, cors_middleware_enforces_one_dynamic_decision_at_stream_commit) {
             return origin == "https://app.test";
         });
         routes.get("/stream", [](ruvia::stream_context& c) -> ruvia::task<void> {
-            c.response_overrides().header("Access-Control-Allow-Origin", "*");
-            c.response_overrides().header("Access-Control-Allow-Credentials", "true");
-            if (auto writer = co_await c.stream().commit()) {
+            c.response().overrides().header("Access-Control-Allow-Origin", "*");
+            c.response().overrides().header("Access-Control-Allow-Credentials", "true");
+            if (auto writer = co_await c.response().stream().commit()) {
                 co_await writer->write("data");
             }
         });

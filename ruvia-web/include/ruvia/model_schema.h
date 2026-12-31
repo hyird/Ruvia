@@ -1847,21 +1847,18 @@ template <std::size_t n>
 }  // namespace ruvia
 
 // Field options & codecs.
-// External-linkage constant default/initial providers (no anonymous closure
-// type, avoiding cross-TU ODR/subobject-linkage issues in headers). Supports
-// scalars, enums, nullptr, and string literals.
+// External-linkage default/initial providers (no anonymous closure types,
+// avoiding cross-TU ODR/subobject-linkage issues in headers).
+// - RUVIA_DEFAULT_VALUE / RUVIA_INITIAL_VALUE: constant scalars, enums, nullptr, string literals.
+// - RUVIA_DEFAULT_FN / RUVIA_INITIAL_FN: named external-linkage provider function or structural functor.
 #define RUVIA_DEFAULT_VALUE(value) \
     ::ruvia::field_default<::ruvia::detail::make_constant_default_provider(value)>
+#define RUVIA_DEFAULT_FN(fn) \
+    ::ruvia::field_default<(fn)>
 #define RUVIA_INITIAL_VALUE(value) \
     ::ruvia::field_initial<::ruvia::detail::make_constant_default_provider(value)>
-#define RUVIA_DEFAULT(value)      \
-    ::ruvia::field_default<[]() { \
-        return value;             \
-    }>
-#define RUVIA_INITIAL(value)      \
-    ::ruvia::field_initial<[]() { \
-        return value;             \
-    }>
+#define RUVIA_INITIAL_FN(fn) \
+    ::ruvia::field_initial<(fn)>
 #define RUVIA_NULLABLE ::ruvia::field_nullable
 #define RUVIA_OMIT_EMPTY ::ruvia::field_omit_empty
 #define RUVIA_EMIT_NULL ::ruvia::field_emit_null
@@ -1873,12 +1870,9 @@ template <std::size_t n>
 #define RUVIA_ALIAS(...) ::ruvia::field_aliases<__VA_ARGS__>
 
 // Model-level options inside RUVIA_MODEL(...).
+// `fn` must be an external-linkage function or structural callable (no anonymous lambda NTTP).
 #define RUVIA_MODEL_NAMING(convention) ::ruvia::model_naming_option<convention>
-#define RUVIA_MODEL_VALIDATE(fn)                                        \
-    ::ruvia::model_validate_option<                                     \
-        [](const auto& ruvia_model_self, auto& ruvia_model_validator) { \
-        (fn)(ruvia_model_self, ruvia_model_validator);                  \
-    }>
+#define RUVIA_MODEL_VALIDATE(fn) ::ruvia::model_validate_option<(fn)>
 
 // Field declarations.
 #define RUVIA_REQUIRED_FIELD(field, type, ...) ::ruvia::required_field<::ruvia::fixed_string{#field}, type __VA_OPT__(, ) __VA_ARGS__>

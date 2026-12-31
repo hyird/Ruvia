@@ -73,29 +73,29 @@ std::unique_ptr<ruvia::static_root_snapshot> empty_root;
 class file_routes final {
 public:
     ruvia::task<ruvia::http_response> file(ruvia::buffered_context& c) {
-        auto r = co_await c.file({.path_ = file_path()});
+        auto r = co_await c.response().file({.path_ = file_path()});
         r.header("x-file-backed", r.file_body() ? "yes" : "no");
         co_return r;
     }
     ruvia::task<ruvia::http_response> mutated_file(ruvia::buffered_context& c) {
         const auto p = mutated_file_path(c.request().param("name").value_or(""));
-        co_return co_await c.file({.path_ = p});
+        co_return co_await c.response().file({.path_ = p});
     }
     ruvia::task<ruvia::http_response> mutated_empty(ruvia::buffered_context& c) {
         const auto path = empty_directory() / "body.bin";
         std::ofstream(path, std::ios::binary | std::ios::trunc);
-        auto r = co_await c.file({.path_ = path});
+        auto r = co_await c.response().file({.path_ = path});
         std::ofstream(path, std::ios::binary | std::ios::trunc) << "changed";
         co_return r;
     }
     ruvia::task<ruvia::http_response> indexed_empty(ruvia::buffered_context& c) {
-        co_return co_await c.static_file(*empty_root, {.relative_path_ = "body.bin"});
+        co_return co_await c.response().static_file(*empty_root, {.relative_path_ = "body.bin"});
     }
-    ruvia::task<ruvia::http_response> ok_text(ruvia::buffered_context& c) {
-        co_return c.text("alive");
+    ruvia::task<ruvia::http_response> ok_text(ruvia::buffered_context&) {
+        co_return ruvia::response::text("alive");
     }
-    ruvia::task<ruvia::http_response> buffered(ruvia::buffered_context& c) {
-        co_return c.text(buffered_body);
+    ruvia::task<ruvia::http_response> buffered(ruvia::buffered_context&) {
+        co_return ruvia::response::text(buffered_body);
     }
 };
 
@@ -263,27 +263,27 @@ TEST(Ruvia, http2_awaited_file_waits_for_end_stream_and_fails_on_cancel_or_mutat
         routes.get("/send/:case", [&cancel, &sent, &cancelled, &changed](ruvia::stream_context& c) -> ruvia::task<void> {
             const auto mode = c.request().param("case").value_or("");
             if (mode == "credit") {
-                auto writer = co_await c.stream().commit();
+                auto writer = co_await c.response().stream().commit();
                 EXPECT_EQ(co_await writer->wait_writable(), 3U);
                 co_await writer->write("abc");
                 EXPECT_EQ(co_await writer->wait_writable(), 1U);
-                const auto progress = c.send_progress();
+                const auto progress = c.response().send_progress();
                 EXPECT_TRUE(progress.state_ == ruvia::response_send_state::sending && progress.body_bytes_ == 3 && progress.first_body_micros_);
                 co_await std::move(*writer).finish();
                 co_return;
             }
             try {
-                const auto result = co_await c.send_file({.path_ = file_path()}, {}, {.stop_token_ = mode == "stop" ? cancel.token() : ruvia::stop_token{}});
+                const auto result = co_await c.response().send_file({.path_ = file_path()}, {}, {.stop_token_ = mode == "stop" ? cancel.token() : ruvia::stop_token{}});
                 EXPECT_TRUE(mode == "ok" && result.status_ == ruvia::http_status::ok && result.body_bytes_ == file_size);
                 sent = true;
             } catch (const std::system_error& e) {
                 EXPECT_TRUE(mode == "stop" && e.code() == std::errc::operation_canceled);
-                const auto progress = c.send_progress();
+                const auto progress = c.response().send_progress();
                 EXPECT_TRUE(progress.state_ == ruvia::response_send_state::failed && progress.expected_body_bytes_ == file_size && progress.body_bytes_ == 0 && !progress.first_body_micros_);
                 cancelled = true;
             } catch (const ruvia::http_protocol_error& e) {
                 EXPECT_TRUE(mode == "change" && e.code() == "file_read_failed");
-                const auto progress = c.send_progress();
+                const auto progress = c.response().send_progress();
                 EXPECT_TRUE(progress.state_ == ruvia::response_send_state::failed && progress.expected_body_bytes_ == file_size && progress.body_bytes_ == 7 && progress.first_body_micros_);
                 changed = true;
             }

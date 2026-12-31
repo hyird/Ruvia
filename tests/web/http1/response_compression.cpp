@@ -75,10 +75,10 @@ public:
     }
     ruvia::task<ruvia::http_response> body(ruvia::buffered_context& c) {
         const auto sz = c.request().query("sz").value_or("small");
-        co_return c.text(sz == "large" ? std::string_view(large_body) : (sz == "tiny" ? std::string_view("hello") : std::string_view(small_body)));
+        co_return ruvia::response::text(sz == "large" ? std::string_view(large_body) : (sz == "tiny" ? std::string_view("hello") : std::string_view(small_body)));
     }
     ruvia::task<ruvia::http_response> policy(ruvia::buffered_context& c) {
-        auto r = c.text(std::string_view(small_body));
+        auto r = ruvia::response::text(std::string_view(small_body));
         const auto kind = c.request().query("k").value_or("");
         if (kind == "digest") {
             r.header("Content-Digest", "sha-256=:AAAA:");
@@ -94,17 +94,17 @@ public:
         }
         co_return r;
     }
-    ruvia::task<ruvia::http_response> head_declared(ruvia::buffered_context& c) {
+    ruvia::task<ruvia::http_response> head_declared(ruvia::buffered_context&) {
         const auto len = std::to_string(small_body.size());
         const std::array h{ruvia::http_header_view{"Content-Length", len}};
-        co_return c.text("", {.headers_ = h});
+        co_return ruvia::response::text("", {.headers_ = h});
     }
-    ruvia::task<ruvia::http_response> empty_get(ruvia::buffered_context& c) {
+    ruvia::task<ruvia::http_response> empty_get(ruvia::buffered_context&) {
         const std::array h{ruvia::http_header_view{"ETag", "\"empty-v1\""}};
-        co_return c.text("", {.headers_ = h});
+        co_return ruvia::response::text("", {.headers_ = h});
     }
     ruvia::task<ruvia::http_response> custom_coding(ruvia::buffered_context& c) {
-        auto r = c.text("custom-encoded-payload");
+        auto r = ruvia::response::text("custom-encoded-payload");
         ruvia::http_accepted_encoding_quality q;
         q.update(c.request().header("Accept-Encoding").value_or(""), "x-custom");
         if (q.accepts(false)) {
@@ -122,13 +122,13 @@ public:
                 EXPECT_EQ(e.code(), std::errc::timed_out);
             }
         };
-        co_await expect_to(c.read_body_text_view(exp));
-        const auto bytes = co_await c.read_body_bytes_view();
-        const auto text = co_await c.read_body_text_view();
-        co_await expect_to(c.read_body(exp));
-        const auto owned = co_await c.read_body();
+        co_await expect_to(c.body().read_text(exp));
+        const auto bytes = co_await c.body().read_bytes();
+        const auto text = co_await c.body().read_text();
+        co_await expect_to(c.body().read_string(exp));
+        const auto owned = co_await c.body().read_string();
         EXPECT_TRUE(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()) == text && owned == text);
-        co_return c.text(text);
+        co_return ruvia::response::text(text);
     }
 #if defined(RUVIA_ENABLE_HTTP2)
     ruvia::task<ruvia::http_response> read_overlapping(ruvia::buffered_context& ctx) {
@@ -144,7 +144,7 @@ public:
         ruvia::task_group reads(ctx.worker());
         reads.spawn([](ruvia::context& c, ruvia::stop_token tok) -> ruvia::task<void> {
             try {
-                (void)co_await c.read_body_bytes_view({.stop_token_ = std::move(tok)});
+                (void)co_await c.body().read_bytes({.stop_token_ = std::move(tok)});
                 ADD_FAILURE();
             } catch (const std::system_error& e) {
                 EXPECT_EQ(e.code(), std::errc::operation_canceled);
@@ -152,7 +152,7 @@ public:
         }(ctx, stop.token()));
         bool rejected = false;
         try {
-            (void)co_await ctx.read_body({.timeout_ = 100ms});
+            (void)co_await ctx.body().read_string({.timeout_ = 100ms});
         } catch (const std::logic_error&) {
             rejected = true;
         }
@@ -160,10 +160,10 @@ public:
         co_await reads.join();
         unblock.set_value();
         EXPECT_TRUE(rejected);
-        const auto text = co_await ctx.read_body_text_view();
-        const auto bytes = co_await ctx.read_body_bytes_view();
+        const auto text = co_await ctx.body().read_text();
+        const auto bytes = co_await ctx.body().read_bytes();
         EXPECT_EQ(bytes.data(), reinterpret_cast<const std::byte*>(text.data()));
-        co_return ctx.text(text);
+        co_return ruvia::response::text(text);
     }
 #endif
     ruvia::task<void> stream(ruvia::stream_context& c) {
@@ -171,7 +171,7 @@ public:
         const auto len = std::to_string(small_body.size());
         const std::array cl_h{ruvia::http_header_view{"Content-Length", len}};
         const std::array ce_h{ruvia::http_header_view{"Content-Encoding", "x-custom"}};
-        auto w = co_await (mode == "cl" ? c.stream_text({.headers_ = cl_h}) : (mode == "custom" ? c.stream_text({.headers_ = ce_h}) : c.stream_text())).commit();
+        auto w = co_await (mode == "cl" ? c.response().stream_text({.headers_ = cl_h}) : (mode == "custom" ? c.response().stream_text({.headers_ = ce_h}) : c.response().stream_text())).commit();
         if (!w) {
             co_return;
         }
@@ -191,13 +191,13 @@ public:
     }
     ruvia::task<ruvia::http_response> file(ruvia::buffered_context& c) {
         const auto p = file_dir() / "file.txt";
-        co_return co_await c.file({.path_ = p});
+        co_return co_await c.response().file({.path_ = p});
     }
     ruvia::task<ruvia::http_response> static_file(ruvia::buffered_context& c) {
-        co_return co_await c.static_file(*resident_root, {.relative_path_ = "resident.txt"});
+        co_return co_await c.response().static_file(*resident_root, {.relative_path_ = "resident.txt"});
     }
     ruvia::task<ruvia::http_response> coded_static(ruvia::buffered_context& c) {
-        co_return co_await c.static_file(*coded_root, {.relative_path_ = "asset.txt"});
+        co_return co_await c.response().static_file(*coded_root, {.relative_path_ = "asset.txt"});
     }
 };
 
@@ -330,7 +330,7 @@ TEST(Ruvia, http1_awaited_shared_response_counts_the_encoded_body) {
         [&sent](ruvia::router& routes) {
         routes.get("/cached", [&sent](ruvia::stream_context& c) -> ruvia::task<void> {
             auto cache = std::make_shared<const std::string>(large_body + large_body);
-            sent = co_await c.send(c.text(std::move(cache)));
+            sent = co_await c.response().send(ruvia::response::text(std::move(cache)));
         });
     },
         {.server_ = compressing_server(), .workers_ = {.loop_count_ = 1, .blocking_pool_ = &blocking}});

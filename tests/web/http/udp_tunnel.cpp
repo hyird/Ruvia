@@ -90,16 +90,16 @@ public:
     ruvia::task<ruvia::http_response> take_retained(ruvia::buffered_context& c) {
         auto& r = c.worker_state<retained_results>();
         if (r.capsule_) {
-            auto resp = c.text(r.cold_expired_ && r.capsule_->type() == 42 ? r.capsule_->text() : std::string_view("invalid"));
+            auto resp = ruvia::response::text(r.cold_expired_ && r.capsule_->type() == 42 ? r.capsule_->text() : std::string_view("invalid"));
             r.capsule_.reset();
             co_return resp;
         }
         if (r.datagram_) {
-            auto resp = c.text(r.datagram_->text());
+            auto resp = ruvia::response::text(r.datagram_->text());
             r.datagram_.reset();
             co_return resp;
         }
-        co_return c.text("empty");
+        co_return ruvia::response::text("empty");
     }
     ruvia::task<void> dynamic(ruvia::upgraded_context& c, ruvia::http_tunnel& raw) {
         c.worker_state<std::shared_ptr<udp_obs>>()->dyn_ = true;
@@ -149,8 +149,8 @@ public:
             throw;
         }
     }
-    ruvia::task<ruvia::http_response> sibling(ruvia::buffered_context& c) {
-        co_return c.text("sibling");
+    ruvia::task<ruvia::http_response> sibling(ruvia::buffered_context&) {
+        co_return ruvia::response::text("sibling");
     }
 };
 

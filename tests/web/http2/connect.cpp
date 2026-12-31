@@ -61,8 +61,8 @@ public:
 
 ruvia::task<ruvia::http_response> answer_rejected_expectation(ruvia::context& c, ruvia::http_error_view error) {
     (void)co_await ruvia::sleep_for(c.worker(), 150ms);
-    const auto body = co_await c.read_body_text_view();
-    co_return c.text("body=" + std::to_string(body.size()), {.status_ = error.status()});
+    const auto body = co_await c.body().read_text();
+    co_return ruvia::response::text("body=" + std::to_string(body.size()), {.status_ = error.status()});
 }
 
 [[maybe_unused]] const bool expect_reg = [] {
@@ -117,34 +117,34 @@ public:
     ruvia::task<ruvia::http_response> slow_upload(ruvia::buffered_context& c) {
         (void)co_await ruvia::sleep_for(c.worker(), 150ms);
         std::size_t n = 0;
-        while (auto chunk = co_await c.body_stream().read_text()) {
+        while (auto chunk = co_await c.body().stream().read_text()) {
             n += chunk->size();
         }
-        co_return c.text(std::to_string(n));
+        co_return ruvia::response::text(std::to_string(n));
     }
-    ruvia::task<ruvia::http_response> after(ruvia::buffered_context& c) {
-        co_return c.text("sibling");
+    ruvia::task<ruvia::http_response> after(ruvia::buffered_context&) {
+        co_return ruvia::response::text("sibling");
     }
-    ruvia::task<ruvia::http_response> expect_rejected(ruvia::buffered_context& c) {
-        co_return c.text("unreachable");
+    ruvia::task<ruvia::http_response> expect_rejected(ruvia::buffered_context&) {
+        co_return ruvia::response::text("unreachable");
     }
     ruvia::task<void> late_fin_websocket(ruvia::upgraded_context&, ruvia::websocket&) {
         co_return;
     }
     ruvia::task<ruvia::http_response> prio_idle(ruvia::buffered_context& c) {
         c.worker_state<std::shared_ptr<connect_obs>>()->seen_urgency_ = static_cast<int>(c.request().priority().urgency_.value());
-        co_return c.text("ok");
+        co_return ruvia::response::text("ok");
     }
     ruvia::task<ruvia::http_response> push_parent_cancel(ruvia::buffered_context& c) {
-        (void)c.push({.method_ = "GET", .scheme_ = "http", .authority_ = "localhost", .target_ = "/pushed-buffered-cancel"});
-        co_return c.text("parent");
+        (void)c.transport().push({.method_ = "GET", .scheme_ = "http", .authority_ = "localhost", .target_ = "/pushed-buffered-cancel"});
+        co_return ruvia::response::text("parent");
     }
     ruvia::task<ruvia::http_response> pushed_buffered_cancel(ruvia::buffered_context& c) {
         auto& o = *c.worker_state<std::shared_ptr<connect_obs>>();
         while (o.hold_push_) {
             (void)co_await ruvia::sleep_for(c.worker(), 1ms, c.stop_token());
         }
-        co_return c.text("pushed-body");
+        co_return ruvia::response::text("pushed-body");
     }
 };
 

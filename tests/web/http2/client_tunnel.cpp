@@ -112,8 +112,8 @@ public:
         co_await tunnel.write(rejected == 3 ? std::string_view("rejected") : std::string_view("accepted"));
         co_await tunnel.finish();
     }
-    ruvia::task<ruvia::http_response> sibling(ruvia::buffered_context& c) {
-        co_return c.text("sibling");
+    ruvia::task<ruvia::http_response> sibling(ruvia::buffered_context&) {
+        co_return ruvia::response::text("sibling");
     }
 };
 
@@ -440,7 +440,7 @@ TEST(Ruvia, http2_tunnel_held_read_views_count_against_inbound_budgets) {
                 loop,
                 {.request_stream_ = [&](ruvia::request_stream& req) -> ruvia::task<void> {
                 if (!req.tunnel_requested()) {
-                    req.respond(req.text("barrier"));
+                    req.response().set(ruvia::response::text("barrier"));
                     co_return;
                 }
                 ++entered;

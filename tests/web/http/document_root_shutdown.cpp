@@ -23,7 +23,7 @@ public:
             held_request_started.store(true, std::memory_order_release);
             if (co_await ruvia::sleep_for(c.worker(), 1h, c.stop_token()) == ruvia::sleep_status::cancelled) {
                 held_request_cancelled.store(true, std::memory_order_release);
-                c.respond(c.text("cancelled"));
+                c.response().set(ruvia::response::text("cancelled"));
                 co_return;
             }
         }

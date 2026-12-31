@@ -32,8 +32,8 @@ void run_io_worker(ruvia::blocking_pool* pool = nullptr) {
 }
 
 ruvia::task<void> answer(ruvia::request_stream& stream) {
-    const auto body = co_await read_all_text(stream.body_stream());
-    if (auto writer = co_await stream.stream().commit()) {
+    const auto body = co_await read_all_text(stream.body().stream());
+    if (auto writer = co_await stream.response().stream().commit()) {
         co_await writer->write(body.empty() ? std::string_view("independent") : std::string_view(body));
         co_await std::move(*writer).finish();
     }
@@ -164,7 +164,7 @@ ruvia::task<void> run_staging_runtime_addition_and_trusted_proxies(asio::io_cont
     asio::ip::tcp::acceptor busy(io, {asio::ip::address_v4::loopback(), 0});
     const ruvia::test::tls_identity id("localhost", "DNS:localhost,IP:127.0.0.1");
     const auto proxy_cb = [](ruvia::request_stream& s) -> ruvia::task<void> {
-        s.respond(s.text(std::string(s.connection().client().address().to_string()) + (s.connection().via_trusted_proxy() ? ":proxy:" : ":direct:") + (s.connection().scheme() == ruvia::http_scheme::https ? "https" : "http")));
+        s.response().set(ruvia::response::text(std::string(s.transport().connection().client().address().to_string()) + (s.transport().connection().via_trusted_proxy() ? ":proxy:" : ":direct:") + (s.transport().connection().scheme() == ruvia::http_scheme::https ? "https" : "http")));
         co_return;
     };
     ruvia::http_server server(loop, {.request_stream_ = proxy_cb}), proxy_server(loop, {.request_stream_ = proxy_cb});
@@ -354,9 +354,9 @@ ruvia::task<void> run_utf8_target_policy(asio::io_context& io, const ruvia::even
             ruvia::http_response redir;
             redir.status(ruvia::http_status::found);
             redir.header("Location", redir_dst);
-            s.respond(std::move(redir));
+            s.response().set(std::move(redir));
         } else {
-            s.respond(s.text(std::string(s.request().target())));
+            s.response().set(ruvia::response::text(std::string(s.request().target())));
         }
         co_return;
     }},
@@ -404,7 +404,7 @@ ruvia::task<void> run_worker_only_blocking_cancellation(asio::io_context& io, co
             return 1;
         }, static_cast<ruvia::blocking_cancellation>(99)),
             std::invalid_argument);
-        (void)co_await c.stream().commit();
+        (void)co_await c.response().stream().commit();
         const auto cb = c.stop_token().register_callback([&]() noexcept {
             if (worker.is_current()) {
                 req_cancelled.notify();
@@ -443,7 +443,7 @@ ruvia::task<void> run_worker_only_blocking_cancellation(asio::io_context& io, co
             shut_saw_stop.store(s.worker_stop_token().stop_requested() && res.status() == ruvia::blocking_status::cancelled, std::memory_order_release);
             shut_cancelled.notify();
         } else {
-            s.respond(s.text("ok"));
+            s.response().set(ruvia::response::text("ok"));
         }
     }});
     server.append_listener(plain_cfg(port.endpoint().port()));
@@ -618,9 +618,9 @@ using request_stream_test::throws_as;
 using ruvia::http_client_test::unwrap_client;
 
 template <typename root_t>
-concept accepts_static_root = requires(ruvia::request_stream& s, root_t&& r) { s.static_file(std::forward<root_t>(r), ruvia::static_file_response_options{}); };
+concept accepts_static_root = requires(ruvia::request_stream& s, root_t&& r) { s.response().static_file(std::forward<root_t>(r), ruvia::static_file_response_options{}); };
 template <typename root_t>
-concept accepts_default_static_root = requires(ruvia::request_stream& s, root_t&& r) { s.static_file(std::forward<root_t>(r)); };
+concept accepts_default_static_root = requires(ruvia::request_stream& s, root_t&& r) { s.response().static_file(std::forward<root_t>(r)); };
 template <typename host_t>
 concept allows_rvalue_worker_only = requires(host_t&& h) { std::move(h).run_blocking([] {
                                                                return 1;
@@ -687,7 +687,7 @@ ruvia::task<void> run_awaited_sends(asio::io_context& io, const ruvia::event_loo
         io, loop,
         {.request_stream_ = [&bytes, &dir, &empty, &path, &sent, &stale, &done](ruvia::request_stream& stream) -> ruvia::task<void> {
         const auto target = stream.request().path();
-        stream.response_overrides().header("x-send", "final");
+        stream.response().overrides().header("x-send", "final");
         if (target == "/segments") {
             ruvia::response_body_sequence body;
             auto snapshot = std::make_shared<const std::string>("<" + bytes + ">");
@@ -698,7 +698,7 @@ ruvia::task<void> run_awaited_sends(asio::io_context& io, const ruvia::event_loo
                 body.append_shared(snapshot, 1 + i, 1);
             }
             body.append_shared(std::move(snapshot), 33, bytes.size() - 31);
-            sent = co_await stream.send(stream.response_body(std::move(body)));
+            sent = co_await stream.response().send(ruvia::response::body(std::move(body)));
         } else if (target == "/sequence") {
             ruvia::response_body_sequence body;
             body.append("prefix:");
@@ -709,20 +709,20 @@ ruvia::task<void> run_awaited_sends(asio::io_context& io, const ruvia::event_loo
             body.append_file(empty.native(), {}, ruvia::http_response_file_identity::unchecked());
             body.append_file(path.native(), {bytes.size(), 3, 5}, ruvia::http_response_file_identity::unchecked());
             body.append("!");
-            auto sending = stream.send(stream.response_body(std::move(body)));
+            auto sending = stream.response().send(ruvia::response::body(std::move(body)));
             cache.reset();
             sent = co_await std::move(sending);
         } else if (target == "/invalid-empty") {
             ruvia::response_body_sequence body;
             body.append_file(empty.native(), {}, ruvia::http_response_file_identity::unchecked());
             body.append_file((dir.path() / "absent").native(), {}, ruvia::http_response_file_identity::unchecked());
-            EXPECT_TRUE(co_await throws_as<ruvia::http_protocol_error>(stream.send(stream.response_body(std::move(body)))));
-            const auto failed = stream.send_progress();
+            EXPECT_TRUE(co_await throws_as<ruvia::http_protocol_error>(stream.response().send(ruvia::response::body(std::move(body)))));
+            const auto failed = stream.response().send_progress();
             EXPECT_TRUE(failed.state_ == ruvia::response_send_state::failed && failed.body_bytes_ == 0 && !failed.first_body_micros_);
-            sent = co_await stream.send(stream.text("recovered"));
+            sent = co_await stream.response().send(ruvia::response::text("recovered"));
         } else if (target == "/batch") {
             const std::array headers{ruvia::http_header_view{"content-length", "31"}};
-            auto writer = co_await stream.stream({.headers_ = headers}).commit();
+            auto writer = co_await stream.response().stream({.headers_ = headers}).commit();
             std::vector<ruvia::outbound_bytes> chunks;
             auto cache = std::make_shared<const std::string>("[ab]");
             chunks.emplace_back(ruvia::shared_bytes(cache, 1, 2));
@@ -750,33 +750,33 @@ ruvia::task<void> run_awaited_sends(asio::io_context& io, const ruvia::event_loo
             auto cache = std::make_shared<const std::string>("[" + bytes + bytes + bytes + "]");
             const auto length = cache->size() - 2;
             if (target == "/write") {
-                auto writer = co_await stream.stream().commit();
+                auto writer = co_await stream.response().stream().commit();
                 auto writing = writer->write(ruvia::shared_bytes(cache, 1, length));
                 cache.reset();
                 co_await std::move(writing);
                 co_await std::move(*writer).finish();
             } else {
-                auto sending = stream.send(stream.response_body(ruvia::shared_bytes(cache, 1, length)));
+                auto sending = stream.response().send(ruvia::response::body(ruvia::shared_bytes(cache, 1, length)));
                 cache.reset();
                 sent = co_await std::move(sending);
             }
         } else if (target == "/owned") {
             ruvia::stop_source stopped;
             stopped.request_stop();
-            EXPECT_TRUE(co_await request_stream_test::fails_with_errc(stream.send_file({.path_ = path}, {}, {.stop_token_ = stopped.token()}), std::errc::operation_canceled));
-            EXPECT_TRUE(co_await request_stream_test::fails_with_errc(stream.send_file({.path_ = path}, {}, {.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now())}), std::errc::timed_out));
-            stale.emplace(stream.send_file({.path_ = path}));
-            sent = co_await stream.send(stream.text(std::string("still open"), {.status_ = ruvia::http_status::created}));
+            EXPECT_TRUE(co_await request_stream_test::fails_with_errc(stream.response().send_file({.path_ = path}, {}, {.stop_token_ = stopped.token()}), std::errc::operation_canceled));
+            EXPECT_TRUE(co_await request_stream_test::fails_with_errc(stream.response().send_file({.path_ = path}, {}, {.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now())}), std::errc::timed_out));
+            stale.emplace(stream.response().send_file({.path_ = path}));
+            sent = co_await stream.response().send(ruvia::response::text(std::string("still open"), {.status_ = ruvia::http_status::created}));
         } else {
             auto source = target == "/missing" ? dir.path() / "absent" : target == "/empty" ? empty
                                                                                             : path;
             std::string type = "application/octet-stream";
-            auto sending = stream.send_file({.path_ = source, .content_type_ = type}, {.headers_ = metadata_headers});
+            auto sending = stream.response().send_file({.path_ = source, .content_type_ = type}, {.headers_ = metadata_headers});
             source.clear();
             type.clear();
             sent = co_await std::move(sending);
         }
-        const auto progress = stream.send_progress();
+        const auto progress = stream.response().send_progress();
         EXPECT_EQ(progress.state_, ruvia::response_send_state::completed);
         EXPECT_EQ(progress.first_body_micros_.has_value(), progress.body_bytes_ != 0);
         if (target == "/write") {
@@ -786,7 +786,7 @@ ruvia::task<void> run_awaited_sends(asio::io_context& io, const ruvia::event_loo
             const auto length = sent ? sent->body_bytes_ : 31U;
             EXPECT_TRUE(progress.expected_body_bytes_ == length && progress.body_bytes_ == length);
         }
-        EXPECT_THROW(stream.respond(stream.text("too late")), std::logic_error);
+        EXPECT_THROW(stream.response().set(ruvia::response::text("too late")), std::logic_error);
         done = true;
     },
             .access_ = [&logged](const ruvia::access_log_record& record) noexcept {
@@ -871,32 +871,32 @@ TEST(Ruvia, independent_request_stream_file_static_root_revalidation_and_open_re
         if (t == "/file") {
             auto p = path;
             std::string type = "application/octet-stream";
-            auto pending = s.file({.path_ = p, .content_type_ = type}, meta);
+            auto pending = s.response().file({.path_ = p, .content_type_ = type}, meta);
             p = dir.path() / "missing";
             type = "invalid/later";
-            s.respond(co_await std::move(pending));
+            s.response().set(co_await std::move(pending));
         } else if (t == "/static" || t == "/deny" || t == "/unindexed") {
             std::string rel = t == "/deny" ? "../file.bin" : (t == "/unindexed" ? "later.bin" : "file.bin");
-            auto pending = s.static_file(root, {.relative_path_ = rel}, meta);
+            auto pending = s.response().static_file(root, {.relative_path_ = rel}, meta);
             rel = "missing.bin";
-            s.respond(co_await std::move(pending));
+            s.response().set(co_await std::move(pending));
 #ifndef _WIN32
         } else if (t == "/open-reuse") {
-            auto resp = co_await s.file({.path_ = open_p});
+            auto resp = co_await s.response().file({.path_ = open_p});
             EXPECT_TRUE(resp.has_file_representation());
             (co_await s.run_blocking([open_p, bytes] {
                 fs::rename(open_p.parent_path(), fs::path(open_p.parent_path()).concat(".moved"));
                 fs::create_directory(open_p.parent_path());
                 write_file(open_p, std::string(bytes.size(), 'Z'));
             })).take_value();
-            s.respond(std::move(resp));
+            s.response().set(std::move(resp));
 #endif
         } else {
-            auto resp = co_await s.static_file(root, {.relative_path_ = "changed.bin"});
+            auto resp = co_await s.response().static_file(root, {.relative_path_ = "changed.bin"});
             (co_await s.run_blocking([chg, sz = bytes.size()] {
                 write_file(chg, std::string(sz + 1, 'Z'));
             })).take_value();
-            s.respond(std::move(resp));
+            s.response().set(std::move(resp));
         }
     }, [&](asio::io_context&, asio::ip::tcp::endpoint, ruvia::http_client& client, ruvia::http_server&) -> ruvia::task<void> {
         co_await expect_file_responses(client, bytes, "/file");
@@ -958,21 +958,21 @@ TEST(Ruvia, independent_request_stream_response_forms_exclusivity_cold_retiremen
     with_server([&](ruvia::request_stream& s) -> ruvia::task<void> {
         const auto t = s.request().path();
         if (t == "/cold") {
-            files[0].emplace(s.file({.path_ = path}));
-            files[1].emplace(s.static_file(root, {.relative_path_ = "cold.bin"}));
+            files[0].emplace(s.response().file({.path_ = path}));
+            files[1].emplace(s.response().static_file(root, {.relative_path_ = "cold.bin"}));
             tunnel.emplace(s.accept_tunnel());
             ws.emplace(s.accept_websocket());
-            expired_head.emplace(s.stream());
-            expired_commit.emplace(s.stream_sse().commit());
-            s.respond(s.text("no cold operation started"));
+            expired_head.emplace(s.response().stream());
+            expired_commit.emplace(s.response().stream_sse().commit());
+            s.response().set(ruvia::response::text("no cold operation started"));
             co_return;
         }
         if (t == "/stream-first") {
-            auto writer = co_await s.stream().commit();
+            auto writer = co_await s.response().stream().commit();
             if (!writer) {
                 co_return;
             }
-            EXPECT_THROW(s.respond(ruvia::http_response{}), std::logic_error);
+            EXPECT_THROW(s.response().set(ruvia::http_response{}), std::logic_error);
             co_await writer->write(std::string_view("streamed"));
             expired_write.emplace(writer->write("never sent"));
             expired_writer.emplace(std::move(*writer));
@@ -980,7 +980,7 @@ TEST(Ruvia, independent_request_stream_response_forms_exclusivity_cold_retiremen
         }
 #ifndef _WIN32
         if (t == "/fd-error" || t == "/fd-cancel") {
-            s.respond(counted_file(path));
+            s.response().set(counted_file(path));
             if (t == "/fd-error") {
                 throw ruvia::http_protocol_error(ruvia::http_status::conflict, ruvia::static_text{"conflict"}, "release file");
             }
@@ -993,18 +993,18 @@ TEST(Ruvia, independent_request_stream_response_forms_exclusivity_cold_retiremen
         resp.status(ruvia::http_status::conflict);
         resp.header("x-selected", "retained");
         resp.body("buffered");
-        s.respond(std::move(resp));
+        s.response().set(std::move(resp));
         if (t == "/failure") {
             throw ruvia::http_protocol_error(ruvia::http_status::forbidden, ruvia::static_text{"forbidden"}, "replace selected response");
         }
         bool refused = false;
         if (t == "/end") {
             refused = co_await throws_as<std::logic_error>([&] {
-                return s.stream().finish();
+                return s.response().stream().finish();
             });
         } else if (t == "/commit") {
             refused = co_await throws_as<std::logic_error>([&] {
-                return s.stream().commit();
+                return s.response().stream().commit();
             });
         } else if (t == "/tunnel") {
             refused = co_await throws_as<std::logic_error>([&] {
@@ -1015,7 +1015,10 @@ TEST(Ruvia, independent_request_stream_response_forms_exclusivity_cold_retiremen
                 return s.accept_websocket();
             });
         } else {
-            EXPECT_THROW(s.respond(ruvia::http_response{}), std::logic_error);
+            EXPECT_THROW(s.response().set(ruvia::http_response{}), std::logic_error);
+            EXPECT_TRUE(co_await throws_as<std::logic_error>([&] {
+                return s.response().respond_error(ruvia::http_status::bad_request);
+            }));
             refused = true;
         }
         EXPECT_TRUE(refused);
