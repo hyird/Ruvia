@@ -50,8 +50,8 @@ struct redis_config final {
     // lazy connect (connect_timeout) do not consume the server-side window.
     // Infinite waits require an explicit stop_token or operation timeout.
     std::optional<timeout_duration> connect_timeout_{std::chrono::seconds(5)};
-    std::optional<timeout_duration> command_timeout_{std::chrono::seconds(30)};
-    std::optional<timeout_duration> acquire_timeout_{std::chrono::seconds(5)};
+    std::optional<timeout_duration> command_timeout_{std::chrono::seconds(5)};
+    std::optional<timeout_duration> acquire_timeout_{std::chrono::seconds(1)};
     // Absence disables the reply byte limit.
     std::optional<positive_size> max_reply_bytes_{std::size_t{64} * 1024 * 1024};
     // Must be greater than zero.

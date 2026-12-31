@@ -155,6 +155,7 @@ task<response_send_result> detail::response_stream_channel::send(send_source sou
             const auto* ready = preparation.ready();
             const auto prepared = ready != nullptr ? *ready : co_await tail_.finish_prepare(preparation, response, options_, routes_, services);
             validate_response_stream_status(context_access::request(*context_), response);
+            services.require_handler_time();
             if (aborted() || services.connection_aborted() || services.io().request_reset() || services.stop_token().stop_requested()) {
                 throw inbound_transport_error(std::make_error_code(std::errc::operation_canceled), "response send interrupted");
             }
@@ -184,6 +185,9 @@ task<std::optional<writer_type>> detail::response_stream_channel::commit(operati
         co_await commit_(target_);
         if (state_.ended()) {
             co_return std::nullopt;
+        }
+        if constexpr (std::same_as<writer_type, sse_writer>) {
+            context_access::services(*context_).enter_long_lived();
         }
         co_return writer_type(*this);
     }));

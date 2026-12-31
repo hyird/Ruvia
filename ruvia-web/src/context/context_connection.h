@@ -41,6 +41,7 @@ struct context_worker_services final {
     // Bounds each blocking-pool wait of a file response's open, as the body
     // reads the transport waits on are bounded: the server write_timeout_.
     std::optional<timeout_duration> file_io_timeout_{};
+    std::optional<timeout_duration> handler_timeout_{};
     // Where a file response's real faults (no blocking pool, a stalled open)
     // are reported; the worker's connection failure outlet, never null.
     const connection_failure_sink* connection_failure_{};

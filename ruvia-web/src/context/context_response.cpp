@@ -449,11 +449,13 @@ detail::response_stream_channel& context::stage_stream_head(const response_optio
 }
 
 task<void> detail::context_access::prepare_stream_commit(context& context_value) {
+    services(context_value).require_handler_time();
     if (context_access::has_response(context_value)) {
         throw std::logic_error("a complete response is already selected");
     }
     if (!context_access::try_before_commit_sync(context_value)) {
         co_await context_access::run_before_commit(context_value);
+        services(context_value).require_handler_time();
     }
 }
 

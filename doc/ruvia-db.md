@@ -178,6 +178,8 @@ int main() {
 }
 ```
 
+从请求中取得的 `db(c)` / `redis(c)` 同时继承请求取消和 `server_config::handler_timeout_` 设定的绝对截止时间，无论连接池是注册的还是借用的。中间件、子请求及等待池槽已经花掉的时间不会重新计时。`with_options()` 可以缩短期限，不能延长或清除它；显式令牌只替换用户取消源，不替换请求取消。Worker 任务和独立 `client.executor()` 不继承请求期限。
+
 - **宿主集成安装器与自由函数表**：
 
 | 自由函数 / 安装器 | 头文件 | 作用 |
@@ -555,7 +557,7 @@ auto public_page(ruvia::entity_rows<user> rows) {
 - **二进制协议与语句策略**：MariaDB 含参语句（含 `query_stream` 非缓冲参数化流）一律经原生 `MYSQL_STMT` 二进制协议绑定与取回（`db_statement_policy::cached` 首次命中即缓存，`db_statement_policy::unnamed_one_shot` 执行完毕立即 `COM_STMT_CLOSE`），不做客户端 SQL 文本拼接。PostgreSQL 对强类型标量、`BYTEA`、`UUID`、`DATE` 和 `NUMERIC` 采用二进制绑定；文本、超出 `int64_t` 的整数，以及构建器中由 SQL 上下文定型的整数与布尔值不指定参数 OID，交由服务器解析。UTC 时间戳同样不指定 OID，以带 `Z` 的 ISO 文本传入：绑定为 `timestamp` 时保留 UTC 钟面值，绑定为 `timestamptz` 时保留同一瞬间，不受会话时区影响。
 - PostgreSQL 的 `cached` 策略按 SQL **及参数 OID 签名**二次命中才 prepare，随后复用，每连接维护代际 LRU；无类型 `NULL` 与原生 `UUID` 等有类型参数不共用准入计数或缓存项。动态高基数 SQL 可选 `unnamed_one_shot`（匿名语句不占连接预处理槽位）。`db_config::statement_policy_` 设置默认策略；用 `db.with_statement_policy(policy).query(...)` 等派生句柄覆盖，不改变原句柄。只有 `db_pipeline` 可在同一批中逐条指定策略。流式查询在 PostgreSQL 上使用匿名语句，在 MariaDB 上支持无参 `mysql_use_result` 与含参非缓冲 `MYSQL_STMT`（>256B 宽列按需拉取，>64 KiB 缓冲用后收缩）。
 - **MariaDB 列变更**：预处理查询返回本次执行的列名。结构变更导致旧语句的列名失效时，当前结果仍可读取，下一次调用才重新准备；不会重放本次 SQL。若列数变更导致驱动拒绝当前结果，则返回命令错误，下一次调用重新准备。
-- **句柄不带选项**：取得的 `db_executor` 不带操作选项；超时与取消只经 `with_options(operation_options)` 派生，只能收紧，规则见 [`operation_options.h`](ruvia-core.md#api-operation-options-h)，语句缓存策略经 `with_statement_policy(db_statement_policy)` 派生。请求绑定句柄始终链接请求取消，`with_options()` 不能替换。
+- **执行选项**：请求绑定的 `db_executor` 继承请求取消和业务截止时间。`with_options(operation_options)` 可收紧超时或设置用户取消源，规则见 [`operation_options.h`](ruvia-core.md#api-operation-options-h)；语句缓存策略经 `with_statement_policy(db_statement_policy)` 派生。
 - **唯一命令面**：`query` / `execute` 的 span、参数包、编译期 `fixed_string` 与 `db_query` 形式共用 `db_command_set<surface_type>`。执行器与选项视图经 `const&`（含临时量）调用；事务与独占会话本体只接受可变左值。
 - **参数寿命**：每个入口在返回冷任务前校验 SQL 并把参数克隆进语句，实参临时量只需活过调用表达式，不必活到 `co_await`。
 - **专有入口**：`query_stream`、`in_transaction`（支持内置 Full-Jitter 退避重试）、`in_session`、`query_result_cache` 仅 `db_executor`；提交、回滚、保存点仅 `db_transaction`。PostgreSQL 专属 `NOTIFY`、咨询锁与服务端游标见 [`"ruvia/db_pg_query.h"`](#api-db-pg-h)。
@@ -1984,7 +1986,7 @@ PostgreSQL 15 起，`regexp_replace` 的起始位置和匹配序号可直接绑�
 | `read_timeout_` | `std::optional<timeout_duration>` | `{}` | 单次 socket 可读等待上限（毫秒精度，含独占事务与流），两种驱动均适用 |
 | `write_timeout_` | `std::optional<timeout_duration>` | `{}` | 单次 socket 可写等待上限 |
 | `command_timeout_` | `std::optional<timeout_duration>` | `std::chrono::seconds(30)` | 单条语句期限 |
-| `acquire_timeout_` | `std::optional<timeout_duration>` | `std::chrono::seconds(5)` | 等待池中空闲连接的期限 |
+| `acquire_timeout_` | `std::optional<timeout_duration>` | `std::chrono::seconds(2)` | 等待池中空闲连接的期限 |
 | `transaction_timeout_` | `std::optional<timeout_duration>` | `std::chrono::seconds(60)` | 单次连接租约（事务 / 流）的整体截止期，语义见 [4.1.1](#api-db-executor-h)；`db_migrator` 对事务型迁移同样适用 |
 | `statement_policy_` | `db_statement_policy` | `db_statement_policy::cached` | 连接池默认预处理语句策略；可由 `with_statement_policy(policy)` 覆盖，`db_pipeline` 还可按命令覆盖 |
 
@@ -2801,7 +2803,7 @@ co_await ruvia::redis(c).with_options({.timeout_ = std::chrono::seconds(2)}).pin
 ```
 
 - **取句柄**：`ruvia::redis(host)` / `ruvia::redis(host, alias)` 接受任意 [`worker_services_access`](ruvia-web.md#api-worker-services-h) 宿主（`context`、`upgraded_context`、`request_stream`、`web_worker_context`、`worker_capability_runtime`）；别名未注册抛 `redis_error(not_configured)`。
-- **请求绑定**：请求句柄把请求取消链接到每个操作，`with_options()` 不能替换它；`with_options()` 的超时只能收紧，空令牌继承，提供的令牌替换用户取消源；累积多个来源用 [`linked_operation_options`](ruvia-core.md#api-operation-options-h)。
+- **请求绑定**：每个操作都继承请求取消和业务截止时间，包括阻塞池命令。`with_options()` 的超时只能收紧，空令牌继承，提供的令牌只替换用户取消源；累积多个来源用 [`linked_operation_options`](ruvia-core.md#api-operation-options-h)。
 - **复用句柄**：每次 `redis()` 调用登记一个能力；一串命令应复用同一句柄。
 
 **有界等待规则**
@@ -4010,8 +4012,8 @@ auto reply = co_await redis.command(std::move(command));
 | `pool_size_per_worker_` | `positive_size` | `4` | 每 worker 常规连接数（强类型保证 `>= 1`）；普通命令符合条件时通过有界自动流水线共享池连接，显式 `pipeline()`、`multi()` 与 `in_watched_transaction()` 各自独占一条池连接租约 |
 | `blocking_pool_size_per_worker_` | `std::size_t` | `1` | 每 worker 阻塞池连接数（同别名下独立、懒建连；设为 `0` 时禁用阻塞池，阻塞命令返回 `backend_error_code::not_configured`） |
 | `connect_timeout_` | `std::optional<timeout_duration>` | `std::chrono::seconds(5)` | 一个截止期统一覆盖 DNS、凭据／默认 CA 准备、TCP/TLS 建立、`AUTH`、`HELLO` 与 `SELECT`；`std::nullopt` 关闭 |
-| `command_timeout_` | `std::optional<timeout_duration>` | `std::chrono::seconds(30)` | 常规池上整条逻辑命令或整个 pipeline（写出与全部回复读取）的总期限，不按 I/O 等待重启；启动命令取两者较早者；阻塞池不继承；`std::nullopt` 关闭 |
-| `acquire_timeout_` | `std::optional<timeout_duration>` | `std::chrono::seconds(5)` | 获取连接槽的期限；`std::nullopt` 关闭 |
+| `command_timeout_` | `std::optional<timeout_duration>` | `std::chrono::seconds(5)` | 常规池上整条逻辑命令或整个 pipeline（写出与全部回复读取）的总期限，不按 I/O 等待重启；启动命令取两者较早者；阻塞池不继承；`std::nullopt` 关闭 |
+| `acquire_timeout_` | `std::optional<timeout_duration>` | `std::chrono::seconds(1)` | 获取连接槽的期限；`std::nullopt` 关闭 |
 | `max_reply_bytes_` | `std::optional<positive_size>` | `64 * 1024 * 1024` | 单个回复字节上限；`std::nullopt` 关闭；强类型保证配置值 `>= 1` |
 | `max_array_depth_` | `positive_size` | `64` | 回复数组嵌套深度上限；强类型保证 `>= 1` |
 | `tcp_` | [`client_tcp_config`](ruvia-web.md#api-client-transport-config-h) | `{.keep_alive_ = tcp_keep_alive_policy::system_default}` | TCP 选项 |

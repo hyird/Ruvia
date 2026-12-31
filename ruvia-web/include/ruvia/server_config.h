@@ -82,12 +82,12 @@ struct server_config final {
     timeout_duration connection_scan_interval_{std::chrono::seconds(1)};
     // Request-head inactivity; also bounds an HTTP/2 connection until the
     // client preface and SETTINGS arrive (with header_completion_timeout_).
-    std::optional<timeout_duration> request_header_timeout_{std::chrono::seconds(60)};
+    std::optional<timeout_duration> request_header_timeout_{std::chrono::seconds(10)};
     // Request-body inactivity. HTTP/2 times each stream's body on its own: a
     // stream that receives no DATA for this long (or whose body outlasts
     // body_completion_timeout_) is reset with RST_STREAM(CANCEL), leaving the
     // connection and its other streams untouched.
-    std::optional<timeout_duration> request_body_timeout_{std::chrono::seconds(60)};
+    std::optional<timeout_duration> request_body_timeout_{std::chrono::seconds(30)};
     // Absolute phase deadlines: progress does not renew these limits. The
     // connection's initial phase -- PROXY header, TLS or QUIC handshake,
     // request head and HTTP/2 preface -- is always bounded, so this one has no
@@ -110,7 +110,7 @@ struct server_config final {
     // before its head, or its connection (HTTP/1) or stream (HTTP/2) ends.
     // Also bounds the open awaited by context::file() and static_file():
     // an expired open returns a 503 file_read_unavailable response.
-    std::optional<timeout_duration> write_timeout_{std::chrono::seconds(60)};
+    std::optional<timeout_duration> write_timeout_{std::chrono::seconds(30)};
     // Absolute deadline for one write operation, counted from its start and
     // not renewed by progress, so a peer draining a byte per write_timeout_
     // cannot hold a write open: one buffered response (head and in-memory
@@ -121,6 +121,10 @@ struct server_config final {
     // a single 64 MiB write about 220 KiB/s; a larger in-memory body to a
     // slower client needs a longer limit (or a response stream / file body).
     std::optional<timeout_duration> write_completion_timeout_{std::chrono::minutes(5)};
+    // One cooperative deadline for middleware and handler execution, shared
+    // with downstream operations and subrequests. Successful SSE commit or
+    // WebSocket/tunnel establishment ends it. Disabled unless configured.
+    std::optional<timeout_duration> handler_timeout_{};
     // Bounded by default so a connection flood cannot exhaust FDs or memory.
     // At the cap, a new connection takes the slot of the connection that has
     // been idle between requests longest -- an HTTP/1 keep-alive connection

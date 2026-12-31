@@ -12,6 +12,7 @@
 #include "ruvia/http_response.h"
 #include "ruvia/http_status.h"
 #include "ruvia/lifetimebound.h"
+#include "ruvia/operation_options.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/validation_issue.h"
@@ -24,13 +25,14 @@ class test_app;
 // Inputs are copied before dispatch() returns its lazy scoped operation.
 // Only origin-form targets and buffered request/response bodies are accepted.
 // Cancellation combines `stop_token_` with the calling context's stop token;
-// subrequest handlers have no total execution timeout.
+// timeout_ can only tighten the parent handler's absolute deadline.
 struct dispatch_options final {
     borrowed_text method_{};
     borrowed_text target_{};
     borrowed_http_headers headers_{};
     outbound_bytes body_{};
     stop_token stop_token_{};
+    std::optional<operation_timeout> timeout_{};
 };
 
 // Owns its response metadata and body independently of the child subrequest.

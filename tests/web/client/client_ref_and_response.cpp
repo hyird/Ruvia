@@ -39,6 +39,7 @@
 #include "ruvia/http_header.h"
 #include "ruvia/http_header_views.h"
 #include "ruvia/model_json.h"
+#include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
@@ -915,8 +916,11 @@ TEST(Ruvia, http_client_fluent_ownership_json_pipe_redirects_and_websocket) {
 #endif
                          }) {
                         co_await with_http_client(loop_ref, {.base_url_ = s.targets().source_, .request_timeout_ = 60ms, .versions_ = protocol}, [&](ruvia::http_client& ws_client) -> ruvia::task<void> {
-                            auto session = unwrap_client(co_await ws_client.executor().websocket("/fluent/websocket").set_header("x-owned", "pooled").subprotocol("echo.v1").deflate({.compression_ = {.enabled_ = true}}).connect());
+                            ruvia::stop_source opening;
+                            const auto executor = ws_client.executor().with_options({.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now() + 100ms), .stop_token_ = opening.token()});
+                            auto session = unwrap_client(co_await executor.websocket("/fluent/websocket").set_header("x-owned", "pooled").subprotocol("echo.v1").deflate({.compression_ = {.enabled_ = true}}).connect());
                             EXPECT_EQ(session.subprotocol(), "echo.v1");
+                            opening.request_stop();
                             EXPECT_EQ(co_await ruvia::sleep_for(worker_val, 120ms), ruvia::sleep_status::elapsed);
                             EXPECT_TRUE(session.connected());
                             co_await session.text("fluent-ws", {.compress_ = true});

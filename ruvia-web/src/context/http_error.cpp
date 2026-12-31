@@ -230,6 +230,10 @@ http_response detail::make_default_error_response(http_error_view error) {
     return make_normalized_error_response(normalize_http_error_view(error));
 }
 
+http_response detail::make_handler_timeout_response() {
+    return make_default_error_response({.status_ = http_status::service_unavailable, .code_ = "handler_timeout", .message_ = "handler timed out"});
+}
+
 http_response detail::make_route_not_found_response() {
     return make_default_error_response(http_error_view{.status_ = http_status::not_found, .message_ = "route not found"});
 }
@@ -240,6 +244,9 @@ detail::default_exception_response detail::make_default_exception_response(const
 }
 
 task<detail::error_handler_outcome> detail::invoke_error_handler_outcome(context& context_value, std::variant<http_error_view, std::exception_ptr> failure, http_error_handler_ref handler) {
+    if (context_access::services(context_value).handler_timed_out()) {
+        co_return error_handler_outcome{.response_ = make_handler_timeout_response()};
+    }
     http_error_view error;
     std::optional<classified_error> initial_exception;
     if (const auto* exception = std::get_if<std::exception_ptr>(&failure)) {
@@ -261,6 +268,9 @@ task<detail::error_handler_outcome> detail::invoke_error_handler_outcome(context
             response = co_await handler(context_value, error);
         } catch (...) {
             const auto nested = std::current_exception();
+            if (context_access::services(context_value).handler_timed_out()) {
+                co_return error_handler_outcome{.response_ = make_handler_timeout_response(), .handler_failed_ = true};
+            }
             rethrow_if_inbound_request_cancellation(nested, context_access::services(context_value));
             if (context_access::output_committed(context_value)) {
                 throw;

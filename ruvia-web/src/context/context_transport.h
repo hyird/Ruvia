@@ -270,9 +270,16 @@ using request_reset_code = std::variant<std::monostate, http2_error_code, http3_
 // The dispatch coroutine owns both callbacks. On its worker, reset runs
 // at most once; each priority() call reads the current value synchronously.
 struct request_stream_control final {
-    function_ref<void(request_reset_code)> reset_;
+    function_ref<void(request_reset_code) noexcept> reset_;
     function_ref<std::optional<http_priority>() noexcept> priority_;
     bool reset_requested_{false};
+
+    void reset(request_reset_code error) noexcept {
+        if (!reset_requested_) {
+            reset_requested_ = true;
+            reset_(error);
+        }
+    }
 };
 
 // Borrowed protocol channels outlive every context for this request.

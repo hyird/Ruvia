@@ -712,7 +712,7 @@ task<void> http2_sans_io_session_engine::dispatch_one(http_stream_id stream_id) 
         const auto expectation_plan = request_head->expectation_plan(http_unsupported_expectation_policy::reject);
         auto admission_services = base_services_.make_request_services();
         const auto& initial = request_head->snapshot();
-        auto reset_request = [this, stream_id](request_reset_code error) {
+        auto reset_request = [this, stream_id](request_reset_code error) noexcept {
             const auto* code = std::get_if<http2_error_code>(&error);
             reset_stream_no_throw(stream_id, code != nullptr ? *code : http2_error_code::cancel);
         };

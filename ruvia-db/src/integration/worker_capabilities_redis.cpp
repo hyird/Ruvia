@@ -33,14 +33,14 @@ redis_executor resolve_redis(const const_worker_services& services, std::optiona
     const auto clients = services.client_registries();
     if (clients.has_borrowed()) {
         if (const auto* client = clients.borrowed_extension<redis_client>(alias.value_or(default_capability_alias))) {
-            return redis_executor_access::make_scoped(*client, services.capability_scope(), services.io_metrics(), services.stop_token());
+            return redis_executor_access::make_scoped(*client, services);
         }
     }
     const auto* redis = clients.capability_registry<redis_registry>();
     if (redis == nullptr) {
         throw redis_error(backend_error_code::not_configured, "redis is not configured");
     }
-    return redis_executor_access::make_scoped(redis->runtime_for(alias), services.capability_scope(), services.io_metrics(), {}, services.stop_token());
+    return redis_executor_access::make_scoped(redis->runtime_for(alias), services);
 }
 
 }  // namespace

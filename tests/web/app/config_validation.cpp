@@ -83,6 +83,8 @@ TEST(Ruvia, app_configuration_rejects_invalid_tls_worker_pool_static_compression
     EXPECT_THROW(app.set_server_config({.header_completion_timeout_ = 0ms}), std::invalid_argument);
     EXPECT_THROW(app.set_server_config({.header_completion_timeout_ = -1ms}), std::invalid_argument);
     EXPECT_THROW(app.set_server_config({.write_completion_timeout_ = 0ms}), std::invalid_argument);
+    EXPECT_THROW(app.set_server_config({.handler_timeout_ = 0ms}), std::invalid_argument);
+    EXPECT_THROW(app.set_server_config({.handler_timeout_ = -1ms}), std::invalid_argument);
 }
 
 namespace config_validation_retained_tests {

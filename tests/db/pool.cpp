@@ -25,6 +25,7 @@
 #include <gtest/gtest.h>
 
 #include "db/cache_test_support.h"
+#include "db/handler_deadline.h"
 #include "db_pipeline_harness.h"
 #include "http_server_fixture.h"
 #include "ruvia/blocking_pool.h"
@@ -773,6 +774,28 @@ private:
     }
 };
 }  // namespace db_public_contract_test
+
+TEST(Ruvia, db_live_handler_deadline_bounds_registered_and_borrowed_queries) {
+    bool ran = false;
+    for (const auto driver : database_drivers) {
+        const auto config = test::live_db_config(driver == db_driver::postgresql ? "RUVIA_PG_PREPARED_PORT" : "RUVIA_MARIA_PREPARED_PORT", driver);
+        if (!config) {
+            continue;
+        }
+        ran = true;
+        test::check_backend_handler_deadline<db_client>(
+            *config,
+            [&config](test_app& app, const db_client& client) {
+            app.install(use_db(*config)).install(bind_db("borrowed", client));
+        },
+            [](const context& c, std::string_view alias, operation_options options) {
+            return db(c, alias).with_options(std::move(options)).query("SELECT 1");
+        });
+    }
+    if (!ran) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT or RUVIA_MARIA_PREPARED_PORT";
+    }
+}
 
 TEST(Ruvia, db_host_install_bind_clear_multi_alias_and_owned_value_contracts) {
     using namespace std::chrono_literals;

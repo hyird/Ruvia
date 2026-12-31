@@ -243,7 +243,7 @@ private:
     [[nodiscard]] detail::response_stream_channel& stage_stream_head(const response_options& head);
 
     [[nodiscard]] task<http_response> not_found_task();
-    [[nodiscard]] task<dispatch_response> dispatch_task(std::string method, std::string target, outbound_bytes body, detail::http_field_snapshot headers, ::ruvia::stop_token stop);
+    [[nodiscard]] task<dispatch_response> dispatch_task(std::string method, std::string target, outbound_bytes body, detail::http_field_snapshot headers, operation_options options);
 
     [[nodiscard]] detail::context_services& runtime_services() noexcept;
     [[nodiscard]] const detail::context_services& runtime_services() const noexcept;

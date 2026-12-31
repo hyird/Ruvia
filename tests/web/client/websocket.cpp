@@ -634,6 +634,54 @@ TEST(Ruvia, websocket_client_reads_large_frame_and_rejects_untrusted_tls_peer) {
     EXPECT_TRUE(handshake_rejected);
 }
 
+TEST(Ruvia, websocket_client_opening_limits_do_not_bound_messages_or_disable_http_read_timeout) {
+    run_scripted(
+        [](scripted_origin& origin) -> asio::awaitable<void> {
+        {
+            auto socket = co_await origin.acceptor().async_accept(asio::use_awaitable);
+            auto watched = origin.watch_scoped(socket.lowest_layer());
+            co_await write_bytes(socket, make_server_handshake_response(co_await read_http_head(socket)));
+            unsigned pings = 0;
+            for (;;) {
+                const auto frame = co_await read_client_frame(socket);
+                if (frame.opcode_ == 0x8) {
+                    co_await answer_client_close(socket);
+                    break;
+                }
+                EXPECT_EQ(frame.opcode_, 0x9);
+                std::string pong({static_cast<char>(0x8a), static_cast<char>(frame.payload_.size())});
+                pong.append(frame.payload_);
+                if (++pings == 8) {
+                    pong.append("\x81\x05ready", 7);
+                }
+                co_await write_bytes(socket, pong);
+            }
+        }
+        // Withhold both the next opening response and an ordinary HTTP head.
+        for (int i = 0; i < 2; ++i) {
+            auto socket = co_await origin.acceptor().async_accept(asio::use_awaitable);
+            auto watched = origin.watch_scoped(socket.lowest_layer());
+            (void)co_await read_http_head(socket);
+            (void)co_await drain_until_error(socket);
+        }
+    },
+        [](ruvia::http_client_config& cfg) {
+        cfg.read_timeout_ = 80ms;
+    },
+        [](ruvia::http_client& client) -> ruvia::task<void> {
+        auto ws = unwrap_client(co_await client.executor().with_options({.timeout_ = 100ms}).websocket("/").configure({.timeouts_ = {.read_ = 60ms}}).lifecycle({.heartbeat_ = {.ping_interval_ = 20ms, .pong_timeout_ = 1s}}).connect());
+        const auto message = co_await ws.read({.timeout_ = 2s});
+        EXPECT_TRUE(message && message->text() == "ready");
+        EXPECT_EQ(co_await system_error_code(ws.read({.timeout_ = 10ms})), std::make_error_code(std::errc::timed_out));
+        EXPECT_TRUE(ws.connected());
+        co_await ws.close();
+        const auto start = std::chrono::steady_clock::now();
+        EXPECT_EQ(co_await client_error_code(client.executor().websocket("/").configure({.timeouts_ = {.read_ = 40ms}}).connect()), std::make_error_code(std::errc::timed_out));
+        EXPECT_EQ(co_await client_error_code(client.executor().get("/").send()), std::make_error_code(std::errc::timed_out));
+        EXPECT_LT(std::chrono::steady_clock::now() - start, 1s);
+    });
+}
+
 TEST(Ruvia, websocket_client_heartbeat_policy_and_failure_termination) {
     for (const bool enabled : {true, false}) {
         std::size_t pings = 0;

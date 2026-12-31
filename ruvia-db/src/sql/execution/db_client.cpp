@@ -123,7 +123,7 @@ public:
         }
     }
     [[nodiscard]] db_executor executor();
-    [[nodiscard]] db_executor executor(capability_scope& scope, request_io_metrics* io_metrics, const stop_token& request_stop);
+    [[nodiscard]] db_executor executor(const const_worker_services& services);
 
     [[nodiscard]] const worker_ref& worker() const noexcept {
         return worker_;
@@ -171,17 +171,13 @@ db_executor db_client_state::executor() {
     return databases_.get(lifecycle().capability_scope(), nullptr);
 }
 
-db_executor db_client_state::executor(capability_scope& scope, request_io_metrics* io_metrics, const stop_token& request_stop) {
+db_executor db_client_state::executor(const const_worker_services& services) {
     lifecycle().require_ready();
-    return databases_.get(scope, io_metrics, request_stop);
+    return databases_.get(services);
 }
 
-db_executor db_executor_access::make_scoped(
-    const db_client& client,
-    ::ruvia::capability_scope& capability_scope,
-    request_io_metrics* io_metrics,
-    const stop_token& request_stop) {
-    return client.state_->executor(capability_scope, io_metrics, request_stop);
+db_executor db_executor_access::make_scoped(const db_client& client, const const_worker_services& services) {
+    return client.state_->executor(services);
 }
 
 }  // namespace ruvia::detail
@@ -485,19 +481,20 @@ task<void> detail::db_registry::join_after_operations() & {
 #endif
 }
 
-db_executor detail::db_registry::get(::ruvia::capability_scope& capability_scope, request_io_metrics* io_metrics, const stop_token& request_stop, std::optional<std::string_view> alias) const {
+db_executor detail::db_registry::get(const const_worker_services& services, std::optional<std::string_view> alias) const {
+    auto executor = get(services.capability_scope(), services.io_metrics(), alias);
+    executor.options_.timeout_ = services.handler_deadline().timeout();
+    executor.request_stop_ = services.stop_token();
+    return executor;
+}
+
+db_executor detail::db_registry::get(::ruvia::capability_scope& scope, request_io_metrics* io_metrics, std::optional<std::string_view> alias) const {
     const auto index = alias ? alias_index_.find(*alias) : alias_index_.default_index();
     if (!index) {
         throw db_error(backend_error_code::not_configured, std::nullopt, alias ? "database is not configured" : "default database is not configured");
     }
     const auto& entry = entries_[*index];
-    return detail::db_executor_access::make_scoped(
-        pool_ref(entry.pool_),
-        capability_scope,
-        io_metrics,
-        entry.cache_.get(),
-        pool_config(entry.pool_).statement_policy_,
-        request_stop);
+    return db_executor(pool_ref(entry.pool_), scope, io_metrics, entry.cache_.get(), pool_config(entry.pool_).statement_policy_);
 }
 
 }  // namespace ruvia

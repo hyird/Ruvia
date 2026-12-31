@@ -38,7 +38,7 @@ struct obs final {
 void register_routes(ruvia::router& routes, obs& state) {
     routes.get("/held", [&state](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         state.entered_ = true;
-        state.cancelled_ = co_await ruvia::sleep_for(c.worker(), 1h, c.stop_token()) == ruvia::sleep_status::cancelled;
+        state.cancelled_ = co_await ruvia::sleep_for(c.worker(), 3s, c.stop_token()) == ruvia::sleep_status::cancelled;
         co_return c.text("held");
     });
     routes.get("/brief", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
@@ -280,6 +280,52 @@ TEST(Ruvia, http2_idle_readiness_eof_and_non_progress_traffic_end_with_final_goa
             }, 3s);
         }
     }
+}
+
+TEST(Ruvia, http2_handler_timeout_resets_only_the_stalled_stream) {
+    silent_peer_run run({.connection_scan_interval_ = 5ms, .handler_timeout_ = 100ms}, request(1, "/held"));
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    for (;;) {
+        const auto f = ruvia::test::read_frame(run.socket_, deadline);
+        ASSERT_FALSE(is_frame(f, ruvia::http2_frame_type::goaway, 0));
+        if (f.header_.stream_id_ == 0) {
+            continue;
+        }
+        ASSERT_TRUE(is_frame(f, ruvia::http2_frame_type::rst_stream, 1));
+        ASSERT_EQ(f.payload_.size(), 4U);
+        EXPECT_EQ(uint32(f.payload_), 8U);
+        break;
+    }
+    ruvia::test::wait_until([&] {
+        return run.state_.cancelled_.load();
+    }, 3s);
+
+    asio::write(run.socket_, asio::buffer(request(3, "/brief")));
+    ruvia::test::hpack_decoder decoder;
+    std::string status, body;
+    for (;;) {
+        const auto f = ruvia::test::read_frame(run.socket_, deadline);
+        ASSERT_FALSE(is_frame(f, ruvia::http2_frame_type::goaway, 0));
+        if (is_frame(f, ruvia::http2_frame_type::headers, 3)) {
+            ASSERT_EQ(decoder.decode(f.payload_, [&](std::string_view name, std::string_view value) {
+                if (name == ":status") {
+                    status = value;
+                }
+                return true;
+            }),
+                ruvia::test::hpack_decode_status::accepted);
+        } else if (is_frame(f, ruvia::http2_frame_type::data, 3)) {
+            body.append(f.payload_);
+        } else {
+            ASSERT_EQ(f.header_.stream_id_, 0U);
+            continue;
+        }
+        if ((f.header_.flags_ & 0x1) != 0) {
+            break;
+        }
+    }
+    EXPECT_EQ(status, "200");
+    EXPECT_EQ(body, "brief");
 }
 
 TEST(Ruvia, http2_request_body_and_write_timeouts_reset_only_the_stalled_stream) {

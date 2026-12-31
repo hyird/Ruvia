@@ -162,7 +162,7 @@ int main() {
             app.set_trusted_proxies({.cidrs_ = {"127.0.0.1", "::1"}, .trust_x_forwarded_proto_ = true});
         }
         app.set_workers({.worker_count_ = env.get<std::uint32_t>("RUVIA_WORKERS").value_or(2), .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
-            .set_server_config({.idle_timeout_ = std::chrono::seconds(75), .request_header_timeout_ = std::chrono::seconds(60), .request_body_timeout_ = std::chrono::seconds(60), .write_timeout_ = std::chrono::seconds(60), .max_connections_per_worker_ = 10000, .max_requests_per_connection_ = 1000, .max_buffered_body_bytes_ = 16 * 1024 * 1024, .compression_ = std::move(compression), .cors_ = std::move(cors)})
+            .set_server_config({.handler_timeout_ = std::chrono::seconds(30), .max_connections_per_worker_ = 10000, .max_requests_per_connection_ = 1000, .max_buffered_body_bytes_ = 16 * 1024 * 1024, .compression_ = std::move(compression), .cors_ = std::move(cors)})
             .set_rate_limit({.rule_ = {.max_requests_ = 100, .window_ = std::chrono::seconds(1)}})
             .append_listener(build_listener(env, http_port))
             .add_start_hook([] {

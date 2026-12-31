@@ -1005,6 +1005,9 @@ template <typename adapter_type>
         }
     }
 
+    if (!request_services.finish_handler()) {
+        co_return;
+    }
     multiplexed_sync_finish_state sync_finish;
     if (options.access_log_.callback_ || !try_finish_multiplexed_buffered_response_sync(adapter.stream_id(), stream.body_failure(), response, request_services, options, tail, adapter.writer(), reset_dispatch_stream, sync_finish)) {
         co_await finish_multiplexed_buffered_response(adapter, stream.body_failure(), body_failure_handled, response, request, routes, request_services, options, remote_address, tail, reset_dispatch_stream, std::move(sync_finish));

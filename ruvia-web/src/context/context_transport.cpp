@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <exception>
+#include <memory>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -18,9 +19,71 @@
 #include "ruvia/http_protocol.h"
 #include "ruvia/lane_lease.h"
 #include "ruvia/operation_abort.h"
+#include "ruvia/operation_options.h"
+#include "ruvia/worker_timer.h"
 #include "transport/tcp/transport_stream_end.h"
 
 namespace ruvia::detail {
+
+handler_timeout::handler_timeout(const context_services& services, operation_deadline::clock_type::time_point deadline) :
+    stream_(services.io().stream_control()),
+    connection_(services.dispatch_depth() == 0 && stream_ == nullptr ? services.connection_lifecycle_value() : nullptr) {
+    services.stop_token().register_callback(parent_stop_, [this]() noexcept {
+        stop_.request_stop();
+    });
+    (void)timer_.schedule(services.worker(), deadline, [this](worker_timer_status status) noexcept {
+        if (status == worker_timer_status::expired) {
+            expire();
+        }
+    });
+}
+
+void handler_timeout::expire() noexcept {
+    if (std::exchange(expired_, true)) {
+        return;
+    }
+    if (stream_ != nullptr) {
+        stream_->reset({});
+    } else if (connection_ != nullptr) {
+        connection_->set_reason(connection_close_reason::timeout);
+        connection_->abort();
+    }
+    stop_.request_stop();
+}
+
+void context_services::enter_handler() const {
+    // The first context is created after admission, with peer cancellation
+    // already bound. Recovery contexts and borrowed routers share this tail.
+    const auto& timeout = worker_policy().handler_timeout_;
+    if (timeout && dispatch_depth() == 0 && !tail_->handler_timeout_) {
+        const auto deadline = deadline_after(timeout->value());
+        tail_->handler_timeout_ = std::make_unique<handler_timeout>(*this, deadline);
+        tail_->handler_deadline_ = operation_deadline(deadline);
+    }
+}
+
+void context_services::require_handler_time() const {
+    if (handler_timed_out()) {
+        throw inbound_transport_error(std::make_error_code(std::errc::timed_out), "handler timed out");
+    }
+}
+
+bool context_services::finish_handler() const noexcept {
+    if (handler_timed_out()) {
+        return false;
+    }
+    if (tail_->handler_timeout_) {
+        tail_->handler_timeout_->disarm();
+    }
+    tail_->handler_deadline_ = {};
+    return true;
+}
+
+void context_services::enter_long_lived() const {
+    if (!finish_handler()) {
+        throw inbound_transport_error(std::make_error_code(std::errc::timed_out), "handler timed out");
+    }
+}
 
 bool http_connection_advertisement_output::advertise_origins(std::span<const std::string_view> origins) {
     if (origins_ == nullptr) {

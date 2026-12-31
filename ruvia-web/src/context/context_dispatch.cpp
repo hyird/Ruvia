@@ -92,10 +92,11 @@ task<dispatch_response> context::dispatch(dispatch_options options) & {
     auto headers = detail::http_field_snapshot::subrequest(options.headers_.view(), field_limit);
     std::string method(method_view);
     std::string target(target_view);
-    return operation_scope().attach(dispatch_task(std::move(method), std::move(target), std::move(options.body_), std::move(headers), std::move(options.stop_token_)));
+    return operation_scope().attach(dispatch_task(std::move(method), std::move(target), std::move(options.body_), std::move(headers), {.timeout_ = options.timeout_, .stop_token_ = std::move(options.stop_token_)}));
 }
 
-task<dispatch_response> context::dispatch_task(std::string method, std::string target, outbound_bytes body, detail::http_field_snapshot headers, ::ruvia::stop_token stop_token_value) {
+task<dispatch_response> context::dispatch_task(std::string method, std::string target, outbound_bytes body, detail::http_field_snapshot headers, operation_options options) {
+    const auto deadline = runtime_services().handler_deadline().constrained_by(options.timeout_);
     std::array<char, max_decimal_size> content_length_text;
     const auto parsed = [&] {
         const auto content_length = format_decimal(content_length_text, body.size());
@@ -126,7 +127,7 @@ task<dispatch_response> context::dispatch_task(std::string method, std::string t
             throw std::logic_error("dispatch requires a buffered route");
         }
     }
-    const stop_group stop_owner{runtime_services().stop_token(), std::move(stop_token_value)};
+    const stop_group stop_owner{runtime_services().stop_token(), std::move(options.stop_token_)};
     const auto stop = stop_owner.token();
     if (stop.stop_requested()) {
         throw std::system_error(asio::error::operation_aborted);
@@ -139,15 +140,18 @@ task<dispatch_response> context::dispatch_task(std::string method, std::string t
         .verify_target_origin_ = false,
     };
     detail::http_response_tail tail(request, {}, runtime_services().cors().host());
-    auto services = tail.bind_subrequest(runtime_services(), stop);
+    auto services = tail.bind_subrequest(runtime_services(), stop, deadline);
     http_response response;
     const detail::http_request_admission_input input{.resolution_ = resolution};
     co_await tail.dispatch_buffered(routes, input, policy, services, response);
-    if (detail::http_response_needs_not_acceptable(tail.coding_policy(), request, response) && !response.status().is_error()) {
+    if (!services.handler_timed_out() && detail::http_response_needs_not_acceptable(tail.coding_policy(), request, response) && !response.status().is_error()) {
         // Finish constructing the error arguments before suspension so MSVC LTCG can tail-transfer.
         const auto recovery_services = tail.effective_services(services);
         auto recovery = tail.effective_routes(routes).respond_error(request, detail::http_not_acceptable_coding_error(), recovery_services);
         response = co_await std::move(recovery);
+    }
+    if (!services.finish_handler()) {
+        response = detail::make_handler_timeout_response();
     }
     // The error handler answers the 406 with any response shape, so the file
     // check covers whichever response is final.

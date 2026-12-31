@@ -240,6 +240,9 @@ task<std::optional<http_connection_close>> worker_connections::serve_requests(ht
             request_completion.emplace(co_await recover_http1_request_failure(session, work_set, routes_value, request_services, tail, body_limit, request_rejection, request_completion, request_head_bytes, response));
         }
 
+        if (!request_services.finish_handler()) {
+            co_return http_connection_close::abort;
+        }
         auto connection_plan = request_completion->connection_plan();
         if (request_completion->buffered_response() != nullptr) {
             if (options_.access_log_.callback_) {

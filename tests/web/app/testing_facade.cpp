@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -21,11 +22,13 @@
 
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
+#include "ruvia/blocking_pool.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/connection_info.h"
 #include "ruvia/context.h"
 #include "ruvia/controller.h"
+#include "ruvia/http_client.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_protocol.h"
@@ -34,6 +37,7 @@
 #include "ruvia/middleware.h"
 #include "ruvia/model_binding.h"
 #include "ruvia/model_json.h"
+#include "ruvia/operation_options.h"
 #include "ruvia/rate_limiting.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/security_middleware.h"
@@ -44,6 +48,7 @@
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_pool.h"
 #include "ruvia/worker_signal.h"
+#include "ruvia/worker_timer.h"
 #include "worker_task_fixture.h"
 
 RUVIA_MODEL(testing_facade_echo, RUVIA_OPTIONAL_FIELD(value, ruvia::model_string));
@@ -773,6 +778,104 @@ TEST(Ruvia, testing_facade_unmatched_security_headers_and_response_replacement_m
         const auto r = app.dispatch(ruvia::test_request::get("/t/session-clear"));
         EXPECT_TRUE(r.status() == (err_after ? ruvia::http_status::forbidden : ruvia::http_status::ok) && r.header("X-Session-Policy") == "retained" && r.header("Set-Cookie").value_or("").starts_with("ruvia_session=;"));
     }
+}
+
+struct deadline_middleware final {
+    static constexpr bool ruvia_runs_on_unmatched_requests = true;
+    ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) const {
+        using namespace std::chrono_literals;
+        if (c.request().path() == "/before") {
+            EXPECT_EQ(co_await ruvia::sleep_for(c.worker(), 2s, c.stop_token()), ruvia::sleep_status::cancelled);
+        }
+        co_await next();
+        if (c.request().path() == "/after") {
+            EXPECT_EQ(co_await ruvia::sleep_for(c.worker(), 2s, c.stop_token()), ruvia::sleep_status::cancelled);
+        }
+    }
+};
+
+TEST(Ruvia, testing_facade_handler_timeout_covers_middleware_and_rejects_late_success) {
+    using namespace std::chrono_literals;
+    ruvia::test_app app;
+    app.set_server_config({.handler_timeout_ = 30ms}).use<deadline_middleware>().on_not_found([](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+        EXPECT_NE(c.request().path(), "/before");
+        if (c.request().path() == "/cpu") {
+            std::this_thread::sleep_until(c.worker_services().handler_deadline().deadline().value());
+        }
+        co_return c.text("success");
+    });
+    app.on_error([](ruvia::context& c, ruvia::http_error_view) -> ruvia::task<ruvia::http_response> {
+        ADD_FAILURE() << "handler expiry must not re-enter application error handling";
+        co_return c.text("recovered");
+    });
+    for (const auto path : {"/before", "/after", "/cpu"}) {
+        const auto response = app.dispatch(ruvia::test_request::get(path));
+        EXPECT_EQ(response.status(), ruvia::http_status::service_unavailable) << path;
+        EXPECT_NE(response.body().find("handler_timeout"), std::string_view::npos) << path;
+    }
+    EXPECT_EQ(body_of(app, ruvia::test_request::get("/next")), "success");
+}
+
+TEST(Ruvia, testing_facade_subrequest_deadline_can_only_tighten_and_never_cancels_parent) {
+    using namespace std::chrono_literals;
+    ruvia::test_app app;
+    std::optional<std::chrono::steady_clock::time_point> parent;
+    app.set_server_config({.handler_timeout_ = 2s}).on_not_found([&parent](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+        const auto deadline = c.worker_services().handler_deadline().deadline();
+        if (c.is_subrequest()) {
+            if (c.request().path() == "/short") {
+                EXPECT_LT(deadline, parent);
+                EXPECT_EQ(co_await ruvia::sleep_for(c.worker(), 1s, c.stop_token()), ruvia::sleep_status::cancelled);
+            } else {
+                EXPECT_EQ(c.request().path(), "/inherited");
+                EXPECT_EQ(deadline, parent);
+            }
+            co_return c.text("child");
+        }
+        parent = deadline;
+        const auto shorter = co_await c.dispatch({.method_ = "GET", .target_ = "/short", .timeout_ = 20ms});
+        EXPECT_EQ(shorter.status(), ruvia::http_status::service_unavailable);
+        EXPECT_NE(shorter.body().find("handler_timeout"), std::string_view::npos);
+        const auto expired = co_await c.dispatch({.method_ = "GET", .target_ = "/must-not-run", .timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now())});
+        EXPECT_EQ(expired.status(), ruvia::http_status::service_unavailable);
+        EXPECT_FALSE(c.stop_token().stop_requested());
+        const auto inherited = co_await c.dispatch({.method_ = "GET", .target_ = "/inherited"});
+        const auto wider = co_await c.dispatch({.method_ = "GET", .target_ = "/inherited", .timeout_ = 30s});
+        EXPECT_TRUE(inherited.ok() && wider.ok() && inherited.body() == "child" && wider.body() == "child");
+        co_return c.text("parent");
+    });
+    EXPECT_EQ(body_of(app, ruvia::test_request::get("/parent")), "parent");
+}
+
+TEST(Ruvia, testing_facade_handler_deadline_bounds_http_and_blocking_even_before_timer_delivery) {
+    using namespace std::chrono_literals;
+    ruvia::test_app app;
+    const ruvia::http_client_config config{.base_url_ = "http://127.0.0.1"};
+    ruvia::http_client borrowed(app.loop(), config);
+    app.install(ruvia::use_http_client(config)).install(ruvia::bind_http_client("borrowed", borrowed));
+    app.set_server_config({.handler_timeout_ = 20ms}).on_not_found([](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+        ruvia::stop_source user;
+        const ruvia::operation_options options{.timeout_ = 2s, .stop_token_ = user.token()};
+        auto registered = c.http_client().with_options(options).get("/").send();
+        auto external = c.http_client("borrowed").with_options(options).get("/").send();
+        auto queued = c.run_blocking([] {}, options);
+        auto joined = c.run_blocking_joined([] {}, options);
+        std::this_thread::sleep_until(c.worker_services().handler_deadline().deadline().value());
+        for (auto* request : {&registered, &external}) {
+            const auto result = co_await std::move(*request);
+            EXPECT_TRUE(!result && result.error().code() == std::errc::timed_out);
+        }
+        EXPECT_EQ((co_await std::move(queued)).status(), ruvia::blocking_status::timed_out);
+        EXPECT_EQ((co_await std::move(joined)).status(), ruvia::blocking_status::timed_out);
+        EXPECT_EQ((co_await c.run_blocking([] {
+            return 42;
+        }, ruvia::blocking_cancellation::worker_only))
+                      .take_value(),
+            42);
+        co_return c.text("late");
+    });
+    const auto response = app.dispatch(ruvia::test_request::get("/outbound"));
+    EXPECT_EQ(response.status(), ruvia::http_status::service_unavailable);
 }
 
 TEST(Ruvia, testing_facade_subrequests_files_and_static_file_traversal_guards) {

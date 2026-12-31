@@ -22,7 +22,7 @@ namespace ruvia::detail {
 namespace {
 
 void validate_server_limits(const server_config& config) {
-    detail::ensure_positive_optional_durations("configured server timeouts must be greater than zero", config.idle_timeout_, config.request_header_timeout_, config.request_body_timeout_, config.write_timeout_);
+    detail::ensure_positive_optional_durations("configured server timeouts must be greater than zero", config.idle_timeout_, config.request_header_timeout_, config.request_body_timeout_, config.write_timeout_, config.handler_timeout_);
     detail::ensure_positive_duration(config.connection_scan_interval_, "connection scan interval must be greater than 0");
     detail::ensure_positive_size(config.max_buffered_body_bytes_, "buffered body limit must be greater than 0");
     detail::ensure_positive_optional_size(config.max_stream_body_bytes_, "configured stream body limit must be greater than zero");

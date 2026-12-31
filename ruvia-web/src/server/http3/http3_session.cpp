@@ -726,7 +726,7 @@ task<void> http3_session::dispatch_one(http_stream_id stream_id) {
         }, nullptr);
         const auto expectation_plan = head.expectation_plan(http_unsupported_expectation_policy::reject);
         auto admission_services = base_services_->make_request_services();
-        auto reset_request = [this, stream_id](request_reset_code error) {
+        auto reset_request = [this, stream_id](request_reset_code error) noexcept {
             const auto* code = std::get_if<http3_error_code>(&error);
             reset_stream(stream_id, code != nullptr ? *code : http3_error_code::request_cancelled);
         };

@@ -338,6 +338,75 @@ std::size_t fd_count() {
 
 }  // namespace
 
+TEST(Ruvia, http1_handler_timeout_closes_buffered_and_truncates_committed_streams) {
+    std::atomic<int> cancelled{};
+    ruvia::test::standalone_server_runner server([&cancelled](ruvia::router& routes) {
+        routes.get("/buffered", [&cancelled](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+            if (co_await ruvia::sleep_for(c.worker(), 3s, c.stop_token()) == ruvia::sleep_status::cancelled) {
+                ++cancelled;
+            }
+            co_return c.text("late");
+        });
+        routes.get("/stream", [&cancelled](ruvia::stream_context& c) -> ruvia::task<void> {
+            if (auto writer = co_await c.stream_text().commit()) {
+                co_await writer->write("started");
+                if (co_await ruvia::sleep_for(c.worker(), 3s, c.stop_token()) == ruvia::sleep_status::cancelled) {
+                    ++cancelled;
+                }
+            }
+        });
+    }, {.server_ = {.handler_timeout_ = 100ms}});
+    asio::io_context io;
+    peer buffered(io, server.endpoint(), false), stream(io, server.endpoint(), false);
+    buffered.send("GET /buffered HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    stream.send("GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    EXPECT_TRUE(buffered.read_until({}).empty());
+    const auto wire = stream.read_until({});
+    EXPECT_TRUE(wire.starts_with("HTTP/1.1 200 ") && wire.find("started") != std::string::npos);
+    EXPECT_FALSE(wire.ends_with("\r\n0\r\n\r\n"));
+    ruvia::test::wait_until([&cancelled] {
+        return cancelled.load() == 2;
+    }, 1s);
+}
+
+TEST(Ruvia, http1_handler_timeout_ends_at_sse_commit_or_successful_upgrade) {
+    static constexpr auto budget = 100ms;
+    ruvia::test::standalone_server_runner server([](ruvia::router& routes) {
+        routes.get("/events", [](ruvia::stream_context& c) -> ruvia::task<void> {
+            const auto stop = c.stop_token();
+            const auto services = c.worker_services();
+            EXPECT_TRUE(services.handler_deadline().deadline().has_value());
+            if (auto writer = co_await c.stream_sse().commit()) {
+                EXPECT_FALSE(services.handler_deadline().deadline().has_value());
+                EXPECT_EQ(co_await writer->sleep(2 * budget, stop), ruvia::sleep_status::elapsed);
+                co_await writer->write({.data_ = "live"});
+            }
+        });
+        routes.websocket("/ws", [](ruvia::upgraded_context& c, ruvia::websocket& ws) -> ruvia::task<void> {
+            EXPECT_EQ(co_await ruvia::sleep_for(c.worker(), 2 * budget, c.stop_token()), ruvia::sleep_status::elapsed);
+            co_await ws.text("live");
+        });
+        routes.connect("live.test:443", [](ruvia::upgraded_context& c, ruvia::http_tunnel& tunnel) -> ruvia::task<void> {
+            EXPECT_EQ(co_await ruvia::sleep_for(c.worker(), 2 * budget, c.stop_token()), ruvia::sleep_status::elapsed);
+            co_await tunnel.write("live");
+        });
+    }, {.server_ = {.connection_scan_interval_ = 5ms, .handler_timeout_ = budget}});
+
+    asio::io_context io;
+    peer events(io, server.endpoint(), false), ws(io, server.endpoint(), false), tunnel(io, server.endpoint(), false);
+    events.send("GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    ws.send("GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+    tunnel.send("CONNECT live.test:443 HTTP/1.1\r\nHost: live.test:443\r\n\r\n");
+    const auto expect_live = [](peer& client, std::string_view status, std::string_view marker) {
+        const auto response = client.read_until(marker);
+        EXPECT_TRUE(response.starts_with(status));
+        EXPECT_NE(response.find(marker), std::string::npos);
+    };
+    expect_live(events, "HTTP/1.1 200 ", "data: live");
+    expect_live(ws, "HTTP/1.1 101 ", "\x81\x04live");
+    expect_live(tunnel, "HTTP/1.1 200 ", "\r\n\r\nlive");
+}
+
 TEST(Ruvia, http1_stream_peer_close_stops_request_and_recycles_connections) {
     ruvia::test::tls_identity id("localhost");
     const auto key = id.private_key_file();

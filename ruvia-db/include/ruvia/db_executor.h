@@ -33,7 +33,6 @@
 namespace ruvia {
 
 namespace detail {
-struct db_executor_access;
 class db_registry;
 struct db_query_backend;
 struct prepared_db_statement;
@@ -47,9 +46,9 @@ public:
     db_executor& operator=(const db_executor&) = delete;
 
     // Inherits an empty token; a supplied state replaces user cancellation.
-    // Timeout can only tighten. Accumulate with linked_operation_options. A
-    // request-bound handle links the request's cancellation into every
-    // operation; with_options() cannot replace it.
+    // Timeout can only tighten. Accumulate with linked_operation_options.
+    // Every request-bound operation inherits the handler's absolute deadline
+    // and request cancellation, even with a supplied token.
     [[nodiscard]] db_executor with_options(operation_options options) const;
     // Select before with_cache(); streams and new transactions inherit it too.
     [[nodiscard]] db_executor with_statement_policy(db_statement_policy policy) const;
@@ -147,7 +146,6 @@ private:
             co_return std::move(*callback.result_);
         }
     }
-    friend struct detail::db_executor_access;
     friend class detail::db_registry;
     friend class db_command_set<db_executor>;
     friend class db_pipeline;

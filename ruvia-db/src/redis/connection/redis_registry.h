@@ -100,18 +100,8 @@ private:
 };
 
 struct redis_executor_access final {
-    [[nodiscard]] static redis_executor make_scoped(
-        redis_client_runtime& runtime,
-        capability_scope& scope,
-        request_io_metrics* io_metrics,
-        operation_options options,
-        stop_token request_stop) noexcept;
-
-    [[nodiscard]] static redis_executor make_scoped(
-        const redis_client& client,
-        capability_scope& scope,
-        request_io_metrics* io_metrics,
-        const stop_token& request_stop);
+    [[nodiscard]] static redis_executor make_scoped(redis_client_runtime& runtime, const const_worker_services& services, stop_token client_stop = {}) noexcept;
+    [[nodiscard]] static redis_executor make_scoped(const redis_client& client, const const_worker_services& services);
 };
 
 #endif

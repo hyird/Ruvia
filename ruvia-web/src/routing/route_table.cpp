@@ -863,6 +863,9 @@ task<http_response> detail::route_table::respond_exception(const http_request& r
 }
 
 task<http_response> detail::route_table::respond_exception(const http_request& request, std::exception_ptr exception, const context_services& services, http_error_handler_ref error_handler) const {
+    if (services.handler_timed_out()) {
+        co_return make_handler_timeout_response();
+    }
     detail::rethrow_if_inbound_request_cancellation(exception, services);
     if (error_handler == nullptr) {
         auto answer = make_default_exception_response(exception);
@@ -1019,6 +1022,9 @@ task<std::optional<http_response>> detail::route_table::dispatch_bound_stream(co
         }
     } catch (...) {
         exception = std::current_exception();
+    }
+    if (context_services_value.handler_timed_out()) {
+        co_return std::nullopt;
     }
     if (context_services_value.connection_aborted() || context_services_value.io().request_reset()) {
         if (exception != nullptr) {

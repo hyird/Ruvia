@@ -20,7 +20,6 @@
 #include "sql/cache/db_query_cache.h"
 #include "sql/execution/db_pipeline.h"
 #include "sql/execution/db_pool.h"
-#include "sql/execution/db_registry.h"
 #include "sql/query/db_query_plan.h"
 #include "sql/transaction/db_transaction_state.h"
 #ifdef RUVIA_ENABLE_POSTGRESQL
@@ -341,18 +340,6 @@ task<void> pg_executor::notify(std::string_view channel, std::string_view payloa
     return executor_.registration_.attach(discard_rows_task(start_db_statement<false>(effective, executor_.request_stop_, executor_.client_, std::move(statement.sql_), std::move(statement.params_), executor_.statement_policy_, executor_.io_metrics_)));
 }
 #endif
-
-db_executor detail::db_executor_access::make_scoped(
-    db_pool_ref_type client,
-    ::ruvia::capability_scope& capability_scope,
-    request_io_metrics* io_metrics,
-    db_query_cache_state* cache,
-    db_statement_policy statement_policy,
-    const stop_token& request_stop) noexcept {
-    db_executor scoped(client, capability_scope, io_metrics, cache, statement_policy);
-    scoped.request_stop_ = request_stop;
-    return scoped;
-}
 
 void db_executor::validate_transaction_options(const db_transaction_options& tx_options) {
     if (tx_options.retry_base_delay_.value() <= timeout_duration::duration_type::zero() ||

@@ -20,9 +20,11 @@
 #include "ruvia/http_error.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
+#include "ruvia/operation_options.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
+#include "ruvia/worker_timer.h"
 
 namespace ruvia::detail {
 
@@ -82,8 +84,33 @@ private:
     bool resource_options_{};
 };
 
+// Only a request introducing a deadline owns a timer. The worker may reset
+// the transport; cancellation from another thread only forwards the stop.
+class handler_timeout final {
+public:
+    handler_timeout(const context_services& services, operation_deadline::clock_type::time_point deadline);
+    void expire() noexcept;
+    void disarm() noexcept {
+        timer_.cancel();
+    }
+    [[nodiscard]] const stop_token& token() const noexcept {
+        return token_;
+    }
+
+private:
+    request_stream_control* stream_;
+    connection_lifecycle* connection_;
+    bool expired_{};
+    stop_source stop_;
+    stop_token token_{stop_.token()};
+    stop_registration parent_stop_;
+    worker_timer_registration timer_;
+};
+
 struct context_request_tail_state final {
     context_request_lineage lineage_{};
+    operation_deadline handler_deadline_{};
+    std::unique_ptr<handler_timeout> handler_timeout_{};
     dispatched_router_scope* router_scope_{};
     context_cors_policy* cors_{};
     std::optional<http_response_coding_selection> response_coding_{};
@@ -120,8 +147,25 @@ public:
     }
 
     [[nodiscard]] const ::ruvia::stop_token& stop_token() const noexcept {
-        return io_.stop_token();
+        return tail_ != nullptr && tail_->handler_timeout_ ? tail_->handler_timeout_->token() : io_.stop_token();
     }
+
+    void enter_handler() const;
+    [[nodiscard]] const operation_deadline& handler_deadline() const noexcept {
+        return tail_->handler_deadline_;
+    }
+    [[nodiscard]] bool handler_timed_out() const noexcept {
+        if (tail_ == nullptr || !tail_->handler_deadline_.expired()) {
+            return false;
+        }
+        if (tail_->handler_timeout_) {
+            tail_->handler_timeout_->expire();
+        }
+        return true;
+    }
+    void require_handler_time() const;
+    [[nodiscard]] bool finish_handler() const noexcept;
+    void enter_long_lived() const;
 
     [[nodiscard]] context_request_io& io() noexcept {
         return io_;
@@ -209,12 +253,9 @@ public:
         return origin_.early_data_;
     }
 
-    void reset_request(request_reset_code error) const {
+    void reset_request(request_reset_code error) const noexcept {
         if (auto* control = io_.stream_control()) {
-            if (!control->reset_requested_) {
-                control->reset_requested_ = true;
-                control->reset_(error);
-            }
+            control->reset(error);
         } else {
             abort_connection();
         }

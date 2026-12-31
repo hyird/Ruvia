@@ -41,6 +41,7 @@ constexpr std::size_t large_response_bytes = 2 * 1024 * 1024;
 struct observation final {
     std::atomic<int> buffered_bodies_{}, streamed_bodies_{}, uploads_{};
     std::atomic<bool> release_held_{}, held_view_intact_{};
+    std::atomic<bool> handler_cancelled_{};
     std::atomic<bool> send_completed_{}, send_failed_{};
     std::atomic<std::size_t> held_view_bytes_{}, datagrams_{}, datagram_bytes_{}, uploaded_bytes_{};
 };
@@ -135,6 +136,10 @@ void register_routes(ruvia::router& routes, observation& state) {
     };
     routes.post("/upload", upload);
     routes.post<ruvia::body_limit<16>>("/bounded-upload", upload);
+    routes.get("/held", [&state](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+        state.handler_cancelled_ = co_await ruvia::sleep_for(c.worker(), 3s, c.stop_token()) == ruvia::sleep_status::cancelled;
+        co_return c.text("held");
+    });
     routes.get("/brief", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         co_return c.text("brief");
     });
@@ -288,6 +293,22 @@ TEST(Ruvia, http3_slow_consumers_return_receive_credit_without_peer_input) {
     EXPECT_TRUE(tr.body_ == expected && !tr.reset_error_);
     const auto ur = client.request("POST", "/slow-upload", {}, payload);
     EXPECT_TRUE(ur.status_ == 200 && ur.body_ == expected && !ur.reset_error_);
+}
+
+TEST(Ruvia, http3_handler_timeout_resets_only_the_stalled_stream) {
+    served_case server({.connection_scan_interval_ = 5ms, .handler_timeout_ = 100ms});
+    auto client = server.connect();
+    const auto reset = client.request("GET", "/held");
+    EXPECT_EQ(reset.status_, 0);
+    EXPECT_EQ(reset.reset_error_, ruvia::http3_error_code::request_cancelled);
+    ruvia::test::wait_until([&] {
+        return server.state().handler_cancelled_.load();
+    }, 3s);
+
+    const auto served = client.request("GET", "/brief");
+    EXPECT_FALSE(served.reset_error_);
+    EXPECT_EQ(served.status_, 200);
+    EXPECT_EQ(served.body_, "brief");
 }
 
 TEST(Ruvia, http3_timeouts_rejections_and_refused_connect_discard) {

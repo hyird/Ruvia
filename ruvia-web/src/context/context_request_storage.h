@@ -144,7 +144,9 @@ public:
         request_(request),
         services_(services),
         dispatch_{match},
-        body_stream_(request_, services_) {}
+        body_stream_(request_, services_) {
+        services_.enter_handler();
+    }
 
     context_request_storage(const context_request_storage&) = delete;
     context_request_storage& operator=(const context_request_storage&) = delete;

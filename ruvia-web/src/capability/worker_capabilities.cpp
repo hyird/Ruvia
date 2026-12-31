@@ -115,6 +115,7 @@ worker_capabilities::worker_capabilities(const event_loop_ref& loop, worker_capa
         .request_target_policy_ = options.server_.request_target_policy_,
         .precompressed_static_files_ = options.server_.compression_.has_value(),
         .file_io_timeout_ = options.server_.write_timeout_,
+        .handler_timeout_ = options.server_.handler_timeout_,
         .connection_failure_ = &options.connection_failure_,
         .trusted_proxies_ = &options.trusted_proxies_,
     } {
@@ -315,10 +316,13 @@ const ruvia::env& const_worker_services::env() const noexcept {
 }
 
 http_executor const_worker_services::http_client() const {
-    return clients_.http_client(*operation_scope_, *stop_token_);
+    return http_client(default_capability_alias);
 }
 
 http_executor const_worker_services::http_client(std::string_view alias) const {
+    if (const auto deadline = handler_deadline().timeout()) {
+        return clients_.http_client(alias, *operation_scope_, *stop_token_).with_options({.timeout_ = deadline});
+    }
     return clients_.http_client(alias, *operation_scope_, *stop_token_);
 }
 

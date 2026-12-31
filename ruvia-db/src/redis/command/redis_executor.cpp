@@ -392,15 +392,11 @@ task<bool> execute_pool_watched_transaction(
     });
 }
 
-redis_executor redis_executor_access::make_scoped(
-    redis_client_runtime& runtime,
-    capability_scope& scope,
-    request_io_metrics* io_metrics,
-    operation_options options,
-    stop_token request_stop) noexcept {
-    redis_executor executor(runtime, scope, io_metrics);
-    executor.operation_options_ = std::move(options);
-    executor.request_stop_ = std::move(request_stop);
+redis_executor redis_executor_access::make_scoped(redis_client_runtime& runtime, const const_worker_services& services, stop_token client_stop) noexcept {
+    redis_executor executor(runtime, services.capability_scope(), services.io_metrics());
+    executor.operation_options_.timeout_ = services.handler_deadline().timeout();
+    executor.operation_options_.stop_token_ = std::move(client_stop);
+    executor.request_stop_ = services.stop_token();
     return executor;
 }
 
@@ -703,11 +699,6 @@ redis_subscription redis_executor::subscription() const {
     registration_.require_active();
     detail::require_bounded_redis_wait(bound_operation_options(operation_options_, request_stop_), "redis subscription requires a stop_token or finite operation timeout");
     return redis_subscription(runtime_->subscriptions(), registration_.scope(), operation_options_, request_stop_);
-}
-
-redis_executor redis_executor::bind_caller_scope(::ruvia::capability_scope& scope, request_io_metrics* io_metrics, const stop_token& stop_token_value) && {
-    registration_.require_active();
-    return detail::redis_executor_access::make_scoped(*runtime_, scope, io_metrics, std::move(operation_options_), stop_token_value);
 }
 
 namespace detail {

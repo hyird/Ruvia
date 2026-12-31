@@ -26,6 +26,7 @@
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
+#include "db/handler_deadline.h"
 #include "db/redis_client_test_support.h"
 #include "db/redis_peer.h"
 #include "http_server_fixture.h"
@@ -518,6 +519,23 @@ TEST(Ruvia, redis_pool_shared_pipeline_drains_cancelled_head_and_middle_reply) {
         peer.stop();
         EXPECT_TRUE(peer.accepts_.load() == 1U && cancelled[0] == ruvia::backend_error_code::cancelled && cancelled[1] == ruvia::backend_error_code::cancelled && values[0] == "v0" && !values[1] && !values[2] && values[3] == "v3" && after == "after");
     }
+}
+
+TEST(Ruvia, redis_live_handler_deadline_bounds_registered_and_borrowed_commands) {
+    using namespace ruvia;
+    const auto port = test::backend_port("RUVIA_REDIS_COMMANDS_PORT");
+    if (!port) {
+        GTEST_SKIP() << "Set RUVIA_REDIS_COMMANDS_PORT";
+    }
+    const redis_config config{.port_ = *port, .tls_ = {.mode_ = client_tls_mode::disabled}, .pool_size_per_worker_ = 1};
+    test::check_backend_handler_deadline<redis_client>(
+        config,
+        [&config](test_app& app, const redis_client& client) {
+        app.install(use_redis(config)).install(bind_redis("borrowed", client));
+    },
+        [](const context& c, std::string_view alias, operation_options options) {
+        return redis(c, alias).with_options(std::move(options)).exists("ruvia:deadline");
+    });
 }
 
 TEST(Ruvia, redis_host_install_bind_and_error_contracts) {

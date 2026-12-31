@@ -46,14 +46,14 @@ db_executor resolve_db(const const_worker_services& services, std::optional<std:
     const auto clients = services.client_registries();
     if (clients.has_borrowed()) {
         if (const auto* client = clients.borrowed_extension<db_client>(alias.value_or(default_capability_alias))) {
-            return db_executor_access::make_scoped(*client, services.capability_scope(), services.io_metrics(), services.stop_token());
+            return db_executor_access::make_scoped(*client, services);
         }
     }
     const auto* databases = clients.capability_registry<db_registry>();
     if (databases == nullptr) {
         throw db_error(backend_error_code::not_configured, std::nullopt, "database is not configured");
     }
-    return databases->get(services.capability_scope(), services.io_metrics(), services.stop_token(), alias);
+    return databases->get(services, alias);
 }
 
 }  // namespace

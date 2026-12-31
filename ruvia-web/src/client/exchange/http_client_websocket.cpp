@@ -279,7 +279,7 @@ task<tl::expected<websocket, http_client_failure>> http_client_websocket_request
 }
 task<tl::expected<websocket, http_client_failure>> http_client_websocket_request::connect_owned(http_client_websocket_request request) {
     request.client_.registration_.require_active();
-    const auto timeouts = request.request_options_.timeouts_;
+    const auto connect_limit = request.request_options_.timeouts_.connect_;
     auto& pool = *request.client_.pool_;
     std::shared_ptr<detail::http_client_websocket_handshake> handshake;
     std::optional<detail::http_client_request_storage> stored;
@@ -311,7 +311,7 @@ task<tl::expected<websocket, http_client_failure>> http_client_websocket_request
         });
         bool opening_expired = false;
         worker_timer_registration opening_timer;
-        const auto connect_timeout = detail::constrain_http_client_timeout(pool.config().connect_timeout_, timeouts.connect_);
+        const auto connect_timeout = detail::constrain_http_client_timeout(pool.config().connect_timeout_, connect_limit);
         if (connect_timeout) {
             (void)opening_timer.schedule(pool.worker(), deadline_after(connect_timeout->value()), [&opening_stop, &opening_expired](worker_timer_status outcome) noexcept {
                 if (outcome == worker_timer_status::expired) {
@@ -320,8 +320,7 @@ task<tl::expected<websocket, http_client_failure>> http_client_websocket_request
                 }
             });
         }
-        auto opening_options = request.client_.options_;
-        opening_options.stop_token_ = opening_stop.token();
+        operation_options opening_options{.timeout_ = request.client_.options_.timeout_, .stop_token_ = opening_stop.token()};
         std::optional<http_client_tunnel_result> opened;
         try {
             stored->set_headers(std::move(request.headers_));
@@ -355,8 +354,6 @@ task<tl::expected<websocket, http_client_failure>> http_client_websocket_request
         pool.tasks().spawn(detail::client_websocket_session::run(owner, pool.pool_stop_token()));
         result.state_->owner_ = owner;
         result.state_->retire_ = &detail::client_websocket_session::retire;
-        result.state_->defaults_ = request.client_.options_;
-        result.state_->read_timeout_ = detail::constrain_http_client_timeout(pool.config().read_timeout_, timeouts.read_);
         co_return result;
     } catch (const http_client_error& error) {
         co_return tl::unexpected(http_client_failure::from_error(error));

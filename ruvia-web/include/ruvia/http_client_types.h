@@ -344,31 +344,30 @@ struct http_client_config final {
     std::optional<timeout_duration> connect_timeout_{std::chrono::seconds(5)};
     // Bound of each transport write. An ordinary HTTP/1 request head and
     // immediate content share one write; streamed upload chunks remain separate.
-    std::optional<timeout_duration> write_timeout_{std::chrono::seconds(30)};
+    std::optional<timeout_duration> write_timeout_{std::chrono::seconds(15)};
     // Inactivity bound of a response read, restarted by every read that
     // receives bytes: the response head, body, or an HTTP/2/3 stream's DATA.
     // Until the final response head, sending request content restarts it too:
     // an origin may read the complete request before it answers. A response
     // read that waits for this client's consumer to drain buffered body
     // (HTTP/2/3: to return flow-control credit) is not inactive. Accepted
-    // tunnels use http_client_tunnel_config::idle_timeout_ instead. Expiry
-    // fails the response with timeout within request_timeout_.
-    std::optional<timeout_duration> read_timeout_{std::chrono::seconds(30)};
+    // tunnels use http_client_tunnel_config::idle_timeout_ instead. For
+    // WebSockets this bounds the opening response only, not message reads.
+    std::optional<timeout_duration> read_timeout_{std::chrono::seconds(15)};
     // Total deadline of one exchange, from admission through connect,
     // request transfer, response head and the complete body, including the
     // time the body producer waits for a slow consumer (read(), pipe_to()) to
     // drain max_response_bytes_ of buffered body. Expiry fails the response
     // with timeout and discards its connection. An operation's own timeout can
     // only tighten it; nullopt leaves no configured total upper bound.
-    // Accepted WebSockets have no implicit total lifetime limit; their active
-    // operations retain read/write, heartbeat, close and explicit operation bounds.
+    // Accepted WebSockets use their own lifecycle and per-operation limits.
     std::optional<timeout_duration> request_timeout_{std::chrono::seconds(30)};
     // Bound of each admission phase within request_timeout_: waiting for a
     // max_open_ slot, another request's connection negotiation, a draining
     // session to retire, or HTTP/2 or HTTP/3 stream capacity. This request's
     // own dial and handshake use connect_timeout_ instead; stream admission
     // starts a new wait after connecting. Applies even without a total limit.
-    std::optional<timeout_duration> acquire_timeout_{std::chrono::seconds(5)};
+    std::optional<timeout_duration> acquire_timeout_{std::chrono::seconds(2)};
     // A pooled HTTP/1 connection between exchanges, or an HTTP/2 connection
     // without streams, closes once idle this long. Independently, an idle
     // HTTP/1 connection closes as soon as its peer ends it or sends bytes.

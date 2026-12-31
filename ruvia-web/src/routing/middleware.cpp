@@ -165,6 +165,7 @@ bool prepare_next_await(next_state& state_value) {
         return true;
     }
     auto& context_value = *state_value.context_;
+    context_access::services(context_value).require_handler_time();
     if (state_value.invocation_ != next_state::invocation_type::ready) {
         store_next_misuse_error(context_value, "next() called multiple times", "next_called_multiple_times");
         return true;

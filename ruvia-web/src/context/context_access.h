@@ -242,6 +242,7 @@ private:
 };
 
 [[nodiscard]] http_response make_default_error_response(http_error_view error);
+[[nodiscard]] http_response make_handler_timeout_response();
 
 // The default 404 answer for a request no route matched.
 [[nodiscard]] http_response make_route_not_found_response();

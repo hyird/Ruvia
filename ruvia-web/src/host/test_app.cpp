@@ -432,6 +432,10 @@ struct test_app::impl_type final {
             }
             co_await tail.dispatch_buffered(routes_value, input, policy, services, response, bind_document_root());
         }
+        if (!services.finish_handler()) {
+            tail.disable_response_coding();
+            response = detail::make_handler_timeout_response();
+        }
         const auto preparation = tail.prepare(response, options_, worker_);
         const auto* ready = preparation.ready();
         const auto prepared = ready != nullptr ? *ready : co_await tail.finish_prepare(preparation, response, options_, routes_value, services);

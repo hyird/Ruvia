@@ -1169,9 +1169,9 @@ public:
     // Returns a request-scoped view whose policy is applied to every typed
     // command and inherited by pipelines and transactions created from it.
     // Empty tokens inherit; supplied states replace user cancellation. Timeout
-    // can only tighten. Accumulate with linked_operation_options. A
-    // request-bound handle links the request's cancellation into every
-    // operation; with_options() cannot replace it.
+    // can only tighten. Accumulate with linked_operation_options.
+    // Every request-bound operation inherits the handler's absolute deadline
+    // and request cancellation, even with a supplied token.
     [[nodiscard]] redis_executor with_options(operation_options options) const;
 
     // Borrows the owning worker; an expired capability cannot expose it.
@@ -1401,9 +1401,6 @@ private:
     template <typename result_type>
     [[nodiscard]] task<result_type> issue(detail::redis_owned_command&& command, detail::redis_typed_decoder<result_type> decoder) const;
 
-    friend redis_executor detail::redis_from_services(ruvia::const_worker_services);
-    friend redis_executor detail::redis_from_services(ruvia::const_worker_services, std::string_view);
-    [[nodiscard]] redis_executor bind_caller_scope(::ruvia::capability_scope& scope, request_io_metrics* io_metrics, const stop_token& stop_token_value) &&;
     void expire_capability() noexcept;
     [[nodiscard]] detail::redis_pool& pool() const noexcept;
     [[nodiscard]] detail::redis_pool& blocking_pool() const;
@@ -1436,8 +1433,8 @@ public:
     [[nodiscard]] task<void> connect(operation_options options = {}) &;
     // Each call registers one allocation-free capability with the client
     // operation scope, so keep the returned handle for a sequence of commands
-    // instead of calling executor() per command. Like ruvia::redis(host), the
-    // handle carries no operation options; derive them with with_options().
+    // instead of calling executor() per command. A standalone handle has
+    // no request deadline and defaults to the client's lifetime token.
     [[nodiscard]] redis_executor executor() const& RUVIA_LIFETIMEBOUND;
     redis_executor executor() const&& = delete;
 

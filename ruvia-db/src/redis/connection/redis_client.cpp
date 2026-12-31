@@ -263,7 +263,7 @@ public:
         lifecycle_.emplace(*this, loop_);
     }
     [[nodiscard]] redis_executor executor();
-    [[nodiscard]] redis_executor scoped_executor(capability_scope& scope, request_io_metrics* io_metrics, const stop_token& request_stop);
+    [[nodiscard]] redis_executor scoped_executor(const const_worker_services& services);
 
     [[nodiscard]] const worker_ref& worker() const noexcept {
         return worker_;
@@ -301,17 +301,13 @@ redis_executor redis_client_state::executor() {
     return runtime_.executor(lifecycle().capability_scope(), {.stop_token_ = lifecycle().token()});
 }
 
-redis_executor redis_client_state::scoped_executor(capability_scope& scope, request_io_metrics* io_metrics, const stop_token& request_stop) {
+redis_executor redis_client_state::scoped_executor(const const_worker_services& services) {
     lifecycle().require_ready();
-    return redis_executor_access::make_scoped(runtime_, scope, io_metrics, {.stop_token_ = lifecycle().token()}, request_stop);
+    return redis_executor_access::make_scoped(runtime_, services, lifecycle().token());
 }
 
-redis_executor redis_executor_access::make_scoped(
-    const redis_client& client,
-    capability_scope& scope,
-    request_io_metrics* io_metrics,
-    const stop_token& request_stop) {
-    return client.state_->scoped_executor(scope, io_metrics, request_stop);
+redis_executor redis_executor_access::make_scoped(const redis_client& client, const const_worker_services& services) {
+    return client.state_->scoped_executor(services);
 }
 
 }  // namespace ruvia::detail

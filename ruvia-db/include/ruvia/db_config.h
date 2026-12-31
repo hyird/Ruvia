@@ -89,7 +89,7 @@ struct db_config final {
     std::optional<timeout_duration> read_timeout_{};
     std::optional<timeout_duration> write_timeout_{};
     std::optional<timeout_duration> command_timeout_{std::chrono::seconds(30)};
-    std::optional<timeout_duration> acquire_timeout_{std::chrono::seconds(5)};
+    std::optional<timeout_duration> acquire_timeout_{std::chrono::seconds(2)};
     // Overall deadline of one connection lease: a transaction from the moment
     // in_transaction() acquires its connection (before BEGIN) through commit()
     // or rollback(), and a streaming result from query_stream() until it is

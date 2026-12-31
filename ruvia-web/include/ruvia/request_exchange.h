@@ -109,8 +109,8 @@ public:
     const worker_ref& worker() const&& = delete;
 
     // Observes worker shutdown (application::request_stop() closes every connection
-    // at once, with no drain phase) and, for a subrequest, explicit
-    // cancellation. db(), redis() and run_blocking() bind this
+    // at once, with no drain phase), handler deadline expiry and explicit
+    // subrequest cancellation. http_client(), db(), redis() and run_blocking() bind this
     // token automatically. Explicit operation tokens are combined with it.
     //
     // Cancellation is cooperative: framework waits, including streaming sleep(),

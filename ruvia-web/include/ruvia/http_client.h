@@ -981,7 +981,8 @@ public:
     RUVIA_DETAIL_CLIENT_BUILDER_SETTER(http_client_websocket_request, lifecycle, (websocket_lifecycle_options options), (options))
     // Applies to incoming messages and submitted application frames; zero is invalid.
     RUVIA_DETAIL_CLIENT_BUILDER_SETTER(http_client_websocket_request, max_message_bytes, (std::size_t limit), (limit))
-    // Connect and request deadlines bound opening only, not the session lifetime.
+    // HTTP read, connect and request deadlines and with_options() cancellation
+    // bound opening only. The session uses lifecycle() and per-operation options.
     [[nodiscard]] task<tl::expected<websocket, http_client_failure>> connect() &&;
 
 private:

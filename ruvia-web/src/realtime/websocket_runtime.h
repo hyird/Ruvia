@@ -166,8 +166,6 @@ public:
     bool message_send_active_{false};
     bool fragmented_message_active_{false};
     std::uint64_t fragmented_message_sequence_{0};
-    operation_options defaults_;
-    std::optional<timeout_duration> read_timeout_;
     std::shared_ptr<void> owner_;
     void (*retire_)(void*) noexcept {nullptr};
     duplex_byte_lane lane_;

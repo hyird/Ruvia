@@ -189,13 +189,17 @@ void http_response_tail::bind_services(context_services& services) & noexcept {
     client_address_ = remote_address_;
 }
 
-context_services http_response_tail::bind_subrequest(const context_services& parent, const stop_token& stop) & noexcept {
+context_services http_response_tail::bind_subrequest(const context_services& parent, const stop_token& stop, operation_deadline deadline) & {
     context_services child(parent, stop);
     bind_services(child);
     // Charge outbound work to the parent without exposing its response
     // negotiation or router recovery scope to the child, even transiently.
-    if (parent.tail_ != nullptr) {
-        tail_state_.lineage_ = parent.tail_->lineage_;
+    tail_state_.lineage_ = parent.tail_->lineage_;
+    tail_state_.handler_deadline_ = deadline;
+    // The parent token already carries its timer. Only a shorter deadline
+    // needs a new cancellation source, isolated from the parent transport.
+    if (deadline.deadline() != parent.handler_deadline().deadline()) {
+        tail_state_.handler_timeout_ = std::make_unique<handler_timeout>(child, *deadline.deadline());
     }
     return child;
 }
@@ -316,6 +320,9 @@ http_request_admission http_response_tail::admit(const http_request_admission_in
 
 task<void> http_response_tail::dispatch_buffered(const route_table& routes, const http_request_admission_input& input, const http_request_admission_policy& policy, context_services& services, http_response& response, document_root_binding document_root) & {
     const auto admission = admit(input, policy, services);
+    if (services.handler_timed_out()) {
+        co_return;
+    }
     if (const auto* rejection = admission.rejection()) {
         // As in the server: a rejection does not inherit the coding promise.
         disable_response_coding();

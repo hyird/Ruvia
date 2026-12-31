@@ -38,7 +38,7 @@ struct tcp_client_config final {
     // RFC 7301 opaque protocol names, in preference order: 1..255 bytes each,
     // at most 65535 encoded bytes in total. Non-empty offers require TLS.
     std::vector<std::string> alpn_{};
-    std::optional<timeout_duration> connect_timeout_{std::chrono::seconds(30)};
+    std::optional<timeout_duration> connect_timeout_{std::chrono::seconds(5)};
     std::optional<timeout_duration> read_timeout_{};
     std::optional<timeout_duration> write_timeout_{};
 };

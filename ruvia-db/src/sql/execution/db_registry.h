@@ -16,6 +16,7 @@
 #include "ruvia/task.h"
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
+#include "ruvia/worker_services.h"
 #include "sql/cache/db_query_cache.h"
 #include "sql/execution/db_config_storage.h"
 #include "sql/execution/db_pool.h"
@@ -33,19 +34,7 @@ class redis_client_runtime;
 class redis_registry;
 
 struct db_executor_access final {
-    [[nodiscard]] static db_executor make_scoped(
-        db_pool_ref_type client,
-        ::ruvia::capability_scope& capability_scope,
-        request_io_metrics* io_metrics,
-        db_query_cache_state* cache,
-        db_statement_policy statement_policy,
-        const stop_token& request_stop) noexcept;
-
-    [[nodiscard]] static db_executor make_scoped(
-        const db_client& client,
-        ::ruvia::capability_scope& capability_scope,
-        request_io_metrics* io_metrics,
-        const stop_token& request_stop);
+    [[nodiscard]] static db_executor make_scoped(const db_client& client, const const_worker_services& services);
 };
 
 class db_registry final {
@@ -65,8 +54,8 @@ public:
     void close_now() noexcept;
     // Join only after the owner has retired scopes that can still hand off writes.
     [[nodiscard]] task<void> join_after_operations() &;
-    // `io_metrics` is the request's counter block, or null outside a request.
-    [[nodiscard]] db_executor get(capability_scope& capability_scope, request_io_metrics* io_metrics, const stop_token& request_stop = {}, std::optional<std::string_view> alias = {}) const;
+    [[nodiscard]] db_executor get(capability_scope& scope, request_io_metrics* io_metrics, std::optional<std::string_view> alias = {}) const;
+    [[nodiscard]] db_executor get(const const_worker_services& services, std::optional<std::string_view> alias = {}) const;
 
     template <typename driver_type>
     using pool_owner_ptr_type = std::unique_ptr<db_pool<driver_type>>;

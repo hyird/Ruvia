@@ -178,6 +178,7 @@ template <typename sink>
 // The context retains header storage through handshake construction. The
 // protocol plan copies the views before this temporary pointer table is freed.
 [[nodiscard]] inline inline_http_header_views<> websocket_response_headers(context& context_value) {
+    context_access::services(context_value).require_handler_time();
     return inline_http_header_views<>(context_access::handshake_headers(context_value));
 }
 
@@ -307,6 +308,7 @@ using websocket_upgrade_attempt = tl::expected<websocket_upgrade_commit<stream_t
 template <typename stream_type>
 void open_server_websocket_session(std::optional<websocket_session_connection<stream_type>>& session, websocket_upgrade_commit<stream_type>& committed, const context_services& services, const http_server_options& options, const websocket_route_endpoint& endpoint, connection_scanner::entry& scanner_entry, inbound_buffer_account& inbound, std::string_view initial_bytes) {
     try {
+        services.enter_long_lived();
         session.emplace(committed.take_stream(), services.worker(), make_server_websocket_session_options(options, endpoint, committed.compression(), committed.take_subprotocol(), initial_bytes, inbound));
     } catch (...) {
         committed.abort();
@@ -343,6 +345,7 @@ struct tunnel_upgrade_session_operation final {
     // Commits the upgrade head the context stages (accepted status plus
     // policy) and opens the session over the transport that head hands over.
     [[nodiscard]] task<void> establish(context& context_value) {
+        services_.require_handler_time();
         auto head_response = prepare_tunnel_upgrade_response_head(context_value, version_, kind_, config_);
         std::optional<transport_type> transport;
         if constexpr (requires { commit_upgrade_(context_value, head_response).operator co_await(); }) {
@@ -351,6 +354,7 @@ struct tunnel_upgrade_session_operation final {
             transport.emplace(commit_upgrade_(context_value, head_response));
         }
         try {
+            services_.enter_long_lived();
             session_.emplace(std::move(*transport), services_.worker(), &inbound_, config_.datagrams_, pending_);
         } catch (...) {
             transport->abort();

@@ -173,15 +173,10 @@ std::uint64_t websocket::bytes_sent() const noexcept {
 }
 task<std::optional<websocket_message>> detail::websocket_state::read(operation_options operation) & {
     require_active();
-    operation = override_operation_options(defaults_, std::move(operation));
-    if (read_timeout_) {
-        operation = override_operation_options({.timeout_ = read_timeout_->value()}, std::move(operation));
-    }
     return lane_.attach(core_.read(std::move(operation), &lane_));
 }
 task<void> detail::websocket_state::send(websocket_message message, websocket_send_options options, operation_options operation) & {
     require_active();
-    operation = override_operation_options(defaults_, std::move(operation));
     if (fragmented_message_active_) {
         throw std::logic_error("a fragmented websocket message is in progress");
     }
@@ -192,7 +187,6 @@ task<void> detail::websocket_state::send(websocket_message message, websocket_se
 
 task<void> detail::websocket_state::close(websocket_close_options options, operation_options operation) & {
     require_active();
-    operation = override_operation_options(defaults_, std::move(operation));
     return lane_.attach(close_websocket_with_reason(core_, options.code_, std::string(options.reason_.view()), std::move(operation), lane_, message_send_active_));
 }
 
@@ -254,7 +248,6 @@ task<void> detail::websocket_state::write(websocket_opcode opcode, outbound_byte
     if (extent == detail::websocket_write_extent::message && fragmented_message_active_ && (opcode == websocket_opcode::text || opcode == websocket_opcode::binary)) {
         throw std::logic_error("a fragmented websocket message is in progress");
     }
-    operation = override_operation_options(defaults_, std::move(operation));
     return lane_.attach(write_websocket_payload(core_, opcode, std::move(payload_value), lane_, compress, extent, std::move(operation), fragmented_message_active_));
 }
 

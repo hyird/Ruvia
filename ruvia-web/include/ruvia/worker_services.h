@@ -25,10 +25,10 @@ namespace ruvia {
 // any caller-supplied options.stop_token_.
 enum class blocking_cancellation : std::uint8_t {
     // Inherits the host's stop_token() (worker shutdown plus single-request
-    // disconnect or subrequest cancellation).
+    // disconnect, handler timeout or subrequest cancellation) and deadline.
     inherit,
-    // Inherits only worker shutdown cancellation, ignoring single-request
-    // disconnect or subrequest cancellation (for example, shared cache refresh).
+    // Inherits only worker shutdown, not request cancellation or its deadline
+    // (for example, shared cache refresh).
     worker_only,
 };
 
@@ -268,6 +268,10 @@ public:
     [[nodiscard]] const ::ruvia::stop_token& stop_token() const noexcept {
         return *stop_token_;
     }
+    // Unbounded for posted work and after a long-lived session takes over.
+    [[nodiscard]] operation_deadline handler_deadline() const noexcept {
+        return handler_deadline_ != nullptr ? *handler_deadline_ : operation_deadline{};
+    }
     [[nodiscard]] const worker_ref& worker() const noexcept {
         return *worker_;
     }
@@ -276,7 +280,7 @@ private:
     friend class worker_services;
 
     // `io_metrics` is the request's counter block, null for a posted job.
-    constexpr const_worker_services(const worker_ref& worker, const ::ruvia::stop_token& stop_token_value, const ::ruvia::stop_token& worker_stop_token, const detail::worker_state_registry* worker_states, worker_client_registry_view clients, ::ruvia::capability_scope& operation_scope_value, ::ruvia::request_io_metrics* io_metrics, const ruvia::env* env) noexcept :
+    constexpr const_worker_services(const worker_ref& worker, const ::ruvia::stop_token& stop_token_value, const ::ruvia::stop_token& worker_stop_token, const detail::worker_state_registry* worker_states, worker_client_registry_view clients, ::ruvia::capability_scope& operation_scope_value, ::ruvia::request_io_metrics* io_metrics, const ruvia::env* env, const operation_deadline* handler_deadline) noexcept :
         worker_(&worker),
         stop_token_(&stop_token_value),
         worker_stop_token_(&worker_stop_token),
@@ -284,7 +288,8 @@ private:
         clients_(clients),
         operation_scope_(&operation_scope_value),
         io_metrics_(io_metrics),
-        env_(env) {}
+        env_(env),
+        handler_deadline_(handler_deadline) {}
 
     [[nodiscard]] constexpr const_worker_services overlay(const detail::borrowed_clients* clients, const detail::worker_state_registry* states) const noexcept {
         auto copy = *this;
@@ -310,6 +315,9 @@ private:
         switch (cancellation) {
             case blocking_cancellation::inherit:
                 base_token = stop_token_;
+                if (const auto deadline = handler_deadline().timeout()) {
+                    options = override_operation_options({.timeout_ = deadline}, std::move(options));
+                }
                 break;
             case blocking_cancellation::worker_only:
                 base_token = worker_stop_token_;
@@ -346,6 +354,7 @@ private:
     ::ruvia::capability_scope* operation_scope_;
     ::ruvia::request_io_metrics* io_metrics_;
     const ruvia::env* env_;
+    const operation_deadline* handler_deadline_;
 };
 
 // The worker-level resources a mutable request or posted job reaches, built on
@@ -397,6 +406,9 @@ public:
     [[nodiscard]] const ::ruvia::stop_token& stop_token() const noexcept {
         return base_.stop_token();
     }
+    [[nodiscard]] operation_deadline handler_deadline() const noexcept {
+        return base_.handler_deadline();
+    }
     [[nodiscard]] const worker_ref& worker() const noexcept {
         return base_.worker();
     }
@@ -415,8 +427,8 @@ private:
     constexpr explicit worker_services(const_worker_services base) noexcept :
         base_(base) {}
 
-    constexpr worker_services(const worker_ref& worker, const ::ruvia::stop_token& stop_token_value, const ::ruvia::stop_token& worker_stop_token, const detail::worker_state_registry* worker_states, worker_client_registry_view clients, ::ruvia::capability_scope& operation_scope_value, ::ruvia::request_io_metrics* io_metrics, const ruvia::env* env) noexcept :
-        base_(worker, stop_token_value, worker_stop_token, worker_states, clients, operation_scope_value, io_metrics, env) {}
+    constexpr worker_services(const worker_ref& worker, const ::ruvia::stop_token& stop_token_value, const ::ruvia::stop_token& worker_stop_token, const detail::worker_state_registry* worker_states, worker_client_registry_view clients, ::ruvia::capability_scope& operation_scope_value, ::ruvia::request_io_metrics* io_metrics, const ruvia::env* env, const operation_deadline* handler_deadline = nullptr) noexcept :
+        base_(worker, stop_token_value, worker_stop_token, worker_states, clients, operation_scope_value, io_metrics, env, handler_deadline) {}
 
     // Returns a derived view layering router/scope clients and worker states
     // over this view while preserving fallback to parent/host resources.
@@ -454,7 +466,7 @@ public:
     const std::remove_const_t<state_type>& worker_state() const&& = delete;
 
     // The callable executes on the blocking pool and must own everything it
-    // touches. Completion resumes on this worker; options.timeout_ or shutdown
+    // touches. Completion resumes on this worker; request or operation timeout or shutdown
     // stops the wait without joining a still-running foreign callable, and
     // options.stop_token_ is combined with the host's stop_token().
     // Rejection and callable exceptions are retained in blocking_result. Inspect
