@@ -6,6 +6,7 @@
 #include <limits>
 #include <string_view>
 
+#include "ruvia/borrowed_text.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_message.h"
 
@@ -15,15 +16,24 @@ namespace ruvia::detail {
 // Other has no cache slot; the remaining identities map to compact slots.
 enum class http_field_kind : std::uint8_t { other,
     accept,
+    accept_charset,
     accept_encoding,
+    accept_language,
     access_control_request_headers,
     access_control_request_method,
     authorization,
+    cache_control,
+    capsule_protocol,
     connection,
     content_encoding,
+    content_language,
     content_length,
+    content_location,
+    content_range,
     content_type,
     cookie,
+    date,
+    early_data,
     expect,
     host,
     if_match,
@@ -31,8 +41,10 @@ enum class http_field_kind : std::uint8_t { other,
     if_none_match,
     if_range,
     if_unmodified_since,
+    max_forwards,
     origin,
     range,
+    referer,
     sec_websocket_key,
     sec_websocket_protocol,
     sec_websocket_version,
@@ -45,29 +57,43 @@ enum class http_field_kind : std::uint8_t { other,
     sec_websocket_extensions,
     te,
     trailer,
-    proxy_authorization };
+    via,
+    authentication_info,
+    proxy_authentication_info,
+    proxy_authorization,
+    alt_svc,
+    alt_used };
 
-inline constexpr std::size_t http_field_kind_count = static_cast<std::uint8_t>(http_field_kind::proxy_authorization) + 1;
+inline constexpr std::size_t http_field_kind_count = static_cast<std::uint8_t>(http_field_kind::alt_used) + 1;
 
 [[nodiscard]] inline constexpr std::size_t http_field_kind_known_slot(http_field_kind kind) noexcept {
     const auto index = static_cast<std::size_t>(kind);
     return index == 0 ? http_field_kind_count : index - 1;
 }
 
-// Only known kinds have a bit. Skipping `other` leaves all 32 slots usable.
-[[nodiscard]] inline constexpr std::uint32_t http_field_kind_known_bit(http_field_kind kind) noexcept {
-    static_assert(http_field_kind_count - 1 <= std::numeric_limits<std::uint32_t>::digits);
-    return std::uint32_t{1} << http_field_kind_known_slot(kind);
+// Only known kinds have a bit, shared by the request index and field validator.
+[[nodiscard]] inline constexpr std::uint64_t http_field_kind_known_bit(http_field_kind kind) noexcept {
+    static_assert(http_field_kind_count - 1 <= std::numeric_limits<std::uint64_t>::digits);
+    return std::uint64_t{1} << http_field_kind_known_slot(kind);
 }
 
-[[nodiscard]] inline constexpr std::uint32_t singleton_request_header_bit(http_field_kind kind) noexcept {
+[[nodiscard]] inline constexpr std::uint64_t singleton_request_header_bit(http_field_kind kind) noexcept {
     switch (kind) {
         case http_field_kind::access_control_request_method:
+        case http_field_kind::alt_used:
         case http_field_kind::authorization:
+        case http_field_kind::proxy_authorization:
+        case http_field_kind::capsule_protocol:
+        case http_field_kind::content_location:
+        case http_field_kind::content_range:
         case http_field_kind::content_type:
+        case http_field_kind::referer:
+        case http_field_kind::date:
+        case http_field_kind::early_data:
         case http_field_kind::if_modified_since:
         case http_field_kind::if_range:
         case http_field_kind::if_unmodified_since:
+        case http_field_kind::max_forwards:
         case http_field_kind::origin:
         case http_field_kind::range:
         case http_field_kind::sec_websocket_key:
@@ -76,10 +102,15 @@ inline constexpr std::size_t http_field_kind_count = static_cast<std::uint8_t>(h
             return http_field_kind_known_bit(kind);
         case http_field_kind::other:
         case http_field_kind::accept:
+        case http_field_kind::accept_charset:
         case http_field_kind::accept_encoding:
+        case http_field_kind::accept_language:
         case http_field_kind::access_control_request_headers:
+        case http_field_kind::alt_svc:
+        case http_field_kind::cache_control:
         case http_field_kind::connection:
         case http_field_kind::content_encoding:
+        case http_field_kind::content_language:
         case http_field_kind::content_length:
         case http_field_kind::cookie:
         case http_field_kind::expect:
@@ -95,7 +126,9 @@ inline constexpr std::size_t http_field_kind_count = static_cast<std::uint8_t>(h
         case http_field_kind::sec_websocket_extensions:
         case http_field_kind::te:
         case http_field_kind::trailer:
-        case http_field_kind::proxy_authorization:
+        case http_field_kind::via:
+        case http_field_kind::authentication_info:
+        case http_field_kind::proxy_authentication_info:
             return 0;
     }
     return 0;
@@ -128,6 +161,13 @@ inline constexpr std::uint32_t response_header_upgrade = 1U << 22;
 inline constexpr std::uint32_t response_header_trailer = 1U << 23;
 inline constexpr std::uint32_t response_header_keep_alive = 1U << 24;
 inline constexpr std::uint32_t response_header_proxy_connection = 1U << 25;
+inline constexpr std::uint32_t response_header_accept = 1U << 26;
+inline constexpr std::uint32_t response_header_accept_encoding = 1U << 27;
+inline constexpr std::uint32_t response_header_age = 1U << 28;
+inline constexpr std::uint32_t response_header_expires = 1U << 29;
+inline constexpr std::uint32_t response_header_retry_after = 1U << 30;
+inline constexpr std::uint32_t response_header_capsule_protocol = 1U << 31;
+inline constexpr std::uint32_t last_response_header_bit = response_header_capsule_protocol;
 
 [[nodiscard]] inline constexpr std::size_t response_known_header_slot(std::uint32_t bit) noexcept {
     constexpr std::uint32_t known_mask = (1U << response_known_header_count) - 1U;
@@ -138,7 +178,21 @@ inline constexpr std::uint32_t response_header_proxy_connection = 1U << 25;
 }
 
 [[nodiscard]] inline bool response_header_append_forbidden(std::uint32_t bit) noexcept {
-    return bit == response_header_content_length || bit == response_header_content_type || bit == response_header_date || bit == response_header_server || bit == response_header_transfer_encoding || bit == response_header_access_control_allow_origin || bit == response_header_access_control_allow_credentials || bit == response_header_access_control_max_age || bit == response_header_content_range || bit == response_header_etag || bit == response_header_last_modified || bit == response_header_location;
+    constexpr auto singletons = response_header_content_length | response_header_content_type | response_header_date | response_header_server | response_header_transfer_encoding |
+        response_header_access_control_allow_origin | response_header_access_control_allow_credentials | response_header_access_control_max_age | response_header_content_range |
+        response_header_etag | response_header_last_modified | response_header_location | response_header_age | response_header_expires | response_header_retry_after | response_header_capsule_protocol;
+    return (bit & singletons) != 0;
+}
+
+// These control fields are end-to-end and have no trailer semantics.
+// Unlike the integrity fields themselves, digest preferences belong in
+// the head (RFC 9110 §§6.5.1, 7.6.1; RFC 9218 §5; RFC 9530 §§2–4).
+[[nodiscard]] inline bool is_header_only_end_to_end_extension(std::string_view name) noexcept {
+    return http_ascii_equals_ignore_case(name, "Priority") || http_ascii_equals_ignore_case(name, "Want-Content-Digest") || http_ascii_equals_ignore_case(name, "Want-Repr-Digest");
+}
+
+[[nodiscard]] constexpr bool is_request_credential_field(http_field_kind kind) noexcept {
+    return kind == http_field_kind::authorization || kind == http_field_kind::proxy_authorization || kind == http_field_kind::cookie;
 }
 
 // Registry entries have static storage. An empty name denotes an extension;
@@ -155,7 +209,7 @@ struct http_field_classification final {
 
     // RFC 7541 §7.1.3 / RFC 9204 §4.2.1.
     [[nodiscard]] constexpr bool never_indexed() const noexcept {
-        return kind_ == http_field_kind::authorization || kind_ == http_field_kind::proxy_authorization || kind_ == http_field_kind::cookie || response_bit_ == response_header_set_cookie;
+        return is_request_credential_field(kind_) || response_bit_ == response_header_set_cookie;
     }
 
     // RFC 9113 §8.2.2 / RFC 9114 §4.2. The response bit also identifies

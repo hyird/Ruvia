@@ -83,14 +83,21 @@ ruvia::task<void> run_spa_fallback_test(const std::filesystem::path& root_dir, c
     auto ephemeral = ruvia::bind_ephemeral_tcp_listener("127.0.0.1", 1);
     const auto port = ephemeral.port();
 
-    auto publisher = co_await ruvia::static_root_publisher::open_async(worker, {
-                                                                                   .root_ = root_dir,
-                                                                                   .static_options_ = {
-                                                                                       .spa_fallback_file_ = "index.html",
-                                                                                       .spa_fallback_exclude_prefixes_ = {"/%61pi", "/ws"},
-                                                                                   },
-                                                                                   .refresh_interval_ = std::nullopt,
-                                                                               });
+    EXPECT_THROW((void)ruvia::static_root_publisher({.root_ = root_dir}), std::logic_error);
+    std::string cache = "no-cache";
+    auto opening = ruvia::static_root_publisher::open_async(worker, {
+                                                                        .root_ = root_dir,
+                                                                        .static_options_ = {
+                                                                            .cache_control_ = cache,
+                                                                            .spa_fallback_file_ = "index.html",
+                                                                            .spa_fallback_exclude_prefixes_ = {"/%61pi", "/ws"},
+                                                                        },
+                                                                        .refresh_interval_ = std::nullopt,
+                                                                    });
+    cache.front() = 'x';
+    auto publisher = co_await std::move(opening);
+    EXPECT_THROW((void)publisher.refresh_now(), std::logic_error);
+    EXPECT_EQ(publisher.refresh_failures(), 0U);
 
     ruvia::router routes(worker);
     routes.set_static_root(publisher);
@@ -106,7 +113,7 @@ ruvia::task<void> run_spa_fallback_test(const std::filesystem::path& root_dir, c
     }});
     server.append_listener(ruvia::listen_config{
         .address_ = "127.0.0.1",
-        .service_ = ruvia::http_service{.port_ = port},
+        .service_ = ruvia::http_service{.port_ = port, .dispatch_ = ruvia::http_dispatch::request_stream},
         .inherited_sockets_ = std::move(ephemeral).take_http_sockets(),
     });
     co_await server.start();
@@ -121,6 +128,9 @@ ruvia::task<void> run_spa_fallback_test(const std::filesystem::path& root_dir, c
             co_return std::pair<ruvia::http_status_code, std::string>{ruvia::http_status::internal_server_error, {}};
         }
         const auto status = res->status();
+        if (path == "/app.js") {
+            EXPECT_EQ(res->header("Cache-Control"), "no-cache");
+        }
         auto body = co_await res->bytes();
         EXPECT_TRUE(body.has_value());
         co_return std::pair<ruvia::http_status_code, std::string>{status, body ? std::string(body->text()) : std::string{}};
@@ -164,6 +174,7 @@ ruvia::task<void> run_insecure_tls_client_test(const ruvia::test::tls_identity& 
         .service_ = ruvia::https_service{
             .port_ = port,
             .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}}},
+            .dispatch_ = ruvia::http_dispatch::request_stream,
         },
         .inherited_sockets_ = std::move(ephemeral).take_https_sockets(),
     });
@@ -186,22 +197,35 @@ ruvia::task<void> run_insecure_tls_client_test(const ruvia::test::tls_identity& 
                                         .connect_timeout_ = std::nullopt,
                                         .tls_ = {.mode_ = ruvia::http_client_tls_mode::insecure_skip_verify},
                                     });
-    auto r1 = co_await client.executor("selfsigned").get("/check").basic_auth("alice", "s3cr3t").configure({.allow_replay_ = false}).send();
+    auto basic = client.executor("selfsigned").get("/check");
+    basic.basic_auth("alice", "p:q");
+    EXPECT_THROW(basic.basic_auth("a:b", "c"), std::invalid_argument);
+    for (const char control : {'\0', '\t', '\x1f', '\x7f'}) {
+        const std::string bad{'a', control, 'b'};
+        EXPECT_THROW(basic.basic_auth(bad, "ok"), std::invalid_argument);
+        EXPECT_THROW(basic.basic_auth("ok", bad), std::invalid_argument);
+    }
+    auto r1 = co_await std::move(basic).configure({.allow_replay_ = false}).send();
     EXPECT_TRUE(r1.has_value());
     if (r1) {
         auto body = co_await r1->bytes();
         EXPECT_TRUE(body.has_value());
         if (body) {
-            EXPECT_EQ(body->text(), "Basic YWxpY2U6czNjcjN0");
+            EXPECT_EQ(body->text(), "Basic YWxpY2U6cDpx");
         }
     }
-    auto r2 = co_await client.executor("selfsigned").get("/check").bearer_auth("tok-123").send();
+    auto bearer = client.executor("selfsigned").get("/check");
+    bearer.bearer_auth("aZ09-._~+/==");
+    for (const auto bad : {"", " ab", "a b", "a\tb", "a=b", "==", "a,b", "a\x80"}) {
+        EXPECT_THROW(bearer.bearer_auth(bad), std::invalid_argument);
+    }
+    auto r2 = co_await std::move(bearer).send();
     EXPECT_TRUE(r2.has_value());
     if (r2) {
         auto body = co_await r2->bytes();
         EXPECT_TRUE(body.has_value());
         if (body) {
-            EXPECT_EQ(body->text(), "Bearer tok-123");
+            EXPECT_EQ(body->text(), "Bearer aZ09-._~+/==");
         }
     }
     co_await client.shutdown();
@@ -806,7 +830,7 @@ TEST(Ruvia, AccessLogRoutePatternAttributesSendStaticFileAndPublisherWorkerGuard
         }});
         server.append_listener(ruvia::listen_config{
             .address_ = "127.0.0.1",
-            .service_ = ruvia::http_service{.port_ = port},
+            .service_ = ruvia::http_service{.port_ = port, .dispatch_ = ruvia::http_dispatch::request_stream},
             .inherited_sockets_ = std::move(ephemeral).take_http_sockets(),
         });
         co_await server.start();
@@ -855,7 +879,7 @@ TEST(Ruvia, AccessLogRoutePatternAttributesSendStaticFileAndPublisherWorkerGuard
     EXPECT_EQ(records[0].path_, "/users/42");
     EXPECT_EQ(records[0].route_pattern_, "/users/:id");
     EXPECT_EQ(records[0].status_, ruvia::http_status::ok);
-    EXPECT_EQ(records[0].attributes_.size(), 16U);  // Bounded at max_attributes (16)
+    ASSERT_EQ(records[0].attributes_.size(), 16U);  // Bounded at max_attributes (16)
     EXPECT_EQ(records[0].attributes_[0], (std::pair<std::string, std::string>{"trace_id", "tr-99"}));
     EXPECT_EQ(records[0].attributes_[1], (std::pair<std::string, std::string>{"user_id", "42"}));
     EXPECT_EQ(records[0].attributes_[2], (std::pair<std::string, std::string>{"q", "hi"}));

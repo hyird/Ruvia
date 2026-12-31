@@ -25,6 +25,7 @@
 #include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_priority.h"
@@ -44,32 +45,14 @@
 // and content accounting. Only the submitters need native field descriptors.
 namespace ruvia::detail {
 
-[[nodiscard]] inline bool is_http_request_scheme(std::string_view scheme) noexcept {
-    return http_ascii_equals_ignore_case(scheme, "http") || http_ascii_equals_ignore_case(scheme, "https");
+// RFC 9114 §4.3.1 requires an authority or Host even for OPTIONS *.
+// Without an authority, a URI path cannot start with "//" (RFC 3986 §3.3).
+[[nodiscard]] inline bool binary_request_has_required_authority(http_protocol_version version, std::string_view scheme, std::string_view path, bool has_authority_or_host) noexcept {
+    return has_authority_or_host || (version == http_protocol_version::http2 && path == "*") || (!requires_host_authority(scheme) && !path.starts_with("//"));
 }
 
-// http(s) target URIs carry a mandatory, non-empty authority with Host
-// syntax; other schemes may carry any RFC 3986 authority.
-[[nodiscard]] inline bool is_valid_binary_request_authority(std::string_view scheme, std::string_view authority) noexcept {
-    if (is_http_request_scheme(scheme)) {
-        return !authority.empty() && is_valid_host_header(authority);
-    }
-    return is_valid_uri_authority(authority);
-}
-
-[[nodiscard]] inline bool binary_request_has_required_authority(std::string_view scheme, std::string_view path, bool has_authority_or_host) noexcept {
-    return has_authority_or_host || path == "*" || !is_http_request_scheme(scheme);
-}
-
-// HTTP(S) already uses Host syntax; other schemes can contain URI userinfo.
 [[nodiscard]] inline bool binary_authority_can_supply_host(std::string_view scheme, std::string_view authority) noexcept {
-    return is_http_request_scheme(scheme) || is_valid_host_header(authority);
-}
-
-// RFC 8441 §4 / RFC 9220 §3: websocket extended CONNECT requires an HTTP(S) URI
-// scheme; other extended protocols retain the full RFC 3986 space.
-[[nodiscard]] inline bool is_valid_extended_connect_scheme(std::string_view protocol, std::string_view scheme) noexcept {
-    return http_canonical_extended_connect_protocol(protocol) != "websocket" || is_http_request_scheme(scheme);
+    return requires_http_authority(scheme) || is_valid_host_header(authority);
 }
 
 // RFC 9113 §6.5.2 / RFC 9114 §4.2.2: decoded fields, including
@@ -108,10 +91,9 @@ struct binary_trailer_decoder final {
             return false;
         }
         const auto field = parse_binary_field_name(name);
-        if (!field || field->connection_specific() || !is_valid_http_header_value(value)) {
-            return false;
-        }
-        if (field->kind_ == http_field_kind::te && (receiver == http_connection_role::client || !is_valid_binary_http_te_field_value(value, http_field_list_role::recipient))) {
+        // The TE exception is for request headers, not trailers (RFC 9113
+        // §8.2.2, RFC 9114 §4.2, RFC 9110 §6.3).
+        if (!field || field->connection_specific() || field->kind_ == http_field_kind::te || !is_valid_http_header_value(value)) {
             return false;
         }
         const bool discard = receiver == http_connection_role::server ? forbidden_request_trailer(name, *field) : forbidden_response_trailer(name, *field);
@@ -123,13 +105,14 @@ struct binary_trailer_decoder final {
     }
 };
 
-// Cross-field constraints only. Decoded :path syntax is already checked;
-// senders also check the origin-form grammar.
+// RFC 9113 §8.3.1 and RFC 9114 §4.3.1 (EID 7014): a nonempty
+// path component uses absolute-path, including for non-HTTP schemes.
+// An empty component can still be followed by a query.
 [[nodiscard]] inline bool http_binary_request_path_matches_method_and_scheme(http_known_method method, std::string_view scheme, std::string_view path) noexcept {
     if (path == "*") {
         return method == http_known_method::options;
     }
-    return path.starts_with('/') || !is_http_request_scheme(scheme);
+    return path.starts_with('/') || ((path.empty() || path.starts_with('?')) && !is_http_request_scheme(scheme));
 }
 
 // Keep preflight allocation-free even for rejected sections. Cookie crumbs
@@ -154,12 +137,27 @@ private:
 template <typename nv_type, std::uint8_t never_index_flag, std::uint8_t no_copy_name_flag>
 class http_binary_field_section;
 
+// Retain only the negotiation facts needed after the request head is released.
+enum class binary_connect_protocol : std::uint8_t {
+    none,
+    plain,
+    websocket,
+    extension,
+    extension_with_content_fields,
+    datagrams,
+    masque,
+    invalid,
+};
+
+[[nodiscard]] binary_connect_protocol classify_binary_connect(std::string_view protocol, std::string_view authority, std::string_view path, const http_header_range_view& headers) noexcept;
+
 // One synchronous submission. The WebSocket offer precedes application
 // fields on the wire, but each stays in its original owner's storage.
 struct binary_request_plan final {
-    explicit binary_request_plan(const http_request_head_view& request RUVIA_LIFETIMEBOUND, std::span<const http_header> offer = {}) noexcept :
+    binary_request_plan(const http_request_head_view& request RUVIA_LIFETIMEBOUND, http_protocol_version version, std::span<const http_header> offer = {}) noexcept :
         request_(request),
         offer_(offer),
+        version_(version),
         method_(classify_http_method(request.method_)),
         authority_(request.authority_ ? std::optional(request.authority_->view()) : std::nullopt) {}
 
@@ -171,13 +169,23 @@ struct binary_request_plan final {
     }
     std::string_view content_length() const&& = delete;
 
+    // nghttp3 compares the entire TE value with "trailers". Budget and
+    // emit one token for a redundant list; validate the original members.
+    [[nodiscard]] std::string_view wire_value(http_field_kind kind, std::string_view value) const noexcept {
+        constexpr std::string_view trailers = "trailers";
+        return version_ == http_protocol_version::http3 && kind == http_field_kind::te && value.size() > trailers.size() ? trailers : value;
+    }
+
     const http_request_head_view& request_;
     const std::span<const http_header> offer_;
+    const http_protocol_version version_;
     const http_known_method method_;
     std::optional<std::string_view> authority_;
     std::string_view protocol_;
+    binary_connect_protocol connect_protocol_{binary_connect_protocol::none};
     std::optional<std::uint64_t> declared_length_;
     bool ends_with_head_{true};
+    bool emit_empty_host_{false};
     binary_field_names names_;
 
 private:
@@ -244,10 +252,6 @@ struct http_stream_request_head_access final {
         event.snapshot_.priority_update_ = fields;
     }
 
-    [[nodiscard]] static std::string_view raw_authority(const http_stream_request_head_event& event) noexcept {
-        return event.has_authority_ ? std::string_view(event.authority_) : std::string_view{};
-    }
-
     [[nodiscard]] static http_stream_request_head_event build_outbound_push(http_stream_id stream_id, const binary_request_plan& plan);
 };
 
@@ -264,12 +268,16 @@ public:
 
     [[nodiscard]] bool accept_header(std::string_view name, std::string_view value, http_request_target_policy target_policy);
     [[nodiscard]] bool finalize(completion_options options);
+    [[nodiscard]] bool finalize_push();
 
     [[nodiscard]] http_known_method known_method() const noexcept {
         return event_.known_method_;
     }
     [[nodiscard]] bool has_content_length() const noexcept {
         return content_length_.value().has_value();
+    }
+    [[nodiscard]] binary_connect_protocol connect_protocol() const noexcept {
+        return connect_protocol_;
     }
     [[nodiscard]] const http_stream_request_head_event& head() const& noexcept RUVIA_LIFETIMEBOUND {
         return event_;
@@ -284,6 +292,7 @@ private:
     [[nodiscard]] bool append_cookie(std::string_view value);
 
     http_stream_request_head_event event_;
+    binary_connect_protocol connect_protocol_{binary_connect_protocol::none};
     request_field_state request_fields_{request_field_framing::binary, http_field_list_role::recipient};
     http_content_length_state content_length_;
     bool authority_is_host_{false};
@@ -309,12 +318,13 @@ class http_remote_content_state final {
 public:
     enum class delivery : std::uint8_t { content,
         discard,
-        metadata_only };
+        metadata_only,
+        headers_only };
 
     explicit constexpr http_remote_content_state(std::optional<std::uint64_t> length = std::nullopt, delivery mode = delivery::content) noexcept :
-        limit_(mode == delivery::metadata_only ? 0 : length.value_or((std::numeric_limits<std::uint64_t>::max)())),
+        limit_(has_content(mode) ? length.value_or((std::numeric_limits<std::uint64_t>::max)()) : 0),
         mode_(mode),
-        exact_(mode != delivery::metadata_only && length.has_value()) {}
+        exact_(has_content(mode) && length.has_value()) {}
 
     [[nodiscard]] binary_data_delivery account(std::size_t bytes) noexcept {
         if (bytes > limit_ - received_) {
@@ -332,7 +342,11 @@ public:
     }
 
     [[nodiscard]] constexpr http_message_content_semantics message_content_semantics() const noexcept {
-        return mode_ == delivery::metadata_only ? http_message_content_semantics::metadata_only : http_message_content_semantics::content;
+        return has_content(mode_) ? http_message_content_semantics::content : http_message_content_semantics::metadata_only;
+    }
+
+    [[nodiscard]] constexpr bool can_receive_trailers() const noexcept {
+        return mode_ != delivery::headers_only && terminal_length_valid();
     }
 
     [[nodiscard]] constexpr bool can_deliver_more() const noexcept {
@@ -344,6 +358,10 @@ public:
     }
 
 private:
+    [[nodiscard]] static constexpr bool has_content(delivery mode) noexcept {
+        return mode == delivery::content || mode == delivery::discard;
+    }
+
     std::uint64_t limit_;
     std::uint64_t received_{0};
     delivery mode_;
@@ -431,7 +449,9 @@ public:
         using delivery = http_remote_content_state::delivery;
         auto mode = delivery::content;
         if (content_semantics_ == http_response_content_semantics::without_content) {
-            mode = delivery::metadata_only;
+            // Unlike HEAD alone, 204 and 304 also prohibit a trailer section
+            // (RFC 9110 §§15.3.5, 15.4.5).
+            mode = status_->status() == http_status::no_content || status_->status() == http_status::not_modified ? delivery::headers_only : delivery::metadata_only;
         } else if (content_semantics_ == http_response_content_semantics::with_content && status_->status() == http_status::reset_content) {
             mode = delivery::discard;
         }

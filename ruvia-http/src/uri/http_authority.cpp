@@ -13,6 +13,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/detail/fnv1a.h"
+#include "ruvia/ip_address.h"
 #include "ruvia/url_encoding.h"
 #include "uri/http_uri_syntax.h"
 
@@ -22,6 +23,19 @@ namespace {
 using detail::is_decimal_digit;
 using detail::is_uri_lower_alpha;
 using detail::parse_ipv4_address;
+
+// RFC 5952 §§4-6 apply to IPv6 literals in generated URIs, not IPvFuture.
+[[nodiscard]] bool append_ipv6_uri_host(std::string_view host, std::string& output) {
+    if (!host.starts_with('[') || host[1] == 'v' || host[1] == 'V') {
+        return false;
+    }
+    const ip_address address(host.substr(1, host.size() - 2));
+    std::array<char, ip_address::max_text_size> text;
+    output.push_back('[');
+    output.append(address.format_to(text));
+    output.push_back(']');
+    return true;
+}
 
 [[nodiscard]] bool is_lower_alpha_numeric(char value) noexcept {
     return is_uri_lower_alpha(static_cast<unsigned char>(value)) || is_decimal_digit(value);
@@ -209,23 +223,24 @@ using detail::parse_ipv4_address;
     return parse_integer<std::uint16_t>(value);
 }
 
-[[nodiscard]] std::optional<std::uint16_t> serialized_origin_default_port(std::string_view scheme) noexcept {
-    return detail::http_serialized_origin_default_port(scheme);
+// Unlike serialized origins, request schemes can have mixed case (RFC 3986 §3.1).
+[[nodiscard]] std::optional<std::uint16_t> known_scheme_default_port(std::string_view scheme) noexcept {
+    if (http_ascii_equals_ignore_case(scheme, "http") || http_ascii_equals_ignore_case(scheme, "ws")) {
+        return 80;
+    }
+    if (http_ascii_equals_ignore_case(scheme, "https") || http_ascii_equals_ignore_case(scheme, "wss")) {
+        return 443;
+    }
+    if (http_ascii_equals_ignore_case(scheme, "ftp")) {
+        return 21;
+    }
+    return std::nullopt;
 }
 
 }  // namespace
 
 std::optional<std::uint16_t> detail::http_serialized_origin_default_port(std::string_view scheme) noexcept {
-    if (scheme == "ftp") {
-        return 21;
-    }
-    if (scheme == "http" || scheme == "ws") {
-        return 80;
-    }
-    if (scheme == "https" || scheme == "wss") {
-        return 443;
-    }
-    return std::nullopt;
+    return known_scheme_default_port(scheme);
 }
 
 std::optional<detail::http_serialized_origin> detail::parse_http_serialized_origin(std::string_view value) noexcept {
@@ -273,7 +288,7 @@ std::optional<detail::http_serialized_origin> detail::parse_http_serialized_orig
     std::optional<std::uint16_t> port_value;
     if (has_port) {
         port_value = parse_serialized_origin_port(port);
-        if (!port_value || port_value == serialized_origin_default_port(scheme)) {
+        if (!port_value || port_value == known_scheme_default_port(scheme)) {
             return std::nullopt;
         }
     }
@@ -326,6 +341,21 @@ struct normalized_host_unit final {
 }
 
 }  // namespace
+
+void append_normalized_uri_host(std::string_view host, std::string& output) {
+    if (append_ipv6_uri_host(host, output)) {
+        return;
+    }
+    std::size_t cursor = 0;
+    normalized_host_unit unit;
+    while (next_normalized_host_unit(host, cursor, unit)) {
+        if (unit.encoded_reserved_) {
+            append_percent_byte(output, unit.byte_);
+        } else {
+            output.push_back(static_cast<char>(unit.byte_));
+        }
+    }
+}
 
 std::uint64_t http_uri_host_hash_impl(std::string_view host) noexcept {
     auto hash = fnv1a_offset_basis;
@@ -396,10 +426,21 @@ bool parsed_http_authorities_equal(const http_authority_view& left, const http_a
     return left.effective_port(*default_port) == right.effective_port(*default_port);
 }
 
-// The binary-message engine carries the default port of an unknown scheme as
-// zero (http_uri_scheme_default_port).
-bool authority_matches_host(std::string_view authority, std::string_view host, std::uint16_t default_port) noexcept {
-    return http_authorities_equal(authority, host, default_port == 0 ? std::nullopt : std::optional<port_number>(default_port));
+// Host syntax has already been checked. RFC 9114 §4.3.1 requires the same
+// value; only RFC 9113 §8.3.1 compares normalized authorities.
+bool valid_binary_host(http_protocol_version version, std::string_view scheme, std::optional<std::string_view> authority, std::string_view host) noexcept {
+    if (host.empty()) {
+        return version == http_protocol_version::http2 && !authority;
+    }
+    if (!authority || *authority == host) {
+        return true;
+    }
+    if (version == http_protocol_version::http3) {
+        return false;
+    }
+    // HTTP/2 intermediaries also normalize the default port of non-HTTP
+    // schemes they recognize (RFC 9113 §8.3.1, RFC 3986 §6.2.3).
+    return http_authorities_equal(*authority, host, known_scheme_default_port(scheme));
 }
 
 }  // namespace detail
@@ -509,7 +550,7 @@ std::optional<http_origin_view> http_origin_view::try_parse(borrowed_text text) 
     }
     const auto authority_text = value.substr(scheme_end + 3);
     const auto authority = parse_http_authority(authority_text);
-    if (!authority.has_value() || authority->port_kind() == http_authority_port_kind::empty) {
+    if (!authority.has_value()) {
         return std::nullopt;
     }
     const auto resolved_port = authority->effective_port(port_number(detail::http_scheme_default_port(scheme)));
@@ -555,11 +596,16 @@ std::string format_http_origin_authority(const http_origin_view& origin) {
 
 std::string format_http_origin(const http_origin_view& origin) {
     const std::string_view prefix = origin.scheme() == http_scheme::https ? "https://" : "http://";
-    const auto authority = format_http_origin_authority(origin);
+    const auto port = origin.port().value();
+    const bool include_port = port != detail::http_scheme_default_port(origin.scheme());
     std::string result;
-    result.reserve(prefix.size() + authority.size());
+    result.reserve(prefix.size() + origin.host().size() + (include_port ? 1 + decimal_size(port) : 0));
     result.append(prefix);
-    result.append(authority);
+    detail::append_normalized_uri_host(origin.host(), result);
+    if (include_port) {
+        result.push_back(':');
+        append_decimal(result, port);
+    }
     return result;
 }
 

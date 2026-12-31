@@ -111,6 +111,21 @@ protected:
         return invoke(function_access::object(owner), std::forward<args_type>(args)...);
     }
 
+    template <typename member_type, typename object_type>
+    static constexpr bool accepts_member =
+        qualified_function_target<result_type, member_type, object_type&, args_type...> &&
+        (!is_noexcept || std::is_nothrow_invocable_r_v<result_type, member_type, object_type&, args_type...>);
+
+    template <auto member, typename object_type>
+    static result_type invoke_member(void* target, args_type&&... args) noexcept(is_noexcept) {
+        auto& object = *static_cast<object_type*>(target);
+        if constexpr (std::is_void_v<result_type>) {
+            static_cast<void>(std::invoke(member, object, std::forward<args_type>(args)...));
+        } else {
+            return std::invoke(member, object, std::forward<args_type>(args)...);
+        }
+    }
+
     template <auto function_value>
     static result_type invoke_nontype(void*, args_type&&... args) noexcept(is_noexcept) {
         if constexpr (std::is_void_v<result_type>) {
@@ -234,6 +249,18 @@ public:
     [[nodiscard]] static constexpr function_ref from_function() noexcept {
         return function_ref(nullptr, &base_type::template invoke_nontype<function_value>);
     }
+
+    // The member is part of the thunk, not a borrowed member-pointer object.
+    template <auto member, typename object_type>
+        requires(std::is_member_function_pointer_v<decltype(member)> && member != nullptr &&
+            base_type::template accepts_member<decltype(member), detail::function_ref_qualified_callable<signature_type, object_type>>)
+    [[nodiscard]] static constexpr function_ref from_member(object_type& object RUVIA_LIFETIMEBOUND) noexcept {
+        using target_type = detail::function_ref_qualified_callable<signature_type, object_type>;
+        return function_ref(const_cast<void*>(static_cast<const volatile void*>(std::addressof(object))), &base_type::template invoke_member<member, target_type>);
+    }
+
+    template <auto member, typename object_type>
+    static function_ref from_member(const object_type&&) = delete;
 
     [[nodiscard]] static constexpr function_ref from_raw(void* target, invoke_type invoke) noexcept {
         return function_ref(invoke != nullptr ? target : nullptr, invoke);

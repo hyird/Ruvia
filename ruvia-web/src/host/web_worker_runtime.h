@@ -11,8 +11,6 @@
 #include "capability/worker_capabilities.h"
 #include "context/context_access.h"
 #include "context/response_coding_policy.h"
-#include "file/static_root_publisher.h"
-#include "routing/rate_limit.h"
 #include "routing/route_table.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/http_server.h"
@@ -36,7 +34,7 @@
 namespace ruvia::detail {
 
 // The endpoint behind every web_worker_ref. Core owns admission: posts go
-// through worker_ref::post_payload and accepted jobs start only while that
+// through worker_ref::post_factory and accepted jobs start only while that
 // worker accepts and its stop token is clear. Started jobs run in the worker's
 // task_group, which the server worker joins before retiring capabilities.
 //
@@ -46,7 +44,7 @@ namespace ruvia::detail {
 // abandons every other accepted job without running it.
 class web_worker_dispatch final {
 public:
-    using job_type = move_only_function<ruvia::task<void>(web_worker_context&)>;
+    using job_type = web_worker_ref::job_type;
     using completion_type = std::shared_ptr<root_result_state<void>>;
 
     web_worker_dispatch(ruvia::worker_runtime& runtime, worker_capabilities& capabilities, task_group& jobs, const stop_token& stop_token_value);
@@ -59,23 +57,17 @@ public:
     [[nodiscard]] bool accepting() const noexcept;
     [[nodiscard]] bool is_current() const noexcept;
     [[nodiscard]] worker_id id() const noexcept;
-    [[nodiscard]] web_worker_post_result post(job_type job, completion_type* tracked = nullptr);
+    [[nodiscard]] post_status post(job_type&& job, completion_type* tracked);
     [[nodiscard]] web_worker_stats stats() const noexcept;
 
-    // Reconciles the outstanding reservation of an accepted job that core
-    // destroys without running. Public only for the reservation deleter.
-    void abandon() noexcept;
-
 private:
-    void start(job_type job, completion_type completion);
-    [[nodiscard]] ruvia::task<void> run(job_type job, completion_type completion);
+    struct admitted_job;
+    [[nodiscard]] static task<void> run(admitted_job job);
 
     // A stable copy: queries stay valid after the server's runtime is gone.
     worker_ref worker_;
     ruvia::worker_runtime& runtime_;
-    worker_client_registry_view client_registries_;
     const worker_capabilities& capabilities_;
-    const env* env_;
     task_group& jobs_;
     const stop_token& stop_token_;
     std::atomic_uint64_t accepted_{0};
@@ -99,7 +91,7 @@ public:
     // every offload and client host lookup; null when the application
     // disabled it. It must outlive the worker. `worker_index` is this
     // worker's position among the application's workers.
-    web_worker_runtime(const validated_http_server_configuration& configuration, const compiled_route_plan& plan, bool multi_worker, worker_capability_definitions capabilities, blocking_pool* pool, std::size_t worker_index
+    web_worker_runtime(const validated_http_server_configuration& configuration, const compiled_route_plan* plan, worker_capability_definitions capabilities, std::shared_ptr<static_root_publisher_state> refresh, blocking_pool* pool, std::size_t worker_index
 #if defined(RUVIA_ENABLE_HTTP3)
         ,
         http3_worker_placement http3_placement
@@ -123,18 +115,15 @@ public:
         return connections_;
     }
     [[nodiscard]] web_worker_ref web_worker() const;
-    // Owner thread, before admitting this run's first routed listener.
-    void adopt_runtime_routes(const compiled_route_plan& plan, bool multi_worker, bool needs_route_rate_limiter, std::size_t rate_limit_capacity);
 
 private:
-    web_worker_runtime(std::span<const http_server_listener_definition> listeners, const compiled_route_plan& plan, bool multi_worker, worker_capability_definitions capabilities, http_server_options validated_options, blocking_pool* pool, std::size_t worker_index
+    web_worker_runtime(std::span<const http_server_listener_definition> listeners, const compiled_route_plan* plan, worker_capability_definitions capabilities, std::shared_ptr<static_root_publisher_state> refresh, http_server_options validated_options, blocking_pool* pool, std::size_t worker_index
 #if defined(RUVIA_ENABLE_HTTP3)
         ,
         http3_worker_placement http3_placement
 #endif
     );
 
-    void serve_on_context();
     void stop_service_on_context() noexcept;
     void stop_admission_on_context() noexcept;
     void finalize_on_context() noexcept;
@@ -144,11 +133,9 @@ private:
     worker_signal stop_signal_;
     stop_source stop_source_;
     stop_token stop_token_{stop_source_.token()};
-    const compiled_route_plan& initial_plan_;
-    bool multi_worker_{false};
-    // Constructed and destroyed on this worker's own thread inside run_worker().
-    controller_store controllers_;
-    std::unique_ptr<route_table> routes_;
+    const compiled_route_plan* initial_plan_;
+    worker_capability_definitions initial_capabilities_;
+    route_table routes_;
     // Every connection's inbound buffers charge this worker-wide budget.
     inbound_buffer_budget inbound_budget_;
     // Borrowed through options_.codecs_ by requests and connections, which
@@ -158,7 +145,6 @@ private:
     http_server_worker_state worker_state_{http_server_worker_state::fresh};
     bool service_stopped_{false};
     http_server_options options_;
-    static_root_runtime static_roots_;
     worker_stop_registration loop_stop_;
     worker_capabilities capabilities_;
     worker_connections connections_;

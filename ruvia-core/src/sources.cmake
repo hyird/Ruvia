@@ -11,10 +11,9 @@ ruvia_feature(CORE
     SOURCES
         src/allocator/allocator.cpp
 
-        src/cancellation/worker_stop_chain.cpp
-
         src/event_loop/asio_bridge.cpp
         src/event_loop/event_loop.cpp
+        src/event_loop/event_loop_retirement.cpp
         src/event_loop/failure_report.cpp
         src/event_loop/process_signal.cpp
 
@@ -22,6 +21,7 @@ ruvia_feature(CORE
         src/resource/pool_lease.cpp
 
         src/task/task.cpp
+        src/task/worker_task.cpp
 
         src/worker/worker_dispatcher.cpp
         src/worker/worker_dispatcher_lifecycle.cpp
@@ -40,6 +40,7 @@ ruvia_feature(CORE
         src/cancellation/worker_cancellation.cpp
 
         src/task/capability_scope.cpp
+        src/task/scope_join.cpp
         src/task/task_group.cpp
 
         src/worker/worker_lanes.cpp
@@ -53,6 +54,11 @@ ruvia_feature(CORE
         include/ruvia/blocking_pool_options.h
         include/ruvia/capability_scope.h
         include/ruvia/delivery_result.h
+        include/ruvia/detail/cold_wait.h
+        include/ruvia/detail/result_payload.h
+        include/ruvia/detail/scope_join.h
+        include/ruvia/detail/worker_io_timer.h
+        include/ruvia/detail/worker_task.h
         include/ruvia/failure_report.h
         include/ruvia/function_ref.h
         include/ruvia/lane_lease.h

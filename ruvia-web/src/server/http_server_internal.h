@@ -20,6 +20,7 @@
 #include "host/runtime_control.h"
 #include "routing/route_table.h"
 #include "ruvia/env.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/http_client_ip.h"
 #include "ruvia/http_server.h"
 #include "ruvia/move_only_function.h"
@@ -96,15 +97,6 @@ class http_server_group_state;
 void close_server_group(const std::weak_ptr<http_server_group_state>& group) noexcept;
 void fail_server_group(const std::weak_ptr<http_server_group_state>& group, const std::exception_ptr& failure) noexcept;
 
-struct worker_start_payload final {
-    std::shared_ptr<const compiled_route_plan> route_plan_;
-    bool multi_worker_{false};
-    worker_capability_definitions capabilities_{};
-    const env* env_{nullptr};
-    std::optional<rate_limit_config> rate_limit_{};
-    std::shared_ptr<standalone_document_root_publisher_state> document_root_{};
-};
-
 class http_server_state final : public std::enable_shared_from_this<http_server_state> {
     struct activity final {
         http_server_state& self_;
@@ -119,7 +111,7 @@ class http_server_state final : public std::enable_shared_from_this<http_server_
     };
 
 public:
-    http_server_state(worker_ref worker, const server_config& config, std::size_t index, std::size_t count
+    http_server_state(worker_ref worker, const http_server_options& options, std::size_t index
 #if defined(RUVIA_ENABLE_HTTP3)
         ,
         std::shared_ptr<http3_worker_directory> directory = {}
@@ -144,9 +136,7 @@ private:
     void require_open() const;
     void require_running() const;
     static void fail(void* target, const std::exception_ptr& error) noexcept;
-    [[nodiscard]] document_root_binding bind_document_root();
-    [[nodiscard]] static document_root_binding bind_document_root_thunk(void* target);
-    [[nodiscard]] static task<void> prepare_start_owned(std::shared_ptr<http_server_state> self, std::span<const listener_entry> entries, http_server_listener_sessions prepared, worker_start_payload payload);
+    [[nodiscard]] static task<void> prepare_start_owned(std::shared_ptr<http_server_state> self, const http_server_group_state& group, worker_capability_definitions capabilities, http_server_listener_sessions prepared);
     [[nodiscard]] static task<void> close_on_loop_stop(std::weak_ptr<http_server_state> owner);
     void finish_closed() noexcept;
     void subscribe_closed(runtime_control_completion::receipt receipt);
@@ -162,13 +152,7 @@ private:
     stop_token token_{stop_.token()};
     http_server_worker_state phase_{http_server_worker_state::fresh};
     task_group tasks_;
-    std::shared_ptr<const compiled_route_plan> route_plan_;
-    controller_store controllers_;
-    std::unique_ptr<route_table> routes_;
-    std::shared_ptr<standalone_document_root_publisher_state> document_root_;
-    std::uint64_t adopted_document_root_generation_{0};
-    std::unique_ptr<document_root_generation> current_document_root_;
-    std::vector<std::unique_ptr<document_root_generation>> retired_document_roots_;
+    route_table routes_;
     worker_capabilities capabilities_;
 #if defined(RUVIA_ENABLE_HTTP3)
     std::shared_ptr<http3_worker_directory> directory_;
@@ -210,14 +194,8 @@ public:
     void stage(listen_config_source source, listener_stage operation);
     [[nodiscard]] owned_listen_configs own_listener_configs(listen_config_source source);
     void clear_staged();
-    void edit_configuration(function_ref<void(app_configuration&)> edit);
+    void edit_configuration(function_ref<void(app_configuration&)> edit) const;
     void require_stopped(const char* running_message) const;
-    [[nodiscard]] worker_capability_catalog capabilities() const;
-    [[nodiscard]] bool try_set_capabilities(const worker_capability_catalog& expected, worker_capability_catalog replacement);
-    void register_routes(route_configurator configure);
-    void clear_routes();
-    void set_static_root(::ruvia::static_root_publisher publisher);
-    void clear_static_root();
     void set_env(ruvia::env environment);
     [[nodiscard]] const ruvia::env& env() const noexcept;
     void clear_trusted_proxies();
@@ -256,8 +234,8 @@ private:
             return group_.workers_[index]->connections_;
         }
         [[nodiscard]] bool post_worker_control(std::size_t index, move_only_function<void()> command) const;
-        [[nodiscard]] stop_token worker_stop_token(std::size_t index) const noexcept {
-            return group_.workers_[index]->token_;
+        [[nodiscard]] const listener_control& controls() const noexcept {
+            return group_.controls_;
         }
 #if defined(_WIN32)
         [[nodiscard]] windows_acceptor& acceptor() const noexcept {
@@ -271,18 +249,17 @@ private:
 #endif
     };
 
-    [[nodiscard]] runtime_control_gate& control_gate() noexcept;
     [[nodiscard]] listener_catalog& catalog() noexcept {
         return listeners_;
     }
     [[nodiscard]] group_runtime_pin pin_running_runtime(const char*) const;
     [[nodiscard]] bool backend_running() const noexcept;
-    [[nodiscard]] task<listener_candidate> prepare_addition_candidate(group_runtime_pin, worker_ref caller, owned_listen_configs input, bool external);
+    [[nodiscard]] listener_run listener_settings(group_runtime_pin);
 
     [[nodiscard]] task<void> build_callbacks(worker_ref caller);
     template <typename function_type>
     [[nodiscard]] static task<void> control(worker_ref caller, std::shared_ptr<http_server_state> worker, function_type function);
-    [[nodiscard]] static task<void> prepare_worker(worker_ref caller, std::shared_ptr<http_server_state> worker, std::span<const listener_entry> entries, http_server_listener_sessions sessions, http_client_ip_extractor* proxies, worker_start_payload payload);
+    [[nodiscard]] task<void> prepare_worker(worker_ref caller, std::shared_ptr<http_server_state> worker, const worker_capability_definitions& capabilities, http_server_listener_sessions sessions, http_client_ip_extractor* proxies);
     [[nodiscard]] static task<void> open_prepared(std::shared_ptr<http_server_group_state> self, worker_ref caller);
     [[nodiscard]] static task<void> start_owned(std::shared_ptr<http_server_group_state> self, worker_ref caller);
     [[nodiscard]] static task<void> add_connection_service_owned(std::shared_ptr<http_server_group_state> self, worker_ref caller, owned_listen_configs input);
@@ -294,6 +271,10 @@ private:
     void require_open() const;
     void require_running() const;
 
+    // The sealed declarations outlive the plan and every worker borrowing it.
+    std::unique_ptr<app_configuration> configuration_{std::make_unique<app_configuration>()};
+    std::shared_ptr<static_root_publisher_state> static_root_;
+    compiled_route_plan_ptr_type route_plan_;
     std::vector<std::shared_ptr<http_server_state>> workers_;
     http_server_callbacks_factory callbacks_factory_;
 #if defined(RUVIA_ENABLE_HTTP3)
@@ -303,23 +284,18 @@ private:
     std::unique_ptr<windows_acceptor> acceptor_;
     std::atomic<std::size_t> retiring_members_;
 #endif
-    runtime_control_gate gate_;
+    listener_control controls_;
     mutable std::mutex config_mutex_;
     std::vector<std::unique_ptr<owned_listen_configs>> staged_;
+    std::vector<std::unique_ptr<owned_listen_configs>> staged_external_;
     std::optional<std::vector<http_client_ip_extractor>> staged_trusted_proxies_;
-    app_configuration configuration_;
-    worker_capability_catalog capability_extensions_;
     ruvia::env env_{};
-    std::shared_ptr<standalone_document_root_publisher_state> document_root_;
-    route_collection staged_routes_;
-    std::shared_ptr<const compiled_route_plan> compiled_route_plan_;
-    bool routes_configured_{};
     bool startup_requested_{};
-    std::atomic<bool> closing_{};
     std::mutex failure_mutex_;
     std::exception_ptr failure_;
     bool failure_observed_{};
-    bool started_{};
+    // Runtime pins check startup before joining the control queue.
+    std::atomic<bool> started_{};
     listener_validation_options listener_validation_;
     bool observe_client_hello_{};
     const std::chrono::steady_clock::time_point key_origin_{std::chrono::steady_clock::now()};

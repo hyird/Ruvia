@@ -2,16 +2,13 @@
 
 #ifdef RUVIA_ENABLE_DATABASE
 
-#include <cstddef>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "ruvia/capability_scope.h"
-#include "ruvia/db_command_set.h"
 #include "ruvia/db_result.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_abort.h"
@@ -22,6 +19,9 @@
 namespace ruvia {
 
 namespace detail {
+class db_connection_lease;
+template <typename driver_type>
+class db_pool;
 class db_query_cache_state;
 struct db_write_set;
 }  // namespace detail
@@ -56,7 +56,7 @@ private:
     using state_owner_type = std::unique_ptr<state_type>;
 
     db_stream_result() noexcept;
-    db_stream_result(detail::db_pool_ref_type client, std::size_t slot, std::vector<std::string> column_names, operation_options options);
+    db_stream_result(detail::db_connection_lease connection, std::vector<std::string> column_names, operation_options options);
     void reset() noexcept;
     void bind_capability_scope(::ruvia::capability_scope& scope, request_io_metrics* io_metrics, optional_operation_link request_link, stop_token request_stop);
     void attach_write_invalidation(detail::db_query_cache_state* cache, detail::db_write_set&& writes) noexcept;

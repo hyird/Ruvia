@@ -37,6 +37,10 @@ template <typename T>
 concept can_borrow_trailers = requires(T&& x) { std::forward<T>(x).body().trailers(); } || requires(T&& x) { std::forward<T>(x).body().trailer("x-upload-checksum"); };
 static_assert(can_borrow_trailers<ruvia::context&> && can_borrow_trailers<ruvia::request_stream&> && !can_borrow_trailers<ruvia::context> && !can_borrow_trailers<ruvia::request_stream>);
 
+template <typename T>
+concept exposes_route_response = requires(T& x) { x.response().edit(); } || requires(T& x) { x.response().current(); } || requires(T& x) { x.response().invoke_not_found(); };
+static_assert(!exposes_route_response<ruvia::request_stream>);
+
 constexpr unsigned proxy_chunk_count = 512;
 constexpr std::string_view refused_authority = "deny.test:443";
 constexpr std::string_view failure_message = "request stream failed before commit";
@@ -217,6 +221,11 @@ ruvia::task<void> serve(ruvia::request_stream& stream) {
         co_return;
     }
     if (stream.tunnel_requested()) {
+        if (path == "/.well-known/masque/udp/denied.test/53/") {
+            const std::array headers{ruvia::http_header_view{"x-denied", "yes"}};
+            stream.response().set(ruvia::response::text("refused", {.status_ = ruvia::http_status::forbidden, .headers_ = headers}));
+            co_return;
+        }
         if (req.target() == "reset-deny.test:443") {
             auto writer = co_await stream.response().stream({.status_ = ruvia::http_status::forbidden}).commit();
             if (!writer) {
@@ -289,12 +298,40 @@ ruvia::task<void> serve(ruvia::request_stream& stream) {
             co_return;
         }
         if (req.known_method() == ruvia::http_known_method::connect && req.protocol().empty()) {
+            EXPECT_THROW(stream.response().set(ruvia::response::body({.status_ = ruvia::http_status::ok})), std::logic_error);
             EXPECT_TRUE(co_await throws_as<std::invalid_argument>([&] {
                 return stream.accept_tunnel(ruvia::http_status::ok, {.datagrams_ = true});
             }));
         }
         auto accepted = co_await stream.accept_tunnel(ok_st);
         co_await echo_tunnel(accepted.tunnel());
+        co_return;
+    }
+    if (path == "/build-error") {
+        const std::array headers{
+            ruvia::http_header_view{"allow", "RETRY-ITEM"},
+            ruvia::http_header_view{"x-explanation", "this operation requires a different method"},
+        };
+        auto response = ruvia::response::json_raw(R"({"code":"wrong_method","detail":"this operation requires a different method"})", {.status_ = ruvia::http_status::method_not_allowed, .headers_ = headers});
+        auto late_send = stream.response().send(ruvia::response::text("too late"));
+        auto late_commit = stream.response().stream().commit();
+        auto late_finish = stream.response().stream().finish();
+        stream.response().set(std::move(response));
+        EXPECT_TRUE(co_await throws_as<std::logic_error>(std::move(late_send)));
+        EXPECT_TRUE(co_await throws_as<std::logic_error>(std::move(late_commit)));
+        EXPECT_TRUE(co_await throws_as<std::logic_error>(std::move(late_finish)));
+        co_return;
+    }
+    if (path == "/select-error") {
+        EXPECT_THROW(stream.response().set(ruvia::response::body({.status_ = ruvia::http_status::switching_protocols})), std::logic_error);
+        const std::array headers{ruvia::http_header_view{"accept-encoding", "gzip"}};
+        (void)co_await stream.response().send(ruvia::response::json_raw(R"({"code":"wrong_coding"})", {.status_ = ruvia::http_status::unsupported_media_type, .headers_ = headers}));
+        EXPECT_THROW(stream.response().set(ruvia::response::text("replacement")), std::logic_error);
+        EXPECT_THROW((void)stream.response().stream(), std::logic_error);
+        co_return;
+    }
+    if (path == "/file-error") {
+        (void)co_await stream.response().send_file({.path_ = ""});
         co_return;
     }
     if (path == "/fail") {
@@ -415,6 +452,14 @@ ruvia::task<void> exercise_target(ruvia::http_executor client, ruvia::http_proto
     }
     const std::string_view relayed(payload.data(), 32 * 1024);
     {
+        auto early = unwrap_client(co_await client.get("/echo").set_header("Early-Data", "1").send());
+        EXPECT_TRUE(early.status() == ruvia::http_status::ok && early.header("x-early-data") == "yes") << label;
+        EXPECT_EQ(co_await read_response_text(early), "");
+        auto unsafe = unwrap_client(co_await client.post("/echo").set_header("Early-Data", "1").send());
+        EXPECT_TRUE(unsafe.status() == ruvia::http_status::too_early && !unsafe.header("x-connection-id")) << label;
+        (void)co_await read_response_text(unsafe);
+    }
+    {
         auto r1 = unwrap_client(co_await client.post("/relay").body(relayed).send());
         auto r2 = unwrap_client(co_await client.post("/relay-timeout").body(relayed).send());
         EXPECT_TRUE(co_await read_response_text(r1) == relayed && co_await read_response_text(r2) == "relay timed out") << label;
@@ -487,6 +532,20 @@ ruvia::task<void> exercise_target(ruvia::http_executor client, ruvia::http_proto
             return orig_ok && alt_ok;
         })) << label;
     }
+    {
+        auto denied = unwrap_client(co_await client.connect_udp("/.well-known/masque/udp/denied.test/53/").open());
+        auto* response = denied.response();
+        EXPECT_NE(response, nullptr) << label;
+        if (response) {
+            EXPECT_EQ(response->status(), ruvia::http_status::forbidden) << label;
+            EXPECT_EQ(response->header("x-denied"), "yes") << label;
+            if (ver == ruvia::http_protocol_version::http11) {
+                EXPECT_EQ(co_await read_response_text(*response), "refused") << label;
+            } else {
+                EXPECT_FALSE(co_await response->bytes()) << label;
+            }
+        }
+    }
     if (auto op = unwrap_client(co_await client.connect_udp("/.well-known/masque/udp/echo.test/53/").open()); auto* t = op.tunnel()) {
         auto ch = t->stream().udp();
         for (const auto msg : {std::string_view{}, std::string_view("reliable-udp")}) {
@@ -510,6 +569,26 @@ ruvia::task<void> exercise_target(ruvia::http_executor client, ruvia::http_proto
         } else {
             ADD_FAILURE() << label;
         }
+    }
+    {
+        auto r = unwrap_client(co_await client.get("/build-error").send());
+        EXPECT_EQ(r.status(), ruvia::http_status::method_not_allowed) << label;
+        EXPECT_EQ(r.header("allow"), "RETRY-ITEM") << label;
+        EXPECT_EQ(r.header("x-explanation"), "this operation requires a different method") << label;
+        const auto body = co_await read_response_text(r);
+        EXPECT_NE(body.find(R"("code":"wrong_method")"), std::string::npos) << label;
+        EXPECT_NE(body.find(R"("detail":"this operation requires a different method")"), std::string::npos) << label;
+    }
+    {
+        auto r = unwrap_client(co_await client.get("/select-error").send());
+        EXPECT_EQ(r.status(), ruvia::http_status::unsupported_media_type) << label;
+        EXPECT_EQ(r.header("accept-encoding"), "gzip") << label;
+        EXPECT_NE((co_await read_response_text(r)).find(R"("code":"wrong_coding")"), std::string::npos) << label;
+    }
+    {
+        auto r = unwrap_client(co_await client.get("/file-error").send());
+        EXPECT_EQ(r.status(), ruvia::http_status::not_found) << label;
+        EXPECT_NE((co_await read_response_text(r)).find(R"("code":"not_found")"), std::string::npos) << label;
     }
     for (const auto& [p, st] : std::array<std::pair<std::string_view, unsigned>, 3>{{{"/fail", 500}, {"/silent", 500}, {"/conflict", 409}}}) {
         auto r = unwrap_client(co_await client.get(p).send());
@@ -830,6 +909,7 @@ ruvia::task<void> run_body_wait_cancel_and_reset(asio::io_context& io, const ruv
     unsigned cancelled = 0, reset_failures = 0;
     bool throw_after_reset = false, reset_req = false, resume_body = false, survivor_pending = false, conn_retired = false;
     std::optional<ruvia::task<std::optional<std::span<const std::byte>>>> cold;
+    std::optional<ruvia::task<ruvia::http_response>> cold_error;
     ruvia::worker_signal retirement(loop);
 
     const auto target_count = co_await with_multi_proto_server(
@@ -875,6 +955,7 @@ ruvia::task<void> run_body_wait_cancel_and_reset(asio::io_context& io, const ruv
             EXPECT_EQ(init.initial_end_stream_, mux ? std::optional(true) : std::nullopt);
             if (req.request().path() == "/cold") {
                 cold.emplace(req.body().stream().read());
+                cold_error.emplace(req.response().file({.path_ = ""}));
             }
         }
         const auto cid = std::to_string(req.transport().connection().connection_id());
@@ -976,6 +1057,8 @@ ruvia::task<void> run_body_wait_cancel_and_reset(asio::io_context& io, const ruv
         }
         EXPECT_TRUE(co_await throws_as<std::logic_error>(std::move(*cold)));
         cold.reset();
+        EXPECT_TRUE(co_await throws_as<std::logic_error>(std::move(*cold_error)));
+        cold_error.reset();
     });
     EXPECT_TRUE(cancelled == 2U * target_count && reset_failures == target_count - 2);
 }

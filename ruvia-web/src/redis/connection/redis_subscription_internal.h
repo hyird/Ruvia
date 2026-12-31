@@ -2,7 +2,6 @@
 
 #include <chrono>
 #include <cstddef>
-#include <cstdint>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -13,8 +12,6 @@
 #include "redis/connection/redis_config_storage.h"
 #include "redis/connection/redis_connection.h"
 #include "ruvia/capability_scope.h"
-#include "ruvia/detail/indexed_waiter_directory.h"
-#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/redis_subscription.h"
@@ -31,10 +28,9 @@ namespace ruvia::detail {
 class redis_subscription_set;
 
 // The connection behind one redis_subscription. Address-stable and
-// worker-affine; the set links every live connection so shutdown and the
-// subscription's stop token can abort it, and the connection unlinks itself
-// when destroyed. Closing is terminal: a failed, aborted or cancelled
-// connection never reconnects.
+// worker-affine; the set links every live connection for shutdown and the
+// connection owns its stop registration. Closing is terminal: a failed,
+// aborted or cancelled connection never reconnects.
 //
 // While read() waits, subscription_ping_interval drives an idle probe: an
 // interval without input sends PING unless a request written since the last
@@ -87,7 +83,7 @@ private:
     void fail_idle_probe() noexcept;
     // Bounded by `timeout`: one interval, capped by the joining read's deadline.
     task<void> write_ping(operation_deadline timeout);
-    static void cancel_read(void* connection) noexcept;
+    void cancel() noexcept;
 
     redis_subscription_set& owner_;
     operation_options options_;
@@ -95,8 +91,6 @@ private:
     redis_value current_reply_;
     redis_subscription_connection* previous_{nullptr};
     redis_subscription_connection* next_{nullptr};
-    std::uint64_t cancellation_id_{0};
-    std::uint64_t cancellation_ticket_{0};
     bool read_active_{false};
     bool write_active_{false};
     // A SUBSCRIBE or PSUBSCRIBE command has finished writing.
@@ -128,14 +122,12 @@ private:
     // Armed only while a read() waits and cancelled before it returns; its
     // completion addresses this connection.
     worker_timer_registration idle_probe_timer_;
-    // Routes the stop request of the waiting read().
-    operation_abort_source read_stops_;
     // Owned scope for cold tasks of this subscription so destroying the
     // subscription discards unstarted cold frames before connection teardown.
     capability_scope scope_;
     // Declared last: it is armed with the stop token once the connection is
     // linked and is released before any other member is destroyed.
-    worker_cancellation_registration<worker_cancellation_target<redis_subscription_set>> cancellation_;
+    worker_cancellation_registration cancellation_;
 };
 
 // The live Pub/Sub connections of one alias on one worker. Owned by
@@ -165,8 +157,6 @@ public:
     [[nodiscard]] const worker_ref& worker() const noexcept {
         return worker_;
     }
-    // worker_cancellation_target hook; runs on the worker.
-    void cancel_operation_by_id(std::uint64_t cancellation_id) noexcept;
 
 private:
     friend class redis_subscription_connection;
@@ -181,8 +171,6 @@ private:
     worker_ref worker_;
     client_wire_counters wire_counters_;
     worker_signal idle_;
-    std::shared_ptr<worker_cancellation_target<redis_subscription_set>> cancellation_target_;
-    indexed_waiter_directory<redis_subscription_connection*> cancellations_;
     redis_subscription_connection* head_{nullptr};
     std::size_t active_operations_{0};
     bool closing_{false};

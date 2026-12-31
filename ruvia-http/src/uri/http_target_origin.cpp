@@ -10,7 +10,6 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_request.h"
-#include "ruvia/url_encoding.h"
 #include "uri/http_uri_syntax.h"
 
 namespace ruvia {
@@ -56,29 +55,8 @@ namespace {
     // RFC 3986 §3.2.2 / §6.2.2.2 and RFC 9110 §4.2.3: percent-encoded
     // unreserved octets in reg-name are equivalent to their decoded characters.
     std::array<char, http_target_origin::max_dns_name_size + 1> decoded;
-    std::size_t size = 0;
-    bool decoded_any = false;
-    for (std::size_t i = 0; i < host.size();) {
-        if (host[i] == '%') {
-            if (const auto byte = decode_percent_byte(host, i); byte.has_value() && is_uri_unreserved_byte(*byte)) {
-                if (size == decoded.size()) {
-                    return http_target_origin::misdirected();
-                }
-                decoded[size++] = static_cast<char>(*byte);
-                i += 3;
-                decoded_any = true;
-                continue;
-            }
-        }
-        if (size == decoded.size()) {
-            return http_target_origin::misdirected();
-        }
-        decoded[size++] = host[i++];
-    }
-    if (!decoded_any) {
-        return classify_reg_name(host);
-    }
-    return classify_reg_name(std::string_view(decoded.data(), size));
+    const auto size = detail::decode_uri_host_unreserved(host, decoded);
+    return size ? classify_reg_name(std::string_view(decoded.data(), *size)) : http_target_origin::misdirected();
 }
 
 }  // namespace

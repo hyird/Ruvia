@@ -15,7 +15,6 @@
 
 #include <nghttp3/nghttp3.h>
 
-#include "fields/http_advertisement_payload.h"
 #include "fields/http_field_text.h"
 #include "fields/http_field_validation.h"
 #include "http3/http3_connection_impl.h"
@@ -41,16 +40,36 @@ namespace {
 
 }  // namespace
 
-void http3_connection::impl::reject_received_message(stream_state& stream) {
+void http3_connection::impl::reject_received_message(stream_state& stream, http3_error_code error, bool fin) {
     if (stream.message_.read_aborted()) {
         return;
     }
-    stream.disposition_ = stream_disposition::rejected_message;
-    progress_.mark_stream(static_cast<http_stream_id>(stream.id_));
+    const auto id = stream.id_;
+    const bool reset = error == http3_error_code::message_error || stream.write_open_on_transport();
+    progress_.mark_stream(static_cast<http_stream_id>(id));
     stream.note_abort(http_stream_close_source::local);
-    abort_stream(stream, {.read_ = true, .write_ = true});
-    publish_action(stream.id_, http3_transport_action::stop_sending, http3_error_code::message_error, http3_transport_action_origin::local);
-    publish_action(stream.id_, http3_transport_action::reset_stream, http3_error_code::message_error, http3_transport_action_origin::local);
+    if (error == http3_error_code::request_cancelled) {
+        stream.disposition_ = stream_disposition::cancelled_request;
+    } else if (error == http3_error_code::request_rejected) {
+        stream.disposition_ = stream_disposition::rejected_request;
+    } else if (error == http3_error_code::request_incomplete) {
+        stream.disposition_ = stream_disposition::incomplete_request;
+    } else {
+        stream.disposition_ = error == http3_error_code::datagram_error ? stream_disposition::rejected_datagram : stream_disposition::rejected_message;
+    }
+    if (fin) {
+        // After FIN neither STOP_SENDING nor a QPACK stream cancellation is needed.
+        mark_stream_read_aborted(stream);
+        if (reset) {
+            abort_stream(stream, {.write_ = true});
+        }
+    } else {
+        abort_stream(stream, {.read_ = true, .write_ = reset});
+        publish_action(id, http3_transport_action::stop_sending, error, http3_transport_action_origin::local);
+    }
+    if (reset) {
+        publish_action(id, http3_transport_action::reset_stream, error, http3_transport_action_origin::local);
+    }
 }
 
 void http3_connection::impl::report_unprocessed(stream_state& stream) {
@@ -72,15 +91,24 @@ void http3_connection::impl::report_unprocessed(stream_state& stream) {
 
 int http3_connection::impl::recv_settings_callback(nghttp3_conn*, const nghttp3_proto_settings* settings, void* user_data) noexcept {
     auto& self = *static_cast<impl*>(user_data);
+    if (self.raw_header_inspector_.invalid_settings()) {
+        (void)self.fail(http3_error_code::settings_error);
+        return NGHTTP3_ERR_CALLBACK_FAILURE;
+    }
     self.progress_.mark_wake_all();
+    // nghttp3 uses the largest legal varint for both omission and an
+    // explicit maximum. Only omission restores the unlimited default.
+    const auto field_limit = self.raw_header_inspector_.field_limit_present() ? settings->max_field_section_size : UINT64_MAX;
     if (self.remembered_settings_) {
         const auto& remembered = *self.remembered_settings_;
-        if ((remembered.enable_connect_protocol_ && !settings->enable_connect_protocol) || (remembered.h3_datagram_ && !settings->h3_datagram) || settings->max_field_section_size < remembered.max_field_section_size_ || settings->qpack_max_dtable_capacity < remembered.qpack_max_dtable_capacity_ || settings->qpack_blocked_streams < remembered.qpack_blocked_streams_) {
+        // RFC 9114 §7.2.4.2 also prohibits omitting a remembered non-default.
+        const bool omitted_limit = field_limit == UINT64_MAX && remembered.max_field_section_size_ != UINT64_MAX;
+        if ((remembered.enable_connect_protocol_ && !settings->enable_connect_protocol) || (remembered.h3_datagram_ && !settings->h3_datagram) || omitted_limit || field_limit < remembered.max_field_section_size_ || settings->qpack_max_dtable_capacity < remembered.qpack_max_dtable_capacity_ || settings->qpack_blocked_streams < remembered.qpack_blocked_streams_) {
             (void)self.fail(http3_error_code::settings_error);
             return NGHTTP3_ERR_CALLBACK_FAILURE;
         }
     }
-    self.peer_settings_ = http3_wire_settings{settings->enable_connect_protocol != 0, settings->h3_datagram != 0, settings->max_field_section_size, settings->qpack_max_dtable_capacity, settings->qpack_blocked_streams};
+    self.peer_settings_ = http3_wire_settings{settings->enable_connect_protocol != 0, settings->h3_datagram != 0, field_limit, settings->qpack_max_dtable_capacity, settings->qpack_blocked_streams};
     return 0;
 }
 
@@ -201,6 +229,7 @@ int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t str
                 self.reject_received_message(*stream);
                 return;
             }
+            std::get<trailer_section>(stream->section_).get().budget_ = raw.trailer_budget_;
             ++self.received_stream_progress_;
             return;
         }
@@ -211,11 +240,25 @@ int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t str
                 self.reject_received_message(*stream);
                 return;
             }
+            if (stream_id == NGHTTP3_SHUTDOWN_NOTICE_STREAM_ID) {
+                // A PRIORITY_UPDATE or partial HEADERS can create the native
+                // stream before GOAWAY, bypassing nghttp3's new-stream check.
+                if (self.drain_.local_draining() || self.drain_.final_goaway_submitted()) {
+                    self.reject_received_message(*stream, http3_error_code::request_rejected, fin != 0);
+                    return;
+                }
+                self.request_ids_exhausted_ = true;
+            }
             self.events_.push(http3_event(std::move(*request).take_event()));
         } else {
-            const auto result = self.events_.receive_response_head(static_cast<http_stream_id>(stream_id), stream->message_, std::get<detail::binary_response_head_decoder>(decoder), fin != 0, self.progress_);
+            const auto result = self.events_.receive_response_head(static_cast<http_stream_id>(stream_id), stream->message_, std::get<detail::binary_response_head_decoder>(decoder), fin != 0, self.progress_, raw.final_response_has_length_);
             if (result == detail::binary_response_result::invalid_message) {
                 self.reject_received_message(*stream);
+                return;
+            }
+            if (result == detail::binary_response_result::cancel_request) {
+                ++self.received_stream_progress_;
+                self.reject_received_message(*stream, http3_error_code::request_cancelled, fin != 0);
                 return;
             }
             if (result == detail::binary_response_result::submit_empty_fin && !stream->write_aborted()) {
@@ -244,6 +287,11 @@ int http3_connection::impl::stop_sending_callback(nghttp3_conn*, std::int64_t st
             stream->note_abort(http_stream_close_source::local);
         } else if ((stream_id & 2) == 0) {
             self.raw_header_inspector_.abort_stream_read(stream_id);
+        }
+        // nghttp3 discards requests beyond GOAWAY without decoding them.
+        // Abandoning the read still requires QPACK cancellation (RFC 9204 §2.2.2.2).
+        if ((stream_id & 3) == 0 && self.local_settings_.qpack_max_dtable_capacity_ != 0) {
+            self.deferred_shutdowns_.push_back({stream_id, {.read_ = true}});
         }
         self.publish_action(stream_id, http3_transport_action::stop_sending, static_cast<http3_error_code>(error), http3_transport_action_origin::local);
     });
@@ -319,71 +367,44 @@ int http3_connection::impl::shutdown_callback(nghttp3_conn*, std::int64_t id, vo
     });
 }
 
-int http3_connection::impl::recv_origin_callback(nghttp3_conn*, const std::uint8_t* origin, std::size_t size, void* user_data) noexcept {
-    auto& self = *static_cast<impl*>(user_data);
-    if (!self.receive_origin_advertisements_) {
-        return 0;
-    }
-    if (size > self.local_settings_.max_field_section_size_ || self.building_origin_bytes_ > self.local_settings_.max_field_section_size_ - size) {
-        (void)self.fail(http3_error_code::excessive_load);
-        return NGHTTP3_ERR_CALLBACK_FAILURE;
-    }
-    return callback_guard(self, [&] {
-        if (!self.building_origins_) {
-            self.building_origins_.emplace();
-        }
-        self.building_origin_bytes_ += size;
-        const std::string_view candidate(reinterpret_cast<const char*>(origin), size);
-        if (is_valid_http_serialized_origin(candidate)) {
-            self.building_origins_->origins_.emplace_back(candidate);
-        }
-    });
-}
-
-int http3_connection::impl::end_origin_callback(nghttp3_conn*, void* user_data) noexcept {
-    auto& self = *static_cast<impl*>(user_data);
-    if (!self.receive_origin_advertisements_) {
-        return 0;
-    }
-    return callback_guard(self, [&] {
-        if (!self.building_origins_) {
-            self.building_origins_.emplace();
-        }
-        self.events_.push(http3_event(std::move(*self.building_origins_)));
-        self.building_origins_.reset();
-        self.building_origin_bytes_ = 0;
-    });
-}
-
 int http3_connection::impl::stream_close_callback(nghttp3_conn*, std::uint32_t flags, std::int64_t stream_id, std::uint64_t receive_error, std::uint64_t send_error, void* user_data, void* stream_user_data) noexcept {
     auto& self = *static_cast<impl*>(user_data);
     const auto* stream = stream_user_data != nullptr ? static_cast<const stream_state*>(stream_user_data) : self.find_stream(stream_id);
-    if (stream && stream->unprocessed()) {
-        return 0;
-    }
     const bool has_rx = (flags & NGHTTP3_STREAM_CLOSE_FLAG_RX_APP_ERROR_CODE_SET) != 0;
     const bool has_tx = (flags & NGHTTP3_STREAM_CLOSE_FLAG_TX_APP_ERROR_CODE_SET) != 0;
-    if (!has_rx && !has_tx && !(stream && stream->rejected_message())) {
+    const auto rx = static_cast<http3_error_code>(receive_error);
+    const auto rejection = stream ? stream->rejection_error() : std::nullopt;
+    const bool notify = !(stream && stream->unprocessed()) && (has_rx || has_tx || rejection);
+    const bool rejected = has_rx && self.peer_rejected_request(stream, rx);
+    const auto source = stream && stream->abort_source_ ? *stream->abort_source_ : (has_rx ? http_stream_close_source::peer : http_stream_close_source::local);
+    self.retire_stream(stream_id);
+    if (!notify) {
         return 0;
     }
-    const auto rx = static_cast<http3_error_code>(receive_error);
     const auto tx = static_cast<http3_error_code>(send_error);
     // Prefer a known failure (RX before TX). An unknown value has no error
     // semantics but carries more diagnostic information than H3_NO_ERROR.
-    auto error = http3_error_code::message_error;
+    auto error = rejection.value_or(http3_error_code::message_error);
     if (has_rx) {
         error = rx;
     }
     if (has_tx && (!has_rx || rx == http3_error_code::no_error || (effective_http_error(rx) == http3_error_code::no_error && effective_http_error(tx) != http3_error_code::no_error))) {
         error = tx;
     }
-    const auto source = stream && stream->abort_source_ ? *stream->abort_source_ : (has_rx ? http_stream_close_source::peer : http_stream_close_source::local);
     return callback_guard(self, [&] {
-        self.events_.push(detail::http_stream_event_access::make<http3_event::stream_closed_type>(static_cast<http_stream_id>(stream_id), error, source));
+        if (rejected) {
+            // The reset was first reported at retirement; no open half remains.
+            self.events_.push(detail::http_stream_event_access::make<http_stream_request_unprocessed_event>(static_cast<http_stream_id>(stream_id)));
+        } else {
+            self.events_.push(detail::http_stream_event_access::make<http3_event::stream_closed_type>(static_cast<http_stream_id>(stream_id), error, source));
+        }
     });
 }
 
 http3_transport_status http3_connection::impl::shutdown_stream(std::int64_t stream_id, std::optional<http3_error_code> peer_error, http3_transport_action action) {
+    if (peer_error && !accept_peer_stream(stream_id)) {
+        return http3_transport_status::protocol_error;
+    }
     const stream_halves halves{.read_ = action == http3_transport_action::reset_stream, .write_ = action == http3_transport_action::stop_sending};
     auto* stream = stream_for_shutdown(stream_id);
     if (stream) {
@@ -409,7 +430,7 @@ http3_transport_status http3_connection::impl::shutdown_stream(std::int64_t stre
         return http3_transport_status::accepted;
     }
     try {
-        if (role_ == http_connection_role::client && stream && *peer_error == http3_error_code::request_rejected && stream->message_.head_submitted() && !stream->message_.received_any_response_head()) {
+        if (peer_rejected_request(stream, *peer_error)) {
             report_unprocessed(*stream);
             return connection_error_ ? http3_transport_status::protocol_error : http3_transport_status::accepted;
         }

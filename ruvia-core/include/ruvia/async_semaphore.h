@@ -53,12 +53,16 @@ public:
     [[nodiscard]] task<wait_result<permit>> acquire(worker_ref worker, operation_options options = {}) const&;
     task<wait_result<permit>> acquire(worker_ref, operation_options = {}) const&& = delete;
 
+    // For cleanup of already admitted work only. Joins the same FIFO even
+    // during worker shutdown; only close() can reject it. The caller must
+    // keep its event loop running until the cleanup completes.
+    [[nodiscard]] task<wait_result<permit>> acquire_for_cleanup(worker_ref worker) const&;
+    task<wait_result<permit>> acquire_for_cleanup(worker_ref) const&& = delete;
+
     // Also called by destruction. Cancels no grant already committed to a waiter.
     void close() noexcept;
 
 private:
-    [[nodiscard]] static task<wait_result<permit>> acquire_task(std::shared_ptr<state> owner, worker_ref worker, operation_options options);
-
     std::shared_ptr<state> state_;
 };
 

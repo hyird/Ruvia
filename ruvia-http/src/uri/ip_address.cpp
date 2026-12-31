@@ -17,7 +17,8 @@ namespace ruvia {
 namespace {
 
 [[nodiscard]] std::optional<std::uint32_t> parse_zone(std::string_view text) noexcept {
-    if (text.empty() || text.front() == '0') {
+    // RFC 4007 §11.2: explicit %0 and an omitted default zone are equivalent.
+    if (text.size() > 1 && text.front() == '0') {
         return std::nullopt;
     }
     return parse_integer<std::uint32_t>(text);

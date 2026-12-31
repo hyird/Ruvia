@@ -13,11 +13,11 @@
 #include "client/http3/http3_client_stream.h"
 #include "client/pool/http_client_pool.h"
 #include "client/response/http_client_response_state.h"
-#include "host/worker_io_completion.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
+#include "ruvia/worker_ref.h"
 
 namespace ruvia::detail {
 namespace {
@@ -63,7 +63,7 @@ void settle_informational(http_client_response_state& response, std::exception_p
 // address across application code. The pool's task group joins this delivery.
 [[nodiscard]] task<void> deliver_informational(std::unique_ptr<http_client_response_state, response_pin_deleter> pin, operation_deadline timeout) {
     auto response = std::move(pin);
-    co_await worker_turn{response->memory_domain().worker()};
+    co_await yield(response->memory_domain().worker());
     std::exception_ptr failure;
     try {
         co_await response->dispatch_informational(timeout);

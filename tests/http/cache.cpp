@@ -18,8 +18,10 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_date.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_header_views.h"
+#include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 
 namespace {
@@ -130,6 +132,28 @@ TEST(RuviaHttpPublicApi, cache_age_parsing_and_rfc9111_freshness_calculation) {
     EXPECT_TRUE(age_of({{"Expires", expires_str}}, sent_exp, recv_exp, recv_exp + 16) < undated_lt && age_of({{"Expires", expires_str}}, sent_exp, recv_exp, recv_exp + 17) == undated_lt && age_of({{"Expires", expires_str}}, sent_exp, recv_exp, recv_exp + 18) > undated_lt);
 }
 
+TEST(RuviaHttpPublicApi, cache_control_generation_checks_directive_arguments_by_direction) {
+    for (const auto value : {"", "max-age=000, no-store", "max-age=18446744073709551616", R"(Ext="a,b\"c", flag, test=ok)", "stale-if-error=10"}) {
+        SCOPED_TRACE(value);
+        EXPECT_TRUE(ruvia::is_valid_http_request_application_field("Cache-Control", value));
+        EXPECT_TRUE(ruvia::is_valid_http_response_field("cache-control", value));
+    }
+    for (const auto value : {"MAX-AGE", "max-age=", "max-age=-1", R"(max-age="60")", "no-store=yes", "no-transform=1", "stale-if-error=bad", "a,,b", ",a", "a,", "x =a", "x= a", "x=a=b", "x=\"open", "bad name"}) {
+        SCOPED_TRACE(value);
+        EXPECT_FALSE(ruvia::is_valid_http_request_application_field("cache-control", value));
+        EXPECT_FALSE(ruvia::is_valid_http_response_field("CACHE-CONTROL", value));
+    }
+
+    EXPECT_TRUE(ruvia::is_valid_http_request_application_field("Cache-Control", "max-stale, min-fresh=01, only-if-cached"));
+    for (const auto value : {"no-cache=ETag", "only-if-cached=0", "min-fresh", R"(max-stale="1")", "max-stale="}) {
+        EXPECT_FALSE(ruvia::is_valid_http_request_application_field("Cache-Control", value)) << value;
+    }
+    EXPECT_TRUE(ruvia::is_valid_http_response_field("Cache-Control", R"(s-maxage=60, private="Set-Cookie\, X-\Key", no-cache=ETag)"));
+    for (const auto value : {"s-maxage=1.5", R"(S-MAXAGE="3")", "public=1", "immutable=true", "must-understand=yes", "stale-while-revalidate", R"(private="X, ,Y")", R"(no-cache="Bad Name")", R"(private="X,")"}) {
+        EXPECT_FALSE(ruvia::is_valid_http_response_field("Cache-Control", value)) << value;
+    }
+}
+
 TEST(Ruvia, parse_cache_control_directives_quotes_whitespace_and_duplicates) {
     const auto full = ruvia::parse_cache_control("public, max-age=120, s-maxage=300, stale-while-revalidate=30, stale-if-error=600, must-revalidate, immutable");
     EXPECT_TRUE(full.is_public() && full.must_revalidate() && full.immutable() && !full.has(cache_control_directive::no_store));
@@ -139,6 +163,9 @@ TEST(Ruvia, parse_cache_control_directives_quotes_whitespace_and_duplicates) {
     // Independent immutable vs must-revalidate; request directives & invalid arguments.
     const auto imm = ruvia::parse_cache_control("max-age=300, Immutable, immutable");
     EXPECT_TRUE(imm.immutable() && !imm.must_revalidate() && imm.max_age() == 300U);
+    EXPECT_TRUE(ruvia::parse_cache_control("Immutable=0").immutable());
+    const auto quoted_imm = ruvia::parse_cache_control(R"(immutable="ignored, no-store")");
+    EXPECT_TRUE(quoted_imm.immutable() && !quoted_imm.no_store());
     const auto mr = ruvia::parse_cache_control("MuSt-ReVaLiDaTe");
     EXPECT_TRUE(!mr.immutable() && mr.must_revalidate() && !mr.no_cache() && !mr.max_age().has_value());
 
@@ -217,6 +244,38 @@ TEST(Ruvia, parse_cache_control_directives_quotes_whitespace_and_duplicates) {
     EXPECT_TRUE(ruvia::has_http_cache_no_transform(nt_hdrs));
 }
 
+TEST(RuviaHttpPublicApi, cache_control_combines_quoted_values_before_parsing_and_rewriting) {
+    const std::array lines{http_header_view{"Cache-Control", R"(public, ext="a)"}, http_header_view{"X-Other", "ignored"}, http_header_view{"cache-control", R"(no-transform, max-age=900, no-store, b\")"}, http_header_view{"CACHE-CONTROL", R"(c", max-age=30, must-revalidate)"}};
+    const auto cc = ruvia::parse_cache_control(lines);
+    EXPECT_TRUE(cc.is_public() && cc.must_revalidate());
+    EXPECT_FALSE(cc.no_store() || cc.no_transform() || ruvia::has_http_cache_no_transform(lines));
+    EXPECT_EQ(cc.max_age(), 30U);
+    EXPECT_EQ(ruvia::rewrite_http_cache_control_max_age(lines, 45), R"(public, ext="a, no-transform, max-age=900, no-store, b\", c", must-revalidate, max-age=45)");
+
+    const std::array restricted{http_header_view{"Cache-Control", "private=\"Set-Cookie\\"}, http_header_view{"Cache-Control", R"(X-\Secret", no-cache="ETag)"}, http_header_view{"Cache-Control", R"(X-Refresh", no-transform, no-store)"}};
+    const auto policy = ruvia::parse_cache_control(restricted);
+    EXPECT_TRUE(policy.has_private_field("set-cookie") && policy.has_private_field("x-secret"));
+    EXPECT_TRUE(policy.has_no_cache_field("ETag") && policy.has_no_cache_field("X-Refresh"));
+    EXPECT_TRUE(policy.no_store() && policy.no_transform() && ruvia::has_http_cache_no_transform(restricted));
+
+    ruvia::cache_control_field_parser parser;
+    parser.update(R"(no-cache="ETag)");
+    EXPECT_TRUE(parser.control().is_unqualified_no_cache());
+    parser.update(R"(bad name", immutable="a)");
+    parser.update(R"(b", max-age=5)");
+    EXPECT_TRUE(parser.control().is_unqualified_no_cache() && parser.control().immutable());
+    EXPECT_EQ(parser.control().max_age(), 5U);
+}
+
+TEST(RuviaHttpPublicApi, cache_control_reports_must_understand_without_overriding_no_store) {
+    const auto cc = ruvia::parse_cache_control("MuSt-UnDeRsTaNd, no-store");
+    EXPECT_TRUE(cc.must_understand() && cc.no_store());
+    EXPECT_FALSE(ruvia::parse_cache_control("must-understand=1").must_understand());
+    const auto targeted = ruvia::parse_targeted_cache_control("must-understand=?1, no-store");
+    ASSERT_TRUE(targeted);
+    EXPECT_TRUE(targeted->must_understand() && targeted->no_store());
+}
+
 TEST(RuviaHttpPublicApi, cache_control_qualified_private_and_no_cache_stripping) {
     const auto fp = ruvia::parse_cache_control("public, max-age=120, private=\"Set-Cookie, X-User-Secret\", no-cache=\"X-Auth-State\"");
     EXPECT_TRUE(fp.is_private() && !fp.is_unqualified_private() && fp.is_field_qualified_private());
@@ -276,6 +335,28 @@ TEST(RuviaHttpPublicApi, targeted_cache_control_rfc9213_selection_and_limits) {
     }
     EXPECT_TRUE(ruvia::parse_targeted_cache_control(" max-age=600").has_value());
 
+    // RFC 9213 §2.1 only maps response directives, even when the same
+    // spelling has meaning in a request's Cache-Control.
+    for (const auto stale : {"max-stale", "max-stale=30"}) {
+        const auto policy = ruvia::parse_targeted_cache_control(std::string("max-age=60, only-if-cached, min-fresh=15, ") + stale);
+        ASSERT_TRUE(policy);
+        EXPECT_EQ(policy->max_age(), 60U);
+        EXPECT_FALSE(policy->only_if_cached() || policy->min_fresh() || policy->max_stale() || policy->max_stale_any());
+    }
+
+    // RFC 9213 §2.1: field lists are Strings, not Structured Field Tokens.
+    const auto qualified = ruvia::parse_targeted_cache_control(R"(private="Set-Cookie", no-cache="ETag, X-Refresh")");
+    ASSERT_TRUE(qualified);
+    EXPECT_TRUE(qualified->has_private_field("Set-Cookie") && qualified->has_no_cache_field("ETag") && qualified->has_no_cache_field("X-Refresh"));
+    const auto tokens = ruvia::parse_targeted_cache_control("max-age=30, private=Set-Cookie, no-cache=ETag");
+    ASSERT_TRUE(tokens);
+    EXPECT_TRUE(tokens->max_age() == 30U && !tokens->is_private() && !tokens->no_cache());
+    const auto escaped = ruvia::parse_targeted_cache_control(R"(private="X\\Key", no-cache="ETag, X\"Key")");
+    ASSERT_TRUE(escaped);
+    EXPECT_TRUE(escaped->is_unqualified_private() && escaped->is_unqualified_no_cache());
+    const auto standard = ruvia::parse_cache_control("private=Set-Cookie, no-cache=ETag");
+    EXPECT_TRUE(standard.has_private_field("Set-Cookie") && standard.has_no_cache_field("ETag"));
+
     // First valid targeted header wins; leading tab falls back to Cache-Control.
     const std::array resp_hdrs{http_header_view{"Cache-Control", "private, no-store"}, http_header_view{"CDN-Cache-Control", "max-age=600, public"}, http_header_view{"Cloudflare-CDN-Cache-Control", "invalid=\"unterminated"}};
     const std::array<ruvia::borrowed_text, 2> targets1{"Cloudflare-CDN-Cache-Control", "CDN-Cache-Control"};
@@ -287,13 +368,15 @@ TEST(RuviaHttpPublicApi, targeted_cache_control_rfc9213_selection_and_limits) {
     const auto tab_res = ruvia::resolve_targeted_cache_control(tab_hdrs, cdn_target);
     EXPECT_TRUE(!tab_res.targeted_ && tab_res.control_.no_store() && tab_res.control_.is_private());
 
-    // Distinguishes empty standard Cache-Control from absence, and empty target list fallback.
-    const std::array std_hdrs{http_header_view{"CDN-Cache-Control", "max-age=600"}, http_header_view{"cache-control", ""}, http_header_view{"CACHE-CONTROL", "max-age=20, immutable"}};
-    const std::array<ruvia::borrowed_text, 3> std_targets{"CaChE-CoNtRoL", "Cache-Control", "CDN-Cache-Control"};
-    const auto absent = ruvia::resolve_targeted_cache_control(std::span(std_hdrs).first(1), std_targets);
-    EXPECT_TRUE(absent.targeted_ && absent.control_.max_age() == 600U);
-    const auto empty_std = ruvia::resolve_targeted_cache_control(std::span(std_hdrs).first(2), std_targets);
-    EXPECT_TRUE(!empty_std.targeted_ && empty_std.selected_header_ == "CaChE-CoNtRoL" && !empty_std.control_.max_age());
+    // Standard fields are fallback only, even when listed before a targeted field.
+    const std::array std_hdrs{http_header_view{"CDN-Cache-Control", "max-age=600"}, http_header_view{"cache-control", ""}, http_header_view{"CACHE-CONTROL", "max-age=20, immutable"}, http_header_view{"Expires", "invalid"}};
+    const std::array<ruvia::borrowed_text, 3> std_targets{"CaChE-CoNtRoL", "expires", "CDN-Cache-Control"};
+    for (std::size_t count = 1; count <= std_hdrs.size(); ++count) {
+        const auto selected = ruvia::resolve_targeted_cache_control(std::span(std_hdrs).first(count), std_targets);
+        EXPECT_TRUE(selected.targeted_ && selected.selected_header_ == "CDN-Cache-Control" && selected.control_.max_age() == 600U);
+    }
+    const auto empty_std = ruvia::resolve_targeted_cache_control(std::span(std_hdrs).subspan(1, 1), std_targets);
+    EXPECT_TRUE(!empty_std.targeted_ && empty_std.selected_header_ == "Cache-Control" && !empty_std.control_.max_age());
     const auto fb = ruvia::resolve_targeted_cache_control(std_hdrs, {});
     EXPECT_TRUE(!fb.targeted_ && fb.selected_header_ == "Cache-Control" && fb.control_.max_age() == 20U && fb.control_.immutable());
 
@@ -312,16 +395,28 @@ TEST(RuviaHttpPublicApi, targeted_cache_control_rfc9213_selection_and_limits) {
     const auto sf_sel = ruvia::resolve_targeted_cache_control(sf_hdrs, cdn_target);
     EXPECT_TRUE(sf_sel.targeted_ && sf_sel.control_.max_age() == 75U && sf_sel.control_.stale_if_error() == 30U && sf_sel.control_.must_revalidate() && !sf_sel.control_.immutable());
 
-    // Excessive members (257) or parameters (65) rejected.
-    std::string many_members, many_params = "max-age=60";
-    for (std::size_t i = 0; i < 257; ++i) {
-        many_members.append(i == 0 ? "k" : ", k").append(std::to_string(i));
-        if (i < 65) {
-            many_params.append(";p").append(std::to_string(i)).append("=1");
-        }
+    // RFC 9651: each Item and Inner List gets its own parameter budget.
+    std::string params, items;
+    for (std::size_t i = 0; i < 256; ++i) {
+        params.append(";p").append(std::to_string(i)).append("=1");
+        items.append(i == 0 ? "x" : " x");
     }
-    EXPECT_FALSE(ruvia::parse_targeted_cache_control(many_members).has_value());
-    EXPECT_FALSE(ruvia::parse_targeted_cache_control(many_params).has_value());
+    const auto nested = ruvia::parse_targeted_cache_control("a=(" + items + params + ")" + params + ", b=(" + items + "), no-store" + params);
+    ASSERT_TRUE(nested);
+    EXPECT_TRUE(nested->no_store());
+    EXPECT_FALSE(ruvia::parse_targeted_cache_control("no-store" + params + ";extra"));
+    EXPECT_FALSE(ruvia::parse_targeted_cache_control("no-store, a=(" + items + " x)"));
+
+    std::string members;
+    for (std::size_t i = 0; i < 1023; ++i) {
+        members.append(i == 0 ? "k" : ", k").append(std::to_string(i));
+    }
+    const std::array lines{http_header_view{"CDN-Cache-Control", members}, http_header_view{"CDN-Cache-Control", "max-age=60"}, http_header_view{"CDN-Cache-Control", "extra"}, http_header_view{"Cache-Control", "no-store"}};
+    const auto full = ruvia::parse_targeted_cache_control(std::span(lines).first(2));
+    ASSERT_TRUE(full);
+    EXPECT_EQ(full->max_age(), 60U);
+    const auto overflow = ruvia::resolve_targeted_cache_control(lines, cdn_target);
+    EXPECT_TRUE(!overflow.targeted_ && overflow.control_.no_store() && !overflow.control_.max_age());
 }
 
 TEST(RuviaHttpPublicApi, vary_parsing_normalization_key_formatting_and_matching) {
@@ -358,6 +453,18 @@ TEST(RuviaHttpPublicApi, vary_parsing_normalization_key_formatting_and_matching)
     EXPECT_EQ(ruvia::format_http_vary_cache_key(v_acc, q_req), ruvia::format_http_vary_cache_key(v_acc, q_eq));
     EXPECT_NE(ruvia::format_http_vary_cache_key(v_acc, q_req), ruvia::format_http_vary_cache_key(v_acc, q_ne));
 
+    // The same first line opens a quoted-string on both sides. A backslash
+    // at a line boundary quotes the inserted comma, not the next line's quote.
+    const std::array multiline{http_header_view{"Accept", R"(text/plain;profile="a)"}, http_header_view{"Accept", R"(b   c\";d,\)"}, http_header_view{"accept", R"(" ;q=0.5)"}};
+    const std::array same_value{http_header_view{"Accept", R"(text/plain; profile="a, b   c\";d,\, "; q=0.5)"}};
+    auto changed = multiline;
+    changed[1] = {"Accept", R"(b c\";d,\)"};
+    const auto original = ruvia::format_http_vary_cache_key(v_acc, multiline);
+    EXPECT_EQ(original, ruvia::format_http_vary_cache_key(v_acc, same_value));
+    EXPECT_TRUE(ruvia::http_vary_requests_match(v_acc, multiline, same_value));
+    EXPECT_NE(original, ruvia::format_http_vary_cache_key(v_acc, changed));
+    EXPECT_FALSE(ruvia::http_vary_requests_match(v_acc, multiline, changed));
+
     const auto v_all_acc = ruvia::parse_http_vary("Accept, Accept-Charset, Accept-Encoding, Accept-Language");
     const std::array acc_split{http_header_view{"Accept", R"(text/plain;profile="x, ;y")"}, http_header_view{"Accept", "text/html;q=0.5"}, http_header_view{"Accept-Charset", "utf-8, us-ascii"}, http_header_view{"Accept-Encoding", "br;q=0.9, gzip"}, http_header_view{"Accept-Language", "en, de;q=0.4"}};
     std::array acc_join{http_header_view{"Accept", "text/plain \t; \tprofile=\"x, ;y\"\t,text/html \t; q=0.5"}, http_header_view{"Accept-Charset", "utf-8,us-ascii"}, http_header_view{"Accept-Encoding", "br \t; q=0.9 ,gzip"}, http_header_view{"Accept-Language", "en,de \t;q=0.4"}};
@@ -391,6 +498,13 @@ TEST(RuviaHttpPublicApi, vary_parsing_normalization_key_formatting_and_matching)
     j_comb[1] = {"X-Label", ""};
     EXPECT_FALSE(ruvia::http_vary_requests_match(v_join, j_comb, j_split));
 
+    // Split HTTP/2 and HTTP/3 Cookie lines carry the same pairs as a single semicolon-delimited line.
+    const auto cookies = ruvia::parse_http_vary("Cookie");
+    const std::array split{http_header_view{"cookie", "a=b"}, http_header_view{"Cookie", "c=d"}};
+    const std::array joined{http_header_view{"Cookie", "a=b; c=d"}};
+    EXPECT_TRUE(ruvia::http_vary_requests_match(cookies, split, joined));
+    EXPECT_EQ(ruvia::format_http_vary_cache_key(cookies, split), ruvia::format_http_vary_cache_key(cookies, joined));
+
     // Folded ASCII sort, dedup, self-update, wildcard past unclosed quote, and zero-copy take_field_names().
     ruvia::http_vary_spec spec;
     {
@@ -407,6 +521,20 @@ TEST(RuviaHttpPublicApi, vary_parsing_normalization_key_formatting_and_matching)
     const auto* const ptr = movable.field_names().data();
     const auto taken = std::move(movable).take_field_names();
     EXPECT_TRUE(taken.data() == ptr && taken.size() == 2U && movable.empty());
+}
+
+TEST(RuviaHttpPublicApi, vary_folds_negotiation_tokens_but_preserves_parameter_values) {
+    const auto vary = ruvia::parse_http_vary("Accept, Accept-Charset, Accept-Encoding, Accept-Language");
+    const std::array original{http_header_view{"Accept", R"(Text/Plain;Profile=Blue;Title="Mixed")"}, http_header_view{"Accept-Charset", "UTF-8"}, http_header_view{"Accept-Encoding", "GZip"}, http_header_view{"Accept-Encoding", "BR;Q=0.5"}, http_header_view{"Accept-Language", "en-US"}};
+    std::array other{http_header_view{"Accept", R"(text/plain; profile=Blue; title="Mixed")"}, http_header_view{"Accept-Charset", "utf-8"}, http_header_view{"Accept-Encoding", "gzip, br;q=0.5"}, http_header_view{"Accept-Language", "EN-us"}};
+    const auto key = ruvia::format_http_vary_cache_key(vary, original);
+    EXPECT_TRUE(ruvia::http_vary_requests_match(vary, original, other));
+    EXPECT_EQ(ruvia::format_http_vary_cache_key(vary, other), key);
+    for (const auto value : {R"(text/plain;profile=blue;title="Mixed")", R"(text/plain;profile=Blue;title="mixed")"}) {
+        other[0] = {"Accept", value};
+        EXPECT_FALSE(ruvia::http_vary_requests_match(vary, original, other));
+        EXPECT_NE(ruvia::format_http_vary_cache_key(vary, other), key);
+    }
 }
 
 TEST(RuviaHttpPublicApi, browser_ttl_max_age_rewriting_removal_and_304_sanitization) {
@@ -488,17 +616,21 @@ TEST(RuviaHttpPublicApi, cache_304_freshening_header_merge_aliasing_and_atomicit
 
     // 304 merge into raw vector ignores forbidden headers & preserves Content-Type / Content-Length.
     std::vector<http_header> raw_cached{{"Content-Type", "text/plain"}, {"Content-Length", "1024"}, {"ETag", "\"v1\""}, {"Cache-Control", "max-age=60"}};
-    const std::array nm{http_header_view{"ETag", "\"v1\""}, http_header_view{"Cache-Control", "max-age=300"}, http_header_view{"Content-Length", "0"}, http_header_view{"Connection", "keep-alive"}};
+    const std::array nm{http_header_view{"ETag", "\"v1\""}, http_header_view{"Cache-Control", "max-age=300"}, http_header_view{"Content-Length", "0"}, http_header_view{"Connection", "keep-alive"}, http_header_view{"Proxy-Authentication-Info", "nextnonce=\"abc\""}, http_header_view{"forwarded", "for=192.0.2.1"}, http_header_view{"Early-Data", "1"}};
     ASSERT_TRUE(ruvia::merge_http_304_response_headers(raw_cached, nm));
+    EXPECT_EQ(ruvia::find_unique_http_header(raw_cached, "Proxy-Authentication-Info").status_, ruvia::unique_lookup_status::absent);
+    EXPECT_EQ(ruvia::find_unique_http_header(raw_cached, "Forwarded").status_, ruvia::unique_lookup_status::absent);
+    EXPECT_EQ(ruvia::find_unique_http_header(raw_cached, "Early-Data").status_, ruvia::unique_lookup_status::absent);
     EXPECT_TRUE(ruvia::parse_cache_control(raw_cached).max_age() == 300U && ruvia::find_unique_http_header(raw_cached, "Content-Type").value_ == "text/plain" && ruvia::find_unique_http_header(raw_cached, "Content-Length").value_ == "1024" && ruvia::find_unique_http_header(raw_cached, "ETag").value_ == "\"v1\"");
 
-    // Content-Language updated without touching body; outgoing sanitize still strips it.
-    auto cl = make_resp({{"ETag", R"("menu-v1")"}, {"Content-Language", "en"}}, "Menu");
-    ASSERT_TRUE(merge_304(cl, {{"ETag", R"("menu-v1")"}, {"content-language", "en, fr"}}));
+    // Received metadata updates the stored response without changing its body.
+    auto cl = make_resp({{"ETag", R"("menu-v1")"}, {"Content-Language", "en"}, {"Content-Disposition", "attachment; filename=old.txt"}}, "Menu");
+    ASSERT_TRUE(merge_304(cl, {{"ETag", R"("menu-v1")"}, {"content-language", "en, fr"}, {"content-disposition", "attachment; filename=menu.txt"}}));
     EXPECT_TRUE(cl.header("Content-Language") == "en, fr" && cl.body() == "Menu");
+    EXPECT_EQ(cl.header("Content-Disposition"), "attachment; filename=menu.txt");
     auto cl_out = cl.headers().clone();
     ruvia::sanitize_http_304_response_headers(cl_out);
-    EXPECT_TRUE(!cl_out.header("Content-Language") && cl_out.header("ETag") == R"("menu-v1")");
+    EXPECT_TRUE(!cl_out.header("Content-Language") && !cl_out.header("Content-Disposition") && cl_out.header("ETag") == R"("menu-v1")");
 
     // Self-aliasing: partial view into cached vector, and full self-merge of http_response_headers.
     std::vector<http_header> aliased{{"X-First", "1"}, {"ETag", "\"v1\""}, {"Cache-Control", "max-age=60"}, {"X-Refresh", "old-value-borrowed-from-the-cached-header"}};
@@ -544,12 +676,11 @@ TEST(RuviaHttpPublicApi, cache_304_freshening_header_merge_aliasing_and_atomicit
     EXPECT_EQ(ruvia::find_unique_http_header(resp_t, "X-List").value_, "collapsed");
 
     constexpr std::array bad_age_val{http_header_view{"Age", "invalid"}, http_header_view{"age", "10"}, http_header_view{"Content-Type", "text/html"}};
-    std::vector<http_header> raw_a;
+    std::vector<http_header> raw_a{{"AGE", "80"}, {"aGe", "90"}};
     ruvia::http_response_headers resp_a;
+    resp_a.header("Age", "80");
     for (auto target : {ruvia::editable_http_headers(raw_a), ruvia::editable_http_headers(resp_a)}) {
-        target.set("AGE", "80");
         target.set("Content-Type", "text/plain");
-        target.append("aGe", "90");
         target.set("X-Keep", "preserved");
         ASSERT_TRUE(ruvia::merge_http_304_response_headers(target, bad_age_val));
         const auto res = target.headers();
@@ -600,6 +731,24 @@ TEST(RuviaHttpPublicApi, cache_304_freshening_header_merge_aliasing_and_atomicit
     const auto ov_vary = ruvia::parse_http_vary(ov.headers());
     const std::array en_req{http_header_view{"Accept-Language", "en"}}, fr_req{http_header_view{"Accept-Language", "fr"}};
     EXPECT_TRUE(ruvia::http_vary_requests_match(ov_vary, en_req, en_req) && !ruvia::http_vary_requests_match(ov_vary, en_req, fr_req));
+}
+
+TEST(RuviaHttpPublicApi, cache_304_freshening_uses_the_same_rfc850_window_for_both_responses) {
+    constexpr std::string_view modified = "Sunday, 06-Nov-94 08:49:37 GMT";
+    constexpr std::string_view date = "Sunday, 06-Nov-94 08:50:37 GMT";
+    constexpr std::string_view imf_date = "Sun, 06 Nov 1994 08:50:37 GMT";
+    auto cached = make_resp({{"Last-Modified", kOriginDate}, {"Date", imf_date}, {"Cache-Control", "max-age=30"}, {"Age", "20"}});
+    constexpr std::array update{http_header_view{"Last-Modified", modified}, http_header_view{"Date", date}, http_header_view{"Cache-Control", "max-age=90"}};
+    EXPECT_FALSE(ruvia::merge_http_304_response_headers(cached, update));
+    EXPECT_FALSE(ruvia::merge_http_304_response_headers(cached, update, std::time_t{4'102'444'800}));  // 2100
+    EXPECT_TRUE(cached.header("Cache-Control") == "max-age=30" && cached.header("Age") == "20");
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, update, kOriginTime));
+    EXPECT_TRUE(cached.header("Cache-Control") == "max-age=90" && !cached.header("Age"));
+
+    // A new ETag requires matching strong dates, including the stored RFC 850 Date.
+    constexpr std::array tagged{http_header_view{"Last-Modified", kOriginDate}, http_header_view{"Date", imf_date}, http_header_view{"ETag", R"("v1")"}};
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, tagged, kOriginTime));
+    EXPECT_EQ(cached.header("ETag"), R"("v1")");
 }
 
 TEST(RuviaHttpPublicApi, cache_304_freshening_age_epoch_and_saturation) {
@@ -692,7 +841,13 @@ TEST(RuviaHttpPublicApi, cache_validators_etags_content_encoding_and_dates) {
     // Last-Modified 60s strength threshold, unvalidated merge, and adding ETag only on strong Last-Modified.
     auto lm = make_resp({{"Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT"}, {"Date", "Wed, 21 Oct 2015 07:28:59 GMT"}});
     EXPECT_EQ(match_validators(lm, {{"Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT"}}), http_cache_validator_match::weak);
+    const std::initializer_list<http_header_view> strong_date{{"Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT"}, {"Date", "Wed, 21 Oct 2015 07:29:00 GMT"}, {"Cache-Control", "max-age=120"}};
+    EXPECT_FALSE(merge_304(lm, strong_date));
+    EXPECT_EQ(lm.header("Date"), "Wed, 21 Oct 2015 07:28:59 GMT");
+    EXPECT_FALSE(lm.header("Cache-Control"));
     lm.header("Date", "Wed, 21 Oct 2015 07:29:00 GMT");
+    EXPECT_TRUE(merge_304(lm, strong_date));
+    EXPECT_EQ(lm.header("Cache-Control"), "max-age=120");
     EXPECT_EQ(match_validators(lm, {{"Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT"}}), http_cache_validator_match::strong);
     EXPECT_EQ(match_validators(lm, {{"Last-Modified", "Wed, 21 Oct 2015 07:27:59 GMT"}}), http_cache_validator_match::none);
     EXPECT_FALSE(merge_304(lm, {}));
@@ -708,9 +863,44 @@ TEST(RuviaHttpPublicApi, cache_validators_etags_content_encoding_and_dates) {
         EXPECT_EQ(match_validators(c, {{"Date", "Wed, 21 Oct 2015 07:27:00 GMT"}, {"Last-Modified", "Wed, 21 Oct 2015 07:26:00 GMT"}, {"ETag", etag}, {"Cache-Control", "max-age=300"}}), http_cache_validator_match::strong);
         ASSERT_TRUE(merge_304(c, {{"Date", "Wed, 21 Oct 2015 07:27:00 GMT"}, {"Last-Modified", "Wed, 21 Oct 2015 07:26:00 GMT"}, {"ETag", etag}, {"Cache-Control", "max-age=300"}}));
         EXPECT_TRUE(c.header("ETag") == etag && c.header("Cache-Control") == "max-age=300");
-        EXPECT_FALSE(merge_304(c, {{"Date", "Wed, 21 Oct 2015 07:27:00 GMT"}, {"Last-Modified", "Wed, 21 Oct 2015 07:26:00 GMT"}, {"ETag", "\"v2\""}, {"Cache-Control", "max-age=900"}}));
+        // Each strong validator identifies the response independently (RFC 9111 §4.3.4).
+        EXPECT_FALSE(merge_304(c, {{"Date", "Wed, 21 Oct 2015 07:26:59 GMT"}, {"Last-Modified", "Wed, 21 Oct 2015 07:26:00 GMT"}, {"ETag", "\"v2\""}, {"Cache-Control", "max-age=900"}}));
         EXPECT_TRUE(c.header("ETag") == etag && c.header("Cache-Control") == "max-age=300");
+        ASSERT_TRUE(merge_304(c, {{"Date", "Wed, 21 Oct 2015 07:27:00 GMT"}, {"Last-Modified", "Wed, 21 Oct 2015 07:26:00 GMT"}, {"ETag", "\"v2\""}, {"Cache-Control", "max-age=900"}}));
+        EXPECT_TRUE(c.header("ETag") == "\"v2\"" && c.header("Cache-Control") == "max-age=900");
     }
+
+    // A weak ETag match cannot override a conflicting strong Last-Modified in a 304.
+    auto tagged = make_resp({{"ETag", R"(W/"v1")"}, {"Last-Modified", kOriginDate}, {"Date", "Sun, 06 Nov 1994 08:50:37 GMT"}});
+    std::array validation{http_header_view{"ETag", R"(W/"v1")"}, http_header_view{"Last-Modified", "Sun, 06 Nov 1994 08:49:38 GMT"}, http_header_view{"Date", "Sun, 06 Nov 1994 08:50:38 GMT"}};
+    EXPECT_FALSE(ruvia::merge_http_304_response_headers(tagged, validation));
+    EXPECT_EQ(tagged.header("Last-Modified"), kOriginDate);
+    validation[2] = {"Date", "Sun, 06 Nov 1994 08:50:37 GMT"};
+    EXPECT_EQ(ruvia::match_http_cache_validators(tagged, validation), http_cache_validator_match::weak);
+    validation[1] = {"Last-Modified", kOriginDate};
+    EXPECT_EQ(ruvia::match_http_cache_validators(tagged, validation), http_cache_validator_match::strong);
+
+    // A weak stored tag cannot establish a strong match, but an independent
+    // shared strong Last-Modified can identify the representation for update.
+    validation[0] = {"ETag", R"("v1")"};
+    validation[2] = {"Date", "Sun, 06 Nov 1994 08:50:36 GMT"};
+    EXPECT_FALSE(ruvia::merge_http_304_response_headers(tagged, validation));
+    EXPECT_EQ(tagged.header("ETag"), R"(W/"v1")");
+    validation[2] = {"Date", "Sun, 06 Nov 1994 08:50:37 GMT"};
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(tagged, validation));
+    EXPECT_EQ(tagged.header("ETag"), R"("v1")");
+
+    validation[0] = {"ETag", R"(W/"new")"};
+    EXPECT_EQ(ruvia::match_http_cache_validators(tagged, validation), http_cache_validator_match::strong);
+    const auto changed = validation;
+    validation[0] = {"ETag", "unquoted"};
+    EXPECT_FALSE(ruvia::merge_http_304_response_headers(tagged, validation));
+    EXPECT_EQ(ruvia::match_http_cache_validators(validation, changed), http_cache_validator_match::none);
+    EXPECT_FALSE(merge_304(tagged, {changed[0], changed[1], changed[2], {"ETag", R"("v1")"}}));
+    EXPECT_FALSE(merge_304(tagged, {changed[0], changed[1], changed[2], {"Content-Encoding", "br"}}));
+    EXPECT_EQ(tagged.header("ETag"), R"("v1")");
+    ASSERT_TRUE(merge_304(tagged, {{"ETag", R"("v1")"}, {"Last-Modified", "Sun, 06 Nov 1994 08:49:36 GMT"}, validation[2]}));
+    EXPECT_EQ(tagged.header("Last-Modified"), "Sun, 06 Nov 1994 08:49:36 GMT");
 
     // Leap second stays distinct from midnight and counts as 1s toward 60s validator strength.
     constexpr std::string_view leap = "Sat, 31 Dec 2016 23:59:60 GMT";

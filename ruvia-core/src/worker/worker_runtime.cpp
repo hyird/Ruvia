@@ -15,7 +15,6 @@
 #include <asio/config.hpp>
 #include <asio/io_context.hpp>
 
-#include "cancellation/worker_stop_chain.h"
 #include "event_loop/runtime_thread.h"
 #include "event_loop/worker_loop_gate.h"
 #include "ruvia/asio_bridge.h"
@@ -75,25 +74,10 @@ public:
         std::exception_ptr error_;
         bool observed_{false};
         bool hook_claimed_{false};
-        bool hook_running_{false};
         std::thread::id hook_thread_{};
-        bool owner_retired_{false};
 
         [[nodiscard]] bool hook_settled_on_current_thread() const noexcept {
-            return !hook_running_ || hook_thread_ == std::this_thread::get_id();
-        }
-    };
-
-    // Stop-dispatch reentry guard and loop stop-admission handoff.
-    // Guarded by `mutex_`.
-    struct stop_coordination final {
-        bool dispatching_{false};
-        std::thread::id dispatch_thread_{};
-        std::shared_ptr<detail::worker_loop_gate> gate_;
-        bool admission_delegated_{false};
-
-        [[nodiscard]] bool dispatching_on_current_thread() const noexcept {
-            return dispatching_ && dispatch_thread_ == std::this_thread::get_id();
+            return hook_thread_ == std::thread::id{} || hook_thread_ == std::this_thread::get_id();
         }
     };
 
@@ -118,85 +102,34 @@ public:
 
     impl_type(detail::worker_queue_capacity capacity, worker_io_policy policy, blocking_pool* pool) :
         io_context_(asio::config_from_concurrency_hint(concurrency_hint(policy))),
-        dispatcher_(std::make_shared<detail::worker_dispatcher>(io_context_, capacity, pool)),
-        worker_(detail::worker_dispatcher::make_ref(dispatcher_)),
-        stop_(*dispatcher_) {
-        stop_.configure({
-            .stop_admission_ =
-                [this]() noexcept {
-            begin_stop_admission();
-        },
-            // The hook's target may reenter finalize() while it moves or dies.
-            .finalize_ = [this]() noexcept {
-            auto hook = std::move(hooks_.finalize_);
-            if (hook) {
-                hook();
-            }
-        },
-        });
-    }
-
-    void init_loop_gate() {
-        auto gate = std::make_shared<detail::worker_loop_gate>(
-            *dispatcher_,
-            worker_,
-            detail::worker_loop_gate_hooks{
-                .request_stop_ = [weak = weak_from_this()]() noexcept {
-            if (const auto self = weak.lock()) {
-                self->request_stop();
-            }
-        },
-                .finalize_ = [weak = weak_from_this()]() noexcept {
-            if (const auto self = weak.lock()) {
-                self->finish_loop_stop_admission();
-            }
-        },
-                .failure_sink_ = [weak = weak_from_this()](std::exception_ptr failure) noexcept {
-            if (const auto self = weak.lock()) {
-                (void)self->fail(std::move(failure));
-            } else {
-                report_unhandled_failure("worker runtime", std::move(failure));
-            }
-        },
-            });
-        dispatcher_->bind_loop_gate(gate);
-        stop_coord_.gate_ = gate;
-        gate->install_shutdown_registration();
-    }
-
-    void finish_loop_stop_admission() noexcept {
-        {
-            const std::lock_guard lock(mutex_);
-            if (!std::exchange(stop_coord_.admission_delegated_, false)) {
-                return;
-            }
-        }
-        run_stop_admission();
-    }
+        dispatcher_(std::make_shared<detail::worker_dispatcher>(io_context_, capacity, pool)) {}
 
     ~impl_type() {
         dispatcher_->detach_context();
     }
 
-    // Returns true for the winning failure.
-    [[nodiscard]] bool record_failure(std::exception_ptr failure, failure_delivery delivery, bool* owner_retired = nullptr) noexcept {
+    struct failure_result final {
+        bool recorded_{false};
+        // A rejection without a previous failure means admission has closed.
+        std::exception_ptr previous_{};
+    };
+
+    [[nodiscard]] failure_result record_failure(std::exception_ptr failure, failure_delivery delivery) noexcept {
         {
             const std::lock_guard lock(mutex_);
-            if (failure_.owner_retired_) {
-                if (owner_retired != nullptr) {
-                    *owner_retired = true;
-                }
-                return false;
+            // A group freezes all member results together. Once unbound, a
+            // joined worker must not reopen admission to a retained handle.
+            if (group_.group_ ? group_.group_->failure_admission_closed() : join_.joined_) {
+                return {};
             }
-            if (failure_.error_ || (group_.group_ != nullptr && group_.group_->failure_admission_closed())) {
-                return false;
+            if (failure_.error_) {
+                return {.previous_ = failure_.error_};
             }
             // Only the winner reads the hook; it can then move the target unlocked.
             failure_.hook_claimed_ = delivery == failure_delivery::notify_hook;
             failure_.observed_ = delivery == failure_delivery::rethrown || (failure_.hook_claimed_ && hooks_.failure_);
             failure_.error_ = failure;
             if (failure_.hook_claimed_) {
-                failure_.hook_running_ = true;
                 failure_.hook_thread_ = std::this_thread::get_id();
             }
         }
@@ -204,7 +137,7 @@ public:
         // waiter. The user's failure hook remains a separate notification.
         notify_group(std::move(failure));
         startup_.phase_changed_.notify_all();
-        return true;
+        return {.recorded_ = true};
     }
 
     void notify_group(std::exception_ptr failure = {}) noexcept {
@@ -231,58 +164,44 @@ public:
         condition_.notify_all();
     }
 
-    bool fail(std::exception_ptr failure) noexcept {
-        if (!failure) {
-            return false;
-        }
-        const auto self = shared_from_this();
-        bool retired = false;
-        const bool first = record_failure(failure, failure_delivery::notify_hook, &retired);
-        if (retired) {
-            report_unhandled_failure("worker runtime", std::move(failure));
-            return false;
+    [[nodiscard]] failure_result fail(std::exception_ptr failure) noexcept {
+        const auto result = record_failure(failure, failure_delivery::notify_hook);
+        if (!result.recorded_) {
+            if (result.previous_) {
+                request_stop();
+            }
+            return result;
         }
         struct failure_hook_guard final {
-            explicit failure_hook_guard(impl_type& owner, bool active) noexcept :
-                owner_(owner),
-                active_(active) {}
+            explicit failure_hook_guard(impl_type& owner) noexcept :
+                owner_(owner) {}
             failure_hook_guard(const failure_hook_guard&) = delete;
             failure_hook_guard& operator=(const failure_hook_guard&) = delete;
             ~failure_hook_guard() {
-                if (!active_) {
-                    return;
-                }
                 {
                     const std::lock_guard lock(owner_.mutex_);
-                    owner_.failure_.hook_running_ = false;
                     owner_.failure_.hook_thread_ = {};
                 }
                 owner_.condition_.notify_all();
             }
             impl_type& owner_;
-            bool active_;
-        } hook_guard(*this, first);
+        } hook_guard(*this);
         request_stop();
-        if (first) {
-            // The reporting thread can destroy the runtime from inside the hook.
-            if (auto hook = std::move(hooks_.failure_)) {
-                hook(std::move(failure));
-            }
+        // The caller pins the implementation through reentrant owner destruction.
+        if (auto hook = std::move(hooks_.failure_)) {
+            hook(std::move(failure));
         }
-        return first;
+        return result;
     }
 
     [[nodiscard]] std::exception_ptr retire_owner() noexcept {
-        std::shared_ptr<detail::worker_loop_gate> retired_gate;
         std::exception_ptr unobserved_failure;
         bool retire_failure_hook = false;
         {
             std::unique_lock lock(mutex_);
-            failure_.owner_retired_ = true;
             condition_.wait(lock, [this] {
                 return failure_.hook_settled_on_current_thread();
             });
-            retired_gate = std::move(stop_coord_.gate_);
             retire_failure_hook = !failure_.hook_claimed_;
             unobserved_failure = failure_.observed_ ? nullptr : std::exchange(failure_.error_, nullptr);
         }
@@ -294,7 +213,6 @@ public:
         if (retire_failure_hook) {
             hooks_.failure_ = nullptr;
         }
-        retired_gate.reset();
         return unobserved_failure;
     }
 
@@ -304,29 +222,6 @@ public:
 
     [[nodiscard]] worker_runtime_state state_locked() const noexcept {
         return state_.load(std::memory_order_relaxed);
-    }
-
-    void begin_stop_admission() noexcept {
-        std::shared_ptr<detail::worker_loop_gate> gate;
-        {
-            const std::lock_guard lock(mutex_);
-            gate = stop_coord_.gate_;
-            stop_coord_.admission_delegated_ = gate != nullptr;
-        }
-        if (gate) {
-            gate->complete_stop_admission();
-            return;
-        }
-        run_stop_admission();
-    }
-
-    void run_stop_admission() noexcept {
-        if (auto hook = std::move(hooks_.stop_admission_)) {
-            hook();
-        } else {
-            request_stop();
-            stop_.finalize(weak_from_this());
-        }
     }
 
     void publish_phase(phase_type phase) noexcept {
@@ -349,7 +244,7 @@ public:
             return startup_.phase_ >= phase || state_locked() != worker_runtime_state::running || failure_.error_ != nullptr;
         };
         if (!resolved()) {
-            if (worker_.is_current()) {
+            if (dispatcher_->is_current()) {
                 lock.unlock();
                 throw std::logic_error("cannot wait for a pending worker runtime phase from its owner");
             }
@@ -372,7 +267,7 @@ public:
                 hook();
             }
         } catch (...) {
-            (void)fail(std::current_exception());
+            loop_->route_failure(std::current_exception());
             return;
         }
         publish_phase(phase_type::serving);
@@ -393,8 +288,7 @@ public:
                 // Stop notifications can query the barriers synchronously,
                 // even when another caller closes the dispatcher first.
                 state_.store(worker_runtime_state::stopping, std::memory_order_release);
-                stop_coord_.dispatching_ = true;
-                stop_coord_.dispatch_thread_ = std::this_thread::get_id();
+                stop_dispatch_thread_ = std::this_thread::get_id();
             }
         }
         if (dispatch) {
@@ -411,18 +305,16 @@ public:
         if (!dispatch) {
             return;
         }
-        stop_.request_stop(weak_from_this());
         {
             const std::lock_guard lock(mutex_);
-            stop_coord_.dispatching_ = false;
-            stop_coord_.dispatch_thread_ = {};
+            stop_dispatch_thread_ = {};
         }
         condition_.notify_all();
     }
 
     void run(bool launch_startup) noexcept {
         const auto report_failure = [this](std::exception_ptr failure) noexcept {
-            (void)fail(std::move(failure));
+            loop_->route_failure(std::move(failure));
         };
         try {
             dispatcher_->run_context([this, launch_startup] {
@@ -438,7 +330,7 @@ public:
             });
         } catch (...) {
             (void)record_failure(std::current_exception(), failure_delivery::unobserved);
-            dispatcher_->detach_context();
+            loop_->abandon();
         }
         {
             const std::lock_guard lock(mutex_);
@@ -587,7 +479,7 @@ public:
     }
 
     void check_join_dependencies() const {
-        if (worker_.is_current()) {
+        if (dispatcher_->is_current()) {
             throw std::logic_error("cannot join a worker runtime from its owner");
         }
         if (dispatcher_->notifying_shutdown_on_current_thread()) {
@@ -597,7 +489,7 @@ public:
             throw std::logic_error("cannot join a worker runtime while posting to it");
         }
         const std::lock_guard lock(mutex_);
-        if (stop_coord_.dispatching_on_current_thread()) {
+        if (stop_dispatch_thread_ == std::this_thread::get_id()) {
             throw std::logic_error("cannot join a worker runtime while dispatching its stop hooks");
         }
     }
@@ -612,7 +504,7 @@ public:
             // Wait for an external stop dispatch or failure hook before establishing
             // an owner and draining its work, even when our stop lost its transition.
             condition_.wait(lock, [this] {
-                return !join_.joining_ && !stop_coord_.dispatching_ && failure_.hook_settled_on_current_thread();
+                return !join_.joining_ && stop_dispatch_thread_ == std::thread::id{} && failure_.hook_settled_on_current_thread();
             });
             if (join_.joined_) {
                 return;
@@ -660,6 +552,7 @@ public:
         if (joining_thread.joinable()) {
             joining_thread.join();
         }
+        dispatcher_->wait_for_reservations();
         {
             std::unique_lock lock(mutex_);
             join_.joining_ = false;
@@ -674,15 +567,14 @@ public:
 
     asio::io_context io_context_;
     std::shared_ptr<detail::worker_dispatcher> dispatcher_;
-    worker_ref worker_;
-    detail::worker_stop_chain stop_;
+    std::shared_ptr<detail::worker_loop_gate> loop_;
     // All transitions hold mutex_; state() also serves lock-free observers.
     mutable std::mutex mutex_;
     std::atomic<worker_runtime_state> state_{worker_runtime_state::ready};
     std::condition_variable condition_;
     startup_state startup_;
     failure_state failure_;
-    stop_coordination stop_coord_;
+    std::thread::id stop_dispatch_thread_{};
     join_coordination join_;
     group_binding group_;
     worker_runtime_hooks hooks_;
@@ -690,12 +582,12 @@ public:
 
 worker_runtime::worker_runtime(worker_runtime_options options) :
     impl_(std::make_shared<impl_type>(detail::worker_queue_capacity(options.queue_capacity_), options.io_policy_, options.blocking_pool_)) {
-    impl_->init_loop_gate();
+    impl_->loop_ = std::make_shared<detail::worker_loop_gate>(detail::worker_dispatcher::make_ref(impl_->dispatcher_), detail::borrowed_runtime{impl_});
+    impl_->loop_->attach();
 }
 
 worker_runtime::~worker_runtime() {
     const auto impl = impl_;
-    impl->request_stop();
     try {
         impl->join();
     } catch (...) {
@@ -793,11 +685,9 @@ void worker_runtime::request_serve() {
         impl->startup_.phase_ = impl_type::phase_type::serve_requested;
     }
     // A refused control means stopping already aborted the serving phase.
-    if (impl->state() == worker_runtime_state::running) {
-        (void)impl->stop_.post_control([raw = impl.get()] {
-            raw->apply_serve();
-        });
-    }
+    (void)post_control([raw = impl.get()] {
+        raw->apply_serve();
+    });
 }
 
 bool worker_runtime::wait_until_serving() {
@@ -812,21 +702,26 @@ void worker_runtime::request_stop() noexcept {
 
 bool worker_runtime::fail(std::exception_ptr failure) noexcept {
     const auto impl = impl_;
-    return impl->fail(std::move(failure));
+    return failure && impl->fail(std::move(failure)).recorded_;
 }
 
-bool worker_runtime::post_control(move_only_function<void()> control) noexcept {
+bool worker_runtime::post_control(move_only_function<void()>&& control) noexcept {
     const auto impl = impl_;
     if (impl->state() != worker_runtime_state::running) {
         return false;
     }
-    return impl->stop_.post_control(std::move(control));
+    try {
+        return impl->dispatcher_->defer_if_attached(std::move(control), detail::worker_dispatcher::defer_kind::admitted_control);
+    } catch (...) {
+        report_unhandled_failure("worker runtime control dispatch", std::current_exception());
+        std::terminate();
+    }
 }
 
 void worker_runtime::finalize() noexcept {
     const auto impl = impl_;
     impl->request_stop();
-    impl->stop_.finalize(impl);
+    impl->loop_->request_finalize();
 }
 
 void worker_runtime::join() {
@@ -870,23 +765,41 @@ asio::io_context& asio_context(worker_runtime& runtime) noexcept {
 }
 
 const worker_ref& worker_runtime::worker() const& noexcept {
-    return impl_->worker_;
+    return impl_->loop_->worker();
 }
 
-void worker_runtime::set_external_failure_sink(move_only_function<void(std::exception_ptr) noexcept> sink) {
-    const auto impl = impl_;
-    std::shared_ptr<detail::worker_loop_gate> gate;
-    {
-        const std::lock_guard lock(impl->mutex_);
-        gate = impl->stop_coord_.gate_;
+void detail::borrowed_runtime::report_failure(std::exception_ptr failure) const noexcept {
+    if (const auto impl = impl_.lock()) {
+        const auto result = impl->fail(failure);
+        if (result.recorded_) {
+            return;
+        }
+        if (result.previous_) {
+            // Comparing exceptions can invoke user code. Admission and the
+            // previous exception were snapshotted under one lock above.
+            if (!equivalent_failures(failure, result.previous_)) {
+                report_unhandled_failure("additional worker failure", std::move(failure));
+            }
+            return;
+        }
     }
-    if (gate) {
-        gate->set_failure_sink(std::move(sink));
-    }
+    report_unhandled_failure("worker failure after retirement", std::move(failure));
 }
 
-detail::worker_dispatcher& worker_runtime::dispatcher() & noexcept {
-    return *impl_->dispatcher_;
+bool detail::borrowed_runtime::run_stop_admission() const noexcept {
+    const auto impl = impl_.lock();
+    if (auto hook = std::move(impl->hooks_.stop_admission_)) {
+        hook();
+        return true;
+    }
+    return false;
+}
+
+void detail::borrowed_runtime::run_finalize() const noexcept {
+    const auto impl = impl_.lock();
+    if (auto hook = std::move(impl->hooks_.finalize_)) {
+        hook();
+    }
 }
 
 }  // namespace ruvia

@@ -1,6 +1,5 @@
 #pragma once
 
-#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -11,10 +10,8 @@
 
 #include <asio/execution_context.hpp>
 
-#include "capability/worker_capability_slot.h"
 #include "capability/worker_state.h"
 #include "context/context_services.h"
-#include "routing/rate_limit.h"
 #include "ruvia/detail/worker_io_timer.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/stop_token.h"
@@ -22,9 +19,6 @@
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
 
-// The application capabilities one worker owns: HTTP clients, worker state,
-// the rate limiter, and optional type-erased capability extensions, from
-// startup to retirement.
 namespace ruvia {
 class env;
 }  // namespace ruvia
@@ -32,7 +26,6 @@ class env;
 namespace ruvia::detail {
 
 struct http_server_options;
-class route_table;
 class worker_retained_io_service;
 
 [[nodiscard]] retained_io_token active_retained_io_token(asio::execution_context& context, const worker_ref& worker) noexcept;
@@ -42,27 +35,20 @@ struct worker_capability_definitions final {
     std::span<const worker_state_definition> worker_states_{};
 };
 
-// Owns every application capability attached to one worker. Construction,
-// startup, request exposure, and shutdown all follow this single ownership
-// boundary; none of these registries is process-global or shared by workers.
-// start()/stop() are the one worker bring-up and retirement chain, shared by
-// the server worker and test_app. Both run on the owning worker.
+// Drivers borrow this stable owner before the host is sealed. User factories,
+// startup, and reverse retirement all run on the worker, not the configuring
+// thread. No capability instance is shared between workers.
 class worker_capabilities final {
 public:
-    worker_capabilities(const worker_ref& worker, worker_capability_definitions definitions, const http_server_options& options RUVIA_LIFETIMEBOUND, const route_table& routes);
+    worker_capabilities(worker_ref worker, const http_server_options& options RUVIA_LIFETIMEBOUND);
     ~worker_capabilities();
 
     worker_capabilities(const worker_capabilities&) = delete;
     worker_capabilities& operator=(const worker_capabilities&) = delete;
 
-    // Replaces pre-start capability plan, worker states, rate limiter and host
-    // options on the owning worker before start().
-    void configure(worker_capability_definitions definitions, const http_server_options& options, const route_table& routes);
-
     // Creates the per-worker state, then connects remote capabilities. A
     // failure retires everything this call started before rethrowing.
-    [[nodiscard]] task<void> start();
-    [[nodiscard]] bool has_live_peer_dependencies() const noexcept;
+    [[nodiscard]] task<void> start(worker_capability_definitions definitions);
     void activate_retained_io();
     void release_retained_io() noexcept;
     [[nodiscard]] bool has_retained_io() const noexcept {
@@ -83,40 +69,29 @@ public:
 
     [[nodiscard]] connection_context_services make_connection_context_services(const stop_token& stop_token);
     connection_context_services make_connection_context_services(stop_token&&) = delete;
-    [[nodiscard]] worker_client_registry_view client_registries() noexcept;
-    [[nodiscard]] std::span<const worker_capability_slot> extension_slots() const noexcept {
-        return runtime_->slots_;
+    [[nodiscard]] worker_client_registry_view client_registries() const noexcept {
+        return worker_services_.clients_;
     }
     [[nodiscard]] const worker_state_registry* worker_states() const noexcept;
     [[nodiscard]] const env* app_env() const noexcept {
         return worker_services_.env_;
     }
 
-    // Owner thread, together with adoption of the first routed table.
-    void adopt_route_rate_limiter(rate_limiter& prepared) noexcept {
-        rate_limiter_->adopt_route_storage(prepared);
-    }
-
 private:
+    void reset() noexcept;
+
     worker_ref worker_;
-    asio::execution_context& io_;
+    const http_server_options& options_;
     std::optional<worker_capability_runtime> runtime_;
-    std::span<const worker_state_definition> worker_state_definitions_;
     std::optional<worker_state_registry> worker_states_;
-    std::optional<rate_limiter> rate_limiter_;
     context_worker_services worker_services_;
+    enum class phase : std::uint8_t { cold,
+        interruptible,
+        closing };
+    phase phase_{phase::cold};
     worker_retained_io_service* retained_io_service_{nullptr};
     std::optional<retained_io_lease> retained_io_{};
 };
-
-}  // namespace ruvia::detail
-
-namespace ruvia {
-
-class http_client;
-class worker_ref;
-
-namespace detail {
 
 // Caller-owned standalone clients a router lends to the requests it
 // dispatches. Every entry borrows its client, which must run on the router's
@@ -124,30 +99,27 @@ namespace detail {
 // set is sealed with its router, so request-time lookup only reads it.
 class borrowed_clients final {
 public:
-    borrowed_clients();
+    borrowed_clients() = default;
     borrowed_clients(const borrowed_clients&) = delete;
     borrowed_clients& operator=(const borrowed_clients&) = delete;
 
-    [[nodiscard]] bool empty() const noexcept;
-    void set_parent(const borrowed_clients* parent) noexcept;
-    [[nodiscard]] const borrowed_clients* parent() const noexcept;
-    void set_host_extensions(std::span<const worker_capability_slot> slots) noexcept;
-    [[nodiscard]] std::span<const worker_capability_slot> host_extensions() const noexcept;
-
-    void bind_extension(const void* kind_key, const worker_ref& router_worker, const worker_ref& client_worker, std::string_view alias, const void* client);
-    [[nodiscard]] const void* find_extension(const void* kind_key, std::string_view alias) const noexcept;
+    [[nodiscard]] bool empty() const noexcept {
+        return bindings_.empty();
+    }
+    void bind(const worker_ref& worker, const borrowed_client_installer& binding);
+    void bind(const worker_ref& worker, const void* key, const worker_ref& client_worker, std::string_view alias, const void* client);
+    [[nodiscard]] const void* find(const void* key, std::string_view alias) const noexcept;
 
 private:
-    struct extension_entry final {
-        const void* kind_key_{nullptr};
+    struct binding_type final {
+        const void* key_;
         std::string alias_;
-        const void* client_{nullptr};
+        const void* client_;
     };
 
-    std::vector<extension_entry> extensions_;
-    const borrowed_clients* parent_{nullptr};
-    std::span<const worker_capability_slot> host_extensions_{};
+    [[nodiscard]] std::vector<binding_type>::const_iterator lower_bound(const void* key, std::string_view alias) const noexcept;
+
+    std::vector<binding_type> bindings_;
 };
 
-}  // namespace detail
-}  // namespace ruvia
+}  // namespace ruvia::detail

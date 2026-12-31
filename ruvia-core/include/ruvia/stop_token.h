@@ -266,9 +266,8 @@ public:
     // The registration embeds one intrusive node; registration adds no allocation.
     // Registration may race with request_stop(). If stop was already requested,
     // the callback runs synchronously before registration returns.
-    // request_stop() may invoke the callback on the requesting thread; callbacks
-    // that affect worker-owned state must post only an id/generation to that
-    // worker and let the owner validate it there.
+    // request_stop() may invoke the callback on the requesting thread.
+    // Use worker_cancellation_registration for worker-owned state.
     // Callback retirement or moves may destroy this token; retain its entry state.
     [[nodiscard]] stop_registration register_callback(move_only_function<void() noexcept> callback_value) const noexcept {
         const auto state = state_;
@@ -276,10 +275,8 @@ public:
     }
 
     // Reuses caller-owned registration storage, replacing any earlier
-    // registration. This is for awaiters that can only form their cancellation
-    // callback after an operation has published its id/generation in
-    // await_suspend; it preserves the embedded, zero-allocation node
-    // representation.
+    // registration. An awaiter can publish its state in await_suspend before
+    // arming the embedded, zero-allocation node.
     // A same-thread rebind during a target move is committed after the storage
     // can be safely reused. Already-stopped callbacks still run synchronously.
     // A nested reset or rebind can supersede the replacement; a foreign reset

@@ -18,7 +18,18 @@ struct mime_parameter_value final {
     std::size_t decoded_size_{0};
 };
 
-[[nodiscard]] bool http_valid_mime_media_type(std::string_view value) noexcept;
+[[nodiscard]] std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string_view suffix) noexcept;
+
+enum class mime_transfer_encoding : std::uint8_t {
+    seven_bit,
+    eight_bit,
+    binary,
+    encoded,
+    unknown,
+};
+
+[[nodiscard]] std::optional<mime_transfer_encoding> parse_mime_transfer_encoding(std::string_view value) noexcept;
+[[nodiscard]] bool valid_mime_media_type(std::string_view value, const multipart_boundary& enclosing_boundary, std::optional<mime_transfer_encoding> encoding) noexcept;
 
 enum class http_multipart_delimiter_kind : std::uint8_t {
     no_match,

@@ -69,7 +69,8 @@ TEST(Ruvia, checked_integer_scalars_and_origin_authority_port_rules) {
     EXPECT_EQ(ruvia::format_http_origin(ruvia::http_origin_view("https://example.test:443")), "https://example.test");
     EXPECT_EQ(ruvia::http_origin_view("HTTP://EXAMPLE.TEST:80"), ruvia::http_origin_view(ruvia::http_scheme::http, {.host_ = "example.test"}));
     EXPECT_FALSE(ruvia::http_origin_view::try_parse("https://example.test/path").has_value());
-    EXPECT_FALSE(ruvia::http_origin_view::try_parse("https://example.test:").has_value());
+    EXPECT_EQ(ruvia::http_origin_view::try_parse("http://example.test:"), ruvia::http_origin_view("http://example.test:80"));
+    EXPECT_EQ(ruvia::http_origin_view::try_parse("https://[::1]:"), ruvia::http_origin_view("https://[::1]:443"));
 
     const auto absent = ruvia::parse_http_authority("[::1]");
     const auto empty = ruvia::parse_http_authority("[::1]:");
@@ -125,9 +126,36 @@ TEST(RuviaHttp, host_port_split_and_authority_syntax) {
     for (const std::string_view text : {"example.test", "example.test:1", "example.test:65535", "[::1]:443"}) {
         EXPECT_TRUE(ruvia::parse_http_authority(text, ruvia::http_authority_policy::endpoint)) << text;
     }
-    for (const std::string_view text : {"example.test:65536", "example.test:+80", "[::1%2]:80", "[::1%252]:80", "user@example.test", "[]", "[v.a]", "[::1]:80:90"}) {
+    for (const std::string_view text : {"example.test:65536", "example.test:+80", "[fe80::1%0]:80", "[::1%2]:80", "[::1%252]:80", "user@example.test", "[]", "[v.a]", "[::1]:80:90"}) {
         EXPECT_FALSE(ruvia::parse_http_authority(text)) << text;
     }
+}
+
+TEST(RuviaHttp, url_normalization_folds_unreserved_host_escapes_before_removing_root_dot) {
+    EXPECT_EQ(ruvia::normalize_http_url("HTTPS://%45XAMPLE%2etest%2E:00443/P%41th?q=%2f#%61"), "https://example.test/P%41th?q=%2f#%61");
+    EXPECT_EQ(ruvia::normalize_http_url("http://A%2fb%21%2E", {.strip_trailing_host_dot_ = false}), "http://a%2Fb%21./");
+}
+
+TEST(RuviaHttp, generated_origins_normalize_hosts_without_changing_authority_spelling) {
+    const ruvia::http_origin_view mixed("HtTpS://%45XAMPLE.TeST:00443");
+    EXPECT_EQ(ruvia::format_http_origin(mixed), "https://example.test");
+    EXPECT_EQ(ruvia::format_http_origin_authority(mixed), "%45XAMPLE.TeST");
+    EXPECT_EQ(ruvia::format_http_origin(ruvia::http_origin_view("http://A%2fb.Example.:8080")), "http://a%2Fb.example.:8080");
+    EXPECT_EQ(ruvia::format_http_origin(ruvia::http_origin_view("http://[V1.Example:00]")), "http://[v1.example:00]");
+    constexpr std::string_view input = "https://[2001:0DB8:0:0:0001:0:0:1]:8443";
+    const ruvia::http_origin_view origin(input);
+    EXPECT_EQ(ruvia::format_http_origin(origin), "https://[2001:db8::1:0:0:1]:8443");
+    EXPECT_EQ(ruvia::format_http_origin_authority(origin), "[2001:0DB8:0:0:0001:0:0:1]:8443");
+    EXPECT_EQ(ruvia::normalize_http_url(input), "https://[2001:db8::1:0:0:1]:8443/");
+    EXPECT_EQ(ruvia::normalize_http_url("http://[2001:db8::1:2:3:4:5]:80/?"), "http://[2001:db8:0:1:2:3:4:5]/?");
+    EXPECT_EQ(ruvia::normalize_http_url("WSS://[::FFFF:C000:0201]:443/chat"), "wss://[::ffff:192.0.2.1]/chat");
+    EXPECT_EQ(ruvia::normalize_http_url("http://[V1.Example:00]/"), "http://[v1.example:00]/");
+}
+
+TEST(RuviaHttp, url_normalization_removes_only_complete_literal_path_dot_segments) {
+    EXPECT_EQ(ruvia::normalize_http_url("https://example.test/a/b/c/./../../g?x=/../#y/./"), "https://example.test/a/g?x=/../#y/./");
+    EXPECT_EQ(ruvia::normalize_http_url("http://[::1]:8080/../../a//b/.."), "http://[::1]:8080/a//");
+    EXPECT_EQ(ruvia::normalize_http_url("wss://example.test/.hidden/./%2e/%2E%2E/.../.?"), "wss://example.test/.hidden/%2e/%2E%2E/.../?");
 }
 
 TEST(RuviaHttp, full_url_decomposition_and_target_policies) {
@@ -147,7 +175,7 @@ TEST(RuviaHttp, full_url_decomposition_and_target_policies) {
         ASSERT_TRUE(bare) << scheme;
         EXPECT_TRUE(!bare->has_path() && bare->path() == "/" && !bare->query() && !bare->fragment() && bare->target()[0] == "/" && bare->target()[1].empty());
     }
-    const auto query_only = ruvia::parse_http_url("wss://example.test?x=1#");
+    const auto query_only = ruvia::parse_http_url("https://example.test?x=1#");
     ASSERT_TRUE(query_only && query_only->fragment());
     EXPECT_TRUE(!query_only->has_path() && query_only->path() == "/" && query_only->query() == "x=1" && query_only->fragment()->empty() && query_only->target()[0] == "/" && query_only->target()[1] == "?x=1");
     const auto empty_query = ruvia::parse_http_url("http://example.test/?");
@@ -161,6 +189,11 @@ TEST(RuviaHttp, full_url_decomposition_and_target_policies) {
     EXPECT_FALSE(ruvia::parse_http_url(std::string_view("http://example.test/a\0b", 23)));
 
     constexpr ruvia::http_url_parse_options proxy_options{.request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8};
+    for (const std::string_view invalid : {"ws://example.test/chat#room", "WsS://example.test?x=1#"}) {
+        EXPECT_FALSE(ruvia::parse_http_url(invalid)) << invalid;
+        EXPECT_FALSE(ruvia::normalize_http_url(invalid, {.preserve_fragment_ = false}, proxy_options)) << invalid;
+    }
+    EXPECT_EQ(ruvia::normalize_http_url("WSS://example.test/chat%23room?tag=%23"), "wss://example.test/chat%23room?tag=%23");
     constexpr std::string_view utf8_url = "https://example.test/\xE4\xB8\xAD\xE6\x96\x87/[v1]|{x}?k=\xE5\x80\xBC&a=<b>#\xE8\x8A\x82^[1]";
     EXPECT_FALSE(ruvia::parse_http_url(utf8_url));
     const auto parsed = ruvia::parse_http_url(utf8_url, proxy_options);

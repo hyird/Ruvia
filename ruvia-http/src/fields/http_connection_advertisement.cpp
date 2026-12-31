@@ -123,7 +123,7 @@ tl::expected<std::size_t, http_connection_advertisement_error> http2_alternative
     if (!origin.empty() && !is_valid_http_serialized_origin(origin)) {
         return tl::unexpected(http_connection_advertisement_error::invalid_origin);
     }
-    if (!is_valid_http_header_value(field_value)) {
+    if (!is_valid_http_header_value(field_value) || !detail::is_valid_generated_alt_svc(field_value)) {
         return tl::unexpected(http_connection_advertisement_error::invalid_field);
     }
     std::size_t remaining = (std::min)(max_frame_size, detail::http2_max_frame_payload_size);

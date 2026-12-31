@@ -33,7 +33,7 @@ public:
         return http_field_snapshot(fields, bytes);
     }
 
-    [[nodiscard]] static http_field_snapshot response_trailers(std::span<const http_header_view> fields) {
+    [[nodiscard]] static http_field_snapshot response_trailers(std::span<const http_header_view> fields, http_field_list_role role) {
         auto budget = http_trailer_section_budget();
         for (const auto& field : fields) {
             if (!budget.add_field(field.name(), field.value())) {
@@ -41,7 +41,11 @@ public:
             }
         }
         const auto framing = http_trailer_section_budget().bytes() + fields.size() * http_field_line_overhead;
-        return http_field_snapshot(fields, budget.bytes() - framing);
+        return http_field_snapshot(fields, budget.bytes() - framing, role);
+    }
+
+    [[nodiscard]] http_field_list_role role() const noexcept {
+        return role_;
     }
 
     [[nodiscard]] static http_field_snapshot subrequest(std::span<const http_header_view> fields, std::size_t limit) {
@@ -62,6 +66,10 @@ public:
         return http_field_snapshot(fields, bytes);
     }
 
+    [[nodiscard]] std::span<http_header_view> mutable_view() & noexcept RUVIA_LIFETIMEBOUND {
+        return fields_;
+    }
+
     [[nodiscard]] std::span<const http_header_view> view() const& noexcept RUVIA_LIFETIMEBOUND {
         return fields_;
     }
@@ -70,7 +78,8 @@ public:
 private:
     // The admission pass measured the sum of the name and value lengths,
     // excluding any framing bytes. Empty slices need no backing storage.
-    http_field_snapshot(std::span<const http_header_view> fields, std::size_t text_bytes) {
+    http_field_snapshot(std::span<const http_header_view> fields, std::size_t text_bytes, http_field_list_role role = http_field_list_role::sender) :
+        role_(role) {
         fields_.reserve(fields.size());
         if (text_bytes != 0) {
             text_ = std::make_unique_for_overwrite<char[]>(text_bytes);
@@ -93,6 +102,7 @@ private:
 
     std::unique_ptr<char[]> text_;
     std::vector<http_header_view> fields_;
+    http_field_list_role role_;
 };
 
 }  // namespace ruvia::detail

@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +19,7 @@
 #include <asio/ip/tcp.hpp>
 
 #include "host/runtime_control.h"
+#include "routing/route_table.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_server.h"
@@ -51,42 +53,39 @@ namespace ruvia::detail {
 
 using listener_control_list = std::vector<move_only_function<void()>>;
 
-// run_blocking can stop delivering before its callable finishes. A separate
-// receipt joins actual execution and destruction so no accepted preparation or
-// exception escapes the runtime control, even when its caller is stopping.
+// Frozen host inputs. The control gate and its runtime pin cover the full
+// preparation, including destruction of blocking work and worker rollback.
+struct listener_run final {
+    listener_validation_options validation_;
+    std::chrono::steady_clock::time_point key_origin_;
+    bool observe_client_hello_;
+    const app_configuration& configuration_;
+    compiled_route_plan_ptr_type& active_plan_;
+    std::shared_ptr<static_root_publisher_state> static_root_{};
+};
+
+struct listener_resources final {
+    std::vector<http_server_listener_sessions> sessions_;
+    compiled_route_plan_ptr_type plan_;
+};
+
+struct listener_candidate final {
+    std::vector<listener_entry> entries_;
+    listener_resources resources_;
+};
+
+[[nodiscard]] listener_resources prepare_listener_resources(std::span<listener_entry> entries, const listener_run& run);
+[[nodiscard]] task<listener_candidate> prepare_listener_addition(worker_ref caller, stop_token stopping, owned_listen_configs input, listener_run run);
+
+// The run pin and permit cover the callable's entire lifetime. A preparation
+// failure takes precedence over a concurrent shutdown.
 template <typename function_type>
-[[nodiscard]] task<std::invoke_result_t<function_type&>> run_listener_control_blocking(worker_ref caller, function_type function) {
-    using result_type = std::invoke_result_t<function_type&>;
-    runtime_control_completion completion(caller);
-    auto result = co_await run_blocking(caller, completion.make_command([function = std::move(function)](const auto& receipt) mutable -> result_type {
-        try {
-            if constexpr (std::is_void_v<result_type>) {
-                function();
-                receipt.complete();
-                return;
-            } else {
-                auto prepared = function();
-                receipt.complete();
-                return prepared;
-            }
-        } catch (...) {
-            receipt.complete(std::current_exception());
-            throw;
-        }
-    }));
-    co_await completion.wait();
-    if (auto failure = completion.failure()) {
-        std::rethrow_exception(failure);
+[[nodiscard]] task<std::invoke_result_t<function_type&>> run_listener_control_blocking(worker_ref caller, stop_token stopping, function_type function) {
+    auto result = co_await run_blocking_joined(caller, std::move(function), {.stop_token_ = stopping});
+    if (!result.failed() && (!caller.accepting() || stopping.stop_requested())) {
+        throw std::logic_error("listener control is stopping");
     }
-    if (!caller.accepting()) {
-        throw std::logic_error("listener control caller is stopping");
-    }
-    if constexpr (std::is_void_v<result_type>) {
-        (void)std::move(result).take_value();
-        co_return;
-    } else {
-        co_return std::move(result).take_value();
-    }
+    co_return std::move(result).take_value();
 }
 
 [[nodiscard]] inline std::exception_ptr listener_control_round_failure(const runtime_control_completion& completion, bool posted, std::size_t targets, const char* message, std::exception_ptr posting_failure = {}) noexcept {
@@ -143,14 +142,11 @@ struct always_dispatch_control final {
     }
 };
 
-struct caller_shutdown_stop final {
-    worker_shutdown_registration shutdown_registration_;
-    stop_source source_;
-
-    void worker_stopping() noexcept {
-        (void)source_.request_stop();
+inline void require_connection_wait(wait_status status) {
+    if (status != wait_status::value) {
+        operation_abort_guard::throw_cause(status == wait_status::timed_out ? operation_abort_cause::timed_out : operation_abort_cause::cancelled, "wait_connections_closed");
     }
-};
+}
 
 // Builds per-worker controls, optionally runs `before_dispatch` once every
 // control is allocated (returning false skips posting), dispatches every
@@ -225,6 +221,9 @@ struct listener_decision final {
 
     template <typename owner_type>
     void apply(owner_type& owner, const std::shared_ptr<void>& receipt) const noexcept {
+        if constexpr (std::same_as<owner_type, worker_connections>) {
+            owner.decide_routes(commit_);
+        }
         for (std::size_t i = 0; i < count_; ++i) {
             if (commit_) {
                 owner.open_listener(first_slot_ + i);
@@ -390,20 +389,28 @@ protected:
     }
 
     static task<void> run_install(std::shared_ptr<derived_type> self, worker_ref caller, owned_listen_configs input, std::shared_ptr<prepared_listener_state> transaction, std::optional<asio::ip::tcp::endpoint> target, listener_remove_options options) {
-        const auto serialized = co_await self->control_gate().acquire(caller);
-        co_await install_listeners(*self, std::move(caller), std::move(input), false, std::move(transaction), target, options);
+        auto pin = self->pin_running_runtime("listeners can be installed only while the host is running");
+        const auto serialized = co_await pin.controls().acquire(caller);
+        co_await install_listeners(*self, pin, std::move(caller), std::move(input), std::move(transaction), target, options);
     }
 
-    static task<void> install_listeners(derived_type& self, worker_ref caller, owned_listen_configs input, bool external, std::shared_ptr<prepared_listener_state> transaction, std::optional<asio::ip::tcp::endpoint> target = {}, listener_remove_options options = {}) {
-        auto pin = self.pin_running_runtime("listeners can be installed only while the host is running");
+    template <typename pin_type>
+    static task<void> install_listeners(derived_type& self, pin_type& pin, worker_ref caller, owned_listen_configs input, std::shared_ptr<prepared_listener_state> transaction, std::optional<asio::ip::tcp::endpoint> target = {}, listener_remove_options options = {}) {
         auto& catalog = self.catalog();
         const auto* previous = target ? std::addressof(*catalog.find(*target)) : nullptr;
         catalog.check_conflict(input, previous);
-        auto candidate = co_await self.prepare_addition_candidate(pin, caller, std::move(input), external);
+        const auto run = self.listener_settings(pin);
+        const auto stopping = pin.controls().stopping_.token();
+        auto candidate = co_await prepare_listener_addition(caller, stopping, std::move(input), run);
         if (!caller.accepting() || !self.backend_running()) {
             throw std::logic_error("listener control is stopping");
         }
         auto& entries = candidate.entries_;
+#if defined(RUVIA_ENABLE_HTTP3)
+        if constexpr (requires { pin.ensure_http3_directory(entries); }) {
+            pin.ensure_http3_directory(entries);
+        }
+#endif
         listener_decision decision{.count_ = entries.size(), .options_ = options};
         if (previous) {
             decision.retired_slot_ = previous->slot_;
@@ -420,13 +427,17 @@ protected:
         build_worker_listener_controls(prepare_controls, worker_count, prepared_completion, [&pin, &candidate, &workers](std::size_t worker_index) {
             auto& connections = pin.connections(worker_index);
             workers[worker_index].enlist(connections);
-            auto sessions = candidate.sessions_.empty() ? http_server_listener_sessions{} : std::move(candidate.sessions_[worker_index]);
+            auto& resources = candidate.resources_;
+            auto sessions = resources.sessions_.empty() ? http_server_listener_sessions{} : std::move(resources.sessions_[worker_index]);
             connections.prepare_listeners(candidate.entries_, std::move(sessions)
 #if defined(RUVIA_ENABLE_HTTP3)
                                                                   ,
                 pin.http3_directory()
 #endif
             );
+            if (resources.plan_) {
+                connections.prepare_routes(*resources.plan_);
+            }
         });
         std::size_t prepare_targets = worker_count;
 #if defined(_WIN32)
@@ -434,7 +445,7 @@ protected:
         std::optional<listener_publication> switch_acceptor;
         std::optional<listener_publication> retire_workers;
         move_only_function<void()> prepare_acceptor;
-        if (!external) {
+        if (!entries.front().external_) {
             ++prepare_targets;
             switch_acceptor.emplace(caller);
             if (decision.retired_slot_) {
@@ -477,7 +488,7 @@ protected:
         if (!failure) {
             try {
                 if (transaction) {
-                    co_await prepared_listener_access::checkpoint(*transaction, pin.worker_stop_token(0));
+                    co_await prepared_listener_access::checkpoint(*transaction, stopping);
                 }
                 if (!caller.accepting() || !self.backend_running()) {
                     throw std::logic_error("listener control is stopping");
@@ -491,6 +502,9 @@ protected:
         if (!failure) {
             for (auto& entry : entries) {
                 entry.release_run_resources();
+            }
+            if (candidate.resources_.plan_) {
+                run.active_plan_ = std::move(candidate.resources_.plan_);
             }
             catalog.commit(entries, decision.retired_slot_);
             decision.commit_ = true;
@@ -555,8 +569,8 @@ private:
     }
 
     static task<void> run_remove(std::shared_ptr<derived_type> self, worker_ref caller, asio::ip::tcp::endpoint target, listener_remove_options options) {
-        const auto serialized = co_await self->control_gate().acquire(caller);
         auto pin = self->pin_running_runtime("listeners can be removed only while the host is running");
+        const auto serialized = co_await pin.controls().acquire(caller);
         auto& catalog = self->catalog();
         const auto entry = catalog.find(target);
         const auto slot = entry->slot_;
@@ -593,53 +607,46 @@ private:
 
     static task<void> run_wait_connections(std::shared_ptr<derived_type> self, worker_ref caller, asio::ip::tcp::endpoint target, operation_options options) {
         const operation_deadline deadline(options.timeout_);
-        using runtime_pin = decltype(self->pin_running_runtime(""));
-        std::optional<runtime_pin> pin;
-        std::vector<std::shared_ptr<connection_count>> counts;
-        std::vector<stop_token> stops;
-        {
-            const auto serialized = co_await self->control_gate().acquire(caller);
-            pin.emplace(self->pin_running_runtime("connections can be awaited only while the host is running"));
-            // Removed listeners still own their last generation's connections.
-            counts.reserve(pin->worker_count());
-            stops.reserve(pin->worker_count() + 2);
-            for (std::size_t index = 0; index != pin->worker_count(); ++index) {
-                counts.push_back(pin->connections(index).listener_connections(target));
-                stops.push_back(pin->worker_stop_token(index));
+        auto pin = self->pin_running_runtime("connections can be awaited only while the host is running");
+        options.timeout_ = deadline.timeout();
+        const linked_operation_options linked(options, pin.controls().stopping_.token());
+        const auto& wait_options = linked.options();
+        const auto check_interruption = [&caller, &wait_options, &deadline] {
+            if (!caller.accepting() || wait_options.stop_token_.stop_requested()) {
+                operation_abort_guard::throw_cause(operation_abort_cause::cancelled, "wait_connections_closed");
             }
-        }
-        auto caller_stop = std::make_shared<caller_shutdown_stop>();
-        if (caller.register_shutdown(caller_stop, &caller_shutdown_stop::shutdown_registration_)) {
-            stops.push_back(caller_stop->source_.token());
-        }
-        stops.push_back(std::move(options.stop_token_));
-        const stop_group stopping(stops);
-        std::vector<stop_token>{}.swap(stops);
-        const operation_options wait_options{.timeout_ = deadline.timeout(), .stop_token_ = stopping.token()};
-        for (;;) {
             if (deadline.expired()) {
                 operation_abort_guard::throw_cause(operation_abort_cause::timed_out, "wait_connections_closed");
             }
-            if (wait_options.stop_token_.stop_requested()) {
-                operation_abort_guard::throw_cause(operation_abort_cause::cancelled, "wait_connections_closed");
+        };
+        std::vector<std::shared_ptr<connection_count>> counts;
+        {
+            // Only the generation snapshot is serialized. Connection teardown
+            // may itself need a later control on this host.
+            const auto serialized = co_await pin.controls().gate_.acquire(caller, wait_options);
+            require_connection_wait(serialized.status());
+            check_interruption();
+            counts.reserve(pin.worker_count());
+            for (std::size_t index = 0; index != pin.worker_count(); ++index) {
+                counts.push_back(pin.connections(index).listener_connections(target));
             }
+        }
+        for (;;) {
             auto* busy = connection_count::first_active(counts);
+            check_interruption();
             if (busy == nullptr) {
                 co_return;
             }
-            const auto result = co_await busy->wait_idle(caller, wait_options);
-            if (!result.has_value()) {
-                operation_abort_guard::throw_cause(result.status() == wait_status::timed_out ? operation_abort_cause::timed_out : operation_abort_cause::cancelled, "wait_connections_closed");
-            }
+            require_connection_wait(co_await busy->wait_idle(caller, wait_options));
         }
     }
 
     static task<void> run_replace_tls(std::shared_ptr<derived_type> self, worker_ref caller, asio::ip::tcp::endpoint target, owned_tls_config input) {
-        const auto serialized = co_await self->control_gate().acquire(caller);
         auto pin = self->pin_running_runtime("TLS identities can be replaced only while the host is running");
+        const auto serialized = co_await pin.controls().acquire(caller);
         auto& catalog = self->catalog();
         const auto entry = catalog.validate_replace_tls(target, input.config_);
-        auto identities = co_await run_listener_control_blocking(caller, [input = std::move(input)]() mutable {
+        auto identities = co_await run_listener_control_blocking(caller, pin.controls().stopping_.token(), [input = std::move(input)]() mutable {
             return load_http_server_tls_identities(input.config_);
         });
         if (!self->backend_running()) {
@@ -658,8 +665,8 @@ private:
     }
 
     static task<bool> run_close_connection(std::shared_ptr<derived_type> self, worker_ref caller, std::uint64_t connection_id) {
-        const auto serialized = co_await self->control_gate().acquire(caller);
         auto pin = self->pin_running_runtime("connections can be closed only while the host is running");
+        const auto serialized = co_await pin.controls().acquire(caller);
         std::atomic<bool> closed{false};
 
         co_await run_worker_round(
@@ -675,8 +682,8 @@ private:
 
 #if !defined(_WIN32)
     static task<listener_sockets> run_duplicate(std::shared_ptr<derived_type> self, worker_ref caller, asio::ip::tcp::endpoint target) {
-        const auto serialized = co_await self->control_gate().acquire(caller);
         auto pin = self->pin_running_runtime("listener sockets can be duplicated only while the host is running");
+        const auto serialized = co_await pin.controls().acquire(caller);
         const auto& entry = *self->catalog().find(target);
         std::vector<listener_socket_duplicates> duplicates(pin.worker_count());
 

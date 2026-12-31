@@ -10,6 +10,7 @@
 
 #include <asio/bind_executor.hpp>
 
+#include "file/static_root_publisher.h"
 #include "host/locked_vector_ops.h"
 #include "routing/route_table.h"
 #include "ruvia/asio_bridge.h"
@@ -18,35 +19,19 @@
 #include "server/http_server_internal.h"
 
 namespace ruvia::detail {
-namespace {
 
-http_server_options standalone_options(const server_config& config, std::size_t count) {
-    http_server_options options;
-    options.set_server(config);
-    options.worker_count_ = count;
-    return options;
-}
-
-[[nodiscard]] const compiled_route_plan& empty_standalone_route_plan() noexcept {
-    static const compiled_route_plan plan;
-    return plan;
-}
-
-}  // namespace
-
-http_server_state::http_server_state(worker_ref worker, const server_config& config, std::size_t index, std::size_t count
+http_server_state::http_server_state(worker_ref worker, const http_server_options& options, std::size_t index
 #if defined(RUVIA_ENABLE_HTTP3)
     ,
     std::shared_ptr<http3_worker_directory> directory
 #endif
     ) :
     worker_(require_worker(std::move(worker))),
-    options_(standalone_options(config, count)),
+    options_(options),
     inbound_budget_(options_.server_.max_inbound_buffer_bytes_per_worker_),
     tasks_(worker_),
-    routes_(route_table::make_unbound(empty_standalone_route_plan())),
-    capabilities_(worker_, {}, options_, *routes_),
-    connections_(asio_context(worker_), worker_, *routes_, capabilities_, options_, token_, phase_, tasks_, {}, {.target_ = this, .invoke_ = &fail}, index
+    capabilities_(worker_, options_),
+    connections_(asio_context(worker_), worker_, routes_, capabilities_, options_, token_, phase_, tasks_, {}, {.target_ = this, .invoke_ = &fail}, index
 #if defined(RUVIA_ENABLE_HTTP3)
         ,
         {.directory_ = directory.get(), .worker_index_ = index}
@@ -145,32 +130,7 @@ void http_server_state::fail(void* target, const std::exception_ptr& error) noex
     fail_server_group(self.group_, error);
 }
 
-document_root_binding http_server_state::bind_document_root() {
-    if (!document_root_) {
-        return document_root_binding::none();
-    }
-    if (!retired_document_roots_.empty()) {
-        std::erase_if(retired_document_roots_, [](const std::unique_ptr<document_root_generation>& generation) {
-            return !generation->leased();
-        });
-    }
-    const auto latest = document_root_->generation();
-    if (current_document_root_ == nullptr || latest != adopted_document_root_generation_) {
-        auto next = std::make_unique<document_root_generation>(document_root_->snapshot());
-        if (current_document_root_ != nullptr && current_document_root_->leased()) {
-            retired_document_roots_.push_back(std::move(current_document_root_));
-        }
-        current_document_root_ = std::move(next);
-        adopted_document_root_generation_ = latest;
-    }
-    return document_root_binding::configured(*current_document_root_);
-}
-
-document_root_binding http_server_state::bind_document_root_thunk(void* target) {
-    return static_cast<http_server_state*>(target)->bind_document_root();
-}
-
-task<void> http_server_state::prepare_start_owned(std::shared_ptr<http_server_state> self, std::span<const listener_entry> entries, http_server_listener_sessions prepared, worker_start_payload payload) {
+task<void> http_server_state::prepare_start_owned(std::shared_ptr<http_server_state> self, const http_server_group_state& group, worker_capability_definitions capabilities, http_server_listener_sessions prepared) {
     self->require_current();
     (void)self->mark_worker_touched();
     self->require_open();
@@ -182,32 +142,23 @@ task<void> http_server_state::prepare_start_owned(std::shared_ptr<http_server_st
     self->phase_ = http_server_worker_state::running;
     std::exception_ptr failure;
     try {
-        self->options_.env_ = payload.env_;
-        self->options_.rate_limit_ = payload.rate_limit_;
-        if (payload.document_root_) {
-            self->document_root_ = std::move(payload.document_root_);
-            self->adopted_document_root_generation_ = self->document_root_->generation();
-            self->current_document_root_ = std::make_unique<document_root_generation>(self->document_root_->snapshot());
-            self->options_.document_root_.bind_standalone(self.get(), &bind_document_root_thunk);
-        }
-        if (payload.route_plan_) {
-            self->route_plan_ = std::move(payload.route_plan_);
-            self->controllers_ = controller_store(*self->route_plan_, payload.multi_worker_);
-            self->routes_->bind(*self->route_plan_, self->controllers_);
-        }
-        self->capabilities_.configure(std::move(payload.capabilities_), self->options_, *self->routes_);
-        self->connections_.prepare();
-        self->connections_.prepare_listeners(entries, std::move(prepared)
+        self->options_.env_ = &group.env_;
+        self->connections_.prepare(group.route_plan_.get());
+        self->require_open();
+        self->connections_.prepare_listeners(group.listeners_.entries(), std::move(prepared)
 #if defined(RUVIA_ENABLE_HTTP3)
-                                                          ,
+                                                                             ,
             self->directory_.get()
 #endif
         );
-        co_await self->capabilities_.start();
-        if (!self->token_.stop_requested() && self->capabilities_.has_live_peer_dependencies()) {
+        co_await self->capabilities_.start(std::move(capabilities));
+        if (!self->token_.stop_requested()) {
             self->capabilities_.activate_retained_io();
         }
         self->require_open();
+        if (self.get() == &group.member() && group.configuration_->schedules_static_root_refresh()) {
+            self->tasks_.spawn(static_root_publisher_state::run_periodic(group.static_root_, self->worker_, self->token_));
+        }
     } catch (...) {
         failure = std::current_exception();
     }
@@ -345,14 +296,8 @@ task<void> http_server_state::cleanup([[maybe_unused]] http_server_group_state& 
         }
     }
     capabilities_.release_retained_io();
-    routes_->reset();
-    controllers_.reset();
-    route_plan_.reset();
-    options_.document_root_.bind_standalone(nullptr, nullptr);
-    current_document_root_.reset();
-    retired_document_roots_.clear();
-    document_root_.reset();
     connections_.retire_tls();
+    routes_.reset();
     // Drivers borrow through options_. Unlink them before running any
     // user-owned callback destructors on this worker.
     {

@@ -13,9 +13,12 @@
 #include <asio/io_context.hpp>
 #include <asio/post.hpp>
 
+#include "event_loop/worker_loop_gate.h"
 #include "ruvia/detail/worker_capacity.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/worker_wait.h"
 #include "worker/worker_dispatcher.h"
 
 namespace ruvia::detail {
@@ -91,10 +94,18 @@ worker_dispatcher::worker_dispatcher(asio::io_context& io_context, worker_queue_
     completions_((std::clamp)(capacity.value(), std::size_t{16}, initial_resume_capacity_cap)),
     timers_(io_context, (std::min)(capacity.value(), initial_timer_capacity_cap)) {}
 
-worker_dispatcher::~worker_dispatcher() {
-    disable_external_runner();
-    notify_waiters(idle_waiters_.take_all(), false);
-    notify_waiters(shutdown_notification_waiters_.take_all(), false);
+void worker_dispatcher::bind_loop(std::weak_ptr<worker_loop_gate> gate, bool external) noexcept {
+    loop_gate_ = std::move(gate);
+    if (external) {
+        external_runner_.store(true, std::memory_order_release);
+        if (g_current_worker == nullptr && g_running_io_context == &io_context_) {
+            g_current_worker = this;
+        }
+    }
+}
+
+stop_token wait_shutdown_token(const worker_ref& worker) {
+    return worker_dispatcher::of(worker)->wait_stop_.token();
 }
 
 bool worker_dispatcher::register_shutdown(worker_shutdown_registration& hook, std::weak_ptr<void> owner, const worker_shutdown_operations_type& operations) {
@@ -105,78 +116,26 @@ void worker_dispatcher::unlink_shutdown(worker_shutdown_registration& hook) noex
     shutdown_hooks_.unlink(hook);
 }
 
-template <typename probe_type>
-bool worker_dispatcher::register_waiter_or_run(waiter_list_type& waiters, move_only_function<void()>& callback, const probe_type& probe_locked) {
-    auto readiness = [this, &probe_locked] {
+void worker_dispatcher::seal_when_idle() noexcept {
+    std::shared_ptr<worker_loop_gate> idle;
+    {
         const std::lock_guard lock(mutex_);
-        return probe_locked();
-    }();
-    std::unique_ptr<waiter_node_type> node;
-    if (readiness == waiter_readiness::pending) {
-        // A callable move can reenter the dispatcher. Recheck readiness
-        // after constructing the node outside the lock.
-        node = std::make_unique<waiter_node_type>(std::move(callback));
-        const std::lock_guard lock(mutex_);
-        readiness = probe_locked();
-        if (readiness == waiter_readiness::pending) {
-            waiters.push_back(*node.release());
-            return true;
-        }
+        seal_pending_ = true;
+        idle = take_idle_loop_locked();
     }
-    if (readiness == waiter_readiness::detached) {
-        return false;
+    if (idle) {
+        idle->seal_retirement();
     }
-    (node ? node->callback_ : callback)();
-    return true;
 }
 
-void worker_dispatcher::when_shutdown_notifications_complete(move_only_function<void()> callback_value) {
-    if (!callback_value) {
-        throw std::invalid_argument("shutdown notification callback requires a callable");
+std::shared_ptr<worker_loop_gate> worker_dispatcher::take_idle_loop_locked() noexcept {
+    // The completion wake remains claimed across spliced batches, including
+    // local nodes that may not be inspected by a foreign producer.
+    if (!seal_pending_ || !task_queue_.idle_locked() || !completions_.idle_locked()) {
+        return {};
     }
-    (void)register_waiter_or_run(shutdown_notification_waiters_, callback_value, [this] {
-        return shutdown_notification_thread_ == std::thread::id{} ? waiter_readiness::ready : waiter_readiness::pending;
-    });
-}
-
-bool worker_dispatcher::when_idle(move_only_function<void()> callback_value) {
-    if (!callback_value) {
-        throw std::invalid_argument("worker idle callback requires a callable");
-    }
-    return register_waiter_or_run(idle_waiters_, callback_value, [this] {
-        if (!attached_locked()) {
-            return waiter_readiness::detached;
-        }
-        return idle_locked() ? waiter_readiness::ready : waiter_readiness::pending;
-    });
-}
-
-bool worker_dispatcher::idle_locked() const noexcept {
-    // The wakeup stays claimed through execution and across spliced batches,
-    // including local nodes that are deliberately not accessed off-worker.
-    return task_queue_.idle_locked() && completions_.idle_locked();
-}
-
-worker_dispatcher::waiter_node_type* worker_dispatcher::take_idle_callbacks_locked() noexcept {
-    if (idle_locked()) {
-        return idle_waiters_.take_all();
-    }
-    return nullptr;
-}
-
-void worker_dispatcher::notify_waiters(waiter_node_type* head, bool invoke) noexcept {
-    while (head != nullptr) {
-        std::unique_ptr<waiter_node_type> current(head);
-        head = current->next_;
-        if (!invoke) {
-            continue;
-        }
-        try {
-            current->callback_();
-        } catch (...) {
-            std::terminate();
-        }
-    }
+    seal_pending_ = false;
+    return loop_gate_.lock();
 }
 
 void worker_dispatcher::run_context(move_only_function<void()> startup_handler, move_only_function<void(std::exception_ptr) noexcept> failure_handler, move_only_function<void() noexcept> shutdown_handler) {
@@ -299,7 +258,7 @@ bool worker_dispatcher::try_finish_retirement(retirement_check check) noexcept {
         return false;
     }
     auto retired = std::move(retired_);
-    finish_detaching_context();
+    finish_detaching_context(timer_cancel_delivery::discard);
     if (retired) {
         retired();
     }
@@ -328,10 +287,10 @@ void worker_dispatcher::detach_context() noexcept {
     }
     retirement_work_.reset();
     retired_ = nullptr;
-    finish_detaching_context();
+    finish_detaching_context(timer_cancel_delivery::notify_cancelled);
 }
 
-void worker_dispatcher::finish_detaching_context() noexcept {
+void worker_dispatcher::finish_detaching_context(timer_cancel_delivery timer_delivery) noexcept {
     {
         std::unique_lock lock(mutex_);
         pending_changed_.wait(lock, [this] {
@@ -340,10 +299,10 @@ void worker_dispatcher::finish_detaching_context() noexcept {
     }
     shutdown_hooks_.detach_all();
 
-    // Worker timer activity is serialized with detachment. Destroy any
-    // remaining closures outside the mutex without invoking them.
-    timers_.stop(timer_cancel_delivery::discard);
-    disable_external_runner();
+    // Forced shutdown still delivers timer cancellation, but only after
+    // closing the endpoint: callbacks cannot restart work on a dying context.
+    timers_.stop(timer_delivery);
+    external_runner_.store(false, std::memory_order_release);
     abandon_queued();
     std::vector<dispatcher_node> retired_nodes;
     std::vector<std::coroutine_handle<>> retired_resumes;
@@ -404,18 +363,20 @@ void worker_dispatcher::notify_stopping(bool batch_active) noexcept {
     if (!batch_active) {
         return;
     }
+    const auto gate = loop_gate_.lock();
+    // Frame-bound waits only enqueue completions. Revoke them outside the
+    // dispatcher lock before any shared owner can release its resources.
+    wait_stop_.request_stop();
     shutdown_hooks_.notify_all();
-
-    waiter_node_type* waiters = nullptr;
     {
         const std::lock_guard lock(mutex_);
-        if (shutdown_notification_thread_ != std::this_thread::get_id()) {
-            std::terminate();
-        }
         shutdown_notification_thread_ = {};
-        waiters = shutdown_notification_waiters_.take_all();
     }
-    notify_waiters(waiters);
+    // Only the caller that closed admission gets here. Reentrant stops
+    // cannot start retirement between the two shutdown notification passes.
+    if (gate) {
+        gate->begin_retirement();
+    }
 }
 
 void worker_dispatcher::abandon_queued() noexcept {
@@ -433,21 +394,27 @@ void worker_dispatcher::abandon_after_failure(bool batch_active, std::size_t aba
         release_abandoned_chain(abandoned_batch_head);
     }
     abandon_queued();
-    waiter_node_type* callbacks = nullptr;
+    std::shared_ptr<worker_loop_gate> idle;
     {
         const std::lock_guard lock(mutex_);
-        callbacks = take_idle_callbacks_locked();
+        idle = take_idle_loop_locked();
     }
-    notify_waiters(callbacks);
+    if (idle) {
+        idle->seal_retirement();
+    }
 }
 
 bool worker_dispatcher::fail_work_item(const std::exception_ptr& failure, bool batch_active, std::size_t abandoned_batch_head) noexcept {
     abandon_after_failure(batch_active, abandoned_batch_head);
-    if (attached_failure_handler_) {
-        attached_failure_handler_(failure);
-        return true;
+    if (!external_runner_.load(std::memory_order_acquire)) {
+        return false;
     }
-    return false;
+    if (const auto gate = loop_gate_.lock()) {
+        gate->route_failure(failure);
+    } else {
+        report_unhandled_failure("attached worker failure after retirement", failure);
+    }
+    return true;
 }
 
 bool worker_dispatcher::is_current() const noexcept {
@@ -456,18 +423,6 @@ bool worker_dispatcher::is_current() const noexcept {
     }
     const std::lock_guard lock(mutex_);
     return attached_locked() && io_context_.get_executor().running_in_this_thread();
-}
-
-void worker_dispatcher::enable_external_runner(move_only_function<void(std::exception_ptr) noexcept> failure_handler) {
-    attached_failure_handler_ = std::move(failure_handler);
-    external_runner_.store(true, std::memory_order_release);
-    if (g_current_worker == nullptr && g_running_io_context == &io_context_ && attached()) {
-        g_current_worker = this;
-    }
-}
-
-void worker_dispatcher::disable_external_runner() noexcept {
-    external_runner_.store(false, std::memory_order_release);
 }
 
 bool worker_dispatcher::accepting() const noexcept {

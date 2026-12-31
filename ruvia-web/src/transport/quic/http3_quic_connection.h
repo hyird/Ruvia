@@ -95,10 +95,12 @@ struct http3_quic_transport_options final {
     quic_cid source_connection_id_{};
     quic_cid destination_connection_id_{};
     http3_quic_path initial_path_{};
+    // A supported QUIC version, or a reserved probe version on a client.
     std::uint32_t version_{quic_version_v1};
     quic_timestamp initial_timestamp_{0};
     // Positive duration or std::nullopt to disable; zero or negative throws std::invalid_argument.
     std::optional<std::chrono::nanoseconds> handshake_timeout_{std::chrono::seconds{30}};
+    // Rounded up to whole milliseconds for both local and wire use.
     std::optional<std::chrono::nanoseconds> idle_timeout_{std::chrono::seconds{30}};
     std::uint64_t initial_max_data_{16 * 1024 * 1024};
     std::uint64_t initial_max_stream_data_{1024 * 1024};
@@ -113,9 +115,9 @@ struct http3_quic_transport_options final {
 
 struct http3_quic_server_options final {
     http3_quic_transport_options transport_{};
-    // Required: DCID of the client's first Initial, from the token after Retry.
+    // DCID of the client's first Initial (at least 8 bytes), from the token after Retry.
     quic_cid original_destination_connection_id_{};
-    // Retry SCID and validated token must be supplied together (RFC 9000 §7.3).
+    // A distinct Retry SCID and validated token must be supplied together.
     std::optional<quic_cid> retry_source_connection_id_{};
     borrowed_bytes retry_token_{};
     std::optional<http3_quic_stateless_reset_token> stateless_reset_token_{};
@@ -168,9 +170,13 @@ public:
     [[nodiscard]] http3_quic_path current_path() const noexcept;
     [[nodiscard]] http3_quic_result migrate(const http3_quic_path& path, quic_timestamp timestamp);
 
+    // A queued datagram that no longer fits after a path change is dropped.
     [[nodiscard]] http3_quic_status submit_datagram(http_stream_id stream_id, byte_view payload);
+    // Current send budget excluding the Quarter Stream ID. Zero can also
+    // mean that only an empty HTTP Datagram fits; submit_datagram decides.
     [[nodiscard]] std::size_t max_datagram_payload_size(http_stream_id stream_id) const noexcept;
     [[nodiscard]] http3_quic_result receive_datagram(const http3_quic_path& path, std::uint32_t ecn, byte_view bytes, quic_timestamp timestamp);
+    // A buffer smaller than 1200 bytes returns invalid_state without advancing output.
     [[nodiscard]] http3_quic_datagram_result next_datagram(std::span<std::byte> buffer, quic_timestamp timestamp);
     [[nodiscard]] http3_quic_result expire_timers(quic_timestamp timestamp);
     [[nodiscard]] quic_timestamp expiry() const noexcept;
@@ -282,7 +288,8 @@ struct quic_initial_packet_header final {
 
 // Decodes the version and connection IDs of an incoming UDP datagram for
 // demultiplexing and Version Negotiation (RFC 9000 §17.2, §17.3). `dcid_` and
-// `scid_` borrow `packet`.
+// `scid_` borrow `packet`. Version Negotiation packets with an empty or
+// truncated Supported Version list are invalid (RFC 8999 §6).
 [[nodiscard]] quic_packet_version_cid decode_quic_packet_version_cid(byte_view packet RUVIA_LIFETIMEBOUND, std::size_t short_dcid_size) noexcept;
 template <typename packet_type>
     requires detail::temporary_owning_contiguous_range<packet_type, std::byte>
@@ -299,12 +306,13 @@ std::optional<quic_initial_packet_header> decode_quic_initial_packet(std::initia
 
 // Writes a QUIC Version Negotiation packet (RFC 9000 §17.2.1). Returns the
 // number of bytes written, or 0 for insufficient space, a CID longer than
-// 255 bytes, or an empty supported-version list.
+// 255 bytes, or a supported-version list that is empty or includes zero.
 [[nodiscard]] std::size_t write_quic_version_negotiation_packet(mutable_byte_view output, std::uint8_t unused_random, byte_view dcid, byte_view scid, argument_list<std::uint32_t> supported_versions) noexcept;
 
 // Writes a QUIC Stateless Reset packet (RFC 9000 §10.3) into `output`, using
 // at most `max_packet_bytes` (pass `trigger_datagram_bytes - 1` so the packet
 // is strictly smaller than the datagram that triggered it, RFC 9000 §10.3.3).
+// Returns 0 if fewer than 5 random bytes or 21 bytes of space are available.
 [[nodiscard]] std::size_t write_http3_quic_stateless_reset(const http3_quic_stateless_reset_token& token, byte_view random_bytes, mutable_byte_view output, std::size_t max_packet_bytes) noexcept;
 
 }  // namespace ruvia

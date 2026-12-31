@@ -3,8 +3,10 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
@@ -94,7 +96,8 @@ public:
     template <typename fn_type>
         requires std::invocable<std::decay_t<fn_type>&, web_worker_context&> && std::same_as<std::invoke_result_t<std::decay_t<fn_type>&, web_worker_context&>, task<void>>
     [[nodiscard]] web_worker_post_result post(fn_type&& fn) const {
-        return post_task(move_only_function<task<void>(web_worker_context&)>(std::forward<fn_type>(fn)));
+        const auto worker = *this;
+        return worker.deliver<web_worker_post_result>(job_type(std::forward<fn_type>(fn)));
     }
 
     // Same admission as post(), with a root that completes after the callable
@@ -104,7 +107,7 @@ public:
         requires std::invocable<std::decay_t<fn_type>&, web_worker_context&> && std::same_as<std::invoke_result_t<std::decay_t<fn_type>&, web_worker_context&>, task<void>>
     [[nodiscard]] web_worker_submit_result submit(fn_type&& fn) const {
         const auto worker = *this;
-        return worker.submit_task(move_only_function<task<void>(web_worker_context&)>(std::forward<fn_type>(fn)));
+        return worker.deliver<web_worker_submit_result>(job_type(std::forward<fn_type>(fn)));
     }
 
     // Cold RPC bound to the calling worker. The target owns the callback and
@@ -113,9 +116,13 @@ public:
         requires std::invocable<std::decay_t<fn_type>&, web_worker_context&> && detail::remote_task_traits<std::invoke_result_t<std::decay_t<fn_type>&, web_worker_context&>>::is_task
     [[nodiscard]] auto call(fn_type&& fn, operation_options operation = {}) const -> std::invoke_result_t<std::decay_t<fn_type>&, web_worker_context&> {
         using result_type = typename std::invoke_result_t<std::decay_t<fn_type>&, web_worker_context&>::value_type;
-        return detail::dispatch_worker_call<result_type>(std::nullopt, std::move(operation), [target = *this, fn = std::forward<fn_type>(fn)](auto reply, operation_options bounds) mutable {
+        if (detail::is_null_callable(fn)) {
+            throw std::invalid_argument("web worker call requires a callable");
+        }
+        auto worker = *this;
+        return detail::dispatch_worker_call<result_type>(std::nullopt, std::move(operation), [target = std::move(worker), fn = std::forward<fn_type>(fn)](auto reply, operation_options bounds) mutable {
             return target.post([fn = std::move(fn), reply = std::move(reply), bounds = std::move(bounds)](web_worker_context& context) mutable {
-                return detail::run_remote_target_task<result_type>(std::move(fn), std::move(reply), std::move(bounds), context);
+                return detail::run_remote_target_task<result_type>(std::ref(fn), std::move(reply), std::move(bounds), context);
             }).status();
         });
     }
@@ -125,8 +132,9 @@ private:
 
     web_worker_ref(std::shared_ptr<detail::web_worker_dispatch> dispatch) noexcept;
 
-    [[nodiscard]] web_worker_post_result post_task(move_only_function<task<void>(web_worker_context&)> task) const;
-    [[nodiscard]] web_worker_submit_result submit_task(move_only_function<task<void>(web_worker_context&)> task) const;
+    using job_type = move_only_function<task<void>(web_worker_context&)>;
+    template <typename result_type>
+    [[nodiscard]] result_type deliver(job_type&& job) const;
 
     // The handle owns a stable terminal endpoint. Server shutdown closes it;
     // retaining a handle cannot retain the server or its io_context.

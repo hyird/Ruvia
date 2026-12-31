@@ -98,7 +98,10 @@ void scoped_task_node::retire_owner_impl() noexcept {
         if (dispatcher == nullptr || !dispatcher->is_current()) [[unlikely]] {
             terminate_contract_violation();
         }
-        retire_cold_owner();
+        auto* scope = scope_;
+        ++scope->retiring_count_;
+        retire_cold_frame();
+        scope->complete_retiring_operation();
     }
     dec_ref();
 }

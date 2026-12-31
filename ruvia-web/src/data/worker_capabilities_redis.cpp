@@ -5,7 +5,6 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 #include "redis/connection/redis_registry.h"
 #include "ruvia/asio_bridge.h"
@@ -18,22 +17,14 @@
 
 namespace ruvia::detail {
 
-namespace {
+std::unique_ptr<redis_registry> redis_registry_factory::operator()(const worker_capability_context& context) const {
+    return std::make_unique<redis_registry>(asio_context(context.worker_), context.worker_, definitions_, aliases_);
+}
 
-struct redis_registry_factory final {
-    std::vector<redis_definition_type> definitions_;
-
-    [[nodiscard]] std::unique_ptr<redis_registry> operator()(const worker_capability_context& context) const {
-        return std::make_unique<redis_registry>(asio_context(context.worker_), definitions_, context.worker_);
-    }
-};
-
-redis_executor resolve_redis(const const_worker_services& services, std::optional<std::string_view> alias) {
+redis_executor redis_from_services(const const_worker_services& services, std::optional<std::string_view> alias) {
     const auto clients = services.client_registries();
-    if (clients.has_borrowed()) {
-        if (const auto* client = clients.borrowed_extension<redis_client>(alias.value_or(default_capability_alias))) {
-            return redis_executor_access::make_scoped(*client, services);
-        }
+    if (const auto* client = clients.borrowed_extension<redis_client>(alias.value_or(default_capability_alias))) {
+        return redis_executor_access::make_scoped(*client, services);
     }
     const auto* redis = clients.capability_registry<redis_registry>();
     if (redis == nullptr) {
@@ -42,20 +33,9 @@ redis_executor resolve_redis(const const_worker_services& services, std::optiona
     return redis_executor_access::make_scoped(redis->runtime_for(alias), services);
 }
 
-}  // namespace
-
-redis_executor redis_from_services(const_worker_services services) {
-    return resolve_redis(services, std::nullopt);
-}
-
-redis_executor redis_from_services(const_worker_services services, std::string_view alias) {
-    return resolve_redis(services, alias);
-}
-
 const worker_ref& redis_client_worker(const redis_client& client) noexcept {
     return client.worker();
 }
-
 }  // namespace ruvia::detail
 
 namespace ruvia {

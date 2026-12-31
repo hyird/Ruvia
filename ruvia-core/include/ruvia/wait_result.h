@@ -2,32 +2,12 @@
 
 #include <concepts>
 #include <cstdint>
-#include <exception>
-#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
 
+#include "ruvia/detail/result_payload.h"
 #include "ruvia/lifetimebound.h"
-
-namespace ruvia::detail {
-template <typename t_type>
-class wait_value final {
-public:
-    template <typename u_type>
-        requires(!std::same_as<std::remove_cvref_t<u_type>, wait_value>) && std::constructible_from<t_type, u_type&&>
-    explicit wait_value(u_type&& value) noexcept(std::is_nothrow_constructible_v<t_type, u_type&&>) :
-        value_(std::forward<u_type>(value)) {}
-
-    t_type value_;
-};
-
-template <>
-class wait_value<void> final {
-public:
-    constexpr wait_value() noexcept = default;
-};
-}  // namespace ruvia::detail
 
 namespace ruvia {
 
@@ -49,16 +29,11 @@ class wait_result final {
 public:
     wait_result(const wait_result&) = delete;
     wait_result& operator=(const wait_result&) = delete;
-    wait_result(wait_result&& other) noexcept(std::is_void_v<t_type> || std::is_nothrow_move_constructible_v<t_type>) :
-        status_(other.status_),
-        consumed_(std::exchange(other.consumed_, true)),
-        value_(std::move(other.value_)) {
-        other.value_.reset();
-    }
+    wait_result(wait_result&&) = default;
     wait_result& operator=(wait_result&&) = delete;
 
     [[nodiscard]] bool valid() const noexcept {
-        return !consumed_;
+        return payload_.valid();
     }
 
     [[nodiscard]] wait_status status() const noexcept {
@@ -70,69 +45,33 @@ public:
     }
 
     [[nodiscard]] bool has_value() const noexcept {
-        return !consumed_ && status_ == wait_status::value && value_.has_value();
+        return payload_.get_if() != nullptr;
     }
 
     [[nodiscard]] std::add_lvalue_reference_t<const t_type> value() const& RUVIA_LIFETIMEBOUND
         requires(!std::is_void_v<t_type>)
     {
-        if (!has_value()) {
-            throw std::logic_error("worker wait result has no value");
-        }
-        return value_->value_;
+        return payload_.value();
     }
 
     void value() const&
         requires std::is_void_v<t_type>
     {
-        if (!has_value()) {
-            throw std::logic_error("worker wait result has no value");
-        }
+        (void)payload_.value();
     }
 
-    std::add_lvalue_reference_t<const t_type> value() const&&
-        requires(!std::is_void_v<t_type>)
-    = delete;
-    void value() const&&
-        requires std::is_void_v<t_type>
-    = delete;
+    std::add_lvalue_reference_t<const t_type> value() const&& = delete;
 
     [[nodiscard]] t_type take_value() &&
         requires(!std::is_void_v<t_type>)
     {
-        if (!has_value()) {
-            throw std::logic_error("worker wait result has no value");
-        }
-        struct consume_on_return final {
-            consume_on_return(std::optional<detail::wait_value<t_type>>& slot, bool& consumed) noexcept :
-                slot_(slot),
-                consumed_(consumed) {}
-            consume_on_return(const consume_on_return&) = delete;
-            consume_on_return& operator=(const consume_on_return&) = delete;
-            ~consume_on_return() {
-                if constexpr (std::is_nothrow_move_constructible_v<t_type>) {
-                    slot_.reset();
-                    consumed_ = true;
-                } else if (std::uncaught_exceptions() == exceptions_) {
-                    slot_.reset();
-                    consumed_ = true;
-                }
-            }
-            std::optional<detail::wait_value<t_type>>& slot_;
-            bool& consumed_;
-            const int exceptions_{std::is_nothrow_move_constructible_v<t_type> ? 0 : std::uncaught_exceptions()};
-        } consumed{value_, consumed_};
-        return std::move(value_->value_);
+        return std::move(payload_).take();
     }
 
     void take_value() &&
         requires std::is_void_v<t_type>
     {
-        if (!has_value()) {
-            throw std::logic_error("worker wait result has no value");
-        }
-        value_.reset();
-        consumed_ = true;
+        (void)std::move(payload_).take();
     }
 
     template <typename u_type>
@@ -162,16 +101,16 @@ public:
 
 private:
     template <typename... args_type>
-    explicit wait_result(std::in_place_t, args_type&&... args) noexcept(std::is_nothrow_constructible_v<detail::wait_value<t_type>, args_type&&...>) :
+    explicit wait_result(std::in_place_t, args_type&&... args) noexcept(std::is_void_v<t_type> || std::is_nothrow_constructible_v<t_type, args_type&&...>) :
         status_(wait_status::value),
-        value_(std::in_place, std::forward<args_type>(args)...) {}
+        payload_(std::in_place_index<0>, std::forward<args_type>(args)...) {}
 
     explicit wait_result(wait_status status) noexcept :
-        status_(status) {}
+        status_(status),
+        payload_(std::in_place_index<1>) {}
 
     wait_status status_;
-    bool consumed_{false};
-    std::optional<detail::wait_value<t_type>> value_;
+    detail::result_payload<t_type, void> payload_;
 };
 
 }  // namespace ruvia

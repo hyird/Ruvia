@@ -41,9 +41,11 @@ RUVIA_MODEL(dynamic_binding_body, RUVIA_OPTIONAL_FIELD(payload, ruvia::json_valu
 RUVIA_MODEL(tags_binding_input, RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<std::string>), RUVIA_OPTIONAL_FIELD(numbers, ruvia::model_array<std::uint32_t>), RUVIA_OPTIONAL_FIELD(items, ruvia::model_array<request_binding_body>));
 RUVIA_MODEL(patch_item_input, RUVIA_REQUIRED_FIELD(title, std::string, RUVIA_MIN_CHARS(2, "min chars"), RUVIA_MAX_BYTES(32, "max bytes")), RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<std::string>));
 RUVIA_MODEL(cookie_prefs_input, RUVIA_REQUIRED_FIELD(theme, std::string, RUVIA_MIN_BYTES(2, "theme short")), RUVIA_OPTIONAL_FIELD(flags, ruvia::model_array<std::string>));
-RUVIA_MODEL(header_only_input, RUVIA_REQUIRED_FIELD_NAME("x-api-client", client, std::string, RUVIA_MIN_BYTES(2, "client short")));
+RUVIA_MODEL(header_only_input, RUVIA_REQUIRED_FIELD_NAME("x-api-client", client, std::string, RUVIA_ALIAS("X-Api-Client"), RUVIA_MIN_BYTES(2, "client short")));
 RUVIA_MODEL(colliding_header_wire_input, RUVIA_REQUIRED_FIELD_NAME("X-Token", first, std::string), RUVIA_REQUIRED_FIELD_NAME("x-token", second, std::string));
 RUVIA_MODEL(colliding_header_alias_input, RUVIA_REQUIRED_FIELD_NAME("X-Token", first, std::string, RUVIA_ALIAS("X-Api-Key")), RUVIA_REQUIRED_FIELD_NAME("x-api-key", second, std::string));
+RUVIA_MODEL(case_sensitive_names, RUVIA_REQUIRED_FIELD(id, int), RUVIA_REQUIRED_FIELD(ID, int));
+RUVIA_MODEL(case_sensitive_alias, RUVIA_REQUIRED_FIELD(id, int), RUVIA_REQUIRED_FIELD(other, int, RUVIA_ALIAS("ID")));
 RUVIA_MODEL(output_only, RUVIA_REQUIRED_FIELD(name, ruvia::model_string_view));
 
 constexpr ruvia::model_parse_limits reject_unknown_limits{.reject_unknown_fields_ = true};
@@ -101,6 +103,23 @@ static_assert(accepts_header_model<header_only_input>);
 static_assert(!accepts_header_model<colliding_header_wire_input>);
 static_assert(!accepts_header_model<colliding_header_alias_input>);
 
+template <typename value>
+concept header_binder = requires { typename ruvia::header_model<value>; };
+template <typename value>
+concept header_reader = requires(const ruvia::context& c) { ruvia::read_headers<value>(c); };
+static_assert(header_binder<header_only_input> && header_reader<header_only_input>);
+static_assert(!header_binder<case_sensitive_names> && !header_reader<case_sensitive_names>);
+static_assert(!header_binder<case_sensitive_alias> && !header_reader<case_sensitive_alias>);
+
+TEST(Ruvia, model_header_name_collisions_do_not_restrict_exact_sources) {
+    const auto body = ruvia::parse_json<case_sensitive_names>(R"({"id":1,"ID":2})").value();
+    EXPECT_EQ(body.get<"id">(), 1);
+    EXPECT_EQ(body.get<"ID">(), 2);
+    const auto form = ruvia::parse_form<case_sensitive_alias>("ID=2&id=1").value();
+    EXPECT_EQ(form.get<"id">(), 1);
+    EXPECT_EQ(form.get<"other">(), 2);
+}
+
 template <typename cb, typename... mods>
 concept accepts_post = requires(ruvia::routes& r, cb fn) { r.template post<mods...>("/", fn); };
 template <typename cb, typename... mods>
@@ -122,6 +141,19 @@ using typed_post = ruvia::task<ruvia::http_response> (*)(ruvia::buffered_context
 using string_post = ruvia::task<ruvia::http_response> (*)(ruvia::buffered_context&, const std::string&);
 using validate_only_post = ruvia::task<ruvia::http_response> (*)(ruvia::buffered_context&);
 static_assert(accepts_post<typed_post, unprocessable_patch_json> && accepts_post<validate_only_post, unprocessable_patch_json> && !accepts_post<string_post, unprocessable_patch_json> && accepts_post<typed_post> && !accepts_get<typed_post> && !accepts_post<typed_post, ruvia::json_body<request_binding_body>> && !has_unchecked_model_lookup<ruvia::context_request>);
+static_assert(!accepts_post<typed_post, unprocessable_patch_json, unprocessable_strict_patch_json>);
+static_assert(!accepts_post<validate_only_post, unprocessable_patch_json, ruvia::query_model<patch_item_input>>);
+
+template <typename binder>
+concept accepts_inherited_post = requires(ruvia::route_group<patch_item_input>& group, validate_only_post fn, binder value) {
+    group.post("/item", fn, value);
+};
+template <typename binder>
+concept accepts_nested_group = requires(ruvia::route_group<patch_item_input>& group, binder value) {
+    group.group("/nested", value);
+};
+static_assert(accepts_inherited_post<ruvia::json_body<request_binding_body>> && !accepts_inherited_post<unprocessable_patch_json>);
+static_assert(accepts_nested_group<ruvia::query_model<request_binding_params>> && !accepts_nested_group<ruvia::query_model<patch_item_input>>);
 
 ruvia::task<request_binding_out> make_out(std::string_view id, std::string_view name) {
     request_binding_out o;

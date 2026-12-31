@@ -80,10 +80,10 @@ http_client_registry::http_client_registry(asio::io_context& io_context, const w
 
 template <typename config_type>
 void http_client_registry::initialize(std::span<const config_type> configs) {
-    validate_capability_aliases(configs, "HTTP client alias must not be empty", "duplicate HTTP client alias");
     aliases_.reserve(configs.size());
     std::size_t fixed = 0;
     for (const auto& config : configs) {
+        validate_capability_alias(config.alias_, "HTTP client alias must not be empty");
         auto pool = std::make_shared<http_client_pool>(io_context_, worker_, startup_config(config), services_);
         if (pool->config().fixed_origin_) {
             ++fixed;
@@ -91,6 +91,9 @@ void http_client_registry::initialize(std::span<const config_type> configs) {
         aliases_.push_back({std::string(std::string_view(config.alias_)), std::move(pool), next_origin_order_++});
     }
     std::ranges::sort(aliases_, {}, &alias_binding::alias_);
+    if (std::ranges::adjacent_find(aliases_, {}, &alias_binding::alias_) != aliases_.end()) {
+        throw std::invalid_argument("duplicate HTTP client alias");
+    }
     origins_.reserve(fixed);
     for (std::size_t i = 0; i < aliases_.size(); ++i) {
         const auto& cfg = aliases_[i].pool_->config();

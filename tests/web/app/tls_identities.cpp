@@ -242,28 +242,34 @@ ruvia::task<void> start_single_with_listeners(ruvia::http_server& single, std::v
     co_await single.start();
 }
 
+struct hold_job final {
+    struct signals final {
+        std::binary_semaphore entered_{0};
+        std::binary_semaphore release_{0};
+    };
+    std::shared_ptr<signals> gate_{std::make_shared<signals>()};
+    explicit hold_job(ruvia::blocking_pool& pool) {
+        if (pool.post([gate = gate_] {
+            gate->entered_.release();
+            gate->release_.acquire();
+        }) != ruvia::post_status::accepted) {
+            throw std::runtime_error("cannot occupy pool");
+        }
+        gate_->entered_.acquire();
+    }
+    void release() {
+        if (gate_) {
+            gate_->release_.release();
+            gate_.reset();
+        }
+    }
+    ~hold_job() {
+        release();
+    }
+};
+
 std::exception_ptr queued_preparation(worker_pool_fixture& rt, ruvia::task<void> op) {
-    struct hold_job final {
-        std::shared_ptr<std::pair<std::binary_semaphore, std::binary_semaphore>> s_{std::make_shared<std::pair<std::binary_semaphore, std::binary_semaphore>>(std::piecewise_construct, std::forward_as_tuple(0), std::forward_as_tuple(0))};
-        bool released_{false};
-        explicit hold_job(ruvia::blocking_pool& p) {
-            if (p.post([s = s_] {
-                s->first.release();
-                s->second.acquire();
-            }) != ruvia::post_status::accepted) {
-                throw std::runtime_error("cannot occupy pool");
-            }
-            s_->first.acquire();
-        }
-        void release() {
-            if (!std::exchange(released_, true)) {
-                s_->second.release();
-            }
-        }
-        ~hold_job() {
-            release();
-        }
-    } occupied(*rt.blocking_);
+    hold_job occupied(*rt.blocking_);
 
     std::atomic_bool completed{false};
     auto pending = rt.submit0(consume_op(std::move(op), completed));
@@ -325,6 +331,7 @@ TEST(Ruvia, https_selects_identity_by_exact_and_wildcard_sni_then_local_address)
                          .sni_ = {{.host_ = "*.example.test", .identity_ = srv_pem_id(wildcard)}, {.host_ = "api.example.test", .identity_ = srv_file_id(exact)}},
                          .local_addresses_ = {{.address_ = "::1", .identity_ = srv_file_id(local)}},
                      }},
+            .dispatch_ = ruvia::http_dispatch::request_stream,
         },
     }});
     rt.call0(group.start(rt.w0()));
@@ -361,7 +368,7 @@ TEST(Ruvia, https_identities_are_replaced_at_runtime_for_new_handshakes) {
     const auto http_ep = http_res.endpoint(), https_ep = https_res.endpoint();
     const ruvia::listener_endpoint https{.address_ = "127.0.0.1", .port_ = https_ep.port()};
     const ruvia::server_tls_config worker_repl{.identities_ = ruvia::tls_fixed_identities{.primary_ = srv_file_id(first)}};
-    ruvia::listen_config listener{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = http_ep.port(), .https_ = {.port_ = https_ep.port(), .tls_ = worker_repl}}};
+    ruvia::listen_config listener{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = http_ep.port(), .https_ = {.port_ = https_ep.port(), .tls_ = worker_repl, .dispatch_ = ruvia::http_dispatch::request_stream}}};
 #if defined(RUVIA_ENABLE_HTTP3)
     ruvia::test::udp_port_reservation udp_res(io);
     const auto http3_port = udp_res.endpoint().port();
@@ -535,7 +542,7 @@ TEST(Ruvia, certificate_library_mutations_selection_and_shared_hosts) {
         return in.offers_signature_algorithm(0x0403) ? 2 : 1;
     });
 
-    ruvia::listen_config group_cfg{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = group_port.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_selected_identities{.store_ = store, .select_ = selector}}}};
+    ruvia::listen_config group_cfg{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = group_port.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_selected_identities{.store_ = store, .select_ = selector}}, .dispatch_ = ruvia::http_dispatch::request_stream}};
     ruvia::listen_config single_cfg{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = single_port.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ = 1}}, .dispatch_ = ruvia::http_dispatch::request_stream}};
 #if defined(RUVIA_ENABLE_HTTP3)
     ruvia::test::udp_port_reservation group_udp(io), single_udp(io);
@@ -609,6 +616,29 @@ TEST(Ruvia, certificate_library_mutations_selection_and_shared_hosts) {
     EXPECT_TRUE(bad_meta.load() == 0u && calls.load() > 10u);
     rt.call0(group.shutdown(rt.w0()));
     rt.call0(single.shutdown());
+}
+
+TEST(Ruvia, certificate_waiting_writer_stops_independently_of_active_preparation) {
+    const ruvia::test::tls_identity identity("first", "DNS:localhost");
+    worker_pool_fixture active(1, 1), stopping(1, 1);
+    ruvia::tls_certificate_store store;
+    hold_job occupied(*active.blocking_);
+    auto insert = active.submit0(store.insert_or_assign(active.w0(), 1, file_id(identity)));
+    ruvia::test::wait_until([&] {
+        return active.blocking_->stats().queued_ == 1 || insert.ready();
+    }, 2s);
+    ASSERT_FALSE(insert.ready());
+    auto erase = stopping.submit0(store.erase(stopping.w0(), 1));
+    stopping.sync_primary();
+    EXPECT_FALSE(erase.ready());
+    stopping.pool_.request_stop();
+    const bool interrupted = erase.wait_for(2s);
+    EXPECT_FALSE(store.contains(1));
+    occupied.release();
+    std::move(insert).take_value();
+    EXPECT_TRUE(interrupted);
+    EXPECT_THROW((void)std::move(erase).take_value(), std::runtime_error);
+    EXPECT_TRUE(store.contains(1));
 }
 
 TEST(Ruvia, certificate_selector_retirement_and_async_preparation_leave_worker_responsive) {

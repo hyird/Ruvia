@@ -2,11 +2,14 @@
 
 #include <cstdint>
 #include <optional>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
 #include <tl/expected.hpp>
 
+#include "fields/http_content_range_wire.h"
+#include "fields/http_date_parts.h"
 #include "fields/http_field_kind.h"
 #include "message/http_connection_fields.h"
 #include "message/http_message_access.h"
@@ -33,6 +36,45 @@ namespace ruvia::detail {
         return true;
     }
     return http_ascii_equals_ignore_case(http_trim_ows(http_response_header_state_access::known_header_value(response.headers(), response_header_transfer_encoding)), "chunked");
+}
+
+// The response remains reusable with a different origination date. Only
+// local Last-Modified fields are generated here, not forwarded validators.
+[[nodiscard]] inline std::string_view response_last_modified_value(const http_response_headers& headers, const http_response_header& modified, std::string_view generated_date) noexcept {
+    if (http_response_header_access::field_role(modified) == http_field_list_role::recipient) {
+        return modified.value();
+    }
+    const auto date = http_response_header_state_access::known_header(headers, response_header_date);
+    return limit_http_last_modified(modified.value(), date ? date->value() : generated_date);
+}
+
+[[nodiscard]] bool valid_http_response_metadata(const http_response_headers& headers, http_status_code status = http_status::ok);
+[[nodiscard]] bool valid_partial_response_fields(const http_response_headers& headers, std::optional<std::uint64_t> content_length) noexcept;
+
+// RFC 9110 §§15.3.7, 15.5.2, 15.5.6, 15.5.8, 15.5.17. Use the effective length,
+// not an application hint that the protocol writer will replace.
+[[nodiscard]] inline bool has_required_response_fields(const http_response& response, std::optional<std::uint64_t> content_length, bool tunnel_request) {
+    if (!valid_http_response_metadata(response.headers(), tunnel_request && response.status().is_successful() ? http_status::ok : response.status())) {
+        return false;
+    }
+    // RFC 9297 §3.4 limits the field itself, including a false indication.
+    if (response_has_known_header(response, response_header_capsule_protocol) && !response.status().is_successful() && response.status() != http_status::switching_protocols) {
+        return false;
+    }
+    switch (response.status().value()) {
+        case http_status::partial_content.value():
+            // Any successful CONNECT switches to the tunnel, not a
+            // representation transfer (RFC 9110 §9.3.6).
+            return tunnel_request || valid_partial_response_fields(response.headers(), content_length);
+        case http_status::range_not_satisfiable.value():
+            // A 416 need not include Content-Range. If present, it reports
+            // the complete length, not the size of the error response.
+            return !response_has_known_header(response, response_header_content_range) || valid_unsatisfied_content_range(http_response_header_state_access::known_header_value(response.headers(), response_header_content_range));
+        case http_status::method_not_allowed.value():
+            return response_has_known_header(response, response_header_allow);
+        default:
+            return true;
+    }
 }
 
 class http1_final_response_control final {
@@ -88,6 +130,11 @@ private:
                     break;
             }
         }
+    }
+    // Ordinary commit can add or remove Keep-Alive, but it never generates
+    // a Proxy-Connection option. Reject an unpaired field before mutation.
+    if (!connection_options.covers_persistence_fields(response_known_header_bits(response) & ~response_header_keep_alive)) {
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
     // RFC 9110 §15.5.22: a 426 response MUST send an Upgrade field.
     if (status_code == http_status::upgrade_required && !upgrade_protocols.has_protocol()) {
@@ -206,7 +253,7 @@ struct http_binary_buffered_response_head final {
     http_binary_response_head_plan plan_;
 };
 
-[[nodiscard]] inline tl::expected<http_binary_buffered_response_head, http_response_head_error> plan_http_binary_buffered_response_head(http_known_method request_method, const http_response& response) noexcept {
+[[nodiscard]] inline tl::expected<http_binary_buffered_response_head, http_response_head_error> plan_http_binary_buffered_response_head(http_known_method request_method, const http_response& response) {
     if (!valid_http_binary_response_control(response)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
@@ -214,6 +261,9 @@ struct http_binary_buffered_response_head final {
     const auto fields = plan_framed_buffered_response_fields(write_plan.body_plan(), write_plan.content_length(), response);
     if (!fields) {
         return tl::unexpected(fields.error());
+    }
+    if (!has_required_response_fields(response, fields->content_length(), request_method == http_known_method::connect)) {
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
     return http_binary_buffered_response_head{write_plan, {*fields, write_plan.send_body() ? http_stream_end::keep_open : http_stream_end::end_stream}};
 }
@@ -257,8 +307,8 @@ struct http_binary_streaming_response_head final {
 
 // A successful CONNECT opens a tunnel and carries no Content-Length (RFC 9110
 // §9.3.6); any other outcome must take the generic final-response path.
-[[nodiscard]] inline http_framed_response_head_plan_result plan_http_binary_connect_response_head(const http_response& response) noexcept {
-    if (!response.status().is_successful() || http_response_body_access::body(response).has_representation() || response_has_known_header(response, binary_connection_fields | response_header_content_length | response_header_transfer_encoding | response_header_trailer)) {
+[[nodiscard]] inline http_framed_response_head_plan_result plan_http_binary_connect_response_head(const http_response& response) {
+    if (!response.status().is_successful() || http_response_body_access::body(response).has_representation() || response_has_known_header(response, binary_connection_fields | response_header_content_length | response_header_transfer_encoding | response_header_trailer) || !valid_http_response_metadata(response.headers())) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     return http_framed_response_head_plan::omit(plan_http_response_body(http_known_method::connect, response.status()));

@@ -64,8 +64,9 @@ template <ruvia_model claims_type>
 [[nodiscard]] std::string sign_jwt_claims(const claims_type& custom_claims, const jwt_sign_options& options) {
     detail::json_wire_sink custom_members;
     std::vector<std::string_view> custom_names;
-    detail::model_json_access::append_members_only(custom_members, custom_claims, std::nullopt, [&](std::string_view name) {
-        custom_names.push_back(name);
+    detail::visit_json_output_members(custom_claims, [&]<fixed_string name, typename field_options>(const auto* item, bool comma) {
+        custom_names.push_back(name.view());
+        detail::append_json_output_member<name, field_options>(custom_members, item, comma);
     });
     return detail::sign_jwt_with_custom_members(std::move(custom_members).finish(), custom_names, options);
 }

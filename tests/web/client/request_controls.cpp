@@ -506,6 +506,13 @@ TEST(Ruvia, http_client_ipv6_dial_target_preserves_logical_authority) {
     }(acceptor, loop, logical_url, authority, port, received));
 }
 
+TEST(Ruvia, http_client_rejects_malformed_configured_user_agent_at_construction) {
+    ruvia::test::run_on_loop([](const ruvia::worker_ref& loop) -> ruvia::task<void> {
+        EXPECT_THROW((void)ruvia::http_client(loop, {.base_url_ = "http://127.0.0.1:8001", .user_agent_ = "app/"}), std::invalid_argument);
+        co_return;
+    });
+}
+
 TEST(Ruvia, http_client_dial_and_dns_ports_reject_invalid_original_integer_domain) {
     for (const int invalid : {-1, 65536}) {
         EXPECT_THROW((void)ruvia::ip_endpoint(ruvia::ip_address("127.0.0.1"), invalid), std::invalid_argument);
@@ -795,6 +802,34 @@ TEST(Ruvia, http1_client_informational_callbacks_backpressure_failure_and_cancel
             EXPECT_EQ(code, deadline ? std::make_error_code(std::errc::timed_out) : std::make_error_code(std::errc::operation_canceled));
         });
     }
+}
+
+TEST(Ruvia, http1_client_closing_informational_head_stops_upload_before_callback_returns) {
+    for (const auto interim : {"HTTP/1.1 103 Early Hints\r\nConnection: close\r\n\r\n", "HTTP/1.0 103 Early Hints\r\nTransfer-Encoding: chunked\r\n\r\n"}) {
+        run_exchange(interim + http_ok("unexpected"), [](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
+            EXPECT_EQ(co_await client_error_code(client.executor().get("/hints").send()), ruvia::make_error_code(ruvia::http_client_errc::io_error));
+        });
+    }
+
+    const auto observed = run_exchange("HTTP/1.1 100 Continue\r\nConnection: close\r\n\r\n", [](ruvia::http_client& client, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        ruvia::worker_signal write_stopped(worker);
+        bool delivered = false;
+        auto request = client.executor().post("/continue");
+        request.configure({.informational_ = [&write_stopped, &delivered](ruvia::http_status_code status, const ruvia::http_header_block& fields, ruvia::stop_token stop) -> ruvia::task<void> {
+            EXPECT_EQ(status.value(), 100U);
+            co_await write_stopped.wait();
+            EXPECT_FALSE(stop.stop_requested());
+            EXPECT_EQ(fields.find("Connection"), "close");
+            delivered = true;
+        }});
+        auto exchange = unwrap_client(co_await std::move(request).upload({.content_length_ = 3, .expectation_ = ruvia::http_client_request_expectation::continue_, .continue_timeout_ = 10s}));
+        EXPECT_EQ(co_await client_error_code(exchange.body().write("abc")), std::make_error_code(std::errc::operation_canceled));
+        write_stopped.notify();
+        EXPECT_EQ(co_await client_error_code(exchange.response()), ruvia::make_error_code(ruvia::http_client_errc::io_error));
+        EXPECT_TRUE(delivered);
+    });
+    EXPECT_NE(observed.request_.find("\r\nExpect: 100-continue\r\n"), std::string::npos);
+    EXPECT_TRUE(observed.payload_.empty());
 }
 
 TEST(Ruvia, http1_client_buffered_upload_receives_hints_before_blocked_write_completes) {

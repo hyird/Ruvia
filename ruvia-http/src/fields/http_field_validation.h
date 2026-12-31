@@ -2,38 +2,28 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string_view>
 
 #include "fields/http_field_kind.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/http_authority.h"
 #include "ruvia/http_field_syntax.h"
+#include "ruvia/http_header.h"
 #include "ruvia/http_proxy_forwarding.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_head_view.h"
+#include "ruvia/http_status.h"
 
 namespace ruvia::detail {
 
-enum class response_field_status : std::uint8_t {
-    ok,
-    invalid,
-    repeated_singleton,
-};
+// RFC 9297 §3.2: these successful responses cannot start the Capsule Protocol.
+[[nodiscard]] constexpr bool forbids_capsule_protocol(http_status_code status) noexcept {
+    return status == http_status::no_content || status == http_status::reset_content || status == http_status::partial_content;
+}
 
-// One state per generated response header section. Content-Type's single media
-// type cannot be combined into a list (RFC 9110 section 5.3).
-class response_field_state final {
-private:
-    friend response_field_status validate_response_field(http_field_kind kind, std::string_view value, response_field_state& state) noexcept;
-
-    bool content_type_seen_{false};
-};
-
-// Sender-only response metadata semantics. Callers validate field-name/value bytes
-// and retain protocol-specific framing, connection, and forbidden-field rules.
-// A fresh state also validates one value before an http_response setter commits
-// its replacement; the setter owns the separate append/replace policy.
-[[nodiscard]] response_field_status validate_response_field(http_field_kind kind, std::string_view value, response_field_state& state) noexcept;
+// Per-field grammar checked before insertion. The owning block and the
+// unframed writer enforce singletons across the complete field section.
+[[nodiscard]] bool valid_response_field_value(const http_field_classification& field, std::string_view value, http_field_list_role role = http_field_list_role::sender) noexcept;
 
 // The single rule for one generated request trailer field: valid field syntax
 // (RFC 9110 section 5), a name a sender may place in request trailers (RFC 9110
@@ -44,17 +34,88 @@ private:
 [[nodiscard]] bool forbidden_request_trailer(std::string_view name, const http_field_classification& field) noexcept;
 [[nodiscard]] bool forbidden_response_trailer(std::string_view name, const http_field_classification& field) noexcept;
 
-// Incremental sender validation for a version-neutral interim head. Recipients
-// use their version's field syntax and message-boundary rules instead: 1xx
-// framing advertisements do not establish content (RFC 9112 section 6.3 and
-// RFC 9113 section 8.1.1).
-class http_interim_response_sender_validator final {
+// These lists are checked on insertion, before a response has a status.
+[[nodiscard]] constexpr bool response_list_checked_on_insertion(http_field_kind kind) noexcept {
+    return kind == http_field_kind::content_language || kind == http_field_kind::content_encoding || kind == http_field_kind::via ||
+        kind == http_field_kind::authentication_info || kind == http_field_kind::proxy_authentication_info || kind == http_field_kind::alt_svc;
+}
+
+// No generated empty members (RFC 9110 §5.6.1.1). Alt-Svc's "clear" is
+// an alternative to the entire list, never a member (RFC 7838 §3).
+[[nodiscard]] constexpr bool exclusive_response_list_line(http_field_kind kind, std::string_view value) noexcept {
+    return value.empty() || (kind == http_field_kind::alt_svc && value == "clear");
+}
+
+class generated_response_lists final {
 public:
-    [[nodiscard]] const http_field_classification* validate(std::string_view name, std::string_view value) noexcept;
+    [[nodiscard]] bool accept(http_field_kind kind, std::string_view value) noexcept {
+        if (!response_list_checked_on_insertion(kind)) {
+            return true;
+        }
+        const auto bit = http_field_kind_known_bit(kind);
+        const bool exclusive = exclusive_response_list_line(kind, value);
+        if ((exclusive_ & bit) != 0 || (exclusive && (seen_ & bit) != 0)) {
+            return false;
+        }
+        seen_ |= bit;
+        if (exclusive) {
+            exclusive_ |= bit;
+        }
+        return true;
+    }
 
 private:
-    response_field_state fields_;
-    std::uint32_t known_bits_{0};
+    std::uint64_t seen_{0};
+    std::uint64_t exclusive_{0};
+};
+
+// Validate a section at the point of emission, after any representation
+// transforms have replaced or removed staged metadata.
+class response_metadata_state final {
+public:
+    [[nodiscard]] bool accept(std::uint32_t bit, std::string_view value, http_field_list_role role = http_field_list_role::sender) noexcept;
+    [[nodiscard]] bool has_etag() const noexcept {
+        return (seen_ & response_header_etag) != 0;
+    }
+    [[nodiscard]] bool valid_range_units() const noexcept {
+        return (seen_ & response_header_accept_ranges) == 0 || has_range_unit_;
+    }
+    // Authentication challenges have no response index bit. Parse the
+    // combined list only if generated here or required by the status.
+    void observe_generated_extension(std::string_view name) noexcept {
+        www_authenticate_ = www_authenticate_ || http_ascii_equals_ignore_case(name, "WWW-Authenticate");
+        proxy_authenticate_ = proxy_authenticate_ || http_ascii_equals_ignore_case(name, "Proxy-Authenticate");
+    }
+    template <typename headers_type>
+    [[nodiscard]] bool complete(const headers_type& headers, http_status_code status) const;
+
+private:
+    std::uint32_t seen_{0};
+    std::uint32_t exclusive_lists_{0};
+    std::uint32_t generated_{0};
+    bool has_range_unit_{false};
+    bool www_authenticate_{false};
+    bool proxy_authenticate_{false};
+};
+
+// Interim and WebSocket handshake responses share the same unframed
+// sender rules. Recipients apply their version's message-boundary rules:
+// framing advertisements on a 1xx do not establish content.
+class http_unframed_response_sender_validator final {
+public:
+    [[nodiscard]] const http_field_classification* validate(std::string_view name, std::string_view value) noexcept;
+    [[nodiscard]] const http_field_classification* validate_interim(std::string_view name, std::string_view value) noexcept;
+    [[nodiscard]] bool complete(std::span<const http_header_view> headers) const;
+    [[nodiscard]] std::string_view wire_value(const http_header_view& field, std::string_view generated_date = {}) const noexcept;
+    [[nodiscard]] bool has_date() const noexcept {
+        return !date_.empty();
+    }
+
+private:
+    response_metadata_state metadata_;
+    std::string_view date_;
+    bool content_location_seen_{false};
+    generated_response_lists lists_;
 };
 
 [[nodiscard]] inline bool http_is_weak_etag(std::string_view value) noexcept {
@@ -87,57 +148,14 @@ struct http_etag_list_match_result final {
     bool matched_;
 };
 
-[[nodiscard]] inline http_etag_list_match_result http_parse_etag_list_matches(std::string_view values, std::string_view expected, bool strong) noexcept {
-    bool matched = false;
-    std::size_t offset = 0;
+// Senders check the list grammar; recipients also compare its tags.
+[[nodiscard]] http_etag_list_match_result http_parse_etag_list(std::string_view values, http_field_list_role role, std::string_view expected = {}, bool strong = false) noexcept;
 
-    while (offset < values.size()) {
-        while (offset < values.size() && (is_http_ows_char(values[offset]) || values[offset] == ',')) {
-            ++offset;
-        }
-        if (offset == values.size()) {
-            break;
-        }
+// RFC 9110 §11.2: an empty result denotes a malformed auth-param.
+[[nodiscard]] std::string_view http_auth_param_name(std::string_view member, http_field_list_role role) noexcept;
 
-        const auto length = http_scan_etag_prefix(values.substr(offset));
-        if (length == 0) {
-            return {false, false};
-        }
-        const auto entity_tag = values.substr(offset, length);
-        offset += length;
-        matched = matched || (strong ? http_strong_etag_equals(entity_tag, expected) : http_weak_etag_equals(entity_tag, expected));
-
-        while (offset < values.size() && is_http_ows_char(values[offset])) {
-            ++offset;
-        }
-        if (offset < values.size() && values[offset] != ',') {
-            return {false, false};
-        }
-    }
-    return {true, matched};
-}
-
-// RFC 6454 section 7.1 permits either `null` or a space-delimited list of
-// serialized origins. Fetch-generated CORS requests currently send one item,
-// but the HTTP protocol primitive must retain the complete field grammar.
-[[nodiscard]] inline bool is_valid_http_origin_field_value(std::string_view value) noexcept {
-    value = http_trim_ows(value);
-    if (value == "null") {
-        return true;
-    }
-    std::size_t offset = 0;
-    for (;;) {
-        const auto separator = value.find(' ', offset);
-        const auto end = separator == std::string_view::npos ? value.size() : separator;
-        if (!is_valid_http_serialized_origin(value.substr(offset, end - offset))) {
-            return false;
-        }
-        if (separator == std::string_view::npos) {
-            return true;
-        }
-        offset = separator + 1;
-    }
-}
+// RFC 6454 §§7.1, 7.3: only senders must suppress consecutive duplicates.
+[[nodiscard]] bool is_valid_http_origin_field_value(std::string_view value, http_field_list_role role) noexcept;
 
 [[nodiscard]] constexpr bool is_valid_http_request_field_source(http_request_field_source source) noexcept {
     return source == http_request_field_source::generated || source == http_request_field_source::forwarded;
@@ -162,10 +180,11 @@ enum class request_field_status : std::uint8_t {
 // Writers check the source before starting the section, even for zero fields.
 class request_field_state final {
 public:
-    explicit request_field_state(request_field_framing framing, http_field_list_role role, http_request_field_source source = http_request_field_source::generated) noexcept :
+    explicit request_field_state(request_field_framing framing, http_field_list_role role, http_request_field_source source = http_request_field_source::generated, std::string_view method = {}) noexcept :
         framing_(framing),
         role_(role),
-        application_role_(source == http_request_field_source::forwarded ? http_field_list_role::recipient : role) {}
+        application_role_(source == http_request_field_source::forwarded ? http_field_list_role::recipient : role),
+        generating_trace_(application_role_ == http_field_list_role::sender && method == "TRACE") {}
 
     // RFC 9110 §§2.2, 5.6.1: forwarding reuses received value grammar,
     // not recipient rules for protocol ownership or repeated fields.
@@ -183,14 +202,21 @@ public:
     // singleton_request_header_bit() kind) has been validated.
     [[nodiscard]] bool seen(http_field_kind kind) const noexcept;
 
+    // RFC 9110 §13.1.5: check the pair only after seeing all field lines.
+    [[nodiscard]] bool complete() const noexcept {
+        return application_role_ == http_field_list_role::recipient || !seen(http_field_kind::if_range) || seen(http_field_kind::range);
+    }
+
 private:
     [[nodiscard]] bool valid_value(http_field_kind kind, std::string_view value) const noexcept;
     [[nodiscard]] request_field_status validate_known(http_field_kind kind, std::string_view value) noexcept;
 
-    std::uint32_t seen_{0};
+    std::uint64_t seen_{0};
+    std::uint64_t exclusive_lists_{0};
     request_field_framing framing_;
     http_field_list_role role_;
     http_field_list_role application_role_;
+    bool generating_trace_;
 };
 
 }  // namespace ruvia::detail

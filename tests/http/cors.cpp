@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/http_cache.h"
 #include "ruvia/http_cors.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_header_views.h"
@@ -213,8 +214,8 @@ TEST(RuviaHttpPublicApi, cors_preflight_split_lines_route_grants_and_wildcard_me
     const auto post_req = make_req("OPTIONS", "/resource", {{"Origin", "https://app.example.com"}, {"Access-Control-Request-Method", "POST"}, {"Access-Control-Request-Headers", "X-Requested"}});
     for (const bool has_route : {false, true}) {
         ruvia::http_response r;
-        r.header("Allow", "GET, HEAD, POST, OPTIONS");
-        r.header("allow", "DELETE", ruvia::http_response_header_mode::append);
+        r.header("Allow", "GET, HEAD, OPTIONS");
+        r.header("allow", "DELETE, POST", ruvia::http_response_header_mode::append);
         if (has_route) {
             r.header("access-control-allow-headers", "X-Route");
         }
@@ -224,6 +225,26 @@ TEST(RuviaHttpPublicApi, cors_preflight_split_lines_route_grants_and_wildcard_me
         EXPECT_EQ(ruvia::find_unique_http_header(r.headers(), "Access-Control-Allow-Headers").value_, "X-Requested");
         expect_resp(r, {{"Access-Control-Allow-Origin", "https://app.example.com"}, {"Access-Control-Allow-Credentials", "true"}, {"Access-Control-Max-Age", "60"}});
     }
+
+    const ruvia::http_cors_response_plan post_plan(post_req, allow_policy);
+    ruvia::http_response restricted;
+    ASSERT_TRUE(post_plan.apply(restricted));
+    restricted.header("Allow", "");
+    EXPECT_FALSE(post_plan.apply(restricted));
+    restricted.header("Allow", "GET");
+    restricted.header("allow", "Post", ruvia::http_response_header_mode::append);
+    EXPECT_FALSE(post_plan.apply(restricted));
+    restricted.header("Allow", "POST");
+    ASSERT_TRUE(post_plan.apply(restricted));
+    restricted.header("allow", "BAD METHOD", ruvia::http_response_header_mode::append);
+    EXPECT_FALSE(post_plan.apply(restricted));
+    expect_resp(restricted, {{"Access-Control-Allow-Methods", std::nullopt}, {"Access-Control-Allow-Origin", std::nullopt}});
+
+    ruvia::http_response cached;
+    const std::array received{http_header_view{"Allow", ""}, http_header_view{"allow", ", GET,, POST,"}};
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, received));
+    ASSERT_TRUE(post_plan.apply(cached));
+    expect_resp(cached, {{"Access-Control-Allow-Methods", "POST"}});
 
     // Wildcard headers reflect across split lines and reject invalid tokens even with a route grant.
     const http_cors_policy wild_hdrs({.allow_any_origin_ = true, .allowed_headers_ = {"X-A", "*"}});

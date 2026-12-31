@@ -8,6 +8,11 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_field_syntax.h"
 
+namespace ruvia {
+class http_header_range_view;
+class http_request;
+}  // namespace ruvia
+
 namespace ruvia::detail {
 
 // Spellings of every generated Connection field line. A sender of Upgrade
@@ -20,7 +25,8 @@ inline constexpr std::string_view http_connection_keep_alive_option = "keep-aliv
 enum class http_connection_option : std::uint8_t { close = 1U << 0,
     keep_alive = 1U << 1,
     upgrade = 1U << 2,
-    te = 1U << 3 };
+    te = 1U << 3,
+    proxy_connection = 1U << 4 };
 
 // A sender must not send an option naming a field intended for all recipients
 // of the content (RFC 9110 section 7.6.1), nor one naming a field that frames
@@ -98,6 +104,13 @@ public:
         return contains(http_connection_option::te);
     }
 
+    // RFC 9110 §7.6.1: a sender must name each connection-control field
+    // in Connection. Neither legacy field is a substitute for the other.
+    [[nodiscard]] bool covers_persistence_fields(std::uint32_t known_bits) const noexcept {
+        return ((known_bits & response_header_keep_alive) == 0 || keep_alive()) &&
+            ((known_bits & response_header_proxy_connection) == 0 || contains(http_connection_option::proxy_connection));
+    }
+
 private:
     static constexpr std::uint8_t field_present_bit = 1U << 7;
 
@@ -105,7 +118,7 @@ private:
         return static_cast<std::uint8_t>(option);
     }
 
-    // Connection owns four recognised-token bits plus one orthogonal field
+    // Connection owns five recognised-token bits plus one orthogonal field
     // presence bit. Keeping them in one committed byte makes absent, present
     // empty/unknown, and present with recognised options impossible to tear.
     std::uint8_t state_{0};
@@ -141,11 +154,35 @@ enum class http_response_control_field_status : std::uint8_t {
     return !upgrade_protocols.has_field() || connection_options.upgrade();
 }
 
+// Both unversioned MASQUE tokens select the Capsule Protocol, including
+// when offered alongside unrelated protocols (RFC 9298 §3, RFC 9484 §4).
+// Return a stable name even when the field came from unfolding scratch.
+[[nodiscard]] inline std::string_view http1_masque_upgrade_name(const http_upgrade_protocol& protocol) noexcept {
+    if (protocol.version_.empty()) {
+        if (http_ascii_equals_ignore_case(protocol.name_, "connect-udp")) {
+            return "connect-udp";
+        }
+        if (http_ascii_equals_ignore_case(protocol.name_, "connect-ip")) {
+            return "connect-ip";
+        }
+    }
+    return {};
+}
+
+[[nodiscard]] inline bool is_http1_masque_upgrade(const http_upgrade_protocol& protocol) noexcept {
+    return !http1_masque_upgrade_name(protocol).empty();
+}
+
+[[nodiscard]] constexpr bool incompatible_masque_field(http_field_kind kind) noexcept {
+    return kind == http_field_kind::content_length || kind == http_field_kind::transfer_encoding || kind == http_field_kind::content_type || kind == http_field_kind::content_encoding || kind == http_field_kind::trailer;
+}
+
+[[nodiscard]] bool valid_http1_masque_request(const http_request& request, std::string_view protocol) noexcept;
+[[nodiscard]] bool valid_http1_masque_switch_fields(const http_header_range_view& headers, std::string_view protocol, http_field_list_role role) noexcept;
+
 enum class http_upgrade_match_mode : std::uint8_t {
     // At least one offered member matches target; other members are allowed.
     any_member,
-    // Every member matches target (repeated target occurrences allowed).
-    only_target,
     // Exactly one member across all Upgrade fields, and it matches target.
     single_target,
 };
@@ -166,7 +203,7 @@ public:
                 matched_ = matched_ || matches;
                 return true;
             }
-            if (!matches || (mode_ == http_upgrade_match_mode::single_target && matched_)) {
+            if (!matches || matched_) {
                 return false;
             }
             matched_ = true;

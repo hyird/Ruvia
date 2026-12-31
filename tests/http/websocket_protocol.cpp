@@ -183,7 +183,11 @@ TEST(Ruvia, ws_eof_close_and_transport_end_semantics) {
     expect_ping(pp1.cli_, "p");
     expect_close(pp1.cli_, websocket_close_code(4001), "server done");
     expect_transport_end(pp1.cli_, websocket_termination::local_close);
-    EXPECT_TRUE(pp1.cli_.output_plan().size() == 0U && pp1.cli_.output_plan().disposition() == websocket_transport_disposition::end_transport);
+    EXPECT_EQ(pp1.cli_.output_plan().disposition(), websocket_transport_disposition::end_transport);
+    websocket_protocol pong_reader;
+    relay(pp1.cli_, pong_reader);
+    expect_pong(pong_reader, "p");
+    EXPECT_EQ(pp1.cli_.output_plan().size(), 0U);
 
     send_ok(pp2.srv_, websocket_opcode::text, "part ", {.final_ = false});
     send_ok(pp2.srv_, websocket_opcode::ping, "p");
@@ -193,6 +197,112 @@ TEST(Ruvia, ws_eof_close_and_transport_end_semantics) {
     expect_ping(pp2.cli_, "p");
     expect_message(pp2.cli_, "part two");
     expect_transport_end(pp2.cli_, websocket_termination::eof);
+}
+
+TEST(Ruvia, ws_read_eof_preserves_close_reply_until_drained) {
+    for (const bool client_first : {false, true}) {
+        for (const bool buffered_close : {false, true}) {
+            peer_pair p;
+            auto &sender = p.init(client_first), &receiver = p.resp(client_first);
+            feed_ok(receiver, close_drain(sender, websocket_close_status::normal_closure, "done"));
+            if (buffered_close) {
+                receiver.notify_transport_eof();
+            }
+            expect_close(receiver, websocket_close_status::normal_closure, "done");
+            if (!buffered_close) {
+                feed_ok(sender, receiver.output_plan().frame_text().substr(0, 1));
+                ASSERT_EQ(receiver.consume_output(1), websocket_output_consume_status::pending);
+                receiver.notify_transport_eof();
+            }
+            EXPECT_EQ(receiver.consume_output(0), websocket_output_consume_status::pending);
+            EXPECT_EQ(receiver.output_plan().disposition(), websocket_transport_disposition::end_transport);
+            relay(receiver, sender);
+            expect_close(sender, websocket_close_status::normal_closure, "done");
+            expect_transport_end(receiver, websocket_termination::peer_close);
+            receiver.commit_transport_end();
+            EXPECT_EQ(receiver.abort(), websocket_abort_disposition::no_transport_action);
+        }
+    }
+}
+
+TEST(Ruvia, ws_read_eof_preserves_failure_close_until_drained) {
+    for (const bool eof_before_error : {false, true}) {
+        websocket_protocol receiver;
+        feed_ok(receiver, masked_frame(0x81, "\xff") + masked_frame(0x89, "ignored"));
+        if (eof_before_error) {
+            receiver.notify_transport_eof();
+        }
+        expect_error(receiver, 1007, websocket_termination::invalid_payload_data);
+        constexpr auto close = "\x88\x02\x03\xef"sv;
+        if (!eof_before_error) {
+            ASSERT_EQ(receiver.output_plan().frame_text().substr(0, 1), close.substr(0, 1));
+            ASSERT_EQ(receiver.consume_output(1), websocket_output_consume_status::pending);
+            receiver.notify_transport_eof();
+        }
+        expect_transport_end(receiver, websocket_termination::invalid_payload_data);
+        EXPECT_EQ(receiver.output_plan().disposition(), websocket_transport_disposition::end_transport);
+        EXPECT_EQ(drain(receiver), eof_before_error ? close : close.substr(1));
+    }
+}
+
+TEST(Ruvia, ws_read_eof_preserves_required_pong_but_not_later_application_frames) {
+    constexpr auto ping = "\0\xff"sv;
+    for (const bool client_first : {false, true}) {
+        for (const bool buffered_ping : {false, true}) {
+            peer_pair p;
+            auto &sender = p.init(client_first), &receiver = p.resp(client_first);
+            send_ok(receiver, websocket_opcode::text, "before");
+            send_relay(sender, receiver, websocket_opcode::ping, ping);
+            if (buffered_ping) {
+                receiver.notify_transport_eof();
+            }
+            expect_ping(receiver, ping);
+            const auto reply = receiver.output_plan().frame_text();
+            ASSERT_GT(reply.size(), 1U);
+            feed_ok(sender, reply.substr(0, reply.size() - 1));
+            ASSERT_EQ(receiver.consume_output(reply.size() - 1), websocket_output_consume_status::pending);
+            if (!buffered_ping) {
+                ASSERT_EQ(receiver.submit_borrowed_frame(websocket_opcode::binary, "later"), websocket_frame_submit_status::accepted);
+                receiver.notify_transport_eof();
+            }
+            expect_transport_end(receiver, websocket_termination::eof);
+            EXPECT_EQ(receiver.output_plan().disposition(), websocket_transport_disposition::end_transport);
+            ASSERT_EQ(receiver.output_plan().size(), 1U);
+            relay(receiver, sender);
+            expect_message(sender, "before", websocket_opcode::text);
+            expect_pong(sender, ping);
+            EXPECT_FALSE(sender.message_pending());
+            receiver.commit_transport_end();
+            EXPECT_EQ(receiver.abort(), websocket_abort_disposition::no_transport_action);
+        }
+    }
+}
+
+TEST(Ruvia, ws_read_eof_finishes_partially_written_local_close) {
+    peer_pair p;
+    close_ok(p.cli_, websocket_close_status::normal_closure, "done");
+    feed_ok(p.srv_, p.cli_.output_plan().frame_text().substr(0, 1));
+    ASSERT_EQ(p.cli_.consume_output(1), websocket_output_consume_status::pending);
+    p.cli_.notify_transport_eof();
+    expect_transport_end(p.cli_, websocket_termination::eof);
+    EXPECT_EQ(p.cli_.output_plan().disposition(), websocket_transport_disposition::end_transport);
+    relay(p.cli_, p.srv_);
+    expect_close(p.srv_, websocket_close_status::normal_closure, "done");
+}
+
+TEST(Ruvia, ws_read_eof_discards_borrowed_output_on_incomplete_close) {
+    const std::string payload = "pending";
+    websocket_protocol receiver;
+    ASSERT_EQ(receiver.submit_borrowed_frame(websocket_opcode::binary, payload), websocket_frame_submit_status::accepted);
+    feed_ok(receiver, "\x88\x82\0\0\0\0\x03"sv);
+    receiver.notify_transport_eof();
+    // No drain is reported while a buffered frame may still require a reply.
+    EXPECT_EQ(receiver.consume_output(0), websocket_output_consume_status::pending);
+    EXPECT_EQ(receiver.output_plan().borrowed_payload_text(), payload);
+    expect_transport_end(receiver, websocket_termination::eof);
+    EXPECT_EQ(receiver.output_plan().disposition(), websocket_transport_disposition::end_transport);
+    EXPECT_EQ(receiver.output_plan().size(), 0U);
+    EXPECT_EQ(receiver.consume_output(0), websocket_output_consume_status::drained);
 }
 
 TEST(Ruvia, ws_client_server_roundtrip_partial_output_and_masking_matrix) {
@@ -456,6 +566,17 @@ TEST(Ruvia, ws_fragmentation_utf8_and_interleaved_controls) {
     }
 }
 
+TEST(Ruvia, ws_invalid_utf8_fragment_fails_before_interleaved_control) {
+    websocket_protocol receiver;
+    feed_ok(receiver, masked_frame(0x01, "\xed"));
+    ASSERT_FALSE(receiver.next_event());
+    // ED A0 cannot start a Unicode scalar, even with more fragments to come.
+    feed_ok(receiver, masked_frame(0x00, "\xa0") + masked_frame(0x89, "ping"));
+    expect_error(receiver, 1007, websocket_termination::invalid_payload_data);
+    EXPECT_EQ(drain(receiver), "\x88\x02\x03\xef"sv);
+    expect_transport_end(receiver);
+}
+
 TEST(Ruvia, ws_ping_unsolicited_pong_and_wire_byte_accounting) {
     constexpr auto first_text = "first"sv, second_text = "second"sv, prior_text = "prior"sv, queued_text = "queued"sv;
     constexpr auto unsolicited = "\x93\x00"sv, ping_payload = "\xff\x00\x81\x2c\xfe"sv;
@@ -563,13 +684,172 @@ TEST(Ruvia, ws_frame_errors_entropy_termination_and_non_minimal_lengths) {
         }
     }
 
-    websocket_protocol nm_srv;
-    for (const auto wire : {"\x81\xfe\x00\x05\0\0\0\0hello"sv, "\x81\xff\0\0\0\0\0\0\0\x05\0\0\0\0hello"sv}) {
-        feed_ok(nm_srv, wire);
-        expect_message(nm_srv, "hello");
+    for (const auto wire : {"\x81\xfe\x00\x05\0\0\0\0hello"sv, "\x81\xff\0\0\0\0\0\0\0\x05\0\0\0\0hello"sv, "\x89\xfe\x00\x02\0\0\0\0hi"sv}) {
+        websocket_protocol server;
+        feed_ok(server, wire);
+        expect_error(server, 1002, websocket_termination::protocol_error);
+        EXPECT_EQ(drain(server), "\x88\x02\x03\xea"sv);
     }
-    feed_ok(nm_srv, "\x89\xfe\x00\x02\0\0\0\0hi"sv);
-    expect_ping(nm_srv, "hi");
+
+    // Stop at the first prefix that cannot encode a minimal length.
+    for (const auto header : {"\x82\x7e\x00\x7d"sv, "\x82\x7f\0\0\0\0\0\0"sv}) {
+        websocket_protocol client_rx({.role_ = websocket_protocol_role::client, .mask_key_generator_ = &zero_mask});
+        feed_ok(client_rx, header.substr(0, header.size() - 1));
+        ASSERT_FALSE(client_rx.next_event());
+        feed_ok(client_rx, header.substr(header.size() - 1));
+        expect_error(client_rx, 1002, websocket_termination::protocol_error);
+    }
+    websocket_protocol nonminimal({.role_ = websocket_protocol_role::client, .mask_key_generator_ = &zero_mask});
+    feed_ok(nonminimal, "\x82\x7f\0\0\0\0\0\0\xff\xff"sv);
+    expect_error(nonminimal, 1002, websocket_termination::protocol_error);
+
+    websocket_protocol minimal({.role_ = websocket_protocol_role::client, .mask_key_generator_ = &zero_mask});
+    feed_ok(minimal, "\x82\x7f\0\0\0\0\0\x01"sv);
+    ASSERT_FALSE(minimal.next_event());
+    feed_ok(minimal, "\0\0"sv);
+    ASSERT_FALSE(minimal.next_event());
+    EXPECT_EQ(minimal.needed_input_bytes(), 65536U);
+}
+
+TEST(Ruvia, ws_rejects_invalid_first_octet_without_waiting_for_length) {
+    for (const auto first : {"\x83"sv, "\x8b"sv, "\xa1"sv, "\xc2"sv, "\x09"sv, "\x80"sv}) {
+        websocket_protocol receiver;
+        feed_ok(receiver, first);
+        expect_error(receiver, 1002, websocket_termination::protocol_error);
+        EXPECT_EQ(drain(receiver), "\x88\x02\x03\xea"sv);
+        expect_transport_end(receiver);
+    }
+
+    websocket_protocol receiver({.compression_ = {.enabled_ = true}, .role_ = websocket_protocol_role::client, .mask_key_generator_ = &zero_mask});
+    feed_ok(receiver, "\x41"sv);
+    ASSERT_FALSE(receiver.next_event());
+    feed_ok(receiver, "\x00\x80"sv);
+    ASSERT_FALSE(receiver.next_event());
+    feed_ok(receiver, "\x01\x00"sv);
+    expect_message(receiver, "", websocket_opcode::text);
+    feed_ok(receiver, "\xc9"sv);
+    expect_error(receiver, 1002, websocket_termination::protocol_error);
+}
+
+TEST(Ruvia, ws_rejects_impossible_data_headers_before_payload) {
+    // No masking key, extended length or payload is needed to detect an
+    // orphan continuation or a second message inside a fragmented one.
+    for (const auto header : {"\x80\x81"sv, "\x00\xfe"sv, "\x82\xff\x80"sv}) {
+        websocket_protocol receiver;
+        feed_ok(receiver, header);
+        expect_error(receiver, 1002, websocket_termination::protocol_error);
+        EXPECT_EQ(drain(receiver), "\x88\x02\x03\xea"sv);
+    }
+
+    for (const bool split : {false, true}) {
+        for (const auto header : {"\x81\x7e"sv, "\x02\x01"sv, "\x80\x02"sv}) {
+            websocket_protocol receiver({.receive_message_limit_ = protocol_byte_limit::limited(3), .role_ = websocket_protocol_role::client, .mask_key_generator_ = &zero_mask});
+            feed_ok(receiver, "\x01\x02hi"sv);
+            if (split) {
+                ASSERT_FALSE(receiver.next_event());
+            }
+            feed_ok(receiver, header);
+            if (header == "\x80\x02"sv) {
+                expect_error(receiver, 1009, websocket_termination::message_too_large);
+            } else {
+                expect_error(receiver, 1002, websocket_termination::protocol_error);
+            }
+            EXPECT_EQ(receiver.bytes_received(), 4U);
+        }
+    }
+}
+
+TEST(Ruvia, ws_empty_fragment_still_requires_continuation_at_message_limit) {
+    websocket_protocol receiver({.receive_message_limit_ = protocol_byte_limit::limited(1)});
+    feed_ok(receiver, masked_frame(0x01, "") + masked_frame(0x00, "a") + masked_frame(0x89, "ping"));
+    expect_ping(receiver, "ping");
+    feed_ok(receiver, masked_frame(0x80, ""));
+    expect_message(receiver, "a");
+    feed_ok(receiver, masked_frame(0x01, "") + masked_frame(0x81, "b"));
+    expect_error(receiver, 1002, websocket_termination::protocol_error);
+}
+
+TEST(Ruvia, ws_control_header_rejects_fragmentation_and_one_byte_close) {
+    websocket_frame_header_bytes header{};
+    constexpr auto close = static_cast<std::uint8_t>(websocket_opcode::close);
+    for (const auto length : {0U, 2U, 125U}) {
+        ASSERT_EQ(encode_websocket_frame_header(header, close, length, {}), 2U);
+        EXPECT_EQ(header[1], static_cast<std::byte>(length));
+    }
+    const auto before = header;
+    EXPECT_EQ(encode_websocket_frame_header(header, close, 1, {}), 0U);
+    EXPECT_EQ(header, before);
+    for (const auto opcode : {websocket_opcode::close, websocket_opcode::ping, websocket_opcode::pong}) {
+        const auto bits = static_cast<std::uint8_t>(opcode);
+        EXPECT_FALSE(decode_websocket_frame_start(static_cast<std::byte>(bits), std::byte{0}, {}));
+        EXPECT_EQ(encode_websocket_frame_header(header, bits, 0, {.final_ = false}), 0U);
+        const auto first = static_cast<std::byte>(0x80U | bits);
+        EXPECT_TRUE(decode_websocket_frame_start(first, std::byte{0}, {}));
+        EXPECT_TRUE(decode_websocket_frame_start(first, std::byte{125}, {}));
+        EXPECT_EQ(decode_websocket_frame_start(first, std::byte{1}, {}).has_value(), opcode != websocket_opcode::close);
+        EXPECT_FALSE(decode_websocket_frame_start(first, std::byte{126}, {}));
+        EXPECT_FALSE(decode_websocket_frame_start(first, std::byte{0xff}, {.masking_ = websocket_frame_masking::masked}));
+    }
+
+    // Reject the header alone, without waiting for an impossible body or masking key.
+    for (const auto wire : {"\x88\x81"sv, "\x09\xfe"sv, "\x08\xff"sv, "\x0a\xfe"sv, "\x88\xff"sv, "\x89\xfe"sv, "\x8a\xff"sv}) {
+        websocket_protocol receiver;
+        feed_ok(receiver, wire);
+        expect_error(receiver, 1002, websocket_termination::protocol_error);
+        EXPECT_EQ(drain(receiver), "\x88\x02\x03\xea"sv);
+    }
+}
+
+TEST(Ruvia, ws_invalid_peer_close_stops_before_following_ping) {
+    // RFC 6455 §7.4.1: 1005, 1006 and 1015 are local-only status codes.
+    for (const auto payload : {"\x03\xed"sv, "\x03\xee"sv, "\x03\xf7"sv}) {
+        websocket_protocol receiver;
+        feed_ok(receiver, masked_frame(0x88, payload) + masked_frame(0x89, "ignored"));
+        expect_error(receiver, 1002, websocket_termination::protocol_error);
+        EXPECT_EQ(drain(receiver), "\x88\x02\x03\xea"sv);
+        expect_transport_end(receiver);
+    }
+
+    // A valid code followed by a truncated UTF-8 reason is a payload error.
+    websocket_protocol receiver;
+    feed_ok(receiver, masked_frame(0x88, "\x03\xe8\xe2\x82"sv) + masked_frame(0x89, "ignored"));
+    expect_error(receiver, 1007, websocket_termination::invalid_payload_data);
+    EXPECT_EQ(drain(receiver), "\x88\x02\x03\xef"sv);
+    expect_transport_end(receiver);
+}
+
+TEST(Ruvia, ws_client_rejects_server_use_of_mandatory_extension_close) {
+    // RFC 6455 §7.4.1: only the client can report a missing extension.
+    for (const bool already_closing : {false, true}) {
+        peer_pair p;
+        if (already_closing) {
+            close_ok(p.cli_, websocket_close_status::normal_closure);
+        }
+        feed_ok(p.cli_, "\x88\x02\x03\xf2\x89\x01p"sv);
+        expect_error(p.cli_, 1002, websocket_termination::protocol_error);
+        EXPECT_EQ(p.cli_.output_plan().disposition(), websocket_transport_disposition::end_transport);
+        const auto reply = drain(p.cli_);
+        ASSERT_EQ(reply.size(), 8U);  // One masked Close with just the status code.
+        feed_ok(p.srv_, reply);
+        expect_close(p.srv_, already_closing ? websocket_close_status::normal_closure : websocket_close_code(1002));
+        expect_transport_end(p.cli_);
+    }
+}
+
+TEST(Ruvia, ws_small_message_limit_allows_interleaved_full_size_ping) {
+    const std::string payload(125, 'p');
+    for (const bool client_sends : {false, true}) {
+        websocket_protocol sender({.role_ = client_sends ? websocket_protocol_role::client : websocket_protocol_role::server, .mask_key_generator_ = &zero_mask});
+        websocket_protocol receiver({.receive_message_limit_ = protocol_byte_limit::limited(2), .role_ = client_sends ? websocket_protocol_role::server : websocket_protocol_role::client, .mask_key_generator_ = &zero_mask});
+        send_relay(sender, receiver, websocket_opcode::text, "a", {.final_ = false});
+        EXPECT_FALSE(receiver.next_event());
+        send_relay(sender, receiver, websocket_opcode::ping, payload);
+        expect_ping(receiver, payload);
+        relay(receiver, sender);
+        expect_pong(sender, payload);
+        send_relay(sender, receiver, websocket_opcode::text, "b");
+        expect_message(receiver, "ab");
+    }
 }
 
 TEST(Ruvia, ws_limits_backpressure_and_input_compaction) {
@@ -633,6 +913,28 @@ TEST(Ruvia, ws_limits_backpressure_and_input_compaction) {
     }
 }
 
+TEST(Ruvia, ws_owned_input_rejects_frames_that_cannot_fit_after_backpressure) {
+    // A complete frame must fit before the owned buffer can make progress.
+    websocket_protocol receiver({.max_buffered_input_bytes_ = positive_size(8)});
+    feed_ok(receiver, masked_frame(0x82, "ab"));
+    expect_message(receiver, "ab", websocket_opcode::binary);
+    feed_ok(receiver, "\x82\x83"sv);
+    expect_error(receiver, 1009, websocket_termination::message_too_large);
+    EXPECT_EQ(drain(receiver), "\x88\x02\x03\xf1"sv);
+
+    // An incomplete extended length can fill the buffer before a payload
+    // length is known. A borrowed input can instead grow outside feed().
+    websocket_protocol short_header({.max_buffered_input_bytes_ = positive_size(2)});
+    feed_ok(short_header, "\x82\xfe"sv);
+    expect_error(short_header, 1009, websocket_termination::message_too_large);
+    http_io_buffer external;
+    websocket_protocol borrowed(external, {.max_buffered_input_bytes_ = positive_size(8)});
+    feed_ok(borrowed, "\x82\x83"sv);
+    ASSERT_FALSE(borrowed.next_event());
+    external.append("\0\0\0\0abc"sv);
+    expect_message(borrowed, "abc", websocket_opcode::binary);
+}
+
 TEST(Ruvia, ws_borrowed_output_slicing_and_partial_writes) {
     const auto probe = window_probe_prefix(512);
     for (const auto ack : {16U, 384U}) {
@@ -665,6 +967,40 @@ TEST(Ruvia, ws_borrowed_output_slicing_and_partial_writes) {
     peer_in.append(drain(proto));
     expect_message(peer, "hello");
     expect_pong(peer, "p");
+}
+
+TEST(Ruvia, ws_deflate_validates_padding_only_after_final_blocks) {
+    // RFC 7692 §7.2.3.4: "Hello" ends two bits into the seventh octet.
+    // Its six padding bits must be zero. In contrast the five ignored bits
+    // inside the next stored-block header may be set (RFC 1951 §3.2.4).
+    constexpr auto hello = "\xf3\x48\xcd\xc9\xc9\x07"sv;
+    std::unique_ptr<websocket_deflate_decoder> shared_decoder;
+    const websocket_deflate_codec_provider provider{
+        .acquire_decoder_ = [](void* ctx) noexcept {
+        return std::move(*static_cast<std::unique_ptr<websocket_deflate_decoder>*>(ctx));
+    },
+        .release_decoder_ = [](void* ctx, std::unique_ptr<websocket_deflate_decoder> dec) noexcept {
+        auto& slot = *static_cast<std::unique_ptr<websocket_deflate_decoder>*>(ctx);
+        if (!slot) {
+            slot = std::move(dec);
+        }
+    },
+        .context_ = &shared_decoder,
+    };
+    for (const bool shared : {false, true}) {
+        websocket_protocol receiver({.compression_ = {.enabled_ = true, .client_no_context_takeover_ = shared}, .shared_deflate_ = shared ? provider : websocket_deflate_codec_provider{}});
+        feed_ok(receiver, masked_frame(0x41, hello) + masked_frame(0x89, "ping") + masked_frame(0x80, "\x00\xf8"sv));
+        expect_ping(receiver, "ping");
+        EXPECT_EQ(drain(receiver), "\x8a\x04ping"sv);
+        expect_message(receiver, "Hello", websocket_opcode::text);
+        if (!shared) {
+            feed_ok(receiver, masked_frame(0xc1, "\xf2\x00\x11\x00\x00"sv));
+            expect_message(receiver, "Hello", websocket_opcode::text);
+        }
+        feed_ok(receiver, masked_frame(0x41, hello) + masked_frame(0x80, "\x04\x00"sv));
+        expect_error(receiver, 1002, websocket_termination::protocol_error);
+        EXPECT_EQ(drain(receiver), "\x88\x02\x03\xea"sv);
+    }
 }
 
 TEST(Ruvia, ws_receive_storage_budget_and_deflate_windows) {

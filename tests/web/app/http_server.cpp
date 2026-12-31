@@ -353,10 +353,7 @@ ruvia::task<void> run_utf8_target_policy(asio::io_context& io, const ruvia::work
         loop,
         {.request_stream_ = [&](ruvia::request_stream& s) -> ruvia::task<void> {
         if (s.request().target() == redir_src) {
-            ruvia::http_response redir;
-            redir.status(ruvia::http_status::found);
-            redir.header("Location", redir_dst);
-            s.response().set(std::move(redir));
+            s.response().set(ruvia::response::redirect({.location_ = redir_dst}));
         } else {
             s.response().set(ruvia::response::text(std::string(s.request().target())));
         }
@@ -376,12 +373,12 @@ ruvia::task<void> run_utf8_target_policy(asio::io_context& io, const ruvia::work
             try {
                 auto r1 = unwrap_client(co_await cli.executor().get(utf8_target).send());
                 EXPECT_TRUE(r1.status() == ruvia::http_status::ok && co_await read_response_text(r1) == utf8_target);
-                if (!proto.http2_) {
-                    auto rr = unwrap_client(co_await cli.executor().get(redir_src).redirects(2).send());
-                    EXPECT_TRUE(rr.status() == ruvia::http_status::ok && co_await read_response_text(rr) == redir_dst);
-                } else {
+                if (proto.http2_) {
                     EXPECT_EQ(r1.protocol_version(), ruvia::http_protocol_version::http2);
                 }
+                auto rr = unwrap_client(co_await cli.executor().get(redir_src).redirects(2).send());
+                EXPECT_EQ(rr.status(), ruvia::http_status::ok);
+                EXPECT_EQ(co_await read_response_text(rr), "/%E7%9B%AE%E6%A0%87/%5Bv2%5D?ok=1");
             } catch (...) {
                 inner = std::current_exception();
             }
@@ -407,6 +404,11 @@ ruvia::task<void> run_worker_only_blocking_cancellation(asio::io_context& io, co
                 return 1;
             }, static_cast<ruvia::blocking_cancellation>(99)),
                 std::invalid_argument);
+            ruvia::stop_source user;
+            auto pending = c.run_blocking_joined([] {}, {.stop_token_ = user.token()});
+            user.request_stop();
+            EXPECT_EQ((co_await std::move(pending)).status(), ruvia::blocking_status::cancelled);
+            EXPECT_FALSE(c.stop_token().stop_requested());
             (void)co_await c.response().stream().commit();
             const auto cb = c.stop_token().register_callback([&]() noexcept {
                 if (worker.is_current()) {
@@ -437,14 +439,15 @@ ruvia::task<void> run_worker_only_blocking_cancellation(asio::io_context& io, co
         if (s.request().path() == "/ctx-disconnect") {
             co_await routes.dispatch(s);
         } else if (s.request().path() == "/worker-stop") {
+            ruvia::stop_source user;
             const auto res = co_await s.run_blocking([&] {
                 (void)worker.post([&] {
                     shut_entered.notify();
                 });
                 rel_shut.acquire();
                 return 99;
-            }, ruvia::blocking_cancellation::worker_only);
-            shut_saw_stop.store(s.worker_stop_token().stop_requested() && res.status() == ruvia::blocking_status::cancelled, std::memory_order_release);
+            }, ruvia::blocking_cancellation::worker_only, {.stop_token_ = user.token()});
+            shut_saw_stop.store(s.worker_stop_token().stop_requested() && !user.stop_requested() && res.status() == ruvia::blocking_status::cancelled, std::memory_order_release);
             shut_cancelled.notify();
         } else {
             s.response().set(ruvia::response::text("ok"));
@@ -555,7 +558,7 @@ TEST(Ruvia, independent_server_discarded_cold_addition_and_rejected_handoff_sock
     auto att2 = ruvia::worker_attachment(io2);
     asio::ip::tcp::acceptor acc(io2, {asio::ip::address_v4::loopback(), 0});
     const auto ep = acc.local_endpoint();
-    ruvia::listen_config inh{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = ep.port()}, .inherited_sockets_ = ruvia::listener_sockets{.http_ = {acc.release()}}};
+    ruvia::listen_config inh{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = ep.port(), .dispatch_ = ruvia::http_dispatch::request_stream}, .inherited_sockets_ = ruvia::listener_sockets{.http_ = {acc.release()}}};
     ruvia::http_server server(att2.worker(), {.request_stream_ = &answer});
     server.append_listener(inh);
     EXPECT_THROW((void)server.add_connection_service(inh), std::invalid_argument);

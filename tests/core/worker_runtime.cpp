@@ -11,8 +11,8 @@
 #include <semaphore>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -27,7 +27,6 @@
 
 #include "core/handoff_fixture.h"
 #include "ruvia/asio_bridge.h"
-#include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/worker_pool.h"
 #include "ruvia/worker_ref.h"
@@ -227,6 +226,86 @@ TEST(Ruvia, worker_runtime_reentrant_hook_control_and_cold_drain_contracts) {
         runtime.join();
         EXPECT_TRUE(shutdowns == 1 && comp_ok && shut_ok && self_join_err && lifetime.expired() && runtime.state() == state::stopped);
     }
+}
+
+TEST(Ruvia, worker_runtime_early_finalize_waits_for_loop_retirement) {
+    ruvia::worker_runtime runtime;
+    const auto worker = runtime.worker();
+    ruvia::worker_signal release(worker);
+    auto root = worker.submit([](ruvia::worker_signal& gate) -> ruvia::task<int> {
+        co_await gate.wait();
+        co_return 42;
+    }(release))
+                    .take_value();
+    auto stop = worker.on_stop([&worker, &release]() -> ruvia::task<void> {
+        EXPECT_TRUE(worker.defer_cleanup([&release] {
+            release.notify();
+        }));
+        co_return;
+    });
+    std::vector<int> phases;
+    runtime.configure({
+        .stop_admission_ = [&root, &stop, &phases]() noexcept {
+        EXPECT_TRUE(root.ready() && !stop.registered());
+        phases.push_back(1);
+    },
+        .finalize_ = [&phases]() noexcept {
+        phases.push_back(2);
+    },
+        .shutdown_ = [&phases]() noexcept {
+        phases.push_back(3);
+    },
+    });
+    runtime.finalize();
+    runtime.finalize();
+    runtime.join();
+    EXPECT_EQ(phases, (std::vector<int>{1, 2, 3}));
+    EXPECT_EQ(std::move(root).take_value(), 42);
+}
+
+TEST(Ruvia, worker_runtime_control_move_can_request_stop_without_blocking_the_owner) {
+    struct control_state final {
+        ruvia::worker_runtime runtime_;
+        std::binary_semaphore progressed_{0};
+        bool armed_{false};
+        bool ran_{false};
+    } control;
+    struct stop_on_move final {
+        explicit stop_on_move(control_state& state_value) noexcept :
+            state_(state_value) {}
+        stop_on_move(stop_on_move&& other) noexcept :
+            state_(other.state_) {
+            if (std::exchange(state_.armed_, false)) {
+                auto& runtime = state_.runtime_;
+                runtime.finalize();
+                EXPECT_THROW(runtime.join(), std::logic_error);
+                asio::post(ruvia::asio_context(runtime), [state = &state_] {
+                    state->progressed_.release();
+                });
+                EXPECT_TRUE(state_.progressed_.try_acquire_for(std::chrono::seconds(2)));
+            }
+        }
+        void operator()() const {
+            state_.ran_ = state_.runtime_.worker().is_current();
+        }
+        control_state& state_;
+    };
+    auto& runtime = control.runtime_;
+    runtime.configure({.stop_admission_ = [&control]() noexcept {
+        EXPECT_TRUE(control.ran_);
+    }});
+    ruvia::move_only_function<void()> command = stop_on_move(control);
+    EXPECT_FALSE(runtime.post_control(std::move(command)));
+    ASSERT_TRUE(command);
+    ASSERT_TRUE(runtime.start());
+    control.armed_ = true;
+    EXPECT_TRUE(runtime.post_control(std::move(command)));
+    runtime.finalize();
+    runtime.join();
+    EXPECT_TRUE(control.ran_);
+    ruvia::move_only_function<void()> refused = [] {};
+    EXPECT_FALSE(runtime.post_control(std::move(refused)));
+    EXPECT_TRUE(refused);
 }
 
 TEST(Ruvia, worker_runtime_drains_accepted_work_and_defer_resume_fifo) {
@@ -1035,29 +1114,38 @@ TEST(Ruvia, worker_runtime_failure_hook_and_retained_loop_handle_lifetime_safe) 
         EXPECT_TRUE(rt->fail(std::make_exception_ptr(std::runtime_error("self-destruct"))));
         EXPECT_TRUE(calls.load() == 1 && rt == nullptr && survived && obs.expired());
     }
-    // 2. Retained worker_ref routes late report_failure via unhandled_failure_sink.
-    {
-        static std::atomic<int> late_reports{0};
-        const auto prev = ruvia::set_unhandled_failure_sink([](std::string_view ctx, std::string_view) noexcept {
-            if (ctx == "invalid worker failure") {
-                ++late_reports;
-            }
-        });
-        struct restorer final {
-            ruvia::unhandled_failure_sink prev_;
-            ~restorer() {
-                ruvia::set_unhandled_failure_sink(prev_);
-            }
-        } restore{prev};
-        late_reports.store(0);
-        auto rt = std::make_unique<ruvia::worker_runtime>();
-        configure_ready(*rt);
-        ruvia::worker_ref worker = rt->worker();
-        ASSERT_TRUE(rt->start() && rt->wait_until_ready());
-        rt.reset();
-        EXPECT_EQ(late_reports.load(), 0);
-        worker.report_failure(std::make_exception_ptr(std::runtime_error("late loop failure")));
-        EXPECT_EQ(late_reports.load(), 1);
+    // 2. Both owner types detach the endpoint without invalidating retained handles.
+    for (const bool pooled : {false, true}) {
+        ruvia::worker_ref worker;
+        if (pooled) {
+            ruvia::worker_pool pool({.worker_count_ = 1});
+            worker = pool.worker(0);
+            ASSERT_NE(worker.blocking_pool(), nullptr);
+        } else {
+            ruvia::worker_runtime runtime;
+            worker = std::as_const(runtime).worker();
+            ASSERT_TRUE(runtime.start());
+        }
+        EXPECT_FALSE(worker.valid() || worker.accepting());
+        EXPECT_EQ(worker.id(), 0U);
+        EXPECT_EQ(worker.blocking_pool(), nullptr);
+        EXPECT_THROW((void)ruvia::asio_context(worker), std::logic_error);
+        EXPECT_THROW((void)ruvia::asio_executor(worker), std::logic_error);
+        EXPECT_THROW((void)worker.on_stop([]() -> ruvia::task<void> {
+            co_return;
+        }),
+            std::logic_error);
+        ruvia::move_only_function<void()> cleanup = [] {};
+        EXPECT_FALSE(worker.defer_cleanup(std::move(cleanup)));
+        EXPECT_TRUE(cleanup);
+        auto refused = worker.submit([]() -> ruvia::task<int> {
+            co_return 7;
+        }());
+        ASSERT_EQ(refused.status(), ruvia::post_status::stopping);
+        ruvia::worker_runtime recovery;
+        auto root = recovery.worker().submit(std::move(refused).take_rejected()).take_value();
+        recovery.join();
+        EXPECT_EQ(std::move(root).take_value(), 7);
     }
     // 3. runtime.worker() does not create a reference cycle past retirement.
     {

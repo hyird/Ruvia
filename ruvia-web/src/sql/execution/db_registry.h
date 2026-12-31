@@ -82,7 +82,7 @@ class db_registry final {
 public:
     using pool_owner_type = db_client_runtime::pool_owner_type;
 
-    db_registry(asio::io_context& io_context, const worker_ref& worker_value, std::span<const db_definition> databases, redis_registry* redis = nullptr);
+    db_registry(asio::io_context& io_context, const worker_ref& worker_value, std::span<const db_definition> databases, const named_capability_index& aliases RUVIA_LIFETIMEBOUND, redis_registry* redis = nullptr);
     ~db_registry();
 
     db_registry(const db_registry&) = delete;
@@ -119,7 +119,7 @@ private:
 
     worker_ref worker_;
     std::vector<entry_type> entries_;
-    named_capability_index alias_index_;
+    const named_capability_index& alias_index_;
 #ifdef RUVIA_ENABLE_REDIS
     mutable capability_scope cache_scope_;
 #endif

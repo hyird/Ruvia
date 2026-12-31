@@ -217,8 +217,7 @@ private:
 // formatting facet returned by middleware `context::response()`.
 class context_response final {
 public:
-    // 将独立响应移入 context；替换丢弃旧响应全部字段。
-    // next() 在 set() 后启动是控制流错误；已提交后不得替换。
+    // 路由可在提交前替换缓冲响应；原始请求回调只能选择一次。
     void set(http_response&& response) const;
 
     // 明确后处理已 set() 的缓冲响应；尚无响应或已提交时修改抛 logic_error。
@@ -231,7 +230,6 @@ public:
         return context_response_overrides(*owner_);
     }
 
-    // 只读观察已选择的缓冲响应（不包含尚待应用的 overrides）；没有响应则为 nullptr。
     [[nodiscard]] const http_response* current() const noexcept;
     [[nodiscard]] bool committed() const noexcept;
 
@@ -239,9 +237,13 @@ public:
     [[nodiscard]] task<http_response> static_file(const static_root_snapshot& root, static_file_response_options options, response_options head = {}) const;
     task<http_response> static_file(const static_root_snapshot&&, static_file_response_options, response_options = {}) const = delete;
 
-    [[nodiscard]] task<http_response> invoke_error(http_status_code status, response_options extra = {}) const;
+    [[nodiscard]] task<http_response> invoke_error(http_status_code status, response_options extra = {}) const {
+        return invoke_error(http_error_view{.status_ = status}, extra);
+    }
     [[nodiscard]] task<http_response> invoke_error(http_error_view info, response_options extra = {}) const;
-    [[nodiscard]] task<void> respond_error(http_status_code status, response_options extra = {}) const;
+    [[nodiscard]] task<void> respond_error(http_status_code status, response_options extra = {}) const {
+        return respond_error(http_error_view{.status_ = status}, extra);
+    }
     [[nodiscard]] task<void> respond_error(http_error_view info, response_options extra = {}) const;
     [[nodiscard]] task<http_response> invoke_not_found() const;
     [[nodiscard]] task<void> respond_not_found() const;
@@ -329,11 +331,11 @@ private:
     friend class buffered_context;
     friend class buffered_context_response;
     friend class stream_context;
+    friend class stream_context_response;
     friend class context_body;
     friend class context_transport;
     friend class http_context_transport;
     friend class context_response;
-    friend class stream_context_response;
     friend class request_stream;
     friend class request_stream_response;
     friend class upgraded_context;
@@ -407,7 +409,6 @@ private:
     [[nodiscard]] detail::response_stream_channel& stage_stream_head(const response_options& head);
     void set_response_checked(http_response&& response);
 
-    [[nodiscard]] task<http_response> not_found_task();
     [[nodiscard]] task<dispatch_response> dispatch_task(std::string method, std::string target, outbound_bytes body, detail::http_field_snapshot headers, operation_options options);
 
     [[nodiscard]] detail::context_services& runtime_services() noexcept;

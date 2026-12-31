@@ -48,7 +48,7 @@ public:
 
 private:
     struct impl_type;
-    std::shared_ptr<impl_type> impl_;
+    std::unique_ptr<impl_type> impl_;
 };
 
 }  // namespace ruvia

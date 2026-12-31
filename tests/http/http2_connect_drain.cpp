@@ -183,6 +183,39 @@ TEST(Ruvia, http2_connect_data_before_accept_is_held_and_delivered_as_tunnel_dat
     }
 }
 
+TEST(Ruvia, http2_websocket_negotiation_owns_offer_fields) {
+    auto client = websocket_client_connection();
+    const ruvia::websocket_client_negotiation negotiation({});
+    for (const auto& extra : {ruvia::http_header_view{"Sec-WebSocket-Protocol", "chat"}, ruvia::http_header_view{"sec-websocket-extensions", "permessage-deflate"}}) {
+        const std::array fields{extra};
+        EXPECT_TRUE(rejected_with(client.submit_websocket_request_head(negotiation, "https", "example.test", "/ws", fields), ruvia::http_submit_status::invalid_message));
+    }
+
+    // The generic API still accepts a complete application-supplied offer.
+    constexpr std::array fields{ruvia::http_header_view{"sec-websocket-version", "13"}, ruvia::http_header_view{"sec-websocket-protocol", "chat"}};
+    ASSERT_EQ(client.submit_request_head({.method_ = "CONNECT", .protocol_ = "websocket", .authority_ = "example.test", .target_ = "/ws", .headers_ = fields}).value(), 1U);
+}
+
+TEST(Ruvia, http2_masque_failure_cancels_only_the_proxy_request) {
+    http2_pair peers;
+    const auto id = peers.send_request({.method_ = "CONNECT", .protocol_ = "connect-udp", .authority_ = "proxy.test", .target_ = "/udp"});
+    drain_events(peers.server_);
+    const auto other = peers.send_request();
+    drain_events(peers.server_);
+
+    const auto wire = make_frame(ruvia::http2_frame_type::headers, flag_end_headers, id, status_block("103")) +
+        make_frame(ruvia::http2_frame_type::headers, flag_end_headers, id, status_block("403")) +
+        make_frame(ruvia::http2_frame_type::data, 0, id, "late") +
+        make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, other, status_block("200"));
+    const auto fed = feed_and_log(peers.client_, wire);
+    ASSERT_EQ(fed.status_, ruvia::http2_feed_status::accepted);
+    ASSERT_EQ(fed.log_.sequence_, "IHCHE");
+    EXPECT_EQ(fed.log_.closes_.front().stream_id(), id);
+    EXPECT_EQ(fed.log_.closes_.front().error(), ruvia::http2_error_code::cancel);
+    EXPECT_EQ(fed.log_.responses_.back().stream_id_, other);
+    EXPECT_EQ(ruvia::test::drain_output(peers.client_), rst_stream_frame(id, ruvia::http2_error_code::cancel));
+}
+
 TEST(Ruvia, http2_tunnel_headers_retry_after_peer_limit_change) {
     for (const bool websocket : {false, true}) {
         http2_pair peers;
@@ -468,7 +501,8 @@ TEST(Ruvia, http2_client_descending_goaway_retries_only_unprocessed_requests) {
 }
 
 TEST(Ruvia, http2_enable_connect_protocol_and_connect_content_length_rules) {
-    // 1. RFC 8441 §3: client may withdraw ENABLE_CONNECT_PROTOCOL; server may not; 2 fails both; disabled server rejects extended CONNECT.
+    // 1. RFC 8441 §3: client settings have no effect on the server; the
+    // client rejects withdrawal by the server. Both reject invalid values.
     {
         auto server = server_without_preface();
         ASSERT_EQ(feed_wire(server, opening_wire() + settings_frame(setting_payload(ruvia::http2_setting_id::enable_connect_protocol, 1)) + settings_frame(setting_payload(ruvia::http2_setting_id::enable_connect_protocol, 0)) + make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, 1, request_block("GET", "/"))), ruvia::http2_feed_status::accepted);
@@ -486,15 +520,16 @@ TEST(Ruvia, http2_enable_connect_protocol_and_connect_content_length_rules) {
         EXPECT_FALSE(take_request_head(disabled).has_value());
         EXPECT_TRUE(disabled.stream_aborted(1));
     }
-    // 2. CONNECT accepts CL: 0 and resets nonzero CL; WebSocket accepts CL: 0 and early DATA(END_STREAM).
+    // Plain CONNECT and WebSocket allow CL: 0; Capsule Protocol forbids even zero.
     for (const std::string_view protocol : {std::string_view{}, std::string_view{"connect-udp"}}) {
         for (const std::string_view len : {std::string_view{"0"}, std::string_view{"3"}}) {
             auto server = server_without_preface();
             auto block = connect_block(protocol);
             ruvia::test::hpack_encoder::encode_header(block, "content-length", len);
             ASSERT_EQ(feed_wire(server, opening_wire() + make_frame(ruvia::http2_frame_type::headers, flag_end_headers, 1, block)), ruvia::http2_feed_status::accepted);
-            EXPECT_EQ(take_request_head(server).has_value(), len == "0");
-            EXPECT_EQ(has_frame(take_frames(server), ruvia::http2_frame_type::rst_stream, 1), len != "0");
+            const bool accepted = protocol.empty() && len == "0";
+            EXPECT_EQ(take_request_head(server).has_value(), accepted);
+            EXPECT_EQ(has_frame(take_frames(server), ruvia::http2_frame_type::rst_stream, 1), !accepted);
         }
     }
     const std::string_view ws_close("\x88\x82\x00\x00\x00\x00\x03\xe8", 8);
@@ -657,13 +692,14 @@ TEST(Ruvia, http2_request_pseudo_headers_preserve_wire_order_hpack_and_moves) {
 }
 
 TEST(Ruvia, http2_request_path_non_http_and_target_policy_rules) {
-    // 1. Non-HTTP(S) schemes allow opaque & empty :path; invalid extended CONNECT paths fail.
+    // 1. A non-HTTP(S) scheme allows an empty path component, not a relative path.
     {
-        auto server = ruvia::http2_connection::server();
-        ASSERT_EQ(feed_wire(server, opening_wire() + make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, 1, encode_headers({{":method", "GET"}, {":scheme", "custom"}, {":authority", "example.test"}, {":path", "opaque-path"}}))), ruvia::http2_feed_status::accepted);
-        EXPECT_EQ(take_request_head(server)->request_view().path_, "opaque-path");
-
         http2_pair peers;
+        EXPECT_EQ(peers.client_.submit_request_head({.scheme_ = "custom", .authority_ = "example.test", .target_ = "relative"}).error(), ruvia::http_submit_status::invalid_message);
+        (void)peers.send_request({.scheme_ = "custom", .authority_ = "example.test", .target_ = "?q=value"});
+        const auto query_head = take_request_head(peers.server_);
+        ASSERT_TRUE(query_head);
+        EXPECT_EQ(query_head->request_view().path_, "?q=value");
         (void)peers.send_request({.scheme_ = "custom", .authority_ = "example.test", .target_ = ""});
         const auto empty_path_head = take_request_head(peers.server_);
         ASSERT_TRUE(empty_path_head.has_value());
@@ -672,8 +708,9 @@ TEST(Ruvia, http2_request_path_non_http_and_target_policy_rules) {
         (void)peers.send_request({.method_ = "CONNECT", .protocol_ = "example", .scheme_ = "custom", .authority_ = "example.test", .target_ = ""});
         const auto ext = take_request_head(peers.server_);
         ASSERT_TRUE(ext && ext->snapshot().connect_pending_ && ext->request_view().path_.empty());
+        EXPECT_EQ(peers.client_.submit_request_head({.method_ = "CONNECT", .protocol_ = "connect-udp", .scheme_ = "custom", .authority_ = "example.test", .target_ = "?h=host&p=53"}).error(), ruvia::http_submit_status::invalid_message);
     }
-    for (const auto& [proto, scheme, path] : std::array<std::tuple<std::string_view, std::string_view, std::optional<std::string_view>>, 3>{{{"example", "custom", std::nullopt}, {"example", "https", ""}, {"websocket", "custom", ""}}}) {
+    for (const auto& [proto, scheme, path] : std::array<std::tuple<std::string_view, std::string_view, std::optional<std::string_view>>, 4>{{{"example", "custom", std::nullopt}, {"example", "https", ""}, {"websocket", "custom", ""}, {"connect-ip", "custom", "?target=*"}}}) {
         auto server = server_without_preface();
         auto block = encode_headers({{":method", "CONNECT"}, {":protocol", proto}, {":scheme", scheme}, {":authority", "example.test"}});
         if (path) {
@@ -708,7 +745,8 @@ TEST(Ruvia, http2_request_path_non_http_and_target_policy_rules) {
         EXPECT_FALSE(feed_req(policy::strict_rfc3986, "GET", "https", bad).has_value()) << bad;
     }
     EXPECT_EQ(feed_req(policy::strict_rfc3986, "OPTIONS", "https", "*"), "*");
-    EXPECT_EQ(feed_req(policy::strict_rfc3986, "GET", "custom", "?q=value"), "?q=value");
+    EXPECT_FALSE(feed_req(policy::strict_rfc3986, "GET", "custom", "relative"));
+    EXPECT_EQ(feed_req(policy::strict_rfc3986, "GET", "custom", "//nested"), "//nested");
     EXPECT_EQ(feed_req(policy::proxy_preserve_utf8, "GET", "https", utf8_path), utf8_path);
     for (const std::string_view bad : {"relative", "/a b", "/a#frag", "/%00", "/\x80", "/\xE2\x82"}) {
         EXPECT_FALSE(feed_req(policy::proxy_preserve_utf8, "GET", "https", bad).has_value()) << bad;
@@ -717,6 +755,146 @@ TEST(Ruvia, http2_request_path_non_http_and_target_policy_rules) {
     EXPECT_TRUE(ruvia::http2_connection::client({.settings_ = {.request_target_policy_ = policy::proxy_preserve_utf8}}).submit_request_head({.authority_ = "example.test", .target_ = utf8_path}).has_value());
     EXPECT_THROW((void)ruvia::http2_connection::server({.settings_ = {.request_target_policy_ = static_cast<policy>(99)}}), std::invalid_argument);
     EXPECT_THROW((void)ruvia::http2_connection::client({.settings_ = {.request_target_policy_ = static_cast<policy>(99)}}), std::invalid_argument);
+}
+
+TEST(Ruvia, http2_request_authority_respects_scheme_and_path_in_both_directions) {
+    http2_pair peers;
+    for (const std::string_view scheme : {"ws", "WsS"}) {
+        EXPECT_TRUE(rejected_with(peers.client_.submit_request_head({.scheme_ = scheme, .authority_ = "user@example.test"}), ruvia::http_submit_status::invalid_message));
+        EXPECT_TRUE(rejected_with(peers.client_.submit_request_head({.scheme_ = scheme}), ruvia::http_submit_status::invalid_message));
+    }
+    EXPECT_TRUE(rejected_with(peers.client_.submit_request_head({.scheme_ = "custom", .target_ = "//nested"}), ruvia::http_submit_status::invalid_message));
+    EXPECT_EQ(peers.send_request({.scheme_ = "custom", .authority_ = "user@example.test", .target_ = "//nested"}), 1U);
+    const auto head = take_request_head(peers.server_);
+    ASSERT_TRUE(head);
+    EXPECT_EQ(head->authority(), "user@example.test");
+
+    std::uint32_t id = 3;
+    for (const auto& block : {encode_headers({{":method", "GET"}, {":authority", "user@example.test"}, {":scheme", "WSS"}, {":path", "/"}}), encode_headers({{":method", "GET"}, {":scheme", "ws"}, {":path", "/"}, {"host", ""}}), encode_headers({{":method", "GET"}, {":scheme", "custom"}, {":path", "//nested"}})}) {
+        ASSERT_EQ(feed_wire(peers.server_, make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, id, block)), ruvia::http2_feed_status::accepted);
+        EXPECT_FALSE(take_request_head(peers.server_));
+        EXPECT_EQ(ruvia::test::drain_output(peers.server_), rst_stream_frame(id, ruvia::http2_error_code::protocol_error));
+        id += 2;
+    }
+    const auto host_only = encode_headers({{":method", "GET"}, {":scheme", "ws"}, {":path", "?q=1"}, {"host", "example.test"}});
+    ASSERT_EQ(feed_wire(peers.server_, make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, id, host_only)), ruvia::http2_feed_status::accepted);
+    const auto fallback = take_request_head(peers.server_);
+    ASSERT_TRUE(fallback);
+    EXPECT_EQ(fallback->authority(), "example.test");
+    EXPECT_EQ(fallback->path(), "?q=1");
+}
+
+TEST(Ruvia, http2_ftp_requires_a_host_but_preserves_userinfo_outside_host_fields) {
+    http2_pair peers({.enable_push_ = true});
+    EXPECT_TRUE(rejected_with(peers.client_.submit_request_head({.scheme_ = "ftp"}), ruvia::http_submit_status::invalid_message));
+    EXPECT_TRUE(rejected_with(peers.client_.submit_request_head({.scheme_ = "FtP", .authority_ = "user@:21"}), ruvia::http_submit_status::invalid_message));
+    const auto id = peers.send_request({.scheme_ = "ftp", .authority_ = "user@example.test"});
+    ASSERT_EQ(id, 1U);
+    const auto head = take_request_head(peers.server_);
+    ASSERT_TRUE(head);
+    const auto request = head->build_request();
+    EXPECT_EQ(request.authority(), "user@example.test");
+    EXPECT_FALSE(request.header("host"));
+
+    const auto pushed = peers.server_.submit_push_request(id, {.scheme_ = "ftp", .authority_ = "user@example.test", .target_ = "/file"});
+    ASSERT_TRUE(pushed);
+    const auto promised = pushed->build_request();
+    EXPECT_EQ(promised.authority(), "user@example.test");
+    EXPECT_FALSE(promised.header("host"));
+    peers.to_client();
+    EXPECT_EQ(drain_log(peers.client_).sequence_, "P");
+
+    // The host requirement also applies when :authority precedes :scheme.
+    const auto block = encode_headers({{":method", "GET"}, {":authority", "user@"}, {":scheme", "FTP"}, {":path", "/"}});
+    ASSERT_EQ(feed_wire(peers.server_, make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, 3, block)), ruvia::http2_feed_status::accepted);
+    EXPECT_FALSE(take_request_head(peers.server_));
+    EXPECT_EQ(ruvia::test::drain_output(peers.server_), rst_stream_frame(3, ruvia::http2_error_code::protocol_error));
+}
+
+TEST(Ruvia, http2_generated_optional_authority_cannot_be_conveyed_by_host_alone) {
+    http2_pair peers;
+    constexpr std::array fields{ruvia::http_header_view{"host", "example.test"}};
+    const auto missing = peers.client_.submit_request_head({.scheme_ = "custom", .target_ = "/item", .headers_ = fields});
+    ASSERT_FALSE(missing);
+    EXPECT_EQ(missing.error(), ruvia::http_submit_status::invalid_message);
+
+    (void)peers.send_request({.scheme_ = "custom", .authority_ = "example.test", .target_ = "/item", .headers_ = fields});
+    const auto head = take_request_head(peers.server_);
+    ASSERT_TRUE(head);
+    EXPECT_EQ(request_header(*head, "host"), "example.test");
+}
+
+TEST(Ruvia, http2_generated_request_without_authority_budgets_and_sends_empty_host) {
+    http2_pair peers;
+    const ruvia::http_request_head_view request{.method_ = "OPTIONS", .target_ = "*"};
+    constexpr std::uint32_t limit = 4U * 32U + std::string_view(":methodOPTIONS:schemehttps:path*host").size();
+    apply_peer_header_limit(peers.client_, limit - 1);
+    EXPECT_TRUE(rejected_with(peers.client_.submit_request_head(request), ruvia::http_submit_status::invalid_message));
+    apply_peer_header_limit(peers.client_, limit);
+    EXPECT_EQ(peers.send_request(request), 1U);
+    const auto head = take_request_head(peers.server_);
+    ASSERT_TRUE(head);
+    EXPECT_EQ(request_header(*head, "host"), "");
+    EXPECT_TRUE(head->authority().empty());
+    EXPECT_EQ(head->pseudo_header_order().size(), 3U);
+}
+
+TEST(Ruvia, http2_settings_validate_overwritten_values_before_acknowledging) {
+    using id = ruvia::http2_setting_id;
+    using error = ruvia::http2_error_code;
+    using status = ruvia::http2_feed_status;
+    struct setting_case final {
+        id name_;
+        std::uint32_t first_;
+        std::uint32_t last_;
+        error error_;
+    };
+    for (const auto& entry : std::array{
+             setting_case{id::enable_push, 1, 0, error::protocol_error},
+             setting_case{id::max_frame_size, 16383, 16384, error::protocol_error},
+             setting_case{id::initial_window_size, 0x80000000U, 65535, error::flow_control_error},
+             setting_case{id::enable_connect_protocol, 1, 0, error::protocol_error},
+             setting_case{id::no_rfc7540_priorities, 2, 1, error::protocol_error},
+         }) {
+        auto client = client_without_preface();
+        const auto wire = settings_frame(setting_payload(entry.name_, entry.first_) + setting_payload(entry.name_, entry.last_));
+        for (std::size_t i = 0; i + 1 < wire.size(); ++i) {
+            ASSERT_EQ(feed_wire(client, std::string_view(wire).substr(i, 1)), status::accepted);
+        }
+        EXPECT_EQ(feed_wire(client, std::string_view(wire).substr(wire.size() - 1)), status::protocol_failure);
+        EXPECT_EQ(client.connection_error(), entry.error_);
+        EXPECT_FALSE(client.peer_settings());
+        const auto frames = take_frames(client);
+        EXPECT_TRUE(has_frame(frames, ruvia::http2_frame_type::goaway, 0));
+        EXPECT_FALSE(has_frame(frames, ruvia::http2_frame_type::settings, 0));
+    }
+
+    // The last entry restores the previous frame's value, but the
+    // intermediate change is still processed (RFC 9113 §6.5.3).
+    for (const auto name : {id::enable_connect_protocol, id::no_rfc7540_priorities}) {
+        auto client = client_without_preface();
+        const auto enabled = setting_payload(name, 1);
+        ASSERT_EQ(feed_wire(client, settings_frame(enabled)), status::accepted);
+        (void)take_frames(client);
+        EXPECT_EQ(feed_wire(client, settings_frame(setting_payload(name, 0) + enabled)), status::protocol_failure);
+        EXPECT_EQ(client.connection_error(), error::protocol_error);
+        EXPECT_FALSE(has_frame(take_frames(client), ruvia::http2_frame_type::settings, 0));
+    }
+
+    // A valid intermediate value can still overflow an existing stream window.
+    for (const auto increment : {1U, 2U}) {
+        auto server = server_with_stream1_get();
+        const auto updates = setting_payload(id::initial_window_size, 0x7ffffffeU) + setting_payload(id::initial_window_size, 100);
+        const auto result = feed_wire(server, window_update_frame(1, increment) + settings_frame(updates));
+        if (increment == 1) {
+            ASSERT_EQ(result, status::accepted);
+            ASSERT_TRUE(server.send_window_state(1));
+            EXPECT_EQ(server.send_window_state(1)->stream_window_, 101);
+        } else {
+            EXPECT_EQ(result, status::protocol_failure);
+            EXPECT_EQ(server.connection_error(), error::flow_control_error);
+        }
+    }
 }
 
 TEST(Ruvia, http2_receive_frame_metadata_settings_priority_fragments_and_rejection) {
@@ -818,9 +996,10 @@ TEST(Ruvia, http2_receive_frame_metadata_settings_priority_fragments_and_rejecti
     const std::string bad_pad = std::string(1, '\x08') + priority_payload(0, 1, false);
     auto short_prio = std::string(1, '\0') + priority_payload(0, 1, false);
     short_prio.pop_back();
-    const std::array<std::pair<std::string, ruvia::http2_error_code>, 6> bad_cases{{
+    const std::array<std::pair<std::string, ruvia::http2_error_code>, 7> bad_cases{{
         {settings_frame(bad_settings) + make_frame(ruvia::http2_frame_type::priority, 0, 7, priority_payload(0, 1, false)), ruvia::http2_error_code::flow_control_error},
         {window_update_frame(0, 0), ruvia::http2_error_code::protocol_error},
+        {make_frame(ruvia::http2_frame_type::priority, 0, 0, priority_payload(0, 16, false)), ruvia::http2_error_code::protocol_error},
         {make_frame(ruvia::http2_frame_type::priority, 0, 1, u32_bytes(0)), ruvia::http2_error_code::frame_size_error},
         {make_frame(ruvia::http2_frame_type::headers, 0x2d, 1, bad_pad), ruvia::http2_error_code::protocol_error},
         {make_frame(ruvia::http2_frame_type::headers, 0x2d, 1, short_prio), ruvia::http2_error_code::protocol_error},

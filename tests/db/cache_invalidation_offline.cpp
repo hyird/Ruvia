@@ -1307,7 +1307,7 @@ TEST(Ruvia, borrowed_client_overlay_falls_back_to_host_db_capability) {
     loop.submit(borrowed.connect()).take_value().take_value();
     {
         test_app app(loop);
-        app.install(use_db(c1)).install(use_db(db_registration_config{.alias_ = "analytics", .config_ = c2})).install(bind_db("borrowed", borrowed)).routes(borrowed_fallback_routes);
+        app.install(use_db(c1)).install(use_db(db_registration_config{.alias_ = "analytics", .config_ = c2})).install(bind_client(borrowed, "borrowed")).routes(borrowed_fallback_routes);
         for (const auto& [path, exp] : {std::pair{"/borrowed-fallback/borrowed", "borrowed-custom"}, std::pair{"/borrowed-fallback/default", "host-default"}, std::pair{"/borrowed-fallback/analytics", "host-named"}, std::pair{"/borrowed-fallback/missing", "not_configured"}}) {
             const auto resp = app.dispatch(test_request::get(path));
             EXPECT_EQ(resp.body(), exp) << path;

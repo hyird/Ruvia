@@ -91,12 +91,14 @@ public:
     http_field_list_text(const http_field_list_text&) = delete;
     http_field_list_text& operator=(const http_field_list_text&) = delete;
 
-    // `member` is nonempty; `suffix` continues it without a separator.
+    // An empty continuation still contributes its joining comma.
     void append_member(std::string_view member, std::string_view suffix = {}) {
         if (!empty()) {
             append_bytes(", ");
         }
-        append_bytes(member);
+        if (!member.empty()) {
+            append_bytes(member);
+        }
         if (!suffix.empty()) {
             append_bytes(suffix);
         }
@@ -104,6 +106,11 @@ public:
 
     [[nodiscard]] bool empty() const noexcept {
         return size_ == 0 && overflow_.empty();
+    }
+
+    void clear() noexcept {
+        size_ = 0;
+        overflow_.clear();
     }
 
     // The next append invalidates the view.
@@ -332,6 +339,23 @@ private:
         ++index;
     }
     return index;
+}
+
+// RFC 9110 §§5.2, 5.5: inside a quoted string the comma joining two
+// field lines is data. Report even empty continuations to the consumer.
+inline void visit_http_list_line(std::string_view line, bool& quoted, auto&& visit) {
+    for (;;) {
+        const bool continued = quoted;
+        const auto end = http_scan_unquoted_delimiter(line, 0, ',', quoted);
+        const auto part = http_trim_ows(line.substr(0, end));
+        if ((!part.empty() || continued) && !visit(part, continued)) {
+            return;
+        }
+        if (end == line.size()) {
+            return;
+        }
+        line.remove_prefix(end + 1);
+    }
 }
 
 // Plain comma-delimited token scan for fields whose grammar never permits

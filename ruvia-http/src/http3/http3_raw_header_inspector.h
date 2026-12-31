@@ -17,111 +17,122 @@
 #include "ruvia/detail/indexed_stream_table.h"
 #include "ruvia/http3_connection.h"
 #include "ruvia/http3_observation.h"
+#include "ruvia/http_connection_advertisement.h"
+#include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_multiplexed_stream.h"
 
 namespace ruvia::detail {
 
-// Reads HTTP/3 frame headers (RFC 9114 §7.1) and optional frame/QPACK-encoder
-// payload slices off one stream without buffering: a varint split
-// across inputs is accumulated in place. Unidirectional streams other than
-// control (0x00, when observed) and QPACK encoder (0x02) are ignored after
-// their stream type.
-class http3_frame_scanner final {
+// The stream type and both frame header integers can each span several reads.
+class http3_varint_reader final {
 public:
-    enum class mode : std::uint8_t {
-        bidirectional,
-        unidirectional_observe_control,
-        unidirectional_qpack_only,
-        ignored,
-    };
-
-    static constexpr std::uint64_t qpack_encoder_payload_type = (~std::uint64_t{0});
-
-    explicit http3_frame_scanner(mode scan_mode = mode::bidirectional) noexcept :
-        phase_(scan_mode == mode::bidirectional ? phase::frame_type : (scan_mode == mode::ignored ? phase::ignored : phase::stream_type)),
-        observe_control_(scan_mode == mode::unidirectional_observe_control) {}
-
-    [[nodiscard]] bool is_qpack_encoder() const noexcept {
-        return phase_ == phase::qpack_encoder;
+    [[nodiscard]] bool partial() const noexcept {
+        return remaining_ != 0;
     }
 
-    template <typename observe_frame_type, typename observe_payload_type>
-    void scan(std::span<const std::byte> bytes, observe_frame_type&& observe_frame, observe_payload_type&& observe_payload) {
-        std::size_t offset = 0;
-        while (offset < bytes.size() && phase_ != phase::ignored) {
-            if (phase_ == phase::qpack_encoder) {
-                observe_payload(qpack_encoder_payload_type, bytes.subspan(offset), false);
-                return;
+    [[nodiscard]] std::optional<std::uint64_t> take(std::span<const std::byte>& bytes) noexcept {
+        while (!bytes.empty()) {
+            const auto byte = std::to_integer<unsigned>(bytes.front());
+            bytes = bytes.subspan(1);
+            if (!partial()) {
+                remaining_ = 1U << (byte >> 6);
+                value_ = byte & 0x3fU;
+            } else {
+                value_ = (value_ << 8) | byte;
             }
+            if (--remaining_ == 0) {
+                return value_;
+            }
+        }
+        return std::nullopt;
+    }
+
+private:
+    std::uint64_t value_{0};
+    unsigned remaining_{0};
+};
+
+// RFC 9114 §7.1: consume frame headers and pass through payload slices without buffering.
+class http3_frame_scanner final {
+public:
+    [[nodiscard]] bool receiving_headers() const noexcept {
+        return phase_ != phase::frame_type && type_ == static_cast<std::uint64_t>(http3_frame_type::headers);
+    }
+
+    [[nodiscard]] bool partial_frame() const noexcept {
+        return phase_ != phase::frame_type || integer_.partial();
+    }
+
+    // nghttp3 rejects unsupported push as soon as it sees a complete
+    // length. Keep its last byte until the push ID is complete.
+    std::optional<std::byte> deferred_push_length_;
+
+    [[nodiscard]] int push_id_error(std::span<const std::byte> payload) noexcept {
+        if (!integer_.partial()) {
+            const auto width = 1U << (std::to_integer<unsigned>(payload.front()) >> 6);
+            const auto length = remaining_ + payload.size();
+            if (width > length || (type_ == static_cast<std::uint64_t>(http3_frame_type::cancel_push) && width != length)) {
+                return NGHTTP3_ERR_H3_FRAME_ERROR;
+            }
+        }
+        // No push ID is allowed, but FIN within an otherwise well-sized
+        // ID truncates the frame (RFC 9114 §7.1), not an ID we received.
+        return integer_.take(payload) ? NGHTTP3_ERR_H3_ID_ERROR : 0;
+    }
+
+    // A payload consumer can stop at a frame boundary by returning false.
+    // The result is the number of bytes left for the next scan.
+    template <typename observe_frame_type, typename observe_payload_type>
+    std::size_t scan(std::span<const std::byte> bytes, observe_frame_type&& observe_frame, observe_payload_type&& observe_payload) {
+        while (!bytes.empty()) {
             if (phase_ == phase::payload) {
-                const auto take = static_cast<std::size_t>((std::min)(remaining_, static_cast<std::uint64_t>(bytes.size() - offset)));
-                const auto slice = bytes.subspan(offset, take);
-                offset += take;
+                const auto take = static_cast<std::size_t>((std::min)(remaining_, static_cast<std::uint64_t>(bytes.size())));
+                const auto slice = bytes.first(take);
+                bytes = bytes.subspan(take);
                 remaining_ -= take;
                 const bool ended = remaining_ == 0;
                 if (ended) {
                     phase_ = phase::frame_type;
                 }
-                observe_payload(type_, slice, ended);
-                continue;
-            }
-            const auto byte = static_cast<std::uint8_t>(bytes[offset++]);
-            if (varint_size_ == 0) {
-                varint_size_ = static_cast<std::uint8_t>(1U << (byte >> 6));
-                value_ = byte & 0x3fU;
-                varint_read_ = 1;
-            } else {
-                value_ = (value_ << 8) | byte;
-                ++varint_read_;
-            }
-            if (varint_read_ != varint_size_) {
-                continue;
-            }
-            varint_size_ = 0;
-            if (phase_ == phase::stream_type) {
-                // RFC 9114 §6.2.1 / RFC 9204 §4.2: track control (0x00) frames
-                // only when frame observation is active, and QPACK encoder (0x02)
-                // stream bytes.
-                if (value_ == 0) {
-                    phase_ = observe_control_ ? phase::frame_type : phase::ignored;
-                } else if (value_ == 2) {
-                    phase_ = phase::qpack_encoder;
-                } else {
-                    phase_ = phase::ignored;
+                if (!observe_payload(type_, slice, ended)) {
+                    return bytes.size();
                 }
-            } else if (phase_ == phase::frame_type) {
-                type_ = value_;
+                continue;
+            }
+            const auto value = integer_.take(bytes);
+            if (!value) {
+                return 0;
+            }
+            if (phase_ == phase::frame_type) {
+                type_ = *value;
                 phase_ = phase::frame_length;
             } else {
-                remaining_ = value_;
-                observe_frame(type_, value_);
+                remaining_ = *value;
+                observe_frame(type_, remaining_);
                 if (remaining_ == 0) {
                     phase_ = phase::frame_type;
-                    observe_payload(type_, {}, true);
+                    if (!observe_payload(type_, {}, true)) {
+                        return bytes.size();
+                    }
                 } else {
                     phase_ = phase::payload;
                 }
             }
         }
+        return 0;
     }
 
 private:
     enum class phase : std::uint8_t {
-        stream_type,
         frame_type,
         frame_length,
         payload,
-        qpack_encoder,
-        ignored,
     };
 
-    phase phase_;
-    bool observe_control_{false};
-    std::uint8_t varint_size_{0};
-    std::uint8_t varint_read_{0};
-    std::uint64_t value_{0};
+    http3_varint_reader integer_;
     std::uint64_t type_{0};
     std::uint64_t remaining_{0};
+    phase phase_{phase::frame_type};
 };
 
 // Charge and observe QPACK fields before nghttp3's HTTP validator can drop
@@ -137,26 +148,57 @@ class http3_raw_header_inspector final {
 public:
     struct section_report final {
         bool rejected_{false};
+        bool final_response_has_length_{false};
         rcbuf_owner connect_length_;
+        http_field_section_budget trailer_budget_{http_trailer_section_budget()};
     };
 
-    http3_raw_header_inspector(http_connection_role role, const http3_settings& settings, const http3_observers& observers, http_c_library_memory& memory, const nghttp3_mem& memory_table) noexcept;
+    http3_raw_header_inspector(http_connection_role role, const http3_settings& settings, const http3_observers& observers, bool receive_origin_advertisements, http_c_library_memory& memory, const nghttp3_mem& memory_table) noexcept;
     ~http3_raw_header_inspector() = default;
     http3_raw_header_inspector(const http3_raw_header_inspector&) = delete;
     http3_raw_header_inspector& operator=(const http3_raw_header_inspector&) = delete;
     http3_raw_header_inspector(http3_raw_header_inspector&&) = delete;
     http3_raw_header_inspector& operator=(http3_raw_header_inspector&&) = delete;
 
-    // Returns 0 or a negative nghttp3 error code if the shadow QPACK decoder
-    // encountered a non-NOMEM protocol/fatal failure.
-    [[nodiscard]] int inspect_stream(std::int64_t stream_id, std::span<const std::byte> bytes, bool track_bidi_stream, bool read_aborted);
+    struct stream_input final {
+        std::optional<std::byte> resume_;
+        std::size_t deferred_bytes_{0};
+        std::size_t trailing_bytes_{0};
+        std::optional<http_origin_advertisement> origin_;
+    };
+
+    void extend_client_stream_limit(std::uint64_t limit) noexcept {
+        client_stream_limit_ = (std::max)(client_stream_limit_, limit);
+    }
+
+    [[nodiscard]] std::uint64_t client_stream_limit() const noexcept {
+        return client_stream_limit_;
+    }
+
+    [[nodiscard]] bool field_limit_present() const noexcept {
+        return (setting_ids_ & setting_bit(0x06)) != 0;
+    }
+    [[nodiscard]] bool invalid_settings() const noexcept {
+        return settings_phase_ == settings_phase::invalid;
+    }
+
+    // Returns 0 or a negative nghttp3 error code from frame or QPACK inspection.
+    [[nodiscard]] int inspect_stream(std::int64_t stream_id, std::span<const std::byte> bytes, bool track_bidi_stream, bool read_aborted, stream_input& input);
+    [[nodiscard]] bool incomplete_stream_type(std::int64_t stream_id) const noexcept;
+    [[nodiscard]] bool fin_before_final_headers(std::int64_t stream_id) const noexcept;
+    [[nodiscard]] int inspect_fin(std::int64_t stream_id) const noexcept;
+    [[nodiscard]] bool has_request_streams() const noexcept {
+        return !bidi_streams_.empty();
+    }
+    [[nodiscard]] bool receiving_headers(std::int64_t stream_id) const noexcept;
+    [[nodiscard]] bool qpack_blocked(std::int64_t stream_id) const noexcept;
     void abort_stream_read(std::int64_t stream_id) noexcept;
     void erase_unidirectional(std::int64_t stream_id) noexcept;
     void erase_bidirectional(std::int64_t stream_id) noexcept;
     [[nodiscard]] section_report take_section(std::int64_t stream_id) noexcept;
 
 private:
-    using uni_scanner_table = indexed_stream_table<std::int64_t, http3_frame_scanner>;
+    using uni_scanner_table = indexed_stream_table<std::int64_t, http3_varint_reader>;
 
     struct qpack_decoder_deleter final {
         void operator()(nghttp3_qpack_decoder* decoder) const noexcept {
@@ -183,17 +225,19 @@ private:
             field_size_(field_limit) {}
 
         const std::int64_t id_;
-        http3_frame_scanner frame_scanner_{http3_frame_scanner::mode::bidirectional};
+        http3_frame_scanner frame_scanner_;
         std::unique_ptr<nghttp3_qpack_stream_context, qpack_sctx_deleter> qpack_sctx_;
         std::string blocked_headers_;
         // Boundaries between queued HEADERS; a single blocked section needs no index.
         std::vector<std::size_t> blocked_boundaries_;
         binary_field_section_size field_size_;
+        http_field_section_budget trailer_budget_{http_trailer_section_budget()};
         std::size_t field_count_{0};
         std::size_t accepted_sections_{0};
         rcbuf_owner connect_length_;
         section_phase phase_{section_phase::head};
         bool rejected_{false};
+        bool final_response_has_length_{false};
         bool blocked_{false};
         bool blocked_fin_{false};
         bool read_aborted_{false};
@@ -207,7 +251,31 @@ private:
         }
     }
     void observe_frame(std::int64_t stream_id, std::uint64_t type, std::uint64_t length) noexcept;
-    void inspect_unidirectional(std::int64_t stream_id, std::span<const std::byte> bytes);
+    void inspect_push_id(http3_frame_scanner& scanner, std::span<const std::byte> payload, stream_input& input) noexcept;
+    void inspect_unidirectional(std::int64_t stream_id, std::span<const std::byte> bytes, stream_input& input);
+    // Track only understood identifiers. Unknown settings are ignored even
+    // if repeated; retaining arbitrary extension IDs would need unbounded space.
+    [[nodiscard]] static constexpr std::uint64_t setting_bit(std::uint64_t id) noexcept {
+        switch (id) {
+            case 0x01:  // QPACK_MAX_TABLE_CAPACITY
+            case 0x06:  // MAX_FIELD_SECTION_SIZE
+            case 0x07:  // QPACK_BLOCKED_STREAMS
+            case 0x08:  // ENABLE_CONNECT_PROTOCOL
+            case 0x33:  // H3_DATAGRAM
+                return std::uint64_t{1} << id;
+            default:
+                return 0;
+        }
+    }
+    enum class settings_phase : std::uint8_t {
+        identifier,
+        value,
+        connect_value,
+        complete,
+        invalid,
+    };
+    void inspect_settings(std::span<const std::byte> payload, bool ended) noexcept;
+    void inspect_origin(std::span<const std::byte> bytes, bool ended, stream_input& input);
     void feed_qpack_encoder(std::span<const std::byte> payload);
     void observe_field(bidi_stream_state& stream, http_field_observation_phase phase, std::string_view name = {}, std::string_view value = {}) const noexcept;
     void check_raw_qpack_field(bidi_stream_state& stream, std::string_view name, rcbuf_owner value_buffer) noexcept;
@@ -219,9 +287,25 @@ private:
     http_connection_role role_;
     const http3_settings& settings_;
     const http3_observers& observers_;
+    bool receive_origin_advertisements_;
     http_c_library_memory* memory_;
     const nghttp3_mem* memory_table_;
     int protocol_error_{0};
+    http3_frame_scanner control_scanner_;
+    http3_varint_reader control_integer_;
+    std::uint64_t max_push_id_{0};
+    std::uint64_t client_stream_limit_{0};
+    std::uint64_t setting_ids_{0};
+    settings_phase settings_phase_{settings_phase::identifier};
+    bool priority_id_pending_{false};
+    struct origin_state final {
+        http_origin_advertisement advertisement_;
+        std::string partial_;
+        std::uint64_t total_{0};
+        std::size_t length_{0};
+        unsigned prefix_bytes_{0};
+    };
+    origin_state origin_;
     std::optional<std::int64_t> peer_control_stream_id_;
     std::optional<std::int64_t> qpack_encoder_stream_id_;
     std::optional<std::int64_t> peer_qpack_decoder_stream_id_;

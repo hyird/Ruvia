@@ -8,6 +8,7 @@
 #include <initializer_list>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -63,18 +64,11 @@ namespace {
 }
 
 [[nodiscard]] std::optional<std::chrono::system_clock::time_point> cookie_expiry(const http_set_cookie_view& cookie, std::chrono::system_clock::time_point now) noexcept {
-    using namespace std::chrono;
     if (const auto age = cookie.max_age_seconds()) {
         return *age <= 0 ? now : compute_cookie_expiration(now, *age);
     }
     if (const auto expires = cookie.expires()) {
-        const auto expiration = floor<seconds>(*expires);
-        if (expiration <= floor<seconds>(now)) {
-            return now;
-        }
-        // Compare in seconds before narrowing a distant date to clock ticks.
-        const auto limit = compute_cookie_expiration(now, max_cookie_age_seconds);
-        return expiration > floor<seconds>(limit) ? limit : *expires;
+        return (std::min)(*expires, compute_cookie_expiration(now, max_cookie_age_seconds));
     }
     return std::nullopt;
 }
@@ -115,6 +109,13 @@ void http_cookie_jar::normalize_host() {
     if (!detail::is_valid_http_host(host_) && !is_valid_http_ipv6_literal(host_)) {
         throw std::invalid_argument("invalid HTTP cookie jar host");
     }
+    // RFC 6265 §§5.3–5.4 compare the canonical request host. Decode URI
+    // escapes before testing DNS suffixes and computing the host-only key,
+    // never in a Set-Cookie Domain attribute. In-place decoding only shrinks.
+    if (const auto first = host_.find('%'); first != std::string::npos) {
+        const auto suffix = std::string_view(host_).substr(first);
+        host_.resize(first + *detail::decode_uri_host_unreserved(suffix, std::span<char>(host_).subspan(first)));
+    }
     // Normalize bracketed IPv6, but keep IPvFuture marked as an IP literal
     // so that its contents are never treated as a DNS name.
     if (host_.front() == '[' && host_[1] != 'v' && host_[1] != 'V') {
@@ -128,10 +129,13 @@ bool http_cookie_jar::cookie_domain_matches(std::string_view host, std::string_v
     if (domain.empty() || cookie_domains_equal(host, domain)) {
         return true;
     }
-    if (host.starts_with('[') || host.find(':') != std::string_view::npos || detail::parse_ipv4_address(host)) {
-        return false;
+    // RFC 6265 §5.1.3 permits suffix matching only for host names, not
+    // arbitrary URI reg-names. Keep a root dot significant on both sides.
+    if (host.ends_with('.') && domain.ends_with('.')) {
+        host.remove_suffix(1);
+        domain.remove_suffix(1);
     }
-    return is_dns_subdomain_of(host, domain);
+    return is_valid_dns_domain_name(host) && !detail::parse_ipv4_address(host) && is_dns_subdomain_of(host, domain);
 }
 
 bool http_cookie_jar::cookie_path_matches(std::string_view request_path, std::string_view cookie_path) noexcept {
@@ -142,6 +146,25 @@ bool http_cookie_jar::cookie_path_matches(std::string_view request_path, std::st
         return false;
     }
     return request_path.size() == cookie_path.size() || cookie_path.back() == '/' || request_path[cookie_path.size()] == '/';
+}
+
+bool http_cookie_jar::resolve_request_target(std::string_view& target) const noexcept {
+    if (target.empty() || target.starts_with('/') || target == "*") {
+        return true;
+    }
+    // RFC 6265 sections 5.3 and 5.4 use the request URI's host and scheme.
+    // Only reduce an absolute URI to a path once it belongs to this jar.
+    const auto url = parse_http_url(target, http_url_parse_options{.request_target_policy_ = http_request_target_policy::proxy_preserve_utf8});
+    const auto scheme = scheme_ == http_scheme::https ? "https" : "http";
+    if (!url || !http_ascii_equals_ignore_case(url->scheme(), scheme)) {
+        return false;
+    }
+    const auto host = url->authority().host();
+    if (!(ipv6_host_ ? cookie_domains_equal(host_, host) : http_uri_host_equals(host_, host))) {
+        return false;
+    }
+    target = url->path();
+    return true;
 }
 
 std::string_view http_cookie_jar::request_path_only(std::string_view target) noexcept {
@@ -236,45 +259,41 @@ void http_cookie_jar::set_cookie_impl(std::string_view name, std::string_view va
     const bool adding = match == cookies_.end();
     auto retained = cookie_bytes_ - (adding ? 0 : match->storage_bytes());
     const auto limit = max_cookie_bytes_ - replacement_bytes;
-    std::optional<receipt_key> evict_through;
+    std::optional<eviction_key> evict_through;
     if ((adding && cookies_.size() == max_cookies_) || retained > limit) {
-        // Send order breaks ties by path length, not arrival. A single
-        // eviction needs only the oldest receipt, not a sorted scratch array.
+        // RFC 6265 §§5.3–5.4: eviction follows last access, not send order.
+        // A single eviction needs no sorted scratch array.
+        const stored_cookie* oldest = nullptr;
+        std::size_t received_count = 0;
+        for (const auto& cookie : cookies_) {
+            if (cookie.configured_) {
+                continue;
+            }
+            ++received_count;
+            if (!oldest || cookie.eviction_order() < oldest->eviction_order()) {
+                oldest = &cookie;
+            }
+        }
         const auto retire = [&](const stored_cookie& cookie) noexcept {
             retained -= cookie.storage_bytes();
             if (retained <= limit) {
-                evict_through = cookie.receipt_;
+                evict_through = cookie.eviction_order();
             }
             return evict_through.has_value();
         };
-        if (cookies_.front().path_.size() == cookies_.back().path_.size()) {
+        if (oldest && !retire(*oldest)) {
+            detail::http_header_descriptor_storage<const stored_cookie*, 256> remaining_received;
+            remaining_received.reserve(received_count - 1);
             for (const auto& cookie : cookies_) {
-                if (!cookie.configured_ && retire(cookie)) {
+                if (!cookie.configured_ && &cookie != oldest) {
+                    remaining_received.append(&cookie);
+                }
+            }
+            auto ordered = remaining_received.mutable_view();
+            std::ranges::sort(ordered, {}, &stored_cookie::eviction_order);
+            for (const auto* cookie : ordered) {
+                if (retire(*cookie)) {
                     break;
-                }
-            }
-        } else {
-            // A longer-than-root path always belongs to a received cookie.
-            const auto* oldest = &cookies_.front();
-            for (const auto& cookie : cookies_) {
-                if (!cookie.configured_ && cookie.receipt_ < oldest->receipt_) {
-                    oldest = &cookie;
-                }
-            }
-            if (!retire(*oldest)) {
-                detail::http_header_descriptor_storage<const stored_cookie*, 256> remaining_received;
-                remaining_received.reserve(cookies_.size());
-                for (const auto& cookie : cookies_) {
-                    if (!cookie.configured_ && &cookie != oldest) {
-                        remaining_received.append(&cookie);
-                    }
-                }
-                auto ordered = remaining_received.mutable_view();
-                std::ranges::sort(ordered, {}, &stored_cookie::receipt_);
-                for (const auto* cookie : ordered) {
-                    if (retire(*cookie)) {
-                        break;
-                    }
                 }
             }
         }
@@ -309,7 +328,7 @@ void http_cookie_jar::set_cookie_impl(std::string_view name, std::string_view va
 
     if (evict_through) {
         std::erase_if(cookies_, [cutoff = *evict_through](const stored_cookie& cookie) noexcept {
-            return !cookie.configured_ && cookie.receipt_ <= cutoff;
+            return !cookie.configured_ && cookie.eviction_order() <= cutoff;
         });
     }
     if (addition) {
@@ -409,6 +428,7 @@ bool http_cookie_jar::receive_set_cookie(cookie_receipt& receipt, std::string_vi
             .domain_bytes_ = domain_bytes,
             .expires_ = expires,
             .receipt_ = {now, next_receipt_},
+            .last_access_ = now,
             .partitioned_ = partitioned,
             .configured_ = false,
         };
@@ -420,6 +440,7 @@ bool http_cookie_jar::receive_set_cookie(cookie_receipt& receipt, std::string_vi
         replace_cookie_value(match->value_, parsed->value());
         match->domain_bytes_ = domain_bytes;
         match->expires_ = expires;
+        match->last_access_ = now;
     }
     if (expires && (!next_expiry_check_ || *expires < *next_expiry_check_)) {
         next_expiry_check_ = expires;
@@ -429,8 +450,15 @@ bool http_cookie_jar::receive_set_cookie(cookie_receipt& receipt, std::string_vi
 }
 
 bool http_cookie_jar::apply_set_cookie(std::string_view request_target, std::string_view set_cookie_value, std::chrono::system_clock::time_point now) {
+    const bool expires = next_expiry_check_ && now >= *next_expiry_check_;
+    if (!resolve_request_target(request_target)) {
+        if (expires) {
+            discard_expired(now);
+        }
+        return false;
+    }
     cookie_receipt receipt{request_target, now};
-    if (!next_expiry_check_ || now < *next_expiry_check_) {
+    if (!expires) {
         return receive_set_cookie(receipt, set_cookie_value);
     }
     std::optional<std::string> saved_field;
@@ -451,7 +479,11 @@ void http_cookie_jar::apply_response_cookies(std::string_view request_target, co
     };
     auto first = std::ranges::find_if(headers, is_set_cookie);
     const auto end = headers.end();
-    if (first == end) {
+    const bool expires = next_expiry_check_ && now >= *next_expiry_check_;
+    if (first == end || !resolve_request_target(request_target)) {
+        if (expires) {
+            discard_expired(now);
+        }
         return;
     }
     auto first_value = (*first).value();
@@ -472,7 +504,6 @@ void http_cookie_jar::apply_response_cookies(std::string_view request_target, co
         std::string owned_;
     };
     std::vector<saved_field> saved;
-    const bool expires = next_expiry_check_ && now >= *next_expiry_check_;
     if (!cookies_.empty()) {
         const auto less = std::less<const char*>{};
         const auto* begin_text = cookies_.front().name_.data();

@@ -17,6 +17,7 @@
 #include "message/http_connection_fields.h"
 #include "message/http_message_access.h"
 #include "ruvia/binary_text_encoding.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/http1_server_request.h"
 #include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_field_syntax.h"
@@ -85,21 +86,23 @@ void skip_extension_ows(std::string_view& input) noexcept {
     return true;
 }
 
-// Consume one element, leaving the comma for the list reader. Syntax errors
-// fail the whole field. Unsupported parameters clear only the candidate, so
-// the remaining syntax is still checked and a later offer may be selected.
-[[nodiscard]] bool consume_websocket_extension(std::string_view& input, std::optional<permessage_deflate_params>* candidate) noexcept {
+// Invalid permessage-deflate parameters disqualify a received offer, not its
+// alternatives (RFC 7692 §7). A sender must validate every offer it generates.
+[[nodiscard]] bool consume_websocket_extension(std::string_view input, http_field_list_role role, std::optional<permessage_deflate_params>* selected) noexcept {
     const auto name = take_extension_token(input);
     if (name.empty()) {
         return false;
     }
-    if (candidate != nullptr && http_ascii_equals_ignore_case(name, "permessage-deflate")) {
+    std::optional<permessage_deflate_params> generated;
+    auto* candidate = role == http_field_list_role::sender ? &generated : selected;
+    const bool deflate = candidate != nullptr && http_ascii_equals_ignore_case(name, "permessage-deflate");
+    if (deflate) {
         candidate->emplace();
     }
     for (;;) {
         skip_extension_ows(input);
-        if (input.empty() || input.front() == ',') {
-            return true;
+        if (input.empty()) {
+            return role == http_field_list_role::recipient || !deflate || generated.has_value();
         }
         if (input.front() != ';') {
             return false;
@@ -143,41 +146,44 @@ void skip_extension_ows(std::string_view& input) noexcept {
     }
 }
 
-[[nodiscard]] bool append_websocket_extension_list(std::string_view input, bool& has_extension, std::optional<permessage_deflate_params>* selected = nullptr) noexcept {
-    // RFC 6455 §9.1: ignore empty list members, but require an extension
-    // somewhere across the combined field lines.
-    while (!input.empty()) {
-        if (input.front() == ',' || is_http_ows_char(input.front())) {
-            input.remove_prefix(1);
-            continue;
-        }
-        if (!consume_websocket_extension(input, selected != nullptr && !*selected ? selected : nullptr)) {
-            return false;
+[[nodiscard]] bool append_websocket_extension_list(std::string_view input, http_field_list_role role, bool& has_extension, std::optional<permessage_deflate_params>* selected = nullptr) noexcept {
+    // RFC 9110 §5.6.1: only recipients may skip empty elements.
+    return http_visit_list_members(input, role, [&has_extension, role, selected](std::string_view member) noexcept {
+        if (!consume_websocket_extension(member, role, selected != nullptr && !*selected ? selected : nullptr)) {
+            return http_field_list_parse_status::malformed;
         }
         has_extension = true;
-    }
-    return true;
+        return http_field_list_parse_status::ok;
+    }) == http_field_list_parse_status::ok;
 }
 
 [[nodiscard]] http_header_block copy_websocket_response_headers(std::span<const http_header_view> headers, std::string_view subprotocol, std::string_view extension) {
     http_field_section_budget size;
     (void)size.add(websocket_switching_protocols_head_prefix.size() + websocket_accept_key{}.size() + std::string_view("\r\n\r\n").size());
-    if ((!subprotocol.empty() && !size.add_field("sec-websocket-protocol", subprotocol)) ||
+    // The fixed prefix charges bytes but no field slots. Count Upgrade,
+    // Connection and Sec-WebSocket-Accept (RFC 6455 §4.2.2) as well.
+    const auto generated_fields = 3U + static_cast<std::size_t>(!subprotocol.empty()) + static_cast<std::size_t>(!extension.empty());
+    if (headers.size() > max_http_header_fields - generated_fields ||
+        (!subprotocol.empty() && !size.add_field("sec-websocket-protocol", subprotocol)) ||
         (!extension.empty() && !size.add_field("sec-websocket-extensions", extension))) {
         throw std::length_error("WebSocket handshake response headers are too large");
     }
+    http_unframed_response_sender_validator validator;
     std::size_t storage_bytes = 0;
     for (const auto& header : headers) {
-        validate_websocket_response_header(header);
+        validate_websocket_response_header(header, validator);
         if (!size.add_field(header.name(), header.value())) {
             throw std::length_error("WebSocket handshake response headers are too large");
         }
         storage_bytes += header.name().size() + header.value().size();
     }
+    if (!validator.complete(headers)) {
+        throw std::invalid_argument("invalid WebSocket handshake response headers");
+    }
     http_header_block result;
     result.reserve(headers.size(), storage_bytes);
     for (const auto& header : headers) {
-        result.append_lowercase(header.name(), header.value());
+        result.append_lowercase(header.name(), validator.wire_value(header));
     }
     return result;
 }
@@ -192,7 +198,7 @@ websocket_compression websocket_negotiate_permessage_deflate(const http_request&
     bool has_extension = false;
     std::optional<permessage_deflate_params> selected;
     const bool valid = http_request_access::visit_known_headers(request, http_field_kind::sec_websocket_extensions, [&has_extension, &selected](std::string_view value) noexcept {
-        return append_websocket_extension_list(value, has_extension, &selected);
+        return append_websocket_extension_list(value, http_field_list_role::recipient, has_extension, &selected);
     });
     if (!valid || !selected) {
         return {};
@@ -245,14 +251,22 @@ bool websocket_request_header_validator::observe_header(http_field_kind kind, st
             valid_ = false;
         }
         version_present_ = true;
+    } else if (kind == http_field_kind::origin && role_ == http_field_list_role::recipient) {
+        // Generic HTTP admission leaves Origin to the application. It is a
+        // handshake component here (RFC 6455 §4.2.1), independent of site policy.
+        valid_ = valid_ && is_valid_http_origin_field_value(value, role_);
     } else if (kind == http_field_kind::sec_websocket_protocol) {
         protocols_present_ = true;
-        if (valid_ && !(role_ == http_field_list_role::recipient ? protocols_.append_offered_list(value) : protocols_.append_list(value))) {
-            valid_ = false;
+        if (role_ == http_field_list_role::recipient) {
+            valid_ = valid_ && protocols_.append_offered_list(value);
+        } else {
+            valid_ = valid_ && http_visit_list_members(value, role_, [this](std::string_view member) noexcept {
+                return protocols_.append(member) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
+            }) == http_field_list_parse_status::ok;
         }
     } else if (kind == http_field_kind::sec_websocket_extensions) {
         extensions_present_ = true;
-        if (valid_ && !append_websocket_extension_list(value, has_extension_)) {
+        if (valid_ && !append_websocket_extension_list(value, role_, has_extension_)) {
             valid_ = false;
         }
     }
@@ -271,7 +285,12 @@ websocket_handshake_validation_result websocket_request_header_validator::finish
     if (!offers_valid()) {
         return tl::unexpected(websocket_handshake_error::invalid_request);
     }
-    if (http_trim_ows(version_) != "13") {
+    const auto version = http_trim_ows(version_);
+    if (version != "13") {
+        // Only a syntactically valid version enters negotiation (RFC 6455 §§4.3–4.4).
+        if ((version.size() > 1 && version.front() == '0') || !parse_integer<std::uint8_t>(version)) {
+            return tl::unexpected(websocket_handshake_error::invalid_request);
+        }
         return tl::unexpected(websocket_handshake_error::unsupported_version);
     }
     if (options.require_subprotocol_ && choose_websocket_subprotocol(protocols_, options.supported_subprotocols_).empty()) {
@@ -280,19 +299,16 @@ websocket_handshake_validation_result websocket_request_header_validator::finish
     return {};
 }
 
-const http_field_classification& validate_websocket_response_header(const http_header_view& header) {
+const http_field_classification& validate_websocket_response_header(const http_header_view& header, http_unframed_response_sender_validator& validator) {
     const auto name = header.name();
-    const auto& field = classify_http_field_name(name);
-    if (!field.valid_name(name) || !is_valid_http_header_value(header.value())) {
+    const auto* field = validator.validate(name, header.value());
+    if (field == nullptr) {
         throw std::invalid_argument("invalid WebSocket handshake response header");
     }
-    // Every Sec-WebSocket-* name is handshake-owned, even unknown ones.
-    static constexpr std::string_view sec_websocket_prefix = "sec-websocket-";
-    const bool is_sec_websocket = name.size() >= sec_websocket_prefix.size() && http_ascii_equals_ignore_case(name.substr(0, sec_websocket_prefix.size()), sec_websocket_prefix);
-    if ((field.kind_ != http_field_kind::host && field.kind_ != http_field_kind::expect && field.managed_by_request_writer()) || is_sec_websocket) {
+    if (field->connection_specific() || field->kind_ == http_field_kind::te || is_sec_websocket_header(name)) {
         throw std::invalid_argument("WebSocket handshake controls this response header");
     }
-    return field;
+    return *field;
 }
 
 websocket_handshake_validation_result validate_extended_connect_websocket_headers(const http_request& request, websocket_handshake_validation_options options) noexcept {
@@ -313,7 +329,7 @@ namespace ruvia {
 std::optional<permessage_deflate_params> parse_permessage_deflate_params(std::string_view element) noexcept {
     detail::skip_extension_ows(element);
     std::optional<permessage_deflate_params> params;
-    if (!detail::consume_websocket_extension(element, &params) || !element.empty()) {
+    if (!detail::consume_websocket_extension(element, http_field_list_role::recipient, &params)) {
         return std::nullopt;
     }
     return params;
@@ -332,24 +348,16 @@ http1_websocket_handshake_plan prepare_http1_websocket_handshake(const http_requ
 }  // namespace ruvia
 
 namespace ruvia::detail {
-namespace {
 
 // A Sec-WebSocket-Key is the canonical padded base64 of a 16-byte nonce
 // (RFC 6455 section 4.1), so exactly 24 characters.
-[[nodiscard]] std::optional<std::array<std::byte, 16>> decode_websocket_key(std::string_view key) noexcept {
-    key = http_trim_ows(key);
-    std::array<std::byte, 16> nonce{};
+bool is_valid_websocket_key(std::string_view key) noexcept {
     if (key.size() != 24) {
-        return std::nullopt;
+        return false;
     }
-    const auto decoded = base64_decode(key, nonce, base64_decode_charset::standard, base64_decode_padding::required);
-    if (!decoded || *decoded != nonce.size()) {
-        return std::nullopt;
-    }
-    return nonce;
+    std::array<std::byte, 16> nonce;
+    return base64_decode(key, nonce, base64_decode_charset::standard, base64_decode_padding::required) == nonce.size();
 }
-
-}  // namespace
 
 }  // namespace ruvia::detail
 
@@ -377,6 +385,8 @@ void apply_websocket_handshake_error_headers(websocket_handshake_error error, ht
 
 websocket_handshake_validation_result validate_http1_websocket_handshake(const http_request& request, const http1_request_body_plan& body_plan, websocket_handshake_validation_options options) noexcept {
     if (request.known_method() != http_known_method::get || request.protocol_version() != http_protocol_version::http11 ||
+        // RFC 6455 §4.2.1 requires the server's authority, not just a Host field.
+        detail::http_request_access::known_header(request, detail::http_field_kind::host).empty() ||
         // RFC 6455 does not forbid Content-Length on the HTTP Upgrade request.
         // The parser-owned framing plan is the authoritative distinction:
         // Content-Length: 0 carries no content, while a positive length or
@@ -412,7 +422,7 @@ websocket_handshake_validation_result validate_http1_websocket_handshake(const h
         }
     }
 
-    if (!connection_options.upgrade() || !upgrade_matcher.matched() || key_count != 1 || !detail::decode_websocket_key(key).has_value()) {
+    if (!connection_options.upgrade() || !upgrade_matcher.matched() || key_count != 1 || !detail::is_valid_websocket_key(key)) {
         return tl::unexpected(websocket_handshake_error::invalid_request);
     }
     return websocket_headers.finish(options);

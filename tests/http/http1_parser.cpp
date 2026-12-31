@@ -12,10 +12,12 @@
 #include <gtest/gtest.h>
 
 #include "content_decoding_fixture.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/http1_chunked_body.h"
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_authority.h"
+#include "ruvia/http_connect_udp.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_header.h"
@@ -272,6 +274,11 @@ TEST(Ruvia, http1_parse_request_line_versions_methods_and_targets) {
     ASSERT_TRUE(h10.complete() && h19.complete());
     EXPECT_EQ(h10.state_.request().protocol_version(), http_protocol_version::http10);
     EXPECT_EQ(h19.state_.request().protocol_version(), http_protocol_version::http11);
+    for (const std::string_view line : {"GET / http/1.1\r\n", "GET / HTTP/1.10\r\n", "GET / HTTP/1.x\r\n", "GET / HTTP/2.0\r\n"}) {
+        const auto expected = line == "GET / HTTP/2.0\r\n" ? http_parse_error::unsupported_http_version : http_parse_error::invalid_request_line;
+        http1_server_request_parser parser;
+        EXPECT_TRUE(is_failure(parser.parse(line), expected)) << line;
+    }
 
     // Extension methods preserve case-sensitive tokens.
     for (const auto& [wire, method, path] : {std::tuple<std::string_view, std::string_view, std::string_view>{"PROPFIND /dav HTTP/1.1\r\nHost: x\r\n\r\n", "PROPFIND", "/dav"}, {"get /case-sensitive HTTP/1.1\r\nHost: x\r\n\r\n", "get", "/case-sensitive"}}) {
@@ -422,6 +429,7 @@ TEST(Ruvia, http1_parse_transfer_encoding_rules_and_reset) {
         ASSERT_TRUE(parsed.complete() && parsed.body_ == "hello" && parsed.message_bytes_ == msg_bytes && parsed.state_.body_plan().framing().kind() == http1_framing_kind::chunked) << fields;
     }
 
+    expect_failures({{"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, gzip\r\n\r\n", http_parse_error::invalid_transfer_encoding}, {"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: deflate\r\n\r\n", http_parse_error::invalid_transfer_encoding}}, true);
     expect_failures({{"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: ,\r\n\r\n", http_parse_error::invalid_transfer_encoding}, {"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: ,\r\nContent-Length: 0\r\n\r\n", http_parse_error::invalid_transfer_encoding}, {"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: unknown\r\n\r\n", http_parse_error::invalid_transfer_encoding}, {"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: unknown, chunked\r\n\r\n0\r\n\r\n", http_parse_error::unsupported_transfer_encoding}, {"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: br, chunked\r\n\r\n0\r\n\r\n", http_parse_error::unsupported_transfer_encoding}, {"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: zstd, chunked\r\n\r\n0\r\n\r\n", http_parse_error::unsupported_transfer_encoding}, {"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: identity, chunked\r\n\r\n0\r\n\r\n", http_parse_error::unsupported_transfer_encoding}, {"POST / HTTP/1.0\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n", http_parse_error::invalid_transfer_encoding}}, true);
 }
 
@@ -487,6 +495,263 @@ TEST(Ruvia, http1_parse_connect_and_trace_framing) {
     constexpr std::string_view connect_head = "CONNECT tunnel.example:443 HTTP/1.1\r\nHost: tunnel.example:443\r\n\r\n";
     const auto early_tunnel = parse_http1_request_message(std::string(connect_head) + "opaque");
     ASSERT_TRUE(early_tunnel.complete() && early_tunnel.state_.body_plan().framing().kind() == http1_framing_kind::no_content && early_tunnel.head_bytes_ == connect_head.size() && early_tunnel.message_bytes_ == connect_head.size());
+}
+
+TEST(Ruvia, http1_capsule_switch_validates_both_heads_at_planning) {
+    const auto indicated = parse_http1_request_message("GET / HTTP/1.1\r\nHost: proxy.test\r\nConnection: Upgrade\r\nUpgrade: echo, websocket\r\nCapsule-Protocol: ?1;ext\r\n\r\n");
+    const auto framed = parse_http1_request_message("GET / HTTP/1.1\r\nHost: proxy.test\r\nConnection: Upgrade\r\nUpgrade: echo\r\nContent-Length: 0\r\n\r\n");
+    ASSERT_TRUE(indicated.complete() && framed.complete());
+
+    ruvia::http_response response;
+    response.header("Content-Type", "text/plain");
+    EXPECT_EQ(ruvia::prepare_http1_upgrade_response_head(response, indicated.state_.request()), tl::unexpected(ruvia::http_response_head_error::invalid_message));
+    EXPECT_EQ(response.status(), ruvia::http_status::ok);
+    EXPECT_FALSE(response.header("Upgrade"));
+    response.remove_header("Content-Type");
+    const auto head = ruvia::prepare_http1_upgrade_response_head(response, indicated.state_.request());
+    ASSERT_TRUE(head);
+    ruvia::http_response_head_buffer output;
+    ASSERT_TRUE(ruvia::append_http1_response_head(*head, output));
+    EXPECT_TRUE(output.view().starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
+
+    ruvia::http_response late;
+    late.header("Upgrade", "echo");
+    late.header("Capsule-Protocol", "?1");
+    EXPECT_EQ(ruvia::prepare_http1_upgrade_response_head(late, framed.state_.request()), tl::unexpected(ruvia::http_response_head_error::invalid_message));
+    EXPECT_FALSE(late.header("Connection"));
+    late.remove_header("Capsule-Protocol");
+    ASSERT_TRUE(ruvia::prepare_http1_upgrade_response_head(late, framed.state_.request()));
+    late.header("Capsule-Protocol", "?0");
+    const auto plain = ruvia::prepare_http1_upgrade_response_head(late, framed.state_.request());
+    ASSERT_TRUE(plain);
+    output.reset();
+    EXPECT_TRUE(ruvia::append_http1_response_head(*plain, output));
+
+    ruvia::http_response websocket;
+    websocket.header("Upgrade", "websocket");
+    websocket.header("Content-Type", "text/plain");
+    EXPECT_TRUE(ruvia::prepare_http1_upgrade_response_head(websocket, indicated.state_.request()));
+}
+
+TEST(Ruvia, http1_masque_switch_validates_the_request_before_selecting) {
+    for (const std::string_view wire : {"POST /udp HTTP/1.1\r\nHost: proxy.test\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\n\r\n", "GET /udp HTTP/1.1\r\nHost: proxy.test\r\nConnection: Upgrade\r\nUpgrade: Connect-UDP\r\nContent-Length: 0\r\n\r\n", "GET /ip HTTP/1.1\r\nHost: proxy.test\r\nConnection: Upgrade\r\nUpgrade: Connect-IP\r\nContent-Type: text/plain\r\n\r\n"}) {
+        const auto request = parse_http1_request_message(wire);
+        ASSERT_TRUE(request.complete());
+        for (const bool explicit_selection : {false, true}) {
+            ruvia::http_response response;
+            response.header("Capsule-Protocol", "?1");
+            if (explicit_selection) {
+                response.header("Upgrade", *request.state_.request().header("Upgrade"));
+            }
+            EXPECT_EQ(ruvia::prepare_http1_upgrade_response_head(response, request.state_.request()), tl::unexpected(ruvia::http_response_head_error::invalid_message));
+            EXPECT_EQ(response.status(), ruvia::http_status::ok);
+            EXPECT_FALSE(response.header("Connection"));
+        }
+    }
+}
+
+TEST(Ruvia, http1_connect_udp_checks_persistence_fields_only_when_sending) {
+    constexpr auto version = http_protocol_version::http11;
+    for (const std::string_view name : {"Proxy-Connection", "Keep-Alive"}) {
+        const ruvia::http_header_view fields[]{{"Host", "proxy.test"}, {"Connection", "Upgrade"}, {"Upgrade", "connect-udp"}, {"Capsule-Protocol", "?1"}, {name, "keep-alive"}};
+        const ruvia::http_request_head_view request{.method_ = "GET", .authority_ = "proxy.test", .target_ = "/udp", .headers_ = fields};
+        EXPECT_TRUE(ruvia::validate_http_connect_udp_request(version, request));
+        EXPECT_EQ(ruvia::validate_http_connect_udp_request_to_send(version, request), tl::unexpected(ruvia::http_connect_udp_error::invalid_request));
+
+        ruvia::http_response response;
+        response.header(name, "keep-alive");
+        const auto prepared = ruvia::prepare_http1_connect_udp_response(std::move(response));
+        ASSERT_FALSE(prepared);
+        EXPECT_EQ(prepared.error(), ruvia::http_connect_udp_error::invalid_response);
+    }
+}
+
+TEST(Ruvia, http1_connect_udp_switch_validates_wire_fields_at_planning) {
+    auto response = ruvia::prepare_http1_connect_udp_response(ruvia::http_response{});
+    ASSERT_TRUE(response);
+    ruvia::http_response_head_buffer output;
+    ASSERT_TRUE(ruvia::append_http1_response_head(*response, output));
+    EXPECT_TRUE(output.view().starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
+    EXPECT_NE(output.view().find("\r\nUpgrade: connect-udp\r\n"), std::string_view::npos);
+    EXPECT_NE(output.view().find("\r\nCapsule-Protocol: ?1\r\n"), std::string_view::npos);
+
+    const auto request = parse_http1_request_message("GET /udp HTTP/1.1\r\nHost: proxy.test\r\nConnection: Upgrade\r\nUpgrade: echo, Connect-UDP\r\n\r\n");
+    ASSERT_TRUE(request.complete());
+    ruvia::http_response generic;
+    generic.header("Upgrade", "echo, Connect-UDP");
+    generic.header("Capsule-Protocol", "?1");
+    EXPECT_EQ(ruvia::prepare_http1_upgrade_response_head(generic, request.state_.request()), tl::unexpected(ruvia::http_response_head_error::invalid_message));
+    EXPECT_EQ(generic.status(), ruvia::http_status::ok);
+    EXPECT_FALSE(generic.header("Connection"));
+    generic.header("Upgrade", "Connect-UDP");
+    generic.header("Content-Type", "application/octet-stream");
+    EXPECT_EQ(ruvia::prepare_http1_upgrade_response_head(generic, request.state_.request()), tl::unexpected(ruvia::http_response_head_error::invalid_message));
+    generic.remove_header("Content-Type");
+    const auto upgrade = ruvia::prepare_http1_upgrade_response_head(generic, request.state_.request());
+    ASSERT_TRUE(upgrade);
+    output.reset();
+    ASSERT_TRUE(ruvia::append_http1_response_head(*upgrade, output));
+    EXPECT_NE(output.view().find("\r\nUpgrade: Connect-UDP\r\n"), std::string_view::npos);
+
+    const auto ip = parse_http1_request_message("GET /ip HTTP/1.1\r\nHost: proxy.test\r\nConnection: Upgrade\r\nUpgrade: Connect-IP, echo\r\n\r\n");
+    ASSERT_TRUE(ip.complete());
+    ruvia::http_response selected;
+    const auto ip_head = ruvia::prepare_http1_upgrade_response_head(selected, ip.state_.request());
+    ASSERT_TRUE(ip_head);
+    EXPECT_EQ(ip_head->headers().header("Upgrade"), "Connect-IP");
+    EXPECT_EQ(ip_head->headers().header("Capsule-Protocol"), "?1");
+    output.reset();
+    ASSERT_TRUE(ruvia::append_http1_response_head(*ip_head, output));
+    EXPECT_NE(output.view().find("\r\nUpgrade: Connect-IP\r\n"), std::string_view::npos);
+    selected.header("Capsule-Protocol", "?0");
+    EXPECT_EQ(ruvia::prepare_http1_upgrade_response_head(selected, ip.state_.request()), tl::unexpected(ruvia::http_response_head_error::invalid_message));
+
+    // A 426 advertises choices; it does not start the Capsule Protocol.
+    ruvia::http_response advert;
+    advert.status(ruvia::http_status::upgrade_required);
+    advert.header("Upgrade", "echo, connect-udp");
+    const auto committed = ruvia::commit_http1_final_response(advert, request.state_.connection_plan());
+    ASSERT_TRUE(committed);
+    output.reset();
+    ASSERT_TRUE(ruvia::append_http1_response_head(advert, output, ruvia::plan_http1_buffered_response_head(ruvia::plan_buffered_http_response_write(http_known_method::get, advert), *committed)));
+    EXPECT_NE(output.view().find("\r\nUpgrade: echo, connect-udp\r\n"), std::string_view::npos);
+}
+
+TEST(Ruvia, http1_connect_final_commit_cannot_return_a_tunnel_to_http) {
+    for (const std::string_view wire : {"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n", "CONNECT example.test:443 HTTP/1.0\r\nHost: example.test:443\r\nConnection: keep-alive\r\n\r\n"}) {
+        const auto parsed = parse_http1_request_message(wire);
+        ASSERT_TRUE(parsed.complete());
+        const auto& connection = parsed.state_.connection_plan();
+        ruvia::http_response response;
+        const auto buffered = ruvia::commit_http1_final_response(response, connection);
+        ASSERT_FALSE(buffered);
+        EXPECT_EQ(buffered.error(), ruvia::http_response_head_error::invalid_message);
+        EXPECT_FALSE(response.header("Connection"));
+
+        const auto stream = ruvia::plan_http1_response_stream(parsed.state_, http1_close_policy::allow_reuse, ruvia::http1_request_body_consumption::complete);
+        const auto prepared = ruvia::prepare_http1_response_stream_head(ruvia::http_response{}, stream);
+        ASSERT_FALSE(prepared);
+        EXPECT_EQ(prepared.error(), ruvia::http_response_head_error::invalid_message);
+
+        response.status(ruvia::http_status::forbidden);
+        const auto rejected = ruvia::commit_http1_final_response(response, connection);
+        ASSERT_TRUE(rejected);
+        EXPECT_EQ(rejected->close_policy(), http1_close_policy::close_after_response);
+        EXPECT_EQ(response.header("Connection"), "close");
+    }
+}
+
+TEST(Ruvia, http1_connect_handoff_distinguishes_request_and_response_close) {
+    const auto parsed = parse_http1_request_message("CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\nConnection: close\r\n\r\n");
+    ASSERT_TRUE(parsed.complete());
+    ASSERT_TRUE(parsed.state_.connection_plan().tunnel_request());
+    EXPECT_EQ(parsed.state_.connection_plan().close_policy(), http1_close_policy::close_after_response);
+
+    // RFC 9931 §8 permits the client to request close. The server's 2xx
+    // instead hands the stream to the tunnel and must not promise shutdown.
+    ruvia::http_response response;
+    const auto plan = ruvia::prepare_http1_connect_response_head(response, parsed.state_.connection_plan().protocol_version());
+    ASSERT_TRUE(plan);
+    ruvia::http_response_head_buffer head;
+    ASSERT_TRUE(ruvia::append_http1_response_head(response, head, *plan));
+    EXPECT_EQ(head.view().find("Connection: close"), std::string_view::npos);
+
+    response.header("Connection", "X-Hop");
+    response.header("Connection", "ClOsE", ruvia::http_response_header_mode::append);
+    head.reset();
+    EXPECT_EQ(ruvia::prepare_http1_connect_response_head(response, http_protocol_version::http11), tl::unexpected(ruvia::http_response_head_error::invalid_message));
+    EXPECT_EQ(ruvia::append_http1_response_head(response, head, *plan), tl::unexpected(ruvia::http_response_head_error::invalid_message));
+    EXPECT_TRUE(head.view().empty());
+}
+
+TEST(Ruvia, http1_stream_commit_rejects_mixed_request_versions) {
+    const auto http10 = parse_http1_request_message("GET / HTTP/1.0\r\n\r\n");
+    const auto http11 = parse_http1_request_message("GET / HTTP/1.1\r\nHost: example.test\r\n\r\n");
+    ASSERT_TRUE(http10.complete() && http11.complete());
+    const auto prepare = [](const auto& request, const auto& connection, ruvia::http_response response) {
+        const auto plan = ruvia::plan_http1_response_stream(request.state_.request(), connection.state_.connection_plan(), http1_close_policy::allow_reuse, ruvia::http1_request_body_consumption::complete);
+        return ruvia::prepare_http1_response_stream_head(std::move(response), plan);
+    };
+
+    // A 1.0 plan cannot commit a chunked stream. Conversely a known
+    // length must not let a 1.0 request inherit 1.1 default persistence.
+    const auto chunked = prepare(http11, http10, {});
+    ASSERT_FALSE(chunked);
+    EXPECT_EQ(chunked.error(), ruvia::http_response_head_error::response_plan_mismatch);
+    ruvia::http_response fixed;
+    fixed.header("Content-Length", "3");
+    const auto mismatched = prepare(http10, http11, std::move(fixed));
+    ASSERT_FALSE(mismatched);
+    EXPECT_EQ(mismatched.error(), ruvia::http_response_head_error::response_plan_mismatch);
+}
+
+TEST(Ruvia, http1_connect_independent_plans_preserve_the_tunnel_boundary) {
+    const auto parsed = parse_http1_request_message("CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n");
+    ASSERT_TRUE(parsed.complete());
+    const auto connection = ruvia::plan_http1_request_connection(http_protocol_version::http11);
+    const auto stream = ruvia::plan_http1_response_stream(parsed.state_.request(), connection, http1_close_policy::allow_reuse, ruvia::http1_request_body_consumption::complete);
+    const auto success = ruvia::prepare_http1_response_stream_head(ruvia::http_response{}, stream);
+    ASSERT_FALSE(success);
+    EXPECT_EQ(success.error(), ruvia::http_response_head_error::invalid_message);
+
+    ruvia::http_response response;
+    ruvia::http_response_head_buffer output;
+    const auto& tunnel = parsed.state_.connection_plan();
+    const auto buffered = ruvia::plan_http1_buffered_response_head(ruvia::plan_buffered_http_response_write(http_known_method::get, response), tunnel);
+    const auto chunked = ruvia::plan_http1_response_stream_head(ruvia::plan_http_response_body(http_known_method::get, response.status()), tunnel, ruvia::http1_message_framing::chunked());
+    for (const auto& plan : {buffered, chunked}) {
+        EXPECT_EQ(ruvia::append_http1_response_head(response, output, plan), tl::unexpected(ruvia::http_response_head_error::response_plan_mismatch));
+    }
+
+    response.status(ruvia::http_status::forbidden);
+    const auto uncommitted = ruvia::plan_http1_buffered_response_head(ruvia::plan_buffered_http_response_write(http_known_method::connect, response), tunnel);
+    EXPECT_EQ(ruvia::append_http1_response_head(response, output, uncommitted), tl::unexpected(ruvia::http_response_head_error::response_plan_mismatch));
+    EXPECT_TRUE(output.view().empty());
+
+    const auto rejected = ruvia::prepare_http1_response_stream_head(std::move(response), stream);
+    ASSERT_TRUE(rejected);
+    EXPECT_EQ(rejected->connection_plan().close_policy(), http1_close_policy::close_after_response);
+    ASSERT_TRUE(ruvia::append_http1_response_head(rejected->response(), output, rejected->response_head_plan()));
+    EXPECT_NE(output.view().find("\r\nConnection: close\r\n"), std::string_view::npos);
+    EXPECT_NE(output.view().find("\r\nTransfer-Encoding: chunked\r\n"), std::string_view::npos);
+}
+
+TEST(Ruvia, http1_connect_rejection_cannot_use_head_only_framing) {
+    const auto head_request = parse_http1_request_message("HEAD / HTTP/1.1\r\nHost: example.test\r\n\r\n");
+    ASSERT_TRUE(head_request.complete());
+    for (const std::string_view wire : {"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n", "CONNECT example.test:443 HTTP/1.0\r\n\r\n"}) {
+        const auto parsed = parse_http1_request_message(wire);
+        ASSERT_TRUE(parsed.complete());
+        ruvia::http_response response;
+        response.status(ruvia::http_status::forbidden);
+        response.header("Content-Length", "3");
+        const auto connection = ruvia::commit_http1_final_response(response, parsed.state_.connection_plan());
+        ASSERT_TRUE(connection);
+        ASSERT_EQ(connection->close_policy(), http1_close_policy::close_after_response);
+        ruvia::http_response_head_buffer output;
+        const auto stream = ruvia::plan_http1_response_stream_head(ruvia::plan_http_response_body(http_known_method::head, response.status()), *connection, ruvia::http1_message_framing::known_length(3));
+        EXPECT_EQ(ruvia::append_http1_response_head(response, output, stream), tl::unexpected(ruvia::http_response_head_error::response_plan_mismatch));
+
+        response.static_body(ruvia::static_text{"bad"});
+        const auto wrong = ruvia::plan_http1_buffered_response_head(ruvia::plan_buffered_http_response_write(http_known_method::head, response), *connection);
+        EXPECT_EQ(ruvia::append_http1_response_head(response, output, wrong), tl::unexpected(ruvia::http_response_head_error::response_plan_mismatch));
+        EXPECT_TRUE(output.view().empty());
+
+        const auto rejection = ruvia::plan_http1_buffered_response_head(ruvia::plan_buffered_http_response_write(http_known_method::connect, response), *connection);
+        ASSERT_TRUE(ruvia::append_http1_response_head(response, output, rejection));
+        EXPECT_TRUE(rejection.send_body());
+        EXPECT_NE(output.view().find("\r\nContent-Length: 3\r\n"), std::string_view::npos);
+        EXPECT_NE(output.view().find("\r\nConnection: close\r\n"), std::string_view::npos);
+    }
+
+    const auto connection = head_request.state_.connection_plan().with_tunnel_request();
+    const auto stream = ruvia::plan_http1_response_stream(head_request.state_.request(), connection, http1_close_policy::allow_reuse, ruvia::http1_request_body_consumption::complete);
+    ruvia::http_response response;
+    response.status(ruvia::http_status::forbidden);
+    response.header("Content-Length", "3");
+    const auto result = ruvia::prepare_http1_response_stream_head(std::move(response), stream);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), ruvia::http_response_head_error::response_plan_mismatch);
 }
 
 TEST(Ruvia, http1_parse_options_and_opaque_metadata_boundaries) {
@@ -598,6 +863,16 @@ TEST(Ruvia, http1_parse_head_byte_and_field_count_limits) {
     EXPECT_TRUE(is_failure(parse_http1_request_message("GET / HTTP/1.1\r\nX-Big: " + std::string(64 * 1024, 'a')), http_parse_error::header_too_large));
     EXPECT_TRUE(is_failure(parse_http1_request_message("\r\nGET /" + std::string(ruvia::max_http_header_bytes, 'a')), http_parse_error::uri_too_long));
     EXPECT_EQ(ruvia::make_http_protocol_error(http_parse_error::uri_too_long).status(), ruvia::http_status::uri_too_long);
+    constexpr std::string_view suffix = " HTTP/1.1\r\n";
+    for (const auto suffix_bytes : {std::size_t{1}, suffix.size() - 1, suffix.size()}) {
+        std::string request = "GET /";
+        request.append(ruvia::max_http_header_bytes - request.size() - suffix_bytes, 'a').append(suffix).append("Host: x\r\n\r\n");
+        const auto expected = suffix_bytes == suffix.size() ? http_parse_error::header_too_large : http_parse_error::uri_too_long;
+        http1_server_request_parser parser;
+        ASSERT_TRUE(parser.parse(std::string_view(request).substr(0, ruvia::max_http_header_bytes - 1)).holds<ruvia::decode_need_input>());
+        EXPECT_TRUE(is_failure(parser.parse(request), expected)) << suffix_bytes;
+        EXPECT_EQ(parser.connection_plan().close_policy(), http1_close_policy::close_after_response);
+    }
     EXPECT_TRUE(is_failure(parse_http1_request_message(std::string(ruvia::max_http_header_bytes, 'G')), http_parse_error::header_too_large));
     EXPECT_TRUE(is_failure(parse_http1_request_message("GET / " + std::string(ruvia::max_http_header_bytes, 'H')), http_parse_error::header_too_large));
 
@@ -705,6 +980,8 @@ TEST(Ruvia, http1_parse_cleartext_request_line_classification) {
         cleartext_case{"GET / HTTP/9.0\r\nHost: x\r\n", http_parse_error::unsupported_http_version, false, true},
         cleartext_case{"GET / HTTP/1.1 extra\r\n", http_parse_error::invalid_request_line, false, true},
         cleartext_case{"GET /\nHTTP/1.1\r\nHost: x\r\n\r\n", http_parse_error::invalid_request_line, false, false},
+        cleartext_case{"GET /path\vHTTP/1.1\r\nHost: x\r\n\r\n", http_parse_error::invalid_request_line, false, true},
+        cleartext_case{"GET /path\fHTTP/1.1\r\nHost: x\r\n\r\n", http_parse_error::invalid_request_line, false, true},
         cleartext_case{" GET /hello HTTP/1.1\r\nHost: x\r\n\r\n", http_parse_error::invalid_request_line, false, true},
         cleartext_case{"GET /hello http/1.1\r\nHost: x\r\n\r\n", http_parse_error::invalid_request_line, false, true},
         cleartext_case{"GET /hello FOO/1.1\r\nHost: x\r\n\r\n", http_parse_error::invalid_request_line, false, true},

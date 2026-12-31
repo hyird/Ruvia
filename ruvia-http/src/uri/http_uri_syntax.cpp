@@ -5,11 +5,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/url_encoding.h"
 #include "ruvia/utf8.h"
 
@@ -168,6 +170,59 @@ std::optional<uri_path_query> parse_uri_path_query(borrowed_text target, uri_pat
     return uri_path_query{value.substr(0, end), suffix};
 }
 
+// RFC 3986 §5.2.4. Keep the last contiguous run borrowed until another
+// survives. A chain of ".." can then drop a whole directory before we copy it.
+// Runs exclude the initial '/' and end in '/', including empty segments.
+void append_normalized_uri_path(std::string& output, std::string_view directory, std::string_view path, std::size_t suffix_size) {
+    output.push_back('/');
+    const auto root_size = output.size();
+    std::string_view pending;
+    const auto keep = [&](std::string_view run) {
+        if (!run.empty()) {
+            // Reserve the merge bound only if discontiguous runs already
+            // require heap storage. Otherwise wait for the exact final size.
+            if (pending.size() > output.capacity() - output.size()) {
+                output.reserve(root_size + directory.size() + path.size() + suffix_size);
+            }
+            output.append(pending);
+            pending = run;
+        }
+    };
+    const auto consume = [&](std::string_view input) {
+        std::size_t offset = 0;
+        while (offset < input.size()) {
+            const auto dot = input.find('.', offset);
+            if (dot == std::string_view::npos) {
+                break;
+            }
+            const bool parent = input.substr(dot).starts_with("..");
+            const auto end = dot + (parent ? 2U : 1U);
+            if ((dot != 0 && input[dot - 1] != '/') || (end != input.size() && input[end] != '/')) {
+                offset = end;
+                continue;
+            }
+            auto run = input.substr(0, dot);
+            if (parent) {
+                auto& last = run.empty() ? pending : run;
+                if (!last.empty()) {
+                    const auto slash = last.substr(0, last.size() - 1).rfind('/');
+                    last = slash == std::string_view::npos ? std::string_view{} : last.substr(0, slash + 1);
+                } else if (output.size() > root_size) {
+                    output.resize(output.rfind('/', output.size() - 2) + 1);
+                }
+            }
+            keep(run);
+            input.remove_prefix(end == input.size() ? end : end + 1);
+            offset = 0;
+        }
+        return input;
+    };
+    keep(consume(directory));
+    const auto tail = consume(path);
+    output.reserve(output.size() + pending.size() + tail.size() + suffix_size);
+    output.append(pending).append(tail);
+}
+
 std::optional<std::array<std::uint8_t, 4>> parse_ipv4_address(std::string_view value) noexcept {
     std::array<std::uint8_t, 4> octets;
     std::size_t offset = 0;
@@ -271,31 +326,79 @@ std::optional<std::array<std::uint16_t, 8>> parse_ipv6_address(std::string_view 
     return groups;
 }
 
-[[nodiscard]] bool is_valid_ipv_future(std::string_view literal) noexcept {
-    if (literal.size() < 4 || (literal.front() != 'v' && literal.front() != 'V')) {
-        return false;
-    }
+namespace {
 
-    std::size_t cursor_value = 1;
-    const auto version_begin = cursor_value;
-    while (cursor_value < literal.size() && decode_hex_nibble(literal[cursor_value]) >= 0) {
-        ++cursor_value;
-    }
-    if (cursor_value == version_begin || cursor_value >= literal.size() || literal[cursor_value] != '.') {
+// RFC 3986 §3.2.2: neither the version nor the address of an IPvFuture
+// literal has a length bound. Consume decoded bytes without a scratch copy.
+template <typename next_type>
+[[nodiscard]] bool valid_ipv_future_suffix(next_type next) noexcept {
+    unsigned char byte = 0;
+    if (!next(byte) || decode_hex_nibble(static_cast<char>(byte)) < 0) {
         return false;
     }
-    ++cursor_value;
-    if (cursor_value == literal.size()) {
+    do {
+        if (!next(byte)) {
+            return false;
+        }
+    } while (decode_hex_nibble(static_cast<char>(byte)) >= 0);
+    if (byte != '.' || !next(byte)) {
         return false;
     }
-
-    literal.remove_prefix(cursor_value);
-    for (const unsigned char byte : literal) {
+    do {
         if ((uri_component_mask_table[byte] & uri_mask_userinfo) == 0) {
             return false;
         }
-    }
+    } while (next(byte));
     return true;
+}
+
+}  // namespace
+
+bool is_valid_ipv_future(std::string_view literal) noexcept {
+    if (!literal.starts_with('v') && !literal.starts_with('V')) {
+        return false;
+    }
+    literal.remove_prefix(1);
+    return valid_ipv_future_suffix([&literal](unsigned char& byte) noexcept {
+        if (literal.empty()) {
+            return false;
+        }
+        byte = static_cast<unsigned char>(literal.front());
+        literal.remove_prefix(1);
+        return true;
+    });
+}
+
+bool consume_quoted_ip_literal(http_quoted_string_cursor& cursor) noexcept {
+    unsigned char first = 0;
+    if (!cursor.next(first)) {
+        return false;
+    }
+    if (first == 'v' || first == 'V') {
+        bool closed = false;
+        return valid_ipv_future_suffix([&](unsigned char& byte) noexcept {
+            if (!cursor.next(byte)) {
+                return false;
+            }
+            closed = byte == ']';
+            return !closed;
+        }) &&
+            closed;
+    }
+    // Six h16 groups with colons followed by a dotted IPv4 address.
+    std::array<char, 6 * 5 + 15> literal;
+    std::size_t size = 0;
+    auto byte = first;
+    while (byte != ']') {
+        if (size == literal.size()) {
+            return false;
+        }
+        literal[size++] = static_cast<char>(byte);
+        if (!cursor.next(byte)) {
+            return false;
+        }
+    }
+    return parse_ipv6_address({literal.data(), size}).has_value();
 }
 
 [[nodiscard]] bool is_valid_reg_name(std::string_view value) noexcept {
@@ -336,7 +439,49 @@ namespace ruvia {
 
 namespace ruvia::detail {
 
-bool is_valid_uri_authority(std::string_view value) noexcept {
+std::optional<uri_reference> parse_uri_reference(borrowed_text input, http_request_target_policy policy) noexcept {
+    auto value = input.view();
+    const auto hash = value.find('#');
+    if (hash != std::string_view::npos) {
+        if (!is_valid_uri_query_or_fragment(value.substr(hash + 1), policy)) {
+            return std::nullopt;
+        }
+        value = value.substr(0, hash);
+    }
+    std::string_view scheme;
+    const auto delimiter = value.find_first_of(":/?");
+    if (delimiter != std::string_view::npos && value[delimiter] == ':') {
+        scheme = value.substr(0, delimiter);
+        if (!is_valid_uri_scheme(scheme)) {
+            return std::nullopt;
+        }
+        value.remove_prefix(delimiter + 1);
+    }
+    std::optional<std::string_view> authority;
+    if (value.starts_with("//")) {
+        value.remove_prefix(2);
+        authority = value.substr(0, value.find_first_of("/?"));
+        value.remove_prefix(authority->size());
+    }
+    const auto target = parse_uri_path_query(value, uri_path_kind::redirect, policy);
+    if (!target) {
+        return std::nullopt;
+    }
+    return uri_reference{scheme, authority, *target, hash != std::string_view::npos};
+}
+
+bool is_valid_uri_reference_for_scheme(const uri_reference& ref) noexcept {
+    // RFC 6455 §3 forbids even an empty fragment on a WebSocket URI.
+    if (ref.has_fragment_ && is_websocket_uri_scheme(ref.scheme_)) {
+        return false;
+    }
+    return ref.authority_ ? is_valid_uri_authority_for_scheme(ref.scheme_, *ref.authority_) : !requires_host_authority(ref.scheme_);
+}
+
+bool is_valid_uri_authority_for_scheme(std::string_view scheme, std::string_view value) noexcept {
+    if (scheme.empty() || requires_http_authority(scheme)) {
+        return parse_http_authority(value).has_value();
+    }
     auto host_and_port = value;
     if (const auto delimiter = value.find('@'); delimiter != std::string_view::npos) {
         if (scan_uri_component(value.substr(0, delimiter), uri_mask_userinfo) != delimiter) {
@@ -344,15 +489,36 @@ bool is_valid_uri_authority(std::string_view value) noexcept {
         }
         host_and_port = value.substr(delimiter + 1);
     }
+    return is_valid_uri_host_port(host_and_port, requires_host_authority(scheme));
+}
 
+bool is_valid_uri_host_port(std::string_view value, bool require_host) noexcept {
     std::string_view host;
     std::string_view port;
     bool has_port = false;
-    if (!split_uri_host_port(host_and_port, host, port, has_port)) {
+    if (!split_uri_host_port(value, host, port, has_port)) {
         return false;
     }
+    return (host.empty() ? !require_host : is_valid_http_host(host)) && (!has_port || std::ranges::all_of(port, is_decimal_digit));
+}
 
-    return (host.empty() || is_valid_http_host(host)) && (!has_port || std::ranges::all_of(port, is_decimal_digit));
+std::optional<std::size_t> decode_uri_host_unreserved(std::string_view host, std::span<char> output) noexcept {
+    // RFC 3986 §§2.2–2.3: a reserved octet and its escape are distinct.
+    std::size_t size = 0;
+    for (std::size_t i = 0; i < host.size();) {
+        if (size == output.size()) {
+            return std::nullopt;
+        }
+        if (host[i] == '%') {
+            if (const auto byte = decode_percent_byte(host, i); byte && is_uri_unreserved_byte(*byte)) {
+                output[size++] = static_cast<char>(*byte);
+                i += 3;
+                continue;
+            }
+        }
+        output[size++] = host[i++];
+    }
+    return size;
 }
 
 bool is_valid_http_host(std::string_view value) noexcept {
@@ -400,7 +566,8 @@ std::optional<http_url_view> parse_http_url(borrowed_text input, http_url_parse_
         return std::nullopt;
     }
     const auto scheme = value.substr(0, scheme_end);
-    if (!http_ascii_equals_ignore_case(scheme, "http") && !http_ascii_equals_ignore_case(scheme, "https") && !http_ascii_equals_ignore_case(scheme, "ws") && !http_ascii_equals_ignore_case(scheme, "wss")) {
+    const bool is_http_scheme = detail::is_http_request_scheme(scheme);
+    if (!is_http_scheme && !detail::is_websocket_uri_scheme(scheme)) {
         return std::nullopt;
     }
     const auto rest = value.substr(scheme_end + 1);
@@ -415,6 +582,10 @@ std::optional<http_url_view> parse_http_url(borrowed_text input, http_url_parse_
     }
     const auto tail = address.substr(authority_text.size());
     const auto hash = tail.find('#');
+    // RFC 6455 §3 forbids even an empty fragment in a WebSocket URI.
+    if (!is_http_scheme && hash != std::string_view::npos) {
+        return std::nullopt;
+    }
     const auto target = tail.substr(0, hash);
     const auto parts = detail::parse_uri_path_query(target, detail::uri_path_kind::component, options.request_target_policy_);
     if (!parts) {
@@ -442,24 +613,23 @@ std::optional<std::string> normalize_http_url(std::string_view value, http_url_n
     const auto scheme = http_ascii_lowercase(parsed->scheme());
     const std::uint16_t default_port = (scheme == "https" || scheme == "wss") ? 443U : 80U;
 
-    auto host = http_ascii_lowercase(parsed->authority().host());
-    if (options.strip_trailing_host_dot_ && !host.empty() && host.back() == '.' && host.front() != '[') {
-        host.pop_back();
-        if (host.empty()) {
-            return std::nullopt;
-        }
-    }
-
     std::string result;
     result.reserve(value.size() + 2U);
     result.append(scheme);
     result.append("://");
-    result.append(host);
+    const auto host_begin = result.size();
+    detail::append_normalized_uri_host(parsed->authority().host(), result);
+    if (options.strip_trailing_host_dot_ && result.back() == '.') {
+        result.pop_back();
+        if (result.size() == host_begin) {
+            return std::nullopt;
+        }
+    }
     if (const auto port = parsed->authority().port(); port.has_value() && (!options.strip_default_port_ || port->value() != default_port)) {
         result.push_back(':');
         append_decimal(result, port->value());
     }
-    result.append(parsed->path());
+    detail::append_normalized_uri_path(result, {}, parsed->path().substr(1), 0);
     if (const auto query = parsed->query()) {
         result.push_back('?');
         result.append(*query);

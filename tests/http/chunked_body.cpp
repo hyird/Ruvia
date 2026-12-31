@@ -182,6 +182,14 @@ TEST(Ruvia, chunked_body_decoder_failures_bare_lf_quota_reset_and_replay) {
 }
 
 TEST(Ruvia, chunked_body_decoder_extensions_split_boundaries_and_response_drain) {
+    // RFC 9112 §7.1.1 permits BWS around ";" and "=", not at the
+    // end of the size line. An ignored extension must still be well formed.
+    for (const std::string_view line : {" 0\r\n", "0 \r\n", "0;flag\t\r\n", "0;x=v \r\n", "0;x=\"\"\t\r\n", "0;=v\r\n", "0;x=\r\n", "0;x=\"a\\\x7f\"\r\n"}) {
+        http1_chunked_body_decoder dec;
+        const auto result = decode_parts(dec, line, line.size() - 1);
+        EXPECT_EQ(result.error_, http1_chunk_decode_error::invalid_framing) << line;
+    }
+
     // Rich chunk-ext with quoted-string escapes & trailers tested at every byte split with quota=3.
     constexpr std::string_view wire =
         "A \t; Flag \t; Kind \t= \tToken\r\nabcdefghij\r\n"
@@ -304,7 +312,7 @@ TEST(Ruvia, chunked_body_decoder_trailer_filtering_obs_fold_and_fuzz) {
     struct filter_case final {
         std::string_view trailers_, req_, resp_;
     };
-    for (const auto& [trailers, req, resp] : {filter_case{"Content-Length: 1", "", ""}, filter_case{"Accept-Ranges: bytes", "", "accept-ranges=bytes;"}, filter_case{"Date: Sun, 06 Nov 1994 08:49:37 GMT", "date=Sun, 06 Nov 1994 08:49:37 GMT;", ""}, filter_case{"Cache-Control: no-cache\r\nX-Trace: abc\r\nETag: \"v\"", "x-trace=abc;etag=\"v\";", "x-trace=abc;etag=\"v\";"}}) {
+    for (const auto& [trailers, req, resp] : {filter_case{"Content-Length: 1", "", ""}, filter_case{"Accept-Ranges: bytes", "", "accept-ranges=bytes;"}, filter_case{"Date: Sun, 06 Nov 1994 08:49:37 GMT\r\nX-Trace: ok", "x-trace=ok;", "x-trace=ok;"}, filter_case{"Cache-Control: no-cache\r\nX-Trace: abc\r\nETag: \"v\"", "x-trace=abc;etag=\"v\";", "x-trace=abc;etag=\"v\";"}}) {
         const std::string wire = "0\r\n" + std::string(trailers) + "\r\n\r\nNEXT";
         for (const auto msg : {ruvia::http1_trailer_message::request, ruvia::http1_trailer_message::response}) {
             http1_chunked_body_decoder dec({.trailer_message_ = msg});

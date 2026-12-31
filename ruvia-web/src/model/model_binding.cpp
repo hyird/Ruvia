@@ -2,14 +2,17 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/detail/form_url_encoding.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_error.h"
@@ -17,6 +20,7 @@
 #include "ruvia/http_status.h"
 #include "ruvia/model_form.h"
 #include "ruvia/url_encoding.h"
+#include "ruvia/utf8.h"
 #include "ruvia/validation_issue.h"
 
 namespace ruvia {
@@ -151,14 +155,13 @@ void validate_request_parse_limits_and_status(const model_parse_limits& limits, 
     }
 }
 
-std::optional<bool> parse_request_bool(std::string_view decoded) noexcept {
-    if (decoded == "true" || decoded == "1") {
-        return true;
+void append_url_encoded_form_pair(std::string& out, std::string_view key, std::string_view value, std::string& scratch) {
+    if (!out.empty()) {
+        out.push_back('&');
     }
-    if (decoded == "false" || decoded == "0") {
-        return false;
-    }
-    return std::nullopt;
+    out.append(percent_encode_url_component(key, scratch, {.space_as_plus_ = true}));
+    out.push_back('=');
+    out.append(percent_encode_url_component(value, scratch, {.space_as_plus_ = true}));
 }
 
 std::optional<std::string_view> form_parse_budget::decode(std::string_view input, form_decode_buffer& buffer) {
@@ -207,147 +210,125 @@ std::optional<std::string_view> form_parse_budget::decode(std::string_view input
     return text;
 }
 
-namespace {
-
-[[nodiscard]] std::optional<std::size_t> parse_bracket_index(std::string_view segment) noexcept {
-    if (segment.empty()) {
-        return std::nullopt;
+std::span<const std::string_view> form_bracket_path::split(std::string_view key) noexcept {
+    const auto head = key.substr(0, key.find('['));
+    if (head.empty() || head.find(']') != std::string_view::npos) {
+        return {};
     }
-    if (segment.size() > 1 && segment.front() == '0') {
-        return std::nullopt;
-    }
-    for (char ch : segment) {
-        if (ch < '0' || ch > '9') {
-            return std::nullopt;
+    segments_[0] = head;
+    std::size_t size = 1;
+    key.remove_prefix(head.size());
+    while (!key.empty()) {
+        if (key.front() != '[' || size == segments_.size()) {
+            return {};
         }
+        const auto close = key.find_first_of("[]", 1);
+        if (close == std::string_view::npos || key[close] != ']') {
+            return {};
+        }
+        segments_[size++] = key.substr(1, close - 1);
+        key.remove_prefix(close + 1);
     }
-    return parse_integer<std::size_t>(segment);
+    return {segments_.data(), size};
 }
 
-[[nodiscard]] form_bracket_node* find_or_insert_object_member(form_bracket_node& node, std::string_view key, form_parse_budget& budget, bool case_insensitive = false) {
-    if (node.is_empty()) {
-        node.storage_.emplace<form_bracket_node::object_entries>();
+bool form_bracket_node::append(std::string_view raw, form_parse_budget& budget) {
+    if (is_empty()) {
+        storage_.emplace<scalar_list>();
     }
-    auto* entries = std::get_if<form_bracket_node::object_entries>(&node.storage_);
-    if (!entries) {
-        return nullptr;
+    auto* values = std::get_if<scalar_list>(&storage_);
+    if (!values || !budget.consume_bytes(sizeof(std::string_view))) {
+        return false;
     }
-    for (auto& entry : *entries) {
-        if (case_insensitive ? http_ascii_equals_ignore_case(entry.key_, key) : entry.key_ == key) {
-            return entry.value_.get();
-        }
-    }
-    if (!budget.consume_bytes(sizeof(form_bracket_node::member) + sizeof(form_bracket_node) + key.size())) {
-        return nullptr;
-    }
-    auto child = std::make_unique<form_bracket_node>();
-    auto* raw = child.get();
-    entries->push_back(form_bracket_node::member{std::string(key), std::move(child)});
-    return raw;
+    // Values borrow the original body or request fields, never decoded key scratch.
+    values->push_back(raw);
+    return true;
 }
 
-[[nodiscard]] form_bracket_node* find_or_insert_array_slot(form_bracket_node& node, std::optional<std::size_t> explicit_index, form_parse_budget& budget) {
-    if (node.is_empty()) {
-        node.storage_.emplace<form_bracket_node::array_entries>();
+form_bracket_node* form_bracket_node::member_for(std::string_view key, form_parse_budget& budget, bool charge_element) {
+    if (is_empty()) {
+        storage_.emplace<object_entries>();
     }
-    auto* entries = std::get_if<form_bracket_node::array_entries>(&node.storage_);
-    if (!entries) {
+    auto* entries = std::get_if<object_entries>(&storage_);
+    if (!entries || key.empty() || key.find('\0') != std::string_view::npos || !is_valid_utf8(key)) {
         return nullptr;
     }
-    const std::size_t index = explicit_index.value_or(entries->size());
+    const auto position = model_value_factory::prepare_map_key(*entries, key);
+    if (position.index_ != entries->size()) {
+        return &entries->begin()[static_cast<std::ptrdiff_t>(position.index_)].value_;
+    }
+    if ((charge_element && !budget.consume_element()) || !budget.consume_bytes(model_collection_item_bytes<object_entries>) || !budget.consume_bytes(key.size())) {
+        return nullptr;
+    }
+    return &model_value_factory::emplace_parsed_map_new(*entries, key, {}, position);
+}
+
+bool form_bracket_node::stage_unknown(std::size_t field_count, std::span<const std::string_view> parts, form_parse_budget& budget) {
+    // Unbound paths still participate in shape and sparse-index limits. Store
+    // only their shape in the slot after the last declared model field.
+    auto* extra = indexed_child(field_count, budget, false);
+    auto* node = extra ? extra->member_for(parts.front(), budget, false) : nullptr;
+    for (const auto part : parts.subspan(1)) {
+        if (!node) {
+            return false;
+        }
+        if (part.empty() || part.find_first_not_of("0123456789") == std::string_view::npos) {
+            node = node->element_for(part, budget).first;
+        } else {
+            node = node->member_for(part, budget);
+        }
+    }
+    if (!node) {
+        return false;
+    }
+    if (node->is_empty()) {
+        node->storage_.emplace<scalar_list>();
+    }
+    return node->as_scalars() != nullptr;
+}
+
+std::pair<form_bracket_node*, std::size_t> form_bracket_node::element_for(std::string_view key, form_parse_budget& budget) {
+    std::size_t index = 0;
+    if (key.empty()) {
+        if (const auto* items = as_array()) {
+            index = items->size();
+        }
+    } else {
+        if (key.front() < '0' || key.front() > '9' || (key.size() > 1 && key.front() == '0')) {
+            return {};
+        }
+        const auto parsed = parse_integer<std::size_t>(key);
+        if (!parsed) {
+            return {};
+        }
+        index = *parsed;
+    }
+    return {indexed_child(index, budget, true), index};
+}
+
+form_bracket_node* form_bracket_node::indexed_child(std::size_t index, form_parse_budget& budget, bool charge_elements) {
+    if (is_empty()) {
+        storage_.emplace<array_entries>();
+    }
+    auto* entries = std::get_if<array_entries>(&storage_);
+    if (!entries || index >= entries->max_size()) {
+        return nullptr;
+    }
     if (index >= entries->size()) {
-        if (index >= entries->max_size()) {
-            return nullptr;
-        }
-        const std::size_t added = index + 1 - entries->size();
-        if (!budget.consume_elements(added) || !budget.consume_bytes(added * sizeof(std::unique_ptr<form_bracket_node>))) {
+        const auto added = index + 1 - entries->size();
+        if ((charge_elements && !budget.consume_elements(added)) || !budget.consume_bytes(added * sizeof(array_entries::value_type))) {
             return nullptr;
         }
         entries->resize(index + 1);
     }
-    if (!(*entries)[index]) {
+    auto& child = (*entries)[index];
+    if (!child) {
         if (!budget.consume_bytes(sizeof(form_bracket_node))) {
             return nullptr;
         }
-        (*entries)[index] = std::make_unique<form_bracket_node>();
+        child = std::make_unique<form_bracket_node>();
     }
-    return (*entries)[index].get();
-}
-
-}  // namespace
-
-bool insert_form_bracket_entry(form_bracket_node& root, std::string_view key, std::string_view value, form_value_encoding encoding, form_parse_budget& budget, bool case_insensitive_root) {
-    if (key.empty()) {
-        return false;
-    }
-    const auto first_bracket = key.find('[');
-    const auto root_key = first_bracket == std::string_view::npos ? key : key.substr(0, first_bracket);
-    if (root_key.empty()) {
-        return false;
-    }
-
-    auto* current = find_or_insert_object_member(root, root_key, budget, case_insensitive_root);
-    if (!current) {
-        return false;
-    }
-
-    std::size_t pos = first_bracket;
-    std::size_t depth = 1;
-    while (pos != std::string_view::npos && pos < key.size()) {
-        if (key[pos] != '[' || ++depth > max_json_depth) {
-            return false;
-        }
-        const auto close = key.find(']', pos + 1);
-        if (close == std::string_view::npos) {
-            return false;
-        }
-        const auto segment = key.substr(pos + 1, close - pos - 1);
-        if (segment.find('[') != std::string_view::npos) {
-            return false;
-        }
-        if (segment.empty()) {
-            current = find_or_insert_array_slot(*current, std::nullopt, budget);
-        } else if (const auto index = parse_bracket_index(segment)) {
-            if (std::holds_alternative<form_bracket_node::object_entries>(current->storage_)) {
-                current = find_or_insert_object_member(*current, segment, budget);
-            } else {
-                current = find_or_insert_array_slot(*current, *index, budget);
-            }
-        } else {
-            current = find_or_insert_object_member(*current, segment, budget);
-        }
-        if (!current) {
-            return false;
-        }
-        pos = close + 1;
-    }
-
-    if (current->is_empty()) {
-        current->storage_.emplace<form_bracket_node::scalar_list>();
-    }
-    auto* scalars = std::get_if<form_bracket_node::scalar_list>(&current->storage_);
-    if (!scalars) {
-        return false;
-    }
-
-    form_decode_buffer value_buffer;
-    std::string_view decoded_value = value;
-    if (encoding == form_value_encoding::url_encoded) {
-        const auto decoded = budget.decode(value, value_buffer);
-        if (!decoded) {
-            return false;
-        }
-        decoded_value = *decoded;
-    }
-    if (!budget.consume_bytes(sizeof(std::string) + decoded_value.size())) {
-        return false;
-    }
-    if (!value_buffer.overflow_.empty()) {
-        scalars->push_back(std::move(value_buffer.overflow_));
-    } else {
-        scalars->emplace_back(decoded_value);
-    }
-    return true;
+    return child.get();
 }
 
 }  // namespace detail

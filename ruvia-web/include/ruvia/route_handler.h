@@ -3,6 +3,8 @@
 #include <concepts>
 #include <cstddef>
 #include <functional>
+#include <memory>
+#include <stdexcept>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -15,6 +17,7 @@
 #include "ruvia/move_only_function.h"
 #include "ruvia/task.h"
 #include "ruvia/validation_issue.h"
+#include "ruvia/worker_services.h"
 
 namespace ruvia {
 
@@ -136,7 +139,8 @@ constexpr bool modifier_reads_request_body() noexcept {
 template <route_modifier modifier_type>
 constexpr auto modifier_models() noexcept {
     if constexpr (is_model_validator_modifier<modifier_type>) {
-        return route_model_arguments<modifier_reads_request_body<modifier_type>(), typename std::remove_cvref_t<modifier_type>::ruvia_validation_body_type>{};
+        using model = typename std::remove_cvref_t<modifier_type>::ruvia_validation_body_type;
+        return route_model_arguments<modifier_reads_request_body<modifier_type>(), std::remove_cvref_t<model>>{};
     } else {
         return route_model_arguments<false>{};
     }
@@ -180,81 +184,19 @@ struct handler_signature final {
     static constexpr bool is_member = false;
 };
 
-template <typename result_type, typename class_type, typename... args_types>
-struct handler_signature<result_type (class_type::*)(args_types...)> final {
+template <typename method_type>
+    requires member_function_traits<method_type>::valid
+struct handler_signature<method_type> final {
+    using method = member_function_traits<method_type>;
     static constexpr bool valid = true;
     static constexpr bool is_member = true;
-    using controller_type = class_type;
-    using return_type = result_type;
-    using args_list = route_type_list<args_types...>;
-};
-template <typename result_type, typename class_type, typename... args_types>
-struct handler_signature<result_type (class_type::*)(args_types...) const> final {
-    static constexpr bool valid = true;
-    static constexpr bool is_member = true;
-    using controller_type = class_type;
-    using return_type = result_type;
-    using args_list = route_type_list<args_types...>;
-};
-template <typename result_type, typename class_type, typename... args_types>
-struct handler_signature<result_type (class_type::*)(args_types...) &> final {
-    static constexpr bool valid = true;
-    static constexpr bool is_member = true;
-    using controller_type = class_type;
-    using return_type = result_type;
-    using args_list = route_type_list<args_types...>;
-};
-template <typename result_type, typename class_type, typename... args_types>
-struct handler_signature<result_type (class_type::*)(args_types...) const&> final {
-    static constexpr bool valid = true;
-    static constexpr bool is_member = true;
-    using controller_type = class_type;
-    using return_type = result_type;
-    using args_list = route_type_list<args_types...>;
-};
-template <typename result_type, typename class_type, typename... args_types>
-struct handler_signature<result_type (class_type::*)(args_types...) noexcept> final {
-    static constexpr bool valid = true;
-    static constexpr bool is_member = true;
-    using controller_type = class_type;
-    using return_type = result_type;
-    using args_list = route_type_list<args_types...>;
-};
-template <typename result_type, typename class_type, typename... args_types>
-struct handler_signature<result_type (class_type::*)(args_types...) const noexcept> final {
-    static constexpr bool valid = true;
-    static constexpr bool is_member = true;
-    using controller_type = class_type;
-    using return_type = result_type;
-    using args_list = route_type_list<args_types...>;
-};
-template <typename result_type, typename class_type, typename... args_types>
-struct handler_signature<result_type (class_type::*)(args_types...) & noexcept> final {
-    static constexpr bool valid = true;
-    static constexpr bool is_member = true;
-    using controller_type = class_type;
-    using return_type = result_type;
-    using args_list = route_type_list<args_types...>;
-};
-template <typename result_type, typename class_type, typename... args_types>
-struct handler_signature<result_type (class_type::*)(args_types...) const & noexcept> final {
-    static constexpr bool valid = true;
-    static constexpr bool is_member = true;
-    using controller_type = class_type;
-    using return_type = result_type;
-    using args_list = route_type_list<args_types...>;
+    using controller_type = typename method::owner_type;
+    using return_type = typename method::return_type;
+    using args_list = typename method::args_list;
 };
 
-template <typename result_type, typename... args_types>
-struct handler_signature<result_type (*)(args_types...)> final {
-    static constexpr bool valid = true;
-    static constexpr bool is_member = false;
-    using return_type = result_type;
-    using args_list = route_type_list<args_types...>;
-};
-
-template <typename result_type, typename... args_types>
-struct handler_signature<result_type (*)(args_types...) noexcept> final {
+template <bool nonthrowing, typename result_type, typename... args_types>
+struct handler_signature<result_type (*)(args_types...) noexcept(nonthrowing)> final {
     static constexpr bool valid = true;
     static constexpr bool is_member = false;
     using return_type = result_type;
@@ -369,7 +311,7 @@ private:
     using unbound_list = typename route_type_list_difference<requested_list, explicit_list>::type;
 
     static consteval bool check_models() {
-        if constexpr (!parsed::valid) {
+        if constexpr (!parsed::valid || !route_type_list_unique_v<explicit_list>) {
             return false;
         } else if constexpr (unbound_list::size == 0) {
             return true;
@@ -398,10 +340,25 @@ public:
         return sig::valid && check_controller() && check_models();
     }
 
-    static auto controller_type_descriptor() noexcept
-        requires(is_member && valid())
+    template <typename fn_type>
+    [[nodiscard]] static staged_route_target bind_target(fn_type&& handler)
+        requires(valid())
     {
-        return controller_descriptor_of<typename sig::controller_type>();
+        if (is_null_callable(handler)) {
+            throw std::invalid_argument("route handler must not be empty");
+        }
+        if constexpr (is_member) {
+            using controller = typename sig::controller_type;
+            return controller_action{
+                .type_key_ = type_key<controller>(),
+                .create_ = [] {
+                return erase_worker_instance(std::make_unique<controller>());
+            },
+                .member_ = inline_member_action::make(handler),
+            };
+        } else {
+            return callable_descriptor::make(std::forward<fn_type>(handler));
+        }
     }
 
 private:

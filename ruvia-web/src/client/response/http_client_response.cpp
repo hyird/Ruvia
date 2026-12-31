@@ -30,6 +30,7 @@
 #include "ruvia/byte_view.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_response_head.h"
@@ -422,7 +423,7 @@ void http_client_content_decoder_deleter::operator()(http_client_content_decoder
 // responses still deliver headers first without pre-buffering to EOF.
 void configure_http_client_response_decoding(http_client_response_state& state_value, const http_response_body_plan& plan) {
     state_value.flags_.body_decoded_ = false;
-    state_value.flags_.body_decode_blocks_forwarding_ = false;
+    state_value.flags_.taken_headers_no_transform_ = false;
     state_value.body_.content_decoder_.reset();
     // A 206 body (single range or multipart/byteranges) holds slices of the
     // encoded representation that cannot be decoded alone (RFC 9110 §14,
@@ -448,7 +449,6 @@ void configure_http_client_response_decoding(http_client_response_state& state_v
     if (parsed_coding.codings().empty()) {
         return;
     }
-    state_value.flags_.body_decode_blocks_forwarding_ = has_http_cache_no_transform(state_value.head_.headers_);
     state_value.flags_.body_decoded_ = true;
     state_value.body_.content_decoder_.reset(new http_client_content_decoder(
         state_value.memory_domain(),
@@ -543,8 +543,12 @@ void publish_http_client_final_head(http_client_response_state& state_value, cli
     state_value.head_.status_ = head.status_;
     state_value.head_.protocol_version_ = head.protocol_version_;
     const auto body_plan = plan_http_response_body(state_value.head_.request_method_, status);
-    // HTTP/1 keeps its parser-selected framing, including 205 and Upgrade.
+    auto* const tunnel = state_value.tunnel();
+    // The HTTP/1 parser already validates CONNECT-UDP before reporting Upgrade.
     if (head.protocol_version_ == http_protocol_version::http2 || head.protocol_version_ == http_protocol_version::http3) {
+        if (head.opens_tunnel_ && tunnel->udp_ && !validate_http_connect_udp_response(head.protocol_version_, status, state_value.head_.headers_)) {
+            throw client_failure_exception(make_error_code(http_client_errc::protocol_error), "invalid CONNECT-UDP response head");
+        }
         state_value.head_.framing_ = body_plan.content_semantics() == http_response_content_semantics::connect_tunnel
             ? http_client_response_framing::tunnel
             : body_plan.body_suppressed()
@@ -557,18 +561,14 @@ void publish_http_client_final_head(http_client_response_state& state_value, cli
         policy.retain_response_cookies(*head.origin_target_, state_value.head_.headers_);
     }
 #ifdef RUVIA_ENABLE_HTTP3
-    if (request) {
+    if (request && status != http_status::misdirected_request) {
         state_value.pool_->observe_alt_svc(request->route(), state_value.head_.headers_, state_value.attempt().alt_svc_request_time_);
     }
     if (head.protocol_version_ == http_protocol_version::http3) {
         state_value.attempt().suppress_http3_data_ = !head.opens_tunnel_ && (body_plan.body_suppressed() || body_plan.content_semantics() != http_response_content_semantics::with_content);
     }
 #endif
-    auto* const tunnel = state_value.tunnel();
     if (tunnel != nullptr) {
-        if (head.opens_tunnel_ && tunnel->udp_ && !validate_http_connect_udp_response(state_value.head_.protocol_version_, status, state_value.head_.headers_).has_value()) {
-            throw client_failure_exception(make_error_code(http_client_errc::protocol_error), "invalid CONNECT-UDP response head");
-        }
         tunnel->accepted_ = head.opens_tunnel_;
         if (!tunnel->accepted_) {
             tunnel->output_.stop();
@@ -583,6 +583,11 @@ void publish_http_client_final_head(http_client_response_state& state_value, cli
         configure_http_client_response_decoding(state_value, body_plan);
     }
     state_value.flags_.head_ready_ = true;
+    // The driver can outlive the opening handshake by the whole tunnel
+    // lifetime. A validated final head ends CONNECTING, not tunnel EOF.
+    if (request && request->websocket()) {
+        state_value.pool_->release_websocket_opening(request->websocket()->opening_);
+    }
     if (request && request->has_body() && (state_value.attempt().body_write_complete_ || request->body().empty())) {
         request->discard_body();
     }
@@ -801,6 +806,10 @@ const http_header_block& http_client_response::headers() const& {
 http_header_block http_client_response::take_headers() && {
     auto& state_value = require_response_state(state_);
     state_value.require_owner_worker("HTTP response requires its owner worker");
+    // The body can still be forwarded after the field storage leaves the response.
+    if (!state_value.head_.headers_.empty()) {
+        state_value.flags_.taken_headers_no_transform_ = has_http_cache_no_transform(state_value.head_.headers_);
+    }
     return state_value.head_.take_headers(state_value.memory_domain());
 }
 const http_header_block& http_client_response::trailers() const& {
@@ -961,7 +970,7 @@ void detail::http_client_response_state::throw_if_output_interrupted() const {
 detail::http_client_operation_interruption::http_client_operation_interruption(http_client_response_state& state, http_client_operation_lane lane, const operation_options& operation) try :
     state_(state),
     lane_(lane),
-    interrupt_(state.interrupt_source_, state.memory_domain().worker(), operation, &state, lane == http_client_operation_lane::read ? &wake_reader : &abort_output, lane == http_client_operation_lane::read ? "HTTP client read" : "HTTP client write") {
+    interrupt_(state.memory_domain().worker(), operation, function_ref<void() noexcept>::from_member<&http_client_operation_interruption::interrupt>(*this), lane == http_client_operation_lane::read ? "HTTP client read" : "HTTP client write") {
     (lane == http_client_operation_lane::read ? state.read_operation_ : state.output_operation_) = &interrupt_;
 } catch (const std::system_error& error) {
     throw state.make_response_error(error.code(), lane == http_client_operation_lane::read ? "HTTP client read could not start" : "HTTP client write could not start");
@@ -971,19 +980,17 @@ detail::http_client_operation_interruption::~http_client_operation_interruption(
     (lane_ == http_client_operation_lane::read ? state_.read_operation_ : state_.output_operation_) = nullptr;
 }
 
-void detail::http_client_operation_interruption::wake_reader(void* state) noexcept {
-    auto& state_value = *static_cast<http_client_response_state*>(state);
-    state_value.head_signal_.notify();
-    state_value.body_signal_.notify();
-}
-
-void detail::http_client_operation_interruption::abort_output(void* state) noexcept {
-    auto& state_value = *static_cast<http_client_response_state*>(state);
-    if (auto* queue = state_value.output()) {
+void detail::http_client_operation_interruption::interrupt() noexcept {
+    if (lane_ == http_client_operation_lane::read) {
+        state_.head_signal_.notify();
+        state_.body_signal_.notify();
+        return;
+    }
+    if (auto* queue = state_.output()) {
         queue->stop();
     }
-    if (state_value.pool_ != nullptr && !state_value.flags_.complete_ && !state_value.flags_.abandoned_) {
-        state_value.pool_->abandon_response(state_value);
+    if (state_.pool_ != nullptr && !state_.flags_.complete_ && !state_.flags_.abandoned_) {
+        state_.pool_->abandon_response(state_);
     }
 }
 

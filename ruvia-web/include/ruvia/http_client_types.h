@@ -38,8 +38,10 @@ namespace ruvia {
 // library (std::invalid_argument otherwise).
 // https: TCP connections offer TLS ALPN for http1_ and http2_. http3_ alone
 // dials QUIC directly; beside a TCP version it follows an Alt-Svc h3 that an
-// authenticated response of the same route advertised. insecure_skip_verify
-// never learns alternatives but still permits explicit HTTP/3-only requests.
+// authenticated response for the same origin and route advertised. A 421
+// cannot advertise alternatives and evicts the one used, without a replay.
+// insecure_skip_verify never learns alternatives but still permits explicit
+// HTTP/3-only requests.
 // Without http3_ Alt-Svc never upgrades a request.
 // http: http1_ uses HTTP/1.1, http2_ alone prior-knowledge h2c; http3_ needs
 // https.
@@ -84,17 +86,16 @@ struct http_client_request_options final {
     http_request_field_source field_source_{http_request_field_source::generated};
     // 独立物理连接，既不借业务连接，也不归还业务复用池。
     bool fresh_connection_{false};
-    // Whether an idempotent request that fails before receiving any response
-    // bytes on a reused keep-alive connection may be automatically replayed on
-    // a fresh connection. Set false for proxy/webhook requests whose upstream
-    // side effects must not be re-sent automatically.
+    // 每个请求（重定向逐跳）最多自动重试一次，切换协议不重置次数。
+    // false 禁止已提交请求重发（包括对端明确拒绝处理）及 HTTP/3 0-RTT；
+    // 不禁止提交请求头前重新选路。流式上传与隧道提交后永不重放。
     bool allow_replay_{true};
     http_client_phase_timeouts timeouts_{};
     http_client_informational_callback informational_{};
     // 请求级路由覆盖；未设字段继承 alias，scheme 始终来自 alias 的 base_url_。
     // authority_：逻辑 Host / :authority（host[:port]，无 userinfo）。不同于
     // alias authority 时 Cookie jar 不参与，跨 origin 重定向丢弃全部覆盖；
-    // Alt-Svc 按实际路由（拨号 host、拨号端口、server name）记录与使用。
+    // Alt-Svc 按逻辑源站及实际路由（拨号 host、拨号端口、server name）隔离。
     std::optional<std::string> authority_{};
     // 物理拨号目标；域名只在新建连接时解析，并经 address_validator_ 校验。
     std::optional<std::string> dial_host_{};
@@ -438,10 +439,6 @@ private:
 [[nodiscard]] http_client_installer use_http_client(http_client_config config);
 [[nodiscard]] http_client_installer use_http_client_worker(http_client_worker_config config);
 [[nodiscard]] http_client_installer clear_http_clients() noexcept;
-[[nodiscard]] inline borrowed_http_client_installer bind_http_client(borrowed_text alias, const http_client& client RUVIA_LIFETIMEBOUND) noexcept {
-    return borrowed_http_client_installer(alias, client);
-}
-borrowed_http_client_installer bind_http_client(borrowed_text, const http_client&&) = delete;
 
 // Protocol and connection-pool failures of the HTTP client. An operation's
 // timeout or cancellation is not among them: the client reports it as

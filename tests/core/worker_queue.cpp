@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <coroutine>
 #include <cstddef>
@@ -108,10 +109,25 @@ struct member_probe final {
     [[nodiscard]] int read() const noexcept {
         return field_;
     }
+    int& add(int value) noexcept {
+        field_ += value;
+        return field_;
+    }
+    void checked_add(int value) {
+        if (value < 0) {
+            throw std::invalid_argument("negative increment");
+        }
+        field_ += value;
+    }
 };
 
 template <typename ref_type, auto fn>
 concept supports_from_function = requires { ref_type::template from_function<fn>(); };
+
+template <typename ref_type, auto member, typename target_type>
+concept supports_from_member = requires(target_type&& target) {
+    ref_type::template from_member<member>(std::forward<target_type>(target));
+};
 
 template <template <typename> class wrapper_template>
 struct accepts_single_type_template final {
@@ -500,77 +516,129 @@ TEST(Ruvia, worker_completion_lane_resume_and_failure_drain) {
 }
 
 TEST(Ruvia, worker_cancellation_registration_contracts) {
-    struct owner_t final {
-        std::uint64_t id_{0};
-        unsigned accepted_{0}, stale_{0};
-        void cancel_operation_by_id(std::uint64_t id) noexcept {
-            (id == id_ ? accepted_ : stale_) += 1;
-        }
-    };
-    using target_t = ruvia::worker_cancellation_target<owner_t>;
-    using reg_t = ruvia::worker_cancellation_registration<target_t>;
-    using ptr_t = std::shared_ptr<target_t>;
-    static_assert(std::is_constructible_v<reg_t, ptr_t&, std::uint64_t&> && std::is_constructible_v<reg_t, const ptr_t&, std::uint64_t&>);
-    static_assert(!std::is_constructible_v<reg_t, ptr_t&&, std::uint64_t&> && !std::is_constructible_v<reg_t, const ptr_t&&, std::uint64_t&>);
+    using registration = ruvia::worker_cancellation_registration;
+    static_assert(!std::is_copy_constructible_v<registration> && !std::is_move_constructible_v<registration>);
 
     ruvia::test::handoff_worker owner;
-    owner_t state;
-    auto target = ruvia::make_worker_cancellation_target(state, owner.worker_);
-    std::uint64_t dummy_id = 0, old_id = 0;
-    const ptr_t null_target;
-    EXPECT_THROW((void)target->next_operation_id(), std::logic_error);
-    EXPECT_THROW((reg_t(target, dummy_id)), std::logic_error);
-    EXPECT_THROW((reg_t(null_target, dummy_id)), std::invalid_argument);
-
-    std::optional<reg_t> current;
     ruvia::stop_source old_stop, new_stop, precancel;
     precancel.request_stop();
-    const auto posted = owner.worker_.post([&] {
-        reg_t reg;
-        EXPECT_FALSE(reg.bound());
-        EXPECT_THROW(reg.arm(new_stop.token()), std::logic_error);
-        reg.bind(target, dummy_id);
-        EXPECT_THROW(reg.bind(target, dummy_id), std::logic_error);
-        reg.arm(new_stop.token());
-        EXPECT_THROW(reg.arm(new_stop.token()), std::logic_error);
-        reg.reset();
-        EXPECT_EQ(dummy_id, 0U);
-        reg.bind(target, dummy_id, 77);
-        EXPECT_EQ(dummy_id, 77U);
-        reg.reset();
-        EXPECT_THROW((reg_t(target, dummy_id, 0)), std::invalid_argument);
+    unsigned old_calls = 0, new_calls = 0;
+    const auto old_callback = [&old_calls]() noexcept {
+        ++old_calls;
+    };
+    const auto new_callback = [&new_calls]() noexcept {
+        ++new_calls;
+    };
+    std::optional<registration> current;
+    EXPECT_THROW(current.emplace(owner.worker_, old_stop.token(), old_callback), std::logic_error);
+    {
+        const ruvia::worker_runner_guard runner(owner.attachment_);
+        auto& active = current.emplace();
+        EXPECT_THROW(active.arm(owner.worker_, {}, nullptr), std::invalid_argument);
+        active.arm(owner.worker_, precancel.token(), old_callback);
+        EXPECT_EQ(old_calls, 1U);
+        EXPECT_THROW(active.arm(owner.worker_, old_stop.token(), new_callback), std::logic_error);
+        active.reset();
+        active.arm(owner.worker_, old_stop.token(), old_callback);
+    }
 
-        try {
-            reg_t unwind_reg(target, state.id_);
-            unwind_reg.arm(precancel.token());
-            throw std::runtime_error("op failed");
-        } catch (const std::runtime_error&) {
-            EXPECT_EQ(state.id_, 0U);
-        }
-        EXPECT_EQ(state.accepted_, 1U);
-
-        current.emplace(target, state.id_);
-        old_id = current->id();
-        current->arm(old_stop.token());
-        std::jthread([&] {
-            old_stop.request_stop();
-        }).join();
-        current.reset();
-        EXPECT_EQ(state.id_, 0U);
-        current.emplace(target, state.id_);
-        current->arm(new_stop.token());
-    });
-    ASSERT_TRUE(posted.accepted());
-    owner.poll_as_runner();
-    EXPECT_TRUE(state.id_ != old_id && state.stale_ == 1U);
-    ASSERT_TRUE(owner.worker_.post([&] {
+    // Reuse exactly the same address while a foreign stop is in the queue.
+    old_stop.request_stop();
+    {
+        const ruvia::worker_runner_guard runner(owner.attachment_);
+        current.emplace(owner.worker_, new_stop.token(), new_callback);
+        owner.io_.poll();
+        EXPECT_EQ(old_calls, 1U);
+        EXPECT_EQ(new_calls, 0U);
         new_stop.request_stop();
+        EXPECT_EQ(new_calls, 1U);
         current.reset();
-        target->detach(state);
-        owner.attachment_.request_stop();
-    }).accepted());
-    owner.attachment_.run();
-    EXPECT_TRUE(state.accepted_ == 2U && state.id_ == 0U);
+    }
+    owner.stop_and_run();
+}
+
+TEST(Ruvia, worker_cancellation_reentrant_reset_rearm_and_batch_retirement) {
+    using registration = ruvia::worker_cancellation_registration;
+    ruvia::test::handoff_worker owner;
+    ruvia::stop_source first, peer, batch, replacement;
+    std::optional<registration> current, victim;
+    std::array<registration, 513> waiting;
+    unsigned delivered = 0, revoked = 0, replaced = 0;
+    const auto count = [&delivered, &owner]() noexcept {
+        EXPECT_TRUE(owner.worker_.is_current());
+        ++delivered;
+    };
+    const auto unexpected = [&revoked]() noexcept {
+        ++revoked;
+    };
+    const auto retire = [&current, &replaced]() noexcept {
+        ++replaced;
+        current.reset();
+    };
+    const auto rearm = [&current, &victim, &owner, &replacement, &retire]() noexcept {
+        victim.reset();
+        current->reset();
+        current->arm(owner.worker_, replacement.token(), retire);
+    };
+    {
+        const ruvia::worker_runner_guard runner(owner.attachment_);
+        current.emplace(owner.worker_, first.token(), rearm);
+        victim.emplace(owner.worker_, peer.token(), unexpected);
+        for (auto& item : waiting) {
+            item.arm(owner.worker_, batch.token(), count);
+        }
+    }
+    first.request_stop();
+    peer.request_stop();
+    batch.request_stop();
+    EXPECT_EQ(delivered, 0U);
+    owner.poll_as_runner();
+    EXPECT_FALSE(victim.has_value());
+    EXPECT_EQ(revoked, 0U);
+    EXPECT_EQ(delivered, waiting.size());
+    {
+        const ruvia::worker_runner_guard runner(owner.attachment_);
+        replacement.request_stop();
+        EXPECT_FALSE(current.has_value());
+        EXPECT_EQ(replaced, 1U);
+        for (auto& item : waiting) {
+            item.reset();
+        }
+    }
+    owner.stop_and_run();
+}
+
+TEST(Ruvia, worker_cancellation_racing_reset_cannot_reach_the_next_operation) {
+    ruvia::test::handoff_worker owner;
+    std::array<ruvia::stop_source, 64> sources;
+    ruvia::stop_source last;
+    unsigned calls = 0;
+    const auto callback = [&calls]() noexcept {
+        ++calls;
+    };
+    std::barrier phase(2);
+    std::jthread requester([&phase, &sources] {
+        for (auto& source : sources) {
+            phase.arrive_and_wait();
+            source.request_stop();
+        }
+    });
+    {
+        const ruvia::worker_runner_guard runner(owner.attachment_);
+        ruvia::worker_cancellation_registration current;
+        for (auto& source : sources) {
+            current.arm(owner.worker_, source.token(), callback);
+            phase.arrive_and_wait();
+            current.reset();
+        }
+        current.arm(owner.worker_, last.token(), callback);
+        requester.join();
+        owner.io_.poll();
+        EXPECT_EQ(calls, 0U);
+        last.request_stop();
+        EXPECT_EQ(calls, 1U);
+    }
+    owner.stop_and_run();
 }
 
 TEST(Ruvia, move_only_function_and_function_ref_contracts) {
@@ -589,6 +657,20 @@ TEST(Ruvia, move_only_function_and_function_ref_contracts) {
         !ruvia::function_ref_nontype_target<int(int) volatile, &double_value>);
     static_assert(!std::is_constructible_v<ruvia::function_ref<int(const member_probe&)>, decltype(&member_probe::read)> && !std::is_constructible_v<ruvia::function_ref<int(const member_probe&)>, decltype(&member_probe::field_)>);
     static_assert(!supports_from_function<ruvia::function_ref<int(const member_probe&)>, &member_probe::read> && !supports_from_function<ruvia::function_ref<const int&(int)>, &double_value> && supports_from_function<ruvia::function_ref<const int&(int&) noexcept>, &identity_ref>);
+    using read_ref = ruvia::function_ref<int() const noexcept>;
+    using add_ref = ruvia::function_ref<int&(int) noexcept>;
+    static_assert(!supports_from_member<read_ref, &member_probe::read, member_probe>);
+    static_assert(!supports_from_member<read_ref, &member_probe::read, const member_probe>);
+    static_assert(!supports_from_member<read_ref, static_cast<decltype(&member_probe::read)>(nullptr), member_probe&>);
+    static_assert(!supports_from_member<add_ref, &member_probe::add, const member_probe&>);
+    static_assert(!supports_from_member<ruvia::function_ref<int&(int) const>, &member_probe::add, member_probe&>);
+    static_assert(!supports_from_member<ruvia::function_ref<const int&()>, &member_probe::read, member_probe&>);
+    static_assert(!supports_from_member<ruvia::function_ref<void(int) noexcept>, &member_probe::checked_add, member_probe&>);
+    member_probe member{7};
+    const auto read = read_ref::from_member<&member_probe::read>(std::as_const(member));
+    const auto add = add_ref::from_member<&member_probe::add>(member);
+    EXPECT_EQ(&add(2), &member.field_);
+    EXPECT_EQ(read(), 9);
     static_assert(!std::is_constructible_v<ruvia::function_ref<int()>, decltype([] {
         return 1;
     })> &&
@@ -907,23 +989,73 @@ TEST(Ruvia, operation_abort_guard_past_and_stopped_contracts) {
     {
         const ruvia::worker_runner_guard r(owner.attachment_);
         EXPECT_EQ(ruvia::worker_ref::current().id(), owner.worker_.id());
-        ruvia::operation_abort_source s1;
-        bool unused = false;
-        EXPECT_THROW((void)ruvia::operation_abort_guard(s1, owner.worker_, {.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now() - std::chrono::milliseconds(1))}, &unused, [](void*) noexcept {}, "past"), std::system_error);
+        unsigned calls = 0;
+        const auto interrupt = [&calls]() noexcept {
+            ++calls;
+        };
+        try {
+            (void)ruvia::operation_abort_guard(owner.worker_, {.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now() - std::chrono::milliseconds(1))}, interrupt, "past");
+            FAIL() << "expired operation admitted";
+        } catch (const std::system_error& error) {
+            EXPECT_EQ(error.code(), std::errc::timed_out);
+        }
         owner.attachment_.request_stop();
         bool stopped_rejected = false;
         asio::post(owner.io_, [&] {
-            ruvia::operation_abort_source s2;
             try {
-                (void)ruvia::operation_abort_guard(s2, owner.worker_, {.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now() + std::chrono::hours(1))}, &unused, [](void*) noexcept {}, "stopped");
+                (void)ruvia::operation_abort_guard(owner.worker_, {.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now() + std::chrono::hours(1))}, interrupt, "stopped");
             } catch (const std::system_error& err) {
                 stopped_rejected = err.code() == std::errc::operation_canceled;
             }
         });
         owner.io_.run();
         EXPECT_TRUE(stopped_rejected);
+        EXPECT_EQ(calls, 0U);
     }
     EXPECT_FALSE(ruvia::worker_ref::current().valid());
+}
+
+TEST(Ruvia, event_loop_distinct_and_retired_failures_are_diagnosed_once) {
+    using namespace ruvia::test::worker_queue_tests;
+    const scoped_failure_sink guard(&record_unhandled_failure);
+    for (const bool grouped : {false, true}) {
+        {
+            const std::lock_guard lock(captured_failures_mutex());
+            captured_failures().clear();
+        }
+        ruvia::worker_ref retained;
+        {
+            ruvia::worker_runtime runtime;
+            retained = runtime.worker();
+            const auto primary = std::make_exception_ptr(std::runtime_error("primary"));
+            {
+                ruvia::worker_group group;
+                if (grouped) {
+                    group.add(runtime);
+                }
+                retained.report_failure(primary);
+                retained.report_failure(std::make_exception_ptr(std::runtime_error("primary")));
+                retained.report_failure(std::make_exception_ptr(std::runtime_error("secondary")));
+                if (grouped) {
+                    EXPECT_EQ(group.join(), primary);
+                } else {
+                    runtime.join();
+                }
+            }
+            retained.report_failure(std::make_exception_ptr(std::runtime_error("joined")));
+            EXPECT_EQ(runtime.observe_failure(), primary);
+        }
+        retained.report_failure(std::make_exception_ptr(std::runtime_error("destroyed")));
+        const std::lock_guard lock(captured_failures_mutex());
+        const auto& reports = captured_failures();
+        ASSERT_EQ(reports.size(), 3U);
+        EXPECT_EQ(reports[0].context_, "additional worker failure");
+        EXPECT_EQ(reports[0].detail_, "secondary");
+        EXPECT_EQ(reports[1].context_, "worker failure after retirement");
+        EXPECT_EQ(reports[1].detail_, "joined");
+        EXPECT_EQ(reports[2].context_, "worker failure after retirement");
+        EXPECT_EQ(reports[2].detail_, "destroyed");
+    }
 }
 
 TEST(Ruvia, unhandled_failure_sink_worker_group_collapse_and_selection_hash) {

@@ -66,7 +66,7 @@ task<http1_session_request_completion> dispatch_http1_body_route(http1_route_dis
     }
     const auto services = body_state.with_body(d.base_route_services_);
     try {
-        co_await d.routes_.dispatch_buffered_response(d.parsed_.request(), route_resolution_value, document_root_binding::none(), services, static_file_selection_mode::identity_only, d.response_);
+        co_await d.routes_.dispatch_buffered_response(d.parsed_.request(), route_resolution_value, services, d.response_);
     } catch (...) {
         exception = std::current_exception();
     }
@@ -323,9 +323,6 @@ task<std::optional<http1_session_request_completion>> dispatch_http_websocket_ro
 }
 
 http_response make_auto_https_redirect_response(const http_request& request, std::uint16_t https_port) {
-    http_response response;
-    response.status(ruvia::http_status::permanent_redirect);
-
     const auto authority = parse_http_authority(auto_https_redirect_authority(request));
     const auto host = authority ? authority->host() : std::string_view{};
     auto path = request.path();
@@ -354,7 +351,9 @@ http_response make_auto_https_redirect_response(const http_request& request, std
         location.push_back('?');
         location.append(query);
     }
-    response.header("Location", location);
+    // Proxy target policy can admit raw UTF-8. Generate Location with the
+    // same URI escaping and authority rules as an application redirect.
+    auto response = ruvia::response::redirect({.location_ = location, .status_ = http_status::permanent_redirect});
     // The Location is derived from the request's Host header, so this redirect
     // varies by Host. Mark it private so a shared cache never stores one Host's
     // redirect and serves it for another (a Host-header cache-poisoning open
@@ -414,7 +413,7 @@ http_response make_auto_https_redirect_response(const http_request& request, std
     const auto& parsed_value = work_set.parsed_;
     const auto* resolved = admission.resolved();
     if (resolved == nullptr) {
-        co_await routes_value.dispatch_buffered_response(parsed_value.request(), work_set.route_resolution_, options.document_root_.binding(), services, admission.static_file_mode(), response);
+        co_await routes_value.dispatch_buffered_response(parsed_value.request(), work_set.route_resolution_, services, response);
         // An unresolved request never reads its body, whether the shared Web
         // dispatch selected a document-root file, 404, 405, or OPTIONS response.
         auto completion = finalize_unread_body_response(response, parsed_value, request_head_bytes, buffer_view, session.request_sequence_, admission.body_limit());

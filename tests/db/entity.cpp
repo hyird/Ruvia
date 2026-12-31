@@ -42,6 +42,7 @@
 #include "ruvia/db_repository.h"
 #include "ruvia/http_date.h"
 #include "ruvia/http_server.h"
+#include "ruvia/json_builder.h"
 #include "ruvia/model_json.h"
 #ifdef RUVIA_ENABLE_REDIS
 #include "ruvia/redis_entity.h"
@@ -572,6 +573,14 @@ TEST(Ruvia, db_entity_output_views_encode_rows_relations_and_raw_json_into_the_e
         std::string appended = "prefix:";
         append_json(appended, response);
         EXPECT_EQ(appended, R"(prefix:{"data":[{"handle":"a\"b","avatar":"/w==","metadata":{"ok":true},"flags":[false,true],"department":{"title":"Ops"}},{"metadata":null}],"current":{"metadata":null}})");
+        mutable_json editable(response);
+        EXPECT_EQ(editable.to_json_string(), std::string_view(appended).substr(7));
+        if (auto* current = editable.find("current")) {
+            current->set("handle", "updated");
+            EXPECT_FALSE(rows.back().has_value<"handle">());
+        } else {
+            ADD_FAILURE() << "editable projection missing";
+        }
         return json_value::from(response);
     }();
     const auto rows = document.get<model_array<json_object>>("data").take_value();
@@ -584,6 +593,7 @@ TEST(Ruvia, db_entity_output_views_encode_rows_relations_and_raw_json_into_the_e
     invalid.set<"metadata">("{} false");
     EXPECT_THROW((void)to_json(invalid), std::invalid_argument);
     EXPECT_THROW((void)json_value::from(invalid), std::invalid_argument);
+    EXPECT_THROW((void)mutable_json(invalid), std::invalid_argument);
 
     // RUVIA_DB_TYPE(jsonb) without RUVIA_RAW_JSON encodes as a normal JSON string (decoupled).
     RUVIA_MODEL(sql_only_json_entity, RUVIA_DB_TABLE("sql_json"), RUVIA_REQUIRED_FIELD(payload, std::string, RUVIA_DB_TYPE(ruvia::db_data_type::jsonb)));
@@ -605,6 +615,7 @@ TEST(Ruvia, db_entity_return_values_own_rows_and_only_project_selected_fields_at
     full.set<"data">(std::move(rows));
     EXPECT_EQ(full.get<"data">().data(), address);
     EXPECT_EQ(full, full.clone());
+    EXPECT_EQ(mutable_json(full).to_json_string(), to_json(full));
     EXPECT_EQ(to_json(full), R"({"data":[{"handle":"ada","metadata":{"n":2},"audit_seq":99},{"handle":"lin","metadata":{"n":2},"audit_seq":99}]})");
     // Borrowed lvalue / span zero-copy projection without std::move:
     EXPECT_EQ(to_json(project_as<account_output>(full.get<"data">())), R"([{"handle":"ada","metadata":{"n":2}},{"handle":"lin","metadata":{"n":2}}])");
@@ -612,6 +623,7 @@ TEST(Ruvia, db_entity_return_values_own_rows_and_only_project_selected_fields_at
     data_response<projected_account_rows_view> borrowed_filtered;
     borrowed_filtered.set<"data">(full.get<"data">());
     EXPECT_EQ(to_json(borrowed_filtered), R"({"data":[{"handle":"ada","metadata":{"n":2}},{"handle":"lin","metadata":{"n":2}}]})");
+    EXPECT_EQ(mutable_json(borrowed_filtered).to_json_string(), to_json(borrowed_filtered));
 
     data_response<model_projection<account_output, account_rows>> filtered;
     filtered.set<"data">(project_as<account_output>(std::move(full).take<"data">()));
@@ -620,6 +632,7 @@ TEST(Ruvia, db_entity_return_values_own_rows_and_only_project_selected_fields_at
     const auto result = json_value::from(filtered);
     EXPECT_EQ(result.view(), R"({"data":[{"handle":"ada","metadata":{"n":2}},{"handle":"lin","metadata":{"n":2}}]})");
     EXPECT_EQ(to_json(filtered.clone()), result.view());
+    EXPECT_EQ(mutable_json(filtered).to_json_string(), result.view());
     filtered.set<"data">(account_rows{});
     EXPECT_EQ(to_json(filtered), R"({"data":[]})");
 
@@ -1696,7 +1709,7 @@ TEST(Ruvia, db_postgresql_cold_tx_stream_stop_token_and_client_lifecycle_races) 
             co_await client.connect();
             worker_signal entered(worker);
             router routes(worker);
-            routes.install(bind_db("main", client)).routes([&](ruvia::routes& r) {
+            routes.install(bind_client(client, "main")).routes([&](ruvia::routes& r) {
                 r.get("/stream", [&](buffered_context& c) -> task<http_response> {
                     stop_source uncancelled;
                     auto stream = co_await db(c, "main").with_options({.stop_token_ = uncancelled.token()}).query_stream("SELECT v FROM records");

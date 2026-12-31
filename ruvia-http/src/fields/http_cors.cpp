@@ -517,22 +517,25 @@ void merge_cors_vary(const http_request& request, http_response& response) {
     if (!response.status().is_successful() || request.path() == "*") {
         return false;
     }
-    const auto allow = response.header("Allow");
-    if (!allow) {
+    if (!detail::response_has_known_header(response, detail::response_header_allow)) {
         return true;  // Explicit OPTIONS handler without a resource method list.
     }
-    auto remaining = *allow;
+    // Allow is one #method list (RFC 9110 §§5.2, 10.2.1). A match does
+    // not excuse a malformed member in a later field line.
     bool found = false;
-    for (;;) {
-        const auto member = detail::read_http_field_name_member(remaining);
-        if (!member.name_) {
+    for (const auto& header : response.headers()) {
+        if (detail::http_response_header_access::known_bit(header) != detail::response_header_allow) {
+            continue;
+        }
+        const auto role = detail::http_response_header_access::field_role(header);
+        if (http_visit_token_list(header.value(), role, [&found, method](std::string_view member) noexcept {
+            found = found || member == method;
+            return true;
+        }) != http_field_list_parse_status::ok) {
             return false;
         }
-        found = found || *member.name_ == method;
-        if (!member.has_more_) {
-            return found;
-        }
     }
+    return found;
 }
 
 }  // namespace

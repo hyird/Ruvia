@@ -53,7 +53,7 @@ std::optional<websocket_compression> parse_response_extension(std::string_view t
     websocket_compression result_value{
         .enabled_ = true,
         .server_no_context_takeover_ = params->server_no_context_takeover_,
-        // The client's own takeover opt-out binds its deflater even when the server does not echo it.
+        // Keep the local opt-out even if the server ignores the hint (RFC 7692 §7.2.1).
         .client_no_context_takeover_ = offer.client_no_context_takeover_ || params->client_no_context_takeover_,
         .server_max_window_bits_ = params->server_max_window_bits_,
         .client_max_window_bits_ = params->client_max_window_bits_
@@ -64,8 +64,8 @@ std::optional<websocket_compression> parse_response_extension(std::string_view t
     if (offer.server_max_window_bits_ && (!result_value.server_max_window_bits_ || *result_value.server_max_window_bits_ > *offer.server_max_window_bits_)) {
         return {};
     }
-    // An offered client window binds this client even when the response omits
-    // it or selects a larger one (RFC 7692 section 7.1.2.2).
+    // The offer is only a hint on the wire. Keep our local compressor's
+    // smaller window even if the peer allows a larger one (RFC 7692 §7.2.1).
     if (offer.client_max_window_bits_ && (!result_value.client_max_window_bits_ || *result_value.client_max_window_bits_ > *offer.client_max_window_bits_)) {
         result_value.client_max_window_bits_ = offer.client_max_window_bits_;
     }
@@ -95,24 +95,23 @@ tl::expected<websocket_client_negotiation_result_view, error_type> validate(cons
                 return tl::unexpected(error_type::subprotocol);
             }
         } else if (kind == detail::http_field_kind::sec_websocket_extensions) {
+            // RFC 6455 §§9.1, 11.3.2 (erratum 3433): all response lines
+            // form one list. Only one permessage-deflate can be selected.
             extensions_present = true;
-            // Only one selection is supported. Ignore empty list members
-            // at either end; an interior comma cannot be part of a valid
-            // extension token, even after quoted-pair decoding (RFC 6455 §4.3).
-            const auto value = field.value();
-            const auto first = value.find_first_not_of(" \t,");
-            if (first == std::string_view::npos) {
-                continue;
-            }
-            if (result.compression_.enabled_) {
+            const auto status = http_visit_list_members(field.value(), http_field_list_role::recipient, [&result, &offer](std::string_view member) {
+                if (result.compression_.enabled_) {
+                    return http_field_list_parse_status::rejected;
+                }
+                const auto negotiation = parse_response_extension(member, offer);
+                if (!negotiation) {
+                    return http_field_list_parse_status::rejected;
+                }
+                result.compression_ = *negotiation;
+                return http_field_list_parse_status::ok;
+            });
+            if (status != http_field_list_parse_status::ok) {
                 return tl::unexpected(error_type::extensions);
             }
-            const auto last = value.find_last_not_of(" \t,");
-            const auto negotiation = parse_response_extension(value.substr(first, last - first + 1), offer);
-            if (!negotiation) {
-                return tl::unexpected(error_type::extensions);
-            }
-            result.compression_ = *negotiation;
         } else if (extended && classification.forbidden_in_binary_response()) {
             // Connection-specific fields are malformed in HTTP/2 (RFC 9113
             // section 8.2.2). Sec-WebSocket-Accept is superseded by :protocol
@@ -286,17 +285,7 @@ namespace {
 // Upgrade/Connection pair) and the handshake generates every Sec-WebSocket-*
 // field.
 bool is_reserved_handshake_header(std::string_view name, const detail::http_field_classification& field) noexcept {
-    switch (field.kind_) {
-        case detail::http_field_kind::sec_websocket_key:
-        case detail::http_field_kind::sec_websocket_version:
-        case detail::http_field_kind::sec_websocket_protocol:
-        case detail::http_field_kind::sec_websocket_extensions:
-            return true;
-        case detail::http_field_kind::other:
-            return field.managed_by_request_writer() || http_ascii_equals_ignore_case(name, "sec-websocket-accept");
-        default:
-            return field.managed_by_request_writer();
-    }
+    return field.managed_by_request_writer() || detail::is_sec_websocket_header(name);
 }
 }  // namespace
 
@@ -318,6 +307,15 @@ void validate_websocket_client_handshake_headers(argument_list<http_header_view>
 }
 
 http1_client_request_prepare_result prepare_http1_websocket_client_request(const http_origin_view& origin, std::string_view target, std::span<const char, 24> encoded_key, const websocket_client_negotiation& negotiation, borrowed_http_headers headers, std::span<char> head_buffer, http_request_field_source source, http_request_target_policy target_policy) {
+    if (!detail::is_valid_websocket_key({encoded_key.data(), encoded_key.size()})) {
+        return http1_client_request_prepare_error::invalid_header;
+    }
+    // Unlike the generic HTTP writer, the handshake owns the entire offer.
+    for (const auto& header : headers) {
+        if (is_reserved_handshake_header(header.name(), detail::classify_http_field_name(header.name()))) {
+            return http1_client_request_prepare_error::invalid_header;
+        }
+    }
     return detail::encode_http1_websocket_request(origin, target, encoded_key, negotiation, headers, head_buffer, source, target_policy);
 }
 

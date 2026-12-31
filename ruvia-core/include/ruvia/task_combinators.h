@@ -1,7 +1,6 @@
 #pragma once
 
 #include <concepts>
-#include <coroutine>
 #include <cstddef>
 #include <exception>
 #include <functional>
@@ -14,8 +13,10 @@
 #include <variant>
 
 #include "ruvia/delivery_result.h"
+#include "ruvia/detail/worker_task.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/lifetimebound.h"
+#include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -26,64 +27,6 @@
 #include "ruvia/worker_ref.h"
 
 namespace ruvia {
-
-// Yields execution back to the bound worker's resume queue so other ready
-// continuations and I/O completions run before this coroutine resumes.
-class yield_operation final {
-public:
-    yield_operation(const yield_operation&) = delete;
-    yield_operation& operator=(const yield_operation&) = delete;
-    yield_operation(yield_operation&& other) noexcept :
-        worker_(std::move(other.worker_)),
-        awaited_(other.awaited_),
-        suspended_(other.suspended_) {
-        if (other.awaited_ || other.suspended_) {
-            std::terminate();
-        }
-        other.awaited_ = true;
-    }
-    yield_operation& operator=(yield_operation&&) = delete;
-    void operator&() const = delete;
-    ~yield_operation() {
-        if (suspended_) {
-            std::terminate();
-        }
-    }
-
-    [[nodiscard]] bool await_ready() {
-        if (!worker_.valid() || awaited_) {
-            throw std::logic_error("yield operation cannot be awaited");
-        }
-        if (!worker_.is_current()) {
-            throw std::logic_error("yield operation must run on its bound worker");
-        }
-        awaited_ = true;
-        return false;
-    }
-
-    void await_suspend(std::coroutine_handle<> continuation) noexcept {
-        suspended_ = true;
-        worker_.defer_resume(continuation);
-    }
-
-    void await_resume() noexcept {
-        suspended_ = false;
-    }
-
-private:
-    friend yield_operation yield(worker_ref worker_value) noexcept;
-
-    explicit yield_operation(worker_ref worker_value) noexcept :
-        worker_(std::move(worker_value)) {}
-
-    worker_ref worker_;
-    bool awaited_{false};
-    bool suspended_{false};
-};
-
-[[nodiscard]] inline yield_operation yield(worker_ref worker_value) noexcept {
-    return yield_operation(std::move(worker_value));
-}
 
 // Runs `body(group)` inside a local task_group. If `body` throws, invokes
 // `on_error()`, requests group stop and joins all spawned children before
@@ -219,8 +162,26 @@ inline void require_active_call(const operation_options& options) {
     }
 }
 
-// The target owns its callable until the child coroutine retires. Host-specific
-// context arguments are borrowed only for the duration of the admitted job.
+// A synchronous call runs directly in the admitted turn, without a task frame.
+template <typename result_type, typename fn_type>
+void run_remote_target(fn_type& fn, worker_oneshot_sender<remote_call_outcome<result_type>> reply, const operation_options& options) {
+    remote_call_outcome<result_type> outcome;
+    try {
+        require_active_call(options);
+        if constexpr (std::is_void_v<result_type>) {
+            std::invoke(fn);
+            outcome.payload_.template emplace<0>();
+        } else {
+            outcome.payload_.template emplace<0>(std::invoke(fn));
+        }
+    } catch (...) {
+        outcome.payload_.template emplace<1>(std::current_exception());
+    }
+    (void)std::move(reply).send(std::move(outcome));
+}
+
+// Core owns the callable in this frame. A host can instead lend the callable
+// and context from the job that awaits this task.
 template <typename result_type, typename fn_type, typename... context_types>
 [[nodiscard]] task<void> run_remote_target_task(fn_type fn, worker_oneshot_sender<remote_call_outcome<result_type>> reply, operation_options options, context_types&... contexts) {
     remote_call_outcome<result_type> outcome;
@@ -405,36 +366,34 @@ template <typename fn_type>
         return detail::run_local_call_on<value_type>(std::move(caller), std::move(fn), std::move(options));
     }
     return detail::dispatch_worker_call<value_type>(std::move(caller), std::move(options), [target = std::move(target), fn = std::move(fn)](auto reply, operation_options bounds) mutable {
-        auto run = [target, fn = std::move(fn), reply = std::move(reply), bounds = std::move(bounds)]() mutable {
+        // The caller prepares the entire job only after reserving a slot.
+        // Dropping it before start closes the reply without invoking user code.
+        auto prepare = [&] {
             if constexpr (traits::is_task) {
-                detail::root_task_state<void>::launch_worker_task(target,
-                    detail::run_remote_target_task<value_type>(std::move(fn), std::move(reply), std::move(bounds)),
-                    [](std::exception_ptr failure) noexcept {
+                auto task_value = detail::run_remote_target_task<value_type>(std::move(fn), std::move(reply), std::move(bounds));
+                detail::worker_task execution(std::move(task_value), [](std::exception_ptr failure) noexcept {
                     if (failure) {
                         report_unhandled_failure("call_on target task", std::move(failure));
                     }
                 });
-            } else {
-                detail::remote_call_outcome<value_type> outcome;
-                try {
-                    detail::require_active_call(bounds);
-                    if constexpr (std::is_void_v<value_type>) {
-                        std::invoke(fn);
-                        outcome.payload_.template emplace<0>();
-                    } else {
-                        outcome.payload_.template emplace<0>(std::invoke(fn));
+                return [target, execution = std::move(execution)]() mutable {
+                    if (target.accepting()) {
+                        std::move(execution).start(std::move(target));
                     }
-                } catch (...) {
-                    outcome.payload_.template emplace<1>(std::current_exception());
-                }
-                (void)std::move(reply).send(std::move(outcome));
+                };
+            } else {
+                return [target, fn = std::move(fn), reply = std::move(reply), bounds = std::move(bounds)]() mutable {
+                    if (target.accepting()) {
+                        detail::run_remote_target<value_type>(fn, std::move(reply), bounds);
+                    }
+                };
             }
         };
         if (target.is_current()) {
-            run();
+            prepare()();
             return post_status::accepted;
         }
-        return target.post(std::move(run)).status();
+        return target.post_factory(prepare);
     });
 }
 

@@ -194,6 +194,26 @@ TEST(Ruvia, http_connect_udp_template_format_parse_and_validation) {
         EXPECT_TRUE(target && target->host_ == host && target->port_ == 443);
     }
     EXPECT_FALSE(format_http_connect_udp_path({.host_ = "fe80::1%eth0", .port_ = 80}).has_value() || format_http_connect_udp_path({.host_ = "[::1]", .port_ = 80}).has_value() || format_http_connect_udp_path({.host_ = "example.test", .port_ = 0}).has_value());
+    constexpr auto reg_name = "caf%C3%A9.test"sv;
+    constexpr auto expanded = "/.well-known/masque/udp/caf%25C3%25A9.test/53/"sv;
+    const auto path = format_http_connect_udp_path({.host_ = reg_name, .port_ = 53});
+    ASSERT_TRUE(path);
+    EXPECT_EQ(*path, expanded);
+    const auto target = parse_http_connect_udp_path(expanded);
+    ASSERT_TRUE(target);
+    EXPECT_EQ(target->host_, reg_name);
+    // A reg-name may contain sub-delimiters, but simple template expansion escapes them.
+    constexpr auto encoded = "/.well-known/masque/udp/a%2Bb%3Bc.test/53/"sv;
+    const auto expanded_name = format_http_connect_udp_path({.host_ = "a+b;c.test", .port_ = 53});
+    ASSERT_TRUE(expanded_name);
+    EXPECT_EQ(*expanded_name, encoded);
+    const auto parsed_name = parse_http_connect_udp_path(encoded);
+    ASSERT_TRUE(parsed_name);
+    EXPECT_EQ(parsed_name->host_, "a+b;c.test");
+    EXPECT_EQ(parse_http_connect_udp_path("/.well-known/masque/udp/a+b%3Bc.test/53/"), tl::unexpected(http_connect_udp_error::invalid_target));
+    EXPECT_EQ(parse_http_connect_udp_path("/.well-known/masque/udp/a%2Bb;c.test/53/"), tl::unexpected(http_connect_udp_error::invalid_target));
+    EXPECT_EQ(parse_http_connect_udp_path("/.well-known/masque/udp/bad%25xy.test/53/"), tl::unexpected(http_connect_udp_error::invalid_target));
+    EXPECT_EQ(parse_http_connect_udp_path("/.well-known/masque/udp/fe80%3A%3A1%2525eth0/53/"), tl::unexpected(http_connect_udp_error::invalid_target));
     const auto dec = parse_http_connect_udp_path("/.well-known/masque/udp/2001%3Adb8%3A%3A42/%344%33/"), maxp = parse_http_connect_udp_path("/.well-known/masque/udp/example.test/%306%35%35%33%35/");
     ASSERT_TRUE(dec && dec->host_ == "2001:db8::42" && dec->port_ == 443 && maxp && maxp->port_ == 65535);
     for (const auto bad : {"/.well-known/masque/udp/2001:db8::42/443/", "/.well-known/masque/udp/host/65536/", "/.well-known/masque/udp/example.test/%30/", "/.well-known/masque/udp/example.test/6553%36/", "/.well-known/masque/udp/example.test/%2b443/", "/.well-known/masque/udp/example.test/44%/", "/.well-known/masque/udp/example.test/44%00/"}) {
@@ -216,6 +236,18 @@ TEST(Ruvia, http_connect_udp_handshake_authority_and_field_matrix) {
     EXPECT_TRUE(validate_http_connect_udp_request(http11, {.authority_ = "example.test", .target_ = "/proxy", .headers_ = h1_f}).has_value() && validate_http_connect_udp_response(http11, http_status::switching_protocols, h1_f).has_value());
     EXPECT_FALSE(validate_http_connect_udp_request(http10, {.authority_ = "example.test", .target_ = "/proxy", .headers_ = h1_f}).has_value() || validate_http_connect_udp_request(http11, {.method_ = "CONNECT", .authority_ = "example.test", .target_ = "/proxy", .headers_ = h1_f}).has_value() || validate_http_connect_udp_response(http11, http_status::ok, h1_f).has_value());
     EXPECT_EQ(validate_http_connect_udp_response(http11, http_status::switching_protocols, ws_upg), tl::unexpected(invalid_response));
+    const std::array invalid_switches{
+        std::array{h1_f[1], h1_f[2], http_header_view{"upgrade", "CONNECT-UDP"}},
+        std::array{h1_f[1], http_header_view{"Upgrade", ""}, h1_f[2]},
+        std::array{h1_f[1], http_header_view{"Upgrade", "connect-udp, CONNECT-UDP"}, h1_f[3]},
+        std::array{h1_f[1], h1_f[2], http_header_view{"connection", "close"}},
+    };
+    for (const auto& fields : invalid_switches) {
+        EXPECT_EQ(validate_http_connect_udp_response(http11, http_status::switching_protocols, fields), tl::unexpected(invalid_response));
+    }
+    const auto with_body = make_http_request("GET", "/proxy", h1_f, as_bytes("payload"));
+    ASSERT_TRUE(with_body);
+    EXPECT_EQ(validate_http_connect_udp_request(*with_body), tl::unexpected(invalid_request));
     for (const auto target : {"https://example.test/.well-known/masque/udp/192.0.2.1/443/", "https://example.test/.well-known/masque/udp/192.0.2.1/443/?target=1"}) {
         EXPECT_TRUE(validate_http_connect_udp_request(make_http_request("GET", target, h1_f, {}).value()).has_value());
     }
@@ -229,6 +261,19 @@ TEST(Ruvia, http_connect_udp_handshake_authority_and_field_matrix) {
     const std::array dup_host{http_header_view{"Host", "[::1]"}, auth_f[1], auth_f[2], http_header_view{"host", "[::1]"}};
     EXPECT_EQ(validate_http_connect_udp_request(http11, {.authority_ = "[::1]", .target_ = "/proxy", .headers_ = dup_host}), tl::unexpected(invalid_request));
 
+    const std::array host_only{http_header_view{"host", "example.test"}};
+    for (const auto version : {http2, http3}) {
+        http_request_options options{.method_ = "CONNECT", .target_ = "/proxy", .protocol_version_ = version, .scheme_ = "https", .protocol_ = "connect-udp", .headers_ = host_only};
+        const auto missing_authority = make_http_request(options);
+        ASSERT_TRUE(missing_authority);
+        EXPECT_EQ(validate_http_connect_udp_request(*missing_authority), tl::unexpected(invalid_request));
+
+        options.authority_ = "example.test";
+        const auto with_authority = make_http_request(options);
+        ASSERT_TRUE(with_authority);
+        EXPECT_TRUE(validate_http_connect_udp_request(*with_authority));
+    }
+
     const std::array cap_true{http_header_view{"capsule-protocol", "?1"}}, cap_false{http_header_view{"Capsule-Protocol", "?0"}};
     const std::array upg_f{cap_true[0], http_header_view{"connection", "upgrade"}, http_header_view{"upgrade", "connect-udp"}};
     const std::array ka_f{cap_true[0], http_header_view{"Keep-Alive", "timeout=5"}}, cl0_f{cap_true[0], http_header_view{"Content-Length", "0"}}, cl5_f{cap_true[0], http_header_view{"Content-Length", "5"}}, te_ok{cap_true[0], http_header_view{"te", "trailers"}}, te_bad{cap_true[0], http_header_view{"te", "gzip"}};
@@ -236,6 +281,35 @@ TEST(Ruvia, http_connect_udp_handshake_authority_and_field_matrix) {
         return http_request_head_view{.method_ = m, .protocol_ = p, .scheme_ = s, .authority_ = "example.test", .target_ = "/proxy", .headers_ = h};
     };
     EXPECT_TRUE(validate_http_connect_udp_request(http2, h2("CONNECT", "connect-udp", "https", cap_true)).has_value() && validate_http_connect_udp_request_to_send(http2, h2("CONNECT", "connect-udp", "https", cap_true)).has_value() && validate_http_connect_udp_request(http2, h2("CONNECT", "connect-udp", "https", te_ok)).has_value() && validate_http_connect_udp_request_to_send(http2, h2("CONNECT", "connect-udp", "https", te_ok)).has_value());
+    for (const auto& content : {http_request_content_plan::bytes(""sv), http_request_content_plan::bytes("payload"), http_request_content_plan::streaming()}) {
+        auto request = h2("CONNECT", "connect-udp", "https", cap_true);
+        request.content_ = content;
+        EXPECT_EQ(validate_http_connect_udp_request_to_send(http2, request), tl::unexpected(invalid_request));
+    }
+    EXPECT_EQ(validate_http_connect_udp_request_to_send(http11, {.authority_ = "example.test", .headers_ = h1_f, .expectation_ = http_client_request_expectation::continue_}), tl::unexpected(invalid_request));
+    const std::array expect{cap_true[0], http_header_view{"Expect", "100-continue"}};
+    EXPECT_EQ(validate_http_connect_udp_request_to_send(http2, h2("CONNECT", "connect-udp", "https", expect)), tl::unexpected(invalid_request));
+    std::array te_upgrade{h1_f[0], h1_f[1], h1_f[2], cap_true[0], te_ok[1]};
+    const http_request_head_view te_request{.authority_ = "example.test", .headers_ = te_upgrade};
+    EXPECT_EQ(validate_http_connect_udp_request_to_send(http11, te_request), tl::unexpected(invalid_request));
+    te_upgrade[1] = {"Connection", "Upgrade, TE"};
+    EXPECT_TRUE(validate_http_connect_udp_request_to_send(http11, te_request).has_value());
+    te_upgrade[4] = {"TE", "chunked"};
+    EXPECT_EQ(validate_http_connect_udp_request_to_send(http11, te_request), tl::unexpected(invalid_request));
+
+    for (const auto host : {"example.test", "EXAMPLE.test", "example.test:443", "example.test:"}) {
+        const std::array fields{cap_true[0], http_header_view{"host", host}};
+        const auto request = h2("CONNECT", "connect-udp", "https", fields);
+        EXPECT_TRUE(validate_http_connect_udp_request(http2, request).has_value()) << host;
+        EXPECT_TRUE(validate_http_connect_udp_request_to_send(http2, request).has_value()) << host;
+        const bool identical = host == "example.test"sv;
+        const std::array h1_fields{fields[1], h1_f[1], h1_f[2], cap_true[0]};
+        const http_request_head_view h1{.scheme_ = "https", .authority_ = "example.test", .target_ = "/proxy", .headers_ = h1_fields};
+        EXPECT_TRUE(validate_http_connect_udp_request(http11, h1).has_value()) << host;
+        EXPECT_EQ(validate_http_connect_udp_request_to_send(http11, h1).has_value(), identical) << host;
+        EXPECT_EQ(validate_http_connect_udp_request(http3, request).has_value(), identical) << host;
+        EXPECT_EQ(validate_http_connect_udp_request_to_send(http3, request).has_value(), identical) << host;
+    }
     for (const auto& bad : std::array{h2("GET", "connect-udp", "https", cap_true), h2("CONNECT", "websocket", "https", cap_true), h2("CONNECT", "connect-udp", "", cap_true), h2("CONNECT", "connect-udp", "https", upg_f), h2("CONNECT", "connect-udp", "https", cl0_f), h2("CONNECT", "connect-udp", "https", cl5_f), h2("CONNECT", "connect-udp", "https", te_bad)}) {
         EXPECT_FALSE(validate_http_connect_udp_request(http2, bad).has_value());
     }
@@ -481,6 +555,37 @@ TEST(Ruvia, http_capsule_retention_limits_fin_and_streaming) {
     ASSERT_TRUE(ps2.holds<decode_need_input>() && ps2.consumed_bytes() == f2.size() && push_cap.body_ == "x" && push_cap.ends_ == 0U);
     const auto ps3 = push_dec.feed(as_bytes(f3), http_stream_end::end_stream, std::ref(push_cap), datagrams);
     ASSERT_TRUE(ps3.holds<decode_complete>() && ps3.consumed_bytes() == f3.size() && push_cap.body_ == "xyz" && push_cap.ends_ == 1U);
+}
+
+TEST(Ruvia, http_udp_capsule_checks_payload_limit_when_context_id_completes) {
+    constexpr auto retention = http_capsule_retention::udp_payloads;
+    constexpr auto open = http_stream_end::keep_open;
+    // RFC 9000 §16 permits an eight-byte encoding even for Context ID zero.
+    std::array<std::byte, 16> header{};
+    const auto size = encode_http_capsule_header(header, http_datagram_capsule_type, 8 + 65528).value();
+    const auto prefix = byte_view(header).first(size);
+    const auto context = as_bytes("\xc0\0\0\0\0\0\0\0"sv);
+    http_capsule_decoder decoder;
+    capture seen;
+    ASSERT_TRUE(decoder.feed(prefix, open, std::ref(seen), retention).holds<decode_need_input>());
+    ASSERT_TRUE(decoder.feed(context.first(7), open, std::ref(seen), retention).holds<decode_need_input>());
+    const auto result = decoder.feed_one(context.last(1), open, std::ref(seen), retention);
+    ASSERT_TRUE(result.holds<http_capsule_decode_failure>());
+    EXPECT_EQ(result.get_if<http_capsule_decode_failure>()->error(), http_capsule_decode_error::limit_exceeded);
+    EXPECT_EQ(seen.calls_, 0U);
+
+    decoder.reset();
+    ASSERT_TRUE(decoder.feed(prefix, open, std::ref(seen), retention).holds<decode_need_input>());
+    EXPECT_TRUE(decoder.feed(as_bytes("\xc0\0\0\0\0\0\0\1"sv), open, std::ref(seen), retention).holds<decode_need_input>());
+    EXPECT_EQ(seen.calls_, 0U);
+
+    std::string wire;
+    append_capsule(wire, http_datagram_capsule_type, std::string(as_chars(context)) + std::string(65527, 'x'));
+    decoder.reset();
+    udp_collector col;
+    ASSERT_TRUE(decoder.feed(as_bytes(wire), http_stream_end::end_stream, std::ref(col), retention).holds<decode_complete>());
+    ASSERT_EQ(col.received_.size(), 1U);
+    EXPECT_EQ(col.received_.front().size(), 65527U);
 }
 
 TEST(Ruvia, http_udp_capsule_varint_matrix_and_write_plan_lengths) {

@@ -492,6 +492,37 @@ TEST(Ruvia, http2_public_client_informational_response_contracts) {
     }
 }
 
+TEST(Ruvia, http2_empty_data_requires_a_final_response_head) {
+    for (const bool padded : {false, true}) {
+        auto client = prepared_client();
+        ASSERT_EQ(client.submit_request_head({.authority_ = "example.test"}).value(), 3U);
+        auto wire = settings_frame();
+        append_header_section(wire, 1, status_block("103"), false, false);
+        append_frame(wire, ruvia::http2_frame_type::data, padded ? flag_padded : std::uint8_t{0}, 1, padded ? std::string_view("\x01\x00", 2) : std::string_view{});
+        append_response(wire, 3, "200", "ok");
+        auto [st, log] = feed_and_log(client, wire);
+        ASSERT_EQ(st, ruvia::http2_feed_status::accepted);
+        ASSERT_EQ(log.closes_.size(), 1U);
+        EXPECT_EQ(log.closes_[0].stream_id(), 1U);
+        EXPECT_EQ(log.closes_[0].error(), ruvia::http2_error_code::protocol_error);
+        EXPECT_FALSE(log.ended(1));
+        EXPECT_TRUE(log.ended(3));
+    }
+}
+
+TEST(Ruvia, http2_response_status_can_forbid_trailers_even_when_content_is_empty) {
+    for (const std::string_view status : {"204", "304"}) {
+        auto client = prepared_client();
+        auto wire = settings_frame();
+        append_response(wire, 1, status, {}, "etag", "\"v1\"");
+        auto [st, log] = feed_and_log(client, wire);
+        ASSERT_EQ(st, ruvia::http2_feed_status::accepted);
+        EXPECT_FALSE(log.ended(1));
+        ASSERT_EQ(log.closes_.size(), 1U);
+        EXPECT_EQ(log.closes_[0].error(), ruvia::http2_error_code::protocol_error);
+    }
+}
+
 TEST(Ruvia, http2_public_response_ownership_trailers_statuses_and_semantics) {
     // 1. Owned head and trailers outlive replaced connection.
     {
@@ -751,12 +782,13 @@ TEST(Ruvia, http2_public_request_trailers_lifetime_filtering_and_window_update) 
     }
 
     // 2. Trailer declaration never authorizes forbidden actual trailers; connection-specific resets stream.
-    for (const std::string_view forbidden : {"content-length", "host", "cache-control", "connection"}) {
-        const bool malformed = forbidden == "connection";
+    for (const std::string_view forbidden : {"content-length", "host", "cache-control", "connection", "te"}) {
+        const bool malformed = forbidden == "connection" || forbidden == "te";
         auto wire = client_preface();
         append_header_section(wire, 1, request_block("POST", "/", {{"content-length", "3"}, {"trailer", "Content-Length, Host, bad field"}}), false, true);
         append_frame(wire, ruvia::http2_frame_type::data, 0, 1, "abc");
-        append_header_section(wire, 1, encode_headers({{"x-checksum", "kept"}, {forbidden, forbidden == "host" ? "other.test" : "99"}}), true, true);
+        const auto value = forbidden == "host" ? "other.test" : (forbidden == "te" ? "trailers" : "99");
+        append_header_section(wire, 1, encode_headers({{"x-checksum", "kept"}, {forbidden, value}}), true, true);
         append_header_section(wire, 3, request_block("GET", "/next"), true, false);
         auto server = ruvia::http2_connection::server({});
         auto [st, log] = feed_and_log(server, wire);

@@ -235,6 +235,72 @@ void validate_model_parse_limits(const model_parse_limits& limits);
     return options.limits_;
 }
 
+// Each decoder starts with validated limits. A failed charge is terminal;
+// speculative parsing may refund elements but never bytes or scanned tokens.
+class model_parse_budget {
+public:
+    [[nodiscard]] bool can_afford_bytes(std::size_t count) noexcept {
+        if (count > bytes_) {
+            exhausted_ = true;
+            return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool consume_bytes(std::size_t count) noexcept {
+        return consume(bytes_, count);
+    }
+
+    [[nodiscard]] bool consume_element() noexcept {
+        return consume_elements(1);
+    }
+
+    [[nodiscard]] bool consume_elements(std::size_t count) noexcept {
+        return consume(elements_, count);
+    }
+
+    [[nodiscard]] bool consume_scanned_token() noexcept {
+        return consume_scanned_tokens(1);
+    }
+
+    [[nodiscard]] bool consume_scanned_tokens(std::size_t count) noexcept {
+        return consume(scanned_tokens_, count);
+    }
+
+    [[nodiscard]] bool exhausted() const noexcept {
+        return exhausted_;
+    }
+
+    [[nodiscard]] bool rejects_unknown_fields() const noexcept {
+        return reject_unknown_fields_;
+    }
+
+protected:
+    explicit model_parse_budget(const model_parse_limits& limits) noexcept :
+        elements_(limits.max_array_elements_),
+        bytes_(limits.max_representation_bytes_),
+        scanned_tokens_(limits.max_scanned_tokens_),
+        reject_unknown_fields_(limits.reject_unknown_fields_) {}
+
+    ~model_parse_budget() = default;
+
+    std::size_t elements_;
+    std::size_t bytes_;
+    std::size_t scanned_tokens_;
+    bool exhausted_{false};
+    bool reject_unknown_fields_;
+
+private:
+    [[nodiscard]] bool consume(std::size_t& remaining, std::size_t count) noexcept {
+        if (count > remaining) {
+            exhausted_ = true;
+            return false;
+        }
+        remaining -= count;
+        return true;
+    }
+};
+
 template <json_parsable value_type>
 [[nodiscard]] tl::expected<value_type, model_parse_error> parse_json_value_with_options(std::string_view text, json_parse_options options = {}) {
     if constexpr (requires {
@@ -270,34 +336,10 @@ public:
         return std::nullopt;
     }
 
-    [[nodiscard]] constexpr std::size_t size_hint() const noexcept {
-        if (parent_ == nullptr) {
-            return 0;
-        }
-        const auto parent_size = parent_->size_hint();
-        if (indexed_) {
-            return parent_size + 2U + index_decimal_size(index_);
-        }
-        if (field_.empty()) {
-            return parent_size;
-        }
-        return parent_size + (parent_size == 0 ? 0U : 1U) + field_.size();
-    }
-
-    // Renders at most buffer.size() bytes; the last code point may be partial.
-    [[nodiscard]] std::string_view render_to(std::span<char> buffer RUVIA_LIFETIMEBOUND) const noexcept;
-    void render(std::string& output) const;
     [[nodiscard]] validation_issue make_issue(std::string_view code, std::string_view message) const;
 
 private:
-    [[nodiscard]] static constexpr std::size_t index_decimal_size(std::size_t value) noexcept {
-        std::size_t digits = 1;
-        while (value >= 10) {
-            value /= 10;
-            ++digits;
-        }
-        return digits;
-    }
+    [[nodiscard]] std::string_view render_to(std::span<char> buffer RUVIA_LIFETIMEBOUND) const noexcept;
 
     void append_to_buffer(std::span<char> buffer, std::size_t& length) const noexcept;
 

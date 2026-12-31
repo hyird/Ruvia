@@ -54,6 +54,7 @@ void report_root_task_failure(const std::weak_ptr<worker_loop_gate>& gate, std::
 class root_task_completion final {
 public:
     root_task_completion(std::shared_ptr<worker_dispatcher> dispatcher, std::weak_ptr<worker_loop_gate> gate) noexcept;
+    explicit root_task_completion(const worker_ref& worker_value, std::weak_ptr<worker_loop_gate> gate = {}) noexcept;
     ~root_task_completion();
 
     root_task_completion(const root_task_completion&) = delete;
@@ -92,6 +93,8 @@ class root_result_state {
 public:
     root_result_state(std::shared_ptr<worker_dispatcher> dispatcher, std::weak_ptr<worker_loop_gate> gate = {}) :
         completion_(std::move(dispatcher), std::move(gate)) {}
+    explicit root_result_state(const worker_ref& worker_value, std::weak_ptr<worker_loop_gate> gate = {}) :
+        completion_(worker_value, std::move(gate)) {}
 
     root_result_state(const root_result_state&) = delete;
     root_result_state& operator=(const root_result_state&) = delete;
@@ -149,6 +152,8 @@ class root_result_state<void> {
 public:
     root_result_state(std::shared_ptr<worker_dispatcher> dispatcher, std::weak_ptr<worker_loop_gate> gate = {}) :
         completion_(std::move(dispatcher), std::move(gate)) {}
+    explicit root_result_state(const worker_ref& worker_value, std::weak_ptr<worker_loop_gate> gate = {}) :
+        completion_(worker_value, std::move(gate)) {}
 
     root_result_state(const root_result_state&) = delete;
     root_result_state& operator=(const root_result_state&) = delete;
@@ -211,15 +216,7 @@ public:
 
     void abandon_unstarted() noexcept;
 
-    static void launch_worker_task(const worker_ref& worker_value, task<void>&& task_value, move_only_function<void(std::exception_ptr) noexcept> on_complete)
-        requires std::is_void_v<t_type>
-    {
-        launch_worker_task_impl(worker_value, std::move(task_value), std::move(on_complete));
-    }
-
 private:
-    static void launch_worker_task_impl(const worker_ref& worker_value, task<void>&& task_value, move_only_function<void(std::exception_ptr) noexcept> on_complete);
-
     static void on_complete(void* raw) noexcept {
         auto* state = static_cast<root_task_state*>(raw);
         const auto dispatcher = state->completion().dispatcher();
@@ -258,9 +255,6 @@ private:
     std::optional<task<t_type>> task_;
     std::shared_ptr<root_task_state> self_pin_;
 };
-
-template <>
-void root_task_state<void>::launch_worker_task_impl(const worker_ref& worker_value, task<void>&& task_value, move_only_function<void(std::exception_ptr) noexcept> on_complete);
 
 }  // namespace detail
 

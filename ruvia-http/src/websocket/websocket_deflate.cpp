@@ -61,8 +61,7 @@ namespace {
 
 // One inflate pass over input; the message limit covers everything appended
 // to `out` since `start`. A null `storage` grows `out` uncharged.
-[[nodiscard]] websocket_inflate_status websocket_inflate_chunk(detail::zlib_inflate_stream& inflater, std::string_view input, std::string& out, std::size_t start, protocol_byte_limit message_limit, detail::websocket_receive_storage* storage, bool& ended_at_stream_end) {
-    ended_at_stream_end = false;
+[[nodiscard]] websocket_inflate_status websocket_inflate_chunk(detail::zlib_inflate_stream& inflater, std::string_view input, std::string& out, std::size_t start, protocol_byte_limit message_limit, detail::websocket_receive_storage* storage) {
     auto& stream = inflater.native();
     const detail::zlib_borrow_scope borrow(stream);
     stream.avail_in = 0;
@@ -73,8 +72,9 @@ namespace {
         const auto before_input = stream.avail_in;
         stream.next_out = reinterpret_cast<Bytef*>(buffer.data());
         stream.avail_out = static_cast<uInt>(buffer.size());
-        const int status = inflate(&stream, Z_NO_FLUSH);
-        if (status != Z_STREAM_END && status != Z_OK && status != Z_BUF_ERROR) {
+        // Z_BLOCK stops before zlib discards the padding of a final block.
+        const int status = inflate(&stream, Z_BLOCK);
+        if (status != Z_OK && status != Z_BUF_ERROR) {
             inflater.rethrow_allocation_failure();
             return websocket_inflate_status::error;
         }
@@ -86,17 +86,29 @@ namespace {
             return websocket_inflate_status::too_large;
         }
         out.append(buffer.data(), produced);
-        // RFC 7692 permits BFINAL=1 followed by another DEFLATE stream.
-        // Preserve the LZ77 window across streams, including takeover
-        // history, while discarding the terminated stream's padding bits.
-        ended_at_stream_end = (status == Z_STREAM_END && stream.avail_in == 0 && supplied == input.size());
-        if (status == Z_STREAM_END && inflateResetKeep(&stream) != Z_OK) {
-            return websocket_inflate_status::error;
+        // At a Z_BLOCK boundary data_type reports fewer than eight unused
+        // bits, in the high part of the last input octet (RFC 1951 §3.1.1).
+        constexpr int block_boundary = 128;
+        constexpr int final_block = 64;
+        const bool at_boundary = (stream.data_type & block_boundary) != 0;
+        if (at_boundary) {
+            const auto unused = stream.data_type & 7;
+            if ((stream.data_type & final_block) != 0) {
+                // RFC 7692 §7.2.1: only BFINAL=1 needs zero padding.
+                // The next stream still shares this LZ77 window.
+                if ((unused != 0 && (stream.next_in[-1] >> (8 - unused)) != 0) || inflateResetKeep(&stream) != Z_OK) {
+                    return websocket_inflate_status::error;
+                }
+            } else if (unused >= 3) {
+                // The next block header may already be buffered, including
+                // the final stored-block header just before the stripped LEN.
+                continue;
+            }
         }
         if (stream.avail_out != 0 && stream.avail_in == 0 && supplied == input.size()) {
             break;
         }
-        if (produced == 0 && stream.avail_in == before_input && !(stream.avail_in == 0 && supplied < input.size())) {
+        if (!at_boundary && produced == 0 && stream.avail_in == before_input && !(stream.avail_in == 0 && supplied < input.size())) {
             return websocket_inflate_status::error;
         }
     }
@@ -114,17 +126,16 @@ namespace {
         input = owned_input.emplace(input);
     }
     const auto start = out.size();
-    bool ignored_end = false;
-    if (const auto result_value = websocket_inflate_chunk(inflater, input, out, start, message_limit, storage, ignored_end); result_value != websocket_inflate_status::ok) {
+    if (const auto result_value = websocket_inflate_chunk(inflater, input, out, start, message_limit, storage); result_value != websocket_inflate_status::ok) {
         return result_value;
     }
-    bool ended_at_stream_end = false;
-    if (const auto result_value = websocket_inflate_chunk(inflater, {reinterpret_cast<const char*>(flush_marker.data()), flush_marker.size()}, out, start, message_limit, storage, ended_at_stream_end); result_value != websocket_inflate_status::ok) {
-        return result_value;
+    // RFC 7692 §7.2.1 removes only LEN/NLEN of an empty stored block.
+    // Checking the boundary after restoring them would also accept a
+    // truncated block that consumes the marker as application data.
+    if (inflateSyncPoint(&inflater.native()) != 1) {
+        return websocket_inflate_status::error;
     }
-    // zlib reports bit 128 at a non-final DEFLATE block boundary, whereas a
-    // BFINAL=1 block (permitted by RFC 7692 §7.2.1) ends with Z_STREAM_END.
-    return ended_at_stream_end || (inflater.native().data_type & 128) != 0 ? websocket_inflate_status::ok : websocket_inflate_status::error;
+    return websocket_inflate_chunk(inflater, {reinterpret_cast<const char*>(flush_marker.data()), flush_marker.size()}, out, start, message_limit, storage);
 }
 
 }  // namespace

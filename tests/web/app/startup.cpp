@@ -1,9 +1,13 @@
+#include <atomic>
 #include <future>
 #include <semaphore>
+#include <stdexcept>
+#include <utility>
 
 #include "archived_connection_controller.h"
 #include "request_stream_fixture.h"
 #include "ruvia/connection_info.h"
+#include "ruvia/move_only_function.h"
 #include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "ruvia/web_worker.h"
@@ -473,6 +477,48 @@ TEST(Ruvia, app_startup_barrier_orders_hooks_and_rolls_back) {
     app.clear_start_hooks().clear_stop_hooks();
 }
 
+TEST(Ruvia, web_worker_validates_callbacks_before_endpoint_admission) {
+    const ruvia::web_worker_ref empty;
+    using signature = ruvia::task<void>(ruvia::web_worker_context&);
+    const auto reject_empty = [&empty](auto fn) {
+        EXPECT_THROW((void)empty.post(std::move(fn)), std::invalid_argument);
+        EXPECT_THROW((void)empty.submit(std::move(fn)), std::invalid_argument);
+        EXPECT_THROW((void)empty.call(std::move(fn)), std::invalid_argument);
+    };
+    reject_empty(static_cast<signature*>(nullptr));
+    reject_empty(ruvia::move_only_function<signature>{});
+
+    const auto job = [](ruvia::web_worker_context&) -> ruvia::task<void> {
+        co_return;
+    };
+    auto posted = empty.post(job);
+    auto submitted = empty.submit(job);
+    EXPECT_TRUE(posted.status() == ruvia::post_status::stopping && std::move(posted).take_rejected());
+    EXPECT_TRUE(submitted.status() == ruvia::post_status::stopping && std::move(submitted).take_rejected());
+}
+
+struct reset_source_job final {
+    reset_source_job(ruvia::web_worker_ref& source, std::atomic<unsigned>& runs) noexcept :
+        source_(&source),
+        id_(source.id()),
+        runs_(runs) {}
+    reset_source_job(reset_source_job&& other) noexcept :
+        id_(other.id_),
+        runs_(other.runs_) {
+        if (auto* source = std::exchange(other.source_, nullptr)) {
+            *source = {};
+        }
+    }
+    ruvia::task<void> operator()(ruvia::web_worker_context& context) const {
+        EXPECT_EQ(context.worker().id(), id_);
+        ++runs_;
+        co_return;
+    }
+    ruvia::web_worker_ref* source_{};
+    ruvia::worker_id id_;
+    std::atomic<unsigned>& runs_;
+};
+
 ruvia::task<void> exercise_worker_calls(ruvia::web_worker_context& caller, ruvia::web_worker_ref target) {
     const auto before = target.stats().accepted_;
     {
@@ -515,10 +561,22 @@ TEST(Ruvia, web_worker_calls_own_cold_jobs_and_rethrow_on_the_caller) {
     asio::io_context io;
     ruvia::test::tcp_port_reservation port(io);
     app.set_workers({.worker_count_ = 2}).set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port()}}});
-    app.add_start_hook([&app] {
+    std::atomic<unsigned> runs{};
+    app.add_start_hook([&app, &runs] {
         const auto workers = app.worker_refs();
-        auto job = workers.front().submit([target = workers.back()](ruvia::web_worker_context& c) {
-            return exercise_worker_calls(c, target);
+        auto source = workers.back();
+        auto posted = source.post(reset_source_job(source, runs));
+        EXPECT_TRUE(posted.accepted() && !source.valid());
+        source = workers.back();
+        auto submitted = source.submit(reset_source_job(source, runs)).take_value();
+        EXPECT_FALSE(source.valid());
+        std::move(submitted).take_value();
+        source = workers.back();
+        auto call = source.call(reset_source_job(source, runs));
+        EXPECT_FALSE(source.valid());
+        auto job = workers.front().submit([target = workers.back(), call = std::move(call)](ruvia::web_worker_context& c) mutable -> ruvia::task<void> {
+            co_await std::move(call);
+            co_await exercise_worker_calls(c, target);
         }).take_value();
         if (!job.wait_for(3s)) {
             throw std::runtime_error("worker RPC timed out");
@@ -528,6 +586,7 @@ TEST(Ruvia, web_worker_calls_own_cold_jobs_and_rethrow_on_the_caller) {
     });
     app.run();
     app.clear_start_hooks();
+    EXPECT_EQ(runs.load(), 3U);
 }
 
 TEST(Ruvia, web_worker_root_retires_jobs_and_completes_discarded_admissions) {
@@ -542,10 +601,11 @@ TEST(Ruvia, web_worker_root_retires_jobs_and_completes_discarded_admissions) {
     std::binary_semaphore entered(0), release(0);
     std::atomic<bool> ran{false};
     std::optional<ruvia::root_task<void>> cancelled;
+    ruvia::web_worker_ref worker;
     app.add_start_hook([&] {
         EXPECT_THROW(app.set_env(ruvia::env{}), std::logic_error);
         EXPECT_EQ(app.env().get("RUVIA_STARTUP_ENV"), "configured");
-        auto worker = app.worker_for(std::uint64_t{0});
+        worker = app.worker_for(std::uint64_t{0});
         auto payload = std::make_shared<int>(42);
         const std::weak_ptr<int> retired = payload;
         auto failed = worker.submit([owned = std::move(payload)](ruvia::web_worker_context&) -> ruvia::task<void> {
@@ -578,6 +638,12 @@ TEST(Ruvia, web_worker_root_retires_jobs_and_completes_discarded_admissions) {
     });
     app.run();
     app.clear_start_hooks();
+    const auto stats = worker.stats();
+    EXPECT_EQ(stats.accepted_, 3U);
+    EXPECT_EQ(stats.queue_full_, 1U);
+    EXPECT_EQ(stats.completed_, 2U);
+    EXPECT_EQ(stats.failed_, 1U);
+    EXPECT_EQ(stats.outstanding_, 0U);
     ASSERT_TRUE(!ran.load() && cancelled && cancelled->ready());
     try {
         std::move(*cancelled).take_value();

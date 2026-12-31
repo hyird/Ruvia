@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "data/db_shared_admission.h"
+#include "data/slot_pool.h"
 #include "ruvia/db_result.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
@@ -24,10 +25,10 @@
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/wait_result.h"
-#include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 #include "sql/execution/db_config_storage.h"
+#include "sql/execution/db_connection_lease.h"
 #include "sql/execution/db_slot_socket.h"
 #include "sql/query/db_sql_lexer.h"
 
@@ -71,8 +72,6 @@ inline constexpr std::size_t db_pipeline_depth = 16;
 enum class db_pipeline_phase : std::uint8_t {
     // Holds nothing.
     admitting,
-    // Waits in the pool's arrival order for room in a group or a connection.
-    parked,
     // Holds a lease and founds a group on it.
     leased,
     // A member holding room for a flight it has not sent yet.
@@ -89,6 +88,7 @@ enum class db_pipeline_event : std::uint8_t {
     // Admission: a connection was leased for it, or room in a group reserved.
     leased,
     joined,
+    acquire_timed_out,
     // It reads the group's results now.
     reader,
     // Its statement finished; failure_ tells how.
@@ -152,14 +152,13 @@ private:
 
 // One pipelined statement. It lives in its caller's coroutine frame; the
 // group refers to it only while it is a member, through records that forget
-// it when it leaves. Construction binds its stop token and makes it findable
-// for cancellation; destruction gives back whatever it still holds -- a parked
-// position, a lease, room or a flight in a group -- so every exit path of the
-// statement shares one cleanup.
+// it when it leaves. Admission owns the queue position and stop registration;
+// the statement owns any lease, reservation or flight until retirement.
 template <typename io_type>
-class db_pipeline_member final {
+class db_pipeline_member final : public pipeline_admission<db_pipeline_member<io_type>, db_pipeline_event, db_pipeline_depth>::request {
 public:
     using state_type = db_pipeline_state<io_type>;
+    using admission_type = pipeline_admission<db_pipeline_member, db_pipeline_event, db_pipeline_depth>;
 
     db_pipeline_member(state_type& state, db_rows* rows, const stop_token& stop_token_value, db_statement_commit* commit);
     ~db_pipeline_member();
@@ -167,64 +166,21 @@ public:
     db_pipeline_member(const db_pipeline_member&) = delete;
     db_pipeline_member& operator=(const db_pipeline_member&) = delete;
 
-    // Suspends until an event arrives, unless one already has.
-    struct wait final {
-        db_pipeline_member& member_;
-
-        [[nodiscard]] bool await_ready() const noexcept {
-            return member_.event_ != db_pipeline_event::none;
-        }
-        void operator&() const = delete;
-        void await_suspend(std::coroutine_handle<> continuation) noexcept {
-            member_.continuation_ = continuation;
-        }
-        [[nodiscard]] db_pipeline_event await_resume() noexcept {
-            return member_.take_event();
-        }
-    };
-
-    [[nodiscard]] db_pipeline_event take_event() noexcept {
-        return std::exchange(event_, db_pipeline_event::none);
-    }
-    // Its stop token was triggered, even if the cancellation has not been
-    // dispatched yet.
-    [[nodiscard]] bool stopped() const noexcept {
-        return cancel_requested_ || stop_token_.stop_requested();
-    }
+    void join() noexcept;
+    void cancel_active() noexcept;
 
     state_type& state_;
     // The caller's result for query(); null for execute().
     db_rows* rows_;
-    // The caller's options outlive the statement's frame.
-    const stop_token& stop_token_;
     // Optional progress borrowed from the awaiting cache operation while this member is live.
     db_statement_commit* commit_;
     std::uint64_t affected_rows_{0};
     std::optional<std::uint64_t> insert_id_{};
-    std::exception_ptr failure_{};
-    // The acquire deadline while parked, then the statement deadline from its first send.
-    std::optional<std::chrono::steady_clock::time_point> deadline_{};
-    std::coroutine_handle<> continuation_{};
     // The record of its flight while pending.
     db_pipeline_record<io_type>* record_{nullptr};
-    // Its place in the pool's arrival order, shared with the callers waiting
-    // for a lease.
-    std::uint64_t arrival_{0};
-    std::size_t slot_{0};
     db_pipeline_phase phase_{db_pipeline_phase::admitting};
-    db_pipeline_event event_{db_pipeline_event::none};
-    // Set when its cancellation is dispatched, which also unlinks it from the
-    // statements a cancellation searches.
-    bool cancel_requested_{false};
     bool connecting_{false};
     bool may_retry_{true};
-    // The pool's FIFO of parked statements.
-    db_pipeline_member* previous_parked_{nullptr};
-    db_pipeline_member* next_parked_{nullptr};
-    worker_timer_registration admission_timer_;
-    std::uint64_t cancellation_ticket_{0};
-    std::uint64_t cancellation_id_{0};
-    worker_cancellation_registration<worker_cancellation_target<state_type>> cancellation_;
 };
 
 // One flight in a group, in send order.
@@ -254,6 +210,8 @@ struct db_pipeline_group final {
         return pending_ != 0 && records_[head_].member_ == nullptr;
     }
 
+    // Outlives the founder if a follower is still using the connection.
+    std::optional<db_connection_lease> connection_;
     std::array<db_pipeline_record<io_type>, db_pipeline_depth> records_{};
     // The driver's protocol state of the connection's flights.
     typename io_type::group_state io_{};
@@ -292,34 +250,20 @@ public:
     using group_type = db_pipeline_group<io_type>;
     using record_type = db_pipeline_record<io_type>;
     using statement_type = typename io_type::statement_type;
-    using cancellation_target_type = worker_cancellation_target<db_pipeline_state>;
 
-    db_pipeline_state(pool_type& pool, const worker_ref& worker_value);
+    db_pipeline_state(pool_type& pool, slot_pool& leases);
     ~db_pipeline_state();
 
     db_pipeline_state(const db_pipeline_state&) = delete;
     db_pipeline_state& operator=(const db_pipeline_state&) = delete;
 
-    // db_pool hooks.
-    [[nodiscard]] bool take_released_slot(std::size_t slot) noexcept;
-    void exclusive_waiter_left() noexcept;
     void sync_slot_connectivity(std::size_t slot) noexcept;
-    // Fails every parked statement with closing.
-    void close() noexcept;
-    // worker_cancellation_target hook.
-    void cancel_operation_by_id(std::uint64_t cancellation_id) noexcept;
-
-    [[nodiscard]] const std::shared_ptr<cancellation_target_type>& cancellation_target() const& noexcept RUVIA_LIFETIMEBOUND {
-        return cancellation_target_;
+    [[nodiscard]] slot_pool::acquire_awaiter acquire(const operation_deadline& timeout, const stop_token& stop) & {
+        return admission_.acquire(timeout, pool_.config().acquire_timeout_, stop);
     }
-    const std::shared_ptr<cancellation_target_type>& cancellation_target() const&& = delete;
 
-    // The statement's way through a group, in order. admit() places it, or
-    // parks it to be woken with the event admitted() checks. A statement that
-    // leased a connection connects it if needed and founds a group on it.
-    [[nodiscard]] db_pipeline_event admit(member_type& member, const operation_deadline& admission_deadline);
-    void admitted(db_pipeline_event event) const;
-    [[nodiscard]] bool must_connect(member_type& member);
+    // The first member founds the group; followers already own a reservation.
+    [[nodiscard]] bool starts_group(member_type& member, db_pipeline_event event);
     void connected(member_type& member, const std::exception_ptr& failure);
     void found_group(member_type& member);
     // Queues the member's flight in its reserved room; it becomes the reader
@@ -361,21 +305,6 @@ public:
 private:
     friend class db_pipeline_member<io_type>;
 
-    // Whether a statement of this arrival may take a connection or room: no
-    // older caller still waits for a lease.
-    [[nodiscard]] bool may_share(std::uint64_t arrival) const noexcept;
-    // Places a statement whose turn it is: a free connection, else room in the
-    // group with the most of it that is not stalled.
-    [[nodiscard]] db_pipeline_event place(member_type& member) noexcept;
-    [[nodiscard]] std::optional<std::size_t> roomiest_group() const noexcept;
-    void join(member_type& member, std::size_t slot) noexcept;
-    void park(member_type& member, const operation_deadline& admission_deadline);
-    void unpark(member_type& member) noexcept;
-    [[nodiscard]] member_type* next_waiter() noexcept;
-    // Serves parked statements in arrival order.
-    void dispatch() noexcept;
-    // Records what woke a member and posts its resumption.
-    void settle(member_type& member, db_pipeline_event event) noexcept;
     void require_usable(std::size_t slot) const;
     void sync_group_bucket(std::size_t slot) noexcept;
     void hand_off(member_type& reader) noexcept;
@@ -387,11 +316,8 @@ private:
 
     pool_type& pool_;
     const worker_ref& worker_;
-    pipeline_load_buckets<db_pipeline_depth> load_buckets_;
-    indexed_waiter_directory<member_type*> cancellations_;
+    typename member_type::admission_type admission_;
     std::size_t statements_{0};
-    intrusive_admission_fifo<member_type, &member_type::previous_parked_, &member_type::next_parked_> parked_;
-    std::shared_ptr<cancellation_target_type> cancellation_target_;
 };
 
 }  // namespace ruvia::detail
@@ -434,42 +360,28 @@ namespace ruvia::detail {
 
 template <typename io_type>
 db_pipeline_member<io_type>::db_pipeline_member(state_type& state, db_rows* rows, const stop_token& stop_token_value, db_statement_commit* commit) :
+    admission_type::request(state.admission_, stop_token_value),
     state_(state),
     rows_(rows),
-    stop_token_(stop_token_value),
     commit_(commit) {
-    if (stop_token_.stoppable()) {
-        cancellation_ticket_ = state_.cancellations_.insert(this);
-        try {
-            cancellation_.bind(state_.cancellation_target(), cancellation_id_, cancellation_ticket_);
-            cancellation_.arm(stop_token_);
-        } catch (...) {
-            cancellation_.reset();
-            (void)state_.cancellations_.erase(std::exchange(cancellation_ticket_, 0));
-            throw;
-        }
-    }
     ++state_.statements_;
 }
 
 template <typename io_type>
 db_pipeline_member<io_type>::~db_pipeline_member() {
+    this->retire();
     state_.retire(*this);
 }
 
 template <typename io_type>
-db_pipeline_state<io_type>::db_pipeline_state(pool_type& pool, const worker_ref& worker_value) :
+db_pipeline_state<io_type>::db_pipeline_state(pool_type& pool, slot_pool& leases) :
     pool_(pool),
-    worker_(worker_value),
-    cancellation_target_(make_worker_cancellation_target(*this, worker_value)) {
-    load_buckets_.resize(pool.config().pool_size_per_worker_);
-}
+    worker_(leases.worker()),
+    admission_(leases) {}
 
 template <typename io_type>
 db_pipeline_state<io_type>::~db_pipeline_state() {
-    cancellation_target_->detach(*this);
-    // Started statements complete before their pool is destroyed.
-    if (statements_ != 0 || !cancellations_.empty() || !parked_.empty()) {
+    if (statements_ != 0) {
         std::terminate();
     }
 }
@@ -488,27 +400,11 @@ db_error db_pipeline_state<io_type>::cancelled() const {
 }
 
 template <typename io_type>
-bool db_pipeline_state<io_type>::may_share(std::uint64_t arrival) const noexcept {
-    return pool_.may_share(arrival);
-}
-
-// A resume from inside the reader, a stop callback or a timer would re-enter
-// the woken statement; it is deferred to the worker instead. Taking the
-// continuation makes each suspension resumable exactly once.
-template <typename io_type>
-void db_pipeline_state<io_type>::settle(member_type& member, db_pipeline_event event) noexcept {
-    member.event_ = event;
-    if (auto continuation = std::exchange(member.continuation_, {})) {
-        (void)worker_.defer_resume(continuation);
-    }
-}
-
-template <typename io_type>
 void db_pipeline_state<io_type>::sync_group_bucket(std::size_t slot) noexcept {
     const auto& slot_ref = pool_.slot(slot);
     const auto& candidate = slot_ref.session_.pipeline_;
     const bool eligible = candidate.members_ != 0 && !candidate.closing_ && !candidate.stalled() && slot_ref.connected_ && !slot_ref.close_requested_;
-    load_buckets_.update(slot, eligible, candidate.pending_ + candidate.reserved_);
+    admission_.load_.update(slot, eligible, candidate.pending_ + candidate.reserved_);
 }
 
 template <typename io_type>
@@ -517,67 +413,23 @@ void db_pipeline_state<io_type>::sync_slot_connectivity(std::size_t slot) noexce
 }
 
 template <typename io_type>
-std::optional<std::size_t> db_pipeline_state<io_type>::roomiest_group() const noexcept {
-    return load_buckets_.roomiest_slot();
-}
-
-template <typename io_type>
-void db_pipeline_state<io_type>::join(member_type& member, std::size_t slot) noexcept {
-    auto& joined = group(slot);
+void db_pipeline_member<io_type>::join() noexcept {
+    auto& joined = state_.group(this->slot_);
     ++joined.members_;
     ++joined.reserved_;
-    member.slot_ = slot;
-    member.phase_ = db_pipeline_phase::reserved;
-    sync_group_bucket(slot);
+    phase_ = db_pipeline_phase::reserved;
+    state_.sync_group_bucket(this->slot_);
+    this->settle(db_pipeline_event::joined);
 }
 
 template <typename io_type>
-db_pipeline_event db_pipeline_state<io_type>::place(member_type& member) noexcept {
-    if (!may_share(member.arrival_)) {
-        return db_pipeline_event::none;
-    }
-    if (const auto slot = pool_.try_lease()) {
-        member.slot_ = *slot;
-        member.phase_ = db_pipeline_phase::leased;
-        return db_pipeline_event::leased;
-    }
-    if (const auto slot = roomiest_group()) {
-        join(member, *slot);
-        return db_pipeline_event::joined;
-    }
-    return db_pipeline_event::none;
-}
-
-// Parked statements go first, so an arrival only places itself when nobody
-// is parked.
-template <typename io_type>
-db_pipeline_event db_pipeline_state<io_type>::admit(member_type& member, const operation_deadline& admission_deadline) {
-    if (pool_.closing()) {
-        throw pool_.closing_error();
-    }
-    if (member.stopped()) {
-        throw cancelled();
-    }
-    member.arrival_ = pool_.next_arrival();
-    if (admission_deadline.expired()) {
-        pool_type::slot_policy::throw_acquire_failure(pool_, wait_status::timed_out);
-    }
-    if (parked_.empty()) {
-        if (const auto event = place(member); event != db_pipeline_event::none) {
-            return event;
-        }
-    }
-    park(member, admission_deadline);
-    return db_pipeline_event::none;
-}
-
-template <typename io_type>
-void db_pipeline_state<io_type>::admitted(db_pipeline_event event) const {
+bool db_pipeline_state<io_type>::starts_group(member_type& member, db_pipeline_event event) {
     switch (event) {
         case db_pipeline_event::leased:
+            break;
         case db_pipeline_event::joined:
-            return;
-        case db_pipeline_event::timed_out:
+            return false;
+        case db_pipeline_event::acquire_timed_out:
             pool_type::slot_policy::throw_acquire_failure(pool_, wait_status::timed_out);
         case db_pipeline_event::cancelled:
             throw cancelled();
@@ -586,113 +438,16 @@ void db_pipeline_state<io_type>::admitted(db_pipeline_event event) const {
         default:
             std::terminate();
     }
-}
-
-template <typename io_type>
-void db_pipeline_state<io_type>::park(member_type& member, const operation_deadline& admission_deadline) {
-    member.deadline_ = admission_deadline.deadline();
-    if (const auto deadline_value = member.deadline_) {
-        if (*deadline_value <= std::chrono::steady_clock::now()) {
-            pool_type::slot_policy::throw_acquire_failure(pool_, wait_status::timed_out);
-        }
-        // A stopped timer queue arms nothing; the statement still leaves
-        // through admission, its stop token or close().
-        (void)member.admission_timer_.schedule(worker_, *deadline_value, [this, &member](worker_timer_status outcome) noexcept {
-            if (outcome == worker_timer_status::expired && member.phase_ == db_pipeline_phase::parked) {
-                unpark(member);
-                member.phase_ = db_pipeline_phase::admitting;
-                settle(member, db_pipeline_event::timed_out);
-            }
-        });
-    }
-    parked_.push_back(member);
-    member.phase_ = db_pipeline_phase::parked;
-}
-
-// Leaves the phase to the caller, which knows where the statement goes next.
-template <typename io_type>
-void db_pipeline_state<io_type>::unpark(member_type& member) noexcept {
-    member.admission_timer_.cancel();
-    parked_.erase(member);
-}
-
-// A release can run before a queued timer or cross-thread cancellation callback.
-template <typename io_type>
-auto db_pipeline_state<io_type>::next_waiter() noexcept -> member_type* {
-    while (auto* front = parked_.front()) {
-        auto& head = *front;
-        const bool stopped = head.stopped();
-        if (!stopped && (!head.deadline_ || *head.deadline_ > std::chrono::steady_clock::now())) {
-            return &head;
-        }
-        unpark(head);
-        head.phase_ = db_pipeline_phase::admitting;
-        settle(head, stopped ? db_pipeline_event::cancelled : db_pipeline_event::timed_out);
-    }
-    return nullptr;
-}
-
-template <typename io_type>
-void db_pipeline_state<io_type>::dispatch() noexcept {
-    while (!pool_.closing()) {
-        auto* head = next_waiter();
-        if (head == nullptr) {
-            return;
-        }
-        const auto event = place(*head);
-        if (event == db_pipeline_event::none) {
-            return;
-        }
-        unpark(*head);
-        settle(*head, event);
-    }
-}
-
-// A released connection goes to the oldest parked statement unless an older
-// caller waits for it in the lease scheduler. Room would have admitted that
-// statement already.
-template <typename io_type>
-bool db_pipeline_state<io_type>::take_released_slot(std::size_t slot) noexcept {
-    if (pool_.closing()) {
-        return false;
-    }
-    auto* waiting = next_waiter();
-    if (waiting == nullptr || !may_share(waiting->arrival_)) {
-        return false;
-    }
-    auto& head = *waiting;
-    unpark(head);
-    head.slot_ = slot;
-    head.phase_ = db_pipeline_phase::leased;
-    settle(head, db_pipeline_event::leased);
-    return true;
-}
-
-template <typename io_type>
-void db_pipeline_state<io_type>::exclusive_waiter_left() noexcept {
-    dispatch();
-}
-
-template <typename io_type>
-void db_pipeline_state<io_type>::close() noexcept {
-    while (auto* front = parked_.front()) {
-        auto& head = *front;
-        unpark(head);
-        head.phase_ = db_pipeline_phase::admitting;
-        settle(head, db_pipeline_event::closing);
-    }
-}
-
-// Every lease a statement founds a group on passes here first.
-template <typename io_type>
-bool db_pipeline_state<io_type>::must_connect(member_type& member) {
-    pool_.reset_abort(member.slot_);
     if (member.stopped()) {
         throw cancelled();
     }
-    pool_.retire_dead_idle_connection(member.slot_);
+    pool_.reset_abort(member.slot_);
+    pool_.throw_if_aborted(member.slot_);
+    group(member.slot_).connection_.emplace(pool_, std::move(*member.lease_));
+    member.lease_.reset();
+    member.phase_ = db_pipeline_phase::leased;
     member.connecting_ = !pool_.slot(member.slot_).connected_;
-    return member.connecting_;
+    return true;
 }
 
 // A stop while connecting closed the slot, which ended the connect.
@@ -716,7 +471,7 @@ void db_pipeline_state<io_type>::found_group(member_type& member) {
     founded.reserved_ = 1;
     member.phase_ = db_pipeline_phase::reserved;
     sync_group_bucket(member.slot_);
-    dispatch();
+    admission_.dispatch();
 }
 
 template <typename io_type>
@@ -804,7 +559,7 @@ void db_pipeline_state<io_type>::complete_head(std::size_t slot, member_type& re
     --completing.pending_;
     if (member == nullptr) {
         sync_group_bucket(slot);
-        dispatch();
+        admission_.dispatch();
         return;
     }
     member->record_ = nullptr;
@@ -825,10 +580,10 @@ void db_pipeline_state<io_type>::complete_head(std::size_t slot, member_type& re
     if (member == &reader) {
         member->event_ = event;
     } else {
-        settle(*member, event);
+        member->settle(event);
     }
     if (event != db_pipeline_event::retry) {
-        dispatch();
+        admission_.dispatch();
     }
 }
 
@@ -861,7 +616,7 @@ void db_pipeline_state<io_type>::expire_followers(member_type& reader, std::chro
         auto* member = reading.record(offset).member_;
         if (member != nullptr && member != &reader && member->event_ == db_pipeline_event::none && member->deadline_.has_value() && *member->deadline_ <= now) {
             abandon(*member);
-            settle(*member, db_pipeline_event::timed_out);
+            member->settle(db_pipeline_event::timed_out);
         }
     }
 }
@@ -890,7 +645,7 @@ void db_pipeline_state<io_type>::hand_off(member_type& reader) noexcept {
         auto* member = reading.record(offset).member_;
         if (member != nullptr && member != &reader && member->event_ == db_pipeline_event::none) {
             reading.reader_ = member;
-            settle(*member, db_pipeline_event::reader);
+            member->settle(db_pipeline_event::reader);
             return;
         }
     }
@@ -937,43 +692,32 @@ void db_pipeline_state<io_type>::fail_group(std::size_t slot, const std::excepti
         member->phase_ = db_pipeline_phase::settled;
         if (member->event_ == db_pipeline_event::none || member->event_ == db_pipeline_event::reader) {
             member->failure_ = failing.failure_;
-            settle(*member, db_pipeline_event::failed);
+            member->settle(db_pipeline_event::failed);
         }
     }
     clear_flights(failing);
-    load_buckets_.remove(slot);
+    admission_.load_.remove(slot);
     pool_.close_slot(slot);
 }
 
 template <typename io_type>
-void db_pipeline_state<io_type>::cancel_operation_by_id(std::uint64_t cancellation_id) noexcept {
-    auto* member = cancellations_.erase(cancellation_id);
-    if (member == nullptr) {
-        return;
-    }
-    member->cancellation_ticket_ = 0;
-    member->cancel_requested_ = true;
-    switch (member->phase_) {
-        case db_pipeline_phase::parked:
-            unpark(*member);
-            member->phase_ = db_pipeline_phase::admitting;
-            settle(*member, db_pipeline_event::cancelled);
-            return;
+void db_pipeline_member<io_type>::cancel_active() noexcept {
+    switch (phase_) {
         case db_pipeline_phase::leased:
-            if (member->connecting_) {
-                pool_.close_slot(member->slot_);
+            if (connecting_) {
+                state_.pool_.close_slot(this->slot_);
             }
             return;
         case db_pipeline_phase::pending: {
-            auto& slot = pool_.slot(member->slot_);
-            if (slot.session_.pipeline_.reader_ == member) {
+            auto& slot = state_.pool_.slot(this->slot_);
+            if (slot.session_.pipeline_.reader_ == this) {
                 // The reader leaves its wait and passes the role on.
                 if (slot.wait_active_) {
                     slot.wait_socket_.cancel();
                 }
-            } else if (member->event_ == db_pipeline_event::none) {
-                abandon(*member);
-                settle(*member, db_pipeline_event::cancelled);
+            } else if (this->event_ == db_pipeline_event::none) {
+                state_.abandon(*this);
+                this->settle(db_pipeline_event::cancelled);
             }
             return;
         }
@@ -988,19 +732,11 @@ void db_pipeline_state<io_type>::cancel_operation_by_id(std::uint64_t cancellati
 template <typename io_type>
 void db_pipeline_state<io_type>::retire(member_type& member) noexcept {
     --statements_;
-    member.cancellation_.reset();
-    if (member.cancellation_ticket_ != 0) {
-        (void)cancellations_.erase(std::exchange(member.cancellation_ticket_, 0));
-    }
     switch (member.phase_) {
         case db_pipeline_phase::admitting:
             break;
-        case db_pipeline_phase::parked:
-            unpark(member);
-            break;
         case db_pipeline_phase::leased:
-            member.phase_ = db_pipeline_phase::admitting;
-            pool_.release_slot(member.slot_);
+            group(member.slot_).connection_.reset();
             break;
         case db_pipeline_phase::reserved:
             --group(member.slot_).reserved_;
@@ -1024,28 +760,28 @@ void db_pipeline_state<io_type>::leave(member_type& member) noexcept {
     member.phase_ = db_pipeline_phase::admitting;
     if (--group(slot).members_ != 0) {
         sync_group_bucket(slot);
-        dispatch();
+        admission_.dispatch();
         return;
     }
     dissolve(slot);
 }
 
-// The last member gives the connection back. A failed or incomplete protocol
-// exchange closes it here; release_slot() checks transaction state before
-// either scheduler hands it to another caller.
+// Remove the group and its flights before returning the physical grant.
 template <typename io_type>
 void db_pipeline_state<io_type>::dissolve(std::size_t slot) noexcept {
     auto& connection_slot = pool_.slot(slot);
     auto& dissolving = connection_slot.session_.pipeline_;
-    load_buckets_.remove(slot);
-    if (dissolving.closing_ || !connection_slot.connected_ || !io_type::reusable(*this, slot)) {
-        pool_.close_slot(slot);
-    }
+    admission_.load_.remove(slot);
+    const bool drained = !dissolving.closing_ && connection_slot.connected_ && io_type::reusable(*this, slot);
+    auto connection = std::move(*dissolving.connection_);
+    dissolving.connection_.reset();
     clear_flights(dissolving);
     dissolving.failure_ = nullptr;
     dissolving.reserved_ = 0;
     dissolving.closing_ = false;
-    pool_.release_slot(slot);
+    if (drained) {
+        connection.finish(db_connection_lease::outcome::drained);
+    }
 }
 
 // Reads the group's results for one statement while it holds the reader role,
@@ -1213,11 +949,9 @@ task<result_type> run_pipelined(typename db_pipeline_state<io_type>::pool_type& 
     member_type member(pipeline, returns_rows ? &output : nullptr, options.stop_token_, commit);
 
     // Waiting for admission is bounded like acquiring a lease.
-    if (pipeline.admit(member, timeout.constrained_by(pool.config().acquire_timeout_)) == db_pipeline_event::none) {
-        pipeline.admitted(co_await typename member_type::wait{member});
-    }
-    if (member.phase_ == db_pipeline_phase::leased) {
-        if (pipeline.must_connect(member)) {
+    member.admit(timeout.constrained_by(pool.config().acquire_timeout_));
+    if (pipeline.starts_group(member, co_await typename member_type::wait{member})) {
+        if (member.connecting_) {
             std::exception_ptr failure;
             try {
                 co_await pool.connect_slot(member.slot_, timeout);

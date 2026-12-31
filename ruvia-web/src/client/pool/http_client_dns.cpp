@@ -17,6 +17,8 @@
 #include <asio/ip/tcp.hpp>
 #include <tl/expected.hpp>
 
+#include "client/exchange/http_client_execution.h"
+#include "client/exchange/http_client_request_storage.h"
 #include "client/http3/http3_client_connection.h"
 #include "client/pool/http_client_connection.h"
 #include "client/pool/http_client_pool.h"
@@ -60,7 +62,7 @@ public:
     [[nodiscard]] bool await_ready() const noexcept {
         return immediate_ || storage_.pending_.await_ready();
     }
-    [[nodiscard]] std::coroutine_handle<> await_suspend(std::coroutine_handle<> continuation) noexcept {
+    [[nodiscard]] std::coroutine_handle<> await_suspend(std::coroutine_handle<> continuation) {
         return storage_.pending_.await_suspend(continuation);
     }
     [[nodiscard]] dns_resolve_result await_resume() {
@@ -235,23 +237,36 @@ void http_client_pool::update_dns(std::span<const ip_endpoint> addresses) {
     install_addresses(std::move(result));
 }
 
-task<dns_resolve_result> http_client_pool::resolve_addresses(std::string_view host, port_number port, dns_resolver& resolver, const operation_deadline& timeout) {
+task<dns_resolve_result> http_client_pool::resolve_addresses(std::string_view host, port_number port, dns_resolver& resolver, const operation_deadline& timeout, const client_request_execution& execution) {
     const bool primary = is_primary_dial(config_, host, port.value());
+    dns_resolve_result result;
     if (primary && (dns_addresses_.literal_ || !dns_addresses_.addresses_.empty())) {
         validate_addresses(dns_addresses_);
-        co_return dns_addresses_;
-    }
-    const auto revision = dns_revision_;
-    auto result = co_await await_dns_resolve(resolver.resolve(host, port, timeout, dns_stop_.token()));
-    if (primary && revision != dns_revision_) {
-        validate_addresses(dns_addresses_);
-        co_return dns_addresses_;
-    }
-    if (!result.error_) {
-        if (primary) {
+        result = dns_addresses_;
+    } else {
+        const auto revision = dns_revision_;
+        result = co_await await_dns_resolve(resolver.resolve(host, port, timeout, dns_stop_.token()));
+        if (primary && revision != dns_revision_) {
+            validate_addresses(dns_addresses_);
+            result = dns_addresses_;
+        } else if (result.error_) {
+            co_return result;
+        } else if (primary) {
             install_addresses(result);
         } else {
             validate_addresses(result);
+        }
+    }
+    if (auto* websocket = execution.request_.websocket()) {
+        for (;;) {
+            const auto revision = dns_revision_;
+            co_await acquire_websocket_opening(websocket->opening_, result, execution);
+            if (!primary || revision == dns_revision_) {
+                break;
+            }
+            release_websocket_opening(websocket->opening_);
+            validate_addresses(dns_addresses_);
+            result = dns_addresses_;
         }
     }
     co_return result;

@@ -8,10 +8,6 @@
 #include <string_view>
 #include <utility>
 
-// The MIME entity grammar multipart bodies are validated against (RFC 2045
-// sections 5.1 and 5.3): which characters form a token, what a field name, field
-// body, parameter and media type may contain, and the duplicate-parameter guard
-// a media type needs.
 #include "fields/http_field_text.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_field_syntax.h"
@@ -113,6 +109,7 @@ private:
     return http_consume_mime_spacing(input);
 }
 
+// As with consume_http_parameters, the visitor consumes one value after '='.
 template <typename visitor_type>
 [[nodiscard]] bool http_visit_mime_parameters(std::string_view input, visitor_type&& visit) noexcept {
     http_mime_parameter_names parameter_names;
@@ -127,28 +124,33 @@ template <typename visitor_type>
         if (name.empty() || !parameter_names.record(name) || !http_consume_mime_spacing(input) || !http_consume_mime_separator(input, '=')) {
             return false;
         }
-        mime_parameter_value value;
-        if (input.starts_with('"')) {
-            http_quoted_string_cursor quoted(input);
-            unsigned char byte = 0;
-            while (quoted.next(byte)) {
-                ++value.decoded_size_;
-            }
-            if (!quoted.closed()) {
-                return false;
-            }
-            value.text_ = input.substr(1, quoted.consumed() - 2);
-            input.remove_prefix(quoted.consumed());
-        } else {
-            value.text_ = http_consume_mime_token(input);
-            if (value.text_.empty()) {
-                return false;
-            }
-            value.decoded_size_ = value.text_.size();
+        if (!visit(name, input)) {
+            return false;
         }
-        visit(name, value);
     }
     return false;
+}
+
+[[nodiscard]] std::optional<mime_parameter_value> consume_mime_parameter_value(std::string_view& input) noexcept {
+    if (!input.starts_with('"')) {
+        const auto token = http_consume_mime_token(input);
+        if (token.empty()) {
+            return std::nullopt;
+        }
+        return mime_parameter_value{token, token.size()};
+    }
+    http_quoted_string_cursor quoted(input);
+    unsigned char byte = 0;
+    std::size_t size = 0;
+    while (quoted.next(byte)) {
+        ++size;
+    }
+    if (!quoted.closed()) {
+        return std::nullopt;
+    }
+    const auto text = input.substr(1, quoted.consumed() - 2);
+    input.remove_prefix(quoted.consumed());
+    return mime_parameter_value{text, size};
 }
 
 [[nodiscard]] std::optional<multipart_boundary> consume_multipart_boundary(std::string_view& input) noexcept {
@@ -174,7 +176,51 @@ template <typename visitor_type>
 
 }  // namespace
 
-bool http_valid_mime_media_type(std::string_view value) noexcept {
+std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string_view suffix) noexcept {
+    std::optional<multipart_boundary> boundary;
+    http_mime_parameter_names parameter_names;
+    const bool valid = consume_http_parameters(suffix, [&](std::string_view key, std::string_view& remaining) noexcept {
+        if (!parameter_names.record(key)) {
+            return false;
+        }
+        if (!http_ascii_equals_ignore_case(key, "boundary")) {
+            return !consume_http_parameter_value(remaining).empty();
+        }
+        boundary = consume_multipart_boundary(remaining);
+        return boundary.has_value();
+    });
+    if (!valid) {
+        return std::nullopt;
+    }
+    return boundary;
+}
+
+std::optional<mime_transfer_encoding> parse_mime_transfer_encoding(std::string_view value) noexcept {
+    // RFC 2045 §§6.1, 6.4: a malformed field and an unknown mechanism
+    // have different consequences for the part.
+    if (!http_consume_mime_spacing(value)) {
+        return std::nullopt;
+    }
+    const auto mechanism = http_consume_mime_token(value);
+    if (mechanism.empty() || !http_consume_mime_spacing(value) || !value.empty()) {
+        return std::nullopt;
+    }
+    if (http_ascii_equals_ignore_case(mechanism, "7bit")) {
+        return mime_transfer_encoding::seven_bit;
+    }
+    if (http_ascii_equals_ignore_case(mechanism, "8bit")) {
+        return mime_transfer_encoding::eight_bit;
+    }
+    if (http_ascii_equals_ignore_case(mechanism, "binary")) {
+        return mime_transfer_encoding::binary;
+    }
+    if (http_ascii_equals_ignore_case(mechanism, "base64") || http_ascii_equals_ignore_case(mechanism, "quoted-printable")) {
+        return mime_transfer_encoding::encoded;
+    }
+    return mime_transfer_encoding::unknown;
+}
+
+bool valid_mime_media_type(std::string_view value, const multipart_boundary& enclosing_boundary, std::optional<mime_transfer_encoding> encoding) noexcept {
     if (!http_consume_mime_spacing(value)) {
         return false;
     }
@@ -183,7 +229,53 @@ bool http_valid_mime_media_type(std::string_view value) noexcept {
         return false;
     }
     const auto subtype = http_consume_mime_token(value);
-    return !subtype.empty() && subtype != "*" && http_visit_mime_parameters(value, [](std::string_view, const mime_parameter_value&) noexcept {});
+    if (subtype.empty() || subtype == "*") {
+        return false;
+    }
+    // RFC 2045 §6.4: an unknown transfer encoding makes the part opaque.
+    // Still check the field syntax, but do not interpret its parameters
+    // as a nested multipart boundary (RFC 2046 §§5.1–5.1.1).
+    const bool opaque = encoding == mime_transfer_encoding::unknown;
+    const bool multipart = !opaque && http_ascii_equals_ignore_case(type, "multipart");
+    bool has_boundary = false;
+    const bool valid = http_visit_mime_parameters(value, [&](std::string_view key, std::string_view& remaining) noexcept {
+        if (multipart && http_ascii_equals_ignore_case(key, "boundary")) {
+            const auto boundary = consume_multipart_boundary(remaining);
+            has_boundary = true;
+            return boundary && !boundary->value().starts_with(enclosing_boundary.value());
+        }
+        return consume_mime_parameter_value(remaining).has_value();
+    });
+    if (!valid || (multipart && !has_boundary)) {
+        return false;
+    }
+    // HTTP form data normally omits this field (RFC 7578 §4.7).
+    if (!encoding || opaque || (!multipart && !http_ascii_equals_ignore_case(type, "message"))) {
+        return true;
+    }
+    const auto is = [subtype](std::string_view name) noexcept {
+        return http_ascii_equals_ignore_case(subtype, name);
+    };
+    using mechanism = mime_transfer_encoding;
+    // RFC 2046 §§5.1–5.2, RFC 9112 §10.1 and RFC 9292 §7.
+    const bool eight_bit_or_binary = *encoding == mechanism::eight_bit || *encoding == mechanism::binary;
+    if (multipart || is("rfc822") || is("http")) {
+        return *encoding == mechanism::seven_bit || eight_bit_or_binary;
+    }
+    if (is("bhttp")) {
+        return eight_bit_or_binary;
+    }
+    // RFC 2046 §§5.2.2–5.2.3, RFC 3464 §2.1, RFC 3886 §3.1,
+    // RFC 5965 §7.1 and RFC 8098 §3.1 require 7bit for these subtypes.
+    if (is("partial") || is("external-body") || is("delivery-status") || is("tracking-status") || is("feedback-report") || is("disposition-notification")) {
+        return *encoding == mechanism::seven_bit;
+    }
+    // RFC 6533 §§6.4–6.5 allow base64/quoted-printable on 7-bit transports.
+    if (is("global-delivery-status") || is("global-disposition-notification")) {
+        return *encoding == mechanism::eight_bit || *encoding == mechanism::encoded;
+    }
+    // New message subtypes can permit other encodings (RFC 6532 §3.5).
+    return true;
 }
 
 http_multipart_delimiter_result http_multipart_scan_state::find(std::string_view input, const multipart_boundary& boundary) const noexcept {
@@ -200,8 +292,13 @@ http_multipart_delimiter_result http_multipart_scan_state::find(std::string_view
             break;
         }
         const auto start = initial ? 0 : offset + 2;
-        const auto line = input.substr(start);
+        // Stop at the first excess byte, even if a later byte or EOF would
+        // invalidate the candidate. Streaming may already have hit the limit.
+        const auto line = input.substr(start, max_multipart_delimiter_line_bytes + 1);
         const auto [result, bytes] = match_line(line, boundary.value());
+        if (bytes > max_multipart_delimiter_line_bytes) {
+            return {kind::too_large, offset};
+        }
         // Only body parts reserve the dash-boundary at the start of a line.
         if (result == kind::no_match || (preamble && result == kind::invalid)) {
             padding_offset_ = 0;
@@ -211,11 +308,7 @@ http_multipart_delimiter_result http_multipart_scan_state::find(std::string_view
         }
         search_offset_ = offset;
         if (result == kind::need_input) {
-            const bool oversized = preamble ? line.size() > max_multipart_delimiter_line_bytes : input.size() - offset > max_multipart_delimiter_line_bytes + 2;
-            return {oversized ? kind::too_large : result, offset};
-        }
-        if (bytes > max_multipart_delimiter_line_bytes) {
-            return {kind::too_large, offset};
+            return {result, offset};
         }
         return {result, offset, start + bytes};
     }
@@ -279,7 +372,7 @@ http_multipart_scan_state::delimiter_line http_multipart_scan_state::match_line(
         return {kind::invalid};
     }
     if (cursor + 1 == line.size()) {
-        return {incomplete};
+        return {incomplete, cursor + 1};
     }
     if (line[cursor + 1] != '\n') {
         return {kind::invalid};
@@ -306,10 +399,18 @@ std::string_view mime_field::text(std::string& scratch) const {
 
 std::optional<mime_field> read_mime_field(std::string_view& headers) noexcept {
     const auto colon = headers.find(':');
-    if (colon == std::string_view::npos || !http_valid_mime_field_name(headers.substr(0, colon))) {
+    if (colon == std::string_view::npos) {
         return std::nullopt;
     }
-    const auto name = headers.substr(0, colon);
+    // RFC 5322 §§4, 4.5.8: receive obsolete WSP before the colon in
+    // MIME fields only. Leading or embedded whitespace is not field-name.
+    auto name = headers.substr(0, colon);
+    while (!name.empty() && is_http_ows_char(name.back())) {
+        name.remove_suffix(1);
+    }
+    if (!http_valid_mime_field_name(name)) {
+        return std::nullopt;
+    }
     headers.remove_prefix(colon + 1);
     const auto value = headers;
     const auto first_line_size = http_field_value_prefix_size(headers);
@@ -337,7 +438,11 @@ tl::expected<multipart_disposition, multipart_parse_error> parse_multipart_dispo
 
     std::optional<mime_parameter_value> name;
     std::optional<mime_parameter_value> filename;
-    const bool valid = http_visit_mime_parameters(disposition, [&](std::string_view key, const mime_parameter_value& value) noexcept {
+    const bool valid = http_visit_mime_parameters(disposition, [&](std::string_view key, std::string_view& remaining) noexcept {
+        const auto value = consume_mime_parameter_value(remaining);
+        if (!value) {
+            return false;
+        }
         // RFC 7578 section 4.2 forbids senders to use filename*; recipients get no
         // reject rule, so it falls through with the other unknown parameters.
         if (http_ascii_equals_ignore_case(key, "name")) {
@@ -345,6 +450,7 @@ tl::expected<multipart_disposition, multipart_parse_error> parse_multipart_dispo
         } else if (http_ascii_equals_ignore_case(key, "filename")) {
             filename = value;
         }
+        return true;
     });
     if (!valid) {
         return tl::unexpected(multipart_parse_error::invalid_content_disposition);
@@ -375,19 +481,8 @@ tl::expected<multipart_boundary, multipart_boundary_error> parse_multipart_bound
     if (!http_ascii_equals_ignore_case(type, "multipart/form-data")) {
         return tl::unexpected(multipart_boundary_error::not_form_data);
     }
-    std::optional<multipart_boundary> boundary;
-    detail::http_mime_parameter_names parameter_names;
-    const bool valid = detail::consume_http_parameters(suffix, [&](std::string_view key, std::string_view& remaining) noexcept {
-        if (!parameter_names.record(key)) {
-            return false;
-        }
-        if (!http_ascii_equals_ignore_case(key, "boundary")) {
-            return !detail::consume_http_parameter_value(remaining).empty();
-        }
-        boundary = detail::consume_multipart_boundary(remaining);
-        return boundary.has_value();
-    });
-    if (!valid || !boundary) {
+    auto boundary = detail::multipart_boundary_from_parameters(suffix);
+    if (!boundary) {
         return tl::unexpected(multipart_boundary_error::invalid_boundary);
     }
     return std::move(*boundary);

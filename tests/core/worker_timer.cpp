@@ -25,6 +25,7 @@
 
 #include "core/handoff_fixture.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/lane_lease.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_abort.h"
@@ -42,8 +43,12 @@ namespace worker_timer_tests {
 using clock_type = std::chrono::steady_clock;
 using status_type = ruvia::worker_timer_status;
 
-template <typename worker_type>
-concept can_start_wait_bounds = requires(ruvia::wait_bounds& bounds, worker_type&& worker) { bounds.start(std::forward<worker_type>(worker), "wrong worker"); };
+template <typename bounds_type>
+concept can_start_wait_bounds = requires(bounds_type&& bounds) { std::forward<bounds_type>(bounds).start(); };
+template <typename bounds_type>
+concept can_borrow_wait_worker = requires(bounds_type&& bounds) {
+    { std::forward<bounds_type>(bounds).worker() } -> std::same_as<const ruvia::worker_ref&>;
+};
 template <typename bounds_type>
 concept can_borrow_wait_token = requires(bounds_type&& bounds) {
     { std::forward<bounds_type>(bounds).token() } -> std::same_as<const ruvia::stop_token&>;
@@ -63,7 +68,9 @@ concept timeout_equatable = requires(left_type left, right_type right) { left ==
 template <typename duration_type>
 concept supports_try_from_value = requires(duration_type value) { ruvia::operation_timeout::try_from_value(value); };
 
-static_assert(can_start_wait_bounds<ruvia::worker_ref&> && can_start_wait_bounds<const ruvia::worker_ref&> && can_start_wait_bounds<ruvia::worker_ref&&>);
+static_assert(can_start_wait_bounds<ruvia::wait_bounds&> && !can_start_wait_bounds<ruvia::wait_bounds&&>);
+static_assert(can_borrow_wait_worker<ruvia::wait_bounds&> && can_borrow_wait_worker<const ruvia::wait_bounds&>);
+static_assert(!can_borrow_wait_worker<ruvia::wait_bounds&&> && !can_borrow_wait_worker<const ruvia::wait_bounds&&>);
 static_assert(can_borrow_wait_token<ruvia::wait_bounds&> && can_borrow_wait_token<const ruvia::wait_bounds&>);
 static_assert(!can_borrow_wait_token<ruvia::wait_bounds&&> && !can_borrow_wait_token<const ruvia::wait_bounds&&>);
 static_assert(can_sleep_for<ruvia::worker_ref&> && can_sleep_for<const ruvia::worker_ref&> && can_sleep_for<ruvia::worker_ref&&> && can_sleep_for<ruvia::worker_ref&&, ruvia::stop_token>);
@@ -87,9 +94,7 @@ static_assert(std::is_convertible_v<std::chrono::seconds, ruvia::operation_timeo
 static_assert(!std::is_convertible_v<clock_type::time_point, ruvia::operation_timeout> && std::is_constructible_v<ruvia::operation_timeout, std::chrono::duration<double>>);
 static_assert(!std::is_constructible_v<ruvia::operation_timeout, std::chrono::duration<bool>> && !std::is_constructible_v<ruvia::operation_timeout, std::chrono::duration<char>>);
 static_assert(!supports_try_from_value<std::chrono::duration<bool>> && !supports_try_from_value<std::chrono::duration<char>>);
-static_assert(!std::is_move_constructible_v<ruvia::operation_abort_source> && !std::is_move_constructible_v<ruvia::operation_abort_guard>);
-static_assert(!std::is_constructible_v<ruvia::operation_abort_guard, ruvia::operation_abort_source&&, const ruvia::worker_ref&, const ruvia::operation_options&, void*, ruvia::operation_abort_guard::interrupt_type, const char*>);
-static_assert(std::is_constructible_v<ruvia::operation_abort_guard, ruvia::operation_abort_source&, ruvia::worker_ref&&, const ruvia::operation_options&, void*, ruvia::operation_abort_guard::interrupt_type, const char*>);
+static_assert(!std::is_move_constructible_v<ruvia::operation_abort_guard> && !std::is_copy_constructible_v<ruvia::operation_abort_guard>);
 static_assert(!ruvia::linked_operation_starter<int> && ruvia::linked_operation_starter<ruvia::task<int> (*)(const ruvia::operation_options&)>);
 
 enum class deadline_kind : std::uint8_t { read,
@@ -1123,7 +1128,6 @@ TEST(Ruvia, timer_sleep_stoppable_submillisecond_and_shutdown_contracts) {
             EXPECT_TRUE(ran);
         }(pool, {.timeout_ = ruvia::operation_timeout(dl)}, marker_ran));
         co_await scope.join();
-        std::move(held).take_value().release();
     });
 
     // Distinguishes cancelled vs worker_stopping and refuses post-stop sleep/schedule cleanly.
@@ -1164,56 +1168,41 @@ TEST(Ruvia, operation_abort_guard_and_linked_operation_contracts) {
     EXPECT_THROW((void)ruvia::acquire_lane(lane_active, nullptr), std::logic_error);
     EXPECT_THROW(ruvia::operation_abort_guard::throw_cause(ruvia::operation_abort_cause::cancelled, nullptr), std::system_error);
 
-    // 1. Off-worker rejection, null checks, first-worker affinity, stop & worker_stopping causes.
     {
-        ruvia::test::handoff_worker owner(4), other(4);
-        ruvia::operation_abort_source source;
+        ruvia::test::handoff_worker owner(4);
         ruvia::stop_source stop, stop2;
-        struct cb_state final {
-            const ruvia::worker_ref& worker_;
-            int calls_{};
-        } state{owner.worker_};
-        const auto interrupt = [](void* p) noexcept {
-            auto& st = *static_cast<cb_state*>(p);
-            EXPECT_TRUE(st.worker_.is_current());
-            ++st.calls_;
+        int calls = 0;
+        const auto interrupt = [&owner, &calls]() noexcept {
+            EXPECT_TRUE(owner.worker_.is_current());
+            ++calls;
         };
-        EXPECT_THROW((void)ruvia::operation_abort_guard(source, owner.worker_, {.stop_token_ = stop.token()}, &state, interrupt, "off"), std::logic_error);
-        EXPECT_FALSE(stop.stop_requested());
-
+        EXPECT_THROW((void)ruvia::operation_abort_guard(owner.worker_, {.stop_token_ = stop.token()}, interrupt, "off"), std::logic_error);
         std::optional<ruvia::operation_abort_guard> running;
-        asio::post(owner.io_, [&] {
-            EXPECT_THROW((void)ruvia::operation_abort_guard(source, owner.worker_, {}, &state, nullptr, "no_cb"), std::invalid_argument);
-            EXPECT_THROW((void)ruvia::operation_abort_guard(source, owner.worker_, {}, &state, interrupt, nullptr), std::invalid_argument);
-            const ruvia::operation_abort_guard first(source, owner.worker_, {}, &state, interrupt, "bind");
-            EXPECT_FALSE(first.interrupted());
-        });
-        owner.poll_as_runner();
-        asio::post(other.io_, [&] {
-            EXPECT_THROW((void)ruvia::operation_abort_guard(source, other.worker_, {}, &state, interrupt, "wrong"), std::logic_error);
-            EXPECT_THROW((void)ruvia::operation_abort_guard(source, other.worker_, {.stop_token_ = stop.token()}, &state, interrupt, "wrong2"), std::logic_error);
-            other.attachment_.request_stop();
-        });
-        other.attachment_.run();
-
-        asio::post(owner.io_, [&] {
-            running.emplace(source, owner.worker_, ruvia::operation_options{.stop_token_ = stop.token()}, &state, interrupt, "stop");
-        });
-        owner.poll_as_runner();
+        {
+            const ruvia::worker_runner_guard runner(owner.attachment_);
+            EXPECT_THROW((void)ruvia::operation_abort_guard(owner.worker_, {}, nullptr, "no_cb"), std::invalid_argument);
+            EXPECT_THROW((void)ruvia::operation_abort_guard(owner.worker_, {}, interrupt, nullptr), std::invalid_argument);
+            running.emplace(owner.worker_, ruvia::operation_options{.stop_token_ = stop.token()}, interrupt, "stop");
+        }
         stop.request_stop();
-        EXPECT_EQ(state.calls_, 0);
+        EXPECT_EQ(calls, 0);
         owner.poll_as_runner();
-        EXPECT_EQ(state.calls_, 1);
+        EXPECT_EQ(calls, 1);
         EXPECT_EQ(running->cause(), ruvia::operation_abort_cause::cancelled);
 
-        // Reuse source on same worker for worker_stopping cause & operation_steps::interrupted_by.
         asio::post(owner.io_, [&] {
             running.reset();
-            running.emplace(source, owner.worker_, ruvia::operation_options{.timeout_ = std::chrono::hours(1), .stop_token_ = stop2.token()}, &state, interrupt, "stopping");
+            try {
+                (void)ruvia::operation_abort_guard(owner.worker_, {.timeout_ = ruvia::operation_timeout((std::chrono::steady_clock::time_point::min)()), .stop_token_ = stop.token()}, interrupt, "stopped");
+                FAIL() << "pre-cancelled operation admitted";
+            } catch (const std::system_error& error) {
+                EXPECT_EQ(error.code(), std::errc::operation_canceled);
+            }
+            running.emplace(owner.worker_, ruvia::operation_options{.timeout_ = std::chrono::hours(1), .stop_token_ = stop2.token()}, interrupt, "stopping");
             owner.attachment_.request_stop();
         });
         owner.attachment_.run();
-        EXPECT_EQ(state.calls_, 2);
+        EXPECT_EQ(calls, 2);
         EXPECT_EQ(running->cause(), ruvia::operation_abort_cause::worker_stopping);
         running.reset();
 
@@ -1222,7 +1211,7 @@ TEST(Ruvia, operation_abort_guard_and_linked_operation_contracts) {
         EXPECT_TRUE(steps.interrupted_by(ruvia::operation_abort_cause::cancelled));
     }
 
-    // 2. start_linked_operation cancels on either user or host stop; typed bind<> & integral_constant ctor.
+    // start_linked_operation cancels on either user or host stop.
     struct probe final {
         int* count_;
         void on_interrupt() noexcept {
@@ -1249,13 +1238,15 @@ TEST(Ruvia, operation_abort_guard_and_linked_operation_contracts) {
             EXPECT_EQ(user.stop_requested(), !stop_host);
             EXPECT_EQ(host.stop_requested(), stop_host);
         }
-        ruvia::operation_abort_source source;
         probe p{&typed_calls};
-        ruvia::stop_source sa;
         {
-            auto ga = ruvia::operation_abort_guard::bind<&probe::on_interrupt>(source, worker, {.stop_token_ = sa.token()}, p, "bind");
-            sa.request_stop();
-            EXPECT_TRUE(ga.interrupted() && ga.cause() == ruvia::operation_abort_cause::cancelled);
+            ruvia::stop_source source;
+            const ruvia::operation_abort_guard guard(worker, {.timeout_ = std::chrono::hours(1), .stop_token_ = source.token()},
+                ruvia::function_ref<void() noexcept>::from_member<&probe::on_interrupt>(p), "stop");
+            source.request_stop();
+            EXPECT_TRUE(guard.interrupted());
+            EXPECT_EQ(guard.cause(), ruvia::operation_abort_cause::cancelled);
+            EXPECT_THROW(guard.throw_if_interrupted(), std::system_error);
         }
         {
             ruvia::stop_source user, host;

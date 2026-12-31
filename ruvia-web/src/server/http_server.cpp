@@ -97,18 +97,6 @@ derived_type& standalone_host_configuration<derived_type>::clear_listeners() & {
     return self;
 }
 template <typename derived_type>
-derived_type& standalone_host_configuration<derived_type>::apply_routes(route_configurator configure) & {
-    auto& self = static_cast<derived_type&>(*this);
-    self.state_->register_routes(configure);
-    return self;
-}
-template <typename derived_type>
-derived_type& standalone_host_configuration<derived_type>::clear_routes() & {
-    auto& self = static_cast<derived_type&>(*this);
-    self.state_->clear_routes();
-    return self;
-}
-template <typename derived_type>
 derived_type& standalone_host_configuration<derived_type>::set_trusted_proxies(trusted_proxy_config config) & {
     auto& self = static_cast<derived_type&>(*this);
     self.state_->trusted_proxies(std::move(config));
@@ -118,18 +106,6 @@ template <typename derived_type>
 derived_type& standalone_host_configuration<derived_type>::clear_trusted_proxies() & {
     auto& self = static_cast<derived_type&>(*this);
     self.state_->clear_trusted_proxies();
-    return self;
-}
-template <typename derived_type>
-derived_type& standalone_host_configuration<derived_type>::set_static_root(static_root_publisher publisher) & {
-    auto& self = static_cast<derived_type&>(*this);
-    self.state_->set_static_root(std::move(publisher));
-    return self;
-}
-template <typename derived_type>
-derived_type& standalone_host_configuration<derived_type>::clear_static_root() & {
-    auto& self = static_cast<derived_type&>(*this);
-    self.state_->clear_static_root();
     return self;
 }
 template <typename derived_type>
@@ -150,7 +126,7 @@ void standalone_host_configuration<derived_type>::request_stop() & noexcept {
 http_server::http_server(worker_ref worker) :
     http_server(std::move(worker), http_server_callbacks{}, server_config{}) {}
 http_server::http_server(worker_ref worker, http_server_callbacks callbacks, server_config config) :
-    http_server(std::make_shared<detail::http_server_group_state>(std::span<const worker_ref>(&worker, 1), single_callbacks(std::move(callbacks)), config)) {}
+    http_server(std::make_shared<detail::http_server_group_state>(std::span<const worker_ref>(&worker, 1), single_callbacks(std::move(callbacks)), std::move(config))) {}
 http_server::http_server(std::shared_ptr<detail::http_server_group_state> state) :
     listener_controls<http_server, true>(detail::http_server_group_state::make_listener_backend(state)),
     state_(std::move(state)) {
@@ -180,17 +156,11 @@ task<void> http_server::shutdown() & {
 const worker_ref& http_server::worker() const& noexcept {
     return state_->member().worker();
 }
-void http_server::edit_configuration(function_ref<void(detail::app_configuration&)> edit) {
+void http_server::edit_configuration(function_ref<void(detail::app_configuration&)> edit) const {
     state_->edit_configuration(edit);
 }
 void http_server::require_stopped(const char* running_message) const {
     state_->require_stopped(running_message);
-}
-worker_capability_catalog http_server::capabilities() const {
-    return state_->capabilities();
-}
-bool http_server::try_set_capabilities(const worker_capability_catalog& expected, worker_capability_catalog replacement) & {
-    return state_->try_set_capabilities(expected, std::move(replacement));
 }
 
 http_server_group::http_server_group(argument_list<worker_ref> workers) :
@@ -198,7 +168,7 @@ http_server_group::http_server_group(argument_list<worker_ref> workers) :
         return http_server_callbacks{};
     }, server_config{}) {}
 http_server_group::http_server_group(argument_list<worker_ref> workers, http_server_callbacks_factory callbacks, server_config config) :
-    http_server_group(std::make_shared<detail::http_server_group_state>(workers.span(), std::move(callbacks), config)) {}
+    http_server_group(std::make_shared<detail::http_server_group_state>(workers.span(), std::move(callbacks), std::move(config))) {}
 http_server_group::http_server_group(std::shared_ptr<detail::http_server_group_state> state) :
     listener_controls<http_server_group>(detail::http_server_group_state::make_listener_backend(state)),
     state_(std::move(state)) {
@@ -231,17 +201,11 @@ std::size_t http_server_group::worker_count() const noexcept {
 const worker_ref& http_server_group::worker(std::size_t index) const& {
     return state_->worker(index);
 }
-void http_server_group::edit_configuration(function_ref<void(detail::app_configuration&)> edit) {
+void http_server_group::edit_configuration(function_ref<void(detail::app_configuration&)> edit) const {
     state_->edit_configuration(edit);
 }
 void http_server_group::require_stopped(const char* running_message) const {
     state_->require_stopped(running_message);
-}
-worker_capability_catalog http_server_group::capabilities() const {
-    return state_->capabilities();
-}
-bool http_server_group::try_set_capabilities(const worker_capability_catalog& expected, worker_capability_catalog replacement) & {
-    return state_->try_set_capabilities(expected, std::move(replacement));
 }
 
 template class standalone_host_configuration<http_server>;

@@ -23,12 +23,16 @@
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/crypto.h"
+#include "ruvia/detail/http_digest_fields.h"
 #include "ruvia/detail/http_multipart_ranges.h"
+#include "ruvia/detail/parsed_http_date.h"
 #include "ruvia/detail/response_header_batch.h"
+#include "ruvia/http_cache.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_date.h"
 #include "ruvia/http_error.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_range.h"
 #include "ruvia/http_representation.h"
 #include "ruvia/http_request.h"
@@ -244,41 +248,67 @@ struct file_response_source final {
 // other headers and are not generated a second time.
 struct file_validators final {
     std::string_view etag_;
-    std::optional<std::time_t> modified_seconds_;
+    std::optional<detail::parsed_http_date> modified_;
     std::string_view generated_etag_;
     std::string_view generated_last_modified_;
 };
 
 [[nodiscard]] file_validators compute_file_validators(const file_response_source& source_value, http_response& head, std::optional<std::time_t> clock_reference, std::array<char, detail::static_file_etag_size>& etag_storage, std::array<char, http_imf_fixdate_size>& last_modified_storage) {
     file_validators validators;
-    // RFC 9110 §8.8.2.1: cap the advertised validator and the one used
-    // for preconditions at the response's actual Date when supplied.
-    std::optional<std::time_t> response_seconds;
-    if (const auto date = head.header("Date")) {
-        response_seconds = parse_http_date(*date, clock_reference);
-        // time_t maps a leap second to the following midnight. The previous
-        // representable second is the latest Last-Modified not after it.
-        if (response_seconds && !http_date_not_modified(*date, *response_seconds, clock_reference)) {
-            --*response_seconds;
+    const bool emit = source_value.response_validators_ == static_response_validator_policy::emit;
+    // RFC 9110 §8.8.2.1: cap both the advertised and effective validator
+    // at the exact origination date, even when it is a leap second.
+    const auto date = head.header("Date");
+    auto origin = date ? detail::parse_http_date_fields(*date, clock_reference) : std::nullopt;
+    const bool use_date_field = origin && date->size() == http_imf_fixdate_size;
+    if (!origin && clock_reference) {
+        origin = detail::parsed_http_date{*clock_reference};
+    }
+    const auto supplied = head.header("Last-Modified");
+    if (supplied) {
+        validators.modified_ = detail::parse_http_date_fields(*supplied, clock_reference);
+    } else if (origin) {
+        validators.modified_ = detail::parsed_http_date{source_value.modified_seconds_};
+    }
+    if (validators.modified_ && origin) {
+        const bool capped = *validators.modified_ > *origin;
+        if (capped) {
+            validators.modified_ = origin;
         }
-    }
-    if (!response_seconds) {
-        response_seconds = clock_reference;
-    }
-    const auto supplied_last_modified = head.header("Last-Modified");
-    if (supplied_last_modified) {
-        validators.modified_seconds_ = parse_http_date(*supplied_last_modified, response_seconds);
-        if (validators.modified_seconds_ && response_seconds && *validators.modified_seconds_ > *response_seconds) {
-            if (const auto date = format_http_date(*response_seconds)) {
-                head.header("Last-Modified", std::string_view(date->data(), date->size()));
-                validators.modified_seconds_ = *response_seconds;
+        if (capped || !supplied) {
+            std::string_view value;
+            if (capped && use_date_field) {
+                // Subsequent response-header edits can invalidate Date's view.
+                date->copy(last_modified_storage.data(), last_modified_storage.size());
+                value = std::string_view(last_modified_storage.data(), last_modified_storage.size());
+            } else if (!capped && !source_value.precomputed_last_modified_.empty()) {
+                value = source_value.precomputed_last_modified_;
+            } else if (const auto formatted = format_http_date(validators.modified_->seconds_)) {
+                if (emit || supplied) {
+                    last_modified_storage = *formatted;
+                    value = std::string_view(last_modified_storage.data(), last_modified_storage.size());
+                }
+            } else {
+                validators.modified_.reset();
+            }
+            if (supplied && !value.empty()) {
+                head.header("Last-Modified", value);
+            } else if (emit) {
+                validators.generated_last_modified_ = value;
             }
         }
     }
-    const bool emit = source_value.response_validators_ == static_response_validator_policy::emit;
     if (const auto etag = head.header("ETag")) {
-        validators.etag_ = *etag;
-    } else if (emit) {
+        if (source_value.content_coding_ == http_content_coding::identity || is_weak_http_entity_tag(*etag)) {
+            validators.etag_ = *etag;
+            return validators;
+        }
+        // The original file's strong tag cannot validate different coded
+        // bytes. Use the variant's tag for both preconditions and emission
+        // (RFC 9110 §§8.8.3.3, 13.1.5), or no tag when generation is off.
+        head.remove_header("ETag");
+    }
+    if (emit) {
         if (source_value.precomputed_etag_.empty()) {
             etag_storage = detail::format_static_file_snapshot_etag(source_value.size_, source_value.modified_token_, source_value.identity_);
             validators.generated_etag_ = std::string_view(etag_storage.data(), etag_storage.size());
@@ -288,22 +318,6 @@ struct file_validators final {
         validators.etag_ = validators.generated_etag_;
     }
 
-    if (supplied_last_modified || !response_seconds) {
-        return validators;
-    }
-    const bool last_modified_is_actual = source_value.modified_seconds_ <= *response_seconds;
-    const auto modified_seconds = last_modified_is_actual ? source_value.modified_seconds_ : *response_seconds;
-    if (last_modified_is_actual && !source_value.precomputed_last_modified_.empty()) {
-        validators.generated_last_modified_ = source_value.precomputed_last_modified_;
-    } else if (const auto date = format_http_date(modified_seconds)) {
-        if (emit) {
-            last_modified_storage = *date;
-            validators.generated_last_modified_ = std::string_view(last_modified_storage.data(), last_modified_storage.size());
-        }
-    } else {
-        return validators;
-    }
-    validators.modified_seconds_ = modified_seconds;
     return validators;
 }
 
@@ -319,11 +333,12 @@ struct file_validators final {
         http_selected_representation_metadata{
             .length_ = source_value.size_,
             .etag_ = validators.etag_,
-            .last_modified_ = validators.modified_seconds_,
+            .last_modified_ = validators.modified_ ? std::optional(validators.modified_->seconds_) : std::nullopt,
             // Neither filesystem metadata nor a supplied date establishes
             // that the representation changed at most once in that second.
             .strong_date_validator_ = false,
             .content_coded_ = content_coded,
+            .last_modified_leap_second_ = validators.modified_ && validators.modified_->leap_second_,
         },
         http_representation_response_options{
             .normal_status_ = head.status(),
@@ -386,9 +401,8 @@ private:
 // holds them. Content-Encoding stays: it names the coding of the bytes this
 // message carries, and the response coding policy reads it to keep a
 // precompressed variant acceptable to a client that refuses identity.
-// RFC 9110 15.5.17: a 416 has no content, so Content-Type and Content-Encoding
-// would describe bytes that are not sent; it keeps Content-Range and the
-// validator and cache fields.
+// Our 416 carries an empty error body, not the file's representation
+// (RFC 9110 §§6.4.1, 8.2). Keep Content-Range, validators and cache fields.
 enum class file_header_set : std::uint8_t {
     full,
     if_range_partial,
@@ -488,7 +502,29 @@ void apply_file_response_state(http_response&& head, const file_response_source&
         return tl::unexpected(http_error_view{.status_ = plan.status(), .code_ = "precondition_failed", .message_ = "file precondition failed"});
     }
     if (plan.not_modified()) {
+        sanitize_http_304_response_headers(head);
         return make_not_modified_response(std::move(head), source_value, validators, plan.status());
+    }
+    // Caller digests describe the full file. HEAD and byte ranges retain
+    // the selected representation, unlike a negotiated sidecar or a 416.
+    if (!head.headers().empty()) {
+        // Apply the same metadata policy to caller fields as to generated
+        // fields. Multipart still needs the supplied type for each part.
+        if (plan.range_unsatisfiable() || plan.authorized_by_if_range()) {
+            if (!plan.multipart_ranges()) {
+                head.remove_header("Content-Type");
+            }
+            head.remove_header("Content-Language");
+            head.remove_header(plan.range_unsatisfiable() ? "Content-Encoding" : "Last-Modified");
+        }
+        const bool replace_representation = source_value.content_coding_ != http_content_coding::identity || plan.range_unsatisfiable();
+        const auto* range = plan.partial();
+        if (replace_representation || planned.delivery() == file_delivery::head || plan.multipart_ranges() || (range && range->length_ != source_value.size_)) {
+            editable_http_headers(head).remove_if([replace_representation](std::string_view name) noexcept {
+                const auto scope = detail::http_digest_field(name);
+                return scope == detail::http_digest_scope::content || (replace_representation && scope == detail::http_digest_scope::representation);
+            });
+        }
     }
     if (plan.range_unsatisfiable()) {
         http_response response;
@@ -519,7 +555,8 @@ void apply_file_response_state(http_response&& head, const file_response_source&
 // resource, since it travels to the pool thread, and `content_type` in the
 // request pool. An empty `content_type` selects the type guessed from the
 // path. `head` carries the caller's response_options.
-[[nodiscard]] task<http_response> serve_file(context& context_value, http_native_path_string native_path, std::string content_type, http_response head) {
+[[nodiscard]] task<http_response> serve_file(detail::response_builder builder, http_native_path_string native_path, std::string content_type, http_response head) {
+    auto& context_value = builder.context_;
     const auto content_type_value = content_type.empty() ? detail::guess_static_file_content_type_from_path_view(http_native_path_view(native_path)) : std::string_view(content_type);
     // Open once, on the blocking pool: the response is framed from this
     // handle's metadata, and the body comes from the same handle, so no path
@@ -534,7 +571,7 @@ void apply_file_response_state(http_response&& head, const file_response_source&
     auto open_result = co_await std::move(opening);
     auto opened = take_file_open(context_value, std::move(open_result));
     if (!opened || opened->error_) {
-        auto recovery = detail::context_access::make_error_response(context_value, opened ? file_not_found_error() : opened.error());
+        auto recovery = builder.error(opened ? file_not_found_error() : opened.error());
         co_return co_await std::move(recovery);
     }
     const auto& snapshot = opened->file_.snapshot_;
@@ -556,7 +593,7 @@ void apply_file_response_state(http_response&& head, const file_response_source&
     auto body = file_response_body_source::file(file_response_path(std::move(opened->path_), snapshot.identity_, std::move(opened->file_.descriptor_)));
     auto built = make_file_response(std::move(head), source_value, body, planned);
     if (!built) {
-        auto recovery = detail::context_access::make_error_response(context_value, built.error());
+        auto recovery = builder.error(built.error());
         co_return co_await std::move(recovery);
     }
     co_return std::move(*built);
@@ -640,7 +677,8 @@ private:
 // static_file once its representation is selected. `state_owner` pins the
 // immutable snapshot so moving or destroying the caller's `static_root_snapshot` after
 // creating the cold task cannot dangle `served` or `base_type`.
-[[nodiscard]] task<http_response> serve_static_file(context& context_value, std::shared_ptr<const detail::static_root_state> state_owner, detail::static_file_representation served, std::string_view base_type, std::string content_type, http_response head) {
+[[nodiscard]] task<http_response> serve_static_file(detail::response_builder builder, std::shared_ptr<const detail::static_root_state> state_owner, detail::static_file_representation served, std::string_view base_type, std::string content_type, http_response head) {
+    auto& context_value = builder.context_;
     const auto& served_entry = served.entry_;
     const auto source_value = make_static_file_source(served, state_owner->config_, content_type.empty() ? base_type : std::string_view(content_type));
     const file_response_plan planned(context_value, source_value, head);
@@ -653,13 +691,13 @@ private:
     auto opened_file = co_await std::move(opening);
     auto open_result = take_file_open(context_value, std::move(opened_file));
     if (!open_result || !*open_result) {
-        auto recovery = detail::context_access::make_error_response(context_value, open_result ? static_file_changed_error() : open_result.error());
+        auto recovery = builder.error(open_result ? static_file_changed_error() : open_result.error());
         co_return co_await std::move(recovery);
     }
     auto body = file_response_body_source::file(std::move(**open_result));
     auto built = make_file_response(std::move(head), source_value, body, planned);
     if (!built) {
-        auto recovery = detail::context_access::make_error_response(context_value, built.error());
+        auto recovery = builder.error(built.error());
         co_return co_await std::move(recovery);
     }
     co_return std::move(*built);
@@ -669,20 +707,20 @@ private:
 
 // Not a coroutine: the options are owned before the task is returned, so a
 // stored task never reads the caller's path, content type or head.
-task<http_response> detail::context_access::file(context& context_value, file_response_options options, response_options head) {
+task<http_response> detail::response_builder::file(file_response_options options, response_options head) const {
     // Validate the file head even when the path is rejected, but do not
     // apply file representation metadata to an error response.
     auto head_response = detail::make_response(head);
     http_native_path_string native_path;
     if (!assign_native_file_path(options.path_, native_path)) {
-        return make_error_response(context_value, file_not_found_error());
+        return error(file_not_found_error());
     }
-    return serve_file(context_value, std::move(native_path), std::string(options.content_type_.view()), std::move(head_response));
+    return serve_file(*this, std::move(native_path), std::string(options.content_type_.view()), std::move(head_response));
 }
 
 // Not a coroutine: the path is resolved, the immutable snapshot pinned, and the
 // content type and head owned before the task is returned.
-task<http_response> detail::context_access::static_file(context& context_value, const static_root_snapshot& root, static_file_response_options options, response_options head) {
+task<http_response> detail::response_builder::static_file(const static_root_snapshot& root, static_file_response_options options, response_options head) const {
     if (!root.valid()) {
         throw std::logic_error("static_root is empty");
     }
@@ -693,46 +731,56 @@ task<http_response> detail::context_access::static_file(context& context_value, 
     // scope ever saw. Only indexed names, never request bytes, reach the open.
     const auto resolved = detail::static_root_access::resolve(root, options.relative_path_.view());
     if (resolved.status_ == detail::static_root_lookup_status::invalid_path || resolved.status_ == detail::static_root_lookup_status::no_directory_index) {
-        return make_error_response(context_value, invalid_static_file_path_error());
+        return error(invalid_static_file_path_error());
     }
     if (resolved.entry_ == nullptr) {
-        return make_error_response(context_value, file_not_found_error());
+        return error(file_not_found_error());
     }
-    const bool allow_precompressed = options.negotiate_precompressed_.value_or(context_value.runtime_services().precompressed_static_files());
-    const auto mode = allow_precompressed ? detail::static_file_selection_mode::precompressed : detail::static_file_selection_mode::identity_only;
-    return static_file_resolved(context_value, root, *resolved.entry_, options.content_type_.view(), mode, std::move(head_response));
+    return static_file_resolved(root, *resolved.entry_, options.content_type_.view(), options.negotiate_precompressed_, std::move(head_response));
 }
 
-task<http_response> detail::context_access::static_file_resolved(context& context_value, const static_root_snapshot& root, const detail::static_root_entry& base_entry, std::string_view content_type_value, detail::static_file_selection_mode mode, http_response head) {
+task<http_response> detail::response_builder::static_file_resolved(const static_root_snapshot& root, const detail::static_root_entry& base_entry, std::string_view content_type_value, std::optional<bool> negotiate_precompressed, http_response head) const {
+    const auto& services = context_access::services(context_);
     // Serve a precompressed variant when the client accepts one; the bytes and
     // validators come from the variant, the Content-Type from the base entry.
     // Admission already folded Accept-Encoding; only a context created outside
     // admission negotiates from the request here.
     const auto served = [&]() -> std::optional<detail::static_file_representation> {
-        if (mode == detail::static_file_selection_mode::identity_only) {
+        if (!negotiate_precompressed.value_or(services.precompressed_static_files())) {
             return detail::static_file_representation{base_entry};
         }
-        if (const auto* admitted = context_value.runtime_services().response_coding()) {
-            return base_entry.select(*admitted);
+        const auto& request = context_access::request(context_);
+        const auto* admitted = services.response_coding();
+        const auto selection = admitted ? *admitted : http_response_coding_selection_for(request);
+        // A declared Content-Encoding describes the file itself. An indexed
+        // variant would apply another coding not listed by the caller (§8.4).
+        switch (evaluate_http_response_content_coding(selection, head, &request)) {
+            case http_response_content_coding_status::absent:
+                return base_entry.select(selection);
+            case http_response_content_coding_status::accepted:
+                return detail::static_file_representation{base_entry};
+            case http_response_content_coding_status::not_acceptable:
+            case http_response_content_coding_status::invalid:
+                return std::nullopt;
         }
-        return base_entry.select(http_response_coding_selection_for(request(context_value)));
+        std::terminate();
     }();
     if (!served.has_value()) {
-        return make_error_response(context_value, detail::http_not_acceptable_coding_error());
+        return error(detail::http_not_acceptable_coding_error());
     }
     // Only the selected byte buffer escapes a resident response.
     const auto& resident_bytes = served->memory_variant_ == nullptr ? served->entry_.resident_bytes_ : served->memory_variant_->bytes_;
     if (resident_bytes) {
         const auto source_value = make_static_file_source(*served, static_root_access::config(root), content_type_value.empty() ? base_entry.content_type_ : content_type_value);
-        const file_response_plan planned(context_value, source_value, head);
+        const file_response_plan planned(context_, source_value, head);
         auto body = file_response_body_source::bytes_value(resident_bytes);
         auto built = make_file_response(std::move(head), source_value, body, planned);
         if (!built) {
-            return make_error_response(context_value, built.error());
+            return error(built.error());
         }
         return ready_file_response(std::move(*built));
     }
-    return serve_static_file(context_value, static_root_access::state_owner(root), *served, base_entry.content_type_, std::string(content_type_value), std::move(head));
+    return serve_static_file(*this, static_root_access::state_owner(root), *served, base_entry.content_type_, std::string(content_type_value), std::move(head));
 }
 
 }  // namespace ruvia

@@ -75,9 +75,10 @@ Ruvia 遵循 **Parse, don't validate（三阶段前移，信任边界单次校�
    - 分别核对**实参**是否在返回前被复制、编码或接管，以及任务是否仍**借用宿主**。例如 `buffered_context_response::file()` / `static_file()` 与 `stream_context_response::send_file()` / `send_static_file()` 在调用时拥有化选项，静态文件入口还固定不可变目录索引快照；两者仍绑定请求作用域。
    - 只在入口明确使用 `capability_scope` 时依赖该域的收尾保证；域失效后启动已撤销的冷任务会抛 `std::logic_error`。左值限定不能保证宿主跨挂起存活。在途操作何时必须完成、哪些误用会终止进程，见具体宿主或等待物的契约。
 3. **Core 冷操作等待物**（如 `sleep_operation`、作用域 `join_operation`、`pool_lease_acquire_operation` 和 `asio_completion_awaiter`）：
-   - 只能等待一次；重复等待的操作抛 `std::logic_error`，一元 `operator&` 被删除。
-   - 支持移动的等待物只能在启动前移动；`asio_completion_awaiter` 不可移动。
-   - 真正挂起后，在进入 `await_resume()` 前销毁等待物会触发 `std::terminate()`；通知已排队但尚未恢复仍属于该窗口。具体等待物见 [Core 手册](ruvia-core.md)。
+   - 只有一次启动机会。即使因 Worker 亲和错误而失败，也不能重试同一等待物；失败不消费宿主的待决通知、租约槽位或汇合权。重复等待或等待移后源抛 `std::logic_error`。
+   - 仅未尝试启动的等待物可移动；`asio_completion_awaiter` 不可移动。各等待物均删除一元 `operator&`。
+   - 真正挂起后，直到进入 `await_resume()` 前都不得销毁等待物，否则触发 `std::terminate()`。通知入队或续体被派发均不代表结果已被观察。具体启动点和宿主寿命见 [Core 手册](ruvia-core.md#22-惰性任务与冷操作)。
+4. **槽位租约**：`try_acquire()` 和 `co_await acquire()` 成功时交付只能移动的 [`pool_lease`](ruvia-core.md#api-pool-lease-h)。`slot()` 的下标不携带归还权；在绑定 Worker 上析构租约或显式 `release()` 归还。调度器须比等待物和租约都长寿。
 
 ---
 
@@ -124,10 +125,10 @@ Ruvia 遵循 **Parse, don't validate（三阶段前移，信任边界单次校�
 ## 7. 声明式宏、宿主配置与文档完备性契约
 
 1. **宿主链式配置唯一主链**：
-   - 留存配置的链式 setter 遵循各宿主声明的值类别限制；不要在临时宿主上建立借用。
-   - 跨全宿主（`application`、`http_server`、`http_server_group`）`.append_listener(cfg)` 统一为**追加暂存监听**，`.set_listeners(argument_list)` 为整表替换，`.clear_listeners()` 为清空；所有宿主配置统一区分追加（`add_*`/`append_*`）、覆盖（`set_*`）与清空/禁用（`clear_*`/`disable_*`）；
-   - 可选能力挂载统一走 `host.install(...)` 唯一主链（如 `host.install(use_http_client(...))`、`host.install(use_db(...))`、`host.install(clear_db())`、`host.install(bind_db(alias, client))`）；多 Worker 宿主按值注册中间件实例强制要求 `std::copy_constructible`。
-   - 全宿主（`application`、`http_server`、`http_server_group`、`test_app`、`router`）继承 `dispatch_configuration` 并满足 `capability_host` 概念，经 `host.routes(fn)` 与 `host.clear_routes()` 装配由 `ruvia::routes` / `route_group` 声明的路由并共享 `compiled_route_plan`；控制器为普通 `final` 可默认构造类，按 `(host, worker, Controller)` 唯一实例化。
+   - 留存配置的链式 setter 遵循各宿主声明的值类别限制；不要在临时宿主上建立借用。宿主配置区分追加（`add_*` / `append_*`）、覆盖（`set_*`）与清空或禁用（`clear_*` / `disable_*`）。
+   - 三种监听宿主（`application`、`http_server`、`http_server_group`）用 `.append_listener(cfg)` 追加暂存监听、`.set_listeners(argument_list)` 整表替换、`.clear_listeners()` 清空。`http_service` / `https_service` 的 `dispatch_` 是 `http_dispatch`，默认 `routes`，混合服务两端共用 `https_.dispatch_`。未注册或清空路由仍走未命中处理，默认 404。使用 `request_stream_` 必须显式选 `http_dispatch::request_stream`；原始连接另选 `connection_service`。缺少所需回调抛 `std::invalid_argument`，不切换分发方式。
+   - 上述三种宿主、`test_app` 和 `router` 均公开继承 [`dispatch_configuration<自身>`](ruvia-web.md#api-dispatch-configuration-h)，用 `routes(fn)` / `clear_routes()` 装配或清空路由并共享路由编译计划，共用中间件、Worker 状态、全局与前缀回退、限流和静态根发布者。控制器为普通 `final` 可默认构造类，按 `(host, worker, Controller)` 唯一实例化。按值注册中间件要求 `std::copy_constructible`。显式请求流和原始连接绕过宿主路由、中间件、限流与回退；Worker 状态和已安装能力不以启用路由为前提。
+   - 除 `router` 外，四种宿主都接受静态根配置，支持 `install(...)` 安装[能力目录](ruvia-web.md#api-worker-capability-h)变更及 `capabilities() const` / `try_set_capabilities(...)` 快照读写。仅 `router` / `test_app` 可用 `bind_client(client, alias)` 借用同 Worker 客户端。独立宿主在 `start` 冷任务开始执行并封存配置后或请求停止后拒绝配置；`shutdown` 等待会话、托管能力及静态根刷新任务退役，不停止调用方的循环。外部发布者由调用方刷新。
 2. **声明式宏尾随分号与命名卫生**：
    - 类型级声明宏 `RUVIA_MODEL(...);` 与 `RUVIA_ENUM(...);` 展开末尾均不自带分号，**调用点统一在末尾书写 `;`**（`-Wpedantic -Wextra-semi` 零警告）。SQL 实体（`RUVIA_DB_TABLE`）、SQL 投影与 Redis 实体（`RUVIA_REDIS_PREFIX` / `RUVIA_REDIS_INDEX`）均统一声明于 `RUVIA_MODEL`。
 3. **Target 手册逐头契约完备性要求**：

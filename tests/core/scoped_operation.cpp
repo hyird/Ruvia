@@ -1,5 +1,6 @@
 #include <atomic>
 #include <chrono>
+#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -640,6 +641,13 @@ TEST(Ruvia, scoped_operation_cold_frame_ownership_empty_and_completed_rejections
             EXPECT_FALSE(awaiter.await_ready());
         }
         EXPECT_FALSE(unwind_scope.has_pending_operations());
+
+        auto retained = unwind_scope.attach(expired_task());
+        auto awaiter = std::move(retained).operator co_await();
+        ASSERT_FALSE(awaiter.await_ready());
+        unwind_scope.seal();
+        EXPECT_THROW((void)awaiter.await_suspend(std::noop_coroutine()), std::logic_error);
+        EXPECT_FALSE(unwind_scope.has_pending_operations());
     });
 
     // Cold close reclaims frame before expiry & rejects start; post-close/empty/completed rejections.
@@ -690,6 +698,8 @@ TEST(Ruvia, scoped_operation_cross_worker_affinity_and_asio_bridge) {
         EXPECT_THROW((void)join_op.await_ready(), std::logic_error);
         std::optional<ruvia::task<void>> bound;
         ASSERT_TRUE(owner.worker_.post([&] {
+            EXPECT_THROW((void)join_op.await_ready(), std::logic_error);
+            EXPECT_TRUE(scope.active());
             bound.emplace(scope.attach(complete_immediately()));
         }).accepted());
         owner.poll_as_runner();
@@ -821,6 +831,40 @@ TEST(Ruvia, scoped_operation_cross_worker_affinity_and_asio_bridge) {
     }
 }
 
+TEST(Ruvia, scoped_operation_seal_rejects_reentrant_sibling_start) {
+    using namespace ruvia::test::scoped_operation_tests;
+    ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {
+        ruvia::capability_scope scope(worker);
+        ruvia::task_group children(worker);
+        frame_observer frame;
+        frame.watch(scope);
+        std::optional<ruvia::task<void>> first, second;
+        bool rejected = false;
+        // Whichever frame is destroyed first tries to start the other.
+        const auto attach = [&](std::optional<ruvia::task<void>>& sibling) {
+            auto on_retire = std::shared_ptr<void>(nullptr, [&children, &sibling, &rejected](void*) {
+                if (sibling->valid()) {
+                    try {
+                        children.spawn(std::move(*sibling));
+                    } catch (const std::logic_error&) {
+                        rejected = sibling->valid();
+                    }
+                }
+            });
+            return scope.attach([](tracked_payload, std::shared_ptr<void>) -> ruvia::task<void> {
+                ADD_FAILURE() << "sealed scope started a cold sibling";
+                co_return;
+            }(tracked_payload(64, 's', &frame.res_), std::move(on_retire)));
+        };
+        first.emplace(attach(second));
+        second.emplace(attach(first));
+        scope.seal();
+        EXPECT_TRUE(rejected);
+        EXPECT_FALSE(first->valid() || second->valid() || scope.has_pending_operations());
+        frame.expect_released();
+    });
+}
+
 TEST(Ruvia, scoped_capabilities_copy_move_and_reentrant_retirement) {
     using namespace ruvia::test::scoped_operation_tests;
     // 1. Copy/move/unregister capabilities without expiring siblings.
@@ -941,6 +985,27 @@ TEST(Ruvia, task_valid_concurrent_during_scope_retirement) {
         cleaned.get_future().wait();
     }
     pool.join();
+}
+
+TEST(RuviaDeathTest, operation_scope_cannot_leave_a_reentrant_join_borrowing_a_destroyed_scope) {
+    using namespace ruvia::test::scoped_operation_tests;
+    ASSERT_EXIT(
+        {
+            ruvia::test::handoff_worker owner;
+            const ruvia::worker_runner_guard runner(owner.attachment_);
+            std::optional<ruvia::capability_scope> scope(std::in_place, owner.worker_);
+            std::optional<ruvia::capability_scope::join_operation> join;
+            payload_counter counter;
+            retiring_capability capability(*scope, counter, [&join, &bound = *scope](auto&) {
+                join.emplace(bound.close_and_join());
+                ASSERT_FALSE(join->await_ready());
+                ASSERT_TRUE(join->await_suspend(std::noop_coroutine()));
+                ruvia::test::exit_success_on_terminate();
+            });
+            scope.reset();
+            std::_Exit(EXIT_FAILURE);
+        },
+        ::testing::ExitedWithCode(EXIT_SUCCESS), "");
 }
 
 TEST(RuviaDeathTest, operation_scope_join_terminates_when_destroyed_before_await_resume) {

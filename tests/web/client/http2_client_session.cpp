@@ -100,9 +100,8 @@ class http2_origin_connection final {
 public:
     http2_origin_connection(scripted_origin& origin, stream_type stream, ruvia::http2_server_options options = {}) :
         stream_(std::move(stream)),
-        connection_(ruvia::http2_connection::server(options)) {
-        origin.watch(stream_.lowest_layer());
-    }
+        watched_(origin.watch_scoped(stream_.lowest_layer())),
+        connection_(ruvia::http2_connection::server(options)) {}
 
     [[nodiscard]] ruvia::http2_connection& connection() noexcept {
         return connection_;
@@ -187,6 +186,12 @@ public:
         }
     }
 
+    [[nodiscard]] asio::awaitable<void> write_frame(ruvia::http2_frame_type type, ruvia::http_stream_id stream_id, std::string_view payload) {
+        std::string frame;
+        ruvia::test::append_frame(frame, type, 0, stream_id, payload);
+        co_await write_bytes(stream_, frame);
+    }
+
     void close() {
         std::error_code ignored;
         stream_.lowest_layer().close(ignored);
@@ -242,6 +247,7 @@ public:
 
 private:
     stream_type stream_;
+    scripted_origin::scoped_watch watched_;
     ruvia::http2_connection connection_;
     std::array<char, 16384> input_{};
     std::string output_;
@@ -267,6 +273,24 @@ void run_h2(peer_fn&& peer, cfg_fn&& configure, client_fn&& exercise) {
             (void)url;
             configure(cfg);
         }
+    },
+        std::forward<client_fn>(exercise));
+}
+
+template <typename peer_fn, typename client_fn>
+void run_negotiated(alpn_selector_state& alpn, peer_fn&& peer, client_fn&& exercise) {
+    ruvia::test::tls_identity identity("localhost");
+    SSL_CTX_set_alpn_select_cb(identity.context_.native_handle(), select_alpn_cb, &alpn);
+    run_scripted(
+        [&peer, &identity](scripted_origin& origin) {
+        return peer(origin, identity);
+    },
+        [&identity](ruvia::http_client_config& cfg, const scripted_origin& origin, std::string& url) {
+        url = origin.url(true, "localhost");
+        cfg.base_url_ = url;
+        cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
+        cfg.connection_limits_.max_open_ = 1;
+        cfg.request_timeout_ = 5s;
     },
         std::forward<client_fn>(exercise));
 }
@@ -1057,6 +1081,168 @@ TEST(Ruvia, http2_client_draining_session_bounds_acquire_and_yields_to_free_slot
     });
 }
 
+TEST(Ruvia, http2_client_never_replays_incomplete_headers_on_a_reused_session) {
+    run_h2(
+        [](scripted_origin& origin) -> asio::awaitable<void> {
+        tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
+        peer.respond(co_await peer.next_request(), "warm");
+        const auto request = co_await peer.next_request();
+        origin.stop_accepting();
+        // :status 200, but no END_HEADERS or subsequent CONTINUATION.
+        co_await peer.write_frame(ruvia::http2_frame_type::headers, request.stream_id(), "\x88");
+        peer.end_output();
+        co_await peer.drain_silently();
+    },
+        [](ruvia::http_client_config&) {},
+        [](ruvia::http_client& client) -> ruvia::task<void> {
+        auto prime = unwrap_client(co_await client.executor().get("/prime").send());
+        EXPECT_EQ(response_text(unwrap_client(co_await prime.bytes())), "warm");
+        const auto result = co_await client.executor().get("/partial").send();
+        EXPECT_TRUE(!result && result.error().code() == ruvia::http_client_errc::io_error && result.error().request_written());
+        if (!result) {
+            const auto* connection = result.error().connection_info();
+            EXPECT_TRUE(connection && connection->reused_ && connection->id_ == prime.connection_info().id_);
+        }
+    });
+}
+
+TEST(Ruvia, http2_client_replays_refused_post_only_with_permission) {
+    run_h2(
+        [](scripted_origin& origin) -> asio::awaitable<void> {
+        tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
+        for (const auto path : {"/once", "/replay"}) {
+            auto request = co_await peer.next_request();
+            EXPECT_EQ(request.request_view().method_, "POST");
+            EXPECT_EQ(request.request_view().path_, path);
+            peer.refuse(std::move(request), ruvia::http2_error_code::refused_stream);
+        }
+        auto replay = co_await peer.next_request();
+        EXPECT_EQ(replay.request_view().method_, "POST");
+        EXPECT_EQ(replay.request_view().path_, "/replay");
+        peer.respond(std::move(replay), "processed once");
+        co_await peer.read_until_end();
+    },
+        [](ruvia::http_client_config&) {},
+        [](ruvia::http_client& client) -> ruvia::task<void> {
+        const auto once = co_await client.executor().post("/once").configure({.allow_replay_ = false}).send();
+        EXPECT_TRUE(!once && once.error().code() == ruvia::http_client_errc::protocol_error && once.error().request_written());
+        auto replay = unwrap_client(co_await client.executor().post("/replay").send());
+        EXPECT_EQ(response_text(unwrap_client(co_await replay.bytes())), "processed once");
+    });
+}
+
+TEST(Ruvia, http_client_retry_budget_survives_alpn_switch_to_http2) {
+    alpn_selector_state alpn{.offer_h2_ = false};
+    run_negotiated(alpn,
+        [&alpn](scripted_origin& origin, ruvia::test::tls_identity& identity) -> asio::awaitable<void> {
+        {
+            tls_stream first(co_await origin.acceptor().async_accept(asio::use_awaitable), identity.context_);
+            auto watched = origin.watch_scoped(first.lowest_layer());
+            co_await first.async_handshake(asio::ssl::stream_base::server, asio::use_awaitable);
+            (void)co_await read_http_head(first);
+            co_await write_bytes(first, http_ok("prime"));
+            EXPECT_TRUE((co_await read_http_head(first)).starts_with("GET /retry "));
+            alpn.offer_h2_.store(true);
+        }
+        tls_stream second(co_await origin.acceptor().async_accept(asio::use_awaitable), identity.context_);
+        co_await second.async_handshake(asio::ssl::stream_base::server, asio::use_awaitable);
+        http2_origin_connection<tls_stream> peer(origin, std::move(second));
+        auto retry = co_await peer.next_request();
+        EXPECT_EQ(retry.request_view().path_, "/retry");
+        peer.refuse(std::move(retry), ruvia::http2_error_code::refused_stream);
+        auto next = co_await peer.next_request();
+        EXPECT_EQ(next.request_view().path_, "/after");
+        peer.respond(std::move(next), "after");
+        co_await peer.read_until_end();
+    },
+        [](ruvia::http_client& client) -> ruvia::task<void> {
+        auto prime = unwrap_client(co_await client.executor().get("/prime").send());
+        EXPECT_EQ(prime.protocol_version(), ruvia::http_protocol_version::http11);
+        EXPECT_EQ(response_text(unwrap_client(co_await prime.bytes())), "prime");
+        const auto retry = co_await client.executor().get("/retry").send();
+        EXPECT_TRUE(!retry && retry.error().code() == ruvia::http_client_errc::protocol_error && retry.error().request_written());
+        // Failure is published after the driver retires. A successful body can
+        // become readable before its background exchange has left the pool.
+        const auto stats = client.executor().stats();
+        EXPECT_EQ(stats.completed_requests_, 1U);
+        EXPECT_EQ(stats.failed_requests_, 1U);
+        EXPECT_EQ(stats.in_flight_requests_, 0U);
+        auto next = unwrap_client(co_await client.executor().get("/after").send());
+        EXPECT_EQ(next.protocol_version(), ruvia::http_protocol_version::http2);
+        EXPECT_EQ(response_text(unwrap_client(co_await next.bytes())), "after");
+    });
+}
+
+TEST(Ruvia, http2_client_http11_required_respects_each_request_and_delivered_hints) {
+    alpn_selector_state alpn;
+    run_negotiated(alpn,
+        [](scripted_origin& origin, ruvia::test::tls_identity& identity) -> asio::awaitable<void> {
+        tls_stream stream(co_await origin.acceptor().async_accept(asio::use_awaitable), identity.context_);
+        co_await stream.async_handshake(asio::ssl::stream_base::server, asio::use_awaitable);
+        http2_origin_connection<tls_stream> peer(origin, std::move(stream));
+        origin.stop_accepting();
+        for (const std::string_view path : {"/post", "/once", "/strict", "/hints"}) {
+            auto request = co_await peer.next_request();
+            EXPECT_EQ(request.request_view().path_, path);
+            if (path == "/hints") {
+                EXPECT_TRUE(peer.connection().submit_interim_response_head(request.stream_id(), ruvia::http_interim_response_head(ruvia::http_status::early_hints)));
+                (void)co_await peer.flush();
+            }
+            peer.refuse(std::move(request), ruvia::http2_error_code::http11_required);
+        }
+        peer.respond(co_await peer.next_request(), "still h2");
+        co_await peer.read_until_end();
+    },
+        [](ruvia::http_client& client) -> ruvia::task<void> {
+        const auto executor = client.executor();
+        const auto unavailable = ruvia::make_error_code(ruvia::http_client_errc::protocol_unavailable);
+        EXPECT_EQ(co_await client_error_code(executor.post("/post").send()), unavailable);
+        EXPECT_EQ(co_await client_error_code(executor.get("/once").configure({.allow_replay_ = false}).send()), unavailable);
+        EXPECT_EQ(co_await client_error_code(executor.get("/strict").configure({.versions_ = ruvia::http_client_versions{.http1_ = false}}).send()), unavailable);
+        unsigned delivered = 0;
+        auto request = executor.get("/hints");
+        request.configure({.informational_ = [&delivered](ruvia::http_status_code status, const ruvia::http_header_block&, ruvia::stop_token) -> ruvia::task<void> {
+            EXPECT_EQ(status, ruvia::http_status::early_hints);
+            ++delivered;
+            co_return;
+        }});
+        EXPECT_EQ(co_await client_error_code(std::move(request).send()), unavailable);
+        EXPECT_EQ(delivered, 1U);
+        auto after = unwrap_client(co_await executor.get("/after").send());
+        EXPECT_TRUE(after.connection_info().reused_ && after.protocol_version() == ruvia::http_protocol_version::http2);
+        EXPECT_EQ(response_text(unwrap_client(co_await after.bytes())), "still h2");
+    });
+}
+
+TEST(Ruvia, http2_client_replays_post_over_http11_when_goaway_excludes_it) {
+    alpn_selector_state alpn;
+    run_negotiated(alpn,
+        [](scripted_origin& origin, ruvia::test::tls_identity& identity) -> asio::awaitable<void> {
+        {
+            tls_stream stream(co_await origin.acceptor().async_accept(asio::use_awaitable), identity.context_);
+            co_await stream.async_handshake(asio::ssl::stream_base::server, asio::use_awaitable);
+            http2_origin_connection<tls_stream> peer(origin, std::move(stream));
+            const auto request = co_await peer.next_request();
+            EXPECT_EQ(request.request_view().method_, "POST");
+            EXPECT_EQ(request.request_view().path_, "/submit");
+            // Last-Stream-ID 0, HTTP_1_1_REQUIRED.
+            co_await peer.write_frame(ruvia::http2_frame_type::goaway, 0, std::string_view("\0\0\0\0\0\0\0\x0d", 8));
+            co_await peer.drain_silently();
+        }
+        tls_stream stream(co_await origin.acceptor().async_accept(asio::use_awaitable), identity.context_);
+        auto watched = origin.watch_scoped(stream.lowest_layer());
+        co_await stream.async_handshake(asio::ssl::stream_base::server, asio::use_awaitable);
+        EXPECT_TRUE((co_await read_http_head(stream)).starts_with("POST /submit HTTP/1.1\r\n"));
+        co_await write_bytes(stream, http_ok("processed"));
+        (void)co_await drain_until_error(stream);
+    },
+        [](ruvia::http_client& client) -> ruvia::task<void> {
+        auto response = unwrap_client(co_await client.executor().post("/submit").send());
+        EXPECT_EQ(response.protocol_version(), ruvia::http_protocol_version::http11);
+        EXPECT_EQ(response_text(unwrap_client(co_await response.bytes())), "processed");
+    });
+}
+
 TEST(Ruvia, http2_client_retries_idempotent_only_preserves_headers_and_handles_http11_required) {
     // 1. Idempotent retry vs non-idempotent POST failure on reused session close.
     unsigned connections = 0;
@@ -1170,12 +1356,10 @@ TEST(Ruvia, http2_client_retries_idempotent_only_preserves_headers_and_handles_h
     });
 
     // 3. HTTP_1_1_REQUIRED retries over HTTP/1.1 and clears stale 103 hints.
-    ruvia::test::tls_identity identity("localhost");
     std::vector<bool> offered_h2;
     alpn_selector_state alpn{.offered_h2_ = &offered_h2};
-    SSL_CTX_set_alpn_select_cb(identity.context_.native_handle(), select_alpn_cb, &alpn);
-    run_scripted(
-        [&identity](scripted_origin& origin) -> asio::awaitable<void> {
+    run_negotiated(alpn,
+        [](scripted_origin& origin, ruvia::test::tls_identity& identity) -> asio::awaitable<void> {
         {
             tls_stream stream(co_await origin.acceptor().async_accept(asio::use_awaitable), identity.context_);
             co_await stream.async_handshake(asio::ssl::stream_base::server, asio::use_awaitable);
@@ -1201,13 +1385,6 @@ TEST(Ruvia, http2_client_retries_idempotent_only_preserves_headers_and_handles_h
         }
         (void)co_await drain_until_error(stream);
     },
-        [&identity](ruvia::http_client_config& cfg, const scripted_origin& origin, std::string& url) {
-        url = origin.url(true, "localhost");
-        cfg.base_url_ = url;
-        cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
-        cfg.connection_limits_.max_open_ = 1;
-        cfg.request_timeout_ = 5s;
-    },
         [](ruvia::http_client& client) -> ruvia::task<void> {
         auto first = unwrap_client(co_await client.executor().get("/first").send());
         EXPECT_TRUE(first.protocol_version() == ruvia::http_protocol_version::http11 && first.informational_responses().empty());
@@ -1215,7 +1392,6 @@ TEST(Ruvia, http2_client_retries_idempotent_only_preserves_headers_and_handles_h
         auto second = unwrap_client(co_await client.executor().get("/second").send());
         EXPECT_TRUE(second.protocol_version() == ruvia::http_protocol_version::http11 && response_text(unwrap_client(co_await second.bytes())) == "h1-again");
     });
-    SSL_CTX_set_alpn_select_cb(identity.context_.native_handle(), nullptr, nullptr);
     EXPECT_EQ(offered_h2, (std::vector<bool>{true, false}));
 }
 

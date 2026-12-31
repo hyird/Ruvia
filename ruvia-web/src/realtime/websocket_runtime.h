@@ -274,8 +274,6 @@ public:
     // Close and returns nullopt; otherwise close() reads until it arrives.
     [[nodiscard]] task<tl::expected<void, std::error_code>> close(websocket_close_code code, std::string reason, operation_options operation = {});
 
-    // Delivered on this worker by an operation's stop token.
-    void cancel_operation_by_id(std::uint64_t id) noexcept;
     void abort() noexcept;
 
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND {
@@ -343,7 +341,7 @@ private:
         write,
     };
 
-    enum class operation_abort_guard : std::uint8_t {
+    enum class interrupt_reason : std::uint8_t {
         cancelled,
         timed_out,
     };
@@ -353,8 +351,6 @@ private:
     class write_operation_lease_type;
     class borrowed_frame_guard_type;
     class read_guard_type;
-
-    using cancellation_target_type = worker_cancellation_target<websocket_runtime_core>;
 
     static void heartbeat_tick_thunk(void* target, std::int64_t now) noexcept;
     static bool generate_mask_key(void* context, websocket_mask_key& key) noexcept;
@@ -377,11 +373,10 @@ private:
     bool accept_submitted_frame(websocket_frame_submit_status status);
     [[nodiscard]] task<void> flush_protocol_output_now();
     [[nodiscard]] task<bool> read_more();
-    [[nodiscard]] const std::shared_ptr<cancellation_target_type>& cancellation_target();
-    void interrupt(operation_lane lane, operation_abort_guard reason) noexcept;
+    void interrupt(operation_lane lane, interrupt_reason reason) noexcept;
     void throw_if_read_interrupted() const;
     void throw_if_write_interrupted() const;
-    [[noreturn]] static void throw_interrupted(operation_abort_guard reason, const char* operation_name);
+    [[noreturn]] static void throw_interrupted(interrupt_reason reason, const char* operation_name);
     void close_stream() noexcept;
     void abort_transport(websocket_termination cause, transport_abort_mode mode) noexcept;
     void fail_background(std::exception_ptr failure) noexcept;
@@ -413,14 +408,10 @@ private:
     worker_signal reader_done_signal_;
     bool write_active_{false};
     bool reading_{false};
-    std::optional<operation_abort_guard> read_interrupt_;
-    std::optional<operation_abort_guard> write_interrupt_;
-    std::uint64_t read_operation_id_{0};
-    std::uint64_t write_operation_id_{0};
+    std::optional<interrupt_reason> read_interrupt_;
+    std::optional<interrupt_reason> write_interrupt_;
     // Cancels only the transport read of an interrupted read().
     asio::cancellation_signal read_cancellation_;
-    // Created by the first operation with a stop token; detached on destruction.
-    std::shared_ptr<cancellation_target_type> cancellation_target_;
     std::exception_ptr background_failure_;
     // Whether the last read between frames received less than
     // websocket_idle_read_bytes: the next such read then waits in a buffer of

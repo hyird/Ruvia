@@ -56,9 +56,9 @@ enum class http1_client_request_content_completion_status : std::uint8_t {
 };
 
 // Immutable RFC 9110/9112 response framing and lifecycle contract. A head is
-// exactly one of: an informational response (the exchange awaits another
-// head), a final response delimited by its HTTP/1 framing, a CONNECT tunnel,
-// or a protocol upgrade. The framing mirrors message-length precedence and
+// exactly one of: an informational response, a final response delimited by
+// its HTTP/1 framing, a CONNECT tunnel, or a protocol upgrade.
+// The framing mirrors message-length precedence and
 // content semantics directly: no_content is a final response that cannot
 // carry content (HEAD, 204, 304), while a zero known_length still has framing.
 class http1_client_response_plan final {
@@ -88,8 +88,10 @@ public:
 
     // Connection lifecycle after a self-delimited response has been consumed.
     // For an informational response, reuse means the same exchange can await
-    // its final response; it does not make the connection poolable before that
-    // final. A close-delimited response always closes, and a tunnel or upgrade
+    // its final response. Connection: close or HTTP/1.0 Transfer-Encoding
+    // ends the exchange at this head (RFC 9112 §§6.1, 9.6). Neither permits
+    // pooling yet.
+    // A close-delimited response always closes, and a tunnel or upgrade
     // never returns the connection to HTTP: all three report
     // close_after_response.
     [[nodiscard]] constexpr http1_close_policy close_policy() const noexcept {
@@ -204,10 +206,9 @@ using http1_client_response_parse_failure = decode_failure<http1_client_response
 using http1_client_response_parse_result = decode_step<decode_need_input, http1_parsed_client_response_head, http1_client_response_parse_failure>;
 
 // Per-request HTTP/1 response-head state machine. Construction consumes the
-// owning exchange state from one successfully prepared request; informational
-// responses advance the same
-// exchange until a final response, CONNECT tunnel, or protocol switch completes
-// it. Header validation is transactional and owning response allocation occurs
+// owning exchange state from one successfully prepared request. Informational
+// responses advance the exchange unless the response requires closing.
+// Header validation is transactional and owning response allocation occurs
 // only after protocol validation succeeds. Temporary field descriptors use
 // bounded inline storage and spill to heap storage as needed. Response
 // obs-fold is replaced with spaces before field validation.
@@ -223,6 +224,8 @@ using http1_client_response_parse_result = decode_step<decode_need_input, http1_
 // (RFC 9112 section 6.3); a successful CONNECT begins its tunnel there.
 // A rejected CONNECT retains ordinary response framing but always closes after
 // that response, in line with RFC 9931 section 8; it never returns to a pool.
+// A typed CONNECT-UDP request switches only on a valid UDP proxy 101
+// (RFC 9298 section 3.3); any final rejection also precludes reuse.
 // Ignored 1xx/204/304/HEAD/CONNECT framing values are not interpreted.
 // Any number of informational heads may precede the final response; each head
 // remains subject to the header limits (max_http_header_bytes and
@@ -256,9 +259,8 @@ public:
     [[nodiscard]] http1_client_response_parse_result parse(std::string_view buffer) &;
     http1_client_response_parse_result parse(std::string_view) && = delete;
 
-    // Active while a response head is awaited (informational heads keep it
-    // active); finished once the final response, tunnel or upgrade head was
-    // parsed; failed after a rejected head.
+    // Finished after a closing informational head, final response, tunnel or
+    // upgrade; failed after a rejected head; otherwise awaiting another head.
     [[nodiscard]] codec_state state() const noexcept {
         return state_;
     }
@@ -271,7 +273,6 @@ private:
     http1_client_exchange_state exchange_state_;
     codec_state state_{codec_state::active};
     detail::http1_client_request_content_phase request_content_phase_;
-    bool interim_faulty_framing_{false};
     std::size_t header_scan_offset_{0};
     // The pending head's status line, validated as soon as its line feed
     // arrives, and the offset of its CRLF; reset with header_scan_offset_ when

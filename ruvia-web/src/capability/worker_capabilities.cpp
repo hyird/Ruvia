@@ -1,9 +1,8 @@
 #include "capability/worker_capabilities.h"
 
 #include <algorithm>
-#include <memory>
+#include <functional>
 #include <optional>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -14,11 +13,9 @@
 
 #include "capability/worker_state.h"
 #include "context/context_services.h"
-#include "routing/route_table.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/context.h"
 #include "ruvia/env.h"
-#include "ruvia/rate_limiting.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -76,39 +73,12 @@ retained_io_token active_retained_io_token(asio::execution_context& context, con
     return asio::use_service<worker_retained_io_service>(context).token(worker);
 }
 
-namespace {
-
-[[nodiscard]] void* find_slot_by_key(std::span<const worker_capability_slot> slots, const void* key) noexcept {
-    for (const auto& slot : slots) {
-        if (slot.entry_.key_ == key) {
-            return slot.registry_.get();
-        }
-    }
-    return nullptr;
-}
-
-[[nodiscard]] worker_ref require_worker_capabilities_worker(const worker_ref& worker_value) {
-    if (!worker_value.valid()) {
-        throw std::invalid_argument("worker capabilities require a valid worker");
-    }
-    return worker_value;
-}
-
-}  // namespace
-
-worker_capabilities::worker_capabilities(const worker_ref& worker, worker_capability_definitions definitions, const http_server_options& options, const route_table& routes) :
-    worker_(require_worker_capabilities_worker(worker)),
-    io_(asio_context(worker_)),
-    runtime_(std::in_place, worker_, std::move(definitions.plan_)),
-    worker_state_definitions_(definitions.worker_states_),
-    rate_limiter_(std::in_place,
-        options.rate_limit_ ? std::optional<rate_limit_rule>(options.rate_limit_->rule_) : std::nullopt,
-        routes.has_route_rate_limit() ? route_rate_limit_presence::present : route_rate_limit_presence::absent,
-        options.rate_limit_ ? options.rate_limit_->capacity_per_worker_ : default_rate_limit_capacity_per_worker),
+worker_capabilities::worker_capabilities(worker_ref worker, const http_server_options& options) :
+    worker_(std::move(worker)),
+    options_(options),
     worker_services_{
         .worker_ = worker_,
-        .clients_ = client_registries(),
-        .rate_limiter_ = &*rate_limiter_,
+        .clients_ = worker_client_registry_view::detached(),
         .env_ = options.env_,
         .max_decoded_body_bytes_ = options.server_.max_buffered_body_bytes_,
         .request_target_policy_ = options.server_.request_target_policy_,
@@ -116,63 +86,45 @@ worker_capabilities::worker_capabilities(const worker_ref& worker, worker_capabi
         .file_io_timeout_ = options.server_.write_timeout_,
         .handler_timeout_ = options.server_.handler_timeout_,
         .connection_failure_ = &options.connection_failure_,
-        .trusted_proxies_ = &options.trusted_proxies_,
-    } {
-}
-
-void worker_capabilities::configure(worker_capability_definitions definitions, const http_server_options& options, const route_table& routes) {
-    runtime_.emplace(worker_, std::move(definitions.plan_));
-    worker_state_definitions_ = definitions.worker_states_;
-    rate_limiter_.emplace(
-        options.rate_limit_ ? std::optional<rate_limit_rule>(options.rate_limit_->rule_) : std::nullopt,
-        routes.has_route_rate_limit() ? route_rate_limit_presence::present : route_rate_limit_presence::absent,
-        options.rate_limit_ ? options.rate_limit_->capacity_per_worker_ : default_rate_limit_capacity_per_worker);
-    worker_services_ = context_worker_services{
-        .worker_ = worker_,
-        .clients_ = client_registries(),
-        .rate_limiter_ = &*rate_limiter_,
-        .env_ = options.env_,
-        .max_decoded_body_bytes_ = options.server_.max_buffered_body_bytes_,
-        .request_target_policy_ = options.server_.request_target_policy_,
-        .precompressed_static_files_ = options.server_.compression_.has_value(),
-        .file_io_timeout_ = options.server_.write_timeout_,
-        .handler_timeout_ = options.server_.handler_timeout_,
-        .connection_failure_ = &options.connection_failure_,
-        .trusted_proxies_ = &options.trusted_proxies_,
-    };
-}
+    } {}
 
 worker_capabilities::~worker_capabilities() {
     release_retained_io();
-    if (worker_states_) {
+    if (runtime_ || worker_states_) {
         std::terminate();
     }
 }
 
-task<void> worker_capabilities::start() {
-    // 独立宿主在构造后、启动前才安装代理配置。
-    if (worker_services_.trusted_proxies_->empty()) {
-        worker_services_.trusted_proxies_ = nullptr;
+task<void> worker_capabilities::start(worker_capability_definitions definitions) {
+    if (phase_ != phase::cold) {
+        throw std::logic_error("worker capabilities must start once before shutdown");
     }
-    worker_services_.states_ = &worker_states_.emplace(worker_state_definitions_);
     try {
+        // A factory can synchronously stop its host. Only allow close_now()
+        // to interrupt the runtime once construction has finished.
+        runtime_.emplace(worker_, std::move(definitions.plan_));
+        if (phase_ == phase::closing) {
+            throw std::logic_error("worker stopped during capability construction");
+        }
+        worker_services_.trusted_proxies_ = options_.trusted_proxies_.empty() ? nullptr : &options_.trusted_proxies_;
+        worker_services_.states_ = &worker_states_.emplace(definitions.worker_states_);
+        if (phase_ == phase::closing) {
+            throw std::logic_error("worker stopped during state construction");
+        }
+        phase_ = phase::interruptible;
         co_await runtime_->start();
+        worker_services_.clients_ = runtime_->client_registries();
     } catch (...) {
-        worker_services_.states_ = nullptr;
-        worker_states_.reset();
+        reset();
         throw;
     }
 }
 
-bool worker_capabilities::has_live_peer_dependencies() const noexcept {
-    return runtime_->has_live_peer_dependencies();
-}
-
 void worker_capabilities::activate_retained_io() {
-    if (!has_live_peer_dependencies() || retained_io_) {
+    if (!runtime_->has_live_peer_dependencies() || retained_io_) {
         return;
     }
-    auto& service = asio::use_service<worker_retained_io_service>(io_);
+    auto& service = asio::use_service<worker_retained_io_service>(asio_context(worker_));
     retained_io_lease lease(worker_);
     if (!lease) {
         return;
@@ -195,121 +147,104 @@ void worker_capabilities::release_retained_io() noexcept {
 }
 
 void worker_capabilities::close_now() noexcept {
-    runtime_->close_now();
+    if (std::exchange(phase_, phase::closing) == phase::interruptible) {
+        runtime_->close_now();
+    }
+}
+
+void worker_capabilities::reset() noexcept {
+    phase_ = phase::closing;
+    worker_services_.clients_ = worker_client_registry_view::detached();
+    worker_services_.states_ = nullptr;
+    worker_states_.reset();
+    runtime_.reset();
 }
 
 void worker_capabilities::retire_immediately() noexcept {
-    runtime_->retire_immediately();
+    if (runtime_) {
+        runtime_->retire_immediately();
+    }
     release_retained_io();
-    worker_services_.states_ = nullptr;
-    worker_states_.reset();
+    reset();
 }
 
 task<void> worker_capabilities::stop() {
+    if (!runtime_) {
+        co_return;
+    }
     try {
         co_await runtime_->stop();
     } catch (...) {
-        worker_services_.states_ = nullptr;
-        worker_states_.reset();
+        reset();
         throw;
     }
-    worker_services_.states_ = nullptr;
-    worker_states_.reset();
+    reset();
 }
 
 connection_context_services worker_capabilities::make_connection_context_services(const stop_token& stop_token_value) {
     return connection_context_services(worker_services_, stop_token_value);
 }
 
-worker_client_registry_view worker_capabilities::client_registries() noexcept {
-    return worker_client_registry_view(runtime_->slots_.data(), runtime_->slots_.size());
-}
-
 const worker_state_registry* worker_capabilities::worker_states() const noexcept {
     return worker_services_.states_;
 }
 
-namespace {
+std::vector<borrowed_clients::binding_type>::const_iterator borrowed_clients::lower_bound(const void* key, std::string_view alias) const noexcept {
+    return std::lower_bound(bindings_.begin(), bindings_.end(), key, [alias](const binding_type& item, const void* kind) {
+        return item.key_ == kind ? item.alias_ < alias : std::less<const void*>{}(item.key_, kind);
+    });
+}
 
-void require_borrowed_client_worker(const worker_ref& router_worker, const worker_ref& client_worker) {
-    if (client_worker.id() != router_worker.id()) {
-        throw std::invalid_argument("a router borrows only clients bound to its own worker");
+void borrowed_clients::bind(const worker_ref& worker, const borrowed_client_installer& binding) {
+    if (worker.id() != binding.worker_) {
+        throw std::invalid_argument("borrowed client must belong to the host worker");
     }
-}
-
-}  // namespace
-
-borrowed_clients::borrowed_clients() = default;
-bool borrowed_clients::empty() const noexcept {
-    return extensions_.empty() && parent_ == nullptr;
-}
-
-void borrowed_clients::set_parent(const borrowed_clients* parent) noexcept {
-    parent_ = parent;
-}
-
-const borrowed_clients* borrowed_clients::parent() const noexcept {
-    return parent_;
-}
-
-void borrowed_clients::set_host_extensions(std::span<const worker_capability_slot> slots) noexcept {
-    host_extensions_ = slots;
-}
-
-std::span<const worker_capability_slot> borrowed_clients::host_extensions() const noexcept {
-    return host_extensions_;
-}
-
-void borrowed_clients::bind_extension(const void* kind_key, const worker_ref& router_worker, const worker_ref& client_worker, std::string_view alias, const void* client) {
-    require_borrowed_client_worker(router_worker, client_worker);
+    const auto alias = binding.alias_.view();
     validate_capability_alias(alias, "borrowed client alias must not be empty");
-    for (const auto& entry : extensions_) {
-        if (entry.kind_key_ == kind_key && std::string_view(entry.alias_) == alias) {
-            throw std::invalid_argument("borrowed client alias is already bound");
-        }
+    const auto pos = lower_bound(binding.key_, alias);
+    if (pos != bindings_.end() && pos->key_ == binding.key_ && pos->alias_ == alias) {
+        throw std::invalid_argument("borrowed client alias is already bound");
     }
-    extensions_.push_back(extension_entry{kind_key, std::string(alias), client});
+    bindings_.insert(pos, binding_type{binding.key_, std::string(alias), binding.client_});
 }
 
-const void* borrowed_clients::find_extension(const void* kind_key, std::string_view alias) const noexcept {
-    for (const auto* current = this; current != nullptr; current = current->parent_) {
-        for (const auto& entry : current->extensions_) {
-            if (entry.kind_key_ == kind_key && std::string_view(entry.alias_) == alias) {
-                return entry.client_;
-            }
-        }
+void borrowed_clients::bind(const worker_ref& worker, const void* key, const worker_ref& client_worker, std::string_view alias, const void* client) {
+    if (worker.id() != client_worker.id()) {
+        throw std::invalid_argument("borrowed client must belong to the host worker");
     }
-    return nullptr;
+    validate_capability_alias(alias, "borrowed client alias must not be empty");
+    const auto pos = lower_bound(key, alias);
+    if (pos != bindings_.end() && pos->key_ == key && pos->alias_ == alias) {
+        throw std::invalid_argument("borrowed client alias is already bound");
+    }
+    bindings_.insert(pos, binding_type{key, std::string(alias), client});
+}
+
+const void* borrowed_clients::find(const void* key, std::string_view alias) const noexcept {
+    const auto pos = lower_bound(key, alias);
+    return pos != bindings_.end() && pos->key_ == key && pos->alias_ == alias ? pos->client_ : nullptr;
 }
 
 }  // namespace ruvia::detail
 
 namespace ruvia {
 
+bool worker_client_registry_view::attached() const noexcept {
+    return borrowed_ != nullptr || (runtime_ && runtime_->published());
+}
+
 const void* worker_client_registry_view::find_borrowed(const void* kind_key, std::string_view alias) const noexcept {
-    return borrowed_ == nullptr ? nullptr : borrowed_->find_extension(kind_key, alias);
+    return borrowed_ == nullptr ? nullptr : borrowed_->find(kind_key, alias);
 }
 
 void* worker_client_registry_view::find_registry(const void* key) const noexcept {
-    if (extensions_ != nullptr) {
-        if (auto* const found = detail::find_slot_by_key(std::span<const detail::worker_capability_slot>(extensions_, extension_count_), key)) {
-            return found;
-        }
-    }
-    for (const auto* current = borrowed_; current != nullptr; current = current->parent()) {
-        if (!current->host_extensions().empty()) {
-            if (auto* const found = detail::find_slot_by_key(current->host_extensions(), key)) {
-                return found;
-            }
-        }
-    }
-    return nullptr;
+    return runtime_ ? runtime_->find_registry(key) : nullptr;
 }
 
 void* const_worker_services::worker_state_instance(const void* type_key) const {
-    auto* instance = worker_states_ == nullptr ? nullptr : worker_states_->instance(type_key);
-    if (instance == nullptr && parent_worker_states_ != nullptr) {
-        instance = parent_worker_states_->instance(type_key);
+    auto* instance = router_states_ == nullptr ? nullptr : router_states_->instance(type_key);
+    if (instance == nullptr && worker_states_ != nullptr) {
+        instance = worker_states_->instance(type_key);
     }
     if (instance == nullptr) {
         throw std::logic_error("worker state type is not registered: call host::use_worker_state<state_type>() or router::bind_worker_state()");

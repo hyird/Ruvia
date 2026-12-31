@@ -18,9 +18,9 @@
 #include <asio/ssl/error.hpp>
 
 #include "client/exchange/http_client_deadlines.h"
+#include "client/exchange/http_client_execution.h"
 #include "client/exchange/http_client_request_storage.h"
 #include "client/pool/http_client_connection.h"
-#include "client/pool/http_client_idle_lru.h"
 #include "client/pool/http_client_pool.h"
 #include "client/response/http_client_response_state.h"
 #include "context/inline_storage.h"
@@ -159,6 +159,10 @@ task<client_transport_result> http1_client_exchange::read_append(http_io_buffer&
         read_space = read_space.first((std::min)(max_bytes, read_space.size()));
     }
     auto read = co_await connection_.transport_.read_some(read_space, deadlines_.single_read_deadline(apply_read_inactivity));
+    if (read.bytes_ != 0 && !response_->flags_.head_ready_) {
+        // A concurrent write failure can close the socket and clear the buffer.
+        response_->attempt().response_started_ = true;
+    }
     if (!connection_.connected_) {
         if (read.ok() || read.status_ == client_transport_status::eof) {
             read.status_ = client_transport_status::io_failed;
@@ -180,7 +184,6 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
     deadlines_ = initial_deadlines;
     deadlines_.begin_exchange(false);
     auto& connection = connection_;
-    connection.end_idle();
     connection.transport_.reset_abort();
     next_nonzero_id(connection.generation_);
     struct exchange_generation final {
@@ -190,15 +193,10 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
             connection_.http1_response_ = nullptr;
         }
     } exchange_generation_value{connection};
-    struct exchange_cancel_context final {
-        http_client_connection& connection_;
-        std::uint64_t generation_;
-        static void cancel(void* target) noexcept {
-            auto& ctx = *static_cast<exchange_cancel_context*>(target);
-            ctx.connection_.cancel(ctx.generation_, client_abort_reason::cancelled);
-        }
-    } cancel_context{connection, connection.generation_};
-    http_client_response_cancellation cancellation(pool_, state_value, &cancel_context, &exchange_cancel_context::cancel);
+    const auto cancel_exchange = [&connection, generation = connection.generation_]() noexcept {
+        connection.cancel(generation, client_abort_reason::cancelled);
+    };
+    http_client_response_cancellation cancellation(state_value, cancel_exchange);
     connection.http1_response_ = &state_value;
     state_value.exchange_control()->attempt_.emplace(pool_.worker());
     cancellation.arm(stop_token_value);
@@ -320,9 +318,19 @@ task<http1_parsed_client_response_head> http1_client_exchange::receive_response_
             head_bytes = parse_result.consumed_bytes();
             co_return std::move(*parsed);
         }
+        const bool closing = parsed->plan().close_policy() == http1_close_policy::close_after_response;
         const auto content_signal = parsed->plan().request_content_signal();
         state_value.retain_informational(std::move(*parsed).take_head(), content_signal);
         read_buffer.consume(parse_result.consumed_bytes());
+        if (closing) {
+            // RFC 9112 §9.6: stop the wire now, even if the callback suspends.
+            // Full connection retirement would cancel that callback as well.
+            stop_inactivity();
+            if (auto* output = state_value.output()) {
+                output->stop();
+            }
+            connection_.transport_.close();
+        }
         if (state_value.has_informational_callback()) {
             if (shared_inactivity_armed_) {
                 deadlines_.suspend_read_inactivity();
@@ -335,6 +343,9 @@ task<http1_parsed_client_response_head> http1_client_exchange::receive_response_
                 deadlines_.on_read_progress(false);
                 restart_inactivity();
             }
+        }
+        if (closing) {
+            throw client_failure_exception(make_error_code(http_client_errc::io_error), "upstream closed before the final HTTP response head");
         }
     }
 }

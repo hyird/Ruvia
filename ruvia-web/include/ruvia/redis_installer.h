@@ -6,8 +6,6 @@
 #include <string_view>
 #include <utility>
 
-#include "ruvia/borrowed_text.h"
-#include "ruvia/lifetimebound.h"
 #include "ruvia/redis_config.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/worker_capability.h"
@@ -18,8 +16,7 @@ namespace ruvia {
 class redis_client;
 
 namespace detail {
-[[nodiscard]] redis_executor redis_from_services(ruvia::const_worker_services services);
-[[nodiscard]] redis_executor redis_from_services(ruvia::const_worker_services services, std::string_view alias);
+[[nodiscard]] redis_executor redis_from_services(const const_worker_services& services, std::optional<std::string_view> alias = {});
 [[nodiscard]] const worker_ref& redis_client_worker(const redis_client& client) noexcept;
 }  // namespace detail
 
@@ -74,10 +71,6 @@ private:
 [[nodiscard]] inline redis_installer clear_redis() noexcept {
     return redis_installer(std::nullopt);
 }
-[[nodiscard]] inline borrowed_redis_installer bind_redis(borrowed_text alias, const redis_client& client RUVIA_LIFETIMEBOUND) noexcept {
-    return borrowed_redis_installer(alias, client);
-}
-borrowed_redis_installer bind_redis(borrowed_text, const redis_client&&) = delete;
 
 // Resolves a worker-local Redis executor from context, request_stream, or
 // web_worker_context.

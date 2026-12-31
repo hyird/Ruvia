@@ -15,11 +15,13 @@
 
 #include "ruvia/blocking_pool.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/detail/http_digest_fields.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_content_negotiation.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_body.h"
@@ -61,28 +63,19 @@ namespace {
         return true;
     }
     for (const auto& header : response.headers()) {
-        const auto name = header.name();
-        switch (name.size()) {
-            case 11U:
-                if (http_ascii_equals_ignore_case(name, "Repr-Digest") || http_ascii_equals_ignore_case(name, "Content-MD5")) {
+        if (http_digest_field(header.name()) != http_digest_scope::none) {
+            return true;
+        }
+        if (http_ascii_equals_ignore_case(header.name(), "Trailer")) {
+            http_field_name_list names(header.value());
+            while (const auto name = names.next()) {
+                if (http_digest_field(*name) != http_digest_scope::none || http_ascii_equals_ignore_case(*name, "ETag")) {
                     return true;
                 }
-                break;
-            case 13U:
-                if (http_ascii_equals_ignore_case(name, "Cache-Control") && has_http_cache_no_transform(header.value())) {
-                    return true;
-                }
-                break;
-            case 14U:
-                if ((name[8] | 0x20) == 'd' && http_ascii_equals_ignore_case(name, "Content-Digest")) {
-                    return true;
-                }
-                break;
-            default:
-                break;
+            }
         }
     }
-    return false;
+    return response.header("Cache-Control").has_value() && has_http_cache_no_transform(response.headers());
 }
 
 }  // namespace

@@ -15,6 +15,7 @@
 #include "fields/http_date_parts.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/detail/parsed_http_date.h"
 #include "ruvia/http_field_syntax.h"
 
 namespace ruvia::detail {
@@ -73,6 +74,42 @@ std::optional<std::time_t> http_civil_to_time_t(int year, int month, int day, in
 namespace ruvia {
 namespace {
 
+// UTC midnights immediately after positive leap seconds. IERS Bulletin C 72:
+// https://hpiers.obspm.fr/iers/bul/bulc/Leap_Second.dat (1972-01-01 is the baseline).
+[[nodiscard]] bool follows_positive_leap_second(std::chrono::sys_seconds utc) noexcept {
+    using namespace std::chrono;
+    static constexpr std::array<sys_days, 27> boundaries{
+        1972y / July / 1,
+        1973y / January / 1,
+        1974y / January / 1,
+        1975y / January / 1,
+        1976y / January / 1,
+        1977y / January / 1,
+        1978y / January / 1,
+        1979y / January / 1,
+        1980y / January / 1,
+        1981y / July / 1,
+        1982y / July / 1,
+        1983y / July / 1,
+        1985y / July / 1,
+        1988y / January / 1,
+        1990y / January / 1,
+        1991y / January / 1,
+        1992y / July / 1,
+        1993y / July / 1,
+        1994y / July / 1,
+        1996y / January / 1,
+        1997y / July / 1,
+        1999y / January / 1,
+        2006y / January / 1,
+        2009y / January / 1,
+        2012y / July / 1,
+        2015y / July / 1,
+        2017y / January / 1,
+    };
+    return std::ranges::binary_search(boundaries, utc);
+}
+
 // IMF-fixdate day names (RFC 9110 section 5.6.7), indexed by tm_wday.
 constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
 
@@ -89,28 +126,30 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     return 0;
 }
 
-[[nodiscard]] bool is_short_weekday(std::string_view value, bool ignore_case) noexcept {
-    return std::ranges::any_of(http_weekday_names, [value, ignore_case](std::string_view weekday) {
-        return http_date_text_equals(weekday, value, ignore_case);
-    });
-}
-
-[[nodiscard]] bool is_long_weekday(std::string_view value, bool ignore_case) noexcept {
-    constexpr std::array<std::string_view, 7> weekdays{"Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"};
-    return std::ranges::any_of(weekdays, [value, ignore_case](std::string_view weekday) {
-        return http_date_text_equals(weekday, value, ignore_case);
-    });
-}
-
-[[nodiscard]] std::optional<detail::parsed_http_date> make_parsed_http_date(int year, int month, int day, int hour, int minute, int second) noexcept {
-    if (const auto seconds = detail::http_civil_to_time_t(year, month, day, hour, minute, second)) {
-        return detail::parsed_http_date{.seconds_ = *seconds, .leap_second_ = second == 60};
+[[nodiscard]] std::optional<detail::parsed_http_date> make_parsed_http_date(int year, int month, int day, int hour, int minute, int second, std::string_view day_name, bool ignore_case, const std::array<std::string_view, 7>& weekdays = http_weekday_names) noexcept {
+    // RFC 9110 §5.6.7 imports the calendar semantics of RFC 5322 §3.3.
+    if (year < 1900) {
+        return std::nullopt;
     }
-    return std::nullopt;
+    const auto time = detail::http_civil_to_time_t(year, month, day, hour, minute, second);
+    if (!time) {
+        return std::nullopt;
+    }
+    // Check the wire date, not the following midnight that :60 maps to.
+    using namespace std::chrono;
+    const sys_seconds instant{seconds{static_cast<seconds::rep>(*time)}};
+    if (second == 60 && !follows_positive_leap_second(instant)) {
+        return std::nullopt;
+    }
+    const auto index = weekday{floor<days>(instant - seconds{second})}.c_encoding();
+    if (!http_date_text_equals(day_name, weekdays[index], ignore_case)) {
+        return std::nullopt;
+    }
+    return detail::parsed_http_date{.seconds_ = *time, .leap_second_ = second == 60};
 }
 
 [[nodiscard]] std::optional<detail::parsed_http_date> parse_imf_fixdate(std::string_view value, bool ignore_case) noexcept {
-    if (!is_short_weekday(value.substr(0, 3), ignore_case) || value[3] != ',' || value[4] != ' ' || value[7] != ' ' || value[11] != ' ' || value[16] != ' ' || value[19] != ':' || value[22] != ':' || value[25] != ' ' || !http_date_text_equals(value.substr(26, 3), "GMT", ignore_case)) {
+    if (value[3] != ',' || value[4] != ' ' || value[7] != ' ' || value[11] != ' ' || value[16] != ' ' || value[19] != ':' || value[22] != ':' || value[25] != ' ' || !http_date_text_equals(value.substr(26, 3), "GMT", ignore_case)) {
         return std::nullopt;
     }
     int day = 0;
@@ -122,11 +161,11 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     if (!detail::parse_fixed_digits(value, 5, 2, day) || month == 0 || !detail::parse_fixed_digits(value, 12, 4, year) || !detail::parse_fixed_digits(value, 17, 2, hour) || !detail::parse_fixed_digits(value, 20, 2, minute) || !detail::parse_fixed_digits(value, 23, 2, second)) {
         return std::nullopt;
     }
-    return make_parsed_http_date(year, month, day, hour, minute, second);
+    return make_parsed_http_date(year, month, day, hour, minute, second, value.substr(0, 3), ignore_case);
 }
 
 [[nodiscard]] std::optional<detail::parsed_http_date> parse_asctime_date(std::string_view value, bool ignore_case) noexcept {
-    if (value[3] != ' ' || value[7] != ' ' || value[10] != ' ' || value[13] != ':' || value[16] != ':' || value[19] != ' ' || !is_short_weekday(value.substr(0, 3), ignore_case)) {
+    if (value[3] != ' ' || value[7] != ' ' || value[10] != ' ' || value[13] != ':' || value[16] != ':' || value[19] != ' ') {
         return std::nullopt;
     }
     const auto month = month_index(value.substr(4, 3), ignore_case);
@@ -140,17 +179,18 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     if (month == 0 || !detail::parse_fixed_digits(value, padded_day ? 9 : 8, padded_day ? 1 : 2, day) || !detail::parse_fixed_digits(value, 11, 2, hour) || !detail::parse_fixed_digits(value, 14, 2, minute) || !detail::parse_fixed_digits(value, 17, 2, second) || !detail::parse_fixed_digits(value, 20, 4, year)) {
         return std::nullopt;
     }
-    return make_parsed_http_date(year, month, day, hour, minute, second);
+    return make_parsed_http_date(year, month, day, hour, minute, second, value.substr(0, 3), ignore_case);
 }
 
 [[nodiscard]] std::optional<detail::parsed_http_date> parse_rfc850_date(std::string_view value, bool ignore_case, std::optional<std::time_t> rfc850_reference) noexcept {
+    constexpr std::array<std::string_view, 7> weekdays{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
     constexpr std::string_view separator = ", ";
     constexpr std::size_t tail_size = separator.size() + 22;  // ", DD-Mon-YY HH:MM:SS GMT"
     if (!rfc850_reference || value.size() <= tail_size) {
         return std::nullopt;
     }
     const auto weekday_size = value.size() - tail_size;
-    if (value.substr(weekday_size, separator.size()) != separator || !is_long_weekday(value.substr(0, weekday_size), ignore_case)) {
+    if (value.substr(weekday_size, separator.size()) != separator) {
         return std::nullopt;
     }
     const auto body = value.substr(weekday_size + separator.size());
@@ -188,7 +228,7 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     if (short_year == 0 && month == 2 && day == 29) {
         year -= year % 400;
     }
-    return make_parsed_http_date(year, month, day, hour, minute, second);
+    return make_parsed_http_date(year, month, day, hour, minute, second, value.substr(0, weekday_size), ignore_case, weekdays);
 }
 
 // RFC 9110 §5.6.7 imports RFC 5322's minimum year for HTTP dates.
@@ -282,6 +322,18 @@ std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::stri
     }
 }
 
+std::string_view detail::limit_http_last_modified(std::string_view modified, std::string_view date) noexcept {
+    if (date.size() != http_imf_fixdate_size || date == modified) {
+        return modified;
+    }
+    const auto origin = parse_http_date_fields(date, std::nullopt);
+    const auto last = parse_http_date_fields(modified, std::nullopt);
+    if (origin && last && *last > *origin) {
+        return date;
+    }
+    return modified;
+}
+
 std::optional<std::time_t> parse_http_date(std::string_view value, std::optional<std::time_t> rfc850_reference) noexcept {
     if (const auto date = detail::parse_http_date_fields(value, rfc850_reference)) {
         return date->seconds_;
@@ -298,7 +350,7 @@ std::optional<std::chrono::sys_time<std::chrono::microseconds>> parse_rfc3339_ut
     int hour = 0;
     int minute = 0;
     int second = 0;
-    if (!date || !detail::parse_fixed_digits(value, 11, 2, hour) || !detail::parse_fixed_digits(value, 14, 2, minute) || !detail::parse_fixed_digits(value, 17, 2, second) || hour > 23 || minute > 59 || second > 59) {
+    if (!date || !detail::parse_fixed_digits(value, 11, 2, hour) || !detail::parse_fixed_digits(value, 14, 2, minute) || !detail::parse_fixed_digits(value, 17, 2, second) || hour > 23 || minute > 59 || second > 60) {
         return std::nullopt;
     }
     std::size_t pos = 19;
@@ -342,9 +394,16 @@ std::optional<std::chrono::sys_time<std::chrono::microseconds>> parse_rfc3339_ut
     if (pos != value.size()) {
         return std::nullopt;
     }
-    const auto day_micros = std::chrono::time_point_cast<std::chrono::microseconds>(std::chrono::sys_days{*date});
-    const auto offset_seconds = static_cast<std::int64_t>(hour) * 3600 + static_cast<std::int64_t>(minute) * 60 + static_cast<std::int64_t>(second - tz_offset_seconds);
-    return day_micros + std::chrono::microseconds{offset_seconds * 1'000'000 + subsecond_micros};
+    const auto utc = std::chrono::sys_days{*date} + std::chrono::seconds{hour * 3600 + minute * 60 + second - tz_offset_seconds};
+    if (second == 60) {
+        // RFC 3339 §5.7: validate the instant after applying the offset.
+        // sys_time has no leap second; use the utc_clock::to_sys mapping.
+        if (!follows_positive_leap_second(utc)) {
+            return std::nullopt;
+        }
+        return utc - std::chrono::microseconds{1};
+    }
+    return utc + std::chrono::microseconds{subsecond_micros};
 }
 
 std::optional<std::string_view> format_rfc3339_utc_to(std::chrono::sys_time<std::chrono::microseconds> value, std::span<char, rfc3339_utc_max_size> output, rfc3339_subsecond_precision precision) noexcept {

@@ -53,7 +53,7 @@ TEST(Ruvia, auto_https_redirect_points_cleartext_requests_at_the_https_service) 
     auto& app = ruvia::app();
     static std::binary_semaphore started{0};
     app.on_error(&counted_error);
-    app.set_workers({.worker_count_ = 1}).set_server_config({.connection_scan_interval_ = 5ms}).set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = http_endpoint.port(), .https_ = {.port_ = https_endpoint.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}}}}}, .auto_https_redirect_ = true}}}).add_start_hook([] {
+    app.set_workers({.worker_count_ = 1}).set_server_config({.connection_scan_interval_ = 5ms, .request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8}).set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = http_endpoint.port(), .https_ = {.port_ = https_endpoint.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}}}}}, .auto_https_redirect_ = true}}}).add_start_hook([] {
         started.release();
     });
     ruvia::test::app_run runner(app);
@@ -82,6 +82,9 @@ TEST(Ruvia, auto_https_redirect_points_cleartext_requests_at_the_https_service) 
         const auto raw_query = exchange(io, http_endpoint, "GET /docs?name=a%2Fb&plus=%2B HTTP/1.1\r\nHost: example.test\r\n\r\n");
         EXPECT_TRUE(raw_query.starts_with("HTTP/1.1 308 "));
         EXPECT_NE(raw_query.find("\r\nLocation: https://example.test:" + https_port + "/docs?name=a%2Fb&plus=%2B\r\n"), std::string::npos);
+
+        const auto utf8 = exchange(io, http_endpoint, "GET /caf\xC3\xA9?items=[a]%2Fb HTTP/1.1\r\nHost: example.test\r\n\r\n");
+        EXPECT_NE(utf8.find("\r\nLocation: https://example.test:" + https_port + "/caf%C3%A9?items=%5Ba%5D%2Fb\r\n"), std::string::npos);
 
         error_handler_calls = 0;
         const auto refused = exchange(io, http_endpoint, "GET /docs/page HTTP/1.1\r\nHost: example.test\r\nAccept-Encoding: identity;q=0, *;q=0\r\n\r\n");

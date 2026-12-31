@@ -11,7 +11,6 @@
 
 #include "context/context_request_storage.h"
 #include "context/context_services.h"
-#include "file/static_root_index.h"
 #include "ruvia/context.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_request.h"
@@ -21,11 +20,35 @@
 
 namespace ruvia::detail {
 
+struct static_root_entry;
+
+// Capture the formatting authority before a file open or a cold error task
+// can suspend. Only the public facet or output channel scopes the resulting task.
+class response_builder final {
+public:
+    explicit response_builder(context& value) noexcept;
+    explicit response_builder(request_stream& stream) noexcept;
+
+    [[nodiscard]] http_error_handler_ref error_handler() const noexcept;
+    [[nodiscard]] task<http_response> error(http_error_view info, response_options extra = {}) const;
+    [[nodiscard]] task<http_response> file(file_response_options options, response_options head) const;
+    [[nodiscard]] task<http_response> static_file(const static_root_snapshot& root, static_file_response_options options, response_options head) const;
+    [[nodiscard]] task<http_response> static_file_resolved(const static_root_snapshot& root, const static_root_entry& base_entry, std::string_view content_type_value, std::optional<bool> negotiate_precompressed, http_response head) const;
+
+    context& context_;
+
+private:
+    const route_table* routes_;
+};
+
+// Only an acceptance driver can transfer ownership to a tunnel or WebSocket.
+void validate_response_stream_status(const http_request& request, http_status_code status);
+
 struct context_access final {
     // An interrupted output operation cannot withdraw what it wrote, so it
     // resets the request: the HTTP/2 or HTTP/3 stream, or the HTTP/1 connection.
-    static void reset_interrupted_request(void* raw_context) noexcept {
-        auto& request_services = static_cast<context*>(raw_context)->runtime_services();
+    static void reset_interrupted_request(context& value) noexcept {
+        auto& request_services = value.runtime_services();
         try {
             request_services.reset_request({});
         } catch (...) {
@@ -101,19 +124,6 @@ struct context_access final {
         return capability_scope(exchange_context(context_value));
     }
 
-    [[nodiscard]] static task<http_response> make_error_response(context& context_value, http_error_view info);
-    [[nodiscard]] static task<void> respond_error(context& context_value, http_error_view info, response_options extra = {});
-    [[nodiscard]] static task<bool> respond_error_outcome(context& context_value, http_error_view info);
-
-    // request_exchange::file() and static_file() once the host's request
-    // scope is chosen; the options are owned before the task is returned.
-    [[nodiscard]] static task<http_response> file(context& context_value, file_response_options options, response_options head);
-    [[nodiscard]] static task<http_response> static_file(context& context_value, const static_root_snapshot& root, static_file_response_options options, response_options head);
-
-    // `base_entry` belongs to `root`. Select synchronously, pinning its
-    // snapshot and owning the override before returning a file-backed task.
-    [[nodiscard]] static task<http_response> static_file_resolved(context& context_value, const static_root_snapshot& root, const static_root_entry& base_entry, std::string_view content_type_value, static_file_selection_mode mode, http_response head);
-
     [[nodiscard]] static http_interim_response_output* interim_output(context& context_value) noexcept {
         return context_value.runtime_services().io().interim_output();
     }
@@ -166,10 +176,6 @@ struct context_access final {
 
     [[nodiscard]] static task<void> run_before_commit(context& context_value) {
         return context_value.response_state().run_before_commit(context_value);
-    }
-
-    [[nodiscard]] static detail::rate_limiter* rate_limiter(context& context_value) noexcept {
-        return context_value.runtime_services().rate_limiter();
     }
 
     [[nodiscard]] static const std::optional<std::chrono::steady_clock::time_point>& rate_limit_arrival(context& context_value) noexcept {

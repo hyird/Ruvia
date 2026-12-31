@@ -109,9 +109,12 @@ public:
     void finish_remote_stream(http2_stream_state& stream, binary_trailer_decoder* trailers = nullptr);
     void on_rst_stream_frame(const nghttp2_frame& frame);
     void on_goaway_frame(const nghttp2_frame& frame);
+    [[nodiscard]] std::optional<http2_error_code> overwritten_setting_error(std::span<const http2_setting_entry> settings) noexcept;
     void on_settings_frame(const nghttp2_frame& frame);
     void on_ping_frame(const nghttp2_frame& frame);
-    void on_priority_update_frame(const nghttp2_frame& frame);
+    void on_priority_update_frame(std::string_view payload);
+    [[nodiscard]] bool remember_idle_priority(std::uint32_t id, http_priority_fields fields);
+    void apply_priority(std::uint32_t id, http_priority_fields fields);
     void on_advertisement_frame(const nghttp2_frame_hd& header);
     void reject_header_block(std::uint32_t stream_id, bool malformed_request_head);
 
@@ -180,6 +183,7 @@ public:
     std::size_t inbound_payload_remaining_{0};
     std::optional<std::uint64_t> inbound_header_block_bytes_;
     std::uint32_t inbound_header_block_stream_id_{0};
+    bool inbound_header_block_is_push_{false};
     bool end_header_block_on_payload_end_{false};
     http2_wire_observer wire_observer_;
     bool started_{false};

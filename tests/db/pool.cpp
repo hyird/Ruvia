@@ -36,6 +36,9 @@
 #include "ruvia/db_pg_query.h"
 #endif
 #include "ruvia/db_query.h"
+#ifdef RUVIA_ENABLE_REDIS
+#include "ruvia/redis_installer.h"
+#endif
 #include "ruvia/router.h"
 #include "ruvia/routes.h"
 #include "ruvia/stop_token.h"
@@ -720,14 +723,8 @@ TEST(Ruvia, db_pool_pg_concurrency_waiters_streams_and_expired_deadline) {
 #endif
 
 namespace db_public_contract_test {
-template <typename c>
-concept can_bind_db_temp_alias = requires(const c& x) { bind_db(std::string("tmp"), x); };
-template <typename c>
-concept can_bind_db_rvalue_client = requires(c&& x) { bind_db("tmp", std::move(x)); };
 template <typename h>
 concept has_legacy_free_use_db = requires(h& x, const db_config& cfg) { use_db(x, cfg); };
-template <typename h, typename c>
-concept has_legacy_free_bind_db = requires(h& x, const c& cl) { bind_db(x, "default", cl); };
 template <typename e>
 concept has_notify_method = requires(const e& x) { x.notify("ch", "p"); };
 template <typename tx>
@@ -740,8 +737,7 @@ concept has_try_at = requires(const r& x) { x.try_at(std::string_view("c")); };
 static_assert(std::is_constructible_v<db_query_cache_backend, std::string>);
 static_assert(std::is_constructible_v<db_query_cache_backend, std::shared_ptr<db_query_cache_store>>);
 static_assert(!std::is_constructible_v<db_query_cache_backend, std::string, std::shared_ptr<db_query_cache_store>>);
-static_assert(!can_bind_db_temp_alias<db_client> && !can_bind_db_rvalue_client<db_client>);
-static_assert(!has_legacy_free_use_db<test_app> && !has_legacy_free_bind_db<router, db_client>);
+static_assert(!has_legacy_free_use_db<test_app>);
 static_assert(!has_notify_method<db_executor> && !has_pg_tx_methods<db_transaction>);
 #ifdef RUVIA_ENABLE_POSTGRESQL
 static_assert(requires(const db_executor& db, const db_transaction& tx, const db_connection& conn) {
@@ -794,7 +790,7 @@ TEST(Ruvia, db_live_handler_deadline_bounds_registered_and_borrowed_queries) {
         test::check_backend_handler_deadline<db_client>(
             *config,
             [&config](test_app& app, const db_client& client) {
-            app.install(use_db(*config)).install(bind_db("borrowed", client));
+            app.install(use_db(*config)).install(bind_client(client, "borrowed"));
         },
             [](const context& c, std::string_view alias, operation_options options) {
             return db(c, alias).with_options(std::move(options)).query("SELECT 1");
@@ -841,7 +837,7 @@ TEST(Ruvia, db_host_install_bind_clear_multi_alias_and_owned_value_contracts) {
         loop.submit(client.connect()).take_value().take_value();
         {
             test_app app(loop);
-            app.install(bind_db("borrowed", client)).routes(db_public_contract_test::contract_db_install_routes);
+            app.install(bind_client(client, "borrowed")).routes(db_public_contract_test::contract_db_install_routes);
             const auto resp = app.dispatch(test_request::get("/contract-db-install/borrowed"));
             EXPECT_TRUE(resp.status() == http_status::ok && resp.body() == "bound-ok");
         }
@@ -859,6 +855,10 @@ TEST(Ruvia, db_host_install_bind_clear_multi_alias_and_owned_value_contracts) {
             missing_redis.install(use_db(db_registration_config{.config_ = {.driver_ = driver, .tls_ = {.mode_ = client_tls_mode::disabled}}, .query_cache_ = db_query_cache_registration{}}));
             EXPECT_THROW((void)missing_redis.compile(), std::invalid_argument);
             app.install(use_db(db_registration_config{.config_ = {.driver_ = driver, .tls_ = {.mode_ = client_tls_mode::disabled}}, .query_cache_ = db_query_cache_registration{}}));
+            EXPECT_THROW((void)app.capabilities().compile(), std::invalid_argument);
+            app.install(use_redis({.alias_ = "unrelated", .config_ = {}}));
+            EXPECT_THROW((void)app.capabilities().compile(), std::invalid_argument);
+            app.install(clear_redis());
 #else
             EXPECT_THROW(app.install(use_db(db_registration_config{.config_ = {.driver_ = driver}, .query_cache_ = db_query_cache_registration{}})), std::invalid_argument);
 #endif

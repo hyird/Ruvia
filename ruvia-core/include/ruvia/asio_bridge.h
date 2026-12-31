@@ -28,6 +28,7 @@
 
 #include "ruvia/asio_completion.h"
 #include "ruvia/blocking_pool_options.h"
+#include "ruvia/detail/worker_task.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
@@ -41,7 +42,7 @@ class worker_runtime;
 
 namespace detail {
 class worker_dispatcher;
-struct attached_worker_state;
+class worker_loop_gate;
 }  // namespace detail
 
 // The completion argument of async_start(). Void tasks complete with
@@ -106,26 +107,27 @@ public:
         if (phase_.load(std::memory_order_relaxed) != phase::cold) {
             throw std::logic_error("Asio completion cannot be awaited twice");
         }
-        if constexpr (worker_bound) {
-            if (!worker_.is_current()) {
-                throw std::logic_error("worker-bound async_asio must be awaited on its bound worker");
-            }
-            auto executor = asio_executor(worker_);
-            phase_.store(phase::initiating, std::memory_order_relaxed);
-            try {
+        try {
+            if constexpr (worker_bound) {
+                if (!worker_.is_current()) {
+                    throw std::logic_error("worker-bound async_asio must be awaited on its bound worker");
+                }
+                auto executor = asio_executor(worker_);
+                phase_.store(phase::initiating, std::memory_order_relaxed);
                 initiate_(completion_handler(this, continuation, std::move(executor)));
-            } catch (...) {
-                rollback_failed_initiation();
-                throw;
-            }
-        } else {
-            phase_.store(phase::initiating, std::memory_order_relaxed);
-            try {
+            } else {
+                phase_.store(phase::initiating, std::memory_order_relaxed);
                 initiate_(completion_handler(this, continuation));
-            } catch (...) {
-                rollback_failed_initiation();
-                throw;
             }
+        } catch (...) {
+            // Before handler construction only this attempt is spent. Once
+            // issued, the handler must have been abandoned during unwind.
+            const auto current = phase_.load(std::memory_order_acquire);
+            if (current != phase::cold && (current != phase::ready_before_suspend || !abandoned_)) {
+                std::terminate();
+            }
+            phase_.store(phase::consumed, std::memory_order_relaxed);
+            throw;
         }
         auto expected = phase::initiating;
         return phase_.compare_exchange_strong(expected, phase::suspended, std::memory_order_acq_rel, std::memory_order_acquire);
@@ -229,13 +231,6 @@ private:
         std::coroutine_handle<> continuation_;
     };
 
-    void rollback_failed_initiation() noexcept {
-        if (phase_.load(std::memory_order_acquire) != phase::ready_before_suspend || !abandoned_) {
-            std::terminate();
-        }
-        phase_.store(phase::consumed, std::memory_order_relaxed);
-    }
-
     void on_handler_abandoned(std::coroutine_handle<> continuation) noexcept {
         abandoned_ = true;
         try {
@@ -311,6 +306,28 @@ struct worker_attachment_options final {
 // Binds a worker to an io_context the caller owns. The caller drives that
 // context on exactly one thread, either with worker_attachment::run() or
 // by holding a worker_runner_guard while driving the io_context directly.
+// The attachment never calls io_context::stop() and never restarts or joins a
+// context it does not own.
+//
+// Retirement runs the same stop/finalize sequence as a worker_runtime loop.
+// request_stop(), or destroying the attachment, closes admission at once, from
+// any thread, including while another thread is inside run(). Regular timers
+// are cancelled so stop callbacks, root tasks and deferred cleanup can drain.
+// The worker retires on the context's thread. Until then the attachment holds
+// work on the context, so the caller keeps running it: a plain run() returns
+// once retirement and the caller's own work are done. valid() turns false
+// when retirement completes, for callers whose own work keeps run() busy.
+//
+// Destroying the io_context before retirement completes is valid only while
+// no started task, accepted intrusive completion/resume, stop callback, or
+// deferred cleanup is outstanding; the context's shutdown then retires the
+// worker synchronously. With such work outstanding the shutdown reports a
+// std::logic_error to the unhandled-failure diagnostic and terminates,
+// because that work is owned by handlers that will never run.
+//
+// After retirement, worker_ref handles become invalid; asio_context() and
+// asio_executor() throw std::logic_error. The external io_context remains owned
+// by its caller.
 class worker_attachment final {
 public:
     explicit worker_attachment(asio::io_context& io_context RUVIA_LIFETIMEBOUND, worker_attachment_options options = {});
@@ -324,12 +341,15 @@ public:
     [[nodiscard]] bool valid() const noexcept;
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
     const worker_ref& worker() const&& = delete;
+    // Runs the attached context on the current thread with Ruvia's worker
+    // identity installed. A callback may destroy the attachment during run();
+    // the caller-owned context must remain alive until this call returns.
     void run() &;
     void run() && = delete;
     void request_stop() noexcept;
 
 private:
-    std::shared_ptr<detail::attached_worker_state> state_;
+    std::shared_ptr<detail::worker_loop_gate> gate_;
     friend class worker_runner_guard;
 };
 
@@ -400,9 +420,9 @@ public:
         }
         // A scoped task knows its worker even when the host drives an
         // attached io_context directly, without a thread-local runner guard.
-        start_worker_ = task_.is_scoped() ? task_.scoped_node()->bound_worker() : worker_ref::current();
-        if (start_worker_.valid()) {
-            worker_ref_access::retain_task_worker(start_worker_);
+        auto worker = task_.is_scoped() ? task_.scoped_node()->bound_worker() : worker_ref::current();
+        if (worker.valid()) {
+            lease_.bind(std::move(worker));
             run_ = [](worker_completion_node* node) noexcept {
                 extract_and_post(static_cast<task_completion_state*>(node));
             };
@@ -413,8 +433,8 @@ public:
 
     static void complete(void* raw) noexcept {
         auto* state_value = static_cast<task_completion_state*>(raw);
-        if (state_value->run_ != nullptr && !state_value->start_worker_.is_current()) {
-            const auto worker = state_value->start_worker_;
+        if (state_value->run_ != nullptr && !state_value->lease_.worker().is_current()) {
+            const auto worker = state_value->lease_.worker();
             worker.enqueue_completion_or_terminate(*state_value);
             return;
         }
@@ -441,17 +461,13 @@ private:
                 }
             }
             state_value->task_.finish_direct_completion();
-            auto worker = std::move(state_value->start_worker_);
-            const bool bound = state_value->run_ != nullptr;
+            const auto lease = std::move(state_value->lease_);
             auto executor = state_value->handler_work_.get_executor();
             auto completion_allocator = state_value->allocator_;
             state_owner_type owner_value(state_value, state_deleter_type{state_allocator_type(state_value->allocator_)});
             asio::post(executor, asio::bind_allocator(std::move(completion_allocator), [owner_value = std::move(owner_value)]() mutable {
                 deliver(std::move(owner_value));
             }));
-            if (bound) {
-                worker_ref_access::release_task_worker(worker);
-            }
         } catch (...) {
             report_unhandled_failure("asio task completion dispatch", std::current_exception());
             std::terminate();
@@ -491,7 +507,7 @@ private:
     }
 
     task<t_type> task_;
-    worker_ref start_worker_;
+    task_worker_lease lease_;
     handler_type handler_;
     handler_allocator_type allocator_;
     asio::executor_work_guard<asio::associated_executor_t<handler_type>> handler_work_;

@@ -106,17 +106,21 @@ namespace {
     return out;
 }
 
+void apply_error_response_metadata(http_response& response, http_error_view error) {
+    if (!error.accepted_codings().empty() && !response.header("Accept-Encoding")) {
+        response.header("Accept-Encoding", error.accepted_codings());
+    }
+    if (response.status() == http_status::method_not_allowed && error.has_allowed_methods() && !response.header("Allow")) {
+        response.allow_methods(error.allowed_methods(), error.extension_methods());
+    }
+}
+
 // `error` is already normalized.
 [[nodiscard]] http_response make_normalized_error_response(http_error_view error) {
     http_response response;
     response.status(error.status());
     response.header("Content-Type", "application/problem+json");
-    if (!error.accepted_codings().empty()) {
-        response.header("Accept-Encoding", error.accepted_codings());
-    }
-    if (error.status() == http_status::method_not_allowed && error.has_allowed_methods()) {
-        response.allow_methods(error.allowed_methods(), error.extension_methods());
-    }
+    apply_error_response_metadata(response, error);
     response.body(serialize_error_response(error));
     return response;
 }
@@ -152,15 +156,6 @@ struct classified_error final {
         // Unexpected exceptions may carry internal details. The caller keeps
         // the original exception for the error handler or failure reporting.
         return {.unexpected_ = true};
-    }
-}
-
-void apply_error_response_metadata(http_response& response, http_error_view error) {
-    if (!error.accepted_codings().empty() && !response.header("Accept-Encoding")) {
-        response.header("Accept-Encoding", error.accepted_codings());
-    }
-    if (response.status() == http_status::method_not_allowed && error.has_allowed_methods() && !response.header("Allow")) {
-        response.allow_methods(error.allowed_methods(), error.extension_methods());
     }
 }
 
@@ -284,10 +279,10 @@ task<detail::error_handler_outcome> detail::invoke_error_handler_outcome(context
             report_unhandled_failure("error handler", nested);
             co_return error_handler_outcome{.response_ = make_default_error_response(http_error_view{.code_ = "error_handler_failed", .message_ = "error handler failed"}), .handler_failed_ = true};
         }
+        apply_error_response_metadata(response, error);
     } else {
         response = make_normalized_error_response(error);
     }
-    apply_error_response_metadata(response, error);
     co_return error_handler_outcome{.response_ = std::move(response), .handler_failed_ = false};
 }
 

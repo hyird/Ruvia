@@ -16,7 +16,7 @@
 #include <asio/ip/udp.hpp>
 
 #include "client/exchange/http_client_deadlines.h"
-#include "client/pool/http_client_idle_lru.h"
+#include "client/exchange/http_client_execution.h"
 #include "client/pool/http_client_pool.h"
 #include "client/response/http_client_response_state.h"
 #include "ruvia/http_client_types.h"
@@ -195,8 +195,8 @@ task<std::unique_ptr<http3_client_connection::session>> http3_client_connection:
     co_return std::move(active_session);
 }
 
-task<void> http3_client_connection::address_race::resolve_and_run(std::string_view host, std::uint16_t port, std::unique_ptr<session>& retained, const operation_deadline& bound, stop_token stop, http_client_response_state& response) {
-    auto resolved = co_await pool_.resolve_addresses(host, port_number(port), resolver_, bound);
+task<void> http3_client_connection::address_race::resolve_and_run(std::string_view host, std::uint16_t port, std::unique_ptr<session>& retained, const operation_deadline& bound, client_request_execution& execution) {
+    auto resolved = co_await pool_.resolve_addresses(host, port_number(port), resolver_, bound, execution);
     if (reason_) {
         throw client_failure_exception(*reason_, "HTTP/3 resolution stopped");
     }
@@ -218,7 +218,7 @@ task<void> http3_client_connection::address_race::resolve_and_run(std::string_vi
     } else {
         sequence.emplace(resolved.addresses_);
     }
-    adapter race_adapter{*this, *sequence, retained, host, bound, stop, response};
+    adapter race_adapter{*this, *sequence, retained, host, bound, execution.stop_, execution.response_};
     auto race_state = scheduler_.state();
     co_await race_state.run(race_adapter);
 }
@@ -267,7 +267,10 @@ void http3_client_connection::address_race::finalize_selection(http3_client_conn
     }
 }
 
-task<void> http3_client_connection::select_endpoint(bool allow_early, client_exchange_deadline_tracker& deadlines, stop_token stop, http_client_response_state& response) {
+task<void> http3_client_connection::select_endpoint(bool allow_early, client_request_execution& execution) {
+    auto& deadlines = execution.deadlines_;
+    const auto& stop = execution.stop_;
+    auto& response = execution.response_;
     auto& race = *race_;
     const std::string_view host = route_.host_;
     const auto port = route_.port_;
@@ -275,7 +278,6 @@ task<void> http3_client_connection::select_endpoint(bool allow_early, client_exc
     if (!acquired.has_value()) {
         throw_http_client_wait_failure(acquired.status(), "HTTP/3 endpoint selection");
     }
-    const auto lease = std::move(acquired).take_value();
     if (race.retired_) {
         throw client_failure_exception(make_error_code(http_client_errc::closing), "HTTP/3 client is retired");
     }
@@ -304,10 +306,10 @@ task<void> http3_client_connection::select_endpoint(bool allow_early, client_exc
     race.reason_.reset();
     race.last_failure_ = nullptr;
     race.scheduler_.reset();
-    const auto cancel_race = +[](void* target) noexcept {
-        static_cast<address_race*>(target)->cancel(std::make_error_code(std::errc::operation_canceled));
+    const auto cancel_race = [&race]() noexcept {
+        race.cancel(std::make_error_code(std::errc::operation_canceled));
     };
-    http_client_response_cancellation cancellation(pool_, response, &race, cancel_race);
+    http_client_response_cancellation cancellation(response, cancel_race);
     cancellation.arm(stop);
     worker_timer_registration deadline_timer;
     const auto arm_timeout = [&](const operation_deadline& bound) {
@@ -334,7 +336,7 @@ task<void> http3_client_connection::select_endpoint(bool allow_early, client_exc
         selection_started = std::chrono::steady_clock::now();
         const auto& bound = deadlines.begin_connect();
         arm_timeout(bound);
-        co_await race.resolve_and_run(host, port, retained, bound, stop, response);
+        co_await race.resolve_and_run(host, port, retained, bound, execution);
     } catch (...) {
         failure = std::current_exception();
         race.scheduler_.winner().reset();

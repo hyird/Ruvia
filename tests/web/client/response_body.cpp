@@ -479,7 +479,7 @@ TEST(Ruvia, http_client_merges_cookies_preserves_headers_and_omits_stored_cookie
         cfg.cookies_ = {{"sid", "obsolete-long-value"}, {"mode", "1"}, {"sid", "stored"}};
     },
         [](ruvia::http_client& client, scripted_head_peer& peer) -> ruvia::task<void> {
-        const std::array fields{ruvia::http_header_view{"Cookie", "a=1"}, ruvia::http_header_view{"X-Test", "present"}, ruvia::http_header_view{"cOoKiE", "b=2"}};
+        const std::array fields{ruvia::http_header_view{"Cookie", "a=1"}, ruvia::http_header_view{"X-Test", "present"}, ruvia::http_header_view{"Cookie", ""}, ruvia::http_header_view{"cOoKiE", "b=2"}};
         auto r1 = unwrap_client(co_await client.executor().get("/").append_headers(fields).set_header("User-Agent", "caller-agent").send());
         EXPECT_TRUE(unwrap_client(co_await r1.bytes()).empty());
 

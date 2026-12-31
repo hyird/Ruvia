@@ -103,6 +103,8 @@ static_assert(std::is_nothrow_move_constructible_v<http_transfer_encoding_value>
 // Field lines form one ordered recipient-side list. RFC 9110 section 5.6.1.2
 // requires ignoring empty members, including on repeated field lines. Unknown
 // codings are remembered while later items are still checked for malformed syntax.
+// A non-final chunked layer is unsupported, not malformed: only requests
+// require chunked to be final (RFC 9112 sections 6.1 and 6.3).
 class http_transfer_encoding_state final {
 public:
     [[nodiscard]] http_transfer_encoding_parse_status parse_field(std::string_view field_value);
@@ -117,6 +119,7 @@ public:
 
 private:
     std::optional<http_transfer_encoding_value> value_;
+    bool saw_chunked_{false};
     bool unsupported_{false};
 };
 

@@ -112,8 +112,7 @@ struct http2_session_callbacks final {
             return connection.on_extension_chunk(*header, bytes_view(data, length));
         });
     }
-    // ORIGIN and ALTSVC payloads are decoded from the accumulated chunks in
-    // on_frame_recv, so no unpacked object is handed back to nghttp2.
+    // Extension payloads are decoded by the engine, not by nghttp2.
     static int unpack_extension(nghttp2_session*, void** payload, const nghttp2_frame_hd*, void*) noexcept {
         *payload = nullptr;
         return 0;
@@ -249,15 +248,12 @@ void http2_engine::create_session() {
     constexpr auto unlimited = (std::numeric_limits<std::uint64_t>::max)();
     nghttp2_option_set_stream_reset_rate_limit(option.get(), unlimited, 0);
     nghttp2_option_set_glitch_rate_limit(option.get(), unlimited, 0);
-    nghttp2_option_set_builtin_recv_extension_type(option.get(), NGHTTP2_PRIORITY_UPDATE);
-    // Every other extension type (ALTSVC and ORIGIN included) goes through the
-    // framing callbacks instead of being skipped unseen: on_begin_frame charges
-    // it to the non-progress budget and gives a wire observer its position.
-    // Unknown types remain semantically ignored (RFC 9113 section 5.5).
+    // The native PRIORITY_UPDATE decoder skips payloads larger than its
+    // scratch buffer, including mandatory stream ID checks (RFC 9218 §7.1).
+    // Route every extension through the framing callbacks for wire observation
+    // and accounting. Unknown types remain semantically ignored (RFC 9113 §5.5).
     for (unsigned type = 0x0a; type <= 0xff; ++type) {
-        if (type != NGHTTP2_PRIORITY_UPDATE) {
-            nghttp2_option_set_user_recv_extension_type(option.get(), static_cast<std::uint8_t>(type));
-        }
+        nghttp2_option_set_user_recv_extension_type(option.get(), static_cast<std::uint8_t>(type));
     }
 
     nghttp2_session* raw_session = nullptr;
@@ -376,6 +372,7 @@ int http2_engine::receive_input(std::string_view input) {
             // nghttp2 validates the client magic, even when it spans feeds.
             inbound_preface_remaining_ -= preface_bytes;
         } else {
+            bool split_payload = false;
             if (inbound_payload_remaining_ == 0) {
                 header_bytes = (std::min)(input.size(), http2_frame_header_bytes - inbound_frame_header_size_);
                 auto header_view = input.substr(0, header_bytes);
@@ -394,14 +391,20 @@ int http2_engine::receive_input(std::string_view input) {
                         return 0;
                     }
                     inbound_payload_remaining_ = header->length_;
+                    split_payload = wire_observer_.observes_frames(header->type_, header->length_);
                 }
             }
-            // Without frame observation, offer the header and payload together.
-            // Otherwise let nghttp2 first decide whether to expose the frame,
-            // then observe its payload before passing the final fragment on.
-            if (!wire_observer_.observes_frames() || header_bytes == 0) {
+            // Let nghttp2 expose the frame before inspecting any raw entries.
+            // Reject invalid overwritten values before it queues a SETTINGS ACK.
+            if (!split_payload) {
                 payload_bytes = (std::min)(input.size() - header_bytes, inbound_payload_remaining_);
-                wire_observer_.on_frame_payload_chunk(input.substr(0, payload_bytes), payload_bytes == inbound_payload_remaining_);
+                const auto settings = wire_observer_.on_frame_payload_chunk(input.substr(0, payload_bytes), payload_bytes == inbound_payload_remaining_);
+                if (!settings.empty()) {
+                    if (const auto error = overwritten_setting_error(settings)) {
+                        fail_connection(*error);
+                        return 0;
+                    }
+                }
             }
         }
 
@@ -442,6 +445,7 @@ bool http2_engine::account_inbound_header_fragment(const http2_frame_header& hea
         }
         inbound_header_block_bytes_ = 0;
         inbound_header_block_stream_id_ = header.stream_id_;
+        inbound_header_block_is_push_ = header.type_ == NGHTTP2_PUSH_PROMISE;
     }
     const auto used = *inbound_header_block_bytes_;
     const auto limit = std::uint64_t{4} * local_settings_.max_header_list_size_;
@@ -462,6 +466,11 @@ http_multiplex_progress_view http_multiplex_progress_access::peek(const http2_co
 
 void http_multiplex_progress_access::clear(http2_connection& connection) noexcept {
     connection.impl_->progress_.clear();
+}
+
+bool http_multiplex_progress_access::receiving_headers(const http2_connection& connection, http_stream_id stream_id) noexcept {
+    const auto& engine = *connection.impl_;
+    return engine.inbound_header_block_stream_id_ != 0 && engine.inbound_header_block_stream_id_ == stream_id && !engine.inbound_header_block_is_push_;
 }
 
 std::size_t http_multiplex_progress_access::pending_output_bytes(const http2_connection& connection) noexcept {

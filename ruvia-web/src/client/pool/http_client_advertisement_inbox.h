@@ -1,13 +1,10 @@
 #pragma once
 
-#include <chrono>
 #include <cstddef>
-#include <cstdint>
 #include <ctime>
 #include <deque>
 #include <memory>
 #include <optional>
-#include <string_view>
 
 #include "client/pool/http_client_alt_svc.h"
 #include "client/pool/http_client_config_storage.h"
@@ -89,14 +86,8 @@ public:
 
 #ifdef RUVIA_ENABLE_HTTP3
     [[nodiscard]] bool can_observe_alt_svc(const http_client_config_storage& config, const http_client_route& route) const noexcept;
-    [[nodiscard]] bool has_alt_svc() const noexcept {
-        return !alt_svc_cache_.empty();
-    }
-    [[nodiscard]] std::optional<http_client_alt_svc_selection> select_alt_svc(const http_client_route& route) {
-        return alt_svc_cache_.select(route);
-    }
-    void mark_alt_svc_broken(const http_client_route& route, std::string_view dial_host, std::uint16_t port) noexcept {
-        alt_svc_cache_.mark_broken(route, dial_host, port);
+    [[nodiscard]] http_client_alt_svc_cache& alt_svc() noexcept {
+        return alt_svc_cache_;
     }
 #endif
 

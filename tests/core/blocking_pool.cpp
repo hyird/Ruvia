@@ -993,6 +993,49 @@ TEST(Ruvia, blocking_pool_queued_cancellation_timeout_and_cold_handoff_lifetime)
     }
 }
 
+TEST(Ruvia, blocking_pool_joined_retires_unclaimed_captures_without_a_free_thread) {
+    using namespace ruvia::test::blocking_pool_tests;
+    using status = ruvia::blocking_status;
+    for (const auto expected : {status::cancelled, status::timed_out, status::worker_stopping, status::pool_stopped}) {
+        SCOPED_TRACE(ruvia::describe_blocking_status(expected));
+        std::atomic_bool invoked{false};
+        ruvia::stop_source stop;
+        blocking_worker_fixture fix;
+        fix.occupy_thread();
+        auto owned = std::make_shared<int>(42);
+        const std::weak_ptr resource = owned;
+        ruvia::operation_options options{.stop_token_ = stop.token()};
+        if (expected == status::timed_out) {
+            options.timeout_.emplace(std::chrono::milliseconds(50));
+        }
+        auto root = fix.worker_.submit(ruvia::run_blocking_joined(fix.worker_, [value = std::move(owned), &invoked] {
+            invoked.store(true);
+            return *value;
+        }, options))
+                        .take_value();
+        fix.poll();
+        ASSERT_EQ(fix.pool_.stats().queued_, 1U);
+        ASSERT_FALSE(resource.expired());
+        if (expected == status::cancelled) {
+            stop.request_stop();
+        } else if (expected == status::worker_stopping) {
+            fix.attachment_.request_stop();
+        } else if (expected == status::pool_stopped) {
+            fix.pool_.request_stop();
+            stop.request_stop();
+        }
+        ASSERT_TRUE(fix.drive_until([&root] {
+            return root.ready();
+        }));
+        EXPECT_EQ(std::move(root).take_value().status(), expected);
+        EXPECT_TRUE(resource.expired());
+        fix.pool_.request_stop();
+        fix.release_pool();
+        fix.pool_.join();
+        EXPECT_FALSE(invoked.load());
+    }
+}
+
 TEST(Ruvia, blocking_pool_joined_semantics_deadline_worker_stop_and_capture_retirement) {
     using namespace ruvia::test::blocking_pool_tests;
 

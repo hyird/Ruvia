@@ -476,6 +476,19 @@ TEST(Ruvia, http1_response_body_decoder_drains_buffered_transfer_output_and_rang
     expect_following_get_response(avail);
 }
 
+TEST(Ruvia, http1_client_status_line_version_syntax_and_support) {
+    // Reject a malformed version at the first CRLF, not as a version
+    // negotiation failure. An unsupported major still has valid syntax.
+    for (const std::string_view line : {"http/1.1 200 OK\r\n", "HTTP/1.10 200 OK\r\n", "HTTP/1.x 200 OK\r\n", "HTTP/1.1\t200 OK\r\n"}) {
+        expect_parse_err(parse_wire("GET", line), http1_client_response_parse_error::invalid_status_line);
+    }
+    expect_parse_err(parse_wire("GET", "HTTP/2.0 200 OK\r\n"), http1_client_response_parse_error::unsupported_http_version);
+    expect_parse_err(parse_wire("GET", "HTTP/1.1 204\r\n"), http1_client_response_parse_error::invalid_status_code);
+    const auto newer = parse_head("GET", "HTTP/1.9 204 ");
+    EXPECT_EQ(newer.head().protocol_version(), http_protocol_version::http11);
+    EXPECT_TRUE(has_framing(newer.plan(), http1_framing_kind::no_content));
+}
+
 TEST(Ruvia, http_client_response_plan_alternatives_cl_and_persistence) {
     const http_header_view upgrade_hdrs[] = {{"Connection", "Upgrade"}, {"Upgrade", "websocket"}};
     const auto info = plan_of("GET", "HTTP/1.1 103 Early Hints");
@@ -536,7 +549,7 @@ TEST(Ruvia, http_client_response_obs_fold_and_wire_limit) {
 
     const auto te = parse_head("GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip,\r\n\tchunked");
     EXPECT_TRUE(require_chunked(te.plan()).transfer_codings().size() == 1U && require_chunked(te.plan()).transfer_codings()[0] == http_content_coding::gzip && te.head().headers().front().value() == "gzip, chunked");
-    for (const auto& [fields, err] : {std::pair<std::string_view, http1_client_response_parse_error>{"Content-Length: 4\r\n 2", http1_client_response_parse_error::invalid_content_length}, {"Content-Length: 4,\r\n 2", http1_client_response_parse_error::conflicting_content_length}, {"Transfer-Encoding: chunked,\r\n gzip", http1_client_response_parse_error::invalid_transfer_encoding}, {"Content-Length: 0\r\nTransfer-Encoding: gzip,\r\n chunked", http1_client_response_parse_error::content_length_and_transfer_encoding}, {" Content-Length: 0", http1_client_response_parse_error::invalid_header}, {"\tContent-Length: 0\r\nX-Trace: one\r\n two", http1_client_response_parse_error::invalid_header}}) {
+    for (const auto& [fields, err] : {std::pair<std::string_view, http1_client_response_parse_error>{"Content-Length: 4\r\n 2", http1_client_response_parse_error::invalid_content_length}, {"Content-Length: 4,\r\n 2", http1_client_response_parse_error::conflicting_content_length}, {"Transfer-Encoding: chunked,\r\n gzip", http1_client_response_parse_error::unsupported_transfer_encoding}, {"Content-Length: 0\r\nTransfer-Encoding: gzip,\r\n chunked", http1_client_response_parse_error::content_length_and_transfer_encoding}, {" Content-Length: 0", http1_client_response_parse_error::invalid_header}, {"\tContent-Length: 0\r\nX-Trace: one\r\n two", http1_client_response_parse_error::invalid_header}}) {
         EXPECT_EQ(parse_failure_error("GET", "HTTP/1.1 200 OK\r\n" + std::string(fields)), err) << fields;
     }
 }
@@ -567,11 +580,18 @@ TEST(Ruvia, http_client_transfer_encoding_stacking_empty_items_and_rejections) {
     EXPECT_TRUE(require_close_delimited(non_chunked).transfer_codings().size() == 1U && require_close_delimited(non_chunked).transfer_codings()[0] == http_content_coding::gzip);
     EXPECT_TRUE(require_close_delimited(plan_of("GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: , ,")).transfer_codings().empty());
     EXPECT_EQ(parse_failure_error("GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: , ,\r\nContent-Length: 0"), http1_client_response_parse_error::content_length_and_transfer_encoding);
-
-    for (const std::string_view bad : {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked;foo=bar", "HTTP/1.1 200 OK\r\nTransfer-Encoding: compress, chunked"}) {
-        EXPECT_TRUE(parse_fails("GET", bad)) << bad;
+    for (const std::string_view fields : {"Transfer-Encoding: custom, chunked\r\nContent-Length: 0", "Content-Length: 0\r\nTransfer-Encoding: custom, chunked"}) {
+        EXPECT_EQ(parse_failure_error("GET", "HTTP/1.1 200 OK\r\n" + std::string(fields)), http1_client_response_parse_error::content_length_and_transfer_encoding);
     }
-    EXPECT_EQ(parse_failure_error("GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: compress\r\nTransfer-Encoding: deflate, chunked, gzip"), http1_client_response_parse_error::invalid_transfer_encoding);
+    EXPECT_EQ(parse_failure_error("GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: custom, chunked"), http1_client_response_parse_error::unsupported_transfer_encoding);
+
+    for (const std::string_view codings : {"chunked, gzip", "chunked\r\nTransfer-Encoding: deflate", "compress, chunked", "compress\r\nTransfer-Encoding: deflate, chunked, gzip"}) {
+        EXPECT_EQ(parse_failure_error("GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: " + std::string(codings)), http1_client_response_parse_error::unsupported_transfer_encoding) << codings;
+    }
+    for (const std::string_view codings : {"chunked;foo=bar", "chunked, gzip, chunked", "chunked\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked", "chunked, gzip;foo=bar"}) {
+        EXPECT_EQ(parse_failure_error("GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: " + std::string(codings)), http1_client_response_parse_error::invalid_transfer_encoding) << codings;
+    }
+    EXPECT_EQ(parse_failure_error("GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\nContent-Length: 1"), http1_client_response_parse_error::content_length_and_transfer_encoding);
 }
 
 TEST(Ruvia, http_client_bodyless_responses_ignore_framing_and_preserve_boundaries) {
@@ -655,7 +675,7 @@ TEST(Ruvia, http1_client_trailer_and_auxiliary_metadata_preserve_framing) {
     }
 
     for (const std::string_view status_line : {"HTTP/1.1 100 Continue\r\n", "HTTP/1.1 103 Early Hints\r\n"}) {
-        std::string head = std::string(status_line) + "Content-Length: ignored\r\nTransfer-Encoding: ignored\r\nTrailer: Content-Length, Bad Field\r\nTE: trailers\r\nUpgrade: websocket\r\nContent-Type: text/plain\r\nContent-Type: application/json\r\nServer: first\r\nServer: second\r\n\r\n";
+        const std::string head = std::string(status_line) + "Content-Length: ignored\r\nTransfer-Encoding: ignored\r\nTrailer: Content-Length, Bad Field\r\nTE: trailers\r\nUpgrade: websocket\r\nContent-Type: text/plain\r\nContent-Type: application/json\r\nServer: first\r\nServer: second\r\n\r\n";
         const std::string wire = head + std::string(following_get_response);
         auto parser = https_parser({});
         std::size_t consumed = 0;
@@ -663,9 +683,6 @@ TEST(Ruvia, http1_client_trailer_and_auxiliary_metadata_preserve_framing) {
         ASSERT_TRUE(interim.plan().informational() && interim.plan().close_policy() == http1_close_policy::allow_reuse && consumed == head.size() && interim.head().headers().size() == 9U);
         const auto fin = parse_ok(parser, std::string_view(wire).substr(consumed));
         EXPECT_TRUE(require_known_length(fin.plan()).content_length() == 2U && fin.plan().close_policy() == http1_close_policy::allow_reuse);
-        head.insert(head.size() - 2, "Connection: close\r\n");
-        const auto closing = plan_of("GET", head);
-        EXPECT_TRUE(closing.informational() && closing.close_policy() == http1_close_policy::allow_reuse);
     }
 }
 
@@ -678,7 +695,15 @@ TEST(Ruvia, http_client_out_of_range_status_http10_te_and_content_encoding) {
         EXPECT_TRUE(parse_fails("GET", std::string(bad) + "\r\nContent-Length: 0"));
     }
 
-    EXPECT_TRUE(require_close_delimited(plan_of("GET", "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked")).transfer_codings().empty());
+    // Faulty HTTP/1.0 framing must not expose chunk delimiters or coded
+    // bytes as close-delimited content, even when the peer offers keep-alive.
+    for (const std::string_view wire : {"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: gzip\r\n\r\n"}) {
+        auto parser = https_parser({.method_ = "GET"});
+        const auto result = parser.parse(wire);
+        expect_parse_err(result, http1_client_response_parse_error::invalid_transfer_encoding);
+        EXPECT_EQ(result.consumed_bytes(), 0U);
+        EXPECT_EQ(parser.state(), ruvia::codec_state::failed);
+    }
     EXPECT_EQ(parse_failure_error("GET", "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5"), http1_client_response_parse_error::content_length_and_transfer_encoding);
     for (const auto& [method, resp] : {std::pair{"HEAD", "HTTP/1.0 200 OK\r\nTransfer-Encoding: gzip\r\nConnection: keep-alive"}, {"GET", "HTTP/1.0 304 Not Modified\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive"}, {"GET", "HTTP/1.0 204 No Content\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive"}}) {
         const auto p = plan_of(method, resp);
@@ -740,16 +765,30 @@ TEST(Ruvia, http_client_informational_chains_and_closing_1xx_handling) {
     EXPECT_TRUE(fin.head().status().value() == 200U && require_known_length(fin.plan()).content_length() == 3U && final_wire.substr(consumed) == "abcNEXT" && !fin.plan().request_content_signal());
     EXPECT_THROW((void)long_p.parse({}), std::exception);
 
-    // Connection: close on 1xx is metadata only; final response or request close decides persistence.
-    auto get_p = https_parser({.method_ = "GET"});
-    const auto g103 = parse_plan(get_p, "HTTP/1.1 103 Early Hints\r\nConnection: close\r\n\r\n");
-    const auto g200 = parse_plan(get_p, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-    EXPECT_TRUE(g103.informational() && g103.close_policy() == http1_close_policy::allow_reuse && has_framing(g200, http1_framing_kind::known_length) && g200.close_policy() == http1_close_policy::allow_reuse);
+    // A closing interim head stops the exchange at its own boundary, even
+    // when a 100 would otherwise release the pending request content.
+    for (const std::string_view interim : {"HTTP/1.1 100 Continue\r\nConnection: close\r\n\r\n", "HTTP/1.1 103 Early Hints\r\nConnection: keep-alive\r\nConnection: ClOsE\r\n\r\n", "HTTP/1.0 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\n", "HTTP/1.0 103 Early Hints\r\nConnection: keep-alive\r\nTransfer-Encoding: gzip\r\nContent-Length: 0\r\n\r\n"}) {
+        auto parser = https_parser(expect_post);
+        const auto closing = parse_plan(parser, std::string(interim) + std::string(fin_head), &consumed);
+        EXPECT_TRUE(closing.informational() && consumed == interim.size() && closing.close_policy() == http1_close_policy::close_after_response);
+        EXPECT_EQ(closing.request_content_signal(), http_client_request_content_signal::exchange_complete);
+        EXPECT_EQ(parser.state(), ruvia::codec_state::finished);
+        EXPECT_THROW((void)parser.parse(fin_head), std::logic_error);
+    }
 
-    auto post_p = https_parser(expect_post);
-    EXPECT_EQ(parse_plan(post_p, "HTTP/1.1 100 Continue\r\nConnection: close\r\n\r\n").request_content_signal(), http_client_request_content_signal::continue_);
-    auto hints_p = https_parser(expect_post);
-    EXPECT_FALSE(parse_plan(hints_p, "HTTP/1.1 103 Early Hints\r\nConnection: close\r\n\r\n").request_content_signal());
+    // A nonpersistent HTTP/1.0 interim response still permits the final
+    // response, but a later HTTP/1.1 head cannot restore connection reuse.
+    for (const bool keep_alive : {false, true}) {
+        auto parser = https_parser(expect_post);
+        const auto interim = parse_plan(parser, keep_alive ? "HTTP/1.0 100 Continue\r\nConnection: keep-alive\r\n\r\n" : "HTTP/1.0 100 Continue\r\n\r\n");
+        ASSERT_TRUE(interim.informational() && interim.close_policy() == http1_close_policy::allow_reuse);
+        EXPECT_EQ(interim.request_content_signal(), http_client_request_content_signal::continue_);
+        EXPECT_EQ(parser.complete_request_content(), http1_client_request_content_completion_status::completed);
+        ASSERT_TRUE(parse_plan(parser, p103).informational());
+        const auto final = parse_plan(parser, following_get_response);
+        EXPECT_EQ(require_known_length(final).content_length(), 2U);
+        EXPECT_EQ(final.close_policy(), keep_alive ? http1_close_policy::allow_reuse : http1_close_policy::close_after_response);
+    }
 
     auto req_close_p = https_parser({.method_ = "GET"}, {.close_policy_ = http1_close_policy::close_after_response});
     EXPECT_EQ(parse_plan(req_close_p, "HTTP/1.1 103 Early Hints\r\n\r\n").close_policy(), http1_close_policy::allow_reuse);
@@ -799,6 +838,107 @@ TEST(Ruvia, http_client_expect_continue_signals_and_timeout_release) {
     }
 }
 
+TEST(Ruvia, http1_client_local_close_does_not_cancel_a_released_upload) {
+    const auto close = http1_client_request_wire_policy{.close_policy_ = http1_close_policy::close_after_response};
+    const http_request_head_view upload{.method_ = "POST", .content_ = http_request_content_plan::streaming(6), .expectation_ = ruvia::http_client_request_expectation::continue_};
+    for (const bool continued : {false, true}) {
+        auto parser = https_parser(upload, close);
+        if (continued) {
+            EXPECT_EQ(parse_plan(parser, "HTTP/1.1 100 Continue\r\n\r\n").request_content_signal(), http_client_request_content_signal::continue_);
+        } else {
+            parser.release_request_content();
+        }
+        const auto early = parse_plan(parser, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n");
+        EXPECT_EQ(early.close_policy(), http1_close_policy::close_after_response);
+        EXPECT_FALSE(early.request_content_signal());
+    }
+
+    auto gated = https_parser(upload, close);
+    EXPECT_EQ(parse_plan(gated, "HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\n\r\n").request_content_signal(), http_client_request_content_signal::exchange_complete);
+    auto released = https_parser(upload, close);
+    released.release_request_content();
+    EXPECT_EQ(parse_plan(released, "HTTP/1.1 413 Content Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").request_content_signal(), http_client_request_content_signal::exchange_complete);
+}
+
+TEST(Ruvia, http1_client_connect_udp_validates_switch_and_closes_on_rejection) {
+    constexpr http_header_view capsule[]{{"Capsule-Protocol", "?1"}};
+    const http_request_head_view request{.protocol_ = "connect-udp", .target_ = "/udp", .headers_ = capsule};
+    constexpr std::string_view hints = "HTTP/1.1 103 Early Hints\r\n\r\n";
+    constexpr std::string_view switched = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: ,\r\n Connect-UDP\r\nCapsule-Protocol: ?1\r\n\r\n";
+    auto success = https_parser(request);
+    ASSERT_TRUE(parse_plan(success, hints).informational());
+    std::size_t consumed = 0;
+    const auto wire = std::string(switched) + "capsule bytes";
+    const auto parsed = parse_with_prefix_splits(success, wire, switched.size(), &consumed);
+    EXPECT_TRUE(parsed.plan().protocol_upgrade());
+    EXPECT_EQ(std::string_view(wire).substr(consumed), "capsule bytes");
+
+    for (const std::string_view fields : {"Upgrade: connect-udp\r\nUpgrade: ,", "Upgrade: connect-udp, connect-udp", "Upgrade: connect-udp\r\nContent-Length: 0", "Upgrade: connect-udp\r\nContent-Type: application/octet-stream", "Upgrade: connect-udp\r\nTransfer-Encoding: chunked", "Upgrade: connect-ip", "Upgrade: other"}) {
+        auto parser = https_parser(request);
+        const auto result = parser.parse("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n" + std::string(fields) + "\r\n\r\n");
+        expect_parse_err(result, http1_client_response_parse_error::invalid_protocol_switch);
+        EXPECT_EQ(parser.state(), ruvia::codec_state::failed);
+    }
+
+    auto rejection = https_parser(request);
+    ASSERT_TRUE(parse_plan(rejection, hints).informational());
+    const auto refused = parse_plan(rejection, "HTTP/1.1 403 Forbidden\r\nContent-Length: 3\r\n\r\nno!");
+    EXPECT_EQ(require_known_length(refused).content_length(), 3U);
+    EXPECT_EQ(refused.close_policy(), http1_close_policy::close_after_response);
+    const http_header_view offer[]{{"Connection", "Upgrade"}, {"Upgrade", "echo"}};
+    auto ordinary = https_parser({.headers_ = offer});
+    EXPECT_EQ(parse_plan(ordinary, following_get_response).close_policy(), http1_close_policy::allow_reuse);
+}
+
+TEST(Ruvia, http1_client_capsule_upgrade_checks_both_heads_only_on_switch) {
+    constexpr http_header_view offer[]{{"Connection", "Upgrade"}, {"Upgrade", "echo/1, websocket"}};
+    constexpr http_header_view indicated[]{offer[0], offer[1], {"Capsule-Protocol", "?1"}};
+    constexpr std::string_view switched = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: echo/1\r\n";
+    for (const auto field : {"Content-Length: 0", "Transfer-Encoding: chunked", "Content-Type: text/plain"}) {
+        auto from_request = https_parser({.headers_ = indicated});
+        expect_parse_err(from_request.parse(std::string(switched) + field + "\r\n\r\n"), http1_client_response_parse_error::invalid_protocol_switch);
+        auto from_response = https_parser({.headers_ = offer});
+        expect_parse_err(from_response.parse(std::string(switched) + field + "\r\nCapsule-Protocol: ?1;ext\r\n\r\n"), http1_client_response_parse_error::invalid_protocol_switch);
+    }
+
+    const auto accepted = std::string(switched) + "Capsule-Protocol: ?1\r\n\r\n";
+    auto with_length = https_parser({.headers_ = offer, .content_ = http_request_content_plan::bytes("")});
+    expect_parse_err(with_length.parse(accepted), http1_client_response_parse_error::invalid_protocol_switch);
+    auto clean = https_parser({.headers_ = offer});
+    EXPECT_TRUE(parse_plan(clean, accepted).protocol_upgrade());
+    for (const auto ignored : {"?0", "token", "?1\r\nCapsule-Protocol: ?1"}) {
+        auto ordinary = https_parser({.headers_ = offer});
+        EXPECT_TRUE(parse_plan(ordinary, std::string(switched) + "Content-Type: text/plain\r\nCapsule-Protocol: " + ignored + "\r\n\r\n").protocol_upgrade());
+    }
+    auto websocket = https_parser({.headers_ = indicated});
+    EXPECT_TRUE(parse_plan(websocket, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: WebSocket\r\nContent-Type: text/plain\r\n\r\n").protocol_upgrade());
+    auto rejected = https_parser({.headers_ = indicated});
+    const auto plan = parse_plan(rejected, "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: 3\r\n\r\nno!");
+    EXPECT_EQ(require_known_length(plan).content_length(), 3U);
+    EXPECT_EQ(plan.close_policy(), http1_close_policy::allow_reuse);
+}
+
+TEST(Ruvia, http1_client_explicit_masque_offer_checks_the_selected_protocol) {
+    constexpr http_header_view offer[]{{"Connection", "Upgrade"}, {"Upgrade", "echo"}, {"Upgrade", "Connect-UDP, Connect-IP"}, {"Capsule-Protocol", "?1"}};
+    const http_request_head_view request{.target_ = "/proxy", .headers_ = offer};
+    for (const std::string_view selection : {"connect-udp, echo", "connect-udp\r\nContent-Length: 0", "echo\r\nUpgrade: connect-udp", "connect-ip, connect-udp", "connect-IP\r\nContent-Type: text/plain"}) {
+        auto parser = https_parser(request);
+        expect_parse_err(parser.parse("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: " + std::string(selection) + "\r\n\r\n"), http1_client_response_parse_error::invalid_protocol_switch);
+    }
+    for (const std::string_view selection : {"connect-udp\r\nCapsule-Protocol: ?1", "CONNECT-IP", "echo", ",\r\n Connect-UDP\r\nX-Trace: first\r\n second folded field", "\r\n Connect-IP\r\nX-Trace: first\r\n second folded field"}) {
+        auto parser = https_parser(request);
+        const auto wire = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: " + std::string(selection) + "\r\n\r\nstream";
+        std::size_t consumed = 0;
+        EXPECT_TRUE(parse_plan(parser, wire, &consumed).protocol_upgrade());
+        EXPECT_EQ(std::string_view(wire).substr(consumed), "stream");
+    }
+    for (const auto protocol : {"connect-udp", "connect-ip"}) {
+        const http_header_view fields[]{offer[0], {"Upgrade", protocol}};
+        auto rejected = https_parser({.headers_ = fields});
+        EXPECT_EQ(parse_plan(rejected, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n").close_policy(), http1_close_policy::close_after_response);
+    }
+}
+
 TEST(Ruvia, http_client_upgrade_content_completion_and_continue_interaction) {
     const http_header_view up_hdrs[] = {{"Connection", "Upgrade"}, {"Upgrade", "websocket"}};
     constexpr std::string_view sw101 = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";
@@ -832,16 +972,11 @@ TEST(Ruvia, http_client_upgrade_content_completion_and_continue_interaction) {
     EXPECT_EQ(done.complete_request_content(), http1_client_request_content_completion_status::completed);
     EXPECT_TRUE(parse_plan(done, sw101).protocol_upgrade());
 
-    // HTTP/1.0 informational with Transfer-Encoding latches faulty-framing close & blocks 101.
-    auto post_p = exchange_parser(http_origin_view(ruvia::http_scheme::http, {.host_ = "example.test"}), {.method_ = "POST", .target_ = "/upload", .content_ = http_request_content_plan::bytes("hello"), .expectation_ = ruvia::http_client_request_expectation::continue_});
-    (void)parse_plan(post_p, "HTTP/1.0 100 Continue\r\nTransfer-Encoding: chunked\r\n\r\n");
-    EXPECT_EQ(post_p.complete_request_content(), http1_client_request_content_completion_status::completed);
-    const auto fin = parse_plan(post_p, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-    EXPECT_TRUE(has_framing(fin, http1_framing_kind::known_length) && fin.close_policy() == http1_close_policy::close_after_response);
-
-    auto ws_p = exchange_parser(http_origin_view(ruvia::http_scheme::http, {.host_ = "example.test"}), {.method_ = "GET", .target_ = "/ws", .headers_ = up_hdrs});
-    (void)parse_plan(ws_p, "HTTP/1.0 103 Early Hints\r\nTransfer-Encoding: chunked\r\n\r\n");
-    expect_parse_err(ws_p.parse(sw101), http1_client_response_parse_error::invalid_protocol_switch);
+    // RFC 9112 §6.1 closes at the faulty message, before any switch.
+    auto ws_p = https_parser({.headers_ = up_hdrs});
+    const auto faulty = parse_plan(ws_p, "HTTP/1.0 103 Early Hints\r\nTransfer-Encoding: chunked\r\n\r\n");
+    EXPECT_EQ(faulty.close_policy(), http1_close_policy::close_after_response);
+    EXPECT_THROW((void)ws_p.parse(sw101), std::logic_error);
 }
 
 TEST(Ruvia, http_client_switching_protocols_wire_agreement_and_many_fields) {
@@ -893,6 +1028,25 @@ TEST(Ruvia, http_client_switching_protocols_wire_agreement_and_many_fields) {
     EXPECT_TRUE(fields[repeated_field_count].name() == "Connection" && fields[repeated_field_count].value() == "Upgrade" && fields.back().name() == "Upgrade" && fields.back().value() == "irc/6.9");
     expect_parse_err(parse_wire("GET", repeated_response_wire("HTTP/1.1 101 Switching Protocols", "Connection: Upgrade\r\nUpgrade: IRC/6.10\r\n"), http1_close_policy::allow_reuse, multi_offer), http1_client_response_parse_error::invalid_protocol_switch);
     expect_parse_err(parse_wire("GET", many_ok_wire), http1_client_response_parse_error::invalid_protocol_switch);
+}
+
+TEST(Ruvia, http1_client_connect_handoff_requires_a_live_transport) {
+    for (const std::string_view head : {"HTTP/1.1 200 OK\r\nConnection: X-Hop\r\ncOnNeCtIoN: keep-alive, ClOsE", "HTTP/1.1 204 No Content\r\nConnection: close", "HTTP/1.0 200 OK\r\nConnection: close"}) {
+        const auto result = parse_result("CONNECT", head);
+        expect_parse_err(result, http1_client_response_parse_error::invalid_connection);
+        EXPECT_EQ(result.consumed_bytes(), 0U);
+    }
+    expect_parse_err(parse_result("CONNECT", "HTTP/1.0 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked"), http1_client_response_parse_error::invalid_transfer_encoding);
+
+    // A request-side close does not preclude successful CONNECT. The first
+    // octet after the empty line belongs to the tunnel, not HTTP framing.
+    for (const std::string_view wire : {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\nxyz", "HTTP/1.0 200 OK\r\n\r\nxyz"}) {
+        const auto result = parse_wire("CONNECT", wire, http1_close_policy::close_after_response);
+        const auto* head = result.get_if<http1_parsed_client_response_head>();
+        ASSERT_NE(head, nullptr);
+        EXPECT_TRUE(head->plan().connect_tunnel());
+        EXPECT_EQ(wire.substr(result.consumed_bytes()), "xyz");
+    }
 }
 
 TEST(Ruvia, http_client_connect_tunnel_exchange_ownership_and_prefix_guards) {

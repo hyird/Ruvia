@@ -35,6 +35,7 @@ enum class cache_control_directive : std::uint16_t {
     max_stale_any = 1U << 9,
     private_unqualified = 1U << 10,
     no_cache_unqualified = 1U << 11,
+    must_understand = 1U << 12,
 };
 
 // Parsed HTTP Cache-Control directives (RFC 9111 section 5.2). Unknown directives are ignored.
@@ -58,6 +59,11 @@ public:
     }
     [[nodiscard]] constexpr bool must_revalidate() const noexcept {
         return has(cache_control_directive::must_revalidate);
+    }
+    // Only the caller knows whether it implements the status code's caching
+    // requirements. Preserve any accompanying no-store (RFC 9111 §5.2.2.3).
+    [[nodiscard]] constexpr bool must_understand() const noexcept {
+        return has(cache_control_directive::must_understand);
     }
     [[nodiscard]] constexpr bool proxy_revalidate() const noexcept {
         return has(cache_control_directive::proxy_revalidate);
@@ -204,6 +210,9 @@ public:
 
 private:
     cache_control value_;
+    cache_control_directive pending_directive_{};
+    bool quoted_{false};
+    bool saw_field_name_{false};
     bool max_age_seen_{false};
     bool max_stale_seen_{false};
     bool min_fresh_seen_{false};
@@ -224,14 +233,16 @@ struct targeted_cache_control_selection final {
 [[nodiscard]] cache_control parse_cache_control(const http_header_range_view& headers) noexcept;
 
 // RFC 9213 Targeted HTTP Cache Control (e.g. CDN-Cache-Control).
-// Parses an RFC 8941 Structured Field Dictionary of cache directives; returns
-// std::nullopt when absent, empty, or syntactically invalid per RFC 9213 §2.1.
+// Parses an RFC 9651 Structured Field Dictionary of response directives;
+// request-only directives are ignored. Returns std::nullopt when absent,
+// empty, or syntactically invalid per RFC 9213 §2.1.
 [[nodiscard]] std::optional<cache_control> parse_targeted_cache_control(std::string_view value) noexcept;
 [[nodiscard]] std::optional<cache_control> parse_targeted_cache_control(const http_header_range_view& headers, std::string_view header_name = "CDN-Cache-Control");
 
 // RFC 9213 §2.2 target-list selection: evaluates `target_headers` in priority
-// order and returns the first present, valid non-empty targeted policy; falls
-// back to standard Cache-Control when no targeted header matches.
+// order and returns the first present, valid non-empty targeted policy.
+// Cache-Control and Expires are not targeted fields. Only when no targeted
+// policy matches does this fall back to standard Cache-Control.
 [[nodiscard]] targeted_cache_control_selection resolve_targeted_cache_control(const http_header_range_view& headers, std::span<const borrowed_text> target_headers RUVIA_LIFETIMEBOUND);
 
 // RFC 9111 field-qualified stripping. Rejection (no-store, unqualified
@@ -337,22 +348,23 @@ enum class http_cache_validator_match : std::uint8_t { none,
     weak,
     strong };
 
-// RFC 9111 section 4.3.4 identification for one stored response. ETag takes
-// precedence over Last-Modified when both responses carry a tag. A valid new
-// ETag (strong or weak) may be adopted if the stored response had no ETag and
-// Last-Modified matches exactly, with Date at least 60 seconds later in both.
-// For Last-Modified-only validation, strength uses the stored Date
-// (RFC 9110 section 8.8.2.2).
+// RFC 9111 section 4.3.4: either a matching strong tag or a shared strong
+// Last-Modified (Date at least 60 seconds later in both responses) identifies
+// the stored response, even if the other validator changes. Invalid or repeated
+// tags reject the update. A weak tag match cannot override a strong validator.
+// With no new ETag or strong date, a matching Last-Modified uses the
+// stored Date to determine strength (RFC 9110 section 8.8.2.2).
 // An explicitly supplied Content-Encoding must match the stored coding stack;
 // its absence in a 304 preserves the stored coding.
 [[nodiscard]] http_cache_validator_match match_http_cache_validators(const http_header_range_view& cached_headers, const http_header_range_view& validating_headers, std::optional<std::time_t> rfc850_reference = std::nullopt) noexcept;
 
 // Returns false without mutation when validators, encoding, or Connection
 // syntax do not match. Otherwise atomically replaces eligible stored fields.
-// Content-Language can be updated without changing the stored content
+// Content-Language and Content-Disposition can change without altering the body
 // (RFC 9111 sections 3.2 and 4.3.4).
+// The RFC 850 reference applies to both responses, as in match_http_cache_validators.
 // Inputs may alias wholly or in part. No CDN policy is inferred.
-[[nodiscard]] bool merge_http_304_response_headers(editable_http_headers cached_headers, const http_header_range_view& not_modified_headers);
+[[nodiscard]] bool merge_http_304_response_headers(editable_http_headers cached_headers, const http_header_range_view& not_modified_headers, std::optional<std::time_t> rfc850_reference = std::nullopt);
 
 // Reuses representation ETag semantics when a cache transforms content coding.
 // Invalid or repeated tags reject without mutation; absence is a no-op success.

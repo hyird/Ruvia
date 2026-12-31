@@ -330,7 +330,7 @@ TEST(Ruvia, response_header_validation_injection_modes_and_control_lists) {
     EXPECT_TRUE(resp.headers().empty());
 
     // Single-value and framing fields forbid append; list/cookie fields allow append.
-    for (const auto& [name, val] : std::array<std::pair<std::string_view, std::string_view>, 7>{{{"Content-Length", "5"}, {"Transfer-Encoding", "chunked"}, {"Location", "/next"}, {"Content-Type", "text/plain"}, {"ETag", "\"abc\""}, {"Access-Control-Allow-Origin", "https://example.com"}, {"Server", "ruvia"}}}) {
+    for (const auto& [name, val] : std::array<std::pair<std::string_view, std::string_view>, 10>{{{"Content-Length", "5"}, {"Transfer-Encoding", "chunked"}, {"Location", "/next"}, {"Content-Type", "text/plain"}, {"ETag", "\"abc\""}, {"Access-Control-Allow-Origin", "https://example.com"}, {"Server", "ruvia"}, {"Age", "1"}, {"Expires", "Sun, 06 Nov 1994 08:49:37 GMT"}, {"Retry-After", "5"}}}) {
         EXPECT_THROW(resp.header(name, val, http_response_header_mode::append), std::invalid_argument) << name;
     }
     EXPECT_NO_THROW(resp.header("Content-Length", "5"));
@@ -353,11 +353,12 @@ TEST(Ruvia, response_header_validation_injection_modes_and_control_lists) {
     EXPECT_NO_THROW(resp.header("Content-Type", "application/json; charset=utf-8"));
     EXPECT_EQ(resp.header("Content-Type"), "application/json; charset=utf-8");
 
-    for (const std::string_view bad : {"gzip;level=9", "bad coding", "gzip/deflate", "", ",gzip", "gzip,", "gzip,,br"}) {
+    for (const std::string_view bad : {"gzip;level=9", "bad coding", "gzip/deflate", ",gzip", "gzip,", "gzip,,br"}) {
         EXPECT_THROW(resp.header("Content-Encoding", bad), std::invalid_argument);
     }
-    for (const std::string_view ok : {"deflate", "gzip, br"}) {
-        EXPECT_NO_THROW(resp.header("Content-Encoding", ok));
+    for (const std::string_view ok : {"", "deflate", "gzip, br"}) {
+        resp.header("Content-Encoding", ok);
+        EXPECT_EQ(resp.header("Content-Encoding"), ok);
     }
 
     for (const std::string_view bad : {"Content-Length", "X-Checksum, bad field", ","}) {
@@ -367,7 +368,7 @@ TEST(Ruvia, response_header_validation_injection_modes_and_control_lists) {
     EXPECT_NO_THROW(resp.header("Trailer", "ETag, X-Checksum"));
     EXPECT_NO_THROW(resp.header("Trailer", "Server-Timing", http_response_header_mode::append));
 
-    for (const std::string_view bad : {"close,", ", Upgrade", "close;invalid", "", "Content-Length", "Date", "Trailer", "Authorization", "Cookie", "Range", "Forwarded", "X-Forwarded-For", "X-Forwarded-Proto", "close, X-Forwarded-Host"}) {
+    for (const std::string_view bad : {"close,", ", Upgrade", "close;invalid", "", "Content-Length", "Date", "Trailer", "Authorization", "Cookie", "Range", "Forwarded", "X-Forwarded-For", "X-Forwarded-Proto", "close, X-Forwarded-Host", "Accept-Charset", "Accept-Language", "Max-Forwards", "Age", "Expires", "Retry-After"}) {
         EXPECT_THROW(resp.header("Connection", bad), std::invalid_argument) << bad;
     }
     for (const std::string_view bad : {"websocket/", ", websocket", ""}) {
@@ -428,6 +429,41 @@ TEST(Ruvia, response_body_ownership_static_encoding_and_stream_status) {
     stream_resp.status(http_status::created);
     auto plan = ruvia::plan_http_response_stream_commit(ruvia::http1_framing_kind::chunked, ruvia::http_known_method::get, http_status::accepted, ruvia::http_response_trailer_intent::none);
     EXPECT_FALSE(ruvia::prepare_http_response_stream_head(std::move(stream_resp), std::move(plan)).has_value());
+}
+
+TEST(Ruvia, response_coding_only_discards_old_digests_on_success) {
+    for (const bool buffered : {false, true}) {
+        http_response response;
+        response.header("Content-Digest", "sha-256=:YWJj:");
+        response.header("content-DIGEST", "sha-512=:ZGVm:", http_response_header_mode::append);
+        response.header("cOntent-MD5", "YWJj");
+        response.header("Repr-Digest", "sha-256=:YWJj:");
+        response.header("Digest", "custom");
+        response.header("Want-Repr-Digest", "sha-256=1");
+        response.header("ETag", R"("original")");
+        response.header("Content-Length", "3");
+        response.body("abc");
+        EXPECT_THROW(response.replace_body_with_content_encoding("other", "bad;coding"), std::invalid_argument);
+        EXPECT_EQ(response.body(), "abc");
+        EXPECT_EQ(response.header("Content-Digest"), "sha-256=:YWJj:");
+        EXPECT_EQ(response.header("Repr-Digest"), "sha-256=:YWJj:");
+        // The coding itself can borrow a field about to be removed.
+        const auto coding = response.header("Digest").value();
+        if (buffered) {
+            response.replace_body_with_content_encoding("other", coding);
+            EXPECT_EQ(response.header("Content-Length"), "5");
+            EXPECT_EQ(response.body(), "other");
+        } else {
+            response.apply_content_encoding(coding);
+            EXPECT_FALSE(response.header("Content-Length"));
+        }
+        EXPECT_EQ(response.header("Content-Encoding"), "custom");
+        EXPECT_EQ(response.header("ETag"), R"(W/"original")");
+        EXPECT_EQ(response.header("Want-Repr-Digest"), "sha-256=1");
+        for (const auto name : {"Digest", "Content-MD5", "Content-Digest", "Repr-Digest"}) {
+            EXPECT_FALSE(response.header(name)) << name;
+        }
+    }
 }
 
 TEST(Ruvia, response_shared_body_preserves_storage_length_and_representation) {

@@ -20,7 +20,6 @@
 #include "ruvia/middleware.h"
 #include "ruvia/route_handler.h"
 #include "ruvia/routes.h"
-#include "ruvia/static_root.h"
 #include "ruvia/task.h"
 #include "ruvia/websocket.h"
 #include "ruvia/worker_ref.h"
@@ -29,8 +28,6 @@
 namespace ruvia {
 
 class request_stream;
-class http_client;
-class static_root_publisher;
 
 namespace detail {
 class router_state;
@@ -55,24 +52,11 @@ public:
     router(router&&) = delete;
     router& operator=(router&&) = delete;
 
-    // Assembles domain route declarations (`void(ruvia::routes&)`) onto this
-    // standalone worker-local router before freeze(). Callable multiple times;
-    // clear_routes() drops previously registered routes before freeze().
-    template <detail::route_configurator_callable fn_type>
-    router& routes(fn_type&& configure) & RUVIA_LIFETIMEBOUND {
-        auto&& ref = configure;
-        return apply_routes(detail::bind_route_configurator(ref));
-    }
-    router& clear_routes() & RUVIA_LIFETIMEBOUND;
-
     // Lend caller-owned per-worker state to the requests this router dispatches.
     template <typename state_type>
     router& bind_worker_state(state_type& state RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND {
         return add_worker_state(detail::worker_state_definition::borrow(state));
     }
-
-    router& set_static_root(static_root_publisher publisher) & RUVIA_LIFETIMEBOUND;
-    router& clear_static_root() & RUVIA_LIFETIMEBOUND;
 
     // Compiles the shared route/method/parameter/middleware engine and creates
     // this worker's controller and middleware instances once. Failure leaves
@@ -84,11 +68,12 @@ public:
 
 private:
     friend class dispatch_configuration<router>;
+    friend class borrowed_client_installer;
     friend struct detail::capability_host_access;
 
-    detail::router_state& editable_state();
     router& bind_erased_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) &;
-    router& apply_routes(route_configurator configure) &;
+    detail::router_state& editable_state();
+    [[nodiscard]] detail::route_collection stage_routes(route_configurator configure);
     void edit_configuration(function_ref<void(detail::app_configuration&)> edit);
 
     std::shared_ptr<detail::router_state> state_;

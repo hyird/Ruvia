@@ -211,10 +211,16 @@ TEST(Ruvia, http3_request_head_parses_connect_authority_and_validates_semantics)
     const wire_case cases[]{
         {{{":method", "GET"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/"}, {"host", "example.test"}}, true, true},
         {{{":method", "GET"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/"}, {"host", "other.test"}}, true, false},
+        {{{":method", "GET"}, {":scheme", "https"}, {":authority", "example.test:443"}, {":path", "/"}, {"host", "example.test"}}, true, false},
+        {{{":method", "GET"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/"}, {"host", "EXAMPLE.test"}}, true, false},
         {{{":method", "OPTIONS"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "*"}}, true, true},
         {{{":method", "GET"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "*"}}, true, false},
         {{{":method", "GET"}, {":scheme", "https"}, {":path", "/"}}, true, false},
         {{{":method", "GET"}, {":scheme", "https"}, {":path", "/"}, {"host", ""}}, true, false},
+        {{{":method", "GET"}, {":scheme", "custom"}, {":authority", "example.test"}, {":path", "relative"}}, true, false},
+        {{{":method", "GET"}, {":scheme", "custom"}, {":authority", "example.test"}, {":path", "//nested"}}, true, true},
+        {{{":method", "GET"}, {":scheme", "custom"}, {":authority", ""}, {":path", "/"}}, true, false},
+        {{{":method", "GET"}, {":scheme", "custom"}, {":path", "/"}, {"host", ""}}, true, false},
         {{{":method", "POST"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/upload"}, {"content-length", "5"}}, true, false},
         {{{":method", "POST"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/upload"}, {"content-length", "0"}}, true, true},
         {{{":method", "GET"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/"}, {"x-trace", "valid value"}}, true, true},
@@ -266,7 +272,7 @@ TEST(Ruvia, http3_connect_preserves_zero_length_and_rejects_fragmented_nonzero_o
     EXPECT_FALSE(log.names_message(0) || peers.server_.header_block_in_progress() || peers.server_.connection_error());
 
     obs.fields_.clear();
-    const auto fields = std::to_array<http3_wire_field>({{":method", "CONNECT"}, {":protocol", "connect-udp"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/tunnel"}, {"content-length", "00"}, {"capsule-protocol", "?1"}});
+    const auto fields = std::to_array<http3_wire_field>({{":method", "CONNECT"}, {":protocol", "example"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/tunnel"}, {"content-length", "00"}, {"x-tunnel", "demo"}});
     const auto accepted = receive_request(peers, fields, false, 4);
     ASSERT_TRUE(accepted.head_);
     EXPECT_EQ(accepted.head_->declared_content_length(), 0U);
@@ -278,6 +284,106 @@ TEST(Ruvia, http3_connect_preserves_zero_length_and_rejects_fragmented_nonzero_o
         EXPECT_EQ(obs.fields_[i + 1].name_, fields[i].name_);
         EXPECT_EQ(obs.fields_[i + 1].value_, fields[i].value_);
     }
+}
+
+TEST(Ruvia, http3_masque_requires_a_path_component_before_the_query) {
+    http3_peers peers({.enable_connect_protocol_ = true});
+    ASSERT_TRUE(peers.exchange_settings());
+    const auto invalid = std::to_array<http3_wire_field>({{":method", "CONNECT"}, {":protocol", "connect-udp"}, {":scheme", "custom"}, {":authority", "proxy.test"}, {":path", "?h=host&p=53"}});
+    EXPECT_TRUE(rejected(receive_request(peers, invalid, false), peers.server_));
+    ruvia::http_request_head_view request{.method_ = "CONNECT", .protocol_ = "connect-ip", .scheme_ = "custom", .authority_ = "proxy.test", .target_ = "?target=*"};
+    EXPECT_EQ(peers.client_.submit_request_head(4, request), ruvia::http_submit_status::invalid_message);
+    request.target_ = "/?target=*";
+    const auto head = peers.deliver_request_head(4, request);
+    ASSERT_TRUE(head);
+    EXPECT_EQ(head->path(), "/?target=*");
+}
+
+TEST(Ruvia, http3_capsule_tunnels_reject_content_fields_and_incompatible_success_codes) {
+    http3_peers peers({.enable_connect_protocol_ = true});
+    ASSERT_TRUE(peers.exchange_settings());
+    const auto invalid = std::to_array<http3_wire_field>({{":method", "CONNECT"}, {":protocol", "connect-udp"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/tunnel"}, {"content-length", "00"}});
+    EXPECT_TRUE(rejected(receive_request(peers, invalid, false), peers.server_));
+    constexpr std::array content{ruvia::http_header_view{"Content-Type", "application/octet-stream"}};
+    ruvia::http_request_head_view request{.method_ = "CONNECT", .protocol_ = "connect-udp", .authority_ = "proxy.test", .target_ = "/udp", .headers_ = content};
+    EXPECT_EQ(peers.client_.submit_request_head(4, request), ruvia::http_submit_status::invalid_message);
+    request.headers_ = std::span<const ruvia::http_header_view>{};
+    ASSERT_TRUE(peers.deliver_request_head(4, request));
+    for (auto status : {ruvia::http_status::no_content, ruvia::http_status::reset_content, ruvia::http_status::partial_content}) {
+        ruvia::http_response response;
+        response.status(status);
+        EXPECT_TRUE(rejected_with(peers.server_.submit_connect_response_head(4, response), ruvia::http_response_head_error::invalid_message));
+    }
+    ruvia::http_response response;
+    response.header("Content-Type", "text/plain");
+    EXPECT_TRUE(rejected_with(peers.server_.submit_connect_response_head(4, response), ruvia::http_response_head_error::invalid_message));
+    response.remove_header("Content-Type");
+    ASSERT_TRUE(peers.server_.submit_connect_response_head(4, response));
+    http3_event_log client;
+    ASSERT_TRUE(peers.to_client(client));
+    ASSERT_EQ(client.headers_.size(), 1U);
+    EXPECT_EQ(client.headers_.front().stream_id_, 4U);
+    ASSERT_TRUE(peers.deliver_request_head(8, request));
+    const auto wire = wire_headers({{":status", "200"}, {"content-type", "application/octet-stream"}});
+    EXPECT_EQ(receive_http3_wire_response(peers, 8, wire, false, client).status_, ruvia::http3_transport_status::accepted);
+    EXPECT_TRUE(has_local_message_error(client, 8));
+    EXPECT_FALSE(client.header(8));
+}
+
+TEST(Ruvia, http3_masque_failure_cancels_open_directions_but_not_other_capsule_requests) {
+    http3_peers peers({.enable_connect_protocol_ = true});
+    ASSERT_TRUE(peers.exchange_settings());
+    http3_event_log client;
+    ASSERT_TRUE(peers.deliver_request_head(0, {.method_ = "CONNECT", .protocol_ = "connect-ip", .authority_ = "proxy.test", .target_ = "/ip"}));
+    const auto wire = wire_headers({{":status", "103"}}) + wire_headers({{":status", "302"}}) + wire_data("late");
+    ASSERT_EQ(receive_http3_wire_response(peers, 0, wire, false, client).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(client.headers_.size(), 2U);
+    EXPECT_EQ(client.headers_.back().status_, ruvia::http_received_status{302});
+    EXPECT_TRUE(has_local_reset_pair(client, 0, ruvia::http3_error_code::request_cancelled));
+    EXPECT_TRUE(client.data(0).empty());
+    EXPECT_FALSE(client.ended(0));
+
+    client.clear();
+    ASSERT_TRUE(peers.deliver_request_head(4, {.method_ = "CONNECT", .protocol_ = "connect-udp", .authority_ = "proxy.test", .target_ = "/udp"}));
+    ASSERT_EQ(receive_http3_wire_response(peers, 4, wire_headers({{":status", "403"}}), true, client).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(client.transport_actions_.size(), 1U);
+    EXPECT_TRUE(has_local_cancel(client, 4, ruvia::http3_transport_action::reset_stream));
+
+    client.clear();
+    constexpr std::array fields{ruvia::http_header_view{"capsule-protocol", "?1"}};
+    ASSERT_TRUE(peers.deliver_request_head(8, {.method_ = "CONNECT", .protocol_ = "example", .authority_ = "proxy.test", .target_ = "/other", .headers_ = fields}));
+    ASSERT_EQ(receive_http3_wire_response(peers, 8, wire, true, client).status_, ruvia::http3_transport_status::accepted);
+    EXPECT_TRUE(client.transport_actions_.empty());
+    EXPECT_EQ(client.data(8), "late");
+    EXPECT_TRUE(client.ended(8));
+}
+
+TEST(Ruvia, http3_capsule_response_rejects_filtered_content_length_only_on_the_tunnel_stream) {
+    http3_peers peers({.enable_connect_protocol_ = true});
+    ASSERT_TRUE(peers.exchange_settings());
+    http3_event_log client;
+    for (const auto id : {0U, 4U}) {
+        const bool masque = id == 0;
+        ASSERT_TRUE(peers.deliver_request_head(id, {.method_ = "CONNECT", .protocol_ = masque ? "connect-udp" : "example", .authority_ = "proxy.test", .target_ = "/tunnel"}));
+        // The final response can be the first indication of Capsule Protocol.
+        const auto success = masque ? wire_headers({{":status", "200"}, {"content-length", "0"}})
+                                    : wire_headers({{":status", "200"}, {"content-length", "1"}, {"capsule-protocol", "?1"}});
+        const auto wire = wire_headers({{":status", "103"}}) + success + wire_data("x");
+        ASSERT_EQ(receive_http3_wire_response(peers, id, wire, false, client).status_, ruvia::http3_transport_status::accepted);
+        ASSERT_EQ(client.headers_.size(), 1U);
+        EXPECT_EQ(client.headers_.front().status_, ruvia::http_received_status{103});
+        EXPECT_TRUE(has_local_message_error(client, id));
+        EXPECT_TRUE(client.data(id).empty());
+        EXPECT_FALSE(peers.client_.connection_error());
+        client.clear();
+    }
+
+    // Ordinary CONNECT ignores the length rather than framing the tunnel with it.
+    ASSERT_TRUE(peers.deliver_request_head(8, {.method_ = "CONNECT", .authority_ = "proxy.test:443"}));
+    const auto plain = wire_headers({{":status", "200"}, {"content-length", "0"}}) + wire_data("ok");
+    ASSERT_EQ(receive_http3_wire_response(peers, 8, plain, true, client).status_, ruvia::http3_transport_status::accepted);
+    EXPECT_EQ(client.data(8), "ok");
+    EXPECT_TRUE(client.tunnel_ended(8));
 }
 
 TEST(Ruvia, http3_server_resets_only_the_stream_of_a_semantically_malformed_request) {
@@ -335,11 +441,66 @@ TEST(Ruvia, http3_request_head_plans_expectations_and_enforces_field_count_limit
     }
 }
 
+TEST(Ruvia, http3_http_targets_require_authority_or_nonempty_host_even_for_asterisk) {
+    http3_peers peers({.enable_connect_protocol_ = true});
+    ASSERT_TRUE(peers.exchange_settings());
+    constexpr std::array empty_host{ruvia::http_header_view{"Host", ""}};
+    constexpr std::array host{ruvia::http_header_view{"Host", "example.test"}};
+    EXPECT_EQ(peers.client_.submit_request_head(0, {.scheme_ = "custom", .authority_ = ""}), ruvia::http_submit_status::invalid_message);
+    EXPECT_EQ(peers.client_.submit_request_head(0, {.method_ = "CONNECT", .protocol_ = "example", .scheme_ = "custom"}), ruvia::http_submit_status::invalid_message);
+    ruvia::http_request_head_view options{.method_ = "OPTIONS", .target_ = "*"};
+    EXPECT_EQ(peers.client_.submit_request_head(0, options), ruvia::http_submit_status::invalid_message);
+    options.headers_ = empty_host;
+    EXPECT_EQ(peers.client_.submit_request_head(0, options), ruvia::http_submit_status::invalid_message);
+    options.headers_ = host;
+    options.authority_ = "example.test:443";
+    EXPECT_EQ(peers.client_.submit_request_head(0, options), ruvia::http_submit_status::invalid_message);
+    options.authority_.reset();
+    const auto asterisk = peers.deliver_request_head(0, options);
+    ASSERT_TRUE(asterisk);
+    EXPECT_EQ(asterisk->path(), "*");
+    EXPECT_EQ(asterisk->authority(), "example.test");
+    const auto regular = peers.deliver_request_head(4, {.headers_ = host});
+    ASSERT_TRUE(regular);
+    EXPECT_EQ(regular->authority(), "example.test");
+}
+
+TEST(Ruvia, http3_mandatory_websocket_uri_authority_is_not_generic_userinfo) {
+    http3_peers peers;
+    for (const std::string_view scheme : {"ws", "WsS"}) {
+        EXPECT_EQ(peers.client_.submit_request_head(0, {.scheme_ = scheme}), ruvia::http_submit_status::invalid_message);
+        EXPECT_EQ(peers.client_.submit_request_head(0, {.scheme_ = scheme, .authority_ = "user@example.test"}), ruvia::http_submit_status::invalid_message);
+    }
+    EXPECT_EQ(peers.client_.submit_request_head(0, {.scheme_ = "custom", .target_ = "//nested"}), ruvia::http_submit_status::invalid_message);
+    constexpr std::array host{ruvia::http_header_view{"host", "example.test"}};
+    const auto head = peers.deliver_request_head(0, {.scheme_ = "wss", .target_ = "//nested", .headers_ = host});
+    ASSERT_TRUE(head);
+    EXPECT_EQ(head->authority(), "example.test");
+    EXPECT_EQ(head->path(), "//nested");
+}
+
+TEST(Ruvia, http3_ftp_requires_a_host_in_authority_or_host) {
+    http3_peers peers;
+    EXPECT_EQ(peers.client_.submit_request_head(0, {.scheme_ = "FtP"}), ruvia::http_submit_status::invalid_message);
+    EXPECT_EQ(peers.client_.submit_request_head(0, {.scheme_ = "ftp", .authority_ = "user@:21"}), ruvia::http_submit_status::invalid_message);
+    constexpr std::array host{ruvia::http_header_view{"host", "example.test"}};
+    const auto head = peers.deliver_request_head(0, {.scheme_ = "ftp", .headers_ = host});
+    ASSERT_TRUE(head);
+    EXPECT_EQ(head->authority(), "example.test");
+
+    // nghttp3 excludes '@' on input; a URI with userinfo is still valid to send.
+    EXPECT_EQ(peers.client_.submit_request_head(4, {.scheme_ = "ftp", .authority_ = "user@example.test"}), ruvia::http_submit_status::accepted);
+    const auto bad = std::to_array<http3_wire_field>({{":method", "GET"}, {":authority", ":21"}, {":scheme", "FTP"}, {":path", "/"}});
+    EXPECT_FALSE(parses(bad, true));
+}
+
 TEST(Ruvia, http3_regular_request_submission_rejects_invalid_heads_without_consuming_stream_ids) {
     http3_peers peers;
     constexpr std::array forbidden{ruvia::http_header_view{"Connection", "close"}};
     constexpr std::array pseudo{ruvia::http_header_view{":path", "/injected"}};
-    const std::array<ruvia::http_request_head_view, 8> bad_heads{{
+    constexpr std::array unpaired{ruvia::http_header_view{"if-range", "\"unpaired\""}};
+    const std::array<ruvia::http_request_head_view, 9> bad_heads{{
+        {.authority_ = "example.test", .headers_ = unpaired},
         {.method_ = "GET\r\n", .authority_ = "example.test", .target_ = "/search?q=h3"},
         {.method_ = "CONNECT", .authority_ = "example.test", .target_ = "/search?q=h3"},
         {.scheme_ = "1https", .authority_ = "example.test", .target_ = "/search?q=h3"},
@@ -367,6 +528,20 @@ TEST(Ruvia, http3_regular_request_submission_rejects_invalid_heads_without_consu
     EXPECT_EQ(server.headers_[0].field("host"), "example.test");
     EXPECT_EQ(server.headers_[0].field("cookie"), "a=1; b=2");
     EXPECT_TRUE(server.ended(0));
+}
+
+TEST(Ruvia, http3_request_te_list_round_trips_with_exact_wire_budget) {
+    constexpr auto limit = std::string_view(":methodGET:schemehttps:authorityexample.test:path/tetrailers").size() + 5U * 32U;
+    http3_peers peers({.settings_ = {.max_field_section_size_ = limit}});
+    ASSERT_TRUE(peers.exchange_settings());
+    constexpr std::array mixed{ruvia::http_header_view{"TE", "trailers, gzip"}};
+    EXPECT_EQ(peers.client_.submit_request_head(0, {.authority_ = "example.test", .headers_ = mixed}), ruvia::http_submit_status::invalid_message);
+
+    constexpr std::array repeated{ruvia::http_header_view{"TE", "TRAILERS , trailers"}};
+    const auto head = peers.deliver_request_head(0, {.authority_ = "example.test", .headers_ = repeated});
+    ASSERT_TRUE(head);
+    const auto request = head->build_request();
+    EXPECT_EQ(request.header("te"), "trailers");
 }
 
 TEST(Ruvia, http3_all_request_head_forms_obey_peer_but_not_local_section_budgets) {
@@ -537,6 +712,25 @@ TEST(Ruvia, http3_extended_connect_negotiation_only_gates_its_own_tunnel_stream)
     ASSERT_EQ(peers.client_.finish_stream(tunnel_stream), ruvia::http_finish_status::accepted);
     ASSERT_TRUE(peers.to_server(server));
     EXPECT_TRUE(server.tunnel_ended(tunnel_stream));
+}
+
+TEST(Ruvia, http3_retired_request_ids_stay_used_without_blocking_out_of_order_requests) {
+    http3_peers peers;
+    ASSERT_TRUE(peers.exchange_settings());
+    http3_event_log server, client;
+    for (const auto id : {20U, 8U, 0U, 16U, 4U, 12U, 24U}) {
+        ASSERT_TRUE(peers.send_request(id, get_request_head, true, server));
+        ASSERT_TRUE(server.ended(id));
+        ASSERT_TRUE(submit_no_content_response(peers.server_, id));
+        ASSERT_TRUE(peers.to_client(client));
+        ASSERT_TRUE(client.ended(id));
+        ASSERT_EQ(peers.client_.close_stream(id, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
+        ASSERT_EQ(peers.server_.close_stream(id, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
+        EXPECT_EQ(peers.client_.submit_request_head(id, get_request_head), ruvia::http_submit_status::invalid_state);
+    }
+    server.clear();
+    ASSERT_TRUE(peers.to_server(server));
+    EXPECT_TRUE(server.headers_.empty());
 }
 
 TEST(Ruvia, http3_duplicate_request_preserves_live_upload_after_another_stream_retires) {

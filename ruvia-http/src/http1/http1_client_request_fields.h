@@ -1,10 +1,12 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string_view>
 
 #include "fields/http_field_kind.h"
 #include "fields/http_field_validation.h"
+#include "http1/http1_upgrade.h"
 #include "message/http_connection_fields.h"
 #include "ruvia/http1_client_request.h"
 #include "ruvia/http_field_syntax.h"
@@ -20,8 +22,8 @@
 namespace ruvia::detail {
 
 struct http1_client_request_field_facts final {
-    explicit http1_client_request_field_facts(http_request_field_source source) noexcept :
-        fields_(request_field_framing::http1, http_field_list_role::sender, source) {}
+    explicit http1_client_request_field_facts(http_request_field_source source, std::string_view method = "GET") noexcept :
+        fields_(request_field_framing::http1, http_field_list_role::sender, source, method) {}
 
     // The caller's fields, charged by the shared field-section rule.
     http_field_section_budget section_;
@@ -31,7 +33,12 @@ struct http1_client_request_field_facts final {
     std::string_view first_upgrade_value_{};
     std::size_t upgrade_value_bytes_{0};
     std::size_t upgrade_field_count_{0};
+    std::uint32_t known_bits_{0};
+    http1_upgrade_kinds offers_;
     bool has_te_{false};
+    bool has_cookie_{false};
+    bool has_cookie_value_{false};
+    bool join_cookies_{false};
     // The caller declared trailer fields; the writer requires chunked content.
     bool has_trailer_{false};
 };

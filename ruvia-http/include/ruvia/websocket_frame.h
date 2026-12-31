@@ -102,9 +102,18 @@ enum class websocket_frame_kind : std::uint8_t {
 enum class websocket_frame_masking : std::uint8_t { unmasked,
     masked };
 
+// Isolated frame readers need no message context. A connection knows whether
+// the next data frame must start a message or continue one (RFC 6455 §5.4).
+enum class websocket_next_data_frame : std::uint8_t { any,
+    first,
+    continuation };
+
 struct websocket_frame_read_options final {
     bool permessage_deflate_{false};
     websocket_frame_masking masking_{websocket_frame_masking::unmasked};
+    websocket_next_data_frame next_data_frame_{websocket_next_data_frame::any};
+    // Payload already received for the current message, excluding control frames.
+    std::size_t prior_payload_bytes_{0};
 };
 
 struct websocket_frame_header_options final {
@@ -113,7 +122,7 @@ struct websocket_frame_header_options final {
     websocket_frame_masking masking_{websocket_frame_masking::unmasked};
 };
 
-// Validated first-byte semantics. The raw continuation opcode is preserved as
+// Validated two-byte frame prefix. The raw continuation opcode is preserved as
 // its own kind instead of being normalized to Text plus an independent boolean;
 // compression is likewise admitted only where RFC 7692 permits RSV1.
 class websocket_frame_start final {
@@ -145,41 +154,20 @@ private:
 
 namespace detail {
 
-[[nodiscard]] constexpr bool is_invalid_websocket_raw_opcode(std::uint8_t raw_opcode) noexcept {
-    return (raw_opcode >= 0x3 && raw_opcode <= 0x7) || raw_opcode >= 0xB;
-}
-
-[[nodiscard]] constexpr bool is_invalid_websocket_control_frame(const websocket_frame_start& frame, std::uint64_t payload_size) noexcept {
-    return is_websocket_control_frame_kind(frame.kind()) && (!frame.final() || payload_size > 125);
-}
-
-[[nodiscard]] inline bool websocket_frame_length_exceeds_limit(std::uint64_t payload_size, protocol_byte_limit message_limit) noexcept {
-    if (payload_size > static_cast<std::uint64_t>((std::numeric_limits<std::size_t>::max)())) {
-        return true;
+[[nodiscard]] constexpr bool is_invalid_websocket_opcode(std::uint8_t opcode, bool rsv1, bool final) noexcept {
+    if (rsv1) {
+        return opcode != 0x1 && opcode != 0x2;
     }
-    return message_limit.exceeds(static_cast<std::size_t>(payload_size));
+    return (opcode >= 0x3 && opcode <= 0x7) || opcode >= 0xB || (!final && opcode >= 0x8);
 }
 
-// A control frame (Close/Ping/Pong) is capped at 125 bytes by RFC 6455 §5.5 and
-// is explicitly NOT subject to the per-message size limit, so only data frames
-// (Text/Binary/Continuation) are measured against max_message_bytes_.
-[[nodiscard]] inline bool websocket_frame_exceeds_message_limit(websocket_frame_kind kind, std::uint64_t payload_size, protocol_byte_limit message_limit) noexcept {
-    return !is_websocket_control_frame_kind(kind) && websocket_frame_length_exceeds_limit(payload_size, message_limit);
+// RFC 6455 §§5.5–5.5.1: a nonempty Close starts with a two-byte status.
+[[nodiscard]] constexpr bool is_invalid_websocket_control_frame(websocket_frame_kind kind, std::uint64_t payload_size) noexcept {
+    return (is_websocket_control_frame_kind(kind) && payload_size > 125) || (kind == websocket_frame_kind::close && payload_size == 1);
 }
 
 [[nodiscard]] constexpr std::uint16_t read_websocket_uint16(byte_view data) noexcept {
     return static_cast<std::uint16_t>((std::to_integer<std::uint16_t>(data[0]) << 8) | std::to_integer<std::uint16_t>(data[1]));
-}
-
-[[nodiscard]] constexpr tl::expected<std::uint64_t, websocket_protocol_failure> read_websocket_uint64(std::span<const std::byte, 8> data) noexcept {
-    if ((std::to_integer<unsigned int>(data[0]) & 0x80U) != 0) {
-        return tl::unexpected(websocket_protocol_failure::protocol_error);
-    }
-    std::uint64_t value = 0;
-    for (const std::byte byte : data) {
-        value = (value << 8) | std::to_integer<unsigned int>(byte);
-    }
-    return value;
 }
 
 }  // namespace detail
@@ -192,25 +180,34 @@ namespace detail {
     const auto second = std::to_integer<unsigned int>(second_byte);
     const auto raw_opcode = static_cast<std::uint8_t>(first & 0x0FU);
     const bool rsv1 = (first & 0x40U) != 0;
-    if ((first & 0x30U) != 0 || ((second & 0x80U) != 0) != (options.masking_ == websocket_frame_masking::masked) || detail::is_invalid_websocket_raw_opcode(raw_opcode)) {
+    const bool final = (first & 0x80U) != 0;
+    if ((first & 0x30U) != 0 || ((second & 0x80U) != 0) != (options.masking_ == websocket_frame_masking::masked) || (rsv1 && !options.permessage_deflate_) || detail::is_invalid_websocket_opcode(raw_opcode, rsv1, final)) {
         return std::nullopt;
     }
-    if (rsv1 && (!options.permessage_deflate_ || raw_opcode == 0 || raw_opcode >= 0x8)) {
+    // Control frames use the shortest length encoding; both extended
+    // markers already exceed their limit (RFC 6455 §§5.2, 5.5).
+    const auto kind = static_cast<websocket_frame_kind>(raw_opcode);
+    if (detail::is_invalid_websocket_control_frame(kind, second & 0x7FU)) {
         return std::nullopt;
     }
-    return websocket_frame_start(static_cast<websocket_frame_kind>(raw_opcode), (first & 0x80U) != 0, rsv1);
+    if (!is_websocket_control_frame_kind(kind) && options.next_data_frame_ != websocket_next_data_frame::any &&
+        (kind == websocket_frame_kind::continuation) != (options.next_data_frame_ == websocket_next_data_frame::continuation)) {
+        return std::nullopt;
+    }
+    return websocket_frame_start(kind, final, rsv1);
 }
 
 // Encodes a frame header without the masking key. When masking is selected,
 // the caller must append the 4-byte key and the masked payload.
 // `opcode_bits` is 0 for a continuation frame (RFC 6455 section 5.4).
-// Returns 0 when `output` is smaller than the required 2, 4 or 10 bytes.
+// Returns 0 without writing for invalid opcode/flags, an invalid payload
+// length, or fewer than the required 2, 4 or 10 bytes of output.
 [[nodiscard]] constexpr std::size_t encode_websocket_frame_header(mutable_byte_view output, std::uint8_t opcode_bits, std::size_t payload_size, websocket_frame_header_options options) noexcept {
     const std::size_t required = payload_size <= 125 ? 2 : (payload_size <= 0xFFFFU ? 4 : 10);
-    if (output.size() < required) {
+    if (output.size() < required || payload_size > (std::numeric_limits<std::int64_t>::max)() || detail::is_invalid_websocket_opcode(opcode_bits, options.rsv1_, options.final_) || detail::is_invalid_websocket_control_frame(static_cast<websocket_frame_kind>(opcode_bits), payload_size)) {
         return 0;
     }
-    output[0] = static_cast<std::byte>((options.final_ ? 0x80U : 0U) | (options.rsv1_ ? 0x40U : 0U) | (opcode_bits & 0x0FU));
+    output[0] = static_cast<std::byte>((options.final_ ? 0x80U : 0U) | (options.rsv1_ ? 0x40U : 0U) | opcode_bits);
     const auto mask_bit = options.masking_ == websocket_frame_masking::masked ? 0x80U : 0U;
     if (payload_size <= 125) {
         output[1] = static_cast<std::byte>(mask_bit | payload_size);

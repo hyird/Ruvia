@@ -24,6 +24,7 @@
 #include "file/response_file_async.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_response.h"
@@ -310,7 +311,7 @@ task<bool> response_file_source::fill_native(std::size_t bytes, bool completes_r
     };
     try {
         auto& reader = *reader_;
-        const auto guard = operation_abort_guard::bind<&native_reader::interrupt>(reader.abort_, io_.worker_, options, reader, "file response read");
+        const operation_abort_guard guard(io_.worker_, options, function_ref<void() noexcept>::from_member<&native_reader::interrupt>(reader), "file response read");
         reader.input_ = std::move(state_.input_);
         reader.buffer_ = std::move(state_.buffer_);
         auto* const output = reader.buffer_.prepare(bytes);

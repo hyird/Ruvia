@@ -317,6 +317,56 @@ TEST(Ruvia, http2_public_concurrency_limits_and_held_credit_capacity) {
     }
 }
 
+TEST(Ruvia, http2_upload_fin_does_not_release_capacity_before_response_end_headers) {
+    auto client = client_without_preface();
+    const auto settings = setting_payload(ruvia::http2_setting_id::max_concurrent_streams, 1) + setting_payload(ruvia::http2_setting_id::no_rfc7540_priorities, 1);
+    ASSERT_EQ(feed_wire(client, settings_frame(settings)), ruvia::http2_feed_status::accepted);
+    const auto id = client.submit_request_head({.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::streaming()}).value();
+    ASSERT_EQ(feed_wire(client, make_frame(ruvia::http2_frame_type::headers, flag_end_stream, id, status_block("200"))), ruvia::http2_feed_status::accepted);
+    ASSERT_EQ(client.finish_request(id), ruvia::http_finish_status::accepted);
+    (void)ruvia::test::drain_output(client);
+
+    const ruvia::http_request_head_view next{.authority_ = "example.test"};
+    EXPECT_EQ(client.available_request_streams(1), 0U);
+    EXPECT_TRUE(rejected_with(client.submit_request_head(next), ruvia::http_submit_status::peer_stream_limit_reached));
+    EXPECT_EQ(client.submit_priority_update(3, {}), ruvia::http_submit_status::peer_stream_limit_reached);
+    EXPECT_FALSE(client.wants_write());
+
+    const auto finished = feed_and_log(client, make_frame(ruvia::http2_frame_type::continuation, flag_end_headers, id, encode_headers({{"x-final", "ok"}})));
+    ASSERT_EQ(finished.log_.sequence_, "HE");
+    EXPECT_EQ(finished.log_.responses_.front().head_.header("x-final"), "ok");
+    EXPECT_EQ(client.available_request_streams(1), 1U);
+    ASSERT_EQ(client.submit_request_head(next), submission{3U});
+    EXPECT_TRUE(has_frame(take_frames(client), ruvia::http2_frame_type::headers, 3));
+}
+
+TEST(Ruvia, http2_fragmented_trailers_signal_end_before_message_completion) {
+    http2_pair peers;
+    const auto id = peers.send_request({.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::streaming()});
+    drain_events(peers.server_);
+    ASSERT_TRUE(peers.server_.submit_streaming_response_head(id, ruvia::http_response{}));
+    peers.to_client();
+    ASSERT_EQ(drain_log(peers.client_).sequence_, "H");
+
+    // RFC 9113 §6.2: CONTINUATION belongs to HEADERS, including for trailers.
+    const auto start = make_frame(ruvia::http2_frame_type::headers, flag_end_stream, id);
+    const auto end = make_frame(ruvia::http2_frame_type::continuation, flag_end_headers, id, encode_headers({{"x-final", "ok"}}));
+    for (auto* receiver : {&peers.client_, &peers.server_}) {
+        ASSERT_EQ(receiver->feed(start), ruvia::http2_feed_status::accepted);
+        EXPECT_EQ(receiver->stream_receive_status(id), ruvia::http2_stream_receive_status::ended);
+        EXPECT_FALSE(receiver->next_event());
+        if (receiver == &peers.client_) {
+            EXPECT_EQ(receiver->submit_priority_update(id, {}), ruvia::http_submit_status::closed);
+            EXPECT_FALSE(receiver->wants_write());
+        }
+        const auto finished = feed_and_log(*receiver, end);
+        ASSERT_EQ(finished.log_.sequence_, "E");
+        const auto& trailers = finished.log_.ends_.front().trailers_;
+        ASSERT_EQ(trailers.size(), 1U);
+        EXPECT_EQ(trailers[0].value(), "ok");
+    }
+}
+
 TEST(Ruvia, http2_public_lowered_peer_stream_limit_and_goaway_do_not_reopen) {
     // 1. Lowering peer max_concurrent_streams 2 -> 1 preserves open/half-closed streams; raising to 2 reopens.
     {
@@ -421,7 +471,7 @@ TEST(Ruvia, http2_public_request_fields_te_forwarding_and_capacity) {
     }
 
     // 3. Forwarded opaque values pass through HPACK across all 4 entry forms; hop-by-hop & duplicates stay rejected.
-    for (const auto& field : std::to_array<ruvia::http_header_view>({{"content-type", "not-a-media-type"}, {"origin", "https://example.test/path"}, {"content-encoding", ", gzip,, br,"}})) {
+    for (const auto& field : std::to_array<ruvia::http_header_view>({{"content-type", "not-a-media-type"}, {"origin", "https://example.test/path"}, {"content-encoding", ", gzip,, br,"}, {"if-range", "\"unpaired\""}})) {
         for (unsigned entry = 0; entry != 4; ++entry) {
             http2_pair peers;
             EXPECT_FALSE(submit_field_request(peers.client_, entry, std::span{&field, 1}, ruvia::http_request_field_source::generated).has_value());
@@ -442,6 +492,18 @@ TEST(Ruvia, http2_public_request_fields_te_forwarding_and_capacity) {
 }
 
 TEST(Ruvia, http2_public_options_trace_known_empty_and_opaque_metadata) {
+    for (const auto& field : std::to_array<ruvia::http_header_view>({{"Authorization", "Basic YQ=="}, {"proxy-authorization", "Bearer token"}, {"Cookie", "sid=1"}})) {
+        http2_pair peers;
+        ruvia::http_request_head_view trace{.method_ = "TRACE", .authority_ = "example.test", .headers_ = std::span{&field, 1}};
+        EXPECT_EQ(peers.client_.submit_request_head(trace), submission(tl::unexpect, ruvia::http_submit_status::invalid_message));
+        trace.field_source_ = ruvia::http_request_field_source::forwarded;
+        ASSERT_EQ(peers.client_.submit_request_head(trace), submission{1U});
+        peers.to_server();
+        const auto received = drain_log(peers.server_);
+        ASSERT_EQ(received.requests_.size(), 1U);
+        EXPECT_EQ(request_header(received.requests_.front(), field.name()), field.value());
+    }
+
     // 1. Forwarded OPTIONS body keeps missing Content-Type; TRACE with body rejected; TRACE/OPTIONS zero-length accepted.
     for (const auto content : {ruvia::http_request_content_plan::known_length(1), ruvia::http_request_content_plan::streaming(1), ruvia::http_request_content_plan::streaming()}) {
         http2_pair peers;

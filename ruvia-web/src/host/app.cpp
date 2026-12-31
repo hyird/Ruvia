@@ -6,8 +6,6 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
-#include <optional>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -17,7 +15,6 @@
 
 #include <openssl/ssl.h>
 
-#include "file/static_root_publisher.h"
 #include "host/app_state.h"
 #include "host/config_validation.h"
 #include "host/locked_vector_ops.h"
@@ -27,10 +24,6 @@
 #include "ruvia/detail/worker_capacity.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_server.h"
-#include "ruvia/middleware.h"
-#include "ruvia/request_stream.h"
-#include "ruvia/server_connection.h"
-#include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
 #include "server/connection/connection_lifecycle.h"
 #include "server/server_options.h"
@@ -164,7 +157,8 @@ web_worker_ref application::worker_for(std::string_view key) const {
 
 void application::request_stop() & noexcept {
     auto& state_value = *state_;
-    detail::app_runtime_graph* rollback = nullptr;
+    detail::app_runtime_graph* runtime = nullptr;
+    bool rollback = false;
     {
         std::lock_guard lock(state_value.mutex_);
         const auto request = state_value.lifecycle_.request_stop();
@@ -176,13 +170,17 @@ void application::request_stop() & noexcept {
         // rolls back a published runtime here instead; the control count pins
         // it against retirement while its stop callbacks run outside the lock,
         // where they may reenter the application.
-        if (request == detail::app_stop_request::startup && state_value.runtime_ != nullptr) {
-            rollback = state_value.runtime_.get();
+        if (state_value.runtime_ != nullptr) {
+            runtime = state_value.runtime_.get();
+            rollback = request == detail::app_stop_request::startup;
             ++state_value.runtime_controls_;
         }
     }
-    if (rollback != nullptr) {
-        detail::request_runtime_stop(*rollback);
+    if (runtime != nullptr) {
+        runtime->controls_.stopping_.request_stop();
+        if (rollback) {
+            detail::request_runtime_stop(*runtime);
+        }
         // Notify before unlocking: the woken run() owner retires the runtime
         // and may return, ending the application, as soon as the lock frees.
         std::lock_guard lock(state_value.mutex_);
@@ -230,24 +228,8 @@ application& append_app_hook_stopped(application& app, detail::app_state& state_
 
 }  // namespace
 
-application& application::set_static_root(static_root_publisher_config config) & {
-    require_stopped("cannot change document root while app is running");
-    detail::document_root_config_storage replacement(std::move(config));
-    std::optional<detail::document_root_config_storage> retired;
-    return detail::mutate_stopped_app(*this, *state_, "cannot change document root while app is running", [&replacement, &retired](detail::application_config& configuration) {
-        retired = std::exchange(configuration.document_root_config_, std::move(replacement));
-    });
-}
-
-application& application::clear_static_root() & {
-    std::optional<detail::document_root_config_storage> retired;
-    return detail::mutate_stopped_app(*this, *state_, "cannot change document root while app is running", [&retired](detail::application_config& configuration) {
-        retired = std::exchange(configuration.document_root_config_, std::nullopt);
-    });
-}
-
 // Every dispatch_configuration member funnels through this guard.
-void application::edit_configuration(function_ref<void(detail::app_configuration&)> edit) {
+void application::edit_configuration(function_ref<void(detail::app_configuration&)> edit) const {
     auto& state_value = *state_;
     std::lock_guard lock(state_value.mutex_);
     detail::ensure_app_not_running(state_value.lifecycle_.active(), "cannot change dispatch configuration while app is running");
@@ -282,27 +264,6 @@ application& application::load_dotenv(const std::filesystem::path& path, dotenv_
     };
     detail::load_dotenv_unlocked(state_value.mutex_, state_value.config_.env_, &path, options, ensure_stopped);
     return *this;
-}
-
-application& application::apply_routes(route_configurator configure) & {
-    require_stopped("cannot register routes while app is running");
-    if (!configure) {
-        throw std::invalid_argument("route configurator must not be empty");
-    }
-    detail::route_collection staged;
-    auto builder = detail::routes_access::make(staged);
-    configure(builder);
-    return detail::mutate_stopped_app(*this, *state_, "cannot register routes while app is running", [&staged](detail::application_config& configuration) {
-        configuration.routes_.merge_from(std::move(staged));
-    });
-}
-
-application& application::clear_routes() & {
-    detail::route_collection retired;
-    return detail::mutate_stopped_app(*this, *state_, "cannot clear routes while app is running", [&retired](detail::application_config& configuration) {
-        retired = std::move(configuration.routes_);
-        configuration.routes_.clear();
-    });
 }
 
 application& application::set_workers(application_worker_config config) & {
@@ -405,18 +366,6 @@ application& application::set_callbacks(http_server_callbacks callbacks) & {
 void application::require_stopped(const char* running_message) const {
     std::lock_guard lock(state_->mutex_);
     detail::ensure_app_not_running(state_->lifecycle_.active(), running_message);
-}
-
-worker_capability_catalog application::capabilities() const {
-    std::lock_guard lock(state_->mutex_);
-    detail::ensure_app_not_running(state_->lifecycle_.active(), "cannot configure capability while app is running");
-    return state_->config_.capability_extensions_;
-}
-
-bool application::try_set_capabilities(const worker_capability_catalog& expected, worker_capability_catalog replacement) & {
-    std::lock_guard lock(state_->mutex_);
-    detail::ensure_app_not_running(state_->lifecycle_.active(), "cannot configure capability while app is running");
-    return state_->config_.capability_extensions_.try_swap(expected, replacement);
 }
 
 }  // namespace ruvia

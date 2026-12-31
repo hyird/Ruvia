@@ -82,7 +82,9 @@ int main() {
                 },
             .precompress_gzip_ = true,
         };
-        // Document roots refresh every second by default. To tune the interval:
+        // Passing a config lets the application scan at startup and refresh
+        // every second. For caller-driven refresh, mount a static_root_publisher
+        // instead. To tune the application's interval:
         // .refresh_interval_ = std::chrono::milliseconds(500),
         // .precompress_gzip_ refresh-builds gzip variants for changed text assets.
         // Configure resident files through .static_options_.resident_max_bytes_

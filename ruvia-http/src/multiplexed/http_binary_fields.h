@@ -6,6 +6,7 @@
 #include <ctime>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string_view>
 
 #include "fields/http_field_kind.h"
@@ -53,7 +54,7 @@ public:
         const bool expect_continue = request.expectation_ == http_client_request_expectation::continue_;
         const auto length = plan.content_length();
         const auto pseudo_count = standard_connect ? 2U : 3U + static_cast<unsigned>(plan.authority_.has_value()) + static_cast<unsigned>(!plan.protocol_.empty());
-        fields_.reserve(pseudo_count + plan.offer_.size() + request.headers_.size() + static_cast<std::size_t>(expect_continue) + static_cast<std::size_t>(!length.empty()));
+        fields_.reserve(pseudo_count + plan.offer_.size() + request.headers_.size() + static_cast<std::size_t>(plan.emit_empty_host_) + static_cast<std::size_t>(expect_continue) + static_cast<std::size_t>(!length.empty()));
         add(":method", request.method_, no_copy_name_flag);
         if (!plan.protocol_.empty()) {
             add(":protocol", plan.protocol_, no_copy_name_flag);
@@ -67,11 +68,17 @@ public:
         if (!standard_connect) {
             add(":path", request.target_, no_copy_name_flag);
         }
+        if (plan.emit_empty_host_) {
+            add("host", {}, no_copy_name_flag);
+        }
         std::size_t index = 0;
         for (const auto& field : plan.offer_) {
             add_field(field.name(), field.value(), plan.names_.at(index++, field.name()));
         }
-        add_fields(request.headers_, plan.names_, index);
+        for (const auto& field : request.headers_) {
+            const auto& classification = plan.names_.at(index++, field.name());
+            add_field(field.name(), plan.wire_value(classification.kind_, field.value()), classification);
+        }
         if (expect_continue) {
             add("expect", http_continue_expectation_token, no_copy_name_flag);
         }
@@ -88,18 +95,21 @@ public:
         if (headers.size() > max_http_header_fields || !section_size.add(":status", status)) {
             return false;
         }
-        http_interim_response_sender_validator validator;
+        http_unframed_response_sender_validator validator;
         binary_field_names names;
         for (const auto& field : headers) {
-            const auto* classification = validator.validate(field.name(), field.value());
+            const auto* classification = validator.validate_interim(field.name(), field.value());
             if (!classification || classification->forbidden_in_binary_response() || !section_size.add(field.name(), field.value())) {
                 return false;
             }
             names.record(*classification);
         }
+        if (!validator.complete(headers)) {
+            return false;
+        }
         fields_.reserve(headers.size() + 1);
         add(":status", status, no_copy_name_flag);
-        add_fields(headers, names);
+        add_response_fields(headers, names, validator);
         return true;
     }
 
@@ -151,7 +161,8 @@ public:
                 continue;
             }
             const auto& field = bit == 0 ? classify_http_field_name(header.name()) : response_known_header(bit);
-            add_field(header.name(), header.value(), field);
+            const auto value = bit == response_header_last_modified ? response_last_modified_value(headers, header, date) : header.value();
+            add_field(header.name(), value, field);
         }
         if (!date.empty()) {
             add("date", date, no_copy_name_flag);
@@ -170,17 +181,19 @@ public:
         if (headers.size() > max_http_header_fields || !section_size.add(":status", "200") || (!subprotocol.empty() && !section_size.add("sec-websocket-protocol", subprotocol)) || (!extensions.empty() && !section_size.add("sec-websocket-extensions", extensions))) {
             return false;
         }
+        http_unframed_response_sender_validator validator;
         binary_field_names names;
-        bool has_date = false;
         for (const auto& field : headers) {
-            const auto& classification = validate_websocket_response_header(field);
+            const auto& classification = validate_websocket_response_header(field, validator);
             if (!section_size.add(field.name(), field.value())) {
                 return false;
             }
             names.record(classification);
-            has_date = has_date || classification.response_bit_ == response_header_date;
         }
-        const auto date = prepare_date(generated_date, has_date);
+        if (!validator.complete(headers)) {
+            throw std::invalid_argument("invalid WebSocket handshake response headers");
+        }
+        const auto date = prepare_date(generated_date, validator.has_date());
         const auto field_count = headers.size() + static_cast<std::size_t>(!date.empty()) + static_cast<std::size_t>(!subprotocol.empty()) + static_cast<std::size_t>(!extensions.empty());
         if (field_count > max_http_header_fields || (!date.empty() && !section_size.add("date", date))) {
             return false;
@@ -197,7 +210,7 @@ public:
         if (!extensions.empty()) {
             add("sec-websocket-extensions", extensions, no_copy_name_flag);
         }
-        add_fields(headers, names);
+        add_response_fields(headers, names, validator, date);
         return true;
     }
 
@@ -249,9 +262,10 @@ private:
         add(field.name_, value, flags);
     }
 
-    void add_fields(std::span<const http_header_view> fields, const binary_field_names& names, std::size_t index = 0) {
+    void add_response_fields(std::span<const http_header_view> fields, const binary_field_names& names, const http_unframed_response_sender_validator& validator, std::string_view date = {}) {
+        std::size_t index = 0;
         for (const auto& field : fields) {
-            add_field(field.name(), field.value(), names.at(index++, field.name()));
+            add_field(field.name(), validator.wire_value(field, date), names.at(index++, field.name()));
         }
     }
 

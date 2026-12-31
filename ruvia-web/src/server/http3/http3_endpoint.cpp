@@ -235,13 +235,22 @@ void http3_endpoint::receive(std::span<const std::byte> bytes, const asio::ip::u
     const auto* data = reinterpret_cast<const std::uint8_t*>(bytes.data());
     ngtcp2_version_cid header{};
     const auto decoded = ngtcp2_pkt_decode_version_cid(&header, data, bytes.size(), quic_routed_cid_bytes);
-    if ((decoded != 0 && decoded != NGTCP2_ERR_VERSION_NEGOTIATION) || header.dcidlen > NGTCP2_MAX_CIDLEN) {
+    const bool negotiate = decoded == NGTCP2_ERR_VERSION_NEGOTIATION;
+    if (decoded != 0 && !negotiate) {
+        return;
+    }
+    // A server ignores Version Negotiation packets (RFC 9368 §2.1).
+    // ngtcp2 also reports version zero for short headers.
+    if (header.version == 0 && (data[0] & 0x80U) != 0) {
         return;
     }
     const auto destination = std::span<const std::uint8_t>(header.dcid, header.dcidlen);
-    const auto key = http3_cid_key::from(destination);
-    if (open_) {
-        if (const auto found = connections_.find(key); found != connections_.end()) {
+    // Only supported versions and short headers can name a live connection.
+    // Never truncate an unknown version's up-to-255-byte CID to a v1/v2
+    // lookup key (RFC 9000 §§5.2.2, 17.2.1).
+    const auto key = negotiate ? std::nullopt : std::optional{http3_cid_key::from(destination)};
+    if (open_ && key) {
+        if (const auto found = connections_.find(*key); found != connections_.end()) {
             found->second->receive(bytes, remote, local, interface_index);
             return;
         }
@@ -259,8 +268,8 @@ void http3_endpoint::receive(std::span<const std::byte> bytes, const asio::ip::u
         if (!candidate_endpoint->open_) {
             continue;
         }
-        if (candidate_endpoint != this) {
-            if (const auto found = candidate_endpoint->connections_.find(key); found != candidate_endpoint->connections_.end()) {
+        if (candidate_endpoint != this && key) {
+            if (const auto found = candidate_endpoint->connections_.find(*key); found != candidate_endpoint->connections_.end()) {
                 found->second->receive(bytes, remote, local, interface_index);
                 return;
             }
@@ -311,7 +320,7 @@ void http3_endpoint::receive(std::span<const std::byte> bytes, const asio::ip::u
             return;
         }
     }
-    if (decoded == NGTCP2_ERR_VERSION_NEGOTIATION) {
+    if (negotiate) {
         if (bytes.size() >= min_initial_datagram_bytes && endpoint->admitting_) {
             if (const auto admission = services_.options_.connection_admission_) {
                 const connection_event event(services_.connection_ids_.next(), {to_ip_address(local.address()), port_number(local.port())}, {to_ip_address(remote.address()), port_number(remote.port())}, connection_carrier::quic);
@@ -487,16 +496,18 @@ bool http3_endpoint::consume_stateless_reset_budget() noexcept {
 }
 
 void http3_endpoint::send_stateless_reset(std::span<const std::uint8_t> destination_cid, std::size_t trigger_bytes, const asio::ip::udp::endpoint& remote, const asio::ip::udp::endpoint& local, std::uint32_t interface_index) noexcept {
-    constexpr std::size_t min_stateless_reset_bytes = 1 + NGTCP2_MIN_STATELESS_RESET_RANDLEN + NGTCP2_STATELESS_RESET_TOKENLEN;
+    constexpr std::size_t min_stateless_reset_bytes = NGTCP2_MIN_STATELESS_RESET_RANDLEN + NGTCP2_STATELESS_RESET_TOKENLEN;
     if (trigger_bytes <= min_stateless_reset_bytes || !consume_stateless_reset_budget()) {
         return;
     }
     const auto token = make_quic_stateless_reset_token(secret(), std::as_bytes(destination_cid));
-    std::array<std::byte, quic_routed_cid_bytes + 22 - quic_stateless_reset_token_bytes> random_bytes{};
+    // RFC 9000 §10.3: for triggers up to 43 bytes, send one byte less.
+    constexpr std::size_t packet_bytes = quic_routed_cid_bytes + 22;
+    std::array<std::byte, packet_bytes - quic_stateless_reset_token_bytes> random_bytes{};
     if (!token || !fill_random_bytes(random_bytes)) {
         return;
     }
-    std::array<std::byte, quic_routed_cid_bytes + 23> packet{};
+    std::array<std::byte, packet_bytes> packet{};
     const auto written = write_http3_quic_stateless_reset(*token, random_bytes, packet, trigger_bytes - 1);
     if (written != 0) {
         (void)send(remote, std::span<const std::byte>(packet.data(), written), local, interface_index);

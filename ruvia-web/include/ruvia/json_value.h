@@ -77,33 +77,18 @@ struct ruvia_json_object_traits<basic_json_token<true, borrowed>> final : std::t
 
 template <fixed_string discriminator, typename... case_types>
 struct tagged_variant_traits<tagged_variant<discriminator, case_types...>> final : std::true_type {
-    using alternatives_type = type_list<typename case_types::type...>;
+    static constexpr auto discriminator_field = discriminator;
 };
 
 template <model_property kind, fixed_string tag, typename... cases, typename... ancestors>
-inline constexpr bool contains_model_property<kind, tagged_variant<tag, cases...>, ancestors...> = (contains_model_property<kind, std::remove_cvref_t<typename cases::type>, ancestors...> || ...);
+inline constexpr bool contains_model_property<kind, tagged_variant<tag, cases...>, ancestors...> = kind == model_property::json_only || (contains_model_property<kind, std::remove_cvref_t<typename cases::type>, ancestors...> || ...);
 
 template <typename t_type>
 inline constexpr bool is_schema_json_leaf = is_model<t_type> || is_ruvia_enum<t_type> || is_tagged_variant<t_type>;
 
-template <typename t_type>
-[[nodiscard]] consteval bool contains_schema_json_type_fn() noexcept {
-    using value_type = std::remove_cvref_t<t_type>;
-    if constexpr (is_schema_json_leaf<value_type>) {
-        return true;
-    } else if constexpr (is_optional_v<value_type>) {
-        return contains_schema_json_type_fn<typename is_optional_type<value_type>::value_type>();
-    } else if constexpr (is_ruvia_array<value_type> || is_ruvia_boxed_array<value_type>) {
-        return contains_schema_json_type_fn<typename value_type::value_type>();
-    } else if constexpr (is_ruvia_map<value_type>) {
-        return contains_schema_json_type_fn<typename value_type::mapped_type>();
-    } else {
-        return false;
-    }
-}
-
-template <typename t_type>
-inline constexpr bool contains_schema_json_type = contains_schema_json_type_fn<t_type>();
+template <typename value_type>
+inline constexpr bool needs_model_finalization = contains_model_property<model_property::required_fields, value_type> ||
+    contains_model_property<model_property::defaults, value_type> || contains_model_property<model_property::rules, value_type>;
 
 template <typename t_type>
 struct json_schema_field_codec;
@@ -172,7 +157,7 @@ class indexed_json_cursor;
 class json_token_storage;
 struct json_token_options_access;
 
-class json_parse_budget final {
+class json_parse_budget final : public model_parse_budget {
 public:
     struct remaining_budget_tag final {};
     using unknown_field_filter_type = bool (*)(std::string_view) noexcept;
@@ -229,19 +214,13 @@ public:
         return coerce_scalars_;
     }
 
-    [[nodiscard]] bool consume_bytes(std::size_t bytes_value) noexcept;
     [[nodiscard]] bool consume_owned_text(std::size_t bytes, json_text_charge charge = json_text_charge::once, bool first_chunk = true) noexcept;
     [[nodiscard]] std::optional<json_string_token> parse_string(std::string_view& input, std::string& decoded, json_text_charge charge = json_text_charge::once);
     [[nodiscard]] std::optional<json_string_token> parse_member_prefix(std::string_view& input, std::string& decoded);
-    [[nodiscard]] bool consume_element() noexcept;
-    [[nodiscard]] bool consume_elements(std::size_t count) noexcept;
-    [[nodiscard]] bool consume_scanned_token() noexcept;
-    [[nodiscard]] bool consume_scanned_tokens(std::size_t count) noexcept;
 
     template <typename collection_type>
     [[nodiscard]] bool consume_collection_items(std::size_t count = 1) noexcept {
-        using item_type = typename collection_type::value_type;
-        constexpr auto item_bytes = is_ruvia_map<collection_type> ? 2 * sizeof(item_type) : 4 * (sizeof(item_type) + sizeof(item_type*));
+        constexpr auto item_bytes = model_collection_item_bytes<collection_type>;
         if (count > elements_ || count > bytes_ / item_bytes) {
             exhausted_ = true;
             return false;
@@ -274,10 +253,6 @@ public:
         return true;
     }
 
-    [[nodiscard]] bool exhausted() const noexcept {
-        return exhausted_;
-    }
-
     [[nodiscard]] std::size_t element_checkpoint() const noexcept {
         return elements_;
     }
@@ -292,13 +267,10 @@ public:
     [[nodiscard]] bool skip_value(std::string_view& input, std::size_t depth) noexcept;
     // An indexed subtree already passed the depth limit when it was scanned.
     [[nodiscard]] bool skip_value(const indexed_json_cursor& cursor, std::size_t) noexcept;
+    [[nodiscard]] std::optional<std::string> read_raw_value(std::string_view& input, std::size_t depth);
+    [[nodiscard]] std::optional<std::string> read_raw_value(const indexed_json_cursor& cursor, std::size_t depth);
 
 private:
-    std::size_t elements_;
-    std::size_t bytes_;
-    std::size_t scanned_tokens_;
-    bool exhausted_{false};
-    bool reject_unknown_fields_;
     bool reject_duplicate_keys_;
     bool coerce_scalars_;
     bool has_recorded_issues_{false};
@@ -996,17 +968,11 @@ struct json_token_options_access final {
     }
 };
 
-struct json_discriminator final {
-    std::string_view name_;
-    std::string_view tag_;
-};
+[[nodiscard]] json_token_storage index_raw_json(std::string_view raw);
 
 struct model_json_access final {
     template <typename model_type, typename output_type>
     static void append(output_type& output, const model_type& model);
-
-    template <typename model_type, typename output_type, typename member_observer_type = std::nullptr_t>
-    static void append_members_only(output_type& output, const model_type& model, std::optional<json_discriminator> discriminator = {}, member_observer_type&& on_member = nullptr);
 };
 
 template <typename output_type, typename sequence_type, typename write_type>
@@ -1075,10 +1041,8 @@ void append_json_value(output_type& output, const value_type& value) {
         } else {
             output.append_binary(byte_view(value), bin_encoding);
         }
-    } else if constexpr (is_model<t_type>) {
+    } else if constexpr (json_object_model<t_type>) {
         model_json_access::append(output, value);
-    } else if constexpr (is_tagged_variant<t_type>) {
-        value.append_json(output);
     } else if constexpr (is_ruvia_json_value<t_type> || is_ruvia_json_object<t_type>) {
         if constexpr (std::same_as<output_type, json_indexing_wire_sink>) {
             output.append_indexed_token(json_token_options_access::storage(value), is_ruvia_json_object<t_type> ? json_node_kind::object : json_node_kind::null);
@@ -1090,7 +1054,13 @@ void append_json_value(output_type& output, const value_type& value) {
             append_json_value<typename t_type::value_type, bin_encoding>(output, item);
         });
     } else if constexpr (model_output_traits<t_type>::value) {
-        model_output_traits<t_type>::append(output, value);
+        model_output_traits<t_type>::visit(value, [&output](const auto& item) {
+            append_json_value(output, item);
+        }, [&output](const auto& items, const auto& project) {
+            append_json_sequence(output, items, [&](const auto& item) {
+                append_json_value(output, project(item));
+            });
+        });
     } else if constexpr (is_ruvia_map<t_type>) {
         append_json_map(output, value);
     } else {
@@ -1182,7 +1152,7 @@ template <typename collection_type, bytes_encoding bin_encoding, typename input_
             }
             const model_path path(budget.path(), key);
             const json_parse_budget::path_scope scope(budget, path);
-            const auto position = model_collection_parse_access<collection_type>::prepare_map_key(value, key);
+            const auto position = model_value_factory::prepare_map_key(value, key);
             if (position.index_ != value.size()) {
                 if (!budget.has_issue_sink() || !budget.skip_value(child, depth + 1)) {
                     return false;
@@ -1202,7 +1172,7 @@ template <typename collection_type, bytes_encoding bin_encoding, typename input_
             if (!budget.consume_owned_text(key.size())) {
                 return false;
             }
-            model_collection_parse_access<collection_type>::emplace_parsed_map_new(value, key, std::move(*element), position);
+            model_value_factory::emplace_parsed_map_new(value, key, std::move(*element), position);
             return true;
         };
         if (!visit_json_members(input, depth, budget, read_entry)) {
@@ -1225,7 +1195,7 @@ template <typename collection_type, bytes_encoding bin_encoding, typename input_
                 return recover_invalid_json_element(child, depth + 1, budget, checkpoint, inner_issue, expected_type_name<element_type, bin_encoding>());
             }
             any_issue = any_issue || inner_issue;
-            model_collection_parse_access<collection_type>::emplace_parsed(value, std::move(*element));
+            model_value_factory::emplace_parsed(value, std::move(*element));
             return true;
         };
         if constexpr (indexed) {
@@ -1465,13 +1435,36 @@ template <typename field_type, bytes_encoding bin_encoding, bool allow_stringifi
     }
 }
 
+template <typename input_type>
+[[nodiscard]] bool consume_json_null(input_type& input) noexcept {
+    if constexpr (std::same_as<input_type, std::string_view>) {
+        return consume_json_literal(input, "null");
+    } else {
+        return input.kind() == json_node_kind::null;
+    }
+}
+
 template <typename t_type, bytes_encoding bin_encoding, bool allow_stringified_int64, typename input_type>
 [[nodiscard]] std::optional<t_type> parse_json_value(input_type& input, std::size_t depth, json_parse_budget& budget, bool* element_had_issue) {
     using field_type = std::remove_cvref_t<t_type>;
     if (depth > max_json_depth || budget.exhausted()) {
         return std::nullopt;
     }
-    if constexpr (is_ruvia_json_value<field_type> || is_ruvia_json_object<field_type>) {
+    if constexpr (is_optional_v<field_type>) {
+        // A nullable element is a single token, not a wrapper node.
+        if (consume_json_null(input)) {
+            if (!budget.consume_scanned_token()) {
+                return std::nullopt;
+            }
+            return std::optional<field_type>(std::in_place);
+        }
+        using inner_type = typename field_type::value_type;
+        auto value = parse_json_value<inner_type, bin_encoding, allow_stringified_int64>(input, depth, budget, element_had_issue);
+        if (!value) {
+            return std::nullopt;
+        }
+        return std::optional<field_type>(std::in_place, std::move(*value));
+    } else if constexpr (is_ruvia_json_value<field_type> || is_ruvia_json_object<field_type>) {
         return parse_dynamic_json_token<field_type>(input, depth, budget);
     } else {
         if (!budget.consume_scanned_token()) {
@@ -1525,8 +1518,8 @@ template <typename t_type>
     if (!value || had_issues) {
         return std::nullopt;
     }
-    if constexpr (contains_schema_json_type<t_type>) {
-        if (!json_schema_validation_codec<std::remove_cvref_t<t_type>>::valid(*value)) {
+    if constexpr (needs_model_finalization<std::remove_cvref_t<t_type>>) {
+        if (!json_schema_validation_codec<std::remove_cvref_t<t_type>>::finish(*value)) {
             return std::nullopt;
         }
     }

@@ -95,7 +95,6 @@ public:
     void set_cookie(set_cookie_options options);
 
 private:
-    friend class context;
     friend class context_response;
     friend struct detail::context_access;
     explicit context_response_editor(context& owner) noexcept :

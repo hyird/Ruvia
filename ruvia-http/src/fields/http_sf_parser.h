@@ -67,16 +67,16 @@ public:
     [[nodiscard]] bool member(http_sf_value& value, bool retain_text = false);
 
 private:
-    static constexpr std::size_t max_members_ = 256;
-    static constexpr std::size_t max_parameters_ = 64;
+    // RFC 9651 §§3.1.1, 3.1.2, 3.2: each container has its own limit.
+    static constexpr std::size_t max_dictionary_members_ = 1024;
+    static constexpr std::size_t max_inner_list_members_ = 256;
+    static constexpr std::size_t max_parameters_ = 256;
 
     void advance() noexcept;
     void advance_contiguous(std::size_t count) noexcept;
     [[nodiscard]] bool select_next(std::string_view& value) noexcept;
     void normalize() noexcept;
-    [[nodiscard]] bool consume_member() noexcept;
     [[nodiscard]] std::string_view read_key() noexcept;
-    [[nodiscard]] bool parse_item(http_sf_value& value, bool retain_text, bool count_member);
     [[nodiscard]] bool parse_string(http_sf_value& value, bool retain_text);
     [[nodiscard]] bool parse_byte_sequence() noexcept;
     [[nodiscard]] bool parse_number_or_date(http_sf_value& value, bool is_date) noexcept;
@@ -88,10 +88,8 @@ private:
     std::string_view field_name_{};
     std::string_view remaining_{};
     std::string_view pending_{};
-    std::size_t member_count_{0};
-    std::size_t parameter_count_{0};
+    std::size_t dictionary_members_{0};
     bool separator_{false};
-    bool pending_dict_member_{false};
 };
 
 }  // namespace ruvia::detail

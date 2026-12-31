@@ -29,7 +29,6 @@
 #include "ruvia/routes.h"
 #include "ruvia/server_connection.h"
 #include "ruvia/server_observation.h"
-#include "ruvia/static_root.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/web_worker.h"
@@ -96,15 +95,6 @@ public:
     application& set_env(ruvia::env environment) & RUVIA_LIFETIMEBOUND;
     application& load_dotenv(dotenv_options options = {}) & RUVIA_LIFETIMEBOUND;
     application& load_dotenv(const std::filesystem::path& path, dotenv_options options = {}) & RUVIA_LIFETIMEBOUND;
-    // Assembles domain route declarations (`void(ruvia::routes&)`) into this
-    // application before run(). Callable multiple times to compose route
-    // modules; clear_routes() drops previously registered routes while stopped.
-    template <detail::route_configurator_callable fn_type>
-    application& routes(fn_type&& configure) & RUVIA_LIFETIMEBOUND {
-        auto&& ref = configure;
-        return apply_routes(detail::bind_route_configurator(ref));
-    }
-    application& clear_routes() & RUVIA_LIFETIMEBOUND;
     // Validated as one unit; a stopped app only, like every setter below.
     application& set_workers(application_worker_config config) & RUVIA_LIFETIMEBOUND;
     application& set_server_config(server_config config) & RUVIA_LIFETIMEBOUND;
@@ -116,8 +106,6 @@ public:
     application& append_listener(listen_config config) & RUVIA_LIFETIMEBOUND;
     application& set_listeners(argument_list<listen_config> configs) & RUVIA_LIFETIMEBOUND;
     application& clear_listeners() & RUVIA_LIFETIMEBOUND;
-    application& set_static_root(static_root_publisher_config config) & RUVIA_LIFETIMEBOUND;
-    application& clear_static_root() & RUVIA_LIFETIMEBOUND;
     // Configures the process-wide ordinary-thread pool every worker's event
     // loop borrows for worker_services_access::run_blocking(), file reads, large
     // buffered-response compression, static-root refreshes and the DNS
@@ -126,7 +114,7 @@ public:
     // reports blocking_status::unavailable, buffered responses above
     // sync_bytes_ stay identity (or 406 when identity is refused), a file
     // response is answered with 503 before its head instead of blocking a
-    // worker on file I/O, and run() fails for a static root or for a
+    // worker on file I/O, and run() fails for automatic root refresh or a
     // registered client whose host is not an IP literal. On
     // Windows plain TCP a single file range above 16 KiB still leaves through
     // TransmitFile, which needs no pool. run() starts the threads before the
@@ -209,11 +197,8 @@ private:
     friend struct detail::capability_host_access;
 
     // The dispatch_configuration guard: the app lock, and a stopped app.
-    application& apply_routes(route_configurator configure) &;
-    void edit_configuration(function_ref<void(detail::app_configuration&)> edit);
+    void edit_configuration(function_ref<void(detail::app_configuration&)> edit) const;
     void require_stopped(const char* running_message = "cannot configure capability while app is running") const;
-    [[nodiscard]] worker_capability_catalog capabilities() const;
-    [[nodiscard]] bool try_set_capabilities(const worker_capability_catalog& expected, worker_capability_catalog replacement) &;
 
     struct activation;
     static application& instance();

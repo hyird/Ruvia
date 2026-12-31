@@ -314,6 +314,85 @@ TEST(Ruvia, multipart_disposition_quoting_case_utf8_and_filename_star) {
     expect_both_parsers(case_wire, make_options("form"), case_parts);
 }
 
+TEST(Ruvia, multipart_transfer_encoding_requires_one_mechanism_and_preserves_wire_bytes) {
+    const auto options = make_options("b");
+    constexpr std::string_view wire =
+        "--b\r\nContent-Disposition: form-data;\r\n name=file\r\nContent-Type: text/plain;\r\n charset=utf-8\r\nContent-Transfer-Encoding: (legacy)\r\n Base64 (data)\r\n\r\naGk=\r\n"
+        "--b\r\nContent-Disposition: form-data; name=other\r\nContent-Transfer-Encoding: x-custom\r\n\r\nraw\r\n"
+        "--b\r\nContent-Disposition: form-data; name=opaque\r\nContent-Transfer-Encoding: (custom) X-Pack\r\nContent-Type: text/plain;\r\n charset=utf-8\r\n\r\nbytes\r\n--b--\r\n";
+    expect_both_parsers(wire, options, std::array{expected_part{"file", "aGk=", std::nullopt, "text/plain; charset=utf-8"}, expected_part{"other", "raw", std::nullopt, "application/octet-stream"}, expected_part{"opaque", "bytes", std::nullopt, "application/octet-stream"}});
+
+    for (const std::string_view value : {"", "(comment)", "binary, 8bit", "base64; x=1", "quoted-\r\n printable", "binary\r\ncontent-transfer-encoding: 7bit"}) {
+        SCOPED_TRACE(value);
+        expect_both_fail("--b\r\nContent-Disposition: form-data; name=file\r\nContent-Transfer-Encoding: " + std::string(value) + "\r\n\r\nraw\r\n--b--\r\n", options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
+    }
+}
+
+TEST(Ruvia, multipart_unknown_transfer_encoding_ignores_nested_boundary_semantics) {
+    const auto options = make_options("outer");
+    constexpr std::string_view wire =
+        "--outer\r\nContent-Disposition: form-data; name=one\r\nContent-Type: multipart/mixed\r\nContent-Transfer-Encoding: x-pack\r\n\r\nencoded\r\n"
+        "--outer\r\nContent-Disposition: form-data; name=two\r\nContent-Transfer-Encoding: x-pack\r\nContent-Type: multipart/mixed;\r\n boundary=outer\r\n\r\nbytes\r\n--outer--\r\n";
+    expect_both_parsers(wire, options, std::array{expected_part{"one", "encoded", std::nullopt, "application/octet-stream"}, expected_part{"two", "bytes", std::nullopt, "application/octet-stream"}});
+
+    expect_both_fail("--outer\r\nContent-Disposition: form-data; name=file\r\nContent-Transfer-Encoding: x-pack\r\nContent-Type: multipart/mixed; boundary=\r\n\r\nbytes\r\n--outer--\r\n", options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
+}
+
+TEST(Ruvia, multipart_composite_media_types_constrain_transfer_encoding) {
+    const auto options = make_options("outer");
+    for (const std::string_view headers : {"Content-Transfer-Encoding: base64\r\nContent-Type: MultiPart (files) /\r\n mixed; boundary=inner", "Content-Type: message/rfc822\r\nContent-Transfer-Encoding: quoted-printable", "Content-Type: message/partial; id=x; number=1; total=2\r\nContent-Transfer-Encoding: binary", "Content-Type: message/external-body; access-type=local-file; name=x\r\nContent-Transfer-Encoding: 8bit"}) {
+        SCOPED_TRACE(headers);
+        expect_both_fail("--outer\r\nContent-Disposition: form-data; name=file\r\n" + std::string(headers) + "\r\n\r\ndata\r\n--outer--\r\n", options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
+    }
+
+    constexpr std::string_view wire =
+        "--outer\r\nContent-Disposition: form-data; name=files\r\nContent-Transfer-Encoding: (raw)\r\n BiNaRy\r\nContent-Type: multipart/mixed; boundary=inner\r\n\r\n"
+        "--inner\r\n\r\ndata\r\n--inner--\r\n"
+        "--outer\r\nContent-Disposition: form-data; name=mail\r\nContent-Type: message/global\r\nContent-Transfer-Encoding: base64\r\n\r\naGk=\r\n--outer--\r\n";
+    expect_both_parsers(wire, options, std::array{expected_part{"files", "--inner\r\n\r\ndata\r\n--inner--", std::nullopt, "multipart/mixed; boundary=inner"}, expected_part{"mail", "aGk=", std::nullopt, "message/global"}});
+}
+
+TEST(Ruvia, multipart_message_transfer_encoding_depends_on_subtype) {
+    const auto options = make_options("b");
+    const auto wire = [](std::string_view type, std::string_view encoding) {
+        std::string result = "--b\r\nContent-Disposition: form-data; name=message\r\nContent-Type: ";
+        result.append(type).append("\r\nContent-Transfer-Encoding: ").append(encoding).append("\r\n\r\ndata\r\n--b--\r\n");
+        return result;
+    };
+    const auto check = [&](std::string_view type, std::string_view allowed, std::string_view forbidden) {
+        SCOPED_TRACE(type);
+        expect_both_parsers(wire(type, allowed), options, std::array{expected_part{"message", "data", std::nullopt, type}});
+        expect_both_fail(wire(type, forbidden), options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
+    };
+    check("Message (request) / HTTP; version=1.1", "7bit", "base64");
+    check("message/bhttp", "8bit", "7bit");
+    check("message/bhttp", "binary", "quoted-printable");
+    for (const auto type : {"message/delivery-status", "message/tracking-status", "message/feedback-report", "message/disposition-notification"}) {
+        check(type, "7bit", "8bit");
+    }
+    check("message/global-delivery-status", "8bit", "7bit");
+    check("message/global-disposition-notification", "quoted-printable", "binary");
+    expect_both_parsers(wire("application/http", "base64"), options, std::array{expected_part{"message", "data", std::nullopt, "application/http"}});
+    expect_both_parsers(wire("message/http", "x-custom"), options, std::array{expected_part{"message", "data", std::nullopt, "application/octet-stream"}});
+}
+
+TEST(Ruvia, multipart_nested_media_type_requires_a_distinct_valid_boundary) {
+    const auto options = make_options("outer");
+    constexpr std::string_view start = "--outer\r\nContent-Disposition: form-data; name=files\r\nContent-Type: ";
+    for (const std::string_view type : {"multipart/mixed", "multipart/alternative; charset=utf-8", "multipart/mixed; boundary=\"\"", "multipart/mixed; boundary=\"inner \"", "multipart/mixed; boundary={inner}", "multipart/mixed; boundary=outer", "multipart/mixed; boundary=\"out\\er:child\"", "multipart/mixed; boundary=01234567890123456789012345678901234567890123456789012345678901234567890"}) {
+        SCOPED_TRACE(type);
+        std::string wire(start);
+        wire.append(type).append("\r\n\r\nopaque\r\n--outer--\r\n");
+        expect_both_fail(wire, options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
+    }
+
+    // MIME comments and folds are allowed, and boundary comparison is case-sensitive.
+    constexpr std::string_view nested = "--Outer:child\r\n\r\nbytes\r\n--Outer:child--";
+    std::string wire(start);
+    wire.append("MultiPart (files) / mixed;\r\n BoUnDaRy (id) = \"Outer\\:child\"\r\n\r\n").append(nested).append("\r\n--outer--\r\n");
+    expect_both_parsers(wire, options, std::array{expected_part{"files", nested, std::nullopt, "MultiPart (files) / mixed; BoUnDaRy (id) = \"Outer\\:child\""}});
+}
+
 TEST(Ruvia, multipart_preserves_nested_payload_and_borrowed_views) {
     constexpr std::string_view nested =
         "--inner\r\nContent-Disposition: attachment; filename=one.txt\r\nContent-Type: text/plain\r\n\r\nfirst\r\n"
@@ -341,11 +420,12 @@ TEST(Ruvia, multipart_preserves_nested_payload_and_borrowed_views) {
 }
 
 TEST(Ruvia, multipart_rejects_malformed_headers_and_invalid_delimiters) {
+    expect_both_fail("--b\r\n\r\nvalue\r\n--b--\r\n", make_options("b"), http_status::bad_request, {}, "multipart_invalid_content_disposition", true);
     for (const std::string_view header : {"Content-Disposition: form-data; name=\"unterminated", "Content-Disposition: form-data; name=unquoted value", "Content-Disposition: form-data; name=field; name=shadow", "Content-Disposition: form-data; name=field; filename=a; filename=b", "Content-Disposition: form-data; name=field; x=one; X=two", "Content-Disposition: form-data; name=field; broken", "Content-Disposition: form-data; name=field\r\n filename=shadow.txt", "Content-Disposition: form-data; name=field\r\nContent-Disposition: form-data; name=shadow"}) {
         SCOPED_TRACE(header);
         expect_both_fail("--BOUNDARY\r\n" + std::string(header) + "\r\n\r\nvalue\r\n--BOUNDARY--\r\n", make_options("BOUNDARY"), http_status::bad_request, "invalid multipart content disposition");
     }
-    for (const std::string_view header : {"Broken-Line\r\nContent-Disposition: form-data; name=field", " Content-Disposition: form-data; name=field", "Content-Disposition : form-data; name=field", "Content-Disposition: form-data; name=field\r\nContent-Type: text/plain\r\nContent-Type: application/json", "Content-Disposition: form-data; name=field\r\nContent-Type: text/plain; charset=utf-8 (unterminated", "Content-Disposition: form-data; name=field\r\nContent-Type: text/pl (not token text) ain", "Content-Disposition: form-data; name=field\r\nContent-Type: text/plain; charset=utf-8 (comment); CHARSET=ascii"}) {
+    for (const std::string_view header : {"Broken-Line\r\nContent-Disposition: form-data; name=field", " Content-Disposition: form-data; name=field", "Content- Disposition: form-data; name=field", "Content-Disposition: form-data; name=field\r\nContent-Type: text/plain\r\nContent-Type \t: application/json", "Content-Disposition: form-data; name=field\r\nContent-Type: text/plain; charset=utf-8 (unterminated", "Content-Disposition: form-data; name=field\r\nContent-Type: text/pl (not token text) ain", "Content-Disposition: form-data; name=field\r\nContent-Type: text/plain; charset=utf-8 (comment); CHARSET=ascii"}) {
         SCOPED_TRACE(header);
         expect_both_fail("--BOUNDARY\r\n" + std::string(header) + "\r\n\r\nvalue\r\n--BOUNDARY--\r\n", make_options("BOUNDARY"), http_status::bad_request, "invalid multipart part headers");
     }
@@ -353,6 +433,15 @@ TEST(Ruvia, multipart_rejects_malformed_headers_and_invalid_delimiters) {
         SCOPED_TRACE(bad_delim);
         expect_both_fail(bad_delim, make_options("b"), http_status::bad_request, {}, "multipart_invalid_delimiter");
     }
+}
+
+TEST(Ruvia, multipart_requires_a_part_and_reserves_boundary_prefixes_in_headers) {
+    const auto options = make_options("b");
+    for (const std::string_view wire : {"--b--", "preamble\r\n--b-- \t\r\n", "--b\r\nContent-Disposition: form-data; name=x\r\n--b-extra: ignored\r\n\r\nvalue\r\n--b--\r\n"}) {
+        SCOPED_TRACE(wire);
+        expect_both_fail(wire, options, http_status::bad_request, {}, "multipart_invalid_delimiter", true);
+    }
+    expect_both_parsers("--b\r\n--B-extra: ignored\r\nContent-Disposition: form-data; name=x\r\n\r\n\r\n--b--\r\n", options, std::array{expected_part{"x", ""}});
 }
 
 TEST(Ruvia, multipart_limits_cannot_be_bypassed_and_are_cumulative) {
@@ -387,6 +476,16 @@ TEST(Ruvia, multipart_limits_cannot_be_bypassed_and_are_cumulative) {
     for (std::size_t i = 0; i < 4; ++i) {
         const auto res = limited.poll();
         EXPECT_TRUE(i < 2 ? res.holds<multipart_stream_part>() : res.holds<multipart_parse_failure>());
+    }
+}
+
+TEST(Ruvia, multipart_delimiter_budget_at_eof_and_across_chunks) {
+    constexpr std::size_t limit = 64 * 1024;
+    const auto options = make_options("b");
+    const std::string wire = "--b\r\nContent-Disposition: form-data; name=x\r\n\r\nv\r\n--b--" + std::string(limit - 5, ' ');
+    expect_both_parsers(wire, options, std::array{expected_part{"x", "v"}}, {4096});
+    for (const std::string_view suffix : {"\r", "\tx"}) {
+        expect_both_fail(wire + std::string(suffix), options, http_status::content_too_large, {}, "multipart_delimiter_line_too_large", true);
     }
 }
 
@@ -535,6 +634,10 @@ TEST(Ruvia, multipart_parser_state_and_reset_reuses_parser) {
 }
 
 TEST(Ruvia, multipart_mime_continuations_comments_and_unfolding_validation) {
+    constexpr std::string_view legacy =
+        "--abc\r\nContent-Disposition \t: form-data; name=legacy\r\nContent-Type\t: text/plain\r\nX-Extra : ignored\r\n\r\ntext\r\n--abc--\r\n";
+    expect_both_parsers(legacy, make_options("abc"), std::array{expected_part{"legacy", "text", std::nullopt, "text/plain"}});
+
     std::string folded =
         "--abc\r\nContent-Disposition: form-data;\r\n name=\"first\";\r\n\tfilename=\"first \r\n\tfile.txt\"\r\nContent-Type:\r\n text/plain\r\n\r\none\r\n"
         "--abc\r\nContent-Disposition: form-data; name=second\r\nContent-Type: text/plain;\r\n charset=utf-8\r\n\r\ntwo\r\n"

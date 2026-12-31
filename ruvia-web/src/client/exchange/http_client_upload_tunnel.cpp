@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <exception>
 #include <optional>
@@ -12,14 +13,18 @@
 
 #include "client/pool/http_client_pool.h"
 #include "client/response/http_client_response_state.h"
+#include "context/context_access.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/context.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/http_capsule.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
+#include "ruvia/http_proxy_forwarding.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_status.h"
 #include "ruvia/http_tunnel.h"
@@ -220,12 +225,12 @@ struct proxy_transfer final {
         }
     }
 
-    void fail_downstream(const std::system_error& error, const detail::http_client_response_state& state) {
+    [[nodiscard]] static http_client_failure downstream_failure(const std::system_error& error, const detail::http_client_response_state* state) {
         // Preserve the server driver's transport exception for disconnects.
         if (error.code() != std::errc::timed_out && error.code() != std::errc::operation_canceled) {
             throw;
         }
-        fail(http_client_failure(error.code(), error.what(), std::nullopt, state.bound_connection_info(), state.flags_.request_written_));
+        return http_client_failure(error.code(), error.what(), std::nullopt, state ? state->bound_connection_info() : nullptr, state && state->flags_.request_written_);
     }
 
     task<void> upload(body_reader& input, http_client_request_body_writer& output, detail::http_client_response_state& state, const operation_options& operation) {
@@ -247,7 +252,7 @@ struct proxy_transfer final {
             }
         } catch (const std::system_error& error) {
             if (!tasks_.stop_requested()) {
-                fail_downstream(error, state);
+                fail(downstream_failure(error, &state));
             }
         } catch (...) {
             tasks_.request_stop();
@@ -364,7 +369,38 @@ task<tl::expected<void, http_client_failure>> http_client_request::proxy_owned(h
         co_return tl::unexpected(http_client_failure(std::make_error_code(reason), "HTTP proxy could not start", std::nullopt, nullptr, false));
     }
 
+    const auto& received = detail::context_access::request(detail::context_access::middleware(downstream.stream_));
+    std::optional<http_status_code> local_status;
+    if (downstream.stream_.transport().early_data()) {
+        // RFC 8470 §6.1: the gateway has no assurance that the selected
+        // origin understands Early-Data. Ask for a non-early retry locally.
+        local_status = http_status::too_early;
+    } else if (received.method() == "OPTIONS" || received.method() == "TRACE") {
+        // RFC 9110 §§7.6.2, 9.3.7: the received request controls the hop
+        // limit, even when the gateway rewrites the method or request fields.
+        const auto hops = parse_http_max_forwards(received.headers());
+        if (hops.is_invalid()) {
+            local_status = http_status::bad_request;
+        } else if (hops.exhausted()) {
+            // Do not automatically reflect TRACE fields or request targets.
+            local_status = received.method() == "OPTIONS" ? http_status::no_content : http_status::forbidden;
+        } else if (const auto next = hops.decremented()) {
+            std::array<char, max_decimal_size> digits;
+            request.set_header("Max-Forwards", format_decimal(digits, *next));
+        } else {
+            editable_http_headers(request.headers_).remove("Max-Forwards");
+        }
+    }
+    if (local_status) {
+        try {
+            co_await downstream.stream_.response().stream({.status_ = *local_status}).finish({}, options);
+        } catch (const std::system_error& error) {
+            co_return tl::unexpected(proxy_transfer::downstream_failure(error, nullptr));
+        }
+        co_return tl::expected<void, http_client_failure>{};
+    }
     auto& input = downstream.stream_.body().stream();
+    request.append_header("Via", detail::http_gateway_via(received.protocol_version()));
     request.client_.options_ = options;
     auto exchange = co_await upload_owned(std::move(request), config);
     if (!exchange) {
@@ -418,7 +454,7 @@ task<tl::expected<void, http_client_failure>> http_client_request::proxy_owned(h
         } catch (detail::client_failure_exception& error) {
             transfer.fail(std::move(error).take_failure());
         } catch (const std::system_error& error) {
-            transfer.fail_downstream(error, state);
+            transfer.fail(proxy_transfer::downstream_failure(error, &state));
         }
     }
     if (transfer.failure_) {

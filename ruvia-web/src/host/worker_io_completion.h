@@ -2,14 +2,12 @@
 
 #include <coroutine>
 #include <cstddef>
-#include <exception>
 #include <system_error>
 #include <type_traits>
 #include <utility>
 
 #include "ruvia/asio_completion.h"
 #include "ruvia/suspend_race.h"
-#include "ruvia/worker_ref.h"
 #include "transport/duplex_byte_transport.h"
 
 namespace ruvia::detail {
@@ -23,12 +21,6 @@ public:
     worker_io_completion& operator=(const worker_io_completion&) = delete;
     worker_io_completion(worker_io_completion&&) = delete;
     worker_io_completion& operator=(worker_io_completion&&) = delete;
-
-    ~worker_io_completion() {
-        if (state_.unconsumed_after_suspend()) {
-            std::terminate();
-        }
-    }
 
     template <typename initiate_type>
     [[nodiscard]] bool start_and_suspend(std::coroutine_handle<> continuation, initiate_type&& initiate) & {
@@ -78,25 +70,6 @@ public:
 private:
     initiate_type initiate_;
     worker_io_completion completion_;
-};
-
-// Defers the awaiting coroutine to a subsequent turn on `worker_`.
-struct worker_turn final {
-    explicit worker_turn(const worker_ref& worker_value) noexcept :
-        worker_(worker_value) {}
-    worker_turn(worker_ref&&) = delete;
-    const worker_turn* operator&() const = delete;
-    worker_turn* operator&() = delete;
-
-    [[nodiscard]] bool await_ready() const noexcept {
-        return false;
-    }
-    void await_suspend(std::coroutine_handle<> continuation) const noexcept {
-        worker_.defer_resume(continuation);
-    }
-    void await_resume() const noexcept {}
-
-    const worker_ref& worker_;
 };
 
 }  // namespace ruvia::detail

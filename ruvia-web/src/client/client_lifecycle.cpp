@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "ruvia/capability_scope.h"
+#include "ruvia/detail/worker_task.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
@@ -335,9 +336,9 @@ void client_lifecycle_core::start_close() noexcept {
     stop_.request_stop();
     ops_->close_now_(owner_);
     try {
-        root_task_state<void>::launch_worker_task(worker_, close_on_worker(), [this, state = ops_->shared_from_this_(owner_)](std::exception_ptr failure) noexcept {
+        worker_task(close_on_worker(), [this, state = ops_->shared_from_this_(owner_)](std::exception_ptr failure) noexcept {
             finish_close(std::move(failure));
-        });
+        }).start(worker_);
     } catch (...) {
         report_unhandled_failure("client_lifecycle::start_close", std::current_exception());
         std::terminate();

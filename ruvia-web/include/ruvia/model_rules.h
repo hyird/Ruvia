@@ -487,10 +487,15 @@ template <typename value_type, typename visitor_type>
 [[nodiscard]] bool visit_rule_elements(const value_type& value, visitor_type& visitor) {
     if constexpr (detail::is_model_sequence<value_type>) {
         std::size_t index = 0;
-        for (const typename value_type::value_type& element : value) {
-            if (!visitor(element, index++)) {
+        for (const auto& element : value) {
+            if constexpr (is_optional_v<typename value_type::value_type>) {
+                if (element && !visitor(*element, index)) {
+                    return false;
+                }
+            } else if (!visitor(element, index)) {
                 return false;
             }
+            ++index;
         }
         return true;
     } else if constexpr (detail::is_ruvia_map<value_type>) {
@@ -784,12 +789,9 @@ public:
         static_assert((validation_rule<rule_types> && ... && true), "invalid field validation rule");
     }
 
-    template <typename value_or_view, typename sink_type>
-    void validate(bool active, const value_or_view& value, [[maybe_unused]] const model_path& path, [[maybe_unused]] sink_type& sink) const {
-        if (!active || !value) {
-            return;
-        }
-        (apply_validation_rule(*value, path, sink, rule_types{}), ...);
+    template <typename value_type, typename sink_type>
+    void validate(const value_type& value, const model_path& path, sink_type& sink) const {
+        (apply_validation_rule(value, path, sink, rule_types{}), ...);
     }
 };
 
@@ -801,9 +803,7 @@ class validator;
 
 class model_issue_sink final {
 public:
-    explicit model_issue_sink(validator& out RUVIA_LIFETIMEBOUND) noexcept :
-        validator_(std::addressof(out)),
-        prefix_(root_path_) {}
+    explicit model_issue_sink(validator& out RUVIA_LIFETIMEBOUND) noexcept;
 
     model_issue_sink(const model_issue_sink&) = delete;
     model_issue_sink& operator=(const model_issue_sink&) = delete;
@@ -871,8 +871,8 @@ private:
 
     static constexpr detail::model_path root_path_{};
 
-    model_issue_sink(validator* out, bool* valid_flag, const detail::model_path& prefix) noexcept :
-        validator_(out),
+    model_issue_sink(std::vector<validation_issue>* issues, bool* valid_flag, const detail::model_path& prefix) noexcept :
+        issues_(issues),
         valid_flag_(valid_flag),
         prefix_(prefix) {}
 
@@ -898,10 +898,9 @@ private:
 
     void add_at_path(const detail::model_path& path, std::string_view code, std::string_view message);
 
-    validator* validator_{nullptr};
-    bool* valid_flag_{nullptr};
+    std::vector<validation_issue>* issues_;
+    bool* valid_flag_;
     const detail::model_path& prefix_;
-    std::optional<std::string> path_{};
 };
 
 class validator final {
@@ -959,9 +958,7 @@ public:
     [[nodiscard]] issue_list_type take_issues() && noexcept;
 
 private:
-    friend struct detail::model_validation_access;
-
-    void prepend_issues(std::vector<validation_issue>&& earlier);
+    friend class model_issue_sink;
 
     issue_list_type issues_;
 };
@@ -969,12 +966,8 @@ private:
 namespace detail {
 
 struct model_issue_sink_access final {
-    [[nodiscard]] static ::ruvia::model_issue_sink boolean_sink(bool& valid_flag, const model_path& prefix) noexcept {
-        return ::ruvia::model_issue_sink(nullptr, &valid_flag, prefix);
-    }
-
     [[nodiscard]] static ::ruvia::model_issue_sink scoped(const ::ruvia::model_issue_sink& parent, const model_path& prefix) noexcept {
-        return ::ruvia::model_issue_sink(parent.validator_, parent.valid_flag_, prefix);
+        return ::ruvia::model_issue_sink(parent.issues_, parent.valid_flag_, prefix);
     }
 };
 

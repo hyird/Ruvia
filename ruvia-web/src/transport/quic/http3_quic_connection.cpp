@@ -87,6 +87,15 @@ public:
         return front_view{entry.stream_id_, payload_bytes_.bytes().first(entry.size_)};
     }
 
+    [[nodiscard]] bool contains(http_stream_id stream_id) const noexcept {
+        for (unsigned i = 0; i < count_; ++i) {
+            if (entries_[(head_ + i) & (max_count - 1)].stream_id_ == stream_id) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void pop_front() noexcept {
         const auto size = entries_[head_].size_;
         payload_bytes_.consume(size);
@@ -172,14 +181,45 @@ public:
         return std::holds_alternative<h3_startup_early>(h3_startup_);
     }
 
-    [[nodiscard]] std::size_t datagram_payload_limit(std::size_t prefix_size) const noexcept {
+    [[nodiscard]] http_submit_status request_stream_status(http_stream_id stream_id) const noexcept {
+        if (!is_open() || http3_.draining() || http3_.connection_error()) {
+            return http_submit_status::closed;
+        }
+        // An unallocated stream must not acquire an HTTP request and then
+        // send PRIORITY_UPDATE or Datagrams ahead of QUIC stream credit.
+        const auto id = try_quic_stream_id(stream_id);
+        if (!id || ngtcp2_conn_get_stream_user_data2(connection_.get(), *id) == nullptr) {
+            return http_submit_status::invalid_state;
+        }
+        return http_submit_status::accepted;
+    }
+
+    // QUIC Datagram Data budget, including the HTTP/3 Quarter Stream ID.
+    [[nodiscard]] std::size_t datagram_payload_limit() const noexcept {
+        // RFC 9221 §3: this limit is directional. A peer can exchange
+        // H3_DATAGRAM settings but only send QUIC DATAGRAMs, not receive
+        // them. In that direction the tunnel can still use Capsules.
         const auto* remote = ngtcp2_conn_get_remote_transport_params2(connection_.get());
-        constexpr std::size_t packet_overhead = 96;
-        constexpr std::uint64_t frame_overhead = 9;
-        if (remote == nullptr || max_udp_payload_size_ <= packet_overhead + prefix_size || remote->max_datagram_frame_size <= frame_overhead + prefix_size) {
+        if (!remote || remote->max_datagram_frame_size <= 2) {
             return 0;
         }
-        return static_cast<std::size_t>((std::min)(static_cast<std::uint64_t>(max_udp_payload_size_ - packet_overhead - prefix_size), remote->max_datagram_frame_size - frame_overhead - prefix_size));
+        // RFC 9221 §§3,5: the entire frame must fit both the advertised
+        // frame limit and one packet on the current path. Reserve the largest
+        // header, packet number and tag (RFC 9000 §17, RFC 9001 §5.3).
+        constexpr std::size_t short_overhead = 1 + quic_max_cid_bytes + 4 + 16;
+        constexpr std::size_t long_overhead = short_overhead + 4 + 2 + quic_max_cid_bytes + 8;
+        const auto overhead = ngtcp2_conn_get_handshake_completed2(connection_.get()) ? short_overhead : long_overhead;
+        const auto path = ngtcp2_conn_get_path_max_tx_udp_payload_size2(connection_.get());
+        const auto packet = (std::min<std::uint64_t>)({max_udp_payload_size_, remote->max_udp_payload_size, path});
+        const auto frame = static_cast<std::size_t>((std::min)(remote->max_datagram_frame_size, packet - overhead));
+
+        // ngtcp2 emits DATAGRAM_LEN (0x31). Start with a one-byte length;
+        // at a varint boundary another byte need not buy more data.
+        auto data = frame - 2;
+        while (1 + quic_varint_size(data) + data > frame) {
+            --data;
+        }
+        return data;
     }
 
     impl(const http3_quic_client_options& options) :
@@ -235,6 +275,11 @@ public:
             return v.owner_callbacks_.handshake_confirmed_(v.callback_context_) ? 0 : NGTCP2_ERR_CALLBACK_FAILURE;
         } : nullptr;
         callbacks_.recv_stateless_reset2 = recv_stateless_reset_callback;
+        // A peer can open a stream before sending any STREAM data (RFC 9000 §3.2).
+        callbacks_.stream_open = role_ == http_connection_role::client ? +[](ngtcp2_conn*, std::int64_t stream_id, void* u) noexcept -> int {
+            auto& value = self(u);
+            return detail::http3_transport_access::accept_peer_stream(value.http3_, static_cast<http_stream_id>(stream_id)) ? 0 : value.fail_from_http3();
+        } : nullptr;
         callbacks_.recv_stream_data = recv_stream_data_callback;
         callbacks_.acked_stream_data_offset = acked_stream_data_callback;
         callbacks_.extend_max_stream_data = extend_max_stream_data_callback;
@@ -268,7 +313,10 @@ public:
         transport_params.initial_max_stream_data_uni = options.initial_max_stream_data_;
         transport_params.initial_max_streams_bidi = options.initial_max_streams_bidi_;
         transport_params.initial_max_streams_uni = options.initial_max_streams_uni_;
-        transport_params.max_idle_timeout = detail::to_native_quic_timeout(options.idle_timeout_, 0);
+        // RFC 9000 §§10.1, 18.2: advertise the same integral milliseconds
+        // we enforce locally. Truncating a positive sub-ms value signals 0.
+        const auto idle = detail::to_native_quic_timeout(options.idle_timeout_, 0);
+        transport_params.max_idle_timeout = ((idle + NGTCP2_MILLISECONDS - 1) / NGTCP2_MILLISECONDS) * NGTCP2_MILLISECONDS;
         transport_params.active_connection_id_limit = options.active_connection_id_limit_;
         transport_params.max_datagram_frame_size = enable_h3_datagram ? options.max_udp_payload_size_ : 0;
         if (server != nullptr) {
@@ -426,10 +474,16 @@ public:
         }
         try {
             if (side != shutdown_side::receive) {
+                if (role_ == http_connection_role::client && (*native_id & 3) == 0) {
+                    (void)ngtcp2_conn_set_stream_user_data(connection_.get(), *native_id, nullptr);
+                }
                 (void)http3_.shutdown_stream_write(stream_id);
             }
             if (side != shutdown_side::send) {
                 (void)http3_.shutdown_stream_read(stream_id);
+            }
+            if (const auto failure = http3_.connection_error()) {
+                (void)fail_application(*failure);
             }
         } catch (...) {
             keep_current_failure();
@@ -578,6 +632,9 @@ public:
             value.fail_transport(result);
             return NGTCP2_ERR_CALLBACK_FAILURE;
         }
+        if (value.role_ == http_connection_role::client && (stream_id & 3) == 0) {
+            (void)ngtcp2_conn_set_stream_user_data(connection, stream_id, nullptr);
+        }
         return callback_guard(value, [&] {
             return value.http3_.shutdown_stream_write(static_cast<http_stream_id>(stream_id), static_cast<http3_error_code>(app_error_code)) == http3_transport_status::accepted ? 0 : value.fail_from_http3();
         });
@@ -634,15 +691,22 @@ public:
         };
     }
 
-    [[nodiscard]] std::optional<http3_quic_datagram_result> try_write_queued_datagram(std::uint8_t* packet_buf, std::size_t capacity, ngtcp2_path_storage& path_storage, quic_timestamp timestamp, bool stream_would_block) {
+    [[nodiscard]] std::optional<http3_quic_datagram_result> try_write_queued_datagram(std::uint8_t* packet_buf, std::size_t capacity, ngtcp2_path_storage& path_storage, quic_timestamp timestamp, const http3_stream_output* output) {
         auto queued = is_http3_started() ? datagrams_.front() : std::nullopt;
-        // A queued stream can retire before its turn. Recheck liveness, not
-        // the Quarter Stream ID already encoded in the packet.
-        while (queued && !detail::http3_transport_access::can_send_datagram(http3_, queued->stream_id_)) {
+        // A path change can strand an unfragmentable datagram ahead of FIN.
+        // Recheck the path limit, not the caller's transient buffer capacity.
+        const auto maximum = queued ? datagram_payload_limit() : 0;
+        while (queued && (queued->bytes_.size() > maximum || !detail::http3_transport_access::can_flush_datagram(http3_, queued->stream_id_))) {
             datagrams_.pop_front();
             queued = datagrams_.front();
         }
-        if (!queued || (!datagram_turn_ && !stream_would_block)) {
+        if (!queued) {
+            return std::nullopt;
+        }
+        // RFC 9297 §2.1: the peer must discard datagrams after FIN. Keep
+        // FIFO order and defer only a FIN that would overtake its datagrams.
+        const bool before_fin = output && output->fin_ && datagrams_.contains(output->stream_id_);
+        if (output && !datagram_turn_ && !before_fin) {
             return std::nullopt;
         }
         const ngtcp2_vec vector{const_cast<std::uint8_t*>(reinterpret_cast<const std::uint8_t*>(queued->bytes_.data())), queued->bytes_.size()};
@@ -659,6 +723,9 @@ public:
         }
         if (written > 0) {
             return accepted_packet(static_cast<std::size_t>(written), path_storage.path, packet_info, timestamp);
+        }
+        if (before_fin) {
+            return http3_quic_datagram_result{.status_ = http3_quic_status::would_block};
         }
         return std::nullopt;
     }
@@ -755,9 +822,15 @@ public:
 
 namespace {
 
-void validate_quic_transport(const http3_quic_transport_options& options) {
+void validate_quic_transport(const http3_quic_transport_options& options, http_connection_role role) {
+    // RFC 9000 §§6.3, 15: a client may exercise Version Negotiation
+    // with a reserved version, but a server cannot select it.
+    if (!ngtcp2_is_supported_version(options.version_) && !(role == http_connection_role::client && ngtcp2_is_reserved_version(options.version_))) {
+        throw std::invalid_argument("unsupported QUIC connection version");
+    }
     constexpr auto max_stream_count = std::uint64_t{1} << 60;  // RFC 9000 §4.6
-    if (options.initial_max_streams_bidi_ > max_stream_count || options.initial_max_streams_uni_ > max_stream_count ||
+    // RFC 9114 §6.2: reserve credit for control and both QPACK streams.
+    if (options.initial_max_streams_bidi_ > max_stream_count || options.initial_max_streams_uni_ < 3 || options.initial_max_streams_uni_ > max_stream_count ||
         options.initial_max_data_ > NGTCP2_MAX_VARINT || options.initial_max_stream_data_ > NGTCP2_MAX_VARINT ||
         options.active_connection_id_limit_ < 2 || options.active_connection_id_limit_ > NGTCP2_MAX_VARINT ||
         options.max_udp_payload_size_ < NGTCP2_MAX_UDP_PAYLOAD_SIZE || options.max_udp_payload_size_ > NGTCP2_MAX_TX_UDP_PAYLOAD_SIZE ||
@@ -772,7 +845,7 @@ http3_quic_connection::http3_quic_connection(std::unique_ptr<impl> connection) n
     impl_(std::move(connection)) {}
 
 http3_quic_connection http3_quic_connection::client(const http3_quic_client_options& options) {
-    validate_quic_transport(options.transport_);
+    validate_quic_transport(options.transport_, http_connection_role::client);
     if (options.transport_.destination_connection_id_.size() < quic_min_initial_dcid_bytes) {
         throw std::invalid_argument("invalid QUIC initial destination connection ID");
     }
@@ -780,11 +853,14 @@ http3_quic_connection http3_quic_connection::client(const http3_quic_client_opti
 }
 
 http3_quic_connection http3_quic_connection::server(const http3_quic_server_options& options) {
-    validate_quic_transport(options.transport_);
-    if (options.original_destination_connection_id_.empty()) {
-        throw std::invalid_argument("QUIC server original destination connection ID is required");
+    validate_quic_transport(options.transport_, http_connection_role::server);
+    // RFC 9000 §§7.2, 7.3, 17.2.5.1: only the original client-chosen
+    // DCID has the eight-byte minimum. Retry must supply a different ID.
+    if (options.original_destination_connection_id_.size() < quic_min_initial_dcid_bytes) {
+        throw std::invalid_argument("invalid QUIC original destination connection ID");
     }
-    if (options.retry_source_connection_id_.has_value() != !options.retry_token_.view().empty() || (options.retry_source_connection_id_ && options.retry_source_connection_id_->empty())) {
+    const auto& retry = options.retry_source_connection_id_;
+    if (retry.has_value() != !options.retry_token_.view().empty() || (retry && (retry->empty() || *retry == options.original_destination_connection_id_))) {
         throw std::invalid_argument("invalid QUIC Retry options");
     }
     return http3_quic_connection(std::make_unique<impl>(options));
@@ -866,7 +942,8 @@ std::optional<http_stream_id> http3_quic_connection::open_request_stream() {
         return std::nullopt;
     }
     std::int64_t stream_id = -1;
-    const int result = ngtcp2_conn_open_bidi_stream(impl_->connection_.get(), &stream_id, nullptr);
+    // Use the stable owner as a non-null marker until send shutdown or retirement.
+    const int result = ngtcp2_conn_open_bidi_stream(impl_->connection_.get(), &stream_id, impl_.get());
     if (result == NGTCP2_ERR_STREAM_ID_BLOCKED) {
         return std::nullopt;
     }
@@ -959,7 +1036,9 @@ std::size_t http3_quic_connection::max_datagram_payload_size(http_stream_id stre
     if (!impl_->is_open() || !detail::http3_transport_access::can_send_datagram(impl_->http3_, stream_id)) {
         return 0;
     }
-    return impl_->datagram_payload_limit(quic_varint_size(stream_id / 4));
+    const auto maximum = impl_->datagram_payload_limit();
+    const auto prefix = quic_varint_size(stream_id / 4);
+    return maximum > prefix ? maximum - prefix : 0;
 }
 
 http3_quic_status http3_quic_connection::submit_datagram(http_stream_id stream_id, byte_view payload) {
@@ -967,8 +1046,8 @@ http3_quic_status http3_quic_connection::submit_datagram(http_stream_id stream_i
         return http3_quic_status::closed;
     }
     const auto prefix = impl_->http3_.datagram_prefix(stream_id);
-    const auto maximum = prefix ? impl_->datagram_payload_limit(prefix->size_) : 0;
-    if (maximum == 0 || payload.size() > maximum) {
+    const auto maximum = prefix ? impl_->datagram_payload_limit() : 0;
+    if (!prefix || maximum < prefix->size_ || payload.size() > maximum - prefix->size_) {
         return http3_quic_status::invalid_state;
     }
     const auto bytes = prefix->size_ + payload.size();
@@ -1013,12 +1092,6 @@ http3_quic_result http3_quic_connection::receive_datagram(const http3_quic_path&
     impl_->rethrow_if_failed(result);
     switch (result) {
         case 0:
-            if (const auto settings = impl_->http3_.peer_settings(); settings && settings->h3_datagram_) {
-                const auto* params = ngtcp2_conn_get_remote_transport_params2(impl_->connection_.get());
-                if (params == nullptr || params->max_datagram_frame_size == 0) {
-                    return impl_->fail_application(http3_error_code::settings_error);
-                }
-            }
             return {};
         case NGTCP2_ERR_DRAINING:
             return impl_->enter_peer_draining();
@@ -1038,7 +1111,9 @@ http3_quic_datagram_result http3_quic_connection::next_datagram(std::span<std::b
 http3_quic_datagram_result detail::http3_quic_output_access::next_datagram(http3_quic_connection& connection, std::span<std::byte> buffer, quic_timestamp timestamp, packet_write* write) {
     auto& engine = *connection.impl_;
     const std::size_t capacity = (std::min)(buffer.size(), engine.max_udp_payload_size_);
-    if (capacity == 0) {
+    // ngtcp2 packet writers require room for a minimum-sized Initial
+    // datagram (RFC 9000 §14.1), even when other output is pending.
+    if (capacity < NGTCP2_MAX_UDP_PAYLOAD_SIZE) {
         return {.status_ = http3_quic_status::invalid_state};
     }
     if (std::holds_alternative<quic_lifecycle_closing>(engine.lifecycle_) || std::holds_alternative<quic_lifecycle_draining>(engine.lifecycle_)) {
@@ -1055,7 +1130,7 @@ http3_quic_datagram_result detail::http3_quic_output_access::next_datagram(http3
     for (;;) {
         http3_stream_output stream_output;
         const auto pending = engine.is_http3_started() ? engine.http3_.peek_output(capacity, stream_output) : http3_transport_result{.status_ = http3_transport_status::would_block};
-        if (auto datagram = engine.try_write_queued_datagram(packet_buf, capacity, path_storage, timestamp, pending.status_ == http3_transport_status::would_block)) {
+        if (auto datagram = engine.try_write_queued_datagram(packet_buf, capacity, path_storage, timestamp, pending.status_ == http3_transport_status::accepted ? &stream_output : nullptr)) {
             return *datagram;
         }
         engine.datagram_turn_ = true;
@@ -1142,10 +1217,16 @@ const http3_connection& http3_quic_connection::http3() const& noexcept {
 }
 
 http_submit_status http3_quic_connection::submit_request_head(http_stream_id stream_id, const http_request_head_view& request) {
+    if (const auto status = impl_->request_stream_status(stream_id); status != http_submit_status::accepted) {
+        return status;
+    }
     return impl_->http3_.submit_request_head(stream_id, request);
 }
 
 http_submit_status http3_quic_connection::submit_websocket_request_head(http_stream_id stream_id, const websocket_client_negotiation& negotiation, std::string_view scheme, std::string_view authority, std::string_view target, borrowed_http_headers headers, http_request_field_source source) {
+    if (const auto status = impl_->request_stream_status(stream_id); status != http_submit_status::accepted) {
+        return status;
+    }
     return impl_->http3_.submit_websocket_request_head(stream_id, negotiation, scheme, authority, target, headers, source);
 }
 

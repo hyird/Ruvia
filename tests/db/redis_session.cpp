@@ -114,7 +114,7 @@ ruvia::task<void> run_server(asio::io_context& io, ruvia::worker_ref loop, ruvia
     try {
         co_await redis.connect();
         ruvia::router routes(worker);
-        routes.install(ruvia::bind_redis("default", redis));
+        routes.install(ruvia::bind_client(redis));
         configure(routes);
         routes.freeze();
         ruvia::http_server server(loop, {.request_stream_ = [&routes](ruvia::request_stream& s) {

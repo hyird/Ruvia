@@ -16,8 +16,8 @@
 
 #include "fields/http_field_kind.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/http_authority.h"
 #include "ruvia/http_field_syntax.h"
-#include "ruvia/quic_varint.h"
 #include "uri/http_uri_syntax.h"
 
 namespace ruvia::detail {
@@ -31,10 +31,11 @@ namespace {
 
 }  // namespace
 
-http3_raw_header_inspector::http3_raw_header_inspector(http_connection_role role, const http3_settings& settings, const http3_observers& observers, http_c_library_memory& memory, const nghttp3_mem& memory_table) noexcept :
+http3_raw_header_inspector::http3_raw_header_inspector(http_connection_role role, const http3_settings& settings, const http3_observers& observers, bool receive_origin_advertisements, http_c_library_memory& memory, const nghttp3_mem& memory_table) noexcept :
     role_(role),
     settings_(settings),
     observers_(observers),
+    receive_origin_advertisements_(receive_origin_advertisements),
     memory_(&memory),
     memory_table_(&memory_table) {}
 
@@ -123,9 +124,19 @@ void http3_raw_header_inspector::check_raw_qpack_field(bidi_stream_state& stream
     if (stream.rejected_) {
         return;
     }
+    // nghttp3 can discard Host and Content-Length before trailer callbacks.
+    // The original section, not just the delivered subset, consumes the budget.
+    if (stream.phase_ == section_phase::trailers && !stream.trailer_budget_.add_field(name, value)) {
+        stream.rejected_ = true;
+        return;
+    }
     if (stream.phase_ == section_phase::head) {
         if (role_ == http_connection_role::client && name == ":status" && value.size() == 3 && value.front() == '1') {
             stream.phase_ = section_phase::head_1xx;
+        } else if (role_ == http_connection_role::client && name == "content-length") {
+            // nghttp3 removes this field from a 2xx CONNECT. Only its presence
+            // matters for Capsule Protocol, not the value (RFC 9297 §3.2).
+            stream.final_response_has_length_ = true;
         } else if (role_ == http_connection_role::server && name == ":method" && value == "CONNECT") {
             stream.phase_ = section_phase::connect_head;
         }
@@ -253,11 +264,18 @@ void http3_raw_header_inspector::drain_blocked_streams() {
     if (blocked_streams_.empty() || !decoder_ || protocol_error_ < 0) {
         return;
     }
+    const auto insert_count = nghttp3_qpack_decoder_get_icnt(decoder_.get());
     std::size_t write_index = 0;
     for (std::size_t read_index = 0; read_index < blocked_streams_.size(); ++read_index) {
         const auto public_id = blocked_streams_[read_index];
         auto* stream = bidi_streams_.find(static_cast<std::int64_t>(public_id));
         if (stream == nullptr || !stream->blocked_ || stream->read_aborted_) {
+            continue;
+        }
+        // An encoder fragment need not insert anything. In particular, a
+        // stream split just after its prefix has no bytes to retry yet.
+        if (nghttp3_qpack_stream_context_get_ricnt2(stream->qpack_sctx_.get()) > insert_count) {
+            blocked_streams_[write_index++] = public_id;
             continue;
         }
         auto& boundaries = stream->blocked_boundaries_;
@@ -316,94 +334,238 @@ void http3_raw_header_inspector::feed_qpack_encoder(std::span<const std::byte> p
     drain_blocked_streams();
 }
 
-void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, std::span<const std::byte> bytes) {
-    if (observers_.frame_observer_ == nullptr) {
-        if (settings_.qpack_max_dtable_capacity_ == 0) {
-            return;
-        }
-        if (qpack_encoder_stream_id_.has_value()) {
-            if (stream_id == *qpack_encoder_stream_id_) {
-                feed_qpack_encoder(bytes);
+// nghttp3 rejects a zero-length Origin-Entry. RFC 9412 §2.1 permits
+// one; RFC 8336 §2.2 discards invalid origins, not the rest of the frame.
+void http3_raw_header_inspector::inspect_origin(std::span<const std::byte> bytes, bool ended, stream_input& input) {
+    auto& frame = origin_;
+    while (!bytes.empty()) {
+        if (frame.prefix_bytes_ < 2) {
+            frame.length_ = (frame.length_ << 8) | std::to_integer<unsigned>(bytes.front());
+            bytes = bytes.subspan(1);
+            if (++frame.prefix_bytes_ < 2) {
+                continue;
             }
-            return;
-        }
-        if (stream_id == peer_control_stream_id_ || stream_id == peer_qpack_decoder_stream_id_) {
-            return;
-        }
-        auto* scanner = uni_scanners_ ? uni_scanners_->find(stream_id) : nullptr;
-        if (scanner == nullptr) {
-            if (const auto stream_type = decode_quic_varint(bytes)) {
-                if (stream_type->value_ == 0 && !peer_control_stream_id_) {
-                    peer_control_stream_id_ = stream_id;
-                    return;
-                }
-                if (stream_type->value_ == 2) {
-                    qpack_encoder_stream_id_ = stream_id;
-                    uni_scanners_.reset();
-                    feed_qpack_encoder(bytes.subspan(stream_type->encoded_bytes_));
-                    return;
-                }
-                if (stream_type->value_ == 3 && !peer_qpack_decoder_stream_id_) {
-                    peer_qpack_decoder_stream_id_ = stream_id;
-                    return;
-                }
-                if (!uni_scanners_) {
-                    uni_scanners_ = std::make_unique<uni_scanner_table>();
-                }
-                (void)uni_scanners_->try_emplace(stream_id, http3_frame_scanner::mode::ignored);
+            if (frame.length_ > settings_.max_field_section_size_ - frame.total_) {
+                record_protocol_error(NGHTTP3_ERR_H3_EXCESSIVE_LOAD);
                 return;
             }
-            if (!uni_scanners_) {
-                uni_scanners_ = std::make_unique<uni_scanner_table>();
-            }
-            scanner = uni_scanners_->try_emplace(stream_id, http3_frame_scanner::mode::unidirectional_qpack_only).first;
+            frame.total_ += frame.length_;
         }
-        scanner->scan(
-            bytes,
-            [](std::uint64_t, std::uint64_t) noexcept {},
-            [this, stream_id](std::uint64_t type, std::span<const std::byte> payload, bool) {
-            if (type == http3_frame_scanner::qpack_encoder_payload_type) {
-                if (!qpack_encoder_stream_id_) {
-                    qpack_encoder_stream_id_ = stream_id;
-                }
-                if (*qpack_encoder_stream_id_ == stream_id) {
-                    feed_qpack_encoder(payload);
-                }
+        const auto count = (std::min)(bytes.size(), frame.length_ - frame.partial_.size());
+        const auto text = as_chars(bytes.first(count));
+        bytes = bytes.subspan(count);
+        if (count == frame.length_) {
+            if (is_valid_http_serialized_origin(text)) {
+                frame.advertisement_.origins_.emplace_back(text);
             }
-        });
-        if (scanner->is_qpack_encoder()) {
-            qpack_encoder_stream_id_ = stream_id;
-            uni_scanners_.reset();
+        } else {
+            frame.partial_.append(text);
+            if (frame.partial_.size() != frame.length_) {
+                break;
+            }
+            if (is_valid_http_serialized_origin(frame.partial_)) {
+                frame.advertisement_.origins_.push_back(std::move(frame.partial_));
+            }
+            frame.partial_.clear();
         }
-        return;
+        frame.prefix_bytes_ = 0;
+        frame.length_ = 0;
     }
-
-    if (!uni_scanners_) {
-        uni_scanners_ = std::make_unique<uni_scanner_table>();
-    }
-    auto* scanner = uni_scanners_->find(stream_id);
-    if (scanner == nullptr) {
-        scanner = uni_scanners_->try_emplace(stream_id, http3_frame_scanner::mode::unidirectional_observe_control).first;
-    }
-    const auto frame_callback = [this, stream_id](std::uint64_t type, std::uint64_t length) noexcept {
-        observe_frame(stream_id, type, length);
-    };
-    scanner->scan(bytes, frame_callback, [this, stream_id](std::uint64_t type, std::span<const std::byte> payload, bool) {
-        if (type == http3_frame_scanner::qpack_encoder_payload_type && settings_.qpack_max_dtable_capacity_ != 0) {
-            if (!qpack_encoder_stream_id_) {
-                qpack_encoder_stream_id_ = stream_id;
-            }
-            if (*qpack_encoder_stream_id_ == stream_id) {
-                feed_qpack_encoder(payload);
-            }
+    if (ended) {
+        if (frame.prefix_bytes_ != 0) {
+            record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);
+        } else {
+            input.origin_.emplace(std::move(frame.advertisement_));
         }
-    });
-    if (!qpack_encoder_stream_id_ && scanner->is_qpack_encoder()) {
-        qpack_encoder_stream_id_ = stream_id;
+        frame = {};
     }
 }
 
-int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span<const std::byte> bytes, bool track_bidi_stream, bool read_aborted) {
+void http3_raw_header_inspector::inspect_settings(std::span<const std::byte> payload, bool ended) noexcept {
+    // Only the first frame supplies peer settings. nghttp3 rejects a second
+    // frame, which may already be in this same input (RFC 9114 §7.2.4).
+    if (settings_phase_ == settings_phase::complete || settings_phase_ == settings_phase::invalid) {
+        return;
+    }
+    while (const auto number = control_integer_.take(payload)) {
+        if (settings_phase_ != settings_phase::identifier) {
+            if (settings_phase_ == settings_phase::connect_value && *number > 1) {
+                settings_phase_ = settings_phase::invalid;
+                return;
+            }
+            settings_phase_ = settings_phase::identifier;
+            continue;
+        }
+        const auto bit = setting_bit(*number);
+        // RFC 9114 §§7.2.4.1, 11.2.2: nghttp3 rejects reserved IDs 2–5 but not 0.
+        if (*number == 0 || (setting_ids_ & bit) != 0) {
+            settings_phase_ = settings_phase::invalid;
+            return;
+        }
+        setting_ids_ |= bit;
+        // nghttp3 ignores ENABLE_CONNECT_PROTOCOL on servers. Its value
+        // must still be Boolean (RFC 9220 §3, RFC 8441 §3).
+        settings_phase_ = role_ == http_connection_role::server && *number == 0x08 ? settings_phase::connect_value : settings_phase::value;
+    }
+    if (ended) {
+        settings_phase_ = settings_phase::complete;
+    }
+}
+
+void http3_raw_header_inspector::inspect_push_id(http3_frame_scanner& scanner, std::span<const std::byte> payload, stream_input& input) noexcept {
+    if (const auto error = scanner.push_id_error(payload); error < 0) {
+        record_protocol_error(error);
+        input.resume_ = scanner.deferred_push_length_;
+        input.deferred_bytes_ = 0;
+    } else {
+        input.deferred_bytes_ += payload.size();
+    }
+}
+
+void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, std::span<const std::byte> bytes, stream_input& input) {
+    if (stream_id == peer_qpack_decoder_stream_id_) {
+        return;
+    }
+    if (stream_id != peer_control_stream_id_ && stream_id != qpack_encoder_stream_id_) {
+        // Only split stream types and ignored streams need a table entry.
+        // A completed entry ensures later payload cannot be mistaken for a type.
+        auto* pending = uni_scanners_ ? uni_scanners_->find(stream_id) : nullptr;
+        if (pending && !pending->partial()) {
+            return;
+        }
+        http3_varint_reader initial;
+        const auto type = (pending ? *pending : initial).take(bytes);
+        if (!type || *type > 3) {
+            if (!pending) {
+                if (!uni_scanners_) {
+                    uni_scanners_ = std::make_unique<uni_scanner_table>();
+                }
+                (void)uni_scanners_->try_emplace(stream_id, initial);
+            }
+            return;
+        }
+        if (pending) {
+            (void)uni_scanners_->erase(stream_id);
+        }
+        if (*type == 1) {
+            // RFC 9114 §§4.6, 6.2.2: no MAX_PUSH_ID was ever sent.
+            record_protocol_error(role_ == http_connection_role::client ? NGHTTP3_ERR_H3_ID_ERROR : NGHTTP3_ERR_H3_STREAM_CREATION_ERROR);
+            return;
+        }
+        auto& id = *type == 0 ? peer_control_stream_id_ : (*type == 2 ? qpack_encoder_stream_id_ : peer_qpack_decoder_stream_id_);
+        if (id) {
+            record_protocol_error(NGHTTP3_ERR_H3_STREAM_CREATION_ERROR);
+            return;
+        }
+        id = stream_id;
+    }
+    if (stream_id == peer_control_stream_id_) {
+        const auto frame_callback = [this, stream_id, &input](std::uint64_t type, std::uint64_t length) noexcept {
+            observe_frame(stream_id, type, length);
+            // Let nghttp3 check the first frame before deferring any push ID
+            // or interpreting an extension payload (RFC 9114 §6.2.1).
+            if (settings_phase_ != settings_phase::complete) {
+                return;
+            }
+            priority_id_pending_ = role_ == http_connection_role::server && type == static_cast<std::uint64_t>(http3_frame_type::priority_update_request);
+            const bool cancel = type == static_cast<std::uint64_t>(http3_frame_type::cancel_push);
+            if (!cancel && type != static_cast<std::uint64_t>(http3_frame_type::priority_update_push)) {
+                return;
+            }
+            if (!cancel && role_ == http_connection_role::client) {
+                record_protocol_error(NGHTTP3_ERR_H3_FRAME_UNEXPECTED);
+            } else if (length == 0 || (cancel && length != 1 && length != 2 && length != 4 && length != 8)) {
+                record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);
+            } else {
+                input.deferred_bytes_ = 1;
+            }
+        };
+        std::size_t rejected_bytes = 0;
+        input.trailing_bytes_ = control_scanner_.scan(bytes, frame_callback, [this, &input, &rejected_bytes](std::uint64_t type, std::span<const std::byte> payload, bool ended) {
+            const auto size = payload.size();
+            if (type == static_cast<std::uint64_t>(http3_frame_type::settings)) {
+                inspect_settings(payload, ended);
+            } else if (settings_phase_ != settings_phase::complete) {
+                return false;
+            } else if (type == static_cast<std::uint64_t>(http3_frame_type::goaway) ||
+                (role_ == http_connection_role::server && type == static_cast<std::uint64_t>(http3_frame_type::max_push_id))) {
+                // RFC 9114 §§7.1, 7.2.6–7: exactly one varint. nghttp3
+                // otherwise dispatches GOAWAY and parses extra bytes as frames.
+                const auto id = control_integer_.take(payload);
+                if (!id && !ended) {
+                    return true;
+                }
+                if (!id || !ended || !payload.empty()) {
+                    record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);
+                } else if (type == static_cast<std::uint64_t>(http3_frame_type::max_push_id)) {
+                    if (*id < max_push_id_) {
+                        record_protocol_error(NGHTTP3_ERR_H3_ID_ERROR);
+                    } else {
+                        max_push_id_ = *id;
+                    }
+                }
+            } else if (priority_id_pending_) {
+                // Validate the element even if nghttp3 skips a long Priority Field Value.
+                if (const auto id = control_integer_.take(payload)) {
+                    priority_id_pending_ = false;
+                    if ((*id & 3U) != 0 || *id / 4 >= client_stream_limit_) {
+                        record_protocol_error(NGHTTP3_ERR_H3_ID_ERROR);
+                    }
+                } else if (ended) {
+                    record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);
+                }
+            } else if (type == static_cast<std::uint64_t>(http3_frame_type::origin) && role_ == http_connection_role::client && receive_origin_advertisements_) {
+                inspect_origin(payload, ended, input);
+                // Deliver each advertisement in order with native GOAWAY callbacks.
+                return !ended;
+            } else if (!payload.empty() && (input.deferred_bytes_ != 0 || control_scanner_.deferred_push_length_)) {
+                inspect_push_id(control_scanner_, payload, input);
+            }
+            if (protocol_error_ < 0) {
+                // Deliver preceding frames, but never dispatch this ID or a
+                // later frame even if nghttp3 would skip the priority value.
+                rejected_bytes = size;
+                return false;
+            }
+            return true;
+        });
+        input.trailing_bytes_ += rejected_bytes;
+        if (input.deferred_bytes_ != 0 && !control_scanner_.deferred_push_length_) {
+            control_scanner_.deferred_push_length_ = bytes[bytes.size() - input.deferred_bytes_];
+        }
+    } else if (stream_id == qpack_encoder_stream_id_ && settings_.qpack_max_dtable_capacity_ != 0) {
+        feed_qpack_encoder(bytes);
+    }
+}
+
+bool http3_raw_header_inspector::incomplete_stream_type(std::int64_t stream_id) const noexcept {
+    const auto* reader = uni_scanners_ ? uni_scanners_->find(stream_id) : nullptr;
+    return reader && reader->partial();
+}
+
+bool http3_raw_header_inspector::fin_before_final_headers(std::int64_t stream_id) const noexcept {
+    if ((stream_id & 3) != 0) {
+        return false;
+    }
+    const auto* stream = bidi_streams_.find(stream_id);
+    // Complete HEADERS can still be waiting for QPACK instructions. A
+    // truncated frame, on the other hand, is a connection error (§7.1).
+    return !stream || (stream->phase_ == section_phase::head && !stream->blocked_ && !stream->rejected_ && !stream->read_aborted_ && !stream->frame_scanner_.partial_frame());
+}
+
+int http3_raw_header_inspector::inspect_fin(std::int64_t stream_id) const noexcept {
+    if ((stream_id & 2) != 0) {
+        // Includes FIN on the last byte of the type (RFC 9114 §6.2.1, RFC 9204 §4.2).
+        if (stream_id == peer_control_stream_id_ || stream_id == qpack_encoder_stream_id_ || stream_id == peer_qpack_decoder_stream_id_) {
+            return NGHTTP3_ERR_H3_CLOSED_CRITICAL_STREAM;
+        }
+    } else if (const auto* stream = bidi_streams_.find(stream_id); stream && !stream->read_aborted_ && stream->frame_scanner_.partial_frame()) {
+        return NGHTTP3_ERR_H3_FRAME_ERROR;
+    }
+    return 0;
+}
+
+int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span<const std::byte> bytes, bool track_bidi_stream, bool read_aborted, stream_input& input) {
     if (bytes.empty()) {
         return protocol_error_;
     }
@@ -411,7 +573,7 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
     if (unidirectional) {
         const bool peer_uni = role_ == http_connection_role::server ? (stream_id & 0x3) == 2 : (stream_id & 0x3) == 3;
         if (peer_uni) {
-            inspect_unidirectional(stream_id, bytes);
+            inspect_unidirectional(stream_id, bytes, input);
         }
         return protocol_error_;
     }
@@ -433,17 +595,43 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
         stream->read_aborted_ = true;
         clear_blocked(*stream);
     }
-    const auto frame_callback = [this, stream_id](std::uint64_t type, std::uint64_t length) noexcept {
-        observe_frame(stream_id, type, length);
+    const bool accepts_promise = !stream->read_aborted_ && role_ == http_connection_role::client;
+    const auto frame_callback = [this, stream, accepts_promise, &input](std::uint64_t type, std::uint64_t length) noexcept {
+        observe_frame(stream->id_, type, length);
+        if (accepts_promise && type == static_cast<std::uint64_t>(http3_frame_type::push_promise)) {
+            if (length == 0) {
+                record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);
+            } else {
+                input.deferred_bytes_ = 1;
+            }
+        }
     };
-    stream->frame_scanner_.scan(bytes, frame_callback, [this, stream](std::uint64_t type, std::span<const std::byte> payload, bool frame_ended) {
+    stream->frame_scanner_.scan(bytes, frame_callback, [this, stream, accepts_promise, &input](std::uint64_t type, std::span<const std::byte> payload, bool frame_ended) {
         if (type == static_cast<std::uint64_t>(http3_frame_type::headers)) {
             inspect_qpack_headers(*stream, payload, frame_ended);
         } else if (type == static_cast<std::uint64_t>(http3_frame_type::data) && !stream->blocked_) {
             stream->phase_ = section_phase::trailers;
+        } else if (accepts_promise && type == static_cast<std::uint64_t>(http3_frame_type::push_promise) && !payload.empty()) {
+            inspect_push_id(stream->frame_scanner_, payload, input);
+            return false;
         }
+        return true;
     });
+    if (input.deferred_bytes_ != 0 && !stream->frame_scanner_.deferred_push_length_) {
+        stream->frame_scanner_.deferred_push_length_ = bytes[bytes.size() - input.deferred_bytes_];
+    }
     return protocol_error_;
+}
+
+bool http3_raw_header_inspector::receiving_headers(std::int64_t stream_id) const noexcept {
+    const auto* stream = bidi_streams_.find(stream_id);
+    // QPACK can be blocked even after the whole frame arrived.
+    return stream && (stream->blocked_ || stream->frame_scanner_.receiving_headers());
+}
+
+bool http3_raw_header_inspector::qpack_blocked(std::int64_t stream_id) const noexcept {
+    const auto* stream = bidi_streams_.find(stream_id);
+    return stream && stream->blocked_;
 }
 
 void http3_raw_header_inspector::abort_stream_read(std::int64_t stream_id) noexcept {
@@ -484,7 +672,7 @@ http3_raw_header_inspector::section_report http3_raw_header_inspector::take_sect
     if (stream->accepted_sections_ != 0) {
         --stream->accepted_sections_;
     }
-    return {.rejected_ = rejected, .connect_length_ = std::move(stream->connect_length_)};
+    return {.rejected_ = rejected, .final_response_has_length_ = stream->final_response_has_length_, .connect_length_ = std::move(stream->connect_length_), .trailer_budget_ = stream->trailer_budget_};
 }
 
 }  // namespace ruvia::detail

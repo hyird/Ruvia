@@ -337,7 +337,8 @@ public:
     // operation expires with either this response or the destination. Hop-by-hop
     // and Connection-nominated fields are removed (RFC 9110 §7.6.1). A valid
     // untransformed Content-Length is reduced by bytes already consumed.
-    // Cache-Control: no-transform keeps raw encoding without server re-compression.
+    // Cache-Control: no-transform requires the original bytes. Forwarding decoded
+    // or partially consumed content throws std::logic_error before commit.
     // HTTP/1.1 uses chunked when the length is unknown or trailers may follow.
     // operation bounds commit, body and end. Both destinations use one chain.
     [[nodiscard]] task<tl::expected<void, http_client_failure>> pipe_to(stream_context& output, operation_options operation = {}) &;
@@ -858,6 +859,7 @@ public:
     [[nodiscard]] task<tl::expected<http_client_exchange, http_client_failure>> upload(http_client_upload_config config = {}) &&;
     // 使用本请求的方法、目标、字段和上传配置；只从 downstream 读取剩余正文，
     // 不自动复制请求头或请求 Trailer。并发转发最终响应（同 response.pipe_to）。
+    // 下游 OPTIONS / TRACE 的 Max-Forwards 由网关管理；耗尽或非法时在本跳答复。
     // 共享调用方、请求宿主和下游的取消及最早时限。响应提前结束时停止剩余上传；
     // 返回前收回读取通道。提交前失败可另选响应，提交后失败中止下游。
     [[nodiscard]] task<tl::expected<void, http_client_failure>> proxy_to(stream_context& downstream, http_client_upload_config config = {}, operation_options operation = {}) &&;

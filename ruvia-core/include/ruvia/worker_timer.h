@@ -8,10 +8,12 @@
 #include <optional>
 #include <utility>
 
+#include "ruvia/detail/cold_wait.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
+#include "ruvia/suspend_race.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/wait_result.h"
 #include "ruvia/worker_ref.h"
@@ -101,7 +103,8 @@ private:
 // Cold wait_bounds may move; a started one must stay address-stable.
 class wait_bounds final {
 public:
-    explicit wait_bounds(operation_options options) noexcept :
+    explicit wait_bounds(worker_ref worker, operation_options options = {}) noexcept :
+        worker_(std::move(worker)),
         timeout_(options.timeout_),
         token_(std::move(options.stop_token_)) {}
     wait_bounds(wait_bounds&& other) noexcept;
@@ -109,13 +112,15 @@ public:
     wait_bounds& operator=(const wait_bounds&) = delete;
     wait_bounds& operator=(wait_bounds&&) = delete;
 
-    // The first step of the owner's await_ready, on `worker`, which is borrowed
-    // until destruction. Throws std::logic_error(affinity_message) off that
-    // worker and std::logic_error when started twice. A relative timeout
-    // starts now.
-    void start(worker_ref worker, const char* affinity_message) &;
-    void start(worker_ref, const char*) && = delete;
+    // Binding is fixed at construction; the relative timeout starts here.
+    // An affinity failure still spends the single start attempt.
+    void start(const char* affinity_message = nullptr) &;
+    void start(const char* = nullptr) && = delete;
 
+    [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND {
+        return worker_;
+    }
+    const worker_ref& worker() const&& = delete;
     [[nodiscard]] const stop_token& token() const& noexcept RUVIA_LIFETIMEBOUND {
         return token_;
     }
@@ -159,10 +164,11 @@ private:
     friend struct detail::wait_bounds_access;
     [[nodiscard]] bool arm_deadline(void* owner, end_type end, bool retain_io = false) &;
 
+    detail::cold_wait wait_;
+    worker_ref worker_;
     std::optional<operation_timeout> timeout_;
     stop_token token_;
     operation_deadline deadline_;
-    worker_ref worker_;
     worker_timer_registration timer_;
 };
 
@@ -189,7 +195,7 @@ enum class sleep_status : std::uint8_t {
 
 class sleep_operation;
 
-// Suspend on the borrowed `worker_value` (must outlive the operation) until
+// Suspend on the retained `worker_value` until
 // elapsed, cancelled via stop_token, or worker_stopping. Non-positive durations
 // and past deadlines elapse immediately (unless stopped); durations saturate.
 [[nodiscard]] sleep_operation sleep_for(worker_ref worker_value, timeout_duration duration, stop_token stop_token_value = {}) noexcept;
@@ -201,7 +207,6 @@ class sleep_operation;
 // is requested.
 class sleep_operation final {
 public:
-    ~sleep_operation();
     sleep_operation(const sleep_operation&) = delete;
     sleep_operation& operator=(const sleep_operation&) = delete;
     sleep_operation(sleep_operation&& other) noexcept;
@@ -217,16 +222,12 @@ private:
     friend sleep_operation sleep_until(worker_ref, std::chrono::steady_clock::time_point, stop_token) noexcept;
 
     sleep_operation(worker_ref worker_value, operation_timeout target, stop_token stop_token_value) noexcept :
-        worker_(std::move(worker_value)),
-        bounds_({.timeout_ = target, .stop_token_ = std::move(stop_token_value)}) {}
+        bounds_(std::move(worker_value), {.timeout_ = target, .stop_token_ = std::move(stop_token_value)}) {}
 
     void on_end(wait_status status) noexcept;
 
-    worker_ref worker_;
     wait_bounds bounds_;
-    std::coroutine_handle<> continuation_{};
-    sleep_status result_{sleep_status::elapsed};
-    bool suspended_{false};
+    suspend_race_state<sleep_status> completion_;
     worker_timer_cancellation cancellation_;
     // Declared last so callback teardown completes before cancellation_ and
     // the timer registration begin destruction.

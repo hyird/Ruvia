@@ -82,6 +82,8 @@ public:
         const auto kind = c.request().query("k").value_or("");
         if (kind == "digest") {
             r.header("Content-Digest", "sha-256=:AAAA:");
+        } else if (kind == "legacy") {
+            r.header("dIGEST", "SHA-256=AAAA");
         } else if (kind == "nt") {
             r.header("Cache-Control", "public, no-transform");
         } else if (kind == "etag") {
@@ -168,6 +170,17 @@ public:
 #endif
     ruvia::task<void> stream(ruvia::stream_context& c) {
         const auto mode = c.request().query("m").value_or("plain");
+        if (mode == "digest" || mode == "late" || mode == "empty") {
+            constexpr std::array headers{ruvia::http_header_view{"Trailer", "X-End, rEpR-Digest"}};
+            constexpr std::array trailers{ruvia::http_header_view{"Repr-Digest", "sha-256=:AAAA:"}, ruvia::http_header_view{"X-End", "done"}, ruvia::http_header_view{"ETag", "\"identity\""}};
+            if (mode == "empty") {
+                co_await c.response().stream_text().finish(trailers);
+            } else if (auto writer = co_await (mode == "digest" ? c.response().stream_text({.headers_ = headers}) : c.response().stream_text()).commit()) {
+                co_await writer->write(std::string_view(small_body));
+                co_await std::move(*writer).finish(trailers);
+            }
+            co_return;
+        }
         const auto len = std::to_string(small_body.size());
         const std::array cl_h{ruvia::http_header_view{"Content-Length", len}};
         const std::array ce_h{ruvia::http_header_view{"Content-Encoding", "x-custom"}};
@@ -419,6 +432,17 @@ TEST(Ruvia, http1_compression_policy_files_precompressed_ranges_and_head) {
     auto server = make_compression_server();
     // 1. Policy: digest, no-transform (+406), tiny vs identity;q=0, ETag weaken + Accept-Ranges strip, media types, custom coding.
     EXPECT_FALSE(has_field(head_fields(fetch(server.endpoint(), req_str("GET", "/comp-policy?k=digest", "Accept-Encoding: gzip\r\n"))), "content-encoding:"));
+    const auto legacy = fetch(server.endpoint(), req_str("GET", "/comp-policy?k=legacy", "Accept-Encoding: gzip\r\n"));
+    EXPECT_TRUE(has_field(head_fields(legacy), "digest: sha-256=aaaa") && response_body(legacy) == small_body);
+    for (const auto mode : {"digest", "empty", "late"}) {
+        SCOPED_TRACE(mode);
+        const auto streamed = fetch(server.endpoint(), req_str("GET", std::string("/comp-stream?m=") + mode, "Accept-Encoding: gzip\r\nConnection: TE\r\nTE: trailers\r\n"));
+        const bool encoded = std::string_view(mode) == "late";
+        EXPECT_EQ(has_field(head_fields(streamed), "content-encoding: gzip"), encoded);
+        EXPECT_NE(streamed.find("\r\nX-End: done\r\n"), std::string::npos);
+        EXPECT_EQ(streamed.find("\r\nRepr-Digest: sha-256=:AAAA:\r\n") == std::string::npos, encoded);
+        EXPECT_EQ(streamed.find("\r\nETag: \"identity\"\r\n") == std::string::npos, encoded);
+    }
     EXPECT_FALSE(has_field(head_fields(fetch(server.endpoint(), req_str("GET", "/comp-policy?k=nt", "Accept-Encoding: gzip\r\n"))), "content-encoding:"));
     EXPECT_TRUE(fetch(server.endpoint(), req_str("GET", "/comp-policy?k=nt", "Accept-Encoding: gzip, identity;q=0\r\n")).starts_with("HTTP/1.1 406 "));
     EXPECT_FALSE(has_field(head_fields(fetch(server.endpoint(), req_str("GET", "/comp-body?sz=tiny", "Accept-Encoding: gzip\r\n"))), "content-encoding:"));

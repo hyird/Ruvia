@@ -13,6 +13,7 @@
 
 #include <nghttp3/nghttp3.h>
 
+#include "fields/http_field_text.h"
 #include "http3/http3_connection_impl.h"
 #include "multiplexed/http_binary_fields.h"
 #include "multiplexed/http_binary_message.h"
@@ -20,6 +21,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_message.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_priority.h"
 #include "ruvia/http_protocol.h"
@@ -209,6 +211,46 @@ http_finish_status http3_connection::impl::end_body_stream(stream_state& stream,
     return http_finish_status::accepted;
 }
 
+std::optional<std::size_t> http3_connection::impl::request_id_history::prepare(std::int64_t id) {
+    // Reserve a new or split gap before the irreversible native submission.
+    if (id >= next_) {
+        if (id > next_) {
+            detail::reserve_geometric(gaps_, gaps_.size() + 1);
+        }
+        return gaps_.size();
+    }
+    const auto it = std::ranges::lower_bound(gaps_, id, {}, &gap::last_);
+    if (it == gaps_.end() || id < it->first_) {
+        return std::nullopt;
+    }
+    const auto index = static_cast<std::size_t>(it - gaps_.begin());
+    if (id != it->first_ && id != it->last_) {
+        detail::reserve_geometric(gaps_, gaps_.size() + 1);
+    }
+    return index;
+}
+
+void http3_connection::impl::request_id_history::commit(std::int64_t id, std::size_t index) noexcept {
+    if (id >= next_) {
+        if (id > next_) {
+            gaps_.push_back({next_, id - 4});
+        }
+        next_ = id + 4;
+        return;
+    }
+    auto it = gaps_.begin() + static_cast<std::ptrdiff_t>(index);
+    if (it->first_ == it->last_) {
+        gaps_.erase(it);
+    } else if (id == it->first_) {
+        it->first_ += 4;
+    } else if (id == it->last_) {
+        it->last_ -= 4;
+    } else {
+        const auto last = std::exchange(it->last_, id - 4);
+        gaps_.insert(it + 1, gap{id + 4, last});
+    }
+}
+
 http_submit_status http3_connection::impl::submit_request_head(http_stream_id stream_id, const http_request_head_view& request, std::span<const http_header> offer) {
     if (connection_error_) {
         return http_submit_status::closed;
@@ -229,9 +271,13 @@ http_submit_status http3_connection::impl::submit_request_head(http_stream_id st
             extended_connect = http_submit_status::peer_capability_unavailable;
         }
     }
-    detail::binary_request_plan plan(request, offer);
+    detail::binary_request_plan plan(request, http_protocol_version::http3, offer);
     if (const auto status = plan.prepare(outbound_field_limit(), local_settings_.request_target_policy_, extended_connect); status != http_submit_status::accepted) {
         return status;
+    }
+    const auto slot = submitted_requests_.prepare(*native_id);
+    if (!slot) {
+        return http_submit_status::invalid_state;
     }
     outbound_fields fields;
     fields.prepare_request(plan);
@@ -250,6 +296,7 @@ http_submit_status http3_connection::impl::submit_request_head(http_stream_id st
     if (result != 0) {
         return submit_status_from(result);
     }
+    submitted_requests_.commit(*native_id, *slot);
     stream->message_.send_request_head(plan);
     return http_submit_status::accepted;
 }

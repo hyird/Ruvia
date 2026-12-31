@@ -12,7 +12,7 @@
 #include <asio/ip/udp.hpp>
 #include <asio/ssl/context.hpp>
 
-#include "client/exchange/http_client_request_storage.h"
+#include "client/exchange/http_client_execution.h"
 #include "client/pool/http_client_idle_lru.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/operation_options.h"
@@ -57,12 +57,6 @@ private:
     std::uint64_t clock_{};
 };
 
-enum class http3_exchange_result : std::uint8_t {
-    complete,
-    alternative_failed,
-    extended_connect_unavailable,
-};
-
 // Worker-affine UDP/TLS/QUIC session owner of one route. The pool keeps this
 // owner alive until it is reclaimable, and through join() on shutdown,
 // including cancellation completions of both UDP directions.
@@ -72,7 +66,7 @@ public:
     ~http3_client_connection();
     http3_client_connection(const http3_client_connection&) = delete;
     http3_client_connection& operator=(const http3_client_connection&) = delete;
-    [[nodiscard]] task<http3_exchange_result> execute(const http_client_request_storage& request, bool fallback, std::string_view alt_used, client_exchange_deadline_tracker& deadlines, stop_token stop, http_client_response_state& response);
+    [[nodiscard]] task<client_attempt_result> execute(client_request_execution& execution, std::string_view alt_used);
     void close() noexcept;
     void retire_addresses() noexcept;
     [[nodiscard]] std::uint64_t connection_id() const noexcept;
@@ -112,7 +106,7 @@ private:
     class session;
     class address_race;
     static void evict_idle_callback(void* owner) noexcept;
-    [[nodiscard]] task<void> select_endpoint(bool allow_early, client_exchange_deadline_tracker& deadlines, stop_token stop, http_client_response_state& response);
+    [[nodiscard]] task<void> select_endpoint(bool allow_early, client_request_execution& execution);
 
     http_client_pool& pool_;
     http3_client_tls& tls_;

@@ -29,7 +29,6 @@
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/rate_limiting.h"
 #include "ruvia/routes.h"
-#include "ruvia/static_root.h"
 #include "ruvia/validation_issue.h"
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_pool.h"
@@ -38,14 +37,13 @@
 
 namespace ruvia {
 
-class http_client;
 namespace detail {
 struct capability_host_access;
 }  // namespace detail
+
 // In-memory testing facade for applications built on Ruvia -- the actix
-// test_request / Hono app.request() analog. test_app serves exactly the
-// routes declared through routes(...) (none by default),
-// compiles them with the same route plan application::run() uses,
+// test_request / Hono app.request() analog. test_app compiles the declarations
+// supplied through routes() with the same route plan application::run() uses,
 // finalizes the production route table, and dispatches TestRequests through
 // the real buffered request chain of a server with default options: request
 // admission (body ceilings, rate limits), routing,
@@ -220,30 +218,18 @@ public:
     test_app(test_app&&) = delete;
     test_app& operator=(test_app&&) = delete;
 
-    // Assembles domain route declarations (`void(ruvia::routes&)`) served by
-    // this test_app before its first dispatch(). Callable multiple times;
-    // clear_routes() drops previously registered routes before finalization.
-    template <detail::route_configurator_callable fn_type>
-    test_app& routes(fn_type&& configure) & RUVIA_LIFETIMEBOUND {
-        auto&& ref = configure;
-        return apply_routes(detail::bind_route_configurator(ref));
-    }
-    test_app& clear_routes() & RUVIA_LIFETIMEBOUND;
-
     test_app& set_server_config(server_config config) & RUVIA_LIFETIMEBOUND;
     [[nodiscard]] const ruvia::env& env() const& noexcept RUVIA_LIFETIMEBOUND;
     const ruvia::env& env() const&& = delete;
     test_app& set_env(ruvia::env environment) & RUVIA_LIFETIMEBOUND;
-    test_app& set_static_root(static_root_publisher publisher) & RUVIA_LIFETIMEBOUND;
-    test_app& clear_static_root() & RUVIA_LIFETIMEBOUND;
     test_app& set_trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND;
     test_app& clear_trusted_proxies() & RUVIA_LIFETIMEBOUND;
 
     // The worker handle this test_app executes on (its private
     // worker for the default constructor, or the borrowed external worker), so
-    // tests can construct and connect standalone http_client (or ruvia::db
-    // clients bound via ruvia::bind_http_client() / ruvia::bind_db() /
-    // ruvia::bind_redis()) on the exact worker that executes test_app requests.
+    // tests can construct and connect standalone clients (bound via
+    // bind_client / bind_http_client / bind_db / bind_redis) on the exact
+    // worker that executes test_app requests.
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
     const worker_ref& worker() const&& = delete;
 
@@ -260,15 +246,13 @@ public:
 
 private:
     friend class dispatch_configuration<test_app>;
+    friend class borrowed_client_installer;
     friend struct detail::capability_host_access;
 
-    void require_stopped(const char* running_message = "test_app must be configured before its first dispatch()") const;
-    [[nodiscard]] worker_capability_catalog capabilities() const;
-    [[nodiscard]] bool try_set_capabilities(const worker_capability_catalog& expected, worker_capability_catalog replacement) &;
     test_app& bind_erased_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) &;
-    test_app& apply_routes(route_configurator configure) &;
-
-    void edit_configuration(function_ref<void(detail::app_configuration&)> edit);
+    [[nodiscard]] detail::route_collection stage_routes(route_configurator configure);
+    void edit_configuration(function_ref<void(detail::app_configuration&)> edit) const;
+    void require_stopped(const char* running_message = "test_app must be configured before its first dispatch()") const;
 
     struct impl_type;
     std::unique_ptr<impl_type> impl_;

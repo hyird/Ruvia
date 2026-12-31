@@ -53,33 +53,45 @@ void parse_first_delta_seconds(std::string_view arg, bool& seen, std::optional<s
     }
 }
 
-[[nodiscard]] bool parse_nominated_field_list_arg(std::string_view validated_arg, auto&& add_field) noexcept {
-    if (validated_arg.front() != '"') {
-        return add_field(validated_arg);
+[[nodiscard]] bool parse_nominated_field_list_arg(std::string_view arg, bool continued, bool more, auto&& add_field) noexcept {
+    if (!continued) {
+        if (!arg.starts_with('"')) {
+            return is_valid_http_header_name(arg) && add_field(arg);
+        }
+        arg.remove_prefix(1);
+    }
+    if (!more) {
+        if (!arg.ends_with('"')) {
+            return false;
+        }
+        arg.remove_suffix(1);
     }
 
     // Only decoded field names count against the storage limit. Borrow each
     // name unless a quoted-pair interrupts its contiguous spelling.
     std::array<char, (std::numeric_limits<std::uint8_t>::max)()> decoded_name;
-    http_quoted_string_cursor cursor(validated_arg);
     std::size_t name_start = 0;
     std::size_t name_size = 0;
     bool copied = false;
     bool trailing_ows = false;
-    bool saw_name = false;
-    for (;;) {
-        unsigned char byte = 0;
-        const bool has_byte = cursor.next(byte);
-        if (!has_byte || byte == ',') {
+    for (std::size_t byte_offset = 0;; ++byte_offset) {
+        // Even a quoted-pair encoding the implicit comma separates names
+        // after decoding, so no field name can straddle a line boundary.
+        if (byte_offset < arg.size() && arg[byte_offset] == '\\') {
+            if (++byte_offset == arg.size() && !more) {
+                return false;
+            }
+        }
+        const auto byte = static_cast<unsigned char>(byte_offset == arg.size() ? ',' : arg[byte_offset]);
+        if (byte == ',') {
             if (name_size != 0) {
-                const auto name = copied ? std::string_view(decoded_name.data(), name_size) : validated_arg.substr(name_start, name_size);
+                const auto name = copied ? std::string_view(decoded_name.data(), name_size) : arg.substr(name_start, name_size);
                 if (!add_field(name)) {
                     return false;
                 }
-                saw_name = true;
             }
-            if (!has_byte) {
-                return saw_name;
+            if (byte_offset == arg.size()) {
+                return true;
             }
             name_size = 0;
             trailing_ows = false;
@@ -89,12 +101,11 @@ void parse_first_delta_seconds(std::string_view arg, bool& seen, std::optional<s
             if (trailing_ows || name_size == decoded_name.size() || !is_http_token_char(byte)) {
                 return false;
             }
-            const auto byte_offset = cursor.consumed() - 1;
             if (name_size == 0) {
                 name_start = byte_offset;
                 copied = false;
             } else if (!copied && byte_offset != name_start + name_size) {
-                std::copy_n(validated_arg.data() + name_start, name_size, decoded_name.data());
+                std::copy_n(arg.data() + name_start, name_size, decoded_name.data());
                 copied = true;
             }
             if (copied) {
@@ -107,6 +118,15 @@ void parse_first_delta_seconds(std::string_view arg, bool& seen, std::optional<s
 
 [[nodiscard]] bool is_bare_no_transform(std::string_view directive) noexcept {
     return http_ascii_equals_ignore_case(directive, "no-transform");
+}
+
+[[nodiscard]] bool line_has_no_transform(std::string_view line, bool& quoted) noexcept {
+    bool found = false;
+    detail::visit_http_list_line(line, quoted, [&found](std::string_view part, bool continued) noexcept {
+        found = !continued && is_bare_no_transform(part);
+        return !found;
+    });
+    return found;
 }
 
 constexpr std::string_view cache_control_name = "Cache-Control";
@@ -132,10 +152,12 @@ constexpr std::string_view cache_control_name = "Cache-Control";
 class cache_control_rewrite final {
 public:
     void preserve_directives(std::string_view field_value) {
-        detail::http_visit_comma_separated_quoted(field_value, [this](std::string_view token) {
-            const auto eq = token.find('=');
-            const auto name = http_trim_ows(eq == std::string_view::npos ? token : token.substr(0, eq));
-            if (!name.empty() && !http_ascii_equals_ignore_case(name, "max-age")) {
+        detail::visit_http_list_line(field_value, quoted_, [this](std::string_view token, bool continued) {
+            if (!continued) {
+                const auto name = http_trim_ows(token.substr(0, token.find('=')));
+                preserve_ = !name.empty() && !http_ascii_equals_ignore_case(name, "max-age");
+            }
+            if (preserve_) {
                 text_.append_member(token);
             }
             return true;
@@ -167,32 +189,58 @@ public:
 
 private:
     detail::http_field_list_text text_;
+    bool quoted_{false};
+    bool preserve_{false};
 };
 
 }  // namespace
 
 void cache_control_field_parser::update(std::string_view value) noexcept {
-    detail::http_visit_comma_separated_quoted(value, [this](std::string_view token) noexcept {
-        const auto eq = token.find('=');
-        const bool has_argument = eq != std::string_view::npos;
-        const auto name = eq == std::string_view::npos ? token : token.substr(0, eq);
-        const auto arg = eq == std::string_view::npos ? std::string_view{} : token.substr(eq + 1);
-        const auto parse_field_qualified = [this, has_argument, arg](cache_control_directive directive, cache_control_directive unqualified, cache_control::nominated_field_set& fields) noexcept {
-            // RFC 9111 §§5.2.2.3 and 5.2.2.7: restrictive directives fail
-            // closed to their unqualified form when the field list is absent,
-            // malformed, or unparseable.
-            value_.set(directive);
-            if (value_.has(unqualified)) {
-                return;
+    detail::visit_http_list_line(value, quoted_, [this](std::string_view token, bool continued) noexcept {
+        const auto parse_field_qualified = [this, continued](cache_control_directive directive, std::string_view arg) noexcept {
+            const bool privacy = directive == cache_control_directive::private_;
+            const auto unqualified = privacy ? cache_control_directive::private_unqualified : cache_control_directive::no_cache_unqualified;
+            auto& fields = privacy ? value_.private_fields_ : value_.no_cache_fields_;
+            if (!continued) {
+                value_.set(directive);
+                if (value_.has(unqualified)) {
+                    return;
+                }
+                saw_field_name_ = false;
             }
-            const auto add_field = [&fields](std::string_view field_name) noexcept {
+            const auto add_field = [this, &fields](std::string_view field_name) noexcept {
+                saw_field_name_ = true;
                 return fields.add_lowercase(field_name);
             };
-            if (!has_argument || !is_http_token_or_quoted_string(arg) || !parse_nominated_field_list_arg(arg, add_field)) {
+            // RFC 9111 §§5.2.2.4 and 5.2.2.7: do not expose a partial
+            // field list. An incomplete or malformed list is unqualified.
+            if (!parse_nominated_field_list_arg(arg, continued, quoted_, add_field) || (!quoted_ && !saw_field_name_)) {
                 value_.set(unqualified);
                 fields.clear();
+            } else if (quoted_) {
+                value_.set(unqualified);
+                pending_directive_ = directive;
+            } else if (continued) {
+                value_.clear_directive(unqualified);
             }
         };
+        if (continued) {
+            const auto pending = std::exchange(pending_directive_, {});
+            if (pending == cache_control_directive::private_ || pending == cache_control_directive::no_cache) {
+                parse_field_qualified(pending, token);
+            } else if (pending == cache_control_directive::immutable) {
+                if (quoted_) {
+                    pending_directive_ = pending;
+                } else if (token.ends_with('"')) {
+                    value_.set(pending);
+                }
+            }
+            return true;
+        }
+        const auto eq = token.find('=');
+        const bool has_argument = eq != std::string_view::npos;
+        const auto name = token.substr(0, eq);
+        const auto arg = has_argument ? token.substr(eq + 1) : std::string_view{};
         switch (name.size()) {
             case 6U:
                 if (!has_argument && http_ascii_equals_ignore_case(name, "public")) {
@@ -203,21 +251,26 @@ void cache_control_field_parser::update(std::string_view value) noexcept {
                 if (http_ascii_equals_ignore_case(name, "max-age")) {
                     parse_first_delta_seconds(arg, max_age_seen_, value_.max_age_);
                 } else if (http_ascii_equals_ignore_case(name, "private")) {
-                    parse_field_qualified(cache_control_directive::private_, cache_control_directive::private_unqualified, value_.private_fields_);
+                    parse_field_qualified(cache_control_directive::private_, arg);
                 }
                 break;
             case 8U:
                 if (http_ascii_equals_ignore_case(name, "no-store")) {
                     value_.set(cache_control_directive::no_store);
                 } else if (http_ascii_equals_ignore_case(name, "no-cache")) {
-                    parse_field_qualified(cache_control_directive::no_cache, cache_control_directive::no_cache_unqualified, value_.no_cache_fields_);
+                    parse_field_qualified(cache_control_directive::no_cache, arg);
                 } else if (http_ascii_equals_ignore_case(name, "s-maxage")) {
                     parse_first_delta_seconds(arg, s_max_age_seen_, value_.s_max_age_);
                 }
                 break;
             case 9U:
-                if (!has_argument && http_ascii_equals_ignore_case(name, "immutable")) {
-                    value_.set(cache_control_directive::immutable);
+                // RFC 8246 §2 ignores the argument, not the directive.
+                if (http_ascii_equals_ignore_case(name, "immutable")) {
+                    if (quoted_ && arg.starts_with('"')) {
+                        pending_directive_ = cache_control_directive::immutable;
+                    } else if (!has_argument || is_http_token_or_quoted_string(arg)) {
+                        value_.set(cache_control_directive::immutable);
+                    }
                 } else if (http_ascii_equals_ignore_case(name, "max-stale")) {
                     if (has_argument) {
                         parse_first_delta_seconds(arg, max_stale_seen_, value_.max_stale_);
@@ -244,6 +297,8 @@ void cache_control_field_parser::update(std::string_view value) noexcept {
             case 15U:
                 if (!has_argument && http_ascii_equals_ignore_case(name, "must-revalidate")) {
                     value_.set(cache_control_directive::must_revalidate);
+                } else if (!has_argument && http_ascii_equals_ignore_case(name, "must-understand")) {
+                    value_.set(cache_control_directive::must_understand);
                 }
                 break;
             case 16U:
@@ -276,17 +331,14 @@ cache_control parse_cache_control(const http_header_range_view& headers) noexcep
 }
 
 bool has_http_cache_no_transform(std::string_view field_value) noexcept {
-    bool found = false;
-    detail::http_visit_comma_separated_quoted(field_value, [&found](std::string_view directive) noexcept {
-        found = is_bare_no_transform(directive);
-        return !found;
-    });
-    return found;
+    bool quoted = false;
+    return line_has_no_transform(field_value, quoted);
 }
 
 bool has_http_cache_no_transform(const http_header_range_view& headers) noexcept {
+    bool quoted = false;
     for (const auto field : headers) {
-        if (is_cache_control_line(field) && has_http_cache_no_transform(field.value())) {
+        if (is_cache_control_line(field) && line_has_no_transform(field.value(), quoted)) {
             return true;
         }
     }
@@ -349,7 +401,7 @@ struct targeted_cache_control_access final {
             auto item = http_sf_value::make_boolean(true);
             if (parser.consume('=')) {
                 item = {};
-                const bool retain_text = (key == "private" || key == "no-cache") && !parser.empty() && parser.peek() != ':' && parser.peek() != '%';
+                const bool retain_text = (key == "private" || key == "no-cache") && !parser.empty() && parser.peek() == '"';
                 if (!parser.member(item, retain_text)) {
                     return std::nullopt;
                 }
@@ -385,28 +437,18 @@ struct targeted_cache_control_access final {
                         result.clear_directive(flag_dir);
                         result.clear_directive(unqual_dir);
                     }
-                } else if (item.kind_ == http_sf_value::kind_type::string || item.kind_ == http_sf_value::kind_type::token) {
+                } else if (item.kind_ == http_sf_value::kind_type::string) {
+                    // RFC 9213 §2.1 maps qualified directives to Strings only.
                     fields.clear();
-                    result.clear_directive(unqual_dir);
                     result.set(flag_dir);
-                    std::array<char, 256> unescaped{};
-                    std::string_view list_text = item.text();
-                    if (item.kind_ == http_sf_value::kind_type::string && item.has_escapes_) {
-                        std::size_t out_len = 0;
-                        for (std::size_t i = 0; i < list_text.size(); ++i) {
-                            if (list_text[i] == '\\' && i + 1U < list_text.size()) {
-                                ++i;
-                            }
-                            if (out_len >= unescaped.size()) {
-                                result.set(unqual_dir);
-                                fields.clear();
-                                return;
-                            }
-                            unescaped[out_len++] = list_text[i];
-                        }
-                        list_text = std::string_view(unescaped.data(), out_len);
+                    // Neither SF escape (DQUOTE or backslash) can occur in a
+                    // field name. Treat such a list as unqualified.
+                    if (item.has_escapes_) {
+                        result.set(unqual_dir);
+                        return;
                     }
-                    http_field_name_list names(list_text);
+                    result.clear_directive(unqual_dir);
+                    http_field_name_list names(item.text());
                     bool saw_name = false;
                     bool ok = true;
                     while (const auto field_name = names.next()) {
@@ -433,14 +475,14 @@ struct targeted_cache_control_access final {
                 apply_bool_directive(cache_control_directive::no_transform);
             } else if (key == "must-revalidate") {
                 apply_bool_directive(cache_control_directive::must_revalidate);
+            } else if (key == "must-understand") {
+                apply_bool_directive(cache_control_directive::must_understand);
             } else if (key == "proxy-revalidate") {
                 apply_bool_directive(cache_control_directive::proxy_revalidate);
             } else if (key == "public") {
                 apply_bool_directive(cache_control_directive::public_);
             } else if (key == "immutable") {
                 apply_bool_directive(cache_control_directive::immutable);
-            } else if (key == "only-if-cached") {
-                apply_bool_directive(cache_control_directive::only_if_cached);
             } else if (key == "private") {
                 apply_qualified_directive(cache_control_directive::private_, cache_control_directive::private_unqualified, result.private_fields_);
             } else if (key == "no-cache") {
@@ -453,19 +495,6 @@ struct targeted_cache_control_access final {
                 apply_delta_directive(result.stale_while_revalidate_);
             } else if (key == "stale-if-error") {
                 apply_delta_directive(result.stale_if_error_);
-            } else if (key == "min-fresh") {
-                apply_delta_directive(result.min_fresh_);
-            } else if (key == "max-stale") {
-                if (const auto b = item.boolean(); b && *b) {
-                    result.set(cache_control_directive::max_stale_any);
-                    result.max_stale_.reset();
-                } else if (const auto value = item.integer(); value && *value >= 0) {
-                    result.clear_directive(cache_control_directive::max_stale_any);
-                    result.max_stale_ = static_cast<std::uint64_t>(*value);
-                } else {
-                    result.clear_directive(cache_control_directive::max_stale_any);
-                    result.max_stale_.reset();
-                }
             }
 
             parser.ows();
@@ -501,24 +530,10 @@ std::optional<cache_control> parse_targeted_cache_control(const http_header_rang
 }
 
 targeted_cache_control_selection resolve_targeted_cache_control(const http_header_range_view& headers, std::span<const borrowed_text> target_headers) {
-    const auto end = headers.end();
-    auto first_standard = end;
-    auto standard_name = cache_control_name;
-    bool checked_standard = false;
     for (const auto target_entry : target_headers) {
         const auto target_name = target_entry.view();
-        if (target_name.empty()) {
-            continue;
-        }
-        if (http_ascii_equals_ignore_case(target_name, cache_control_name)) {
-            if (!checked_standard) {
-                checked_standard = true;
-                first_standard = std::ranges::find_if(headers, is_cache_control_line);
-                if (first_standard != end) {
-                    standard_name = target_name;
-                    break;
-                }
-            }
+        // RFC 9213 §2.2: neither standard field can override a targeted policy.
+        if (target_name.empty() || http_ascii_equals_ignore_case(target_name, cache_control_name) || http_ascii_equals_ignore_case(target_name, "Expires")) {
             continue;
         }
         if (const auto targeted = parse_targeted_cache_control(headers, target_name)) {
@@ -529,15 +544,14 @@ targeted_cache_control_selection resolve_targeted_cache_control(const http_heade
             };
         }
     }
-    if (!checked_standard) {
-        first_standard = std::ranges::find_if(headers, is_cache_control_line);
-    }
+    const auto first_standard = std::ranges::find_if(headers, is_cache_control_line);
+    const auto end = headers.end();
     if (first_standard == end) {
         return {};
     }
     return {
         .control_ = parse_cache_control_lines(first_standard, end),
-        .selected_header_ = standard_name,
+        .selected_header_ = cache_control_name,
         .targeted_ = false,
     };
 }

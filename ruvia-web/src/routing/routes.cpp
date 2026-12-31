@@ -3,15 +3,20 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
-#include "capability/worker_state.h"
+#include "capability/worker_capabilities.h"
+#include "file/static_root_publisher.h"
 #include "routing/rate_limit.h"
 #include "routing/route_table.h"
 #include "ruvia/app.h"
@@ -108,103 +113,60 @@ std::string_view require_extended_connect_protocol(std::string_view protocol) {
     return protocol;
 }
 
-std::size_t route_collection::ensure_controller(controller_descriptor descriptor) {
-    for (std::size_t index = 0; index < controllers_.size(); ++index) {
-        if (controllers_[index].type_key_ == descriptor.type_key_) {
-            return index;
+route_methods::route_methods(std::string_view token) :
+    route_methods(classify_http_method(token)) {
+    if (methods_[0] == http_known_method::connect) {
+        throw std::invalid_argument("CONNECT routes must use connect() or connect_protocol()");
+    }
+    if (methods_[0] == http_known_method::unknown) {
+        if (!is_valid_http_method_token(token)) {
+            throw std::invalid_argument("route method must be a valid HTTP token");
         }
+        extension_ = token;
     }
-    const auto slot = controllers_.size();
-    controllers_.push_back(descriptor);
-    return slot;
 }
 
-std::size_t route_collection::add_callable(callable_descriptor descriptor) {
-    const auto slot = callables_.size();
-    callables_.push_back(std::move(descriptor));
-    return slot;
+route_methods::route_methods(std::span<const http_known_method> methods) :
+    count_(0) {
+    if (methods.empty()) {
+        throw std::invalid_argument("routes::on requires at least one HTTP method");
+    }
+    std::uint32_t seen = 0;
+    for (const auto method : methods) {
+        if (static_cast<std::size_t>(method) >= routable_count) {
+            throw std::invalid_argument("routes::on requires routable HTTP methods");
+        }
+        const auto bit = http_known_method_bit(method);
+        if ((seen & bit) != 0) {
+            throw std::invalid_argument("routes::on requires distinct HTTP methods");
+        }
+        seen |= bit;
+        methods_[count_++] = method;
+    }
 }
 
-void route_collection::append_route(staged_route route) {
-    if (!is_valid_http_method_token(route.method_)) {
-        throw std::invalid_argument("route method must be a valid HTTP token");
-    }
-    routes_.push_back(std::move(route));
+route_collection stage_routes(route_configurator configure) {
+    route_collection batch;
+    routes builder(batch);
+    configure(builder);
+    return batch;
 }
 
 void route_collection::merge_from(route_collection&& other) {
-    if (other.routes_.empty()) {
+    if (routes_.empty()) {
+        routes_.swap(other.routes_);
         return;
     }
-    std::vector<std::size_t> controller_remap;
-    controller_remap.reserve(other.controllers_.size());
-    for (const auto& ctrl : other.controllers_) {
-        controller_remap.push_back(ensure_controller(ctrl));
+    // No user objects move: the declarations only transfer their owners.
+    // Grow before publishing the first route, including for repeated modules.
+    static_assert(std::is_nothrow_move_constructible_v<staged_route>);
+    const auto required = routes_.size() + other.routes_.size();
+    if (required > routes_.capacity()) {
+        routes_.reserve((std::max)(required, routes_.size() * 2));
     }
-    const auto callable_offset = callables_.size();
-    callables_.reserve(callable_offset + other.callables_.size());
-    for (auto& callable : other.callables_) {
-        callables_.push_back(std::move(callable));
-    }
-    routes_.reserve(routes_.size() + other.routes_.size());
     for (auto& route : other.routes_) {
-        if (route.is_controller_) {
-            route.target_slot_ = controller_remap[route.target_slot_];
-        } else {
-            route.target_slot_ += callable_offset;
-        }
         routes_.push_back(std::move(route));
     }
-    other.clear();
-}
-
-void route_collection::clear() noexcept {
-    routes_.clear();
-    callables_.clear();
-    controllers_.clear();
-}
-
-controller_store::controller_store(const compiled_route_plan& plan, bool multi_worker) :
-    controller_store() {
-    const auto controller_list = plan.controllers();
-    const auto callable_list = plan.callables();
-    controllers_.reserve(controller_list.size());
-    for (const auto& descriptor : controller_list) {
-        controllers_.emplace_back(descriptor.create_(), descriptor.destroy_);
-    }
-    callable_ptrs_.reserve(callable_list.size());
-    owned_callables_.reserve(callable_list.size());
-    for (const auto& descriptor : callable_list) {
-        if (descriptor.multi_worker_safe()) {
-            auto& created = owned_callables_.emplace_back(descriptor.create_(descriptor.prototype_.get()), descriptor.destroy_);
-            callable_ptrs_.push_back(created.get());
-        } else {
-            if (multi_worker) {
-                throw std::invalid_argument("move-only route callables cannot be shared across multiple workers");
-            }
-            callable_ptrs_.push_back(descriptor.single_owner_.get());
-        }
-    }
-}
-
-void controller_store::reset() noexcept {
-    callable_ptrs_.clear();
-    retire_worker_instances(owned_callables_);
-    retire_worker_instances(controllers_);
-}
-
-controller_store::~controller_store() {
-    reset();
-}
-
-controller_store& controller_store::operator=(controller_store&& other) noexcept {
-    if (this != &other) {
-        reset();
-        controllers_ = std::move(other.controllers_);
-        owned_callables_ = std::move(other.owned_callables_);
-        callable_ptrs_ = std::move(other.callable_ptrs_);
-    }
-    return *this;
 }
 
 std::string_view normalize_fallback_prefix(std::string_view prefix) {
@@ -224,22 +186,30 @@ std::string_view normalize_fallback_prefix(std::string_view prefix) {
 }
 
 app_configuration::app_configuration() = default;
+app_configuration::~app_configuration() = default;
 
-void app_configuration::add_middleware(owned_middleware_descriptor&& descriptor) {
-    const auto& value = descriptor.descriptor_;
-    if (value.validated_model_type_key() != nullptr) {
-        throw std::invalid_argument("validator middleware binds to a route and cannot be app-wide");
-    }
-    if (value.request_body_limit() != 0) {
-        throw std::invalid_argument("body_limit binds to a route or group and cannot be app-wide");
-    }
-    middlewares_.push_back(std::move(descriptor));
+worker_capability_definitions app_configuration::compile_capabilities() const& {
+    return {.plan_ = capabilities_.compile(), .worker_states_ = worker_states_};
 }
 
-std::vector<owned_middleware_descriptor> app_configuration::clear_middlewares() noexcept {
-    std::vector<owned_middleware_descriptor> retired;
-    retired.swap(middlewares_);
-    return retired;
+bool app_configuration::requires_static_root_scan() const noexcept {
+    return std::holds_alternative<std::unique_ptr<document_root_config_storage>>(static_root_);
+}
+
+bool app_configuration::schedules_static_root_refresh() const noexcept {
+    const auto* config = std::get_if<std::unique_ptr<document_root_config_storage>>(&static_root_);
+    return config && (*config)->refresh_interval_.has_value();
+}
+
+std::shared_ptr<static_root_publisher_state> app_configuration::prepare_static_root(bool precompress) const {
+    if (const auto* publisher = std::get_if<std::shared_ptr<static_root_publisher_state>>(&static_root_)) {
+        return *publisher;
+    }
+    auto config = *std::get<std::unique_ptr<document_root_config_storage>>(static_root_);
+    if (!precompress) {
+        config.precompression_ = {};
+    }
+    return std::make_shared<static_root_publisher_state>(std::move(config));
 }
 
 void app_configuration::add_worker_state(worker_state_definition&& definition) {
@@ -332,9 +302,56 @@ void dispatch_configuration<host_type>::require_editable() {
 }
 
 template <typename host_type>
-host_type& dispatch_configuration<host_type>::add_middleware(detail::owned_middleware_descriptor descriptor) {
-    return edit([&descriptor](detail::app_configuration& configuration) {
-        configuration.add_middleware(std::move(descriptor));
+host_type& dispatch_configuration<host_type>::apply_routes(route_configurator configure) {
+    auto batch = [&] {
+        if constexpr (std::same_as<host_type, test_app> || std::same_as<host_type, router>) {
+            // Single-owner hosts also guard against reentrant dispatch/freeze.
+            return static_cast<host_type&>(*this).stage_routes(configure);
+        } else {
+            require_editable();
+            return detail::stage_routes(configure);
+        }
+    }();
+    return edit([&batch](detail::app_configuration& configuration) {
+        configuration.routes_.merge_from(std::move(batch));
+    });
+}
+
+template <typename host_type>
+host_type& dispatch_configuration<host_type>::clear_routes() & {
+    detail::route_collection retired;
+    return edit([&retired](detail::app_configuration& configuration) {
+        retired = std::exchange(configuration.routes_, {});
+    });
+}
+
+template <typename host_type>
+worker_capability_catalog dispatch_configuration<host_type>::capabilities() const
+    requires(!std::same_as<host_type, router>)
+{
+    worker_capability_catalog snapshot;
+    const auto capture = [&snapshot](const detail::app_configuration& configuration) {
+        snapshot = configuration.capabilities_;
+    };
+    static_cast<const host_type&>(*this).edit_configuration(capture);
+    return snapshot;
+}
+
+template <typename host_type>
+bool dispatch_configuration<host_type>::try_set_capabilities(const worker_capability_catalog& expected, worker_capability_catalog replacement) &
+    requires(!std::same_as<host_type, router>)
+{
+    bool published = false;
+    edit([&](detail::app_configuration& configuration) {
+        published = configuration.capabilities_.try_swap(expected, replacement);
+    });
+    return published;
+}
+
+template <typename host_type>
+host_type& dispatch_configuration<host_type>::add_middleware(detail::host_middleware_registration registration) {
+    return edit([&registration](detail::app_configuration& configuration) {
+        configuration.middlewares_.push_back(std::move(registration));
     });
 }
 
@@ -363,9 +380,9 @@ host_type& dispatch_configuration<host_type>::on_not_found(http_not_found_handle
 
 template <typename host_type>
 host_type& dispatch_configuration<host_type>::clear_middlewares() & {
-    std::vector<detail::owned_middleware_descriptor> retired;
+    std::vector<detail::host_middleware_registration> retired;
     return edit([&retired](detail::app_configuration& configuration) {
-        retired = configuration.clear_middlewares();
+        retired.swap(configuration.middlewares_);
     });
 }
 
@@ -428,6 +445,37 @@ host_type& dispatch_configuration<host_type>::on_not_found_at(scoped_not_found_h
     auto owned = detail::own_scoped_fallback(options.prefix_, std::move(options.handler_));
     return edit([&owned](detail::app_configuration& configuration) {
         configuration.on_not_found(std::move(owned));
+    });
+}
+
+template <typename host_type>
+host_type& dispatch_configuration<host_type>::set_static_root(static_root_publisher publisher) & {
+    require_editable();
+    if (!publisher.valid()) {
+        throw std::invalid_argument("document root publisher must be valid");
+    }
+    detail::app_configuration::static_root_source replacement(std::move(publisher.state_));
+    return edit([&replacement](detail::app_configuration& configuration) {
+        configuration.static_root_.swap(replacement);
+    });
+}
+
+template <typename host_type>
+host_type& dispatch_configuration<host_type>::set_static_root(static_root_publisher_config config) &
+    requires(!std::same_as<host_type, router> && !std::same_as<host_type, test_app>)
+{
+    require_editable();
+    detail::app_configuration::static_root_source replacement(std::make_unique<detail::document_root_config_storage>(std::move(config)));
+    return edit([&replacement](detail::app_configuration& configuration) {
+        configuration.static_root_.swap(replacement);
+    });
+}
+
+template <typename host_type>
+host_type& dispatch_configuration<host_type>::clear_static_root() & {
+    detail::app_configuration::static_root_source retired;
+    return edit([&retired](detail::app_configuration& configuration) {
+        configuration.static_root_.swap(retired);
     });
 }
 

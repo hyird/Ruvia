@@ -46,6 +46,12 @@ struct http_media_type_parts final {
         (parts.equals("text", "calendar") || parts.equals("text", "*") || parts.type_ == "*");
 }
 
+[[nodiscard]] bool fold_media_parameter(std::string_view name, const http_media_type_parts& parts) noexcept {
+    return http_ascii_equals_ignore_case(name, "charset") ||
+        (http_ascii_equals_ignore_case(name, "type") && (parts.equals("application", "atom+xml") || parts.equals("multipart", "related"))) ||
+        ((http_ascii_equals_ignore_case(name, "method") || http_ascii_equals_ignore_case(name, "component")) && parts.equals("text", "calendar"));
+}
+
 // Both values have already passed parameter syntax validation. Compare their
 // decoded bytes without materializing quoted strings.
 [[nodiscard]] inline bool http_media_parameter_value_equals(std::string_view left, std::string_view right, bool ascii_case_insensitive = false) noexcept {
@@ -106,12 +112,16 @@ struct media_candidates final {
     std::array<media_offer*, offer_batch_size> offers_;
     std::size_t size_{0};
 
-    [[nodiscard]] bool constrain(std::string_view name, std::string_view value) noexcept;
+    bool fragmented_{false};
+    bool more_{false};
+
+    [[nodiscard]] bool constrain(std::string_view name, std::string_view value, bool open = false) noexcept;
+    void resume(std::span<media_offer> offers, std::string_view item, std::string_view& suffix) noexcept;
 };
 
 struct http_media_type_parameters final {
     static constexpr std::size_t max_parameters = 64;
-    static_assert(max_parameters <= (std::numeric_limits<std::uint8_t>::max)());
+    static_assert(max_parameters <= std::numeric_limits<std::uint64_t>::digits);
 
     // RFC 9110 §5.6.6: name=value is contiguous. A lookup supplies the
     // name length; checking '=' distinguishes a name from a longer prefix.
@@ -158,6 +168,21 @@ struct http_media_type_parameters final {
         return {};
     }
 
+    // A continued range cannot retain parameter names. Track the matching
+    // slots in the offer instead, relative to this offer's storage slice.
+    [[nodiscard]] std::uint64_t matching_slots(std::string_view name) const noexcept {
+        std::uint64_t slots = 0;
+        auto link = heads_[bucket(name)];
+        while (link != 0) {
+            const auto index = link - 1U;
+            if (!storage_->values_[index].value_for(name).empty()) {
+                slots |= std::uint64_t{1} << (index - first_);
+            }
+            link = storage_->previous_[index];
+        }
+        return slots;
+    }
+
     [[nodiscard]] bool parse(std::string_view suffix, const http_media_type_parts& parts, parameter_role role = parameter_role::media_type, media_candidates* candidates = nullptr) noexcept {
         if (suffix.empty()) {
             return true;
@@ -183,6 +208,20 @@ struct http_media_type_parameters final {
                 return true;
             }
             const auto parameter_value = consume_http_parameter_value(remaining);
+            if (candidates && candidates->fragmented_) {
+                // The next field need not share the lifetime of this one.
+                // Check duplicate names by offer slot rather than borrowed text.
+                ++size_;
+                if (!parameter_value.empty()) {
+                    return candidates->constrain(name, parameter_value);
+                }
+                if (!candidates->more_ || !remaining.starts_with('"')) {
+                    return false;
+                }
+                const auto fragment = remaining.substr(1);
+                remaining = {};
+                return candidates->constrain(name, fragment, true);
+            }
             const auto index = first_ + size_;
             if (index == max_parameters || parameter_value.empty()) {
                 return false;
@@ -224,8 +263,8 @@ struct http_media_type_parameters final {
             if (charset && parameter_value.empty()) {
                 parameter_value = "US-ASCII";  // RFC 6657 §4.
             }
-        } else if (charset && parameter_value.empty() && parts.equals("text", "calendar")) {
-            parameter_value = "UTF-8";  // RFC 5545 §3.1.4.
+        } else if (charset && parameter_value.empty() && (parts.equals("text", "calendar") || parts.equals("text", "csv") || parts.equals("text", "vcard"))) {
+            parameter_value = "UTF-8";  // RFC 5545 §3.1.4, RFC 7111 §5.1 and RFC 6350 §3.1.
         }
         if (parameter_value.empty()) {
             return false;
@@ -233,9 +272,7 @@ struct http_media_type_parameters final {
         // Parameter value semantics depend on the offered media type. See RFC
         // 2978 section 2.3, RFC 5023 section 12.1, RFC 2387 section 3.1,
         // RFC 5545 section 8.1 and RFC 6047 section 2.4.
-        const bool ascii_case_insensitive = charset ||
-            (http_ascii_equals_ignore_case(name, "type") && (parts.equals("application", "atom+xml") || parts.equals("multipart", "related"))) ||
-            ((http_ascii_equals_ignore_case(name, "method") || http_ascii_equals_ignore_case(name, "component")) && parts.equals("text", "calendar"));
+        const bool ascii_case_insensitive = fold_media_parameter(name, parts);
         if (http_media_parameter_value_equals(parameter_value, value, ascii_case_insensitive)) {
             return true;
         }
@@ -296,8 +333,9 @@ struct charset_alias final {
     bool parameter_only_{false};
 };
 
-// Standard modern Web charset identities and IANA aliases for US-ASCII, ISO-8859-1, and UTF-8.
-inline constexpr std::array<charset_alias, 36> http_charset_aliases{{
+// IANA Character Sets names and aliases for the supported Web charsets.
+// Keep the common UTF8, ASCII, CP1252 and SJIS spellings as well.
+inline constexpr auto http_charset_aliases = std::to_array<charset_alias>({
     {"utf-8", 106},
     {"utf8", 106},
     {"csutf8", 106},
@@ -323,20 +361,42 @@ inline constexpr std::array<charset_alias, 36> http_charset_aliases{{
     {"ibm819", 4},
     {"windows-1252", 2252},
     {"cp1252", 2252},
+    {"cswindows1252", 2252},
     {"utf-16", 1015},
+    {"csutf16", 1015},
     {"utf-16le", 1014},
+    {"csutf16le", 1014},
     {"utf-16be", 1013},
+    {"csutf16be", 1013},
     {"gbk", 113},
+    {"cp936", 113},
+    {"ms936", 113},
+    {"windows-936", 113},
+    {"csgbk", 113},
     {"gb18030", 114},
+    {"csgb18030", 114},
     {"gb2312", 2025},
+    {"csgb2312", 2025},
     {"shift_jis", 17},
     {"sjis", 17},
+    {"ms_kanji", 17},
+    {"csshiftjis", 17},
     {"euc-jp", 18},
+    {"extended_unix_code_packed_format_for_japanese", 18},
+    {"cseucpkdfmtjapanese", 18},
     {"euc-kr", 38},
+    {"cseuckr", 38},
     {"big5", 2026},
-}};
+    {"csbig5", 2026},
+});
 
-inline constexpr std::size_t max_charset_alias_size = 16;
+inline constexpr std::size_t max_charset_alias_size = [] {
+    std::size_t size = 0;
+    for (const auto& entry : http_charset_aliases) {
+        size = (std::max)(size, entry.label_.size());
+    }
+    return size;
+}();
 
 [[nodiscard]] std::uint16_t http_charset_mib(std::string_view label, bool allow_parameter_only = false) noexcept {
     if (label.size() > max_charset_alias_size) {
@@ -412,8 +472,11 @@ struct token_score final {
     std::optional<std::uint16_t> charset_{};
 };
 
-void http_accumulate_token_acceptance(std::string_view accept, std::span<const std::string_view> offers, std::span<token_score> scores, http_accept_token_match_mode mode) noexcept {
-    http_visit_comma_separated_quoted(accept, [&](std::string_view item) noexcept {
+void http_accumulate_token_acceptance(std::string_view accept, std::span<const std::string_view> offers, std::span<token_score> scores, http_accept_token_match_mode mode, bool& quoted) noexcept {
+    visit_http_list_line(accept, quoted, [&](std::string_view item, bool continued) noexcept {
+        if (continued) {
+            return true;
+        }
         const auto [range, suffix] = split_http_field_parameters(item);
         std::optional<std::uint16_t> range_charset;
         int quality = -1;
@@ -442,13 +505,119 @@ struct media_offer final {
     int specificity_{-1};
     int quality_{0};
     std::size_t parameter_specificity_{0};
+    http_partial_media_match partial_{};
+
+    [[nodiscard]] bool match_fragment(std::string_view& input) noexcept;
+    [[nodiscard]] bool constrain_fragment(std::string_view name, std::string_view value, bool open) noexcept;
 };
 
-bool media_candidates::constrain(std::string_view name, std::string_view value) noexcept {
+// Compare directly against quoted offer values. A split always inserts a
+// comma, so it cannot match a token, an implicit default or a charset alias.
+bool media_offer::match_fragment(std::string_view& input) noexcept {
+    auto& state = partial_;
+    const bool multiple = !std::has_single_bit(state.values_);
+    std::uint64_t kept = 0;
+    std::size_t consumed = 0;
+    std::size_t decoded = 0;
+    std::size_t next = 0;
+    bool closed = false;
+    for (auto mask = state.values_; mask != 0; mask &= mask - 1) {
+        const auto slot = static_cast<std::size_t>(std::countr_zero(mask));
+        if (slot >= parameters_.size_) {
+            continue;
+        }
+        const auto& parameter = parameters_.storage_->values_[parameters_.first_ + slot];
+        const std::string_view pair(parameter.data_, parameter.size_);
+        const auto offered = pair.substr(pair.find('=') + 1);
+        if (!offered.starts_with('"')) {
+            continue;
+        }
+        // Calendar parameters can repeat with differently escaped spellings.
+        // Once only one value remains, resume at its exact wire offset.
+        std::size_t offset = multiple ? 1 : state.position_;
+        unsigned char expected = 0;
+        if (multiple) {
+            std::size_t skipped = 0;
+            while (skipped < state.position_ && read_quoted_text(offered, offset, expected) == quoted_text_step::byte) {
+                ++skipped;
+            }
+            if (skipped != state.position_) {
+                continue;
+            }
+        } else if (offset > offered.size()) {
+            continue;
+        }
+        const auto matches = [&](unsigned char byte) noexcept {
+            return read_quoted_text(offered, offset, expected) == quoted_text_step::byte &&
+                (state.fold_case_ ? http_ascii_to_lower(byte) == http_ascii_to_lower(expected) : byte == expected);
+        };
+        std::size_t pos = 0;
+        std::size_t count = 0;
+        unsigned char byte = 0;
+        auto step = read_quoted_text(input, pos, byte);
+        while (step == quoted_text_step::byte && matches(byte)) {
+            ++count;
+            step = read_quoted_text(input, pos, byte);
+        }
+        if (step == quoted_text_step::closed) {
+            if (read_quoted_text(offered, offset, expected) != quoted_text_step::closed) {
+                continue;
+            }
+            closed = true;
+        } else if (step != quoted_text_step::incomplete || !matches(',') || !matches(' ')) {
+            continue;
+        }
+        kept |= std::uint64_t{1} << slot;
+        consumed = pos;
+        decoded = count + 2;
+        next = offset;
+    }
+    if (kept == 0) {
+        return false;
+    }
+    input.remove_prefix(consumed);
+    state.values_ = closed ? 0 : kept;
+    state.position_ = std::has_single_bit(kept) ? next : state.position_ + decoded;
+    return true;
+}
+
+bool media_offer::constrain_fragment(std::string_view name, std::string_view value, bool open) noexcept {
+    auto& state = partial_;
+    const auto slots = parameters_.matching_slots(name);
+    if (slots == 0) {
+        if (open || !parameters_.contains(name, value, parts_)) {
+            return false;
+        }
+        // Only charset, format and delsp can match without an explicit slot.
+        const auto bit = http_ascii_equals_ignore_case(name, "charset") ? 1U : http_ascii_equals_ignore_case(name, "format") ? 2U
+                                                                                                                             : 4U;
+        if ((state.defaults_ & bit) != 0) {
+            return false;
+        }
+        state.defaults_ |= static_cast<std::uint8_t>(bit);
+        return true;
+    }
+    if ((state.seen_ & slots) != 0 && !http_media_parameter_can_repeat(name, parts_)) {
+        return false;
+    }
+    state.seen_ |= slots;
+    if (!open) {
+        return parameters_.contains(name, value, parts_);
+    }
+    if (parts_.equals("text", "plain") && (http_ascii_equals_ignore_case(name, "format") || http_ascii_equals_ignore_case(name, "delsp"))) {
+        return false;
+    }
+    state.values_ = slots;
+    state.position_ = std::has_single_bit(slots) ? 1 : 0;
+    state.fold_case_ = fold_media_parameter(name, parts_);
+    return match_fragment(value) && state.values_ != 0;
+}
+
+bool media_candidates::constrain(std::string_view name, std::string_view value, bool open) noexcept {
     std::size_t kept = 0;
     for (std::size_t i = 0; i < size_; ++i) {
         auto* offer = offers_[i];
-        if (offer->parameters_.contains(name, value, offer->parts_)) {
+        if (fragmented_ ? offer->constrain_fragment(name, value, open) : offer->parameters_.contains(name, value, offer->parts_)) {
             offers_[kept++] = offer;
         }
     }
@@ -456,30 +625,87 @@ bool media_candidates::constrain(std::string_view name, std::string_view value) 
     return kept != 0;
 }
 
-void http_accumulate_media_type_acceptance(std::string_view accept, std::span<media_offer> offers) noexcept {
-    http_media_type_parameters::storage_type storage;
-    http_visit_comma_separated_quoted(accept, [&](std::string_view item) noexcept {
-        const auto [token, suffix] = split_http_field_parameters(item);
-        http_media_type_parts range;
-        if (!http_parse_media_type_token(token, true, range)) {
-            return true;
+void media_candidates::resume(std::span<media_offer> offers, std::string_view item, std::string_view& suffix) noexcept {
+    for (auto& offer : offers) {
+        auto& partial = offer.partial_;
+        if (partial.specificity_ < 0) {
+            continue;
         }
-        const int specificity = range.type_ == "*" ? 0 : (range.subtype_ == "*" ? 1 : 2);
-        media_candidates candidates;
-        for (auto& offer : offers) {
-            if (specificity < offer.specificity_ || offer.parts_.type_.empty() ||
-                (specificity > 0 && !http_ascii_equals_ignore_case(range.type_, offer.parts_.type_)) ||
-                (specificity == 2 && !http_ascii_equals_ignore_case(range.subtype_, offer.parts_.subtype_))) {
+        auto remaining = item;
+        if (partial.values_ != 0) {
+            if (!offer.match_fragment(remaining)) {
+                partial.specificity_ = -1;
                 continue;
             }
-            candidates.offers_[candidates.size_++] = &offer;
+        } else {
+            // A quoted qvalue is malformed (quality zero); skip its
+            // continuation up to the next parameter as on one line.
+            bool inside = true;
+            remaining.remove_prefix(http_scan_unquoted_delimiter(remaining, 0, ';', inside));
         }
+        suffix = remaining;
+        offers_[size_++] = &offer;
+    }
+}
+
+void http_accumulate_media_type_acceptance(std::string_view accept, std::span<media_offer> offers, bool& quoted) noexcept {
+    http_media_type_parameters::storage_type storage;
+    visit_http_list_line(accept, quoted, [&](std::string_view item, bool continued) noexcept {
+        http_media_type_parts range;
         http_media_type_parameters parameters{&storage};
+        media_candidates candidates;
+        candidates.fragmented_ = continued || quoted;
+        candidates.more_ = quoted;
+        int specificity = -1;
+        std::string_view suffix;
+        if (continued) {
+            candidates.resume(offers, item, suffix);
+            if (candidates.size_ == 0) {
+                return true;
+            }
+            // All surviving offers matched the same range prefix. Only
+            // publish another continuation once the suffix has parsed.
+            const auto& prefix = candidates.offers_.front()->partial_;
+            specificity = prefix.specificity_;
+            parameters.size_ = prefix.count_;
+            if (prefix.quality_ >= 0) {
+                parameters.quality_ = prefix.quality_;
+            }
+            for (auto* offer : std::span(candidates.offers_).first(candidates.size_)) {
+                offer->partial_.specificity_ = -1;
+            }
+        } else {
+            const auto split = split_http_field_parameters(item);
+            suffix = split.suffix_;
+            if (quoted) {
+                for (auto& offer : offers) {
+                    offer.partial_ = {};
+                }
+            }
+            if (!http_parse_media_type_token(split.token_, true, range)) {
+                return true;
+            }
+            specificity = range.type_ == "*" ? 0 : (range.subtype_ == "*" ? 1 : 2);
+            for (auto& offer : offers) {
+                if (specificity < offer.specificity_ || offer.parts_.type_.empty() ||
+                    (specificity > 0 && !http_ascii_equals_ignore_case(range.type_, offer.parts_.type_)) ||
+                    (specificity == 2 && !http_ascii_equals_ignore_case(range.subtype_, offer.parts_.subtype_))) {
+                    continue;
+                }
+                candidates.offers_[candidates.size_++] = &offer;
+            }
+        }
         if (candidates.size_ == 0 || !parameters.parse(suffix, range, parameter_role::range, &candidates)) {
             return true;
         }
         const auto quality = parameters.quality_.value_or(1000);
         for (auto* offer : std::span(candidates.offers_).first(candidates.size_)) {
+            if (quoted) {
+                offer->partial_.specificity_ = specificity;
+                offer->partial_.count_ = static_cast<std::uint8_t>(parameters.size_);
+                offer->partial_.quality_ = parameters.quality_.value_or(-1);
+                continue;
+            }
             // A wildcard can carry repeatable calendar parameters, but their
             // repetitions must not match an unrelated representation.
             if (parameters.repeated_ && !offer->parts_.equals("text", "calendar")) {
@@ -528,8 +754,9 @@ std::optional<std::string_view> negotiate_request_media_type(const http_request&
             used += offer.parameters_.size_;
         }
         const auto candidates = std::span(batch).first(count);
-        (void)detail::http_request_access::visit_known_headers(request, detail::http_field_kind::accept, [candidates](std::string_view value) noexcept {
-            detail::http_accumulate_media_type_acceptance(value, candidates);
+        bool quoted = false;
+        (void)detail::http_request_access::visit_known_headers(request, detail::http_field_kind::accept, [candidates, &quoted](std::string_view value) noexcept {
+            detail::http_accumulate_media_type_acceptance(value, candidates, quoted);
             return true;
         });
         for (std::size_t i = 0; i < count; ++i) {
@@ -541,21 +768,19 @@ std::optional<std::string_view> negotiate_request_media_type(const http_request&
 }
 
 std::optional<std::string_view> negotiate_request_token(const http_request& request, std::span<const std::string_view> offers, http_accept_token_match_mode mode) noexcept {
-    const std::string_view name = mode == http_accept_token_match_mode::language_prefix ? "Accept-Language" : "Accept-Charset";
+    const auto kind = mode == http_accept_token_match_mode::language_prefix ? detail::http_field_kind::accept_language : detail::http_field_kind::accept_charset;
+    if (!detail::http_request_access::has_known_header(request, kind)) {
+        return offers.front();
+    }
     detail::offer_selection selection;
     while (!offers.empty() && selection.quality_ < 1000) {
         std::array<detail::token_score, detail::offer_batch_size> scores;
         const auto batch = offers.first((std::min)(scores.size(), offers.size()));
-        bool present = false;
-        for (const auto& header : request.headers()) {
-            if (http_ascii_equals_ignore_case(header.name(), name)) {
-                present = true;
-                detail::http_accumulate_token_acceptance(header.value(), batch, scores, mode);
-            }
-        }
-        if (!present) {
-            return offers.front();
-        }
+        bool quoted = false;
+        (void)detail::http_request_access::visit_known_headers(request, kind, [batch, &scores, mode, &quoted](std::string_view value) noexcept {
+            detail::http_accumulate_token_acceptance(value, batch, scores, mode, quoted);
+            return true;
+        });
         for (std::size_t i = 0; i < batch.size(); ++i) {
             selection.consider(batch[i], scores[i].quality_);
         }
@@ -607,18 +832,19 @@ bool is_valid_http_content_type_field_value(std::string_view value) noexcept {
 
 void http_accept_match::update_media_type(std::string_view field, std::string_view offered) noexcept {
     detail::http_media_type_parameters::storage_type storage;
-    detail::media_offer offer{{}, {&storage}, specificity_, quality_, parameter_specificity_};
+    detail::media_offer offer{{}, {&storage}, specificity_, quality_, parameter_specificity_, partial_};
     if (detail::http_parse_media_type(offered, offer.parts_, offer.parameters_)) {
-        detail::http_accumulate_media_type_acceptance(field, {&offer, 1});
+        detail::http_accumulate_media_type_acceptance(field, {&offer, 1}, quoted_);
         specificity_ = offer.specificity_;
         quality_ = offer.quality_;
         parameter_specificity_ = offer.parameter_specificity_;
+        partial_ = offer.partial_;
     }
 }
 
 void http_accept_match::update_token(std::string_view field, std::string_view offered, http_accept_token_match_mode mode) noexcept {
     detail::token_score score{specificity_, quality_};
-    detail::http_accumulate_token_acceptance(field, {&offered, 1}, {&score, 1}, mode);
+    detail::http_accumulate_token_acceptance(field, {&offered, 1}, {&score, 1}, mode, quoted_);
     specificity_ = score.specificity_;
     quality_ = score.quality_;
 }

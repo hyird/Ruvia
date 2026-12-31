@@ -697,7 +697,7 @@ TEST(Ruvia, http2_client_early_final_upload_flow_control_and_retries) {
                     EXPECT_TRUE(!res && res.error().code() == ruvia::http_client_errc::protocol_error && res.error().request_written() && peer.requests_ == 2U);
                 } else if (mode == response_mode::refused) {
                 } else if (mode == response_mode::goaway_upload) {
-                    auto ex = (co_await client.executor().post("/upload").upload({.content_length_ = 7})).value();
+                    auto ex = (co_await client.executor().post("/upload").configure({.allow_replay_ = false}).upload({.content_length_ = 7})).value();
                     EXPECT_TRUE((co_await ex.body().write("payload")).has_value() && (co_await ex.body().finish()).has_value());
                     auto resp = (co_await ex.response()).value();
                     const auto rb = (co_await resp.bytes()).value();

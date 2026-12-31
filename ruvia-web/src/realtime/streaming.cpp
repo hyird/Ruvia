@@ -1,5 +1,6 @@
 #include "ruvia/streaming.h"
 
+#include <algorithm>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -23,8 +25,10 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/context.h"
+#include "ruvia/detail/http_digest_fields.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http1_server_response.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_multipart.h"
@@ -38,7 +42,6 @@
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
 #include "ruvia/worker_ref.h"
-#include "transport/tcp/duplex_byte_lane.h"
 #include "transport/tcp/transport_stream_end.h"
 
 namespace {
@@ -128,11 +131,12 @@ bool detail::response_stream_channel::committed() const noexcept {
     return state_.committed();
 }
 
-void detail::response_stream_channel::require_uncommitted() const {
-    // Another cold head operation may have committed a response or upgraded
-    // the request since the caller acquired its head. Check under the lane.
-    if (context_->response().committed()) {
-        throw std::logic_error("response stream is already committed");
+void detail::response_stream_channel::require_unselected() const {
+    // A saved head can outlive selection of a buffered response or a change
+    // of output (upgrade or nested dispatch). Reject before touching the sink.
+    const auto& services = context_access::services(*context_);
+    if (services.response_output().response_stream() != this || committed() || context_access::has_response(*context_) || services.io().request_reset() || services.connection_aborted()) {
+        throw std::logic_error("the request's response is already selected or unavailable");
     }
 }
 
@@ -144,12 +148,31 @@ response_send_progress detail::response_stream_channel::send_progress() const no
     return progress;
 }
 
-task<response_send_result> detail::response_stream_channel::send(send_source source, operation_options operation) {
-    return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "send response", [this, source = std::move(source)]() mutable -> task<response_send_result> {
-        require_uncommitted();
-        if (context_access::has_response(*context_)) {
-            throw std::logic_error("a complete response is already selected");
+template <typename start_type>
+auto detail::response_stream_channel::run_interrupted_write_lane(operation_options operation, const char* operation_name, start_type start) -> decltype(start()) {
+    auto lease = acquire_lane(output_active_, response_stream_lane_in_progress);
+    auto reset = [request = context_]() noexcept {
+        context_access::reset_interrupted_request(*request);
+    };
+    operation_abort_guard interrupt(worker_, operation, reset, operation_name);
+    try {
+        if constexpr (std::is_void_v<typename decltype(start())::value_type>) {
+            co_await start();
+            interrupt.throw_if_interrupted();
+        } else {
+            auto result = co_await start();
+            interrupt.throw_if_interrupted();
+            co_return result;
         }
+    } catch (...) {
+        interrupt.throw_if_interrupted();
+        throw;
+    }
+}
+
+task<response_send_result> detail::response_stream_channel::send(send_source source, operation_options operation) {
+    return operation_scope_.attach(run_interrupted_write_lane(std::move(operation), "send response", [this, source = std::move(source)]() mutable -> task<response_send_result> {
+        require_unselected();
         auto& tracker = state_.tracker();
         tracker.begin();
         try {
@@ -165,7 +188,7 @@ task<response_send_result> detail::response_stream_channel::send(send_source sou
             const auto preparation = tail_.prepare(response, options_, worker_);
             const auto* ready = preparation.ready();
             const auto prepared = ready != nullptr ? *ready : co_await tail_.finish_prepare(preparation, response, options_, routes_, services);
-            validate_response_stream_status(context_access::request(*context_), response);
+            validate_response_stream_status(context_access::request(*context_), response.status());
             services.require_handler_time();
             if (aborted() || services.connection_aborted() || services.io().request_reset() || services.stop_token().stop_requested()) {
                 throw inbound_transport_error(std::make_error_code(std::errc::operation_canceled), "response send interrupted");
@@ -188,8 +211,8 @@ template <typename writer_type>
 task<std::optional<writer_type>> detail::response_stream_channel::commit(operation_options operation, function_ref<void()> prepare) {
     // run_interrupted_write_lane owns this closure until its task completes.
     // Forwarding prepares metadata under the same lease, before any sink I/O.
-    return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "response stream commit", [this, prepare]() -> task<std::optional<writer_type>> {
-        require_uncommitted();
+    return operation_scope_.attach(run_interrupted_write_lane(std::move(operation), "response stream commit", [this, prepare]() -> task<std::optional<writer_type>> {
+        require_unselected();
         if (prepare) {
             prepare();
         }
@@ -219,19 +242,19 @@ task<std::optional<sse_writer>> sse_head::commit(operation_options operation) &&
 }
 
 task<void> detail::response_stream_channel::write(outbound_bytes&& chunk, operation_options operation) {
-    return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "response stream write", [this, chunk = std::move(chunk)] {
+    return operation_scope_.attach(run_interrupted_write_lane(std::move(operation), "response stream write", [this, chunk = std::move(chunk)] {
         return write_(target_, chunk.text(), chunk.shared());
     }));
 }
 
 task<void> detail::response_stream_channel::writev(std::vector<outbound_bytes>&& chunks, operation_options operation) {
-    return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "response stream writev", [this, chunks = std::move(chunks)] {
+    return operation_scope_.attach(run_interrupted_write_lane(std::move(operation), "response stream writev", [this, chunks = std::move(chunks)] {
         return writev_(target_, chunks);
     }));
 }
 
 task<http_io_buffer> detail::response_stream_channel::write_reusable(http_io_buffer&& buffer, operation_options operation) {
-    return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "response stream write", [this, buffer = std::move(buffer)]() mutable -> task<http_io_buffer> {
+    return operation_scope_.attach(run_interrupted_write_lane(std::move(operation), "response stream write", [this, buffer = std::move(buffer)]() mutable -> task<http_io_buffer> {
         co_await write_(target_, buffer.view(), nullptr);
         buffer.clear();
         co_return std::move(buffer);
@@ -239,26 +262,26 @@ task<http_io_buffer> detail::response_stream_channel::write_reusable(http_io_buf
 }
 
 task<std::size_t> detail::response_stream_channel::write_file_some(int fd, std::uint64_t offset, std::size_t length, operation_options operation) {
-    return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "response stream file write", [this, fd, offset, length] {
+    return operation_scope_.attach(run_interrupted_write_lane(std::move(operation), "response stream file write", [this, fd, offset, length] {
         return file_write_(target_, fd, offset, length);
     }));
 }
 
 task<std::size_t> detail::response_stream_channel::wait_writable(operation_options operation) {
-    return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "response stream wait writable", [this] {
+    return operation_scope_.attach(run_interrupted_write_lane(std::move(operation), "response stream wait writable", [this] {
         return writable_(target_);
     }));
 }
 
 task<void> detail::streaming_access::write_borrowed(response_stream_channel& writer, borrowed_text chunk, operation_options operation) {
-    return writer.operation_scope_.attach(run_interrupted_write_lane(writer.output_active_, response_stream_lane_in_progress, writer.interrupts_, writer.worker_, std::move(operation), writer.context_, &context_access::reset_interrupted_request, "response stream write", [&writer, chunk] {
+    return writer.operation_scope_.attach(writer.run_interrupted_write_lane(std::move(operation), "response stream write", [&writer, chunk] {
         return writer.write_(writer.target_, chunk.view(), nullptr);
     }));
 }
 
 void detail::streaming_access::abort_committed(response_stream_channel& writer) noexcept {
     if (writer.context_ != nullptr && writer.committed() && !writer.aborted()) {
-        context_access::reset_interrupted_request(writer.context_);
+        context_access::reset_interrupted_request(*writer.context_);
     }
 }
 
@@ -307,10 +330,11 @@ bool response_stream_writer::aborted() const noexcept {
 }
 
 task<void> detail::response_stream_channel::finish(argument_list<http_header_view> trailers, operation_options operation, finish_from origin) {
-    auto owned = http_field_snapshot::response_trailers(trailers.span());
-    return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "response stream end", [this, origin, fields = std::move(owned)]() mutable {
+    const auto role = origin == finish_from::forwarded_body ? http_field_list_role::recipient : http_field_list_role::sender;
+    auto owned = http_field_snapshot::response_trailers(trailers.span(), role);
+    return operation_scope_.attach(run_interrupted_write_lane(std::move(operation), "response stream end", [this, origin, fields = std::move(owned)]() mutable {
         if (origin == finish_from::head) {
-            require_uncommitted();
+            require_unselected();
         }
         return end_(target_, std::move(fields));
     }));
@@ -482,6 +506,42 @@ void response_stream_state::mark_committed(http_response_stream_commit_plan plan
             state_.emplace<ended_type>(plan);
             break;
     }
+}
+
+void response_stream_state::record_etag() {
+    if (etag_seen_) {
+        throw std::invalid_argument("HTTP response ETag cannot occur in both headers and trailers");
+    }
+    etag_seen_ = true;
+}
+
+http_response_trailer_section http_streaming_response_compression::prepare_trailers(http_field_snapshot& trailers, response_stream_state& response_state) {
+    auto fields = trailers.mutable_view();
+    const auto section = validate_http_response_trailers(fields, trailers.role());
+    if (section.has_etag()) {
+        response_state.record_etag();
+    }
+    if (fields.empty() || compression_ == nullptr) {
+        return section;
+    }
+    // Preserve the validation contract even for metadata we must discard.
+    // A strong ETag, like a digest, cannot identify two different codings
+    // (RFC 9110 §8.8.3.3). Already weak tags remain valid.
+    const auto identity_metadata = [](const http_header_view& field) noexcept {
+        return http_digest_field(field.name()) != http_digest_scope::none ||
+            (http_ascii_equals_ignore_case(field.name(), "ETag") && !field.value().starts_with("W/"));
+    };
+    if (!response_state.committed()) {
+        if (std::ranges::any_of(fields, identity_metadata)) {
+            compression_ = nullptr;
+        }
+    } else if (active()) {
+        const auto removed = std::ranges::remove_if(fields, identity_metadata);
+        if (!removed.empty()) {
+            return validate_http_response_trailers(fields.first(fields.size() - removed.size()), trailers.role());
+        }
+    }
+    return section;
 }
 
 void response_stream_state::validate_batch(std::span<const outbound_bytes> chunks) {

@@ -1,15 +1,14 @@
 #pragma once
 
-#include <atomic>
 #include <concepts>
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <system_error>
 #include <type_traits>
 #include <utility>
 
+#include "ruvia/function_ref.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
@@ -78,32 +77,6 @@ private:
     operation_options inline_options_;
 };
 
-class operation_abort_guard;
-
-// Routes stop requests to the running operations of one I/O owner on its
-// worker. The owner must keep the source alive until all guards have been
-// destroyed (destroying with active guards terminates).
-class operation_abort_source final {
-public:
-    operation_abort_source() noexcept = default;
-    operation_abort_source(const operation_abort_source&) = delete;
-    operation_abort_source& operator=(const operation_abort_source&) = delete;
-    operation_abort_source(operation_abort_source&&) = delete;
-    operation_abort_source& operator=(operation_abort_source&&) = delete;
-    ~operation_abort_source();
-
-    void cancel_operation_by_id(std::uint64_t id) noexcept;
-
-private:
-    friend class operation_abort_guard;
-
-    static void require_worker(worker_id bound, worker_id current);
-
-    std::atomic<worker_id> worker_id_{0};
-    std::shared_ptr<worker_cancellation_target<operation_abort_source>> target_;
-    operation_abort_guard* running_{};
-};
-
 enum class operation_abort_cause : std::uint8_t {
     cancelled,
     timed_out,
@@ -112,46 +85,15 @@ enum class operation_abort_cause : std::uint8_t {
 
 // The deadline and stop token of one running operation. Both are delivered on
 // the operation's worker, where the first records its cause and calls
-// `interrupt(target)` once. Any stop requested before or during construction
-// throws operation_canceled without invoking `interrupt(target)`.
+// `interrupt()` once. Any stop requested before or during construction throws
+// operation_canceled without invoking `interrupt()`.
 class operation_abort_guard final {
 public:
-    using interrupt_type = void (*)(void*) noexcept;
-
-    operation_abort_guard(operation_abort_source& source RUVIA_LIFETIMEBOUND, const worker_ref& worker_value, const operation_options& options, void* target RUVIA_LIFETIMEBOUND, interrupt_type interrupt, const char* operation_name RUVIA_LIFETIMEBOUND);
-
-    template <auto interrupt_fn, typename target_type>
-        requires std::is_nothrow_invocable_v<decltype(interrupt_fn), target_type&>
-    [[nodiscard]] static operation_abort_guard bind(
-        operation_abort_source& source RUVIA_LIFETIMEBOUND,
-        const worker_ref& worker_value,
-        const operation_options& options,
-        target_type& target RUVIA_LIFETIMEBOUND,
-        const char* operation_name RUVIA_LIFETIMEBOUND) {
-        return operation_abort_guard(
-            source,
-            worker_value,
-            options,
-            std::addressof(target),
-            [](void* raw) noexcept {
-            std::invoke(interrupt_fn, *static_cast<target_type*>(raw));
-        },
-            operation_name);
-    }
-
-    template <auto interrupt_fn, typename target_type>
-    static operation_abort_guard bind(operation_abort_source&&, const worker_ref&, const operation_options&, target_type&, const char*) = delete;
-    template <auto interrupt_fn, typename target_type>
-        requires(!std::is_lvalue_reference_v<target_type>)
-    static operation_abort_guard bind(operation_abort_source&, const worker_ref&, const operation_options&, target_type&&, const char*) = delete;
-
-    operation_abort_guard(operation_abort_source&&, const worker_ref&, const operation_options&, void*, interrupt_type, const char*) = delete;
+    operation_abort_guard(const worker_ref& worker_value, const operation_options& options, function_ref<void() noexcept> interrupt, const char* operation_name RUVIA_LIFETIMEBOUND);
     operation_abort_guard(const operation_abort_guard&) = delete;
     operation_abort_guard& operator=(const operation_abort_guard&) = delete;
     operation_abort_guard(operation_abort_guard&&) = delete;
     operation_abort_guard& operator=(operation_abort_guard&&) = delete;
-
-    ~operation_abort_guard();
 
     [[nodiscard]] bool interrupted() const noexcept {
         return cause_.has_value();
@@ -166,21 +108,18 @@ public:
     [[noreturn]] static void throw_cause(operation_abort_cause cause, const char* operation_name);
 
 private:
-    friend class operation_abort_source;
-
-    void unlink() noexcept;
+    void cancel() noexcept {
+        fire(operation_abort_cause::cancelled);
+    }
     void fire(operation_abort_cause cause) noexcept;
 
-    operation_abort_source& source_;
-    void* target_;
-    interrupt_type interrupt_;
+    function_ref<void() noexcept> interrupt_;
     const char* operation_name_;
-    std::optional<operation_abort_cause> cause_;
-    operation_abort_guard* next_{};
-    std::uint64_t id_{};
+    mutable std::optional<operation_abort_cause> cause_;
     bool arming_{false};
-    worker_timer_registration timer_;
-    worker_cancellation_registration<worker_cancellation_target<operation_abort_source>> cancellation_;
+    mutable worker_timer_registration timer_;
+    // Withdraw pending stops before retiring the timer and its target.
+    worker_cancellation_registration cancellation_;
 };
 
 // One operation made of several interruptible steps: each step runs with the

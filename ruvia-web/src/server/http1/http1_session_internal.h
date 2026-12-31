@@ -306,7 +306,7 @@ private:
         finished,
         failed };
 
-    static void wake_read(void* raw) noexcept;
+    void wake_read() noexcept;
     void throw_if_read_interrupted_keeping(std::string& body, std::size_t filled) const;
     void throw_if_read_interrupted() const;
     task<void> send_continue();
@@ -349,7 +349,6 @@ private:
     bool continue_pending_{false};
     void* completion_target_{};
     completion_observer_type completion_observer_{};
-    operation_abort_source interrupts_;
 };
 
 // HTTP/1 流式响应的读侧终止检测：请求体完整消费后由 route 自动启动（同 Go
@@ -793,11 +792,6 @@ public:
         return connection_plan_;
     }
 
-    [[nodiscard]] operation_abort_source& output_interrupts() & noexcept RUVIA_LIFETIMEBOUND {
-        return output_interrupts_;
-    }
-    operation_abort_source& output_interrupts() && = delete;
-
     void arm_peer_monitor();
     void retire_peer_monitor() noexcept;
 
@@ -876,7 +870,6 @@ private:
     bool request_pipelined_;
     std::optional<http1_peer_eof_monitor> peer_monitor_;
     bool peer_monitor_retired_{false};
-    operation_abort_source output_interrupts_;
 };
 
 // The single writer of every HTTP/1 final head that hands the connection to

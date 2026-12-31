@@ -13,6 +13,7 @@
 #include <utility>
 #include <variant>
 
+#include "fields/http_capsule_fields.h"
 #include "fields/http_field_kind.h"
 #include "fields/http_field_text.h"
 #include "fields/http_field_validation.h"
@@ -41,8 +42,8 @@ namespace ruvia::detail {
 struct http1_client_request_prepare_result_access final {
     using result_type = http1_client_request_prepare_result;
 
-    [[nodiscard]] static http1_client_exchange_state exchange_state(http_known_method method, http1_close_policy close_policy, http1_client_initial_content_state content_state, std::string offered_upgrade_protocols) noexcept {
-        return http1_client_exchange_state(method, close_policy, content_state, std::move(offered_upgrade_protocols));
+    [[nodiscard]] static http1_client_exchange_state exchange_state(http_known_method method, http1_close_policy close_policy, http1_client_initial_content_state content_state, std::string offered_upgrade_protocols, bool connect_udp, http1_upgrade_request_fields upgrade_fields) noexcept {
+        return http1_client_exchange_state(method, close_policy, content_state, std::move(offered_upgrade_protocols), connect_udp, upgrade_fields);
     }
 
     [[nodiscard]] static constexpr result_type buffer_too_small(std::size_t required_head_bytes) noexcept {
@@ -70,6 +71,7 @@ constexpr std::string_view content_length_prefix = "Content-Length: ";
 constexpr std::string_view expect_prefix = "Expect: ";
 constexpr std::string_view connection_close = "Connection: close\r\n";
 constexpr std::string_view chunked_header = "Transfer-Encoding: chunked\r\n";
+constexpr std::string_view cookie_separator = "; ";
 
 void append_authority(detail::http_raw_wire_sink& sink, std::string_view host, std::string_view port) noexcept {
     sink.append(host);
@@ -93,7 +95,26 @@ struct request_head_write_plan final {
     bool explicit_content_;
     bool expect_continue_;
     bool generate_connection_close_;
+    bool join_cookies_;
 };
+
+// RFC 6265 §5.4 and RFC 9113 §8.2.3: emit split Cookie values as one
+// field at the first occurrence, keeping the order of nonempty crumbs.
+void write_joined_cookie(detail::http_raw_wire_sink& sink, std::span<const http_header_view> headers) noexcept {
+    sink.append("Cookie: ");
+    bool first = true;
+    for (const auto& header : headers) {
+        if (header.value().empty() || !http_ascii_equals_ignore_case(header.name(), "Cookie")) {
+            continue;
+        }
+        if (!first) {
+            sink.append(cookie_separator);
+        }
+        sink.append(header.value());
+        first = false;
+    }
+    sink.append(crlf);
+}
 
 [[nodiscard]] char* write_request_head(char* output, const request_head_write_plan& plan) noexcept {
     detail::http_raw_wire_sink sink(output);
@@ -112,8 +133,16 @@ struct request_head_write_plan final {
     sink.append(host_prefix);
     append_authority(sink, plan.host_, plan.port_);
     sink.append(crlf);
+    bool cookie_written = false;
     for (const auto& header : plan.headers_) {
-        detail::emit_http1_field_line(sink, header.name(), header.value());
+        if (plan.join_cookies_ && http_ascii_equals_ignore_case(header.name(), "Cookie")) {
+            if (!cookie_written) {
+                write_joined_cookie(sink, plan.headers_);
+                cookie_written = true;
+            }
+        } else {
+            detail::emit_http1_field_line(sink, header.name(), header.value());
+        }
     }
     if (plan.explicit_content_ && plan.content_length_.empty()) {
         sink.append(chunked_header);
@@ -211,13 +240,17 @@ struct request_head_write_plan final {
 // Normalizes the request's content plan to what the HTTP/1 wire carries:
 // none, known length with borrowed bytes (Content-Length), or streaming
 // (Content-Length when known, chunked otherwise). known_length(n) without
-// bytes streams n bytes; known_length(0) is explicit empty content.
-[[nodiscard]] constexpr http_request_content_plan http1_wire_content(const http_request_content_plan& content) noexcept {
+// bytes streams n bytes; known_length(0) normally means explicit empty content.
+[[nodiscard]] constexpr http_request_content_plan http1_wire_content(std::string_view method, const http_request_content_plan& content) noexcept {
     if (const auto* known = content.known_length_content()) {
         if (known->text()) {
             return content;
         }
-        return known->length().value() == 0 ? http_request_content_plan::bytes(std::string_view{}) : http_request_content_plan::streaming(known->length());
+        if (known->length().value() != 0) {
+            return http_request_content_plan::streaming(known->length());
+        }
+        // Do not synthesize a length for bodyless TRACE (RFC 9110 §§8.6, 9.3.8).
+        return method == "TRACE" ? http_request_content_plan::none() : http_request_content_plan::bytes(std::string_view{});
     }
     return content;
 }
@@ -235,12 +268,14 @@ struct measured_request_head final {
     http_request_content_indication content_indication_{http_request_content_indication::no_content};
     http1_close_policy effective_close_policy_{http1_close_policy::allow_reuse};
     bool connect_{false};
+    detail::http1_upgrade_request_fields upgrade_fields_;
+    bool connect_udp_{false};
     bool explicit_content_{false};
     bool expect_continue_{false};
     bool generate_connection_close_{false};
 
-    explicit measured_request_head(http_request_field_source field_source) noexcept :
-        header_facts_(field_source) {}
+    measured_request_head(http_request_field_source field_source, std::string_view method) noexcept :
+        header_facts_(field_source, method) {}
 
     [[nodiscard]] std::string_view port_view() const& noexcept {
         return {port_buffer_.data(), port_size_};
@@ -254,10 +289,10 @@ struct measured_request_head final {
     if (!detail::is_valid_http_request_field_source(field_source)) {
         return tl::unexpected(http1_client_request_prepare_error::invalid_header);
     }
-    measured_request_head measured(field_source);
+    measured_request_head measured(field_source, method);
     measured.connect_ = known_method == http_known_method::connect;
     http1_client_request_prepare_error error = http1_client_request_prepare_error::invalid_header;
-    measured.content_ = http1_wire_content(requested_content);
+    measured.content_ = http1_wire_content(method, requested_content);
     measured.explicit_content_ = measured.content_.without_content() == nullptr;
     const auto declared = measured.content_.declared_length();
     const bool has_declared_length = declared.has_value();
@@ -328,8 +363,37 @@ struct measured_request_head final {
         !head_budget.add(crlf.size())) {
         return tl::unexpected(http1_client_request_prepare_error::header_too_large);
     }
-    if (!connect_udp_headers.empty() && !validate_http_connect_udp_request_to_send(http_protocol_version::http11, {.method_ = "GET", .protocol_ = "connect-udp", .authority_ = origin.host(), .target_ = target, .headers_ = connect_udp_headers}, policy.request_target_policy_)) {
-        return tl::unexpected(http1_client_request_prepare_error::invalid_header);
+    measured.connect_udp_ = !connect_udp_headers.empty();
+    if (measured.connect_udp_) {
+        if (!validate_http_connect_udp_request_to_send(http_protocol_version::http11, {.method_ = "GET", .protocol_ = "connect-udp", .authority_ = origin.host(), .target_ = target, .headers_ = connect_udp_headers}, policy.request_target_policy_)) {
+            return tl::unexpected(http1_client_request_prepare_error::invalid_header);
+        }
+    } else if (!measured.header_facts_.offers_.masque_.empty()) {
+        // Explicit offers have the same HTTP/1 constraints as a typed
+        // handshake (RFC 9298 §3.2, RFC 9484 §4.2, RFC 9297 §3.2).
+        if (known_method != http_known_method::get) {
+            return tl::unexpected(http1_client_request_prepare_error::invalid_upgrade);
+        }
+        if (measured.explicit_content_) {
+            return tl::unexpected(http1_client_request_prepare_error::content_forbidden_for_method);
+        }
+        if (measured.effective_close_policy_ == http1_close_policy::close_after_response) {
+            return tl::unexpected(http1_client_request_prepare_error::invalid_close_policy);
+        }
+        if (std::ranges::any_of(headers, [](const http_header_view& field) {
+            return detail::incompatible_masque_field(detail::classify_http_field_name(field.name()).kind_);
+        })) {
+            return tl::unexpected(http1_client_request_prepare_error::invalid_header);
+        }
+    }
+    if (measured.header_facts_.offers_.custom_) {
+        const auto bits = measured.header_facts_.known_bits_;
+        measured.upgrade_fields_.indicates_capsules_ = (bits & detail::response_header_capsule_protocol) != 0 && detail::indicates_capsules(headers);
+        // The writer generates Content-Length (including zero) or Transfer-Encoding.
+        measured.upgrade_fields_.has_content_fields_ = measured.explicit_content_ || (bits & detail::response_header_content_type) != 0;
+        if (measured.upgrade_fields_.indicates_capsules_ && measured.upgrade_fields_.has_content_fields_) {
+            return tl::unexpected(http1_client_request_prepare_error::invalid_header);
+        }
     }
     measured.head_bytes_ = head_budget.bytes();
     return measured;
@@ -345,11 +409,11 @@ struct measured_request_head final {
     // Upgrade is the only response-planning fact that cannot be reduced to a
     // fixed-size value. Own it before mutating the caller's output buffer so an
     // allocation failure leaves request preparation transactional.
-    auto offered_upgrade_protocols = measured.header_facts_.upgrade_protocols_.has_protocol() ? own_offered_upgrade_protocols(headers, measured.header_facts_) : std::string();
+    auto offered_upgrade_protocols = !measured.connect_udp_ && measured.header_facts_.upgrade_protocols_.has_protocol() ? own_offered_upgrade_protocols(headers, measured.header_facts_) : std::string();
 
     const auto content_state = measured.expect_continue_ ? detail::http1_client_initial_content_state::awaiting_continue : (measured.content_indication_ == http_request_content_indication::will_follow ? detail::http1_client_initial_content_state::pending : detail::http1_client_initial_content_state::complete);
-    auto exchange_state = detail::http1_client_request_prepare_result_access::exchange_state(known_method, measured.effective_close_policy_, content_state, std::move(offered_upgrade_protocols));
-    const request_head_write_plan write_plan{origin.host(), measured.port_view(), method, measured.absolute_scheme_, measured.emitted_target_, headers, measured.content_length_view(), measured.connect_, measured.explicit_content_, measured.expect_continue_, measured.generate_connection_close_};
+    auto exchange_state = detail::http1_client_request_prepare_result_access::exchange_state(known_method, measured.effective_close_policy_, content_state, std::move(offered_upgrade_protocols), measured.connect_udp_, measured.upgrade_fields_);
+    const request_head_write_plan write_plan{origin.host(), measured.port_view(), method, measured.absolute_scheme_, measured.emitted_target_, headers, measured.content_length_view(), measured.connect_, measured.explicit_content_, measured.expect_continue_, measured.generate_connection_close_, measured.header_facts_.join_cookies_};
     std::string_view head;
     if (fixed != nullptr) {
         const auto output = fixed->first(head_bytes);
@@ -411,6 +475,11 @@ struct measured_request_head final {
 // The caller's fields may not carry either; Host remains owned by the writer
 // and joins only the CONNECT-UDP validation.
 [[nodiscard]] http1_client_request_prepare_result prepare_connect_udp_request(const http_origin_view& origin, const http_request_head_view& request, const detail::http1_client_head_output& head_buffer, http1_client_request_wire_policy policy) {
+    // RFC 9298 §§3.2-3.3: CONNECT-UDP requires an Upgrade handshake. A
+    // closing exchange cannot accept the required 101 response.
+    if (policy.close_policy_ == http1_close_policy::close_after_response) {
+        return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::invalid_close_policy);
+    }
     if (request.content_.without_content() == nullptr) {
         return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::content_forbidden_for_method);
     }
@@ -565,13 +634,17 @@ bool analyze_http1_client_request_field(http_header_view header, const http_fiel
             error = kind == detail::http_field_kind::expect ? http1_client_request_prepare_error::expect_header_managed_by_writer : http1_client_request_prepare_error::content_length_managed_by_writer;
             return false;
     }
+    facts.known_bits_ |= field.response_bit_;
     if (kind == detail::http_field_kind::connection) {
         if (facts.connection_options_.parse_field(value, detail::http_connection_field_role::sender) != http_field_list_parse_status::ok) {
             error = http1_client_request_prepare_error::invalid_connection;
             return false;
         }
     } else if (kind == detail::http_field_kind::upgrade) {
-        if (facts.upgrade_protocols_.parse_field(value, facts.fields_.application_role()) != http_field_list_parse_status::ok) {
+        if (facts.upgrade_protocols_.parse_field(value, facts.fields_.application_role(), [&facts](const http_upgrade_protocol& protocol) noexcept {
+            facts.offers_.observe(protocol);
+            return true;
+        }) != http_field_list_parse_status::ok) {
             error = http1_client_request_prepare_error::invalid_upgrade;
             return false;
         }
@@ -582,9 +655,24 @@ bool analyze_http1_client_request_field(http_header_view header, const http_fiel
         }
         facts.upgrade_value_bytes_ += value.size();
         ++facts.upgrade_field_count_;
+    } else if (kind == detail::http_field_kind::cookie) {
+        // Only the first line costs a field slot and a name. Empty values
+        // contribute neither a crumb nor a separator to the combined value.
+        const bool separator = facts.has_cookie_value_ && !value.empty();
+        facts.has_cookie_value_ = facts.has_cookie_value_ || !value.empty();
+        if (facts.has_cookie_) {
+            facts.join_cookies_ = true;
+            if ((separator && !facts.section_.add(cookie_separator.size())) || !facts.section_.add(value.size())) {
+                error = http1_client_request_prepare_error::header_too_large;
+                return false;
+            }
+            return true;
+        }
+        facts.has_cookie_ = true;
     } else if (kind == detail::http_field_kind::te) {
         facts.has_te_ = true;
-    } else if (kind == detail::http_field_kind::trailer) {
+    } else if (kind == detail::http_field_kind::trailer && !http_trim_ows(value).empty()) {
+        // An empty #field-name list declares no trailers (RFC 9110 §6.6.2).
         facts.has_trailer_ = true;
     }
 
@@ -596,12 +684,20 @@ bool analyze_http1_client_request_field(http_header_view header, const http_fiel
 }
 
 bool finish_http1_client_request_fields(const http1_client_request_field_facts& facts, http1_client_request_prepare_error& error) noexcept {
+    if (!facts.fields_.complete()) {
+        error = http1_client_request_prepare_error::invalid_header;
+        return false;
+    }
     if (facts.upgrade_protocols_.has_field() && !facts.connection_options_.upgrade()) {
         error = http1_client_request_prepare_error::upgrade_connection_option_required;
         return false;
     }
     if (facts.has_te_ && !facts.connection_options_.te()) {
         error = http1_client_request_prepare_error::te_connection_option_required;
+        return false;
+    }
+    if (!facts.connection_options_.covers_persistence_fields(facts.known_bits_)) {
+        error = http1_client_request_prepare_error::invalid_connection;
         return false;
     }
     return true;

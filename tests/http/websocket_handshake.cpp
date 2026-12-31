@@ -18,6 +18,7 @@
 #include <zlib.h>
 
 #include "content_decoding_fixture.h"
+#include "http2_fixture.h"
 #include "ruvia/http1_client_request.h"
 #include "ruvia/http1_client_response.h"
 #include "ruvia/http_header.h"
@@ -268,6 +269,7 @@ TEST(Ruvia, ws_server_handshake_request_validation_matrix) {
     for (const auto& raw : {
              std::string("POST /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"),
              std::string("GET /ws HTTP/1.0\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"),
+             std::string("GET /ws HTTP/1.1\r\nHost:\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"),
              with_fields("Content-Length: 1\r\n") + "x",
              std::string("GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"),
              with_fields("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"),
@@ -280,15 +282,34 @@ TEST(Ruvia, ws_server_handshake_request_validation_matrix) {
         EXPECT_FALSE(validate_request(raw).has_value()) << raw;
     }
 
-    for (const char version : {'4', '5', '6', '7', '8'}) {
+    const auto validate_version = [](std::string_view version) {
         std::string req(base_handshake);
-        req.replace(req.find("Sec-WebSocket-Version: ") + 23, 2, 1, version);
-        const auto res = validate_request(req);
+        req.replace(req.find("13\r\n"), 2, version);
+        return validate_request(req);
+    };
+    for (const auto version : {"", "00", "013", "+13", "-1", "13, 8", "13a", "256", "999"}) {
+        const auto res = validate_version(version);
+        ASSERT_EQ(res, tl::unexpected(websocket_handshake_error::invalid_request)) << version;
+        http_response response;
+        apply_websocket_handshake_error_headers(res.error(), response);
+        EXPECT_FALSE(response.header("Sec-WebSocket-Version").has_value());
+    }
+    for (const auto version : {"0", "4", "5", "6", "7", "8", "25", "255"}) {
+        const auto res = validate_version(version);
         ASSERT_TRUE(!res.has_value() && res.error() == websocket_handshake_error::unsupported_version) << version;
         const auto err = make_http_protocol_error(res.error());
         http_response response;
         apply_websocket_handshake_error_headers(res.error(), response);
         EXPECT_TRUE(err.status() == http_status::bad_request && std::string_view(err.what()) == "unsupported WebSocket version" && response.header("Sec-WebSocket-Version") == "13");
+    }
+}
+
+TEST(Ruvia, ws_server_handshake_validates_optional_origin_syntax) {
+    for (const auto field : {"Origin: null\r\n", "Origin: https://app.example:8443\r\n", "Origin: https://app.example https://app.example\r\n"}) {
+        EXPECT_TRUE(validate_request(with_fields(field)).has_value()) << field;
+    }
+    for (const auto field : {"Origin:\r\n", "Origin: https://app.example/path\r\n", "Origin: null null\r\n"}) {
+        EXPECT_EQ(validate_request(with_fields(field)), tl::unexpected(websocket_handshake_error::invalid_request)) << field;
     }
 }
 
@@ -374,11 +395,39 @@ TEST(Ruvia, ws_server_handshake_serialization_headers_validation_and_budget) {
         EXPECT_THROW((void)prepare_http1_websocket_handshake(request, {.response_headers_ = bad}), std::invalid_argument);
     }
 
+    for (const auto field : {http_header_view{"Content-Type", "not-a-media-type"}, http_header_view{"Content-Encoding", "gzip,"}, http_header_view{"WWW-Authenticate", "Basic,,Bearer"}}) {
+        const std::array bad{field};
+        EXPECT_THROW((void)prepare_http1_websocket_handshake(request, {.response_headers_ = bad}), std::invalid_argument) << field.name();
+    }
+    const std::array duplicate{http_header_view{"Content-Type", "text/plain"}, http_header_view{"content-type", "text/html"}};
+    EXPECT_THROW((void)prepare_http1_websocket_handshake(request, {.response_headers_ = duplicate}), std::invalid_argument);
+
     const auto base_size = serialize_handshake(prepare_http1_websocket_handshake(request, {})).size();
     const std::string largest(max_http_header_bytes - base_size - 5, 'a'), oversized = largest + 'a';
     const std::array fitting{http_header_view("x", largest)}, too_large{http_header_view("x", oversized)};
     EXPECT_EQ(serialize_handshake(prepare_http1_websocket_handshake(request, {.response_headers_ = fitting})).size(), max_http_header_bytes);
     EXPECT_THROW((void)prepare_http1_websocket_handshake(request, {.response_headers_ = too_large}), std::length_error);
+}
+
+TEST(Ruvia, ws_server_handshake_counts_generated_response_fields) {
+    constexpr std::array protocols{"chat"sv};
+    const client_handshake client({}, protocols, {.compression_ = {.enabled_ = true}});
+    const auto wire = with_fields("Sec-WebSocket-Protocol: chat\r\nSec-WebSocket-Extensions: permessage-deflate\r\n");
+    const auto request = parse_request(wire);
+    // Three mandatory fields plus both negotiated fields.
+    constexpr auto available = max_http_header_fields - 5;
+    std::array<http_header_view, available + 1> extra;
+    extra.fill({"X-Trace", "hop"});
+    extra[0] = {"Last-Modified", "Sun, 01 Jan 2017 00:00:00 GMT"};
+    extra[1] = {"Date", "Sat, 31 Dec 2016 23:59:60 GMT"};
+    const auto plan = prepare_http1_websocket_handshake(request, {.supported_subprotocols_ = protocols, .response_headers_ = std::span(extra).first(available)});
+    const auto serialized = serialize_handshake(plan);
+    EXPECT_NE(serialized.find("last-modified: Sat, 31 Dec 2016 23:59:60 GMT\r\n"), std::string::npos);
+    const auto response = client.parse(serialized);
+    const auto accepted = client.validate(response);
+    ASSERT_TRUE(accepted && accepted->selected_subprotocol_ == "chat" && accepted->compression_.enabled_);
+
+    EXPECT_THROW((void)prepare_http1_websocket_handshake(request, {.supported_subprotocols_ = protocols, .response_headers_ = extra}), std::length_error);
 }
 
 TEST(Ruvia, ws_rfc7692_offer_order_and_asymmetric_window_negotiation) {
@@ -465,6 +514,55 @@ TEST(Ruvia, ws_client_handshake_request_response_and_subprotocol_matrix) {
     }
 }
 
+TEST(Ruvia, ws_client_request_rejects_noncanonical_nonce_and_extra_offers) {
+    const http_origin_view origin(http_scheme::https, {.host_ = "example.test"});
+    const websocket_client_negotiation neg({});
+    std::array<char, 24> key{};
+    (void)base64_encode(key, as_bytes(sample_nonce));
+    std::array<char, 1024> buffer{};
+    for (const auto field : {http_header_view{"Sec-WebSocket-Protocol", "bad token"}, http_header_view{"sec-websocket-extensions", "permessage-deflate"}, http_header_view{"SEC-WEBSOCKET-Custom", "value"}}) {
+        const std::array headers{field};
+        EXPECT_THROW(validate_websocket_client_handshake_headers(headers), std::invalid_argument);
+        EXPECT_EQ(std::get<http1_client_request_prepare_error>(prepare_http1_websocket_client_request(origin, "/", key, neg, headers, buffer)), http1_client_request_prepare_error::invalid_header);
+    }
+    key[21] = 'R';  // Nonzero pad bits in the last base64 quantum.
+    EXPECT_EQ(std::get<http1_client_request_prepare_error>(prepare_http1_websocket_client_request(origin, "/", key, neg, {}, buffer)), http1_client_request_prepare_error::invalid_header);
+}
+
+#if defined(RUVIA_ENABLE_HTTP2)
+TEST(Ruvia, ws_extended_connect_sender_validates_offer_members) {
+    ruvia::test::http2::http2_pair peers({}, {.enable_connect_protocol_ = true});
+    const auto submit = [&](http_header_view field) {
+        const std::array fields{http_header_view{"sec-websocket-version", "13"}, field};
+        return peers.client_.submit_request_head({.method_ = "CONNECT", .protocol_ = "websocket", .authority_ = "example.test", .headers_ = fields});
+    };
+    for (const auto field : {http_header_view{"sec-websocket-protocol", "chat,,superchat"}, http_header_view{"sec-websocket-extensions", "permessage-deflate,"}}) {
+        EXPECT_EQ(submit(field), tl::unexpected(http_submit_status::invalid_message));
+    }
+    for (const auto offer : {"permessage-deflate; server_max_window_bits", "permessage-deflate; client_max_window_bits=08", "permessage-deflate; unknown, permessage-deflate", "permessage-deflate, permessage-deflate; server_no_context_takeover; server_no_context_takeover"}) {
+        EXPECT_EQ(submit({"sec-websocket-extensions", offer}), tl::unexpected(http_submit_status::invalid_message)) << offer;
+    }
+    EXPECT_TRUE(submit({"sec-websocket-protocol", "chat, superchat"}).has_value());
+    EXPECT_TRUE(submit({"sec-websocket-extensions", "permessage-deflate; client_max_window_bits; server_max_window_bits=\"8\", permessage-deflate"}).has_value());
+}
+
+TEST(Ruvia, ws_extended_connect_rejects_duplicate_response_date_before_accepting_stream) {
+    namespace h2 = ruvia::test::http2;
+    auto server = h2::server_without_preface();
+    const auto block = h2::connect_block("example.test", "websocket", "/ws", {{"sec-websocket-version", "13"}});
+    const auto fed = h2::feed_and_log(server, h2::opening_wire(1, block, false));
+    ASSERT_EQ(fed.log_.requests_.size(), 1U);
+    const auto request = fed.log_.requests_.front().build_request();
+    const auto validation = server.validate_websocket_handshake(1, request);
+    ASSERT_TRUE(validation.has_value());
+    constexpr auto date = "Tue, 15 Nov 1994 08:12:31 GMT"sv;
+    const std::array duplicate{http_header_view{"Date", date}, http_header_view{"date", date}};
+    EXPECT_THROW((void)server.submit_websocket_handshake(1, request, validation, {.response_headers_ = duplicate}), std::invalid_argument);
+    const std::array single{http_header_view{"Date", date}};
+    EXPECT_TRUE(server.submit_websocket_handshake(1, request, validation, {.response_headers_ = single}).has_value());
+}
+#endif
+
 TEST(Ruvia, ws_client_negotiation_subprotocols_extensions_and_extended_connect) {
     const auto long_neg = [] {
         const std::string first(180, 'a'), second(120, 'b');
@@ -493,8 +591,14 @@ TEST(Ruvia, ws_client_negotiation_subprotocols_extensions_and_extended_connect) 
         ASSERT_TRUE(acc.has_value() && acc->client_max_window_bits_.value_or(15) == bits) << ext;
     }
     const auto hint_res = validate_ext(hint_no_tk, {{"sec-websocket-extensions", "permessage-deflate"}});
-    const auto multi_ok = validate_ext(multi, {{"sec-websocket-extensions", ","}, {"sec-websocket-extensions", " , permessage-deflate; server_max_window_bits=10 , "}});
+    const auto multi_ok = validate_ext(multi, {{"sec-websocket-extensions", " , permessage-deflate; server_max_window_bits=10 , "}});
     ASSERT_TRUE(hint_res && hint_res->client_no_context_takeover_ && multi_ok && multi_ok->enabled_ && multi_ok->server_max_window_bits_ == std::optional<int>(10));
+    constexpr auto selection = "permessage-deflate; server_max_window_bits=10"sv;
+    for (const auto empty : {""sv, " , "sv}) {
+        EXPECT_EQ(validate_ext(multi, {{"Sec-WebSocket-Extensions", empty}, {"sec-websocket-extensions", selection}}), multi_ok);
+        EXPECT_EQ(validate_ext(multi, {{"sec-websocket-extensions", selection}, {"Sec-WebSocket-Extensions", empty}}), multi_ok);
+        EXPECT_EQ(validate_ext(multi, {{"Sec-WebSocket-Extensions", empty}, {"sec-websocket-extensions", empty}}), tl::unexpected(websocket_client_handshake_error::extensions));
+    }
 
     for (const auto& lines : std::array<std::vector<header_pair>, 5>{{{{"sec-websocket-extensions", "permessage-deflate; server_max_window_bits=10"}, {"sec-websocket-extensions", "permessage-deflate; server_max_window_bits=10"}}, {{"sec-websocket-extensions", "permessage-deflate; server_max_window_bits=10, permessage-deflate; server_max_window_bits=10"}}, {{"sec-websocket-extensions", "permessage-deflate; server_max_window_bits=10"}, {"sec-websocket-extensions", "x-unknown-ext"}}, {{"sec-websocket-extensions", "permessage-deflate; server_max_window_bits=10, x-unknown-ext"}}, {{"sec-websocket-extensions", " , "}}}}) {
         EXPECT_EQ(validate_ext(multi, lines), tl::unexpected(websocket_client_handshake_error::extensions));
@@ -506,6 +610,21 @@ TEST(Ruvia, ws_client_negotiation_subprotocols_extensions_and_extended_connect) 
         const auto response = h2_client.parse("HTTP/1.1 200 OK\r\n" + std::string(name) + ": " + std::string(value) + "\r\n\r\n");
         EXPECT_EQ(validate_extended_connect_websocket_client_response(h2_neg, response.head(), http_stream_end::keep_open), tl::unexpected(websocket_client_handshake_error::forbidden_field)) << name;
     }
+}
+
+TEST(Ruvia, ws_upgrade_and_extended_connect_apply_different_success_rules) {
+    constexpr std::array protocols{"chat"sv};
+    const client_handshake upgrade({}, protocols);
+    const websocket_client_negotiation connect({.subprotocols_ = protocols});
+    // A non-200 2xx establishes a CONNECT tunnel, not an HTTP/1 Upgrade
+    // (RFC 9110 §9.3.6, RFC 8441 §5). The subprotocol still has to match.
+    const auto accepted = upgrade.parse("HTTP/1.1 202 Accepted\r\nSec-WebSocket-Protocol: chat\r\n\r\n");
+    EXPECT_EQ(upgrade.validate(accepted), tl::unexpected(websocket_client_handshake_error::response_status));
+    const auto result = validate_extended_connect_websocket_client_response(connect, accepted.head(), http_stream_end::keep_open);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->selected_subprotocol_, "chat");
+    const auto unoffered = upgrade.parse("HTTP/1.1 202 Accepted\r\nSec-WebSocket-Protocol: Chat\r\n\r\n");
+    EXPECT_EQ(validate_extended_connect_websocket_client_response(connect, unoffered.head(), http_stream_end::keep_open), tl::unexpected(websocket_client_handshake_error::subprotocol));
 }
 
 TEST(Ruvia, ws_close_code_validation_and_role_rules) {
@@ -531,6 +650,9 @@ TEST(Ruvia, ws_close_code_validation_and_role_rules) {
     http_io_buffer srv_in, cli_in, ext_in;
     websocket_protocol sender(srv_in), ext_server;
     const std::string reason(123, 'x');
+    const auto close_payload = "\x03\xe8" + reason;
+    EXPECT_FALSE(websocket_close_payload_failure(close_payload));
+    EXPECT_EQ(websocket_close_payload_failure(close_payload + "x"), websocket_protocol_failure::protocol_error);
     EXPECT_TRUE(sender.submit_close(websocket_close_code(1010), {}) == websocket_close_submit_status::invalid_code && sender.submit_frame(websocket_opcode::text, "still-open") == websocket_frame_submit_status::accepted && sender.submit_close(websocket_close_status::normal_closure, "\xff"sv) == websocket_close_submit_status::invalid_reason && sender.submit_close(websocket_close_status::normal_closure, std::string(124, 'x')) == websocket_close_submit_status::reason_too_large && sender.submit_close(websocket_close_status::normal_closure, reason) == websocket_close_submit_status::accepted);
     auto receiver = client(cli_in, source);
     cli_in.append(drain(sender));
@@ -691,7 +813,9 @@ TEST(Ruvia, ws_rfc7692_wire_examples_final_blocks_and_invalid_deflate) {
         }
     }
 
-    for (const auto wire : {"\xc1\x00"sv, "\xc1\x02\x03\x00"sv}) {
+    // The last stored block declares four missing bytes. The restored
+    // 00 00 FF FF marker must never become binary application data.
+    for (const auto wire : {"\xc1\x00"sv, "\xc1\x02\x03\x00"sv, "\xc2\x05\x00\x04\x00\xfb\xff"sv}) {
         mask_source mask;
         http_io_buffer input;
         auto rx = client(input, mask, protocol_byte_limit::unlimited(), {.enabled_ = true});

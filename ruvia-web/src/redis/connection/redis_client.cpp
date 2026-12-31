@@ -1,6 +1,5 @@
 #include "ruvia/redis_client.h"
 
-#include <algorithm>
 #include <cstddef>
 #include <exception>
 #include <memory>
@@ -14,6 +13,7 @@
 #include <asio/ssl/context.hpp>
 
 #include "client/client_lifecycle.h"
+#include "data/connection_startup.h"
 #include "host/config_validation.h"
 #include "redis/connection/redis_registry.h"
 #include "ruvia/asio_bridge.h"
@@ -52,14 +52,8 @@ redis_config_storage::redis_config_storage(const redis_config& config) :
     password_ = config.password_;
 }
 
-redis_registry::redis_registry(asio::io_context& io_context, std::span<const redis_definition_type> redis, worker_ref worker_value) :
-    runtimes_(),
-    alias_index_() {
-    if (!worker_value.valid()) {
-        throw std::invalid_argument("redis registry requires a valid worker");
-    }
-    validate_capability_aliases(redis, "redis alias must not be empty", "duplicate redis alias");
-    alias_index_.build(redis);
+redis_registry::redis_registry(asio::io_context& io_context, const worker_ref& worker_value, std::span<const redis_definition_type> redis, const named_capability_index& aliases) :
+    alias_index_(aliases) {
     runtimes_.reserve(redis.size());
     for (const auto& definition : redis) {
         runtimes_.push_back(std::make_unique<redis_client_runtime>(io_context, worker_value, definition.config_));
@@ -69,75 +63,26 @@ redis_registry::redis_registry(asio::io_context& io_context, std::span<const red
 redis_registry::~redis_registry() = default;
 
 task<void> redis_registry::connect(operation_options options) {
-    if (runtimes_.empty()) {
-        co_return;
-    }
-    const operation_deadline deadline(options.timeout_);
-    if (runtimes_.size() == 1) {
-        options.timeout_ = deadline.timeout();
-        co_await runtimes_.front()->connect(std::move(options));
-        co_return;
-    }
-    if (!runtimes_.front()->worker().is_current()) {
-        throw std::logic_error("worker cancellation registration must run on its bound worker");
-    }
-    if (closing_) {
-        throw redis_error(backend_error_code::closing, "redis client is closing");
-    }
-    if (options.stop_token_.stop_requested()) {
-        throw redis_error(backend_error_code::cancelled, "redis connection cancelled");
-    }
-    if (deadline.expired()) {
-        throw redis_error(backend_error_code::timeout, "redis connection timed out");
-    }
-
-    constexpr std::size_t max_concurrent_alias_connects = 4;
-    const std::size_t worker_count = (std::min)(runtimes_.size(), max_concurrent_alias_connects);
-    stop_source attempt_stop;
-    const linked_operation_options linked({.timeout_ = deadline.timeout(), .stop_token_ = options.stop_token_}, attempt_stop.token());
-    std::size_t next_index = 0;
-    std::exception_ptr first_failure;
-    const auto connect_worker = [](std::vector<std::unique_ptr<redis_client_runtime>>& runtime_list, std::size_t& cursor, std::exception_ptr& failure_out, stop_source& stop_out, const operation_options& linked_options) -> task<void> {
-        try {
-            while (!failure_out && !stop_out.stop_requested()) {
-                const std::size_t index = cursor++;
-                if (index >= runtime_list.size()) {
-                    break;
-                }
-                co_await runtime_list[index]->connect(linked_options);
-            }
-        } catch (...) {
-            if (!failure_out) {
-                failure_out = std::current_exception();
-            }
-            stop_out.request_stop();
-        }
-    };
-
-    task_group connect_tasks(runtimes_.front()->worker());
-    std::exception_ptr spawn_failure;
-    try {
-        for (std::size_t worker_idx = 0; worker_idx < worker_count; ++worker_idx) {
-            connect_tasks.spawn(connect_worker(runtimes_, next_index, first_failure, attempt_stop, linked.options()));
-        }
-    } catch (...) {
-        spawn_failure = std::current_exception();
-        attempt_stop.request_stop();
-    }
-    co_await connect_tasks.join();
-
-    if (first_failure != nullptr || spawn_failure != nullptr) {
-        for (auto& entry : runtimes_) {
-            entry->general().disconnect_all();
-        }
+    return connect_batch<max_concurrent_alias_connects>(runtimes_.front()->worker(), runtimes_.size(), std::move(options),
+        [this](std::size_t index, const operation_deadline& deadline, const stop_token& stop) {
+        return runtimes_[index]->connect({.timeout_ = deadline.timeout(), .stop_token_ = stop});
+    },
+        [this](const stop_token& stop, const operation_deadline& deadline) {
         if (closing_) {
             throw redis_error(backend_error_code::closing, "redis client is closing");
         }
-        if (options.stop_token_.stop_requested()) {
+        if (stop.stop_requested()) {
             throw redis_error(backend_error_code::cancelled, "redis connection cancelled");
         }
-        std::rethrow_exception(first_failure != nullptr ? first_failure : spawn_failure);
-    }
+        if (deadline.expired()) {
+            throw redis_error(backend_error_code::timeout, "redis connection timed out");
+        }
+    },
+        [this]() noexcept {
+        for (auto& entry : runtimes_) {
+            entry->general().disconnect_all();
+        }
+    });
 }
 
 void redis_registry::close_now() noexcept {
@@ -154,7 +99,7 @@ task<void> redis_registry::join() {
 }
 
 redis_client_runtime& redis_registry::runtime_for(std::optional<std::string_view> alias) const {
-    const auto index = alias ? alias_index_.find(*alias) : alias_index_.default_index();
+    const auto index = alias_index_.find(alias.value_or(default_capability_alias));
     if (!index) {
         throw redis_error(backend_error_code::not_configured, alias ? "redis is not configured" : "default redis is not configured");
     }

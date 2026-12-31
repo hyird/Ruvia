@@ -57,6 +57,9 @@ inline void write_http2_wire_frame_header(mutable_byte_view output, std::uint32_
     output[8] = static_cast<std::byte>(stream_id & 0xffU);
 }
 
+// RFC 7838 §§3–4: the response field and the frame carry the same value.
+[[nodiscard]] bool is_valid_generated_alt_svc(std::string_view value) noexcept;
+
 // RFC 7838 §4: ALTSVC on stream 0 carries an origin; on a stream it does not.
 [[nodiscard]] constexpr bool is_valid_alternative_service_stream(http_stream_id stream_id, bool has_origin) noexcept {
     return stream_id <= http2_max_stream_id && (stream_id == 0) == has_origin;

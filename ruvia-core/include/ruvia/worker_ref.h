@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "ruvia/delivery_result.h"
+#include "ruvia/detail/cold_wait.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/root_task.h"
@@ -368,12 +369,42 @@ private:
     friend class worker_runner_guard;
 };
 
+// A cold, single-use turn on the bound worker's resume queue.
+class yield_operation final {
+public:
+    yield_operation(const yield_operation&) = delete;
+    yield_operation& operator=(const yield_operation&) = delete;
+    yield_operation(yield_operation&&) noexcept = default;
+    yield_operation& operator=(yield_operation&&) = delete;
+    void operator&() const = delete;
+
+    [[nodiscard]] bool await_ready();
+    void await_suspend(std::coroutine_handle<> continuation) noexcept {
+        wait_.suspend();
+        worker_.defer_resume(continuation);
+    }
+    void await_resume() noexcept {
+        wait_.resume();
+    }
+
+private:
+    friend yield_operation yield(worker_ref worker_value) noexcept;
+
+    explicit yield_operation(worker_ref worker_value) noexcept :
+        worker_(std::move(worker_value)) {}
+
+    detail::cold_wait wait_;
+    worker_ref worker_;
+};
+
+[[nodiscard]] inline yield_operation yield(worker_ref worker_value) noexcept {
+    return yield_operation(std::move(worker_value));
+}
+
 namespace detail {
 
 // What core's own inline headers need beyond the public worker_ref surface.
 struct worker_ref_access final {
-    static void retain_task_worker(const worker_ref& worker) noexcept;
-    static void release_task_worker(const worker_ref& worker) noexcept;
     static void defer_or_terminate(const worker_ref& worker, move_only_function<void()> task) noexcept;
     static void resume_later_or_inline(const worker_ref& worker, std::coroutine_handle<> continuation) noexcept;
     [[nodiscard]] static bool timers_stopping(const worker_ref& worker) noexcept;

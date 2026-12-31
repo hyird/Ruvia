@@ -18,6 +18,7 @@
 #include "redis_test_harness.h"
 #include "ruvia/redis_client.h"
 #include "ruvia/redis_executor.h"
+#include "ruvia/stop_token.h"
 #include "ruvia/task_group.h"
 #include "worker_task_fixture.h"
 
@@ -138,6 +139,28 @@ TEST(Ruvia, redis_watched_empty_transaction_retires_connection_when_unwatch_is_d
         if (failure) {
             std::rethrow_exception(failure);
         }
+    });
+}
+
+TEST(Ruvia, redis_cancel_after_exclusive_handoff_does_not_send_or_strand_next_command) {
+    using namespace ruvia;
+    using namespace std::chrono_literals;
+    with_live_redis_commands([](redis_client& connected) -> task<void> {
+        const auto key = test::isolated_name("ruvia:handoff");
+        const auto redis = connected.executor().with_options({.timeout_ = 5s});
+        stop_source cancel;
+        task_group commands(connected.worker());
+        // The pipeline returns the only connection before its caller requests
+        // stop, in the same worker turn and before the shared command resumes.
+        commands.spawn([](redis_executor ex, const std::string& name, stop_source& stop) -> task<void> {
+            (void)co_await ex.pipeline().set(name, "committed").exec();
+            stop.request_stop();
+        }(redis, key, cancel));
+        commands.spawn(expect_redis_error(redis.with_options({.stop_token_ = cancel.token()}).set(key, "cancelled"), backend_error_code::cancelled));
+        commands.spawn([](redis_executor ex, const std::string& name) -> task<void> {
+            EXPECT_EQ(co_await ex.get_del(name), "committed");
+        }(redis, key));
+        co_await commands.join();
     });
 }
 

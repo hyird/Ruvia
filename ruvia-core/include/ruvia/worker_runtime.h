@@ -22,8 +22,7 @@ enum class worker_runtime_state : std::uint8_t {
 class worker_group;
 
 namespace detail {
-class worker_dispatcher;
-class worker_loop_gate;
+struct borrowed_runtime;
 struct worker_runtime_access;
 }  // namespace detail
 
@@ -45,7 +44,7 @@ struct worker_runtime_hooks final {
     move_only_function<void()> startup_{};
     // Owner thread, once, after request_serve() follows readiness; throwing fails runtime.
     move_only_function<void()> serve_{};
-    // Owner thread after admission/shutdown close; custom policy must call finalize().
+    // Owner thread after admitted work and loop cleanup drain; custom policy must call finalize().
     move_only_function<void() noexcept> stop_admission_{};
     // Owner thread, once, before releasing the work guard; move/dtor may reenter finalize().
     move_only_function<void() noexcept> finalize_{};
@@ -83,9 +82,9 @@ public:
     void request_stop() noexcept;
     // Records first failure (returns true for winner), wakes waiters, requests stop.
     bool fail(std::exception_ptr failure) noexcept;
-    // Cold-path control serialized with finalization; false once stopping.
-    [[nodiscard]] bool post_control(move_only_function<void()> control) noexcept;
-    // Phase-two owner-thread finalization; first call wins and releases work guard.
+    // Reserves before moving the control. Rejection leaves it with the caller.
+    [[nodiscard]] bool post_control(move_only_function<void()>&& control) noexcept;
+    // Request stop and owner-thread finalization, never before stop_admission_ returns.
     void finalize() noexcept;
     // Joins owner thread (draining cold owner if needed); does not rethrow run failures.
     // Throws logic_error on self-join, shutdown-observer, or unfinished-admission stacks.
@@ -101,11 +100,9 @@ public:
 
 private:
     friend class worker_group;
-    friend class worker_pool;
+    friend struct detail::borrowed_runtime;
     friend struct detail::worker_runtime_access;
-    [[nodiscard]] detail::worker_dispatcher& dispatcher() & noexcept;
     [[nodiscard]] std::exception_ptr recorded_failure() const noexcept;
-    void set_external_failure_sink(move_only_function<void(std::exception_ptr) noexcept> sink);
     void bind_group(worker_group& group);
     void unbind_group(worker_group& group) noexcept;
 

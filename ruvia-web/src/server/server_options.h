@@ -10,12 +10,10 @@
 #include <span>
 #include <string_view>
 
-#include "file/static_root_index.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_client_ip.h"
 #include "ruvia/http_server.h"
 #include "ruvia/ip_address.h"
-#include "ruvia/rate_limiting.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/server_connection.h"
 #include "ruvia/server_observation.h"
@@ -28,7 +26,6 @@ class inbound_buffer_budget;
 
 namespace ruvia::detail {
 
-class static_root_publisher;
 class worker_codecs;
 
 using access_log_callback_ref = function_ref<void(const access_log_record&) noexcept>;
@@ -147,53 +144,6 @@ struct worker_failure_sink final {
 // Fully normalized, worker-owned runtime options. Public callers configure application
 // with http_server.h values; only the Web runtime constructs this state.
 struct http_server_options final {
-    // The application's document root: one app-scoped publisher shared by
-    // every worker, plus this worker's current generation. Validated
-    // configuration carries only the publisher; each worker's
-    // static_root_runtime publishes its own generation before serving.
-    class document_root_state final {
-    public:
-        document_root_state() noexcept = default;
-
-        [[nodiscard]] static document_root_state refreshing(static_root_publisher& publisher) noexcept {
-            return document_root_state(&publisher);
-        }
-
-        [[nodiscard]] static_root_publisher* publisher() const noexcept {
-            return publisher_;
-        }
-
-        // Points new request bindings at the worker's adopted generation. Only
-        // the owning worker calls this; earlier bindings keep their own lease.
-        void publish(document_root_generation& generation) noexcept {
-            if (publisher_ == nullptr) {
-                std::terminate();
-            }
-            current_ = &generation;
-        }
-
-        void bind_standalone(void* target, document_root_binding (*bind)(void*)) noexcept {
-            standalone_target_ = target;
-            standalone_bind_ = bind;
-        }
-
-        [[nodiscard]] document_root_binding binding() const {
-            if (standalone_bind_ != nullptr) {
-                return standalone_bind_(standalone_target_);
-            }
-            return current_ == nullptr ? document_root_binding::none() : document_root_binding::configured(*current_);
-        }
-
-    private:
-        explicit document_root_state(static_root_publisher* publisher) noexcept :
-            publisher_(publisher) {}
-
-        static_root_publisher* publisher_{nullptr};
-        document_root_generation* current_{nullptr};
-        void* standalone_target_{nullptr};
-        document_root_binding (*standalone_bind_)(void*){nullptr};
-    };
-
     // The validated host configuration, one copy per worker.
     server_config server_{};
     // Workers sharing each listener: the application's worker count, or the
@@ -210,7 +160,6 @@ struct http_server_options final {
     // connections (shared no-context-takeover deflate) borrow it; worker-thread
     // synchronous use only.
     worker_codecs* codecs_{nullptr};
-    document_root_state document_root_{};
     // Peers whose forwarding headers may be believed. Empty by default, so an
     // unconfigured server treats every direct peer as the client.
     http_client_ip_extractor trusted_proxies_{};
@@ -238,7 +187,6 @@ struct http_server_options final {
     // Serves every http_dispatch::request_stream listener; run() requires
     // it when one exists.
     request_stream_callback_ref request_stream_{};
-    std::optional<rate_limit_config> rate_limit_{};
 
     // Validates the whole aggregate, including its compression policy, before
     // publishing any of it.

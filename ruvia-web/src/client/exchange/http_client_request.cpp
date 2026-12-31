@@ -61,10 +61,12 @@ void set_client_request_header(std::vector<http_header>& headers, std::string_vi
 }
 
 void set_client_basic_auth_header(std::vector<http_header>& headers, std::string_view username, std::string_view password) {
-    // RFC 7617 §2: user-id must not contain ':' and credentials must not carry
-    // NUL or line breaks.
-    if (username.find(':') != std::string_view::npos || username.find_first_of("\r\n\0", 0, 3) != std::string_view::npos || password.find_first_of("\r\n\0", 0, 3) != std::string_view::npos) {
-        throw std::invalid_argument("HTTP Basic credentials must not contain ':' in username or CR/LF/NUL bytes");
+    // RFC 7617 §2: only the first colon separates the two components.
+    const auto control = [](unsigned char byte) noexcept {
+        return byte < 0x20 || byte == 0x7f;
+    };
+    if (username.find(':') != std::string_view::npos || std::ranges::any_of(username, control) || std::ranges::any_of(password, control)) {
+        throw std::invalid_argument("HTTP Basic credentials must not contain control characters or ':' in the username");
     }
     std::string raw;
     raw.reserve(username.size() + 1U + password.size());
@@ -77,8 +79,8 @@ void set_client_basic_auth_header(std::vector<http_header>& headers, std::string
 }
 
 void set_client_bearer_auth_header(std::vector<http_header>& headers, std::string_view token) {
-    if (token.empty() || !is_valid_http_header_value(token)) {
-        throw std::invalid_argument("HTTP Bearer token must be a non-empty valid header value");
+    if (!is_valid_http_token68(token)) {
+        throw std::invalid_argument("HTTP Bearer token must match the RFC 6750 b64token syntax");
     }
     std::string header_value("Bearer ");
     header_value.append(token);
@@ -388,6 +390,7 @@ bool client_request_policy::addresses_origin(const http_client_request_storage& 
 
 http_request_head_view client_request_policy::prepare_request(const http_client_request_storage& request, const http_client_upload_config* upload, client_prepared_request_scratch& scratch, std::string_view alt_used) {
     auto& prepared = scratch.headers_;
+    const bool plaintext_user_agent = request.route().origin_.scheme() == http_scheme::http && request.options_.field_source_ == http_request_field_source::generated;
     bool add_user_agent = !user_agent_.empty();
     // A single caller field or preformatted policy field can be borrowed.
     // Materialize only when another field or a live jar entry needs joining.
@@ -403,6 +406,9 @@ http_request_head_view client_request_policy::prepare_request(const http_client_
         }
     };
     const auto append_cookie_field = [&](std::string_view field) {
+        if (field.empty()) {
+            return;
+        }
         if (first_cookie.empty() && cookies.size() == 0) {
             first_cookie = field;
         } else {
@@ -412,6 +418,12 @@ http_request_head_view client_request_policy::prepare_request(const http_client_
     };
     for (const auto& field : request.headers()) {
         const auto name = field.name();
+        // RFC 9110 §10.1.3: the route, not the field grammar, tells us
+        // whether this user agent would send a secure source in cleartext.
+        if (plaintext_user_agent && http_ascii_equals_ignore_case(name, "referer") &&
+            (http_ascii_equals_ignore_case(field.value().substr(0, 6), "https:") || http_ascii_equals_ignore_case(field.value().substr(0, 4), "wss:"))) {
+            throw client_failure_exception(make_error_code(http_client_errc::invalid_request), "a secure Referer cannot be sent over plaintext HTTP");
+        }
         if (add_user_agent && name.size() == 10U && http_ascii_equals_ignore_case(name, "user-agent")) {
             add_user_agent = false;
         }
@@ -422,8 +434,8 @@ http_request_head_view client_request_policy::prepare_request(const http_client_
         prepared.push_back(http_header_view{name, field.value()});
     }
 
-    // RFC 9110 §9.3.8: TRACE reflects the request, so stored credentials stay
-    // out; caller-written Cookie fields above remain the caller's choice.
+    // RFC 9110 §9.3.8: never add stored credentials to TRACE. The protocol
+    // writer also rejects explicit credentials in newly generated requests.
     // Stored cookies belong to the fixed origin (RFC 6265 §5.4): a tunnel to
     // another authority carries none.
     const auto* fixed = std::get_if<std::string>(&cookies_);
@@ -630,12 +642,8 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
 namespace {
 
 [[nodiscard]] std::string format_origin_target_url(const http_origin_view& origin, std::string_view target, std::string_view fragment_suffix) {
-    const auto authority = format_http_origin_authority(origin);
-    const std::string_view scheme_prefix = origin.scheme() == http_scheme::https ? "https://" : "http://";
-    std::string url;
-    url.reserve(scheme_prefix.size() + authority.size() + target.size() + fragment_suffix.size());
-    url.append(scheme_prefix);
-    url.append(authority);
+    auto url = format_http_origin(origin);
+    url.reserve(url.size() + target.size() + fragment_suffix.size());
     url.append(target);
     url.append(fragment_suffix);
     return url;
@@ -687,9 +695,14 @@ namespace {
     co_return accepted;
 }
 
-void strip_redirect_request_headers(std::vector<http_header>& headers, bool cross_origin, bool drop) noexcept {
-    std::erase_if(headers, [cross_origin, drop](const http_header& field) {
+void strip_redirect_request_headers(std::vector<http_header>& headers, bool cross_origin, bool drop, http_request_field_source source) noexcept {
+    std::erase_if(headers, [cross_origin, drop, source](const http_header& field) {
         const auto name = field.name();
+        // A redirect does not authorize disclosing the original Referer to
+        // a different origin, or rebasing a relative one there (§§10.1.3, 15.4).
+        if (cross_origin && source == http_request_field_source::generated && http_ascii_equals_ignore_case(name, "referer")) {
+            return true;
+        }
         if (http_ascii_equals_ignore_case(name, "host") || (cross_origin && (http_ascii_equals_ignore_case(name, "authorization") || http_ascii_equals_ignore_case(name, "proxy-authorization") || http_ascii_equals_ignore_case(name, "cookie") || http_ascii_equals_ignore_case(name, "cookie2")))) {
             return true;
         }
@@ -706,6 +719,7 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
     const bool upload_initial_hop = initial_response.has_value();
     std::shared_ptr<const std::string> replay_body;
     std::string fragment_suffix;
+    bool source_empty_path = request.target_ == "*";
     try {
         detail::http_client_stored_request_options stored_options(std::move(request.request_options_));
         for (std::size_t redirects = 0;; ++redirects) {
@@ -773,11 +787,12 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
             }
             auto* next = &*resolved;
             const bool has_custom_policy = static_cast<bool>(request.redirect_observer_) || static_cast<bool>(request.async_redirect_observer_);
-            const auto reference = source_asterisk || has_custom_policy ? http_trim_ows(location) : std::string_view{};
-            const bool query_only = source_asterisk && reference.starts_with('?');
-            const bool inherit_empty_path = source_asterisk && (query_only || reference.empty() || reference.front() == '#');
-            // Without a resource path or query, an unchanged OPTIONS remains server-wide.
-            const bool keep_asterisk = inherit_empty_path && !query_only && !drop;
+            const auto reference = source_empty_path || has_custom_policy ? http_trim_ows(location) : std::string_view{};
+            // RFC 9110 §4.2.3: OPTIONS distinguishes an omitted path from "/".
+            // Query-only references inherit the path, but still need origin-form.
+            const bool inherits_path = reference.empty() || reference.front() == '#' || reference.front() == '?';
+            const bool target_empty_path = !drop && request.method_ == "OPTIONS" && (!next->has_path() || (source_empty_path && inherits_path));
+            const bool server_wide = target_empty_path && next->target() == "/";
 
             const bool cross_origin = next->cross_origin();
             std::string_view location_fragment_suffix;
@@ -785,9 +800,9 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
                 if (const auto hash = reference.find('#'); hash != std::string_view::npos) {
                     location_fragment_suffix = reference.substr(hash);
                 }
-                const auto target = keep_asterisk ? source_target : next->target();
-                const auto source_url = format_origin_target_url(current_origin, source_asterisk ? std::string_view{} : source_target, fragment_suffix);
-                const auto target_path_and_query = inherit_empty_path ? next->target().substr(1) : next->target();
+                const auto target = server_wide ? std::string_view("*") : next->target();
+                const auto source_url = format_origin_target_url(current_origin, source_empty_path ? source_target.substr(1) : source_target, fragment_suffix);
+                const auto target_path_and_query = target_empty_path ? next->target().substr(1) : next->target();
                 const auto target_origin = next->origin();
                 const auto target_url = format_origin_target_url(target_origin, target_path_and_query, location_fragment_suffix.empty() ? std::string_view(fragment_suffix) : location_fragment_suffix);
                 const http_client_redirect_hop hop_event(redirects, current_origin, source_target, source_url, response.connection_info(), status, location, target_origin, target, target_url, cross_origin);
@@ -832,13 +847,16 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
             if (action == http_client_redirect_request_action::get_without_content) {
                 request.method_ = "GET";
             }
-            if (!keep_asterisk) {
+            source_empty_path = target_empty_path;
+            if (server_wide) {
+                request.target_ = "*";
+            } else {
                 request.target_ = std::move(*next).take_target();
             }
             if (!location_fragment_suffix.empty()) {
                 fragment_suffix.assign(location_fragment_suffix);
             }
-            strip_redirect_request_headers(request.headers_, cross_origin, drop);
+            strip_redirect_request_headers(request.headers_, cross_origin, drop, stored_options.field_source_);
             if (drop) {
                 request.has_body_ = false;
                 replay_body.reset();

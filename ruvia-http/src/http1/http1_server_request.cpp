@@ -69,9 +69,8 @@ using ruvia::detail::parse_request_line;
 using ruvia::detail::parse_request_target;
 using ruvia::detail::parsed_request_header_block;
 
-// The head cap hit before the request-line ended. Bytes past the method's SP
-// with no further SP or line end are all request-target, which RFC 9112
-// section 3 answers with 414 rather than a header-size rejection.
+// RFC 9112 §3: an oversized target gets 414 even if its terminating SP
+// arrived, but the fixed-width version suffix no longer fits in the line.
 [[nodiscard]] http_parse_error classify_head_cap(std::string_view buffer, std::size_t leading_bytes, std::size_t request_line_end) noexcept {
     buffer = buffer.substr(0, ruvia::max_http_header_bytes);
     if (request_line_end != 0 || leading_bytes >= buffer.size()) {
@@ -79,17 +78,23 @@ using ruvia::detail::parsed_request_header_block;
     }
     const auto line = buffer.substr(leading_bytes);
     const auto method_end = line.find(' ');
-    if (method_end == std::string_view::npos || line.find_first_of(" \r\n", method_end + 1) != std::string_view::npos) {
+    if (method_end == std::string_view::npos || method_end + 1 == line.size()) {
         return http_parse_error::header_too_large;
     }
-    return http_parse_error::uri_too_long;
+    const auto target_end = line.find_first_of(" \r\n", method_end + 1);
+    if (target_end == std::string_view::npos || (target_end > method_end + 1 && line[target_end] == ' ' && line.size() - target_end < detail::request_line_suffix_bytes)) {
+        return http_parse_error::uri_too_long;
+    }
+    return http_parse_error::header_too_large;
 }
 
 // True if a whitespace-separated word of `line` looks like an HTTP-version:
 // "HTTP/" in any case, or token "/" 1*DIGIT "." 1*DIGIT.
 [[nodiscard]] bool names_http_version(std::string_view line) noexcept {
     while (!line.empty()) {
-        const auto word_end = line.find_first_of(" \t\r\n");
+        // RFC 9112 §3 includes VT and FF among possible word boundaries.
+        // Recognize the peer as HTTP without relaxing request-line parsing.
+        const auto word_end = line.find_first_of(" \t\v\f\r\n");
         const auto word = line.substr(0, word_end);
         if (word.size() >= 5 && http_ascii_equals_ignore_case(word.substr(0, 5), "HTTP/")) {
             return true;

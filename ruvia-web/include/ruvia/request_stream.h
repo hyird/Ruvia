@@ -24,6 +24,7 @@ class request_stream;
 class router;
 
 namespace detail {
+class response_builder;
 class response_stream_channel;
 struct request_stream_access;
 class router_state;
@@ -121,6 +122,7 @@ private:
     friend struct detail::request_stream_access;
     friend class worker_services_access<request_stream>;
     friend class request_stream_response;
+    friend class detail::response_builder;
     friend class http_client_response;
     friend class router;
     friend class detail::router_state;
@@ -150,7 +152,6 @@ private:
     [[nodiscard]] task<http_tunnel_accept_result> accept_tunnel_impl(http_status_code status, http_tunnel_route_config config);
     [[nodiscard]] task<websocket_accept_result> accept_websocket_impl(websocket_route_config config);
     [[nodiscard]] lane_lease claim_websocket_accept();
-    void require_unselected_response() const;
 
     stream_context& context_;
     detail::response_stream_channel& response_;

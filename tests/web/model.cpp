@@ -12,6 +12,7 @@
 
 #include <gtest/gtest.h>
 
+#include "ruvia/json_builder.h"
 #include "ruvia/model_form.h"
 #include "ruvia/model_json.h"
 #include "ruvia/outbound_bytes.h"
@@ -214,6 +215,12 @@ TEST(RuviaHttpModel, native_scalars_camel_case_uuid_decimal_enum_chrono_and_byte
     for (const auto field : {R"("snowflakeId":"9007199254740993")", R"("unitPrice":"12345.6789")", R"("taxRate":0.075)", R"("createdAt":"2026-05-01T08:30:00.250Z")", R"("rawB64":"+/8=")", R"("rawB64url":"-_8")", R"("rawHex":"01abff")"}) {
         EXPECT_NE(out_json.find(field), std::string::npos) << field;
     }
+    EXPECT_EQ(ruvia::mutable_json(m).to_json_string(), out_json);
+    const auto encoded = ruvia::to_form(m);
+    const auto from_form = ruvia::parse_form<scalar_and_rich_model>(encoded).value();
+    EXPECT_EQ(from_form.get<"raw_b64">(), raw);
+    EXPECT_EQ(from_form.get<"raw_b64url">(), raw);
+    EXPECT_EQ(from_form.get<"raw_hex">(), m.get<"raw_hex">());
     const auto reparsed = ruvia::parse_json<scalar_and_rich_model>(out_json).value();
     EXPECT_EQ(reparsed.get<"snowflake_id">(), 9007199254740993LL);
     EXPECT_EQ(ruvia::outbound_bytes(std::move(cloned).take<"raw_b64">()).size(), 2U);
@@ -370,8 +377,11 @@ TEST(RuviaHttpModel, tagged_variant_roundtrip_declared_empty_keys_self_move_and_
     const auto json = ruvia::to_json(owned);
     EXPECT_EQ(json, R"({"kind":"note😀","limit":null,"title":"会议记录"})");
     EXPECT_EQ(ruvia::parse_json<named_tag_variant>(json).value(), owned);
+    EXPECT_EQ(ruvia::mutable_json(owned).to_json_string(), json);
     owned.get<named_tag_entry>().set<"record_kind">("wrong");
     EXPECT_THROW((void)ruvia::to_json(owned), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::mutable_json(owned), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::json_value::from(owned), std::invalid_argument);
 
     const auto defaulted_var = ruvia::parse_json<named_tag_variant>(R"({"kind":"note😀"})").value();
     const auto& defaulted = defaulted_var.get<named_tag_entry>();

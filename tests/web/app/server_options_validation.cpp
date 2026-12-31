@@ -49,7 +49,9 @@ concept redirects = requires(service& value) { value.auto_https_redirect_ = true
 template <typename service>
 concept custom_alpn = requires(service& value) { value.alpn_ = {"echo/1"}; };
 template <typename service>
-concept http_dispatchable = requires(service& value) { value.dispatch_ = http_dispatch::request_stream; };
+concept http_dispatchable = requires(service& value) {
+    { value.dispatch_ } -> std::same_as<http_dispatch&>;
+};
 template <typename service, typename transport>
 concept accepts_transport = requires(service& value, transport option) { value.transport_ = option; };
 template <typename service>
@@ -284,13 +286,6 @@ struct response_middleware final {
     }
 };
 
-struct invalid_app_body_limit_middleware final {
-    static constexpr std::size_t ruvia_request_body_limit_bytes = 16;
-    ruvia::task<void> invoke(ruvia::context&, ruvia::next& next) {
-        co_await next();
-    }
-};
-
 struct middleware_lifetime_observation final {
     unsigned live_{}, constructed_{}, destroyed_{};
 };
@@ -361,7 +356,7 @@ concept can_host_use_at = requires(ruvia::test_app& app) { app.use_at<mw>({.pref
 
 TEST(Ruvia, route_middleware_type_config_body_limits_and_short_circuit_response) {
     static_assert(!ruvia::middleware<ruvia::body_limit> && ruvia::route_policy<ruvia::body_limit>);
-    static_assert(!can_host_use<invalid_app_body_limit_middleware> && !can_host_use_at<invalid_app_body_limit_middleware>);
+    static_assert(!can_host_use<ruvia::body_limit> && !can_host_use_at<ruvia::body_limit>);
     ruvia::test_app app;
     app.routes(configured_by_type_routes);
 

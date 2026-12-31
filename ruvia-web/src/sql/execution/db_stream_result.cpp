@@ -5,58 +5,23 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "ruvia/operation_options.h"
 #include "ruvia/server_observation.h"
 #include "sql/cache/db_query_cache.h"
+#include "sql/execution/db_connection_lease.h"
 #include "sql/execution/db_pool.h"
 #include "sql/query/db_query_storage.h"
 #include "sql/transaction/db_operation_state.h"
 
 namespace ruvia {
 
-namespace {
-
-// A stopped read or close never touches the connection.
-template <typename guard_type>
-[[nodiscard]] linked_operation_options admit_stream_operation(guard_type& operation, operation_options overrides, const stop_token& request_stop = {}) {
-    const bool replaces_user_stop = overrides.stop_token_.has_state();
-    auto effective = override_operation_options(operation.lease().options_, std::move(overrides));
-    if (effective.stop_token_.stop_requested() || (replaces_user_stop && request_stop.stop_requested())) {
-        const auto driver = detail::db_pool_driver(operation.lease().client_);
-        operation.finish_active();
-        throw db_error(backend_error_code::cancelled, driver, "database operation cancelled");
-    }
-    try {
-        // 未替换用户token时，继承token已包含请求stop，不能重复分配链接。
-        return linked_operation_options(effective, replaces_user_stop ? request_stop : stop_token{});
-    } catch (...) {
-        operation.lease().abort();
-        throw;
-    }
-}
-
-}  // namespace
-
 struct db_stream_result::state_type final {
-    // The driver's result handle lives in the pool slot, so the pool alone
-    // frees it, including when the stream's deadline expires between reads.
     struct lease_type final {
-        lease_type(detail::db_pool_ref_type client, std::size_t slot, operation_options options) noexcept :
-            client_(client),
-            slot_(slot),
-            options_(std::move(options)) {}
-
-        void abort() noexcept {
-            detail::visit_db_pool<detail::db_pool_missing::ignore>(client_, [&](auto& client) noexcept {
-                client.abort_stream(slot_);
-            });
-        }
-
-        detail::db_pool_ref_type client_;
-        std::size_t slot_;
+        detail::db_connection_lease connection_;
         operation_options options_;
     };
 
@@ -83,8 +48,8 @@ struct db_stream_result::state_type final {
         }
     }
 
-    static task<std::optional<db_row>> read_task(request_io_metrics* io_metrics, state_type& state, operation_guard_type pending, operation_options operation_value, stop_token request_stop);
-    static task<void> close_task(request_io_metrics* io_metrics, state_type& state, operation_guard_type pending, operation_options operation_value, stop_token request_stop);
+    template <bool reading>
+    static task<std::conditional_t<reading, std::optional<db_row>, void>> run(request_io_metrics* io_metrics, state_type& state, operation_guard_type pending, operation_options overrides, stop_token request_stop);
 
     std::vector<std::string> column_names_;
     detail::db_rows_storage row_storage_;
@@ -95,8 +60,8 @@ struct db_stream_result::state_type final {
 
 db_stream_result::db_stream_result() noexcept = default;
 
-db_stream_result::db_stream_result(detail::db_pool_ref_type client, std::size_t slot, std::vector<std::string> column_names, operation_options options) :
-    state_(std::make_unique<state_type>(state_type::lease_type{client, slot, std::move(options)}, std::move(column_names))) {}
+db_stream_result::db_stream_result(detail::db_connection_lease connection, std::vector<std::string> column_names, operation_options options) :
+    state_(std::make_unique<state_type>(state_type::lease_type{std::move(connection), std::move(options)}, std::move(column_names))) {}
 
 db_stream_result::db_stream_result(db_stream_result&& other) noexcept :
     request_link_(std::move(other.request_link_)),
@@ -136,103 +101,71 @@ void db_stream_result::expire_capability() noexcept {
 
 task<std::optional<db_row>> db_stream_result::read(operation_options operation) & {
     registration_.require_active();
-    return registration_.attach(state_type::read_task(io_metrics_, *state_, state_type::operation_guard_type(state_->operation_), std::move(operation), request_stop_));
-}
-
-task<std::optional<db_row>> db_stream_result::state_type::read_task(request_io_metrics* io_metrics, state_type& state, operation_guard_type pending, operation_options operation_value, stop_token request_stop) {
-    scoped_request_io_timer timer(io_metrics, "db");
-    auto& row_storage = state.row_storage_;
-    operation_guard_type operation(std::move(pending));
-    operation.start();
-    auto effective = admit_stream_operation(operation, std::move(operation_value), request_stop);
-    auto& lease_value = operation.lease();
-    auto read_op = [&] {
-        try {
-            return detail::visit_db_pool(lease_value.client_, [&](auto& client) {
-                return client.read_stream_row(lease_value.slot_, row_storage, effective.options());
-            });
-        } catch (...) {
-            row_storage = {};
-            lease_value.abort();
-            state.schedule_pending_writes();
-            throw;
-        }
-    }();
-    std::optional<db_row> row;
-    std::exception_ptr failure;
-    try {
-        row = co_await std::move(read_op);
-    } catch (...) {
-        failure = std::current_exception();
-    }
-    if (failure != nullptr) {
-        auto* cache = state.cache_;
-        auto writes = std::exchange(state.writes_, {});
-        row_storage = {};
-        operation.finish_failed();
-        if (auto cleanup = detail::settle_db_writes(cache, writes, io_metrics, std::move(failure), "invalidating cache after failed streaming database read")) {
-            co_await std::move(*cleanup);
-        }
-        co_return std::nullopt;
-    }
-    if (row) {
-        operation.finish_active();
-    } else {
-        auto* cache = state.cache_;
-        auto writes = std::exchange(state.writes_, {});
-        row_storage = {};
-        operation.finish_closed();
-        if (auto cleanup = detail::settle_db_writes(cache, writes, io_metrics, nullptr, "invalidating cache after streaming database query")) {
-            co_await std::move(*cleanup);
-        }
-    }
-    co_return row;
+    return registration_.attach(state_type::run<true>(io_metrics_, *state_, state_type::operation_guard_type(state_->operation_), std::move(operation), request_stop_));
 }
 
 task<void> db_stream_result::close(operation_options operation) & {
     registration_.require_active();
-    return registration_.attach(state_type::close_task(io_metrics_, *state_, state_type::operation_guard_type(state_->operation_), std::move(operation), request_stop_));
+    return registration_.attach(state_type::run<false>(io_metrics_, *state_, state_type::operation_guard_type(state_->operation_), std::move(operation), request_stop_));
 }
 
-task<void> db_stream_result::state_type::close_task(request_io_metrics* io_metrics, state_type& state, operation_guard_type pending, operation_options operation_value, stop_token request_stop) {
+template <bool reading>
+task<std::conditional_t<reading, std::optional<db_row>, void>> db_stream_result::state_type::run(request_io_metrics* io_metrics, state_type& state, operation_guard_type pending, operation_options overrides, stop_token request_stop) {
     scoped_request_io_timer timer(io_metrics, "db");
-    auto& row_storage = state.row_storage_;
     operation_guard_type operation(std::move(pending));
-    if (operation.finished()) {
-        row_storage = {};
-        co_return;
+    if constexpr (!reading) {
+        if (operation.finished()) {
+            state.row_storage_ = {};
+            co_return;
+        }
     }
     operation.start();
-    auto effective = admit_stream_operation(operation, std::move(operation_value), request_stop);
-    auto& lease_value = operation.lease();
-    auto close_op = [&] {
-        try {
-            return detail::visit_db_pool(lease_value.client_, [&](auto& client) {
-                return client.close_stream(lease_value.slot_, effective.options());
-            });
-        } catch (...) {
-            row_storage = {};
-            lease_value.abort();
-            state.schedule_pending_writes();
-            throw;
-        }
-    }();
+    auto& lease = operation.lease();
+    const bool replaces_user_stop = overrides.stop_token_.has_state();
+    auto effective = override_operation_options(lease.options_, std::move(overrides));
+    if (effective.stop_token_.stop_requested() || (replaces_user_stop && request_stop.stop_requested())) {
+        // A pre-cancelled read or close never touches the connection.
+        const auto driver = detail::db_pool_driver(lease.connection_.pool());
+        operation.finish_active();
+        throw db_error(backend_error_code::cancelled, driver, "database operation cancelled");
+    }
     std::exception_ptr failure;
     try {
-        co_await std::move(close_op);
+        // The inherited token already includes request cancellation.
+        linked_operation_options linked(effective, replaces_user_stop ? request_stop : stop_token{});
+        auto& connection = lease.connection_;
+        if constexpr (reading) {
+            auto row = co_await detail::visit_db_pool(connection.pool(), [&](auto& client) {
+                return client.read_stream_row(connection, state.row_storage_, linked.options());
+            });
+            if (row) {
+                operation.finish_active();
+                co_return row;
+            }
+        } else {
+            co_await detail::visit_db_pool(connection.pool(), [&](auto& client) {
+                return client.close_stream(connection, linked.options());
+            });
+        }
     } catch (...) {
         failure = std::current_exception();
     }
+
+    // EOF, close and every failure (including cold task allocation) retire
+    // the same connection owner before cache invalidation can suspend.
     auto* cache = state.cache_;
     auto writes = std::exchange(state.writes_, {});
-    row_storage = {};
-    if (failure != nullptr) {
+    state.row_storage_ = {};
+    if (failure) {
         operation.finish_failed();
     } else {
         operation.finish_closed();
     }
-    if (auto cleanup = detail::settle_db_writes(cache, writes, io_metrics, std::move(failure), "invalidating cache after closing streaming database query")) {
+    if (auto cleanup = detail::settle_db_writes(cache, writes, io_metrics, std::move(failure), "invalidating cache after streaming database query")) {
         co_await std::move(*cleanup);
+    }
+    if constexpr (reading) {
+        co_return std::nullopt;
     }
 }
 

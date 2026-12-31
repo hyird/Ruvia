@@ -143,6 +143,9 @@ struct http_selected_representation_metadata final {
     // the full representation (ignoring Range is permitted, RFC 9110 §14.2).
     // A single range remains a single-part 206.
     bool content_coded_{false};
+    // If last_modified_ is present, its time_t can be the normalized next
+    // minute for a wire timestamp ending in :60 (RFC 9110 §5.6.7).
+    bool last_modified_leap_second_{false};
 };
 
 enum class http_range_request_policy : std::uint8_t {

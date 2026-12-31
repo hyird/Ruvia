@@ -26,6 +26,7 @@ namespace fs = std::filesystem;
 struct document_root_guard final {
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) {
         if (!c.request().header("X-Test-Credential").has_value()) {
+            c.response().overrides().header("WWW-Authenticate", "Test");
             co_await c.response().respond_error({.status_ = ruvia::http_status::unauthorized});
             co_return;
         }
@@ -153,7 +154,8 @@ TEST(Ruvia, document_root_routing_precedence_guards_methods_and_encoding) {
     EXPECT_TRUE(status_is(cond, "412") && cond.find("\r\nX-Static-Middleware: entered\r\n") != std::string::npos && cond.find("\r\nX-Static-Status: precondition-failed\r\n") != std::string::npos);
 
     for (const auto* t : {"/private/file.txt", "/private/file.txt/", "/admin/panel/secret.txt", "/%70rivate/file.txt", "/admin/%70anel/secret.txt"}) {
-        EXPECT_TRUE(status_is(ex(io, ep, t), "401")) << t;
+        const auto denied = ex(io, ep, t);
+        EXPECT_TRUE(status_is(denied, "401") && denied.find("\r\nWWW-Authenticate: Test\r\n") != std::string::npos) << t;
     }
     for (const auto* t : {"/private/./file.txt", "/private/%2E/file.txt", "/private/%2e/file.txt", "/private/x/../file.txt", "//private/file.txt", "/admin//panel/secret.txt", "//public.txt", "/public.txt/", "/my%2520report.txt", "/private%2Ffile.txt", "/private%5Cfile.txt"}) {
         const auto r = ex(io, ep, t);

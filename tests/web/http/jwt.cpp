@@ -522,7 +522,7 @@ enum class account_tier : std::uint8_t { free,
     pro,
     enterprise };
 RUVIA_ENUM(account_tier, RUVIA_ENUM_VALUE(account_tier::free, "free"), RUVIA_ENUM_VALUE(account_tier::pro, "pro"), RUVIA_ENUM_VALUE(account_tier::enterprise, "enterprise"));
-RUVIA_MODEL(jwt_custom_claims_model, RUVIA_REQUIRED_FIELD(tenant_id, ruvia::uuid), RUVIA_REQUIRED_FIELD(tier, account_tier), RUVIA_REQUIRED_FIELD(quota, std::int64_t, RUVIA_MIN(1, "positive")), RUVIA_OPTIONAL_FIELD(staff, bool, RUVIA_DEFAULT_VALUE(false)), RUVIA_OPTIONAL_FIELD(scopes, ruvia::model_array<std::string>));
+RUVIA_MODEL(jwt_custom_claims_model, RUVIA_REQUIRED_FIELD(tenant_id, ruvia::uuid), RUVIA_REQUIRED_FIELD(tier, account_tier), RUVIA_REQUIRED_FIELD(quota, std::int64_t, RUVIA_MIN(1, "positive")), RUVIA_OPTIONAL_FIELD(staff, bool, RUVIA_DEFAULT_VALUE(false)), RUVIA_OPTIONAL_FIELD(scopes, ruvia::model_array<std::string>), RUVIA_OPTIONAL_FIELD(policy, std::string, RUVIA_RAW_JSON));
 RUVIA_MODEL(jwt_reserved_claim_model, RUVIA_REQUIRED_FIELD(sub, std::string));
 
 }  // namespace jwt_model_test
@@ -533,6 +533,7 @@ TEST(Ruvia, jwt_typed_model_claims_strict_unknown_fields_and_move_assignment) {
     jwt_custom_claims_model ca, cb, bad_q;
     ca.set<"tenant_id">(ta).set<"tier">(account_tier::enterprise).set<"quota">(5000).set<"staff">(true);
     ca.ensure<"scopes">().emplace_back("read:all");
+    ca.set<"policy">(R"({"region":["eu","us"]})");
     const std::string long_scope = "write:billing:" + std::string(1280, 'x');
     ca.ensure<"scopes">().emplace_back(long_scope);
 
@@ -543,6 +544,8 @@ TEST(Ruvia, jwt_typed_model_claims_strict_unknown_fields_and_move_assignment) {
     EXPECT_TRUE(va->payload().issuer() == "ruvia-auth" && va->payload().subject() == "user-42" && va->payload().audience() == "api" && va->payload().id() == "jti-001" && va->payload().expires_at() && va->payload().not_before() && va->payload().issued_at());
     EXPECT_TRUE(va->claims().get<"tenant_id">() == ta && va->claims().get<"tier">() == account_tier::enterprise && va->claims().get<"quota">() == 5000 && va->claims().get<"staff">());
     ASSERT_TRUE(va->claims().has_value<"scopes">() && va->claims().get<"scopes">().size() == 2U);
+    ASSERT_TRUE(va->claims().has_value<"policy">());
+    EXPECT_EQ(va->claims().get<"policy">(), R"({"region":["eu","us"]})");
     EXPECT_TRUE(va->claims().get<"scopes">()[0] == "read:all" && va->claims().get<"scopes">()[1] == long_scope);
 
     // Move assignment on jwt_claims_value<M>.

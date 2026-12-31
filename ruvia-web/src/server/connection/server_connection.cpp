@@ -16,6 +16,7 @@
 #include "realtime/http_tunnel_session.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/capability_scope.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/outbound_bytes.h"
@@ -70,7 +71,7 @@ public:
     // Expires the facade once the handler returned. An operation the handler
     // left running is aborted first, so the join cannot wait on the peer.
     [[nodiscard]] capability_scope::join_operation join() {
-        return lane_.close_and_join(this, &abort_thunk_raw);
+        return lane_.close_and_join(abort_callback());
     }
     [[nodiscard]] bool send_ended() const noexcept {
         return lane_.send_ended();
@@ -79,7 +80,7 @@ public:
         lane_.mark_send_ended();
     }
     [[nodiscard]] task<void> end_send(operation_options operation) {
-        auto interrupt = lane_.arm_write_interrupt(operation, this, &abort_thunk_raw, "server connection finish");
+        auto interrupt = lane_.arm_write_interrupt(operation, abort_callback(), "server connection finish");
         const auto error = co_await transport_.write_bytes({}, http_stream_end::end_stream);
         interrupt.throw_if_interrupted();
         if (error) {
@@ -113,7 +114,7 @@ private:
     [[nodiscard]] task<void> write_chunk(outbound_bytes bytes, operation_options operation) {
         auto lease = lane_.claim_write(lane_in_progress);
         lane_.require_send_open(send_ended_message);
-        auto interrupt = lane_.arm_write_interrupt(operation, this, &abort_thunk_raw, "server connection write");
+        auto interrupt = lane_.arm_write_interrupt(operation, abort_callback(), "server connection write");
         const auto error = co_await transport_.write_bytes(bytes.text(), http_stream_end::keep_open);
         interrupt.throw_if_interrupted();
         if (error) {
@@ -145,12 +146,12 @@ private:
         owner.lane_.require_active(expired_message);
         return owner.lane_.attach(owner.finish_output(std::move(operation)));
     }
-    static void abort_thunk_raw(void* raw) noexcept {
-        static_cast<server_connection_session*>(raw)->abort();
+    [[nodiscard]] function_ref<void() noexcept> abort_callback() & noexcept {
+        return function_ref<void() noexcept>::from_member<&server_connection_session::abort>(*this);
     }
     static void abort_thunk(void* raw) noexcept {
         auto& owner = *static_cast<server_connection_session*>(raw);
-        owner.lane_.abort_if_active(raw, &abort_thunk_raw);
+        owner.lane_.abort_if_active(owner.abort_callback());
     }
 
     http_socket_tunnel_transport<stream_type> transport_;
@@ -268,95 +269,6 @@ task<void> worker_connections::serve_connection(stream_type& stream, tcp_socket_
 
 template task<void> worker_connections::serve_connection<inbound_socket_stream>(inbound_socket_stream&, tcp_socket_type&, server_connection_fields);
 template task<void> worker_connections::serve_connection<server_tls_stream>(server_tls_stream&, tcp_socket_type&, server_connection_fields);
-
-connection_count::idle_waiter::~idle_waiter() {
-    wait_.reset_stop();
-    const std::lock_guard lock(count_->mutex_);
-    if (wait_.completion().unconsumed_after_suspend()) {
-        std::terminate();
-    }
-    if (previous_ != nullptr) {
-        unlink();
-    }
-}
-
-bool connection_count::idle_waiter::await_ready() {
-    wait_.bounds().start(caller_, "connection wait must run on its caller worker");
-    const std::lock_guard lock(count_->mutex_);
-    if (count_->active() == 0) {
-        (void)wait_.completion().complete(wait_result<void>::from_value());
-        return true;
-    }
-    if (const auto ended = wait_.bounds().ended()) {
-        (void)wait_.completion().complete(wait_result<void>::from_status(*ended));
-        return true;
-    }
-    if (!caller_.accepting()) {
-        (void)wait_.completion().complete(wait_result<void>::from_status(wait_status::worker_stopping));
-        return true;
-    }
-    previous_ = &count_->waiters_;
-    next_ = count_->waiters_;
-    if (next_ != nullptr) {
-        next_->previous_ = &next_;
-    }
-    count_->waiters_ = this;
-    return false;
-}
-
-bool connection_count::idle_waiter::await_suspend(std::coroutine_handle<> continuation) {
-    return suspend_bounded_wait<idle_waiter, &idle_waiter::on_end>(
-        wait_,
-        *this,
-        continuation,
-        bounded_wait_arm_mode::regular,
-        [this](std::coroutine_handle<>) -> bool {
-        const std::lock_guard lock(count_->mutex_);
-        if (previous_ != nullptr) {
-            unlink();
-            throw;
-        }
-        return false;
-    },
-        [this](bool armed, auto&& suspend_here) noexcept -> bool {
-        const std::lock_guard lock(count_->mutex_);
-        if (!armed && previous_ != nullptr) {
-            unlink();
-            (void)wait_.completion().complete(wait_result<void>::from_status(wait_status::worker_stopping));
-        }
-        const bool still_bounded = previous_ != nullptr;
-        suspend_here();
-        return still_bounded;
-    });
-}
-
-wait_result<void> connection_count::idle_waiter::await_resume() noexcept {
-    wait_.reset_stop();
-    return wait_.completion().take_value();
-}
-
-void connection_count::idle_waiter::unlink() noexcept {
-    *previous_ = next_;
-    if (next_ != nullptr) {
-        next_->previous_ = previous_;
-    }
-    previous_ = nullptr;
-    next_ = nullptr;
-}
-
-void connection_count::idle_waiter::on_end(wait_status status) noexcept {
-    bool should_wake = false;
-    {
-        const std::lock_guard lock(count_->mutex_);
-        if (previous_ != nullptr) {
-            unlink();
-            should_wake = wait_.completion().complete(wait_result<void>::from_status(status));
-        }
-    }
-    if (should_wake) {
-        wait_.wake(caller_);
-    }
-}
 
 void inbound_append(std::string& target, inbound_buffer_reservation& reservation, std::string_view bytes) {
     if (bytes.empty()) {

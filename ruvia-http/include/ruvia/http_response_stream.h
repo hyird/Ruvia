@@ -12,6 +12,7 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http1_connection_plan.h"
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_response.h"
@@ -38,26 +39,34 @@ public:
         return fields_.empty();
     }
 
+    // An ETag cannot repeat an initial header (RFC 9110 §5.3).
+    [[nodiscard]] constexpr bool has_etag() const noexcept {
+        return has_etag_;
+    }
+
 private:
-    friend http_response_trailer_section validate_http_response_trailers(std::span<const http_header_view> trailers RUVIA_LIFETIMEBOUND);
+    friend http_response_trailer_section validate_http_response_trailers(std::span<const http_header_view> trailers RUVIA_LIFETIMEBOUND, http_field_list_role role);
     friend void append_http1_response_trailers(std::string& output, const http_response_trailer_section& trailers);
     friend void append_http1_final_chunk(std::string& output, const http_response_trailer_section& trailers);
 
-    explicit http_response_trailer_section(std::span<const http_header_view> fields_value, std::size_t http1_field_bytes) noexcept :
+    http_response_trailer_section(std::span<const http_header_view> fields_value, std::uint32_t http1_field_bytes, bool has_etag) noexcept :
         fields_(fields_value),
-        http1_field_bytes_(http1_field_bytes) {}
+        http1_field_bytes_(http1_field_bytes),
+        has_etag_(has_etag) {}
 
     std::span<const http_header_view> fields_;
-    std::size_t http1_field_bytes_{0};
+    std::uint32_t http1_field_bytes_{0};
+    bool has_etag_{false};
 };
 
 // Validate a complete response trailer section and return a borrowed proof for
-// synchronous protocol submission.
-[[nodiscard]] http_response_trailer_section validate_http_response_trailers(std::span<const http_header_view> trailers RUVIA_LIFETIMEBOUND);
+// synchronous protocol submission. Use recipient only to forward received
+// values unchanged; field names, byte syntax and budgets remain mandatory.
+[[nodiscard]] http_response_trailer_section validate_http_response_trailers(std::span<const http_header_view> trailers RUVIA_LIFETIMEBOUND, http_field_list_role role = http_field_list_role::sender);
 
 template <detail::temporary_owning_contiguous_range<http_header_view> headers_type>
-http_response_trailer_section validate_http_response_trailers(headers_type&&) = delete;
-http_response_trailer_section validate_http_response_trailers(std::initializer_list<http_header_view>) = delete;
+http_response_trailer_section validate_http_response_trailers(headers_type&&, http_field_list_role = http_field_list_role::sender) = delete;
+http_response_trailer_section validate_http_response_trailers(std::initializer_list<http_header_view>, http_field_list_role = http_field_list_role::sender) = delete;
 
 // HTTP/2 (RFC 9113 §8.1) and HTTP/3 (RFC 9114 §4.1) delimit content with DATA
 // frames and carry a trailer section in a trailing HEADERS frame.
@@ -182,8 +191,9 @@ private:
 // and ASCII case aside): it is a hint the framework's writer replaces with its
 // own framing. Returns http_response_head_error::response_plan_mismatch when
 // the response status disagrees with commit_plan, or
-// http_response_head_error::invalid_message when trailer intent or
-// Transfer-Encoding is invalid, before the response changes.
+// http_response_head_error::invalid_message for invalid trailer intent,
+// Transfer-Encoding, response metadata or required fields (206/401/405/407),
+// before the response changes. Byte ranges use the length kept by the writer.
 [[nodiscard]] tl::expected<http_response_stream_head, http_response_head_error> prepare_http_response_stream_head(http_response response, http_response_stream_commit_plan commit_plan);
 
 }  // namespace ruvia

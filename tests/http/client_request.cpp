@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -266,12 +267,12 @@ TEST(Ruvia, http1_client_request_preparation_field_ownership_and_syntax) {
         EXPECT_EQ(prepare_error({.method_ = "POST", .headers_ = hdr, .content_ = http_request_content_plan::bytes("payload")}), err) << name;
     }
 
-    for (const auto& [name, first, second] : {std::tuple<std::string_view, std::string_view, std::string_view>{"Access-Control-Request-Method", "GET", "POST"}, {"Authorization", "Bearer first", "Bearer second"}, {"Content-Type", "text/plain", "application/json"}, {"If-Modified-Since", "Sun, 06 Nov 1994 08:49:37 GMT", "Mon, 07 Nov 1994 08:49:37 GMT"}, {"If-Range", "\"first\"", "\"second\""}, {"If-Unmodified-Since", "Sun, 06 Nov 1994 08:49:37 GMT", "Mon, 07 Nov 1994 08:49:37 GMT"}, {"Origin", "https://first.test", "https://second.test"}, {"Range", "bytes=0-1", "bytes=2-3"}, {"Sec-WebSocket-Key", "first", "second"}, {"Sec-WebSocket-Version", "13", "12"}, {"User-Agent", "first/1", "second/2"}}) {
+    for (const auto& [name, first, second] : {std::tuple<std::string_view, std::string_view, std::string_view>{"Access-Control-Request-Method", "GET", "POST"}, {"Authorization", "Bearer first", "Bearer second"}, {"Content-Type", "text/plain", "application/json"}, {"If-Modified-Since", "Sun, 06 Nov 1994 08:49:37 GMT", "Mon, 07 Nov 1994 08:49:37 GMT"}, {"If-Range", "\"first\"", "\"second\""}, {"If-Unmodified-Since", "Sun, 06 Nov 1994 08:49:37 GMT", "Mon, 07 Nov 1994 08:49:37 GMT"}, {"Origin", "https://first.test", "https://second.test"}, {"Proxy-Authorization", "Bearer first", "Bearer second"}, {"Range", "bytes=0-1", "bytes=2-3"}, {"Sec-WebSocket-Key", "first", "second"}, {"Sec-WebSocket-Version", "13", "12"}, {"User-Agent", "first/1", "second/2"}}) {
         const http_header_view hdrs[] = {{name, first}, {name, second}};
         EXPECT_EQ(prepare_error({.headers_ = hdrs}), http1_client_request_prepare_error::invalid_header) << name;
     }
 
-    for (const auto& bad : {http_header_view{"Origin", "https://example.test/path"}, {"Access-Control-Request-Method", "GET, POST"}, {"Access-Control-Request-Headers", "X-Good, Bad Header"}, {"Content-Type", "text/plain; charset"}, {"Content-Type", "text/plain; charset="}, {"Content-Type", "text/plain; charset =utf-8"}, {"Content-Type", "text/plain; charset=utf-8; CHARSET=latin1"}, {"Content-Type", "text/plain; charset=\"unterminated"}, {"Content-Encoding", "gzip;level=9"}, {"Content-Encoding", "bad coding"}, {"Content-Encoding", ""}, {"Content-Encoding", ",gzip"}, {"Content-Encoding", "gzip,"}}) {
+    for (const auto& bad : {http_header_view{"Origin", "https://example.test/path"}, {"Access-Control-Request-Method", "GET, POST"}, {"Access-Control-Request-Headers", "X-Good, Bad Header"}, {"Content-Type", "text/plain; charset"}, {"Content-Type", "text/plain; charset="}, {"Content-Type", "text/plain; charset =utf-8"}, {"Content-Type", "text/plain; charset=utf-8; CHARSET=latin1"}, {"Content-Type", "text/plain; charset=\"unterminated"}, {"Content-Encoding", "gzip;level=9"}, {"Content-Encoding", "bad coding"}, {"Content-Encoding", ",gzip"}, {"Content-Encoding", "gzip,"}}) {
         const http_header_view hdr[] = {bad};
         EXPECT_EQ(prepare_error({.method_ = "POST", .headers_ = hdr, .content_ = http_request_content_plan::bytes("body")}), http1_client_request_prepare_error::invalid_header) << bad.name();
     }
@@ -285,6 +286,111 @@ TEST(Ruvia, http1_client_request_preparation_field_ownership_and_syntax) {
     }
 }
 
+TEST(Ruvia, http1_client_checks_combined_lists_and_if_range_before_writing) {
+    constexpr auto generated = http_request_field_source::generated;
+    std::array<char, 512> output{};
+    const auto reject = [&](std::span<const http_header_view> fields) {
+        output.fill('z');
+        const auto result = prepare_field_request(0, fields, output, generated);
+        ASSERT_TRUE(std::holds_alternative<http1_client_request_prepare_error>(result));
+        EXPECT_EQ(std::get<http1_client_request_prepare_error>(result), http1_client_request_prepare_error::invalid_header);
+        EXPECT_TRUE(all_eq(output, 'z'));
+    };
+    constexpr http_header_view validator{"If-Range", R"("v1")"};
+    constexpr http_header_view range{"Range", "bytes=0-1"};
+    reject(std::span{&validator, 1});
+    for (const auto& pair : {std::array{validator, range}, std::array{range, validator}}) {
+        const auto result = prepare_field_request(0, pair, output, generated);
+        const auto* prepared = std::get_if<prepared_http1_client_request>(&result);
+        ASSERT_NE(prepared, nullptr);
+        EXPECT_NE(prepared->head().find("\r\nIf-Range: \"v1\"\r\n"), std::string_view::npos);
+        EXPECT_NE(prepared->head().find("\r\nRange: bytes=0-1\r\n"), std::string_view::npos);
+    }
+    for (const auto& [name, single, other] : {std::tuple<std::string_view, std::string_view, std::string_view>{"If-Match", "*", "\"v1\""}, {"If-None-Match", "\"v1\"", "*"}, {"If-None-Match", "*", "*"}, {"If-Match", "", "\"v1\""}, {"Accept", "text/plain", ""}, {"Accept-Encoding", "", "gzip"}}) {
+        SCOPED_TRACE(name);
+        const http_header_view fields[]{{name, single}, {"X-Extra", "present"}, {name, other}};
+        reject(fields);
+    }
+    constexpr http_header_view duplicate_limit[]{{"Max-Forwards", "1"}, {"max-forwards", "1"}};
+    constexpr http_header_view duplicate_date[]{{"Date", "Sun, 06 Nov 1994 08:49:37 GMT"}, {"date", "Sun, 06 Nov 1994 08:49:37 GMT"}};
+    constexpr http_header_view duplicate_referer[]{{"Referer", "/first"}, {"referer", "/second"}};
+    constexpr http_header_view duplicate_location[]{{"Content-Location", "/v1"}, {"Content-location", "/v2"}};
+    constexpr http_header_view duplicate_range[]{{"Content-Range", "bytes 0-1/4"}, {"content-range", "bytes 2-3/4"}};
+    constexpr http_header_view duplicate_capsule[]{{"capsule-protocol", "?0"}, {"Capsule-Protocol", "?1"}};
+    constexpr http_header_view invalid_early[]{{"Early-Data", "0"}};
+    reject(invalid_early);
+    EXPECT_TRUE(std::holds_alternative<http1_client_request_prepare_error>(prepare_field_request(0, invalid_early, output, http_request_field_source::forwarded)));
+    constexpr http_header_view duplicate_early[]{{"Early-Data", "1"}, {"early-data", "1"}};
+    for (const auto fields : {std::span{duplicate_limit}, std::span{duplicate_date}, std::span{duplicate_referer}, std::span{duplicate_location}, std::span{duplicate_range}, std::span{duplicate_capsule}, std::span{duplicate_early}}) {
+        reject(fields);
+        EXPECT_TRUE(std::holds_alternative<http1_client_request_prepare_error>(prepare_field_request(0, fields, output, http_request_field_source::forwarded)));
+    }
+    for (const auto field : {http_header_view{"Referer", "/old#fragment"}, {"Content-Location", "bad escape%"}, {"Content-Range", "bytes 4-3/*"}, {"Content-Language", "en_US"}, {"Capsule-Protocol", "1"}, {"User-Agent", "agent/"}, {"Forwarded", "for=192.0.2.1;FoR=unknown"}, {"Origin", "https://a.test https://a.test"}, {"Authorization", "Digest realm = \"old\""}, {"Proxy-Authorization", "Custom a=b,"}}) {
+        const std::array fields{field};
+        reject(fields);
+        const auto forwarded = prepare_field_request(0, fields, output, http_request_field_source::forwarded);
+        const auto* wire = std::get_if<prepared_http1_client_request>(&forwarded);
+        ASSERT_NE(wire, nullptr);
+        EXPECT_NE(wire->head().find(field.value()), std::string_view::npos);
+    }
+    for (const auto& [name, alternate, value] : {std::tuple<std::string_view, std::string_view, std::string_view>{"Accept-Language", "accept-language", "es-419"}, {"Accept-Charset", "accept-charset", "utf-8"}, {"Content-Language", "content-language", "fr-CA"}, {"Content-Encoding", "content-encoding", "gzip"}, {"Via", "via", "1.1 relay"}, {"Cache-Control", "cache-control", "max-stale"}}) {
+        SCOPED_TRACE(name);
+        const http_header_view empty[]{{name, ""}};
+        const auto single = prepare_field_request(0, empty, output, generated);
+        ASSERT_TRUE(std::holds_alternative<prepared_http1_client_request>(single));
+        for (const auto& fields : {std::array{empty[0], http_header_view{alternate, value}}, std::array{http_header_view{alternate, value}, empty[0]}}) {
+            reject(fields);
+            const auto forwarded = prepare_field_request(0, fields, output, http_request_field_source::forwarded);
+            EXPECT_TRUE(std::holds_alternative<prepared_http1_client_request>(forwarded));
+        }
+    }
+    constexpr http_header_view valid[]{{"If-Match", "*"}, {"If-None-Match", "\"first\""}, {"if-none-match", "W/\"next\""}, {"Accept-Encoding", "*"}, {"accept-encoding", "br;q=0"}, {"Accept-Language", "es-419"}, {"accept-language", "*;q=0.1"}, {"Accept-Charset", "utf-8"}, {"accept-charset", "iso-8859-5;q=0.8"}, {"Max-Forwards", "0"}};
+    const auto result = prepare_field_request(0, valid, output, generated);
+    const auto* prepared = std::get_if<prepared_http1_client_request>(&result);
+    ASSERT_NE(prepared, nullptr);
+    EXPECT_NE(prepared->head().find("If-None-Match: \"first\"\r\nif-none-match: W/\"next\"\r\n"), std::string_view::npos);
+    EXPECT_NE(prepared->head().find("Accept-Language: es-419\r\naccept-language: *;q=0.1\r\n"), std::string_view::npos);
+    EXPECT_NE(prepared->head().find("Accept-Charset: utf-8\r\naccept-charset: iso-8859-5;q=0.8\r\n"), std::string_view::npos);
+}
+
+TEST(Ruvia, http1_client_combines_cookie_fields_on_the_wire) {
+    const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test"});
+    constexpr std::string_view expected = "GET / HTTP/1.1\r\nHost: example.test\r\nCookie: a=1; b=2; c=3\r\nX-Tag: kept\r\n\r\n";
+    constexpr std::string_view last = "b=2; c=3";
+    for (const auto source : {http_request_field_source::generated, http_request_field_source::forwarded}) {
+        std::array<char, expected.size()> output{};
+        std::ranges::copy(last, output.begin());
+        const http_header_view fields[] = {{"Cookie", ""}, {"cookie", "a=1"}, {"X-Tag", "kept"}, {"Cookie", ""}, {"CoOkIe", std::string_view(output.data(), last.size())}};
+        const auto result = prepare_http1_client_request(origin, {.headers_ = fields, .field_source_ = source}, output);
+        const auto* ready = std::get_if<prepared_http1_client_request>(&result);
+        ASSERT_NE(ready, nullptr);
+        EXPECT_EQ(ready->head(), expected);
+    }
+
+    // Only the emitted field counts against the limit, alongside Host.
+    std::array<http_header_view, max_http_header_fields + 1> fields{};
+    fields.fill({"X", "v"});
+    fields[0] = {"Cookie", "a=1"};
+    fields[1] = {"cookie", "b=2"};
+    const prepared_fixture exact(origin, {.headers_ = std::span(fields).first(max_http_header_fields)});
+    const auto* ready = std::get_if<prepared_http1_client_request>(&exact.result_);
+    ASSERT_NE(ready, nullptr);
+    EXPECT_NE(ready->head().find("\r\nCookie: a=1; b=2\r\n"), std::string_view::npos);
+    EXPECT_EQ(prepare_error({.headers_ = fields}), http1_client_request_prepare_error::header_too_large);
+}
+
+TEST(Ruvia, http1_client_disallows_generated_trace_credentials) {
+    const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test"});
+    for (const auto& field : {http_header_view{"Authorization", "Bearer example"}, {"proxy-Authorization", "Basic dGVzdA=="}, {"CoOkIe", "a=1"}}) {
+        const http_header_view fields[] = {field};
+        EXPECT_EQ(prepare_error({.method_ = "TRACE", .headers_ = fields}), http1_client_request_prepare_error::invalid_header);
+        const prepared_fixture extension(origin, {.method_ = "trace", .headers_ = fields});
+        EXPECT_TRUE(std::holds_alternative<prepared_http1_client_request>(extension.result_));
+        const prepared_fixture forwarded(origin, {.method_ = "TRACE", .headers_ = fields, .field_source_ = http_request_field_source::forwarded});
+        EXPECT_TRUE(std::holds_alternative<prepared_http1_client_request>(forwarded.result_));
+    }
+}
+
 TEST(Ruvia, http1_client_request_preparation_hop_by_hop_and_te_contracts) {
     struct hop_failure final {
         std::array<http_header_view, 2> headers_;
@@ -295,13 +401,15 @@ TEST(Ruvia, http1_client_request_preparation_hop_by_hop_and_te_contracts) {
         EXPECT_EQ(prepare_error({.headers_ = std::span(item.headers_.data(), item.count_)}), item.err_);
     }
 
-    for (const std::string_view opt : {"Host", "close, content-length", "EXPECT, keep-alive", "Cache-Control", "Trailer", "Authorization", "Cookie", "Range", "Transfer-Encoding", "close, transfer-encoding", "Forwarded", "close, X-Forwarded-For", "x-forwarded-proto", "keep-alive, X-FORWARDED-HOST"}) {
+    for (const std::string_view opt : {"Host", "close, content-length", "EXPECT, keep-alive", "Cache-Control", "Trailer", "Authorization", "Cookie", "Range", "Transfer-Encoding", "close, transfer-encoding", "Forwarded", "close, X-Forwarded-For", "x-forwarded-proto", "keep-alive, X-FORWARDED-HOST", "www-authenticate", "X-Hop, Authentication-Info", "CONTENT-LANGUAGE", "Content-Location", "Via", "Content-Digest", "repr-digest", "Want-Content-Digest", "want-repr-digest", "Priority", "close, EARLY-DATA"}) {
         const http_header_view hdr[] = {{"Connection", opt}};
         EXPECT_EQ(prepare_error({.method_ = "POST", .headers_ = hdr, .content_ = http_request_content_plan::bytes("payload")}), http1_client_request_prepare_error::invalid_connection) << opt;
     }
 
     const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test"});
-    const http_header_view valid_hop[] = {{"Connection", "keep-alive"}, {"Connection", "Upgrade, TE, X-Hop, Proxy-Authorization"}, {"Upgrade", "custom/1, websocket"}, {"TE", "trailers"}, {"X-Hop", "value"}, {"X-Forwarded-For", "192.0.2.1"}};
+    const http_header_view keep_alive[] = {{"Keep-Alive", "timeout=5"}};
+    EXPECT_EQ(prepare_error({.headers_ = keep_alive}), http1_client_request_prepare_error::invalid_connection);
+    const http_header_view valid_hop[] = {keep_alive[0], {"Connection", "keep-alive"}, {"Connection", "Upgrade, TE, X-Hop, Proxy-Authorization"}, {"Upgrade", "custom/1, websocket"}, {"TE", "trailers"}, {"X-Hop", "value"}, {"X-Forwarded-For", "192.0.2.1"}};
     EXPECT_TRUE(std::holds_alternative<prepared_http1_client_request>(prepared_fixture(origin, {.headers_ = valid_hop}).result_));
 
     const auto prep_te = [&](std::string_view value) -> std::optional<http1_client_request_prepare_error> {
@@ -320,6 +428,35 @@ TEST(Ruvia, http1_client_request_preparation_hop_by_hop_and_te_contracts) {
     for (const std::string_view bad : {",trailers", "trailers,", "trailers,,gzip", "chunked", "br", "trailers;q=0.5", "gzip;q=1.001", "gzip;q=\"0.5\"", "gzip;q =0.5", "gzip;q= 0.5", "gzip; q = 0.5", "gzip;level=1", "gzip;q=0.5;level=1", "gzip; q", "gzip;q="}) {
         EXPECT_EQ(prep_te(bad), http1_client_request_prepare_error::invalid_header) << bad;
     }
+}
+
+TEST(Ruvia, http1_client_alt_used_is_singleton_and_forwarded_values_keep_their_grammar) {
+    constexpr http_header_view repeated[]{{"Alt-Used", "first.example"}, {"alt-used", "second.example:8443"}};
+    EXPECT_EQ(prepare_error({.headers_ = repeated}), http1_client_request_prepare_error::invalid_header);
+    constexpr http_header_view legacy[]{{"Alt-Used", "invalid host"}};
+    const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test"});
+    const prepared_fixture forwarded(origin, {.headers_ = legacy, .field_source_ = http_request_field_source::forwarded});
+    const auto* request = std::get_if<prepared_http1_client_request>(&forwarded.result_);
+    ASSERT_NE(request, nullptr);
+    EXPECT_NE(request->head().find("\r\nAlt-Used: invalid host\r\n"), std::string_view::npos);
+}
+
+TEST(Ruvia, http1_client_proxy_connection_requires_its_own_connection_option) {
+    constexpr http_header_view unpaired[]{{"pRoXy-Connection", "keep-alive"}, {"Connection", "keep-alive"}};
+    const auto origin = http_origin_view(http_scheme::http, {.host_ = "example.test"});
+    std::array<char, 256> head{};
+    for (const auto source : {http_request_field_source::generated, http_request_field_source::forwarded}) {
+        head.fill('#');
+        const auto result = prepare_http1_client_request(origin, {.headers_ = unpaired, .field_source_ = source}, head);
+        EXPECT_EQ(std::get<http1_client_request_prepare_error>(result), http1_client_request_prepare_error::invalid_connection);
+        EXPECT_TRUE(all_eq(head, '#'));
+    }
+    constexpr http_header_view paired[]{unpaired[0], unpaired[1], {"Connection", "X-Hop, PrOxY-CoNnEcTiOn"}};
+    const auto result = prepare_http1_client_request(origin, {.headers_ = paired}, head);
+    const auto* request = std::get_if<prepared_http1_client_request>(&result);
+    ASSERT_NE(request, nullptr);
+    EXPECT_NE(request->head().find("\r\npRoXy-Connection: keep-alive\r\n"), std::string_view::npos);
+    EXPECT_NE(request->head().find("\r\nConnection: X-Hop, PrOxY-CoNnEcTiOn\r\n"), std::string_view::npos);
 }
 
 TEST(Ruvia, http1_client_request_preparation_expect_policy_and_method_content) {
@@ -354,6 +491,25 @@ TEST(Ruvia, http1_client_request_preparation_expect_policy_and_method_content) {
         const prepared_fixture empty_stream(http_origin_view(http_scheme::http, {.host_ = "example.test"}), {.method_ = method, .content_ = http_request_content_plan::streaming(0)});
         const auto* s = std::get_if<prepared_http1_client_request>(&empty_stream.result_);
         ASSERT_TRUE(s != nullptr && s->head().find("Content-Length: 0\r\n") != std::string_view::npos && s->content().streaming_content() != nullptr && s->content().streaming_content()->expected_length() == ruvia::http_content_length{0});
+    }
+}
+
+TEST(Ruvia, http1_client_trace_omits_synthesized_zero_length) {
+    const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test"});
+    const auto empty = http_request_content_plan::known_length(0);
+    const prepared_fixture trace(origin, {.method_ = "TRACE", .content_ = empty});
+    const auto* request = std::get_if<prepared_http1_client_request>(&trace.result_);
+    ASSERT_NE(request, nullptr);
+    EXPECT_EQ(request->head(), "TRACE / HTTP/1.1\r\nHost: example.test\r\n\r\n");
+    EXPECT_NE(request->content().without_content(), nullptr);
+    EXPECT_EQ(prepare_error({.method_ = "TRACE", .content_ = http_request_content_plan::known_length(1)}), http1_client_request_prepare_error::content_forbidden_for_method);
+
+    for (const std::string_view method : {"POST", "trace"}) {
+        const prepared_fixture other(origin, {.method_ = method, .content_ = empty});
+        const auto* prepared = std::get_if<prepared_http1_client_request>(&other.result_);
+        ASSERT_NE(prepared, nullptr);
+        EXPECT_NE(prepared->head().find("\r\nContent-Length: 0\r\n"), std::string_view::npos);
+        EXPECT_EQ(prepared->content().declared_length(), http_content_length{0});
     }
 }
 
@@ -406,6 +562,31 @@ TEST(Ruvia, http1_client_request_preparation_buffer_limits_and_atomicity) {
     verify_cap({.method_ = "POST", .content_ = http_request_content_plan::streaming(), .expectation_ = ruvia::http_client_request_expectation::continue_}, {.close_policy_ = http1_close_policy::close_after_response}, 4);
 }
 
+TEST(Ruvia, http1_client_capsule_upgrade_checks_generated_framing) {
+    constexpr http_header_view offer[]{{"Connection", "Upgrade"}, {"Upgrade", "echo/1"}, {"Capsule-Protocol", "?1;ext"}};
+    for (const auto content : {http_request_content_plan::bytes(""), http_request_content_plan::streaming()}) {
+        EXPECT_EQ(prepare_error({.headers_ = offer, .content_ = content}), http1_client_request_prepare_error::invalid_header);
+    }
+    constexpr http_header_view described[]{offer[0], offer[1], offer[2], {"Content-Type", "text/plain"}};
+    EXPECT_EQ(prepare_error({.headers_ = described}), http1_client_request_prepare_error::invalid_header);
+}
+
+TEST(Ruvia, http1_client_masque_offer_requires_a_bodyless_get) {
+    for (const auto protocols : {"echo, Connect-UDP", "Connect-IP, echo"}) {
+        SCOPED_TRACE(protocols);
+        const http_header_view offer[]{{"Connection", "Upgrade"}, {"Upgrade", protocols}};
+        EXPECT_EQ(prepare_error({.method_ = "POST", .headers_ = offer}), http1_client_request_prepare_error::invalid_upgrade);
+        EXPECT_EQ(prepare_error({.headers_ = offer}, {.close_policy_ = http1_close_policy::close_after_response}), http1_client_request_prepare_error::invalid_close_policy);
+        for (const auto content : {http_request_content_plan::bytes(""), http_request_content_plan::streaming()}) {
+            EXPECT_EQ(prepare_error({.headers_ = offer, .content_ = content}), http1_client_request_prepare_error::content_forbidden_for_method);
+        }
+        for (const auto field : {http_header_view{"Content-Type", "application/octet-stream"}, {"Content-Encoding", "gzip"}, {"Trailer", ""}}) {
+            const http_header_view described[]{offer[0], offer[1], field};
+            EXPECT_EQ(prepare_error({.headers_ = described}), http1_client_request_prepare_error::invalid_header);
+        }
+    }
+}
+
 TEST(Ruvia, http1_client_connect_udp_errors_proxy_utf8_and_forwarding) {
     const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test", .port_ = 443});
     constexpr http_header_view capsule{"Capsule-Protocol", "?1"};
@@ -418,6 +599,11 @@ TEST(Ruvia, http1_client_connect_udp_errors_proxy_utf8_and_forwarding) {
     };
 
     const http_header_view valid_cap[] = {capsule};
+    const auto closing = prepare_http1_client_request(origin, {.protocol_ = "connect-udp", .target_ = "/udp", .headers_ = valid_cap}, untouched, {.close_policy_ = http1_close_policy::close_after_response});
+    const auto* closing_error = std::get_if<http1_client_request_prepare_error>(&closing);
+    ASSERT_NE(closing_error, nullptr);
+    EXPECT_EQ(*closing_error, http1_client_request_prepare_error::invalid_close_policy);
+    EXPECT_TRUE(all_eq(untouched, 'z'));
     std::string huge_target(max_http_header_bytes, 'a');
     huge_target.front() = '/';
     for (const auto& [target, err] : {std::pair<std::string_view, http1_client_request_prepare_error>{"relative", http1_client_request_prepare_error::invalid_target}, {"*", http1_client_request_prepare_error::invalid_target}, {huge_target, http1_client_request_prepare_error::header_too_large}}) {
@@ -456,7 +642,7 @@ TEST(Ruvia, http1_client_forwarding_preserves_received_fields_and_security) {
     constexpr auto forwarded_src = ruvia::http_request_field_source::forwarded;
     std::array<char, 1024> output{};
 
-    for (const auto& field : {http_header_view{"Content-Type", "not-a-media-type"}, {"Origin", "https://example.test/path"}, {"Access-Control-Request-Method", "GET, POST"}, {"Access-Control-Request-Headers", "X-Good, Bad Header"}, {"Content-Encoding", ""}, {"Content-Encoding", ",,"}, {"Content-Encoding", ", gzip,, br,"}, {"Content-Encoding", ", unknown-coding,,"}}) {
+    for (const auto& field : {http_header_view{"Content-Type", "not-a-media-type"}, {"Origin", "https://example.test/path"}, {"Access-Control-Request-Method", "GET, POST"}, {"Access-Control-Request-Headers", "X-Good, Bad Header"}, {"Via", ", 1.0 relay,,"}, {"Content-Encoding", ",,"}, {"Content-Encoding", ", gzip,, br,"}, {"Content-Encoding", ", unknown-coding,,"}, {"Accept", ",text/html,"}, {"Accept-Encoding", "gzip,,br"}, {"Accept-Language", "en-*"}, {"Accept-Charset", "utf-8;q=1.1"}, {"Cache-Control", R"(max-age="60",, no-store)"}, {"Date", "Sun Nov  6 08:49:37 1994"}, {"Max-Forwards", "+1"}, {"If-Range", "\"unpaired\""}, {"If-Range", "W/\"weak\""}, {"If-None-Match", ",\"v1\","}, {"If-Modified-Since", "Sunday, 06-Nov-94 08:49:37 GMT"}, {"Range", "bytes=0-1,,"}}) {
         const std::string wire = "GET / HTTP/1.1\r\nHost: example.test\r\n" + std::string(field.name()) + ": " + std::string(field.value()) + "\r\n\r\n";
         ruvia::http1_server_request_parser incoming;
         ASSERT_TRUE(incoming.parse(wire).holds<ruvia::decode_complete>() && incoming.request().header(field.name()) == field.value());
@@ -599,7 +785,17 @@ TEST(Ruvia, http_client_redirect_resolution_rfc3986_and_validation) {
         check_resolved_target(rfc_origin, base, ref, target);
     }
     check_resolved_redirect(rfc_origin, base, "//g", {http_scheme::http, "g", 80, "/", true});
-    check_redirect_failure(rfc_origin, base, "g:h", http_client_redirect_resolution_error::unsupported_scheme);
+    for (const auto& [reference, has_path] : {std::pair{"//g", false}, {"http://g?#s", false}, {"//g/", true}, {"http://g/.", true}, {"#s", true}, {"?", true}}) {
+        const auto resolved = resolve_http_client_redirect_target(rfc_origin, {.current_target_ = base, .location_ = reference});
+        ASSERT_TRUE(resolved) << reference;
+        EXPECT_EQ(resolved->has_path(), has_path) << reference;
+    }
+    for (const std::string_view location : {"g:h", "foo:", "file:///path", "custom://user:pw@[::1]:123456/x?", "ws://example.test/chat%23room", "WsS://[::1]:443/chat?room=%23a", "ftp://user@host/file"}) {
+        check_redirect_failure(rfc_origin, base, location, http_client_redirect_resolution_error::unsupported_scheme);
+    }
+    for (const std::string_view location : {"custom://[broken/path", "urn:example:%zz", "custom:/path?q=%", "custom://host:nan/", "ws:chat", "wss:///chat", "ws://user@host/", "WsS://host/#", "ws://host/chat#part", "ftp:/file", "FTP://user@:21/file"}) {
+        check_redirect_failure(rfc_origin, base, location, http_client_redirect_resolution_error::invalid_location);
+    }
     check_redirect_failure(rfc_origin, base, "http:g", http_client_redirect_resolution_error::invalid_location);
 
     const auto origin = http_origin_view(http_scheme::http, {.host_ = "example.com"});
@@ -734,8 +930,37 @@ TEST(Ruvia, http1_streaming_request_declares_and_validates_trailers) {
     EXPECT_TRUE(writer.plan_finish(finish_buf, valid_trailer).has_value());
 
     EXPECT_EQ(std::get<http1_client_request_prepare_error>(prepare_http1_client_request(origin, {.method_ = "POST", .headers_ = declared, .content_ = http_request_content_plan::streaming(3)}, head)), http1_client_request_prepare_error::trailer_requires_chunked_content);
+    const http_header_view empty_decl[] = {{"Trailer", ""}};
+    const auto fixed = prepare_http1_client_request(origin, {.method_ = "POST", .headers_ = empty_decl, .content_ = http_request_content_plan::streaming(3)}, head);
+    const auto* fixed_request = std::get_if<prepared_http1_client_request>(&fixed);
+    ASSERT_NE(fixed_request, nullptr);
+    EXPECT_EQ(fixed_request->head(), "POST / HTTP/1.1\r\nHost: example.com\r\nTrailer: \r\nContent-Length: 3\r\n\r\n");
     const http_header_view forbidden_decl[] = {{"Trailer", "Content-Length"}};
     EXPECT_EQ(std::get<http1_client_request_prepare_error>(prepare_http1_client_request(origin, {.method_ = "POST", .headers_ = forbidden_decl, .content_ = http_request_content_plan::streaming()}, head)), http1_client_request_prepare_error::invalid_header);
+}
+
+TEST(Ruvia, http1_request_combines_te_and_trailer_field_lines_before_sending) {
+    const auto origin = http_origin_view(http_scheme::http, {.host_ = "example.test"});
+    std::array<char, 512> head{};
+    for (const auto& [name, value] : {std::pair{"TE", "trailers"}, std::pair{"Trailer", "Digest"}}) {
+        const http_header_view single[] = {{"Connection", "TE"}, {name, ""}};
+        const auto request = prepare_http1_client_request(origin, {.method_ = "POST", .headers_ = single, .content_ = http_request_content_plan::streaming()}, head);
+        const auto* ready = std::get_if<prepared_http1_client_request>(&request);
+        ASSERT_NE(ready, nullptr);
+        EXPECT_NE(ready->head().find(std::string(name) + ": \r\n"), std::string_view::npos);
+        for (const auto& [first, second] : {std::pair{"", value}, std::pair{value, ""}, std::pair{"", ""}}) {
+            const http_header_view fields[] = {{"Connection", "TE"}, {name, first}, {name, second}};
+            head.fill('X');
+            const auto result = prepare_http1_client_request(origin, {.method_ = "POST", .headers_ = fields, .content_ = http_request_content_plan::streaming()}, head);
+            EXPECT_EQ(std::get<http1_client_request_prepare_error>(result), http1_client_request_prepare_error::invalid_header) << name;
+            EXPECT_TRUE(all_eq(head, 'X'));
+        }
+    }
+    const http_header_view fields[] = {{"Connection", "TE"}, {"TE", "trailers"}, {"te", "gzip"}, {"Trailer", "Digest"}, {"trailer", "X-Sum"}};
+    const auto request = prepare_http1_client_request(origin, {.method_ = "POST", .headers_ = fields, .content_ = http_request_content_plan::streaming()}, head);
+    const auto* ready = std::get_if<prepared_http1_client_request>(&request);
+    ASSERT_NE(ready, nullptr);
+    EXPECT_NE(ready->head().find("TE: trailers\r\nte: gzip\r\nTrailer: Digest\r\ntrailer: X-Sum\r\n"), std::string_view::npos);
 }
 
 TEST(Ruvia, http1_streaming_request_known_length_and_continue_gate) {

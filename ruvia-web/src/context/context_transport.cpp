@@ -122,7 +122,10 @@ task<void> http_interim_response_output::write_owned(http_status_code status, ht
         throw std::logic_error("the final response has already started");
     }
     const http_interim_response_head head(status, fields.view());
-    operation_abort_guard interrupt(interrupts_, context_value.worker(), operation, &context_value, &context_access::reset_interrupted_request, "interim response write");
+    auto reset = [&context_value]() noexcept {
+        context_access::reset_interrupted_request(context_value);
+    };
+    operation_abort_guard interrupt(context_value.worker(), operation, reset, "interim response write");
     if (write_sync_ != nullptr) {
         interrupt.throw_if_interrupted();
         write_sync_(target_, head);

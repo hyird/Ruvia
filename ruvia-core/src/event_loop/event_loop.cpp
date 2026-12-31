@@ -12,12 +12,12 @@
 
 #include "event_loop/worker_loop_gate.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/detail/worker_task.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/root_task.h"
 #include "ruvia/task.h"
-#include "ruvia/worker_completion_node.h"
 #include "ruvia/worker_ref.h"
 #include "task/join_dependency.h"
 #include "worker/worker_dispatcher.h"
@@ -30,12 +30,12 @@ worker_blocking_pool_holder resolve_blocking_pool(const std::variant<blocking_po
     if (const auto* const borrowed = std::get_if<blocking_pool*>(&choice)) {
         return *borrowed;
     }
-    return std::make_shared<blocking_pool>(std::get<blocking_pool_options>(choice));
+    return worker_blocking_pool_holder(std::in_place_type<blocking_pool>, std::get<blocking_pool_options>(choice));
 }
 
-blocking_pool* observe_blocking_pool(const worker_blocking_pool_holder& pool) noexcept {
-    if (const auto* const owner = std::get_if<std::shared_ptr<blocking_pool>>(&pool)) {
-        return owner->get();
+blocking_pool* observe_blocking_pool(worker_blocking_pool_holder& pool) noexcept {
+    if (auto* owner = std::get_if<blocking_pool>(&pool)) {
+        return owner;
     }
     return std::get<blocking_pool*>(pool);
 }
@@ -53,6 +53,8 @@ std::shared_ptr<root_result_state<void>> make_root_void_result(const worker_ref&
     return std::make_shared<root_result_state<void>>(std::move(dispatcher), std::move(gate));
 }
 
+// The callback owner stays address-stable until both its returned task and
+// completion handler finish.
 class worker_stop_listener final : public std::enable_shared_from_this<worker_stop_listener> {
 public:
     worker_stop_listener(worker_ref worker_value, move_only_function<task<void>()> callback_value, std::weak_ptr<worker_loop_gate> gate) :
@@ -76,6 +78,8 @@ public:
             phase_ = phase::cancelled;
             active_gate.swap(active_gate_);
         }
+        // Once cancelled, neither the stop notification nor a deferred
+        // start can touch the callback while its target moves or retires.
         auto abandoned = std::move(callback_);
         abandoned = nullptr;
         if (active_gate) {
@@ -128,7 +132,7 @@ private:
             phase_ = phase::completed;
         }
         if (failure != nullptr) {
-            active_gate->route_failure(std::move(failure), "worker stop callback");
+            active_gate->route_failure(std::move(failure));
         }
         callback_ = nullptr;
         active_gate->finish_work();
@@ -143,10 +147,9 @@ private:
             phase_ = phase::started;
         }
         try {
-            auto task_value = callback_();
-            root_task_state<void>::launch_worker_task(worker_, std::move(task_value), [self](std::exception_ptr failure) noexcept {
+            worker_task(callback_(), [self](std::exception_ptr failure) noexcept {
                 self->finish_callback(std::move(failure));
-            });
+            }).start(worker_);
         } catch (...) {
             finish_callback(std::current_exception());
         }
@@ -155,6 +158,7 @@ private:
     // First member: unlinks from the worker registry after every other member is gone.
     worker_shutdown_registration shutdown_registration_;
     worker_ref worker_;
+    // Protects phase_ and the retirement pin until cancellation or start claims it.
     mutable std::mutex mutex_;
     phase phase_{phase::registered};
     move_only_function<task<void>()> callback_;
@@ -162,163 +166,39 @@ private:
     std::shared_ptr<worker_loop_gate> active_gate_;
 };
 
-worker_loop_gate::worker_loop_gate(worker_dispatcher& dispatcher, worker_ref worker, worker_loop_gate_hooks hooks) :
-    dispatcher_(dispatcher),
+worker_loop_gate::worker_loop_gate(worker_ref worker, borrowed_runtime runtime) :
+    context_ownership_(std::move(runtime)),
     worker_(std::move(worker)),
-    hooks_(std::move(hooks)) {
-    if (hooks_.failure_sink_) {
-        failure_sink_ = std::make_shared<move_only_function<void(std::exception_ptr) noexcept>>(std::move(hooks_.failure_sink_));
-    }
-}
+    dispatcher_(*worker_dispatcher::of(worker_)),
+    work_(dispatcher_.executor()) {}
 
-void worker_loop_gate::install_shutdown_registration() {
-    if (!worker_.register_shutdown(shared_from_this(), &worker_loop_gate::shutdown_registration_)) {
-        stop();
+void worker_loop_gate::attach() {
+    auto* attached = std::get_if<attached_context>(&context_ownership_);
+    if (attached) {
+        attached->claim_.retain(shared_from_this());
     }
-}
-
-void worker_loop_gate::set_failure_sink(move_only_function<void(std::exception_ptr) noexcept> sink) noexcept {
-    auto next = sink ? std::make_shared<move_only_function<void(std::exception_ptr) noexcept>>(std::move(sink)) : nullptr;
-    std::shared_ptr<move_only_function<void(std::exception_ptr) noexcept>> previous;
-    {
-        const std::lock_guard lock(failure_sink_mutex_);
-        previous = std::move(failure_sink_);
-        failure_sink_ = std::move(next);
-    }
-}
-
-void worker_loop_gate::worker_stopping_complete() noexcept {
-    stop();
-}
-
-void worker_loop_gate::route_failure(std::exception_ptr failure, const char* unbound_context) noexcept {
-    std::shared_ptr<move_only_function<void(std::exception_ptr) noexcept>> sink;
-    {
-        const std::lock_guard lock(failure_sink_mutex_);
-        sink = failure_sink_;
-    }
-    if (sink && *sink) {
-        (*sink)(std::move(failure));
-        return;
-    }
-    report_unhandled_failure(unbound_context, std::move(failure));
-}
-
-void worker_loop_gate::fail_teardown_start(std::exception_ptr failure) noexcept {
-    route_failure(std::move(failure), "worker teardown startup");
-    std::terminate();
-}
-
-bool worker_loop_gate::try_begin_work(loop_work kind) noexcept {
-    if (!worker_.valid()) {
-        return false;
-    }
-    const std::lock_guard lock(retirement_mutex_);
-    if (phase_ == retirement_phase::closed ||
-        (kind == loop_work::root && phase_ != retirement_phase::open) ||
-        (kind == loop_work::stop_callback && phase_ == retirement_phase::sealed)) {
-        return false;
-    }
-    ++pending_work_;
-    return true;
-}
-
-void worker_loop_gate::finish_work() noexcept {
-    {
-        const std::lock_guard lock(retirement_mutex_);
-        if (pending_work_ == 0) {
-            std::terminate();
-        }
-        if (--pending_work_ != 0 || phase_ != retirement_phase::sealed) {
-            return;
-        }
-        phase_ = retirement_phase::closed;
-    }
-    defer_finalize_stop();
-}
-
-void worker_loop_gate::stop() noexcept {
-    {
-        const std::lock_guard lock(retirement_mutex_);
-        if (phase_ != retirement_phase::open) {
-            return;
-        }
-        phase_ = retirement_phase::stopping;
-    }
-    if (hooks_.request_stop_) {
-        hooks_.request_stop_();
-    }
-}
-
-void worker_loop_gate::complete_stop_admission() noexcept {
-    stop();
-    if (!worker_.valid()) {
-        return;
-    }
-    const std::weak_ptr<worker_loop_gate> weak = weak_from_this();
-    try {
-        (void)dispatcher_.when_idle([weak] {
-            if (const auto idle_gate = weak.lock()) {
-                idle_gate->seal_retirement();
-            }
-        });
-    } catch (...) {
-        if (!worker_.valid()) {
-            return;
-        }
-        fail_teardown_start(std::current_exception());
-    }
-}
-
-void worker_loop_gate::seal_retirement() noexcept {
-    {
-        const std::lock_guard lock(retirement_mutex_);
-        if (phase_ != retirement_phase::stopping) {
-            return;
-        }
-        if (pending_work_ != 0) {
-            phase_ = retirement_phase::sealed;
-            return;
-        }
-        phase_ = retirement_phase::closed;
-    }
-    defer_finalize_stop();
-}
-
-void worker_loop_gate::defer_finalize_stop() noexcept {
-    try {
-        (void)worker_.defer_completion([gate_value = shared_from_this()] {
-            gate_value->finalize_stop();
-        });
-    } catch (...) {
-        fail_teardown_start(std::current_exception());
-    }
-}
-
-void worker_loop_gate::finalize_stop() noexcept {
-    if (hooks_.finalize_) {
-        hooks_.finalize_();
-    }
+    dispatcher_.bind_loop(weak_from_this(), attached != nullptr);
 }
 
 void worker_loop_gate::track_stop_listener(const std::shared_ptr<worker_stop_listener>& listener) {
-    if (!hooks_.track_stop_listeners_) {
+    auto* const attached = std::get_if<attached_context>(&context_ownership_);
+    if (attached == nullptr) {
         return;
     }
-    const std::lock_guard lock(stop_listeners_mutex_);
-    if (stop_listeners_.size() == stop_listeners_.capacity()) {
-        std::erase_if(stop_listeners_, [](const std::weak_ptr<worker_stop_listener>& entry) noexcept {
+    const std::lock_guard lock(attached->stop_listeners_mutex_);
+    if (attached->stop_listeners_.size() == attached->stop_listeners_.capacity()) {
+        std::erase_if(attached->stop_listeners_, [](const std::weak_ptr<worker_stop_listener>& entry) noexcept {
             return entry.expired();
         });
     }
-    stop_listeners_.emplace_back(listener);
+    attached->stop_listeners_.emplace_back(listener);
 }
 
-void worker_loop_gate::cancel_unstarted_stop_listeners() noexcept {
+void worker_loop_gate::cancel_unstarted_stop_listeners(attached_context& attached) noexcept {
     std::vector<std::weak_ptr<worker_stop_listener>> tracked;
     {
-        const std::lock_guard lock(stop_listeners_mutex_);
-        tracked.swap(stop_listeners_);
+        const std::lock_guard lock(attached.stop_listeners_mutex_);
+        tracked.swap(attached.stop_listeners_);
     }
     for (const auto& weak_listener : tracked) {
         if (const auto listener = weak_listener.lock()) {
@@ -327,19 +207,50 @@ void worker_loop_gate::cancel_unstarted_stop_listeners() noexcept {
     }
 }
 
-std::size_t worker_loop_gate::force_close_and_drain_unstarted() noexcept {
+void worker_loop_gate::shutdown_external_context() noexcept {
+    // Only attach() retains a gate with this service, so it is an attached loop.
+    auto& attached = *std::get_if<attached_context>(&context_ownership_);
+    // Retire queued cold roots and unstarted stop listeners before
+    // validating the outstanding retirement leases.
+    abandon();
+    dispatcher_.wait_for_reservations();
+    cancel_unstarted_stop_listeners(attached);
     {
         const std::lock_guard lock(retirement_mutex_);
-        phase_ = retirement_phase::closed;
+        if (pending_work_ == 0) {
+            return;
+        }
     }
-    cancel_unstarted_stop_listeners();
-    const std::lock_guard lock(retirement_mutex_);
-    return pending_work_;
+    // Their frames and leases are owned by started tasks, started stop
+    // callbacks, or cleanup handlers that this shutdown destroys without
+    // running; nothing can retire them safely.
+    std::exception_ptr failure;
+    try {
+        failure = std::make_exception_ptr(std::logic_error("io_context destroyed while its attached worker still had root tasks, stop callbacks, or cleanup pending; keep running the context until the attachment retires"));
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    report_unhandled_failure("attached worker", std::move(failure));
+    std::terminate();
+}
+
+void worker_loop_gate::route_failure(std::exception_ptr failure) noexcept {
+    if (const auto* runtime = std::get_if<borrowed_runtime>(&context_ownership_)) {
+        runtime->report_failure(std::move(failure));
+        return;
+    }
+    dispatcher_.close();
+    auto& receiver = std::get<attached_context>(context_ownership_).failure_;
+    if (!receiver) {
+        report_unhandled_failure("attached worker failure", std::move(failure));
+        return;
+    }
+    receiver(std::move(failure));
 }
 
 void report_root_task_failure(const std::weak_ptr<worker_loop_gate>& gate, std::exception_ptr failure) noexcept {
     if (const auto gate_value = gate.lock()) {
-        gate_value->route_failure(std::move(failure), "unobserved worker root task");
+        gate_value->route_failure(std::move(failure));
         return;
     }
     report_unhandled_failure("unobserved worker root task", std::move(failure));
@@ -348,6 +259,13 @@ void report_root_task_failure(const std::weak_ptr<worker_loop_gate>& gate, std::
 root_task_completion::root_task_completion(std::shared_ptr<worker_dispatcher> dispatcher, std::weak_ptr<worker_loop_gate> gate) noexcept :
     dispatcher_(std::move(dispatcher)),
     gate_(std::move(gate)) {}
+
+root_task_completion::root_task_completion(const worker_ref& worker_value, std::weak_ptr<worker_loop_gate> gate) noexcept :
+    dispatcher_([&worker_value]() noexcept -> std::shared_ptr<worker_dispatcher> {
+        auto* const raw = worker_dispatcher::of(worker_value);
+        return raw ? raw->shared_from_this() : nullptr;
+    }()),
+    gate_(!gate.expired() ? std::move(gate) : (dispatcher_ ? std::weak_ptr<worker_loop_gate>(dispatcher_->loop_gate()) : std::weak_ptr<worker_loop_gate>{})) {}
 
 root_task_completion::~root_task_completion() = default;
 
@@ -470,47 +388,6 @@ root_task_retirement::~root_task_retirement() {
     }
 }
 
-template <>
-void root_task_state<void>::launch_worker_task_impl(const worker_ref& worker_value, task<void>&& task_value, move_only_function<void(std::exception_ptr) noexcept> on_complete) {
-    task_start_access::check_worker(task_value, &worker_value);
-    struct runner final : worker_completion_node {
-        runner(worker_ref worker_in, task<void> task_in, move_only_function<void(std::exception_ptr) noexcept> on_complete_in) :
-            worker_(std::move(worker_in)),
-            task_(std::move(task_in)),
-            on_complete_(std::move(on_complete_in)) {}
-
-        static void on_complete(void* raw) noexcept {
-            auto* const self = static_cast<runner*>(raw);
-            self->run_ = &deliver;
-            const worker_ref worker = self->worker_;
-            if (!worker.enqueue_completion(*self)) {
-                report_unhandled_failure("worker cleanup task", std::make_exception_ptr(std::logic_error("worker context detached during cleanup task")));
-                std::terminate();
-            }
-        }
-
-        static void deliver(worker_completion_node* node) noexcept {
-            std::unique_ptr<runner> self(static_cast<runner*>(node));
-            self->task_.prepare_direct_completion();
-            auto failure = self->task_.coroutine().promise().take_failure();
-            self->task_.finish_direct_completion();
-            auto callback = std::move(self->on_complete_);
-            self.reset();
-            callback(std::move(failure));
-        }
-
-        worker_ref worker_;
-        task<void> task_;
-        move_only_function<void(std::exception_ptr) noexcept> on_complete_;
-    };
-    auto owned = std::make_unique<runner>(worker_value, std::move(task_value), std::move(on_complete));
-    auto* const raw = owned.get();
-    raw->task_.prepare_direct_start();
-    raw->task_.set_completion(raw, &runner::on_complete);
-    owned.release();
-    raw->task_.start();
-}
-
 }  // namespace detail
 
 worker_stop_registration::worker_stop_registration(std::shared_ptr<detail::worker_stop_listener> listener_value) noexcept :
@@ -552,7 +429,9 @@ void worker_ref::report_failure(std::exception_ptr failure) const noexcept {
         return;
     }
     if (const auto gate = acquire_loop_gate()) {
-        gate->route_failure(std::move(failure), "worker failure");
+        gate->route_failure(std::move(failure));
+    } else if (dispatcher_) {
+        report_unhandled_failure("worker failure after retirement", std::move(failure));
     } else {
         report_unhandled_failure("invalid worker failure", std::move(failure));
     }

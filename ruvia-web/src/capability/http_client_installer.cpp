@@ -9,7 +9,6 @@
 #include "client/pool/http_client_pool.h"
 #include "client/pool/http_client_registry.h"
 #include "ruvia/asio_bridge.h"
-#include "ruvia/http_client.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_services.h"
@@ -90,7 +89,7 @@ void http_client_installer::operator()(worker_capability_catalog& catalog) const
         return;
     }
     if (const auto* config = std::get_if<http_client_config>(&action_)) {
-        const auto* existing = catalog.existing_factory<detail::http_client_registry, http_registry_factory>();
+        const auto* existing = catalog.factory<detail::http_client_registry, http_registry_factory>();
         const http_client_worker_config worker_config = existing != nullptr ? existing->worker_config_ : http_client_worker_config{};
         detail::http_client_definition_type replacement{config->alias_, detail::http_client_config_storage(*config)};
         auto definitions = catalog.updated_definitions<detail::http_client_registry, http_registry_factory>(std::move(replacement));
@@ -98,7 +97,7 @@ void http_client_installer::operator()(worker_capability_catalog& catalog) const
         return;
     }
     const auto& worker_config = std::get<http_client_worker_config>(action_);
-    const auto* existing = catalog.existing_factory<detail::http_client_registry, http_registry_factory>();
+    const auto* existing = catalog.factory<detail::http_client_registry, http_registry_factory>();
     std::vector<detail::http_client_definition_type> definitions;
     if (existing != nullptr) {
         definitions.reserve(existing->definitions_.size());

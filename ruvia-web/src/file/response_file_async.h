@@ -11,7 +11,6 @@
 
 #include "file/response_file.h"
 #include "ruvia/asio_bridge.h"
-#include "ruvia/operation_abort.h"
 #include "ruvia/worker_signal.h"
 
 #if defined(_WIN32) && defined(ASIO_HAS_WINDOWS_RANDOM_ACCESS_HANDLE)
@@ -26,7 +25,6 @@ namespace ruvia::detail {
 // including the destination of the DMA/copy, even if the deadline or stop
 // wins. Only the worker can detach/notify the coroutine's borrowed signal.
 struct response_file_source::native_reader final {
-    operation_abort_source abort_;
     native_file_descriptor input_;
     read_buffer buffer_;
     worker_signal* waiting_{};

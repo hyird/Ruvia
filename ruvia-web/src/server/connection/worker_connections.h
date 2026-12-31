@@ -16,6 +16,7 @@
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
 
+#include "routing/route_table.h"
 #include "ruvia/http_server.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -47,7 +48,6 @@ class accepted_connection_lease;
 class connection_context_services;
 class context_services;
 struct http1_connection_session;
-class route_table;
 struct server_connection_fields;
 class worker_capabilities;
 
@@ -123,7 +123,7 @@ struct listener_socket_duplicates final {
 // session configuration destroyed -- once every task it owns has ended.
 class worker_connections final {
 public:
-    worker_connections(asio::io_context& io, const worker_ref& worker_value, const route_table& routes_value, worker_capabilities& capabilities, http_server_options& options, const stop_token& stop_token_value, http_server_worker_state& state_value, task_group& tasks, std::span<const http_server_listener_definition> listeners, worker_failure_sink failure, std::size_t worker_index
+    worker_connections(asio::io_context& io, const worker_ref& worker_value, route_table& routes_value, worker_capabilities& capabilities, http_server_options& options, const stop_token& stop_token_value, http_server_worker_state& state_value, task_group& tasks, std::span<const http_server_listener_definition> listeners, worker_failure_sink failure, std::size_t worker_index
 #if defined(RUVIA_ENABLE_HTTP3)
         ,
         http3_worker_placement http3_placement
@@ -131,7 +131,7 @@ public:
     );
     worker_connections(const worker_connections&) = delete;
     worker_connections& operator=(const worker_connections&) = delete;
-    void prepare();
+    void prepare(const compiled_route_plan* plan);
     void open_admission() noexcept;
     // Worker thread, once the worker state left running: stops admission and
     // closes every connection at once.
@@ -149,6 +149,10 @@ public:
         http3_worker_directory* directory
 #endif
     );
+    // Only the first routed batch needs a binding. It shares the listeners'
+    // decision, including cancellation while a prepared handle is outstanding.
+    void prepare_routes(const compiled_route_plan& plan);
+    void decide_routes(bool commit) noexcept;
     // 唤醒准备阶段已经创建的接入任务；提交不再分配监听资源。
     void open_listener(std::size_t index) noexcept;
     // Closes the sockets of a listener prepared but never opened and retires
@@ -306,7 +310,8 @@ private:
     task<std::optional<http_connection_close>> serve_requests(http1_connection_session& session, connection_work_set& work_set, std::string_view initial_input);
     asio::io_context& io_;
     const worker_ref& worker_;
-    const route_table& routes_;
+    route_table& routes_;
+    std::unique_ptr<route_table> pending_routes_;
     worker_capabilities& capabilities_;
     http_server_options& options_;
     const stop_token& stop_token_;

@@ -50,6 +50,14 @@ asio::io_context::executor_type asio_executor(const worker_ref& worker_value) {
     return dispatcher->executor();
 }
 
+bool yield_operation::await_ready() {
+    wait_.start();
+    if (!worker_.is_current()) {
+        throw std::logic_error("yield operation must run on its bound worker");
+    }
+    return false;
+}
+
 worker_ref worker_ref::current() noexcept {
     if (const auto* dispatcher = detail::current_worker_dispatcher(); dispatcher != nullptr) {
         if (!dispatcher->attached()) {
@@ -122,14 +130,6 @@ bool worker_ref::link_shutdown(worker_shutdown_registration& registration, std::
     return dispatcher_->register_shutdown(registration, std::move(owner), operations);
 }
 
-void detail::worker_ref_access::retain_task_worker(const worker_ref& worker) noexcept {
-    detail::worker_dispatcher::of(worker)->retain_task_worker();
-}
-
-void detail::worker_ref_access::release_task_worker(const worker_ref& worker) noexcept {
-    detail::worker_dispatcher::of(worker)->release_task_worker();
-}
-
 void detail::worker_ref_access::defer_or_terminate(const worker_ref& worker_value, move_only_function<void()> task_value) noexcept {
     auto* const dispatcher = detail::worker_dispatcher::of(worker_value);
     if (dispatcher == nullptr) {
@@ -166,28 +166,8 @@ void detail::retained_io_lease::reset() noexcept {
     }
 }
 
-bool detail::retained_io_token::available() const noexcept {
-    return dispatcher_ != nullptr && dispatcher_->timers().retained_io_available();
-}
-
-worker_ref detail::retained_io_token::worker() const noexcept {
-    if (dispatcher_ == nullptr) {
-        return {};
-    }
-    return detail::worker_dispatcher::make_ref(dispatcher_->shared_from_this());
-}
-
-bool detail::retained_io_available(retained_io_token token) noexcept {
-    return token.available();
-}
-
-worker_ref detail::retained_io_worker(retained_io_token token) noexcept {
-    return token.worker();
-}
-
-bool detail::retained_io_available(const worker_ref& worker) noexcept {
-    auto* const dispatcher = detail::worker_dispatcher::of(worker);
-    return dispatcher != nullptr && dispatcher->timers().retained_io_available();
+bool detail::retained_io_token::available_for(const worker_ref& worker) const noexcept {
+    return dispatcher_ != nullptr && dispatcher_ == worker_dispatcher::of(worker) && dispatcher_->timers().retained_io_available();
 }
 
 }  // namespace ruvia

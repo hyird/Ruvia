@@ -381,7 +381,6 @@ struct listener_plan final {
     listener_endpoints endpoints_{};
     std::optional<bool> ipv6_only_;
     bool proxy_protocol_{};
-    bool dispatch_explicit_{false};
     std::variant<http_dispatch, http_server_listener_definition::connection_dispatch> dispatch_;
     std::optional<http_server_tls_plan> tls_;
     http_server_listener_definition::tls_tcp_mode tcp_mode_{http_server_listener_definition::tls_tcp_mode::tls_only};
@@ -397,7 +396,8 @@ public:
     owned_listen_configs(owned_listen_configs&& other) noexcept :
         configs_(std::move(other.configs_)),
         plans_(std::move(other.plans_)),
-        inherited_owned_(std::exchange(other.inherited_owned_, false)) {}
+        inherited_owned_(std::exchange(other.inherited_owned_, false)),
+        external_(other.external_) {}
     owned_listen_configs(const owned_listen_configs&) = delete;
     owned_listen_configs& operator=(const owned_listen_configs&) = delete;
     owned_listen_configs& operator=(owned_listen_configs&&) = delete;
@@ -418,7 +418,8 @@ public:
     // Acquires input into an empty owner after custody has been verified,
     // performing all copying, address normalization, and socket validation
     // outside any host lock.
-    void acquire_unowned(listen_config_source source, http_dispatch default_dispatch);
+    void acquire_unowned(listen_config_source source);
+    void mark_external();
     [[nodiscard]] std::span<const listener_plan> plans() const& noexcept {
         return plans_;
     }
@@ -427,17 +428,17 @@ public:
     // Clears any inherited socket matched by `owns_socket` so destruction of a
     // rolled-back owner never closes a socket now owned by the host.
     void disown_matching_sockets(listener_socket_lookup owns_socket) noexcept;
-    // Resolves any plan whose HTTP dispatch was omitted (std::nullopt) to `fallback`.
-    void resolve_default_dispatch(http_dispatch fallback) noexcept;
     [[nodiscard]] std::vector<listener_entry> load();
     [[nodiscard]] bool owns_socket(native_socket socket) const noexcept;
     [[nodiscard]] bool needs_tls_preparation() const noexcept;
+    [[nodiscard]] bool uses_routes() const noexcept;
 
 private:
     // plans_ 中的 TLS 来源借用 configs_，编译后不再增长或移动其元素。
     std::vector<listen_config> configs_;
     std::vector<listener_plan> plans_;
     bool inherited_owned_{};
+    bool external_{};
 };
 
 [[nodiscard]] asio::ip::address normalize_listen_address(std::string_view address);
@@ -551,7 +552,7 @@ void check_listener_endpoint_conflict(std::span<const std::unique_ptr<owned_list
 
 // Verifies socket custody under `mutex` without allocating or closing sockets
 // under the lock, then takes ownership of `source` outside `mutex`.
-[[nodiscard]] owned_listen_configs own_listener_configs(std::mutex& mutex, listen_config_source source, listener_socket_lookup owns_socket, http_dispatch default_dispatch);
+[[nodiscard]] owned_listen_configs own_listener_configs(std::mutex& mutex, listen_config_source source, listener_socket_lookup owns_socket);
 
 // The control gate is the sole reader/writer while serving. A runtime pin
 // keeps the application from retiring the catalog during a suspended control.
@@ -568,7 +569,7 @@ public:
     }
     [[nodiscard]] bool uses_routes() const noexcept;
     void check_conflict(const owned_listen_configs& input, const listener_entry* replacing = nullptr) const;
-    void load_staged(std::vector<std::unique_ptr<owned_listen_configs>> inputs);
+    std::span<listener_entry> load_staged(std::vector<std::unique_ptr<owned_listen_configs>> inputs);
     void release_inherited_sockets() noexcept;
     void swap(listener_catalog& other) noexcept;
 
@@ -593,11 +594,13 @@ struct listener_staging_target final {
     std::mutex& mutex_;
     std::vector<std::unique_ptr<owned_listen_configs>>& staged_;
     listener_catalog* loaded_{nullptr};
+    // External services reserve endpoints but are not listening sockets:
+    // replacing the latter must not discard the former.
+    const std::vector<std::unique_ptr<owned_listen_configs>>* reserved_{nullptr};
     listener_socket_lookup owns_socket_;
     // Runs under mutex_; returns nullptr when staging is allowed, or the
     // std::logic_error message rejecting staging.
     function_ref<const char*() const noexcept> check_stageable_;
-    http_dispatch default_dispatch_;
 };
 
 // Shared pre-start listener staging used by application and http_server_group.
@@ -673,11 +676,6 @@ void configure_http_server_tls_contexts(http_server_session_config& session, boo
 using prepared_http_server_session = std::unique_ptr<http_server_session_config>;
 
 using http_server_listener_sessions = std::vector<prepared_http_server_session>;
-struct listener_candidate final {
-    std::vector<listener_entry> entries_;
-    std::vector<http_server_listener_sessions> sessions_;
-};
-
 // Plaintext listeners use the worker's inline session, with no TLS matrix.
 [[nodiscard]] std::vector<http_server_listener_sessions> prepare_listener_sessions(std::span<const listener_entry> entries, std::size_t worker_count, bool observe_client_hello);
 

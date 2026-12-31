@@ -16,6 +16,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/http_cache.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
@@ -121,17 +122,17 @@ http_submit_status binary_request_plan::prepare(std::uint64_t limit, http_reques
             return invalid;
         }
         ends_with_head_ = false;
+        if (request_.protocol_ && extended_connect != http_submit_status::accepted) {
+            return extended_connect;
+        }
         if (!authority_) {
-            authority_.emplace();
+            return invalid;
         }
         if (!request_.protocol_) {
             if (!is_valid_http_connect_authority(*authority_) || !budget.add(":method", method) || !budget.add(":authority", *authority_)) {
                 return invalid;
             }
             return prepare_fields(budget, content) ? http_submit_status::accepted : invalid;
-        }
-        if (extended_connect != http_submit_status::accepted) {
-            return extended_connect;
         }
         protocol_ = http_canonical_extended_connect_protocol(*request_.protocol_);
         if (!is_valid_http_header_name(*request_.protocol_) || (protocol_ == "websocket" && !is_http_request_scheme(scheme)) || !budget.add(":protocol", protocol_)) {
@@ -156,8 +157,12 @@ http_submit_status binary_request_plan::prepare(std::uint64_t limit, http_reques
         }
     }
 
-    if (!is_valid_uri_scheme(scheme) || !binary_request_has_required_authority(scheme, path, authority_.has_value()) || (authority_ && !is_valid_binary_request_authority(scheme, *authority_)) ||
-        !http_binary_request_path_matches_method_and_scheme(method_, scheme, path) || (!path.empty() && path != "*" && !is_valid_http_origin_form_target(path, target_policy))) {
+    // RFC 9114 §4.3.1: :authority may be omitted, but never sent empty.
+    if (version_ == http_protocol_version::http3 && authority_ && authority_->empty()) {
+        return invalid;
+    }
+    if (!is_valid_uri_scheme(scheme) || (authority_ && !is_valid_uri_authority_for_scheme(scheme, *authority_)) ||
+        !http_binary_request_path_matches_method_and_scheme(method_, scheme, path) || (!path.empty() && path != "*" && !is_valid_binary_request_path_components(path, target_policy))) {
         return invalid;
     }
     if (!budget.add(":method", method) || !budget.add(":scheme", scheme) || (authority_ && !budget.add(":authority", *authority_)) || !budget.add(":path", path)) {
@@ -166,14 +171,20 @@ http_submit_status binary_request_plan::prepare(std::uint64_t limit, http_reques
     return prepare_fields(budget, content) ? http_submit_status::accepted : invalid;
 }
 
+namespace {
+
+// RFC 9113 §8.4 requires a safe, cacheable request with explicit
+// :authority. A request's no-store precludes storage (RFC 9111 §5.2.1.5).
+[[nodiscard]] bool can_promise_request(http_known_method method, std::string_view authority, const http_header_range_view& headers) noexcept {
+    return !authority.empty() && (method == http_known_method::get || method == http_known_method::head) && !parse_cache_control(headers).no_store();
+}
+
+}  // namespace
+
 bool binary_request_plan::prepare_push(std::uint64_t limit, http_request_target_policy target_policy) noexcept {
-    if ((method_ != http_known_method::get && method_ != http_known_method::head) || request_.protocol_ || !request_.content_.without_content()) {
-        return false;
-    }
-    if (!authority_) {
-        authority_.emplace();
-    }
-    return prepare(limit, target_policy, http_submit_status::accepted) == http_submit_status::accepted;
+    return authority_ && !request_.protocol_ && request_.content_.without_content() &&
+        prepare(limit, target_policy, http_submit_status::accepted) == http_submit_status::accepted &&
+        can_promise_request(method_, *authority_, request_.headers_);
 }
 
 bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http_request_content_indication content) noexcept {
@@ -188,23 +199,28 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
     if (protocol_ == "websocket") {
         websocket.emplace(http_field_list_role::sender);
     }
-    request_field_state fields{request_field_framing::binary, http_field_list_role::sender, source};
+    request_field_state fields{request_field_framing::binary, http_field_list_role::sender, source, request_.method_.view()};
     std::size_t materialized = static_cast<std::size_t>(request_.expectation_ == http_client_request_expectation::continue_) + static_cast<std::size_t>(length_size_ != 0);
     bool has_cookie = false;
     const auto accept = [&](std::string_view name, std::string_view value) noexcept {
-        if (!budget.add(name, value)) {
-            return false;
-        }
         const auto& field = classify_http_field_name(name);
-        if (field.connection_specific() || !field.valid_name(name) || !is_valid_http_header_value(value)) {
+        const auto kind = field.kind_;
+        if (!budget.add(name, wire_value(kind, value)) || field.connection_specific() || !field.valid_name(name) || !is_valid_http_header_value(value)) {
             return false;
         }
-        const auto kind = field.kind_;
         if ((connect && kind == http_field_kind::trailer) || (!allow_host && kind == http_field_kind::host) || fields.validate(kind, value) != request_field_status::ok) {
             return false;
         }
-        if (kind == http_field_kind::host && authority_ && !authority_matches_host(*authority_, value, http_uri_scheme_default_port(scheme))) {
-            return false;
+        if (kind == http_field_kind::host) {
+            // RFC 9113 §8.3.1: even for schemes with optional authority,
+            // a direct request cannot convey it solely in Host. OPTIONS *
+            // has a method-specific target with no authority component.
+            if (version_ == http_protocol_version::http2 && source == http_request_field_source::generated && !authority_ && !value.empty() && request_.target_ != "*") {
+                return false;
+            }
+            if (!valid_binary_host(version_, scheme, authority_, value)) {
+                return false;
+            }
         }
         if (websocket && (kind == http_field_kind::sec_websocket_key || (kind == http_field_kind::other && http_ascii_equals_ignore_case(name, "sec-websocket-accept")) || !websocket->observe_header(kind, value))) {
             return false;
@@ -222,13 +238,35 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
             return false;
         }
     }
+    // The typed WebSocket handshake must validate the server's selection
+    // against exactly the offer sent. Generic CONNECT owns its own fields.
     for (const auto& field : request_.headers_) {
-        if (!accept(field.name(), field.value())) {
+        if ((!offer_.empty() && is_sec_websocket_header(field.name())) || !accept(field.name(), field.value())) {
             return false;
         }
     }
-    materialized += static_cast<std::size_t>(has_cookie);
-    if (materialized > max_http_header_fields || (materialized == max_http_header_fields && !fields.seen(http_field_kind::host) && authority_ && binary_authority_can_supply_host(scheme, *authority_)) || (websocket && !websocket->client_offers_valid())) {
+    if (!fields.complete()) {
+        return false;
+    }
+    // Direct HTTP/2 requests use :authority; HTTP/3 also allows Host alone.
+    const bool has_host = fields.seen(http_field_kind::host);
+    if (!binary_request_has_required_authority(version_, scheme, request_.target_, authority_.has_value() || (version_ == http_protocol_version::http3 && has_host))) {
+        return false;
+    }
+    // RFC 9110 §7.2: a user agent still sends Host when no :authority
+    // carries it. HTTP/3 explicitly omits both for authority-less URIs.
+    emit_empty_host_ = version_ == http_protocol_version::http2 && source == http_request_field_source::generated && !authority_ && !has_host;
+    if (emit_empty_host_ && !budget.add("host", {})) {
+        return false;
+    }
+    if (connect) {
+        connect_protocol_ = classify_binary_connect(protocol_, *authority_, request_.target_, request_.headers_);
+        if (connect_protocol_ == binary_connect_protocol::invalid) {
+            return false;
+        }
+    }
+    materialized += static_cast<std::size_t>(has_cookie) + static_cast<std::size_t>(emit_empty_host_);
+    if (materialized > max_http_header_fields || (materialized == max_http_header_fields && !has_host && authority_ && binary_authority_can_supply_host(scheme, *authority_)) || (websocket && !websocket->client_offers_valid())) {
         return false;
     }
     if (content == http_request_content_indication::no_content) {
@@ -342,10 +380,9 @@ bool binary_request_head_decoder::accept_header(std::string_view name, std::stri
             if (event_.has_authority_) {
                 return false;
             }
+            // :scheme can follow :authority. Check scheme-specific forms
+            // (e.g. FTP userinfo) once all pseudo-fields have arrived.
             authority_is_host_ = is_valid_host_header(value);
-            if (!authority_is_host_ && !is_valid_uri_authority(value)) {
-                return false;
-            }
             event_.authority_ = value;
             event_.has_authority_ = true;
             record_pseudo(http_request_pseudo_header::authority);
@@ -374,10 +411,8 @@ bool binary_request_head_decoder::accept_header(std::string_view name, std::stri
     }
     switch (kind) {
         case http_field_kind::host:
-            if (event_.has_authority_) {
-                if (value.empty() || (event_.authority_ != value && !authority_matches_host(event_.authority_, value, http_uri_scheme_default_port(event_.scheme_)))) {
-                    return false;
-                }
+            if (!valid_binary_host(event_.protocol_version_, event_.scheme_, event_.has_authority_ ? std::optional<std::string_view>(event_.authority_) : std::nullopt, value)) {
+                return false;
             }
             break;
         case http_field_kind::cookie:
@@ -420,16 +455,15 @@ bool binary_request_head_decoder::finalize(completion_options options) {
         }
     } else {
         if (scheme_value.empty() || !has_path_ ||
-            (event_.has_authority_ && (authority_value.empty() || !authority_is_host_) && is_http_request_scheme(scheme_value)) ||
+            (event_.has_authority_ && (authority_value.empty() || !authority_is_host_) && !is_valid_uri_authority_for_scheme(scheme_value, authority_value)) ||
             !http_binary_request_path_matches_method_and_scheme(event_.known_method_, scheme_value, path_value)) {
             return false;
         }
         if (extended) {
-            if (!options.enable_connect_protocol_ || !connect_method || !event_.has_authority_ ||
-                (!path_value.empty() && !path_value.starts_with('/')) || !is_valid_extended_connect_scheme(event_.protocol_, scheme_value)) {
+            if (!options.enable_connect_protocol_ || !connect_method || !event_.has_authority_ || !is_valid_extended_connect_scheme(event_.protocol_, scheme_value)) {
                 return false;
             }
-        } else if (!binary_request_has_required_authority(scheme_value, path_value, event_.has_authority_ || !event_.host_value().empty())) {
+        } else if (!binary_request_has_required_authority(event_.protocol_version_, scheme_value, path_value, event_.has_authority_ || !event_.host_value().empty())) {
             return false;
         }
     }
@@ -437,6 +471,12 @@ bool binary_request_head_decoder::finalize(completion_options options) {
     const auto declared_length = content_length_.value();
     if ((options.stream_ended_ || connect_method) && declared_length.value_or(0) != 0) {
         return false;
+    }
+    if (connect_method) {
+        connect_protocol_ = classify_binary_connect(event_.connect_protocol(), authority_value, path_value, event_.headers_);
+        if (connect_protocol_ == binary_connect_protocol::invalid) {
+            return false;
+        }
     }
     event_.synthesize_host_ = !event_.has_host() && authority_is_host_;
     if (event_.headers_.size() + static_cast<std::size_t>(event_.synthesize_host_) + static_cast<std::size_t>(!event_.cookie_.empty()) > max_http_header_fields) {
@@ -454,6 +494,10 @@ bool binary_request_head_decoder::finalize(completion_options options) {
         .initial_end_stream_ = options.stream_ended_,
     };
     return true;
+}
+
+bool binary_request_head_decoder::finalize_push() {
+    return can_promise_request(event_.known_method_, event_.authority_, event_.headers_) && finalize({.stream_ended_ = true, .enable_connect_protocol_ = false});
 }
 
 http_header_block binary_request_head_decoder::extract_push_headers() const {

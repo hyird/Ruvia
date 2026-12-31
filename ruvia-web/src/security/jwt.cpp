@@ -1141,26 +1141,8 @@ std::optional<std::string_view> extract_auth_token(std::string_view authorizatio
     while (token_offset < authorization.size() && authorization[token_offset] == ' ') {
         ++token_offset;
     }
-    // RFC 6750 §2.1: b64token = 1*( ALPHA / DIGIT / "-" / "." / "_" / "~" /
-    // "+" / "/" ) *"=".
-    const auto is_b64token_char = [](char value) noexcept {
-        return (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z') || (value >= '0' && value <= '9') || value == '-' || value == '.' || value == '_' || value == '~' || value == '+' || value == '/';
-    };
     const auto token = authorization.substr(token_offset);
-    std::size_t index = 0;
-    while (index < token.size() && is_b64token_char(token[index])) {
-        ++index;
-    }
-    if (index == 0) {
-        return std::nullopt;
-    }
-    while (index < token.size() && token[index] == '=') {
-        ++index;
-    }
-    if (index != token.size()) {
-        return std::nullopt;
-    }
-    return token;
+    return is_valid_http_token68(token) ? std::optional(token) : std::nullopt;
 }
 
 }  // namespace

@@ -388,6 +388,128 @@ TEST(Ruvia, static_root_async_open_cold_task_lifetimes_and_resident_storage) {
     loops.join();
 }
 
+TEST(Ruvia, file_digests_follow_the_selected_representation_and_actual_content) {
+    const ruvia::test::scoped_temp_directory dir("ruvia_file_digests");
+    const auto path = dir.path() / "item.txt";
+    write_file(path, "0123456789");
+    const auto coded_bytes = ruvia::encode_http_content(ruvia::http_content_coding::gzip, "0123456789", {.max_encoded_bytes_ = 128});
+    ASSERT_TRUE(coded_bytes);
+    const auto sidecar = dir.path() / "item.txt.gz";
+    write_file(sidecar, *coded_bytes);
+    fs::last_write_time(sidecar, fs::last_write_time(path) + std::chrono::hours(1));
+    const ruvia::static_root_snapshot root(dir.path(), {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}});
+    constexpr std::array fields{ruvia::http_header_view{"Content-Digest", "sha-256=:YWJj:"}, ruvia::http_header_view{"cONTENT-md5", "YWJj"}, ruvia::http_header_view{"Repr-Digest", "sha-256=:YWJj:"}, ruvia::http_header_view{"Digest", "SHA-256=YWJj"}, ruvia::http_header_view{"X-Trace", "kept"}};
+    const ruvia::response_options head{.headers_ = fields};
+    const auto check = [](const ruvia::http_response& response, ruvia::http_status_code status, bool content, bool representation) {
+        EXPECT_EQ(response.status(), status);
+        EXPECT_EQ(response.header("X-Trace"), "kept");
+        EXPECT_EQ(response.header("Content-Digest").has_value(), content);
+        EXPECT_EQ(response.header("Content-MD5").has_value(), content);
+        EXPECT_EQ(response.header("Repr-Digest").has_value(), representation);
+        EXPECT_EQ(response.header("Digest").has_value(), representation);
+    };
+    for (const bool indexed : {false, true}) {
+        const auto serve = [&](const ruvia::test_request& request) {
+            return indexed ? serve_static(root, {.relative_path_ = "item.txt", .negotiate_precompressed_ = false}, request, head) : serve_direct({.path_ = path}, request, head);
+        };
+        check(serve(make_req()), ruvia::http_status::ok, true, true);
+        check(serve(make_req("GET", "/", {{"Range", "items=1-2"}})), ruvia::http_status::ok, true, true);
+        check(serve(make_req("GET", "/", {{"Range", "bytes=0-9"}})), ruvia::http_status::partial_content, true, true);
+        check(serve(make_req("HEAD")), ruvia::http_status::ok, false, true);
+        check(serve(make_req("GET", "/", {{"If-None-Match", "*"}})), ruvia::http_status::not_modified, false, false);
+        check(serve(make_req("GET", "/", {{"Range", "bytes=10-"}})), ruvia::http_status::range_not_satisfiable, false, false);
+        for (const auto range : {"bytes=1-2", "bytes=1-2,7-8"}) {
+            check(serve(make_req("GET", "/", {{"Range", range}})), ruvia::http_status::partial_content, false, true);
+        }
+    }
+    const auto coded = serve_static(root, {.relative_path_ = "item.txt", .negotiate_precompressed_ = true}, make_req("GET", "/", {{"Accept-Encoding", "gzip, identity;q=0"}}), head);
+    ASSERT_EQ(coded.header("Content-Encoding"), "gzip");
+    check(coded, ruvia::http_status::ok, false, false);
+
+    // The 416 error body is empty, not a gzip stream of the selected file.
+    constexpr std::array file_fields{ruvia::http_header_view{"Content-Encoding", "gzip"}, ruvia::http_header_view{"Content-Type", "text/plain"}, ruvia::http_header_view{"Content-Language", "en"}};
+    const auto unsatisfied = serve_direct({.path_ = sidecar}, make_req("GET", "/", {{"Accept-Encoding", "gzip"}, {"Range", "bytes=999-"}}), {.headers_ = file_fields});
+    ASSERT_EQ(unsatisfied.status(), ruvia::http_status::range_not_satisfiable);
+    EXPECT_EQ(unsatisfied.header("Content-Range"), "bytes */" + std::to_string(coded_bytes->size()));
+    EXPECT_FALSE(unsatisfied.header("Content-Encoding") || unsatisfied.header("Content-Type") || unsatisfied.header("Content-Language"));
+}
+
+TEST(Ruvia, static_file_preconditions_use_the_selected_coded_bytes) {
+    const ruvia::test::scoped_temp_directory dir("ruvia_static_etags");
+    const std::string plain(2048, 'a');
+    write_file(dir.path() / "asset.txt", plain);
+    const ruvia::static_root_publisher publisher({.root_ = dir.path(), .refresh_interval_ = std::nullopt, .precompress_gzip_ = true});
+    const auto root = publisher.snapshot();
+    const ruvia::static_file_response_options opts{.relative_path_ = "asset.txt", .negotiate_precompressed_ = true};
+    constexpr std::string_view original = "\"published\"";
+    constexpr std::array fields{ruvia::http_header_view{"ETag", original}};
+    const auto serve = [&](std::initializer_list<ruvia::http_header_view> headers) {
+        return serve_static(*root, opts, make_req("GET", "/", headers), {.headers_ = fields});
+    };
+    const auto identity = serve({{"Accept-Encoding", "identity"}});
+    ASSERT_EQ(identity.header("ETag"), original);
+    EXPECT_EQ(response_bytes(identity), plain);
+
+    constexpr ruvia::http_header_view gzip{"Accept-Encoding", "gzip, identity;q=0"};
+    const auto coded = serve({gzip, {"If-None-Match", original}});
+    ASSERT_EQ(coded.status(), ruvia::http_status::ok);
+    ASSERT_EQ(coded.header("Content-Encoding"), "gzip");
+    const auto tag = coded.header("ETag").value_or("");
+    ASSERT_TRUE(tag.starts_with('"') && tag != original);
+    EXPECT_EQ(serve({gzip, {"If-Match", original}}).status(), ruvia::http_status::precondition_failed);
+    const auto revalidated = serve({gzip, {"If-None-Match", tag}});
+    EXPECT_EQ(revalidated.status(), ruvia::http_status::not_modified);
+    EXPECT_EQ(revalidated.header("ETag"), tag);
+
+    constexpr ruvia::http_header_view range{"Range", "bytes=0-1"};
+    const auto full = serve({gzip, range, {"If-Range", original}});
+    EXPECT_EQ(full.status(), ruvia::http_status::ok);
+    EXPECT_EQ(full.body(), coded.body());
+    const auto resumed = serve({gzip, range, {"If-Range", tag}});
+    EXPECT_EQ(resumed.status(), ruvia::http_status::partial_content);
+    EXPECT_EQ(resumed.header("ETag"), tag);
+    EXPECT_EQ(resumed.header("Content-Range"), "bytes 0-1/" + std::to_string(coded.body().size()));
+    EXPECT_EQ(resumed.body(), coded.body().substr(0, 2));
+
+    constexpr std::array weak{ruvia::http_header_view{"ETag", "W/\"published\""}};
+    const auto shared = serve_static(*root, opts, make_req("GET", "/", {gzip, {"If-None-Match", original}}), {.headers_ = weak});
+    EXPECT_EQ(shared.status(), ruvia::http_status::not_modified);
+    EXPECT_EQ(shared.header("ETag"), "W/\"published\"");
+
+    const auto sidecar = dir.path() / "asset.txt.gz";
+    write_file(sidecar, coded.body());
+    fs::last_write_time(sidecar, fs::last_write_time(dir.path() / "asset.txt") + std::chrono::hours(1));
+    const ruvia::static_root_snapshot disk(dir.path(), {.response_validators_ = ruvia::static_response_validator_policy::omit, .resident_max_bytes_ = std::nullopt});
+    const auto untagged = serve_static(disk, opts, make_req("GET", "/", {gzip, range, {"If-Range", original}}), {.headers_ = fields});
+    EXPECT_EQ(untagged.status(), ruvia::http_status::ok);
+    EXPECT_FALSE(untagged.header("ETag"));
+    EXPECT_EQ(response_bytes(untagged), coded.body());
+}
+
+TEST(Ruvia, static_file_declared_coding_selects_only_the_original_file) {
+    const ruvia::test::scoped_temp_directory dir("ruvia_static_encoded");
+    const auto gzip = ruvia::encode_http_content(ruvia::http_content_coding::gzip, "published bytes", {.max_encoded_bytes_ = 128});
+    ASSERT_TRUE(gzip);
+    const auto nested = ruvia::encode_http_content(ruvia::http_content_coding::brotli, *gzip, {.max_encoded_bytes_ = 128});
+    ASSERT_TRUE(nested);
+    const auto file = dir.path() / "packed.txt", sidecar = dir.path() / "packed.txt.br";
+    write_file(file, *gzip);
+    write_file(sidecar, *nested);
+    fs::last_write_time(file, fs::last_write_time(sidecar) - std::chrono::hours(1));
+    const ruvia::static_root_snapshot root(dir.path());
+    constexpr std::array fields{ruvia::http_header_view{"Content-Encoding", "gzip"}, ruvia::http_header_view{"ETag", "\"packed\""}};
+    const auto serve = [&](std::string_view accepted) {
+        return serve_static(root, {.relative_path_ = "packed.txt", .negotiate_precompressed_ = true}, make_req("GET", "/", {{"Accept-Encoding", accepted}}), {.headers_ = fields});
+    };
+    const auto fixed = serve("br, gzip;q=0.5, identity;q=0");
+    EXPECT_EQ(fixed.status(), ruvia::http_status::ok);
+    EXPECT_EQ(fixed.header("Content-Encoding"), "gzip");
+    EXPECT_EQ(fixed.header("ETag"), "\"packed\"");
+    EXPECT_EQ(response_bytes(fixed), *gzip);
+    EXPECT_EQ(serve("gzip, identity;q=0").status(), ruvia::http_status::ok);
+    EXPECT_EQ(serve("br, gzip;q=0").status(), ruvia::http_status::not_acceptable);
+}
+
 TEST(Ruvia, static_file_ranges_status_precedence_error_heads_and_vary) {
     const ruvia::test::scoped_temp_directory tmp("ruvia_static_ranges");
     const auto& dir = tmp.path();
@@ -433,6 +555,26 @@ TEST(Ruvia, static_file_ranges_status_precedence_error_heads_and_vary) {
     ASSERT_TRUE(mr.status() == ruvia::http_status::partial_content && mr.has_fixed_representation() && !mr.has_segmented_body() && !mr.header("Content-Range").has_value() && mtype && mtype->starts_with("multipart/byteranges; boundary="));
     const auto bnd = "--" + std::string(mtype->substr(31));
     EXPECT_EQ(mr.body(), bnd + "\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Range: bytes 6-8/10\r\n\r\n678\r\n" + bnd + "\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Range: bytes 1-2/10\r\n\r\n12\r\n" + bnd + "--\r\n");
+
+    // If-Range omits redundant metadata, including explicit file fields,
+    // but keeps Content-Location and the selected type in multipart parts.
+    constexpr std::array metadata{ruvia::http_header_view{"ETag", R"("digits")"}, ruvia::http_header_view{"Last-Modified", "Sun, 06 Nov 1994 08:49:37 GMT"}, ruvia::http_header_view{"Content-Language", "en"}, ruvia::http_header_view{"Content-Location", "/digits.txt"}, ruvia::http_header_view{"Content-Type", "text/x-digits"}};
+    for (const std::string_view range : {"bytes=1-2", "bytes=1-2,6-8"}) {
+        const auto partial = serve_static(res_root, {.relative_path_ = "digits.txt"}, make_req("GET", "/", {{"Range", range}, {"If-Range", R"("digits")"}}), {.headers_ = metadata});
+        ASSERT_EQ(partial.status(), ruvia::http_status::partial_content);
+        EXPECT_FALSE(partial.header("Last-Modified") || partial.header("Content-Language"));
+        EXPECT_EQ(partial.header("Content-Location"), "/digits.txt");
+        EXPECT_EQ(partial.header("ETag"), R"("digits")");
+        if (range == "bytes=1-2") {
+            EXPECT_EQ(partial.header("Content-Range"), "bytes 1-2/10");
+            EXPECT_FALSE(partial.header("Content-Type"));
+            EXPECT_EQ(partial.body(), "12");
+        } else {
+            EXPECT_FALSE(partial.header("Content-Range"));
+            EXPECT_TRUE(partial.header("Content-Type").value_or("").starts_with("multipart/byteranges; boundary="));
+            EXPECT_NE(partial.body().find("\r\nContent-Type: text/x-digits\r\n"), std::string_view::npos);
+        }
+    }
 
     // 3. Explicit non-200 normal status bypasses conditions/ranges; error responses drop success head; invalid head throws.
     const auto digits_p = dir / "digits.txt", missing_p = dir / "missing.txt", app_p = dir / "app.js";
@@ -579,7 +721,7 @@ TEST(Ruvia, static_precompressed_sidecars_revalidation_and_refresh_tracking) {
                 constexpr std::array f{ruvia::http_header_view{"Vary", "Origin"}};
                 s.response().set(co_await s.response().static_file(files, {.relative_path_ = "asset.txt", .negotiate_precompressed_ = true}, {.headers_ = f}));
             }});
-            server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port()}});
+            server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port(), .dispatch_ = ruvia::http_dispatch::request_stream}});
             const std::string origin = "http://127.0.0.1:" + std::to_string(port.endpoint().port());
             ruvia::http_client client(loop, {.base_url_ = origin, .decode_content_ = false, .versions_ = {.http2_ = false}});
             const auto fetch = [&](std::string_view enc, std::string_view etag = {}) {
@@ -763,19 +905,19 @@ TEST(Ruvia, static_file_if_range_last_modified_clamping_and_date_caps) {
         EXPECT_EQ(past.header("Last-Modified"), "Sun, 06 Nov 1994 08:49:37 GMT");
     }
 
-    constexpr std::array<std::array<std::string_view, 4>, 2> date_caps{{
-        {"Sun, 06 Nov 1994 08:49:37 GMT", "Sun, 06 Nov 1994 08:49:37 GMT", "Mon, 07 Nov 1994 08:49:37 GMT", "Sat, 05 Nov 1994 08:49:37 GMT"},
-        {"Sat, 31 Dec 2016 23:59:60 GMT", "Sat, 31 Dec 2016 23:59:59 GMT", "Sun, 01 Jan 2017 00:00:00 GMT", "Sat, 31 Dec 2016 23:59:58 GMT"},
+    constexpr std::array<std::array<std::string_view, 3>, 2> date_caps{{
+        {"Sun, 06 Nov 1994 08:49:37 GMT", "Mon, 07 Nov 1994 08:49:37 GMT", "Sat, 05 Nov 1994 08:49:37 GMT"},
+        {"Sat, 31 Dec 2016 23:59:60 GMT", "Sun, 01 Jan 2017 00:00:00 GMT", "Sat, 31 Dec 2016 23:59:59 GMT"},
     }};
-    for (const auto& dc : date_caps) {
+    for (const auto& [date, later, earlier] : date_caps) {
         for (const bool snap : {false, true}) {
-            for (const auto supplied : {std::string_view{}, dc[2], dc[3]}) {
-                const std::array h{ruvia::http_header_view{"Date", dc[0]}, ruvia::http_header_view{"Last-Modified", supplied}};
+            for (const auto supplied : {std::string_view{}, later, earlier, date}) {
+                const std::array h{ruvia::http_header_view{"Date", date}, ruvia::http_header_view{"Last-Modified", supplied}};
                 const ruvia::response_options head{.headers_ = std::span(h).first(supplied.empty() ? 1 : 2)};
-                const auto eff = supplied == dc[3] ? supplied : dc[1];
+                const auto eff = supplied == earlier ? earlier : date;
                 const auto r200 = snap ? serve_static(fut_root, {.relative_path_ = "data.txt"}, make_req(), head) : serve_direct({.path_ = path}, make_req(), head);
                 const auto r304 = snap ? serve_static(fut_root, {.relative_path_ = "data.txt"}, make_req("GET", "/", {{"If-Modified-Since", eff}}), head) : serve_direct({.path_ = path}, make_req("GET", "/", {{"If-Modified-Since", eff}}), head);
-                EXPECT_TRUE(r200.status() == ruvia::http_status::ok && r200.header("Date") == dc[0] && r200.header("Last-Modified") == eff && r304.status() == ruvia::http_status::not_modified);
+                EXPECT_TRUE(r200.status() == ruvia::http_status::ok && r200.header("Date") == date && r200.header("Last-Modified") == eff && r304.status() == ruvia::http_status::not_modified);
             }
         }
     }

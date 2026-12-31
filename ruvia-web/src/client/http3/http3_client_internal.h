@@ -25,6 +25,7 @@
 #include "client/http3/http3_client_stream.h"
 #include "client/pool/http_client_idle_lru.h"
 #include "ruvia/http3_connection.h"
+#include "ruvia/http_client_types.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/operation_options.h"
@@ -104,7 +105,7 @@ public:
     void wake() noexcept;
     void close(std::error_code code = make_error_code(http_client_errc::io_error)) noexcept;
     void release_work(std::size_t& count) noexcept;
-    void begin_idle() noexcept;
+    void fail_io() noexcept;
     void check(http3_client_stream& item);
     void check_connect_state(const operation_deadline& bound, const stop_token& stop, const bool* abandoned);
     void reset_transport() noexcept;
@@ -115,7 +116,7 @@ public:
         retry,
         extended_connect_unavailable,
     };
-    [[nodiscard]] task<stream_admission> prepare_stream_attempt(http3_client_stream& item, const http_client_request_storage& request, bool may_send_early, unsigned attempt);
+    [[nodiscard]] task<stream_admission> prepare_stream_attempt(http3_client_stream& item, const http_client_request_storage& request, bool may_send_early);
     [[nodiscard]] task<void> run_stream_exchange(http3_client_stream& item, const http_client_request_storage& request, std::string_view alt_used);
     void submit_request_head(http3_client_stream& item, const http_client_request_storage& request, std::string_view alt_used);
 
@@ -180,7 +181,6 @@ public:
     bool migration_cancelled_{false};
     ngtcp2_tstamp armed_expiry_{UINT64_MAX};
     worker_timer_registration expiry_;
-    worker_timer_registration idle_timer_;
 
 private:
     [[nodiscard]] task<void> drain_and_reset_previous(const operation_deadline& acquire_bound, stop_token stop, const bool* abandoned);
@@ -204,7 +204,7 @@ public:
     [[nodiscard]] task<void> run_candidate(std::size_t index, std::string_view host, operation_deadline bound, const bool* abandoned);
     struct adapter;
     [[nodiscard]] task<std::unique_ptr<session>> retire_session(std::unique_ptr<session>& active_session, stop_token stop, const http_client_response_state& response);
-    [[nodiscard]] task<void> resolve_and_run(std::string_view host, std::uint16_t port, std::unique_ptr<session>& retained, const operation_deadline& bound, stop_token stop, http_client_response_state& response);
+    [[nodiscard]] task<void> resolve_and_run(std::string_view host, std::uint16_t port, std::unique_ptr<session>& retained, const operation_deadline& bound, client_request_execution& execution);
     void finalize_selection(http3_client_connection& owner, std::unique_ptr<session>& active_session, std::unique_ptr<session>& retained, std::chrono::steady_clock::time_point selection_started, std::exception_ptr failure, stop_token stop, const http_client_response_state& response);
 
     http_client_pool& pool_;

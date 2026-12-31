@@ -24,7 +24,6 @@
 #include "context/response_coding_policy.h"
 #include "context/response_stream_state.h"
 #include "file/response_file.h"
-#include "host/worker_io_completion.h"
 #include "routing/route_stream_dispatch.h"
 #include "routing/route_table.h"
 #include "ruvia/borrowed_text.h"
@@ -153,12 +152,6 @@ public:
     }
     const worker_ref& worker() const&& = delete;
 
-    // Routes the stop requests of the writer's output operations.
-    [[nodiscard]] operation_abort_source& output_interrupts() & noexcept RUVIA_LIFETIMEBOUND {
-        return output_interrupts_;
-    }
-    operation_abort_source& output_interrupts() && = delete;
-
     task<void> commit() {
         return commit_head(http_response_trailer_intent::none);
     }
@@ -263,7 +256,7 @@ public:
         throw_if_terminated();
         throw_if_body_failed();
 
-        const auto trailer_section = validate_http_response_trailers(trailers.view());
+        const auto trailer_section = compression_.prepare_trailers(trailers, state_);
         if (step == response_stream_state::finish_step::commit_head) {
             co_await commit_head(response_trailer_intent(trailer_section));
             throw_if_body_failed();
@@ -324,7 +317,6 @@ private:
     response_stream_state state_;
     http_known_method request_method_{http_known_method::unknown};
     http_streaming_response_compression compression_;
-    operation_abort_source output_interrupts_;
 
     task<void> commit_head(http_response_trailer_intent trailer_intent) {
         throw_if_terminated();
@@ -374,7 +366,7 @@ public:
     // An interrupted read leaves queued chunks and flow-control credit for the
     // next read.
     [[nodiscard]] task<std::optional<std::span<const std::byte>>> read(operation_options operation = {}) {
-        operation_abort_guard interrupt(interrupts_, signal_.worker(), operation, &signal_, &wake_signal, "request body read");
+        operation_abort_guard interrupt(signal_.worker(), operation, function_ref<void() noexcept>::from_member<&multiplexed_stream_signal::wake>(signal_), "request body read");
         throw_if_body_failed();
         if (auto* continue_output = take_async_continue_output()) {
             co_await continue_output->send_continue();
@@ -403,7 +395,7 @@ public:
     // double-charging `inbound_buffer_account`. An interruption retains bytes
     // already moved into `body` and leaves remaining chunks queued.
     [[nodiscard]] task<std::string_view> read_all(std::string& body, inbound_buffer_reservation& reservation, std::size_t max_bytes, operation_options operation = {}) {
-        operation_abort_guard interrupt(interrupts_, signal_.worker(), operation, &signal_, &wake_signal, "request body read");
+        operation_abort_guard interrupt(signal_.worker(), operation, function_ref<void() noexcept>::from_member<&multiplexed_stream_signal::wake>(signal_), "request body read");
         throw_if_body_failed();
         if (body.size() > max_bytes) {
             throw make_http_protocol_error(http_request_body_failure::too_large);
@@ -445,12 +437,8 @@ protected:
     multiplexed_request_stream_state& state_;
     multiplexed_stream_signal& signal_;
     http_interim_response_output* continue_output_;
-    operation_abort_source interrupts_;
 
 private:
-    static void wake_signal(void* raw) noexcept {
-        static_cast<multiplexed_stream_signal*>(raw)->wake();
-    }
     [[nodiscard]] derived_type& derived() noexcept {
         return static_cast<derived_type&>(*this);
     }
@@ -745,7 +733,7 @@ template <typename adapter_type>
 
     try {
         const auto request_start = options.access_log_.callback_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        co_await worker_turn{services.worker()};
+        co_await yield(services.worker());
         if (signal.stopped() || adapter.stream_aborted()) {
             co_return;
         }
@@ -780,7 +768,6 @@ template <typename adapter_type>
             {
                 .resolution_ = resolution,
                 .expectation_ = &expectation_plan,
-                .reject_unsafe_early_data_ = stream.reject_unsafe_early_data(),
             },
             session.admission_policy_, request_services);
         const auto* resolved = admission.resolved();
@@ -817,10 +804,7 @@ template <typename adapter_type>
                     response = co_await respond_http_request_rejection(routes, request, *admission.rejection(), request_services);
                     break;
                 case http_request_endpoint::too_early:
-                    tail.disable_response_coding();
-                    // Replay rejection bypasses application and error handlers alike.
-                    response.status(http_status::too_early);
-                    response.static_body(static_text{"Replay-unsafe request requires a completed handshake"});
+                    tail.respond_too_early(response);
                     body_failure_handled = true;
                     break;
                 case http_request_endpoint::tunnel: {
@@ -880,7 +864,7 @@ template <typename adapter_type>
                 }
                 case http_request_endpoint::buffered:
                     if (resolved == nullptr) {
-                        co_await routes.dispatch_buffered_response(request, resolution, options.document_root_.binding(), dispatch_services, admission.static_file_mode(), response);
+                        co_await routes.dispatch_buffered_response(request, resolution, dispatch_services, response);
                         break;
                     }
                     body_failure_handled = co_await routes.dispatch_resolved_route(request, *resolved, dispatch_services, &stream.body_failure(), response);

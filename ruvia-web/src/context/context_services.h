@@ -235,10 +235,6 @@ public:
         return router().routes_;
     }
 
-    [[nodiscard]] detail::rate_limiter* rate_limiter() const noexcept {
-        return router().rate_limiter_ != nullptr ? router().rate_limiter_ : worker_policy().rate_limiter_;
-    }
-
     void bind_routes(const route_table& routes) noexcept {
         routing_.router_.routes_ = &routes;
     }

@@ -678,7 +678,7 @@ task<dns_resolve_result> dns_resolver::query_state::resolve(std::string host, st
         const linked_operation_options linked({.timeout_ = timeout.timeout(), .stop_token_ = stop}, stop_->token());
         if (retain_io && !worker_.accepting()) {
             const auto retained_io = detail::active_retained_io_token(context, worker_);
-            co_return finish_dns_offload(co_await detail::run_blocking_impl(worker_, query{std::move(host), port, family, preference}, linked.options(), retained_io));
+            co_return finish_dns_offload(co_await detail::launch_blocking(worker_, query{std::move(host), port, family, preference}, linked.options(), retained_io));
         }
         co_return finish_dns_offload(co_await run_blocking(worker_, query{std::move(host), port, family, preference}, linked.options()));
     }
@@ -705,7 +705,7 @@ task<dns_resolve_result> dns_resolver::query_state::resolve(std::string host, st
             // close. A retained reconnect has its own finite I/O deadline.
             const linked_operation_options linked({.timeout_ = timeout.timeout(), .stop_token_ = stop}, stop_->token());
             const auto retained_io = detail::active_retained_io_token(context, worker_);
-            co_return finish_dns_offload(co_await detail::run_blocking_impl(worker_, query{std::move(host), port, family, preference}, linked.options(), retained_io));
+            co_return finish_dns_offload(co_await detail::launch_blocking(worker_, query{std::move(host), port, family, preference}, linked.options(), retained_io));
         }
         dns_worker_cache_service::flight flight(service, key, mode);
         auto* const joined = flight.joined();

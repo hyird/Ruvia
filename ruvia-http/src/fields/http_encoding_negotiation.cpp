@@ -187,6 +187,7 @@ http_response_content_coding_status evaluate_http_response_content_coding(const 
     const bool evaluate_extensions = request != nullptr && detail::http_request_access::has_known_header(*request, detail::http_field_kind::accept_encoding);
     detail::http_header_descriptor_storage<coding_preference, 8> extensions;
     bool accepted = true;
+    bool has_coding = false;
     const auto remember_extension = [&](std::string_view token) {
         token = canonical_coding(token);
         for (const auto& extension : extensions.view()) {
@@ -201,6 +202,12 @@ http_response_content_coding_status evaluate_http_response_content_coding(const 
             continue;
         }
         const auto status = detail::visit_http_content_coding_field(header.value(), http_field_list_role::recipient, [&](std::string_view token, std::optional<http_content_coding> coding) {
+            // RFC 9110 §12.5.3: identity describes an uncoded representation,
+            // not an extra transformation in a stack of actual codings.
+            if (coding == http_content_coding::identity) {
+                return true;
+            }
+            has_coding = true;
             if (coding.has_value()) {
                 accepted = accepted && selection.accepts(*coding);
             } else if (accepted && evaluate_extensions) {
@@ -213,7 +220,7 @@ http_response_content_coding_status evaluate_http_response_content_coding(const 
             return http_response_content_coding_status::invalid;
         }
     }
-    if (!accepted) {
+    if (!accepted || (!has_coding && !selection.identity_accepted())) {
         return http_response_content_coding_status::not_acceptable;
     }
     if (const auto values = extensions.mutable_view(); !values.empty()) {

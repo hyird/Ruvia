@@ -146,7 +146,7 @@ public:
     }
 
     [[nodiscard]] constexpr http_protocol_version protocol_version() const noexcept {
-        return protocol_version_;
+        return connection_plan_.protocol_version();
     }
 
     // Whether a buffered response writes payload bytes after this head: its
@@ -158,41 +158,51 @@ public:
 private:
     friend http1_response_head_plan plan_http1_buffered_response_head(http_buffered_response_write_plan, http1_request_connection_plan) noexcept;
     friend constexpr http1_response_head_plan plan_http1_response_stream_head(http_response_body_plan, http1_request_connection_plan, http1_message_framing) noexcept;
+    friend tl::expected<void, http_response_head_error> append_http1_response_head(const http_response&, http_response_head_buffer&, const http1_response_head_plan&, std::optional<std::time_t>);
 
-    constexpr http1_response_head_plan(http_response_body_plan body_plan, http_protocol_version protocol_version, http1_message_framing framing, http1_response_content_source content_source) noexcept :
+    constexpr http1_response_head_plan(http_response_body_plan body_plan, http1_request_connection_plan connection_plan, http1_message_framing framing, http1_response_content_source content_source) noexcept :
         body_plan_(body_plan),
         framing_(framing),
-        protocol_version_(protocol_version),
+        connection_plan_(connection_plan),
         content_source_(content_source) {}
 
     http_response_body_plan body_plan_;
     http1_message_framing framing_;
-    http_protocol_version protocol_version_;
+    http1_request_connection_plan connection_plan_;
     http1_response_content_source content_source_;
 };
 
 // The head of a complete buffered response, length-delimited by `write_plan`.
 [[nodiscard]] inline http1_response_head_plan plan_http1_buffered_response_head(http_buffered_response_write_plan write_plan, http1_request_connection_plan connection_plan) noexcept {
-    return http1_response_head_plan(write_plan.body_plan(), connection_plan.protocol_version(), http1_message_framing::known_length(write_plan.content_length()), http1_response_content_source::buffered);
+    return http1_response_head_plan(write_plan.body_plan(), connection_plan, http1_message_framing::known_length(write_plan.content_length()), http1_response_content_source::buffered);
 }
 
 // The head of a response stream delimited by `framing`: chunked,
 // close_delimited, or the known_length the response itself declares.
 [[nodiscard]] constexpr http1_response_head_plan plan_http1_response_stream_head(http_response_body_plan body_plan, http1_request_connection_plan connection_plan, http1_message_framing framing) noexcept {
-    return http1_response_head_plan(body_plan, connection_plan.protocol_version(), framing, http1_response_content_source::streamed);
+    return http1_response_head_plan(body_plan, connection_plan, framing, http1_response_content_source::streamed);
 }
 
 // Serialize a finalized HTTP/1 response head into caller-owned reusable scratch.
-// The plan must describe the same response representation.
+// The plan must describe the same response representation. For CONNECT, a
+// successful response must use tunnel semantics and a rejection must commit
+// to closing the connection (RFC 9110 §9.3.6, RFC 9931 §8).
 // Canonical Content-Length is measured and emitted from the same decimal token.
 // An explicit Date is preserved; otherwise when `generated_date` is provided
-// a formatted IMF-fixdate header line is emitted. Returns
+// a formatted IMF-fixdate header line is emitted. A locally generated
+// Last-Modified is capped at that Date on the wire (RFC 9110 §8.8.2.1). Returns
 // http_response_head_error::response_plan_mismatch when the plan disagrees with
 // the response, or http_response_head_error::invalid_message when a head breaks
 // a message rule or the head size bound, before touching `head`. The plan owns
 // framing: an application Transfer-Encoding is accepted only as exactly
 // `chunked` (OWS and ASCII case aside) and is replaced by the plan's framing;
-// any other value returns invalid_message.
+// any other value returns invalid_message. A 101 or 426 must still advertise
+// an Upgrade protocol at serialization; a 101 cannot also signal close.
+// A 401 or 407 requires a WWW-Authenticate or Proxy-Authenticate challenge,
+// respectively. A 405 requires Allow, which may be empty.
+// A 206 representation requires a satisfied Content-Range matching the
+// known byte length, or multipart/byteranges with a valid boundary and
+// no top-level Content-Range.
 [[nodiscard]] tl::expected<void, http_response_head_error> append_http1_response_head(const http_response& response, http_response_head_buffer& head, const http1_response_head_plan& plan, std::optional<std::time_t> generated_date = std::nullopt);
 
 // Serialize a validated HTTP/1.1 101 Switching Protocols response head into
@@ -275,8 +285,8 @@ private:
 // Allocation-free HTTP/1.1 interim-head writer. It validates the complete
 // borrowed field set against max_http_header_fields/max_http_header_bytes
 // before touching output, returning http_response_head_error::invalid_message
-// for an unsendable head. No Server or Date field is injected: the encoded
-// fields are exactly those represented by http_interim_response_head.
+// for an unsendable head. No Server or Date field is injected. An explicit
+// Date caps a later Last-Modified regardless of field order.
 [[nodiscard]] std::variant<prepared_http1_interim_response, http1_interim_response_buffer_too_small, http_response_head_error> prepare_http1_interim_response_head(const http_interim_response_head& response, std::span<char> head_buffer RUVIA_LIFETIMEBOUND);
 
 class http1_response_stream_plan final {
@@ -326,7 +336,12 @@ private:
 // unread body passes `body_plan_.consumption_if_unread()`.
 [[nodiscard]] inline http1_response_stream_plan plan_http1_response_stream(const http_request& request, http1_request_connection_plan connection_plan, http1_close_policy close_policy, http1_request_body_consumption consumption) noexcept {
     const auto framing = request.protocol_version() == http_protocol_version::http11 ? http1_framing_kind::chunked : http1_framing_kind::close_delimited;
-    return http1_response_stream_plan(framing, apply_request_body_consumption(connection_plan, consumption), close_policy, request.known_method());
+    // A separately planned connection need not have come from the parser.
+    const auto method = request.known_method();
+    if (method == http_known_method::connect) {
+        connection_plan = connection_plan.with_tunnel_request();
+    }
+    return http1_response_stream_plan(framing, apply_request_body_consumption(connection_plan, consumption), close_policy, method);
 }
 
 [[nodiscard]] inline http1_response_stream_plan plan_http1_response_stream(const http1_parsed_request& parsed_value, http1_close_policy close_policy, http1_request_body_consumption consumption) noexcept {
@@ -340,8 +355,8 @@ private:
 enum class http1_connection_close_field_policy : std::uint8_t { close_only,
     preserve_upgrade };
 
-// A runtime close verdict dominates keep-alive. Collapse repeated fields
-// after the socket lifecycle is decided, while preserving the Upgrade
+// A runtime close verdict removes Keep-Alive. Collapse repeated Connection
+// fields after the socket lifecycle is decided, while preserving the Upgrade
 // option required by any retained Upgrade field and any custom hop-by-hop
 // field names declared in Connection (RFC 9110 section 7.6.1).
 void mark_http1_connection_close(http_response& response, http1_connection_close_field_policy field_policy = http1_connection_close_field_policy::close_only);
@@ -351,11 +366,13 @@ class prepared_http1_response_stream;
 // Commit response-side HTTP/1 persistence after the runtime has folded in
 // request-body completion and server policy. This is the sole protocol mutation:
 // it honors an application-provided Connection: close and emits the version-
-// appropriate Connection field. Success retains the exact request version for
+// appropriate Connection field, including any required Keep-Alive and Upgrade
+// options. Success retains the exact request version for
 // head serialization; a head this endpoint cannot send (for example a 426
 // without an Upgrade protocol, or a Transfer-Encoding other than exactly
 // `chunked`) returns http_response_head_error::invalid_message before the
-// response changes.
+// response changes. A 2xx CONNECT is not an ordinary HTTP commit: use
+// prepare_http1_connect_response_head() to hand off the connection.
 [[nodiscard]] tl::expected<http1_request_connection_plan, http_response_head_error> commit_http1_final_response(http_response& response, http1_request_connection_plan plan);
 
 // Commit-time result. This object combines request/version/runtime constraints with
@@ -405,13 +422,14 @@ private:
 // (which overrides it, RFC 9112 §6.3), selects known_length framing for a
 // body-carrying response on either HTTP/1 version; otherwise the plan's chunked
 // or close-delimited framing applies and Content-Length is dropped.
+// Like commit_http1_final_response(), this rejects a successful CONNECT.
 [[nodiscard]] tl::expected<prepared_http1_response_stream, http_response_head_error> prepare_http1_response_stream_head(http_response response, const http1_response_stream_plan& plan, http_response_trailer_intent trailer_intent = http_response_trailer_intent::none);
 
 // The successful head ends HTTP framing and transfers the connection to a
 // duplex byte stream. Payload belongs to that stream, not to an HTTP response.
-// A 2xx head with content or framing fields returns
-// http_response_head_error::invalid_message.
-[[nodiscard]] tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_connect_response_head(const http_response& response, http_protocol_version version) noexcept;
+// A 2xx head with content, framing fields or a response-side close option
+// returns http_response_head_error::invalid_message.
+[[nodiscard]] tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_connect_response_head(const http_response& response, http_protocol_version version);
 
 // RFC 9110 §7.8: whether an HTTP/1.1 `request` asks to switch protocols -- an
 // Upgrade field offering at least one protocol, sent with the Upgrade

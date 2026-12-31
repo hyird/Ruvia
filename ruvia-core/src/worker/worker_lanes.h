@@ -18,14 +18,6 @@ namespace ruvia::detail {
 
 inline constexpr std::size_t no_dispatcher_node = static_cast<std::size_t>(-1);
 
-struct dispatcher_waiter_node final {
-    explicit dispatcher_waiter_node(move_only_function<void()>&& callback_value) noexcept :
-        callback_(std::move(callback_value)) {}
-
-    move_only_function<void()> callback_;
-    dispatcher_waiter_node* next_{nullptr};
-};
-
 struct dispatcher_node final {
     move_only_function<void()> task_;
     std::size_t next_{no_dispatcher_node};

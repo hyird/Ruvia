@@ -17,6 +17,7 @@
 #include "client/exchange/http_client_request_storage.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_alt_svc.h"
+#include "ruvia/http_authority.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/timeout_duration.h"
 
@@ -34,13 +35,22 @@ std::string_view http_client_alt_svc_dial_host(std::string_view advertised_host,
     return advertised_host.starts_with('[') ? advertised_host.substr(1, advertised_host.size() - 2) : advertised_host;
 }
 
+bool http_client_alt_svc_cache::entry::names_route(const http_client_route& route) const noexcept {
+    // The pool fixes the scheme. A shared dial target and SNI do not imply a shared origin.
+    return origin_port_ == route.origin_.port().value() && route_port_ == route.dial_port_ && http_uri_host_equals(origin_host_, route.origin_.host()) && http_ascii_equals_ignore_case(route_host_, route.dial_host_) && http_ascii_equals_ignore_case(server_name_, route.server_name_);
+}
+
+bool http_client_alt_svc_cache::entry::dials(std::string_view host, std::uint16_t port) const noexcept {
+    return service_.port_ == port && http_ascii_equals_ignore_case(http_client_alt_svc_dial_host(service_.advertised_host_, route_host_), host);
+}
+
 void http_client_alt_svc_cache::observe(const http_client_route& route, const http_header_range_view& fields, std::size_t max_entries, std::optional<std::time_t> request_time) {
     const auto parsed = parse_http_alt_svc(fields);
     if (!parsed.present_) {
         return;
     }
     const auto names_route = [&route](const entry& service) noexcept {
-        return service.route_port_ == route.dial_port_ && http_ascii_equals_ignore_case(service.route_host_, route.dial_host_) && http_ascii_equals_ignore_case(service.server_name_, route.server_name_);
+        return service.names_route(route);
     };
     if (parsed.clear_) {
         std::erase_if(entries_, names_route);
@@ -93,16 +103,17 @@ void http_client_alt_svc_cache::observe(const http_client_route& route, const ht
         }
         const auto port = candidate.port_.value();
         entry item{
+            .origin_host_ = std::string(route.origin_.host()),
             .route_host_ = std::string(route.dial_host_),
-            .route_port_ = route.dial_port_,
             .server_name_ = std::string(route.server_name_),
-            .host_ = candidate.host_,
-            .port_ = port,
+            .origin_port_ = route.origin_.port().value(),
+            .route_port_ = route.dial_port_,
+            .service_ = {.advertised_host_ = candidate.host_, .port_ = port},
             .expires_ = expires,
             .used_ = ++clock_,
         };
         for (const auto& failed : previous) {
-            if (failed.port_ == port && http_ascii_equals_ignore_case(http_client_alt_svc_dial_host(failed.host_, route.dial_host_), dial_host)) {
+            if (failed.dials(dial_host, port)) {
                 item.broken_until_ = failed.broken_until_;
             }
         }
@@ -115,12 +126,9 @@ std::optional<http_client_alt_svc_selection> http_client_alt_svc_cache::select(c
         return service.expires_ <= now;
     });
     for (auto& service : entries_) {
-        if (service.broken_until_ <= now && service.route_port_ == route.dial_port_ && http_ascii_equals_ignore_case(service.route_host_, route.dial_host_) && http_ascii_equals_ignore_case(service.server_name_, route.server_name_)) {
+        if (service.broken_until_ <= now && service.names_route(route)) {
             service.used_ = ++clock_;
-            return http_client_alt_svc_selection{
-                .advertised_host_ = service.host_,
-                .port_ = service.port_,
-            };
+            return service.service_;
         }
     }
     return std::nullopt;
@@ -129,10 +137,17 @@ std::optional<http_client_alt_svc_selection> http_client_alt_svc_cache::select(c
 void http_client_alt_svc_cache::mark_broken(const http_client_route& route, std::string_view dial_host, std::uint16_t port) noexcept {
     const auto broken_until = deadline_after(alternative_service_retry_delay);
     for (auto& service : entries_) {
-        if (service.port_ == port && http_ascii_equals_ignore_case(http_client_alt_svc_dial_host(service.host_, route.dial_host_), dial_host) && service.route_port_ == route.dial_port_ && http_ascii_equals_ignore_case(service.route_host_, route.dial_host_) && http_ascii_equals_ignore_case(service.server_name_, route.server_name_)) {
+        if (service.dials(dial_host, port) && service.names_route(route)) {
             service.broken_until_ = broken_until;
         }
     }
+}
+
+void http_client_alt_svc_cache::remove(const http_client_route& route, const http_client_alt_svc_selection& alternative) noexcept {
+    const auto host = alternative.host(route.origin_.host());
+    std::erase_if(entries_, [&route, &alternative, host](const entry& item) noexcept {
+        return item.service_.port_ == alternative.port_ && item.names_route(route) && http_uri_host_equals(item.service_.host(item.origin_host_), host);
+    });
 }
 
 void http_client_alt_svc_cache::clear() noexcept {

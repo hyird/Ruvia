@@ -56,6 +56,73 @@ TEST(RuviaHttpPublicApi, trusted_proxy_client_ip_extractor) {
     EXPECT_EQ(single_ip_res->scheme(), ruvia::http_scheme::https);
 }
 
+TEST(Ruvia, forwarded_requires_complete_pairs_without_internal_ows) {
+    ruvia::http_client_ip_options config;
+    config.trusted_proxies_.emplace_back("127.0.0.0/8");
+    const ruvia::http_client_ip_extractor extractor(config);
+    const ruvia::ip_address peer("127.0.0.1");
+    const auto resolve = [&](std::string_view value) {
+        const std::array fields{ruvia::http_header_view{"Forwarded", value}};
+        return extractor.resolve(peer, fields);
+    };
+
+    for (const std::string_view bad : {"for =192.0.2.1", "proto=\thttps", "for=192.0.2.1; proto=https", "for=192.0.2.1;flag", "for=192.0.2.1;ext=", R"(proto=https;ext="x"tail)"}) {
+        const auto result = resolve(bad);
+        EXPECT_FALSE(result.from_forwarded_header()) << bad;
+    }
+    for (const std::string_view bad : {R"(for=192.0.2.1;host="user@example.test";proto=https)", R"(for=192.0.2.1;HoSt="example.test\:bad")", R"(for=192.0.2.1;by="[2001:db8::1]:123456")", "for=192.0.2.1;BY=proxy"}) {
+        EXPECT_FALSE(resolve(bad).from_forwarded_header()) << bad;
+    }
+    const auto metadata = resolve(R"(for=192.0.2.1;by="_edge:\_tls";host="\[2001:db8::1\]:443";proto=https)");
+    EXPECT_EQ(metadata.address().to_string(), "192.0.2.1");
+    EXPECT_EQ(metadata.scheme(), ruvia::http_scheme::https);
+    // A malformed hop still stops the chain; it must not uncover an earlier address.
+    const auto malformed = resolve("for=192.0.2.1, for= 192.0.2.2, for=127.0.0.2");
+    EXPECT_EQ(malformed.address().to_string(), "127.0.0.2");
+    const auto bad_host = resolve(R"(for=192.0.2.1, for=192.0.2.2;host="bad host";proto=http, for=127.0.0.2)");
+    EXPECT_EQ(bad_host.address().to_string(), "127.0.0.2");
+    EXPECT_FALSE(bad_host.scheme().has_value());
+    const auto hidden = resolve(R"(for=192.0.2.1, for="_hidden:\_edge";proto=https,, for=127.0.0.2)");
+    EXPECT_EQ(hidden.address().to_string(), "127.0.0.2");
+    EXPECT_EQ(hidden.scheme(), ruvia::http_scheme::https);
+    const auto bad_node = resolve(R"(for=192.0.2.1, for="unknown:";proto=https, for=127.0.0.2)");
+    EXPECT_EQ(bad_node.address().to_string(), "127.0.0.2");
+    EXPECT_FALSE(bad_node.scheme().has_value());
+    EXPECT_FALSE(resolve(R"(for=192.0.2.1;proto="1http")").from_forwarded_header());
+    EXPECT_EQ(resolve("for=192.0.2.1;proto=coap+tcp").address().to_string(), "192.0.2.1");
+    const auto duplicate = resolve("for=192.0.2.1;proto=https;PROTO=http");
+    EXPECT_EQ(duplicate.address().to_string(), "192.0.2.1");
+    EXPECT_FALSE(duplicate.scheme().has_value());
+    const auto valid = resolve(R"(;for=192.0.2.1;;ext="a;b";proto=https;,  for=127.0.0.1)");
+    EXPECT_EQ(valid.address().to_string(), "192.0.2.1");
+    EXPECT_EQ(valid.scheme(), ruvia::http_scheme::https);
+}
+
+TEST(Ruvia, forwarded_combines_quoted_values_across_field_lines_before_selecting_hops) {
+    ruvia::http_client_ip_options config;
+    config.trusted_proxies_.emplace_back("127.0.0.0/8");
+    const ruvia::http_client_ip_extractor extractor(config);
+    const ruvia::ip_address peer("127.0.0.1");
+
+    // The first boundary is a quoted-pair; neither embedded comma starts a hop.
+    const std::array split{
+        ruvia::http_header_view{"Forwarded", R"(for=192.0.2.1, for=192.0.2.2;ext="edge\)"},
+        ruvia::http_header_view{"X-Other", "ignored"},
+        ruvia::http_header_view{"forwarded", "for=192.0.2.3"},
+        ruvia::http_header_view{"Forwarded", R"(end";proto=https, for=127.0.0.2)"}
+    };
+    const auto resolved = extractor.resolve(peer, split);
+    EXPECT_EQ(resolved.address().to_string(), "192.0.2.2");
+    EXPECT_EQ(resolved.scheme(), ruvia::http_scheme::https);
+
+    const std::array host{ruvia::http_header_view{"Forwarded", R"(for=192.0.2.4;host="a)"}, ruvia::http_header_view{"Forwarded", R"(b:123456";proto=http)"}};
+    EXPECT_EQ(extractor.resolve(peer, host).address().to_string(), "192.0.2.4");
+
+    // An unterminated last element remains an unknown hop, not an empty slot.
+    const std::array incomplete{ruvia::http_header_view{"Forwarded", R"(for=192.0.2.1, ext="edge)"}, ruvia::http_header_view{"Forwarded", "for=192.0.2.3;proto=http"}};
+    EXPECT_FALSE(extractor.resolve(peer, incomplete).from_forwarded_header());
+}
+
 TEST(Ruvia, client_ip_extractor_rejects_invalid_kind_and_malformed_forwarded_nodes) {
     ruvia::http_client_ip_options invalid_config;
     invalid_config.enabled_ = true;
@@ -65,7 +132,7 @@ TEST(Ruvia, client_ip_extractor_rejects_invalid_kind_and_malformed_forwarded_nod
     ruvia::http_client_ip_options config;
     config.trusted_proxies_.emplace_back("127.0.0.1");
     const ruvia::http_client_ip_extractor extractor(config);
-    for (const std::string_view bad : {R"(for="192.0.2.1:garbage")", R"(for="[2001:db8::1]:notaport")", R"(for="[192.0.2.1]")", R"(for="[fe80::1%1]")", R"(for=2001:db8::1)", R"(for=192.0.2.1:8080)"}) {
+    for (const std::string_view bad : {R"(for="192.0.2.1:garbage")", R"(for="[2001:db8::1]:notaport")", R"(for="[192.0.2.1]")", R"(for="[fe80::1%0]")", R"(for="[fe80::1%1]")", R"(for=2001:db8::1)", R"(for=192.0.2.1:8080)"}) {
         const std::array<ruvia::http_header_view, 1> headers{{{"Forwarded", bad}}};
         const auto resolved = extractor.resolve("127.0.0.1", headers);
         ASSERT_TRUE(resolved.has_value()) << bad;

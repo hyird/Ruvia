@@ -277,6 +277,9 @@ public:
     [[nodiscard]] http_submit_status submit_alternative_service_advertisement(http_stream_id stream_id, std::string_view origin, std::string_view field_value);
     [[nodiscard]] http_submit_status submit_priority_update(http_stream_id stream_id, http_priority_fields fields);
 
+    // RFC 9113 §8.7: a server may use refused_stream only before passing
+    // the request to the application. A submitted response or associated
+    // push makes this guarantee impossible and returns invalid_state.
     [[nodiscard]] http_submit_status submit_reset(http_stream_id stream_id, http2_error_code error);
     [[nodiscard]] http_submit_status submit_ping();
     [[nodiscard]] http_submit_status submit_max_concurrent_streams(std::uint32_t limit);

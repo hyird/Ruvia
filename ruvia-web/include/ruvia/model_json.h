@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -79,124 +81,92 @@ template <fixed_string wire_name>
 template <typename variant_type>
 struct variant_discriminator;
 
-template <typename slot_type, typename input_type>
-[[nodiscard]] bool parse_json_field_slot(slot_type& slot, parse_slot_state& state, input_type& input, std::size_t depth, json_parse_budget& budget) {
+template <typename slot_type, typename model_type, typename input_type>
+[[nodiscard]] bool parse_json_field_slot(slot_type& slot, model_field_errors<model_type>& errors, input_type& input, std::size_t depth, json_parse_budget& budget) {
+    using field_type = typename slot_type::value_type;
+    constexpr bool raw = slot_type::raw_json && is_ruvia_string<field_type>;
     if (slot.is_present()) {
-        state = parse_slot_state::duplicate;
-        slot.mark_present_without_value();
+        errors.reject(slot);
         return budget.skip_value(input, depth);
     }
-    bool is_null = false;
-    if constexpr (std::same_as<input_type, std::string_view>) {
-        skip_json_whitespace(input);
-        is_null = input.starts_with("null");
-    } else {
-        is_null = input.kind() == json_node_kind::null;
+    if constexpr (!raw || slot_type::nullable) {
+        if (consume_json_null(input)) {
+            if (!budget.consume_scanned_token()) {
+                return false;
+            }
+            if constexpr (slot_type::nullable) {
+                slot.set_null();
+            } else if constexpr (is_ruvia_json_value<field_type>) {
+                slot.emplace_parsed(field_type{});
+            } else {
+                errors.reject(slot);
+            }
+            return true;
+        }
     }
-    if (is_null) {
-        if (!budget.consume_scanned_token()) {
+    if constexpr (raw) {
+        auto value = budget.read_raw_value(input, depth);
+        if (!value) {
             return false;
         }
-        if constexpr (std::same_as<input_type, std::string_view>) {
-            input.remove_prefix(4);
-        }
-        if constexpr (slot_type::nullable) {
-            slot.mark_null();
-            state = parse_slot_state::valid;
-            return true;
-        } else if constexpr (is_ruvia_json_value<typename slot_type::value_type>) {
-            slot.emplace_parsed(typename slot_type::value_type{});
-            state = parse_slot_state::valid;
-            return true;
-        }
+        slot.emplace_parsed(std::move(*value));
+        return true;
     } else {
         const auto checkpoint = budget.element_checkpoint();
         bool inner_issue = false;
-        auto parsed = parse_json_value<typename slot_type::value_type, slot_type::binary_encoding, slot_type::stringify_int64>(input, depth, budget, &inner_issue);
+        auto parsed = parse_json_value<field_type, slot_type::binary_encoding, slot_type::stringify_int64>(input, depth, budget, &inner_issue);
         if (budget.exhausted()) {
             return false;
         }
         if (inner_issue) {
-            // The child consumed its entire value and recorded a more specific diagnostic.
-            state = parse_slot_state::element_invalid;
+            // The child consumed the value and recorded a more specific diagnostic.
             slot.mark_present_without_value();
-            return true;
-        }
-        if (parsed) {
-            state = parse_slot_state::valid;
+        } else if (parsed) {
             slot.emplace_parsed(std::move(*parsed));
-            return true;
+        } else {
+            budget.restore_elements(checkpoint);
+            if (!budget.skip_value(input, depth)) {
+                return false;
+            }
+            errors.reject(slot);
         }
-        budget.restore_elements(checkpoint);
-        if (!budget.skip_value(input, depth)) {
-            return false;
-        }
+        return true;
     }
-    state = parse_slot_state::invalid_type;
-    slot.mark_present_without_value();
-    return true;
 }
 
 template <typename model_type, typename reader_type>
 [[nodiscard]] bool parse_json_fields(model_type& value, std::size_t depth, json_parse_budget& budget, std::optional<std::string_view> discriminator, const reader_type& read_members) {
-    std::array<parse_slot_state, model_access::field_count<model_type>()> states{};
+    model_field_errors<model_type> errors;
     const auto visit = [&](std::string_view key, auto& input) {
         // Tagged variants have already paid for each key while finding their tag.
         if (!discriminator && !budget.consume_scanned_token()) {
             return false;
         }
-        const bool is_discriminator = discriminator == key;
-        bool result = true;
-        const bool matched = visit_model_field_by_wire_name(value, model_access::schema<model_type>(), key, result, [&](auto& slot) {
-            if (is_discriminator && slot.wire_name() != key) {
+        return visit_model_field_by_wire_name(value, key, [&](auto& slot) {
+            if (discriminator == key && slot.wire_name() != key) {
                 return budget.skip_value(input, depth + 1);
             }
-            using slot_type = std::remove_cvref_t<decltype(slot)>;
-            using field_type = typename slot_type::value_type;
-            auto& state = states[slot_type::index];
-            if constexpr (json_object_model<field_type> || is_ruvia_array<field_type> || is_ruvia_boxed_array<field_type> || is_ruvia_map<field_type>) {
+            using field_type = typename std::remove_cvref_t<decltype(slot)>::value_type;
+            if constexpr (json_object_model<field_type> || is_model_sequence<field_type> || is_ruvia_map<field_type>) {
                 const model_path path(budget.path(), slot.wire_name());
                 const json_parse_budget::path_scope scope(budget, path);
-                return parse_json_field_slot(slot, state, input, depth + 1, budget);
+                return parse_json_field_slot(slot, errors, input, depth + 1, budget);
             } else {
-                return parse_json_field_slot(slot, state, input, depth + 1, budget);
+                return parse_json_field_slot(slot, errors, input, depth + 1, budget);
             }
+        }, [&] {
+            if (discriminator != key) {
+                budget.record_unknown_field(depth, key);
+            }
+            return budget.skip_value(input, depth + 1);
         });
-        if (matched) {
-            return result;
-        }
-        if (!is_discriminator) {
-            budget.record_unknown_field(depth, key);
-        }
-        return budget.skip_value(input, depth + 1);
     };
     if (!read_members(visit)) {
         return false;
     }
-
-    // A later duplicate supersedes an earlier type mismatch. Report in schema order.
-    if (std::ranges::any_of(states, [](auto state) {
-        return state != parse_slot_state::absent && state != parse_slot_state::valid;
-    })) {
-        if (!budget.has_issue_sink()) {
-            return false;
-        }
-        visit_model_fields(value, [&](const auto&, const auto& slot) {
-            using slot_type = std::remove_cvref_t<decltype(slot)>;
-            const auto state = states[slot_type::index];
-            if (state == parse_slot_state::duplicate) {
-                budget.add_issue(model_path(budget.path(), slot.wire_name()), "duplicate", "is duplicated");
-            } else if (state == parse_slot_state::invalid_type) {
-                budget.add_issue(model_path(budget.path(), slot.wire_name()), "invalid_type", expected_type_name<typename slot_type::value_type, slot_type::binary_encoding>());
-            }
-        });
-    } else if constexpr (model_access::has_default<model_type>()) {
-        if (!budget.has_recorded_issues() && model_validation_access::structure_valid(value)) {
-            visit_model_fields(value, [](const auto&, auto& slot) {
-                slot.apply_default();
-            });
-        }
-    }
+    errors.report(value, budget.path(), [&budget](const model_path& path, std::string_view code, std::string_view message) {
+        budget.add_issue(path, code, message);
+    });
     return true;
 }
 
@@ -228,136 +198,95 @@ struct json_schema_field_codec<field_type> final {
 };
 
 template <typename value_type>
-    requires contains_schema_json_type<value_type>
+    requires needs_model_finalization<value_type>
 struct json_schema_validation_codec<value_type> final {
-    [[nodiscard]] static bool valid([[maybe_unused]] const value_type& value) {
-        if constexpr (model_validation_access::contains_model<value_type>()) {
-            return model_validation_access::value_structure_valid(value) && model_validation_access::value_rules_valid(value);
-        } else {
-            return true;
-        }
+    [[nodiscard]] static bool finish(value_type& value) {
+        return model_validation_access::finish(value);
     }
 };
 
-enum class serialized_field_kind : std::uint8_t {
-    value,
-    null,
-};
-
-template <typename model_type, typename visitor_type>
-void visit_serialized_fields(const model_type& value, visitor_type&& visitor, bool already_started = false) {
-    bool first = !already_started;
-    visit_model_fields(value, [&](const auto&, const auto& slot) {
-        using slot_type = std::remove_cvref_t<decltype(slot)>;
-        const auto& field_value = slot.value();
-        if constexpr (slot_type::required) {
-            if (!field_value && !(slot_type::nullable && slot.is_null())) {
-                throw std::logic_error("cannot serialize unset required model field");
+// The member stream is shared by text, indexing, editable JSON and typed JWT
+// claims. A discriminator is emitted once, even when declared by the case.
+template <json_object_model model_type, typename visitor_type>
+void visit_json_output_members(const model_type& model, visitor_type&& visitor) {
+    bool comma = false;
+    const auto members = [&](const auto& value) {
+        visit_serialized_fields(value, [&](const auto& slot, const auto* item) {
+            using field = std::remove_cvref_t<decltype(slot)>;
+            if constexpr (is_tagged_variant<model_type>) {
+                if constexpr (field::wire_name() == tagged_variant_traits<model_type>::discriminator_field.view()) {
+                    if constexpr (is_model_text<typename field::value_type>) {
+                        if (item && std::string_view(*item) == model.tag()) {
+                            return;
+                        }
+                    } else if constexpr (is_ruvia_enum<typename field::value_type>) {
+                        if (item && require_enum_name(*item) == model.tag()) {
+                            return;
+                        }
+                    }
+                    throw std::invalid_argument("model discriminator field does not match the tagged variant");
+                }
             }
-        }
-        serialized_field_kind kind;
-        if (field_value && !(slot.omit_empty() && is_empty_value(*field_value))) {
-            kind = serialized_field_kind::value;
-        } else if (!field_value && (slot.is_null() || slot.emit_null())) {
-            kind = serialized_field_kind::null;
-        } else {
-            return;
-        }
-        visitor(slot, kind, !first);
-        first = false;
-    });
+            visitor.template operator()<field::wire_name_literal, typename field::field_options_type>(item, comma);
+            comma = true;
+        });
+        model_access::visit_extensions(value, [&](const auto& descriptor, const auto& slot) {
+            if (slot.is_present()) {
+                constexpr auto name = std::remove_cvref_t<decltype(descriptor)>::name;
+                visitor.template operator()<name, model_options<>>(slot.is_null() ? nullptr : std::addressof(slot.get()), comma);
+                comma = true;
+            }
+        });
+    };
+    if constexpr (is_tagged_variant<model_type>) {
+        const auto tag = model.tag();
+        visitor.template operator()<tagged_variant_traits<model_type>::discriminator_field, model_options<>>(&tag, false);
+        comma = true;
+        model.visit(members);
+    } else {
+        members(model);
+    }
 }
 
-template <typename model_type, typename output_type, typename member_observer_type>
-void model_json_access::append_members_only(output_type& output, const model_type& value, std::optional<json_discriminator> discriminator, member_observer_type&& on_member) {
-    bool emitted_any = discriminator.has_value();
-    visit_serialized_fields(value, [&](const auto& slot, auto kind, bool comma) {
-        using slot_type = std::remove_cvref_t<decltype(slot)>;
-        if (discriminator && discriminator->name_ == slot.wire_name()) {
-            if (kind == serialized_field_kind::value) {
-                const auto& discriminator_value = slot.direct_value();
-                if constexpr (is_model_text<typename slot_type::value_type>) {
-                    if (std::string_view(discriminator_value) == discriminator->tag_) {
-                        return;
-                    }
-                } else if constexpr (is_ruvia_enum<typename slot_type::value_type>) {
-                    if (require_enum_name(discriminator_value) == discriminator->tag_) {
-                        return;
-                    }
-                }
-            }
-            throw std::invalid_argument("model discriminator field does not match the tagged variant");
-        }
-        emitted_any = true;
-        if constexpr (!std::is_null_pointer_v<std::remove_cvref_t<member_observer_type>>) {
-            on_member(slot.wire_name());
-        }
-        if constexpr (std::same_as<output_type, json_indexing_wire_sink>) {
-            output.append_compiled_member_key(json_member_key<slot_type::wire_name_literal>(comma), slot.wire_name());
-            if (kind == serialized_field_kind::value) {
-                if constexpr (slot_type::raw_json && is_model_text<typename slot_type::value_type>) {
-                    auto token = json_token_storage::parse_borrowed(std::string_view(slot.direct_value()), sizeof(json_value), {}, false, "invalid raw JSON field", true);
-                    if (!token) {
-                        throw std::invalid_argument("raw JSON model field does not contain valid JSON");
-                    }
-                    output.append_indexed_token(*token, json_node_kind::null);
-                } else {
-                    append_json_value<typename slot_type::value_type, slot_type::binary_encoding, slot_type::stringify_int64, slot_type::decimal_number>(output, slot.direct_value());
-                }
-            } else {
-                output.append_null();
-            }
+template <fixed_string name, typename options, typename output_type, typename value_type>
+void append_json_output_member(output_type& output, const value_type* item, bool comma) {
+    constexpr bool indexing = std::same_as<output_type, json_indexing_wire_sink>;
+    if constexpr (indexing) {
+        output.append_compiled_member_key(json_member_key<name>(comma), name.view());
+    } else {
+        output.append(json_member_key<name>(comma));
+    }
+    if (!item) {
+        if constexpr (indexing) {
+            output.append_null();
         } else {
-            output.append(json_member_key<slot_type::wire_name_literal>(comma));
-            if (kind == serialized_field_kind::value) {
-                if constexpr (slot_type::raw_json && is_model_text<typename slot_type::value_type>) {
-                    output.append(validated_raw_json(std::string_view(slot.direct_value())));
-                } else {
-                    append_json_value<typename slot_type::value_type, slot_type::binary_encoding, slot_type::stringify_int64, slot_type::decimal_number>(output, slot.direct_value());
-                }
-            } else {
-                output.append(std::string_view("null"));
-            }
+            output.append(std::string_view("null"));
         }
-    }, discriminator.has_value());
-
-    model_access::visit_extensions(value, [&](const auto& ext_descriptor, const auto& ext_slot) {
-        using ext_type = std::remove_cvref_t<decltype(ext_descriptor)>;
-        if (!ext_slot.is_present()) {
-            return;
-        }
-        const bool comma = emitted_any;
-        emitted_any = true;
-        if constexpr (!std::is_null_pointer_v<std::remove_cvref_t<member_observer_type>>) {
-            on_member(ext_type::name.view());
-        }
-        if constexpr (std::same_as<output_type, json_indexing_wire_sink>) {
-            output.append_compiled_member_key(json_member_key<ext_type::name>(comma), ext_type::name.view());
-            if (ext_slot.is_null()) {
-                output.append_null();
-            } else {
-                append_json_value(output, ext_slot.get());
-            }
+    } else if constexpr (options::raw_json && is_model_text<value_type>) {
+        if constexpr (indexing) {
+            output.append_indexed_token(index_raw_json(std::string_view(*item)), json_node_kind::null);
         } else {
-            output.append(json_member_key<ext_type::name>(comma));
-            if (ext_slot.is_null()) {
-                output.append(std::string_view("null"));
-            } else {
-                append_json_value(output, ext_slot.get());
-            }
+            output.append(validated_raw_json(std::string_view(*item)));
         }
-    });
+    } else {
+        append_json_value<value_type, options::binary_encoding, options::stringify_int64, options::decimal_number>(output, *item);
+    }
 }
 
 template <typename model_type, typename output_type>
 void model_json_access::append(output_type& output, const model_type& value) {
-    if constexpr (std::same_as<output_type, json_indexing_wire_sink>) {
+    constexpr bool indexing = std::same_as<output_type, json_indexing_wire_sink>;
+    if constexpr (indexing) {
         output.begin_object();
-        append_members_only(output, value);
-        output.end_object();
     } else {
         output.push_back('{');
-        append_members_only(output, value);
+    }
+    visit_json_output_members(value, [&output]<fixed_string name, typename options>(const auto* item, bool comma) {
+        append_json_output_member<name, options>(output, item, comma);
+    });
+    if constexpr (indexing) {
+        output.end_object();
+    } else {
         output.push_back('}');
     }
 }
@@ -481,8 +410,6 @@ private:
     friend struct detail::model_access;
     friend struct detail::variant_discriminator<tagged_variant>;
     friend struct detail::model_move_guard;
-    template <typename v_type, bytes_encoding, bool, bool, typename output_type>
-    friend void detail::append_json_value(output_type&, const v_type&);
 
     using first_case_type = std::variant_alternative_t<0, variant_type>;
 
@@ -494,29 +421,6 @@ private:
         return visit([address](const auto& alt) {
             return detail::model_move_guard::owns(alt, address);
         });
-    }
-
-    template <typename output_type>
-    void append_json(output_type& output) const {
-        const std::string_view disc_key = detail::json_member_key<discriminator_field>(false);
-        const auto active_tag = tag();
-        if constexpr (std::same_as<output_type, detail::json_indexing_wire_sink>) {
-            output.begin_object();
-            output.append_compiled_member_key(disc_key, discriminator_field.view());
-            output.append_string_value(active_tag);
-            visit([&output, active_tag](const auto& alt) {
-                detail::model_json_access::append_members_only(output, alt, detail::json_discriminator{discriminator_field.view(), active_tag});
-            });
-            output.end_object();
-        } else {
-            output.push_back('{');
-            output.append(disc_key);
-            append_json_string(output, active_tag);
-            visit([&output, active_tag](const auto& alt) {
-                detail::model_json_access::append_members_only(output, alt, detail::json_discriminator{discriminator_field.view(), active_tag});
-            });
-            output.push_back('}');
-        }
     }
 
     template <std::size_t idx = 0>
@@ -802,7 +706,7 @@ template <model_input_field t_type, typename input_type>
         const bool object = is_ruvia_json_object<t_type> || policy.expect_object_;
         return tl::unexpected(model_parse_error(model_parse_error::code_type::invalid_format, object ? "invalid JSON object" : "invalid JSON value"));
     }
-    return finish_model_parse(std::move(*parsed_value), std::move(issues), had_recorded_issues);
+    return finish_model_parse(std::move(*parsed_value), std::move(issues));
 }
 
 }  // namespace ruvia::detail
@@ -1244,35 +1148,25 @@ namespace detail {
 template <ruvia_model target_type, borrowable_projectable_source source_type>
 inline constexpr bool is_model_output_view<model_projection_view<target_type, source_type>> = true;
 
-template <ruvia_model target_type, borrowable_projectable_source source_type>
-struct model_output_traits<model_projection_view<target_type, source_type>> final : std::true_type {
-    template <typename output_type>
-    static void append(output_type& output, model_projection_view<target_type, source_type> projection) {
-        const auto write = [&output](const auto& row) {
-            append_json_value(output, project_fields_view<target_type>(row));
-        };
-        if constexpr (ruvia_model<source_type>) {
-            write(projection.source());
+template <ruvia_model target_type>
+struct projected_model_output : std::true_type {
+    template <typename projection_type, typename write_one, typename write_many>
+    static decltype(auto) visit(const projection_type& projection, const write_one& one, const write_many& many) {
+        if constexpr (ruvia_model<decltype(projection.source())>) {
+            return one(project_fields_view<target_type>(projection.source()));
         } else {
-            append_json_sequence(output, projection.source(), write);
+            return many(projection.source(), [](const auto& row) {
+                return project_fields_view<target_type>(row);
+            });
         }
     }
 };
 
+template <ruvia_model target_type, borrowable_projectable_source source_type>
+struct model_output_traits<model_projection_view<target_type, source_type>> final : projected_model_output<target_type> {};
+
 template <ruvia_model target_type, projectable_model_source source_type>
-struct model_output_traits<model_projection<target_type, source_type>> final : std::true_type {
-    template <typename output_type>
-    static void append(output_type& output, const model_projection<target_type, source_type>& projection) {
-        const auto write = [&output](const auto& row) {
-            append_json_value(output, project_fields_view<target_type>(row));
-        };
-        if constexpr (ruvia_model<source_type>) {
-            write(projection.source());
-        } else {
-            append_json_sequence(output, projection.source(), write);
-        }
-    }
-};
+struct model_output_traits<model_projection<target_type, source_type>> final : projected_model_output<target_type> {};
 
 }  // namespace detail
 

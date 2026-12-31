@@ -8,7 +8,9 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "realtime/websocket_liveness_clock.h"
@@ -53,126 +55,135 @@ websocket_route_endpoint::websocket_route_endpoint(route_stream_handler::invoke_
     }
 }
 
-}  // namespace ruvia::detail
+// Only the plan escapes compilation. No host or worker can publish a partially
+// lowered declaration or invoke a factory while the indexes are being built.
+class route_plan_compiler final {
+public:
+    explicit route_plan_compiler(compiled_route_plan& plan) noexcept :
+        plan_(plan) {}
 
-namespace ruvia {
+    void compile(const app_configuration& configuration, std::shared_ptr<static_root_publisher_state> static_root, bool multi_worker);
 
-detail::router::router() :
-    plan_(std::make_unique<compiled_route_plan>()),
-    route_hashes_(),
-    route_middleware_descriptors_(),
-    route_middleware_ranges_() {}
+private:
+    [[nodiscard]] compiled_route_plan::target_binding bind_target(const staged_route& route, bool multi_worker);
+    [[nodiscard]] static bool validate_target(const staged_route& route);
+    [[nodiscard]] static bool is_dynamic_path(std::string_view path) noexcept;
+    void append_run(middleware_chain& chain, middleware_run run);
+    void append_route_middlewares(route_entry& route, std::span<const staged_route_modifier> modifiers);
+    void build_dynamic_routes();
+    void append_dynamic_param_name(route_entry& route, std::string_view name);
+    void insert_dynamic(compiled_route_plan::dynamic_node_type& root, route_entry& route);
+    void build_url_patterns();
 
-detail::router::~router() = default;
+    compiled_route_plan& plan_;
+    std::vector<middleware_run> host_runs_;
+    std::unordered_map<const void*, std::size_t> controller_slots_;
+};
 
-void detail::router::append_route_middlewares(route_entry& route, std::span<const controller_middleware_descriptor> route_middlewares) {
-    const auto offset = route_middleware_descriptors_.size();
-    std::size_t body_limit = 0;
-    for (const auto& descriptor : route_middlewares) {
-        if (const auto& rule = descriptor.matcher()) {
-            if (!route.dynamic()) {
-                throw std::invalid_argument("where requires a dynamic route");
-            }
-            route.predicates_.push_back({rule});
-            continue;
-        }
-        // Body policies take effect before any request middleware runs.
-        const auto declared_limit = descriptor.request_body_limit();
-        if (declared_limit != 0 && (body_limit == 0 || declared_limit < body_limit)) {
-            body_limit = declared_limit;
-        }
-        if (descriptor.invoke() == nullptr) {
-            continue;
-        }
-        const auto* const key = descriptor.validated_model_type_key();
-        if (key != nullptr && std::ranges::any_of(std::span(route_middleware_descriptors_).subspan(offset), [key](const auto& registered) noexcept {
-            return registered.validated_model_type_key() == key;
-        })) {
-            throw std::invalid_argument("duplicate validated model type on route");
-        }
-        plan_->has_route_rate_limit_ = plan_->has_route_rate_limit_ || descriptor.uses_route_rate_limit();
-        route_middleware_descriptors_.push_back(descriptor);
+namespace {
+
+[[nodiscard]] route_endpoint compile_endpoint(const staged_endpoint& endpoint) {
+    if (const auto* buffered = std::get_if<route_handler::invoke_type>(&endpoint)) {
+        return route_endpoint::buffered(*buffered);
     }
-    route_middleware_ranges_.push_back({offset, route_middleware_descriptors_.size() - offset});
-    route.max_request_body_bytes_ = body_limit;
+    if (const auto* stream = std::get_if<route_stream_handler::invoke_type>(&endpoint)) {
+        return route_endpoint::response_stream(*stream);
+    }
+    if (const auto* ws = std::get_if<staged_websocket_upgrade>(&endpoint)) {
+        return route_endpoint::websocket(ws->invoke_, ws->config_);
+    }
+    const auto& tunnel = std::get<staged_tunnel_upgrade>(endpoint);
+    return route_endpoint::tunnel(tunnel.invoke_, tunnel.protocol_, tunnel.config_);
 }
 
-void detail::router::declare_routes(const route_collection& routes, bool multi_worker) {
-    const auto staged_routes = routes.routes();
-    const auto controllers = routes.controllers();
-    const auto callables = routes.callables();
-    if (multi_worker) {
-        for (const auto& callable : callables) {
-            if (!callable.multi_worker_safe()) {
-                throw std::invalid_argument("move-only route callables cannot be shared across multiple workers; use a final controller or a copyable callable");
-            }
+}  // namespace
+
+compiled_route_plan::target_binding route_plan_compiler::bind_target(const staged_route& route, bool multi_worker) {
+    if (const auto* action = std::get_if<controller_action>(&route.target_)) {
+        const auto [slot, inserted] = controller_slots_.try_emplace(action->type_key_, plan_.controllers_.size());
+        if (inserted) {
+            plan_.controllers_.push_back(action->create_);
         }
+        return compiled_route_plan::controller_binding{slot->second, &action->member_};
     }
-    plan_->controllers_.assign(controllers.begin(), controllers.end());
-    plan_->callables_.assign(callables.begin(), callables.end());
-    plan_->routes_.reserve(staged_routes.size());
-    route_hashes_.reserve(staged_routes.size());
-    route_middleware_ranges_.reserve(staged_routes.size());
-    for (const auto& route : staged_routes) {
-        if (!is_valid_http_method_token(route.method_)) {
-            throw std::invalid_argument("route method must be a valid HTTP token");
-        }
-        const auto method = classify_http_method(route.method_);
-        const auto token = method == http_known_method::unknown ? std::string_view(route.method_) : std::string_view{};
-        auto endpoint = [&]() -> route_endpoint {
-            if (const auto* buffered = std::get_if<route_handler::invoke_type>(&route.invoke_)) {
-                return route_endpoint::buffered(*buffered);
-            }
-            const auto stream_invoke = std::get<route_stream_handler::invoke_type>(route.invoke_);
-            if (const auto* ws = std::get_if<websocket_route_config>(&route.upgrade_)) {
-                return route_endpoint::websocket(stream_invoke, *ws);
-            }
-            if (const auto* tun = std::get_if<staged_tunnel_upgrade>(&route.upgrade_)) {
-                return route_endpoint::tunnel(stream_invoke, tun->protocol_, tun->config_);
-            }
-            return route_endpoint::response_stream(stream_invoke);
-        }();
-        register_endpoint(route.is_controller_, route.target_slot_, route.member_action_, method, token, route.path_, std::move(endpoint), route.modifiers_);
+    const auto& callable = std::get<callable_descriptor>(route.target_);
+    if (callable.clone_) {
+        plan_.callable_instance_count_ += route.methods_.values().size();
+    } else if (multi_worker) {
+        throw std::invalid_argument("move-only route callables cannot be shared across multiple workers; use a final controller or a copyable callable");
     }
+    return &callable;
 }
 
-void detail::router::validate_route_target(http_known_method method, std::string_view method_token, std::string_view path, const route_endpoint& endpoint) const {
-    if (const auto* tunnel = endpoint.tunnel()) {
-        if (method != http_known_method::connect || !method_token.empty()) {
-            throw std::invalid_argument("tunnel route requires CONNECT");
+bool route_plan_compiler::validate_target(const staged_route& route) {
+    const std::string_view path = route.path_;
+    const auto* tunnel = std::get_if<staged_tunnel_upgrade>(&route.endpoint_);
+    if (tunnel && tunnel->protocol_.empty()) {
+        if (path != "*" && !is_valid_http_connect_authority(path)) {
+            throw std::invalid_argument("CONNECT route requires host:port authority or *");
         }
-        if (tunnel->protocol().empty()) {
-            if (path != "*" && !is_valid_http_connect_authority(path)) {
-                throw std::invalid_argument("CONNECT route requires host:port authority or *");
-            }
-        } else if ((path.find('?') != std::string_view::npos) || !is_valid_http_origin_form_target(path) || has_dot_segment(path)) {
-            throw std::invalid_argument("upgrade-protocol tunnel route requires an origin-form path");
-        }
-        return;
+        return false;
     }
-    // An extension route carries unknown plus a token; anything else must sit
-    // in the enum-indexed fast path.
-    if (method_token.empty() && !route_table::is_routable_method(method)) {
-        throw std::invalid_argument("route method must be routable");
-    }
-    // Only built-in methods have dynamic-segment tries; extension methods
-    // use the immutable static-path index.
-    if (!method_token.empty() && is_dynamic_path(path)) {
-        throw std::invalid_argument("extension method routes must use a static path");
-    }
-    if ((path.find('?') != std::string_view::npos) || !ruvia::is_valid_http_origin_form_target(path)) {
+    if (path.find('?') != std::string_view::npos || !is_valid_http_origin_form_target(path)) {
         throw std::invalid_argument("route path must be an origin-form path without query");
     }
-    // resolve() rejects every request carrying a dot segment before lookup,
-    // so such a pattern would register a handler nothing can reach.
     if (has_dot_segment(path)) {
         throw std::invalid_argument("route path must not contain dot segments");
     }
+    const bool dynamic = is_dynamic_path(path);
+    if (dynamic && !route.methods_.extension().empty()) {
+        throw std::invalid_argument("extension method routes must use a static path");
+    }
+    return dynamic;
 }
 
-detail::compiled_route_plan_ptr_type detail::router::compile(const app_configuration& configuration) {
-    build_middleware_frames(configuration.middlewares_);
-    auto& plan = *plan_;
+void route_plan_compiler::compile(const app_configuration& configuration, std::shared_ptr<static_root_publisher_state> static_root, bool multi_worker) {
+    auto& plan = plan_;
+    plan.rate_limit_ = configuration.rate_limit_;
+    const auto routes = configuration.routes_.routes();
+    const auto& globals = configuration.middlewares_;
+    std::size_t route_count = 0;
+    std::size_t modifier_count = 0;
+    for (const auto& route : routes) {
+        const auto count = route.methods_.values().size();
+        route_count += count;
+        modifier_count += count * route.modifiers_.size();
+    }
+    plan.routes_.reserve(route_count);
+    plan.targets_.reserve(route_count);
+    plan.middleware_instances_.reserve(globals.size() + modifier_count);
+    for (const auto& registration : globals) {
+        const auto first = plan.middleware_instances_.size();
+        plan.has_route_rate_limit_ = plan.has_route_rate_limit_ || registration.definition_.uses_route_rate_limit();
+        plan.middleware_instances_.push_back(&registration.definition_);
+        if (host_runs_.empty() || host_runs_.back().prefix_ != registration.prefix_) {
+            host_runs_.push_back({first, 1, registration.prefix_});
+        } else {
+            ++host_runs_.back().count_;
+        }
+        if (registration.definition_.runs_on_unmatched_requests()) {
+            append_run(plan.unmatched_, {first, 1, registration.prefix_});
+        }
+    }
+
+    for (const auto& declaration : routes) {
+        const bool dynamic = validate_target(declaration);
+        const auto binding = bind_target(declaration, multi_worker);
+        for (const auto method : declaration.methods_.values()) {
+            auto& route = plan.routes_.emplace_back(route_entry::init_type{
+                .index_ = plan.routes_.size(),
+                .method_ = method,
+                .method_token_ = declaration.methods_.extension(),
+                .path_ = declaration.path_,
+                .endpoint_ = compile_endpoint(declaration.endpoint_),
+                .dynamic_ = dynamic,
+            });
+            plan.targets_.push_back(binding);
+            append_route_middlewares(route, declaration.modifiers_);
+        }
+    }
+
+    plan.static_root_ = std::move(static_root);
     if (configuration.error_handler_) {
         plan.error_handler_ = *configuration.error_handler_;
     }
@@ -181,131 +192,88 @@ detail::compiled_route_plan_ptr_type detail::router::compile(const app_configura
     }
     plan.prefix_error_handlers_ = configuration.prefix_error_handlers_;
     plan.prefix_not_found_handlers_ = configuration.prefix_not_found_handlers_;
-    for (const auto& route : plan.routes_) {
-        if (route.endpoint().tunnel() != nullptr) {
-            plan.connect_route_indices_.push_back(route.index());
-        }
-        if (route.method() == http_known_method::unknown) {
-            plan.extension_route_indices_.push_back(route.index());
-        }
-    }
-    build_extension_index();
-    build_static_index();
+    plan.static_routes_.build(plan.routes_);
     build_dynamic_routes();
     build_url_patterns();
-    return std::move(plan_);
 }
 
-detail::compiled_route_plan_ptr_type detail::compile_route_plan(const route_collection& routes, const app_configuration& configuration, bool multi_worker) {
-    router routes_value;
-    routes_value.declare_routes(routes, multi_worker);
-    return routes_value.compile(configuration);
+compiled_route_plan_ptr_type compile_route_plan(const app_configuration& configuration, std::shared_ptr<static_root_publisher_state> static_root, bool multi_worker) {
+    auto plan = std::make_unique<compiled_route_plan>();
+    route_plan_compiler(*plan).compile(configuration, std::move(static_root), multi_worker);
+    return plan;
 }
 
-void detail::router::register_endpoint(bool is_controller, std::size_t target_slot, inline_member_action member_action, http_known_method method, std::string_view method_token, std::string_view path, route_endpoint endpoint, std::span<const controller_middleware_descriptor> route_middlewares) {
-    if (!method_token.empty()) {
-        if (!is_valid_http_method_token(method_token)) {
-            throw std::invalid_argument("extension route method must be a valid HTTP method token");
+void static_route_index::build(std::span<const route_entry> routes) {
+    std::size_t count = 0;
+    for (const auto& route : routes) {
+        if (route.dynamic()) {
+            continue;
         }
-        if (classify_http_method(method_token) != http_known_method::unknown) {
-            throw std::invalid_argument("extension route method is a known method; register it with its typed route method");
+        if (route.path() == "*") {
+            if (connect_fallback_) {
+                throw std::invalid_argument("duplicate CONNECT route registration");
+            }
+            connect_fallback_ = &route;
+        } else {
+            ++count;
         }
     }
-    validate_route_target(method, method_token, path, endpoint);
-
-    auto& routes = plan_->routes_;
-    const auto* tunnel = endpoint.tunnel();
-    const bool dynamic = (tunnel == nullptr || !tunnel->protocol().empty()) && is_dynamic_path(path);
-    std::uint64_t hash = 0;
-    if (!dynamic) {
-        // Dynamic conflicts are checked where their canonical trie paths meet.
-        hash = route_table::route_hash(method, route_table::path_hash(tunnel == nullptr ? path : tunnel->protocol()));
-        if (!method_token.empty()) {
-            hash ^= route_table::path_hash(method_token);
-        }
-        for (std::size_t i = 0; i < route_hashes_.size(); ++i) {
-            if (route_hashes_[i] != hash) {
-                continue;
-            }
-            const auto& registered = routes[i];
-            if (registered.dynamic() || registered.method() != method || registered.method_token() != method_token) {
-                continue;
-            }
-            if (tunnel != nullptr) {
-                const auto* registered_tunnel = registered.endpoint().tunnel();
-                if (registered_tunnel != nullptr && registered_tunnel->protocol() == tunnel->protocol() && (tunnel->protocol().empty() ? registered.path() == path || http_authorities_equal(path, registered.path(), std::nullopt) : uri_paths_equivalent(registered.path(), path))) {
-                    throw std::invalid_argument("duplicate CONNECT route registration");
-                }
-            } else if (uri_paths_equivalent(registered.path(), path)) {
-                throw std::invalid_argument("duplicate route registration");
-            }
-        }
-    }
-
-    const auto index = routes.size();
-    auto& route = routes.emplace_back(route_entry::init_type{.index_ = index, .is_controller_ = is_controller, .target_slot_ = target_slot, .member_action_ = member_action, .method_ = method, .method_token_ = method_token, .path_ = path, .endpoint_ = std::move(endpoint), .dynamic_ = dynamic});
-    append_route_middlewares(route, route_middlewares);
-    route_hashes_.push_back(hash);
-}
-
-void detail::router::build_static_index() {
-    auto& plan = *plan_;
-    const auto is_indexed = [](const route_entry& route) {
-        return !route.dynamic() && route_table::is_routable_method(route.method());
-    };
-    const auto route_count = static_cast<std::size_t>(std::ranges::count_if(plan.routes_, is_indexed));
-    if (route_count == 0) {
+    if (count == 0) {
         return;
     }
-    if (route_count > plan.static_slots_.max_size() / 2) {
+    if (count > slots_.max_size() / 2) {
         throw std::length_error("too many static routes");
     }
 
-    plan.static_slots_.resize(std::bit_ceil(route_count * 2));
-    plan.static_slot_mask_ = plan.static_slots_.size() - 1;
-    for (const auto& route : plan.routes_) {
-        if (!is_indexed(route)) {
+    slots_.resize(std::bit_ceil(count * 2));
+    std::vector<const route_entry*> extensions;
+    for (const auto& route : routes) {
+        if (route.dynamic() || &route == connect_fallback_) {
             continue;
         }
-        const auto hash = route_hashes_[route.index()];
-        auto slot_index = static_cast<std::size_t>(hash) & plan.static_slot_mask_;
-        while (plan.static_slots_[slot_index].route_index_ != compiled_route_plan::no_route_index) {
-            slot_index = (slot_index + 1) & plan.static_slot_mask_;
+        const auto* tunnel = route.endpoint().tunnel();
+        const auto lookup = tunnel ? key::connect(tunnel->protocol(), route.path()) : key::path(route.method(), route.path(), path_hash(route.path()), route.method_token());
+        auto& candidate = slots_[probe(lookup)];
+        if (candidate.route_) {
+            throw std::invalid_argument(tunnel ? "duplicate CONNECT route registration" : "duplicate route registration");
         }
-        plan.static_slots_[slot_index] = {hash, route.index()};
-        plan.static_method_mask_ |= 1U << route_table::method_index(route.method());
+        candidate = {lookup.hash_, &route};
+        if (tunnel) {
+            has_static_connect_ = true;
+        } else if (route.method() == http_known_method::unknown) {
+            extensions.push_back(&route);
+        } else {
+            method_mask_ |= http_known_method_bit(route.method());
+        }
+    }
+    if (!extensions.empty()) {
+        build_extension_methods(extensions);
     }
 }
 
-void detail::router::build_extension_index() {
-    auto& plan = *plan_;
-    auto& indices = plan.extension_route_indices_;
-    std::ranges::sort(indices, [&plan](std::size_t left, std::size_t right) noexcept {
-        const auto order = compare_uri_paths(plan.routes_[left].path(), plan.routes_[right].path());
-        return order != 0 ? order < 0 : plan.routes_[left].method_token() < plan.routes_[right].method_token();
+void static_route_index::build_extension_methods(std::vector<const route_entry*>& extensions) {
+    std::ranges::sort(extensions, [](const route_entry* left, const route_entry* right) noexcept {
+        const auto order = compare_uri_paths(left->path(), right->path());
+        return order != 0 ? order < 0 : left->method_token() < right->method_token();
     });
-    plan.extension_methods_.reserve(indices.size());
-    for (std::size_t first = 0; first < indices.size();) {
-        const auto path = plan.routes_[indices[first]].path();
-        const auto offset = plan.extension_methods_.size();
-        auto last = first;
+    extension_methods_.reserve(extensions.size());
+    for (std::size_t first = 0; first < extensions.size();) {
+        const auto path = extensions[first]->path();
+        const auto offset = extension_methods_.size();
         do {
-            plan.extension_methods_.push_back(plan.routes_[indices[last]].method_token());
-            ++last;
-        } while (last < indices.size() && uri_paths_equivalent(plan.routes_[indices[last]].path(), path));
-        plan.extension_paths_.push_back({.path_ = path, .methods_ = std::span<const std::string_view>(plan.extension_methods_).subspan(offset)});
-        first = last;
+            extension_methods_.push_back(extensions[first++]->method_token());
+        } while (first < extensions.size() && uri_paths_equivalent(extensions[first]->path(), path));
+        extension_paths_.push_back({path, std::span<const std::string_view>(extension_methods_).subspan(offset)});
     }
-    std::ranges::sort(indices, [&plan](std::size_t left, std::size_t right) noexcept {
-        const auto& left_route = plan.routes_[left];
-        const auto& right_route = plan.routes_[right];
-        if (left_route.method_token() != right_route.method_token()) {
-            return left_route.method_token() < right_route.method_token();
-        }
-        return compare_uri_paths(left_route.path(), right_route.path()) < 0;
-    });
+    extension_tokens_ = extension_methods_;
+    std::ranges::sort(extension_tokens_);
+    const auto duplicates = std::ranges::unique(extension_tokens_);
+    extension_tokens_.erase(duplicates.begin(), duplicates.end());
 }
 
+}  // namespace ruvia::detail
+
+namespace ruvia {
 namespace {
 
 // How much of a route's request-path space one path-scoped middleware covers.
@@ -379,83 +347,64 @@ enum class middleware_scope_coverage : std::uint8_t {
 
 }  // namespace
 
-void detail::router::build_middleware_frames(std::span<const owned_middleware_descriptor> registrations) {
-    auto& plan = *plan_;
-    // Instances: the app-wide middlewares first (one each, shared by every
-    // route of a worker), then every route's own middlewares in registration
-    // order (one instance per route registration).
-    const auto global_count = registrations.size();
-    if (registrations.empty()) {
-        plan.middleware_instances_ = std::move(route_middleware_descriptors_);
+void detail::route_plan_compiler::append_run(middleware_chain& chain, middleware_run run) {
+    auto& runs = plan_.middleware_runs_;
+    chain.max_depth_ += run.count_;
+    if (chain.empty()) {
+        chain.offset_ = runs.size();
     } else {
-        plan.middleware_instances_.reserve(global_count + route_middleware_descriptors_.size());
-        for (const auto& registration : registrations) {
-            const auto& descriptor = registration.descriptor_;
-            plan.has_route_rate_limit_ = plan.has_route_rate_limit_ || descriptor.uses_route_rate_limit();
-            plan.middleware_instances_.push_back(descriptor);
-        }
-        for (auto& descriptor : route_middleware_descriptors_) {
-            plan.middleware_instances_.push_back(std::move(descriptor));
+        auto& last = runs.back();
+        if (last.first_ + last.count_ == run.first_ && last.prefix_ == run.prefix_) {
+            last.count_ += run.count_;
+            return;
         }
     }
-
-    const auto frame_capacity = plan.routes_.size() * global_count + plan.middleware_instances_.size();
-    plan.middleware_frame_instances_.reserve(frame_capacity);
-    plan.middleware_scopes_.reserve(frame_capacity);
-    for (auto& route : plan.routes_) {
-        // App-wide middleware runs before controller/route middleware on every
-        // matched route: each route's contiguous frame range starts with the
-        // shared global instances.
-        //
-        // A path-scoped registration (use_at) applies to the request paths
-        // under its prefix, decided here once per route against every path the
-        // route can match: a route entirely inside the scope gets an
-        // unconditional frame, a route entirely outside gets none, and only a
-        // route that serves paths on both sides (a parameter or wildcard facing
-        // the prefix) keeps the frame with its scope for a dispatch-time check.
-        const auto offset = plan.middleware_frame_instances_.size();
-        bool conditional_middleware = false;
-        for (std::size_t i = 0; i < global_count; ++i) {
-            const std::string_view scope = registrations[i].prefix_;
-            const auto coverage = route_scope_coverage(route.path(), route.dynamic(), scope);
-            if (coverage == middleware_scope_coverage::none) {
-                continue;
-            }
-            const auto conditional = coverage == middleware_scope_coverage::partial;
-            conditional_middleware = conditional_middleware || conditional;
-            plan.middleware_frame_instances_.push_back(i);
-            plan.middleware_scopes_.push_back(conditional ? scope : std::string_view{});
-        }
-        const auto range = route_middleware_ranges_[route.index()];
-        for (std::size_t i = 0; i < range.count_; ++i) {
-            plan.middleware_frame_instances_.push_back(global_count + range.offset_ + i);
-            plan.middleware_scopes_.emplace_back();
-        }
-        route.middleware_offset_ = offset;
-        route.middleware_count_ = plan.middleware_frame_instances_.size() - offset;
-        route.conditional_middleware_ = conditional_middleware;
-    }
-
-    // The unmatched-request block, appended once after every route's range so
-    // it stays contiguous and no route can accidentally include it.
-    plan.unmatched_middleware_offset_ = plan.middleware_frame_instances_.size();
-    bool unmatched_conditional = false;
-    for (std::size_t i = 0; i < global_count; ++i) {
-        if (plan.middleware_instances_[i].runs_on_unmatched_requests()) {
-            const std::string_view scope = registrations[i].prefix_;
-            unmatched_conditional = unmatched_conditional || !scope.empty();
-            plan.middleware_frame_instances_.push_back(i);
-            plan.middleware_scopes_.push_back(scope);
-        }
-    }
-    plan.unmatched_middleware_count_ = plan.middleware_frame_instances_.size() - plan.unmatched_middleware_offset_;
-    plan.unmatched_conditional_middleware_ = unmatched_conditional;
+    runs.push_back(run);
+    ++chain.count_;
 }
 
-void detail::router::build_url_patterns() {
-    auto& patterns = plan_->url_patterns_;
-    patterns.reserve(plan_->routes_.size());
-    for (const auto& route : plan_->routes_) {
+void detail::route_plan_compiler::append_route_middlewares(route_entry& route, std::span<const staged_route_modifier> modifiers) {
+    for (auto run : host_runs_) {
+        const auto coverage = route_scope_coverage(route.path(), route.dynamic(), run.prefix_);
+        if (coverage == middleware_scope_coverage::none) {
+            continue;
+        }
+        if (coverage == middleware_scope_coverage::full) {
+            run.prefix_ = {};
+        }
+        append_run(route.middleware_, run);
+    }
+
+    const auto first = plan_.middleware_instances_.size();
+    for (const auto& modifier : modifiers) {
+        if (const auto* rule = std::get_if<std::shared_ptr<const route_param_predicate>>(&modifier)) {
+            if (!route.dynamic()) {
+                throw std::invalid_argument("where requires a dynamic route");
+            }
+            route.predicates_.push_back({rule->get()});
+            continue;
+        }
+        std::size_t limit;
+        if (const auto* definition = std::get_if<middleware_definition>(&modifier)) {
+            plan_.has_route_rate_limit_ = plan_.has_route_rate_limit_ || definition->uses_route_rate_limit();
+            plan_.middleware_instances_.push_back(definition);
+            limit = definition->request_body_limit();
+        } else {
+            limit = std::get<std::size_t>(modifier);
+        }
+        if (limit != 0 && (route.max_request_body_bytes_ == 0 || limit < route.max_request_body_bytes_)) {
+            route.max_request_body_bytes_ = limit;
+        }
+    }
+    if (const auto count = plan_.middleware_instances_.size() - first; count != 0) {
+        append_run(route.middleware_, {first, count});
+    }
+}
+
+void detail::route_plan_compiler::build_url_patterns() {
+    auto& patterns = plan_.url_patterns_;
+    patterns.reserve(plan_.routes_.size());
+    for (const auto& route : plan_.routes_) {
         const auto* tunnel = route.endpoint().tunnel();
         if (tunnel != nullptr && tunnel->protocol().empty()) {
             continue;
@@ -516,9 +465,8 @@ void sort_dynamic_node(node_type& node_value) {
 
 }  // namespace
 
-void detail::router::build_dynamic_routes() {
-    auto& plan = *plan_;
-    plan.connect_protocols_.reserve(plan.connect_route_indices_.size());
+void detail::route_plan_compiler::build_dynamic_routes() {
+    auto& plan = plan_;
 
     std::size_t dynamic_node_capacity = 0;
     std::size_t param_name_capacity = 0;
@@ -546,11 +494,11 @@ void detail::router::build_dynamic_routes() {
             }
             insert_dynamic(found->root_, route);
         } else {
-            const auto method = route_table::method_index(route.method());
-            plan.dynamic_method_mask_ |= 1U << method;
-            insert_dynamic(plan.dynamic_roots_[method], route);
+            plan.dynamic_method_mask_ |= http_known_method_bit(route.method());
+            insert_dynamic(plan.dynamic_roots_[static_cast<std::size_t>(route.method())], route);
         }
     }
+    std::ranges::sort(plan.connect_protocols_, {}, &compiled_route_plan::connect_protocol_index_type::protocol_);
     for (auto& protocol : plan.connect_protocols_) {
         sort_dynamic_node(protocol.root_);
     }
@@ -559,7 +507,7 @@ void detail::router::build_dynamic_routes() {
     }
 }
 
-bool detail::router::is_dynamic_path(std::string_view path) noexcept {
+bool detail::route_plan_compiler::is_dynamic_path(std::string_view path) noexcept {
     while (!path.empty()) {
         std::string_view segment;
         std::string_view rest;
@@ -575,8 +523,8 @@ bool detail::router::is_dynamic_path(std::string_view path) noexcept {
     return false;
 }
 
-void detail::router::append_dynamic_param_name(route_entry& route, std::string_view name) {
-    auto& names_storage = plan_->param_names_;
+void detail::route_plan_compiler::append_dynamic_param_name(route_entry& route, std::string_view name) {
+    auto& names_storage = plan_.param_names_;
     const auto names = route.param_names();
     if (names.size() >= max_route_params) {
         throw std::invalid_argument("route has too many parameters");
@@ -587,10 +535,10 @@ void detail::router::append_dynamic_param_name(route_entry& route, std::string_v
     route.param_names_ = std::span<const std::string_view>(names_storage.data() + offset, names.size() + 1);
 }
 
-void detail::router::insert_dynamic(compiled_route_plan::dynamic_node_type& root, route_entry& route) {
+void detail::route_plan_compiler::insert_dynamic(compiled_route_plan::dynamic_node_type& root, route_entry& route) {
     auto path = route.path();
     auto* node_value = &root;
-    auto& plan = *plan_;
+    auto& plan = plan_;
 
     // All entries have their final addresses. Bind names to capture slots once,
     // not on each request, and keep equal-shape predicates at the same leaf.

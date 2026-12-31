@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
@@ -13,14 +14,17 @@
 #include <utility>
 #include <vector>
 
-#include "ruvia/detail/indexed_waiter_directory.h"
+#include "data/connection_startup.h"
+#include "data/slot_pool.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
-#include "data/slot_pool.h"
+#include "ruvia/pool_lease.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/task_group.h"
-#include "ruvia/worker_wait.h"
+#include "ruvia/wait_result.h"
+#include "ruvia/worker_cancellation.h"
+#include "ruvia/worker_timer.h"
 
 namespace ruvia::detail {
 
@@ -43,6 +47,10 @@ public:
         nodes_.assign(slot_count, slot_node{});
         bucket_heads_.fill(unlinked);
         nonempty_mask_ = 0;
+    }
+
+    [[nodiscard]] bool enabled() const noexcept {
+        return !nodes_.empty();
     }
 
     // Updates a slot's shareability and current load (pending + reserved).
@@ -125,328 +133,244 @@ private:
     std::uint64_t nonempty_mask_{0};
 };
 
-// Intrusive FIFO queue for exclusive or shared admission waiters paired with
-// arrival-order barrier queries.
-template <typename node_type, node_type* node_type::* prev_member, node_type* node_type::* next_member>
-class intrusive_admission_fifo final {
+// A shared command and an exclusive acquire occupy the same lease FIFO.
+// Only the head may leave for room on an existing connection. The driver
+// reserves that room synchronously; founding a new group runs on the caller's
+// frame, never recursively inside another command's release().
+template <typename member_type, typename event_type, std::size_t max_depth>
+class pipeline_admission final {
 public:
-    void push_back(node_type& node) noexcept {
-        node.*prev_member = tail_;
-        node.*next_member = nullptr;
-        if (tail_ != nullptr) {
-            tail_->*next_member = &node;
-        } else {
-            head_ = &node;
+    explicit pipeline_admission(slot_pool& slots RUVIA_LIFETIMEBOUND, bool sharing = true) :
+        slots_(slots) {
+        if (sharing) {
+            load_.resize(slots.slot_count_);
         }
-        tail_ = &node;
     }
+    pipeline_admission(const pipeline_admission&) = delete;
+    pipeline_admission& operator=(const pipeline_admission&) = delete;
 
-    void erase(node_type& node) noexcept {
-        node_type* const prev = node.*prev_member;
-        node_type* const next = node.*next_member;
-        if (prev != nullptr) {
-            prev->*next_member = next;
-        } else if (head_ == &node) {
-            head_ = next;
+    [[nodiscard]] slot_pool::acquire_awaiter acquire(const operation_deadline& timeout, std::optional<operation_timeout> acquire_timeout, stop_token stop) & RUVIA_LIFETIMEBOUND {
+        auto operation = slots_.scheduler_.acquire({.timeout_ = timeout.constrained_by(acquire_timeout).timeout(), .stop_token_ = std::move(stop)});
+        if (load_.enabled()) {
+            operation.set_on_leave(function_ref<void() noexcept>::from_member<&pipeline_admission::dispatch>(*this));
         }
-        if (next != nullptr) {
-            next->*prev_member = prev;
-        } else if (tail_ == &node) {
-            tail_ = prev;
-        }
-        node.*prev_member = nullptr;
-        node.*next_member = nullptr;
+        return slot_pool::acquire_awaiter(slots_, std::move(operation));
     }
 
-    [[nodiscard]] node_type* front() const noexcept {
-        return head_;
-    }
+    // One registration covers both admission and the active flight.
+    // The driver supplies join() and cancel_active() for its protocol only.
+    class request : public pool_lease_waiter {
+        friend class pipeline_admission;
 
-    [[nodiscard]] bool empty() const noexcept {
-        return head_ == nullptr;
-    }
-
-private:
-    node_type* head_{nullptr};
-    node_type* tail_{nullptr};
-};
-
-// Arrival-order fairness gate shared by worker-local SQL and Redis pools that
-// multiplex shared pipelined commands alongside exclusive slot leases. Every
-// arriving shared or exclusive caller receives a monotonic arrival stamp; a
-// shared command may join or take a free slot only while no uncancelled older
-// exclusive waiter is queued in the lease scheduler.
-class exclusive_admission_gate final {
-public:
-    using leave_callback_type = void (*)(void*) noexcept;
-
-    exclusive_admission_gate(void* owner, leave_callback_type on_leave) noexcept :
-        owner_(owner),
-        on_leave_(on_leave) {}
-
-    exclusive_admission_gate(const exclusive_admission_gate&) = delete;
-    exclusive_admission_gate& operator=(const exclusive_admission_gate&) = delete;
-    exclusive_admission_gate(exclusive_admission_gate&&) = delete;
-    exclusive_admission_gate& operator=(exclusive_admission_gate&&) = delete;
-
-    [[nodiscard]] std::uint64_t next_arrival() noexcept {
-        return ++arrivals_;
-    }
-
-    // The arrival of the oldest caller still waiting for a lease, if any. One
-    // whose stop was requested no longer counts: the lease scheduler drops it
-    // at once, while the resumption that unlists it may come a turn later.
-    [[nodiscard]] std::optional<std::uint64_t> oldest_exclusive_arrival() const noexcept {
-        for (const auto* waiting = exclusive_waits_.front(); waiting != nullptr; waiting = waiting->next_) {
-            if (!waiting->stop_.stop_requested()) {
-                return waiting->arrival_;
-            }
-        }
-        return std::nullopt;
-    }
-
-    [[nodiscard]] bool may_share(std::uint64_t arrival) const noexcept {
-        const auto oldest = oldest_exclusive_arrival();
-        return !oldest.has_value() || arrival < *oldest;
-    }
-
-    // A caller waiting for a lease, listed in arrival order while queued in
-    // the lease scheduler and unlinked immediately upon resolution.
-    class exclusive_wait final {
     public:
-        exclusive_wait(exclusive_admission_gate& gate RUVIA_LIFETIMEBOUND, const stop_token& stop RUVIA_LIFETIMEBOUND) noexcept :
-            gate_(gate),
-            stop_(stop),
-            arrival_(gate.next_arrival()) {}
-        exclusive_wait(const exclusive_wait&) = delete;
-        exclusive_wait& operator=(const exclusive_wait&) = delete;
-        ~exclusive_wait() {
-            leave();
+        struct wait final {
+            request& member_;
+
+            [[nodiscard]] bool await_ready() const noexcept {
+                return member_.event_ != event_type::none;
+            }
+            void operator&() const = delete;
+            void await_suspend(std::coroutine_handle<> continuation) noexcept {
+                member_.continuation_ = continuation;
+            }
+            [[nodiscard]] event_type await_resume() noexcept {
+                return member_.take_event();
+            }
+        };
+
+        [[nodiscard]] event_type take_event() noexcept {
+            return std::exchange(event_, event_type::none);
+        }
+        void settle(event_type event) noexcept {
+            event_ = event;
+            if (auto continuation = std::exchange(continuation_, {})) {
+                (void)admission_.slots_.worker().defer_resume(continuation);
+            }
+        }
+        [[nodiscard]] bool stopped() const noexcept {
+            return stop_.stop_requested();
         }
 
-        void enter() noexcept {
-            if (!queued_) {
-                gate_.exclusive_waits_.push_back(*this);
+        void admit(const operation_deadline& deadline) {
+            if (!admission_.slots_.worker().is_current()) {
+                throw std::logic_error("pipeline admission must run on its bound worker");
+            }
+            deadline_ = deadline.deadline();
+            if (stop_.has_state()) {
+                cancellation_.arm(admission_.slots_.worker(), stop_, function_ref<void() noexcept>::from_member<&request::cancel>(*this));
+            }
+            // Registration can deliver a stop inline. An older exclusive
+            // waiter can also have expired before its timer was dispatched.
+            admission_.dispatch();
+            if (try_admit()) {
+                return;
+            }
+            auto& scheduler = admission_.slots_.scheduler_;
+            if (!pool_lease_access::prepare(scheduler)) {
+                resolve(wait_result<pool_lease>::from_status(wait_status::worker_stopping));
+                return;
+            }
+            if (deadline_ && !timer_.schedule(scheduler.worker(), *deadline_, [this](worker_timer_status status) noexcept {
+                end_wait(status == worker_timer_status::expired ? wait_status::timed_out : wait_status::worker_stopping);
+            })) {
+                resolve(wait_result<pool_lease>::from_status(wait_status::worker_stopping));
+                return;
+            }
+            // Lazy queue setup and arming may allocate and reenter the pool.
+            // Nothing can fail between the final recheck and linking.
+            if (!try_admit() && !pool_lease_access::enqueue(scheduler, *this)) {
+                resolve(wait_result<pool_lease>::from_status(wait_status::worker_stopping));
             }
         }
 
-        void leave() noexcept {
-            if (gate_.exclusive_waits_.remove(*this)) {
-                gate_.notify_leave();
+        [[nodiscard]] std::optional<wait_status> wait_ended() const noexcept {
+            if (stopped()) {
+                return wait_status::cancelled;
+            }
+            if (deadline_ && *deadline_ <= std::chrono::steady_clock::now()) {
+                return wait_status::timed_out;
+            }
+            return std::nullopt;
+        }
+        void resolve(wait_result<pool_lease> result) noexcept {
+            timer_.cancel();
+            switch (result.status()) {
+                case wait_status::value:
+                    lease_.emplace(std::move(result).take_value());
+                    slot_ = lease_->slot();
+                    settle(event_type::leased);
+                    return;
+                case wait_status::cancelled:
+                    settle(event_type::cancelled);
+                    return;
+                case wait_status::timed_out:
+                    settle(event_type::acquire_timed_out);
+                    return;
+                case wait_status::closed:
+                case wait_status::worker_stopping:
+                    settle(event_type::closing);
+                    return;
+            }
+        }
+
+        // Only a founder receives a physical grant. Followers borrow the
+        // group's index and cannot return its lease.
+        std::optional<pool_lease> lease_;
+        std::size_t slot_{0};
+        event_type event_{event_type::none};
+        std::exception_ptr failure_{};
+        std::optional<std::chrono::steady_clock::time_point> deadline_{};
+        worker_timer_registration timer_;
+
+    protected:
+        request(pipeline_admission& admission, const stop_token& stop) noexcept :
+            pool_lease_waiter(std::in_place_type<request>),
+            admission_(admission),
+            stop_(stop) {}
+        ~request() = default;
+
+        // Unregister before the driver releases any resource that can admit
+        // another command. No posted stop can address a later occupant.
+        void retire() noexcept {
+            cancellation_.reset();
+            timer_.cancel();
+            if (queued_) {
+                (void)pool_lease_access::remove(admission_.slots_.scheduler_, *this);
             }
         }
 
     private:
-        friend class exclusive_admission_gate;
-        friend class intrusive_waiter_fifo<exclusive_wait>;
+        void cancel() noexcept {
+            if (queued_) {
+                end_wait(wait_status::cancelled);
+            } else {
+                static_cast<member_type&>(*this).cancel_active();
+            }
+        }
 
-        exclusive_admission_gate& gate_;
+        void end_wait(wait_status status) noexcept {
+            if (pool_lease_access::remove(admission_.slots_.scheduler_, *this)) {
+                resolve(wait_result<pool_lease>::from_status(status));
+            }
+        }
+
+        [[nodiscard]] bool try_admit() noexcept {
+            auto& scheduler = admission_.slots_.scheduler_;
+            if (scheduler.closed()) {
+                resolve(wait_result<pool_lease>::from_status(wait_status::closed));
+            } else if (const auto status = wait_ended()) {
+                resolve(wait_result<pool_lease>::from_status(*status));
+            } else if (pool_lease_access::waiting(scheduler)) {
+                return false;
+            } else if (auto lease = scheduler.try_acquire()) {
+                resolve(wait_result<pool_lease>::from_value(std::move(*lease)));
+            } else if (const auto shared = admission_.load_.roomiest_slot()) {
+                share(*shared);
+            } else {
+                return false;
+            }
+            return true;
+        }
+
+        void share(std::size_t slot) noexcept {
+            timer_.cancel();
+            slot_ = slot;
+            static_cast<member_type&>(*this).join();
+        }
+
+        pipeline_admission& admission_;
         const stop_token& stop_;
-        std::uint64_t arrival_;
-        exclusive_wait* previous_{nullptr};
-        exclusive_wait* next_{nullptr};
-        bool queued_{false};
+        std::coroutine_handle<> continuation_{};
+        worker_cancellation_registration cancellation_;
     };
 
-    template <typename slot_pool_type>
-    class acquire_awaiter final {
-    public:
-        acquire_awaiter(
-            exclusive_admission_gate& gate RUVIA_LIFETIMEBOUND,
-            slot_pool_type& slots RUVIA_LIFETIMEBOUND,
-            const operation_deadline& timeout,
-            std::optional<operation_timeout> acquire_timeout,
-            const stop_token& stop RUVIA_LIFETIMEBOUND) :
-            waiting_(gate, stop),
-            acquire_(slots.acquire(timeout, acquire_timeout, stop)) {}
-        acquire_awaiter(const acquire_awaiter&) = delete;
-        acquire_awaiter& operator=(const acquire_awaiter&) = delete;
-        void operator&() const = delete;
-
-        [[nodiscard]] bool await_ready() {
-            return acquire_.await_ready();
+    void dispatch() noexcept {
+        // Expiring an exclusive head invokes its leave callback synchronously.
+        // The outer loop rechecks both capacity and the next live head.
+        if (dispatching_ || !pool_lease_access::waiting(slots_.scheduler_)) {
+            return;
         }
-        [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
-            waiting_.enter();
-            acquire_.template set_on_leave<&exclusive_wait::leave>(waiting_);
-            try {
-                if (!acquire_.await_suspend(continuation)) {
-                    waiting_.leave();
-                    return false;
-                }
-                return true;
-            } catch (...) {
-                waiting_.leave();
-                throw;
+        dispatching_ = true;
+        while (const auto slot = load_.roomiest_slot()) {
+            auto* member = pool_lease_access::take_front<request>(slots_.scheduler_);
+            if (!member) {
+                break;
             }
+            member->share(*slot);
         }
-        [[nodiscard]] std::size_t await_resume() {
-            return acquire_.await_resume();
-        }
-
-    private:
-        exclusive_wait waiting_;
-        typename slot_pool_type::acquire_awaiter acquire_;
-    };
-
-    template <typename slot_pool_type>
-    [[nodiscard]] acquire_awaiter<slot_pool_type> acquire(
-        slot_pool_type& slots RUVIA_LIFETIMEBOUND,
-        const operation_deadline& timeout,
-        std::optional<operation_timeout> acquire_timeout,
-        const stop_token& stop RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND {
-        return acquire_awaiter<slot_pool_type>(*this, slots, timeout, acquire_timeout, stop);
+        dispatching_ = false;
     }
-    template <typename slot_pool_type>
-    acquire_awaiter<slot_pool_type> acquire(slot_pool_type&, const operation_deadline&, std::optional<operation_timeout>, stop_token&&) & = delete;
-    template <typename slot_pool_type>
-    acquire_awaiter<slot_pool_type> acquire(slot_pool_type&, const operation_deadline&, std::optional<operation_timeout>, const stop_token&) && = delete;
+
+    pipeline_load_buckets<max_depth> load_;
 
 private:
-    void notify_leave() noexcept {
-        if (on_leave_ != nullptr) {
-            on_leave_(owner_);
-        }
-    }
-
-    void* owner_{nullptr};
-    leave_callback_type on_leave_{nullptr};
-    std::uint64_t arrivals_{0};
-    intrusive_waiter_fifo<exclusive_wait> exclusive_waits_;
+    slot_pool& slots_;
+    bool dispatching_{false};
 };
 
-inline constexpr std::size_t max_concurrent_slot_connects = 8;
-
-// Connects all `slot_count` slots of a worker-local pool with bounded
-// concurrency (`max_concurrent_slot_connects`), cancelling sibling attempts
-// on the first failure or user stop and closing all slots before rethrowing.
-template <
-    slot_pool_policy policy_type,
-    typename connect_slot_fn,
-    typename close_all_fn,
-    typename throw_timeout_fn>
-[[nodiscard]] task<void> connect_slots_concurrently(
-    typename policy_type::owner_type& owner,
-    slot_pool<policy_type>& slots,
-    std::size_t slot_count,
-    operation_deadline deadline,
-    stop_token user_stop,
-    connect_slot_fn connect_slot,
-    close_all_fn close_all,
-    throw_timeout_fn throw_timeout) {
-    if (slot_count == 0) {
-        co_return;
-    }
-    if (!slots.worker().is_current()) {
-        throw std::logic_error("worker cancellation registration must run on its bound worker");
-    }
-    if (slots.closing()) {
-        policy_type::throw_aborted(owner, pool_slot_abort_reason::closing);
-    }
-    if (user_stop.stop_requested()) {
-        policy_type::throw_aborted(owner, pool_slot_abort_reason::cancelled);
-    }
-    if (deadline.expired()) {
-        throw_timeout();
-    }
-    if (slot_count == 1) {
-        try {
-            typename slot_pool<policy_type>::cancellation_guard cancellation(slots, 0, user_stop);
-            slots.throw_if_aborted(0);
-            co_await connect_slot(std::size_t{0}, deadline);
-            slots.throw_if_aborted(0);
-        } catch (...) {
-            close_all();
-            if (slots.closing()) {
-                policy_type::throw_aborted(owner, pool_slot_abort_reason::closing);
-            }
-            if (user_stop.stop_requested()) {
-                policy_type::throw_aborted(owner, pool_slot_abort_reason::cancelled);
-            }
-            throw;
-        }
-        co_return;
-    }
-
-    const std::size_t worker_count = (std::min)(slot_count, max_concurrent_slot_connects);
-    stop_source startup_cancel;
-    const stop_token shared_stop = startup_cancel.token();
-    stop_registration user_stop_link;
-    if (user_stop.stoppable()) {
-        user_stop.register_callback(user_stop_link, [&startup_cancel]() noexcept {
-            (void)startup_cancel.request_stop();
-        });
-    }
-
-    std::size_t next_slot = 0;
-    std::exception_ptr first_failure;
-    const auto connect_worker = [](
-                                    slot_pool<policy_type>& pool_slots,
-                                    std::size_t total_slots,
-                                    std::size_t& slot_cursor,
-                                    std::exception_ptr& failure_out,
-                                    stop_source& stop_out,
-                                    const stop_token& linked_stop,
-                                    const operation_deadline& connect_deadline,
-                                    const connect_slot_fn& connect_fn,
-                                    const throw_timeout_fn& timeout_fn) -> task<void> {
-        while (failure_out == nullptr && !linked_stop.stop_requested()) {
-            const std::size_t slot = slot_cursor++;
-            if (slot >= total_slots) {
-                break;
-            }
-            try {
-                typename slot_pool<policy_type>::cancellation_guard cancellation(pool_slots, slot, linked_stop);
-                pool_slots.throw_if_aborted(slot);
-                if (connect_deadline.expired()) {
-                    timeout_fn();
-                }
-                co_await connect_fn(slot, connect_deadline);
-                pool_slots.throw_if_aborted(slot);
-            } catch (...) {
-                pool_slots.reset_abort(slot);
-                if (failure_out == nullptr) {
-                    failure_out = std::current_exception();
-                }
-                (void)stop_out.request_stop();
-                break;
-            }
-        }
-    };
-
-    task_group connect_tasks(slots.worker());
-    try {
-        for (std::size_t worker_idx = 0; worker_idx < worker_count; ++worker_idx) {
-            if (first_failure != nullptr || shared_stop.stop_requested()) {
-                break;
-            }
-            connect_tasks.spawn(connect_worker(slots, slot_count, next_slot, first_failure, startup_cancel, shared_stop, deadline, connect_slot, throw_timeout));
-        }
-    } catch (...) {
-        if (first_failure == nullptr) {
-            first_failure = std::current_exception();
-        }
-        (void)startup_cancel.request_stop();
-    }
-    try {
-        co_await connect_tasks.join();
-    } catch (...) {
-        if (first_failure == nullptr) {
-            first_failure = std::current_exception();
-        }
-    }
-    user_stop_link.reset();
-
-    if (first_failure != nullptr || slots.closing() || user_stop.stop_requested()) {
-        close_all();
+// Each slot owns its cancellation registration for exactly one open. The
+// enclosing batch joins all opens before disconnecting or reusing the slots.
+template <typename connect_slot_fn, typename close_all_fn, typename throw_timeout_fn>
+[[nodiscard]] task<void> connect_slots_concurrently(slot_pool& slots, std::size_t slot_count, operation_deadline deadline, stop_token user_stop, connect_slot_fn connect_slot, close_all_fn close_all, throw_timeout_fn throw_timeout) {
+    return connect_batch<max_concurrent_slot_connects>(slots.worker(), slot_count, {.timeout_ = deadline.timeout(), .stop_token_ = std::move(user_stop)},
+        [&slots, connect_slot](std::size_t slot, const operation_deadline& timeout, const stop_token& stop) -> task<void> {
+        slot_pool::cancellation_guard cancellation(slots, slot, stop);
+        slots.throw_if_aborted(slot);
+        co_await connect_slot(slot, timeout);
+        slots.throw_if_aborted(slot);
+    },
+        [&slots, throw_timeout](const stop_token& stop, const operation_deadline& timeout) {
         if (slots.closing()) {
-            policy_type::throw_aborted(owner, pool_slot_abort_reason::closing);
+            slots.throw_aborted(pool_slot_abort_reason::closing);
         }
-        if (user_stop.stop_requested()) {
-            policy_type::throw_aborted(owner, pool_slot_abort_reason::cancelled);
+        if (stop.stop_requested()) {
+            slots.throw_aborted(pool_slot_abort_reason::cancelled);
         }
-        std::rethrow_exception(first_failure);
-    }
+        if (timeout.expired()) {
+            throw_timeout();
+        }
+    },
+        std::move(close_all));
 }
 
 }  // namespace ruvia::detail

@@ -56,7 +56,7 @@ http3_connection::impl::impl(const detail::http3_engine_options& options, const 
     enable_connect_protocol_(options.enable_connect_protocol_),
     receive_origin_advertisements_(options.receive_origin_advertisements_),
     own_data_events_(codec.own_data_events_),
-    raw_header_inspector_(role_, local_settings_, observers_, memory_, memory_table_) {
+    raw_header_inspector_(role_, local_settings_, observers_, receive_origin_advertisements_, memory_, memory_table_) {
     static const nghttp3_callbacks callbacks = [] {
         nghttp3_callbacks value{};
         value.acked_stream_data = acked_stream_data_callback;
@@ -72,8 +72,6 @@ http3_connection::impl::impl(const detail::http3_engine_options& options, const 
         value.end_stream = end_stream_callback;
         value.reset_stream = reset_stream_callback;
         value.shutdown = shutdown_callback;
-        value.recv_origin = recv_origin_callback;
-        value.end_origin = end_origin_callback;
         value.stream_close2 = stream_close_callback;
         value.recv_settings2 = recv_settings_callback;
         return value;
@@ -106,7 +104,7 @@ http3_connection::impl::impl(const detail::http3_engine_options& options, const 
     connection_.reset(raw_connection);
     nghttp3_conn_set_max_concurrent_streams(connection_.get(), local_settings_.max_concurrent_streams_);
     if (role_ == http_connection_role::server) {
-        nghttp3_conn_set_max_client_streams_bidi(connection_.get(), options.initial_client_stream_limit_);
+        extend_client_stream_limit(options.initial_client_stream_limit_);
     }
 }
 
@@ -352,29 +350,83 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
     if (!native_id) {
         return {.status_ = http3_transport_status::invalid_state};
     }
+    const bool fin = http_stream_ends(end_stream);
     int inspector_error = 0;
+    nghttp3_ssize result = 0;
+    std::size_t credit = 0;
     try {
-        const auto* existing = (*native_id & 3) == 0 ? impl_->find_stream(*native_id) : nullptr;
-        const bool track_bidi = impl_->role_ == http_connection_role::server || existing != nullptr;
-        const bool read_aborted = existing != nullptr && existing->message_.read_aborted();
-        inspector_error = impl_->raw_header_inspector_.inspect_stream(*native_id, bytes, track_bidi, read_aborted);
+        do {
+            detail::http3_raw_header_inspector::stream_input input;
+            auto* existing = (*native_id & 3) == 0 ? impl_->find_stream(*native_id) : nullptr;
+            const bool track_bidi = impl_->role_ == http_connection_role::server || existing != nullptr;
+            const bool read_aborted = existing != nullptr && existing->message_.read_aborted();
+            inspector_error = impl_->raw_header_inspector_.inspect_stream(*native_id, bytes, track_bidi, read_aborted, input);
+            // RFC 9114 §6.2 permits FIN before a complete stream type.
+            if (fin && (*native_id & 2) != 0 && impl_->raw_header_inspector_.incomplete_stream_type(*native_id)) {
+                return {.credit_bytes_ = bytes.size()};
+            }
+            // Do not let nghttp3 downgrade a field budget violation to a stream reset.
+            if (inspector_error == NGHTTP3_ERR_H3_EXCESSIVE_LOAD) {
+                return impl_->fail(inspector_error);
+            }
+            auto chunk = bytes.first(bytes.size() - input.trailing_bytes_);
+            bytes = bytes.last(input.trailing_bytes_);
+            // Defer the last length byte and partial push ID until the ID arrives.
+            // Resuming always fails; replay it for native frame-order checks.
+            if (input.resume_) {
+                chunk = {&*input.resume_, 1};
+            } else if (input.deferred_bytes_ != 0) {
+                chunk = chunk.first(chunk.size() - input.deferred_bytes_);
+                credit += input.deferred_bytes_;
+            }
+            // RFC 9114 §§4.1, 4.1.2: FIN is not an unexpected frame.
+            // Let nghttp3 check the frames, but keep a missing request or
+            // final response (even after 1xx) local to the request stream.
+            const bool at_fin = fin && bytes.empty();
+            const bool missing_head = at_fin && track_bidi && !read_aborted && impl_->raw_header_inspector_.fin_before_final_headers(*native_id);
+            auto* incomplete = missing_head ? (existing ? existing : &impl_->ensure_stream(*native_id)) : nullptr;
+            const detail::scoped_value_guard input_scope(impl_->input_stream_id_, std::optional<std::int64_t>(*native_id));
+            result = nghttp3_conn_read_stream2(impl_->connection_.get(), *native_id, reinterpret_cast<const std::uint8_t*>(chunk.data()), chunk.size(), at_fin && !incomplete ? 1 : 0, ts_nanoseconds);
+            impl_->rethrow_callback_error();
+            if (result < 0 || inspector_error < 0) {
+                break;
+            }
+            credit += static_cast<std::size_t>(result);
+            if (incomplete) {
+                const auto error = impl_->role_ == http_connection_role::server ? http3_error_code::request_incomplete : http3_error_code::message_error;
+                impl_->reject_received_message(*incomplete, error, true);
+            }
+            if (input.origin_) {
+                impl_->events_.push(http3_event(std::move(*input.origin_)));
+            }
+        } while (!bytes.empty());
     } catch (...) {
         (void)impl_->fail(http3_error_code::internal_error);
         throw;
     }
-    // Do not let nghttp3 downgrade a local field budget violation to a
-    // stream reset, or publish the oversized section on the callback path.
-    if (inspector_error == NGHTTP3_ERR_H3_EXCESSIVE_LOAD) {
-        return impl_->fail(inspector_error);
+    // A FIN can coincide with the last byte of a critical stream type or
+    // cut short a frame type. nghttp3 misses the former and generalizes the latter.
+    if (fin && (result >= 0 || result == NGHTTP3_ERR_H3_GENERAL_PROTOCOL_ERROR)) {
+        if (const auto error = impl_->raw_header_inspector_.inspect_fin(*native_id); error < 0) {
+            return impl_->fail(error);
+        }
     }
-    nghttp3_ssize result = 0;
-    {
-        const detail::scoped_value_guard input_scope(impl_->input_stream_id_, std::optional<std::int64_t>(*native_id));
-        result = nghttp3_conn_read_stream2(impl_->connection_.get(), *native_id, reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size(), http_stream_ends(end_stream) ? 1 : 0, ts_nanoseconds);
-    }
-    impl_->rethrow_callback_error();
     if (result < 0) {
         impl_->throw_if_no_memory(static_cast<int>(result));
+        // nghttp3 treats every push priority update as an unknown push ID,
+        // even with a forbidden sender or missing ID (RFC 9218 §7.2).
+        if (result == NGHTTP3_ERR_H3_ID_ERROR && (inspector_error == NGHTTP3_ERR_H3_FRAME_UNEXPECTED || inspector_error == NGHTTP3_ERR_H3_FRAME_ERROR)) {
+            return impl_->fail(inspector_error);
+        }
+        // nghttp3 rejects all push. Preserve the more specific wire cause
+        // except on a connected stream, where the frame itself is forbidden.
+        if ((result == NGHTTP3_ERR_H3_FRAME_UNEXPECTED || result == NGHTTP3_ERR_H3_STREAM_CREATION_ERROR) &&
+            (inspector_error == NGHTTP3_ERR_H3_ID_ERROR || inspector_error == NGHTTP3_ERR_H3_FRAME_ERROR)) {
+            const auto* stream = impl_->find_stream(*native_id);
+            if (!stream || !stream->message_.tunnel_established()) {
+                return impl_->fail(inspector_error);
+            }
+        }
         return impl_->fail(static_cast<int>(result));
     }
     if (inspector_error < 0) {
@@ -390,7 +442,7 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
     if (const auto reply = impl_->reply_to_goaway(); reply.status_ != http3_transport_status::accepted) {
         return reply;
     }
-    return {.credit_bytes_ = static_cast<std::size_t>(result)};
+    return {.credit_bytes_ = credit};
 }
 
 std::optional<http3_event> http3_connection::next_event() & {
@@ -402,6 +454,27 @@ std::optional<http3_event> http3_connection::next_event() & {
     });
 }
 
+void http3_connection::impl::settings_output::offer(const http3_stream_output& output) noexcept {
+    // A repeated or partially committed offer starts with bytes already scanned.
+    auto skip = pending_;
+    for (const auto buffer : std::span(output.buffers_).first(output.buffer_count_)) {
+        if (skip >= buffer.size()) {
+            skip -= buffer.size();
+            continue;
+        }
+        auto bytes = buffer.subspan(skip);
+        skip = 0;
+        while (!bytes.empty()) {
+            const auto before = bytes.size();
+            const auto value = integer_.take(bytes);
+            pending_ += before - bytes.size();
+            if (value && --header_integers_ == 0) {
+                pending_ += static_cast<std::size_t>(*value);
+                return;
+            }
+        }
+    }
+}
 http3_transport_result http3_connection::peek_output(std::size_t max_bytes, http3_stream_output& output) {
     impl_->output_offer_.reset();
     if (impl_->connection_error_) {
@@ -463,6 +536,9 @@ http3_transport_result http3_connection::peek_output(std::size_t max_bytes, http
     }
     output.stream_id_ = static_cast<http_stream_id>(stream_id);
     output.fin_ = fin != 0;
+    if (impl_->local_settings_.enable_h3_datagram_ && impl_->settings_output_.header_integers_ != 0 && impl_->control_stream_id_ == stream_id) {
+        impl_->settings_output_.offer(output);
+    }
     impl_->output_offer_.emplace(stream_id, offered, output.fin_ ? impl::output_kind::native_fin : impl::output_kind::native);
     if (output.fin_ && offered == 0) {
         auto& stream = *impl_->find_stream(stream_id);
@@ -486,6 +562,7 @@ std::size_t http3_connection::impl::count_accepted_data(const http3_stream_outpu
         if (type == static_cast<std::uint64_t>(http3_frame_type::data)) {
             data_bytes += payload.size();
         }
+        return true;
     };
     for (std::size_t i = 0; bytes != 0; ++i) {
         const auto buffer = output.buffers_[i];
@@ -517,6 +594,9 @@ http3_transport_status http3_connection::commit_output(http_stream_id stream_id,
         auto& unacked = *impl_->unidirectional_unacked(*native_id);
         if (offer.kind_ == impl::output_kind::origin) {
             impl_->control_output_.commit(bytes, unacked);
+        } else if (impl_->control_stream_id_ == *native_id) {
+            auto& pending = impl_->settings_output_.pending_;
+            pending -= (std::min)(pending, bytes);
         }
         unacked += bytes;
     } else if (auto* stream = impl_->find_stream(*native_id)) {
@@ -640,12 +720,32 @@ http3_transport_result http3_connection::read_datagram(std::span<const std::byte
     if (!impl_->local_settings_.enable_h3_datagram_ || !parsed || parsed->value_ > ((std::uint64_t{1} << 60) - 1)) {
         return impl_->fail(http3_error_code::datagram_error);
     }
-    const auto id = parsed->value_ * 4;
-    const auto* stream = impl_->find_stream(static_cast<std::int64_t>(id));
-    if (stream != nullptr && !stream->message_.read_aborted() && (stream->message_.received_head() || (impl_->role_ == http_connection_role::client && stream->message_.head_submitted()))) {
-        const auto content = payload.subspan(parsed->encoded_bytes_);
-        impl_->events_.push(http3_event(http3_datagram_event(id, content, impl_->own_data_events_)));
+    // RFC 9297 §2.1: an unopened stream can race the datagram, but the
+    // server knows which streams its current QUIC credit permits.
+    if (impl_->role_ == http_connection_role::server && parsed->value_ >= impl_->raw_header_inspector_.client_stream_limit()) {
+        return impl_->fail(http3_error_code::id_error);
     }
+    const auto id = parsed->value_ * 4;
+    auto* stream = impl_->find_stream(static_cast<std::int64_t>(id));
+    // RFC 9297 §§2–2.1: drop before the request is known and after FIN.
+    // A known request without Datagram semantics is a stream error instead.
+    if (!stream || !stream->message_.read_open() || !(impl_->role_ == http_connection_role::client ? stream->message_.head_submitted() : stream->message_.received_head())) {
+        return {};
+    }
+    if (!stream->message_.supports_datagrams()) {
+        try {
+            impl_->reject_received_message(*stream, http3_error_code::datagram_error);
+        } catch (...) {
+            (void)impl_->fail(http3_error_code::internal_error);
+            throw;
+        }
+        if (impl_->connection_error_) {
+            return {.status_ = http3_transport_status::protocol_error, .error_code_ = impl_->connection_error_};
+        }
+        return {};
+    }
+    const auto content = payload.subspan(parsed->encoded_bytes_);
+    impl_->events_.push(http3_event(http3_datagram_event(id, content, impl_->own_data_events_)));
     return {};
 }
 
@@ -665,18 +765,43 @@ std::uint64_t http3_connection::received_stream_progress() const noexcept {
     return impl_->received_stream_progress_;
 }
 
+void http3_connection::impl::retire_stream(std::int64_t stream_id) noexcept {
+    if ((stream_id & 2) != 0) {
+        raw_header_inspector_.erase_unidirectional(stream_id);
+        return;
+    }
+    progress_.mark_stream(static_cast<http_stream_id>(stream_id));
+    raw_header_inspector_.erase_bidirectional(stream_id);
+    streams_.erase_with(stream_id, [this](stream_state& stream) noexcept {
+        abandon_header_block(stream);
+        set_write_phase(stream, write_phase::aborted);
+    });
+}
 http3_transport_status http3_connection::close_stream(http_stream_id stream_id, std::optional<http3_error_code> receive_error, std::optional<http3_error_code> send_error) {
     const auto native_id = impl_->transport_stream_id(stream_id);
     if (!native_id) {
         return native_id.error();
+    }
+    if (!impl_->accept_peer_stream(*native_id)) {
+        return http3_transport_status::protocol_error;
     }
     impl_->discard_output_offer(*native_id);
     std::uint32_t flags = 0;
     if (receive_error) {
         // A reset can first be reported at retirement, even before nghttp3
         // has seen this stream. In that case there will be no close callback.
-        if (!impl_->accept_peer_abort(*native_id, impl_->find_stream(*native_id))) {
+        auto* stream = impl_->find_stream(*native_id);
+        if (!impl_->accept_peer_abort(*native_id, stream)) {
             return impl_->fail(http3_error_code::excessive_load).status_;
+        }
+        // close_stream2 alone does not cancel an incomplete, unblocked
+        // field section or a reset before the first byte (RFC 9204 §2.2.2.2).
+        const bool read_open = stream ? stream->message_.read_open() : impl_->role_ == http_connection_role::server;
+        if ((*native_id & 3) == 0 && read_open && !impl_->raw_header_inspector_.qpack_blocked(*native_id)) {
+            const auto shutdown = impl_->apply_shutdown(*native_id, {.read_ = true});
+            if (shutdown.status_ != http3_transport_status::accepted) {
+                return shutdown.status_;
+            }
         }
         flags |= NGHTTP3_STREAM_CLOSE_FLAG_RX_APP_ERROR_CODE_SET;
     }
@@ -684,21 +809,18 @@ http3_transport_status http3_connection::close_stream(http_stream_id stream_id, 
         flags |= NGHTTP3_STREAM_CLOSE_FLAG_TX_APP_ERROR_CODE_SET;
     }
     const int result = nghttp3_conn_close_stream2(impl_->connection_.get(), flags, *native_id, static_cast<std::uint64_t>(receive_error.value_or(http3_error_code::no_error)), static_cast<std::uint64_t>(send_error.value_or(http3_error_code::no_error)));
-    if ((*native_id & 2) != 0) {
-        impl_->raw_header_inspector_.erase_unidirectional(*native_id);
-    }
     impl_->rethrow_callback_error();
     impl_->throw_if_no_memory(result);
-    if (result == 0 || result == NGHTTP3_ERR_STREAM_NOT_FOUND) {
-        if ((*native_id & 2) == 0) {
-            impl_->progress_.mark_stream(stream_id);
-            impl_->raw_header_inspector_.erase_bidirectional(*native_id);
-        }
-        impl_->streams_.erase_with(*native_id, [this](impl::stream_state& stream) noexcept {
-            impl_->abandon_header_block(stream);
-            impl_->set_write_phase(stream, impl::write_phase::aborted);
-        });
+    if (result == NGHTTP3_ERR_STREAM_NOT_FOUND) {
+        impl_->retire_stream(*native_id);
         return http3_transport_status::accepted;
+    }
+    if (result == 0) {
+        // nghttp3 can defer stream_close2 until a complete response unblocks
+        // (RFC 9204 §2.2.1). Keep its decoder and callback state until then.
+        if (auto* stream = impl_->find_stream(*native_id)) {
+            impl_->mark_stream_write_aborted(*stream);
+        }
     }
     return impl_->transport_status_from(result);
 }
@@ -707,11 +829,15 @@ http3_transport_result http3_connection::impl::submit_final_goaway() {
     if (drain_.final_goaway_submitted()) {
         return {};
     }
-    const int result = nghttp3_conn_shutdown(connection_.get());
-    rethrow_callback_error();
-    throw_if_no_memory(result);
-    if (result != 0) {
-        return fail(result);
+    // RFC 9114 §5.2: GOAWAY rejects the indicated ID too. Once the last
+    // request was delivered, no representable cutoff can include it.
+    if (!request_ids_exhausted_) {
+        const int result = nghttp3_conn_shutdown(connection_.get());
+        rethrow_callback_error();
+        throw_if_no_memory(result);
+        if (result != 0) {
+            return fail(result);
+        }
     }
     drain_.mark_final_submitted();
     return {};
@@ -732,7 +858,7 @@ http_submit_status http3_connection::begin_drain() {
     if (!impl_->control_streams_bound()) {
         return http_submit_status::invalid_state;
     }
-    if (impl_->role_ == http_connection_role::client || impl_->drain_.peer_draining()) {
+    if (impl_->role_ == http_connection_role::client || impl_->drain_.peer_draining() || impl_->request_ids_exhausted_) {
         return finish_drain();
     }
     if (impl_->drain_.local_draining()) {
@@ -783,7 +909,10 @@ bool http3_connection::drained() const noexcept {
         return false;
     }
     if (impl_->role_ == http_connection_role::server) {
-        return impl_->drain_.final_goaway_submitted() && impl_->control_output_.flushed() && nghttp3_conn_is_drained2(impl_->connection_.get()) != 0;
+        // nghttp3 counts idle PRIORITY_UPDATE targets as open streams.
+        // They may never carry a request (RFC 9218 §7). Wait for actual
+        // request bytes, including partial frame headers, and the final GOAWAY.
+        return impl_->drain_.final_goaway_submitted() && !impl_->raw_header_inspector_.has_request_streams() && output_flushed(static_cast<http_stream_id>(*impl_->control_stream_id_));
     }
     return true;
 }
@@ -846,7 +975,7 @@ http3_transport_status http3_connection::shutdown_stream_write(http_stream_id st
 
 void http3_connection::set_max_client_streams_bidi(std::uint64_t max_streams) noexcept {
     if (impl_->role_ == http_connection_role::server && !impl_->connection_error_) {
-        nghttp3_conn_set_max_client_streams_bidi(impl_->connection_.get(), max_streams);
+        impl_->extend_client_stream_limit(max_streams);
     }
 }
 
@@ -859,6 +988,10 @@ http_multiplex_progress_view http_multiplex_progress_access::peek(const http3_co
 
 void http_multiplex_progress_access::clear(http3_connection& connection) noexcept {
     connection.impl_->progress_.clear();
+}
+
+bool http_multiplex_progress_access::receiving_headers(const http3_connection& connection, http_stream_id stream_id) noexcept {
+    return connection.impl_->raw_header_inspector_.receiving_headers(static_cast<std::int64_t>(stream_id));
 }
 
 http3_connection http3_transport_access::make_server(const http3_server_options& options, std::uint64_t initial_client_stream_limit, const http3_codec_options& codec) {
@@ -884,8 +1017,17 @@ void http3_transport_access::mark_progress_wake_all(http3_connection& connection
     connection.impl_->progress_.mark_wake_all();
 }
 
+bool http3_transport_access::accept_peer_stream(http3_connection& connection, http_stream_id stream_id) noexcept {
+    const auto native_id = detail::try_http3_stream_id(stream_id);
+    return native_id && connection.impl_->accept_peer_stream(*native_id);
+}
+
 bool http3_transport_access::can_send_datagram(const http3_connection& connection, http_stream_id stream_id) noexcept {
     return connection.impl_->can_send_datagram(stream_id);
+}
+
+bool http3_transport_access::can_flush_datagram(const http3_connection& connection, http_stream_id stream_id) noexcept {
+    return connection.impl_->can_flush_datagram(stream_id);
 }
 
 void http3_transport_access::remember_peer_settings(http3_connection& connection, http3_wire_settings settings) noexcept {

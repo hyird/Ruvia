@@ -12,6 +12,7 @@
 
 #include "handoff_fixture.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/async_semaphore.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/operation_options.h"
@@ -19,6 +20,7 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/task_group.h"
 #include "ruvia/wait_result.h"
+#include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 
@@ -117,7 +119,7 @@ task<void> verify_zero_alloc_spawn_and_stop_source(const worker_ref& worker) {
 }
 
 template <typename operation_type>
-struct fail_deadline_arm final {
+struct fail_wait_registration final {
     operation_type& operation_;
     stop_source& fallback_stop_;
     function_ref<void()> publish_;
@@ -139,7 +141,7 @@ struct fail_deadline_arm final {
         fail_allocation = true;
         const bool suspended = operation_.await_suspend(continuation);
         if (std::exchange(fail_allocation, false)) {
-            ADD_FAILURE() << "arming the deadline did not reach the injected allocation failure";
+            ADD_FAILURE() << "wait registration did not reach the injected allocation failure";
             fallback_stop_.request_stop();
         }
         return suspended;
@@ -151,10 +153,10 @@ struct fail_deadline_arm final {
 };
 
 template <typename operation_type>
-task<std::optional<decltype(std::declval<operation_type&>().await_resume())>> try_failing_deadline_arm(
+task<std::optional<decltype(std::declval<operation_type&>().await_resume())>> try_failing_registration(
     operation_type& operation, stop_source& fallback_stop, function_ref<void()> publish) {
     try {
-        co_return co_await fail_deadline_arm{operation, fallback_stop, publish};
+        co_return co_await fail_wait_registration{operation, fallback_stop, publish};
     } catch (const std::bad_alloc&) {
         co_return std::nullopt;
     }
@@ -162,44 +164,80 @@ task<std::optional<decltype(std::declval<operation_type&>().await_resume())>> tr
 
 constexpr auto pending_deadline = (std::chrono::steady_clock::time_point::max)();
 
-[[nodiscard]] operation_options with_failure_fallback(const stop_source& fallback_stop) {
-    return {.timeout_ = operation_timeout(pending_deadline), .stop_token_ = fallback_stop.token()};
-}
-
-task<void> verify_lease_failed_deadline_arm(const worker_ref& worker) {
-    pool_lease_scheduler scheduler(1, worker);
+task<void> verify_lease_registration_failure(const worker_ref& worker) {
+    // Timer setup can reenter. A handoff already committed then takes
+    // precedence over the allocation error.
     for (const bool committed : {false, true}) {
+        pool_lease_scheduler scheduler(1, worker);
         auto held = scheduler.try_acquire().value();
-        const auto held_slot = held.slot();
+        const auto index = held.slot();
         stop_source fallback_stop;
         int departures = 0;
-        auto wait = scheduler.acquire(with_failure_fallback(fallback_stop));
-        detail::pool_lease_access::set_on_leave(wait, [](void* count) noexcept {
-            ++*static_cast<int*>(count);
-        }, &departures);
+        const auto leave = [&departures]() noexcept {
+            ++departures;
+        };
+        auto wait = scheduler.acquire({.timeout_ = operation_timeout(pending_deadline), .stop_token_ = fallback_stop.token()});
+        wait.set_on_leave(leave);
         const auto release = [&held] {
             held.release();
         };
-        auto result = co_await try_failing_deadline_arm(wait, fallback_stop, committed ? function_ref<void()>(release) : nullptr);
+        auto result = co_await try_failing_registration(wait, fallback_stop, committed ? function_ref<void()>(release) : nullptr);
         EXPECT_EQ(result.has_value(), committed);
         EXPECT_EQ(departures, committed ? 1 : 0);
         if (result) {
             EXPECT_TRUE(result->has_value());
             if (result->has_value()) {
-                EXPECT_EQ(result->value().slot(), held_slot);
-                std::move(*result).take_value().release();
+                EXPECT_EQ(result->value().slot(), index);
+                result.reset();
             }
         } else if (!committed) {
             release();
         }
         fallback_stop.request_stop();
-        auto reused = scheduler.try_acquire();
-        EXPECT_TRUE(reused.has_value());
-        if (reused) {
-            EXPECT_EQ(reused->slot(), held_slot);
-            reused->release();
-        }
+        const auto reused = scheduler.try_acquire();
+        EXPECT_EQ(reused.value().slot(), index);
     }
+}
+
+task<void> require_permit(task<wait_result<async_semaphore::permit>> request) {
+    const auto grant = co_await std::move(request);
+    EXPECT_TRUE(grant.ok());
+}
+
+task<void> verify_fifo_registration_failure(const worker_ref& worker) {
+    async_semaphore gate(1);
+    auto held = gate.try_acquire().value();
+    task_group queued(worker);
+    queued.spawn(require_permit(gate.acquire(worker)));
+
+    // Once this caller is already waiting, starting another prepared
+    // acquisition needs no allocation to retain a second queue entry.
+    auto next = require_permit(gate.acquire(worker));
+    fail_allocation = true;
+    queued.spawn(std::move(next));
+    fail_allocation = false;
+    held.release();
+    co_await queued.join();
+    EXPECT_EQ(gate.available(), 1U);
+
+    // Releasing the permit during a failing timer setup must neither grant
+    // the unpublished request nor leave a stale target for a later stop.
+    held = gate.try_acquire().value();
+    stop_source stop;
+    task_group failing(worker);
+    auto timed = require_permit(gate.acquire(worker, {.timeout_ = operation_timeout(pending_deadline), .stop_token_ = stop.token()}));
+    const auto release = [&held] {
+        held.release();
+    };
+    before_allocation = release;
+    fail_allocation = true;
+    failing.spawn(std::move(timed));
+    fail_allocation = false;
+    before_allocation = nullptr;
+    held.release();
+    EXPECT_THROW(co_await failing.join(), std::bad_alloc);
+    stop.request_stop();
+    EXPECT_TRUE(gate.try_acquire());
 }
 
 task<void> with_pending_timer(const worker_ref& worker, task<void> exercise) {
@@ -210,7 +248,7 @@ task<void> with_pending_timer(const worker_ref& worker, task<void> exercise) {
     co_await std::move(exercise);
 }
 
-void run_deadline_arm_failure_test(task<void> (*exercise)(const worker_ref&)) {
+void run_registration_failure_test(task<void> (*exercise)(const worker_ref&)) {
     asio::io_context io;
     auto attachment = worker_attachment(io, {.queue_capacity_ = 1});
     const auto worker = attachment.worker();
@@ -226,6 +264,33 @@ TEST(Ruvia, task_scope_rolls_back_spawn_before_starting_child) {
     ruvia::test::run_worker_tasks(attachment, ruvia::test::scoped_spawn_allocation_tests::verify_zero_alloc_spawn_and_stop_source(worker));
 }
 
+TEST(Ruvia, worker_cancellation_arms_and_delivers_locally_without_allocating) {
+    ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {
+        ruvia::stop_source first, second;
+        const auto old_token = first.token();
+        const auto new_token = second.token();
+        unsigned calls = 0;
+        const auto cancel = [&calls]() noexcept {
+            ++calls;
+        };
+        new_allocation_count = 0;
+        {
+            ruvia::worker_cancellation_registration registration(worker, old_token, cancel);
+            registration.reset();
+            registration.arm(worker, new_token, cancel);
+            first.request_stop();
+            second.request_stop();
+        }
+        const auto allocations = new_allocation_count;
+        EXPECT_EQ(allocations, 0U);
+        EXPECT_EQ(calls, 1U);
+    });
+}
+
+TEST(Ruvia, queued_admission_survives_allocation_pressure_and_rolls_back_failed_registration) {
+    ruvia::test::scoped_spawn_allocation_tests::run_registration_failure_test(ruvia::test::scoped_spawn_allocation_tests::verify_fifo_registration_failure);
+}
+
 TEST(Ruvia, pool_lease_prefers_committed_handoff_over_timer_arm_failure) {
-    ruvia::test::scoped_spawn_allocation_tests::run_deadline_arm_failure_test(ruvia::test::scoped_spawn_allocation_tests::verify_lease_failed_deadline_arm);
+    ruvia::test::scoped_spawn_allocation_tests::run_registration_failure_test(ruvia::test::scoped_spawn_allocation_tests::verify_lease_registration_failure);
 }

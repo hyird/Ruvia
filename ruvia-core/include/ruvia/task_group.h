@@ -3,8 +3,9 @@
 #include <coroutine>
 #include <cstddef>
 #include <exception>
-#include <variant>
 
+#include "ruvia/detail/cold_wait.h"
+#include "ruvia/detail/scope_join.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -56,26 +57,24 @@ public:
     // worker must remain alive until the started operation and all children complete.
     class join_operation final {
     public:
-        ~join_operation();
         join_operation(const join_operation&) = delete;
         join_operation& operator=(const join_operation&) = delete;
-        join_operation(join_operation&& other) noexcept;
+        join_operation(join_operation&&) noexcept = default;
         join_operation& operator=(join_operation&&) = delete;
         void operator&() const = delete;
 
         [[nodiscard]] bool await_ready();
-        void await_suspend(std::coroutine_handle<> continuation) noexcept;
+        [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) noexcept;
         void await_resume();
 
     private:
         friend class task_group;
 
         explicit join_operation(task_group& scope) noexcept :
-            scope_(&scope) {}
+            scope_(scope) {}
 
-        task_group* scope_;
-        bool started_{false};
-        bool suspended_{false};
+        detail::cold_wait wait_;
+        task_group& scope_;
     };
 
     // Creation and starting the join both require the bound worker. The join
@@ -88,26 +87,19 @@ public:
 private:
     struct retiring_guard;
 
-    struct task_group_open_type final {};
-    struct task_group_joining_type final {
-        // Empty once the join is ready, including while its resumption is queued.
-        std::coroutine_handle<> continuation_{};
-    };
-    struct task_group_joined_type final {};
-
     friend void detail::complete_task_group_child(detail::task_group_completion_node& node) noexcept;
 
     static void run_child_completion(worker_completion_node* raw) noexcept;
     void finish(task<void> completed_task) noexcept;
-    void resume_join_if_idle() noexcept;
-
-    using lifecycle_type = std::variant<task_group_open_type, task_group_joining_type, task_group_joined_type>;
+    [[nodiscard]] bool has_pending_children() const noexcept {
+        return active_ != 0 || retiring_ != nullptr;
+    }
 
     worker_ref worker_;
     stop_source stop_source_;
     std::size_t active_{0};
     retiring_guard* retiring_{nullptr};
-    lifecycle_type lifecycle_;
+    detail::scope_join join_;
     std::exception_ptr failure_{};
 };
 

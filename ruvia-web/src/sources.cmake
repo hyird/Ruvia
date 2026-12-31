@@ -36,7 +36,6 @@ ruvia_feature(WEB
         src/realtime/websocket.cpp
         src/realtime/websocket_runtime.cpp
 
-        src/routing/app_routes.cpp
         src/routing/router.cpp
 
         src/security/crypto.cpp
@@ -102,6 +101,7 @@ ruvia_feature(WEB
         include/ruvia/listen_config.h
         include/ruvia/log.h
         include/ruvia/middleware.h
+        include/ruvia/detail/middleware_registration.h
         include/ruvia/model_binding.h
         include/ruvia/model_containers.h
         include/ruvia/model_form.h

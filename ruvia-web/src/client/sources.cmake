@@ -1,6 +1,7 @@
 ruvia_feature(WEB
     SOURCES
         src/client/exchange/http_client.cpp
+        src/client/exchange/http_client_execution.cpp
         src/client/exchange/http_client_request.cpp
         src/client/exchange/http_client_upload_tunnel.cpp
         src/client/exchange/http_client_websocket.cpp

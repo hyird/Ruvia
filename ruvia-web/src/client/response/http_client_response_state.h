@@ -20,6 +20,7 @@
 #include <tl/expected.hpp>
 
 #include "ruvia/capability_scope.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_client_types.h"
@@ -36,6 +37,7 @@
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
+#include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 
@@ -526,10 +528,29 @@ struct http_client_attempt final {
 #endif
     bool informational_active_{false};
     bool body_write_complete_{false};
+    bool response_started_{false};
+};
+
+// Stop requests and explicit response abandonment share the current attempt's
+// action. Abandonment remains possible even if the token cannot stop.
+class http_client_response_cancellation final {
+public:
+    http_client_response_cancellation(http_client_response_state& response, function_ref<void() noexcept> cancel) noexcept;
+    http_client_response_cancellation(const http_client_response_cancellation&) = delete;
+    http_client_response_cancellation& operator=(const http_client_response_cancellation&) = delete;
+    ~http_client_response_cancellation();
+
+    void arm(const stop_token& stop);
+    void cancel() noexcept;
+
+private:
+    http_client_response_state& response_;
+    function_ref<void() noexcept> cancel_;
+    worker_cancellation_registration registration_;
 };
 
 // Lives in the request coroutine or push driver, inside the response pin.
-// A connection lease and cancellation may span several attempts (HTTP/3).
+// Each attempt releases its stream, cancellation and lease before re-entry.
 struct http_client_exchange_control_state final {
     [[nodiscard]] static http_client_in_flight_reservation reserve(http_client_response_state& response);
     http_client_exchange_control_state(http_client_response_state& response, http_client_in_flight_reservation charge, http_client_request_storage* request) noexcept;
@@ -546,7 +567,7 @@ struct http_client_exchange_control_state final {
     stop_token informational_stop_{};
     std::size_t connection_index_{0};
     std::uint64_t connection_serial_{0};
-    std::uint64_t cancellation_ticket_{0};
+    http_client_response_cancellation* cancellation_{nullptr};
     std::optional<http_client_attempt> attempt_{};
     bool release_mode_{false};
 };
@@ -579,6 +600,8 @@ private:
     std::variant<std::string, byte_storage> storage_;
 };
 
+[[nodiscard]] std::string_view http_gateway_via(http_protocol_version received) noexcept;
+
 struct http_client_forwarded_response final {
     context& context_;
     http_known_method request_method_;
@@ -598,6 +621,7 @@ struct response_head_state final {
     http_protocol_version protocol_version_{http_protocol_version::http11};
     http_client_response_framing framing_{http_client_response_framing::none};
     std::optional<std::uint64_t> content_length_{};
+    std::time_t received_at_{-1};
     http_client_connection_info connection_info_{};
     std::vector<http_client_informational_response> informational_{};
     http_header_block headers_{};
@@ -655,7 +679,7 @@ struct response_lifecycle_flags final {
     bool head_ready_ : 1 {false};
     bool complete_ : 1 {false};
     bool body_decoded_ : 1 {false};
-    bool body_decode_blocks_forwarding_ : 1 {false};
+    bool taken_headers_no_transform_ : 1 {false};
     bool informational_failed_ : 1 {false};
 
     void mark_pool_closed() noexcept {
@@ -876,7 +900,6 @@ public:
     const operation_abort_guard* read_operation_{};
     const operation_abort_guard* output_operation_{};
     response_lifecycle_flags flags_{};
-    operation_abort_source interrupt_source_;
     // Declared after every field a body coroutine borrows, so the operation
     // scope closes while they are alive.
     capability_scope body_operation_scope_;
@@ -920,8 +943,7 @@ public:
     http_client_operation_interruption& operator=(const http_client_operation_interruption&) = delete;
 
 private:
-    static void wake_reader(void* state) noexcept;
-    static void abort_output(void* state) noexcept;
+    void interrupt() noexcept;
 
     http_client_response_state& state_;
     http_client_operation_lane lane_;

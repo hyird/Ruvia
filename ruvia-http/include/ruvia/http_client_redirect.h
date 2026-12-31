@@ -75,6 +75,13 @@ public:
         return target_;
     }
     std::string_view target() const&& = delete;
+
+    // The resolved URI before projecting an empty path to "/" in target().
+    // OPTIONS distinguishes these two cases (RFC 9110 §4.2.3).
+    [[nodiscard]] bool has_path() const noexcept {
+        return has_path_;
+    }
+
     // Transfers the target, leaving the origin and its classification unchanged.
     [[nodiscard]] std::string take_target() && noexcept {
         return std::exchange(target_, {});
@@ -111,18 +118,20 @@ public:
 private:
     friend tl::expected<http_client_resolved_redirect, http_client_redirect_resolution_error> resolve_http_client_redirect_target(const http_origin_view&, http_client_redirect_target_options);
 
-    http_client_resolved_redirect(http_scheme scheme, std::string host, port_number port, std::string target, bool cross_origin) noexcept :
+    http_client_resolved_redirect(http_scheme scheme, std::string host, port_number port, std::string target, bool cross_origin, bool has_path) noexcept :
         scheme_(scheme),
         host_(std::move(host)),
         port_(port),
         target_(std::move(target)),
-        cross_origin_(cross_origin) {}
+        cross_origin_(cross_origin),
+        has_path_(has_path) {}
 
     http_scheme scheme_;
     std::string host_;
     port_number port_;
     std::string target_;
     bool cross_origin_;
+    bool has_path_;
 };
 
 // Cross-origin-capable resolution: either one owned followable destination or

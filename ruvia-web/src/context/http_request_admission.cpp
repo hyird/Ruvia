@@ -12,9 +12,9 @@
 
 #include "context/context_access.h"
 #include "context/response_coding_policy.h"
-#include "file/static_root_index.h"
 #include "routing/rate_limit.h"
 #include "routing/route_table.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/http_connect_udp.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_cors.h"
@@ -25,6 +25,7 @@
 #include "ruvia/http_request_body_failure.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_body.h"
+#include "ruvia/http_status.h"
 #include "ruvia/http_target_origin.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
@@ -223,7 +224,7 @@ http_request_admission http_response_tail::admit(const http_request_admission_in
     // would otherwise share the proxy's single key. Resolved once per request
     // and bound to the services every context of this request is created from.
     const auto* resolved = input.resolution_.resolved();
-    http_request_admission admission(services.precompressed_static_files() ? static_file_selection_mode::precompressed : static_file_selection_mode::identity_only);
+    http_request_admission admission;
     if (services.peer_trusted()) {
         resolved_connection_info_.emplace(services.resolve_connection_info(request));
         tail_state_.lineage_.connection_info_ = &*resolved_connection_info_;
@@ -254,6 +255,16 @@ http_request_admission http_response_tail::admit(const http_request_admission_in
         return admission;
     }
 
+    // RFC 8470 §5.1: even malformed or repeated markers mean a previous
+    // hop used early data. Completing this hop's handshake cannot clear it.
+    if (request.header("Early-Data")) {
+        services.bind_early_data(true);
+    }
+    if (services.early_data() && !is_http_method_safe(request.method())) {
+        admission.endpoint_ = http_request_endpoint::too_early;
+        return admission;
+    }
+
     // Expect extensions are valid HTTP syntax. The protocol reports the
     // semantic fact; this product implements only 100-continue and chooses the
     // RFC 9110-permitted 417 before reading request content.
@@ -261,12 +272,8 @@ http_request_admission http_response_tail::admit(const http_request_admission_in
         mark_rejected(http_request_rejection::error(make_http_unsupported_expectation_error()));
         return admission;
     }
-    if (input.reject_unsafe_early_data_) {
-        admission.endpoint_ = http_request_endpoint::too_early;
-        return admission;
-    }
     if (policy.apply_rate_limit_ && !request_stream) {
-        if (const auto rejection = decide_request_rate_limit(services.rate_limiter(), client_address_, input.pinned_arrival_)) {
+        if (const auto rejection = decide_request_rate_limit(services.routes()->limiter(), client_address_, input.pinned_arrival_)) {
             mark_rejected(http_request_rejection::rate_limited(*rejection));
             return admission;
         }
@@ -320,17 +327,26 @@ http_request_admission http_response_tail::admit(const http_request_admission_in
     return admission;
 }
 
-task<void> http_response_tail::dispatch_buffered(const route_table& routes, const http_request_admission_input& input, const http_request_admission_policy& policy, context_services& services, http_response& response, document_root_binding document_root) & {
+void http_response_tail::respond_too_early(http_response& response) & {
+    // Replay rejection bypasses application and error handlers alike.
+    disable_response_coding();
+    response.status(http_status::too_early);
+    response.static_body(static_text{"Replay-unsafe request requires a completed handshake"});
+}
+
+task<void> http_response_tail::dispatch_buffered(const route_table& routes, const http_request_admission_input& input, const http_request_admission_policy& policy, context_services& services, http_response& response) & {
     const auto admission = admit(input, policy, services);
     if (services.handler_timed_out()) {
         co_return;
     }
-    if (const auto* rejection = admission.rejection()) {
+    if (admission.endpoint() == http_request_endpoint::too_early) {
+        respond_too_early(response);
+    } else if (const auto* rejection = admission.rejection()) {
         // As in the server: a rejection does not inherit the coding promise.
         disable_response_coding();
         response = co_await respond_http_request_rejection(routes, *request_, *rejection, services);
     } else {
-        co_await routes.dispatch_buffered_response(*request_, input.resolution_, std::move(document_root), services, admission.static_file_mode(), response);
+        co_await routes.dispatch_buffered_response(*request_, input.resolution_, services, response);
     }
 }
 

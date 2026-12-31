@@ -1,8 +1,11 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
+#include <string>
 #include <string_view>
 
 #include "ruvia/borrowed_text.h"
@@ -13,6 +16,7 @@
 
 namespace ruvia {
 class http_authority_view;
+class http_quoted_string_cursor;
 }  // namespace ruvia
 
 // RFC 3986 syntax and the HTTP rules built directly on it: URI components,
@@ -62,9 +66,12 @@ struct uri_path_query final {
     }
 };
 
-// Only origin-form requires '/'. Only a redirect may discard a segment
-// containing %00 before the resulting origin-form path is checked.
+// Only origin-form requires '/'. A URI-reference can contain %00 before
+// resolution; a client validates the resulting origin-form path afterwards.
 [[nodiscard]] std::optional<uri_path_query> parse_uri_path_query(borrowed_text target, uri_path_kind kind, http_request_target_policy policy) noexcept;
+// Append '/' and remove dot segments from the merged path. Both inputs
+// exclude the initial slash; a nonempty base directory ends in '/'.
+void append_normalized_uri_path(std::string& output, std::string_view directory, std::string_view path, std::size_t suffix_size);
 // The enclosing target has already established a valid policy.
 [[nodiscard]] bool is_valid_uri_query_or_fragment(std::string_view value, http_request_target_policy policy) noexcept;
 
@@ -73,17 +80,68 @@ struct uri_path_query final {
 [[nodiscard]] std::optional<std::array<std::uint8_t, 4>> parse_ipv4_address(std::string_view value) noexcept;
 [[nodiscard]] std::optional<std::array<std::uint16_t, 8>> parse_ipv6_address(std::string_view literal) noexcept;
 [[nodiscard]] bool is_valid_ipv_future(std::string_view literal) noexcept;
+// After the opening '[', consume a quoted IP-literal through its closing ']'.
+[[nodiscard]] bool consume_quoted_ip_literal(http_quoted_string_cursor& cursor) noexcept;
 [[nodiscard]] bool is_valid_reg_name(std::string_view value) noexcept;
 
 // RFC 3986 scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
 [[nodiscard]] bool is_valid_uri_scheme(std::string_view value) noexcept;
+
+[[nodiscard]] constexpr bool is_http_request_scheme(std::string_view scheme) noexcept {
+    return http_ascii_equals_ignore_case(scheme, "http") || http_ascii_equals_ignore_case(scheme, "https");
+}
+
+[[nodiscard]] constexpr bool is_websocket_uri_scheme(std::string_view scheme) noexcept {
+    return http_ascii_equals_ignore_case(scheme, "ws") || http_ascii_equals_ignore_case(scheme, "wss");
+}
+
+// RFC 9110 §4.2 and RFC 6455 §3: a nonempty host, with no userinfo.
+[[nodiscard]] constexpr bool requires_http_authority(std::string_view scheme) noexcept {
+    return is_http_request_scheme(scheme) || is_websocket_uri_scheme(scheme);
+}
+
+// FTP also requires a host, but permits userinfo (RFC 1738 §§3.2, 5).
+[[nodiscard]] constexpr bool requires_host_authority(std::string_view scheme) noexcept {
+    return requires_http_authority(scheme) || http_ascii_equals_ignore_case(scheme, "ftp");
+}
+
+// RFC 8441 §4 / RFC 9220 §3: WebSocket extended CONNECT uses the
+// corresponding HTTP(S) scheme, not the ws(s) URI scheme.
+[[nodiscard]] constexpr bool is_valid_extended_connect_scheme(std::string_view protocol, std::string_view scheme) noexcept {
+    return http_canonical_extended_connect_protocol(protocol) != "websocket" || is_http_request_scheme(scheme);
+}
 
 [[nodiscard]] constexpr std::uint16_t http_scheme_default_port(http_scheme scheme) noexcept {
     return scheme == http_scheme::https ? std::uint16_t{443} : std::uint16_t{80};
 }
 
 [[nodiscard]] std::uint16_t http_uri_scheme_default_port(std::string_view scheme) noexcept;
-[[nodiscard]] bool is_valid_uri_authority(std::string_view value) noexcept;
+// RFC 3986 §3.2: host [ ":" port ] syntax, independent of a transport's
+// numeric port range. The scheme determines whether a host is required.
+[[nodiscard]] bool is_valid_uri_host_port(std::string_view value, bool require_host) noexcept;
+// An omitted scheme inherits HTTP(S) for a network-path reference.
+[[nodiscard]] bool is_valid_uri_authority_for_scheme(std::string_view scheme, std::string_view value) noexcept;
+
+// RFC 3986 §4.1. The enclosing field decides whether a fragment is legal
+// and validates authority with the explicit or inherited scheme's rules.
+struct uri_reference final {
+    std::string_view scheme_;
+    std::optional<std::string_view> authority_;
+    uri_path_query target_;
+    bool has_fragment_;
+};
+
+[[nodiscard]] std::optional<uri_reference> parse_uri_reference(borrowed_text input, http_request_target_policy policy) noexcept;
+// Network-path references inherit HTTP(S). Known schemes can further
+// restrict the authority and fragment syntax (RFC 3986 §3.1).
+[[nodiscard]] bool is_valid_uri_reference_for_scheme(const uri_reference& ref) noexcept;
+
+// Decode only unreserved escapes, preserving case and all other bytes. The
+// output may start at host.data(); nullopt means the buffer was too small.
+[[nodiscard]] std::optional<std::size_t> decode_uri_host_unreserved(std::string_view host, std::span<char> output) noexcept;
+
+// Fold case and unreserved escapes in a validated URI host (RFC 3986 §3.2.2).
+void append_normalized_uri_host(std::string_view host, std::string& output);
 
 struct http_serialized_origin final {
     std::string_view scheme_;
@@ -112,6 +170,6 @@ struct http_serialized_origin final {
 [[nodiscard]] bool is_valid_http_host(std::string_view value) noexcept;
 [[nodiscard]] bool parse_request_target(http_known_method method, borrowed_text target, http_request_target_view& output, http_request_target_policy policy = http_request_target_policy::strict_rfc3986) noexcept;
 [[nodiscard]] bool parsed_http_authorities_equal(const http_authority_view& left, const http_authority_view& right, std::optional<port_number> default_port) noexcept;
-[[nodiscard]] bool authority_matches_host(std::string_view authority, std::string_view host, std::uint16_t default_port) noexcept;
+[[nodiscard]] bool valid_binary_host(http_protocol_version version, std::string_view scheme, std::optional<std::string_view> authority, std::string_view host) noexcept;
 
 }  // namespace ruvia::detail

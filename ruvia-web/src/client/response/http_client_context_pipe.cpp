@@ -2,6 +2,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <exception>
 #include <forward_list>
 #include <optional>
@@ -20,10 +21,13 @@
 #include "ruvia/capability_scope.h"
 #include "ruvia/context.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/detail/http_digest_fields.h"
 #include "ruvia/detail/response_header_batch.h"
 #include "ruvia/function_ref.h"
+#include "ruvia/http_cache.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_types.h"
+#include "ruvia/http_date.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_header_views.h"
@@ -43,6 +47,23 @@
 #include "ruvia/task.h"
 
 namespace ruvia {
+
+// RFC 9110 §7.6.3: identify the received protocol, not the next hop.
+// A pseudonym avoids publishing the gateway's internal hostname or port.
+std::string_view detail::http_gateway_via(http_protocol_version received) noexcept {
+    switch (received) {
+        case http_protocol_version::http10:
+            return "1.0 ruvia";
+        case http_protocol_version::http11:
+            return "1.1 ruvia";
+        case http_protocol_version::http2:
+            return "2.0 ruvia";
+        case http_protocol_version::http3:
+            return "3.0 ruvia";
+    }
+    std::terminate();
+}
+
 namespace {
 
 detail::http_client_response_state& require_response_body_state(detail::http_client_response_state* state_value) {
@@ -83,13 +104,12 @@ enum class forwarded_body_change : std::uint8_t {
     }
     // HEAD may send no content while retaining the selected representation
     // (RFC 9530 §§2–3, Appendix B.2).
-    if (change != forwarded_body_change::representation_missing &&
-        (http_ascii_equals_ignore_case(name, "Content-Digest") || http_ascii_equals_ignore_case(name, "Content-MD5"))) {
-        return true;
+    const auto scope = detail::http_digest_field(name);
+    if (scope == detail::http_digest_scope::content) {
+        return change != forwarded_body_change::representation_missing;
     }
     return change != forwarded_body_change::content_suppressed &&
-        (http_ascii_equals_ignore_case(name, "Repr-Digest") || http_ascii_equals_ignore_case(name, "Digest") ||
-            (change != forwarded_body_change::decoded && http_ascii_equals_ignore_case(name, "ETag")));
+        (scope == detail::http_digest_scope::representation || (change != forwarded_body_change::decoded && http_ascii_equals_ignore_case(name, "ETag")));
 }
 
 // Trailer names describe the outgoing trailer section. Reannounce only the
@@ -101,7 +121,7 @@ void announce_forwarded_trailers(detail::inline_http_header_views<>& headers, st
     bool gap = false;
     bool valid = true;
     http_visit_comma_separated_quoted_field_items(value, [&](std::string_view name) {
-        if (name.empty() || is_http_hop_by_hop_trailer_field(name, nominated) || describes_original_bytes(name, change)) {
+        if (name.empty() || is_http_hop_by_hop_trailer_field(name, nominated) || is_forbidden_http_response_trailer_field_name(name) || describes_original_bytes(name, change)) {
             gap = !prefix.empty();
         } else if (!is_valid_http_header_name(name)) {
             valid = false;
@@ -133,20 +153,26 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
         throw std::logic_error("cannot forward a partially consumed 206 response with its original range metadata");
     }
     const auto body_plan = plan_http_response_body(output.request_method_, status);
-    if (state.flags_.body_decode_blocks_forwarding_ && !body_plan.body_suppressed()) {
+    const auto& fields = state.head_.headers_;
+    // RFC 9110 §7.7: forwarding only the unread suffix also changes the content.
+    if (!body_plan.body_suppressed() && (change == forwarded_body_change::decoded || change == forwarded_body_change::shortened) &&
+        (state.flags_.taken_headers_no_transform_ || has_http_cache_no_transform(fields))) {
+        if (change == forwarded_body_change::shortened) {
+            throw std::logic_error("cannot forward a partially consumed HTTP response with Cache-Control: no-transform");
+        }
         throw std::logic_error("cannot forward decoded HTTP response content with Cache-Control: no-transform; repeat the upstream request with decode_content_ = false");
     }
     auto& head = detail::context_access::stream_head(output.context_);
-    const auto& fields = state.head_.headers_;
     const auto nominated = parse_http_connection_nominated_fields(fields);
     if (nominated.status() != http_connection_fields_status::valid) {
         throw detail::client_failure_exception(make_error_code(http_client_errc::protocol_error), "invalid or oversized HTTP response Connection field");
     }
-    detail::inline_http_header_views<> forwarded(fields.size());
+    detail::inline_http_header_views<> forwarded(fields.size() + 1);
     // The batch borrows every rewritten line, including inline string bytes.
     std::forward_list<std::string> rewritten;
     bool saw_content_length = false;
     bool saw_transfer_encoding = false;
+    bool saw_date = false;
     for (const auto field : fields) {
         const auto name = field.name();
         if (name.size() == std::string_view("content-length").size() && http_ascii_equals_ignore_case(name, "content-length")) {
@@ -162,13 +188,15 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
             }
             continue;
         }
-        if (!is_http_hop_by_hop_or_nominated_field(name, nominated) && !describes_original_bytes(name, change)) {
+        // RFC 7239 §4 and RFC 8470 §5.1 prohibit these fields in responses.
+        if (!is_http_hop_by_hop_or_nominated_field(name, nominated) && !http_ascii_equals_ignore_case(name, "forwarded") && !http_ascii_equals_ignore_case(name, "early-data") && !describes_original_bytes(name, change)) {
             auto value = field.value();
             // Content codings are part of the representation, so the wire
             // validator cannot remain strong after decoding (RFC 9110 §8.8.3.3).
             if (change == forwarded_body_change::decoded && http_ascii_equals_ignore_case(name, "etag") && is_strong_http_entity_tag(http_trim_ows(value))) {
                 value = rewritten.emplace_front(weaken_http_etag(value));
             }
+            saw_date = saw_date || http_ascii_equals_ignore_case(name, "date");
             forwarded.push_back({name, value});
         }
     }
@@ -196,7 +224,15 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
     if (length) {
         forwarded.push_back({"content-length", format_decimal(digits, *length)});
     }
+    forwarded.push_back({"Via", detail::http_gateway_via(state.head_.protocol_version_)});
     auto staged = detail::http_response_header_batch_access::forwarded_fields(head.headers(), forwarded.view());
+    // RFC 9110 §6.6.1: a missing Date denotes receipt of the upstream
+    // response, not the later instant at which the downstream head commits.
+    if (!saw_date && state.head_.received_at_ != std::time_t{-1}) {
+        if (const auto date = format_http_date(state.head_.received_at_)) {
+            staged.header("Date", std::string_view(date->data(), date->size()));
+        }
+    }
     head.status(status);
     head.commit_headers(std::move(staged));
 }
@@ -231,7 +267,7 @@ task<void> finish_forwarded_response(detail::response_stream_channel& writer, co
         }
         trailers.push_back({field.name(), field.value()});
     }
-    return writer.finish(trailers.view(), state.downstream_step(steps));
+    return writer.finish(trailers.view(), state.downstream_step(steps), detail::response_stream_channel::finish_from::forwarded_body);
 }
 
 // Each frame binds one scope. The destination frame also pins response storage

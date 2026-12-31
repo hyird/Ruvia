@@ -23,6 +23,7 @@
 #include "ruvia/http2_push.h"
 #include "ruvia/http_connection_advertisement.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_message.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_priority.h"
 #include "ruvia/http_protocol.h"
@@ -57,6 +58,7 @@ tl::expected<http2_stream_state*, http_response_head_error> http2_engine::respon
 
 tl::expected<void, http_response_head_error> http2_engine::submit_response_fields(http2_stream_state& stream, std::span<const nghttp2_nv> fields, http_stream_end end_stream) {
     check_nghttp2(nghttp2_submit_headers(session_.get(), static_cast<std::uint8_t>(http_stream_ends(end_stream) ? NGHTTP2_FLAG_END_STREAM : NGHTTP2_FLAG_NONE), static_cast<std::int32_t>(stream.id()), nullptr, fields.data(), fields.size(), nullptr));
+    stream.mark_request_processed();
     if (stream.push_reservation() == http2_push_reservation::local && stream.hold_peer_concurrency_slot()) {
         ++active_local_request_streams_;
     }
@@ -136,14 +138,24 @@ tl::expected<http_stream_id, http_submit_status> http2_engine::submit_request_he
         return tl::unexpected(*error);
     }
     const auto extended_connect = request.protocol_ && peer_setting(NGHTTP2_SETTINGS_ENABLE_CONNECT_PROTOCOL) != 1 ? http_submit_status::peer_capability_unavailable : http_submit_status::accepted;
-    binary_request_plan plan(request, offer);
+    binary_request_plan plan(request, http_protocol_version::http2, offer);
     if (const auto status = plan.prepare(outbound_field_limit(), local_settings_.request_target_policy_, extended_connect); status != http_submit_status::accepted) {
         return tl::unexpected(status);
     }
     if (active_local_request_streams_ >= local_settings_.max_concurrent_streams_) {
         return tl::unexpected(http_submit_status::local_stream_capacity_reached);
     }
-    const auto stream_id = static_cast<std::uint32_t>(nghttp2_session_get_next_stream_id(session_.get()));
+    const auto next_id = nghttp2_session_get_next_stream_id(session_.get());
+    auto stream_id = next_id;
+    if (!idle_priorities_.empty()) {
+        // With no free priority slot, open a prioritized stream rather than
+        // exceeding the combined limit. Skipping lower idle IDs closes them
+        // (RFC 9113 §5.1.1), including after a reduction of the peer's limit.
+        const auto slots = peer_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS) - active_local_request_streams_;
+        if (slots <= idle_priorities_.size()) {
+            stream_id = idle_priorities_[slots - 1].stream_id_;
+        }
+    }
     auto* stream = streams_.create(stream_id);
     if (stream == nullptr) {
         return tl::unexpected(http_submit_status::local_stream_capacity_reached);
@@ -154,6 +166,9 @@ tl::expected<http_stream_id, http_submit_status> http2_engine::submit_request_he
         section.prepare_request(plan);
         const auto fields = section.nv();
         const auto flags = plan.ends_with_head_ ? NGHTTP2_FLAG_END_STREAM : NGHTTP2_FLAG_NONE;
+        if (stream_id != next_id) {
+            check_nghttp2(nghttp2_session_set_next_stream_id(session_.get(), static_cast<std::int32_t>(stream_id)));
+        }
         submitted = nghttp2_submit_headers(session_.get(), static_cast<std::uint8_t>(flags), -1, nullptr, fields.data(), fields.size(), nullptr);
         check_nghttp2(submitted);
     } catch (...) {
@@ -163,6 +178,7 @@ tl::expected<http_stream_id, http_submit_status> http2_engine::submit_request_he
     if (static_cast<std::uint32_t>(submitted) != stream_id) {
         std::terminate();
     }
+    discard_idle_priorities_before(stream_id + 1U);
     stream->message_.send_request_head(plan);
     if (stream->hold_peer_concurrency_slot()) {
         ++active_local_request_streams_;
@@ -215,7 +231,7 @@ http_data_submit_result http2_connection::submit_data(http_stream_id stream_id, 
 tl::expected<http_stream_request_head_event, http_submit_status> http2_connection::submit_push_request(http_stream_id associated_stream_id, const http_request_head_view& request) {
     auto& engine = *impl_;
     const auto native_id = detail::try_http2_stream_id(associated_stream_id);
-    const auto* parent_value = native_id ? engine.streams_.find(*native_id) : nullptr;
+    auto* parent_value = native_id ? engine.streams_.find(*native_id) : nullptr;
     const auto promised_id = static_cast<std::uint32_t>(nghttp2_session_get_next_stream_id(engine.session_.get()));
     if (!native_id || engine.role_ != http_connection_role::server || !engine.peer_settings_.has_value() || engine.connection_error_ || engine.drain_.draining() || !parent_value || parent_value->is_aborted() || (*native_id & 1U) == 0 || !parent_value->message_.received_head() || parent_value->message_.is_connect() || parent_value->message_.send_ended() || promised_id > detail::http2_max_stream_id) {
         return tl::unexpected(http_submit_status::invalid_state);
@@ -223,7 +239,7 @@ tl::expected<http_stream_request_head_event, http_submit_status> http2_connectio
     if (engine.peer_setting(NGHTTP2_SETTINGS_ENABLE_PUSH) == 0) {
         return tl::unexpected(http_submit_status::peer_capability_unavailable);
     }
-    detail::binary_request_plan plan(request);
+    detail::binary_request_plan plan(request, http_protocol_version::http2);
     if (!plan.prepare_push(engine.outbound_field_limit(), engine.local_settings_.request_target_policy_)) {
         return tl::unexpected(http_submit_status::invalid_message);
     }
@@ -243,6 +259,7 @@ tl::expected<http_stream_request_head_event, http_submit_status> http2_connectio
         if (static_cast<std::uint32_t>(submitted) != promised_id) {
             std::terminate();
         }
+        parent_value->mark_request_processed();
     } catch (...) {
         engine.streams_.remove(promised_id);
         throw;
@@ -327,6 +344,11 @@ http_submit_status http2_connection::submit_reset(http_stream_id stream_id, http
         return engine.close_stream(stream, http_stream_close_source::local, http2_error_code::no_error, detail::http2_engine::close_notification_type::owner_already_knows) ? http_submit_status::accepted : http_submit_status::closed;
     }
     if ((engine.role_ == http_connection_role::server && !stream->message_.received_head()) || (stream->closed() && error != http2_error_code::protocol_error)) {
+        return http_submit_status::invalid_state;
+    }
+    // RFC 9113 §8.7: an interim or final response or an associated push
+    // already demonstrates processing. A refusal would invite a replay.
+    if (error == http2_error_code::refused_stream && stream->request_processed()) {
         return http_submit_status::invalid_state;
     }
     try {

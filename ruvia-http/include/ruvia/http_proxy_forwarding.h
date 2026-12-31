@@ -206,9 +206,9 @@ template <typename source_type>
 http_connection_nominated_fields parse_http_connection_nominated_fields(source_type&&) = delete;
 http_connection_nominated_fields parse_http_connection_nominated_fields(std::initializer_list<http_header_view>) = delete;
 
-// Protocol hop-by-hop fields (RFC 9110 section 7.6.1): Connection, Keep-Alive,
-// Proxy-Connection, TE, Transfer-Encoding, Trailer, Upgrade,
-// Proxy-Authenticate, and Proxy-Authorization.
+// Fields to strip before forwarding (RFC 9110 sections 7.6.1 and 11.7):
+// Connection, Keep-Alive, Proxy-Connection, TE, Transfer-Encoding, Trailer,
+// Upgrade, Proxy-Authenticate, Proxy-Authorization and Proxy-Authentication-Info.
 [[nodiscard]] bool is_http_hop_by_hop_field_name(std::string_view field_name) noexcept;
 
 // Standard connection control/hop-by-hop tokens ("close", "keep-alive", and the

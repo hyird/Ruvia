@@ -4,13 +4,11 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "ruvia/stop_token.h"
-#include "ruvia/worker_cancellation.h"
+#include "ruvia/worker_timer.h"
 
 namespace ruvia::detail {
 
 class http_client_pool;
-class http_client_response_state;
 
 template <typename node_type>
 struct intrusive_list_link final {
@@ -109,71 +107,10 @@ struct http_client_idle_node final {
     bool linked_{false};
     http_client_idle_link pool_link_{};
     http_client_idle_link worker_link_{};
+    worker_timer_registration timer_{};
 };
 
 template <http_client_idle_link http_client_idle_node::* link_member>
 using http_client_idle_lru_list = intrusive_list<http_client_idle_node, link_member>;
-
-// O(1) indexed cancellation directory entry embedded on the waiting stack frame.
-struct http_client_cancel_entry final {
-    void* context_{nullptr};
-    void (*cancel_)(void*) noexcept {nullptr};
-
-    void cancel() const noexcept {
-        if (cancel_ != nullptr) {
-            cancel_(context_);
-        }
-    }
-};
-
-class http_client_cancellation_guard final {
-public:
-    http_client_cancellation_guard(http_client_pool& pool, void* context, void (*on_cancel)(void*) noexcept);
-    http_client_cancellation_guard(const http_client_cancellation_guard&) = delete;
-    http_client_cancellation_guard& operator=(const http_client_cancellation_guard&) = delete;
-    http_client_cancellation_guard(http_client_cancellation_guard&&) = delete;
-    http_client_cancellation_guard& operator=(http_client_cancellation_guard&&) = delete;
-    ~http_client_cancellation_guard();
-
-    [[nodiscard]] std::uint64_t ticket() const noexcept {
-        return directory_lease_.ticket_;
-    }
-    void arm(const stop_token& stop);
-
-private:
-    struct directory_lease final {
-        http_client_pool& pool_;
-        std::uint64_t ticket_{0};
-        directory_lease(http_client_pool& pool, http_client_cancel_entry& entry);
-        ~directory_lease();
-    };
-
-    http_client_cancel_entry entry_;
-    directory_lease directory_lease_;
-    std::uint64_t registered_ticket_{0};
-    // Declared last so stop_registration joins before the directory slot is released.
-    worker_cancellation_registration<worker_cancellation_target<http_client_pool>> registration_;
-};
-
-class http_client_response_cancellation final {
-public:
-    http_client_response_cancellation(http_client_pool& pool, http_client_response_state& response, void* context, void (*on_cancel)(void*) noexcept);
-    http_client_response_cancellation(const http_client_response_cancellation&) = delete;
-    http_client_response_cancellation& operator=(const http_client_response_cancellation&) = delete;
-    http_client_response_cancellation(http_client_response_cancellation&&) = delete;
-    http_client_response_cancellation& operator=(http_client_response_cancellation&&) = delete;
-    ~http_client_response_cancellation();
-
-    [[nodiscard]] std::uint64_t ticket() const noexcept {
-        return guard_.ticket();
-    }
-    void arm(const stop_token& stop) {
-        guard_.arm(stop);
-    }
-
-private:
-    http_client_response_state& response_;
-    http_client_cancellation_guard guard_;
-};
 
 }  // namespace ruvia::detail

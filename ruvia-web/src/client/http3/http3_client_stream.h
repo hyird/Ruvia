@@ -23,6 +23,8 @@ class http3_transport_action_event;
 
 namespace ruvia::detail {
 
+struct http_client_alt_svc_selection;
+
 struct http3_client_stream final : multiplexed_client_stream {
     http3_client_stream(http3_client_connection::session& owner, http_client_response_state& response, const client_exchange_deadline_tracker& deadlines);
     ~http3_client_stream();
@@ -53,9 +55,10 @@ struct http3_client_stream final : multiplexed_client_stream {
 
     http3_client_connection::session& owner_;
     intrusive_list_link<http3_client_stream> unassigned_link_{};
+    // Borrowed from the execution that owns this attempt, never from the mutable cache.
+    const http_client_alt_svc_selection* alternative_{};
     bool early_{};
     bool retry_425_{};
-    bool rejected_{};
     bool reset_requested_{};
     std::optional<http3_error_code> stop_sending_error_;
 

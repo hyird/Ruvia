@@ -45,7 +45,9 @@ public:
         return message_.read_aborted();
     }
     [[nodiscard]] bool closed() const noexcept {
-        return is_aborted() || (message_.send_ended() && !deferred_fin_ && peer_half_closed());
+        // A local FIN can cross a fragmented terminal HEADERS. nghttp2 still
+        // counts the stream until the field block completes (RFC 9113 §§5.1, 8.1).
+        return is_aborted() || (message_.send_ended() && !deferred_fin_ && message_.read_ended());
     }
 
     void defer_fin() noexcept {
@@ -55,6 +57,16 @@ public:
         const bool pending = deferred_fin_;
         deferred_fin_ = false;
         return pending;
+    }
+
+    void mark_request_processed() noexcept {
+        request_processed_ = true;
+    }
+    [[nodiscard]] bool request_processed() const noexcept {
+        return request_processed_;
+    }
+    [[nodiscard]] bool peer_processed_request() const noexcept {
+        return request_processed_ || message_.received_any_response_head();
     }
 
     void reserve_push(http2_push_reservation reservation, http_known_method method) noexcept {
@@ -121,6 +133,7 @@ private:
     bool local_concurrency_slot_held_ : 1 {false};
     bool head_end_pending_ : 1 {false};
     bool deferred_fin_ : 1 {false};
+    bool request_processed_ : 1 {false};
     bool owner_reset_pending_ : 1 {false};
 };
 

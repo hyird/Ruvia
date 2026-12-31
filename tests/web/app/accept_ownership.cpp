@@ -157,7 +157,7 @@ TEST(Ruvia, multi_listener_tcp_tls_preserves_connection_worker_and_joins_pending
             }};
         },
             {.connection_scan_interval_ = 5ms});
-        group.set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = http.port(), .https_ = {.port_ = https.port(), .tls_ = tls_cfg(identity)}}}});
+        group.set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = http.port(), .https_ = {.port_ = https.port(), .tls_ = tls_cfg(identity), .dispatch_ = ruvia::http_dispatch::request_stream}}}});
         rt.call0(group.start(rt.w0()));
         EXPECT_EQ(observed->live_.load(), 3U);
 

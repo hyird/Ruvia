@@ -91,6 +91,9 @@ struct quic_pair_options final {
     std::size_t max_pending_datagram_bytes_{ruvia::http3_quic_transport_options{}.max_pending_datagram_bytes_};
     ruvia::http3_server_options http3_{};
     std::uint32_t version_{ruvia::quic_version_v1};
+    std::size_t client_max_udp_payload_size_{ruvia::http3_quic_transport_options{}.max_udp_payload_size_};
+    std::optional<std::uint64_t> server_max_datagram_frame_size_{};
+    std::optional<std::uint64_t> server_max_udp_payload_size_{};
 };
 
 [[nodiscard]] ruvia::http3_quic_server_options accept_initial(ruvia::byte_view packet, const ruvia::http3_quic_path& path, ruvia::quic_timestamp now, const quic_pair_options& opts) {
@@ -141,12 +144,13 @@ public:
                 .initial_path_ = client_path_,
                 .version_ = opts.version_,
                 .initial_timestamp_ = now_,
+                .max_udp_payload_size_ = opts.client_max_udp_payload_size_,
                 .max_pending_datagram_bytes_ = opts.max_pending_datagram_bytes_,
             },
             .http3_ = {.settings_ = {.enable_h3_datagram_ = opts.http3_.settings_.enable_h3_datagram_}},
         }));
         client_tls_.bind(*client_);
-        std::array<std::byte, 1350> buf{};
+        std::array<std::byte, 2048> buf{};
         const auto init = client_->next_datagram(buf, now_);
         initial_bytes_ = init.written_bytes_;
         drain_events(*client_, client_events_);
@@ -154,6 +158,15 @@ public:
         const auto server_options = accept_initial(bytes, server_path_, now_, opts);
         server_reset_token_ = *server_options.stateless_reset_token_;
         server_.emplace(ruvia::http3_quic_connection::server(server_options));
+        if (opts.server_max_datagram_frame_size_ || opts.server_max_udp_payload_size_) {
+            auto* native = server_->native();
+            auto params = *ngtcp2_conn_get_local_transport_params2(native);
+            params.max_datagram_frame_size = opts.server_max_datagram_frame_size_.value_or(params.max_datagram_frame_size);
+            params.max_udp_payload_size = opts.server_max_udp_payload_size_.value_or(params.max_udp_payload_size);
+            if (ngtcp2_conn_set_local_transport_params(native, &params) != 0) {
+                throw std::runtime_error("failed to set server datagram limits");
+            }
+        }
         server_tls_.bind(*server_);
         (void)server_->receive_datagram(server_path_, init.ecn_, bytes, now_);
         drain_events(*server_, server_events_);
@@ -195,7 +208,7 @@ public:
 private:
     std::size_t relay(ruvia::http3_quic_connection& from, std::list<ruvia::http3_event>& fe, ruvia::http3_quic_connection& to, const ruvia::http3_quic_path& tp, std::list<ruvia::http3_event>& te) {
         std::size_t moved = 0;
-        std::array<std::byte, 1350> buf{};
+        std::array<std::byte, 2048> buf{};
         for (;;) {
             const auto w = from.next_datagram(buf, now_);
             drain_events(from, fe);
@@ -278,6 +291,11 @@ void register_resumption_routes(ruvia::router& router_val) {
         routes.get("/resumption/route", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
             co_return make_route_response(c);
         });
+        routes.get("/resumption/misdirected", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+            auto response = make_route_response(c);
+            response.status(ruvia::http_status::misdirected_request);
+            co_return response;
+        });
         routes.post("/resumption/route", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
             (void)co_await c.body().read_text();
             co_return make_route_response(c);
@@ -316,9 +334,9 @@ public:
             return ruvia::server_tls_config{.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = id.ca_file_, .private_key_file_ = id.private_key_file()}}}}};
         };
         group_->set_listeners({
-            {.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = enabled_tcp_.endpoint().port(), .tls_ = tls(), .transport_ = ruvia::http3_service{.port_ = enabled_udp_.endpoint().port(), .early_data_ = true}}},
-            {.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = disabled_tcp_.endpoint().port(), .tls_ = tls(), .transport_ = ruvia::http3_service{.port_ = disabled_udp_.endpoint().port()}}},
-            {.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = retry_tcp_.endpoint().port(), .tls_ = tls(), .transport_ = ruvia::http3_service{.port_ = retry_udp_.endpoint().port(), .retry_ = true}}},
+            {.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = enabled_tcp_.endpoint().port(), .tls_ = tls(), .dispatch_ = ruvia::http_dispatch::request_stream, .transport_ = ruvia::http3_service{.port_ = enabled_udp_.endpoint().port(), .early_data_ = true}}},
+            {.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = disabled_tcp_.endpoint().port(), .tls_ = tls(), .dispatch_ = ruvia::http_dispatch::request_stream, .transport_ = ruvia::http3_service{.port_ = disabled_udp_.endpoint().port()}}},
+            {.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = retry_tcp_.endpoint().port(), .tls_ = tls(), .dispatch_ = ruvia::http_dispatch::request_stream, .transport_ = ruvia::http3_service{.port_ = retry_udp_.endpoint().port(), .retry_ = true}}},
         });
         auto loop = pool_.worker(0);
         loop.submit(group_->start(loop)).take_value().take_value();
@@ -538,6 +556,52 @@ TEST(Ruvia, http3_tickets_follow_wire_settings_and_transport_not_local_output_li
     check_resumption({.max_request_streams_ = 7, .http3_ = {.enable_connect_protocol_ = true}, .version_ = ruvia::quic_version_v2}, false);
 }
 
+TEST(Ruvia, http3_quic_initial_output_and_retry_connection_ids) {
+    using connection = ruvia::http3_quic_connection;
+    const ruvia::http3_quic_path path{loopback_endpoint(50000), loopback_endpoint(443)};
+    ruvia::http3_quic_client_options options{
+        .transport_ = {
+            .configure_crypto_callbacks_ = ruvia::install_http3_quic_client_crypto_callbacks,
+            .owner_callbacks_ = {.get_new_connection_id_ = ruvia::test::http3_test_new_connection_id},
+            .source_connection_id_ = ruvia::quic_cid(ruvia::as_bytes("client01")),
+            .destination_connection_id_ = ruvia::quic_cid(ruvia::as_bytes("initial1")),
+            .initial_path_ = path,
+            .version_ = 0,
+            .initial_timestamp_ = NGTCP2_SECONDS,
+            .idle_timeout_ = 1ns,
+        },
+    };
+    EXPECT_THROW((void)connection::client(options), std::invalid_argument);
+    options.transport_.version_ = ruvia::quic_version_v1;
+    ruvia::test::http3_test_client_tls tls(shared_identity().ca_file_, "localhost");
+    auto client = connection::client(options);
+    tls.bind(client);
+    EXPECT_EQ(ngtcp2_conn_get_local_transport_params2(client.native())->max_idle_timeout, NGTCP2_MILLISECONDS);
+
+    std::array<std::byte, 1200> buffer{};
+    EXPECT_EQ(client.next_datagram(std::span(buffer).first(1199), NGTCP2_SECONDS).status_, ruvia::http3_quic_status::invalid_state);
+    const auto initial = client.next_datagram(buffer, NGTCP2_SECONDS);
+    ASSERT_EQ(initial.status_, ruvia::http3_quic_status::accepted);
+    ASSERT_EQ(initial.written_bytes_, buffer.size());
+    auto server = accept_initial(buffer, {path.remote_, path.local_}, NGTCP2_SECONDS, {});
+    ASSERT_EQ(server.original_destination_connection_id_, options.transport_.destination_connection_id_);
+    server.transport_.version_ = 0x1a2a3a4a;
+    EXPECT_THROW((void)connection::server(server), std::invalid_argument);
+    server.transport_.version_ = ruvia::quic_version_v1;
+    server.original_destination_connection_id_ = ruvia::quic_cid(ruvia::as_bytes("short"));
+    EXPECT_THROW((void)connection::server(server), std::invalid_argument);
+    server.original_destination_connection_id_ = options.transport_.destination_connection_id_;
+    server.retry_token_ = ruvia::as_bytes("token");
+    server.retry_source_connection_id_ = server.original_destination_connection_id_;
+    EXPECT_THROW((void)connection::server(server), std::invalid_argument);
+    server.retry_source_connection_id_ = ruvia::quic_cid(ruvia::as_bytes("retry"));
+    auto retried = connection::server(server);
+    const auto* params = ngtcp2_conn_get_local_transport_params2(retried.native());
+    ASSERT_TRUE(params->retry_scid_present && params->original_dcid_present);
+    EXPECT_EQ(params->retry_scid.datalen, 5U);
+    EXPECT_EQ(params->original_dcid.datalen, 8U);
+}
+
 TEST(Ruvia, http3_quic_engine_handshake_datagrams_credit_and_stateless_reset) {
     using status = ruvia::http3_quic_status;
     ruvia::test::tls_identity id("localhost");
@@ -573,21 +637,28 @@ TEST(Ruvia, http3_quic_engine_handshake_datagrams_credit_and_stateless_reset) {
         std::array<std::uint8_t, 32> rnd{};
         ASSERT_EQ(RAND_bytes(rnd.data(), static_cast<int>(rnd.size())), 1);
         std::array<std::byte, 64> pkt{};
-        EXPECT_EQ(ruvia::write_http3_quic_stateless_reset(pair.server_reset_token_, std::as_bytes(std::span(rnd)), pkt, 21), 0U);
-        const auto w = ruvia::write_http3_quic_stateless_reset(pair.server_reset_token_, std::as_bytes(std::span(rnd)), pkt, 44);
-        EXPECT_TRUE(w >= 22 && w <= 44 && pair.client_->receive_datagram(pair.client_path_, NGTCP2_ECN_NOT_ECT, std::span<const std::byte>(pkt.data(), w), pair.now_).status_ == status::closed && pair.client_->stateless_reset_received());
+        const auto random = std::as_bytes(std::span(rnd));
+        EXPECT_EQ(ruvia::write_http3_quic_stateless_reset(pair.server_reset_token_, random, pkt, 20), 0U);
+        EXPECT_EQ(ruvia::write_http3_quic_stateless_reset(pair.server_reset_token_, random.first(4), pkt, 21), 0U);
+        ASSERT_EQ(ruvia::write_http3_quic_stateless_reset(pair.server_reset_token_, random.first(5), pkt, 21), 21U);
+        EXPECT_EQ(pkt.front() & std::byte{0xc0}, std::byte{0x40});
+        EXPECT_TRUE(std::ranges::equal(ruvia::byte_view(pkt).subspan(5, 16), pair.server_reset_token_));
+        const auto w = ruvia::write_http3_quic_stateless_reset(pair.server_reset_token_, random, pkt, 44);
+        ASSERT_EQ(w, 44U);
+        EXPECT_TRUE(pair.client_->receive_datagram(pair.client_path_, NGTCP2_ECN_NOT_ECT, std::span<const std::byte>(pkt.data(), w), pair.now_).status_ == status::closed && pair.client_->stateless_reset_received());
     }
+    constexpr ruvia::http_request_head_view udp{.method_ = "CONNECT", .protocol_ = "connect-udp", .authority_ = "localhost", .target_ = "/.well-known/masque/udp/echo.test/53/"};
     // 2. QUIC DATAGRAM FIFO, count/byte backpressure, stream-reset capacity release, and zero initial stream credit.
     {
         constexpr std::size_t pending_bytes = 128;
-        in_memory_h3_pair pair(id, {.max_request_streams_ = 0, .max_pending_datagram_bytes_ = pending_bytes, .http3_ = {.settings_ = {.enable_h3_datagram_ = true}}});
+        in_memory_h3_pair pair(id, {.max_request_streams_ = 0, .max_pending_datagram_bytes_ = pending_bytes, .http3_ = {.settings_ = {.enable_h3_datagram_ = true}, .enable_connect_protocol_ = true}});
         pair.start_h3();
         auto& client = *pair.client_;
         EXPECT_FALSE(client.open_request_stream());
         ngtcp2_conn_extend_max_streams_bidi(pair.server_->native(), 2);
         pair.exchange();
         const auto s0 = *client.open_request_stream();
-        ASSERT_EQ(client.submit_request_head(s0, {.method_ = "CONNECT", .authority_ = "localhost:443"}), ruvia::http_submit_status::accepted);
+        ASSERT_EQ(client.submit_request_head(s0, udp), ruvia::http_submit_status::accepted);
         pair.exchange();
         const auto max_sz = client.max_datagram_payload_size(s0);
         ASSERT_GT(max_sz, 0U);
@@ -611,11 +682,110 @@ TEST(Ruvia, http3_quic_engine_handshake_datagrams_credit_and_stateless_reset) {
         ASSERT_TRUE(client.submit_datagram(s0, ruvia::as_bytes(pkt)) == status::accepted && client.submit_datagram(s0, {}) == status::would_block);
         client.reset_stream(s0, ruvia::http3_error_code::request_cancelled);
         EXPECT_EQ(client.max_datagram_payload_size(s0), 0U);
+        pair.server_events_.clear();
         pair.exchange();
+        EXPECT_TRUE(std::ranges::none_of(pair.server_events_, [](const auto& event) {
+            return event.datagram() != nullptr;
+        }));
         const auto s1 = *client.open_request_stream();
-        ASSERT_EQ(client.submit_request_head(s1, {.authority_ = "localhost"}), ruvia::http_submit_status::accepted);
+        ASSERT_EQ(client.submit_request_head(s1, udp), ruvia::http_submit_status::accepted);
         EXPECT_EQ(client.submit_datagram(s1, ruvia::as_bytes(pkt)), status::accepted);
     }
+    // 3. Unlike reset, graceful FIN must leave previously accepted datagrams
+    // sendable even when a sibling's datagram is at the front of the FIFO.
+    {
+        in_memory_h3_pair pair(id, {.http3_ = {.settings_ = {.enable_h3_datagram_ = true}, .enable_connect_protocol_ = true}});
+        pair.start_h3();
+        auto& server = *pair.server_;
+        const auto closing = pair.client_->open_request_stream().value();
+        const auto sibling = pair.client_->open_request_stream().value();
+        for (const auto stream : {closing, sibling}) {
+            ASSERT_EQ(pair.client_->submit_request_head(stream, udp), ruvia::http_submit_status::accepted);
+        }
+        pair.exchange();
+        const ruvia::http_response connected;
+        for (const auto stream : {closing, sibling}) {
+            ASSERT_TRUE(server.submit_connect_response_head(stream, connected));
+        }
+        pair.exchange();
+        ASSERT_EQ(server.submit_datagram(closing, ruvia::as_bytes("a")), status::accepted);
+        ASSERT_EQ(server.submit_datagram(sibling, ruvia::as_bytes("b")), status::accepted);
+        ASSERT_EQ(server.submit_datagram(closing, ruvia::as_bytes("c")), status::accepted);
+        ASSERT_EQ(server.finish_stream(closing), ruvia::http_finish_status::accepted);
+        EXPECT_EQ(server.submit_datagram(closing, {}), status::invalid_state);
+        pair.exchange();
+        std::string received;
+        for (const auto& event : pair.client_events_) {
+            if (const auto* data = event.datagram()) {
+                EXPECT_EQ(data->stream_id(), data->text() == "b" ? sibling : closing);
+                received.append(data->text());
+            } else if (const auto* end = event.tunnel_end()) {
+                EXPECT_EQ(end->stream_id(), closing);
+                received.push_back('!');
+            }
+        }
+        EXPECT_EQ(received, "abc!");
+    }
+}
+
+TEST(Ruvia, http3_quic_datagram_frame_and_path_limits_before_fin) {
+    using status = ruvia::http3_quic_status;
+    ruvia::test::tls_identity id("localhost");
+    ruvia::configure_http3_server_tls_context(*id.context_.native_handle(), ruvia::http3_quic_early_data::disabled);
+    constexpr ruvia::http_request_head_view udp{.method_ = "CONNECT", .protocol_ = "connect-udp", .authority_ = "localhost", .target_ = "/.well-known/masque/udp/echo.test/53/"};
+    // A one-byte Quarter Stream ID alone costs three frame bytes. Growing
+    // Datagram Data from 63 to 64 bytes also grows the Length field.
+    const auto check = [&](std::uint64_t frame, std::uint64_t packet, std::optional<std::size_t> expected) {
+        SCOPED_TRACE(frame);
+        SCOPED_TRACE(packet);
+        in_memory_h3_pair pair(id, {.http3_ = {.settings_ = {.enable_h3_datagram_ = true}, .enable_connect_protocol_ = true}, .client_max_udp_payload_size_ = 2048, .server_max_datagram_frame_size_ = frame, .server_max_udp_payload_size_ = packet});
+        pair.start_h3();
+        auto& client = *pair.client_;
+        const auto stream = client.open_request_stream().value();
+        ASSERT_EQ(client.submit_request_head(stream, udp), ruvia::http_submit_status::accepted);
+        pair.exchange();
+        const ruvia::http_response connected;
+        ASSERT_TRUE(pair.server_->submit_connect_response_head(stream, connected));
+        pair.exchange();
+        const auto limit = client.max_datagram_payload_size(stream);
+        if (expected) {
+            ASSERT_EQ(limit, *expected);
+        } else {
+            ASSERT_GT(limit, 0U);
+            EXPECT_LT(limit, packet);
+            EXPECT_LT(limit, ngtcp2_conn_get_path_max_tx_udp_payload_size2(client.native()));
+        }
+        std::string data(limit + 1, 'x');
+        EXPECT_EQ(client.submit_datagram(stream, ruvia::as_bytes(data)), status::invalid_state);
+        data.pop_back();
+        const bool fits = frame >= 3;
+        ASSERT_EQ(client.submit_datagram(stream, ruvia::as_bytes(data)), fits ? status::accepted : status::invalid_state);
+        ASSERT_EQ(client.finish_stream(stream), ruvia::http_finish_status::accepted);
+        pair.exchange();
+        bool received = false, ended = false;
+        for (const auto& event : pair.server_events_) {
+            if (const auto* datagram = event.datagram()) {
+                EXPECT_FALSE(received || ended);
+                EXPECT_EQ(datagram->text(), data);
+                received = true;
+            } else if (const auto* end = event.tunnel_end()) {
+                EXPECT_EQ(end->stream_id(), stream);
+                ended = true;
+            }
+        }
+        EXPECT_EQ(received, fits);
+        EXPECT_TRUE(ended);
+    };
+    // RFC 9221 §3: absent max_datagram_frame_size disables native
+    // datagrams in this direction, not the CONNECT-UDP stream.
+    check(0, 1200, 0);
+    check(2, 1200, 0);
+    check(3, 1200, 0);
+    check(65, 1200, 62);
+    check(66, 1200, 62);
+    check(67, 1200, 63);
+    check(65535, 1200, std::nullopt);
+    check(65535, 65527, std::nullopt);
 }
 
 struct quic_peer_state final {
@@ -782,10 +952,13 @@ TEST(Ruvia, http3_websocket_reselects_tcp_without_replaying_or_disabling_alt_svc
             negotiate,
             http1_single_slot,
             rejected,
+            misdirected,
         };
-        for (const auto mode : {scenario::negotiate, scenario::http1_single_slot, scenario::rejected}) {
+        for (const auto mode : {scenario::negotiate, scenario::http1_single_slot, scenario::rejected, scenario::misdirected}) {
             SCOPED_TRACE(static_cast<int>(mode));
-            const bool enabled = mode == scenario::rejected;
+            const bool misdirected = mode == scenario::misdirected;
+            const bool enabled = mode == scenario::rejected || misdirected;
+            const auto rejection = misdirected ? ruvia::http_status::misdirected_request : ruvia::http_status::forbidden;
             const bool single_slot = mode == scenario::http1_single_slot;
             asio::ip::udp::socket alternative(ruvia::asio_context(loop), {asio::ip::address_v4::loopback(), 0});
             const auto port = alternative.local_endpoint().port();
@@ -794,7 +967,7 @@ TEST(Ruvia, http3_websocket_reselects_tcp_without_replaying_or_disabling_alt_svc
             cfg.connection_limits_.max_open_ = single_slot ? 1 : 2;
             quic_peer_state state;
             ruvia::task_group tasks(loop);
-            tasks.spawn(serve_quic_peer(alternative, *identity.context_.native_handle(), {.http3_ = {.enable_connect_protocol_ = enabled}}, state, [enabled](ruvia::http3_quic_connection& connection, const ruvia::http3_event& event) {
+            tasks.spawn(serve_quic_peer(alternative, *identity.context_.native_handle(), {.http3_ = {.enable_connect_protocol_ = enabled}}, state, [enabled, rejection](ruvia::http3_quic_connection& connection, const ruvia::http3_event& event) {
                 const auto* head = event.request_head();
                 if (!head) {
                     return;
@@ -811,7 +984,7 @@ TEST(Ruvia, http3_websocket_reselects_tcp_without_replaying_or_disabling_alt_svc
                     EXPECT_EQ(head->stream_id(), enabled ? 4U : 0U);
                 }
                 ruvia::http_response response;
-                response.status(websocket ? ruvia::http_status::forbidden : ruvia::http_status::no_content);
+                response.status(websocket ? rejection : ruvia::http_status::no_content);
                 EXPECT_TRUE(connection.submit_response_head(head->stream_id(), response));
             }));
             std::exception_ptr failure;
@@ -830,8 +1003,15 @@ TEST(Ruvia, http3_websocket_reselects_tcp_without_replaying_or_disabling_alt_svc
                         EXPECT_FALSE(opened);
                         if (!opened) {
                             EXPECT_EQ(opened.error().code(), ruvia::http_client_errc::handshake_rejected);
-                            EXPECT_EQ(opened.error().status(), ruvia::http_status::forbidden);
+                            EXPECT_EQ(opened.error().status(), rejection);
                             EXPECT_TRUE(opened.error().request_written());
+                        }
+                        if (misdirected) {
+                            auto after = unwrap_client(co_await client.get("/learn").send());
+                            EXPECT_NE(after.protocol_version(), ruvia::http_protocol_version::http3);
+                            EXPECT_TRUE(after.ok());
+                            (void)co_await read_text(after);
+                            co_return;
                         }
                     } else {
                         auto ws = unwrap_client(std::move(opened));
@@ -870,6 +1050,67 @@ TEST(Ruvia, http3_websocket_reselects_tcp_without_replaying_or_disabling_alt_svc
                 std::rethrow_exception(failure);
             }
         }
+    });
+}
+
+TEST(Ruvia, http3_alt_svc_scopes_421_to_the_selected_service_and_origin) {
+    auto& server = h3_group_server::shared();
+    auto cfg = server.outbound_config(false);
+    cfg.base_url_ = "https://a.localhost";
+    cfg.dial_host_ = "127.0.0.1";
+    cfg.dial_port_ = server.enabled_tcp_port();
+    cfg.versions_ = {.http2_ = false, .http3_ = true};
+    const auto first = std::to_string(server.enabled_endpoint().port());
+    const auto second = std::to_string(server.disabled_endpoint().port());
+    const auto advertise = "h3=\":" + first + "\"";
+    const auto both = advertise + ", h3=\":" + second + "\"";
+    run_on_pool(1, [&](ruvia::worker_ref loop) -> ruvia::task<void> {
+        co_await with_client(loop, cfg, [&](ruvia::http_client& owner) -> ruvia::task<void> {
+            const auto client = owner.executor();
+            const auto tcp = ruvia::http_protocol_version::http11;
+            const auto h3 = ruvia::http_protocol_version::http3;
+            const auto reject = [&](ruvia::http_client_request_options options, std::string_view field, ruvia::http_protocol_version version) -> ruvia::task<void> {
+                auto response = (co_await client.get("/resumption/misdirected").configure(std::move(options)).set_header("x-advertise-alternative", field).set_header("Alt-Used", "caller.example").send()).value();
+                EXPECT_EQ(response.status(), ruvia::http_status::misdirected_request);
+                EXPECT_EQ(response.protocol_version(), version);
+                EXPECT_EQ(response.header("alt-svc"), field);
+                (void)co_await read_text(response);
+            };
+            const auto fetch = [&](ruvia::http_client_request_options options, std::string_view field, ruvia::http_protocol_version version, std::optional<std::string_view> used = std::nullopt) -> ruvia::task<void> {
+                auto response = (co_await client.get("/resumption/route").configure(std::move(options)).set_header("x-advertise-alternative", field).send()).value();
+                EXPECT_TRUE(response.ok());
+                EXPECT_EQ(response.protocol_version(), version);
+                EXPECT_EQ(response.header("x-received-alt-used"), used);
+                (void)co_await read_text(response);
+            };
+
+            // A 421 from the origin can neither install an alternative nor clear one.
+            co_await reject({}, advertise, tcp);
+            co_await fetch({}, both, tcp);
+            co_await reject({.versions_ = ruvia::http_client_versions{.http2_ = false}}, "clear", tcp);
+
+            // Same dial endpoint and SNI, but neither a different host nor a different port shares the entry.
+            co_await fetch(route_options("c.localhost", "a.localhost"), advertise, tcp);
+            co_await fetch(route_options("a.localhost:8443"), "clear", tcp);
+            auto direct = route_options("a.localhost");
+            direct.dial_port_ = ruvia::port_number(server.enabled_endpoint().port());
+            direct.versions_ = {.http1_ = false, .http2_ = false, .http3_ = true};
+            co_await reject(std::move(direct), "clear", h3);
+
+            // Reject the first alternative, preserving the second even though the 421 says clear.
+            auto rejected = (co_await client.get("/resumption/misdirected").configure(route_options("A.LOCALHOST:443", "a.localhost")).set_header("x-advertise-alternative", "clear").send()).value();
+            EXPECT_EQ(rejected.status(), ruvia::http_status::misdirected_request);
+            EXPECT_EQ(rejected.header("x-received-alt-used"), "A.LOCALHOST:" + first);
+            auto next = (co_await client.get("/resumption/misdirected").set_header("x-advertise-alternative", advertise).send()).value();
+            EXPECT_EQ(next.status(), ruvia::http_status::misdirected_request);
+            EXPECT_EQ(next.header("x-received-alt-used"), "a.localhost:" + second);
+            (void)co_await read_text(rejected);
+            (void)co_await read_text(next);
+            co_await fetch({}, advertise, tcp);
+            co_await reject({}, advertise, h3);
+            co_await fetch({}, "clear", tcp);
+            co_await fetch(route_options("c.localhost", "a.localhost"), "clear", h3, "c.localhost:" + first);
+        });
     });
 }
 
@@ -956,13 +1197,25 @@ TEST(Ruvia, http3_outbound_alt_svc_isolation_425_retry_origin_reprioritize_and_s
             for (int i = 0; i < 8 && !resumed; ++i) {
                 resumed = (co_await after_idle(route_options(auth_a))).early_;
             }
-            EXPECT_TRUE(resumed && !(co_await after_idle(route_options(auth_a, std::nullopt, "127.0.0.1"))).early_ && !(co_await after_idle(route_options("b.localhost:" + std::to_string(udp_port)))).early_);
+            EXPECT_TRUE(resumed);
+            auto once = route_options(auth_a);
+            once.allow_replay_ = false;
+            EXPECT_FALSE((co_await after_idle(std::move(once))).early_);
+            auto forwarded = route_options(auth_a);
+            forwarded.field_source_ = ruvia::http_request_field_source::forwarded;
+            EXPECT_FALSE((co_await after_idle(std::move(forwarded))).early_);
+            EXPECT_FALSE((co_await after_idle(route_options(auth_a, std::nullopt, "127.0.0.1"))).early_);
+            EXPECT_FALSE((co_await after_idle(route_options("b.localhost:" + std::to_string(udp_port)))).early_);
 
             EXPECT_EQ(co_await get_text(c, "/resumption/safe"), "one-rtt");
             (void)co_await ruvia::sleep_for(owner.worker(), 250ms);
             const auto before = early_retries.load();
             auto r425 = (co_await c.get("/resumption/retry").query("slow", "1").configure({.timeouts_ = {.acquire_ = 150ms}}).send()).value();
             EXPECT_TRUE(co_await read_text(r425) == "retried" && early_retries.load() - before == 1U);
+            (void)co_await ruvia::sleep_for(owner.worker(), 250ms);
+            auto previous_hop = (co_await c.get("/resumption/retry").set_header("Early-Data", "1").send()).value();
+            EXPECT_EQ(previous_hop.status(), ruvia::http_status::too_early);
+            EXPECT_TRUE(co_await read_text(previous_hop) == "retry" && early_retries.load() - before == 2U);
             (void)co_await ruvia::sleep_for(owner.worker(), 250ms);
             auto rbody = (co_await c.get("/resumption/body").body("buffered").send()).value();
             EXPECT_EQ(co_await read_text(rbody), "one-rtt:buffered");
@@ -1107,6 +1360,59 @@ TEST(Ruvia, http3_client_replays_rejected_early_data_beside_a_handshake_waiter) 
     });
 }
 
+TEST(Ruvia, http3_quic_version_negotiation_requires_complete_supported_versions) {
+    using status = ruvia::quic_packet_version_status;
+    const auto dcid = ruvia::as_bytes("client");
+    const auto scid = ruvia::as_bytes("server");
+    std::array<std::byte, 32> packet{};
+    const std::array invalid{ruvia::quic_version_v1, std::uint32_t{0}};
+    EXPECT_EQ(ruvia::write_quic_version_negotiation_packet(packet, 0, dcid, scid, invalid), 0U);
+    EXPECT_EQ(packet.front(), std::byte{0});
+    const std::array offered{std::uint32_t{0x1a2a3a4a}, ruvia::quic_version_v2};
+    const auto n = ruvia::write_quic_version_negotiation_packet(packet, 0, dcid, scid, offered);
+    ASSERT_EQ(n, 7 + dcid.size() + scid.size() + 8);
+    // All seven unused bits are arbitrary. Only a nonempty list of
+    // complete four-byte versions can end a Version Negotiation packet.
+    packet.front() = std::byte{0x80};
+    for (std::size_t cut = 0; cut <= 8; ++cut) {
+        const auto header = ruvia::decode_quic_packet_version_cid(ruvia::byte_view(packet).first(n - cut), 0);
+        EXPECT_EQ(header.status_, cut == 0 || cut == 4 ? status::ok : status::invalid) << cut;
+    }
+    packet.front() = std::byte{0x40};
+    const auto short_header = ruvia::decode_quic_packet_version_cid(packet, dcid.size());
+    ASSERT_EQ(short_header.status_, status::ok);
+    EXPECT_EQ(short_header.dcid_.size(), dcid.size());
+}
+
+TEST(Ruvia, http3_version_negotiation_echoes_version_independent_connection_ids) {
+    asio::io_context io;
+    asio::ip::udp::socket socket(io, asio::ip::udp::v4());
+    socket.connect(h3_group_server::shared().enabled_endpoint());
+    // RFC 9000 §§6.3, 17.2.1: reserved version 0x0a0a0a0a with a DCID
+    // longer than any supported version permits.
+    std::array<std::byte, 1200> packet{std::byte{0xc0}, std::byte{10}, std::byte{10}, std::byte{10}, std::byte{10}, std::byte{255}};
+    auto destination = std::span(packet).subspan(6, 255);
+    std::ranges::fill(destination, std::byte{0x42});
+    packet[261] = std::byte{8};
+    auto source = std::span(packet).subspan(262, 8);
+    std::ranges::fill(source, std::byte{0x13});
+    std::array<std::byte, 1200> reply{};
+    std::size_t received = 0;
+    socket.send(asio::buffer(packet));
+    socket.async_receive(asio::buffer(reply), [&received](std::error_code error, std::size_t size) {
+        if (!error) {
+            received = size;
+        }
+    });
+    io.run_for(3s);
+    ASSERT_GT(received, 7 + destination.size() + source.size());
+    const auto header = ruvia::decode_quic_packet_version_cid(ruvia::byte_view(reply).first(received), 0);
+    ASSERT_EQ(header.status_, ruvia::quic_packet_version_status::ok);
+    EXPECT_EQ(header.version_, 0U);
+    EXPECT_TRUE(std::ranges::equal(header.dcid_, source));
+    EXPECT_TRUE(std::ranges::equal(header.scid_, destination));
+}
+
 TEST(Ruvia, http3_zero_rtt_resumption_retry_and_stateless_reset_for_retired_cid) {
     auto& server = h3_group_server::shared();
     const auto early_ticket = capture_ticket(true);
@@ -1155,25 +1461,32 @@ TEST(Ruvia, http3_zero_rtt_resumption_retry_and_stateless_reset_for_retired_cid)
         std::memcpy(token.data(), params->stateless_reset_token, token.size());
         rc.close();
         asio::io_context io;
-        asio::ip::udp::socket probe(io, asio::ip::udp::v4());
-        probe.connect(server.retry_endpoint());
-        probe.non_blocking(true);
         std::array<std::uint8_t, 48> short_pkt{};
         ASSERT_EQ(RAND_bytes(short_pkt.data(), static_cast<int>(short_pkt.size())), 1);
         short_pkt[0] = static_cast<std::uint8_t>(0x40U | (short_pkt[0] & 0x3fU));
         std::memcpy(short_pkt.data() + 1, scid.data, scid.datalen);
         std::array<std::uint8_t, 128> reply{};
-        std::size_t rsz = 0;
-        for (const auto dl = std::chrono::steady_clock::now() + 3s; std::chrono::steady_clock::now() < dl;) {
-            std::error_code se, re;
-            (void)probe.send(asio::buffer(short_pkt), 0, se);
-            rsz = probe.receive(asio::buffer(reply), 0, re);
-            if (!re && rsz >= 22) {
-                break;
+        for (const auto trigger : {std::size_t{22}, std::size_t{43}, short_pkt.size()}) {
+            asio::ip::udp::socket probe(io, asio::ip::udp::v4());
+            probe.connect(server.retry_endpoint());
+            probe.non_blocking(true);
+            std::size_t rsz = 0;
+            for (const auto dl = std::chrono::steady_clock::now() + 3s; std::chrono::steady_clock::now() < dl;) {
+                std::error_code se, re;
+                (void)probe.send(asio::buffer(short_pkt, trigger), 0, se);
+                rsz = probe.receive(asio::buffer(reply), 0, re);
+                if (!re && rsz != 0) {
+                    break;
+                }
+                std::this_thread::sleep_for(20ms);
             }
-            std::this_thread::sleep_for(20ms);
+            ASSERT_GE(rsz, 21U);
+            ASSERT_LT(rsz, trigger);
+            if (trigger <= 43) {
+                EXPECT_EQ(rsz, trigger - 1);
+            }
+            EXPECT_EQ(std::memcmp(reply.data() + rsz - NGTCP2_STATELESS_RESET_TOKENLEN, token.data(), token.size()), 0);
         }
-        ASSERT_TRUE(rsz >= 22 && rsz < short_pkt.size() && std::memcmp(reply.data() + rsz - NGTCP2_STATELESS_RESET_TOKENLEN, token.data(), token.size()) == 0);
     }
 }
 
@@ -1336,6 +1649,56 @@ TEST(Ruvia, http3_quic_connection_options_packets_and_native_memory_budget) {
     auto tiny_budget = client_opts;
     tiny_budget.transport_.memory_.max_bytes_ = 64;
     EXPECT_THROW((void)ruvia::http3_quic_connection::client(tiny_budget), std::bad_alloc);
+}
+
+TEST(Ruvia, http3_quic_initial_length_is_bounded_by_the_packet_not_coalesced_data) {
+    // v1 Initial, eight-byte DCID, empty SCID, non-minimal token length.
+    const std::string prefix(
+        "\xc0\0\0\0\x01\x08"
+        "abcdefgh\0\x40\x03xyz",
+        20);
+    constexpr std::size_t datagram_size = 1200;
+    const auto available = datagram_size - prefix.size() - 2;
+    const auto decode = [&](std::size_t length, char first = '\xc0') {
+        std::string wire = prefix;
+        wire.front() = first;
+        wire.push_back(static_cast<char>(0x40 | (length >> 8)));
+        wire.push_back(static_cast<char>(length & 0xff));
+        wire.resize(datagram_size, '\0');
+        const auto initial = ruvia::decode_quic_initial_packet(ruvia::as_bytes(wire));
+        return initial && ruvia::as_chars(initial->token_) == "xyz";
+    };
+    EXPECT_FALSE(decode(19));
+    EXPECT_TRUE(decode(20));
+    EXPECT_TRUE(decode(available));
+    EXPECT_FALSE(decode(available + 1));
+    EXPECT_FALSE(decode(available, '\x80'));
+}
+
+TEST(Ruvia, http3_quic_requests_require_an_allocated_stream_with_an_open_send_side) {
+    constexpr ruvia::http_request_head_view get_request_head{.method_ = "GET", .authority_ = "example.test", .target_ = "/"};
+    auto options = ruvia::test::quic_client_options();
+    auto server_options = ruvia::test::quic_server_options(options);
+    server_options.transport_.initial_max_streams_bidi_ = 2;
+    const auto server = ruvia::http3_quic_connection::server(server_options);
+    std::array<std::byte, 512> params{};
+    const auto size = server.encode_early_transport_parameters(params);
+    ASSERT_TRUE(size);
+    auto client = ruvia::http3_quic_connection::client(options);
+    ASSERT_EQ(client.start_early_http3(ruvia::byte_view(params).first(*size), {}), ruvia::http3_quic_status::accepted);
+    EXPECT_EQ(client.submit_request_head(8, get_request_head), ruvia::http_submit_status::invalid_state);
+    EXPECT_EQ(client.submit_priority_update(8, {}), ruvia::http_submit_status::invalid_state);
+    EXPECT_EQ(client.submit_request_head(0, get_request_head), ruvia::http_submit_status::invalid_state);
+    ASSERT_EQ(client.open_request_stream(), 0U);
+    ASSERT_EQ(client.open_request_stream(), 4U);
+    EXPECT_FALSE(client.open_request_stream());
+    ASSERT_EQ(client.submit_request_head(4, get_request_head), ruvia::http_submit_status::accepted);
+    client.reset_send_stream(0, ruvia::http3_error_code::request_cancelled);
+    EXPECT_EQ(client.submit_request_head(0, get_request_head), ruvia::http_submit_status::invalid_state);
+    EXPECT_FALSE(client.closed());
+    client.reset_send_stream(2, ruvia::http3_error_code::no_error);
+    EXPECT_TRUE(client.closed());
+    EXPECT_EQ(client.application_error(), ruvia::http3_error_code::closed_critical_stream);
 }
 
 }  // namespace http3_quic_test

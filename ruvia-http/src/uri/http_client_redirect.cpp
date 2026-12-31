@@ -1,6 +1,5 @@
 #include "ruvia/http_client_redirect.h"
 
-#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -15,9 +14,7 @@
 namespace ruvia {
 namespace {
 
-// RFC 3986 §5.2.4. Keep the last contiguous run borrowed until another
-// survives. A chain of ".." can then drop a whole directory before we copy it.
-// Runs exclude the initial '/' and end in '/', including empty segments.
+// RFC 3986 §5.2.2: only a nonempty path undergoes dot-segment removal.
 [[nodiscard]] std::optional<std::string> resolve_redirect_target(const detail::uri_path_query& base, const detail::uri_path_query& reference) {
     auto path = reference.path_;
     auto query = reference.query_suffix_;
@@ -39,52 +36,8 @@ namespace {
         directory = base.path_.substr(1, base.path_.rfind('/'));
     }
 
-    std::string result{"/"};
-    std::string_view pending;
-    const auto keep = [&](std::string_view run) {
-        if (!run.empty()) {
-            // Reserve the merge bound only if discontiguous runs already
-            // require heap storage. Otherwise wait for the exact final size.
-            if (pending.size() > result.capacity() - result.size()) {
-                result.reserve(1 + directory.size() + path.size() + query.size());
-            }
-            result.append(pending);
-            pending = run;
-        }
-    };
-    const auto consume = [&](std::string_view input) {
-        std::size_t offset = 0;
-        while (offset < input.size()) {
-            const auto dot = input.find('.', offset);
-            if (dot == std::string_view::npos) {
-                break;
-            }
-            const bool parent = input.substr(dot).starts_with("..");
-            const auto end = dot + (parent ? 2U : 1U);
-            if ((dot != 0 && input[dot - 1] != '/') || (end != input.size() && input[end] != '/')) {
-                offset = end;
-                continue;
-            }
-            auto run = input.substr(0, dot);
-            if (parent) {
-                auto& last = run.empty() ? pending : run;
-                if (!last.empty()) {
-                    const auto slash = last.substr(0, last.size() - 1).rfind('/');
-                    last = slash == std::string_view::npos ? std::string_view{} : last.substr(0, slash + 1);
-                } else if (result.size() > 1) {
-                    result.resize(result.rfind('/', result.size() - 2) + 1);
-                }
-            }
-            keep(run);
-            input.remove_prefix(end == input.size() ? end : end + 1);
-            offset = 0;
-        }
-        return input;
-    };
-    keep(consume(directory));
-    const auto tail = consume(path);
-    result.reserve(result.size() + pending.size() + tail.size() + query.size());
-    result.append(pending).append(tail);
+    std::string result;
+    detail::append_normalized_uri_path(result, directory, path, query.size());
     // Malformed escapes failed during parsing. Reject %00 only if it
     // survives dot-segment removal, and only in the path.
     if (reference.path_.find("%00") != std::string_view::npos && result.find("%00") != std::string::npos) {
@@ -146,66 +99,56 @@ http_origin_view http_client_resolved_redirect::origin() const& {
 tl::expected<http_client_resolved_redirect, http_client_redirect_resolution_error> resolve_http_client_redirect_target(const http_origin_view& origin, http_client_redirect_target_options options) {
     const auto target_policy = options.request_target_policy_;
     const auto current_target = options.current_target_.view();
-    auto location = options.location_.view();
     auto base = detail::parse_uri_path_query(current_target, detail::uri_path_kind::origin_form, target_policy);
     if (!base) {
         return tl::unexpected(http_client_redirect_resolution_error::invalid_current_target);
     }
 
-    location = http_trim_ows(location);
-    if (const auto hash = location.find('#'); hash != std::string_view::npos) {
-        if (!detail::is_valid_uri_query_or_fragment(location.substr(hash + 1), target_policy)) {
-            return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
-        }
-        location = location.substr(0, hash);
+    const auto reference = detail::parse_uri_reference(http_trim_ows(options.location_), target_policy);
+    if (!reference) {
+        return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
     }
-
+    const auto scheme = reference->scheme_;
+    const auto authority = reference->authority_;
     auto target_scheme = origin.scheme();
-    std::string_view reference = location;
-    const auto delimiter = reference.find_first_of(":/?");
-    const bool has_scheme = delimiter != std::string_view::npos && reference[delimiter] == ':';
-    if (has_scheme) {
-        const auto scheme = reference.substr(0, delimiter);
-        if (!detail::is_valid_uri_scheme(scheme)) {
-            return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
-        }
+    if (!scheme.empty()) {
         const bool is_https = http_ascii_equals_ignore_case(scheme, "https");
         if (!is_https && !http_ascii_equals_ignore_case(scheme, "http")) {
+            // An unsupported Location must still be a valid URI-reference
+            // for its scheme (RFC 9110 §10.2.2, RFC 3986 §3.1).
+            if (!detail::is_valid_uri_reference_for_scheme(*reference)) {
+                return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
+            }
             return tl::unexpected(http_client_redirect_resolution_error::unsupported_scheme);
         }
+        if (!authority) {
+            return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
+        }
         target_scheme = is_https ? http_scheme::https : http_scheme::http;
-        reference.remove_prefix(delimiter + 1);
     }
 
     std::string_view resolved_host = origin.host();
     auto port = origin.port();
     bool cross_origin = false;
-    if (reference.starts_with("//")) {
-        reference.remove_prefix(2);
-        const auto authority = reference.substr(0, reference.find_first_of("/?"));
-        const auto parsed_value = parse_http_client_redirect_authority(origin, target_scheme, authority, true);
+    if (authority) {
+        const auto parsed_value = parse_http_client_redirect_authority(origin, target_scheme, *authority, true);
         if (!parsed_value) {
             return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
         }
         resolved_host = parsed_value->host_;
         port = parsed_value->port_;
         cross_origin = !parsed_value->same_origin_;
-        reference.remove_prefix(authority.size());
         // A new authority inherits neither the previous path nor its query.
         *base = {.path_ = "/"};
-    } else if (has_scheme) {
-        return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
     }
-
-    const auto parts = detail::parse_uri_path_query(reference, detail::uri_path_kind::redirect, target_policy);
-    if (!parts) {
-        return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
-    }
-    auto resolved = resolve_redirect_target(*base, *parts);
+    auto resolved = resolve_redirect_target(*base, reference->target_);
     if (!resolved) {
         return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
     }
-    return http_client_resolved_redirect(target_scheme, std::string(resolved_host), port, std::move(*resolved), cross_origin);
+    // An origin-form base always has a path. Only a new authority can
+    // replace it with an empty one (RFC 3986 §5.2.2).
+    const bool has_path = !authority || !reference->target_.path_.empty();
+    return http_client_resolved_redirect(target_scheme, std::string(resolved_host), port, std::move(*resolved), cross_origin, has_path);
 }
 
 }  // namespace ruvia

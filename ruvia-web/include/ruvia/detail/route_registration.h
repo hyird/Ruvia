@@ -1,11 +1,13 @@
 #pragma once
 
+#include <array>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
-#include <new>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -13,8 +15,12 @@
 #include <variant>
 #include <vector>
 
+#include "ruvia/detail/middleware_registration.h"
+#include "ruvia/fixed_string.h"
+#include "ruvia/http_message.h"
 #include "ruvia/http_tunnel.h"
 #include "ruvia/middleware.h"
+#include "ruvia/move_only_function.h"
 #include "ruvia/websocket.h"
 #include "ruvia/worker_services.h"
 
@@ -24,8 +30,7 @@ namespace ruvia::detail {
 [[nodiscard]] std::string_view require_extended_connect_protocol(std::string_view protocol);
 
 // Inline value storage for a member-function pointer on a final controller.
-// Lives in the immutable compiled route plan and requires no per-route heap
-// allocation.
+// The sealed host declaration owns it for the lifetime of every worker binding.
 struct inline_member_action final {
     static constexpr std::size_t max_bytes = 24;
     alignas(std::max_align_t) std::byte storage_[max_bytes]{};
@@ -60,88 +65,117 @@ struct bound_route_target final {
     const inline_member_action* action_{nullptr};
 };
 
-// One deduplicated controller type registered by one or more routes.
-// Each worker constructs and destroys its own instance on its own thread.
-struct controller_descriptor final {
-    const void* type_key_{nullptr};
-    void* (*create_)(){nullptr};
-    void (*destroy_)(void*) noexcept {nullptr};
+// A declaration is complete before it enters the catalog. Only compilation
+// assigns a worker slot, once per controller type across all route modules.
+struct controller_action final {
+    using factory_type = worker_instance (*)();
+    const void* type_key_;
+    factory_type create_;
+    inline_member_action member_;
 };
 
-template <typename controller_type>
-[[nodiscard]] void* create_controller() {
-    return std::make_unique<controller_type>().release();
-}
-
-template <typename controller_type>
-void destroy_controller(void* controller_value) noexcept {
-    std::default_delete<controller_type>{}(static_cast<controller_type*>(controller_value));
-}
-
-template <typename controller_type>
-[[nodiscard]] controller_descriptor controller_descriptor_of() noexcept {
-    static_assert(std::is_final_v<controller_type>, "controller must be final");
-    static_assert(std::is_default_constructible_v<controller_type>, "controller must be default constructible");
-    return {
-        .type_key_ = type_key<controller_type>(),
-        .create_ = &create_controller<controller_type>,
-        .destroy_ = &destroy_controller<controller_type>,
-    };
-}
-
-// Per-worker factory for a non-controller callable route. Copyable callables
-// store an immutable prototype and clone one instance per worker. Move-only
-// callables (e.g. capturing a unique_ptr on a single-worker router) own a
-// single instance and are rejected if compiled for multi-worker hosts.
 struct callable_descriptor final {
-    std::shared_ptr<const void> prototype_{};
-    void* (*create_)(const void* prototype){nullptr};
-    void (*destroy_)(void*) noexcept {nullptr};
-    std::shared_ptr<void> single_owner_{};
-
-    [[nodiscard]] bool multi_worker_safe() const noexcept {
-        return create_ != nullptr;
-    }
+    worker_instance prototype_;
+    // A move-only handler is itself the single worker's target.
+    worker_instance (*clone_)(const void*){nullptr};
 
     template <typename callable_type>
     [[nodiscard]] static callable_descriptor make(callable_type&& callable) {
         using stored_type = std::decay_t<callable_type>;
+        callable_descriptor result{erase_worker_instance(std::make_unique<stored_type>(std::forward<callable_type>(callable)))};
         if constexpr (std::copy_constructible<stored_type>) {
-            auto proto = std::make_shared<const stored_type>(std::forward<callable_type>(callable));
-            return {
-                .prototype_ = std::move(proto),
-                .create_ =
-                    [](const void* raw_proto) -> void* {
-                return std::make_unique<stored_type>(*static_cast<const stored_type*>(raw_proto)).release();
-            },
-                .destroy_ =
-                    [](void* instance) noexcept {
-                std::default_delete<stored_type>{}(static_cast<stored_type*>(instance));
-            },
-            };
-        } else {
-            return {
-                .single_owner_ = std::make_shared<stored_type>(std::forward<callable_type>(callable)),
+            result.clone_ = [](const void* prototype) {
+                return erase_worker_instance(std::make_unique<stored_type>(*static_cast<const stored_type*>(prototype)));
             };
         }
+        return result;
     }
 };
 
+using staged_route_target = std::variant<controller_action, callable_descriptor>;
+
+// One declaration may bind several distinct built-in methods in caller order,
+// or one case-sensitive extension token. No borrowed input survives the call.
+class route_methods final {
+public:
+    static constexpr auto routable_count = static_cast<std::size_t>(http_known_method::connect);
+
+    explicit route_methods(http_known_method method) noexcept :
+        methods_{method} {}
+    explicit route_methods(std::string_view token);
+    explicit route_methods(std::span<const http_known_method> methods);
+
+    [[nodiscard]] std::span<const http_known_method> values() const noexcept {
+        return std::span(methods_).first(count_);
+    }
+
+    [[nodiscard]] std::string_view extension() const noexcept {
+        return extension_;
+    }
+
+private:
+    std::array<http_known_method, routable_count> methods_{};
+    std::uint8_t count_{1};
+    std::string extension_;
+};
+
+struct staged_websocket_upgrade final {
+    route_stream_handler::invoke_type invoke_;
+    websocket_route_config config_;
+};
+
 struct staged_tunnel_upgrade final {
+    route_stream_handler::invoke_type invoke_;
     std::string protocol_;
     http_tunnel_route_config config_;
 };
 
+using staged_endpoint = std::variant<route_handler::invoke_type, route_stream_handler::invoke_type, staged_websocket_upgrade, staged_tunnel_upgrade>;
+
+struct route_param_predicate final {
+    std::string name_;
+    move_only_function<bool(std::string_view) const> test_;
+
+    [[nodiscard]] static std::shared_ptr<const route_param_predicate> take(where policy) {
+        if (!policy.rule_) {
+            throw std::invalid_argument("empty route parameter predicate");
+        }
+        return std::move(policy.rule_);
+    }
+};
+
+// Only executable modifiers carry a worker factory. The two policy alternatives
+// participate in route matching and body admission, never in dispatch.
+using staged_route_modifier = std::variant<middleware_definition, std::shared_ptr<const route_param_predicate>, std::size_t>;
+
+[[nodiscard]] inline std::size_t extract_body_limit_bytes(const body_limit& policy) noexcept {
+    return policy.max_bytes();
+}
+
+template <route_modifier modifier_type, typename... value_types>
+[[nodiscard]] staged_route_modifier capture_route_modifier(value_types&&... value) {
+    using type = std::remove_cvref_t<modifier_type>;
+    if constexpr (is_route_matcher<type>) {
+        static_assert(sizeof...(value_types) == 1, "where must be passed as a value argument");
+        return route_param_predicate::take(std::forward<value_types>(value)...);
+    } else if constexpr (is_body_limit_policy<type>) {
+        static_assert(sizeof...(value_types) == 1, "body_limit must be passed as a value argument");
+        return extract_body_limit_bytes(std::forward<value_types>(value)...);
+    } else if constexpr (route_policy<type>) {
+        return std::size_t{type::ruvia_request_body_limit_bytes};
+    } else if constexpr (sizeof...(value_types) == 0) {
+        return middleware_definition::make<type>();
+    } else {
+        return middleware_definition::from_value(std::forward<value_types>(value)...);
+    }
+}
+
 struct staged_route final {
-    std::string method_;
+    route_methods methods_;
     std::string path_;
-    // True when target_slot_ indexes controllers_, false when it indexes callables_.
-    bool is_controller_{false};
-    std::size_t target_slot_{0};
-    inline_member_action member_action_{};
-    std::variant<route_handler::invoke_type, route_stream_handler::invoke_type> invoke_;
-    std::variant<std::monostate, websocket_route_config, staged_tunnel_upgrade> upgrade_;
-    std::vector<controller_middleware_descriptor> modifiers_;
+    staged_endpoint endpoint_;
+    std::vector<staged_route_modifier> modifiers_;
+    staged_route_target target_;
 };
 
 // The one staged route declaration catalog shared by routes, route_group,
@@ -149,36 +183,19 @@ struct staged_route final {
 class route_collection final {
 public:
     route_collection() = default;
-    route_collection(const route_collection&) = default;
-    route_collection& operator=(const route_collection&) = default;
+    route_collection(const route_collection&) = delete;
+    route_collection& operator=(const route_collection&) = delete;
     route_collection(route_collection&&) noexcept = default;
     route_collection& operator=(route_collection&&) noexcept = default;
-
-    [[nodiscard]] bool empty() const noexcept {
-        return routes_.empty();
-    }
-
-    [[nodiscard]] std::span<const controller_descriptor> controllers() const noexcept {
-        return controllers_;
-    }
-
-    [[nodiscard]] std::span<const callable_descriptor> callables() const noexcept {
-        return callables_;
-    }
 
     [[nodiscard]] std::span<const staged_route> routes() const noexcept {
         return routes_;
     }
 
-    [[nodiscard]] std::size_t ensure_controller(controller_descriptor descriptor);
-    [[nodiscard]] std::size_t add_callable(callable_descriptor descriptor);
-    void append_route(staged_route route);
     void merge_from(route_collection&& other);
-    void clear() noexcept;
 
 private:
-    std::vector<controller_descriptor> controllers_;
-    std::vector<callable_descriptor> callables_;
+    friend class route_registration_sink;
     std::vector<staged_route> routes_;
 };
 

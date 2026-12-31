@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "fields/http_field_text.h"
+#include "message/http_connection_fields.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_field_syntax.h"
@@ -42,6 +43,15 @@ namespace {
     return storage;
 }
 
+// RFC 9110 §7.7, RFC 9112 §§3.2.1 and 3.2.4: project an empty path
+// onto an HTTP/1.1 request target, preserving even a bare '?'.
+[[nodiscard]] std::string_view project_empty_proxy_path(http_known_method method, std::string_view query_suffix, std::string& storage) {
+    if (!query_suffix.empty()) {
+        return compose_proxy_target_with_query("/", query_suffix.substr(1), storage);
+    }
+    return method == http_known_method::options ? std::string_view("*") : std::string_view("/");
+}
+
 template <typename normalize_type>
 [[nodiscard]] std::string normalize_owned_proxy_target(normalize_type normalize) {
     std::string storage;
@@ -53,9 +63,11 @@ template <typename normalize_type>
 }
 
 template <typename next_output_type>
-void write_non_standard_connection_options(std::span<const std::string_view> tokens, next_output_type next_output) {
+void write_non_standard_connection_options(std::span<const std::string_view> tokens, http_field_list_role role, next_output_type next_output) {
     for (const auto token : tokens) {
-        if (is_http_standard_connection_option(token)) {
+        // Keep every received nomination for stripping, but never generate
+        // an option that the sender would reject (RFC 9110 §7.6.1).
+        if (is_http_standard_connection_option(token) || (role == http_field_list_role::sender && detail::http_connection_option_conflicts_with_managed_field(token))) {
             continue;
         }
         auto& output = next_output(token.size());
@@ -73,21 +85,23 @@ std::string_view normalize_http_proxy_request_target(http_known_method method, b
         return target;
     }
     const auto scheme_sep = target.find("://");
-    if (scheme_sep == std::string_view::npos || !detail::is_valid_uri_scheme(target.substr(0, scheme_sep))) {
+    const auto scheme = target.substr(0, scheme_sep);
+    if (scheme_sep == std::string_view::npos || !detail::is_valid_uri_scheme(scheme)) {
         return target;
     }
+    // Do not turn a malformed absolute-form into a usable path or "*"
+    // by discarding an invalid authority (RFC 9112 §3.2, RFC 9110 §4.2).
     const auto remainder = target.substr(scheme_sep + 3U);
-    const auto path_or_query = remainder.find_first_of("/?");
-    if (remainder.empty() || path_or_query == 0) {
+    const auto authority = remainder.substr(0, remainder.find_first_of("/?"));
+    // An empty authority is scheme-dependent (e.g. file:///path).
+    if (!detail::is_valid_uri_authority_for_scheme(scheme, authority)) {
         return target;
     }
-    if (path_or_query == std::string_view::npos) {
-        return method == http_known_method::options ? std::string_view("*") : std::string_view("/");
+    const auto suffix = remainder.substr(authority.size());
+    if (!suffix.empty() && !detail::parse_uri_path_query(suffix, detail::uri_path_kind::component, http_request_target_policy::proxy_preserve_utf8)) {
+        return target;
     }
-    if (remainder[path_or_query] == '/') {
-        return remainder.substr(path_or_query);
-    }
-    return compose_proxy_target_with_query("/", remainder.substr(path_or_query + 1), storage);
+    return suffix.starts_with('/') ? suffix : project_empty_proxy_path(method, suffix, storage);
 }
 
 std::string_view normalize_http_proxy_request_target(const http_request& request, std::string& storage) {
@@ -95,8 +109,13 @@ std::string_view normalize_http_proxy_request_target(const http_request& request
         return request.authority();
     }
     const auto path = request.path();
-    const auto query = request.raw_query();
     const auto target = request.target();
+    // HTTP/2 and HTTP/3 can carry an empty path for a non-HTTP scheme.
+    // Extended CONNECT has protocol-specific target semantics.
+    if (path.empty() && request.known_method() != http_known_method::connect) {
+        return project_empty_proxy_path(request.known_method(), target, storage);
+    }
+    const auto query = request.raw_query();
     // An empty query is distinct from an absent query (RFC 3986 §6.2.3).
     if (query.empty() && !target.ends_with('?')) {
         return path;
@@ -183,6 +202,8 @@ bool is_http_hop_by_hop_field_name(std::string_view field_name) noexcept {
             return http_ascii_equals_ignore_case(field_name, "Proxy-Authenticate");
         case 19U:
             return http_ascii_equals_ignore_case(field_name, "Proxy-Authorization");
+        case 25U:
+            return http_ascii_equals_ignore_case(field_name, "Proxy-Authentication-Info");
         default:
             return false;
     }
@@ -253,7 +274,7 @@ bool http_connection_nominated_fields::contains(std::string_view field_name) con
 
 std::vector<std::string> http_connection_nominated_fields::non_standard_options() const {
     std::vector<std::string> result;
-    write_non_standard_connection_options(tokens(), [&result](std::size_t size) -> std::string& {
+    write_non_standard_connection_options(tokens(), http_field_list_role::recipient, [&result](std::size_t size) -> std::string& {
         auto& option = result.emplace_back();
         option.reserve(size);
         return option;
@@ -267,7 +288,7 @@ std::string http_connection_nominated_fields::rebuild_connection_field(http_conn
         output.append("Upgrade");
     }
     if (options.include_non_standard_) {
-        write_non_standard_connection_options(tokens(), [&output](std::size_t) -> std::string& {
+        write_non_standard_connection_options(tokens(), http_field_list_role::sender, [&output](std::size_t) -> std::string& {
             if (!output.empty()) {
                 output.append(", ");
             }

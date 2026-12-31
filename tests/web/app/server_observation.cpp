@@ -314,7 +314,7 @@ TEST(Ruvia, server_observers_see_client_hellos_and_http2_input_by_connection_id)
     asio::io_context io;
     ruvia::test::tcp_port_reservation http_res(io), https_res(io);
     const auto http_ep = http_res.endpoint(), https_ep = https_res.endpoint();
-    ruvia::listen_config listener{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = http_ep.port(), .https_ = {.port_ = https_ep.port(), .tls_ = tls_cfg(identity)}}};
+    ruvia::listen_config listener{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = http_ep.port(), .https_ = {.port_ = https_ep.port(), .tls_ = tls_cfg(identity), .dispatch_ = ruvia::http_dispatch::request_stream}}};
 #if defined(RUVIA_ENABLE_HTTP3)
     ruvia::test::udp_port_reservation udp_res(io);
     const auto http3_port = udp_res.endpoint().port();
@@ -371,7 +371,7 @@ TEST(Ruvia, http2_typed_observers_fingerprint_tls_frames_independently_of_record
     const auto ep = res.endpoint();
     ruvia::test::tls_identity identity("localhost", "DNS:localhost,IP:127.0.0.1");
     observed_records sink;
-    const ruvia::listen_config listener{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = ep.port(), .tls_ = tls_cfg(identity)}};
+    const ruvia::listen_config listener{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = ep.port(), .tls_ = tls_cfg(identity), .dispatch_ = ruvia::http_dispatch::request_stream}};
     auto server = make_observer_group(listener, &sink, true);
 
     for (const bool reverse : {false, true}) {

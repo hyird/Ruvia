@@ -8,11 +8,12 @@
 #include <string_view>
 #include <utility>
 
-#include "fields/http_date_parts.h"
 #include "fields/http_field_text.h"
 #include "message/http_message_access.h"
 #include "message/http_message_framing_fields.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/detail/http_digest_fields.h"
+#include "ruvia/detail/parsed_http_date.h"
 #include "ruvia/detail/response_header_batch.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_content_coding.h"
@@ -48,21 +49,24 @@ public:
     }
 
     // RFC 9111 §4.1: borrow up to the next edit. Only Accept-family
-    // fields fold OWS; quoted bytes and canonical separators stay intact.
+    // fields fold OWS and token case. The view lasts until the next call.
     [[nodiscard]] std::string_view next_part() noexcept {
         if (line_.empty()) {
-            return next_line() ? ", " : std::string_view{};
+            if (!next_line()) {
+                return {};
+            }
+            // Split Cookie lines use "; " (RFC 9113 §8.2.3, RFC 9114 §4.2.1).
+            return field_name_ == "cookie" ? "; " : ", ";
         }
         if (!fold_separators_) {
             return std::exchange(line_, {});
         }
-        bool quoted = false;
         std::size_t size = 0;
         for (; size < line_.size(); ++size) {
             const char ch = line_[size];
             if (ch == '"') {
-                quoted = !quoted;
-            } else if (quoted) {
+                quoted_ = !quoted_;
+            } else if (quoted_) {
                 if (ch == '\\' && size + 1 < line_.size()) {
                     ++size;
                 }
@@ -73,6 +77,19 @@ public:
                 ++size;
             } else if (is_http_ows_char(ch)) {
                 break;
+            } else if (ch == '=') {
+                // Parameter names are case-insensitive, but values need not
+                // be (RFC 9110 §5.6.6). Quoted values use the branch above.
+                while (size + 1 < line_.size() && is_http_token_char(static_cast<unsigned char>(line_[size + 1]))) {
+                    ++size;
+                }
+            } else if (ch >= 'A' && ch <= 'Z') {
+                if (size != 0) {
+                    break;
+                }
+                folded_ = static_cast<char>(http_ascii_to_lower(static_cast<unsigned char>(ch)));
+                line_.remove_prefix(1);
+                return {&folded_, 1};
             }
         }
         if (size != 0) {
@@ -92,7 +109,8 @@ public:
     }
 
     [[nodiscard]] bool matches(vary_header_value_cursor& other) noexcept {
-        // Equal whole lines also have equal normalization and line boundaries.
+        // A quote can change how subsequent lines normalize. Start scanning
+        // at that line even when both sides have exactly the same prefix.
         for (;;) {
             const bool present = next_line();
             if (present != other.next_line()) {
@@ -101,7 +119,7 @@ public:
             if (!present) {
                 return true;
             }
-            if (line_ != other.line_) {
+            if (line_ != other.line_ || (fold_separators_ && line_.find('"') != std::string_view::npos)) {
                 break;
             }
         }
@@ -142,6 +160,8 @@ private:
     std::string_view field_name_;
     std::string_view line_;
     bool fold_separators_;
+    bool quoted_{false};
+    char folded_{};
 };
 
 struct http_age_field final {
@@ -176,27 +196,27 @@ struct http_age_field final {
 
 [[nodiscard]] bool is_http_304_cache_merge_excluded_header(std::string_view field_name) noexcept {
     switch (field_name.size()) {
-        case 6U:
-            return http_ascii_equals_ignore_case(field_name, "Digest");
         case 7U:
             return http_ascii_equals_ignore_case(field_name, "Trailer");
-        case 11U:
-            return http_ascii_equals_ignore_case(field_name, "Content-MD5") || http_ascii_equals_ignore_case(field_name, "Repr-Digest");
+        case 9U:
+            return http_ascii_equals_ignore_case(field_name, "Forwarded");
+        case 10U:
+            return http_ascii_equals_ignore_case(field_name, "Early-Data");
         case 12U:
             return http_ascii_equals_ignore_case(field_name, "Content-Type");
         case 13U:
             return http_ascii_equals_ignore_case(field_name, "Content-Range");
         case 14U:
-            return http_ascii_equals_ignore_case(field_name, "Content-Length") || http_ascii_equals_ignore_case(field_name, "Content-Digest");
+            if (http_ascii_equals_ignore_case(field_name, "Content-Length")) {
+                return true;
+            }
+            break;
         case 16U:
             return http_ascii_equals_ignore_case(field_name, "Content-Encoding");
         case 17U:
             return http_ascii_equals_ignore_case(field_name, "Transfer-Encoding");
-        case 19U:
-            return http_ascii_equals_ignore_case(field_name, "Content-Disposition");
-        default:
-            return false;
     }
+    return detail::http_digest_field(field_name) != detail::http_digest_scope::none;
 }
 
 // Collect validators on the same forward pass that compares coding stacks.
@@ -418,7 +438,7 @@ std::uint64_t compute_http_cache_age(const http_header_range_view& response_head
 }
 
 bool is_http_304_forbidden_header(std::string_view field_name) noexcept {
-    return is_http_304_cache_merge_excluded_header(field_name) || http_ascii_equals_ignore_case(field_name, "Content-Language");
+    return is_http_304_cache_merge_excluded_header(field_name) || http_ascii_equals_ignore_case(field_name, "Content-Language") || http_ascii_equals_ignore_case(field_name, "Content-Disposition");
 }
 
 void sanitize_http_304_response_headers(editable_http_headers headers) noexcept {
@@ -431,37 +451,45 @@ http_cache_validator_match match_http_cache_validators(const http_header_range_v
     if (!read_matching_cache_validators(cached, validating) || cached.etag_.status_ == unique_lookup_status::repeated || validating.etag_.status_ == unique_lookup_status::repeated) {
         return http_cache_validator_match::none;
     }
-    const bool introducing_etag = validating.etag_.status_ == unique_lookup_status::found && cached.etag_.status_ == unique_lookup_status::absent;
-    if (introducing_etag) {
-        if (!is_valid_http_entity_tag(validating.etag_.value_)) {
-            return http_cache_validator_match::none;
-        }
-        // RFC 9111 §4.3.4: absent a stored tag, another shared strong
-        // validator can still identify this response for freshening.
-    } else if (validating.etag_.status_ == unique_lookup_status::found) {
-        const auto stored_tag = cached.etag_.value_;
-        const auto validating_tag = validating.etag_.value_;
+    const bool has_etag = validating.etag_.status_ == unique_lookup_status::found;
+    const bool has_stored_etag = cached.etag_.status_ == unique_lookup_status::found;
+    const auto stored_tag = cached.etag_.value_;
+    const auto validating_tag = validating.etag_.value_;
+    auto tag_match = http_cache_validator_match::none;
+    if (has_etag && has_stored_etag && http_weak_etag_equals(stored_tag, validating_tag)) {
         if (detail::http_is_weak_etag(validating_tag)) {
-            return http_weak_etag_equals(stored_tag, validating_tag) ? http_cache_validator_match::weak : http_cache_validator_match::none;
+            tag_match = http_cache_validator_match::weak;
+        } else if (!detail::http_is_weak_etag(stored_tag)) {
+            return http_cache_validator_match::strong;
         }
-        return http_strong_etag_equals(stored_tag, validating_tag) ? http_cache_validator_match::strong : http_cache_validator_match::none;
+    } else if ((has_etag && !is_valid_http_entity_tag(validating_tag)) || (has_stored_etag && !is_valid_http_entity_tag(stored_tag))) {
+        return http_cache_validator_match::none;
     }
+    // A changed tag does not veto an independent strong date match
+    // (RFC 9111 §4.3.4). A strong tag can change with metadata alone.
     if (cached.modified_.status_ == unique_lookup_status::repeated || validating.modified_.status_ == unique_lookup_status::repeated) {
         return http_cache_validator_match::none;
     }
     if (validating.modified_.status_ == unique_lookup_status::found) {
-        const auto modified = detail::parse_http_date_fields(cached.modified_.value_, rfc850_reference, detail::http_date_case::ascii_insensitive);
         const auto validated = detail::parse_http_date_fields(validating.modified_.value_, rfc850_reference, detail::http_date_case::ascii_insensitive);
+        // RFC 9111 §4.3.4: use a weak tag match only in the absence of
+        // a strong validator. A shared strong date can also introduce a tag.
+        const bool strong_date = validated && is_strong_cache_last_modified(validating, *validated, rfc850_reference);
+        if (has_etag && !strong_date) {
+            return tag_match;
+        }
+        const auto modified = detail::parse_http_date_fields(cached.modified_.value_, rfc850_reference, detail::http_date_case::ascii_insensitive);
         if (!modified || !validated || *modified != *validated) {
             return http_cache_validator_match::none;
         }
-        const bool strong = is_strong_cache_last_modified(cached, *modified, rfc850_reference);
-        if (introducing_etag && (!strong || !is_strong_cache_last_modified(validating, *validated, rfc850_reference))) {
-            return http_cache_validator_match::none;
+        if (is_strong_cache_last_modified(cached, *modified, rfc850_reference)) {
+            return http_cache_validator_match::strong;
         }
-        return strong ? http_cache_validator_match::strong : http_cache_validator_match::weak;
+        // A strong validator in the 304 cannot fall back to a weak stored
+        // match, even when neither response carries an ETag.
+        return strong_date ? http_cache_validator_match::none : http_cache_validator_match::weak;
     }
-    return !introducing_etag && cached.etag_.status_ == unique_lookup_status::absent && cached.modified_.status_ == unique_lookup_status::absent ? http_cache_validator_match::unvalidated : http_cache_validator_match::none;
+    return !has_etag && cached.etag_.status_ == unique_lookup_status::absent && cached.modified_.status_ == unique_lookup_status::absent ? http_cache_validator_match::unvalidated : tag_match;
 }
 
 bool weaken_http_cache_etag(editable_http_headers headers) {
@@ -486,8 +514,8 @@ bool weaken_http_cache_etag(editable_http_headers headers) {
     return true;
 }
 
-bool merge_http_304_response_headers(editable_http_headers cached_headers, const http_header_range_view& not_modified_headers) {
-    if (match_http_cache_validators(cached_headers.headers(), not_modified_headers) == http_cache_validator_match::none) {
+bool merge_http_304_response_headers(editable_http_headers cached_headers, const http_header_range_view& not_modified_headers, std::optional<std::time_t> rfc850_reference) {
+    if (match_http_cache_validators(cached_headers.headers(), not_modified_headers, rfc850_reference) == http_cache_validator_match::none) {
         return false;
     }
     const auto nominated = parse_http_connection_nominated_fields(not_modified_headers);
@@ -497,7 +525,7 @@ bool merge_http_304_response_headers(editable_http_headers cached_headers, const
     detail::http_header_descriptor_storage<http_header_view> lines;
     // Keep the last value in the first occurrence's position. All other
     // list fields pass through in wire order, without scanning earlier lines.
-    constexpr std::array<std::string_view, 4> singletons{"Date", "ETag", "Content-Location", "Last-Modified"};
+    constexpr std::array<std::string_view, 5> singletons{"Date", "ETag", "Content-Location", "Last-Modified", "Retry-After"};
     std::array<std::size_t, singletons.size()> positions{};
     bool age_seen = false;
     bool expires_seen = false;

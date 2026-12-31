@@ -235,7 +235,7 @@ int main() {
         auto config = example::redis_config(env);
         config.blocking_pool_size_per_worker_ = 2;
         // Publish both aliases together, keeping the previous catalog on failure.
-        ruvia::update_worker_capabilities(app, [&config](ruvia::worker_capability_catalog& catalog) {
+        app.install([&config](ruvia::worker_capability_catalog& catalog) {
             catalog.install(ruvia::use_redis(config)).install(ruvia::use_redis({.alias_ = "cache", .config_ = config}));
         }).routes(ruvia::examples::redis_core_example::redis_core_routes)
             .use_at({.prefix_ = "/session"}, ruvia::session_middleware(ruvia::redis_session_store_resolver(), ruvia::session_config{}))

@@ -2,12 +2,12 @@
 
 #include <cstddef>
 #include <stdexcept>
-#include <type_traits>
 #include <utility>
 
 #include <asio/cancellation_signal.hpp>
 
 #include "ruvia/capability_scope.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/lane_lease.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_abort.h"
@@ -17,14 +17,11 @@
 #include "transport/duplex_byte_transport.h"
 
 // Shared single-reader / single-writer full-duplex operation lane controller
-// for server connections, HTTP tunnels, capsule adapters, WebSockets, and
-// streaming response writers.
+// for server connections, HTTP tunnels, capsule adapters, and WebSockets.
 namespace ruvia::detail {
 
 class duplex_byte_lane final {
 public:
-    using abort_callback_type = void (*)(void*) noexcept;
-
     explicit duplex_byte_lane(const worker_ref& worker_value RUVIA_LIFETIMEBOUND) :
         worker_(worker_value),
         operations_(worker_value) {}
@@ -121,44 +118,38 @@ public:
     void cancel_pending_read() noexcept {
         read_cancellation_.emit(asio::cancellation_type::terminal);
     }
-    [[nodiscard]] operation_abort_source& interrupts() & noexcept RUVIA_LIFETIMEBOUND {
-        return interrupts_;
-    }
 
     // Read timeouts and stop tokens emit only on the read cancellation slot,
     // preserving unread buffered bytes and leaving the session reusable.
     [[nodiscard]] operation_abort_guard arm_read_interrupt(const operation_options& options, const char* operation_name RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND {
-        return operation_abort_guard(interrupts_, worker_, options, &read_cancellation_, &wake_read_thunk, operation_name);
+        return operation_abort_guard(worker_, options, function_ref<void() noexcept>::from_member<&duplex_byte_lane::cancel_pending_read>(*this), operation_name);
     }
 
     // Output timeouts and stop tokens invoke `abort_target`, since partial
     // wire output cannot be withdrawn.
-    [[nodiscard]] operation_abort_guard arm_write_interrupt(const operation_options& options, void* target RUVIA_LIFETIMEBOUND, abort_callback_type abort_target, const char* operation_name RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND {
-        return operation_abort_guard(interrupts_, worker_, options, target, abort_target, operation_name);
+    [[nodiscard]] operation_abort_guard arm_write_interrupt(const operation_options& options, function_ref<void() noexcept> abort_target, const char* operation_name RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND {
+        return operation_abort_guard(worker_, options, abort_target, operation_name);
     }
 
     [[nodiscard]] static duplex_read_check make_read_check(operation_abort_guard& interrupt RUVIA_LIFETIMEBOUND) noexcept {
         return duplex_read_check{&interrupt, &throw_if_interrupted_thunk};
     }
 
-    void abort_if_active(void* target, abort_callback_type abort_target) noexcept {
+    void abort_if_active(function_ref<void() noexcept> abort_target) noexcept {
         require_current_worker();
         if (operations_.active()) {
-            abort_target(target);
+            abort_target();
         }
     }
 
-    [[nodiscard]] capability_scope::join_operation close_and_join(void* target, abort_callback_type abort_target) & noexcept RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] capability_scope::join_operation close_and_join(function_ref<void() noexcept> abort_target) & noexcept RUVIA_LIFETIMEBOUND {
         if (any_active()) {
-            abort_target(target);
+            abort_target();
         }
         return operations_.close_and_join();
     }
 
 private:
-    static void wake_read_thunk(void* raw) noexcept {
-        static_cast<asio::cancellation_signal*>(raw)->emit(asio::cancellation_type::terminal);
-    }
     static void throw_if_interrupted_thunk(void* raw) {
         static_cast<operation_abort_guard*>(raw)->throw_if_interrupted();
     }
@@ -170,36 +161,7 @@ private:
     bool send_ended_{false};
     bool aborted_{false};
     asio::cancellation_signal read_cancellation_;
-    operation_abort_source interrupts_;
     capability_scope operations_;
 };
-
-template <typename start_type>
-[[nodiscard]] auto run_interrupted_write_lane(
-    bool& write_active,
-    const char* lane_in_progress_message,
-    operation_abort_source& interrupts,
-    const worker_ref& worker_value,
-    operation_options options,
-    void* abort_target,
-    operation_abort_guard::interrupt_type abort_callback,
-    const char* operation_name,
-    start_type start) -> decltype(start()) {
-    auto lease = acquire_lane(write_active, lane_in_progress_message);
-    operation_abort_guard interrupt(interrupts, worker_value, options, abort_target, abort_callback, operation_name);
-    try {
-        if constexpr (std::is_void_v<typename decltype(start())::value_type>) {
-            co_await start();
-            interrupt.throw_if_interrupted();
-        } else {
-            auto result = co_await start();
-            interrupt.throw_if_interrupted();
-            co_return result;
-        }
-    } catch (...) {
-        interrupt.throw_if_interrupted();
-        throw;
-    }
-}
 
 }  // namespace ruvia::detail

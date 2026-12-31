@@ -11,19 +11,13 @@
 #include <utility>
 #include <vector>
 
-#include "client/exchange/http_client_deadlines.h"
 #include "client/pool/http_client_config_storage.h"
 #include "client/pool/http_client_idle_lru.h"
 #include "ruvia/detail/fnv1a.h"
 #include "ruvia/http_message.h"
-#include "ruvia/operation_options.h"
-#include "ruvia/stop_token.h"
-#include "ruvia/task.h"
 
 namespace ruvia::detail {
 
-class http_client_pool;
-class http_client_response_state;
 class http_client_worker_limits;
 
 [[nodiscard]] inline std::uint64_t transport_route_hash(std::string_view dial_host, std::uint16_t port, std::string_view server_name) noexcept {
@@ -61,7 +55,7 @@ public:
     }
 
     template <typename factory_type>
-    [[nodiscard]] connection_type* emplace(std::optional<std::uint64_t> reuse_hash, bool fresh, std::uint64_t serial, std::size_t& open_connections, factory_type&& factory) {
+    [[nodiscard]] connection_type* emplace(std::optional<std::uint64_t> reuse_hash, std::uint64_t serial, std::size_t& open_connections, factory_type&& factory) {
         auto index = first_free_;
         while (index < owners_.size() && owners_[index]) {
             ++index;
@@ -70,7 +64,7 @@ public:
             owners_.emplace_back();
         }
         auto owner = factory(index, serial);
-        owner->fresh_ = fresh;
+        owner->fresh_ = !reuse_hash;
         if (reuse_hash) {
             const auto position = std::ranges::upper_bound(routes_, *reuse_hash, {}, &route_slot::hash_);
             routes_.insert(position, route_slot{*reuse_hash, index});
@@ -166,7 +160,7 @@ public:
     client_idle_lru_registry(const client_idle_lru_registry&) = delete;
     client_idle_lru_registry& operator=(const client_idle_lru_registry&) = delete;
 
-    void link(http_client_idle_node& node, http_client_idle_kind kind, bool closing) noexcept;
+    void link(http_client_idle_node& node, http_client_idle_kind kind) noexcept;
     void unlink(http_client_idle_node& node) noexcept;
     void evict(http_client_idle_node& node) noexcept;
     void unlink_all() noexcept;
@@ -188,30 +182,5 @@ private:
     http_client_connection_limits limits_;
     std::array<pool_idle_list, 2> idle_lists_{};
 };
-
-// Shared admission waiter loop for TCP and HTTP/3 connection acquisition:
-// arms cancellation against the response state, checks pool/stop/abandonment
-// boundaries, invokes the protocol-specific selection pass, and awaits the
-// pool admission signal when no slot is currently available.
-template <typename connection_type, typename check_ended_fn, typename try_select_fn, typename wait_admission_fn>
-[[nodiscard]] task<connection_type*> await_client_connection_admission(
-    http_client_pool& pool,
-    http_client_response_state& state_value,
-    const stop_token& stop,
-    const operation_deadline& acquire_timeout,
-    void (*wake_admission)(void*) noexcept,
-    check_ended_fn&& check_ended,
-    try_select_fn&& try_select,
-    wait_admission_fn&& wait_admission) {
-    http_client_response_cancellation waiter(pool, state_value, &pool, wake_admission);
-    waiter.arm(stop);
-    for (;;) {
-        check_ended();
-        if (auto* const selected = try_select()) {
-            co_return selected;
-        }
-        co_await wait_admission(acquire_timeout);
-    }
-}
 
 }  // namespace ruvia::detail

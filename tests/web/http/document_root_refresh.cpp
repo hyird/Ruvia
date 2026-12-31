@@ -2,6 +2,7 @@
 #include <semaphore>
 #include <set>
 
+#include "ruvia/asio_bridge.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/static_root.h"
 #include "ruvia/stop_token.h"
@@ -109,7 +110,7 @@ public:
                     return r->dispatch(s);
                 }};
             },
-            {{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = endpoint_.port()}}},
+            {{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = endpoint_.port(), .dispatch_ = ruvia::http_dispatch::request_stream}}},
             {.connection_scan_interval_ = 5ms}),
         refresher_(host_.rt().submit0(publisher_.run_periodic_refresh(host_.rt().w0(), refresh_stop_.token()))) {}
     ~multi_worker_root_server() {
@@ -133,34 +134,6 @@ private:
     request_stream_test::group_host host_;
     ruvia::root_task<void> refresher_;
 };
-
-ruvia::task<void> run_async_refresh(ruvia::static_root_publisher& publisher, ruvia::worker_ref worker, bool& changed) {
-    changed = co_await publisher.refresh_now(worker);
-}
-
-ruvia::task<void> race_superseded_refresh(ruvia::worker_ref loop, ruvia::static_root_publisher& publisher, ruvia::blocking_pool& blocking, std::binary_semaphore& start_scan, std::binary_semaphore& scanned, const fs::path& staged, const fs::path& file) {
-    const auto worker = loop;
-    ruvia::task_group scope(worker);
-    bool async_changed = false;
-    scope.spawn(run_async_refresh(publisher, worker, async_changed));
-    const bool posted = blocking.post([&scanned] {
-        scanned.release();
-    }).accepted();
-    start_scan.release();
-    if (posted && scanned.try_acquire_for(observation_timeout)) {
-        std::error_code ec;
-        fs::rename(staged, file, ec);
-        bool refreshed = false;
-        std::thread([&publisher, &refreshed] {
-            refreshed = publisher.refresh_now();
-        }).join();
-        EXPECT_TRUE(!ec && refreshed);
-    } else {
-        ADD_FAILURE() << "async refresh did not scan the intermediate version";
-    }
-    co_await scope.join();
-    EXPECT_FALSE(async_changed);
-}
 
 TEST(Ruvia, document_root_refresh_updates_holds_symlinks_and_recovers_multi_worker) {
     const ruvia::test::scoped_temp_directory dir("ruvia-document-root-refresh");
@@ -257,6 +230,9 @@ TEST(Ruvia, document_root_publisher_on_demand_relative_and_concurrent_refresh) {
         std::ofstream(file, std::ios::binary | std::ios::trunc) << "version-three-async";
         ruvia::stop_source cancelled;
         cancelled.request_stop();
+        EXPECT_THROW((void)ruvia::static_root_publisher::open_async({}, {.root_ = root}), std::invalid_argument);
+        EXPECT_THROW((void)ruvia::static_root_publisher::open_async(rt.w0(), {.root_ = root, .refresh_interval_ = 0ms}), std::invalid_argument);
+        EXPECT_THROW((void)rt.call0(ruvia::static_root_publisher::open_async(rt.w0(), {.root_ = root}, {.stop_token_ = cancelled.token()})), ruvia::blocking_operation_rejected);
         EXPECT_TRUE(!rt.call0(publisher.refresh_now(rt.w0(), cancelled.token())) && publisher.generation() == 2U);
         EXPECT_TRUE(rt.call0(publisher.refresh_now(rt.w0())) && publisher.generation() == 3U && publisher.snapshot()->find("hello.txt")->size_ == 19U);
 
@@ -311,16 +287,37 @@ TEST(Ruvia, document_root_publisher_on_demand_relative_and_concurrent_refresh) {
 
     std::binary_semaphore start_scan{0}, scanned{0};
     ruvia::blocking_pool blocking({.thread_count_ = 1});
-    ASSERT_TRUE(blocking.post([&] {
+    ASSERT_TRUE(blocking.post([&start_scan] {
         (void)start_scan.try_acquire_for(observation_timeout);
     }).accepted());
-    ruvia::worker_pool race_pool({.worker_count_ = 1, .blocking_pool_ = &blocking});
-    race_pool.start();
-    const auto race_loop = race_pool.worker(0);
-    race_loop.submit(race_superseded_refresh(race_loop, race_pub, blocking, start_scan, scanned, staged, race_file)).take_value().take_value();
-    race_pool.request_stop();
-    race_pool.join();
-    blocking.join();
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::worker_attachment attachment(io, {.blocking_pool_ = &blocking});
+    const auto worker = attachment.worker();
+    const auto refresh = [&attachment, &worker, &race_pub]() -> ruvia::task<bool> {
+        const bool changed = co_await race_pub.refresh_now(worker);
+        attachment.request_stop();
+        co_return changed;
+    };
+    auto result = worker.submit(refresh()).take_value();
+    {
+        // Enqueue the asynchronous scan, then pause the owner before it
+        // can publish the result. No worker waits for the blocking thread.
+        const ruvia::worker_runner_guard guard(attachment);
+        io.poll();
+    }
+    const bool posted = blocking.post([&scanned] {
+        scanned.release();
+    }).accepted();
+    start_scan.release();
+    if (posted && scanned.try_acquire_for(observation_timeout)) {
+        std::error_code ec;
+        fs::rename(staged, race_file, ec);
+        EXPECT_TRUE(!ec && race_pub.refresh_now());
+    } else {
+        ADD_FAILURE() << "async refresh did not scan the intermediate version";
+    }
+    attachment.run();
+    EXPECT_FALSE(std::move(result).take_value());
 
     const auto before = race_init->find("hello.txt"), after = race_pub.snapshot()->find("hello.txt");
     EXPECT_TRUE(race_pub.generation() == 2U && race_pub.refresh_failures() == 0U && before && after && after->size_ == before->size_ && after->etag_ != before->etag_ && !race_pub.refresh_now());

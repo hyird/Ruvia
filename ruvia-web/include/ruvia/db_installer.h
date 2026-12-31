@@ -6,7 +6,6 @@
 #include <string_view>
 #include <utility>
 
-#include "ruvia/borrowed_text.h"
 #include "ruvia/db_config.h"
 #include "ruvia/db_executor.h"
 #include "ruvia/lifetimebound.h"
@@ -18,8 +17,7 @@ namespace ruvia {
 class db_client;
 
 namespace detail {
-[[nodiscard]] db_executor db_from_services(ruvia::const_worker_services services);
-[[nodiscard]] db_executor db_from_services(ruvia::const_worker_services services, std::string_view alias);
+[[nodiscard]] db_executor db_from_services(const const_worker_services& services, std::optional<std::string_view> alias = {});
 [[nodiscard]] const worker_ref& db_client_worker(const db_client& client) noexcept;
 }  // namespace detail
 
@@ -74,10 +72,6 @@ private:
 [[nodiscard]] inline db_installer clear_db() noexcept {
     return db_installer(std::nullopt);
 }
-[[nodiscard]] inline borrowed_db_installer bind_db(borrowed_text alias, const db_client& client RUVIA_LIFETIMEBOUND) noexcept {
-    return borrowed_db_installer(alias, client);
-}
-borrowed_db_installer bind_db(borrowed_text, const db_client&&) = delete;
 
 // Resolves a worker-local database executor from context, request_stream, or
 // web_worker_context.

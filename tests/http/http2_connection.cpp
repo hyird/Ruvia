@@ -411,6 +411,27 @@ TEST(Ruvia, http2_trailers_across_head_streaming_interleaved_and_rejected_connec
         EXPECT_TRUE(clog.responses_[0].stream_ended_ && std::ranges::empty(header_field_values(clog.responses_[0].head_.headers(), "trailer")));
         EXPECT_EQ(clog.ends_[0].semantics_, ruvia::http_message_content_semantics::metadata_only);
     }
+    // A rejected duplicate ETag must not end the stream or enqueue a trailer.
+    {
+        http2_pair peers;
+        const auto id = peers.send_request();
+        drain_events(peers.server_);
+        ruvia::http_response response;
+        response.header("ETag", "\"head\"");
+        ASSERT_TRUE(peers.server_.submit_streaming_response_head(id, std::move(response)).has_value());
+        peers.to_client();
+        ASSERT_EQ(drain_log(peers.client_).sequence_, "H");
+        constexpr std::array duplicate{ruvia::http_header_view{"eTaG", "\"tail\""}};
+        EXPECT_EQ(peers.server_.finish_response(id, ruvia::validate_http_response_trailers(duplicate)), ruvia::http_finish_status::invalid_message);
+        EXPECT_FALSE(peers.server_.wants_write());
+        constexpr std::array replacement{ruvia::http_header_view{"X-Final", "ok"}};
+        ASSERT_EQ(peers.server_.finish_response(id, ruvia::validate_http_response_trailers(replacement)), ruvia::http_finish_status::accepted);
+        peers.to_client();
+        const auto received = drain_log(peers.client_);
+        ASSERT_EQ(received.sequence_, "E");
+        ASSERT_EQ(received.ends_[0].trailers_.size(), 1U);
+        EXPECT_EQ(received.ends_[0].trailers_.front().name(), "x-final");
+    }
     // 2. Bidirectional streaming trailers for both nonempty and zero-length messages.
     for (const std::string_view body : {"abc", ""}) {
         http2_pair peers;
@@ -482,6 +503,28 @@ TEST(Ruvia, http2_trailers_across_head_streaming_interleaved_and_rejected_connec
     }
 }
 
+TEST(Ruvia, http2_rejects_misplaced_capsule_indications_and_caps_the_emitted_date) {
+    http2_pair peers;
+    const auto id = peers.send_request();
+    drain_events(peers.server_);
+    const std::array fields{ruvia::http_header_view{"capsule-protocol", "?1"}};
+    EXPECT_TRUE(rejected_with(peers.server_.submit_interim_response_head(id, ruvia::http_interim_response_head(ruvia::http_status::early_hints, fields)), ruvia::http_response_head_error::invalid_message));
+    ruvia::http_response response;
+    response.status(ruvia::http_status::bad_request);
+    response.header("Capsule-Protocol", "?0");
+    EXPECT_TRUE(rejected_with(peers.server_.submit_response_head(id, response), ruvia::http_response_head_error::invalid_message));
+    EXPECT_FALSE(peers.server_.wants_write());
+    response.remove_header("Capsule-Protocol");
+    response.header("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT");
+    ASSERT_TRUE(peers.server_.submit_response_head(id, response, std::time_t{0}));
+    peers.to_client();
+    const auto log = drain_log(peers.client_);
+    ASSERT_EQ(log.sequence_, "HE");
+    const auto& head = log.responses_.front().head_;
+    EXPECT_EQ(head.status(), ruvia::http_status::bad_request);
+    EXPECT_EQ(head.header("last-modified"), "Thu, 01 Jan 1970 00:00:00 GMT");
+}
+
 TEST(Ruvia, http2_public_response_head_plan_content_encoding_and_transfer_encoding) {
     // 1. Content-Encoding buffered framing + empty GET/HEAD framing.
     {
@@ -512,6 +555,20 @@ TEST(Ruvia, http2_public_response_head_plan_content_encoding_and_transfer_encodi
         }
     }
     // 2. Retry uses the current representation and the method of the actual stream.
+    {
+        http2_pair peers;
+        const auto id = peers.send_request();
+        drain_events(peers.server_);
+        ruvia::http_response denied;
+        denied.status(ruvia::http_status::unauthorized);
+        EXPECT_TRUE(rejected_with(peers.server_.submit_response_head(id, denied), ruvia::http_response_head_error::invalid_message));
+        denied.header("WWW-Authenticate", "Bearer");
+        ASSERT_TRUE(peers.server_.submit_response_head(id, denied).has_value());
+        peers.to_client();
+        const auto log = drain_log(peers.client_);
+        ASSERT_EQ(log.sequence_, "HE");
+        EXPECT_EQ(log.responses_[0].head_.header("www-authenticate"), "Bearer");
+    }
     EXPECT_TRUE(rejected_with(ruvia::http2_connection::server({}).submit_response_head(1, {}), ruvia::http_response_head_error::closed));
     EXPECT_TRUE(rejected_with(prepared_client().submit_streaming_response_head(1, {}), ruvia::http_response_head_error::invalid_state));
     for (const std::string_view method : {"POST", "HEAD"}) {

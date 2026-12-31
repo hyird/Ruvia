@@ -6,16 +6,21 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <list>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
+#include "capability/worker_state.h"
 #include "context/context_access.h"
 #include "file/static_root_index.h"
+#include "file/static_root_publisher.h"
 #include "routing/route_path_segment.h"
 #include "ruvia/context.h"
 #include "ruvia/decimal_text.h"
@@ -23,6 +28,7 @@
 #include "ruvia/detail/response_header_batch.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/function_ref.h"
+#include "ruvia/http_authority.h"
 #include "ruvia/http_connect_udp.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_message.h"
@@ -66,84 +72,135 @@ task<http_response> detail::route_table::invoke_not_found_terminal(const route_t
     co_return co_await table.respond_exception(terminal_context, exception);
 }
 
-const detail::route_table& detail::route_table::empty() noexcept {
+// Each table runs on one worker. Only adoption touches the shared snapshot;
+// overlapping requests lease stable list nodes with a worker-local count.
+class detail::route_table::static_root_mount final {
+    struct generation final {
+        document_root_snapshot root_;
+        std::size_t leases_{};
+    };
+    using generations = std::list<generation>;
+
+public:
+    explicit static_root_mount(const static_root_publisher_state& publisher) :
+        publisher_(publisher),
+        adopted_(publisher.generation()) {
+        roots_.push_front({publisher.snapshot()});
+    }
+
+    ~static_root_mount() {
+        if (roots_.size() != 1 || roots_.front().leases_ != 0) {
+            std::terminate();
+        }
+    }
+
+    static_root_mount(const static_root_mount&) = delete;
+    static_root_mount& operator=(const static_root_mount&) = delete;
+
+    class lease final {
+    public:
+        explicit lease(static_root_mount& mount) :
+            mount_(mount),
+            node_(mount.current()) {
+            ++node_->leases_;
+        }
+
+        lease(const lease&) = delete;
+        lease& operator=(const lease&) = delete;
+
+        ~lease() {
+            if (--node_->leases_ == 0 && node_ != mount_.roots_.begin()) {
+                mount_.roots_.erase(node_);
+            }
+        }
+
+        [[nodiscard]] const static_root_snapshot& root() const noexcept {
+            return *node_->root_;
+        }
+
+    private:
+        static_root_mount& mount_;
+        generations::iterator node_;
+    };
+
+private:
+    [[nodiscard]] generations::iterator current() {
+        // Read the generation first. A racing publication may give us an
+        // even newer snapshot, but can never tag an old snapshot as current.
+        const auto latest = publisher_.generation();
+        if (latest != adopted_) {
+            auto next = publisher_.snapshot();
+            auto& current = roots_.front();
+            if (current.leases_ == 0) {
+                current.root_ = std::move(next);
+            } else if (next != current.root_) {
+                roots_.push_front({std::move(next)});
+            }
+            adopted_ = latest;
+        }
+        return roots_.begin();
+    }
+
+    const static_root_publisher_state& publisher_;
+    std::uint64_t adopted_;
+    generations roots_;
+};
+
+detail::route_table::route_table() noexcept {
     static const compiled_route_plan empty_plan;
-    static const route_table instance(empty_plan);
-    return instance;
-}
-
-std::unique_ptr<detail::route_table> detail::route_table::make_unbound(const compiled_route_plan& plan) {
-    return std::unique_ptr<route_table>(new route_table(plan));
-}
-
-detail::route_table::route_table(const compiled_route_plan& plan, const controller_store& controllers) :
-    route_table(plan) {
-    bind(plan, controllers);
+    plan_ = &empty_plan;
 }
 
 detail::route_table::route_table(const compiled_route_plan& plan) :
-    plan_(&plan),
-    route_targets_(),
-    middleware_instances_(),
-    middleware_frames_() {}
-
-void detail::route_table::bind(const compiled_route_plan& plan, const controller_store& controllers) {
-    reset();
+    route_table() {
+    // Delegation runs our destructor even on partial construction. Reserve
+    // before invoking a factory so every returned instance is owned at once.
     plan_ = &plan;
-    route_targets_.reserve(plan.routes_.size());
-    for (const auto& route : plan.routes_) {
-        if (route.is_controller()) {
-            route_targets_.push_back({
-                .instance_ = controllers.controller_instance(route.target_slot()),
-                .action_ = &route.member_action(),
-            });
+    if (plan.rate_limit_ || plan.has_route_rate_limit_) {
+        limiter_.emplace(plan.rate_limit_);
+    }
+    if (plan.static_root_) {
+        static_root_ = std::make_unique<static_root_mount>(*plan.static_root_);
+    }
+    instances_.reserve(plan.controllers_.size() + plan.callable_instance_count_ + plan.middleware_instances_.size());
+    route_targets_.reserve(plan.targets_.size());
+    middleware_.reserve(plan.middleware_instances_.size());
+    for (const auto create : plan.controllers_) {
+        instances_.push_back(create());
+    }
+    for (const auto& binding : plan.targets_) {
+        if (const auto* controller = std::get_if<compiled_route_plan::controller_binding>(&binding)) {
+            route_targets_.push_back({instances_[controller->slot_].get(), controller->member_});
         } else {
-            route_targets_.push_back({
-                .instance_ = controllers.callable_instance(route.target_slot()),
-                .action_ = nullptr,
-            });
+            const auto* callable = std::get<const callable_descriptor*>(binding);
+            auto* target = callable->prototype_.get();
+            if (callable->clone_) {
+                target = instances_.emplace_back(callable->clone_(target)).get();
+            }
+            route_targets_.push_back({target, nullptr});
         }
     }
-    try {
-        build_middleware_instances();
-    } catch (...) {
-        reset();
-        throw;
-    }
-}
-
-void detail::route_table::reset() noexcept {
-    for (std::size_t i = middleware_instances_.size(); i != 0; --i) {
-        plan_->middleware_instances_[i - 1].destroy()(middleware_instances_[i - 1]);
-    }
-    middleware_instances_.clear();
-    middleware_frames_.clear();
-    route_targets_.clear();
-}
-
-void detail::route_table::build_middleware_instances() {
-    const auto& plan = *plan_;
-
-    middleware_instances_.reserve(plan.middleware_instances_.size());
-    middleware_frames_.reserve(plan.middleware_frame_instances_.size());
-    for (const auto& descriptor : plan.middleware_instances_) {
-        middleware_instances_.push_back(descriptor.create()(descriptor.args()));
-    }
-
-    for (const auto instance : plan.middleware_frame_instances_) {
-        middleware_frames_.push_back(route_middleware::from_raw(middleware_instances_[instance], plan.middleware_instances_[instance].invoke()));
+    for (const auto* definition : plan.middleware_instances_) {
+        auto& instance = instances_.emplace_back(definition->create());
+        middleware_.push_back(definition->bind(instance.get()));
     }
 }
 
 detail::route_table::~route_table() {
-    reset();
+    retire_worker_instances(instances_);
+}
+
+void detail::route_table::reset() noexcept {
+    route_table{}.swap(*this);
 }
 
 void detail::route_table::swap(route_table& other) noexcept {
     std::swap(plan_, other.plan_);
+    static_root_.swap(other.static_root_);
+    limiter_.swap(other.limiter_);
+    instances_.swap(other.instances_);
     route_targets_.swap(other.route_targets_);
-    middleware_instances_.swap(other.middleware_instances_);
-    middleware_frames_.swap(other.middleware_frames_);
+    middleware_.swap(other.middleware_);
 }
 
 // Substitute parameters and percent-encode path values while preserving the
@@ -360,91 +417,60 @@ detail::route_resolution detail::route_table::resolve(route_request_view request
 }
 
 detail::route_resolution detail::route_table::resolve_connect(std::string_view protocol, std::string_view target) const {
-    const route_entry* fallback = nullptr;
-    for (const auto index : plan_->connect_route_indices_) {
-        const auto& route = plan_->routes_[index];
-        if (route.endpoint().tunnel()->protocol() != protocol) {
-            continue;
-        }
-        if (!route.dynamic() && (protocol.empty() ? http_authorities_equal(route.path(), target, std::nullopt) : uri_paths_equivalent(route.path(), target))) {
-            return resolved(route);
-        }
-        if (protocol.empty() && route.path() == "*") {
-            fallback = &route;
-        }
+    if (const auto* route = plan_->static_routes_.find_connect(protocol, target)) {
+        return resolved(*route);
     }
     if (!protocol.empty()) {
-        for (const auto& index : plan_->connect_protocols_) {
-            if (index.protocol_ != protocol) {
-                continue;
-            }
+        const auto& protocols = plan_->connect_protocols_;
+        const auto index = std::ranges::lower_bound(protocols, protocol, {}, &compiled_route_plan::connect_protocol_index_type::protocol_);
+        if (index != protocols.end() && index->protocol_ == protocol) {
             route_match match;
-            if (const auto* found = find_dynamic_node(index.root_, target, match)) {
+            if (const auto* found = find_dynamic_node(index->root_, target, match)) {
                 return resolved(*found, match);
             }
-            break;
         }
     }
-    return fallback == nullptr ? route_resolution{} : resolved(*fallback);
+    return {};
 }
 
 detail::route_resolution detail::route_table::resolve_extension_method(std::string_view method_token, std::string_view path) const {
-    // Not registered anywhere means the server does not know this method, which
-    // is 501 and not this function's business -- dispatch decides that before
-    // asking about any particular resource.
-    const auto& indices = plan_->extension_route_indices_;
-    const auto found = std::lower_bound(indices.begin(), indices.end(), std::pair{method_token, path}, [this](std::size_t index, const auto& key) noexcept {
-        const auto& route = plan_->routes_[index];
-        if (route.method_token() != key.first) {
-            return route.method_token() < key.first;
-        }
-        return compare_uri_paths(route.path(), key.second) < 0;
-    });
-    if (found != indices.end()) {
-        const auto& route = plan_->routes_[*found];
-        if (route.method_token() == method_token && uri_paths_equivalent(route.path(), path)) {
-            return resolved(route);
-        }
+    const auto& index = plan_->static_routes_;
+    if (!index.recognizes_method_token(method_token)) {
+        return {};
     }
-    if (!recognizes_method_token(method_token)) {
-        return route_resolution{};
+    const auto hash = static_route_index::path_hash(path);
+    if (const auto* route = index.find(http_known_method::unknown, path, hash, method_token)) {
+        return resolved(*route);
     }
-
-    // The path exists under other methods, so this is 405 rather than 404. The
-    // mask cannot carry extension tokens; the resolution carries them for Allow.
-    const auto hash = plan_->static_method_mask_ != 0 ? path_hash(path) : 0;
     route_match match;
-    return route_resolution::method_not_allowed(allowed_methods(path, hash, match), extension_methods_for(path));
+    return route_resolution::method_not_allowed(allowed_methods(path, hash, match), index.extension_methods_for(path));
 }
 
-bool detail::route_table::recognizes_method_token(std::string_view method_token) const noexcept {
-    const auto& indices = plan_->extension_route_indices_;
-    const auto found = std::ranges::lower_bound(indices, method_token, {}, [this](std::size_t index) noexcept {
-        return plan_->routes_[index].method_token();
-    });
-    return found != indices.end() && plan_->routes_[*found].method_token() == method_token;
+bool detail::static_route_index::recognizes_method_token(std::string_view token) const noexcept {
+    return std::ranges::binary_search(extension_tokens_, token);
 }
 
-std::span<const std::string_view> detail::route_table::extension_methods_for(std::string_view path) const noexcept {
-    const auto& paths = plan_->extension_paths_;
-    const auto found = std::ranges::lower_bound(paths, path, [](std::string_view left, std::string_view right) noexcept {
+std::span<const std::string_view> detail::static_route_index::extension_methods_for(std::string_view path) const noexcept {
+    const auto found = std::ranges::lower_bound(extension_paths_, path, [](std::string_view left, std::string_view right) noexcept {
         return compare_uri_paths(left, right) < 0;
-    }, &compiled_route_plan::extension_path_type::path_);
-    return found != paths.end() && uri_paths_equivalent(found->path_, path) ? found->methods_ : std::span<const std::string_view>{};
+    }, &extension_path::path_);
+    return found != extension_paths_.end() && uri_paths_equivalent(found->path_, path) ? found->methods_ : std::span<const std::string_view>{};
 }
 
 detail::route_resolution detail::route_table::resolve(http_known_method method, std::string_view path) const {
     // RFC 9110 7.1 / 9.3.7: the asterisk-form target ("OPTIONS *") applies to the
     // server as a whole, not any resource, so it must not bind to a route -- a
-    // catch-all such as RUVIA_ALL("/*") would otherwise capture it through the
+    // catch-all such as all("/*", handler) would otherwise capture it through the
     // wildcard node. Leave it unresolved so dispatch emits the server-wide response.
     if (method == http_known_method::options && path == "*") {
         return route_resolution{};
     }
-    const bool has_static_method = is_routable_method(method) && (plan_->static_method_mask_ & (1U << method_index(method))) != 0;
-    auto hash = has_static_method ? path_hash(path) : 0;
+    const auto& index = plan_->static_routes_;
+    const auto method_bit = http_known_method_bit(method);
+    const bool has_static_method = (index.method_mask() & method_bit) != 0;
+    auto hash = has_static_method ? static_route_index::path_hash(path) : 0;
     if (has_static_method) {
-        if (const auto* route = find_static_route(method, path, hash); route != nullptr) {
+        if (const auto* route = index.find(method, path, hash)) {
             return resolved(*route);
         }
     }
@@ -455,14 +481,14 @@ detail::route_resolution detail::route_table::resolve(http_known_method method, 
         return resolved(*dynamic_route, match);
     }
 
-    if (!has_static_method && plan_->static_method_mask_ != 0) {
-        hash = path_hash(path);
+    if (!has_static_method && index.method_mask() != 0) {
+        hash = static_route_index::path_hash(path);
     }
-    std::uint32_t excluded_mask = is_routable_method(method) ? (1U << method_index(method)) : 0U;
+    auto excluded_mask = method_bit;
     std::uint32_t initial_mask = 0;
     if (method == http_known_method::head) {
-        const auto get_bit = 1U << method_index(http_known_method::get);
-        const auto* fallback = (plan_->static_method_mask_ & get_bit) != 0 ? find_static_route(http_known_method::get, path, hash) : nullptr;
+        constexpr auto get_bit = http_known_method_bit(http_known_method::get);
+        const auto* fallback = (index.method_mask() & get_bit) != 0 ? index.find(http_known_method::get, path, hash) : nullptr;
         if (fallback == nullptr) {
             fallback = find_dynamic_route(http_known_method::get, path, match);
         }
@@ -474,15 +500,7 @@ detail::route_resolution detail::route_table::resolve(http_known_method method, 
             initial_mask |= get_bit;
         }
     }
-    return route_resolution::method_not_allowed(allowed_methods(path, hash, match, excluded_mask, initial_mask), extension_methods_for(path));
-}
-
-std::size_t detail::route_table::method_index(http_known_method method) noexcept {
-    return static_cast<std::size_t>(method);
-}
-
-bool detail::route_table::is_routable_method(http_known_method method) noexcept {
-    return method_index(method) < routable_method_count;
+    return route_resolution::method_not_allowed(allowed_methods(path, hash, match, excluded_mask, initial_mask), index.extension_methods_for(path));
 }
 
 bool detail::route_table::supports_head_fallback(const route_entry& route) noexcept {
@@ -494,7 +512,7 @@ bool detail::route_table::supports_head_fallback(const route_entry& route) noexc
     return route.method() == http_known_method::get && (endpoint.buffered() != nullptr || endpoint.response_stream() != nullptr);
 }
 
-std::uint64_t detail::route_table::path_hash(std::string_view path) noexcept {
+std::uint64_t detail::static_route_index::path_hash(std::string_view path) noexcept {
     // FNV-1a over the canonical octets (uri_paths_equivalent), so every
     // spelling of one path hashes alike without decoding into storage. A
     // literal '/' and a decoded "%2F" hash alike; only equality tells them apart.
@@ -514,30 +532,69 @@ std::uint64_t detail::route_table::path_hash(std::string_view path) noexcept {
     return hash;
 }
 
-std::uint64_t detail::route_table::route_hash(http_known_method method, std::uint64_t hash) noexcept {
-    return detail::fnv1a_accumulate_byte(hash, static_cast<unsigned char>(method));
+detail::static_route_index::key detail::static_route_index::key::path(http_known_method method, std::string_view target, std::uint64_t hash, std::string_view qualifier) noexcept {
+    hash = fnv1a_accumulate_byte(hash, static_cast<unsigned char>(method));
+    return {method, target, qualifier, fnv1a_accumulate(hash, qualifier)};
 }
 
-const detail::route_entry* detail::route_table::find_static_route(http_known_method method, std::string_view path, std::uint64_t hash) const noexcept {
-    const auto key_hash = route_hash(method, hash);
-    auto slot_index = static_cast<std::size_t>(key_hash) & plan_->static_slot_mask_;
-    for (;;) {
-        const auto& slot = plan_->static_slots_[slot_index];
-        if (slot.route_index_ == no_route_index) {
-            return nullptr;
-        }
-        const auto& route = plan_->routes_[slot.route_index_];
-        if (slot.hash_ == key_hash && route.method() == method && (route.path() == path || uri_paths_equivalent(route.path(), path))) {
-            return &route;
-        }
-        slot_index = (slot_index + 1) & plan_->static_slot_mask_;
+detail::static_route_index::key detail::static_route_index::key::connect(std::string_view protocol, std::string_view target) noexcept {
+    if (!protocol.empty()) {
+        return path(http_known_method::connect, target, path_hash(target), protocol);
     }
+    // Authority equivalence folds host spelling (including IPv6) and compares
+    // numeric ports. It is not URI path equivalence.
+    const auto authority = parse_http_authority(target);
+    const auto hash = authority ? fnv1a_accumulate_integer(http_uri_host_hash(authority->host()), authority->port().value_or(port_number{}).value()) : 0;
+    return {http_known_method::connect, target, {}, hash};
+}
+
+bool detail::static_route_index::key::matches(const route_entry& route) const noexcept {
+    if (method_ != route.method()) {
+        return false;
+    }
+    if (method_ == http_known_method::connect) {
+        if (qualifier_ != route.endpoint().tunnel()->protocol()) {
+            return false;
+        }
+        if (qualifier_.empty()) {
+            return target_ == route.path() || http_authorities_equal(target_, route.path(), std::nullopt);
+        }
+    } else if (method_ == http_known_method::unknown && qualifier_ != route.method_token()) {
+        return false;
+    }
+    return target_ == route.path() || uri_paths_equivalent(target_, route.path());
+}
+
+std::size_t detail::static_route_index::probe(const key& lookup) const noexcept {
+    const auto mask = slots_.size() - 1;
+    auto index = static_cast<std::size_t>(lookup.hash_) & mask;
+    for (;;) {
+        const auto& candidate = slots_[index];
+        if (!candidate.route_ || (candidate.hash_ == lookup.hash_ && lookup.matches(*candidate.route_))) {
+            return index;
+        }
+        index = (index + 1) & mask;
+    }
+}
+
+const detail::route_entry* detail::static_route_index::find(http_known_method method, std::string_view path, std::uint64_t hash, std::string_view extension) const noexcept {
+    return slots_[probe(key::path(method, path, hash, extension))].route_;
+}
+
+const detail::route_entry* detail::static_route_index::find_connect(std::string_view protocol, std::string_view target) const noexcept {
+    if (has_static_connect_) {
+        if (const auto* route = slots_[probe(key::connect(protocol, target))].route_) {
+            return route;
+        }
+    }
+    return protocol.empty() ? connect_fallback_ : nullptr;
 }
 
 std::uint32_t detail::route_table::allowed_methods(std::string_view path, std::uint64_t hash, route_match& match, std::uint32_t excluded_mask, std::uint32_t initial_mask) const {
     std::uint32_t mask = initial_mask;
     // An explicit OPTIONS-only route also establishes that the resource exists.
-    auto candidate_mask = (plan_->static_method_mask_ | plan_->dynamic_method_mask_) & ~excluded_mask;
+    const auto& index = plan_->static_routes_;
+    auto candidate_mask = (index.method_mask() | plan_->dynamic_method_mask_) & ~excluded_mask;
     while (candidate_mask != 0) {
         const auto i = static_cast<std::size_t>(std::countr_zero(candidate_mask));
         const auto method = static_cast<http_known_method>(i);
@@ -546,13 +603,13 @@ std::uint32_t detail::route_table::allowed_methods(std::string_view path, std::u
 
         // resolve() already proved requested_method has no route for this path, so it
         // was cleared from the candidate mask above.
-        const bool has_static_routes = (plan_->static_method_mask_ & method_bit) != 0;
-        const auto* const static_route = has_static_routes ? find_static_route(method, path, hash) : nullptr;
+        const bool has_static_routes = (index.method_mask() & method_bit) != 0;
+        const auto* const static_route = has_static_routes ? index.find(method, path, hash) : nullptr;
         const auto* route = static_route != nullptr ? static_route : find_dynamic_route(method, path, match);
         if (route != nullptr) {
-            mask |= 1U << i;
+            mask |= method_bit;
             if (supports_head_fallback(*route)) {
-                mask |= 1U << method_index(http_known_method::head);
+                mask |= http_known_method_bit(http_known_method::head);
             }
         }
     }
@@ -646,15 +703,10 @@ const detail::route_table::dynamic_static_child_type* detail::route_table::find_
 
 const detail::route_entry* detail::route_table::find_dynamic_route(http_known_method method, std::string_view path, route_match& match) const {
     match.clear();
-    if (!is_routable_method(method)) {
+    if ((plan_->dynamic_method_mask_ & http_known_method_bit(method)) == 0) {
         return nullptr;
     }
-
-    const auto method_bit = 1U << method_index(method);
-    if ((plan_->dynamic_method_mask_ & method_bit) == 0) {
-        return nullptr;
-    }
-    return find_dynamic_node(plan_->dynamic_roots_[method_index(method)], path, match);
+    return find_dynamic_node(plan_->dynamic_roots_[static_cast<std::size_t>(method)], path, match);
 }
 
 // Choosing what answers a request: the matched route, a 405 with Allow, the
@@ -665,10 +717,10 @@ namespace {
 
 // Methods a document-root file supports: the fallback serves GET and HEAD and
 // answers OPTIONS; every other known method is 405 with this Allow set.
-constexpr std::uint32_t document_root_method_mask = (1U << static_cast<unsigned>(http_known_method::get)) | (1U << static_cast<unsigned>(http_known_method::head)) | (1U << static_cast<unsigned>(http_known_method::options));
+constexpr std::uint32_t document_root_method_mask = http_known_method_bit(http_known_method::get) | http_known_method_bit(http_known_method::head) | http_known_method_bit(http_known_method::options);
 
 // The request's document-root lease keeps the result alive through middleware.
-[[nodiscard]] const detail::static_root_entry* probe_document_root_resource(const static_root_snapshot& root, const http_request& request) {
+[[nodiscard]] const detail::static_root_entry* probe_document_root_resource(const static_root_snapshot& root, const http_request& request, bool allow_spa) {
     // Only an origin-form path names a document-root resource: a CONNECT
     // authority or "OPTIONS *" reaches here unrouted as well and must not be
     // probed as a file name. resolve() has already rejected dot segments.
@@ -679,16 +731,7 @@ constexpr std::uint32_t document_root_method_mask = (1U << static_cast<unsigned>
     }
     std::string decoded;
     const auto path = decode_url_component(request.path(), decoded, url_decode_mode::path);
-    return path ? detail::static_root_access::resolve(root, path->substr(1)).entry_ : nullptr;
-}
-
-[[nodiscard]] const detail::static_root_entry* probe_document_root_spa_fallback(const static_root_snapshot& root, const http_request& request) {
-    if (!request.path().starts_with('/') || request.path().find("//") != std::string_view::npos) {
-        return nullptr;
-    }
-    std::string decoded;
-    const auto path = decode_url_component(request.path(), decoded, url_decode_mode::path);
-    return path ? detail::static_root_access::resolve_spa_fallback(root, *path) : nullptr;
+    return path ? detail::static_root_access::resolve_request(root, *path, allow_spa) : nullptr;
 }
 
 }  // namespace
@@ -708,7 +751,7 @@ task<std::optional<http_response>> detail::route_table::dispatch_upgrade(const h
     return dispatch_stream_route(request, resolved, handler, services);
 }
 
-task<void> detail::route_table::dispatch_buffered_response(const http_request& request, const route_resolution& resolution, document_root_binding document_root, const context_services& services, static_file_selection_mode static_file_mode, http_response& response) const {
+task<void> detail::route_table::dispatch_buffered_response(const http_request& request, const route_resolution& resolution, const context_services& services, http_response& response) const {
     std::exception_ptr dispatch_exception;
     try {
         const auto* resolved = resolution.resolved();
@@ -720,20 +763,25 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
             // responses that still pass through the unmatched-request chain,
             // like every other answer to a request no route matched. A
             // rejected target is answered by the not-found path alone.
-            const auto* root = document_root.root();
             const auto method = request.known_method();
-            const auto* fallback = resolution.rejected() != nullptr || root == nullptr ? nullptr : probe_document_root_resource(*root, request);
-            const auto* spa_fallback = fallback == nullptr && resolution.rejected() == nullptr && resolution.method_not_allowed() == nullptr && root != nullptr && (method == http_known_method::get || method == http_known_method::head) ? probe_document_root_spa_fallback(*root, request) : nullptr;
-            const auto* static_entry = fallback != nullptr ? fallback : spa_fallback;
             std::optional<detail::context_request_storage> unmatched_scoped;
-            if (static_entry != nullptr && (method == http_known_method::get || method == http_known_method::head)) {
-                auto& scoped = unmatched_scoped.emplace(request, services);
-                detail::context_access::services(scoped.context_).bind_routes(*this);
-                const auto terminal = [root, static_entry, static_file_mode](buffered_context& terminal_context) {
-                    return detail::context_access::static_file_resolved(detail::context_access::middleware(terminal_context), *root, *static_entry, {}, static_file_mode, http_response{});
-                };
-                response = co_await run_unmatched_chain(scoped.buffered_, route_handler(terminal));
-                co_return;
+            bool has_file = false;
+            // Subrequests dispatch buffered routes only. A mount must not
+            // make files visible to them or add methods to their Allow set.
+            if (static_root_ && !resolution.rejected() && services.dispatch_depth() == 0) {
+                const bool read = method == http_known_method::get || method == http_known_method::head;
+                const static_root_mount::lease lease(*static_root_);
+                const auto* entry = probe_document_root_resource(lease.root(), request, read && !resolution.method_not_allowed());
+                if (entry && read) {
+                    auto& scoped = unmatched_scoped.emplace(request, services);
+                    detail::context_access::services(scoped.context_).bind_routes(*this);
+                    const auto terminal = [&lease, entry](buffered_context& terminal_context) {
+                        return response_builder(detail::context_access::middleware(terminal_context)).static_file_resolved(lease.root(), *entry, {}, std::nullopt, http_response{});
+                    };
+                    response = co_await respond_through_chain(plan_->unmatched_, scoped.buffered_, route_handler(terminal));
+                    co_return;
+                }
+                has_file = entry != nullptr;
             }
             std::optional<http_response> unmatched_response;
             // One respond_error co_await serves both rejection kinds: each
@@ -741,7 +789,7 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
             // temporaries in the frame, so distinct inline sites would each
             // add a resident http_response-sized block.
             std::optional<http_error_view> error;
-            if (request.known_method() == http_known_method::unknown && !recognizes_method_token(request.method())) {
+            if (request.known_method() == http_known_method::unknown && !plan_->static_routes_.recognizes_method_token(request.method())) {
                 // RFC 9110 15.5.6/15.6.2: 405 says the method is known here but
                 // unsupported by this resource; a token no route registered is
                 // not known here at all, so it stays 501 whatever the path holds.
@@ -752,13 +800,13 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
                 // advertise methods most resources reject; answer without one.
                 unmatched_response.emplace(http_response());
                 unmatched_response->status(ruvia::http_status::no_content);
-            } else if (resolution.method_not_allowed() != nullptr || fallback != nullptr) {
+            } else if (resolution.method_not_allowed() != nullptr || has_file) {
                 // The method is known here (registered as an extension token
                 // or built in) but this resource -- a routed path or a
                 // document-root file -- does not support it. Allow names what
                 // the routes register for this path plus what the file supports.
                 const auto* denied = resolution.method_not_allowed();
-                const auto methods = (denied ? denied->allowed_methods() : 0U) | (fallback ? document_root_method_mask : 0U);
+                const auto methods = (denied ? denied->allowed_methods() : 0U) | (has_file ? document_root_method_mask : 0U);
                 const auto extensions = denied ? denied->extension_methods() : std::span<const std::string_view>{};
                 if (method == http_known_method::options) {
                     services.cors().automatic_options(methods, extensions);
@@ -777,7 +825,7 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
             }
 
             if (unmatched_response) {
-                if (plan_->unmatched_middleware_count_ == 0) {
+                if (plan_->unmatched_.empty()) {
                     response = std::move(*unmatched_response);
                     co_return;
                 }
@@ -786,7 +834,7 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
                 auto terminal = [&unmatched_response](buffered_context&) {
                     return return_moved_response(std::move(*unmatched_response));
                 };
-                response = co_await run_unmatched_chain(scoped.buffered_, route_handler(terminal));
+                response = co_await respond_through_chain(plan_->unmatched_, scoped.buffered_, route_handler(terminal));
                 co_return;
             }
 
@@ -857,7 +905,7 @@ task<detail::error_handler_outcome> detail::route_table::respond_error_outcome(c
     const bool request_stream = static_cast<bool>(services.request_stream());
     const auto error_handler = request_stream ? nullptr : error_handler_for(request.path());
     // Nothing to wrap and no handler: the original allocation-free path.
-    if (error_handler == nullptr && (request_stream || plan_->unmatched_middleware_count_ == 0)) {
+    if (error_handler == nullptr && (request_stream || plan_->unmatched_.empty())) {
         co_return detail::error_handler_outcome{.response_ = make_default_error_response(error), .handler_failed_ = false};
     }
 
@@ -876,7 +924,7 @@ task<detail::error_handler_outcome> detail::route_table::respond_error_outcome(c
     // is answered the way dispatch answers it, without re-entering the chain.
     std::exception_ptr exception;
     try {
-        auto response = co_await run_unmatched_chain(scoped.buffered_, route_handler(terminal));
+        auto response = co_await respond_through_chain(plan_->unmatched_, scoped.buffered_, route_handler(terminal));
         co_return detail::error_handler_outcome{.response_ = std::move(response), .handler_failed_ = handler_failed};
     } catch (...) {
         exception = std::current_exception();
@@ -916,7 +964,7 @@ task<http_response> detail::route_table::respond_exception(const http_request& r
 
 task<http_response> detail::route_table::respond_not_found(const http_request& request, const context_services& services) const {
     const auto not_found_handler = not_found_handler_for(request.path());
-    if (not_found_handler == nullptr && plan_->unmatched_middleware_count_ == 0) {
+    if (not_found_handler == nullptr && plan_->unmatched_.empty()) {
         co_return make_route_not_found_response();
     }
 
@@ -930,7 +978,7 @@ task<http_response> detail::route_table::respond_not_found(const http_request& r
     };
     std::exception_ptr exception;
     try {
-        co_return co_await run_unmatched_chain(scoped.buffered_, route_handler(terminal));
+        co_return co_await respond_through_chain(plan_->unmatched_, scoped.buffered_, route_handler(terminal));
     } catch (...) {
         exception = std::current_exception();
     }
@@ -1039,9 +1087,7 @@ task<std::optional<http_response>> detail::route_table::dispatch_bound_stream(co
             auto terminal = [check_before_commit, &handler_invoked, handler](stream_context& terminal_context) {
                 return invoke_bound_stream_terminal(check_before_commit, handler_invoked, handler, terminal_context);
             };
-            auto chain = route_chain(route);
-            chain.terminal_ = route_stream_handler(terminal);
-            co_await run_chain(chain, base_context);
+            co_await run_chain(route.middleware_, base_context, route_stream_handler(terminal));
             if (!detail::context_access::has_response(base_context)) {
                 if (auto context_exception = base_context.exception()) {
                     std::rethrow_exception(context_exception);

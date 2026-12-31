@@ -1,5 +1,6 @@
 #include <charconv>
 #include <concepts>
+#include <optional>
 #include <utility>
 
 #include "request_stream_fixture.h"
@@ -116,14 +117,33 @@ ruvia::task<void> run_dispatch_and_client_aliases(asio::io_context& io, const ru
     ruvia::http_client first(loop, {.base_url_ = origin, .versions_ = {.http2_ = false}}), second(loop, {.base_url_ = origin, .versions_ = {.http2_ = false}});
     ruvia::router routes(loop);
     unsigned errors = 0, single_shot = 0, conn_failures = 0;
-    routes.install(ruvia::bind_http_client("one", first)).install(ruvia::bind_http_client("two", second)).install(ruvia::bind_http_client("default", first));
-    EXPECT_THROW(routes.install(ruvia::bind_http_client("one", second)), std::invalid_argument);
-    EXPECT_THROW(routes.install(ruvia::bind_http_client("", first)), std::invalid_argument);
+    std::optional<ruvia::task<ruvia::http_response>> raw_file;
+    routes.install(ruvia::bind_client(first, "one")).install(ruvia::bind_client(second, "two")).install(ruvia::bind_client(first));
+    EXPECT_THROW(routes.install(ruvia::bind_client(second, "one")), std::invalid_argument);
+    EXPECT_THROW(routes.install(ruvia::bind_client(first, "")), std::invalid_argument);
     routes.use_at<scoped_header>({.prefix_ = "/api"}).use<unmatched_header>().on_error([&](ruvia::context&, ruvia::http_error_view e) -> ruvia::task<ruvia::http_response> {
         ++errors;
+        if (e.code() == "nested_failure") {
+            throw ruvia::http_protocol_error(ruvia::http_status::conflict, ruvia::static_text{"conflict"}, "replacement");
+        }
         co_return ruvia::response::text("router error", {.status_ = e.status()});
     });
+    routes.on_not_found_at({.prefix_ = "/nested", .handler_ = [](ruvia::context& c) {
+        return c.response().file({.path_ = ""});
+    }});
     routes.routes([&](ruvia::routes& r) {
+        r.get("/nested/file", [&raw_file](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+            // Starting the callback's file task inside the router must not grant
+            // it the router's error handler. The not-found handler's own file does use it.
+            const auto raw = co_await std::move(raw_file.value());
+            EXPECT_EQ(raw.status(), ruvia::http_status::not_found);
+            EXPECT_EQ(raw.header("content-type"), "application/problem+json");
+            co_return co_await c.response().invoke_not_found();
+        });
+        r.get("/nested/recovery", [](ruvia::stream_context& c) -> ruvia::task<void> {
+            const std::array headers{ruvia::http_header_view{"x-original", "discarded"}};
+            (void)co_await c.response().send(co_await c.response().invoke_error({.status_ = ruvia::http_status::unsupported_media_type, .code_ = "nested_failure", .accepted_codings_ = "gzip"}, {.headers_ = headers}));
+        });
         r.add("GET", "/api/:id", &parameter);
         struct literal_route final {
             std::array<char, sizeof("/api/literal")> path_ = std::to_array("/api/literal");
@@ -206,6 +226,9 @@ ruvia::task<void> run_dispatch_and_client_aliases(asio::io_context& io, const ru
     EXPECT_THROW(routes.clear_routes(), std::logic_error);
 
     ruvia::http_server server(loop, {.request_stream_ = [&](ruvia::request_stream& s) -> ruvia::task<void> {
+        if (s.request().path() == "/nested/file") {
+            raw_file.emplace(s.response().file({.path_ = ""}));
+        }
         co_await routes.dispatch(s);
         if (s.request().path() == "/outer-body") {
             EXPECT_EQ(co_await read_all_text(s.body().stream()), "four");
@@ -237,6 +260,12 @@ ruvia::task<void> run_dispatch_and_client_aliases(asio::io_context& io, const ru
             auto over = unwrap_client(co_await first.executor().post(path).body("large").send());
             EXPECT_TRUE(over.status() == ruvia::http_status::content_too_large && co_await read_response_text(over) == "router error");
         }
+        co_await check(first, "GET", "/nested/file", ruvia::http_status::not_found, "router error");
+        auto recovery = unwrap_client(co_await first.executor().get("/nested/recovery").send());
+        EXPECT_EQ(recovery.status(), ruvia::http_status::conflict);
+        EXPECT_FALSE(recovery.header("x-original").has_value());
+        EXPECT_FALSE(recovery.header("accept-encoding").has_value());
+        EXPECT_NE((co_await read_response_text(recovery)).find(R"("detail":"replacement")"), std::string::npos);
         auto outer = unwrap_client(co_await first.executor().post("/outer-body").body("four").send());
         EXPECT_EQ(co_await read_response_text(outer), "left for the outer handler");
         auto misuse = unwrap_client(co_await first.executor().get("/api/twice").send());
@@ -408,8 +437,8 @@ ruvia::task<void> run_freeze_ambiguity_and_rollback(asio::io_context& io, const 
             co_return ruvia::response::text("ok");
         },
             copyable_header_middleware{"preserved"});
-        r.get(
-            "/second",
+        r.on(
+            {ruvia::http_known_method::get, ruvia::http_known_method::post}, "/second",
             [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
             co_return ruvia::response::text("second");
         },
@@ -427,6 +456,8 @@ ruvia::task<void> run_freeze_ambiguity_and_rollback(asio::io_context& io, const 
         {}, [](ruvia::http_client& client, asio::ip::tcp::endpoint, ruvia::http_server&) -> ruvia::task<void> {
         auto r = unwrap_client(co_await client.executor().get("/copyable").send());
         EXPECT_TRUE(r.status() == ruvia::http_status::ok && r.header("X-Copyable") == "preserved" && co_await read_response_text(r) == "ok");
+        co_await check(client, "GET", "/second", ruvia::http_status::ok, "second");
+        co_await check(client, "POST", "/second", ruvia::http_status::ok, "second");
         auto ws = unwrap_client(co_await client.executor().websocket("/retry").subprotocol("retry.v1").connect());
         EXPECT_EQ(ws.subprotocol(), "retry.v1");
         ruvia::http_client_test::check_client(co_await ws.close());
@@ -594,7 +625,7 @@ ruvia::task<void> run_upgrades(asio::io_context& io, const ruvia::worker_ref& lo
         };
         plain_route tun_h;
         const auto& tun_opts = tun_h.config_;
-        r.connect("echo.test:443", std::move(tun_h), marker, tun_opts);
+        r.connect("ECHO.test:0443", std::move(tun_h), marker, tun_opts);
         r.group("/.well-known", upgrade_marker{calls, 'G'}, [&calls](auto& g) {
             g.group("/masque", upgrade_marker{calls, 'M'}, [&calls](auto& n) {
                 n.connect_protocol("connect-udp", "/udp/:host/:port/", &echo_udp_route, upgrade_marker{calls, 'U'});
@@ -647,6 +678,31 @@ ruvia::task<void> run_upgrades(asio::io_context& io, const ruvia::worker_ref& lo
         co_await check(client, "GET", "/ws/lobby", ruvia::http_status::bad_request, "router error");
         EXPECT_EQ(errors, before + 1) << tgt.label_;
     });
+
+    // Exact authorities take precedence even when the fallback was declared first.
+    calls.clear();
+    ruvia::router tunnels(loop);
+    tunnels.routes([&calls](ruvia::routes& r) {
+        r.connect("*", &echo_tunnel_route, upgrade_marker{calls, 'F'});
+        r.connect("echo.test:443", &echo_tunnel_route, upgrade_marker{calls, 'E'});
+    });
+    tunnels.freeze();
+    co_await with_h1_server(io, loop, {.request_stream_ = [&tunnels](ruvia::request_stream& stream) {
+        return tunnels.dispatch(stream);
+    }},
+        {}, [](ruvia::http_client& client, asio::ip::tcp::endpoint, ruvia::http_server&) -> ruvia::task<void> {
+        for (const std::string_view authority : {"echo.test:443", "other.test:443"}) {
+            auto opened = unwrap_client(co_await client.executor().connect(authority).open());
+            if (auto* tunnel = opened.tunnel()) {
+                check_client(co_await tunnel->stream().write(authority));
+                check_client(co_await tunnel->stream().finish());
+                EXPECT_EQ(co_await read_all_text(tunnel->stream()), authority);
+            } else {
+                ADD_FAILURE() << authority;
+            }
+        }
+    });
+    EXPECT_EQ(calls, "EF");
 }
 
 ruvia::task<void> run_buffered_body_operations(asio::io_context& io, const ruvia::worker_ref& loop) {
@@ -766,6 +822,10 @@ ruvia::task<void> run_connect_protocol_validation_and_body_quota_accounting(asio
     routes.freeze();
     EXPECT_THROW(routes.routes([&noop_tunnel](ruvia::routes& r) {
         r.connect_protocol("", "/ws", noop_tunnel);
+    }),
+        std::logic_error);
+    EXPECT_THROW(routes.routes([](ruvia::routes& r) {
+        r.on({}, "/sealed", &parameter);
     }),
         std::logic_error);
 
@@ -1118,7 +1178,7 @@ TEST(Ruvia, standalone_router_mounts_routes_and_test_app_exposes_worker_loop) {
     EXPECT_TRUE(app.worker().valid());
     const std::string base_url = "http://127.0.0.1:" + std::to_string(server.endpoint().port());
     ruvia::http_client up(app.worker(), {.alias_ = "upstream", .base_url_ = base_url, .tls_ = {.mode_ = ruvia::http_client_tls_mode::disabled}});
-    app.routes(public_surface_routes).install(ruvia::bind_http_client("upstream", up));
+    app.routes(public_surface_routes).install(ruvia::bind_client(up, "upstream"));
     const auto ping = app.dispatch(ruvia::test_request::get("/public-api-surface/ping"));
     const auto proxy = app.dispatch(ruvia::test_request::get("/public-api-surface/proxy"));
     EXPECT_TRUE(ping.status() == ruvia::http_status::ok && ping.body() == "standalone-pong" && proxy.status() == ruvia::http_status::ok && proxy.body() == "from-standalone-router");
@@ -1195,10 +1255,14 @@ TEST(Ruvia, controller_instances_are_shared_within_host_worker_and_isolated_acro
     {
         ruvia::test_app host_a;
         ruvia::test_app host_b;
-        host_a.routes(tracked_routes);
+        host_a.routes(tracked_routes).routes([](ruvia::routes& r) {
+            r.on({ruvia::http_known_method::get, ruvia::http_known_method::post}, "/module", &tracked_controller::ping_b);
+        });
         host_b.routes(tracked_routes);
         const auto a1 = host_a.dispatch(ruvia::test_request::get("/g1/a"));
         const auto a2 = host_a.dispatch(ruvia::test_request::get("/g2/b"));
+        const auto a3 = host_a.dispatch(ruvia::test_request::post("/module"));
+        const auto a4 = host_a.dispatch(ruvia::test_request::get("/module"));
         const auto b1 = host_b.dispatch(ruvia::test_request::get("/g1/a"));
         const auto parse_addr = [](std::string_view s) {
             return s.substr(0, s.find(':'));
@@ -1212,12 +1276,27 @@ TEST(Ruvia, controller_instances_are_shared_within_host_worker_and_isolated_acro
         EXPECT_EQ(parse_addr(a1.body()), parse_addr(a2.body()));
         EXPECT_EQ(parse_hits(a1.body()), "1");
         EXPECT_EQ(parse_hits(a2.body()), "2");
+        EXPECT_EQ(parse_hits(a3.body()), "3");
+        EXPECT_EQ(parse_hits(a4.body()), "4");
         EXPECT_NE(parse_addr(a1.body()), parse_addr(b1.body()));
         EXPECT_EQ(parse_hits(b1.body()), "1");
         EXPECT_EQ(g_constructed.load(), 2);
     }
     EXPECT_EQ(g_destroyed.load(), 2);
     EXPECT_EQ(g_destroy_thread_mismatches.load(), 0);
+
+    // A later middleware factory can fail after the controller is live.
+    // The failure must unwind on the worker before dispatch() returns.
+    {
+        ruvia::test_app failing;
+        const auto lifetime = std::make_shared<public_router_test::lifetime>();
+        lifetime->fail_ = true;
+        failing.routes(tracked_routes).use<public_router_test::counted_middleware>(lifetime);
+        EXPECT_THROW((void)failing.dispatch(ruvia::test_request::get("/g1/a")), std::runtime_error);
+        EXPECT_EQ(g_constructed.load(), 3);
+        EXPECT_EQ(g_destroyed.load(), 3);
+        EXPECT_EQ(g_destroy_thread_mismatches.load(), 0);
+    }
 
     // Multi-worker http_server_group instantiates one controller per worker thread and destroys on the same worker thread.
     g_constructed.store(0);
@@ -1244,10 +1323,15 @@ TEST(Ruvia, controller_instances_are_shared_within_host_worker_and_isolated_acro
     EXPECT_EQ(g_destroyed.load(), 2);
     EXPECT_EQ(g_destroy_thread_mismatches.load(), 0);
 
-    // Standalone http_server supports unified dispatch_configuration and combining routes + request_stream listeners.
+    // An explicit request-stream service never falls back to configured routes,
+    // while standalone http_server supports combining routes + request_stream listeners.
     ruvia::test::run_on_loop([](const ruvia::worker_ref& loop) -> ruvia::task<void> {
         asio::io_context probe_io;
         ruvia::test::tcp_port_reservation routes_port(probe_io), stream_port(probe_io);
+        ruvia::http_server bad_server(loop);
+        bad_server.routes(tracked_routes).append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = stream_port.endpoint().port(), .dispatch_ = ruvia::http_dispatch::request_stream}});
+        EXPECT_THROW(co_await bad_server.start(), std::invalid_argument);
+
         ruvia::http_server server(loop, {.request_stream_ = [](ruvia::request_stream& s) -> ruvia::task<void> {
             s.response().set(ruvia::response::text("raw-stream:" + std::string(s.request().path())));
             co_return;

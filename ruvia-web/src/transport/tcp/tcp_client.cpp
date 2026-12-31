@@ -23,6 +23,7 @@
 #include "ruvia/byte_view.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/client_transport_config.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/lane_lease.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
@@ -111,20 +112,14 @@ public:
         tls_config_(config.tls_),
         tls_context_(asio::ssl::context::tls_client),
         transport_(asio_context(worker), tls_context_, worker, {host_, config.port_, tls_config_.enabled() ? &tls_config_ : nullptr, config.tcp_, alpn_}, counters_),
-        cancellation_(make_worker_cancellation_target(*this, worker)),
         worker_(worker),
         connect_timeout_(config.connect_timeout_),
         read_timeout_(config.read_timeout_),
         write_timeout_(config.write_timeout_) {}
 
-    ~tcp_client_backend() {
-        cancellation_->detach(*this);
-    }
-
     [[nodiscard]] task<void> connect(operation_options options) {
         operation_deadline timeout(override_operation_options({.timeout_ = connect_timeout_}, options).timeout_);
-        worker_cancellation_registration cancellation(cancellation_, connect_id_);
-        cancellation.arm(options.stop_token_);
+        const auto cancellation = cancel_on_stop(options.stop_token_);
         const linked_operation_options linked({.timeout_ = timeout.timeout(), .stop_token_ = options.stop_token_}, preparation_stop_.token());
         if (tls_config_.enabled()) {
             auto prepared = co_await prepare_client_tls_config(worker_, tls_config_, linked.options());
@@ -144,19 +139,19 @@ public:
         transport_.close();
     }
 
-    void cancel_operation_by_id(std::uint64_t id) noexcept {
-        if (id != 0 && (id == connect_id_ || id == read_id_ || id == write_id_)) {
-            transport_.abort(client_abort_reason::cancelled);
-            // A composed plaintext write may have a successful completion
-            // queued but no socket wait for cancel() to interrupt. Cancellation
-            // retires this connection, so close it before that completion can
-            // initiate another write, and cancel both lane deadlines as well.
-            transport_.close();
-        }
-    }
-
 private:
     friend class ::ruvia::detail::tcp_client_state;
+
+    [[nodiscard]] worker_cancellation_registration cancel_on_stop(const stop_token& stop) {
+        return {worker_, stop, function_ref<void() noexcept>::from_member<&tcp_client_backend::cancel>(*this)};
+    }
+
+    void cancel() noexcept {
+        transport_.abort(client_abort_reason::cancelled);
+        // A composed write may have a completion queued but no socket wait
+        // to interrupt. Close before that completion can start another write.
+        transport_.close();
+    }
 
     std::string host_;
     std::vector<unsigned char> alpn_;
@@ -164,16 +159,12 @@ private:
     asio::ssl::context tls_context_;
     client_wire_counters counters_;
     client_tcp_transport transport_;
-    std::shared_ptr<worker_cancellation_target<tcp_client_backend>> cancellation_;
     worker_ref worker_;
     stop_source preparation_stop_;
     std::optional<timeout_duration> connect_timeout_;
     std::optional<timeout_duration> read_timeout_;
     std::optional<timeout_duration> write_timeout_;
     std::array<char, 4096> buffer_{};
-    std::uint64_t connect_id_{};
-    std::uint64_t read_id_{};
-    std::uint64_t write_id_{};
     bool read_active_{};
     bool write_active_{};
     bool send_ended_{};
@@ -264,8 +255,7 @@ private:
         auto lease = acquire_lane(backend.read_active_, "TCP client read already in progress");
         operation_deadline timeout(override_operation_options({.timeout_ = backend.read_timeout_}, options).timeout_);
         try {
-            worker_cancellation_registration cancellation(backend.cancellation_, backend.read_id_);
-            cancellation.arm(options.stop_token_);
+            const auto cancellation = backend.cancel_on_stop(options.stop_token_);
             if (backend.transport_.abort_reason() != client_abort_reason::none) {
                 const auto ec = transport_error_code({.status_ = client_transport_status::aborted, .abort_ = backend.transport_.abort_reason()});
                 state->request_stop();
@@ -303,8 +293,7 @@ private:
         }
         operation_deadline timeout(override_operation_options({.timeout_ = backend.write_timeout_}, options).timeout_);
         try {
-            worker_cancellation_registration cancellation(backend.cancellation_, backend.write_id_);
-            cancellation.arm(options.stop_token_);
+            const auto cancellation = backend.cancel_on_stop(options.stop_token_);
             if constexpr (std::same_as<decltype(bytes), outbound_bytes>) {
                 const auto result = co_await backend.transport_.write(bytes.text(), timeout);
                 if (!result.ok()) {
@@ -352,8 +341,7 @@ private:
         }
         operation_deadline timeout(override_operation_options({.timeout_ = backend.write_timeout_}, options).timeout_);
         try {
-            worker_cancellation_registration cancellation(backend.cancellation_, backend.write_id_);
-            cancellation.arm(options.stop_token_);
+            const auto cancellation = backend.cancel_on_stop(options.stop_token_);
             const auto result = co_await backend.transport_.finish_send(timeout);
             if (!result.ok()) {
                 const auto ec = transport_error_code(result);

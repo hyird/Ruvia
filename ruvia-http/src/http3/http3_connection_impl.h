@@ -28,7 +28,6 @@
 #include "ruvia/detail/http_multiplexed_stream_access.h"
 #include "ruvia/detail/indexed_stream_table.h"
 #include "ruvia/http3_connection.h"
-#include "ruvia/http_connection_advertisement.h"
 #include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
@@ -86,6 +85,10 @@ public:
     enum class stream_disposition : std::uint8_t {
         normal,
         rejected_message,
+        rejected_datagram,
+        rejected_request,
+        incomplete_request,
+        cancelled_request,
         unprocessed,
     };
 
@@ -208,12 +211,41 @@ public:
         [[nodiscard]] bool unprocessed() const noexcept {
             return disposition_ == stream_disposition::unprocessed;
         }
-        [[nodiscard]] bool rejected_message() const noexcept {
-            return disposition_ == stream_disposition::rejected_message;
+        [[nodiscard]] std::optional<http3_error_code> rejection_error() const noexcept {
+            if (disposition_ == stream_disposition::cancelled_request) {
+                return http3_error_code::request_cancelled;
+            }
+            if (disposition_ == stream_disposition::rejected_request) {
+                return http3_error_code::request_rejected;
+            }
+            if (disposition_ == stream_disposition::incomplete_request) {
+                return http3_error_code::request_incomplete;
+            }
+            if (disposition_ == stream_disposition::rejected_datagram) {
+                return http3_error_code::datagram_error;
+            }
+            return disposition_ == stream_disposition::rejected_message ? std::optional{http3_error_code::message_error} : std::nullopt;
         }
     };
 
     using stream_table = detail::indexed_stream_table<std::int64_t, stream_state>;
+
+    // RFC 9114 §4.1: a retired stream cannot carry a second request.
+    // The transport can open several IDs before submitting their heads
+    // in any order. Sequential submissions need only the high-water mark.
+    class request_id_history final {
+    public:
+        [[nodiscard]] std::optional<std::size_t> prepare(std::int64_t id);
+        void commit(std::int64_t id, std::size_t index) noexcept;
+
+    private:
+        struct gap final {
+            std::int64_t first_;
+            std::int64_t last_;
+        };
+        std::int64_t next_{0};
+        std::vector<gap> gaps_;
+    };
 
     struct conn_deleter final {
         void operator()(nghttp3_conn* conn) const noexcept {
@@ -233,6 +265,10 @@ public:
     [[nodiscard]] http3_transport_result fail(int library_error) noexcept;
     [[nodiscard]] http3_transport_result submit_final_goaway();
     [[nodiscard]] http3_transport_result reply_to_goaway();
+    void extend_client_stream_limit(std::uint64_t limit) noexcept {
+        raw_header_inspector_.extend_client_stream_limit(limit);
+        nghttp3_conn_set_max_client_streams_bidi(connection_.get(), raw_header_inspector_.client_stream_limit());
+    }
     [[nodiscard]] http3_transport_status transport_status_from(int result) noexcept;
     // The native ID for a transport stream operation, or the status it reports
     // on a failed connection or an out-of-range ID.
@@ -245,6 +281,14 @@ public:
             return tl::unexpected(http3_transport_status::invalid_state);
         }
         return *native_id;
+    }
+    [[nodiscard]] bool accept_peer_stream(std::int64_t stream_id) noexcept {
+        // No extension for server-initiated bidirectional streams (RFC 9114 §6.1).
+        if (role_ == http_connection_role::client && (stream_id & 3) == 1) {
+            (void)fail(http3_error_code::stream_creation_error);
+            return false;
+        }
+        return true;
     }
     [[nodiscard]] std::uint64_t* unidirectional_unacked(std::int64_t stream_id) noexcept {
         for (auto& stream : local_unidirectional_output_) {
@@ -315,19 +359,32 @@ public:
     }
 
     [[nodiscard]] bool can_send_datagram(http_stream_id stream_id) const noexcept {
-        if (connection_error_ || !local_settings_.enable_h3_datagram_ || !peer_settings_ || !peer_settings_->h3_datagram_ || (stream_id & 3U) != 0) {
+        const auto& settings = peer_settings_ ? peer_settings_ : remembered_settings_;
+        if (connection_error_ || !local_settings_.enable_h3_datagram_ || !settings_output_.sent() || !settings || !settings->h3_datagram_ || (stream_id & 3U) != 0) {
             return false;
         }
         const auto native_id = detail::try_http3_stream_id(stream_id);
         const auto* stream = native_id ? find_stream(*native_id) : nullptr;
-        return stream && !stream->write_aborted();
+        return stream && stream->write_open_on_transport() && stream->message_.can_send_datagram();
+    }
+
+    // Admission already checked the ID, settings and Datagram semantics.
+    // A local finish bars new submissions, but QUIC can still send queued
+    // datagrams until FIN. A rejected CONNECT or reset invalidates them.
+    [[nodiscard]] bool can_flush_datagram(http_stream_id stream_id) const noexcept {
+        const auto* stream = find_stream(static_cast<std::int64_t>(stream_id));
+        return !connection_error_ && stream && stream->write_open_on_transport() && (!stream->message_.received_head() || stream->message_.tunnel_established());
     }
 
     void abandon_header_block(stream_state& stream) noexcept;
+    void retire_stream(std::int64_t stream_id) noexcept;
     [[nodiscard]] stream_state* stream_for_shutdown(std::int64_t stream_id);
 
     // --- inbound decoding & callbacks (http3_inbound.cpp) ---------------------
-    void reject_received_message(stream_state& stream);
+    void reject_received_message(stream_state& stream, http3_error_code error = http3_error_code::message_error, bool fin = false);
+    [[nodiscard]] bool peer_rejected_request(const stream_state* stream, http3_error_code error) const noexcept {
+        return role_ == http_connection_role::client && stream && error == http3_error_code::request_rejected && stream->message_.head_submitted() && !stream->message_.received_any_response_head();
+    }
     void report_unprocessed(stream_state& stream);
     void report_goaway_unprocessed(std::int64_t goaway_id);
     [[nodiscard]] http3_transport_status shutdown_stream(std::int64_t stream_id, std::optional<http3_error_code> peer_error, http3_transport_action action);
@@ -344,8 +401,6 @@ public:
     static int reset_stream_callback(nghttp3_conn*, std::int64_t stream_id, std::uint64_t error, void* user_data, void*) noexcept;
     static int end_stream_callback(nghttp3_conn*, std::int64_t stream_id, void* user_data, void* stream_user_data) noexcept;
     static int shutdown_callback(nghttp3_conn*, std::int64_t id, void* user_data) noexcept;
-    static int recv_origin_callback(nghttp3_conn*, const std::uint8_t* origin, std::size_t size, void* user_data) noexcept;
-    static int end_origin_callback(nghttp3_conn*, void* user_data) noexcept;
     static int stream_close_callback(nghttp3_conn*, std::uint32_t flags, std::int64_t stream_id, std::uint64_t receive_error, std::uint64_t send_error, void* user_data, void* stream_user_data) noexcept;
 
     // --- outbound submission & pull body (http3_submit.cpp) -------------------
@@ -384,6 +439,7 @@ public:
     std::optional<detail::binary_header_decoder> inline_header_;
     std::optional<detail::binary_trailer_decoder> inline_trailers_;
     stream_table streams_;
+    request_id_history submitted_requests_;
     std::optional<std::int64_t> control_stream_id_;
     struct local_unidirectional_output final {
         std::int64_t id_{-1};
@@ -406,14 +462,25 @@ public:
     std::optional<std::int64_t> input_stream_id_;
     std::vector<stream_shutdown> deferred_shutdowns_;
     detail::http3_control_extension_output control_output_;
-    std::optional<http_origin_advertisement> building_origins_;
-    std::uint64_t building_origin_bytes_{0};
+    // RFC 9297 §2.1.1: track the first control frame, not later ORIGIN
+    // or PRIORITY_UPDATE frames that might share its output buffers.
+    struct settings_output final {
+        void offer(const http3_stream_output& output) noexcept;
+        [[nodiscard]] bool sent() const noexcept {
+            return header_integers_ == 0 && pending_ == 0;
+        }
+
+        detail::http3_varint_reader integer_;
+        std::size_t pending_{0};
+        unsigned header_integers_{3};  // stream type, frame type, frame length
+    } settings_output_;
     std::uint64_t received_stream_progress_{0};
     std::size_t active_header_blocks_{0};
     std::optional<http3_error_code> connection_error_;
     detail::c_callback_failure_slot callback_error_;
     detail::http_drain_state drain_;
     detail::http_stream_reset_budget reset_budget_;
+    bool request_ids_exhausted_{false};
     bool packet_input_{false};
     bool suppress_transport_callbacks_{false};
 };

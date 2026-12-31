@@ -31,8 +31,8 @@
 #include <openssl/ssl.h>
 
 #include "atomic_snapshot.h"
-#include "host/runtime_control.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/async_semaphore.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/crypto.h"
@@ -40,6 +40,7 @@
 #include "ruvia/ip_address.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
+#include "ruvia/wait_result.h"
 #include "ruvia/worker_ref.h"
 #include "server/listener/server_listener.h"
 #include "server/server_options.h"
@@ -67,8 +68,8 @@ struct owned_identity final {
 
 using owned_identity_pointer = std::unique_ptr<owned_identity>;
 
-void require_accepting_caller(const worker_ref& caller) {
-    if (!caller.accepting()) {
+void require_writer(const worker_ref& caller, const wait_result<async_semaphore::permit>& lease) {
+    if (!lease.has_value() || !caller.accepting()) {
         throw std::runtime_error("TLS certificate mutation caller is stopping");
     }
 }
@@ -76,12 +77,12 @@ void require_accepting_caller(const worker_ref& caller) {
 }  // namespace
 
 struct tls_certificate_store::state final {
-    detail::runtime_control_gate writer_;
+    async_semaphore writer_{1};
     detail::atomic_snapshot<detail::tls_certificate_snapshot> snapshot_{std::make_shared<const detail::tls_certificate_snapshot>()};
 
     [[nodiscard]] static task<void> insert_or_assign(std::shared_ptr<state> owner, worker_ref caller, tls_certificate_id id, owned_identity_pointer identity) {
         const auto lease = co_await owner->writer_.acquire(caller);
-        require_accepting_caller(caller);
+        require_writer(caller, lease);
         auto prepared = co_await run_blocking_joined(caller, [current = owner->snapshot_.load(), id, identity = std::move(identity)]() mutable {
             auto certificate = std::make_shared<const tls_certificate>(detail::load_server_tls_certificate(identity->value_));
             identity.reset();
@@ -90,13 +91,13 @@ struct tls_certificate_store::state final {
             return next;
         });
         auto next = std::move(prepared).take_value();
-        require_accepting_caller(caller);
+        require_writer(caller, lease);
         owner->snapshot_.store(std::move(next));
     }
 
     [[nodiscard]] static task<bool> erase(std::shared_ptr<state> owner, worker_ref caller, tls_certificate_id id) {
         const auto lease = co_await owner->writer_.acquire(caller);
-        require_accepting_caller(caller);
+        require_writer(caller, lease);
         auto current = owner->snapshot_.load();
         if (!current->contains(id)) {
             co_return false;
@@ -109,7 +110,7 @@ struct tls_certificate_store::state final {
             return next;
         });
         auto next = std::move(prepared).take_value();
-        require_accepting_caller(caller);
+        require_writer(caller, lease);
         owner->snapshot_.store(std::move(next));
         co_return true;
     }

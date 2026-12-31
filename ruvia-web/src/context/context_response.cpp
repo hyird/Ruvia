@@ -60,43 +60,35 @@ void validate_error_response_options(const response_options& extra) {
     }
 }
 
-[[nodiscard]] task<detail::error_handler_outcome> make_error_response_outcome_owned(context& context_value, http_error_value owned_info, http_response_headers extra_headers = {}) {
+[[nodiscard]] task<http_response> render_error(detail::response_builder builder, http_error_value info, http_response_headers extra) {
     detail::error_handler_outcome outcome;
-    const auto* routes = detail::context_access::services(context_value).routes();
-    const auto handler = routes == nullptr ? detail::http_error_handler_ref{nullptr} : routes->error_handler_for(context_value.request().path());
-    if (handler != nullptr) {
-        outcome = co_await detail::invoke_error_handler_outcome(context_value, owned_info.view(), handler);
+    if (const auto handler = builder.error_handler()) {
+        outcome = co_await detail::invoke_error_handler_outcome(builder.context_, info.view(), handler);
     } else {
-        outcome.response_ = detail::make_default_error_response(owned_info.view());
+        outcome.response_ = detail::make_default_error_response(info.view());
     }
-    if (!outcome.handler_failed_) {
-        if (!extra_headers.empty()) {
-            detail::http_response_header_batch_access::apply_owned(outcome.response_, std::move(extra_headers));
-        }
-        if (!owned_info.accepted_codings().empty() && !outcome.response_.header("Accept-Encoding")) {
-            outcome.response_.header("Accept-Encoding", owned_info.accepted_codings());
-        }
-        if (outcome.response_.status() == http_status::method_not_allowed && owned_info.has_allowed_methods() && !outcome.response_.header("Allow")) {
-            outcome.response_.allow_methods(owned_info.allowed_methods(), owned_info.extension_methods());
-        }
+    // A nested handler failure owns its representation and all its metadata.
+    if (!outcome.handler_failed_ && !extra.empty()) {
+        detail::http_response_header_batch_access::apply_owned(outcome.response_, std::move(extra));
     }
-    co_return outcome;
-}
-
-[[nodiscard]] task<http_response> make_error_response_owned(context& context_value, http_error_value owned_info, http_response_headers extra_headers = {}) {
-    auto outcome = co_await make_error_response_outcome_owned(context_value, std::move(owned_info), std::move(extra_headers));
     co_return std::move(outcome.response_);
 }
 
-[[nodiscard]] task<bool> respond_error_owned_outcome(context& context_value, http_error_value owned_info) {
-    auto outcome = co_await make_error_response_outcome_owned(context_value, std::move(owned_info));
-    context_value.response().set(std::move(outcome.response_));
-    co_return !outcome.handler_failed_;
+[[nodiscard]] task<void> select_response(context_response target, task<http_response> rendering) {
+    // The facet is a value, not a borrowed temporary. Selection after a
+    // suspension has exactly the same authority as a synchronous set().
+    target.set(co_await std::move(rendering));
 }
 
-[[nodiscard]] task<void> respond_error_owned(context& context_value, http_error_value owned_info, http_response_headers extra_headers) {
-    auto outcome = co_await make_error_response_outcome_owned(context_value, std::move(owned_info), std::move(extra_headers));
-    context_value.response().set(std::move(outcome.response_));
+[[nodiscard]] task<http_response> render_not_found(context& value, const detail::route_table* routes) {
+    // Invoke user code inside the scoped task. Its result may already be
+    // scoped (e.g. a handler returning response().file() directly).
+    if (routes != nullptr) {
+        if (const auto handler = routes->not_found_handler_for(value.request().path())) {
+            co_return co_await handler(value);
+        }
+    }
+    co_return detail::make_route_not_found_response();
 }
 
 }  // namespace
@@ -290,6 +282,35 @@ http_response response::error(http_status_code status, response_options extra) {
     return error(http_error_view{.status_ = status}, extra);
 }
 
+detail::response_builder::response_builder(context& value) noexcept :
+    context_(value),
+    routes_(context_access::services(value).request_stream() ? nullptr : context_access::services(value).routes()) {}
+
+detail::response_builder::response_builder(request_stream& stream) noexcept :
+    context_(detail::exchange_context(stream.context_)),
+    routes_(nullptr) {}
+
+detail::http_error_handler_ref detail::response_builder::error_handler() const noexcept {
+    return routes_ == nullptr ? http_error_handler_ref{nullptr} : routes_->error_handler_for(context_.request().path());
+}
+
+task<http_response> detail::response_builder::error(http_error_view info, response_options extra) const {
+    if (is_default_response_options(extra)) {
+        return render_error(*this, info.to_owned(), {});
+    }
+    validate_error_response_options(extra);
+    return render_error(*this, info.to_owned(), detail::make_response(extra).take_headers());
+}
+
+void detail::validate_response_stream_status(const http_request& request, http_status_code status) {
+    if (request.known_method() == http_known_method::connect && status.is_successful()) {
+        throw std::logic_error("a 2xx response to CONNECT establishes the tunnel; use accept_tunnel()");
+    }
+    if (status == http_status::switching_protocols) {
+        throw std::logic_error("a 101 response requires accept_tunnel() or accept_websocket()");
+    }
+}
+
 void context_response::set(http_response&& response_value) const {
     owner_->set_response_checked(std::move(response_value));
 }
@@ -303,32 +324,33 @@ bool context_response::committed() const noexcept {
 }
 
 task<http_response> context_response::file(file_response_options options, response_options head) const {
-    return owner_->operation_scope().attach(detail::context_access::file(*owner_, options, head));
+    return owner_->operation_scope().attach(detail::response_builder(*owner_).file(options, head));
 }
 
 task<http_response> context_response::static_file(const static_root_snapshot& root, static_file_response_options options, response_options head) const {
-    return owner_->operation_scope().attach(detail::context_access::static_file(*owner_, root, options, head));
+    return owner_->operation_scope().attach(detail::response_builder(*owner_).static_file(root, options, head));
 }
 
 task<http_response> context_response::invoke_error(http_error_view info, response_options extra) const {
-    validate_error_response_options(extra);
-    return owner_->operation_scope().attach(make_error_response_owned(*owner_, info.to_owned(), detail::make_response(extra).take_headers()));
-}
-
-task<http_response> context_response::invoke_error(http_status_code status, response_options extra) const {
-    return invoke_error(http_error_view{.status_ = status}, extra);
+    return owner_->operation_scope().attach(detail::response_builder(*owner_).error(info, extra));
 }
 
 task<void> context_response::respond_error(http_error_view info, response_options extra) const {
-    validate_error_response_options(extra);
     if (committed()) {
         throw std::logic_error("response is already committed");
     }
-    return owner_->operation_scope().attach(respond_error_owned(*owner_, info.to_owned(), detail::make_response(extra).take_headers()));
+    return owner_->operation_scope().attach(select_response(*this, detail::response_builder(*owner_).error(info, extra)));
 }
 
-task<void> context_response::respond_error(http_status_code status, response_options extra) const {
-    return respond_error(http_error_view{.status_ = status}, extra);
+task<http_response> context_response::invoke_not_found() const {
+    return owner_->operation_scope().attach(render_not_found(*owner_, owner_->runtime_services().routes()));
+}
+
+task<void> context_response::respond_not_found() const {
+    if (committed()) {
+        throw std::logic_error("response is already committed");
+    }
+    return owner_->operation_scope().attach(select_response(*this, render_not_found(*owner_, owner_->runtime_services().routes())));
 }
 
 task<http_response> buffered_context_response::file(file_response_options options, response_options head) const {
@@ -345,6 +367,10 @@ task<http_response> buffered_context_response::invoke_error(http_error_view info
 
 task<http_response> buffered_context_response::invoke_error(http_status_code status, response_options extra) const {
     return owner_->response().invoke_error(status, extra);
+}
+
+task<http_response> buffered_context_response::invoke_not_found() const {
+    return owner_->response().invoke_not_found();
 }
 
 bool stream_context_response::committed() const noexcept {
@@ -367,6 +393,10 @@ task<http_response> stream_context_response::invoke_error(http_status_code statu
     return owner_->response().invoke_error(status, extra);
 }
 
+task<http_response> stream_context_response::invoke_not_found() const {
+    return owner_->response().invoke_not_found();
+}
+
 response_send_progress stream_context_response::send_progress() const noexcept {
     const auto* channel = owner_->response_output().response_stream();
     return channel ? channel->send_progress() : response_send_progress{};
@@ -377,11 +407,11 @@ task<response_send_result> stream_context_response::send(http_response&& respons
 }
 
 task<response_send_result> stream_context_response::send_file(file_response_options options, response_options head, operation_options operation) const {
-    return owner_->stage_stream_head({}).send(detail::context_access::file(*owner_, options, head), std::move(operation));
+    return owner_->stage_stream_head({}).send(detail::response_builder(*owner_).file(options, head), std::move(operation));
 }
 
 task<response_send_result> stream_context_response::send_static_file(const static_root_snapshot& root, static_file_response_options options, response_options head, operation_options operation) const {
-    return owner_->stage_stream_head({}).send(detail::context_access::static_file(*owner_, root, options, head), std::move(operation));
+    return owner_->stage_stream_head({}).send(detail::response_builder(*owner_).static_file(root, options, head), std::move(operation));
 }
 
 response_stream_head stream_context_response::stream(response_options head) const {
@@ -407,21 +437,6 @@ sse_head stream_context_response::stream_sse(response_options head) const {
     return sse_head(channel);
 }
 
-task<http_response> detail::context_access::make_error_response(context& context_value, http_error_view info) {
-    return make_error_response_owned(context_value, info.to_owned());
-}
-
-task<void> detail::context_access::respond_error(context& context_value, http_error_view info, response_options extra) {
-    return context_value.response().respond_error(info, extra);
-}
-
-task<bool> detail::context_access::respond_error_outcome(context& context_value, http_error_view info) {
-    if (context_value.response().committed()) {
-        throw std::logic_error("response is already committed");
-    }
-    return context_value.operation_scope().attach(respond_error_owned_outcome(context_value, info.to_owned()));
-}
-
 http_response context::streaming_head() {
     auto response = response_state().take_stream_head();
     response_state().apply_policy(response);
@@ -439,9 +454,10 @@ http_response& context::stream_head() {
 // leaves the staged head untouched.
 detail::response_stream_channel& context::stage_stream_head(const response_options& head) {
     auto* channel = response_output().response_stream();
-    if (channel == nullptr || channel->committed()) {
+    if (channel == nullptr) {
         throw std::logic_error("response stream head is unavailable");
     }
+    channel->require_unselected();
     if (!detail::is_default_response_options(head)) {
         auto candidate = detail::make_response(head);
         auto& staged = response_state().stream_head();

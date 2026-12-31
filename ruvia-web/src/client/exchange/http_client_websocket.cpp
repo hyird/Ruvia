@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -14,8 +15,10 @@
 #include <vector>
 
 #include <asio/cancellation_signal.hpp>
+#include <asio/ip/tcp.hpp>
 #include <tl/expected.hpp>
 
+#include "client/exchange/http_client_execution.h"
 #include "client/exchange/http_client_request_storage.h"
 #include "client/pool/http_client_pool.h"
 #include "client/response/http_client_response_state.h"
@@ -37,20 +40,100 @@
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_status.h"
+#include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/websocket.h"
 #include "ruvia/websocket_client_handshake.h"
 #include "ruvia/websocket_protocol.h"
+#include "ruvia/worker_channel.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
 #include "server/connection/connection_scanner.h"
+#include "transport/asio_ip_endpoint.h"
+#include "transport/dns/dns_resolver.h"
 #include "transport/duplex_byte_transport.h"
 #include "transport/tcp/transport_stream_end.h"
 
 namespace ruvia::detail {
+namespace {
+
+template <typename predicate>
+[[nodiscard]] bool any_endpoint(const dns_resolve_result& result, predicate matches) noexcept {
+    if (result.literal_) {
+        return matches(*result.literal_);
+    }
+    return std::ranges::any_of(result.addresses_, [&matches](const auto& entry) {
+        return matches(entry.endpoint());
+    });
+}
+
+// RFC 6455 §4.1 step 2 (EID 3473). Reserve all possible Happy Eyeballs
+// destinations together; opposite DNS order cannot deadlock two openings.
+[[nodiscard]] client_websocket_opening* earlier_opening(const client_websocket_opening& opening) noexcept {
+    for (auto* prior = opening.previous_; prior; prior = prior->previous_) {
+        if (any_endpoint(opening.endpoints_, [prior](const asio::ip::tcp::endpoint& a) {
+            return any_endpoint(prior->endpoints_, [&a](const asio::ip::tcp::endpoint& b) {
+                return a.port() == b.port() && to_ip_address(a.address()).normalized_ipv4() == to_ip_address(b.address()).normalized_ipv4();
+            });
+        })) {
+            return prior;
+        }
+    }
+    return nullptr;
+}
+
+}  // namespace
+
+task<void> http_client_pool::acquire_websocket_opening(client_websocket_opening& opening, const dns_resolve_result& endpoints, const client_request_execution& execution) {
+    require_open();
+    opening.endpoints_ = endpoints;
+    worker_limits_->websocket_openings_.push_back(opening);
+    opening.blocked_by_ = earlier_opening(opening);
+    if (opening.blocked_by_) {
+        auto [ready, wake] = [this] {
+            try {
+                return make_worker_oneshot<void>(worker_);
+            } catch (const std::runtime_error&) {
+                // Shutdown can close worker registration before the pool's
+                // own stop notification reaches this worker.
+                throw_http_client_wait_failure(wait_status::worker_stopping, "WebSocket opening");
+            }
+        }();
+        opening.ready_ = std::move(wake);
+        const linked_operation_options linked({.timeout_ = execution.deadlines_.active_deadline().timeout(), .stop_token_ = execution.stop_}, pool_stop_token());
+        const auto outcome = co_await std::move(ready).receive(linked.options());
+        require_open();
+        if (!outcome.has_value()) {
+            throw_http_client_wait_failure(outcome.status(), "WebSocket opening");
+        }
+    }
+    if (execution.stop_.stop_requested() || execution.response_.flags_.abandoned_) {
+        throw_http_client_wait_failure(wait_status::cancelled, "WebSocket opening");
+    }
+    if (execution.deadlines_.active_deadline().expired()) {
+        throw_http_client_wait_failure(wait_status::timed_out, "WebSocket opening");
+    }
+}
+
+void http_client_pool::release_websocket_opening(client_websocket_opening& opening) noexcept {
+    auto* next = opening.next_;
+    if (!worker_limits_->websocket_openings_.remove(opening)) {
+        return;
+    }
+    opening.endpoints_ = {};
+    opening.blocked_by_ = nullptr;
+    for (; next; next = next->next_) {
+        if (next->blocked_by_ == &opening) {
+            next->blocked_by_ = earlier_opening(*next);
+            if (!next->blocked_by_) {
+                (void)std::move(next->ready_).send();
+            }
+        }
+    }
+}
 
 http_client_websocket_handshake::http_client_websocket_handshake(websocket_client_negotiation_config_view config) :
     negotiation_(config) {
@@ -323,33 +406,27 @@ task<tl::expected<websocket, http_client_failure>> http_client_websocket_request
             });
         }
         operation_options opening_options{.timeout_ = request.client_.options_.timeout_, .stop_token_ = opening_stop.token()};
-        std::optional<http_client_tunnel_result> opened;
-        try {
-            stored->set_headers(std::move(request.headers_));
-            auto open_result = co_await pool.open_tunnel(std::move(*stored), {}, std::move(opening_options));
-            if (open_result) {
-                opened.emplace(std::move(*open_result));
-            } else if (!opening_expired) {
-                opening_timer.cancel();
-                user_stop.reset();
-                co_return tl::unexpected(std::move(open_result.error()));
-            }
-        } catch (...) {
-            opening_timer.cancel();
-            user_stop.reset();
-            if (opening_expired) {
-                co_return tl::unexpected(http_client_failure(std::make_error_code(std::errc::timed_out), "WebSocket opening handshake timed out"));
-            }
-            throw;
-        }
+        stored->set_headers(std::move(request.headers_));
+        auto opened = co_await pool.open_tunnel(std::move(*stored), {}, std::move(opening_options));
         opening_timer.cancel();
         user_stop.reset();
-        if (opening_expired) {
-            co_return tl::unexpected(http_client_failure(std::make_error_code(std::errc::timed_out), "WebSocket opening handshake timed out"));
+        constexpr std::string_view expired_message = "WebSocket opening handshake timed out";
+        if (!opened) {
+            if (opening_expired) {
+                // The timer cancels the exchange. Only the exchange knows
+                // whether any attempt actually submitted request bytes.
+                const auto& failure = opened.error();
+                co_return tl::unexpected(http_client_failure(std::make_error_code(std::errc::timed_out), expired_message, failure.status(), failure.connection_info(), failure.request_written()));
+            }
+            co_return tl::unexpected(std::move(opened.error()));
         }
         auto* tunnel = opened->tunnel();
+        if (opening_expired) {
+            const auto& info = tunnel ? tunnel->connection_info() : opened->response()->connection_info();
+            co_return tl::unexpected(http_client_failure(std::make_error_code(std::errc::timed_out), expired_message, std::nullopt, &info));
+        }
         if (!tunnel) {
-            co_return tl::unexpected(http_client_failure(make_error_code(http_client_errc::handshake_rejected), "WebSocket handshake rejected", opened->response()->status()));
+            co_return tl::unexpected(http_client_failure(make_error_code(http_client_errc::handshake_rejected), "WebSocket handshake rejected", opened->response()->status(), &opened->response()->connection_info()));
         }
         auto owner = std::make_shared<detail::client_websocket_session>(pool, std::move(*tunnel), std::move(*handshake), request.deflate_, request.lifecycle_, request.max_message_bytes_);
         auto result = owner->connection_.session().open();

@@ -59,21 +59,27 @@ std::size_t model_map_bucket_size(std::size_t needed_entries) {
     return capacity;
 }
 
+std::optional<bool> parse_request_bool(std::string_view decoded) noexcept {
+    if (decoded == "true" || decoded == "1") {
+        return true;
+    }
+    if (decoded == "false" || decoded == "0") {
+        return false;
+    }
+    return std::nullopt;
+}
+
 namespace {
 
-[[nodiscard]] std::size_t encoded_binary_payload_size(std::size_t raw_size, bytes_encoding encoding, std::size_t max_payload_size) {
+[[nodiscard]] std::size_t binary_payload_size(std::size_t raw_size, bytes_encoding encoding) {
     switch (encoding) {
         case bytes_encoding::base64:
         case bytes_encoding::base64url: {
             const auto padding = encoding == bytes_encoding::base64url ? base64_padding::forbidden : base64_padding::required;
-            const auto payload_size = base64_encoded_size(raw_size, padding);
-            if (payload_size > max_payload_size) {
-                throw std::length_error("Model binary value exceeds output capacity");
-            }
-            return payload_size;
+            return base64_encoded_size(raw_size, padding);
         }
         case bytes_encoding::hex:
-            if (raw_size > max_payload_size / 2) {
+            if (raw_size > (std::numeric_limits<std::size_t>::max)() / 2) {
                 throw std::length_error("Model binary value exceeds output capacity");
             }
             return raw_size * 2;
@@ -82,7 +88,7 @@ namespace {
     }
 }
 
-void write_encoded_binary_payload(std::span<char> payload, byte_view value, bytes_encoding encoding) noexcept {
+void write_binary_payload(std::span<char> payload, byte_view value, bytes_encoding encoding) noexcept {
     switch (encoding) {
         case bytes_encoding::base64:
         case bytes_encoding::base64url: {
@@ -98,34 +104,37 @@ void write_encoded_binary_payload(std::span<char> payload, byte_view value, byte
     }
 }
 
+[[nodiscard]] std::span<char> append_space(std::string& output, std::size_t count) {
+    const auto start = output.size();
+    if (count > output.max_size() - start) {
+        throw std::length_error("Model binary value exceeds output capacity");
+    }
+    output.resize(start + count);
+    return {output.data() + start, count};
+}
+
 }  // namespace
 
 void append_encoded_binary(std::string& output, byte_view value, bytes_encoding encoding) {
-    const auto start = output.size();
-    const auto count = encoded_binary_payload_size(value.size(), encoding, output.max_size() - start);
-    output.resize(start + count);
-    write_encoded_binary_payload(std::span<char>(output.data() + start, count), value, encoding);
+    write_binary_payload(append_space(output, binary_payload_size(value.size(), encoding)), value, encoding);
 }
 
 std::size_t model_binary_token_size(std::size_t raw_size, bytes_encoding encoding) {
-    constexpr auto max_payload_size = (std::numeric_limits<std::size_t>::max)() - 2;
-    return encoded_binary_payload_size(raw_size, encoding, max_payload_size) + 2;
+    const auto size = binary_payload_size(raw_size, encoding);
+    if (size > (std::numeric_limits<std::size_t>::max)() - 2) {
+        throw std::length_error("Model binary value exceeds JSON output capacity");
+    }
+    return size + 2;
 }
 
 void write_model_binary_token(std::span<char> token, byte_view value, bytes_encoding encoding) noexcept {
     token.front() = '"';
     token.back() = '"';
-    write_encoded_binary_payload(token.subspan(1, token.size() - 2), value, encoding);
+    write_binary_payload(token.subspan(1, token.size() - 2), value, encoding);
 }
 
 void append_model_binary(std::string& output, byte_view value, bytes_encoding encoding) {
-    const auto count = model_binary_token_size(value.size(), encoding);
-    const auto start = output.size();
-    if (count > output.max_size() - start) {
-        throw std::length_error("Model binary value exceeds JSON output capacity");
-    }
-    output.resize(start + count);
-    write_model_binary_token(std::span<char>(output.data() + start, count), value, encoding);
+    write_model_binary_token(append_space(output, model_binary_token_size(value.size(), encoding)), value, encoding);
 }
 
 std::optional<std::vector<std::byte>> decode_model_binary(std::string_view encoded, bytes_encoding encoding) {

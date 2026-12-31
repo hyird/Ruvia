@@ -178,8 +178,8 @@ private:
 };
 
 // The local SETTINGS frame of the connection preface. Only a client may
-// advertise ENABLE_PUSH=1 (RFC 9113 §6.5.2), and only a server may advertise
-// ENABLE_CONNECT_PROTOCOL (RFC 8441 §3).
+// advertise ENABLE_PUSH=1 (RFC 9113 §6.5.2), and only a server's
+// ENABLE_CONNECT_PROTOCOL takes effect (RFC 8441 §3).
 [[nodiscard]] inline std::size_t http2_local_settings_entries(http_connection_role role, bool enable_push, bool enable_connect, const http2_settings& settings, std::array<nghttp2_settings_entry, 8>& out) noexcept {
     std::size_t count = 0;
     out[count++] = {NGHTTP2_SETTINGS_HEADER_TABLE_SIZE, settings.header_table_size_};
@@ -195,8 +195,8 @@ private:
     return count;
 }
 
-// Sniffs wire-order HTTP/2 frame and header metadata for diagnostic and
-// fingerprinting observers without coupling the core engine to payload parsing.
+// Keep wire-order metadata for observers and SETTINGS entries that nghttp2
+// would otherwise coalesce before validation.
 class http2_wire_observer final {
 public:
     explicit http2_wire_observer(const http2_observers& observers) noexcept :
@@ -204,12 +204,12 @@ public:
         field_observer_(observers.field_observer_),
         context_(observers.context_) {}
 
-    [[nodiscard]] bool observes_frames() const noexcept {
-        return frame_observer_ != nullptr;
+    [[nodiscard]] bool observes_frames(std::uint8_t type, std::size_t length) const noexcept {
+        return frame_observer_ != nullptr || (type == NGHTTP2_SETTINGS && length >= 12);
     }
 
     void on_begin_frame(const nghttp2_frame_hd& header) noexcept;
-    void on_frame_payload_chunk(std::string_view chunk, bool complete) noexcept;
+    [[nodiscard]] std::span<const http2_setting_entry> on_frame_payload_chunk(std::string_view chunk, bool complete) noexcept;
     void on_begin_headers(std::uint32_t stream_id, http_field_section section) noexcept;
     void on_header(std::string_view name, std::string_view value) noexcept;
     void on_end_headers() noexcept;

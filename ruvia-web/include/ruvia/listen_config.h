@@ -76,8 +76,8 @@ private:
 // to pass the sockets into listen_config::inherited_sockets_.
 [[nodiscard]] ephemeral_tcp_listener bind_ephemeral_tcp_listener(borrowed_text address = "127.0.0.1", std::size_t worker_count = 1, std::optional<bool> ipv6_only = std::nullopt);
 
-// HTTP 监听可选路由表分派 (routes) 或原始请求流分派 (request_stream)。
-// 原始连接服务 (connection_service) 独立于 HTTP 分派。
+// 所有 HTTP 服务默认走路由，即使路由表为空。只有显式选择 request_stream
+// 才调用请求流回调；原始连接是独立服务，不参与 HTTP 分派。
 enum class http_dispatch : std::uint8_t {
     routes,
     request_stream,
@@ -85,7 +85,7 @@ enum class http_dispatch : std::uint8_t {
 
 struct http_service final {
     port_number port_{};
-    std::optional<http_dispatch> dispatch_{};
+    http_dispatch dispatch_{http_dispatch::routes};
     bool proxy_protocol_{false};
 };
 
@@ -108,7 +108,7 @@ struct http3_service final {
 struct https_service final {
     port_number port_{};
     server_tls_config tls_{};
-    std::optional<http_dispatch> dispatch_{};
+    http_dispatch dispatch_{http_dispatch::routes};
     // 默认直接接入 TCP。强制 PROXY 前缀和配对 HTTP/3 互斥。
 #if defined(RUVIA_ENABLE_HTTP3)
     using transport = std::variant<std::monostate, proxy_protocol, http3_service>;

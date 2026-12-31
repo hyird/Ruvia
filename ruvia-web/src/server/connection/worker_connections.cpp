@@ -35,7 +35,7 @@
 #include "capability/worker_capabilities.h"
 #include "context/context_access.h"
 #include "host/runtime_control.h"
-#include "routing/rate_limit.h"
+#include "routing/route_table.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/http1_server_response.h"
@@ -126,7 +126,7 @@ void inherited_listener_sockets::prepare_shared_tcp(const asio::ip::tcp::endpoin
 }
 #endif
 
-worker_connections::worker_connections(asio::io_context& io, const worker_ref& worker_value, const route_table& routes_value, worker_capabilities& capabilities, http_server_options& options, const stop_token& stop_token_value, http_server_worker_state& state_value, task_group& tasks, std::span<const http_server_listener_definition> listeners, worker_failure_sink failure, std::size_t worker_index
+worker_connections::worker_connections(asio::io_context& io, const worker_ref& worker_value, route_table& routes_value, worker_capabilities& capabilities, http_server_options& options, const stop_token& stop_token_value, http_server_worker_state& state_value, task_group& tasks, std::span<const http_server_listener_definition> listeners, worker_failure_sink failure, std::size_t worker_index
 #if defined(RUVIA_ENABLE_HTTP3)
     ,
     http3_worker_placement http3_placement
@@ -204,7 +204,15 @@ void worker_connections::adopt_socket(std::size_t listener_index, socket_owner a
     accept_socket(listener_index, std::move(socket));
 }
 #endif
-void worker_connections::prepare() {
+void worker_connections::prepare(const compiled_route_plan* plan) {
+    if (plan) {
+        route_table candidate(*plan);
+        // A controller or middleware constructor can stop its own host.
+        if (!http_server_worker_running(state_)) {
+            throw std::logic_error("the worker is stopping");
+        }
+        routes_.swap(candidate);
+    }
     try {
         for (std::size_t index = 0; index < listeners_.size(); ++index) {
             prepare_listener_resources(index);
@@ -351,6 +359,22 @@ void worker_connections::prepare_listener(const listener_entry& entry, prepared_
         throw;
     }
 }
+void worker_connections::prepare_routes(const compiled_route_plan& plan) {
+    assert(worker_.is_current() && !pending_routes_);
+    auto candidate = std::make_unique<route_table>(plan);
+    if (!http_server_worker_running(state_)) {
+        throw std::logic_error("the worker is stopping");
+    }
+    pending_routes_ = std::move(candidate);
+}
+
+void worker_connections::decide_routes(bool commit) noexcept {
+    auto candidate = std::move(pending_routes_);
+    if (candidate && commit) {
+        routes_.swap(*candidate);
+    }
+}
+
 void worker_connections::open_listener(std::size_t index) noexcept {
     assert(worker_.is_current());
     // A stopping worker admits nothing; its stop retires the listener.
@@ -442,6 +466,7 @@ task<void> worker_connections::retire_listener(std::size_t index) {
     }
 }
 void worker_connections::stop() noexcept {
+    pending_routes_.reset();
     {
         std::lock_guard lock(gauges_mutex_);
         for (const auto& gauge : gauges_) {
@@ -893,13 +918,13 @@ void worker_connections::accept_socket(std::size_t index, tcp_socket_type socket
 task<void> worker_connections::prepare_connection(std::size_t index, pending_preparation_lease pending, tcp_socket_type socket, adopted_prefix prefix, std::optional<ip_endpoint> remote) {
     try {
         stop_group stop{stop_token_, listeners_[index]->admission_stop_.token()};
-        operation_abort_source source;
         const auto header_completion = options_.server_.header_completion_timeout_;
         const auto request = options_.server_.request_header_timeout_;
         const auto limit = request && request->value() < header_completion.value() ? *request : header_completion;
-        operation_abort_guard interrupt(source, worker_, {.timeout_ = operation_timeout(limit), .stop_token_ = stop.token()}, &socket, [](void* raw) noexcept {
-            ruvia::close_socket(*static_cast<tcp_socket_type*>(raw));
-        }, "PROXY protocol header");
+        auto close = [&socket]() noexcept {
+            ruvia::close_socket(socket);
+        };
+        operation_abort_guard interrupt(worker_, {.timeout_ = operation_timeout(limit), .stop_token_ = stop.token()}, close, "PROXY protocol header");
         proxy_protocol_decoder decoder;
         std::array<std::byte, 1024> buffer;
         std::span<const std::byte> input = prefix.span();

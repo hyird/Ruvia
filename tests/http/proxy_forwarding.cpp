@@ -87,6 +87,8 @@ TEST(RuviaHttpPublicApi, hop_by_hop_fields_and_connection_nomination) {
     EXPECT_TRUE(nominated.has_keep_alive() && nominated.has_close() && nominated.has_upgrade());
     EXPECT_TRUE(nominated.contains("x-custom-hop") && nominated.contains("X-SECOND-HOP"));
     EXPECT_TRUE(is_http_hop_by_hop_field_name("Proxy-Authorization") && is_http_hop_by_hop_field_name("Transfer-Encoding"));
+    EXPECT_TRUE(is_http_hop_by_hop_field_name("pRoXy-Authentication-Info"));
+    EXPECT_FALSE(is_http_hop_by_hop_field_name("Authentication-Info"));
     EXPECT_TRUE(is_http_hop_by_hop_or_nominated_field("X-Custom-Hop", nominated) && is_http_hop_by_hop_or_nominated_field("Upgrade", nominated, http_upgrade_field_policy::strip));
     EXPECT_FALSE(is_http_hop_by_hop_or_nominated_field("Upgrade", nominated, http_upgrade_field_policy::retain));
     EXPECT_TRUE(is_http_hop_by_hop_trailer_field("Upgrade", nominated) && is_http_hop_by_hop_trailer_field("x-second-hop", nominated) && !is_http_hop_by_hop_trailer_field("X-End-To-End", nominated));
@@ -118,6 +120,35 @@ TEST(RuviaHttpPublicApi, hop_by_hop_fields_and_connection_nomination) {
     const auto accepted = parse_http_connection_nominated_fields(padded);
     EXPECT_TRUE(accepted.status() == http_connection_fields_status::valid && accepted.has_close());
     EXPECT_EQ(parse_http_connection_nominated_fields(over_padded).status(), http_connection_fields_status::budget_exceeded);
+}
+
+TEST(RuviaHttpPublicApi, proxy_rebuild_omits_prohibited_connection_options_but_still_strips_nominated_fields) {
+    const auto received = parse_http_connection_nominated_fields("Cache-Control, X-Hop, aUtHoRiZaTiOn, Upgrade, Content-Length, Host, Forwarded");
+    ASSERT_EQ(received.status(), http_connection_fields_status::valid);
+    for (const auto name : {"cache-control", "Authorization", "Content-Length", "Host", "Forwarded", "X-Hop"}) {
+        EXPECT_TRUE(is_http_hop_by_hop_or_nominated_field(name, received)) << name;
+    }
+    EXPECT_EQ(received.rebuild_connection_field(), "x-hop");
+    EXPECT_EQ(received.rebuild_connection_field({.upgrade_ = http_upgrade_field_policy::retain}), "Upgrade, x-hop");
+    EXPECT_TRUE(parse_http_connection_nominated_fields("Cache-Control, Content-Type").rebuild_connection_field().empty());
+    EXPECT_EQ(parse_http_connection_nominated_fields("via, content-digest, X-Hop, REPR-DIGEST, Want-Content-Digest, Want-Repr-Digest, pRiOrItY, Early-Data").rebuild_connection_field(), "x-hop");
+}
+
+TEST(RuviaHttpPublicApi, proxy_target_normalization_does_not_repair_invalid_absolute_form) {
+    for (const std::string_view target : {"http://:8080/a", "HTTPS://:443?x", "https://user@example.test/ok", "http://[::1/ok", "http://example.test:bad/", "https://example.test#part", "http://example.test/p?#", "http://example.test/%zz"}) {
+        EXPECT_EQ(normalize_http_proxy_request_target("OPTIONS", target), target) << target;
+    }
+    EXPECT_EQ(normalize_http_proxy_request_target("GET", "https://[::1]:00443/a/../[raw]?q=%23"), "/a/../[raw]?q=%23");
+    for (const std::string_view target : {"ws://user@example.test/chat", "WSS://user:pw@example.test/", "ws://:80/", "ftp://user@/file", "FtP://:21/file"}) {
+        EXPECT_EQ(normalize_http_proxy_request_target("GET", target), target) << target;
+    }
+    EXPECT_EQ(normalize_http_proxy_request_target("GET", "wss://[::1]:443/chat?room=1"), "/chat?room=1");
+    EXPECT_EQ(normalize_http_proxy_request_target("GET", "ftp://user@[::1]:21/file"), "/file");
+    EXPECT_EQ(normalize_http_proxy_request_target("GET", "custom://user@example.test/a?"), "/a?");
+    EXPECT_EQ(normalize_http_proxy_request_target("GET", "file:///Shared/Report%20A"), "/Shared/Report%20A");
+    EXPECT_EQ(normalize_http_proxy_request_target("OPTIONS", "custom://?"), "/?");
+    EXPECT_EQ(normalize_http_proxy_request_target("OPTIONS", "custom://"), "*");
+    EXPECT_EQ(normalize_http_proxy_request_target("GET", "https:///path"), "https:///path");
 }
 
 TEST(RuviaHttpPublicApi, proxy_target_normalization_and_max_forwards) {
@@ -196,9 +227,13 @@ TEST(RuviaHttpPublicApi, proxy_via_forwarding_and_list_field_combination) {
     forward_h1(peer, {.headers_ = combined_via}, origin_buf, origin);
     EXPECT_EQ(via_lines(origin.request().headers()), (std::vector<std::string_view>{"example+relay/v1-beta\tedge.test:8080\t(edge, east (build \\) 7)), 2 regional, 1.1 ingress.test, 1.0 relay_a, 1.1 relay_b"}));
 
-    // Response Via leg preserves bracketed IPv6 and appends received HTTP/1.0 protocol.
+    // A forwarded Via can retain a legacy IP literal; newly generated
+    // response fields use the current token grammar.
+    const std::array legacy{http_header_view{"Via", "1.1 [2001:db8::7]:8080 (build, 7)"}};
+    origin.reset();
+    forward_h1(peer, {.headers_ = legacy}, origin_buf, origin, "\r\nVia: 1.1 [2001:db8::7]:8080 (build, 7)\r\n");
     auto upstream = make_client_response_parser(peer), client = make_client_response_parser(peer);
-    const auto res_in = upstream.parse("HTTP/1.0 204 No Content\r\nVia: 1.1 [2001:db8::7]:8080 (build, 7)\r\nvia: 1.0 ingress.test\r\n\r\n");
+    const auto res_in = upstream.parse("HTTP/1.0 204 No Content\r\nVia: 1.1 edge:8080 (build, 7)\r\nvia: 1.0 ingress.test\r\n\r\n");
     const auto* parsed = res_in.get_if<http1_parsed_client_response_head>();
     ASSERT_TRUE(parsed != nullptr && parsed->head().protocol_version() == http_protocol_version::http10);
     http_response response;
@@ -213,7 +248,7 @@ TEST(RuviaHttpPublicApi, proxy_via_forwarding_and_list_field_combination) {
     const auto accepted = client.parse(head.view());
     const auto* client_head = accepted.get_if<http1_parsed_client_response_head>();
     ASSERT_TRUE(client_head != nullptr && client_head->head().protocol_version() == http_protocol_version::http11);
-    EXPECT_EQ(via_lines(client_head->head().headers()), (std::vector<std::string_view>{"1.1 [2001:db8::7]:8080 (build, 7)", "1.0 ingress.test", "1.0 relay"}));
+    EXPECT_EQ(via_lines(client_head->head().headers()), (std::vector<std::string_view>{"1.1 edge:8080 (build, 7)", "1.0 ingress.test", "1.0 relay"}));
 
     // Split vs combined regular end-to-end list fields yield identical semantics.
     constexpr std::array split{http_header_view{"Accept-Encoding", "gzip;q=0.4, identity;q=0.2"}, http_header_view{"Cache-Control", "max-age=60"}, http_header_view{"accept-encoding", "br;q=0.9"}, http_header_view{"cache-control", "min-fresh=15, no-transform"}};
@@ -230,6 +265,29 @@ TEST(RuviaHttpPublicApi, proxy_via_forwarding_and_list_field_combination) {
 }
 
 #if defined(RUVIA_ENABLE_HTTP2)
+TEST(RuviaHttpPublicApi, proxy_projects_empty_http2_paths_to_http1_request_targets) {
+    for (const auto& [method, path, expected] : std::array<std::tuple<std::string_view, std::string_view, std::string_view>, 4>{{{"GET", "", "/"}, {"OPTIONS", "", "*"}, {"OPTIONS", "?", "/?"}, {"GET", "?next=/a?b=%2F", "/?next=/a?b=%2F"}}}) {
+        SCOPED_TRACE(method);
+        SCOPED_TRACE(path);
+        test::output_relay relay;
+        auto upstream = http2_connection::client({}), proxy = http2_connection::server({});
+        relay.transfer(upstream, proxy);
+        relay.transfer(proxy, upstream);
+        relay.transfer(upstream, proxy);
+        ASSERT_TRUE(upstream.submit_request_head({.method_ = method, .scheme_ = "custom", .authority_ = "example.test", .target_ = path}).has_value());
+        relay.transfer(upstream, proxy);
+        const auto event = proxy.next_event();
+        ASSERT_TRUE(event && event->request_head());
+        const auto request = event->request_head()->build_request();
+        std::string storage;
+        const auto target = normalize_http_proxy_request_target(request, storage);
+        std::array<char, 1024> buffer{};
+        http1_server_request_parser origin;
+        forward_h1(http_origin_view("http://example.test"), {.method_ = method, .target_ = target}, buffer, origin);
+        EXPECT_EQ(origin.request().target(), expected);
+    }
+}
+
 TEST(RuviaHttpPublicApi, proxy_records_received_http2_in_via_on_an_http1_forward) {
     constexpr std::array upstream_fields{http_header_view{"via", "1.0 legacy, 1.1 edge"}, http_header_view{"via", "1.1 regional:8080"}};
     test::output_relay relay;

@@ -36,7 +36,8 @@ struct prepared_listener_access;
 // prepare 成功时 TLS、QUIC 与全部 worker 资源已就绪；同宿主的其他监听
 // 控制等待该事务结束。多个端点须用 prepare_listeners 同批准备，不能在持有
 // 票据时再 await 本宿主监听控制。先发布业务配置，再 activate()。
-// 任一项准备失败、放弃票据或宿主关闭均回滚整批，不影响原有监听。
+// 任一项准备失败、放弃票据、准备时的 caller worker 停止或宿主关闭，
+// 均回滚尚未提交的整批事务，不影响原有监听。
 // 可跨线程移动、析构；activate/cancel 必须在 prepare 的 caller worker 上 await。
 // 消耗型操作在调用时接管句柄；丢弃冷任务或析构句柄均请求回滚。
 // 析构不阻塞；cancel() 等待回滚完成。caller 与宿主循环须驱动至操作完成。
@@ -108,8 +109,8 @@ class listener_controls : public detail::listener_controls_base {
 public:
     // Compiles `configs` and takes custody of inherited sockets at the call.
     // An endpoint a listener already serves throws std::invalid_argument.
-    // TLS and route preparation use caller's blocking pool; owner threads bind or
-    // adopt the sockets. Returns once every worker prepared the whole batch;
+    // TLS and first-route compilation use caller's blocking pool. Owner threads
+    // bind sockets and construct route instances. Returns once all are ready;
     // nothing accepts before activate(). Any failure rolls the whole batch
     // back. One configuration is a one-element span.
     [[nodiscard]] task<prepared_listener> prepare_listeners(worker_ref caller, argument_list<listen_config> configs) &
@@ -173,10 +174,11 @@ public:
     }
 
     // Completes once the serving or latest removed listener `endpoint` names
-    // has no live TCP/TLS or QUIC connection (at once when it has none). A
-    // timeout or stop in `options`, or the host stopping, throws
-    // std::system_error (timed_out or operation_canceled) and leaves the
-    // connections alone.
+    // has no live TCP/TLS or QUIC connection. A single deadline covers both
+    // waiting for earlier controls and waiting for the selected generation
+    // to become idle. Timeout, cancellation, caller or host stop throws
+    // std::system_error (timed_out or operation_canceled); the wait itself
+    // never closes connections or cancels another control.
     [[nodiscard]] task<void> wait_connections_closed(worker_ref caller, const listener_endpoint& endpoint, operation_options options = {}) &
         requires(!implicit_caller)
     {
@@ -304,34 +306,17 @@ public:
     // credentials; start() loads credentials and checks required callbacks.
     // append_listener(config) appends one staged listener; set_listeners()
     // replaces staged listeners; clear_listeners() clears staged listeners.
+    // These do not replace or clear services staged for adopt().
     // Runtime additions use add_listener().
     derived_type& append_listener(listen_config config) & RUVIA_LIFETIMEBOUND;
     derived_type& set_listeners(argument_list<listen_config> configs) & RUVIA_LIFETIMEBOUND;
     derived_type& clear_listeners() & RUVIA_LIFETIMEBOUND;
-
-    // Before start only: assembles domain route declarations
-    // (`void(ruvia::routes&)`) served by this host. Routes are compiled once
-    // into one shared immutable plan; each worker constructs and owns its own
-    // controller and middleware instances on its own event loop. Can be
-    // combined with an http_dispatch::request_stream listener and a custom
-    // `http_server_callbacks::request_stream_` callback on the same host.
-    template <detail::route_configurator_callable fn_type>
-    derived_type& routes(fn_type&& configure) & RUVIA_LIFETIMEBOUND {
-        auto&& ref = configure;
-        return apply_routes(detail::bind_route_configurator(ref));
-    }
-    derived_type& clear_routes() & RUVIA_LIFETIMEBOUND;
 
     // Before start only. Replaces the complete trusted set atomically on every
     // worker; invalid CIDRs leave it unchanged. An empty config or
     // clear_trusted_proxies() trusts no forwarded headers.
     derived_type& set_trusted_proxies(trusted_proxy_config config) & RUVIA_LIFETIMEBOUND;
     derived_type& clear_trusted_proxies() & RUVIA_LIFETIMEBOUND;
-
-    // Before start only. Mounts or clears a shared static_root_publisher
-    // served by routed listeners on this host.
-    derived_type& set_static_root(static_root_publisher publisher) & RUVIA_LIFETIMEBOUND;
-    derived_type& clear_static_root() & RUVIA_LIFETIMEBOUND;
 
     // Before start only. Replaces the host's environment snapshot exposed via
     // context::env() / worker_services::env() (empty by default).
@@ -349,8 +334,6 @@ public:
 private:
     friend derived_type;
 
-    derived_type& apply_routes(route_configurator configure) &;
-
     standalone_host_configuration() = default;
     ~standalone_host_configuration() = default;
     standalone_host_configuration(const standalone_host_configuration&) = delete;
@@ -366,9 +349,9 @@ private:
 // worker. The host owns callbacks until every session has retired; they are
 // released on the loop once shutdown has joined every session.
 // Runtime listener controls come from listener_controls<http_server, true>;
-// middleware, worker capabilities, worker state, fallback handlers and rate
-// limits come from dispatch_configuration<http_server>; pre-start listener,
-// route, static-root, env, trusted-proxy configuration and request_stop() come
+// middleware, routes, static root, worker capabilities, worker state,
+// fallback handlers and rate limits come from dispatch_configuration<http_server>;
+// pre-start listener, env, trusted-proxy configuration and request_stop() come
 // from standalone_host_configuration<http_server>.
 class http_server final
     : public listener_controls<http_server, true>,
@@ -384,6 +367,8 @@ public:
     http_server& operator=(http_server&&) = delete;
 
     // Stages or adds a TCP/TLS service without binding a listening socket.
+    // Before start(), reserves endpoints only; the final route configuration,
+    // required callbacks and credentials are resolved by start().
     // Its TCP endpoints identify it for adopt(); HTTP/3, inherited listeners and
     // automatic redirects require append_listener() / set_listeners() instead.
     [[nodiscard]] task<void> add_connection_service(listen_config config) &;
@@ -409,10 +394,8 @@ private:
     friend struct detail::capability_host_access;
 
     explicit http_server(std::shared_ptr<detail::http_server_group_state> state);
-    void edit_configuration(function_ref<void(detail::app_configuration&)> edit);
+    void edit_configuration(function_ref<void(detail::app_configuration&)> edit) const;
     void require_stopped(const char* running_message = "cannot configure capability after HTTP server startup") const;
-    [[nodiscard]] worker_capability_catalog capabilities() const;
-    [[nodiscard]] bool try_set_capabilities(const worker_capability_catalog& expected, worker_capability_catalog replacement) &;
 
     // A one-member http_server_group_state: one implementation serves both hosts.
     std::shared_ptr<detail::http_server_group_state> state_;
@@ -432,13 +415,13 @@ using http_server_callbacks_factory = move_only_function<http_server_callbacks(c
 // request_stop() come from standalone_host_configuration<http_server_group>.
 //
 // Each member serves its connections with its own callbacks, which the
-// factory builds. The first start() or add_connection_service() builds
-// callbacks once per member, in member order, on each member's own loop
-// thread before preparing any listener (never concurrently). It destroys the
-// factory before that first operation completes or fails. Every member must
-// set the same callback members (presence, not targets), or the operation
-// throws std::invalid_argument. Shared thread-safe targets remain supported.
-// A throwing factory fails that operation and closes every member; callbacks
+// factory builds -- for example a per-worker router that the request_stream_
+// callback dispatches to. Only start() builds callbacks, once per member, in
+// member order, on each member's own loop thread before preparing any listener
+// (never concurrently). It destroys the factory before returning or throwing.
+// Every member must set the same callback members (presence, not targets), or
+// start() throws std::invalid_argument. Shared thread-safe targets are allowed.
+// A throwing factory fails start() and closes every member; callbacks
 // already built retire on their own loops after their sessions, as at shutdown.
 class http_server_group final
     : public listener_controls<http_server_group>,
@@ -453,6 +436,7 @@ public:
     http_server_group(http_server_group&&) = delete;
     http_server_group& operator=(http_server_group&&) = delete;
 
+    // As http_server::add_connection_service(); does not seal configuration.
     [[nodiscard]] task<void> add_connection_service(worker_ref caller, listen_config config) &;
     // Ensures every member's callbacks are built, then prepares every worker
     // before opening any listener; failure rolls back the whole host without
@@ -472,10 +456,8 @@ private:
     friend struct detail::capability_host_access;
 
     explicit http_server_group(std::shared_ptr<detail::http_server_group_state> state);
-    void edit_configuration(function_ref<void(detail::app_configuration&)> edit);
+    void edit_configuration(function_ref<void(detail::app_configuration&)> edit) const;
     void require_stopped(const char* running_message = "cannot configure capability after HTTP server group startup") const;
-    [[nodiscard]] worker_capability_catalog capabilities() const;
-    [[nodiscard]] bool try_set_capabilities(const worker_capability_catalog& expected, worker_capability_catalog replacement) &;
 
     std::shared_ptr<detail::http_server_group_state> state_;
 };

@@ -1,5 +1,11 @@
+#include <atomic>
+#include <fstream>
 #include <future>
+#include <memory>
 #include <semaphore>
+#include <stdexcept>
+#include <thread>
+#include <utility>
 
 #if !defined(_WIN32)
 #include <cerrno>
@@ -10,6 +16,7 @@
 #include "request_stream_fixture.h"
 #include "ruvia/routes.h"
 #include "ruvia/server_connection.h"
+#include "ruvia/static_root.h"
 
 namespace listener_transactions_test {
 using namespace std::chrono_literals;
@@ -147,6 +154,82 @@ TEST(Ruvia, adding_first_routed_listener_and_async_tls_keep_caller_responsive) {
     EXPECT_TRUE(tls_request(io, sec.endpoint(), id).ends_with("ready"));
 }
 
+struct binding_observation final {
+    std::atomic<unsigned> attempts_{};
+    std::atomic<unsigned> live_{};
+    std::atomic<unsigned> wrong_thread_{};
+};
+
+class fallible_binding final {
+public:
+    explicit fallible_binding(std::shared_ptr<binding_observation> state) :
+        state_(std::move(state)) {}
+    fallible_binding(fallible_binding&&) noexcept = default;
+    fallible_binding(const fallible_binding& other) :
+        state_(other.state_),
+        owner_(std::this_thread::get_id()) {
+        if (state_->attempts_++ == 1) {
+            throw std::runtime_error("second worker rejected its binding");
+        }
+        ++state_->live_;
+    }
+    ~fallible_binding() {
+        if (state_ && owner_ != std::thread::id{}) {
+            if (owner_ != std::this_thread::get_id()) {
+                ++state_->wrong_thread_;
+            }
+            --state_->live_;
+        }
+    }
+    ruvia::task<void> invoke(ruvia::context&, ruvia::next& next) {
+        co_await next();
+    }
+
+private:
+    std::shared_ptr<binding_observation> state_;
+    std::thread::id owner_;
+};
+
+TEST(Ruvia, first_routed_listener_retires_partial_and_cancelled_bindings_before_retry) {
+    const ruvia::test::scoped_temp_directory dir("ruvia-late-static-root");
+    const auto file = dir.path() / "version.txt";
+    std::ofstream(file) << "initial";
+    ruvia::static_root_publisher root({.root_ = dir.path(), .refresh_interval_ = std::nullopt});
+    asio::io_context io;
+    ruvia::test::tcp_port_reservation raw(io), routed(io);
+    const auto state = std::make_shared<binding_observation>();
+    auto& app = ruvia::app();
+    arm_raw(app, 2, {{.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = raw.endpoint().port()}}});
+    app.set_static_root(root).clear_routes().routes([&state](ruvia::routes& r) {
+        r.get("/ready", &transaction_controller::ready, fallible_binding(state));
+    });
+    const ruvia::listen_config added{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = routed.endpoint().port()}};
+    {
+        running_app run(app);
+        EXPECT_EQ(state->attempts_.load(), 0U);
+        EXPECT_THROW(ctl(app.add_listener(ctl_worker(), added)), std::runtime_error);
+        EXPECT_EQ(state->live_.load(), 0U);
+        EXPECT_TRUE(request(io, raw.endpoint()).ends_with("ready") && refuses_connect(io, routed.endpoint()));
+
+        auto pending = ctl(app.prepare_listeners(ctl_worker(), std::array{added}));
+        EXPECT_EQ(state->live_.load(), 2U);
+        ctl(std::move(pending).cancel());
+        EXPECT_EQ(state->live_.load(), 0U);
+        EXPECT_TRUE(refuses_connect(io, routed.endpoint()));
+
+        ctl(app.add_listener(ctl_worker(), added));
+        EXPECT_EQ(state->live_.load(), 2U);
+        EXPECT_TRUE(request(io, routed.endpoint()).ends_with("ready"));
+        EXPECT_TRUE(request(io, routed.endpoint(), "/version.txt").ends_with("initial"));
+        std::ofstream(file) << "updated after activation";
+        EXPECT_TRUE(root.refresh_now());
+        EXPECT_TRUE(request(io, routed.endpoint(), "/version.txt").ends_with("updated after activation"));
+    }
+    app.clear_static_root();
+    EXPECT_EQ(state->live_.load(), 0U);
+    EXPECT_EQ(state->wrong_thread_.load(), 0U);
+}
+
 TEST(Ruvia, inherited_raw_listeners_roll_back_prepare_failure_and_share_mixed_group) {
     const ruvia::test::tls_identity id("listener-rollback", "DNS:localhost");
     asio::io_context io;
@@ -210,6 +293,17 @@ TEST(Ruvia, application_prepared_batch_transactions_persistence_and_cold_socket_
             auto dropped = ctl(app.prepare_listeners(ctl_worker(), ab_cfgs));
         }
         pending_after_stop.emplace(ctl(app.prepare_listeners(ctl_worker(), ab_cfgs)));
+        auto waiting = controls().submit0(app.wait_connections_closed(ctl_worker(), {.address_ = "127.0.0.1", .port_ = ab.endpoint().port()}));
+        controls().sync_primary();
+        EXPECT_FALSE(waiting.ready());
+        app.request_stop();
+        ASSERT_TRUE(waiting.wait_for(2s));
+        try {
+            std::move(waiting).take_value();
+            ADD_FAILURE() << "a queued control crossed application shutdown";
+        } catch (const std::system_error& error) {
+            EXPECT_EQ(error.code(), std::errc::operation_canceled);
+        }
     }
     EXPECT_THROW(ctl(std::move(*pending_after_stop).activate()), std::logic_error);
     {

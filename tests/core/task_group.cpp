@@ -1,6 +1,7 @@
 #include "ruvia/task_group.h"
 
 #include <chrono>
+#include <coroutine>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -584,13 +585,69 @@ TEST(Ruvia, task_scope_join_waits_for_deadline_result) {
         EXPECT_FALSE(result.has_value());
         gate.notify();
         co_await observer.join();
-        if (held.has_value()) {
-            held->release();
-        }
         EXPECT_TRUE(joined);
         EXPECT_TRUE(children.empty());
         EXPECT_FALSE(children.stop_requested());
     });
+}
+
+TEST(Ruvia, task_scope_join_claims_admission_and_rechecks_retirement_before_handoff) {
+    using namespace ruvia::test::task_scope_tests;
+    ruvia::test::handoff_worker owner;
+    {
+        const ruvia::worker_runner_guard runner(owner.attachment_);
+        ruvia::worker_signal gate(owner.worker_);
+        ruvia::task_group children(owner.worker_);
+        ruvia::capability_scope operations(owner.worker_);
+        children.spawn(operations.attach(fail_after_wake(gate)));
+
+        auto tasks = children.join();
+        auto attached = operations.close_and_join();
+        ASSERT_FALSE(tasks.await_ready());
+        ASSERT_FALSE(attached.await_ready());
+        EXPECT_THROW((void)children.join().await_ready(), std::logic_error);
+        EXPECT_THROW((void)operations.close_and_join().await_ready(), std::logic_error);
+        auto rejected = no_op();
+        EXPECT_THROW(children.spawn(std::move(rejected)), std::logic_error);
+        EXPECT_TRUE(rejected.valid());
+
+        // A composing awaiter can drive the last child to retirement before
+        // it hands either wait a continuation.
+        gate.notify();
+        owner.io_.poll();
+        ASSERT_TRUE(children.empty());
+        ASSERT_FALSE(operations.has_pending_operations());
+        ASSERT_FALSE(tasks.await_suspend(std::noop_coroutine()));
+        ASSERT_FALSE(attached.await_suspend(std::noop_coroutine()));
+        EXPECT_THROW(tasks.await_resume(), std::runtime_error);
+        attached.await_resume();
+        EXPECT_THROW((void)children.join().await_ready(), std::logic_error);
+        auto again = operations.close_and_join();
+        ASSERT_TRUE(again.await_ready());
+        again.await_resume();
+    }
+    owner.stop_and_run();
+}
+
+TEST(Ruvia, task_scope_join_holds_exclusivity_until_the_waiter_observes_completion) {
+    ruvia::test::handoff_worker owner;
+    {
+        const ruvia::worker_runner_guard runner(owner.attachment_);
+        ruvia::capability_scope operations(owner.worker_);
+        ruvia::task_group driver(owner.worker_);
+        driver.spawn(operations.attach(ruvia::test::task_scope_tests::no_op()));
+        auto join = operations.close_and_join();
+        ASSERT_FALSE(join.await_ready());
+        ASSERT_TRUE(join.await_suspend(std::noop_coroutine()));
+        owner.io_.poll();
+        ASSERT_FALSE(operations.has_pending_operations());
+        EXPECT_THROW((void)operations.close_and_join().await_ready(), std::logic_error);
+        join.await_resume();
+        auto observed = operations.close_and_join();
+        ASSERT_TRUE(observed.await_ready());
+        observed.await_resume();
+    }
+    owner.stop_and_run();
 }
 
 TEST(Ruvia, task_scope_cross_worker_spawn_and_join_affinity) {
@@ -695,7 +752,7 @@ TEST(RuviaDeathTest, task_scope_join_terminates_when_destroyed_before_await_resu
 
             auto join_op = scope.join();
             ASSERT_FALSE(join_op.await_ready());
-            join_op.await_suspend(std::noop_coroutine());
+            ASSERT_TRUE(join_op.await_suspend(std::noop_coroutine()));
             stop.request_stop();
             while (owner.io_.poll() != 0U) {
             }

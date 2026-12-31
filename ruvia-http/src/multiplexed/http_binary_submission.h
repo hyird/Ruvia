@@ -10,6 +10,8 @@
 
 #include <tl/expected.hpp>
 
+#include "fields/http_field_kind.h"
+#include "message/http_message_access.h"
 #include "message/http_response_framing.h"
 #include "multiplexed/http_binary_message.h"
 #include "ruvia/detail/http_stream_submission.h"
@@ -66,7 +68,7 @@ template <typename engine_type, typename stream_type>
     }
     auto submitted = engine.submit_response_fields(stream, fields.nv(), plan.end_stream_);
     if (submitted) {
-        stream.message_.send_response_head(plan);
+        stream.message_.send_response_head(plan, response_has_known_header(response, response_header_etag));
         // Scheduling may retire a completed stream immediately.
         engine.schedule_response(stream, parse_http_binary_response_priority(response.headers()));
     }
@@ -106,13 +108,13 @@ tl::expected<http_response_stream_commit_plan, http_response_head_error> http_st
 }
 
 template <typename engine_type, typename stream_type>
-[[nodiscard]] tl::expected<void, http_response_head_error> accept_binary_connect(engine_type& engine, http_stream_id id, stream_type& stream, const typename engine_type::outbound_fields& fields, const std::optional<http_priority_fields>& priority) {
+[[nodiscard]] tl::expected<void, http_response_head_error> accept_binary_connect(engine_type& engine, http_stream_id id, stream_type& stream, const typename engine_type::outbound_fields& fields, binary_connect_protocol protocol, const std::optional<http_priority_fields>& priority) {
     // A FIN received before the handshake needs a tunnel-end event after the
     // optimistic DATA. Reserve its slot before irreversible native submission.
     engine.events_.reserve_connect_acceptance(stream.message_);
     auto submitted = engine.submit_response_fields(stream, fields.nv(), http_stream_end::keep_open);
     if (submitted) {
-        engine.events_.accept_connect(id, stream.message_);
+        engine.events_.accept_connect(id, stream.message_, protocol);
         engine.schedule_response(stream, priority);
     }
     return submitted;
@@ -125,11 +127,12 @@ tl::expected<void, http_response_head_error> http_stream_submission<connection_t
         return tl::unexpected(stream.error());
     }
     const auto plan = plan_http_binary_connect_response_head(response);
+    const auto protocol = (*stream)->message_.connect_response_protocol(response.status(), response.headers());
     typename std::remove_reference_t<decltype(engine())>::outbound_fields fields;
-    if (!plan || !fields.prepare_response(response, *plan, engine().outbound_field_limit(), generated_date)) {
+    if (!plan || protocol == binary_connect_protocol::invalid || !fields.prepare_response(response, *plan, engine().outbound_field_limit(), generated_date)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
-    return accept_binary_connect(engine(), stream_id, **stream, fields, parse_http_binary_response_priority(response.headers()));
+    return accept_binary_connect(engine(), stream_id, **stream, fields, protocol, parse_http_binary_response_priority(response.headers()));
 }
 
 template <typename connection_type>
@@ -156,7 +159,7 @@ tl::expected<websocket_extended_connect_negotiation, http_response_head_error> h
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     std::string subprotocol(preparation.subprotocol());
-    if (const auto submitted = accept_binary_connect(engine(), stream_id, **stream, fields, std::nullopt); !submitted) {
+    if (const auto submitted = accept_binary_connect(engine(), stream_id, **stream, fields, binary_connect_protocol::websocket, std::nullopt); !submitted) {
         return tl::unexpected(submitted.error());
     }
     return websocket_extended_connect_negotiation(std::move(subprotocol), preparation.compression());
@@ -184,6 +187,11 @@ template <bool allow_connect, typename engine_type, typename trailers_type>
     }
     if (trailers.empty()) {
         return engine.end_body_stream(*stream);
+    }
+    if constexpr (std::is_same_v<trailers_type, http_response_trailer_section>) {
+        if (trailers.has_etag() && stream->message_.sent_etag()) {
+            return http_finish_status::invalid_message;
+        }
     }
     typename engine_type::outbound_fields fields;
     if (!fields.prepare_trailers(trailers, engine.outbound_field_limit())) {

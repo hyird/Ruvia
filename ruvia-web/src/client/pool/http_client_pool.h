@@ -20,17 +20,17 @@
 #include <asio/ssl/context.hpp>
 #include <tl/expected.hpp>
 
-#include "client/exchange/http_client_deadlines.h"
+#include "client/exchange/http_client_execution.h"
 #include "client/exchange/http_client_request_storage.h"
 #include "client/http2/http2_push_inbox.h"
 #include "client/http3/http3_client_connection.h"
 #include "client/pool/http_client_advertisement_inbox.h"
+#include "client/pool/http_client_alt_svc.h"
 #include "client/pool/http_client_config_storage.h"
 #include "client/pool/http_client_connection.h"
 #include "client/pool/http_client_connection_registry.h"
 #include "client/pool/http_client_idle_lru.h"
 #include "client/response/http_client_response_state.h"
-#include "ruvia/detail/indexed_waiter_directory.h"
 #include "ruvia/failure_report.h"
 #include "transport/dns/dns_resolver.h"
 #include "transport/tcp/client_tcp_transport.h"
@@ -48,15 +48,14 @@
 #include "ruvia/http_tunnel.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/pool_lease.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
 #include "ruvia/wait_result.h"
-#include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
+#include "ruvia/worker_wait.h"
 
 namespace ruvia::detail {
 
@@ -65,7 +64,6 @@ namespace ruvia::detail {
 [[nodiscard]] std::string_view http_client_error_message(std::error_code code) noexcept;
 [[noreturn]] void throw_http_client_abort(client_abort_reason reason);
 [[noreturn]] void throw_http_client_wait_failure(wait_status status, std::string_view operation);
-[[nodiscard]] std::optional<std::error_code> http_client_failure_code(const std::exception_ptr& failure) noexcept;
 
 [[noreturn]] inline void throw_http_client_transport_error(const client_transport_result& result, std::string_view eof_message) {
     if (result.status_ == client_transport_status::aborted) {
@@ -79,7 +77,7 @@ namespace ruvia::detail {
 
 // Worker-affine bounds shared by every HTTP client alias of one owner:
 // intrusive O(1) LRU lists partitioned by HTTP/1 vs multiplexed idle
-// connections across aliases, and concurrent background DNS refreshes.
+// connections across aliases, DNS refreshes and WebSocket openings.
 class http_client_worker_limits final {
 public:
     explicit http_client_worker_limits(const http_client_worker_config& config);
@@ -103,6 +101,7 @@ public:
     void enforce_idle_limits() noexcept;
     [[nodiscard]] bool try_begin_dns_refresh() noexcept;
     void end_dns_refresh() noexcept;
+    intrusive_waiter_fifo<client_websocket_opening> websocket_openings_;
 
 private:
     using worker_idle_list = http_client_idle_lru_list<&http_client_idle_node::worker_link_>;
@@ -126,10 +125,6 @@ struct http_client_worker_services final {
 
 // Validates `config`; throws std::invalid_argument.
 [[nodiscard]] http_client_worker_services make_http_client_worker_services(const http_client_worker_config& config);
-
-using http_client_cancellation_target = worker_cancellation_target<http_client_pool>;
-
-[[nodiscard]] bool can_retry_reused_connection_request(std::optional<std::error_code> failure, const http_client_request_storage& request, const http_client_response_state& response) noexcept;
 
 inline void capture_http_client_connection_info(http_client_response_state& response, std::uint64_t connection_id, ip_address peer_ip, std::uint16_t peer_port, std::chrono::steady_clock::duration connect_duration, std::chrono::steady_clock::duration tls_duration, bool reused, bool ktls_send = false, bool ktls_recv = false) noexcept {
     auto& info = response.head_.connection_info_;
@@ -163,7 +158,9 @@ public:
     [[nodiscard]] static task<tl::expected<void, http_client_failure>> refresh_dns(std::shared_ptr<http_client_pool> self, operation_options options, stop_token host_stop);
     [[nodiscard]] bool close_connection(std::uint64_t id) noexcept;
     [[nodiscard]] std::uint64_t next_connection_id() noexcept;
-    [[nodiscard]] task<dns_resolve_result> resolve_addresses(std::string_view host, port_number port, dns_resolver& resolver, const operation_deadline& timeout);
+    [[nodiscard]] task<dns_resolve_result> resolve_addresses(std::string_view host, port_number port, dns_resolver& resolver, const operation_deadline& timeout, const client_request_execution& execution);
+    [[nodiscard]] task<void> acquire_websocket_opening(client_websocket_opening& opening, const dns_resolve_result& endpoints, const client_request_execution& execution);
+    void release_websocket_opening(client_websocket_opening& opening) noexcept;
     [[nodiscard]] task<void> prepare_tls(const operation_deadline& timeout, stop_token stop);
     [[nodiscard]] std::optional<http_client_advertisement> next_advertisement() {
         return advertisement_inbox_.next();
@@ -187,6 +184,9 @@ public:
     void observe_alt_svc(const http_client_route& route, const http_header_range_view& fields, std::optional<std::time_t> request_time = std::nullopt);
 #ifdef RUVIA_ENABLE_HTTP3
     [[nodiscard]] bool can_observe_alt_svc(const http_client_route& route) const noexcept;
+    void remove_alt_svc(const http_client_route& route, const http_client_alt_svc_selection& alternative) noexcept {
+        advertisement_inbox_.alt_svc().remove(route, alternative);
+    }
     [[nodiscard]] static task<tl::expected<void, http_client_failure>> migrate_http3(std::shared_ptr<http_client_pool> self, ip_address local_address, std::uint16_t port, operation_options options, stop_token host_stop);
     [[nodiscard]] static task<tl::expected<std::optional<http_tunnel_input>, std::error_code>> read_http3_tunnel_input(http_client_response pin, operation_options operation);
     [[nodiscard]] static task<tl::expected<bool, std::error_code>> send_http3_datagram(http_client_response pin, std::string_view payload, operation_options operation);
@@ -194,10 +194,6 @@ public:
     [[nodiscard]] http_client_response_memory_domain& response_memory() noexcept {
         return *response_memory_;
     }
-    // O(1) generation-indexed cancellation directory hooks.
-    [[nodiscard]] std::uint64_t register_cancellation(http_client_cancel_entry& entry);
-    void unregister_cancellation(std::uint64_t ticket) noexcept;
-    void cancel_operation_by_id(std::uint64_t cancellation_id) noexcept;
 
     [[nodiscard]] asio::io_context& io_context() noexcept {
         return io_context_;
@@ -226,9 +222,6 @@ public:
     [[nodiscard]] stop_token pool_stop_token() const {
         return dns_stop_.token();
     }
-    [[nodiscard]] const std::shared_ptr<http_client_cancellation_target>& cancellation_target() const noexcept {
-        return cancellation_target_;
-    }
     [[nodiscard]] asio::ssl::context& tls_context() noexcept {
         return tls_context_;
     }
@@ -248,12 +241,6 @@ public:
 
     void admission_changed() noexcept;
     void connection_retired() noexcept;
-    [[nodiscard]] bool prefers_http11() const noexcept {
-        return prefers_http11_;
-    }
-    void require_http11() noexcept {
-        prefers_http11_ = true;
-    }
 #ifdef RUVIA_ENABLE_HTTP2
     void accept_http2_push(http_client_connection& connection, http2_push_promise_event&& promise) {
         push_inbox_.accept(*this, connection, std::move(promise));
@@ -275,21 +262,22 @@ private:
     [[nodiscard]] task<void> background_refresh_dns();
     void retire_unresolved(std::string_view host, std::uint16_t port, const dns_resolve_result& result) noexcept;
     [[nodiscard]] task<void> execute_into(http_client_request_storage request, operation_options options, http_client_response pin, http_client_in_flight_reservation charge);
-    [[nodiscard]] task<http_client_connection*> acquire_tcp_connection(const http_client_request_storage& request, client_alpn offer, const operation_deadline& acquire_timeout, stop_token stop, http_client_response_state& state, request_admission& admission);
-    [[nodiscard]] task<void> execute_tcp_request(const http_client_request_storage& request, client_exchange_deadline_tracker& deadlines, stop_token stop, http_client_response_state& state, request_admission& admission);
+    template <typename connection_type, typename select_fn>
+    [[nodiscard]] task<connection_type*> acquire_connection(client_request_execution& execution, request_admission& admission, select_fn select);
+    [[nodiscard]] http_client_connection* select_tcp_connection(const http_client_request_storage& request, client_alpn offer, std::optional<std::uint64_t> reuse_hash);
+    [[nodiscard]] task<client_attempt_result> execute_tcp_request(client_request_execution& execution, request_admission& admission);
     template <typename connection_type>
     class connection_use_guard final {
     public:
-        connection_use_guard(http_client_pool& pool, connection_type& connection, bool fresh) noexcept :
+        connection_use_guard(http_client_pool& pool, connection_type& connection) noexcept :
             pool_(pool),
-            connection_(connection),
-            fresh_(fresh) {}
+            connection_(connection) {}
         connection_use_guard(const connection_use_guard&) = delete;
         connection_use_guard& operator=(const connection_use_guard&) = delete;
         connection_use_guard(connection_use_guard&&) = delete;
         connection_use_guard& operator=(connection_use_guard&&) = delete;
         ~connection_use_guard() noexcept {
-            if (fresh_) {
+            if (connection_.fresh_) {
                 connection_.close();
             }
             pool_.release_connection(connection_);
@@ -298,7 +286,6 @@ private:
     private:
         http_client_pool& pool_;
         connection_type& connection_;
-        bool fresh_;
     };
 
     template <typename callback_type>
@@ -311,23 +298,17 @@ private:
     template <typename predicate_type>
     [[nodiscard]] bool any_connection(predicate_type&& predicate) noexcept;
     template <typename connection_type>
-    void claim_connection(connection_type& connection, request_admission& admission) noexcept;
-    template <typename connection_type>
     void release_connection(connection_type& connection) noexcept;
-    [[nodiscard]] task<void> wait_for_admission(const operation_deadline& acquire_timeout);
-    [[nodiscard]] client_alpn tcp_offer(const http_client_request_storage& request) const noexcept;
-    void throw_if_admission_ended(const stop_token& stop, const http_client_response_state& state) const;
     [[nodiscard]] bool admits_new_connection() noexcept;
     void start_reclaimer();
     [[nodiscard]] task<void> run_reclaimer();
     void reclaim_connections() noexcept;
     [[nodiscard]] http_client_connection* find_connection(const http_client_response_state& state) noexcept;
-    [[nodiscard]] task<bool> execute_http1(http_client_connection& connection, const http_client_request_storage& request, client_exchange_deadline_tracker& deadlines, stop_token stop_token_value, http_client_response_state& state_value, std::optional<std::uint64_t> connected_http1_generation);
     void spawn_request(http_client_request_storage&& request, operation_options&& options, http_client_response_state& state_value);
 
 #ifdef RUVIA_ENABLE_HTTP3
-    [[nodiscard]] task<http3_client_connection*> acquire_http3_connection(std::string_view host, std::uint16_t port, std::string_view server_name, bool fresh, const operation_deadline& acquire_timeout, const stop_token& stop, http_client_response_state& state);
-    [[nodiscard]] task<bool> execute_http3(const http_client_request_storage& request, client_exchange_deadline_tracker& deadlines, stop_token stop, http_client_response_state& state, request_admission& admission);
+    [[nodiscard]] http3_client_connection* select_http3_connection(std::string_view host, std::uint16_t port, std::string_view server_name, std::optional<std::uint64_t> reuse_hash);
+    [[nodiscard]] task<client_attempt_result> execute_http3(client_request_execution& execution, request_admission& admission);
     [[nodiscard]] http3_client_connection* find_http3_connection(const http_client_response_state& state) noexcept;
 #endif
     asio::io_context& io_context_;
@@ -344,8 +325,6 @@ private:
     client_wire_counters wire_counters_;
     asio::ssl::context tls_context_;
     bool tls_ready_{};
-    std::shared_ptr<http_client_cancellation_target> cancellation_target_;
-    indexed_waiter_directory<http_client_cancel_entry*> cancellation_directory_{};
     task_group background_tasks_;
     client_connection_registry<http_client_connection> connections_{};
 #ifdef RUVIA_ENABLE_HTTP3
@@ -366,7 +345,6 @@ private:
     std::size_t completed_requests_{0};
     std::size_t failed_requests_{0};
     std::size_t idle_connections_with_pending_input_{0};
-    bool prefers_http11_{false};
     bool background_joined_{false};
     dns_resolve_result dns_addresses_;
     std::uint64_t dns_revision_{};
@@ -375,32 +353,5 @@ private:
     worker_timer_registration dns_refresh_timer_;
     stop_source dns_stop_;
 };
-
-// Shared idle-timer registration and two-level pool/worker LRU linking for
-// both TCP (HTTP/1 + HTTP/2) and HTTP/3 connections.
-template <typename on_expired_fn, typename on_schedule_error_fn>
-void arm_http_client_idle(http_client_pool& pool, worker_timer_registration& idle_timer, http_client_idle_node* idle_node, bool can_link_idle, http_client_idle_kind kind, on_expired_fn&& on_expired, on_schedule_error_fn&& on_schedule_error) noexcept {
-    const auto link_if_unused = [&pool, idle_node, can_link_idle, kind]() noexcept {
-        if (idle_node != nullptr && can_link_idle && !idle_node->linked_) {
-            pool.link_idle(*idle_node, kind);
-        }
-    };
-    const auto& idle_timeout = pool.config().idle_timeout_;
-    if (!idle_timeout || idle_timer.registered()) {
-        link_if_unused();
-        return;
-    }
-    try {
-        (void)idle_timer.schedule(pool.worker(), deadline_after(idle_timeout->value()), [expired = std::forward<on_expired_fn>(on_expired)](worker_timer_status outcome) noexcept {
-            if (outcome == worker_timer_status::expired) {
-                expired();
-            }
-        });
-    } catch (...) {
-        on_schedule_error();
-        return;
-    }
-    link_if_unused();
-}
 
 }  // namespace ruvia::detail

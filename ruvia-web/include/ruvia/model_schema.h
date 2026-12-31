@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <bit>
 #include <bitset>
 #include <concepts>
 #include <cstddef>
@@ -304,16 +305,6 @@ struct model_access final {
         return schema_field_count(schema<model_type>());
     }
 
-    template <typename... descriptor_types>
-    [[nodiscard]] static constexpr bool schema_has_default(model_schema<descriptor_types...>) noexcept {
-        return (descriptor_types::options_type::has_default || ... || false);
-    }
-
-    template <typename model_type>
-    [[nodiscard]] static constexpr bool has_default() noexcept {
-        return schema_has_default(schema<model_type>());
-    }
-
     template <typename model_type>
     [[nodiscard]] static bool is_field_dirty(const model_type& value, std::size_t index) noexcept {
         return value.fields_.is_field_dirty(index);
@@ -362,6 +353,24 @@ constexpr void visit_model_fields(model_type& model, visitor_type&& visitor) {
 
 namespace ruvia::detail {
 
+// A null pointer represents an emitted null; omitted fields never reach the sink.
+template <ruvia_model model_type, typename visitor_type>
+void visit_serialized_fields(const model_type& model, visitor_type&& visitor) {
+    visit_model_fields(model, [&](const auto&, const auto& slot) {
+        using field = std::remove_cvref_t<decltype(slot)>;
+        const auto& value = slot.value();
+        if (value) {
+            if (!slot.omit_empty() || !is_empty_value(*value)) {
+                visitor(slot, std::addressof(*value));
+            }
+        } else if (field::required && !slot.is_null()) {
+            throw std::logic_error("cannot serialize unset required model field");
+        } else if (slot.is_null() || slot.emit_null()) {
+            visitor(slot, static_cast<const typename field::value_type*>(nullptr));
+        }
+    });
+}
+
 // Stop schema inspection at a back edge; sibling fields still participate.
 template <model_property kind, typename model_type, typename... ancestors>
     requires is_model<model_type>
@@ -370,310 +379,159 @@ inline constexpr bool contains_model_property<kind, model_type, ancestors...> = 
         return false;
     } else {
         return []<typename... fields>(model_schema<fields...>) {
-            return (contains_model_property<kind, std::remove_cvref_t<typename fields::value_type>, ancestors..., model_type> || ...);
+            if constexpr (kind == model_property::required_fields && (fields::required || ...)) {
+                return true;
+            } else if constexpr (kind == model_property::defaults && (fields::options_type::has_default || ...)) {
+                return true;
+            } else if constexpr (kind == model_property::rules && ((fields::has_field_rules || ...) || std::tuple_size_v<typename model_type::ruvia_model_validators_type> != 0)) {
+                return true;
+            } else {
+                return (contains_model_property<kind, std::remove_cvref_t<typename fields::value_type>, ancestors..., model_type> || ...);
+            }
         }(typename model_type::ruvia_model_schema_type{});
     }
 }();
 
 struct model_validation_access final {
-    static void prepend_issues(validator& out, std::vector<validation_issue>&& earlier) {
-        out.prepend_issues(std::move(earlier));
-    }
-
     template <typename model_type>
-    [[nodiscard]] static bool structure_valid(const model_type& model) {
-        return structure_valid_impl<false>(model);
-    }
-
-    template <typename model_type>
-    static void validate_model(const model_type& model_value, validator& validator_value) {
-        model_issue_sink sink(validator_value);
+    static void validate_model(const model_type& value, validator& out) {
+        model_issue_sink sink(out);
         const model_path root;
-        (void)validate_structure(model_value, root, sink);
-        validate_field_rules(model_value, root, sink, true);
+        (void)walk<model_property::required_fields>(value, root, sink);
+        (void)walk<model_property::rules>(value, root, sink);
     }
 
     template <typename value_type>
-    [[nodiscard]] static consteval bool contains_model() noexcept {
-        using t_type = std::remove_cvref_t<value_type>;
-        if constexpr (is_model<t_type> || is_tagged_variant<t_type>) {
-            return true;
-        } else if constexpr (is_model_sequence<t_type> || is_ruvia_map<t_type>) {
-            return contains_model<typename ruvia_container_element_type<t_type>::type>();
-        } else {
-            return false;
-        }
-    }
-
-    template <typename t_type>
-    struct ruvia_container_element_type final {
-        using type = typename t_type::value_type;
-    };
-    template <typename t_type>
-        requires is_ruvia_map<t_type>
-    struct ruvia_container_element_type<t_type> final {
-        using type = typename t_type::mapped_type;
-    };
-
-    template <typename... descriptor_types>
-    [[nodiscard]] static consteval bool schema_has_non_recursive_rules(model_schema<descriptor_types...>) noexcept {
-        return ((descriptor_types::has_field_rules || has_non_recursive_rules<typename descriptor_types::value_type>()) || ... || false);
-    }
-
-    template <typename... alt_types>
-    [[nodiscard]] static consteval bool list_has_non_recursive_rules(type_list<alt_types...>) noexcept {
-        return (has_non_recursive_rules<alt_types>() || ... || false);
-    }
-
-    template <typename value_type>
-    [[nodiscard]] static consteval bool has_non_recursive_rules() noexcept {
-        using t_type = std::remove_cvref_t<value_type>;
-        if constexpr (is_ruvia_boxed_array<t_type> || is_model_span<t_type>) {
-            return contains_model<typename t_type::value_type>();
-        } else if constexpr (is_model<t_type>) {
-            return std::tuple_size_v<typename t_type::ruvia_model_validators_type> > 0 || schema_has_non_recursive_rules(typename t_type::ruvia_model_schema_type{});
-        } else if constexpr (is_tagged_variant<t_type>) {
-            return list_has_non_recursive_rules(typename tagged_variant_traits<t_type>::alternatives_type{});
-        } else if constexpr (is_ruvia_array<t_type> || is_ruvia_map<t_type>) {
-            return has_non_recursive_rules<typename ruvia_container_element_type<t_type>::type>();
-        } else {
-            return false;
-        }
-    }
-
-    template <typename value_type>
-    [[nodiscard]] static bool validate_value(const value_type& value, validator& validator_value, bool allow_model_validators = true) {
-        model_issue_sink sink(validator_value);
+    [[nodiscard]] static bool finish(value_type& value, std::vector<validation_issue>& issues) {
         const model_path root;
-        const bool struct_ok = validate_value_structure(value, root, sink);
-        if constexpr (has_non_recursive_rules<value_type>()) {
-            validate_nested_field_rules(value, root, sink, allow_model_validators);
-        }
-        return struct_ok;
+        model_issue_sink sink(&issues, nullptr, root);
+        return finish(value, sink, issues.empty());
     }
 
     template <typename value_type>
-    [[nodiscard]] static bool value_rules_valid(const value_type& value) {
-        if constexpr (!has_non_recursive_rules<value_type>()) {
-            return true;
-        } else {
-            bool valid = true;
-            const model_path root;
-            auto sink = model_issue_sink_access::boolean_sink(valid, root);
-            validate_nested_field_rules(value, root, sink, true);
-            return valid;
-        }
-    }
-
-    template <typename value_type>
-    [[nodiscard]] static bool value_structure_valid(const value_type& value) {
-        return value_structure_valid_impl<false>(value);
+    [[nodiscard]] static bool finish(value_type& value) {
+        const model_path root;
+        bool valid = true;
+        model_issue_sink sink(nullptr, &valid, root);
+        return finish(value, sink, true) && valid;
     }
 
 private:
-    template <bool require_guaranteed, typename model_type>
-    [[nodiscard]] static bool structure_valid_impl(const model_type& model) {
-        bool valid = true;
-        visit_model_fields(model, [&](const auto&, const auto& slot) {
-            using slot_type = std::remove_cvref_t<decltype(slot)>;
-            if constexpr (slot_type::required || (require_guaranteed && slot_type::guaranteed_value)) {
-                if (!slot.has_value() && !(slot_type::nullable && slot.is_null())) {
-                    valid = false;
-                    return;
-                }
-            }
-            if constexpr (contains_model<typename slot_type::value_type>()) {
-                if (slot.has_value() && !value_structure_valid_impl<require_guaranteed>(*slot.value())) {
-                    valid = false;
-                }
-            }
-        });
-        return valid;
-    }
-
-    template <bool require_guaranteed, typename value_type>
-    [[nodiscard]] static bool value_structure_valid_impl(const value_type& value) {
-        using t_type = std::remove_cvref_t<value_type>;
-        if constexpr (is_model<t_type>) {
-            return structure_valid_impl<require_guaranteed>(value);
-        } else if constexpr (is_tagged_variant<t_type>) {
-            return value.visit([](const auto& alt) {
-                return structure_valid_impl<require_guaranteed>(alt);
-            });
-        } else if constexpr (is_model_sequence<t_type>) {
-            using element_type = typename t_type::value_type;
-            if constexpr (contains_model<element_type>()) {
-                for (const auto& element : value) {
-                    if (!value_structure_valid_impl<require_guaranteed>(element)) {
-                        return false;
-                    }
-                }
-            }
-            return true;
-        } else if constexpr (is_ruvia_map<t_type>) {
-            using element_type = typename t_type::mapped_type;
-            if constexpr (contains_model<element_type>()) {
-                for (const auto& entry : value) {
-                    if (!value_structure_valid_impl<require_guaranteed>(entry.value_)) {
-                        return false;
-                    }
-                }
-            }
-            return true;
-        } else {
-            return true;
+    // Structural diagnostics may augment decoding errors. No application callback
+    // runs until the complete input, including siblings and quotas, was accepted.
+    template <typename value_type>
+    [[nodiscard]] static bool finish(value_type& value, model_issue_sink& sink, bool decoded) {
+        const model_path root;
+        if (!walk<model_property::required_fields>(std::as_const(value), root, sink) || !decoded) {
+            return false;
         }
+        if (!walk<model_property::defaults>(value, root, sink)) {
+            return false;
+        }
+        (void)walk<model_property::rules>(std::as_const(value), root, sink);
+        return true;
     }
 
-    template <typename model_type, typename sink_type>
-    [[nodiscard]] static bool validate_structure(const model_type& model_value, const model_path& prefix, sink_type& sink) {
-        bool valid = true;
-        visit_model_fields(model_value, [&](const auto&, const auto& slot) {
-            using slot_type = std::remove_cvref_t<decltype(slot)>;
-            if constexpr (slot_type::required) {
-                if (!slot.has_value() && !(slot_type::nullable && slot.is_null())) {
-                    if (!slot.is_present()) {
-                        const model_path path(prefix, slot.wire_name());
-                        sink.add_at_path(path, "required", "is required");
+    // Rules report through the sink. Their return value instead propagates
+    // whether a model-level callback can safely read every guaranteed field.
+    template <model_property phase, bool check_access, typename value_type>
+    static constexpr bool participates = contains_model_property<phase, value_type> ||
+        (check_access && (contains_model_property<model_property::required_fields, value_type> || contains_model_property<model_property::defaults, value_type>));
+
+    template <model_property phase, bool check_access = false, typename value_type>
+    [[nodiscard]] static bool walk(value_type& value, const model_path& path, model_issue_sink& sink) {
+        using type = std::remove_cvref_t<value_type>;
+        if constexpr (!participates<phase, check_access, type>) {
+            return true;
+        } else if constexpr (is_model<type>) {
+            return visit_fields<phase, check_access>(value, path, sink);
+        } else if constexpr (is_tagged_variant<type>) {
+            return value.visit([&](auto& alternative) {
+                return walk<phase, check_access>(alternative, path, sink);
+            });
+        } else if constexpr (is_optional_v<type>) {
+            return !value || walk<phase, check_access>(*value, path, sink);
+        } else {
+            bool valid = true;
+            if constexpr (is_ruvia_map<type>) {
+                for (auto& entry : value) {
+                    if (!walk<phase, check_access>(entry.value_, model_path(path, entry.key_.view()), sink)) {
+                        valid = false;
                     }
-                    valid = false;
-                    return;
                 }
-            }
-            if constexpr (contains_model<typename slot_type::value_type>()) {
-                if (slot.has_value()) {
-                    const model_path path(prefix, slot.wire_name());
-                    if (!validate_value_structure(*slot.value(), path, sink)) {
+            } else {
+                static_assert(is_model_sequence<type>);
+                std::size_t index = 0;
+                for (auto& element : value) {
+                    if (!walk<phase, check_access>(element, model_path(path, index++), sink)) {
                         valid = false;
                     }
                 }
             }
-        });
-        return valid;
-    }
-
-    template <typename model_type, typename sink_type>
-    static void validate_field_rules(const model_type& model_value, const model_path& prefix, sink_type& sink, bool allow_model_validators) {
-        visit_model_fields(model_value, [&](const auto& descriptor, const auto& slot) {
-            using descriptor_type = std::remove_cvref_t<decltype(descriptor)>;
-            using value_type = typename descriptor_type::value_type;
-            if constexpr (descriptor_type::has_field_rules || has_non_recursive_rules<value_type>()) {
-                const model_path path(prefix, slot.wire_name());
-                if constexpr (descriptor_type::has_field_rules) {
-                    typename descriptor_type::rules_type{}.validate(slot.has_value(), slot.value(), path, sink);
-                }
-                if constexpr (has_non_recursive_rules<value_type>()) {
-                    if (slot.has_value()) {
-                        validate_nested_field_rules(*slot.value(), path, sink, allow_model_validators);
-                    }
-                }
-            }
-        });
-        if constexpr (std::tuple_size_v<typename std::remove_cvref_t<model_type>::ruvia_model_validators_type> > 0) {
-            if (allow_model_validators && structure_valid_impl<true>(model_value)) {
-                run_model_level_validators(model_value, prefix, sink, model_access::model_validators<model_type>());
-            }
+            return valid;
         }
     }
 
-    template <typename value_type, typename sink_type>
-    [[nodiscard]] static bool validate_value_structure(const value_type& value, const model_path& path, sink_type& sink) {
-        using t_type = std::remove_cvref_t<value_type>;
-        if constexpr (is_model<t_type>) {
-            return validate_structure(value, path, sink);
-        } else if constexpr (is_tagged_variant<t_type>) {
-            return value.visit([&](const auto& alt) {
-                return validate_structure(alt, path, sink);
-            });
-        } else if constexpr (is_model_sequence<t_type>) {
-            using element_type = typename t_type::value_type;
-            bool valid = true;
-            if constexpr (is_optional_v<element_type>) {
-                using inner_type = typename is_optional_type<element_type>::value_type;
-                if constexpr (contains_model<inner_type>()) {
-                    std::size_t index = 0;
-                    for (const auto& element : value) {
-                        const model_path item_path(path, index++);
-                        if (element && !validate_value_structure(*element, item_path, sink)) {
+    template <model_property phase, bool check_access, typename model_type>
+    [[nodiscard]] static bool visit_fields(model_type& value, const model_path& prefix, model_issue_sink& sink) {
+        constexpr bool has_validators = std::tuple_size_v<typename std::remove_cvref_t<model_type>::ruvia_model_validators_type> != 0;
+        constexpr bool require_ready = phase == model_property::rules && (check_access || has_validators);
+        bool valid = true;
+        visit_model_fields(value, [&](const auto& descriptor, auto& slot) {
+            using field = std::remove_cvref_t<decltype(descriptor)>;
+            using child = typename field::value_type;
+            if constexpr (phase == model_property::required_fields && field::required) {
+                if (!slot.has_value() && !slot.is_null()) {
+                    if (!slot.is_present()) {
+                        sink.add_at_path(model_path(prefix, slot.wire_name()), "required", "is required");
+                    }
+                    valid = false;
+                    return;
+                }
+            }
+            if constexpr (phase == model_property::defaults && field::options_type::has_default) {
+                if (!slot.is_present()) {
+                    slot.apply_default();
+                    // A provider returns an existing value, not more wire input.
+                    // Check its required fields without expanding recursive defaults.
+                    if constexpr (contains_model_property<model_property::required_fields, child>) {
+                        if (slot.has_value() && !walk<model_property::required_fields>(*slot.value(), model_path(prefix, slot.wire_name()), sink)) {
                             valid = false;
                         }
                     }
+                    return;
                 }
-            } else if constexpr (contains_model<element_type>()) {
-                std::size_t index = 0;
-                for (const auto& element : value) {
-                    const model_path item_path(path, index++);
-                    if (!validate_value_structure(element, item_path, sink)) {
+            }
+            if constexpr (require_ready && (field::required || field::guaranteed_value)) {
+                if (!slot.has_value() && !slot.is_null()) {
+                    valid = false;
+                }
+            }
+            constexpr bool check_field = phase == model_property::rules && field::has_field_rules;
+            constexpr bool descend = participates<phase, require_ready, child>;
+            if constexpr (check_field || descend) {
+                if (!slot.has_value()) {
+                    return;
+                }
+                const model_path path(prefix, slot.wire_name());
+                if constexpr (check_field) {
+                    typename field::rules_type{}.validate(*slot.value(), path, sink);
+                }
+                if constexpr (descend) {
+                    if (!walk<phase, require_ready>(slot.stored_value(), path, sink)) {
                         valid = false;
                     }
                 }
             }
-            return valid;
-        } else if constexpr (is_ruvia_map<t_type>) {
-            using element_type = typename t_type::mapped_type;
-            bool valid = true;
-            if constexpr (contains_model<element_type>()) {
-                for (const auto& entry : value) {
-                    const model_path entry_path(path, entry.key_.view());
-                    if (!validate_value_structure(entry.value_, entry_path, sink)) {
-                        valid = false;
-                    }
-                }
-            }
-            return valid;
-        } else {
-            return true;
-        }
-    }
-
-    template <typename value_type, typename sink_type>
-    static void validate_nested_field_rules(const value_type& value, const model_path& path, sink_type& sink, bool allow_model_validators) {
-        if constexpr (!has_non_recursive_rules<value_type>()) {
-            return;
-        } else {
-            using t_type = std::remove_cvref_t<value_type>;
-            if constexpr (is_model<t_type>) {
-                validate_field_rules(value, path, sink, allow_model_validators);
-            } else if constexpr (is_tagged_variant<t_type>) {
-                value.visit([&](const auto& alt) {
-                    validate_field_rules(alt, path, sink, allow_model_validators);
-                });
-            } else if constexpr (is_model_sequence<t_type>) {
-                using element_type = typename t_type::value_type;
-                if constexpr (is_optional_v<element_type>) {
-                    using inner_type = typename is_optional_type<element_type>::value_type;
-                    if constexpr (has_non_recursive_rules<inner_type>()) {
-                        std::size_t index = 0;
-                        for (const auto& element : value) {
-                            const model_path item_path(path, index++);
-                            if (element) {
-                                validate_nested_field_rules(*element, item_path, sink, allow_model_validators);
-                            }
-                        }
-                    }
-                } else if constexpr (has_non_recursive_rules<element_type>()) {
-                    std::size_t index = 0;
-                    for (const auto& element : value) {
-                        const model_path item_path(path, index++);
-                        validate_nested_field_rules(element, item_path, sink, allow_model_validators);
-                    }
-                }
-            } else if constexpr (is_ruvia_map<t_type>) {
-                using element_type = typename t_type::mapped_type;
-                if constexpr (has_non_recursive_rules<element_type>()) {
-                    for (const auto& entry : value) {
-                        const model_path entry_path(path, entry.key_.view());
-                        validate_nested_field_rules(entry.value_, entry_path, sink, allow_model_validators);
-                    }
-                }
+        });
+        if constexpr (phase == model_property::rules && has_validators) {
+            if (valid) {
+                run_model_level_validators(value, prefix, sink, model_access::model_validators<model_type>());
             }
         }
+        return valid;
     }
 };
-
-}  // namespace ruvia::detail
-
-namespace ruvia::detail {
 
 template <typename... option_types>
 class model_options final {
@@ -728,16 +586,6 @@ public:
         return contains_option<::ruvia::field_omit_empty>();
     }
 
-    [[nodiscard]] static constexpr bool matches_alias(std::string_view key, bool case_insensitive = false) noexcept {
-        if constexpr (sizeof...(option_types) != 0) {
-            return (match_one_alias<option_types>(key, case_insensitive) || ...);
-        } else {
-            (void)key;
-            (void)case_insensitive;
-            return false;
-        }
-    }
-
     template <typename visitor_type>
     static constexpr void for_each_alias(visitor_type&& visitor) {
         if constexpr (sizeof...(option_types) != 0) {
@@ -769,18 +617,6 @@ private:
     template <typename option_type>
     [[nodiscard]] static constexpr bool contains_option() noexcept {
         return (std::is_same_v<std::remove_cvref_t<option_types>, option_type> || ... || false);
-    }
-
-    template <typename option_type>
-    [[nodiscard]] static constexpr bool match_one_alias(std::string_view key, bool case_insensitive) noexcept {
-        if constexpr (is_alias_option<option_type>()) {
-            for (const auto alias : option_type::names) {
-                if (case_insensitive ? http_ascii_equals_ignore_case(key, alias) : (key == alias)) {
-                    return true;
-                }
-            }
-        }
-        return false;
     }
 
     template <typename option_type, typename visitor_type>
@@ -884,16 +720,16 @@ struct model_bitsets<0> final {
 template <typename field_value_type, bool is_required, typename options_type, fixed_string wire_name_value>
 class model_field final {
     static_assert(std::is_empty_v<options_type>, "model field options must be stateless metadata");
-    static_assert(is_valid_utf8(wire_name_value.view()), "Ruvia model wire names must be well-formed UTF-8");
     static_assert(!(is_required && options_type::has_default), "RUVIA_DEFAULT applies only to a missing optional field; declare it with RUVIA_OPTIONAL_FIELD");
     static_assert(!options_type::stringify_int64 || std::is_same_v<field_value_type, std::int64_t> || std::is_same_v<field_value_type, std::uint64_t>, "RUVIA_STRINGIFY_INT64 requires std::int64_t or std::uint64_t");
     static_assert(!options_type::decimal_number || detail::is_ruvia_decimal<field_value_type>, "RUVIA_DECIMAL_NUMBER requires ruvia::decimal");
     static_assert(!options_type::has_bytes_codec || detail::is_ruvia_bytes<field_value_type> || [] {
         if constexpr (detail::is_ruvia_array<field_value_type> || detail::is_model_span<field_value_type>) {
-            return detail::is_ruvia_bytes<typename field_value_type::value_type>;
+            using element = typename field_value_type::value_type;
+            return detail::is_ruvia_bytes<element> || std::same_as<element, std::optional<std::vector<std::byte>>>;
         }
         return false;
-    }(), "RUVIA_BYTES_* requires std::vector<std::byte>, model_array<std::vector<std::byte>> or a span of const std::vector<std::byte>");
+    }(), "RUVIA_BYTES_* requires std::vector<std::byte>, an array of (possibly nullable) std::vector<std::byte> or a span of const std::vector<std::byte>");
 
 public:
     using value_type = field_value_type;
@@ -928,13 +764,6 @@ public:
 
     [[nodiscard]] static constexpr std::string_view wire_name() noexcept {
         return wire_name_value.view();
-    }
-
-    [[nodiscard]] static constexpr bool matches_wire_or_alias(std::string_view key, bool case_insensitive = false) noexcept {
-        if (case_insensitive ? http_ascii_equals_ignore_case(key, wire_name_value.view()) : (key == wire_name_value.view())) {
-            return true;
-        }
-        return options_type::matches_alias(key, case_insensitive);
     }
 
     [[nodiscard]] static constexpr bool emit_null() noexcept {
@@ -997,10 +826,6 @@ public:
         return field_type::wire_name();
     }
 
-    [[nodiscard]] static constexpr bool matches_wire_or_alias(std::string_view key, bool case_insensitive = false) noexcept {
-        return field_type::matches_wire_or_alias(key, case_insensitive);
-    }
-
     [[nodiscard]] bool is_present() const noexcept {
         return bitsets_.present_[field_index];
     }
@@ -1031,17 +856,10 @@ public:
     void value() const&& = delete;
 
     [[nodiscard]] const value_type& direct_value() const& {
-        if constexpr (raw_storage) {
-            if (!has_value()) {
-                throw std::logic_error("model field has no value");
-            }
-            return field_.value_;
-        } else {
-            if (!field_.value_) {
-                throw std::logic_error("model field has no value");
-            }
-            return *field_.value_;
+        if (!has_value()) {
+            throw std::logic_error("model field has no value");
         }
+        return stored_value();
     }
     void direct_value() const&& = delete;
 
@@ -1123,25 +941,11 @@ public:
         return field_type::omit_empty();
     }
 
-    void mark_present() noexcept
-        requires(!is_const)
-    {
-        bitsets_.present_[field_index] = true;
-    }
-
     void mark_present_without_value() noexcept
         requires(!is_const)
     {
         bitsets_.present_[field_index] = true;
         reset_value();
-    }
-
-    void mark_null() noexcept
-        requires(!is_const && nullable)
-    {
-        bitsets_.present_[field_index] = true;
-        bitsets_.dirty_[field_index] = true;
-        assign_null();
     }
 
     void emplace_parsed(value_type&& parsed) noexcept(raw_storage ? std::is_nothrow_move_assignable_v<value_type> : std::is_nothrow_move_constructible_v<value_type>)
@@ -1153,6 +957,17 @@ public:
     }
 
 private:
+    friend struct detail::model_validation_access;
+
+    // Precondition: has_value(). Traversal must not change presence or dirty bits.
+    [[nodiscard]] decltype(auto) stored_value() const& noexcept {
+        if constexpr (raw_storage) {
+            return (field_.value_);
+        } else {
+            return *field_.value_;
+        }
+    }
+
     template <bool track_presence, typename input_type>
     void assign_impl(input_type&& input) {
         if constexpr (std::is_null_pointer_v<std::remove_cvref_t<input_type>>) {
@@ -1522,36 +1337,99 @@ template <typename... descriptor_types>
     return fixed_names_distinct(names);
 }
 
-template <naming_convention model_naming, typename... descriptor_types>
-[[nodiscard]] consteval bool unique_model_wire_and_alias_names() {
-    std::size_t total = 0;
-    ((total += 1, descriptor_types::options_type::for_each_alias([&total](std::string_view) {
-        ++total;
-    })),
-        ...);
-    std::vector<std::string_view> all;
-    all.reserve(total);
-    bool valid_utf8 = true;
-    ((all.push_back(descriptor_types::template effective_wire_name_value<model_naming>.view()),
-         descriptor_types::options_type::for_each_alias([&](std::string_view alias) {
-        if (alias.empty() || !is_valid_utf8(alias)) {
-            valid_utf8 = false;
+// Compilation and lookup use the same probe sequence and equality. Only
+// headers fold ASCII, and equivalent spellings must still select one slot.
+template <bool fold_case, std::size_t capacity>
+class model_wire_index final {
+    struct bucket final {
+        std::string_view key_{};
+        std::uint32_t tag_{};
+        std::uint32_t slot_{};
+    };
+
+    [[nodiscard]] static constexpr std::uint64_t hash(std::string_view key) noexcept {
+        const auto n = key.size();
+        if (n == 0) {
+            return 0;
         }
-        all.push_back(alias);
-    })),
-        ...);
-    if (!valid_utf8) {
-        return false;
+        const auto byte = [key](std::size_t i) -> std::uint64_t {
+            const auto ch = static_cast<unsigned char>(key[i]);
+            return fold_case ? http_ascii_to_lower(ch) : ch;
+        };
+        std::uint64_t x = (static_cast<std::uint64_t>(n) << 40) | (byte(0) << 32) | (byte(n / 2) << 24) |
+            (byte((n - 1) / 2) << 16) | (byte(n > 1 ? n - 2 : 0) << 8) | byte(n - 1);
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccdULL;
+        return x ^ (x >> 33);
     }
-    for (std::size_t left = 0; left < all.size(); ++left) {
-        for (std::size_t right = left + 1; right < all.size(); ++right) {
-            if (all[left] == all[right]) {
-                return false;
+
+    [[nodiscard]] constexpr std::size_t probe(std::string_view key, std::uint64_t hash_value) const noexcept {
+        constexpr auto mask = capacity - 1;
+        auto i = static_cast<std::size_t>(hash_value) & mask;
+        while (!buckets_[i].key_.empty()) {
+            const auto& entry = buckets_[i];
+            if (entry.tag_ == static_cast<std::uint32_t>(hash_value >> 32) &&
+                (fold_case ? http_ascii_equals_ignore_case(entry.key_, key) : entry.key_ == key)) {
+                break;
             }
+            i = (i + 1) & mask;
+        }
+        return i;
+    }
+
+    std::array<bucket, capacity> buckets_{};
+
+public:
+    bool valid_{true};
+
+    constexpr void insert(std::string_view key, std::uint32_t slot) noexcept {
+        if (key.empty() || !is_valid_utf8(key)) {
+            valid_ = false;
+            return;
+        }
+        const auto h = hash(key);
+        auto& entry = buckets_[probe(key, h)];
+        if (entry.key_.empty()) {
+            entry = {key, static_cast<std::uint32_t>(h >> 32), slot};
+        } else if (!fold_case || entry.slot_ != slot) {
+            valid_ = false;
         }
     }
-    return true;
-}
+
+    [[nodiscard]] constexpr std::optional<std::size_t> find(std::string_view key) const noexcept {
+        const auto& entry = buckets_[probe(key, hash(key))];
+        if (entry.key_.empty()) {
+            return std::nullopt;
+        }
+        return entry.slot_;
+    }
+};
+
+template <naming_convention naming, typename schema_type, bool fold_case = false>
+inline constexpr auto model_wire_names = []<typename... fields>(model_schema<fields...>) {
+    constexpr auto count = [] {
+        std::size_t total = sizeof...(fields);
+        (fields::options_type::for_each_alias([&total](std::string_view) {
+            ++total;
+        }),
+            ...);
+        return total;
+    }();
+    model_wire_index<fold_case, std::bit_ceil(2 * count)> index;
+    std::uint32_t slot = 0;
+    (([&] {
+        index.insert(fields::template effective_wire_name_value<naming>.view(), slot);
+        fields::options_type::for_each_alias([&](std::string_view alias) {
+            index.insert(alias, slot);
+        });
+        ++slot;
+    }()),
+        ...);
+    return index;
+}(schema_type{});
+
+template <typename model_type, bool fold_case = false>
+inline constexpr const auto& model_wire_names_for = model_wire_names<model_type::ruvia_model_naming, typename model_type::ruvia_model_schema_type, fold_case>;
 
 template <naming_convention model_naming, typename... descriptor_types>
 class model_storage final {
@@ -1560,12 +1438,11 @@ class model_storage final {
 
 public:
     static constexpr bool has_initial = (descriptor_types::options_type::has_initial || ... || false);
-    static constexpr bool has_default = (descriptor_types::options_type::has_default || ... || false);
 
-    model_storage() noexcept(std::is_nothrow_default_constructible_v<field_tuple>) {
-        static_assert(unique_model_field_names<descriptor_types...>(), "Ruvia model source field names must be unique");
-        static_assert(unique_model_wire_and_alias_names<model_naming, descriptor_types...>(), "Ruvia model wire and alias names must be unique and well-formed UTF-8");
-    }
+    static_assert(unique_model_field_names<descriptor_types...>(), "Ruvia model source field names must be unique");
+    static_assert(model_wire_names<model_naming, model_schema<descriptor_types...>>.valid_, "Ruvia model wire names and aliases must be non-empty, unique and well-formed UTF-8");
+
+    model_storage() = default;
 
     model_storage(const model_storage&) = delete;
     model_storage& operator=(const model_storage&) = delete;
@@ -2129,18 +2006,10 @@ namespace detail {
 [[nodiscard]] model_parse_error make_model_validation_error(bool structure_valid, std::vector<validation_issue>&& issues);
 
 template <typename t_type>
-[[nodiscard]] tl::expected<t_type, model_parse_error> finish_model_parse(t_type&& value, std::vector<validation_issue>&& parse_issues = {}, bool force_invalid_format = false) {
-    validator checks;
-    const bool allow_model_validators = !force_invalid_format && parse_issues.empty();
-    bool structure_valid = allow_model_validators;
-    if constexpr (model_validation_access::contains_model<t_type>()) {
-        if (!model_validation_access::validate_value(value, checks, allow_model_validators)) {
-            structure_valid = false;
-        }
-    }
-    model_validation_access::prepend_issues(checks, std::move(parse_issues));
-    if (!checks.ok()) {
-        return tl::unexpected(make_model_validation_error(structure_valid, std::move(checks).take_issues()));
+[[nodiscard]] tl::expected<t_type, model_parse_error> finish_model_parse(t_type&& value, std::vector<validation_issue>&& issues) {
+    const bool structure_valid = model_validation_access::finish(value, issues);
+    if (!structure_valid || !issues.empty()) {
+        return tl::unexpected(make_model_validation_error(structure_valid, std::move(issues)));
     }
     return std::move(value);
 }
