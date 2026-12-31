@@ -411,6 +411,27 @@ TEST(Ruvia, http2_trailers_across_head_streaming_interleaved_and_rejected_connec
         EXPECT_TRUE(clog.responses_[0].stream_ended_ && std::ranges::empty(header_field_values(clog.responses_[0].head_.headers(), "trailer")));
         EXPECT_EQ(clog.ends_[0].semantics_, ruvia::http_message_content_semantics::metadata_only);
     }
+    // A rejected duplicate ETag must not end the stream or enqueue a trailer.
+    {
+        http2_pair peers;
+        const auto id = peers.send_request();
+        drain_events(peers.server_);
+        ruvia::http_response response;
+        response.header("ETag", "\"head\"");
+        ASSERT_TRUE(peers.server_.submit_streaming_response_head(id, std::move(response)).has_value());
+        peers.to_client();
+        ASSERT_EQ(drain_log(peers.client_).sequence_, "H");
+        constexpr std::array duplicate{ruvia::http_header_view{"eTaG", "\"tail\""}};
+        EXPECT_EQ(peers.server_.finish_response(id, ruvia::validate_http_response_trailers(duplicate)), ruvia::http_finish_status::invalid_message);
+        EXPECT_FALSE(peers.server_.wants_write());
+        constexpr std::array replacement{ruvia::http_header_view{"X-Final", "ok"}};
+        ASSERT_EQ(peers.server_.finish_response(id, ruvia::validate_http_response_trailers(replacement)), ruvia::http_finish_status::accepted);
+        peers.to_client();
+        const auto received = drain_log(peers.client_);
+        ASSERT_EQ(received.sequence_, "E");
+        ASSERT_EQ(received.ends_[0].trailers_.size(), 1U);
+        EXPECT_EQ(received.ends_[0].trailers_.front().name(), "x-final");
+    }
     // 2. Bidirectional streaming trailers for both nonempty and zero-length messages.
     for (const std::string_view body : {"abc", ""}) {
         http2_pair peers;

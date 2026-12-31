@@ -161,30 +161,91 @@ void require_appendable_header(std::uint32_t bit) {
 
 }  // namespace
 
-bool has_http_response_challenge(const http_response_headers& headers, std::string_view name) noexcept {
-    // A challenge starts with an auth-scheme, optionally followed by SP
-    // and scheme data. A bare auth-param is not a challenge (RFC 9110 §11.3).
+bool has_http_response_challenge(const http_response_headers& headers, std::string_view name) {
+    // RFC 9110 §§11.2–11.3, 11.6.1: commas can separate either challenges
+    // or parameters of the same challenge, even across field lines.
+    http_header_descriptor_storage<std::string_view, 8> parameters;
+    const auto unique_parameters = [&parameters]() {
+        auto names = parameters.mutable_view();
+        if (names.size() < 2) {
+            return true;
+        }
+        std::ranges::sort(names, [](std::string_view left, std::string_view right) noexcept {
+            return std::ranges::lexicographical_compare(left, right, {}, http_ascii_to_lower, http_ascii_to_lower);
+        });
+        return std::ranges::adjacent_find(names, http_ascii_equals_ignore_case) == names.end();
+    };
+    bool found = false;
     for (const auto& header : headers) {
         if (!http_ascii_equals_ignore_case(header.name(), name)) {
             continue;
         }
-        const auto challenge = http_find_header_token(header.value(), [](std::string_view member) noexcept {
+        const auto status = http_visit_list_members(header.value(), http_field_list_role::sender, [&](std::string_view member) {
             const auto size = http_token_prefix_size(member);
-            if (size == member.size()) {
-                return true;
+            if (size == 0) {
+                return http_field_list_parse_status::malformed;
             }
-            if (size == 0 || member[size] != ' ') {
-                return false;
+            if (size == member.size() || member[size] == ' ') {
+                if (!unique_parameters()) {
+                    return http_field_list_parse_status::malformed;
+                }
+                parameters.clear();
+                found = true;
+                if (size == member.size()) {
+                    return http_field_list_parse_status::ok;
+                }
+                member.remove_prefix(member.find_first_not_of(' ', size));
+                if (is_valid_http_token68(member)) {
+                    return http_field_list_parse_status::ok;
+                }
+            } else if (parameters.size() == 0) {
+                // Neither a bare scheme nor token68 can take more parameters.
+                return http_field_list_parse_status::malformed;
             }
-            // Whitespace before '=' still denotes an auth-param, not a scheme.
-            const auto data = member.find_first_not_of(' ', size);
-            return data != std::string_view::npos && member[data] != '=';
+            // Generators must not include BWS around '=' (§5.6.3).
+            const auto equals = member.find('=');
+            if (equals == std::string_view::npos || !is_valid_http_header_name(member.substr(0, equals)) || !is_http_token_or_quoted_string(member.substr(equals + 1))) {
+                return http_field_list_parse_status::malformed;
+            }
+            parameters.append(member.substr(0, equals));
+            return http_field_list_parse_status::ok;
         });
-        if (!challenge.empty()) {
-            return true;
+        if (status != http_field_list_parse_status::ok) {
+            return false;
         }
     }
-    return false;
+    return found && unique_parameters();
+}
+
+bool valid_http_response_lists(const http_response_headers& headers) noexcept {
+    // RFC 9110 §§5.2, 5.6.1.1: an empty Allow or Trailer line is valid
+    // on its own, not as an empty member of the combined field value.
+    std::uint32_t seen = 0;
+    std::uint32_t empty = 0;
+    for (const auto& header : headers) {
+        const auto bit = http_response_header_access::known_bit(header);
+        if (bit != response_header_allow && bit != response_header_trailer) {
+            continue;
+        }
+        const auto value = header.value();
+        if (value.empty()) {
+            empty |= bit;
+        }
+        if ((seen & empty & bit) != 0) {
+            return false;
+        }
+        seen |= bit;
+        // Trailer names were checked on insertion. Allow is #method (§10.2.1).
+        if (bit == response_header_allow && !value.empty()) {
+            const auto status = http_visit_token_list(value, http_field_list_role::sender, [](std::string_view) noexcept {
+                return true;
+            });
+            if (status != http_field_list_parse_status::ok) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 }  // namespace ruvia::detail
@@ -1383,7 +1444,9 @@ bool http_connection_option_conflicts_with_managed_field(std::string_view option
     const auto& field = classify_http_field_name(option);
     switch (field.kind_) {
         case http_field_kind::other:
-            if (http_ascii_equals_ignore_case(option, "X-Forwarded-Host")) {
+            // End-to-end representation metadata and origin authentication
+            // cannot be nominated for removal (RFC 9110 §§7.6.1, 8, 11.6).
+            if (http_ascii_equals_ignore_case(option, "X-Forwarded-Host") || http_ascii_equals_ignore_case(option, "Content-Language") || http_ascii_equals_ignore_case(option, "Content-Location") || http_ascii_equals_ignore_case(option, "WWW-Authenticate") || http_ascii_equals_ignore_case(option, "Authentication-Info")) {
                 return true;
             }
             break;

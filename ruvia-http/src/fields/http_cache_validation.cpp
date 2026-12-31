@@ -457,7 +457,8 @@ http_cache_validator_match match_http_cache_validators(const http_header_range_v
         const auto validated = detail::parse_http_date_fields(validating.modified_.value_, rfc850_reference, detail::http_date_case::ascii_insensitive);
         // RFC 9111 §4.3.4: use a weak tag match only in the absence of
         // a strong validator. A shared strong date can also introduce a tag.
-        if (has_etag && (!validated || !is_strong_cache_last_modified(validating, *validated, rfc850_reference))) {
+        const bool strong_date = validated && is_strong_cache_last_modified(validating, *validated, rfc850_reference);
+        if (has_etag && !strong_date) {
             return tag_match;
         }
         const auto modified = detail::parse_http_date_fields(cached.modified_.value_, rfc850_reference, detail::http_date_case::ascii_insensitive);
@@ -467,7 +468,9 @@ http_cache_validator_match match_http_cache_validators(const http_header_range_v
         if (is_strong_cache_last_modified(cached, *modified, rfc850_reference)) {
             return http_cache_validator_match::strong;
         }
-        return has_etag ? http_cache_validator_match::none : http_cache_validator_match::weak;
+        // A strong validator in the 304 cannot fall back to a weak stored
+        // match, even when neither response carries an ETag.
+        return strong_date ? http_cache_validator_match::none : http_cache_validator_match::weak;
     }
     return !has_etag && cached.etag_.status_ == unique_lookup_status::absent && cached.modified_.status_ == unique_lookup_status::absent ? http_cache_validator_match::unvalidated : tag_match;
 }

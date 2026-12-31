@@ -463,7 +463,9 @@ tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_u
     if (!http1_request_offers_upgrade(request)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
-    if (detail::http_response_body_access::body(response).has_representation() || detail::response_has_known_header(response, detail::response_header_content_length | detail::response_header_transfer_encoding)) {
+    // A 101 ends at the head (RFC 9112 §6.3). Reject a trailer declaration
+    // before adding Upgrade fields or changing the response status.
+    if (detail::http_response_body_access::body(response).has_representation() || detail::response_has_known_header(response, detail::response_header_content_length | detail::response_header_transfer_encoding | detail::response_header_trailer)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     const auto http1_control_result = detail::http1_final_response_control_plan(response);
@@ -529,7 +531,7 @@ struct http1_interim_header_facts final {
 };
 
 [[nodiscard]] bool analyze_http1_fields(const http_interim_response_head& response, http1_interim_header_facts& facts) noexcept {
-    detail::http_interim_response_sender_validator validator;
+    detail::http_unframed_response_sender_validator validator;
     bool has_keep_alive = false;
     for (const auto& header : response.headers()) {
         const auto name = header.name();

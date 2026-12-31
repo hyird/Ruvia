@@ -272,6 +272,22 @@ TEST(Ruvia, http1_response_head_rejects_non_empty_trailer_without_chunked_framin
     EXPECT_NO_THROW((void)emit_stream(r, http1_message_framing::chunked()));
 }
 
+TEST(Ruvia, http1_response_combines_trailer_lines_before_commit) {
+    http_response response;
+    response.header("Trailer", "");
+    EXPECT_NE(emit_buffered(response).find("Trailer: \r\n"), std::string::npos);
+    for (const auto& [first, second] : {std::pair{"", "Digest"}, std::pair{"Digest", ""}, std::pair{"", ""}}) {
+        response.header("Trailer", first);
+        response.header("trailer", second, http_response_header_mode::append);
+        EXPECT_THROW((void)emit_stream(response, http1_message_framing::chunked()), std::invalid_argument);
+        EXPECT_EQ(ruvia::commit_http1_final_response(response, ruvia::http1_request_connection_plan::http11_close()), tl::unexpected(http_response_head_error::invalid_message));
+        EXPECT_FALSE(response.header("Connection"));
+    }
+    response.header("Trailer", "Digest");
+    response.header("Trailer", "X-Sum", http_response_header_mode::append);
+    EXPECT_NE(emit_stream(response, http1_message_framing::chunked()).find("Trailer: Digest\r\nTrailer: X-Sum\r\n"), std::string::npos);
+}
+
 TEST(Ruvia, http1_request_publishes_digest_trailer_lines_in_received_order) {
     constexpr std::string_view sha256 = "sha-256=:uU0nuZNNPgilLlLX2n2r+sSE7+N6U4DukIj3rOLvzek=:";
     constexpr std::string_view sha512 = "sha-512=:MJ7MSJwS1utMxA9QyQLytNDtd+5RGnx6m808qG1M2G+YndNbxf9JlnDaNCVbRbDP2DDoH2Bdz33FVC6TrpzXbw==:";
@@ -487,6 +503,42 @@ TEST(Ruvia, required_response_fields_are_checked_before_commit_and_on_emission) 
         EXPECT_EQ(ruvia::append_http1_response_head(response, out, plan), tl::unexpected(http_response_head_error::invalid_message));
         EXPECT_EQ(out.view().size(), size);
     }
+}
+
+TEST(Ruvia, required_response_fields_validate_combined_sender_lists) {
+    const auto connection = ruvia::http1_request_connection_plan::http11_close();
+    for (const auto status : {http_status::unauthorized, http_status::proxy_authentication_required}) {
+        const auto field = status == http_status::unauthorized ? "WWW-Authenticate" : "Proxy-Authenticate";
+        http_response response;
+        response.status(status);
+        for (const auto invalid : {"Basic ???", "Basic realm =auth", "Basic realm= auth", "Basic realm=\"unterminated", "Negotiate YWJj==, realm=extra", "Bearer, , Basic", "Bearer, Bad;scheme"}) {
+            response.header(field, invalid);
+            EXPECT_EQ(ruvia::commit_http1_final_response(response, connection), tl::unexpected(http_response_head_error::invalid_message)) << invalid;
+            EXPECT_FALSE(response.header("Connection"));
+        }
+        response.header(field, R"(Digest realm="one,two", nonce="a\"b")");
+        response.header(field, "REALM=other", http_response_header_mode::append);
+        EXPECT_THROW((void)emit_buffered(response), std::invalid_argument);
+        response.header(field, R"(Digest realm="one,two", nonce="a\"b")");
+        response.header(field, "stale=false, Basic realm=other, Negotiate   +/a==", http_response_header_mode::append);
+        const auto wire = emit_buffered(response);
+        EXPECT_NE(wire.find(R"(Digest realm="one,two", nonce="a\"b")"), std::string::npos);
+        EXPECT_NE(wire.find("stale=false, Basic realm=other, Negotiate   +/a==\r\n"), std::string::npos);
+    }
+
+    http_response response;
+    response.status(http_status::method_not_allowed);
+    for (const auto invalid : {"GET POST", "GET,", ",POST", "GET, ,HEAD", "GET, \"PATCH\""}) {
+        response.header("Allow", invalid);
+        EXPECT_THROW((void)emit_buffered(response), std::invalid_argument) << invalid;
+    }
+    response.header("Allow", "");
+    response.header("allow", "GET", http_response_header_mode::append);
+    EXPECT_EQ(ruvia::commit_http1_final_response(response, connection), tl::unexpected(http_response_head_error::invalid_message));
+    response.header("Allow", "GET, HEAD");
+    response.header("Allow", "PropFind", http_response_header_mode::append);
+    EXPECT_NE(emit_buffered(response).find("Allow: GET, HEAD\r\nAllow: PropFind\r\n"), std::string::npos);
+    EXPECT_THROW(response.header("Connection", "close, WWW-Authenticate"), std::invalid_argument);
 }
 
 TEST(Ruvia, http1_keep_alive_parameters_follow_the_committed_connection_option) {
@@ -963,7 +1015,7 @@ TEST(Ruvia, http1_connect_and_upgrade_head_preparation) {
     };
     r_body.body("payload");
     EXPECT_TRUE(refused(r_no_offer, "GET / HTTP/1.1\r\nHost: x\r\nUpgrade: echo\r\n\r\n") && refused(r_body, offer));
-    for (const auto& [k, v] : std::array<std::pair<std::string_view, std::string_view>, 6>{{{"Upgrade", "echo/2"}, {"Upgrade", "other, unoffered"}, {"Content-Length", "0"}, {"Transfer-Encoding", "chunked"}, {"Connection", "close"}, {"Keep-Alive", "timeout=5"}}}) {
+    for (const auto& [k, v] : std::array<std::pair<std::string_view, std::string_view>, 7>{{{"Upgrade", "echo/2"}, {"Upgrade", "other, unoffered"}, {"Content-Length", "0"}, {"Transfer-Encoding", "chunked"}, {"Trailer", "X-Checksum"}, {"Connection", "close"}, {"Keep-Alive", "timeout=5"}}}) {
         http_response r;
         r.header(k, v);
         EXPECT_TRUE(refused(r, offer)) << k << "=" << v;

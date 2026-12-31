@@ -88,7 +88,7 @@ public:
         if (headers.size() > max_http_header_fields || !section_size.add(":status", status)) {
             return false;
         }
-        http_interim_response_sender_validator validator;
+        http_unframed_response_sender_validator validator;
         binary_field_names names;
         for (const auto& field : headers) {
             const auto* classification = validator.validate(field.name(), field.value());
@@ -170,10 +170,11 @@ public:
         if (headers.size() > max_http_header_fields || !section_size.add(":status", "200") || (!subprotocol.empty() && !section_size.add("sec-websocket-protocol", subprotocol)) || (!extensions.empty() && !section_size.add("sec-websocket-extensions", extensions))) {
             return false;
         }
+        http_unframed_response_sender_validator validator;
         binary_field_names names;
         bool has_date = false;
         for (const auto& field : headers) {
-            const auto& classification = validate_websocket_response_header(field);
+            const auto& classification = validate_websocket_response_header(field, validator);
             if (!section_size.add(field.name(), field.value())) {
                 return false;
             }

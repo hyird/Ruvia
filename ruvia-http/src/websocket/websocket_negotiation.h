@@ -13,6 +13,8 @@
 // RFC 8441 / RFC 9220 Extended CONNECT path.
 namespace ruvia::detail {
 
+class http_unframed_response_sender_validator;
+
 [[nodiscard]] inline bool is_websocket_upgrade_protocol(const http_upgrade_protocol& protocol) noexcept {
     return http_upgrade_protocol_equals(protocol, {.name_ = "websocket", .version_ = {}});
 }
@@ -26,7 +28,7 @@ namespace ruvia::detail {
 
 [[nodiscard]] std::string_view choose_websocket_subprotocol(const websocket_subprotocol_set& offered, std::span<const std::string_view> supported) noexcept;
 [[nodiscard]] std::string_view choose_websocket_subprotocol(const http_request& request, std::span<const std::string_view> supported) noexcept;
-const http_field_classification& validate_websocket_response_header(const http_header_view& header);
+const http_field_classification& validate_websocket_response_header(const http_header_view& header, http_unframed_response_sender_validator& validator);
 [[nodiscard]] websocket_compression websocket_negotiate_permessage_deflate(const http_request& request, websocket_server_deflate_options config);
 
 // Request-side Sec-WebSocket-* field checks. A recipient (server) skips a

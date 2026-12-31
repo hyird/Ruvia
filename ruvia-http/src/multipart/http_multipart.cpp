@@ -349,6 +349,7 @@ multipart_parser::step_result_type multipart_parser::consume_headers() {
     }
     auto headers = buffer.substr(0, headers_end);
     std::optional<detail::mime_field> disposition;
+    std::optional<detail::mime_field> transfer_encoding;
     std::optional<std::string_view> content_type;
     bool folded_type = false;
     bool unfolded = false;
@@ -368,6 +369,12 @@ multipart_parser::step_result_type multipart_parser::consume_headers() {
                 return multipart_parse_error::invalid_content_disposition;
             }
             disposition = *field;
+        } else if (http_ascii_equals_ignore_case(field->name_, "Content-Transfer-Encoding")) {
+            // RFC 2045 §3 permits at most one encoding per entity.
+            if (transfer_encoding) {
+                return multipart_parse_error::invalid_part_headers;
+            }
+            transfer_encoding = *field;
         } else if (http_ascii_equals_ignore_case(field->name_, "Content-Type")) {
             if (content_type) {
                 return multipart_parse_error::invalid_part_headers;
@@ -383,8 +390,8 @@ multipart_parser::step_result_type multipart_parser::consume_headers() {
         return multipart_parse_error::invalid_content_disposition;
     }
 
-    // Retire the Content-Type view before unfolding Content-Disposition into
-    // the same scratch. A folded block never lends metadata to the result.
+    // Retire the Content-Type view before unfolding other fields into the
+    // same scratch. A folded block never lends metadata to the result.
     const bool borrowed_headers = std::holds_alternative<std::string_view>(input_) && !unfolded;
     if (!content_type || borrowed_headers) {
         current_content_type_ = content_type.value_or(std::string_view{});
@@ -397,6 +404,9 @@ multipart_parser::step_result_type multipart_parser::consume_headers() {
         current_content_type_ = std::exchange(current_headers_, {});
     } else {
         emplace_owned_multipart_text(current_content_type_, content_type->size()).assign(*content_type);
+    }
+    if (transfer_encoding && !detail::http_valid_mime_transfer_encoding(transfer_encoding->text(current_headers_))) {
+        return multipart_parse_error::invalid_part_headers;
     }
     const auto fields = detail::parse_multipart_disposition(disposition->text(current_headers_));
     if (!fields) {

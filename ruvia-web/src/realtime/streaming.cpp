@@ -473,6 +473,21 @@ void response_stream_state::mark_committed(http_response_stream_commit_plan plan
     }
 }
 
+void response_stream_state::record_etag() {
+    if (etag_seen_) {
+        throw std::invalid_argument("HTTP response ETag cannot occur in both headers and trailers");
+    }
+    etag_seen_ = true;
+}
+
+http_response_trailer_section response_stream_state::validate_trailers(std::span<const http_header_view> fields) {
+    const auto section = validate_http_response_trailers(fields);
+    if (section.has_etag()) {
+        record_etag();
+    }
+    return section;
+}
+
 void response_stream_state::validate_batch(std::span<const outbound_bytes> chunks) {
     ensure_body_allowed();
     if (remaining_) {

@@ -38,17 +38,24 @@ public:
         return fields_.empty();
     }
 
+    // An ETag cannot repeat an initial header (RFC 9110 §5.3).
+    [[nodiscard]] constexpr bool has_etag() const noexcept {
+        return has_etag_;
+    }
+
 private:
     friend http_response_trailer_section validate_http_response_trailers(std::span<const http_header_view> trailers RUVIA_LIFETIMEBOUND);
     friend void append_http1_response_trailers(std::string& output, const http_response_trailer_section& trailers);
     friend void append_http1_final_chunk(std::string& output, const http_response_trailer_section& trailers);
 
-    explicit http_response_trailer_section(std::span<const http_header_view> fields_value, std::size_t http1_field_bytes) noexcept :
+    http_response_trailer_section(std::span<const http_header_view> fields_value, std::uint32_t http1_field_bytes, bool has_etag) noexcept :
         fields_(fields_value),
-        http1_field_bytes_(http1_field_bytes) {}
+        http1_field_bytes_(http1_field_bytes),
+        has_etag_(has_etag) {}
 
     std::span<const http_header_view> fields_;
-    std::size_t http1_field_bytes_{0};
+    std::uint32_t http1_field_bytes_{0};
+    bool has_etag_{false};
 };
 
 // Validate a complete response trailer section and return a borrowed proof for

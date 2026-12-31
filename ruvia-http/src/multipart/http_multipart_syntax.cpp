@@ -186,6 +186,11 @@ bool http_valid_mime_media_type(std::string_view value) noexcept {
     return !subtype.empty() && subtype != "*" && http_visit_mime_parameters(value, [](std::string_view, const mime_parameter_value&) noexcept {});
 }
 
+bool http_valid_mime_transfer_encoding(std::string_view value) noexcept {
+    // RFC 2045 §6.1: a single mechanism token, including extension tokens.
+    return http_consume_mime_spacing(value) && !http_consume_mime_token(value).empty() && http_consume_mime_spacing(value) && value.empty();
+}
+
 http_multipart_delimiter_result http_multipart_scan_state::find(std::string_view input, const multipart_boundary& boundary) const noexcept {
     using kind = http_multipart_delimiter_kind;
     constexpr std::string_view prefix = "\r\n--";

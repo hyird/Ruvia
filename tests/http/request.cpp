@@ -228,6 +228,27 @@ TEST(Ruvia, request_trailers_append_received_atomic_order_and_zero_copy) {
     EXPECT_TRUE(taken.size() == 1U && taken[0].value().data() == raw_ptr && moved.fields().empty());
 }
 
+TEST(Ruvia, trailer_sections_enforce_representation_and_negotiation_field_rules) {
+    for (const auto name : {"Content-Language", "content-location", "Accept", "Accept-Charset", "Accept-Encoding", "accept-language"}) {
+        SCOPED_TRACE(name);
+        http_request_trailers request;
+        EXPECT_EQ(request.append(name, "en"), http_request_trailer_status::forbidden_field);
+        const std::array fields{http_header_view{name, "en"}};
+        EXPECT_TRUE(rejects_response_trailers(fields));
+        EXPECT_FALSE(is_valid_http_response_field("Trailer", name));
+    }
+    const std::array duplicate{http_header_view{"ETag", "\"one\""}, http_header_view{"X-Trace", "ok"}, http_header_view{"etag", "W/\"two\""}};
+    EXPECT_TRUE(rejects_response_trailers(duplicate));
+    for (const auto field : {http_header_view{"ETag", "unquoted"}, http_header_view{"etag", "\"a\", \"b\""}, http_header_view{"Accept-Ranges", ""}, http_header_view{"Accept-Ranges", "bytes,"}}) {
+        const std::array fields{field};
+        EXPECT_TRUE(rejects_response_trailers(fields)) << field.value();
+    }
+    const std::array valid{http_header_view{"ETag", "W/\"one,two\""}, http_header_view{"Accept-Ranges", "bytes"}, http_header_view{"accept-ranges", "pages, items"}};
+    const auto checked = validate_http_response_trailers(valid);
+    EXPECT_EQ(checked.fields()[0].value(), "W/\"one,two\"");
+    EXPECT_EQ(checked.fields()[2].value(), "pages, items");
+}
+
 TEST(Ruvia, request_trailers_budget_caps_and_response_trailer_parity) {
     // Field-count cap during HTTP/1 chunk decoding and subsequent appends.
     for (const std::size_t excess : {std::size_t{0}, std::size_t{1}}) {
@@ -556,6 +577,15 @@ TEST(Ruvia, http_header_and_outbound_field_validation) {
     // Response field validation does not apply request-only admission rules.
     for (const auto& f : std::array<http_header_view, 8>{{{"Origin", "https://example.test/path"}, {"Access-Control-Request-Method", "GET, POST"}, {"Access-Control-Request-Headers", "X-Good, Bad Header"}, {"Expect", "extension"}, {"Origin", ""}, {"Content-Length", "0"}, {"Connection", "close"}, {"Upgrade", "websocket"}}}) {
         EXPECT_TRUE(is_valid_http_response_field(f.name(), f.value()) && !is_valid_http_request_application_field(f.name(), f.value())) << f.name();
+    }
+}
+
+TEST(Ruvia, http_token68_distinguishes_data_and_padding) {
+    for (const auto value : {"a", "09AZaz-._~+/", "a=", "A.b/9+===="}) {
+        EXPECT_TRUE(is_valid_http_token68(value)) << value;
+    }
+    for (const std::string_view value : std::array<std::string_view, 8>{"", "==", "a=b", "a b", "a,b", "a%", "a\x80", std::string_view("a\0", 2)}) {
+        EXPECT_FALSE(is_valid_http_token68(value)) << value;
     }
 }
 

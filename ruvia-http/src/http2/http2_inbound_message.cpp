@@ -2,11 +2,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <string_view>
 #include <utility>
 #include <variant>
-#include <vector>
 
 #include <nghttp2/nghttp2.h>
 
@@ -147,6 +145,9 @@ int http2_engine::on_header(const nghttp2_frame& frame, std::string_view name, s
     // Malformed: reset now; nghttp2 decodes the rest of the block for HPACK
     // without further callbacks.
     const auto promised_id = block.promised_stream_id_;
+    if (block.reject_connected_tunnel_) {
+        reset_stream_for_peer_error(block.associated_stream_id_, http2_error_code::protocol_error);
+    }
     const bool request_head = std::holds_alternative<binary_request_head_decoder>(block.decoder_);
     header_block_.reset();
     if (promised_id != 0) {
@@ -230,28 +231,26 @@ void http2_engine::finish_push_promise(header_block_type& block) {
     const auto promised_id = block.promised_stream_id_;
     const auto associated_id = block.associated_stream_id_;
     auto& decoder = std::get<binary_request_head_decoder>(block.decoder_);
-    std::optional<http2_error_code> refusal;
+    // RFC 9113 §8.5 forbids the frame on a tunnel, independently of
+    // whether the promised request itself is malformed (§8.4.1).
     if (block.reject_connected_tunnel_) {
-        // RFC 9113 §8.5: on a connected stream only DATA, RST_STREAM,
-        // WINDOW_UPDATE and PRIORITY are allowed. The promised stream is
-        // reserved by the frame (§6.6), so it is cancelled explicitly.
-        refusal = http2_error_code::cancel;
-    } else if (!decoder.finalize({.stream_ended_ = true, .enable_connect_protocol_ = false}) || (decoder.known_method() != http_known_method::get && decoder.known_method() != http_known_method::head)) {
-        refusal = http2_error_code::protocol_error;
-    }
-    auto* stream = refusal ? nullptr : streams_.create(promised_id);
-    if (stream == nullptr) {
-        if (block.reject_connected_tunnel_) {
-            reset_stream_for_peer_error(associated_id, http2_error_code::protocol_error);
-        }
-        check_nghttp2(nghttp2_submit_rst_stream(session_.get(), NGHTTP2_FLAG_NONE, static_cast<std::int32_t>(promised_id), static_cast<std::uint32_t>(refusal.value_or(http2_error_code::enhance_your_calm))));
-        return;
+        reset_stream_for_peer_error(associated_id, http2_error_code::protocol_error);
     }
     const auto& head = decoder.head();
+    const auto authority = http_stream_request_head_access::raw_authority(head);
+    if (authority.empty() || (decoder.known_method() != http_known_method::get && decoder.known_method() != http_known_method::head) || !decoder.finalize({.stream_ended_ = true, .enable_connect_protocol_ = false})) {
+        reset_stream_for_peer_error(promised_id, http2_error_code::protocol_error);
+        return;
+    }
+    auto* stream = block.reject_connected_tunnel_ ? nullptr : streams_.create(promised_id);
+    if (stream == nullptr) {
+        reset_stream_for_peer_error(promised_id, block.reject_connected_tunnel_ ? http2_error_code::cancel : http2_error_code::enhance_your_calm);
+        return;
+    }
     http2_push_request request;
     request.method_ = head.method();
     request.scheme_ = head.scheme();
-    request.authority_ = http_stream_request_head_access::raw_authority(head);
+    request.authority_ = authority;
     request.target_ = head.path();
     request.headers_ = decoder.extract_push_headers();
     stream->reserve_push(http2_push_reservation::remote, decoder.known_method());

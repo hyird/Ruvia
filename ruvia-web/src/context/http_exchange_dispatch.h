@@ -62,6 +62,9 @@ template <typename check_live_type, typename submit_head_type>
         services.cors().apply(response);
         apply_alternative_service(response, services.alternative_service());
         compression.prepare(request, response);
+        if (response.header("ETag")) {
+            state.record_etag();
+        }
         const auto length = declared_content_length(response);
         const auto commit_plan = submit_head(std::move(response));
         if (interim_output != nullptr) {

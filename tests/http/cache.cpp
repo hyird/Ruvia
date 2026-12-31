@@ -279,6 +279,15 @@ TEST(RuviaHttpPublicApi, targeted_cache_control_rfc9213_selection_and_limits) {
     }
     EXPECT_TRUE(ruvia::parse_targeted_cache_control(" max-age=600").has_value());
 
+    // RFC 9213 §2.1 only maps response directives, even when the same
+    // spelling has meaning in a request's Cache-Control.
+    for (const auto stale : {"max-stale", "max-stale=30"}) {
+        const auto policy = ruvia::parse_targeted_cache_control(std::string("max-age=60, only-if-cached, min-fresh=15, ") + stale);
+        ASSERT_TRUE(policy);
+        EXPECT_EQ(policy->max_age(), 60U);
+        EXPECT_FALSE(policy->only_if_cached() || policy->min_fresh() || policy->max_stale() || policy->max_stale_any());
+    }
+
     // First valid targeted header wins; leading tab falls back to Cache-Control.
     const std::array resp_hdrs{http_header_view{"Cache-Control", "private, no-store"}, http_header_view{"CDN-Cache-Control", "max-age=600, public"}, http_header_view{"Cloudflare-CDN-Cache-Control", "invalid=\"unterminated"}};
     const std::array<ruvia::borrowed_text, 2> targets1{"Cloudflare-CDN-Cache-Control", "CDN-Cache-Control"};
@@ -715,7 +724,13 @@ TEST(RuviaHttpPublicApi, cache_validators_etags_content_encoding_and_dates) {
     // Last-Modified 60s strength threshold, unvalidated merge, and adding ETag only on strong Last-Modified.
     auto lm = make_resp({{"Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT"}, {"Date", "Wed, 21 Oct 2015 07:28:59 GMT"}});
     EXPECT_EQ(match_validators(lm, {{"Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT"}}), http_cache_validator_match::weak);
+    const std::initializer_list<http_header_view> strong_date{{"Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT"}, {"Date", "Wed, 21 Oct 2015 07:29:00 GMT"}, {"Cache-Control", "max-age=120"}};
+    EXPECT_FALSE(merge_304(lm, strong_date));
+    EXPECT_EQ(lm.header("Date"), "Wed, 21 Oct 2015 07:28:59 GMT");
+    EXPECT_FALSE(lm.header("Cache-Control"));
     lm.header("Date", "Wed, 21 Oct 2015 07:29:00 GMT");
+    EXPECT_TRUE(merge_304(lm, strong_date));
+    EXPECT_EQ(lm.header("Cache-Control"), "max-age=120");
     EXPECT_EQ(match_validators(lm, {{"Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT"}}), http_cache_validator_match::strong);
     EXPECT_EQ(match_validators(lm, {{"Last-Modified", "Wed, 21 Oct 2015 07:27:59 GMT"}}), http_cache_validator_match::none);
     EXPECT_FALSE(merge_304(lm, {}));

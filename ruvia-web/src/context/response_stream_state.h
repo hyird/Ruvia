@@ -63,6 +63,10 @@ public:
     [[nodiscard]] context& bound_context() const;
     void mark_committed(http_response_stream_commit_plan plan);
 
+    // finish() can supply trailers either before or after head commitment.
+    void record_etag();
+    [[nodiscard]] http_response_trailer_section validate_trailers(std::span<const http_header_view> fields RUVIA_LIFETIMEBOUND);
+
     void begin_stream(std::optional<std::uint64_t> length) noexcept {
         remaining_ = ended() ? std::optional<std::uint64_t>(0) : length;
         tracker_.sending(remaining_);
@@ -135,6 +139,7 @@ private:
     state_type state_;
     response_send_tracker& tracker_;
     std::optional<std::uint64_t> remaining_;
+    bool etag_seen_{false};
 };
 
 }  // namespace detail

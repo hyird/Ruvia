@@ -136,6 +136,12 @@ TEST(RuviaHttp, url_normalization_folds_unreserved_host_escapes_before_removing_
     EXPECT_EQ(ruvia::normalize_http_url("http://A%2fb%21%2E", {.strip_trailing_host_dot_ = false}), "http://a%2Fb%21./");
 }
 
+TEST(RuviaHttp, url_normalization_removes_only_complete_literal_path_dot_segments) {
+    EXPECT_EQ(ruvia::normalize_http_url("https://example.test/a/b/c/./../../g?x=/../#y/./"), "https://example.test/a/g?x=/../#y/./");
+    EXPECT_EQ(ruvia::normalize_http_url("http://[::1]:8080/../../a//b/.."), "http://[::1]:8080/a//");
+    EXPECT_EQ(ruvia::normalize_http_url("wss://example.test/.hidden/./%2e/%2E%2E/.../.?"), "wss://example.test/.hidden/%2e/%2E%2E/.../?");
+}
+
 TEST(RuviaHttp, full_url_decomposition_and_target_policies) {
     constexpr std::string_view input = "HtTpS://[2001:db8::1]:00443/a%20b?x=%2f#section";
     const auto url = ruvia::parse_http_url(input);

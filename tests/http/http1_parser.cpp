@@ -598,6 +598,16 @@ TEST(Ruvia, http1_parse_head_byte_and_field_count_limits) {
     EXPECT_TRUE(is_failure(parse_http1_request_message("GET / HTTP/1.1\r\nX-Big: " + std::string(64 * 1024, 'a')), http_parse_error::header_too_large));
     EXPECT_TRUE(is_failure(parse_http1_request_message("\r\nGET /" + std::string(ruvia::max_http_header_bytes, 'a')), http_parse_error::uri_too_long));
     EXPECT_EQ(ruvia::make_http_protocol_error(http_parse_error::uri_too_long).status(), ruvia::http_status::uri_too_long);
+    constexpr std::string_view suffix = " HTTP/1.1\r\n";
+    for (const auto suffix_bytes : {std::size_t{1}, suffix.size() - 1, suffix.size()}) {
+        std::string request = "GET /";
+        request.append(ruvia::max_http_header_bytes - request.size() - suffix_bytes, 'a').append(suffix).append("Host: x\r\n\r\n");
+        const auto expected = suffix_bytes == suffix.size() ? http_parse_error::header_too_large : http_parse_error::uri_too_long;
+        http1_server_request_parser parser;
+        ASSERT_TRUE(parser.parse(std::string_view(request).substr(0, ruvia::max_http_header_bytes - 1)).holds<ruvia::decode_need_input>());
+        EXPECT_TRUE(is_failure(parser.parse(request), expected)) << suffix_bytes;
+        EXPECT_EQ(parser.connection_plan().close_policy(), http1_close_policy::close_after_response);
+    }
     EXPECT_TRUE(is_failure(parse_http1_request_message(std::string(ruvia::max_http_header_bytes, 'G')), http_parse_error::header_too_large));
     EXPECT_TRUE(is_failure(parse_http1_request_message("GET / " + std::string(ruvia::max_http_header_bytes, 'H')), http_parse_error::header_too_large));
 

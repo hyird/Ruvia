@@ -314,6 +314,19 @@ TEST(Ruvia, multipart_disposition_quoting_case_utf8_and_filename_star) {
     expect_both_parsers(case_wire, make_options("form"), case_parts);
 }
 
+TEST(Ruvia, multipart_transfer_encoding_requires_one_mechanism_and_preserves_wire_bytes) {
+    const auto options = make_options("b");
+    constexpr std::string_view wire =
+        "--b\r\nContent-Disposition: form-data;\r\n name=file\r\nContent-Type: text/plain;\r\n charset=utf-8\r\nContent-Transfer-Encoding: (legacy)\r\n Base64 (data)\r\n\r\naGk=\r\n"
+        "--b\r\nContent-Disposition: form-data; name=other\r\nContent-Transfer-Encoding: x-custom\r\n\r\nraw\r\n--b--\r\n";
+    expect_both_parsers(wire, options, std::array{expected_part{"file", "aGk=", std::nullopt, "text/plain; charset=utf-8"}, expected_part{"other", "raw"}});
+
+    for (const std::string_view value : {"", "(comment)", "binary, 8bit", "base64; x=1", "quoted-\r\n printable", "binary\r\ncontent-transfer-encoding: 7bit"}) {
+        SCOPED_TRACE(value);
+        expect_both_fail("--b\r\nContent-Disposition: form-data; name=file\r\nContent-Transfer-Encoding: " + std::string(value) + "\r\n\r\nraw\r\n--b--\r\n", options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
+    }
+}
+
 TEST(Ruvia, multipart_preserves_nested_payload_and_borrowed_views) {
     constexpr std::string_view nested =
         "--inner\r\nContent-Disposition: attachment; filename=one.txt\r\nContent-Type: text/plain\r\n\r\nfirst\r\n"

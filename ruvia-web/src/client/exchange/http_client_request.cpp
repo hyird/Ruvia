@@ -63,10 +63,12 @@ void set_client_request_header(std::vector<http_header>& headers, std::string_vi
 }
 
 void set_client_basic_auth_header(std::vector<http_header>& headers, std::string_view username, std::string_view password) {
-    // RFC 7617 §2: user-id must not contain ':' and credentials must not carry
-    // NUL or line breaks.
-    if (username.find(':') != std::string_view::npos || username.find_first_of("\r\n\0", 0, 3) != std::string_view::npos || password.find_first_of("\r\n\0", 0, 3) != std::string_view::npos) {
-        throw std::invalid_argument("HTTP Basic credentials must not contain ':' in username or CR/LF/NUL bytes");
+    // RFC 7617 §2: only the first colon separates the two components.
+    const auto control = [](unsigned char byte) noexcept {
+        return byte < 0x20 || byte == 0x7f;
+    };
+    if (username.find(':') != std::string_view::npos || std::ranges::any_of(username, control) || std::ranges::any_of(password, control)) {
+        throw std::invalid_argument("HTTP Basic credentials must not contain control characters or ':' in the username");
     }
     std::string raw;
     raw.reserve(username.size() + 1U + password.size());
@@ -79,8 +81,8 @@ void set_client_basic_auth_header(std::vector<http_header>& headers, std::string
 }
 
 void set_client_bearer_auth_header(std::vector<http_header>& headers, std::string_view token) {
-    if (token.empty() || !is_valid_http_header_value(token)) {
-        throw std::invalid_argument("HTTP Bearer token must be a non-empty valid header value");
+    if (!is_valid_http_token68(token)) {
+        throw std::invalid_argument("HTTP Bearer token must match the RFC 6750 b64token syntax");
     }
     std::string header_value("Bearer ");
     header_value.append(token);
@@ -706,6 +708,7 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
     const bool upload_initial_hop = initial_response.has_value();
     std::shared_ptr<const std::string> replay_body;
     std::string fragment_suffix;
+    bool source_empty_path = request.target_ == "*";
     try {
         detail::http_client_stored_request_options stored_options(std::move(request.request_options_));
         for (std::size_t redirects = 0;; ++redirects) {
@@ -773,11 +776,12 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
             }
             auto* next = &*resolved;
             const bool has_custom_policy = static_cast<bool>(request.redirect_observer_) || static_cast<bool>(request.async_redirect_observer_);
-            const auto reference = source_asterisk || has_custom_policy ? http_trim_ows(location) : std::string_view{};
-            const bool query_only = source_asterisk && reference.starts_with('?');
-            const bool inherit_empty_path = source_asterisk && (query_only || reference.empty() || reference.front() == '#');
-            // Without a resource path or query, an unchanged OPTIONS remains server-wide.
-            const bool keep_asterisk = inherit_empty_path && !query_only && !drop;
+            const auto reference = source_empty_path || has_custom_policy ? http_trim_ows(location) : std::string_view{};
+            // RFC 9110 §4.2.3: OPTIONS distinguishes an omitted path from "/".
+            // Query-only references inherit the path, but still need origin-form.
+            const bool inherits_path = reference.empty() || reference.front() == '#' || reference.front() == '?';
+            const bool target_empty_path = !drop && request.method_ == "OPTIONS" && (!next->has_path() || (source_empty_path && inherits_path));
+            const bool server_wide = target_empty_path && next->target() == "/";
 
             const bool cross_origin = next->cross_origin();
             std::string_view location_fragment_suffix;
@@ -785,9 +789,9 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
                 if (const auto hash = reference.find('#'); hash != std::string_view::npos) {
                     location_fragment_suffix = reference.substr(hash);
                 }
-                const auto target = keep_asterisk ? source_target : next->target();
-                const auto source_url = format_origin_target_url(current_origin, source_asterisk ? std::string_view{} : source_target, fragment_suffix);
-                const auto target_path_and_query = inherit_empty_path ? next->target().substr(1) : next->target();
+                const auto target = server_wide ? std::string_view("*") : next->target();
+                const auto source_url = format_origin_target_url(current_origin, source_empty_path ? source_target.substr(1) : source_target, fragment_suffix);
+                const auto target_path_and_query = target_empty_path ? next->target().substr(1) : next->target();
                 const auto target_origin = next->origin();
                 const auto target_url = format_origin_target_url(target_origin, target_path_and_query, location_fragment_suffix.empty() ? std::string_view(fragment_suffix) : location_fragment_suffix);
                 const http_client_redirect_hop hop_event(redirects, current_origin, source_target, source_url, response.connection_info(), status, location, target_origin, target, target_url, cross_origin);
@@ -832,7 +836,10 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
             if (action == http_client_redirect_request_action::get_without_content) {
                 request.method_ = "GET";
             }
-            if (!keep_asterisk) {
+            source_empty_path = target_empty_path;
+            if (server_wide) {
+                request.target_ = "*";
+            } else {
                 request.target_ = std::move(*next).take_target();
             }
             if (!location_fragment_suffix.empty()) {

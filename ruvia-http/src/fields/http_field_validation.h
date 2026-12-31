@@ -44,11 +44,10 @@ private:
 [[nodiscard]] bool forbidden_request_trailer(std::string_view name, const http_field_classification& field) noexcept;
 [[nodiscard]] bool forbidden_response_trailer(std::string_view name, const http_field_classification& field) noexcept;
 
-// Incremental sender validation for a version-neutral interim head. Recipients
-// use their version's field syntax and message-boundary rules instead: 1xx
-// framing advertisements do not establish content (RFC 9112 section 6.3 and
-// RFC 9113 section 8.1.1).
-class http_interim_response_sender_validator final {
+// Interim and WebSocket handshake responses share the same unframed
+// sender rules. Recipients apply their version's message-boundary rules:
+// framing advertisements on a 1xx do not establish content.
+class http_unframed_response_sender_validator final {
 public:
     [[nodiscard]] const http_field_classification* validate(std::string_view name, std::string_view value) noexcept;
 
@@ -187,10 +186,16 @@ private:
     [[nodiscard]] bool valid_value(http_field_kind kind, std::string_view value) const noexcept;
     [[nodiscard]] request_field_status validate_known(http_field_kind kind, std::string_view value) noexcept;
 
+    enum class list_state : std::uint8_t { absent,
+        empty,
+        nonempty };
+
     std::uint32_t seen_{0};
     request_field_framing framing_;
     http_field_list_role role_;
     http_field_list_role application_role_;
+    list_state te_{list_state::absent};
+    list_state trailer_{list_state::absent};
 };
 
 }  // namespace ruvia::detail

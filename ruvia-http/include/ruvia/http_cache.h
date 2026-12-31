@@ -224,8 +224,9 @@ struct targeted_cache_control_selection final {
 [[nodiscard]] cache_control parse_cache_control(const http_header_range_view& headers) noexcept;
 
 // RFC 9213 Targeted HTTP Cache Control (e.g. CDN-Cache-Control).
-// Parses an RFC 9651 Structured Field Dictionary of cache directives; returns
-// std::nullopt when absent, empty, or syntactically invalid per RFC 9213 §2.1.
+// Parses an RFC 9651 Structured Field Dictionary of response directives;
+// request-only directives are ignored. Returns std::nullopt when absent,
+// empty, or syntactically invalid per RFC 9213 §2.1.
 [[nodiscard]] std::optional<cache_control> parse_targeted_cache_control(std::string_view value) noexcept;
 [[nodiscard]] std::optional<cache_control> parse_targeted_cache_control(const http_header_range_view& headers, std::string_view header_name = "CDN-Cache-Control");
 
@@ -342,8 +343,8 @@ enum class http_cache_validator_match : std::uint8_t { none,
 // over a weak ETag match and must match a strong stored Last-Modified.
 // A shared strong date (Date at least 60 seconds later in both responses)
 // also allows a valid new ETag to be adopted when no tag was stored.
-// For Last-Modified-only validation, strength uses the stored Date
-// (RFC 9110 section 8.8.2.2).
+// With no new ETag or strong date, a matching Last-Modified uses the
+// stored Date to determine strength (RFC 9110 section 8.8.2.2).
 // An explicitly supplied Content-Encoding must match the stored coding stack;
 // its absence in a 304 preserves the stored coding.
 [[nodiscard]] http_cache_validator_match match_http_cache_validators(const http_header_range_view& cached_headers, const http_header_range_view& validating_headers, std::optional<std::time_t> rfc850_reference = std::nullopt) noexcept;

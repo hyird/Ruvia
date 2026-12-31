@@ -215,6 +215,8 @@ TEST(Ruvia, http3_request_head_parses_connect_authority_and_validates_semantics)
         {{{":method", "GET"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "*"}}, true, false},
         {{{":method", "GET"}, {":scheme", "https"}, {":path", "/"}}, true, false},
         {{{":method", "GET"}, {":scheme", "https"}, {":path", "/"}, {"host", ""}}, true, false},
+        {{{":method", "GET"}, {":scheme", "custom"}, {":authority", ""}, {":path", "/"}}, true, false},
+        {{{":method", "GET"}, {":scheme", "custom"}, {":path", "/"}, {"host", ""}}, true, false},
         {{{":method", "POST"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/upload"}, {"content-length", "5"}}, true, false},
         {{{":method", "POST"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/upload"}, {"content-length", "0"}}, true, true},
         {{{":method", "GET"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/"}, {"x-trace", "valid value"}}, true, true},
@@ -336,9 +338,12 @@ TEST(Ruvia, http3_request_head_plans_expectations_and_enforces_field_count_limit
 }
 
 TEST(Ruvia, http3_http_targets_require_authority_or_nonempty_host_even_for_asterisk) {
-    http3_peers peers;
+    http3_peers peers({.enable_connect_protocol_ = true});
+    ASSERT_TRUE(peers.exchange_settings());
     constexpr std::array empty_host{ruvia::http_header_view{"Host", ""}};
     constexpr std::array host{ruvia::http_header_view{"Host", "example.test"}};
+    EXPECT_EQ(peers.client_.submit_request_head(0, {.scheme_ = "custom", .authority_ = ""}), ruvia::http_submit_status::invalid_message);
+    EXPECT_EQ(peers.client_.submit_request_head(0, {.method_ = "CONNECT", .protocol_ = "example", .scheme_ = "custom"}), ruvia::http_submit_status::invalid_message);
     ruvia::http_request_head_view options{.method_ = "OPTIONS", .target_ = "*"};
     EXPECT_EQ(peers.client_.submit_request_head(0, options), ruvia::http_submit_status::invalid_message);
     options.headers_ = empty_host;

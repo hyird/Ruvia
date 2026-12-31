@@ -19,6 +19,7 @@ struct mime_parameter_value final {
 };
 
 [[nodiscard]] bool http_valid_mime_media_type(std::string_view value) noexcept;
+[[nodiscard]] bool http_valid_mime_transfer_encoding(std::string_view value) noexcept;
 
 enum class http_multipart_delimiter_kind : std::uint8_t {
     no_match,

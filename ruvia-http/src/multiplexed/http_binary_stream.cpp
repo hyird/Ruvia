@@ -73,7 +73,8 @@ void binary_stream_state::promise_request(http_known_method method, http_connect
     }
 }
 
-void binary_stream_state::send_response_head(const http_binary_response_head_plan& plan) noexcept {
+void binary_stream_state::send_response_head(const http_binary_response_head_plan& plan, bool has_etag) noexcept {
+    sent_etag_ = has_etag;
     if (receive_ == receive_phase::connect_pending) {
         receive_ = receive_phase::rejected_connect;
     }

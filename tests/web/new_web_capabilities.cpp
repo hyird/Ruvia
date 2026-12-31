@@ -181,22 +181,35 @@ ruvia::task<void> run_insecure_tls_client_test(const ruvia::test::tls_identity& 
                                         .connect_timeout_ = std::nullopt,
                                         .tls_ = {.mode_ = ruvia::http_client_tls_mode::insecure_skip_verify},
                                     });
-    auto r1 = co_await client.executor("selfsigned").get("/check").basic_auth("alice", "s3cr3t").configure({.allow_replay_ = false}).send();
+    auto basic = client.executor("selfsigned").get("/check");
+    basic.basic_auth("alice", "p:q");
+    EXPECT_THROW(basic.basic_auth("a:b", "c"), std::invalid_argument);
+    for (const char control : {'\0', '\t', '\x1f', '\x7f'}) {
+        const std::string bad{'a', control, 'b'};
+        EXPECT_THROW(basic.basic_auth(bad, "ok"), std::invalid_argument);
+        EXPECT_THROW(basic.basic_auth("ok", bad), std::invalid_argument);
+    }
+    auto r1 = co_await std::move(basic).configure({.allow_replay_ = false}).send();
     EXPECT_TRUE(r1.has_value());
     if (r1) {
         auto body = co_await r1->bytes();
         EXPECT_TRUE(body.has_value());
         if (body) {
-            EXPECT_EQ(body->text(), "Basic YWxpY2U6czNjcjN0");
+            EXPECT_EQ(body->text(), "Basic YWxpY2U6cDpx");
         }
     }
-    auto r2 = co_await client.executor("selfsigned").get("/check").bearer_auth("tok-123").send();
+    auto bearer = client.executor("selfsigned").get("/check");
+    bearer.bearer_auth("aZ09-._~+/==");
+    for (const auto bad : {"", " ab", "a b", "a\tb", "a=b", "==", "a,b", "a\x80"}) {
+        EXPECT_THROW(bearer.bearer_auth(bad), std::invalid_argument);
+    }
+    auto r2 = co_await std::move(bearer).send();
     EXPECT_TRUE(r2.has_value());
     if (r2) {
         auto body = co_await r2->bytes();
         EXPECT_TRUE(body.has_value());
         if (body) {
-            EXPECT_EQ(body->text(), "Bearer tok-123");
+            EXPECT_EQ(body->text(), "Bearer aZ09-._~+/==");
         }
     }
     co_await client.shutdown();

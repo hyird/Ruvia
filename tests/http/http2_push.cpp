@@ -94,6 +94,44 @@ TEST(Ruvia, http2_push_head_empty_non_http_path_and_owned_metadata) {
     }
 }
 
+TEST(Ruvia, http2_push_requires_explicit_authority_and_resets_only_the_promise) {
+    http2_pair peers({.enable_push_ = true});
+    const auto parent = peers.send_request();
+    drain_events(peers.server_);
+    EXPECT_TRUE(rejected_with(peers.server_.submit_push_request(parent, {.scheme_ = "custom"}), ruvia::http2_push_submit_error::invalid_request));
+    EXPECT_TRUE(ruvia::test::drain_output(peers.server_).empty());
+
+    // A regular request may fall back to Host. A promise must carry :authority.
+    const auto block = encode_headers({{":method", "GET"}, {":scheme", "https"}, {":path", "/asset"}, {"host", "example.test"}});
+    ASSERT_EQ(feed_wire(peers.client_, push_promise_frame(parent, 2, block)), ruvia::http2_feed_status::accepted);
+    EXPECT_FALSE(peers.client_.next_event());
+    EXPECT_EQ(ruvia::test::drain_output(peers.client_), rst_stream_frame(2, ruvia::http2_error_code::protocol_error));
+    const auto response = make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, parent, status_block("200"));
+    EXPECT_EQ(feed_and_log(peers.client_, response).log_.sequence_, "HE");
+}
+
+TEST(Ruvia, http2_malformed_push_on_connected_stream_resets_both_streams) {
+    http2_pair peers({.enable_push_ = true});
+    const auto tunnel = peers.send_request({.method_ = "CONNECT", .authority_ = "example.test:443"});
+    drain_events(peers.server_);
+    ASSERT_TRUE(peers.server_.submit_connect_response_head(tunnel, ruvia::http_response{}));
+    peers.to_client();
+    drain_events(peers.client_);
+
+    const auto malformed = request_block("GET", "/asset", {{"connection", "close"}});
+    const auto fed = feed_and_log(peers.client_, push_promise_frame(tunnel, 2, malformed));
+    ASSERT_EQ(fed.log_.sequence_, "C");
+    EXPECT_EQ(fed.log_.closes_.front().stream_id(), tunnel);
+    const auto resets = take_frames(peers.client_);
+    ASSERT_EQ(resets.size(), 2U);
+    EXPECT_TRUE(has_frame(resets, ruvia::http2_frame_type::rst_stream, static_cast<std::uint32_t>(tunnel)));
+    EXPECT_TRUE(has_frame(resets, ruvia::http2_frame_type::rst_stream, 2));
+    for (const auto& reset : resets) {
+        EXPECT_EQ(read_u32(reset.payload_), static_cast<std::uint32_t>(ruvia::http2_error_code::protocol_error));
+    }
+    EXPECT_FALSE(peers.client_.connection_error());
+}
+
 TEST(Ruvia, http2_parent_reset_cancels_fragmented_push_and_keeps_hpack_state) {
     const std::string block(
         "\x82\x87\x01\x01"

@@ -440,8 +440,6 @@ struct targeted_cache_control_access final {
                 apply_bool_directive(cache_control_directive::public_);
             } else if (key == "immutable") {
                 apply_bool_directive(cache_control_directive::immutable);
-            } else if (key == "only-if-cached") {
-                apply_bool_directive(cache_control_directive::only_if_cached);
             } else if (key == "private") {
                 apply_qualified_directive(cache_control_directive::private_, cache_control_directive::private_unqualified, result.private_fields_);
             } else if (key == "no-cache") {
@@ -454,19 +452,6 @@ struct targeted_cache_control_access final {
                 apply_delta_directive(result.stale_while_revalidate_);
             } else if (key == "stale-if-error") {
                 apply_delta_directive(result.stale_if_error_);
-            } else if (key == "min-fresh") {
-                apply_delta_directive(result.min_fresh_);
-            } else if (key == "max-stale") {
-                if (const auto b = item.boolean(); b && *b) {
-                    result.set(cache_control_directive::max_stale_any);
-                    result.max_stale_.reset();
-                } else if (const auto value = item.integer(); value && *value >= 0) {
-                    result.clear_directive(cache_control_directive::max_stale_any);
-                    result.max_stale_ = static_cast<std::uint64_t>(*value);
-                } else {
-                    result.clear_directive(cache_control_directive::max_stale_any);
-                    result.max_stale_.reset();
-                }
             }
 
             parser.ows();

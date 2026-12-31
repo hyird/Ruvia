@@ -358,6 +358,12 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
         (void)impl_->fail(http3_error_code::internal_error);
         throw;
     }
+    const bool fin = http_stream_ends(end_stream);
+    // RFC 9114 §6.2 permits FIN before a complete stream type. Do not
+    // pass that FIN to nghttp3; close_stream() retires any partial input.
+    if (fin && (*native_id & 2) != 0 && impl_->raw_header_inspector_.incomplete_stream_type(*native_id)) {
+        return {.credit_bytes_ = bytes.size()};
+    }
     // Do not let nghttp3 downgrade a local field budget violation to a
     // stream reset, or publish the oversized section on the callback path.
     if (inspector_error == NGHTTP3_ERR_H3_EXCESSIVE_LOAD) {
@@ -366,11 +372,27 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
     nghttp3_ssize result = 0;
     {
         const detail::scoped_value_guard input_scope(impl_->input_stream_id_, std::optional<std::int64_t>(*native_id));
-        result = nghttp3_conn_read_stream2(impl_->connection_.get(), *native_id, reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size(), http_stream_ends(end_stream) ? 1 : 0, ts_nanoseconds);
+        result = nghttp3_conn_read_stream2(impl_->connection_.get(), *native_id, reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size(), fin ? 1 : 0, ts_nanoseconds);
     }
     impl_->rethrow_callback_error();
+    // A FIN can coincide with the last byte of a critical stream type or
+    // cut short a frame type. nghttp3 misses the former and generalizes the latter.
+    if (fin && (result >= 0 || result == NGHTTP3_ERR_H3_GENERAL_PROTOCOL_ERROR)) {
+        if (const auto error = impl_->raw_header_inspector_.inspect_fin(*native_id); error < 0) {
+            return impl_->fail(error);
+        }
+    }
     if (result < 0) {
         impl_->throw_if_no_memory(static_cast<int>(result));
+        // nghttp3 rejects all push. Preserve the more specific wire cause
+        // except on a connected stream, where the frame itself is forbidden.
+        if ((result == NGHTTP3_ERR_H3_FRAME_UNEXPECTED || result == NGHTTP3_ERR_H3_STREAM_CREATION_ERROR) &&
+            (inspector_error == NGHTTP3_ERR_H3_ID_ERROR || inspector_error == NGHTTP3_ERR_H3_FRAME_ERROR)) {
+            const auto* stream = impl_->find_stream(*native_id);
+            if (!stream || !stream->message_.tunnel_established()) {
+                return impl_->fail(inspector_error);
+            }
+        }
         return impl_->fail(static_cast<int>(result));
     }
     if (inspector_error < 0) {

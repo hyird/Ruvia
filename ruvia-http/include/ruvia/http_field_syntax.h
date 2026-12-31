@@ -79,6 +79,10 @@ inline constexpr std::array<bool, 256> http_field_value_char_table = [] {
     return index;
 }
 
+// RFC 9110 §11.2 token68 (also RFC 6750 §2.1 b64token). This checks
+// the alphabet and trailing '=' characters, not a particular base encoding.
+[[nodiscard]] bool is_valid_http_token68(std::string_view value) noexcept;
+
 // Byte repertoire only. Field parsing separately handles leading/trailing OWS.
 [[nodiscard]] constexpr bool is_valid_http_field_value_bytes(std::string_view value) noexcept {
     for (const char ch : value) {

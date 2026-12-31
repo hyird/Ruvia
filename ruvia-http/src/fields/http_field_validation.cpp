@@ -16,10 +16,12 @@
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_proxy_forwarding.h"
+#include "ruvia/http_representation.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_expectation.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response_stream.h"
+#include "ruvia/url_encoding.h"
 #include "uri/http_uri_syntax.h"
 
 namespace ruvia::detail {
@@ -129,6 +131,16 @@ request_field_status request_field_state::validate_known(http_field_kind kind, s
     if (!valid_value(kind, value)) {
         return request_field_status::invalid;
     }
+    // An empty #list is valid by itself, but combining it with another
+    // field line would generate an empty member (RFC 9110 §§5.2, 5.6.1.1).
+    if (role_ == http_field_list_role::sender && (kind == http_field_kind::te || kind == http_field_kind::trailer)) {
+        auto& list = kind == http_field_kind::te ? te_ : trailer_;
+        if (list == list_state::empty || (value.empty() && list == list_state::nonempty)) {
+            return request_field_status::invalid;
+        }
+        list = value.empty() ? list_state::empty : list_state::nonempty;
+        return request_field_status::ok;
+    }
     // Invalid date conditions, including repeated field lines, are ignored
     // rather than rejecting the request (RFC 9110 sections 13.1.3 and 13.1.4).
     // A repeated User-Agent violates only the sender rule of RFC 9110 section
@@ -149,6 +161,18 @@ request_field_status request_field_state::validate_known(http_field_kind kind, s
 }  // namespace ruvia::detail
 
 namespace ruvia {
+
+bool is_valid_http_token68(std::string_view value) noexcept {
+    while (value.ends_with('=')) {
+        value.remove_suffix(1);
+    }
+    for (const unsigned char byte : value) {
+        if (!is_uri_unreserved_byte(byte) && byte != '+' && byte != '/') {
+            return false;
+        }
+    }
+    return !value.empty();
+}
 
 bool is_http_protocol_managed_request_field(std::string_view name) noexcept {
     return detail::classify_http_field_name(name).managed_by_request_writer();
@@ -212,10 +236,10 @@ bool is_forbidden_trailer_name_in_either_direction(std::string_view name, const 
         case http_field_kind::te:
         case http_field_kind::trailer:
         case http_field_kind::proxy_authorization:
-            return true;
-        case http_field_kind::other:
         case http_field_kind::accept:
         case http_field_kind::accept_encoding:
+            return true;
+        case http_field_kind::other:
         case http_field_kind::access_control_request_headers:
         case http_field_kind::access_control_request_method:
         case http_field_kind::origin:
@@ -231,7 +255,9 @@ bool is_forbidden_trailer_name_in_either_direction(std::string_view name, const 
     }
 
     constexpr auto forbidden = response_header_keep_alive | response_header_set_cookie | response_header_cache_control | response_header_content_range | response_header_proxy_connection;
-    return (field.response_bit_ & forbidden) != 0 || http_ascii_equals_ignore_case(name, "Max-Forwards") || http_ascii_equals_ignore_case(name, "Proxy-Authenticate");
+    return (field.response_bit_ & forbidden) != 0 || http_ascii_equals_ignore_case(name, "Max-Forwards") || http_ascii_equals_ignore_case(name, "Proxy-Authenticate") ||
+        http_ascii_equals_ignore_case(name, "Content-Language") || http_ascii_equals_ignore_case(name, "Content-Location") ||
+        http_ascii_equals_ignore_case(name, "Accept-Charset") || http_ascii_equals_ignore_case(name, "Accept-Language");
 }
 
 }  // namespace
@@ -305,8 +331,28 @@ namespace {
     return is_valid_http_trailer_field_value(value, role, is_forbidden_http_response_trailer_field_name);
 }
 
-[[nodiscard]] bool response_trailer_field_valid(std::string_view name, std::string_view value) noexcept {
-    return is_valid_http_header_name(name) && !is_forbidden_http_response_trailer_field_name(name) && is_valid_http_header_value(value);
+[[nodiscard]] bool response_trailer_field_valid(std::string_view name, std::string_view value, bool& etag_seen) noexcept {
+    const auto& field = classify_http_field_name(name);
+    if (!field.valid_name(name) || forbidden_response_trailer(name, field)) {
+        return false;
+    }
+    // RFC 9110 §§5.3, 6.5.2: ETag is a singleton, Accept-Ranges is a list.
+    if (field.response_bit_ == response_header_etag) {
+        if (etag_seen || !is_valid_http_entity_tag(value)) {
+            return false;
+        }
+        etag_seen = true;
+        return true;
+    }
+    if (!is_valid_http_header_value(value)) {
+        return false;
+    }
+    if (field.response_bit_ == response_header_accept_ranges) {
+        return !value.empty() && http_visit_token_list(value, http_field_list_role::sender, [](std::string_view) noexcept {
+            return true;
+        }) == http_field_list_parse_status::ok;
+    }
+    return true;
 }
 
 }  // namespace
@@ -351,12 +397,14 @@ bool is_valid_http_response_field(std::string_view name, std::string_view value)
 http_response_trailer_section validate_http_response_trailers(std::span<const http_header_view> trailers) {
     auto section_size = http_trailer_section_budget();
     const auto empty_section_bytes = section_size.bytes();
+    bool etag_seen = false;
     for (const auto& trailer : trailers) {
-        if (!detail::response_trailer_field_valid(trailer.name(), trailer.value()) || !section_size.add_field(trailer.name(), trailer.value())) {
+        if (!detail::response_trailer_field_valid(trailer.name(), trailer.value(), etag_seen) || !section_size.add_field(trailer.name(), trailer.value())) {
             throw std::invalid_argument("invalid HTTP response trailer section");
         }
     }
-    return http_response_trailer_section(trailers, section_size.bytes() - empty_section_bytes);
+    static_assert(max_http_header_bytes <= UINT32_MAX);
+    return http_response_trailer_section(trailers, static_cast<std::uint32_t>(section_size.bytes() - empty_section_bytes), etag_seen);
 }
 
 namespace detail {
@@ -374,7 +422,7 @@ http_request_trailer_status charge_http_request_trailer_field(http_field_section
     return http_request_trailer_status::accepted;
 }
 
-const http_field_classification* http_interim_response_sender_validator::validate(std::string_view name, std::string_view value) noexcept {
+const http_field_classification* http_unframed_response_sender_validator::validate(std::string_view name, std::string_view value) noexcept {
     const auto& field = classify_http_field_name(name);
     if (!field.valid_name(name) || !is_valid_http_header_value(value)) {
         return nullptr;

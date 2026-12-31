@@ -224,6 +224,71 @@ TEST(Ruvia, http_client_ref_builders_moved_response_and_error_contracts) {
     });
 }
 
+TEST(Ruvia, http_client_options_redirect_preserves_server_wide_and_resource_targets) {
+    struct hop final {
+        std::string_view request_;
+        std::string_view url_suffix_;
+        std::string_view status_;
+        std::string_view location_;
+    };
+    // @ denotes the absolute origin, // its scheme-relative form.
+    constexpr hop chain[]{
+        {"OPTIONS /old", "/old", "307", "@#one"},
+        {"OPTIONS *", "#one", "308", "#two"},
+        {"OPTIONS *", "#two", "307", "?"},
+        {"OPTIONS /?", "?#two", "307", ""},
+        {"OPTIONS /?", "?#two", "308", "/"},
+        {"OPTIONS /", "/#two", "307", "//"},
+        {"OPTIONS *", "#two", "303", "@"},
+        {"GET /", "/#two", {}, {}},
+    };
+    run_scripted(
+        [&chain](scripted_origin& origin) -> asio::awaitable<void> {
+        for (const auto& step : chain) {
+            auto sock = co_await origin.acceptor().async_accept(asio::use_awaitable);
+            auto watched = origin.watch_scoped(sock.lowest_layer());
+            const auto head = co_await read_http_head(sock);
+            EXPECT_TRUE(head.starts_with(std::string(step.request_) + " HTTP/1.1\r\n")) << head;
+            if (step.status_.empty()) {
+                co_await write_bytes(sock, http_ok("landed", true));
+                continue;
+            }
+            std::string location(step.location_);
+            if (location.starts_with('@')) {
+                location.replace(0, 1, origin.url());
+            } else if (location == "//") {
+                location = origin.url().substr(5);
+            }
+            const auto reply = "HTTP/1.1 " + std::string(step.status_) + " \r\nLocation: " + location + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            co_await write_bytes(sock, reply);
+        }
+    },
+        [](ruvia::http_client_config& config) {
+        config.versions_ = {.http2_ = false};
+    },
+        [&chain](ruvia::http_client& client, scripted_origin& origin) -> ruvia::task<void> {
+        const auto base = origin.url();
+        std::size_t index = 0;
+        auto request = client.executor().request("OPTIONS", "/old");
+        request.redirects(std::size(chain) - 1).on_redirect([&index, &chain, &base](const ruvia::http_client_redirect_hop& observed) {
+            if (index + 1 >= std::size(chain)) {
+                ADD_FAILURE() << "unexpected redirect";
+                return false;
+            }
+            const auto& from = chain[index++];
+            const auto& to = chain[index];
+            EXPECT_EQ(observed.source_target(), from.request_.substr(from.request_.find(' ') + 1));
+            EXPECT_EQ(observed.target(), to.request_.substr(to.request_.find(' ') + 1));
+            EXPECT_EQ(observed.source_url(), base + std::string(from.url_suffix_));
+            EXPECT_EQ(observed.target_url(), base + std::string(to.url_suffix_));
+            return true;
+        });
+        auto response = unwrap_client(co_await std::move(request).send());
+        EXPECT_EQ(index, std::size(chain) - 1);
+        EXPECT_EQ(response_text(unwrap_client(co_await response.bytes())), "landed");
+    });
+}
+
 TEST(Ruvia, http_client_redirect_policy_retains_responses_and_resolves_empty_absolute_paths) {
     constexpr std::string_view source_target = "/start?old=1";
     constexpr std::string_view cached_target = "/cached";

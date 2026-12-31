@@ -261,6 +261,15 @@ TEST(Ruvia, ws_server_handshake_request_validation_matrix) {
     }
 }
 
+TEST(Ruvia, ws_server_handshake_validates_optional_origin_syntax) {
+    for (const auto field : {"Origin: null\r\n", "Origin: https://app.example:8443\r\n"}) {
+        EXPECT_TRUE(validate_request(with_fields(field)).has_value()) << field;
+    }
+    for (const auto field : {"Origin:\r\n", "Origin: https://app.example/path\r\n", "Origin: null null\r\n"}) {
+        EXPECT_EQ(validate_request(with_fields(field)), tl::unexpected(websocket_handshake_error::invalid_request)) << field;
+    }
+}
+
 TEST(Ruvia, ws_server_subprotocol_offers_and_required_selection) {
     for (const std::string_view ok : {"Sec-WebSocket-Protocol: , chat,, superchat,\r\n", "Sec-WebSocket-Protocol: chat, Chat\r\n", "Sec-WebSocket-Protocol: chat, chat\r\n", "Sec-WebSocket-Protocol: chat\r\nSec-WebSocket-Protocol: superchat, chat\r\n"}) {
         EXPECT_TRUE(validate_request(with_fields(ok)).has_value()) << ok;
@@ -342,6 +351,13 @@ TEST(Ruvia, ws_server_handshake_serialization_headers_validation_and_budget) {
         const std::array bad{http_header_view("X-Test", value)};
         EXPECT_THROW((void)prepare_http1_websocket_handshake(request, {.response_headers_ = bad}), std::invalid_argument);
     }
+
+    for (const auto field : {http_header_view{"Content-Type", "not-a-media-type"}, http_header_view{"Content-Encoding", "gzip,"}}) {
+        const std::array bad{field};
+        EXPECT_THROW((void)prepare_http1_websocket_handshake(request, {.response_headers_ = bad}), std::invalid_argument) << field.name();
+    }
+    const std::array duplicate{http_header_view{"Content-Type", "text/plain"}, http_header_view{"content-type", "text/html"}};
+    EXPECT_THROW((void)prepare_http1_websocket_handshake(request, {.response_headers_ = duplicate}), std::invalid_argument);
 
     const auto base_size = serialize_handshake(prepare_http1_websocket_handshake(request, {})).size();
     const std::string largest(max_http_header_bytes - base_size - 5, 'a'), oversized = largest + 'a';
@@ -450,7 +466,7 @@ TEST(Ruvia, ws_client_request_rejects_noncanonical_nonce_and_extra_offers) {
 }
 
 #if defined(RUVIA_ENABLE_HTTP2)
-TEST(Ruvia, ws_extended_connect_sender_rejects_empty_offer_members) {
+TEST(Ruvia, ws_extended_connect_sender_validates_offer_members) {
     ruvia::test::http2::http2_pair peers({}, {.enable_connect_protocol_ = true});
     const auto submit = [&](http_header_view field) {
         const std::array fields{http_header_view{"sec-websocket-version", "13"}, field};
@@ -459,7 +475,27 @@ TEST(Ruvia, ws_extended_connect_sender_rejects_empty_offer_members) {
     for (const auto field : {http_header_view{"sec-websocket-protocol", "chat,,superchat"}, http_header_view{"sec-websocket-extensions", "permessage-deflate,"}}) {
         EXPECT_EQ(submit(field), tl::unexpected(http_submit_status::invalid_message));
     }
+    for (const auto offer : {"permessage-deflate; server_max_window_bits", "permessage-deflate; client_max_window_bits=08", "permessage-deflate; unknown, permessage-deflate", "permessage-deflate, permessage-deflate; server_no_context_takeover; server_no_context_takeover"}) {
+        EXPECT_EQ(submit({"sec-websocket-extensions", offer}), tl::unexpected(http_submit_status::invalid_message)) << offer;
+    }
     EXPECT_TRUE(submit({"sec-websocket-protocol", "chat, superchat"}).has_value());
+    EXPECT_TRUE(submit({"sec-websocket-extensions", "permessage-deflate; client_max_window_bits; server_max_window_bits=\"8\", permessage-deflate"}).has_value());
+}
+
+TEST(Ruvia, ws_extended_connect_rejects_duplicate_response_date_before_accepting_stream) {
+    namespace h2 = ruvia::test::http2;
+    auto server = h2::server_without_preface();
+    const auto block = h2::connect_block("example.test", "websocket", "/ws", {{"sec-websocket-version", "13"}});
+    const auto fed = h2::feed_and_log(server, h2::opening_wire(1, block, false));
+    ASSERT_EQ(fed.log_.requests_.size(), 1U);
+    const auto request = fed.log_.requests_.front().build_request();
+    const auto validation = server.validate_websocket_handshake(1, request);
+    ASSERT_TRUE(validation.has_value());
+    constexpr auto date = "Tue, 15 Nov 1994 08:12:31 GMT"sv;
+    const std::array duplicate{http_header_view{"Date", date}, http_header_view{"date", date}};
+    EXPECT_THROW((void)server.submit_websocket_handshake(1, request, validation, {.response_headers_ = duplicate}), std::invalid_argument);
+    const std::array single{http_header_view{"Date", date}};
+    EXPECT_TRUE(server.submit_websocket_handshake(1, request, validation, {.response_headers_ = single}).has_value());
 }
 #endif
 

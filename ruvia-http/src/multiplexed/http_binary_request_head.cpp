@@ -121,17 +121,17 @@ http_submit_status binary_request_plan::prepare(std::uint64_t limit, http_reques
             return invalid;
         }
         ends_with_head_ = false;
+        if (request_.protocol_ && extended_connect != http_submit_status::accepted) {
+            return extended_connect;
+        }
         if (!authority_) {
-            authority_.emplace();
+            return invalid;
         }
         if (!request_.protocol_) {
             if (!is_valid_http_connect_authority(*authority_) || !budget.add(":method", method) || !budget.add(":authority", *authority_)) {
                 return invalid;
             }
             return prepare_fields(budget, content) ? http_submit_status::accepted : invalid;
-        }
-        if (extended_connect != http_submit_status::accepted) {
-            return extended_connect;
         }
         protocol_ = http_canonical_extended_connect_protocol(*request_.protocol_);
         if (!is_valid_http_header_name(*request_.protocol_) || (protocol_ == "websocket" && !is_http_request_scheme(scheme)) || !budget.add(":protocol", protocol_)) {
@@ -156,6 +156,10 @@ http_submit_status binary_request_plan::prepare(std::uint64_t limit, http_reques
         }
     }
 
+    // RFC 9114 §4.3.1: :authority may be omitted, but never sent empty.
+    if (version_ == http_protocol_version::http3 && authority_ && authority_->empty()) {
+        return invalid;
+    }
     if (!is_valid_uri_scheme(scheme) || (authority_ && !is_valid_binary_request_authority(scheme, *authority_)) ||
         !http_binary_request_path_matches_method_and_scheme(method_, scheme, path) || (!path.empty() && path != "*" && !is_valid_http_origin_form_target(path, target_policy))) {
         return invalid;
@@ -167,11 +171,9 @@ http_submit_status binary_request_plan::prepare(std::uint64_t limit, http_reques
 }
 
 bool binary_request_plan::prepare_push(std::uint64_t limit, http_request_target_policy target_policy) noexcept {
-    if ((method_ != http_known_method::get && method_ != http_known_method::head) || request_.protocol_ || !request_.content_.without_content()) {
+    // RFC 9113 §8.4 requires a promised authority even for non-HTTP schemes.
+    if (!authority_ || authority_->empty() || (method_ != http_known_method::get && method_ != http_known_method::head) || request_.protocol_ || !request_.content_.without_content()) {
         return false;
-    }
-    if (!authority_) {
-        authority_.emplace();
     }
     return prepare(limit, target_policy, http_submit_status::accepted) == http_submit_status::accepted;
 }

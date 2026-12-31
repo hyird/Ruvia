@@ -10,6 +10,8 @@
 
 #include <tl/expected.hpp>
 
+#include "fields/http_field_kind.h"
+#include "message/http_message_access.h"
 #include "message/http_response_framing.h"
 #include "multiplexed/http_binary_message.h"
 #include "ruvia/detail/http_stream_submission.h"
@@ -66,7 +68,7 @@ template <typename engine_type, typename stream_type>
     }
     auto submitted = engine.submit_response_fields(stream, fields.nv(), plan.end_stream_);
     if (submitted) {
-        stream.message_.send_response_head(plan);
+        stream.message_.send_response_head(plan, response_has_known_header(response, response_header_etag));
         // Scheduling may retire a completed stream immediately.
         engine.schedule_response(stream, parse_http_binary_response_priority(response.headers()));
     }
@@ -184,6 +186,11 @@ template <bool allow_connect, typename engine_type, typename trailers_type>
     }
     if (trailers.empty()) {
         return engine.end_body_stream(*stream);
+    }
+    if constexpr (std::is_same_v<trailers_type, http_response_trailer_section>) {
+        if (trailers.has_etag() && stream->message_.sent_etag()) {
+            return http_finish_status::invalid_message;
+        }
     }
     typename engine_type::outbound_fields fields;
     if (!fields.prepare_trailers(trailers, engine.outbound_field_limit())) {

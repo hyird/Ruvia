@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -168,6 +169,19 @@ public:
         const std::array trailers{ruvia::http_header_view{"X-Complete", "yes"}};
         co_await std::move(*out).finish(trailers);
     }
+    ruvia::task<void> duplicate_etag(ruvia::stream_context& c) {
+        constexpr std::array headers{ruvia::http_header_view{"ETag", "\"head\""}};
+        constexpr std::array trailers{ruvia::http_header_view{"etag", "\"tail\""}};
+        auto head = c.response().stream_text({.headers_ = headers});
+        if (c.request().query("commit")) {
+            if (auto writer = co_await std::move(head).commit()) {
+                co_await writer->write("partial");
+                co_await std::move(*writer).finish(trailers);
+            }
+        } else {
+            co_await std::move(head).finish(trailers);
+        }
+    }
     ruvia::task<ruvia::http_response> plain(ruvia::buffered_context&) {
         co_return ruvia::response::text("plain");
     }
@@ -246,6 +260,7 @@ TEST(Ruvia, http1_response_policy_cors_trailers_head_304_connect_and_access_log)
             r.get("/policy-stream", &response_policy_routes::stream);
             r.get("/policy-secure-stream", &response_policy_routes::stream, ruvia::security_headers_middleware{});
             r.get("/policy-trailer-stream", &response_policy_routes::trailer_stream);
+            r.get("/duplicate-etag", &response_policy_routes::duplicate_etag);
             r.get("/policy-plain", &response_policy_routes::plain);
             r.get("/policy-head-loop", &response_policy_routes::head_loop);
             r.get("/policy-head-read-after-write", &response_policy_routes::head_read_after_write);
@@ -277,6 +292,13 @@ TEST(Ruvia, http1_response_policy_cors_trailers_head_304_connect_and_access_log)
     const auto h11 = exchange_http(ep, "GET /policy-trailer-stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     EXPECT_TRUE(h10 && lower_head(*h10).find("\r\ntrailer:") == std::string::npos && h10->ends_with("\r\n\r\nbody"));
     EXPECT_TRUE(h11 && lower_head(*h11).find("\r\ntrailer: x-complete") != std::string::npos && h11->ends_with("0\r\nX-Complete: yes\r\n\r\n"));
+    const auto before = exchange_http(ep, "GET /duplicate-etag HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    ASSERT_TRUE(before && before->starts_with("HTTP/1.1 500 "));
+    EXPECT_EQ(before->find("\"head\""), std::string::npos);
+    const auto after = exchange_http(ep, "GET /duplicate-etag?commit=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    ASSERT_TRUE(after && after->starts_with("HTTP/1.1 200 "));
+    EXPECT_NE(lower_head(*after).find("\r\netag: \"head\"\r\n"), std::string::npos);
+    EXPECT_TRUE(after->ends_with("partial\r\n"));
     for (const std::string_view req : {"GET /policy-secure-stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "HEAD /policy-secure-stream HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", "GET /policy-secure-stream?fail HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"}) {
         const auto out = exchange_http(ep, req);
         EXPECT_TRUE(out && out->find("X-Frame-Options: DENY\r\n") != std::string::npos && out->find("Content-Range:") == std::string::npos);

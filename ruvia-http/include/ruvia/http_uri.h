@@ -126,9 +126,10 @@ struct http_url_normalize_options final {
 };
 
 // Parses and normalizes an HTTP(S)/WS(S) URL: lowercases scheme and ASCII host,
-// optionally removes a trailing root dot and default port (80/443), ensures a
-// leading "/" path, and retains query and optional HTTP(S) fragment. WS(S)
-// fragments are invalid even when preserve_fragment_ is false.
+// optionally removes a trailing root dot and default port (80/443), supplies
+// "/" for an empty path and removes literal "." and ".." path segments (RFC
+// 3986 §6.2.2.3). Preserves path escapes, query and optional HTTP(S) fragment.
+// WS(S) fragments are invalid even when preserve_fragment_ is false.
 [[nodiscard]] std::optional<std::string> normalize_http_url(std::string_view value, http_url_normalize_options options = {}, http_url_parse_options parse_options = {});
 
 }  // namespace ruvia

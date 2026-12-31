@@ -86,7 +86,10 @@ public:
     [[nodiscard]] bool websocket_connect_ready() const noexcept {
         return can_accept_connect() && websocket_requested_ && (read_open() || saw_tunnel_data_);
     }
-    void send_response_head(const http_binary_response_head_plan& plan) noexcept;
+    void send_response_head(const http_binary_response_head_plan& plan, bool has_etag) noexcept;
+    [[nodiscard]] bool sent_etag() const noexcept {
+        return sent_etag_;
+    }
     void accept_connect() noexcept;
 
     // Decide the signal without releasing the writer until its event is queued.
@@ -155,6 +158,7 @@ private:
     bool exact_ : 1 {false};  // UINT64_MAX is a valid declared length.
     bool websocket_requested_ : 1 {false};
     bool saw_tunnel_data_ : 1 {false};
+    bool sent_etag_ : 1 {false};
 };
 
 }  // namespace ruvia::detail

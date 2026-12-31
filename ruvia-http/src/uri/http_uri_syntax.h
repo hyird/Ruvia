@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -66,6 +67,9 @@ struct uri_path_query final {
 // Only origin-form requires '/'. Only a redirect may discard a segment
 // containing %00 before the resulting origin-form path is checked.
 [[nodiscard]] std::optional<uri_path_query> parse_uri_path_query(borrowed_text target, uri_path_kind kind, http_request_target_policy policy) noexcept;
+// Append '/' and remove dot segments from the merged path. Both inputs
+// exclude the initial slash; a nonempty base directory ends in '/'.
+void append_normalized_uri_path(std::string& output, std::string_view directory, std::string_view path, std::size_t suffix_size);
 // The enclosing target has already established a valid policy.
 [[nodiscard]] bool is_valid_uri_query_or_fragment(std::string_view value, http_request_target_policy policy) noexcept;
 

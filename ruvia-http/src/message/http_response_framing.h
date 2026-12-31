@@ -36,11 +36,15 @@ namespace ruvia::detail {
     return http_ascii_equals_ignore_case(http_trim_ows(http_response_header_state_access::known_header_value(response.headers(), response_header_transfer_encoding)), "chunked");
 }
 
-[[nodiscard]] bool has_http_response_challenge(const http_response_headers& headers, std::string_view name) noexcept;
+[[nodiscard]] bool has_http_response_challenge(const http_response_headers& headers, std::string_view name);
+[[nodiscard]] bool valid_http_response_lists(const http_response_headers& headers) noexcept;
 
 // RFC 9110 §§15.5.2, 15.5.6 and 15.5.8. The application chooses the
 // challenge and allowed methods. An explicitly empty Allow is meaningful.
-[[nodiscard]] inline bool has_required_response_fields(const http_response& response) noexcept {
+[[nodiscard]] inline bool has_required_response_fields(const http_response& response) {
+    if (response_has_known_header(response, response_header_allow | response_header_trailer) && !valid_http_response_lists(response.headers())) {
+        return false;
+    }
     switch (response.status().value()) {
         case http_status::unauthorized.value():
             return has_http_response_challenge(response.headers(), "WWW-Authenticate");
@@ -224,7 +228,7 @@ struct http_binary_buffered_response_head final {
     http_binary_response_head_plan plan_;
 };
 
-[[nodiscard]] inline tl::expected<http_binary_buffered_response_head, http_response_head_error> plan_http_binary_buffered_response_head(http_known_method request_method, const http_response& response) noexcept {
+[[nodiscard]] inline tl::expected<http_binary_buffered_response_head, http_response_head_error> plan_http_binary_buffered_response_head(http_known_method request_method, const http_response& response) {
     if (!valid_http_binary_response_control(response) || !has_required_response_fields(response)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }

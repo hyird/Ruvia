@@ -17,7 +17,6 @@
 #include "fields/http_field_kind.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http_field_syntax.h"
-#include "ruvia/quic_varint.h"
 #include "uri/http_uri_syntax.h"
 
 namespace ruvia::detail {
@@ -317,90 +316,72 @@ void http3_raw_header_inspector::feed_qpack_encoder(std::span<const std::byte> p
 }
 
 void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, std::span<const std::byte> bytes) {
-    if (observers_.frame_observer_ == nullptr) {
-        if (settings_.qpack_max_dtable_capacity_ == 0) {
+    if (stream_id == peer_qpack_decoder_stream_id_) {
+        return;
+    }
+    if (stream_id != peer_control_stream_id_ && stream_id != qpack_encoder_stream_id_) {
+        // Only split stream types and ignored streams need a table entry.
+        // A completed entry ensures later payload cannot be mistaken for a type.
+        auto* pending = uni_scanners_ ? uni_scanners_->find(stream_id) : nullptr;
+        if (pending && !pending->partial()) {
             return;
         }
-        if (qpack_encoder_stream_id_.has_value()) {
-            if (stream_id == *qpack_encoder_stream_id_) {
-                feed_qpack_encoder(bytes);
-            }
-            return;
-        }
-        if (stream_id == peer_control_stream_id_ || stream_id == peer_qpack_decoder_stream_id_) {
-            return;
-        }
-        auto* scanner = uni_scanners_ ? uni_scanners_->find(stream_id) : nullptr;
-        if (scanner == nullptr) {
-            if (const auto stream_type = decode_quic_varint(bytes)) {
-                if (stream_type->value_ == 0 && !peer_control_stream_id_) {
-                    peer_control_stream_id_ = stream_id;
-                    return;
-                }
-                if (stream_type->value_ == 2) {
-                    qpack_encoder_stream_id_ = stream_id;
-                    uni_scanners_.reset();
-                    feed_qpack_encoder(bytes.subspan(stream_type->encoded_bytes_));
-                    return;
-                }
-                if (stream_type->value_ == 3 && !peer_qpack_decoder_stream_id_) {
-                    peer_qpack_decoder_stream_id_ = stream_id;
-                    return;
-                }
+        http3_varint_reader initial;
+        const auto type = (pending ? *pending : initial).take(bytes);
+        if (!type || *type > 3) {
+            if (!pending) {
                 if (!uni_scanners_) {
                     uni_scanners_ = std::make_unique<uni_scanner_table>();
                 }
-                (void)uni_scanners_->try_emplace(stream_id, http3_frame_scanner::mode::ignored);
-                return;
+                (void)uni_scanners_->try_emplace(stream_id, initial);
             }
-            if (!uni_scanners_) {
-                uni_scanners_ = std::make_unique<uni_scanner_table>();
-            }
-            scanner = uni_scanners_->try_emplace(stream_id, http3_frame_scanner::mode::unidirectional_qpack_only).first;
+            return;
         }
-        scanner->scan(
-            bytes,
-            [](std::uint64_t, std::uint64_t) noexcept {},
-            [this, stream_id](std::uint64_t type, std::span<const std::byte> payload, bool) {
-            if (type == http3_frame_scanner::qpack_encoder_payload_type) {
-                if (!qpack_encoder_stream_id_) {
-                    qpack_encoder_stream_id_ = stream_id;
-                }
-                if (*qpack_encoder_stream_id_ == stream_id) {
-                    feed_qpack_encoder(payload);
-                }
-            }
-        });
-        if (scanner->is_qpack_encoder()) {
-            qpack_encoder_stream_id_ = stream_id;
-            uni_scanners_.reset();
+        if (pending) {
+            (void)uni_scanners_->erase(stream_id);
         }
-        return;
+        if (*type == 1) {
+            // RFC 9114 §§4.6, 6.2.2: no MAX_PUSH_ID was ever sent.
+            record_protocol_error(role_ == http_connection_role::client ? NGHTTP3_ERR_H3_ID_ERROR : NGHTTP3_ERR_H3_STREAM_CREATION_ERROR);
+            return;
+        }
+        auto& id = *type == 0 ? peer_control_stream_id_ : (*type == 2 ? qpack_encoder_stream_id_ : peer_qpack_decoder_stream_id_);
+        if (id) {
+            record_protocol_error(NGHTTP3_ERR_H3_STREAM_CREATION_ERROR);
+            return;
+        }
+        id = stream_id;
     }
+    if (stream_id == peer_control_stream_id_) {
+        const auto frame_callback = [this, stream_id](std::uint64_t type, std::uint64_t length) noexcept {
+            observe_frame(stream_id, type, length);
+            // RFC 9114 §7.2.3: neither endpoint has any push ID to cancel.
+            if (type == static_cast<std::uint64_t>(http3_frame_type::cancel_push)) {
+                const bool varint_size = length == 1 || length == 2 || length == 4 || length == 8;
+                record_protocol_error(varint_size ? NGHTTP3_ERR_H3_ID_ERROR : NGHTTP3_ERR_H3_FRAME_ERROR);
+            }
+        };
+        control_scanner_.scan(bytes, frame_callback, [](std::uint64_t, std::span<const std::byte>, bool) noexcept {});
+    } else if (stream_id == qpack_encoder_stream_id_ && settings_.qpack_max_dtable_capacity_ != 0) {
+        feed_qpack_encoder(bytes);
+    }
+}
 
-    if (!uni_scanners_) {
-        uni_scanners_ = std::make_unique<uni_scanner_table>();
-    }
-    auto* scanner = uni_scanners_->find(stream_id);
-    if (scanner == nullptr) {
-        scanner = uni_scanners_->try_emplace(stream_id, http3_frame_scanner::mode::unidirectional_observe_control).first;
-    }
-    const auto frame_callback = [this, stream_id](std::uint64_t type, std::uint64_t length) noexcept {
-        observe_frame(stream_id, type, length);
-    };
-    scanner->scan(bytes, frame_callback, [this, stream_id](std::uint64_t type, std::span<const std::byte> payload, bool) {
-        if (type == http3_frame_scanner::qpack_encoder_payload_type && settings_.qpack_max_dtable_capacity_ != 0) {
-            if (!qpack_encoder_stream_id_) {
-                qpack_encoder_stream_id_ = stream_id;
-            }
-            if (*qpack_encoder_stream_id_ == stream_id) {
-                feed_qpack_encoder(payload);
-            }
+bool http3_raw_header_inspector::incomplete_stream_type(std::int64_t stream_id) const noexcept {
+    const auto* reader = uni_scanners_ ? uni_scanners_->find(stream_id) : nullptr;
+    return reader && reader->partial();
+}
+
+int http3_raw_header_inspector::inspect_fin(std::int64_t stream_id) const noexcept {
+    if ((stream_id & 2) != 0) {
+        // Includes FIN on the last byte of the type (RFC 9114 §6.2.1, RFC 9204 §4.2).
+        if (stream_id == peer_control_stream_id_ || stream_id == qpack_encoder_stream_id_ || stream_id == peer_qpack_decoder_stream_id_) {
+            return NGHTTP3_ERR_H3_CLOSED_CRITICAL_STREAM;
         }
-    });
-    if (!qpack_encoder_stream_id_ && scanner->is_qpack_encoder()) {
-        qpack_encoder_stream_id_ = stream_id;
+    } else if (const auto* stream = bidi_streams_.find(stream_id); stream && !stream->read_aborted_ && stream->frame_scanner_.partial_frame()) {
+        return NGHTTP3_ERR_H3_FRAME_ERROR;
     }
+    return 0;
 }
 
 int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span<const std::byte> bytes, bool track_bidi_stream, bool read_aborted) {
@@ -433,8 +414,12 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
         stream->read_aborted_ = true;
         clear_blocked(*stream);
     }
-    const auto frame_callback = [this, stream_id](std::uint64_t type, std::uint64_t length) noexcept {
-        observe_frame(stream_id, type, length);
+    const auto frame_callback = [this, stream](std::uint64_t type, std::uint64_t length) noexcept {
+        observe_frame(stream->id_, type, length);
+        // RFC 9114 §7.2.5: no push ID is in range without MAX_PUSH_ID.
+        if (!stream->read_aborted_ && role_ == http_connection_role::client && type == static_cast<std::uint64_t>(http3_frame_type::push_promise)) {
+            record_protocol_error(length == 0 ? NGHTTP3_ERR_H3_FRAME_ERROR : NGHTTP3_ERR_H3_ID_ERROR);
+        }
     };
     stream->frame_scanner_.scan(bytes, frame_callback, [this, stream](std::uint64_t type, std::span<const std::byte> payload, bool frame_ended) {
         if (type == static_cast<std::uint64_t>(http3_frame_type::headers)) {

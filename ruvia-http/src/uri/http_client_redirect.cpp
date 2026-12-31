@@ -1,6 +1,5 @@
 #include "ruvia/http_client_redirect.h"
 
-#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -16,9 +15,7 @@
 namespace ruvia {
 namespace {
 
-// RFC 3986 §5.2.4. Keep the last contiguous run borrowed until another
-// survives. A chain of ".." can then drop a whole directory before we copy it.
-// Runs exclude the initial '/' and end in '/', including empty segments.
+// RFC 3986 §5.2.2: only a nonempty path undergoes dot-segment removal.
 [[nodiscard]] std::optional<std::string> resolve_redirect_target(const detail::uri_path_query& base, const detail::uri_path_query& reference) {
     auto path = reference.path_;
     auto query = reference.query_suffix_;
@@ -40,52 +37,8 @@ namespace {
         directory = base.path_.substr(1, base.path_.rfind('/'));
     }
 
-    std::string result{"/"};
-    std::string_view pending;
-    const auto keep = [&](std::string_view run) {
-        if (!run.empty()) {
-            // Reserve the merge bound only if discontiguous runs already
-            // require heap storage. Otherwise wait for the exact final size.
-            if (pending.size() > result.capacity() - result.size()) {
-                result.reserve(1 + directory.size() + path.size() + query.size());
-            }
-            result.append(pending);
-            pending = run;
-        }
-    };
-    const auto consume = [&](std::string_view input) {
-        std::size_t offset = 0;
-        while (offset < input.size()) {
-            const auto dot = input.find('.', offset);
-            if (dot == std::string_view::npos) {
-                break;
-            }
-            const bool parent = input.substr(dot).starts_with("..");
-            const auto end = dot + (parent ? 2U : 1U);
-            if ((dot != 0 && input[dot - 1] != '/') || (end != input.size() && input[end] != '/')) {
-                offset = end;
-                continue;
-            }
-            auto run = input.substr(0, dot);
-            if (parent) {
-                auto& last = run.empty() ? pending : run;
-                if (!last.empty()) {
-                    const auto slash = last.substr(0, last.size() - 1).rfind('/');
-                    last = slash == std::string_view::npos ? std::string_view{} : last.substr(0, slash + 1);
-                } else if (result.size() > 1) {
-                    result.resize(result.rfind('/', result.size() - 2) + 1);
-                }
-            }
-            keep(run);
-            input.remove_prefix(end == input.size() ? end : end + 1);
-            offset = 0;
-        }
-        return input;
-    };
-    keep(consume(directory));
-    const auto tail = consume(path);
-    result.reserve(result.size() + pending.size() + tail.size() + query.size());
-    result.append(pending).append(tail);
+    std::string result;
+    detail::append_normalized_uri_path(result, directory, path, query.size());
     // Malformed escapes failed during parsing. Reject %00 only if it
     // survives dot-segment removal, and only in the path.
     if (reference.path_.find("%00") != std::string_view::npos && result.find("%00") != std::string::npos) {
@@ -216,7 +169,10 @@ tl::expected<http_client_resolved_redirect, http_client_redirect_resolution_erro
     if (!resolved) {
         return tl::unexpected(http_client_redirect_resolution_error::invalid_location);
     }
-    return http_client_resolved_redirect(target_scheme, std::string(resolved_host), port, std::move(*resolved), cross_origin);
+    // An origin-form base always has a path. Only a new authority can
+    // replace it with an empty one (RFC 3986 §5.2.2).
+    const bool has_path = !authority || !parts->path_.empty();
+    return http_client_resolved_redirect(target_scheme, std::string(resolved_host), port, std::move(*resolved), cross_origin, has_path);
 }
 
 }  // namespace ruvia

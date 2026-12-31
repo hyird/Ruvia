@@ -85,20 +85,23 @@ void skip_extension_ows(std::string_view& input) noexcept {
     return true;
 }
 
-// Syntax errors fail the whole field. Unsupported parameters clear only the
-// candidate, so the remaining syntax is still checked and a later offer may be selected.
-[[nodiscard]] bool consume_websocket_extension(std::string_view input, std::optional<permessage_deflate_params>* candidate) noexcept {
+// Invalid permessage-deflate parameters disqualify a received offer, not its
+// alternatives (RFC 7692 §7). A sender must validate every offer it generates.
+[[nodiscard]] bool consume_websocket_extension(std::string_view input, http_field_list_role role, std::optional<permessage_deflate_params>* selected) noexcept {
     const auto name = take_extension_token(input);
     if (name.empty()) {
         return false;
     }
-    if (candidate != nullptr && http_ascii_equals_ignore_case(name, "permessage-deflate")) {
+    std::optional<permessage_deflate_params> generated;
+    auto* candidate = role == http_field_list_role::sender ? &generated : selected;
+    const bool deflate = candidate != nullptr && http_ascii_equals_ignore_case(name, "permessage-deflate");
+    if (deflate) {
         candidate->emplace();
     }
     for (;;) {
         skip_extension_ows(input);
         if (input.empty()) {
-            return true;
+            return role == http_field_list_role::recipient || !deflate || generated.has_value();
         }
         if (input.front() != ';') {
             return false;
@@ -144,8 +147,8 @@ void skip_extension_ows(std::string_view& input) noexcept {
 
 [[nodiscard]] bool append_websocket_extension_list(std::string_view input, http_field_list_role role, bool& has_extension, std::optional<permessage_deflate_params>* selected = nullptr) noexcept {
     // RFC 9110 §5.6.1: only recipients may skip empty elements.
-    return http_visit_list_members(input, role, [&has_extension, selected](std::string_view member) noexcept {
-        if (!consume_websocket_extension(member, selected != nullptr && !*selected ? selected : nullptr)) {
+    return http_visit_list_members(input, role, [&has_extension, role, selected](std::string_view member) noexcept {
+        if (!consume_websocket_extension(member, role, selected != nullptr && !*selected ? selected : nullptr)) {
             return http_field_list_parse_status::malformed;
         }
         has_extension = true;
@@ -160,8 +163,9 @@ void skip_extension_ows(std::string_view& input) noexcept {
         (!extension.empty() && !size.add_field("sec-websocket-extensions", extension))) {
         throw std::length_error("WebSocket handshake response headers are too large");
     }
+    http_unframed_response_sender_validator validator;
     for (const auto& header : headers) {
-        validate_websocket_response_header(header);
+        validate_websocket_response_header(header, validator);
         if (!size.add_field(header.name(), header.value())) {
             throw std::length_error("WebSocket handshake response headers are too large");
         }
@@ -237,6 +241,10 @@ bool websocket_request_header_validator::observe_header(http_field_kind kind, st
             valid_ = false;
         }
         version_present_ = true;
+    } else if (kind == http_field_kind::origin && role_ == http_field_list_role::recipient) {
+        // Generic HTTP admission leaves Origin to the application. It is a
+        // handshake component here (RFC 6455 §4.2.1), independent of site policy.
+        valid_ = valid_ && is_valid_http_origin_field_value(value);
     } else if (kind == http_field_kind::sec_websocket_protocol) {
         protocols_present_ = true;
         if (role_ == http_field_list_role::recipient) {
@@ -276,16 +284,16 @@ websocket_handshake_validation_result websocket_request_header_validator::finish
     return {};
 }
 
-const http_field_classification& validate_websocket_response_header(const http_header_view& header) {
+const http_field_classification& validate_websocket_response_header(const http_header_view& header, http_unframed_response_sender_validator& validator) {
     const auto name = header.name();
-    const auto& field = classify_http_field_name(name);
-    if (!field.valid_name(name) || !is_valid_http_header_value(header.value())) {
+    const auto* field = validator.validate(name, header.value());
+    if (field == nullptr) {
         throw std::invalid_argument("invalid WebSocket handshake response header");
     }
-    if ((field.kind_ != http_field_kind::host && field.kind_ != http_field_kind::expect && field.managed_by_request_writer()) || is_sec_websocket_header(name)) {
+    if (field->connection_specific() || field->kind_ == http_field_kind::te || is_sec_websocket_header(name)) {
         throw std::invalid_argument("WebSocket handshake controls this response header");
     }
-    return field;
+    return *field;
 }
 
 websocket_handshake_validation_result validate_extended_connect_websocket_headers(const http_request& request, websocket_handshake_validation_options options) noexcept {
@@ -306,7 +314,7 @@ namespace ruvia {
 std::optional<permessage_deflate_params> parse_permessage_deflate_params(std::string_view element) noexcept {
     detail::skip_extension_ows(element);
     std::optional<permessage_deflate_params> params;
-    if (!detail::consume_websocket_extension(element, &params)) {
+    if (!detail::consume_websocket_extension(element, http_field_list_role::recipient, &params)) {
         return std::nullopt;
     }
     return params;

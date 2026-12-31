@@ -21,46 +21,53 @@
 
 namespace ruvia::detail {
 
-// Reads HTTP/3 frame headers (RFC 9114 §7.1) and optional frame/QPACK-encoder
-// payload slices off one stream without buffering: a varint split
-// across inputs is accumulated in place. Unidirectional streams other than
-// control (0x00, when observed) and QPACK encoder (0x02) are ignored after
-// their stream type.
-class http3_frame_scanner final {
+// The stream type and both frame header integers can each span several reads.
+class http3_varint_reader final {
 public:
-    enum class mode : std::uint8_t {
-        bidirectional,
-        unidirectional_observe_control,
-        unidirectional_qpack_only,
-        ignored,
-    };
-
-    static constexpr std::uint64_t qpack_encoder_payload_type = (~std::uint64_t{0});
-
-    explicit http3_frame_scanner(mode scan_mode = mode::bidirectional) noexcept :
-        phase_(scan_mode == mode::bidirectional ? phase::frame_type : (scan_mode == mode::ignored ? phase::ignored : phase::stream_type)),
-        observe_control_(scan_mode == mode::unidirectional_observe_control) {}
-
-    [[nodiscard]] bool is_qpack_encoder() const noexcept {
-        return phase_ == phase::qpack_encoder;
+    [[nodiscard]] bool partial() const noexcept {
+        return remaining_ != 0;
     }
 
+    [[nodiscard]] std::optional<std::uint64_t> take(std::span<const std::byte>& bytes) noexcept {
+        while (!bytes.empty()) {
+            const auto byte = std::to_integer<unsigned>(bytes.front());
+            bytes = bytes.subspan(1);
+            if (!partial()) {
+                remaining_ = 1U << (byte >> 6);
+                value_ = byte & 0x3fU;
+            } else {
+                value_ = (value_ << 8) | byte;
+            }
+            if (--remaining_ == 0) {
+                return value_;
+            }
+        }
+        return std::nullopt;
+    }
+
+private:
+    std::uint64_t value_{0};
+    unsigned remaining_{0};
+};
+
+// RFC 9114 §7.1: consume frame headers and pass through payload slices without buffering.
+class http3_frame_scanner final {
+public:
     [[nodiscard]] bool receiving_headers() const noexcept {
-        return (phase_ == phase::frame_length || phase_ == phase::payload) && type_ == static_cast<std::uint64_t>(http3_frame_type::headers);
+        return phase_ != phase::frame_type && type_ == static_cast<std::uint64_t>(http3_frame_type::headers);
+    }
+
+    [[nodiscard]] bool partial_frame() const noexcept {
+        return phase_ != phase::frame_type || integer_.partial();
     }
 
     template <typename observe_frame_type, typename observe_payload_type>
     void scan(std::span<const std::byte> bytes, observe_frame_type&& observe_frame, observe_payload_type&& observe_payload) {
-        std::size_t offset = 0;
-        while (offset < bytes.size() && phase_ != phase::ignored) {
-            if (phase_ == phase::qpack_encoder) {
-                observe_payload(qpack_encoder_payload_type, bytes.subspan(offset), false);
-                return;
-            }
+        while (!bytes.empty()) {
             if (phase_ == phase::payload) {
-                const auto take = static_cast<std::size_t>((std::min)(remaining_, static_cast<std::uint64_t>(bytes.size() - offset)));
-                const auto slice = bytes.subspan(offset, take);
-                offset += take;
+                const auto take = static_cast<std::size_t>((std::min)(remaining_, static_cast<std::uint64_t>(bytes.size())));
+                const auto slice = bytes.first(take);
+                bytes = bytes.subspan(take);
                 remaining_ -= take;
                 const bool ended = remaining_ == 0;
                 if (ended) {
@@ -69,36 +76,16 @@ public:
                 observe_payload(type_, slice, ended);
                 continue;
             }
-            const auto byte = static_cast<std::uint8_t>(bytes[offset++]);
-            if (varint_size_ == 0) {
-                varint_size_ = static_cast<std::uint8_t>(1U << (byte >> 6));
-                value_ = byte & 0x3fU;
-                varint_read_ = 1;
-            } else {
-                value_ = (value_ << 8) | byte;
-                ++varint_read_;
+            const auto value = integer_.take(bytes);
+            if (!value) {
+                return;
             }
-            if (varint_read_ != varint_size_) {
-                continue;
-            }
-            varint_size_ = 0;
-            if (phase_ == phase::stream_type) {
-                // RFC 9114 §6.2.1 / RFC 9204 §4.2: track control (0x00) frames
-                // only when frame observation is active, and QPACK encoder (0x02)
-                // stream bytes.
-                if (value_ == 0) {
-                    phase_ = observe_control_ ? phase::frame_type : phase::ignored;
-                } else if (value_ == 2) {
-                    phase_ = phase::qpack_encoder;
-                } else {
-                    phase_ = phase::ignored;
-                }
-            } else if (phase_ == phase::frame_type) {
-                type_ = value_;
+            if (phase_ == phase::frame_type) {
+                type_ = *value;
                 phase_ = phase::frame_length;
             } else {
-                remaining_ = value_;
-                observe_frame(type_, value_);
+                remaining_ = *value;
+                observe_frame(type_, remaining_);
                 if (remaining_ == 0) {
                     phase_ = phase::frame_type;
                     observe_payload(type_, {}, true);
@@ -111,21 +98,15 @@ public:
 
 private:
     enum class phase : std::uint8_t {
-        stream_type,
         frame_type,
         frame_length,
         payload,
-        qpack_encoder,
-        ignored,
     };
 
-    phase phase_;
-    bool observe_control_{false};
-    std::uint8_t varint_size_{0};
-    std::uint8_t varint_read_{0};
-    std::uint64_t value_{0};
+    http3_varint_reader integer_;
     std::uint64_t type_{0};
     std::uint64_t remaining_{0};
+    phase phase_{phase::frame_type};
 };
 
 // Charge and observe QPACK fields before nghttp3's HTTP validator can drop
@@ -151,9 +132,10 @@ public:
     http3_raw_header_inspector(http3_raw_header_inspector&&) = delete;
     http3_raw_header_inspector& operator=(http3_raw_header_inspector&&) = delete;
 
-    // Returns 0 or a negative nghttp3 error code if the shadow QPACK decoder
-    // encountered a non-NOMEM protocol/fatal failure.
+    // Returns 0 or a negative nghttp3 error code from frame or QPACK inspection.
     [[nodiscard]] int inspect_stream(std::int64_t stream_id, std::span<const std::byte> bytes, bool track_bidi_stream, bool read_aborted);
+    [[nodiscard]] bool incomplete_stream_type(std::int64_t stream_id) const noexcept;
+    [[nodiscard]] int inspect_fin(std::int64_t stream_id) const noexcept;
     [[nodiscard]] bool receiving_headers(std::int64_t stream_id) const noexcept;
     void abort_stream_read(std::int64_t stream_id) noexcept;
     void erase_unidirectional(std::int64_t stream_id) noexcept;
@@ -161,7 +143,7 @@ public:
     [[nodiscard]] section_report take_section(std::int64_t stream_id) noexcept;
 
 private:
-    using uni_scanner_table = indexed_stream_table<std::int64_t, http3_frame_scanner>;
+    using uni_scanner_table = indexed_stream_table<std::int64_t, http3_varint_reader>;
 
     struct qpack_decoder_deleter final {
         void operator()(nghttp3_qpack_decoder* decoder) const noexcept {
@@ -188,7 +170,7 @@ private:
             field_size_(field_limit) {}
 
         const std::int64_t id_;
-        http3_frame_scanner frame_scanner_{http3_frame_scanner::mode::bidirectional};
+        http3_frame_scanner frame_scanner_;
         std::unique_ptr<nghttp3_qpack_stream_context, qpack_sctx_deleter> qpack_sctx_;
         std::string blocked_headers_;
         // Boundaries between queued HEADERS; a single blocked section needs no index.
@@ -227,6 +209,7 @@ private:
     http_c_library_memory* memory_;
     const nghttp3_mem* memory_table_;
     int protocol_error_{0};
+    http3_frame_scanner control_scanner_;
     std::optional<std::int64_t> peer_control_stream_id_;
     std::optional<std::int64_t> qpack_encoder_stream_id_;
     std::optional<std::int64_t> peer_qpack_decoder_stream_id_;
