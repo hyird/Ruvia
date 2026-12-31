@@ -446,6 +446,12 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
     return protocol_error_;
 }
 
+bool http3_raw_header_inspector::receiving_headers(std::int64_t stream_id) const noexcept {
+    const auto* stream = bidi_streams_.find(stream_id);
+    // QPACK can be blocked even after the whole frame arrived.
+    return stream && (stream->blocked_ || stream->frame_scanner_.receiving_headers());
+}
+
 void http3_raw_header_inspector::abort_stream_read(std::int64_t stream_id) noexcept {
     if (auto* stream = bidi_streams_.find(stream_id)) {
         stream->read_aborted_ = true;

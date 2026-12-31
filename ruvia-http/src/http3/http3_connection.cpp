@@ -888,6 +888,10 @@ void http_multiplex_progress_access::clear(http3_connection& connection) noexcep
     connection.impl_->progress_.clear();
 }
 
+bool http_multiplex_progress_access::receiving_headers(const http3_connection& connection, http_stream_id stream_id) noexcept {
+    return connection.impl_->raw_header_inspector_.receiving_headers(static_cast<std::int64_t>(stream_id));
+}
+
 }  // namespace detail
 
 }  // namespace ruvia

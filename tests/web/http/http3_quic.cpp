@@ -947,7 +947,12 @@ TEST(Ruvia, http3_outbound_alt_svc_isolation_425_retry_origin_reprioritize_and_s
             for (int i = 0; i < 8 && !resumed; ++i) {
                 resumed = (co_await after_idle(route_options(auth_a))).early_;
             }
-            EXPECT_TRUE(resumed && !(co_await after_idle(route_options(auth_a, std::nullopt, "127.0.0.1"))).early_ && !(co_await after_idle(route_options("b.localhost:" + std::to_string(udp_port)))).early_);
+            EXPECT_TRUE(resumed);
+            auto once = route_options(auth_a);
+            once.allow_replay_ = false;
+            EXPECT_FALSE((co_await after_idle(std::move(once))).early_);
+            EXPECT_FALSE((co_await after_idle(route_options(auth_a, std::nullopt, "127.0.0.1"))).early_);
+            EXPECT_FALSE((co_await after_idle(route_options("b.localhost:" + std::to_string(udp_port)))).early_);
 
             EXPECT_EQ(co_await get_text(c, "/resumption/safe"), "one-rtt");
             (void)co_await ruvia::sleep_for(owner.worker(), 250ms);

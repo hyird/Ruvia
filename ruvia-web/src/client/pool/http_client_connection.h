@@ -8,7 +8,7 @@
 #include <string_view>
 #include <system_error>
 
-#include "client/exchange/http_client_deadlines.h"
+#include "client/exchange/http_client_execution.h"
 #include "client/exchange/http_client_multiplexed.h"
 #include "client/exchange/http_client_request_storage.h"
 #include "client/http2/http2_client_session.h"
@@ -19,13 +19,11 @@
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/pool_lease.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
-#include "ruvia/worker_timer.h"
 
 #ifdef RUVIA_ENABLE_HTTP2
 #include "ruvia/http2_connection.h"
@@ -36,15 +34,6 @@ namespace ruvia::detail {
 
 class http_client_pool;
 class http_client_response_state;
-
-#ifdef RUVIA_ENABLE_HTTP2
-enum class http2_exchange_result : std::uint8_t {
-    complete,
-    use_http1,
-    extended_connect_unavailable,
-};
-
-#endif
 
 // One physical connection owner of an http_client_pool for one route: its
 // transport, the HTTP/1 parse buffers and the HTTP/2 session with its stream
@@ -88,7 +77,7 @@ public:
     [[nodiscard]] std::size_t available_http2_request_streams() const noexcept;
 #endif
     [[nodiscard]] bool idle_unconnected() const noexcept {
-        if (connected_ || http1_operations_ != 0) {
+        if (connected_) {
             return false;
         }
 #ifdef RUVIA_ENABLE_HTTP2
@@ -99,9 +88,8 @@ public:
         return true;
     }
 
-    [[nodiscard]] task<bool> ensure_connected(client_exchange_deadline_tracker& deadlines, stop_token stop_token_value, http_client_response_state& response);
+    [[nodiscard]] task<bool> ensure_connected(client_request_execution& execution);
     void close() noexcept;
-    void begin_idle() noexcept;
     void on_idle_if_unused() noexcept;
     void end_idle() noexcept;
     void close_idle() noexcept;
@@ -112,7 +100,7 @@ public:
     void throw_if_aborted() const;
 
 #ifdef RUVIA_ENABLE_HTTP2
-    [[nodiscard]] task<http2_exchange_result> execute_http2(const http_client_request_storage& request, client_exchange_deadline_tracker& deadlines, stop_token stop_token_value, http_client_response_state& state_value);
+    [[nodiscard]] task<client_attempt_result> execute_http2(const client_request_execution& execution);
 
     // http2_client_session handler.
     void on_http2_event(http2_event& event);
@@ -134,9 +122,6 @@ public:
 #ifdef RUVIA_ENABLE_HTTP2
     http2_client_session http2_;
 #endif
-    pool_lease_scheduler connect_scheduler_;
-    pool_lease_scheduler http1_scheduler_;
-    std::size_t http1_operations_{0};
     http_client_response_state* http1_response_{nullptr};
     std::uint64_t generation_{0};
     protocol_type protocol_{protocol_type::unknown};
@@ -144,7 +129,8 @@ public:
     bool retired_{false};
     bool address_retired_{false};
     bool fresh_{false};
-    const client_alpn alpn_;
+    client_alpn alpn_;
+    // Exclusive for TCP negotiation and HTTP/1; shared only after h2 starts.
     std::size_t users_{0};
     http_client_idle_node idle_node_{};
 
@@ -158,9 +144,6 @@ private:
     void close_http2_session() noexcept;
 #endif
     [[nodiscard]] task<void> watch_idle_http1();
-#ifdef RUVIA_ENABLE_HTTP2
-    [[nodiscard]] task<void> wait_for_http2_session_stop(const operation_deadline& timeout, stop_token stop_token_value, http_client_response_state& response);
-#endif
 
     http_client_pool& pool_;
     std::size_t index_;
@@ -171,15 +154,13 @@ private:
 #ifdef RUVIA_ENABLE_HTTP2
     multiplexed_client_streams<http2_client_stream> http2_streams_;
     std::size_t http2_session_requests_{0};
-    std::size_t state_waiter_count_{0};
+    client_attempt_status http2_unprocessed_{client_attempt_status::unprocessed};
 #endif
     worker_signal idle_watch_signal_;
     std::uint64_t idle_period_{0};
     bool idle_watch_wanted_{false};
     bool idle_wait_pending_{false};
     bool idle_watcher_started_{false};
-    // Last: destroyed first, so its completion never sees a retiring connection.
-    worker_timer_registration idle_timer_;
 };
 
 }  // namespace ruvia::detail

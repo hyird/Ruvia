@@ -499,10 +499,11 @@ struct http_client_attempt final {
 #endif
     bool informational_active_{false};
     bool body_write_complete_{false};
+    bool response_started_{false};
 };
 
 // Lives in the request coroutine or push driver, inside the response pin.
-// A connection lease and cancellation may span several attempts (HTTP/3).
+// Each attempt releases its stream, cancellation and lease before re-entry.
 struct http_client_exchange_control_state final {
     [[nodiscard]] static http_client_in_flight_reservation reserve(http_client_response_state& response);
     http_client_exchange_control_state(http_client_response_state& response, http_client_in_flight_reservation charge, http_client_request_storage* request) noexcept;

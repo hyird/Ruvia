@@ -6,6 +6,7 @@
 
 #include "ruvia/stop_token.h"
 #include "ruvia/worker_cancellation.h"
+#include "ruvia/worker_timer.h"
 
 namespace ruvia::detail {
 
@@ -109,6 +110,7 @@ struct http_client_idle_node final {
     bool linked_{false};
     http_client_idle_link pool_link_{};
     http_client_idle_link worker_link_{};
+    worker_timer_registration timer_{};
 };
 
 template <http_client_idle_link http_client_idle_node::* link_member>

@@ -88,6 +88,9 @@ struct http_multiplex_progress_access final {
         return peek(connection).wake_all_;
     }
     static void clear(http2_connection& connection) noexcept;
+    // A field section can span input calls without a published stream event.
+    // PUSH_PROMISE is not a response on its associated stream.
+    [[nodiscard]] static bool receiving_headers(const http2_connection& connection, http_stream_id stream_id) noexcept;
     // All serialized bytes still owned by the codec, including HEADERS,
     // CONTINUATION and zero-length DATA. Drained batches belong to the writer.
     [[nodiscard]] static std::size_t pending_output_bytes(const http2_connection& connection) noexcept;
@@ -107,6 +110,7 @@ struct http_multiplex_progress_access final {
         return peek(connection).wake_all_;
     }
     static void clear(http3_connection& connection) noexcept;
+    [[nodiscard]] static bool receiving_headers(const http3_connection& connection, http_stream_id stream_id) noexcept;
     [[nodiscard]] static http_multiplex_progress_view peek(const http3_quic_connection& connection RUVIA_LIFETIMEBOUND) noexcept;
     [[nodiscard]] static std::span<const http_stream_id> dirty_streams(const http3_quic_connection& connection RUVIA_LIFETIMEBOUND) noexcept {
         return peek(connection).dirty_streams_;

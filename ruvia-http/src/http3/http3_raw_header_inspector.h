@@ -45,6 +45,10 @@ public:
         return phase_ == phase::qpack_encoder;
     }
 
+    [[nodiscard]] bool receiving_headers() const noexcept {
+        return (phase_ == phase::frame_length || phase_ == phase::payload) && type_ == static_cast<std::uint64_t>(http3_frame_type::headers);
+    }
+
     template <typename observe_frame_type, typename observe_payload_type>
     void scan(std::span<const std::byte> bytes, observe_frame_type&& observe_frame, observe_payload_type&& observe_payload) {
         std::size_t offset = 0;
@@ -150,6 +154,7 @@ public:
     // Returns 0 or a negative nghttp3 error code if the shadow QPACK decoder
     // encountered a non-NOMEM protocol/fatal failure.
     [[nodiscard]] int inspect_stream(std::int64_t stream_id, std::span<const std::byte> bytes, bool track_bidi_stream, bool read_aborted);
+    [[nodiscard]] bool receiving_headers(std::int64_t stream_id) const noexcept;
     void abort_stream_read(std::int64_t stream_id) noexcept;
     void erase_unidirectional(std::int64_t stream_id) noexcept;
     void erase_bidirectional(std::int64_t stream_id) noexcept;

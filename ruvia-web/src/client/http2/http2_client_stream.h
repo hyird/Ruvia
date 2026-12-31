@@ -43,7 +43,6 @@ struct http2_client_stream final : multiplexed_client_stream {
     intrusive_list_link<http2_client_stream> unassigned_link_{};
     bool request_body_pending_{};
     bool tunnel_end_submitted_{};
-    bool http11_required_{};
     bool reset_requested_{};
 };
 

@@ -55,7 +55,6 @@ struct http3_client_stream final : multiplexed_client_stream {
     intrusive_list_link<http3_client_stream> unassigned_link_{};
     bool early_{};
     bool retry_425_{};
-    bool rejected_{};
     bool reset_requested_{};
     std::optional<http3_error_code> stop_sending_error_;
 

@@ -18,6 +18,7 @@
 #include <asio/ssl/error.hpp>
 
 #include "client/exchange/http_client_deadlines.h"
+#include "client/exchange/http_client_execution.h"
 #include "client/exchange/http_client_request_storage.h"
 #include "client/pool/http_client_connection.h"
 #include "client/pool/http_client_idle_lru.h"
@@ -159,6 +160,10 @@ task<client_transport_result> http1_client_exchange::read_append(http_io_buffer&
         read_space = read_space.first((std::min)(max_bytes, read_space.size()));
     }
     auto read = co_await connection_.transport_.read_some(read_space, deadlines_.single_read_deadline(apply_read_inactivity));
+    if (read.bytes_ != 0 && !response_->flags_.head_ready_) {
+        // A concurrent write failure can close the socket and clear the buffer.
+        response_->attempt().response_started_ = true;
+    }
     if (!connection_.connected_) {
         if (read.ok() || read.status_ == client_transport_status::eof) {
             read.status_ = client_transport_status::io_failed;
@@ -180,7 +185,6 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
     deadlines_ = initial_deadlines;
     deadlines_.begin_exchange(false);
     auto& connection = connection_;
-    connection.end_idle();
     connection.transport_.reset_abort();
     next_nonzero_id(connection.generation_);
     struct exchange_generation final {

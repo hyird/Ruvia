@@ -407,7 +407,9 @@ void http_client_exchange_control_state::prepare_retry() {
         throw http_client_error(make_error_code(http_client_errc::protocol_error), "HTTP retry after response delivery");
     }
     attempt_.reset();
-    response_.flags_.request_written_ = false;
+    // The connection snapshot is attempt-local. Submission is irreversible.
+    connection_index_ = 0;
+    connection_serial_ = 0;
     auto& head = response_.head_;
     head.connection_info_ = {};
     head.informational_.clear();

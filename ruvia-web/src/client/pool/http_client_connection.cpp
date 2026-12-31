@@ -10,7 +10,7 @@
 #include <system_error>
 #include <utility>
 
-#include "client/exchange/http_client_deadlines.h"
+#include "client/exchange/http_client_execution.h"
 #include "client/http2/http2_client_session.h"
 #include "client/pool/http_client_idle_lru.h"
 #include "client/pool/http_client_pool.h"
@@ -23,11 +23,9 @@
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_message.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/pool_lease.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
-#include "ruvia/worker_timer.h"
 
 namespace ruvia::detail {
 namespace {
@@ -72,8 +70,6 @@ http_client_connection::http_client_connection(http_client_pool& pool, std::size
 #ifdef RUVIA_ENABLE_HTTP2
     http2_(*this, transport_, pool.tasks(), pool.worker(), pool.config().http2_ping_interval_),
 #endif
-    connect_scheduler_(1, pool.worker()),
-    http1_scheduler_(1, pool.worker()),
     alpn_(alpn),
     idle_node_{.pool_ = &pool, .owner_ = this, .evict_ = &evict_idle_callback},
     pool_(pool),
@@ -110,22 +106,25 @@ bool http_client_connection::idle() const noexcept {
         return http2_.usable() && http2_streams_.empty();
     }
 #endif
-    return protocol_ == protocol_type::http1 && http1_operations_ == 0 && idle_watch_wanted_;
+    return protocol_ == protocol_type::http1 && users_ == 0 && idle_watch_wanted_;
 }
 
 bool http_client_connection::reclaimable() const noexcept {
 #ifdef RUVIA_ENABLE_HTTP2
-    if (http2_.running() || !http2_streams_.empty() || state_waiter_count_ != 0) {
+    if (http2_.running() || !http2_streams_.empty()) {
         return false;
     }
 #endif
-    return users_ == 0 && !connected_ && http1_operations_ == 0 && !idle_watcher_started_;
+    return users_ == 0 && !connected_ && !idle_watcher_started_;
 }
 
 #ifdef RUVIA_ENABLE_HTTP2
 void http_client_connection::on_http2_draining() noexcept {
     if (http2_streams_.empty()) {
         end_idle();
+        if (!http2_.closing()) {
+            close_http2_session();
+        }
     }
 }
 
@@ -158,7 +157,7 @@ void http_client_connection::retire_addresses() noexcept {
         return;
     }
 #endif
-    if ((users_ == 0 && http1_operations_ == 0 && http1_response_ == nullptr) || (http1_response_ != nullptr && http1_response_->tunnel())) {
+    if (users_ == 0 || (http1_response_ != nullptr && http1_response_->tunnel())) {
         close();
     }
 }
@@ -209,15 +208,23 @@ void http_client_connection::close() noexcept {
     pool_.connection_retired();
 }
 
-void http_client_connection::begin_idle() noexcept {
-    if (!connected_) {
+void http_client_connection::on_idle_if_unused() noexcept {
+    if (users_ != 0 || !connected_ || retired_ || fresh_) {
         return;
     }
-    if (address_retired_ || fresh_) {
+    if (address_retired_) {
         close_idle();
         return;
     }
-    if (protocol_ == protocol_type::http1 && !idle_watch_wanted_) {
+#ifdef RUVIA_ENABLE_HTTP2
+    if (protocol_ == protocol_type::http2) {
+        if (http2_.usable() && http2_streams_.empty()) {
+            pool_.link_idle(idle_node_, http_client_idle_kind::multiplexed);
+        }
+        return;
+    }
+#endif
+    if (!idle_watch_wanted_) {
         idle_watch_wanted_ = true;
         if (idle_watcher_started_) {
             idle_watch_signal_.notify();
@@ -231,40 +238,11 @@ void http_client_connection::begin_idle() noexcept {
             }
         }
     }
-    arm_http_client_idle(
-        pool_,
-        idle_timer_,
-        &idle_node_,
-        users_ == 0 && idle(),
-        protocol_ == protocol_type::http2 ? http_client_idle_kind::multiplexed : http_client_idle_kind::http1,
-        [this]() noexcept {
-        close_idle();
-    },
-        [this]() noexcept {
-        close();
-    });
-}
-
-void http_client_connection::on_idle_if_unused() noexcept {
-    if (users_ != 0 || !connected_ || retired_ || fresh_) {
-        return;
-    }
-#ifdef RUVIA_ENABLE_HTTP2
-    if (protocol_ == protocol_type::http2) {
-        if (http2_.usable() && http2_streams_.empty()) {
-            begin_idle();
-        }
-        return;
-    }
-#endif
-    if (protocol_ == protocol_type::http1 && http1_operations_ == 0) {
-        begin_idle();
-    }
+    pool_.link_idle(idle_node_, http_client_idle_kind::http1);
 }
 
 void http_client_connection::end_idle() noexcept {
     pool_.unlink_idle(idle_node_);
-    idle_timer_.cancel();
     if (std::exchange(idle_watch_wanted_, false)) {
         ++idle_period_;
         if (std::exchange(idle_wait_pending_, false)) {
@@ -333,8 +311,6 @@ void http_client_connection::retain_idle_buffers() noexcept {
 void http_client_connection::shutdown() noexcept {
     retired_ = true;
     end_idle();
-    (void)connect_scheduler_.close();
-    (void)http1_scheduler_.close();
     idle_watch_signal_.notify();
 #ifdef RUVIA_ENABLE_HTTP2
     if (http2_.running() && !http2_.failed() && http2_streams_.empty()) {
@@ -363,61 +339,32 @@ void http_client_connection::cancel(std::uint64_t generation, client_abort_reaso
 #endif
 }
 
-task<bool> http_client_connection::ensure_connected(client_exchange_deadline_tracker& deadlines, stop_token stop_token_value, http_client_response_state& response) {
-    const auto acquired = co_await connect_scheduler_.acquire({.timeout_ = deadlines.active_deadline().timeout(), .stop_token_ = stop_token_value});
-    if (!acquired.has_value()) {
-        throw_http_client_wait_failure(acquired.status(), "HTTP client connect wait");
-    }
-    struct admission_publication final {
-        http_client_pool& pool_;
-        ~admission_publication() {
-            pool_.admission_changed();
-        }
-    } publication{pool_};
-    const pool_lease_guard connect_lease_value(connect_scheduler_, acquired.value());
-    if (response.flags_.abandoned_) {
-        throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP response was abandoned");
-    }
+task<bool> http_client_connection::ensure_connected(client_request_execution& execution) {
     end_idle();
-    if (address_retired_ && protocol_ != protocol_type::http2) {
-        close();
-    }
-    if (retired_) {
-        throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client connection is retired");
-    }
     if (connected_) {
 #ifdef RUVIA_ENABLE_HTTP2
         if (protocol_ == protocol_type::http2) {
-            if (http2_.usable()) {
-                co_return true;
-            }
-        } else
+            co_return true;
+        }
 #endif
-        {
-            const auto idle_status = transport_.idle_status();
-            if (idle_status == client_idle_transport_status::reusable) {
-                co_return true;
-            }
-            if (idle_status == client_idle_transport_status::pending_input) {
-                pool_.record_idle_connection_with_pending_input();
-            }
-            close();
+        const auto idle_status = transport_.idle_status();
+        if (idle_status == client_idle_transport_status::reusable) {
+            co_return true;
         }
-    }
-    if (stop_token_value.stop_requested()) {
-        throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP client connect cancelled");
-    }
-#ifdef RUVIA_ENABLE_HTTP2
-    if (http2_.running() || !http2_streams_.empty()) {
-        if (http2_streams_.empty()) {
-            close_http2_session();
+        if (idle_status == client_idle_transport_status::pending_input) {
+            pool_.record_idle_connection_with_pending_input();
         }
-        co_await wait_for_http2_session_stop(deadlines.active_deadline(), stop_token_value, response);
-        if (retired_) {
-            throw http_client_error(make_error_code(http_client_errc::closing), "HTTP client connection is retired");
-        }
+        close();
     }
-#endif
+
+    // A stale HTTP/1 socket may have been negotiated with a different offer.
+    // Only an exclusive owner can dial, always for the current request.
+    if (alpn_ != execution.tcp_offer()) {
+        alpn_ = execution.tcp_offer();
+        transport_.offer_alpn(alpn_);
+    }
+    auto& response = execution.response_;
+    auto& deadlines = execution.deadlines_;
     transport_.reset_abort();
     next_nonzero_id(generation_);
     struct connect_generation final {
@@ -435,14 +382,12 @@ task<bool> http_client_connection::ensure_connected(client_exchange_deadline_tra
         }
     } cancel_context{*this, generation_};
     http_client_response_cancellation cancellation(pool_, response, &cancel_context, &connect_cancel_context::cancel);
-    cancellation.arm(stop_token_value);
+    cancellation.arm(execution.stop_);
     throw_if_aborted();
 #ifdef RUVIA_ENABLE_HTTP2
     http2_.reset();
+    http2_unprocessed_ = client_attempt_status::unprocessed;
 #endif
-    if (pool_.prefers_http11() && alpn_ == client_alpn::negotiate) {
-        transport_.offer_alpn(client_alpn::http11);
-    }
     const auto& timeout = deadlines.begin_connect();
     struct connect_attempt final {
         http_client_connection& connection_;
@@ -491,10 +436,10 @@ task<bool> http_client_connection::ensure_connected(client_exchange_deadline_tra
                 throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid HTTP/2 connection preface");
         }
     }
-    // ALPN may transfer this request to either protocol's admission queue.
     deadlines.begin_acquire();
 #endif
     attempt.committed_ = true;
+    pool_.admission_changed();
     co_return false;
 }
 

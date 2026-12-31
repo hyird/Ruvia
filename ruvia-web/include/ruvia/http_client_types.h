@@ -82,10 +82,9 @@ struct http_client_request_options final {
     http_request_field_source field_source_{http_request_field_source::generated};
     // 独立物理连接，既不借业务连接，也不归还业务复用池。
     bool fresh_connection_{false};
-    // Whether an idempotent request that fails before receiving any response
-    // bytes on a reused keep-alive connection may be automatically replayed on
-    // a fresh connection. Set false for proxy/webhook requests whose upstream
-    // side effects must not be re-sent automatically.
+    // 每个请求（重定向逐跳）最多自动重试一次，切换协议不重置次数。
+    // false 禁止已提交请求重发（包括对端明确拒绝处理）及 HTTP/3 0-RTT；
+    // 不禁止提交请求头前重新选路。流式上传与隧道提交后永不重放。
     bool allow_replay_{true};
     http_client_phase_timeouts timeouts_{};
     http_client_informational_callback informational_{};
@@ -534,10 +533,8 @@ public:
         return payload_.connection_info();
     }
     const http_client_connection_info* connection_info() const&& = delete;
-    /// false 保证本请求尚未向 transport 提交任何字节（排队、拨号、TLS 阶段）。
-    /// true 表示可能已有字节到达对端，超时与取消同样保留该保守状态。
-    /// HTTP/2 REFUSED_STREAM / GOAWAY 与 HTTP/3 request_unprocessed 只保证
-    /// 请求未被处理，不抹去已有写出进度；协议层的安全重试独立遵循此声明。
+    /// false 保证本跳所有尝试都未向传输提交请求字节；true 表示字节可能已到达对端。
+    /// 对端保证未处理、重新拨号失败、超时与取消均不抹去先前的提交记录。
     [[nodiscard]] bool request_written() const noexcept {
         return payload_.request_written_;
     }

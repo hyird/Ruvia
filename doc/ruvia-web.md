@@ -3767,7 +3767,12 @@ ruvia::app().install(ruvia::use_http_client({
 - **隧道空闲**：已接受的 CONNECT / Upgrade 隧道不再受 `read_timeout_` 约束，改用 `http_client_tunnel_config::idle_timeout_`。
 - **SSRF 策略**：`address_validator_` 校验每个实际数值候选（含替代服务端点），被拒的候选不会拨号；与重定向 origin 策略分开配置。
 - **DNS 刷新**：`dns_refresh_interval_` 每周期只重新解析仍有存活连接的拨号域名（IP 字面量不查询），地址集合变化时退役不再包含的地址上的连接。
-- **重试判断**：`http_client_error::request_written() == false` 保证尚未向传输提交本请求字节；没有协议保证时非幂等请求不得自动重试。HTTP/3 合法重发时，重新建连和流准入共用新的获取预算，仍受整次请求的原截止期约束。
+- **重试次数**：每次请求（重定向逐跳）最多自动重试一次，HTTP/1.1、HTTP/2 和 HTTP/3 共用这一次机会。重试重新获取连接或流，不延长原请求截止期；取消、放弃或超时后不再重试。提交请求头前因 Alt-Svc 建连失败或 WebSocket 扩展 CONNECT 不可用而改选协议，不算重发。
+- **重放条件**：已提交的流式上传、隧道和已向回调交付 1xx 的请求不重放。其余请求须允许 `allow_replay_`，且满足以下条件之一：
+  - 复用连接发生 I/O 故障，尚未收到响应，且方法幂等。只收到部分 HTTP/1.1 响应头或正在解码本流的 HTTP/2、HTTP/3 `HEADERS` 时也不重发；单流重置不算连接故障。
+  - HTTP/2 `REFUSED_STREAM`、HTTP/3 `H3_REQUEST_REJECTED` 或 `GOAWAY` 明确排除本请求，保证未处理，此时非幂等请求也可重发。
+  - HTTP/2 `HTTP_1_1_REQUIRED` 要求改用 HTTP/1.1，且本请求允许该版本。单独的流重置不保证未处理，只有幂等请求可据此重发；不改变其他请求的协议选择。
+  - HTTP/3 早期数据被拒或收到 `425`，握手后重发，不再使用早期数据。
 
 #### 11.2.3 版本、Cookie 与超时收紧
 
@@ -3819,7 +3824,7 @@ ruvia::app().install(ruvia::use_http_client({
 | `decode_content_` | `std::optional<bool>` | 值初始化（`nullopt`） | `nullopt` 继承 origin；`false` 保留编码字节与原字段的原样流 |
 | `field_source_` | `http_request_field_source` | `http_request_field_source::generated` | `forwarded` 使用接收/转发语义，不套用自生成字段的发送方限制；分帧与歧义校验不放松 |
 | `fresh_connection_` | `bool` | `false` | 使用独立物理连接，不借用也不归还业务复用池（仍计入 `max_open_`） |
-| `allow_replay_` | `bool` | `true` | 复用连接在收到任何响应字节前失败时，允许在新连接上重试符合条件的幂等请求。代理或 Webhook 不允许自动重发时设为 `false` |
+| `allow_replay_` | `bool` | `true` | `false` 禁止自动重发已提交的请求（即使对端保证未处理），并禁用该请求的 HTTP/3 0-RTT；不禁止提交前重新准入或选路，不改变重定向策略 |
 | `timeouts_` | `http_client_phase_timeouts` | 默认构造 | 只收紧 origin 的阶段超时上限 |
 | `informational_` | `http_client_informational_callback` | 空 | 1xx 回调 |
 | `authority_` | `std::optional<std::string>` | 空 | 逻辑 Host / `:authority`（`host[:port]`，无 userinfo）；不同于 alias authority 时不使用 Cookie jar，跨 origin 重定向丢弃全部覆盖；Alt-Svc 按实际路由记录 |
@@ -3945,7 +3950,7 @@ ruvia::app().install(ruvia::use_http_client({
 | --- | --- | --- | --- |
 | `max_concurrent_streams_` | `std::size_t` | `100` | 每连接并发流 |
 | `max_alt_svc_entries_` | `std::size_t` | `16` | 跨路由 Alt-Svc 缓存容量。单批通告超出容量时优先保留靠前候选；跨路由最久未用先淘汰。重新通告时移动旧记录并保留失败退避。过期与退避均使用单调时钟，超出时钟范围时饱和到最大时间点 |
-| `enable_early_data_` | `bool` | `false` | 启用 0-RTT；只对无正文、非上传、非隧道的 `GET` / `HEAD` / `OPTIONS` / `TRACE` 提前发送，被拒或 `425` 时握手后最多重发一次 |
+| `enable_early_data_` | `bool` | `false` | 启用 0-RTT；仅在首次尝试时，对允许重放、无正文、非上传、非隧道且未指定 `fresh_connection_` 的 `GET` / `HEAD` / `OPTIONS` / `TRACE` 提前发送 |
 | `max_datagram_bytes_` | `std::size_t` | `1350` | 数据报大小上限 |
 | `max_stream_output_bytes_` | `std::size_t` | `256 * 1024` | 每流待确认输出上限 |
 
@@ -4046,7 +4051,7 @@ ruvia::app().install(ruvia::use_http_client({
 | `http_client_error(const http_client_error&) noexcept = default`<br>`http_client_error(http_client_error&&) noexcept = default`<br>`http_client_error& operator=(const http_client_error&) noexcept = default`<br>`http_client_error& operator=(http_client_error&&) noexcept = default` | `noexcept` 复制与移动（内联值语义连接快照） |
 | `std::optional<http_status_code> status() const noexcept` | 相关 HTTP 状态（如 `handshake_rejected`） |
 | `const http_client_connection_info* connection_info() const& noexcept RUVIA_LIFETIMEBOUND` | 已建立连接的失败保留快照；拨号尚未建连时为空（`const&& = delete`） |
-| `bool request_written() const noexcept` | `false` 保证尚未向传输提交任何字节（排队、拨号、TLS 阶段）；`true` 表示可能已有字节到达对端，超时与取消同样保留；HTTP/2 REFUSED_STREAM / GOAWAY 与 HTTP/3 request_unprocessed 只保证未处理，不抹去写出进度 |
+| `bool request_written() const noexcept` | `false` 保证本跳所有尝试都未向传输提交请求字节；`true` 表示字节可能已到达对端。对端保证未处理、重新拨号失败、超时与取消均不抹去先前的提交记录；`connection_info()` 只指最后一次尝试 |
 | `std::size_t redirect_hops() const noexcept` | 失败前已完成的重定向跳数 |
 | `bool followed_redirect() const noexcept` | `redirect_hops() != 0` |
 

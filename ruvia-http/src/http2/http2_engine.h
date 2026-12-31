@@ -180,6 +180,7 @@ public:
     std::size_t inbound_payload_remaining_{0};
     std::optional<std::uint64_t> inbound_header_block_bytes_;
     std::uint32_t inbound_header_block_stream_id_{0};
+    bool inbound_header_block_is_push_{false};
     bool end_header_block_on_payload_end_{false};
     http2_wire_observer wire_observer_;
     bool started_{false};

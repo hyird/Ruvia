@@ -28,6 +28,7 @@
 #include "ruvia/http3_connection.h"
 #include "ruvia/http3_quic_connection.h"
 #include "ruvia/http3_quic_tls.h"
+#include "ruvia/http_client_types.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/operation_options.h"
@@ -104,7 +105,7 @@ public:
     void wake() noexcept;
     void close(std::error_code code = make_error_code(http_client_errc::io_error)) noexcept;
     void release_work(std::size_t& count) noexcept;
-    void begin_idle() noexcept;
+    void fail_io() noexcept;
     void check(http3_client_stream& item);
     void check_connect_state(const operation_deadline& bound, const stop_token& stop, const bool* abandoned);
     void reset_transport() noexcept;
@@ -115,7 +116,7 @@ public:
         retry,
         extended_connect_unavailable,
     };
-    [[nodiscard]] task<stream_admission> prepare_stream_attempt(http3_client_stream& item, const http_client_request_storage& request, bool may_send_early, unsigned attempt);
+    [[nodiscard]] task<stream_admission> prepare_stream_attempt(http3_client_stream& item, const http_client_request_storage& request, bool may_send_early);
     [[nodiscard]] task<void> run_stream_exchange(http3_client_stream& item, const http_client_request_storage& request, std::string_view alt_used);
     void submit_request_head(http3_client_stream& item, const http_client_request_storage& request, std::string_view alt_used);
 
@@ -180,7 +181,6 @@ public:
     bool migration_cancelled_{false};
     ngtcp2_tstamp armed_expiry_{UINT64_MAX};
     worker_timer_registration expiry_;
-    worker_timer_registration idle_timer_;
 
 private:
     [[nodiscard]] task<void> drain_and_reset_previous(const operation_deadline& acquire_bound, stop_token stop, const bool* abandoned);

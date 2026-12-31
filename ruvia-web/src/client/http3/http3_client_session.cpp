@@ -23,6 +23,7 @@
 #include <asio/socket_base.hpp>
 #include <openssl/ssl.h>
 
+#include "client/exchange/http_client_execution.h"
 #include "client/exchange/http_client_multiplexed.h"
 #include "client/exchange/http_client_request_storage.h"
 #include "client/http3/http3_client_stream.h"
@@ -94,8 +95,6 @@ http3_client_stream::http3_client_stream(http3_client_connection::session& owner
     multiplexed_client_stream(response, deadlines),
     owner_(owner) {
     owner_.streams_.attach(*this);
-    owner_.unlink_owner_idle();
-    owner_.idle_timer_.cancel();
 }
 
 http3_client_stream::~http3_client_stream() {
@@ -112,8 +111,6 @@ http3_client_stream::~http3_client_stream() {
     }
     if (owner_.draining_ && owner_.streams_.empty() && owner_.open_) {
         owner_.close();
-    } else if (!retry_) {
-        owner_.begin_idle();
     }
 }
 
@@ -217,7 +214,6 @@ void http3_client_connection::session::close(std::error_code code) noexcept {
     }
     armed_expiry_ = UINT64_MAX;
     expiry_.cancel();
-    idle_timer_.cancel();
     std::error_code ignored;
     if (socket_) {
         socket_->close(ignored);
@@ -235,7 +231,7 @@ void http3_client_connection::session::close(std::error_code code) noexcept {
             }
         });
     }
-    streams_.active_.for_each([code](http3_client_stream& item) noexcept {
+    streams_.active_.for_each([this, code](http3_client_stream& item) noexcept {
         item.response_.request_informational_stop();
         if (code != make_error_code(http_client_errc::closing) && !item.response_.informational_active()) {
             const auto* output = item.response_.output();
@@ -243,8 +239,12 @@ void http3_client_connection::session::close(std::error_code code) noexcept {
                 return;
             }
         }
-        if (!item.error_) {
+        if (!item.failed()) {
             item.error_ = code;
+            if (code == http_client_errc::io_error) {
+                item.connection_lost_ = true;
+                item.response_.attempt().response_started_ = http_multiplex_progress_access::receiving_headers(quic_->http3(), *item.id_);
+            }
         }
         if (auto* output = item.response_.output()) {
             output->stop();
@@ -267,28 +267,25 @@ void http3_client_connection::session::release_work(std::size_t& count) noexcept
     }
 }
 
-void http3_client_connection::session::begin_idle() noexcept {
-    if (!open_ || !streams_.empty() || migrating_ || draining_) {
+void http3_client_connection::session::fail_io() noexcept {
+    if (!open_) {
         return;
     }
-    if (owner_connection_ != nullptr && owner_connection_->fresh_) {
-        close();
+    // A TLS callback may already have captured the original exception.
+    if (!failure_) {
+        failure_ = std::current_exception();
+    }
+    if (const auto code = http_client_failure_code(failure_)) {
+        close(*code);
         return;
     }
-    arm_http_client_idle(
-        pool_,
-        idle_timer_,
-        owner_connection_ != nullptr ? &owner_connection_->idle_node_ : nullptr,
-        owner_connection_ != nullptr && owner_connection_->users_ == 0 && owner_connection_->idle(),
-        http_client_idle_kind::multiplexed,
-        [this]() noexcept {
-        if (streams_.empty()) {
-            close();
+    // A codec or allocation failure is not a lost socket.
+    streams_.for_each([this](http3_client_stream& item) noexcept {
+        if (!item.failed() && !item.done_ && !item.retry_) {
+            item.failure_ = failure_;
         }
-    },
-        [this]() noexcept {
-        close();
     });
+    close();
 }
 
 void http3_client_connection::session::check(http3_client_stream& item) {
@@ -364,7 +361,7 @@ void http3_client_connection::session::reset_transport() noexcept {
 }
 
 void http3_client_connection::session::reset_stream(http3_client_stream& item, http3_error_code code) noexcept {
-    if (!quic_ || !item.id_ || item.connection_generation_ != generation_ || item.rejected_ || (item.early_ && early_rejected_) || std::exchange(item.reset_requested_, true)) {
+    if (!quic_ || !item.id_ || item.connection_generation_ != generation_ || item.retry_ || std::exchange(item.reset_requested_, true)) {
         return;
     }
     quic_->reset_stream(*item.id_, code);
@@ -447,7 +444,7 @@ void http3_client_stream::receive(http_stream_data_event& event) {
 
 void http3_client_stream::receive(http_stream_message_end_event& event) {
     if (retry_425_) {
-        retry_ = true;
+        retry_ = client_attempt_status::unprocessed;
         done_ = true;
         deadlines_.on_receive_complete();
         schedule();
@@ -483,12 +480,7 @@ void http3_client_stream::receive(const http3_transport_action_event& event) {
 }
 
 void http3_client_stream::receive(const http_stream_request_unprocessed_event&) {
-    rejected_ = true;
-    if (response_.flags_.head_ready_ || (!owner_.draining_ && response_.has_output())) {
-        fail_closed(http3_error_code::request_rejected);
-        return;
-    }
-    retry_ = true;
+    retry_ = client_attempt_status::unprocessed;
     if (auto* output = response_.output()) {
         output->stop();
     }
@@ -575,7 +567,7 @@ void http3_client_connection::session::consume_events() {
         streams_.active_.for_each([this](http3_client_stream& item) noexcept {
             if (item.early_) {
                 streams_.revoke(item);
-                item.retry_ = true;
+                item.retry_ = client_attempt_status::unprocessed;
             }
         });
         wake_unassigned();
@@ -591,7 +583,11 @@ void http3_client_connection::session::consume_events() {
         } else if (event->goaway()) {
             draining_ = true;
             unlink_owner_idle();
-            wake_unassigned();
+            if (streams_.empty() && !connecting_) {
+                close();
+            } else {
+                wake_unassigned();
+            }
         } else if (auto* origins = event->origin_advertisement()) {
             pool_.advertisements().retain(index_, http_protocol_version::http3, std::move(*origins));
         }
@@ -655,7 +651,7 @@ task<void> http3_client_connection::session::receive(asio::ip::udp::socket& sock
                 if (http3_ignorable_receive_error(result.code())) {
                     continue;
                 }
-                throw std::system_error(result.code());
+                throw http_client_error(make_error_code(http_client_errc::io_error), error_code_text(result.code()));
             }
             ++input_packets_;
             const auto received = quic_->receive_datagram(path(local, remote), 0, std::span(bytes.data(), result.value()), http3_quic_now());
@@ -663,10 +659,7 @@ task<void> http3_client_connection::session::receive(asio::ip::udp::socket& sock
             writer_.notify();
         }
     } catch (...) {
-        if (open_) {
-            failure_ = std::current_exception();
-            close();
-        }
+        fail_io();
     }
     release_work(io_tasks_);
 }
@@ -743,7 +736,7 @@ task<void> http3_client_connection::session::write_packets() {
                     break;
                 }
                 if (error && output == socket_.get()) {
-                    throw std::system_error(error);
+                    throw http_client_error(make_error_code(http_client_errc::io_error), error_code_text(error));
                 }
                 if (write.stream_ && rejected_before_send == early_rejected_) {
                     if (error) {
@@ -765,10 +758,7 @@ task<void> http3_client_connection::session::write_packets() {
         }
     } catch (...) {
         sending_socket_ = nullptr;
-        if (open_) {
-            failure_ = std::current_exception();
-            close();
-        }
+        fail_io();
     }
     release_work(io_tasks_);
 }
@@ -1034,7 +1024,6 @@ task<bool> http3_client_stream::send_body(std::string_view bytes) {
     };
     begin_write();
     auto& quic = *owner_.quic_;
-    const auto& connection = quic.http3();
     while (!bytes.empty()) {
         owner_.check(*this);
         if (stopped()) {

@@ -10,6 +10,7 @@
 #include <system_error>
 
 #include "client/exchange/http_client_deadlines.h"
+#include "client/exchange/http_client_execution.h"
 #include "client/pool/http_client_idle_lru.h"
 #include "ruvia/detail/indexed_stream_table.h"
 #include "ruvia/http_multiplexed_stream.h"
@@ -61,7 +62,9 @@ public:
     std::optional<http_stream_id> id_;
     std::uint64_t connection_generation_{};
     bool done_{};
-    bool retry_{};
+    // A later connection shutdown must not turn a stream reset into a lost connection.
+    bool connection_lost_{};
+    std::optional<client_attempt_status> retry_;
 
 protected:
     multiplexed_client_stream(http_client_response_state& response, const client_exchange_deadline_tracker& deadlines);

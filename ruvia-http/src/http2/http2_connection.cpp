@@ -442,6 +442,7 @@ bool http2_engine::account_inbound_header_fragment(const http2_frame_header& hea
         }
         inbound_header_block_bytes_ = 0;
         inbound_header_block_stream_id_ = header.stream_id_;
+        inbound_header_block_is_push_ = header.type_ == NGHTTP2_PUSH_PROMISE;
     }
     const auto used = *inbound_header_block_bytes_;
     const auto limit = std::uint64_t{4} * local_settings_.max_header_list_size_;
@@ -462,6 +463,11 @@ http_multiplex_progress_view http_multiplex_progress_access::peek(const http2_co
 
 void http_multiplex_progress_access::clear(http2_connection& connection) noexcept {
     connection.impl_->progress_.clear();
+}
+
+bool http_multiplex_progress_access::receiving_headers(const http2_connection& connection, http_stream_id stream_id) noexcept {
+    const auto& engine = *connection.impl_;
+    return engine.inbound_header_block_stream_id_ != 0 && engine.inbound_header_block_stream_id_ == stream_id && !engine.inbound_header_block_is_push_;
 }
 
 std::size_t http_multiplex_progress_access::pending_output_bytes(const http2_connection& connection) noexcept {
