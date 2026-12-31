@@ -1,8 +1,6 @@
 #include "ruvia/db_client.h"
 
-#include <algorithm>
 #include <cstddef>
-#include <exception>
 #include <memory>
 #include <optional>
 #include <span>
@@ -12,12 +10,12 @@
 #include <utility>
 #include <variant>
 
+#include "data/connection_startup.h"
 #include "host/config_validation.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/client_lifecycle.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/event_loop_ref.h"
-#include "ruvia/task_group.h"
 #include "ruvia/worker_capability.h"
 #include "sql/cache/db_query_cache.h"
 #include "sql/execution/db_config_storage.h"
@@ -227,6 +225,11 @@ const worker_ref& db_client::worker() const& noexcept {
 namespace ruvia {
 namespace {
 
+[[nodiscard]] const named_capability_index& standalone_db_aliases() {
+    static const named_capability_index aliases{default_capability_alias};
+    return aliases;
+}
+
 [[nodiscard]] detail::db_pool_ref_type pool_ref(const detail::db_registry::pool_owner_type& owner_value) noexcept {
     return std::visit([](const auto& value) {
         return value == nullptr ? detail::db_pool_ref_type{} : detail::db_pool_ref_type{value.get()};
@@ -243,29 +246,24 @@ namespace {
 
 detail::db_registry::db_registry(asio::io_context& io_context, const worker_ref& worker_value, db_config_storage config) :
     worker_(worker_value),
-    entries_(),
-    alias_index_()
+    alias_index_(standalone_db_aliases())
 #ifdef RUVIA_ENABLE_REDIS
     ,
     cache_scope_(worker_value)
 #endif
 {
-    alias_index_.build({default_capability_alias});
     entries_.reserve(1);
     add(io_context, worker_value, std::move(config));
 }
 
-detail::db_registry::db_registry(asio::io_context& io_context, const worker_ref& worker_value, std::span<const detail::db_definition> databases, redis_registry* redis) :
+detail::db_registry::db_registry(asio::io_context& io_context, const worker_ref& worker_value, std::span<const detail::db_definition> databases, const named_capability_index& aliases, redis_registry* redis) :
     worker_(worker_value),
-    entries_(),
-    alias_index_()
+    alias_index_(aliases)
 #ifdef RUVIA_ENABLE_REDIS
     ,
     cache_scope_(worker_value)
 #endif
 {
-    validate_capability_aliases(databases, "database alias must not be empty", "duplicate database alias");
-    alias_index_.build(databases);
     entries_.reserve(databases.size());
     for (const auto& definition : databases) {
         add(io_context, worker_value, definition.config_);
@@ -273,9 +271,6 @@ detail::db_registry::db_registry(asio::io_context& io_context, const worker_ref&
             const auto& cache = *definition.query_cache_;
 #ifdef RUVIA_ENABLE_REDIS
             if (const auto* alias = std::get_if<std::string>(&cache.backend_)) {
-                if (redis == nullptr) {
-                    throw std::invalid_argument("database query cache requires an existing Redis registry");
-                }
                 entries_.back().pending_cache_.emplace(pending_redis_cache{
                     .runtime_ = redis->runtime_for(*alias),
                     .policy_ = cache.policy_,
@@ -350,102 +345,43 @@ void detail::db_registry::add(asio::io_context& io_context, const worker_ref& wo
 }
 
 task<void> detail::db_registry::connect(operation_options options) {
-    if (entries_.empty()) {
-        co_return;
-    }
-    if (!worker_.is_current()) {
-        throw std::logic_error("worker cancellation registration must run on its bound worker");
-    }
-    const operation_deadline deadline(options.timeout_);
-    options.timeout_ = deadline.timeout();
+    return connect_batch<max_concurrent_alias_connects>(worker_, entries_.size(), std::move(options),
+        [this](std::size_t index, const operation_deadline& timeout, const stop_token& stop) {
+        auto& entry = entries_[index];
 #ifdef RUVIA_ENABLE_REDIS
-    // Hosts can construct registries before the worker starts. Register the
-    // borrowed Redis executor only once its cache scope is on that worker.
-    if (!closing_) {
-        for (auto& entry : entries_) {
-            if (entry.pending_cache_) {
-                auto& pending = *entry.pending_cache_;
-                pending.runtime_.general().retain_dns_during_shutdown();
-                const auto executor = pending.runtime_.executor(cache_scope_, nullptr);
-                entry.cache_ = make_redis_query_cache_state(pending.runtime_.worker(),
-                    executor, pending.policy_, std::move(pending.prefix_));
-                entry.pending_cache_.reset();
-            }
+        // Construction may precede worker startup. Bind the cache executor
+        // on that worker, only once this alias has actually been admitted.
+        if (entry.pending_cache_) {
+            auto& pending = *entry.pending_cache_;
+            pending.runtime_.general().retain_dns_during_shutdown();
+            const auto executor = pending.runtime_.executor(cache_scope_, nullptr);
+            entry.cache_ = make_redis_query_cache_state(pending.runtime_.worker(), executor, pending.policy_, std::move(pending.prefix_));
+            entry.pending_cache_.reset();
         }
-    }
 #endif
-    if (entries_.size() == 1U) {
-        co_await visit_db_pool(pool_ref(entries_[0].pool_), [&](auto& pool) {
-            return pool.connect(options);
+        return visit_db_pool(pool_ref(entry.pool_), [&timeout, &stop](auto& pool) {
+            return pool.connect({.timeout_ = timeout.timeout(), .stop_token_ = stop});
         });
-        co_return;
-    }
-    if (closing_) {
-        throw db_error(backend_error_code::closing, std::nullopt, "database client is closing",
-            db_error_info{.kind_ = db_error_kind::connection_lost});
-    }
-    if (options.stop_token_.stop_requested()) {
-        throw db_error(backend_error_code::cancelled, std::nullopt, "database connection cancelled");
-    }
-    if (deadline.expired()) {
-        throw db_error(backend_error_code::timeout, std::nullopt, "database connection timed out");
-    }
-
-    constexpr std::size_t max_concurrent_alias_connects = 4;
-    const std::size_t worker_count = (std::min)(entries_.size(), max_concurrent_alias_connects);
-    stop_source attempt_stop;
-    const linked_operation_options linked({.timeout_ = deadline.timeout(), .stop_token_ = options.stop_token_}, attempt_stop.token());
-    std::size_t next_index = 0;
-    std::exception_ptr first_failure;
-    const auto connect_worker = [](std::vector<entry_type>& entry_list, std::size_t& cursor, std::exception_ptr& failure_out, stop_source& stop_out, const operation_options& linked_options) -> task<void> {
-        try {
-            while (!failure_out && !stop_out.stop_requested() && !linked_options.stop_token_.stop_requested()) {
-                const std::size_t index = cursor++;
-                if (index >= entry_list.size()) {
-                    break;
-                }
-                co_await visit_db_pool(pool_ref(entry_list[index].pool_), [&](auto& pool) {
-                    return pool.connect(linked_options);
-                });
-            }
-        } catch (...) {
-            if (!failure_out) {
-                failure_out = std::current_exception();
-            }
-            stop_out.request_stop();
+    },
+        [this](const stop_token& stop, const operation_deadline& timeout) {
+        if (closing_) {
+            throw db_error(backend_error_code::closing, std::nullopt, "database client is closing",
+                db_error_info{.kind_ = db_error_kind::connection_lost});
         }
-    };
-
-    task_group connect_tasks(worker_);
-    std::exception_ptr spawn_failure;
-    try {
-        for (std::size_t worker_idx = 0; worker_idx < worker_count; ++worker_idx) {
-            if (first_failure != nullptr || attempt_stop.stop_requested() || linked.options().stop_token_.stop_requested()) {
-                break;
-            }
-            connect_tasks.spawn(connect_worker(entries_, next_index, first_failure, attempt_stop, linked.options()));
+        if (stop.stop_requested()) {
+            throw db_error(backend_error_code::cancelled, std::nullopt, "database connection cancelled");
         }
-    } catch (...) {
-        spawn_failure = std::current_exception();
-        attempt_stop.request_stop();
-    }
-    co_await connect_tasks.join();
-
-    if (first_failure != nullptr || spawn_failure != nullptr || closing_ || options.stop_token_.stop_requested()) {
+        if (timeout.expired()) {
+            throw db_error(backend_error_code::timeout, std::nullopt, "database connection timed out");
+        }
+    },
+        [this]() noexcept {
         for (auto& entry : entries_) {
             visit_db_pool<db_pool_missing::ignore>(pool_ref(entry.pool_), [](auto& pool) noexcept {
                 pool.disconnect_all();
             });
         }
-        if (closing_) {
-            throw db_error(backend_error_code::closing, std::nullopt, "database client is closing",
-                db_error_info{.kind_ = db_error_kind::connection_lost});
-        }
-        if (options.stop_token_.stop_requested()) {
-            throw db_error(backend_error_code::cancelled, std::nullopt, "database connection cancelled");
-        }
-        std::rethrow_exception(first_failure != nullptr ? first_failure : spawn_failure);
-    }
+    });
 }
 
 void detail::db_registry::close_now() noexcept {
@@ -486,7 +422,7 @@ db_executor detail::db_registry::get(const const_worker_services& services, std:
 }
 
 db_executor detail::db_registry::get(::ruvia::capability_scope& scope, request_io_metrics* io_metrics, std::optional<std::string_view> alias) const {
-    const auto index = alias ? alias_index_.find(*alias) : alias_index_.default_index();
+    const auto index = alias_index_.find(alias.value_or(default_capability_alias));
     if (!index) {
         throw db_error(backend_error_code::not_configured, std::nullopt, alias ? "database is not configured" : "default database is not configured");
     }

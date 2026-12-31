@@ -115,9 +115,9 @@ ruvia::task<void> run_dispatch_and_client_aliases(asio::io_context& io, const ru
     ruvia::http_client first(loop, {.base_url_ = origin, .versions_ = {.http2_ = false}}), second(loop, {.base_url_ = origin, .versions_ = {.http2_ = false}});
     ruvia::router routes(loop.worker());
     unsigned errors = 0, single_shot = 0, conn_failures = 0;
-    routes.install(ruvia::bind_http_client("one", first)).install(ruvia::bind_http_client("two", second)).install(ruvia::bind_http_client("default", first));
-    EXPECT_THROW(routes.install(ruvia::bind_http_client("one", second)), std::invalid_argument);
-    EXPECT_THROW(routes.install(ruvia::bind_http_client("", first)), std::invalid_argument);
+    routes.install(ruvia::bind_client(first, "one")).install(ruvia::bind_client(second, "two")).install(ruvia::bind_client(first));
+    EXPECT_THROW(routes.install(ruvia::bind_client(second, "one")), std::invalid_argument);
+    EXPECT_THROW(routes.install(ruvia::bind_client(first, "")), std::invalid_argument);
     routes.use_at<scoped_header>({.prefix_ = "/api"}).use<unmatched_header>().on_error([&](ruvia::context&, ruvia::http_error_view e) -> ruvia::task<ruvia::http_response> {
         ++errors;
         co_return ruvia::response::text("router error", {.status_ = e.status()});
@@ -1084,7 +1084,7 @@ TEST(Ruvia, standalone_router_mounts_routes_and_test_app_exposes_worker_loop) {
     EXPECT_TRUE(app.loop().valid() && app.worker().valid());
     const std::string base_url = "http://127.0.0.1:" + std::to_string(server.endpoint().port());
     ruvia::http_client up(app.loop(), {.alias_ = "upstream", .base_url_ = base_url, .tls_ = {.mode_ = ruvia::http_client_tls_mode::disabled}});
-    app.routes(public_surface_routes).install(ruvia::bind_http_client("upstream", up));
+    app.routes(public_surface_routes).install(ruvia::bind_client(up, "upstream"));
     const auto ping = app.dispatch(ruvia::test_request::get("/public-api-surface/ping"));
     const auto proxy = app.dispatch(ruvia::test_request::get("/public-api-surface/proxy"));
     EXPECT_TRUE(ping.status() == ruvia::http_status::ok && ping.body() == "standalone-pong" && proxy.status() == ruvia::http_status::ok && proxy.body() == "from-standalone-router");

@@ -401,10 +401,6 @@ application& application::set_callbacks(http_server_callbacks callbacks) & {
     });
 }
 
-void http_client_installer::operator()(application& app) && {
-    update_worker_capabilities(app, *this);
-}
-
 void application::require_stopped(const char* running_message) const {
     std::lock_guard lock(state_->mutex_);
     detail::ensure_app_not_running(state_->lifecycle_.active(), running_message);

@@ -360,7 +360,6 @@ struct test_app::impl_type final {
                 throw std::logic_error("test_app event loop is not accepting work");
             }
             std::move(started).take_value().take_value();
-            clients_.set_host_extensions(capabilities_->extension_slots());
             lifecycle_ = lifecycle_type::ready;
         } catch (...) {
             startup_failure_ = std::current_exception();
@@ -540,10 +539,6 @@ const worker_ref& test_app::worker() const& noexcept {
     return impl_->worker_;
 }
 
-void http_client_installer::operator()(test_app& app) && {
-    update_worker_capabilities(app, *this);
-}
-
 void test_app::require_stopped(const char* running_message) const {
     impl_->require_configurable(running_message);
 }
@@ -558,10 +553,9 @@ bool test_app::try_set_capabilities(const worker_capability_catalog& expected, w
     return impl_->capability_extensions_.try_swap(expected, replacement);
 }
 
-test_app& test_app::bind_erased_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) & {
-    impl_->require_configurable();
-    impl_->clients_.bind_extension(kind_key, impl_->worker_, client_worker, alias, client);
-    return *this;
+void borrowed_client_installer::operator()(test_app& target) && {
+    target.impl_->require_configurable();
+    target.impl_->clients_.bind(target.impl_->worker_, *this);
 }
 
 void test_app::edit_configuration(function_ref<void(detail::app_configuration&)> edit) {

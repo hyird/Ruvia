@@ -73,9 +73,7 @@ private:
     // A stable copy: queries stay valid after the server's runtime is gone.
     worker_ref worker_;
     ruvia::worker_runtime& runtime_;
-    worker_client_registry_view client_registries_;
     const worker_capabilities& capabilities_;
-    const env* env_;
     task_group& jobs_;
     const stop_token& stop_token_;
     std::atomic_uint64_t accepted_{0};

@@ -10,13 +10,13 @@
 #include <variant>
 #include <vector>
 
-#include "ruvia/app.h"
+#ifdef RUVIA_ENABLE_REDIS
+#include "redis/connection/redis_registry.h"
+#endif
 #include "ruvia/asio_bridge.h"
 #include "ruvia/db_client.h"
 #include "ruvia/db_installer.h"
 #include "ruvia/event_loop_ref.h"
-#include "ruvia/router.h"
-#include "ruvia/test_app.h"
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_services.h"
 #include "sql/execution/db_config_storage.h"
@@ -24,30 +24,40 @@
 
 namespace ruvia::detail {
 
-class redis_registry;
-
 namespace {
 
 struct db_registry_factory final {
     std::vector<db_definition> definitions_;
+    named_capability_index aliases_{definitions_};
 
     [[nodiscard]] std::unique_ptr<db_registry> operator()(const worker_capability_context& context) const {
-        return std::make_unique<db_registry>(asio_context(context.loop_), context.loop_.worker(), definitions_);
+        return std::make_unique<db_registry>(asio_context(context.loop_), context.loop_.worker(), definitions_, aliases_);
     }
 
 #ifdef RUVIA_ENABLE_REDIS
+    void validate_dependencies(const worker_capability_catalog& catalog) const {
+        const auto* redis = catalog.factory<redis_registry, redis_registry_factory>();
+        for (const auto& definition : definitions_) {
+            if (const auto* alias = definition.query_cache_ ? std::get_if<std::string>(&definition.query_cache_->backend_) : nullptr) {
+                if (!redis || !redis->aliases_.find(*alias)) {
+                    throw std::invalid_argument("database query cache requires a registered Redis alias: " + *alias);
+                }
+            }
+        }
+    }
+
     [[nodiscard]] std::unique_ptr<db_registry> operator()(const worker_capability_context& context, redis_registry& redis) const {
-        return std::make_unique<db_registry>(asio_context(context.loop_), context.loop_.worker(), definitions_, &redis);
+        return std::make_unique<db_registry>(asio_context(context.loop_), context.loop_.worker(), definitions_, aliases_, &redis);
     }
 #endif
 };
 
-db_executor resolve_db(const const_worker_services& services, std::optional<std::string_view> alias) {
+}  // namespace
+
+db_executor db_from_services(const const_worker_services& services, std::optional<std::string_view> alias) {
     const auto clients = services.client_registries();
-    if (clients.has_borrowed()) {
-        if (const auto* client = clients.borrowed_extension<db_client>(alias.value_or(default_capability_alias))) {
-            return db_executor_access::make_scoped(*client, services);
-        }
+    if (const auto* client = clients.borrowed_extension<db_client>(alias.value_or(default_capability_alias))) {
+        return db_executor_access::make_scoped(*client, services);
     }
     const auto* databases = clients.capability_registry<db_registry>();
     if (databases == nullptr) {
@@ -56,27 +66,9 @@ db_executor resolve_db(const const_worker_services& services, std::optional<std:
     return databases->get(services, alias);
 }
 
-}  // namespace
-
-db_executor db_from_services(const_worker_services services) {
-    return resolve_db(services, std::nullopt);
-}
-
-db_executor db_from_services(const_worker_services services, std::string_view alias) {
-    return resolve_db(services, alias);
-}
-
 }  // namespace ruvia::detail
 
 namespace ruvia {
-
-void db_installer::operator()(application& app) && {
-    update_worker_capabilities(app, *this);
-}
-
-void db_installer::operator()(test_app& app) && {
-    update_worker_capabilities(app, *this);
-}
 
 void db_installer::operator()(worker_capability_catalog& catalog) const {
     if (!config_) {
@@ -99,23 +91,6 @@ void db_installer::operator()(worker_capability_catalog& catalog) const {
     }
 #endif
     catalog.provide<detail::db_registry>(std::move(factory));
-}
-
-namespace detail {
-struct client_extension_access final {
-    template <typename host_type, typename client_type>
-    static void bind(host_type& target, const worker_ref& client_worker, std::string_view alias, const client_type& client) {
-        (void)target.bind_erased_client_extension(type_key<client_type>(), client_worker, alias, std::addressof(client));
-    }
-};
-}  // namespace detail
-
-void borrowed_db_installer::operator()(router& target) && {
-    detail::client_extension_access::bind(target, client_->worker(), alias_.view(), *client_);
-}
-
-void borrowed_db_installer::operator()(test_app& target) && {
-    detail::client_extension_access::bind(target, client_->worker(), alias_.view(), *client_);
 }
 
 }  // namespace ruvia

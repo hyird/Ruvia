@@ -50,7 +50,6 @@ class context_services;
 struct context_worker_services;
 class worker_capabilities;
 class worker_state_registry;
-struct worker_capability_slot;
 
 template <typename t_type>
 struct type_key_tag final {
@@ -160,12 +159,10 @@ private:
 class worker_client_registry_view final {
 public:
     [[nodiscard]] static constexpr worker_client_registry_view detached() noexcept {
-        return worker_client_registry_view(nullptr);
+        return worker_client_registry_view{};
     }
 
-    [[nodiscard]] constexpr bool attached() const noexcept {
-        return borrowed_ != nullptr || (extensions_ != nullptr && extension_count_ != 0);
-    }
+    [[nodiscard]] bool attached() const noexcept;
 
     [[nodiscard]] constexpr bool has_borrowed() const noexcept {
         return borrowed_ != nullptr;
@@ -186,39 +183,17 @@ public:
 
 private:
     friend class const_worker_services;
-    friend class worker_services;
-    friend class detail::context_services;
-    friend struct detail::context_worker_services;
-    friend class detail::worker_capabilities;
     friend class worker_capability_runtime;
 
-    // Returns a view that queries `borrowed` first and falls back to this
-    // view's capability slots when an alias or capability kind is absent.
-    [[nodiscard]] constexpr worker_client_registry_view overlay(const detail::borrowed_clients& borrowed) const noexcept {
-        auto copy = *this;
-        copy.borrowed_ = &borrowed;
-        return copy;
-    }
-
-    [[nodiscard]] constexpr worker_client_registry_view with_overlay(const detail::borrowed_clients* borrowed) const noexcept {
-        return borrowed != nullptr ? overlay(*borrowed) : *this;
-    }
-
-    constexpr worker_client_registry_view(const detail::worker_capability_slot* extensions = nullptr, std::size_t extension_count = 0) noexcept :
-        extensions_(extensions),
-        extension_count_(extension_count) {}
-
-    explicit constexpr worker_client_registry_view(const detail::borrowed_clients& borrowed) noexcept :
-        borrowed_(&borrowed) {}
-
-    explicit constexpr worker_client_registry_view(std::nullptr_t) noexcept {}
+    constexpr worker_client_registry_view() noexcept = default;
+    explicit constexpr worker_client_registry_view(const worker_capability_runtime& runtime) noexcept :
+        runtime_(&runtime) {}
 
     [[nodiscard]] const void* find_borrowed(const void* kind_key, std::string_view alias) const noexcept;
     [[nodiscard]] void* find_registry(const void* key) const noexcept;
 
     const detail::borrowed_clients* borrowed_{nullptr};
-    const detail::worker_capability_slot* extensions_{nullptr};
-    std::size_t extension_count_{0};
+    const worker_capability_runtime* runtime_{nullptr};
 };
 
 // Read-only view of worker-level resources built from a `const` host. Exposes
@@ -293,13 +268,8 @@ private:
 
     [[nodiscard]] constexpr const_worker_services overlay(const detail::borrowed_clients* clients, const detail::worker_state_registry* states) const noexcept {
         auto copy = *this;
-        if (clients != nullptr) {
-            copy.clients_ = clients_.overlay(*clients);
-        }
-        if (states != nullptr) {
-            copy.parent_worker_states_ = worker_states_;
-            copy.worker_states_ = states;
-        }
+        copy.clients_.borrowed_ = clients;
+        copy.router_states_ = states;
         return copy;
     }
 
@@ -349,7 +319,7 @@ private:
     const ::ruvia::stop_token* stop_token_;
     const ::ruvia::stop_token* worker_stop_token_;
     const detail::worker_state_registry* worker_states_;
-    const detail::worker_state_registry* parent_worker_states_{nullptr};
+    const detail::worker_state_registry* router_states_{nullptr};
     worker_client_registry_view clients_;
     ::ruvia::capability_scope* operation_scope_;
     ::ruvia::request_io_metrics* io_metrics_;

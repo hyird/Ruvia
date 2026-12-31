@@ -1703,7 +1703,7 @@ TEST(Ruvia, db_postgresql_cold_tx_stream_stop_token_and_client_lifecycle_races) 
             co_await client.connect();
             worker_signal entered(worker);
             router routes(worker);
-            routes.install(bind_db("main", client));
+            routes.install(bind_client(client, "main"));
             routes.get("/stream", [&](buffered_context& c) -> task<http_response> {
                 stop_source uncancelled;
                 auto stream = co_await db(c, "main").with_options({.stop_token_ = uncancelled.token()}).query_stream("SELECT v FROM records");

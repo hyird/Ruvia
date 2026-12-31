@@ -80,7 +80,7 @@ private:
 
 class redis_registry final {
 public:
-    redis_registry(asio::io_context& io_context, std::span<const redis_definition_type> redis, worker_ref worker_value);
+    redis_registry(asio::io_context& io_context, const worker_ref& worker, std::span<const redis_definition_type> redis, const named_capability_index& aliases RUVIA_LIFETIMEBOUND);
     ~redis_registry();
 
     redis_registry(const redis_registry&) = delete;
@@ -96,8 +96,15 @@ private:
     using entry_type = std::unique_ptr<redis_client_runtime>;
 
     std::vector<entry_type> runtimes_;
-    named_capability_index alias_index_;
+    const named_capability_index& alias_index_;
     bool closing_{false};
+};
+
+struct redis_registry_factory final {
+    std::vector<redis_definition_type> definitions_;
+    named_capability_index aliases_{definitions_};
+
+    [[nodiscard]] std::unique_ptr<redis_registry> operator()(const worker_capability_context& context) const;
 };
 
 struct redis_executor_access final {

@@ -851,7 +851,7 @@ TEST(Ruvia, testing_facade_handler_deadline_bounds_http_and_blocking_even_before
     ruvia::test_app app;
     const ruvia::http_client_config config{.base_url_ = "http://127.0.0.1"};
     ruvia::http_client borrowed(app.loop(), config);
-    app.install(ruvia::use_http_client(config)).install(ruvia::bind_http_client("borrowed", borrowed));
+    app.install(ruvia::use_http_client(config)).install(ruvia::bind_client(borrowed, "borrowed"));
     app.set_server_config({.handler_timeout_ = 20ms}).on_not_found([](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
         ruvia::stop_source user;
         const ruvia::operation_options options{.timeout_ = 2s, .stop_token_ = user.token()};
@@ -972,6 +972,55 @@ TEST(Ruvia, testing_facade_reuses_external_loop_pool_and_retires_state_after_loo
 
 namespace testing_facade_extension_tests {
 
+template <typename client, typename alias>
+concept can_bind_client = requires(client&& value, alias&& name) {
+    ruvia::bind_client(std::forward<client>(value), std::forward<alias>(name));
+};
+
+static_assert(can_bind_client<const ruvia::http_client&, std::string&>);
+static_assert(!can_bind_client<ruvia::http_client&, std::string>);
+static_assert(!can_bind_client<ruvia::http_client, std::string_view>);
+static_assert(!can_bind_client<const ruvia::http_client, std::string_view>);
+
+TEST(Ruvia, worker_capability_borrowing_shadows_only_the_bound_alias_and_worker) {
+    ruvia::worker_pool pool({.loop_count_ = 2});
+    ruvia::http_client local(pool.loop(0), {.base_url_ = "http://127.0.0.1"});
+    ruvia::http_client foreign(pool.loop(1), {.base_url_ = "http://127.0.0.2"});
+    pool.start();
+    {
+        ruvia::test_app app(pool.loop(0));
+        std::string alias = "api";
+        EXPECT_THROW(app.install(ruvia::bind_client(foreign, alias)), std::invalid_argument);
+        app.install(ruvia::use_http_client({.alias_ = alias, .base_url_ = "http://127.0.0.3"}))
+            .install(ruvia::use_http_client({.base_url_ = "http://127.0.0.4"}))
+            .install(ruvia::bind_client(local, alias));
+        alias = "changed";
+        app.on_not_found([](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+            const auto api = c.http_client("api");
+            const auto fallback = c.http_client();
+            co_return ruvia::response::text(std::string(api.host()).append("/").append(fallback.host()));
+        });
+        EXPECT_EQ(body_of(app, ruvia::test_request::get("/")), "127.0.0.1/127.0.0.4");
+        EXPECT_THROW(app.install(ruvia::bind_client(local)), std::logic_error);
+    }
+    pool.loop(0).submit(local.shutdown()).take_value().take_value();
+    pool.loop(1).submit(foreign.shutdown()).take_value().take_value();
+    pool.join();
+}
+
+TEST(Ruvia, worker_capability_index_rejects_ambiguous_names_and_preserves_registration_order) {
+    EXPECT_THROW((void)ruvia::named_capability_index({"api", "", "cache"}), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::named_capability_index({"api", "cache", "api"}), std::invalid_argument);
+    std::string name = "z";
+    const ruvia::named_capability_index index{name, "default", "a"};
+    name = "changed";
+    EXPECT_EQ(index.find("z"), 0U);
+    EXPECT_EQ(index.find(), 1U);
+    EXPECT_EQ(index.find("a"), 2U);
+    EXPECT_FALSE(index.find(name));
+    EXPECT_FALSE(ruvia::named_capability_index({"api"}).find());
+}
+
 struct ext_events final {
     std::vector<std::string> log_{};
     std::string prefix_{"ext"};
@@ -1049,18 +1098,29 @@ TEST(Ruvia, worker_capability_plan_rejects_missing_and_cyclic_dependencies_and_p
     });
     EXPECT_THROW((void)catalog.compile(), std::invalid_argument);
     register_provider(catalog, events);
+    // The argument list deliberately reverses provider creation order.
+    catalog.provide<consumer, ext_instance, provider>([](const ruvia::worker_capability_context& context, ext_instance& request, provider& upstream) {
+        return std::make_unique<consumer>(upstream.events_, context.loop_.worker(), request.suffix_ + upstream.suffix_);
+    });
+    catalog.provide<ext_instance>([&events](const ruvia::worker_capability_context& context) {
+        return std::make_unique<ext_instance>(events, context.loop_.worker(), "-2");
+    });
     const auto plan = catalog.compile();
     catalog.erase<provider>();
     EXPECT_THROW((void)catalog.compile(), std::invalid_argument);
     ruvia::test::run_on_loop([&plan](const ruvia::event_loop_ref& loop) -> ruvia::task<void> {
         ruvia::worker_capability_runtime runtime(loop, plan);
+        EXPECT_FALSE(runtime.client_registries().attached());
         co_await runtime.start();
-        EXPECT_NE(runtime.client_registries().capability_registry<consumer>(), nullptr);
+        const auto live = runtime.client_registries();
+        EXPECT_NE(live.capability_registry<consumer>(), nullptr);
         runtime.close_now();
+        EXPECT_FALSE(live.attached());
+        EXPECT_EQ(live.capability_registry<provider>(), nullptr);
         co_await runtime.stop();
         EXPECT_FALSE(runtime.client_registries().attached());
     });
-    EXPECT_EQ(events.log_, (std::vector<std::string>{"create-1", "create-2", "connect-1", "connect-2", "close-2", "join-2", "close-1", "join-1", "destroy-2", "destroy-1"}));
+    EXPECT_EQ(events.log_, (std::vector<std::string>{"create-1", "create-2", "create-2-1", "connect-1", "connect-2", "connect-2-1", "close-2-1", "join-2-1", "close-2", "join-2", "close-1", "join-1", "destroy-2-1", "destroy-2", "destroy-1"}));
 }
 
 struct apply_rl_headers_mw final {
@@ -1135,14 +1195,19 @@ TEST(Ruvia, testing_facade_extensions_rollback_nested_groups_headers_and_outboun
     {
         ruvia::test_app app;
         const auto stale = app.capabilities();
-        app.routes(extension_and_contract_routes).install([&ev1](ruvia::test_app& host) {
-            ruvia::update_worker_capabilities(host, [&ev1](ruvia::worker_capability_catalog& catalog) {
-                catalog.provide<ext_instance>([&ev1](const ruvia::worker_capability_context& context) {
-                    return std::make_unique<ext_instance>(ev1, context.loop_.worker(), "");
-                });
+        app.install([](auto& host) {
+            host.routes(extension_and_contract_routes);
+        }).install([&ev1](ruvia::worker_capability_catalog& catalog) {
+            catalog.provide<ext_instance>([&ev1](const ruvia::worker_capability_context& context) {
+                return std::make_unique<ext_instance>(ev1, context.loop_.worker(), "");
             });
         });
         EXPECT_FALSE(app.try_set_capabilities(stale, {}));
+        EXPECT_THROW(app.install([](ruvia::worker_capability_catalog& next) {
+            next.erase<ext_instance>();
+            throw std::invalid_argument("rejected bundle");
+        }),
+            std::invalid_argument);
         EXPECT_EQ(body_of(app, ruvia::test_request::get("/t-ext/ping")), "plugin:ok");
         EXPECT_THROW((void)app.try_set_capabilities(stale, {}), std::logic_error);
     }
@@ -1150,7 +1215,7 @@ TEST(Ruvia, testing_facade_extensions_rollback_nested_groups_headers_and_outboun
 
     ruvia::test_app rb_app;
     rb_app.routes(extension_and_contract_routes);
-    ruvia::update_worker_capabilities(rb_app, [&ev2](ruvia::worker_capability_catalog& catalog) {
+    rb_app.install([&ev2](ruvia::worker_capability_catalog& catalog) {
         register_dependent(catalog, true);
         register_provider(catalog, ev2);
     });

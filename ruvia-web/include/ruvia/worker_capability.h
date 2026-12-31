@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "ruvia/borrowed_text.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/lifetimebound.h"
@@ -27,6 +28,9 @@
 
 namespace ruvia {
 
+class router;
+class test_app;
+class worker_capability_catalog;
 struct http_client_worker_config;
 
 inline constexpr std::string_view default_capability_alias = "default";
@@ -43,43 +47,23 @@ struct named_capability_definition final {
     storage_type config_;
 };
 
-// Validates the complete startup alias set without allocating. Capability
-// owners call this before constructing pools, so an invalid later definition
-// cannot leave a partially built worker capability graph behind.
-template <typename entries_type>
-void validate_capability_aliases(const entries_type& entries, const char* empty_message, const char* duplicate_message) {
-    for (std::size_t index = 0; index < entries.size(); ++index) {
-        const std::string_view alias = entries[index].alias_;
-        validate_capability_alias(alias, empty_message);
-        for (std::size_t previous = 0; previous < index; ++previous) {
-            if (std::string_view(entries[previous].alias_) == alias) {
-                throw std::invalid_argument(duplicate_message);
-            }
-        }
-    }
-}
-
-// Immutable startup-built index shared by worker-local named capabilities.
-// It owns one copy of each alias and binds it to the source registration
-// position; source definitions need not outlive build(). Request-time lookup
-// performs one allocation-free binary search.
+// An independently owned, validated alias set. Registration order is also
+// the index used by every worker; only the lookup table is sorted.
 class named_capability_index final {
 public:
-    named_capability_index() = default;
-    void build(std::initializer_list<std::string_view> aliases);
+    explicit named_capability_index(std::initializer_list<std::string_view> aliases);
 
     template <typename entries_type>
-    void build(const entries_type& entries) {
-        build_aliases(entries, [](const auto& entry_value) noexcept -> std::string_view {
-            return entry_value.alias_;
-        });
+        requires requires(const entries_type& entries) { entries.size(); entries.begin()->alias_; }
+    explicit named_capability_index(const entries_type& entries) {
+        aliases_.reserve(entries.size());
+        for (const auto& entry : entries) {
+            add(entry.alias_);
+        }
+        seal();
     }
 
-    [[nodiscard]] std::optional<std::size_t> find(std::string_view alias) const noexcept;
-
-    [[nodiscard]] std::optional<std::size_t> default_index() const noexcept {
-        return default_index_;
-    }
+    [[nodiscard]] std::optional<std::size_t> find(std::string_view alias = default_capability_alias) const noexcept;
 
 private:
     struct indexed_alias_type final {
@@ -87,32 +71,54 @@ private:
         std::size_t index_;
     };
 
-    [[nodiscard]] static std::string_view alias_view(const indexed_alias_type& entry_value) noexcept {
-        return entry_value.alias_;
-    }
-
-    template <typename entries_type, typename alias_projection_type>
-    void build_aliases(const entries_type& entries, alias_projection_type alias_projection) {
-        std::vector<indexed_alias_type> aliases;
-        aliases.reserve(entries.size());
-        std::optional<std::size_t> default_index;
-        std::size_t index = 0;
-        for (const auto& entry : entries) {
-            const std::string_view alias = alias_projection(entry);
-            aliases.push_back(indexed_alias_type{std::string(alias), index});
-            if (alias == default_capability_alias) {
-                default_index = index;
-            }
-            ++index;
-        }
-        std::ranges::sort(aliases, {}, &named_capability_index::alias_view);
-        aliases_.swap(aliases);
-        default_index_ = default_index;
-    }
+    void add(std::string_view alias);
+    void seal();
 
     std::vector<indexed_alias_type> aliases_;
     std::optional<std::size_t> default_index_;
 };
+
+template <typename client_type>
+concept worker_bound_client = std::same_as<client_type, std::remove_cvref_t<client_type>> &&
+    requires(const client_type& client) {
+        { client.worker() } noexcept -> std::same_as<const worker_ref&>;
+    };
+
+// A binding borrows both inputs until installation. The host copies the
+// alias, never the client, and validates affinity before publishing it.
+class borrowed_client_installer final {
+public:
+    void operator()(router& target) &&;
+    void operator()(test_app& target) &&;
+
+private:
+    friend class detail::borrowed_clients;
+    template <worker_bound_client client_type>
+    friend borrowed_client_installer bind_client(const client_type&, borrowed_text) noexcept;
+
+    template <worker_bound_client client_type>
+    borrowed_client_installer(const client_type& client, borrowed_text alias) noexcept :
+        key_(type_key<client_type>()),
+        client_(std::addressof(client)),
+        worker_(client.worker().id()),
+        alias_(alias) {}
+
+    const void* key_;
+    const void* client_;
+    worker_id worker_;
+    borrowed_text alias_;
+};
+
+template <worker_bound_client client_type>
+[[nodiscard]] borrowed_client_installer bind_client(const client_type& client RUVIA_LIFETIMEBOUND, borrowed_text alias) noexcept {
+    return borrowed_client_installer(client, alias);
+}
+template <worker_bound_client client_type>
+[[nodiscard]] borrowed_client_installer bind_client(const client_type& client RUVIA_LIFETIMEBOUND) noexcept {
+    return bind_client(client, default_capability_alias);
+}
+template <worker_bound_client client_type>
+borrowed_client_installer bind_client(const client_type&&, borrowed_text = default_capability_alias) = delete;
 
 // The loop belongs to the runtime and outlives every registry. The HTTP
 // options are borrowed only during construction; declared providers remain
@@ -124,16 +130,28 @@ struct worker_capability_context final {
 
 namespace detail {
 
+struct worker_capability_slot;
+struct compiled_worker_capabilities;
+
+// Only the declared arguments are addressable during construction. Their
+// positions were resolved by compile(), before any worker started.
+struct worker_capability_inputs final {
+    const worker_capability_slot* slots_;
+    std::span<const std::size_t> providers_;
+
+    [[nodiscard]] void* operator[](std::size_t index) const noexcept;
+};
+
 struct worker_capability_entry final {
     const void* key_;
     const void* factory_key_;
     std::shared_ptr<const void> factory_;
     std::span<const void* const> dependencies_;
-    worker_instance (*create_)(const void*, const worker_capability_context&, worker_client_registry_view);
+    worker_instance (*create_)(const void*, const worker_capability_context&, worker_capability_inputs);
     void (*close_now_)(void*) noexcept;
+    void (*validate_)(const void*, const worker_capability_catalog&){};
     task<void> (*connect_)(void*){};
     task<void> (*join_)(void*){};
-    bool retained_{};
 };
 
 using worker_capability_snapshot = std::shared_ptr<const std::vector<worker_capability_entry>>;
@@ -149,7 +167,7 @@ public:
 private:
     friend class worker_capability_catalog;
     friend class worker_capability_runtime;
-    detail::worker_capability_snapshot entries_;
+    std::shared_ptr<const detail::compiled_worker_capabilities> program_;
 };
 
 // A value snapshot. Mutating a copy never changes its source or an existing
@@ -171,14 +189,21 @@ public:
             .factory_key_ = type_key<stored_type>(),
             .factory_ = std::make_shared<const stored_type>(std::forward<factory_type>(factory)),
             .dependencies_ = dependencies,
-            .create_ = [](const void* raw, const worker_capability_context& context, [[maybe_unused]] worker_client_registry_view peers) {
+            .create_ = [](const void* raw, const worker_capability_context& context, [[maybe_unused]] detail::worker_capability_inputs inputs) {
             const auto& create = *static_cast<const stored_type*>(raw);
-            return detail::erase_worker_instance(std::invoke(create, context, *peers.capability_registry<providers>()...));
+            return [&]<std::size_t... index>(std::index_sequence<index...>) {
+                return detail::erase_worker_instance(std::invoke(create, context, *static_cast<providers*>(inputs[index])...));
+            }(std::index_sequence_for<providers...>{});
         },
             .close_now_ = [](void* raw) noexcept {
             static_cast<registry_type*>(raw)->close_now();
         },
         };
+        if constexpr (requires(const stored_type& value, const worker_capability_catalog& catalog) { value.validate_dependencies(catalog); }) {
+            entry.validate_ = [](const void* raw, const worker_capability_catalog& catalog) {
+                static_cast<const stored_type*>(raw)->validate_dependencies(catalog);
+            };
+        }
         if constexpr (requires(registry_type& value) { value.connect(); }) {
             entry.connect_ = [](void* raw) {
                 return static_cast<registry_type*>(raw)->connect();
@@ -203,17 +228,30 @@ public:
         return *this;
     }
 
+    // For configuration-time checks only. Keep this snapshot unchanged
+    // while borrowing the factory; runtimes never consult the catalog.
+    template <typename registry_type, typename factory_type>
+    [[nodiscard]] const factory_type* factory() const& RUVIA_LIFETIMEBOUND {
+        const auto* entry = find(type_key<registry_type>());
+        if (!entry) {
+            return nullptr;
+        }
+        if (entry->factory_key_ != type_key<factory_type>()) {
+            throw std::logic_error("worker capability has a different factory");
+        }
+        return static_cast<const factory_type*>(entry->factory_.get());
+    }
+    template <typename registry_type, typename factory_type>
+    const factory_type* factory() const&& = delete;
+
     // Named installers build the complete next set before choosing its
     // dependencies. Replacing an alias preserves its registration position.
     template <typename registry_type, typename factory_type, typename definition_type>
     [[nodiscard]] std::vector<definition_type> updated_definitions(definition_type replacement) const {
         validate_capability_alias(replacement.alias_, "worker capability alias must not be empty");
         std::span<const definition_type> current;
-        if (const auto* entry = find(type_key<registry_type>())) {
-            if (entry->factory_key_ != type_key<factory_type>()) {
-                throw std::logic_error("worker capability has a different factory");
-            }
-            current = static_cast<const factory_type*>(entry->factory_.get())->definitions_;
+        if (const auto* installed = factory<registry_type, factory_type>()) {
+            current = installed->definitions_;
         }
         const auto match = std::ranges::find(current, replacement.alias_, &definition_type::alias_);
         std::vector<definition_type> next;
@@ -234,7 +272,9 @@ public:
     template <typename installer_type>
         requires std::invocable<installer_type&&, worker_capability_catalog&>
     worker_capability_catalog& install(installer_type&& installer) & RUVIA_LIFETIMEBOUND {
-        std::invoke(std::forward<installer_type>(installer), *this);
+        auto next = *this;
+        std::invoke(std::forward<installer_type>(installer), next);
+        entries_.swap(next.entries_);
         return *this;
     }
 
@@ -251,22 +291,6 @@ private:
 
     detail::worker_capability_snapshot entries_;
 };
-
-// A pure change may be replayed if another writer wins publication. It
-// always runs outside the host guard; one-shot callers can use the snapshot
-// and try_set_capabilities() primitives directly instead.
-template <typename host_type, typename change_type>
-    requires std::invocable<const change_type&, worker_capability_catalog&>
-host_type& update_worker_capabilities(host_type& host, const change_type& change) {
-    for (;;) {
-        const auto snapshot = host.capabilities();
-        auto next = snapshot;
-        std::invoke(change, next);
-        if (host.try_set_capabilities(snapshot, std::move(next))) {
-            return host;
-        }
-    }
-}
 
 // One worker's independent lifecycle. Construct before startup; call start(),
 // close_now() and stop() on the owning worker. stop() follows start() (even
@@ -289,6 +313,7 @@ public:
 private:
     friend class worker_services_access<worker_capability_runtime>;
     friend class detail::worker_capabilities;
+    friend class worker_client_registry_view;
     enum class phase : std::uint8_t { created,
         starting,
         ready,
@@ -296,6 +321,8 @@ private:
         stopped };
 
     [[nodiscard]] ruvia::worker_services services() const noexcept;
+    [[nodiscard]] bool published() const noexcept;
+    [[nodiscard]] void* find_registry(const void* key) const noexcept;
     [[nodiscard]] task<void> start_on_worker();
     [[nodiscard]] task<void> stop_on_worker();
     void close_registries(bool retain_providers) noexcept;

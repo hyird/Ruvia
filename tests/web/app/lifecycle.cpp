@@ -384,7 +384,8 @@ TEST(Ruvia, app_stop_during_capability_connect_returns_normally) {
     asio::ip::tcp::acceptor silent_redis(io, {asio::ip::address_v4::loopback(), 0});
     ruvia::test::tcp_port_reservation res(io);
     app.set_workers({.worker_count_ = 1}).set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = res.endpoint().port()}}});
-    app.install(ruvia::use_redis({.port_ = silent_redis.local_endpoint().port(), .password_ = "secret", .pool_size_per_worker_ = 1, .connect_timeout_ = std::nullopt}));
+    const ruvia::redis_config config{.port_ = silent_redis.local_endpoint().port(), .password_ = "secret", .pool_size_per_worker_ = 1, .connect_timeout_ = std::nullopt};
+    app.install(ruvia::use_redis(config)).install(ruvia::use_redis({.alias_ = "second", .config_ = config}));
 #ifdef RUVIA_ENABLE_DATABASE
 #ifdef RUVIA_ENABLE_MARIADB
     constexpr auto driver = ruvia::db_driver::mariadb;
@@ -395,17 +396,19 @@ TEST(Ruvia, app_stop_during_capability_connect_returns_normally) {
 #endif
     std::optional<app_run> run(std::in_place, app);
     silent_redis.non_blocking(true);
-    asio::ip::tcp::socket peer(io);
-    ruvia::test::wait_until([&] {
-        asio::error_code ec;
-        silent_redis.accept(peer, ec);
-        return !ec;
-    }, 3s);
-    std::string auth;
-    EXPECT_FALSE(read_until(peer, auth, [](const std::string& v) {
-        return !v.empty();
-    }));
-    EXPECT_FALSE(auth.empty());
+    asio::ip::tcp::socket first(io), second(io);
+    for (auto* peer : {&first, &second}) {
+        ruvia::test::wait_until([&] {
+            asio::error_code ec;
+            silent_redis.accept(*peer, ec);
+            return !ec;
+        }, 3s);
+        std::string auth;
+        EXPECT_FALSE(read_until(*peer, auth, [](const std::string& v) {
+            return !v.empty();
+        }));
+        EXPECT_FALSE(auth.empty());
+    }
     EXPECT_TRUE(app.worker_refs().empty() && !app.worker_for(std::uint64_t{0}).valid());
     app.request_stop();
     run->join();

@@ -29,12 +29,10 @@
 namespace ruvia {
 
 class request_stream;
-class http_client;
 class static_root_publisher;
 
 namespace detail {
 class router_state;
-struct client_extension_access;
 }  // namespace detail
 
 // An explicitly owned, worker-local route engine, independent of application.
@@ -85,7 +83,7 @@ public:
 
 private:
     friend class dispatch_configuration<router>;
-    friend struct detail::client_extension_access;
+    friend class borrowed_client_installer;
     template <typename, typename>
     friend class detail::route_registration_api;
 
@@ -103,7 +101,6 @@ private:
     }
 
     detail::router_state& editable_state();
-    router& bind_erased_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) &;
     router& apply_routes(route_configurator configure) &;
     void edit_configuration(function_ref<void(detail::app_configuration&)> edit);
 

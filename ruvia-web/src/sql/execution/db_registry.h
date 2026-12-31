@@ -40,7 +40,7 @@ struct db_executor_access final {
 class db_registry final {
 public:
     db_registry(asio::io_context& io_context, const worker_ref& worker_value, db_config_storage config);
-    db_registry(asio::io_context& io_context, const worker_ref& worker_value, std::span<const db_definition> databases, redis_registry* redis = nullptr);
+    db_registry(asio::io_context& io_context, const worker_ref& worker_value, std::span<const db_definition> databases, const named_capability_index& aliases RUVIA_LIFETIMEBOUND, redis_registry* redis = nullptr);
     db_registry(asio::io_context& io_context, const worker_ref& worker_value, const db_config& config, std::shared_ptr<db_query_cache_store> store, const db_cache_config& policy);
 #ifdef RUVIA_ENABLE_REDIS
     db_registry(asio::io_context& io_context, const worker_ref& worker_value, const db_config& config, const redis_executor& redis, const db_cache_config& policy);
@@ -94,7 +94,7 @@ private:
 
     worker_ref worker_;
     std::vector<entry_type> entries_;
-    named_capability_index alias_index_;
+    const named_capability_index& alias_index_;
 #ifdef RUVIA_ENABLE_REDIS
     mutable capability_scope cache_scope_;
 #endif

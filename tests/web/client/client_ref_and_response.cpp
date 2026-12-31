@@ -77,6 +77,10 @@ TEST(Ruvia, http_capability_alias_replacement_and_clear_leave_compiled_plans_int
     catalog.install(ruvia::use_http_client({.alias_ = "api", .base_url_ = "http://127.0.0.1"}));
     const auto original = catalog.compile();
     catalog.install(ruvia::use_http_client({.alias_ = "api", .base_url_ = "http://127.0.0.2"}));
+    EXPECT_THROW(catalog.install([](ruvia::worker_capability_catalog& next) {
+        next.install(ruvia::clear_http_clients()).install(ruvia::use_http_client({.alias_ = "", .base_url_ = "http://127.0.0.3"}));
+    }),
+        std::invalid_argument);
     const auto replacement = catalog.compile();
     catalog.install(ruvia::clear_http_clients());
     const std::array plans{std::pair{original, "127.0.0.1"}, std::pair{replacement, "127.0.0.2"}};

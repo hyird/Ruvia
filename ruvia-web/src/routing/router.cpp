@@ -406,10 +406,9 @@ detail::route_registration_sink router::registration_sink() noexcept {
     return *this;
 }
 
-::ruvia::router& ::ruvia::router::bind_erased_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) & {
-    auto& state = editable_state();
-    state.clients_.bind_extension(kind_key, state.worker_, client_worker, alias, client);
-    return *this;
+void ::ruvia::borrowed_client_installer::operator()(::ruvia::router & target) && {
+    auto& state = target.editable_state();
+    state.clients_.bind(state.worker_, *this);
 }
 
 ::ruvia::router& ::ruvia::router::set_static_root(static_root_publisher publisher) & {

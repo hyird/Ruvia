@@ -19,7 +19,7 @@
 - [13. JWT](#web-jwt)：`"ruvia/jwt.h"`、`"ruvia/jwt_model.h"`
 - [14. 内存测试门面](#web-testing)：`"ruvia/test_app.h"`
 - [15. 密码学字节原语](#web-crypto)：`"ruvia/crypto.h"`
-- [16. 可选数据特性总览与宿主集成](#web-data)：编译期数据开关、`host.install(...)`、`use_db` / `use_redis` / `bind_db` / `bind_redis`、`db(host)` / `redis(host)`、通用运行与错误契约
+- [16. 可选数据特性总览与宿主集成](#web-data)：编译期数据开关、`host.install(...)`、`use_db` / `use_redis` / `bind_client`、`db(host)` / `redis(host)`、通用运行与错误契约
 - [17. 数据层共享存储与集合](#db-entity-storage)：`"ruvia/entity_storage.h"`
 - [18. SQL 数据库、迁移、SQL 构建、缓存与 PostgreSQL 方言](#db-database)：`"ruvia/db_result.h"`、`"ruvia/db_command_set.h"`、`"ruvia/db_executor.h"`、`"ruvia/db_client.h"`、`"ruvia/db_installer.h"`、`"ruvia/db_transaction.h"`、`"ruvia/db_session.h"`、`"ruvia/db_pipeline.h"`、`"ruvia/db_stream_result.h"`、`"ruvia/db_query_result_cache.h"`、`"ruvia/db_statement_runner.h"`、`"ruvia/db_migration.h"`、`"ruvia/db_expr.h"`、`"ruvia/db_query.h"`、`"ruvia/db_schema.h"`、`"ruvia/db_pg_types.h"`、`"ruvia/db_pg_query.h"`、`"ruvia/db_pg_listener.h"`、`"ruvia/db_pg_schema.h"`、`"ruvia/db_pg_repository.h"`、`"ruvia/db_config.h"`、`"ruvia/db_query_cache_store.h"`
 - [19. 关系型 ORM](#db-orm)：`"ruvia/db_entity.h"`、`"ruvia/db_entity_codec.h"`、`"ruvia/db_relations.h"`、`"ruvia/db_repository.h"`
@@ -60,7 +60,7 @@ target_link_libraries(my_service PRIVATE ruvia::web)
 | `"ruvia/env.h"` | [4.2](#api-env-h) | — | `.env` 加载与类型化环境变量（含时长解析 `parse_duration_ms` 与 `std::chrono` 特化） |
 | `"ruvia/web_worker.h"` | [4.3](#api-web-worker-h) | — | Worker 句柄、跨 Worker 投递与 `call(...)` 跨 Worker RPC |
 | `"ruvia/worker_services.h"` | [4.4](#api-worker-services-h) | — | `type_key<T>()`、Worker 资源视图（`const_worker_services`、`worker_services`、`worker_client_registry_view`）与 CRTP `worker_services_access` |
-| `"ruvia/worker_capability.h"` | [4.5](#api-worker-capability-h) | — | Worker 能力目录、依赖计划、运行时与命名能力索引 |
+| `"ruvia/worker_capability.h"` | [4.5](#api-worker-capability-h) | — | Worker 能力目录、依赖计划、运行时、命名能力索引与 `bind_client` |
 | `"ruvia/log.h"` | [4.6](#api-log-h) | — | 值语义结构化日志记录器（`log_level`、`log_field`、`logger`） |
 | `"ruvia/server_config.h"` | [5.1.1–5.1.3](#api-server-config-h) | — | 压缩策略、服务器配置与可信代理 |
 | `"ruvia/listen_config.h"` | [5.1.4–5.1.6](#api-listen-config-h) | — | 监听配置、套接字、端点、接管与统计 |
@@ -126,7 +126,7 @@ target_link_libraries(my_service PRIVATE ruvia::web)
 | `"ruvia/db_command_set.h"` | [18.1](#api-db-executor-h) | `RUVIA_ENABLE_DATABASE` | `db_command_set`、`db_copyable_surface`：执行器、事务、会话与选项视图的统一 SQL 命令面 |
 | `"ruvia/db_executor.h"` | [18.1](#api-db-executor-h) | `RUVIA_ENABLE_DATABASE` | `db_executor` / `db_cached_executor`：池化执行、查询结果缓存、流式查询、独占会话、事务回调与重试 |
 | `"ruvia/db_client.h"` | [18.1](#api-db-executor-h) | `RUVIA_ENABLE_DATABASE` | `db_client`：独立 SQL 连接池与生命周期 |
-| `"ruvia/db_installer.h"` | [18.1](#api-db-executor-h) | `RUVIA_ENABLE_DATABASE` | `db_installer` / `borrowed_db_installer` 与 `use_db` / `clear_db` / `bind_db` / `db(host)` |
+| `"ruvia/db_installer.h"` | [18.1](#api-db-executor-h) | `RUVIA_ENABLE_DATABASE` | `db_installer` 与 `use_db` / `clear_db` / `db(host)` |
 | `"ruvia/db_transaction.h"` | [18.1](#api-db-executor-h) | `RUVIA_ENABLE_DATABASE` | `db_transaction`、`db_transaction_operations`、`db_transaction_callback` / `db_savepoint_callback` |
 | `"ruvia/db_session.h"` | [18.1](#api-db-executor-h) | `RUVIA_ENABLE_DATABASE` | `db_session`、`db_session_operations`、`db_session_callback`：独占非事务连接会话（退出时强制淘汰连接） |
 | `"ruvia/db_pipeline.h"` | [18.1](#api-db-executor-h) | `RUVIA_ENABLE_DATABASE` | `db_pipeline`、`db_pipeline_result`：SQL 批量命令管线与结果 |
@@ -151,7 +151,7 @@ target_link_libraries(my_service PRIVATE ruvia::web)
 | `"ruvia/redis_pipeline.h"` | [20.1](#api-redis-executor-h) | `RUVIA_ENABLE_REDIS` | `redis_direct_unpackable`、`redis_watched_callback`、`redis_command_set`、`redis_pipeline`、`redis_transaction`、`redis_watch_session`、`redis_watch_queue` |
 | `"ruvia/redis_executor.h"` | [20.1](#api-redis-executor-h) | `RUVIA_ENABLE_REDIS` | `redis_executor`：池化单命令/直通解码、脚本、乐观锁事务、阻塞读、批处理、订阅与仓储入口 |
 | `"ruvia/redis_client.h"` | [20.1](#api-redis-executor-h) | `RUVIA_ENABLE_REDIS` | `redis_client`：独立 Redis 连接池与生命周期 |
-| `"ruvia/redis_installer.h"` | [20.1](#api-redis-executor-h) | `RUVIA_ENABLE_REDIS` | `redis_installer` / `borrowed_redis_installer` 与 `use_redis` / `clear_redis` / `bind_redis` / `redis(host)` |
+| `"ruvia/redis_installer.h"` | [20.1](#api-redis-executor-h) | `RUVIA_ENABLE_REDIS` | `redis_installer` 与 `use_redis` / `clear_redis` / `redis(host)` |
 | `"ruvia/redis_value.h"` | [20.2](#api-redis-value-h) | `RUVIA_ENABLE_REDIS` | 纯同步 Redis 值、选项、脚本与错误叶子头（`redis_script`、`redis_compiled_command`、`redis_value`、`redis_error` 等） |
 | `"ruvia/redis_subscription.h"` | [20.3](#api-redis-subscription-h) | `RUVIA_ENABLE_REDIS` | Pub/Sub 独占订阅会话与事件类型（`redis_subscription`、`redis_pubsub_event` 等） |
 | `"ruvia/redis_entity.h"` | [20.4](#api-redis-entity-h) | `RUVIA_ENABLE_REDIS` | 统一 `RUVIA_MODEL` 的 Redis 实体选项 `RUVIA_REDIS_PREFIX`、`redis_entity`、`redis_key_prefix`、`redis_column`、`redis_predicate` 与 `redis_order_term` |
@@ -243,7 +243,7 @@ flowchart LR
 
 - **左值宿主**：配置 setter 均为 `&` 限定，返回借用视图或执行器句柄的访问器采用 `const&`（或 `&`）限定并删除右值重载，防止在临时宿主上配置或借出悬垂句柄。
 - **宿主异步入口返回 `task<T>`**：请求上下文、请求流、流式读写、WebSocket、HTTP 隧道、原始连接、`router::dispatch` 与出站客户端的宿主绑定异步操作统一通过 [`capability_scope::attach`](ruvia-core.md#api-capability-scope-h) 注册到宿主操作域，返回单指针 `task<T>` 并在宿主退役时汇合。
-- **可选数据后端与能力扩展**：启用 SQL / Redis 编译期特性（[第 16 章](#web-data)）后，可通过 `.install(ruvia::use_db(...))` / `.install(ruvia::use_redis(...))` 在 `application` / `test_app` 上注册 Worker 本地连接池，并在请求中经 `ruvia::db(c)` / `ruvia::redis(c)` 获取执行器句柄；已有 `db_client` / `redis_client` 可经 `.install(ruvia::bind_db(...))` / `.install(ruvia::bind_redis(...))` 借用挂载。也可在独立 [`worker_capability_catalog`](#api-worker-capability-h) 上组合后端、HTTP 与自定义能力，无需启动服务器。
+- **可选数据后端与能力扩展**：启用 SQL / Redis 编译期特性（[第 16 章](#web-data)）后，通过 `.install(ruvia::use_db(...))` / `.install(ruvia::use_redis(...))` 在 `application` / `test_app` 上注册 Worker 本地连接池，在请求中经 `ruvia::db(c)` / `ruvia::redis(c)` 获取执行器。已有客户端可经 `.install(ruvia::bind_client(client, alias))` 借给 `router` / `test_app`。也可在独立 [`worker_capability_catalog`](#api-worker-capability-h) 上组合后端、HTTP 与自定义能力，无需启动服务器。
 - **钩子**：`add_start_hook` / `add_stop_hook` 的运行时机与失败语义见 [4.1](#api-app-h)。
 - **配置值**：配置结构体字段以 `_` 结尾、支持指定初始化器；`borrowed_text` / `borrowed_span` 字段借用调用方存储，各入口复制所借内容的时机在其所有者小节注明。
 - **配置交接**：HTTP/Redis 已拥有的内部配置在注册项与连接池之间移动；跨 Worker 所需的独立副本保留。
@@ -592,7 +592,7 @@ else if (!result.ok()) { /* 按状态处理未交付结果 */ }
 | 声明 | 说明 |
 | --- | --- |
 | `[[nodiscard]] static constexpr worker_client_registry_view detached() noexcept` | 无绑定能力的占位空视图 |
-| `[[nodiscard]] constexpr bool attached() const noexcept` | 是否绑定了借入客户端或非空 Worker 能力扩展 |
+| `[[nodiscard]] bool attached() const noexcept` | 是否含借入客户端或已启动的非空 Worker 能力集。`close_now()` 后，之前取得的视图也不能再查到宿主注册表 |
 | `[[nodiscard]] constexpr bool has_borrowed() const noexcept` | 是否含 `router` / `test_app` 显式借入客户端覆盖层 |
 | `template<class T> const T* borrowed_extension(std::string_view alias) const noexcept` | 按客户端类型与别名查找借入客户端，未命中返回 `nullptr` |
 | `template<class T> T* capability_registry() const noexcept` | 查找当前 Worker 的 `T` 类型能力，未命中返回 `nullptr`；不可带出宿主寿命或跨 Worker 使用 |
@@ -667,8 +667,10 @@ ruvia::task<void> run_on_worker(ruvia::event_loop_ref loop, std::size_t& result)
 
 - **工厂与寿命**：目录拥有工厂，工厂应可作为 `const` 调用，返回非空 `std::unique_ptr<T>`。`worker_capability_context::loop_` 在实例析构前有效，`http_client_worker_` 只在构造期间借用。工厂可借用上游 `Providers&...` 至自身汇合完成。构造阶段只建立实例，不启动异步工作；构造失败时按逆序析构已建实例。
 - **启动与停机**：`T` 提供 `void close_now() noexcept`，可选 `task<void> connect()`、`task<void> join()`（需先退休操作域时用 `join_after_operations()`）。在所属 Worker 上 `co_await runtime.start()`，按依赖顺序建连；失败或启动中调用 `close_now()` 时立即关闭所有能力，逆序汇合后传播启动错误。正常 `close_now()` 立即中断没有依赖方的能力；`co_await runtime.stop()` 等本运行时的操作域退休，逆序关闭并汇合，上游直到所有依赖方汇合后才关闭。`start()` 和 `stop()` 不可重叠；成功启动后必须在析构前完成 `stop()`，业务异常出口也一样。多次完成后的 `stop()` 不重复汇合。
-- **组合后端**：目录与宿主共用 `.install(ruvia::use_http_client(...))`、`.install(ruvia::use_db(...))`、`.install(ruvia::use_redis(...))`，同别名替换保留位置。仅使用 Redis 查询缓存的数据库依赖 Redis，换用自定义缓存或移除最后一个 Redis 缓存配置后不再依赖。独立运行时可传第三个构造参数 `http_client_worker_config`；启动后用 `runtime.http_client(alias)`、`ruvia::db(runtime)`、`ruvia::redis(runtime)`，与请求共用执行器及操作域契约。
-- **原子发布**：`update_worker_capabilities(host, change)` 在锁外调用 `change(worker_capability_catalog&)`，配置或分配失败不影响原目录。应用锁内只校验停机状态与快照身份并交换；并发写入冲突会基于新快照重放，`change` 应无外部副作用。不可重放时用 `auto old = host.capabilities(); auto next = old;`，修改 `next` 后检查 `host.try_set_capabilities(old, std::move(next))`。见[成组注册别名示例](../examples/redis_core.cpp)。
+- **组合后端**：目录与宿主共用 `.install(ruvia::use_http_client(...))`、`.install(ruvia::use_db(...))`、`.install(ruvia::use_redis(...))`，同类别名替换保留注册位置。SQL 查询缓存引用的 Redis 别名必须在 `compile()` 时存在，注册先后不限。移除或替换最后一个 Redis 缓存配置后不再依赖 Redis。独立运行时可传第三个构造参数 `http_client_worker_config`；启动后用 `runtime.http_client(alias)`、`ruvia::db(runtime)`、`ruvia::redis(runtime)`。
+- **原子发布**：把一组变更写在 `host.install([](ruvia::worker_capability_catalog& next) { ... })` 中。`application` / `test_app` 在快照副本上调用安装器，成功才发布；独立 `catalog.install(...)` 也在异常时保留原目录。连续两次 `install` 则分两次发布。`application` 在锁外执行变更，在锁内检查停机状态与快照身份并交换；写入冲突时会重放，所以目录安装器须可作为 `const` 调用且没有外部副作用。不可重放时用 `auto old = host.capabilities(); auto next = old;`，修改 `next` 后检查 `host.try_set_capabilities(old, std::move(next))`。见[成组注册示例](../examples/redis_core.cpp)。
+- **宿主安装器**：能直接接受宿主引用的安装器优先且只调用一次，不自动回滚它执行的多项宿主操作。需要目录发布语义时，显式写出 `worker_capability_catalog&` 参数，不用通用的 `auto&`。
+- **借用客户端**：`router` 和 `test_app` 用 `.install(ruvia::bind_client(client))` 借入默认客户端，或用 `.install(ruvia::bind_client(client, "api"))` 指定别名。安装前借用别名，安装时复制别名，不复制客户端。客户端必须属于同一 Worker，且在全部相关请求结束前保持可用。空别名、跨 Worker、同一类型重复绑定同一别名均抛 `std::invalid_argument`。请求和子请求先查借用的类型与别名，未命中再查宿主；不同类型可同名。
 
 | 符号 / 声明 | 说明 |
 | --- | --- |
@@ -676,8 +678,9 @@ ruvia::task<void> run_on_worker(ruvia::event_loop_ref loop, std::size_t& result)
 | `void validate_capability_alias(std::string_view alias, const char* empty_message)` | `alias.empty()` 时同步抛 `std::invalid_argument(empty_message)` |
 | `template <typename storage_type> struct named_capability_definition final` | 命名能力配置项：`using config_storage_type = storage_type;`、`std::string alias_;`、`storage_type config_;` |
 | `catalog.updated_definitions<T, Factory>(definition)` | 从 `T` 的 `Factory::definitions_` 构建新的命名配置集合，按 `definition.alias_` 原位替换或追加；空别名抛 `std::invalid_argument`，工厂类型不符抛 `std::logic_error` |
-| `template <typename entries_type> void validate_capability_aliases(const entries_type& entries, const char* empty_message, const char* duplicate_message)` | 零分配校验整组启动别名非空且无重复，失败抛 `std::invalid_argument` |
-| `class named_capability_index final` | 启动期一次性构建的只读排序索引：`void build(std::initializer_list<std::string_view> aliases)`、`template <typename entries_type> void build(const entries_type& entries)`、`[[nodiscard]] std::optional<std::size_t> find(std::string_view alias) const noexcept`（零分配二分查找）、`[[nodiscard]] std::optional<std::size_t> default_index() const noexcept` |
+| `class named_capability_index final` | 用别名列表或含 `alias_` 的条目集合直接构造，拥有文本副本；空别名或重复别名抛 `std::invalid_argument`。`find(std::string_view alias = default_capability_alias) const noexcept` 返回 `std::optional<std::size_t>`，命中时是原注册位置，不是排序位置 |
+| `catalog.factory<T, Factory>() const&` | 只读借用当前工厂，未注册返回 `nullptr`，工厂类型不匹配抛 `std::logic_error`；不可跨目录变更留存。工厂可提供 `void validate_dependencies(const worker_capability_catalog&) const`，在 `compile()` 校验依赖图后检查上游配置，拒绝时抛异常 |
+| `bind_client(const T& client [, borrowed_text alias]) noexcept` | 返回 `borrowed_client_installer`，以右值传给 `router.install(...)` / `test_app.install(...)`。`worker_bound_client<T>` 要求 `client.worker()` 为 `noexcept` 且返回 `const worker_ref&`；拒绝右值客户端和临时 `std::string` 别名 |
 | `worker_capability_catalog` | `provide<T, Providers...>(factory)`、`erase<T>()`、`install(installer)` 均返回目录引用；`compile() const` 返回计划；`try_swap(expected, replacement)` 仅当快照相同才与 `replacement` 交换，独立目录的并发写入须自行同步 |
 | `worker_capability_runtime(event_loop_ref loop, worker_capability_plan plan[, const http_client_worker_config&])` | 不可复制或移动；`start()` / `stop()` 返回绑定寿命的 `task<void>`，`close_now() noexcept` 同步请求关闭，`has_live_peer_dependencies()` 标识已启动且存在依赖的运行时 |
 | `runtime.client_registries() const&` | 就绪前与关闭后返回分离视图；就绪时可按类型查询能力。继承 [`worker_services_access`](#api-worker-services-h) |
@@ -1758,7 +1761,7 @@ inline void user_routes(ruvia::routes& r) {
 
 | 声明 | 说明 |
 | --- | --- |
-| `template <typename installer_type> requires std::invocable<installer_type&&, host_type&> host_type& install(installer_type&& installer) & RUVIA_LIFETIMEBOUND` | 链式应用扩展安装器（如 `.install(ruvia::use_db(cfg))`、`.install(ruvia::bind_redis(alias, client))`），保持扁平命名空间下的流式宿主配置体验 |
+| `template <typename installer_type> host_type& install(installer_type&& installer) & RUVIA_LIFETIMEBOUND` | 优先应用宿主安装器（如 `.install(ruvia::bind_client(client, alias))`）；`application` / `test_app` 也接受[可重放的目录安装器](#api-worker-capability-h)（如 `.install(ruvia::use_db(cfg))`） |
 | `template <middleware middleware_type, typename... args_types> host_type& use(args_types&&... args) & RUVIA_LIFETIMEBOUND`<br>`template <int = 0, typename modifier_type> requires(middleware<std::remove_cvref_t<modifier_type>> && std::copy_constructible<std::remove_cvref_t<modifier_type>>) host_type& use(modifier_type&& modifier) & RUVIA_LIFETIMEBOUND` | 按注册顺序登记宿主级中间件，位于命中路由的组与路由中间件之前；模板形式在注册时衰减复制实参一次并供各 worker 构造独立实例，按值形式要求中间件满足 `std::copy_constructible`（保存不可变原型并在每 worker 启动时拷贝构造独立副本）；路由模型校验器须声明在路由/组上；`body_limit` 等路由策略不满足 `middleware`，被拒绝 |
 | `template <detail::scoped_middleware middleware_type, typename... args_types> host_type& use_at(const middleware_scope_options& options, args_types&&... args) & RUVIA_LIFETIMEBOUND`<br>`template <int = 0, typename modifier_type> requires(detail::scoped_middleware<std::remove_cvref_t<modifier_type>> && std::copy_constructible<std::remove_cvref_t<modifier_type>>) host_type& use_at(const middleware_scope_options& options, modifier_type&& modifier) & RUVIA_LIFETIMEBOUND` | 注册时先规范化并保存 `options.prefix_`，再接管构造参数或可复制的中间件实例。整段匹配请求路径、百分号解码比较、忽略尾随斜杠（`"/admin"` 覆盖 `/admin`、`/admin/x`、`/%61dmin/x`，不覆盖 `/administrator`）；只有同时服务作用域内外路径的路由在分发时检查。支持声明 `ruvia_runs_on_unmatched_requests = true` 的中间件（如 `cors_middleware`、`security_headers_middleware`，同样作用于该前缀下的 404/405/501、自动 `OPTIONS` 与静态文件请求）。前缀 `"/"` 抛 `std::invalid_argument`。路由模型校验器在编译期拒绝。 |
 | `template <typename state_type, typename factory_type> host_type& use_worker_state(factory_type&& factory) & RUVIA_LIFETIMEBOUND` | 宿主按类型保存一份无参工厂；空工厂或重复注册抛 `std::invalid_argument`。每个 Worker 每次启动在自身线程按注册顺序调用各工厂一次，可能与其他 Worker 并发调用同一工厂；工厂抛错则启动失败，已构造实例逆序销毁。工厂直接返回 `state_type` 纯右值时无需拷贝或移动。请求或投递任务只借用所在 Worker 的实例，见 [`worker_services`](#api-worker-services-h) |
@@ -1819,7 +1822,7 @@ ruvia::http_server server(loop,
 - **注册与封存**：路由注册、创建分组和 `route_group::use` 仅限所属 Worker 在 `freeze()` 前执行，否则抛 `std::logic_error`。注册先保存路由文本和升级配置，再接管修饰符和处理器；接管期间重入同一 `router` 修改配置或调用 `freeze()` 也抛 `std::logic_error`。`freeze()` 成功后，已取得的组句柄也不能再修改配置。
 - **运行时路径约束**：`rt.get("/:page", handler, ruvia::where("page", matches_page))` 与 `rt.group("/:admin", ruvia::where("admin", matches_admin))` 可用捕获配置的闭包。谓词被路由计划持有，须支持跨 Worker 并发只读调用，引用捕获必须覆盖分发寿命；不要在谓词中阻塞或保留传入的视图。
 - **升级路由**：WebSocket/隧道路由的中间件链终端经 `request_stream::accept_websocket()` / `accept_tunnel()` 握手（CONNECT 回 `200`，HTTP/1.1 Upgrade 回 `101`），再以已协商上下文与会话对象运行处理器；握手被拒绝或请求未提供升级时回答 `400`，不运行处理器。见 [`request_stream.h`](#api-request-stream-h)。
-- **借入客户端与状态**：`.install(ruvia::bind_http_client(...))` / `.install(ruvia::bind_db(...))` / `.install(ruvia::bind_redis(...))` 与 `bind_worker_state` 把调用方拥有的客户端/状态借给本 router 分发的请求，使 `ruvia::redis(c, alias)`、`ruvia::db(c, alias)`、`c.http_client(alias)`、`c.worker_state<T>()` 以及 [`session_middleware`](#api-session-h) 等可用。同类客户端按别名、状态按类型优先选用 router 的显式绑定；未命中时回退到宿主注册。
+- **借入客户端与状态**：`.install(ruvia::bind_client(client, alias))` 与 `bind_worker_state` 把调用方拥有的客户端和状态借给本 router 分发的请求。`ruvia::redis(c, alias)`、`ruvia::db(c, alias)`、`c.http_client(alias)` 和 `c.worker_state<T>()` 优先选用 router 的显式绑定；未命中时回退到宿主注册。
 - **借入约束**：客户端必须运行在本 router 的 worker 上（否则 `std::invalid_argument`）；同类别别名唯一，`"default"` 为无别名查找所指；客户端与状态须覆盖全部分发——在服务本 router 的宿主 shutdown 完成后才关闭或销毁。
 
 #### 6.3.3 API 目录
@@ -1834,7 +1837,7 @@ ruvia::http_server server(loop,
 | `~router()` | 最后一个所有者的析构在所属 worker 上执行 |
 | `router(const router&) = delete` / `operator=(const router&) = delete` / `router(router&&) = delete` / `operator=(router&&) = delete` | 地址固定持有，不可复制或移动 |
 | `template <detail::route_configurator_callable fn_type> router& routes(fn_type&& configure) & RUVIA_LIFETIMEBOUND` | 装配领域路由声明函数 `void(ruvia::routes&)` 到本 router |
-| `.install(ruvia::bind_http_client(alias, client))` | 统一经 `install` 借入绑定在本 router 同一 Worker 上的 [`http_client`](#api-http-client-h)（`bind_http_client(const http_client&)` 默认别名 `"default"`；右值重载 `= delete`）；独立数据库 / Redis 客户端同样经 `.install(ruvia::bind_db(...))` / `.install(ruvia::bind_redis(...))` 借入 |
+| `.install(ruvia::bind_client(client, alias))` | 在 `freeze()` 前[借用同 Worker 客户端](#api-worker-capability-h)，支持 HTTP、SQL、Redis，省略别名即 `"default"` |
 | `template <typename state_type> router& bind_worker_state(state_type& state RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND` | 借入调用方拥有的可变状态实例，每类型一份，router 从不销毁它 |
 | `router& set_static_root(static_root_publisher publisher) & RUVIA_LIFETIMEBOUND`<br>`router& set_static_root(static_root_publisher_config config) & RUVIA_LIFETIMEBOUND`<br>`router& clear_static_root() & RUVIA_LIFETIMEBOUND` | 在 `freeze()` 前为独立 router 挂载或清除 [`static_root_publisher`](#api-static-root-h)（可直接传 `static_root_publisher_config` 同步构建初始快照）；未命中路由的请求先查询发布者最新快照再回退到 `on_not_found()`，快照更新在请求间隙原子生效 |
 | `void freeze() &` | 编译共享的路由/方法/参数/中间件引擎并创建本 worker 的控制器与中间件实例；失败保持配置可编辑，成功封存全部注册；重复 `freeze()` 为逻辑错误 |
@@ -5281,7 +5284,7 @@ if (const auto bearer = ruvia::extract_bearer_token(authorization)) {
 
 - **真实链路**：只服务通过 `.routes(fn)` 显式装配的路由（默认为空），以与 `application::run()` 相同的路由计划编译并定型生产路由表；请求经过请求准入（正文上限、限流）、路由、组/路由/全局中间件、校验器、前缀与应用级 `not_found`/`on_error` 兜底、`url_for`、worker 状态与响应尾段（CORS、内容编码、错误恢复），行为与运行中服务器一致。私有 worker 由与服务器 worker 相同的能力链启动和退役。
 - **默认服务器配置**：未调用 `set_server_config()` 时使用默认 [`server_config`](#api-http-server-h)。
-- **范围**：仅缓冲响应路由（含 404/405/501/`OPTIONS` 兜底）；流式/SSE/WebSocket 路由请改用真实回环服务器测试。测试需要访问出站 HTTP、数据库或 Redis 时，可在 `app.loop()` 上构造独立的 `http_client` / `db_client` / `redis_client` 并统一经 `.install(ruvia::bind_http_client(...))`、`.install(ruvia::bind_db(...))`（[18.1](#api-db-executor-h)）或 `.install(ruvia::bind_redis(...))`（[20.1](#api-redis-executor-h)）借入 `test_app`。
+- **范围**：仅缓冲响应路由（含 404/405/501/`OPTIONS` 兜底）；流式/SSE/WebSocket 路由请改用真实回环服务器测试。可在 `app.loop()` 上构造独立的 `http_client` / `db_client` / `redis_client`，经 `.install(ruvia::bind_client(client, alias))` 借给 `test_app`。
 - **配置时机**：控制器在首次 `dispatch()` 时按 `(host, worker, Controller)` 实例化、路由表随之定型，此前配置调用顺序任意；首次 `dispatch()` 后再配置抛 `std::logic_error`。
 - **启动失败**：首次 `dispatch()` 启动失败时，先逆序销毁已构造的 Worker 状态、中间件和控制器实例，再把异常交给调用方。后续 `dispatch()` 重抛原异常，不重试启动。
 - **线程**：非线程安全；由一个线程驱动，如同它所代表的单线程 worker。
@@ -5358,7 +5361,7 @@ auto res = app.dispatch(
 | `[[nodiscard]] event_loop_ref loop() const& noexcept RUVIA_LIFETIMEBOUND`<br>`[[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND` | 本 `test_app` 执行所在的 [`event_loop_ref`](ruvia-core.md#api-event-loop-ref-h) 与 [`worker_ref`](ruvia-core.md#api-worker-ref-h)（默认构造为其私有循环，或外部传入的循环），用于在测试线程构造同循环客户端并借入（`const&& = delete`） |
 | `test_app& set_env(env variables) & RUVIA_LIFETIMEBOUND` | 设置供 `c.env()` 读取的隔离环境变量快照 |
 | `test_app& set_static_root(static_root_publisher publisher) & RUVIA_LIFETIMEBOUND`<br>`test_app& set_static_root(static_root_publisher_config config) & RUVIA_LIFETIMEBOUND`<br>`test_app& clear_static_root() & RUVIA_LIFETIMEBOUND` | 挂载或清除测试应用的静态目录索引发布者 |
-| `.install(ruvia::bind_http_client(alias, client))` | 统一经 `install` 借入绑定在 `loop()` 上的 `http_client`（`client` 未绑定在同一 `worker()`、别名空/非法或别名重复均同步抛 `std::invalid_argument`；右值客户端 `const ruvia::http_client&&` 重载 `= delete`）；`db_client` / `redis_client` 同样经 `.install(ruvia::bind_db(...))` / `.install(ruvia::bind_redis(...))` 借入 |
+| `.install(ruvia::bind_client(client, alias))` | 首次 `dispatch()` 前[借用同 Worker 客户端](#api-worker-capability-h)，省略别名即 `"default"`。借入不会改变 `capabilities()` 返回的宿主目录 |
 | `template <typename state_type> test_app& bind_worker_state(state_type& state RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND` | 借入调用方拥有的可变 worker 状态实例（`static_assert(!std::is_const_v<state_type>)`） |
 | `dispatch_response dispatch(const test_request& request) &` | 经生产路由表分发一次请求并返回独立拥有的响应；请求级失败变为服务器会发送的同一错误响应；处理器在一个真实 worker 上执行，含每 worker 状态语义 |
 
@@ -5425,7 +5428,7 @@ flowchart TB
         d_sql["可选 SQL: 连接池 / 事务 / 迁移 / 跨方言 AST & DDL / 关系型 ORM / 查询缓存 (RUVIA_ENABLE_DATABASE)"]
         d_pg["可选 PostgreSQL: ruvia/db_pg_*.h 方言 / 批量写入 / 通知订阅 / PL/pgSQL / TimescaleDB (RUVIA_ENABLE_POSTGRESQL)"]
         d_redis["可选 Redis: 连接池 / 批处理 / Pub/Sub / RediSearch ORM / redis_session_middleware (RUVIA_ENABLE_REDIS)"]
-        d_host["宿主集成: .install(use_db / use_redis / bind_db / bind_redis) / db(host) / redis(host)"]
+        d_host["宿主集成: .install(use_db / use_redis / bind_client) / db(host) / redis(host)"]
     end
     drivers["可选原生驱动: PostgreSQL (libpq) / MariaDB (libmariadb) / Redis (hiredis) + OpenSSL 3.0+"]
 
@@ -5434,7 +5437,8 @@ flowchart TB
 
 - **同源编译期裁剪**：SQL（PostgreSQL / MariaDB）与 Redis 均属于 `ruvia::web` 的编译期可选数据特性（开关 `RUVIA_ENABLE_MARIADB`、`RUVIA_ENABLE_POSTGRESQL`、`RUVIA_ENABLE_REDIS` 与派生宏 `RUVIA_ENABLE_DATABASE`，详见 [1.1 CMake target 与条件编译](#web-cmake) 与 [README.md](README.md#21-cmake-选项与条件编译宏)）。未启用对应开关时，`ruvia::web` 零数据库 / Redis 依赖与条件宏；完整 102 个公开头索引见 [1.2 公开头索引](#web-headers)。
 - **Worker-Local Share-Nothing 连接池**：每个 Worker 独占本地数据库与 Redis 连接池，无跨线程共享连接锁竞争；数据库与 Redis 句柄均为 Worker 亲和能力对象，通过 `capability_scope` 绑定宿主生命周期。
-- **宿主集成**：`application`、`test_app` 与独立的 [`worker_capability_catalog`](#api-worker-capability-h) 通过 `.install(ruvia::use_db(...))` / `.install(ruvia::use_redis(...))` 注册连接池，传入 `clear_db()` / `clear_redis()` 清空对应配置。`router` 和 `test_app` 还可通过 `.install(ruvia::bind_db(alias, client))` / `.install(ruvia::bind_redis(alias, client))` 借用同一 Worker 上的独立客户端。
+- **宿主集成**：`application`、`test_app` 与独立的 [`worker_capability_catalog`](#api-worker-capability-h) 通过 `.install(ruvia::use_db(...))` / `.install(ruvia::use_redis(...))` 注册连接池，传入 `clear_db()` / `clear_redis()` 清空对应配置。`router` 和 `test_app` 还可通过 `.install(ruvia::bind_client(client, alias))` 借用同一 Worker 上的独立客户端。
+- **连接启动**：SQL 与 Redis 各自按别名有界并发建连，连接池内的槽位也有并发上限。首次失败或取消后停止启动新任务，取消并汇合已启动的尝试，断开本批连接，不能获得部分可用的注册表。Redis 阻塞池仍在首次使用时建连。
 - **编译期方言隔离**：[SQL 构建器](#api-db-query-h)、[DDL](#api-db-schema-h)、[实体](#api-db-entity-h)、[关系与 Repository](#api-db-repository-h) 和[执行器](#api-db-executor-h) 提供 PostgreSQL 与 MariaDB 共同支持的可移植接口。[PostgreSQL 专有头](#api-db-pg-h)负责方言表达式、批量写入、通知订阅、服务端游标、咨询锁、ORM 扩展、PL/pgSQL 与 TimescaleDB。
 
 <a id="db-host-integration"></a>
@@ -5500,19 +5504,18 @@ int main() {
 | :--- | :--- | :--- |
 | `use_db(db_registration_config / db_config) -> db_installer`<br>`clear_db() -> db_installer` | `"ruvia/db_installer.h"` | 生成 `db_installer`，可直接应用于 `worker_capability_catalog`，或经 `app.install(...)` / `test_app.install(...)` 在停机态宿主上注册数据库池别名；`clear_db()` 清空已注册数据库别名 |
 | `use_redis(redis_registration_config / redis_config) -> redis_installer`<br>`clear_redis() -> redis_installer` | `"ruvia/redis_installer.h"` | 生成 `redis_installer`，可直接应用于 `worker_capability_catalog`，或经 `app.install(...)` / `test_app.install(...)` 注册 Redis 池别名；`clear_redis()` 清空已注册 Redis 别名 |
-| `bind_db(borrowed_text alias, const db_client& RUVIA_LIFETIMEBOUND) -> borrowed_db_installer` | `"ruvia/db_installer.h"` | 生成只可右值消费的 `borrowed_db_installer`，经 `target.install(...)` 按别名将独立 `db_client` 借给 `router` 或 `test_app`；安装器在安装前借用别名，宿主在安装时复制别名（`borrowed_text` 编译期拒绝临时 `std::string`，右值 `const db_client&&` `= delete`） |
-| `bind_redis(borrowed_text alias, const redis_client& RUVIA_LIFETIMEBOUND) -> borrowed_redis_installer` | `"ruvia/redis_installer.h"` | 生成只可右值消费的 `borrowed_redis_installer`，经 `target.install(...)` 按别名将独立 `redis_client` 借给 `router` 或 `test_app`；安装器在安装前借用别名，宿主在安装时复制别名（`borrowed_text` 编译期拒绝临时 `std::string`，右值 `const redis_client&&` `= delete`） |
+| `bind_client(client [, alias]) -> borrowed_client_installer` | `"ruvia/worker_capability.h"` | [按类型和别名借用](#api-worker-capability-h)同 Worker 的独立客户端，供 `router` / `test_app` 使用 |
 | `db(const worker_services_access<H>& host [, std::string_view alias])` | `"ruvia/db_installer.h"` | 从 [`worker_services_access`](#api-worker-services-h) 左值宿主 解析 Worker 本地 `db_executor`（默认 `"default"`；右值宿主 `= delete`） |
 | `redis(const worker_services_access<H>& host [, std::string_view alias])` | `"ruvia/redis_installer.h"` | 从 [`worker_services_access`](#api-worker-services-h) 左值宿主 解析 Worker 本地 `redis_executor`（默认 `"default"`；右值宿主 `= delete`） |
 
 <a id="db-standalone-integration"></a>
 
-### 16.3 独立客户端与借用挂载：`db_client` / `redis_client` / `bind_db` / `bind_redis`
+### 16.3 独立客户端与借用挂载：`db_client` / `redis_client` / `bind_client`
 
-无需启动 HTTP `application` 时，可直接在任意 `ruvia::event_loop_ref` 上构造 `db_client` / `redis_client`。独立客户端分别包含 `"ruvia/db_client.h"` 与 `"ruvia/redis_client.h"`，只有借用挂载或从宿主解析执行器时才需另含 `"ruvia/db_installer.h"` / `"ruvia/redis_installer.h"`。
+无需启动 HTTP `application` 时，可直接在任意 `ruvia::event_loop_ref` 上构造 `db_client` / `redis_client`。独立客户端分别包含 `"ruvia/db_client.h"` 与 `"ruvia/redis_client.h"`。借用挂载用 `"ruvia/worker_capability.h"`，从宿主解析执行器用 `"ruvia/db_installer.h"` / `"ruvia/redis_installer.h"`。
 
 - 调用 `co_await client.connect()` 在绑定 Worker 上懒惰建连；调用 `client.executor()` 获取能力句柄（`db_executor` / `redis_executor`）；退出前调用 `co_await client.shutdown()` 取消并汇合所有在途操作。
-- 单元测试或自定义嵌入式路由可将已连接的 `db_client` / `redis_client` 经 `app_or_router.install(ruvia::bind_db("default", client))` / `app_or_router.install(ruvia::bind_redis("default", client))` 借用挂载到 `test_app` 或独立 `router`，使业务控制器代码零修改复用 `ruvia::db(c)` / `ruvia::redis(c)`。
+- 用 `app_or_router.install(ruvia::bind_client(client))` 将已连接的 `db_client` / `redis_client` 借给 `test_app` 或独立 `router`，业务控制器继续使用 `ruvia::db(c)` / `ruvia::redis(c)`。
 
 <a id="db-scoped-task-contract"></a>
 
@@ -5800,7 +5803,7 @@ ruvia::task<void> list_page(ruvia::db_executor db) {
 
 ## 18. SQL 数据库、迁移、SQL 构建与 PostgreSQL 方言
 
-本章覆盖 MariaDB / PostgreSQL 连接池、直接 SQL 命令面、事务与流式结果、启动期迁移、跨方言 SQL AST / DDL 构建器与编译期隔离的 PostgreSQL 专有方言 / PL/pgSQL / TimescaleDB 生成器。安装条件见[公开头索引](#web-headers)。应用注册与宿主绑定入口见 [`ruvia::use_db` / `bind_db` / `db(host)`](#api-db-executor-h)，共享错误码与行数类型见 [第 17 章](#api-entity-storage-h)，实体 ORM 见 [第 19 章](#db-orm)。
+本章覆盖 MariaDB / PostgreSQL 连接池、直接 SQL 命令面、事务与流式结果、启动期迁移、跨方言 SQL AST / DDL 构建器与编译期隔离的 PostgreSQL 专有方言 / PL/pgSQL / TimescaleDB 生成器。安装条件见[公开头索引](#web-headers)。应用注册与宿主绑定入口见 [`ruvia::use_db` / `db(host)`](#api-db-executor-h) 和 [`bind_client`](#api-worker-capability-h)，共享错误码与行数类型见 [第 17 章](#api-entity-storage-h)，实体 ORM 见 [第 19 章](#db-orm)。
 
 示例：[../examples/sql_core.cpp](../examples/sql_core.cpp)。
 
@@ -5814,7 +5817,7 @@ ruvia::task<void> list_page(ruvia::db_executor db) {
 
 #### 18.1.1 定位与使用指引
 
-- **执行器来源**：请求、Worker 回调或独立能力运行时中用自由函数 `ruvia::db(host)` / `ruvia::db(host, "alias")`（`host` 为 [`worker_services_access`](#api-worker-services-h) 左值宿主），独立事件循环用 `db_client::executor()`；应用侧通过 `app.install(ruvia::use_db(db_registration_config / db_config))` 注册（`app.install(ruvia::clear_db())` 清空），独立 [`router`](#api-router-h) 或 [`test_app`](#api-test-app-h) 通过 `target.install(ruvia::bind_db(alias, client))` 借用独立客户端。
+- **执行器来源**：请求、Worker 回调或独立能力运行时中用自由函数 `ruvia::db(host)` / `ruvia::db(host, "alias")`（`host` 为 [`worker_services_access`](#api-worker-services-h) 左值宿主），独立事件循环用 `db_client::executor()`；应用侧通过 `app.install(ruvia::use_db(db_registration_config / db_config))` 注册（`app.install(ruvia::clear_db())` 清空），独立 [`router`](#api-router-h) 或 [`test_app`](#api-test-app-h) 通过 `target.install(ruvia::bind_client(client, alias))` 借用独立客户端。
 - **池模型**：每个 Worker 每个别名持有固定池，总连接数 = `worker_count * pool_size_per_worker_`；事务、独占会话与流式结果在完成或释放前独占一条连接。
 - **共享连接与显式流水线**：普通 `query()` / `execute()` 在同一 Worker 上共享连接（PostgreSQL 管线模式与 MariaDB 多在途语句队列，各自隐式事务；遇独占等待者停止并入以防饥饿）。需要原子提交用 `in_transaction()`，临时表、会话级锁或 `SET` 用 `in_session()`，不要在共享连接上自行 `BEGIN`。池化执行器、事务与独占会话均可用 `pipeline()` 批量排队并 `flush()`。
 - **二进制协议与语句策略**：MariaDB 含参语句（含 `query_stream` 非缓冲参数化流）一律经原生 `MYSQL_STMT` 二进制协议绑定与取回（`db_statement_policy::cached` 首次命中即缓存，`db_statement_policy::unnamed_one_shot` 执行完毕立即 `COM_STMT_CLOSE`），不做客户端 SQL 文本拼接。PostgreSQL 对强类型标量、`BYTEA`、`UUID`、`DATE` 和 `NUMERIC` 采用二进制绑定；文本、超出 `int64_t` 的整数，以及构建器中由 SQL 上下文定型的整数与布尔值不指定参数 OID，交由服务器解析。UTC 时间戳同样不指定 OID，以带 `Z` 的 ISO 文本传入：绑定为 `timestamp` 时保留 UTC 钟面值，绑定为 `timestamptz` 时保留同一瞬间，不受会话时区影响。
@@ -6250,12 +6253,11 @@ auto rows = co_await db.query("SELECT 1");
 co_await client.shutdown();
 ```
 
-#### 18.1.14 宿主安装器与能力解析函数（`db_installer` / `borrowed_db_installer` / `use_db` / `bind_db` / `db`）
+#### 18.1.14 宿主安装器与能力解析函数（`db_installer` / `use_db` / `db`）
 
 | 声明 | 说明 |
 | --- | --- |
-| `class db_installer final`<br>`void operator()(worker_capability_catalog& catalog) const`<br>`void operator()(application& app) &&` / `void operator()(test_app& app) &&`（宿主重载仅右值可调用，`void operator&() const = delete`）<br>`db_installer use_db(db_registration_config config) noexcept`<br>`db_installer use_db(db_config config) noexcept`<br>`db_installer clear_db() noexcept` | 直接配置能力目录，或通过 `app.install(...)` / `test_app.install(...)` 在停机态宿主上注册（`use_db`）或清空（`clear_db`）Worker 本地 SQL 连接池；注册别名由安装器借用至安装时，之后由目录持有副本 |
-| `class borrowed_db_installer final`<br>`void operator()(router& target) &&` / `void operator()(test_app& target) &&`（仅右值可调用，`void operator&() const = delete`）<br>`borrowed_db_installer bind_db(borrowed_text alias, const db_client& client RUVIA_LIFETIMEBOUND) noexcept`（`const db_client&& = delete`） | 面向 `router.install(...)` / `test_app.install(...)` 的一次性右值安装器，按别名借用独立 `db_client`；安装器借用别名至安装时，宿主随后持有别名副本（`borrowed_text` 编译期拒绝临时 `std::string`；客户端须同 Worker 且晚于宿主关闭） |
+| `class db_installer final`<br>`void operator()(worker_capability_catalog& catalog) const`<br>`db_installer use_db(db_registration_config config) noexcept`<br>`db_installer use_db(db_config config) noexcept`<br>`db_installer clear_db() noexcept` | 直接配置能力目录，或通过 `app.install(...)` / `test_app.install(...)` 在停机态宿主上注册（`use_db`）或清空（`clear_db`）Worker 本地 SQL 连接池；注册别名由安装器借用至安装时，之后由目录持有副本。已有 `db_client` 可用 [`bind_client`](#api-worker-capability-h) 借入 |
 | `template <typename host_type> db_executor db(const worker_services_access<host_type>& host)`<br>`template <typename host_type> db_executor db(const worker_services_access<host_type>& host, std::string_view alias)` | 从 [`worker_services_access`](#api-worker-services-h) 左值宿主 获取当前 Worker 本地 `db_executor`（默认别名 `"default"`）；右值宿主重载 `= delete` |
 
 <a id="api-db-migration-h"></a>
@@ -7281,7 +7283,7 @@ PostgreSQL 15 起，`regexp_replace` 的起始位置和匹配序号可直接绑�
 | `backend_` | `db_query_cache_backend` | `"default"` | Redis 别名，或内存 / 自定义存储指针 |
 | `policy_` | `db_cache_config` | `{}` | 缓存策略 |
 
-`db_query_cache_backend` 是 `std::variant<std::string, std::shared_ptr<db_query_cache_store>>`。字符串必须为非空 Redis 别名，启动时解析到同一 Worker 已注册的 Redis；传入非空[内存或自定义存储](#api-db-query-cache-store-h)则不依赖 Redis。空指针不会回退到默认别名，注册时抛 `std::invalid_argument`。
+`db_query_cache_backend` 是 `std::variant<std::string, std::shared_ptr<db_query_cache_store>>`。字符串必须为非空 Redis 别名；`compile()` 发现该别名未注册就抛 `std::invalid_argument`，不会等到 Worker 建连。借入客户端不能满足此依赖。传入非空[内存或自定义存储](#api-db-query-cache-store-h)则不依赖 Redis。空指针不会回退到默认别名，注册时抛 `std::invalid_argument`。
 
 **`struct db_cache_options final`**（`db_executor::with_cache` 的输入选项）
 
@@ -7955,7 +7957,7 @@ auto changed = co_await w.get_first<employee_summary>();
 ## 20. Redis、RediSearch ORM 与 Redis Session
 
 本章覆盖 Redis 客户端（配置叶子头、纯同步值与命令选项叶子头、连接池、类型化命令表、pipeline/事务、阻塞读、Streams、独立客户端与宿主绑定）、Pub/Sub 独占订阅会话、纯同步 RediSearch HASH 实体与谓词叶子头、RediSearch 索引与仓储 ORM，以及 Redis Session 存储中间件。全部 10 个头（`"ruvia/redis_pipeline.h"`、`"ruvia/redis_executor.h"`、`"ruvia/redis_client.h"`、`"ruvia/redis_installer.h"`、`"ruvia/redis_value.h"`、`"ruvia/redis_subscription.h"`、`"ruvia/redis_entity.h"`、`"ruvia/redis_repository.h"`、`"ruvia/redis_config.h"`、`"ruvia/redis_session.h"`）均仅在 `RUVIA_ENABLE_REDIS` 下安装；`ruvia::web` 以 `PUBLIC` 方式传播该宏。
-注册入口为 `host.install(ruvia::use_redis(...))`（`"ruvia/redis_installer.h"`，见 [20.1.8](#api-redis-executor-h)），请求/Worker 内取句柄为 [`ruvia::redis(host)`](#api-redis-executor-h)，独立客户端借给 `router` / `test_app` 为 `target.install(ruvia::bind_redis(alias, client))`，Redis 会话后端见 [`"ruvia/redis_session.h"`](#api-redis-session-h)（通用会话契约见 [`"ruvia/session.h"`](#api-session-h)）；共享的 `backend_error_code`、`conversion_error`、`order_direction`、`query_row_count`、`entity_rows` 定义于 [`"ruvia/entity_storage.h"`](#api-entity-storage-h)。
+注册入口为 `host.install(ruvia::use_redis(...))`（`"ruvia/redis_installer.h"`，见 [20.1.8](#api-redis-executor-h)），请求/Worker 内取句柄为 [`ruvia::redis(host)`](#api-redis-executor-h)，借给 `router` / `test_app` 使用 `target.install(ruvia::bind_client(client, alias))`。Redis 会话后端见 [`"ruvia/redis_session.h"`](#api-redis-session-h)（通用会话契约见 [`"ruvia/session.h"`](#api-session-h)）；共享的 `backend_error_code`、`conversion_error`、`order_direction`、`query_row_count`、`entity_rows` 定义于 [`"ruvia/entity_storage.h"`](#api-entity-storage-h)。
 
 <a id="api-redis-executor-h"></a>
 
@@ -7965,7 +7967,7 @@ auto changed = co_await w.get_first<employee_summary>();
 - [`"ruvia/redis_pipeline.h"`](../ruvia-web/include/ruvia/redis_pipeline.h)：`redis_direct_unpackable`、`redis_watched_callback`、`redis_command_set`、`redis_batch_slot_t`、`redis_pipeline`、`redis_transaction`、`redis_watch_session` 与 `redis_watch_queue`；
 - [`"ruvia/redis_executor.h"`](../ruvia-web/include/ruvia/redis_executor.h)：`redis_executor`（公开包含 `"ruvia/redis_pipeline.h"`、`"ruvia/redis_config.h"` 与 `"ruvia/redis_value.h"`；仅前向声明 `redis_subscription`、`redis_search_mapping` 与 `redis_repository`）；
 - [`"ruvia/redis_client.h"`](../ruvia-web/include/ruvia/redis_client.h)：独立客户端 `redis_client`；
-- [`"ruvia/redis_installer.h"`](../ruvia-web/include/ruvia/redis_installer.h)：宿主安装器与自由函数 `redis_installer`、`borrowed_redis_installer`、`use_redis`、`clear_redis`、`bind_redis` 与 `redis(host)`。
+- [`"ruvia/redis_installer.h"`](../ruvia-web/include/ruvia/redis_installer.h)：宿主安装器与自由函数 `redis_installer`、`use_redis`、`clear_redis` 与 `redis(host)`。
 
 示例：[../examples/redis_core.cpp](../examples/redis_core.cpp)。
 
@@ -8116,7 +8118,7 @@ co_await client.shutdown();
 - **默认取消**：`executor()` 返回的句柄不带操作选项，但以客户端生命周期令牌作为默认取消，因此无限阻塞与订阅无需额外令牌；`with_options()` 提供的令牌会替换它，客户端关闭仍独立取消全部池与订阅。
 - **停止与回收**：`request_stop()` 立即、非阻塞、线程安全，socket I/O 只在绑定循环上执行；在绑定循环上 `co_await shutdown()` 取消并等待全部已启动操作与能力作用域退休。
 - **结果寿命**：命令结果可跨客户端退休与销毁保存；`redis_pubsub_event` 文本除外。
-- **借给路由与测试**：`target.install(ruvia::bind_redis(alias, client))`（见 [20.1.8](#api-redis-executor-h)）把同 worker 的独立客户端按别名借给独立 [`router`](#api-router-h) 或 [`test_app`](#api-test-app-h)；客户端须活过并晚于宿主关闭。
+- **借给路由与测试**：`target.install(ruvia::bind_client(client, alias))`（见 [4.5](#api-worker-capability-h)）把同 Worker 的独立客户端按别名借给独立 [`router`](#api-router-h) 或 [`test_app`](#api-test-app-h)；客户端须活过全部相关请求。
 
 **建连握手顺序、ACL `nopass`、凭据擦除与错误脱敏**：每条新连接固定按 **`TCP 建连` $\rightarrow$ `可选 TLS 握手（无 ALPN）` $\rightarrow$ `AUTH` $\rightarrow$ `HELLO 2/3` $\rightarrow$ `SELECT`** 顺序完成握手：
 1. 只要 `username_` 或 `password_` **任一非空**即发送 `AUTH`：`username_` 为空发 `AUTH <password>`；`username_` 非空（**含 `password_` 为空的 ACL `nopass` 用户**）发 `AUTH <username> <password>`，绝不静默退回 `default` 用户，并确保开启保护或 ACL 的 Redis 6+ 服务端不会以 `NOAUTH` 拒绝后续 `HELLO`。序列化后的认证请求在写出完毕（含异常栈展开）后立即经 **`OPENSSL_cleanse` 清零擦除发送缓冲中的凭据明文**；
@@ -8424,14 +8426,12 @@ co_await client.shutdown();
 | `task<void> shutdown() &` | 在绑定循环上等待：取消并等待全部已启动操作，退休能力作用域（仅可变左值可调用） |
 | `const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND` | 绑定的 worker（`const&& = delete`） |
 
-#### 20.1.8 宿主安装器与自由函数（`"ruvia/redis_installer.h"`：`redis_installer` / `borrowed_redis_installer` / `use_redis` / `clear_redis` / `bind_redis` / `redis`）
+#### 20.1.8 宿主安装器与自由函数（`"ruvia/redis_installer.h"`：`redis_installer` / `use_redis` / `clear_redis` / `redis`）
 
 | 声明 | 说明 |
 | --- | --- |
-| `class redis_installer final` | `void operator()(worker_capability_catalog&) const` 可直接配置独立目录；`void operator()(application&) &&` / `void operator()(test_app&) &&` 仅右值可调用；`void operator&() const = delete` |
-| `class borrowed_redis_installer final` | 公开借用安装器（仅右值 `operator()(router&) &&` / `operator()(test_app&) &&` 可调用，取地址 `operator&() const = delete`） |
+| `class redis_installer final` | `void operator()(worker_capability_catalog&) const` 配置目录，由宿主 `install` 发布；已有 `redis_client` 可用 [`bind_client`](#api-worker-capability-h) 借入 |
 | `redis_installer use_redis(redis_registration_config config) noexcept`<br>`redis_installer use_redis(redis_config config) noexcept`<br>`redis_installer clear_redis() noexcept` | 通过 `host.install(ruvia::use_redis(...))` 在独立能力目录、停机态 [`application`](#api-app-h) 或 [`test_app`](#api-test-app-h) 上注册 Worker 本地 Redis 连接池，经 `host.install(ruvia::clear_redis())` 清空已注册的全部 Redis 别名；注册别名由安装器借用至安装时，之后由宿主持有副本 |
-| `borrowed_redis_installer bind_redis(borrowed_text alias, const redis_client& client RUVIA_LIFETIMEBOUND) noexcept` | 通过 `target.install(ruvia::bind_redis(alias, client))` 将同 Worker 的独立 `redis_client` 按别名借用给 [`router`](#api-router-h) 或 [`test_app`](#api-test-app-h)；安装器借用别名至安装时，宿主随后持有别名副本；`borrowed_text` 编译期拒绝右值临时 `std::string`，右值 `const redis_client&&` 重载 `= delete`；客户端须晚于宿主关闭 |
 | `template <typename host_type> redis_executor redis(const worker_services_access<host_type>& host)`<br>`template <typename host_type> redis_executor redis(const worker_services_access<host_type>& host, std::string_view alias)` | 从 [`worker_services_access`](#api-worker-services-h) 左值宿主 获取当前 Worker 本地 `redis_executor`（默认别名 `"default"`）；右值宿主重载 `= delete` |
 
 <a id="api-redis-value-h"></a>

@@ -11,6 +11,7 @@
 #include "ruvia/lifetimebound.h"
 #include "ruvia/middleware.h"
 #include "ruvia/rate_limiting.h"
+#include "ruvia/worker_capability.h"
 #include "ruvia/worker_services.h"
 
 namespace ruvia {
@@ -18,6 +19,12 @@ namespace ruvia {
 namespace detail {
 
 class app_configuration;
+
+template <typename host_type>
+concept capability_host = requires(host_type& host, const worker_capability_catalog& expected, worker_capability_catalog replacement) {
+    { host.capabilities() } -> std::same_as<worker_capability_catalog>;
+    { host.try_set_capabilities(expected, std::move(replacement)) } -> std::same_as<bool>;
+};
 
 // One canonical spelling is shared by application, test_app and route_table.
 // router_impl receives the already-normalized registrations from the public
@@ -44,14 +51,25 @@ class app_configuration;
 template <typename host_type>
 class dispatch_configuration {
 public:
-    // Applies a composable configuration installer (such as use_db(cfg),
-    // use_redis(cfg), bind_db(alias, client), or user-defined setup bundles)
-    // to this host and returns `*this` for fluent chaining.
+    // Host installers run once. A catalog-only change runs outside the host
+    // guard and must be replayable if another writer wins publication.
     template <typename installer_type>
-        requires std::invocable<installer_type&&, host_type&>
+        requires(std::invocable<installer_type&&, host_type&> ||
+            (detail::capability_host<host_type> && std::invocable<const std::remove_reference_t<installer_type>&, worker_capability_catalog&>))
     host_type& install(installer_type&& installer) & RUVIA_LIFETIMEBOUND {
         auto& self = static_cast<host_type&>(*this);
-        std::invoke(std::forward<installer_type>(installer), self);
+        if constexpr (std::invocable<installer_type&&, host_type&>) {
+            std::invoke(std::forward<installer_type>(installer), self);
+        } else {
+            for (;;) {
+                const auto snapshot = self.capabilities();
+                auto next = snapshot;
+                std::invoke(std::as_const(installer), next);
+                if (self.try_set_capabilities(snapshot, std::move(next))) {
+                    break;
+                }
+            }
+        }
         return self;
     }
 

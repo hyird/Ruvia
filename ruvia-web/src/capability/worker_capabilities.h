@@ -11,7 +11,6 @@
 
 #include <asio/execution_context.hpp>
 
-#include "capability/worker_capability_slot.h"
 #include "capability/worker_state.h"
 #include "context/context_services.h"
 #include "routing/rate_limit.h"
@@ -79,9 +78,8 @@ public:
 
     [[nodiscard]] connection_context_services make_connection_context_services(const stop_token& stop_token);
     connection_context_services make_connection_context_services(stop_token&&) = delete;
-    [[nodiscard]] worker_client_registry_view client_registries() noexcept;
-    [[nodiscard]] std::span<const worker_capability_slot> extension_slots() const noexcept {
-        return runtime_.slots_;
+    [[nodiscard]] worker_client_registry_view client_registries() const noexcept {
+        return worker_services_.clients_;
     }
     [[nodiscard]] const worker_state_registry* worker_states() const noexcept;
     [[nodiscard]] const env* app_env() const noexcept {
@@ -105,45 +103,32 @@ private:
     std::optional<retained_io_lease> retained_io_{};
 };
 
-}  // namespace ruvia::detail
-
-namespace ruvia {
-
-class http_client;
-class worker_ref;
-
-namespace detail {
-
 // Caller-owned standalone clients a router lends to the requests it
 // dispatches. Every entry borrows its client, which must run on the router's
 // worker and outlive every dispatch; aliases are unique per client kind. The
 // set is sealed with its router, so request-time lookup only reads it.
 class borrowed_clients final {
 public:
-    borrowed_clients();
+    borrowed_clients() = default;
     borrowed_clients(const borrowed_clients&) = delete;
     borrowed_clients& operator=(const borrowed_clients&) = delete;
 
-    [[nodiscard]] bool empty() const noexcept;
-    void set_parent(const borrowed_clients* parent) noexcept;
-    [[nodiscard]] const borrowed_clients* parent() const noexcept;
-    void set_host_extensions(std::span<const worker_capability_slot> slots) noexcept;
-    [[nodiscard]] std::span<const worker_capability_slot> host_extensions() const noexcept;
-
-    void bind_extension(const void* kind_key, const worker_ref& router_worker, const worker_ref& client_worker, std::string_view alias, const void* client);
-    [[nodiscard]] const void* find_extension(const void* kind_key, std::string_view alias) const noexcept;
+    [[nodiscard]] bool empty() const noexcept {
+        return bindings_.empty();
+    }
+    void bind(const worker_ref& worker, const borrowed_client_installer& binding);
+    [[nodiscard]] const void* find(const void* key, std::string_view alias) const noexcept;
 
 private:
-    struct extension_entry final {
-        const void* kind_key_{nullptr};
+    struct binding_type final {
+        const void* key_;
         std::string alias_;
-        const void* client_{nullptr};
+        const void* client_;
     };
 
-    std::vector<extension_entry> extensions_;
-    const borrowed_clients* parent_{nullptr};
-    std::span<const worker_capability_slot> host_extensions_{};
+    [[nodiscard]] std::vector<binding_type>::const_iterator lower_bound(const void* key, std::string_view alias) const noexcept;
+
+    std::vector<binding_type> bindings_;
 };
 
-}  // namespace detail
-}  // namespace ruvia
+}  // namespace ruvia::detail

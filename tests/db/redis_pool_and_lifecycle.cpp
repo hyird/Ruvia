@@ -206,17 +206,11 @@ struct batch_wave_redis_peer final : peer_base {
 };
 
 template <typename t>
-concept can_bind_rvalue_alias = requires(t a, const ruvia::redis_client& c) { ruvia::bind_redis(std::move(a), c); };
-template <typename t>
-concept can_bind_rvalue_client = requires(t&& c) { ruvia::bind_redis("tmp", std::move(c)); };
-template <typename t>
 concept can_legacy_use_redis = requires(t& h, const ruvia::redis_config& cfg) { ruvia::use_redis(h, cfg); };
-template <typename t>
-concept can_legacy_bind_redis = requires(t& h, const ruvia::redis_client& c) { ruvia::bind_redis(h, "default", c); };
 template <typename t>
 concept can_rvalue_watch_tx = requires(t&& tx) { std::move(tx).get("k"); } || requires(t&& tx) { std::move(tx).command("PING"); } || requires(t& tx) { std::move(tx.queue()).set("k", "v"); } || requires(t& tx) { std::move(tx.queue()).command("PING"); };
 
-static_assert(!can_bind_rvalue_alias<std::string> && !can_bind_rvalue_client<ruvia::redis_client> && !can_legacy_use_redis<ruvia::test_app> && !can_legacy_bind_redis<ruvia::router> && !can_rvalue_watch_tx<ruvia::redis_watch_session>);
+static_assert(!can_legacy_use_redis<ruvia::test_app> && !can_rvalue_watch_tx<ruvia::redis_watch_session>);
 static_assert(ruvia::redis_direct_unpackable<std::unordered_map<std::string, std::int64_t>> && !ruvia::redis_direct_unpackable<std::string_view> && !ruvia::redis_direct_unpackable<int&> && !ruvia::redis_direct_unpackable<std::pair<const std::int64_t&, std::string>>);
 
 class contract_redis_install_controller final {
@@ -342,7 +336,7 @@ TEST(Ruvia, redis_request_cancellation_preserved_with_user_token) {
             bool waiting = false;
             std::optional<bool> by_request;
             ruvia::router routes(worker);
-            routes.install(ruvia::bind_redis("default", client));
+            routes.install(ruvia::bind_client(client));
             routes.add("GET", "/wait", [&, pipeline](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
                 waiting = true;
                 try {
@@ -533,7 +527,7 @@ TEST(Ruvia, redis_live_handler_deadline_bounds_registered_and_borrowed_commands)
     test::check_backend_handler_deadline<redis_client>(
         config,
         [&config](test_app& app, const redis_client& client) {
-        app.install(use_redis(config)).install(bind_redis("borrowed", client));
+        app.install(use_redis(config)).install(bind_client(client, "borrowed"));
     },
         [](const context& c, std::string_view alias, operation_options options) {
         return redis(c, alias).with_options(std::move(options)).exists("ruvia:deadline");
@@ -563,7 +557,7 @@ TEST(Ruvia, redis_host_install_bind_and_error_contracts) {
     loop.submit(client.connect()).take_value().take_value();
     {
         ruvia::test_app app(loop);
-        app.install(ruvia::bind_redis("borrowed", client)).routes(contract_redis_install_routes);
+        app.install(ruvia::bind_client(client, "borrowed")).routes(contract_redis_install_routes);
         const auto r1 = app.dispatch(ruvia::test_request::get("/contract-redis-install/borrowed"));
         EXPECT_TRUE(r1.status() == ruvia::http_status::ok && r1.body() == "bound-pong");
     }

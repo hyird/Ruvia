@@ -38,10 +38,6 @@
 
 namespace ruvia {
 
-class http_client;
-namespace detail {
-struct client_extension_access;
-}  // namespace detail
 // In-memory testing facade for applications built on Ruvia -- the actix
 // test_request / Hono app.request() analog. test_app serves exactly the
 // controllers named through controllers<...>() (none by default),
@@ -241,9 +237,8 @@ public:
 
     // The worker event loop and handle this test_app executes on (its private
     // loop for the default constructor, or the borrowed external loop), so
-    // tests can construct and connect standalone http_client (or ruvia::db
-    // clients bound via ruvia::bind_http_client() / ruvia::bind_db() /
-    // ruvia::bind_redis()) on the exact worker that executes test_app requests.
+    // clients lent through install(bind_client(client, alias)) can be
+    // constructed and connected on the exact worker that executes requests.
     [[nodiscard]] event_loop_ref loop() const& noexcept RUVIA_LIFETIMEBOUND;
     event_loop_ref loop() const&& = delete;
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
@@ -262,9 +257,7 @@ public:
 
 private:
     friend class dispatch_configuration<test_app>;
-    friend struct detail::client_extension_access;
-
-    test_app& bind_erased_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) &;
+    friend class borrowed_client_installer;
     test_app& apply_routes(route_configurator configure) &;
 
     void edit_configuration(function_ref<void(detail::app_configuration&)> edit);

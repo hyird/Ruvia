@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "data/connection_startup.h"
 #include "data/slot_pool.h"
 #include "ruvia/detail/indexed_waiter_directory.h"
 #include "ruvia/lifetimebound.h"
@@ -22,7 +23,6 @@
 #include "ruvia/pool_lease.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/task_group.h"
 #include "ruvia/wait_result.h"
 #include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_timer.h"
@@ -364,136 +364,29 @@ private:
     bool dispatching_{false};
 };
 
-inline constexpr std::size_t max_concurrent_slot_connects = 8;
-
-// Connects all `slot_count` slots of a worker-local pool with bounded
-// concurrency (`max_concurrent_slot_connects`), cancelling sibling attempts
-// on the first failure or user stop and closing all slots before rethrowing.
-template <
-    typename connect_slot_fn,
-    typename close_all_fn,
-    typename throw_timeout_fn>
-[[nodiscard]] task<void> connect_slots_concurrently(
-    slot_pool& slots,
-    std::size_t slot_count,
-    operation_deadline deadline,
-    stop_token user_stop,
-    connect_slot_fn connect_slot,
-    close_all_fn close_all,
-    throw_timeout_fn throw_timeout) {
-    if (slot_count == 0) {
-        co_return;
-    }
-    if (!slots.worker().is_current()) {
-        throw std::logic_error("worker cancellation registration must run on its bound worker");
-    }
-    if (slots.closing()) {
-        slots.throw_aborted(pool_slot_abort_reason::closing);
-    }
-    if (user_stop.stop_requested()) {
-        slots.throw_aborted(pool_slot_abort_reason::cancelled);
-    }
-    if (deadline.expired()) {
-        throw_timeout();
-    }
-    if (slot_count == 1) {
-        try {
-            slot_pool::cancellation_guard cancellation(slots, 0, user_stop);
-            slots.throw_if_aborted(0);
-            co_await connect_slot(std::size_t{0}, deadline);
-            slots.throw_if_aborted(0);
-        } catch (...) {
-            close_all();
-            if (slots.closing()) {
-                slots.throw_aborted(pool_slot_abort_reason::closing);
-            }
-            if (user_stop.stop_requested()) {
-                slots.throw_aborted(pool_slot_abort_reason::cancelled);
-            }
-            throw;
-        }
-        co_return;
-    }
-
-    const std::size_t worker_count = (std::min)(slot_count, max_concurrent_slot_connects);
-    stop_source startup_cancel;
-    const stop_token shared_stop = startup_cancel.token();
-    stop_registration user_stop_link;
-    if (user_stop.stoppable()) {
-        user_stop.register_callback(user_stop_link, [&startup_cancel]() noexcept {
-            (void)startup_cancel.request_stop();
-        });
-    }
-
-    std::size_t next_slot = 0;
-    std::exception_ptr first_failure;
-    const auto connect_worker = [](
-                                    slot_pool& pool_slots,
-                                    std::size_t total_slots,
-                                    std::size_t& slot_cursor,
-                                    std::exception_ptr& failure_out,
-                                    stop_source& stop_out,
-                                    const stop_token& linked_stop,
-                                    const operation_deadline& connect_deadline,
-                                    const connect_slot_fn& connect_fn,
-                                    const throw_timeout_fn& timeout_fn) -> task<void> {
-        while (failure_out == nullptr && !linked_stop.stop_requested()) {
-            const std::size_t slot = slot_cursor++;
-            if (slot >= total_slots) {
-                break;
-            }
-            try {
-                slot_pool::cancellation_guard cancellation(pool_slots, slot, linked_stop);
-                pool_slots.throw_if_aborted(slot);
-                if (connect_deadline.expired()) {
-                    timeout_fn();
-                }
-                co_await connect_fn(slot, connect_deadline);
-                pool_slots.throw_if_aborted(slot);
-            } catch (...) {
-                pool_slots.reset_abort(slot);
-                if (failure_out == nullptr) {
-                    failure_out = std::current_exception();
-                }
-                (void)stop_out.request_stop();
-                break;
-            }
-        }
-    };
-
-    task_group connect_tasks(slots.worker());
-    try {
-        for (std::size_t worker_idx = 0; worker_idx < worker_count; ++worker_idx) {
-            if (first_failure != nullptr || shared_stop.stop_requested()) {
-                break;
-            }
-            connect_tasks.spawn(connect_worker(slots, slot_count, next_slot, first_failure, startup_cancel, shared_stop, deadline, connect_slot, throw_timeout));
-        }
-    } catch (...) {
-        if (first_failure == nullptr) {
-            first_failure = std::current_exception();
-        }
-        (void)startup_cancel.request_stop();
-    }
-    try {
-        co_await connect_tasks.join();
-    } catch (...) {
-        if (first_failure == nullptr) {
-            first_failure = std::current_exception();
-        }
-    }
-    user_stop_link.reset();
-
-    if (first_failure != nullptr || slots.closing() || user_stop.stop_requested()) {
-        close_all();
+// Each slot owns its cancellation registration for exactly one open. The
+// enclosing batch joins all opens before disconnecting or reusing the slots.
+template <typename connect_slot_fn, typename close_all_fn, typename throw_timeout_fn>
+[[nodiscard]] task<void> connect_slots_concurrently(slot_pool& slots, std::size_t slot_count, operation_deadline deadline, stop_token user_stop, connect_slot_fn connect_slot, close_all_fn close_all, throw_timeout_fn throw_timeout) {
+    return connect_batch<max_concurrent_slot_connects>(slots.worker(), slot_count, {.timeout_ = deadline.timeout(), .stop_token_ = std::move(user_stop)},
+        [&slots, connect_slot](std::size_t slot, const operation_deadline& timeout, const stop_token& stop) -> task<void> {
+        slot_pool::cancellation_guard cancellation(slots, slot, stop);
+        slots.throw_if_aborted(slot);
+        co_await connect_slot(slot, timeout);
+        slots.throw_if_aborted(slot);
+    },
+        [&slots, throw_timeout](const stop_token& stop, const operation_deadline& timeout) {
         if (slots.closing()) {
             slots.throw_aborted(pool_slot_abort_reason::closing);
         }
-        if (user_stop.stop_requested()) {
+        if (stop.stop_requested()) {
             slots.throw_aborted(pool_slot_abort_reason::cancelled);
         }
-        std::rethrow_exception(first_failure);
-    }
+        if (timeout.expired()) {
+            throw_timeout();
+        }
+    },
+        std::move(close_all));
 }
 
 }  // namespace ruvia::detail

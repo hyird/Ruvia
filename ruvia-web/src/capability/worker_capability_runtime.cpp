@@ -1,5 +1,6 @@
-#include <algorithm>
+#include <cstddef>
 #include <exception>
+#include <span>
 #include <stdexcept>
 #include <utility>
 
@@ -10,6 +11,10 @@
 
 namespace ruvia {
 
+void* detail::worker_capability_inputs::operator[](std::size_t index) const noexcept {
+    return slots_[providers_[index]].registry_.get();
+}
+
 worker_capability_runtime::worker_capability_runtime(event_loop_ref loop, worker_capability_plan plan) :
     worker_capability_runtime(std::move(loop), std::move(plan), http_client_worker_config{}) {}
 
@@ -18,18 +23,21 @@ worker_capability_runtime::worker_capability_runtime(event_loop_ref loop, worker
     plan_(std::move(plan)),
     operations_(loop_.worker()),
     lifecycle_(loop_.worker()) {
-    if (!plan_.entries_) {
+    if (!plan_.program_) {
         return;
     }
+    const auto& program = *plan_.program_;
     const worker_capability_context context{loop_, http_clients};
-    slots_.reserve(plan_.entries_->size());
+    slots_.reserve(program.order_.size());
     try {
-        for (const auto& entry : *plan_.entries_) {
-            auto instance = entry.create_(entry.factory_.get(), context, worker_client_registry_view(slots_.data(), slots_.size()));
+        for (const auto& step : program.order_) {
+            const auto& entry = *step.entry_;
+            const auto providers = std::span(program.providers_).subspan(step.provider_offset_, entry.dependencies_.size());
+            auto instance = entry.create_(entry.factory_.get(), context, {slots_.data(), providers});
             if (!instance) {
                 throw std::invalid_argument("worker capability factory returned null");
             }
-            slots_.push_back({entry, std::move(instance)});
+            slots_.push_back({entry, std::move(instance), step.retained_});
         }
     } catch (...) {
         destroy_registries();
@@ -52,11 +60,20 @@ void worker_capability_runtime::destroy_registries() noexcept {
     }
 }
 
-worker_client_registry_view worker_capability_runtime::client_registries() const& noexcept {
-    if (phase_ != phase::ready || stop_token_.stop_requested()) {
-        return worker_client_registry_view::detached();
+bool worker_capability_runtime::published() const noexcept {
+    return phase_ == phase::ready && plan_.program_ && !stop_token_.stop_requested();
+}
+
+void* worker_capability_runtime::find_registry(const void* key) const noexcept {
+    if (!published()) {
+        return nullptr;
     }
-    return worker_client_registry_view(slots_.data(), slots_.size());
+    const auto slot = plan_.program_->find(key);
+    return slot ? slots_[*slot].registry_.get() : nullptr;
+}
+
+worker_client_registry_view worker_capability_runtime::client_registries() const& noexcept {
+    return published() ? worker_client_registry_view(*this) : worker_client_registry_view::detached();
 }
 
 ruvia::worker_services worker_capability_runtime::services() const noexcept {
@@ -64,9 +81,7 @@ ruvia::worker_services worker_capability_runtime::services() const noexcept {
 }
 
 bool worker_capability_runtime::has_live_peer_dependencies() const noexcept {
-    return phase_ == phase::ready && std::ranges::any_of(slots_, [](const auto& slot) {
-        return slot.entry_.retained_;
-    });
+    return published() && !plan_.program_->providers_.empty();
 }
 
 task<void> worker_capability_runtime::start() & {
@@ -111,7 +126,7 @@ void worker_capability_runtime::close_registries(bool retain_providers) noexcept
     stop_source_.request_stop();
     operations_.seal();
     for (auto it = slots_.rbegin(); it != slots_.rend(); ++it) {
-        if (!retain_providers || !it->entry_.retained_) {
+        if (!retain_providers || !it->retained_) {
             it->close();
         }
     }

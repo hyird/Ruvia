@@ -56,9 +56,9 @@ ruvia::task<void> run_router_lending(asio::io_context& io, ruvia::event_loop_ref
     try {
         co_await redis.connect();
         ruvia::router routes(worker);
-        routes.install(ruvia::bind_redis("default", redis)).install(ruvia::bind_http_client("default", client)).bind_worker_state(visits);
-        EXPECT_THROW(routes.install(ruvia::bind_redis("default", redis)), std::invalid_argument);
-        EXPECT_THROW(routes.install(ruvia::bind_http_client("default", client)), std::invalid_argument);
+        routes.install(ruvia::bind_client(redis)).install(ruvia::bind_client(client)).bind_worker_state(visits);
+        EXPECT_THROW(routes.install(ruvia::bind_client(redis, "default")), std::invalid_argument);
+        EXPECT_THROW(routes.install(ruvia::bind_client(client, "default")), std::invalid_argument);
         EXPECT_THROW(routes.bind_worker_state(visits), std::invalid_argument);
         routes.use<ruvia::redis_session_middleware>(ruvia::redis_session_config{.session_ = {.cookie_name_ = "sid"}});
         routes.add("GET", "/set", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
@@ -85,7 +85,7 @@ ruvia::task<void> run_router_lending(asio::io_context& io, ruvia::event_loop_ref
             co_return ruvia::response::text(std::string(body.value().text()) + (stored ? ":stored" : ":absent"));
         });
         routes.freeze();
-        EXPECT_THROW(routes.install(ruvia::bind_redis("other", redis)), std::logic_error);
+        EXPECT_THROW(routes.install(ruvia::bind_client(redis, "other")), std::logic_error);
 
         ruvia::http_server server(loop, {.request_stream_ = [&routes](ruvia::request_stream& s) {
             return routes.dispatch(s);
