@@ -456,6 +456,39 @@ TEST(Ruvia, response_head_formatting_dates_retry_after_64bit_range_and_upgrade_r
     }
 }
 
+TEST(Ruvia, required_response_fields_are_checked_before_commit_and_on_emission) {
+    const auto connection = conn_plan(http_protocol_version::http11).require_close();
+    for (const auto& [status, field, value] : std::array<std::tuple<ruvia::http_status_code, std::string_view, std::string_view>, 3>{{{http_status::unauthorized, "wWw-Authenticate", R"(Basic realm="one,two", Bearer)"}, {http_status::proxy_authentication_required, "proxy-authenticate", "Negotiate"}, {http_status::method_not_allowed, "Allow", ""}}}) {
+        http_response response;
+        response.status(status);
+        if (status != http_status::method_not_allowed) {
+            response.header(status == http_status::unauthorized ? "Proxy-Authenticate" : "WWW-Authenticate", "Bearer");
+        }
+        EXPECT_EQ(ruvia::commit_http1_final_response(response, connection), tl::unexpected(http_response_head_error::invalid_message));
+        EXPECT_FALSE(response.header("Connection"));
+        if (status != http_status::method_not_allowed) {
+            for (const auto invalid : {"", ",", R"(realm="one,two")", R"(realm = "one,two")"}) {
+                response.header(field, invalid);
+                EXPECT_THROW((void)emit_buffered(response), std::invalid_argument);
+            }
+        }
+        response.header(field, value);
+        const auto committed = ruvia::commit_http1_final_response(response, connection);
+        ASSERT_TRUE(committed);
+        const auto plan = ruvia::plan_http1_buffered_response_head(ruvia::plan_buffered_http_response_write(http_known_method::get, response), *committed);
+        ruvia::http_response_head_buffer out;
+        ASSERT_TRUE(ruvia::append_http1_response_head(response, out, plan));
+        const auto parsed = ruvia::test::parse_wire("GET", out.view());
+        const auto* accepted = parsed.get_if<ruvia::http1_parsed_client_response_head>();
+        ASSERT_NE(accepted, nullptr);
+        EXPECT_EQ(accepted->head().header(field), value);
+        response.remove_header(field);
+        const auto size = out.view().size();
+        EXPECT_EQ(ruvia::append_http1_response_head(response, out, plan), tl::unexpected(http_response_head_error::invalid_message));
+        EXPECT_EQ(out.view().size(), size);
+    }
+}
+
 TEST(Ruvia, http1_keep_alive_parameters_follow_the_committed_connection_option) {
     http_response response;
     response.header("Keep-Alive", "timeout=5");

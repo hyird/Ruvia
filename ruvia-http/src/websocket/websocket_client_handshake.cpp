@@ -295,17 +295,7 @@ namespace {
 // Upgrade/Connection pair) and the handshake generates every Sec-WebSocket-*
 // field.
 bool is_reserved_handshake_header(std::string_view name, const detail::http_field_classification& field) noexcept {
-    switch (field.kind_) {
-        case detail::http_field_kind::sec_websocket_key:
-        case detail::http_field_kind::sec_websocket_version:
-        case detail::http_field_kind::sec_websocket_protocol:
-        case detail::http_field_kind::sec_websocket_extensions:
-            return true;
-        case detail::http_field_kind::other:
-            return field.managed_by_request_writer() || http_ascii_equals_ignore_case(name, "sec-websocket-accept");
-        default:
-            return field.managed_by_request_writer();
-    }
+    return field.managed_by_request_writer() || detail::is_sec_websocket_header(name);
 }
 }  // namespace
 
@@ -327,6 +317,15 @@ void validate_websocket_client_handshake_headers(argument_list<http_header_view>
 }
 
 http1_client_request_prepare_result prepare_http1_websocket_client_request(const http_origin_view& origin, std::string_view target, std::span<const char, 24> encoded_key, const websocket_client_negotiation& negotiation, borrowed_http_headers headers, std::span<char> head_buffer, http_request_field_source source, http_request_target_policy target_policy) {
+    if (!detail::is_valid_websocket_key({encoded_key.data(), encoded_key.size()})) {
+        return http1_client_request_prepare_error::invalid_header;
+    }
+    // Unlike the generic HTTP writer, the handshake owns the entire offer.
+    for (const auto& header : headers) {
+        if (is_reserved_handshake_header(header.name(), detail::classify_http_field_name(header.name()))) {
+            return http1_client_request_prepare_error::invalid_header;
+        }
+    }
     return detail::encode_http1_websocket_request(origin, target, encoded_key, negotiation, headers, head_buffer, source, target_policy);
 }
 

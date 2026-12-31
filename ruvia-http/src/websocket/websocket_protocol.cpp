@@ -1,5 +1,6 @@
 #include "ruvia/websocket_protocol.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -132,8 +133,10 @@ public:
         if (options.max_buffered_input_bytes_.has_value()) {
             return options.max_buffered_input_bytes_->value();
         }
+        // Even between tiny data fragments, a complete control frame must fit
+        // before next_event() can consume it (RFC 6455 §§5.4–5.5).
         const auto base = options.receive_message_limit_.maximum().value_or(default_max_websocket_message_bytes);
-        return base > (std::numeric_limits<std::size_t>::max)() - 14 ? (std::numeric_limits<std::size_t>::max)() : base + 14;
+        return saturating_add((std::max)(base, std::size_t{125}), websocket_max_frame_header_bytes + websocket_mask_key{}.size());
     }
 
     impl_type(http_io_buffer* input, const websocket_protocol_options& options) :

@@ -313,6 +313,15 @@ TEST(Ruvia, http1_body_decoder_transfer_coded_errors_extensions_and_end_to_end) 
         const auto rs = parse_wire("GET", "HTTP/1.1 200 OK\r\n" + fields);
         ASSERT_TRUE(rs.holds<ruvia::http1_client_response_parse_failure>() && rs.get_if<ruvia::http1_client_response_parse_failure>()->error() == http1_client_response_parse_error::unsupported_transfer_encoding);
     }
+    for (const std::string_view coding : {"compress;level=1", "X-CoMpReSs; mode=\"fast\""}) {
+        const std::string fields = "Transfer-Encoding: " + std::string(coding) + ", chunked\r\n\r\n";
+        const auto req = parse_http1_request_message("POST / HTTP/1.1\r\nHost: x\r\n" + fields);
+        EXPECT_EQ(req.head_error_, ruvia::http_parse_error::invalid_transfer_encoding);
+        const auto resp = parse_wire("GET", "HTTP/1.1 200 OK\r\n" + fields);
+        const auto* failure = resp.get_if<ruvia::http1_client_response_parse_failure>();
+        ASSERT_NE(failure, nullptr);
+        EXPECT_EQ(failure->error(), http1_client_response_parse_error::invalid_transfer_encoding);
+    }
     const auto empty_req = parse_http1_request_message("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n");
     ASSERT_TRUE(empty_req.complete() && empty_req.state_.body_plan().framing().kind() == ruvia::http1_framing_kind::chunked);
     http1_chunked_body_decoder ce({.body_limit_ = protocol_byte_limit::limited(1024)});

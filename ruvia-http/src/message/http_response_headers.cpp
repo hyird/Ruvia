@@ -21,6 +21,7 @@
 #include "fields/http_field_validation.h"
 #include "message/http_connection_fields.h"
 #include "message/http_message_access.h"
+#include "message/http_response_framing.h"
 #include "message/http_wire_writer.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
@@ -159,6 +160,33 @@ void require_appendable_header(std::uint32_t bit) {
 }
 
 }  // namespace
+
+bool has_http_response_challenge(const http_response_headers& headers, std::string_view name) noexcept {
+    // A challenge starts with an auth-scheme, optionally followed by SP
+    // and scheme data. A bare auth-param is not a challenge (RFC 9110 §11.3).
+    for (const auto& header : headers) {
+        if (!http_ascii_equals_ignore_case(header.name(), name)) {
+            continue;
+        }
+        const auto challenge = http_find_header_token(header.value(), [](std::string_view member) noexcept {
+            const auto size = http_token_prefix_size(member);
+            if (size == member.size()) {
+                return true;
+            }
+            if (size == 0 || member[size] != ' ') {
+                return false;
+            }
+            // Whitespace before '=' still denotes an auth-param, not a scheme.
+            const auto data = member.find_first_not_of(' ', size);
+            return data != std::string_view::npos && member[data] != '=';
+        });
+        if (!challenge.empty()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace ruvia::detail
 
 namespace ruvia {

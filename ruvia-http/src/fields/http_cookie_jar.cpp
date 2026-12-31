@@ -63,18 +63,11 @@ namespace {
 }
 
 [[nodiscard]] std::optional<std::chrono::system_clock::time_point> cookie_expiry(const http_set_cookie_view& cookie, std::chrono::system_clock::time_point now) noexcept {
-    using namespace std::chrono;
     if (const auto age = cookie.max_age_seconds()) {
         return *age <= 0 ? now : compute_cookie_expiration(now, *age);
     }
     if (const auto expires = cookie.expires()) {
-        const auto expiration = floor<seconds>(*expires);
-        if (expiration <= floor<seconds>(now)) {
-            return now;
-        }
-        // Compare in seconds before narrowing a distant date to clock ticks.
-        const auto limit = compute_cookie_expiration(now, max_cookie_age_seconds);
-        return expiration > floor<seconds>(limit) ? limit : *expires;
+        return (std::min)(*expires, compute_cookie_expiration(now, max_cookie_age_seconds));
     }
     return std::nullopt;
 }
@@ -451,7 +444,11 @@ void http_cookie_jar::apply_response_cookies(std::string_view request_target, co
     };
     auto first = std::ranges::find_if(headers, is_set_cookie);
     const auto end = headers.end();
+    const bool expires = next_expiry_check_ && now >= *next_expiry_check_;
     if (first == end) {
+        if (expires) {
+            discard_expired(now);
+        }
         return;
     }
     auto first_value = (*first).value();
@@ -472,7 +469,6 @@ void http_cookie_jar::apply_response_cookies(std::string_view request_target, co
         std::string owned_;
     };
     std::vector<saved_field> saved;
-    const bool expires = next_expiry_check_ && now >= *next_expiry_check_;
     if (!cookies_.empty()) {
         const auto less = std::less<const char*>{};
         const auto* begin_text = cookies_.front().name_.data();

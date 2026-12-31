@@ -144,8 +144,6 @@ enum class http_response_control_field_status : std::uint8_t {
 enum class http_upgrade_match_mode : std::uint8_t {
     // At least one offered member matches target; other members are allowed.
     any_member,
-    // Every member matches target (repeated target occurrences allowed).
-    only_target,
     // Exactly one member across all Upgrade fields, and it matches target.
     single_target,
 };
@@ -166,7 +164,7 @@ public:
                 matched_ = matched_ || matches;
                 return true;
             }
-            if (!matches || (mode_ == http_upgrade_match_mode::single_target && matched_)) {
+            if (!matches || matched_) {
                 return false;
             }
             matched_ = true;

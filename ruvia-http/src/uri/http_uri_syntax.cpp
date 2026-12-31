@@ -400,7 +400,8 @@ std::optional<http_url_view> parse_http_url(borrowed_text input, http_url_parse_
         return std::nullopt;
     }
     const auto scheme = value.substr(0, scheme_end);
-    if (!http_ascii_equals_ignore_case(scheme, "http") && !http_ascii_equals_ignore_case(scheme, "https") && !http_ascii_equals_ignore_case(scheme, "ws") && !http_ascii_equals_ignore_case(scheme, "wss")) {
+    const bool is_http_scheme = http_ascii_equals_ignore_case(scheme, "http") || http_ascii_equals_ignore_case(scheme, "https");
+    if (!is_http_scheme && !http_ascii_equals_ignore_case(scheme, "ws") && !http_ascii_equals_ignore_case(scheme, "wss")) {
         return std::nullopt;
     }
     const auto rest = value.substr(scheme_end + 1);
@@ -415,6 +416,10 @@ std::optional<http_url_view> parse_http_url(borrowed_text input, http_url_parse_
     }
     const auto tail = address.substr(authority_text.size());
     const auto hash = tail.find('#');
+    // RFC 6455 §3 forbids even an empty fragment in a WebSocket URI.
+    if (!is_http_scheme && hash != std::string_view::npos) {
+        return std::nullopt;
+    }
     const auto target = tail.substr(0, hash);
     const auto parts = detail::parse_uri_path_query(target, detail::uri_path_kind::component, options.request_target_policy_);
     if (!parts) {

@@ -568,6 +568,22 @@ TEST(Ruvia, ws_frame_errors_entropy_termination_and_non_minimal_lengths) {
     expect_ping(nm_srv, "hi");
 }
 
+TEST(Ruvia, ws_small_message_limit_allows_interleaved_full_size_ping) {
+    const std::string payload(125, 'p');
+    for (const bool client_sends : {false, true}) {
+        websocket_protocol sender({.role_ = client_sends ? websocket_protocol_role::client : websocket_protocol_role::server, .mask_key_generator_ = &zero_mask});
+        websocket_protocol receiver({.receive_message_limit_ = protocol_byte_limit::limited(2), .role_ = client_sends ? websocket_protocol_role::server : websocket_protocol_role::client, .mask_key_generator_ = &zero_mask});
+        send_relay(sender, receiver, websocket_opcode::text, "a", {.final_ = false});
+        EXPECT_FALSE(receiver.next_event());
+        send_relay(sender, receiver, websocket_opcode::ping, payload);
+        expect_ping(receiver, payload);
+        relay(receiver, sender);
+        expect_pong(sender, payload);
+        send_relay(sender, receiver, websocket_opcode::text, "b");
+        expect_message(receiver, "ab");
+    }
+}
+
 TEST(Ruvia, ws_limits_backpressure_and_input_compaction) {
     const auto over_16m = "\x82\xff\0\0\0\0\x01\0\0\x01\0\0\0\0"sv;
     websocket_protocol owned_16m;

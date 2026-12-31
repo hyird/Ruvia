@@ -319,9 +319,13 @@ multipart_parser::step_result_type multipart_parser::consume_boundary() {
     if (delimiter.kind_ == delimiter_kind::too_large) {
         return multipart_parse_error::delimiter_line_too_large;
     }
+    // RFC 2046 §5.1 requires at least one part before the closing delimiter.
+    if (delimiter.kind_ == delimiter_kind::close) {
+        return multipart_parse_error::invalid_delimiter;
+    }
     consume(delimiter.end_);
     reset_scan_cursors();
-    state_ = delimiter.kind_ == delimiter_kind::part ? progress_state_type::headers : progress_state_type::done;
+    state_ = progress_state_type::headers;
     return step_progress_type::continue_;
 }
 
@@ -349,6 +353,11 @@ multipart_parser::step_result_type multipart_parser::consume_headers() {
     bool folded_type = false;
     bool unfolded = false;
     while (!headers.empty()) {
+        // RFC 2046 §5.1.1 reserves the dash-boundary at the start of
+        // every part line, including MIME headers that we otherwise ignore.
+        if (headers.starts_with("--") && headers.substr(2).starts_with(boundary_.value())) {
+            return multipart_parse_error::invalid_delimiter;
+        }
         const auto field = detail::read_mime_field(headers);
         if (!field) {
             return multipart_parse_error::invalid_part_headers;

@@ -51,14 +51,17 @@ enum class http_connect_udp_error : std::uint8_t {
 // `version`: the HTTP/1.1 GET Upgrade (method GET; authority_ is the Host) or
 // the HTTP/2 and HTTP/3 Extended CONNECT (method CONNECT, protocol_
 // connect-udp, an http or https scheme_). authority_ and an origin-form
-// target_ are required. The connect-udp token selects the Capsule Protocol, so
+// target_ are required. Neither HTTP content framing nor a 100-continue
+// expectation is allowed. The connect-udp token selects the Capsule Protocol, so
 // Capsule-Protocol is optional; a non-Boolean, ?0 or repeated field is treated as
 // absent (RFC 9297 section 3.4). Responses with 204/205/206 are malformed (RFC 9297 section 3.2).
 [[nodiscard]] tl::expected<void, http_connect_udp_error> validate_http_connect_udp_request(http_protocol_version version, const http_request_head_view& request, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept;
 // Sender check for a CONNECT-UDP request this endpoint emits: the recipient
 // rules plus exactly one Capsule-Protocol: ?1 field (RFC 9297 section 3.4
-// SHOULD, kept mandatory for Ruvia senders on HTTP/1.1 and HTTP/2).
+// SHOULD, kept mandatory for Ruvia senders on HTTP/1.1, HTTP/2 and HTTP/3).
 [[nodiscard]] tl::expected<void, http_connect_udp_error> validate_http_connect_udp_request_to_send(http_protocol_version version, const http_request_head_view& request, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept;
+// A successful HTTP/1.1 switch requires exactly one Upgrade field selecting
+// only connect-udp and a Connection upgrade option without close (RFC 9298 §3.3).
 [[nodiscard]] tl::expected<void, http_connect_udp_error> validate_http_connect_udp_response(http_protocol_version version, http_status_code status, const http_header_range_view& headers) noexcept;
 // Classifies the HTTP/1 Upgrade token; full validation remains mandatory.
 [[nodiscard]] bool is_http_connect_udp_upgrade_request(const http_request& request) noexcept;

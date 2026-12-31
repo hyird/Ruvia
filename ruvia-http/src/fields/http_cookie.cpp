@@ -554,8 +554,17 @@ std::optional<std::chrono::system_clock::time_point> parse_cookie_date(std::stri
     if (!parsed_time.has_value()) {
         return std::nullopt;
     }
+    // RFC 6265 section 5.2.1: clamp valid dates outside the clock's range
+    // before scaling seconds to the clock's finer ticks.
+    using clock_type = std::chrono::system_clock;
     const auto expiration = std::chrono::sys_seconds{std::chrono::seconds{*parsed_time}};
-    return std::chrono::time_point_cast<std::chrono::system_clock::duration>(expiration);
+    if (expiration < std::chrono::ceil<std::chrono::seconds>((clock_type::time_point::min)())) {
+        return (clock_type::time_point::min)();
+    }
+    if (expiration > std::chrono::floor<std::chrono::seconds>((clock_type::time_point::max)())) {
+        return (clock_type::time_point::max)();
+    }
+    return std::chrono::time_point_cast<clock_type::duration>(expiration);
 }
 
 }  // namespace

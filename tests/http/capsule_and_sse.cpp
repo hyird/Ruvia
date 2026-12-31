@@ -216,6 +216,18 @@ TEST(Ruvia, http_connect_udp_handshake_authority_and_field_matrix) {
     EXPECT_TRUE(validate_http_connect_udp_request(http11, {.authority_ = "example.test", .target_ = "/proxy", .headers_ = h1_f}).has_value() && validate_http_connect_udp_response(http11, http_status::switching_protocols, h1_f).has_value());
     EXPECT_FALSE(validate_http_connect_udp_request(http10, {.authority_ = "example.test", .target_ = "/proxy", .headers_ = h1_f}).has_value() || validate_http_connect_udp_request(http11, {.method_ = "CONNECT", .authority_ = "example.test", .target_ = "/proxy", .headers_ = h1_f}).has_value() || validate_http_connect_udp_response(http11, http_status::ok, h1_f).has_value());
     EXPECT_EQ(validate_http_connect_udp_response(http11, http_status::switching_protocols, ws_upg), tl::unexpected(invalid_response));
+    const std::array invalid_switches{
+        std::array{h1_f[1], h1_f[2], http_header_view{"upgrade", "CONNECT-UDP"}},
+        std::array{h1_f[1], http_header_view{"Upgrade", ""}, h1_f[2]},
+        std::array{h1_f[1], http_header_view{"Upgrade", "connect-udp, CONNECT-UDP"}, h1_f[3]},
+        std::array{h1_f[1], h1_f[2], http_header_view{"connection", "close"}},
+    };
+    for (const auto& fields : invalid_switches) {
+        EXPECT_EQ(validate_http_connect_udp_response(http11, http_status::switching_protocols, fields), tl::unexpected(invalid_response));
+    }
+    const auto with_body = make_http_request("GET", "/proxy", h1_f, as_bytes("payload"));
+    ASSERT_TRUE(with_body);
+    EXPECT_EQ(validate_http_connect_udp_request(*with_body), tl::unexpected(invalid_request));
     for (const auto target : {"https://example.test/.well-known/masque/udp/192.0.2.1/443/", "https://example.test/.well-known/masque/udp/192.0.2.1/443/?target=1"}) {
         EXPECT_TRUE(validate_http_connect_udp_request(make_http_request("GET", target, h1_f, {}).value()).has_value());
     }
@@ -236,6 +248,12 @@ TEST(Ruvia, http_connect_udp_handshake_authority_and_field_matrix) {
         return http_request_head_view{.method_ = m, .protocol_ = p, .scheme_ = s, .authority_ = "example.test", .target_ = "/proxy", .headers_ = h};
     };
     EXPECT_TRUE(validate_http_connect_udp_request(http2, h2("CONNECT", "connect-udp", "https", cap_true)).has_value() && validate_http_connect_udp_request_to_send(http2, h2("CONNECT", "connect-udp", "https", cap_true)).has_value() && validate_http_connect_udp_request(http2, h2("CONNECT", "connect-udp", "https", te_ok)).has_value() && validate_http_connect_udp_request_to_send(http2, h2("CONNECT", "connect-udp", "https", te_ok)).has_value());
+    for (const auto& content : {http_request_content_plan::bytes(""sv), http_request_content_plan::bytes("payload"), http_request_content_plan::streaming()}) {
+        auto request = h2("CONNECT", "connect-udp", "https", cap_true);
+        request.content_ = content;
+        EXPECT_EQ(validate_http_connect_udp_request_to_send(http2, request), tl::unexpected(invalid_request));
+    }
+    EXPECT_EQ(validate_http_connect_udp_request_to_send(http11, {.authority_ = "example.test", .headers_ = h1_f, .expectation_ = http_client_request_expectation::continue_}), tl::unexpected(invalid_request));
     for (const auto& bad : std::array{h2("GET", "connect-udp", "https", cap_true), h2("CONNECT", "websocket", "https", cap_true), h2("CONNECT", "connect-udp", "", cap_true), h2("CONNECT", "connect-udp", "https", upg_f), h2("CONNECT", "connect-udp", "https", cl0_f), h2("CONNECT", "connect-udp", "https", cl5_f), h2("CONNECT", "connect-udp", "https", te_bad)}) {
         EXPECT_FALSE(validate_http_connect_udp_request(http2, bad).has_value());
     }

@@ -130,7 +130,7 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
     }
     // The writer can generate chunk framing but no additional transfer
     // codings. Never silently drop a coding from a supplied stream plan.
-    if (!framing.transfer_codings().empty() || !detail::response_transfer_encoding_replaceable(response)) {
+    if (!framing.transfer_codings().empty() || !detail::response_transfer_encoding_replaceable(response) || !detail::has_required_response_fields(response)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     const auto response_status = body_plan.response_status();
@@ -365,6 +365,9 @@ void mark_http1_connection_close(http_response& response, http1_connection_close
 }
 
 tl::expected<http1_request_connection_plan, http_response_head_error> commit_http1_final_response(http_response& response, http1_request_connection_plan plan) {
+    if (!detail::has_required_response_fields(response)) {
+        return tl::unexpected(http_response_head_error::invalid_message);
+    }
     const auto http1_control_result = detail::http1_final_response_control_plan(response);
     if (!http1_control_result) {
         return tl::unexpected(http1_control_result.error());

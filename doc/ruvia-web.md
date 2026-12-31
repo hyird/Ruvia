@@ -1670,6 +1670,7 @@ class auth_middleware final {
 public:
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next_value) {
         if (!c.request().header("Authorization")) {
+            c.response().overrides().header("WWW-Authenticate", "Bearer");
             c.response().set(ruvia::response::error({.status_ = ruvia::http_status::unauthorized}));
             co_return;
         }
@@ -2392,6 +2393,8 @@ app.on_error_at({.prefix_ = "/api", .handler_ = &api_error});
 | `extension_methods_` | `borrowed_span<std::string_view>` | `{}` | `405` 允许的扩展 HTTP 方法 token 列表 |
 
 `on_error` 可直接检查结构化 `error.allowed_methods()` 位掩码、`error.extension_methods()` 与 `error.has_allowed_methods()`，无需手拆字符串。无论是路由自动触发的 `405`，还是业务主动调用 `ruvia::response::error` / `c.response().respond_error` / `c.response().invoke_error` 传入携带允许方法集的 `405` `http_error_view`，只要最终响应仍为 `405` 且业务未自行设置 `Allow`，框架都会经 `http_response::allow_methods` 自动补齐规范的 `Allow` 头；若 `on_error` 或 `c.response().overrides().status(...)` 将状态改为 `404` 等非 `405` 状态，自动补入的 `Allow` 会被移除（业务显式设置的 `Allow` 原样保留）。
+
+手工构造 `405` 且没有提供方法集时，须显式设置 `Allow`（可用 `allow_methods(0)` 表示暂不允许任何方法）。`401` 和 `407` 分别须提供 `WWW-Authenticate` 和 `Proxy-Authenticate` 质询。写出器不会猜测认证方案或允许的方法；缺少必需字段的响应头不能提交。
 
 `class http_error_value final`：拥有型应用错误值（纯值类型，可拷贝/移动，从不作为异常抛出）。
 

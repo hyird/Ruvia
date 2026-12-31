@@ -8,6 +8,7 @@
 
 #include "coding/http_compression_codec.h"
 #include "fields/http_field_text.h"
+#include "message/http_message_framing_fields.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_field_syntax.h"
@@ -63,19 +64,18 @@ http_transfer_encoding_parse_status http_transfer_encoding_state::parse_field(st
             return true;
         }
         const auto transfer_coding = parse_http_content_coding_token(coding);
-        if (transfer_coding.has_value() && is_http_transfer_coding(*transfer_coding)) {
-            if (has_parameters) {
-                malformed = true;
-                return false;
-            }
-            if (next_codings.size() == max_content_codings) {
-                unsupported = true;
-                return true;
-            }
-            next_codings.push_back(*transfer_coding);
+        const bool supported = transfer_coding.has_value() && is_http_transfer_coding(*transfer_coding);
+        // RFC 9112 §7.2 also rules out parameters on compress and x-compress,
+        // even though we cannot decode them.
+        if (has_parameters && (supported || detail::is_http_compress_coding_token(coding))) {
+            malformed = true;
+            return false;
+        }
+        if (!supported || next_codings.size() == max_content_codings) {
+            unsupported = true;
             return true;
         }
-        unsupported = true;
+        next_codings.push_back(*transfer_coding);
         return true;
     });
     if (malformed) {

@@ -87,6 +87,8 @@ TEST(RuviaHttpPublicApi, hop_by_hop_fields_and_connection_nomination) {
     EXPECT_TRUE(nominated.has_keep_alive() && nominated.has_close() && nominated.has_upgrade());
     EXPECT_TRUE(nominated.contains("x-custom-hop") && nominated.contains("X-SECOND-HOP"));
     EXPECT_TRUE(is_http_hop_by_hop_field_name("Proxy-Authorization") && is_http_hop_by_hop_field_name("Transfer-Encoding"));
+    EXPECT_TRUE(is_http_hop_by_hop_field_name("pRoXy-Authentication-Info"));
+    EXPECT_FALSE(is_http_hop_by_hop_field_name("Authentication-Info"));
     EXPECT_TRUE(is_http_hop_by_hop_or_nominated_field("X-Custom-Hop", nominated) && is_http_hop_by_hop_or_nominated_field("Upgrade", nominated, http_upgrade_field_policy::strip));
     EXPECT_FALSE(is_http_hop_by_hop_or_nominated_field("Upgrade", nominated, http_upgrade_field_policy::retain));
     EXPECT_TRUE(is_http_hop_by_hop_trailer_field("Upgrade", nominated) && is_http_hop_by_hop_trailer_field("x-second-hop", nominated) && !is_http_hop_by_hop_trailer_field("X-End-To-End", nominated));

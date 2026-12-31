@@ -243,6 +243,9 @@ TEST(Ruvia, http3_response_head_rejects_connection_specific_fields_and_content_l
     ruvia::http_response bad_ka;
     bad_ka.header("Keep-Alive", "timeout=5");
     EXPECT_TRUE(rejected_with(peers.server_.submit_streaming_response_head(0, std::move(bad_ka)), ruvia::http_response_head_error::invalid_message));
+    ruvia::http_response missing_allow;
+    missing_allow.status(ruvia::http_status::method_not_allowed);
+    EXPECT_TRUE(rejected_with(peers.server_.submit_streaming_response_head(0, std::move(missing_allow)), ruvia::http_response_head_error::invalid_message));
     ASSERT_TRUE(peers.to_client(client));
     EXPECT_TRUE(client.headers_.empty());
 

@@ -18,6 +18,7 @@
 #include <zlib.h>
 
 #include "content_decoding_fixture.h"
+#include "http2_fixture.h"
 #include "ruvia/http1_client_request.h"
 #include "ruvia/http1_client_response.h"
 #include "ruvia/http_header.h"
@@ -235,6 +236,7 @@ TEST(Ruvia, ws_server_handshake_request_validation_matrix) {
     for (const auto& raw : {
              std::string("POST /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"),
              std::string("GET /ws HTTP/1.0\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"),
+             std::string("GET /ws HTTP/1.1\r\nHost:\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"),
              with_fields("Content-Length: 1\r\n") + "x",
              std::string("GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"),
              with_fields("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"),
@@ -431,6 +433,35 @@ TEST(Ruvia, ws_client_handshake_request_response_and_subprotocol_matrix) {
         EXPECT_THROW((void)client_handshake({}, bad), std::invalid_argument);
     }
 }
+
+TEST(Ruvia, ws_client_request_rejects_noncanonical_nonce_and_extra_offers) {
+    const http_origin_view origin(http_scheme::https, {.host_ = "example.test"});
+    const websocket_client_negotiation neg({});
+    std::array<char, 24> key{};
+    (void)base64_encode(key, as_bytes(sample_nonce));
+    std::array<char, 1024> buffer{};
+    for (const auto field : {http_header_view{"Sec-WebSocket-Protocol", "bad token"}, http_header_view{"sec-websocket-extensions", "permessage-deflate"}, http_header_view{"SEC-WEBSOCKET-Custom", "value"}}) {
+        const std::array headers{field};
+        EXPECT_THROW(validate_websocket_client_handshake_headers(headers), std::invalid_argument);
+        EXPECT_EQ(std::get<http1_client_request_prepare_error>(prepare_http1_websocket_client_request(origin, "/", key, neg, headers, buffer)), http1_client_request_prepare_error::invalid_header);
+    }
+    key[21] = 'R';  // Nonzero pad bits in the last base64 quantum.
+    EXPECT_EQ(std::get<http1_client_request_prepare_error>(prepare_http1_websocket_client_request(origin, "/", key, neg, {}, buffer)), http1_client_request_prepare_error::invalid_header);
+}
+
+#if defined(RUVIA_ENABLE_HTTP2)
+TEST(Ruvia, ws_extended_connect_sender_rejects_empty_offer_members) {
+    ruvia::test::http2::http2_pair peers({}, {.enable_connect_protocol_ = true});
+    const auto submit = [&](http_header_view field) {
+        const std::array fields{http_header_view{"sec-websocket-version", "13"}, field};
+        return peers.client_.submit_request_head({.method_ = "CONNECT", .protocol_ = "websocket", .authority_ = "example.test", .headers_ = fields});
+    };
+    for (const auto field : {http_header_view{"sec-websocket-protocol", "chat,,superchat"}, http_header_view{"sec-websocket-extensions", "permessage-deflate,"}}) {
+        EXPECT_EQ(submit(field), tl::unexpected(http_submit_status::invalid_message));
+    }
+    EXPECT_TRUE(submit({"sec-websocket-protocol", "chat, superchat"}).has_value());
+}
+#endif
 
 TEST(Ruvia, ws_client_negotiation_subprotocols_extensions_and_extended_connect) {
     const auto long_neg = [] {

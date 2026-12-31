@@ -14,7 +14,7 @@ tl::expected<http_response_stream_head, http_response_head_error> prepare_http_r
     if (response.status() != commit_plan.body_plan().response_status()) {
         return tl::unexpected(http_response_head_error::response_plan_mismatch);
     }
-    if (!commit_plan.trailer_intent_allowed() || !detail::response_transfer_encoding_replaceable(response)) {
+    if (!commit_plan.trailer_intent_allowed() || !detail::response_transfer_encoding_replaceable(response) || !detail::has_required_response_fields(response)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     detail::normalize_stream_response_headers(response, commit_plan);

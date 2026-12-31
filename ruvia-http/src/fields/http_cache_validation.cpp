@@ -51,7 +51,11 @@ public:
     // fields fold OWS; quoted bytes and canonical separators stay intact.
     [[nodiscard]] std::string_view next_part() noexcept {
         if (line_.empty()) {
-            return next_line() ? ", " : std::string_view{};
+            if (!next_line()) {
+                return {};
+            }
+            // Split Cookie lines use "; " (RFC 9113 §8.2.3, RFC 9114 §4.2.1).
+            return field_name_ == "cookie" ? "; " : ", ";
         }
         if (!fold_separators_) {
             return std::exchange(line_, {});
@@ -431,37 +435,41 @@ http_cache_validator_match match_http_cache_validators(const http_header_range_v
     if (!read_matching_cache_validators(cached, validating) || cached.etag_.status_ == unique_lookup_status::repeated || validating.etag_.status_ == unique_lookup_status::repeated) {
         return http_cache_validator_match::none;
     }
-    const bool introducing_etag = validating.etag_.status_ == unique_lookup_status::found && cached.etag_.status_ == unique_lookup_status::absent;
-    if (introducing_etag) {
-        if (!is_valid_http_entity_tag(validating.etag_.value_)) {
-            return http_cache_validator_match::none;
-        }
-        // RFC 9111 §4.3.4: absent a stored tag, another shared strong
-        // validator can still identify this response for freshening.
-    } else if (validating.etag_.status_ == unique_lookup_status::found) {
+    const bool has_etag = validating.etag_.status_ == unique_lookup_status::found;
+    auto tag_match = http_cache_validator_match::none;
+    if (has_etag && cached.etag_.status_ == unique_lookup_status::found) {
         const auto stored_tag = cached.etag_.value_;
         const auto validating_tag = validating.etag_.value_;
-        if (detail::http_is_weak_etag(validating_tag)) {
-            return http_weak_etag_equals(stored_tag, validating_tag) ? http_cache_validator_match::weak : http_cache_validator_match::none;
+        if (!detail::http_is_weak_etag(validating_tag)) {
+            return http_strong_etag_equals(stored_tag, validating_tag) ? http_cache_validator_match::strong : http_cache_validator_match::none;
         }
-        return http_strong_etag_equals(stored_tag, validating_tag) ? http_cache_validator_match::strong : http_cache_validator_match::none;
+        if (!http_weak_etag_equals(stored_tag, validating_tag)) {
+            return http_cache_validator_match::none;
+        }
+        tag_match = http_cache_validator_match::weak;
+    } else if (has_etag && !is_valid_http_entity_tag(validating.etag_.value_)) {
+        return http_cache_validator_match::none;
     }
     if (cached.modified_.status_ == unique_lookup_status::repeated || validating.modified_.status_ == unique_lookup_status::repeated) {
         return http_cache_validator_match::none;
     }
     if (validating.modified_.status_ == unique_lookup_status::found) {
-        const auto modified = detail::parse_http_date_fields(cached.modified_.value_, rfc850_reference, detail::http_date_case::ascii_insensitive);
         const auto validated = detail::parse_http_date_fields(validating.modified_.value_, rfc850_reference, detail::http_date_case::ascii_insensitive);
+        // RFC 9111 §4.3.4: use a weak tag match only in the absence of
+        // a strong validator. A shared strong date can also introduce a tag.
+        if (has_etag && (!validated || !is_strong_cache_last_modified(validating, *validated, rfc850_reference))) {
+            return tag_match;
+        }
+        const auto modified = detail::parse_http_date_fields(cached.modified_.value_, rfc850_reference, detail::http_date_case::ascii_insensitive);
         if (!modified || !validated || *modified != *validated) {
             return http_cache_validator_match::none;
         }
-        const bool strong = is_strong_cache_last_modified(cached, *modified, rfc850_reference);
-        if (introducing_etag && (!strong || !is_strong_cache_last_modified(validating, *validated, rfc850_reference))) {
-            return http_cache_validator_match::none;
+        if (is_strong_cache_last_modified(cached, *modified, rfc850_reference)) {
+            return http_cache_validator_match::strong;
         }
-        return strong ? http_cache_validator_match::strong : http_cache_validator_match::weak;
+        return has_etag ? http_cache_validator_match::none : http_cache_validator_match::weak;
     }
-    return !introducing_etag && cached.etag_.status_ == unique_lookup_status::absent && cached.modified_.status_ == unique_lookup_status::absent ? http_cache_validator_match::unvalidated : http_cache_validator_match::none;
+    return !has_etag && cached.etag_.status_ == unique_lookup_status::absent && cached.modified_.status_ == unique_lookup_status::absent ? http_cache_validator_match::unvalidated : tag_match;
 }
 
 bool weaken_http_cache_etag(editable_http_headers headers) {

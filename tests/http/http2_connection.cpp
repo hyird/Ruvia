@@ -512,6 +512,20 @@ TEST(Ruvia, http2_public_response_head_plan_content_encoding_and_transfer_encodi
         }
     }
     // 2. Retry uses the current representation and the method of the actual stream.
+    {
+        http2_pair peers;
+        const auto id = peers.send_request();
+        drain_events(peers.server_);
+        ruvia::http_response denied;
+        denied.status(ruvia::http_status::unauthorized);
+        EXPECT_TRUE(rejected_with(peers.server_.submit_response_head(id, denied), ruvia::http_response_head_error::invalid_message));
+        denied.header("WWW-Authenticate", "Bearer");
+        ASSERT_TRUE(peers.server_.submit_response_head(id, denied).has_value());
+        peers.to_client();
+        const auto log = drain_log(peers.client_);
+        ASSERT_EQ(log.sequence_, "HE");
+        EXPECT_EQ(log.responses_[0].head_.header("www-authenticate"), "Bearer");
+    }
     EXPECT_TRUE(rejected_with(ruvia::http2_connection::server({}).submit_response_head(1, {}), ruvia::http_response_head_error::closed));
     EXPECT_TRUE(rejected_with(prepared_client().submit_streaming_response_head(1, {}), ruvia::http_response_head_error::invalid_state));
     for (const std::string_view method : {"POST", "HEAD"}) {

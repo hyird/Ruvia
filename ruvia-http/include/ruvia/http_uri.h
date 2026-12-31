@@ -50,8 +50,9 @@ struct http_url_parse_options final {
 
 // A complete HTTP(S)/WS(S) URL, without userinfo or IPv6 zones. All non-default
 // text borrows the input without decoding or normalization. Scheme case and
-// authority spelling (including port digits) are retained. Fragments are
-// validated and exposed, but never included in the origin-form target.
+// authority spelling (including port digits) are retained. HTTP(S) fragments
+// are validated and exposed, but never included in the origin-form target.
+// WS(S) forbids even an empty fragment (RFC 6455 section 3).
 class http_url_view final {
 public:
     [[nodiscard]] constexpr std::string_view scheme() const noexcept {
@@ -110,7 +111,7 @@ private:
 
 // Parses an HTTP(S)/WS(S) URL. strict_rfc3986 admits ASCII RFC 3986
 // components; proxy_preserve_utf8 additionally preserves visible ASCII and
-// well-formed UTF-8 in path, query and fragment. Rejects malformed escapes,
+// well-formed UTF-8 in path, query and HTTP(S) fragment. Rejects malformed escapes,
 // control bytes, whitespace, backslashes and encoded NUL in the path. No
 // dot-segment normalization. RFC-valid receiver authority spellings remain
 // accepted by default; select endpoint explicitly for endpoint configuration,
@@ -126,8 +127,8 @@ struct http_url_normalize_options final {
 
 // Parses and normalizes an HTTP(S)/WS(S) URL: lowercases scheme and ASCII host,
 // optionally removes a trailing root dot and default port (80/443), ensures a
-// leading "/" path, and retains query and optional fragment. Returns nullopt on
-// malformed input.
+// leading "/" path, and retains query and optional HTTP(S) fragment. WS(S)
+// fragments are invalid even when preserve_fragment_ is false.
 [[nodiscard]] std::optional<std::string> normalize_http_url(std::string_view value, http_url_normalize_options options = {}, http_url_parse_options parse_options = {});
 
 }  // namespace ruvia

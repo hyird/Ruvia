@@ -183,6 +183,8 @@ bool is_http_hop_by_hop_field_name(std::string_view field_name) noexcept {
             return http_ascii_equals_ignore_case(field_name, "Proxy-Authenticate");
         case 19U:
             return http_ascii_equals_ignore_case(field_name, "Proxy-Authorization");
+        case 25U:
+            return http_ascii_equals_ignore_case(field_name, "Proxy-Authentication-Info");
         default:
             return false;
     }

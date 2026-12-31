@@ -139,6 +139,9 @@ TEST(Ruvia, parse_cache_control_directives_quotes_whitespace_and_duplicates) {
     // Independent immutable vs must-revalidate; request directives & invalid arguments.
     const auto imm = ruvia::parse_cache_control("max-age=300, Immutable, immutable");
     EXPECT_TRUE(imm.immutable() && !imm.must_revalidate() && imm.max_age() == 300U);
+    EXPECT_TRUE(ruvia::parse_cache_control("Immutable=0").immutable());
+    const auto quoted_imm = ruvia::parse_cache_control(R"(immutable="ignored, no-store")");
+    EXPECT_TRUE(quoted_imm.immutable() && !quoted_imm.no_store());
     const auto mr = ruvia::parse_cache_control("MuSt-ReVaLiDaTe");
     EXPECT_TRUE(!mr.immutable() && mr.must_revalidate() && !mr.no_cache() && !mr.max_age().has_value());
 
@@ -403,6 +406,13 @@ TEST(RuviaHttpPublicApi, vary_parsing_normalization_key_formatting_and_matching)
     j_comb[1] = {"X-Label", ""};
     EXPECT_FALSE(ruvia::http_vary_requests_match(v_join, j_comb, j_split));
 
+    // Split HTTP/2 and HTTP/3 Cookie lines carry the same pairs as a single semicolon-delimited line.
+    const auto cookies = ruvia::parse_http_vary("Cookie");
+    const std::array split{http_header_view{"cookie", "a=b"}, http_header_view{"Cookie", "c=d"}};
+    const std::array joined{http_header_view{"Cookie", "a=b; c=d"}};
+    EXPECT_TRUE(ruvia::http_vary_requests_match(cookies, split, joined));
+    EXPECT_EQ(ruvia::format_http_vary_cache_key(cookies, split), ruvia::format_http_vary_cache_key(cookies, joined));
+
     // Folded ASCII sort, dedup, self-update, wildcard past unclosed quote, and zero-copy take_field_names().
     ruvia::http_vary_spec spec;
     {
@@ -500,8 +510,9 @@ TEST(RuviaHttpPublicApi, cache_304_freshening_header_merge_aliasing_and_atomicit
 
     // 304 merge into raw vector ignores forbidden headers & preserves Content-Type / Content-Length.
     std::vector<http_header> raw_cached{{"Content-Type", "text/plain"}, {"Content-Length", "1024"}, {"ETag", "\"v1\""}, {"Cache-Control", "max-age=60"}};
-    const std::array nm{http_header_view{"ETag", "\"v1\""}, http_header_view{"Cache-Control", "max-age=300"}, http_header_view{"Content-Length", "0"}, http_header_view{"Connection", "keep-alive"}};
+    const std::array nm{http_header_view{"ETag", "\"v1\""}, http_header_view{"Cache-Control", "max-age=300"}, http_header_view{"Content-Length", "0"}, http_header_view{"Connection", "keep-alive"}, http_header_view{"Proxy-Authentication-Info", "nextnonce=\"abc\""}};
     ASSERT_TRUE(ruvia::merge_http_304_response_headers(raw_cached, nm));
+    EXPECT_EQ(ruvia::find_unique_http_header(raw_cached, "Proxy-Authentication-Info").status_, ruvia::unique_lookup_status::absent);
     EXPECT_TRUE(ruvia::parse_cache_control(raw_cached).max_age() == 300U && ruvia::find_unique_http_header(raw_cached, "Content-Type").value_ == "text/plain" && ruvia::find_unique_http_header(raw_cached, "Content-Length").value_ == "1024" && ruvia::find_unique_http_header(raw_cached, "ETag").value_ == "\"v1\"");
 
     // Content-Language updated without touching body; outgoing sanitize still strips it.
@@ -723,6 +734,16 @@ TEST(RuviaHttpPublicApi, cache_validators_etags_content_encoding_and_dates) {
         EXPECT_FALSE(merge_304(c, {{"Date", "Wed, 21 Oct 2015 07:27:00 GMT"}, {"Last-Modified", "Wed, 21 Oct 2015 07:26:00 GMT"}, {"ETag", "\"v2\""}, {"Cache-Control", "max-age=900"}}));
         EXPECT_TRUE(c.header("ETag") == etag && c.header("Cache-Control") == "max-age=300");
     }
+
+    // A weak ETag match cannot override a conflicting strong Last-Modified in a 304.
+    auto tagged = make_resp({{"ETag", R"(W/"v1")"}, {"Last-Modified", kOriginDate}, {"Date", "Sun, 06 Nov 1994 08:50:37 GMT"}});
+    std::array validation{http_header_view{"ETag", R"(W/"v1")"}, http_header_view{"Last-Modified", "Sun, 06 Nov 1994 08:49:38 GMT"}, http_header_view{"Date", "Sun, 06 Nov 1994 08:50:38 GMT"}};
+    EXPECT_FALSE(ruvia::merge_http_304_response_headers(tagged, validation));
+    EXPECT_EQ(tagged.header("Last-Modified"), kOriginDate);
+    validation[2] = {"Date", "Sun, 06 Nov 1994 08:50:37 GMT"};
+    EXPECT_EQ(ruvia::match_http_cache_validators(tagged, validation), http_cache_validator_match::weak);
+    validation[1] = {"Last-Modified", kOriginDate};
+    EXPECT_EQ(ruvia::match_http_cache_validators(tagged, validation), http_cache_validator_match::strong);
 
     // Leap second stays distinct from midnight and counts as 1s toward 60s validator strength.
     constexpr std::string_view leap = "Sat, 31 Dec 2016 23:59:60 GMT";

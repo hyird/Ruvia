@@ -153,7 +153,7 @@ TEST(RuviaHttp, full_url_decomposition_and_target_policies) {
         ASSERT_TRUE(bare) << scheme;
         EXPECT_TRUE(!bare->has_path() && bare->path() == "/" && !bare->query() && !bare->fragment() && bare->target()[0] == "/" && bare->target()[1].empty());
     }
-    const auto query_only = ruvia::parse_http_url("wss://example.test?x=1#");
+    const auto query_only = ruvia::parse_http_url("https://example.test?x=1#");
     ASSERT_TRUE(query_only && query_only->fragment());
     EXPECT_TRUE(!query_only->has_path() && query_only->path() == "/" && query_only->query() == "x=1" && query_only->fragment()->empty() && query_only->target()[0] == "/" && query_only->target()[1] == "?x=1");
     const auto empty_query = ruvia::parse_http_url("http://example.test/?");
@@ -167,6 +167,11 @@ TEST(RuviaHttp, full_url_decomposition_and_target_policies) {
     EXPECT_FALSE(ruvia::parse_http_url(std::string_view("http://example.test/a\0b", 23)));
 
     constexpr ruvia::http_url_parse_options proxy_options{.request_target_policy_ = ruvia::http_request_target_policy::proxy_preserve_utf8};
+    for (const std::string_view invalid : {"ws://example.test/chat#room", "WsS://example.test?x=1#"}) {
+        EXPECT_FALSE(ruvia::parse_http_url(invalid)) << invalid;
+        EXPECT_FALSE(ruvia::normalize_http_url(invalid, {.preserve_fragment_ = false}, proxy_options)) << invalid;
+    }
+    EXPECT_EQ(ruvia::normalize_http_url("WSS://example.test/chat%23room?tag=%23"), "wss://example.test/chat%23room?tag=%23");
     constexpr std::string_view utf8_url = "https://example.test/\xE4\xB8\xAD\xE6\x96\x87/[v1]|{x}?k=\xE5\x80\xBC&a=<b>#\xE8\x8A\x82^[1]";
     EXPECT_FALSE(ruvia::parse_http_url(utf8_url));
     const auto parsed = ruvia::parse_http_url(utf8_url, proxy_options);

@@ -25,6 +25,7 @@
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header_views.h"
 #include "ruvia/http_request.h"
+#include "ruvia/http_request_expectation.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/url_encoding.h"
@@ -100,9 +101,7 @@ tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(con
     handshake_fields found;
     detail::http_connection_options connection_options;
     constexpr http_upgrade_protocol connect_udp_protocol{.name_ = "connect-udp", .version_ = {}};
-    const auto upgrade_mode = role == handshake_message_role::request_recipient
-        ? detail::http_upgrade_match_mode::any_member
-        : (role == handshake_message_role::response_recipient ? detail::http_upgrade_match_mode::only_target : detail::http_upgrade_match_mode::single_target);
+    const auto upgrade_mode = role == handshake_message_role::request_recipient ? detail::http_upgrade_match_mode::any_member : detail::http_upgrade_match_mode::single_target;
     detail::http_upgrade_protocol_matcher upgrade_matcher(connect_udp_protocol, upgrade_mode);
     for (const auto& field : headers) {
         if (!is_valid_http_header_name(field.name()) || !is_valid_http_header_value(field.value())) {
@@ -126,16 +125,18 @@ tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(con
                 found.capsule_protocol_ = (found.capsule_protocol_ == capsule_protocol_state::absent && value == std::optional<bool>(true)) ? capsule_protocol_state::valid_true : capsule_protocol_state::invalid;
             }
         } else if (kind == detail::http_field_kind::upgrade) {
-            found.upgrade_field_ = true;
+            // RFC 9298 §3.3 requires a single Upgrade field on the 101,
+            // even when a second line would contribute only empty members.
+            if (role == handshake_message_role::response_recipient && upgrade_matcher.has_field()) {
+                return tl::unexpected(syntax_error);
+            }
             if (upgrade_matcher.observe(field.value(), list_role) != http_field_list_parse_status::ok) {
                 return tl::unexpected(syntax_error);
             }
         } else if (kind == detail::http_field_kind::connection) {
-            found.connection_field_ = true;
             if (connection_options.parse_field(field.value(), connection_role) != http_field_list_parse_status::ok) {
                 return tl::unexpected(syntax_error);
             }
-            found.connection_ = connection_options.contains(detail::http_connection_option::upgrade);
         } else if (kind == detail::http_field_kind::host) {
             if (found.host_) {
                 return tl::unexpected(syntax_error);
@@ -150,6 +151,9 @@ tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(con
             found.forbidden_ = true;
         }
     }
+    found.connection_field_ = connection_options.has_field();
+    found.connection_ = connection_options.upgrade() && (role != handshake_message_role::response_recipient || !connection_options.close());
+    found.upgrade_field_ = upgrade_matcher.has_field();
     found.upgrade_ = upgrade_matcher.matched();
     if (found.upgrade_field_ && !found.upgrade_) {
         return tl::unexpected(syntax_error);
@@ -214,7 +218,9 @@ tl::expected<http_connect_udp_target, http_connect_udp_error> parse_http_connect
 }
 namespace {
 tl::expected<void, http_connect_udp_error> validate_request(http_protocol_version version, const http_request_head_view& request, bool sending, http_request_target_policy target_policy) noexcept {
-    if (!detail::is_valid_http_protocol_version(version) || !detail::is_valid_http_request_target_policy(target_policy)) {
+    // Capsule bytes belong to the tunnel, never to the HTTP request. Even
+    // an explicit zero-length plan asks the writer for a forbidden field.
+    if (!detail::is_valid_http_protocol_version(version) || !detail::is_valid_http_request_target_policy(target_policy) || !request.content_.without_content() || request.expectation_ != http_client_request_expectation::none) {
         return tl::unexpected(http_connect_udp_error::invalid_request);
     }
     const auto authority = parse_http_authority(request.authority_.value_or(borrowed_text{}));
@@ -286,7 +292,7 @@ bool is_http_connect_udp_upgrade_request(const http_request& request) noexcept {
     return valid && upgrade_matcher.matched();
 }
 tl::expected<void, http_connect_udp_error> validate_http_connect_udp_request(const http_request& request, http_request_target_policy target_policy) noexcept {
-    if (!detail::is_valid_http_request_target_policy(target_policy)) {
+    if (!detail::is_valid_http_request_target_policy(target_policy) || !request.body_bytes().empty()) {
         return tl::unexpected(http_connect_udp_error::invalid_request);
     }
     if (request.target_form() == http_request_target_form::absolute && !detail::is_valid_uri_query_or_fragment(request.raw_query(), target_policy)) {

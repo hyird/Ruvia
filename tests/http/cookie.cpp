@@ -512,6 +512,13 @@ TEST(RuviaHttpPublicApi, cookie_jar_aliasing_eviction_and_quotas) {
     apply_batch(cap, "/", {{"Set-Cookie", "invalid-without-equals"}, {"Set-Cookie", "fifth=keep"}}, start + seconds{6});
     EXPECT_TRUE(cap.format_cookie_header("/", true, start + seconds{6}) == "second=new; fourth=keep; fifth=keep" && cap.format_cookie_header("/", true, start + seconds{10}) == "fourth=keep; fifth=keep");
 
+    // A response without Set-Cookie still advances the jar's expiry check.
+    http_cookie_jar idle(http_scheme::https, "example.test", {.max_cookies_ = 2});
+    apply_batch(idle, "/", {{"Set-Cookie", "live=1"}, {"Set-Cookie", "short=2; Max-Age=1"}}, t0);
+    apply_batch(idle, "/", {{"Content-Length", "0"}}, t0 + seconds{2});
+    idle.set_cookie("fixed", "3");
+    EXPECT_EQ(idle.format_cookie_header("/", true, t0 + seconds{2}), "live=1; fixed=3");
+
     http_cookie_jar quota(http_scheme::https, "example.test", {.max_cookies_ = 2, .max_cookie_bytes_ = 16});
     ASSERT_TRUE(quota.apply_set_cookie("/", "r1=1111", now) && quota.apply_set_cookie("/", "r2=2222", now + seconds{1}) && quota.size() == 2U);
     quota.set_cookie("c1", "aaaa");
@@ -526,7 +533,7 @@ TEST(RuviaHttpPublicApi, cookie_jar_aliasing_eviction_and_quotas) {
 }
 
 TEST(RuviaHttpPublicApi, cookie_jar_expiry_precision_and_precedence) {
-    const auto epoch = system_clock::time_point{}, maximum = (system_clock::time_point::max)();
+    constexpr auto epoch = system_clock::time_point{}, maximum = (system_clock::time_point::max)();
     const auto tick = system_clock::duration{1};
 
     // Exact pre-epoch Max-Age, saturation near time_point::max(), and subsecond Expires / 400-day cap.
@@ -542,6 +549,19 @@ TEST(RuviaHttpPublicApi, cookie_jar_expiry_precision_and_precedence) {
     ASSERT_TRUE(sub.apply_set_cookie("/", "sid=value; Expires=Thu, 01 Jan 1970 00:00:00 GMT", epoch - tick) && sub.format_cookie_header("/", true, epoch - tick) == "sid=value" && sub.format_cookie_header("/", true, epoch).empty());
     const auto lim = epoch + tick + seconds{ruvia::max_cookie_age_seconds};
     ASSERT_TRUE(sub.apply_set_cookie("/", "sid=value; Expires=Tue, 01 Jan 2030 00:00:00 GMT", epoch + tick) && sub.format_cookie_header("/", true, lim - tick) == "sid=value" && sub.format_cookie_header("/", true, lim).empty());
+
+    // Valid cookie dates may exceed the range of a nanosecond system_clock.
+    constexpr std::string_view distant = "sid=value; Expires=Fri, 31 Dec 9999 23:59:59 GMT";
+    ASSERT_TRUE(sub.apply_set_cookie("/", distant, epoch + tick));
+    EXPECT_EQ(sub.format_cookie_header("/", true, lim - tick), "sid=value");
+    EXPECT_TRUE(sub.format_cookie_header("/", true, lim).empty());
+    ASSERT_TRUE(sub.apply_set_cookie("/", "sid=value; Expires=Mon, 01 Jan 1601 00:00:00 GMT", lim));
+    EXPECT_TRUE(sub.empty());
+    if constexpr (floor<seconds>(maximum) < sys_days{year{9999} / December / 31}) {
+        ASSERT_TRUE(sub.apply_set_cookie("/", distant, maximum - tick));
+        EXPECT_EQ(sub.format_cookie_header("/", true, maximum - tick), "sid=value");
+        EXPECT_TRUE(sub.format_cookie_header("/", true, maximum).empty());
+    }
 
     // Last valid expiry regardless of case; fallback when Max-Age invalid; Max-Age over Expires on update.
     const auto t_jun = sys_days{year{2024} / 6 / 9} + hours{10} + minutes{18} + seconds{12} + milliseconds{250};

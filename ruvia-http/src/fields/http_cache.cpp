@@ -216,7 +216,8 @@ void cache_control_field_parser::update(std::string_view value) noexcept {
                 }
                 break;
             case 9U:
-                if (!has_argument && http_ascii_equals_ignore_case(name, "immutable")) {
+                // RFC 8246 §2 ignores the argument, not the directive.
+                if (http_ascii_equals_ignore_case(name, "immutable") && (!has_argument || is_http_token_or_quoted_string(arg))) {
                     value_.set(cache_control_directive::immutable);
                 } else if (http_ascii_equals_ignore_case(name, "max-stale")) {
                     if (has_argument) {

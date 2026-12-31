@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
@@ -33,6 +34,23 @@ namespace ruvia::detail {
         return true;
     }
     return http_ascii_equals_ignore_case(http_trim_ows(http_response_header_state_access::known_header_value(response.headers(), response_header_transfer_encoding)), "chunked");
+}
+
+[[nodiscard]] bool has_http_response_challenge(const http_response_headers& headers, std::string_view name) noexcept;
+
+// RFC 9110 §§15.5.2, 15.5.6 and 15.5.8. The application chooses the
+// challenge and allowed methods. An explicitly empty Allow is meaningful.
+[[nodiscard]] inline bool has_required_response_fields(const http_response& response) noexcept {
+    switch (response.status().value()) {
+        case http_status::unauthorized.value():
+            return has_http_response_challenge(response.headers(), "WWW-Authenticate");
+        case http_status::proxy_authentication_required.value():
+            return has_http_response_challenge(response.headers(), "Proxy-Authenticate");
+        case http_status::method_not_allowed.value():
+            return response_has_known_header(response, response_header_allow);
+        default:
+            return true;
+    }
 }
 
 class http1_final_response_control final {
@@ -207,7 +225,7 @@ struct http_binary_buffered_response_head final {
 };
 
 [[nodiscard]] inline tl::expected<http_binary_buffered_response_head, http_response_head_error> plan_http_binary_buffered_response_head(http_known_method request_method, const http_response& response) noexcept {
-    if (!valid_http_binary_response_control(response)) {
+    if (!valid_http_binary_response_control(response) || !has_required_response_fields(response)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     const auto write_plan = plan_buffered_http_response_write(request_method, response);

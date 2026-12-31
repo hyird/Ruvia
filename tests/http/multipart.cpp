@@ -355,6 +355,15 @@ TEST(Ruvia, multipart_rejects_malformed_headers_and_invalid_delimiters) {
     }
 }
 
+TEST(Ruvia, multipart_requires_a_part_and_reserves_boundary_prefixes_in_headers) {
+    const auto options = make_options("b");
+    for (const std::string_view wire : {"--b--", "preamble\r\n--b-- \t\r\n", "--b\r\nContent-Disposition: form-data; name=x\r\n--b-extra: ignored\r\n\r\nvalue\r\n--b--\r\n"}) {
+        SCOPED_TRACE(wire);
+        expect_both_fail(wire, options, http_status::bad_request, {}, "multipart_invalid_delimiter", true);
+    }
+    expect_both_parsers("--b\r\n--B-extra: ignored\r\nContent-Disposition: form-data; name=x\r\n\r\n\r\n--b--\r\n", options, std::array{expected_part{"x", ""}});
+}
+
 TEST(Ruvia, multipart_limits_cannot_be_bypassed_and_are_cumulative) {
     const auto opts = make_options("BOUNDARY");
     const std::string raw_preamble(64 * 1024 + 1, 'x');
