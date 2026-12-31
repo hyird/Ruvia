@@ -1124,7 +1124,6 @@ TEST(Ruvia, timer_sleep_stoppable_submillisecond_and_shutdown_contracts) {
             EXPECT_TRUE(ran);
         }(pool, {.timeout_ = ruvia::operation_timeout(dl)}, marker_ran));
         co_await scope.join();
-        pool.release(held.value());
     });
 
     // Distinguishes cancelled vs worker_stopping and refuses post-stop sleep/schedule cleanly.

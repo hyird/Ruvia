@@ -23,6 +23,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/detail/worker_io_timer.h"
 #include "ruvia/http_io_buffer.h"
+#include "ruvia/pool_lease.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/worker_signal.h"
 
@@ -67,7 +68,7 @@ struct redis_pool::shared_slot_group final {
         return pending_ != 0 && records_[head_] == nullptr;
     }
     [[nodiscard]] bool joinable() const noexcept {
-        return active_ && !connecting_ && !closing_ && !stalled() && pending_ < redis_pool::pipeline_depth;
+        return lease_ && !connecting_ && !closing_ && !stalled() && pending_ < redis_pool::pipeline_depth;
     }
 
     std::array<shared_member*, redis_pool::pipeline_depth> records_{};
@@ -80,7 +81,7 @@ struct redis_pool::shared_slot_group final {
     std::exception_ptr failure_{};
     worker_signal state_changed_;
     worker_signal writer_idle_;
-    bool active_{false};
+    std::optional<pool_lease> lease_;
     bool connecting_{false};
     bool writing_{false};
     bool write_scheduled_{false};
@@ -103,7 +104,7 @@ redis_pool::shared_member::~shared_member() {
 
 void redis_pool::shared_member::join() noexcept {
     try {
-        pool_.join_shared_slot(*this, slot_, shared_join_role::existing_group);
+        pool_.join_shared_slot(*this);
     } catch (...) {
         failure_ = std::current_exception();
         phase_ = shared_phase::settled;
@@ -134,24 +135,6 @@ void redis_pool::shared_member::arm_command_timer() {
         });
     }
 }
-
-// Releasing a slot can hand it directly to a parked shared command. The
-// cancellation guard must retire before this lease returns the slot.
-class redis_pool::exclusive_lease final {
-public:
-    exclusive_lease(redis_pool& pool, std::size_t slot) noexcept :
-        pool_(pool),
-        slot_(slot) {}
-    exclusive_lease(const exclusive_lease&) = delete;
-    exclusive_lease& operator=(const exclusive_lease&) = delete;
-    ~exclusive_lease() {
-        pool_.slots_.release(slot_);
-    }
-
-private:
-    redis_pool& pool_;
-    std::size_t slot_;
-};
 
 redis_pool::redis_pool(asio::io_context& io_context, const redis_config_storage& config, asio::ssl::context& tls_context, std::optional<timeout_duration> command_timeout, std::size_t pool_size, const worker_ref& worker_value, bool allow_sharing) :
     config_(config),
@@ -216,7 +199,7 @@ void redis_pool::close_now() noexcept {
         if (allow_sharing_) {
             admission_.load_.remove(slot);
             auto& group = *shared_groups_[slot];
-            if (group.active_) {
+            if (group.lease_) {
                 group.closing_ = true;
                 for (std::size_t offset = 0; offset < group.pending_; ++offset) {
                     const auto idx = (group.head_ + offset) % pipeline_depth;
@@ -300,8 +283,8 @@ redis_request_wire redis_pool::wire_for_send(std::vector<std::string>& source) {
 }
 
 task<void> redis_pool::execute_exclusive_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, std::optional<timeout_duration> reply_timeout, stop_token stop_token_value) {
-    const auto slot = co_await admission_.acquire(operation_timeout_value, config_.acquire_timeout_, stop_token_value);
-    const exclusive_lease lease(*this, slot);
+    const auto lease = co_await admission_.acquire(operation_timeout_value, config_.acquire_timeout_, stop_token_value);
+    const auto slot = lease.slot();
     slot_pool::cancellation_guard cancellation(slots_, slot, stop_token_value);
     auto& connection = *connections_[slot];
     std::exception_ptr sink_failure;
@@ -357,32 +340,26 @@ void redis_pool::sync_shared_slot_load(std::size_t slot) noexcept {
     admission_.load_.update(slot, group.joinable(), group.pending_);
 }
 
-void redis_pool::join_shared_slot(shared_member& member, std::size_t slot, shared_join_role role) {
+void redis_pool::join_shared_slot(shared_member& member) {
+    const auto slot = member.slot_;
     auto& group = *shared_groups_[slot];
     const auto idx = (group.head_ + group.pending_) % pipeline_depth;
     if (auto* const owned = std::get_if<std::string>(&member.wire_); owned != nullptr && group.staging_buffer_.empty()) {
         group.staging_buffer_.swap(*owned);
     } else {
-        try {
-            group.staging_buffer_.append(command_wire_view(member.wire_));
-        } catch (...) {
-            if (role == shared_join_role::new_slot) {
-                slots_.release(slot);
-            }
-            throw;
-        }
+        group.staging_buffer_.append(command_wire_view(member.wire_));
     }
     member.wire_.emplace<borrowed_text>();
     group.records_[idx] = &member;
     ++group.pending_;
     ++group.staged_count_;
     ++group.live_members_;
-    member.slot_ = slot;
     member.record_index_ = idx;
     member.phase_ = shared_phase::in_flight;
 
-    if (role == shared_join_role::new_slot) {
-        group.active_ = true;
+    if (member.lease_) {
+        group.lease_.emplace(std::move(*member.lease_));
+        member.lease_.reset();
         group.closing_ = false;
         group.failure_ = nullptr;
         const bool already_connected = connections_[slot]->reusable_idle();
@@ -395,13 +372,13 @@ void redis_pool::join_shared_slot(shared_member& member, std::size_t slot, share
             group.pending_ = 0;
             group.staged_count_ = 0;
             group.live_members_ = 0;
-            group.active_ = false;
             group.connecting_ = false;
             group.write_scheduled_ = false;
             admission_.load_.remove(slot);
             http_clear_string_retaining_small(group.staging_buffer_, 0);
             member.phase_ = shared_phase::admitting;
-            slots_.release(slot);
+            member.lease_.emplace(std::move(*group.lease_));
+            group.lease_.reset();
             throw;
         }
         sync_shared_slot_load(slot);
@@ -610,7 +587,10 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
         }
     }
 
-    group.active_ = false;
+    // Stop admitting followers, but pin the slot until the writer has
+    // released every transport borrow and the connection is clean.
+    const auto lease = std::move(*group.lease_);
+    group.lease_.reset();
     admission_.load_.remove(slot);
     while (group.writing_ || group.write_scheduled_) {
         co_await group.writer_idle_.wait();
@@ -628,9 +608,7 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
     group.failure_ = nullptr;
     group.connecting_ = false;
     group.closing_ = false;
-    group.active_ = false;
     http_clear_string_retaining_small(group.staging_buffer_, redis_retained_write_buffer_bytes);
-    slots_.release(slot);
 }
 
 task<void> redis_pool::execute_shared_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, stop_token stop_token_value) {
@@ -641,10 +619,9 @@ task<void> redis_pool::execute_shared_wire(redis_request_wire wire, redis_reply_
         // A lease is committed before resumption. A stop in that gap must
         // return it without sending the command or starting a reader.
         if (slots_.closing() || member.stopped()) {
-            slots_.release(member.slot_);
             slot_policy::throw_acquire_failure(*this, slots_.closing() ? wait_status::closed : wait_status::cancelled);
         }
-        join_shared_slot(member, member.slot_, shared_join_role::new_slot);
+        join_shared_slot(member);
         admission_.dispatch();
         outcome = co_await shared_member::wait{member};
     }
@@ -698,8 +675,8 @@ task<std::vector<redis_value>> redis_pool::execute_pipeline(redis_batch_wire com
     }
 
     const operation_deadline operation_timeout_value(options.timeout_);
-    const auto slot = co_await admission_.acquire(operation_timeout_value, config_.acquire_timeout_, options.stop_token_);
-    const exclusive_lease lease(*this, slot);
+    const auto lease = co_await admission_.acquire(operation_timeout_value, config_.acquire_timeout_, options.stop_token_);
+    const auto slot = lease.slot();
     slot_pool::cancellation_guard cancellation(slots_, slot, options.stop_token_);
     auto& connection = *connections_[slot];
     transaction_reply reply{};

@@ -586,9 +586,6 @@ TEST(Ruvia, task_scope_join_waits_for_deadline_result) {
         EXPECT_FALSE(result.has_value());
         gate.notify();
         co_await observer.join();
-        if (held.has_value()) {
-            pool.release(*held);
-        }
         EXPECT_TRUE(joined);
         EXPECT_TRUE(children.empty());
         EXPECT_FALSE(children.stop_requested());

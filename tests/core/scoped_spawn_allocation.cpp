@@ -168,7 +168,8 @@ task<void> verify_lease_registration_failure(const worker_ref& worker) {
     for (const bool timed : {true, false}) {
         for (const bool committed : {false, true}) {
             pool_lease_scheduler scheduler(1, worker);
-            const auto held = scheduler.try_acquire().value();
+            auto held = scheduler.try_acquire().value();
+            const auto index = held.slot();
             stop_source fallback_stop;
             int departures = 0;
             operation_options options{.stop_token_ = fallback_stop.token()};
@@ -179,27 +180,24 @@ task<void> verify_lease_registration_failure(const worker_ref& worker) {
             wait.set_on_leave([](void* count) noexcept {
                 ++*static_cast<int*>(count);
             }, &departures);
-            const auto release = [&scheduler, held] {
-                scheduler.release(held);
+            const auto release = [&held] {
+                held.release();
             };
-            const auto result = co_await try_failing_registration(wait, fallback_stop, committed ? function_ref<void()>(release) : nullptr);
+            auto result = co_await try_failing_registration(wait, fallback_stop, committed ? function_ref<void()>(release) : nullptr);
             EXPECT_EQ(result.has_value(), committed);
             EXPECT_EQ(departures, committed ? 1 : 0);
             if (result) {
                 EXPECT_TRUE(result->has_value());
                 if (result->has_value()) {
-                    EXPECT_EQ(result->value(), held);
-                    scheduler.release(result->value());
+                    EXPECT_EQ(result->value().slot(), index);
+                    result.reset();
                 }
             } else if (!committed) {
                 release();
             }
             fallback_stop.request_stop();
             const auto reused = scheduler.try_acquire();
-            EXPECT_EQ(reused, held);
-            if (reused) {
-                scheduler.release(*reused);
-            }
+            EXPECT_EQ(reused.value().slot(), index);
         }
     }
 }

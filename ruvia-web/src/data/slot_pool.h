@@ -56,16 +56,13 @@ public:
         [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
             return acquire_.await_suspend(continuation);
         }
-        [[nodiscard]] std::size_t await_resume();
+        [[nodiscard]] pool_lease await_resume();
 
     private:
         const slot_pool& pool_;
         pool_lease_acquire_operation acquire_;
     };
 
-    void release(std::size_t slot) noexcept {
-        scheduler_.release(slot);
-    }
     [[nodiscard]] bool close() noexcept;
     [[nodiscard]] bool closing() const noexcept {
         return scheduler_.closed();

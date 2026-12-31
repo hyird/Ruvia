@@ -78,6 +78,7 @@ Ruvia 遵循 **Parse, don't validate（三阶段前移，信任边界单次校�
    - 只有一次启动机会。即使因 Worker 亲和错误而失败，也不能重试同一等待物；失败不消费宿主的待决通知、租约槽位或汇合权。重复等待或等待移后源抛 `std::logic_error`。
    - 仅未尝试启动的等待物可移动；`asio_completion_awaiter` 不可移动。各等待物均删除一元 `operator&`。
    - 真正挂起后，直到进入 `await_resume()` 前都不得销毁等待物，否则触发 `std::terminate()`。通知入队或续体被派发均不代表结果已被观察。具体启动点和宿主寿命见 [Core 手册](ruvia-core.md#22-惰性任务与冷操作)。
+4. **槽位租约**：`try_acquire()` 和 `co_await acquire()` 成功时交付只能移动的 [`pool_lease`](ruvia-core.md#api-pool-lease-h)。`slot()` 的下标不携带归还权；在绑定 Worker 上析构租约或显式 `release()` 归还。调度器须比等待物和租约都长寿。
 
 ---
 

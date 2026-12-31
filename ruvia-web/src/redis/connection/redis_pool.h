@@ -93,10 +93,6 @@ private:
         cancelled,
         closing,
     };
-    enum class shared_join_role : std::uint8_t {
-        new_slot,
-        existing_group,
-    };
     enum class shared_write_start : std::uint8_t {
         immediate,
         scheduled,
@@ -110,7 +106,6 @@ private:
     using connection_owner_type = std::unique_ptr<redis_connection>;
 
     struct shared_slot_group;
-    class exclusive_lease;
     struct shared_member;
     using admission_type = pipeline_admission<shared_member, shared_event, pipeline_depth>;
 
@@ -149,7 +144,7 @@ private:
     task<void> execute_exclusive_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, std::optional<timeout_duration> reply_timeout, stop_token stop_token_value);
     task<void> execute_shared_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, stop_token stop_token_value);
 
-    void join_shared_slot(shared_member& member, std::size_t slot, shared_join_role role);
+    void join_shared_slot(shared_member& member);
     void sync_shared_slot_load(std::size_t slot) noexcept;
     void abandon_shared_member(shared_member& member, client_abort_reason abort_if_empty) noexcept;
     void fail_shared_group(std::size_t slot, const std::exception_ptr& failure) noexcept;

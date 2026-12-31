@@ -217,19 +217,19 @@ public:
             }
             auto& scheduler = admission_.slots_.scheduler_;
             if (!pool_lease_access::prepare(scheduler)) {
-                resolve(wait_result<std::size_t>::from_status(wait_status::worker_stopping));
+                resolve(wait_result<pool_lease>::from_status(wait_status::worker_stopping));
                 return;
             }
             if (deadline_ && !timer_.schedule(scheduler.worker(), *deadline_, [this](worker_timer_status status) noexcept {
                 end_wait(status == worker_timer_status::expired ? wait_status::timed_out : wait_status::worker_stopping);
             })) {
-                resolve(wait_result<std::size_t>::from_status(wait_status::worker_stopping));
+                resolve(wait_result<pool_lease>::from_status(wait_status::worker_stopping));
                 return;
             }
             // Lazy queue setup and arming may allocate and reenter the pool.
             // Nothing can fail between the final recheck and linking.
             if (!try_admit() && !pool_lease_access::enqueue(scheduler, *this)) {
-                resolve(wait_result<std::size_t>::from_status(wait_status::worker_stopping));
+                resolve(wait_result<pool_lease>::from_status(wait_status::worker_stopping));
             }
         }
 
@@ -242,11 +242,12 @@ public:
             }
             return std::nullopt;
         }
-        void resolve(wait_result<std::size_t> result) noexcept {
+        void resolve(wait_result<pool_lease> result) noexcept {
             timer_.cancel();
             switch (result.status()) {
                 case wait_status::value:
-                    slot_ = result.value();
+                    lease_.emplace(std::move(result).take_value());
+                    slot_ = lease_->slot();
                     settle(event_type::leased);
                     return;
                 case wait_status::cancelled:
@@ -262,6 +263,9 @@ public:
             }
         }
 
+        // Only a founder receives a physical grant. Followers borrow the
+        // group's index and cannot return its lease.
+        std::optional<pool_lease> lease_;
         std::size_t slot_{0};
         event_type event_{event_type::none};
         std::exception_ptr failure_{};
@@ -292,20 +296,20 @@ public:
     private:
         void end_wait(wait_status status) noexcept {
             if (pool_lease_access::remove(admission_.slots_.scheduler_, *this)) {
-                resolve(wait_result<std::size_t>::from_status(status));
+                resolve(wait_result<pool_lease>::from_status(status));
             }
         }
 
         [[nodiscard]] bool try_admit() noexcept {
             auto& scheduler = admission_.slots_.scheduler_;
             if (scheduler.closed()) {
-                resolve(wait_result<std::size_t>::from_status(wait_status::closed));
+                resolve(wait_result<pool_lease>::from_status(wait_status::closed));
             } else if (const auto status = wait_ended()) {
-                resolve(wait_result<std::size_t>::from_status(*status));
+                resolve(wait_result<pool_lease>::from_status(*status));
             } else if (pool_lease_access::waiting(scheduler)) {
                 return false;
-            } else if (const auto slot = scheduler.try_acquire()) {
-                resolve(wait_result<std::size_t>::from_value(*slot));
+            } else if (auto lease = scheduler.try_acquire()) {
+                resolve(wait_result<pool_lease>::from_value(std::move(*lease)));
             } else if (const auto shared = admission_.load_.roomiest_slot()) {
                 share(*shared);
             } else {

@@ -6087,7 +6087,7 @@ PostgreSQL 的 ISO `DATE` 在 `civil_date` 可表示的年份内返回原生日�
 | `db_stream_result& operator=(const db_stream_result&) = delete` | 不可拷贝赋值 |
 | `db_stream_result(db_stream_result&& other) noexcept` | 移动转移地址稳定状态，不使冷 / 运行中帧失效 |
 | `db_stream_result& operator=(db_stream_result&&) = delete` | 不可移动赋值 |
-| `~db_stream_result()` | 释放租约 |
+| `~db_stream_result()` | 仍持有租约时，先断开未读完的连接，再归还槽位；已到 EOF 或已关闭的流不会重复归还 |
 | `bool active() const noexcept` | 流是否仍持有连接 |
 | `std::span<const std::string> column_names() const& RUVIA_LIFETIMEBOUND` | `query_stream()` 完成即可用（含零行）；读取、EOF、关闭后仍有效，直到流对象销毁 |
 | `std::span<const std::string> column_names() const&& = delete` | 禁止临时流 |

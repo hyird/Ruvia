@@ -28,6 +28,7 @@
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 #include "sql/execution/db_config_storage.h"
+#include "sql/execution/db_connection_lease.h"
 #include "sql/execution/db_slot_socket.h"
 #include "sql/query/db_sql_lexer.h"
 
@@ -209,6 +210,8 @@ struct db_pipeline_group final {
         return pending_ != 0 && records_[head_].member_ == nullptr;
     }
 
+    // Outlives the founder if a follower is still using the connection.
+    std::optional<db_connection_lease> connection_;
     std::array<db_pipeline_record<io_type>, db_pipeline_depth> records_{};
     // The driver's protocol state of the connection's flights.
     typename io_type::group_state io_{};
@@ -260,8 +263,7 @@ public:
     }
 
     // The first member founds the group; followers already own a reservation.
-    void admitted(member_type& member, db_pipeline_event event) const;
-    [[nodiscard]] bool must_connect(member_type& member);
+    [[nodiscard]] bool starts_group(member_type& member, db_pipeline_event event);
     void connected(member_type& member, const std::exception_ptr& failure);
     void found_group(member_type& member);
     // Queues the member's flight in its reserved room; it becomes the reader
@@ -418,13 +420,12 @@ void db_pipeline_member<io_type>::join() noexcept {
 }
 
 template <typename io_type>
-void db_pipeline_state<io_type>::admitted(member_type& member, db_pipeline_event event) const {
+bool db_pipeline_state<io_type>::starts_group(member_type& member, db_pipeline_event event) {
     switch (event) {
         case db_pipeline_event::leased:
-            member.phase_ = db_pipeline_phase::leased;
-            return;
+            break;
         case db_pipeline_event::joined:
-            return;
+            return false;
         case db_pipeline_event::acquire_timed_out:
             pool_type::slot_policy::throw_acquire_failure(pool_, wait_status::timed_out);
         case db_pipeline_event::cancelled:
@@ -434,18 +435,16 @@ void db_pipeline_state<io_type>::admitted(member_type& member, db_pipeline_event
         default:
             std::terminate();
     }
-}
-
-// Every lease a statement founds a group on passes here first.
-template <typename io_type>
-bool db_pipeline_state<io_type>::must_connect(member_type& member) {
-    pool_.reset_abort(member.slot_);
     if (member.stopped()) {
         throw cancelled();
     }
-    pool_.retire_dead_idle_connection(member.slot_);
+    pool_.reset_abort(member.slot_);
+    pool_.throw_if_aborted(member.slot_);
+    group(member.slot_).connection_.emplace(pool_, std::move(*member.lease_));
+    member.lease_.reset();
+    member.phase_ = db_pipeline_phase::leased;
     member.connecting_ = !pool_.slot(member.slot_).connected_;
-    return member.connecting_;
+    return true;
 }
 
 // A stop while connecting closed the slot, which ended the connect.
@@ -734,8 +733,7 @@ void db_pipeline_state<io_type>::retire(member_type& member) noexcept {
         case db_pipeline_phase::admitting:
             break;
         case db_pipeline_phase::leased:
-            member.phase_ = db_pipeline_phase::admitting;
-            pool_.release_slot(member.slot_);
+            group(member.slot_).connection_.reset();
             break;
         case db_pipeline_phase::reserved:
             --group(member.slot_).reserved_;
@@ -765,22 +763,22 @@ void db_pipeline_state<io_type>::leave(member_type& member) noexcept {
     dissolve(slot);
 }
 
-// The last member gives the connection back. A failed or incomplete protocol
-// exchange closes it here; release_slot() checks transaction state before
-// handing it to another caller.
+// Remove the group and its flights before returning the physical grant.
 template <typename io_type>
 void db_pipeline_state<io_type>::dissolve(std::size_t slot) noexcept {
     auto& connection_slot = pool_.slot(slot);
     auto& dissolving = connection_slot.session_.pipeline_;
     admission_.load_.remove(slot);
-    if (dissolving.closing_ || !connection_slot.connected_ || !io_type::reusable(*this, slot)) {
-        pool_.close_slot(slot);
-    }
+    const bool drained = !dissolving.closing_ && connection_slot.connected_ && io_type::reusable(*this, slot);
+    auto connection = std::move(*dissolving.connection_);
+    dissolving.connection_.reset();
     clear_flights(dissolving);
     dissolving.failure_ = nullptr;
     dissolving.reserved_ = 0;
     dissolving.closing_ = false;
-    pool_.release_slot(slot);
+    if (drained) {
+        connection.finish(db_connection_lease::outcome::drained);
+    }
 }
 
 // Reads the group's results for one statement while it holds the reader role,
@@ -949,9 +947,8 @@ task<result_type> run_pipelined(typename db_pipeline_state<io_type>::pool_type& 
 
     // Waiting for admission is bounded like acquiring a lease.
     member.admit(timeout.constrained_by(pool.config().acquire_timeout_));
-    pipeline.admitted(member, co_await typename member_type::wait{member});
-    if (member.phase_ == db_pipeline_phase::leased) {
-        if (pipeline.must_connect(member)) {
+    if (pipeline.starts_group(member, co_await typename member_type::wait{member})) {
+        if (member.connecting_) {
             std::exception_ptr failure;
             try {
                 co_await pool.connect_slot(member.slot_, timeout);

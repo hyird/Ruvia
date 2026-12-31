@@ -30,12 +30,14 @@
 #include "ruvia/dns_resolver.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
+#include "ruvia/pool_lease.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 #include "sql/execution/db_config_storage.h"
+#include "sql/execution/db_connection_lease.h"
 #include "sql/execution/db_pipeline.h"
 #include "sql/execution/db_slot_socket.h"
 #include "sql/query/db_query_plan.h"
@@ -98,28 +100,16 @@ enum class db_transaction_recovery : std::uint8_t {
 
 struct db_pipeline_batch;
 
-// A plan can hand the same lease to the pool several times. Only the pool
-// changes ownership. After delivery the caller owns any local decoding error.
+// A plan may borrow its transaction's connection for several commands.
+// Once a command starts, only a conclusive recovery can keep it on failure.
 struct db_transaction_statement final {
-    enum class lease_state : std::uint8_t {
-        unclaimed,
-        in_pool,
-        delivered,
-        retained,
-        returned,
-    };
-
-    db_transaction_statement(std::size_t slot, db_transaction_recovery recovery, db_write_set* pending, db_write_set& committed) noexcept :
-        slot_(slot),
+    db_transaction_statement(db_connection_lease& connection, db_transaction_recovery recovery, db_write_set* pending, db_write_set& committed) noexcept :
+        connection_(connection),
         recovery_(recovery),
         pending_(pending),
         committed_(committed) {}
     db_transaction_statement(const db_transaction_statement&) = delete;
     db_transaction_statement& operator=(const db_transaction_statement&) = delete;
-
-    [[nodiscard]] lease_state state() const noexcept {
-        return state_;
-    }
 
     [[nodiscard]] bool tracks_writes() const noexcept {
         return pending_ != nullptr;
@@ -130,16 +120,11 @@ struct db_transaction_statement final {
     void record_boundary(bool certain = true);
     void settle_batch(const db_pipeline_batch& batch, db_driver driver, bool started_outside_transaction, bool failed);
 
-    const std::size_t slot_;
+    db_connection_lease& connection_;
     const db_transaction_recovery recovery_;
     db_write_set* const pending_;
     db_write_set& committed_;
-
-private:
-    template <typename driver_type>
-    friend class db_pool;
-
-    lease_state state_{lease_state::unclaimed};
+    bool retain_on_failure_{true};
 };
 
 [[nodiscard]] bool is_ambiguous_db_commit_failure(const std::exception_ptr& failure) noexcept;
@@ -357,19 +342,17 @@ public:
     task<db_exec_result> execute(std::string sql, std::vector<db_value> params, operation_options options, std::optional<db_statement_policy> policy = std::nullopt, request_io_metrics* io_metrics = nullptr, db_statement_commit* commit = nullptr);
     task<std::vector<db_pipeline_result>> execute_pipeline(db_pipeline_batch& batch, operation_options options, request_io_metrics* io_metrics = nullptr);
     task<db_stream_result> stream(std::string sql, std::vector<db_value> params, operation_options options, std::optional<db_statement_policy> policy = std::nullopt);
-    task<std::optional<db_row>> read_stream_row(std::size_t slot, db_rows_storage& row_storage, const operation_options& options);
-    task<void> close_stream(std::size_t slot, const operation_options& options);
-    void abort_stream(std::size_t slot) noexcept;
+    task<std::optional<db_row>> read_stream_row(db_connection_lease& connection, db_rows_storage& row_storage, const operation_options& options);
+    task<void> close_stream(db_connection_lease& connection, const operation_options& options);
     task<db_rows> query_on_transaction_slot(db_transaction_statement& transaction, prepared_db_statement statement, const operation_options& options, std::optional<db_statement_policy> policy = std::nullopt);
     task<db_exec_result> execute_on_transaction_slot(db_transaction_statement& transaction, prepared_db_statement statement, const operation_options& options, std::optional<db_statement_policy> policy = std::nullopt);
     task<std::vector<db_pipeline_result>> execute_pipeline_on_transaction_slot(db_transaction_statement& transaction, db_pipeline_batch& batch, const operation_options& options);
     // A missing transaction plan pins the same exclusive slot without BEGIN.
     task<std::shared_ptr<db_transaction_state>> begin_lease(operation_options options, std::optional<db_transaction_options> transaction, db_query_cache_state* cache);
     [[nodiscard]] operation_abort_guard watch_session_stop(db_transaction_state& state);
-    task<void> commit_transaction(std::size_t slot, const operation_options& options);
-    task<void> rollback_transaction(std::size_t slot, const operation_options& options);
-    void schedule_transaction_rollback(std::size_t slot, db_query_cache_state* cache, db_write_set committed_writes) noexcept;
-    void abort_transaction(std::size_t slot) noexcept;
+    template <bool commit>
+    task<void> finish_transaction(db_connection_lease& connection, const operation_options& options);
+    void schedule_transaction_rollback(db_connection_lease connection, db_query_cache_state* cache, db_write_set committed_writes) noexcept;
 
     // Services for driver hooks.
     [[nodiscard]] asio::io_context& io_context() noexcept {
@@ -409,9 +392,6 @@ public:
     [[nodiscard]] typename driver_type::state_type& state() noexcept {
         return state_;
     }
-    // Audit session cleanliness before handing the lease to the next waiter.
-    void release_slot(std::size_t index) noexcept;
-    void retire_dead_idle_connection(std::size_t index) noexcept;
     task<void> connect_slot(std::size_t index, const operation_deadline& timeout);
     void close_slot(std::size_t index) noexcept;
     task<db_resolved_addresses_type> resolve_host(std::size_t index, const operation_deadline& deadline);
@@ -466,31 +446,9 @@ public:
     [[nodiscard]] db_error closing_error() const;
 
 private:
-    class lease_acquire final {
-    public:
-        lease_acquire(db_pool& pool, const operation_deadline& timeout, const stop_token& stop) :
-            pool_(pool),
-            acquire_(pool.state_.acquire(timeout, stop)) {}
-        lease_acquire(const lease_acquire&) = delete;
-        lease_acquire& operator=(const lease_acquire&) = delete;
-        void operator&() const = delete;
-
-        [[nodiscard]] bool await_ready() {
-            return acquire_.await_ready();
-        }
-        [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
-            return acquire_.await_suspend(continuation);
-        }
-        [[nodiscard]] std::size_t await_resume() {
-            const auto index = acquire_.await_resume();
-            pool_.retire_dead_idle_connection(index);
-            return index;
-        }
-
-    private:
-        db_pool& pool_;
-        slot_pool::acquire_awaiter acquire_;
-    };
+    friend class db_connection_lease;
+    void retire_dead_idle_connection(std::size_t index) noexcept;
+    void retire_slot(pool_lease grant, db_connection_lease::outcome result) noexcept;
 
     class contiguous_slots final {
     public:
@@ -530,14 +488,11 @@ private:
     }
     task<void> ensure_tls_prepared(std::size_t index, const operation_deadline& deadline);
     void wake_tls_waiters() noexcept;
-    task<void> rollback_cleanup_task(std::size_t index, db_query_cache_state* cache, db_write_set& pending_invalidation);
+    task<void> rollback_cleanup_task(db_connection_lease connection, db_query_cache_state* cache, db_write_set& pending_invalidation);
 
     class transaction_operation;
     template <typename result_type, bool exec_statement>
     task<result_type> run_on_transaction_slot(db_transaction_statement& transaction, prepared_db_statement statement, const operation_options& options, db_statement_policy policy);
-    template <bool commit>
-    task<void> finish_transaction(std::size_t index, const operation_options& options);
-    task<void> retire_failed_transaction_slot(std::size_t index, const operation_deadline& timeout, const std::exception_ptr& failure);
     task<void> open_slot(std::size_t index, const operation_deadline& timeout);
     void start_lease(std::size_t index, const operation_deadline& outer = {});
     void enter_lease_operation(std::size_t index);
@@ -546,12 +501,6 @@ private:
     [[nodiscard]] operation_deadline lease_operation_timeout(std::size_t index, const operation_deadline& timeout) const noexcept;
     void expire_idle_lease(std::size_t index) noexcept;
     [[nodiscard]] db_error lease_timed_out() const;
-    enum class stream_retirement : bool {
-        close_connection,
-        drained_server_error,
-    };
-    void fail_stream(std::size_t index, slot_pool::cancellation_guard& cancellation, stream_retirement retirement = stream_retirement::close_connection) noexcept;
-    void require_slot_index(std::size_t index) const noexcept;
 
     asio::io_context& io_context_;
     db_config_storage config_;

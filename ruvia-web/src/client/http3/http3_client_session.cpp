@@ -952,7 +952,6 @@ task<void> http3_client_connection::session::ensure_connected(std::string_view h
     if (!slot.has_value()) {
         throw_http_client_wait_failure(slot.status(), "HTTP/3 connection admission");
     }
-    const pool_lease_guard held(connect_slots_, slot.value());
     if (*abandoned) {
         throw http_client_error(std::make_error_code(std::errc::operation_canceled), "HTTP/3 response abandoned");
     }

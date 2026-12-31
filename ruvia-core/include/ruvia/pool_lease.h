@@ -21,6 +21,33 @@
 namespace ruvia {
 
 class pool_lease_acquire_operation;
+class pool_lease_scheduler;
+
+// The index identifies a resource; only this handle can return it. The
+// scheduler must outlive the grant, which is retired on its bound worker.
+class pool_lease final {
+public:
+    pool_lease(const pool_lease&) = delete;
+    pool_lease& operator=(const pool_lease&) = delete;
+    pool_lease(pool_lease&& other) noexcept;
+    pool_lease& operator=(pool_lease&& other) noexcept;
+    ~pool_lease();
+
+    [[nodiscard]] bool valid() const noexcept {
+        return owner_ != nullptr;
+    }
+    [[nodiscard]] std::size_t slot() const;
+    void release() noexcept;
+
+private:
+    friend class pool_lease_scheduler;
+    pool_lease(pool_lease_scheduler& owner, std::size_t slot) noexcept :
+        owner_(&owner),
+        slot_(slot) {}
+
+    pool_lease_scheduler* owner_;
+    std::size_t slot_;
+};
 
 template <typename waiter_type>
 class intrusive_waiter_fifo;
@@ -42,7 +69,7 @@ public:
     [[nodiscard]] std::optional<wait_status> ended() const noexcept {
         return ops_->ended_(*this);
     }
-    void resolve(wait_result<std::size_t> result) noexcept {
+    void resolve(wait_result<pool_lease> result) noexcept {
         ops_->resolve_(*this, std::move(result));
     }
 
@@ -57,7 +84,7 @@ protected:
 private:
     struct operations_type final {
         std::optional<wait_status> (*ended_)(const pool_lease_waiter&) noexcept;
-        void (*resolve_)(pool_lease_waiter&, wait_result<std::size_t>) noexcept;
+        void (*resolve_)(pool_lease_waiter&, wait_result<pool_lease>) noexcept;
     };
 
     template <typename waiter_type>
@@ -65,7 +92,7 @@ private:
         [](const pool_lease_waiter& node) noexcept {
         return static_cast<const waiter_type&>(node).wait_ended();
     },
-        [](pool_lease_waiter& node, wait_result<std::size_t> result) noexcept {
+        [](pool_lease_waiter& node, wait_result<pool_lease> result) noexcept {
         static_cast<waiter_type&>(node).resolve(std::move(result));
     }
     };
@@ -97,11 +124,8 @@ public:
 
     [[nodiscard]] pool_lease_acquire_operation acquire(operation_options options = {}) & noexcept RUVIA_LIFETIMEBOUND;
     pool_lease_acquire_operation acquire(operation_options = {}) && = delete;
-    [[nodiscard]] std::optional<std::size_t> try_acquire() noexcept;
-
-    // Commits the slot to the first queued waiter whose deadline has not
-    // passed, or returns it to the free list. Waiter resumption is deferred.
-    void release(std::size_t slot) noexcept;
+    [[nodiscard]] std::optional<pool_lease> try_acquire() & RUVIA_LIFETIMEBOUND;
+    std::optional<pool_lease> try_acquire() && = delete;
     [[nodiscard]] bool close() noexcept;
     [[nodiscard]] bool closed() const noexcept;
     [[nodiscard]] std::size_t leased_count() const noexcept {
@@ -109,25 +133,25 @@ public:
     }
 
 private:
+    friend class pool_lease;
     friend class pool_lease_acquire_operation;
     friend struct detail::pool_lease_access;
 
     struct waiter_state_type;
     static constexpr std::size_t no_free_slot = static_cast<std::size_t>(-1);
-    static constexpr std::size_t slot_leased = static_cast<std::size_t>(-2);
 
     [[nodiscard]] std::size_t& slot_link(std::size_t slot) noexcept {
         return slot == 0 ? first_link_ : remaining_links_[slot - 1];
     }
-    [[nodiscard]] std::optional<std::size_t> take_free_slot() noexcept;
+    [[nodiscard]] std::optional<pool_lease> take_free_slot() noexcept;
+    void release(std::size_t slot) noexcept;
     [[nodiscard]] bool prepare_waiters();
 
     worker_ref worker_;
     // The one-slot connection lanes need neither an array nor a queue until contended.
-    std::size_t slot_count_;
+    std::size_t free_head_;
     std::size_t first_link_{no_free_slot};
     std::unique_ptr<std::size_t[]> remaining_links_;
-    std::size_t free_head_;
     std::shared_ptr<waiter_state_type> waiter_state_;
     std::atomic<std::size_t> reserved_acquires_{0};
     std::size_t leased_count_{0};
@@ -147,7 +171,7 @@ public:
 
     [[nodiscard]] bool await_ready();
     [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation);
-    [[nodiscard]] wait_result<std::size_t> await_resume() noexcept;
+    [[nodiscard]] wait_result<pool_lease> await_resume() noexcept;
     void set_on_leave(void (*callback)(void*) noexcept, void* context) noexcept {
         on_leave_ = callback;
         on_leave_context_ = context;
@@ -180,14 +204,14 @@ private:
     [[nodiscard]] std::optional<wait_status> wait_ended() const noexcept {
         return bounds_.ended();
     }
-    void resolve(wait_result<std::size_t> result_value) noexcept;
+    void resolve(wait_result<pool_lease> result_value) noexcept;
     void on_end(wait_status status) noexcept;
 
     wait_bounds bounds_;
     pool_lease_scheduler* owner_;
     void (*on_leave_)(void*) noexcept {nullptr};
     void* on_leave_context_{nullptr};
-    suspend_race_state<wait_result<std::size_t>> completion_;
+    suspend_race_state<wait_result<pool_lease>> completion_;
     std::uint64_t waiter_id_{0};
     // Last so callback unregistration completes before anything it touches
     // begins destruction.
@@ -214,12 +238,6 @@ struct pool_lease_access final {
         }
         (void)remove(scheduler, *head);
         return static_cast<waiter_type*>(head);
-    }
-
-    static void require_leased(pool_lease_scheduler& scheduler, std::size_t slot) noexcept {
-        if (slot >= scheduler.slot_count_ || scheduler.slot_link(slot) != pool_lease_scheduler::slot_leased) {
-            std::terminate();
-        }
     }
 
 private:

@@ -51,13 +51,13 @@ template <typename savepoint_scope_type, typename guard_type>
 [[nodiscard]] transaction_linked_options admit_transaction_operation(const savepoint_scope_type* savepoint_scope, guard_type& operation, operation_options overrides, const stop_token& request_stop, bool recovering_savepoint = false) {
     const auto& base_options = operation.lease().options_;
     if (base_options.stop_token_.stop_requested() || request_stop.stop_requested() || overrides.stop_token_.stop_requested()) {
-        const auto driver = detail::db_pool_driver(operation.lease().client_);
+        const auto driver = detail::db_pool_driver(operation.lease().connection_.pool());
         operation.finish_active();
         throw db_error(backend_error_code::cancelled, driver, "database operation cancelled");
     }
     for (const auto* scope = savepoint_scope; scope != nullptr; scope = scope->parent_) {
         if (scope->stop_token_.stop_requested()) {
-            const auto driver = detail::db_pool_driver(operation.lease().client_);
+            const auto driver = detail::db_pool_driver(operation.lease().connection_.pool());
             operation.finish_active();
             throw db_error(backend_error_code::cancelled, driver, "database operation cancelled");
         }
@@ -71,7 +71,7 @@ template <typename savepoint_scope_type, typename guard_type>
         }
     }
     if (expired) {
-        const auto driver = detail::db_pool_driver(operation.lease().client_);
+        const auto driver = detail::db_pool_driver(operation.lease().connection_.pool());
         operation.finish_active();
         throw db_error(backend_error_code::timeout, driver, "database operation timed out");
     }
@@ -115,7 +115,6 @@ template <typename savepoint_scope_type, typename guard_type>
     } catch (...) {
         auto* cache = operation.lease().cache_;
         auto committed = std::move(operation.lease().committed_writes_);
-        operation.lease().abort();
         operation.finish_failed();
         if (cache != nullptr && !committed.empty()) {
             cache->schedule_invalidate_writes(std::move(committed));
@@ -158,66 +157,13 @@ void apply_savepoint_transition(std::vector<std::string>& savepoints, std::strin
     }
 }
 
-enum class unclaimed_failure_settlement : bool {
-    keep_active,
-    retire_lease,
-};
-
-// No I/O or lease mutation during classification. A retained lease cannot
-// publish even earlier implicit commits until it is eventually retired.
-enum class lease_action : std::uint8_t { retain,
-    abort,
-    returned };
-struct transaction_settlement final {
-    lease_action lease_;
-    bool include_pending_{false};
-};
-
-[[nodiscard]] constexpr transaction_settlement statement_settlement(detail::db_transaction_statement::lease_state state, bool failed, unclaimed_failure_settlement on_unclaimed) noexcept {
-    if (!failed) {
-        return {lease_action::retain};
-    }
-    using lease_state = detail::db_transaction_statement::lease_state;
-    switch (state) {
-        case lease_state::unclaimed:
-            return {on_unclaimed == unclaimed_failure_settlement::keep_active ? lease_action::retain : lease_action::abort};
-        case lease_state::retained:
-            return {lease_action::retain};
-        case lease_state::delivered:
-            // The server succeeded, but local result processing failed.
-            return {lease_action::abort};
-        case lease_state::returned:
-            return {lease_action::returned};
-        case lease_state::in_pool:
-            break;
-    }
-    std::terminate();
-}
-
-[[nodiscard]] transaction_settlement finish_settlement(bool commit, bool started, const std::exception_ptr& failure) noexcept {
-    // Once started, the pool owns release on every exit. Only a successful
-    // or indeterminate COMMIT can have made the still-pending writes durable.
-    if (!started) {
-        return {lease_action::abort};
-    }
-    return {lease_action::returned, commit && (!failure || detail::is_ambiguous_db_commit_failure(failure))};
-}
-
-std::optional<task<void>> apply_settlement(auto& operation, transaction_settlement decision, request_io_metrics* io_metrics, std::exception_ptr failure, const char* context = "invalidating cache after failed transaction statement") {
-    if (decision.lease_ == lease_action::retain) {
-        operation.finish_active();
-        if (failure) {
-            std::rethrow_exception(failure);
-        }
-        return std::nullopt;
-    }
+// Destroy the connection owner before starting any remote invalidation.
+// Pending writes become durable only after a successful or ambiguous COMMIT.
+std::optional<task<void>> retire_transaction(auto& operation, request_io_metrics* io_metrics, std::exception_ptr failure, const char* context = "invalidating cache after failed transaction statement", bool include_pending = false) {
     auto& lease = operation.lease();
-    if (decision.lease_ == lease_action::abort) {
-        lease.abort();
-    }
     auto* cache = lease.cache_;
     auto committed = std::move(lease.committed_writes_);
-    auto pending = decision.include_pending_ ? std::move(lease.writes_) : detail::db_write_set{};
+    auto pending = include_pending ? std::move(lease.writes_) : detail::db_write_set{};
     if (failure) {
         operation.finish_failed();
     } else {
@@ -237,46 +183,37 @@ std::optional<task<void>> apply_settlement(auto& operation, transaction_settleme
     return detail::settle_db_writes(cache, committed, io_metrics, std::move(failure), context);
 }
 
-std::optional<task<void>> settle_transaction_statement(
-    auto& operation,
-    const detail::db_transaction_statement& transaction,
-    request_io_metrics* io_metrics,
-    std::exception_ptr failure,
-    unclaimed_failure_settlement on_unclaimed = unclaimed_failure_settlement::keep_active) {
-    const auto decision = statement_settlement(transaction.state(), failure != nullptr, on_unclaimed);
-    return apply_settlement(operation, decision, io_metrics, std::move(failure));
+std::optional<task<void>> settle_transaction_statement(auto& operation, const detail::db_transaction_statement& transaction, request_io_metrics* io_metrics, std::exception_ptr failure) {
+    if (failure && !transaction.retain_on_failure_) {
+        return retire_transaction(operation, io_metrics, std::move(failure));
+    }
+    operation.finish_active();
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+    return std::nullopt;
 }
 
 detail::db_transaction_statement transaction_statement(auto& lease, bool track = true) {
     const auto recovery = lease.session_mode_
         ? detail::db_transaction_recovery::session_keep_alive
         : (lease.savepoints_.empty() ? detail::db_transaction_recovery::retire_lease : detail::db_transaction_recovery::recover_at_savepoint);
-    return {lease.slot_, recovery, lease.cache_ && track ? &lease.writes_ : nullptr, lease.committed_writes_};
+    return {lease.connection_, recovery, lease.cache_ && track ? &lease.writes_ : nullptr, lease.committed_writes_};
 }
 
 }  // namespace
 
-void detail::db_transaction_state::lease_type::abort() noexcept {
-    visit_db_pool<db_pool_missing::ignore>(client_, [&](auto& client) noexcept {
-        client.abort_transaction(slot_);
-    });
-}
-
-void detail::db_transaction_state::lease_type::schedule_rollback_cleanup() noexcept {
-    visit_db_pool<db_pool_missing::ignore>(client_, [&](auto& client) noexcept {
-        client.schedule_transaction_rollback(slot_, cache_, std::move(committed_writes_));
-    });
-}
-
 void detail::db_transaction_state::reset() noexcept {
     if (auto active = operation_.release_active()) {
         if (active->session_mode_) {
-            active->abort();
+            active->connection_.finish(db_connection_lease::outcome::discard);
             if (active->cache_ != nullptr && !active->committed_writes_.empty()) {
                 active->cache_->schedule_invalidate_writes(std::move(active->committed_writes_));
             }
         } else {
-            active->schedule_rollback_cleanup();
+            visit_db_pool(active->connection_.pool(), [&active](auto& pool) noexcept {
+                pool.schedule_transaction_rollback(std::move(active->connection_), active->cache_, std::move(active->committed_writes_));
+            });
         }
     }
     request_stop_ = {};
@@ -292,12 +229,12 @@ void detail::db_transaction_state::require_active() const {
 }
 
 db_driver detail::db_transaction_state::query_driver() const {
-    return db_pool_driver(operation_.preparation_payload().client_);
+    return db_pool_driver(operation_.preparation_payload().connection_.pool());
 }
 
 template <bool with_count>
 task<detail::db_query_result<with_count>> detail::db_transaction_state::prepare_query(const db_query& query, const db_query* count, db_statement_policy policy, operation_options options) {
-    const db_query_backend backend{operation_.preparation_payload().client_, io_metrics_};
+    const db_query_backend backend{operation_.preparation_payload().connection_.pool(), io_metrics_};
     auto plan = db_query_plan::prepare(query, count, backend);
     return query_plan_prepared<with_count>(*this, std::move(plan), backend, operation_guard_type(operation_), std::move(options), policy);
 }
@@ -316,6 +253,8 @@ task<detail::db_query_result<with_count>> detail::db_transaction_state::query_pl
     operation.start();
     auto linked = admit_transaction_operation(state.active_savepoint_scope_, operation, std::move(options), state.request_stop_);
     auto transaction = transaction_statement(operation.lease());
+    // A failed plan is terminal even if its deadline precedes the first command.
+    transaction.retain_on_failure_ = false;
     std::optional<detail::db_query_result<with_count>> result;
     std::exception_ptr failure;
     try {
@@ -323,7 +262,7 @@ task<detail::db_query_result<with_count>> detail::db_transaction_state::query_pl
     } catch (...) {
         failure = std::current_exception();
     }
-    if (auto cleanup = settle_transaction_statement(operation, transaction, backend.io_metrics_, failure, unclaimed_failure_settlement::retire_lease)) {
+    if (auto cleanup = settle_transaction_statement(operation, transaction, backend.io_metrics_, std::move(failure))) {
         co_await std::move(*cleanup);
     }
     co_return std::move(*result);
@@ -352,7 +291,7 @@ task<result_type> detail::db_transaction_state::statement_task(db_transaction_st
             auto driver = db_driver::unspecified;
             std::optional<operation_options> savepoint_budget;
             if (sp_op != savepoint_op::none) {
-                driver = detail::db_pool_driver(lease_value.client_);
+                driver = detail::db_pool_driver(lease_value.connection_.pool());
                 if (driver == db_driver::mariadb && (sp_op == savepoint_op::create || transaction.recovery_ == detail::db_transaction_recovery::recover_at_savepoint)) {
                     if (std::ranges::any_of(savepoint_name, [](unsigned char ch) {
                         return ch >= 0x80;
@@ -361,7 +300,7 @@ task<result_type> detail::db_transaction_state::statement_task(db_transaction_st
                         std::vector<db_value> key_params;
                         key_params.emplace_back(std::string_view(savepoint_name));
                         savepoint_budget.emplace(detail::db_remaining_options(linked.options(), deadline));
-                        const auto keys = co_await detail::visit_db_pool(lease_value.client_, [&](auto& client) {
+                        const auto keys = co_await detail::visit_db_pool(lease_value.connection_.pool(), [&](auto& client) {
                             return client.query_on_transaction_slot(transaction, {std::string(maria_savepoint_key_sql), std::move(key_params)}, *savepoint_budget, db_statement_policy::unnamed_one_shot);
                         });
                         const auto key = detail::db_result_access::single_field(keys).raw_text();
@@ -385,7 +324,7 @@ task<result_type> detail::db_transaction_state::statement_task(db_transaction_st
                     }
                 }
             }
-            auto result_value = co_await detail::visit_db_pool(lease_value.client_, [&](auto& client) {
+            auto result_value = co_await detail::visit_db_pool(lease_value.connection_.pool(), [&](auto& client) {
                 return client.execute_on_transaction_slot(transaction, std::move(statement), savepoint_budget ? *savepoint_budget : linked.options(), policy);
             });
             if (sp_op != savepoint_op::none) {
@@ -395,7 +334,7 @@ task<result_type> detail::db_transaction_state::statement_task(db_transaction_st
                 result.emplace(std::move(result_value));
             }
         } else {
-            auto rows = co_await detail::visit_db_pool(lease_value.client_, [&](auto& client) {
+            auto rows = co_await detail::visit_db_pool(lease_value.connection_.pool(), [&](auto& client) {
                 return client.query_on_transaction_slot(transaction, std::move(statement), linked.options(), policy);
             });
             if constexpr (std::is_same_v<result_type, bool>) {
@@ -429,16 +368,16 @@ task<void> detail::db_transaction_state::finish_task(db_transaction_state& state
     std::exception_ptr failure;
     bool finish_started = false;
     try {
-        auto finish = detail::visit_db_pool(lease_value.client_, [&](auto& client) {
-            return commit_lease ? client.commit_transaction(lease_value.slot_, linked.options()) : client.rollback_transaction(lease_value.slot_, linked.options());
+        auto finish = detail::visit_db_pool(lease_value.connection_.pool(), [&](auto& client) {
+            return client.template finish_transaction<commit_lease>(lease_value.connection_, linked.options());
         });
         finish_started = true;
         co_await std::move(finish);
     } catch (...) {
         failure = std::current_exception();
     }
-    const auto decision = finish_settlement(commit_lease, finish_started, failure);
-    if (auto cleanup = apply_settlement(operation, decision, io_metrics, std::move(failure), "invalidating cache after failed transaction finish")) {
+    const bool include_pending = commit_lease && finish_started && (!failure || is_ambiguous_db_commit_failure(failure));
+    if (auto cleanup = retire_transaction(operation, io_metrics, std::move(failure), "invalidating cache after failed transaction finish", include_pending)) {
         co_await std::move(*cleanup);
     }
 }
@@ -465,7 +404,7 @@ task<std::vector<db_pipeline_result>> db_pipeline::flush_transaction_task(std::w
     std::vector<db_pipeline_result> results;
     std::exception_ptr failure;
     try {
-        results = co_await detail::visit_db_pool(lease_value.client_, [&](auto& client) {
+        results = co_await detail::visit_db_pool(lease_value.connection_.pool(), [&](auto& client) {
             return client.execute_pipeline_on_transaction_slot(transaction, batch, linked.options());
         });
     } catch (...) {
@@ -495,8 +434,8 @@ void detail::db_transaction_state::cancel_idle_session() noexcept {
     // A running command already has its own worker-bound cancellation guard.
     if (operation_.active()) {
         const auto& lease = operation_.preparation_payload();
-        visit_db_pool<db_pool_missing::ignore>(lease.client_, [&](auto& pool) noexcept {
-            pool.close_slot(lease.slot_);
+        visit_db_pool(lease.connection_.pool(), [&lease](auto& pool) noexcept {
+            pool.close_slot(lease.connection_.slot());
         });
     }
 }
@@ -513,7 +452,7 @@ std::optional<task<void>> detail::db_transaction_state::finish_session(std::exce
     operation.start();
     // Closing never commits pending writes. The driver already accounted for
     // every confirmed or ambiguous autocommit, including delivery failures.
-    return apply_settlement(operation, {lease_action::abort}, io_metrics_, std::move(failure), "invalidating cache after database session");
+    return retire_transaction(operation, io_metrics_, std::move(failure), "invalidating cache after database session");
 }
 
 task<void> detail::db_transaction_state::recover_savepoint(std::string_view name) {
@@ -523,12 +462,12 @@ task<void> detail::db_transaction_state::recover_savepoint(std::string_view name
 
 std::optional<task<void>> detail::db_transaction_state::retire_after_savepoint_failure(operation_guard_type& operation, std::exception_ptr failure) {
     operation.start();
-    return apply_settlement(operation, {lease_action::abort}, io_metrics_, std::move(failure));
+    return retire_transaction(operation, io_metrics_, std::move(failure));
 }
 
 task<void> detail::db_transaction_state::run_identifier_command(std::string_view prefix, std::string_view name, operation_options options, savepoint_op sp_op, statement_context context) {
     const auto& lease_value = operation_.preparation_payload();
-    const auto& policy = detail::sql_dialect_policy(detail::db_pool_driver(lease_value.client_));
+    const auto& policy = detail::sql_dialect_policy(detail::db_pool_driver(lease_value.connection_.pool()));
     // Internal scoped commands use the owned name validated by in_savepoint().
     if (context == statement_context::direct) {
         detail::validate_db_identifier(name, policy);

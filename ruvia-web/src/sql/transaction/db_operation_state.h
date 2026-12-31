@@ -65,8 +65,7 @@ public:
     }
 
     void reset() noexcept {
-        if (auto* open = releasable()) {
-            open->payload_.abort();
+        if (releasable() != nullptr) {
             state_.template emplace<closed_type>();
         }
     }

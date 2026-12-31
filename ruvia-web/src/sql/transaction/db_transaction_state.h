@@ -16,6 +16,7 @@
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
+#include "sql/execution/db_connection_lease.h"
 #include "sql/query/db_query_plan.h"
 #include "sql/transaction/db_operation_state.h"
 
@@ -39,18 +40,13 @@ public:
     };
 
     struct lease_type final {
-        lease_type(detail::db_pool_ref_type client, std::size_t slot, operation_options options, detail::db_query_cache_state* cache, bool session_mode) noexcept :
-            client_(client),
-            slot_(slot),
+        lease_type(db_connection_lease connection, operation_options options, detail::db_query_cache_state* cache, bool session_mode) noexcept :
+            connection_(std::move(connection)),
             options_(std::move(options)),
             cache_(cache),
             session_mode_(session_mode) {}
 
-        void abort() noexcept;
-        void schedule_rollback_cleanup() noexcept;
-
-        detail::db_pool_ref_type client_;
-        std::size_t slot_;
+        db_connection_lease connection_;
         operation_options options_;
         std::vector<std::string> savepoints_{};
         detail::db_write_set writes_;

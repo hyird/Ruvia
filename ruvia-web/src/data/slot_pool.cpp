@@ -24,10 +24,10 @@ slot_pool::~slot_pool() {
     cancellation_target_->detach(*this);
 }
 
-std::size_t slot_pool::acquire_awaiter::await_resume() {
-    const auto result = acquire_.await_resume();
+pool_lease slot_pool::acquire_awaiter::await_resume() {
+    auto result = acquire_.await_resume();
     if (result.has_value()) {
-        return result.value();
+        return std::move(result).take_value();
     }
     pool_.ops_.throw_acquire_failure_(pool_.owner_, result.status());
     throw std::logic_error("slot pool policy returned from throw_acquire_failure");

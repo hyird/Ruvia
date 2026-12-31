@@ -138,7 +138,7 @@ flowchart LR
 | `ruvia/operation_abort.h` | 可中断 I/O 操作构件 | `linked_operation_starter`、`start_linked_operation`、`bound_operation_options`、`make_operation_link`、`operation_abort_source`、`operation_abort_cause`、`operation_abort_guard`、`operation_steps` | [6.7](#api-operation-abort-h) |
 | `ruvia/wait_result.h` | 等待结果 | `wait_status`、`wait_result` | [7.1](#api-wait-result-h) |
 | `ruvia/worker_signal.h` | 同 Worker 通知 | `worker_signal`、`worker_signal::wait_operation` | [7.2](#api-worker-signal-h) |
-| `ruvia/pool_lease.h` | 槽位租约 | `pool_lease_scheduler`、`pool_lease_acquire_operation` | [7.3](#api-pool-lease-h) |
+| `ruvia/pool_lease.h` | 槽位租约 | `pool_lease`、`pool_lease_scheduler`、`pool_lease_acquire_operation` | [7.3](#api-pool-lease-h) |
 | `ruvia/worker_wait.h` | 等待原语构件 | `worker_shutdown_registered`、`make_worker_wait_state`、`intrusive_waiter_fifo` | [7.4](#api-worker-wait-h) |
 | `ruvia/suspend_race.h` | 挂起竞争裁决 | `suspend_race_value`、`suspend_race_state` | [7.5](#api-suspend-race-h) |
 | `ruvia/worker_channel.h` | 跨线程 / 跨 Worker 通道 | `channel_send_status`、`worker_channel`、`worker_channel_sender`、`worker_wakeup`、`worker_oneshot`、`make_worker_oneshot` | [7.6](#api-worker-channel-h) |
@@ -169,9 +169,9 @@ flowchart LR
 - **单线程单 Worker**：一个线程不能同时运行两个 Ruvia Worker，否则抛 `std::logic_error`。
 - **Worker 亲和与校验时机切分**：
   - **构造期预检**：`task_group`、`capability_scope`、`worker_signal`、`pool_lease_scheduler` 在构造时仅校验 `worker_ref.valid()`（空句柄同步抛 `std::invalid_argument`），可在非绑定线程预构造；非空 `task_group`、`capability_scope` 或仍链入作用域的 `capability_link` / 冷 `task` 在非绑定 Worker 线程关闭或析构触发 `std::terminate()`。
-  - **调用期同步校验 `worker.is_current()`（异线程立即同步抛 `std::logic_error`）**：创建冷等待物的 `task_group::join()`、`worker_signal::wait()`（二者在 `await_ready()` 再次校验），以及同步亲和入口 `task_group::spawn`、`capability_scope::attach`、`capability_link` / `capability_registration` 有参构造与 `bind`、`worker_signal::notify`、`worker_timer_registration::schedule`、`wait_bounds::start`、`worker_cancellation_target::next_operation_id`、`worker_cancellation_registration` 有参构造 / `bind`、`operation_abort_guard` 构造 / `bind`、`process_signal_watcher` 构造。
+  - **调用期同步校验 `worker.is_current()`（异线程立即同步抛 `std::logic_error`）**：创建冷等待物的 `task_group::join()`、`worker_signal::wait()`（二者在 `await_ready()` 再次校验），以及同步亲和入口 `pool_lease_scheduler::try_acquire`、`task_group::spawn`、`capability_scope::attach`、`capability_link` / `capability_registration` 有参构造与 `bind`、`worker_signal::notify`、`worker_timer_registration::schedule`、`wait_bounds::start`、`worker_cancellation_target::next_operation_id`、`worker_cancellation_registration` 有参构造 / `bind`、`operation_abort_guard` 构造 / `bind`、`process_signal_watcher` 构造。
   - **`co_await` 启动期校验（创建冷等待物或冷 `task` 时不检亲和，推迟至 `await_ready` / `await_suspend` / 协程体首部抛 `std::logic_error`）**：`capability_scope::close_and_join()`、`yield`、`run_task_group`、`when_all`、`when_any`、`sleep_for` / `sleep_until`、`pool_lease_scheduler::acquire`、`async_semaphore::acquire`、`run_blocking` / `run_blocking_joined`、`worker_runtime::async_join`、`async_asio(worker, initiate)`，以及经 `capability_scope::attach` 绑定的冷 `task<T>`。
-  - **单 Worker 无锁同步成员（跨线程并发调用无运行时检查、属数据竞争 UB）**：`pool_lease_scheduler` 的 `try_acquire()`、`release()`、`close()`、`closed()`、`leased_count()`，以及 `task_group` 的 `size()`、`empty()` 与停止控制。
+  - **单 Worker 无锁同步成员（跨线程并发调用无运行时检查、属数据竞争 UB）**：`pool_lease_scheduler` 的 `close()`、`closed()`、`leased_count()`，以及 `task_group` 的 `size()`、`empty()` 与停止控制。有效 `pool_lease` 只能在绑定 Worker 上归还，包括析构和移动赋值归还被覆盖的租约；违约触发 `std::terminate()`。
 - **跨线程安全入口**：`worker_ref` 的投递与延迟/侵入式完成方法、`event_loop_ref` 的提交/上报/清理/停机注册、`stop_source::request_stop`、`async_semaphore` 的获取、查询与关闭、`blocking_pool::post`、`worker_pool::request_stop`、`event_loop_attachment::request_stop`，以及非 Worker 线程上的 `root_task::wait` / `wait_for` / `take_value`。
 - **跨线程数据**：只传独立所有权数据或不可变快照；不得把 Worker 局部状态的引用交给其他线程。
 - **停止回调线程**：停止回调在请求停止的线程执行；影响 Worker 状态时只投递操作 id / 代际，由 Worker 自行校验（见 [`worker_cancellation.h`](#api-worker-cancellation-h)）。
@@ -206,7 +206,7 @@ flowchart LR
 
 | 事件源 | 唤醒方式 |
 | --- | --- |
-| `pool_lease_scheduler::release` / `close` | 在调用返回前提交槽位或 `closed`，协程经完成通道在后续轮次恢复 |
+| `pool_lease::release` / `pool_lease_scheduler::close` | 在调用返回前提交租约或 `closed`，协程经完成通道在后续轮次恢复 |
 | `async_semaphore::permit::release` / `async_semaphore::close` | 在调用返回前提交许可或 `closed`，挂起者在各自 Worker 的后续轮次恢复 |
 | `worker_signal::notify` | 摘下全部等待者，按 FIFO 顺序经完成通道在后续轮次恢复 |
 | `task_group` 子任务完成 | 在后续轮次结算失败、回收帧；最后一个子任务结算后，另行投递已挂起的 `join`。若外部循环已解除挂载，则在当前的子任务结算轮次完成 `join` |
@@ -234,7 +234,7 @@ flowchart LR
 | `asio_context(loop)` / `asio_context(runtime)` | 循环或 `worker_runtime` 底层 `asio::io_context` 引用 | `asio_context(event_loop_ref&&)`、`asio_context(const event_loop_ref&&)`、`asio_context(worker_runtime&&)` |
 | `capability_link::bind` / `capability_registration::bind` | `capability_scope` 与宿主对象 | `bind(...) &&` |
 | `worker_group::add(worker_runtime&)` | 成员 `worker_runtime`，覆盖组寿命 | — |
-| `pool_lease_acquire_operation` | 所属调度器，以及 `set_on_leave<fn>(target)` 的左值 `target` | `acquire(...) &&`、`set_on_leave<fn>(target&&)` |
+| `pool_lease`、`pool_lease_acquire_operation` | 所属调度器；等待物还借用 `set_on_leave<fn>(target)` 的左值 `target` | `try_acquire() &&`、`acquire(...) &&`、`set_on_leave<fn>(target&&)` |
 | `event_loop_ref::worker() const&` | 返回循环内部端点的引用 | `worker() const&& = delete` |
 | `linked_operation_options::options()` | 返回内部选项的引用 | `options() const&&` |
 | `worker_cancellation_registration` | `shared_ptr` 所指目标与 `identity` 槽位 | 以 `shared_ptr&&` / `const shared_ptr&&` 构造或 `bind`，以及 `bind(...) &&` |
@@ -271,7 +271,7 @@ flowchart LR
 | `root_task<T>` | `take_value() &&` 返回 `T` | 重抛；已准入但因停机未运行时为 `event_loop_submit_rejected(stopping)` | 放弃后循环继续运行 | 共享状态由句柄与循环共同持有，`take_value()` 提取后释放值 |
 | `task_group` | `join` 正常返回 | 重抛首个子任务失败，其余不等价失败上报 | 首个失败自动 `request_stop()` | 子任务帧在结算轮次回收，先于 `join` 恢复 |
 | `sleep_operation` | `elapsed` | 误用抛 `std::logic_error` | `cancelled` / `worker_stopping` | 定时器注册随操作析构 |
-| `pool_lease_acquire_operation` | 槽位下标 | 误用抛 `std::logic_error` | `closed` / `cancelled` / `worker_stopping` / `timed_out` | 槽位由调用方 `release()` 归还 |
+| `pool_lease_acquire_operation` | `pool_lease` | 误用抛 `std::logic_error` | `closed` / `cancelled` / `worker_stopping` / `timed_out` | 租约析构自动归还，也可提前 `release()` |
 | `async_semaphore::acquire` | 独占 `permit` | 亲和误用抛 `std::logic_error` | `closed` / `cancelled` / `worker_stopping` / `timed_out` | 许可析构或 `release()` 自动归还 |
 | `run_blocking` | `blocking_result` 持值 | 结果 `failed()`，`value()` 重抛 | `queue_full` / `pool_stopped` / `worker_stopping` / `cancelled` / `timed_out` / `unavailable` | 迟到结果在池线程上丢弃 |
 | `worker_signal` 等待 | 返回 | 误用抛 `std::logic_error` | 无取消；必须由 `notify()` 完成 | 信号析构前所有等待必须完成 |
@@ -1397,6 +1397,18 @@ int first_value() {
 
 源码：[../ruvia-core/include/ruvia/pool_lease.h](../ruvia-core/include/ruvia/pool_lease.h)。单 Worker 连接 / 槽位池的租约调度器。
 
+**`class pool_lease final`**：唯一持有一个槽位的归还权。下标只用于定位资源，不能用来归还槽位；资源的使用期不得超过租约。
+
+| 声明 | 契约 |
+| --- | --- |
+| `pool_lease(const pool_lease&) = delete;`、`pool_lease& operator=(const pool_lease&) = delete;` | 不可复制；只有调度器能签发租约 |
+| `pool_lease(pool_lease&&) noexcept;`、`pool_lease& operator=(pool_lease&&) noexcept;` | 转移归还权，移后源失效；移动赋值先接管新租约，再归还目标原有的租约 |
+| `[[nodiscard]] bool valid() const noexcept;` | 当前对象是否持有归还权 |
+| `[[nodiscard]] std::size_t slot() const;` | 返回所租槽位下标；已归还或移后源抛 `std::logic_error` |
+| `void release() noexcept;`、`~pool_lease();` | 先使自身失效，再在绑定 Worker 上归还；重复归还无操作，异线程归还有效租约触发 `std::terminate()` |
+
+`co_await` 成功后，保留 `wait_result<pool_lease>` 即可持有槽位，用 `result.value().slot()` 定位资源。要提前归还或把租约交给其他对象，用 `auto lease = std::move(result).take_value();`，不再调用 `scheduler.release(index)`。
+
 **`class pool_lease_scheduler final`**
 
 | 声明 | 契约 |
@@ -1408,15 +1420,14 @@ int first_value() {
 | `[[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;`、`const worker_ref& worker() const&& = delete;` | 借用调度器绑定的 Worker 端点 |
 | `[[nodiscard]] pool_lease_acquire_operation acquire(operation_options options = {}) & noexcept RUVIA_LIFETIMEBOUND;` | 冷获取，复制入参 |
 | `pool_lease_acquire_operation acquire(operation_options = {}) && = delete;` | 拒绝临时调度器 |
-| `[[nodiscard]] std::optional<std::size_t> try_acquire() noexcept;` | 单 Worker 无锁：在绑定 Worker 线程非阻塞尝试同步租出一个空闲槽位；已关闭或无空闲槽位时返回 `std::nullopt` |
-| `void release(std::size_t slot) noexcept;` | 单 Worker 无锁：在绑定 Worker 线程归还调用方拥有的槽位；归还未租出或越界槽位触发 `std::terminate()` |
+| `[[nodiscard]] std::optional<pool_lease> try_acquire() & RUVIA_LIFETIMEBOUND;`、`std::optional<pool_lease> try_acquire() && = delete;` | 在绑定 Worker 上非阻塞获取租约；已关闭或无空闲槽位时返回 `std::nullopt`；异线程调用抛 `std::logic_error` |
 | `[[nodiscard]] bool close() noexcept;` | 单 Worker 无锁：在绑定 Worker 线程拒绝新获取并以 `closed` 完成全部排队者；已在关闭时返回 `false` |
 | `[[nodiscard]] bool closed() const noexcept;` | 单 Worker 无锁：查询是否已关闭 |
 | `[[nodiscard]] std::size_t leased_count() const noexcept;` | 单 Worker 无锁：查询当前已租出尚未归还的槽位数 |
 
 - **交接**：`release()` 先以 `timed_out` 完成已到期的队首等待者，再把槽位提交给首个仍有效的等待者；无人等待时归还空闲槽位。协程在后续轮次恢复，之后的取消或 `close()` 不撤销已提交的获取。
 - **关闭**：`close()` 先为全部排队者确定 `closed`，再同步通知离队、于后续轮次恢复等待者。离队回调中请求取消不会改写同批其他等待者的结果。Worker 停机以 `worker_stopping` 完成队列时同理。
-- **销毁前**：不得把 `release()` 或 `close()` 的返回视为排队协程已完成；销毁调度器前须等待全部存活获取（含冷态与已启动）结束。
+- **销毁前**：不得把 `release()` 或 `close()` 的返回视为排队协程已完成；调度器须覆盖全部获取操作（含冷态与已启动）和已签发租约的寿命。
 
 **`class pool_lease_acquire_operation final`**：冷构造起即占用调度器（见 [2.2](#22-惰性任务与冷操作)）。
 
@@ -1425,10 +1436,10 @@ int first_value() {
 | `pool_lease_acquire_operation(pool_lease_acquire_operation&& other) noexcept;` | 仅进入 `await_ready()` 前可移动（移后源释放对调度器的占用并将 `on_leave` 回调转移给目标，析构安全，对其 `co_await` 在 `await_ready()` 抛 `std::logic_error`）；已启动后移动触发 `std::terminate()` |
 | `pool_lease_acquire_operation(const pool_lease_acquire_operation&) = delete;`、`pool_lease_acquire_operation& operator=(const pool_lease_acquire_operation&) = delete;`、`pool_lease_acquire_operation& operator=(pool_lease_acquire_operation&&) = delete;` | 不可复制或赋值 |
 | `void operator&() const = delete;` | 不可取址 |
-| `~pool_lease_acquire_operation();` | 挂起后未消费即析构，或仍处于排队中/持有未消费槽位且在绑定 Worker 仍有效时于异线程析构，均触发 `std::terminate()`；否则释放对调度器的占用（冷态未排队时可跨线程安全释放），排队中时撤销等待，挂起前已就绪未消费的槽位在绑定 Worker 上自动归还 |
+| `~pool_lease_acquire_operation();` | 挂起后未消费即析构、异线程归还未消费的租约或在绑定 Worker 仍有效时异线程撤销排队，均触发 `std::terminate()`；冷态未排队时可跨线程释放。挂起前已就绪但未消费的租约在绑定 Worker 上自动归还 |
 | `[[nodiscard]] bool await_ready();` | 须在调度器 Worker（否则 `std::logic_error`）；依次检查 `closed`、`cancelled`、空闲槽位（同步租出）、`worker_stopping`、`timed_out` |
 | `[[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation);` | 以原截止期再次按 `await_ready()` 的顺序检查；期间归还槽位或关闭池可直接完成，不排队、不触发离队通知。仍须等待时排队并布置截止期与取消 |
-| `[[nodiscard]] wait_result<std::size_t> await_resume() noexcept;` | 槽位下标，或 `closed` / `worker_stopping` / `timed_out` / `cancelled` |
+| `[[nodiscard]] wait_result<pool_lease> await_resume() noexcept;` | 唯一租约，或 `closed` / `worker_stopping` / `timed_out` / `cancelled` |
 | `void set_on_leave(void (*callback)(void*) noexcept, void* context) noexcept;`<br>`template <auto fn, typename target_type> requires(std::is_object_v<target_type> && std::is_nothrow_invocable_v<decltype(fn), target_type&>) void set_on_leave(target_type& target RUVIA_LIFETIME_CAPTURE_BY_THIS) noexcept;`<br>`template <auto fn, typename target_type> requires(!std::is_lvalue_reference_v<target_type>) void set_on_leave(target_type&&) = delete;` | 回调三要素：由操作无分配持有函数指针与 `target` 地址，排队的等待者正常离队（成功交接、取消、超时、关闭或停机；外线程取消/停机先投递回绑定 Worker）时**始终在绑定 Worker 线程**上于投递协程恢复前同步调用至多一次（`noexcept`）；未排队直接完成、冷丢弃或建立等待时抛异常不通知 |
 
 `set_on_leave<fn>(target)` 保留目标左值的 `const` 限定；对 `const` 目标，`fn` 须能通过 `const` 左值无异常调用。
