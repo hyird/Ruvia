@@ -109,18 +109,16 @@ public:
 
     // Intrusive, allocation-free bounded wait for active() to reach zero.
     // Lives in the waiting coroutine frame; release() may run on another worker
-    // and wakes this waiter on worker_ via bounded_wait_node.
+    // and wakes this waiter on the caller bound to bounded_wait_node.
     struct idle_waiter final {
         idle_waiter(connection_count& count RUVIA_LIFETIMEBOUND, worker_ref caller, operation_options options) noexcept :
             count_(&count),
-            worker_(std::move(caller)),
-            wait_(std::move(options)) {}
+            wait_(std::move(caller), std::move(options)) {}
         idle_waiter(const idle_waiter&) = delete;
         idle_waiter& operator=(const idle_waiter&) = delete;
         idle_waiter(idle_waiter&&) = delete;
         idle_waiter& operator=(idle_waiter&&) = delete;
         void operator&() const = delete;
-        ~idle_waiter();
 
         [[nodiscard]] bool await_ready();
         [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation);
@@ -128,7 +126,6 @@ public:
 
         void on_end(wait_status status) noexcept;
         connection_count* count_;
-        worker_ref worker_;
         idle_waiter* previous_{nullptr};
         idle_waiter* next_{nullptr};
         bool queued_{};

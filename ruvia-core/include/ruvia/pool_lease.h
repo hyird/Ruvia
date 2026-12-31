@@ -183,13 +183,12 @@ private:
     void resolve(wait_result<std::size_t> result_value) noexcept;
     void on_end(wait_status status) noexcept;
 
+    wait_bounds bounds_;
     pool_lease_scheduler* owner_;
     void (*on_leave_)(void*) noexcept {nullptr};
     void* on_leave_context_{nullptr};
-    wait_bounds bounds_;
     suspend_race_state<wait_result<std::size_t>> completion_;
     std::uint64_t waiter_id_{0};
-    bool awaited_{false};
     // Last so callback unregistration completes before anything it touches
     // begins destruction.
     stop_registration stop_registration_;

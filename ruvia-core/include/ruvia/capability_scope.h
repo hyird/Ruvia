@@ -6,6 +6,8 @@
 #include <stdexcept>
 #include <utility>
 
+#include "ruvia/detail/cold_wait.h"
+#include "ruvia/detail/scope_join.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
@@ -48,17 +50,15 @@ using capability_member_owner = typename detail::capability_owner_traits<member_
 //   capabilities stay live until those operations finish.
 // - close_and_join(): seal(), then waits for started operations, their leases
 //   and capability cleanup to retire, including when invoked reentrantly by a
-//   cleanup callback. Single-use.
-// The scope borrows its worker_ref, which must outlive it: starting, joining,
+//   cleanup callback. Only one join may be in flight; later joins are idempotent.
+// The scope retains its worker_ref: starting, joining,
 // registering a capability, or attaching on another thread throws
 // std::logic_error; unrecoverable non-empty teardown or completion violations
 // on another thread terminate.
 class capability_scope final {
 public:
     explicit capability_scope(worker_ref worker);
-    ~capability_scope() {
-        close_scope(true);
-    }
+    ~capability_scope();
 
     capability_scope(const capability_scope&) = delete;
     capability_scope& operator=(const capability_scope&) = delete;
@@ -67,10 +67,9 @@ public:
 
     class join_operation final {
     public:
-        ~join_operation();
         join_operation(const join_operation&) = delete;
         join_operation& operator=(const join_operation&) = delete;
-        join_operation(join_operation&& other) noexcept;
+        join_operation(join_operation&&) noexcept = default;
         join_operation& operator=(join_operation&&) = delete;
         void operator&() const = delete;
 
@@ -82,11 +81,10 @@ public:
         friend class capability_scope;
 
         explicit join_operation(capability_scope& scope) noexcept :
-            scope_(&scope) {}
+            scope_(scope) {}
 
-        capability_scope* scope_;
-        bool started_{false};
-        bool suspended_{false};
+        detail::cold_wait wait_;
+        capability_scope& scope_;
     };
 
     void close() noexcept;
@@ -127,8 +125,6 @@ private:
     void check_worker() const;
     [[nodiscard]] bool on_bound_worker() const noexcept;
     [[nodiscard]] detail::scoped_task_header* attach_cold_frame(void* coroutine_address);
-    void close_scope(bool destroying) noexcept;
-    void expire_for_join() noexcept;
     void expire_capabilities() noexcept;
     void finish_retirement_if_idle() noexcept;
     void link_cold(detail::scoped_task_node& operation) noexcept;
@@ -142,10 +138,8 @@ private:
     std::size_t retiring_count_{0};
     capability_link* capability_head_{nullptr};
     worker_ref worker_;
-    std::coroutine_handle<> join_continuation_{};
+    detail::scope_join join_;
     bool active_{true};
-    bool join_started_{false};
-    bool join_complete_{false};
 };
 
 // Untyped intrusive link behind capability_registration.

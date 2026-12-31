@@ -42,8 +42,12 @@ namespace worker_timer_tests {
 using clock_type = std::chrono::steady_clock;
 using status_type = ruvia::worker_timer_status;
 
-template <typename worker_type>
-concept can_start_wait_bounds = requires(ruvia::wait_bounds& bounds, worker_type&& worker) { bounds.start(std::forward<worker_type>(worker), "wrong worker"); };
+template <typename bounds_type>
+concept can_start_wait_bounds = requires(bounds_type&& bounds) { std::forward<bounds_type>(bounds).start(); };
+template <typename bounds_type>
+concept can_borrow_wait_worker = requires(bounds_type&& bounds) {
+    { std::forward<bounds_type>(bounds).worker() } -> std::same_as<const ruvia::worker_ref&>;
+};
 template <typename bounds_type>
 concept can_borrow_wait_token = requires(bounds_type&& bounds) {
     { std::forward<bounds_type>(bounds).token() } -> std::same_as<const ruvia::stop_token&>;
@@ -63,7 +67,9 @@ concept timeout_equatable = requires(left_type left, right_type right) { left ==
 template <typename duration_type>
 concept supports_try_from_value = requires(duration_type value) { ruvia::operation_timeout::try_from_value(value); };
 
-static_assert(can_start_wait_bounds<ruvia::worker_ref&> && can_start_wait_bounds<const ruvia::worker_ref&> && can_start_wait_bounds<ruvia::worker_ref&&>);
+static_assert(can_start_wait_bounds<ruvia::wait_bounds&> && !can_start_wait_bounds<ruvia::wait_bounds&&>);
+static_assert(can_borrow_wait_worker<ruvia::wait_bounds&> && can_borrow_wait_worker<const ruvia::wait_bounds&>);
+static_assert(!can_borrow_wait_worker<ruvia::wait_bounds&&> && !can_borrow_wait_worker<const ruvia::wait_bounds&&>);
 static_assert(can_borrow_wait_token<ruvia::wait_bounds&> && can_borrow_wait_token<const ruvia::wait_bounds&>);
 static_assert(!can_borrow_wait_token<ruvia::wait_bounds&&> && !can_borrow_wait_token<const ruvia::wait_bounds&&>);
 static_assert(can_sleep_for<ruvia::worker_ref&> && can_sleep_for<const ruvia::worker_ref&> && can_sleep_for<ruvia::worker_ref&&> && can_sleep_for<ruvia::worker_ref&&, ruvia::stop_token>);

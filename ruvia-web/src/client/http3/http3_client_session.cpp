@@ -49,6 +49,7 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
+#include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 #include "transport/quic/http3_datagram_queue.h"
 #include "transport/quic/http3_quic_driver.h"
@@ -751,7 +752,7 @@ task<void> http3_client_connection::session::write_packets() {
             }
             arm_expiry();
             if (burst == 32) {
-                co_await worker_turn{pool_.worker()};
+                co_await yield(pool_.worker());
             } else {
                 co_await writer_.wait();
             }

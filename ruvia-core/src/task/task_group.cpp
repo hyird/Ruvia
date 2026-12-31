@@ -5,7 +5,6 @@
 #include <exception>
 #include <stdexcept>
 #include <utility>
-#include <variant>
 
 #include "ruvia/failure_report.h"
 #include "ruvia/stop_token.h"
@@ -39,7 +38,7 @@ task_group::task_group(worker_ref worker_value) :
     worker_(worker_value.valid() ? std::move(worker_value) : throw std::invalid_argument("task scope requires a valid worker")) {}
 
 task_group::~task_group() {
-    if (active_ != 0 || std::holds_alternative<task_group_joining_type>(lifecycle_)) {
+    if (active_ != 0 || join_.joining()) {
         std::terminate();
     }
     for (auto* retiring = std::exchange(retiring_, nullptr); retiring != nullptr; retiring = retiring->previous_) {
@@ -47,7 +46,7 @@ task_group::~task_group() {
     }
     // Every child finished but no join observed the outcome: the failure has
     // no other owner.
-    if (std::holds_alternative<task_group_open_type>(lifecycle_) && failure_ != nullptr) {
+    if (failure_ != nullptr) {
         report_unhandled_failure("task scope child", failure_);
     }
 }
@@ -56,7 +55,7 @@ void task_group::spawn(task<void>&& task_value) & {
     if (!worker_.is_current()) {
         throw std::logic_error("task scope spawn must run on its bound worker");
     }
-    if (!std::holds_alternative<task_group_open_type>(lifecycle_)) {
+    if (!join_.open()) {
         throw std::logic_error("cannot spawn a task after task scope join started");
     }
     task_value.prepare_direct_start();
@@ -92,61 +91,23 @@ task_group::join_operation task_group::join() & {
     return join_operation(*this);
 }
 
-task_group::join_operation::~join_operation() {
-    if (suspended_) {
-        std::terminate();
-    }
-}
-
-task_group::join_operation::join_operation(join_operation&& other) noexcept :
-    scope_(std::exchange(other.scope_, nullptr)) {
-    if (other.started_ || other.suspended_) {
-        std::terminate();
-    }
-}
-
 bool task_group::join_operation::await_ready() {
-    if (scope_ == nullptr || started_) {
-        throw std::logic_error("task scope join cannot be awaited");
-    }
-    started_ = true;
-    if (!scope_->worker_.is_current()) {
+    wait_.start();
+    if (!scope_.worker_.is_current()) {
         throw std::logic_error("task scope join must run on its bound worker");
     }
-    if (!std::holds_alternative<task_group_open_type>(scope_->lifecycle_)) {
-        throw std::logic_error("task scope can only be joined once");
-    }
-    if (scope_->active_ == 0 && scope_->retiring_ == nullptr) {
-        scope_->lifecycle_.template emplace<task_group_joining_type>();
-        return true;
-    }
-    return false;
+    scope_.join_.claim("task scope can only be joined once");
+    return !scope_.has_pending_children();
 }
 
-void task_group::join_operation::await_suspend(std::coroutine_handle<> continuation) noexcept {
-    suspended_ = true;
-    scope_->lifecycle_.template emplace<task_group_joining_type>(task_group_joining_type{continuation});
+bool task_group::join_operation::await_suspend(std::coroutine_handle<> continuation) noexcept {
+    return scope_.join_.suspend(wait_, scope_.has_pending_children(), continuation);
 }
 
 void task_group::join_operation::await_resume() {
-    suspended_ = false;
-    const auto* joining = std::get_if<task_group_joining_type>(&scope_->lifecycle_);
-    if (joining == nullptr || joining->continuation_) {
-        std::terminate();
-    }
-    scope_->lifecycle_.template emplace<task_group_joined_type>();
-    if (scope_->failure_ != nullptr) {
-        std::rethrow_exception(std::exchange(scope_->failure_, {}));
-    }
-}
-
-void task_group::resume_join_if_idle() noexcept {
-    if (active_ != 0 || retiring_ != nullptr) {
-        return;
-    }
-    auto* joining = std::get_if<task_group_joining_type>(&lifecycle_);
-    if (joining != nullptr && joining->continuation_) {
-        detail::worker_ref_access::resume_later_or_inline(worker_, std::exchange(joining->continuation_, {}));
+    scope_.join_.finish(wait_);
+    if (scope_.failure_ != nullptr) {
+        std::rethrow_exception(std::exchange(scope_.failure_, {}));
     }
 }
 
@@ -191,7 +152,9 @@ void task_group::finish(task<void> completed_task) noexcept {
             return;
         }
     }
-    resume_join_if_idle();
+    if (!has_pending_children()) {
+        join_.notify(worker_);
+    }
 }
 
 }  // namespace ruvia

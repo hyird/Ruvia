@@ -640,7 +640,7 @@ task<void> http3_session::flush() {
                 burst = 0;
                 pending_output_wake = false;
                 wake_output_waiters();
-                co_await worker_turn{services_.worker_};
+                co_await yield(services_.worker_);
             }
             continue;
         }

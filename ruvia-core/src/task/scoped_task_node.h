@@ -65,7 +65,6 @@ public:
     void prepare_completion_impl() noexcept;
     void finish_completion_impl() noexcept;
     void retire_owner_impl() noexcept;
-    void retire_from_scope() noexcept;
 
 private:
     friend class ::ruvia::capability_scope;
@@ -75,7 +74,8 @@ private:
     }
     void dec_ref() noexcept;
     void destroy_coroutine_frame() noexcept;
-    void retire_cold_owner() noexcept;
+    // The caller holds one reference and accounts for retirement on the scope.
+    void retire_cold_frame() noexcept;
 
     // Snapshot the endpoint without extending its lifetime past scope retirement.
     const std::weak_ptr<worker_dispatcher> dispatcher_;

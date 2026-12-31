@@ -145,7 +145,7 @@ struct pipeline_step_awaiter final {
         return starting_ && slot_.awaiter_->await_ready();
     }
 
-    [[nodiscard]] std::coroutine_handle<> await_suspend(std::coroutine_handle<> self_handle) noexcept {
+    [[nodiscard]] std::coroutine_handle<> await_suspend(std::coroutine_handle<> self_handle) {
         coordinator_.coordinator_handle_ = self_handle;
         coordinator_.event_ = pipeline_coordinator_state::step_event::none;
         coordinator_.incoming_continuation_ = {};
@@ -228,6 +228,7 @@ task<void> run_chain(const middleware_chain& chain, context& context_value) {
             try {
                 auto mw_task = chain.frames_[index](context_value, *slot.next_);
                 slot.emplace_awaiter(std::move(mw_task));
+                co_await pipeline_step_awaiter{coord, slot, /*starting_=*/true};
             } catch (...) {
                 slot.control_.expire();
                 slot.reset_next();
@@ -235,7 +236,6 @@ task<void> run_chain(const middleware_chain& chain, context& context_value) {
                 failure = std::current_exception();
             }
             if (failure == nullptr) {
-                co_await pipeline_step_awaiter{coord, slot, /*starting_=*/true};
                 if (coord.event_ == pipeline_coordinator_state::step_event::next_requested) {
                     slot.paused_continuation_ = coord.incoming_continuation_;
                     ++coord.depth_;

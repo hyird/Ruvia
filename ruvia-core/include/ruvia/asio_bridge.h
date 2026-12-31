@@ -105,26 +105,27 @@ public:
         if (phase_.load(std::memory_order_relaxed) != phase::cold) {
             throw std::logic_error("Asio completion cannot be awaited twice");
         }
-        if constexpr (worker_bound) {
-            if (!worker_.is_current()) {
-                throw std::logic_error("worker-bound async_asio must be awaited on its bound worker");
-            }
-            auto executor = asio_executor(worker_);
-            phase_.store(phase::initiating, std::memory_order_relaxed);
-            try {
+        try {
+            if constexpr (worker_bound) {
+                if (!worker_.is_current()) {
+                    throw std::logic_error("worker-bound async_asio must be awaited on its bound worker");
+                }
+                auto executor = asio_executor(worker_);
+                phase_.store(phase::initiating, std::memory_order_relaxed);
                 initiate_(completion_handler(this, continuation, std::move(executor)));
-            } catch (...) {
-                rollback_failed_initiation();
-                throw;
-            }
-        } else {
-            phase_.store(phase::initiating, std::memory_order_relaxed);
-            try {
+            } else {
+                phase_.store(phase::initiating, std::memory_order_relaxed);
                 initiate_(completion_handler(this, continuation));
-            } catch (...) {
-                rollback_failed_initiation();
-                throw;
             }
+        } catch (...) {
+            // Before handler construction only this attempt is spent. Once
+            // issued, the handler must have been abandoned during unwind.
+            const auto current = phase_.load(std::memory_order_acquire);
+            if (current != phase::cold && (current != phase::ready_before_suspend || !abandoned_)) {
+                std::terminate();
+            }
+            phase_.store(phase::consumed, std::memory_order_relaxed);
+            throw;
         }
         auto expected = phase::initiating;
         return phase_.compare_exchange_strong(expected, phase::suspended, std::memory_order_acq_rel, std::memory_order_acquire);
@@ -227,13 +228,6 @@ private:
         asio_completion_awaiter* owner_;
         std::coroutine_handle<> continuation_;
     };
-
-    void rollback_failed_initiation() noexcept {
-        if (phase_.load(std::memory_order_acquire) != phase::ready_before_suspend || !abandoned_) {
-            std::terminate();
-        }
-        phase_.store(phase::consumed, std::memory_order_relaxed);
-    }
 
     void on_handler_abandoned(std::coroutine_handle<> continuation) noexcept {
         abandoned_ = true;

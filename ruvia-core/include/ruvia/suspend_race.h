@@ -20,6 +20,11 @@ template <suspend_race_value t_type>
 class suspend_race_state final {
 public:
     suspend_race_state() noexcept = default;
+    ~suspend_race_state() {
+        if (unconsumed_after_suspend()) {
+            std::terminate();
+        }
+    }
     suspend_race_state(const suspend_race_state&) = delete;
     suspend_race_state& operator=(const suspend_race_state&) = delete;
     suspend_race_state(suspend_race_state&&) = delete;

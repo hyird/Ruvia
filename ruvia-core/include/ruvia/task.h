@@ -607,7 +607,12 @@ public:
         return false;
     }
 
-    [[nodiscard]] std::coroutine_handle<> await_suspend(std::coroutine_handle<> continuation) noexcept {
+    [[nodiscard]] std::coroutine_handle<> await_suspend(std::coroutine_handle<> continuation) {
+        // A retained awaiter still owns a cold task. Its scope may have
+        // retired the frame since operator co_await() transferred ownership.
+        if (task_.is_scoped()) [[unlikely]] {
+            task_.scoped_node()->prepare_start();
+        }
         const auto callee = task_.coroutine();
         callee.promise().control_.set_continuation(continuation);
         task_.mark_started();

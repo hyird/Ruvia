@@ -124,21 +124,16 @@ bool worker_timer_registration::pending() const noexcept {
 }
 
 wait_bounds::wait_bounds(wait_bounds&& other) noexcept :
+    wait_(std::move(other.wait_)),
+    worker_(std::move(other.worker_)),
     timeout_(other.timeout_),
-    token_(std::move(other.token_)) {
-    if (other.worker_.valid()) {
-        std::terminate();
-    }
-}
+    token_(std::move(other.token_)) {}
 
-void wait_bounds::start(worker_ref worker, const char* affinity_message) & {
-    if (worker_.valid()) {
-        throw std::logic_error("wait cannot be awaited twice");
-    }
-    if (!worker.is_current()) {
+void wait_bounds::start(const char* affinity_message) & {
+    wait_.start();
+    if (!worker_.is_current()) {
         throw std::logic_error(affinity_message != nullptr ? affinity_message : "wait must run on its bound worker");
     }
-    worker_ = std::move(worker);
     deadline_ = operation_deadline(timeout_);
 }
 
@@ -164,51 +159,30 @@ bool wait_bounds::arm_deadline(void* owner, end_type end, bool retain_io) & {
     return retain_io ? detail::schedule_io_timer(timer_, worker_, *deadline, std::move(completion)) : timer_.schedule(worker_, *deadline, std::move(completion));
 }
 
-// Only a cold operation may move; a started one is referenced by its timer
-// callback and must stay address-stable (wait_bounds enforces it).
-sleep_operation::~sleep_operation() {
-    if (suspended_) {
-        std::terminate();
-    }
-}
-
 sleep_operation::sleep_operation(sleep_operation&& other) noexcept :
-    worker_(std::move(other.worker_)),
-    bounds_(std::move(other.bounds_)) {
-    if (other.suspended_) {
-        std::terminate();
-    }
-}
+    bounds_(std::move(other.bounds_)) {}
 
 bool sleep_operation::await_ready() {
-    if (!worker_.valid()) {
-        throw std::logic_error("sleep operation cannot be awaited");
-    }
-    bounds_.start(worker_, "sleep must run on its bound worker");
+    bounds_.start("sleep must run on its bound worker");
     if (bounds_.stop_requested()) {
-        result_ = sleep_status::cancelled;
+        (void)completion_.complete(sleep_status::cancelled);
         return true;
     }
     if (!bounds_.deadline_passed()) {
         return false;
     }
     // The immediate path must honor the same shutdown outcome as timer arming.
-    if (detail::worker_ref_access::timers_stopping(worker_)) {
-        result_ = sleep_status::worker_stopping;
-    }
+    (void)completion_.complete(detail::worker_ref_access::timers_stopping(bounds_.worker()) ? sleep_status::worker_stopping : sleep_status::elapsed);
     return true;
 }
 
 // A stopped timer queue resolves immediately with the outcome stop_timers()
 // would have delivered to a pending sleep.
 bool sleep_operation::await_suspend(std::coroutine_handle<> continuation) {
-    continuation_ = continuation;
     if (!bounds_.arm_deadline<sleep_operation, &sleep_operation::on_end>(*this)) {
-        continuation_ = {};
-        result_ = sleep_status::worker_stopping;
+        (void)completion_.complete(sleep_status::worker_stopping);
         return false;
     }
-    suspended_ = true;
     if (bounds_.token().stoppable()) {
         cancellation_ = bounds_.deadline_cancellation();
         auto cancel_timer = [this]() noexcept {
@@ -217,24 +191,19 @@ bool sleep_operation::await_suspend(std::coroutine_handle<> continuation) {
         static_assert(move_only_function_fits_inline<decltype(cancel_timer)>);
         bounds_.token().register_callback(stop_registration_, std::move(cancel_timer));
     }
-    return true;
+    return completion_.suspend(continuation);
 }
 
 void sleep_operation::on_end(wait_status status) noexcept {
     // Commit the outcome before posting; a later stop cannot change it.
-    if (bounds_.stop_requested()) {
-        result_ = sleep_status::cancelled;
-    } else if (status == wait_status::timed_out) {
-        result_ = sleep_status::elapsed;
-    } else {
-        result_ = sleep_status::worker_stopping;
+    const auto elapsed = status == wait_status::timed_out ? sleep_status::elapsed : sleep_status::worker_stopping;
+    if (completion_.complete(bounds_.stop_requested() ? sleep_status::cancelled : elapsed)) {
+        bounds_.worker().defer_resume(completion_.continuation());
     }
-    worker_.defer_resume(std::exchange(continuation_, {}));
 }
 
 sleep_status sleep_operation::await_resume() noexcept {
-    suspended_ = false;
-    return result_;
+    return completion_.take_value();
 }
 
 // A non-positive duration is a target that has already passed.

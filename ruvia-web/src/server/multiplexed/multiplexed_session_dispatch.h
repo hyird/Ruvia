@@ -24,7 +24,6 @@
 #include "context/response_coding_policy.h"
 #include "context/response_stream_state.h"
 #include "file/response_file.h"
-#include "host/worker_io_completion.h"
 #include "routing/route_stream_dispatch.h"
 #include "routing/route_table.h"
 #include "ruvia/borrowed_text.h"
@@ -735,7 +734,7 @@ template <typename adapter_type>
 
     try {
         const auto request_start = options.access_log_.callback_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        co_await worker_turn{services.worker()};
+        co_await yield(services.worker());
         if (signal.stopped() || adapter.stream_aborted()) {
             co_return;
         }

@@ -32,9 +32,9 @@ enum class bounded_wait_arm_mode : std::uint8_t {
 template <suspend_race_value outcome_type>
 class bounded_wait_node final : private worker_completion_node {
 public:
-    explicit bounded_wait_node(operation_options options) noexcept :
+    bounded_wait_node(worker_ref worker, operation_options options) noexcept :
         worker_completion_node{nullptr, &run_completion},
-        bounds_(std::move(options)) {}
+        bounds_(std::move(worker), std::move(options)) {}
 
     bounded_wait_node(const bounded_wait_node&) = delete;
     bounded_wait_node& operator=(const bounded_wait_node&) = delete;
@@ -65,28 +65,42 @@ public:
         bounds_.cancel_deadline();
     }
 
-    // Completion has already detached the waiter and released the domain lock.
-    // Copying `worker` pins the endpoint across completion publication.
-    void wake(worker_ref worker) noexcept {
-        this->next_ = nullptr;
+    // Pin the bound endpoint before publication: the awakened coroutine may
+    // immediately destroy this node on another thread.
+    void wake() noexcept {
+        const auto worker = bounds_.worker();
         worker.enqueue_completion_or_terminate(*this);
     }
 
+    // Register before publishing the continuation, never under the domain
+    // lock. A stop before linking is observed by the locked admission check.
     template <typename owner_type, void (owner_type::*on_end)(wait_status) noexcept>
-    void register_stop_callback(owner_type& owner) noexcept {
-        auto* const target = std::addressof(owner);
-        auto callback = [target]() noexcept {
-            (target->*on_end)(wait_status::cancelled);
-        };
-        static_assert(move_only_function_fits_inline<decltype(callback)>);
-        bounds_.token().register_callback(stop_registration_, std::move(callback));
+    [[nodiscard]] bool arm(owner_type& owner, bounded_wait_arm_mode mode = bounded_wait_arm_mode::regular) {
+        if (mode == bounded_wait_arm_mode::none) {
+            return true;
+        }
+        const bool armed = mode == bounded_wait_arm_mode::retained_io
+            ? wait_bounds_access::arm_io_deadline<owner_type, on_end>(bounds_, owner)
+            : bounds_.template arm_deadline<owner_type, on_end>(owner);
+        if (armed && bounds_.token().stoppable()) {
+            auto callback = [target = std::addressof(owner)]() noexcept {
+                (target->*on_end)(wait_status::cancelled);
+            };
+            static_assert(move_only_function_fits_inline<decltype(callback)>);
+            bounds_.token().register_callback(stop_registration_, std::move(callback));
+        }
+        return armed;
+    }
+
+    [[nodiscard]] outcome_type take_value() noexcept(noexcept(completion_.take_value())) {
+        reset_stop();
+        cancel_deadline();
+        return completion_.take_value();
     }
 
 private:
     static void run_completion(worker_completion_node* node) {
-        auto* const waiter = static_cast<bounded_wait_node*>(node);
-        waiter->bounds_.cancel_deadline();
-        waiter->completion_.continuation().resume();
+        static_cast<bounded_wait_node*>(node)->completion_.continuation().resume();
     }
 
     wait_bounds bounds_;
@@ -94,48 +108,6 @@ private:
     // Last so callback unregistration completes before timer and completion teardown.
     stop_registration stop_registration_;
 };
-
-// Shared await_suspend protocol for bounded worker waits: arm the deadline
-// outside the domain lock, commit suspension under the domain lock (via
-// `commit`), reconcile timer cancellation if already completed or unbounded,
-// and register stop-token cancellation once actually suspended.
-template <
-    typename owner_type,
-    void (owner_type::*on_end)(wait_status) noexcept,
-    suspend_race_value outcome_type,
-    typename on_arm_failure_type,
-    typename commit_type>
-[[nodiscard]] bool suspend_bounded_wait(
-    bounded_wait_node<outcome_type>& wait,
-    owner_type& owner,
-    std::coroutine_handle<> continuation,
-    bounded_wait_arm_mode arm_mode,
-    on_arm_failure_type&& on_arm_failure,
-    commit_type&& commit) {
-    bool armed = true;
-    if (arm_mode != bounded_wait_arm_mode::none) {
-        try {
-            armed = arm_mode == bounded_wait_arm_mode::retained_io
-                ? wait_bounds_access::arm_io_deadline<owner_type, on_end>(wait.bounds(), owner)
-                : wait.bounds().template arm_deadline<owner_type, on_end>(owner);
-        } catch (...) {
-            return on_arm_failure(continuation);
-        }
-    }
-    bool suspended = false;
-    const auto suspend_here = [&]() noexcept {
-        suspended = wait.completion().suspend(continuation);
-    };
-    const bool still_bounded = commit(armed, suspend_here);
-    const bool bounded = arm_mode != bounded_wait_arm_mode::none && armed;
-    if (bounded && (!suspended || !still_bounded)) {
-        wait.cancel_deadline();
-    }
-    if (bounded && suspended && still_bounded && wait.bounds().token().stoppable()) {
-        wait.template register_stop_callback<owner_type, on_end>(owner);
-    }
-    return suspended;
-}
 
 }  // namespace detail
 
@@ -221,7 +193,7 @@ class bounded_wait_batch final {
 public:
     ~bounded_wait_batch() {
         while (auto* node = ready_.try_pop_front()) {
-            node->wait_.wake(node->worker_);
+            node->wait_.wake();
         }
     }
 
@@ -249,21 +221,14 @@ template <typename waiter_type, typename try_complete_type>
 [[nodiscard]] bool suspend_fifo_wait(
     waiter_type& node, std::coroutine_handle<> continuation, std::mutex& mutex, intrusive_waiter_fifo<waiter_type>& queue,
     try_complete_type try_complete_locked, bounded_wait_arm_mode mode = bounded_wait_arm_mode::regular) {
-    return suspend_bounded_wait<waiter_type, &waiter_type::on_end>(
-        node.wait_, node, continuation, mode,
-        [](std::coroutine_handle<>) -> bool {
-        throw;
-    },
-        [&node, &mutex, &queue, &try_complete_locked](bool armed, auto&& suspend_here) noexcept {
-        bounded_wait_batch<waiter_type> ready;
-        const std::lock_guard lock(mutex);
-        if (try_complete_locked(armed, ready)) {
-            return false;
-        }
-        queue.push_back(node);
-        suspend_here();
-        return true;
-    });
+    const bool armed = node.wait_.template arm<waiter_type, &waiter_type::on_end>(node, mode);
+    bounded_wait_batch<waiter_type> ready;
+    const std::lock_guard lock(mutex);
+    if (try_complete_locked(armed, ready)) {
+        return false;
+    }
+    queue.push_back(node);
+    return node.wait_.completion().suspend(continuation);
 }
 
 template <typename waiter_type>

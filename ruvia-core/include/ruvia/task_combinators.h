@@ -1,7 +1,6 @@
 #pragma once
 
 #include <concepts>
-#include <coroutine>
 #include <cstddef>
 #include <exception>
 #include <functional>
@@ -27,64 +26,6 @@
 #include "ruvia/worker_ref.h"
 
 namespace ruvia {
-
-// Yields execution back to the bound worker's resume queue so other ready
-// continuations and I/O completions run before this coroutine resumes.
-class yield_operation final {
-public:
-    yield_operation(const yield_operation&) = delete;
-    yield_operation& operator=(const yield_operation&) = delete;
-    yield_operation(yield_operation&& other) noexcept :
-        worker_(std::move(other.worker_)),
-        awaited_(other.awaited_),
-        suspended_(other.suspended_) {
-        if (other.awaited_ || other.suspended_) {
-            std::terminate();
-        }
-        other.awaited_ = true;
-    }
-    yield_operation& operator=(yield_operation&&) = delete;
-    void operator&() const = delete;
-    ~yield_operation() {
-        if (suspended_) {
-            std::terminate();
-        }
-    }
-
-    [[nodiscard]] bool await_ready() {
-        if (!worker_.valid() || awaited_) {
-            throw std::logic_error("yield operation cannot be awaited");
-        }
-        if (!worker_.is_current()) {
-            throw std::logic_error("yield operation must run on its bound worker");
-        }
-        awaited_ = true;
-        return false;
-    }
-
-    void await_suspend(std::coroutine_handle<> continuation) noexcept {
-        suspended_ = true;
-        worker_.defer_resume(continuation);
-    }
-
-    void await_resume() noexcept {
-        suspended_ = false;
-    }
-
-private:
-    friend yield_operation yield(worker_ref worker_value) noexcept;
-
-    explicit yield_operation(worker_ref worker_value) noexcept :
-        worker_(std::move(worker_value)) {}
-
-    worker_ref worker_;
-    bool awaited_{false};
-    bool suspended_{false};
-};
-
-[[nodiscard]] inline yield_operation yield(worker_ref worker_value) noexcept {
-    return yield_operation(std::move(worker_value));
-}
 
 // Runs `body(group)` inside a local task_group. If `body` throws, invokes
 // `on_error()`, requests group stop and joins all spawned children before

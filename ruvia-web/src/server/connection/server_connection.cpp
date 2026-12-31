@@ -269,20 +269,14 @@ task<void> worker_connections::serve_connection(stream_type& stream, tcp_socket_
 template task<void> worker_connections::serve_connection<inbound_socket_stream>(inbound_socket_stream&, tcp_socket_type&, server_connection_fields);
 template task<void> worker_connections::serve_connection<server_tls_stream>(server_tls_stream&, tcp_socket_type&, server_connection_fields);
 
-connection_count::idle_waiter::~idle_waiter() {
-    if (wait_.completion().unconsumed_after_suspend()) {
-        std::terminate();
-    }
-}
-
 bool connection_count::idle_waiter::await_ready() {
-    wait_.bounds().start(worker_, "connection wait must run on its caller worker");
+    wait_.bounds().start("connection wait must run on its caller worker");
     return false;
 }
 
 bool connection_count::idle_waiter::await_suspend(std::coroutine_handle<> continuation) {
     return suspend_fifo_wait(*this, continuation, count_->mutex_, count_->waiters_, [this](bool armed, auto&) noexcept {
-        auto status = armed && worker_.accepting() ? wait_.bounds().ended() : wait_status::worker_stopping;
+        auto status = armed && wait_.bounds().worker().accepting() ? wait_.bounds().ended() : wait_status::worker_stopping;
         if (!status && count_->active() != 0) {
             return false;
         }
@@ -292,8 +286,7 @@ bool connection_count::idle_waiter::await_suspend(std::coroutine_handle<> contin
 }
 
 wait_status connection_count::idle_waiter::await_resume() noexcept {
-    wait_.reset_stop();
-    return wait_.completion().take_value();
+    return wait_.take_value();
 }
 
 void connection_count::idle_waiter::on_end(wait_status status) noexcept {

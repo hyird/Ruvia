@@ -43,6 +43,7 @@ ruvia_feature(CORE
         src/cancellation/worker_cancellation.cpp
 
         src/task/capability_scope.cpp
+        src/task/scope_join.cpp
         src/task/task_group.cpp
 
         src/worker/worker_lanes.cpp
@@ -55,6 +56,8 @@ ruvia_feature(CORE
         include/ruvia/blocking_pool_options.h
         include/ruvia/capability_scope.h
         include/ruvia/delivery_result.h
+        include/ruvia/detail/cold_wait.h
+        include/ruvia/detail/scope_join.h
         include/ruvia/event_loop_ref.h
         include/ruvia/failure_report.h
         include/ruvia/function_ref.h

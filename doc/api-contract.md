@@ -75,9 +75,9 @@ Ruvia 遵循 **Parse, don't validate（三阶段前移，信任边界单次校�
    - 分别核对**实参**是否在返回前被复制、编码或接管，以及任务是否仍**借用宿主**。例如 `context::file()` / `context::static_file()` 在调用时拥有化选项，后者还固定不可变目录索引快照；两者仍绑定请求作用域。
    - 只在入口明确使用 `capability_scope` 时依赖该域的收尾保证；域失效后启动已撤销的冷任务会抛 `std::logic_error`。左值限定不能保证宿主跨挂起存活。在途操作何时必须完成、哪些误用会终止进程，见具体宿主或等待物的契约。
 3. **Core 冷操作等待物**（如 `sleep_operation`、作用域 `join_operation`、`pool_lease_acquire_operation` 和 `asio_completion_awaiter`）：
-   - 只能等待一次；重复等待的操作抛 `std::logic_error`，一元 `operator&` 被删除。
-   - 支持移动的等待物只能在启动前移动；`asio_completion_awaiter` 不可移动。
-   - 真正挂起后，在进入 `await_resume()` 前销毁等待物会触发 `std::terminate()`；通知已排队但尚未恢复仍属于该窗口。具体等待物见 [Core 手册](ruvia-core.md)。
+   - 只有一次启动机会。即使因 Worker 亲和错误而失败，也不能重试同一等待物；失败不消费宿主的待决通知、租约槽位或汇合权。重复等待或等待移后源抛 `std::logic_error`。
+   - 仅未尝试启动的等待物可移动；`asio_completion_awaiter` 不可移动。各等待物均删除一元 `operator&`。
+   - 真正挂起后，直到进入 `await_resume()` 前都不得销毁等待物，否则触发 `std::terminate()`。通知入队或续体被派发均不代表结果已被观察。具体启动点和宿主寿命见 [Core 手册](ruvia-core.md#22-惰性任务与冷操作)。
 
 ---
 

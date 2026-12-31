@@ -2,9 +2,9 @@
 
 #include <coroutine>
 #include <cstddef>
-#include <cstdint>
 #include <utility>
 
+#include "ruvia/detail/cold_wait.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
@@ -15,12 +15,6 @@ namespace ruvia {
 // which touches its waiter list is worker-affine; the worker_ref is therefore
 // the dispatch target and the affinity capability, not an optional fast path.
 class worker_signal final {
-    enum class await_state_type : std::uint8_t {
-        idle,
-        linked,
-        scheduled,
-    };
-
 public:
     class wait_operation final : private worker_completion_node {
     public:
@@ -41,15 +35,13 @@ public:
         static void run_completion(worker_completion_node* raw);
         void release_reservation() noexcept;
 
+        detail::cold_wait wait_;
         worker_signal* signal_;
         wait_operation* wait_next_{nullptr};
         std::coroutine_handle<> continuation_{};
-        await_state_type state_{await_state_type::idle};
-        bool started_{false};
         friend class worker_signal;
     };
 
-public:
     explicit worker_signal(worker_ref worker_value);
     ~worker_signal();
 
@@ -88,11 +80,13 @@ private:
     }
     [[nodiscard]] static worker_ref require_worker(worker_ref worker_value);
     void require_current_worker() const;
-    void resume_scheduled(wait_operation* waiter, std::coroutine_handle<> continuation);
+    [[nodiscard]] bool take_pending() noexcept {
+        return std::exchange(pending_, false);
+    }
 
     worker_ref worker_;
     detail::intrusive_fifo<wait_operation, &wait_operation::wait_next_> waiters_;
-    std::size_t scheduled_waiters_{0};
+    // Includes every linked and scheduled waiter until await_resume().
     std::size_t reserved_waits_{0};
     bool pending_{false};
 };

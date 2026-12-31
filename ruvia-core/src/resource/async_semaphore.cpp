@@ -23,9 +23,8 @@ struct async_semaphore::state final {
     struct waiter final {
         waiter(std::shared_ptr<state> owner, worker_ref worker, operation_options options, admission mode) noexcept :
             owner_(std::move(owner)),
-            worker_(std::move(worker)),
             mode_(mode),
-            wait_(std::move(options)) {}
+            wait_(std::move(worker), std::move(options)) {}
 
         void operator&() const = delete;
 
@@ -41,11 +40,11 @@ struct async_semaphore::state final {
             if (mode_ == admission::cleanup) {
                 return std::nullopt;
             }
-            return worker_.accepting() ? wait_.bounds().ended() : wait_status::worker_stopping;
+            return wait_.bounds().worker().accepting() ? wait_.bounds().ended() : wait_status::worker_stopping;
         }
 
         [[nodiscard]] bool await_ready() {
-            wait_.bounds().start(worker_, "async_semaphore::acquire must run on its caller worker");
+            wait_.bounds().start("async_semaphore::acquire must run on its caller worker");
             return false;
         }
 
@@ -64,14 +63,11 @@ struct async_semaphore::state final {
         }
 
         [[nodiscard]] wait_status await_resume() noexcept {
-            wait_.reset_stop();
-            wait_.cancel_deadline();
-            return wait_.completion().take_value();
+            return wait_.take_value();
         }
 
         worker_shutdown_registration shutdown_registration_;
         std::shared_ptr<state> owner_;
-        worker_ref worker_;
         const admission mode_;
         waiter* previous_{nullptr};
         waiter* next_{nullptr};
@@ -209,7 +205,7 @@ task<wait_result<async_semaphore::permit>> async_semaphore::acquire_task(std::sh
     if (!status) {
         options.timeout_ = deadline.timeout();
         auto pending = std::make_shared<state::waiter>(owner, std::move(worker), std::move(options), mode);
-        if (mode == admission::regular && !pending->worker_.register_shutdown(pending, &state::waiter::shutdown_registration_)) {
+        if (mode == admission::regular && !pending->wait_.bounds().worker().register_shutdown(pending, &state::waiter::shutdown_registration_)) {
             co_return wait_result<permit>::from_status(wait_status::worker_stopping);
         }
         status = co_await *pending;

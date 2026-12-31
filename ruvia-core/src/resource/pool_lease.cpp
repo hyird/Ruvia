@@ -162,22 +162,18 @@ void pool_lease_acquire_operation::run_completion(worker_completion_node* node) 
 pool_lease_acquire_operation::pool_lease_acquire_operation(pool_lease_scheduler& owner_value, operation_options options) noexcept :
     worker_completion_node{nullptr, &run_completion},
     pool_lease_waiter(std::in_place_type<pool_lease_acquire_operation>),
-    owner_(&owner_value),
-    bounds_(std::move(options)) {
+    bounds_(owner_value.worker_, std::move(options)),
+    owner_(&owner_value) {
     owner_->reserved_acquires_.fetch_add(1, std::memory_order_relaxed);
 }
 
 pool_lease_acquire_operation::pool_lease_acquire_operation(pool_lease_acquire_operation&& other) noexcept :
     worker_completion_node{nullptr, &run_completion},
     pool_lease_waiter(std::in_place_type<pool_lease_acquire_operation>),
-    owner_(other.awaited_ ? nullptr : std::exchange(other.owner_, nullptr)),
+    bounds_(std::move(other.bounds_)),
+    owner_(std::exchange(other.owner_, nullptr)),
     on_leave_(std::exchange(other.on_leave_, nullptr)),
-    on_leave_context_(std::exchange(other.on_leave_context_, nullptr)),
-    bounds_(std::move(other.bounds_)) {
-    if (other.awaited_) {
-        std::terminate();
-    }
-}
+    on_leave_context_(std::exchange(other.on_leave_context_, nullptr)) {}
 
 pool_lease_acquire_operation::~pool_lease_acquire_operation() {
     if (completion_.unconsumed_after_suspend()) {
@@ -255,11 +251,7 @@ bool pool_lease_acquire_operation::try_complete() noexcept {
 }
 
 bool pool_lease_acquire_operation::await_ready() {
-    if (owner_ == nullptr || awaited_) {
-        throw std::logic_error("pool lease acquire cannot be awaited");
-    }
-    awaited_ = true;
-    bounds_.start(owner_->worker_, "pool lease acquire must run on its bound worker");
+    bounds_.start("pool lease acquire must run on its bound worker");
     if (try_complete()) {
         return true;
     }

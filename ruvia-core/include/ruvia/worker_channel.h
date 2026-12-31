@@ -151,16 +151,14 @@ public:
     struct waiter final {
         waiter(worker_channel_state& state, operation_options options) noexcept :
             state_(state),
-            worker_(state.worker_),
             queue_(state.receivers_),
-            wait_(std::move(options)) {}
+            wait_(state.worker_, std::move(options)) {}
 
-        waiter(worker_channel_state& state, const worker_ref& caller, item_type item, operation_options options) noexcept :
+        waiter(worker_channel_state& state, worker_ref caller, item_type item, operation_options options) noexcept :
             state_(state),
-            worker_(caller),
             queue_(state.senders_),
             item_(std::move(item)),
-            wait_(std::move(options)) {}
+            wait_(std::move(caller), std::move(options)) {}
 
         waiter(const waiter&) = delete;
         waiter& operator=(const waiter&) = delete;
@@ -171,10 +169,10 @@ public:
         [[nodiscard]] bool await_ready() {
             if (sending()) {
                 // send() already tried admission before allocating this waiter.
-                wait_.bounds().start(worker_, "worker_channel::send must run on its caller worker");
+                wait_.bounds().start("worker_channel::send must run on its caller worker");
                 return false;
             }
-            wait_.bounds().start(worker_, "worker_channel::receive must run on its bound worker");
+            wait_.bounds().start("worker_channel::receive must run on its bound worker");
             wake_batch ready;
             const std::lock_guard lock(state_.mutex_);
             return try_complete_locked(true, ready);
@@ -187,9 +185,7 @@ public:
         }
 
         [[nodiscard]] wait_status await_resume() noexcept {
-            wait_.reset_stop();
-            wait_.cancel_deadline();
-            return wait_.completion().take_value();
+            return wait_.take_value();
         }
 
         void on_end(wait_status status) noexcept {
@@ -200,7 +196,6 @@ public:
         waiter* next_{nullptr};
         bool queued_{false};
         worker_channel_state& state_;
-        const worker_ref& worker_;
         wait_queue& queue_;
         item_type item_;
         bounded_wait_node<wait_status> wait_;
@@ -216,7 +211,7 @@ public:
                 status = wait_status::value;
             } else if (const auto terminal = state_.terminal_locked()) {
                 status = *terminal;
-            } else if (!armed || (sending() && !worker_.accepting())) {
+            } else if (!armed || (sending() && !wait_.bounds().worker().accepting())) {
                 status = wait_status::worker_stopping;
             } else if (const auto ended = wait_.bounds().ended()) {
                 status = *ended;
@@ -233,8 +228,7 @@ public:
     struct pending_send final {
         pending_send(std::shared_ptr<worker_channel_state> state, worker_ref caller, item_type item, operation_options options) noexcept :
             state_(std::move(state)),
-            caller_(std::move(caller)),
-            sender_(*state_, caller_, std::move(item), std::move(options)) {}
+            sender_(*state_, std::move(caller), std::move(item), std::move(options)) {}
 
         void worker_stopping() noexcept {
             sender_.on_end(wait_status::worker_stopping);
@@ -244,7 +238,6 @@ public:
         // membership even after another thread published and retired the send.
         worker_shutdown_registration shutdown_registration_;
         std::shared_ptr<worker_channel_state> state_;
-        worker_ref caller_;
         waiter sender_;
     };
 
@@ -263,7 +256,7 @@ private:
     [[nodiscard]] waiter* pop_live_locked(wait_queue& queue, wake_batch& ready) noexcept {
         while (auto* node = queue.front()) {
             (void)queue.remove(*node);
-            if (&queue == &senders_ && !node->worker_.accepting()) {
+            if (&queue == &senders_ && !node->wait_.bounds().worker().accepting()) {
                 ready.complete(*node, wait_status::worker_stopping);
             } else if (const auto ended = node->wait_.bounds().ended()) {
                 ready.complete(*node, *ended);
@@ -361,12 +354,12 @@ template <worker_channel_value t_type>
     options.timeout_ = deadline.timeout();
     if (caller.id() == state->worker().id()) {
         // The channel's own registration already covers this worker.
-        typename worker_channel_state<t_type>::waiter sender(*state, caller, std::move(item), std::move(options));
+        typename worker_channel_state<t_type>::waiter sender(*state, std::move(caller), std::move(item), std::move(options));
         co_return to_channel_send_status(co_await sender);
     }
     using pending_type = typename worker_channel_state<t_type>::pending_send;
     auto pending = std::make_shared<pending_type>(std::move(state), std::move(caller), std::move(item), std::move(options));
-    if (!pending->caller_.register_shutdown(pending, &pending_type::shutdown_registration_)) {
+    if (!pending->sender_.wait_.bounds().worker().register_shutdown(pending, &pending_type::shutdown_registration_)) {
         co_return channel_send_status::worker_stopping;
     }
     const auto status = co_await pending->sender_;
@@ -676,7 +669,7 @@ public:
             }
         }
         if (waiter) {
-            waiter->wake(worker_);
+            waiter->wake();
         }
         return status == wait_status::value;
     }
@@ -684,7 +677,7 @@ public:
     struct receive_waiter final {
         receive_waiter(worker_oneshot_state& state, operation_options options) noexcept :
             state_(state),
-            wait_(std::move(options)) {}
+            wait_(state.worker_, std::move(options)) {}
 
         receive_waiter(const receive_waiter&) = delete;
         receive_waiter& operator=(const receive_waiter&) = delete;
@@ -693,32 +686,23 @@ public:
         void operator&() const = delete;
 
         [[nodiscard]] bool await_ready() {
-            wait_.bounds().start(state_.worker_, "worker_oneshot::receive must run on its bound worker");
+            wait_.bounds().start("worker_oneshot::receive must run on its bound worker");
             const std::lock_guard lock(state_.mutex_);
             return try_complete_locked(true);
         }
 
         [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
-            return suspend_bounded_wait<receive_waiter, &receive_waiter::on_end>(
-                wait_, *this, continuation, bounded_wait_arm_mode::regular,
-                [](std::coroutine_handle<>) -> bool {
-                throw;
-            },
-                [this](bool armed, auto&& suspend_here) noexcept {
-                const std::lock_guard lock(state_.mutex_);
-                if (try_complete_locked(armed)) {
-                    return false;
-                }
-                state_.waiter_ = std::addressof(wait_);
-                suspend_here();
-                return true;
-            });
+            const bool armed = wait_.template arm<receive_waiter, &receive_waiter::on_end>(*this);
+            const std::lock_guard lock(state_.mutex_);
+            if (try_complete_locked(armed)) {
+                return false;
+            }
+            state_.waiter_ = std::addressof(wait_);
+            return wait_.completion().suspend(continuation);
         }
 
         [[nodiscard]] wait_status await_resume() noexcept {
-            wait_.reset_stop();
-            wait_.cancel_deadline();
-            return wait_.completion().take_value();
+            return wait_.take_value();
         }
 
     private:

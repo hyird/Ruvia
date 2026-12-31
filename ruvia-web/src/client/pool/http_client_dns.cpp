@@ -60,7 +60,7 @@ public:
     [[nodiscard]] bool await_ready() const noexcept {
         return immediate_ || storage_.pending_.await_ready();
     }
-    [[nodiscard]] std::coroutine_handle<> await_suspend(std::coroutine_handle<> continuation) noexcept {
+    [[nodiscard]] std::coroutine_handle<> await_suspend(std::coroutine_handle<> continuation) {
         return storage_.pending_.await_suspend(continuation);
     }
     [[nodiscard]] dns_resolve_result await_resume() {

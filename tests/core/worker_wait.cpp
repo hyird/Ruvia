@@ -7,9 +7,11 @@
 #include <concepts>
 #include <coroutine>
 #include <cstddef>
+#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -31,6 +33,7 @@
 #include "ruvia/timeout_duration.h"
 #include "ruvia/wait_result.h"
 #include "ruvia/worker_ref.h"
+#include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
 #include "worker_task_fixture.h"
 
@@ -260,6 +263,24 @@ TEST(Ruvia, worker_wait_result_and_suspend_race_contracts) {
     EXPECT_TRUE(race.take_ready_before_suspend());
 }
 
+TEST(RuviaDeathTest, worker_wait_suspended_result_must_be_consumed_even_after_completion) {
+    for (const bool complete : {false, true}) {
+        ASSERT_EXIT(
+            {
+                {
+                    ruvia::suspend_race_state<int> result;
+                    ASSERT_TRUE(result.suspend(std::noop_coroutine()));
+                    if (complete) {
+                        ASSERT_TRUE(result.complete(42));
+                    }
+                    ruvia::test::exit_success_on_terminate();
+                }
+                std::_Exit(EXIT_FAILURE);
+            },
+            ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+    }
+}
+
 TEST(Ruvia, worker_delivery_result_exception_safety_unwind_and_non_addressable) {
     using namespace ruvia::test::worker_wait_tests;
     // Failed move extraction retains payload untouched; retry succeeds; second extraction throws.
@@ -336,6 +357,114 @@ TEST(Ruvia, worker_delivery_result_exception_safety_unwind_and_non_addressable) 
     EXPECT_EQ(result.rejected()->value_, 17);
     EXPECT_EQ(std::move(result).take_rejected().value_, 17);
     EXPECT_EQ(result.rejected(), nullptr);
+}
+
+TEST(Ruvia, worker_wait_signal_consumes_notifications_between_probe_and_handoff_once) {
+    ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {
+        ruvia::worker_signal signal(worker);
+        auto first = signal.wait();
+        ASSERT_FALSE(first.await_ready());
+        signal.notify();
+        signal.notify();
+        ASSERT_FALSE(first.await_suspend(std::noop_coroutine()));
+        first.await_resume();
+        auto next = signal.wait();
+        EXPECT_FALSE(next.await_ready());
+    });
+}
+
+TEST(RuviaDeathTest, worker_wait_signal_requires_await_resume_after_dispatch) {
+    ASSERT_EXIT(
+        {
+            ruvia::test::handoff_worker owner;
+            const ruvia::event_loop_runner_guard runner(owner.attachment_);
+            ruvia::worker_signal signal(owner.worker_);
+            {
+                auto wait = signal.wait();
+                ASSERT_FALSE(wait.await_ready());
+                ASSERT_TRUE(wait.await_suspend(std::noop_coroutine()));
+                signal.notify();
+                ASSERT_NE(owner.io_.poll(), 0U);
+                ruvia::test::exit_success_on_terminate();
+            }
+            std::_Exit(EXIT_FAILURE);
+        },
+        ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+}
+
+TEST(Ruvia, worker_wait_affinity_failure_spends_the_attempt_not_the_resource) {
+    ruvia::test::handoff_worker owner;
+    ruvia::worker_signal signal(owner.worker_);
+    ruvia::pool_lease_scheduler pool(1, owner.worker_);
+    std::optional<ruvia::worker_signal::wait_operation> pending;
+    {
+        const ruvia::event_loop_runner_guard runner(owner.attachment_);
+        pending.emplace(signal.wait());
+        signal.notify();
+    }
+    auto sleep = ruvia::sleep_for(owner.worker_, std::chrono::milliseconds::zero());
+    auto yield = ruvia::yield(owner.worker_);
+    auto lease = pool.acquire();
+    bool initiated = false;
+    auto asio_wait = ruvia::async_asio(owner.worker_, [&initiated](auto handler) {
+        initiated = true;
+        handler(std::error_code{});
+    });
+    const auto reject = [&] {
+        EXPECT_THROW((void)pending->await_ready(), std::logic_error);
+        EXPECT_THROW((void)sleep.await_ready(), std::logic_error);
+        EXPECT_THROW((void)yield.await_ready(), std::logic_error);
+        EXPECT_THROW((void)lease.await_ready(), std::logic_error);
+        EXPECT_THROW((void)asio_wait.await_suspend(std::noop_coroutine()), std::logic_error);
+    };
+    reject();
+    {
+        const ruvia::event_loop_runner_guard runner(owner.attachment_);
+        reject();
+        EXPECT_FALSE(initiated);
+        pending.reset();
+        auto fresh = signal.wait();
+        ASSERT_TRUE(fresh.await_ready());
+        fresh.await_resume();
+        const auto slot = pool.try_acquire();
+        ASSERT_TRUE(slot.has_value());
+        pool.release(*slot);
+    }
+    owner.stop_and_run();
+}
+
+TEST(Ruvia, worker_wait_bounds_move_transfers_the_bound_endpoint_and_start_attempt) {
+    ruvia::test::handoff_worker owner;
+    auto endpoint = owner.worker_;
+    ruvia::wait_bounds source(endpoint);
+    endpoint = {};
+    auto bound = std::move(source);
+    {
+        const ruvia::event_loop_runner_guard runner(owner.attachment_);
+        EXPECT_THROW(source.start(), std::logic_error);
+        bound.start();
+        EXPECT_EQ(bound.worker().id(), owner.worker_.id());
+        EXPECT_THROW(bound.start(), std::logic_error);
+    }
+    owner.stop_and_run();
+}
+
+TEST(RuviaDeathTest, worker_wait_bounds_cannot_move_after_worker_detach) {
+    ASSERT_EXIT(
+        {
+            ruvia::test::handoff_worker owner;
+            ruvia::wait_bounds bound(owner.worker_);
+            {
+                const ruvia::event_loop_runner_guard runner(owner.attachment_);
+                bound.start();
+            }
+            owner.stop_and_run();
+            ASSERT_FALSE(bound.worker().valid());
+            ruvia::test::exit_success_on_terminate();
+            const auto moved = std::move(bound);
+            std::_Exit(EXIT_FAILURE);
+        },
+        ::testing::ExitedWithCode(EXIT_SUCCESS), "");
 }
 
 TEST(Ruvia, pool_lease_scheduler_try_acquire_validation_and_lifecycle) {

@@ -50,6 +50,14 @@ asio::io_context::executor_type asio_executor(const worker_ref& worker_value) {
     return dispatcher->executor();
 }
 
+bool yield_operation::await_ready() {
+    wait_.start();
+    if (!worker_.is_current()) {
+        throw std::logic_error("yield operation must run on its bound worker");
+    }
+    return false;
+}
+
 worker_ref worker_ref::current() noexcept {
     if (const auto* dispatcher = detail::current_worker_dispatcher(); dispatcher != nullptr) {
         if (!dispatcher->attached()) {

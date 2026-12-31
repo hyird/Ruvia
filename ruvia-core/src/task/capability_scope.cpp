@@ -17,99 +17,69 @@ namespace ruvia {
 capability_scope::capability_scope(worker_ref worker) :
     worker_(worker.valid() ? std::move(worker) : throw std::invalid_argument("operation scope worker must be valid")) {}
 
-capability_scope::join_operation::~join_operation() {
-    if (suspended_) {
-        std::terminate();
-    }
-}
-
-capability_scope::join_operation::join_operation(join_operation&& other) noexcept :
-    scope_(std::exchange(other.scope_, nullptr)) {
-    if (other.started_ || other.suspended_) {
-        std::terminate();
-    }
-}
-
 bool capability_scope::join_operation::await_ready() {
-    if (scope_ == nullptr || started_) {
-        throw std::logic_error("scoped operation scope join cannot be awaited");
-    }
-    scope_->check_worker();
-    if (scope_->join_started_) {
-        if (!scope_->join_complete_) {
-            throw std::logic_error("scoped operation scope can only be joined once");
-        }
-        started_ = true;
+    wait_.start();
+    scope_.check_worker();
+    if (scope_.join_.joined()) {
         return true;
     }
-    started_ = true;
-    scope_->join_started_ = true;
-    scope_->expire_for_join();
-    if (!scope_->has_pending_operations()) {
-        scope_->join_complete_ = true;
-        return true;
-    }
-    return false;
+    scope_.join_.claim("operation scope join already in progress");
+    scope_.seal();
+    return !scope_.has_pending_operations();
 }
 
 bool capability_scope::join_operation::await_suspend(std::coroutine_handle<> continuation) noexcept {
-    if (!scope_->has_pending_operations() || scope_->join_continuation_ != nullptr) {
-        std::terminate();
-    }
-    suspended_ = true;
-    scope_->join_continuation_ = continuation;
-    return true;
+    return scope_.join_.suspend(wait_, scope_.has_pending_operations(), continuation);
 }
 
 void capability_scope::join_operation::await_resume() noexcept {
-    suspended_ = false;
+    scope_.join_.finish(wait_);
+}
+
+capability_scope::~capability_scope() {
+    if (retiring_count_ != 0) {
+        std::terminate();
+    }
+    close();
+    // A frame destructor or capability cleanup may itself have started a join.
+    if (join_.joining()) {
+        std::terminate();
+    }
 }
 
 void capability_scope::close() noexcept {
-    close_scope(false);
-}
-
-void capability_scope::close_scope(bool destroying) noexcept {
-    if (!has_pending_operations() && capability_head_ == nullptr && join_continuation_ == nullptr) {
-        active_ = false;
-        return;
-    }
-    if (!on_bound_worker()) {
+    if (running_count_ != 0) {
         std::terminate();
     }
-    if (running_count_ != 0 || (destroying && retiring_count_ != 0)) {
-        std::terminate();
-    }
-    // Cold-frame cleanup may close the scope, but must keep it alive through retirement.
     seal();
-}
-
-void capability_scope::seal() noexcept {
-    if (!active_) {
-        return;
-    }
-    if (!has_pending_operations() && capability_head_ == nullptr && join_continuation_ == nullptr) {
-        active_ = false;
-        return;
-    }
-    if (!on_bound_worker()) {
-        std::terminate();
-    }
-    expire_for_join();
 }
 
 capability_scope::join_operation capability_scope::close_and_join() & noexcept {
     return join_operation(*this);
 }
 
-void capability_scope::expire_for_join() noexcept {
-    ++retiring_count_;
-    active_ = false;
-    while (cold_head_ != nullptr) {
-        cold_head_->retire_from_scope();
+void capability_scope::seal() noexcept {
+    if ((has_pending_operations() || capability_head_ != nullptr || join_.joining()) && !on_bound_worker()) {
+        std::terminate();
     }
-    --retiring_count_;
-    finish_retirement_if_idle();
+    if (!active_) {
+        return;
+    }
+    // Seal admission before destroying any frame: its parameters may reenter.
+    active_ = false;
+    if (cold_head_ == nullptr) {
+        finish_retirement_if_idle();
+        return;
+    }
+    // Keep cleanup visible as a single retirement. A frame destructor may
+    // release its own task handle or unlink the next frame in the list.
+    ++retiring_count_;
+    while (auto* node = cold_head_) {
+        node->inc_ref();
+        node->retire_cold_frame();
+        node->dec_ref();
+    }
+    complete_retiring_operation();
 }
 
 void capability_scope::expire_capabilities() noexcept {
@@ -132,14 +102,7 @@ void capability_scope::finish_retirement_if_idle() noexcept {
             return;
         }
     }
-    if (join_continuation_ == nullptr) {
-        return;
-    }
-    const auto continuation = std::exchange(join_continuation_, {});
-    const worker_ref& bound_worker = worker_;
-    join_complete_ = true;
-    // The joiner may retire this scope's owner once resumed. No further scope access.
-    detail::worker_ref_access::resume_later_or_inline(bound_worker, continuation);
+    join_.notify(worker_);
 }
 
 bool capability_scope::on_bound_worker() const noexcept {
@@ -328,9 +291,7 @@ void scoped_task_header::finish_completion() noexcept {
 }
 
 void scoped_task_node::mark_started_impl() noexcept {
-    if (phase_.load(std::memory_order_relaxed) != scope_phase::cold || scope_ == nullptr || !scope_->on_bound_worker()) [[unlikely]] {
-        terminate_contract_violation();
-    }
+    // No user code or suspension between prepare_start_impl() and this commit.
     scope_->promote_cold_to_running(*this);
     phase_.store(scope_phase::running, std::memory_order_release);
 }
@@ -338,14 +299,11 @@ void scoped_task_node::mark_started_impl() noexcept {
 void scoped_task_node::prepare_start_impl() const {
     check_start_worker_impl();
     const auto phase = phase_.load(std::memory_order_relaxed);
-    if (phase == scope_phase::expired) {
+    if (phase == scope_phase::expired || (phase == scope_phase::cold && !scope_->active_)) {
         throw std::logic_error("capability operation scope has expired");
     }
     if (phase != scope_phase::cold) {
         throw std::logic_error("capability operation can only be awaited once");
-    }
-    if (coroutine_address_ == nullptr) {
-        throw std::logic_error("cannot start an empty ruvia::task");
     }
 }
 
@@ -371,33 +329,13 @@ void scoped_task_node::finish_completion_impl() noexcept {
     dec_ref();
 }
 
-void scoped_task_node::retire_from_scope() noexcept {
-    if (phase_.load(std::memory_order_relaxed) != scope_phase::cold || scope_ == nullptr || !scope_->on_bound_worker()) [[unlikely]] {
-        std::terminate();
-    }
+void scoped_task_node::retire_cold_frame() noexcept {
     auto* scope = std::exchange(scope_, nullptr);
     scope->unlink_cold(*this);
-    ++scope->retiring_count_;
-    // Pin the node across frame destruction in case a cold coroutine local's
-    // destructor reentrantly destroys the owning task<T> handle.
-    inc_ref();
     phase_.store(scope_phase::retiring, std::memory_order_release);
     destroy_coroutine_frame();
-    // A foreign starter may now accept the expired handle, but not access
-    // the scope. The pin held by the retiring call protects the node itself.
+    // A foreign owner may release the expired handle after this publication.
     phase_.store(scope_phase::expired, std::memory_order_release);
-    --scope->retiring_count_;
-    dec_ref();
-}
-
-void scoped_task_node::retire_cold_owner() noexcept {
-    auto* scope = std::exchange(scope_, nullptr);
-    scope->unlink_cold(*this);
-    ++scope->retiring_count_;
-    phase_.store(scope_phase::retiring, std::memory_order_release);
-    destroy_coroutine_frame();
-    phase_.store(scope_phase::expired, std::memory_order_release);
-    scope->complete_retiring_operation();
 }
 
 }  // namespace detail
