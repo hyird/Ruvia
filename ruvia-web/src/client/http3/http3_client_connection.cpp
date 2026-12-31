@@ -301,6 +301,7 @@ task<client_attempt_result> http3_client_connection::execute(client_request_exec
         co_return client_attempt_status::unprocessed;
     }
     self.capture_connection_info(response, self.requests_++ != 0);
+    item.alternative_ = execution.alternative();
     item.early_ = !self.quic_->handshake_completed();
     item.begin_exchange(self.input_packets_);
     try {

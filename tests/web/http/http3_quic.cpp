@@ -272,6 +272,11 @@ void register_resumption_routes(ruvia::router& routes) {
     routes.get("/resumption/route", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         co_return make_route_response(c);
     });
+    routes.get("/resumption/misdirected", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+        auto response = make_route_response(c);
+        response.status(ruvia::http_status::misdirected_request);
+        co_return response;
+    });
     routes.post("/resumption/route", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         (void)co_await c.body().read_text();
         co_return make_route_response(c);
@@ -819,10 +824,13 @@ TEST(Ruvia, http3_websocket_reselects_tcp_without_replaying_or_disabling_alt_svc
             negotiate,
             http1_single_slot,
             rejected,
+            misdirected,
         };
-        for (const auto mode : {scenario::negotiate, scenario::http1_single_slot, scenario::rejected}) {
+        for (const auto mode : {scenario::negotiate, scenario::http1_single_slot, scenario::rejected, scenario::misdirected}) {
             SCOPED_TRACE(static_cast<int>(mode));
-            const bool enabled = mode == scenario::rejected;
+            const bool misdirected = mode == scenario::misdirected;
+            const bool enabled = mode == scenario::rejected || misdirected;
+            const auto rejection = misdirected ? ruvia::http_status::misdirected_request : ruvia::http_status::forbidden;
             const bool single_slot = mode == scenario::http1_single_slot;
             asio::ip::udp::socket alternative(ruvia::asio_context(loop), {asio::ip::address_v4::loopback(), 0});
             const auto port = alternative.local_endpoint().port();
@@ -831,7 +839,7 @@ TEST(Ruvia, http3_websocket_reselects_tcp_without_replaying_or_disabling_alt_svc
             cfg.connection_limits_.max_open_ = single_slot ? 1 : 2;
             quic_peer_state state;
             ruvia::task_group tasks(loop.worker());
-            tasks.spawn(serve_quic_peer(alternative, *identity.context_.native_handle(), {.http3_ = {.enable_connect_protocol_ = enabled}}, state, [enabled](ruvia::http3_quic_connection& connection, const ruvia::http3_event& event) {
+            tasks.spawn(serve_quic_peer(alternative, *identity.context_.native_handle(), {.http3_ = {.enable_connect_protocol_ = enabled}}, state, [enabled, rejection](ruvia::http3_quic_connection& connection, const ruvia::http3_event& event) {
                 const auto* head = event.request_head();
                 if (!head) {
                     return;
@@ -848,7 +856,7 @@ TEST(Ruvia, http3_websocket_reselects_tcp_without_replaying_or_disabling_alt_svc
                     EXPECT_EQ(head->stream_id(), enabled ? 4U : 0U);
                 }
                 ruvia::http_response response;
-                response.status(websocket ? ruvia::http_status::forbidden : ruvia::http_status::no_content);
+                response.status(websocket ? rejection : ruvia::http_status::no_content);
                 EXPECT_TRUE(connection.submit_response_head(head->stream_id(), response));
             }));
             std::exception_ptr failure;
@@ -867,8 +875,15 @@ TEST(Ruvia, http3_websocket_reselects_tcp_without_replaying_or_disabling_alt_svc
                         EXPECT_FALSE(opened);
                         if (!opened) {
                             EXPECT_EQ(opened.error().code(), ruvia::http_client_errc::handshake_rejected);
-                            EXPECT_EQ(opened.error().status(), ruvia::http_status::forbidden);
+                            EXPECT_EQ(opened.error().status(), rejection);
                             EXPECT_TRUE(opened.error().request_written());
+                        }
+                        if (misdirected) {
+                            auto after = unwrap_client(co_await client.get("/learn").send());
+                            EXPECT_NE(after.protocol_version(), ruvia::http_protocol_version::http3);
+                            EXPECT_TRUE(after.ok());
+                            (void)co_await read_text(after);
+                            co_return;
                         }
                     } else {
                         auto ws = unwrap_client(std::move(opened));
@@ -907,6 +922,67 @@ TEST(Ruvia, http3_websocket_reselects_tcp_without_replaying_or_disabling_alt_svc
                 std::rethrow_exception(failure);
             }
         }
+    });
+}
+
+TEST(Ruvia, http3_alt_svc_scopes_421_to_the_selected_service_and_origin) {
+    auto& server = h3_group_server::shared();
+    auto cfg = server.outbound_config(false);
+    cfg.base_url_ = "https://a.localhost";
+    cfg.dial_host_ = "127.0.0.1";
+    cfg.dial_port_ = server.enabled_tcp_port();
+    cfg.versions_ = {.http2_ = false, .http3_ = true};
+    const auto first = std::to_string(server.enabled_endpoint().port());
+    const auto second = std::to_string(server.disabled_endpoint().port());
+    const auto advertise = "h3=\":" + first + "\"";
+    const auto both = advertise + ", h3=\":" + second + "\"";
+    run_on_pool(1, [&](ruvia::event_loop_ref loop) -> ruvia::task<void> {
+        co_await with_client(loop, cfg, [&](ruvia::http_client& owner) -> ruvia::task<void> {
+            const auto client = owner.executor();
+            const auto tcp = ruvia::http_protocol_version::http11;
+            const auto h3 = ruvia::http_protocol_version::http3;
+            const auto reject = [&](ruvia::http_client_request_options options, std::string_view field, ruvia::http_protocol_version version) -> ruvia::task<void> {
+                auto response = (co_await client.get("/resumption/misdirected").configure(std::move(options)).set_header("x-advertise-alternative", field).set_header("Alt-Used", "caller.example").send()).value();
+                EXPECT_EQ(response.status(), ruvia::http_status::misdirected_request);
+                EXPECT_EQ(response.protocol_version(), version);
+                EXPECT_EQ(response.header("alt-svc"), field);
+                (void)co_await read_text(response);
+            };
+            const auto fetch = [&](ruvia::http_client_request_options options, std::string_view field, ruvia::http_protocol_version version, std::optional<std::string_view> used = std::nullopt) -> ruvia::task<void> {
+                auto response = (co_await client.get("/resumption/route").configure(std::move(options)).set_header("x-advertise-alternative", field).send()).value();
+                EXPECT_TRUE(response.ok());
+                EXPECT_EQ(response.protocol_version(), version);
+                EXPECT_EQ(response.header("x-received-alt-used"), used);
+                (void)co_await read_text(response);
+            };
+
+            // A 421 from the origin can neither install an alternative nor clear one.
+            co_await reject({}, advertise, tcp);
+            co_await fetch({}, both, tcp);
+            co_await reject({.versions_ = ruvia::http_client_versions{.http2_ = false}}, "clear", tcp);
+
+            // Same dial endpoint and SNI, but neither a different host nor a different port shares the entry.
+            co_await fetch(route_options("c.localhost", "a.localhost"), advertise, tcp);
+            co_await fetch(route_options("a.localhost:8443"), "clear", tcp);
+            auto direct = route_options("a.localhost");
+            direct.dial_port_ = ruvia::port_number(server.enabled_endpoint().port());
+            direct.versions_ = {.http1_ = false, .http2_ = false, .http3_ = true};
+            co_await reject(std::move(direct), "clear", h3);
+
+            // Reject the first alternative, preserving the second even though the 421 says clear.
+            auto rejected = (co_await client.get("/resumption/misdirected").configure(route_options("A.LOCALHOST:443", "a.localhost")).set_header("x-advertise-alternative", "clear").send()).value();
+            EXPECT_EQ(rejected.status(), ruvia::http_status::misdirected_request);
+            EXPECT_EQ(rejected.header("x-received-alt-used"), "A.LOCALHOST:" + first);
+            auto next = (co_await client.get("/resumption/misdirected").set_header("x-advertise-alternative", advertise).send()).value();
+            EXPECT_EQ(next.status(), ruvia::http_status::misdirected_request);
+            EXPECT_EQ(next.header("x-received-alt-used"), "a.localhost:" + second);
+            (void)co_await read_text(rejected);
+            (void)co_await read_text(next);
+            co_await fetch({}, advertise, tcp);
+            co_await reject({}, advertise, h3);
+            co_await fetch({}, "clear", tcp);
+            co_await fetch(route_options("c.localhost", "a.localhost"), "clear", h3, "c.localhost:" + first);
+        });
     });
 }
 

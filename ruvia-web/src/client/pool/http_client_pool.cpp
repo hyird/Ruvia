@@ -849,13 +849,12 @@ task<client_attempt_result> http_client_pool::execute_http3(client_request_execu
     auto host = route.dial_host_;
     auto port = route.dial_port_;
     if (const auto* alternative = execution.alternative()) {
-        const auto& alternative_host = alternative->advertised_host_;
-        host = http_client_alt_svc_dial_host(alternative_host, route.dial_host_);
+        host = http_client_alt_svc_dial_host(alternative->advertised_host_, route.dial_host_);
         port = alternative->port_;
-        const auto advertised_host = alternative_host.empty() ? route.origin_.host() : std::string_view(alternative_host);
         if (std::ranges::none_of(request.headers(), [](const http_header& field) {
             return http_ascii_equals_ignore_case(field.name(), "alt-used");
         })) {
+            const auto advertised_host = alternative->host(route.origin_.host());
             if (port == 443) {
                 alt_used = advertised_host;
             } else {
@@ -873,7 +872,7 @@ task<client_attempt_result> http_client_pool::execute_http3(client_request_execu
     const connection_use_guard use(*this, connection);
     auto result = co_await connection.execute(execution, alt_used);
     if (const auto* status = std::get_if<client_attempt_status>(&result); status && *status == client_attempt_status::alternative_failed) {
-        advertisement_inbox_.mark_alt_svc_broken(route, host, port);
+        advertisement_inbox_.alt_svc().mark_broken(route, host, port);
     }
     co_return result;
 }

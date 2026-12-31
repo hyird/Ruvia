@@ -286,6 +286,19 @@ TEST(Ruvia, http3_connect_preserves_zero_length_and_rejects_fragmented_nonzero_o
     }
 }
 
+TEST(Ruvia, http3_masque_requires_a_path_component_before_the_query) {
+    http3_peers peers({.enable_connect_protocol_ = true});
+    ASSERT_TRUE(peers.exchange_settings());
+    const auto invalid = std::to_array<http3_wire_field>({{":method", "CONNECT"}, {":protocol", "connect-udp"}, {":scheme", "custom"}, {":authority", "proxy.test"}, {":path", "?h=host&p=53"}});
+    EXPECT_TRUE(rejected(receive_request(peers, invalid, false), peers.server_));
+    ruvia::http_request_head_view request{.method_ = "CONNECT", .protocol_ = "connect-ip", .scheme_ = "custom", .authority_ = "proxy.test", .target_ = "?target=*"};
+    EXPECT_EQ(peers.client_.submit_request_head(4, request), ruvia::http_submit_status::invalid_message);
+    request.target_ = "/?target=*";
+    const auto head = peers.deliver_request_head(4, request);
+    ASSERT_TRUE(head);
+    EXPECT_EQ(head->path(), "/?target=*");
+}
+
 TEST(Ruvia, http3_capsule_tunnels_reject_content_fields_and_incompatible_success_codes) {
     http3_peers peers({.enable_connect_protocol_ = true});
     ASSERT_TRUE(peers.exchange_settings());

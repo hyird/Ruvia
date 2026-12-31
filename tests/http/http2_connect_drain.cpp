@@ -663,8 +663,9 @@ TEST(Ruvia, http2_request_path_non_http_and_target_policy_rules) {
         (void)peers.send_request({.method_ = "CONNECT", .protocol_ = "example", .scheme_ = "custom", .authority_ = "example.test", .target_ = ""});
         const auto ext = take_request_head(peers.server_);
         ASSERT_TRUE(ext && ext->snapshot().connect_pending_ && ext->request_view().path_.empty());
+        EXPECT_EQ(peers.client_.submit_request_head({.method_ = "CONNECT", .protocol_ = "connect-udp", .scheme_ = "custom", .authority_ = "example.test", .target_ = "?h=host&p=53"}).error(), ruvia::http_submit_status::invalid_message);
     }
-    for (const auto& [proto, scheme, path] : std::array<std::tuple<std::string_view, std::string_view, std::optional<std::string_view>>, 3>{{{"example", "custom", std::nullopt}, {"example", "https", ""}, {"websocket", "custom", ""}}}) {
+    for (const auto& [proto, scheme, path] : std::array<std::tuple<std::string_view, std::string_view, std::optional<std::string_view>>, 4>{{{"example", "custom", std::nullopt}, {"example", "https", ""}, {"websocket", "custom", ""}, {"connect-ip", "custom", "?target=*"}}}) {
         auto server = server_without_preface();
         auto block = encode_headers({{":method", "CONNECT"}, {":protocol", proto}, {":scheme", scheme}, {":authority", "example.test"}});
         if (path) {
@@ -739,6 +740,18 @@ TEST(Ruvia, http2_settings_validate_overwritten_values_before_acknowledging) {
         const auto frames = take_frames(client);
         EXPECT_TRUE(has_frame(frames, ruvia::http2_frame_type::goaway, 0));
         EXPECT_FALSE(has_frame(frames, ruvia::http2_frame_type::settings, 0));
+    }
+
+    // The last entry restores the previous frame's value, but the
+    // intermediate change is still processed (RFC 9113 §6.5.3).
+    for (const auto name : {id::enable_connect_protocol, id::no_rfc7540_priorities}) {
+        auto client = client_without_preface();
+        const auto enabled = setting_payload(name, 1);
+        ASSERT_EQ(feed_wire(client, settings_frame(enabled)), status::accepted);
+        (void)take_frames(client);
+        EXPECT_EQ(feed_wire(client, settings_frame(setting_payload(name, 0) + enabled)), status::protocol_failure);
+        EXPECT_EQ(client.connection_error(), error::protocol_error);
+        EXPECT_FALSE(has_frame(take_frames(client), ruvia::http2_frame_type::settings, 0));
     }
 
     // A valid intermediate value can still overflow an existing stream window.

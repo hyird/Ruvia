@@ -327,6 +327,8 @@ public:
 
     [[nodiscard]] http3_transport_status shutdown_stream_read(http_stream_id stream_id, std::optional<http3_error_code> peer_error = std::nullopt);
     [[nodiscard]] http3_transport_status shutdown_stream_write(http_stream_id stream_id, std::optional<http3_error_code> peer_error = std::nullopt);
+    // Server-side cumulative client stream credit (RFC 9000 §4.6).
+    // Starts at max_concurrent_streams_ for a standalone codec.
     void set_max_client_streams_bidi(std::uint64_t max_streams) noexcept;
 
     [[nodiscard]] http_submit_status submit_request_head(http_stream_id stream_id, const http_request_head_view& request);
@@ -354,8 +356,9 @@ public:
     [[nodiscard]] bool output_flushed(http_stream_id stream_id) const noexcept;
     [[nodiscard]] std::size_t available_output_bytes(http_stream_id stream_id) const noexcept;
 
-    // RFC 9297 §§2–2.1: unknown or receive-closed streams drop datagrams.
-    // A request without Datagram semantics is aborted, not the connection.
+    // RFC 9297 §§2–2.1: the server rejects IDs beyond client stream credit
+    // with H3_ID_ERROR. Otherwise unknown or receive-closed streams drop
+    // datagrams. A request without Datagram semantics is aborted, not the connection.
     [[nodiscard]] http3_transport_result read_datagram(std::span<const std::byte> payload) &;
     http3_transport_result read_datagram(std::span<const std::byte>) && = delete;
     template <detail::temporary_owning_contiguous_range<std::byte> bytes_type>

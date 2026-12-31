@@ -375,6 +375,11 @@ void mark_http1_connection_close(http_response& response, http1_connection_close
 namespace {
 
 [[nodiscard]] tl::expected<http1_request_connection_plan, http_response_head_error> commit_http1_response(http_response& response, http1_request_connection_plan plan, std::optional<std::uint64_t> content_length) {
+    // RFC 9112 §6.3: a 2xx CONNECT switches to tunnel bytes at the end of
+    // the head. Only prepare_http1_connect_response_head handles that handoff.
+    if (plan.tunnel_request() && response.status().is_successful()) {
+        return tl::unexpected(http_response_head_error::invalid_message);
+    }
     if (!detail::has_required_response_fields(response, content_length, plan.tunnel_request())) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
@@ -387,7 +392,7 @@ namespace {
     const bool preserve_upgrade = upgrade_protocols.has_field();
     // A failed CONNECT never becomes a tunnel. RFC 9931 section 8 requires
     // closing instead of interpreting optimistic tunnel data as more requests.
-    if (response_options.close() || (plan.tunnel_request() && !response.status().is_successful())) {
+    if (response_options.close() || plan.tunnel_request()) {
         plan = plan.require_close();
     }
     if (plan.close_policy() == http1_close_policy::close_after_response) {

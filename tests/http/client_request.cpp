@@ -521,6 +521,11 @@ TEST(Ruvia, http1_client_connect_udp_errors_proxy_utf8_and_forwarding) {
     };
 
     const http_header_view valid_cap[] = {capsule};
+    const auto closing = prepare_http1_client_request(origin, {.protocol_ = "connect-udp", .target_ = "/udp", .headers_ = valid_cap}, untouched, {.close_policy_ = http1_close_policy::close_after_response});
+    const auto* closing_error = std::get_if<http1_client_request_prepare_error>(&closing);
+    ASSERT_NE(closing_error, nullptr);
+    EXPECT_EQ(*closing_error, http1_client_request_prepare_error::invalid_close_policy);
+    EXPECT_TRUE(all_eq(untouched, 'z'));
     std::string huge_target(max_http_header_bytes, 'a');
     huge_target.front() = '/';
     for (const auto& [target, err] : {std::pair<std::string_view, http1_client_request_prepare_error>{"relative", http1_client_request_prepare_error::invalid_target}, {"*", http1_client_request_prepare_error::invalid_target}, {huge_target, http1_client_request_prepare_error::header_too_large}}) {

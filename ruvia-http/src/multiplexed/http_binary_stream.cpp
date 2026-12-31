@@ -56,9 +56,14 @@ binary_connect_protocol classify_binary_connect(std::string_view protocol, std::
     // RFC 9298 §3.4 and RFC 9484 §4.4: these tokens define Datagram
     // semantics even without the optional Capsule-Protocol indication.
     const bool masque = protocol == "connect-udp" || protocol == "connect-ip";
+    // A query alone does not supply the mandatory absolute path of the
+    // expanded proxy URI, even for other schemes (RFC 9298 §2, RFC 9484 §3).
+    if (masque && (authority.empty() || !path.starts_with('/'))) {
+        return binary_connect_protocol::invalid;
+    }
     const bool incompatible = has_capsule_content_fields(headers);
     if (masque || indicates_capsules(headers)) {
-        return incompatible || (masque && (authority.empty() || path.empty())) ? binary_connect_protocol::invalid : binary_connect_protocol::datagrams;
+        return incompatible ? binary_connect_protocol::invalid : binary_connect_protocol::datagrams;
     }
     return incompatible ? binary_connect_protocol::extension_with_content_fields : binary_connect_protocol::extension;
 }

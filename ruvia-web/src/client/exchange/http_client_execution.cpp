@@ -65,8 +65,8 @@ client_request_execution::client_request_execution(const http_client_request_sto
     const auto& route = request.route();
     if (route.versions_.http3_ && !request.is_upgrade()) {
         http3_ = !route.versions_.http1_ && !route.versions_.http2_;
-        if (!http3_ && advertisements.has_alt_svc()) {
-            alternative_ = advertisements.select_alt_svc(route);
+        if (!http3_ && !advertisements.alt_svc().empty()) {
+            alternative_ = advertisements.alt_svc().select(route);
             http3_ = alternative_.has_value();
         }
     }

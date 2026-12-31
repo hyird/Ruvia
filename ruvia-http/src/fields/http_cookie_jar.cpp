@@ -137,6 +137,21 @@ bool http_cookie_jar::cookie_path_matches(std::string_view request_path, std::st
     return request_path.size() == cookie_path.size() || cookie_path.back() == '/' || request_path[cookie_path.size()] == '/';
 }
 
+bool http_cookie_jar::resolve_request_target(std::string_view& target) const noexcept {
+    if (target.empty() || target.starts_with('/') || target == "*") {
+        return true;
+    }
+    // RFC 6265 sections 5.3 and 5.4 use the request URI's host and scheme.
+    // Only reduce an absolute URI to a path once it belongs to this jar.
+    const auto url = parse_http_url(target, http_url_parse_options{.request_target_policy_ = http_request_target_policy::proxy_preserve_utf8});
+    const auto scheme = scheme_ == http_scheme::https ? "https" : "http";
+    if (!url || !http_ascii_equals_ignore_case(url->scheme(), scheme) || !cookie_domains_equal(host_, url->authority().host())) {
+        return false;
+    }
+    target = url->path();
+    return true;
+}
+
 std::string_view http_cookie_jar::request_path_only(std::string_view target) noexcept {
     const auto path_or_absolute_uri = target.substr(0, target.find_first_of("?#"));
     if (!path_or_absolute_uri.empty() && path_or_absolute_uri.front() != '/') {
@@ -420,8 +435,15 @@ bool http_cookie_jar::receive_set_cookie(cookie_receipt& receipt, std::string_vi
 }
 
 bool http_cookie_jar::apply_set_cookie(std::string_view request_target, std::string_view set_cookie_value, std::chrono::system_clock::time_point now) {
+    const bool expires = next_expiry_check_ && now >= *next_expiry_check_;
+    if (!resolve_request_target(request_target)) {
+        if (expires) {
+            discard_expired(now);
+        }
+        return false;
+    }
     cookie_receipt receipt{request_target, now};
-    if (!next_expiry_check_ || now < *next_expiry_check_) {
+    if (!expires) {
         return receive_set_cookie(receipt, set_cookie_value);
     }
     std::optional<std::string> saved_field;
@@ -443,7 +465,7 @@ void http_cookie_jar::apply_response_cookies(std::string_view request_target, co
     auto first = std::ranges::find_if(headers, is_set_cookie);
     const auto end = headers.end();
     const bool expires = next_expiry_check_ && now >= *next_expiry_check_;
-    if (first == end) {
+    if (first == end || !resolve_request_target(request_target)) {
         if (expires) {
             discard_expired(now);
         }

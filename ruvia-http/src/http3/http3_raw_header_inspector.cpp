@@ -436,7 +436,7 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
                 // Validate the element even if nghttp3 skips a long Priority Field Value.
                 if (const auto id = control_integer_.take(payload)) {
                     priority_id_pending_ = false;
-                    if ((*id & 3U) != 0) {
+                    if ((*id & 3U) != 0 || *id / 4 >= client_stream_limit_) {
                         record_protocol_error(NGHTTP3_ERR_H3_ID_ERROR);
                     }
                 } else if (ended) {

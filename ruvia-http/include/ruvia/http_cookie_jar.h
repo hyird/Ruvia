@@ -26,7 +26,8 @@ struct http_cookie_jar_options final {
 // Sans-I/O RFC 6265 client cookie jar for a fixed origin. Validates Domain,
 // Path, Secure, SameSite=None, Partitioned, and __Secure-/__Host- prefixes,
 // caps Max-Age/Expires at 400 days, evicts expired entries, and enforces
-// count and byte budgets.
+// count and byte budgets. An absolute request target must match the fixed
+// scheme and host (not the port) to send or receive cookies.
 class http_cookie_jar final {
 public:
     // An HTTP(S) scheme and nonempty host without a port are required;
@@ -127,7 +128,7 @@ private:
         if (cookies_.empty()) {
             return;
         }
-        auto path = request_path_only(request_target);
+        auto path = resolve_request_target(request_target) ? request_path_only(request_target) : std::string_view{};
         std::optional<std::string> saved_path;
         if (next_expiry_check_ && now >= *next_expiry_check_) {
             if (borrows_cookie_text(path)) {
@@ -152,6 +153,7 @@ private:
     }
 
     void normalize_host();
+    [[nodiscard]] bool resolve_request_target(std::string_view& target) const noexcept;
     void set_cookie_impl(std::string_view name, std::string_view value, std::string* owned_name, std::string* owned_value);
     [[nodiscard]] bool receive_set_cookie(cookie_receipt& receipt, std::string_view field);
     [[nodiscard]] bool borrows_cookie_text(std::string_view text) const noexcept;

@@ -103,7 +103,7 @@ http3_connection::impl::impl(const detail::http3_engine_options& options, const 
     connection_.reset(raw_connection);
     nghttp3_conn_set_max_concurrent_streams(connection_.get(), local_settings_.max_concurrent_streams_);
     if (role_ == http_connection_role::server) {
-        nghttp3_conn_set_max_client_streams_bidi(connection_.get(), options.initial_client_stream_limit_);
+        extend_client_stream_limit(options.initial_client_stream_limit_);
     }
 }
 
@@ -711,6 +711,11 @@ http3_transport_result http3_connection::read_datagram(std::span<const std::byte
     if (!impl_->local_settings_.enable_h3_datagram_ || !parsed || parsed->value_ > ((std::uint64_t{1} << 60) - 1)) {
         return impl_->fail(http3_error_code::datagram_error);
     }
+    // RFC 9297 §2.1: an unopened stream can race the datagram, but the
+    // server knows which streams its current QUIC credit permits.
+    if (impl_->role_ == http_connection_role::server && parsed->value_ >= impl_->raw_header_inspector_.client_stream_limit()) {
+        return impl_->fail(http3_error_code::id_error);
+    }
     const auto id = parsed->value_ * 4;
     auto* stream = impl_->find_stream(static_cast<std::int64_t>(id));
     // RFC 9297 §§2–2.1: drop before the request is known and after FIN.
@@ -982,7 +987,7 @@ http3_transport_status http3_connection::shutdown_stream_write(http_stream_id st
 
 void http3_connection::set_max_client_streams_bidi(std::uint64_t max_streams) noexcept {
     if (impl_->role_ == http_connection_role::server && !impl_->connection_error_) {
-        nghttp3_conn_set_max_client_streams_bidi(impl_->connection_.get(), max_streams);
+        impl_->extend_client_stream_limit(max_streams);
     }
 }
 

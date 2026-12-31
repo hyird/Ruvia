@@ -117,9 +117,7 @@ websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer, std
     std::size_t header_size = 2;
 
     const auto frame_start = decode_websocket_frame_start(raw[0], raw[1], options);
-    // RFC 6455 §§5.2, 5.5, 6.2: lengths use the shortest encoding, so
-    // neither extended-length marker can start a valid control frame.
-    if (!frame_start || detail::is_invalid_websocket_control_frame(frame_start->kind(), length)) {
+    if (!frame_start) {
         return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
     }
     if (length == 126) {

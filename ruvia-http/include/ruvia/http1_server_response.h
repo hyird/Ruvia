@@ -358,7 +358,8 @@ class prepared_http1_response_stream;
 // head serialization; a head this endpoint cannot send (for example a 426
 // without an Upgrade protocol, or a Transfer-Encoding other than exactly
 // `chunked`) returns http_response_head_error::invalid_message before the
-// response changes.
+// response changes. A 2xx CONNECT is not an ordinary HTTP commit: use
+// prepare_http1_connect_response_head() to hand off the connection.
 [[nodiscard]] tl::expected<http1_request_connection_plan, http_response_head_error> commit_http1_final_response(http_response& response, http1_request_connection_plan plan);
 
 // Commit-time result. This object combines request/version/runtime constraints with
@@ -408,6 +409,7 @@ private:
 // (which overrides it, RFC 9112 §6.3), selects known_length framing for a
 // body-carrying response on either HTTP/1 version; otherwise the plan's chunked
 // or close-delimited framing applies and Content-Length is dropped.
+// Like commit_http1_final_response(), this rejects a successful CONNECT.
 [[nodiscard]] tl::expected<prepared_http1_response_stream, http_response_head_error> prepare_http1_response_stream_head(http_response response, const http1_response_stream_plan& plan, http_response_trailer_intent trailer_intent = http_response_trailer_intent::none);
 
 // The successful head ends HTTP framing and transfers the connection to a

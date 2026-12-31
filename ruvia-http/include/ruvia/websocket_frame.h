@@ -113,7 +113,7 @@ struct websocket_frame_header_options final {
     websocket_frame_masking masking_{websocket_frame_masking::unmasked};
 };
 
-// Validated first-byte semantics. The raw continuation opcode is preserved as
+// Validated two-byte frame prefix. The raw continuation opcode is preserved as
 // its own kind instead of being normalized to Text plus an independent boolean;
 // compression is likewise admitted only where RFC 7692 permits RSV1.
 class websocket_frame_start final {
@@ -200,7 +200,13 @@ namespace detail {
     if ((first & 0x30U) != 0 || ((second & 0x80U) != 0) != (options.masking_ == websocket_frame_masking::masked) || (rsv1 && !options.permessage_deflate_) || detail::is_invalid_websocket_opcode(raw_opcode, rsv1, final)) {
         return std::nullopt;
     }
-    return websocket_frame_start(static_cast<websocket_frame_kind>(raw_opcode), final, rsv1);
+    // Control frames use the shortest length encoding; both extended
+    // markers already exceed their limit (RFC 6455 §§5.2, 5.5).
+    const auto kind = static_cast<websocket_frame_kind>(raw_opcode);
+    if (detail::is_invalid_websocket_control_frame(kind, second & 0x7FU)) {
+        return std::nullopt;
+    }
+    return websocket_frame_start(kind, final, rsv1);
 }
 
 // Encodes a frame header without the masking key. When masking is selected,

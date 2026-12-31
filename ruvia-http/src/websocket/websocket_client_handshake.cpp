@@ -85,7 +85,6 @@ template <typename fields_range>
 tl::expected<websocket_client_negotiation_result_view, error_type> validate(const fields_range& fields_value, std::string_view offered_subprotocols, const websocket_client_deflate_offer& offer, bool extended) {
     websocket_client_negotiation_result_view result;
     std::size_t selected = 0;
-    bool extensions_present = false;
     for (const auto& field : fields_value) {
         const auto& classification = detail::classify_http_field_name(field.name());
         const auto kind = classification.kind_;
@@ -96,16 +95,12 @@ tl::expected<websocket_client_negotiation_result_view, error_type> validate(cons
                 return tl::unexpected(error_type::subprotocol);
             }
         } else if (kind == detail::http_field_kind::sec_websocket_extensions) {
-            extensions_present = true;
-            // Only one selection is supported. Ignore empty list members
-            // at either end; an interior comma cannot be part of a valid
-            // extension token, even after quoted-pair decoding (RFC 6455 §4.3).
+            // RFC 6455 §11.3.2 permits repeated fields only in requests.
+            // Empty list members are ignored within the one response field,
+            // which must still contain a selection (§9.1).
             const auto value = field.value();
             const auto first = value.find_first_not_of(" \t,");
-            if (first == std::string_view::npos) {
-                continue;
-            }
-            if (result.compression_.enabled_) {
+            if (first == std::string_view::npos || result.compression_.enabled_) {
                 return tl::unexpected(error_type::extensions);
             }
             const auto last = value.find_last_not_of(" \t,");
@@ -120,9 +115,6 @@ tl::expected<websocket_client_negotiation_result_view, error_type> validate(cons
             // and therefore not processed (RFC 8441 section 5).
             return tl::unexpected(error_type::forbidden_field);
         }
-    }
-    if (extensions_present && !result.compression_.enabled_) {
-        return tl::unexpected(error_type::extensions);
     }
     return result;
 }

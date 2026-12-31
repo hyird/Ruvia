@@ -43,9 +43,8 @@ enum class cookie_attribute_policy : std::uint8_t {
 // Expires date in the past (RFC 6265 section 3.1) instead of Max-Age=0.
 inline constexpr std::chrono::system_clock::time_point cookie_deletion_expires{};
 
-// RFC 6265bis user-agent cookie-age-limit (400 days): the outbound cookie jar caps
-// received lifetimes at this value. The Set-Cookie writer does not enforce it,
-// since the limit binds user agents, not servers.
+// Local user-agent policy based on the 6265bis draft: the outbound cookie jar
+// caps received lifetimes at 400 days. The Set-Cookie writer does not enforce it.
 inline constexpr std::int64_t max_cookie_age_seconds = 34560000;
 
 // One Cookie request cookie-pair, "name=value". The '=' is always written,
@@ -244,11 +243,12 @@ enum class http_set_cookie_attribute : std::uint8_t {
 // Borrowed, allocation-free Set-Cookie fields for outbound client runtimes,
 // following the RFC 6265 section 5.2 user-agent algorithm. A cookie without '=',
 // with an empty name, over 4096 name+value bytes, or with a control byte other
-// than HTAB is rejected. Unknown and oversized attributes are ignored. path() is
-// empty when the last Path value is
-// empty or does not start with '/', meaning the caller's default-path. An empty
-// Domain value is ignored; a leading '.' is removed, so domain() may be empty
-// (host-only) and is not validated beyond domain-matching by the caller. Expires follows RFC 6265 cookie-date token grammar, including its
+// than HTAB is rejected. Unknown attributes and extension attributes with
+// values over 1024 bytes are ignored. path() is empty when the last Path value
+// is empty or does not start with '/', meaning the caller's default-path.
+// An empty Domain value is ignored; a leading '.' is removed, so domain() may
+// be empty (host-only) and is not validated beyond domain-matching by the caller.
+// Expires follows RFC 6265 cookie-date token grammar, including its
 // permitted suffixes; this does not relax the separate HTTP-date grammar.
 // Partitioned is reported independently of Secure; callers own origin policy.
 class http_set_cookie_view final {

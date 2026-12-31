@@ -235,6 +235,10 @@ public:
     [[nodiscard]] http3_transport_result fail(int library_error) noexcept;
     [[nodiscard]] http3_transport_result submit_final_goaway();
     [[nodiscard]] http3_transport_result reply_to_goaway();
+    void extend_client_stream_limit(std::uint64_t limit) noexcept {
+        raw_header_inspector_.extend_client_stream_limit(limit);
+        nghttp3_conn_set_max_client_streams_bidi(connection_.get(), raw_header_inspector_.client_stream_limit());
+    }
     [[nodiscard]] http3_transport_status transport_status_from(int result) noexcept;
     // The native ID for a transport stream operation, or the status it reports
     // on a failed connection or an out-of-range ID.

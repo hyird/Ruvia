@@ -43,25 +43,32 @@ http_transfer_encoding_parse_status http_transfer_encoding_state::parse_field(st
             next_codings = value_->non_chunked()->transfer_codings();
         }
     }
+    bool saw_chunked = saw_chunked_;
     bool unsupported = unsupported_;
     bool malformed = false;
-    http_visit_comma_separated_quoted_field_items(field_value, [&next_codings, &final_chunked, &unsupported, &malformed](std::string_view item) {
+    http_visit_comma_separated_quoted_field_items(field_value, [&next_codings, &final_chunked, &saw_chunked, &unsupported, &malformed](std::string_view item) {
         if (item.empty()) {
             return true;
         }
         std::string_view coding;
         bool has_parameters = false;
-        if (final_chunked || !http_parse_transfer_coding_syntax(item, coding, has_parameters)) {
+        if (!http_parse_transfer_coding_syntax(item, coding, has_parameters)) {
             malformed = true;
             return false;
         }
         if (http_ascii_equals_ignore_case(coding, "chunked")) {
-            if (has_parameters) {
+            if (saw_chunked || has_parameters) {
                 malformed = true;
                 return false;
             }
+            saw_chunked = true;
             final_chunked = true;
             return true;
+        }
+        if (final_chunked) {
+            // The decoder only supports chunked as the outermost framing.
+            final_chunked = false;
+            unsupported = true;
         }
         const auto transfer_coding = parse_http_content_coding_token(coding);
         const bool supported = transfer_coding.has_value() && is_http_transfer_coding(*transfer_coding);
@@ -83,6 +90,7 @@ http_transfer_encoding_parse_status http_transfer_encoding_state::parse_field(st
     }
     auto next_value = final_chunked ? http_transfer_encoding_value::make_final_chunked(std::move(next_codings)) : http_transfer_encoding_value::make_non_chunked(std::move(next_codings));
     value_.emplace(std::move(next_value));
+    saw_chunked_ = saw_chunked;
     unsupported_ = unsupported;
     return unsupported_ ? http_transfer_encoding_parse_status::unsupported : http_transfer_encoding_parse_status::ok;
 }

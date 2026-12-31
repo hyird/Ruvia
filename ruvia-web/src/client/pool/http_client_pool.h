@@ -25,6 +25,7 @@
 #include "client/http2/http2_push_inbox.h"
 #include "client/http3/http3_client_connection.h"
 #include "client/pool/http_client_advertisement_inbox.h"
+#include "client/pool/http_client_alt_svc.h"
 #include "client/pool/http_client_config_storage.h"
 #include "client/pool/http_client_connection.h"
 #include "client/pool/http_client_connection_registry.h"
@@ -202,6 +203,9 @@ public:
     void observe_alt_svc(const http_client_route& route, const http_header_range_view& fields, std::optional<std::time_t> request_time = std::nullopt);
 #ifdef RUVIA_ENABLE_HTTP3
     [[nodiscard]] bool can_observe_alt_svc(const http_client_route& route) const noexcept;
+    void remove_alt_svc(const http_client_route& route, const http_client_alt_svc_selection& alternative) noexcept {
+        advertisement_inbox_.alt_svc().remove(route, alternative);
+    }
     [[nodiscard]] static task<tl::expected<void, http_client_failure>> migrate_http3(std::shared_ptr<http_client_pool> self, ip_address local_address, std::uint16_t port, operation_options options, stop_token host_stop);
     [[nodiscard]] static task<std::optional<http_tunnel_input>> read_http3_tunnel_input(http_client_response pin, operation_options operation);
     [[nodiscard]] static task<bool> send_http3_datagram(http_client_response pin, std::string_view payload, operation_options operation);

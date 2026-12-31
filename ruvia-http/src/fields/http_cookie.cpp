@@ -29,9 +29,8 @@ namespace ruvia::detail {
 
 namespace {
 
-// RFC 6265bis section 5.6 storage limits. The sender rejects anything the
-// receiving parser would truncate or drop, so set_cookie can find and replace
-// cookies it emitted earlier by re-parsing them.
+// Local limits based on the 6265bis draft. The attribute limit applies to
+// emitted paths and received extensions, not RFC 6265 section 5.2 attributes.
 inline constexpr std::size_t max_cookie_name_value_bytes = 4096;
 inline constexpr std::size_t max_cookie_attribute_value_bytes = 1024;
 
@@ -585,63 +584,59 @@ std::optional<http_set_cookie_view> parse_set_cookie(std::string_view value) noe
         }
         const auto attribute = member->name_;
         const auto argument = member->value_.value_or(std::string_view{});
-        if (argument.size() <= detail::max_cookie_attribute_value_bytes) {
-            switch (attribute.size()) {
-                case 4U:
-                    if (http_ascii_equals_ignore_case(attribute, "Path")) {
-                        // RFC 6265 section 5.2.4: a value that is empty or does not start
-                        // with '/' selects the default-path; the last Path attribute wins.
-                        result.path_ = argument.empty() || argument.front() != '/' ? std::string_view{} : argument;
+        // RFC 6265 section 5.2 permits ignoring a whole field, not dropping
+        // a recognized attribute merely because its value is long.
+        switch (attribute.size()) {
+            case 4U:
+                if (http_ascii_equals_ignore_case(attribute, "Path")) {
+                    // A missing leading slash selects the default-path; last Path wins.
+                    result.path_ = argument.starts_with('/') ? argument : std::string_view{};
+                }
+                break;
+            case 6U:
+                if (http_ascii_equals_ignore_case(attribute, "Domain")) {
+                    // Ignore an empty value; remove one leading dot. The borrowed
+                    // spelling is case-folded during domain matching, unlike Path.
+                    if (!argument.empty()) {
+                        result.domain_ = argument.front() == '.' ? argument.substr(1) : argument;
                     }
-                    break;
-                case 6U:
-                    if (http_ascii_equals_ignore_case(attribute, "Domain")) {
-                        // RFC 6265 section 5.2.3: an empty value ignores this cookie-av; a
-                        // leading '.' is dropped, so "Domain=." yields a host-only cookie.
-                        // Domain-match against the request host is the storage step's job.
-                        // The view preserves the borrowed spelling; scope comparisons must
-                        // ASCII-case-fold the domain, not the Path.
-                        if (!argument.empty()) {
-                            result.domain_ = argument.front() == '.' ? argument.substr(1) : argument;
-                        }
-                    } else if (http_ascii_equals_ignore_case(attribute, "Secure")) {
-                        result.set(http_set_cookie_attribute::secure);
+                } else if (http_ascii_equals_ignore_case(attribute, "Secure")) {
+                    result.set(http_set_cookie_attribute::secure);
+                }
+                break;
+            case 7U:
+                if (http_ascii_equals_ignore_case(attribute, "Expires")) {
+                    if (const auto expires = parse_cookie_date(argument)) {
+                        result.expires_ = expires;
                     }
-                    break;
-                case 7U:
-                    if (http_ascii_equals_ignore_case(attribute, "Expires")) {
-                        if (const auto expires = parse_cookie_date(argument)) {
-                            result.expires_ = expires;
-                        }
-                    } else if (http_ascii_equals_ignore_case(attribute, "Max-Age")) {
-                        if (const auto seconds = parse_max_age_seconds(argument)) {
-                            result.max_age_seconds_ = seconds;
-                        }
+                } else if (http_ascii_equals_ignore_case(attribute, "Max-Age")) {
+                    if (const auto seconds = parse_max_age_seconds(argument)) {
+                        result.max_age_seconds_ = seconds;
                     }
-                    break;
-                case 8U:
-                    if (http_ascii_equals_ignore_case(attribute, "SameSite")) {
-                        if (http_ascii_equals_ignore_case(argument, "Strict")) {
-                            result.same_site_ = cookie_same_site::strict;
-                        } else if (http_ascii_equals_ignore_case(argument, "Lax")) {
-                            result.same_site_ = cookie_same_site::lax;
-                        } else if (http_ascii_equals_ignore_case(argument, "None")) {
-                            result.same_site_ = cookie_same_site::none;
-                        } else {
-                            result.same_site_.reset();
-                        }
-                    } else if (http_ascii_equals_ignore_case(attribute, "HttpOnly")) {
-                        result.set(http_set_cookie_attribute::http_only);
+                }
+                break;
+            case 8U:
+                if (http_ascii_equals_ignore_case(attribute, "HttpOnly")) {
+                    result.set(http_set_cookie_attribute::http_only);
+                } else if (argument.size() <= detail::max_cookie_attribute_value_bytes && http_ascii_equals_ignore_case(attribute, "SameSite")) {
+                    if (http_ascii_equals_ignore_case(argument, "Strict")) {
+                        result.same_site_ = cookie_same_site::strict;
+                    } else if (http_ascii_equals_ignore_case(argument, "Lax")) {
+                        result.same_site_ = cookie_same_site::lax;
+                    } else if (http_ascii_equals_ignore_case(argument, "None")) {
+                        result.same_site_ = cookie_same_site::none;
+                    } else {
+                        result.same_site_.reset();
                     }
-                    break;
-                case 11U:
-                    if (http_ascii_equals_ignore_case(attribute, "Partitioned")) {
-                        result.set(http_set_cookie_attribute::partitioned);
-                    }
-                    break;
-                default:
-                    break;
-            }
+                }
+                break;
+            case 11U:
+                if (argument.size() <= detail::max_cookie_attribute_value_bytes && http_ascii_equals_ignore_case(attribute, "Partitioned")) {
+                    result.set(http_set_cookie_attribute::partitioned);
+                }
+                break;
+            default:
+                break;
         }
     }
     return result;

@@ -161,6 +161,14 @@ public:
         std::optional<http_origin_advertisement> origin_;
     };
 
+    void extend_client_stream_limit(std::uint64_t limit) noexcept {
+        client_stream_limit_ = (std::max)(client_stream_limit_, limit);
+    }
+
+    [[nodiscard]] std::uint64_t client_stream_limit() const noexcept {
+        return client_stream_limit_;
+    }
+
     [[nodiscard]] bool field_limit_present() const noexcept {
         return field_limit_present_;
     }
@@ -247,6 +255,7 @@ private:
     int protocol_error_{0};
     http3_frame_scanner control_scanner_;
     http3_varint_reader control_integer_;
+    std::uint64_t client_stream_limit_{0};
     bool setting_value_{false};
     bool field_limit_present_{false};
     bool priority_id_pending_{false};

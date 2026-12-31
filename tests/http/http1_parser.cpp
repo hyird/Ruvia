@@ -427,6 +427,7 @@ TEST(Ruvia, http1_parse_transfer_encoding_rules_and_reset) {
         ASSERT_TRUE(parsed.complete() && parsed.body_ == "hello" && parsed.message_bytes_ == msg_bytes && parsed.state_.body_plan().framing().kind() == http1_framing_kind::chunked) << fields;
     }
 
+    expect_failures({{"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, gzip\r\n\r\n", http_parse_error::invalid_transfer_encoding}, {"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: deflate\r\n\r\n", http_parse_error::invalid_transfer_encoding}}, true);
     expect_failures({{"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: ,\r\n\r\n", http_parse_error::invalid_transfer_encoding}, {"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: ,\r\nContent-Length: 0\r\n\r\n", http_parse_error::invalid_transfer_encoding}, {"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: unknown\r\n\r\n", http_parse_error::invalid_transfer_encoding}, {"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: unknown, chunked\r\n\r\n0\r\n\r\n", http_parse_error::unsupported_transfer_encoding}, {"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: br, chunked\r\n\r\n0\r\n\r\n", http_parse_error::unsupported_transfer_encoding}, {"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: zstd, chunked\r\n\r\n0\r\n\r\n", http_parse_error::unsupported_transfer_encoding}, {"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: identity, chunked\r\n\r\n0\r\n\r\n", http_parse_error::unsupported_transfer_encoding}, {"POST / HTTP/1.0\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n", http_parse_error::invalid_transfer_encoding}}, true);
 }
 
@@ -492,6 +493,30 @@ TEST(Ruvia, http1_parse_connect_and_trace_framing) {
     constexpr std::string_view connect_head = "CONNECT tunnel.example:443 HTTP/1.1\r\nHost: tunnel.example:443\r\n\r\n";
     const auto early_tunnel = parse_http1_request_message(std::string(connect_head) + "opaque");
     ASSERT_TRUE(early_tunnel.complete() && early_tunnel.state_.body_plan().framing().kind() == http1_framing_kind::no_content && early_tunnel.head_bytes_ == connect_head.size() && early_tunnel.message_bytes_ == connect_head.size());
+}
+
+TEST(Ruvia, http1_connect_final_commit_cannot_return_a_tunnel_to_http) {
+    for (const std::string_view wire : {"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n", "CONNECT example.test:443 HTTP/1.0\r\nHost: example.test:443\r\nConnection: keep-alive\r\n\r\n"}) {
+        const auto parsed = parse_http1_request_message(wire);
+        ASSERT_TRUE(parsed.complete());
+        const auto& connection = parsed.state_.connection_plan();
+        ruvia::http_response response;
+        const auto buffered = ruvia::commit_http1_final_response(response, connection);
+        ASSERT_FALSE(buffered);
+        EXPECT_EQ(buffered.error(), ruvia::http_response_head_error::invalid_message);
+        EXPECT_FALSE(response.header("Connection"));
+
+        const auto stream = ruvia::plan_http1_response_stream(parsed.state_, http1_close_policy::allow_reuse, ruvia::http1_request_body_consumption::complete);
+        const auto prepared = ruvia::prepare_http1_response_stream_head(ruvia::http_response{}, stream);
+        ASSERT_FALSE(prepared);
+        EXPECT_EQ(prepared.error(), ruvia::http_response_head_error::invalid_message);
+
+        response.status(ruvia::http_status::forbidden);
+        const auto rejected = ruvia::commit_http1_final_response(response, connection);
+        ASSERT_TRUE(rejected);
+        EXPECT_EQ(rejected->close_policy(), http1_close_policy::close_after_response);
+        EXPECT_EQ(response.header("Connection"), "close");
+    }
 }
 
 TEST(Ruvia, http1_parse_options_and_opaque_metadata_boundaries) {

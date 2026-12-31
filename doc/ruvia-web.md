@@ -3787,7 +3787,8 @@ ruvia::app().install(ruvia::use_http_client({
 
 `struct http_client_versions final`：请求可用的 HTTP 版本集合，至少一个且须已编译进库（否则 `std::invalid_argument`）。https：TCP 连接的 TLS ALPN 报价 `http1_` / `http2_`；只有 `http3_` 时直连 QUIC；`http3_` 与 TCP 版本并存时，跟随同一路由已认证响应通告的 Alt-Svc `h3` 升级；无 `http3_` 时 Alt-Svc 从不升级请求。http：`http1_` 用 HTTP/1.1，只有 `http2_` 为 prior-knowledge h2c，`http3_` 需要 https。
 
-- **替代服务**：响应通告的 `ma` 扣除响应的当前年龄（RFC 7838 §3.1）。使用通告的端点时，请求携带该端点的 `Alt-Used`，不改变原始 `:authority`，也不覆盖调用方提供的 `Alt-Used`。HTTP/3 直连不自动添加该字段。
+- **替代服务**：缓存按逻辑源站（方案、主机、有效端口）和实际路由（拨号主机、拨号端口、TLS 校验名）隔离。不同源站即使复用同一连接，也不会共用或清除彼此的通告。响应通告的 `ma` 扣除响应的当前年龄（RFC 7838 §§2、3.1）。使用通告的端点时，请求携带该端点的 `Alt-Used`，不改变原始 `:authority`，也不覆盖调用方提供的 `Alt-Used`。HTTP/3 直连不自动添加该字段。
+- **`421 Misdirected Request`**：忽略该响应的 `Alt-Svc`（包括 `clear`），不自动重发。若本次请求实际使用了替代服务，收到响应头时就移除该源站和路由下的对应候选，保留其他候选。调用方填写的 `Alt-Used` 不影响此判断（[RFC 7838 §6](https://www.rfc-editor.org/rfc/rfc7838.html#section-6)）。
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
@@ -3836,7 +3837,7 @@ ruvia::app().install(ruvia::use_http_client({
 | `allow_replay_` | `bool` | `true` | `false` 禁止自动重发已提交的请求（即使对端保证未处理），并禁用该请求的 HTTP/3 0-RTT；不禁止提交前重新准入或选路，不改变重定向策略 |
 | `timeouts_` | `http_client_phase_timeouts` | 默认构造 | 只收紧 origin 的阶段超时上限 |
 | `informational_` | `http_client_informational_callback` | 空 | 1xx 回调 |
-| `authority_` | `std::optional<std::string>` | 空 | 逻辑 Host / `:authority`（`host[:port]`，无 userinfo）；不同于 alias authority 时不使用 Cookie jar，跨 origin 重定向丢弃全部覆盖；Alt-Svc 按实际路由记录 |
+| `authority_` | `std::optional<std::string>` | 空 | 逻辑 Host / `:authority`（`host[:port]`，无 userinfo）；不同于 alias authority 时不使用 Cookie jar，跨 origin 重定向丢弃全部覆盖；Alt-Svc 按逻辑源站和实际路由记录 |
 | `dial_host_` | `std::optional<std::string>` | 空 | 物理拨号主机；域名只在新建连接时解析并经 `address_validator_` |
 | `dial_port_` | `std::optional<port_number>` | 空 | 物理拨号端口 |
 | `server_name_` | `std::optional<std::string>` | 空 | TLS SNI 与证书校验名，默认取有效 authority 的 host（IP 字面量不发 SNI，按 IP SAN 校验）；HTTP/2/3 连接上发送其他 authority 时由调用方保证证书覆盖它（RFC 9113 §9.1.1、RFC 9114 §3.3） |

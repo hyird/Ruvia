@@ -1195,6 +1195,7 @@ TEST(Ruvia, http3_datagrams_negotiation_ownership_and_errors) {
     EXPECT_EQ(trunc.status_, ruvia::http3_transport_status::protocol_error);
     EXPECT_EQ(trunc.error_code_, ruvia::http3_error_code::datagram_error);
     auto bounded = ruvia::http3_connection::server({.settings_ = {.enable_h3_datagram_ = true}});
+    bounded.set_max_client_streams_bidi(std::uint64_t{1} << 60);
     std::string quarter;
     append_quic_varint(quarter, (std::uint64_t{1} << 60) - 1);
     EXPECT_EQ(bounded.read_datagram(ruvia::as_bytes(quarter)).status_, ruvia::http3_transport_status::accepted);
@@ -1205,6 +1206,15 @@ TEST(Ruvia, http3_datagrams_negotiation_ownership_and_errors) {
     auto disabled = ruvia::http3_connection::server();
     const std::string wire("\0hello", 6);
     EXPECT_EQ(disabled.read_datagram(ruvia::as_bytes(wire)).status_, ruvia::http3_transport_status::protocol_error);
+}
+
+TEST(Ruvia, http3_datagrams_distinguish_unopened_from_unavailable_request_streams) {
+    auto server = ruvia::http3_connection::server({.settings_ = {.max_concurrent_streams_ = 2, .enable_h3_datagram_ = true}});
+    EXPECT_EQ(server.read_datagram(ruvia::as_bytes("\x01")).status_, ruvia::http3_transport_status::accepted);
+    server.set_max_client_streams_bidi(3);
+    EXPECT_EQ(server.read_datagram(ruvia::as_bytes("\x02")).status_, ruvia::http3_transport_status::accepted);
+    EXPECT_FALSE(server.next_event());
+    EXPECT_EQ(server.read_datagram(ruvia::as_bytes("\x03")).error_code_, ruvia::http3_error_code::id_error);
 }
 
 TEST(Ruvia, http3_datagrams_abort_only_an_open_request_without_datagram_semantics) {
@@ -1452,9 +1462,10 @@ TEST(Ruvia, http3_origin_frame_advertising_budget_offer_and_drain) {
 }
 
 TEST(Ruvia, http3_priority_update_checks_request_id_before_ignoring_long_extension_values) {
-    for (const auto id : {64U, 65U}) {
-        http3_peers peers;
+    for (const auto id : {64U, 65U, 68U}) {
+        http3_peers peers({.settings_ = {.max_concurrent_streams_ = 16}});
         ASSERT_TRUE(peers.exchange_settings());
+        peers.server_.set_max_client_streams_bidi(17);
         http3_event_log log;
         std::string payload;
         append_quic_varint(payload, id);

@@ -36,8 +36,10 @@ namespace ruvia {
 // library (std::invalid_argument otherwise).
 // https: TCP connections offer TLS ALPN for http1_ and http2_. http3_ alone
 // dials QUIC directly; beside a TCP version it follows an Alt-Svc h3 that an
-// authenticated response of the same route advertised. insecure_skip_verify
-// never learns alternatives but still permits explicit HTTP/3-only requests.
+// authenticated response for the same origin and route advertised. A 421
+// cannot advertise alternatives and evicts the one used, without a replay.
+// insecure_skip_verify never learns alternatives but still permits explicit
+// HTTP/3-only requests.
 // Without http3_ Alt-Svc never upgrades a request.
 // http: http1_ uses HTTP/1.1, http2_ alone prior-knowledge h2c; http3_ needs
 // https.
@@ -91,7 +93,7 @@ struct http_client_request_options final {
     // 请求级路由覆盖；未设字段继承 alias，scheme 始终来自 alias 的 base_url_。
     // authority_：逻辑 Host / :authority（host[:port]，无 userinfo）。不同于
     // alias authority 时 Cookie jar 不参与，跨 origin 重定向丢弃全部覆盖；
-    // Alt-Svc 按实际路由（拨号 host、拨号端口、server name）记录与使用。
+    // Alt-Svc 按逻辑源站及实际路由（拨号 host、拨号端口、server name）隔离。
     std::optional<std::string> authority_{};
     // 物理拨号目标；域名只在新建连接时解析，并经 address_validator_ 校验。
     std::optional<std::string> dial_host_{};

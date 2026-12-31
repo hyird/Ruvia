@@ -549,7 +549,7 @@ TEST(Ruvia, http_client_response_obs_fold_and_wire_limit) {
 
     const auto te = parse_head("GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip,\r\n\tchunked");
     EXPECT_TRUE(require_chunked(te.plan()).transfer_codings().size() == 1U && require_chunked(te.plan()).transfer_codings()[0] == http_content_coding::gzip && te.head().headers().front().value() == "gzip, chunked");
-    for (const auto& [fields, err] : {std::pair<std::string_view, http1_client_response_parse_error>{"Content-Length: 4\r\n 2", http1_client_response_parse_error::invalid_content_length}, {"Content-Length: 4,\r\n 2", http1_client_response_parse_error::conflicting_content_length}, {"Transfer-Encoding: chunked,\r\n gzip", http1_client_response_parse_error::invalid_transfer_encoding}, {"Content-Length: 0\r\nTransfer-Encoding: gzip,\r\n chunked", http1_client_response_parse_error::content_length_and_transfer_encoding}, {" Content-Length: 0", http1_client_response_parse_error::invalid_header}, {"\tContent-Length: 0\r\nX-Trace: one\r\n two", http1_client_response_parse_error::invalid_header}}) {
+    for (const auto& [fields, err] : {std::pair<std::string_view, http1_client_response_parse_error>{"Content-Length: 4\r\n 2", http1_client_response_parse_error::invalid_content_length}, {"Content-Length: 4,\r\n 2", http1_client_response_parse_error::conflicting_content_length}, {"Transfer-Encoding: chunked,\r\n gzip", http1_client_response_parse_error::unsupported_transfer_encoding}, {"Content-Length: 0\r\nTransfer-Encoding: gzip,\r\n chunked", http1_client_response_parse_error::content_length_and_transfer_encoding}, {" Content-Length: 0", http1_client_response_parse_error::invalid_header}, {"\tContent-Length: 0\r\nX-Trace: one\r\n two", http1_client_response_parse_error::invalid_header}}) {
         EXPECT_EQ(parse_failure_error("GET", "HTTP/1.1 200 OK\r\n" + std::string(fields)), err) << fields;
     }
 }
@@ -585,10 +585,13 @@ TEST(Ruvia, http_client_transfer_encoding_stacking_empty_items_and_rejections) {
     }
     EXPECT_EQ(parse_failure_error("GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: custom, chunked"), http1_client_response_parse_error::unsupported_transfer_encoding);
 
-    for (const std::string_view bad : {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked;foo=bar", "HTTP/1.1 200 OK\r\nTransfer-Encoding: compress, chunked"}) {
-        EXPECT_TRUE(parse_fails("GET", bad)) << bad;
+    for (const std::string_view codings : {"chunked, gzip", "chunked\r\nTransfer-Encoding: deflate", "compress, chunked", "compress\r\nTransfer-Encoding: deflate, chunked, gzip"}) {
+        EXPECT_EQ(parse_failure_error("GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: " + std::string(codings)), http1_client_response_parse_error::unsupported_transfer_encoding) << codings;
     }
-    EXPECT_EQ(parse_failure_error("GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: compress\r\nTransfer-Encoding: deflate, chunked, gzip"), http1_client_response_parse_error::invalid_transfer_encoding);
+    for (const std::string_view codings : {"chunked;foo=bar", "chunked, gzip, chunked", "chunked\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked", "chunked, gzip;foo=bar"}) {
+        EXPECT_EQ(parse_failure_error("GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: " + std::string(codings)), http1_client_response_parse_error::invalid_transfer_encoding) << codings;
+    }
+    EXPECT_EQ(parse_failure_error("GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\nContent-Length: 1"), http1_client_response_parse_error::content_length_and_transfer_encoding);
 }
 
 TEST(Ruvia, http_client_bodyless_responses_ignore_framing_and_preserve_boundaries) {

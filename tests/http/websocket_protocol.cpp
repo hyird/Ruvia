@@ -601,7 +601,12 @@ TEST(Ruvia, ws_control_header_rejects_fragmentation_and_one_byte_close) {
         const auto bits = static_cast<std::uint8_t>(opcode);
         EXPECT_FALSE(decode_websocket_frame_start(static_cast<std::byte>(bits), std::byte{0}, {}));
         EXPECT_EQ(encode_websocket_frame_header(header, bits, 0, {.final_ = false}), 0U);
-        EXPECT_TRUE(decode_websocket_frame_start(static_cast<std::byte>(0x80U | bits), std::byte{0}, {}));
+        const auto first = static_cast<std::byte>(0x80U | bits);
+        EXPECT_TRUE(decode_websocket_frame_start(first, std::byte{0}, {}));
+        EXPECT_TRUE(decode_websocket_frame_start(first, std::byte{125}, {}));
+        EXPECT_EQ(decode_websocket_frame_start(first, std::byte{1}, {}).has_value(), opcode != websocket_opcode::close);
+        EXPECT_FALSE(decode_websocket_frame_start(first, std::byte{126}, {}));
+        EXPECT_FALSE(decode_websocket_frame_start(first, std::byte{0xff}, {.masking_ = websocket_frame_masking::masked}));
     }
 
     // Reject the header alone, without waiting for an impossible body or masking key.

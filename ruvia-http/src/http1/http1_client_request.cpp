@@ -439,6 +439,11 @@ struct measured_request_head final {
 // The caller's fields may not carry either; Host remains owned by the writer
 // and joins only the CONNECT-UDP validation.
 [[nodiscard]] http1_client_request_prepare_result prepare_connect_udp_request(const http_origin_view& origin, const http_request_head_view& request, const detail::http1_client_head_output& head_buffer, http1_client_request_wire_policy policy) {
+    // RFC 9298 §§3.2-3.3: CONNECT-UDP requires an Upgrade handshake. A
+    // closing exchange cannot accept the required 101 response.
+    if (policy.close_policy_ == http1_close_policy::close_after_response) {
+        return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::invalid_close_policy);
+    }
     if (request.content_.without_content() == nullptr) {
         return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::content_forbidden_for_method);
     }

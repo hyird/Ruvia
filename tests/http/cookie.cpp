@@ -389,6 +389,44 @@ TEST(Ruvia, set_cookie_parser_grammar_attributes_dates_and_fuzz) {
     }
 }
 
+TEST(RuviaHttpPublicApi, cookie_rfc_attributes_keep_their_meaning_beyond_extension_limits) {
+    const auto now = system_clock::time_point{};
+    const std::string padding(1024, 'x');
+    const std::string path = "/" + padding;
+    const auto field = "id=long; Path=/; Path=" + path + "; Secure=" + padding + "y; HttpOnly=" + padding + "y";
+    const auto parsed = ruvia::parse_set_cookie(field);
+    ASSERT_TRUE(parsed);
+    EXPECT_EQ(parsed->path(), path);
+    EXPECT_TRUE(parsed->secure());
+    EXPECT_TRUE(parsed->http_only());
+
+    http_cookie_jar jar(http_scheme::https, "shop.example.test");
+    ASSERT_TRUE(jar.apply_set_cookie("/", field, now));
+    EXPECT_TRUE(jar.format_cookie_header("/", true, now).empty());
+    EXPECT_EQ(jar.format_cookie_header(path, true, now), "id=long");
+    EXPECT_FALSE(jar.apply_set_cookie("/", "other=1; Domain=" + padding + ".test", now));
+    ASSERT_TRUE(jar.apply_set_cookie("/", "id=gone; Path=" + path + "; Max-Age=60; Max-Age=" + std::string(1025, '0'), now));
+    EXPECT_TRUE(jar.empty());
+}
+
+TEST(RuviaHttpPublicApi, cookie_jar_absolute_targets_respect_fixed_scheme_and_host) {
+    const auto now = system_clock::time_point{};
+    http_cookie_jar jar(http_scheme::https, "shop.example.test");
+    jar.set_cookie("fixed", "1");
+    ASSERT_TRUE(jar.apply_set_cookie("HTTPS://SHOP.example.test:8443/cart/item?next=/", "id=local; Secure", now));
+    for (const std::string_view target : {"http://shop.example.test/cart", "https://other.example.test/cart", "https://sub.shop.example.test/cart"}) {
+        EXPECT_TRUE(jar.format_cookie_header(target, true, now).empty()) << target;
+        EXPECT_FALSE(jar.apply_set_cookie(target, "id=other; Path=/cart", now)) << target;
+        apply_batch(jar, target, {{"Set-Cookie", "id=; Path=/cart; Max-Age=0"}, {"Set-Cookie", "theme=other"}}, now);
+    }
+    EXPECT_EQ(jar.format_cookie_header("/cart", true, now), "id=local; fixed=1");
+    EXPECT_EQ(jar.format_cookie_header("https://shop.example.test/", true, now), "fixed=1");
+
+    http_cookie_jar ipv6(http_scheme::https, "::1");
+    ASSERT_TRUE(ipv6.apply_set_cookie("https://[0:0:0:0:0:0:0:1]/", "local=1", now));
+    EXPECT_EQ(ipv6.format_cookie_header("https://[::1]:8443/", true, now), "local=1");
+}
+
 TEST(RuviaHttpPublicApi, cookie_jar_origins_ip_literals_prefixes_and_partitioning) {
     const auto origin = ruvia::http_origin_view(ruvia::http_scheme::https, {.host_ = "example.test"});
     for (const auto& [scheme, host] : std::array<std::pair<http_scheme, std::string_view>, 5>{{{static_cast<http_scheme>(2), "example.test"}, {http_scheme::http, ""}, {http_scheme::http, "example.test:443"}, {http_scheme::https, "[not-an-ip]"}, {http_scheme::https, std::string_view("example.test\0", 13)}}}) {

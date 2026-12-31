@@ -68,6 +68,7 @@ enum class http1_request_target_form : std::uint8_t {
 };
 
 struct http1_client_request_wire_policy final {
+    // CONNECT-UDP requires allow_reuse so the exchange can accept a 101.
     http1_close_policy close_policy_{http1_close_policy::allow_reuse};
     http1_request_target_form target_form_{http1_request_target_form::origin};
     http_request_target_policy request_target_policy_{http_request_target_policy::strict_rfc3986};

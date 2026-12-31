@@ -558,8 +558,12 @@ TEST(Ruvia, ws_client_negotiation_subprotocols_extensions_and_extended_connect) 
         ASSERT_TRUE(acc.has_value() && acc->client_max_window_bits_.value_or(15) == bits) << ext;
     }
     const auto hint_res = validate_ext(hint_no_tk, {{"sec-websocket-extensions", "permessage-deflate"}});
-    const auto multi_ok = validate_ext(multi, {{"sec-websocket-extensions", ","}, {"sec-websocket-extensions", " , permessage-deflate; server_max_window_bits=10 , "}});
+    const auto multi_ok = validate_ext(multi, {{"sec-websocket-extensions", " , permessage-deflate; server_max_window_bits=10 , "}});
     ASSERT_TRUE(hint_res && hint_res->client_no_context_takeover_ && multi_ok && multi_ok->enabled_ && multi_ok->server_max_window_bits_ == std::optional<int>(10));
+    for (const auto empty : {""sv, " , "sv}) {
+        EXPECT_EQ(validate_ext(open_win, {{"Sec-WebSocket-Extensions", empty}, {"sec-websocket-extensions", "permessage-deflate"}}), tl::unexpected(websocket_client_handshake_error::extensions));
+        EXPECT_EQ(validate_ext(open_win, {{"sec-websocket-extensions", "permessage-deflate"}, {"Sec-WebSocket-Extensions", empty}}), tl::unexpected(websocket_client_handshake_error::extensions));
+    }
 
     for (const auto& lines : std::array<std::vector<header_pair>, 5>{{{{"sec-websocket-extensions", "permessage-deflate; server_max_window_bits=10"}, {"sec-websocket-extensions", "permessage-deflate; server_max_window_bits=10"}}, {{"sec-websocket-extensions", "permessage-deflate; server_max_window_bits=10, permessage-deflate; server_max_window_bits=10"}}, {{"sec-websocket-extensions", "permessage-deflate; server_max_window_bits=10"}, {"sec-websocket-extensions", "x-unknown-ext"}}, {{"sec-websocket-extensions", "permessage-deflate; server_max_window_bits=10, x-unknown-ext"}}, {{"sec-websocket-extensions", " , "}}}}) {
         EXPECT_EQ(validate_ext(multi, lines), tl::unexpected(websocket_client_handshake_error::extensions));

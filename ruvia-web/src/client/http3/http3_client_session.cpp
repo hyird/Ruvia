@@ -45,6 +45,7 @@
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response_body.h"
+#include "ruvia/http_status.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -417,9 +418,14 @@ void http3_client_stream::receive(http_stream_informational_head_event& event) {
 }
 
 void http3_client_stream::receive(http_stream_response_head_event& event) {
-    if (early_ && event.head().received_status().value() == 425) {
+    const auto status = event.head().received_status().status();
+    if (early_ && status == http_status::too_early) {
         retry_425_ = true;
         return;
+    }
+    // RFC 7838 §6 applies even when a rejected WebSocket handshake never publishes a head.
+    if (alternative_ && status == http_status::misdirected_request) {
+        owner_.pool_.remove_alt_svc(response_.exchange_control()->request_->route(), *alternative_);
     }
     if (!response_.head_.connection_info_.reused_) {
         response_.head_.connection_info_.tls_duration_ = owner_.tls_duration_;

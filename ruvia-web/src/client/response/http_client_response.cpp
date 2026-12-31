@@ -558,7 +558,7 @@ void publish_http_client_final_head(http_client_response_state& state_value, cli
         policy.retain_response_cookies(*head.origin_target_, state_value.head_.headers_);
     }
 #ifdef RUVIA_ENABLE_HTTP3
-    if (request) {
+    if (request && status != http_status::misdirected_request) {
         state_value.pool_->observe_alt_svc(request->route(), state_value.head_.headers_, state_value.attempt().alt_svc_request_time_);
     }
     if (head.protocol_version_ == http_protocol_version::http3) {

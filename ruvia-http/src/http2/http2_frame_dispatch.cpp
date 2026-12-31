@@ -332,12 +332,15 @@ std::optional<http2_error_code> http2_engine::overwritten_setting_error(std::spa
                 }
                 break;
             case id::enable_connect_protocol:
-                if (role_ == http_connection_role::client && value == 1 && entry.value_ == 0) {
+                // RFC 8441 §3: a server cannot withdraw a previous 1,
+                // including one advertised in an earlier SETTINGS frame.
+                if (value > 1 || (role_ == http_connection_role::client && ((value == 1 && entry.value_ == 0) || (value == 0 && peer_settings_ && peer_settings_->enable_connect_protocol_)))) {
                     return http2_error_code::protocol_error;
                 }
-                [[fallthrough]];
+                break;
             case id::no_rfc7540_priorities:
-                if (value > 1) {
+                // RFC 9218 §2.1: the first SETTINGS frame fixes this value.
+                if (value > 1 || (peer_settings_ && value != static_cast<std::uint32_t>(peer_settings_->no_rfc7540_priorities_))) {
                     return http2_error_code::protocol_error;
                 }
                 break;
