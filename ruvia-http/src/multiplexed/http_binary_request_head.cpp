@@ -161,7 +161,7 @@ http_submit_status binary_request_plan::prepare(std::uint64_t limit, http_reques
     if (version_ == http_protocol_version::http3 && authority_ && authority_->empty()) {
         return invalid;
     }
-    if (!is_valid_uri_scheme(scheme) || (authority_ && !is_valid_binary_request_authority(scheme, *authority_)) ||
+    if (!is_valid_uri_scheme(scheme) || (authority_ && !is_valid_uri_authority_for_scheme(scheme, *authority_)) ||
         !http_binary_request_path_matches_method_and_scheme(method_, scheme, path) || (!path.empty() && path != "*" && !is_valid_binary_request_path_components(path, target_policy))) {
         return invalid;
     }
@@ -382,10 +382,9 @@ bool binary_request_head_decoder::accept_header(std::string_view name, std::stri
             if (event_.has_authority_) {
                 return false;
             }
+            // :scheme can follow :authority. Check scheme-specific forms
+            // (e.g. FTP userinfo) once all pseudo-fields have arrived.
             authority_is_host_ = is_valid_host_header(value);
-            if (!authority_is_host_ && !is_valid_uri_authority(value)) {
-                return false;
-            }
             event_.authority_ = value;
             event_.has_authority_ = true;
             record_pseudo(http2_request_pseudo_header::authority);
@@ -458,7 +457,7 @@ bool binary_request_head_decoder::finalize(completion_options options) {
         }
     } else {
         if (scheme_value.empty() || !has_path_ ||
-            (event_.has_authority_ && (authority_value.empty() || !authority_is_host_) && requires_host_authority(scheme_value)) ||
+            (event_.has_authority_ && (authority_value.empty() || !authority_is_host_) && !is_valid_uri_authority_for_scheme(scheme_value, authority_value)) ||
             !http_binary_request_path_matches_method_and_scheme(event_.known_method_, scheme_value, path_value)) {
             return false;
         }

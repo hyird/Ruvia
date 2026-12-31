@@ -772,6 +772,33 @@ TEST(Ruvia, http2_request_authority_respects_scheme_and_path_in_both_directions)
     EXPECT_EQ(fallback->path(), "?q=1");
 }
 
+TEST(Ruvia, http2_ftp_requires_a_host_but_preserves_userinfo_outside_host_fields) {
+    http2_pair peers({.enable_push_ = true});
+    EXPECT_TRUE(rejected_with(peers.client_.submit_request_head({.scheme_ = "ftp"}), ruvia::http_submit_status::invalid_message));
+    EXPECT_TRUE(rejected_with(peers.client_.submit_request_head({.scheme_ = "FtP", .authority_ = "user@:21"}), ruvia::http_submit_status::invalid_message));
+    const auto id = peers.send_request({.scheme_ = "ftp", .authority_ = "user@example.test"});
+    ASSERT_EQ(id, 1U);
+    const auto head = take_request_head(peers.server_);
+    ASSERT_TRUE(head);
+    const auto request = head->build_request();
+    EXPECT_EQ(request.authority(), "user@example.test");
+    EXPECT_FALSE(request.header("host"));
+
+    const auto pushed = peers.server_.submit_push_request(id, {.scheme_ = "ftp", .authority_ = "user@example.test", .target_ = "/file"});
+    ASSERT_TRUE(pushed);
+    const auto promised = pushed->build_request();
+    EXPECT_EQ(promised.authority(), "user@example.test");
+    EXPECT_FALSE(promised.header("host"));
+    peers.to_client();
+    EXPECT_EQ(drain_log(peers.client_).sequence_, "P");
+
+    // The host requirement also applies when :authority precedes :scheme.
+    const auto block = encode_headers({{":method", "GET"}, {":authority", "user@"}, {":scheme", "FTP"}, {":path", "/"}});
+    ASSERT_EQ(feed_wire(peers.server_, make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, 3, block)), ruvia::http2_feed_status::accepted);
+    EXPECT_FALSE(take_request_head(peers.server_));
+    EXPECT_EQ(ruvia::test::drain_output(peers.server_), rst_stream_frame(3, ruvia::http2_error_code::protocol_error));
+}
+
 TEST(Ruvia, http2_generated_optional_authority_cannot_be_conveyed_by_host_alone) {
     http2_pair peers;
     constexpr std::array fields{ruvia::http_header_view{"host", "example.test"}};

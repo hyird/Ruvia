@@ -303,6 +303,10 @@ TEST(Ruvia, http_connect_udp_handshake_authority_and_field_matrix) {
         EXPECT_TRUE(validate_http_connect_udp_request(http2, request).has_value()) << host;
         EXPECT_TRUE(validate_http_connect_udp_request_to_send(http2, request).has_value()) << host;
         const bool identical = host == "example.test"sv;
+        const std::array h1_fields{fields[1], h1_f[1], h1_f[2], cap_true[0]};
+        const http_request_head_view h1{.scheme_ = "https", .authority_ = "example.test", .target_ = "/proxy", .headers_ = h1_fields};
+        EXPECT_TRUE(validate_http_connect_udp_request(http11, h1).has_value()) << host;
+        EXPECT_EQ(validate_http_connect_udp_request_to_send(http11, h1).has_value(), identical) << host;
         EXPECT_EQ(validate_http_connect_udp_request(http3, request).has_value(), identical) << host;
         EXPECT_EQ(validate_http_connect_udp_request_to_send(http3, request).has_value(), identical) << host;
     }

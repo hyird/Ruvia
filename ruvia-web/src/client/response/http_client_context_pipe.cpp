@@ -2,6 +2,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <exception>
 #include <forward_list>
 #include <optional>
@@ -26,6 +27,7 @@
 #include "ruvia/http_cache.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_types.h"
+#include "ruvia/http_date.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_header_views.h"
@@ -170,6 +172,7 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
     std::forward_list<std::string> rewritten;
     bool saw_content_length = false;
     bool saw_transfer_encoding = false;
+    bool saw_date = false;
     for (const auto field : fields) {
         const auto name = field.name();
         if (name.size() == std::string_view("content-length").size() && http_ascii_equals_ignore_case(name, "content-length")) {
@@ -193,6 +196,7 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
             if (change == forwarded_body_change::decoded && http_ascii_equals_ignore_case(name, "etag") && is_strong_http_entity_tag(http_trim_ows(value))) {
                 value = rewritten.emplace_front(weaken_http_etag(value));
             }
+            saw_date = saw_date || http_ascii_equals_ignore_case(name, "date");
             forwarded.push_back({name, value});
         }
     }
@@ -222,6 +226,13 @@ void prepare_forwarded_response_head(const detail::http_client_response_state& s
     }
     forwarded.push_back({"Via", detail::http_gateway_via(state.head_.protocol_version_)});
     auto staged = detail::http_response_header_batch_access::forwarded_fields(head.headers(), forwarded.view());
+    // RFC 9110 §6.6.1: a missing Date denotes receipt of the upstream
+    // response, not the later instant at which the downstream head commits.
+    if (!saw_date && state.head_.received_at_ != std::time_t{-1}) {
+        if (const auto date = format_http_date(state.head_.received_at_)) {
+            staged.header("Date", std::string_view(date->data(), date->size()));
+        }
+    }
     head.status(status);
     head.commit_headers(std::move(staged));
 }

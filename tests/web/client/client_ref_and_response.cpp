@@ -448,8 +448,8 @@ public:
         fluent_client_observation obs;
         obs.set<"method">(c.request().method()).set<"body">(std::string_view(reinterpret_cast<const char*>(body.data()), body.size())).set<"query">(c.request().query("escaped name").value_or("")).set<"single_header">(c.request().header("x-owned").value_or("")).set<"span_header">(c.request().header("x-span").value_or("")).set<"authorization">(c.request().header("authorization").value_or("")).set<"proxy_authorization">(c.request().header("proxy-authorization").value_or("")).set<"cookie">(c.request().header("cookie").value_or("")).set<"content_type">(c.request().header("content-type").value_or("")).set<"authority">(c.request().authority().empty() ? c.request().header("host").value_or("") : c.request().authority());
         const auto cookie = c.request().query("set-cookie");
-        const std::array headers{ruvia::http_header_view{"x-observed-method", c.request().method()}, ruvia::http_header_view{"x-observed-user-agent", c.request().header("user-agent").value_or("")}, ruvia::http_header_view{"x-observed-last-modified", c.request().header("last-modified").value_or("")}, ruvia::http_header_view{"set-cookie", cookie.value_or("")}};
-        co_return ruvia::response::json(obs, {.headers_ = std::span(headers).first(cookie ? 4 : 3)});
+        const std::array headers{ruvia::http_header_view{"x-observed-method", c.request().method()}, ruvia::http_header_view{"x-observed-user-agent", c.request().header("user-agent").value_or("")}, ruvia::http_header_view{"x-observed-last-modified", c.request().header("last-modified").value_or("")}, ruvia::http_header_view{"x-observed-referer", c.request().header("referer").value_or("absent")}, ruvia::http_header_view{"set-cookie", cookie.value_or("")}};
+        co_return ruvia::response::json(obs, {.headers_ = std::span(headers).first(headers.size() - (cookie ? 0U : 1U))});
     }
 
     ruvia::task<ruvia::http_response> redirect(ruvia::buffered_context& c) {
@@ -763,6 +763,26 @@ void verify_standalone_origins_and_host_cancel(server& srv) {
             co_await with_http_client(loop_ref, std::span<const ruvia::http_client_config>(configs), [&](ruvia::http_client& client) -> ruvia::task<void> {
                 const auto src = client.executor();
                 const auto dst = client.executor("destination");
+                for (const auto referer : {"HtTpS://example.test/private", "WSS://example.test/chat"}) {
+                    const auto rejected = co_await src.get("/fluent/inspect").set_header("rEfErEr", referer).send();
+                    EXPECT_TRUE(!rejected && rejected.error().code() == ruvia::http_client_errc::invalid_request && !rejected.error().request_written());
+                }
+                const auto referrer = s.targets().secure_ + "/private";
+                const auto tls = client.executor("secure");
+                auto secure_request = unwrap_client(co_await tls.head("/fluent/inspect").set_header("Referer", referrer).send());
+                EXPECT_EQ(secure_request.header("x-observed-referer"), referrer);
+                auto forwarded = unwrap_client(co_await src.head("/fluent/inspect").configure({.field_source_ = ruvia::http_request_field_source::forwarded}).set_header("Referer", referrer).send());
+                EXPECT_EQ(forwarded.header("x-observed-referer"), referrer);
+                for (const auto source : {"/source", "https+custom://example.test/public"}) {
+                    auto same = unwrap_client(co_await src.head("/fluent/redirect").set_header("Referer", source).send());
+                    EXPECT_EQ(same.header("x-observed-referer"), source);
+                }
+                auto downgrade = tls.head("/fluent/redirect");
+                downgrade.query("location", s.targets().destination_ + "/fluent/inspect").set_header("Referer", referrer).on_redirect([](const ruvia::http_client_redirect_hop&) {
+                    return true;
+                });
+                auto redirected = unwrap_client(co_await std::move(downgrade).send());
+                EXPECT_EQ(redirected.header("x-observed-referer"), "absent");
                 for (const std::string_view status : {"302", "307"}) {
                     auto res = unwrap_client(co_await src.post("/fluent/redirect").query("status", status).query("location", s.targets().destination_ + "/fluent/inspect").set_header("authorization", "Bearer s").set_header("proxy-authorization", "Basic p").set_header("cookie", "explicit=s").set_header("content-type", "text/plain").body("source-body").send());
                     EXPECT_EQ(res.header("x-observed-user-agent"), "destination-agent");

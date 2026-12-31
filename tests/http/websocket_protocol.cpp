@@ -221,6 +221,26 @@ TEST(Ruvia, ws_read_eof_preserves_close_reply_until_drained) {
     }
 }
 
+TEST(Ruvia, ws_read_eof_preserves_failure_close_until_drained) {
+    for (const bool eof_before_error : {false, true}) {
+        websocket_protocol receiver;
+        feed_ok(receiver, masked_frame(0x81, "\xff") + masked_frame(0x89, "ignored"));
+        if (eof_before_error) {
+            receiver.notify_transport_eof();
+        }
+        expect_error(receiver, 1007, websocket_termination::invalid_payload_data);
+        constexpr auto close = "\x88\x02\x03\xef"sv;
+        if (!eof_before_error) {
+            ASSERT_EQ(receiver.output_plan().frame_text().substr(0, 1), close.substr(0, 1));
+            ASSERT_EQ(receiver.consume_output(1), websocket_output_consume_status::pending);
+            receiver.notify_transport_eof();
+        }
+        expect_transport_end(receiver, websocket_termination::invalid_payload_data);
+        EXPECT_EQ(receiver.output_plan().disposition(), websocket_transport_disposition::end_transport);
+        EXPECT_EQ(drain(receiver), eof_before_error ? close : close.substr(1));
+    }
+}
+
 TEST(Ruvia, ws_read_eof_discards_borrowed_output_on_incomplete_close) {
     const std::string payload = "pending";
     websocket_protocol receiver;

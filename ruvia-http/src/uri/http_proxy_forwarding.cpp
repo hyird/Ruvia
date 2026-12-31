@@ -93,10 +93,7 @@ std::string_view normalize_http_proxy_request_target(http_known_method method, b
     // by discarding an invalid authority (RFC 9112 §3.2, RFC 9110 §4.2).
     const auto remainder = target.substr(scheme_sep + 3U);
     const auto authority = remainder.substr(0, remainder.find_first_of("/?"));
-    // WebSocket URIs likewise use host [ ":" port ], not the generic
-    // authority production with optional userinfo (RFC 6455 §3).
-    const bool host_port = detail::requires_host_authority(scheme);
-    if (authority.empty() || !(host_port ? detail::is_valid_host_header(authority) : detail::is_valid_uri_authority(authority))) {
+    if (authority.empty() || !detail::is_valid_uri_authority_for_scheme(scheme, authority)) {
         return target;
     }
     const auto suffix = remainder.substr(authority.size());

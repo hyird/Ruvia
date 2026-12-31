@@ -390,6 +390,7 @@ bool client_request_policy::addresses_origin(const http_client_request_storage& 
 
 http_request_head_view client_request_policy::prepare_request(const http_client_request_storage& request, const http_client_upload_config* upload, client_prepared_request_scratch& scratch, std::string_view alt_used) {
     auto& prepared = scratch.headers_;
+    const bool plaintext_user_agent = request.route().origin_.scheme() == http_scheme::http && request.options_.field_source_ == http_request_field_source::generated;
     bool add_user_agent = !user_agent_.empty();
     // A single caller field or preformatted policy field can be borrowed.
     // Materialize only when another field or a live jar entry needs joining.
@@ -417,6 +418,12 @@ http_request_head_view client_request_policy::prepare_request(const http_client_
     };
     for (const auto& field : request.headers()) {
         const auto name = field.name();
+        // RFC 9110 §10.1.3: the route, not the field grammar, tells us
+        // whether this user agent would send a secure source in cleartext.
+        if (plaintext_user_agent && http_ascii_equals_ignore_case(name, "referer") &&
+            (http_ascii_equals_ignore_case(field.value().substr(0, 6), "https:") || http_ascii_equals_ignore_case(field.value().substr(0, 4), "wss:"))) {
+            throw http_client_error(make_error_code(http_client_errc::invalid_request), "a secure Referer cannot be sent over plaintext HTTP");
+        }
         if (add_user_agent && name.size() == 10U && http_ascii_equals_ignore_case(name, "user-agent")) {
             add_user_agent = false;
         }
@@ -688,9 +695,14 @@ namespace {
     co_return accepted;
 }
 
-void strip_redirect_request_headers(std::vector<http_header>& headers, bool cross_origin, bool drop) noexcept {
-    std::erase_if(headers, [cross_origin, drop](const http_header& field) {
+void strip_redirect_request_headers(std::vector<http_header>& headers, bool cross_origin, bool drop, http_request_field_source source) noexcept {
+    std::erase_if(headers, [cross_origin, drop, source](const http_header& field) {
         const auto name = field.name();
+        // A redirect does not authorize disclosing the original Referer to
+        // a different origin, or rebasing a relative one there (§§10.1.3, 15.4).
+        if (cross_origin && source == http_request_field_source::generated && http_ascii_equals_ignore_case(name, "referer")) {
+            return true;
+        }
         if (http_ascii_equals_ignore_case(name, "host") || (cross_origin && (http_ascii_equals_ignore_case(name, "authorization") || http_ascii_equals_ignore_case(name, "proxy-authorization") || http_ascii_equals_ignore_case(name, "cookie") || http_ascii_equals_ignore_case(name, "cookie2")))) {
             return true;
         }
@@ -844,7 +856,7 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
             if (!location_fragment_suffix.empty()) {
                 fragment_suffix.assign(location_fragment_suffix);
             }
-            strip_redirect_request_headers(request.headers_, cross_origin, drop);
+            strip_redirect_request_headers(request.headers_, cross_origin, drop, stored_options.field_source_);
             if (drop) {
                 request.has_body_ = false;
                 replay_body.reset();

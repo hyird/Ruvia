@@ -255,9 +255,10 @@ tl::expected<void, http_connect_udp_error> validate_request(http_protocol_versio
     if (version == http_protocol_version::http10) {
         return tl::unexpected(http_connect_udp_error::invalid_request);
     }
-    // RFC 9114 §4.3.1 requires identical values, unlike RFC 9113 §8.3.1.
-    // The parsed views preserve host spelling, port digits and the delimiter.
-    if (found.host_ && version == http_protocol_version::http3) {
+    // RFC 9112 §3.2 requires an HTTP/1.1 sender to copy the target authority
+    // exactly. HTTP/3 requires identical values in both directions (§4.3.1
+    // of RFC 9114). Parsed views preserve host spelling, port digits and ':'.
+    if (found.host_ && (version == http_protocol_version::http3 || (sending && version == http_protocol_version::http11))) {
         if (*authority != *found.host_) {
             return tl::unexpected(http_connect_udp_error::invalid_request);
         }

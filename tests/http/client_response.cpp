@@ -897,7 +897,7 @@ TEST(Ruvia, http1_client_explicit_masque_offer_checks_the_selected_protocol) {
         auto parser = https_parser(request);
         expect_parse_err(parser.parse("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: " + std::string(selection) + "\r\n\r\n"), http1_client_response_parse_error::invalid_protocol_switch);
     }
-    for (const std::string_view selection : {"connect-udp\r\nCapsule-Protocol: ?1", "CONNECT-IP", "echo"}) {
+    for (const std::string_view selection : {"connect-udp\r\nCapsule-Protocol: ?1", "CONNECT-IP", "echo", ",\r\n Connect-UDP\r\nX-Trace: first\r\n second folded field", "\r\n Connect-IP\r\nX-Trace: first\r\n second folded field"}) {
         auto parser = https_parser(request);
         const auto wire = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: " + std::string(selection) + "\r\n\r\nstream";
         std::size_t consumed = 0;

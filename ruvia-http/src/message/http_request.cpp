@@ -321,8 +321,7 @@ namespace {
         target_view.scheme_ = explicit_scheme.view();
     }
     if (!explicit_authority.empty()) {
-        const bool host_required = target_view.scheme_.empty() || detail::requires_host_authority(target_view.scheme_);
-        if (host_required ? !detail::is_valid_host_header(explicit_authority.view()) : !detail::is_valid_uri_authority(explicit_authority.view())) {
+        if (!detail::is_valid_uri_authority_for_scheme(target_view.scheme_, explicit_authority.view())) {
             return tl::unexpected(http_parse_error::invalid_host);
         }
         target_view.authority_ = explicit_authority.view();
@@ -363,8 +362,19 @@ namespace {
     if (!explicit_protocol.empty()) {
         http_request_access::set_protocol(request, http_canonical_extended_connect_protocol(explicit_protocol));
     }
-    if (rebind_host) {
-        writer.bind_host(target_view.authority_);
+    if (rebind_host && fields.seen(detail::http_field_kind::host)) {
+        auto host = target_view.authority_;
+        if (!binary_framing && !target_view.scheme_.empty() && !detail::requires_http_authority(target_view.scheme_)) {
+            // RFC 9112 §3.2: Host excludes userinfo even for schemes that
+            // allow it in the authority. Generic URI ports need not fit Host.
+            if (const auto at = host.find('@'); at != std::string_view::npos) {
+                host.remove_prefix(at + 1);
+            }
+            if (!detail::is_valid_host_header(host)) {
+                return tl::unexpected(http_parse_error::invalid_host);
+            }
+        }
+        writer.bind_host(host);
     }
     http_request_access::set_body(request, body.view());
     return request;

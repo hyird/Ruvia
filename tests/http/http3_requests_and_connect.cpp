@@ -479,6 +479,21 @@ TEST(Ruvia, http3_mandatory_websocket_uri_authority_is_not_generic_userinfo) {
     EXPECT_EQ(head->path(), "//nested");
 }
 
+TEST(Ruvia, http3_ftp_requires_a_host_in_authority_or_host) {
+    http3_peers peers;
+    EXPECT_EQ(peers.client_.submit_request_head(0, {.scheme_ = "FtP"}), ruvia::http_submit_status::invalid_message);
+    EXPECT_EQ(peers.client_.submit_request_head(0, {.scheme_ = "ftp", .authority_ = "user@:21"}), ruvia::http_submit_status::invalid_message);
+    constexpr std::array host{ruvia::http_header_view{"host", "example.test"}};
+    const auto head = peers.deliver_request_head(0, {.scheme_ = "ftp", .headers_ = host});
+    ASSERT_TRUE(head);
+    EXPECT_EQ(head->authority(), "example.test");
+
+    // nghttp3 excludes '@' on input; a URI with userinfo is still valid to send.
+    EXPECT_EQ(peers.client_.submit_request_head(4, {.scheme_ = "ftp", .authority_ = "user@example.test"}), ruvia::http_submit_status::accepted);
+    const auto bad = std::to_array<http3_wire_field>({{":method", "GET"}, {":authority", ":21"}, {":scheme", "FTP"}, {":path", "/"}});
+    EXPECT_FALSE(parses(bad, true));
+}
+
 TEST(Ruvia, http3_regular_request_submission_rejects_invalid_heads_without_consuming_stream_ids) {
     http3_peers peers;
     constexpr std::array forbidden{ruvia::http_header_view{"Connection", "close"}};

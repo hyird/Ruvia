@@ -594,6 +594,7 @@ struct response_head_state final {
     http_protocol_version protocol_version_{http_protocol_version::http11};
     http_client_response_framing framing_{http_client_response_framing::none};
     std::optional<std::uint64_t> content_length_{};
+    std::time_t received_at_{-1};
     http_client_connection_info connection_info_{};
     std::vector<http_client_informational_response> informational_{};
     http_header_block headers_{};

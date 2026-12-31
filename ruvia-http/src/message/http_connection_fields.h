@@ -156,8 +156,21 @@ enum class http_response_control_field_status : std::uint8_t {
 
 // Both unversioned MASQUE tokens select the Capsule Protocol, including
 // when offered alongside unrelated protocols (RFC 9298 §3, RFC 9484 §4).
+// Return a stable name even when the field came from unfolding scratch.
+[[nodiscard]] inline std::string_view http1_masque_upgrade_name(const http_upgrade_protocol& protocol) noexcept {
+    if (protocol.version_.empty()) {
+        if (http_ascii_equals_ignore_case(protocol.name_, "connect-udp")) {
+            return "connect-udp";
+        }
+        if (http_ascii_equals_ignore_case(protocol.name_, "connect-ip")) {
+            return "connect-ip";
+        }
+    }
+    return {};
+}
+
 [[nodiscard]] inline bool is_http1_masque_upgrade(const http_upgrade_protocol& protocol) noexcept {
-    return protocol.version_.empty() && (http_ascii_equals_ignore_case(protocol.name_, "connect-udp") || http_ascii_equals_ignore_case(protocol.name_, "connect-ip"));
+    return !http1_masque_upgrade_name(protocol).empty();
 }
 
 [[nodiscard]] constexpr bool incompatible_masque_field(http_field_kind kind) noexcept {

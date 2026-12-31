@@ -57,7 +57,8 @@ enum class http_connect_udp_error : std::uint8_t {
 // absent (RFC 9297 section 3.4). Responses with 204/205/206 are malformed (RFC 9297 section 3.2).
 [[nodiscard]] tl::expected<void, http_connect_udp_error> validate_http_connect_udp_request(http_protocol_version version, const http_request_head_view& request, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept;
 // Sender check for a CONNECT-UDP request this endpoint emits: the recipient
-// rules plus exactly one Capsule-Protocol: ?1 field (RFC 9297 section 3.4
+// rules plus a Host identical to authority_ on HTTP/1.1 (RFC 9112 section 3.2)
+// and exactly one Capsule-Protocol: ?1 field (RFC 9297 section 3.4
 // SHOULD, kept mandatory for Ruvia senders on HTTP/1.1, HTTP/2 and HTTP/3).
 [[nodiscard]] tl::expected<void, http_connect_udp_error> validate_http_connect_udp_request_to_send(http_protocol_version version, const http_request_head_view& request, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept;
 // A successful HTTP/1.1 switch requires exactly one Upgrade field selecting

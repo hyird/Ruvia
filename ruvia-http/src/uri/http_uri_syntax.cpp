@@ -475,17 +475,13 @@ bool is_valid_uri_reference_for_scheme(const uri_reference& ref) noexcept {
     if (ref.has_fragment_ && is_websocket_uri_scheme(ref.scheme_)) {
         return false;
     }
-    const bool host_required = requires_host_authority(ref.scheme_);
-    if (!ref.authority_) {
-        return !host_required;
-    }
-    if (host_required || ref.scheme_.empty()) {
-        return parse_http_authority(*ref.authority_).has_value();
-    }
-    return is_valid_uri_authority(*ref.authority_);
+    return ref.authority_ ? is_valid_uri_authority_for_scheme(ref.scheme_, *ref.authority_) : !requires_host_authority(ref.scheme_);
 }
 
-bool is_valid_uri_authority(std::string_view value) noexcept {
+bool is_valid_uri_authority_for_scheme(std::string_view scheme, std::string_view value) noexcept {
+    if (scheme.empty() || requires_http_authority(scheme)) {
+        return parse_http_authority(value).has_value();
+    }
     auto host_and_port = value;
     if (const auto delimiter = value.find('@'); delimiter != std::string_view::npos) {
         if (scan_uri_component(value.substr(0, delimiter), uri_mask_userinfo) != delimiter) {
@@ -501,7 +497,7 @@ bool is_valid_uri_authority(std::string_view value) noexcept {
         return false;
     }
 
-    return (host.empty() || is_valid_http_host(host)) && (!has_port || std::ranges::all_of(port, is_decimal_digit));
+    return (host.empty() ? !requires_host_authority(scheme) : is_valid_http_host(host)) && (!has_port || std::ranges::all_of(port, is_decimal_digit));
 }
 
 std::optional<std::size_t> decode_uri_host_unreserved(std::string_view host, std::span<char> output) noexcept {

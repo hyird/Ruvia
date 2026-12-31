@@ -461,6 +461,20 @@ TEST(Ruvia, request_authority_uses_scheme_defaults_only_for_http2_host_compariso
     }
     const auto userinfo = make_http_request({.method_ = "GET", .target_ = "/", .protocol_version_ = http_protocol_version::http2, .scheme_ = "Ws", .authority_ = "user@example.test"});
     EXPECT_TRUE(!userinfo && userinfo.error() == http_parse_error::invalid_host);
+    const auto ftp = make_http_request({.method_ = "GET", .target_ = "/", .protocol_version_ = http_protocol_version::http2, .scheme_ = "ftp", .authority_ = "user@example.test"});
+    ASSERT_TRUE(ftp);
+    EXPECT_EQ(ftp->authority(), "user@example.test");
+    EXPECT_FALSE(ftp->header("Host"));
+    const auto projected = make_http_request({.method_ = "GET", .target_ = "/", .protocol_version_ = http_protocol_version::http11, .scheme_ = "ftp", .authority_ = "user@host.test:21", .headers_ = headers});
+    ASSERT_TRUE(projected);
+    EXPECT_EQ(projected->authority(), "user@host.test:21");
+    EXPECT_EQ(projected->header("Host"), "host.test:21");
+    const auto invalid_port = make_http_request({.method_ = "GET", .target_ = "/", .protocol_version_ = http_protocol_version::http11, .scheme_ = "ftp", .authority_ = "user@host.test:99999", .headers_ = headers});
+    EXPECT_TRUE(!invalid_port && invalid_port.error() == http_parse_error::invalid_host);
+    for (const std::string_view authority : {":21", "user@", "user@:21"}) {
+        const auto invalid = make_http_request({.method_ = "GET", .target_ = "/", .protocol_version_ = http_protocol_version::http3, .scheme_ = "FtP", .authority_ = authority});
+        EXPECT_TRUE(!invalid && invalid.error() == http_parse_error::invalid_host) << authority;
+    }
     for (const std::string_view scheme : {"wss", "ftp", "custom"}) {
         const auto mismatch = make_http_request({.method_ = "GET", .target_ = "/", .protocol_version_ = http_protocol_version::http2, .scheme_ = scheme, .authority_ = "example.test:80", .headers_ = headers});
         EXPECT_TRUE(!mismatch && mismatch.error() == http_parse_error::invalid_host) << scheme;
@@ -712,7 +726,7 @@ TEST(Ruvia, generated_uri_fields_distinguish_fragments_schemes_and_userinfo) {
         EXPECT_FALSE(is_valid_http_request_application_field("Content-Location", value));
         EXPECT_FALSE(is_valid_http_response_field("Content-Location", value));
     }
-    for (const auto value : {"http:user@host", "https:///a", "HTtp://user@host/", "//@host", "//user:pass@[::1]/", "https://[::1]x/", "1x:a", "/a b", "/x%2", "/bad#frag#more", "ws:path", "wss:///chat", "ws://user@host/", "WsS://host/#", "ws://host/chat#part"}) {
+    for (const auto value : {"http:user@host", "https:///a", "HTtp://user@host/", "//@host", "//user:pass@[::1]/", "https://[::1]x/", "1x:a", "/a b", "/x%2", "/bad#frag#more", "ws:path", "wss:///chat", "ws://user@host/", "WsS://host/#", "ws://host/chat#part", "ftp:/file", "FTP:///file", "ftp://:21/file", "ftp://user@/file"}) {
         SCOPED_TRACE(value);
         EXPECT_FALSE(is_valid_http_request_application_field("rEfErEr", value));
         EXPECT_FALSE(is_valid_http_request_application_field("Content-Location", value));

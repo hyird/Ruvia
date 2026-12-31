@@ -45,13 +45,6 @@
 // and content accounting. Only the submitters need native field descriptors.
 namespace ruvia::detail {
 
-[[nodiscard]] inline bool is_valid_binary_request_authority(std::string_view scheme, std::string_view authority) noexcept {
-    if (requires_host_authority(scheme)) {
-        return !authority.empty() && is_valid_host_header(authority);
-    }
-    return is_valid_uri_authority(authority);
-}
-
 // RFC 9114 §4.3.1 requires an authority or Host even for OPTIONS *.
 // Without an authority, a URI path cannot start with "//" (RFC 3986 §3.3).
 [[nodiscard]] inline bool binary_request_has_required_authority(http_protocol_version version, std::string_view scheme, std::string_view path, bool has_authority_or_host) noexcept {
@@ -59,7 +52,7 @@ namespace ruvia::detail {
 }
 
 [[nodiscard]] inline bool binary_authority_can_supply_host(std::string_view scheme, std::string_view authority) noexcept {
-    return requires_host_authority(scheme) || is_valid_host_header(authority);
+    return requires_http_authority(scheme) || is_valid_host_header(authority);
 }
 
 // RFC 9113 §6.5.2 / RFC 9114 §4.2.2: decoded fields, including

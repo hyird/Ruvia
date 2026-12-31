@@ -224,11 +224,12 @@ public:
     }
 
     void finish_at_eof() noexcept {
-        if (close_phase_ != close_phase_type::closed) {
-            // A read half-close does not cancel the Close reply (RFC 6455
-            // §5.5.1, RFC 8441 §5). Without a peer Close, discard unsent output.
-            const bool peer_close_received = termination_ == websocket_termination::peer_close || termination_ == websocket_termination::local_close;
-            close_phase_ = peer_close_received ? handshake_complete_phase() : close_phase_type::transport_end_ready;
+        // A read half-close leaves the write side available for a Close
+        // reply or failure Close (RFC 6455 §§5.5.1, 7.1.7; RFC 8441 §5).
+        if (close_phase_ == close_phase_type::handshake_output_queued) {
+            close_phase_ = close_phase_type::final_output_queued;
+        } else if (close_phase_ != close_phase_type::final_output_queued && close_phase_ != close_phase_type::closed) {
+            close_phase_ = close_phase_type::transport_end_ready;
         }
         record_termination(websocket_termination::eof);
     }
@@ -307,10 +308,6 @@ public:
     }
 
     void fail(websocket_close_code code) {
-        if (eof_received_) {
-            close_phase_ = close_phase_type::transport_end_ready;
-            return;
-        }
         if (close_phase_ == close_phase_type::open) {
             const auto payload_value = encode_websocket_close_payload(code, {});
             append_frame(websocket_opcode::close, payload_value->text());

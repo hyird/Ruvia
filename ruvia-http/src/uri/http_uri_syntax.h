@@ -96,8 +96,13 @@ void append_normalized_uri_path(std::string& output, std::string_view directory,
 }
 
 // RFC 9110 §4.2 and RFC 6455 §3: a nonempty host, with no userinfo.
-[[nodiscard]] constexpr bool requires_host_authority(std::string_view scheme) noexcept {
+[[nodiscard]] constexpr bool requires_http_authority(std::string_view scheme) noexcept {
     return is_http_request_scheme(scheme) || is_websocket_uri_scheme(scheme);
+}
+
+// FTP also requires a host, but permits userinfo (RFC 1738 §§3.2, 5).
+[[nodiscard]] constexpr bool requires_host_authority(std::string_view scheme) noexcept {
+    return requires_http_authority(scheme) || http_ascii_equals_ignore_case(scheme, "ftp");
 }
 
 // RFC 8441 §4 / RFC 9220 §3: WebSocket extended CONNECT uses the
@@ -111,7 +116,8 @@ void append_normalized_uri_path(std::string& output, std::string_view directory,
 }
 
 [[nodiscard]] std::uint16_t http_uri_scheme_default_port(std::string_view scheme) noexcept;
-[[nodiscard]] bool is_valid_uri_authority(std::string_view value) noexcept;
+// An omitted scheme inherits HTTP(S) for a network-path reference.
+[[nodiscard]] bool is_valid_uri_authority_for_scheme(std::string_view scheme, std::string_view value) noexcept;
 
 // RFC 3986 §4.1. The enclosing field decides whether a fragment is legal
 // and validates authority with the explicit or inherited scheme's rules.

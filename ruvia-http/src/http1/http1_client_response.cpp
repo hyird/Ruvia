@@ -474,8 +474,8 @@ std::optional<http1_client_response_parse_error> http1_client_parsed_response_he
             case http_field_kind::upgrade:
                 if (upgrade_protocols_.parse_field(value, http_field_list_role::recipient, [this, &exchange_state, &selected_masque](const http_upgrade_protocol& selected) noexcept {
                     if (content_semantics_ == http_response_content_semantics::protocol_switch) {
-                        if (is_http1_masque_upgrade(selected)) {
-                            selected_masque = selected.name_;
+                        if (const auto masque = http1_masque_upgrade_name(selected); !masque.empty()) {
+                            selected_masque = masque;
                         }
                         all_upgrade_protocols_offered_ = all_upgrade_protocols_offered_ && request_offers_protocol(exchange_state, selected);
                     }

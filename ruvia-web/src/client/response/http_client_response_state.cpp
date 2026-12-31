@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <ctime>
 #include <limits>
 #include <optional>
 #include <span>
@@ -265,6 +266,7 @@ void http_client_body_buffer::swap(http_client_body_buffer& other) noexcept {
 
 void response_head_state::set_headers(http_client_response_memory_domain& domain, http_header_block&& fields) {
     headers_charge_.resize_to(domain, fields.heap_bytes());
+    received_at_ = std::time(nullptr);
     headers_ = std::move(fields);
 }
 
