@@ -17,9 +17,9 @@
 
 #include "backend_config.h"
 #include "ruvia/app.h"
-#include "ruvia/controller.h"
 #include "ruvia/http_client.h"
 #include "ruvia/middleware.h"
+#include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
 #include "ruvia/worker_pool.h"
@@ -28,25 +28,6 @@ namespace ruvia::examples::realtime_tunnels_example {
 
 class realtime_controller final {
 public:
-    RUVIA_ROUTES_BEGIN(realtime_controller)
-    auto chat_options = ruvia::websocket_route_config{
-        .subprotocols_ = {"chat.v1"},
-        .require_subprotocol_ = true,
-        .lifecycle_ = {
-            .heartbeat_ = {.ping_interval_ = std::chrono::seconds(30), .pong_timeout_ = std::chrono::seconds(10)},
-            .close_handshake_timeout_ = std::chrono::seconds(5),
-        },
-    };
-    const ruvia::http_tunnel_route_config tunnel_options{.peer_transport_fin_timeout_ = std::chrono::seconds(2), .datagrams_ = true};
-    RUVIA_GET("/health", health);
-    RUVIA_GET_WS("/ws/echo", ws_echo, {});
-    RUVIA_GET_WS("/ws/chat", ws_chat, std::move(chat_options));
-    RUVIA_GET_WS("/ws/ticker", ws_ticker, {});
-    RUVIA_CONNECT("echo.example:443", tunnel_bytes, {});
-    RUVIA_CONNECT_PROTOCOL("connect-udp", "/udp/:host/:port", tunnel_udp, tunnel_options);
-    RUVIA_ROUTES_END
-
-private:
     ruvia::task<ruvia::http_response> health(ruvia::buffered_context& c) {
         co_return c.text("ready\n");
     }
@@ -87,20 +68,6 @@ private:
         }
     }
 
-    static ruvia::task<void> drain_ws(ruvia::websocket& ws) {
-        for (;;) {
-            try {
-                if (!co_await ws.read({.timeout_ = std::chrono::seconds(30)})) {
-                    co_return;
-                }
-            } catch (const std::system_error& error) {
-                if (error.code() != std::errc::timed_out) {
-                    throw;
-                }
-            }
-        }
-    }
-
     ruvia::task<void> tunnel_bytes(ruvia::upgraded_context&, ruvia::http_tunnel& tunnel) {
         while (auto chunk = co_await tunnel.read()) {
             co_await tunnel.write(*chunk);
@@ -115,7 +82,40 @@ private:
         }
         co_await stream.finish();
     }
+
+private:
+    static ruvia::task<void> drain_ws(ruvia::websocket& ws) {
+        for (;;) {
+            try {
+                if (!co_await ws.read({.timeout_ = std::chrono::seconds(30)})) {
+                    co_return;
+                }
+            } catch (const std::system_error& error) {
+                if (error.code() != std::errc::timed_out) {
+                    throw;
+                }
+            }
+        }
+    }
 };
+
+void realtime_routes(ruvia::routes& r) {
+    auto chat_options = ruvia::websocket_route_config{
+        .subprotocols_ = {"chat.v1"},
+        .require_subprotocol_ = true,
+        .lifecycle_ = {
+            .heartbeat_ = {.ping_interval_ = std::chrono::seconds(30), .pong_timeout_ = std::chrono::seconds(10)},
+            .close_handshake_timeout_ = std::chrono::seconds(5),
+        },
+    };
+    const ruvia::http_tunnel_route_config tunnel_options{.peer_transport_fin_timeout_ = std::chrono::seconds(2), .datagrams_ = true};
+    r.get("/health", &realtime_controller::health);
+    r.websocket("/ws/echo", &realtime_controller::ws_echo);
+    r.websocket("/ws/chat", &realtime_controller::ws_chat, std::move(chat_options));
+    r.websocket("/ws/ticker", &realtime_controller::ws_ticker);
+    r.connect("echo.example:443", &realtime_controller::tunnel_bytes);
+    r.connect_protocol("connect-udp", "/udp/:host/:port", &realtime_controller::tunnel_udp, tunnel_options);
+}
 
 ruvia::task<void> run_ws_client(ruvia::event_loop_ref loop, ruvia::http_client_config config) {
     ruvia::http_client client(loop, config);
@@ -181,7 +181,8 @@ int main(int argc, char** argv) {
         if (auto identity = env.identity("RUVIA_TLS_CERT", "RUVIA_TLS_KEY")) {
             listener.service_ = ruvia::mixed_http_service{.http_port_ = 8084, .https_ = {.port_ = 8445, .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = std::move(*identity)}}}};
         }
-        app.set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
+        app.routes(realtime_routes)
+            .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             .set_server_config({.max_websocket_message_bytes_ = 16 * 1024 * 1024})
             .append_listener(std::move(listener))
             .set_callbacks({.connection_failure_ = [](const ruvia::connection_failure_record& record) noexcept {

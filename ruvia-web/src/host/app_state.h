@@ -19,7 +19,6 @@
 #include "routing/route_table.h"
 #include "ruvia/app.h"
 #include "ruvia/blocking_pool.h"
-#include "ruvia/controller.h"
 #include "ruvia/env.h"
 #include "ruvia/http_server.h"
 #include "ruvia/request_stream.h"
@@ -143,6 +142,7 @@ struct application_config final {
     process_signal_handler_policy process_signal_handlers_{process_signal_handler_policy::external_owner};
     std::optional<document_root_config_storage> document_root_config_;
     app_configuration configuration_;
+    route_collection routes_;
     std::optional<blocking_pool_options> blocking_pool_{std::in_place};
     std::vector<callback_registration<app_hook>> on_start_hooks_;
     std::vector<callback_registration<app_hook>> on_stop_hooks_;
@@ -193,9 +193,7 @@ void request_runtime_stop(app_runtime_graph& runtime) noexcept;
 [[nodiscard]] std::shared_ptr<listener_backend> make_app_listener_backend(std::shared_ptr<app_state> state);
 
 struct app_worker_slot final {
-    app_worker_slot(controller_store configured_controllers, std::unique_ptr<route_table> configured_routes, std::unique_ptr<web_worker_runtime> configured_runtime) :
-        controllers_(std::move(configured_controllers)),
-        routes_(std::move(configured_routes)),
+    explicit app_worker_slot(std::unique_ptr<web_worker_runtime> configured_runtime) :
         runtime_(std::move(configured_runtime)) {}
 
     app_worker_slot(app_worker_slot&&) noexcept = default;
@@ -203,9 +201,6 @@ struct app_worker_slot final {
     app_worker_slot(const app_worker_slot&) = delete;
     app_worker_slot& operator=(const app_worker_slot&) = delete;
 
-    // Destruction is intentionally reversed: runtime, routes, controllers.
-    controller_store controllers_;
-    std::unique_ptr<route_table> routes_;
     std::unique_ptr<web_worker_runtime> runtime_;
 };
 

@@ -7,8 +7,8 @@
 #include <gtest/gtest.h>
 
 #include "http_server_fixture.h"
-#include "ruvia/controller.h"
 #include "ruvia/http_tunnel.h"
+#include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
 #include "ruvia/websocket.h"
@@ -50,15 +50,6 @@ public:
 
 class lifecycle_controller final {
 public:
-    RUVIA_ROUTES_BEGIN(lifecycle_controller)
-    RUVIA_GET("/fast", fast);
-    RUVIA_GET("/slow", slow);
-    RUVIA_GET("/stuck", stuck);
-    RUVIA_GET_WS("/held-socket", held_socket, {}, held_upgrade);
-    RUVIA_GET_WS("/socket", open_socket, {});
-    RUVIA_CONNECT("lifecycle-target.test:443", echo_tunnel, {});
-    RUVIA_ROUTES_END
-
     ruvia::task<ruvia::http_response> fast(ruvia::buffered_context& c) {
         co_return c.text(std::string_view("fast"));
     }
@@ -103,10 +94,19 @@ public:
     }
 };
 
+void lifecycle_routes(ruvia::routes& r) {
+    r.get("/fast", &lifecycle_controller::fast);
+    r.get("/slow", &lifecycle_controller::slow);
+    r.get("/stuck", &lifecycle_controller::stuck);
+    r.websocket("/held-socket", &lifecycle_controller::held_socket, held_upgrade{});
+    r.websocket("/socket", &lifecycle_controller::open_socket);
+    r.connect("lifecycle-target.test:443", &lifecycle_controller::echo_tunnel);
+}
+
 void install_hooks() {
     static std::once_flag once;
     std::call_once(once, [] {
-        ruvia::app().add_start_hook([] {
+        ruvia::app().routes(lifecycle_routes).add_start_hook([] {
             state().started_.release();
         }).add_stop_hook([] {
             state().stop_hooks_.fetch_add(1);

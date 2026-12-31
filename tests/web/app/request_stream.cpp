@@ -9,9 +9,9 @@
 
 #include "request_stream_fixture.h"
 #include "ruvia/connection_info.h"
-#include "ruvia/controller.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/http_header.h"
+#include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "ruvia/worker_signal.h"
 #if defined(RUVIA_ENABLE_HTTP3)
@@ -68,15 +68,6 @@ public:
 
 class ping_controller final {
 public:
-    RUVIA_ROUTES_BEGIN(ping_controller)
-    RUVIA_GET("/ping", ping);
-    RUVIA_GET("/refusal-source", refusal_source);
-    RUVIA_GET("/abort-refusal-source", abort_refusal_source);
-    RUVIA_POST("/relay-route", relay_route);
-    RUVIA_POST("/relay-target", relay_target);
-    RUVIA_POST("/relay-stalled", relay_stalled);
-    RUVIA_ROUTES_END
-
     ruvia::task<ruvia::http_response> ping(ruvia::buffered_context& c) {
         std::string body;
         body.reserve(2048);
@@ -124,6 +115,15 @@ public:
         co_return c.response_body();
     }
 };
+
+void ping_routes(ruvia::routes& r) {
+    r.get("/ping", &ping_controller::ping);
+    r.get("/refusal-source", &ping_controller::refusal_source);
+    r.get("/abort-refusal-source", &ping_controller::abort_refusal_source);
+    r.post("/relay-route", &ping_controller::relay_route);
+    r.post("/relay-target", &ping_controller::relay_target);
+    r.post("/relay-stalled", &ping_controller::relay_stalled);
+}
 
 void record_failure(const ruvia::connection_failure_record& rec) noexcept {
     std::string msg;
@@ -608,7 +608,7 @@ TEST(Ruvia, request_stream_listeners_serve_every_protocol_beside_routes) {
         recorded_failures.clear();
     }
     abort_src_aborted = 0;
-    app.set_workers({.worker_count_ = 2}).set_server_config({.compression_ = ruvia::compression_config{}, .cors_ = ruvia::http_cors_policy_options{.allow_any_origin_ = true, .reflect_request_headers_ = true}}).set_listeners({sl, {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = routes_ep.port()}}}).set_blocking_pool({.thread_count_ = 2}).use_worker_state<runtime_state>().install(ruvia::use_http_client({.base_url_ = reg_url})).use<marking_middleware>().on_error(&answer_error).clear_start_hooks().add_start_hook([] {
+    app.clear_routes().routes(ping_routes).set_workers({.worker_count_ = 2}).set_server_config({.compression_ = ruvia::compression_config{}, .cors_ = ruvia::http_cors_policy_options{.allow_any_origin_ = true, .reflect_request_headers_ = true}}).set_listeners({sl, {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = routes_ep.port()}}}).set_blocking_pool({.thread_count_ = 2}).use_worker_state<runtime_state>().install(ruvia::use_http_client({.base_url_ = reg_url})).use<marking_middleware>().on_error(&answer_error).clear_start_hooks().add_start_hook([] {
         started_sem.release();
     }).set_callbacks({.request_stream_ = &serve, .connection_failure_ = &record_failure});
 

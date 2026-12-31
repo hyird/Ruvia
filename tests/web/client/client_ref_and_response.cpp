@@ -33,13 +33,13 @@
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/controller.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_header_views.h"
 #include "ruvia/model_json.h"
 #include "ruvia/operation_options.h"
+#include "ruvia/routes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
@@ -327,32 +327,8 @@ struct redirect_destinations final {
     std::string unregistered_{};
 };
 
-class fluent_routes final {
+class fluent_controller final {
 public:
-    RUVIA_ROUTES_BEGIN(fluent_routes)
-    RUVIA_GET("/fluent/inspect", inspect);
-    RUVIA_POST("/fluent/inspect", inspect);
-    RUVIA_PUT("/fluent/inspect", inspect);
-    RUVIA_PATCH("/fluent/inspect", inspect);
-    RUVIA_DELETE("/fluent/inspect", inspect);
-    RUVIA_HEAD("/fluent/inspect", inspect);
-    RUVIA_OPTIONS("/fluent/inspect", inspect);
-    RUVIA_GET("/fluent/redirect", redirect);
-    RUVIA_POST("/fluent/redirect", redirect);
-    RUVIA_PUT("/fluent/redirect", redirect);
-    RUVIA_HEAD("/fluent/redirect", redirect);
-    RUVIA_GET("/fluent/redirect-fragment", redirect_fragment);
-    RUVIA_GET("/fluent/registered", registered_redirect);
-    RUVIA_GET("/fluent/stream-source", stream_source);
-    RUVIA_GET("/fluent/framed-source", framed_source);
-    RUVIA_GET("/fluent/pipe-fixed", pipe_fixed);
-    RUVIA_GET("/fluent/host-cancel", host_cancel);
-    RUVIA_GET("/fluent/hold", hold);
-    RUVIA_GET("/fluent/pipe", pipe);
-    RUVIA_GET("/fluent/pipe-bounded", pipe_bounded);
-    RUVIA_GET_WS("/fluent/websocket", websocket_echo, (ruvia::websocket_route_config{.subprotocols_ = {"echo.v1"}, .require_subprotocol_ = true, .deflate_ = {.enabled_ = true}}));
-    RUVIA_ROUTES_END
-
     ruvia::task<ruvia::http_response> inspect(ruvia::buffered_context& c) {
         const auto body = co_await c.read_body_bytes_view();
         fluent_client_observation obs;
@@ -529,6 +505,30 @@ public:
     }
 };
 
+void fluent_routes(ruvia::routes& r) {
+    r.get("/fluent/inspect", &fluent_controller::inspect);
+    r.post("/fluent/inspect", &fluent_controller::inspect);
+    r.put("/fluent/inspect", &fluent_controller::inspect);
+    r.patch("/fluent/inspect", &fluent_controller::inspect);
+    r.del("/fluent/inspect", &fluent_controller::inspect);
+    r.head("/fluent/inspect", &fluent_controller::inspect);
+    r.options("/fluent/inspect", &fluent_controller::inspect);
+    r.get("/fluent/redirect", &fluent_controller::redirect);
+    r.post("/fluent/redirect", &fluent_controller::redirect);
+    r.put("/fluent/redirect", &fluent_controller::redirect);
+    r.head("/fluent/redirect", &fluent_controller::redirect);
+    r.get("/fluent/redirect-fragment", &fluent_controller::redirect_fragment);
+    r.get("/fluent/registered", &fluent_controller::registered_redirect);
+    r.get("/fluent/stream-source", &fluent_controller::stream_source);
+    r.get("/fluent/framed-source", &fluent_controller::framed_source);
+    r.get("/fluent/pipe-fixed", &fluent_controller::pipe_fixed);
+    r.get("/fluent/host-cancel", &fluent_controller::host_cancel);
+    r.get("/fluent/hold", &fluent_controller::hold);
+    r.get("/fluent/pipe", &fluent_controller::pipe);
+    r.get("/fluent/pipe-bounded", &fluent_controller::pipe_bounded);
+    r.websocket("/fluent/websocket", &fluent_controller::websocket_echo, ruvia::websocket_route_config{.subprotocols_ = {"echo.v1"}, .require_subprotocol_ = true, .deflate_ = {.enabled_ = true}});
+}
+
 class server final {
 public:
     server() :
@@ -547,7 +547,9 @@ public:
             ruvia::listen_config{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = destination_port_.endpoint().port()}},
         };
         auto& app = ruvia::app();
-        app.set_workers({.worker_count_ = 1})
+        app.clear_routes()
+            .routes(fluent_routes)
+            .set_workers({.worker_count_ = 1})
             .set_listeners(std::span<const ruvia::listen_config>(listeners))
             .install(ruvia::use_http_client({.alias_ = "source", .base_url_ = targets_->source_, .request_timeout_ = 3s, .versions_ = {.http2_ = false}, .cookies_ = {{"configured", "source-secret"}}}))
             .install(ruvia::use_http_client({.alias_ = "destination", .base_url_ = targets_->destination_, .request_timeout_ = 3s, .versions_ = {.http2_ = false}}))

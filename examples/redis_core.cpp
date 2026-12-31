@@ -15,12 +15,12 @@
 #include "backend_config.h"
 #include "ruvia/app.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/controller.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/middleware.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/redis_session.h"
 #include "ruvia/redis_subscription.h"
+#include "ruvia/routes.h"
 #include "ruvia/security_middleware.h"
 #include "ruvia/session.h"
 #include "ruvia/streaming.h"
@@ -36,18 +36,6 @@ constexpr std::string_view channel_pattern = "ruvia:example:*";
 
 class redis_controller final {
 public:
-    RUVIA_CONTROLLER_GROUP("/redis")
-    RUVIA_ROUTES_BEGIN(redis_controller)
-    RUVIA_GET("/ping", ping);
-    RUVIA_GET("/kv/:key", get_value);
-    RUVIA_POST("/kv/:key", set_value);
-    RUVIA_POST("/collections/:key", collections);
-    RUVIA_POST("/batch", batch);
-    RUVIA_GET("/blocking-pop", blocking_pop);
-    RUVIA_GET("/alias/:key", alias_value);
-    RUVIA_ROUTES_END
-
-private:
     task<http_response> ping(buffered_context& c) {
         co_await redis(c).with_options({.timeout_ = std::chrono::seconds(2), .stop_token_ = c.stop_token()}).ping();
         co_return c.text(co_await redis(c).ping("hello"));
@@ -121,14 +109,6 @@ private:
 
 class streams_controller final {
 public:
-    RUVIA_CONTROLLER_GROUP("/streams")
-    RUVIA_ROUTES_BEGIN(streams_controller)
-    RUVIA_POST("/setup", setup);
-    RUVIA_POST("/publish", publish, body_limit<4096>);
-    RUVIA_GET("/consume", consume);
-    RUVIA_ROUTES_END
-
-private:
     task<http_response> setup(buffered_context& c) {
         auto created = co_await redis(c).command("XGROUP", "CREATE", stream_key, group_name, "0", "MKSTREAM");
         if (created.is_error()) {
@@ -167,13 +147,6 @@ private:
 
 class pubsub_controller final {
 public:
-    RUVIA_CONTROLLER_GROUP("/pubsub")
-    RUVIA_ROUTES_BEGIN(pubsub_controller)
-    RUVIA_POST("/publish", publish, body_limit<4096>);
-    RUVIA_GET("/events", events);
-    RUVIA_ROUTES_END
-
-private:
     task<http_response> publish(buffered_context& c) {
         std::string out("receivers=");
         append_decimal(out, co_await redis(c).publish(channel_name, co_await c.read_body_text_view()));
@@ -207,15 +180,6 @@ private:
 
 class session_controller final {
 public:
-    RUVIA_CONTROLLER_GROUP("/session")
-    RUVIA_ROUTES_BEGIN(session_controller)
-    RUVIA_GET("/", read);
-    RUVIA_POST("/", write, body_limit<1024>);
-    RUVIA_POST("/rotate", rotate);
-    RUVIA_POST("/clear", clear);
-    RUVIA_ROUTES_END
-
-private:
     task<http_response> read(buffered_context& c) {
         const auto& s = session(c);
         co_return c.text(s.payload().empty() ? "no preference\n" : s.payload());
@@ -234,6 +198,32 @@ private:
     }
 };
 
+void redis_core_routes(routes& r) {
+    auto redis_group = r.group("/redis");
+    redis_group.get("/ping", &redis_controller::ping);
+    redis_group.get("/kv/:key", &redis_controller::get_value);
+    redis_group.post("/kv/:key", &redis_controller::set_value);
+    redis_group.post("/collections/:key", &redis_controller::collections);
+    redis_group.post("/batch", &redis_controller::batch);
+    redis_group.get("/blocking-pop", &redis_controller::blocking_pop);
+    redis_group.get("/alias/:key", &redis_controller::alias_value);
+
+    auto streams_group = r.group("/streams");
+    streams_group.post("/setup", &streams_controller::setup);
+    streams_group.post("/publish", &streams_controller::publish, body_limit<4096>{});
+    streams_group.get("/consume", &streams_controller::consume);
+
+    auto pubsub_group = r.group("/pubsub");
+    pubsub_group.post("/publish", &pubsub_controller::publish, body_limit<4096>{});
+    pubsub_group.get("/events", &pubsub_controller::events);
+
+    auto session_group = r.group("/session");
+    session_group.get("/", &session_controller::read);
+    session_group.post("/", &session_controller::write, body_limit<1024>{});
+    session_group.post("/rotate", &session_controller::rotate);
+    session_group.post("/clear", &session_controller::clear);
+}
+
 }  // namespace ruvia::examples::redis_core_example
 
 int main() {
@@ -246,7 +236,8 @@ int main() {
         // Publish both aliases together, keeping the previous catalog on failure.
         ruvia::update_worker_capabilities(app, [&config](ruvia::worker_capability_catalog& catalog) {
             catalog.install(ruvia::use_redis(config)).install(ruvia::use_redis({.alias_ = "cache", .config_ = config}));
-        }).use_at<ruvia::redis_session_middleware>({.prefix_ = "/session"}, ruvia::redis_session_config{})
+        }).routes(ruvia::examples::redis_core_example::redis_core_routes)
+            .use_at<ruvia::redis_session_middleware>({.prefix_ = "/session"}, ruvia::redis_session_config{})
             .use_at<ruvia::csrf_middleware>({.prefix_ = "/session"}, ruvia::csrf_config{.secret_ = ruvia::csrf_config::generate_secret()})
             .append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = env.get<std::uint16_t>("RUVIA_PORT").value_or(8090)}})
             .set_workers({.worker_count_ = env.get<std::uint32_t>("RUVIA_WORKERS").value_or(2), .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})

@@ -22,10 +22,10 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/connection_info.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/http_multipart.h"
 #include "ruvia/middleware.h"
 #include "ruvia/model_json.h"
+#include "ruvia/routes.h"
 #include "ruvia/security_middleware.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
@@ -87,33 +87,6 @@ task<http_response> api_error(context& c, http_error_view error) {
 
 class http_server_controller final {
 public:
-    RUVIA_CONTROLLER_GROUP("/api", request_trace_middleware)
-
-    RUVIA_ROUTES_BEGIN(http_server_controller)
-    RUVIA_GET("/hello", hello);
-    RUVIA_GET("/users/:id", user);
-    RUVIA_GET("/files/*", inputs);
-    RUVIA_POST("/echo", echo, body_limit<1024>);
-    RUVIA_GET("/cookies", cookies);
-    RUVIA_GET("/redirect", redirect);
-    RUVIA_GET("/label", label);
-    RUVIA_GET("/dispatch", dispatch);
-    RUVIA_GET("/csrf", csrf);
-    RUVIA_POST("/csrf", csrf);
-    RUVIA_ALL("/any", on_item);
-    RUVIA_ON((::ruvia::http_known_method::put, ::ruvia::http_known_method::delete_), ("/items/:id", "/legacy/:id"), on_item);
-    RUVIA_POST("/upload/raw", upload_raw, body_limit<1024 * 1024>);
-    RUVIA_POST("/upload/multipart", upload_multipart);
-    RUVIA_GET("/stream/chunks", stream_chunks);
-    RUVIA_GET("/stream/events", stream_events);
-    RUVIA_GET("/features/info", features_info);
-    RUVIA_GET("/features/asset", features_asset);
-    RUVIA_GROUP_BEGIN("/admin", admin_auth_middleware)
-    RUVIA_GET("/status", admin_status);
-    RUVIA_GROUP_END
-    RUVIA_ROUTES_END
-
-private:
     task<http_response> hello(buffered_context& c) {
         co_return c.text(static_text("hello from ruvia\n"));
     }
@@ -264,6 +237,31 @@ private:
     }
 };
 
+void http_server_routes(routes& r) {
+    auto api = r.group("/api", request_trace_middleware{});
+    api.get("/hello", &http_server_controller::hello);
+    api.get("/users/:id", &http_server_controller::user);
+    api.get("/files/*", &http_server_controller::inputs);
+    api.post("/echo", &http_server_controller::echo, body_limit<1024>{});
+    api.get("/cookies", &http_server_controller::cookies);
+    api.get("/redirect", &http_server_controller::redirect);
+    api.get("/label", &http_server_controller::label);
+    api.get("/dispatch", &http_server_controller::dispatch);
+    api.get("/csrf", &http_server_controller::csrf);
+    api.post("/csrf", &http_server_controller::csrf);
+    api.all("/any", &http_server_controller::on_item);
+    api.on({http_known_method::put, http_known_method::delete_}, "/items/:id", &http_server_controller::on_item);
+    api.on({http_known_method::put, http_known_method::delete_}, "/legacy/:id", &http_server_controller::on_item);
+    api.post("/upload/raw", &http_server_controller::upload_raw, body_limit<1024 * 1024>{});
+    api.post("/upload/multipart", &http_server_controller::upload_multipart);
+    api.get("/stream/chunks", &http_server_controller::stream_chunks);
+    api.get("/stream/events", &http_server_controller::stream_events);
+    api.get("/features/info", &http_server_controller::features_info);
+    api.get("/features/asset", &http_server_controller::features_asset);
+    auto admin = api.group("/admin", admin_auth_middleware{});
+    admin.get("/status", &http_server_controller::admin_status);
+}
+
 }  // namespace ruvia::examples::http_server_example
 
 int main() {
@@ -282,7 +280,8 @@ int main() {
 #endif
             listener.service_ = ruvia::mixed_http_service{.http_port_ = port, .https_ = std::move(https)};
         }
-        app.append_listener(std::move(listener))
+        app.routes(http_server_routes)
+            .append_listener(std::move(listener))
             .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             .set_server_config({.max_buffered_body_bytes_ = 16 * 1024 * 1024, .max_stream_body_bytes_ = std::nullopt, .compression_ = ruvia::compression_config{.min_bytes_ = 16}})
             .use_at<ruvia::csrf_middleware>({.prefix_ = "/api/csrf"}, ruvia::csrf_config{.secret_ = std::string(example::signing_key())})

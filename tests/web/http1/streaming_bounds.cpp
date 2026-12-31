@@ -17,8 +17,8 @@
 
 #include "http_server_fixture.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/router.h"
+#include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "worker_task_fixture.h"
 
@@ -29,16 +29,7 @@ constexpr auto idle_timeout = 350ms, msg_timeout = 350ms;
 constexpr std::size_t conn_budget = 1024 * 1024, frag_size = 64 * 1024;
 
 class streaming_bounds_routes final {
-    RUVIA_ROUTES_BEGIN(streaming_bounds_routes)
-    const auto idle_tun = ruvia::http_tunnel_route_config{.idle_timeout_ = idle_timeout};
-    RUVIA_CONNECT("idle-tunnel.test:443", echo_tunnel, idle_tun);
-    const auto idle_ws = ruvia::websocket_route_config{.lifecycle_ = {.idle_timeout_ = idle_timeout}};
-    RUVIA_GET_WS("/idle-ws", echo_ws, idle_ws);
-    const auto slow_ws = ruvia::websocket_route_config{.lifecycle_ = {.heartbeat_ = {.ping_interval_ = 50ms, .pong_timeout_ = 2s}, .message_completion_timeout_ = msg_timeout}};
-    RUVIA_GET_WS("/slow-msg", echo_ws, slow_ws);
-    RUVIA_GET_WS("/budget-ws", echo_ws, {});
-    RUVIA_ROUTES_END
-
+public:
     ruvia::task<void> echo_tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& t) {
         try {
             while (const auto c = co_await t.read()) {
@@ -182,8 +173,16 @@ auto since(std::chrono::steady_clock::time_point t0) {
 
 TEST(Ruvia, tunnel_and_websocket_idle_completion_timeouts_and_reassembly_budget) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::standalone_server_runner server([](ruvia::router& r) {
-        r.controllers<streaming_bounds_routes>();
+    ruvia::test::standalone_server_runner server([](ruvia::router& router) {
+        router.routes([](ruvia::routes& r) {
+            const auto idle_tun = ruvia::http_tunnel_route_config{.idle_timeout_ = idle_timeout};
+            r.connect("idle-tunnel.test:443", &streaming_bounds_routes::echo_tunnel, idle_tun);
+            const auto idle_ws = ruvia::websocket_route_config{.lifecycle_ = {.idle_timeout_ = idle_timeout}};
+            r.websocket("/idle-ws", &streaming_bounds_routes::echo_ws, idle_ws);
+            const auto slow_ws = ruvia::websocket_route_config{.lifecycle_ = {.heartbeat_ = {.ping_interval_ = 50ms, .pong_timeout_ = 2s}, .message_completion_timeout_ = msg_timeout}};
+            r.websocket("/slow-msg", &streaming_bounds_routes::echo_ws, slow_ws);
+            r.websocket("/budget-ws", &streaming_bounds_routes::echo_ws);
+        });
     }, {.server_ = {.connection_scan_interval_ = 10ms, .max_inbound_buffer_bytes_per_worker_ = 4 * conn_budget, .max_inbound_buffer_bytes_per_connection_ = conn_budget}});
 
     {

@@ -23,10 +23,10 @@
 #include "ruvia/app.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/http_cors.h"
 #include "ruvia/http_header.h"
 #include "ruvia/middleware.h"
+#include "ruvia/routes.h"
 #include "ruvia/security_middleware.h"
 #include "ruvia/task.h"
 #include "ruvia/test_app.h"
@@ -80,15 +80,6 @@ bool active_tenant(std::string_view tenant) noexcept {
 
 class cors_controller final {
 public:
-    RUVIA_CONTROLLER_GROUP("/cors")
-    RUVIA_ROUTES_BEGIN(cors_controller)
-    RUVIA_GET("/data", data);
-    RUVIA_GET("/nested", nested);
-    RUVIA_GET("/tenant/:name", data, ruvia::where<"name", active_tenant>);
-    RUVIA_GET("/manual", data);
-    RUVIA_OPTIONS("/manual", data);
-    RUVIA_ROUTES_END
-
     ruvia::task<ruvia::http_response> data(ruvia::buffered_context& c) {
         const std::array headers{
             ruvia::http_header_view{"Vary", "Accept-Language"},
@@ -108,8 +99,17 @@ public:
     }
 };
 
+void cors_routes(ruvia::routes& r) {
+    auto cors = r.group("/cors");
+    cors.get("/data", &cors_controller::data);
+    cors.get("/nested", &cors_controller::nested);
+    cors.get("/tenant/:name", &cors_controller::data, ruvia::where<"name", active_tenant>{});
+    cors.get("/manual", &cors_controller::data);
+    cors.options("/manual", &cors_controller::data);
+}
+
 void configure_cors(ruvia::test_app& app, bool host, ruvia::http_cors_policy_options options) {
-    app.controllers<cors_controller>();
+    app.routes(cors_routes);
     if (host) {
         app.set_server_config({.cors_ = std::move(options)});
     } else {
@@ -217,7 +217,7 @@ TEST(Ruvia, cors_middleware_live_origin_credentials_and_denials) {
     bool enabled = true;
     unsigned calls = 0;
     ruvia::test_app app;
-    app.controllers<cors_controller>().use(ruvia::cors_middleware({.allowed_headers_ = {"X-Tag"}, .allow_credentials_ = true, .max_age_ = std::chrono::seconds(90)}, [&enabled, &calls](std::string_view origin) {
+    app.routes(cors_routes).use(ruvia::cors_middleware({.allowed_headers_ = {"X-Tag"}, .allow_credentials_ = true, .max_age_ = std::chrono::seconds(90)}, [&enabled, &calls](std::string_view origin) {
         ++calls;
         return enabled && origin == "https://app.test";
     }));
@@ -278,7 +278,7 @@ TEST(Ruvia, cors_middleware_live_origin_credentials_and_denials) {
 TEST(Ruvia, cors_middleware_recovery_reuses_the_decision_and_callback_failure_stays_closed) {
     unsigned calls = 0;
     ruvia::test_app app;
-    app.controllers<cors_controller>().use<ruvia::cors_middleware>(ruvia::http_cors_policy_options{}, [&calls](std::string_view origin) {
+    app.routes(cors_routes).use<ruvia::cors_middleware>(ruvia::http_cors_policy_options{}, [&calls](std::string_view origin) {
         ++calls;
         if (origin == "https://error.test") {
             throw std::runtime_error("origin lookup failed");
@@ -299,7 +299,7 @@ TEST(Ruvia, cors_middleware_recovery_reuses_the_decision_and_callback_failure_st
 TEST(Ruvia, cors_middleware_does_not_combine_grants_with_other_policies) {
     for (const bool host : {false, true}) {
         ruvia::test_app app;
-        app.controllers<cors_controller>().use<ruvia::cors_middleware>(ruvia::http_cors_policy_options{}, [](std::string_view) {
+        app.routes(cors_routes).use<ruvia::cors_middleware>(ruvia::http_cors_policy_options{}, [](std::string_view) {
             return true;
         });
         if (host) {
@@ -609,15 +609,16 @@ namespace rate_limit_header_tests {
 
 class rl_controller final {
 public:
-    RUVIA_CONTROLLER_GROUP("/rate-limit-table")
-    RUVIA_ROUTES_BEGIN(rl_controller)
-    RUVIA_GET("/ok", ok);
-    RUVIA_GET("/route-limited", ok, ruvia::rate_limit<2, 1000>);
-    RUVIA_ROUTES_END
     ruvia::task<ruvia::http_response> ok(ruvia::buffered_context& c) {
         co_return c.text("ok");
     }
 };
+
+void rl_routes(ruvia::routes& r) {
+    auto group = r.group("/rate-limit-table");
+    group.get("/ok", &rl_controller::ok);
+    group.get("/route-limited", &rl_controller::ok, ruvia::rate_limit<2, 1000>{});
+}
 
 constexpr std::array<std::string_view, 4> held_addrs{"192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"};
 constexpr std::chrono::steady_clock::time_point origin{std::chrono::hours(1)};
@@ -642,7 +643,7 @@ TEST(Ruvia, rate_limit_table_overflow_sliding_window_headers_reclamation_and_rou
     // 1. Saturated table overflow policies (deny vs allow).
     for (const bool allow : {false, true}) {
         ruvia::test_app app;
-        app.controllers<rl_controller>().set_rate_limit({.rule_ = {.max_requests_ = 2, .window_ = minutes(10), .overflow_policy_ = allow ? ruvia::rate_limit_overflow_policy::allow : ruvia::rate_limit_overflow_policy::deny}, .capacity_per_worker_ = held_addrs.size()});
+        app.routes(rl_routes).set_rate_limit({.rule_ = {.max_requests_ = 2, .window_ = minutes(10), .overflow_policy_ = allow ? ruvia::rate_limit_overflow_policy::allow : ruvia::rate_limit_overflow_policy::deny}, .capacity_per_worker_ = held_addrs.size()});
         for (const auto a : held_addrs) {
             EXPECT_EQ(req_at(app, a).status(), ruvia::http_status::ok);
         }
@@ -656,7 +657,7 @@ TEST(Ruvia, rate_limit_table_overflow_sliding_window_headers_reclamation_and_rou
     // 2. Sliding-window boundary non-refill, steady paced traffic, and route rate_limit<2, 1000>.
     {
         ruvia::test_app app;
-        app.controllers<rl_controller>().set_rate_limit({.rule_ = {.max_requests_ = 10, .window_ = milliseconds(1000)}});
+        app.routes(rl_routes).set_rate_limit({.rule_ = {.max_requests_ = 10, .window_ = milliseconds(1000)}});
         EXPECT_EQ(req_at(app, "198.51.100.1").status(), ruvia::http_status::ok);
         for (int i = 1; i < 10; ++i) {
             EXPECT_EQ(req_at(app, "198.51.100.1", milliseconds(999)).status(), ruvia::http_status::ok);
@@ -675,7 +676,7 @@ TEST(Ruvia, rate_limit_table_overflow_sliding_window_headers_reclamation_and_rou
     }
     {
         ruvia::test_app app;
-        app.controllers<rl_controller>().set_rate_limit({.rule_ = {.max_requests_ = 4, .window_ = milliseconds(400)}});
+        app.routes(rl_routes).set_rate_limit({.rule_ = {.max_requests_ = 4, .window_ = milliseconds(400)}});
         for (int i = 0; i < 13; ++i) {
             EXPECT_EQ(req_at(app, "198.51.100.2", milliseconds(101 * i)).status(), ruvia::http_status::ok);
         }
@@ -687,7 +688,7 @@ TEST(Ruvia, rate_limit_table_overflow_sliding_window_headers_reclamation_and_rou
     }
     {
         ruvia::test_app app;
-        app.controllers<rl_controller>();
+        app.routes(rl_routes);
         constexpr std::string_view t = "/rate-limit-table/route-limited";
         EXPECT_EQ(req_at(app, "198.51.100.6", {}, t).status(), ruvia::http_status::ok);
         EXPECT_EQ(req_at(app, "198.51.100.6", {}, t).status(), ruvia::http_status::ok);
@@ -699,7 +700,7 @@ TEST(Ruvia, rate_limit_table_overflow_sliding_window_headers_reclamation_and_rou
     // 3. Refusal headers (10-min window & milliseconds::max() non-saturating), fractional window origins, and 2-window slot reclamation.
     {
         ruvia::test_app app;
-        app.controllers<rl_controller>().set_rate_limit({.rule_ = {.max_requests_ = 2, .window_ = minutes(10)}});
+        app.routes(rl_routes).set_rate_limit({.rule_ = {.max_requests_ = 2, .window_ = minutes(10)}});
         EXPECT_EQ(req_at(app, "198.51.100.4").status(), ruvia::http_status::ok);
         EXPECT_EQ(req_at(app, "198.51.100.4").status(), ruvia::http_status::ok);
         const auto r = req_at(app, "198.51.100.4");
@@ -707,14 +708,14 @@ TEST(Ruvia, rate_limit_table_overflow_sliding_window_headers_reclamation_and_rou
     }
     {
         ruvia::test_app app;
-        app.controllers<rl_controller>().set_rate_limit({.rule_ = {.max_requests_ = 1, .window_ = milliseconds::max()}});
+        app.routes(rl_routes).set_rate_limit({.rule_ = {.max_requests_ = 1, .window_ = milliseconds::max()}});
         EXPECT_EQ(req_at(app, "198.51.100.5").status(), ruvia::http_status::ok);
         const auto r = req_at(app, "198.51.100.5");
         EXPECT_TRUE(r.status() == ruvia::http_status::too_many_requests && hdr_num(r, "Retry-After") == 9'223'372'036'854'776ULL && hdr_num(r, "X-RateLimit-Reset") == 18'446'744'073'709'552ULL);
     }
     {
         ruvia::test_app app;
-        app.controllers<rl_controller>().set_rate_limit({.rule_ = {.max_requests_ = 1, .window_ = milliseconds(1000)}});
+        app.routes(rl_routes).set_rate_limit({.rule_ = {.max_requests_ = 1, .window_ = milliseconds(1000)}});
         EXPECT_EQ(req_at(app, held_addrs[0], microseconds(900)).status(), ruvia::http_status::ok);
         const auto b = req_at(app, held_addrs[0], milliseconds(1000)), at = req_at(app, held_addrs[0], milliseconds(1000) + microseconds(900));
         EXPECT_TRUE(b.status() == ruvia::http_status::too_many_requests && hdr_num(b, "X-RateLimit-Reset") == 2U && at.status() == ruvia::http_status::too_many_requests && hdr_num(at, "X-RateLimit-Reset") == 1U);
@@ -722,14 +723,14 @@ TEST(Ruvia, rate_limit_table_overflow_sliding_window_headers_reclamation_and_rou
     }
     {
         ruvia::test_app app;
-        app.controllers<rl_controller>().set_rate_limit({.rule_ = {.max_requests_ = 1, .window_ = milliseconds(1000)}, .capacity_per_worker_ = 1});
+        app.routes(rl_routes).set_rate_limit({.rule_ = {.max_requests_ = 1, .window_ = milliseconds(1000)}, .capacity_per_worker_ = 1});
         EXPECT_EQ(req_at(app, held_addrs[0], microseconds(900)).status(), ruvia::http_status::ok);
         EXPECT_EQ(req_at(app, held_addrs[1], milliseconds(2000)).status(), ruvia::http_status::too_many_requests);
         EXPECT_EQ(req_at(app, held_addrs[1], milliseconds(2000) + microseconds(900)).status(), ruvia::http_status::ok);
     }
     {
         ruvia::test_app app;
-        app.controllers<rl_controller>().set_rate_limit({.rule_ = {.max_requests_ = 2, .window_ = milliseconds(1000)}, .capacity_per_worker_ = held_addrs.size()});
+        app.routes(rl_routes).set_rate_limit({.rule_ = {.max_requests_ = 2, .window_ = milliseconds(1000)}, .capacity_per_worker_ = held_addrs.size()});
         for (const auto a : held_addrs) {
             EXPECT_EQ(req_at(app, a).status(), ruvia::http_status::ok);
         }

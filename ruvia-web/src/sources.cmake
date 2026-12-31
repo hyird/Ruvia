@@ -4,7 +4,6 @@ ruvia_feature(WEB
     PUBLIC_DEPENDENCIES ruvia::core ruvia::http
     DEPENDENCIES OpenSSL::SSL
     PRIVATE_DEFINITIONS ${RUVIA_OPENSSL_DEFINITIONS}
-    MODULES "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ruvia_link_controllers.cmake"
     AVX2_SOURCES
         src/json/json_scan_avx2.cpp
     SOURCES
@@ -66,12 +65,12 @@ ruvia_feature(WEB
         src/realtime/streaming.cpp
         src/realtime/websocket_liveness_clock.cpp
 
-        src/routing/controller.cpp
         src/routing/middleware.cpp
         src/routing/rate_limiting.cpp
         src/routing/route_plan.cpp
         src/routing/route_stream_dispatch.cpp
         src/routing/route_table.cpp
+        src/routing/routes.cpp
 
         src/security/jwt.cpp
         src/security/jwt_numeric_date.cpp
@@ -89,7 +88,6 @@ ruvia_feature(WEB
         include/ruvia/context_dispatch.h
         include/ruvia/context_request.h
         include/ruvia/context_response.h
-        include/ruvia/controller.h
         include/ruvia/crypto.h
         include/ruvia/dispatch_configuration.h
         include/ruvia/dns_resolver.h
@@ -125,6 +123,7 @@ ruvia_feature(WEB
         include/ruvia/route_handler.h
         include/ruvia/detail/route_registration.h
         include/ruvia/router.h
+        include/ruvia/routes.h
         include/ruvia/security_middleware.h
         include/ruvia/server_config.h
         include/ruvia/server_connection.h

@@ -16,9 +16,9 @@
 
 #include "credentials.h"
 #include "ruvia/app.h"
-#include "ruvia/controller.h"
 #include "ruvia/jwt.h"
 #include "ruvia/middleware.h"
+#include "ruvia/routes.h"
 
 namespace {
 
@@ -87,14 +87,6 @@ public:
 
 class auth_controller final {
 public:
-    RUVIA_CONTROLLER_GROUP("/auth")
-
-    RUVIA_ROUTES_BEGIN(auth_controller)
-    RUVIA_POST("/token", token);
-    RUVIA_GET("/me", me, jwt_auth_middleware);
-    RUVIA_ROUTES_END
-
-private:
     ruvia::task<ruvia::http_response> token(ruvia::buffered_context& c) {
         auto options = sign_options();
         options.subject_ = c.request().query("sub").value_or("example-user");
@@ -113,10 +105,20 @@ private:
     }
 };
 
+void auth_routes(ruvia::routes& r) {
+    auto auth = r.group("/auth");
+    auth.post("/token", &auth_controller::token);
+    auth.get("/me", &auth_controller::me, jwt_auth_middleware{});
+}
+
 int main() {
     try {
         (void)example::signing_key();
-        ruvia::app().append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 8085}}).set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).run();
+        ruvia::app()
+            .routes(auth_routes)
+            .append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 8085}})
+            .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
+            .run();
     } catch (...) {
         std::cerr << ruvia::exception_text(std::current_exception()) << '\n';
         return 1;

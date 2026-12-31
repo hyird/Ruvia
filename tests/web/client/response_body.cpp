@@ -24,7 +24,7 @@
 #include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "response_body_fixture.h"
-#include "ruvia/controller.h"
+#include "ruvia/app.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
 #endif
@@ -35,6 +35,7 @@
 #include "ruvia/http_header.h"
 #include "ruvia/http_header_views.h"
 #include "ruvia/http_response.h"
+#include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
 #include "worker_task_fixture.h"
@@ -164,13 +165,8 @@ const std::string& encoded_representation() {
     return encoded;
 }
 
-class encoded_revalidation_routes final {
-    RUVIA_ROUTES_BEGIN(encoded_revalidation_routes)
-    RUVIA_GET("/client-encoded-revalidation", retrieve);
-    RUVIA_HEAD("/client-encoded-revalidation", retrieve);
-    RUVIA_GET("/client-empty-response-writes", stream);
-    RUVIA_ROUTES_END
-
+class encoded_revalidation_controller final {
+public:
     ruvia::task<ruvia::http_response> retrieve(ruvia::buffered_context& c) {
         ruvia::http_response response;
         response.header("ETag", etag);
@@ -202,6 +198,17 @@ class encoded_revalidation_routes final {
         co_await std::move(*output).finish(with_trailers ? std::span<const ruvia::http_header_view>(trailers) : std::span<const ruvia::http_header_view>{});
     }
 };
+
+void encoded_revalidation_routes(ruvia::routes& r) {
+    r.get("/client-encoded-revalidation", &encoded_revalidation_controller::retrieve);
+    r.head("/client-encoded-revalidation", &encoded_revalidation_controller::retrieve);
+    r.get("/client-empty-response-writes", &encoded_revalidation_controller::stream);
+}
+
+[[maybe_unused]] const bool encoded_revalidation_registered = [] {
+    ruvia::app().routes(encoded_revalidation_routes);
+    return true;
+}();
 }  // namespace encoded_revalidation_test
 
 TEST(Ruvia, http2_client_keeps_encoded_304_head_and_empty_stream_writes_on_reused_connection) {

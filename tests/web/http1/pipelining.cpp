@@ -17,8 +17,9 @@
 #include <gtest/gtest.h>
 
 #include "http_server_fixture.h"
+#include "ruvia/app.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
+#include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "worker_task_fixture.h"
 
@@ -33,16 +34,7 @@ const fs::path& pipelined_file() {
 }
 
 class pipelining_routes final {
-    RUVIA_ROUTES_BEGIN(pipelining_routes)
-    RUVIA_GET("/pipelining/item/:id", item);
-    RUVIA_GET("/pipelining/large", large);
-    RUVIA_GET("/pipelining/hint", hint);
-    RUVIA_GET("/pipelining/too-many", too_many);
-    RUVIA_GET("/pipelining/file", file);
-    RUVIA_POST("/pipelining/echo", echo);
-    RUVIA_GET("/pipelining/stream", stream);
-    RUVIA_ROUTES_END
-
+public:
     ruvia::task<ruvia::http_response> item(ruvia::buffered_context& c) {
         co_return c.text("item-" + std::string(c.request().param("id").value_or("")));
     }
@@ -78,6 +70,19 @@ class pipelining_routes final {
         }
     }
 };
+
+[[maybe_unused]] const bool pipelining_routes_reg = [] {
+    ruvia::app().routes([](ruvia::routes& r) {
+        r.get("/pipelining/item/:id", &pipelining_routes::item);
+        r.get("/pipelining/large", &pipelining_routes::large);
+        r.get("/pipelining/hint", &pipelining_routes::hint);
+        r.get("/pipelining/too-many", &pipelining_routes::too_many);
+        r.get("/pipelining/file", &pipelining_routes::file);
+        r.post("/pipelining/echo", &pipelining_routes::echo);
+        r.get("/pipelining/stream", &pipelining_routes::stream);
+    });
+    return true;
+}();
 
 std::string get(std::string_view target, std::string_view extra = {}) {
     return "GET " + std::string(target) + " HTTP/1.1\r\nHost: localhost\r\n" + std::string(extra) + "\r\n";

@@ -19,10 +19,10 @@
 #include <gtest/gtest.h>
 
 #include "http_server_fixture.h"
+#include "ruvia/app.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http_client.h"
@@ -30,6 +30,7 @@
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response.h"
 #include "ruvia/router.h"
+#include "ruvia/routes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
@@ -70,15 +71,7 @@ std::filesystem::path& file_path() {
 std::unique_ptr<ruvia::static_root_snapshot> empty_root;
 
 class file_routes final {
-    RUVIA_ROUTES_BEGIN(file_routes)
-    RUVIA_GET("/http2-file-flow-control", file);
-    RUVIA_GET("/http2-file-mutated/:name", mutated_file);
-    RUVIA_GET("/http2-file-ok", ok_text);
-    RUVIA_GET("/http2-buffered-credit", buffered);
-    RUVIA_GET("/http2-indexed-empty", indexed_empty);
-    RUVIA_GET("/http2-empty-mutated", mutated_empty);
-    RUVIA_ROUTES_END
-
+public:
     ruvia::task<ruvia::http_response> file(ruvia::buffered_context& c) {
         auto r = co_await c.file({.path_ = file_path()});
         r.header("x-file-backed", r.file_body() ? "yes" : "no");
@@ -105,6 +98,18 @@ class file_routes final {
         co_return c.text(buffered_body);
     }
 };
+
+[[maybe_unused]] const bool file_routes_reg = [] {
+    ruvia::app().routes([](ruvia::routes& r) {
+        r.get("/http2-file-flow-control", &file_routes::file);
+        r.get("/http2-file-mutated/:name", &file_routes::mutated_file);
+        r.get("/http2-file-ok", &file_routes::ok_text);
+        r.get("/http2-buffered-credit", &file_routes::buffered);
+        r.get("/http2-indexed-empty", &file_routes::indexed_empty);
+        r.get("/http2-empty-mutated", &file_routes::mutated_empty);
+    });
+    return true;
+}();
 
 struct test_file final {
     test_file() {

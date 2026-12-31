@@ -197,6 +197,7 @@ template <validation_target target, typename body_type, model_parse_options opti
 class request_model_binder final {
 public:
     using ruvia_validation_body_type = body_type;
+    static constexpr bool ruvia_reads_request_body = detail::reads_request_body<target>;
 
     [[nodiscard]] task<void> invoke(context& c, next& next_value) {
         return detail::request_model_reader<body_type>::template bind<target>(c, next_value, {.parse_ = options, .validation_error_status_ = error_status.status()});

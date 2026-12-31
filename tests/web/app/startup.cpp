@@ -1,9 +1,10 @@
 #include <future>
 #include <semaphore>
 
+#include "archived_connection_controller.h"
 #include "request_stream_fixture.h"
 #include "ruvia/connection_info.h"
-#include "ruvia/controller.h"
+#include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "ruvia/web_worker.h"
 #include "ruvia/websocket.h"
@@ -43,12 +44,6 @@ struct worker_state final {
 
 class startup_controller final {
 public:
-    RUVIA_ROUTES_BEGIN(startup_controller)
-    RUVIA_GET("/ready", ready);
-    RUVIA_POST("/limited", limited, ruvia::body_limit<16>);
-    RUVIA_GET_WS("/socket", read_websocket, {});
-    RUVIA_ROUTES_END
-
     ruvia::task<ruvia::http_response> ready(ruvia::buffered_context& c) {
         auto& s = *c.worker_state<worker_state>().state_;
         s.requests_.fetch_add(1);
@@ -71,13 +66,21 @@ public:
 
 class trusted_proxy_client_controller final {
 public:
-    RUVIA_ROUTES_BEGIN(trusted_proxy_client_controller)
-    RUVIA_GET("/client-ip", client_ip);
-    RUVIA_ROUTES_END
     ruvia::task<ruvia::http_response> client_ip(ruvia::buffered_context& c) {
         co_return c.text(c.connection().client().address().to_string());
     }
 };
+
+inline void startup_routes(ruvia::routes& r) {
+    connection_routes(r);
+    r.get("/ready", &startup_controller::ready);
+    r.post("/limited", &startup_controller::limited, ruvia::body_limit<16>{});
+    r.websocket("/socket", &startup_controller::read_websocket);
+}
+
+inline void trusted_proxy_routes(ruvia::routes& r) {
+    r.get("/client-ip", &trusted_proxy_client_controller::client_ip);
+}
 
 class startup_run final {
 public:
@@ -266,7 +269,7 @@ TEST(Ruvia, app_trusted_proxy_config_validates_cidrs_and_strict_ip_literals) {
     for (const auto& tc : std::array{proxy_case{"127.0.0.0/8", "127.0.0.1", "198.51.100.2"}, proxy_case{"::ffff:127.0.0.0/104", "::ffff:127.0.0.1", "198.51.100.2"}, proxy_case{"::/0", "2001:db8::1", nullptr}, proxy_case{"2001:db8::/32", "2001:db8::42", "::1"}, proxy_case{"192.0.2.1", "192.0.2.1", "198.51.100.2"}, proxy_case{"::ffff:192.0.2.1", "::ffff:192.0.2.1", "198.51.100.2"}}) {
         app.set_trusted_proxies({.cidrs_ = {tc.cidr_}});
         ruvia::test_app probe;
-        probe.controllers<trusted_proxy_client_controller>().set_trusted_proxies({.cidrs_ = {tc.cidr_}});
+        probe.routes(trusted_proxy_routes).set_trusted_proxies({.cidrs_ = {tc.cidr_}});
         const auto t1 = probe.dispatch(ruvia::test_request::get("/client-ip").remote(tc.trusted_peer_, 1234).set_header("X-Forwarded-For", "203.0.113.9"));
         const auto t2 = probe.dispatch(ruvia::test_request::get("/client-ip").remote(tc.untrusted_peer_ ? tc.untrusted_peer_ : "198.51.100.2", 1234).set_header("X-Forwarded-For", "203.0.113.9"));
         EXPECT_EQ(t1.body(), "203.0.113.9");
@@ -282,7 +285,7 @@ TEST(Ruvia, app_startup_barrier_orders_hooks_and_rolls_back) {
     ruvia::test::tls_identity id("localhost");
     auto state = std::make_shared<startup_state>();
     auto& app = ruvia::app();
-    app.set_workers({.worker_count_ = 2, .worker_queue_capacity_ = 16}).set_server_config({.max_connections_per_worker_ = 4}).set_trusted_proxies({.cidrs_ = {"::ffff:127.0.0.0/104"}, .trust_x_forwarded_proto_ = true}).disable_blocking_pool().use_worker_state<worker_state>([state] {
+    app.clear_routes().routes(startup_routes).set_workers({.worker_count_ = 2, .worker_queue_capacity_ = 16}).set_server_config({.max_connections_per_worker_ = 4}).set_trusted_proxies({.cidrs_ = {"::ffff:127.0.0.0/104"}, .trust_x_forwarded_proto_ = true}).disable_blocking_pool().use_worker_state<worker_state>([state] {
         if (state->outcome_ == startup_outcome::stop_during_worker_startup && !state->worker_startup_blocked_.exchange(true)) {
             state->hook_entered_.release();
             state->release_hook_.acquire();

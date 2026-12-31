@@ -189,6 +189,8 @@ public:
     void stage(listen_config_source source, listener_stage operation);
     [[nodiscard]] owned_listen_configs own_listener_configs(listen_config_source source);
     void clear_staged();
+    void register_routes(route_configurator configure);
+    void clear_routes();
     void clear_trusted_proxies();
     void trusted_proxies(trusted_proxy_config config);
     [[nodiscard]] task<void> start(worker_ref caller);
@@ -276,6 +278,8 @@ private:
     std::mutex config_mutex_;
     std::vector<std::unique_ptr<owned_listen_configs>> staged_;
     std::optional<std::vector<http_client_ip_extractor>> staged_trusted_proxies_;
+    route_collection staged_routes_;
+    bool routes_configured_{};
     bool startup_requested_{};
     std::atomic<bool> closing_{};
     std::mutex failure_mutex_;

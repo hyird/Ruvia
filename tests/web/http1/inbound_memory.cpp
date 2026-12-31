@@ -25,7 +25,6 @@
 #include "http_server_fixture.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_content_codec.h"
@@ -33,6 +32,7 @@
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/router.h"
+#include "ruvia/routes.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/streaming.h"
 #include "ruvia/worker_timer.h"
@@ -61,19 +61,7 @@ ruvia::server_config inbound_cfg() {
 }
 
 class inbound_memory_routes final {
-    RUVIA_ROUTES_BEGIN(inbound_memory_routes)
-    RUVIA_POST("/inbound-buffered", buffered_body);
-    RUVIA_POST("/inbound-stream", stream_body);
-    RUVIA_POST("/inbound-held-view", held_view_body);
-    RUVIA_CONNECT("inbound-tunnel.test:443", tunnel, {});
-#if defined(RUVIA_ENABLE_HTTP2)
-    RUVIA_CONNECT("inbound-budget.test:443", gated_echo_tunnel, {});
-#endif
-    RUVIA_POST("/inbound-bounded", buffered_body, ruvia::body_limit<16>);
-    RUVIA_GET("/inbound-hold", hold_head);
-    RUVIA_GET("/inbound-stream-response", stream_response);
-    RUVIA_ROUTES_END
-
+public:
     ruvia::task<ruvia::http_response> buffered_body(ruvia::buffered_context& c) {
         co_return c.text(std::to_string((co_await c.read_body_text_view()).size()));
     }
@@ -151,8 +139,19 @@ class inbound_memory_routes final {
 };
 
 ruvia::test::standalone_server_runner make_inbound_server(ruvia::server_config cfg = inbound_cfg()) {
-    return ruvia::test::standalone_server_runner([](ruvia::router& r) {
-        r.controllers<inbound_memory_routes>();
+    return ruvia::test::standalone_server_runner([](ruvia::router& router) {
+        router.routes([](ruvia::routes& r) {
+            r.post("/inbound-buffered", &inbound_memory_routes::buffered_body);
+            r.post("/inbound-stream", &inbound_memory_routes::stream_body);
+            r.post("/inbound-held-view", &inbound_memory_routes::held_view_body);
+            r.connect("inbound-tunnel.test:443", &inbound_memory_routes::tunnel);
+#if defined(RUVIA_ENABLE_HTTP2)
+            r.connect("inbound-budget.test:443", &inbound_memory_routes::gated_echo_tunnel);
+#endif
+            r.post("/inbound-bounded", &inbound_memory_routes::buffered_body, ruvia::body_limit<16>{});
+            r.get("/inbound-hold", &inbound_memory_routes::hold_head);
+            r.get("/inbound-stream-response", &inbound_memory_routes::stream_response);
+        });
     }, {.server_ = std::move(cfg), .callbacks_ = {.access_ = [](const ruvia::access_log_record& rec) noexcept {
         if (rec.protocol_version() == ruvia::http_protocol_version::http11 && rec.status() == ruvia::http_status::service_unavailable) {
             overload_duration.store(rec.duration_micros());

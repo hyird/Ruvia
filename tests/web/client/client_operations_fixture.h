@@ -1,24 +1,16 @@
 #pragma once
 
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_tunnel.h"
+#include "ruvia/routes.h"
 #include "ruvia/task.h"
 #include "web/client/client_operations_common.h"
 
 namespace ruvia::test::client_operations {
 
-class routes final {
+class controller final {
 public:
-    RUVIA_ROUTES_BEGIN(routes)
-    RUVIA_GET("/operation/stalled-body", stalled_body);
-    RUVIA_POST("/operation/held-upload", held_upload);
-    RUVIA_POST("/operation/echo-upload", echo_upload);
-    RUVIA_POST("/operation/late-head", late_head);
-    RUVIA_CONNECT("operation.test:443", echo_tunnel, {});
-    RUVIA_ROUTES_END
-
     ruvia::task<void> stalled_body(ruvia::stream_context& context) {
         return handle_stalled_body(context);
     }
@@ -35,5 +27,13 @@ public:
         return handle_echo_tunnel(context, tunnel);
     }
 };
+
+inline void app_routes(ruvia::routes& r) {
+    r.get("/operation/stalled-body", &controller::stalled_body);
+    r.post("/operation/held-upload", &controller::held_upload);
+    r.post("/operation/echo-upload", &controller::echo_upload);
+    r.post("/operation/late-head", &controller::late_head);
+    r.connect("operation.test:443", &controller::echo_tunnel);
+}
 
 }  // namespace ruvia::test::client_operations

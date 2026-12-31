@@ -16,13 +16,13 @@
 
 #include "backend_config.h"
 #include "ruvia/app.h"
-#include "ruvia/controller.h"
 #include "ruvia/middleware.h"
 #include "ruvia/model_binding.h"
 #include "ruvia/model_json.h"
 #include "ruvia/redis_entity.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/redis_repository.h"
+#include "ruvia/routes.h"
 
 namespace ruvia::examples::redis_orm_example {
 
@@ -47,19 +47,6 @@ RUVIA_MODEL(cached_users_response, RUVIA_REQUIRED_FIELD(users, ruvia::model_arra
 
 class cached_user_controller final {
 public:
-    RUVIA_CONTROLLER_GROUP("/users")
-    RUVIA_ROUTES_BEGIN(cached_user_controller)
-    RUVIA_POST("", create, ruvia::json_body<create_cached_user>);
-    RUVIA_GET("", adults);
-    RUVIA_GET("/:id", find);
-    RUVIA_ROUTES_END
-
-private:
-    static void fill(cached_user_response& response, const cached_user& user_value) {
-        response.set<"id">(user_value.get<"id">().view());
-        response.set<"name">(user_value.get<"name">().view());
-        response.set<"age">(user_value.get<"age">());
-    }
     ruvia::task<ruvia::http_response> create(ruvia::buffered_context& c, const create_cached_user& request) {
         cached_user user_value;
         user_value.set<"id">(request.get<"id">().view());
@@ -94,7 +81,21 @@ private:
         }
         co_return c.json(response);
     }
+
+private:
+    static void fill(cached_user_response& response, const cached_user& user_value) {
+        response.set<"id">(user_value.get<"id">().view());
+        response.set<"name">(user_value.get<"name">().view());
+        response.set<"age">(user_value.get<"age">());
+    }
 };
+
+void cached_user_routes(ruvia::routes& r) {
+    auto users = r.group("/users");
+    users.post("", &cached_user_controller::create, ruvia::json_body<create_cached_user>{});
+    users.get("", &cached_user_controller::adults);
+    users.get("/:id", &cached_user_controller::find);
+}
 
 ruvia::task<void> create_index_task(ruvia::web_worker_context& worker_value, std::promise<void> completion) {
     try {
@@ -117,6 +118,7 @@ int main(int argc, char** argv) {
         const example::environment env_value(&app.env());
         auto config = example::redis_config(env_value);
         app.install(ruvia::use_redis(config))
+            .routes(cached_user_routes)
             .append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 8091}})
             .set_workers({.worker_count_ = 1, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             .add_start_hook([create_index, &failed] {

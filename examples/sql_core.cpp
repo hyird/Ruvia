@@ -20,7 +20,6 @@
 #include "backend_config.h"
 #include "ruvia/app.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/controller.h"
 #include "ruvia/db_client.h"
 #include "ruvia/db_installer.h"
 #include "ruvia/db_migration.h"
@@ -37,6 +36,7 @@
 #include "ruvia/redis_executor.h"
 #include "ruvia/redis_repository.h"
 #endif
+#include "ruvia/routes.h"
 #include "ruvia/worker_pool.h"
 
 namespace ruvia::examples::sql_core_example {
@@ -117,15 +117,6 @@ public:
         driver_ = driver;
     }
 
-    RUVIA_CONTROLLER_GROUP("/db")
-    RUVIA_ROUTES_BEGIN(database_controller)
-    RUVIA_GET("/users/:id", find_user);
-    RUVIA_GET("/users", stream_users);
-    RUVIA_POST("/users", create_user);
-    RUVIA_POST("/transfer", transfer);
-    RUVIA_ROUTES_END
-
-private:
     task<http_response> find_user(buffered_context& c) {
         auto result = co_await db(c).query(driver_ == db_driver::postgresql ? "SELECT id, name FROM users WHERE id = $1" : "SELECT id, name FROM users WHERE id = ?", c.request().param("id").value_or(""));
         co_return c.text(result.empty() ? "not found\n" : "found\n", {.status_ = result.empty() ? http_status::not_found : http_status::ok});
@@ -171,8 +162,17 @@ private:
         co_return c.text("transfer committed\n");
     }
 
+private:
     static inline db_driver driver_{db_driver::mariadb};
 };
+
+void database_routes(routes& r) {
+    auto group = r.group("/db");
+    group.get("/users/:id", &database_controller::find_user);
+    group.get("/users", &database_controller::stream_users);
+    group.post("/users", &database_controller::create_user);
+    group.post("/transfer", &database_controller::transfer);
+}
 
 struct loop_backends final {
     loop_backends(event_loop_ref owner, const db_config& sql
@@ -306,7 +306,11 @@ int main(int argc, char** argv) {
             }
         }
         database_controller::set_driver(config.driver_);
-        app.install(ruvia::use_db(config)).append_listener({.address_ = "0.0.0.0", .service_ = ruvia::http_service{.port_ = 8086}}).set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install}).run();
+        app.install(ruvia::use_db(config))
+            .routes(database_routes)
+            .append_listener({.address_ = "0.0.0.0", .service_ = ruvia::http_service{.port_ = 8086}})
+            .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
+            .run();
     } catch (...) {
         std::cerr << ruvia::exception_text(std::current_exception()) << '\n';
         return 1;

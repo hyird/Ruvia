@@ -14,7 +14,6 @@
 #include "realtime/websocket_liveness_clock.h"
 #include "routing/route_path_segment.h"
 #include "routing/route_table.h"
-#include "ruvia/controller.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_request.h"
 #include "ruvia/middleware.h"
@@ -66,47 +65,74 @@ detail::router::router() :
 
 detail::router::~router() = default;
 
-void detail::router::append_route_middlewares(route_entry& route, std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares) {
+void detail::router::append_route_middlewares(route_entry& route, std::span<const controller_middleware_descriptor> route_middlewares) {
     const auto offset = route_middleware_descriptors_.size();
     std::size_t body_limit = 0;
-    for (const auto middlewares : {controller_middlewares, route_middlewares}) {
-        for (const auto& descriptor : middlewares) {
-            if (const auto& rule = descriptor.matcher()) {
-                if (!route.dynamic()) {
-                    throw std::invalid_argument("where requires a dynamic route");
-                }
-                route.predicates_.push_back({rule});
-                continue;
+    for (const auto& descriptor : route_middlewares) {
+        if (const auto& rule = descriptor.matcher()) {
+            if (!route.dynamic()) {
+                throw std::invalid_argument("where requires a dynamic route");
             }
-            // Body policies take effect before any request middleware runs.
-            const auto declared_limit = descriptor.request_body_limit();
-            if (declared_limit != 0 && (body_limit == 0 || declared_limit < body_limit)) {
-                body_limit = declared_limit;
-            }
-            if (descriptor.invoke() == nullptr) {
-                continue;
-            }
-            const auto* const key = descriptor.validated_model_type_key();
-            if (key != nullptr && std::ranges::any_of(std::span(route_middleware_descriptors_).subspan(offset), [key](const auto& registered) noexcept {
-                return registered.validated_model_type_key() == key;
-            })) {
-                throw std::invalid_argument("duplicate validated model type on route");
-            }
-            plan_->has_route_rate_limit_ = plan_->has_route_rate_limit_ || descriptor.uses_route_rate_limit();
-            route_middleware_descriptors_.push_back(descriptor);
+            route.predicates_.push_back({rule});
+            continue;
         }
+        // Body policies take effect before any request middleware runs.
+        const auto declared_limit = descriptor.request_body_limit();
+        if (declared_limit != 0 && (body_limit == 0 || declared_limit < body_limit)) {
+            body_limit = declared_limit;
+        }
+        if (descriptor.invoke() == nullptr) {
+            continue;
+        }
+        const auto* const key = descriptor.validated_model_type_key();
+        if (key != nullptr && std::ranges::any_of(std::span(route_middleware_descriptors_).subspan(offset), [key](const auto& registered) noexcept {
+            return registered.validated_model_type_key() == key;
+        })) {
+            throw std::invalid_argument("duplicate validated model type on route");
+        }
+        plan_->has_route_rate_limit_ = plan_->has_route_rate_limit_ || descriptor.uses_route_rate_limit();
+        route_middleware_descriptors_.push_back(descriptor);
     }
     route_middleware_ranges_.push_back({offset, route_middleware_descriptors_.size() - offset});
     route.max_request_body_bytes_ = body_limit;
 }
 
-void detail::router::declare_controllers(std::span<const controller_registrar> registrars) {
-    const auto initial_route_capacity = registrars.size() * 2U;
-    plan_->routes_.reserve(initial_route_capacity);
-    route_hashes_.reserve(initial_route_capacity);
-    route_middleware_ranges_.reserve(initial_route_capacity);
-    for (std::size_t slot = 0; slot < registrars.size(); ++slot) {
-        registrars[slot].register_routes_(*this, slot);
+void detail::router::declare_routes(const route_collection& routes, bool multi_worker) {
+    const auto staged_routes = routes.routes();
+    const auto controllers = routes.controllers();
+    const auto callables = routes.callables();
+    if (multi_worker) {
+        for (const auto& callable : callables) {
+            if (!callable.multi_worker_safe()) {
+                throw std::invalid_argument("move-only route callables cannot be shared across multiple workers; use a final controller or a copyable callable");
+            }
+        }
+    }
+    plan_->controllers_.assign(controllers.begin(), controllers.end());
+    plan_->callables_.assign(callables.begin(), callables.end());
+    plan_->routes_.reserve(staged_routes.size());
+    route_hashes_.reserve(staged_routes.size());
+    route_middleware_ranges_.reserve(staged_routes.size());
+    for (const auto& route : staged_routes) {
+        if (!is_valid_http_method_token(route.method_)) {
+            throw std::invalid_argument("route method must be a valid HTTP token");
+        }
+        const auto method = classify_http_method(route.method_);
+        const auto token = method == http_known_method::unknown ? std::string_view(route.method_) : std::string_view{};
+        auto endpoint = [&]() -> route_endpoint {
+            if (const auto* buffered = std::get_if<route_handler::invoke_type>(&route.invoke_)) {
+                return route_endpoint::buffered(*buffered);
+            }
+            const auto stream_invoke = std::get<route_stream_handler::invoke_type>(route.invoke_);
+            if (const auto* ws = std::get_if<websocket_route_config>(&route.upgrade_)) {
+                return route_endpoint::websocket(stream_invoke, *ws);
+            }
+            if (const auto* tun = std::get_if<staged_tunnel_upgrade>(&route.upgrade_)) {
+                return route_endpoint::tunnel(stream_invoke, tun->protocol_, tun->config_);
+            }
+            return route_endpoint::response_stream(stream_invoke);
+        }();
+        register_endpoint(route.is_controller_, route.target_slot_, route.member_action_, method, token, route.path_, std::move(endpoint), route.modifiers_);
     }
 }
 
@@ -170,19 +196,19 @@ detail::compiled_route_plan_ptr_type detail::router::compile(const app_configura
     return std::move(plan_);
 }
 
-detail::compiled_route_plan_ptr_type detail::compile_route_plan(std::span<const controller_registrar> registrars, const app_configuration& configuration) {
+detail::compiled_route_plan_ptr_type detail::compile_route_plan(const route_collection& routes, const app_configuration& configuration, bool multi_worker) {
     router routes_value;
-    routes_value.declare_controllers(registrars);
+    routes_value.declare_routes(routes, multi_worker);
     return routes_value.compile(configuration);
 }
 
-void detail::router::register_endpoint(std::size_t slot, http_known_method method, std::string_view method_token, std::string_view path, route_endpoint endpoint, std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares) {
+void detail::router::register_endpoint(bool is_controller, std::size_t target_slot, inline_member_action member_action, http_known_method method, std::string_view method_token, std::string_view path, route_endpoint endpoint, std::span<const controller_middleware_descriptor> route_middlewares) {
     if (!method_token.empty()) {
         if (!is_valid_http_method_token(method_token)) {
             throw std::invalid_argument("extension route method must be a valid HTTP method token");
         }
         if (classify_http_method(method_token) != http_known_method::unknown) {
-            throw std::invalid_argument("extension route method is a known method; register it with its typed route macro");
+            throw std::invalid_argument("extension route method is a known method; register it with its typed route method");
         }
     }
     validate_route_target(method, method_token, path, endpoint);
@@ -217,8 +243,8 @@ void detail::router::register_endpoint(std::size_t slot, http_known_method metho
     }
 
     const auto index = routes.size();
-    auto& route = routes.emplace_back(route_entry::init_type{.index_ = index, .controller_ = slot, .method_ = method, .method_token_ = method_token, .path_ = path, .endpoint_ = std::move(endpoint), .dynamic_ = dynamic});
-    append_route_middlewares(route, controller_middlewares, route_middlewares);
+    auto& route = routes.emplace_back(route_entry::init_type{.index_ = index, .is_controller_ = is_controller, .target_slot_ = target_slot, .member_action_ = member_action, .method_ = method, .method_token_ = method_token, .path_ = path, .endpoint_ = std::move(endpoint), .dynamic_ = dynamic});
+    append_route_middlewares(route, route_middlewares);
     route_hashes_.push_back(hash);
 }
 

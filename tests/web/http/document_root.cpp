@@ -12,10 +12,10 @@
 
 #include "http_server_fixture.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_server.h"
 #include "ruvia/router.h"
+#include "ruvia/routes.h"
 #include "ruvia/static_root.h"
 #include "worker_task_fixture.h"
 
@@ -63,20 +63,8 @@ constexpr std::string_view strong_etag = "\"published-file\"";
 constexpr std::string_view weak_etag = "W/\"published-file\"";
 constexpr std::string_view pub_date = "Wed, 01 Jan 2020 00:00:00 GMT";
 
-class document_root_routes final {
-    RUVIA_ROUTES_BEGIN(document_root_routes)
-    RUVIA_GET("/private/*", guarded, document_root_guard);
-    RUVIA_GET("/admin/panel/*", guarded, document_root_guard);
-    RUVIA_METHOD("PROPFIND", "/dav", guarded);
-    RUVIA_POST("/encoded/:slug", post_slug);
-    RUVIA_GET("/a%20b.txt", get_space);
-    RUVIA_GET("/validator-file", val_file);
-    RUVIA_HEAD("/validator-file", val_file);
-    RUVIA_GET("/validator-static-file", val_static);
-    RUVIA_HEAD("/validator-static-file", val_static);
-    RUVIA_GET("/gzip-file", gz_file);
-    RUVIA_ROUTES_END
-
+class document_root_controller final {
+public:
     ruvia::task<ruvia::http_response> guarded(ruvia::buffered_context& c) {
         co_return c.text("guarded");
     }
@@ -99,6 +87,19 @@ class document_root_routes final {
         return c.file({.path_ = root_files().gzip_path_, .content_type_ = "text/plain"}, {.headers_ = h});
     }
 };
+
+void document_root_routes(ruvia::routes& r) {
+    r.get("/private/*", &document_root_controller::guarded, document_root_guard{});
+    r.get("/admin/panel/*", &document_root_controller::guarded, document_root_guard{});
+    r.add("PROPFIND", "/dav", &document_root_controller::guarded);
+    r.post("/encoded/:slug", &document_root_controller::post_slug);
+    r.get("/a%20b.txt", &document_root_controller::get_space);
+    r.get("/validator-file", &document_root_controller::val_file);
+    r.head("/validator-file", &document_root_controller::val_file);
+    r.get("/validator-static-file", &document_root_controller::val_static);
+    r.head("/validator-static-file", &document_root_controller::val_static);
+    r.get("/gzip-file", &document_root_controller::gz_file);
+}
 
 document_root_files::document_root_files() :
     index_([this] {
@@ -129,7 +130,7 @@ document_root_files::document_root_files() :
 
 ruvia::test::standalone_server_runner doc_server() {
     return ruvia::test::standalone_server_runner([pub = root_files().publisher_](ruvia::router& r) mutable {
-        r.set_static_root(std::move(pub)).use<document_root_stamp>().controllers<document_root_routes>();
+        r.set_static_root(std::move(pub)).use<document_root_stamp>().routes(document_root_routes);
     });
 }
 

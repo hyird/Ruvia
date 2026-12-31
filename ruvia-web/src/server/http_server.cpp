@@ -59,6 +59,18 @@ derived_type& standalone_host_configuration<derived_type>::clear_listeners() & {
     return self;
 }
 template <typename derived_type>
+derived_type& standalone_host_configuration<derived_type>::apply_routes(route_configurator configure) & {
+    auto& self = static_cast<derived_type&>(*this);
+    self.state_->register_routes(configure);
+    return self;
+}
+template <typename derived_type>
+derived_type& standalone_host_configuration<derived_type>::clear_routes() & {
+    auto& self = static_cast<derived_type&>(*this);
+    self.state_->clear_routes();
+    return self;
+}
+template <typename derived_type>
 derived_type& standalone_host_configuration<derived_type>::set_trusted_proxies(trusted_proxy_config config) & {
     auto& self = static_cast<derived_type&>(*this);
     self.state_->trusted_proxies(std::move(config));
@@ -75,6 +87,8 @@ void standalone_host_configuration<derived_type>::request_stop() & noexcept {
     static_cast<derived_type&>(*this).state_->close();
 }
 
+http_server::http_server(event_loop_ref loop) :
+    http_server(std::move(loop), http_server_callbacks{}, server_config{}) {}
 http_server::http_server(event_loop_ref loop, http_server_callbacks callbacks, server_config config) :
     state_(std::make_shared<detail::http_server_group_state>(std::span<const event_loop_ref>(&loop, 1), single_callbacks(std::move(callbacks)), config)) {
     state_->bind_stop();
@@ -166,6 +180,10 @@ http_server_stats listener_controls::stats() const {
     return backend_->stats();
 }
 
+http_server_group::http_server_group(argument_list<event_loop_ref> loops) :
+    http_server_group(loops.span(), [](const worker_ref&) {
+        return http_server_callbacks{};
+    }, server_config{}) {}
 http_server_group::http_server_group(argument_list<event_loop_ref> loops, http_server_callbacks_factory callbacks, server_config config) :
     http_server_group(std::make_shared<detail::http_server_group_state>(loops.span(), std::move(callbacks), config)) {}
 http_server_group::http_server_group(std::shared_ptr<detail::http_server_group_state> state) :

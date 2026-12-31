@@ -18,4 +18,3 @@ if(RUVIA_ENABLE_POSTGRESQL)
 endif()
 
 ruvia_install_component(ruvia-web web)
-include("${PROJECT_SOURCE_DIR}/cmake/ruvia_link_controllers.cmake")

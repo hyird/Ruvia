@@ -24,13 +24,13 @@
 #include "ruvia/app.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_representation.h"
 #include "ruvia/http_response.h"
 #include "ruvia/middleware.h"
 #include "ruvia/model_json.h"
+#include "ruvia/routes.h"
 #include "ruvia/session.h"
 #include "ruvia/task.h"
 #include "ruvia/test_app.h"
@@ -644,15 +644,21 @@ TEST(Ruvia, web_error_codes_exception_text_and_large_validation_issue_lists) {
 
 namespace final_response_commit_test {
 
-class invalid_final_response_routes final {
-    RUVIA_ROUTES_BEGIN(invalid_final_response_routes)
-    RUVIA_GET("/server-upgrade-required-without-upgrade", upgrade_required);
-    RUVIA_ROUTES_END
-
+class invalid_final_response_controller final {
+public:
     ruvia::task<ruvia::http_response> upgrade_required(ruvia::buffered_context& c) {
         co_return c.text("upgrade", {.status_ = ruvia::http_status::upgrade_required});
     }
 };
+
+void invalid_final_response_routes(ruvia::routes& r) {
+    r.get("/server-upgrade-required-without-upgrade", &invalid_final_response_controller::upgrade_required);
+}
+
+[[maybe_unused]] const bool invalid_final_response_registered = [] {
+    ruvia::app().routes(invalid_final_response_routes);
+    return true;
+}();
 
 }  // namespace final_response_commit_test
 

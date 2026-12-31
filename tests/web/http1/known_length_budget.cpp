@@ -11,8 +11,8 @@
 
 #include "http_server_fixture.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/router.h"
+#include "ruvia/routes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "worker_task_fixture.h"
@@ -20,15 +20,16 @@
 namespace known_length_budget_test {
 
 class body_routes final {
-    RUVIA_ROUTES_BEGIN(body_routes)
-    RUVIA_POST("/body", read_body);
-    RUVIA_ROUTES_END
-
+public:
     ruvia::task<ruvia::http_response> read_body(ruvia::buffered_context& context) {
         const auto body = co_await context.read_body_text_view();
         co_return context.text(std::to_string(body.size()));
     }
 };
+
+void register_body_routes(ruvia::routes& r) {
+    r.post("/body", &body_routes::read_body);
+}
 
 ruvia::task<bool> cancelled_discard(ruvia::context& request) {
     ruvia::stop_source stop;
@@ -38,7 +39,7 @@ ruvia::task<bool> cancelled_discard(ruvia::context& request) {
 
 TEST(Ruvia, http1_failed_discard_forbids_reuse_even_with_a_preread_body) {
     ruvia::test::standalone_server_runner server([](ruvia::router& routes) {
-        routes.controllers<body_routes>();
+        routes.routes(register_body_routes);
         routes.post("/buffered", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
             const auto drained = co_await cancelled_discard(c);
             co_return c.text(drained ? "unexpected" : "rejected");
@@ -85,7 +86,7 @@ TEST(Ruvia, http1_known_length_body_grows_to_its_declared_length_within_budget) 
     decltype(auto) io = ruvia::test::new_test_io_context();
     ruvia::test::standalone_server_runner server(
         [](ruvia::router& routes) {
-        routes.controllers<body_routes>();
+        routes.routes(register_body_routes);
     },
         {.server_ = {
              .connection_scan_interval_ = std::chrono::milliseconds(10),

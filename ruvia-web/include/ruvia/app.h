@@ -26,6 +26,7 @@
 #include "ruvia/move_only_function.h"
 #include "ruvia/rate_limiting.h"
 #include "ruvia/request_stream.h"
+#include "ruvia/routes.h"
 #include "ruvia/server_connection.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/static_root.h"
@@ -40,8 +41,6 @@ namespace ruvia {
 namespace detail {
 
 struct app_state;
-[[nodiscard]] bool add_controller_registrar(controller_registrar registrar);
-[[nodiscard]] std::span<const controller_registrar> seal_controller_registrars();
 
 [[nodiscard]] std::size_t default_application_worker_count() noexcept;
 
@@ -96,6 +95,15 @@ public:
     const ruvia::env& env() const&& = delete;
     application& load_dotenv(dotenv_options options = {}) & RUVIA_LIFETIMEBOUND;
     application& load_dotenv(const std::filesystem::path& path, dotenv_options options = {}) & RUVIA_LIFETIMEBOUND;
+    // Assembles domain route declarations (`void(ruvia::routes&)`) into this
+    // application before run(). Callable multiple times to compose route
+    // modules; clear_routes() drops previously registered routes while stopped.
+    template <detail::route_configurator_callable fn_type>
+    application& routes(fn_type&& configure) & RUVIA_LIFETIMEBOUND {
+        auto&& ref = configure;
+        return apply_routes(detail::bind_route_configurator(ref));
+    }
+    application& clear_routes() & RUVIA_LIFETIMEBOUND;
     // Validated as one unit; a stopped app only, like every setter below.
     application& set_workers(application_worker_config config) & RUVIA_LIFETIMEBOUND;
     application& set_server_config(server_config config) & RUVIA_LIFETIMEBOUND;
@@ -201,11 +209,10 @@ public:
 
 private:
     friend application& app();
-    friend bool detail::add_controller_registrar(detail::controller_registrar);
-    friend std::span<const detail::controller_registrar> detail::seal_controller_registrars();
     friend class dispatch_configuration<application>;
 
     // The dispatch_configuration guard: the app lock, and a stopped app.
+    application& apply_routes(route_configurator configure) &;
     void edit_configuration(function_ref<void(detail::app_configuration&)> edit);
 
     struct activation;
@@ -216,11 +223,6 @@ private:
     application(const application&) = delete;
     application& operator=(const application&) = delete;
 
-    // Static declarations need only the catalog, not the process environment
-    // or TLS runtime. Sealing makes the storage stable for all later runs.
-    std::mutex controller_mutex_;
-    std::vector<detail::controller_registrar> registrars_;
-    bool sealed_{false};
     std::shared_ptr<detail::app_state> state_;
 };
 

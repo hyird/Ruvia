@@ -23,9 +23,9 @@
 #include "ruvia/app.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/http_response.h"
+#include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
 #include "ruvia/websocket_handshake.h"
@@ -52,24 +52,7 @@ constexpr std::size_t stalled_payload_size = std::size_t{16} << 20;
 constexpr std::size_t fair_handoff_messages = 33;
 
 class http1_websocket_routes final {
-    RUVIA_ROUTES_BEGIN(http1_websocket_routes)
-    const auto max_hb = ruvia::websocket_route_config{.lifecycle_ = {.heartbeat_ = {.ping_interval_ = std::chrono::duration<std::uint64_t, std::milli>{(std::numeric_limits<std::uint64_t>::max)()}}}};
-    const auto req_sub = ruvia::websocket_route_config{.subprotocols_ = {"chat.v1"}, .require_subprotocol_ = true};
-    const auto takeover = ruvia::websocket_route_config{.deflate_ = {.context_takeover_ = true, .deflater_ = {.mem_level_ = 4}}};
-    const auto short_hb = ruvia::websocket_route_config{.lifecycle_ = {.heartbeat_ = {.ping_interval_ = 100ms, .pong_timeout_ = 150ms}}};
-    const auto small_msg = ruvia::websocket_route_config{.max_message_bytes_ = ruvia::protocol_byte_limit::limited(256)};
-    RUVIA_GET_WS("/http1-ws-eof", read_until_eof, {});
-    RUVIA_GET_WS("/http1-ws-close-lanes", close_exclusively, {});
-    RUVIA_GET_WS("/http1-ws-write-hb", write_without_reading, short_hb);
-    RUVIA_GET_WS("/http1-ws-fair", write_with_pending_read, max_hb);
-    RUVIA_GET_WS("/http1-ws-subproto", accept_only, req_sub);
-    RUVIA_GET_WS("/http1-ws-reset", fail_on_reset, {});
-    RUVIA_GET_WS("/http1-ws-echo-send", echo_send, {});
-    RUVIA_GET_WS("/http1-ws-deflate", echo_all, {});
-    RUVIA_GET_WS("/http1-ws-deflate-to", echo_all, takeover);
-    RUVIA_GET_WS("/http1-ws-small", echo_all, small_msg);
-    RUVIA_ROUTES_END
-
+public:
     ruvia::task<void> echo_all(ruvia::upgraded_context&, ruvia::websocket& ws) {
         while (auto m = co_await ws.read()) {
             co_await ws.send_borrowed(*m);
@@ -205,6 +188,27 @@ class http1_websocket_routes final {
         }
     }
 };
+
+[[maybe_unused]] const bool ws_routes_reg = [] {
+    ruvia::app().routes([](ruvia::routes& r) {
+        const auto max_hb = ruvia::websocket_route_config{.lifecycle_ = {.heartbeat_ = {.ping_interval_ = std::chrono::duration<std::uint64_t, std::milli>{(std::numeric_limits<std::uint64_t>::max)()}}}};
+        const auto req_sub = ruvia::websocket_route_config{.subprotocols_ = {"chat.v1"}, .require_subprotocol_ = true};
+        const auto takeover = ruvia::websocket_route_config{.deflate_ = {.context_takeover_ = true, .deflater_ = {.mem_level_ = 4}}};
+        const auto short_hb = ruvia::websocket_route_config{.lifecycle_ = {.heartbeat_ = {.ping_interval_ = 100ms, .pong_timeout_ = 150ms}}};
+        const auto small_msg = ruvia::websocket_route_config{.max_message_bytes_ = ruvia::protocol_byte_limit::limited(256)};
+        r.websocket("/http1-ws-eof", &http1_websocket_routes::read_until_eof);
+        r.websocket("/http1-ws-close-lanes", &http1_websocket_routes::close_exclusively);
+        r.websocket("/http1-ws-write-hb", &http1_websocket_routes::write_without_reading, short_hb);
+        r.websocket("/http1-ws-fair", &http1_websocket_routes::write_with_pending_read, max_hb);
+        r.websocket("/http1-ws-subproto", &http1_websocket_routes::accept_only, req_sub);
+        r.websocket("/http1-ws-reset", &http1_websocket_routes::fail_on_reset);
+        r.websocket("/http1-ws-echo-send", &http1_websocket_routes::echo_send);
+        r.websocket("/http1-ws-deflate", &http1_websocket_routes::echo_all);
+        r.websocket("/http1-ws-deflate-to", &http1_websocket_routes::echo_all, takeover);
+        r.websocket("/http1-ws-small", &http1_websocket_routes::echo_all, small_msg);
+    });
+    return true;
+}();
 
 bool zero_mask(void*, ruvia::websocket_mask_key& k) noexcept {
     k = {};
@@ -560,12 +564,7 @@ const auto tobs = std::make_shared<tunnel_obs>();
 }();
 
 class http1_tunnel_routes final {
-    RUVIA_ROUTES_BEGIN(http1_tunnel_routes)
-    RUVIA_CONNECT("http1-target.test:443", tunnel, {});
-    RUVIA_GET("/http1-early-hints", hints);
-    RUVIA_GET("/http1-cold-hints", cold_hints);
-    RUVIA_ROUTES_END
-
+public:
     ruvia::task<void> tunnel(ruvia::upgraded_context& c, ruvia::http_tunnel& t) {
         auto& o = *c.worker_state<std::shared_ptr<tunnel_obs>>();
         if (o.finish_first_) {
@@ -632,6 +631,15 @@ class http1_tunnel_routes final {
         }
     }
 };
+
+[[maybe_unused]] const bool tunnel_routes_reg = [] {
+    ruvia::app().routes([](ruvia::routes& r) {
+        r.connect("http1-target.test:443", &http1_tunnel_routes::tunnel);
+        r.get("/http1-early-hints", &http1_tunnel_routes::hints);
+        r.get("/http1-cold-hints", &http1_tunnel_routes::cold_hints);
+    });
+    return true;
+}();
 
 TEST(Ruvia, http1_connect_duplex_and_interim_responses) {
     const std::string initial(5007, 't'), additional(100003, 't');

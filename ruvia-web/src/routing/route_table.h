@@ -217,7 +217,7 @@ public:
                 throw std::invalid_argument("CONNECT protocol must be an HTTP token");
             }
             if (http_ascii_equals_ignore_case(protocol, "websocket")) {
-                throw std::invalid_argument("websocket routes must use websocket() or RUVIA_GET_WS");
+                throw std::invalid_argument("websocket routes must use websocket()");
             }
         }
         const auto kind = classify_connect_tunnel(protocol);
@@ -280,9 +280,9 @@ class route_entry final {
 public:
     struct init_type final {
         std::size_t index_{0};
-        // Registration-order slot of the controller whose instance is the
-        // handler target on every worker.
-        std::size_t controller_{0};
+        bool is_controller_{true};
+        std::size_t target_slot_{0};
+        inline_member_action member_action_{};
         http_known_method method_;
         // Non-empty only for an extension-method route, where it is the exact,
         // case-sensitive wire token (RFC 9110 9.1) and `method` is unknown.
@@ -296,7 +296,9 @@ public:
 
     route_entry(init_type init) :
         index_(init.index_),
-        controller_(init.controller_),
+        is_controller_(init.is_controller_),
+        target_slot_(init.target_slot_),
+        member_action_(init.member_action_),
         method_(init.method_),
         method_token_(init.method_token_),
         path_(init.path_),
@@ -311,8 +313,16 @@ public:
         return index_;
     }
 
-    [[nodiscard]] std::size_t controller() const noexcept {
-        return controller_;
+    [[nodiscard]] bool is_controller() const noexcept {
+        return is_controller_;
+    }
+
+    [[nodiscard]] std::size_t target_slot() const noexcept {
+        return target_slot_;
+    }
+
+    [[nodiscard]] const inline_member_action& member_action() const noexcept {
+        return member_action_;
     }
 
     [[nodiscard]] http_known_method method() const noexcept {
@@ -378,7 +388,9 @@ private:
     [[nodiscard]] bool accepts(std::span<const std::string_view> values) const;
 
     std::size_t index_;
-    std::size_t controller_;
+    bool is_controller_;
+    std::size_t target_slot_;
+    inline_member_action member_action_;
     http_known_method method_;
     std::string method_token_;
     std::string path_;
@@ -422,9 +434,18 @@ public:
         return has_route_rate_limit_;
     }
 
+    [[nodiscard]] std::span<const controller_descriptor> controllers() const noexcept {
+        return controllers_;
+    }
+
+    [[nodiscard]] std::span<const callable_descriptor> callables() const noexcept {
+        return callables_;
+    }
+
 private:
     friend class route_table;
     friend class router;
+    friend class controller_store;
 
     static constexpr std::size_t routable_method_count = 7;
     static constexpr std::size_t no_route_index = (std::numeric_limits<std::size_t>::max)();
@@ -463,6 +484,8 @@ private:
         dynamic_node_type root_;
     };
 
+    std::vector<controller_descriptor> controllers_;
+    std::vector<callable_descriptor> callables_;
     std::vector<route_entry> routes_;
     // One descriptor per middleware instance a worker materializes. Frames
     // name their instance by index, so an app-wide middleware is one instance
@@ -719,14 +742,23 @@ class route_table final {
 public:
     // Immutable zero-route table shared by standalone http_server instances.
     [[nodiscard]] static const route_table& empty() noexcept;
+    // Creates an initially empty table bound to `plan` (used by workers before
+    // binding their worker-thread controller_store & middleware instances).
+    static std::unique_ptr<route_table> make_unbound(const compiled_route_plan& plan);
     // The plan and the controllers must outlive the table. Middleware
     // instances are created here and destroyed with the table.
-    route_table(const compiled_route_plan& plan, const controller_store& controllers, std::span<void* const> callbacks = {});
+    route_table(const compiled_route_plan& plan, const controller_store& controllers);
     ~route_table();
     route_table(const route_table&) = delete;
     route_table& operator=(const route_table&) = delete;
     route_table(route_table&&) = delete;
     route_table& operator=(route_table&&) = delete;
+    // Owner thread: binds worker-local targets and materializes middleware
+    // instances for `plan` and `controllers`.
+    void bind(const compiled_route_plan& plan, const controller_store& controllers);
+    // Owner thread: destroys materialized middleware instances and clears
+    // handler targets so worker-local controllers can retire safely.
+    void reset() noexcept;
     // Owner thread, before this worker admits its first routed listener.
     // Both plans and controller stores retain their existing lifetimes.
     void swap(route_table& other) noexcept;
@@ -852,10 +884,11 @@ private:
     void build_middleware_instances();
 
     const compiled_route_plan* plan_;
-    // Worker-bound, indexed like the plan: the controller instance behind each
-    // route, the middleware instances this table owns, and each frame bound to
-    // its instance.
-    std::vector<void*> handler_targets_;
+    // Worker-bound, indexed like the plan: the bound target (controller or
+    // callable instance + inline member-action pointer) behind each route,
+    // the middleware instances this table owns, and each frame bound to its
+    // instance.
+    std::vector<bound_route_target> route_targets_;
     std::vector<void*> middleware_instances_;
     std::vector<route_middleware> middleware_frames_;
 };
@@ -940,12 +973,12 @@ private:
     std::optional<rate_limit_config> rate_limit_;
 };
 
-// The controller instances of one worker, one per registrar in registrar
-// order, which is the order the route plan's controller slots use.
+// The controller and callable instances of one worker, instantiated and
+// destroyed on the owning worker thread.
 class controller_store final {
 public:
     controller_store() = default;
-    explicit controller_store(std::span<const controller_registrar> registrars);
+    explicit controller_store(const compiled_route_plan& plan, bool multi_worker = true);
     ~controller_store();
 
     controller_store(const controller_store&) = delete;
@@ -953,20 +986,24 @@ public:
     controller_store(controller_store&&) noexcept = default;
     controller_store& operator=(controller_store&& other) noexcept;
 
-    [[nodiscard]] std::size_t size() const noexcept {
-        return instances_.size();
+    void reset() noexcept;
+
+    [[nodiscard]] void* controller_instance(std::size_t slot) const noexcept {
+        return controllers_[slot].get();
     }
 
-    [[nodiscard]] void* instance(std::size_t slot) const noexcept {
-        return instances_[slot].get();
+    [[nodiscard]] void* callable_instance(std::size_t slot) const noexcept {
+        return callable_ptrs_[slot];
     }
 
 private:
-    std::vector<worker_instance> instances_;
+    std::vector<worker_instance> controllers_;
+    std::vector<worker_instance> owned_callables_;
+    std::vector<void*> callable_ptrs_;
 };
 
 // No worker or controller instances exist while validating declarations.
-[[nodiscard]] compiled_route_plan_ptr_type compile_route_plan(std::span<const controller_registrar> registrars, const app_configuration& configuration);
+[[nodiscard]] compiled_route_plan_ptr_type compile_route_plan(const route_collection& routes, const app_configuration& configuration, bool multi_worker = true);
 
 // Pin configured callables before entering the application lock: publication
 // only swaps owning pointers, and router views borrow an address-stable owner.
@@ -978,7 +1015,7 @@ template <typename signature_type>
     return std::make_unique<move_only_function<signature_type>>(std::move(callback));
 }
 
-// Startup builder shared by controller declarations and owned public routes.
+// Startup builder shared by all hosts via detail::route_collection.
 class router final {
 public:
     router();
@@ -989,9 +1026,8 @@ public:
     router(router&&) = delete;
     router& operator=(router&&) = delete;
 
-    void declare_controllers(std::span<const controller_registrar> registrars);
-    // The same slot space names controller instances followed by owned callbacks.
-    void register_endpoint(std::size_t slot, http_known_method method, std::string_view method_token, std::string_view path, route_endpoint endpoint, std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares);
+    void declare_routes(const route_collection& routes, bool multi_worker = true);
+    void register_endpoint(bool is_controller, std::size_t target_slot, inline_member_action member_action, http_known_method method, std::string_view method_token, std::string_view path, route_endpoint endpoint, std::span<const controller_middleware_descriptor> route_middlewares);
 
     [[nodiscard]] compiled_route_plan_ptr_type compile(const app_configuration& configuration);
 
@@ -1004,7 +1040,7 @@ private:
     };
 
     void validate_route_target(http_known_method method, std::string_view method_token, std::string_view path, const route_endpoint& endpoint) const;
-    void append_route_middlewares(route_entry& route, std::span<const controller_middleware_descriptor> controller_middlewares, std::span<const controller_middleware_descriptor> route_middlewares);
+    void append_route_middlewares(route_entry& route, std::span<const controller_middleware_descriptor> route_middlewares);
     void build_middleware_frames(std::span<const owned_middleware_descriptor> registrations);
     void build_static_index();
     void build_extension_index();

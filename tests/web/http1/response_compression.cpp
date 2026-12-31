@@ -26,13 +26,13 @@
 #include "http_server_fixture.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/router.h"
+#include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
 #include "worker_task_fixture.h"
@@ -69,24 +69,7 @@ const std::string large_body(make_body(60'000, 2));
 std::unique_ptr<ruvia::static_root_snapshot> resident_root, coded_root;
 
 class response_compression_routes final {
-    RUVIA_ROUTES_BEGIN(response_compression_routes)
-    RUVIA_GET("/comp-body", body);
-    RUVIA_GET("/comp-policy", policy);
-    RUVIA_GET("/comp-file", file);
-    RUVIA_GET("/comp-static", static_file);
-    RUVIA_GET("/comp-coded-static", coded_static);
-    RUVIA_GET("/comp-head", body);
-    RUVIA_HEAD("/comp-head", head_declared);
-    RUVIA_GET("/comp-empty", empty_get);
-    RUVIA_GET("/comp-custom", custom_coding);
-    RUVIA_POST("/comp-echo-decoded", echo_decoded);
-#if defined(RUVIA_ENABLE_HTTP2)
-    RUVIA_POST("/comp-overlap", read_overlapping);
-#endif
-    RUVIA_GET("/comp-stream", stream);
-    RUVIA_GET_WS("/comp-ws", refused_ws, {});
-    RUVIA_ROUTES_END
-
+public:
     ruvia::task<void> refused_ws(ruvia::upgraded_context&, ruvia::websocket&) {
         co_return;
     }
@@ -219,8 +202,24 @@ class response_compression_routes final {
 };
 
 [[nodiscard]] ruvia::test::standalone_server_runner make_compression_server() {
-    return ruvia::test::standalone_server_runner([](ruvia::router& r) {
-        r.controllers<response_compression_routes>();
+    return ruvia::test::standalone_server_runner([](ruvia::router& router) {
+        router.routes([](ruvia::routes& r) {
+            r.get("/comp-body", &response_compression_routes::body);
+            r.get("/comp-policy", &response_compression_routes::policy);
+            r.get("/comp-file", &response_compression_routes::file);
+            r.get("/comp-static", &response_compression_routes::static_file);
+            r.get("/comp-coded-static", &response_compression_routes::coded_static);
+            r.get("/comp-head", &response_compression_routes::body);
+            r.head("/comp-head", &response_compression_routes::head_declared);
+            r.get("/comp-empty", &response_compression_routes::empty_get);
+            r.get("/comp-custom", &response_compression_routes::custom_coding);
+            r.post("/comp-echo-decoded", &response_compression_routes::echo_decoded);
+#if defined(RUVIA_ENABLE_HTTP2)
+            r.post("/comp-overlap", &response_compression_routes::read_overlapping);
+#endif
+            r.get("/comp-stream", &response_compression_routes::stream);
+            r.websocket("/comp-ws", &response_compression_routes::refused_ws);
+        });
     }, {.server_ = compressing_server()});
 }
 

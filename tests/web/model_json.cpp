@@ -20,30 +20,29 @@
 #include <gtest/gtest.h>
 #include <tl/expected.hpp>
 
-#include "ruvia/controller.h"
 #include "ruvia/json_builder.h"
 #include "ruvia/json_codec.h"
 #include "ruvia/model_binding.h"
 #include "ruvia/model_form.h"
 #include "ruvia/route_handler.h"
+#include "ruvia/routes.h"
 #include "ruvia/test_app.h"
 
 namespace {
 
 class json_builder_controller final {
 public:
-    RUVIA_CONTROLLER_GROUP("/json")
-    RUVIA_ROUTES_BEGIN(json_builder_controller)
-    RUVIA_POST("/annotate", annotate, ruvia::json_body<ruvia::json_object>);
-    RUVIA_ROUTES_END
-
-private:
     ruvia::http_response annotate(ruvia::buffered_context& context, const ruvia::json_object& body) {
         auto result = ruvia::mutable_json(body);
         result.set("accepted", true);
         return context.json(result);
     }
 };
+
+void json_builder_routes(ruvia::routes& r) {
+    auto group = r.group("/json");
+    group.post("/annotate", &json_builder_controller::annotate, ruvia::json_body<ruvia::json_object>{});
+}
 
 RUVIA_MODEL(accessor_surface_request, RUVIA_OPTIONAL_FIELD(message, ruvia::model_string));
 RUVIA_MODEL(nested_model_item, RUVIA_REQUIRED_FIELD(id, std::uint32_t), RUVIA_OPTIONAL_FIELD(label, ruvia::model_string));
@@ -1344,7 +1343,7 @@ TEST(Ruvia, zero_copy_take_self_aliasing_append_nested_validator_skip_and_single
 TEST(Ruvia, json_builder_serializes_request_and_response_payloads) {
     static_assert(ruvia::json_serializable<ruvia::mutable_json>);
     ruvia::test_app app;
-    app.controllers<json_builder_controller>();
+    app.routes(json_builder_routes);
     const auto object = ruvia::json_object::parse(" \n {\"id\":9007199254740993.0} \t").value();
     const auto response = app.dispatch(ruvia::test_request::post("/json/annotate").json(ruvia::mutable_json(object)));
     EXPECT_EQ(response.header("Content-Type"), "application/json");

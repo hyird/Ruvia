@@ -4,13 +4,13 @@
 #include <utility>
 
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_status.h"
 #include "ruvia/middleware.h"
 #include "ruvia/model_binding.h"
 #include "ruvia/model_json.h"
+#include "ruvia/routes.h"
 #ifdef RUVIA_ENABLE_DATABASE
 #include "ruvia/db_client.h"
 #include "ruvia/db_config.h"
@@ -38,14 +38,6 @@ public:
 
 class notes_controller final {
 public:
-    RUVIA_CONTROLLER_GROUP("/notes")
-    RUVIA_ROUTES_BEGIN(notes_controller)
-    RUVIA_GET("/:id", note);
-    RUVIA_POST("/", create, ruvia::json_body<note_request>);
-    RUVIA_PUT("/:id", replace_note);
-    RUVIA_ROUTES_END
-
-private:
     ruvia::task<ruvia::http_response> note(ruvia::buffered_context& context) {
         const auto id = context.request().param("id").value_or("?");
         std::string body = "note ";
@@ -70,6 +62,13 @@ private:
     }
 };
 
+void notes_routes(ruvia::routes& r) {
+    auto notes = r.group("/notes");
+    notes.get("/:id", &notes_controller::note);
+    notes.post("/", &notes_controller::create);
+    notes.put("/:id", &notes_controller::replace_note);
+}
+
 ruvia::task<ruvia::http_response> notes_missing(ruvia::context& context) {
     co_return context.text("no such note", {.status_ = ruvia::http_status::not_found});
 }
@@ -83,7 +82,7 @@ ruvia::task<ruvia::http_response> not_found(ruvia::context& context) {
 int main() {
     ruvia::test_app app;
     app.on_not_found(&not_found);
-    app.controllers<notes_controller>();
+    app.routes(notes_routes);
     app.use<audit_middleware>().on_not_found_at({.prefix_ = "/notes", .handler_ = &notes_missing});
 
     bool passed = true;

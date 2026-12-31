@@ -24,7 +24,6 @@
 #include "host/runtime_control.h"
 #include "host/web_worker_runtime.h"
 #include "routing/route_table.h"
-#include "ruvia/controller.h"
 #include "ruvia/detail/worker_capacity.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_server.h"
@@ -276,6 +275,27 @@ application& application::load_dotenv(const std::filesystem::path& path, dotenv_
     };
     detail::load_dotenv_unlocked(state_value.mutex_, state_value.config_.env_, &path, options, ensure_stopped);
     return *this;
+}
+
+application& application::apply_routes(route_configurator configure) & {
+    require_stopped("cannot register routes while app is running");
+    if (!configure) {
+        throw std::invalid_argument("route configurator must not be empty");
+    }
+    detail::route_collection staged;
+    auto builder = detail::routes_access::make(staged);
+    configure(builder);
+    return detail::mutate_stopped_app(*this, *state_, "cannot register routes while app is running", [&staged](detail::application_config& configuration) {
+        configuration.routes_.merge_from(std::move(staged));
+    });
+}
+
+application& application::clear_routes() & {
+    detail::route_collection retired;
+    return detail::mutate_stopped_app(*this, *state_, "cannot clear routes while app is running", [&retired](detail::application_config& configuration) {
+        retired = std::move(configuration.routes_);
+        configuration.routes_.clear();
+    });
 }
 
 application& application::set_workers(application_worker_config config) & {

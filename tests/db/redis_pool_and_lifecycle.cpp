@@ -33,11 +33,11 @@
 #include "redis_test_harness.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/http_server.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/router.h"
+#include "ruvia/routes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_group.h"
 #include "ruvia/test_app.h"
@@ -219,12 +219,6 @@ static_assert(ruvia::redis_direct_unpackable<std::unordered_map<std::string, std
 
 class contract_redis_install_controller final {
 public:
-    RUVIA_CONTROLLER_GROUP("/contract-redis-install")
-    RUVIA_ROUTES_BEGIN(contract_redis_install_controller)
-    RUVIA_GET("/default", check_default);
-    RUVIA_GET("/borrowed", ping_borrowed);
-    RUVIA_ROUTES_END
-private:
     ruvia::task<ruvia::http_response> check_default(ruvia::buffered_context& c) {
         try {
             (void)ruvia::redis(c);
@@ -240,6 +234,12 @@ private:
         co_return c.text(co_await ruvia::redis(c, "borrowed").ping("bound-pong"));
     }
 };
+
+void contract_redis_install_routes(ruvia::routes& r) {
+    auto group = r.group("/contract-redis-install");
+    group.get("/default", &contract_redis_install_controller::check_default);
+    group.get("/borrowed", &contract_redis_install_controller::ping_borrowed);
+}
 
 }  // namespace
 
@@ -550,7 +550,7 @@ TEST(Ruvia, redis_host_install_bind_and_error_contracts) {
         co_return;
     });
     ruvia::test_app cleared;
-    cleared.install(ruvia::use_redis({.host_ = "127.0.0.1", .port_ = 6379, .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}})).install(ruvia::clear_redis()).controllers<contract_redis_install_controller>();
+    cleared.install(ruvia::use_redis({.host_ = "127.0.0.1", .port_ = 6379, .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}})).install(ruvia::clear_redis()).routes(contract_redis_install_routes);
     const auto r0 = cleared.dispatch(ruvia::test_request::get("/contract-redis-install/default"));
     EXPECT_TRUE(r0.status() == ruvia::http_status::ok && r0.body() == "not_configured");
     scripted_redis_peer peer({"$10\r\nbound-pong\r\n"});
@@ -561,7 +561,7 @@ TEST(Ruvia, redis_host_install_bind_and_error_contracts) {
     loop.submit(client.connect()).take_value().take_value();
     {
         ruvia::test_app app(loop);
-        app.install(ruvia::bind_redis("borrowed", client)).controllers<contract_redis_install_controller>();
+        app.install(ruvia::bind_redis("borrowed", client)).routes(contract_redis_install_routes);
         const auto r1 = app.dispatch(ruvia::test_request::get("/contract-redis-install/borrowed"));
         EXPECT_TRUE(r1.status() == ruvia::http_status::ok && r1.body() == "bound-pong");
     }

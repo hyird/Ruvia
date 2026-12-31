@@ -28,6 +28,7 @@
 #include "ruvia/middleware.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/rate_limiting.h"
+#include "ruvia/routes.h"
 #include "ruvia/static_root.h"
 #include "ruvia/validation_issue.h"
 #include "ruvia/worker_capability.h"
@@ -214,14 +215,15 @@ public:
     test_app(test_app&&) = delete;
     test_app& operator=(test_app&&) = delete;
 
-    // Names the controllers this app serves; each call appends. A controller
-    // named twice fails the first request with "duplicate route registration".
-    template <typename... controller_types>
-        requires(sizeof...(controller_types) > 0)
-    test_app& controllers() & RUVIA_LIFETIMEBOUND {
-        const std::array<detail::controller_registrar, sizeof...(controller_types)> registrars{detail::controller_registrar_of<controller_types>()...};
-        return add_controllers(registrars);
+    // Assembles domain route declarations (`void(ruvia::routes&)`) served by
+    // this test_app before its first dispatch(). Callable multiple times;
+    // clear_routes() drops previously registered routes before finalization.
+    template <detail::route_configurator_callable fn_type>
+    test_app& routes(fn_type&& configure) & RUVIA_LIFETIMEBOUND {
+        auto&& ref = configure;
+        return apply_routes(detail::bind_route_configurator(ref));
     }
+    test_app& clear_routes() & RUVIA_LIFETIMEBOUND;
 
     test_app& set_server_config(server_config config) & RUVIA_LIFETIMEBOUND;
     test_app& set_env(ruvia::env environment) & RUVIA_LIFETIMEBOUND;
@@ -266,8 +268,8 @@ private:
     friend class dispatch_configuration<test_app>;
 
     test_app& bind_erased_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) &;
+    test_app& apply_routes(route_configurator configure) &;
 
-    test_app& add_controllers(std::span<const detail::controller_registrar> registrars) &;
     void edit_configuration(function_ref<void(detail::app_configuration&)> edit);
 
     struct impl_type;

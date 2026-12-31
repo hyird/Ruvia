@@ -3,7 +3,7 @@
 // via application::worker_for / web_worker_ref::post, and worker_services_access::run_blocking() --
 // the escape hatch for calls that block, which run on application::blocking_pool()'s
 // threads so the worker stays free to serve its other connections.
-// Run ruvia_example_workers_blocking on port 8090; inspect its route macros
+// Run ruvia_example_workers_blocking on port 8090; inspect its route declarations
 // for stats, awaited dispatch, fanout and overload shedding endpoints.
 // Offloaded work takes owned input. Do not capture context or worker state
 // in a blocking job: stopping a request does not stop that native thread.
@@ -20,8 +20,8 @@
 
 #include "ruvia/app.h"
 #include "ruvia/blocking_pool.h"
-#include "ruvia/controller.h"
 #include "ruvia/middleware.h"
+#include "ruvia/routes.h"
 namespace {
 
 // One instance per worker, touched only from that worker's thread: no locks.
@@ -40,15 +40,6 @@ std::uint64_t slow_checksum(std::string_view input) {
 
 class worker_tools_controller final {
 public:
-    RUVIA_CONTROLLER_GROUP("/workers")
-    RUVIA_ROUTES_BEGIN(worker_tools_controller)
-    RUVIA_GET("/stats", stats);
-    RUVIA_GET("/offload", offload);
-    RUVIA_GET("/offload-or-shed", offload_or_shed);
-    RUVIA_GET("/fanout", fanout);
-    RUVIA_ROUTES_END
-
-private:
     ruvia::task<ruvia::http_response> stats(ruvia::buffered_context& c) {
         auto& state_value = c.worker_state<worker_stats>();
         ++state_value.served_;
@@ -118,9 +109,18 @@ private:
     }
 };
 
+void worker_tools_routes(ruvia::routes& r) {
+    auto workers = r.group("/workers");
+    workers.get("/stats", &worker_tools_controller::stats);
+    workers.get("/offload", &worker_tools_controller::offload);
+    workers.get("/offload-or-shed", &worker_tools_controller::offload_or_shed);
+    workers.get("/fanout", &worker_tools_controller::fanout);
+}
+
 int main() {
     try {
         ruvia::app()
+            .routes(worker_tools_routes)
             .append_listener({.address_ = "0.0.0.0", .service_ = ruvia::http_service{.port_ = 8090}})
             .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             // Each worker builds its own worker_stats before serving; the factory

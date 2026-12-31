@@ -25,11 +25,11 @@
 #include "backend_config.h"
 #include "ruvia/app.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/controller.h"
 #include "ruvia/http1_client_response.h"
 #include "ruvia/http_client_redirect.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/middleware.h"
+#include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "ruvia/worker_pool.h"
 
@@ -71,15 +71,6 @@ task<void> write_stream_error(stream_context& c, const http_client_failure& err)
 
 class gateway_controller final {
 public:
-    RUVIA_CONTROLLER_GROUP("/api")
-
-    RUVIA_ROUTES_BEGIN(gateway_controller)
-    RUVIA_POST("/forward", forward);
-    RUVIA_GET("/forward-stream", forward_stream);
-    RUVIA_POST("/duplex", duplex);
-    RUVIA_ROUTES_END
-
-private:
     task<http_response> forward(buffered_context& c) {
         const auto incoming = co_await c.read_body_bytes_view();
         std::array<http_header_view, 2> headers{{{"content-type", c.request().header("content-type").value_or("application/octet-stream")}}};
@@ -137,6 +128,13 @@ private:
         }
     }
 };
+
+void gateway_routes(routes& r) {
+    auto api = r.group("/api");
+    api.post("/forward", &gateway_controller::forward);
+    api.get("/forward-stream", &gateway_controller::forward_stream);
+    api.post("/duplex", &gateway_controller::duplex);
+}
 
 task<void> follow_redirect(const http_executor& origin) {
     std::string target("/api/redirect");
@@ -246,7 +244,8 @@ int main(int argc, char** argv) {
         const bool tls = env.get<bool>("RUVIA_UPSTREAM_TLS").value_or(false);
         const std::string base_url = upstream_base_url(env, tls);
         if (argc == 1) {
-            app.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 8099}})
+            app.routes(gateway_routes)
+                .append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 8099}})
                 .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
                 .install(ruvia::use_http_client({.base_url_ = base_url, .connection_limits_ = {.max_open_ = 16, .max_idle_http1_ = 8, .max_idle_multiplexed_ = 2}, .tls_ = {.ca_file_ = env.path("RUVIA_TLS_CA")}}))
                 .run();

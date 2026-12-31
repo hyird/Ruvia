@@ -1,5 +1,5 @@
 // In-memory application testing: test_app/test_request/dispatch_response drive the
-// production dispatch pipeline over the controllers it names -- routing, params, model bodies, middleware,
+// production dispatch pipeline over the routes registered on it -- routing, params, model bodies, middleware,
 // fallbacks, url_for and worker state -- without opening a socket. This is the
 // pattern an application's own test suite uses; the example doubles as a
 // runnable check and exits non-zero on any mismatch.
@@ -11,9 +11,9 @@
 #include <string_view>
 
 #include "ruvia/app.h"
-#include "ruvia/controller.h"
 #include "ruvia/model_binding.h"
 #include "ruvia/model_json.h"
+#include "ruvia/routes.h"
 #include "ruvia/test_app.h"
 
 RUVIA_MODEL(note_request, RUVIA_OPTIONAL_FIELD(text, ruvia::model_string));
@@ -34,14 +34,6 @@ public:
 
 class notes_controller final {
 public:
-    RUVIA_CONTROLLER_GROUP("/notes")
-    RUVIA_ROUTES_BEGIN(notes_controller)
-    RUVIA_GET("/:id", note);
-    RUVIA_POST("/", create, ruvia::json_body<note_request>);
-    RUVIA_GET("/", stats);
-    RUVIA_ROUTES_END
-
-private:
     ruvia::task<ruvia::http_response> note(ruvia::buffered_context& c) {
         // url_for builds links from registered patterns; the pattern is the
         // route's identity.
@@ -66,6 +58,13 @@ private:
     }
 };
 
+void notes_routes(ruvia::routes& r) {
+    auto notes = r.group("/notes");
+    notes.get("/:id", &notes_controller::note);
+    notes.post("/", &notes_controller::create, ruvia::json_body<note_request>{});
+    notes.get("/", &notes_controller::stats);
+}
+
 ruvia::task<ruvia::http_response> notes_missing(ruvia::context& c) {
     co_return c.text("no such note", {.status_ = ruvia::http_status::not_found});
 }
@@ -84,7 +83,7 @@ void expect(bool condition, const char* what) {
 int main() {
     using namespace ruvia::examples::testing_example;
     ruvia::test_app app;
-    app.controllers<notes_controller>();
+    app.routes(notes_routes);
     app.use<audit_middleware>().on_not_found_at({.prefix_ = "/notes", .handler_ = &notes_missing});
     app.use_worker_state<note_counter>();
 

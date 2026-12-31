@@ -22,11 +22,11 @@
 #include "http_server_fixture.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_server.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/router.h"
+#include "ruvia/routes.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/streaming.h"
 #include "ruvia/tls_config.h"
@@ -41,14 +41,7 @@ constexpr std::size_t bulk_bytes = std::size_t{8} * 1024 * 1024;
 std::atomic<std::chrono::milliseconds::rep> bulk_write_duration_ms{0};
 
 class interim_phase_routes final {
-    RUVIA_ROUTES_BEGIN(interim_phase_routes)
-    RUVIA_GET("/interim-phase/item", item);
-    RUVIA_GET("/interim-phase/hinted", hinted);
-    RUVIA_GET("/interim-phase/stream", stream);
-    RUVIA_GET("/interim-phase/bulk", bulk);
-    RUVIA_GET("/interim-phase/bulk-fixed", bulk);
-    RUVIA_ROUTES_END
-
+public:
     ruvia::task<ruvia::http_response> item(ruvia::buffered_context& c) {
         co_return c.text("item");
     }
@@ -117,7 +110,13 @@ TEST(Ruvia, a_handler_after_its_interim_head_is_timed_as_a_handler_not_a_write) 
             (void)co_await ruvia::sleep_for(c.worker(), handler_pause);
             co_return c.text("refused", {.status_ = err.status()});
         });
-        routes.controllers<interim_phase_routes>();
+        routes.routes([](ruvia::routes& r) {
+            r.get("/interim-phase/item", &interim_phase_routes::item);
+            r.get("/interim-phase/hinted", &interim_phase_routes::hinted);
+            r.get("/interim-phase/stream", &interim_phase_routes::stream);
+            r.get("/interim-phase/bulk", &interim_phase_routes::bulk);
+            r.get("/interim-phase/bulk-fixed", &interim_phase_routes::bulk);
+        });
     },
         {.server_ = {.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout}, .listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = ep.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}}}}});
 

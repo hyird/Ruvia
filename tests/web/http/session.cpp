@@ -15,9 +15,10 @@
 #include <gtest/gtest.h>
 
 #include "http_server_fixture.h"
+#include "ruvia/app.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/middleware.h"
+#include "ruvia/routes.h"
 #include "ruvia/security_middleware.h"
 #include "ruvia/streaming.h"
 #include "ruvia/test_app.h"
@@ -123,12 +124,8 @@ struct revoke_loaded_session final {
     }
 };
 
-class session_commit_routes final {
-    RUVIA_ROUTES_BEGIN(session_commit_routes)
-    RUVIA_GET("/mem-session/stream", stream, wire_session, revoke_loaded_session);
-    RUVIA_GET_WS("/mem-session/websocket", websocket, {}, wire_session, revoke_loaded_session);
-    RUVIA_ROUTES_END
-
+class session_commit_controller final {
+public:
     ruvia::task<void> stream(ruvia::stream_context& c) {
         if (auto w = co_await c.stream_text().commit()) {
             co_await w->write("stream opened");
@@ -140,20 +137,18 @@ class session_commit_routes final {
     }
 };
 
+void session_commit_routes(ruvia::routes& r) {
+    r.get("/mem-session/stream", &session_commit_controller::stream, wire_session{}, revoke_loaded_session{});
+    r.websocket("/mem-session/websocket", &session_commit_controller::websocket, wire_session{}, revoke_loaded_session{});
+}
+
+[[maybe_unused]] const bool session_commit_registered = [] {
+    ruvia::app().routes(session_commit_routes);
+    return true;
+}();
+
 class memory_session_controller final {
 public:
-    RUVIA_CONTROLLER_GROUP("/mem-session")
-    RUVIA_ROUTES_BEGIN(memory_session_controller)
-    RUVIA_GET("/read", read);
-    RUVIA_POST("/write", write);
-    RUVIA_POST("/promote", promote);
-    RUVIA_POST("/remove-entry", remove_entry);
-    RUVIA_POST("/rotate", rotate);
-    RUVIA_POST("/stale", stale);
-    RUVIA_POST("/clear", clear);
-    RUVIA_ROUTES_END
-
-private:
     ruvia::task<ruvia::http_response> read(ruvia::buffered_context& c) {
         const auto& s = ruvia::session(c);
         co_return c.text(s.empty() ? "empty" : s.payload());
@@ -192,6 +187,17 @@ private:
     }
 };
 
+void memory_session_routes(ruvia::routes& r) {
+    auto group = r.group("/mem-session");
+    group.get("/read", &memory_session_controller::read);
+    group.post("/write", &memory_session_controller::write);
+    group.post("/promote", &memory_session_controller::promote);
+    group.post("/remove-entry", &memory_session_controller::remove_entry);
+    group.post("/rotate", &memory_session_controller::rotate);
+    group.post("/stale", &memory_session_controller::stale);
+    group.post("/clear", &memory_session_controller::clear);
+}
+
 std::optional<std::string> set_cookie_header(const ruvia::dispatch_response& r, std::string_view name) {
     const std::string pfx = std::string(name) + "=";
     for (const auto& h : r.headers()) {
@@ -215,7 +221,7 @@ std::optional<std::string> set_cookie_val(const ruvia::dispatch_response& r, std
 template <typename cb_t>
 ruvia::dispatch_response with_loaded_session(std::shared_ptr<memory_session_store> store, std::string_view id, cb_t& cb) {
     ruvia::test_app app;
-    app.controllers<memory_session_controller>().use<ruvia::session_middleware>(std::move(store), ruvia::session_config{}).use<ruvia::test::context_callback<cb_t>>(&cb);
+    app.routes(memory_session_routes).use<ruvia::session_middleware>(std::move(store), ruvia::session_config{}).use<ruvia::test::context_callback<cb_t>>(&cb);
     return app.dispatch(ruvia::test_request::get("/mem-session/read").cookie("sid", id));
 }
 
@@ -240,7 +246,7 @@ TEST(Ruvia, session_middleware_lifecycle_csrf_buffered_conflict_and_factory) {
     auto store = std::make_shared<memory_session_store>();
     const ruvia::session_config cfg{.cookie_name_ = "mem_sid", .ttl_ = std::chrono::seconds(600), .secret_ = "0123456789abcdef0123456789abcdef"};
     ruvia::test_app app;
-    app.controllers<memory_session_controller>().bind_worker_state(store).use(ruvia::session_middleware(store, cfg)).use(ruvia::csrf_middleware({.secret_ = ruvia::csrf_config::generate_secret()}));
+    app.routes(memory_session_routes).bind_worker_state(store).use(ruvia::session_middleware(store, cfg)).use(ruvia::csrf_middleware({.secret_ = ruvia::csrf_config::generate_secret()}));
 
     // Initial GET + CSRF rejection + signed session creation + read + tampered cookie bypasses store.
     const auto init = app.dispatch(ruvia::test_request::get("/mem-session/read"));
@@ -300,7 +306,7 @@ TEST(Ruvia, session_middleware_lifecycle_csrf_buffered_conflict_and_factory) {
         const auto id = ruvia::session_cookie_policy::generate_id();
         s2->entries_.emplace(id, "active");
         ruvia::test_app a2;
-        a2.controllers<memory_session_controller>().bind_worker_state(s2).use<ruvia::session_middleware>(s2, ruvia::session_config{}).on_error([](ruvia::context& c, ruvia::http_error_view e) -> ruvia::task<ruvia::http_response> {
+        a2.routes(memory_session_routes).bind_worker_state(s2).use<ruvia::session_middleware>(s2, ruvia::session_config{}).on_error([](ruvia::context& c, ruvia::http_error_view e) -> ruvia::task<ruvia::http_response> {
             co_return c.text(c.exception() ? std::string_view("unexpected") : e.code(), {.status_ = e.status()});
         });
         const auto r = a2.dispatch(ruvia::test_request::post("/mem-session/stale").cookie("sid", id));
@@ -314,7 +320,7 @@ TEST(Ruvia, session_middleware_lifecycle_csrf_buffered_conflict_and_factory) {
         auto s3 = std::make_shared<memory_session_store>();
         std::size_t calls = 0;
         ruvia::test_app a3;
-        a3.controllers<memory_session_controller>().use(ruvia::session_middleware(ruvia::session_store_resolver([s3, &calls](ruvia::context&) -> ruvia::session_store& {
+        a3.routes(memory_session_routes).use(ruvia::session_middleware(ruvia::session_store_resolver([s3, &calls](ruvia::context&) -> ruvia::session_store& {
             ++calls;
             return *s3;
         }),
@@ -352,7 +358,7 @@ TEST(Ruvia, session_dictionary_semantics_and_startup_config_validation) {
         const std::string pay(256, 's');
         store->entries_.emplace(id, "{\"payload\":\"" + pay + "\"}");
         ruvia::test_app app;
-        app.controllers<memory_session_controller>().use<ruvia::session_middleware>(store, ruvia::session_config{});
+        app.routes(memory_session_routes).use<ruvia::session_middleware>(store, ruvia::session_config{});
         const auto rot = set_cookie_val(app.dispatch(ruvia::test_request::post("/mem-session/promote").cookie("sid", id)), "sid");
         ASSERT_TRUE(rot.has_value());
         const auto fetched = app.dispatch(ruvia::test_request::get("/mem-session/read").cookie("sid", *rot));
@@ -428,7 +434,7 @@ TEST(Ruvia, session_dictionary_semantics_and_startup_config_validation) {
         store->entries_.emplace(last_id, R"({"entry":"value"})");
         store->entries_.emplace(two_id, R"({"entry":"value","keep":"ok"})");
         ruvia::test_app app;
-        app.controllers<memory_session_controller>().use<ruvia::session_middleware>(store, ruvia::session_config{});
+        app.routes(memory_session_routes).use<ruvia::session_middleware>(store, ruvia::session_config{});
         EXPECT_EQ(app.dispatch(ruvia::test_request::post("/mem-session/remove-entry")).take_body(), "empty");
         EXPECT_EQ(app.dispatch(ruvia::test_request::post("/mem-session/remove-entry").cookie("sid", emp_id)).take_body(), "{}");
         const auto cl = app.dispatch(ruvia::test_request::post("/mem-session/remove-entry").cookie("sid", last_id));

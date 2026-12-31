@@ -28,7 +28,6 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_content_coding.h"
@@ -39,6 +38,7 @@
 #include "ruvia/http_response_stream.h"
 #include "ruvia/http_server.h"
 #include "ruvia/middleware.h"
+#include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
 #include "ruvia/worker_pool.h"
@@ -214,29 +214,9 @@ struct stream_early_respond_middleware final {
 };
 
 const auto stream_lane_observed = std::make_shared<stream_lane_observation>();
-[[maybe_unused]] const bool stream_lane_registered = [] {
-    ruvia::app().use_worker_state<std::shared_ptr<stream_lane_observation>>([] {
-        return stream_lane_observed;
-    });
-    return true;
-}();
 
-class stream_lane_routes final {
-    RUVIA_ROUTES_BEGIN(stream_lane_routes)
-    RUVIA_GET("/server-lazy-stream-output", output);
-    RUVIA_GET("/server-endless-stream", endless);
-    RUVIA_GET("/server-upstream-timeout-stream", upstream_timeout);
-    RUVIA_GET("/server-stream-then-read-body", stream_then_read_body);
-    RUVIA_GET("/server-uaf-head-stream", uaf_head_stream);
-    RUVIA_POST("/server-stream-early-respond", never_stream, stream_early_respond_middleware);
-    RUVIA_GET("/server-stream-plain", plain);
-    RUVIA_GET("/server-stream-length/:mode", length_stream);
-    RUVIA_GET("/server-stream-head-atomic", atomic_head);
-    RUVIA_GET("/server-stream-head-typed", typed_head);
-    RUVIA_GET("/server-stream-head-sse", sse_head);
-    RUVIA_GET("/server-stream-trailer-budget", trailer_budget);
-    RUVIA_ROUTES_END
-
+class stream_lane_controller final {
+public:
     ruvia::task<void> output(ruvia::stream_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<stream_lane_observation>>();
         auto head = c.stream_text();
@@ -423,6 +403,28 @@ class stream_lane_routes final {
         obs.uaf_route_done_.store(true);
     }
 };
+
+void stream_lane_routes(ruvia::routes& r) {
+    r.get("/server-lazy-stream-output", &stream_lane_controller::output);
+    r.get("/server-endless-stream", &stream_lane_controller::endless);
+    r.get("/server-upstream-timeout-stream", &stream_lane_controller::upstream_timeout);
+    r.get("/server-stream-then-read-body", &stream_lane_controller::stream_then_read_body);
+    r.get("/server-uaf-head-stream", &stream_lane_controller::uaf_head_stream);
+    r.post("/server-stream-early-respond", &stream_lane_controller::never_stream, stream_early_respond_middleware{});
+    r.get("/server-stream-plain", &stream_lane_controller::plain);
+    r.get("/server-stream-length/:mode", &stream_lane_controller::length_stream);
+    r.get("/server-stream-head-atomic", &stream_lane_controller::atomic_head);
+    r.get("/server-stream-head-typed", &stream_lane_controller::typed_head);
+    r.get("/server-stream-head-sse", &stream_lane_controller::sse_head);
+    r.get("/server-stream-trailer-budget", &stream_lane_controller::trailer_budget);
+}
+
+[[maybe_unused]] const bool stream_lane_registered = [] {
+    ruvia::app().use_worker_state<std::shared_ptr<stream_lane_observation>>([] {
+        return stream_lane_observed;
+    }).routes(stream_lane_routes);
+    return true;
+}();
 
 }  // namespace response_stream_test
 
@@ -631,14 +633,8 @@ void open_indexed_root() {
     indexed_root = std::make_unique<ruvia::static_root_snapshot>(transfer_dir(), ruvia::static_root_options{.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}, .resident_max_bytes_ = std::nullopt});
 }
 
-class file_transfer_routes final {
-    RUVIA_ROUTES_BEGIN(file_transfer_routes)
-    RUVIA_GET("/file-transfer/f/:name", direct_file);
-    RUVIA_GET("/file-transfer/i/:name", indexed_file);
-    RUVIA_GET("/file-transfer/text", text);
-    RUVIA_GET("/file-transfer/held/:name", held);
-    RUVIA_ROUTES_END
-
+class file_transfer_controller final {
+public:
     ruvia::task<ruvia::http_response> direct_file(ruvia::buffered_context& c) {
         const auto p = transfer_dir() / std::string(c.request().param("name").value_or(""));
         co_return co_await c.file({.path_ = p});
@@ -659,6 +655,18 @@ class file_transfer_routes final {
         co_return response;
     }
 };
+
+void file_transfer_routes(ruvia::routes& r) {
+    r.get("/file-transfer/f/:name", &file_transfer_controller::direct_file);
+    r.get("/file-transfer/i/:name", &file_transfer_controller::indexed_file);
+    r.get("/file-transfer/text", &file_transfer_controller::text);
+    r.get("/file-transfer/held/:name", &file_transfer_controller::held);
+}
+
+[[maybe_unused]] const bool file_transfer_registered = [] {
+    ruvia::app().routes(file_transfer_routes);
+    return true;
+}();
 
 struct parsed_response final {
     std::string status_{}, head_{}, body_{};
@@ -862,29 +870,9 @@ struct body_lane_observation final {
 };
 
 const auto body_lane_observed = std::make_shared<body_lane_observation>();
-[[maybe_unused]] const bool body_lane_registered = [] {
-    ruvia::app().use_worker_state<std::shared_ptr<body_lane_observation>>([] {
-        return body_lane_observed;
-    });
-    return true;
-}();
 
-class body_lane_routes final {
-    RUVIA_ROUTES_BEGIN(body_lane_routes)
-    RUVIA_POST("/server-lazy-body-read", read);
-    RUVIA_POST("/server-lazy-multipart-read", read_multipart);
-    RUVIA_POST("/server-multipart-reader", read_multipart_reader);
-    RUVIA_POST("/server-multipart-interrupted", read_interrupted_multipart);
-    RUVIA_POST("/server-buffered-interrupted", read_interrupted_buffered);
-    RUVIA_POST("/server-truncated-body-reread", reread_truncated);
-    RUVIA_POST("/server-small-chunk-body", read_small_chunks);
-    RUVIA_GET("/server-small-chunk-next", small_chunk_next);
-    RUVIA_POST("/server-pipelined-echo", pipelined_echo);
-    RUVIA_POST("/server-bounded-chunked-body", pipelined_echo, ruvia::body_limit<16>);
-    RUVIA_POST("/server-buffered-body/:operation", consume_buffered);
-    RUVIA_POST("/server-buffered-body-failure/:operation", fail_buffered);
-    RUVIA_ROUTES_END
-
+class body_lane_controller final {
+public:
     ruvia::task<ruvia::http_response> read_multipart_reader(ruvia::buffered_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<body_lane_observation>>();
         auto reader = c.multipart_stream();
@@ -1038,6 +1026,28 @@ class body_lane_routes final {
         co_return c.text(failed && r1 && r2 ? "failed" : "invalid-failure");
     }
 };
+
+void body_lane_routes(ruvia::routes& r) {
+    r.post("/server-lazy-body-read", &body_lane_controller::read);
+    r.post("/server-lazy-multipart-read", &body_lane_controller::read_multipart);
+    r.post("/server-multipart-reader", &body_lane_controller::read_multipart_reader);
+    r.post("/server-multipart-interrupted", &body_lane_controller::read_interrupted_multipart);
+    r.post("/server-buffered-interrupted", &body_lane_controller::read_interrupted_buffered);
+    r.post("/server-truncated-body-reread", &body_lane_controller::reread_truncated);
+    r.post("/server-small-chunk-body", &body_lane_controller::read_small_chunks);
+    r.get("/server-small-chunk-next", &body_lane_controller::small_chunk_next);
+    r.post("/server-pipelined-echo", &body_lane_controller::pipelined_echo);
+    r.post("/server-bounded-chunked-body", &body_lane_controller::pipelined_echo, ruvia::body_limit<16>{});
+    r.post("/server-buffered-body/:operation", &body_lane_controller::consume_buffered);
+    r.post("/server-buffered-body-failure/:operation", &body_lane_controller::fail_buffered);
+}
+
+[[maybe_unused]] const bool body_lane_registered = [] {
+    ruvia::app().use_worker_state<std::shared_ptr<body_lane_observation>>([] {
+        return body_lane_observed;
+    }).routes(body_lane_routes);
+    return true;
+}();
 
 void exercise_lazy_body_reads(std::string_view target, std::string_view body, std::string_view expected) {
     const auto resp = exchange_raw_request("POST " + std::string(target) + " HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n", body, "HTTP/1.1 103 ");

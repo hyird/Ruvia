@@ -1,0 +1,391 @@
+#include "ruvia/routes.h"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "capability/worker_state.h"
+#include "routing/rate_limit.h"
+#include "routing/route_table.h"
+#include "ruvia/app.h"
+#include "ruvia/borrowed_text.h"
+#include "ruvia/dispatch_configuration.h"
+#include "ruvia/function_ref.h"
+#include "ruvia/http_error.h"
+#include "ruvia/http_field_syntax.h"
+#include "ruvia/http_message.h"
+#include "ruvia/middleware.h"
+#include "ruvia/rate_limiting.h"
+#include "ruvia/router.h"
+#include "ruvia/test_app.h"
+#include "ruvia/url_encoding.h"
+
+namespace ruvia::detail {
+namespace {
+
+[[nodiscard]] std::size_t write_joined_route_path(char* destination, std::string_view prefix, std::string_view path) noexcept {
+    std::size_t length = 0;
+    if (!prefix.empty() && prefix != "/") {
+        if (prefix.front() != '/') {
+            destination[length++] = '/';
+        }
+        prefix.copy(destination + length, prefix.size());
+        length += prefix.size();
+        if (length > 1 && destination[length - 1] == '/') {
+            --length;
+        }
+    }
+    if (path.empty() || path == "/") {
+        if (length == 0) {
+            destination[length++] = '/';
+        }
+        return length;
+    }
+    if (path.front() == '/') {
+        path.remove_prefix(1);
+    }
+    destination[length++] = '/';
+    path.copy(destination + length, path.size());
+    return length + path.size();
+}
+
+template <typename handler_type>
+[[nodiscard]] scoped_fallback<handler_type> own_scoped_fallback(borrowed_text prefix, handler_type&& handler) {
+    return {.prefix_ = std::string(prefix.view()), .handler_ = own_callback(std::move(handler))};
+}
+
+template <typename handler_type>
+void insert_scoped_fallback(std::vector<scoped_fallback<handler_type>>& handlers, scoped_fallback<handler_type>&& registration) {
+    if (!registration.handler_) {
+        throw std::invalid_argument("fallback handler must not be null");
+    }
+    auto& prefix = registration.prefix_;
+    prefix.resize(normalize_fallback_prefix(prefix).size());
+    // Reverse canonical order puts every descendant before its ancestors.
+    const auto position = std::ranges::lower_bound(handlers, prefix, [](std::string_view left, std::string_view right) noexcept {
+        return compare_uri_paths(left, right) > 0;
+    }, &scoped_fallback<handler_type>::prefix_);
+    if (position != handlers.end() && uri_paths_equivalent(position->prefix_, prefix)) {
+        throw std::invalid_argument("duplicate fallback prefix");
+    }
+    handlers.insert(position, std::move(registration));
+}
+
+}  // namespace
+
+std::string join_route_group_path(std::string_view prefix, std::string_view path) {
+    if (prefix.empty() || prefix == "/") {
+        if (path.empty()) {
+            return "/";
+        }
+        if (path.front() == '/') {
+            return std::string(path);
+        }
+    }
+    std::string result(prefix.size() + path.size() + 2U, '\0');
+    result.resize(write_joined_route_path(result.data(), prefix, path));
+    return result;
+}
+
+std::string_view require_extended_connect_protocol(std::string_view protocol) {
+    if (protocol.empty()) {
+        throw std::invalid_argument("extended CONNECT protocol must not be empty");
+    }
+    if (!is_valid_http_header_name(protocol)) {
+        throw std::invalid_argument("CONNECT protocol must be an HTTP token");
+    }
+    if (http_ascii_equals_ignore_case(protocol, "websocket")) {
+        throw std::invalid_argument("websocket routes must use websocket()");
+    }
+    return protocol;
+}
+
+std::size_t route_collection::ensure_controller(controller_descriptor descriptor) {
+    for (std::size_t index = 0; index < controllers_.size(); ++index) {
+        if (controllers_[index].type_key_ == descriptor.type_key_) {
+            return index;
+        }
+    }
+    const auto slot = controllers_.size();
+    controllers_.push_back(descriptor);
+    return slot;
+}
+
+std::size_t route_collection::add_callable(callable_descriptor descriptor) {
+    const auto slot = callables_.size();
+    callables_.push_back(std::move(descriptor));
+    return slot;
+}
+
+void route_collection::append_route(staged_route route) {
+    if (!is_valid_http_method_token(route.method_)) {
+        throw std::invalid_argument("route method must be a valid HTTP token");
+    }
+    routes_.push_back(std::move(route));
+}
+
+void route_collection::merge_from(route_collection&& other) {
+    if (other.routes_.empty()) {
+        return;
+    }
+    std::vector<std::size_t> controller_remap;
+    controller_remap.reserve(other.controllers_.size());
+    for (const auto& ctrl : other.controllers_) {
+        controller_remap.push_back(ensure_controller(ctrl));
+    }
+    const auto callable_offset = callables_.size();
+    callables_.reserve(callable_offset + other.callables_.size());
+    for (auto& callable : other.callables_) {
+        callables_.push_back(std::move(callable));
+    }
+    routes_.reserve(routes_.size() + other.routes_.size());
+    for (auto& route : other.routes_) {
+        if (route.is_controller_) {
+            route.target_slot_ = controller_remap[route.target_slot_];
+        } else {
+            route.target_slot_ += callable_offset;
+        }
+        routes_.push_back(std::move(route));
+    }
+    other.clear();
+}
+
+void route_collection::clear() noexcept {
+    routes_.clear();
+    callables_.clear();
+    controllers_.clear();
+}
+
+controller_store::controller_store(const compiled_route_plan& plan, bool multi_worker) :
+    controller_store() {
+    const auto controller_list = plan.controllers();
+    const auto callable_list = plan.callables();
+    controllers_.reserve(controller_list.size());
+    for (const auto& descriptor : controller_list) {
+        controllers_.emplace_back(descriptor.create_(), descriptor.destroy_);
+    }
+    callable_ptrs_.reserve(callable_list.size());
+    owned_callables_.reserve(callable_list.size());
+    for (const auto& descriptor : callable_list) {
+        if (descriptor.multi_worker_safe()) {
+            auto& created = owned_callables_.emplace_back(descriptor.create_(descriptor.prototype_.get()), descriptor.destroy_);
+            callable_ptrs_.push_back(created.get());
+        } else {
+            if (multi_worker) {
+                throw std::invalid_argument("move-only route callables cannot be shared across multiple workers");
+            }
+            callable_ptrs_.push_back(descriptor.single_owner_.get());
+        }
+    }
+}
+
+void controller_store::reset() noexcept {
+    callable_ptrs_.clear();
+    retire_worker_instances(owned_callables_);
+    retire_worker_instances(controllers_);
+}
+
+controller_store::~controller_store() {
+    reset();
+}
+
+controller_store& controller_store::operator=(controller_store&& other) noexcept {
+    if (this != &other) {
+        reset();
+        controllers_ = std::move(other.controllers_);
+        owned_callables_ = std::move(other.owned_callables_);
+        callable_ptrs_ = std::move(other.callable_ptrs_);
+    }
+    return *this;
+}
+
+std::string_view normalize_fallback_prefix(std::string_view prefix) {
+    if (prefix.empty() || prefix.front() != '/') {
+        throw std::invalid_argument("fallback prefix must start with '/'");
+    }
+    if ((prefix.find('?') != std::string_view::npos) || !is_valid_http_origin_form_target(prefix)) {
+        throw std::invalid_argument("fallback prefix must be an origin-form path without query");
+    }
+    while (prefix.size() > 1 && prefix.back() == '/') {
+        prefix.remove_suffix(1);
+    }
+    if (prefix == "/") {
+        throw std::invalid_argument("fallback prefix must not be '/'; register app-wide without a prefix");
+    }
+    return prefix;
+}
+
+app_configuration::app_configuration() = default;
+
+void app_configuration::add_middleware(owned_middleware_descriptor&& descriptor) {
+    const auto& value = descriptor.descriptor_;
+    if (value.validated_model_type_key() != nullptr) {
+        throw std::invalid_argument("validator middleware binds to a route and cannot be app-wide");
+    }
+    if (value.request_body_limit() != 0) {
+        throw std::invalid_argument("body_limit binds to a route or group and cannot be app-wide");
+    }
+    middlewares_.push_back(std::move(descriptor));
+}
+
+void app_configuration::add_worker_state(worker_state_definition&& definition) {
+    for (const auto& existing : worker_states_) {
+        if (existing.type_key() == definition.type_key()) {
+            throw std::invalid_argument("worker state type is already registered");
+        }
+    }
+    worker_states_.push_back(std::move(definition));
+}
+
+void app_configuration::on_error(callback_registration<http_error_handler>&& handler) {
+    if (!handler) {
+        throw std::invalid_argument("error handler must not be null");
+    }
+    if (error_handler_) {
+        throw std::invalid_argument("duplicate app-wide error handler");
+    }
+    error_handler_ = std::move(handler);
+}
+
+callback_registration<http_error_handler> app_configuration::on_error(std::nullptr_t) noexcept {
+    return std::exchange(error_handler_, nullptr);
+}
+
+void app_configuration::on_error(scoped_fallback<http_error_handler>&& registration) {
+    insert_scoped_fallback(prefix_error_handlers_, std::move(registration));
+}
+
+void app_configuration::on_not_found(callback_registration<http_not_found_handler>&& handler) {
+    if (!handler) {
+        throw std::invalid_argument("not found handler must not be null");
+    }
+    if (not_found_handler_) {
+        throw std::invalid_argument("duplicate app-wide not found handler");
+    }
+    not_found_handler_ = std::move(handler);
+}
+
+callback_registration<http_not_found_handler> app_configuration::on_not_found(std::nullptr_t) noexcept {
+    return std::exchange(not_found_handler_, nullptr);
+}
+
+void app_configuration::on_not_found(scoped_fallback<http_not_found_handler>&& registration) {
+    insert_scoped_fallback(prefix_not_found_handlers_, std::move(registration));
+}
+
+void app_configuration::rate_limit(const rate_limit_config& config) {
+    validate_rate_limit_config(config);
+    rate_limit_ = config;
+}
+
+void app_configuration::rate_limit(std::nullptr_t) noexcept {
+    rate_limit_.reset();
+}
+
+}  // namespace ruvia::detail
+
+namespace ruvia {
+
+template <typename host_type>
+template <typename change_type>
+host_type& dispatch_configuration<host_type>::edit(change_type&& change) {
+    auto& host = static_cast<host_type&>(*this);
+    host.edit_configuration(function_ref<void(detail::app_configuration&)>(change));
+    return host;
+}
+
+template <typename host_type>
+void dispatch_configuration<host_type>::require_editable() {
+    (void)edit([](detail::app_configuration&) noexcept {});
+}
+
+template <typename host_type>
+host_type& dispatch_configuration<host_type>::add_middleware(detail::owned_middleware_descriptor descriptor) {
+    return edit([&descriptor](detail::app_configuration& configuration) {
+        configuration.add_middleware(std::move(descriptor));
+    });
+}
+
+template <typename host_type>
+host_type& dispatch_configuration<host_type>::add_worker_state(detail::worker_state_definition definition) {
+    return edit([&definition](detail::app_configuration& configuration) {
+        configuration.add_worker_state(std::move(definition));
+    });
+}
+
+template <typename host_type>
+host_type& dispatch_configuration<host_type>::on_error(http_error_handler handler) & {
+    auto owned = detail::own_callback(std::move(handler));
+    return edit([&owned](detail::app_configuration& configuration) {
+        configuration.on_error(std::move(owned));
+    });
+}
+
+template <typename host_type>
+host_type& dispatch_configuration<host_type>::on_not_found(http_not_found_handler handler) & {
+    auto owned = detail::own_callback(std::move(handler));
+    return edit([&owned](detail::app_configuration& configuration) {
+        configuration.on_not_found(std::move(owned));
+    });
+}
+
+template <typename host_type>
+host_type& dispatch_configuration<host_type>::clear_error_handler() & {
+    detail::callback_registration<http_error_handler> retired;
+    return edit([&retired](detail::app_configuration& configuration) {
+        retired = configuration.on_error(nullptr);
+    });
+}
+
+template <typename host_type>
+host_type& dispatch_configuration<host_type>::clear_not_found_handler() & {
+    detail::callback_registration<http_not_found_handler> retired;
+    return edit([&retired](detail::app_configuration& configuration) {
+        retired = configuration.on_not_found(nullptr);
+    });
+}
+
+template <typename host_type>
+host_type& dispatch_configuration<host_type>::on_error_at(scoped_error_handler_options options) & {
+    require_editable();
+    auto owned = detail::own_scoped_fallback(options.prefix_, std::move(options.handler_));
+    return edit([&owned](detail::app_configuration& configuration) {
+        configuration.on_error(std::move(owned));
+    });
+}
+
+template <typename host_type>
+host_type& dispatch_configuration<host_type>::on_not_found_at(scoped_not_found_handler_options options) & {
+    require_editable();
+    auto owned = detail::own_scoped_fallback(options.prefix_, std::move(options.handler_));
+    return edit([&owned](detail::app_configuration& configuration) {
+        configuration.on_not_found(std::move(owned));
+    });
+}
+
+template <typename host_type>
+host_type& dispatch_configuration<host_type>::set_rate_limit(rate_limit_config config) & {
+    return edit([&config](detail::app_configuration& configuration) {
+        configuration.rate_limit(config);
+    });
+}
+
+template <typename host_type>
+host_type& dispatch_configuration<host_type>::clear_rate_limit() & {
+    return edit([](detail::app_configuration& configuration) {
+        configuration.rate_limit(nullptr);
+    });
+}
+
+template class dispatch_configuration<application>;
+template class dispatch_configuration<test_app>;
+template class dispatch_configuration<::ruvia::router>;
+
+}  // namespace ruvia

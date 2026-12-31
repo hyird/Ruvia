@@ -3,13 +3,16 @@
 #include <utility>
 
 #include "request_stream_fixture.h"
-#include "ruvia/controller.h"
+#include "ruvia/app.h"
+#include "ruvia/http_server.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/model_binding.h"
 #include "ruvia/model_json.h"
 #include "ruvia/request_stream.h"
+#include "ruvia/routes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
+#include "ruvia/worker_pool.h"
 #include "ruvia/worker_signal.h"
 
 namespace public_router_test {
@@ -288,9 +291,9 @@ struct conditional_throw_copyable_middleware final {
 };
 
 template <typename m>
-concept mw_value_accepted = requires(ruvia::application& a, ruvia::router& r, ruvia::route_group<>& g, m&& v) { a.use(std::move(v)); a.use_at({.prefix_ = "/api"}, std::move(v)); r.use(std::move(v)); r.use_at({.prefix_ = "/api"}, std::move(v)); r.get("/api", std::move(v), &parameter); g.use(std::move(v)); g.get("/items", std::move(v), &parameter); r.group("/api", std::move(v)); r.group("/api", std::move(v), [](ruvia::route_group<>&) {}); g.group("/v1", std::move(v)); g.group("/v1", std::move(v), [](ruvia::route_group<>&) {}); };
+concept mw_value_accepted = requires(ruvia::application& a, ruvia::router& r, ruvia::route_group<>& g, m&& v) { a.use(std::move(v)); a.use_at({.prefix_ = "/api"}, std::move(v)); r.use(std::move(v)); r.use_at({.prefix_ = "/api"}, std::move(v)); r.get("/api", &parameter, std::move(v)); g.use(std::move(v)); g.get("/items", &parameter, std::move(v)); r.group("/api", std::move(v)); r.group("/api", std::move(v), [](ruvia::route_group<>&) {}); g.group("/v1", std::move(v)); g.group("/v1", std::move(v), [](ruvia::route_group<>&) {}); };
 template <typename m>
-concept any_mw_value_accepted = requires(ruvia::application& a, m&& v) { a.use(std::move(v)); } || requires(ruvia::router& r, m&& v) { r.use(std::move(v)); } || requires(ruvia::router& r, m&& v) { r.get("/api", std::move(v), &parameter); } || requires(ruvia::route_group<>& g, m&& v) { g.use(std::move(v)); } || requires(ruvia::route_group<>& g, m&& v) { g.get("/items", std::move(v), &parameter); } || requires(ruvia::router& r, m&& v) { r.group("/api", std::move(v)); } || requires(ruvia::route_group<>& g, m&& v) { g.group("/v1", std::move(v)); };
+concept any_mw_value_accepted = requires(ruvia::application& a, m&& v) { a.use(std::move(v)); } || requires(ruvia::router& r, m&& v) { r.use(std::move(v)); } || requires(ruvia::router& r, m&& v) { r.get("/api", &parameter, std::move(v)); } || requires(ruvia::route_group<>& g, m&& v) { g.use(std::move(v)); } || requires(ruvia::route_group<>& g, m&& v) { g.get("/items", &parameter, std::move(v)); } || requires(ruvia::router& r, m&& v) { r.group("/api", std::move(v)); } || requires(ruvia::route_group<>& g, m&& v) { g.group("/v1", std::move(v)); };
 static_assert(!any_mw_value_accepted<move_only_header_middleware> && mw_value_accepted<conditional_throw_copyable_middleware>);
 
 ruvia::task<void> run_live_route_predicates(asio::io_context& io, const ruvia::event_loop_ref& loop) {
@@ -303,12 +306,14 @@ ruvia::task<void> run_live_route_predicates(asio::io_context& io, const ruvia::e
         return c.text("admin");
     });
     group.get("/items/:id", &parameter);
-    routes.get("/:path", ruvia::where("path", [&subscription](std::string_view value) {
-        return value == subscription;
-    }),
+    routes.get(
+        "/:path",
         [](ruvia::buffered_context& c) {
         return c.text("subscription");
-    });
+    },
+        ruvia::where("path", [&subscription](std::string_view value) {
+        return value == subscription;
+    }));
     routes.freeze();
     co_await with_h1_server(io, loop, {.request_stream_ = [&routes](ruvia::request_stream& stream) {
         return routes.dispatch(stream);
@@ -351,10 +356,9 @@ ruvia::task<void> run_freeze_ambiguity_and_rollback(asio::io_context& io, const 
     EXPECT_THROW((void)ruvia::where("id", nullptr), std::invalid_argument);
     for (const auto path : {"/items", "/items/:other", "/items/:id/:id"}) {
         ruvia::router invalid(worker);
-        invalid.get(path, ruvia::where("id", [](std::string_view value) {
+        invalid.get(path, &parameter, ruvia::where("id", [](std::string_view value) {
             return value == "allowed";
-        }),
-            &parameter);
+        }));
         EXPECT_THROW(invalid.freeze(), std::invalid_argument) << path;
     }
     for (const auto other : {"/items/:second", "/%69tems/:first"}) {
@@ -400,13 +404,19 @@ ruvia::task<void> run_freeze_ambiguity_and_rollback(asio::io_context& io, const 
     retry_routes.use_worker_state<int>([fail_state] {
         return *fail_state ? throw std::runtime_error("worker state failed") : 7;
     });
-    retry_routes.get("/copyable", copyable_header_middleware{"preserved"}, [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+    retry_routes.get(
+        "/copyable",
+        [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         co_return c.text("ok");
-    });
-    retry_routes.get("/second", conditional_throw_copyable_middleware(fail_mw), [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+    },
+        copyable_header_middleware{"preserved"});
+    retry_routes.get(
+        "/second",
+        [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
         co_return c.text("second");
-    });
-    retry_routes.websocket("/retry", &echo_websocket, {.subprotocols_ = {"retry.v1"}, .require_subprotocol_ = true});
+    },
+        conditional_throw_copyable_middleware(fail_mw));
+    retry_routes.websocket("/retry", &echo_websocket, ruvia::websocket_route_config{.subprotocols_ = {"retry.v1"}, .require_subprotocol_ = true});
     EXPECT_THROW(retry_routes.freeze(), std::runtime_error);
     *fail_state = false;
     EXPECT_THROW(retry_routes.freeze(), std::runtime_error);
@@ -556,7 +566,7 @@ ruvia::task<void> run_upgrades(asio::io_context& io, const ruvia::event_loop_ref
     };
     room_route room;
     const auto& protos = room.config_;
-    routes.websocket("/ws/:room", marker, std::move(room), protos);
+    routes.websocket("/ws/:room", std::move(room), marker, protos);
     marker.tag_ = 'T';
     struct plain_route final {
         ruvia::http_tunnel_route_config config_{};
@@ -571,10 +581,10 @@ ruvia::task<void> run_upgrades(asio::io_context& io, const ruvia::event_loop_ref
     };
     plain_route tun_h;
     const auto& tun_opts = tun_h.config_;
-    routes.connect("echo.test:443", marker, std::move(tun_h), tun_opts);
+    routes.connect("echo.test:443", std::move(tun_h), marker, tun_opts);
     routes.group("/.well-known", upgrade_marker{calls, 'G'}, [&calls](auto& g) {
         g.group("/masque", upgrade_marker{calls, 'M'}, [&calls](auto& n) {
-            n.connect_protocol("connect-udp", "/udp/:host/:port/", upgrade_marker{calls, 'U'}, &echo_udp_route);
+            n.connect_protocol("connect-udp", "/udp/:host/:port/", &echo_udp_route, upgrade_marker{calls, 'U'});
         });
     });
     routes.freeze();
@@ -700,7 +710,7 @@ ruvia::task<void> run_connect_protocol_validation_and_body_quota_accounting(asio
     {
         ruvia::router plain(loop.worker());
         const ruvia::http_tunnel_route_config datagrams{.datagrams_ = true};
-        plain.connect("echo.test:443", scoped_header{}, noop_tunnel, datagrams);
+        plain.connect("echo.test:443", noop_tunnel, scoped_header{}, datagrams);
         EXPECT_THROW(plain.freeze(), std::invalid_argument);
     }
     auto grp = routes.group("/g");
@@ -885,12 +895,6 @@ namespace standalone_router_test {
 RUVIA_MODEL(patch_item_input, RUVIA_REQUIRED_FIELD(title, ruvia::model_string, RUVIA_MIN_CHARS(2, "title requires at least 2 codepoints"), RUVIA_MAX_BYTES(32, "title exceeds byte ceiling")), RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<ruvia::model_string>));
 class public_surface_controller final {
 public:
-    RUVIA_CONTROLLER_GROUP("/public-api-surface")
-    RUVIA_ROUTES_BEGIN(public_surface_controller)
-    RUVIA_GET("/ping", ping);
-    RUVIA_GET("/proxy", proxy);
-    RUVIA_ROUTES_END
-private:
     ruvia::task<ruvia::http_response> ping(ruvia::buffered_context& c) {
         co_return c.text(ruvia::static_text("standalone-pong"));
     }
@@ -899,20 +903,26 @@ private:
         co_return c.text(co_await request_stream_test::read_response_text(up));
     }
 };
+inline void public_surface_routes(ruvia::routes& r) {
+    auto api = r.group("/public-api-surface");
+    api.get("/ping", &public_surface_controller::ping);
+    api.get("/proxy", &public_surface_controller::proxy);
+}
+
 class error_503_controller final {
 public:
-    RUVIA_CONTROLLER_GROUP("/err503")
-    RUVIA_ROUTES_BEGIN(error_503_controller)
-    RUVIA_GET("/blocking", trigger);
-    RUVIA_GET("/buffer", trigger);
-    RUVIA_ROUTES_END
-private:
     ruvia::task<ruvia::http_response> trigger(ruvia::buffered_context&) {
         throw std::runtime_error("trigger");
         co_return ruvia::http_response{};
     }
 };
-ruvia::task<std::string> check_macro_on_router(ruvia::http_client* client) {
+inline void error_503_routes(ruvia::routes& r) {
+    auto api = r.group("/err503");
+    api.get("/blocking", &error_503_controller::trigger);
+    api.get("/buffer", &error_503_controller::trigger);
+}
+
+ruvia::task<std::string> check_controller_on_router(ruvia::http_client* client) {
     auto resp = ruvia::http_client_test::unwrap_client(co_await client->executor("upstream").get("/public-api-surface/ping").send());
     auto text = co_await request_stream_test::read_response_text(resp);
     auto typed = ruvia::http_client_test::unwrap_client(co_await client->executor("upstream").get("/typed?title=received").send());
@@ -935,11 +945,11 @@ ruvia::task<ruvia::http_response> handle_wrong_model(ruvia::buffered_context& c,
 ruvia::task<ruvia::http_response> handle_combined(ruvia::buffered_context& c, const group_order_input& o, const group_other_model& q) {
     co_return c.text(std::string(o.get<"sku">().view()) + ":" + std::to_string(o.get<"quantity">()) + ":" + std::string(q.get<"tag">().view()));
 }
-ruvia::task<ruvia::http_response> handle_swapped(ruvia::buffered_context& c, const group_other_model&, const group_order_input&) {
-    co_return c.text("swapped");
+ruvia::task<ruvia::http_response> handle_swapped(ruvia::buffered_context& c, const group_other_model& q, const group_order_input& o) {
+    co_return c.text(std::string(q.get<"tag">().view()) + ":" + std::string(o.get<"sku">().view()) + ":" + std::to_string(o.get<"quantity">()));
 }
 
-using order_route_group = ruvia::route_group<group_order_input>;
+using order_route_group = decltype(std::declval<ruvia::router&>().group<ruvia::json_body<group_order_input>>("/v1"));
 using valid_order_cb = void (*)(order_route_group&);
 using wrong_order_cb = void (*)(ruvia::route_group<group_other_model>&);
 using plain_cb = void (*)(ruvia::route_group<>&);
@@ -947,7 +957,7 @@ using plain_cb = void (*)(ruvia::route_group<>&);
 template <typename fn>
 concept order_websocket = requires(order_route_group& group, fn&& handler) { group.websocket("/ws", std::forward<fn>(handler)); };
 template <typename fn>
-concept order_tunnel = requires(order_route_group& group, fn&& handler) { group.connect("echo.test:443", public_router_test::scoped_header{}, std::forward<fn>(handler), ruvia::http_tunnel_route_config{}); };
+concept order_tunnel = requires(order_route_group& group, fn&& handler) { group.connect("echo.test:443", std::forward<fn>(handler), public_router_test::scoped_header{}, ruvia::http_tunnel_route_config{}); };
 
 using order_ws_handler = ruvia::task<void>(ruvia::upgraded_context&, ruvia::websocket&, const group_order_input&);
 static_assert(order_websocket<order_ws_handler*> && order_websocket<ruvia::move_only_function<order_ws_handler>>);
@@ -957,23 +967,33 @@ static_assert(order_tunnel<decltype(&public_router_test::echo_tunnel_route)>);
 static_assert(!order_tunnel<ruvia::task<void> (*)(ruvia::upgraded_context&, const ruvia::http_tunnel&)>);
 
 template <typename g, typename fn>
+concept g_get = requires(g&& x, fn&& f) { std::forward<g>(x).get("/o", std::forward<fn>(f)); };
+template <typename g, typename fn>
 concept g_post = requires(g&& x, fn&& f) { std::forward<g>(x).post("/o", std::forward<fn>(f)); };
+template <typename g, typename fn>
+concept g_del = requires(g&& x, fn&& f) { std::forward<g>(x).del("/o", std::forward<fn>(f)); };
 template <typename g, typename mod, typename fn>
 concept g_post_mod = requires(g&& x, fn&& f) { std::forward<g>(x).template post<mod>("/o", std::forward<fn>(f)); };
 template <typename r, typename mod, typename cb>
 concept r_typed_grp = requires(r&& x, cb&& c) { std::forward<r>(x).template group<mod>("/v1", std::forward<cb>(c)); };
 template <typename g>
-concept g_all_ops = requires(g&& x) { std::forward<g>(x).get("/a", &public_router_test::parameter); std::forward<g>(x).post("/o", &public_router_test::parameter); std::forward<g>(x).websocket("/ws", public_router_test::scoped_header{}, &public_router_test::echo_websocket); std::forward<g>(x).connect("echo.test:443", public_router_test::scoped_header{}, &public_router_test::echo_tunnel_route); std::forward<g>(x).group("/sub", plain_cb{}); };
+concept g_all_ops = requires(g&& x) { std::forward<g>(x).get("/a", &public_router_test::parameter); std::forward<g>(x).post("/o", &public_router_test::parameter); std::forward<g>(x).websocket("/ws", &public_router_test::echo_websocket, public_router_test::scoped_header{}); std::forward<g>(x).connect("echo.test:443", &public_router_test::echo_tunnel_route, public_router_test::scoped_header{}); std::forward<g>(x).group("/sub", plain_cb{}); };
 template <typename g>
 concept g_any_op = requires(g&& x) { std::forward<g>(x).get("/a", &public_router_test::parameter); } || requires(g&& x) { std::forward<g>(x).post("/o", &public_router_test::parameter); } || requires(g&& x) { std::forward<g>(x).websocket("/ws", &public_router_test::echo_websocket); } || requires(g&& x) { std::forward<g>(x).connect("echo.test:443", &public_router_test::echo_tunnel_route); } || requires(g&& x) { std::forward<g>(x).group("/sub"); };
 template <typename r>
-concept r_upgrade_mw = requires(r&& x) { std::forward<r>(x).websocket("/ws", public_router_test::scoped_header{}, &public_router_test::echo_websocket); std::forward<r>(x).connect("echo.test:443", public_router_test::scoped_header{}, &public_router_test::echo_tunnel_route); std::forward<r>(x).connect_protocol("connect-udp", "/udp", public_router_test::scoped_header{}, &public_router_test::echo_udp_route); };
+concept r_upgrade_mw = requires(r&& x) { std::forward<r>(x).websocket("/ws", &public_router_test::echo_websocket, public_router_test::scoped_header{}); std::forward<r>(x).connect("echo.test:443", &public_router_test::echo_tunnel_route, public_router_test::scoped_header{}); std::forward<r>(x).connect_protocol("connect-udp", "/udp", &public_router_test::echo_udp_route, public_router_test::scoped_header{}); };
 template <typename r>
-concept r_any_upgrade_mw = requires(r&& x) { std::forward<r>(x).websocket("/ws", public_router_test::scoped_header{}, &public_router_test::echo_websocket); } || requires(r&& x) { std::forward<r>(x).connect("echo.test:443", public_router_test::scoped_header{}, &public_router_test::echo_tunnel_route); } || requires(r&& x) { std::forward<r>(x).connect_protocol("connect-udp", "/udp", public_router_test::scoped_header{}, &public_router_test::echo_udp_route); };
+concept r_any_upgrade_mw = requires(r&& x) { std::forward<r>(x).websocket("/ws", &public_router_test::echo_websocket, public_router_test::scoped_header{}); } || requires(r&& x) { std::forward<r>(x).connect("echo.test:443", &public_router_test::echo_tunnel_route, public_router_test::scoped_header{}); } || requires(r&& x) { std::forward<r>(x).connect_protocol("connect-udp", "/udp", &public_router_test::echo_udp_route, public_router_test::scoped_header{}); };
 
-static_assert(std::same_as<decltype(std::declval<ruvia::router&>().group<ruvia::json_body<group_order_input>>("/v1")), order_route_group>);
+// Auto JSON body binding: unambiguous single unbound JSON model on POST/PUT/PATCH succeeds;
+// GET/DELETE, 2+ unbound models, or second body model under an already body-bound group are rejected.
+static_assert(g_post<ruvia::routes&, decltype(&handle_order)>);
+static_assert(!g_get<ruvia::routes&, decltype(&handle_order)>);
+static_assert(!g_del<ruvia::routes&, decltype(&handle_order)>);
+static_assert(!g_post<ruvia::routes&, decltype(&handle_combined)>);
 static_assert(g_post<order_route_group&, decltype(&handle_order)> && g_post<order_route_group&, decltype(&public_router_test::parameter)> && !g_post<order_route_group&, decltype(&handle_wrong_model)>);
-static_assert(g_post_mod<order_route_group&, ruvia::query_model<group_other_model>, decltype(&handle_combined)> && !g_post_mod<order_route_group&, ruvia::query_model<group_other_model>, decltype(&handle_swapped)>);
+// Explicit models support subset & any-order injection.
+static_assert(g_post_mod<order_route_group&, ruvia::query_model<group_other_model>, decltype(&handle_combined)> && g_post_mod<order_route_group&, ruvia::query_model<group_other_model>, decltype(&handle_swapped)>);
 static_assert(r_typed_grp<ruvia::router&, ruvia::json_body<group_order_input>, valid_order_cb> && !r_typed_grp<ruvia::router&, ruvia::json_body<group_order_input>, wrong_order_cb> && !r_typed_grp<ruvia::router, ruvia::json_body<group_order_input>, valid_order_cb>);
 static_assert(g_all_ops<ruvia::route_group<>&> && !g_any_op<ruvia::route_group<>> && r_upgrade_mw<ruvia::router&> && !r_any_upgrade_mw<ruvia::router>);
 
@@ -983,11 +1003,13 @@ ruvia::task<void> run_group_level_models(asio::io_context& io, const ruvia::even
         static_assert(std::same_as<decltype(g), order_route_group&>);
         g.post("/orders", &handle_order);
         g.template post<ruvia::query_model<group_other_model>>("/combined", &handle_combined);
+        g.template post<ruvia::query_model<group_other_model>>("/swapped", &handle_swapped);
     });
     auto v2 = routes.group<ruvia::json_body<group_order_input>>("/v2");
     v2.post("/orders", [](ruvia::buffered_context& c, const group_order_input& in) -> ruvia::task<ruvia::http_response> {
         co_return c.text("v2:" + std::string(in.get<"sku">().view()) + ":" + std::to_string(in.get<"quantity">()));
     });
+    routes.post("/auto-order", &handle_order);
     routes.freeze();
     co_await request_stream_test::with_h1_server(io, loop, {.request_stream_ = [&](ruvia::request_stream& s) {
         return routes.dispatch(s);
@@ -1001,7 +1023,10 @@ ruvia::task<void> run_group_level_models(asio::io_context& io, const ruvia::even
         for (const auto& tc : std::array{
                  pc{"/v1/orders", "application/json", R"({"sku":"bk-9","quantity":3})", "bk-9:3", ruvia::http_status::ok, true},
                  pc{"/v1/combined?tag=rush", "application/json", R"({"sku":"bk-9","quantity":5})", "bk-9:5:rush", ruvia::http_status::ok, true},
+                 pc{"/v1/swapped?tag=rush", "application/json", R"({"sku":"bk-9","quantity":5})", "rush:bk-9:5", ruvia::http_status::ok, true},
                  pc{"/v2/orders", "application/json", R"({"sku":"item-42","quantity":7})", "v2:item-42:7", ruvia::http_status::ok, true},
+                 pc{"/auto-order", "application/json", R"({"sku":"auto-1","quantity":9})", "auto-1:9", ruvia::http_status::ok, true},
+                 pc{"/auto-order", "text/plain", R"({"sku":"auto-1","quantity":9})", "", ruvia::http_status::unsupported_media_type, false},
                  pc{"/v1/orders", "application/json", R"({"sku":"x","quantity":1})", "validation_failed", ruvia::http_status::bad_request, false},
                  pc{"/v2/orders", "text/plain", R"({"sku":"item-42","quantity":7})", "", ruvia::http_status::unsupported_media_type, false},
              }) {
@@ -1044,10 +1069,10 @@ TEST(Ruvia, router_rejections_and_ignored_upgrade_match_application_semantics) {
     request_stream_test::run_io_loop<&public_router_test::run_rejections_and_ignored_upgrade>();
 }
 
-TEST(Ruvia, standalone_router_mounts_macro_controllers_and_test_app_exposes_worker_loop) {
+TEST(Ruvia, standalone_router_mounts_routes_and_test_app_exposes_worker_loop) {
     using namespace standalone_router_test;
     ruvia::test::standalone_server_runner server([](ruvia::router& r) {
-        r.controllers<public_surface_controller>();
+        r.routes(public_surface_routes);
         r.get("/backend", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
             co_return c.text("from-standalone-router");
         });
@@ -1059,11 +1084,11 @@ TEST(Ruvia, standalone_router_mounts_macro_controllers_and_test_app_exposes_work
     EXPECT_TRUE(app.loop().valid() && app.worker().valid());
     const std::string base_url = "http://127.0.0.1:" + std::to_string(server.endpoint().port());
     ruvia::http_client up(app.loop(), {.alias_ = "upstream", .base_url_ = base_url, .tls_ = {.mode_ = ruvia::http_client_tls_mode::disabled}});
-    app.controllers<public_surface_controller>().install(ruvia::bind_http_client("upstream", up));
+    app.routes(public_surface_routes).install(ruvia::bind_http_client("upstream", up));
     const auto ping = app.dispatch(ruvia::test_request::get("/public-api-surface/ping"));
     const auto proxy = app.dispatch(ruvia::test_request::get("/public-api-surface/proxy"));
     EXPECT_TRUE(ping.status() == ruvia::http_status::ok && ping.body() == "standalone-pong" && proxy.status() == ruvia::http_status::ok && proxy.body() == "from-standalone-router");
-    auto sub = app.loop().submit(check_macro_on_router(&up)).take_value();
+    auto sub = app.loop().submit(check_controller_on_router(&up)).take_value();
     while (!sub.ready()) {
         (void)app.dispatch(ruvia::test_request::get("/public-api-surface/ping"));
     }
@@ -1072,7 +1097,7 @@ TEST(Ruvia, standalone_router_mounts_macro_controllers_and_test_app_exposes_work
 
 TEST(Ruvia, router_on_error_maps_blocking_and_inbound_buffer_exceptions_to_503) {
     ruvia::test_app app;
-    app.controllers<standalone_router_test::error_503_controller>().on_error([](ruvia::context& c, ruvia::http_error_view) -> ruvia::task<ruvia::http_response> {
+    app.routes(standalone_router_test::error_503_routes).on_error([](ruvia::context& c, ruvia::http_error_view) -> ruvia::task<ruvia::http_response> {
         if (c.request().path() == "/err503/blocking") {
             ruvia::stop_source stopped;
             stopped.request_stop();
@@ -1085,4 +1110,131 @@ TEST(Ruvia, router_on_error_maps_blocking_and_inbound_buffer_exceptions_to_503) 
         const auto r = app.dispatch(ruvia::test_request::get(path));
         EXPECT_TRUE(r.status() == ruvia::http_status::service_unavailable && r.body().find(code) != std::string_view::npos && r.body().find("error_handler_failed") == std::string_view::npos);
     }
+}
+
+namespace controller_lifecycle_test {
+std::atomic<int> g_constructed{0};
+std::atomic<int> g_destroyed{0};
+std::atomic<int> g_destroy_thread_mismatches{0};
+
+class tracked_controller final {
+public:
+    tracked_controller() :
+        owner_thread_(std::this_thread::get_id()) {
+        g_constructed.fetch_add(1, std::memory_order_relaxed);
+    }
+    ~tracked_controller() {
+        if (std::this_thread::get_id() != owner_thread_) {
+            g_destroy_thread_mismatches.fetch_add(1, std::memory_order_relaxed);
+        }
+        g_destroyed.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    ruvia::task<ruvia::http_response> ping_a(ruvia::buffered_context& c) {
+        ++hits_;
+        co_return c.text(std::to_string(reinterpret_cast<std::uintptr_t>(this)) + ":" + std::to_string(hits_));
+    }
+    ruvia::task<ruvia::http_response> ping_b(ruvia::buffered_context& c) {
+        ++hits_;
+        co_return c.text(std::to_string(reinterpret_cast<std::uintptr_t>(this)) + ":" + std::to_string(hits_));
+    }
+
+private:
+    std::thread::id owner_thread_;
+    int hits_{0};
+};
+
+inline void tracked_routes(ruvia::routes& r) {
+    auto g1 = r.group("/g1");
+    g1.get("/a", &tracked_controller::ping_a);
+    auto g2 = r.group("/g2");
+    g2.get("/b", &tracked_controller::ping_b);
+}
+}  // namespace controller_lifecycle_test
+
+TEST(Ruvia, controller_instances_are_shared_within_host_worker_and_isolated_across_hosts_and_workers) {
+    using namespace controller_lifecycle_test;
+    g_constructed.store(0);
+    g_destroyed.store(0);
+    g_destroy_thread_mismatches.store(0);
+
+    {
+        ruvia::test_app host_a;
+        ruvia::test_app host_b;
+        host_a.routes(tracked_routes);
+        host_b.routes(tracked_routes);
+        const auto a1 = host_a.dispatch(ruvia::test_request::get("/g1/a"));
+        const auto a2 = host_a.dispatch(ruvia::test_request::get("/g2/b"));
+        const auto b1 = host_b.dispatch(ruvia::test_request::get("/g1/a"));
+        const auto parse_addr = [](std::string_view s) {
+            return s.substr(0, s.find(':'));
+        };
+        const auto parse_hits = [](std::string_view s) {
+            return s.substr(s.find(':') + 1);
+        };
+        EXPECT_EQ(a1.status(), ruvia::http_status::ok);
+        EXPECT_EQ(a2.status(), ruvia::http_status::ok);
+        EXPECT_EQ(b1.status(), ruvia::http_status::ok);
+        EXPECT_EQ(parse_addr(a1.body()), parse_addr(a2.body()));
+        EXPECT_EQ(parse_hits(a1.body()), "1");
+        EXPECT_EQ(parse_hits(a2.body()), "2");
+        EXPECT_NE(parse_addr(a1.body()), parse_addr(b1.body()));
+        EXPECT_EQ(parse_hits(b1.body()), "1");
+        EXPECT_EQ(g_constructed.load(), 2);
+    }
+    EXPECT_EQ(g_destroyed.load(), 2);
+    EXPECT_EQ(g_destroy_thread_mismatches.load(), 0);
+
+    // Multi-worker http_server_group instantiates one controller per worker thread and destroys on the same worker thread.
+    g_constructed.store(0);
+    g_destroyed.store(0);
+    g_destroy_thread_mismatches.store(0);
+    {
+        ruvia::worker_pool pool({.loop_count_ = 2});
+        pool.start();
+        asio::io_context probe_io;
+        ruvia::test::tcp_port_reservation port(probe_io);
+        const auto loop0 = pool.loop(0);
+        std::array loops{loop0, pool.loop(1)};
+        ruvia::http_server_group group(loops);
+        group.routes(tracked_routes);
+        group.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port()}});
+        loop0.submit(group.start(loop0.worker())).take_value().take_value();
+        const auto raw = ruvia::test::exchange(probe_io, port.endpoint(), "GET /g1/a HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        EXPECT_NE(raw.find("200 OK"), std::string::npos);
+        EXPECT_EQ(g_constructed.load(), 2);
+        loop0.submit(group.shutdown(loop0.worker())).take_value().take_value();
+        pool.request_stop();
+        pool.join();
+    }
+    EXPECT_EQ(g_destroyed.load(), 2);
+    EXPECT_EQ(g_destroy_thread_mismatches.load(), 0);
+
+    // Standalone http_server::routes(fn) dispatches directly and rejects mixing with custom request_stream_.
+    ruvia::test::run_on_loop([](const ruvia::event_loop_ref& loop) -> ruvia::task<void> {
+        asio::io_context probe_io;
+        ruvia::test::tcp_port_reservation port(probe_io);
+        ruvia::http_server bad_server(loop, {.request_stream_ = [](ruvia::request_stream&) -> ruvia::task<void> {
+            co_return;
+        }});
+        bad_server.routes(tracked_routes);
+        EXPECT_THROW(co_await bad_server.start(), std::logic_error);
+
+        ruvia::http_server server(loop);
+        server.routes(tracked_routes);
+        server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port()}});
+        co_await server.start();
+        const std::string origin = "http://127.0.0.1:" + std::to_string(port.endpoint().port());
+        ruvia::http_client client(loop, ruvia::http_client_config{.base_url_ = origin, .versions_ = {.http2_ = false}});
+        auto r1 = ruvia::http_client_test::unwrap_client(co_await client.executor().get("/g1/a").send());
+        auto r2 = ruvia::http_client_test::unwrap_client(co_await client.executor().get("/g2/b").send());
+        const auto b1 = co_await request_stream_test::read_response_text(r1);
+        const auto b2 = co_await request_stream_test::read_response_text(r2);
+        EXPECT_EQ(r1.status(), ruvia::http_status::ok);
+        EXPECT_EQ(r2.status(), ruvia::http_status::ok);
+        EXPECT_EQ(b1.substr(0, b1.find(':')), b2.substr(0, b2.find(':')));
+        EXPECT_EQ(b2.substr(b2.find(':') + 1), "2");
+        co_await client.shutdown();
+        co_await server.shutdown();
+    });
 }

@@ -14,7 +14,6 @@
 #include "routing/rate_limit.h"
 #include "routing/route_table.h"
 #include "ruvia/app.h"
-#include "ruvia/controller.h"
 #include "ruvia/http_server.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/stop_token.h"
@@ -118,16 +117,13 @@ private:
 };
 
 task<void> enable_runtime_routes(worker_ref caller, detail::app_runtime_graph& runtime, detail::prepared_routes& candidate) {
+    const auto worker_count = runtime.workers_.size();
+    const bool multi_worker = worker_count > 1U;
     return detail::run_worker_control_round(
-        std::move(caller), runtime.workers_.size(),
-        [&runtime, &candidate](std::size_t index) noexcept {
-        auto& binding = candidate.bindings_[index];
+        std::move(caller), worker_count,
+        [&runtime, &candidate, multi_worker](std::size_t index) {
         auto& worker = runtime.workers_[index];
-        if (binding.limiter_) {
-            worker.runtime_->adopt_route_rate_limiter(*binding.limiter_);
-        }
-        std::swap(worker.controllers_, binding.controllers_);
-        worker.routes_->swap(*binding.routes_);
+        worker.runtime_->adopt_runtime_routes(*runtime.route_plan_, multi_worker, candidate.needs_route_rate_limiter_, candidate.rate_limit_capacity_);
     },
         [&runtime](std::size_t index, move_only_function<void()> command) noexcept {
         return runtime.workers_[index].runtime_->runtime().post_control(std::move(command));
@@ -212,7 +208,7 @@ private:
             }
             result.listeners_.sessions_ = detail::prepare_listener_sessions(entries, validation.worker_count_, observe_client_hello);
             if (needs_routes && std::ranges::any_of(entries, detail::listener_uses_routes, &detail::listener_entry::definition_)) {
-                result.routes_.emplace(detail::prepare_routes(state->config_.configuration_, validation.worker_count_, detail::route_preparation::first_listener));
+                result.routes_.emplace(detail::prepare_routes(state->config_.routes_, state->config_.configuration_, validation.worker_count_, detail::route_preparation::first_listener));
             }
             return result;
         };

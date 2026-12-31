@@ -23,12 +23,12 @@
 #include "ruvia/app.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/middleware.h"
+#include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "support/http2_hpack_fixture.h"
 #include "worker_task_fixture.h"
@@ -72,22 +72,6 @@ ruvia::task<ruvia::http_response> answer_rejected_expectation(ruvia::context& c,
 
 class connect_routes final {
 public:
-    RUVIA_ROUTES_BEGIN(connect_routes)
-    const ruvia::http_tunnel_route_config options{.peer_transport_fin_timeout_ = 40ms};
-    RUVIA_CONNECT("target.test:443", echo, options);
-    RUVIA_CONNECT_PROTOCOL("test-tunnel", "/udp/:host/:port", echo, {});
-    RUVIA_CONNECT_PROTOCOL("slow-tunnel", "/slow-tunnel", slow_tunnel, {});
-    const ruvia::http_tunnel_route_config cap_opts{.datagrams_ = true};
-    RUVIA_CONNECT_PROTOCOL("capsule-tunnel", "/capsules", capsules, cap_opts);
-    RUVIA_POST("/slow-upload", slow_upload);
-    RUVIA_GET("/after", after);
-    RUVIA_POST("/expect-rejected", expect_rejected);
-    RUVIA_GET_WS("/late-fin-websocket", late_fin_websocket, {}, hold_off_mw);
-    RUVIA_GET("/prio-idle", prio_idle);
-    RUVIA_GET("/push-parent-cancel", push_parent_cancel);
-    RUVIA_GET("/pushed-buffered-cancel", pushed_buffered_cancel);
-    RUVIA_ROUTES_END
-
     ruvia::task<void> echo(ruvia::upgraded_context& c, ruvia::http_tunnel& t) {
         auto& o = *c.worker_state<std::shared_ptr<connect_obs>>();
         if (o.return_early_) {
@@ -163,6 +147,25 @@ public:
         co_return c.text("pushed-body");
     }
 };
+
+[[maybe_unused]] const bool connect_routes_reg = [] {
+    ruvia::app().routes([](ruvia::routes& r) {
+        const ruvia::http_tunnel_route_config options{.peer_transport_fin_timeout_ = 40ms};
+        r.connect("target.test:443", &connect_routes::echo, options);
+        r.connect_protocol("test-tunnel", "/udp/:host/:port", &connect_routes::echo);
+        r.connect_protocol("slow-tunnel", "/slow-tunnel", &connect_routes::slow_tunnel);
+        const ruvia::http_tunnel_route_config cap_opts{.datagrams_ = true};
+        r.connect_protocol("capsule-tunnel", "/capsules", &connect_routes::capsules, cap_opts);
+        r.post("/slow-upload", &connect_routes::slow_upload);
+        r.get("/after", &connect_routes::after);
+        r.post("/expect-rejected", &connect_routes::expect_rejected);
+        r.websocket("/late-fin-websocket", &connect_routes::late_fin_websocket, hold_off_mw{});
+        r.get("/prio-idle", &connect_routes::prio_idle);
+        r.get("/push-parent-cancel", &connect_routes::push_parent_cancel);
+        r.get("/pushed-buffered-cancel", &connect_routes::pushed_buffered_cancel);
+    });
+    return true;
+}();
 
 void check_io(std::error_code ec) {
     if (ec) {

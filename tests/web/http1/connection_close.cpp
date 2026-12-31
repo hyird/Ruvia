@@ -18,8 +18,8 @@
 
 #include "http_server_fixture.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/router.h"
+#include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 
 namespace connection_close_test {
@@ -31,13 +31,7 @@ constexpr auto idle_timeout = 300ms;
 constexpr std::size_t large_response_bytes = std::size_t{4} * 1024 * 1024;
 
 class connection_close_routes final {
-    RUVIA_ROUTES_BEGIN(connection_close_routes)
-    RUVIA_GET("/close/item", item);
-    RUVIA_POST("/close/large", large);
-    RUVIA_GET_WS("/close/ws", ws_close, {});
-    RUVIA_GET_WS("/close/ws-read", ws_read, {});
-    RUVIA_ROUTES_END
-
+public:
     ruvia::task<ruvia::http_response> item(ruvia::buffered_context& c) {
         co_return c.text("item");
     }
@@ -73,7 +67,12 @@ TEST(Ruvia, server_closes_connections_gracefully) {
 
     ruvia::test::standalone_server_runner server(
         [](ruvia::router& routes) {
-        routes.controllers<connection_close_routes>();
+        routes.routes([](ruvia::routes& r) {
+            r.get("/close/item", &connection_close_routes::item);
+            r.post("/close/large", &connection_close_routes::large);
+            r.websocket("/close/ws", &connection_close_routes::ws_close);
+            r.websocket("/close/ws-read", &connection_close_routes::ws_read);
+        });
     },
         {.server_ = {.idle_timeout_ = idle_timeout, .connection_scan_interval_ = 5ms}, .listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = plain_ep.port(), .https_ = {.port_ = tls_ep.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}}}}}});
 

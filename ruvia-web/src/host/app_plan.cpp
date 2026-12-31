@@ -69,7 +69,7 @@ struct application_plan final {
             .plan_ = config.capability_extensions_.compile(),
             .worker_states_ = config.configuration_.worker_states(),
         },
-        .routes_ = prepare_routes(config.configuration_, config.options_.worker_count_, routed ? route_preparation::startup : route_preparation::disabled),
+        .routes_ = prepare_routes(config.routes_, config.configuration_, config.options_.worker_count_, routed ? route_preparation::startup : route_preparation::disabled),
     };
 }
 
@@ -86,9 +86,11 @@ std::unique_ptr<app_runtime_graph> prepare_application_runtime(application& owne
         runtime->blocking_pool_ = std::make_unique<blocking_pool>(*config.blocking_pool_);
     }
     const auto& validated_configuration = plan.server_;
-    const auto worker_count = plan.routes_.bindings_.size();
+    const auto worker_count = config.options_.worker_count_;
+    const bool multi_worker = worker_count > 1U;
     runtime->tls_key_origin_ = validated_configuration.tls_key_origin();
     runtime->route_plan_ = std::move(plan.routes_.plan_);
+    const auto& compiled_plan = *runtime->route_plan_;
 #if defined(RUVIA_ENABLE_HTTP3)
     if (config.listeners_.http3_slot_count() > 0) {
         runtime->http3_directory_ = std::make_unique<http3_worker_directory>(worker_count);
@@ -103,11 +105,9 @@ std::unique_ptr<app_runtime_graph> prepare_application_runtime(application& owne
 #endif
     runtime->workers_.reserve(worker_count);
     for (std::size_t i = 0; i < worker_count; ++i) {
-        auto& binding = plan.routes_.bindings_[i];
         const auto& capabilities = plan.capabilities_;
-        auto& routes_value = binding.routes_;
 #if defined(RUVIA_ENABLE_HTTP3)
-        auto worker_value = std::make_unique<web_worker_runtime>(validated_configuration, *routes_value, capabilities, runtime->blocking_pool_.get(), i,
+        auto worker_value = std::make_unique<web_worker_runtime>(validated_configuration, compiled_plan, multi_worker, capabilities, runtime->blocking_pool_.get(), i,
             http3_worker_placement{
                 .directory_ = runtime->http3_directory_.get(),
                 .worker_index_ = i,
@@ -119,12 +119,12 @@ std::unique_ptr<app_runtime_graph> prepare_application_runtime(application& owne
             runtime->http3_directory_->bind_worker(i, worker_value->runtime().worker());
         }
 #else
-        auto worker_value = std::make_unique<web_worker_runtime>(validated_configuration, *routes_value, capabilities, runtime->blocking_pool_.get(), i);
+        auto worker_value = std::make_unique<web_worker_runtime>(validated_configuration, compiled_plan, multi_worker, capabilities, runtime->blocking_pool_.get(), i);
 #endif
 #if defined(_WIN32)
         runtime->acceptor_->bind_worker(i, worker_value->connections().acceptor_target());
 #endif
-        runtime->workers_.emplace_back(std::move(binding.controllers_), std::move(routes_value), std::move(worker_value));
+        runtime->workers_.emplace_back(std::move(worker_value));
     }
 
     for (auto& slot : runtime->workers_) {

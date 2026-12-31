@@ -22,11 +22,11 @@
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http_client.h"
 #include "ruvia/model_json.h"
+#include "ruvia/routes.h"
 #include "ruvia/stop_token.h"
 #include "support/http2_hpack_fixture.h"
 #include "worker_task_fixture.h"
@@ -52,19 +52,7 @@ const auto obs_ptr = std::make_shared<stream_obs>();
 }();
 
 class sleeping_stream_routes final {
-    RUVIA_ROUTES_BEGIN(sleeping_stream_routes)
-    RUVIA_GET("/http2-sleeping-stream", sleeping);
-    RUVIA_POST("/http2-count-upload", count_upload);
-    RUVIA_POST("/http2-late-upload", late_upload);
-    RUVIA_GET("/http2-quiet-sse", quiet_sse);
-    RUVIA_POST("/http2-post-sse", post_sse);
-    RUVIA_GET("/http2-paced-sse", paced_sse);
-    RUVIA_GET("/http2-head-sse", head_sse);
-    RUVIA_POST("/http2-bounded-buffered", bounded_buffered, ruvia::body_limit<16>);
-    RUVIA_POST("/http2-bounded-stream", count_upload, ruvia::body_limit<16>);
-    RUVIA_POST("/http2-bounded-delayed", bounded_delayed, ruvia::body_limit<16>);
-    RUVIA_ROUTES_END
-
+public:
     ruvia::task<void> head_sse(ruvia::stream_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<stream_obs>>();
         const ruvia::http_header_view th[] = {{"Trailer", "X-Complete"}};
@@ -159,6 +147,22 @@ class sleeping_stream_routes final {
         co_await w->write("second\n");
     }
 };
+
+[[maybe_unused]] const bool stream_routes_reg = [] {
+    ruvia::app().routes([](ruvia::routes& r) {
+        r.get("/http2-sleeping-stream", &sleeping_stream_routes::sleeping);
+        r.post("/http2-count-upload", &sleeping_stream_routes::count_upload);
+        r.post("/http2-late-upload", &sleeping_stream_routes::late_upload);
+        r.get("/http2-quiet-sse", &sleeping_stream_routes::quiet_sse);
+        r.post("/http2-post-sse", &sleeping_stream_routes::post_sse);
+        r.get("/http2-paced-sse", &sleeping_stream_routes::paced_sse);
+        r.get("/http2-head-sse", &sleeping_stream_routes::head_sse);
+        r.post("/http2-bounded-buffered", &sleeping_stream_routes::bounded_buffered, ruvia::body_limit<16>{});
+        r.post("/http2-bounded-stream", &sleeping_stream_routes::count_upload, ruvia::body_limit<16>{});
+        r.post("/http2-bounded-delayed", &sleeping_stream_routes::bounded_delayed, ruvia::body_limit<16>{});
+    });
+    return true;
+}();
 
 std::string header_block(std::string_view method, std::string_view path, std::optional<std::size_t> cl = std::nullopt, bool expect_continue = false) {
     std::string b;
@@ -441,13 +445,6 @@ const auto obs = std::make_shared<push_obs>();
 
 class push_routes final {
 public:
-    RUVIA_ROUTES_BEGIN(push_routes)
-    RUVIA_GET("/parent", parent);
-    RUVIA_GET("/asset", asset);
-    RUVIA_GET("/large-asset", large);
-    RUVIA_GET("/delayed-asset", delayed);
-    RUVIA_ROUTES_END
-
     ruvia::task<ruvia::http_response> parent(ruvia::buffered_context& c) {
         auto& o = *c.worker_state<std::shared_ptr<push_obs>>();
         const auto kind = c.request().query("k").value_or("asset");
@@ -484,6 +481,16 @@ public:
         co_await std::move(*writer).finish();
     }
 };
+
+[[maybe_unused]] const bool push_routes_reg = [] {
+    ruvia::app().routes([](ruvia::routes& r) {
+        r.get("/parent", &push_routes::parent);
+        r.get("/asset", &push_routes::asset);
+        r.get("/large-asset", &push_routes::large);
+        r.get("/delayed-asset", &push_routes::delayed);
+    });
+    return true;
+}();
 
 TEST(Ruvia, http2_push_routes_and_client_preserve_owners_flow_control_and_wait_controls) {
     ruvia::test::http_server_fixture server;

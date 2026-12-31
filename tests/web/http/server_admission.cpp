@@ -20,10 +20,10 @@
 
 #include "http_server_fixture.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/http_server.h"
 #include "ruvia/rate_limiting.h"
 #include "ruvia/router.h"
+#include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "worker_task_fixture.h"
 
@@ -38,17 +38,8 @@ ruvia::task<ruvia::http_response> counted_error(ruvia::context& c, ruvia::http_e
     co_return c.text("rejected", {.status_ = e.status()});
 }
 
-class admission_routes final {
-    RUVIA_ROUTES_BEGIN(admission_routes)
-    RUVIA_GET("/plain", plain);
-    RUVIA_POST("/upload", upload);
-    RUVIA_GET("/events", events);
-    RUVIA_GET("/boom", boom);
-    RUVIA_GET("/limited", plain, ruvia::rate_limit<1, 600000>);
-    RUVIA_POST("/ignore", plain);
-    RUVIA_POST("/stream-ignore", events);
-    RUVIA_ROUTES_END
-
+class admission_controller final {
+public:
     ruvia::task<ruvia::http_response> plain(ruvia::buffered_context& c) {
         co_return c.text("plain");
     }
@@ -69,10 +60,20 @@ class admission_routes final {
     }
 };
 
+void admission_routes(ruvia::routes& r) {
+    r.get("/plain", &admission_controller::plain);
+    r.post("/upload", &admission_controller::upload);
+    r.get("/events", &admission_controller::events);
+    r.get("/boom", &admission_controller::boom);
+    r.get("/limited", &admission_controller::plain, ruvia::rate_limit<1, 600000>{});
+    r.post("/ignore", &admission_controller::plain);
+    r.post("/stream-ignore", &admission_controller::events);
+}
+
 [[nodiscard]] ruvia::test::standalone_server_runner make_admission_server() {
     return ruvia::test::standalone_server_runner(
         [](ruvia::router& r) {
-        r.set_rate_limit({.rule_ = {.max_requests_ = admitted_requests, .window_ = std::chrono::minutes(10)}}).on_error(&counted_error).controllers<admission_routes>();
+        r.set_rate_limit({.rule_ = {.max_requests_ = admitted_requests, .window_ = std::chrono::minutes(10)}}).on_error(&counted_error).routes(admission_routes);
     },
         {.server_ = {.idle_timeout_ = phase_timeout, .connection_scan_interval_ = std::chrono::milliseconds(5), .request_header_timeout_ = phase_timeout, .request_body_timeout_ = phase_timeout}, .trusted_proxies_ = ruvia::trusted_proxy_config{.cidrs_ = {"127.0.0.1/32"}}});
 }

@@ -71,29 +71,60 @@ const detail::route_table& detail::route_table::empty() noexcept {
     return instance;
 }
 
-detail::route_table::route_table(const compiled_route_plan& plan, const controller_store& controllers, std::span<void* const> callbacks) :
+std::unique_ptr<detail::route_table> detail::route_table::make_unbound(const compiled_route_plan& plan) {
+    return std::unique_ptr<route_table>(new route_table(plan));
+}
+
+detail::route_table::route_table(const compiled_route_plan& plan, const controller_store& controllers) :
     route_table(plan) {
-    handler_targets_.reserve(plan.routes_.size());
-    for (const auto& route : plan.routes_) {
-        const auto slot = route.controller();
-        handler_targets_.push_back(slot < controllers.size() ? controllers.instance(slot) : callbacks[slot - controllers.size()]);
-    }
-    build_middleware_instances();
+    bind(plan, controllers);
 }
 
 detail::route_table::route_table(const compiled_route_plan& plan) :
     plan_(&plan),
-    handler_targets_(),
+    route_targets_(),
     middleware_instances_(),
     middleware_frames_() {}
+
+void detail::route_table::bind(const compiled_route_plan& plan, const controller_store& controllers) {
+    reset();
+    plan_ = &plan;
+    route_targets_.reserve(plan.routes_.size());
+    for (const auto& route : plan.routes_) {
+        if (route.is_controller()) {
+            route_targets_.push_back({
+                .instance_ = controllers.controller_instance(route.target_slot()),
+                .action_ = &route.member_action(),
+            });
+        } else {
+            route_targets_.push_back({
+                .instance_ = controllers.callable_instance(route.target_slot()),
+                .action_ = nullptr,
+            });
+        }
+    }
+    try {
+        build_middleware_instances();
+    } catch (...) {
+        reset();
+        throw;
+    }
+}
+
+void detail::route_table::reset() noexcept {
+    for (std::size_t i = middleware_instances_.size(); i != 0; --i) {
+        plan_->middleware_instances_[i - 1].destroy()(middleware_instances_[i - 1]);
+    }
+    middleware_instances_.clear();
+    middleware_frames_.clear();
+    route_targets_.clear();
+}
 
 void detail::route_table::build_middleware_instances() {
     const auto& plan = *plan_;
 
     middleware_instances_.reserve(plan.middleware_instances_.size());
     middleware_frames_.reserve(plan.middleware_frame_instances_.size());
-    // Both callers delegate to route_table(plan) first. On a constructor
-    // failure ~route_table() therefore retires the completed prefix in reverse.
     for (const auto& descriptor : plan.middleware_instances_) {
         middleware_instances_.push_back(descriptor.create()(descriptor.args()));
     }
@@ -104,14 +135,12 @@ void detail::route_table::build_middleware_instances() {
 }
 
 detail::route_table::~route_table() {
-    for (std::size_t i = middleware_instances_.size(); i != 0; --i) {
-        plan_->middleware_instances_[i - 1].destroy()(middleware_instances_[i - 1]);
-    }
+    reset();
 }
 
 void detail::route_table::swap(route_table& other) noexcept {
     std::swap(plan_, other.plan_);
-    handler_targets_.swap(other.handler_targets_);
+    route_targets_.swap(other.route_targets_);
     middleware_instances_.swap(other.middleware_instances_);
     middleware_frames_.swap(other.middleware_frames_);
 }
@@ -259,11 +288,11 @@ ruvia::route_stream_handler detail::resolved_route::stream_handler() const noexc
 }
 
 detail::route_resolution detail::route_table::resolved(const route_entry& route) const noexcept {
-    return route_resolution::resolved(route, handler_targets_[route.index()]);
+    return route_resolution::resolved(route, const_cast<bound_route_target*>(&route_targets_[route.index()]));
 }
 
 detail::route_resolution detail::route_table::resolved(const route_entry& route, const route_match& match) const noexcept {
-    return route_resolution::resolved(route, handler_targets_[route.index()], match);
+    return route_resolution::resolved(route, const_cast<bound_route_target*>(&route_targets_[route.index()]), match);
 }
 
 namespace {

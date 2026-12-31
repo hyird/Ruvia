@@ -15,17 +15,19 @@
 
 #include <asio/bind_executor.hpp>
 
+#include "routing/route_table.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/failure_report.h"
+#include "ruvia/router.h"
 #include "server/http_server_internal.h"
 
 namespace ruvia::detail {
 namespace {
 
-std::vector<listener_entry> load_standalone(owned_listen_configs& input, bool external, listener_validation_options validation, std::chrono::steady_clock::time_point origin) {
+std::vector<listener_entry> load_standalone(owned_listen_configs& input, bool external, listener_validation_options validation, std::chrono::steady_clock::time_point origin, bool routes_configured) {
     for (const auto& plan : input.plans()) {
-        if (const auto* dispatch = std::get_if<http_dispatch>(&plan.dispatch_); dispatch && *dispatch == http_dispatch::routes) {
-            throw std::invalid_argument("standalone HTTP services require request_stream dispatch");
+        if (const auto* dispatch = std::get_if<http_dispatch>(&plan.dispatch_); dispatch && *dispatch == http_dispatch::routes && !routes_configured) {
+            throw std::invalid_argument("standalone HTTP services require request_stream dispatch or routes()");
         }
         if (external && (plan.http3_ || plan.redirect_)) {
             throw std::invalid_argument("an externally accepted service cannot serve HTTP/3 or redirect");
@@ -34,6 +36,9 @@ std::vector<listener_entry> load_standalone(owned_listen_configs& input, bool ex
     auto loaded = input.load();
     for (auto& entry : loaded) {
         auto& definition = entry.definition_;
+        if (routes_configured && !definition.connection_.has_value()) {
+            definition.request_stream_ = true;
+        }
         if (external && definition.inherited_sockets_) {
             throw std::invalid_argument("an externally accepted service cannot inherit listening sockets");
         }
@@ -200,6 +205,43 @@ void http_server_group_state::clear_staged() {
     }
 }
 
+void http_server_group_state::register_routes(route_configurator configure) {
+    require_open();
+    if (!configure) {
+        throw std::invalid_argument("route configurator must not be empty");
+    }
+    {
+        std::lock_guard lock(config_mutex_);
+        require_open();
+        if (startup_requested_) {
+            throw std::logic_error("routes() is only available before HTTP server group startup");
+        }
+    }
+    route_collection staged;
+    auto builder = routes_access::make(staged);
+    configure(builder);
+    std::lock_guard lock(config_mutex_);
+    require_open();
+    if (startup_requested_) {
+        throw std::logic_error("routes() is only available before HTTP server group startup");
+    }
+    staged_routes_.merge_from(std::move(staged));
+    routes_configured_ = true;
+}
+
+void http_server_group_state::clear_routes() {
+    require_open();
+    route_collection retired;
+    std::lock_guard lock(config_mutex_);
+    require_open();
+    if (startup_requested_) {
+        throw std::logic_error("clear_routes() is only available before HTTP server group startup");
+    }
+    retired = std::move(staged_routes_);
+    staged_routes_.clear();
+    routes_configured_ = false;
+}
+
 void http_server_group_state::clear_trusted_proxies() {
     {
         std::lock_guard lock(config_mutex_);
@@ -329,9 +371,9 @@ bool http_server_group_state::group_runtime_pin::post_worker_control(std::size_t
 task<listener_candidate> http_server_group_state::prepare_addition_candidate(group_runtime_pin, worker_ref caller, owned_listen_configs input, bool external) {
     const auto validation = listener_validation_;
     const bool blocking = input.needs_tls_preparation();
-    auto prepare_fn = [input = std::move(input), external, validation, origin = key_origin_, observe_client_hello = observe_client_hello_, prepare_sessions = started_]() mutable {
+    auto prepare_fn = [input = std::move(input), external, validation, origin = key_origin_, observe_client_hello = observe_client_hello_, prepare_sessions = started_, routes_configured = routes_configured_]() mutable {
         listener_candidate candidate;
-        candidate.entries_ = load_standalone(input, external, validation, origin);
+        candidate.entries_ = load_standalone(input, external, validation, origin, routes_configured);
         // Before startup, an external service stages definitions only.
         if (prepare_sessions) {
             candidate.sessions_ = prepare_listener_sessions(candidate.entries_, validation.worker_count_, observe_client_hello);
@@ -398,10 +440,30 @@ task<void> http_server_group_state::build_callbacks(worker_ref caller) {
     }
     std::optional<std::uint32_t> presence;
     std::exception_ptr failure;
+    const bool multi_worker = workers_.size() > 1U;
     try {
+        if (routes_configured_) {
+            // Validate routes and check conflicts before starting any worker.
+            const app_configuration empty_config;
+            (void)compile_route_plan(staged_routes_, empty_config, multi_worker);
+        }
         for (const auto& worker : workers_) {
             co_await control(caller, worker, [this, &presence](http_server_state& state) {
                 state.callbacks_ = callbacks_factory_(state.worker_);
+                if (routes_configured_) {
+                    if (state.callbacks_.request_stream_) {
+                        throw std::logic_error("cannot combine routes() with a custom request_stream_ callback");
+                    }
+                    auto worker_router = std::make_shared<::ruvia::router>(state.worker_);
+                    worker_router->routes([this](::ruvia::routes& r) {
+                        route_collection copy = staged_routes_;
+                        routes_access::collection(r).merge_from(std::move(copy));
+                    });
+                    worker_router->freeze();
+                    state.callbacks_.request_stream_ = [router_ptr = std::move(worker_router)](request_stream& s) {
+                        return router_ptr->dispatch(s);
+                    };
+                }
                 const auto current_presence = callbacks_presence(state.callbacks_);
                 if (!presence) {
                     presence = current_presence;
@@ -487,7 +549,7 @@ task<void> http_server_group_state::start_owned(std::shared_ptr<http_server_grou
             auto& catalog = self->listeners_;
             for (const auto& input : inputs) {
                 catalog.check_conflict(*input);
-                auto entries = load_standalone(*input, false, self->listener_validation_, self->key_origin_);
+                auto entries = load_standalone(*input, false, self->listener_validation_, self->key_origin_, self->routes_configured_);
                 catalog.allocate(entries);
                 catalog.commit(entries);
             }

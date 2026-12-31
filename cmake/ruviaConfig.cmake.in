@@ -99,7 +99,4 @@ block(SCOPE_FOR VARIABLES PROPAGATE
     endforeach()
 endblock()
 
-if(ruvia_FOUND AND ruvia_web_FOUND)
-    include("${CMAKE_CURRENT_LIST_DIR}/ruvia_link_controllers.cmake")
-endif()
 check_required_components(ruvia)

@@ -22,10 +22,10 @@
 
 #include "http_server_fixture.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/http_server.h"
 #include "ruvia/middleware.h"
 #include "ruvia/router.h"
+#include "ruvia/routes.h"
 #include "ruvia/security_middleware.h"
 #include "ruvia/session.h"
 #include "ruvia/streaming.h"
@@ -114,21 +114,7 @@ public:
 };
 
 class response_policy_routes final {
-    RUVIA_ROUTES_BEGIN(response_policy_routes)
-    RUVIA_GET("/policy-stream", stream);
-    RUVIA_GET("/policy-secure-stream", stream, ruvia::security_headers_middleware);
-    RUVIA_GET("/policy-trailer-stream", trailer_stream);
-    RUVIA_GET("/policy-plain", plain);
-    RUVIA_GET("/policy-head-loop", head_loop);
-    RUVIA_GET("/policy-head-read-after-write", head_read_after_write);
-    RUVIA_GET("/policy-head-convert", stream, exception_converting_mw);
-    RUVIA_GET("/policy-stream-fail-after-commit", stream_fail_after_commit, exception_converting_mw);
-    RUVIA_GET_WS("/policy-websocket", websocket, {});
-    RUVIA_CONNECT("policy-target.test:443", tunnel, {});
-    RUVIA_CONNECT("denied-target.test:443", tunnel, {}, connect_denying_mw);
-    RUVIA_CONNECT("session-target.test:443", tunnel, {}, noop_session_mw, session_clearing_mw);
-    RUVIA_ROUTES_END
-
+public:
     ruvia::task<void> stream(ruvia::stream_context& c) {
         if (c.request().query("fail").has_value()) {
             const std::array h{ruvia::http_header_view{"Content-Range", "bytes 0-2/10"}};
@@ -255,8 +241,21 @@ TEST(Ruvia, cors_middleware_enforces_one_dynamic_decision_at_stream_commit) {
 
 TEST(Ruvia, http1_response_policy_cors_trailers_head_304_connect_and_access_log) {
     ruvia::test::standalone_server_runner server(
-        [](ruvia::router& r) {
-        r.controllers<response_policy_routes>();
+        [](ruvia::router& router) {
+        router.routes([](ruvia::routes& r) {
+            r.get("/policy-stream", &response_policy_routes::stream);
+            r.get("/policy-secure-stream", &response_policy_routes::stream, ruvia::security_headers_middleware{});
+            r.get("/policy-trailer-stream", &response_policy_routes::trailer_stream);
+            r.get("/policy-plain", &response_policy_routes::plain);
+            r.get("/policy-head-loop", &response_policy_routes::head_loop);
+            r.get("/policy-head-read-after-write", &response_policy_routes::head_read_after_write);
+            r.get("/policy-head-convert", &response_policy_routes::stream, exception_converting_mw{});
+            r.get("/policy-stream-fail-after-commit", &response_policy_routes::stream_fail_after_commit, exception_converting_mw{});
+            r.websocket("/policy-websocket", &response_policy_routes::websocket);
+            r.connect("policy-target.test:443", &response_policy_routes::tunnel);
+            r.connect("denied-target.test:443", &response_policy_routes::tunnel, connect_denying_mw{});
+            r.connect("session-target.test:443", &response_policy_routes::tunnel, noop_session_mw{}, session_clearing_mw{});
+        });
     },
         {.server_ = {.connection_scan_interval_ = 5ms, .cors_ = ruvia::http_cors_policy_options{.allow_any_origin_ = true, .reflect_request_headers_ = true}}, .callbacks_ = {.access_ = [](const ruvia::access_log_record& rec) noexcept {
         try {

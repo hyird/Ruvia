@@ -16,7 +16,6 @@
 
 #include "http_server_fixture.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/env.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_types.h"
@@ -31,6 +30,7 @@
 #include "ruvia/model_schema.h"
 #include "ruvia/rate_limiting.h"
 #include "ruvia/router.h"
+#include "ruvia/routes.h"
 #include "ruvia/static_root.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task.h"
@@ -58,11 +58,6 @@ RUVIA_MODEL(auth_claims,
 
 class jwt_test_controller final {
 public:
-    RUVIA_ROUTES_BEGIN(jwt_test_controller)
-    RUVIA_GET("/protected", handle_protected);
-    RUVIA_GET("/subject", handle_subject);
-    RUVIA_ROUTES_END
-
     ruvia::http_response handle_subject(ruvia::buffered_context& c) {
         const auto* verified = ruvia::try_jwt_payload(c);
         return c.text(verified ? verified->subject() : "unbound");
@@ -74,6 +69,11 @@ public:
         return c.text(std::string(verified->claims().get<"role">().view()) + ":" + std::to_string(verified->claims().get<"tenant">()));
     }
 };
+
+void jwt_test_routes(ruvia::routes& r) {
+    r.get("/protected", &jwt_test_controller::handle_protected);
+    r.get("/subject", &jwt_test_controller::handle_subject);
+}
 
 ruvia::task<void> run_spa_fallback_test(const std::filesystem::path& root_dir, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) {
     auto ephemeral = ruvia::bind_ephemeral_tcp_listener("127.0.0.1", 1);
@@ -413,7 +413,7 @@ TEST(Ruvia, JwtAuthMiddlewareTypedClaimsAndRejection) {
     auth_cfg.realm_ = "api";
 
     ruvia::test_app app;
-    app.controllers<jwt_test_controller>();
+    app.routes(jwt_test_routes);
     app.use(ruvia::jwt_auth_middleware<auth_claims>(auth_cfg));
 
     // Missing header -> 401 with WWW-Authenticate.
@@ -461,7 +461,7 @@ TEST(Ruvia, JwtAuthCustomSchemeAndQueryRequireOneSource) {
     policy.allow_query_token_ = true;
     const auto token = ruvia::sign_jwt({.key_ = ruvia::jwt_signing_key::hs256(secret), .key_id_ = "active", .subject_ = "u1"});
     ruvia::test_app app;
-    app.controllers<jwt_test_controller>();
+    app.routes(jwt_test_routes);
     app.use(ruvia::jwt_auth_middleware<>(std::move(policy)));
     const auto header = app.dispatch(ruvia::test_request::get("/subject").set_header("X-Token", "Token " + token));
     EXPECT_EQ(header.body(), "u1");

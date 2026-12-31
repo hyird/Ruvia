@@ -1,8 +1,8 @@
 #include <cstdint>
 
-#include "ruvia/controller.h"
 #include "ruvia/model_binding.h"
 #include "ruvia/model_json.h"
+#include "ruvia/routes.h"
 
 namespace controller_model_signature_test {
 
@@ -11,11 +11,6 @@ RUVIA_MODEL(update_request, RUVIA_REQUIRED_FIELD(id, std::uint32_t));
 
 class items_controller final {
 public:
-    RUVIA_ROUTES_BEGIN(items_controller)
-    RUVIA_POST("/items", create, ruvia::json_body<create_request>);
-    RUVIA_ROUTES_END
-
-private:
 #ifdef RUVIA_TEST_MISMATCHED_MODEL
     using input_type = update_request;
 #else
@@ -25,5 +20,9 @@ private:
         co_return c.json(input);
     }
 };
+
+void register_items_routes(ruvia::routes& r) {
+    r.post("/items", &items_controller::create, ruvia::json_body<create_request>{});
+}
 
 }  // namespace controller_model_signature_test

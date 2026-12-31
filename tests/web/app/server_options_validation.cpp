@@ -29,13 +29,13 @@
 #include "ruvia/app.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_server.h"
 #include "ruvia/middleware.h"
 #include "ruvia/request_stream.h"
+#include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "ruvia/tls_certificate_store.h"
 
@@ -315,19 +315,6 @@ struct lifetime_middleware final {
 
 class configured_by_type_controller final {
 public:
-    RUVIA_CONTROLLER_GROUP("/route-config")
-    RUVIA_ROUTES_BEGIN(configured_by_type_controller)
-    RUVIA_GET("/one", one, typed_header_mw<2>);
-    RUVIA_GET("/two", one, typed_header_mw<10, 1000>);
-    RUVIA_GET("/limited", one, ruvia::rate_limit<10, 60'000>);
-    RUVIA_POST("/small", echo_body, ruvia::body_limit<16>);
-    RUVIA_POST("/small-decoded", echo_body, ruvia::body_limit<64>);
-    RUVIA_POST("/default", echo_body);
-    RUVIA_GET("/answered", one, response_middleware);
-    RUVIA_POST("/mixed", mixed, typed_header_mw<2>, typed_header_mw<0>, ruvia::body_limit<32>, ruvia::rate_limit<10, 1000>);
-    RUVIA_ROUTES_END
-
-private:
     ruvia::task<ruvia::http_response> one(ruvia::buffered_context& c) {
         co_return c.text("one");
     }
@@ -339,26 +326,37 @@ private:
     }
 };
 
+void configured_by_type_routes(ruvia::routes& r) {
+    auto g = r.group("/route-config");
+    g.get("/one", &configured_by_type_controller::one, typed_header_mw<2>{});
+    g.get("/two", &configured_by_type_controller::one, typed_header_mw<10, 1000>{});
+    g.get("/limited", &configured_by_type_controller::one, ruvia::rate_limit<10, 60'000>{});
+    g.post("/small", &configured_by_type_controller::echo_body, ruvia::body_limit<16>{});
+    g.post("/small-decoded", &configured_by_type_controller::echo_body, ruvia::body_limit<64>{});
+    g.post("/default", &configured_by_type_controller::echo_body);
+    g.get("/answered", &configured_by_type_controller::one, response_middleware{});
+    g.post("/mixed", &configured_by_type_controller::mixed, typed_header_mw<2>{}, typed_header_mw<0>{}, ruvia::body_limit<32>{}, ruvia::rate_limit<10, 1000>{});
+}
+
 class stacked_rate_limit_controller final {
 public:
-    RUVIA_CONTROLLER_GROUP("/stacked-limit", ruvia::rate_limit<4, 60'000>)
-    RUVIA_ROUTES_BEGIN(stacked_rate_limit_controller)
-    RUVIA_GET("/same", limited, ruvia::rate_limit<4, 60'000>);
-    RUVIA_GET("/looser", limited, ruvia::rate_limit<6, 60'000>);
-    RUVIA_GET("/fast", limited, ruvia::rate_limit<1, 2000>);
-    RUVIA_GET("/slow", limited, ruvia::rate_limit<2, 5000>);
-    RUVIA_ROUTES_END
-
-private:
     ruvia::task<ruvia::http_response> limited(ruvia::buffered_context& c) {
         co_return c.text("limited");
     }
 };
 
+void stacked_rate_limit_routes(ruvia::routes& r) {
+    auto g = r.group("/stacked-limit", ruvia::rate_limit<4, 60'000>{});
+    g.get("/same", &stacked_rate_limit_controller::limited, ruvia::rate_limit<4, 60'000>{});
+    g.get("/looser", &stacked_rate_limit_controller::limited, ruvia::rate_limit<6, 60'000>{});
+    g.get("/fast", &stacked_rate_limit_controller::limited, ruvia::rate_limit<1, 2000>{});
+    g.get("/slow", &stacked_rate_limit_controller::limited, ruvia::rate_limit<2, 5000>{});
+}
+
 TEST(Ruvia, route_middleware_type_config_body_limits_and_short_circuit_response) {
     static_assert(!ruvia::middleware<ruvia::body_limit<16>> && ruvia::route_policy<ruvia::body_limit<16>>);
     ruvia::test_app app;
-    app.controllers<configured_by_type_controller>();
+    app.routes(configured_by_type_routes);
     EXPECT_THROW(app.use<invalid_app_body_limit_middleware>(), std::invalid_argument);
     EXPECT_THROW(app.use_at<invalid_app_body_limit_middleware>({.prefix_ = "/route-config"}), std::invalid_argument);
 
@@ -377,7 +375,7 @@ TEST(Ruvia, route_rate_limits_error_handler_stacking_and_middleware_lifetime) {
     using namespace std::chrono_literals;
     {
         ruvia::test_app app;
-        app.controllers<configured_by_type_controller>();
+        app.routes(configured_by_type_routes);
         int calls = 0;
         app.on_error([&calls](ruvia::context& c, ruvia::http_error_view err) -> ruvia::task<ruvia::http_response> {
             ++calls;
@@ -393,7 +391,7 @@ TEST(Ruvia, route_rate_limits_error_handler_stacking_and_middleware_lifetime) {
     }
     {
         ruvia::test_app app;
-        app.controllers<stacked_rate_limit_controller>();
+        app.routes(stacked_rate_limit_routes);
         for (const auto target : {"/stacked-limit/same", "/stacked-limit/looser"}) {
             for (int i = 0; i < 4; ++i) {
                 EXPECT_EQ(app.dispatch(ruvia::test_request::get(target)).status(), ruvia::http_status::ok);
@@ -405,7 +403,7 @@ TEST(Ruvia, route_rate_limits_error_handler_stacking_and_middleware_lifetime) {
     {
         const std::chrono::steady_clock::time_point t0{1h};
         ruvia::test_app app;
-        app.controllers<stacked_rate_limit_controller>();
+        app.routes(stacked_rate_limit_routes);
         const auto go = [&](std::string_view p, std::chrono::milliseconds dt) {
             return app.dispatch(ruvia::test_request::get(p).arrival(t0 + dt));
         };
@@ -419,13 +417,13 @@ TEST(Ruvia, route_rate_limits_error_handler_stacking_and_middleware_lifetime) {
     const auto obs = std::make_shared<middleware_lifetime_observation>();
     {
         ruvia::test_app app;
-        app.controllers<configured_by_type_controller>().use<lifetime_middleware>(obs, false).use<lifetime_middleware>(obs, true);
+        app.routes(configured_by_type_routes).use<lifetime_middleware>(obs, false).use<lifetime_middleware>(obs, true);
         EXPECT_THROW((void)app.dispatch(ruvia::test_request::get("/route-config/one")), std::runtime_error);
         EXPECT_TRUE(obs->constructed_ == 1U && obs->destroyed_ == 1U && obs->live_ == 0U);
     }
     {
         ruvia::test_app app;
-        app.controllers<configured_by_type_controller>().use<lifetime_middleware>(obs, false).use_at<lifetime_middleware>({.prefix_ = "/route-config"}, obs, false);
+        app.routes(configured_by_type_routes).use<lifetime_middleware>(obs, false).use_at<lifetime_middleware>({.prefix_ = "/route-config"}, obs, false);
         EXPECT_TRUE(obs.use_count() == 3L && app.dispatch(ruvia::test_request::get("/route-config/one")).status() == ruvia::http_status::ok && obs->live_ == 2U);
         const auto running_count = obs.use_count();
         EXPECT_THROW(app.use<lifetime_middleware>(obs, false), std::logic_error);

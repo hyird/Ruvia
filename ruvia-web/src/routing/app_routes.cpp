@@ -1,29 +1,19 @@
 #include "routing/app_routes.h"
 
 #include <memory>
-#include <optional>
-#include <span>
 
-#include "ruvia/app.h"
 #include "ruvia/rate_limiting.h"
 
 namespace ruvia::detail {
 
-prepared_routes prepare_routes(const app_configuration& config, std::size_t worker_count, route_preparation preparation) {
-    // Non-routed runs must not seal discovery or instantiate user code.
+prepared_routes prepare_routes(const route_collection& routes, const app_configuration& config, std::size_t worker_count, route_preparation preparation) {
     const bool enabled = preparation != route_preparation::disabled;
-    const auto registrars = enabled ? seal_controller_registrars() : std::span<const controller_registrar>{};
+    const bool multi_worker = worker_count > 1U;
     prepared_routes result;
-    result.bindings_.reserve(worker_count);
-    result.plan_ = enabled ? compile_route_plan(registrars, config) : std::make_unique<compiled_route_plan>();
-    for (std::size_t index = 0; index < worker_count; ++index) {
-        auto& binding = result.bindings_.emplace_back();
-        binding.controllers_ = controller_store(registrars);
-        binding.routes_ = std::make_unique<route_table>(*result.plan_, binding.controllers_);
-        if (preparation == route_preparation::first_listener && !config.rate_limit() && binding.routes_->has_route_rate_limit()) {
-            binding.limiter_ = std::make_unique<rate_limiter>(std::nullopt, route_rate_limit_presence::present, default_rate_limit_capacity_per_worker);
-        }
-    }
+    result.enabled_ = enabled;
+    result.plan_ = enabled ? compile_route_plan(routes, config, multi_worker) : std::make_unique<compiled_route_plan>();
+    result.needs_route_rate_limiter_ = preparation == route_preparation::first_listener && !config.rate_limit() && result.plan_->has_route_rate_limit();
+    result.rate_limit_capacity_ = config.rate_limit() ? config.rate_limit()->capacity_per_worker_ : default_rate_limit_capacity_per_worker;
     return result;
 }
 

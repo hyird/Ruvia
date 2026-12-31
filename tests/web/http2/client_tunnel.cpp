@@ -26,13 +26,13 @@
 #include "ruvia/app.h"
 #include "ruvia/connection_info.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_server.h"
 #include "ruvia/request_stream.h"
+#include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
 #include "ruvia/worker_signal.h"
@@ -61,15 +61,6 @@ const auto obs_ptr = std::make_shared<tunnel_obs>();
 
 class client_tunnel_routes final {
 public:
-    RUVIA_ROUTES_BEGIN(client_tunnel_routes)
-    RUVIA_CONNECT("client-target.test:443", echo, {});
-    RUVIA_CONNECT_PROTOCOL("test-protocol", "/tunnel", echo, {});
-    const ruvia::http_tunnel_route_config capsule_route{.datagrams_ = true};
-    RUVIA_CONNECT_PROTOCOL("test-capsules", "/capsules", capsules, capsule_route);
-    RUVIA_CONNECT_PROTOCOL("test-no-datagrams", "/no-datagrams", no_datagrams, {});
-    RUVIA_GET("/sibling", sibling);
-    RUVIA_ROUTES_END
-
     ruvia::task<void> echo(ruvia::upgraded_context& c, ruvia::http_tunnel& tunnel) {
         auto& o = *c.worker_state<std::shared_ptr<tunnel_obs>>();
         {
@@ -125,6 +116,18 @@ public:
         co_return c.text("sibling");
     }
 };
+
+[[maybe_unused]] const bool client_tunnel_routes_reg = [] {
+    ruvia::app().routes([](ruvia::routes& r) {
+        r.connect("client-target.test:443", &client_tunnel_routes::echo);
+        r.connect_protocol("test-protocol", "/tunnel", &client_tunnel_routes::echo);
+        const ruvia::http_tunnel_route_config capsule_route{.datagrams_ = true};
+        r.connect_protocol("test-capsules", "/capsules", &client_tunnel_routes::capsules, capsule_route);
+        r.connect_protocol("test-no-datagrams", "/no-datagrams", &client_tunnel_routes::no_datagrams);
+        r.get("/sibling", &client_tunnel_routes::sibling);
+    });
+    return true;
+}();
 
 [[nodiscard]] ruvia::http_client_config h2_cfg(std::string_view url) {
     return {.base_url_ = url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = 5s, .max_response_bytes_ = 16384, .versions_ = {.http1_ = false}};

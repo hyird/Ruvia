@@ -2,8 +2,8 @@
 #include <utility>
 
 #include "request_stream_fixture.h"
-#include "ruvia/controller.h"
 #include "ruvia/request_stream.h"
+#include "ruvia/routes.h"
 #include "ruvia/server_connection.h"
 #include "ruvia/streaming.h"
 
@@ -26,10 +26,6 @@ public:
         ++controller_constructions;
         throw std::runtime_error("controller constructed before route validation");
     }
-    RUVIA_ROUTES_BEGIN(conflicting_controller)
-    RUVIA_GET("/conflict/:id", first);
-    RUVIA_GET("/conflict/:name", second);
-    RUVIA_ROUTES_END
 
     ruvia::task<ruvia::http_response> first(ruvia::buffered_context& c) {
         co_return c.text("first");
@@ -38,6 +34,11 @@ public:
         co_return c.text("second");
     }
 };
+
+void conflicting_routes(ruvia::routes& r) {
+    r.get("/conflict/:id", &conflicting_controller::first);
+    r.get("/conflict/:name", &conflicting_controller::second);
+}
 
 class unused_middleware final {
 public:
@@ -71,7 +72,7 @@ TEST(Ruvia, nonrouted_listeners_ignore_conflicts_and_unused_controller_and_middl
     auto& app = ruvia::app();
     controller_constructions = 0;
     middleware_constructions = 0;
-    app.set_workers({.worker_count_ = 2}).use<unused_middleware>().set_callbacks({.request_stream_ = &serve_request, .connection_ = &serve_connection}).clear_start_hooks().add_start_hook([] {
+    app.clear_routes().routes(conflicting_routes).set_workers({.worker_count_ = 2}).use<unused_middleware>().set_callbacks({.request_stream_ = &serve_request, .connection_ = &serve_connection}).clear_start_hooks().add_start_hook([] {
         started.release();
     });
     for (const bool raw : {true, false}) {

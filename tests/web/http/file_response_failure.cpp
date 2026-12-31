@@ -31,12 +31,12 @@
 #include "ruvia/blocking_pool.h"
 #include "ruvia/blocking_pool_options.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_server.h"
 #include "ruvia/response_send.h"
 #include "ruvia/router.h"
+#include "ruvia/routes.h"
 #include "ruvia/static_root.h"
 #include "ruvia/streaming.h"
 #include "worker_task_fixture.h"
@@ -63,15 +63,8 @@ std::atomic<bool> pool_held{false}, release_pool{false};
 std::atomic<std::size_t> reported_failures{0}, reported_timeouts{0}, reported_missing_pools{0};
 std::unique_ptr<ruvia::static_root_snapshot> static_files;
 
-class file_failure_routes final {
-    RUVIA_ROUTES_BEGIN(file_failure_routes)
-    RUVIA_GET("/file-failure/hold-pool", hold_pool);
-    RUVIA_GET("/file-failure/file", file);
-    RUVIA_GET("/file-failure/static", static_file);
-    RUVIA_GET("/file-failure/changed", changed);
-    RUVIA_GET("/file-failure/slice", slice);
-    RUVIA_ROUTES_END
-
+class file_failure_controller final {
+public:
     ruvia::task<ruvia::http_response> hold_pool(ruvia::buffered_context& c) {
         auto held = co_await c.run_blocking([] {
             pool_held.store(true);
@@ -103,6 +96,14 @@ class file_failure_routes final {
         co_return resp;
     }
 };
+
+void file_failure_routes(ruvia::routes& r) {
+    r.get("/file-failure/hold-pool", &file_failure_controller::hold_pool);
+    r.get("/file-failure/file", &file_failure_controller::file);
+    r.get("/file-failure/static", &file_failure_controller::static_file);
+    r.get("/file-failure/changed", &file_failure_controller::changed);
+    r.get("/file-failure/slice", &file_failure_controller::slice);
+}
 
 void record_failure(const ruvia::connection_failure_record& rec) noexcept {
     reported_failures.fetch_add(1);
@@ -142,7 +143,7 @@ TEST(Ruvia, file_failures_before_the_head_get_an_error_response_and_stalled_open
     {
         ruvia::test::standalone_server_runner srv(
             [](ruvia::router& r) {
-            r.controllers<file_failure_routes>();
+            r.routes(file_failure_routes);
         },
             {.server_ = {.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout}, .workers_ = {.loop_count_ = 1, .blocking_pool_ = ruvia::blocking_pool_options{.thread_count_ = 1, .queue_capacity_ = 4}}, .callbacks_ = {.connection_failure_ = &record_failure}});
         const auto ep = srv.endpoint();
@@ -197,7 +198,7 @@ TEST(Ruvia, file_failures_before_the_head_get_an_error_response_and_stalled_open
     {
         ruvia::test::standalone_server_runner srv(
             [](ruvia::router& r) {
-            r.controllers<file_failure_routes>();
+            r.routes(file_failure_routes);
         },
             {.server_ = {.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout}, .workers_ = {.loop_count_ = 1, .blocking_pool_ = nullptr}, .callbacks_ = {.connection_failure_ = &record_failure}});
         for (const auto* target : {"/file-failure/file", "/file-failure/static"}) {

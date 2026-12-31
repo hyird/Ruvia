@@ -30,7 +30,6 @@
 #include "http_server_fixture.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/db_client.h"
 #include "ruvia/db_installer.h"
 #ifdef RUVIA_ENABLE_POSTGRESQL
@@ -38,6 +37,7 @@
 #endif
 #include "ruvia/db_query.h"
 #include "ruvia/router.h"
+#include "ruvia/routes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_group.h"
 #include "ruvia/test_app.h"
@@ -751,12 +751,6 @@ static_assert(!has_string_subscript<db_row> && !has_try_at<db_row>);
 
 class contract_db_install_controller final {
 public:
-    RUVIA_CONTROLLER_GROUP("/contract-db-install")
-    RUVIA_ROUTES_BEGIN(contract_db_install_controller)
-    RUVIA_GET("/default", check_default);
-    RUVIA_GET("/borrowed", query_borrowed);
-    RUVIA_ROUTES_END
-private:
     task<http_response> check_default(buffered_context& c) {
         try {
             (void)db(c);
@@ -773,6 +767,12 @@ private:
         co_return c.text(rows.front().at("v").as<std::string_view>().value_or(""));
     }
 };
+
+void contract_db_install_routes(ruvia::routes& r) {
+    auto group = r.group("/contract-db-install");
+    group.get("/default", &contract_db_install_controller::check_default);
+    group.get("/borrowed", &contract_db_install_controller::query_borrowed);
+}
 }  // namespace db_public_contract_test
 
 TEST(Ruvia, db_live_handler_deadline_bounds_registered_and_borrowed_queries) {
@@ -814,7 +814,7 @@ TEST(Ruvia, db_host_install_bind_clear_multi_alias_and_owned_value_contracts) {
     EXPECT_TRUE(os.type() == db_value_type::string && os.text() == std::string(64, 'z') && ob.type() == db_value_type::bytes && ob.bytes().size() == 4U);
     {
         test_app app;
-        app.install(use_db({.driver_ = database_drivers.front(), .host_ = "127.0.0.1", .tls_ = {.mode_ = client_tls_mode::disabled}})).install(clear_db()).controllers<db_public_contract_test::contract_db_install_controller>();
+        app.install(use_db({.driver_ = database_drivers.front(), .host_ = "127.0.0.1", .tls_ = {.mode_ = client_tls_mode::disabled}})).install(clear_db()).routes(db_public_contract_test::contract_db_install_routes);
         const auto resp = app.dispatch(test_request::get("/contract-db-install/default"));
         EXPECT_TRUE(resp.status() == http_status::ok && resp.body() == "not_configured");
     }
@@ -833,7 +833,7 @@ TEST(Ruvia, db_host_install_bind_clear_multi_alias_and_owned_value_contracts) {
         loop.submit(client.connect()).take_value().take_value();
         {
             test_app app(loop);
-            app.install(bind_db("borrowed", client)).controllers<db_public_contract_test::contract_db_install_controller>();
+            app.install(bind_db("borrowed", client)).routes(db_public_contract_test::contract_db_install_routes);
             const auto resp = app.dispatch(test_request::get("/contract-db-install/borrowed"));
             EXPECT_TRUE(resp.status() == http_status::ok && resp.body() == "bound-ok");
         }
@@ -860,7 +860,7 @@ TEST(Ruvia, db_host_install_bind_clear_multi_alias_and_owned_value_contracts) {
                 peers.emplace_back(proto, false, peer_type::after_startup::idle);
                 app.install(use_db(db_registration_config{.alias_ = alias, .config_ = peers.back().config(driver)}));
             }
-            app.controllers<db_public_contract_test::contract_db_install_controller>();
+            app.routes(db_public_contract_test::contract_db_install_routes);
             const auto resp = app.dispatch(test_request::get("/contract-db-install/default"));
             EXPECT_EQ(resp.body(), "configured");
             for (auto& p : peers) {
@@ -875,7 +875,7 @@ TEST(Ruvia, db_host_install_bind_clear_multi_alias_and_owned_value_contracts) {
                 return c;
             };
             test_app app;
-            app.install(use_db({.alias_ = "ok1", .config_ = mk(ok1, 5000ms)})).install(use_db({.alias_ = "ok2", .config_ = mk(ok2, 5000ms)})).install(use_db({.alias_ = "fail", .config_ = mk(fail, 150ms)})).install(use_db({.alias_ = "slow1", .config_ = mk(slow1, 10000ms)})).install(use_db({.alias_ = "slow2", .config_ = mk(slow2, 10000ms)})).controllers<db_public_contract_test::contract_db_install_controller>();
+            app.install(use_db({.alias_ = "ok1", .config_ = mk(ok1, 5000ms)})).install(use_db({.alias_ = "ok2", .config_ = mk(ok2, 5000ms)})).install(use_db({.alias_ = "fail", .config_ = mk(fail, 150ms)})).install(use_db({.alias_ = "slow1", .config_ = mk(slow1, 10000ms)})).install(use_db({.alias_ = "slow2", .config_ = mk(slow2, 10000ms)})).routes(db_public_contract_test::contract_db_install_routes);
             const auto t0 = std::chrono::steady_clock::now();
             EXPECT_THROW((void)app.dispatch(test_request::get("/contract-db-install/default")), db_error);
             ok1.wait_for_disconnects();

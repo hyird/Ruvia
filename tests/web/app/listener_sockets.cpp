@@ -20,7 +20,7 @@
 #include <asio/read_until.hpp>
 
 #include "request_stream_fixture.h"
-#include "ruvia/controller.h"
+#include "ruvia/routes.h"
 #if defined(RUVIA_ENABLE_HTTP3)
 #include <asio/ip/udp.hpp>
 
@@ -84,20 +84,8 @@ struct running_app final {
     }
 };
 
-void arm_start_hook(ruvia::application& app) {
-    app.clear_start_hooks().add_start_hook([] {
-        g_started.release();
-    });
-}
-
 class listener_controller final {
 public:
-    RUVIA_ROUTES_BEGIN(listener_controller)
-    RUVIA_GET("/hello", hello);
-    RUVIA_GET("/control", control);
-    RUVIA_GET("/listener-worker", worker);
-    RUVIA_ROUTES_END
-
     ruvia::task<ruvia::http_response> hello(ruvia::buffered_context& c) {
         co_return c.text(std::string_view("hello"));
     }
@@ -119,6 +107,18 @@ public:
 #endif
     }
 };
+
+void listener_routes(ruvia::routes& r) {
+    r.get("/hello", &listener_controller::hello);
+    r.get("/control", &listener_controller::control);
+    r.get("/listener-worker", &listener_controller::worker);
+}
+
+void arm_start_hook(ruvia::application& app) {
+    app.clear_routes().routes(listener_routes).clear_start_hooks().add_start_hook([] {
+        g_started.release();
+    });
+}
 
 #if defined(_WIN32)
 constexpr std::string_view expected_control_body = "added removed";

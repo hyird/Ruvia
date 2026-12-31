@@ -16,19 +16,13 @@ enum class route_preparation : std::uint8_t {
     first_listener,
 };
 
-struct worker_route_binding final {
-    controller_store controllers_;
-    std::unique_ptr<route_table> routes_;
-    // Only needed when adding the first routed listener to a live worker
-    // that had no rate-limit table at startup.
-    std::unique_ptr<rate_limiter> limiter_;
-};
-
 struct prepared_routes final {
     compiled_route_plan_ptr_type plan_;
-    std::vector<worker_route_binding> bindings_;
+    bool enabled_{false};
+    bool needs_route_rate_limiter_{false};
+    std::size_t rate_limit_capacity_{default_rate_limit_capacity_per_worker};
 };
 
-[[nodiscard]] prepared_routes prepare_routes(const app_configuration& config, std::size_t worker_count, route_preparation preparation);
+[[nodiscard]] prepared_routes prepare_routes(const route_collection& routes, const app_configuration& config, std::size_t worker_count, route_preparation preparation);
 
 }  // namespace ruvia::detail

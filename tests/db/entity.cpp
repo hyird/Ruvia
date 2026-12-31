@@ -30,7 +30,6 @@
 #include "db_test_harness.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/db_client.h"
 #include "ruvia/db_entity.h"
 #include "ruvia/db_entity_codec.h"
@@ -47,6 +46,7 @@
 #include "ruvia/model_json.h"
 #include "ruvia/route_handler.h"
 #include "ruvia/router.h"
+#include "ruvia/routes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_combinators.h"
 #include "ruvia/task_group.h"
@@ -132,14 +132,7 @@ static_assert(!std::constructible_from<projected_account_view, surface_account_e
 static_assert(ruvia::valid_http_handler_return<data_response<account_rows>> && !ruvia::model_input_field<data_response<account_rows>>);
 
 class account_view_controller final {
-    RUVIA_ROUTES_BEGIN(account_view_controller)
-    RUVIA_GET("/account-view", immediate);
-    RUVIA_GET("/account-metadata", metadata);
-    RUVIA_GET("/account-metadata-async", deferred_metadata);
-    RUVIA_GET("/account-page", deferred);
-    RUVIA_GET("/account-public", projected);
-    RUVIA_ROUTES_END
-
+public:
     ruvia::http_response immediate(ruvia::buffered_context& c) {
         surface_account_entity account;
         account.set<"handle">("local").set<"metadata">(R"({"enabled":true})");
@@ -158,16 +151,6 @@ class account_view_controller final {
         co_return result;
     }
 
-    static data_response<account_rows> make_page() {
-        account_rows rows;
-        surface_account_entity account;
-        account.set<"handle">("one").set_null<"metadata">();
-        rows.push_back(std::move(account));
-        data_response<account_rows> page;
-        page.set<"data">(std::move(rows));
-        return page;
-    }
-
     ruvia::task<data_response<account_rows>> deferred(ruvia::buffered_context& c) {
         auto page = make_page();
         co_await ruvia::yield(c.worker());
@@ -184,7 +167,26 @@ class account_view_controller final {
         co_await ruvia::yield(c.worker());
         co_return result;
     }
+
+private:
+    static data_response<account_rows> make_page() {
+        account_rows rows;
+        surface_account_entity account;
+        account.set<"handle">("one").set_null<"metadata">();
+        rows.push_back(std::move(account));
+        data_response<account_rows> page;
+        page.set<"data">(std::move(rows));
+        return page;
+    }
 };
+
+void account_view_routes(ruvia::routes& r) {
+    r.get("/account-view", &account_view_controller::immediate);
+    r.get("/account-metadata", &account_view_controller::metadata);
+    r.get("/account-metadata-async", &account_view_controller::deferred_metadata);
+    r.get("/account-page", &account_view_controller::deferred);
+    r.get("/account-public", &account_view_controller::projected);
+}
 
 }  // namespace db_entity_interop_test
 
@@ -548,7 +550,7 @@ TEST(Ruvia, db_entity_return_values_own_rows_and_only_project_selected_fields_at
 TEST(Ruvia, db_entity_http_views_survive_request_suspension_and_return_owned_responses) {
     using namespace db_entity_interop_test;
     test_app app;
-    app.controllers<account_view_controller>();
+    app.routes(account_view_routes);
     const auto local = app.dispatch(test_request::get("/account-view"));
     EXPECT_EQ(local.body(), R"({"handle":"local","metadata":{"enabled":true}})");
     for (const auto* path : {"/account-metadata", "/account-metadata-async"}) {

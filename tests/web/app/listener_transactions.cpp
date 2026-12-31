@@ -8,7 +8,7 @@
 #endif
 
 #include "request_stream_fixture.h"
-#include "ruvia/controller.h"
+#include "ruvia/routes.h"
 #include "ruvia/server_connection.h"
 
 namespace listener_transactions_test {
@@ -36,14 +36,15 @@ public:
             throw std::logic_error("route preparation blocked the caller worker");
         }
     }
-    RUVIA_ROUTES_BEGIN(transaction_controller)
-    RUVIA_GET("/ready", ready);
-    RUVIA_GET("/limited", ready, ruvia::rate_limit<1, 600000>);
-    RUVIA_ROUTES_END
     ruvia::task<ruvia::http_response> ready(ruvia::buffered_context& c) {
         co_return c.text("ready");
     }
 };
+
+void transaction_routes(ruvia::routes& r) {
+    r.get("/ready", &transaction_controller::ready);
+    r.get("/limited", &transaction_controller::ready, ruvia::rate_limit<1, 600000>{});
+}
 
 ruvia::task<void> serve_connection(ruvia::server_connection& conn) {
     (void)co_await conn.read();
@@ -103,7 +104,7 @@ ruvia::native_socket inherited_socket(asio::io_context& io, const asio::ip::tcp:
 }
 
 void arm_raw(ruvia::application& app, std::size_t workers, std::initializer_list<ruvia::listen_config> ls, ruvia::http_server_callbacks cb = {.connection_ = &serve_connection}) {
-    app.set_workers({.worker_count_ = workers}).set_listeners(ls).clear_rate_limit().set_callbacks(std::move(cb)).clear_start_hooks().add_start_hook([] {
+    app.clear_routes().routes(transaction_routes).set_workers({.worker_count_ = workers}).set_listeners(ls).clear_rate_limit().set_callbacks(std::move(cb)).clear_start_hooks().add_start_hook([] {
         started.release();
     });
 }

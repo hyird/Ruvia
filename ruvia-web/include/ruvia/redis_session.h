@@ -25,7 +25,7 @@ struct redis_session_config final {
 
 // Server-side session middleware backed by the worker's Redis capability
 // (`config.redis_alias_`). Copy-constructible with immutable configuration so
-// it works across RUVIA_CONTROLLER_GROUP, route modifiers, application::use,
+// it works across route groups, route modifiers, application::use,
 // and router::use without ever leaving a moved-from empty shell.
 class redis_session_middleware final {
 public:

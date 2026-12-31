@@ -15,8 +15,8 @@
 
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
-#include "ruvia/controller.h"
 #include "ruvia/http_connect_udp.h"
+#include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
 #include "worker_task_fixture.h"
@@ -35,26 +35,9 @@ struct retained_results final {
 };
 
 const auto obs_ptr = std::make_shared<udp_obs>();
-[[maybe_unused]] const bool obs_reg = [] {
-    ruvia::app().use_worker_state<std::shared_ptr<udp_obs>>([] {
-        return obs_ptr;
-    });
-    ruvia::app().use_worker_state<retained_results>([] {
-        return retained_results{};
-    });
-    return true;
-}();
 
-class udp_tunnel_routes final {
-    RUVIA_ROUTES_BEGIN(udp_tunnel_routes)
-    RUVIA_CONNECT_PROTOCOL("connect-udp", "/.well-known/masque/udp/target.test/53/", echo, {});
-    RUVIA_CONNECT_PROTOCOL("connect-udp", "/.well-known/masque/udp/retained-capsule.test/53/", retain_capsule, {});
-    RUVIA_CONNECT_PROTOCOL("connect-udp", "/.well-known/masque/udp/retained-datagram.test/53/", retain_datagram, {});
-    RUVIA_GET("/udp-tunnel-retained", take_retained);
-    RUVIA_CONNECT_PROTOCOL("connect-udp", "/udp-tunnel/:host/:port", dynamic, {});
-    RUVIA_GET("/udp-tunnel-sibling", sibling);
-    RUVIA_ROUTES_END
-
+class udp_tunnel_controller final {
+public:
     ruvia::task<void> retain_capsule(ruvia::upgraded_context& c, ruvia::http_tunnel& t) {
         auto& ret = c.worker_state<retained_results>();
         std::optional stream(t.capsules());
@@ -170,6 +153,26 @@ class udp_tunnel_routes final {
         co_return c.text("sibling");
     }
 };
+
+void udp_tunnel_routes(ruvia::routes& r) {
+    r.connect_protocol("connect-udp", "/.well-known/masque/udp/target.test/53/", &udp_tunnel_controller::echo);
+    r.connect_protocol("connect-udp", "/.well-known/masque/udp/retained-capsule.test/53/", &udp_tunnel_controller::retain_capsule);
+    r.connect_protocol("connect-udp", "/.well-known/masque/udp/retained-datagram.test/53/", &udp_tunnel_controller::retain_datagram);
+    r.get("/udp-tunnel-retained", &udp_tunnel_controller::take_retained);
+    r.connect_protocol("connect-udp", "/udp-tunnel/:host/:port", &udp_tunnel_controller::dynamic);
+    r.get("/udp-tunnel-sibling", &udp_tunnel_controller::sibling);
+}
+
+[[maybe_unused]] const bool obs_reg = [] {
+    ruvia::app().use_worker_state<std::shared_ptr<udp_obs>>([] {
+        return obs_ptr;
+    });
+    ruvia::app().use_worker_state<retained_results>([] {
+        return retained_results{};
+    });
+    ruvia::app().routes(udp_tunnel_routes);
+    return true;
+}();
 
 struct upgraded_conn final {
     asio::ip::tcp::socket sock_;

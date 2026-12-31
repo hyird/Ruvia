@@ -25,7 +25,6 @@
 #include "routing/rate_limit.h"
 #include "routing/route_table.h"
 #include "ruvia/context.h"
-#include "ruvia/controller.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_message.h"
@@ -107,76 +106,12 @@ public:
         }
     }
 
-    struct tunnel_upgrade final {
-        std::string protocol_;
-        http_tunnel_route_config config_;
-    };
-
-    struct registration final {
-        std::string method_;
-        std::string path_;
-        std::variant<router_handler, router_stream_handler> handler_;
-        // A WebSocket or tunnel route keeps the configuration its endpoint is
-        // validated and built from at freeze.
-        std::variant<std::monostate, websocket_route_config, tunnel_upgrade> upgrade_;
-        std::vector<controller_middleware_descriptor> modifiers_;
-
-        template <typename handler_type, typename upgrade_type = std::monostate>
-        registration(std::string&& method, std::string&& path, handler_type&& handler, std::vector<controller_middleware_descriptor>&& modifiers, upgrade_type&& upgrade = {}) :
-            method_(std::move(method)),
-            path_(std::move(path)),
-            handler_(std::forward<handler_type>(handler)),
-            upgrade_(std::forward<upgrade_type>(upgrade)),
-            modifiers_(std::move(modifiers)) {
-            if (!is_valid_http_method_token(method_)) {
-                throw std::invalid_argument("route method must be a valid HTTP token");
-            }
-            if (!std::visit([](const auto& value) {
-                return static_cast<bool>(value);
-            }, handler_)) {
-                throw std::invalid_argument("route handler must not be empty");
-            }
-        }
-    };
-
-    [[nodiscard]] static route_endpoint make_endpoint(const registration& route, route_stream_handler::invoke_type invoke) {
-        if (const auto* websocket = std::get_if<websocket_route_config>(&route.upgrade_)) {
-            return route_endpoint::websocket(invoke, *websocket);
-        }
-        if (const auto* tunnel = std::get_if<tunnel_upgrade>(&route.upgrade_)) {
-            return route_endpoint::tunnel(invoke, tunnel->protocol_, tunnel->config_);
-        }
-        return route_endpoint::response_stream(invoke);
-    }
-
     void freeze() {
         require_editable();
         phase_ = phase::freezing;
         try {
-            detail::router builder;
-            builder.declare_controllers(controller_registrars_);
-            const auto controller_count = controller_registrars_.size();
-            std::vector<void*> callbacks;
-            callbacks.reserve(registrations_.size());
-            for (auto& route : registrations_) {
-                const auto method = classify_http_method(route.method_);
-                const auto token = method == http_known_method::unknown ? std::string_view(route.method_) : std::string_view{};
-                std::visit([&](auto& handler) {
-                    using view_type = std::conditional_t<std::same_as<std::remove_cvref_t<decltype(handler)>, router_handler>, route_handler, route_stream_handler>;
-                    const view_type view(handler);
-                    auto endpoint = [&] {
-                        if constexpr (std::same_as<std::remove_cvref_t<decltype(handler)>, router_handler>) {
-                            return route_endpoint::buffered(view.raw_invoke());
-                        } else {
-                            return make_endpoint(route, view.raw_invoke());
-                        }
-                    }();
-                    builder.register_endpoint(controller_count + callbacks.size(), method, token, route.path_, std::move(endpoint), {}, route.modifiers_);
-                    callbacks.push_back(view.raw_target());
-                }, route.handler_);
-            }
-            auto plan = builder.compile(configuration_);
-            controller_store controllers(controller_registrars_);
+            auto plan = compile_route_plan(routes_, configuration_, /*multi_worker=*/false);
+            controller_store controllers(*plan, /*multi_worker=*/false);
             const auto route_limits = plan->has_route_rate_limit() ? route_rate_limit_presence::present : route_rate_limit_presence::absent;
             const auto& rate_limit = configuration_.rate_limit();
             auto limiter = rate_limit || route_limits == route_rate_limit_presence::present ? std::make_unique<rate_limiter>(rate_limit ? std::optional<rate_limit_rule>(rate_limit->rule_) : std::nullopt, route_limits, rate_limit ? rate_limit->capacity_per_worker_ : default_rate_limit_capacity_per_worker) : std::unique_ptr<rate_limiter>{};
@@ -189,18 +124,13 @@ public:
             if (!configuration_.worker_states().empty()) {
                 worker_states_.emplace(configuration_.worker_states());
             }
-            auto table = std::make_unique<route_table>(*plan, controllers, callbacks);
+            auto table = std::make_unique<route_table>(*plan, controllers);
             controllers_ = std::move(controllers);
             plan_ = std::move(plan);
             table_ = std::move(table);
             limiter_ = std::move(limiter);
             current_document_root_ = std::move(initial_document_root);
             adopted_document_root_generation_ = initial_document_root_generation;
-            // Keep the staged options for retries until the plan owns them and
-            // every fallible step has succeeded. Handler addresses stay bound.
-            for (auto& route : registrations_) {
-                route.upgrade_ = std::monostate{};
-            }
             phase_ = phase::frozen;
         } catch (...) {
             worker_states_.reset();
@@ -306,8 +236,7 @@ public:
 
     worker_ref worker_;
     app_configuration configuration_;
-    std::vector<controller_registrar> controller_registrars_{};
-    std::vector<registration> registrations_{};
+    route_collection routes_;
     borrowed_clients clients_;
     std::shared_ptr<standalone_document_root_publisher_state> document_root_;
 
@@ -419,8 +348,8 @@ private:
     }
 
     phase phase_{phase::editable};
-    controller_store controllers_;
     compiled_route_plan_ptr_type plan_;
+    controller_store controllers_;
     std::unique_ptr<route_table> table_;
     std::unique_ptr<rate_limiter> limiter_;
     std::uint64_t adopted_document_root_generation_{0};
@@ -443,38 +372,40 @@ detail::router_state& router::editable_state() {
     return *state_;
 }
 
-router::registration_guard::registration_guard(router& owner) :
-    state_(owner.editable_state()) {
-    state_.phase_ = detail::router_state::phase::registering;
+detail::route_registration_sink router::registration_sink() noexcept {
+    return detail::route_registration_sink(
+        state_->routes_,
+        detail::route_registration_hooks{
+            .context_ = state_.get(),
+            .require_editable_ =
+                [](void* raw) {
+        static_cast<detail::router_state*>(raw)->require_editable();
+    },
+            .begin_register_ =
+                [](void* raw) {
+        auto& state = *static_cast<detail::router_state*>(raw);
+        state.require_editable();
+        state.phase_ = detail::router_state::phase::registering;
+    },
+            .end_register_ =
+                [](void* raw) noexcept {
+        static_cast<detail::router_state*>(raw)->phase_ = detail::router_state::phase::editable;
+    },
+        });
 }
 
-router::registration_guard::~registration_guard() {
-    state_.phase_ = detail::router_state::phase::editable;
-}
-
-::ruvia::router& ::ruvia::router::add_controllers(std::span<const detail::controller_registrar> registrars) {
-    auto& controllers = editable_state().controller_registrars_;
-    controllers.insert(controllers.end(), registrars.begin(), registrars.end());
-    return *this;
-}
-
-::ruvia::router& ::ruvia::router::add_http(std::string&& method, std::string&& path, router_handler&& handler, descriptor_list&& modifiers) {
-    state_->registrations_.emplace_back(std::move(method), std::move(path), std::move(handler), std::move(modifiers));
-    return *this;
-}
-
-::ruvia::router& ::ruvia::router::add_http(std::string&& method, std::string&& path, router_stream_handler&& handler, descriptor_list&& modifiers) {
-    state_->registrations_.emplace_back(std::move(method), std::move(path), std::move(handler), std::move(modifiers));
-    return *this;
-}
-
-::ruvia::router& ::ruvia::router::add_websocket(std::string&& path, router_stream_handler&& handler, websocket_route_config&& config, descriptor_list&& modifiers) {
-    state_->registrations_.emplace_back("GET", std::move(path), std::move(handler), std::move(modifiers), std::move(config));
-    return *this;
-}
-
-::ruvia::router& ::ruvia::router::add_tunnel(std::string&& protocol, std::string&& target, router_stream_handler&& handler, http_tunnel_route_config config, descriptor_list&& modifiers) {
-    state_->registrations_.emplace_back("CONNECT", std::move(target), std::move(handler), std::move(modifiers), detail::router_state::tunnel_upgrade{std::move(protocol), config});
+::ruvia::router& ::ruvia::router::apply_routes(route_configurator configure) & {
+    auto& state = editable_state();
+    if (!configure) {
+        throw std::invalid_argument("route configurator must not be empty");
+    }
+    detail::route_collection staged;
+    {
+        [[maybe_unused]] auto guard = registration_sink().make_guard();
+        auto builder = detail::routes_access::make(staged);
+        configure(builder);
+    }
+    state.routes_.merge_from(std::move(staged));
     return *this;
 }
 
