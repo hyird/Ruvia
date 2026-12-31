@@ -23,6 +23,7 @@
 #include "message/http_message_access.h"
 #include "message/http_response_framing.h"
 #include "message/http_wire_writer.h"
+#include "multipart/http_multipart_syntax.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/detail/response_header_batch.h"
@@ -217,35 +218,28 @@ bool has_http_response_challenge(const http_response_headers& headers, std::stri
     return found && unique_parameters();
 }
 
-bool valid_http_response_lists(const http_response_headers& headers) noexcept {
-    // RFC 9110 §§5.2, 5.6.1.1: an empty Allow or Trailer line is valid
-    // on its own, not as an empty member of the combined field value.
-    std::uint32_t seen = 0;
-    std::uint32_t empty = 0;
+bool valid_http_response_metadata(const http_response_headers& headers) noexcept {
+    constexpr auto checked = response_header_allow | response_header_trailer | response_header_accept_ranges | response_header_etag | response_header_vary;
+    if (!response_has_known_header(headers, checked)) {
+        return true;
+    }
+    response_metadata_state state;
     for (const auto& header : headers) {
         const auto bit = http_response_header_access::known_bit(header);
-        if (bit != response_header_allow && bit != response_header_trailer) {
-            continue;
-        }
-        const auto value = header.value();
-        if (value.empty()) {
-            empty |= bit;
-        }
-        if ((seen & empty & bit) != 0) {
+        if ((bit & checked) != 0 && !state.accept(bit, header.value())) {
             return false;
-        }
-        seen |= bit;
-        // Trailer names were checked on insertion. Allow is #method (§10.2.1).
-        if (bit == response_header_allow && !value.empty()) {
-            const auto status = http_visit_token_list(value, http_field_list_role::sender, [](std::string_view) noexcept {
-                return true;
-            });
-            if (status != http_field_list_parse_status::ok) {
-                return false;
-            }
         }
     }
     return true;
+}
+
+bool valid_partial_response_fields(const http_response_headers& headers, std::optional<std::uint64_t> content_length) noexcept {
+    const auto* range = http_response_header_state_access::known_header(headers, response_header_content_range);
+    const auto [type, parameters] = split_http_field_parameters(http_response_header_state_access::known_header_value(headers, response_header_content_type));
+    if (http_ascii_equals_ignore_case(type, "multipart/byteranges")) {
+        return !range && content_length != 0 && multipart_boundary_from_parameters(parameters).has_value();
+    }
+    return range && valid_partial_content_range(range->value(), content_length);
 }
 
 }  // namespace ruvia::detail

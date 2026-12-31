@@ -7,6 +7,7 @@
 
 #include "multiplexed/http_binary_message.h"
 #include "ruvia/http_client_response_head.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_protocol.h"
@@ -84,18 +85,25 @@ public:
         return receive_ == receive_phase::connect_pending && !read_aborted();
     }
     [[nodiscard]] bool websocket_connect_ready() const noexcept {
-        return can_accept_connect() && websocket_requested_ && (read_open() || saw_tunnel_data_);
+        return can_accept_connect() && protocol_ == binary_connect_protocol::websocket && (read_open() || saw_tunnel_data_);
+    }
+    [[nodiscard]] binary_connect_protocol connect_response_protocol(http_status_code status, const http_header_range_view& headers) const noexcept;
+    [[nodiscard]] bool supports_datagrams() const noexcept {
+        return protocol_ == binary_connect_protocol::datagrams;
+    }
+    [[nodiscard]] bool can_send_datagram() const noexcept {
+        return supports_datagrams() && (send_ == send_phase::connect_pending || send_ == send_phase::tunnel);
     }
     void send_response_head(const http_binary_response_head_plan& plan, bool has_etag) noexcept;
     [[nodiscard]] bool sent_etag() const noexcept {
         return sent_etag_;
     }
-    void accept_connect() noexcept;
+    void accept_connect(binary_connect_protocol protocol) noexcept;
 
     // Decide the signal without releasing the writer until its event is queued.
     [[nodiscard]] std::optional<http_client_request_content_signal> content_signal(http_status_code status) const noexcept;
     void receive_informational(std::optional<http_client_request_content_signal> signal) noexcept;
-    [[nodiscard]] binary_response_result receive_final_response(const http_remote_content_state& content, bool tunnel) noexcept;
+    [[nodiscard]] binary_response_result receive_final_response(const http_remote_content_state& content, binary_connect_protocol protocol) noexcept;
     [[nodiscard]] http_request_content_release_status release_request_content() noexcept;
 
     // Check the whole offer before flow control chooses a prefix. A FIN is
@@ -156,7 +164,7 @@ private:
     receive_phase receive_{receive_phase::head_pending};
     read_state read_{read_state::open};
     bool exact_ : 1 {false};  // UINT64_MAX is a valid declared length.
-    bool websocket_requested_ : 1 {false};
+    binary_connect_protocol protocol_ : 3 {binary_connect_protocol::none};
     bool saw_tunnel_data_ : 1 {false};
     bool sent_etag_ : 1 {false};
 };

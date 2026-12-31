@@ -196,6 +196,9 @@ private:
 // an Upgrade protocol at serialization; a 101 cannot also signal close.
 // A 401 or 407 requires a WWW-Authenticate or Proxy-Authenticate challenge,
 // respectively. A 405 requires Allow, which may be empty.
+// A 206 representation requires a satisfied Content-Range matching the
+// known byte length, or multipart/byteranges with a valid boundary and
+// no top-level Content-Range.
 [[nodiscard]] tl::expected<void, http_response_head_error> append_http1_response_head(const http_response& response, http_response_head_buffer& head, const http1_response_head_plan& plan, std::optional<std::time_t> generated_date = std::nullopt);
 
 // Append only field lines; chunk delimiters belong to the caller. Inputs may

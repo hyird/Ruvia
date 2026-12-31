@@ -41,16 +41,20 @@ namespace {
 
 }  // namespace
 
-void http3_connection::impl::reject_received_message(stream_state& stream) {
+void http3_connection::impl::reject_received_message(stream_state& stream, http3_error_code error) {
     if (stream.message_.read_aborted()) {
         return;
     }
-    stream.disposition_ = stream_disposition::rejected_message;
-    progress_.mark_stream(static_cast<http_stream_id>(stream.id_));
+    const auto id = stream.id_;
+    const bool reset = error == http3_error_code::message_error || stream.write_open_on_transport();
+    stream.disposition_ = error == http3_error_code::datagram_error ? stream_disposition::rejected_datagram : stream_disposition::rejected_message;
+    progress_.mark_stream(static_cast<http_stream_id>(id));
     stream.note_abort(http_stream_close_source::local);
-    abort_stream(stream, {.read_ = true, .write_ = true});
-    publish_action(stream.id_, http3_transport_action::stop_sending, http3_error_code::message_error, http3_transport_action_origin::local);
-    publish_action(stream.id_, http3_transport_action::reset_stream, http3_error_code::message_error, http3_transport_action_origin::local);
+    abort_stream(stream, {.read_ = true, .write_ = reset});
+    publish_action(id, http3_transport_action::stop_sending, error, http3_transport_action_origin::local);
+    if (reset) {
+        publish_action(id, http3_transport_action::reset_stream, error, http3_transport_action_origin::local);
+    }
 }
 
 void http3_connection::impl::report_unprocessed(stream_state& stream) {
@@ -352,28 +356,34 @@ int http3_connection::impl::end_origin_callback(nghttp3_conn*, void* user_data) 
 int http3_connection::impl::stream_close_callback(nghttp3_conn*, std::uint32_t flags, std::int64_t stream_id, std::uint64_t receive_error, std::uint64_t send_error, void* user_data, void* stream_user_data) noexcept {
     auto& self = *static_cast<impl*>(user_data);
     const auto* stream = stream_user_data != nullptr ? static_cast<const stream_state*>(stream_user_data) : self.find_stream(stream_id);
-    if (stream && stream->unprocessed()) {
-        return 0;
-    }
     const bool has_rx = (flags & NGHTTP3_STREAM_CLOSE_FLAG_RX_APP_ERROR_CODE_SET) != 0;
     const bool has_tx = (flags & NGHTTP3_STREAM_CLOSE_FLAG_TX_APP_ERROR_CODE_SET) != 0;
-    if (!has_rx && !has_tx && !(stream && stream->rejected_message())) {
+    const auto rx = static_cast<http3_error_code>(receive_error);
+    const auto rejection = stream ? stream->rejection_error() : std::nullopt;
+    const bool notify = !(stream && stream->unprocessed()) && (has_rx || has_tx || rejection);
+    const bool rejected = has_rx && self.peer_rejected_request(stream, rx);
+    const auto source = stream && stream->abort_source_ ? *stream->abort_source_ : (has_rx ? http_stream_close_source::peer : http_stream_close_source::local);
+    self.retire_stream(stream_id);
+    if (!notify) {
         return 0;
     }
-    const auto rx = static_cast<http3_error_code>(receive_error);
     const auto tx = static_cast<http3_error_code>(send_error);
     // Prefer a known failure (RX before TX). An unknown value has no error
     // semantics but carries more diagnostic information than H3_NO_ERROR.
-    auto error = http3_error_code::message_error;
+    auto error = rejection.value_or(http3_error_code::message_error);
     if (has_rx) {
         error = rx;
     }
     if (has_tx && (!has_rx || rx == http3_error_code::no_error || (effective_http_error(rx) == http3_error_code::no_error && effective_http_error(tx) != http3_error_code::no_error))) {
         error = tx;
     }
-    const auto source = stream && stream->abort_source_ ? *stream->abort_source_ : (has_rx ? http_stream_close_source::peer : http_stream_close_source::local);
     return callback_guard(self, [&] {
-        self.events_.push(detail::http_stream_event_access::make<http3_event::stream_closed_type>(static_cast<http_stream_id>(stream_id), error, source));
+        if (rejected) {
+            // The reset was first reported at retirement; no open half remains.
+            self.events_.push(detail::http_stream_event_access::make<http_stream_request_unprocessed_event>(static_cast<http_stream_id>(stream_id)));
+        } else {
+            self.events_.push(detail::http_stream_event_access::make<http3_event::stream_closed_type>(static_cast<http_stream_id>(stream_id), error, source));
+        }
     });
 }
 
@@ -403,7 +413,7 @@ http3_transport_status http3_connection::impl::shutdown_stream(std::int64_t stre
         return http3_transport_status::accepted;
     }
     try {
-        if (role_ == http_connection_role::client && stream && *peer_error == http3_error_code::request_rejected && stream->message_.head_submitted() && !stream->message_.received_any_response_head()) {
+        if (peer_rejected_request(stream, *peer_error)) {
             report_unprocessed(*stream);
             return connection_error_ ? http3_transport_status::protocol_error : http3_transport_status::accepted;
         }

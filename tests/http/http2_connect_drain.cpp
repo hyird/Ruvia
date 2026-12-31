@@ -474,15 +474,16 @@ TEST(Ruvia, http2_enable_connect_protocol_and_connect_content_length_rules) {
         EXPECT_FALSE(take_request_head(disabled).has_value());
         EXPECT_TRUE(disabled.stream_aborted(1));
     }
-    // 2. CONNECT accepts CL: 0 and resets nonzero CL; WebSocket accepts CL: 0 and early DATA(END_STREAM).
+    // Plain CONNECT and WebSocket allow CL: 0; Capsule Protocol forbids even zero.
     for (const std::string_view protocol : {std::string_view{}, std::string_view{"connect-udp"}}) {
         for (const std::string_view len : {std::string_view{"0"}, std::string_view{"3"}}) {
             auto server = server_without_preface();
             auto block = connect_block(protocol);
             ruvia::test::hpack_encoder::encode_header(block, "content-length", len);
             ASSERT_EQ(feed_wire(server, opening_wire() + make_frame(ruvia::http2_frame_type::headers, flag_end_headers, 1, block)), ruvia::http2_feed_status::accepted);
-            EXPECT_EQ(take_request_head(server).has_value(), len == "0");
-            EXPECT_EQ(has_frame(take_frames(server), ruvia::http2_frame_type::rst_stream, 1), len != "0");
+            const bool accepted = protocol.empty() && len == "0";
+            EXPECT_EQ(take_request_head(server).has_value(), accepted);
+            EXPECT_EQ(has_frame(take_frames(server), ruvia::http2_frame_type::rst_stream, 1), !accepted);
         }
     }
     const std::string_view ws_close("\x88\x82\x00\x00\x00\x00\x03\xe8", 8);

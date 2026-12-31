@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "fields/http_field_text.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header_views.h"
@@ -73,10 +74,6 @@ struct forwarded_hop final {
 }
 
 [[nodiscard]] std::optional<http_scheme> parse_rfc7239_scheme(std::string_view value) noexcept {
-    value = http_trim_ows(value);
-    if (value.empty()) {
-        return std::nullopt;
-    }
     if (!value.starts_with('"')) {
         return parse_http_scheme_name(value);
     }
@@ -90,9 +87,7 @@ struct forwarded_hop final {
         }
         name[size++] = static_cast<char>(byte);
     }
-    return cursor.closed() && cursor.consumed() == value.size()
-        ? parse_http_scheme_name({name.data(), size})
-        : std::nullopt;
+    return parse_http_scheme_name({name.data(), size});
 }
 
 [[nodiscard]] bool consume_rfc7239_node_port(http_quoted_string_cursor& cursor) noexcept {
@@ -122,10 +117,6 @@ struct forwarded_hop final {
 }
 
 [[nodiscard]] std::optional<ip_address> parse_rfc7239_node_address(std::string_view value) noexcept {
-    value = http_trim_ows(value);
-    if (value.empty()) {
-        return std::nullopt;
-    }
     // RFC 7239 §6: unquoted token node values may only be bare IPv4 literals
     // (IPv6 brackets and ':' port separators are not HTTP token characters).
     if (!value.starts_with('"')) {
@@ -159,8 +150,7 @@ struct forwarded_hop final {
         }
         has_byte = cursor.next(byte);
     }
-    if ((has_byte && (byte != ':' || !consume_rfc7239_node_port(cursor))) ||
-        !cursor.closed() || cursor.consumed() != value.size()) {
+    if (has_byte && (byte != ':' || !consume_rfc7239_node_port(cursor))) {
         return std::nullopt;
     }
     const auto parsed = ip_address::try_parse({address.data(), size});
@@ -174,7 +164,23 @@ struct forwarded_hop final {
     forwarded_hop hop{};
     bool saw_for = false;
     bool saw_proto = false;
-    http_visit_semicolon_parameters_quoted_field(element, [&](std::string_view name, std::string_view value) noexcept {
+    // RFC 7239 §4 allows empty slots but no OWS within a forwarded-element.
+    // Keep a malformed element as an unidentified hop rather than skipping it.
+    while (!element.empty()) {
+        if (element.front() == ';') {
+            element.remove_prefix(1);
+            continue;
+        }
+        const auto size = http_token_prefix_size(element);
+        if (size == 0 || size == element.size() || element[size] != '=') {
+            return {};
+        }
+        const auto name = element.substr(0, size);
+        element.remove_prefix(size + 1);
+        const auto value = detail::consume_http_parameter_value(element);
+        if (value.empty() || (!element.empty() && element.front() != ';')) {
+            return {};
+        }
         if (http_ascii_equals_ignore_case(name, "for")) {
             if (saw_for) {
                 hop.address_.reset();
@@ -190,8 +196,7 @@ struct forwarded_hop final {
                 hop.scheme_ = parse_rfc7239_scheme(value);
             }
         }
-        return true;
-    });
+    }
     return hop;
 }
 

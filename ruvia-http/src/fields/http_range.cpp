@@ -20,6 +20,7 @@
 #include "fields/http_field_text.h"
 #include "message/http_wire_writer.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/detail/http_multipart_ranges.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_field_syntax.h"
@@ -418,27 +419,87 @@ http_byte_range_set resolve_http_byte_range_set(std::string_view field_value, ht
     return result;
 }
 
-std::optional<http_content_range> parse_http_content_range(std::string_view field_value) noexcept {
-    constexpr std::string_view unit = "bytes";
-    if (!http_ascii_starts_with_ignore_case(field_value, unit) || field_value.size() == unit.size() || field_value[unit.size()] != ' ') {
-        return std::nullopt;
-    }
-    auto spec = field_value.substr(unit.size() + 1);
+namespace {
+
+struct byte_content_range final {
+    range_decimal first_;
+    range_decimal last_;
+    range_decimal total_;  // No digits denotes '*'.
+};
+
+[[nodiscard]] std::optional<byte_content_range> parse_byte_content_range(std::string_view spec) noexcept {
     const auto first = consume_range_decimal(spec);
-    if (!first.exact() || !spec.starts_with('-')) {
+    if (!first.has_digits_ || !spec.starts_with('-')) {
         return std::nullopt;
     }
     spec.remove_prefix(1);
     const auto last = consume_range_decimal(spec);
-    if (!last.exact() || !spec.starts_with('/')) {
+    if (!last.has_digits_ || !spec.starts_with('/') || range_bound_greater(first, last)) {
         return std::nullopt;
     }
     spec.remove_prefix(1);
+    if (spec == "*") {
+        return byte_content_range{first, last, {}};
+    }
     const auto total = consume_range_decimal(spec);
-    if (!total.exact() || !spec.empty()) {
+    if (!total.has_digits_ || !spec.empty() || !range_bound_greater(total, last)) {
         return std::nullopt;
     }
-    return http_content_range::try_make(first.value_, last.value_, total.value_);
+    return byte_content_range{first, last, total};
+}
+
+// A small slice can start beyond UINT64_MAX. Compare first + (length - 1)
+// to last in decimal only when the upper bound overflowed (RFC 9110 §14.1.2).
+[[nodiscard]] bool matches_byte_range_length(const byte_content_range& range, std::uint64_t length) noexcept {
+    if (length == 0) {
+        return false;
+    }
+    auto offset = length - 1;
+    if (range.last_.exact()) {
+        return range.last_.value_ - range.first_.value_ == offset;
+    }
+    std::array<char, max_decimal_size> digits;
+    auto first = range.first_.exact() ? format_decimal(digits, range.first_.value_) : range.first_.overflow_digits_;
+    auto last = range.last_.overflow_digits_;
+    while (!last.empty()) {
+        const auto sum = offset % 10 + (first.empty() ? 0U : static_cast<unsigned>(first.back() - '0'));
+        if (sum % 10 != static_cast<unsigned>(last.back() - '0')) {
+            return false;
+        }
+        offset = offset / 10 + sum / 10;
+        if (!first.empty()) {
+            first.remove_suffix(1);
+        }
+        last.remove_suffix(1);
+    }
+    return offset == 0 && first.empty();
+}
+
+}  // namespace
+
+std::optional<http_content_range> parse_http_content_range(std::string_view field_value) noexcept {
+    if (!http_ascii_starts_with_ignore_case(field_value, detail::http_content_range_prefix)) {
+        return std::nullopt;
+    }
+    const auto range = parse_byte_content_range(field_value.substr(detail::http_content_range_prefix.size()));
+    if (!range || !range->total_.exact()) {
+        return std::nullopt;
+    }
+    return http_content_range::try_make(range->first_.value_, range->last_.value_, range->total_.value_);
+}
+
+bool detail::valid_partial_content_range(std::string_view value, std::optional<std::uint64_t> content_length) noexcept {
+    const auto unit_size = http_token_prefix_size(value);
+    if (unit_size == 0 || unit_size == value.size() || value[unit_size] != ' ') {
+        return false;
+    }
+    const auto spec = value.substr(unit_size + 1);
+    if (!http_ascii_equals_ignore_case(value.substr(0, unit_size), "bytes")) {
+        // Extension units define their own positions and need not count octets.
+        return !spec.empty() && !is_http_ows_char(spec.front()) && !spec.starts_with("*/");
+    }
+    const auto range = parse_byte_content_range(spec);
+    return range && (!content_length || matches_byte_range_length(*range, *content_length));
 }
 
 std::optional<std::uint64_t> compute_http_byte_range_content_length(std::span<const http_byte_range> ranges, http_content_length representation_length_value, std::string_view media_type, std::string_view boundary) noexcept {

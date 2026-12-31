@@ -20,8 +20,8 @@
 namespace ruvia::detail {
 
 struct http1_client_request_field_facts final {
-    explicit http1_client_request_field_facts(http_request_field_source source) noexcept :
-        fields_(request_field_framing::http1, http_field_list_role::sender, source) {}
+    explicit http1_client_request_field_facts(http_request_field_source source, std::string_view method = "GET") noexcept :
+        fields_(request_field_framing::http1, http_field_list_role::sender, source, method) {}
 
     // The caller's fields, charged by the shared field-section rule.
     http_field_section_budget section_;
@@ -33,6 +33,9 @@ struct http1_client_request_field_facts final {
     std::size_t upgrade_field_count_{0};
     bool has_te_{false};
     bool has_keep_alive_{false};
+    bool has_cookie_{false};
+    bool has_cookie_value_{false};
+    bool join_cookies_{false};
     // The caller declared trailer fields; the writer requires chunked content.
     bool has_trailer_{false};
 };

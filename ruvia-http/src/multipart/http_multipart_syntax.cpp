@@ -174,6 +174,25 @@ template <typename visitor_type>
 
 }  // namespace
 
+std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string_view suffix) noexcept {
+    std::optional<multipart_boundary> boundary;
+    http_mime_parameter_names parameter_names;
+    const bool valid = consume_http_parameters(suffix, [&](std::string_view key, std::string_view& remaining) noexcept {
+        if (!parameter_names.record(key)) {
+            return false;
+        }
+        if (!http_ascii_equals_ignore_case(key, "boundary")) {
+            return !consume_http_parameter_value(remaining).empty();
+        }
+        boundary = consume_multipart_boundary(remaining);
+        return boundary.has_value();
+    });
+    if (!valid) {
+        return std::nullopt;
+    }
+    return boundary;
+}
+
 bool http_valid_mime_media_type(std::string_view value) noexcept {
     if (!http_consume_mime_spacing(value)) {
         return false;
@@ -380,19 +399,8 @@ tl::expected<multipart_boundary, multipart_boundary_error> parse_multipart_bound
     if (!http_ascii_equals_ignore_case(type, "multipart/form-data")) {
         return tl::unexpected(multipart_boundary_error::not_form_data);
     }
-    std::optional<multipart_boundary> boundary;
-    detail::http_mime_parameter_names parameter_names;
-    const bool valid = detail::consume_http_parameters(suffix, [&](std::string_view key, std::string_view& remaining) noexcept {
-        if (!parameter_names.record(key)) {
-            return false;
-        }
-        if (!http_ascii_equals_ignore_case(key, "boundary")) {
-            return !detail::consume_http_parameter_value(remaining).empty();
-        }
-        boundary = detail::consume_multipart_boundary(remaining);
-        return boundary.has_value();
-    });
-    if (!valid || !boundary) {
+    auto boundary = detail::multipart_boundary_from_parameters(suffix);
+    if (!boundary) {
         return tl::unexpected(multipart_boundary_error::invalid_boundary);
     }
     return std::move(*boundary);

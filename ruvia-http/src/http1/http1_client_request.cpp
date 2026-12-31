@@ -70,6 +70,7 @@ constexpr std::string_view content_length_prefix = "Content-Length: ";
 constexpr std::string_view expect_prefix = "Expect: ";
 constexpr std::string_view connection_close = "Connection: close\r\n";
 constexpr std::string_view chunked_header = "Transfer-Encoding: chunked\r\n";
+constexpr std::string_view cookie_separator = "; ";
 
 void append_authority(detail::http_raw_wire_sink& sink, std::string_view host, std::string_view port) noexcept {
     sink.append(host);
@@ -93,7 +94,26 @@ struct request_head_write_plan final {
     bool explicit_content_;
     bool expect_continue_;
     bool generate_connection_close_;
+    bool join_cookies_;
 };
+
+// RFC 6265 §5.4 and RFC 9113 §8.2.3: emit split Cookie values as one
+// field at the first occurrence, keeping the order of nonempty crumbs.
+void write_joined_cookie(detail::http_raw_wire_sink& sink, std::span<const http_header_view> headers) noexcept {
+    sink.append("Cookie: ");
+    bool first = true;
+    for (const auto& header : headers) {
+        if (header.value().empty() || !http_ascii_equals_ignore_case(header.name(), "Cookie")) {
+            continue;
+        }
+        if (!first) {
+            sink.append(cookie_separator);
+        }
+        sink.append(header.value());
+        first = false;
+    }
+    sink.append(crlf);
+}
 
 [[nodiscard]] char* write_request_head(char* output, const request_head_write_plan& plan) noexcept {
     detail::http_raw_wire_sink sink(output);
@@ -112,8 +132,16 @@ struct request_head_write_plan final {
     sink.append(host_prefix);
     append_authority(sink, plan.host_, plan.port_);
     sink.append(crlf);
+    bool cookie_written = false;
     for (const auto& header : plan.headers_) {
-        detail::emit_http1_field_line(sink, header.name(), header.value());
+        if (plan.join_cookies_ && http_ascii_equals_ignore_case(header.name(), "Cookie")) {
+            if (!cookie_written) {
+                write_joined_cookie(sink, plan.headers_);
+                cookie_written = true;
+            }
+        } else {
+            detail::emit_http1_field_line(sink, header.name(), header.value());
+        }
     }
     if (plan.explicit_content_ && plan.content_length_.empty()) {
         sink.append(chunked_header);
@@ -239,8 +267,8 @@ struct measured_request_head final {
     bool expect_continue_{false};
     bool generate_connection_close_{false};
 
-    explicit measured_request_head(http_request_field_source field_source) noexcept :
-        header_facts_(field_source) {}
+    measured_request_head(http_request_field_source field_source, std::string_view method) noexcept :
+        header_facts_(field_source, method) {}
 
     [[nodiscard]] std::string_view port_view() const& noexcept {
         return {port_buffer_.data(), port_size_};
@@ -254,7 +282,7 @@ struct measured_request_head final {
     if (!detail::is_valid_http_request_field_source(field_source)) {
         return tl::unexpected(http1_client_request_prepare_error::invalid_header);
     }
-    measured_request_head measured(field_source);
+    measured_request_head measured(field_source, method);
     measured.connect_ = known_method == http_known_method::connect;
     http1_client_request_prepare_error error = http1_client_request_prepare_error::invalid_header;
     measured.content_ = http1_wire_content(requested_content);
@@ -349,7 +377,7 @@ struct measured_request_head final {
 
     const auto content_state = measured.expect_continue_ ? detail::http1_client_initial_content_state::awaiting_continue : (measured.content_indication_ == http_request_content_indication::will_follow ? detail::http1_client_initial_content_state::pending : detail::http1_client_initial_content_state::complete);
     auto exchange_state = detail::http1_client_request_prepare_result_access::exchange_state(known_method, measured.effective_close_policy_, content_state, std::move(offered_upgrade_protocols));
-    const request_head_write_plan write_plan{origin.host(), measured.port_view(), method, measured.absolute_scheme_, measured.emitted_target_, headers, measured.content_length_view(), measured.connect_, measured.explicit_content_, measured.expect_continue_, measured.generate_connection_close_};
+    const request_head_write_plan write_plan{origin.host(), measured.port_view(), method, measured.absolute_scheme_, measured.emitted_target_, headers, measured.content_length_view(), measured.connect_, measured.explicit_content_, measured.expect_continue_, measured.generate_connection_close_, measured.header_facts_.join_cookies_};
     std::string_view head;
     if (fixed != nullptr) {
         const auto output = fixed->first(head_bytes);
@@ -582,6 +610,20 @@ bool analyze_http1_client_request_field(http_header_view header, const http_fiel
         }
         facts.upgrade_value_bytes_ += value.size();
         ++facts.upgrade_field_count_;
+    } else if (kind == detail::http_field_kind::cookie) {
+        // Only the first line costs a field slot and a name. Empty values
+        // contribute neither a crumb nor a separator to the combined value.
+        const bool separator = facts.has_cookie_value_ && !value.empty();
+        facts.has_cookie_value_ = facts.has_cookie_value_ || !value.empty();
+        if (facts.has_cookie_) {
+            facts.join_cookies_ = true;
+            if ((separator && !facts.section_.add(cookie_separator.size())) || !facts.section_.add(value.size())) {
+                error = http1_client_request_prepare_error::header_too_large;
+                return false;
+            }
+            return true;
+        }
+        facts.has_cookie_ = true;
     } else if (kind == detail::http_field_kind::te) {
         facts.has_te_ = true;
     } else if (field.response_bit_ == response_header_keep_alive) {

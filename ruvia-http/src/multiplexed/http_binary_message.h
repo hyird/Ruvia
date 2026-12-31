@@ -25,6 +25,7 @@
 #include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_priority.h"
@@ -154,6 +155,19 @@ private:
 template <typename nv_type, std::uint8_t never_index_flag, std::uint8_t no_copy_name_flag>
 class http_binary_field_section;
 
+// Retain only the negotiation facts needed after the request head is released.
+enum class binary_connect_protocol : std::uint8_t {
+    none,
+    plain,
+    websocket,
+    extension,
+    extension_with_content_fields,
+    datagrams,
+    invalid,
+};
+
+[[nodiscard]] binary_connect_protocol classify_binary_connect(std::string_view protocol, std::string_view authority, std::string_view path, const http_header_range_view& headers) noexcept;
+
 // One synchronous submission. The WebSocket offer precedes application
 // fields on the wire, but each stays in its original owner's storage.
 struct binary_request_plan final {
@@ -178,6 +192,7 @@ struct binary_request_plan final {
     const http_known_method method_;
     std::optional<std::string_view> authority_;
     std::string_view protocol_;
+    binary_connect_protocol connect_protocol_{binary_connect_protocol::none};
     std::optional<std::uint64_t> declared_length_;
     bool ends_with_head_{true};
     binary_field_names names_;
@@ -273,6 +288,9 @@ public:
     [[nodiscard]] bool has_content_length() const noexcept {
         return content_length_.value().has_value();
     }
+    [[nodiscard]] binary_connect_protocol connect_protocol() const noexcept {
+        return connect_protocol_;
+    }
     [[nodiscard]] const http_stream_request_head_event& head() const& noexcept RUVIA_LIFETIMEBOUND {
         return event_;
     }
@@ -286,6 +304,7 @@ private:
     [[nodiscard]] bool append_cookie(std::string_view value);
 
     http_stream_request_head_event event_;
+    binary_connect_protocol connect_protocol_{binary_connect_protocol::none};
     request_field_state request_fields_{request_field_framing::binary, http_field_list_role::recipient};
     http_content_length_state content_length_;
     bool authority_is_host_{false};

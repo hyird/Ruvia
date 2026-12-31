@@ -130,7 +130,7 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
     }
     // The writer can generate chunk framing but no additional transfer
     // codings. Never silently drop a coding from a supplied stream plan.
-    if (!framing.transfer_codings().empty() || !detail::response_transfer_encoding_replaceable(response) || !detail::has_required_response_fields(response)) {
+    if (!framing.transfer_codings().empty() || !detail::response_transfer_encoding_replaceable(response)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     const auto response_status = body_plan.response_status();
@@ -141,6 +141,9 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
     // HTTP/1 alone can frame a stream with chunked coding or connection close.
     // Those delimiters replace Content-Length except suppressed HEAD metadata.
     const auto content_length = emit_chunked_transfer_encoding || (framing.kind() == http1_framing_kind::close_delimited && !body_plan.body_suppressed()) ? std::nullopt : framed->content_length();
+    if (!detail::has_required_response_fields(response, content_length, body_plan.content_semantics() == http_response_content_semantics::connect_tunnel)) {
+        return tl::unexpected(http_response_head_error::invalid_message);
+    }
     const auto known_bits = detail::response_known_header_bits(response);
 
     const auto reason_phrase = http_reason_phrase(response_status);
@@ -364,8 +367,10 @@ void mark_http1_connection_close(http_response& response, http1_connection_close
     }
 }
 
-tl::expected<http1_request_connection_plan, http_response_head_error> commit_http1_final_response(http_response& response, http1_request_connection_plan plan) {
-    if (!detail::has_required_response_fields(response)) {
+namespace {
+
+[[nodiscard]] tl::expected<http1_request_connection_plan, http_response_head_error> commit_http1_response(http_response& response, http1_request_connection_plan plan, std::optional<std::uint64_t> content_length) {
+    if (!detail::has_required_response_fields(response, content_length, plan.tunnel_request())) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     const auto http1_control_result = detail::http1_final_response_control_plan(response);
@@ -394,8 +399,6 @@ tl::expected<http1_request_connection_plan, http_response_head_error> commit_htt
     return plan;
 }
 
-namespace {
-
 // The length a body-carrying stream declares for itself: a valid
 // Content-Length without a Transfer-Encoding, which overrides it (RFC 9112
 // §6.3). Body-suppressed and no-content responses keep their planned framing.
@@ -411,6 +414,11 @@ namespace {
 }
 
 }  // namespace
+
+tl::expected<http1_request_connection_plan, http_response_head_error> commit_http1_final_response(http_response& response, http1_request_connection_plan plan) {
+    const auto length = response.status() == http_status::partial_content && response.has_body() ? std::optional{response.body_size()} : std::nullopt;
+    return commit_http1_response(response, plan, length);
+}
 
 tl::expected<prepared_http1_response_stream, http_response_head_error> prepare_http1_response_stream_head(http_response response, const http1_response_stream_plan& plan, http_response_trailer_intent trailer_intent) {
     const auto framing = stream_framing(response, plan);
@@ -428,7 +436,15 @@ tl::expected<prepared_http1_response_stream, http_response_head_error> prepare_h
     if (plan.close_policy() == http1_close_policy::close_after_response || (framing.kind() == http1_framing_kind::close_delimited && !body_plan.body_suppressed())) {
         planned_connection = planned_connection.require_close();
     }
-    const auto committed = commit_http1_final_response(response, planned_connection);
+    auto length = framing.kind() == http1_framing_kind::known_length ? std::optional{framing.content_length()} : std::nullopt;
+    if (response.status() == http_status::partial_content && plan.request_method() == http_known_method::head) {
+        const auto fields = detail::plan_framed_streaming_response_fields(body_plan, response);
+        if (!fields) {
+            return tl::unexpected(fields.error());
+        }
+        length = fields->content_length();
+    }
+    const auto committed = commit_http1_response(response, planned_connection, length);
     if (!committed) {
         return tl::unexpected(committed.error());
     }
@@ -465,7 +481,7 @@ tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_u
     }
     // A 101 ends at the head (RFC 9112 §6.3). Reject a trailer declaration
     // before adding Upgrade fields or changing the response status.
-    if (detail::http_response_body_access::body(response).has_representation() || detail::response_has_known_header(response, detail::response_header_content_length | detail::response_header_transfer_encoding | detail::response_header_trailer)) {
+    if (detail::http_response_body_access::body(response).has_representation() || detail::response_has_known_header(response, detail::response_header_content_length | detail::response_header_transfer_encoding | detail::response_header_trailer) || !detail::valid_http_response_metadata(response.headers())) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     const auto http1_control_result = detail::http1_final_response_control_plan(response);
@@ -580,7 +596,7 @@ std::variant<prepared_http1_interim_response, http1_interim_response_buffer_too_
 }
 
 tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_connect_response_head(const http_response& response, http_protocol_version version) noexcept {
-    if ((version != http_protocol_version::http10 && version != http_protocol_version::http11) || !response.status().is_successful() || detail::http_response_body_access::body(response).has_representation()) {
+    if ((version != http_protocol_version::http10 && version != http_protocol_version::http11) || !response.status().is_successful() || detail::http_response_body_access::body(response).has_representation() || !detail::valid_http_response_metadata(response.headers())) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     if (detail::response_has_known_header(response, detail::response_header_content_length | detail::response_header_transfer_encoding | detail::response_header_trailer)) {

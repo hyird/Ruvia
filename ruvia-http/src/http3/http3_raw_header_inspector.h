@@ -137,6 +137,7 @@ public:
     [[nodiscard]] bool incomplete_stream_type(std::int64_t stream_id) const noexcept;
     [[nodiscard]] int inspect_fin(std::int64_t stream_id) const noexcept;
     [[nodiscard]] bool receiving_headers(std::int64_t stream_id) const noexcept;
+    [[nodiscard]] bool qpack_blocked(std::int64_t stream_id) const noexcept;
     void abort_stream_read(std::int64_t stream_id) noexcept;
     void erase_unidirectional(std::int64_t stream_id) noexcept;
     void erase_bidirectional(std::int64_t stream_id) noexcept;

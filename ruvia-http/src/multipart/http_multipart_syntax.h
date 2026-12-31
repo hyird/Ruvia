@@ -18,6 +18,7 @@ struct mime_parameter_value final {
     std::size_t decoded_size_{0};
 };
 
+[[nodiscard]] std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string_view suffix) noexcept;
 [[nodiscard]] bool http_valid_mime_media_type(std::string_view value) noexcept;
 [[nodiscard]] bool http_valid_mime_transfer_encoding(std::string_view value) noexcept;
 

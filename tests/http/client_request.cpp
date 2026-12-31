@@ -285,6 +285,44 @@ TEST(Ruvia, http1_client_request_preparation_field_ownership_and_syntax) {
     }
 }
 
+TEST(Ruvia, http1_client_combines_cookie_fields_on_the_wire) {
+    const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test"});
+    constexpr std::string_view expected = "GET / HTTP/1.1\r\nHost: example.test\r\nCookie: a=1; b=2; c=3\r\nX-Tag: kept\r\n\r\n";
+    constexpr std::string_view last = "b=2; c=3";
+    for (const auto source : {http_request_field_source::generated, http_request_field_source::forwarded}) {
+        std::array<char, expected.size()> output{};
+        std::ranges::copy(last, output.begin());
+        const http_header_view fields[] = {{"Cookie", ""}, {"cookie", "a=1"}, {"X-Tag", "kept"}, {"Cookie", ""}, {"CoOkIe", std::string_view(output.data(), last.size())}};
+        const auto result = prepare_http1_client_request(origin, {.headers_ = fields, .field_source_ = source}, output);
+        const auto* ready = std::get_if<prepared_http1_client_request>(&result);
+        ASSERT_NE(ready, nullptr);
+        EXPECT_EQ(ready->head(), expected);
+    }
+
+    // Only the emitted field counts against the limit, alongside Host.
+    std::array<http_header_view, max_http_header_fields + 1> fields{};
+    fields.fill({"X", "v"});
+    fields[0] = {"Cookie", "a=1"};
+    fields[1] = {"cookie", "b=2"};
+    const prepared_fixture exact(origin, {.headers_ = std::span(fields).first(max_http_header_fields)});
+    const auto* ready = std::get_if<prepared_http1_client_request>(&exact.result_);
+    ASSERT_NE(ready, nullptr);
+    EXPECT_NE(ready->head().find("\r\nCookie: a=1; b=2\r\n"), std::string_view::npos);
+    EXPECT_EQ(prepare_error({.headers_ = fields}), http1_client_request_prepare_error::header_too_large);
+}
+
+TEST(Ruvia, http1_client_disallows_generated_trace_credentials) {
+    const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test"});
+    for (const auto& field : {http_header_view{"Authorization", "Bearer example"}, {"proxy-Authorization", "Basic dGVzdA=="}, {"CoOkIe", "a=1"}}) {
+        const http_header_view fields[] = {field};
+        EXPECT_EQ(prepare_error({.method_ = "TRACE", .headers_ = fields}), http1_client_request_prepare_error::invalid_header);
+        const prepared_fixture extension(origin, {.method_ = "trace", .headers_ = fields});
+        EXPECT_TRUE(std::holds_alternative<prepared_http1_client_request>(extension.result_));
+        const prepared_fixture forwarded(origin, {.method_ = "TRACE", .headers_ = fields, .field_source_ = http_request_field_source::forwarded});
+        EXPECT_TRUE(std::holds_alternative<prepared_http1_client_request>(forwarded.result_));
+    }
+}
+
 TEST(Ruvia, http1_client_request_preparation_hop_by_hop_and_te_contracts) {
     struct hop_failure final {
         std::array<http_header_view, 2> headers_;

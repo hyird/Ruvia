@@ -254,6 +254,25 @@ TEST(Ruvia, http_connect_udp_handshake_authority_and_field_matrix) {
         EXPECT_EQ(validate_http_connect_udp_request_to_send(http2, request), tl::unexpected(invalid_request));
     }
     EXPECT_EQ(validate_http_connect_udp_request_to_send(http11, {.authority_ = "example.test", .headers_ = h1_f, .expectation_ = http_client_request_expectation::continue_}), tl::unexpected(invalid_request));
+    const std::array expect{cap_true[0], http_header_view{"Expect", "100-continue"}};
+    EXPECT_EQ(validate_http_connect_udp_request_to_send(http2, h2("CONNECT", "connect-udp", "https", expect)), tl::unexpected(invalid_request));
+    std::array te_upgrade{h1_f[0], h1_f[1], h1_f[2], cap_true[0], te_ok[1]};
+    const http_request_head_view te_request{.authority_ = "example.test", .headers_ = te_upgrade};
+    EXPECT_EQ(validate_http_connect_udp_request_to_send(http11, te_request), tl::unexpected(invalid_request));
+    te_upgrade[1] = {"Connection", "Upgrade, TE"};
+    EXPECT_TRUE(validate_http_connect_udp_request_to_send(http11, te_request).has_value());
+    te_upgrade[4] = {"TE", "chunked"};
+    EXPECT_EQ(validate_http_connect_udp_request_to_send(http11, te_request), tl::unexpected(invalid_request));
+
+    for (const auto host : {"example.test", "EXAMPLE.test", "example.test:443", "example.test:"}) {
+        const std::array fields{cap_true[0], http_header_view{"host", host}};
+        const auto request = h2("CONNECT", "connect-udp", "https", fields);
+        EXPECT_TRUE(validate_http_connect_udp_request(http2, request).has_value()) << host;
+        EXPECT_TRUE(validate_http_connect_udp_request_to_send(http2, request).has_value()) << host;
+        const bool identical = host == "example.test"sv;
+        EXPECT_EQ(validate_http_connect_udp_request(http3, request).has_value(), identical) << host;
+        EXPECT_EQ(validate_http_connect_udp_request_to_send(http3, request).has_value(), identical) << host;
+    }
     for (const auto& bad : std::array{h2("GET", "connect-udp", "https", cap_true), h2("CONNECT", "websocket", "https", cap_true), h2("CONNECT", "connect-udp", "", cap_true), h2("CONNECT", "connect-udp", "https", upg_f), h2("CONNECT", "connect-udp", "https", cl0_f), h2("CONNECT", "connect-udp", "https", cl5_f), h2("CONNECT", "connect-udp", "https", te_bad)}) {
         EXPECT_FALSE(validate_http_connect_udp_request(http2, bad).has_value());
     }
@@ -297,6 +316,10 @@ TEST(Ruvia, http_connect_udp_request_and_response_preparation) {
     http_response_head_buffer head;
     ASSERT_TRUE(plan && append_http1_response_head(*prep1, head, *plan).has_value());
     EXPECT_TRUE(head.view().starts_with("HTTP/1.1 101 ") && head.view().find("Connection: Upgrade\r\n") != std::string_view::npos && head.view().find("Content-Length:") == std::string_view::npos && head.view().find("Transfer-Encoding:") == std::string_view::npos);
+    prep1->header("Capsule-Protocol", "?0");
+    EXPECT_EQ(prepare_http1_connect_udp_response_head(*prep1), tl::unexpected(http_response_head_error::invalid_message));
+    prep1->remove_header("Capsule-Protocol");
+    EXPECT_EQ(prepare_http1_connect_udp_response_head(*prep1), tl::unexpected(http_response_head_error::invalid_message));
 
     h2_r.status(http_status::created);
     h2_p.status(http_status::ok);

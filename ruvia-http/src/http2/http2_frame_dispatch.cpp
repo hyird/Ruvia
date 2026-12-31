@@ -395,17 +395,22 @@ void http2_engine::on_advertisement_frame(const nghttp2_frame_hd& header) {
         return;
     }
     const auto stream_id = static_cast<std::uint32_t>(header.stream_id);
-    if (stream_id != 0) {
-        // ALTSVC is ignored on a CONNECT tunnel or a still-reserved push stream (RFC 7838 §4).
-        const auto* stream = streams_.find(stream_id);
-        if (stream == nullptr || stream->closed() || stream->push_reservation() != http2_push_reservation::none || stream->message_.is_connect()) {
-            return;
-        }
+    const auto* stream = stream_id == 0 ? nullptr : streams_.find(stream_id);
+    if (stream_id != 0 && (stream == nullptr || stream->closed() || stream->push_reservation() != http2_push_reservation::none)) {
+        return;
     }
     auto advertisement = decode_http2_alternative_service(stream_id, payload);
-    if (advertisement) {
-        events_.push(http2_event(std::move(*advertisement)));
+    if (!advertisement) {
+        return;  // Ignore invalid origin associations first (RFC 7838 §4).
     }
+    if (stream != nullptr && stream->message_.is_connect()) {
+        if (stream->message_.tunnel_established()) {
+            // RFC 9113 §8.5 permits only DATA and stream management on a tunnel.
+            reset_stream_for_peer_error(stream_id, http2_error_code::protocol_error);
+        }
+        return;
+    }
+    events_.push(http2_event(std::move(*advertisement)));
 }
 
 void http2_engine::on_priority_update_frame(const nghttp2_frame& frame) {

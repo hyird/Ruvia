@@ -359,6 +359,12 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
             if (type == static_cast<std::uint64_t>(http3_frame_type::cancel_push)) {
                 const bool varint_size = length == 1 || length == 2 || length == 4 || length == 8;
                 record_protocol_error(varint_size ? NGHTTP3_ERR_H3_ID_ERROR : NGHTTP3_ERR_H3_FRAME_ERROR);
+            } else if (type == static_cast<std::uint64_t>(http3_frame_type::priority_update_push)) {
+                if (role_ == http_connection_role::client) {
+                    record_protocol_error(NGHTTP3_ERR_H3_FRAME_UNEXPECTED);
+                } else if (length == 0) {
+                    record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);
+                }
             }
         };
         control_scanner_.scan(bytes, frame_callback, [](std::uint64_t, std::span<const std::byte>, bool) noexcept {});
@@ -435,6 +441,11 @@ bool http3_raw_header_inspector::receiving_headers(std::int64_t stream_id) const
     const auto* stream = bidi_streams_.find(stream_id);
     // QPACK can be blocked even after the whole frame arrived.
     return stream && (stream->blocked_ || stream->frame_scanner_.receiving_headers());
+}
+
+bool http3_raw_header_inspector::qpack_blocked(std::int64_t stream_id) const noexcept {
+    const auto* stream = bidi_streams_.find(stream_id);
+    return stream && stream->blocked_;
 }
 
 void http3_raw_header_inspector::abort_stream_read(std::int64_t stream_id) noexcept {

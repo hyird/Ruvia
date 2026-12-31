@@ -128,7 +128,8 @@ request_field_status request_field_state::validate_known(http_field_kind kind, s
     if (role_ == http_field_list_role::sender && (kind == http_field_kind::expect || kind == http_field_kind::content_length)) {
         return request_field_status::managed_by_sender;
     }
-    if (!valid_value(kind, value)) {
+    // RFC 9110 §§2.2, 9.3.8: never generate credentials in a reflected request.
+    if ((generating_trace_ && is_request_credential_field(kind)) || !valid_value(kind, value)) {
         return request_field_status::invalid;
     }
     // An empty #list is valid by itself, but combining it with another
@@ -331,31 +332,37 @@ namespace {
     return is_valid_http_trailer_field_value(value, role, is_forbidden_http_response_trailer_field_name);
 }
 
-[[nodiscard]] bool response_trailer_field_valid(std::string_view name, std::string_view value, bool& etag_seen) noexcept {
+[[nodiscard]] bool response_trailer_field_valid(std::string_view name, std::string_view value, response_metadata_state& metadata) noexcept {
     const auto& field = classify_http_field_name(name);
-    if (!field.valid_name(name) || forbidden_response_trailer(name, field)) {
-        return false;
-    }
-    // RFC 9110 §§5.3, 6.5.2: ETag is a singleton, Accept-Ranges is a list.
-    if (field.response_bit_ == response_header_etag) {
-        if (etag_seen || !is_valid_http_entity_tag(value)) {
-            return false;
-        }
-        etag_seen = true;
-        return true;
-    }
-    if (!is_valid_http_header_value(value)) {
-        return false;
-    }
-    if (field.response_bit_ == response_header_accept_ranges) {
-        return !value.empty() && http_visit_token_list(value, http_field_list_role::sender, [](std::string_view) noexcept {
-            return true;
-        }) == http_field_list_parse_status::ok;
-    }
-    return true;
+    return field.valid_name(name) && !forbidden_response_trailer(name, field) && is_valid_http_header_value(value) && metadata.accept(field.response_bit_, value);
 }
 
 }  // namespace
+
+bool response_metadata_state::accept(std::uint32_t bit, std::string_view value) noexcept {
+    // RFC 9110 §§5.2, 5.3, 5.6.1.1: an empty #list is valid only as a
+    // single field line; combining it with another would add an empty member.
+    const bool repeated = (seen_ & bit) != 0;
+    if (repeated && (response_header_append_forbidden(bit) || (empty_lists_ & bit) != 0)) {
+        return false;
+    }
+    seen_ |= bit;
+    if (bit == response_header_etag) {
+        return is_valid_http_entity_tag(value);
+    }
+    if (bit != response_header_allow && bit != response_header_vary && bit != response_header_accept_ranges && bit != response_header_trailer) {
+        return true;
+    }
+    if (value.empty()) {
+        empty_lists_ |= bit;
+        return !repeated && bit != response_header_accept_ranges;
+    }
+    // Trailer names were checked on insertion. The other lists contain
+    // methods, field names (including '*'), or range units, all tokens.
+    return bit == response_header_trailer || http_visit_token_list(value, http_field_list_role::sender, [](std::string_view) noexcept {
+        return true;
+    }) == http_field_list_parse_status::ok;
+}
 
 response_field_status validate_response_field(http_field_kind kind, std::string_view value, response_field_state& state) noexcept {
     switch (kind) {
@@ -391,20 +398,20 @@ namespace ruvia {
 bool is_valid_http_response_field(std::string_view name, std::string_view value) noexcept {
     const auto& field = detail::classify_http_field_name(name);
     detail::response_field_state state;
-    return field.valid_name(name) && is_valid_http_header_value(value) && detail::validate_response_field(field.kind_, value, state) == detail::response_field_status::ok;
+    return field.valid_name(name) && is_valid_http_header_value(value) && detail::validate_response_field(field.kind_, value, state) == detail::response_field_status::ok && detail::response_metadata_state{}.accept(field.response_bit_, value);
 }
 
 http_response_trailer_section validate_http_response_trailers(std::span<const http_header_view> trailers) {
     auto section_size = http_trailer_section_budget();
     const auto empty_section_bytes = section_size.bytes();
-    bool etag_seen = false;
+    detail::response_metadata_state metadata;
     for (const auto& trailer : trailers) {
-        if (!detail::response_trailer_field_valid(trailer.name(), trailer.value(), etag_seen) || !section_size.add_field(trailer.name(), trailer.value())) {
+        if (!detail::response_trailer_field_valid(trailer.name(), trailer.value(), metadata) || !section_size.add_field(trailer.name(), trailer.value())) {
             throw std::invalid_argument("invalid HTTP response trailer section");
         }
     }
     static_assert(max_http_header_bytes <= UINT32_MAX);
-    return http_response_trailer_section(trailers, static_cast<std::uint32_t>(section_size.bytes() - empty_section_bytes), etag_seen);
+    return http_response_trailer_section(trailers, static_cast<std::uint32_t>(section_size.bytes() - empty_section_bytes), metadata.has_etag());
 }
 
 namespace detail {
@@ -434,12 +441,7 @@ const http_field_classification* http_unframed_response_sender_validator::valida
     if (validate_response_field(kind, value, fields_) != response_field_status::ok) {
         return nullptr;
     }
-    const auto bit = field.response_bit_;
-    if ((known_bits_ & bit) != 0 && response_header_append_forbidden(bit)) {
-        return nullptr;
-    }
-    known_bits_ |= bit;
-    return &field;
+    return metadata_.accept(field.response_bit_, value) ? &field : nullptr;
 }
 
 std::size_t http_scan_etag_prefix(std::string_view value) noexcept {

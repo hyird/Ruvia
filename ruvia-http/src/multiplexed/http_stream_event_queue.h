@@ -74,9 +74,13 @@ public:
             return binary_response_result::invalid_message;
         }
         const auto signal = stream.content_signal(response->head_.status());
+        const auto protocol = decoder.content_semantics() == http_response_content_semantics::connect_tunnel ? stream.connect_response_protocol(response->head_.status(), response->head_.headers()) : binary_connect_protocol::none;
+        if (protocol == binary_connect_protocol::invalid) {
+            return binary_response_result::invalid_message;
+        }
         push_payload(http_stream_event_access::make<http_stream_response_head_event>(id, std::move(response->head_), signal, ended));
         progress.mark_stream(id);
-        return stream.receive_final_response(response->content_, decoder.content_semantics() == http_response_content_semantics::connect_tunnel);
+        return stream.receive_final_response(response->content_, protocol);
     }
 
     // Reserve before submitting an irreversible native header block. The
@@ -87,8 +91,8 @@ public:
         }
     }
 
-    void accept_connect(http_stream_id id, binary_stream_state& stream) {
-        stream.accept_connect();
+    void accept_connect(http_stream_id id, binary_stream_state& stream, binary_connect_protocol protocol) {
+        stream.accept_connect(protocol);
         if (stream.read_ended()) {
             push(http_stream_event_access::make<http_stream_tunnel_end_event>(id));
         }

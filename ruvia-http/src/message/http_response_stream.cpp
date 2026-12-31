@@ -1,6 +1,9 @@
 #include "ruvia/http_response_stream.h"
 
+#include <cstdint>
+#include <optional>
 #include <utility>
+#include <variant>
 
 #include "fields/http_field_kind.h"
 #include "message/http_message_access.h"
@@ -14,7 +17,17 @@ tl::expected<http_response_stream_head, http_response_head_error> prepare_http_r
     if (response.status() != commit_plan.body_plan().response_status()) {
         return tl::unexpected(http_response_head_error::response_plan_mismatch);
     }
-    if (!commit_plan.trailer_intent_allowed() || !detail::response_transfer_encoding_replaceable(response) || !detail::has_required_response_fields(response)) {
+    const auto body = commit_plan.body_plan();
+    const auto framing = commit_plan.framing();
+    std::optional<std::uint64_t> length;
+    if (response.status() == http_status::partial_content && (body.body_suppressed() || std::holds_alternative<http_multiplexed_frames>(framing) || framing == http_response_stream_framing(http1_framing_kind::known_length))) {
+        const auto fields = detail::plan_framed_streaming_response_fields(body, response);
+        if (!fields) {
+            return tl::unexpected(fields.error());
+        }
+        length = fields->content_length();
+    }
+    if (!commit_plan.trailer_intent_allowed() || !detail::response_transfer_encoding_replaceable(response) || !detail::has_required_response_fields(response, length, body.content_semantics() == http_response_content_semantics::connect_tunnel)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     detail::normalize_stream_response_headers(response, commit_plan);

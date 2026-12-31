@@ -573,14 +573,15 @@ TEST(Ruvia, http3_quic_engine_handshake_datagrams_credit_and_stateless_reset) {
     // 2. QUIC DATAGRAM FIFO, count/byte backpressure, stream-reset capacity release, and zero initial stream credit.
     {
         constexpr std::size_t pending_bytes = 128;
-        in_memory_h3_pair pair(id, {.max_request_streams_ = 0, .max_pending_datagram_bytes_ = pending_bytes, .http3_ = {.settings_ = {.enable_h3_datagram_ = true}}});
+        in_memory_h3_pair pair(id, {.max_request_streams_ = 0, .max_pending_datagram_bytes_ = pending_bytes, .http3_ = {.settings_ = {.enable_h3_datagram_ = true}, .enable_connect_protocol_ = true}});
+        constexpr ruvia::http_request_head_view udp{.method_ = "CONNECT", .protocol_ = "connect-udp", .authority_ = "localhost", .target_ = "/.well-known/masque/udp/echo.test/53/"};
         pair.start_h3();
         auto& client = *pair.client_;
         EXPECT_FALSE(client.open_request_stream());
         ngtcp2_conn_extend_max_streams_bidi(pair.server_->native(), 2);
         pair.exchange();
         const auto s0 = *client.open_request_stream();
-        ASSERT_EQ(client.submit_request_head(s0, {.method_ = "CONNECT", .authority_ = "localhost:443"}), ruvia::http_submit_status::accepted);
+        ASSERT_EQ(client.submit_request_head(s0, udp), ruvia::http_submit_status::accepted);
         pair.exchange();
         const auto max_sz = client.max_datagram_payload_size(s0);
         ASSERT_GT(max_sz, 0U);
@@ -606,7 +607,7 @@ TEST(Ruvia, http3_quic_engine_handshake_datagrams_credit_and_stateless_reset) {
         EXPECT_EQ(client.max_datagram_payload_size(s0), 0U);
         pair.exchange();
         const auto s1 = *client.open_request_stream();
-        ASSERT_EQ(client.submit_request_head(s1, {.authority_ = "localhost"}), ruvia::http_submit_status::accepted);
+        ASSERT_EQ(client.submit_request_head(s1, udp), ruvia::http_submit_status::accepted);
         EXPECT_EQ(client.submit_datagram(s1, ruvia::as_bytes(pkt)), status::accepted);
     }
 }

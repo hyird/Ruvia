@@ -354,12 +354,15 @@ public:
     [[nodiscard]] bool output_flushed(http_stream_id stream_id) const noexcept;
     [[nodiscard]] std::size_t available_output_bytes(http_stream_id stream_id) const noexcept;
 
+    // RFC 9297 §§2–2.1: unknown or receive-closed streams drop datagrams.
+    // A request without Datagram semantics is aborted, not the connection.
     [[nodiscard]] http3_transport_result read_datagram(std::span<const std::byte> payload) &;
     http3_transport_result read_datagram(std::span<const std::byte>) && = delete;
     template <detail::temporary_owning_contiguous_range<std::byte> bytes_type>
         requires(!std::same_as<std::remove_cvref_t<bytes_type>, borrowed_span<std::byte>>)
     http3_transport_result read_datagram(bytes_type&&) = delete;
     http3_transport_result read_datagram(std::initializer_list<std::byte>) = delete;
+    // Requires negotiated HTTP/3 Datagrams and an eligible open send half.
     [[nodiscard]] std::optional<http3_datagram_prefix> datagram_prefix(http_stream_id stream_id) const noexcept;
     [[nodiscard]] http3_wire_settings local_settings() const noexcept;
     [[nodiscard]] std::optional<http3_wire_settings> peer_settings() const noexcept;

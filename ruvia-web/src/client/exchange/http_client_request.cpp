@@ -405,6 +405,9 @@ http_request_head_view client_request_policy::prepare_request(const http_client_
         }
     };
     const auto append_cookie_field = [&](std::string_view field) {
+        if (field.empty()) {
+            return;
+        }
         if (first_cookie.empty() && cookies.size() == 0) {
             first_cookie = field;
         } else {
@@ -424,8 +427,8 @@ http_request_head_view client_request_policy::prepare_request(const http_client_
         prepared.push_back(http_header_view{name, field.value()});
     }
 
-    // RFC 9110 §9.3.8: TRACE reflects the request, so stored credentials stay
-    // out; caller-written Cookie fields above remain the caller's choice.
+    // RFC 9110 §9.3.8: never add stored credentials to TRACE. The protocol
+    // writer also rejects explicit credentials in newly generated requests.
     // Stored cookies belong to the fixed origin (RFC 6265 §5.4): a tunnel to
     // another authority carries none.
     const auto* fixed = std::get_if<std::string>(&cookies_);

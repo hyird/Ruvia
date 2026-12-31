@@ -11,8 +11,14 @@
 #include "ruvia/http_proxy_forwarding.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_head_view.h"
+#include "ruvia/http_status.h"
 
 namespace ruvia::detail {
+
+// RFC 9297 §3.2: these successful responses cannot start the Capsule Protocol.
+[[nodiscard]] constexpr bool forbids_capsule_protocol(http_status_code status) noexcept {
+    return status == http_status::no_content || status == http_status::reset_content || status == http_status::partial_content;
+}
 
 enum class response_field_status : std::uint8_t {
     ok,
@@ -44,6 +50,20 @@ private:
 [[nodiscard]] bool forbidden_request_trailer(std::string_view name, const http_field_classification& field) noexcept;
 [[nodiscard]] bool forbidden_response_trailer(std::string_view name, const http_field_classification& field) noexcept;
 
+// Validate a section at the point of emission, after any representation
+// transforms have replaced or removed staged metadata.
+class response_metadata_state final {
+public:
+    [[nodiscard]] bool accept(std::uint32_t bit, std::string_view value) noexcept;
+    [[nodiscard]] bool has_etag() const noexcept {
+        return (seen_ & response_header_etag) != 0;
+    }
+
+private:
+    std::uint32_t seen_{0};
+    std::uint32_t empty_lists_{0};
+};
+
 // Interim and WebSocket handshake responses share the same unframed
 // sender rules. Recipients apply their version's message-boundary rules:
 // framing advertisements on a 1xx do not establish content.
@@ -53,7 +73,7 @@ public:
 
 private:
     response_field_state fields_;
-    std::uint32_t known_bits_{0};
+    response_metadata_state metadata_;
 };
 
 [[nodiscard]] inline bool http_is_weak_etag(std::string_view value) noexcept {
@@ -161,10 +181,11 @@ enum class request_field_status : std::uint8_t {
 // Writers check the source before starting the section, even for zero fields.
 class request_field_state final {
 public:
-    explicit request_field_state(request_field_framing framing, http_field_list_role role, http_request_field_source source = http_request_field_source::generated) noexcept :
+    explicit request_field_state(request_field_framing framing, http_field_list_role role, http_request_field_source source = http_request_field_source::generated, std::string_view method = {}) noexcept :
         framing_(framing),
         role_(role),
-        application_role_(source == http_request_field_source::forwarded ? http_field_list_role::recipient : role) {}
+        application_role_(source == http_request_field_source::forwarded ? http_field_list_role::recipient : role),
+        generating_trace_(application_role_ == http_field_list_role::sender && method == "TRACE") {}
 
     // RFC 9110 §§2.2, 5.6.1: forwarding reuses received value grammar,
     // not recipient rules for protocol ownership or repeated fields.
@@ -194,6 +215,7 @@ private:
     request_field_framing framing_;
     http_field_list_role role_;
     http_field_list_role application_role_;
+    bool generating_trace_;
     list_state te_{list_state::absent};
     list_state trailer_{list_state::absent};
 };

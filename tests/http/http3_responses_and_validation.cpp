@@ -246,6 +246,15 @@ TEST(Ruvia, http3_response_head_rejects_connection_specific_fields_and_content_l
     ruvia::http_response missing_allow;
     missing_allow.status(ruvia::http_status::method_not_allowed);
     EXPECT_TRUE(rejected_with(peers.server_.submit_streaming_response_head(0, std::move(missing_allow)), ruvia::http_response_head_error::invalid_message));
+    ruvia::http_response partial;
+    partial.status(ruvia::http_status::partial_content);
+    EXPECT_TRUE(rejected_with(peers.server_.submit_response_head(0, partial), ruvia::http_response_head_error::invalid_message));
+    partial.header("Content-Range", "bytes 4-5/6");
+    partial.header("Content-Length", "3");
+    EXPECT_TRUE(rejected_with(peers.server_.submit_streaming_response_head(0, std::move(partial)), ruvia::http_response_head_error::invalid_message));
+    ruvia::http_response bad_etag;
+    bad_etag.header("ETag", "not-quoted");
+    EXPECT_TRUE(rejected_with(peers.server_.submit_response_head(0, bad_etag), ruvia::http_response_head_error::invalid_message));
     ASSERT_TRUE(peers.to_client(client));
     EXPECT_TRUE(client.headers_.empty());
 

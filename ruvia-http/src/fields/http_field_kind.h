@@ -141,6 +141,10 @@ inline constexpr std::uint32_t response_header_proxy_connection = 1U << 25;
     return bit == response_header_content_length || bit == response_header_content_type || bit == response_header_date || bit == response_header_server || bit == response_header_transfer_encoding || bit == response_header_access_control_allow_origin || bit == response_header_access_control_allow_credentials || bit == response_header_access_control_max_age || bit == response_header_content_range || bit == response_header_etag || bit == response_header_last_modified || bit == response_header_location;
 }
 
+[[nodiscard]] constexpr bool is_request_credential_field(http_field_kind kind) noexcept {
+    return kind == http_field_kind::authorization || kind == http_field_kind::proxy_authorization || kind == http_field_kind::cookie;
+}
+
 // Registry entries have static storage. An empty name denotes an extension;
 // only registered names can outlive the input without a backend copy.
 struct http_field_classification final {
@@ -155,7 +159,7 @@ struct http_field_classification final {
 
     // RFC 7541 §7.1.3 / RFC 9204 §4.2.1.
     [[nodiscard]] constexpr bool never_indexed() const noexcept {
-        return kind_ == http_field_kind::authorization || kind_ == http_field_kind::proxy_authorization || kind_ == http_field_kind::cookie || response_bit_ == response_header_set_cookie;
+        return is_request_credential_field(kind_) || response_bit_ == response_header_set_cookie;
     }
 
     // RFC 9113 §8.2.2 / RFC 9114 §4.2. The response bit also identifies

@@ -86,6 +86,7 @@ public:
     enum class stream_disposition : std::uint8_t {
         normal,
         rejected_message,
+        rejected_datagram,
         unprocessed,
     };
 
@@ -208,8 +209,11 @@ public:
         [[nodiscard]] bool unprocessed() const noexcept {
             return disposition_ == stream_disposition::unprocessed;
         }
-        [[nodiscard]] bool rejected_message() const noexcept {
-            return disposition_ == stream_disposition::rejected_message;
+        [[nodiscard]] std::optional<http3_error_code> rejection_error() const noexcept {
+            if (disposition_ == stream_disposition::rejected_datagram) {
+                return http3_error_code::datagram_error;
+            }
+            return disposition_ == stream_disposition::rejected_message ? std::optional{http3_error_code::message_error} : std::nullopt;
         }
     };
 
@@ -314,19 +318,24 @@ public:
     }
 
     [[nodiscard]] bool can_send_datagram(http_stream_id stream_id) const noexcept {
-        if (connection_error_ || !local_settings_.enable_h3_datagram_ || !peer_settings_ || !peer_settings_->h3_datagram_ || (stream_id & 3U) != 0) {
+        const auto& settings = peer_settings_ ? peer_settings_ : remembered_settings_;
+        if (connection_error_ || !local_settings_.enable_h3_datagram_ || !settings || !settings->h3_datagram_ || (stream_id & 3U) != 0) {
             return false;
         }
         const auto native_id = detail::try_http3_stream_id(stream_id);
         const auto* stream = native_id ? find_stream(*native_id) : nullptr;
-        return stream && !stream->write_aborted();
+        return stream && stream->write_open_on_transport() && stream->message_.can_send_datagram();
     }
 
     void abandon_header_block(stream_state& stream) noexcept;
+    void retire_stream(std::int64_t stream_id) noexcept;
     [[nodiscard]] stream_state* stream_for_shutdown(std::int64_t stream_id);
 
     // --- inbound decoding & callbacks (http3_inbound.cpp) ---------------------
-    void reject_received_message(stream_state& stream);
+    void reject_received_message(stream_state& stream, http3_error_code error = http3_error_code::message_error);
+    [[nodiscard]] bool peer_rejected_request(const stream_state* stream, http3_error_code error) const noexcept {
+        return role_ == http_connection_role::client && stream && error == http3_error_code::request_rejected && stream->message_.head_submitted() && !stream->message_.received_any_response_head();
+    }
     void report_unprocessed(stream_state& stream);
     void report_goaway_unprocessed(std::int64_t goaway_id);
     [[nodiscard]] http3_transport_status shutdown_stream(std::int64_t stream_id, std::optional<http3_error_code> peer_error, http3_transport_action action);

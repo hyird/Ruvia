@@ -5,13 +5,17 @@
 #include <exception>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 #include <tl/expected.hpp>
 
+#include "fields/http_field_validation.h"
 #include "message/http_response_framing.h"
 #include "multiplexed/http_binary_message.h"
+#include "ruvia/http_capsule.h"
 #include "ruvia/http_client_response_head.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_request_expectation.h"
@@ -27,9 +31,54 @@ void binary_stream_state::open_content(std::optional<std::uint64_t> length) noex
     }
 }
 
+namespace {
+
+[[nodiscard]] bool indicates_capsules(const http_header_range_view& headers) noexcept {
+    // RFC 9297 §3.4: a repeated field is not a Boolean Item.
+    const auto field = find_unique_http_header(headers, "capsule-protocol");
+    return field.status_ == unique_lookup_status::found && parse_http_capsule_protocol(field.value_) == true;
+}
+
+[[nodiscard]] bool has_capsule_content_fields(const http_header_range_view& headers) noexcept {
+    // Transfer-Encoding is already forbidden on binary messages.
+    return find_first_http_header(headers, "content-length") || find_first_http_header(headers, "content-type");
+}
+
+}  // namespace
+
+binary_connect_protocol classify_binary_connect(std::string_view protocol, std::string_view authority, std::string_view path, const http_header_range_view& headers) noexcept {
+    if (protocol.empty()) {
+        return binary_connect_protocol::plain;
+    }
+    if (protocol == "websocket") {
+        return binary_connect_protocol::websocket;
+    }
+    // RFC 9298 §3.4 and RFC 9484 §4.4: these tokens define Datagram
+    // semantics even without the optional Capsule-Protocol indication.
+    const bool masque = protocol == "connect-udp" || protocol == "connect-ip";
+    const bool incompatible = has_capsule_content_fields(headers);
+    if (masque || indicates_capsules(headers)) {
+        return incompatible || (masque && (authority.empty() || path.empty())) ? binary_connect_protocol::invalid : binary_connect_protocol::datagrams;
+    }
+    return incompatible ? binary_connect_protocol::extension_with_content_fields : binary_connect_protocol::extension;
+}
+
+binary_connect_protocol binary_stream_state::connect_response_protocol(http_status_code status, const http_header_range_view& headers) const noexcept {
+    if (protocol_ == binary_connect_protocol::plain || protocol_ == binary_connect_protocol::websocket || (!supports_datagrams() && !indicates_capsules(headers))) {
+        return protocol_;
+    }
+    // The response can be the first indication for a custom extension.
+    // RFC 9297 §3.2 applies to both heads when the tunnel is accepted.
+    if (protocol_ == binary_connect_protocol::extension_with_content_fields || forbids_capsule_protocol(status) || has_capsule_content_fields(headers)) {
+        return binary_connect_protocol::invalid;
+    }
+    return binary_connect_protocol::datagrams;
+}
+
 void binary_stream_state::send_request_head(const binary_request_plan& plan) noexcept {
     method_ = plan.method_;
     if (is_connect()) {
+        protocol_ = plan.connect_protocol_;
         send_ = send_phase::connect_pending;
     } else if (plan.ends_with_head_) {
         send_ = send_phase::ended;
@@ -53,7 +102,7 @@ bool binary_stream_state::receive_request_head(binary_request_head_decoder& deco
     method_ = decoder.known_method();
     if (is_connect()) {
         receive_ = receive_phase::connect_pending;
-        websocket_requested_ = head.connect_protocol() == "websocket";
+        protocol_ = decoder.connect_protocol();
     } else {
         receive_ = receive_phase::content;
         if (length) {
@@ -85,7 +134,8 @@ void binary_stream_state::send_response_head(const http_binary_response_head_pla
     }
 }
 
-void binary_stream_state::accept_connect() noexcept {
+void binary_stream_state::accept_connect(binary_connect_protocol protocol) noexcept {
+    protocol_ = protocol;
     receive_ = receive_phase::tunnel;
     // The client may have already sent FIN while waiting for the 2xx.
     if (!send_ended()) {
@@ -112,9 +162,9 @@ void binary_stream_state::receive_informational(std::optional<http_client_reques
     }
 }
 
-binary_response_result binary_stream_state::receive_final_response(const http_remote_content_state& content, bool tunnel) noexcept {
-    if (tunnel) {
-        accept_connect();
+binary_response_result binary_stream_state::receive_final_response(const http_remote_content_state& content, binary_connect_protocol protocol) noexcept {
+    if (protocol != binary_connect_protocol::none) {
+        accept_connect(protocol);
     } else {
         receive_ = receive_phase::content;
         remote_content_ = content;

@@ -442,6 +442,18 @@ TEST(Ruvia, http2_public_request_fields_te_forwarding_and_capacity) {
 }
 
 TEST(Ruvia, http2_public_options_trace_known_empty_and_opaque_metadata) {
+    for (const auto& field : std::to_array<ruvia::http_header_view>({{"Authorization", "Basic YQ=="}, {"proxy-authorization", "Bearer token"}, {"Cookie", "sid=1"}})) {
+        http2_pair peers;
+        ruvia::http_request_head_view trace{.method_ = "TRACE", .authority_ = "example.test", .headers_ = std::span{&field, 1}};
+        EXPECT_EQ(peers.client_.submit_request_head(trace), submission(tl::unexpect, ruvia::http_submit_status::invalid_message));
+        trace.field_source_ = ruvia::http_request_field_source::forwarded;
+        ASSERT_EQ(peers.client_.submit_request_head(trace), submission{1U});
+        peers.to_server();
+        const auto received = drain_log(peers.server_);
+        ASSERT_EQ(received.requests_.size(), 1U);
+        EXPECT_EQ(request_header(received.requests_.front(), field.name()), field.value());
+    }
+
     // 1. Forwarded OPTIONS body keeps missing Content-Type; TRACE with body rejected; TRACE/OPTIONS zero-length accepted.
     for (const auto content : {ruvia::http_request_content_plan::known_length(1), ruvia::http_request_content_plan::streaming(1), ruvia::http_request_content_plan::streaming()}) {
         http2_pair peers;

@@ -190,7 +190,7 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
     if (protocol_ == "websocket") {
         websocket.emplace(http_field_list_role::sender);
     }
-    request_field_state fields{request_field_framing::binary, http_field_list_role::sender, source};
+    request_field_state fields{request_field_framing::binary, http_field_list_role::sender, source, request_.method_.view()};
     std::size_t materialized = static_cast<std::size_t>(request_.expectation_ == http_client_request_expectation::continue_) + static_cast<std::size_t>(length_size_ != 0);
     bool has_cookie = false;
     const auto accept = [&](std::string_view name, std::string_view value) noexcept {
@@ -205,7 +205,7 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
         if ((connect && kind == http_field_kind::trailer) || (!allow_host && kind == http_field_kind::host) || fields.validate(kind, value) != request_field_status::ok) {
             return false;
         }
-        if (kind == http_field_kind::host && ((version_ == http_protocol_version::http3 && value.empty()) || (authority_ && !authority_matches_host(*authority_, value, http_uri_scheme_default_port(scheme))))) {
+        if (kind == http_field_kind::host && !valid_binary_host(version_, scheme, authority_, value)) {
             return false;
         }
         if (websocket && (kind == http_field_kind::sec_websocket_key || (kind == http_field_kind::other && http_ascii_equals_ignore_case(name, "sec-websocket-accept")) || !websocket->observe_header(kind, value))) {
@@ -233,6 +233,12 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
     const bool has_host = fields.seen(http_field_kind::host);
     if (!binary_request_has_required_authority(version_, scheme, request_.target_, authority_.has_value() || (version_ == http_protocol_version::http3 && has_host))) {
         return false;
+    }
+    if (connect) {
+        connect_protocol_ = classify_binary_connect(protocol_, *authority_, request_.target_, request_.headers_);
+        if (connect_protocol_ == binary_connect_protocol::invalid) {
+            return false;
+        }
     }
     materialized += static_cast<std::size_t>(has_cookie);
     if (materialized > max_http_header_fields || (materialized == max_http_header_fields && !has_host && authority_ && binary_authority_can_supply_host(scheme, *authority_)) || (websocket && !websocket->client_offers_valid())) {
@@ -383,10 +389,8 @@ bool binary_request_head_decoder::accept_header(std::string_view name, std::stri
     }
     switch (kind) {
         case http_field_kind::host:
-            if (event_.has_authority_) {
-                if (value.empty() || (event_.authority_ != value && !authority_matches_host(event_.authority_, value, http_uri_scheme_default_port(event_.scheme_)))) {
-                    return false;
-                }
+            if (!valid_binary_host(event_.protocol_version_, event_.scheme_, event_.has_authority_ ? std::optional<std::string_view>(event_.authority_) : std::nullopt, value)) {
+                return false;
             }
             break;
         case http_field_kind::cookie:
@@ -446,6 +450,12 @@ bool binary_request_head_decoder::finalize(completion_options options) {
     const auto declared_length = content_length_.value();
     if ((options.stream_ended_ || connect_method) && declared_length.value_or(0) != 0) {
         return false;
+    }
+    if (connect_method) {
+        connect_protocol_ = classify_binary_connect(event_.connect_protocol(), authority_value, path_value, event_.headers_);
+        if (connect_protocol_ == binary_connect_protocol::invalid) {
+            return false;
+        }
     }
     event_.synthesize_host_ = !event_.has_host() && authority_is_host_;
     if (event_.headers_.size() + static_cast<std::size_t>(event_.synthesize_host_) + static_cast<std::size_t>(!event_.cookie_.empty()) > max_http_header_fields) {

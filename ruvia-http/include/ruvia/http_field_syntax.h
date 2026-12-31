@@ -112,7 +112,8 @@ inline constexpr std::array<bool, 256> http_field_value_char_table = [] {
 
 // Validates a single outbound response field: name/normalized-value syntax and
 // response-sender semantics for known fields (Content-Type, Content-Encoding,
-// Trailer), without allocating. Does not apply request-only semantics,
+// Trailer, ETag, Allow, Accept-Ranges, Vary), without allocating.
+// Does not apply request-only semantics,
 // request-managed field bans, or recipient checks. Callers remain responsible
 // for duplicate fields, version-specific connection/framing rules, application
 // policies, and whole-response constraints; returning true does not guarantee

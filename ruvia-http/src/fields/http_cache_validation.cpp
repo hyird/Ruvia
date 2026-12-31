@@ -440,13 +440,18 @@ http_cache_validator_match match_http_cache_validators(const http_header_range_v
     if (has_etag && cached.etag_.status_ == unique_lookup_status::found) {
         const auto stored_tag = cached.etag_.value_;
         const auto validating_tag = validating.etag_.value_;
-        if (!detail::http_is_weak_etag(validating_tag)) {
+        const bool weak = detail::http_is_weak_etag(validating_tag);
+        if (!weak && !detail::http_is_weak_etag(stored_tag)) {
             return http_strong_etag_equals(stored_tag, validating_tag) ? http_cache_validator_match::strong : http_cache_validator_match::none;
         }
         if (!http_weak_etag_equals(stored_tag, validating_tag)) {
             return http_cache_validator_match::none;
         }
-        tag_match = http_cache_validator_match::weak;
+        // A new strong tag cannot match a stored weak tag on its own.
+        // RFC 9111 §4.3.4 still allows another strong validator to match.
+        if (weak) {
+            tag_match = http_cache_validator_match::weak;
+        }
     } else if (has_etag && !is_valid_http_entity_tag(validating.etag_.value_)) {
         return http_cache_validator_match::none;
     }

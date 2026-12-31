@@ -505,6 +505,94 @@ TEST(Ruvia, required_response_fields_are_checked_before_commit_and_on_emission) 
     }
 }
 
+TEST(Ruvia, partial_response_validates_the_selected_range_before_commit_or_emission) {
+    const auto connection = ruvia::http1_request_connection_plan::http11_close();
+    http_response response;
+    response.status(http_status::partial_content);
+    response.body("ab");
+    const auto plan = ruvia::plan_http1_buffered_response_head(ruvia::plan_buffered_http_response_write(http_known_method::get, response), connection);
+    ruvia::http_response_head_buffer output;
+    output.append("previous");
+    const auto reject = [&] {
+        EXPECT_EQ(ruvia::commit_http1_final_response(response, connection), tl::unexpected(http_response_head_error::invalid_message));
+        EXPECT_FALSE(response.header("Connection"));
+        EXPECT_EQ(ruvia::append_http1_response_head(response, output, plan), tl::unexpected(http_response_head_error::invalid_message));
+        EXPECT_EQ(output.view(), "previous");
+    };
+    reject();
+    for (const auto value : {"", "bytes */10", "bytes 3-2/10", "bytes 1-2/2", "bytes  1-2/3", "bytes 1-2/3!", "bytes 1-1/10", "bytes 1-3/10", "bytes 18446744073709551616-18446744073709551615/*", "bytes 18446744073709551616-18446744073709551617/18446744073709551617", "bytes 99999999999999999999-100000000000000000001/*"}) {
+        SCOPED_TRACE(value);
+        response.header("Content-Range", value);
+        reject();
+    }
+    for (const auto value : {"bytes 42-43/*", "ByTeS 00042-00043/44", "bytes 18446744073709551615-18446744073709551616/*", "bytes 99999999999999999999-100000000000000000000/100000000000000000001", "exampleunit 1.2-4.3/25"}) {
+        response.header("Content-Range", value);
+        const auto wire = emit_buffered(response);
+        EXPECT_NE(wire.find(std::string("Content-Range: ") + value + "\r\n"), std::string::npos);
+        EXPECT_NE(wire.find("Content-Length: 2\r\n"), std::string::npos);
+    }
+}
+
+TEST(Ruvia, partial_response_requires_a_boundary_and_no_top_level_range_for_multipart) {
+    http_response response;
+    response.status(http_status::partial_content);
+    response.body("--a:b\r\nContent-Range: bytes 0-0/4\r\n\r\na\r\n--a:b\r\nContent-Range: bytes 3-3/4\r\n\r\nd\r\n--a:b--\r\n");
+    for (const auto type : {"multipart/byteranges", "multipart/byteranges; boundary=\"\"", "multipart/byteranges; boundary=\"end \"", "multipart/byteranges; boundary=12345678901234567890123456789012345678901234567890123456789012345678901"}) {
+        response.header("Content-Type", type);
+        EXPECT_THROW((void)emit_buffered(response), std::invalid_argument) << type;
+    }
+    response.header("Content-Type", "Multipart/ByteRanges; boundary=\"a:b\"");
+    response.header("Content-Range", "bytes 0-0/4");
+    EXPECT_THROW((void)emit_buffered(response), std::invalid_argument);
+    response.remove_header("Content-Range");
+    EXPECT_NE(emit_buffered(response).find("Multipart/ByteRanges; boundary=\"a:b\"\r\n"), std::string::npos);
+}
+
+TEST(Ruvia, partial_stream_checks_only_the_length_kept_by_the_writer) {
+    constexpr std::string_view get = "GET / HTTP/1.1\r\nHost: a\r\n\r\n";
+    const auto partial = [] {
+        http_response response;
+        response.status(http_status::partial_content);
+        response.header("Content-Range", "bytes 1-2/3");
+        response.header("Content-Length", "1");
+        return response;
+    };
+    EXPECT_THROW((void)prepare_stream(get, partial()), std::logic_error);
+    EXPECT_THROW((void)prepare_stream("HEAD / HTTP/1.1\r\nHost: a\r\n\r\n", partial()), std::logic_error);
+    auto correct = partial();
+    correct.header("Content-Length", "2");
+    const auto known = prepare_stream(get, std::move(correct));
+    EXPECT_EQ(known.response_head_plan().framing().content_length(), 2U);
+    auto replaced = partial();
+    replaced.header("Transfer-Encoding", "chunked");
+    const auto chunked = prepare_stream(get, std::move(replaced));
+    EXPECT_FALSE(chunked.response().header("Content-Length"));
+    EXPECT_NE(emit_head(chunked.response(), chunked.response_head_plan()).find("Transfer-Encoding: chunked\r\n"), std::string::npos);
+    auto unknown = partial();
+    unknown.remove_header("Content-Length");
+    EXPECT_NE(emit_stream(unknown, http1_message_framing::close_delimited()).find("Content-Range: bytes 1-2/3\r\n"), std::string::npos);
+}
+
+TEST(Ruvia, response_metadata_is_checked_after_transforms_and_before_commit) {
+    for (const auto& field : std::array<http_header_view, 4>{{{"ETag", "no-quotes"}, {"ETag", R"("x", "y")"}, {"Vary", "\"Origin\""}, {"Accept-Ranges", "bytes,"}}}) {
+        http_response response;
+        response.header(field.name(), field.value());
+        EXPECT_EQ(ruvia::commit_http1_final_response(response, ruvia::http1_request_connection_plan::http11_close()), tl::unexpected(http_response_head_error::invalid_message));
+        EXPECT_FALSE(response.header("Connection"));
+        EXPECT_THROW((void)emit_buffered(response), std::invalid_argument);
+    }
+    http_response response;
+    response.header("ETag", "W/\"x\"");
+    response.header("Accept-Ranges", "bytes");
+    response.header("Accept-Ranges", "exampleunit", http_response_header_mode::append);
+    response.header("Vary", "");
+    const auto head = emit_buffered(response);
+    EXPECT_NE(head.find("ETag: W/\"x\"\r\n"), std::string::npos);
+    EXPECT_NE(head.find("Accept-Ranges: bytes\r\nAccept-Ranges: exampleunit\r\n"), std::string::npos);
+    response.header("Vary", "Origin", http_response_header_mode::append);
+    EXPECT_THROW((void)emit_buffered(response), std::invalid_argument);
+}
+
 TEST(Ruvia, required_response_fields_validate_combined_sender_lists) {
     const auto connection = ruvia::http1_request_connection_plan::http11_close();
     for (const auto status : {http_status::unauthorized, http_status::proxy_authentication_required}) {

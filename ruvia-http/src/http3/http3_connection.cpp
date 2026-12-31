@@ -384,6 +384,11 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
     }
     if (result < 0) {
         impl_->throw_if_no_memory(static_cast<int>(result));
+        // nghttp3 treats every push priority update as an unknown push ID,
+        // even with a forbidden sender or missing ID (RFC 9218 §7.2).
+        if (result == NGHTTP3_ERR_H3_ID_ERROR && (inspector_error == NGHTTP3_ERR_H3_FRAME_UNEXPECTED || inspector_error == NGHTTP3_ERR_H3_FRAME_ERROR)) {
+            return impl_->fail(inspector_error);
+        }
         // nghttp3 rejects all push. Preserve the more specific wire cause
         // except on a connected stream, where the frame itself is forbidden.
         if ((result == NGHTTP3_ERR_H3_FRAME_UNEXPECTED || result == NGHTTP3_ERR_H3_STREAM_CREATION_ERROR) &&
@@ -663,11 +668,26 @@ http3_transport_result http3_connection::read_datagram(std::span<const std::byte
         return impl_->fail(http3_error_code::datagram_error);
     }
     const auto id = parsed->value_ * 4;
-    const auto* stream = impl_->find_stream(static_cast<std::int64_t>(id));
-    if (stream != nullptr && !stream->message_.read_aborted() && (stream->message_.received_head() || (impl_->role_ == http_connection_role::client && stream->message_.head_submitted()))) {
-        const auto content = payload.subspan(parsed->encoded_bytes_);
-        impl_->events_.push(http3_event(http3_datagram_event(id, content, impl_->own_data_events_)));
+    auto* stream = impl_->find_stream(static_cast<std::int64_t>(id));
+    // RFC 9297 §§2–2.1: drop before the request is known and after FIN.
+    // A known request without Datagram semantics is a stream error instead.
+    if (!stream || !stream->message_.read_open() || !(impl_->role_ == http_connection_role::client ? stream->message_.head_submitted() : stream->message_.received_head())) {
+        return {};
     }
+    if (!stream->message_.supports_datagrams()) {
+        try {
+            impl_->reject_received_message(*stream, http3_error_code::datagram_error);
+        } catch (...) {
+            (void)impl_->fail(http3_error_code::internal_error);
+            throw;
+        }
+        if (impl_->connection_error_) {
+            return {.status_ = http3_transport_status::protocol_error, .error_code_ = impl_->connection_error_};
+        }
+        return {};
+    }
+    const auto content = payload.subspan(parsed->encoded_bytes_);
+    impl_->events_.push(http3_event(http3_datagram_event(id, content, impl_->own_data_events_)));
     return {};
 }
 
@@ -705,6 +725,19 @@ void http3_connection::remember_peer_settings(http3_wire_settings settings) noex
     impl_->remembered_settings_ = settings;
 }
 
+void http3_connection::impl::retire_stream(std::int64_t stream_id) noexcept {
+    if ((stream_id & 2) != 0) {
+        raw_header_inspector_.erase_unidirectional(stream_id);
+        return;
+    }
+    progress_.mark_stream(static_cast<http_stream_id>(stream_id));
+    raw_header_inspector_.erase_bidirectional(stream_id);
+    streams_.erase_with(stream_id, [this](stream_state& stream) noexcept {
+        abandon_header_block(stream);
+        set_write_phase(stream, write_phase::aborted);
+    });
+}
+
 http3_transport_status http3_connection::close_stream(http_stream_id stream_id, std::optional<http3_error_code> receive_error, std::optional<http3_error_code> send_error) {
     const auto native_id = impl_->transport_stream_id(stream_id);
     if (!native_id) {
@@ -715,8 +748,18 @@ http3_transport_status http3_connection::close_stream(http_stream_id stream_id, 
     if (receive_error) {
         // A reset can first be reported at retirement, even before nghttp3
         // has seen this stream. In that case there will be no close callback.
-        if (!impl_->accept_peer_abort(*native_id, impl_->find_stream(*native_id))) {
+        auto* stream = impl_->find_stream(*native_id);
+        if (!impl_->accept_peer_abort(*native_id, stream)) {
             return impl_->fail(http3_error_code::excessive_load).status_;
+        }
+        // close_stream2 alone does not cancel an incomplete, unblocked
+        // field section or a reset before the first byte (RFC 9204 §2.2.2.2).
+        const bool read_open = stream ? stream->message_.read_open() : impl_->role_ == http_connection_role::server;
+        if ((*native_id & 3) == 0 && read_open && !impl_->raw_header_inspector_.qpack_blocked(*native_id)) {
+            const auto shutdown = impl_->apply_shutdown(*native_id, {.read_ = true});
+            if (shutdown.status_ != http3_transport_status::accepted) {
+                return shutdown.status_;
+            }
         }
         flags |= NGHTTP3_STREAM_CLOSE_FLAG_RX_APP_ERROR_CODE_SET;
     }
@@ -724,21 +767,18 @@ http3_transport_status http3_connection::close_stream(http_stream_id stream_id, 
         flags |= NGHTTP3_STREAM_CLOSE_FLAG_TX_APP_ERROR_CODE_SET;
     }
     const int result = nghttp3_conn_close_stream2(impl_->connection_.get(), flags, *native_id, static_cast<std::uint64_t>(receive_error.value_or(http3_error_code::no_error)), static_cast<std::uint64_t>(send_error.value_or(http3_error_code::no_error)));
-    if ((*native_id & 2) != 0) {
-        impl_->raw_header_inspector_.erase_unidirectional(*native_id);
-    }
     impl_->rethrow_callback_error();
     impl_->throw_if_no_memory(result);
-    if (result == 0 || result == NGHTTP3_ERR_STREAM_NOT_FOUND) {
-        if ((*native_id & 2) == 0) {
-            impl_->progress_.mark_stream(stream_id);
-            impl_->raw_header_inspector_.erase_bidirectional(*native_id);
-        }
-        impl_->streams_.erase_with(*native_id, [this](impl::stream_state& stream) noexcept {
-            impl_->abandon_header_block(stream);
-            impl_->set_write_phase(stream, impl::write_phase::aborted);
-        });
+    if (result == NGHTTP3_ERR_STREAM_NOT_FOUND) {
+        impl_->retire_stream(*native_id);
         return http3_transport_status::accepted;
+    }
+    if (result == 0) {
+        // nghttp3 can defer stream_close2 until a complete response unblocks
+        // (RFC 9204 §2.2.1). Keep its decoder and callback state until then.
+        if (auto* stream = impl_->find_stream(*native_id)) {
+            impl_->mark_stream_write_aborted(*stream);
+        }
     }
     return impl_->transport_status_from(result);
 }

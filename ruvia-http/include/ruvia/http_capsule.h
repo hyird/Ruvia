@@ -203,9 +203,9 @@ enum class http_datagram_mode : std::uint8_t {
     raw,
     connect_udp,
 };
-// One accepted HTTP Datagram channel. Construct after request negotiation (clients
-// may optimistically send before the response). Owns no memory or transport.
-// Returned payloads borrow caller input.
+// One HTTP Datagram channel. Construct after negotiation. CONNECT-UDP clients
+// may send optimistically only over HTTP/2 or later, never over HTTP/1.x
+// (RFC 9931 §6.3). Owns no memory or transport; payloads borrow caller input.
 class http_datagram_session final {
 public:
     http_datagram_session() noexcept = default;

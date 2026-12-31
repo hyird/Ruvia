@@ -288,6 +288,19 @@ TEST(RuviaHttpPublicApi, targeted_cache_control_rfc9213_selection_and_limits) {
         EXPECT_FALSE(policy->only_if_cached() || policy->min_fresh() || policy->max_stale() || policy->max_stale_any());
     }
 
+    // RFC 9213 §2.1: field lists are Strings, not Structured Field Tokens.
+    const auto qualified = ruvia::parse_targeted_cache_control(R"(private="Set-Cookie", no-cache="ETag, X-Refresh")");
+    ASSERT_TRUE(qualified);
+    EXPECT_TRUE(qualified->has_private_field("Set-Cookie") && qualified->has_no_cache_field("ETag") && qualified->has_no_cache_field("X-Refresh"));
+    const auto tokens = ruvia::parse_targeted_cache_control("max-age=30, private=Set-Cookie, no-cache=ETag");
+    ASSERT_TRUE(tokens);
+    EXPECT_TRUE(tokens->max_age() == 30U && !tokens->is_private() && !tokens->no_cache());
+    const auto escaped = ruvia::parse_targeted_cache_control(R"(private="X\\Key", no-cache="ETag, X\"Key")");
+    ASSERT_TRUE(escaped);
+    EXPECT_TRUE(escaped->is_unqualified_private() && escaped->is_unqualified_no_cache());
+    const auto standard = ruvia::parse_cache_control("private=Set-Cookie, no-cache=ETag");
+    EXPECT_TRUE(standard.has_private_field("Set-Cookie") && standard.has_no_cache_field("ETag"));
+
     // First valid targeted header wins; leading tab falls back to Cache-Control.
     const std::array resp_hdrs{http_header_view{"Cache-Control", "private, no-store"}, http_header_view{"CDN-Cache-Control", "max-age=600, public"}, http_header_view{"Cloudflare-CDN-Cache-Control", "invalid=\"unterminated"}};
     const std::array<ruvia::borrowed_text, 2> targets1{"Cloudflare-CDN-Cache-Control", "CDN-Cache-Control"};
@@ -759,6 +772,16 @@ TEST(RuviaHttpPublicApi, cache_validators_etags_content_encoding_and_dates) {
     EXPECT_EQ(ruvia::match_http_cache_validators(tagged, validation), http_cache_validator_match::weak);
     validation[1] = {"Last-Modified", kOriginDate};
     EXPECT_EQ(ruvia::match_http_cache_validators(tagged, validation), http_cache_validator_match::strong);
+
+    // A weak stored tag cannot establish a strong match, but an independent
+    // shared strong Last-Modified can identify the representation for update.
+    validation[0] = {"ETag", R"("v1")"};
+    validation[2] = {"Date", "Sun, 06 Nov 1994 08:50:36 GMT"};
+    EXPECT_FALSE(ruvia::merge_http_304_response_headers(tagged, validation));
+    EXPECT_EQ(tagged.header("ETag"), R"(W/"v1")");
+    validation[2] = {"Date", "Sun, 06 Nov 1994 08:50:37 GMT"};
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(tagged, validation));
+    EXPECT_EQ(tagged.header("ETag"), R"("v1")");
 
     // Leap second stays distinct from midnight and counts as 1s toward 60s validator strength.
     constexpr std::string_view leap = "Sat, 31 Dec 2016 23:59:60 GMT";

@@ -189,9 +189,9 @@ private:
 // and ASCII case aside): it is a hint the framework's writer replaces with its
 // own framing. Returns http_response_head_error::response_plan_mismatch when
 // the response status disagrees with commit_plan, or
-// http_response_head_error::invalid_message when trailer intent or
-// Transfer-Encoding is invalid or a 401/405/407 lacks its required field,
-// before the response changes.
+// http_response_head_error::invalid_message for invalid trailer intent,
+// Transfer-Encoding, response metadata or required fields (206/401/405/407),
+// before the response changes. Byte ranges use the length kept by the writer.
 [[nodiscard]] tl::expected<http_response_stream_head, http_response_head_error> prepare_http_response_stream_head(http_response response, http_response_stream_commit_plan commit_plan);
 
 }  // namespace ruvia

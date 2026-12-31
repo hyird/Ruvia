@@ -363,6 +363,13 @@ TEST(Ruvia, request_lifecycle_parsing_and_recipient_field_rules) {
     const http_header_view conflicting_host[]{{"Host", "conflicting.example"}};
     const auto rebound = make_http_request("GET", "https://example.test/path", conflicting_host, {}).value();
     EXPECT_EQ(rebound.header("Host").value_or(""), "example.test");
+    http_request_options options{.method_ = "GET", .target_ = "/", .protocol_version_ = http_protocol_version::http2, .scheme_ = "https", .authority_ = "example.test:443", .headers_ = host_hdr};
+    const auto normalized = make_http_request(options);
+    ASSERT_TRUE(normalized);
+    EXPECT_EQ(normalized->header("Host"), "example.test:443");
+    options.protocol_version_ = http_protocol_version::http3;
+    const auto mismatch = make_http_request(options);
+    EXPECT_TRUE(!mismatch && mismatch.error() == http_parse_error::invalid_host);
     const auto bad_ver = make_http_request({.method_ = "GET", .target_ = "/", .protocol_version_ = static_cast<http_protocol_version>(255)});
     EXPECT_TRUE(!bad_ver && bad_ver.error() == http_parse_error::unsupported_http_version);
 
@@ -574,6 +581,12 @@ TEST(Ruvia, http_header_and_outbound_field_validation) {
     for (const auto& f : std::array<http_header_view, 7>{{{"Content-Type", "text/plain; charset=\"utf-8\""}, {"content-type", "application/x-example"}, {"Content-Type", "application/example; extension=\"\""}, {"Content-Encoding", "gzip, br"}, {"content-encoding", "example-extension"}, {"Trailer", "ETag, X-Checksum"}, {"X-Extension", "not a media type"}}}) {
         EXPECT_TRUE(is_valid_http_response_field(f.name(), f.value())) << f.name() << ": " << f.value();
     }
+    for (const auto& f : std::array<http_header_view, 6>{{{"ETag", "unquoted"}, {"ETag", R"("a", "b")"}, {"Vary", "\"Origin\""}, {"Accept-Ranges", ""}, {"Accept-Ranges", "bytes,"}, {"Allow", "GET,,HEAD"}}}) {
+        EXPECT_FALSE(is_valid_http_response_field(f.name(), f.value())) << f.name() << ": " << f.value();
+    }
+    EXPECT_TRUE(is_valid_http_response_field("ETag", "W/\"\""));
+    EXPECT_TRUE(is_valid_http_response_field("Vary", ""));
+    EXPECT_TRUE(is_valid_http_response_field("Accept-Ranges", "bytes, exampleunit"));
     // Response field validation does not apply request-only admission rules.
     for (const auto& f : std::array<http_header_view, 8>{{{"Origin", "https://example.test/path"}, {"Access-Control-Request-Method", "GET, POST"}, {"Access-Control-Request-Headers", "X-Good, Bad Header"}, {"Expect", "extension"}, {"Origin", ""}, {"Content-Length", "0"}, {"Connection", "close"}, {"Upgrade", "websocket"}}}) {
         EXPECT_TRUE(is_valid_http_response_field(f.name(), f.value()) && !is_valid_http_request_application_field(f.name(), f.value())) << f.name();

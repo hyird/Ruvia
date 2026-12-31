@@ -350,8 +350,11 @@ namespace {
         if (fields.validate(kind, header.value()) != detail::request_field_status::ok) {
             return tl::unexpected(kind == detail::http_field_kind::host ? http_parse_error::invalid_host : http_parse_error::invalid_header);
         }
-        if (binary_framing && kind == detail::http_field_kind::host && !target_view.authority_.empty() && !detail::authority_matches_host(target_view.authority_, header.value(), detail::http_uri_scheme_default_port(target_view.scheme_))) {
-            return tl::unexpected(http_parse_error::invalid_host);
+        if (binary_framing && kind == detail::http_field_kind::host) {
+            const auto authority = target_view.authority_.empty() ? std::nullopt : std::optional{target_view.authority_};
+            if (!detail::valid_binary_host(protocol_version, target_view.scheme_, authority, header.value())) {
+                return tl::unexpected(http_parse_error::invalid_host);
+            }
         }
         writer.append(header, kind);
     }

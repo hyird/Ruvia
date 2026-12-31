@@ -409,10 +409,20 @@ bool parsed_http_authorities_equal(const http_authority_view& left, const http_a
     return left.effective_port(*default_port) == right.effective_port(*default_port);
 }
 
-// The binary-message engine carries the default port of an unknown scheme as
-// zero (http_uri_scheme_default_port).
-bool authority_matches_host(std::string_view authority, std::string_view host, std::uint16_t default_port) noexcept {
-    return http_authorities_equal(authority, host, default_port == 0 ? std::nullopt : std::optional<port_number>(default_port));
+// Host syntax has already been checked. RFC 9114 §4.3.1 requires the same
+// value; only RFC 9113 §8.3.1 compares normalized authorities.
+bool valid_binary_host(http_protocol_version version, std::string_view scheme, std::optional<std::string_view> authority, std::string_view host) noexcept {
+    if (host.empty()) {
+        return version == http_protocol_version::http2 && !authority;
+    }
+    if (!authority || *authority == host) {
+        return true;
+    }
+    if (version == http_protocol_version::http3) {
+        return false;
+    }
+    const auto default_port = http_uri_scheme_default_port(scheme);
+    return http_authorities_equal(*authority, host, default_port == 0 ? std::nullopt : std::optional<port_number>(default_port));
 }
 
 }  // namespace detail

@@ -37,15 +37,20 @@ namespace ruvia::detail {
 }
 
 [[nodiscard]] bool has_http_response_challenge(const http_response_headers& headers, std::string_view name);
-[[nodiscard]] bool valid_http_response_lists(const http_response_headers& headers) noexcept;
+[[nodiscard]] bool valid_http_response_metadata(const http_response_headers& headers) noexcept;
+[[nodiscard]] bool valid_partial_response_fields(const http_response_headers& headers, std::optional<std::uint64_t> content_length) noexcept;
 
-// RFC 9110 §§15.5.2, 15.5.6 and 15.5.8. The application chooses the
-// challenge and allowed methods. An explicitly empty Allow is meaningful.
-[[nodiscard]] inline bool has_required_response_fields(const http_response& response) {
-    if (response_has_known_header(response, response_header_allow | response_header_trailer) && !valid_http_response_lists(response.headers())) {
+// RFC 9110 §§15.3.7, 15.5.2, 15.5.6 and 15.5.8. Use the effective length,
+// not an application hint that the protocol writer will replace.
+[[nodiscard]] inline bool has_required_response_fields(const http_response& response, std::optional<std::uint64_t> content_length, bool tunnel_request) {
+    if (!valid_http_response_metadata(response.headers())) {
         return false;
     }
     switch (response.status().value()) {
+        case http_status::partial_content.value():
+            // Any successful CONNECT switches to the tunnel, not a
+            // representation transfer (RFC 9110 §9.3.6).
+            return tunnel_request || valid_partial_response_fields(response.headers(), content_length);
         case http_status::unauthorized.value():
             return has_http_response_challenge(response.headers(), "WWW-Authenticate");
         case http_status::proxy_authentication_required.value():
@@ -229,13 +234,16 @@ struct http_binary_buffered_response_head final {
 };
 
 [[nodiscard]] inline tl::expected<http_binary_buffered_response_head, http_response_head_error> plan_http_binary_buffered_response_head(http_known_method request_method, const http_response& response) {
-    if (!valid_http_binary_response_control(response) || !has_required_response_fields(response)) {
+    if (!valid_http_binary_response_control(response)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     const auto write_plan = plan_buffered_http_response_write(request_method, response);
     const auto fields = plan_framed_buffered_response_fields(write_plan.body_plan(), write_plan.content_length(), response);
     if (!fields) {
         return tl::unexpected(fields.error());
+    }
+    if (!has_required_response_fields(response, fields->content_length(), request_method == http_known_method::connect)) {
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
     return http_binary_buffered_response_head{write_plan, {*fields, write_plan.send_body() ? http_stream_end::keep_open : http_stream_end::end_stream}};
 }
@@ -280,7 +288,7 @@ struct http_binary_streaming_response_head final {
 // A successful CONNECT opens a tunnel and carries no Content-Length (RFC 9110
 // §9.3.6); any other outcome must take the generic final-response path.
 [[nodiscard]] inline http_framed_response_head_plan_result plan_http_binary_connect_response_head(const http_response& response) noexcept {
-    if (!response.status().is_successful() || http_response_body_access::body(response).has_representation() || response_has_known_header(response, binary_connection_fields | response_header_content_length | response_header_transfer_encoding | response_header_trailer)) {
+    if (!response.status().is_successful() || http_response_body_access::body(response).has_representation() || response_has_known_header(response, binary_connection_fields | response_header_content_length | response_header_transfer_encoding | response_header_trailer) || !valid_http_response_metadata(response.headers())) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     return http_framed_response_head_plan::omit(plan_http_response_body(http_known_method::connect, response.status()));

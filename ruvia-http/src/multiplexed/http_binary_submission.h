@@ -108,13 +108,13 @@ tl::expected<http_response_stream_commit_plan, http_response_head_error> http_st
 }
 
 template <typename engine_type, typename stream_type>
-[[nodiscard]] tl::expected<void, http_response_head_error> accept_binary_connect(engine_type& engine, http_stream_id id, stream_type& stream, const typename engine_type::outbound_fields& fields, const std::optional<http_priority_fields>& priority) {
+[[nodiscard]] tl::expected<void, http_response_head_error> accept_binary_connect(engine_type& engine, http_stream_id id, stream_type& stream, const typename engine_type::outbound_fields& fields, binary_connect_protocol protocol, const std::optional<http_priority_fields>& priority) {
     // A FIN received before the handshake needs a tunnel-end event after the
     // optimistic DATA. Reserve its slot before irreversible native submission.
     engine.events_.reserve_connect_acceptance(stream.message_);
     auto submitted = engine.submit_response_fields(stream, fields.nv(), http_stream_end::keep_open);
     if (submitted) {
-        engine.events_.accept_connect(id, stream.message_);
+        engine.events_.accept_connect(id, stream.message_, protocol);
         engine.schedule_response(stream, priority);
     }
     return submitted;
@@ -127,11 +127,12 @@ tl::expected<void, http_response_head_error> http_stream_submission<connection_t
         return tl::unexpected(stream.error());
     }
     const auto plan = plan_http_binary_connect_response_head(response);
+    const auto protocol = (*stream)->message_.connect_response_protocol(response.status(), response.headers());
     typename std::remove_reference_t<decltype(engine())>::outbound_fields fields;
-    if (!plan || !fields.prepare_response(response, *plan, engine().outbound_field_limit(), generated_date)) {
+    if (!plan || protocol == binary_connect_protocol::invalid || !fields.prepare_response(response, *plan, engine().outbound_field_limit(), generated_date)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
-    return accept_binary_connect(engine(), stream_id, **stream, fields, parse_http_binary_response_priority(response.headers()));
+    return accept_binary_connect(engine(), stream_id, **stream, fields, protocol, parse_http_binary_response_priority(response.headers()));
 }
 
 template <typename connection_type>
@@ -158,7 +159,7 @@ tl::expected<websocket_extended_connect_negotiation, http_response_head_error> h
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     std::string subprotocol(preparation.subprotocol());
-    if (const auto submitted = accept_binary_connect(engine(), stream_id, **stream, fields, std::nullopt); !submitted) {
+    if (const auto submitted = accept_binary_connect(engine(), stream_id, **stream, fields, binary_connect_protocol::websocket, std::nullopt); !submitted) {
         return tl::unexpected(submitted.error());
     }
     return websocket_extended_connect_negotiation(std::move(subprotocol), preparation.compression());

@@ -350,7 +350,7 @@ struct targeted_cache_control_access final {
             auto item = http_sf_value::make_boolean(true);
             if (parser.consume('=')) {
                 item = {};
-                const bool retain_text = (key == "private" || key == "no-cache") && !parser.empty() && parser.peek() != ':' && parser.peek() != '%';
+                const bool retain_text = (key == "private" || key == "no-cache") && !parser.empty() && parser.peek() == '"';
                 if (!parser.member(item, retain_text)) {
                     return std::nullopt;
                 }
@@ -386,28 +386,18 @@ struct targeted_cache_control_access final {
                         result.clear_directive(flag_dir);
                         result.clear_directive(unqual_dir);
                     }
-                } else if (item.kind_ == http_sf_value::kind_type::string || item.kind_ == http_sf_value::kind_type::token) {
+                } else if (item.kind_ == http_sf_value::kind_type::string) {
+                    // RFC 9213 §2.1 maps qualified directives to Strings only.
                     fields.clear();
-                    result.clear_directive(unqual_dir);
                     result.set(flag_dir);
-                    std::array<char, 256> unescaped{};
-                    std::string_view list_text = item.text();
-                    if (item.kind_ == http_sf_value::kind_type::string && item.has_escapes_) {
-                        std::size_t out_len = 0;
-                        for (std::size_t i = 0; i < list_text.size(); ++i) {
-                            if (list_text[i] == '\\' && i + 1U < list_text.size()) {
-                                ++i;
-                            }
-                            if (out_len >= unescaped.size()) {
-                                result.set(unqual_dir);
-                                fields.clear();
-                                return;
-                            }
-                            unescaped[out_len++] = list_text[i];
-                        }
-                        list_text = std::string_view(unescaped.data(), out_len);
+                    // Neither SF escape (DQUOTE or backslash) can occur in a
+                    // field name. Treat such a list as unqualified.
+                    if (item.has_escapes_) {
+                        result.set(unqual_dir);
+                        return;
                     }
-                    http_field_name_list names(list_text);
+                    result.clear_directive(unqual_dir);
+                    http_field_name_list names(item.text());
                     bool saw_name = false;
                     bool ok = true;
                     while (const auto field_name = names.next()) {
