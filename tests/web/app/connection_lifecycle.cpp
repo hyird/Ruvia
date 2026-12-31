@@ -305,8 +305,19 @@ TEST(Ruvia, connection_wait_requires_all_workers_to_be_idle_together) {
     expect_errc([&] {
         std::move(cancelled).take_value();
     }, std::errc::operation_canceled);
+    // No pending transaction: the external caller has passed the control
+    // gate and is waiting on the live connection, not on another control.
+    worker_pool_fixture external(1, 0);
+    auto interrupted = external.submit0(server.wait_connections_closed(external.w0(), ep));
+    external.sync_primary();
+    EXPECT_FALSE(interrupted.ready());
+    external.pool_.request_stop();
+    EXPECT_TRUE(interrupted.wait_for(2s));
     EXPECT_TRUE(server.stats().active_connections_ == 1u && !waiting.ready());
     first.close();
+    expect_errc([&] {
+        std::move(interrupted).take_value();
+    }, std::errc::operation_canceled);
     std::move(waiting).take_value();
     rt.call0(server.shutdown(rt.w0()));
 }

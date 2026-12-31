@@ -17,6 +17,8 @@
 #include "ruvia/detail/worker_capacity.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
+#include "ruvia/stop_token.h"
+#include "ruvia/worker_wait.h"
 #include "worker/worker_dispatcher.h"
 
 namespace ruvia::detail {
@@ -100,6 +102,10 @@ void worker_dispatcher::bind_loop(std::weak_ptr<event_loop_state> loop, bool ext
             g_current_worker = this;
         }
     }
+}
+
+stop_token wait_shutdown_token(const worker_ref& worker) {
+    return worker_dispatcher::of(worker)->wait_stop_.token();
 }
 
 bool worker_dispatcher::register_shutdown(worker_shutdown_registration& hook, std::weak_ptr<void> owner, const worker_shutdown_operations_type& operations) {
@@ -358,6 +364,9 @@ void worker_dispatcher::notify_stopping(bool batch_active) noexcept {
         return;
     }
     const auto loop = loop_.lock();
+    // Frame-bound waits only enqueue completions. Revoke them outside the
+    // dispatcher lock before any shared owner can release its resources.
+    wait_stop_.request_stop();
     shutdown_hooks_.notify_all();
     {
         const std::lock_guard lock(mutex_);

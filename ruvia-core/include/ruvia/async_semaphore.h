@@ -63,12 +63,6 @@ public:
     void close() noexcept;
 
 private:
-    enum class admission {
-        regular,
-        cleanup,
-    };
-    [[nodiscard]] static task<wait_result<permit>> acquire_task(std::shared_ptr<state> owner, worker_ref worker, operation_options options, admission mode);
-
     std::shared_ptr<state> state_;
 };
 

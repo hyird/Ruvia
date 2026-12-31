@@ -436,6 +436,26 @@ TEST(RuviaCoreChannelTest, CancelledSendDoesNotConsumeTheNextSlot) {
     EXPECT_EQ(b.value().value_, 3);
 }
 
+TEST(RuviaCoreChannelTest, CancellationCannotRevokeACommittedReceiveOrHideBufferedValues) {
+    ruvia::test::handoff_worker target;
+    ruvia::worker_channel<int> channel(target.worker_, 1);
+    ruvia::stop_source stop;
+    const ruvia::operation_options options{.stop_token_ = stop.token()};
+    auto direct = target.loop_.submit(channel.receive(options)).take_value();
+    target.poll_as_runner();
+    EXPECT_EQ(channel.try_send(1), ruvia::channel_send_status::sent);
+    stop.request_stop();
+    EXPECT_EQ(channel.try_send(2), ruvia::channel_send_status::sent);
+    channel.close();
+    auto buffered = target.loop_.submit(channel.receive(options)).take_value();
+    auto drained = target.loop_.submit(channel.receive(options)).take_value();
+    target.poll_as_runner();
+    target.stop_and_run();
+    EXPECT_EQ(std::move(direct).take_value().take_value(), 1);
+    EXPECT_EQ(std::move(buffered).take_value().take_value(), 2);
+    EXPECT_EQ(std::move(drained).take_value().status(), ruvia::wait_status::closed);
+}
+
 TEST(RuviaCoreChannelTest, LocalSendDeadlineRemovesTheWaiterBeforeTheNextReceive) {
     ruvia::sync_wait([](ruvia::event_loop_ref loop) -> ruvia::task<void> {
         ruvia::worker_channel<int> channel(loop.worker(), 1);

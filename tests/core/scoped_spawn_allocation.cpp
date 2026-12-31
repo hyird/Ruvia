@@ -12,6 +12,7 @@
 
 #include "handoff_fixture.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/async_semaphore.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/function_ref.h"
@@ -199,6 +200,47 @@ task<void> verify_lease_registration_failure(const worker_ref& worker) {
     }
 }
 
+task<void> require_permit(task<wait_result<async_semaphore::permit>> request) {
+    const auto grant = co_await std::move(request);
+    EXPECT_TRUE(grant.ok());
+}
+
+task<void> verify_fifo_registration_failure(const worker_ref& worker) {
+    async_semaphore gate(1);
+    auto held = gate.try_acquire().value();
+    task_group queued(worker);
+    queued.spawn(require_permit(gate.acquire(worker)));
+
+    // Once this caller is already waiting, starting another prepared
+    // acquisition needs no allocation to retain a second queue entry.
+    auto next = require_permit(gate.acquire(worker));
+    fail_allocation = true;
+    queued.spawn(std::move(next));
+    fail_allocation = false;
+    held.release();
+    co_await queued.join();
+    EXPECT_EQ(gate.available(), 1U);
+
+    // Releasing the permit during a failing timer setup must neither grant
+    // the unpublished request nor leave a stale target for a later stop.
+    held = gate.try_acquire().value();
+    stop_source stop;
+    task_group failing(worker);
+    auto timed = require_permit(gate.acquire(worker, {.timeout_ = operation_timeout(pending_deadline), .stop_token_ = stop.token()}));
+    const auto release = [&held] {
+        held.release();
+    };
+    before_allocation = release;
+    fail_allocation = true;
+    failing.spawn(std::move(timed));
+    fail_allocation = false;
+    before_allocation = nullptr;
+    held.release();
+    EXPECT_THROW(co_await failing.join(), std::bad_alloc);
+    stop.request_stop();
+    EXPECT_TRUE(gate.try_acquire());
+}
+
 task<void> with_pending_timer(const worker_ref& worker, task<void> exercise) {
     // Occupy the timer heap's one pre-reserved entry. Arming the next timed
     // wait must allocate even if Asio's native timer initiation does not.
@@ -246,6 +288,10 @@ TEST(Ruvia, worker_cancellation_arms_and_delivers_locally_without_allocating) {
         EXPECT_EQ(allocations, 0U);
         EXPECT_EQ(calls, 1U);
     });
+}
+
+TEST(Ruvia, queued_admission_survives_allocation_pressure_and_rolls_back_failed_registration) {
+    ruvia::test::scoped_spawn_allocation_tests::run_registration_failure_test(ruvia::test::scoped_spawn_allocation_tests::verify_fifo_registration_failure);
 }
 
 TEST(Ruvia, pool_lease_prefers_committed_handoff_over_timer_arm_failure) {

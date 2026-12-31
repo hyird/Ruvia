@@ -23,6 +23,7 @@
 #include "ruvia/failure_report.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/move_only_function.h"
+#include "ruvia/stop_token.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 #include "ruvia/worker_wait.h"
@@ -121,6 +122,7 @@ public:
     [[nodiscard]] ruvia::blocking_pool* blocking_pool() const noexcept;
 
 private:
+    friend stop_token wait_shutdown_token(const worker_ref& worker);
     friend class ::ruvia::worker_cancellation_registration;
     friend class ::ruvia::worker_shutdown_registration;
     friend class ::ruvia::worker_timer_registration;
@@ -228,6 +230,7 @@ private:
 
     // Cache-line domain 4: independent leaf-mutex sub-components (never nested with mutex_).
     alignas(64) worker_shutdown_registry shutdown_hooks_;
+    stop_source wait_stop_;
     alignas(64) worker_timer_queue timers_;
 };
 #ifdef _MSC_VER

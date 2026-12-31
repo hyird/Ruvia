@@ -1,6 +1,5 @@
 #include "ruvia/async_semaphore.h"
 
-#include <coroutine>
 #include <cstddef>
 #include <memory>
 #include <mutex>
@@ -8,7 +7,6 @@
 #include <stdexcept>
 #include <utility>
 
-#include "ruvia/stop_token.h"
 #include "ruvia/worker_wait.h"
 
 namespace ruvia {
@@ -17,63 +15,6 @@ struct async_semaphore::state final {
     explicit state(std::size_t capacity) noexcept :
         capacity_(capacity),
         available_(capacity) {}
-
-    // Only a contended acquisition needs a shutdown registration. Its callback
-    // can outlive the acquiring task, so it never points into that task's frame.
-    struct waiter final {
-        waiter(std::shared_ptr<state> owner, worker_ref worker, operation_options options, admission mode) noexcept :
-            owner_(std::move(owner)),
-            mode_(mode),
-            wait_(std::move(worker), std::move(options)) {}
-
-        void operator&() const = delete;
-
-        void worker_stopping() noexcept {
-            on_end(wait_status::worker_stopping);
-        }
-
-        void on_end(wait_status status) noexcept {
-            detail::end_fifo_wait(*this, status, owner_->mutex_, owner_->waiters_);
-        }
-
-        [[nodiscard]] std::optional<wait_status> ended() const noexcept {
-            if (mode_ == admission::cleanup) {
-                return std::nullopt;
-            }
-            return wait_.bounds().worker().accepting() ? wait_.bounds().ended() : wait_status::worker_stopping;
-        }
-
-        [[nodiscard]] bool await_ready() {
-            wait_.bounds().start("async_semaphore::acquire must run on its caller worker");
-            return false;
-        }
-
-        [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
-            return detail::suspend_fifo_wait(*this, continuation, owner_->mutex_, owner_->waiters_, [this](bool armed, auto&) noexcept {
-                auto status = armed ? ended() : wait_status::worker_stopping;
-                if (!status) {
-                    status = owner_->take_locked();
-                }
-                if (!status) {
-                    return false;
-                }
-                (void)wait_.completion().complete(std::move(*status));
-                return true;
-            }, mode_ == admission::cleanup ? detail::bounded_wait_arm_mode::none : detail::bounded_wait_arm_mode::regular);
-        }
-
-        [[nodiscard]] wait_status await_resume() noexcept {
-            return wait_.take_value();
-        }
-
-        worker_shutdown_registration shutdown_registration_;
-        std::shared_ptr<state> owner_;
-        const admission mode_;
-        waiter* previous_{nullptr};
-        waiter* next_{nullptr};
-        bool queued_{false};
-        detail::bounded_wait_node<wait_status> wait_;
-    };
 
     // Empty means saturated. A returned permit goes directly to the queue
     // head, so available_ is always zero while any waiter is linked.
@@ -88,44 +29,30 @@ struct async_semaphore::state final {
         return wait_status::value;
     }
 
-    [[nodiscard]] std::optional<wait_status> admit(const worker_ref& worker, const stop_token& stop, const operation_deadline& deadline, admission mode) noexcept {
-        const std::lock_guard lock(mutex_);
-        if (mode == admission::cleanup) {
-            return take_locked();
+    [[nodiscard]] static task<wait_result<permit>> acquire(std::shared_ptr<state> owner, worker_ref worker, operation_options options, detail::fifo_wait_mode mode) {
+        const auto take = [target = owner.get()](auto&) noexcept {
+            return target->take_locked();
+        };
+        const auto status = co_await owner->waiters_.wait(std::move(worker), std::move(options), take, mode);
+        if (status != wait_status::value) {
+            co_return wait_result<permit>::from_status(status);
         }
-        if (!worker.accepting()) {
-            return wait_status::worker_stopping;
-        }
-        if (stop.stop_requested()) {
-            return wait_status::cancelled;
-        }
-        if (deadline.expired()) {
-            return wait_status::timed_out;
-        }
-        return take_locked();
+        co_return wait_result<permit>::from_value(permit(std::move(owner)));
     }
 
     void release() noexcept {
-        detail::bounded_wait_batch<waiter> ready;
+        detail::bounded_wait_fifo<>::batch ready;
         const std::lock_guard lock(mutex_);
-        while (auto* head = waiters_.front()) {
-            (void)waiters_.remove(*head);
-            // Don't depend on the worker running a pending timer or stop callback.
-            if (const auto ended = head->ended()) {
-                ready.complete(*head, *ended);
-            } else {
-                ready.complete(*head, wait_status::value);
-                return;
-            }
+        if (!ready.grant_one(waiters_)) {
+            ++available_;
         }
-        ++available_;
     }
 
     const std::size_t capacity_;
     std::mutex mutex_;
     std::size_t available_;
     bool closed_{false};
-    intrusive_waiter_fifo<waiter> waiters_;
+    detail::bounded_wait_fifo<> waiters_{mutex_};
 };
 
 async_semaphore::permit::permit(std::shared_ptr<state> owner) noexcept :
@@ -189,35 +116,15 @@ std::optional<async_semaphore::permit> async_semaphore::try_acquire() const noex
 }
 
 task<wait_result<async_semaphore::permit>> async_semaphore::acquire(worker_ref worker, operation_options options) const& {
-    return acquire_task(state_, std::move(worker), std::move(options), admission::regular);
+    return state::acquire(state_, std::move(worker), std::move(options), detail::fifo_wait_mode::admission);
 }
 
 task<wait_result<async_semaphore::permit>> async_semaphore::acquire_for_cleanup(worker_ref worker) const& {
-    return acquire_task(state_, std::move(worker), {}, admission::cleanup);
-}
-
-task<wait_result<async_semaphore::permit>> async_semaphore::acquire_task(std::shared_ptr<state> owner, worker_ref worker, operation_options options, admission mode) {
-    if (!worker.is_current()) {
-        throw std::logic_error("async_semaphore::acquire must run on its caller worker");
-    }
-    const operation_deadline deadline(options.timeout_);
-    auto status = owner->admit(worker, options.stop_token_, deadline, mode);
-    if (!status) {
-        options.timeout_ = deadline.timeout();
-        auto pending = std::make_shared<state::waiter>(owner, std::move(worker), std::move(options), mode);
-        if (mode == admission::regular && !pending->wait_.bounds().worker().register_shutdown(pending, &state::waiter::shutdown_registration_)) {
-            co_return wait_result<permit>::from_status(wait_status::worker_stopping);
-        }
-        status = co_await *pending;
-    }
-    if (*status != wait_status::value) {
-        co_return wait_result<permit>::from_status(*status);
-    }
-    co_return wait_result<permit>::from_value(permit(std::move(owner)));
+    return state::acquire(state_, std::move(worker), {}, detail::fifo_wait_mode::cleanup);
 }
 
 void async_semaphore::close() noexcept {
-    detail::bounded_wait_batch<state::waiter> ready;
+    detail::bounded_wait_fifo<>::batch ready;
     const std::lock_guard lock(state_->mutex_);
     state_->closed_ = true;
     ready.complete_all(state_->waiters_, wait_status::closed);

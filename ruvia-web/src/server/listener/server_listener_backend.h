@@ -148,15 +148,6 @@ inline void require_connection_wait(wait_status status) {
     }
 }
 
-struct caller_shutdown_stop final {
-    worker_shutdown_registration shutdown_registration_;
-    stop_source source_;
-
-    void worker_stopping() noexcept {
-        (void)source_.request_stop();
-    }
-};
-
 // Builds per-worker controls, optionally runs `before_dispatch` once every
 // control is allocated (returning false skips posting), dispatches every
 // control, awaits full execution and destruction, and rethrows any failure.
@@ -640,24 +631,14 @@ private:
                 counts.push_back(pin.connections(index).listener_connections(target));
             }
         }
-        auto* busy = connection_count::first_active(counts);
-        if (busy == nullptr) {
+        for (;;) {
+            auto* busy = connection_count::first_active(counts);
             check_interruption();
-            co_return;
+            if (busy == nullptr) {
+                co_return;
+            }
+            require_connection_wait(co_await busy->wait_idle(caller, wait_options));
         }
-
-        // The semaphore observes caller shutdown during admission. Only a
-        // non-idle snapshot needs an observer spanning subsequent gauge waits.
-        auto caller_stop = std::make_shared<caller_shutdown_stop>();
-        if (!caller.register_shutdown(caller_stop, &caller_shutdown_stop::shutdown_registration_)) {
-            operation_abort_guard::throw_cause(operation_abort_cause::worker_stopping, "wait_connections_closed");
-        }
-        const linked_operation_options idle(wait_options, caller_stop->source_.token());
-        do {
-            require_connection_wait(co_await busy->wait_idle(caller, idle.options()));
-            check_interruption();
-            busy = connection_count::first_active(counts);
-        } while (busy != nullptr);
     }
 
     static task<void> run_replace_tls(std::shared_ptr<derived_type> self, worker_ref caller, asio::ip::tcp::endpoint target, owned_tls_config input) {

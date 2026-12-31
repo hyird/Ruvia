@@ -5,8 +5,11 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <system_error>
+#include <type_traits>
 #include <utility>
+#include <variant>
 
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
@@ -186,60 +189,206 @@ private:
 
 namespace detail {
 
-// Declare before the queue lock: commit the outcomes under that lock, then
-// publish the resumptions after unlocking. Only suspended waiters are linked;
-// their tasks keep them alive until wake() publishes the sole resumption.
-template <typename waiter_type>
-class bounded_wait_batch final {
+// Shared by the contended waits of one caller worker. The registration in
+// each frame joins a racing notification before that frame can be retired.
+[[nodiscard]] stop_token wait_shutdown_token(const worker_ref& worker);
+
+enum class fifo_wait_mode : std::uint8_t {
+    admission,  // Check interruption before granting new work.
+    drain,      // An already available result takes precedence.
+    cleanup,    // Already admitted work must finish even during shutdown.
+};
+
+// One queue per resource, one address-stable entry per waiting coroutine.
+// A handoff may borrow a typed payload slot from that same frame. The resource
+// owns the lock so two queues can exchange payloads in one critical section.
+template <typename payload_type = std::monostate>
+    requires(std::is_lvalue_reference_v<payload_type> || std::same_as<payload_type, std::monostate>)
+class bounded_wait_fifo final {
+    struct entry final {
+        entry(bounded_wait_fifo& queue, worker_ref worker, operation_options options, fifo_wait_mode mode, payload_type payload) noexcept :
+            queue_(queue),
+            payload_(payload),
+            mode_(mode),
+            wait_(std::move(worker), std::move(options)) {}
+
+        [[nodiscard]] std::optional<wait_status> ended() const noexcept {
+            if (mode_ == fifo_wait_mode::cleanup) {
+                return std::nullopt;
+            }
+            return wait_.bounds().worker().accepting() ? wait_.bounds().ended() : wait_status::worker_stopping;
+        }
+
+        [[nodiscard]] bool arm() {
+            if (mode_ == fifo_wait_mode::cleanup) {
+                return true;
+            }
+            // The first token and deadline setup can allocate. Finish both
+            // before exposing this frame to a foreign stop callback.
+            const auto& worker = wait_.bounds().worker();
+            const auto stopping = queue_.owner_ == worker.id() ? stop_token{} : wait_shutdown_token(worker);
+            if (!wait_.template arm<entry, &entry::on_end>(*this)) {
+                return false;
+            }
+            if (stopping.stoppable()) {
+                auto stop = [this]() noexcept {
+                    on_end(wait_status::worker_stopping);
+                };
+                static_assert(move_only_function_fits_inline<decltype(stop)>);
+                stopping.register_callback(shutdown_, std::move(stop));
+            }
+            return true;
+        }
+
+        void on_end(wait_status status) noexcept {
+            batch ready;
+            const std::lock_guard lock(queue_.mutex_);
+            if (queue_.pending_.remove(*this)) {
+                ready.complete(*this, status);
+            }
+        }
+
+        bounded_wait_fifo& queue_;
+        payload_type payload_;
+        fifo_wait_mode mode_;
+        entry* previous_{nullptr};
+        entry* next_{nullptr};
+        bool queued_{false};
+        bounded_wait_node<wait_status> wait_;
+        stop_registration shutdown_;
+    };
+
 public:
-    ~bounded_wait_batch() {
-        while (auto* node = ready_.try_pop_front()) {
-            node->wait_.wake();
+    // Declare before locking. Unlink and commit under the resource lock,
+    // then publish exactly one resumption per entry after releasing the lock.
+    class batch final {
+    public:
+        ~batch() {
+            while (auto* node = ready_.try_pop_front()) {
+                node->wait_.wake();
+            }
         }
+
+        void complete_all(bounded_wait_fifo& queue, wait_status status) noexcept {
+            while (auto* node = queue.pending_.front()) {
+                (void)queue.pending_.remove(*node);
+                complete(*node, status);
+            }
+        }
+
+        // A stop or deadline can precede dispatch of its callback. Never
+        // reserve a permit, slot or message for an already interrupted head.
+        // A non-null slot is already committed; fill or consume it before
+        // unlocking. The waiting worker cannot resume until this batch flushes.
+        [[nodiscard]] std::remove_reference_t<payload_type>* grant_one(bounded_wait_fifo& queue) noexcept {
+            while (auto* node = queue.pending_.front()) {
+                (void)queue.pending_.remove(*node);
+                if (const auto ended = node->ended()) {
+                    complete(*node, *ended);
+                    continue;
+                }
+                complete(*node, wait_status::value);
+                return std::addressof(node->payload_);
+            }
+            return nullptr;
+        }
+
+    private:
+        friend struct entry;
+
+        void complete(entry& node, wait_status status) noexcept {
+            (void)node.wait_.completion().complete(std::move(status));
+            ready_.push_back(node);
+        }
+
+        intrusive_fifo<entry, &entry::next_> ready_;
+    };
+
+    // If the resource itself observes a worker's shutdown, its queues do
+    // not need a second subscription for callers on that worker.
+    explicit bounded_wait_fifo(std::mutex& mutex, worker_id owner = 0) noexcept :
+        mutex_(mutex),
+        owner_(owner) {}
+
+    [[nodiscard]] bool empty() const noexcept {
+        return pending_.front() == nullptr;
     }
 
-    void complete(waiter_type& node, wait_status status) noexcept {
-        (void)node.wait_.completion().complete(std::move(status));
-        ready_.push_back(node);
-    }
+    template <typename probe_type>
+    class operation final {
+    public:
+        operation(bounded_wait_fifo& queue, worker_ref worker, operation_options options, fifo_wait_mode mode, payload_type payload, probe_type probe) :
+            probe_(std::move(probe)),
+            node_(queue, std::move(worker), std::move(options), mode, payload) {}
 
-    void complete_all(intrusive_waiter_fifo<waiter_type>& queue, wait_status status) noexcept {
-        while (auto* node = queue.front()) {
-            (void)queue.remove(*node);
-            complete(*node, status);
+        operation(const operation&) = delete;
+        operation& operator=(const operation&) = delete;
+        void operator&() const = delete;
+
+        [[nodiscard]] bool await_ready() {
+            node_.wait_.bounds().start();
+            batch ready;
+            const std::lock_guard lock(node_.queue_.mutex_);
+            return try_complete_locked(ready, true);
         }
+
+        [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
+            // Arm before publication. A synchronous or racing stop sees an
+            // unlinked node and the locked recheck observes the stop instead.
+            const bool armed = node_.arm();
+            batch ready;
+            const std::lock_guard lock(node_.queue_.mutex_);
+            if (try_complete_locked(ready, armed)) {
+                return false;
+            }
+            node_.queue_.pending_.push_back(node_);
+            return node_.wait_.completion().suspend(continuation);
+        }
+
+        [[nodiscard]] wait_status await_resume() noexcept {
+            node_.shutdown_.reset();
+            return node_.wait_.take_value();
+        }
+
+    private:
+        [[nodiscard]] bool try_complete_locked(batch& ready, bool armed) noexcept {
+            const bool drain = node_.mode_ == fifo_wait_mode::drain;
+            std::optional<wait_status> status;
+            if (drain) {
+                status = probe_(ready);
+            }
+            if (!status) {
+                status = armed ? node_.ended() : wait_status::worker_stopping;
+            }
+            if (!status && !drain) {
+                status = probe_(ready);
+            }
+            if (!status) {
+                return false;
+            }
+            (void)node_.wait_.completion().complete(std::move(*status));
+            return true;
+        }
+
+        probe_type probe_;
+        entry node_;
+    };
+
+    // The nonthrowing probe commits a result under the queue lock or returns
+    // nullopt to wait. Both the immediate and post-registration path use it.
+    template <typename probe_type>
+        requires requires(probe_type& probe, batch& ready) {
+            { probe(ready) } noexcept -> std::same_as<std::optional<wait_status>>;
+        }
+    [[nodiscard]] auto wait(worker_ref worker, operation_options options, probe_type probe, fifo_wait_mode mode = fifo_wait_mode::admission, payload_type payload = {}) & {
+        return operation<probe_type>(*this, std::move(worker), std::move(options), mode, payload, std::move(probe));
     }
 
 private:
-    // Reuse next_ after unlinking; draining a shutdown batch cannot allocate.
-    intrusive_fifo<waiter_type, &waiter_type::next_> ready_;
+    std::mutex& mutex_;
+    worker_id owner_;
+    intrusive_waiter_fifo<entry> pending_;
 };
-
-// Arm before linking: setup failure has nothing to undo. The domain decides
-// admission under its lock; only a committed suspension is ever reachable by
-// a releasing thread. A successful admission can itself wake other waiters.
-template <typename waiter_type, typename try_complete_type>
-[[nodiscard]] bool suspend_fifo_wait(
-    waiter_type& node, std::coroutine_handle<> continuation, std::mutex& mutex, intrusive_waiter_fifo<waiter_type>& queue,
-    try_complete_type try_complete_locked, bounded_wait_arm_mode mode = bounded_wait_arm_mode::regular) {
-    const bool armed = node.wait_.template arm<waiter_type, &waiter_type::on_end>(node, mode);
-    bounded_wait_batch<waiter_type> ready;
-    const std::lock_guard lock(mutex);
-    if (try_complete_locked(armed, ready)) {
-        return false;
-    }
-    queue.push_back(node);
-    return node.wait_.completion().suspend(continuation);
-}
-
-template <typename waiter_type>
-void end_fifo_wait(waiter_type& node, wait_status status, std::mutex& mutex, intrusive_waiter_fifo<waiter_type>& queue) noexcept {
-    bounded_wait_batch<waiter_type> ready;
-    const std::lock_guard lock(mutex);
-    if (queue.remove(node)) {
-        ready.complete(node, status);
-    }
-}
 
 }  // namespace detail
 

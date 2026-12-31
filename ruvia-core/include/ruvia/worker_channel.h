@@ -14,7 +14,6 @@
 
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/wait_result.h"
 #include "ruvia/worker_ref.h"
@@ -65,9 +64,9 @@ class worker_channel_state final {
         std::is_trivially_destructible_v<t_type> && std::is_nothrow_move_constructible_v<t_type> && std::is_nothrow_move_assignable_v<t_type>;
 
 public:
-    struct waiter;
-    using wake_batch = bounded_wait_batch<waiter>;
     using item_type = std::conditional_t<inline_item, std::optional<t_type>, std::unique_ptr<t_type>>;
+    using wait_queue = bounded_wait_fifo<item_type&>;
+    using wake_batch = typename wait_queue::batch;
 
     template <typename u_type>
     [[nodiscard]] static item_type stage(u_type&& value) {
@@ -114,22 +113,23 @@ public:
         auto item = stage(std::forward<u_type>(value));
         wake_batch ready;
         const std::lock_guard lock(mutex_);
-        return offer_locked(item, ready);
+        const auto status = offer_locked(item, ready);
+        return status ? to_channel_send_status(*status) : channel_send_status::full;
     }
 
-    [[nodiscard]] channel_send_status offer(item_type& item, const worker_ref& caller, const stop_token& stop, const operation_deadline& deadline) noexcept {
-        wake_batch ready;
-        const std::lock_guard lock(mutex_);
-        if (stop.stop_requested()) {
-            return channel_send_status::cancelled;
-        }
-        if (deadline.expired()) {
-            return channel_send_status::timed_out;
-        }
-        if (!caller.accepting()) {
-            return channel_send_status::worker_stopping;
-        }
-        return offer_locked(item, ready);
+    [[nodiscard]] auto send(worker_ref caller, item_type& item, operation_options options) {
+        return senders_.wait(std::move(caller), std::move(options), [this, &item](wake_batch& ready) noexcept {
+            return offer_locked(item, ready);
+        }, fifo_wait_mode::admission, item);
+    }
+
+    [[nodiscard]] auto receive(item_type& item, operation_options options) {
+        return receivers_.wait(worker_, std::move(options), [this, &item](wake_batch& ready) noexcept -> std::optional<wait_status> {
+            if (take_locked(item, ready)) {
+                return wait_status::value;
+            }
+            return terminal_locked();
+        }, fifo_wait_mode::drain, item);
     }
 
     [[nodiscard]] std::optional<t_type> try_receive() {
@@ -144,103 +144,6 @@ public:
         return std::optional<t_type>(std::in_place, std::move(*item));
     }
 
-    // A receiver lives in its structured task. Only a contended sender needs
-    // a separate owner, pinned by its caller's shutdown registry during a stop.
-    using wait_queue = intrusive_waiter_fifo<waiter>;
-
-    struct waiter final {
-        waiter(worker_channel_state& state, operation_options options) noexcept :
-            state_(state),
-            queue_(state.receivers_),
-            wait_(state.worker_, std::move(options)) {}
-
-        waiter(worker_channel_state& state, worker_ref caller, item_type item, operation_options options) noexcept :
-            state_(state),
-            queue_(state.senders_),
-            item_(std::move(item)),
-            wait_(std::move(caller), std::move(options)) {}
-
-        waiter(const waiter&) = delete;
-        waiter& operator=(const waiter&) = delete;
-        waiter(waiter&&) = delete;
-        waiter& operator=(waiter&&) = delete;
-        void operator&() const = delete;
-
-        [[nodiscard]] bool await_ready() {
-            if (sending()) {
-                // send() already tried admission before allocating this waiter.
-                wait_.bounds().start("worker_channel::send must run on its caller worker");
-                return false;
-            }
-            wait_.bounds().start("worker_channel::receive must run on its bound worker");
-            wake_batch ready;
-            const std::lock_guard lock(state_.mutex_);
-            return try_complete_locked(true, ready);
-        }
-
-        [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
-            return suspend_fifo_wait(*this, continuation, state_.mutex_, queue_, [this](bool armed, wake_batch& ready) noexcept {
-                return try_complete_locked(armed, ready);
-            });
-        }
-
-        [[nodiscard]] wait_status await_resume() noexcept {
-            return wait_.take_value();
-        }
-
-        void on_end(wait_status status) noexcept {
-            end_fifo_wait(*this, status, state_.mutex_, queue_);
-        }
-
-        waiter* previous_{nullptr};
-        waiter* next_{nullptr};
-        bool queued_{false};
-        worker_channel_state& state_;
-        wait_queue& queue_;
-        item_type item_;
-        bounded_wait_node<wait_status> wait_;
-
-    private:
-        [[nodiscard]] bool sending() const noexcept {
-            return &queue_ == &state_.senders_;
-        }
-
-        [[nodiscard]] bool try_complete_locked(bool armed, wake_batch& ready) noexcept {
-            wait_status status;
-            if (!sending() && state_.take_locked(item_, ready)) {
-                status = wait_status::value;
-            } else if (const auto terminal = state_.terminal_locked()) {
-                status = *terminal;
-            } else if (!armed || (sending() && !wait_.bounds().worker().accepting())) {
-                status = wait_status::worker_stopping;
-            } else if (const auto ended = wait_.bounds().ended()) {
-                status = *ended;
-            } else if (sending() && state_.deliver_locked(item_, ready)) {
-                status = wait_status::value;
-            } else {
-                return false;
-            }
-            (void)wait_.completion().complete(std::move(status));
-            return true;
-        }
-    };
-
-    struct pending_send final {
-        pending_send(std::shared_ptr<worker_channel_state> state, worker_ref caller, item_type item, operation_options options) noexcept :
-            state_(std::move(state)),
-            sender_(*state_, std::move(caller), std::move(item), std::move(options)) {}
-
-        void worker_stopping() noexcept {
-            sender_.on_end(wait_status::worker_stopping);
-        }
-
-        // No pointer into a task frame: a late callback can inspect queue
-        // membership even after another thread published and retired the send.
-        worker_shutdown_registration shutdown_registration_;
-        std::shared_ptr<worker_channel_state> state_;
-        waiter sender_;
-    };
-
     worker_shutdown_registration shutdown_registration_;
 
 private:
@@ -251,41 +154,20 @@ private:
         return terminal_;
     }
 
-    // A deadline or stop can precede its callback. Skip every expired head
-    // before reserving either a message or the newly available slot.
-    [[nodiscard]] waiter* pop_live_locked(wait_queue& queue, wake_batch& ready) noexcept {
-        while (auto* node = queue.front()) {
-            (void)queue.remove(*node);
-            if (&queue == &senders_ && !node->wait_.bounds().worker().accepting()) {
-                ready.complete(*node, wait_status::worker_stopping);
-            } else if (const auto ended = node->wait_.bounds().ended()) {
-                ready.complete(*node, *ended);
-            } else {
-                return node;
-            }
-        }
-        return nullptr;
-    }
-
-    [[nodiscard]] channel_send_status offer_locked(item_type& item, wake_batch& ready) noexcept {
-        if (const auto terminal = terminal_locked()) {
-            return to_channel_send_status(*terminal);
-        }
-        return deliver_locked(item, ready) ? channel_send_status::sent : channel_send_status::full;
-    }
-
     // A successful admission transfers only an item handle, including when
     // directly satisfying a waiting receiver.
-    [[nodiscard]] bool deliver_locked(item_type& item, wake_batch& ready) noexcept {
-        if (auto* receiver = pop_live_locked(receivers_, ready)) {
-            receiver->item_ = std::move(item);
-            ready.complete(*receiver, wait_status::value);
+    [[nodiscard]] std::optional<wait_status> offer_locked(item_type& item, wake_batch& ready) noexcept {
+        if (const auto terminal = terminal_locked()) {
+            return terminal;
+        }
+        if (auto* receiver = ready.grant_one(receivers_)) {
+            *receiver = std::move(item);
         } else if (size_ < capacity_) {
             push_locked(item);
         } else {
-            return false;
+            return std::nullopt;
         }
-        return true;
+        return wait_status::value;
     }
 
     void push_locked(item_type& item) noexcept {
@@ -300,10 +182,9 @@ private:
         item = std::move(slots_[head_]);
         head_ = (head_ + 1) % capacity_;
         --size_;
-        if (senders_.front() && !terminal_locked()) {
-            if (auto* sender = pop_live_locked(senders_, ready)) {
-                push_locked(sender->item_);
-                ready.complete(*sender, wait_status::value);
+        if (!senders_.empty() && !terminal_locked()) {
+            if (auto* sender = ready.grant_one(senders_)) {
+                push_locked(*sender);
             }
         }
         return true;
@@ -331,42 +212,21 @@ private:
     std::unique_ptr<item_type[]> slots_;
     std::size_t head_{0};
     std::size_t size_{0};
-    wait_queue receivers_;
-    wait_queue senders_;
+    wait_queue receivers_{mutex_, worker_.id()};
+    wait_queue senders_{mutex_, worker_.id()};
     std::optional<wait_status> terminal_;
 };
 
 template <worker_channel_value t_type>
 [[nodiscard]] task<channel_send_status> channel_send_task(std::weak_ptr<worker_channel_state<t_type>> weak, worker_ref caller, typename worker_channel_state<t_type>::item_type item, operation_options options) {
-    if (!caller.is_current()) {
-        throw std::logic_error("worker_channel::send must run on its caller worker");
-    }
-    auto state = weak.lock();
+    const auto state = weak.lock();
     if (!state) {
+        if (!caller.is_current()) {
+            throw std::logic_error("worker_channel::send must run on its caller worker");
+        }
         co_return channel_send_status::closed;
     }
-    const operation_deadline deadline(options.timeout_);
-    if (const auto status = state->offer(item, caller, options.stop_token_, deadline); status != channel_send_status::full) {
-        co_return status;
-    }
-
-    // The same absolute bound covers admission, registration and suspension.
-    options.timeout_ = deadline.timeout();
-    if (caller.id() == state->worker().id()) {
-        // The channel's own registration already covers this worker.
-        typename worker_channel_state<t_type>::waiter sender(*state, std::move(caller), std::move(item), std::move(options));
-        co_return to_channel_send_status(co_await sender);
-    }
-    using pending_type = typename worker_channel_state<t_type>::pending_send;
-    auto pending = std::make_shared<pending_type>(std::move(state), std::move(caller), std::move(item), std::move(options));
-    if (!pending->sender_.wait_.bounds().worker().register_shutdown(pending, &pending_type::shutdown_registration_)) {
-        co_return channel_send_status::worker_stopping;
-    }
-    const auto status = co_await pending->sender_;
-    // A racing registry callback can outlive this task. Retire an undelivered
-    // payload on the caller, not on the last thread holding the registration.
-    pending->sender_.item_.reset();
-    co_return to_channel_send_status(status);
+    co_return to_channel_send_status(co_await state->send(std::move(caller), item, std::move(options)));
 }
 
 }  // namespace detail
@@ -535,15 +395,15 @@ private:
 
     template <typename result_type>
     [[nodiscard]] static task<result_type> receive_task(std::shared_ptr<detail::worker_channel_state<t_type>> state, operation_options options) {
-        typename detail::worker_channel_state<t_type>::waiter receiver(*state, std::move(options));
-        const auto status = co_await receiver;
+        typename detail::worker_channel_state<t_type>::item_type item;
+        const auto status = co_await state->receive(item, std::move(options));
         if constexpr (std::same_as<result_type, wait_status>) {
             co_return status;
         } else {
             if (status != wait_status::value) {
                 co_return result_type::from_status(status);
             }
-            co_return result_type::from_value(std::move(*receiver.item_));
+            co_return result_type::from_value(std::move(*item));
         }
     }
 

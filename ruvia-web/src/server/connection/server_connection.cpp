@@ -270,30 +270,6 @@ task<void> worker_connections::serve_connection(stream_type& stream, tcp_socket_
 template task<void> worker_connections::serve_connection<inbound_socket_stream>(inbound_socket_stream&, tcp_socket_type&, server_connection_fields);
 template task<void> worker_connections::serve_connection<server_tls_stream>(server_tls_stream&, tcp_socket_type&, server_connection_fields);
 
-bool connection_count::idle_waiter::await_ready() {
-    wait_.bounds().start("connection wait must run on its caller worker");
-    return false;
-}
-
-bool connection_count::idle_waiter::await_suspend(std::coroutine_handle<> continuation) {
-    return suspend_fifo_wait(*this, continuation, count_->mutex_, count_->waiters_, [this](bool armed, auto&) noexcept {
-        auto status = armed && wait_.bounds().worker().accepting() ? wait_.bounds().ended() : wait_status::worker_stopping;
-        if (!status && count_->active() != 0) {
-            return false;
-        }
-        (void)wait_.completion().complete(status.value_or(wait_status::value));
-        return true;
-    });
-}
-
-wait_status connection_count::idle_waiter::await_resume() noexcept {
-    return wait_.take_value();
-}
-
-void connection_count::idle_waiter::on_end(wait_status status) noexcept {
-    end_fifo_wait(*this, status, count_->mutex_, count_->waiters_);
-}
-
 void inbound_append(std::string& target, inbound_buffer_reservation& reservation, std::string_view bytes) {
     if (bytes.empty()) {
         return;
