@@ -16,8 +16,17 @@
 
 namespace ruvia {
 
+namespace {
+// Header form/unused bits, version and both CID length octets (RFC 8999 §6).
+constexpr std::size_t version_negotiation_fixed_bytes = 7;
+}  // namespace
+
 quic_packet_version_cid decode_quic_packet_version_cid(byte_view packet, std::size_t short_dcid_size) noexcept {
-    if (packet.empty() || ((std::to_integer<unsigned int>(packet.front()) & 0x80U) == 0 && short_dcid_size > quic_max_cid_bytes)) {
+    if (packet.empty()) {
+        return {};
+    }
+    const bool long_header = (std::to_integer<unsigned int>(packet.front()) & 0x80U) != 0;
+    if (!long_header && short_dcid_size > quic_max_cid_bytes) {
         return {};
     }
     ngtcp2_version_cid header{};
@@ -25,10 +34,13 @@ quic_packet_version_cid decode_quic_packet_version_cid(byte_view packet, std::si
     if (decoded != 0 && decoded != NGTCP2_ERR_VERSION_NEGOTIATION) {
         return {};
     }
-    // Unsupported versions and Version Negotiation use the version-independent
-    // one-byte CID length, not the 20-byte limit of QUIC v1 and v2.
-    if (decoded == 0 && header.version != 0 && (header.dcidlen > quic_max_cid_bytes || header.scidlen > quic_max_cid_bytes)) {
-        return {};
+    // ngtcp2 extracts the CIDs but does not inspect the Supported Version
+    // list. Version 0 also denotes the absence of a version on short headers.
+    if (long_header && header.version == 0) {
+        const auto bytes = packet.size() - version_negotiation_fixed_bytes - header.dcidlen - header.scidlen;
+        if (bytes == 0 || bytes % sizeof(std::uint32_t) != 0) {
+            return {};
+        }
     }
     return {
         .status_ = decoded == NGTCP2_ERR_VERSION_NEGOTIATION ? quic_packet_version_status::version_negotiation : quic_packet_version_status::ok,
@@ -57,8 +69,10 @@ std::size_t write_quic_version_negotiation_packet(mutable_byte_view output, std:
     if (dcid.size() > max_cid_length || scid.size() > max_cid_length || versions.empty()) {
         return 0;
     }
-    const auto header_bytes = 7 + dcid.size() + scid.size();
-    if (output.size() < header_bytes || versions.size() > (output.size() - header_bytes) / sizeof(std::uint32_t)) {
+    const auto header_bytes = version_negotiation_fixed_bytes + dcid.size() + scid.size();
+    // Version zero identifies this packet, not a supported protocol (§5.4
+    // of RFC 8999). GREASE versions, on the other hand, are permitted.
+    if (output.size() < header_bytes || versions.size() > (output.size() - header_bytes) / sizeof(std::uint32_t) || std::ranges::find(versions, 0U) != versions.end()) {
         return 0;
     }
     const auto written = ngtcp2_pkt_write_version_negotiation(reinterpret_cast<std::uint8_t*>(output.data()), output.size(), unused_random, reinterpret_cast<const std::uint8_t*>(dcid.data()), dcid.size(), reinterpret_cast<const std::uint8_t*>(scid.data()), scid.size(), versions.data(), versions.size());

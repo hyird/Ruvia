@@ -99,8 +99,9 @@ namespace {
         const auto before_input = stream.avail_in;
         stream.next_out = reinterpret_cast<Bytef*>(buffer.data());
         stream.avail_out = static_cast<uInt>(buffer.size());
-        const int status = inflate(&stream, Z_NO_FLUSH);
-        if (status != Z_STREAM_END && status != Z_OK && status != Z_BUF_ERROR) {
+        // Z_BLOCK stops before zlib discards the padding of a final block.
+        const int status = inflate(&stream, Z_BLOCK);
+        if (status != Z_OK && status != Z_BUF_ERROR) {
             inflater.rethrow_allocation_failure();
             return websocket_inflate_status::error;
         }
@@ -112,16 +113,29 @@ namespace {
             return websocket_inflate_status::too_large;
         }
         out.append(buffer.data(), produced);
-        // RFC 7692 permits BFINAL=1 followed by another DEFLATE stream.
-        // Preserve the LZ77 window across streams, including takeover
-        // history, while discarding the terminated stream's padding bits.
-        if (status == Z_STREAM_END && inflateResetKeep(&stream) != Z_OK) {
-            return websocket_inflate_status::error;
+        // At a Z_BLOCK boundary data_type reports fewer than eight unused
+        // bits, in the high part of the last input octet (RFC 1951 §3.1.1).
+        constexpr int block_boundary = 128;
+        constexpr int final_block = 64;
+        const bool at_boundary = (stream.data_type & block_boundary) != 0;
+        if (at_boundary) {
+            const auto unused = stream.data_type & 7;
+            if ((stream.data_type & final_block) != 0) {
+                // RFC 7692 §7.2.1: only BFINAL=1 needs zero padding.
+                // The next stream still shares this LZ77 window.
+                if ((unused != 0 && (stream.next_in[-1] >> (8 - unused)) != 0) || inflateResetKeep(&stream) != Z_OK) {
+                    return websocket_inflate_status::error;
+                }
+            } else if (unused >= 3) {
+                // The next block header may already be buffered, including
+                // the final stored-block header just before the stripped LEN.
+                continue;
+            }
         }
         if (stream.avail_out != 0 && stream.avail_in == 0 && supplied == input.size()) {
             break;
         }
-        if (produced == 0 && stream.avail_in == before_input && !(stream.avail_in == 0 && supplied < input.size())) {
+        if (!at_boundary && produced == 0 && stream.avail_in == before_input && !(stream.avail_in == 0 && supplied < input.size())) {
             return websocket_inflate_status::error;
         }
     }

@@ -3274,7 +3274,7 @@ public:
 | 成员 | 语义 |
 | --- | --- |
 | `status()` | 返回当前最终状态码。 |
-| `status(http_status_code)` | 设置最终状态。仅接受 `200..599`；`101` 抛 `std::invalid_argument`（协议切换必须由专用协议驱动处理），其他非最终状态码同样抛 `std::invalid_argument`。临时 `1xx` 响应使用 `http_interim_response_head`。提交 `206` 的单段表示须有已满足的 `Content-Range`；`bytes` 区间长度须与已知正文长度相符，总长可以为 `*`。`multipart/byteranges` 须有合法 `boundary`，不得有顶层 `Content-Range`（RFC 9110 §15.3.7）。`416` 可省略 `Content-Range`；若提供，写出器要求 `单位 */十进制总长`，总长与错误正文长度无关（§§14.4、15.5.17）。两种状态下都不能用 `none` 作范围单位。`401` / `407` 分别须有 `WWW-Authenticate` / `Proxy-Authenticate` 质询，`405` 须有 `Allow`（可以为空）；缺失或语法非法返回 `http_response_head_error::invalid_message`。质询按多行合并校验：方案后可跟 `token68` 或参数列表，单个质询的参数名按 ASCII 大小写不敏感判重，`=` 两侧不得生成空白。认证方案及其特有参数由应用选择。 |
+| `status(http_status_code)` | 设置最终状态。仅接受 `200..599`；`101` 抛 `std::invalid_argument`（协议切换必须由专用协议驱动处理），其他非最终状态码同样抛 `std::invalid_argument`。临时 `1xx` 响应使用 `http_interim_response_head`。提交 `206` 的单段表示须有已满足的 `Content-Range`；`bytes` 区间长度须与已知正文长度相符，总长可以为 `*`。`multipart/byteranges` 须有合法 `boundary`，不得有顶层 `Content-Range`（RFC 9110 §15.3.7）。`416` 可省略 `Content-Range`；若提供，写出器要求 `单位 */十进制总长`，总长与错误正文长度无关（§§14.4、15.5.17）。两种状态下都不能用 `none` 作范围单位。`401` / `407` 分别须有 `WWW-Authenticate` / `Proxy-Authenticate` 质询，`405` 须有 `Allow`（可以为空）；缺失或语法非法返回 `http_response_head_error::invalid_message`。质询按多行合并校验：方案后可跟 `token68` 或参数列表，单个质询的参数名按 ASCII 大小写不敏感判重。接收时忽略列表空成员及参数 `=` 两侧的空白，本地不得生成这些空成员或空白（RFC 9110 §§5.6.1、5.6.3、11.2）。认证方案及其特有参数由应用选择。 |
 | `headers() const&` | 借用整个首部块（只读），有效至本响应下一次首部变更或销毁；右值重载被删除，拒绝从临时响应取得悬垂引用。 |
 | `take_headers() && noexcept` | 移交首部块，不复制字段字节；源首部为空，状态与正文不变。迭代器应从结果重新获取。 |
 | `header(name) const&` / `unique_header(name) const&` | 按名称大小写不敏感首行查找或三态唯一查找，语义同 [`http_response_headers::header` / `unique_header`](#api-http-response-headers-h)；返回视图借用本响应。右值重载删除。 |
@@ -3396,7 +3396,7 @@ static_assert(sizeof(http_response_header) <= 24);
 | 枚举成员 | 含义 |
 | --- | --- |
 | `http_response_header_mode::replace`（0） | 默认。替换同名字段：保留第一行位置写入新值，并折叠其余同名行。 |
-| `http_response_header_mode::append`（1） | 追加一行同名字段；`Allow`、`Accept-Ranges` 等列表字段可保留多行（RFC 9110 §5.2）。提交时 `ETag` 须为单个实体标签；`Allow`、`Vary` 和 `Accept-Ranges` 按发送方 token 列表校验。`Accept-Ranges` 不得为空；生成 `none` 时不能有其他成员或同名行（§§14.3、18.7）。生成 `Allow`、`Vary`、`Trailer`、`Accept`、`Accept-Encoding`、`Content-Language` 时空列表只能单独一行。追加会产生空成员的 `Content-Language` 或以 `append` 写入单值字段（如 `Content-Type`、`Content-Length`、`Age`、`Expires`、`Retry-After`）时抛 `std::invalid_argument`；`Set-Cookie` 的 `append` 按 cookie 身份替换或追加（见 `set_cookie`）。 |
+| `http_response_header_mode::append`（1） | 追加一行同名字段；`Allow`、`Accept-Ranges` 等列表字段可保留多行（RFC 9110 §5.2）。提交时 `ETag` 须为单个实体标签；本地生成的 `Allow`、`Vary` 和 `Accept-Ranges` 按发送方 token 列表校验。转发或从 `304` 刷新的列表按接收方规则忽略空成员，但 `Accept-Ranges` 合并后仍须至少有一个单位；生成 `none` 时不能有其他成员或同名行（§§5.6.1、14.3、18.7）。生成 `Allow`、`Vary`、`Trailer`、`Accept`、`Accept-Encoding`、`Content-Language` 时空列表只能单独一行。追加会产生空成员的 `Content-Language` 或以 `append` 写入单值字段（如 `Content-Type`、`Content-Length`、`Age`、`Expires`、`Retry-After`）时抛 `std::invalid_argument`；`Set-Cookie` 的 `append` 按 cookie 身份替换或追加（见 `set_cookie`）。 |
 | `http_response_header_transfer::merge`（0） | 合并：单值字段仅在目的端缺失时复制；以追加方式加入的多行字段按出现次数补齐；`Set-Cookie` 按 cookie 身份替换或追加。 |
 | `http_response_header_transfer::assign`（1） | 赋值：源端 `Content-Type` 被跳过（保留目的端 `Content-Type`）；源端有 `Set-Cookie` 时先移除目的端全部 `Set-Cookie` 再写入源端的；其他单值字段覆盖目的端。 |
 | `http_response_header_transfer::apply`（2） | 应用：单值字段（含 `Content-Type`）覆盖目的端；`Set-Cookie` 按 cookie 身份替换或追加，不清除目的端其他 cookie。 |
@@ -6767,7 +6767,7 @@ void merge_http_vary_token(editable_http_headers headers, std::string_view token
 | 函数 | 语义 |
 | --- | --- |
 | `is_http_cors_controlled_response_header(name)` | 大小写不敏感地判断是否为策略控制的响应首部：`Access-Control-Allow-Origin`、`Access-Control-Allow-Credentials`、`Access-Control-Allow-Methods`、`Access-Control-Allow-Headers`、`Access-Control-Expose-Headers`、`Access-Control-Max-Age` |
-| `merge_http_vary_tokens(headers, tokens)` | 裁剪 OWS、跳过空令牌；全为空时不修改。其他令牌必须是合法字段名（非法抛出 `std::invalid_argument`），缺失的令牌按大小写不敏感去重后追加。即使没有缺失令牌，也会按原顺序合并重复的 `Vary` 行。显式传入 `*`，或合并多行时发现已有 `*`，只保留 `Vary: *`。写入失败可能抛出 `std::bad_alloc` |
+| `merge_http_vary_tokens(headers, tokens)` | 裁剪 OWS、跳过空令牌；全为空时不修改。其他令牌必须是合法字段名（非法抛出 `std::invalid_argument`），缺失的令牌按大小写不敏感去重后追加。即使没有缺失令牌，也会按原顺序合并重复的 `Vary` 行。重写时不复制原列表中的空成员。显式传入 `*`，或合并多行时发现已有 `*`，只保留 `Vary: *`。写入失败可能抛出 `std::bad_alloc` |
 | `merge_http_vary_token(headers, token)` | 单令牌形式 |
 
 ### 9.7 `"ruvia/http_content_negotiation.h"`
@@ -7817,7 +7817,7 @@ public:
 
 | 函数 | 说明 |
 |---|---|
-| `prepare_http1_connect_response_head(response, version)` | 成功的 CONNECT 响应头结束 HTTP 分帧并把连接交给双工字节流，载荷属于该流而不是 HTTP 响应。要求 `version` 为 `http10` 或 `http11`、状态为 `2xx`、无正文与文件正文、无 `Content-Length` / `Transfer-Encoding` 字段，否则返回 `http_response_head_error::invalid_message`。成功返回 `close_delimited`、`streamed` 的计划，正文语义按 CONNECT 方法与响应状态计算。 |
+| `prepare_http1_connect_response_head(response, version)` | 成功的 CONNECT 响应头结束 HTTP 分帧并把连接交给双工字节流，载荷属于该流而不是 HTTP 响应。要求 `version` 为 `http10` 或 `http11`、状态为 `2xx`、无正文与文件正文、无 `Content-Length` / `Transfer-Encoding` 字段。成功响应不得声明 `Connection: close`（RFC 9112 §9.6）；准备与写出时都检查。违约返回 `http_response_head_error::invalid_message`。成功返回 `close_delimited`、`streamed` 的计划，正文语义按 CONNECT 方法与响应状态计算。 |
 | `http1_request_offers_upgrade(request)` | RFC 9110 §7.8：HTTP/1.1 请求是否要求切换协议，即 `Upgrade` 字段提供至少一个协议，且 `Connection` 列出 `upgrade` 选项。其他请求的 `Upgrade` 被忽略，CONNECT 的也被忽略（其 `2xx` 建立隧道）；字段畸形时返回 `false`。 |
 | `prepare_http1_upgrade_response_head(response, request)` | 把 `response` 改写为 `101 Switching Protocols`，之后 HTTP/1.1 连接承载它所指定的协议（RFC 9110 §7.8、§15.2.2）：使用响应自己的 `Upgrade` 字段，否则取请求提供的第一个协议；缺少时补上 `Connection` 的 `Upgrade` 选项。请求未提供升级、响应选择了请求未提供的协议、或响应携带内容、分帧字段或 `Trailer` 声明时，在修改 `response` 之前返回 `http_response_head_error::invalid_message`。成功返回 `close_delimited` 计划（连接不再回到 HTTP）。 |
 
@@ -8162,7 +8162,7 @@ public:
 
 内容信号规则：
 
-- 会关闭连接的最终或临时响应到达时，若请求内容仍待发，给出 `exchange_complete`。临时响应的关闭条件包括 `Connection: close` 和 HTTP/1.0 携带 `Transfer-Encoding`。
+- 对端要求关闭的最终或临时响应到达时，若请求内容仍待发，给出 `exchange_complete`。临时响应的关闭条件包括 `Connection: close` 和 HTTP/1.0 携带 `Transfer-Encoding`。仅本地请求指定 `Connection: close` 不表示对端拒收正文；提前收到响应头时仍可继续已放行的上传（RFC 9110 §7.5、RFC 9112 §9.5）。
 - 不要求关闭的 `100 Continue` 到达且内容仍受门控时给出 `continue_`。
 - 最终响应在 Expect 仍门控内容时到达，给出 `exchange_complete`；门控已被 `100` 或有限等待释放之后，最终响应本身不取消内容（RFC 9110 §7.5），由关闭响应提供停止信号。
 - 其余情形无信号。
@@ -8297,6 +8297,7 @@ public:
 - `Connection`：接收方只拒绝畸形列表；它不把发送方“不得提名端到端字段”的义务误作接收方拒绝规则（RFC 9110 §7.6.1）。
 - `1xx`（`101` 除外）：通常继续等待最终响应，即使请求自身带 `Connection: close`。收到不含 `keep-alive` 选项的 HTTP/1.0 临时响应后，仍处理本次交换，但最终响应不能恢复连接复用（RFC 9112 §9.3）。临时响应明确带有 `Connection: close` 或发生上述 HTTP/1.0 分帧故障时，仍交付临时响应，但须在该头结束处关闭连接，不能把后续字节当作最终响应（RFC 9112 §§6.1、9.6）。
 - `101`：仅当响应为 HTTP/1.1、请求提供了 `Upgrade` 协议、请求内容已完成（`complete_request_content()` 或本来无内容）、交换未要求关闭、响应 `Connection` 列出 `upgrade` 且不含 `close`、响应 `Upgrade` 至少一个协议且全部为请求所提供时接受，结果为 `protocol_upgrade()`；否则报告 `invalid_protocol_switch`。
+- 专用 `connect-udp` 请求还要求 `101` 只有一行 `Upgrade` 且只选择一次 `connect-udp`，并满足 Capsule Protocol 的字段限制。普通临时响应不结束协商；非 `101` 最终响应保留普通分帧，读完后必须关闭连接（RFC 9298 §3.3、RFC 9297 §3.2）。
 - 最终响应的复用：请求方法为 CONNECT（被拒绝的 CONNECT 保留普通响应分帧但总是在该响应后关闭，RFC 9931 §8，绝不回池）、交换的关闭策略为 `close_after_response`、临时响应已排除复用、或最终响应在 Expect 仍门控内容时到达（服务器可能仍在读取已承诺分帧的内容，RFC 9110 §10.1.1），一律关闭。否则：响应 `Connection: close` 或 HTTP/1.0 带 `Transfer-Encoding` 时关闭；HTTP/1.1 或带 `keep-alive` 时复用；其余关闭。
 
 示例（读取响应头并解码正文）：
@@ -8718,7 +8719,7 @@ public:
 | `http_stream_message_end_event` | 对端正常结束普通请求或响应消息的发送半边（不含 CONNECT 隧道，隧道结束由 `http_stream_tunnel_end_event` 独立发布）。`trailers()` 返回 `const http_header_block&` 形式的结束前 Trailer 节，无则为空，字段名小写（RFC 9113 §8.2.2、RFC 9114 §4.2）。客户端收到的是已校验字段，且 RFC 9110 §6.5.1 禁止出现在响应 Trailer 中的字段已被丢弃；服务端应交给 `http_request_trailers::append_received()`（见 [`"ruvia/http_request.h"`](#api-http-request-h)）。引用借用事件，事件移动、销毁或 `take_trailers()` 移出后失效。`content_semantics()` 见下表 |
 | `http_stream_tunnel_end_event` | 对端以 `END_STREAM` / `FIN` 正常结束已建立隧道的发送半边。若 FIN 先于服务端决定到达，仅在接受后、所有先到的隧道 DATA 之后发布一次；拒绝或中断不产生此事件。`stream_id()` 返回流号 |
 | `http_stream_closed_event<error_type>` | **仅在流异常中止时发布**（复位、停止发送、对端 GOAWAY 排除）。`error_type` 由连接确定为 `http2_error_code` 或 `http3_error_code`；`received_error()` 保留原始值，`error()` 给出有效值，`source()` 指明中止发起端。错误码可为 `NO_ERROR` / `H3_NO_ERROR`，不代表流以 FIN 正常完成。正常 FIN / END_STREAM 完成或已报告为 request-unprocessed 的流不发布此事件。此后不再有事件指名该流 |
-| `http_stream_request_unprocessed_event` | 仅客户端：对端报告本端打开的请求未被处理，可以重试（RFC 9113 §8.7，RFC 9114 §4.1.1 与 §5.2）。仅在尚未收到任何响应头（含 `1xx`）时发布：排除该流的 GOAWAY 事件之后，或收到流级拒绝（`RST_STREAM(REFUSED_STREAM)`、`H3_REQUEST_REJECTED`）时。流级拒绝本身不关闭连接；此后不再有该流的消息事件或关闭事件。 |
+| `http_stream_request_unprocessed_event` | 仅客户端：对端报告本端打开的请求未被处理，可以重试（RFC 9113 §8.7，RFC 9114 §4.1.1 与 §5.2）。仅在尚未收到任何响应头（含 `1xx`）且 HTTP/2 请求未收到关联推送承诺时发布：排除该流的 GOAWAY 事件之后，或收到流级拒绝（`RST_STREAM(REFUSED_STREAM)`、`H3_REQUEST_REJECTED`）时。流级拒绝本身不关闭连接；此后不再有该流的消息事件或关闭事件。 |
 
 | 枚举值 | 含义 |
 | --- | --- |
@@ -9082,7 +9083,7 @@ public:
 
 - `request_head()`（[`http_stream_request_head_event`](#api-http-multiplexed-stream-h)）：已验证的 HTTP/2 服务端请求头（RFC 9113 §8.3）。`next_event()` 取出时刷新 `content()` / `snapshot().content_` 以反映同一批次输入中已收齐内容的 `no_content` 态；`pseudo_header_order()` / `request_view().pseudo_header_order_` 保留线上伪首部解码顺序（本地合成推送请求为空）；`snapshot().priority_update_` 含流打开前针对空闲流收到的合法 `PRIORITY_UPDATE`。
 - `tunnel_end()`（[`http_stream_tunnel_end_event`](#api-http-multiplexed-stream-h)）：服务端已建立隧道的接收方向结束（对端 `END_STREAM`）；在 2xx 接受之后、所有先到达的 `kind() == tunnel` 的 `data` 事件之后发布。
-- `http2_goaway_event`：对端 GOAWAY（RFC 9113 §6.8）：`last_stream_id()` 为其已处理或可能仍处理的最后流号。`received_error()` 保留帧中的原始码，`error()` 将未知码解释为 `internal_error`。编号更高且尚未收到任何响应头的请求流随后以 request-unprocessed 事件报告。
+- `http2_goaway_event`：对端 GOAWAY（RFC 9113 §6.8）：`last_stream_id()` 为其已处理或可能仍处理的最后流号。`received_error()` 保留帧中的原始码，`error()` 将未知码解释为 `internal_error`。编号更高且尚未收到任何响应头或关联推送承诺的请求流随后以 request-unprocessed 事件报告。
 - `http2_event`：`next_event()` 产出的单一事件，只可移动构造。每个访问器在事件为该种类时返回指向内部值的指针，否则返回 `nullptr`；指针借用事件对象。部分访问器有非 const `&` 重载以便移出对象或取凭证（如 `std::move(*ev->data()).take_credit()`、`std::move(*ev->response_head()).take_head()`、`std::move(*ev->request_head())`）。`const&&` 重载均被删除。
 
 | 访问器 | 事件 |
@@ -9286,6 +9287,7 @@ DATA 提交（双角色）：
 - **排空中的 ALTSVC**：收到对端正常 GOAWAY 后，服务端仍可在未关闭的普通请求流上发送流级通告（RFC 7838 §4、RFC 9113 §6.8）；连接级通告仍不再接纳。
 - `submit_priority_update(stream_id, fields)`：仅客户端；服务端未发送 `SETTINGS_NO_RFC7540_PRIORITIES=1`（RFC 9218 §2.1）时返回 `peer_capability_unavailable`，不发送帧。已指定优先级的空闲请求流与活跃请求流合计不得超过对端并发上限；重复更新同一流不重复计数。额度已满时，新请求可跳过较低的空闲流号，打开已指定优先级的流。超额更新不发帧并返回 `peer_stream_limit_reached`；服务端收到超额更新、目标为零或指向空闲推送流的更新，报 `PROTOCOL_ERROR` 连接错误（RFC 9218 §7.1）。
 - `submit_reset(stream_id, error)`：复位流。不归还连接发送额度，也不重新打开其他流的发送窗口；复位关联请求会取消其上仍在进行的 PUSH_PROMISE 字段块（承诺流以 CANCEL 复位，不发布事件）。`nghttp2` 已不再跟踪的流（不保留已关闭流历史，RFC 9113 §5.1）返回 `closed`。双方 END_STREAM 已关闭流后，只接受针对畸形消息的 `PROTOCOL_ERROR`，仅在本地退役该流、不发送帧。
+- 服务端仅在能保证请求未交给应用处理时才可用 `REFUSED_STREAM`（RFC 9113 §8.7）。提交过响应头（含 `1xx`）或关联推送承诺后，对该请求提交 `REFUSED_STREAM` 返回 `invalid_state`。
 - `submit_ping()`：排队一个非 ACK PING，载荷不同于优雅排空的 PING。存活证据是收到的任何帧（含其 ACK）；ACK 不产生事件。一个探测未确认期间再次调用返回 `accepted` 但不再排队新帧。连接错误后返回 `closed`。
 - `submit_max_concurrent_streams(limit)`：经协议会话排队 `SETTINGS_MAX_CONCURRENT_STREAMS`，使确认与接纳上限保持同步；可收紧或恢复固定的本地容量（128），更大值返回 `invalid_message`，连接失败返回 `closed`。
 - `stream_aborted(stream_id)`：流已被放弃时为真；不存在的流视为已放弃，因此在拆除期间查询也安全。
@@ -9347,7 +9349,7 @@ DATA 提交（双角色）：
 
 客户端特有：
 
-- 客户端在收到任何响应头（含 1xx）之前收到 `RST_STREAM(REFUSED_STREAM)` 时发布 `request_unprocessed()` 而非 `stream_closed()`（RFC 9113 §8.7，可安全重试），连接保持可用。
+- 客户端在收到任何响应头（含 1xx）或关联推送承诺之前收到 `RST_STREAM(REFUSED_STREAM)` 时发布 `request_unprocessed()` 而非 `stream_closed()`（RFC 9113 §8.7，可安全重试），连接保持可用。
 - 客户端在承诺的推送响应超出本端已确认的并发上限时按连接错误处理；在 PUSH_PROMISE 字段块结束前复位其关联流会一并取消该承诺。
 
 `ruvia-web` 如何基于本连接调度正文队列、DATA 写入与信用记账属于 Web 层行为，见 [ruvia-web](ruvia-web.md)。
@@ -9940,7 +9942,7 @@ public:
 
 | 成员 | 说明 |
 | --- | --- |
-| `submit_request_head(stream_id, request)` | 在 QUIC 已分配的客户端双向流上打开请求。`request.kind()` 选择形态（RFC 9114 §4.3.1、§4.4，RFC 9220）：普通请求需要 `scheme_` 与 `target_`；HTTP(S) 还须提供 `authority_` 或 `Host`，即使是 `OPTIONS *`。这两个字段只要出现就不得为空，同时提供时须逐字节相同，不折叠主机大小写或默认端口。CONNECT 只需 `authority_`；extended CONNECT 需要 `protocol_`、`scheme_`、非空 `authority_`、`target_`；`content_` 与 `expectation_` 只属于普通请求。整个头在发布任何内容前按本地与已知对端字段节上限整体校验；伪首部与 Content-Length 等分帧字段由核心生成，凭据字段始终 never-index；公开 API 不提供原始字段节提交。流保持开启时安装拉取源，`submit_data()` 与结束调用恢复它，不保留调用方视图。返回：非客户端、非客户端双向流或重复提交为 `invalid_state`；无法以 HTTP/3 表示为 `invalid_message`；extended CONNECT 在对端 SETTINGS（或 0-RTT 记忆值）到达前为 `peer_settings_pending`，对端未启用时为 `peer_capability_unavailable`。 |
+| `submit_request_head(stream_id, request)` | 在 QUIC 已分配的客户端双向流上打开请求。未使用的流号可乱序提交；同一连接上每个流号只可成功提交一次，流退役后也不能复用（RFC 9114 §4.1、RFC 9000 §2.1）。`request.kind()` 选择形态（RFC 9114 §4.3.1、§4.4，RFC 9220）：普通请求需要 `scheme_` 与 `target_`；HTTP(S) 还须提供 `authority_` 或 `Host`，即使是 `OPTIONS *`。这两个字段只要出现就不得为空，同时提供时须逐字节相同，不折叠主机大小写或默认端口。CONNECT 只需 `authority_`；extended CONNECT 需要 `protocol_`、`scheme_`、非空 `authority_`、`target_`；`content_` 与 `expectation_` 只属于普通请求。整个头在发布任何内容前按本地与已知对端字段节上限整体校验；伪首部与 Content-Length 等分帧字段由核心生成，凭据字段始终 never-index；公开 API 不提供原始字段节提交。流保持开启时安装拉取源，`submit_data()` 与结束调用恢复它，不保留调用方视图。返回：非客户端、非客户端双向流或重复提交为 `invalid_state`；无法以 HTTP/3 表示为 `invalid_message`；extended CONNECT 在对端 SETTINGS（或 0-RTT 记忆值）到达前为 `peer_settings_pending`，对端未启用时为 `peer_capability_unavailable`。 |
 | `submit_websocket_request_head(stream_id, negotiation, scheme, authority, target, headers, source)` | RFC 9220 `:protocol websocket` 的 Extended CONNECT。与 HTTP/2 相同，`Sec-WebSocket-*` 请求字段由 `negotiation` 生成，应用首部 `headers` 不得另行提供。返回值规则同 `submit_request_head()`。最终响应头用 `validate_extended_connect_websocket_client_response()`（见 [`"ruvia/websocket_client_handshake.h"`](#api-websocket-client-handshake-h)）校验。 |
 | `finish_request(stream_id, trailers)` | 仅客户端结束普通请求内容（服务端调用、CONNECT 隧道流或内容未开启均抛 `std::logic_error`；结束隧道请用 `finish_stream()`）；`trailers` 为单次同步消费参数容器 [`argument_list<http_header_view>`](#api-borrowed-text-h)（接受 `{...}` 与临时容器），非空时发送 trailer 字段节，字段必须是发送方可放入请求 trailer 的合法字段（RFC 9110 §6.5.1）且在字段节上限内。 |
 
@@ -9995,7 +9997,7 @@ public:
 | `peer_draining()` | 收到合法对端 GOAWAY 后为 `true`。 |
 | `draining()` | `local_draining() \|\| peer_draining()`。 |
 | `drain_final()` | 本端最终 GOAWAY 已排队（`finish_drain()` 或客户端 `begin_drain()`）**或**收到合法对端 GOAWAY 后为 `true`。 |
-| `drained()` | 无连接错误、`drain_final()` 且无跟踪中的请求流；服务端还要求最终 GOAWAY 已提交、排队的 ORIGIN 已全部交给 QUIC 且 `nghttp3_conn_is_drained2()` 非零。不等待 ACK。 |
+| `drained()` | 无连接错误、`drain_final()` 且无跟踪中的请求流；服务端还要求最终 GOAWAY 与排队的 ORIGIN 已交给 QUIC。已收到部分请求帧的流仍须排空，只有 `PRIORITY_UPDATE` 而未收到请求的流不阻塞排空（RFC 9218 §7）。不等待 ACK。 |
 | `connection_error()` | 连接失败时的 HTTP/3 错误码，供 CONNECTION_CLOSE 使用；未失败为 `std::nullopt`。 |
 | `live_native_memory_bytes()` | 当前 `nghttp3` 原生状态占用的活跃负载字节数；由 `http3_quic_connection` 持有时反映其共享的 `ngtcp2` + `nghttp3` 合计原生负载字节数。 |
 
@@ -10127,12 +10129,12 @@ struct http3_quic_client_options final {
 | `configure_crypto_callbacks_` / `owner_callbacks_` | `transport_` | `nullptr` / `{}` | 构造后须满足当前角色必需的全部 `ngtcp2` 密码学、随机数、路径挑战与 `get_new_connection_id` 回调非空 |
 | `source_connection_id_` | `transport_` | 空 CID | 本端初始 SCID；**不得为空** |
 | `destination_connection_id_` | `transport_` | 空 CID | 对端初始 DCID；客户端必须至少 `quic_min_initial_dcid_bytes`（8 字节，RFC 9000 §7.2） |
-| `original_destination_connection_id_` | `server` | 空 CID | 客户端首个 Initial 包的 DCID（经 Retry 时从令牌解出，RFC 9000 §7.3）；**服务端不得为空** |
-| `retry_source_connection_id_` / `retry_token_` | `server` | `std::nullopt` / 空 | Retry 包发出的 SCID 与客户端第二个 Initial 回显的已验证 Retry 令牌（解除放大限制，借用仅限构造期）；**两者必须同时存在或同时为空**，且存在时 `retry_source_connection_id_` 不得为空 CID |
+| `original_destination_connection_id_` | `server` | 空 CID | 客户端首个 Initial 包的 DCID（经 Retry 时从令牌解出），至少 8 字节（RFC 9000 §§7.2、7.3） |
+| `retry_source_connection_id_` / `retry_token_` | `server` | `std::nullopt` / 空 | Retry 包发出的 SCID 与客户端第二个 Initial 回显的已验证 Retry 令牌（解除放大限制，借用仅限构造期）；两者必须同时存在或同时为空，且 Retry SCID 非空、与原始 DCID 不同（RFC 9000 §17.2.5.1） |
 | `stateless_reset_token_` | `server` | `std::nullopt` | `source_connection_id_` 对应的无状态重置令牌传输参数（RFC 9000 §10.3） |
 | `disable_active_migration_` | `server` | `false` | 禁止客户端主动连接迁移（RFC 9000 §9） |
-| `initial_path_` / `version_` / `initial_timestamp_` | `transport_` | `{}` / `quic_version_v1` / `0` | 初始四元组路径、QUIC 版本与初始单调纳秒时间戳 |
-| `handshake_timeout_` / `idle_timeout_` | `transport_` | `30s` / `30s` | 握手完成时限与通告的 `max_idle_timeout`；`std::nullopt` 显式关闭对应超时，**任何 `<= 0` 时长抛 `std::invalid_argument`**（防 `0ns` 在 RFC 9000 §18.2 下静默关闭空闲超时） |
+| `initial_path_` / `version_` / `initial_timestamp_` | `transport_` | `{}` / `quic_version_v1` / `0` | 初始四元组路径、QUIC 版本与初始单调纳秒时间戳。服务端须选择受支持的版本，客户端还可使用保留版本号探测（RFC 9000 §6.3） |
+| `handshake_timeout_` / `idle_timeout_` | `transport_` | `30s` / `30s` | 握手完成时限与通告的 `max_idle_timeout`；`std::nullopt` 显式关闭对应超时，任何 `<= 0` 时长抛 `std::invalid_argument`。通告的空闲超时向上取整到毫秒，正值不会被截为零（RFC 9000 §18.2） |
 | `initial_max_data_` / `initial_max_stream_data_` | `transport_` | `16 MiB` / `1 MiB` | 连接级与流级（双向本地/远端及单向流）初始接收窗口，须 `<= 2^62 - 1` |
 | `initial_max_streams_bidi_` / `initial_max_streams_uni_` | `transport_` | `100` / `16` | 初始双向流额度 `0..2^60`，单向流额度 `3..2^60`，独立于 `http3_.settings_.max_concurrent_streams_`。即使禁用动态表，也必须允许对端创建控制流及两条 QPACK 流（RFC 9114 §6.2、RFC 9204 §4.2） |
 | `active_connection_id_limit_` | `transport_` | `4` | 活动 CID 上限，须在 `2..(2^62 - 1)` |
@@ -10250,9 +10252,9 @@ public:
 | `reject_early_data()` / `early_data_rejected()` | 客户端处理 TLS 0-RTT 被拒并丢弃早期 HTTP/3 状态，或查询 0-RTT 是否已被拒 |
 | `encode_early_transport_parameters(output)` | 编码用于 0-RTT 会话恢复的传输参数（客户端须已收到对端参数），缓冲不足或不可用时返回 `std::nullopt` |
 | `current_path()` / `migrate(path, timestamp)` | 读取当前活动路径；`migrate` 仅客户端在开放态发起主动路径迁移（无可用 CID 时返回 `would_block`，服务端或非法路径返回 `invalid_state`） |
-| `max_datagram_payload_size(stream_id)` / `submit_datagram(stream_id, payload)` | 按对端 DATAGRAM 帧与 UDP 载荷上限、本端 UDP 上限和当前路径 MTU 计算发送预算，预留 QUIC 包头、认证标签、帧类型与长度及 Quarter Stream ID（RFC 9221 §§3、5）。返回 `0` 可表示尚不可发，也可表示仅容纳空载荷，以提交结果为准。提交时复制排队；超长或未启用返回 `invalid_state`，超出 64 条或 `max_pending_datagram_bytes_` 返回 `would_block` |
+| `max_datagram_payload_size(stream_id)` / `submit_datagram(stream_id, payload)` | 按对端 DATAGRAM 帧与 UDP 载荷上限、本端 UDP 上限和当前路径 MTU 计算发送预算，预留 QUIC 包头、认证标签、帧类型与长度及 Quarter Stream ID（RFC 9221 §§3、5）。即使双方都启用 `H3_DATAGRAM`，对端未通告非零 `max_datagram_frame_size` 时也不能向它发送原生数据报；不影响反向接收，可改用 Capsule（RFC 9297 §2.2）。返回 `0` 可表示尚不可发，也可表示仅容纳空载荷，以提交结果为准。提交时复制排队；超长或未启用返回 `invalid_state`，超出 64 条或 `max_pending_datagram_bytes_` 返回 `would_block` |
 | `receive_datagram(path, ecn, bytes, timestamp)` | 喂入一个入站 UDP 数据报；`ecn` 只接受 `0..3` 且要求待消费 HTTP/3 事件已取空，否则返回 `invalid_state` 且不消费 |
-| `next_datagram(buffer, timestamp)` | 向 `buffer` 写出至多 `min(buffer.size(), max_udp_payload_size_)` 字节的下一个出站 UDP 数据报（空缓冲返回 `invalid_state`，无包可发返回 `would_block`，在 `close_pending` 时写出 `CONNECTION_CLOSE`）。轮转数据报与流帧；路径变化后放不下的已排队数据报会被丢弃，不因调用方临时缓冲太小而丢弃。正常结束发送时，先交付该流仍可发送的数据报再交付 FIN，复位则丢弃待发数据报。该顺序不保证网络送达或到达顺序（RFC 9297 §2.1） |
+| `next_datagram(buffer, timestamp)` | 向 `buffer` 写出至多 `min(buffer.size(), max_udp_payload_size_)` 字节的下一个出站 UDP 数据报（缓冲不足 1200 字节返回 `invalid_state` 且不推进输出，无包可发返回 `would_block`，在 `close_pending` 时写出 `CONNECTION_CLOSE`）。轮转数据报与流帧；路径变化后放不下的已排队数据报会被丢弃，不因调用方临时缓冲太小而丢弃。正常结束发送时，先交付该流仍可发送的数据报再交付 FIN，复位则丢弃待发数据报。该顺序不保证网络送达或到达顺序（RFC 9297 §2.1） |
 | `expire_timers(timestamp)` / `expiry()` | 处理到达 `timestamp` 的重传/空闲/握手定时器（超时进入 draining 返回 `closed`），及查询下一次定时器截止时间戳 |
 | `reset_stream` / `reset_send_stream` / `stop_receiving` | 以 `http3_error_code` 双向中止流、仅重置发送半边（`RESET_STREAM`）或仅停止接收半边（`STOP_SENDING`），并同步更新内嵌 `http3()` |
 | `close(error)` / `closed()` / `close_period()` | 以应用层 `http3_error_code` 排队 `CONNECTION_CLOSE`；查询是否已离开开放态；查询关闭/排空保持时长（`3 * PTO`） |
@@ -10304,9 +10306,9 @@ std::optional<quic_initial_packet_header> decode_quic_initial_packet(std::initia
 }  // namespace ruvia
 ```
 
-- `decode_quic_packet_version_cid(packet, short_dcid_size)`：解码入站 UDP 数据报的版本与 CID 供路由分流和版本协商（RFC 9000 §17.2、§17.3）。`dcid_` 与 `scid_` 借用 `packet`（编译期拒绝临时拥有型 `std::byte` 容器与 `std::initializer_list<std::byte>`）。短首部要求 `short_dcid_size <= 20`；已知版本的长首部限制 CID 不超过 20 字节，未知版本（`version_negotiation`）或 Version Negotiation 包（`version_ == 0`）按版本无关格式保留最长 255 字节的 CID。
+- `decode_quic_packet_version_cid(packet, short_dcid_size)`：解码入站 UDP 数据报的版本与 CID 供路由分流和版本协商（RFC 9000 §17.2、§17.3）。`dcid_` 与 `scid_` 借用 `packet`（编译期拒绝临时拥有型 `std::byte` 容器与 `std::initializer_list<std::byte>`）。短首部要求 `short_dcid_size <= 20`；已知版本的长首部限制 CID 不超过 20 字节，未知版本（`version_negotiation`）或 Version Negotiation 包（`version_ == 0`）按版本无关格式保留最长 255 字节的 CID。版本协商包须含至少一个完整的 4 字节版本号，列表为空或截断时拒绝（RFC 8999 §6）。
 - `decode_quic_initial_packet(packet)`：校验并解码可接纳新服务端连接的客户端 Initial 包（RFC 9000 §7.2、§14.1），产出 `version_`、值类型 `dcid_` / `scid_` 及借用 `packet` 的 `token_`（同上拒绝临时容器与 `initializer_list`）；不合法或长度不足返回 `std::nullopt`。
-- `write_quic_version_negotiation_packet(output, unused_random, dcid, scid, supported_versions)`：写出版本协商包（RFC 9000 §17.2.1，`supported_versions` 为单次同步消费的 `argument_list<std::uint32_t>`）；任一 CID 超过 255 字节、`supported_versions` 为空或 `output` 空间不足时返回 `0` 且不写入。
+- `write_quic_version_negotiation_packet(output, unused_random, dcid, scid, supported_versions)`：写出版本协商包（RFC 9000 §17.2.1，`supported_versions` 为单次同步消费的 `argument_list<std::uint32_t>`）；任一 CID 超过 255 字节、`supported_versions` 为空或含版本号 `0`、或 `output` 空间不足时返回 `0` 且不写入。
 - `write_http3_quic_stateless_reset(token, random_bytes, output, max_packet_bytes)`：向 `output` 写出至多 `min(output.size(), max_packet_bytes)` 字节的无状态重置包（RFC 9000 §10.3；传入 `触发数据报长度 - 1` 可确保严格小于触发包以防循环，§10.3.3）。要求 `random_bytes.size() >= quic_min_stateless_reset_random_bytes`（5）且可用上限至少 `5 + 16 = 21` 字节；前 5 字节已包含两个固定位。不满足时返回 `0` 且不写入。
 
 ### 12.3 `"ruvia/quic_varint.h"`
@@ -10836,6 +10838,7 @@ public:
 
 - `deflate_message(payload, out, options)`：将压缩后的消息负载追加到 `out`，不含最终 flush 的尾部 `00 00 FF FF`（RFC 7692 §7.2.1）。`payload` 允许借用 `out` 自身（内部在写入前先复制到独立缓冲）。`options` 为命名聚合 `websocket_deflate_message_options{.compression_level_ = 6, .window_bits_ = 15}`（消除重叠值域双 `int` 传反风险）：等级须 `0..9`、窗口须 `8..15`，否则抛 `std::invalid_argument`；返回 `false` 表示编解码器失败（中途失败时 `out` 可能已追加部分字节）；分配异常以原类型传播。
 - `inflate_message(payload, out, message_limit)`：将解压结果追加到 `out`，本次追加总量受 `message_limit` 约束（RFC 7692 §7.2.2）；`payload` 允许借用 `out` 自身，中途返回 `error` 或 `too_large` 时 `out` 可能已追加失败前写出的前缀字节。
+- `BFINAL=1` 块结束后补到字节边界的位必须全为零（RFC 7692 §7.2.1）；非零时解压失败，WebSocket 会话按协议错误 `1002` 处理。未压缩块头中对齐到 `LEN` 前的位仍按 RFC 1951 §3.2.4 忽略。
 
 | `websocket_inflate_status` | 含义 |
 | --- | --- |

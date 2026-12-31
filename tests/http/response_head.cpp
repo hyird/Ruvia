@@ -745,6 +745,39 @@ TEST(Ruvia, response_cache_refresh_preserves_received_metadata_until_replaced) {
     EXPECT_THROW((void)emit_buffered(copy), std::invalid_argument);
 }
 
+TEST(Ruvia, response_cache_refresh_checks_received_lists_as_a_field_section) {
+    http_response cached;
+    cached.status(http_status::method_not_allowed);
+    const std::array received{http_header_view{"Allow", ""}, http_header_view{"Allow", ", GET,, HEAD,"}, http_header_view{"Accept-Ranges", ","}, http_header_view{"Accept-Ranges", ", bytes,"}, http_header_view{"Vary", ", Origin,,"}};
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, received));
+    const auto wire = emit_buffered(cached);
+    EXPECT_NE(wire.find("Allow: \r\nAllow: , GET,, HEAD,\r\n"), std::string::npos);
+    EXPECT_NE(wire.find("Accept-Ranges: ,\r\nAccept-Ranges: , bytes,\r\n"), std::string::npos);
+    EXPECT_NE(wire.find("Vary: , Origin,,\r\n"), std::string::npos);
+    cached.header("Allow", "POST", http_response_header_mode::append);
+    EXPECT_THROW((void)emit_buffered(cached), std::invalid_argument);
+
+    for (const auto field : {http_header_view{"Accept-Ranges", ", ,"}, {"Accept-Ranges", ",bad unit,"}, {"Allow", "GET,,BAD METHOD"}, {"Vary", ",\"Origin\","}}) {
+        http_response response;
+        const std::array lines{field};
+        ASSERT_TRUE(ruvia::merge_http_304_response_headers(response, lines));
+        EXPECT_THROW((void)emit_buffered(response), std::invalid_argument) << field.value();
+    }
+}
+
+TEST(Ruvia, received_challenge_parameters_span_lines_but_not_token68) {
+    http_response response;
+    response.status(http_status::unauthorized);
+    const std::array received{http_header_view{"WWW-Authenticate", "Digest realm = \"one,two\",,"}, http_header_view{"WWW-Authenticate", "nonce \t= token, Negotiate +/a=="}};
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(response, received));
+    EXPECT_NE(emit_buffered(response).find("WWW-Authenticate: Digest realm = \"one,two\",,\r\nWWW-Authenticate: nonce \t= token, Negotiate +/a==\r\n"), std::string::npos);
+    for (const auto value : {", ,", "Digest realm = x, REALM = y", "Negotiate +/a==, realm = x", "Digest realm = \"open", "Digest realm = x, nonce ="}) {
+        const std::array invalid{http_header_view{"WWW-Authenticate", value}};
+        ASSERT_TRUE(ruvia::merge_http_304_response_headers(response, invalid));
+        EXPECT_THROW((void)emit_buffered(response), std::invalid_argument) << value;
+    }
+}
+
 TEST(Ruvia, required_response_fields_validate_combined_sender_lists) {
     const auto connection = ruvia::http1_request_connection_plan::http11_close();
     for (const auto status : {http_status::unauthorized, http_status::proxy_authentication_required}) {

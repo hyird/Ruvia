@@ -88,6 +88,13 @@ TEST(Ruvia, http1_response_on_a_closing_connection_discards_trailing_bytes) {
     });
 }
 
+TEST(Ruvia, http1_connect_udp_reports_a_malformed_switch_as_a_protocol_error) {
+    run_with_head_peer({"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nContent-Type: text/plain\r\n\r\n"}, [](ruvia::http_client& client) -> ruvia::task<void> {
+        const auto failure = co_await client_error_code(client.executor().connect_udp("/.well-known/masque/udp/target.test/53/").open());
+        EXPECT_EQ(failure, ruvia::make_error_code(ruvia::http_client_errc::protocol_error));
+    });
+}
+
 TEST(Ruvia, http_client_retries_only_idempotent_non_streaming_requests_after_reused_connection_closes) {
     unsigned connections = 0;
     unsigned retried = 0;
@@ -227,6 +234,31 @@ TEST(Ruvia, http_client_abandoned_request_cancels_its_connect_in_progress) {
             (void)co_await ruvia::sleep_for(worker, 10ms);
         }
         EXPECT_EQ(client.executor().stats().failed_requests_, 1U);
+    });
+}
+
+TEST(Ruvia, http1_client_local_close_keeps_upload_writable_while_receiving_an_early_response) {
+    run_scripted(
+        [](scripted_origin& origin) -> asio::awaitable<void> {
+        auto socket = co_await origin.acceptor().async_accept(asio::use_awaitable);
+        auto watched = origin.watch_scoped(socket.lowest_layer());
+        (void)co_await read_http_head(socket);
+        co_await write_bytes(socket, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n");
+        std::array<char, 3> body;
+        co_await asio::async_read(socket, asio::buffer(body), asio::use_awaitable);
+        EXPECT_EQ(std::string_view(body.data(), body.size()), "abc");
+        co_await write_bytes(socket, "ok");
+        EXPECT_EQ(co_await drain_until_error(socket), asio::error::eof);
+    },
+        [](ruvia::http_client_config& cfg) {
+        cfg.versions_.http2_ = false;
+    },
+        [](ruvia::http_client& client) -> ruvia::task<void> {
+        auto exchange = unwrap_client(co_await client.executor().post("/early").set_header("Connection", "close").upload({.content_length_ = 3}));
+        auto response = unwrap_client(co_await exchange.response());
+        check_client(co_await exchange.body().write("abc"));
+        check_client(co_await exchange.body().finish());
+        EXPECT_EQ(response_text(unwrap_client(co_await response.bytes())), "ok");
     });
 }
 

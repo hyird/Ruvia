@@ -222,6 +222,23 @@ public:
 
     using stream_table = detail::indexed_stream_table<std::int64_t, stream_state>;
 
+    // RFC 9114 §4.1: a retired stream cannot carry a second request.
+    // The transport can open several IDs before submitting their heads
+    // in any order. Sequential submissions need only the high-water mark.
+    class request_id_history final {
+    public:
+        [[nodiscard]] std::optional<std::size_t> prepare(std::int64_t id);
+        void commit(std::int64_t id, std::size_t index) noexcept;
+
+    private:
+        struct gap final {
+            std::int64_t first_;
+            std::int64_t last_;
+        };
+        std::int64_t next_{0};
+        std::vector<gap> gaps_;
+    };
+
     struct conn_deleter final {
         void operator()(nghttp3_conn* conn) const noexcept {
             nghttp3_conn_del(conn);
@@ -413,6 +430,7 @@ public:
     std::optional<detail::binary_header_decoder> inline_header_;
     std::optional<detail::binary_trailer_decoder> inline_trailers_;
     stream_table streams_;
+    request_id_history submitted_requests_;
     std::optional<std::int64_t> control_stream_id_;
     struct local_unidirectional_output final {
         std::int64_t id_{-1};

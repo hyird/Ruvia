@@ -923,7 +923,10 @@ bool http3_connection::drained() const noexcept {
         return false;
     }
     if (impl_->role_ == http_connection_role::server) {
-        return impl_->drain_.final_goaway_submitted() && impl_->control_output_.flushed() && nghttp3_conn_is_drained2(impl_->connection_.get()) != 0;
+        // nghttp3 counts idle PRIORITY_UPDATE targets as open streams.
+        // They may never carry a request (RFC 9218 §7). Wait for actual
+        // request bytes, including partial frame headers, and the final GOAWAY.
+        return impl_->drain_.final_goaway_submitted() && !impl_->raw_header_inspector_.has_request_streams() && output_flushed(static_cast<http_stream_id>(*impl_->control_stream_id_));
     }
     return true;
 }

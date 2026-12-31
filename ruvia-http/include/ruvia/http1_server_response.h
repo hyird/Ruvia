@@ -422,8 +422,8 @@ private:
 
 // The successful head ends HTTP framing and transfers the connection to a
 // duplex byte stream. Payload belongs to that stream, not to an HTTP response.
-// A 2xx head with content or framing fields returns
-// http_response_head_error::invalid_message.
+// A 2xx head with content, framing fields or a response-side close option
+// returns http_response_head_error::invalid_message.
 [[nodiscard]] tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_connect_response_head(const http_response& response, http_protocol_version version) noexcept;
 
 // RFC 9110 §7.8: whether an HTTP/1.1 `request` asks to switch protocols -- an

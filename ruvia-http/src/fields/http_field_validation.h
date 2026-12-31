@@ -41,11 +41,15 @@ public:
     [[nodiscard]] bool has_etag() const noexcept {
         return (seen_ & response_header_etag) != 0;
     }
+    [[nodiscard]] bool complete() const noexcept {
+        return (seen_ & response_header_accept_ranges) == 0 || has_range_unit_;
+    }
 
 private:
     std::uint32_t seen_{0};
     std::uint32_t exclusive_lists_{0};
     std::uint32_t generated_{0};
+    bool has_range_unit_{false};
 };
 
 // Interim and WebSocket handshake responses share the same unframed
@@ -101,8 +105,8 @@ struct http_etag_list_match_result final {
 // Senders check the list grammar; recipients also compare its tags.
 [[nodiscard]] http_etag_list_match_result http_parse_etag_list(std::string_view values, http_field_list_role role, std::string_view expected = {}, bool strong = false) noexcept;
 
-// RFC 9110 §11.2: an empty result denotes a malformed generated auth-param.
-[[nodiscard]] std::string_view generated_auth_param_name(std::string_view member) noexcept;
+// RFC 9110 §11.2: an empty result denotes a malformed auth-param.
+[[nodiscard]] std::string_view http_auth_param_name(std::string_view member, http_field_list_role role) noexcept;
 
 // RFC 6454 §§7.1, 7.3: only senders must suppress consecutive duplicates.
 [[nodiscard]] bool is_valid_http_origin_field_value(std::string_view value, http_field_list_role role) noexcept;

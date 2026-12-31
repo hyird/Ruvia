@@ -519,6 +519,29 @@ TEST(Ruvia, http1_connect_final_commit_cannot_return_a_tunnel_to_http) {
     }
 }
 
+TEST(Ruvia, http1_connect_handoff_distinguishes_request_and_response_close) {
+    const auto parsed = parse_http1_request_message("CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\nConnection: close\r\n\r\n");
+    ASSERT_TRUE(parsed.complete());
+    ASSERT_TRUE(parsed.state_.connection_plan().tunnel_request());
+    EXPECT_EQ(parsed.state_.connection_plan().close_policy(), http1_close_policy::close_after_response);
+
+    // RFC 9931 §8 permits the client to request close. The server's 2xx
+    // instead hands the stream to the tunnel and must not promise shutdown.
+    ruvia::http_response response;
+    const auto plan = ruvia::prepare_http1_connect_response_head(response, parsed.state_.connection_plan().protocol_version());
+    ASSERT_TRUE(plan);
+    ruvia::http_response_head_buffer head;
+    ASSERT_TRUE(ruvia::append_http1_response_head(response, head, *plan));
+    EXPECT_EQ(head.view().find("Connection: close"), std::string_view::npos);
+
+    response.header("Connection", "X-Hop");
+    response.header("Connection", "ClOsE", ruvia::http_response_header_mode::append);
+    head.reset();
+    EXPECT_EQ(ruvia::prepare_http1_connect_response_head(response, http_protocol_version::http11), tl::unexpected(ruvia::http_response_head_error::invalid_message));
+    EXPECT_EQ(ruvia::append_http1_response_head(response, head, *plan), tl::unexpected(ruvia::http_response_head_error::invalid_message));
+    EXPECT_TRUE(head.view().empty());
+}
+
 TEST(Ruvia, http1_connect_independent_plans_preserve_the_tunnel_boundary) {
     const auto parsed = parse_http1_request_message("CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n");
     ASSERT_TRUE(parsed.complete());

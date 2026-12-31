@@ -819,6 +819,28 @@ TEST(Ruvia, ws_borrowed_output_slicing_and_partial_writes) {
     expect_pong(peer, "p");
 }
 
+TEST(Ruvia, ws_deflate_validates_padding_only_after_final_blocks) {
+    // RFC 7692 §7.2.3.4: "Hello" ends two bits into the seventh octet.
+    // Its six padding bits must be zero. In contrast the five ignored bits
+    // inside the next stored-block header may be set (RFC 1951 §3.2.4).
+    constexpr auto hello = "\xf3\x48\xcd\xc9\xc9\x07"sv;
+    for (const bool shared : {false, true}) {
+        websocket_deflate_codecs codecs;
+        websocket_protocol receiver({.compression_ = {.enabled_ = true, .client_no_context_takeover_ = shared}, .shared_deflate_ = shared ? &codecs : nullptr});
+        feed_ok(receiver, masked_frame(0x41, hello) + masked_frame(0x89, "ping") + masked_frame(0x80, "\x00\xf8"sv));
+        expect_ping(receiver, "ping");
+        EXPECT_EQ(drain(receiver), "\x8a\x04ping"sv);
+        expect_message(receiver, "Hello", websocket_opcode::text);
+        if (!shared) {
+            feed_ok(receiver, masked_frame(0xc1, "\xf2\x00\x11\x00\x00"sv));
+            expect_message(receiver, "Hello", websocket_opcode::text);
+        }
+        feed_ok(receiver, masked_frame(0x41, hello) + masked_frame(0x80, "\x04\x00"sv));
+        expect_error(receiver, 1002, websocket_termination::protocol_error);
+        EXPECT_EQ(drain(receiver), "\x88\x02\x03\xea"sv);
+    }
+}
+
 TEST(Ruvia, ws_receive_storage_budget_and_deflate_windows) {
     for (const int win : {8, 15}) {
         auto msg = window_probe_prefix(win == 8 ? 8192 : 24576);

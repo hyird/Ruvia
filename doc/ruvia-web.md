@@ -4152,6 +4152,7 @@ co_return ruvia::response::text(std::move(*body).take_text());
 - **重定向**：默认最多 5 跳，只跟随同一 origin 或当前拥有者已注册的其他 origin，未知 origin 或 HTTPS → HTTP 降级返回原响应。跟随后仍为 `OPTIONS` 时，空路径且无查询的目标发送 `OPTIONS *`，显式 `/` 发送 `OPTIONS /`，带查询的空路径发送 `OPTIONS /?...`；`303` 改写为 `GET` 后不使用 `*`（RFC 9110 §4.2.3、RFC 9112 §3.2.4）。`on_redirect` 可在每一跳观察实际目标与保留片段的 URL 并停止；后续跳的期限与首跳共用同一绝对截止期。
 - **跨源选池**：按 scheme、URI 主机和有效端口匹配固定 origin；IPv6 按地址比较，主机名忽略 ASCII 大小写，未保留字符的百分号编码与原字符等价。多个 alias 匹配时，HTTPS 优先沿用当前 TLS 配置，再按注册先后选择；原地替换保留顺序，删除后重新注册排在末尾。
 - **全文转发**：`response.pipe_to(c)` 与 `response.pipe_to(request_stream)` 共用提交、正文消费与结束主链；转发状态、端到端字段、未读正文与 Trailer，移除逐跳与 `Connection` 命名字段。不转发仅限请求的 `Forwarded`（RFC 7239 §4），`Trailer` 声明只保留可转发的字段名。
+- **上游字段**：转发 `Allow`、`Vary`、`Accept-Ranges`、`Content-Encoding` 及认证质询时，校验忽略列表空成员，不放宽非空成员语法。`Allow` 和 `WWW-Authenticate` 保留原字段值；质询参数 `=` 两侧的空白只在解析时忽略。本地生成字段仍用严格语法，合并 `Vary` 时去除空成员（RFC 9110 §§5.6.1、5.6.3、10.2.1、11.6.1）。
 - **双向代理**：`co_await c.http_client().post("/upload").proxy_to(c)` 在同一 Worker 上并发上传下游剩余正文、按全文转发规则回送上游最终响应。不自动复制请求头和请求 Trailer；方法、目标、允许转发的字段由构建器指定，不可同时设置缓冲正文。共享调用方、请求宿主和下游的取消信号与最早期限。上游响应提前结束会停止剩余上传，返回前回收子任务并释放读取通道。提交前失败可另选响应，提交后失败中断下游，不追加错误页。见 [网关示例](../examples/http_client.cpp)。
 - **透明中继**：完整 `pipe_to()` 拒绝转发已启用自动解码且带 `Cache-Control: no-transform` 的上游正文（RFC 9110 §7.7），在提交下游前抛 `std::logic_error`，即使已取出响应头亦然。为原样转发，在上游请求设置 `decode_content_ = false`；普通客户端读取仍按配置解码。
 - **转发校验元数据**：`pipe_to()` 按实际发出的内容与选定表示处理头、尾字段和 `Trailer` 声明。解码时丢弃原摘要并弱化强 `ETag`；调用方已消费部分或全部正文时丢弃原正文和表示的摘要及 `ETag`。把上游正文响应转发给 HEAD 时仅移除不再适用的正文摘要；把上游 HEAD 转发成空正文时，不把原表示的摘要或 `ETag` 用于空正文（RFC 9110 §8.8.3.3、RFC 9530 §§2–3）。
@@ -4165,6 +4166,7 @@ co_return ruvia::response::text(std::move(*body).take_text());
 - **上游正文截断**：即使处理器收到 `pipe_to()` 返回的错误后正常返回，已提交的下游也不会被正常结束。HTTP/1 关闭连接，不发送终止块；HTTP/2、HTTP/3 重置该流，不影响其他流。提交前的转发错误不妨碍处理器另选响应。
 - **SSE 上游**：把 `body().read()` 的分块交给 `sse_parser`（见 [`"ruvia/http_server_sent_events.h"`](ruvia-http.md#api-http-server-sent-events-h)）。
 - **通用 Upgrade**：`request.upgrade()` 总在 HTTP/1.1 上进行（复用 HTTP/1.1 空闲连接或新建只报价 `http/1.1` 的连接），只校验 HTTP 切换协定并交付 101 之后的原始字节；非 101 保留为普通 HTTP 响应。普通 `send()` 不接受意外的 101。
+- **HTTP/1.1 CONNECT-UDP**：`connect_udp(...).open()` 只在 `101` 满足 CONNECT-UDP 和 Capsule Protocol 握手要求时交付隧道；不合规的切换返回 `protocol_error`。非 `101` 最终响应保留状态、字段与正文，连接不回池（RFC 9298 §3.3）。
 - **放弃上传**：`exchange.body().abandon()` 只停止发送；HTTP/1 读完响应后关闭连接，HTTP/2 / HTTP/3 只结束发送方向。据 `writable()` 停止泵送正文。
 - **WebSocket 客户端**：协议选择以请求的有效 `versions_` 为准。HTTP/2 和 HTTP/3 只有在对端通告 `SETTINGS_ENABLE_CONNECT_PROTOCOL=1` 后才发送扩展 CONNECT（[RFC 8441 §3](https://www.rfc-editor.org/rfc/rfc8441.html#section-3)、[RFC 9220 §3](https://www.rfc-editor.org/rfc/rfc9220.html#section-3)）。收到的 SETTINGS 中该项缺失或为 `0` 时：
   - HTTP/3 改按原路由允许的 TCP 版本协商，不将 Alt-Svc 标记为失效；HTTP/2 则改用另一条 HTTP/1.1 连接进行 Upgrade。没有允许的后续版本时返回 `protocol_unavailable`，`request_written()` 为 `false`。

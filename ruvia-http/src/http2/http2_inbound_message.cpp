@@ -137,7 +137,10 @@ int http2_engine::begin_push_promise(const nghttp2_frame& frame) {
     const auto promised_id = static_cast<std::uint32_t>(frame.push_promise.promised_stream_id);
     last_peer_stream_id_ = promised_id;
     highest_peer_stream_id_ = (std::max)(highest_peer_stream_id_, promised_id);
-    const auto* parent = streams_.find(associated_id);
+    auto* parent = streams_.find(associated_id);
+    if (parent != nullptr) {
+        parent->mark_request_processed();
+    }
     auto& block = header_block_.emplace(nullptr, local_settings_.max_header_list_size_);
     block.associated_stream_id_ = associated_id;
     block.promised_stream_id_ = promised_id;

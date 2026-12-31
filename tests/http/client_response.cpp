@@ -838,6 +838,58 @@ TEST(Ruvia, http_client_expect_continue_signals_and_timeout_release) {
     }
 }
 
+TEST(Ruvia, http1_client_local_close_does_not_cancel_a_released_upload) {
+    const auto close = http1_client_request_wire_policy{.close_policy_ = http1_close_policy::close_after_response};
+    const http_request_head_view upload{.method_ = "POST", .content_ = http_request_content_plan::streaming(6), .expectation_ = ruvia::http_client_request_expectation::continue_};
+    for (const bool continued : {false, true}) {
+        auto parser = https_parser(upload, close);
+        if (continued) {
+            EXPECT_EQ(parse_plan(parser, "HTTP/1.1 100 Continue\r\n\r\n").request_content_signal(), http_client_request_content_signal::continue_);
+        } else {
+            parser.release_request_content();
+        }
+        const auto early = parse_plan(parser, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n");
+        EXPECT_EQ(early.close_policy(), http1_close_policy::close_after_response);
+        EXPECT_FALSE(early.request_content_signal());
+    }
+
+    auto gated = https_parser(upload, close);
+    EXPECT_EQ(parse_plan(gated, "HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\n\r\n").request_content_signal(), http_client_request_content_signal::exchange_complete);
+    auto released = https_parser(upload, close);
+    released.release_request_content();
+    EXPECT_EQ(parse_plan(released, "HTTP/1.1 413 Content Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").request_content_signal(), http_client_request_content_signal::exchange_complete);
+}
+
+TEST(Ruvia, http1_client_connect_udp_validates_switch_and_closes_on_rejection) {
+    constexpr http_header_view capsule[]{{"Capsule-Protocol", "?1"}};
+    const http_request_head_view request{.protocol_ = "connect-udp", .target_ = "/udp", .headers_ = capsule};
+    constexpr std::string_view hints = "HTTP/1.1 103 Early Hints\r\n\r\n";
+    constexpr std::string_view switched = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: ,\r\n Connect-UDP\r\nCapsule-Protocol: ?1\r\n\r\n";
+    auto success = https_parser(request);
+    ASSERT_TRUE(parse_plan(success, hints).informational());
+    std::size_t consumed = 0;
+    const auto wire = std::string(switched) + "capsule bytes";
+    const auto parsed = parse_with_prefix_splits(success, wire, switched.size(), &consumed);
+    EXPECT_TRUE(parsed.plan().protocol_upgrade());
+    EXPECT_EQ(std::string_view(wire).substr(consumed), "capsule bytes");
+
+    for (const std::string_view fields : {"Upgrade: connect-udp\r\nUpgrade: ,", "Upgrade: connect-udp, connect-udp", "Upgrade: connect-udp\r\nContent-Length: 0", "Upgrade: connect-udp\r\nContent-Type: application/octet-stream", "Upgrade: connect-udp\r\nTransfer-Encoding: chunked", "Upgrade: other"}) {
+        auto parser = https_parser(request);
+        const auto result = parser.parse("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n" + std::string(fields) + "\r\n\r\n");
+        expect_parse_err(result, http1_client_response_parse_error::invalid_protocol_switch);
+        EXPECT_EQ(parser.state(), ruvia::codec_state::failed);
+    }
+
+    auto rejection = https_parser(request);
+    ASSERT_TRUE(parse_plan(rejection, hints).informational());
+    const auto refused = parse_plan(rejection, "HTTP/1.1 403 Forbidden\r\nContent-Length: 3\r\n\r\nno!");
+    EXPECT_EQ(require_known_length(refused).content_length(), 3U);
+    EXPECT_EQ(refused.close_policy(), http1_close_policy::close_after_response);
+    const http_header_view offer[]{{"Connection", "Upgrade"}, {"Upgrade", "echo"}};
+    auto ordinary = https_parser({.headers_ = offer});
+    EXPECT_EQ(parse_plan(ordinary, following_get_response).close_policy(), http1_close_policy::allow_reuse);
+}
+
 TEST(Ruvia, http_client_upgrade_content_completion_and_continue_interaction) {
     const http_header_view up_hdrs[] = {{"Connection", "Upgrade"}, {"Upgrade", "websocket"}};
     constexpr std::string_view sw101 = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n";

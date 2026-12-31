@@ -49,16 +49,20 @@ private:
     friend struct detail::http1_client_request_prepare_result_access;
     friend struct detail::http1_client_exchange_state_access;
 
-    http1_client_exchange_state(http_known_method method, http1_close_policy close_policy, detail::http1_client_initial_content_state content_state, std::string offered_upgrade_protocols) noexcept :
+    http1_client_exchange_state(http_known_method method, http1_close_policy close_policy, detail::http1_client_initial_content_state content_state, std::string offered_upgrade_protocols, bool connect_udp) noexcept :
         offered_upgrade_protocols_(std::move(offered_upgrade_protocols)),
         method_(method),
         close_policy_(close_policy),
-        content_state_(content_state) {}
+        content_state_(content_state),
+        connect_udp_(connect_udp) {}
 
     std::string offered_upgrade_protocols_;
     http_known_method method_{http_known_method::unknown};
     http1_close_policy close_policy_{http1_close_policy::allow_reuse};
     detail::http1_client_initial_content_state content_state_{detail::http1_client_initial_content_state::complete};
+    // A typed UDP proxy request has stricter switch and rejection rules
+    // than a regular GET that happens to advertise Upgrade protocols.
+    bool connect_udp_;
 };
 
 // Request-target form for non-CONNECT requests (RFC 9112 §3.2).
@@ -170,7 +174,8 @@ enum class http1_request_content_write_error : std::uint8_t {
 };
 
 // Streaming HTTP/1.1 request body writer (precondition: prepared.content().streaming_content() != nullptr).
-// Borrowed chunk payloads remain live until commit_chunk(); abort() on transport failure or early final response.
+// Borrowed chunk payloads remain live until commit_chunk(); abort() on transport
+// failure or an exchange_complete signal, not on every early final response.
 class http1_request_content_writer final {
 public:
     class chunk final {

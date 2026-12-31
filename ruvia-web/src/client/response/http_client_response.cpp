@@ -544,8 +544,12 @@ void publish_http_client_final_head(http_client_response_state& state_value, cli
     state_value.head_.status_ = head.status_;
     state_value.head_.protocol_version_ = head.protocol_version_;
     const auto body_plan = plan_http_response_body(state_value.head_.request_method_, status);
-    // HTTP/1 keeps its parser-selected framing, including 205 and Upgrade.
+    auto* const tunnel = state_value.tunnel();
+    // The HTTP/1 parser already validates CONNECT-UDP before reporting Upgrade.
     if (head.protocol_version_ == http_protocol_version::http2 || head.protocol_version_ == http_protocol_version::http3) {
+        if (head.opens_tunnel_ && tunnel->udp_ && !validate_http_connect_udp_response(head.protocol_version_, status, state_value.head_.headers_)) {
+            throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid CONNECT-UDP response head");
+        }
         state_value.head_.framing_ = body_plan.content_semantics() == http_response_content_semantics::connect_tunnel
             ? http_client_response_framing::tunnel
             : body_plan.body_suppressed()
@@ -565,11 +569,7 @@ void publish_http_client_final_head(http_client_response_state& state_value, cli
         state_value.attempt().suppress_http3_data_ = !head.opens_tunnel_ && (body_plan.body_suppressed() || body_plan.content_semantics() != http_response_content_semantics::with_content);
     }
 #endif
-    auto* const tunnel = state_value.tunnel();
     if (tunnel != nullptr) {
-        if (head.opens_tunnel_ && tunnel->udp_ && !validate_http_connect_udp_response(state_value.head_.protocol_version_, status, state_value.head_.headers_).has_value()) {
-            throw http_client_error(make_error_code(http_client_errc::protocol_error), "invalid CONNECT-UDP response head");
-        }
         tunnel->accepted_ = head.opens_tunnel_;
         if (!tunnel->accepted_) {
             tunnel->output_.stop();

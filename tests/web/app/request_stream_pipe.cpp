@@ -901,9 +901,10 @@ TEST(Ruvia, duplex_proxy_forwards_early_responses_and_joins_interrupted_uploads)
 TEST(Ruvia, response_pipe_strips_request_only_fields_and_preserves_received_products) {
     ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::event_loop_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
         constexpr std::string_view wire = "HTTP/1.1 200 OK\r\nFoRwArDeD: for=192.0.2.1\r\nServer: legacy/\r\nTransfer-Encoding: chunked\r\nTrailer: Forwarded, X-Checksum\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\nForwarded: for=unknown\r\nX-Checksum: verified\r\n\r\n";
-        ruvia::http_client_test::scripted_head_peer peer(io, worker, {wire});
+        constexpr std::string_view challenge = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: , Basic realm = \"one,two\",,\r\nAllow: , GET,, HEAD,\r\nContent-Encoding: , example,,\r\nVary: , Origin,,\r\nContent-Length: 3\r\nConnection: close\r\n\r\nraw";
+        ruvia::http_client_test::scripted_head_peer peer(io, worker, {wire, challenge});
         const auto url = peer.url();
-        ruvia::http_client upstream(loop, {.base_url_ = url, .versions_ = {.http2_ = false}});
+        ruvia::http_client upstream(loop, {.base_url_ = url, .decode_content_ = false, .versions_ = {.http2_ = false}});
         std::exception_ptr failure;
         peer.start();
         try {
@@ -919,6 +920,14 @@ TEST(Ruvia, response_pipe_strips_request_only_fields_and_preserves_received_prod
                 EXPECT_EQ(co_await read_response_text(response), "ok");
                 EXPECT_FALSE(response.trailer("Forwarded"));
                 EXPECT_EQ(response.trailer("X-Checksum"), "verified");
+
+                auto auth = unwrap_client(co_await client.executor().get("/").set_header("Accept-Encoding", "example").configure({.decode_content_ = false}).send());
+                EXPECT_EQ(auth.status(), ruvia::http_status::unauthorized);
+                EXPECT_EQ(auth.header("WWW-Authenticate"), ", Basic realm = \"one,two\",,");
+                EXPECT_EQ(auth.header("Allow"), ", GET,, HEAD,");
+                EXPECT_EQ(auth.header("Content-Encoding"), ", example,,");
+                EXPECT_EQ(auth.header("Vary"), "Origin, Accept-Encoding");
+                EXPECT_EQ(co_await read_response_text(auth), "raw");
             });
         } catch (...) {
             failure = std::current_exception();

@@ -53,7 +53,7 @@ std::optional<websocket_compression> parse_response_extension(std::string_view t
     websocket_compression result_value{
         .enabled_ = true,
         .server_no_context_takeover_ = params->server_no_context_takeover_,
-        // The client's own takeover opt-out binds its deflater even when the server does not echo it.
+        // Keep the local opt-out even if the server ignores the hint (RFC 7692 §7.2.1).
         .client_no_context_takeover_ = offer.client_no_context_takeover_ || params->client_no_context_takeover_,
         .server_max_window_bits_ = params->server_max_window_bits_,
         .client_max_window_bits_ = params->client_max_window_bits_
@@ -64,8 +64,8 @@ std::optional<websocket_compression> parse_response_extension(std::string_view t
     if (offer.server_max_window_bits_ && (!result_value.server_max_window_bits_ || *result_value.server_max_window_bits_ > *offer.server_max_window_bits_)) {
         return {};
     }
-    // An offered client window binds this client even when the response omits
-    // it or selects a larger one (RFC 7692 section 7.1.2.2).
+    // The offer is only a hint on the wire. Keep our local compressor's
+    // smaller window even if the peer allows a larger one (RFC 7692 §7.2.1).
     if (offer.client_max_window_bits_ && (!result_value.client_max_window_bits_ || *result_value.client_max_window_bits_ > *offer.client_max_window_bits_)) {
         result_value.client_max_window_bits_ = offer.client_max_window_bits_;
     }

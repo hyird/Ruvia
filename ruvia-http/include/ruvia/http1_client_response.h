@@ -224,6 +224,8 @@ using http1_client_response_parse_result = decode_step<decode_need_input, http1_
 // (RFC 9112 section 6.3); a successful CONNECT begins its tunnel there.
 // A rejected CONNECT retains ordinary response framing but always closes after
 // that response, in line with RFC 9931 section 8; it never returns to a pool.
+// A typed CONNECT-UDP request switches only on a valid UDP proxy 101
+// (RFC 9298 section 3.3); any final rejection also precludes reuse.
 // Ignored 1xx/204/304/HEAD/CONNECT framing values are not interpreted.
 // Any number of informational heads may precede the final response; each head
 // remains subject to the header limits (max_http_header_bytes and

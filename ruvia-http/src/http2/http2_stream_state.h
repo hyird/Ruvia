@@ -57,6 +57,16 @@ public:
         return pending;
     }
 
+    void mark_request_processed() noexcept {
+        request_processed_ = true;
+    }
+    [[nodiscard]] bool request_processed() const noexcept {
+        return request_processed_;
+    }
+    [[nodiscard]] bool peer_processed_request() const noexcept {
+        return request_processed_ || message_.received_any_response_head();
+    }
+
     void reserve_push(http2_push_reservation reservation, http_known_method method) noexcept {
         push_reservation_ = reservation;
         message_.promise_request(method, reservation == http2_push_reservation::local ? http_connection_role::server : http_connection_role::client);
@@ -121,6 +131,7 @@ private:
     bool local_concurrency_slot_held_ : 1 {false};
     bool head_end_pending_ : 1 {false};
     bool deferred_fin_ : 1 {false};
+    bool request_processed_ : 1 {false};
     bool owner_reset_pending_ : 1 {false};
 };
 

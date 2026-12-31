@@ -183,6 +183,9 @@ public:
     [[nodiscard]] bool incomplete_stream_type(std::int64_t stream_id) const noexcept;
     [[nodiscard]] bool fin_before_request_headers(std::int64_t stream_id) const noexcept;
     [[nodiscard]] int inspect_fin(std::int64_t stream_id) const noexcept;
+    [[nodiscard]] bool has_request_streams() const noexcept {
+        return !bidi_streams_.empty();
+    }
     [[nodiscard]] bool receiving_headers(std::int64_t stream_id) const noexcept;
     [[nodiscard]] bool qpack_blocked(std::int64_t stream_id) const noexcept;
     void abort_stream_read(std::int64_t stream_id) noexcept;

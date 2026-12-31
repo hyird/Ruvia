@@ -203,7 +203,10 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
     if ((switching || response_status == http_status::upgrade_required) && !upgrade_protocols.has_protocol()) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
-    if (switching && (plan.protocol_version() != http_protocol_version::http11 || connection_options.close())) {
+    // RFC 9112 §9.6: a sender of close must initiate shutdown after
+    // this response. Neither kind of handoff can make that promise.
+    const bool tunnel = body_plan.content_semantics() == http_response_content_semantics::connect_tunnel;
+    if ((switching && plan.protocol_version() != http_protocol_version::http11) || ((switching || tunnel) && connection_options.close())) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     // RFC 9112 §§9.3, 9.6: EOF framing and an explicit close both end
@@ -625,6 +628,10 @@ tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_c
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     if (detail::response_has_known_header(response, detail::response_header_content_length | detail::response_header_transfer_encoding | detail::response_header_trailer)) {
+        return tl::unexpected(http_response_head_error::invalid_message);
+    }
+    const auto control = detail::http1_final_response_control_plan(response);
+    if (!control || control->connection_options().close() || !detail::http_response_upgrade_pair_valid(control->connection_options(), control->upgrade_protocols()) || (detail::response_has_known_header(response, detail::response_header_keep_alive) && !control->connection_options().keep_alive())) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     const auto body = plan_http_response_body(http_known_method::connect, response.status());

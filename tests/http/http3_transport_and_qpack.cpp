@@ -906,6 +906,30 @@ TEST(Ruvia, http3_peer_drain_before_binding_replies_once_and_preserves_drain_his
     EXPECT_EQ(server.connection_error(), ruvia::http3_error_code::closed_critical_stream);
 }
 
+TEST(Ruvia, http3_drain_waits_for_partial_requests_but_not_idle_priority_updates) {
+    http3_peers peers;
+    ASSERT_TRUE(peers.exchange_settings());
+    http3_event_log server, client;
+    std::string update;
+    append_http3_wire_frame(update, 0xf0700, "\x04u=1");
+    ASSERT_EQ(receive_http3_wire(peers.server_, 2, update, false, peers.timestamp_, server).status_, ruvia::http3_transport_status::accepted);
+    const auto priority = peers.server_.stream_priority(4);
+    ASSERT_TRUE(priority && priority->urgency_.value() == 1);
+
+    // Only the frame type arrived; no begin_headers callback has fired yet.
+    const auto request = wire_headers({{":method", "GET"}, {":scheme", "https"}, {":authority", "example.test"}, {":path", "/"}});
+    ASSERT_EQ(receive_http3_wire(peers.server_, 0, std::string_view(request).substr(0, 1), false, peers.timestamp_, server).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(peers.server_.finish_drain(), ruvia::http_submit_status::accepted);
+    EXPECT_FALSE(peers.server_.drained());
+    ASSERT_TRUE(peers.to_client(client));
+    ASSERT_EQ(client.goaways_.size(), 1U);
+    EXPECT_FALSE(peers.server_.drained());
+    ASSERT_EQ(receive_http3_wire(peers.server_, 0, std::string_view(request).substr(1), true, peers.timestamp_, server).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_TRUE(server.ended(0));
+    ASSERT_EQ(peers.server_.close_stream(0, std::nullopt, ruvia::http3_error_code::request_cancelled), ruvia::http3_transport_status::accepted);
+    EXPECT_TRUE(peers.server_.drained());
+}
+
 TEST(Ruvia, http3_server_and_client_drain_goaway_state_machines) {
     // 1. Server notice then final GOAWAY.
     {

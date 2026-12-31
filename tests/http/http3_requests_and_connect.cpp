@@ -638,6 +638,25 @@ TEST(Ruvia, http3_extended_connect_negotiation_only_gates_its_own_tunnel_stream)
     EXPECT_TRUE(server.tunnel_ended(tunnel_stream));
 }
 
+TEST(Ruvia, http3_retired_request_ids_stay_used_without_blocking_out_of_order_requests) {
+    http3_peers peers;
+    ASSERT_TRUE(peers.exchange_settings());
+    http3_event_log server, client;
+    for (const auto id : {20U, 8U, 0U, 16U, 4U, 12U, 24U}) {
+        ASSERT_TRUE(peers.send_request(id, get_request_head, true, server));
+        ASSERT_TRUE(server.ended(id));
+        ASSERT_TRUE(submit_no_content_response(peers.server_, id));
+        ASSERT_TRUE(peers.to_client(client));
+        ASSERT_TRUE(client.ended(id));
+        ASSERT_EQ(peers.client_.close_stream(id, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
+        ASSERT_EQ(peers.server_.close_stream(id, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
+        EXPECT_EQ(peers.client_.submit_request_head(id, get_request_head), ruvia::http_submit_status::invalid_state);
+    }
+    server.clear();
+    ASSERT_TRUE(peers.to_server(server));
+    EXPECT_TRUE(server.headers_.empty());
+}
+
 TEST(Ruvia, http3_duplicate_request_preserves_live_upload_after_another_stream_retires) {
     http3_peers peers;
     constexpr ruvia::http_stream_id upload_id = 32;

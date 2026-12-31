@@ -429,20 +429,20 @@ void http2_engine::on_goaway_frame(const nghttp2_frame& frame) {
     // yet remain open and must be closed here.
     http_header_descriptor_storage<std::uint32_t, 512> candidates;
     if (role_ == http_connection_role::client) {
-        bool response_started_above_last = false;
+        bool processed_above_last = false;
         streams_.for_each([&](http2_stream_state& stream) {
             if ((stream.id() & 1U) == 0 || stream.id() <= goaway.last_stream_id() || stream.is_aborted()) {
                 return;
             }
-            // A response head proves that the peer acted on this request; calling
-            // it unprocessed would make replay unsafe (RFC 9113 §8.7).
-            if (stream.message_.received_any_response_head()) {
-                response_started_above_last = true;
+            // A response head or PUSH_PROMISE contradicts the guarantee
+            // that the associated request was unprocessed (RFC 9113 §8.7).
+            if (stream.peer_processed_request()) {
+                processed_above_last = true;
                 return;
             }
             candidates.append(stream.id());
         });
-        if (response_started_above_last) {
+        if (processed_above_last) {
             fail_connection(http2_error_code::protocol_error);
             return;
         }
@@ -569,8 +569,8 @@ void http2_engine::on_rst_stream_frame(const nghttp2_frame& frame) {
     auto* stream = streams_.find(stream_id);
     // RFC 9113 §8.7: REFUSED_STREAM on a stream this client opened means the
     // server did no processing; the owner may replay the request. A refusal
-    // after a response head contradicts that and stays a reset.
-    const bool refused_request = role_ == http_connection_role::client && error == http2_error_code::refused_stream && (stream_id & 1U) != 0 && stream != nullptr && !stream->message_.received_any_response_head();
+    // after a response head or PUSH_PROMISE contradicts that and stays a reset.
+    const bool refused_request = role_ == http_connection_role::client && error == http2_error_code::refused_stream && (stream_id & 1U) != 0 && stream != nullptr && !stream->peer_processed_request();
     if (stream != nullptr && !stream->closed()) {
         if (refused_request) {
             if (close_stream(stream, http_stream_close_source::peer, error, close_notification_type::owner_already_knows)) {

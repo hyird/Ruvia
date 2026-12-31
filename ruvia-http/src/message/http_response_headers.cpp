@@ -193,12 +193,15 @@ bool has_http_response_challenge(const http_response_headers& headers, std::stri
         if (!http_ascii_equals_ignore_case(header.name(), name)) {
             continue;
         }
-        const auto status = http_visit_list_members(header.value(), http_field_list_role::sender, [&](std::string_view member) {
+        const auto role = http_response_header_access::field_role(header);
+        const auto status = http_visit_list_members(header.value(), role, [&](std::string_view member) {
             const auto size = http_token_prefix_size(member);
             if (size == 0) {
                 return http_field_list_parse_status::malformed;
             }
-            if (size == member.size() || member[size] == ' ') {
+            // In a received continuation, SP before '=' is BWS, not the
+            // separator between a new scheme and its credentials.
+            if (size == member.size() || (member[size] == ' ' && !http_trim_ows(member.substr(size)).starts_with('='))) {
                 if (!unique_parameters()) {
                     return http_field_list_parse_status::malformed;
                 }
@@ -215,7 +218,7 @@ bool has_http_response_challenge(const http_response_headers& headers, std::stri
                 // Neither a bare scheme nor token68 can take more parameters.
                 return http_field_list_parse_status::malformed;
             }
-            const auto parameter = generated_auth_param_name(member);
+            const auto parameter = http_auth_param_name(member, role);
             if (parameter.empty()) {
                 return http_field_list_parse_status::malformed;
             }
@@ -242,7 +245,7 @@ bool valid_http_response_metadata(const http_response_headers& headers) noexcept
             return false;
         }
     }
-    return true;
+    return state.complete();
 }
 
 bool valid_partial_response_fields(const http_response_headers& headers, std::optional<std::uint64_t> content_length) noexcept {
@@ -1396,6 +1399,14 @@ void merge_http_vary_tokens(editable_http_headers headers, argument_list<std::st
     std::optional<std::string_view> first;
     bool repeated = false;
     detail::http_field_list_text combined;
+    // A rewritten Vary is newly generated: retain the members in order,
+    // not the empty slots tolerated on receipt (RFC 9110 §5.6.1).
+    const auto append_line = [&combined](std::string_view line) {
+        detail::http_visit_comma_separated_tokens(line, [&combined](std::string_view member) {
+            combined.append_member(member);
+            return true;
+        });
+    };
     for (const auto field : fields) {
         if (!http_ascii_equals_ignore_case(field.name(), "Vary")) {
             continue;
@@ -1425,20 +1436,18 @@ void merge_http_vary_tokens(editable_http_headers headers, argument_list<std::st
             headers.set("Vary", "*");
             return;
         }
-        if (!repeated && !first->empty()) {
-            combined.append_member(*first);
+        if (!repeated) {
+            append_line(*first);
         }
         repeated = true;
-        if (!listed.empty()) {
-            combined.append_member(listed);
-        }
+        append_line(listed);
     }
     if (!repeated) {
         if (wildcard || remaining == 0) {
             return;
         }
         if (first && !first->empty()) {
-            combined.append_member(*first);
+            append_line(*first);
         } else if (missing.size() == 1) {
             headers.set("Vary", missing.front());
             return;

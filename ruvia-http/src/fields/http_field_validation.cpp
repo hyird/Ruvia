@@ -232,7 +232,7 @@ template <typename forbidden_name_type>
     }
     value.remove_prefix(start);
     return is_valid_http_token68(value) || http_visit_list_members(value, http_field_list_role::sender, [](std::string_view member) noexcept {
-        return generated_auth_param_name(member).empty() ? http_field_list_parse_status::malformed : http_field_list_parse_status::ok;
+        return http_auth_param_name(member, http_field_list_role::sender).empty() ? http_field_list_parse_status::malformed : http_field_list_parse_status::ok;
     }) == http_field_list_parse_status::ok;
 }
 
@@ -374,14 +374,21 @@ http_etag_list_match_result http_parse_etag_list(std::string_view values, http_f
     return {true, matched};
 }
 
-std::string_view generated_auth_param_name(std::string_view member) noexcept {
-    // Generators must not include BWS around '=' (RFC 9110 §5.6.3).
-    const auto equals = member.find('=');
-    const auto name = member.substr(0, equals);
-    if (equals == std::string_view::npos || !is_valid_http_header_name(name) || !is_http_token_or_quoted_string(member.substr(equals + 1))) {
+std::string_view http_auth_param_name(std::string_view member, http_field_list_role role) noexcept {
+    const auto size = http_token_prefix_size(member);
+    auto suffix = member.substr(size);
+    // Only recipients strip BWS around '=' (RFC 9110 §§5.6.3, 11.2).
+    if (role == http_field_list_role::recipient) {
+        suffix = http_trim_ows(suffix);
+    }
+    if (size == 0 || !suffix.starts_with('=')) {
         return {};
     }
-    return name;
+    suffix.remove_prefix(1);
+    if (role == http_field_list_role::recipient) {
+        suffix = http_trim_ows(suffix);
+    }
+    return is_http_token_or_quoted_string(suffix) ? member.substr(0, size) : std::string_view{};
 }
 
 bool is_valid_http_origin_field_value(std::string_view value, http_field_list_role role) noexcept {
@@ -737,14 +744,16 @@ bool response_metadata_state::accept(std::uint32_t bit, std::string_view value, 
             if (!received) {
                 generated_ |= bit;
             }
-            return http_visit_token_list(value, http_field_list_role::sender, [this, bit, seen = repeated](std::string_view unit) mutable noexcept {
+            // Count actual units across all lines: a received line can be
+            // empty, but the combined 1#range-unit cannot.
+            return http_visit_token_list(value, role, [this, bit, repeated](std::string_view unit) noexcept {
                 if (http_ascii_equals_ignore_case(unit, "none")) {
                     exclusive_lists_ |= bit;
                 }
-                if (seen && (generated_ & exclusive_lists_ & bit) != 0) {
+                if ((repeated || has_range_unit_) && (generated_ & exclusive_lists_ & bit) != 0) {
                     return false;
                 }
-                seen = true;
+                has_range_unit_ = true;
                 return true;
             }) == http_field_list_parse_status::ok;
         default:
@@ -753,7 +762,7 @@ bool response_metadata_state::accept(std::uint32_t bit, std::string_view value, 
     // A generated empty #list must stand alone, including when adding a
     // line to a forwarded list (§§5.2, 5.3, 5.6.1.1).
     const bool negotiation = bit == response_header_accept || bit == response_header_accept_encoding;
-    if (!received || !negotiation) {
+    if (!received || bit == response_header_trailer) {
         generated_ |= bit;
     }
     if (value.empty()) {
@@ -767,7 +776,7 @@ bool response_metadata_state::accept(std::uint32_t bit, std::string_view value, 
     }
     // Trailer names were checked on insertion. The other lists contain
     // methods or field names (including '*'), all tokens.
-    return value.empty() || bit == response_header_trailer || http_visit_token_list(value, http_field_list_role::sender, [](std::string_view) noexcept {
+    return value.empty() || bit == response_header_trailer || http_visit_token_list(value, role, [](std::string_view) noexcept {
         return true;
     }) == http_field_list_parse_status::ok;
 }
@@ -779,7 +788,7 @@ bool valid_response_field_value(const http_field_classification& field, std::str
         case http_field_kind::content_type:
             return is_valid_http_content_type_field_value(value);
         case http_field_kind::content_encoding:
-            return is_valid_http_content_encoding_field_value(value, http_field_list_role::sender);
+            return is_valid_http_content_encoding_field_value(value, role);
         case http_field_kind::trailer:
             return is_valid_http_response_trailer_field_value(value, http_field_list_role::sender);
         case http_field_kind::capsule_protocol:
