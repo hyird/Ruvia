@@ -1,5 +1,6 @@
 #include "fields/http_field_validation.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -81,6 +82,102 @@ template <typename forbidden_name_type>
         }
     }
     return length != 0;
+}
+
+[[nodiscard]] std::string_view take_language_subtag(std::string_view& rest) noexcept {
+    const auto part = rest.substr(0, rest.find('-'));
+    rest.remove_prefix(part.size() < rest.size() ? part.size() + 1 : part.size());
+    return part;
+}
+
+// RFC 5646 §§2.1, 2.2.2: only these grandfathered tags need exceptions
+// to the normal structure, including the reserved second extlang in zh-min-nan.
+[[nodiscard]] bool grandfathered_language_tag(std::string_view tag) noexcept {
+    for (const auto name : {"en-GB-oed", "i-ami", "i-bnn", "i-default", "i-enochian", "i-hak", "i-klingon", "i-lux", "i-mingo", "i-navajo", "i-pwn", "i-tao", "i-tay", "i-tsu", "sgn-BE-FR", "sgn-BE-NL", "sgn-CH-DE", "zh-min-nan"}) {
+        if (http_ascii_equals_ignore_case(tag, name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Content-Language uses tags, not Accept-Language's broader ranges.
+// Check structure and uniqueness without consulting a dated IANA registry.
+[[nodiscard]] bool valid_language_tag(std::string_view tag) noexcept {
+    if (tag == "*" || !valid_basic_language_range(tag)) {
+        return false;
+    }
+    auto rest = tag;
+    const auto language = take_language_subtag(rest);
+    if (language.size() == 1) {
+        return http_ascii_equals_ignore_case(language, "x") ? !rest.empty() : grandfathered_language_tag(tag);
+    }
+    if (rest.empty()) {
+        return true;
+    }
+
+    // The range check established 1..8 ASCII alphanumerics per subtag.
+    const auto digit = [](char c) noexcept {
+        return c >= '0' && c <= '9';
+    };
+    auto part = take_language_subtag(rest);
+    if (language.size() <= 3 && part.size() == 3 && std::ranges::none_of(part, digit)) {
+        part = take_language_subtag(rest);
+    }
+    if (part.size() == 4 && std::ranges::none_of(part, digit)) {
+        part = take_language_subtag(rest);
+    }
+    if ((part.size() == 2 && std::ranges::none_of(part, digit)) || (part.size() == 3 && std::ranges::all_of(part, digit))) {
+        part = take_language_subtag(rest);
+    }
+
+    // Only revisit earlier variants on a bucket collision. A variant is
+    // either 5..8 characters or four starting with a digit (§2.2.5).
+    const auto variants = tag.substr(static_cast<std::size_t>(part.data() - tag.data()));
+    std::uint64_t buckets = 0;
+    while (part.size() >= 5 || (part.size() == 4 && digit(part.front()))) {
+        const auto bit = std::uint64_t{1} << (http_ascii_case_insensitive_hash(part) % 64);
+        if ((buckets & bit) != 0) {
+            auto earlier = variants;
+            while (earlier.data() != part.data()) {
+                if (http_ascii_equals_ignore_case(take_language_subtag(earlier), part)) {
+                    return false;
+                }
+            }
+        }
+        buckets |= bit;
+        part = take_language_subtag(rest);
+    }
+
+    std::uint64_t singletons = 0;
+    while (!part.empty()) {
+        if (part.size() != 1) {
+            return grandfathered_language_tag(tag);
+        }
+        const auto key = http_ascii_to_lower(static_cast<unsigned char>(part.front()));
+        if (key == 'x') {
+            return !rest.empty();
+        }
+        // ASCII digits and lowercase letters fit in a 64-bit set when
+        // indexed modulo 64; their residues are disjoint.
+        const auto bit = std::uint64_t{1} << (key % 64);
+        if ((singletons & bit) != 0) {
+            return false;
+        }
+        singletons |= bit;
+        part = take_language_subtag(rest);
+        if (part.size() < 2) {
+            return false;
+        }
+        do {
+            part = take_language_subtag(rest);
+        } while (part.size() >= 2);
+    }
+    return true;
+}
+
+[[nodiscard]] bool valid_generated_content_language(std::string_view value) noexcept {
+    return value.empty() || http_visit_token_list(value, http_field_list_role::sender, valid_language_tag) == http_field_list_parse_status::ok;
 }
 
 [[nodiscard]] bool consume_product(std::string_view& value) noexcept {
@@ -291,6 +388,8 @@ bool request_field_state::valid_value(http_field_kind kind, std::string_view val
             return application_role_ == http_field_list_role::recipient || is_valid_forwarded_field(value);
         case http_field_kind::referer:
             return application_role_ == http_field_list_role::recipient || valid_generated_uri_field(value, uri_field::referer);
+        case http_field_kind::content_language:
+            return application_role_ == http_field_list_role::recipient || valid_generated_content_language(value);
         case http_field_kind::content_location:
             return application_role_ == http_field_list_role::recipient || valid_generated_uri_field(value, uri_field::content_location);
         case http_field_kind::capsule_protocol:
@@ -352,7 +451,7 @@ request_field_status request_field_state::validate_known(http_field_kind kind, s
     // Empty #lists and the "*" alternative to #entity-tag must stand
     // alone across field lines (RFC 9110 §§5.2, 5.6.1.1, 13.1.1–2).
     const bool etag_list = kind == http_field_kind::if_match || kind == http_field_kind::if_none_match;
-    if ((role_ == http_field_list_role::sender && (kind == http_field_kind::te || kind == http_field_kind::trailer)) || (application_role_ == http_field_list_role::sender && (etag_list || negotiation_field(kind)))) {
+    if ((role_ == http_field_list_role::sender && (kind == http_field_kind::te || kind == http_field_kind::trailer)) || (application_role_ == http_field_list_role::sender && (etag_list || negotiation_field(kind) || kind == http_field_kind::content_language))) {
         const auto bit = http_field_kind_known_bit(kind);
         const bool exclusive = value.empty() || (etag_list && value == "*");
         if ((exclusive_lists_ & bit) != 0 || (exclusive && (seen_ & bit) != 0)) {
@@ -456,6 +555,7 @@ bool is_forbidden_trailer_name_in_either_direction(std::string_view name, const 
         case http_field_kind::transfer_encoding:
         case http_field_kind::connection:
         case http_field_kind::content_encoding:
+        case http_field_kind::content_language:
         case http_field_kind::content_type:
         case http_field_kind::cookie:
         case http_field_kind::expect:
@@ -496,8 +596,7 @@ bool is_forbidden_trailer_name_in_either_direction(std::string_view name, const 
     }
 
     constexpr auto forbidden = response_header_keep_alive | response_header_set_cookie | response_header_cache_control | response_header_content_range | response_header_proxy_connection;
-    return (field.response_bit_ & forbidden) != 0 || http_ascii_equals_ignore_case(name, "Proxy-Authenticate") ||
-        http_ascii_equals_ignore_case(name, "Content-Language");
+    return (field.response_bit_ & forbidden) != 0 || http_ascii_equals_ignore_case(name, "Proxy-Authenticate");
 }
 
 }  // namespace
@@ -598,9 +697,24 @@ bool response_metadata_state::accept(std::uint32_t bit, std::string_view value, 
         case response_header_accept_encoding:
         case response_header_allow:
         case response_header_vary:
-        case response_header_accept_ranges:
         case response_header_trailer:
             break;
+        case response_header_accept_ranges:
+            // RFC 9110 §14.3: generate "none" only as a standalone
+            // indication, including when extending a forwarded field.
+            if (!received) {
+                generated_ |= bit;
+            }
+            return http_visit_token_list(value, http_field_list_role::sender, [this, bit, seen = repeated](std::string_view unit) mutable noexcept {
+                if (http_ascii_equals_ignore_case(unit, "none")) {
+                    exclusive_lists_ |= bit;
+                }
+                if (seen && (generated_ & exclusive_lists_ & bit) != 0) {
+                    return false;
+                }
+                seen = true;
+                return true;
+            }) == http_field_list_parse_status::ok;
         default:
             return true;
     }
@@ -611,20 +725,17 @@ bool response_metadata_state::accept(std::uint32_t bit, std::string_view value, 
         generated_ |= bit;
     }
     if (value.empty()) {
-        empty_lists_ |= bit;
+        exclusive_lists_ |= bit;
     }
-    if (repeated && (generated_ & empty_lists_ & bit) != 0) {
+    if (repeated && (generated_ & exclusive_lists_ & bit) != 0) {
         return false;
     }
     if (negotiation) {
         return received || valid_generated_negotiation_field(response_known_header(bit).kind_, value);
     }
-    if (value.empty()) {
-        return bit != response_header_accept_ranges;
-    }
     // Trailer names were checked on insertion. The other lists contain
-    // methods, field names (including '*'), or range units, all tokens.
-    return bit == response_header_trailer || http_visit_token_list(value, http_field_list_role::sender, [](std::string_view) noexcept {
+    // methods or field names (including '*'), all tokens.
+    return value.empty() || bit == response_header_trailer || http_visit_token_list(value, http_field_list_role::sender, [](std::string_view) noexcept {
         return true;
     }) == http_field_list_parse_status::ok;
 }
@@ -641,6 +752,8 @@ bool valid_response_field_value(const http_field_classification& field, std::str
             return is_valid_http_response_trailer_field_value(value, http_field_list_role::sender);
         case http_field_kind::capsule_protocol:
             return role == http_field_list_role::recipient || parse_http_capsule_protocol(value).has_value();
+        case http_field_kind::content_language:
+            return role == http_field_list_role::recipient || valid_generated_content_language(value);
         case http_field_kind::content_location:
             return role == http_field_list_role::recipient || valid_generated_uri_field(value, uri_field::content_location);
         default:
@@ -702,6 +815,13 @@ const http_field_classification* http_unframed_response_sender_validator::valida
             return nullptr;
         }
         content_location_seen_ = true;
+    }
+    if (kind == http_field_kind::content_language) {
+        if (content_language_seen_ && (content_language_empty_ || value.empty())) {
+            return nullptr;
+        }
+        content_language_seen_ = true;
+        content_language_empty_ = value.empty();
     }
     if (kind == http_field_kind::date) {
         date_ = value;

@@ -187,6 +187,13 @@ struct binary_request_plan final {
     }
     std::string_view content_length() const&& = delete;
 
+    // nghttp3 compares the entire TE value with "trailers". Budget and
+    // emit one token for a redundant list; validate the original members.
+    [[nodiscard]] std::string_view wire_value(http_field_kind kind, std::string_view value) const noexcept {
+        constexpr std::string_view trailers = "trailers";
+        return version_ == http_protocol_version::http3 && kind == http_field_kind::te && value.size() > trailers.size() ? trailers : value;
+    }
+
     const http_request_head_view& request_;
     const std::span<const http_header> offer_;
     const http_protocol_version version_;

@@ -24,6 +24,7 @@ enum class http_field_kind : std::uint8_t { other,
     capsule_protocol,
     connection,
     content_encoding,
+    content_language,
     content_length,
     content_location,
     content_type,
@@ -95,6 +96,7 @@ inline constexpr std::size_t http_field_kind_count = static_cast<std::uint8_t>(h
         case http_field_kind::access_control_request_headers:
         case http_field_kind::connection:
         case http_field_kind::content_encoding:
+        case http_field_kind::content_language:
         case http_field_kind::content_length:
         case http_field_kind::cookie:
         case http_field_kind::expect:

@@ -112,10 +112,11 @@ inline constexpr std::array<bool, 256> http_field_value_char_table = [] {
 
 // Validates a single outbound response field: name/normalized-value syntax and
 // response-sender semantics for known fields (Content-Type, Content-Encoding,
-// Trailer, ETag, Allow, Accept-Ranges, Vary, Accept, Accept-Encoding, Date,
-// Last-Modified, Expires, Age, Retry-After, Server, Location, Content-Location
-// and Capsule-Protocol), without allocating. Rejects Forwarded in responses
-// (RFC 7239 §4). Does not apply request value grammar, request-managed
+// Content-Language, Trailer, ETag, Allow, Accept-Ranges, Vary, Accept,
+// Accept-Encoding, Date, Last-Modified, Expires, Age, Retry-After, Server,
+// Location, Content-Location and Capsule-Protocol), without allocating.
+// Rejects Forwarded in responses (RFC 7239 §4).
+// Does not apply request value grammar, request-managed
 // field bans, or recipient checks. Callers remain responsible
 // for duplicate fields, version-specific connection/framing rules, application
 // policies, and whole-response constraints; returning true does not guarantee
@@ -236,6 +237,38 @@ template <typename predicate_type>
     return true;
 }
 
+namespace detail {
+
+enum class quoted_text_step : unsigned char { byte,
+    closed,
+    incomplete,
+    invalid };
+
+// Start just inside the quotes. At a field-line boundary an unpaired
+// backslash escapes the implicit comma, whose decoded byte is still ','.
+[[nodiscard]] constexpr quoted_text_step read_quoted_text(std::string_view input, std::size_t& position, unsigned char& out) noexcept {
+    if (position == input.size()) {
+        return quoted_text_step::incomplete;
+    }
+    auto byte = static_cast<unsigned char>(input[position++]);
+    if (byte == '"') {
+        return quoted_text_step::closed;
+    }
+    if (byte == '\\') {
+        if (position == input.size()) {
+            return quoted_text_step::incomplete;
+        }
+        byte = static_cast<unsigned char>(input[position++]);
+    }
+    if (!is_http_field_value_char(byte)) {
+        return quoted_text_step::invalid;
+    }
+    out = byte;
+    return quoted_text_step::byte;
+}
+
+}  // namespace detail
+
 // Allocation-free RFC 9110 section 5.6.4 quoted-string reader. The input starts
 // at the opening DQUOTE; next() validates and decodes one content byte at a time
 // (qdtext or the byte of a quoted-pair: HTAB, SP, VCHAR, obs-text) and returns
@@ -252,28 +285,12 @@ public:
         if (state_ != state_type::open) {
             return false;
         }
-        if (position_ == input_.size()) {
-            state_ = state_type::failed;
-            return false;
+        const auto step = detail::read_quoted_text(input_, position_, out);
+        if (step == detail::quoted_text_step::byte) {
+            return true;
         }
-        auto byte = static_cast<unsigned char>(input_[position_++]);
-        if (byte == '"') {
-            state_ = state_type::closed;
-            return false;
-        }
-        if (byte == '\\') {
-            if (position_ == input_.size()) {
-                state_ = state_type::failed;
-                return false;
-            }
-            byte = static_cast<unsigned char>(input_[position_++]);
-        }
-        if (!is_http_field_value_char(byte)) {
-            state_ = state_type::failed;
-            return false;
-        }
-        out = byte;
-        return true;
+        state_ = step == detail::quoted_text_step::closed ? state_type::closed : state_type::failed;
+        return false;
     }
 
     [[nodiscard]] constexpr bool closed() const noexcept {

@@ -125,11 +125,9 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
     // Directly assembled plans must honor the same CONNECT boundary as
     // commit_http1_response: either switch at the empty line or close after
     // the rejection, never resume HTTP (RFC 9112 §6.3, RFC 9931 §8).
+    const bool reuse = plan.connection_plan_.close_policy() == http1_close_policy::allow_reuse;
     if (plan.connection_plan_.tunnel_request() || body_plan.request_method() == http_known_method::connect) {
-        if (response.status().is_successful() && body_plan.content_semantics() != http_response_content_semantics::connect_tunnel) {
-            return tl::unexpected(http_response_head_error::response_plan_mismatch);
-        }
-        if (response.status().is_final() && !response.status().is_successful() && plan.connection_plan_.close_policy() != http1_close_policy::close_after_response) {
+        if (reuse || (response.status().is_successful() && body_plan.content_semantics() != http_response_content_semantics::connect_tunnel)) {
             return tl::unexpected(http_response_head_error::response_plan_mismatch);
         }
     }
@@ -156,7 +154,8 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
     }
     // HTTP/1 alone can frame a stream with chunked coding or connection close.
     // Those delimiters replace Content-Length except suppressed HEAD metadata.
-    const auto content_length = emit_chunked_transfer_encoding || (framing.kind() == http1_framing_kind::close_delimited && !body_plan.body_suppressed()) ? std::nullopt : framed->content_length();
+    const bool close_delimited = framing.kind() == http1_framing_kind::close_delimited && !body_plan.body_suppressed();
+    const auto content_length = emit_chunked_transfer_encoding || close_delimited ? std::nullopt : framed->content_length();
     if (!detail::has_required_response_fields(response, content_length, body_plan.content_semantics() == http_response_content_semantics::connect_tunnel)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
@@ -206,6 +205,11 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
     }
     if (switching && (plan.protocol_version() != http_protocol_version::http11 || connection_options.close())) {
         return tl::unexpected(http_response_head_error::invalid_message);
+    }
+    // RFC 9112 §§9.3, 9.6: EOF framing and an explicit close both end
+    // persistence. A 101 hands the connection to another protocol (§7.8 of RFC 9110).
+    if (reuse && (close_delimited || connection_options.close() || switching)) {
+        return tl::unexpected(http_response_head_error::response_plan_mismatch);
     }
     if (!date_header.empty() && !detail::charge_http1_wire_field(head_budget, date_header.size())) {
         return tl::unexpected(http_response_head_error::invalid_message);

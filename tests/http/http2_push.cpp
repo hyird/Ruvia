@@ -698,6 +698,24 @@ TEST(Ruvia, http2_priority_update_handles_long_fields_and_validates_targets_befo
     EXPECT_EQ(server.connection_error(), ruvia::http2_error_code::frame_size_error);
 }
 
+TEST(Ruvia, http2_priority_update_idle_slot_counts_when_a_lower_request_opens) {
+    http2_pair peers({}, {.settings_ = {.max_concurrent_streams_ = 1}});
+    ASSERT_EQ(peers.client_.submit_priority_update(3, {.urgency_ = 1}), ruvia::http_submit_status::accepted);
+    peers.to_server();
+    ASSERT_EQ(drain_log(peers.server_).sequence_, "Y");
+
+    // HEADERS, not PRIORITY_UPDATE, exceeds the limit (RFC 9113 §5.1.2).
+    const auto refused = feed_and_log(peers.server_, make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, 1, request_block("GET", "/")));
+    ASSERT_EQ(refused.status_, ruvia::http2_feed_status::accepted);
+    EXPECT_TRUE(refused.log_.requests_.empty());
+    EXPECT_EQ(ruvia::test::drain_output(peers.server_), rst_stream_frame(1, ruvia::http2_error_code::refused_stream));
+
+    ASSERT_EQ(peers.send_request(), 3U);
+    const auto head = take_request_head(peers.server_);
+    ASSERT_TRUE(head && head->priority_update());
+    EXPECT_EQ(head->priority_update()->request_priority().urgency_, 1U);
+}
+
 TEST(Ruvia, http2_priority_update_sparse_idle_ids_and_lowered_request_limit) {
     http2_pair peers({.enable_push_ = true}, {.settings_ = {.max_concurrent_streams_ = 2}});
     ASSERT_EQ(peers.client_.submit_priority_update(5, {.urgency_ = 4}), ruvia::http_submit_status::accepted);

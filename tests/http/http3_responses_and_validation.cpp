@@ -684,8 +684,10 @@ TEST(Ruvia, http3_websocket_extended_connect_budget_and_round_trip) {
         std::array<ruvia::http_header_view, 40> fields;
         fields.fill({"X-Note", "note"});
         fields.front() = {"User-Agent", "client"};
-        fields.back() = {"Sec-WebSocket-Protocol", "chat.v1"};
-        EXPECT_EQ(peers.client_.submit_websocket_request_head(0, neg, "https", "example.test", "/ws", fields), ruvia::http_submit_status::invalid_message);
+        for (const std::string_view protocol : {"chat.v1", "chat.v2"}) {
+            fields.back() = {"Sec-WebSocket-Protocol", protocol};
+            EXPECT_EQ(peers.client_.submit_websocket_request_head(0, neg, "https", "example.test", "/ws", fields), ruvia::http_submit_status::invalid_message);
+        }
         std::string name = "X-Trace", value = "request";
         fields.back() = {name, value};
         ASSERT_EQ(peers.client_.submit_websocket_request_head(0, neg, "https", "example.test", "/ws", fields), ruvia::http_submit_status::accepted);

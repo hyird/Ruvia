@@ -43,8 +43,26 @@ enum class http_accept_token_match_mode : std::uint8_t {
     charset,
 };
 
+namespace detail {
+
+// A continued range is relative to the same offer on each call. Keep
+// parameter slots and a cursor, never views into a previous field or offer.
+struct http_partial_media_match final {
+    std::uint64_t seen_{0};
+    std::uint64_t values_{0};
+    std::size_t position_{0};
+    int specificity_{-1};
+    int quality_{-1};
+    std::uint8_t count_{0};
+    std::uint8_t defaults_{0};
+    bool fold_case_{false};
+};
+
+}  // namespace detail
+
 // Accumulates one offered representation's match across multiple Accept field
-// lines, equivalent to a comma-joined field without allocating or copying it.
+// lines, equivalent to joining with comma SP without allocating or copying.
+// Pass the same offered text on each call; neither input is retained.
 // More specific matches override less specific ones, including q=0 exclusions.
 // Language-prefix mode uses the longest matching range; equal specificity takes
 // the highest quality, independently of field order. Token fields allow only
@@ -74,6 +92,8 @@ private:
     int specificity_{-1};
     int quality_{0};
     std::size_t parameter_specificity_{0};
+    detail::http_partial_media_match partial_;
+    bool quoted_{false};
 };
 
 // Accept-Encoding negotiation (RFC 9110 section 12.5.3): the per-coding weights a

@@ -72,7 +72,8 @@ public:
             add_field(field.name(), field.value(), plan.names_.at(index++, field.name()));
         }
         for (const auto& field : request.headers_) {
-            add_field(field.name(), field.value(), plan.names_.at(index++, field.name()));
+            const auto& classification = plan.names_.at(index++, field.name());
+            add_field(field.name(), plan.wire_value(classification.kind_, field.value()), classification);
         }
         if (expect_continue) {
             add("expect", http_continue_expectation_token, no_copy_name_flag);

@@ -306,6 +306,26 @@ TEST(RuviaHttpPrimitives, http_framing_syntax_connect_and_alt_svc_primitives) {
     EXPECT_TRUE(cleared.present_ && cleared.clear_ && cleared.entries_.empty() && wrong_case.present_ && !wrong_case.clear_ && wrong_case.entries_.empty() && multi.present_ && multi.clear_ && multi.entries_.empty());
 }
 
+TEST(RuviaHttpPrimitives, alt_svc_quotes_span_field_lines_without_promoting_clear) {
+    using ruvia::http_header_view;
+    const auto parsed = ruvia::parse_http_alt_svc(std::array{
+        http_header_view{"Alt-Svc", R"(h3=":443"; ext="alpha)"},
+        http_header_view{"X-Trace", "other"},
+        http_header_view{"alt-svc", "clear"},
+        http_header_view{"Alt-Svc", ""},
+        http_header_view{"ALT-SVC", R"(beta"; ma=30, h2=":8443"; ext="end\)"},
+        http_header_view{"Alt-Svc", R"("; persist=1, h3=":9443"; ext="unfinished)"},
+    });
+    ASSERT_TRUE(parsed.present_ && !parsed.clear_);
+    ASSERT_EQ(parsed.entries_.size(), 2U);
+    EXPECT_EQ(parsed.entries_[0].port_.value(), 443U);
+    EXPECT_EQ(parsed.entries_[0].max_age_, 30U);
+    EXPECT_EQ(parsed.entries_[1].port_.value(), 8443U);
+    EXPECT_TRUE(parsed.entries_[1].persist_);
+    const auto cleared = ruvia::parse_http_alt_svc(std::array{http_header_view{"Alt-Svc", R"(h3=":443"; ext="alpha)"}, http_header_view{"Alt-Svc", R"(beta", clear, h2=":443")"}});
+    EXPECT_TRUE(cleared.clear_ && cleared.entries_.empty());
+}
+
 #if defined(RUVIA_ENABLE_HTTP2)
 TEST(RuviaHttpPrimitives, custom_http2_settings_validation_and_advertisement) {
     EXPECT_THROW((void)ruvia::http2_connection::server({.settings_ = {.max_frame_size_ = 1000}}), std::invalid_argument);

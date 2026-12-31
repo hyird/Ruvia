@@ -73,6 +73,7 @@ constexpr auto http_field_definitions = std::to_array<http_field_classification>
     {"x-forwarded-for", http_field_kind::x_forwarded_for, 0},
     {"capsule-protocol", http_field_kind::capsule_protocol, response_header_capsule_protocol},
     {"content-encoding", http_field_kind::content_encoding, response_header_content_encoding},
+    {"content-language", http_field_kind::content_language, 0},
     {"content-location", http_field_kind::content_location, 0},
     {"proxy-connection", http_field_kind::other, response_header_proxy_connection},
     {"if-modified-since", http_field_kind::if_modified_since, 0},

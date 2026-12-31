@@ -427,6 +427,23 @@ TEST(RuviaHttpPublicApi, cookie_jar_absolute_targets_respect_fixed_scheme_and_ho
     EXPECT_EQ(ipv6.format_cookie_header("https://[::1]:8443/", true, now), "local=1");
 }
 
+TEST(RuviaHttpPublicApi, cookie_jar_domain_suffixes_require_a_host_name) {
+    const auto now = system_clock::time_point{};
+    const auto boundary = std::string(63, 'a') + ".example.test";
+    const auto oversized = "x" + boundary;
+    for (const auto host : std::initializer_list<std::string_view>{"shop..example.test", "shop!local.example.test", oversized}) {
+        http_cookie_jar jar(http_scheme::https, host);
+        ASSERT_TRUE(jar.apply_set_cookie("/", "theme=local", now));
+        ASSERT_TRUE(jar.apply_set_cookie("/", "theme=exact; Domain=" + std::string(host), now));
+        EXPECT_FALSE(jar.apply_set_cookie("/", "theme=parent; Domain=example.test", now)) << host;
+        EXPECT_EQ(jar.format_cookie_header("/", true, now), "theme=exact") << host;
+    }
+    EXPECT_TRUE(http_cookie_jar::cookie_domain_matches(boundary, "EXAMPLE.TEST"));
+    EXPECT_TRUE(http_cookie_jar::cookie_domain_matches("shop.example.test.", "example.test."));
+    EXPECT_FALSE(http_cookie_jar::cookie_domain_matches("shop.example.test.", "example.test"));
+    EXPECT_FALSE(http_cookie_jar::cookie_domain_matches("shop.example.test", "example.test."));
+}
+
 TEST(RuviaHttpPublicApi, cookie_jar_origins_ip_literals_prefixes_and_partitioning) {
     const auto origin = ruvia::http_origin_view(ruvia::http_scheme::https, {.host_ = "example.test"});
     for (const auto& [scheme, host] : std::array<std::pair<http_scheme, std::string_view>, 5>{{{static_cast<http_scheme>(2), "example.test"}, {http_scheme::http, ""}, {http_scheme::http, "example.test:443"}, {http_scheme::https, "[not-an-ip]"}, {http_scheme::https, std::string_view("example.test\0", 13)}}}) {

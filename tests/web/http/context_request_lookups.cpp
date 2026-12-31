@@ -120,7 +120,9 @@ TEST(Ruvia, context_request_negotiation_priority_headers_and_conditional_delegat
     auto req = make_request("/", {
                                      {"Accept", "text/*;q=0.9"},
                                      {"aCcEpT", "text/plain;q=0;format=flowed"},
-                                     {"Accept", "application/json;q=0.6"},
+                                     {"Accept", R"(application/json;q=0.6, application/json;profile="compact)"},
+                                     {"Accept", "image/png"},
+                                     {"aCcEpT", R"(v2";q=0.8)"},
                                      {"Accept-Encoding", "*;q=0.9, br;q=0.4, zstd;q=0.8"},
                                      {"Accept-Encoding", "x-gzip;q=0, compress;q=0, identity;q=0"},
                                      {"Accept-Language", "en;q=0.9, fr;q=0.7"},
@@ -141,6 +143,8 @@ TEST(Ruvia, context_request_negotiation_priority_headers_and_conditional_delegat
         const auto v = c.request();
         EXPECT_EQ(v.negotiate(field::media_type, {"text/plain;format=flowed", "application/json", "text/plain"}), "text/plain");
         EXPECT_FALSE(v.negotiate(field::media_type, {"text/plain;format=flowed"}).has_value());
+        constexpr std::string_view profile = R"(application/json;profile="compact, image/png, v2")";
+        EXPECT_EQ(v.negotiate(field::media_type, {"image/png", "application/json", "image/gif", "image/jpeg", "image/webp", "image/avif", "application/xml", "image/svg+xml", R"(application/json;profile="other")", profile}), profile);
         EXPECT_EQ(v.negotiate(field::encoding, {"GZIP", "br", "x-compress", "identity", "x-gzip", "compress", "gzip", "BR", "ZSTD"}), "ZSTD");
         EXPECT_EQ(v.negotiate(field::language, {"en-GB", "en-GB-x-local", "it", "nl", "zh", "pl", "sv", "fr-CA", "en-US"}), "en-US");
         EXPECT_EQ(v.negotiate(field::charset, {"ISO-8859-1", "UTF-8", "US-ASCII"}), "US-ASCII");

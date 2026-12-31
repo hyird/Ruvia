@@ -144,6 +144,13 @@ void append_multipart_ranges(sink_type& output, const detail::http_multipart_ran
     append_multipart_range_end(output, input.boundary_);
 }
 
+// "none" is reserved for advertising lack of range support, not a unit
+// for a Range or Content-Range specification (RFC 9110 §§14.3, 18.7).
+[[nodiscard]] std::string_view range_unit_prefix(std::string_view value) noexcept {
+    const auto unit = value.substr(0, http_token_prefix_size(value));
+    return http_ascii_equals_ignore_case(unit, "none") ? std::string_view{} : unit;
+}
+
 struct range_decimal final {
     std::uint64_t value_{0};
     std::string_view overflow_digits_;
@@ -359,12 +366,13 @@ void detail::set_buffered_multipart_ranges(http_response& response, std::string_
 }
 
 bool detail::valid_generated_range(std::string_view value) noexcept {
-    const auto unit_size = http_token_prefix_size(value);
-    if (unit_size == 0 || unit_size == value.size() || value[unit_size] != '=') {
+    const auto unit = range_unit_prefix(value);
+    if (unit.empty() || unit.size() == value.size() || value[unit.size()] != '=') {
         return false;
     }
-    const bool bytes = http_ascii_equals_ignore_case(value.substr(0, unit_size), "bytes");
-    auto specs = value.substr(unit_size + 1);
+    const bool bytes = http_ascii_equals_ignore_case(unit, "bytes");
+    // RFC 9110 §14.1.1, verified erratum 7306: "=" OWS range-set.
+    auto specs = http_trim_ows(value.substr(unit.size() + 1));
     for (;;) {
         if (bytes) {
             if (!consume_byte_range_bounds(specs)) {
@@ -536,21 +544,21 @@ std::optional<http_content_range> parse_http_content_range(std::string_view fiel
 }
 
 bool detail::valid_unsatisfied_content_range(std::string_view value) noexcept {
-    const auto unit_size = http_token_prefix_size(value);
-    if (unit_size == 0 || !value.substr(unit_size).starts_with(" */")) {
+    const auto unit = range_unit_prefix(value);
+    if (unit.empty() || !value.substr(unit.size()).starts_with(" */")) {
         return false;
     }
-    auto length = value.substr(unit_size + 3);
+    auto length = value.substr(unit.size() + 3);
     return consume_range_decimal(length).has_digits_ && length.empty();
 }
 
 bool detail::valid_partial_content_range(std::string_view value, std::optional<std::uint64_t> content_length) noexcept {
-    const auto unit_size = http_token_prefix_size(value);
-    if (unit_size == 0 || unit_size == value.size() || value[unit_size] != ' ') {
+    const auto unit = range_unit_prefix(value);
+    if (unit.empty() || unit.size() == value.size() || value[unit.size()] != ' ') {
         return false;
     }
-    const auto spec = value.substr(unit_size + 1);
-    if (!http_ascii_equals_ignore_case(value.substr(0, unit_size), "bytes")) {
+    const auto spec = value.substr(unit.size() + 1);
+    if (!http_ascii_equals_ignore_case(unit, "bytes")) {
         // Extension units define their own positions and need not count octets.
         return !spec.empty() && !is_http_ows_char(spec.front()) && !spec.starts_with("*/");
     }

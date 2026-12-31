@@ -121,10 +121,13 @@ bool http_cookie_jar::cookie_domain_matches(std::string_view host, std::string_v
     if (domain.empty() || cookie_domains_equal(host, domain)) {
         return true;
     }
-    if (host.starts_with('[') || host.find(':') != std::string_view::npos || detail::parse_ipv4_address(host)) {
-        return false;
+    // RFC 6265 §5.1.3 permits suffix matching only for host names, not
+    // arbitrary URI reg-names. Keep a root dot significant on both sides.
+    if (host.ends_with('.') && domain.ends_with('.')) {
+        host.remove_suffix(1);
+        domain.remove_suffix(1);
     }
-    return is_dns_subdomain_of(host, domain);
+    return is_valid_dns_domain_name(host) && !detail::parse_ipv4_address(host) && is_dns_subdomain_of(host, domain);
 }
 
 bool http_cookie_jar::cookie_path_matches(std::string_view request_path, std::string_view cookie_path) noexcept {

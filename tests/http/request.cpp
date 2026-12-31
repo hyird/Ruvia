@@ -243,6 +243,8 @@ TEST(Ruvia, trailer_sections_enforce_representation_and_negotiation_field_rules)
         const std::array fields{field};
         EXPECT_TRUE(rejects_response_trailers(fields)) << field.value();
     }
+    const std::array conflicting{http_header_view{"Accept-Ranges", "NoNe"}, http_header_view{"accept-ranges", "bytes"}};
+    EXPECT_TRUE(rejects_response_trailers(conflicting));
     const std::array valid{http_header_view{"ETag", "W/\"one,two\""}, http_header_view{"Accept-Ranges", "bytes"}, http_header_view{"accept-ranges", "pages, items"}};
     const auto checked = validate_http_response_trailers(valid);
     EXPECT_EQ(checked.fields()[0].value(), "W/\"one,two\"");
@@ -587,6 +589,9 @@ TEST(Ruvia, http_header_and_outbound_field_validation) {
     EXPECT_TRUE(is_valid_http_response_field("ETag", "W/\"\""));
     EXPECT_TRUE(is_valid_http_response_field("Vary", ""));
     EXPECT_TRUE(is_valid_http_response_field("Accept-Ranges", "bytes, exampleunit"));
+    EXPECT_TRUE(is_valid_http_response_field("Accept-Ranges", "NoNe"));
+    EXPECT_FALSE(is_valid_http_response_field("Accept-Ranges", "bytes, NONE"));
+    EXPECT_FALSE(is_valid_http_response_field("Accept-Ranges", "none, exampleunit"));
     // Response field validation does not apply request-only admission rules.
     for (const auto& f : std::array<http_header_view, 8>{{{"Origin", "https://example.test/path"}, {"Access-Control-Request-Method", "GET, POST"}, {"Access-Control-Request-Headers", "X-Good, Bad Header"}, {"Expect", "extension"}, {"Origin", ""}, {"Content-Length", "0"}, {"Connection", "close"}, {"Upgrade", "websocket"}}}) {
         EXPECT_TRUE(is_valid_http_response_field(f.name(), f.value()) && !is_valid_http_request_application_field(f.name(), f.value())) << f.name();
@@ -686,6 +691,20 @@ TEST(Ruvia, outbound_language_ranges_charsets_and_forwarding_limits) {
     }
 }
 
+TEST(Ruvia, generated_content_language_requires_tags_not_language_ranges) {
+    for (const auto value : {"", "mi, en", "az-Arab,\tes-419, man-Nkoo-GN", "zh-cmn-Hans-CN", "de-CH-1901", "sl-rozaj-biske-1994", "en-a-abc-0-123-x-a-b", "x-pig-latin", "X-a", "i-KLINGON", "en-GB-oed", "sgn-BE-FR", "zh-min-nan"}) {
+        SCOPED_TRACE(value);
+        EXPECT_TRUE(is_valid_http_request_application_field("Content-Language", value));
+        EXPECT_TRUE(is_valid_http_response_field("content-language", value));
+    }
+    for (const auto value : {"*", "a", "x", "i-never", "en_US", "en;q=0.5", "en,,fr", ",en", "en,", "en-", "en-abcdefghi", "en-12", "en-a1b", "en-GB-Latn", "zh-cmn-gan", "de-CH-1901-1901", "sl-rozaj-biske-ROZAJ", "en-a", "en-a-b-abc", "en-a-bb-A-cc", "en-a-bb-x", "en-x-!"}) {
+        SCOPED_TRACE(value);
+        EXPECT_FALSE(is_valid_http_request_application_field("content-language", value));
+        EXPECT_FALSE(is_valid_http_response_field("Content-Language", value));
+    }
+    EXPECT_TRUE(is_valid_http_request_application_field("Accept-Language", "*, a, en-12"));
+}
+
 TEST(Ruvia, outbound_dates_durations_and_response_negotiation_use_sender_grammar) {
     constexpr std::string_view date = "Sun, 06 Nov 1994 08:49:37 GMT";
     EXPECT_TRUE(is_valid_http_request_application_field("Date", date));
@@ -709,10 +728,10 @@ TEST(Ruvia, outbound_dates_durations_and_response_negotiation_use_sender_grammar
 }
 
 TEST(Ruvia, outbound_range_checks_bounds_without_a_representation_length) {
-    for (const auto value : {"bytes=0-0, 2- \t, -0", "ByTeS=00018446744073709551616-18446744073709551617", "bytes=-184467440737095516160", "exampleunit=1.2-4.3, segment:abc"}) {
+    for (const auto value : {"bytes=0-0, 2- \t, -0", "bytes= 0-999, 4500-5499, -1000", "ByTeS=00018446744073709551616-18446744073709551617", "bytes=-184467440737095516160", "exampleunit=1.2-4.3, segment:abc", "none-other=\t first"}) {
         EXPECT_TRUE(is_valid_http_request_application_field("rAnGe", value)) << value;
     }
-    for (const auto value : {"", "bytes=", "bytes=-", "bytes=-2,", "bytes=,0-", "bytes=1-2,,4-5", "bytes=0 -2", "bytes=1--2", "bytes=2-1", "bytes=18446744073709551617-00018446744073709551616", "bytes=0-1x", "=0-1", "items =first", "items=bad name", "items=a,\x80", "items=a, ,b"}) {
+    for (const auto value : {"", "bytes=", "bytes=-", "bytes=-2,", "bytes=,0-", "bytes=\t,0-", "bytes=1-2,,4-5", "bytes=0 -2", "bytes=1--2", "bytes=2-1", "bytes=18446744073709551617-00018446744073709551616", "bytes=0-1x", "NoNe=0-1", "=0-1", "items =first", "items=bad name", "items=a,\x80", "items=a, ,b"}) {
         EXPECT_FALSE(is_valid_http_request_application_field("Range", value)) << value;
     }
 }
@@ -931,6 +950,35 @@ TEST(Ruvia, http_accept_media_type_specificity_parameters_and_limits) {
     for (const auto& [field, exp_q] : std::array<std::pair<std::string_view, int>, 11>{{{R"(text/plain;q=0.2;profile="a;b=c";charset=utf-8)", 200}, {R"(text/plain;charset="utf-8";profile="a;b=c";q=0.3)", 300}, {R"(text/plain;profile="a;b=c";q=0)", 0}, {R"(text/plain;q=invalid;profile="a;b=c")", 0}, {R"(text/plain;profile="a;b=c";q="0.5")", 0}, {R"(text/plain;q=;profile="a;b=c")", 800}, {R"(text/plain;q=0.5;Q=0.4;profile="a;b=c")", 800}, {R"(text/plain;profile="a;b=c"suffix;q=0.5)", 800}, {R"(text/plain;profile=a/b;q=0.5)", 800}, {R"(text/plain;profile="a;b=c";charset =utf-8;q=0.5)", 800}, {R"(text/plain;profile="a;b=c";charset= utf-8;q=0.5)", 800}}}) {
         EXPECT_TRUE(media_quality({"text/*;q=0.8", field}, prof_offered) == exp_q && media_quality({field, "text/*;q=0.8"}, prof_offered) == exp_q) << field;
     }
+}
+
+TEST(Ruvia, http_accept_combines_fragmented_parameters_before_scoring) {
+    constexpr std::string_view offered = R"(text/plain;profile="alpha, beta";level=2)";
+    http_accept_match match;
+    match.update_media_type(std::string(R"(text/*;q=0.3, text/plain;level=2;profile="alpha)"), std::string(offered));
+    EXPECT_EQ(match.quality(), 300);
+    match.update_media_type(R"(beta";q=0.8, text/plain;q=0.9)", offered);
+    EXPECT_EQ(match.quality(), 800);
+
+    EXPECT_EQ(media_quality({R"(text/plain;q=0;profile="alpha\)", R"(beta";level=2, */*;q=0.6)"}, offered), 0);
+    EXPECT_EQ(media_quality({R"(text/plain;profile="alpha)", R"(Beta";q=0.8, text/plain;q=0.2)"}, offered), 200);
+    EXPECT_EQ(media_quality({R"(text/plain;profile="alpha)", R"(beta";LEVEL=2;level=2, */*;q=0.5)"}, offered), 500);
+    EXPECT_EQ(media_quality({R"(text/plain;format=fixed;profile="alpha)", R"(beta";FORMAT=fixed, */*;q=0.5)"}, offered), 500);
+    EXPECT_EQ(media_quality({R"(text/plain;profile="alpha)", R"(beta";other="x)", R"(y";q=0.7)"}, R"(text/plain;other="x, y";profile="alpha, beta")"), 700);
+    EXPECT_EQ(media_quality({R"(text/plain;profile="a)", "", R"(b\"c";q=0.2)"}, R"(text/plain;profile="a, , b\"c")"), 200);
+    EXPECT_EQ(media_quality({R"(text/*;component="a)", "b", R"(c";component=VTODO;q=0.6)"}, R"(text/calendar;component="\A, b, x";component="a, B, C";component=vtodo)"), 600);
+    EXPECT_EQ(media_quality({R"(text/plain;q="bad)", R"(weight", */*;q=0.8)"}, offered), 0);
+
+    // The text in the middle is data even if no offer matches the first
+    // fragment or if the field ends without a closing DQUOTE.
+    EXPECT_EQ(media_quality({R"(text/plain;note="unfinished)", "application/json", R"(end", application/json;q=0.3)"}, "application/json"), 300);
+    EXPECT_EQ(media_quality({R"(*/*;q=0.2, text/plain;profile="alpha)", "application/json"}, "application/json"), 200);
+    EXPECT_EQ(token_quality({R"(fr;q="bad)", "en", R"(end", en;q=0.3)"}, "en", http_accept_token_match_mode::language_prefix), 300);
+
+    const auto prefix = media_type_with_parameters(63) + R"(;last="a)";
+    const auto full = prefix + R"(, b")";
+    EXPECT_EQ(media_quality({prefix, R"(b")"}, full), 1000);
+    EXPECT_EQ(media_quality({"*/*;q=0.2", prefix, R"(b";q=0.8)"}, full), 200);
 }
 
 TEST(Ruvia, http_accept_media_type_registered_parameters_charsets_and_profiles) {

@@ -44,7 +44,7 @@ public:
 
 private:
     std::uint32_t seen_{0};
-    std::uint32_t empty_lists_{0};
+    std::uint32_t exclusive_lists_{0};
     std::uint32_t generated_{0};
 };
 
@@ -64,6 +64,8 @@ private:
     response_metadata_state metadata_;
     std::string_view date_;
     bool content_location_seen_{false};
+    bool content_language_seen_{false};
+    bool content_language_empty_{false};
 };
 
 [[nodiscard]] inline bool http_is_weak_etag(std::string_view value) noexcept {

@@ -194,14 +194,11 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
     std::size_t materialized = static_cast<std::size_t>(request_.expectation_ == http_client_request_expectation::continue_) + static_cast<std::size_t>(length_size_ != 0);
     bool has_cookie = false;
     const auto accept = [&](std::string_view name, std::string_view value) noexcept {
-        if (!budget.add(name, value)) {
-            return false;
-        }
         const auto& field = classify_http_field_name(name);
-        if (field.connection_specific() || !field.valid_name(name) || !is_valid_http_header_value(value)) {
+        const auto kind = field.kind_;
+        if (!budget.add(name, wire_value(kind, value)) || field.connection_specific() || !field.valid_name(name) || !is_valid_http_header_value(value)) {
             return false;
         }
-        const auto kind = field.kind_;
         if ((connect && kind == http_field_kind::trailer) || (!allow_host && kind == http_field_kind::host) || fields.validate(kind, value) != request_field_status::ok) {
             return false;
         }
@@ -224,8 +221,10 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
             return false;
         }
     }
+    // The typed WebSocket handshake must validate the server's selection
+    // against exactly the offer sent. Generic CONNECT owns its own fields.
     for (const auto& field : request_.headers_) {
-        if (!accept(field.name(), field.value())) {
+        if ((!offer_.empty() && is_sec_websocket_header(field.name())) || !accept(field.name(), field.value())) {
             return false;
         }
     }

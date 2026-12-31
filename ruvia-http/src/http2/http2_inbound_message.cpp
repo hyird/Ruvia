@@ -48,8 +48,14 @@ int http2_engine::begin_request_headers(const nghttp2_frame& frame) {
     const auto stream_id = static_cast<std::uint32_t>(frame.hd.stream_id);
     const bool end_stream = (frame.hd.flags & NGHTTP2_FLAG_END_STREAM) != 0;
     if (frame.headers.cat == NGHTTP2_HCAT_REQUEST) {
+        // nghttp2 counts active streams only. RFC 9218 §7.1 also counts
+        // prioritized idle requests. Opening this ID retires all lower IDs
+        // and moves its own priority, if any, into the active slot.
+        discard_idle_priorities_before(stream_id);
+        const auto still_idle = idle_priorities_.size() - static_cast<std::size_t>(!idle_priorities_.empty() && idle_priorities_.back().stream_id_ == stream_id);
+        const bool priority_limit = still_idle != 0 && active_peer_request_streams_ + still_idle >= local_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS);
         const bool beyond_round_trip = drain_.awaiting_round_trip() && stream_id > round_trip_stream_limit_;
-        auto* stream = beyond_round_trip || drain_.drain_final() ? nullptr : streams_.create(stream_id);
+        auto* stream = beyond_round_trip || drain_.drain_final() || priority_limit ? nullptr : streams_.create(stream_id);
         if (stream == nullptr) {
             // RFC 9113 §8.7: refused before any processing; the client may
             // retry. The refusal is queued ahead of a final GOAWAY because
@@ -277,7 +283,6 @@ void http2_engine::cancel_push_promise_on(std::uint32_t associated_stream_id) {
 
 void http2_engine::emit_request_headers(http2_stream_state& stream, http_stream_request_head_event head_event) {
     const auto stream_id = stream.id();
-    discard_idle_priorities_before(stream_id);
     if (!idle_priorities_.empty() && idle_priorities_.back().stream_id_ == stream_id) {
         apply_priority(stream_id, idle_priorities_.back().fields_);
         http_stream_request_head_access::set_priority_update(head_event, idle_priorities_.back().fields_);

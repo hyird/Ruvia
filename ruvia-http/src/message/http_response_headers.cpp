@@ -157,9 +157,18 @@ void validate_response_header_value(const http_field_classification& field, std:
     }
 }
 
-void require_appendable_header(const http_field_classification& field) {
+void require_appendable_header(const http_field_classification& field, const http_response_headers& headers, std::string_view value, http_field_list_role role) {
     if (field.kind_ == http_field_kind::content_location || response_header_append_forbidden(field.response_bit_)) {
         throw std::invalid_argument("HTTP response header cannot be appended");
+    }
+    // Content-Language has no response index bit. Check its #list rule
+    // when adjoining lines, without rescanning every response at commit.
+    if (field.kind_ == http_field_kind::content_language) {
+        for (const auto& prior : headers) {
+            if ((value.empty() || prior.value().empty()) && http_ascii_equals_ignore_case(prior.name(), field.name_) && (role == http_field_list_role::sender || http_response_header_access::field_role(prior) == http_field_list_role::sender)) {
+                throw std::invalid_argument("empty Content-Language must stand alone");
+            }
+        }
     }
 }
 
@@ -813,7 +822,7 @@ void http_response_headers::header(std::string_view key, std::string_view value,
     detail::validate_response_header_value(field, value, http_field_list_role::sender);
     const bool append = response_header_mode_appends(mode);
     if (append) {
-        detail::require_appendable_header(field);
+        detail::require_appendable_header(field, *this, value, http_field_list_role::sender);
     }
     write_field(key, value, field.response_bit_, append);
 }
@@ -985,7 +994,7 @@ struct http_response_headers::batch_builder final {
                 incoming.record_known_header_index(bit, pos);
                 continue;
             }
-            detail::require_appendable_header(classification);
+            detail::require_appendable_header(classification, incoming, field.value(), batch_mode == mode::apply ? http_field_list_role::sender : http_field_list_role::recipient);
             auto& retained = incoming.data()[*first];
             const auto name = bit == detail::response_header_set_cookie ? std::string_view("Set-Cookie") : field.name();
             auto prepared = builtin && builtin->name() == name ? *builtin : incoming.make_owned_header(name, field.value(), bit);
@@ -1175,6 +1184,9 @@ void http_response_headers::transfer_from_impl(const http_response_headers& sour
                 }
                 if (paired) {
                     continue;
+                }
+                if (bit == 0) {
+                    detail::require_appendable_header(detail::classify_http_field_name(src.name()), *this, src.value(), detail::http_response_header_access::field_role(src));
                 }
                 m[*first].plural_ = true;
             }
@@ -1457,7 +1469,7 @@ bool http_connection_option_conflicts_with_managed_field(std::string_view option
         case http_field_kind::other:
             // End-to-end representation metadata and origin authentication
             // cannot be nominated for removal (RFC 9110 §§7.6.1, 8, 11.6).
-            if (http_ascii_equals_ignore_case(option, "X-Forwarded-Host") || http_ascii_equals_ignore_case(option, "Content-Language") || http_ascii_equals_ignore_case(option, "WWW-Authenticate") || http_ascii_equals_ignore_case(option, "Authentication-Info")) {
+            if (http_ascii_equals_ignore_case(option, "X-Forwarded-Host") || http_ascii_equals_ignore_case(option, "WWW-Authenticate") || http_ascii_equals_ignore_case(option, "Authentication-Info")) {
                 return true;
             }
             break;
@@ -1480,6 +1492,7 @@ bool http_connection_option_conflicts_with_managed_field(std::string_view option
         case http_field_kind::access_control_request_method:
         case http_field_kind::authorization:
         case http_field_kind::capsule_protocol:
+        case http_field_kind::content_language:
         case http_field_kind::content_location:
         case http_field_kind::referer:
         case http_field_kind::content_encoding:

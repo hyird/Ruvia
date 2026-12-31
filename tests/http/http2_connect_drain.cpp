@@ -182,6 +182,19 @@ TEST(Ruvia, http2_connect_data_before_accept_is_held_and_delivered_as_tunnel_dat
     }
 }
 
+TEST(Ruvia, http2_websocket_negotiation_owns_offer_fields) {
+    auto client = websocket_client_connection();
+    const ruvia::websocket_client_negotiation negotiation({});
+    for (const auto& extra : {ruvia::http_header_view{"Sec-WebSocket-Protocol", "chat"}, ruvia::http_header_view{"sec-websocket-extensions", "permessage-deflate"}}) {
+        const std::array fields{extra};
+        EXPECT_TRUE(rejected_with(client.submit_websocket_request_head(negotiation, "https", "example.test", "/ws", fields), ruvia::http_submit_status::invalid_message));
+    }
+
+    // The generic API still accepts a complete application-supplied offer.
+    constexpr std::array fields{ruvia::http_header_view{"sec-websocket-version", "13"}, ruvia::http_header_view{"sec-websocket-protocol", "chat"}};
+    ASSERT_EQ(client.submit_request_head({.method_ = "CONNECT", .protocol_ = "websocket", .authority_ = "example.test", .target_ = "/ws", .headers_ = fields}).value(), 1U);
+}
+
 TEST(Ruvia, http2_tunnel_headers_retry_after_peer_limit_change) {
     for (const bool websocket : {false, true}) {
         http2_pair peers;

@@ -85,6 +85,7 @@ template <typename fields_range>
 tl::expected<websocket_client_negotiation_result_view, error_type> validate(const fields_range& fields_value, std::string_view offered_subprotocols, const websocket_client_deflate_offer& offer, bool extended) {
     websocket_client_negotiation_result_view result;
     std::size_t selected = 0;
+    bool extensions_present = false;
     for (const auto& field : fields_value) {
         const auto& classification = detail::classify_http_field_name(field.name());
         const auto kind = classification.kind_;
@@ -95,26 +96,32 @@ tl::expected<websocket_client_negotiation_result_view, error_type> validate(cons
                 return tl::unexpected(error_type::subprotocol);
             }
         } else if (kind == detail::http_field_kind::sec_websocket_extensions) {
-            // RFC 6455 §11.3.2 permits repeated fields only in requests.
-            // Empty list members are ignored within the one response field,
-            // which must still contain a selection (§9.1).
-            const auto value = field.value();
-            const auto first = value.find_first_not_of(" \t,");
-            if (first == std::string_view::npos || result.compression_.enabled_) {
+            // RFC 6455 §§9.1, 11.3.2 (erratum 3433): all response lines
+            // form one list. Only one permessage-deflate can be selected.
+            extensions_present = true;
+            const auto status = http_visit_list_members(field.value(), http_field_list_role::recipient, [&result, &offer](std::string_view member) {
+                if (result.compression_.enabled_) {
+                    return http_field_list_parse_status::rejected;
+                }
+                const auto negotiation = parse_response_extension(member, offer);
+                if (!negotiation) {
+                    return http_field_list_parse_status::rejected;
+                }
+                result.compression_ = *negotiation;
+                return http_field_list_parse_status::ok;
+            });
+            if (status != http_field_list_parse_status::ok) {
                 return tl::unexpected(error_type::extensions);
             }
-            const auto last = value.find_last_not_of(" \t,");
-            const auto negotiation = parse_response_extension(value.substr(first, last - first + 1), offer);
-            if (!negotiation) {
-                return tl::unexpected(error_type::extensions);
-            }
-            result.compression_ = *negotiation;
         } else if (extended && classification.forbidden_in_binary_response()) {
             // Connection-specific fields are malformed in HTTP/2 (RFC 9113
             // section 8.2.2). Sec-WebSocket-Accept is superseded by :protocol
             // and therefore not processed (RFC 8441 section 5).
             return tl::unexpected(error_type::forbidden_field);
         }
+    }
+    if (extensions_present && !result.compression_.enabled_) {
+        return tl::unexpected(error_type::extensions);
     }
     return result;
 }

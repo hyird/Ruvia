@@ -53,23 +53,6 @@ void parse_first_delta_seconds(std::string_view arg, bool& seen, std::optional<s
     }
 }
 
-// RFC 9110 §§5.2, 5.5: parse the combined field value. Inside a quoted
-// argument the implicit comma is data, not the start of a new directive.
-void visit_cache_control_line(std::string_view line, bool& quoted, auto&& visit) {
-    for (;;) {
-        const bool continued = quoted;
-        const auto end = detail::http_scan_unquoted_delimiter(line, 0, ',', quoted);
-        const auto part = http_trim_ows(line.substr(0, end));
-        if ((!part.empty() || continued) && !visit(part, continued)) {
-            return;
-        }
-        if (end == line.size()) {
-            return;
-        }
-        line.remove_prefix(end + 1);
-    }
-}
-
 [[nodiscard]] bool parse_nominated_field_list_arg(std::string_view arg, bool continued, bool more, auto&& add_field) noexcept {
     if (!continued) {
         if (!arg.starts_with('"')) {
@@ -139,7 +122,7 @@ void visit_cache_control_line(std::string_view line, bool& quoted, auto&& visit)
 
 [[nodiscard]] bool line_has_no_transform(std::string_view line, bool& quoted) noexcept {
     bool found = false;
-    visit_cache_control_line(line, quoted, [&found](std::string_view part, bool continued) noexcept {
+    detail::visit_http_list_line(line, quoted, [&found](std::string_view part, bool continued) noexcept {
         found = !continued && is_bare_no_transform(part);
         return !found;
     });
@@ -169,14 +152,13 @@ constexpr std::string_view cache_control_name = "Cache-Control";
 class cache_control_rewrite final {
 public:
     void preserve_directives(std::string_view field_value) {
-        visit_cache_control_line(field_value, quoted_, [this](std::string_view token, bool continued) {
+        detail::visit_http_list_line(field_value, quoted_, [this](std::string_view token, bool continued) {
             if (!continued) {
                 const auto name = http_trim_ows(token.substr(0, token.find('=')));
                 preserve_ = !name.empty() && !http_ascii_equals_ignore_case(name, "max-age");
             }
             if (preserve_) {
-                // An empty continuation still contributes its joining comma.
-                text_.append_member(token.empty() ? std::string_view{""} : token);
+                text_.append_member(token);
             }
             return true;
         });
@@ -214,7 +196,7 @@ private:
 }  // namespace
 
 void cache_control_field_parser::update(std::string_view value) noexcept {
-    visit_cache_control_line(value, quoted_, [this](std::string_view token, bool continued) noexcept {
+    detail::visit_http_list_line(value, quoted_, [this](std::string_view token, bool continued) noexcept {
         const auto parse_field_qualified = [this, continued](cache_control_directive directive, std::string_view arg) noexcept {
             const bool privacy = directive == cache_control_directive::private_;
             const auto unqualified = privacy ? cache_control_directive::private_unqualified : cache_control_directive::no_cache_unqualified;

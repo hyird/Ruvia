@@ -473,6 +473,20 @@ TEST(Ruvia, http3_regular_request_submission_rejects_invalid_heads_without_consu
     EXPECT_TRUE(server.ended(0));
 }
 
+TEST(Ruvia, http3_request_te_list_round_trips_with_exact_wire_budget) {
+    constexpr auto limit = std::string_view(":methodGET:schemehttps:authorityexample.test:path/tetrailers").size() + 5U * 32U;
+    http3_peers peers({.settings_ = {.max_field_section_size_ = limit}});
+    ASSERT_TRUE(peers.exchange_settings());
+    constexpr std::array mixed{ruvia::http_header_view{"TE", "trailers, gzip"}};
+    EXPECT_EQ(peers.client_.submit_request_head(0, {.authority_ = "example.test", .headers_ = mixed}), ruvia::http_submit_status::invalid_message);
+
+    constexpr std::array repeated{ruvia::http_header_view{"TE", "TRAILERS , trailers"}};
+    const auto head = peers.deliver_request_head(0, {.authority_ = "example.test", .headers_ = repeated});
+    ASSERT_TRUE(head);
+    const auto request = head->build_request();
+    EXPECT_EQ(request.header("te"), "trailers");
+}
+
 TEST(Ruvia, http3_all_request_head_forms_obey_local_and_negotiated_section_budgets) {
     for (const bool local_limit : {false, true}) {
         ruvia::http3_server_options s_opts{.enable_connect_protocol_ = true};
