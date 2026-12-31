@@ -13,15 +13,6 @@
 
 namespace ruvia::detail {
 
-void validate_response_stream_status(const http_request& request, const http_response& response) {
-    if (request.known_method() == http_known_method::connect && response.status().is_successful()) {
-        throw std::logic_error("a 2xx response to CONNECT establishes the tunnel; use accept_tunnel()");
-    }
-    if (response.status() == http_status::switching_protocols) {
-        throw std::logic_error("a 101 response requires accept_tunnel() or accept_websocket()");
-    }
-}
-
 http_status_code committed_response_stream_status(const response_stream_state& state) {
     return state.commit_plan()->body_plan().response_status();
 }
@@ -109,10 +100,7 @@ websocket_runtime_options make_server_websocket_session_options(const http_serve
 task<websocket_rejection> reject_request_stream_websocket(context& context_value, websocket_handshake_error failure, http_response_tail& tail) {
     tail.disable_response_coding();
     const auto error = make_http_protocol_error(failure);
-    const auto& services = context_access::services(context_value);
-    http_response response = !services.request_stream() && services.routes() != nullptr
-        ? co_await context_access::make_error_response(context_value, borrow_http_protocol_error_info(error))
-        : response::error(borrow_http_protocol_error_info(error));
+    auto response = co_await response_builder(context_value).error(borrow_http_protocol_error_info(error));
     apply_websocket_handshake_error_headers(failure, response);
     const websocket_rejection rejection{response.status(), error.code()};
     context_access::set_response(context_value, std::move(response));

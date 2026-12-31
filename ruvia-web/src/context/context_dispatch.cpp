@@ -36,21 +36,6 @@ std::string context::url_for(std::string_view pattern, argument_list<std::string
     return runtime_services().routes()->url_for(pattern, values.span());
 }
 
-task<http_response> context_response::invoke_not_found() const {
-    // Selected only here, on demand: every matched request carries the table,
-    // and few of them ever ask for a not-found answer.
-    const auto* routes = owner_->runtime_services().routes();
-    const auto handler = routes == nullptr ? detail::http_not_found_handler_ref{nullptr} : routes->not_found_handler_for(owner_->request().path());
-    if (handler != nullptr) {
-        return owner_->operation_scope().attach(handler(*owner_));
-    }
-    return owner_->not_found_task();
-}
-
-task<http_response> context::not_found_task() {
-    co_return detail::make_route_not_found_response();
-}
-
 bool context::is_subrequest() const noexcept {
     return runtime_services().dispatch_depth() != 0;
 }

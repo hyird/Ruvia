@@ -779,7 +779,7 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
                     auto& context_value = unmatched_scoped.emplace(request, services).buffered_;
                     detail::context_access::services(context_value).bind_routes(*this);
                     const auto terminal = [&lease, entry](context& terminal_context) {
-                        return detail::context_access::static_file_resolved(terminal_context, lease.root(), *entry, {}, std::nullopt, http_response{});
+                        return response_builder(terminal_context).static_file_resolved(lease.root(), *entry, {}, std::nullopt, http_response{});
                     };
                     response = co_await run_unmatched_chain(context_value, route_handler(terminal));
                     co_return;

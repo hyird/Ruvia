@@ -9,9 +9,7 @@
 #include "ruvia/capability_scope.h"
 #include "ruvia/context.h"
 #include "ruvia/http1_server_response.h"
-#include "ruvia/http_error.h"
 #include "ruvia/http_request.h"
-#include "ruvia/http_response.h"
 #include "ruvia/http_tunnel.h"
 #include "ruvia/lane_lease.h"
 #include "ruvia/operation_abort.h"
@@ -179,76 +177,6 @@ http_unique_field_lookup request_stream_body::unique_trailer(std::string_view na
     return owner_->context_.body().unique_trailer(name);
 }
 
-void request_stream_response::set(http_response&& response_value) const {
-    owner_->require_unselected_response();
-    if (owner_->tunnel_requested() && owner_->request().known_method() == http_known_method::connect && response_value.status().is_successful()) {
-        throw std::logic_error("a 2xx response to CONNECT establishes the tunnel; use accept_tunnel()");
-    }
-    if (response_value.status() == http_status::switching_protocols) {
-        throw std::logic_error("a 101 response requires accept_tunnel() or accept_websocket()");
-    }
-    owner_->context_.response().set(std::move(response_value));
-}
-
-context_response_editor request_stream_response::overrides() const noexcept {
-    return owner_->context_.response().overrides();
-}
-
-bool request_stream_response::committed() const noexcept {
-    return owner_->context_.response().committed();
-}
-
-task<http_response> request_stream_response::file(file_response_options options, response_options head) const {
-    return owner_->operation_scope_.attach(detail::context_access::file(owner_->context_, options, head));
-}
-
-task<http_response> request_stream_response::static_file(const static_root_snapshot& root, static_file_response_options options, response_options head) const {
-    return owner_->operation_scope_.attach(detail::context_access::static_file(owner_->context_, root, options, head));
-}
-
-task<http_response> request_stream_response::invoke_error(http_status_code status, response_options extra) const {
-    return invoke_error(http_error_view{.status_ = status}, extra);
-}
-
-task<http_response> request_stream_response::invoke_error(http_error_view info, response_options extra) const {
-    return owner_->operation_scope_.attach(owner_->context_.response().invoke_error(info, extra));
-}
-
-task<void> request_stream_response::respond_error(http_status_code status, response_options extra) const {
-    return respond_error(http_error_view{.status_ = status}, extra);
-}
-
-task<void> request_stream_response::respond_error(http_error_view info, response_options extra) const {
-    owner_->require_unselected_response();
-    return owner_->operation_scope_.attach(owner_->context_.response().respond_error(info, extra));
-}
-
-task<response_send_result> request_stream_response::send(http_response&& response_value, operation_options operation) const {
-    owner_->require_unselected_response();
-    return owner_->context_.response().send(std::move(response_value), std::move(operation));
-}
-
-task<response_send_result> request_stream_response::send_file(file_response_options options, response_options head, operation_options operation) const {
-    owner_->require_unselected_response();
-    return owner_->context_.response().send_file(options, head, std::move(operation));
-}
-
-response_send_progress request_stream_response::send_progress() const noexcept {
-    return owner_->context_.response().send_progress();
-}
-
-response_stream_head request_stream_response::stream(response_options head) const {
-    return owner_->context_.response().stream(head);
-}
-
-response_stream_head request_stream_response::stream_text(response_options head) const {
-    return owner_->context_.response().stream_text(head);
-}
-
-sse_head request_stream_response::stream_sse(response_options head) const {
-    return owner_->context_.response().stream_sse(head);
-}
-
 bool request_stream::tunnel_requested() const noexcept {
     return accept_tunnel_ != nullptr;
 }
@@ -262,7 +190,7 @@ task<http_tunnel*> request_stream::accept_tunnel_impl(http_status_code status, h
     if (accept_tunnel_ == nullptr) {
         throw std::logic_error("accept_tunnel() requires a CONNECT or HTTP/1.1 Upgrade request");
     }
-    require_unselected_response();
+    response_.require_unselected();
     if (request().known_method() == http_known_method::connect) {
         if (!status.is_successful()) {
             throw std::invalid_argument("a CONNECT tunnel is accepted with a 2xx status");
@@ -290,14 +218,8 @@ lane_lease request_stream::claim_websocket_accept() {
     if (accept_websocket_ == nullptr) {
         throw std::logic_error("accept_websocket() requires an Upgrade or extended CONNECT request");
     }
-    require_unselected_response();
+    response_.require_unselected();
     return lease;
-}
-
-void request_stream::require_unselected_response() const {
-    if (detail::context_access::services(context_).io().request_reset() || detail::context_access::services(context_).connection_aborted() || response_.committed() || detail::context_access::output_committed(context_) || detail::context_access::has_response(context_)) {
-        throw std::logic_error("the request's response is already selected or committed");
-    }
 }
 
 }  // namespace ruvia

@@ -45,10 +45,6 @@ namespace ruvia::detail {
 class http_response_tail;
 class response_stream_state;
 
-// A normal response writer may reject a tunnel but may never establish one.
-// Establishment transfers ownership through the protocol's acceptance driver.
-void validate_response_stream_status(const http_request& request, const http_response& response);
-
 // Plain forwarding functions, not coroutines: each returns the sink's own task,
 // so a streamed chunk costs exactly the sink's frame and no wrapper frame.
 template <typename sink>

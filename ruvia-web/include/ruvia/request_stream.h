@@ -40,6 +40,7 @@ struct request_body_state final {
 };
 
 namespace detail {
+class response_builder;
 class response_stream_channel;
 struct request_stream_access;
 class router_state;
@@ -72,41 +73,6 @@ private:
     request_stream* owner_;
 };
 
-// Response selection, streaming, file, and error facet returned by
-// `request_stream::response()`. Enforces single response selection across
-// set(), respond_error(), send(), send_file(), stream(), accept_tunnel(),
-// and accept_websocket().
-class request_stream_response final {
-public:
-    void set(http_response&& response) const;
-    [[nodiscard]] context_response_editor overrides() const noexcept;
-    [[nodiscard]] bool committed() const noexcept;
-
-    [[nodiscard]] task<http_response> file(file_response_options options, response_options head = {}) const;
-    [[nodiscard]] task<http_response> static_file(const static_root_snapshot& root, static_file_response_options options, response_options head = {}) const;
-    task<http_response> static_file(const static_root_snapshot&&, static_file_response_options, response_options = {}) const = delete;
-
-    [[nodiscard]] task<http_response> invoke_error(http_status_code status, response_options extra = {}) const;
-    [[nodiscard]] task<http_response> invoke_error(http_error_view info, response_options extra = {}) const;
-    [[nodiscard]] task<void> respond_error(http_status_code status, response_options extra = {}) const;
-    [[nodiscard]] task<void> respond_error(http_error_view info, response_options extra = {}) const;
-
-    [[nodiscard]] task<response_send_result> send(http_response&& response, operation_options operation = {}) const;
-    [[nodiscard]] task<response_send_result> send_file(file_response_options options, response_options head = {}, operation_options operation = {}) const;
-    [[nodiscard]] response_send_progress send_progress() const noexcept;
-    [[nodiscard]] response_stream_head stream(response_options head = {}) const;
-    [[nodiscard]] response_stream_head stream_text(response_options head = {}) const;
-    [[nodiscard]] sse_head stream_sse(response_options head = {}) const;
-
-private:
-    friend class request_stream;
-
-    explicit request_stream_response(request_stream& owner) noexcept :
-        owner_(&owner) {}
-
-    request_stream* owner_;
-};
-
 // One HTTP request an http_dispatch::request_stream listener received over
 // HTTP/1.1, HTTP/2 or HTTP/3, handed to its host's request callback instead of
 // application routes.
@@ -126,10 +92,10 @@ public:
     }
     request_stream_body body() && = delete;
 
-    [[nodiscard]] request_stream_response response() & noexcept RUVIA_LIFETIMEBOUND {
-        return request_stream_response(*this);
+    [[nodiscard]] context_response<request_stream> response() & noexcept RUVIA_LIFETIMEBOUND {
+        return context_response<request_stream>(*this);
     }
-    request_stream_response response() && = delete;
+    context_response<request_stream> response() && = delete;
 
     [[nodiscard]] http_context_transport transport() & noexcept RUVIA_LIFETIMEBOUND {
         return http_context_transport(context_);
@@ -154,7 +120,8 @@ private:
     friend struct detail::request_stream_access;
     friend class worker_services_access<request_stream>;
     friend class request_stream_body;
-    friend class request_stream_response;
+    friend class context_response<request_stream>;
+    friend class detail::response_builder;
     friend class http_client_response;
     friend class router;
     friend class detail::router_state;
@@ -170,10 +137,6 @@ private:
         return context_.services().with_operation_scope(operation_scope_);
     }
 
-    [[nodiscard]] context& exchange_context() const noexcept {
-        return context_;
-    }
-
     [[nodiscard]] ::ruvia::capability_scope& operation_scope() const noexcept {
         return operation_scope_;
     }
@@ -181,7 +144,6 @@ private:
     [[nodiscard]] task<http_tunnel*> accept_tunnel_impl(http_status_code status, http_tunnel_route_config config);
     [[nodiscard]] task<websocket_accept_result> accept_websocket_impl(websocket_route_config config);
     [[nodiscard]] lane_lease claim_websocket_accept();
-    void require_unselected_response() const;
 
     stream_context& context_;
     detail::response_stream_channel& response_;

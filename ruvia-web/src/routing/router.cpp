@@ -134,7 +134,7 @@ public:
         if (stream.routed_) {
             throw std::logic_error("request routing has already begun");
         }
-        stream.require_unselected_response();
+        stream.response_.require_unselected();
         stream.routed_ = true;
         const auto& table = self->table_;
         const auto& request = stream.request();

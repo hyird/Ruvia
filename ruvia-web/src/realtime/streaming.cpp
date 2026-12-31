@@ -119,11 +119,12 @@ bool detail::response_stream_channel::committed() const noexcept {
     return state_.committed();
 }
 
-void detail::response_stream_channel::require_uncommitted() const {
-    // Another cold head operation may have committed a response or upgraded
-    // the request since the caller acquired its head. Check under the lane.
-    if (context_->response().committed()) {
-        throw std::logic_error("response stream is already committed");
+void detail::response_stream_channel::require_unselected() const {
+    // A saved head can outlive selection of a buffered response or a change
+    // of output (upgrade or nested dispatch). Reject before touching the sink.
+    const auto& services = context_access::services(*context_);
+    if (services.response_output().response_stream() != this || committed() || context_access::has_response(*context_) || services.io().request_reset() || services.connection_aborted()) {
+        throw std::logic_error("the request's response is already selected or unavailable");
     }
 }
 
@@ -137,10 +138,7 @@ response_send_progress detail::response_stream_channel::send_progress() const no
 
 task<response_send_result> detail::response_stream_channel::send(send_source source, operation_options operation) {
     return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "send response", [this, source = std::move(source)]() mutable -> task<response_send_result> {
-        require_uncommitted();
-        if (context_access::has_response(*context_)) {
-            throw std::logic_error("a complete response is already selected");
-        }
+        require_unselected();
         auto& tracker = state_.tracker();
         tracker.begin();
         try {
@@ -156,7 +154,7 @@ task<response_send_result> detail::response_stream_channel::send(send_source sou
             const auto preparation = tail_.prepare(response, options_, worker_);
             const auto* ready = preparation.ready();
             const auto prepared = ready != nullptr ? *ready : co_await tail_.finish_prepare(preparation, response, options_, routes_, services);
-            validate_response_stream_status(context_access::request(*context_), response);
+            validate_response_stream_status(context_access::request(*context_), response.status());
             services.require_handler_time();
             if (aborted() || services.connection_aborted() || services.io().request_reset() || services.stop_token().stop_requested()) {
                 throw inbound_transport_error(std::make_error_code(std::errc::operation_canceled), "response send interrupted");
@@ -180,7 +178,7 @@ task<std::optional<writer_type>> detail::response_stream_channel::commit(operati
     // run_interrupted_write_lane owns this closure until its task completes.
     // Forwarding prepares metadata under the same lease, before any sink I/O.
     return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "response stream commit", [this, prepare]() -> task<std::optional<writer_type>> {
-        require_uncommitted();
+        require_unselected();
         if (prepare) {
             prepare();
         }
@@ -301,7 +299,7 @@ task<void> detail::response_stream_channel::finish(argument_list<http_header_vie
     auto owned = http_field_snapshot::response_trailers(trailers.span());
     return operation_scope_.attach(run_interrupted_write_lane(output_active_, response_stream_lane_in_progress, interrupts_, worker_, std::move(operation), context_, &context_access::reset_interrupted_request, "response stream end", [this, origin, fields = std::move(owned)]() mutable {
         if (origin == finish_from::head) {
-            require_uncommitted();
+            require_unselected();
         }
         return end_(target_, std::move(fields));
     }));

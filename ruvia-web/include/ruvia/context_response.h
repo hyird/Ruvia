@@ -22,8 +22,8 @@
 namespace ruvia {
 
 class context;
+template <typename host_type>
 class context_response;
-class request_stream_response;
 
 namespace detail {
 
@@ -83,12 +83,12 @@ public:
     void set_cookie(set_cookie_options options);
 
 private:
-    friend class context;
+    template <typename>
     friend class context_response;
-    friend class request_stream_response;
     friend struct detail::context_access;
     enum class target_type : std::uint8_t { selected,
-        policy };
+        policy,
+        request_stream_policy };
     context_response_editor(context& owner, target_type target) noexcept :
         owner_(&owner),
         target_(target) {}

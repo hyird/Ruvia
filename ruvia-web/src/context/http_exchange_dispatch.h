@@ -54,7 +54,7 @@ template <typename check_live_type, typename submit_head_type>
         co_await context_access::prepare_stream_commit(context_value);
         auto response = context_access::streaming_head(context_value);
         const auto& request = context_access::request(context_value);
-        validate_response_stream_status(request, response);
+        validate_response_stream_status(request, response.status());
         check_live();
         // Same final-representation order as a buffered response: application
         // CORS policy first, then content coding.

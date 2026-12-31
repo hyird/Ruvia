@@ -91,7 +91,7 @@ target_link_libraries(my_service PRIVATE ruvia::web)
 | `"ruvia/security_middleware.h"` | [8.2](#api-security-middleware-h) | — | 安全响应头、CSRF 与 CORS |
 | `"ruvia/rate_limiting.h"` | [8.3](#api-rate-limiting-h) | — | 限流 |
 | `"ruvia/session.h"` | [8.4](#api-session-h) | — | 零 Redis 依赖的服务端会话中间件（`request_session`）、抽象 `session_store`、`run_session` 与 `session_cookie_policy` |
-| `"ruvia/request_stream.h"` | [9.1](#api-request-stream-h) | — | 请求流分发（`request_stream`、`request_stream_body`、`request_stream_response`） |
+| `"ruvia/request_stream.h"` | [9.1](#api-request-stream-h) | — | 请求流分发（`request_stream`、`request_stream_body`、`context_response<request_stream>`） |
 | `"ruvia/streaming.h"` | [9.2](#api-streaming-h) | — | 流式请求体、流式响应、SSE |
 | `"ruvia/websocket.h"` | [9.3](#api-websocket-h) | — | WebSocket 会话 |
 | `"ruvia/http_tunnel.h"` | [9.4](#api-http-tunnel-h) | — | `CONNECT` / `CONNECT-UDP` 隧道 |
@@ -1868,7 +1868,7 @@ ruvia::http_server server(loop,
 
 ## 7. 请求上下文、响应与 HTTP 错误
 
-本章覆盖处理器与中间件的正交分面请求上下文 `context`（以及已协商 WebSocket / 隧道处理器使用的正交上下文 `upgraded_context`）：只读请求元数据门面（`c.request()` → `context_request`）、请求体流与缓冲读取门面（`c.body()` → `context_body`）、响应选择/编辑/文件/流式写出门面（`c.response()` → `context_response` / `stream_context_response`）、传输与连接控制门面（`c.transport()` → `context_transport` / `http_context_transport`）、无状态响应工厂 `ruvia::response::*`、子请求、请求级状态（`request_state`）、发送进度（`response_send.h`）、连接信息（`connection_info.h`），以及非抛出式应用错误视图与值 `http_error_view` / `http_error_value`、`request_param_error`、`request_bind_error`。出站字节 [`outbound_bytes`](ruvia-http.md#api-outbound-bytes-h) 归属 `ruvia::http`。借用期、Share-Nothing 与响应体所有权的通用原则见 [生命周期、线程与错误模型](#web-lifecycle)。
+本章覆盖处理器与中间件的正交分面请求上下文 `context`（以及已协商 WebSocket / 隧道处理器使用的正交上下文 `upgraded_context`）：只读请求元数据门面（`c.request()` → `context_request`）、请求体流与缓冲读取门面（`c.body()` → `context_body`）、响应选择/编辑/文件/流式写出门面（`c.response()` → `context_response<host_type>`）、传输与连接控制门面（`c.transport()` → `context_transport` / `http_context_transport`）、无状态响应工厂 `ruvia::response::*`、子请求、请求级状态（`request_state`）、发送进度（`response_send.h`）、连接信息（`connection_info.h`），以及非抛出式应用错误视图与值 `http_error_view` / `http_error_value`、`request_param_error`、`request_bind_error`。出站字节 [`outbound_bytes`](ruvia-http.md#api-outbound-bytes-h) 归属 `ruvia::http`。借用期、Share-Nothing 与响应体所有权的通用原则见 [生命周期、线程与错误模型](#web-lifecycle)。
 
 <a id="api-context-h"></a>
 
@@ -1883,11 +1883,11 @@ ruvia::http_server server(loop,
 - **四正交分面 + 无状态响应工厂**：`context` 将职责拆分为四个正交轻量门面，按值返回、零额外分配，均借用宿主 `context`（删除 `&&` / `const&&` 重载）：
   - `c.request()`（`context_request`）：方法、目标、路径参数、查询串、请求头、Cookie 与内容协商（纯只读）。
   - `c.body()`（`context_body`）：拉式请求体流、缓冲读取/解码、丢弃、multipart 与 trailers。
-  - `c.response()`（`context_response`；`stream_context` 上为 `stream_context_response`）：响应选择 `set(...)`、元数据编辑 `edit()` / `overrides()`、文件与静态文件响应、错误/未命中调用，以及流式宿主的 `send()` / `send_file()` / `stream()` / `stream_text()` / `stream_sse()`。
+  - `c.response()`：响应选择 `set(...)`、元数据编辑 `edit()` / `overrides()`、文件与静态文件响应、错误/未命中调用，以及流式宿主的 `send()` / `send_file()` / `stream()` / `stream_text()` / `stream_sse()`。
   - `c.transport()`（`http_context_transport`；`upgraded_context` 上为 `context_transport`）：`connection()`、`connection_state()`、`early_data()`、`abort()`，以及 HTTP 阶段的 `inform()`、`push()`、`advertise_origins()`、`advertise_alternative_service()`。
   - 构造纯缓冲响应使用无状态静态工厂 `ruvia::response::text(...)`、`ruvia::response::json(...)`、`ruvia::response::body(...)`、`ruvia::response::html(...)`、`ruvia::response::redirect(...)`、`ruvia::response::error(...)`、`ruvia::response::health()`、`ruvia::response::readiness(...)`（[`"ruvia/context_response.h"`](#api-context-response-h)），不依赖任何 `context` 实例，业务服务与单测可直接构造响应。
   - Worker 资源经 [`worker_services_access`](#api-worker-services-h) 访问（`worker_state<T>()`、`run_blocking()`、`env()`、`http_client()`）；数据层经自由函数 `ruvia::db(c)` / `ruvia::redis(c)` 获取；命令式模型绑定经 [`"ruvia/model_binding.h"`](#api-model-binding-h) 的自由函数 `ruvia::read_json<T>(c)`、`read_form<T>(c)`、`read_query<T>(c)` 等执行。
-- **路由角色**：`buffered_context` 和 `stream_context` 都是 `context` 的 `final` 派生类，共享请求存储和操作作用域，不能相互转换。前者返回 `http_response` 或拥有型 JSON 模型；后者的 `c.response()` 返回 `stream_context_response`，新增 `send()` / `send_file()` / `send_progress()` / `stream()` / `stream_text()` / `stream_sse()`。两者均可经 `c.body()` 读取流式请求体。握手后仅交付 `upgraded_context&` 和对应会话。
+- **路由角色**：`buffered_context` 和 `stream_context` 都是 `context` 的 `final` 派生类，共享请求存储和操作作用域，不能相互转换。前者的处理器返回 `http_response` 或拥有型 JSON 模型；后者可直接写出完整响应或逐块生成正文。两者均可经 `c.body()` 读取流式请求体。握手后仅交付 `upgraded_context&` 和对应会话。
 - **按职责包含**：处理器包含 `"ruvia/context.h"` 即可使用上述分面与 `ruvia::response::*`。只接收 `c.request()` 的工具函数可单独包含 [`"ruvia/context_request.h"`](#api-context-request-h)，无需依赖 `context` 的完整定义。
 - **router 内**：在 [`router::dispatch`](#api-router-h) 中，worker 资源优先使用该 router 对应的状态类型或客户端别名绑定，未命中时回退到宿主；执行器与客户端绑定本请求的操作寿命与 `stop_token()`。
 - **不可复制/移动**：上述上下文均由框架构造并按引用借用，不能复制、移动或在请求结束后使用。
@@ -2247,7 +2247,7 @@ ruvia::task<void> bundle(ruvia::stream_context& stream, ruvia::shared_bytes titl
 | --- | --- |
 | `context_request request() const& noexcept RUVIA_LIFETIMEBOUND` | 纯只读请求元数据门面（`const&& = delete`） |
 | `context_body body() & noexcept RUVIA_LIFETIMEBOUND` | 请求体流、缓冲读取、multipart 与 trailers 门面（`&& = delete`） |
-| `context_response response() & noexcept RUVIA_LIFETIMEBOUND` | 响应选择、编辑、文件与错误门面（`&& = delete`；`stream_context::response()` 返回 `stream_context_response`） |
+| `context_response<context> response() & noexcept RUVIA_LIFETIMEBOUND` | 响应选择、编辑、文件与错误门面（`&& = delete`；`stream_context::response()` 返回 `context_response<stream_context>`） |
 | `http_context_transport transport() & noexcept RUVIA_LIFETIMEBOUND` | 连接元数据、1xx 临时响应、HTTP/2 Push、通告与中断门面（`&& = delete`） |
 | `const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND` | 本请求借用的 worker 句柄（`const&& = delete`） |
 | `::ruvia::stop_token stop_token() const noexcept` | 观察 worker 关闭、业务期限到期、子请求取消与流式响应客户端离开；`http_client()`、`db()`、`redis()`、`run_blocking()` 自动绑定 |
@@ -2272,7 +2272,15 @@ ruvia::task<void> bundle(ruvia::stream_context& stream, ruvia::shared_bytes titl
 | `multipart_reader multipart_stream() const` | 边到达边解析 `stream()` 的 multipart；不解码内容编码（有编码回 415，非法 Content-Encoding 回 400） |
 | `const http_header_block& trailers() const noexcept`<br>`std::optional<std::string_view> trailer(std::string_view name) const noexcept`<br>`http_unique_field_lookup unique_trailer(std::string_view name) const noexcept` | 正文读至 EOF 后的完整 trailer 字段块及按名/唯一查找 |
 
-**`class context_response`**（由 `c.response()` 返回）与 **`class stream_context_response final : public context_response`**（由 `stream_context::response()` 返回）：
+**`template <typename host_type> class context_response final`**：用 `auto out = c.response()` 取得借用分面。`context` 与 `buffered_context` 返回 `context_response<context>`，`stream_context` 返回 `context_response<stream_context>`，[原始请求回调](#api-request-stream-h)返回 `context_response<request_stream>`。三者不能互转，权限由宿主类型决定：
+
+| 宿主 | 可替换、编辑和查看缓冲响应，调用未命中处理器 | 可直接发送和流式写出 |
+| --- | --- | --- |
+| `context` / `buffered_context` | 是 | 否 |
+| `stream_context` | 是 | 是 |
+| `request_stream` | 否，只能选择一次 | 是 |
+
+`file()`、`static_file()`、`invoke_error()` 和 `respond_error()` 在返回冷任务前保存所需输入。任务属于发起操作的请求上下文或原始回调；对应作用域结束后再启动抛 `std::logic_error`。以下按路由上下文说明，原始回调的错误处理规则见 [9.1.2](#api-request-stream-h)。
 
 | 声明 | 说明 |
 | --- | --- |
@@ -2285,11 +2293,11 @@ ruvia::task<void> bundle(ruvia::stream_context& stream, ruvia::shared_bytes titl
 | `task<http_response> static_file(const static_root_snapshot& root, static_file_response_options options, response_options head = {}) const`（`const static_root_snapshot&& = delete`） | 从静态目录快照构造响应（空 `root` 同步抛 `std::logic_error`） |
 | `task<http_response> invoke_error(http_status_code status \| http_error_view info, response_options extra = {}) const` | 经匹配作用域/全局 `on_error` 处理器构造并返回独立错误 `http_response`（不改写当前已选响应） |
 | `task<void> respond_error(http_status_code status \| http_error_view info, response_options extra = {}) const` | 经匹配 `on_error` 格式化错误并保存为当前上下文响应 |
-| `task<http_response> invoke_not_found() const` | 调用当前匹配的未命中处理器生成响应 |
-| `task<response_send_result> send(http_response&& response, operation_options operation = {}) const` | 仅 `stream_context_response`：提交并等待完整响应本地写出 |
-| `task<response_send_result> send_file(file_response_options options, response_options head = {}, operation_options operation = {}) const` | 仅 `stream_context_response`：按 `file()` 规则打开文件并等待完整写出 |
-| `response_send_progress send_progress() const noexcept` | 仅 `stream_context_response`：取当前发送进度快照 |
-| `response_stream_head stream(response_options head = {}) const`<br>`response_stream_head stream_text(response_options head = {}) const`<br>`sse_head stream_sse(response_options head = {}) const` | 仅 `stream_context_response`：暂存流式响应或 SSE 响应头（[`streaming.h`](#api-streaming-h)） |
+| `task<http_response> invoke_not_found() const` | 任务启动后调用匹配的未命中处理器，未配置时生成默认 `404`；处理器可直接返回 `c.response().file(...)` 等任务 |
+| `task<response_send_result> send(http_response&& response, operation_options operation = {}) const` | 流式宿主：提交并等待完整响应本地写出 |
+| `task<response_send_result> send_file(file_response_options options, response_options head = {}, operation_options operation = {}) const` | 流式宿主：按 `file()` 规则打开文件并等待完整写出 |
+| `response_send_progress send_progress() const noexcept` | 流式宿主：取当前发送进度快照 |
+| `response_stream_head stream(response_options head = {}) const`<br>`response_stream_head stream_text(response_options head = {}) const`<br>`sse_head stream_sse(response_options head = {}) const` | 流式宿主：暂存流式响应或 SSE 响应头（[`streaming.h`](#api-streaming-h)） |
 
 **`class context_transport`** 与 **`class http_context_transport final : public context_transport`**（由 `c.transport()` / `upgraded_context::transport()` / `request_stream::transport()` 返回）：
 
@@ -2357,7 +2365,7 @@ ruvia::task<void> bundle(ruvia::stream_context& stream, ruvia::shared_bytes titl
 
 | 输入 | 规范化结果 |
 | --- | --- |
-| `status` 不是 4xx/5xx | `500` |
+| `status` 不是 4xx/5xx | 抛 `std::invalid_argument` |
 | `status_text` 为空或不是合法头值 | 状态的标准原因短语；扩展状态无原因短语时为 `"HTTP Error"` |
 | `code` 为空 | `default_error_code(status)` |
 | `message` 为空 | 规范化后的 `status_text` |
@@ -2907,11 +2915,12 @@ ruvia::task<ruvia::http_response> login(ruvia::buffered_context& c) {
 - **宿主表示策略**：`server_config::cors_` 与 `compression_` 同样作用于回调选择的每个响应。
 - **跳过的应用层**：路由、中间件、`static_root`、限流与 `on_error` 不自动参与；回调可显式 `co_await router::dispatch(stream)` 应用自己冻结的路由与中间件（见 [`"ruvia/router.h"`](#api-router-h)）。
 - **寿命**：对象由服务器拥有，不可复制或移动；只在回调任务运行期间有效，所有成员在该回调的 worker 上执行。多个 worker 可能共享同一回调目标（`application`）；`http_server_group` 为每个 worker 构建一个目标。
-- **四分面与共用成员**：与 `context` 对称，提供 `request()`（只读 `const http_request&`）、`body()`（`request_stream_body`：`stream()` / `state()` / `multipart_stream()` / `trailers()` / `trailer()` / `unique_trailer()`）、`response()`（`request_stream_response`：`set()` / `overrides()` / `committed()` / `file()` / `static_file()` / `invoke_error()` / `respond_error()` / `send()` / `send_file()` / `send_progress()` / `stream()` / `stream_text()` / `stream_sse()`）与 `transport()`（`http_context_transport`）；通过 [`worker_services_access`](#api-worker-services-h) 访问 worker 状态、`run_blocking`、`env()`、`http_client()`；数据层通过自由函数 `ruvia::db(stream)` 与 `ruvia::redis(stream)` 取执行器。
+- **四分面与共用成员**：与 `context` 对称，提供 `request()`（只读 `const http_request&`）、`body()`（`request_stream_body`）、`response()`（`context_response<request_stream>`）与 `transport()`（`http_context_transport`）；通过 [`worker_services_access`](#api-worker-services-h) 访问 worker 状态、`run_blocking`、`env()`、`http_client()`；数据层通过自由函数 `ruvia::db(stream)` 与 `ruvia::redis(stream)` 取执行器。
 
 #### 9.1.2 使用指引
 
-- **选择且只选择一次**：回调必须在 `response().set(...)`、`response().send(...)` / `send_file(...)`、`response().stream().commit()` / `finish()`、`accept_tunnel()`、`accept_websocket()`、终结性的 `reset_stream()` / `transport().abort()` 中选择一种；重复选择抛 `std::logic_error`。`response().set(...)` 在回调返回后发送；[`send()` / `send_file()`](#api-response-send-h) 在回调内等待本地写出。
+- **选择且只选择一次**：回调必须在 `response().set(...)` / `co_await response().respond_error(...)`、`response().send(...)` / `send_file(...)`、`response().stream().commit()` / `finish()`、`accept_tunnel()`、`accept_websocket()`、终结性的 `reset_stream()` / `transport().abort()` 中选择一种。缓冲响应在回调返回后发送；[`send()` / `send_file()`](#api-response-send-h) 在回调内等待本地写出。创建冷任务不预留选择权；已有响应后再启动选择操作抛 `std::logic_error`，不会覆盖已选响应。
+- **错误响应**：`co_await stream.response().invoke_error(info, extra)` 只生成独立的 `http_response`；`co_await stream.response().respond_error(info, extra)` 还会选定该响应。两者及文件操作的错误都使用框架默认表示，不调用宿主的 `on_error`。即使原始回调创建的任务在 `router::dispatch(stream)` 期间启动也是如此；只有路由上下文发起的操作使用匹配的路由错误处理器。
 - **未选择**：回调正常返回而未选择响应时回 `500`；已提交但未 `finish()` 的响应流在返回后被正常结束。
 - **失败归属**：线面提交前，回调失败用框架错误回答替换所选响应并释放其文件/正文资源；线面提交后，回调异常中止该流（HTTP/1 为整条连接）并上报到 `connection_failure_`。
 - **隧道拒绝**：拒绝隧道请求时使用同一个 `response().stream()` writer 作答；成功的 CONNECT 2xx 或 `101` 只能经 `accept_tunnel()` 发送。
@@ -2959,7 +2968,7 @@ ruvia::task<void> proxy(ruvia::request_stream& stream) {
 | `content_length_` | `std::optional<std::uint64_t>` | `{}` | 已声明的正文长度 |
 | `initial_end_stream_` | `std::optional<bool>` | `{}` | HTTP/2 为初始 HEADERS 的 END_STREAM，HTTP/3 为初始 HEADERS 随 FIN 结束流；HTTP/1 与服务器合成的 push 请求为 `nullopt` |
 
-#### 9.1.4 `class request_stream final`（及分面 `request_stream_body`、`request_stream_response`）
+#### 9.1.4 `class request_stream final`（及分面 `request_stream_body`、`context_response<request_stream>`）
 
 基类：`worker_services_access<request_stream>`。
 
@@ -2968,7 +2977,7 @@ ruvia::task<void> proxy(ruvia::request_stream& stream) {
 | `request_stream(const request_stream&) = delete` / `operator=(const request_stream&) = delete`<br>`request_stream(request_stream&&) = delete` / `operator=(request_stream&&) = delete` | 禁止复制或移动：对象由服务器拥有、地址固定 |
 | `const http_request& request() const& noexcept RUVIA_LIFETIMEBOUND` | 方法、目标与首部字段（[`http_request`](ruvia-http.md#api-http-request-h)；`const&& = delete`）；正文经 `body().stream()` 读取 |
 | `request_stream_body body() & noexcept RUVIA_LIFETIMEBOUND` | 请求体分面（`&& = delete`）：`stream()`（拉式 `body_reader&`，首次读发 `100 Continue`，隧道请求抛 `std::logic_error`）、`state()`（`request_body_state`）、`multipart_stream()`、`trailers()` / `trailer()` / `unique_trailer()` |
-| `request_stream_response response() & noexcept RUVIA_LIFETIMEBOUND` | 响应分面（`&& = delete`）：`set(http_response&&)`、`overrides()`、`committed()`、`file()`、`static_file()`、`invoke_error()`、`respond_error()`、`send()`、`send_file()`、`send_progress()`、`stream()`、`stream_text()`、`stream_sse()` |
+| `context_response<request_stream> response() & noexcept RUVIA_LIFETIMEBOUND` | 响应分面（`&& = delete`）：`set(http_response&&)`、`overrides()`、`committed()`、`file()`、`static_file()`、`invoke_error()`、`respond_error()`、`send()`、`send_file()`、`send_progress()`、`stream()`、`stream_text()`、`stream_sse()`；不提供 `edit()`、`current()` 或 `invoke_not_found()` |
 | `http_context_transport transport() & noexcept RUVIA_LIFETIMEBOUND` | 传输分面（`&& = delete`）：`connection()`、`connection_state()`、`early_data()`、`abort()`、`inform()`、`push()`、`advertise_origins()`、`advertise_alternative_service()` |
 | `const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND` / `stop_token()` / `worker_stop_token()` | 所属 worker 句柄与取消令牌（`worker() const&& = delete`） |
 | `void reset_stream() &` | 终结当前请求：HTTP/2 以 `CANCEL`、HTTP/3 以 `H3_REQUEST_CANCELLED` 只重置本流，HTTP/1 关闭连接；之后正常返回不再自动生成响应，后续异常仍上报 |
@@ -3051,7 +3060,7 @@ ruvia::task<void> stream_events(ruvia::stream_context& c) {
 
 #### 9.2.4 流头：`response_stream_head` 与 `sse_head`
 
-从 `stream_context` 或 `request_stream` 取得。头和写入器都只能移动构造，不可复制、赋值或自行构造。提交前可多次暂存选项，但所有头都指向同一响应，只有一次提交能成功。已有头创建的冷任务延迟到其他提交之后启动，同样抛 `std::logic_error`。
+从 `stream_context` 或 `request_stream` 取得。头和写入器都只能移动构造，不可复制、赋值或自行构造。选择响应前可多次暂存选项，但所有头都指向同一响应，只有一次提交能成功。选定缓冲响应或已提交后，再暂存流头、启动旧头的 `commit()` / `finish()` 或完整发送任务均抛 `std::logic_error`，不改变先前响应。
 
 | 声明 | 说明 |
 | --- | --- |

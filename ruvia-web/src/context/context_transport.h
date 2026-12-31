@@ -82,6 +82,7 @@ public:
         operation_scope_(worker_value) {}
 
     [[nodiscard]] bool committed() const noexcept;
+    void require_unselected() const;
     [[nodiscard]] bool aborted() const noexcept {
         return aborted_(target_);
     }
@@ -117,7 +118,6 @@ private:
         context_ = nullptr;
     }
 
-    void require_uncommitted() const;
     void* target_;
     operation_abort_source& interrupts_;
     const http_response_tail& tail_;

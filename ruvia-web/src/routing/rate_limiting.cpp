@@ -387,10 +387,11 @@ http_error_view rate_limit_rejection_error() noexcept {
 }
 
 task<void> respond_rate_limit_rejected(context& context_value, rate_limit_decision decision) {
-    const bool handler_succeeded = co_await context_access::respond_error_outcome(context_value, rate_limit_rejection_error());
-    if (handler_succeeded && context_access::has_response(context_value)) {
-        apply_rate_limit_headers(context_access::response(context_value), decision);
+    auto outcome = co_await invoke_error_handler_outcome(context_value, rate_limit_rejection_error(), response_builder(context_value).error_handler());
+    if (!outcome.handler_failed_) {
+        apply_rate_limit_headers(outcome.response_, decision);
     }
+    context_value.response().set(std::move(outcome.response_));
 }
 
 }  // namespace ruvia::detail

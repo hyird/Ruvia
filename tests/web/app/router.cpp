@@ -1,5 +1,6 @@
 #include <charconv>
 #include <concepts>
+#include <optional>
 #include <utility>
 
 #include "request_stream_fixture.h"
@@ -115,12 +116,32 @@ ruvia::task<void> run_dispatch_and_client_aliases(asio::io_context& io, const ru
     ruvia::http_client first(loop, {.base_url_ = origin, .versions_ = {.http2_ = false}}), second(loop, {.base_url_ = origin, .versions_ = {.http2_ = false}});
     ruvia::router routes(loop.worker());
     unsigned errors = 0, single_shot = 0, conn_failures = 0;
+    std::optional<ruvia::task<ruvia::http_response>> raw_file;
     routes.install(ruvia::bind_client(first, "one")).install(ruvia::bind_client(second, "two")).install(ruvia::bind_client(first));
     EXPECT_THROW(routes.install(ruvia::bind_client(second, "one")), std::invalid_argument);
     EXPECT_THROW(routes.install(ruvia::bind_client(first, "")), std::invalid_argument);
     routes.use_at<scoped_header>({.prefix_ = "/api"}).use<unmatched_header>().on_error([&](ruvia::context&, ruvia::http_error_view e) -> ruvia::task<ruvia::http_response> {
         ++errors;
+        if (e.code() == "nested_failure") {
+            throw ruvia::http_protocol_error(ruvia::http_status::conflict, ruvia::static_text{"conflict"}, "replacement");
+        }
         co_return ruvia::response::text("router error", {.status_ = e.status()});
+    });
+    routes.on_not_found_at({.prefix_ = "/nested", .handler_ = [](ruvia::context& c) {
+        return c.response().file({.path_ = ""});
+    }});
+    routes.get("/nested/file", [&raw_file](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+        // Starting the callback's file task inside the router must not grant
+        // it the router's error handler. The not-found handler's own file does use it.
+        const auto raw = co_await std::move(raw_file.value());
+        EXPECT_EQ(raw.status(), ruvia::http_status::not_found);
+        EXPECT_EQ(raw.header("content-type"), "application/problem+json");
+        co_return co_await c.response().invoke_not_found();
+    });
+    routes.get("/nested/recovery", [](ruvia::stream_context& c) -> ruvia::task<void> {
+        c.response().set(ruvia::response::text("discarded"));
+        const std::array headers{ruvia::http_header_view{"x-original", "discarded"}};
+        co_await c.response().respond_error({.status_ = ruvia::http_status::unsupported_media_type, .code_ = "nested_failure", .accepted_codings_ = "gzip"}, {.headers_ = headers});
     });
     routes.add("GET", "/api/:id", &parameter);
     struct literal_route final {
@@ -205,6 +226,9 @@ ruvia::task<void> run_dispatch_and_client_aliases(asio::io_context& io, const ru
     EXPECT_FALSE(called);
 
     ruvia::http_server server(loop, {.request_stream_ = [&](ruvia::request_stream& s) -> ruvia::task<void> {
+        if (s.request().path() == "/nested/file") {
+            raw_file.emplace(s.response().file({.path_ = ""}));
+        }
         co_await routes.dispatch(s);
         if (s.request().path() == "/outer-body") {
             EXPECT_EQ(co_await read_all_text(s.body().stream()), "four");
@@ -236,6 +260,12 @@ ruvia::task<void> run_dispatch_and_client_aliases(asio::io_context& io, const ru
             auto over = unwrap_client(co_await first.executor().post(path).body("large").send());
             EXPECT_TRUE(over.status() == ruvia::http_status::content_too_large && co_await read_response_text(over) == "router error");
         }
+        co_await check(first, "GET", "/nested/file", ruvia::http_status::not_found, "router error");
+        auto recovery = unwrap_client(co_await first.executor().get("/nested/recovery").send());
+        EXPECT_EQ(recovery.status(), ruvia::http_status::conflict);
+        EXPECT_FALSE(recovery.header("x-original").has_value());
+        EXPECT_FALSE(recovery.header("accept-encoding").has_value());
+        EXPECT_NE((co_await read_response_text(recovery)).find(R"("detail":"replacement")"), std::string::npos);
         auto outer = unwrap_client(co_await first.executor().post("/outer-body").body("four").send());
         EXPECT_EQ(co_await read_response_text(outer), "left for the outer handler");
         auto misuse = unwrap_client(co_await first.executor().get("/api/twice").send());

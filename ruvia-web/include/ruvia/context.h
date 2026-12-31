@@ -153,63 +153,77 @@ private:
         context_transport(owner) {}
 };
 
-// Response selection, editing, override policies, files, and error/not-found
-// formatting facet returned by `context::response()` / `buffered_context::response()`.
-class context_response {
+// The host grants two independent capabilities: route post-processing and
+// streaming output. A router borrowing a request never changes either grant.
+template <typename host_type>
+class context_response final {
+    static_assert(std::is_same_v<host_type, context> || std::is_same_v<host_type, stream_context> || std::is_same_v<host_type, request_stream>);
+    static constexpr bool routed = !std::is_same_v<host_type, request_stream>;
+    static constexpr bool streaming = !std::is_same_v<host_type, context>;
+
 public:
-    // 将独立响应移入 context；替换丢弃旧响应全部字段。
-    // next() 在 set() 后启动是控制流错误；已提交后不得替换。
+    // 路由可在提交前替换缓冲响应；原始请求回调只能选择一次。
     void set(http_response&& response) const;
 
-    // 明确后处理已 set() 的缓冲响应；尚无响应或已提交时修改抛 logic_error。
-    [[nodiscard]] context_response_editor edit() const noexcept {
+    [[nodiscard]] context_response_editor edit() const noexcept
+        requires routed
+    {
         return context_response_editor(*owner_, context_response_editor::target_type::selected);
     }
 
-    // 显式跨替换策略，只在最终交付/stream commit/升级握手时应用一次，也覆盖错误响应。
+    // 跨替换策略只在最终交付、流提交或升级握手时应用一次。
     [[nodiscard]] context_response_editor overrides() const noexcept {
-        return context_response_editor(*owner_, context_response_editor::target_type::policy);
+        using target = context_response_editor::target_type;
+        return context_response_editor(exchange(), routed ? target::policy : target::request_stream_policy);
     }
 
-    // 只读观察已选择的缓冲响应（不包含尚待应用的 overrides）；没有响应则为 nullptr。
-    [[nodiscard]] const http_response* current() const noexcept;
+    [[nodiscard]] const http_response* current() const noexcept
+        requires routed;
     [[nodiscard]] bool committed() const noexcept;
 
     [[nodiscard]] task<http_response> file(file_response_options options, response_options head = {}) const;
     [[nodiscard]] task<http_response> static_file(const static_root_snapshot& root, static_file_response_options options, response_options head = {}) const;
     task<http_response> static_file(const static_root_snapshot&&, static_file_response_options, response_options = {}) const = delete;
 
-    [[nodiscard]] task<http_response> invoke_error(http_status_code status, response_options extra = {}) const;
+    [[nodiscard]] task<http_response> invoke_error(http_status_code status, response_options extra = {}) const {
+        return invoke_error(http_error_view{.status_ = status}, extra);
+    }
     [[nodiscard]] task<http_response> invoke_error(http_error_view info, response_options extra = {}) const;
-    [[nodiscard]] task<void> respond_error(http_status_code status, response_options extra = {}) const;
+    [[nodiscard]] task<void> respond_error(http_status_code status, response_options extra = {}) const {
+        return respond_error(http_error_view{.status_ = status}, extra);
+    }
     [[nodiscard]] task<void> respond_error(http_error_view info, response_options extra = {}) const;
-    [[nodiscard]] task<http_response> invoke_not_found() const;
+    [[nodiscard]] task<http_response> invoke_not_found() const
+        requires routed;
 
-protected:
-    friend class context;
-
-    explicit context_response(context& owner) noexcept :
-        owner_(&owner) {}
-
-    context* owner_;
-};
-
-// Streaming response facet returned by `stream_context::response()`, adding
-// direct send, streamed body, and SSE commitment operations.
-class stream_context_response final : public context_response {
-public:
-    [[nodiscard]] task<response_send_result> send(http_response&& response, operation_options operation = {}) const;
-    [[nodiscard]] task<response_send_result> send_file(file_response_options options, response_options head = {}, operation_options operation = {}) const;
-    [[nodiscard]] response_send_progress send_progress() const noexcept;
-    [[nodiscard]] response_stream_head stream(response_options head = {}) const;
-    [[nodiscard]] response_stream_head stream_text(response_options head = {}) const;
-    [[nodiscard]] sse_head stream_sse(response_options head = {}) const;
+    [[nodiscard]] task<response_send_result> send(http_response&& response, operation_options operation = {}) const
+        requires streaming;
+    [[nodiscard]] task<response_send_result> send_file(file_response_options options, response_options head = {}, operation_options operation = {}) const
+        requires streaming;
+    [[nodiscard]] response_send_progress send_progress() const noexcept
+        requires streaming;
+    [[nodiscard]] response_stream_head stream(response_options head = {}) const
+        requires streaming;
+    [[nodiscard]] response_stream_head stream_text(response_options head = {}) const
+        requires streaming;
+    [[nodiscard]] sse_head stream_sse(response_options head = {}) const
+        requires streaming;
 
 private:
-    friend class stream_context;
+    friend host_type;
 
-    explicit stream_context_response(context& owner) noexcept :
-        context_response(owner) {}
+    explicit context_response(host_type& owner) noexcept :
+        owner_(&owner) {}
+
+    [[nodiscard]] context& exchange() const noexcept {
+        if constexpr (routed) {
+            return *owner_;
+        } else {
+            return owner_->context_;
+        }
+    }
+
+    host_type* owner_;
 };
 
 // Request dispatch context split into orthogonal facets:
@@ -227,11 +241,10 @@ private:
     friend class context_body;
     friend class context_transport;
     friend class http_context_transport;
+    template <typename>
     friend class context_response;
-    friend class stream_context_response;
     friend class request_stream;
     friend class request_stream_body;
-    friend class request_stream_response;
     friend class upgraded_context;
     friend class context_response_editor;
     friend class http_client_response;
@@ -264,10 +277,10 @@ public:
     }
     context_body body() && = delete;
 
-    [[nodiscard]] context_response response() & noexcept RUVIA_LIFETIMEBOUND {
-        return context_response(*this);
+    [[nodiscard]] context_response<context> response() & noexcept RUVIA_LIFETIMEBOUND {
+        return context_response<context>(*this);
     }
-    context_response response() && = delete;
+    context_response<context> response() && = delete;
 
     [[nodiscard]] http_context_transport transport() & noexcept RUVIA_LIFETIMEBOUND {
         return http_context_transport(*this);
@@ -300,7 +313,6 @@ private:
     [[nodiscard]] detail::response_stream_channel& stage_stream_head(const response_options& head);
     void set_response_checked(http_response&& response);
 
-    [[nodiscard]] task<http_response> not_found_task();
     [[nodiscard]] task<dispatch_response> dispatch_task(std::string method, std::string target, outbound_bytes body, detail::http_field_snapshot headers, operation_options options);
 
     [[nodiscard]] detail::context_services& runtime_services() noexcept;
@@ -330,10 +342,10 @@ class buffered_context final : public context {
 
 class stream_context final : public context {
 public:
-    [[nodiscard]] stream_context_response response() & noexcept RUVIA_LIFETIMEBOUND {
-        return stream_context_response(*this);
+    [[nodiscard]] context_response<stream_context> response() & noexcept RUVIA_LIFETIMEBOUND {
+        return context_response<stream_context>(*this);
     }
-    stream_context_response response() && = delete;
+    context_response<stream_context> response() && = delete;
 
 private:
     friend class detail::context_request_storage;
