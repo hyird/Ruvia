@@ -36,11 +36,8 @@
 
 namespace ruvia {
 
-class http3_quic_connection;
-
 namespace detail {
-class http_c_library_memory;
-struct http3_engine_options;
+struct http3_transport_access;
 }  // namespace detail
 
 enum class http3_transport_status : std::uint8_t {
@@ -381,21 +378,14 @@ public:
     [[nodiscard]] std::size_t live_native_memory_bytes() const noexcept;
 
 private:
-    friend class http3_quic_connection;
+    friend struct detail::http3_transport_access;
     friend struct detail::http_multiplex_progress_access;
     friend class detail::http_stream_submission<http3_connection>;
     [[nodiscard]] http_data_submit_result submit_data_owned(http_stream_id stream_id, outbound_bytes&& bytes, http_stream_end end_stream);
     [[nodiscard]] http_data_submit_result submit_data_impl(http_stream_id stream_id, byte_view bytes, outbound_bytes* owned_bytes, http_stream_end end_stream);
-    void begin_packet_input() noexcept;
-    void end_packet_input() noexcept;
-    void mark_early_data(http_stream_id stream_id);
-    void mark_progress_wake_all() noexcept;
-    [[nodiscard]] bool can_send_datagram(http_stream_id stream_id) const noexcept;
-    void remember_peer_settings(http3_wire_settings settings) noexcept;
     [[nodiscard]] bool events_pending() const noexcept;
-    void rethrow_if_failed();
     class impl;
-    http3_connection(const detail::http3_engine_options& options, const http3_codec_options& codec, detail::http_c_library_memory* shared_memory = nullptr);
+    explicit http3_connection(std::unique_ptr<impl> connection) noexcept;
     std::unique_ptr<impl> impl_;
 };
 

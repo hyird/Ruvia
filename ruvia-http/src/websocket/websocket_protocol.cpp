@@ -742,8 +742,8 @@ websocket_frame_submit_status websocket_protocol::submit_frame(websocket_opcode 
     return impl_->submit_frame(opcode, payload_value, options, detail::websocket_payload_storage::copy);
 }
 
-websocket_frame_submit_status websocket_protocol::submit_frame(websocket_opcode opcode, websocket_borrowed_payload payload_value, websocket_frame_options options) {
-    return impl_->submit_frame(opcode, payload_value.text(), options, detail::websocket_payload_storage::borrow);
+websocket_frame_submit_status websocket_protocol::submit_borrowed_frame(websocket_opcode opcode, borrowed_text payload_value, websocket_frame_options options) {
+    return impl_->submit_frame(opcode, payload_value.view(), options, detail::websocket_payload_storage::borrow);
 }
 
 websocket_close_submit_status websocket_protocol::submit_close(websocket_close_code code, std::string_view reason) {

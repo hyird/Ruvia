@@ -10,11 +10,11 @@
 #include "client/exchange/http_client_multiplexed.h"
 #include "client/http3/http3_client_connection.h"
 #include "client/pool/http_client_idle_lru.h"
-#include "ruvia/detail/http3_quic_output_access.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_priority.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/task.h"
+#include "transport/quic/http3_quic_connection.h"
 
 namespace ruvia {
 class http3_datagram_event;

@@ -21,7 +21,6 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http3_connection.h"
-#include "ruvia/http3_quic_connection.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_request.h"
@@ -42,8 +41,6 @@ template <typename bytes_type>
 constexpr bool can_read_http3_stream = requires(ruvia::http3_connection& c, bytes_type&& b) { c.read_stream(0, std::forward<bytes_type>(b), ruvia::http_stream_end::keep_open, 0); };
 template <typename bytes_type>
 constexpr bool can_read_http3_datagram = requires(ruvia::http3_connection& c, bytes_type&& b) { c.read_datagram(std::forward<bytes_type>(b)); };
-template <typename bytes_type>
-constexpr bool can_decode_quic_initial = requires(bytes_type&& b) { ruvia::decode_quic_initial_packet(std::forward<bytes_type>(b)); };
 
 // Received DATA credit is linear.
 static_assert(!std::is_copy_constructible_v<ruvia::http_received_data_credit> && !std::is_copy_assignable_v<ruvia::http_received_data_credit>);
@@ -66,9 +63,6 @@ static_assert(![]<typename T = ruvia::http3_connection> {
 static_assert(![]<typename T = ruvia::http3_connection> {
     return requires(T& c) { c.read_datagram({std::byte{1}, std::byte{2}}); };
 }());
-
-static_assert(can_decode_quic_initial<ruvia::byte_view> && can_decode_quic_initial<std::vector<std::byte>&> && can_decode_quic_initial<const std::array<std::byte, 1200>&>);
-static_assert(!can_decode_quic_initial<std::vector<std::byte>> && !can_decode_quic_initial<const std::vector<std::byte>> && !can_decode_quic_initial<std::initializer_list<std::byte>>);
 
 constexpr auto reserved_error = static_cast<ruvia::http3_error_code>(0x1f * 7 + 0x21);
 

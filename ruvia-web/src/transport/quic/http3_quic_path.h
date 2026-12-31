@@ -5,8 +5,8 @@
 
 #include <ngtcp2/ngtcp2.h>
 
-#include "ruvia/http3_quic_connection.h"
 #include "ruvia/quic_types.h"
+#include "transport/quic/http3_quic_connection.h"
 
 namespace ruvia::detail {
 

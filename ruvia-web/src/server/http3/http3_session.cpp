@@ -24,9 +24,7 @@
 #include "context/context_access.h"
 #include "context/response_coding_policy.h"
 #include "file/response_file.h"
-#include "ruvia/detail/http3_quic_output_access.h"
 #include "ruvia/detail/http_multiplexed_stream_access.h"
-#include "ruvia/http3_quic_connection.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
@@ -41,6 +39,7 @@
 #include "server/multiplexed/multiplexed_session_dispatch.h"
 #include "server/multiplexed/multiplexed_stream_state.h"
 #include "server/server_options.h"
+#include "transport/quic/http3_quic_connection.h"
 #include "transport/tls/tls.h"
 #include "transport/tls/tls_server.h"
 

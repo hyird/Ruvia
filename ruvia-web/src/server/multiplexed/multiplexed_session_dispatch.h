@@ -92,7 +92,13 @@ void expire_multiplexed_stream_deadlines(stream_table_type& streams, std::int64_
 // have opened since the last pass, then clears the codec's progress set.
 template <typename codec_type, typename stream_table_type>
 void wake_multiplexed_output_waiters(codec_type& codec, stream_table_type& streams, bool force_wake_all = false) noexcept {
-    const auto progress = http_multiplex_progress_access::peek(codec);
+    const auto progress = [&]() noexcept {
+        if constexpr (requires { codec.peek_progress(); }) {
+            return codec.peek_progress();
+        } else {
+            return http_multiplex_progress_access::peek(codec);
+        }
+    }();
     if (force_wake_all || progress.wake_all_) {
         streams.for_each([](auto& stream) noexcept {
             stream.wake_output_waiter();
@@ -104,7 +110,11 @@ void wake_multiplexed_output_waiters(codec_type& codec, stream_table_type& strea
             }
         }
     }
-    http_multiplex_progress_access::clear(codec);
+    if constexpr (requires { codec.clear_progress(); }) {
+        codec.clear_progress();
+    } else {
+        http_multiplex_progress_access::clear(codec);
+    }
 }
 
 // The dispatch frame owns both the stream binding and its signal. A streaming

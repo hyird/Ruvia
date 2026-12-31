@@ -140,8 +140,41 @@ private:
     std::vector<http_header> headers_;
 };
 
+struct test_deflate_pool final {
+    std::array<std::unique_ptr<websocket_deflate_encoder>, 80> encoders_{};
+    std::unique_ptr<websocket_deflate_decoder> decoder_{};
+
+    [[nodiscard]] static std::size_t index(websocket_deflate_message_options o) noexcept {
+        return static_cast<std::size_t>((o.window_bits_ - 8) * 10 + o.compression_level_);
+    }
+
+    [[nodiscard]] websocket_deflate_codec_provider provider() noexcept {
+        return {
+            .acquire_encoder_ = [](void* ctx, websocket_deflate_message_options o) noexcept {
+            return std::move(static_cast<test_deflate_pool*>(ctx)->encoders_[index(o)]);
+        },
+            .release_encoder_ = [](void* ctx, std::unique_ptr<websocket_deflate_encoder> enc) noexcept {
+            auto& slot = static_cast<test_deflate_pool*>(ctx)->encoders_[index(enc->options())];
+            if (!slot) {
+                slot = std::move(enc);
+            }
+        },
+            .acquire_decoder_ = [](void* ctx) noexcept {
+            return std::move(static_cast<test_deflate_pool*>(ctx)->decoder_);
+        },
+            .release_decoder_ = [](void* ctx, std::unique_ptr<websocket_deflate_decoder> dec) noexcept {
+            auto& slot = static_cast<test_deflate_pool*>(ctx)->decoder_;
+            if (!slot) {
+                slot = std::move(dec);
+            }
+        },
+            .context_ = this,
+        };
+    }
+};
+
 struct server_endpoint final {
-    explicit server_endpoint(websocket_compression comp, websocket_deflate_codecs* shared = nullptr) :
+    explicit server_endpoint(websocket_compression comp, websocket_deflate_codec_provider shared = {}) :
         protocol_(input_, {.receive_message_limit_ = protocol_byte_limit::unlimited(), .send_message_limit_ = protocol_byte_limit::unlimited(), .compression_ = comp, .shared_deflate_ = shared}) {}
     http_io_buffer input_;
     websocket_protocol protocol_;
@@ -516,7 +549,7 @@ TEST(Ruvia, ws_close_code_validation_and_role_rules) {
 }
 
 TEST(Ruvia, ws_rfc7692_negotiated_windows_and_interleaved_senders) {
-    websocket_deflate_codecs shared;
+    test_deflate_pool shared;
     const std::string payload(300, 'x');
     for (int srv_win = 8; srv_win <= 15; ++srv_win) {
         const int cli_win = 23 - srv_win;
@@ -525,7 +558,7 @@ TEST(Ruvia, ws_rfc7692_negotiated_windows_and_interleaved_senders) {
         ASSERT_NO_FATAL_FAILURE(negotiate_deflate(offer, {}, neg));
         ASSERT_TRUE(neg.server_comp_.server_max_window_bits_ == srv_win && neg.client_comp_.server_max_window_bits_ == srv_win && neg.client_comp_.client_max_window_bits_ == cli_win);
 
-        server_endpoint server(neg.server_comp_, &shared);
+        server_endpoint server(neg.server_comp_, shared.provider());
         client_endpoint peer(neg.client_comp_);
         const auto xfer = [](auto& s, auto& r, std::string_view text) {
             const std::array frags{""sv, text, ""sv};
@@ -546,7 +579,7 @@ TEST(Ruvia, ws_rfc7692_negotiated_windows_and_interleaved_senders) {
     }
 
     const websocket_compression comp{.enabled_ = true};
-    websocket_protocol first({.compression_ = comp, .shared_deflate_ = &shared}), second({.compression_ = comp, .shared_deflate_ = &shared});
+    websocket_protocol first({.compression_ = comp, .shared_deflate_ = shared.provider()}), second({.compression_ = comp, .shared_deflate_ = shared.provider()});
     const auto prefix = window_probe_prefix(1024), other = std::string(prefix.rbegin(), prefix.rend()), independent = other + other;
     ASSERT_TRUE(first.submit_frame(websocket_opcode::binary, prefix, {.final_ = false}) == websocket_frame_submit_status::accepted && second.submit_frame(websocket_opcode::binary, other, {.final_ = false}) == websocket_frame_submit_status::accepted);
     const auto finish = [&](websocket_protocol& s, const std::string& part) {
@@ -566,7 +599,7 @@ TEST(Ruvia, ws_rfc7692_negotiated_windows_and_interleaved_senders) {
 }
 
 TEST(Ruvia, ws_rfc7692_minimum_send_windows_and_directional_takeover) {
-    websocket_deflate_codecs shared;
+    test_deflate_pool shared;
     for (const bool no_takeover : {false, true}) {
         const client_handshake offer({}, {}, {.compression_ = {.enabled_ = true, .server_no_context_takeover_ = no_takeover, .client_no_context_takeover_ = false, .server_max_window_bits_ = 8}});
         negotiated_pair neg;
@@ -574,7 +607,7 @@ TEST(Ruvia, ws_rfc7692_minimum_send_windows_and_directional_takeover) {
         EXPECT_TRUE(neg.req_wire_.find("server_max_window_bits=8; client_max_window_bits\r\n") != std::string::npos && neg.resp_wire_.find("server_max_window_bits=8\r\n") != std::string::npos && neg.resp_wire_.find("client_max_window_bits") == std::string::npos);
         ASSERT_EQ(neg.client_comp_, (websocket_compression{.enabled_ = true, .server_no_context_takeover_ = no_takeover, .client_no_context_takeover_ = false, .server_max_window_bits_ = 8}));
 
-        server_endpoint server(neg.server_comp_, &shared);
+        server_endpoint server(neg.server_comp_, shared.provider());
         expect_eight_bit_window_output(server.protocol_, websocket_frame_masking::unmasked);
         client_endpoint peer(neg.client_comp_);
         const auto probe = window_probe_prefix(1024);
@@ -601,7 +634,7 @@ TEST(Ruvia, ws_rfc7692_minimum_send_windows_and_directional_takeover) {
         const client_handshake offer({}, {}, {.compression_ = {.enabled_ = true, .server_no_context_takeover_ = !srv_tk, .client_no_context_takeover_ = srv_tk, .server_max_window_bits_ = 10, .client_max_window_bits_ = 11}});
         negotiated_pair neg;
         ASSERT_NO_FATAL_FAILURE(negotiate_deflate(offer, {.deflate_ = {.context_takeover_ = true}}, neg));
-        server_endpoint server(neg.server_comp_, &shared);
+        server_endpoint server(neg.server_comp_, shared.provider());
         client_endpoint peer(neg.client_comp_);
         const auto send_comp = [](auto& s, auto& r, std::string_view text) {
             const auto n = send_checked_frame(s, r, websocket_opcode::text, text, 0xc1);
@@ -615,7 +648,7 @@ TEST(Ruvia, ws_rfc7692_minimum_send_windows_and_directional_takeover) {
             expect_message(r.protocol_, plain);
         };
         const auto send_borrowed = [](auto& s, auto& r, std::string_view text, bool check_ptr) {
-            ASSERT_EQ(s.protocol_.submit_frame(websocket_opcode::text, websocket_borrowed_payload(text)), websocket_frame_submit_status::accepted);
+            ASSERT_EQ(s.protocol_.submit_borrowed_frame(websocket_opcode::text, text), websocket_frame_submit_status::accepted);
             EXPECT_TRUE(!check_ptr || s.protocol_.output_plan().borrowed_payload_text().data() == text.data());
             const auto wire = drain(s.protocol_);
             ASSERT_TRUE(!wire.empty() && static_cast<unsigned char>(wire.front()) == 0x81);

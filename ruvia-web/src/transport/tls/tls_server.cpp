@@ -49,7 +49,7 @@
 #include "transport/tls/tls.h"
 #include "transport/tls/tls_client_hello_wire.h"
 #if defined(RUVIA_ENABLE_HTTP3)
-#include "ruvia/http3_quic_tls.h"
+#include "transport/quic/http3_quic_tls.h"
 #endif
 
 namespace ruvia {

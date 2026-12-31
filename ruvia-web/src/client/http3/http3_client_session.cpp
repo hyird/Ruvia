@@ -33,11 +33,8 @@
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/crypto.h"
-#include "ruvia/detail/http3_quic_output_access.h"
 #include "ruvia/detail/http_multiplexed_stream_access.h"
 #include "ruvia/http3_connection.h"
-#include "ruvia/http3_quic_connection.h"
-#include "ruvia/http3_quic_tls.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_multiplexed_stream.h"
@@ -50,7 +47,9 @@
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_timer.h"
 #include "transport/quic/http3_datagram_queue.h"
+#include "transport/quic/http3_quic_connection.h"
 #include "transport/quic/http3_quic_driver.h"
+#include "transport/quic/http3_quic_tls.h"
 #include "transport/tls/tls.h"
 
 namespace ruvia::detail {
@@ -551,7 +550,7 @@ void http3_client_connection::session::dispatch_http3_progress() noexcept {
         return;
     }
     auto& connection = *quic_;
-    const auto progress = http_multiplex_progress_access::peek(connection);
+    const auto progress = connection.peek_progress();
     if (progress.wake_all_) {
         wake_all_streams();
     } else {
@@ -561,7 +560,7 @@ void http3_client_connection::session::dispatch_http3_progress() noexcept {
             }
         }
     }
-    http_multiplex_progress_access::clear(connection);
+    connection.clear_progress();
 }
 
 void http3_client_connection::session::consume_events() {

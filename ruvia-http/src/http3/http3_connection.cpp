@@ -46,16 +46,16 @@ http3_wire_settings http3_connection::impl::wire_settings() const noexcept {
     };
 }
 
-http3_connection::impl::impl(const detail::http3_engine_options& options, const http3_codec_options& codec, detail::http_c_library_memory* shared_memory, std::size_t origin_bytes) :
+http3_connection::impl::impl(const detail::http3_engine_options& options, const http3_codec_options& codec, std::size_t origin_bytes) :
     role_(options.role_),
     credit_ledger_(detail::http_received_data_target::create(codec.received_data_credit_sink_, codec.received_data_credit_context_)),
-    memory_(shared_memory != nullptr ? shared_memory : &owned_memory_.emplace(codec.memory_)),
-    memory_table_(detail::make_c_library_mem_table<nghttp3_mem>(*memory_)),
+    memory_(codec.memory_),
+    memory_table_(detail::make_c_library_mem_table<nghttp3_mem>(memory_)),
     local_settings_(options.settings_),
     observers_(options.observers_),
     enable_connect_protocol_(options.enable_connect_protocol_),
     own_data_events_(codec.own_data_events_),
-    raw_header_inspector_(role_, local_settings_, observers_, *memory_, memory_table_) {
+    raw_header_inspector_(role_, local_settings_, observers_, memory_, memory_table_) {
     static const nghttp3_callbacks callbacks = [] {
         nghttp3_callbacks value{};
         value.acked_stream_data = acked_stream_data_callback;
@@ -98,8 +98,8 @@ http3_connection::impl::impl(const detail::http3_engine_options& options, const 
     nghttp3_conn* raw_connection = nullptr;
     const int result = role_ == http_connection_role::client ? nghttp3_conn_client_new(&raw_connection, &callbacks, &settings, &memory_table_, this) : nghttp3_conn_server_new(&raw_connection, &callbacks, &settings, &memory_table_, this);
     if (result != 0) {
-        memory_->throw_if_nomem(result, NGHTTP3_ERR_NOMEM);
-        memory_->rethrow_if_failed();
+        memory_.throw_if_nomem(result, NGHTTP3_ERR_NOMEM);
+        memory_.rethrow_if_failed();
         throw std::runtime_error("failed to create nghttp3 connection");
     }
     connection_.reset(raw_connection);
@@ -156,10 +156,10 @@ http_submit_status http3_connection::impl::submit_status_from(int result) noexce
 }
 
 void http3_connection::impl::throw_if_no_memory(int result) {
-    if (result == NGHTTP3_ERR_NOMEM || memory_->failed()) {
+    if (result == NGHTTP3_ERR_NOMEM || memory_.failed()) {
         (void)fail(http3_error_code::internal_error);
-        memory_->throw_if_nomem(result, NGHTTP3_ERR_NOMEM);
-        memory_->rethrow_if_failed();
+        memory_.throw_if_nomem(result, NGHTTP3_ERR_NOMEM);
+        memory_.rethrow_if_failed();
     }
 }
 
@@ -168,9 +168,9 @@ void http3_connection::impl::rethrow_callback_error() {
         (void)fail(http3_error_code::internal_error);
         callback_error_.rethrow_if_failed();
     }
-    if (memory_->failed()) {
+    if (memory_.failed()) {
         (void)fail(http3_error_code::internal_error);
-        memory_->rethrow_if_failed();
+        memory_.rethrow_if_failed();
     }
 }
 
@@ -271,7 +271,7 @@ bool http3_connection::impl::accept_peer_abort(std::int64_t id, stream_state* st
     return role_ != http_connection_role::server || (id & 3) != 0 || reset_budget_.charge_peer_reset();
 }
 
-http3_connection::http3_connection(const detail::http3_engine_options& options, const http3_codec_options& codec, detail::http_c_library_memory* shared_memory) {
+std::unique_ptr<http3_connection::impl> http3_connection::impl::create(const detail::http3_engine_options& options, const http3_codec_options& codec) {
     constexpr auto max_qpack_setting = (std::min)(quic_varint_max, static_cast<std::uint64_t>((std::numeric_limits<std::size_t>::max)()));
     const auto& s = options.settings_;
     if (s.max_field_section_size_ == 0 || s.max_concurrent_streams_ == 0 || s.max_stream_output_bytes_ == 0 || s.max_field_section_size_ > quic_varint_max || s.qpack_max_dtable_capacity_ > max_qpack_setting || s.qpack_blocked_streams_ > max_qpack_setting || !detail::is_valid_http_request_target_policy(s.request_target_policy_)) {
@@ -285,15 +285,18 @@ http3_connection::http3_connection(const detail::http3_engine_options& options, 
         }
         origin_bytes = *size;
     }
-    impl_ = std::make_unique<impl>(options, codec, shared_memory, origin_bytes);
+    return std::make_unique<impl>(options, codec, origin_bytes);
 }
 
+http3_connection::http3_connection(std::unique_ptr<impl> connection) noexcept :
+    impl_(std::move(connection)) {}
+
 http3_connection http3_connection::client(const http3_client_options& options, const http3_codec_options& codec) {
-    return http3_connection(detail::http3_engine_options(options), codec);
+    return http3_connection(impl::create(detail::http3_engine_options(options), codec));
 }
 
 http3_connection http3_connection::server(const http3_server_options& options, const http3_codec_options& codec) {
-    return http3_connection(detail::http3_engine_options(options, options.settings_.max_concurrent_streams_), codec);
+    return http3_connection(impl::create(detail::http3_engine_options(options, options.settings_.max_concurrent_streams_), codec));
 }
 
 http3_connection::~http3_connection() = default;
@@ -396,10 +399,6 @@ std::optional<http3_event> http3_connection::next_event() & {
     return impl_->events_.next(lookup, [](auto&& event) noexcept {
         return http3_event(std::move(event));
     });
-}
-
-void http3_connection::rethrow_if_failed() {
-    impl_->rethrow_callback_error();
 }
 
 http3_transport_result http3_connection::peek_output(std::size_t max_bytes, http3_stream_output& output) {
@@ -665,24 +664,6 @@ std::uint64_t http3_connection::received_stream_progress() const noexcept {
     return impl_->received_stream_progress_;
 }
 
-void http3_connection::mark_early_data(http_stream_id stream_id) {
-    if (const auto native_id = detail::try_http3_stream_id(stream_id)) {
-        impl_->ensure_stream(*native_id).early_data_ = true;
-    }
-}
-
-void http3_connection::mark_progress_wake_all() noexcept {
-    impl_->progress_.mark_wake_all();
-}
-
-bool http3_connection::can_send_datagram(http_stream_id stream_id) const noexcept {
-    return impl_->can_send_datagram(stream_id);
-}
-
-void http3_connection::remember_peer_settings(http3_wire_settings settings) noexcept {
-    impl_->remembered_settings_ = settings;
-}
-
 http3_transport_status http3_connection::close_stream(http_stream_id stream_id, std::optional<http3_error_code> receive_error, std::optional<http3_error_code> send_error) {
     const auto native_id = impl_->transport_stream_id(stream_id);
     if (!native_id) {
@@ -811,16 +792,7 @@ std::optional<http3_error_code> http3_connection::connection_error() const noexc
 }
 
 std::size_t http3_connection::live_native_memory_bytes() const noexcept {
-    return impl_->memory_->live_bytes();
-}
-
-void http3_connection::begin_packet_input() noexcept {
-    impl_->packet_input_ = true;
-    impl_->progress_.clear();
-}
-
-void http3_connection::end_packet_input() noexcept {
-    impl_->packet_input_ = false;
+    return impl_->memory_.live_bytes();
 }
 
 bool http3_connection::events_pending() const noexcept {
@@ -886,6 +858,49 @@ http_multiplex_progress_view http_multiplex_progress_access::peek(const http3_co
 
 void http_multiplex_progress_access::clear(http3_connection& connection) noexcept {
     connection.impl_->progress_.clear();
+}
+
+http3_connection http3_transport_access::make_server(const http3_server_options& options, std::uint64_t initial_client_stream_limit, const http3_codec_options& codec) {
+    return http3_connection(http3_connection::impl::create(detail::http3_engine_options(options, initial_client_stream_limit), codec));
+}
+
+void http3_transport_access::begin_packet_input(http3_connection& connection) noexcept {
+    connection.impl_->packet_input_ = true;
+    connection.impl_->progress_.clear();
+}
+
+void http3_transport_access::end_packet_input(http3_connection& connection) noexcept {
+    connection.impl_->packet_input_ = false;
+}
+
+void http3_transport_access::mark_early_data(http3_connection& connection, http_stream_id stream_id) {
+    if (const auto native_id = detail::try_http3_stream_id(stream_id)) {
+        connection.impl_->ensure_stream(*native_id).early_data_ = true;
+    }
+}
+
+void http3_transport_access::mark_progress_wake_all(http3_connection& connection) noexcept {
+    connection.impl_->progress_.mark_wake_all();
+}
+
+bool http3_transport_access::can_send_datagram(const http3_connection& connection, http_stream_id stream_id) noexcept {
+    return connection.impl_->can_send_datagram(stream_id);
+}
+
+void http3_transport_access::remember_peer_settings(http3_connection& connection, http3_wire_settings settings) noexcept {
+    connection.impl_->remembered_settings_ = settings;
+}
+
+bool http3_transport_access::events_pending(const http3_connection& connection) noexcept {
+    return !connection.impl_->events_.empty();
+}
+
+void http3_transport_access::rethrow_if_failed(http3_connection& connection) {
+    connection.impl_->rethrow_callback_error();
+}
+
+std::size_t http3_transport_access::count_accepted_data(http3_connection& connection, const http3_stream_output& output, std::size_t bytes) noexcept {
+    return connection.impl_->count_accepted_data(output, bytes);
 }
 
 }  // namespace detail

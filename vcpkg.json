@@ -42,10 +42,9 @@
       ]
     },
     "http3": {
-      "description": "Enable sans-I/O HTTP/3 and QUIC through nghttp3 and ngtcp2.",
+      "description": "Enable sans-I/O HTTP/3 through nghttp3.",
       "dependencies": [
-        "nghttp3",
-        "ngtcp2"
+        "nghttp3"
       ]
     },
     "http3-openssl": {

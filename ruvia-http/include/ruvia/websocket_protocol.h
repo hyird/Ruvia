@@ -332,30 +332,58 @@ enum class websocket_inflate_status : std::uint8_t {
 struct websocket_deflate_message_options final {
     int compression_level_{6};
     int window_bits_{15};
+    int mem_level_{8};
 };
 
-// Reusable RFC 7692 permessage-deflate codecs for no-context-takeover directions.
-// Not thread-safe; address is stable for borrowing connections.
-class websocket_deflate_codecs final {
+// Pure single-stream RFC 7692 permessage-deflate encoder (no pooling).
+class websocket_deflate_encoder final {
 public:
-    websocket_deflate_codecs() noexcept;
-    ~websocket_deflate_codecs();
-    websocket_deflate_codecs(const websocket_deflate_codecs&) = delete;
-    websocket_deflate_codecs& operator=(const websocket_deflate_codecs&) = delete;
-    websocket_deflate_codecs(websocket_deflate_codecs&&) = delete;
-    websocket_deflate_codecs& operator=(websocket_deflate_codecs&&) = delete;
+    explicit websocket_deflate_encoder(websocket_deflate_message_options options = {});
+    ~websocket_deflate_encoder();
+    websocket_deflate_encoder(const websocket_deflate_encoder&) = delete;
+    websocket_deflate_encoder& operator=(const websocket_deflate_encoder&) = delete;
+    websocket_deflate_encoder(websocket_deflate_encoder&&) noexcept;
+    websocket_deflate_encoder& operator=(websocket_deflate_encoder&&) noexcept;
 
-    // Appends compressed payload without trailing 00 00 FF FF; throws invalid_argument on bad options.
-    [[nodiscard]] bool deflate_message(std::string_view payload, std::string& out, websocket_deflate_message_options options = {});
-    [[nodiscard]] websocket_inflate_status inflate_message(std::string_view payload, std::string& out, protocol_byte_limit message_limit);
+    // Appends compressed payload without trailing 00 00 FF FF and resets for reuse.
+    [[nodiscard]] bool deflate_message(std::string_view payload, std::string& out);
+    [[nodiscard]] bool reset() noexcept;
+    [[nodiscard]] websocket_deflate_message_options options() const noexcept;
 
 private:
     friend class detail::websocket_deflate;
     struct impl_type;
-
-    [[nodiscard]] impl_type& ensure_impl();
-
     std::unique_ptr<impl_type> impl_;
+};
+
+// Pure single-stream RFC 7692 permessage-deflate decoder (no pooling).
+class websocket_deflate_decoder final {
+public:
+    explicit websocket_deflate_decoder(int window_bits = 15);
+    ~websocket_deflate_decoder();
+    websocket_deflate_decoder(const websocket_deflate_decoder&) = delete;
+    websocket_deflate_decoder& operator=(const websocket_deflate_decoder&) = delete;
+    websocket_deflate_decoder(websocket_deflate_decoder&&) noexcept;
+    websocket_deflate_decoder& operator=(websocket_deflate_decoder&&) noexcept;
+
+    // Decompresses one message bounded by message_limit and resets for reuse.
+    [[nodiscard]] websocket_inflate_status inflate_message(std::string_view payload, std::string& out, protocol_byte_limit message_limit);
+    [[nodiscard]] bool reset() noexcept;
+
+private:
+    friend class detail::websocket_deflate;
+    struct impl_type;
+    std::unique_ptr<impl_type> impl_;
+};
+
+// Optional external codec provider for no-context-takeover directions.
+// The runtime layer may supply a worker-local pool; ruvia-http keeps none.
+struct websocket_deflate_codec_provider final {
+    std::unique_ptr<websocket_deflate_encoder> (*acquire_encoder_)(void* context, websocket_deflate_message_options options) noexcept {nullptr};
+    void (*release_encoder_)(void* context, std::unique_ptr<websocket_deflate_encoder> encoder) noexcept {nullptr};
+    std::unique_ptr<websocket_deflate_decoder> (*acquire_decoder_)(void* context) noexcept {nullptr};
+    void (*release_decoder_)(void* context, std::unique_ptr<websocket_deflate_decoder> decoder) noexcept {nullptr};
+    void* context_{nullptr};
 };
 
 enum class websocket_feed_status : std::uint8_t { accepted,
@@ -365,32 +393,6 @@ enum class websocket_feed_status : std::uint8_t { accepted,
 struct websocket_frame_options final {
     bool final_{true};
     bool compress_{true};
-};
-
-// Borrowed payload queued by reference in submit_frame(); rejects owning temporaries.
-class websocket_borrowed_payload final {
-public:
-    explicit constexpr websocket_borrowed_payload(borrowed_text bytes RUVIA_LIFETIMEBOUND) noexcept :
-        bytes_(bytes.view()) {}
-
-    template <typename bytes_type>
-        requires(!std::convertible_to<bytes_type&&, borrowed_text> && std::convertible_to<bytes_type&&, borrowed_bytes>)
-    explicit websocket_borrowed_payload(bytes_type&& bytes RUVIA_LIFETIMEBOUND) noexcept :
-        bytes_(as_chars(borrowed_bytes(std::forward<bytes_type>(bytes)).view())) {}
-
-    template <detail::temporary_owning_contiguous_range<std::byte> range_type>
-    explicit websocket_borrowed_payload(range_type&&) = delete;
-
-    [[nodiscard]] constexpr std::string_view text() const noexcept {
-        return bytes_.view();
-    }
-
-    [[nodiscard]] byte_view bytes() const noexcept {
-        return as_bytes(bytes_.view());
-    }
-
-private:
-    borrowed_text bytes_;
 };
 
 // Budget callback charging reassembly + inflate storage inside next_event() (noexcept).
@@ -407,8 +409,8 @@ struct websocket_protocol_options final {
     websocket_mask_key_generator mask_key_generator_{nullptr};
     void* mask_key_context_{nullptr};
     websocket_zlib_options deflater_{};
-    // Optional shared codecs for no-context-takeover directions; must outlive protocol.
-    websocket_deflate_codecs* shared_deflate_{nullptr};
+    // Optional shared codec provider for no-context-takeover directions; must outlive protocol.
+    websocket_deflate_codec_provider shared_deflate_{};
     std::optional<positive_size> max_buffered_input_bytes_{};
     websocket_receive_storage_budget receive_storage_{};
 };
@@ -458,7 +460,14 @@ public:
         return submit_frame(opcode, as_chars(byte_view(std::forward<bytes_type>(payload))), options);
     }
     // Borrows unmasked/uncompressed payload until consume_output(), abort(), or destruction.
-    [[nodiscard]] websocket_frame_submit_status submit_frame(websocket_opcode opcode, websocket_borrowed_payload payload, websocket_frame_options options = {});
+    [[nodiscard]] websocket_frame_submit_status submit_borrowed_frame(websocket_opcode opcode, borrowed_text payload RUVIA_LIFETIMEBOUND, websocket_frame_options options = {});
+    template <typename bytes_type>
+        requires(!std::convertible_to<bytes_type&&, borrowed_text> && std::convertible_to<bytes_type&&, borrowed_bytes>)
+    [[nodiscard]] websocket_frame_submit_status submit_borrowed_frame(websocket_opcode opcode, bytes_type&& payload RUVIA_LIFETIMEBOUND, websocket_frame_options options = {}) {
+        return submit_borrowed_frame(opcode, borrowed_text(as_chars(borrowed_bytes(std::forward<bytes_type>(payload)).view())), options);
+    }
+    template <detail::temporary_owning_contiguous_range<std::byte> range_type>
+    websocket_frame_submit_status submit_borrowed_frame(websocket_opcode, range_type&&, websocket_frame_options = {}) = delete;
     [[nodiscard]] websocket_close_submit_status submit_close(websocket_close_code code, std::string_view reason);
 
 private:

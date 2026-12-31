@@ -14,7 +14,7 @@
 
 #include <asio/ip/udp.hpp>
 
-#include "ruvia/quic_connection_id.h"
+#include "transport/quic/quic_connection_id.h"
 
 namespace ruvia::detail {
 

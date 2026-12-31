@@ -16,9 +16,9 @@
 #include "host/worker_io_completion.h"
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/byte_view.h"
-#include "ruvia/http3_quic_connection.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/worker_ref.h"
+#include "transport/quic/http3_quic_connection.h"
 
 namespace ruvia::detail {
 

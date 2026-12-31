@@ -1,6 +1,6 @@
 // OS sockaddr <-> ngtcp2_path / CID / timeout adapters for QUIC.
 
-#include "quic/http3_quic_path.h"
+#include "transport/quic/http3_quic_path.h"
 
 #include <array>
 #include <bit>

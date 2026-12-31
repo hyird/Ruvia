@@ -160,7 +160,9 @@ ruvia_feature(WEB FEATURE HTTP2
 ruvia_feature(WEB FEATURE HTTP3
     MANIFEST http3-openssl
     PACKAGES "ngtcp2 1.26 CONFIG"
-    DEPENDENCIES "$<IF:$<TARGET_EXISTS:ngtcp2::ngtcp2_crypto_ossl>,ngtcp2::ngtcp2_crypto_ossl,ngtcp2::ngtcp2_crypto_ossl_static>"
+    DEPENDENCIES
+        "$<IF:$<TARGET_EXISTS:ngtcp2::ngtcp2>,ngtcp2::ngtcp2,ngtcp2::ngtcp2_static>"
+        "$<IF:$<TARGET_EXISTS:ngtcp2::ngtcp2_crypto_ossl>,ngtcp2::ngtcp2_crypto_ossl,ngtcp2::ngtcp2_crypto_ossl_static>"
     # Select IPV6_RECVPKTINFO and IPV6_PKTINFO before Asio includes netinet/in.h in the PCH.
     PRIVATE_DEFINITIONS $<$<PLATFORM_ID:Darwin,iOS,tvOS,watchOS,visionOS>:__APPLE_USE_RFC_3542>
     SOURCES
@@ -174,6 +176,9 @@ ruvia_feature(WEB FEATURE HTTP3
         src/server/http3/http3_stream_io.cpp
         src/server/http3/http3_worker_directory.cpp
 
+        src/transport/quic/http3_quic_connection.cpp
+        src/transport/quic/http3_quic_packet.cpp
+        src/transport/quic/http3_quic_path.cpp
         src/transport/quic/http3_quic_tls.cpp
 
         $<$<NOT:$<PLATFORM_ID:Windows>>:src/transport/quic/http3_udp_socket.cpp>
@@ -181,9 +186,6 @@ ruvia_feature(WEB FEATURE HTTP3
         src/client/pool/http_client_alt_svc.cpp
 
         src/transport/quic/quic_connection_id.cpp
-    PUBLIC_HEADERS
-        include/ruvia/http3_quic_tls.h
-        include/ruvia/quic_connection_id.h
 )
 
 if(RUVIA_ENABLE_HTTP2 OR RUVIA_ENABLE_HTTP3)

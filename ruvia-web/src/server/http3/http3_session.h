@@ -24,8 +24,6 @@
 #include "context/context_access.h"
 #include "routing/route_table.h"
 #include "ruvia/detail/indexed_stream_table.h"
-#include "ruvia/http3_quic_connection.h"
-#include "ruvia/http3_quic_tls.h"
 #include "ruvia/http_request_body_failure.h"
 #include "ruvia/inbound_buffer.h"
 #include "ruvia/stop_token.h"
@@ -41,7 +39,9 @@
 #include "server/listener/server_listener.h"
 #include "server/multiplexed/multiplexed_stream_state.h"
 #include "transport/quic/http3_datagram_queue.h"
+#include "transport/quic/http3_quic_connection.h"
 #include "transport/quic/http3_quic_driver.h"
+#include "transport/quic/http3_quic_tls.h"
 #include "transport/tls/tls_server.h"
 
 // One HTTP/3 connection and its request streams on the accepting worker.

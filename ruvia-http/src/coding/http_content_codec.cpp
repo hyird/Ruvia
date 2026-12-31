@@ -284,58 +284,6 @@ void http_content_encoder::reset() {
     phase_ = phase::fresh;
 }
 
-http_content_codecs::http_content_codecs(http_content_encoder_options options) :
-    options_(options) {
-    if (options_.max_memory_bytes_ == 0) {
-        throw std::invalid_argument("HTTP content encoder memory budget must be positive");
-    }
-}
-
-http_content_codecs::~http_content_codecs() = default;
-
-http_content_codecs::encoder_pool_type* http_content_codecs::pool(http_content_coding coding) {
-    switch (coding) {
-        case http_content_coding::gzip:
-            return &gzip_;
-        case http_content_coding::deflate:
-            return &deflate_;
-        case http_content_coding::zstd:
-            return &zstd_;
-        case http_content_coding::brotli:
-        case http_content_coding::identity:
-            return nullptr;
-    }
-    throw std::invalid_argument("unsupported HTTP content coding");
-}
-
-http_content_encoder_lease http_content_codecs::acquire_encoder(http_content_coding coding) & {
-    auto* const encoders = pool(coding);
-    if (encoders != nullptr && encoders->count_ != 0) {
-        return http_content_encoder_lease(*this, std::move(encoders->free_[--encoders->count_]));
-    }
-    return http_content_encoder_lease(*this, std::make_unique<http_content_encoder>(coding, options_));
-}
-
-void http_content_codecs::release_encoder(std::unique_ptr<http_content_encoder> encoder) noexcept {
-    if (encoder == nullptr || !encoder->recyclable()) {
-        return;
-    }
-    auto* const encoders = pool(encoder->coding());
-    if (encoders != nullptr && encoders->count_ < encoders->free_.size()) {
-        try {
-            if (encoder->needs_reset()) {
-                encoder->reset();
-            }
-            // An allocator callback during reset may return another lease.
-            if (encoders->count_ < encoders->free_.size()) {
-                encoders->free_[encoders->count_++] = std::move(encoder);
-            }
-        } catch (...) {
-            // An encoder that cannot reset is destroyed instead of pooled.
-        }
-    }
-}
-
 tl::expected<std::string, http_content_encode_error> encode_http_content(http_content_coding coding, std::string_view input, http_content_encode_options options, http_content_encoder_options encoder_options) {
     http_content_encoder encoder(coding, encoder_options);
     return encoder.encode(input, options);

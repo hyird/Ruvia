@@ -10,7 +10,7 @@
 
 #include <ngtcp2/ngtcp2.h>
 
-#include "ruvia/http3_quic_connection.h"
+#include "transport/quic/http3_quic_connection.h"
 
 namespace ruvia::test {
 

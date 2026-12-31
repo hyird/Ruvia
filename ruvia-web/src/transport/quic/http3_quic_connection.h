@@ -16,6 +16,7 @@
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/detail/http_multiplexed_stream_access.h"
 #include "ruvia/http3_connection.h"
 #include "ruvia/http_codec_memory.h"
 #include "ruvia/ip_address.h"
@@ -70,9 +71,8 @@ struct http3_quic_result final {
 };
 
 // Installs QUIC-TLS crypto callbacks on the private `ngtcp2_callbacks` table
-// (for example via `<ngtcp2/ngtcp2_crypto.h>` in the TLS/I/O layer). The
-// connection overwrites every stream, ACK, flow-control and lifecycle slot
-// afterwards, so `ruvia-http` exposes no `<ngtcp2/ngtcp2.h>` header dependency.
+// (for example via `<ngtcp2/ngtcp2_crypto.h>`). The connection overwrites
+// every stream, ACK, flow-control and lifecycle slot afterwards.
 using http3_quic_configure_crypto_callbacks = void (*)(ngtcp2_callbacks& callbacks) noexcept;
 
 // Connection lifecycle notifications for the owner; each, when set, receives
@@ -223,7 +223,10 @@ public:
     [[nodiscard]] http_submit_status submit_priority_update(http_stream_id stream_id, http_priority_fields fields);
     [[nodiscard]] http_submit_status begin_drain();
     [[nodiscard]] http_submit_status finish_drain();
-    [[nodiscard]] bool has_pending_http3_output();
+
+    [[nodiscard]] detail::http_multiplex_progress_view peek_progress() const& noexcept RUVIA_LIFETIMEBOUND;
+    detail::http_multiplex_progress_view peek_progress() const&& = delete;
+    void clear_progress() noexcept;
 
     [[nodiscard]] std::optional<http3_error_code> application_error() const noexcept;
     [[nodiscard]] std::optional<std::uint64_t> transport_error() const noexcept;
@@ -231,12 +234,31 @@ public:
 
 private:
     friend struct detail::http3_quic_output_access;
-    friend struct detail::http_multiplex_progress_access;
     [[nodiscard]] http_data_submit_result submit_data_owned(http_stream_id stream_id, outbound_bytes&& bytes, http_stream_end end_stream);
     class impl;
     explicit http3_quic_connection(std::unique_ptr<impl> connection) noexcept;
     std::unique_ptr<impl> impl_;
 };
+
+namespace detail {
+
+// One packet can reject closed streams before accepting new bytes from at
+// most one stream. FIN means the entire final offer (possibly empty) fit.
+// The UDP owner completes that write only after handing off the packet.
+struct http3_quic_output_access final {
+    struct packet_write final {
+        void* context_;
+        void (*rejected_)(void*, http_stream_id) noexcept;
+        std::optional<http_stream_id> stream_{};
+        // Newly accepted DATA payload only, never framing or retransmission.
+        std::size_t data_bytes_{};
+        bool fin_{};
+    };
+
+    [[nodiscard]] static http3_quic_datagram_result next_datagram(http3_quic_connection& connection, std::span<std::byte> buffer, quic_timestamp timestamp, packet_write* write);
+};
+
+}  // namespace detail
 
 enum class quic_packet_version_status : std::uint8_t {
     ok,

@@ -175,12 +175,9 @@ ruvia_feature(HTTP FEATURE HTTP2 PUBLIC
 
 ruvia_feature(HTTP FEATURE HTTP3 PUBLIC
     MANIFEST http3
-    PACKAGES "nghttp3 1.18 CONFIG" "ngtcp2core 1.26 MODULE"
+    PACKAGES "nghttp3 1.18 CONFIG"
     DEPENDENCIES
         "$<IF:$<TARGET_EXISTS:nghttp3::nghttp3>,nghttp3::nghttp3,nghttp3::nghttp3_static>"
-        # Share Web's QUIC core archive when its crypto package is present.
-        "$<IF:$<TARGET_EXISTS:ngtcp2::ngtcp2_static>,ngtcp2::ngtcp2_static,ngtcp2::core>"
-    MODULES "${CMAKE_CURRENT_SOURCE_DIR}/cmake/Findngtcp2core.cmake"
     SOURCES
         src/http3/http3_connection.cpp
         src/http3/http3_control_extension.cpp
@@ -188,13 +185,8 @@ ruvia_feature(HTTP FEATURE HTTP3 PUBLIC
         src/http3/http3_inbound.cpp
         src/http3/http3_raw_header_inspector.cpp
         src/http3/http3_submit.cpp
-
-        src/quic/http3_quic_connection.cpp
-        src/quic/http3_quic_packet.cpp
-        src/quic/http3_quic_path.cpp
     PUBLIC_HEADERS
         include/ruvia/http3_connection.h
         include/ruvia/http3_observation.h
-        include/ruvia/http3_quic_connection.h
         include/ruvia/quic_types.h
 )

@@ -107,7 +107,7 @@ public:
     };
 
     struct options final {
-        websocket_deflate_codecs* shared_{nullptr};
+        websocket_deflate_codec_provider shared_{};
         websocket_zlib_options deflater_{};
         direction_options send_{};
         direction_options receive_{};
@@ -141,8 +141,8 @@ public:
 
 private:
     options options_;
-    std::unique_ptr<zlib_deflate_stream> deflater_;
-    std::unique_ptr<zlib_inflate_stream> inflater_;
+    std::unique_ptr<websocket_deflate_encoder> deflater_;
+    std::unique_ptr<websocket_deflate_decoder> inflater_;
 };
 
 }  // namespace ruvia::detail

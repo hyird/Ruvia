@@ -9,10 +9,10 @@
 
 #include <ngtcp2/ngtcp2.h>
 
-#include "quic/http3_quic_path.h"
 #include "ruvia/byte_view.h"
-#include "ruvia/http3_quic_connection.h"
 #include "ruvia/quic_types.h"
+#include "transport/quic/http3_quic_connection.h"
+#include "transport/quic/http3_quic_path.h"
 
 namespace ruvia {
 

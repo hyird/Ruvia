@@ -174,11 +174,6 @@ concept decoder_accepts = requires(ruvia::http_content_decoder& d, T&& in, std::
     d.decode(std::forward<T>(in), s);
 };
 static_assert(!decoder_accepts<std::string> && !decoder_accepts<const std::string> && !decoder_accepts<const std::initializer_list<char>&> && decoder_accepts<const std::string&> && decoder_accepts<std::string_view>);
-template <typename P>
-concept can_lease_encoder = requires(P&& p) {
-    std::forward<P>(p).acquire_encoder(http_content_coding::gzip);
-};
-static_assert(!can_lease_encoder<ruvia::http_content_codecs>);
 template <typename T>
 concept has_both_or_opt = requires { T::both; } || requires { T::optional; };
 static_assert(!has_both_or_opt<ruvia::base64_charset> && !has_both_or_opt<ruvia::base64_padding>);
@@ -546,64 +541,6 @@ TEST(RuviaHttpPublicApi, brotli_working_set_and_pooled_encoder_lifecycle) {
             EXPECT_TRUE(mem.live_bytes() == 0U && probe.live_ == 0U);
         }
     }
-
-    // Pooled encoder matches one-shot across sizes/rounds after capped failure, discards on exception, and recycles fresh/finished resettable codecs.
-    ruvia::http_content_codecs codecs;
-    for (const auto c : compressing_codings) {
-        unsigned seed = 0;
-        for (int r = 0; r < 2; ++r) {
-            for (const std::size_t sz : {std::size_t{0}, std::size_t{1}, std::size_t{1000}, std::size_t{8192}, std::size_t{70'000}, std::size_t{300'000}}) {
-                const auto in = sample_body(sz, ++seed), exp = encode_http_content(c, in, {.max_encoded_bytes_ = in.size() + 1024}).value();
-                {
-                    auto capped = codecs.acquire_encoder(c);
-                    EXPECT_EQ(capped.encoder().encode(in, {.max_encoded_bytes_ = exp.size() - 1}).error(), ruvia::http_content_encode_error::encoded_size_exceeded);
-                }
-                auto lease = codecs.acquire_encoder(c);
-                const auto act = lease.encoder().encode(in, {.max_encoded_bytes_ = in.size() + 1024}).value();
-                EXPECT_TRUE(lease.encoder().coding() == c && act == exp && decode_http_content(std::array{c}, act, {.max_decoded_bytes_ = sz}).value() == in);
-            }
-        }
-    }
-    alloc_probe ep;
-    ruvia::http_codec_memory emem(32 * 1024 * 1024, ep.callbacks());
-    ruvia::http_content_codecs epool({.memory_ = &emem});
-    {
-        auto lease = epool.acquire_encoder(http_content_coding::zstd);
-        ep.fail_at_ = ep.allocs_;
-        ASSERT_THROW((void)lease.encoder().encode("pooled representation", {.max_encoded_bytes_ = 1024}), codec_alloc_error);
-        EXPECT_EQ(lease.encoder().state(), ruvia::codec_state::failed);
-    }
-    ep.fail_at_ = (std::numeric_limits<std::size_t>::max)();
-    EXPECT_TRUE(emem.live_bytes() == 0U && ep.live_ == 0U);
-    auto ok_lease = epool.acquire_encoder(http_content_coding::zstd);
-    EXPECT_EQ(decoded(http_content_coding::zstd, ok_lease.encoder().encode("pooled representation", {.max_encoded_bytes_ = 1024}).value(), 21), "pooled representation");
-
-    for (const auto c : compressing_codings) {
-        alloc_probe probe;
-        ruvia::http_codec_memory mem(64 * 1024 * 1024, probe.callbacks());
-        ruvia::http_content_codecs pool({.memory_ = &mem});
-        const bool pooled = c != http_content_coding::brotli;
-        {
-            auto fresh = pool.acquire_encoder(c);
-            EXPECT_GT(mem.live_bytes(), 0U);
-        }
-        EXPECT_EQ(mem.live_bytes() > 0U, pooled);
-        for (const bool recycle : {false, true}) {
-            auto st = pool.acquire_encoder(c);
-            std::string part;
-            st.encoder().write("partial", part);
-            if (recycle) {
-                st.recycle();
-            }
-        }
-        EXPECT_TRUE(mem.live_bytes() == 0U && probe.live_ == 0U);
-        {
-            auto fin = pool.acquire_encoder(c);
-            (void)write_finish(fin.encoder(), "complete");
-            fin.recycle();
-        }
-        EXPECT_EQ(mem.live_bytes() > 0U, pooled);
-    }
 }
 
 TEST(Ruvia, http_content_coding_headers_stack_bounds_and_protocol_errors) {
@@ -661,7 +598,6 @@ TEST(Ruvia, http_content_coding_headers_stack_bounds_and_protocol_errors) {
     EXPECT_THROW((void)ruvia::http_content_decoder(http_content_coding::gzip, {.max_memory_bytes_ = 0}), std::invalid_argument);
     EXPECT_THROW((void)decode_http_content(std::array{http_content_coding::gzip}, {}, {.max_memory_bytes_ = 0}), std::invalid_argument);
     EXPECT_THROW((void)http_content_encoder(http_content_coding::gzip, {.max_memory_bytes_ = 0}), std::invalid_argument);
-    EXPECT_THROW((void)ruvia::http_content_codecs({.max_memory_bytes_ = 0}), std::invalid_argument);
     EXPECT_THROW((void)http_content_encoder(http_content_coding::gzip, {.max_memory_bytes_ = 64}), std::bad_alloc);
 
     const auto too_large = ruvia::http_request_body_size_failure(5, protocol_byte_limit::limited(4));

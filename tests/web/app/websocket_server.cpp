@@ -497,10 +497,10 @@ ruvia::task<void> exercise(ruvia::http_client& client, const target& dst, ruvia:
         obs.scenario_ = "/limit";
         wire_peer peer(io);
         co_await peer.open(client, dst, "/limit");
-        ruvia::websocket_deflate_codecs codecs;
+        ruvia::websocket_deflate_encoder encoder({.compression_level_ = 6, .window_bits_ = 15});
         const auto deflate_frame = [&](std::string_view p) {
             std::string enc;
-            EXPECT_TRUE(codecs.deflate_message(p, enc, {.compression_level_ = 6, .window_bits_ = 15}) && enc.size() < 256U);
+            EXPECT_TRUE(encoder.deflate_message(p, enc) && enc.size() < 256U);
             return masked_frame(1, enc, true, true);
         };
         co_await peer.write(deflate_frame(std::string(256, 'a')));

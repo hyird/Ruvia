@@ -38,7 +38,11 @@ if(RUVIA_BUILD_WEB)
             ${RUVIA_WEB_DEPENDENCIES}
             ${RUVIA_HTTP_DEPENDENCIES}
     )
-    target_include_directories(ruvia_test_support_web PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+    target_include_directories(ruvia_test_support_web
+        PUBLIC
+            ${CMAKE_CURRENT_SOURCE_DIR}
+        PRIVATE
+            ${PROJECT_SOURCE_DIR}/ruvia-web/src)
     target_compile_definitions(ruvia_test_support_web PRIVATE
         ${RUVIA_OPENSSL_DEFINITIONS}
         RUVIA_TEST_TEMP_ROOT="${PROJECT_BINARY_DIR}/test-tmp")
@@ -366,6 +370,7 @@ if(RUVIA_BUILD_WEB)
             web/http/http3_quic.cpp
             web/app/http3_serving.cpp
             web/app/http3_stream_limits.cpp)
+        target_include_directories(ruvia_http3_tests PRIVATE ${PROJECT_SOURCE_DIR}/ruvia-web/src)
     endif()
 
     # Feature files join the unit suite only when their feature is built.

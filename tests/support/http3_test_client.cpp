@@ -34,7 +34,8 @@
 #include <openssl/x509v3.h>
 
 #include "ruvia/asio_ip_endpoint.h"
-#include "ruvia/http3_quic_tls.h"
+#include "transport/quic/http3_quic_connection.h"
+#include "transport/quic/http3_quic_tls.h"
 
 namespace ruvia::test {
 
@@ -695,7 +696,7 @@ http_stream_id http3_test_client::start_early_request(std::string_view method, s
     const auto stream_id = impl_->open_request(method, path, headers, {}, false, authority_override);
     asio::steady_timer pacing(impl_->io_);
     for (;;) {
-        if (!impl_->connection_->has_pending_http3_output()) {
+        if (impl_->connection_->http3().output_flushed(stream_id)) {
             return stream_id;
         }
         require(!impl_->connection_->closed() && std::chrono::steady_clock::now() < deadline, "HTTP/3 early request flight did not drain");

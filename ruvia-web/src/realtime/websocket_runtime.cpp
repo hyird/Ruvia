@@ -202,7 +202,7 @@ public:
             }
             return true;
         }();
-        const auto status = borrow ? connection.protocol_.submit_frame(opcode, websocket_borrowed_payload(payload), options) : connection.protocol_.submit_frame(opcode, payload, options);
+        const auto status = borrow ? connection.protocol_.submit_borrowed_frame(opcode, payload, options) : connection.protocol_.submit_frame(opcode, payload, options);
         if (!connection.accept_submitted_frame(status)) {
             connection_ = nullptr;
         }

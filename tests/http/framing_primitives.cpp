@@ -41,7 +41,7 @@
 
 #if defined(RUVIA_ENABLE_HTTP3)
 #include "ruvia/http3_connection.h"
-#include "ruvia/http3_quic_connection.h"
+#include "ruvia/quic_types.h"
 #endif
 
 static_assert(ruvia::parse_integer<std::int64_t>("-9223372036854775808") == (std::numeric_limits<std::int64_t>::min)() && ruvia::parse_integer<std::uint64_t>("18446744073709551615") == (std::numeric_limits<std::uint64_t>::max)());
@@ -299,7 +299,7 @@ TEST(RuviaHttpPrimitives, custom_http2_settings_validation_and_advertisement) {
 #endif
 
 #if defined(RUVIA_ENABLE_HTTP3)
-TEST(RuviaHttpPrimitives, http3_expectation_gate_and_quic_packet_primitives) {
+TEST(RuviaHttpPrimitives, http3_expectation_gate_and_quic_cid) {
     auto client = ruvia::http3_connection::client({});
     ASSERT_EQ(client.bind_control_streams(2, 6, 10), ruvia::http3_transport_status::accepted);
     ASSERT_EQ(client.submit_request_head(0, {.method_ = "POST", .scheme_ = "https", .authority_ = "example.test", .target_ = "/upload", .content_ = ruvia::http_request_content_plan::known_length(4), .expectation_ = ruvia::http_client_request_expectation::continue_}), ruvia::http_submit_status::accepted);
@@ -309,32 +309,8 @@ TEST(RuviaHttpPrimitives, http3_expectation_gate_and_quic_packet_primitives) {
     EXPECT_TRUE(accepted.status_ == ruvia::http_data_submit_status::complete && accepted.consumed_bytes_ == 4U);
 
     const std::array<std::byte, 8> dcid{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}, std::byte{5}, std::byte{6}, std::byte{7}, std::byte{8}};
-    const std::array<std::byte, 4> scid{std::byte{9}, std::byte{10}, std::byte{11}, std::byte{12}};
     const ruvia::quic_cid cid(dcid);
-    std::vector<std::byte> pkt{std::byte{0xC0}, std::byte{0xDE}, std::byte{0xAD}, std::byte{0xBE}, std::byte{0xEF}, std::byte{8}};
-    pkt.insert(pkt.end(), dcid.begin(), dcid.end());
-    pkt.push_back(std::byte{4});
-    pkt.insert(pkt.end(), scid.begin(), scid.end());
-    pkt.resize(1200, std::byte{0});
-    const auto unsup = ruvia::decode_quic_packet_version_cid(pkt, 8);
-    EXPECT_TRUE(cid.size() == 8U && cid.bytes().size() == 8U && unsup.status_ == ruvia::quic_packet_version_status::version_negotiation && unsup.version_ == 0xDEADBEEFU);
-
-    const std::array<std::uint32_t, 1> versions{ruvia::quic_version_v1};
-    std::array<std::byte, 128> vn_buf{}, sr_buf{};
-    std::array<std::byte, 256> long_cid{};
-    const auto vn_len = ruvia::write_quic_version_negotiation_packet(vn_buf, 0xAB, unsup.scid_, unsup.dcid_, versions);
-    ASSERT_GT(vn_len, 0U);
-    const auto dec_vn = ruvia::decode_quic_packet_version_cid(ruvia::byte_view(vn_buf).first(vn_len), 8);
-    EXPECT_TRUE(dec_vn.status_ == ruvia::quic_packet_version_status::ok && dec_vn.version_ == 0U && std::ranges::equal(dec_vn.dcid_, scid) && std::ranges::equal(dec_vn.scid_, dcid) && ruvia::write_quic_version_negotiation_packet(vn_buf, 0, long_cid, dcid, versions) == 0U && ruvia::write_quic_version_negotiation_packet(vn_buf, 0, scid, dcid, {}) == 0U);
-    pkt[5] = std::byte{24};
-    pkt[30] = std::byte{0};
-    const auto longer = ruvia::decode_quic_packet_version_cid(pkt, 8);
-    ruvia::http3_quic_stateless_reset_token token{};
-    token.fill(std::byte{0xEE});
-    std::array<std::byte, 64> rand_bytes{};
-    rand_bytes.fill(std::byte{0x55});
-    const auto sr_len = ruvia::write_http3_quic_stateless_reset(token, rand_bytes, sr_buf, 48);
-    EXPECT_TRUE(longer.status_ == ruvia::quic_packet_version_status::version_negotiation && longer.dcid_.size() == 24U && sr_len > 20U && sr_len <= 48U && std::ranges::equal(ruvia::byte_view(sr_buf).subspan(sr_len - token.size(), token.size()), token));
+    EXPECT_TRUE(cid.size() == 8U && cid.bytes().size() == 8U && std::ranges::equal(cid.bytes(), dcid));
 }
 #endif
 

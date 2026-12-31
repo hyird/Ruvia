@@ -26,7 +26,11 @@ using namespace ruvia;
 using namespace ruvia::test::ws;
 using namespace std::string_view_literals;
 
-static_assert(!std::is_constructible_v<websocket_borrowed_payload, std::string> && std::is_constructible_v<websocket_borrowed_payload, const std::string&> && !std::is_convertible_v<std::string_view, websocket_borrowed_payload>);
+template <typename payload_type>
+concept can_submit_borrowed = requires(websocket_protocol& p, payload_type&& payload) {
+    p.submit_borrowed_frame(websocket_opcode::text, std::forward<payload_type>(payload));
+};
+static_assert(!can_submit_borrowed<std::string> && !can_submit_borrowed<std::vector<std::byte>> && can_submit_borrowed<const std::string&> && can_submit_borrowed<std::string_view> && can_submit_borrowed<const std::vector<std::byte>&>);
 
 struct peer_pair final {
     mask_source masks_;
@@ -117,10 +121,10 @@ TEST(Ruvia, ws_deflate_per_frame_utf8_borrowed_and_wire_bytes) {
     out = send_drain(server, websocket_opcode::text, text_200);
     ASSERT_TRUE(!out.empty() && (static_cast<unsigned char>(out[0]) & 0x40U) != 0U);
 
-    ASSERT_EQ(server.submit_frame(websocket_opcode::binary, websocket_borrowed_payload(payload_4k)), websocket_frame_submit_status::accepted);
+    ASSERT_EQ(server.submit_borrowed_frame(websocket_opcode::binary, payload_4k), websocket_frame_submit_status::accepted);
     const auto plan = server.output_plan();
     EXPECT_TRUE(plan.borrowed_payload_text().empty() && !plan.frame_text().empty() && (static_cast<unsigned char>(plan.frame_text()[0]) & 0x40U) != 0);
-    ASSERT_EQ(server.submit_frame(websocket_opcode::binary, websocket_borrowed_payload(payload_4k), {.compress_ = false}), websocket_frame_submit_status::accepted);
+    ASSERT_EQ(server.submit_borrowed_frame(websocket_opcode::binary, payload_4k, {.compress_ = false}), websocket_frame_submit_status::accepted);
     EXPECT_EQ(server.output_plan().borrowed_payload_text().data(), payload_4k.data());
     (void)drain(server);
 
@@ -367,7 +371,7 @@ TEST(Ruvia, ws_fragmentation_utf8_and_interleaved_controls) {
     send_ok(base.srv_, websocket_opcode::ping, "p");
     send_ok(base.srv_, websocket_opcode::text, "\xC3", {.final_ = false});
     const std::string tail("\251cd");
-    ASSERT_TRUE(base.srv_.submit_frame(websocket_opcode::text, websocket_borrowed_payload(tail)) == websocket_frame_submit_status::accepted && base.srv_.output_plan().borrowed_payload_text() == tail);
+    ASSERT_TRUE(base.srv_.submit_borrowed_frame(websocket_opcode::text, tail) == websocket_frame_submit_status::accepted && base.srv_.output_plan().borrowed_payload_text() == tail);
     send_ok(base.srv_, websocket_opcode::binary, "z");
     const auto wire = drain(base.srv_);
     EXPECT_TRUE(base.srv_.output_plan().borrowed_payload_text().empty() && wire == "\001\002ab\211\001p\000\001\xC3\200\003\251cd\202\001z"sv);
@@ -637,21 +641,21 @@ TEST(Ruvia, ws_borrowed_output_slicing_and_partial_writes) {
         ASSERT_EQ(sender.consume_output(ack), websocket_output_consume_status::pending);
         const auto queued = sender.output_plan().frame_text(), slice = queued.substr(9, 64);
         const std::string expected = std::string(queued) + "\x82\x40" + std::string(slice);
-        ASSERT_EQ(sender.submit_frame(websocket_opcode::binary, websocket_borrowed_payload(slice)), websocket_frame_submit_status::accepted);
+        ASSERT_EQ(sender.submit_borrowed_frame(websocket_opcode::binary, slice), websocket_frame_submit_status::accepted);
         EXPECT_TRUE(sender.output_plan().borrowed_payload_text().empty() && sender.output_plan().frame_text() == expected);
     }
 
     http_io_buffer input, peer_in;
     websocket_protocol proto(input, {.receive_message_limit_ = protocol_byte_limit::unlimited(), .send_message_limit_ = protocol_byte_limit::unlimited()});
     const std::string payload(300, 'b');
-    ASSERT_EQ(proto.submit_frame(websocket_opcode::binary, websocket_borrowed_payload(payload)), websocket_frame_submit_status::accepted);
+    ASSERT_EQ(proto.submit_borrowed_frame(websocket_opcode::binary, payload), websocket_frame_submit_status::accepted);
     auto plan = proto.output_plan();
     EXPECT_TRUE(plan.frame_text().size() == 4U && plan.borrowed_payload_text().data() == payload.data() && plan.size() == 304U && proto.consume_output(104) == websocket_output_consume_status::pending);
     plan = proto.output_plan();
     EXPECT_TRUE(plan.frame_text().empty() && plan.borrowed_payload_text().data() == payload.data() + 100 && plan.borrowed_payload_text().size() == 200U && proto.consume_output(201) == websocket_output_consume_status::out_of_range && proto.consume_output(200) == websocket_output_consume_status::drained && proto.output_plan().size() == 0U);
 
     std::string msg("hello");
-    ASSERT_EQ(proto.submit_frame(websocket_opcode::text, websocket_borrowed_payload(msg)), websocket_frame_submit_status::accepted);
+    ASSERT_EQ(proto.submit_borrowed_frame(websocket_opcode::text, msg), websocket_frame_submit_status::accepted);
     mask_source masks;
     auto peer = client(peer_in, masks);
     input.append(send_drain(peer, websocket_opcode::ping, "p"));
@@ -760,14 +764,26 @@ TEST(Ruvia, ws_receive_storage_budget_and_deflate_windows) {
     expect_error(s_rx, 1009);
     EXPECT_EQ(sb.held_, 0U);
 
-    // Inflated message budget (private & shared inflater), aliased deflate, and BFINAL=1 frames.
-    websocket_deflate_codecs codecs;
+    // Inflated message budget (private & shared decoder), aliased deflate, and BFINAL=1 frames.
+    std::unique_ptr<websocket_deflate_decoder> shared_decoder;
+    const websocket_deflate_codec_provider provider{
+        .acquire_decoder_ = [](void* ctx) noexcept {
+        return std::move(*static_cast<std::unique_ptr<websocket_deflate_decoder>*>(ctx));
+    },
+        .release_decoder_ = [](void* ctx, std::unique_ptr<websocket_deflate_decoder> dec) noexcept {
+        auto& slot = *static_cast<std::unique_ptr<websocket_deflate_decoder>*>(ctx);
+        if (!slot) {
+            slot = std::move(dec);
+        }
+    },
+        .context_ = &shared_decoder,
+    };
     const std::string small(20000, 'z'), large(200000, 'z'), stored(20 * 1024, 'z');
     for (const bool shared : {false, true}) {
         const websocket_compression comp{.enabled_ = true, .client_no_context_takeover_ = shared};
         peer_pair p(comp);
         receive_budget b{.limit_ = 64 * 1024};
-        websocket_protocol rx({.compression_ = comp, .shared_deflate_ = shared ? &codecs : nullptr, .receive_storage_ = b.view()});
+        websocket_protocol rx({.compression_ = comp, .shared_deflate_ = shared ? provider : websocket_deflate_codec_provider{}, .receive_storage_ = b.view()});
         send_relay(p.cli_, rx, websocket_opcode::text, small);
         expect_message(rx, small);
         EXPECT_GE(b.held_, small.size());
@@ -777,11 +793,14 @@ TEST(Ruvia, ws_receive_storage_budget_and_deflate_windows) {
     }
     constexpr auto next = "next compressed message"sv;
     std::string comp_out, dec_out;
-    ASSERT_TRUE(codecs.deflate_message(next, comp_out, {.compression_level_ = 6, .window_bits_ = 15}));
-    EXPECT_TRUE(codecs.inflate_message(comp_out, dec_out, protocol_byte_limit::limited(next.size())) == websocket_inflate_status::ok && dec_out == next);
+    websocket_deflate_encoder encoder({.compression_level_ = 6, .window_bits_ = 15});
+    websocket_deflate_decoder decoder(15);
+    ASSERT_TRUE(encoder.deflate_message(next, comp_out));
+    EXPECT_TRUE(decoder.inflate_message(comp_out, dec_out, protocol_byte_limit::limited(next.size())) == websocket_inflate_status::ok && dec_out == next);
+    websocket_deflate_encoder stored_encoder({.compression_level_ = 0, .window_bits_ = 15});
     std::string aliased = stored, decoded;
-    ASSERT_TRUE(codecs.deflate_message(std::string_view(aliased), aliased, {.compression_level_ = 0, .window_bits_ = 15}) && std::string_view(aliased).substr(0, stored.size()) == stored);
-    ASSERT_TRUE(codecs.inflate_message(std::string_view(aliased).substr(stored.size()), decoded, protocol_byte_limit::limited(stored.size())) == websocket_inflate_status::ok && decoded == stored);
+    ASSERT_TRUE(stored_encoder.deflate_message(std::string_view(aliased), aliased) && std::string_view(aliased).substr(0, stored.size()) == stored);
+    ASSERT_TRUE(decoder.inflate_message(std::string_view(aliased).substr(stored.size()), decoded, protocol_byte_limit::limited(stored.size())) == websocket_inflate_status::ok && decoded == stored);
 
     websocket_protocol bfinal_srv({.compression_ = {.enabled_ = true}});
     feed_ok(bfinal_srv, "\xC1\x81\0\0\0\0\x01"sv);

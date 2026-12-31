@@ -12,7 +12,10 @@ namespace ruvia {
 
 class http2_connection;
 class http3_connection;
-class http3_quic_connection;
+struct http3_codec_options;
+struct http3_server_options;
+struct http3_stream_output;
+struct http3_wire_settings;
 
 namespace detail {
 
@@ -107,16 +110,24 @@ struct http_multiplex_progress_access final {
         return peek(connection).wake_all_;
     }
     static void clear(http3_connection& connection) noexcept;
-    [[nodiscard]] static http_multiplex_progress_view peek(const http3_quic_connection& connection RUVIA_LIFETIMEBOUND) noexcept;
-    [[nodiscard]] static std::span<const http_stream_id> dirty_streams(const http3_quic_connection& connection RUVIA_LIFETIMEBOUND) noexcept {
-        return peek(connection).dirty_streams_;
-    }
-    [[nodiscard]] static bool wake_all(const http3_quic_connection& connection) noexcept {
-        return peek(connection).wake_all_;
-    }
-    static void clear(http3_quic_connection& connection) noexcept;
 #endif
 };
+
+#ifdef RUVIA_ENABLE_HTTP3
+// Transport-coupled hooks on http3_connection used by ruvia-web's QUIC driver.
+struct http3_transport_access final {
+    [[nodiscard]] static http3_connection make_server(const http3_server_options& options, std::uint64_t initial_client_stream_limit, const http3_codec_options& codec);
+    static void begin_packet_input(http3_connection& connection) noexcept;
+    static void end_packet_input(http3_connection& connection) noexcept;
+    static void mark_early_data(http3_connection& connection, http_stream_id stream_id);
+    static void mark_progress_wake_all(http3_connection& connection) noexcept;
+    [[nodiscard]] static bool can_send_datagram(const http3_connection& connection, http_stream_id stream_id) noexcept;
+    static void remember_peer_settings(http3_connection& connection, http3_wire_settings settings) noexcept;
+    [[nodiscard]] static bool events_pending(const http3_connection& connection) noexcept;
+    static void rethrow_if_failed(http3_connection& connection);
+    [[nodiscard]] static std::size_t count_accepted_data(http3_connection& connection, const http3_stream_output& output, std::size_t bytes) noexcept;
+};
+#endif
 
 }  // namespace detail
 

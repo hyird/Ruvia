@@ -27,7 +27,6 @@
 #include "ruvia/asio_ip_endpoint.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http3_connection.h"
-#include "ruvia/http3_quic_connection.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_priority.h"
@@ -39,6 +38,7 @@
 #include "ruvia/task.h"
 #include "ruvia/worker_timer.h"
 #include "transport/quic/http3_datagram_queue.h"
+#include "transport/quic/http3_quic_connection.h"
 #include "transport/quic/http3_quic_driver.h"
 
 namespace ruvia::detail {

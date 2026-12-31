@@ -1,10 +1,14 @@
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <utility>
 #include <variant>
 
+#include "realtime/websocket_deflate_codecs.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_content_negotiation.h"
@@ -21,6 +25,95 @@
 #include "ruvia/worker_ref.h"
 
 namespace ruvia::detail {
+
+class http_content_codecs;
+
+// RAII lease for a pooled encoder from http_content_codecs. Destruction (or
+// explicit recycle()) returns the encoder only when it is cleanly in fresh or
+// finished state; half-used streaming encoders (such as from coroutine
+// cancellation or unwinding) and failed encoders are destroyed. discard()
+// explicitly destroys an encoder without returning it to the pool.
+class http_content_encoder_lease final {
+public:
+    http_content_encoder_lease(const http_content_encoder_lease&) = delete;
+    http_content_encoder_lease& operator=(const http_content_encoder_lease&) = delete;
+    http_content_encoder_lease(http_content_encoder_lease&& other) noexcept :
+        codecs_(std::exchange(other.codecs_, nullptr)),
+        encoder_(std::move(other.encoder_)) {}
+    http_content_encoder_lease& operator=(http_content_encoder_lease&&) = delete;
+    ~http_content_encoder_lease() {
+        recycle();
+    }
+
+    [[nodiscard]] explicit operator bool() const noexcept {
+        return encoder_ != nullptr;
+    }
+
+    [[nodiscard]] http_content_encoder& encoder() & noexcept RUVIA_LIFETIMEBOUND {
+        return *encoder_;
+    }
+    http_content_encoder& encoder() && = delete;
+
+    void recycle() noexcept;
+    void discard() noexcept;
+
+private:
+    friend class http_content_codecs;
+
+    http_content_encoder_lease(http_content_codecs& codecs, std::unique_ptr<http_content_encoder> encoder) noexcept :
+        codecs_(&codecs),
+        encoder_(std::move(encoder)) {}
+
+    http_content_codecs* codecs_{nullptr};
+    std::unique_ptr<http_content_encoder> encoder_;
+};
+
+// Reusable single-threaded content encoder pool, for buffered and streaming
+// responses alike. Native streams with in-place state reset (gzip, deflate,
+// zstd) are pooled; Brotli (no native reset) and identity (stateless) leases
+// are created on demand and released on destruction. Not thread-safe.
+class http_content_codecs final {
+public:
+    explicit http_content_codecs(http_content_encoder_options options = {});
+    ~http_content_codecs();
+    http_content_codecs(const http_content_codecs&) = delete;
+    http_content_codecs& operator=(const http_content_codecs&) = delete;
+    http_content_codecs(http_content_codecs&&) = delete;
+    http_content_codecs& operator=(http_content_codecs&&) = delete;
+
+    [[nodiscard]] http_content_encoder_lease acquire_encoder(http_content_coding coding) & RUVIA_LIFETIMEBOUND;
+    http_content_encoder_lease acquire_encoder(http_content_coding) && = delete;
+
+private:
+    friend class http_content_encoder_lease;
+
+    static constexpr std::size_t max_pooled_encoders = 8;
+
+    struct encoder_pool_type final {
+        std::array<std::unique_ptr<http_content_encoder>, max_pooled_encoders> free_{};
+        std::size_t count_{0};
+    };
+
+    [[nodiscard]] encoder_pool_type* pool(http_content_coding coding);
+    void release_encoder(std::unique_ptr<http_content_encoder> encoder) noexcept;
+
+    http_content_encoder_options options_{};
+    encoder_pool_type gzip_;
+    encoder_pool_type deflate_;
+    encoder_pool_type zstd_;
+};
+
+inline void http_content_encoder_lease::recycle() noexcept {
+    if (encoder_ != nullptr) {
+        auto* const codecs = std::exchange(codecs_, nullptr);
+        codecs->release_encoder(std::move(encoder_));
+    }
+}
+
+inline void http_content_encoder_lease::discard() noexcept {
+    codecs_ = nullptr;
+    encoder_.reset();
+}
 
 class worker_codecs final {
 public:

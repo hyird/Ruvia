@@ -63,10 +63,9 @@ expect_boundary(web PACKAGES OpenSSL TARGETS OpenSSL::SSL OpenSSL::Crypto
 expect_boundary(DATA_ENTITY HEADERS entity_storage)
 expect_boundary(HTTP2 PACKAGES nghttp2 TARGETS nghttp2::nghttp2
     HEADERS http2_connection http2_observation http2_push TYPES http2_connection)
-expect_boundary(HTTP3 PACKAGES nghttp3 ngtcp2core TARGETS nghttp3::nghttp3 nghttp3::nghttp3_static ngtcp2::core
-    HEADERS http3_connection http3_observation http3_quic_connection quic_types TYPES http3_connection http3_quic_connection)
-expect_boundary(QUIC_TLS PACKAGES ngtcp2 TARGETS ngtcp2::ngtcp2_crypto_ossl ngtcp2::ngtcp2_crypto_ossl_static
-    HEADERS http3_quic_tls quic_connection_id TYPES http3_quic_tls_session)
+expect_boundary(HTTP3 PACKAGES nghttp3 TARGETS nghttp3::nghttp3 nghttp3::nghttp3_static
+    HEADERS http3_connection http3_observation quic_types TYPES http3_connection)
+expect_boundary(QUIC_TLS PACKAGES ngtcp2 TARGETS ngtcp2::ngtcp2 ngtcp2::ngtcp2_static ngtcp2::ngtcp2_crypto_ossl ngtcp2::ngtcp2_crypto_ossl_static)
 expect_boundary(DATABASE HEADERS db_client db_executor db_query db_repository TYPES db_client db_query)
 expect_boundary(MARIADB PACKAGES unofficial-libmariadb TARGETS unofficial::libmariadb)
 expect_boundary(POSTGRESQL PACKAGES PostgreSQL TARGETS PostgreSQL::PostgreSQL

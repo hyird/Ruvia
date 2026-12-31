@@ -6,8 +6,8 @@
 #include <memory>
 #include <string_view>
 
-#include "ruvia/http3_quic_connection.h"
 #include "ruvia/lifetimebound.h"
+#include "transport/quic/http3_quic_connection.h"
 
 extern "C" {
 struct ssl_st;

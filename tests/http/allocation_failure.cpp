@@ -31,9 +31,7 @@
 #include "support/http2_hpack_fixture.h"
 #endif
 #if defined(RUVIA_ENABLE_HTTP3)
-#include "quic_fixture.h"
 #include "ruvia/http3_connection.h"
-#include "ruvia/http3_quic_connection.h"
 #endif
 #include "ruvia/http_cache.h"
 #include "ruvia/http_content_codec.h"
@@ -1010,41 +1008,6 @@ TEST(Ruvia, http3_control_streams_and_quic_memory_allocation_failures) {
             ++goaway_failures;
         }
     }
-    EXPECT_GT(goaway_failures, 0U);
-
-    std::size_t quic_failures = 0;
-    {
-        auto options = test::quic_client_options();
-        const auto server = http3_quic_connection::server(test::quic_server_options(options));
-        std::array<std::byte, 512> params_storage{};
-        const auto params_size = server.encode_early_transport_parameters(params_storage);
-        ASSERT_TRUE(params_size.has_value());
-        const byte_view early_params(params_storage.data(), *params_size);
-        for (std::size_t fail_after = 0; fail_after < 64; ++fail_after) {
-            auto client = http3_quic_connection::client(options);
-            ASSERT_EQ(client.start_early_http3(early_params, {}), http3_quic_status::accepted);
-            const auto stream_id = client.open_request_stream();
-            ASSERT_TRUE(stream_id.has_value());
-            {
-                const allocation_scope scope(fail_after);
-                client.reset_stream(*stream_id, http3_error_code::request_cancelled);
-            }
-            if (client.closed()) {
-                ++quic_failures;
-                std::array<std::byte, 1350> egress{};
-                EXPECT_THROW((void)client.next_datagram(egress, options.transport_.initial_timestamp_ + 1000), std::bad_alloc);
-                continue;
-            }
-            break;
-        }
-        auto base = http3_quic_connection::client(options);
-        const auto live_before = base.live_native_memory_bytes();
-        ASSERT_TRUE(live_before > 0U && base.start_early_http3(early_params, {}) == http3_quic_status::accepted && base.live_native_memory_bytes() > live_before);
-        options.transport_.memory_.max_bytes_ = 0;
-        EXPECT_THROW((void)http3_quic_connection::client(options), std::invalid_argument);
-        options.transport_.memory_.max_bytes_ = 64;
-        EXPECT_THROW((void)http3_quic_connection::client(options), std::bad_alloc);
-    }
-    EXPECT_TRUE(quic_failures > 0U && live_allocations.load(std::memory_order_relaxed) == baseline_live);
+    EXPECT_TRUE(goaway_failures > 0U && live_allocations.load(std::memory_order_relaxed) == baseline_live);
 }
 #endif

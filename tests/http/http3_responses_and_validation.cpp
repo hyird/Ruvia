@@ -19,10 +19,8 @@
 #include <gtest/gtest.h>
 
 #include "http/http3_fixture.h"
-#include "quic_fixture.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http3_connection.h"
-#include "ruvia/http3_quic_connection.h"
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_header.h"
@@ -1083,80 +1081,15 @@ TEST(Ruvia, http3_large_uppercase_outbound_field_names_205_data_discard_and_stre
     EXPECT_TRUE(client.data(0).empty() && client.ended(0));
 }
 
-TEST(Ruvia, http3_quic_connection_options_credit_sink_and_initial_datagram) {
-    static_assert(![]<typename T = ruvia::http3_client_options> {
-        return requires(T o) { o.received_data_credit_sink_; };
-    }());
-    static_assert(![]<typename T = ruvia::http3_server_options> {
-        return requires(T o) { o.received_data_credit_sink_; };
-    }());
-    static_assert([]<typename T = ruvia::http3_codec_options> {
-        return requires(T o) { o.received_data_credit_sink_ = static_cast<ruvia::http3_received_data_credit_sink>(nullptr); };
-    }());
-
-    using namespace std::chrono_literals;
-    auto client_opts = ruvia::test::quic_client_options();
-    auto server_opts = ruvia::test::quic_server_options(client_opts);
-    client_opts.transport_.handshake_timeout_ = client_opts.transport_.idle_timeout_ = std::nullopt;
-    server_opts.transport_.handshake_timeout_ = server_opts.transport_.idle_timeout_ = std::nullopt;
-    auto client_conn = ruvia::http3_quic_connection::client(client_opts);
-    const auto server_conn = ruvia::http3_quic_connection::server(server_opts);
-    EXPECT_FALSE(client_conn.handshake_completed() || server_conn.handshake_completed());
-    EXPECT_EQ(client_conn.receive_datagram(client_opts.transport_.initial_path_, 256, {}, client_opts.transport_.initial_timestamp_).status_, ruvia::http3_quic_status::invalid_state);
-
-    for (const auto size : {1199U, 65528U}) {
-        auto bad = client_opts;
-        bad.transport_.max_udp_payload_size_ = size;
-        EXPECT_THROW((void)ruvia::http3_quic_connection::client(bad), std::invalid_argument);
-    }
-    auto bad = client_opts;
-    bad.transport_.initial_max_streams_uni_ = (std::uint64_t{1} << 60) + 1;
-    EXPECT_THROW((void)ruvia::http3_quic_connection::client(bad), std::invalid_argument);
-    bad = client_opts;
-    bad.transport_.initial_max_data_ = std::uint64_t{1} << 62;
-    EXPECT_THROW((void)ruvia::http3_quic_connection::client(bad), std::invalid_argument);
-    bad = client_opts;
-    bad.transport_.configure_crypto_callbacks_ = server_opts.transport_.configure_crypto_callbacks_;
-    EXPECT_THROW((void)ruvia::http3_quic_connection::client(bad), std::invalid_argument);
-    for (const auto d : {0ns, -1ns}) {
-        auto c = client_opts;
-        c.transport_.handshake_timeout_ = d;
-        EXPECT_THROW((void)ruvia::http3_quic_connection::client(c), std::invalid_argument);
-        c = client_opts;
-        c.transport_.idle_timeout_ = d;
-        EXPECT_THROW((void)ruvia::http3_quic_connection::client(c), std::invalid_argument);
-        auto s = server_opts;
-        s.transport_.handshake_timeout_ = d;
-        EXPECT_THROW((void)ruvia::http3_quic_connection::server(s), std::invalid_argument);
-        s = server_opts;
-        s.transport_.idle_timeout_ = d;
-        EXPECT_THROW((void)ruvia::http3_quic_connection::server(s), std::invalid_argument);
-    }
-
-    // next_datagram writes Initial packet directly into caller span; decode rejects short/non-Initial.
-    EXPECT_EQ(client_conn.next_datagram({}, client_opts.transport_.initial_timestamp_).status_, ruvia::http3_quic_status::invalid_state);
-    std::array<std::byte, 1350> buf{};
-    const auto init = client_conn.next_datagram(buf, client_opts.transport_.initial_timestamp_);
-    ASSERT_EQ(init.status_, ruvia::http3_quic_status::accepted);
-    EXPECT_GT(init.written_bytes_, 0U);
-    EXPECT_LE(init.written_bytes_, buf.size());
-    EXPECT_EQ(init.path_, client_opts.transport_.initial_path_);
-    const ruvia::byte_view pkt(buf.data(), init.written_bytes_);
-    const auto dec = ruvia::decode_quic_initial_packet(pkt);
-    ASSERT_TRUE(dec.has_value());
-    EXPECT_NE(dec->version_, 0U);
-    EXPECT_EQ(dec->dcid_, client_opts.transport_.destination_connection_id_);
-    EXPECT_EQ(dec->scid_, client_opts.transport_.source_connection_id_);
-    EXPECT_TRUE(dec->token_.empty());
-    EXPECT_FALSE(ruvia::decode_quic_initial_packet(ruvia::byte_view{}));
-    EXPECT_FALSE(ruvia::decode_quic_initial_packet(pkt.subspan(0, 1199)));
-    auto short_hdr = buf;
-    short_hdr[0] &= std::byte{0x7f};
-    EXPECT_FALSE(ruvia::decode_quic_initial_packet(ruvia::byte_view(short_hdr.data(), init.written_bytes_)));
-    auto hs_hdr = buf;
-    hs_hdr[0] = (hs_hdr[0] & std::byte{0xcf}) | std::byte{0x20};
-    EXPECT_FALSE(ruvia::decode_quic_initial_packet(ruvia::byte_view(hs_hdr.data(), init.written_bytes_)));
-}
+static_assert(![]<typename T = ruvia::http3_client_options> {
+    return requires(T o) { o.received_data_credit_sink_; };
+}());
+static_assert(![]<typename T = ruvia::http3_server_options> {
+    return requires(T o) { o.received_data_credit_sink_; };
+}());
+static_assert([]<typename T = ruvia::http3_codec_options> {
+    return requires(T o) { o.received_data_credit_sink_ = static_cast<ruvia::http3_received_data_credit_sink>(nullptr); };
+}());
 
 TEST(Ruvia, http3_stop_sending_and_reset_callbacks_abort_partial_header_block_and_writes) {
     http3_peers peers;

@@ -37,13 +37,10 @@
 #include "ruvia/connection_info.h"
 #include "ruvia/context.h"
 #include "ruvia/http3_connection.h"
-#include "ruvia/http3_quic_connection.h"
-#include "ruvia/http3_quic_tls.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_server.h"
-#include "ruvia/quic_connection_id.h"
 #include "ruvia/router.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
@@ -51,6 +48,10 @@
 #include "ruvia/websocket.h"
 #include "ruvia/worker_pool.h"
 #include "ruvia/worker_signal.h"
+#include "transport/quic/http3_quic_connection.h"
+#include "transport/quic/http3_quic_tls.h"
+#include "transport/quic/quic_connection_id.h"
+#include "web/http/quic_fixture.h"
 #include "worker_task_fixture.h"
 
 namespace http3_quic_test {
@@ -58,6 +59,10 @@ using namespace std::chrono_literals;
 
 template <typename T>
 concept can_borrow_http3_codec = requires(T&& c) { std::forward<T>(c).http3(); };
+template <typename bytes_type>
+constexpr bool can_decode_quic_initial = requires(bytes_type&& b) { ruvia::decode_quic_initial_packet(std::forward<bytes_type>(b)); };
+static_assert(can_decode_quic_initial<ruvia::byte_view> && can_decode_quic_initial<std::vector<std::byte>&> && can_decode_quic_initial<const std::array<std::byte, 1200>&>);
+static_assert(!can_decode_quic_initial<std::vector<std::byte>> && !can_decode_quic_initial<const std::vector<std::byte>> && !can_decode_quic_initial<std::initializer_list<std::byte>>);
 template <typename T>
 concept can_borrow_quic_native = requires(T&& c) { std::forward<T>(c).native(); };
 
@@ -1220,6 +1225,113 @@ TEST(Ruvia, http3_outbound_concurrent_stress_and_edge_cases) {
             EXPECT_TRUE(!mismatch && mismatch.error().code() == ruvia::make_error_code(ruvia::http_client_errc::connect_failed) && co_await get_text(c, "/resumption/safe") == "one-rtt");
         });
     });
+}
+
+TEST(Ruvia, http3_quic_connection_options_packets_and_native_memory_budget) {
+    auto client_opts = ruvia::test::quic_client_options();
+    auto server_opts = ruvia::test::quic_server_options(client_opts);
+    client_opts.transport_.handshake_timeout_ = client_opts.transport_.idle_timeout_ = std::nullopt;
+    server_opts.transport_.handshake_timeout_ = server_opts.transport_.idle_timeout_ = std::nullopt;
+    auto client_conn = ruvia::http3_quic_connection::client(client_opts);
+    const auto server_conn = ruvia::http3_quic_connection::server(server_opts);
+    EXPECT_FALSE(client_conn.handshake_completed() || server_conn.handshake_completed());
+    EXPECT_EQ(client_conn.receive_datagram(client_opts.transport_.initial_path_, 256, {}, client_opts.transport_.initial_timestamp_).status_, ruvia::http3_quic_status::invalid_state);
+
+    for (const auto size : {1199U, 65528U}) {
+        auto bad = client_opts;
+        bad.transport_.max_udp_payload_size_ = size;
+        EXPECT_THROW((void)ruvia::http3_quic_connection::client(bad), std::invalid_argument);
+    }
+    auto bad = client_opts;
+    bad.transport_.initial_max_streams_uni_ = (std::uint64_t{1} << 60) + 1;
+    EXPECT_THROW((void)ruvia::http3_quic_connection::client(bad), std::invalid_argument);
+    bad = client_opts;
+    bad.transport_.initial_max_data_ = std::uint64_t{1} << 62;
+    EXPECT_THROW((void)ruvia::http3_quic_connection::client(bad), std::invalid_argument);
+    bad = client_opts;
+    bad.transport_.configure_crypto_callbacks_ = server_opts.transport_.configure_crypto_callbacks_;
+    EXPECT_THROW((void)ruvia::http3_quic_connection::client(bad), std::invalid_argument);
+    for (const auto d : {0ns, -1ns}) {
+        auto c = client_opts;
+        c.transport_.handshake_timeout_ = d;
+        EXPECT_THROW((void)ruvia::http3_quic_connection::client(c), std::invalid_argument);
+        c = client_opts;
+        c.transport_.idle_timeout_ = d;
+        EXPECT_THROW((void)ruvia::http3_quic_connection::client(c), std::invalid_argument);
+        auto s = server_opts;
+        s.transport_.handshake_timeout_ = d;
+        EXPECT_THROW((void)ruvia::http3_quic_connection::server(s), std::invalid_argument);
+        s = server_opts;
+        s.transport_.idle_timeout_ = d;
+        EXPECT_THROW((void)ruvia::http3_quic_connection::server(s), std::invalid_argument);
+    }
+
+    // next_datagram writes Initial packet directly into caller span; decode rejects short/non-Initial.
+    EXPECT_EQ(client_conn.next_datagram({}, client_opts.transport_.initial_timestamp_).status_, ruvia::http3_quic_status::invalid_state);
+    std::array<std::byte, 1350> buf{};
+    const auto init = client_conn.next_datagram(buf, client_opts.transport_.initial_timestamp_);
+    ASSERT_EQ(init.status_, ruvia::http3_quic_status::accepted);
+    EXPECT_GT(init.written_bytes_, 0U);
+    EXPECT_LE(init.written_bytes_, buf.size());
+    EXPECT_EQ(init.path_, client_opts.transport_.initial_path_);
+    const ruvia::byte_view pkt(buf.data(), init.written_bytes_);
+    const auto dec = ruvia::decode_quic_initial_packet(pkt);
+    ASSERT_TRUE(dec.has_value());
+    EXPECT_NE(dec->version_, 0U);
+    EXPECT_EQ(dec->dcid_, client_opts.transport_.destination_connection_id_);
+    EXPECT_EQ(dec->scid_, client_opts.transport_.source_connection_id_);
+    EXPECT_TRUE(dec->token_.empty());
+    EXPECT_FALSE(ruvia::decode_quic_initial_packet(ruvia::byte_view{}));
+    EXPECT_FALSE(ruvia::decode_quic_initial_packet(pkt.subspan(0, 1199)));
+    auto short_hdr = buf;
+    short_hdr[0] &= std::byte{0x7f};
+    EXPECT_FALSE(ruvia::decode_quic_initial_packet(ruvia::byte_view(short_hdr.data(), init.written_bytes_)));
+    auto hs_hdr = buf;
+    hs_hdr[0] = (hs_hdr[0] & std::byte{0xcf}) | std::byte{0x20};
+    EXPECT_FALSE(ruvia::decode_quic_initial_packet(ruvia::byte_view(hs_hdr.data(), init.written_bytes_)));
+
+    // Version Negotiation and Stateless Reset framing.
+    const std::array<std::byte, 8> dcid{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}, std::byte{5}, std::byte{6}, std::byte{7}, std::byte{8}};
+    const std::array<std::byte, 4> scid{std::byte{9}, std::byte{10}, std::byte{11}, std::byte{12}};
+    std::vector<std::byte> vn_in{std::byte{0xC0}, std::byte{0xDE}, std::byte{0xAD}, std::byte{0xBE}, std::byte{0xEF}, std::byte{8}};
+    vn_in.insert(vn_in.end(), dcid.begin(), dcid.end());
+    vn_in.push_back(std::byte{4});
+    vn_in.insert(vn_in.end(), scid.begin(), scid.end());
+    vn_in.resize(1200, std::byte{0});
+    const auto unsup = ruvia::decode_quic_packet_version_cid(vn_in, 8);
+    EXPECT_TRUE(unsup.status_ == ruvia::quic_packet_version_status::version_negotiation && unsup.version_ == 0xDEADBEEFU);
+
+    const std::array<std::uint32_t, 1> versions{ruvia::quic_version_v1};
+    std::array<std::byte, 128> vn_buf{}, sr_buf{};
+    std::array<std::byte, 256> long_cid{};
+    const auto vn_len = ruvia::write_quic_version_negotiation_packet(vn_buf, 0xAB, unsup.scid_, unsup.dcid_, versions);
+    ASSERT_GT(vn_len, 0U);
+    const auto dec_vn = ruvia::decode_quic_packet_version_cid(ruvia::byte_view(vn_buf).first(vn_len), 8);
+    EXPECT_TRUE(dec_vn.status_ == ruvia::quic_packet_version_status::ok && dec_vn.version_ == 0U && std::ranges::equal(dec_vn.dcid_, scid) && std::ranges::equal(dec_vn.scid_, dcid) && ruvia::write_quic_version_negotiation_packet(vn_buf, 0, long_cid, dcid, versions) == 0U && ruvia::write_quic_version_negotiation_packet(vn_buf, 0, scid, dcid, {}) == 0U);
+    vn_in[5] = std::byte{24};
+    vn_in[30] = std::byte{0};
+    const auto longer = ruvia::decode_quic_packet_version_cid(vn_in, 8);
+    ruvia::http3_quic_stateless_reset_token token{};
+    token.fill(std::byte{0xEE});
+    std::array<std::byte, 64> rand_bytes{};
+    rand_bytes.fill(std::byte{0x55});
+    const auto sr_len = ruvia::write_http3_quic_stateless_reset(token, rand_bytes, sr_buf, 48);
+    EXPECT_TRUE(longer.status_ == ruvia::quic_packet_version_status::version_negotiation && longer.dcid_.size() == 24U && sr_len > 20U && sr_len <= 48U && std::ranges::equal(ruvia::byte_view(sr_buf).subspan(sr_len - token.size(), token.size()), token));
+
+    // Shared ngtcp2 + nghttp3 native memory budget tracking and bounds.
+    std::array<std::byte, 512> params_storage{};
+    const auto params_size = server_conn.encode_early_transport_parameters(params_storage);
+    ASSERT_TRUE(params_size.has_value());
+    const ruvia::byte_view early_params(params_storage.data(), *params_size);
+    auto base = ruvia::http3_quic_connection::client(client_opts);
+    const auto live_before = base.live_native_memory_bytes();
+    ASSERT_TRUE(live_before > 0U && base.start_early_http3(early_params, {}) == ruvia::http3_quic_status::accepted && base.live_native_memory_bytes() > live_before);
+    auto zero_budget = client_opts;
+    zero_budget.transport_.memory_.max_bytes_ = 0;
+    EXPECT_THROW((void)ruvia::http3_quic_connection::client(zero_budget), std::invalid_argument);
+    auto tiny_budget = client_opts;
+    tiny_budget.transport_.memory_.max_bytes_ = 64;
+    EXPECT_THROW((void)ruvia::http3_quic_connection::client(tiny_budget), std::bad_alloc);
 }
 
 }  // namespace http3_quic_test

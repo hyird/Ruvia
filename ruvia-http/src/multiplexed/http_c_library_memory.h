@@ -11,7 +11,7 @@
 
 namespace ruvia::detail {
 
-// Routes C protocol-library (nghttp2, nghttp3, ngtcp2) and compression-codec
+// Routes C protocol-library (nghttp2, nghttp3) and compression-codec
 // (zlib, Brotli, zstd) allocations with size tracking and exception capture.
 // C free() carries no size, so each block stores its header in a max-aligned
 // prefix and realloc accounts net payload delta before copying on growth.
@@ -98,7 +98,7 @@ template <typename table_type>
 }
 
 // First-failure-wins exception slot across C library callback frames
-// (nghttp2, nghttp3, ngtcp2). Exceptions must never cross C frames: callbacks
+// (nghttp2, nghttp3). Exceptions must never cross C frames: callbacks
 // capture the first failure and return the C library's abort code, then the
 // C++ owner poisons the connection and rethrows after the C call returns.
 class c_callback_failure_slot final {

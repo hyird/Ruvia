@@ -26,8 +26,6 @@
 #include "client/pool/http_client_idle_lru.h"
 #include "ruvia/dns_resolver.h"
 #include "ruvia/http3_connection.h"
-#include "ruvia/http3_quic_connection.h"
-#include "ruvia/http3_quic_tls.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/operation_options.h"
@@ -37,6 +35,8 @@
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
 #include "transport/dns/client_happy_eyeballs.h"
+#include "transport/quic/http3_quic_connection.h"
+#include "transport/quic/http3_quic_tls.h"
 
 namespace ruvia::detail {
 

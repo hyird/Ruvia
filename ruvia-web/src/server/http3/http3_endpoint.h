@@ -33,9 +33,7 @@
 #include "host/runtime_control.h"
 #endif
 #include "ruvia/detail/indexed_stream_table.h"
-#include "ruvia/http3_quic_connection.h"
 #include "ruvia/http_server.h"
-#include "ruvia/quic_connection_id.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
@@ -45,10 +43,12 @@
 #include "server/connection/connection_scanner.h"
 #include "server/listener/server_listener.h"
 #include "server/server_options.h"
+#include "transport/quic/http3_quic_connection.h"
 #include "transport/quic/http3_quic_driver.h"
+#include "transport/quic/quic_connection_id.h"
 #include "transport/quic/quic_connection_id_internal.h"
 
-// Server-chosen connection IDs are routed QUIC IDs ("ruvia/quic_connection_id.h")
+// Server-chosen connection IDs are routed QUIC IDs ("transport/quic/quic_connection_id.h")
 // keyed by the listener secret. Every worker of a POSIX HTTP/3 listener binds
 // the UDP port with SO_REUSEPORT (on Linux steered in the kernel by
 // SO_ATTACH_REUSEPORT_CBPF, which recomputes the routed ID's digest and tag),

@@ -17,9 +17,14 @@
 #include <openssl/ssl.h>
 
 #include "ruvia/function_ref.h"
-#include "ruvia/http3_quic_connection.h"
+#include "ruvia/http3_connection.h"
+#include "ruvia/quic_types.h"
 
 struct ngtcp2_conn;
+
+namespace ruvia {
+class http3_quic_connection;
+}
 
 namespace ruvia::test {
 

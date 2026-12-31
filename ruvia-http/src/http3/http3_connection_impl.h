@@ -221,7 +221,8 @@ public:
         }
     };
 
-    impl(const detail::http3_engine_options& options, const http3_codec_options& codec, detail::http_c_library_memory* shared_memory, std::size_t origin_bytes);
+    [[nodiscard]] static std::unique_ptr<impl> create(const detail::http3_engine_options& options, const http3_codec_options& codec);
+    impl(const detail::http3_engine_options& options, const http3_codec_options& codec, std::size_t origin_bytes);
     [[nodiscard]] http3_wire_settings wire_settings() const noexcept;
     ~impl();
     impl(const impl&) = delete;
@@ -365,8 +366,7 @@ public:
 
     http_connection_role role_;
     detail::http_received_data_target::owner credit_ledger_;
-    std::optional<detail::http_c_library_memory> owned_memory_;
-    detail::http_c_library_memory* memory_{nullptr};
+    detail::http_c_library_memory memory_;
     nghttp3_mem memory_table_{};
     const http3_settings local_settings_;
     const http3_observers observers_;

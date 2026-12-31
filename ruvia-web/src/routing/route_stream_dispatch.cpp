@@ -97,7 +97,7 @@ websocket_runtime_options make_server_websocket_session_options(const http_serve
             .send_message_limit_ = endpoint.send_message_limit(server_limit),
             .compression_ = negotiated,
             .deflater_ = endpoint.deflate().deflater_,
-            .shared_deflate_ = &options.codecs_->websocket_deflate(),
+            .shared_deflate_ = options.codecs_->websocket_deflate().provider(),
         },
         .subprotocol_ = std::move(subprotocol),
         .lifecycle_ = endpoint.lifecycle(),
