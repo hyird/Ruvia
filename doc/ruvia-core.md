@@ -178,7 +178,7 @@ flowchart LR
 - `spawn` 接管前校验任务、作用域和线程，失败抛 `std::logic_error` 且不移走任务。成功则在当前栈立即执行到首次挂起；计数包括准入中的子任务。须自行把 `token()` 传给子任务。
 - 创建 `join()` 不关闭 `spawn`。首次成功启动汇合才关闭准入并独占汇合权；即使同步就绪也要走到 `await_resume()`，此后不可再汇合。等所有子任务退役后重抛首个失败。
 - **失败策略**：首个子任务失败使作用域自动 `request_stop()`；之后与其不等价（见 [`equivalent_failures`](#api-failure-report-h)）的失败以 `"additional task scope child"` 上报，等价失败被合并。
-- Worker 和组须活到汇合完成。有活跃子任务或未完成的汇合时析构组会 `std::terminate()`；全部退役但未汇合的首个失败以 `"task scope child"` 上报。
+- Worker 和组须活到汇合完成。有活跃子任务或未完成的汇合时析构组会 `std::terminate()`；全部退役但未汇合的首个失败以 `"task_group child"` 上报。
 
 <a id="api-asio-completion-h"></a>
 ### 3.3 `asio_completion.h`
@@ -356,7 +356,7 @@ int first_value() {
 **`worker_group`** 借用成员，析构只移除并同步观察，须显式汇合。除停机请求及其查询外由同一生命周期线程操作。
 
 - 启停前只能添加未失败、不属于任何组的冷成员。`launch()` 只启动，建线程失败先停机汇合再重抛；`start()` 还等全部就绪，成功后才能 `serve()`。两种启动互斥且各阶段限一次，违例抛 `std::logic_error`。
-- 成员失败停止全组并唤醒等待者，阶段调用重抛原异常；成员独立提前停止抛 `std::runtime_error`，组主动停止则返回 `false`，返回前关闭全体准入。
+- 成员失败停止全组并唤醒等待者，阶段调用重抛原异常；成员独立提前停止抛 `std::runtime_error`，组主动停止则返回 `false`，返回前关闭全体准入。生命周期线程在同步停机通知中调用尚未执行的合法阶段时，不等待本次通知返回。
 - `join()` 在成员 Worker、持有预留、派发停机通知或当前汇合线程重入时，不请求停止，抛 `std::logic_error`。否则停止并等全部成员，返回指定 `primary` 或登记顺序首个失败。其余以 `"additional worker"` 上报，等价失败合并计数；重复汇合返回首次结果，不重复诊断。
 
 <a id="api-allocator-h"></a>

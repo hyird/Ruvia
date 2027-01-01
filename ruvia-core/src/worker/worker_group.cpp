@@ -67,6 +67,11 @@ struct worker_group::impl_type final {
     }
 
     void wait_for_stop_dispatch() noexcept {
+        // A phase entered by a stop observer has already closed every gate
+        // through request_stop(). Its outer dispatch needs it to return.
+        if (detail::join_dependency<impl_type>::contains(*this)) {
+            return;
+        }
         std::unique_lock lock(mutex_);
         stop_changed_.wait(lock, [this] {
             return !stop_dispatching_;
@@ -263,6 +268,7 @@ void worker_group::request_stop() noexcept {
     // Publish group stop before notifying members, which can reenter it.
     // Every caller closes admission on all members; repeats are nonwaiting
     // even while the winning dispatch is notifying an earlier member.
+    const detail::join_dependency notification(*impl_);
     for (auto* member : impl_->members_) {
         member->request_stop();
     }

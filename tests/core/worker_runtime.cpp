@@ -1190,6 +1190,28 @@ TEST(RuviaDeathTest, worker_runtime_pool_and_group_reject_reentrant_join_without
             EXPECT_TRUE(notified);
             rt.join();
         }
+        // A lifecycle phase entered from a synchronous stop observer must
+        // close later members without waiting for its own dispatch to end.
+        for (const bool ready : {false, true}) {
+            ruvia::worker_runtime first, second;
+            ruvia::worker_group group;
+            configure_ready(first);
+            configure_ready(second);
+            group.add(first);
+            group.add(second);
+            if (ready) {
+                ASSERT_TRUE(group.start());
+            }
+            bool notified = false;
+            const auto observer = ruvia::make_worker_wait_state<callback_stop_observer>(first.worker(), [&group, &second, &notified, ready] {
+                EXPECT_FALSE(ready ? group.serve() : group.start());
+                EXPECT_FALSE(second.worker().accepting());
+                notified = true;
+            });
+            group.request_stop();
+            EXPECT_TRUE(notified);
+            EXPECT_EQ(group.join(), nullptr);
+        }
         // 2. Concurrent shutdown notification rejects join() on member.
         {
             ruvia::worker_runtime first, second;
