@@ -737,6 +737,8 @@ TEST(Ruvia, testing_facade_app_config_startup_failures_fallbacks_and_scope_valid
             EXPECT_THROW((void)bad_ctor.dispatch(ruvia::test_request::get("/t/hello")), startup_error);
         }
         EXPECT_TRUE(retired == 3 && order == (std::array{2, 1, 3}) && calls == 1 && ctor_calls == 1);
+        EXPECT_FALSE(failing.worker().accepting());
+        EXPECT_FALSE(bad_ctor.worker().accepting());
         EXPECT_THROW(failing.use<stamp_mw>(), std::logic_error);
         EXPECT_THROW(bad_ctor.use<stamp_mw>(), std::logic_error);
     }
@@ -1076,6 +1078,24 @@ TEST(Ruvia, testing_facade_subrequests_files_and_static_file_traversal_guards) {
     facade_static_root().reset();
 }
 
+TEST(Ruvia, testing_facade_rejects_worker_dispatch_before_sealing_or_posting) {
+    ruvia::test_app app;
+    const auto request = ruvia::test_request::get("/t/count");
+    const auto reject = [&app, &request](const ruvia::worker_ref&) -> ruvia::task<void> {
+        EXPECT_THROW((void)app.dispatch(request), std::logic_error);
+        co_return;
+    };
+    // Invalid configuration must not be compiled by the rejected call.
+    app.routes(facade_routes).routes(facade_routes);
+    ruvia::test::run_on_loop(reject);
+    app.clear_routes().routes(facade_routes).use_worker_state<facade_counter>();
+    EXPECT_EQ(body_of(app, request), "1");
+    auto submitted = app.worker().submit(reject(app.worker()));
+    ASSERT_TRUE(submitted.accepted());
+    std::move(submitted).take_value().take_value();
+    EXPECT_EQ(body_of(app, request), "2");
+}
+
 TEST(Ruvia, testing_facade_reuses_external_loop_pool_and_retires_state_after_loop_stop) {
     EXPECT_THROW((void)ruvia::test_app(ruvia::worker_ref{}), std::invalid_argument);
     ruvia::worker_pool pool({.worker_count_ = 2});
@@ -1096,6 +1116,7 @@ TEST(Ruvia, testing_facade_reuses_external_loop_pool_and_retires_state_after_loo
         c.routes(facade_routes);
         EXPECT_TRUE(body_of(b, ruvia::test_request::get("/t/count")) == "1" && (c.worker().id() == loop0.id() || c.worker().id() == loop1.id()) && body_of(c, ruvia::test_request::get("/t/hello")) == "hello");
         EXPECT_THROW((void)fail.dispatch(ruvia::test_request::get("/t/hello")), startup_error);
+        EXPECT_TRUE(loop0.accepting());
     }
     pool.request_stop();
     pool.join();

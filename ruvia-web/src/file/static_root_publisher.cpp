@@ -324,11 +324,7 @@ std::shared_ptr<const static_root_snapshot> static_root_publisher::snapshot() co
 }
 
 bool static_root_publisher::refresh_now() {
-    auto& state = require_publisher_state(state_.get());
-    if (worker_ref::current().valid()) {
-        throw std::logic_error("synchronous static_root_publisher::refresh_now() must not run on an active worker; use refresh_now(worker, stop)");
-    }
-    return state.refresh_sync();
+    return require_publisher_state(state_.get()).refresh_sync();
 }
 
 task<bool> static_root_publisher::refresh_now(const worker_ref& worker, const stop_token& stop) {

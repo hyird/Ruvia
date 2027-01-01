@@ -236,12 +236,23 @@ struct test_app::impl_type final {
                 }
             }
         }
-        if (owned_runtime_.has_value()) {
-            owned_runtime_->blocking_pool_.request_stop();
-            owned_runtime_->worker_pool_.request_stop();
-            owned_runtime_->worker_pool_.join();
-            owned_runtime_->blocking_pool_.join();
+        if (lifecycle_ != lifecycle_type::failed) {
+            stop_owned_runtime();
         }
+    }
+
+    void stop_owned_runtime() noexcept {
+        if (!owned_runtime_) {
+            return;
+        }
+        // Keep the pools themselves alive for clients bound to worker().
+        owned_runtime_->blocking_pool_.request_stop();
+        try {
+            owned_runtime_->worker_pool_.join();
+        } catch (...) {
+            report_unhandled_failure("test_app worker shutdown", std::current_exception());
+        }
+        owned_runtime_->blocking_pool_.join();
     }
 
     [[nodiscard]] static task<void> start_capabilities_on_worker(impl_type& self, detail::worker_capability_definitions definitions) {
@@ -303,6 +314,7 @@ struct test_app::impl_type final {
         } catch (...) {
             startup_failure_ = std::current_exception();
             plan_.reset();
+            stop_owned_runtime();
             lifecycle_ = lifecycle_type::failed;
             throw;
         }
@@ -487,6 +499,11 @@ detail::route_collection test_app::stage_routes(route_configurator configure) {
 }
 
 dispatch_response test_app::dispatch(const test_request& request) & {
+    // A root wait would reject the caller only after posting work that
+    // borrows the host and request, leaving it running past this call.
+    if (impl_->worker_.is_current() || worker_ref::current().valid()) {
+        throw std::logic_error("test_app dispatch() cannot block a worker thread");
+    }
     impl_->finalize();
 
     auto submitted = impl_->worker_.submit(impl_->execute_request(request));
