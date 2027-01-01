@@ -135,17 +135,6 @@ namespace {
     }
 }
 
-[[nodiscard]] bool append_websocket_extension_list(std::string_view input, http_field_list_role role, bool& has_extension, std::optional<permessage_deflate_params>* selected = nullptr) noexcept {
-    // RFC 9110 §5.6.1: only recipients may skip empty elements.
-    return http_visit_list_members(input, role, [&has_extension, role, selected](std::string_view member) noexcept {
-        if (!consume_websocket_extension(member, role, selected != nullptr && !*selected ? selected : nullptr)) {
-            return http_field_list_parse_status::malformed;
-        }
-        has_extension = true;
-        return http_field_list_parse_status::ok;
-    }) == http_field_list_parse_status::ok;
-}
-
 [[nodiscard]] http_header_block copy_websocket_response_headers(std::span<const http_header_view> headers, std::string_view subprotocol, std::string_view extension) {
     http_field_section_budget size;
     (void)size.add(websocket_switching_protocols_head_prefix.size() + websocket_accept_key{}.size() + std::string_view("\r\n\r\n").size());
@@ -184,12 +173,17 @@ websocket_compression websocket_negotiate_permessage_deflate(const http_request&
     if (!config.enabled_) {
         return {};
     }
-    bool has_extension = false;
+    // Handshake validation already checked every member. Stop at the first
+    // usable offer, including when alternatives span multiple field lines.
     std::optional<permessage_deflate_params> selected;
-    const bool valid = http_request_access::visit_known_headers(request, http_field_kind::sec_websocket_extensions, [&has_extension, &selected](std::string_view value) noexcept {
-        return append_websocket_extension_list(value, http_field_list_role::recipient, has_extension, &selected);
+    (void)http_request_access::visit_known_headers(request, http_field_kind::sec_websocket_extensions, [&selected](std::string_view value) noexcept {
+        http_visit_comma_separated_quoted_field_items(value, [&selected](std::string_view member) noexcept {
+            selected = parse_permessage_deflate_params(member);
+            return !selected;
+        });
+        return !selected;
     });
-    if (!valid || !selected) {
+    if (!selected) {
         return {};
     }
     // An offered client_max_window_bits is accepted but not echoed.
@@ -255,9 +249,10 @@ bool websocket_request_header_validator::observe_header(http_field_kind kind, st
         }
     } else if (kind == http_field_kind::sec_websocket_extensions) {
         extensions_present_ = true;
-        if (valid_ && !append_websocket_extension_list(value, role_, has_extension_)) {
-            valid_ = false;
-        }
+        valid_ = valid_ && http_visit_list_members(value, role_, [this](std::string_view member) noexcept {
+            has_extension_ = true;
+            return consume_websocket_extension(member, role_, nullptr) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
+        }) == http_field_list_parse_status::ok;
     }
     return valid_;
 }
