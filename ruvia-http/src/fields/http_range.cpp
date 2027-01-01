@@ -196,15 +196,12 @@ struct range_decimal final {
     }
     const char* const begin = input.data();
     const char* const limit = begin + input.size();
-    const char* significant = begin;
-    while (significant != limit && *significant == '0') {
-        ++significant;
-    }
     std::uint64_t value = 0;
-    const auto [end, error] = std::from_chars(significant, limit, value);
+    const auto [end, error] = std::from_chars(begin, limit, value);
     input.remove_prefix(static_cast<std::size_t>(end - begin));
     if (error == std::errc::result_out_of_range) {
-        return {(std::numeric_limits<std::uint64_t>::max)(), std::string_view(significant, end), true};
+        const std::string_view digits(begin, end);
+        return {(std::numeric_limits<std::uint64_t>::max)(), digits.substr(digits.find_first_not_of('0')), true};
     }
     return {value, {}, end != begin};
 }
@@ -597,25 +594,23 @@ std::optional<http_content_range> parse_http_content_range(std::string_view fiel
     return http_content_range::try_make(range->first_.value_, range->last_.value_, range->total_.value_);
 }
 
-bool detail::valid_unsatisfied_content_range(std::string_view value) noexcept {
-    const auto unit = range_unit_prefix(value);
-    if (unit.empty() || !value.substr(unit.size()).starts_with(" */")) {
-        return false;
-    }
-    auto length = value.substr(unit.size() + 3);
-    return consume_range_decimal(length).has_digits_ && length.empty();
-}
-
-bool detail::valid_partial_content_range(std::string_view value, std::optional<std::uint64_t> content_length, http_field_list_role role) noexcept {
+bool detail::valid_content_range(std::string_view value, content_range_use use, std::optional<std::uint64_t> content_length) noexcept {
     const auto unit = range_unit_prefix(value);
     if (unit.empty() || unit.size() == value.size() || value[unit.size()] != ' ') {
         return false;
     }
     const auto spec = value.substr(unit.size() + 1);
+    if (spec.starts_with("*/")) {
+        auto length = spec.substr(2);
+        return (use == content_range_use::field || use == content_range_use::unsatisfied) && consume_range_decimal(length).has_digits_ && length.empty();
+    }
+    if (use == content_range_use::unsatisfied) {
+        return false;
+    }
     if (!http_ascii_equals_ignore_case(unit, "bytes")) {
         // Forward unfamiliar positions without interpreting them (§14.4).
-        if (role == http_field_list_role::recipient) {
-            return !spec.empty() && !is_http_ows_char(spec.front()) && !spec.starts_with("*/");
+        if (use == content_range_use::forwarded_partial) {
+            return !spec.empty() && !is_http_ows_char(spec.front());
         }
         // An extension can define non-integer positions (§14.6), but the
         // range still has two bounds and a complete-length or "*".

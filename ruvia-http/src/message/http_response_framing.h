@@ -77,7 +77,7 @@ namespace ruvia::detail {
             }
             // A 416 need not include Content-Range. If present, it reports
             // the complete length, not the size of the error response.
-            return !response_has_known_header(response, response_header_content_range) || valid_unsatisfied_content_range(http_response_header_state_access::known_header_value(response.headers(), response_header_content_range));
+            return !response_has_known_header(response, response_header_content_range) || valid_content_range(http_response_header_state_access::known_header_value(response.headers(), response_header_content_range), content_range_use::unsatisfied);
         case http_status::method_not_allowed.value():
             return response_has_known_header(response, response_header_allow);
         default:

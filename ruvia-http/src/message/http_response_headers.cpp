@@ -335,7 +335,7 @@ bool valid_partial_response_fields(const http_response_headers& headers, std::op
             return !range && content_length != 0 && (http_response_header_access::field_role(*content_type) == http_field_list_role::sender || multipart_boundary_from_parameters(parameters, "byteranges").has_value());
         }
     }
-    return range && valid_partial_content_range(range->value(), content_length, http_response_header_access::field_role(*range));
+    return range && valid_content_range(range->value(), http_response_header_access::field_role(*range) == http_field_list_role::recipient ? content_range_use::forwarded_partial : content_range_use::partial, content_length);
 }
 
 }  // namespace ruvia::detail

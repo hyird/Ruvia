@@ -6,7 +6,6 @@
 #include <string_view>
 
 #include "ruvia/decimal_text.h"
-#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_range.h"
 
 namespace ruvia::detail {
@@ -14,11 +13,13 @@ namespace ruvia::detail {
 inline constexpr std::string_view http_content_range_prefix = "bytes ";
 
 [[nodiscard]] bool valid_generated_range(std::string_view value) noexcept;
-[[nodiscard]] bool valid_unsatisfied_content_range(std::string_view value) noexcept;
 
-// Unlike the public finite byte-range parser, a 206 can have an unknown
-// complete length or use an extension range unit (RFC 9110 §§14.4, 14.6).
-[[nodiscard]] bool valid_partial_content_range(std::string_view value, std::optional<std::uint64_t> content_length, http_field_list_role role) noexcept;
+enum class content_range_use { field,
+    partial,
+    forwarded_partial,
+    unsatisfied };
+
+[[nodiscard]] bool valid_content_range(std::string_view value, content_range_use use, std::optional<std::uint64_t> content_length = std::nullopt) noexcept;
 
 // The range has already been validated against the representation length.
 [[nodiscard]] constexpr std::uint64_t http_range_last_byte(http_byte_range range) noexcept {

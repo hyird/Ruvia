@@ -620,10 +620,6 @@ enum class cache_argument { flag,
     }) == http_field_list_parse_status::ok;
 }
 
-[[nodiscard]] bool valid_generated_content_range(std::string_view value) noexcept {
-    return valid_partial_content_range(value, std::nullopt, http_field_list_role::sender) || valid_unsatisfied_content_range(value);
-}
-
 [[nodiscard]] bool valid_generated_negotiation_field(http_field_kind kind, std::string_view value) noexcept {
     if (value.empty()) {
         return true;
@@ -840,7 +836,7 @@ bool request_field_state::valid_value(http_field_kind kind, std::string_view val
         case http_field_kind::content_location:
             return application_role_ == http_field_list_role::recipient || valid_generated_uri_field(value, uri_field::content_location);
         case http_field_kind::content_range:
-            return application_role_ == http_field_list_role::recipient || valid_generated_content_range(value);
+            return application_role_ == http_field_list_role::recipient || valid_content_range(value, content_range_use::field);
         case http_field_kind::capsule_protocol:
             return application_role_ == http_field_list_role::recipient || http_sf_parser(value, http_sf_parser::mode::generate_rfc8941).boolean_item().has_value();
         case http_field_kind::if_match:
@@ -1114,7 +1110,7 @@ bool response_metadata_state::accept(std::uint32_t bit, std::string_view value, 
         case response_header_age:
             return received || parse_saturating_decimal(value).has_value();
         case response_header_content_range:
-            return received || valid_generated_content_range(value);
+            return received || valid_content_range(value, content_range_use::field);
         case response_header_server:
             return received || valid_generated_product_list(value);
         case response_header_etag:
