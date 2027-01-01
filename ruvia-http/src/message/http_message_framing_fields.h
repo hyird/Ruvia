@@ -5,17 +5,9 @@
 #include <optional>
 #include <string_view>
 #include <system_error>
-#include <type_traits>
-#include <utility>
-#include <variant>
 
-#include "fields/http_field_text.h"
-#include "fields/http_field_validation.h"
-#include "fields/http_negotiation_common.h"
-#include "ruvia/borrowed_text.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_field_syntax.h"
-#include "ruvia/http_transfer_coding.h"
 
 namespace ruvia::detail {
 
@@ -127,84 +119,6 @@ public:
 private:
     std::optional<std::uint64_t> value_;
 };
-
-[[nodiscard]] inline bool is_valid_http_te_field_item(std::string_view item, http_field_list_role role, http1_te_field_state& state, bool continued) noexcept {
-    if (continued) {
-        if (!consume_http_list_quoted_tail(item)) {
-            return false;
-        }
-        item = http_trim_ows(item);
-        if (!item.empty() && !item.starts_with(';')) {
-            return false;
-        }
-    } else {
-        state.quality_seen_ = false;
-        const auto [coding, suffix] = split_http_field_parameters(item);
-        if (http_ascii_equals_ignore_case(coding, "trailers")) {
-            return suffix.empty();
-        }
-        // Advertise only decodable, non-deprecated codings. Chunked is implicit.
-        if (role == http_field_list_role::sender) {
-            const auto parsed = parse_http_content_coding_token(coding);
-            return parsed && is_http_transfer_coding(*parsed) && !is_legacy_coding_token(coding) && parse_http_weight_parameter(suffix, role);
-        }
-        if (!is_valid_http_header_name(coding)) {
-            return false;
-        }
-        item = suffix;
-    }
-
-    // Received extensions may span field lines; each coding has at most one weight.
-    return http_all_parameters(item, [&state](std::string_view parameter) noexcept {
-        const auto equals = parameter.find('=');
-        if (equals == std::string_view::npos) {
-            return false;
-        }
-        const auto name = http_trim_ows(parameter.substr(0, equals));
-        auto value = http_trim_ows(parameter.substr(equals + 1));
-        if (http_ascii_equals_ignore_case(name, "q")) {
-            if (state.quality_seen_ || !parse_negotiation_quality(value, http_field_list_role::recipient)) {
-                return false;
-            }
-            state.quality_seen_ = true;
-            return true;
-        }
-        return is_valid_http_header_name(name) && consume_http_list_parameter_value(value) && value.empty();
-    });
-}
-
-[[nodiscard]] inline bool is_valid_http_te_field_value(std::string_view value, http_field_list_role role, http1_te_field_state& state) noexcept {
-    if (role == http_field_list_role::recipient) {
-        return visit_http_list_line(value, state.quoted_, [&](std::string_view item, bool continued) noexcept {
-            return is_valid_http_te_field_item(item, role, state, continued);
-        });
-    }
-    // RFC 9112 section 7.4 explicitly permits an empty TE field. It advertises
-    // no optional transfer coding; chunked remains implicitly acceptable.
-    if (http_trim_ows(value).empty()) {
-        return true;
-    }
-
-    // A client generating TE is held to the sender's no-empty-member rule.
-    return http_visit_list_members(value, role, [role, &state](std::string_view item) noexcept {
-        return is_valid_http_te_field_item(item, role, state, false) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
-    }) == http_field_list_parse_status::ok;
-}
-
-// HTTP/2 carries no transfer codings, so TE may only advertise
-// "trailers" (RFC 9113 section 8.2.2). The member is an
-// unprefixed ABNF literal and therefore case-insensitive (RFC 7405 section
-// 2.1); list members are OWS-trimmed (RFC 9110 section 5.6.1). Recipients
-// ignore empty members and accept empty lists (RFC 9110 section 10.1.4).
-// This sender API requires a nonempty list without empty members.
-[[nodiscard]] inline bool is_valid_binary_http_te_field_value(std::string_view value, http_field_list_role role) noexcept {
-    bool has_member = false;
-    const auto status = http_visit_list_members(value, role, [&has_member](std::string_view member) noexcept {
-        has_member = true;
-        return http_ascii_equals_ignore_case(member, "trailers") ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
-    });
-    return status == http_field_list_parse_status::ok && (role == http_field_list_role::recipient || has_member);
-}
 
 // The standardized Expect field member is defined once so parsers and writers
 // cannot drift on its wire spelling.

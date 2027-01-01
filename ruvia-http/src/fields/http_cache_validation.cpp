@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "fields/http_field_text.h"
+#include "fields/http_field_validation.h"
 #include "fields/http_negotiation_common.h"
 #include "message/http_message_access.h"
 #include "message/http_message_framing_fields.h"

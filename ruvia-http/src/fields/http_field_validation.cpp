@@ -21,6 +21,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_authority.h"
+#include "ruvia/http_content_coding.h"
 #include "ruvia/http_content_length.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_field_syntax.h"
@@ -54,6 +55,72 @@ template <typename forbidden_name_type>
 
 [[nodiscard]] bool is_valid_http_request_trailer_field_value(std::string_view value, http_field_list_role role) noexcept {
     return is_valid_http_trailer_field_value(value, role, is_forbidden_http_request_trailer_field_name);
+}
+
+// Only received HTTP/1 transfer parameters can continue across field lines.
+[[nodiscard]] bool receive_te_member(std::string_view item, bool continued, http1_te_field_state& state) noexcept {
+    if (continued) {
+        if (!consume_http_list_quoted_tail(item)) {
+            return false;
+        }
+        item = http_trim_ows(item);
+        if (!item.empty() && !item.starts_with(';')) {
+            return false;
+        }
+    } else {
+        state.quality_seen_ = false;
+        const auto [coding, suffix] = split_http_field_parameters(item);
+        if (http_ascii_equals_ignore_case(coding, "trailers")) {
+            return suffix.empty();
+        }
+        if (!is_valid_http_header_name(coding)) {
+            return false;
+        }
+        item = suffix;
+    }
+    return http_all_parameters(item, [&state](std::string_view parameter) noexcept {
+        const auto equals = parameter.find('=');
+        if (equals == std::string_view::npos) {
+            return false;
+        }
+        const auto name = http_trim_ows(parameter.substr(0, equals));
+        auto value = http_trim_ows(parameter.substr(equals + 1));
+        if (!http_ascii_equals_ignore_case(name, "q")) {
+            return is_valid_http_header_name(name) && consume_http_list_parameter_value(value) && value.empty();
+        }
+        if (state.quality_seen_ || !parse_negotiation_quality(value, http_field_list_role::recipient)) {
+            return false;
+        }
+        state.quality_seen_ = true;
+        return true;
+    });
+}
+
+[[nodiscard]] bool valid_te(std::string_view value, request_field_framing framing, http_field_list_role role, http1_te_field_state& state) noexcept {
+    if (framing == request_field_framing::http1) {
+        if (role == http_field_list_role::recipient) {
+            return visit_http_list_line(value, state.quoted_, [&state](std::string_view item, bool continued) noexcept {
+                return receive_te_member(item, continued, state);
+            });
+        }
+        // RFC 9112 §7.4: an empty field advertises no optional coding.
+        if (http_trim_ows(value).empty()) {
+            return true;
+        }
+    }
+    return http_visit_list_members(value, role, [framing](std::string_view member) noexcept {
+        if (http_ascii_equals_ignore_case(member, "trailers")) {
+            return http_field_list_parse_status::ok;
+        }
+        // RFC 9113 §8.2.2 and RFC 9114 §4.2 allow only trailers.
+        if (framing == request_field_framing::binary) {
+            return http_field_list_parse_status::malformed;
+        }
+        const auto [coding, suffix] = split_http_field_parameters(member);
+        const auto parsed = parse_http_content_coding_token(coding);
+        const bool valid = parsed && is_http_transfer_coding(*parsed) && !is_legacy_coding_token(coding) && parse_http_weight_parameter(suffix, http_field_list_role::sender);
+        return valid ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
+    }) == http_field_list_parse_status::ok;
 }
 
 [[nodiscard]] bool valid_token_list(std::string_view value, http_field_list_role role) noexcept {
@@ -872,7 +939,7 @@ bool request_field_state::valid_value(http_field_kind kind, std::string_view val
             // The declaration neither frames content nor authorizes actual trailers.
             return role_ == http_field_list_role::recipient || is_valid_http_request_trailer_field_value(value, role_);
         case http_field_kind::te:
-            return framing_ == request_field_framing::binary ? is_valid_binary_http_te_field_value(value, role_) : is_valid_http_te_field_value(value, role_, te_);
+            return valid_te(value, framing_, role_, te_);
         case http_field_kind::expect:
             // Binary field semantics feed the existing 417/ignore policy, not malformed-message rejection.
             return framing_ == request_field_framing::binary || expectations_.update_field(value, true);

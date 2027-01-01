@@ -13,6 +13,7 @@
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_protocol.h"
+#include "ruvia/http_transfer_coding.h"
 
 // HTTP/1 head and trailer scanning. Binary paths never include this header.
 namespace ruvia::detail {
