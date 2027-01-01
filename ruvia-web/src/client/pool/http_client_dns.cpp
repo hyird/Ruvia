@@ -8,9 +8,11 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
+#include <asio/error.hpp>
 #include <asio/ip/tcp.hpp>
 #include <tl/expected.hpp>
 
@@ -220,6 +222,36 @@ task<dns_resolve_result> http_client_pool::resolve_addresses(std::string_view ho
     co_return result;
 }
 
+http_client_pool::dns_operation::dns_operation(http_client_pool& pool) noexcept :
+    pool_(pool) {
+    ++pool_.dns_active_;
+}
+
+http_client_pool::dns_operation::~dns_operation() {
+    if (--pool_.dns_active_ == 0) {
+        pool_.dns_changed_.notify();
+    }
+}
+
+std::optional<http_client_failure> http_client_pool::dns_operation::failure(const dns_resolve_result& result, const stop_token& stop, const operation_deadline& timeout) const {
+    if (pool_.closing_) {
+        return http_client_failure(make_error_code(http_client_errc::closing), "HTTP client pool is closed", std::nullopt, nullptr, false);
+    }
+    if (stop.stop_requested() || result.error_ == asio::error::operation_aborted) {
+        return http_client_failure(std::make_error_code(std::errc::operation_canceled), "HTTP DNS resolution cancelled", std::nullopt, nullptr, false);
+    }
+    if (timeout.expired() || result.error_ == asio::error::timed_out) {
+        return http_client_failure(std::make_error_code(std::errc::timed_out), "HTTP DNS resolution timed out", std::nullopt, nullptr, false);
+    }
+    if (result.error_ == asio::error::no_buffer_space) {
+        return http_client_failure(make_error_code(http_client_errc::queue_full), "HTTP DNS resolution blocking pool queue full", std::nullopt, nullptr, false);
+    }
+    if (result.error_ || (!result.literal_ && result.addresses_.empty())) {
+        return http_client_failure(make_error_code(http_client_errc::resolve_failed), "HTTP DNS resolution failed", std::nullopt, nullptr, false);
+    }
+    return std::nullopt;
+}
+
 task<tl::expected<void, http_client_failure>> http_client_pool::refresh_dns(std::shared_ptr<http_client_pool> self, operation_options options, stop_token host_stop) {
     self->require_fixed_dial();
     try {
@@ -227,25 +259,15 @@ task<tl::expected<void, http_client_failure>> http_client_pool::refresh_dns(std:
         if (self->closing_) {
             co_return tl::unexpected(http_client_failure(make_error_code(http_client_errc::closing), "HTTP client pool is closed", std::nullopt, nullptr, false));
         }
-        ++self->dns_active_;
-        struct refresh_lease final {
-            http_client_pool& pool_;
-            ~refresh_lease() {
-                --pool_.dns_active_;
-                pool_.dns_changed_.notify();
-            }
-        } lease{*self};
+        const dns_operation lease(*self);
         dns_resolver resolver(self->worker_);
         const linked_operation_options linked(options, host_stop, self->dns_stop_.token());
         const stop_token& cancellation = linked.options().stop_token_;
         const operation_deadline timeout(options.timeout_.has_value() ? options.timeout_ : self->config_.connect_timeout_);
         const auto revision = self->dns_revision_;
         auto result = co_await resolver.resolve(self->config_.dial_host_, port_number(self->config_.dial_port_), timeout, {.mode_ = dns_resolve_mode::refresh}, cancellation);
-        if (cancellation.stop_requested()) {
-            co_return tl::unexpected(http_client_failure(std::make_error_code(std::errc::operation_canceled), "HTTP DNS refresh cancelled", std::nullopt, nullptr, false));
-        }
-        if (timeout.expired()) {
-            co_return tl::unexpected(http_client_failure(std::make_error_code(std::errc::timed_out), "HTTP DNS refresh timed out", std::nullopt, nullptr, false));
+        if (auto failure = lease.failure(result, cancellation, timeout)) {
+            co_return tl::unexpected(std::move(*failure));
         }
         if (revision == self->dns_revision_) {
             self->install_addresses(std::move(result));

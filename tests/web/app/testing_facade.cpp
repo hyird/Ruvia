@@ -37,6 +37,7 @@
 #include "ruvia/middleware.h"
 #include "ruvia/model_binding.h"
 #include "ruvia/model_json.h"
+#include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/rate_limiting.h"
 #include "ruvia/request_stream.h"
@@ -1242,9 +1243,9 @@ struct extension final {
 
     ruvia::task<void> join() {
         ruvia::worker_signal next_turn(worker_);
-        if (!worker_.post([&next_turn] {
+        if (!worker_.defer_cleanup([&next_turn] {
             next_turn.notify();
-        }).accepted()) {
+        })) {
             throw std::runtime_error("worker did not accept capability cleanup");
         }
         co_await next_turn.wait();
@@ -1377,6 +1378,27 @@ inline void extension_and_contract_routes(ruvia::routes& r) {
 template <typename host>
 concept exposes_capability_plumbing = requires(host& h) { h.require_stopped(); };
 static_assert(!exposes_capability_plumbing<ruvia::application> && !exposes_capability_plumbing<ruvia::test_app> && !exposes_capability_plumbing<ruvia::http_server> && !exposes_capability_plumbing<ruvia::http_server_group>);
+
+TEST(Ruvia, testing_facade_joins_capabilities_when_external_worker_queue_is_full) {
+    ruvia::worker_pool pool({.worker_count_ = 1, .queue_capacity_ = 1});
+    pool.start();
+    const auto worker = pool.worker(0);
+    ext_events events;
+    std::optional<ruvia::test_app> app(std::in_place, worker);
+    app->routes(testing_facade_core_tests::facade_routes).install([&events](ruvia::worker_capability_catalog& catalog) {
+        register_provider(catalog, events);
+    });
+    EXPECT_EQ(body_of(*app, ruvia::test_request::get("/t/hello")), "hello");
+
+    // Hold the sole admission reservation without blocking the worker.
+    const auto status = worker.post_factory([&app]() -> ruvia::move_only_function<void()> {
+        app.reset();
+        return [] {};
+    });
+    ASSERT_EQ(status, ruvia::post_status::accepted);
+    EXPECT_EQ(events.log_, (std::vector<std::string>{"create-1", "connect-1", "close-1", "join-1", "destroy-1"}));
+    pool.join();
+}
 
 TEST(Ruvia, testing_facade_extensions_rollback_nested_groups_headers_and_outbound_io_metrics) {
     ext_events ev1, ev2;

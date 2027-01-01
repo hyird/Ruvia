@@ -15,7 +15,6 @@
 #include <variant>
 #include <vector>
 
-#include <asio/error.hpp>
 #include <asio/ip/address.hpp>
 #include <asio/ip/tcp.hpp>
 #include <tl/expected.hpp>
@@ -987,33 +986,18 @@ namespace {
     if (!worker.is_current()) {
         throw std::logic_error("DNS resolution must run on its bound worker");
     }
-    const linked_operation_options linked(options, std::move(call_stop), std::move(host_stop));
+    const detail::http_client_pool::dns_operation lease(*pool);
+    const linked_operation_options linked(options, call_stop, host_stop, pool->pool_stop_token());
     const auto& stop = linked.options().stop_token_;
     const operation_deadline timeout(options.timeout_);
-    if (stop.stop_requested()) {
-        co_return tl::unexpected(http_client_failure(std::make_error_code(std::errc::operation_canceled), "HTTP DNS resolution cancelled", std::nullopt, nullptr, false));
-    }
-    if (timeout.expired()) {
-        co_return tl::unexpected(http_client_failure(std::make_error_code(std::errc::timed_out), "HTTP DNS resolution timed out", std::nullopt, nullptr, false));
-    }
     dns_resolver resolver(worker);
-    const auto validator = pool ? pool->config().address_validator_ : nullptr;
-    const std::uint16_t raw_port = pool
-        ? (pool->config().dial_port_ != 0 ? pool->config().dial_port_ : (pool->config().scheme_ == http_scheme::https ? std::uint16_t{443} : std::uint16_t{80}))
-        : std::uint16_t{80};
+    const auto& config = pool->config();
+    const auto& validator = config.address_validator_;
+    const auto raw_port = config.dial_port_ != 0 ? config.dial_port_ : (config.scheme_ == http_scheme::https ? std::uint16_t{443} : std::uint16_t{80});
     const port_number validator_port(raw_port);
     const auto result = co_await resolver.resolve(std::move(host), validator_port, timeout, stop);
-    if (stop.stop_requested() || result.error_ == asio::error::operation_aborted) {
-        co_return tl::unexpected(http_client_failure(std::make_error_code(std::errc::operation_canceled), "HTTP DNS resolution cancelled", std::nullopt, nullptr, false));
-    }
-    if (timeout.expired() || result.error_ == asio::error::timed_out) {
-        co_return tl::unexpected(http_client_failure(std::make_error_code(std::errc::timed_out), "HTTP DNS resolution timed out", std::nullopt, nullptr, false));
-    }
-    if (result.error_ == asio::error::no_buffer_space) {
-        co_return tl::unexpected(http_client_failure(make_error_code(http_client_errc::queue_full), "HTTP DNS resolution blocking pool queue full", std::nullopt, nullptr, false));
-    }
-    if (result.error_ || (!result.literal_ && result.addresses_.empty())) {
-        co_return tl::unexpected(http_client_failure(make_error_code(http_client_errc::resolve_failed), "HTTP DNS resolution failed", std::nullopt, nullptr, false));
+    if (auto failure = lease.failure(result, stop, timeout)) {
+        co_return tl::unexpected(std::move(*failure));
     }
     std::vector<ip_address> addresses;
     const auto append_endpoint = [&](const asio::ip::tcp::endpoint& endpoint) -> bool {

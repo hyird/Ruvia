@@ -20,12 +20,14 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/detail/worker_task.h"
 #include "ruvia/env.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_expectation.h"
 #include "ruvia/http_response.h"
+#include "ruvia/root_task.h"
 #include "ruvia/routes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -221,9 +223,19 @@ struct test_app::impl_type final {
                 table_.reset();
             } else {
                 try {
-                    auto stopped = worker_.submit(stop_capabilities_on_worker(*this, stop_started));
-                    if (stopped.accepted()) {
-                        std::move(stopped).take_value().take_value();
+                    // A full application queue is not worker retirement. Teardown
+                    // must still close and join capabilities on their owner.
+                    auto stopped = std::make_shared<detail::root_result_state<void>>(worker_);
+                    if (worker_.defer_cleanup([this, stopped, stop_started]() noexcept {
+                        detail::worker_task(stop_capabilities_on_worker(*this, stop_started), [stopped](std::exception_ptr failure) noexcept {
+                            if (failure) {
+                                stopped->complete_failure(std::move(failure));
+                            } else {
+                                stopped->complete_success();
+                            }
+                        }).start(worker_);
+                    })) {
+                        detail::root_task_access::make(std::move(stopped)).take_value();
                     } else if (!owned_runtime_.has_value()) {
                         capabilities_->retire_immediately();
                         capabilities_.reset();

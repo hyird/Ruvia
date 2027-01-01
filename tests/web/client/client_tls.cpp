@@ -354,6 +354,30 @@ TEST(Ruvia, dns_disabled_cache_leaves_shared_entries_intact) {
     });
 }
 
+TEST(Ruvia, http_dns_refresh_distinguishes_queue_pressure_and_retired_origins) {
+    run_dns_loop([](const ruvia::worker_ref& worker, ruvia::blocking_pool& pool) -> ruvia::task<void> {
+        ruvia::http_client client(worker, {.base_url_ = "http://localhost:80"});
+        auto original = client.executor();
+        scoped_blocking_gate gate;
+        EXPECT_TRUE(gate.block(pool));
+        // The active lookup fills the only queued slot. A refresh bypasses
+        // its cached flight and needs independent blocking-pool admission.
+        ruvia::task_group lookups(worker);
+        lookups.spawn([](const ruvia::http_executor& ref) -> ruvia::task<void> {
+            EXPECT_EQ(co_await client_error_code(ref.resolve_dns({.timeout_ = 2s})), ruvia::make_error_code(ruvia::http_client_errc::closing));
+        }(original));
+        EXPECT_EQ(co_await client_error_code(original.refresh_dns()), ruvia::make_error_code(ruvia::http_client_errc::queue_full));
+
+        auto cold = original.resolve_dns("127.0.0.1");
+        co_await client.upsert({.base_url_ = "http://127.0.0.1:81"});
+        co_await lookups.join();
+        gate.release();
+        EXPECT_EQ(co_await client_error_code(std::move(cold)), ruvia::make_error_code(ruvia::http_client_errc::closing));
+        EXPECT_EQ(unwrap_client(co_await client.executor().resolve_dns()).size(), 1U);
+        co_await client.shutdown();
+    }, 1);
+}
+
 TEST(Ruvia, dns_singleflight_followers_keep_independent_cancellation_and_deadlines) {
     run_dns_loop([](const ruvia::worker_ref& worker, ruvia::blocking_pool& pool) -> ruvia::task<void> {
         scoped_blocking_gate gate;

@@ -155,6 +155,17 @@ public:
     [[nodiscard]] http_client_stats stats() const noexcept;
     [[nodiscard]] std::vector<ip_endpoint> dns_snapshot() const;
     void update_dns(std::span<const ip_endpoint> addresses);
+    class dns_operation final {
+    public:
+        explicit dns_operation(http_client_pool& pool) noexcept;
+        ~dns_operation();
+        dns_operation(const dns_operation&) = delete;
+        dns_operation& operator=(const dns_operation&) = delete;
+        [[nodiscard]] std::optional<http_client_failure> failure(const dns_resolve_result& result, const stop_token& stop, const operation_deadline& timeout) const;
+
+    private:
+        http_client_pool& pool_;
+    };
     [[nodiscard]] static task<tl::expected<void, http_client_failure>> refresh_dns(std::shared_ptr<http_client_pool> self, operation_options options, stop_token host_stop);
     [[nodiscard]] bool close_connection(std::uint64_t id) noexcept;
     [[nodiscard]] std::uint64_t next_connection_id() noexcept;
