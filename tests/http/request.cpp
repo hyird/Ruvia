@@ -1449,6 +1449,25 @@ TEST(Ruvia, http_accept_encoding_negotiation_and_identity_defaults) {
     }
 }
 
+TEST(Ruvia, accept_tolerates_whitespace_only_around_the_received_media_separator) {
+    for (const auto range : {"text /plain", "text/\tplain", "Text \t/  Plain"}) {
+        SCOPED_TRACE(range);
+        EXPECT_EQ(media_quality({"*/*", std::string(range) + ";q=0"}, "text/plain"), 0);
+        EXPECT_EQ(media_quality({range}, "text/plain"), 1000);
+        EXPECT_EQ(media_quality({"*/*"}, range), 0);
+        EXPECT_FALSE(parse_http_media_range(range));
+        EXPECT_FALSE(is_valid_http_request_application_field("Accept", range));
+        EXPECT_FALSE(is_valid_http_response_field("Accept", range));
+        EXPECT_FALSE(is_valid_http_content_type_field_value(range));
+    }
+    EXPECT_EQ(media_quality({"* / *;q=.2, text / *;q=.6, text / plain;format=flowed;q=0"}, "text/plain;format=flowed"), 0);
+    EXPECT_EQ(media_quality({"* / *;q=.2, text / *;q=.6"}, "text/plain"), 600);
+    EXPECT_EQ(media_quality({"* / *;q=.2"}, "image/png"), 200);
+    for (const auto range : {"te xt/plain", "text/pl ain", "text / /plain", "* / plain", "/ plain", "text /"}) {
+        EXPECT_EQ(media_quality({range}, "text/plain"), 0) << range;
+    }
+}
+
 TEST(Ruvia, accept_bare_wildcard_is_only_an_inbound_media_range) {
     EXPECT_EQ(media_quality({"*;q=.4", "text/*;q=0"}, "image/png"), 400);
     EXPECT_EQ(media_quality({"text/*;q=0", "*"}, "text/plain"), 0);

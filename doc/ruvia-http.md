@@ -6891,7 +6891,7 @@ struct http_media_range final {
 
 本地生成 `Accept` 时，权重 `q` 必须放在对应媒体范围的最后。接收时允许 `q` 出现在其他参数之前，后续参数仍参与媒体类型匹配（[RFC 9110 §12.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1)）。具体匹配优先于通配项，包括权重为零的排除项（[勘误 7138](https://www.rfc-editor.org/errata/eid7138)）。
 
-仅在接收 `Accept` 并协商时，将单独的 `*` 视为 `*/*`，其参数和权重照常参与匹配。生成字段和 `parse_http_media_range` 仍要求完整的 `*/*`。
+仅在接收 `Accept` 并协商时，将单独的 `*` 视为 `*/*`，并容许 `/` 两侧的空格和水平制表符。参数和权重照常参与匹配，例如 `*/*, text / plain;q=0` 仍排除 `text/plain`。生成字段、`parse_http_media_range` 和本地候选仍要求 `/` 两侧无空白，完整通配写作 `*/*`。
 
 接收协商时，权重和 `Accept` 媒体参数的等号两侧可有空格和水平制表符。例如 `text/plain; format = flowed; q = 0, */*` 只排除 `format=flowed` 的 `text/plain`。生成字段、解析单项媒体范围和校验本地候选时仍要求 `name=value`，等号两侧不留空白（[RFC 9110 §5.6.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.6)）。
 

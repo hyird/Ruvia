@@ -276,31 +276,35 @@ struct http_media_type_parameters final {
     }
 };
 
-[[nodiscard]] inline bool http_parse_media_type_token(std::string_view token, bool allow_wildcard, http_media_type_parts& parts) noexcept {
+enum class media_token_use { concrete,
+    range,
+    received_accept };
+
+[[nodiscard]] bool http_parse_media_type_token(borrowed_text input, media_token_use use, http_media_type_parts& parts) noexcept {
+    const auto token = input.view();
     const auto slash = token.find('/');
     if (slash == std::string_view::npos) {
-        return false;
+        if (use != media_token_use::received_accept || token != "*") {
+            return false;
+        }
+        parts = {"*", "*"};
+        return true;
     }
-
-    parts.type_ = token.substr(0, slash);
-    parts.subtype_ = token.substr(slash + 1);
-    const bool type_wildcard = parts.type_ == "*";
-    const bool subtype_wildcard = parts.subtype_ == "*";
-    if ((type_wildcard || subtype_wildcard) && !allow_wildcard) {
-        return false;
+    parts = {token.substr(0, slash), token.substr(slash + 1)};
+    if (use == media_token_use::received_accept) {
+        parts.type_ = http_trim_ows(parts.type_);
+        skip_http_ows(parts.subtype_);
     }
-    if (type_wildcard && !subtype_wildcard) {
-        return false;
+    const bool range = use != media_token_use::concrete;
+    if (parts.type_ == "*") {
+        return range && parts.subtype_ == "*";
     }
-    return (type_wildcard || is_valid_http_header_name(parts.type_)) && (subtype_wildcard || is_valid_http_header_name(parts.subtype_));
+    return is_valid_http_header_name(parts.type_) && (parts.subtype_ == "*" ? range : is_valid_http_header_name(parts.subtype_));
 }
-
-template <http_temporary_owning_char_string value_type>
-bool http_parse_media_type_token(value_type&&, bool, http_media_type_parts&) = delete;
 
 [[nodiscard]] inline bool http_parse_media_type(std::string_view value, http_media_type_parts& parts, http_media_type_parameters& parameters) noexcept {
     const auto [token, suffix] = split_http_field_parameters(value);
-    return http_parse_media_type_token(token, false, parts) && parameters.parse(suffix, parts);
+    return http_parse_media_type_token(token, media_token_use::concrete, parts) && parameters.parse(suffix, parts);
 }
 
 template <http_temporary_owning_char_string value_type>
@@ -793,10 +797,7 @@ void http_accumulate_media_type_acceptance(std::string_view accept, std::span<me
         } else {
             const auto split = split_http_field_parameters(item);
             suffix = split.suffix_;
-            // Some clients abbreviate */* as a bare * in Accept only.
-            if (split.token_ == "*") {
-                range = {"*", "*"};
-            } else if (!http_parse_media_type_token(split.token_, true, range)) {
+            if (!http_parse_media_type_token(split.token_, media_token_use::received_accept, range)) {
                 return true;
             }
             specificity = range.type_ == "*" ? 0 : (range.subtype_ == "*" ? 1 : 2);
@@ -842,7 +843,7 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
     const auto [token, suffix] = split_http_field_parameters(value);
     http_media_type_parts parts;
     const bool accept = use == http_media_type_use::generated_accept;
-    if (!http_parse_media_type_token(token, accept, parts)) {
+    if (!http_parse_media_type_token(token, accept ? media_token_use::range : media_token_use::concrete, parts)) {
         return false;
     }
     // RFC 9110 §8.3.3: the boundary identifies the parts of an actual
@@ -863,7 +864,7 @@ bool valid_generated_accept_query(std::string_view value) noexcept {
     do {
         http_sf_value item;
         http_media_type_parts range;
-        if (!parser.item(item, true) || !http_parse_media_type_token(item.text(), true, range) || !parser.parameters() || !parser.finish_member()) {
+        if (!parser.item(item, true) || !http_parse_media_type_token(item.text(), media_token_use::range, range) || !parser.parameters() || !parser.finish_member()) {
             return false;
         }
     } while (!parser.empty());
@@ -977,7 +978,7 @@ std::optional<http_media_range> parse_http_media_range(borrowed_text value) noex
     detail::http_media_type_parameters::storage_type storage;
     detail::http_media_type_parameters parameters{&storage};
     const auto [token, suffix] = detail::split_http_field_parameters(value.view());
-    if (!detail::http_parse_media_type_token(token, true, parts) || !parameters.parse(suffix, parts, detail::parameter_role::range)) {
+    if (!detail::http_parse_media_type_token(token, detail::media_token_use::range, parts) || !parameters.parse(suffix, parts, detail::parameter_role::range)) {
         return std::nullopt;
     }
     return http_media_range{parts.type_, parts.subtype_, parameters.quality_.value_or(1000), parameters.size_};
