@@ -267,6 +267,19 @@ TEST(RuviaHttpPublicApi, content_decoder_codec_specific_framing_and_stacked_pipe
     EXPECT_TRUE(!decode_stream(zdec, z_wire, out, 1, 1) && out == "first-second" && zdec.state() == ruvia::codec_state::active && zdec.finish_input().holds<ruvia::decode_complete>());
     out.clear();
     EXPECT_TRUE(!decode_stream(mdec, empty_meta, out, 1, 1) && out.empty() && mdec.finish_input().holds<ruvia::decode_complete>());
+    // A known one-byte content size permits single-pass decoding. The window
+    // descriptor still applies to every frame, even after a skippable frame.
+    std::string small_frame("\x28\xb5\x2f\xfd\x80\x68\x01\x00\x00\x00\x09\x00\x00x", 14);
+    EXPECT_EQ(decoded(http_content_coding::zstd, small_frame, 1), "x");  // 8 MiB
+    small_frame[5] = '\x69';                                             // 9 MiB (same exponent, nonzero mantissa)
+    EXPECT_EQ(decode_error(http_content_coding::zstd, small_frame, 1), http_content_decode_error::invalid_content);
+    const auto oversized = std::string(meta) + small_frame;
+    for (const std::size_t frag : {std::size_t{1}, oversized.size()}) {
+        zdec.reset();
+        out.clear();
+        EXPECT_EQ(decode_stream(zdec, oversized, out, frag, 1), http_content_decode_error::invalid_content);
+        EXPECT_TRUE(out.empty());
+    }
     const std::string big_z(9 * 1024 * 1024, 'w');
     EXPECT_EQ(decode_error(http_content_coding::zstd, zstd_compress_with_window(big_z, 24), big_z.size()), http_content_decode_error::invalid_content);
     EXPECT_EQ(decoded(http_content_coding::zstd, encode_http_content(http_content_coding::zstd, big_z, {.max_encoded_bytes_ = big_z.size()}).value(), big_z.size()), big_z);

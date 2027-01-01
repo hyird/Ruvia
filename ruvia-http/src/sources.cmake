@@ -28,6 +28,7 @@ ruvia_feature(HTTP
         src/fields/http_encoding_negotiation.cpp
         src/fields/http_field_validation.cpp
         src/fields/http_header.cpp
+        src/fields/http_link.cpp
         src/fields/http_priority.cpp
         src/fields/http_range.cpp
         src/fields/http_representation.cpp

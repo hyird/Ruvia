@@ -872,7 +872,7 @@ TEST(Ruvia, received_response_dictionaries_preserve_repeated_keys_on_forwarding)
 }
 
 TEST(Ruvia, generated_response_lists_cannot_mix_empty_and_nonempty_lines) {
-    for (const auto field : {http_header_view{"Via", "1.1 relay"}, {"Content-Encoding", "gzip"}, {"Authentication-Info", "nextnonce=\"a,b\""}, {"Proxy-Authentication-Info", "qop=auth"}}) {
+    for (const auto field : {http_header_view{"Via", "1.1 relay"}, {"Content-Encoding", "gzip"}, {"Link", "</a>; rel=next"}, {"Authentication-Info", "nextnonce=\"a,b\""}, {"Proxy-Authentication-Info", "qop=auth"}}) {
         SCOPED_TRACE(field.name());
         http_response response;
         response.header(field.name(), "");
@@ -884,6 +884,15 @@ TEST(Ruvia, generated_response_lists_cannot_mix_empty_and_nonempty_lines) {
         const std::array lines{field, http_header_view{field.name(), ""}};
         EXPECT_TRUE(interim_rejects_untouched(lines, '@'));
     }
+}
+
+TEST(Ruvia, link_forwarding_preserves_received_values_without_generating_them) {
+    const std::array fields{http_header_view{"Link", "<a>; rel=prev; rel=next"}};
+    http_response response;
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(response, fields));
+    EXPECT_NE(emit_buffered(response).find("Link: <a>; rel=prev; rel=next\r\n"), std::string::npos);
+    EXPECT_THROW(response.header("Link", fields[0].value()), std::invalid_argument);
+    EXPECT_TRUE(interim_rejects_untouched(fields, '@'));
 }
 
 TEST(Ruvia, optional_response_challenges_preserve_lists_and_check_generated_parameters) {
@@ -923,6 +932,29 @@ TEST(Ruvia, received_challenge_parameters_span_lines_but_not_token68) {
         ASSERT_TRUE(ruvia::merge_http_304_response_headers(response, invalid));
         EXPECT_THROW((void)emit_buffered(response), std::invalid_argument) << value;
     }
+}
+
+TEST(Ruvia, challenge_quoted_values_span_field_lines_without_starting_a_new_scheme) {
+    http_response response;
+    response.status(http_status::unauthorized);
+    constexpr http_header_view first{"WWW-Authenticate", "Digest realm = \"one\\"};
+    constexpr http_header_view middle{"WWW-Authenticate", "Basic realm=hidden"};
+    const std::array received{first, middle, http_header_view{"WWW-Authenticate", R"(two\",three", nonce = x, Basic realm=y)"}};
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(response, received));
+    EXPECT_NE(emit_buffered(response).find("WWW-Authenticate: Digest realm = \"one\\\r\nWWW-Authenticate: Basic realm=hidden\r\nWWW-Authenticate: two\\\",three\", nonce = x, Basic realm=y\r\n"), std::string::npos);
+    for (const auto tail : {"open", "two\"junk", "two\", REALM = again"}) {
+        const std::array invalid{first, middle, http_header_view{"WWW-Authenticate", tail}};
+        ASSERT_TRUE(ruvia::merge_http_304_response_headers(response, invalid));
+        EXPECT_THROW((void)emit_buffered(response), std::invalid_argument) << tail;
+    }
+
+    http_response proxy;
+    proxy.status(http_status::proxy_authentication_required);
+    proxy.header("Proxy-Authenticate", "Digest realm=\"one");
+    proxy.header("Proxy-Authenticate", "two\", nonce=x", http_response_header_mode::append);
+    EXPECT_NE(emit_buffered(proxy).find("Proxy-Authenticate: Digest realm=\"one\r\nProxy-Authenticate: two\", nonce=x\r\n"), std::string::npos);
+    proxy.header("Proxy-Authenticate", ", Basic", http_response_header_mode::append);
+    EXPECT_THROW((void)emit_buffered(proxy), std::invalid_argument);
 }
 
 TEST(Ruvia, required_response_fields_validate_combined_sender_lists) {
@@ -1315,10 +1347,10 @@ TEST(Ruvia, response_header_staging_vary_transfer_and_self_aliasing) {
     }
     EXPECT_THROW(self_f.transfer_from(self_f, static_cast<http_response_header_transfer>(255)), std::invalid_argument);
 
-    for (const auto& [k, v, m] : std::array<std::tuple<std::string_view, std::string_view, http_response_header_mode>, 6>{{{"Set-Cookie", "a=old", http_response_header_mode::replace}, {"Link", "first", http_response_header_mode::append}, {"X-Tag", "one", http_response_header_mode::replace}, {"Link", "second", http_response_header_mode::append}, {"Set-Cookie", "b=old", http_response_header_mode::append}, {"Vary", "Origin", http_response_header_mode::replace}}}) {
+    for (const auto& [k, v, m] : std::array<std::tuple<std::string_view, std::string_view, http_response_header_mode>, 6>{{{"Set-Cookie", "a=old", http_response_header_mode::replace}, {"X-List", "first", http_response_header_mode::append}, {"X-Tag", "one", http_response_header_mode::replace}, {"X-List", "second", http_response_header_mode::append}, {"Set-Cookie", "b=old", http_response_header_mode::append}, {"Vary", "Origin", http_response_header_mode::replace}}}) {
         pdst.header(k, v, m);
     }
-    for (const auto& [k, v, m] : std::array<std::tuple<std::string_view, std::string_view, http_response_header_mode>, 7>{{{"link", "final", http_response_header_mode::replace}, {"Set-Cookie", "c=new", http_response_header_mode::replace}, {"x-tag", "one", http_response_header_mode::append}, {"X-Tag", "One", http_response_header_mode::append}, {"Vary", "Origin", http_response_header_mode::append}, {"X-Tag", "one", http_response_header_mode::append}, {"Vary", "Accept", http_response_header_mode::append}}}) {
+    for (const auto& [k, v, m] : std::array<std::tuple<std::string_view, std::string_view, http_response_header_mode>, 7>{{{"x-list", "final", http_response_header_mode::replace}, {"Set-Cookie", "c=new", http_response_header_mode::replace}, {"x-tag", "one", http_response_header_mode::append}, {"X-Tag", "One", http_response_header_mode::append}, {"Vary", "Origin", http_response_header_mode::append}, {"X-Tag", "one", http_response_header_mode::append}, {"Vary", "Accept", http_response_header_mode::append}}}) {
         psrc.header(k, v, m);
     }
     pdst.transfer_from(psrc, http_response_header_transfer::assign);
@@ -1362,9 +1394,9 @@ TEST(Ruvia, response_header_staging_vary_transfer_and_self_aliasing) {
     alias.header("X-Owned", "replaced-with-longer-owned-header-value");
     alias.header("X-Owned", alias.header("X-Owned")->substr(14));
     const auto borrowed_val = *alias.header("X-Copy");
-    alias.header("Link", {}, http_response_header_mode::append);
+    alias.header("X-List", {}, http_response_header_mode::append);
     for (int i = 0; i < 64; ++i) {
-        alias.header("Link", borrowed_val, http_response_header_mode::append);
+        alias.header("X-List", borrowed_val, http_response_header_mode::append);
     }
     alias.header("Allow", "FOO, BAR");
     const auto cur_allow = *alias.header("Allow");

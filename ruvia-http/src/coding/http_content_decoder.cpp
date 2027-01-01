@@ -162,13 +162,14 @@ http_content_decode_result http_content_decoder_stream::decode_active(std::strin
                     throw http_content_codec_error("failed to reset gzip member decoder");
                 }
             }
-            // zstd starts the next concatenated frame automatically.
-            boundary_ = false;
         }
         // Only a full native output window can leave bytes to drain without
         // more input. Terminal errors and member boundaries take priority.
         if (!drain_pending_ && consumed == input.size()) {
             return {consumed, decode_need_input{}};
+        }
+        if (coding_ == http_content_coding::zstd && (!received_input_ || boundary_) && zstd_decoder_stream::exceeds_http_window(input.substr(consumed))) {
+            return fail(consumed, http_content_decode_error::invalid_content);
         }
         char probe;
         const auto room = options_.max_decoded_bytes_ - decoded_bytes_;

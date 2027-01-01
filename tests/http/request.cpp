@@ -285,7 +285,7 @@ TEST(Ruvia, early_data_and_end_to_end_controls_are_header_only) {
     EXPECT_FALSE(is_valid_http_response_field("EARLY-DATA", "1"));
     http_response response;
     EXPECT_THROW(response.header("Early-Data", "1"), std::invalid_argument);
-    for (const auto field : {http_header_view{"early-data", "1"}, {"Priority", "u=2"}, {"CDN-Cache-Control", "public"}, {"Want-Content-Digest", "sha-256=1"}, {"want-repr-digest", "sha-512=10"}, {"Accept-Patch", "text/patch"}, {"accept-query", "application/sql"}}) {
+    for (const auto field : {http_header_view{"early-data", "1"}, {"Priority", "u=2"}, {"CDN-Cache-Control", "public"}, {"Want-Content-Digest", "sha-256=1"}, {"want-repr-digest", "sha-512=10"}, {"Accept-Patch", "text/patch"}, {"accept-query", "application/sql"}, {"Link", "</a>; rel=next"}}) {
         SCOPED_TRACE(field.name());
         http_request_trailers request;
         EXPECT_EQ(request.append(field.name(), field.value()), http_request_trailer_status::forbidden_field);
@@ -293,6 +293,33 @@ TEST(Ruvia, early_data_and_end_to_end_controls_are_header_only) {
         EXPECT_TRUE(rejects_response_trailers(trailers));
         EXPECT_FALSE(is_valid_http_response_field("Trailer", field.name()));
         EXPECT_THROW(response.header("Connection", field.name()), std::invalid_argument);
+    }
+}
+
+TEST(Ruvia, generated_links_validate_each_target_and_its_own_relation_and_attributes) {
+    for (const auto value : {
+             "", "<>; rel=self", "</a,b;c?p=1,2#x>; REL=next; flag; ext=one; ext=two",
+             R"(</terms>; rel="copyright"; anchor="#foo"; hreflang=en; HREFLANG="fr-CA")",
+             R"(</>; rel="start  https://example.net/relation/other;a,b"; rev=prev; type="application/ld+json")",
+             R"(</a>; rel="n\ext"; title="one\", two; three"; title*=UTF-8'de'n%c3%a4chstes, </b>; rel=prev; title=two)",
+             R"(</style.css> ; rel=preload; as=style; media="screen, print"; crossorigin)"
+         }) {
+        SCOPED_TRACE(value);
+        EXPECT_TRUE(is_valid_http_request_application_field("Link", value));
+        EXPECT_TRUE(is_valid_http_response_field("lInK", value));
+    }
+    for (const auto value : {
+             "a; rel=next", "</a; rel=next", "</bad%>; rel=next", "<https:///a>; rel=next", ",</a>; rel=next", "</a>; rel=next,",
+             "</a>", "</a>; rel", "</a>; rel=\"\"", "</a>; rel=next; ReL=prev", "</a>; rel=next, </b>; title=missing",
+             "</a>; rel =next", "</a>; rel= next", "</a>; rel=/relative", "</a>; rel=bad_name", "</a>; rel=\"next \"",
+             "</a>; rel=\"next\tprev\"", "</a>; rel=\"https:///bad\"", "</a>; rel=next; anchor=\"bad escape\"",
+             "</a>; rel=next; hreflang=*", "</a>; rel=next; title*=UTF-8''%FF", "</a>; rel=next; type=\"text/*\"",
+             "</a>; rel=next; title=x; TITLE=y", "</a>; rel=next; media=print; media=screen", "</a>; rel=next; type=\"a/b\"; type=\"c/d\"",
+             "</a>; rel=next; ext=", "</a>; rel=next; ext=\"open", "</a>; rel=next;; flag"
+         }) {
+        SCOPED_TRACE(value);
+        EXPECT_FALSE(is_valid_http_request_application_field("link", value));
+        EXPECT_FALSE(is_valid_http_response_field("LINK", value));
     }
 }
 

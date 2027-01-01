@@ -274,10 +274,10 @@ TEST(Ruvia, response_header_multiplicity_removal_set_cookie_and_take_headers) {
     EXPECT_TRUE(spilled.headers().size() == 9U && header_values(spilled, "X-Repeated").size() == 2U);
     spilled.header("X-Repeated", "replacement");
     EXPECT_TRUE(spilled.headers().size() == 8U && spilled.header("X-Repeated") == "replacement");
-    spilled.header("Link", "</a>", http_response_header_mode::append);
-    spilled.header("link", "</b>", http_response_header_mode::append);
-    spilled.header("LINK", "</final>");
-    EXPECT_EQ(header_values(spilled, "Link"), (std::vector<std::string_view>{"</final>"}));
+    spilled.header("Link", "</a>; rel=next", http_response_header_mode::append);
+    spilled.header("link", "</b>; rel=prev", http_response_header_mode::append);
+    spilled.header("LINK", "</final>; rel=self");
+    EXPECT_EQ(header_values(spilled, "Link"), (std::vector<std::string_view>{"</final>; rel=self"}));
 
     // Set-Cookie append replaces the case-sensitive wire name; plain set collapses all lines.
     http_response cookies;
@@ -325,14 +325,14 @@ TEST(Ruvia, response_header_multiplicity_removal_set_cookie_and_take_headers) {
         r.header("Content-Type", "text/plain");
         const std::string big(512, 'x');
         r.header("X-Value", big);
-        r.header("Link", "</first>", http_response_header_mode::append);
-        r.header("Link", "</second>", http_response_header_mode::append);
+        r.header("Link", "</first>; rel=first", http_response_header_mode::append);
+        r.header("Link", "</second>; rel=next", http_response_header_mode::append);
         const auto* const storage = r.header("X-Value")->data();
         const auto taken = std::move(r).take_headers();
         EXPECT_TRUE(r.headers().empty() && r.status() == http_status::created && r.body() == "unchanged");
         r.header("X-Value", "replacement");
         ASSERT_EQ(taken.size(), 4U);
-        EXPECT_TRUE(taken.header("content-type") == "text/plain" && taken.header("x-value") == big && taken.header("x-value")->data() == storage && taken.begin()[2].value() == "</first>" && taken.begin()[3].value() == "</second>");
+        EXPECT_TRUE(taken.header("content-type") == "text/plain" && taken.header("x-value") == big && taken.header("x-value")->data() == storage && taken.begin()[2].value() == "</first>; rel=first" && taken.begin()[3].value() == "</second>; rel=next");
     }
 }
 

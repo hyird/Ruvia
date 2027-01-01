@@ -336,7 +336,7 @@ TEST(Ruvia, http3_interim_response_ordering_peer_limit_and_stop_sending) {
         http3_peers peers({}, {.settings_ = {.max_field_section_size_ = 256}});
         http3_event_log req, client;
         ASSERT_TRUE(peers.send_request(0, get_request_head, true, req));
-        const std::string large(512, 'x');
+        const auto large = "</" + std::string(512, 'x') + ">; rel=preload";
         const std::array oversized{ruvia::http_header_view{"link", large}};
         EXPECT_TRUE(rejected_with(peers.server_.submit_interim_response_head(0, ruvia::http_interim_response_head(ruvia::http_status::early_hints, oversized)), ruvia::http_response_head_error::invalid_message));
 

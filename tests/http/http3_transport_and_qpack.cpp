@@ -644,6 +644,35 @@ TEST(Ruvia, http3_quic_retirement_preserves_a_complete_qpack_blocked_response) {
     EXPECT_TRUE(peers.client_.drained());
 }
 
+TEST(Ruvia, http3_cancel_after_fin_abandons_blocked_qpack_without_stopping_the_closed_half) {
+    for (const bool goaway : {false, true}) {
+        http3_peers peers;
+        ASSERT_TRUE(peers.exchange_settings());
+        http3_event_log request, response;
+        ASSERT_TRUE(peers.send_request(0, get_request_head, true, request));
+        std::string wire;
+        append_http3_wire_frame(wire, 1, std::string_view("\x02\0\xd9\x80", 4));
+        ASSERT_EQ(receive_http3_wire_response(peers, 0, wire, true, response).status_, ruvia::http3_transport_status::accepted);
+        ASSERT_TRUE(peers.client_.header_block_in_progress());
+        if (goaway) {
+            ASSERT_EQ(receive_http3_wire(peers.client_, 3, wire_goaway(0), false, peers.timestamp_, response).status_, ruvia::http3_transport_status::accepted);
+            ASSERT_EQ(peers.client_.close_stream(0, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
+        } else {
+            ASSERT_EQ(peers.client_.close_stream(0, ruvia::http3_error_code::request_cancelled, std::nullopt), ruvia::http3_transport_status::accepted);
+        }
+        drain_events(peers.client_, response);
+        EXPECT_EQ(response.sequence_, goaway ? "GU" : "C");
+        EXPECT_FALSE(peers.client_.header_block_in_progress());
+
+        // A late insertion cannot revive the abandoned response.
+        std::string encoder;
+        append_qpack_integer(encoder, 4096, 5, 0x20);
+        encoder.append("\x41x\x01y");
+        ASSERT_EQ(receive_http3_wire(peers.client_, 7, encoder, false, peers.timestamp_, response).status_, ruvia::http3_transport_status::accepted);
+        EXPECT_FALSE(response.names_message(0));
+    }
+}
+
 TEST(Ruvia, http3_reset_first_reported_at_retirement_cancels_incomplete_qpack) {
     // A partial field section and a QPACK-blocked one each need one cancellation.
     for (const auto wire : {std::string_view("\x01\x04\0", 3), std::string_view("\x01\x04\x02\0", 4), std::string_view("\x01\x04\x02\0\xd9\x80", 6)}) {

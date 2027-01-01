@@ -502,7 +502,7 @@ TEST(Ruvia, context_response_builders_headers_overrides_and_owned_fields) {
         const auto cfg_csv = ruvia::response::text("a,b", {.headers_ = csv});
         EXPECT_TRUE(cfg_csv.header("Content-Type") == "text/csv" && cfg_csv.header("X-Content-Type-Options") == "nosniff");
 
-        const std::array links{http_header_view{"Link", "<a>"}, http_header_view{"Link", "<b>"}};
+        const std::array links{http_header_view{"Link", "<a>; rel=prev"}, http_header_view{"Link", "<b>; rel=next"}};
         for (const bool is_err : {false, true}) {
             const auto r = is_err ? ruvia::response::error({.status_ = ruvia::http_status::conflict}, {.headers_ = links}) : ruvia::response::text("x", {.headers_ = links});
             std::vector<std::string_view> seen;
@@ -511,7 +511,7 @@ TEST(Ruvia, context_response_builders_headers_overrides_and_owned_fields) {
                     seen.push_back(h.value());
                 }
             }
-            EXPECT_EQ(seen, (std::vector<std::string_view>{"<a>", "<b>"}));
+            EXPECT_EQ(seen, (std::vector<std::string_view>{"<a>; rel=prev", "<b>; rel=next"}));
         }
 
         // Builders reject options for fields they own, accept unrelated headers.

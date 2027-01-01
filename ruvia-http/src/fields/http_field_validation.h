@@ -26,6 +26,10 @@ namespace ruvia::detail {
 
 [[nodiscard]] bool valid_generated_http_date(std::string_view value) noexcept;
 
+[[nodiscard]] bool valid_language_tag(std::string_view tag) noexcept;
+[[nodiscard]] bool valid_extended_parameter(std::string_view value) noexcept;
+[[nodiscard]] bool valid_generated_link(std::string_view value) noexcept;
+
 // RFC 10025 §4.1.1: the server grammar, not the user-agent parser.
 [[nodiscard]] bool valid_generated_set_cookie(std::string_view value) noexcept;
 
@@ -68,7 +72,7 @@ struct request_trailer_state final {
 // These lists are checked on insertion, before a response has a status.
 [[nodiscard]] constexpr bool response_list_checked_on_insertion(http_field_kind kind) noexcept {
     return kind == http_field_kind::accept_patch || kind == http_field_kind::accept_query ||
-        kind == http_field_kind::content_language || kind == http_field_kind::content_encoding || kind == http_field_kind::via ||
+        kind == http_field_kind::content_language || kind == http_field_kind::content_encoding || kind == http_field_kind::link || kind == http_field_kind::via ||
         kind == http_field_kind::authentication_info || kind == http_field_kind::proxy_authentication_info || kind == http_field_kind::alt_svc;
 }
 
@@ -196,7 +200,8 @@ struct http_etag_list_match_result final {
 // Senders check the list grammar; recipients also compare its tags.
 [[nodiscard]] http_etag_list_match_result http_parse_etag_list(std::string_view values, http_field_list_role role, std::string_view expected = {}, bool strong = false) noexcept;
 
-// RFC 9110 §11.2: an empty result denotes a malformed auth-param.
+// RFC 9110 §11.2: validate the first part of an auth-param. The list
+// walker owns quoted-string continuation and must check the final quote.
 [[nodiscard]] std::string_view http_auth_param_name(std::string_view member, http_field_list_role role) noexcept;
 
 // RFC 6454 §§7.1, 7.3: only senders must suppress consecutive duplicates.

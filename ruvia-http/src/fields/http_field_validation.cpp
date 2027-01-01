@@ -110,9 +110,11 @@ template <typename forbidden_name_type>
     return false;
 }
 
-// Content-Language uses tags, not Accept-Language's broader ranges.
+}  // namespace
+
+// Content-Language and Link use tags, not Accept-Language's broader ranges.
 // Check structure and uniqueness without consulting a dated IANA registry.
-[[nodiscard]] bool valid_language_tag(std::string_view tag) noexcept {
+bool valid_language_tag(std::string_view tag) noexcept {
     if (tag == "*" || !valid_basic_language_range(tag)) {
         return false;
     }
@@ -185,13 +187,9 @@ template <typename forbidden_name_type>
     return true;
 }
 
-[[nodiscard]] bool valid_generated_content_language(std::string_view value) noexcept {
-    return value.empty() || http_visit_token_list(value, http_field_list_role::sender, valid_language_tag) == http_field_list_parse_status::ok;
-}
-
 // RFC 8187 §3.2.1: producers use UTF-8; the optional language is a tag,
 // not a range. Both cases of HEXDIG are legal here (unlike SF strings).
-[[nodiscard]] bool valid_extended_filename(std::string_view value) noexcept {
+bool valid_extended_parameter(std::string_view value) noexcept {
     constexpr std::string_view prefix = "UTF-8'";
     if (!http_ascii_starts_with_ignore_case(value, prefix)) {
         return false;
@@ -221,6 +219,12 @@ template <typename forbidden_name_type>
     return text.complete();
 }
 
+namespace {
+
+[[nodiscard]] bool valid_generated_content_language(std::string_view value) noexcept {
+    return value.empty() || http_visit_token_list(value, http_field_list_role::sender, valid_language_tag) == http_field_list_parse_status::ok;
+}
+
 [[nodiscard]] bool valid_generated_content_disposition(std::string_view value) noexcept {
     const auto [type, suffix] = split_http_field_parameters(value);
     if (!is_valid_http_header_name(type)) {
@@ -239,7 +243,7 @@ template <typename forbidden_name_type>
             return false;
         }
         const auto argument = http_trim_ows(member.substr(equals + 1));
-        return http_ascii_equals_ignore_case(name, "filename*") ? valid_extended_filename(argument) : is_http_token_or_quoted_string(argument);
+        return http_ascii_equals_ignore_case(name, "filename*") ? valid_extended_parameter(argument) : is_http_token_or_quoted_string(argument);
     });
 }
 
@@ -390,9 +394,11 @@ template <typename forbidden_name_type>
 }
 
 [[nodiscard]] bool valid_generated_auth_params(std::string_view value) noexcept {
-    return value.empty() || http_visit_list_members(value, http_field_list_role::sender, [](std::string_view member) noexcept {
-        return http_auth_param_name(member, http_field_list_role::sender).empty() ? http_field_list_parse_status::malformed : http_field_list_parse_status::ok;
-    }) == http_field_list_parse_status::ok;
+    bool quoted = false;
+    const auto valid = [](std::string_view member, bool) noexcept {
+        return !http_auth_param_name(member, http_field_list_role::sender).empty();
+    };
+    return value.empty() || (visit_http_list_line(value, quoted, valid, http_field_list_role::sender) && !quoted);
 }
 
 [[nodiscard]] bool valid_generated_credentials(std::string_view value) noexcept {
@@ -755,7 +761,7 @@ std::string_view http_auth_param_name(std::string_view member, http_field_list_r
     if (role == http_field_list_role::recipient) {
         suffix = http_trim_ows(suffix);
     }
-    return is_http_token_or_quoted_string(suffix) ? member.substr(0, size) : std::string_view{};
+    return consume_http_list_parameter_value(suffix) && suffix.empty() ? member.substr(0, size) : std::string_view{};
 }
 
 bool is_valid_http_origin_field_value(std::string_view value, http_field_list_role role) noexcept {
@@ -791,6 +797,8 @@ bool request_field_state::valid_value(http_field_kind kind, std::string_view val
             return application_role_ == http_field_list_role::recipient || valid_generated_credentials(value);
         case http_field_kind::max_forwards:
             return application_role_ == http_field_list_role::recipient || parse_http_max_forwards_value(value).has_value();
+        case http_field_kind::link:
+            return application_role_ == http_field_list_role::recipient || valid_generated_link(value);
         case http_field_kind::via:
             return application_role_ == http_field_list_role::recipient || valid_generated_via(value);
         case http_field_kind::alt_used:
@@ -881,7 +889,7 @@ request_field_status request_field_state::validate_known(http_field_kind kind, s
     // Empty #lists and the "*" alternative to #entity-tag must stand
     // alone across field lines (RFC 9110 §§5.2, 5.6.1.1, 13.1.1–2).
     const bool etag_list = kind == http_field_kind::if_match || kind == http_field_kind::if_none_match;
-    const bool application_list = etag_list || negotiation_field(kind) || kind == http_field_kind::content_language || kind == http_field_kind::content_encoding || kind == http_field_kind::via || kind == http_field_kind::cache_control;
+    const bool application_list = etag_list || negotiation_field(kind) || kind == http_field_kind::content_language || kind == http_field_kind::content_encoding || kind == http_field_kind::link || kind == http_field_kind::via || kind == http_field_kind::cache_control;
     if ((role_ == http_field_list_role::sender && (kind == http_field_kind::te || kind == http_field_kind::trailer)) || (application_role_ == http_field_list_role::sender && application_list)) {
         const auto bit = http_field_kind_known_bit(kind);
         const bool exclusive = value.empty() || (etag_list && value == "*");
@@ -965,10 +973,8 @@ void http_request_expectations::update(std::string_view value) noexcept {
 
 bool http_request_expectations::update_field(std::string_view value, bool check_syntax) noexcept {
     bool quoted = (flags_ & quoted_flag) != 0;
-    bool valid = true;
-    detail::visit_http_list_line(value, quoted, [&](std::string_view member, bool continued) noexcept {
+    const bool valid = detail::visit_http_list_line(value, quoted, [&](std::string_view member, bool continued) noexcept {
         if (check_syntax && !detail::http_expectation_item(member, continued)) {
-            valid = false;
             return false;
         }
         // A continuation is part of an already observed extension, even
@@ -1159,6 +1165,8 @@ bool valid_response_field_value(const http_field_classification& field, std::str
         case http_field_kind::forwarded:
         case http_field_kind::early_data:
             return false;  // RFC 7239 §4, RFC 8470 §5.1: requests only, even at proxies.
+        case http_field_kind::link:
+            return role == http_field_list_role::recipient || valid_generated_link(value);
         case http_field_kind::via:
             return role == http_field_list_role::recipient || valid_generated_via(value);
         case http_field_kind::accept_patch:

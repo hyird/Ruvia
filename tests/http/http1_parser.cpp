@@ -734,6 +734,24 @@ TEST(Ruvia, http1_connect_handoff_distinguishes_request_and_response_close) {
     EXPECT_TRUE(head.view().empty());
 }
 
+TEST(Ruvia, http1_partial_response_distinguishes_empty_buffer_from_pending_stream) {
+    const auto parsed = parse_http1_request_message("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nRange: bytes=0-0,2-2\r\n\r\n");
+    ASSERT_TRUE(parsed.complete());
+    const auto stream = ruvia::plan_http1_response_stream(parsed.state_, http1_close_policy::allow_reuse, ruvia::http1_request_body_consumption::complete);
+    for (const auto& [name, value] : {std::pair{"Content-Range", "bytes 0-0/3"}, std::pair{"Content-Type", "multipart/byteranges; boundary=part"}}) {
+        ruvia::http_response response;
+        response.status(ruvia::http_status::partial_content);
+        response.header(name, value);
+        EXPECT_EQ(ruvia::commit_http1_final_response(response, parsed.state_.connection_plan()), tl::unexpected(ruvia::http_response_head_error::invalid_message));
+        EXPECT_FALSE(response.header("Connection"));
+
+        const auto prepared = ruvia::prepare_http1_response_stream_head(std::move(response), stream);
+        ASSERT_TRUE(prepared);
+        EXPECT_EQ(prepared->response_head_plan().framing().kind(), http1_framing_kind::chunked);
+        EXPECT_EQ(prepared->response().header("Connection"), "close");
+    }
+}
+
 TEST(Ruvia, http1_response_signals_planned_persistence_after_connection_field_changes) {
     for (const auto& [wire, option] : {
              std::pair{"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", "close"},

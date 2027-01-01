@@ -540,7 +540,9 @@ namespace {
 }  // namespace
 
 tl::expected<http1_request_connection_plan, http_response_head_error> commit_http1_final_response(http_response& response, http1_request_connection_plan plan) {
-    const auto length = response.status() == http_status::partial_content && response.has_body() ? std::optional{response.body_size()} : std::nullopt;
+    // A buffered 206 without a body has a known length of zero, not a
+    // pending stream. Check it before changing Connection (RFC 9110 §15.3.7).
+    const auto length = response.status() == http_status::partial_content ? std::optional{response.body_size()} : std::nullopt;
     return commit_http1_response(response, plan, plan.request_method(), length);
 }
 

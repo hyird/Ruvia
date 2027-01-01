@@ -114,7 +114,7 @@ inline constexpr std::array<bool, 256> http_field_value_char_table = [] {
 // response-sender semantics for known fields (Content-Type, Content-Encoding,
 // Content-Language, Trailer, ETag, Allow, Accept-Ranges, Vary, Accept,
 // Accept-Encoding, Date, Last-Modified, Expires, Age, Cache-Control, Retry-After, Server,
-// Location, Content-Location, Via, Authentication-Info, Proxy-Authentication-Info,
+// Location, Content-Location, Link, Via, Authentication-Info, Proxy-Authentication-Info,
 // Alt-Svc, Accept-Patch, Accept-Query and Capsule-Protocol), without allocating.
 // Rejects known request-only fields (RFC 9110 §2.2). Does not apply request
 // value grammar, request-managed field bans, or recipient checks. Callers remain responsible

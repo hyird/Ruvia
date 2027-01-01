@@ -76,12 +76,15 @@ void http3_connection::impl::report_unprocessed(stream_state& stream) {
     stream.disposition_ = stream_disposition::unprocessed;
     const auto public_id = static_cast<http_stream_id>(stream.id_);
     progress_.mark_stream(public_id);
+    // A FIN can leave QPACK work to cancel, but no stream data to stop
+    // (RFC 9000 §19.5, RFC 9204 §2.2.2.2).
+    const bool stop_sending = stream.read_open_on_transport();
     const stream_halves remaining{.read_ = stream.message_.read_open(), .write_ = stream.write_open_on_transport()};
     if (remaining.read_ || remaining.write_) {
         abort_stream(stream, remaining);
     }
     events_.push(detail::http_stream_event_access::make<http_stream_request_unprocessed_event>(public_id));
-    if (remaining.read_) {
+    if (stop_sending) {
         publish_action(stream.id_, http3_transport_action::stop_sending, http3_error_code::request_cancelled, http3_transport_action_origin::local);
     }
     if (remaining.write_) {
@@ -355,7 +358,7 @@ void http3_connection::impl::report_goaway_unprocessed(std::int64_t goaway_id) {
         if ((stream.id_ & 3) == 0 && stream.id_ >= goaway_id && stream.message_.head_submitted() && !stream.unprocessed() && !stream.message_.received_any_response_head()) {
             candidates.append(&stream);
             // One unprocessed event, plus a cancellation for each open half.
-            signals += 1U + static_cast<std::size_t>(stream.message_.read_open()) + static_cast<std::size_t>(stream.write_open_on_transport());
+            signals += 1U + static_cast<std::size_t>(stream.read_open_on_transport()) + static_cast<std::size_t>(stream.write_open_on_transport());
         }
     });
     events_.reserve_signals(signals);

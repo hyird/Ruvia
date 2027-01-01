@@ -207,6 +207,9 @@ public:
         [[nodiscard]] bool write_aborted() const noexcept {
             return write_phase_ == write_phase::aborted;
         }
+        [[nodiscard]] bool read_open_on_transport() const noexcept {
+            return !received_fin_ && message_.read_open();
+        }
         [[nodiscard]] bool write_open_on_transport() const noexcept {
             return !write_aborted() && write_phase_ != write_phase::fin_committed;
         }

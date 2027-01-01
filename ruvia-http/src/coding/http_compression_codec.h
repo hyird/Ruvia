@@ -298,6 +298,7 @@ public:
     [[nodiscard]] ZSTD_DStream* native() const noexcept {
         return stream_.get();
     }
+    [[nodiscard]] static bool exceeds_http_window(std::string_view input) noexcept;
     void rethrow_allocation_failure() {
         allocation_.rethrow_if_failed();
     }

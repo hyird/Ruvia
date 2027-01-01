@@ -201,12 +201,9 @@ private:
 
 [[nodiscard]] inline bool is_valid_http_te_field_value(std::string_view value, http_field_list_role role, http1_te_field_state& state) noexcept {
     if (role == http_field_list_role::recipient) {
-        bool valid = true;
-        visit_http_list_line(value, state.quoted_, [&](std::string_view item, bool continued) noexcept {
-            valid = is_valid_http_te_field_item(item, role, state, continued);
-            return valid;
+        return visit_http_list_line(value, state.quoted_, [&](std::string_view item, bool continued) noexcept {
+            return is_valid_http_te_field_item(item, role, state, continued);
         });
-        return valid;
     }
     // RFC 9112 section 7.4 explicitly permits an empty TE field. It advertises
     // no optional transfer coding; chunked remains implicitly acceptable.

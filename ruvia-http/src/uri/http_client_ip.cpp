@@ -117,47 +117,22 @@ struct forwarded_hop final {
     return true;
 }
 
-// Only an inspected value with quoted-pairs needs scratch storage. The
-// lexical pass already checked the entire quoted-string.
-template <typename visitor_type>
-[[nodiscard]] bool visit_escaped_forwarded_value(std::string_view value, visitor_type visitor) noexcept {
-    std::array<char, max_http_header_bytes> decoded;
-    std::size_t size = 0;
-    http_quoted_string_cursor cursor(value);
-    unsigned char byte = 0;
-    while (cursor.next(byte)) {
-        if (size == decoded.size()) {
-            return false;
-        }
-        decoded[size++] = static_cast<char>(byte);
-    }
-    return visitor(std::string_view(decoded.data(), size));
-}
-
-template <typename visitor_type>
-[[nodiscard]] bool visit_forwarded_value(std::string_view value, visitor_type visitor) noexcept {
-    if (value.starts_with('"') && value.find('\\') != std::string_view::npos) {
-        return visit_escaped_forwarded_value(value, visitor);
-    }
-    return visitor(http_trim_quoted_field_value(value));
-}
-
 [[nodiscard]] bool parse_forwarded_pair(std::string_view name, std::string_view value, forwarded_hop* hop) noexcept {
     const bool is_for = http_ascii_equals_ignore_case(name, "for");
     if (is_for || http_ascii_equals_ignore_case(name, "by")) {
-        return visit_forwarded_value(value, [is_for, hop](std::string_view node) noexcept {
+        return detail::visit_http_parameter_value(value, [is_for, hop](std::string_view node) noexcept {
             return parse_forwarded_node(node, is_for ? hop : nullptr);
         });
     }
     if (http_ascii_equals_ignore_case(name, "host")) {
         // RFC 7239 §5.3 imports Host ABNF, not a TCP endpoint or
         // the distinct 1*5DIGIT node-port grammar of "for" and "by".
-        return visit_forwarded_value(value, [](std::string_view host) noexcept {
+        return detail::visit_http_parameter_value(value, [](std::string_view host) noexcept {
             return detail::is_valid_uri_host_port(host, false);
         });
     }
     if (http_ascii_equals_ignore_case(name, "proto")) {
-        return visit_forwarded_value(value, [hop](std::string_view scheme) noexcept {
+        return detail::visit_http_parameter_value(value, [hop](std::string_view scheme) noexcept {
             if (hop) {
                 hop->scheme_ = parse_http_scheme_name(scheme);
             }

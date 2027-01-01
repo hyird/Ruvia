@@ -47,7 +47,7 @@ public:
                 if (quote_ == quote_mode::none) {
                     parameter_ = parameter_kind::other;
                     if (fold_separators_) {
-                        skip_empty_members();
+                        begin_member();
                         if (line_.empty()) {
                             present = true;
                             continue;
@@ -99,6 +99,13 @@ public:
                 if (ch == ';' || line_.size() - size < 3 || line_[size + 1] != ' ' || line_[size + 2] == ',' || is_http_ows_char(line_[size + 2])) {
                     break;
                 }
+                // A canonical separator can stay in the borrowed run unless
+                // the next coding needs its legacy prefix removed.
+                const auto member = line_.substr(size + 2);
+                if (is_legacy_coding(member)) {
+                    break;
+                }
+                can_omit_weight_ = !member.starts_with(';');
                 parameter_ = parameter_kind::other;
                 ++size;
             } else if (is_http_ows_char(ch)) {
@@ -156,16 +163,18 @@ public:
         // RFC 9110 §8.3.1: unlike arbitrary media type parameters, charset
         // names are case-insensitive in both token and quoted form.
         parameter_ = parameter_kind::other;
-        if (separator == ',') {
-            skip_empty_members();
-            return line_.empty() && !next_line() ? "" : ", ";
+        if (separator == ';') {
+            if (field_name_ == "accept" && http_ascii_starts_with_ignore_case(line_, "charset=")) {
+                parameter_ = parameter_kind::charset;
+            } else if (http_ascii_starts_with_ignore_case(line_, "q=")) {
+                if (std::exchange(can_omit_weight_, false) && consume_default_weight()) {
+                    return next_member();
+                }
+                parameter_ = parameter_kind::weight;
+            }
+            return "; ";
         }
-        if (field_name_ == "accept" && http_ascii_starts_with_ignore_case(line_, "charset=")) {
-            parameter_ = parameter_kind::charset;
-        } else if (http_ascii_starts_with_ignore_case(line_, "q=")) {
-            parameter_ = parameter_kind::weight;
-        }
-        return "; ";
+        return next_member();
     }
 
     [[nodiscard]] bool matches(vary_header_value_cursor& other) noexcept {
@@ -247,11 +256,46 @@ private:
         }
     }
 
-    void skip_empty_members() noexcept {
+    // RFC 9110 §12.4.2: the implicit weight is 1. Only omit a single
+    // terminal weight; don't turn a repeated or malformed weight into one.
+    [[nodiscard]] bool consume_default_weight() noexcept {
+        const auto value = line_.substr(2);
+        if (!value.starts_with('1')) {
+            return false;
+        }
+        const auto length = http_token_prefix_size(value);
+        const auto rest = http_trim_ows(value.substr(length));
+        if ((!rest.empty() && !rest.starts_with(',')) || !parse_http_quality_value(value.substr(0, length))) {
+            return false;
+        }
+        line_ = rest;
+        return true;
+    }
+
+    // RFC 9110 §§8.4.1.1, 8.4.1.3: x-compress and x-gzip are aliases
+    // only as complete content-coding tokens, not as arbitrary prefixes.
+    [[nodiscard]] bool is_legacy_coding(std::string_view member) const noexcept {
+        if (field_name_ != "accept-encoding" || !http_ascii_starts_with_ignore_case(member, "x-")) {
+            return false;
+        }
+        const auto coding = member.substr(0, http_token_prefix_size(member));
+        return (is_http_gzip_coding_token(coding) || detail::is_http_compress_coding_token(coding)) && parameter_ends_here(member.substr(coding.size()));
+    }
+
+    void begin_member() noexcept {
         while (line_.starts_with(',')) {
             line_.remove_prefix(1);
             skip_ows();
         }
+        if (is_legacy_coding(line_)) {
+            line_.remove_prefix(2);
+        }
+        can_omit_weight_ = !line_.starts_with(';');
+    }
+
+    [[nodiscard]] std::string_view next_member() noexcept {
+        begin_member();
+        return line_.empty() && !next_line() ? "" : ", ";
     }
 
     http_header_range_view::iterator next_;
@@ -259,6 +303,7 @@ private:
     std::string_view field_name_;
     std::string_view line_;
     bool fold_separators_;
+    bool can_omit_weight_{false};
     quote_mode quote_{quote_mode::none};
     parameter_kind parameter_{parameter_kind::other};
     char folded_{};

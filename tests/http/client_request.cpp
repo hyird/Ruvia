@@ -345,7 +345,7 @@ TEST(Ruvia, http1_client_checks_combined_lists_and_if_range_before_writing) {
         ASSERT_NE(wire, nullptr);
         EXPECT_NE(wire->head().find(field.value()), std::string_view::npos);
     }
-    for (const auto& [name, alternate, value] : {std::tuple<std::string_view, std::string_view, std::string_view>{"Accept-Language", "accept-language", "es-419"}, {"Accept-Charset", "accept-charset", "utf-8"}, {"Content-Language", "content-language", "fr-CA"}, {"Content-Encoding", "content-encoding", "gzip"}, {"Via", "via", "1.1 relay"}, {"Cache-Control", "cache-control", "max-stale"}}) {
+    for (const auto& [name, alternate, value] : {std::tuple<std::string_view, std::string_view, std::string_view>{"Accept-Language", "accept-language", "es-419"}, {"Accept-Charset", "accept-charset", "utf-8"}, {"Content-Language", "content-language", "fr-CA"}, {"Content-Encoding", "content-encoding", "gzip"}, {"Via", "via", "1.1 relay"}, {"Cache-Control", "cache-control", "max-stale"}, {"Link", "link", "</a>; rel=next"}}) {
         SCOPED_TRACE(name);
         const http_header_view empty[]{{name, ""}};
         const auto single = prepare_field_request(0, empty, output, generated);

@@ -48,6 +48,7 @@ enum class http_field_kind : std::uint8_t { other,
     if_range,
     if_unmodified_since,
     last_modified,
+    link,
     max_forwards,
     origin,
     priority,
@@ -139,6 +140,7 @@ inline constexpr std::size_t http_field_kind_count = static_cast<std::uint8_t>(h
         case http_field_kind::host:
         case http_field_kind::if_match:
         case http_field_kind::if_none_match:
+        case http_field_kind::link:
         case http_field_kind::sec_websocket_protocol:
         case http_field_kind::transfer_encoding:
         case http_field_kind::upgrade:
