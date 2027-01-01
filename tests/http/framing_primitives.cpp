@@ -288,7 +288,7 @@ TEST(RuviaHttpPrimitives, http_framing_syntax_connect_and_alt_svc_primitives) {
         const auto& a = parsed.entries_[i];
         EXPECT_TRUE(a.protocol_id_ == proto && a.host_ == host && a.port_.value() == port && a.max_age_ == ma && a.persist_ == persist);
     }
-    const auto canonical = ruvia::parse_http_alt_svc(R"(p%25%2F=":443", %68%33=":1", h%2f=":2", %aF=":3", h3 =":4", h3= ":5", h3=":6"; flag, h3=":7"; ma =60, h3=":8"; x=bad value, h3=":9";, h3=":10" ; ext="x;y"; ma=60)");
+    const auto canonical = ruvia::parse_http_alt_svc(R"(p%25%2F=":443", %68%33=":1", h%2f=":2", %aF=":3", h 3=":4", h3=":5"x, h3=":6"; flag, h3=":7"; ma =60; MA=2, h3=":8"; x=bad value, h3=":9";, h3=":10" ; ext="x;y"; ma=60)");
     ASSERT_EQ(canonical.entries_.size(), 2U);
     EXPECT_EQ(canonical.entries_[0].protocol_id_, "p%25%2F");
     EXPECT_EQ(canonical.entries_[1].port_.value(), 10U);
@@ -314,6 +314,19 @@ TEST(RuviaHttpPrimitives, advertisements_require_ascii_origins_and_skip_only_inv
     ASSERT_TRUE(origins);
     EXPECT_EQ(origins->origins_, std::vector<std::string>{"https://b.test"});
     EXPECT_EQ(ruvia::decode_http2_alternative_service(0, bytes), tl::unexpected(error));
+}
+
+TEST(RuviaHttpPrimitives, alt_svc_tolerates_spacing_around_equals_only_on_receipt) {
+    for (const auto value : {"h3 \t= \":443\"; ma=60; persist=1", "h3=\":443\"; ma =\t60; persist=1", "h3=\":443\"; ma=60; persist\t= \"\\1\""}) {
+        const auto parsed = ruvia::parse_http_alt_svc(value);
+        ASSERT_EQ(parsed.entries_.size(), 1U) << value;
+        const auto& entry = parsed.entries_.front();
+        EXPECT_EQ(entry.protocol_id_, "h3");
+        EXPECT_EQ(entry.port_.value(), 443U);
+        EXPECT_EQ(entry.max_age_, 60U);
+        EXPECT_TRUE(entry.persist_);
+        EXPECT_FALSE(ruvia::is_valid_http_response_field("Alt-Svc", value)) << value;
+    }
 }
 
 TEST(RuviaHttpPrimitives, alt_svc_decodes_quoted_host_and_port_before_validation) {

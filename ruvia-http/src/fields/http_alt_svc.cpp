@@ -23,7 +23,7 @@ namespace {
 [[nodiscard]] bool valid_alt_svc_protocol_id(std::string_view token) noexcept {
     std::size_t octets = 0;
     for (std::size_t i = 0; i < token.size(); ++i) {
-        if (++octets > 255 || !is_http_token_char(static_cast<unsigned char>(token[i]))) {
+        if (++octets > 255) {
             return false;
         }
         if (token[i] == '%') {
@@ -47,7 +47,7 @@ struct alt_svc_member final {
 
 // RFC 7838 §3: quoted [uri-host] ":" port. Validate decoded bytes, but
 // leave the host in wire storage until a recipient retains the alternative.
-[[nodiscard]] bool parse_alt_svc_authority(std::string_view field, alt_svc_member& entry) noexcept {
+[[nodiscard]] bool parse_alt_svc_authority(std::string_view& field, alt_svc_member& entry) noexcept {
     http_quoted_string_cursor cursor(field);
     unsigned char byte = 0;
     if (!cursor.next(byte)) {
@@ -88,68 +88,56 @@ struct alt_svc_member final {
             return false;
         }
     }
-    if (!cursor.closed() || cursor.consumed() != field.size() || port == 0) {
+    if (!cursor.closed() || port == 0) {
         return false;
     }
     entry.wire_host_ = field.substr(1, host_size);
     entry.port_ = port_number(static_cast<std::uint16_t>(port));
+    field.remove_prefix(cursor.consumed());
     return true;
 }
 
-[[nodiscard]] bool is_alt_svc_persist_one(std::string_view field) noexcept {
-    if (!field.starts_with('"')) {
-        return field == "1";
-    }
-    http_quoted_string_cursor cursor(field);
-    unsigned char byte = 0;
-    if (!cursor.next(byte) || byte != '1') {
-        return false;
-    }
-    unsigned char extra = 0;
-    if (cursor.next(extra)) {
-        return false;
-    }
-    return cursor.closed() && cursor.consumed() == field.size();
-}
-
 [[nodiscard]] std::optional<alt_svc_member> parse_alt_svc_member(std::string_view member, http_field_list_role role) noexcept {
-    const auto first_semi = http_find_unquoted_delimiter(member, 0, ';');
-    const auto alternative = http_trim_ows(member.substr(0, first_semi));
-    const auto equals = alternative.find('=');
-    alt_svc_member entry{.protocol_id_ = alternative.substr(0, equals), .wire_host_ = {}};
-    if (equals == std::string_view::npos || !valid_alt_svc_protocol_id(entry.protocol_id_) || !parse_alt_svc_authority(alternative.substr(equals + 1), entry)) {
+    const auto read_name = [&member, role]() noexcept {
+        const auto name = member.substr(0, http_token_prefix_size(member));
+        member.remove_prefix(name.size());
+        return detail::consume_parameter_equals(member, role == http_field_list_role::recipient) ? name : std::string_view{};
+    };
+    alt_svc_member entry{.protocol_id_ = read_name(), .wire_host_ = {}};
+    if (!valid_alt_svc_protocol_id(entry.protocol_id_) || !parse_alt_svc_authority(member, entry)) {
         return std::nullopt;
     }
     bool age_seen = false;
-    const bool valid = http_all_parameters(member.substr(first_semi), [&](std::string_view parameter) noexcept {
-        const auto separator = parameter.find('=');
-        const auto name = parameter.substr(0, separator);
-        if (separator == std::string_view::npos || !is_valid_http_header_name(name)) {
-            return false;
+    detail::skip_http_ows(member);
+    while (!member.empty()) {
+        if (member.front() != ';') {
+            return std::nullopt;
         }
-        const auto param_value = parameter.substr(separator + 1);
+        member.remove_prefix(1);
+        detail::skip_http_ows(member);
+        const auto name = read_name();
+        const auto value = detail::consume_http_parameter_value(member);
+        if (name.empty() || value.empty()) {
+            return std::nullopt;
+        }
         if (http_ascii_equals_ignore_case(name, "ma")) {
-            if (age_seen) {
-                return false;
-            }
-            const auto seconds = detail::parse_delta_seconds(param_value);
-            if (!seconds) {
-                return false;
+            const auto seconds = detail::parse_delta_seconds(value);
+            if (age_seen || !seconds) {
+                return std::nullopt;
             }
             age_seen = true;
             entry.max_age_ = *seconds;
-        } else if (!is_http_token_or_quoted_string(param_value)) {
-            return false;
         } else if (http_ascii_equals_ignore_case(name, "persist")) {
-            if (is_alt_svc_persist_one(param_value)) {
+            // A single decoded '1' has exactly these three wire spellings.
+            if (value == "1" || value == R"("1")" || value == R"("\1")") {
                 entry.persist_ = true;
             } else if (role == http_field_list_role::sender) {
-                return false;
+                return std::nullopt;
             }
         }
-        return true;
-    });
-    return valid ? std::optional(entry) : std::nullopt;
+        detail::skip_http_ows(member);
+    }
+    return entry;
 }
 
 void receive_alt_svc_member(std::string_view member, http_alt_svc_list& result) {
