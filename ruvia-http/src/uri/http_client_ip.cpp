@@ -14,6 +14,7 @@
 
 #include "fields/http_field_text.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header_views.h"
 #include "ruvia/http_protocol.h"
@@ -25,27 +26,6 @@
 
 namespace ruvia {
 namespace {
-
-// "[2001:db8::1]:443" -> "2001:db8::1"; "192.0.2.1:8080" -> "192.0.2.1".
-[[nodiscard]] std::string_view extract_forwarded_node_address(std::string_view node_value) noexcept {
-    node_value = http_trim_quoted_field_value(http_trim_ows(node_value));
-    if (!node_value.empty() && node_value.front() == '[') {
-        const auto close = node_value.find(']');
-        if (close == std::string_view::npos) {
-            return {};
-        }
-        const auto rest = node_value.substr(close + 1);
-        if (!rest.empty() && rest.front() != ':') {
-            return {};
-        }
-        return node_value.substr(1, close - 1);
-    }
-    const auto colon = node_value.find(':');
-    if (colon != std::string_view::npos && node_value.find(':', colon + 1) == std::string_view::npos) {
-        return node_value.substr(0, colon);
-    }
-    return node_value;
-}
 
 [[nodiscard]] std::optional<http_scheme> parse_http_scheme_name(std::string_view token) noexcept {
     if (http_ascii_equals_ignore_case(token, "http")) {
@@ -67,12 +47,28 @@ struct forwarded_hop final {
 };
 
 [[nodiscard]] std::optional<ip_address> parse_hop_address(std::string_view node_value) noexcept {
-    const auto address_text = extract_forwarded_node_address(node_value);
-    if (address_text.empty()) {
+    auto text = http_trim_quoted_field_value(http_trim_ows(node_value));
+    if (text.find('%') != std::string_view::npos) {
         return std::nullopt;
     }
-    const auto parsed = ip_address::try_parse(address_text);
-    if (!parsed.has_value()) {
+    // X-Forwarded-For also carries bare IPv6. Never interpret its last group as a port.
+    const bool bracketed = text.starts_with('[');
+    const auto colon = text.rfind(':');
+    if (colon != std::string_view::npos && (bracketed ? !text.ends_with(']') : text.find(':') == colon)) {
+        const auto port = text.substr(colon + 1);
+        if (port.size() > 5 || !parse_integer<std::uint16_t>(port)) {
+            return std::nullopt;
+        }
+        text = text.substr(0, colon);
+    }
+    if (bracketed) {
+        if (!text.ends_with(']')) {
+            return std::nullopt;
+        }
+        text = text.substr(1, text.size() - 2);
+    }
+    const auto parsed = ip_address::try_parse(text);
+    if (!parsed || (bracketed && parsed->family() != ip_address_family::ipv6)) {
         return std::nullopt;
     }
     return parsed->normalized_ipv4();
@@ -216,35 +212,23 @@ struct forwarded_hop final {
 class forwarding_chain final {
 public:
     void append(const http_client_ip_extractor& extractor, forwarded_hop hop) noexcept {
-        if (size_ == 0) {
-            leftmost_ = hop;
-        }
-        const bool trusted = hop.address_.has_value() && extractor.is_trusted_proxy(*hop.address_);
-        if (trusted) {
-            if (awaiting_nearest_trusted_) {
-                nearest_trusted_ = hop.address_;
-                awaiting_nearest_trusted_ = false;
-            }
-        } else {
-            client_hop_ = hop;
+        // Keep the first hop until an untrusted or unidentified hop supersedes it.
+        // Only its nearest trusted successor may fill a missing address, never its scheme.
+        if (size_ == 0 || !hop.address_ || !extractor.is_trusted_proxy(*hop.address_)) {
+            client_ = hop;
             client_index_ = size_;
-            client_identified_ = hop.address_.has_value();
-            has_client_hop_ = true;
-            nearest_trusted_.reset();
-            awaiting_nearest_trusted_ = true;
+        } else if (!client_.address_) {
+            client_.address_ = hop.address_;
         }
         ++size_;
     }
 
     [[nodiscard]] forwarded_hop client() const noexcept {
-        if (!has_client_hop_) {
-            return leftmost_;
-        }
-        return {client_identified_ ? client_hop_.address_ : nearest_trusted_, client_hop_.scheme_};
+        return client_;
     }
 
     [[nodiscard]] std::size_t client_index() const noexcept {
-        return has_client_hop_ ? client_index_ : 0;
+        return client_index_;
     }
 
     [[nodiscard]] std::size_t size() const noexcept {
@@ -252,33 +236,14 @@ public:
     }
 
 private:
-    forwarded_hop leftmost_{};
-    forwarded_hop client_hop_{};
-    std::optional<ip_address> nearest_trusted_{};
+    forwarded_hop client_{};
     std::size_t client_index_{0};
     std::size_t size_{0};
-    bool has_client_hop_{false};
-    bool client_identified_{false};
-    bool awaiting_nearest_trusted_{false};
 };
 
 [[nodiscard]] std::optional<http_scheme> resolve_x_forwarded_proto_single(const http_header_range_view& headers) noexcept {
-    std::string_view single_value{};
-    std::size_t line_count = 0;
-    for (const auto& field : headers) {
-        if (http_ascii_equals_ignore_case(field.name(), "X-Forwarded-Proto")) {
-            single_value = field.value();
-            ++line_count;
-        }
-    }
-    if (line_count != 1) {
-        return std::nullopt;
-    }
-    const auto trimmed = http_trim_ows(single_value);
-    if (trimmed.empty() || trimmed.find(',') != std::string_view::npos) {
-        return std::nullopt;
-    }
-    return parse_forwarded_http_scheme(trimmed);
+    const auto field = find_unique_http_header(headers, "X-Forwarded-Proto");
+    return field.status_ == unique_lookup_status::found ? parse_forwarded_http_scheme(field.value_) : std::nullopt;
 }
 
 [[nodiscard]] std::optional<http_scheme> resolve_x_forwarded_proto_chain(const http_header_range_view& headers, std::size_t hops_from_right) noexcept {
@@ -334,22 +299,11 @@ private:
 
 [[nodiscard]] std::optional<http_client_ip_result> resolve_from_header(const http_client_ip_extractor& extractor, const ip_address& normalized_peer, std::string_view header_name, http_forwarded_header_kind kind, const http_header_range_view& headers) noexcept {
     if (kind == http_forwarded_header_kind::single_ip) {
-        std::string_view single_value{};
-        std::size_t line_count = 0;
-        for (const auto& field : headers) {
-            if (http_ascii_equals_ignore_case(field.name(), header_name)) {
-                single_value = field.value();
-                ++line_count;
-            }
-        }
-        if (line_count != 1) {
+        const auto field = find_unique_http_header(headers, header_name);
+        if (field.status_ != unique_lookup_status::found) {
             return std::nullopt;
         }
-        const auto trimmed = http_trim_ows(single_value);
-        if (trimmed.empty() || trimmed.find(',') != std::string_view::npos) {
-            return std::nullopt;
-        }
-        const auto parsed = parse_hop_address(trimmed);
+        const auto parsed = parse_hop_address(field.value_);
         if (!parsed.has_value() || extractor.is_trusted_proxy(*parsed)) {
             return std::nullopt;
         }

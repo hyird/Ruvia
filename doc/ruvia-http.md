@@ -5067,8 +5067,8 @@ struct http_client_ip_result final {
 | --- | --- |
 | `http_forwarded_header_kind::auto_detect` | 按名称推断：`Forwarded` → `rfc7239_forwarded`，`X-Forwarded-For` → `comma_separated_list`，其余 → `single_ip`。 |
 | `http_forwarded_header_kind::rfc7239_forwarded` | 按收到的顺序合并 `Forwarded` 字段行，带引号字符串内的行间逗号属于值，不分隔代理跳（RFC 9110 §5.2、RFC 7239 §7.1）。解码 quoted-pair 后读取 `for=` 节点与 `proto=` 方案。参数须为完整的 `token=token` 或 `token=quoted-string`；逗号两侧可留空白，参数之间的分号及等号两侧不得加空白。跳过逗号列表的空成员；畸形元素（包括同一元素中重复的参数名、引号未闭合、`host` 不符合 Host 语法或 `by` 不是合法节点）整跳视为未知，不采用其地址或协议，也不跨过它采用更早的地址。参数名不区分大小写，扩展参数也不得重复（[RFC 7239 §4](https://www.rfc-editor.org/rfc/rfc7239.html#section-4)）。 |
-| `http_forwarded_header_kind::comma_separated_list` | 逗号分隔的节点地址列表（`X-Forwarded-For` 形态）。 |
-| `http_forwarded_header_kind::single_ip` | 必须恰好一行、不含逗号的单个地址；地址属于受信代理时不采用。 |
+| `http_forwarded_header_kind::comma_separated_list` | 逗号分隔的节点地址列表（`X-Forwarded-For` 形态）。接受 IPv4、裸 IPv6 和方括号 IPv6；IPv4 和方括号 IPv6 可附 1–5 位十进制端口（0–65535）。不接受作用域标识。畸形节点按未知跳处理，不跳过。 |
+| `http_forwarded_header_kind::single_ip` | 必须恰好一行、仅含一个符合上述地址规则的节点；地址属于受信代理时不采用。 |
 | `http_forwarded_header_spec` | 一个转发头名称与种类；接受视图、`const char*`（`nullptr` 安全规整为空名称，随后在构造提取器时以 `std::invalid_argument` 拒绝）、`const std::string&`（复制名称）或右值 `std::string&&`（零复制移入）。 |
 | `http_client_ip_options::enabled_` | 关闭时 `resolve` 始终返回对端地址。 |
 | `trusted_proxies_` | 按 [`ip_cidr::try_parse`](#api-ip-address-h) 解析受信代理地址或 CIDR。要求主机位为零，不接受 IPv6 zone；不自动扩大受信网段。 |

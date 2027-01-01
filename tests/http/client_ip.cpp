@@ -56,6 +56,32 @@ TEST(RuviaHttpPublicApi, trusted_proxy_client_ip_extractor) {
     EXPECT_EQ(single_ip_res->scheme(), ruvia::http_scheme::https);
 }
 
+TEST(Ruvia, proxy_address_headers_validate_whole_nodes_and_preserve_hop_boundaries) {
+    ruvia::http_client_ip_options config;
+    config.trusted_proxies_.emplace_back("127.0.0.0/8");
+    config.forwarding_headers_.emplace_back("X-Forwarded-For");
+    config.forwarding_headers_.emplace_back("X-Real-IP");
+    const ruvia::http_client_ip_extractor extractor(config);
+    const ruvia::ip_address peer("127.0.0.1");
+    for (const std::string_view name : {"X-Forwarded-For", "X-Real-IP"}) {
+        const auto resolve = [&](std::string_view value) {
+            const std::array fields{ruvia::http_header_view{name, value}};
+            return extractor.resolve(peer, fields);
+        };
+        for (const std::string_view bad : {"192.0.2.1:", "192.0.2.1:bad", "192.0.2.1:65536", "[192.0.2.1]", "[2001:db8::1]:443:80", "[2001:db8::1]:", "fe80::1%2"}) {
+            EXPECT_FALSE(resolve(bad).from_forwarded_header()) << name << ": " << bad;
+        }
+        EXPECT_EQ(resolve("192.0.2.1:65535").address().to_string(), "192.0.2.1");
+        EXPECT_EQ(resolve(R"("[::ffff:192.0.2.1]:443")").address().to_string(), "192.0.2.1");
+        EXPECT_EQ(resolve("[2001:db8::1]").address().to_string(), "2001:db8::1");
+        EXPECT_EQ(resolve("2001:db8::1:443").address().to_string(), "2001:db8::1:443");
+    }
+    const std::array chain{ruvia::http_header_view{"X-Forwarded-For", "192.0.2.1, 192.0.2.2:bad, 127.0.0.2, 127.0.0.3"}};
+    EXPECT_EQ(extractor.resolve(peer, chain).address().to_string(), "127.0.0.2");
+    const std::array trusted{ruvia::http_header_view{"X-Forwarded-For", "127.0.0.2, 127.0.0.3"}};
+    EXPECT_EQ(extractor.resolve(peer, trusted).address().to_string(), "127.0.0.2");
+}
+
 TEST(Ruvia, forwarded_requires_complete_pairs_without_internal_ows) {
     ruvia::http_client_ip_options config;
     config.trusted_proxies_.emplace_back("127.0.0.0/8");
