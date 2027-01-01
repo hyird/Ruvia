@@ -332,7 +332,7 @@ bool valid_partial_response_fields(const http_response_headers& headers, std::op
         const auto [type, parameters] = split_http_field_parameters(content_type->value());
         if (http_ascii_equals_ignore_case(type, "multipart/byteranges")) {
             // Locally generated Content-Type already checked the boundary on insertion.
-            return !range && content_length != 0 && (http_response_header_access::field_role(*content_type) == http_field_list_role::sender || multipart_boundary_from_parameters(parameters).has_value());
+            return !range && content_length != 0 && (http_response_header_access::field_role(*content_type) == http_field_list_role::sender || multipart_boundary_from_parameters(parameters, "byteranges").has_value());
         }
     }
     return range && valid_partial_content_range(range->value(), content_length, http_response_header_access::field_role(*range));

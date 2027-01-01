@@ -14,7 +14,7 @@ namespace ruvia::detail {
 inline constexpr std::size_t max_multipart_preamble_bytes = std::size_t{64} * 1024;
 inline constexpr std::size_t max_multipart_delimiter_line_bytes = std::size_t{64} * 1024;
 
-[[nodiscard]] std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string_view suffix) noexcept;
+[[nodiscard]] std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string_view suffix, std::string_view subtype) noexcept;
 
 enum class mime_transfer_encoding : std::uint8_t {
     seven_bit,

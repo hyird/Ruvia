@@ -355,22 +355,64 @@ struct fragment_number final {
     return multipart_boundary::try_parse({decoded.data(), size});
 }
 
+// RFC 1847 §§2.1–2.2: protocol is a quoted media type without parameters.
+[[nodiscard]] bool consume_security_protocol(std::string_view& input) noexcept {
+    if (!input.starts_with('"')) {
+        return false;
+    }
+    http_quoted_string_cursor cursor(input);
+    bool slash = false;
+    bool token = false;
+    unsigned char byte = 0;
+    while (cursor.next(byte)) {
+        if (byte == '/' && token && !slash) {
+            slash = true;
+            token = false;
+        } else if (is_http_token_char(byte) && (byte != '*' || token)) {
+            token = true;
+        } else {
+            return false;
+        }
+    }
+    if (!cursor.closed() || !slash || !token) {
+        return false;
+    }
+    input.remove_prefix(cursor.consumed());
+    return true;
+}
+
 }  // namespace
 
-std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string_view suffix) noexcept {
+std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string_view suffix, std::string_view subtype) noexcept {
+    bool need_micalg = http_ascii_equals_ignore_case(subtype, "signed");
+    bool need_protocol = need_micalg || http_ascii_equals_ignore_case(subtype, "encrypted");
     std::optional<multipart_boundary> boundary;
     http_mime_parameter_names parameter_names;
     const bool valid = consume_http_parameters(suffix, [&](std::string_view key, std::string_view& remaining) noexcept {
         if (!parameter_names.record(key)) {
             return false;
         }
-        if (!http_ascii_equals_ignore_case(key, "boundary")) {
-            return !consume_http_parameter_value(remaining).empty();
+        if (http_ascii_equals_ignore_case(key, "boundary")) {
+            boundary = consume_multipart_boundary(remaining);
+            return boundary.has_value();
         }
-        boundary = consume_multipart_boundary(remaining);
-        return boundary.has_value();
+        if (need_protocol && http_ascii_equals_ignore_case(key, "protocol")) {
+            need_protocol = false;
+            return consume_security_protocol(remaining);
+        }
+        auto value = consume_http_parameter_value(remaining);
+        if (need_micalg && http_ascii_equals_ignore_case(key, "micalg")) {
+            need_micalg = false;
+            if (value.starts_with('"')) {
+                value = value.substr(1, value.size() - 2);
+                return !value.empty() && http_visit_token_list(value, http_field_list_role::sender, [](std::string_view) {
+                    return true;
+                }) == http_field_list_parse_status::ok;
+            }
+        }
+        return !value.empty();
     });
-    if (!valid) {
+    if (!valid || need_protocol || need_micalg) {
         return std::nullopt;
     }
     return boundary;
@@ -662,7 +704,7 @@ tl::expected<multipart_boundary, multipart_boundary_error> parse_multipart_bound
     if (!http_ascii_equals_ignore_case(type, "multipart/form-data")) {
         return tl::unexpected(multipart_boundary_error::not_form_data);
     }
-    auto boundary = detail::multipart_boundary_from_parameters(suffix);
+    auto boundary = detail::multipart_boundary_from_parameters(suffix, "form-data");
     if (!boundary) {
         return tl::unexpected(multipart_boundary_error::invalid_boundary);
     }

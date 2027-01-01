@@ -1204,6 +1204,22 @@ TEST(Ruvia, multipart_content_types_require_a_boundary_but_capability_lists_do_n
     EXPECT_FALSE(is_valid_http_response_field("Accept-Patch", "multipart/*"));
 }
 
+TEST(Ruvia, security_multipart_requires_control_parameters_only_for_representations) {
+    constexpr std::string_view signed_type = R"(Multipart/Signed; micalg="a,b"; boundary=B; PROTOCOL="application/example")";
+    constexpr std::string_view encrypted = R"(multipart/encrypted; protocol="application\/example"; boundary=B)";
+    EXPECT_TRUE(is_valid_http_request_application_field("Content-Type", signed_type));
+    EXPECT_TRUE(is_valid_http_response_field("Content-Type", encrypted));
+    for (const auto value : {"multipart/encrypted;boundary=B", "multipart/signed;boundary=B;micalg=a", R"(multipart/signed;boundary=B;protocol="a/b")", R"(multipart/signed;boundary=B;protocol="a/b";micalg="a,,b")", R"(multipart/encrypted;boundary=B;protocol="a/b/c")", R"(multipart/encrypted;boundary=B;protocol="a/")", R"(multipart/encrypted;boundary=B;protocol="*/b")", "multipart/encrypted;boundary=B;protocol=app"}) {
+        EXPECT_FALSE(is_valid_http_content_type_field_value(value)) << value;
+    }
+    EXPECT_TRUE(is_valid_http_request_application_field("Accept", "multipart/signed, multipart/encrypted"));
+    constexpr std::string_view exclude = R"(multipart/*;protocol="APPLICATION/Example";q=0, */*)";
+    EXPECT_EQ(media_quality({exclude}, signed_type), 0);
+    EXPECT_EQ(media_quality({exclude}, encrypted), 0);
+    EXPECT_EQ(media_quality({exclude}, R"(multipart/mixed;protocol="application/example";boundary=B)"), 1000);
+    EXPECT_EQ(media_quality({"multipart/signed;boundary=b"}, signed_type), 0);
+}
+
 TEST(Ruvia, http_field_name_list_and_content_type_syntax) {
     http_field_name_list skipped(" , X-One,\tX-Two\t, ");
     EXPECT_TRUE(skipped.next() == "X-One" && skipped.next() == "X-Two" && !skipped.next() && skipped.valid());

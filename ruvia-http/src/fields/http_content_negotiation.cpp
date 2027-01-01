@@ -50,6 +50,7 @@ struct http_media_type_parts final {
 [[nodiscard]] bool fold_media_parameter(std::string_view name, const http_media_type_parts& parts) noexcept {
     return http_ascii_equals_ignore_case(name, "charset") ||
         (http_ascii_equals_ignore_case(name, "type") && (parts.equals("application", "atom+xml") || parts.equals("multipart", "related"))) ||
+        (http_ascii_equals_ignore_case(name, "protocol") && (parts.equals("multipart", "signed") || parts.equals("multipart", "encrypted"))) ||
         ((http_ascii_equals_ignore_case(name, "method") || http_ascii_equals_ignore_case(name, "component")) && parts.equals("text", "calendar"));
 }
 
@@ -847,7 +848,7 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
     // RFC 9110 §8.3.3: the boundary identifies the parts of an actual
     // representation, not a media type advertised in Accept-Patch.
     if (use == http_media_type_use::content_type && http_ascii_equals_ignore_case(parts.type_, "multipart")) {
-        const auto boundary = multipart_boundary_from_parameters(suffix);
+        const auto boundary = multipart_boundary_from_parameters(suffix, parts.subtype_);
         return boundary && (enclosing_boundary.empty() || !boundary->value().starts_with(enclosing_boundary));
     }
     http_media_type_parameters::storage_type storage;
