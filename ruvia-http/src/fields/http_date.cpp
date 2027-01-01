@@ -172,18 +172,19 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
 }
 
 [[nodiscard]] std::optional<detail::parsed_http_date> parse_asctime_date(std::string_view value, bool ignore_case) noexcept {
-    if (value[3] != ' ' || value[7] != ' ' || value[10] != ' ' || value[19] != ' ') {
+    const auto suffix = value.substr(value.size() - 14);  // " HH:MM:SS YYYY"
+    if (value[3] != ' ' || value[7] != ' ' || suffix[0] != ' ' || suffix[9] != ' ') {
         return std::nullopt;
     }
     const auto month = month_index(value.substr(4, 3), ignore_case);
-    // asctime pads a one-digit day with a space.
-    const bool padded_day = value[8] == ' ';
+    // Accept a single digit even when the asctime space padding was lost.
+    const auto day_start = value.size() == 24 && value[8] == ' ' ? 9U : 8U;
     int day = 0;
     int hour = 0;
     int minute = 0;
     int second = 0;
     int year = 0;
-    if (month == 0 || !detail::parse_fixed_digits(value, padded_day ? 9 : 8, padded_day ? 1 : 2, day) || !parse_clock(value.substr(11, 8), hour, minute, second) || !detail::parse_fixed_digits(value, 20, 4, year)) {
+    if (month == 0 || !detail::parse_fixed_digits(value, day_start, value.size() - suffix.size() - day_start, day) || !parse_clock(suffix.substr(1, 8), hour, minute, second) || !detail::parse_fixed_digits(suffix, 10, 4, year)) {
         return std::nullopt;
     }
     return make_parsed_http_date(year, month, day, hour, minute, second, value.substr(0, 3), ignore_case);
@@ -193,7 +194,7 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     constexpr std::array<std::string_view, 7> weekdays{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
     constexpr std::string_view separator = ", ";
     constexpr std::size_t tail_size = separator.size() + 22;  // ", DD-Mon-YY HH:MM:SS GMT"
-    if (!rfc850_reference || value.size() <= tail_size) {
+    if (!rfc850_reference || value.size() < tail_size + 6 || value.size() > tail_size + 9) {
         return std::nullopt;
     }
     const auto weekday_size = value.size() - tail_size;
@@ -297,7 +298,7 @@ std::string_view detail::format_http_date_header_line(std::array<char, http_date
 std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::string_view value, std::optional<std::time_t> rfc850_reference, http_date_case casing) noexcept {
     const bool ignore_case = casing == http_date_case::ascii_insensitive;
     value = http_trim_ows(value);
-    if (value.size() == 24) {
+    if (value.size() == 23 || value.size() == 24) {
         return parse_asctime_date(value, ignore_case);
     }
     if (value.size() >= http_imf_fixdate_size - 1 && value.size() <= http_imf_fixdate_size + 2 && value[3] == ',') {
