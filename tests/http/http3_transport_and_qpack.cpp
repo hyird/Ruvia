@@ -358,6 +358,25 @@ TEST(Ruvia, http3_push_id_split_across_payload_chunks_distinguishes_fin_from_inv
     }
 }
 
+TEST(Ruvia, http3_priority_updates_reject_wrong_streams_before_reading_the_target) {
+    for (const auto type : {0xf0700U, 0xf0701U}) {
+        std::string wire;
+        append_http3_wire_frame(wire, type, std::string_view("\0", 1));
+        wire.pop_back();  // Only the frame header has arrived.
+        for (const bool client : {false, true}) {
+            http3_peers peers;
+            http3_event_log log;
+            ASSERT_TRUE(peers.send_request(0, get_request_head, false, log));
+            auto& receiver = client ? peers.client_ : peers.server_;
+            EXPECT_EQ(receive_http3_wire(receiver, 0, wire, false, peers.timestamp_, log).error_code_, ruvia::http3_error_code::frame_unexpected);
+        }
+        http3_peers peers;
+        ASSERT_TRUE(peers.exchange_settings());
+        http3_event_log log;
+        EXPECT_EQ(receive_http3_wire(peers.client_, 3, wire, false, peers.timestamp_, log).error_code_, ruvia::http3_error_code::frame_unexpected);
+    }
+}
+
 TEST(Ruvia, http3_push_priority_update_requires_the_client_control_stream) {
     std::string wire;
     append_http3_wire_frame(wire, 0xf0701, std::string_view("\0u=1", 4));

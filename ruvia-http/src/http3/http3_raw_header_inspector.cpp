@@ -23,6 +23,11 @@ namespace ruvia::detail {
 
 namespace {
 
+// RFC 9218 §7.2: both variants belong exclusively on the client control stream.
+[[nodiscard]] constexpr bool is_priority_update(std::uint64_t type) noexcept {
+    return type == static_cast<std::uint64_t>(http3_frame_type::priority_update_request) || type == static_cast<std::uint64_t>(http3_frame_type::priority_update_push);
+}
+
 [[nodiscard]] std::string_view rcbuf_view(nghttp3_rcbuf* buffer) noexcept {
     const auto value = nghttp3_rcbuf_get_buf(buffer);
     return {reinterpret_cast<const char*>(value.base), value.len};
@@ -483,13 +488,14 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
             if (settings_phase_ != settings_phase::complete) {
                 return;
             }
-            priority_id_pending_ = role_ == http_connection_role::server && type == static_cast<std::uint64_t>(http3_frame_type::priority_update_request);
             const bool cancel = type == static_cast<std::uint64_t>(http3_frame_type::cancel_push);
-            if (!cancel && type != static_cast<std::uint64_t>(http3_frame_type::priority_update_push)) {
+            if (!cancel && !is_priority_update(type)) {
                 return;
             }
             if (!cancel && role_ == http_connection_role::client) {
                 record_protocol_error(NGHTTP3_ERR_H3_FRAME_UNEXPECTED);
+            } else if (type == static_cast<std::uint64_t>(http3_frame_type::priority_update_request)) {
+                priority_id_pending_ = true;
             } else if (length == 0 || (cancel && length != 1 && length != 2 && length != 4 && length != 8)) {
                 record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);
             } else {
@@ -611,7 +617,9 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
     const bool accepts_promise = !stream->read_aborted_ && role_ == http_connection_role::client;
     const auto frame_callback = [this, stream, accepts_promise, &input](std::uint64_t type, std::uint64_t length) noexcept {
         observe_frame(stream->id_, type, length);
-        if (accepts_promise && type == static_cast<std::uint64_t>(http3_frame_type::push_promise)) {
+        if (!stream->read_aborted_ && is_priority_update(type)) {
+            record_protocol_error(NGHTTP3_ERR_H3_FRAME_UNEXPECTED);
+        } else if (accepts_promise && type == static_cast<std::uint64_t>(http3_frame_type::push_promise)) {
             if (length == 0) {
                 record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);
             } else {
