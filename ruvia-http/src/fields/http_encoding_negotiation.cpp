@@ -20,20 +20,6 @@ namespace ruvia {
 
 namespace {
 
-// Keep the shared quote-aware list walk, but let each consumer decide
-// whether the member's weight is relevant before parsing it.
-template <typename visitor_type>
-void visit_accept_encoding_members(std::string_view accept_encoding, bool& quoted, visitor_type&& visitor) noexcept {
-    detail::visit_http_list_line(accept_encoding, quoted, [&visitor](std::string_view item, bool continued) noexcept {
-        if (continued) {
-            return true;
-        }
-        const auto [token, suffix] = detail::split_http_field_parameters(item);
-        visitor(token, suffix);
-        return true;
-    });
-}
-
 void merge_encoding_weight(int& quality, std::string_view suffix) noexcept {
     quality = (std::max)(quality, detail::http_weight_parameter(suffix));
 }
@@ -51,7 +37,7 @@ struct coding_preference final {
     int wildcard = -1;
     bool quoted = false;
     (void)detail::http_request_access::visit_known_headers(request, detail::http_field_kind::accept_encoding, [&](std::string_view value) noexcept {
-        visit_accept_encoding_members(value, quoted, [&](std::string_view token, std::string_view suffix) noexcept {
+        detail::visit_accept_tokens(value, quoted, [&](std::string_view token, std::string_view suffix) noexcept {
             if (token == "*") {
                 merge_encoding_weight(wildcard, suffix);
                 return;
@@ -97,7 +83,7 @@ std::optional<std::string_view> negotiate_request_encoding(const http_request& r
 
 void http_accepted_encoding_quality::update(std::string_view accept_encoding, std::string_view coding) noexcept {
     coding = canonical_coding(coding);
-    visit_accept_encoding_members(accept_encoding, quoted_, [coding, this](std::string_view token, std::string_view suffix) noexcept {
+    detail::visit_accept_tokens(accept_encoding, quoted_, [coding, this](std::string_view token, std::string_view suffix) noexcept {
         if (http_ascii_equals_ignore_case(canonical_coding(token), coding)) {
             merge_encoding_weight(explicit_quality_, suffix);
         } else if (token == "*") {
@@ -130,7 +116,7 @@ void http_response_coding_qualities::update(std::string_view accept_encoding) no
             return;
         }
     }
-    visit_accept_encoding_members(accept_encoding, quoted_, [this](std::string_view token, std::string_view suffix) noexcept {
+    detail::visit_accept_tokens(accept_encoding, quoted_, [this](std::string_view token, std::string_view suffix) noexcept {
         has_non_empty_item_ = true;
         if (const auto coding = parse_http_content_coding_token(token)) {
             merge_encoding_weight((this->*quality_member(*coding)).explicit_quality_, suffix);

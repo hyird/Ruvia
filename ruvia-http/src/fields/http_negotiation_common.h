@@ -34,6 +34,18 @@ struct offer_selection final {
 
 [[nodiscard]] std::optional<int> parse_negotiation_quality(std::string_view value, http_field_list_role role) noexcept;
 
+// A continued quoted string cannot start a token. Leave weight parsing
+// to the consumer so unmatched members need no numeric conversion.
+inline void visit_accept_tokens(std::string_view line, bool& quoted, auto&& visit) noexcept {
+    visit_http_list_line(line, quoted, [&visit](std::string_view item, bool continued) noexcept {
+        if (!continued) {
+            const auto [token, suffix] = split_http_field_parameters(item);
+            visit(token, suffix);
+        }
+        return true;
+    });
+}
+
 // Token-based Accept fields allow one optional weight, not media parameters.
 // Distinguish malformed weights from a valid explicit exclusion (q=0).
 [[nodiscard]] inline std::optional<int> parse_http_weight_parameter(std::string_view suffix, http_field_list_role role) noexcept {

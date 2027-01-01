@@ -613,13 +613,9 @@ struct token_score final {
 };
 
 void http_accumulate_token_acceptance(std::string_view accept, std::span<const std::string_view> offers, std::span<token_score> scores, http_accept_token_match_mode mode, bool& quoted) noexcept {
-    visit_http_list_line(accept, quoted, [&](std::string_view item, bool continued) noexcept {
-        if (continued) {
-            return true;
-        }
-        const auto [range, suffix] = split_http_field_parameters(item);
+    visit_accept_tokens(accept, quoted, [&](std::string_view range, std::string_view suffix) noexcept {
         if (range.empty()) {
-            return true;
+            return;
         }
         const bool wildcard = range == "*";
         int specificity = wildcard ? 0 : 1;
@@ -641,7 +637,6 @@ void http_accumulate_token_acceptance(std::string_view accept, std::span<const s
                 score.quality_ = quality;
             }
         }
-        return true;
     });
 }
 
