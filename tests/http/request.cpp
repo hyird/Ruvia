@@ -1547,6 +1547,13 @@ TEST(Ruvia, http_accept_language_and_charset_token_negotiation) {
     EXPECT_TRUE(token_quality({"zh-Hant;q=0.9, zh-Hant-TW-u-ca-roc; q=0.075"}, "zh-Hant-TW-u-ca-roc-nu-hanidec", lang) == 75 && token_quality({"zh-Hant;q=0.9, zh-Hant-TW-u-ca-roc; q=0.075"}, "zh-Hant-TW-u-ca-gregory-nu-hanidec", lang) == 900);
     EXPECT_TRUE(token_quality({"en;q=0.9, fr;q=0.7, de;q=0.7", "en-GB;q=0"}, "en-GB", lang) == 0 && token_quality({"en;q=0.9, fr;q=0.7, de;q=0.7", "en-GB;q=0"}, "en-GB-x-local", lang) == 0 && token_quality({"en;q=0.9, fr;q=0.7, de;q=0.7", "en-GB;q=0"}, "fr-CA", lang) == 700 && token_quality({"en;q=0.9, fr;q=0.7, de;q=0.7", "en-GB;q=0"}, "en-US", lang) == 900);
 
+    EXPECT_EQ(token_quality({"EN_us;q=.5, en;q=1"}, "en-US", lang), 500);
+    EXPECT_EQ(token_quality({"*, zh_Hant_TW;q=0"}, "zh-Hant-TW-x-local", lang), 0);
+    EXPECT_EQ(token_quality({"de_DE, *;q=0.2"}, "de-Deva", lang), 200);
+    EXPECT_EQ(token_quality({"de__DE, *;q=0.2"}, "de-DE", lang), 200);
+    EXPECT_EQ(token_quality({"en_US"}, "en-US", exact), 0);
+    EXPECT_EQ(token_quality({"x_test"}, "x-test", charset), 0);
+
     // Wire multi-line Accept-Language order invariance.
     for (const std::string_view wire : {
              "GET / HTTP/1.1\r\nHost: example.test\r\nAccept-Language: *;q=0.3, de-DE;q=0, fr-CA;q=0.4, da, EN-gb;q=0.8, sr-Latn;q=0.9\r\naccept-language: de;q=0.7, fr;q=0, en;q=0.7, SR-latn;q=0.2\r\n\r\n",

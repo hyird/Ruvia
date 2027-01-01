@@ -6910,7 +6910,7 @@ public:
 | 成员 | 含义 |
 | --- | --- |
 | `http_accept_token_match_mode::exact` | 令牌按 ASCII 大小写不敏感完全匹配，或由 `*` 匹配 |
-| `http_accept_token_match_mode::language_prefix` | RFC 4647 §3.3.1 基本过滤：语言范围等于标签，或在子标签边界上是其前缀（`en` 匹配 `en-US`，不匹配 `english`），或为 `*`（`Accept-Language`） |
+| `http_accept_token_match_mode::language_prefix` | RFC 4647 §3.3.1 基本过滤：语言范围等于标签，或在子标签边界上是其前缀（`en` 匹配 `en-US`，不匹配 `english`），或为 `*`。仅接收 `Accept-Language` 时兼容以 `_` 分隔子标签（如 `en_US`）；生成时仍须使用 `-`。 |
 | `http_accept_token_match_mode::charset` | `Accept-Charset`：内置字符集的 [IANA 登记别名](https://www.iana.org/assignments/character-sets/character-sets.xhtml)（如 `MS_Kanji` 与 `Shift_JIS`、`CP936` 与 `GBK`）视为显式匹配，别名上的 `q=0` 也优先于 `*`；未知名称按大小写不敏感的完整令牌匹配 |
 
 `http_accept_match` 累积一个候选表示跨多行 `Accept*` 字段的匹配结果，等价于按线序用逗号和空格连接，不分配也不复制字段。`Accept` 的引号参数跨行时，连接符属于参数值，整个媒体范围解析完成后才计分（[RFC 9110 §§5.2、5.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.2)）。默认构造为“无匹配”。每个候选表示使用一个独立对象，每行调用一次 `update_*`，每次传入相同的 `offered` 文本；调用结束后不借用这两个输入。

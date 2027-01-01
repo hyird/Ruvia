@@ -327,13 +327,6 @@ bool http_parse_media_type_token(value_type&&, bool, http_media_type_parts&) = d
 template <http_temporary_owning_char_string value_type>
 bool http_parse_media_type(value_type&&, http_media_type_parts&, http_media_type_parameters&) = delete;
 
-enum class http_accept_token_match : int {
-    none = -1,
-    wildcard = 0,
-    prefix = 1,
-    exact = 2,
-};
-
 struct charset_alias final {
     std::string_view label_;
     std::uint16_t mib_;
@@ -447,30 +440,32 @@ inline constexpr std::size_t max_charset_alias_size = [] {
 // equals it or extends it at a subtag boundary, so "en" matches "en-US" but
 // never "english". Only Accept-Language uses prefix matching; Accept-Charset
 // matches registered charset identities (RFC 2978 section 2.3).
-[[nodiscard]] http_accept_token_match http_accept_token_matches(std::string_view range, std::string_view offered, http_accept_token_match_mode mode, std::optional<std::uint16_t>& offered_charset, std::optional<std::uint16_t>& range_charset) noexcept {
-    if (range == "*") {
-        return http_accept_token_match::wildcard;
+[[nodiscard]] bool http_accept_token_matches(std::string_view range, std::string_view offered, http_accept_token_match_mode mode, std::optional<std::uint16_t>& offered_charset, std::optional<std::uint16_t>& range_charset) noexcept {
+    if (mode == http_accept_token_match_mode::language_prefix) {
+        if (range.size() > offered.size() || (range.size() < offered.size() && offered[range.size()] != '-')) {
+            return false;
+        }
+        // Accept locale-style separators only in received language ranges.
+        return std::equal(range.begin(), range.end(), offered.begin(), [](unsigned char a, unsigned char b) noexcept {
+            return (a == '_' && b == '-') || http_ascii_to_lower(a) == http_ascii_to_lower(b);
+        });
     }
     if (http_ascii_equals_ignore_case(range, offered)) {
-        return http_accept_token_match::exact;
+        return true;
     }
-    if (mode == http_accept_token_match_mode::language_prefix && offered.size() > range.size() && offered[range.size()] == '-' && http_ascii_equals_ignore_case(range, offered.substr(0, range.size()))) {
-        return http_accept_token_match::prefix;
+    if (mode != http_accept_token_match_mode::charset) {
+        return false;
     }
-    if (mode == http_accept_token_match_mode::charset) {
-        if (!offered_charset.has_value()) {
-            offered_charset = http_charset_mib(offered);
-        }
-        if (*offered_charset != 0) {
-            if (!range_charset) {
-                range_charset = http_charset_mib(range);
-            }
-            if (*offered_charset == *range_charset) {
-                return http_accept_token_match::exact;
-            }
-        }
+    if (!offered_charset) {
+        offered_charset = http_charset_mib(offered);
     }
-    return http_accept_token_match::none;
+    if (*offered_charset == 0) {
+        return false;
+    }
+    if (!range_charset) {
+        range_charset = http_charset_mib(range);
+    }
+    return *offered_charset == *range_charset;
 }
 
 struct token_score final {
@@ -485,19 +480,25 @@ void http_accumulate_token_acceptance(std::string_view accept, std::span<const s
             return true;
         }
         const auto [range, suffix] = split_http_field_parameters(item);
+        if (range.empty()) {
+            return true;
+        }
+        const bool wildcard = range == "*";
+        int specificity = wildcard ? 0 : 1;
+        if (!wildcard && mode == http_accept_token_match_mode::language_prefix) {
+            specificity = static_cast<int>((std::min)(range.size(), static_cast<std::size_t>((std::numeric_limits<int>::max)())));
+        }
         std::optional<std::uint16_t> range_charset;
         int quality = -1;
         for (std::size_t i = 0; i < offers.size(); ++i) {
             auto& score = scores[i];
-            const auto match = http_accept_token_matches(range, offers[i], mode, score.charset_, range_charset);
-            if (match == http_accept_token_match::none) {
+            if (specificity < score.specificity_ || (!wildcard && !http_accept_token_matches(range, offers[i], mode, score.charset_, range_charset))) {
                 continue;
             }
-            const auto specificity = mode == http_accept_token_match_mode::language_prefix && match != http_accept_token_match::wildcard ? static_cast<int>((std::min)(range.size(), static_cast<std::size_t>((std::numeric_limits<int>::max)()))) : static_cast<int>(match);
             if (quality < 0) {
                 quality = http_weight_parameter(suffix);
             }
-            if (specificity > score.specificity_ || (specificity == score.specificity_ && quality > score.quality_)) {
+            if (specificity > score.specificity_ || quality > score.quality_) {
                 score.specificity_ = specificity;
                 score.quality_ = quality;
             }
