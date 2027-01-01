@@ -526,16 +526,5 @@ bool binary_request_head_decoder::finalize_push() {
     return !event_.expectations_.has_continue() && can_promise_request(event_.method_, event_.authority_, event_.headers_) && finalize({.stream_ended_ = true, .enable_connect_protocol_ = false});
 }
 
-http_header_block binary_request_head_decoder::extract_push_headers() const {
-    http_header_block block;
-    const auto extra = event_.cookie_.empty() ? std::size_t{0} : std::string_view("cookie").size() + event_.cookie_.size();
-    block.reserve(event_.headers_.size() + static_cast<std::size_t>(!event_.cookie_.empty()), event_.headers_.storage_view().size() + extra);
-    http_header_block_access::append_block(block, event_.headers_);
-    if (!event_.cookie_.empty()) {
-        http_header_block_access::append_reserved(block, "cookie", event_.cookie_);
-    }
-    return block;
-}
-
 }  // namespace detail
 }  // namespace ruvia

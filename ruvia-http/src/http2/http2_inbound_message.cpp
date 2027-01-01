@@ -233,6 +233,19 @@ void http2_engine::submit_rejected_connect_fin(http2_stream_state& stream) {
     stream.defer_fin();
 }
 
+http2_push_request binary_request_head_decoder::take_push_request() && {
+    if (!event_.cookie_.empty()) {
+        event_.headers_.append("cookie", event_.cookie_);
+    }
+    http2_push_request request;
+    request.method_ = std::move(event_.method_);
+    request.scheme_ = std::move(event_.scheme_);
+    request.authority_ = std::move(event_.authority_);
+    request.target_ = std::move(event_.path_);
+    request.headers_ = std::move(event_.headers_);
+    return request;
+}
+
 void http2_engine::finish_push_promise(header_block_type& block) {
     const auto promised_id = block.promised_stream_id_;
     const auto associated_id = block.associated_stream_id_;
@@ -251,14 +264,9 @@ void http2_engine::finish_push_promise(header_block_type& block) {
         reset_stream_for_peer_error(promised_id, block.reject_connected_tunnel_ ? http2_error_code::cancel : http2_error_code::enhance_your_calm);
         return;
     }
-    const auto& head = decoder.head();
-    http2_push_request request;
-    request.method_ = head.method();
-    request.scheme_ = head.scheme();
-    request.authority_ = head.authority();
-    request.target_ = head.path();
-    request.headers_ = decoder.extract_push_headers();
-    stream->reserve_push(http2_push_reservation::remote, decoder.known_method());
+    const auto method = decoder.known_method();
+    auto request = std::move(decoder).take_push_request();
+    stream->reserve_push(http2_push_reservation::remote, method);
     ++received_stream_progress_;
     abuse_budgets_.refund_non_progress_frames();
     events_.push(http2_event(std::make_unique<http2_push_promise_event>(http2_push_promise_event{associated_id, promised_id, std::move(request)})));

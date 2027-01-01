@@ -21,6 +21,7 @@
 #include "message/http_message_framing_fields.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/http2_push.h"
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_field_syntax.h"
@@ -286,7 +287,9 @@ public:
         return event_;
     }
     const http_stream_request_head_event& head() const&& = delete;
-    [[nodiscard]] http_header_block extract_push_headers() const;
+#ifdef RUVIA_ENABLE_HTTP2
+    [[nodiscard]] http2_push_request take_push_request() &&;
+#endif
     [[nodiscard]] http_stream_request_head_event take_event() && noexcept {
         return std::move(event_);
     }
