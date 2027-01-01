@@ -483,7 +483,8 @@ void http2_engine::on_goaway_frame(const nghttp2_frame& frame) {
     // sender opens no further streams (RFC 9113 §6.8), so our directional GOAWAY
     // follows at once without a round trip.
     drain_.mark_peer_draining();
-    peer_goaway_failed_ = goaway.error() != http2_error_code::no_error;
+    // A later cutoff can narrow the retry range, not undo a peer failure.
+    peer_goaway_failed_ = peer_goaway_failed_ || goaway.error() != http2_error_code::no_error;
     submit_final_goaway();
     progress_.mark_wake_all();
     events_.push(goaway);

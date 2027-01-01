@@ -179,6 +179,11 @@ websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer, std
             return {0, websocket_frame_read_failure(websocket_protocol_failure::message_too_large)};
         }
     }
+    // RFC 6455 §§5.6, 8.1: only a non-final fragment can defer the
+    // remaining UTF-8 bytes. No masking key or payload can change this.
+    if (frame_start->kind() == websocket_frame_kind::continuation && frame_start->final() && length < options.pending_utf8_bytes_) {
+        return {0, websocket_frame_read_failure(websocket_protocol_failure::invalid_payload_data)};
+    }
     if (available < header_size) {
         return {0, websocket_frame_need_input{}};
     }

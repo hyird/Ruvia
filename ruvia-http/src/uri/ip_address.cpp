@@ -294,6 +294,13 @@ std::string ip_endpoint::to_string() const {
 
 namespace {
 
+[[nodiscard]] bool same_prefix(std::span<const std::uint8_t> left, std::span<const std::uint8_t> right, unsigned bits) noexcept {
+    const auto whole = bits / 8U;
+    const auto partial = bits % 8U;
+    return std::ranges::equal(left.first(whole), right.first(whole)) &&
+        (partial == 0 || (left[whole] >> (8U - partial)) == (right[whole] >> (8U - partial)));
+}
+
 [[nodiscard]] bool host_bits_set(std::span<const std::uint8_t> bytes, unsigned bits) noexcept {
     const auto whole = bits / 8U;
     const auto partial = bits % 8U;
@@ -324,13 +331,8 @@ std::optional<ip_cidr> ip_cidr::try_build(const ip_address& address, std::uint8_
     if (address.scope_id() != 0 || prefix_length > max_prefix_bits(address.family()) || host_bits_set(bytes, prefix_length)) {
         return std::nullopt;
     }
-    const bool was_v4 = address.family() == ip_address_family::ipv4;
     ip_cidr result;
-    if (was_v4) {
-        result.network_[10] = 0xff;
-        result.network_[11] = 0xff;
-    }
-    std::copy(bytes.begin(), bytes.end(), result.network_.begin() + (was_v4 ? 12 : 0));
+    std::ranges::copy(bytes, result.network_.begin());
     result.prefix_length_ = prefix_length;
     result.family_ = address.family();
     return result;
@@ -353,38 +355,25 @@ ip_cidr::ip_cidr(std::string_view text) {
 }
 
 ip_address ip_cidr::network_address() const noexcept {
-    return family_ == ip_address_family::ipv4 ? ip_address::ipv4({network_[12], network_[13], network_[14], network_[15]}) : ip_address::ipv6(network_);
+    return family_ == ip_address_family::ipv4 ? ip_address::ipv4({network_[0], network_[1], network_[2], network_[3]}) : ip_address::ipv6(network_);
 }
 
 ip_address ip_cidr::last_address() const noexcept {
-    return prefix_boundary(std::span(network_).subspan(family_ == ip_address_family::ipv4 ? 12 : 0), prefix_length_, 0xff);
+    return prefix_boundary(std::span(network_).first(max_prefix_bits(family_) / 8U), prefix_length_, 0xff);
 }
 
 bool ip_cidr::contains(const ip_address& address) const noexcept {
-    if (family_ == ip_address_family::ipv4 && address.scope_id() != 0) {
-        return false;
-    }
     const auto peer = address.bytes();
-    const bool ipv4 = address.family() == ip_address_family::ipv4;
-    const auto peer_byte = [&peer, ipv4](std::size_t index) noexcept -> std::uint8_t {
-        if (!ipv4) {
-            return peer[index];
-        }
-        return index >= 12 ? peer[index - 12] : static_cast<std::uint8_t>(index >= 10 ? 0xff : 0);
-    };
-    const unsigned bits = family_ == ip_address_family::ipv4 ? prefix_length_ + 96U : prefix_length_;
-    const std::size_t full_bytes = bits / 8U;
-    const std::uint8_t rem_bits = bits % 8U;
-    for (std::size_t index = 0; index < full_bytes; ++index) {
-        if (network_[index] != peer_byte(index)) {
-            return false;
-        }
+    if (family_ == address.family()) {
+        return same_prefix(network_, peer, prefix_length_);
     }
-    if (rem_bits == 0) {
-        return true;
+    if (family_ == ip_address_family::ipv4) {
+        return address.is_ipv4_mapped() && same_prefix(network_, peer.last<4>(), prefix_length_);
     }
-    const auto mask = static_cast<std::uint8_t>(0xffU << (8U - rem_bits));
-    return (network_[full_bytes] & mask) == (peer_byte(full_bytes) & mask);
+    // Compare a native IPv4 peer as ::ffff:a.b.c.d without materializing it.
+    constexpr std::array<std::uint8_t, 12> mapped_prefix{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    return same_prefix(network_, mapped_prefix, (std::min)(96U, unsigned{prefix_length_})) &&
+        (prefix_length_ <= 96 || same_prefix(std::span(network_).last<4>(), peer, prefix_length_ - 96U));
 }
 
 bool ip_cidr::contains(std::string_view address_text) const noexcept {
@@ -430,23 +419,7 @@ ip_prefix ip_prefix::masked() const noexcept {
 }
 
 bool ip_prefix::contains(const ip_address& address) const noexcept {
-    if (address_.family() != address.family()) {
-        return false;
-    }
-    const auto self_bytes = address_.bytes();
-    const auto peer_bytes = address.bytes();
-    const std::size_t full_bytes = prefix_length_ / 8U;
-    const unsigned rem_bits = prefix_length_ % 8U;
-    for (std::size_t index = 0; index < full_bytes; ++index) {
-        if (self_bytes[index] != peer_bytes[index]) {
-            return false;
-        }
-    }
-    if (rem_bits == 0U) {
-        return true;
-    }
-    const auto mask = static_cast<std::uint8_t>(0xffU << (8U - rem_bits));
-    return (self_bytes[full_bytes] & mask) == (peer_bytes[full_bytes] & mask);
+    return address_.family() == address.family() && same_prefix(address_.bytes(), address.bytes(), prefix_length_);
 }
 
 bool ip_prefix::contains(std::string_view address_text) const noexcept {

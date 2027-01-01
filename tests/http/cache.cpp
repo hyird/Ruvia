@@ -591,6 +591,22 @@ TEST(RuviaHttpPublicApi, vary_parsing_normalization_key_formatting_and_matching)
     EXPECT_TRUE(taken.data() == ptr && taken.size() == 2U && movable.empty());
 }
 
+TEST(RuviaHttpPublicApi, vary_never_reuses_a_partial_set_of_selecting_fields) {
+    const std::array request{http_header_view{"Origin", "https://example.org"}};
+    for (const auto member : {"*", "Bad Name", "\"Accept\"", "X-Mode: value"}) {
+        const std::array fields{http_header_view{"Vary", "Origin"}, http_header_view{"vary", member}, http_header_view{"Vary", "Accept"}};
+        auto vary = ruvia::parse_http_vary(fields);
+        EXPECT_TRUE(vary.is_wildcard());
+        EXPECT_TRUE(vary.field_names().empty());
+        EXPECT_FALSE(ruvia::format_http_vary_cache_key(vary, request));
+        EXPECT_FALSE(ruvia::http_vary_requests_match(vary, request, request));
+
+        vary.reset();
+        vary.update(", Origin, ,");
+        EXPECT_EQ(ruvia::format_http_vary_cache_key(vary, request), "origin:1:https://example.org\n");
+    }
+}
+
 TEST(RuviaHttpPublicApi, vary_ignores_empty_negotiation_members_but_not_quoted_commas_or_field_presence) {
     const auto vary = ruvia::parse_http_vary("Accept, Accept-Encoding");
     const std::array split{http_header_view{"Accept", R"(, text/plain;profile="a,,b", ,)"}, http_header_view{"Accept", ""}, http_header_view{"Accept", ", text/html, , application/json,"}, http_header_view{"Accept-Encoding", ", ,"}};

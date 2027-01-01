@@ -596,6 +596,19 @@ TEST(Ruvia, ws_split_utf8_must_fit_before_waiting_for_a_continuation) {
     }
 }
 
+TEST(Ruvia, ws_final_continuation_must_have_room_for_split_utf8) {
+    for (const bool masked : {false, true}) {
+        peer_pair p;
+        auto& receiver = p.resp(masked);
+        feed_ok(receiver, masked ? masked_frame(0x01, "\xf0") : std::string("\x01\x01\xf0"));
+        ASSERT_FALSE(receiver.next_event());
+        feed_ok(receiver, masked ? "\x80\x82"sv : "\x80\x02"sv);
+        expect_error(receiver, 1007, websocket_termination::invalid_payload_data);
+        relay(receiver, p.init(masked));
+        expect_close(p.init(masked), websocket_close_code(1007));
+    }
+}
+
 TEST(Ruvia, ws_invalid_utf8_fragment_fails_before_interleaved_control) {
     websocket_protocol receiver;
     feed_ok(receiver, masked_frame(0x01, "\xed"));

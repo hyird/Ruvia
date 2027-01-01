@@ -282,6 +282,15 @@ struct http_binary_buffered_response_head final {
     return http_framed_response_head_plan::omit(body_plan);
 }
 
+// Once the delimiter is selected, only a fixed stream or suppressed
+// representation metadata can retain an application length (RFC 9112 §6.3).
+[[nodiscard]] inline http_framed_response_head_plan_result plan_http1_streaming_response_fields(http_response_body_plan body, const http_response& response, http1_framing_kind framing) noexcept {
+    if (!body.body_suppressed() && framing != http1_framing_kind::known_length) {
+        return http_framed_response_head_plan::omit(body);
+    }
+    return plan_framed_streaming_response_fields(body, response);
+}
+
 // A chunked hint replaces the declared length only on HTTP/1, and never
 // replaces the representation metadata of a HEAD or 304 response.
 [[nodiscard]] inline http_framed_response_head_plan_result plan_http1_streaming_response_fields(http_response_body_plan body, const http_response& response) noexcept {
@@ -295,7 +304,7 @@ struct http_binary_buffered_response_head final {
 
 // The caller has matched the status and checked trailer intent and the
 // Transfer-Encoding hint before mutating the response.
-void normalize_stream_response_headers(http_response& response, const http_response_stream_commit_plan& commit_plan);
+void normalize_stream_response_headers(http_response& response, const http_response_stream_commit_plan& commit_plan, std::optional<std::uint64_t> content_length);
 
 struct http_binary_streaming_response_head final {
     http_response_stream_commit_plan commit_plan_;

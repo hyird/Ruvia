@@ -477,7 +477,7 @@ IPv4 或 IPv6 CIDR 前缀块（或不带前缀的单个地址，视为全宽前�
 | 默认构造 | `0.0.0.0/32`（IPv4，前缀 32 位，只匹配 `0.0.0.0`）。 |
 | `try_parse(text)` / `ip_cidr(text)` | 解析 `address` 或 `address/prefix`；前缀不超过 32（IPv4）或 128（IPv6），拒绝多位前缀的前导零、非零主机位及全部 IPv6 zone 拼写（含 `%0`）。非法时 `try_parse` 返回 `nullopt`，构造函数抛 `std::invalid_argument`。 |
 | `try_from_value(address, prefix_length)` / `ip_cidr(address, prefix_length)` | 受检标准整数前缀宽度构造；拒绝非零主机位、非零 IPv6 zone 及越界或负整数，非法时分别返回 `nullopt` 或抛 `std::invalid_argument`。 |
-| `contains(address)` | 是否落在块内；IPv6 块匹配时忽略对端 scope，IPv4 块保持上述映射规则。 |
+| `contains(address)` | IPv4 块匹配原生 IPv4 或无 scope 的映射地址。IPv6 块忽略对端 IPv6 scope，原生 IPv4 按 `::ffff:a.b.c.d` 比较，因此 `::/0` 也包含 IPv4。仅需同族匹配时使用 `ip_prefix`。 |
 | `contains(address_text)` | 先 `ip_address::try_parse`；无法解析时返回 `false`。 |
 | `operator==` | 按保存的网络与前缀长度比较。 |
 | `family()` / `network_address()` / `prefix_length()` | 原地址族、网络地址与前缀长度（位），无需重新切分文本。 |
@@ -1721,6 +1721,8 @@ Trailer 段是终止消息元数据，不是可独立排队的旁路；Trailer �
 
 正文开放时，`no_content` 不能定界流，`known_length` 必须有显式 `Content-Length`（零也须声明）；不满足时返回 `response_plan_mismatch`。保留的 `Content-Length` 非法时返回 `invalid_message`，包括 HEAD 和 `304` 的表示长度。多路复用帧不允许连接专用字段。
 
+准备结果反映最终写出的长度：`204` 移除 `Content-Length`，`205` 将长度归零，保留的相同重复长度归并为单值。
+
 `response()`（仅只读 `const http_response&` 以守护已校验不变量）与 `commit_plan()` 借用本对象，右值重载删除；需要转移所有权时经 `take_response() &&` 零复制移出规范化后的 `http_response`。
 
 ### 6.5 [`"ruvia/http_response_head_error.h"`](../ruvia-http/include/ruvia/http_response_head_error.h)
@@ -1931,7 +1933,7 @@ HTTP/1 请求和响应头解析器按顺序合并同名 `Transfer-Encoding` 字�
 
 `multipart_parse_options`：`boundary_` 无默认值（必须提供）；`max_parts_` 默认 `1024`；`max_metadata_bytes_` 默认 `1024 * 1024`（1 MiB），按累计线上 part 首部字节限制解码后的名称、文件名与元数据。`max_parts_ == 0` 或 `max_metadata_bytes_ == 0` 在 `multipart_parser` 构造与 `parse_multipart_body` 入口均抛 `std::invalid_argument`。
 
-接收 `Content-Disposition` 时，`name` 和 `filename` 支持按编号拼接 MIME 分段参数，如 `filename*0*=utf-8''caf%C3%A9; filename*1=.txt`。仅解码带编码标记的段，不做字符集转换；缺段、重号或普通值与分段值并存均拒绝。独立的 `filename*` 仍忽略（[RFC 7578 §5.1.3](https://www.rfc-editor.org/rfc/rfc7578.html#section-5.1.3)）。
+接收 `Content-Disposition` 时，`name` 和 `filename` 支持按编号拼接 MIME 分段参数，如 `filename*0*=utf-8''caf%C3%A9; filename*1=.txt`。首段编码前缀中的语言可留空，非空时须为语言标签，不能用 `*` 或 `en_US`。仅解码带编码标记的段，不做字符集转换；缺段、重号或普通值与分段值并存均拒绝。独立的 `filename*` 仍忽略（[RFC 7578 §5.1.3](https://www.rfc-editor.org/rfc/rfc7578.html#section-5.1.3)）。
 
 `multipart_part`（一次性解析结果，不能由用户构造）：`name()` 为 `Content-Disposition` 的 `name`，`filename()` 为 `filename`（`has_filename()` 区分“无 filename 参数”与空 filename），`content_type()` 为 part 的媒体类型（未给出时为空；`Content-Transfer-Encoding` 为未知编码时按 RFC 2045 §6.4 返回 `application/octet-stream`），`body()` / `body_bytes()` 为 part 正文的文本或二进制视图。借用规则：未改写的名称、文件名、`Content-Type` 与正文借用调用方拥有的请求体；折叠续行的首部块与转义名称由对象自身拥有字符串存储。`name` / `filename` / `content_type` 的右值重载删除（可能指向对象内部存储）；右值可通过 `take_name() &&` / `take_filename() &&` / `take_content_type() &&` 提取为 `std::string`：内部已拥有独立字符串存储时零拷贝移出，当前仍借用请求体切片时需分配 `std::string` 复制（非 `noexcept`，抛 `std::bad_alloc` 时具强异常安全保证，原对象不变）；提取成功后仅被提取的对应元数据视图变空（`take_filename() &&` 同时将 `has_filename()` 置为 `false`），`body()` / `body_bytes()` 与其余未提取字段保持有效。`body()` / `body_bytes()` 始终借用原始输入，因此无右值限制。复制赋值先准备全部元数据再提交，失败时两端保持原值；移动不分配。
 
@@ -2563,14 +2565,12 @@ RFC 9111 / RFC 9213 缓存相关字段的解析与改写原语：`Cache-Control`
 
 #### 9.1.7 `class http_vary_spec` 与 `Vary` 缓存键
 
-`Vary: Accept` 比较和生成缓存键时忽略媒体范围内空的参数槽，保留引号中的分号。
-
 | 符号 | 语义 |
 | --- | --- |
 | `http_vary_spec` | 多行 `Vary` 的规范化规格（RFC 9111 §4.1）：字段名转为 ASCII 小写、去重，并按固定 ASCII 顺序排序 |
-| `update(field_value)` | 吸收一行 `Vary` 值；先按 ASCII 大小写不敏感查重，仅新增名称才小写化并拥有存储，重复名称不分配；非法字段名被跳过；出现 `*` 时置通配并清空名单，此后的 `update` 不再生效。可能抛出 `std::bad_alloc` |
+| `update(field_value)` | 吸收一行 `Vary` 值；忽略空成员，按 ASCII 大小写不敏感查重，仅新增名称才小写化并拥有存储。遇到 `*` 或非法字段名时清空名单并进入通配状态，直到 `reset()` 或移出名单。可能抛出 `std::bad_alloc` |
 | `update_headers(headers)` | 对块中每个 `Vary` 行调用 `update` |
-| `is_wildcard()` | 是否出现 `Vary: *`（响应不可由缓存满足后续请求） |
+| `is_wildcard()` | 是否因 `*` 或无法确定完整的选择字段而禁止未经再验证的缓存复用；不会改写线上字段 |
 | `empty()` | 既非通配也没有字段名 |
 | `field_names()` / `take_field_names() &&` | 排序后的小写字段名；`field_names()` 借用 `*this` 至下一次 `update` / `update_headers` / `reset` 或对象销毁，右值重载 `= delete`；`take_field_names() &&` 移出列表并清空通配标记 |
 | `parse_http_vary(...)` | 构造并 `update` / `update_headers` 一次的便捷函数 |

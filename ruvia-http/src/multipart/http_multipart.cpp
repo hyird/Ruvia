@@ -75,7 +75,7 @@ std::string& emplace_owned_multipart_text(multipart_text& storage, std::size_t s
 
 void store_multipart_parameter(multipart_text& storage, multipart_text& value, bool may_borrow) {
     const auto* text = std::get_if<std::string_view>(&value);
-    if (text && !may_borrow && !text->empty()) {
+    if (text && !may_borrow) {
         emplace_owned_multipart_text(storage, text->size()).assign(*text);
     } else {
         storage = std::move(value);

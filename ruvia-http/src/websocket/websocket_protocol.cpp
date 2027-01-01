@@ -568,6 +568,7 @@ std::optional<websocket_event> websocket_protocol::next_event() & {
                 .masking_ = impl_->role_ == websocket_protocol_role::server ? websocket_frame_masking::masked : websocket_frame_masking::unmasked,
                 .next_data_frame_ = impl_->inbound_fragments_ ? websocket_next_data_frame::continuation : websocket_next_data_frame::first,
                 .prior_payload_bytes_ = impl_->reassembly_.size() + batch.size(),
+                .pending_utf8_bytes_ = impl_->inbound_fragments_ ? impl_->inbound_fragments_->utf8_.missing_bytes() : 0,
             };
             const auto read = websocket_try_read_frame(impl_->input_, impl_->pending_consume_, impl_->receive_message_limit_, frame_options);
             if (const auto* need_input = read.get_if<websocket_frame_need_input>()) {

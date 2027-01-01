@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "fields/http_field_text.h"
+#include "fields/http_field_validation.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_field_syntax.h"
@@ -158,14 +159,18 @@ struct message_parameter final {
         }
         if (encoded) {
             if (index == 0) {
-                // The charset and language can be empty, not their separators.
-                for (int i = 0; i != 2; ++i) {
-                    const auto end = text.find('\'');
-                    if (end == std::string_view::npos) {
-                        return false;
-                    }
-                    text.remove_prefix(end + 1);
+                // RFC 2231 §§4.1, 7: the two separators are mandatory.
+                // A nonempty language is a tag, not a language range.
+                const auto charset_end = text.find('\'');
+                if (charset_end == std::string_view::npos) {
+                    return false;
                 }
+                text.remove_prefix(charset_end + 1);
+                const auto language_end = text.find('\'');
+                if (language_end == std::string_view::npos || (language_end != 0 && !valid_language_tag(text.substr(0, language_end)))) {
+                    return false;
+                }
+                text.remove_prefix(language_end + 1);
             }
             for (std::size_t i = 0; i < text.size(); ++i) {
                 ++decoded_size_;

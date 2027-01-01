@@ -2,7 +2,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <limits>
 #include <optional>
 #include <span>
@@ -45,7 +44,9 @@ void http3_connection::impl::reject_received_message(stream_state& stream, http3
         return;
     }
     const auto id = stream.id_;
-    const bool reset = error == http3_error_code::message_error || stream.write_open_on_transport();
+    // A malformed response can still abort a sent FIN, but never reset a
+    // direction already abandoned after STOP_SENDING (RFC 9000 §3.1).
+    const bool reset = error == http3_error_code::message_error ? !stream.write_aborted() : stream.write_open_on_transport();
     progress_.mark_stream(static_cast<http_stream_id>(id));
     stream.note_abort(http_stream_close_source::local);
     if (error == http3_error_code::request_cancelled) {
@@ -196,17 +197,16 @@ int http3_connection::impl::begin_trailers_callback(nghttp3_conn*, std::int64_t 
 
 int http3_connection::impl::recv_header_callback(nghttp3_conn*, std::int64_t stream_id, std::int32_t, nghttp3_rcbuf* name, nghttp3_rcbuf* value, std::uint8_t, void* user_data, void* stream_user_data) noexcept {
     auto& self = *static_cast<impl*>(user_data);
-    auto* stream = stream_user_data != nullptr ? static_cast<stream_state*>(stream_user_data) : self.find_stream(stream_id);
-    if (stream == nullptr || (!stream->message_.read_aborted() && !stream->decoding_section_)) {
-        self.callback_error_.record(std::make_exception_ptr(std::logic_error("nghttp3 header callback without section")));
-        return NGHTTP3_ERR_CALLBACK_FAILURE;
-    }
-    if (stream->message_.read_aborted()) {
-        return 0;
-    }
-    const auto name_view = rcbuf_view(name);
-    const auto value_view = rcbuf_view(value);
     return callback_guard(self, [&] {
+        auto* stream = stream_user_data != nullptr ? static_cast<stream_state*>(stream_user_data) : self.find_stream(stream_id);
+        if (stream == nullptr || (!stream->message_.read_aborted() && !stream->decoding_section_)) {
+            throw std::logic_error("nghttp3 header callback without section");
+        }
+        if (stream->message_.read_aborted()) {
+            return;
+        }
+        const auto name_view = rcbuf_view(name);
+        const auto value_view = rcbuf_view(value);
         auto* trailers = std::get_if<trailer_section>(&stream->section_);
         const bool valid = trailers != nullptr
             ? trailers->get().accept_header(self.role_, name_view, value_view)
@@ -300,13 +300,16 @@ int http3_connection::impl::stop_sending_callback(nghttp3_conn*, std::int64_t st
         return 0;
     }
     return callback_guard(self, [&] {
-        self.progress_.mark_stream(static_cast<http_stream_id>(stream_id));
         if (auto* stream = self.find_stream(stream_id); stream != nullptr) {
+            if (stream->message_.read_aborted()) {
+                return;
+            }
             self.mark_stream_read_aborted(*stream);
             stream->note_abort(http_stream_close_source::local);
         } else if ((stream_id & 2) == 0) {
             self.raw_header_inspector_.abort_stream_read(stream_id);
         }
+        self.progress_.mark_stream(static_cast<http_stream_id>(stream_id));
         // nghttp3 discards requests beyond GOAWAY without decoding them.
         // Abandoning the read still requires QPACK cancellation (RFC 9204 §2.2.2.2).
         if ((stream_id & 3) == 0 && self.local_settings_.qpack_max_dtable_capacity_ != 0) {
@@ -322,11 +325,14 @@ int http3_connection::impl::reset_stream_callback(nghttp3_conn*, std::int64_t st
         return 0;
     }
     return callback_guard(self, [&] {
-        self.progress_.mark_stream(static_cast<http_stream_id>(stream_id));
         if (auto* stream = self.find_stream(stream_id); stream != nullptr) {
+            if (stream->write_aborted()) {
+                return;
+            }
             self.abort_stream(*stream, {.write_ = true});
             stream->note_abort(http_stream_close_source::local);
         }
+        self.progress_.mark_stream(static_cast<http_stream_id>(stream_id));
         self.publish_action(stream_id, http3_transport_action::reset_stream, static_cast<http3_error_code>(error), http3_transport_action_origin::local);
     });
 }

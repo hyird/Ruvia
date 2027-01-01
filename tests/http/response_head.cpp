@@ -1280,6 +1280,41 @@ TEST(Ruvia, stream_preparation_requires_a_valid_retained_length_and_body_delimit
     }
 }
 
+TEST(Ruvia, stream_preparation_exposes_only_the_wire_content_length) {
+    for (const auto status : {http_status::no_content, http_status::reset_content, http_status::not_modified, http_status::ok}) {
+        const auto response = [status] {
+            http_response result;
+            result.status(status);
+            result.header("Content-Length", "007, 7");
+            return result;
+        };
+        const std::optional<std::string_view> expected = status == http_status::no_content ? std::nullopt : std::optional<std::string_view>(status == http_status::reset_content ? "0" : "7");
+        const auto prepared = prepare_stream("GET / HTTP/1.1\r\nHost: a\r\n\r\n", response());
+        EXPECT_EQ(prepared.response().header("Content-Length"), expected);
+        const auto wire = emit_head(prepared.response(), prepared.response_head_plan());
+        if (expected) {
+            EXPECT_NE(wire.find("Content-Length: " + std::string(*expected) + "\r\n"), std::string::npos);
+        } else {
+            EXPECT_EQ(wire.find("Content-Length:"), std::string::npos);
+        }
+        const auto plan = ruvia::plan_http_response_stream_commit(http_multiplexed_frames{}, http_known_method::get, status, http_response_trailer_intent::none);
+        const auto multiplexed = ruvia::prepare_http_response_stream_head(response(), plan);
+        ASSERT_TRUE(multiplexed);
+        EXPECT_EQ(multiplexed->response().header("Content-Length"), expected);
+    }
+}
+
+TEST(Ruvia, http1_stream_replaced_length_is_not_parsed_as_a_delimiter) {
+    http_response response;
+    response.header("Content-Length", "5, 6");
+    for (const auto framing : {http1_message_framing::chunked(), http1_message_framing::close_delimited()}) {
+        const auto wire = emit_stream(response, framing);
+        EXPECT_EQ(wire.find("Content-Length:"), std::string::npos);
+        EXPECT_EQ(wire.find("Transfer-Encoding: chunked\r\n") != std::string::npos, framing.kind() == http1_framing_kind::chunked);
+    }
+    EXPECT_THROW((void)emit_stream(response, http1_message_framing::known_length(5)), std::invalid_argument);
+}
+
 TEST(Ruvia, http1_stream_preparation_length_matching_and_trailer_commit_rules) {
     http_response cl_resp;
     cl_resp.header("Content-Length", "5");

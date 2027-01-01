@@ -119,6 +119,8 @@ struct websocket_frame_read_options final {
     websocket_next_data_frame next_data_frame_{websocket_next_data_frame::any};
     // Payload already received for the current message, excluding control frames.
     std::size_t prior_payload_bytes_{0};
+    // Bytes needed to complete a split scalar in uncompressed text.
+    std::size_t pending_utf8_bytes_{0};
 };
 
 struct websocket_frame_header_options final {

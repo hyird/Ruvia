@@ -1,11 +1,15 @@
 #include "ruvia/http_response_stream.h"
 
+#include <array>
+#include <cstdint>
+#include <optional>
 #include <utility>
 #include <variant>
 
 #include "fields/http_field_kind.h"
 #include "message/http_message_access.h"
 #include "message/http_response_framing.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_head_error.h"
 
@@ -32,7 +36,7 @@ detail::http_framed_response_head_plan_result detail::prepare_stream_response_fi
     // RFC 9112 §6.3: a fixed-length stream needs an actual delimiter, even
     // for zero bytes. Only inspect lengths the selected framing will keep.
     const bool fixed = http1 && *http1 == http1_framing_kind::known_length && !body.body_suppressed();
-    const auto fields = !http1 || fixed || body.body_suppressed() ? plan_framed_streaming_response_fields(body, response) : http_framed_response_head_plan::omit(body);
+    const auto fields = http1 ? plan_http1_streaming_response_fields(body, response, *http1) : plan_framed_streaming_response_fields(body, response);
     if (!fields) {
         return tl::unexpected(fields.error());
     }
@@ -42,11 +46,11 @@ detail::http_framed_response_head_plan_result detail::prepare_stream_response_fi
     if (!has_required_response_fields(response, fields->content_length(), body.request_method())) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
-    normalize_stream_response_headers(response, commit_plan);
+    normalize_stream_response_headers(response, commit_plan, fields->content_length());
     return fields;
 }
 
-void detail::normalize_stream_response_headers(http_response& response, const http_response_stream_commit_plan& commit_plan) {
+void detail::normalize_stream_response_headers(http_response& response, const http_response_stream_commit_plan& commit_plan, std::optional<std::uint64_t> content_length) {
     const auto framing = commit_plan.framing();
     const auto body_plan = commit_plan.body_plan();
     const auto fields = response_known_header_bits(response);
@@ -55,13 +59,19 @@ void detail::normalize_stream_response_headers(http_response& response, const ht
     // Keep the prepared response metadata consistent with the wire plan. The
     // framework's chunk writer is the only Transfer-Encoding producer, so the
     // handler's chunked hint survives only as that writer's own field; HTTP/2
-    // and HTTP/3 frames and an HTTP/1.0 close-delimited body carry none. An HTTP/1.0
-    // close-delimited body cannot retain Content-Length either. HEAD/304 may
-    // retain Content-Length metadata because their body is suppressed.
+    // and HTTP/3 frames and an HTTP/1.0 close-delimited body carry none.
     if (!writer_owns_http1_chunked && (fields & response_header_transfer_encoding) != 0) {
         response.remove_header("Transfer-Encoding");
     }
-    if ((fields & response_header_content_length) != 0 && (writer_owns_http1_chunked || (framing == http_response_stream_framing(http1_framing_kind::close_delimited) && !body_plan.body_suppressed()))) {
+    // The field plan already distinguishes HEAD/304 metadata, omitted
+    // lengths (including 204) and a canonical zero for 205.
+    if (content_length) {
+        std::array<char, max_decimal_size> digits;
+        const auto value = format_decimal(digits, *content_length);
+        if (response.header("Content-Length") != value) {
+            response.header("Content-Length", value);
+        }
+    } else if ((fields & response_header_content_length) != 0) {
         response.remove_header("Content-Length");
     }
     // Without a chunked body the trailer section is discarded, so the head must

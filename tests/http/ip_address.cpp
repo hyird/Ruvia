@@ -121,6 +121,25 @@ TEST(RuviaHttp, ip_address_classification_and_special_purpose_space) {
     }
 }
 
+TEST(RuviaHttp, ip_cidr_default_matches_its_own_network_and_unscoped_mapping) {
+    const ip_cidr block;
+    EXPECT_EQ(block, ip_cidr("0.0.0.0/32"));
+    EXPECT_TRUE(block.contains(block.network_address()));
+    EXPECT_TRUE(block.contains("::ffff:0.0.0.0"));
+    EXPECT_FALSE(block.contains("::"));
+    EXPECT_FALSE(block.contains("0.0.0.1"));
+    EXPECT_FALSE(block.contains("::ffff:0.0.0.0%1"));
+}
+
+TEST(RuviaHttp, ip_cidr_compares_native_ipv4_across_the_mapped_prefix_boundary) {
+    EXPECT_TRUE(ip_cidr("::/0").contains("192.0.2.1"));
+    EXPECT_FALSE(ip_cidr("::/81").contains("192.0.2.1"));
+    EXPECT_TRUE(ip_cidr("::ffff:0.0.0.0/96").contains("192.0.2.1"));
+    const ip_cidr block("::ffff:192.0.2.128/121");
+    EXPECT_TRUE(block.contains("192.0.2.255"));
+    EXPECT_FALSE(block.contains("192.0.2.127"));
+}
+
 TEST(RuviaHttp, ip_cidr_parsing_endpoints_containment_and_rejection) {
     for (const auto& [text, first, last, bits] : std::array<std::tuple<std::string_view, std::string_view, std::string_view, unsigned>, 11>{{{"0.0.0.0/0", "0.0.0.0", "255.255.255.255", 0}, {"128.0.0.0/1", "128.0.0.0", "255.255.255.255", 1}, {"10.128.0.0/9", "10.128.0.0", "10.255.255.255", 9}, {"192.0.2.0/31", "192.0.2.0", "192.0.2.1", 31}, {"192.0.2.1", "192.0.2.1", "192.0.2.1", 32}, {"::/0", "::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 0}, {"8000::/1", "8000::", "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", 1}, {"2001:db8:0:0:8000::/65", "2001:db8::8000:0:0:0", "2001:db8::ffff:ffff:ffff:ffff", 65}, {"2001:db8::/127", "2001:db8::", "2001:db8::1", 127}, {"::1/128", "::1", "::1", 128}, {"::ffff:192.0.2.0/120", "::ffff:192.0.2.0", "::ffff:192.0.2.255", 120}}}) {
         const auto cidr = ip_cidr::try_parse(text);

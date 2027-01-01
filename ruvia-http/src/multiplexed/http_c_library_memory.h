@@ -107,12 +107,6 @@ public:
         return failure_ != nullptr;
     }
 
-    void record(std::exception_ptr failure) noexcept {
-        if (!failure_ && failure) {
-            failure_ = std::move(failure);
-        }
-    }
-
     void record_current() noexcept {
         if (!failure_) {
             failure_ = std::current_exception();

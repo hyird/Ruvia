@@ -521,14 +521,9 @@ void http_vary_spec::update(std::string_view field_value) {
     if (wildcard_) {
         return;
     }
-    detail::http_visit_comma_separated_tokens(field_value, [&](std::string_view token) {
+    const auto status = http_visit_token_list(field_value, http_field_list_role::recipient, [&](std::string_view token) {
         if (token == "*") {
-            wildcard_ = true;
-            field_names_.clear();
             return false;
-        }
-        if (!is_valid_http_header_name(token)) {
-            return true;
         }
         // Probe borrowed text before owning it: repeated Vary names need no
         // temporary lowercase allocation.
@@ -542,6 +537,11 @@ void http_vary_spec::update(std::string_view field_value) {
         }
         return true;
     });
+    // Never reuse a response on a partial set of selecting fields (RFC 9111 §4.1).
+    if (status != http_field_list_parse_status::ok) {
+        wildcard_ = true;
+        field_names_.clear();
+    }
 }
 
 void http_vary_spec::update_headers(const http_header_range_view& headers) {

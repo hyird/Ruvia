@@ -683,6 +683,18 @@ TEST(Ruvia, http2_connection_advertisements_state_validation_and_role_checks) {
     EXPECT_EQ(alt->alternative_service_advertisement()->field_value_, "h3=\":443\"");
 }
 
+TEST(Ruvia, http2_later_goaway_does_not_reopen_advertisements_after_peer_failure) {
+    http2_pair peers;
+    const auto id = peers.send_request();
+    drain_events(peers.server_);
+    const auto result = feed_and_log(peers.server_, goaway_frame_wire(2, ruvia::http2_error_code::internal_error) + goaway_frame_wire(0));
+    ASSERT_EQ(result.status_, ruvia::http2_feed_status::accepted);
+    ASSERT_EQ(result.log_.goaways_.size(), 2U);
+    EXPECT_EQ(result.log_.goaways_.back().error(), ruvia::http2_error_code::no_error);
+    EXPECT_EQ(peers.server_.submit_alternative_service_advertisement(id, "", "h3=\":443\""), ruvia::http_submit_status::closed);
+    EXPECT_EQ(submit_buffered_response(peers.server_, id, {}), ruvia::http_submit_status::accepted);
+}
+
 TEST(Ruvia, http2_priority_update_requires_peer_support_and_an_unfinished_response) {
     using status = ruvia::http_submit_status;
     auto client = client_without_preface();

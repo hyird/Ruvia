@@ -164,7 +164,7 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
     if (!plan.connection_plan_.matches_request_method(body_plan.request_method()) || (reuse && body_plan.request_method() == http_known_method::connect)) {
         return tl::unexpected(http_response_head_error::response_plan_mismatch);
     }
-    const auto framed = buffered ? detail::plan_framed_buffered_response_fields(body_plan, framing.content_length(), response) : detail::plan_framed_streaming_response_fields(body_plan, response);
+    const auto framed = buffered ? detail::plan_framed_buffered_response_fields(body_plan, framing.content_length(), response) : detail::plan_http1_streaming_response_fields(body_plan, response, framing.kind());
     if (!framed) {
         return tl::unexpected(framed.error());
     }
@@ -185,10 +185,8 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
     if (emit_chunked_transfer_encoding && plan.protocol_version() == http_protocol_version::http10) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
-    // HTTP/1 alone can frame a stream with chunked coding or connection close.
-    // Those delimiters replace Content-Length except suppressed HEAD metadata.
     const bool close_delimited = framing.kind() == http1_framing_kind::close_delimited && !body_plan.body_suppressed();
-    const auto content_length = emit_chunked_transfer_encoding || close_delimited ? std::nullopt : framed->content_length();
+    const auto content_length = framed->content_length();
     if (!detail::has_required_response_fields(response, content_length, body_plan.request_method())) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
@@ -546,7 +544,7 @@ tl::expected<prepared_http1_response_stream, http_response_head_error> prepare_h
     if (!committed) {
         return tl::unexpected(committed.error());
     }
-    detail::normalize_stream_response_headers(response, commit_plan);
+    detail::normalize_stream_response_headers(response, commit_plan, fields->content_length());
     return prepared_http1_response_stream(std::move(response), commit_plan, plan_http1_response_stream_head(body_plan, *committed, framing), *committed);
 }
 

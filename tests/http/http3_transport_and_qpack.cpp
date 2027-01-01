@@ -1570,6 +1570,28 @@ TEST(Ruvia, http3_goaway_and_transport_retirement_preserve_a_malformed_response_
     }
 }
 
+TEST(Ruvia, http3_malformed_response_after_stop_sending_only_aborts_the_read_half) {
+    using code = ruvia::http3_error_code;
+    constexpr auto accepted = ruvia::http3_transport_status::accepted;
+    http3_peers peers;
+    http3_event_log server, client;
+    ASSERT_TRUE(peers.send_request(0, get_request_head, false, server));
+    ASSERT_EQ(peers.client_.shutdown_stream_write(0, code::no_error), accepted);
+    drain_events(peers.client_, client);
+    ASSERT_EQ(client.sequence_, "T");
+    client.clear();
+
+    const auto malformed = wire_headers({{":status", "200"}, {"te", "trailers"}});
+    ASSERT_EQ(receive_http3_wire_response(peers, 0, malformed, false, client).status_, accepted);
+    EXPECT_EQ(client.sequence_, "T");
+    EXPECT_TRUE(has_local_action(client, 0, code::message_error, ruvia::http3_transport_action::stop_sending));
+    ASSERT_EQ(peers.client_.close_stream(0, std::nullopt, code::no_error), accepted);
+    drain_events(peers.client_, client);
+    ASSERT_EQ(client.closes_.size(), 1U);
+    EXPECT_EQ(client.closes_.front().error(), code::message_error);
+    EXPECT_FALSE(peers.client_.connection_error());
+}
+
 TEST(Ruvia, http3_duplicate_shutdown_does_not_reclassify_a_cancelled_request) {
     using code = ruvia::http3_error_code;
     constexpr auto accepted = ruvia::http3_transport_status::accepted;
