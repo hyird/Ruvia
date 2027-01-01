@@ -11,9 +11,9 @@
 
 #include "fields/http_field_text.h"
 #include "fields/http_field_validation.h"
+#include "fields/http_negotiation_common.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_content_coding.h"
-#include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_transfer_coding.h"
 
@@ -128,11 +128,6 @@ private:
     std::optional<std::uint64_t> value_;
 };
 
-[[nodiscard]] inline bool http_is_client_supported_te_transfer_coding(std::string_view coding) noexcept {
-    const auto transfer_coding = parse_http_content_coding_token(coding);
-    return transfer_coding.has_value() && is_http_transfer_coding(*transfer_coding);
-}
-
 // RFC 9110 §§5.2, 5.5, 5.6.4: inside a quoted-string even the comma
 // joining field lines is data. The list walker tracks whether the quote
 // is still open; the grammar can resume at the next line without copying.
@@ -169,40 +164,36 @@ private:
     } else {
         state.quality_seen_ = false;
         const auto [coding, suffix] = split_http_field_parameters(item);
-        if (!is_valid_http_header_name(coding)) {
-            return false;
-        }
         if (http_ascii_equals_ignore_case(coding, "trailers")) {
             return suffix.empty();
         }
-        // RFC 9112 §7.4: chunked is implicit, never advertised by a sender.
-        if (role == http_field_list_role::sender && !http_is_client_supported_te_transfer_coding(coding)) {
+        // Advertise only decodable, non-deprecated codings. Chunked is implicit.
+        if (role == http_field_list_role::sender) {
+            const auto parsed = parse_http_content_coding_token(coding);
+            return parsed && is_http_transfer_coding(*parsed) && !is_legacy_coding_token(coding) && parse_http_weight_parameter(suffix, role);
+        }
+        if (!is_valid_http_header_name(coding)) {
             return false;
         }
         item = suffix;
     }
 
-    // Validate transfer-parameter syntax and TE's weight in the same walk.
-    // Unlike other parameters, q permits neither BWS around '=' nor a quoted
-    // value. Recipients accept extension parameters; clients advertise only
-    // the codings they can decode, with an optional weight.
-    return http_all_parameters(item, [&state, role](std::string_view parameter) noexcept {
+    // Received extensions may span field lines; each coding has at most one weight.
+    return http_all_parameters(item, [&state](std::string_view parameter) noexcept {
         const auto equals = parameter.find('=');
         if (equals == std::string_view::npos) {
             return false;
         }
-        const auto raw_name = parameter.substr(0, equals);
-        const auto raw_value = parameter.substr(equals + 1);
-        const auto name = http_trim_ows(raw_name);
-        auto value = http_trim_ows(raw_value);
+        const auto name = http_trim_ows(parameter.substr(0, equals));
+        auto value = http_trim_ows(parameter.substr(equals + 1));
         if (http_ascii_equals_ignore_case(name, "q")) {
-            if (state.quality_seen_ || raw_name != name || raw_value != value || !parse_http_quality_value(value)) {
+            if (state.quality_seen_ || !parse_negotiation_quality(value, http_field_list_role::recipient)) {
                 return false;
             }
             state.quality_seen_ = true;
             return true;
         }
-        return role == http_field_list_role::recipient && is_valid_http_header_name(name) && consume_http_list_parameter_value(value) && value.empty();
+        return is_valid_http_header_name(name) && consume_http_list_parameter_value(value) && value.empty();
     });
 }
 

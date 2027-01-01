@@ -3965,6 +3965,8 @@ public:
 
 本地生成 `Content-Encoding` 或 `Accept-Encoding` 时使用 `gzip`、`compress`，不接受 [IANA 已弃用的别名](https://www.iana.org/assignments/http-parameters/content-coding.csv) `x-gzip`、`x-compress`。接收时按对应的标准名称协商，转发时保留原拼写。识别别名不代表支持解码 `compress`。
 
+HTTP/1.1 客户端在 `TE` 中只声明 `trailers` 或可解码的 `gzip`、`deflate`，不生成 `x-gzip`。接收 `TE` 时，权重与 `Accept-Encoding` 一样兼容等号两侧空白、带引号的数字、省略前导零和千分位后的补零；仍拒绝重复权重、越界值和无法精确表示的权重。此规则不适用于 `Transfer-Encoding`。
+
 `http_content_coding_field_result` 是三态之一（只能由解析函数产生，可复制/移动构造、不可赋值）：
 
 | 状态 | 观察 | 含义 |

@@ -366,12 +366,12 @@ TEST(Ruvia, http1_parse_connection_upgrade_and_te_headers) {
         const auto parsed = parse_http1_request_message(wire);
         ASSERT_TRUE(parsed.complete() && parsed.state_.request().header("TE").has_value()) << wire;
     }
-    for (const std::string_view value : {",trailers", "trailers,", ", trailers,,", ",,", ",gzip;q=0.5,,trailers,", ",chunked,", "gzip;level=1", "deflate; window=\"15\", trailers", "x-custom;a=b;q=0.5", "chunked;x=1"}) {
+    for (const std::string_view value : {",trailers", "trailers,", ", trailers,,", ",,", ",gzip;q=0.5,,trailers,", ",chunked,", "gzip;level=1", "deflate; window=\"15\", trailers", "x-custom;a=b;q=0.5", "chunked;x=1", "X-gzip; Q = \".5\", deflate;q=0.125000", "sample;a=b;q = 0"}) {
         const std::string wire = "GET / HTTP/1.1\r\nHost: x\r\nConnection: TE\r\nTE: " + std::string(value) + "\r\n\r\n";
         const auto parsed = parse_http1_request_message(wire);
         ASSERT_TRUE(parsed.complete() && parsed.state_.request().header("TE") == value) << value;
     }
-    for (const std::string_view bad_te : {",trailers;q=0.5,", ",gzip;q=2,", "gzip;level", "gzip;q=0.5;q=0.5", "gzip;level=1;q=7"}) {
+    for (const std::string_view bad_te : {",trailers;q=0.5,", ",gzip;q=2,", "gzip;level", "gzip;q=0.5;q=0.5", "gzip;level=1;q=7", "gzip;q=0.0001", "gzip;q=\".5\";Q = 0", "deflate;q=\"0,1\""}) {
         EXPECT_TRUE(is_failure(parse_http1_request_message("GET / HTTP/1.1\r\nHost: x\r\nConnection: TE\r\nTE: " + std::string(bad_te) + "\r\n\r\n"), http_parse_error::invalid_header)) << bad_te;
     }
 

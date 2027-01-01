@@ -459,10 +459,10 @@ TEST(Ruvia, http1_client_request_preparation_hop_by_hop_and_te_contracts) {
         EXPECT_TRUE(std::holds_alternative<prepared_http1_client_request>(res));
         return std::nullopt;
     };
-    for (const std::string_view ok : {"", "trailers", "gzip", "deflate;q=0.5", "deflate;Q=0.5", "x-gzip ; q=1.000", "gzip;q=0, trailers", "trailers , TRAILERS"}) {
+    for (const std::string_view ok : {"", "trailers", "gzip", "deflate;q=0.5", "deflate;Q=0.5", "GZip ; q=1.000", "gzip;q=0, trailers", "trailers , TRAILERS"}) {
         EXPECT_FALSE(prep_te(ok).has_value()) << ok;
     }
-    for (const std::string_view bad : {",trailers", "trailers,", "trailers,,gzip", "chunked", "br", "trailers;q=0.5", "gzip;q=1.001", "gzip;q=\"0.5\"", "gzip;q =0.5", "gzip;q= 0.5", "gzip; q = 0.5", "gzip;level=1", "gzip;q=0.5;level=1", "gzip; q", "gzip;q="}) {
+    for (const std::string_view bad : {",trailers", "trailers,", "trailers,,gzip", "chunked", "br", "x-gzip ; q=1.000", "trailers;q=0.5", "gzip;q=1.001", "gzip;q=.5", "gzip;q=0.5000", "gzip;q=\"0.5\"", "gzip;q =0.5", "gzip;q= 0.5", "gzip; q = 0.5", "gzip;level=1", "gzip;q=0.5;level=1", "gzip; q", "gzip;q="}) {
         EXPECT_EQ(prep_te(bad), http1_client_request_prepare_error::invalid_header) << bad;
     }
 }
