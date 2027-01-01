@@ -182,6 +182,19 @@ private:
     }
 };
 
+namespace detail {
+
+// Candidate bits and scores use dense enum indices, not preference order.
+inline constexpr std::array response_coding_preference{
+    http_content_coding::brotli,
+    http_content_coding::zstd,
+    http_content_coding::gzip,
+    http_content_coding::deflate,
+    http_content_coding::identity,
+};
+
+}  // namespace detail
+
 // A representation policy supplies the codings it can actually produce or
 // retrieve. Keeping this set typed prevents callers from reimplementing
 // Accept-Encoding ranking with raw q-value integers.
@@ -196,7 +209,7 @@ public:
     }
 
     [[nodiscard]] static constexpr http_response_coding_candidates all() noexcept {
-        return http_response_coding_candidates(bit(http_content_coding::identity) | bit(http_content_coding::gzip) | bit(http_content_coding::deflate) | bit(http_content_coding::brotli) | bit(http_content_coding::zstd));
+        return http_response_coding_candidates((1u << detail::response_coding_preference.size()) - 1u);
     }
 
     constexpr http_response_coding_candidates& include(http_content_coding coding) & noexcept RUVIA_LIFETIMEBOUND {
@@ -214,19 +227,8 @@ private:
         bits_(bits) {}
 
     [[nodiscard]] static constexpr std::uint8_t bit(http_content_coding coding) noexcept {
-        switch (coding) {
-            case http_content_coding::identity:
-                return 1u;
-            case http_content_coding::gzip:
-                return 2u;
-            case http_content_coding::deflate:
-                return 16u;
-            case http_content_coding::brotli:
-                return 4u;
-            case http_content_coding::zstd:
-                return 8u;
-        }
-        return 0u;
+        const auto index = static_cast<std::size_t>(coding);
+        return index < detail::response_coding_preference.size() ? static_cast<std::uint8_t>(1u << index) : 0;
     }
 
     std::uint8_t bits_;
@@ -281,7 +283,7 @@ public:
 
 private:
     // Client score per http_content_coding value; -1 marks an unacceptable coding.
-    using scores_type = std::array<std::int16_t, 5>;
+    using scores_type = std::array<std::int16_t, detail::response_coding_preference.size()>;
 
     constexpr http_response_coding_selection(http_content_coding coding, bool acceptable, scores_type scores) noexcept :
         scores_(scores),
@@ -317,17 +319,9 @@ inline http_response_coding_selection http_response_coding_selection::from_quali
 }
 
 constexpr http_response_coding_selection http_response_coding_selection::rank(scores_type scores, http_response_coding_candidates candidates) noexcept {
-    constexpr std::array<http_content_coding, 5> preference{
-        http_content_coding::brotli,
-        http_content_coding::zstd,
-        http_content_coding::gzip,
-        http_content_coding::deflate,
-        http_content_coding::identity,
-    };
     http_content_coding best = http_content_coding::identity;
-    bool found = false;
     int best_score = -1;
-    for (const auto coding : preference) {
+    for (const auto coding : detail::response_coding_preference) {
         if (!candidates.contains(coding)) {
             continue;
         }
@@ -335,10 +329,12 @@ constexpr http_response_coding_selection http_response_coding_selection::rank(sc
         if (score > best_score) {
             best_score = score;
             best = coding;
-            found = true;
+            if (score == 1000) {
+                break;
+            }
         }
     }
-    return http_response_coding_selection(best, found, scores);
+    return http_response_coding_selection(best, best_score >= 0, scores);
 }
 
 class http_response;
