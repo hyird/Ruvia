@@ -36,13 +36,13 @@ struct offer_selection final {
 
 // A continued quoted string cannot start a token. Leave weight parsing
 // to the consumer so unmatched members need no numeric conversion.
-inline void visit_accept_tokens(std::string_view line, bool& quoted, auto&& visit) noexcept {
-    visit_http_list_line(line, quoted, [&visit](std::string_view item, bool continued) noexcept {
-        if (!continued) {
-            const auto [token, suffix] = split_http_field_parameters(item);
-            visit(token, suffix);
+inline bool visit_accept_tokens(std::string_view line, bool& quoted, auto&& visit) noexcept {
+    return visit_http_list_line(line, quoted, [&visit](std::string_view item, bool continued) noexcept {
+        if (continued) {
+            return true;
         }
-        return true;
+        const auto [token, suffix] = split_http_field_parameters(item);
+        return visit(token, suffix);
     });
 }
 

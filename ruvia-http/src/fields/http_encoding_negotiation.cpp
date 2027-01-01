@@ -38,11 +38,12 @@ struct coding_preference final {
 [[nodiscard]] int request_encoding_weights(const http_request& request, std::span<coding_preference> preferences) noexcept {
     int wildcard = -1;
     bool quoted = false;
+    auto unresolved = preferences.size();
     (void)detail::http_request_access::visit_known_headers(request, detail::http_field_kind::accept_encoding, [&](std::string_view value) noexcept {
-        detail::visit_accept_tokens(value, quoted, [&](std::string_view token, std::string_view suffix) noexcept {
+        return detail::visit_accept_tokens(value, quoted, [&](std::string_view token, std::string_view suffix) noexcept {
             if (token == "*") {
                 merge_encoding_weight(wildcard, suffix);
-                return;
+                return true;
             }
             token = canonical_coding(token);
             int weight = -1;
@@ -52,10 +53,14 @@ struct coding_preference final {
                         weight = detail::http_weight_parameter(suffix);
                     }
                     preference.explicit_quality_ = (std::max)(preference.explicit_quality_, weight);
+                    // Only an explicit maximum survives every later member.
+                    if (weight == 1000 && --unresolved == 0) {
+                        return false;
+                    }
                 }
             }
+            return true;
         });
-        return true;
     });
     return wildcard;
 }
@@ -91,6 +96,7 @@ void http_accepted_encoding_quality::update(std::string_view accept_encoding, st
         } else if (token == "*") {
             merge_encoding_weight(wildcard_quality_, suffix);
         }
+        return true;
     });
 }
 
@@ -125,6 +131,7 @@ void http_response_coding_qualities::update(std::string_view accept_encoding) no
                 coding_quality->wildcard_quality_ = (std::max)(coding_quality->wildcard_quality_, weight);
             }
         }
+        return true;
     });
 }
 

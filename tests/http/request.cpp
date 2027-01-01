@@ -1436,6 +1436,17 @@ TEST(Ruvia, accept_encoding_skips_quoted_continuations_across_field_lines) {
     EXPECT_EQ(ruvia::negotiate_request_encoding(req, offers), "br");
 }
 
+TEST(Ruvia, accept_encoding_repeated_maxima_do_not_hide_later_explicit_weights) {
+    constexpr std::string_view wire =
+        "GET / HTTP/1.1\r\nHost: example.test\r\n"
+        "Accept-Encoding: *, gzip, X-GZIP, gzip\r\n"
+        "Accept-Encoding: br;q=0, zstd;q=0.5, zstd\r\n\r\n";
+    const auto parsed = parse_http1_request_message(wire);
+    ASSERT_TRUE(parsed.complete());
+    constexpr std::array<std::string_view, 3> offers{"br", "zstd", "gzip"};
+    EXPECT_EQ(ruvia::negotiate_request_encoding(parsed.state_.request(), offers), "zstd");
+}
+
 TEST(Ruvia, http_accept_encoding_negotiation_and_identity_defaults) {
     // Wire Accept-Encoding snapshot across absent, empty, wildcard, alias, and multi-line exclusion rules.
     for (const auto& [fields, identity, gzip, compress, ext] : std::array<std::tuple<std::string_view, bool, bool, bool, bool>, 9>{{{"", true, true, true, true}, {"Accept-Encoding:\r\n", true, false, false, false}, {"Accept-Encoding: identity;q=0\r\n", false, false, false, false}, {"Accept-Encoding: *;q=0\r\n", false, false, false, false}, {"Accept-Encoding: *;q=0.4\r\n", true, true, true, true}, {"Accept-Encoding: *;q=0.4\r\naccept-encoding: identity;q=0, X-GZIP;q=0, X-COMPRESS;q=0\r\n", false, false, false, true}, {"Accept-Encoding: identity;q=0, X-GZIP;q=0, X-COMPRESS;q=0, *;q=0.4\r\n", false, false, false, true}, {"Accept-Encoding: *;q=0\r\naccept-encoding: identity;q=0.4, X-GZIP;q=0.6, X-COMPRESS;q=0.8\r\n", true, true, true, false}, {"Accept-Encoding:\r\naccept-encoding: x-gzip, x-compress\r\n", true, true, true, false}}}) {
