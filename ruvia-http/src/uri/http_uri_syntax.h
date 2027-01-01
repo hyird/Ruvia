@@ -150,6 +150,10 @@ struct http_serialized_origin final {
     // Empty for IP literals. Suffix matching is only defined for domains.
     std::string_view domain_;
     std::optional<std::uint16_t> port_;
+
+    [[nodiscard]] bool has_uri_host() const noexcept {
+        return domain_.empty() || is_valid_reg_name(domain_);
+    }
 };
 
 // The component views borrow the original serialized origin.

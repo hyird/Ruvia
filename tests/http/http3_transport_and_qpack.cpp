@@ -1803,7 +1803,7 @@ TEST(Ruvia, http3_origin_ignores_empty_entries_and_preserves_control_frame_order
         http3_event_log log;
         std::string origins(2, '\0');
         constexpr std::string_view valid = "https://example.test";
-        for (const auto origin : {std::string_view("https://a{b}.test"), valid}) {
+        for (const auto origin : {std::string_view("https://a{b}.test"), std::string_view("https://*.test:8443"), valid}) {
             origins.push_back('\0');
             origins.push_back(static_cast<char>(origin.size()));
             origins.append(origin);

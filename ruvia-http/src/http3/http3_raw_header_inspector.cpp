@@ -14,10 +14,10 @@
 
 #include <nghttp3/nghttp3.h>
 
+#include "fields/http_advertisement_payload.h"
 #include "fields/http_field_kind.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http_field_syntax.h"
-#include "uri/http_uri_syntax.h"
 
 namespace ruvia::detail {
 
@@ -371,7 +371,7 @@ void http3_raw_header_inspector::inspect_origin(std::span<const std::byte> bytes
         const auto text = as_chars(bytes.first(count));
         bytes = bytes.subspan(count);
         if (count == frame.length_) {
-            if (is_valid_ascii_origin(text)) {
+            if (is_valid_origin_entry(text)) {
                 frame.advertisement_.origins_.emplace_back(text);
             }
         } else {
@@ -379,7 +379,7 @@ void http3_raw_header_inspector::inspect_origin(std::span<const std::byte> bytes
             if (frame.partial_.size() != frame.length_) {
                 break;
             }
-            if (is_valid_ascii_origin(frame.partial_)) {
+            if (is_valid_origin_entry(frame.partial_)) {
                 frame.advertisement_.origins_.push_back(std::move(frame.partial_));
             }
             frame.partial_.clear();

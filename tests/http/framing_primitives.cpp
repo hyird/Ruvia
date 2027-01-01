@@ -308,7 +308,10 @@ TEST(RuviaHttpPrimitives, advertisements_require_ascii_origins_and_skip_only_inv
     EXPECT_EQ(ruvia::http_origin_payload_size(invalid, 64), tl::unexpected(error));
     EXPECT_EQ(ruvia::http2_alternative_service_payload_size(0, invalid.front(), "clear", 64), tl::unexpected(error));
 
-    constexpr char wire[] = "\0\x11https://a{b}.test\0\x0ehttps://b.test";
+    for (const std::string_view wildcard : {"https://*.test", "https://*:8443"}) {
+        EXPECT_EQ(ruvia::encode_http2_origin_frame({"https://b.test", wildcard}), tl::unexpected(error));
+    }
+    constexpr char wire[] = "\0\x11https://a{b}.test\0\x0ehttps://*.test\0\x0ehttps://b.test";
     const auto bytes = ruvia::as_bytes(std::string_view(wire, sizeof(wire) - 1));
     const auto origins = ruvia::decode_http_origin_advertisement(bytes);
     ASSERT_TRUE(origins);

@@ -65,11 +65,6 @@ using detail::parse_ipv4_address;
             return decode_hex_nibble(digit) >= 0;
         });
     }
-    if (value.size() >= 2 && value.front() == '0') {
-        return std::ranges::all_of(value.substr(1), [](char digit) noexcept {
-            return digit >= '0' && digit <= '7';
-        });
-    }
     return false;
 }
 
@@ -209,7 +204,7 @@ std::optional<detail::http_serialized_origin> detail::parse_http_serialized_orig
 
 bool detail::is_valid_ascii_origin(std::string_view value) noexcept {
     const auto origin = parse_http_serialized_origin(value);
-    return origin && (origin->domain_.empty() || is_valid_reg_name(origin->domain_));
+    return origin && origin->has_uri_host();
 }
 
 bool is_valid_http_serialized_origin(std::string_view value) noexcept {

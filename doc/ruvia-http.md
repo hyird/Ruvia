@@ -5420,7 +5420,7 @@ enum class http_connection_advertisement_error : std::uint8_t {
 | `invalid_stream` | ALTSVC 流号与源站不匹配（流 0 必须带 origin，非 0 流必须不带）或超过 31 位。 |
 | `limit` | 编码结果超过帧载荷上限。 |
 | `output_too_small` | 有界编码输出缓冲 `output` 容量小于编码后的载荷字节数（不修改缓冲剩余部分，调用方可先用 `*_payload_size` 测量）。 |
-| `decode_http_origin_advertisement(payload)` | 解码 ORIGIN 载荷（2 字节长度前缀的条目序列）；非法序列化源站被忽略，截断条目使整个载荷被拒绝（`malformed_payload`）。 |
+| `decode_http_origin_advertisement(payload)` | 解码 ORIGIN 载荷（2 字节长度前缀的条目序列）；忽略非法序列化源站和 `https://*.example.org` 等通配名称，保留其余条目。发送时拒绝这些条目（`invalid_origin`）。截断条目使整个载荷被拒绝（`malformed_payload`）。 |
 | `http_origin_payload_size(origins, max_payload_bytes = 16384) noexcept` | 零分配测量 `ORIGIN` 载荷字节数；`origins` 为同步消费的 [`argument_list<std::string_view>`](#api-borrowed-text-h)（接受 `{...}` 花括号列表与临时容器）。任一源站非法返回 `invalid_origin`，总长超过 `max_payload_bytes` 返回 `limit`。 |
 | `encode_http_origin_payload(output, origins, max_payload_bytes = SIZE_MAX) noexcept` | 零分配向 `output` 写入 `ORIGIN` 载荷并返回写入字节数；校验与 `origins` 借用同上，`output` 容量不足返回 `output_too_small`。 |
 | `encode_http2_origin_frame(origins, max_frame_size = 16384)` | 编码完整 HTTP/2 `ORIGIN` 帧（9 字节帧头，类型 0xc，流 0）；任一源站非法返回 `invalid_origin`，载荷超过 `min(max_frame_size, 2^24-1)` 返回 `limit`。 |

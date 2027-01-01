@@ -17,6 +17,8 @@ namespace ruvia::detail {
 inline constexpr std::size_t http_origin_length_prefix_bytes = 2;
 inline constexpr std::size_t http_max_prefixed_origin_length = 0xffff;
 
+[[nodiscard]] bool is_valid_origin_entry(std::string_view value) noexcept;
+
 [[nodiscard]] inline bool reserve_http_prefixed_origin(std::size_t& remaining, std::string_view origin) noexcept {
     if (origin.size() > http_max_prefixed_origin_length || remaining < http_origin_length_prefix_bytes || origin.size() > remaining - http_origin_length_prefix_bytes) {
         return false;

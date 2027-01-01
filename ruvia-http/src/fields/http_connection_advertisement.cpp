@@ -39,6 +39,12 @@ namespace {
 
 }  // namespace
 
+// RFC 8336 §2.2: ORIGIN advertises individual origins, not wildcard names.
+bool detail::is_valid_origin_entry(std::string_view value) noexcept {
+    const auto origin = parse_http_serialized_origin(value);
+    return origin && origin->domain_ != "*" && !origin->domain_.starts_with("*.") && origin->has_uri_host();
+}
+
 tl::expected<http_origin_advertisement, http_connection_advertisement_error> decode_http_origin_advertisement(byte_view payload_value) {
     http_origin_advertisement result;
     while (!payload_value.empty()) {
@@ -46,7 +52,7 @@ tl::expected<http_origin_advertisement, http_connection_advertisement_error> dec
         if (!origin) {
             return tl::unexpected(http_connection_advertisement_error::malformed_payload);
         }
-        if (detail::is_valid_ascii_origin(*origin)) {
+        if (detail::is_valid_origin_entry(*origin)) {
             detail::reserve_geometric(result.origins_, result.origins_.size() + 1);
             result.origins_.emplace_back(*origin);
         }
@@ -58,7 +64,7 @@ tl::expected<http_origin_advertisement, http_connection_advertisement_error> dec
 tl::expected<std::size_t, http_connection_advertisement_error> http_origin_payload_size(argument_list<std::string_view> origins, std::size_t max_payload_bytes) noexcept {
     std::size_t remaining = max_payload_bytes;
     for (const auto origin : origins) {
-        if (!detail::is_valid_ascii_origin(origin)) {
+        if (!detail::is_valid_origin_entry(origin)) {
             return tl::unexpected(http_connection_advertisement_error::invalid_origin);
         }
         if (!detail::reserve_http_prefixed_origin(remaining, origin)) {
