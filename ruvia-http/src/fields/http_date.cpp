@@ -126,7 +126,9 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     return 0;
 }
 
-[[nodiscard]] std::optional<detail::parsed_http_date> make_parsed_http_date(int year, int month, int day, int hour, int minute, int second, std::string_view day_name, bool ignore_case, const std::array<std::string_view, 7>& weekdays = http_weekday_names) noexcept {
+[[nodiscard]] std::optional<detail::parsed_http_date> make_parsed_http_date(int year, int month, int day, int hour, int minute, int second, std::string_view day_name, bool ignore_case) noexcept {
+    static constexpr std::array<std::string_view, 7> long_names{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+    const auto& weekdays = day_name.size() == 3 ? http_weekday_names : long_names;
     // RFC 9110 §5.6.7 imports the calendar semantics of RFC 5322 §3.3.
     if (year < 1900) {
         return std::nullopt;
@@ -152,26 +154,6 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     return clock[2] == ':' && clock[5] == ':' && detail::parse_fixed_digits(clock, 0, 2, hour) && detail::parse_fixed_digits(clock, 3, 2, minute) && detail::parse_fixed_digits(clock, 6, 2, second);
 }
 
-// Both callers verify the zone and remove it with its separating space.
-[[nodiscard]] std::optional<detail::parsed_http_date> parse_imf_calendar(std::string_view value, bool ignore_case, http_field_list_role role) noexcept {
-    constexpr auto suffix_size = std::string_view(" Nov 1994 08:49:37").size();
-    const auto suffix = value.substr(value.size() - suffix_size);
-    const bool legacy = role == http_field_list_role::recipient && suffix[0] == '-';
-    if (value[3] != ',' || value[4] != ' ' || (!legacy && suffix[0] != ' ') || suffix[4] != suffix[0] || suffix[9] != ' ') {
-        return std::nullopt;
-    }
-    int day = 0;
-    int year = 0;
-    int hour = 0;
-    int minute = 0;
-    int second = 0;
-    const auto month = month_index(suffix.substr(1, 3), ignore_case);
-    if (month == 0 || !detail::parse_fixed_digits(value, 5, value.size() - suffix_size - 5, day) || !detail::parse_fixed_digits(suffix, 5, 4, year) || !parse_clock(suffix.substr(10), hour, minute, second)) {
-        return std::nullopt;
-    }
-    return make_parsed_http_date(year, month, day, hour, minute, second, value.substr(0, 3), ignore_case);
-}
-
 [[nodiscard]] std::optional<detail::parsed_http_date> parse_asctime_date(std::string_view value, bool ignore_case) noexcept {
     const auto suffix = value.substr(value.size() - 14);  // " HH:MM:SS YYYY"
     if (value[3] != ' ' || value[7] != ' ' || suffix[0] != ' ' || suffix[9] != ' ') {
@@ -191,27 +173,37 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     return make_parsed_http_date(year, month, day, hour, minute, second, value.substr(0, 3), ignore_case);
 }
 
-[[nodiscard]] std::optional<detail::parsed_http_date> parse_rfc850_date(std::string_view value, bool ignore_case, std::optional<std::time_t> rfc850_reference) noexcept {
-    constexpr std::array<std::string_view, 7> weekdays{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
-    const auto weekday_size = value.find(", ");
-    if (!rfc850_reference || weekday_size < 6 || weekday_size > 9) {
+// Both callers remove the zone. The year width, not the weekday spelling,
+// determines whether a rolling reference is needed.
+[[nodiscard]] std::optional<detail::parsed_http_date> parse_comma_date(std::string_view value, bool ignore_case, std::optional<std::time_t> rfc850_reference) noexcept {
+    const auto comma = value[3] == ',' ? 3U : value.find(',');
+    if ((comma != 3 && (comma < 6 || comma > 9)) || value.substr(comma, 2) != ", ") {
         return std::nullopt;
     }
-    const auto body = value.substr(weekday_size + 2);
-    if (body.size() != 17 && body.size() != 18) {
+    const auto name = value.substr(0, comma);
+    const auto body = value.substr(comma + 2);
+    if (body.size() < 17 || body.size() > 20) {
         return std::nullopt;
     }
-    const auto suffix = body.substr(body.size() - 16);  // "-Mon-YY HH:MM:SS"
-    if (suffix[0] != '-' || suffix[4] != '-' || suffix[7] != ' ') {
+    const bool short_year_form = body.size() <= 18;
+    const auto year_digits = short_year_form ? 2U : 4U;
+    const auto suffix = body.substr(body.size() - (14 + year_digits));  // "-Mon-YY[YY] HH:MM:SS"
+    if ((suffix[0] != '-' && (short_year_form || suffix[0] != ' ')) || suffix[4] != suffix[0] || suffix[5 + year_digits] != ' ') {
         return std::nullopt;
     }
     int day = 0;
-    int short_year = 0;
+    int wire_year = 0;
     int hour = 0;
     int minute = 0;
     int second = 0;
     const auto month = month_index(suffix.substr(1, 3), ignore_case);
-    if (month == 0 || !detail::parse_fixed_digits(body, 0, body.size() - suffix.size(), day) || !detail::parse_fixed_digits(suffix, 5, 2, short_year) || !parse_clock(suffix.substr(8), hour, minute, second)) {
+    if (month == 0 || !detail::parse_fixed_digits(body, 0, body.size() - suffix.size(), day) || !detail::parse_fixed_digits(suffix, 5, year_digits, wire_year) || !parse_clock(suffix.substr(6 + year_digits), hour, minute, second)) {
+        return std::nullopt;
+    }
+    if (!short_year_form) {
+        return make_parsed_http_date(wire_year, month, day, hour, minute, second, name, ignore_case);
+    }
+    if (!rfc850_reference) {
         return std::nullopt;
     }
     using namespace std::chrono;
@@ -222,7 +214,7 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
         return std::nullopt;
     }
     const int upper_year = current_utc->tm_year + 1900 + 50;
-    auto year = upper_year - upper_year % 100 + short_year;
+    auto year = upper_year - upper_year % 100 + wire_year;
     // RFC 9110 section 5.6.7 applies the rolling 50-year pivot to the full
     // timestamp. Equal years alone do not establish that a date is in range.
     const std::array date_fields{month, day, hour, minute, second};
@@ -233,10 +225,10 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     // A year ending in 00 can represent February 29 only every 400 years.
     // If the selected century has no leap day, use the most recent one
     // that can represent this timestamp.
-    if (short_year == 0 && month == 2 && day == 29) {
+    if (wire_year == 0 && month == 2 && day == 29) {
         year -= year % 400;
     }
-    return make_parsed_http_date(year, month, day, hour, minute, second, value.substr(0, weekday_size), ignore_case, weekdays);
+    return make_parsed_http_date(year, month, day, hour, minute, second, name, ignore_case);
 }
 
 // RFC 9110 §5.6.7 imports RFC 5322's minimum year for HTTP dates.
@@ -272,7 +264,7 @@ constexpr auto http_date_first_second = detail::utc_year_start(1900);
 }  // namespace
 
 bool detail::valid_generated_http_date(std::string_view value) noexcept {
-    return value.size() == http_imf_fixdate_size && value.ends_with(" GMT") && parse_imf_calendar(value.substr(0, http_imf_fixdate_size - 4), false, http_field_list_role::sender).has_value();
+    return value.size() == http_imf_fixdate_size && value[3] == ',' && value[7] == ' ' && value.ends_with(" GMT") && parse_comma_date(value.substr(0, http_imf_fixdate_size - 4), false, std::nullopt).has_value();
 }
 
 std::optional<std::array<char, http_imf_fixdate_size>> format_http_date(std::time_t value) noexcept {
@@ -301,7 +293,7 @@ std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::stri
     if (value.size() == 23 || value.size() == 24) {
         return parse_asctime_date(value, ignore_case);
     }
-    if (value.size() < 28 || value.size() > 35) {
+    if (value.size() < 26 || value.size() > 37) {
         return std::nullopt;
     }
     // Both comma forms accept a one-digit day and zero-offset mail zones on receipt only.
@@ -313,10 +305,7 @@ std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::stri
     } else {
         return std::nullopt;
     }
-    if (value[3] == ',' && (value.size() == 24 || value.size() == 25)) {
-        return parse_imf_calendar(value, ignore_case, http_field_list_role::recipient);
-    }
-    return parse_rfc850_date(value, ignore_case, rfc850_reference);
+    return parse_comma_date(value, ignore_case, rfc850_reference);
 }
 
 std::string_view detail::limit_http_last_modified(std::string_view modified, std::string_view date) noexcept {

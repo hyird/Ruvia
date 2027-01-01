@@ -1808,7 +1808,15 @@ TEST(Ruvia, http_date_rfc850_rolling_century_and_leap_seconds) {
     EXPECT_EQ(parse_http_date("Sunday, 6-Nov-44 08:49:37 GMT", sunday), std::time_t{2362034977});
     EXPECT_EQ(parse_http_date("Monday, 06-Nov-44 08:49:38 GMT", sunday), std::time_t{-793725022});
     EXPECT_EQ(parse_http_date("Wednesday, 09-Nov-94 08:49:37 GMT", sunday), std::time_t{784370977});
-    for (const auto wire : {" \tSunday, 06-Nov-94 08:49:37 GMT\t ", "Sunday, 6-Nov-94 08:49:37 UTC", "Sunday, 06-Nov-94 08:49:37 +0000", "Sunday, 6-Nov-94 08:49:37 -0000"}) {
+    for (const auto wire : {"Sunday, 6-Nov-1994 08:49:37 GMT", "Sunday, 06 Nov 1994 08:49:37 UTC"}) {
+        EXPECT_EQ(parse_http_date(wire), sunday) << wire;
+        EXPECT_FALSE(is_valid_http_response_field("Date", wire)) << wire;
+    }
+    EXPECT_EQ(parse_http_date("Wednesday, 09-Nov-1994 08:49:37 +0000"), std::time_t{784370977});
+    for (const auto wire : {"Mon, 6-Nov-94 08:49:37 GMT", "Sunday, 06-Nov-994 08:49:37 GMT", "Sunday, 06 Nov-1994 08:49:37 GMT", "Sun, 06 Nov 94 08:49:37 GMT"}) {
+        EXPECT_FALSE(parse_http_date(wire, sunday)) << wire;
+    }
+    for (const auto wire : {" \tSunday, 06-Nov-94 08:49:37 GMT\t ", "Sunday, 6-Nov-94 08:49:37 UTC", "Sunday, 06-Nov-94 08:49:37 +0000", "Sunday, 6-Nov-94 08:49:37 -0000", "Sun, 6-Nov-94 08:49:37 GMT", "Sun, 06-Nov-94 08:49:37 +0000"}) {
         EXPECT_EQ(parse_http_date(wire, sunday), sunday) << wire;
         EXPECT_FALSE(parse_http_date(wire)) << wire;
         EXPECT_FALSE(is_valid_http_response_field("Date", wire)) << wire;
