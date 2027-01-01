@@ -88,7 +88,7 @@ using app_background_task = move_only_function<task<void>(web_worker_context&)>;
 // starts the workers and after it returns, and is safe from a stop hook.
 // Middleware, worker state, fallback handlers and the rate limit are the
 // dispatch_configuration members; they require a stopped app.
-class application final : public listener_controls, public dispatch_configuration<application> {
+class application final : public listener_controls<application>, public dispatch_configuration<application> {
 public:
     [[nodiscard]] const ruvia::env& env() const& noexcept RUVIA_LIFETIMEBOUND;
     const ruvia::env& env() const&& = delete;
@@ -193,13 +193,12 @@ public:
 
 private:
     friend application& app();
+    friend class listener_controls<application>;
     friend class dispatch_configuration<application>;
 
     // The dispatch_configuration guard: the app lock, and a stopped app.
     void edit_configuration(function_ref<void(detail::app_configuration&)> edit) const;
 
-    struct activation;
-    static application& instance();
     application();
     ~application();
 

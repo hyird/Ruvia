@@ -49,4 +49,8 @@ async_event::wait_operation async_event::wait(worker_ref worker, operation_optio
     return state_->waiters_.wait(std::move(worker), std::move(options), probe{state_});
 }
 
+async_event::wait_operation async_event::wait_for_cleanup(worker_ref worker) const& {
+    return state_->waiters_.wait(std::move(worker), {}, probe{state_}, detail::fifo_wait_mode::cleanup);
+}
+
 }  // namespace ruvia

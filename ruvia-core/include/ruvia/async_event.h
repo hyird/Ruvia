@@ -36,6 +36,11 @@ public:
     [[nodiscard]] wait_operation wait(worker_ref worker, operation_options options = {}) const&;
     wait_operation wait(worker_ref, operation_options = {}) const&& = delete;
 
+    // Required retirement of already admitted work. Worker shutdown must
+    // not release borrowed state before the publisher sets or closes the event.
+    [[nodiscard]] wait_operation wait_for_cleanup(worker_ref worker) const&;
+    wait_operation wait_for_cleanup(worker_ref) const&& = delete;
+
 private:
     std::shared_ptr<state> state_;
 };

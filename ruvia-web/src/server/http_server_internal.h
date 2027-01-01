@@ -17,6 +17,7 @@
 #include "context/response_coding_policy.h"
 #include "host/runtime_control.h"
 #include "routing/route_table.h"
+#include "ruvia/async_event.h"
 #include "ruvia/event_loop_ref.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_client_ip.h"
@@ -136,7 +137,9 @@ private:
     [[nodiscard]] static task<void> prepare_start_owned(std::shared_ptr<http_server_state> self, const http_server_group_state& group, worker_capability_definitions capabilities, http_server_listener_sessions prepared);
     [[nodiscard]] static task<void> close_on_loop_stop(std::weak_ptr<http_server_state> owner);
     void finish_closed() noexcept;
-    void subscribe_closed(runtime_control_completion::receipt receipt);
+    [[nodiscard]] bool closing() const noexcept {
+        return close_gate_.load(std::memory_order_acquire) == close_gate::closing;
+    }
     void begin_close(std::shared_ptr<http_server_group_state> group) noexcept;
     [[nodiscard]] task<void> cleanup(http_server_group_state& group);
 
@@ -170,10 +173,8 @@ private:
     bool starting_{};
     bool started_{};
     std::atomic<close_gate> close_gate_{close_gate::untouched};
-    std::atomic<bool> closing_{};
     std::mutex closed_mutex_;
-    bool closed_{};
-    std::vector<runtime_control_completion::receipt> closed_waiters_;
+    async_event closed_;
     std::mutex failure_mutex_;
     std::exception_ptr failure_;
     bool failure_observed_{};
@@ -184,7 +185,7 @@ private:
     event_loop_stop_registration stop_registration_;
 };
 
-class http_server_group_state final : public server_listener_backend<http_server_group_state>, public std::enable_shared_from_this<http_server_group_state> {
+class http_server_group_state final : public std::enable_shared_from_this<http_server_group_state> {
 public:
     http_server_group_state(std::span<const event_loop_ref> loops, http_server_callbacks_factory callbacks, server_config config);
 
@@ -210,7 +211,7 @@ public:
 
 private:
     friend class http_server_state;
-    friend class server_listener_backend<http_server_group_state>;
+    friend struct server_listener_backend;
 
     [[nodiscard]] bool owns_staged_listener_socket(native_socket socket) const noexcept;
 

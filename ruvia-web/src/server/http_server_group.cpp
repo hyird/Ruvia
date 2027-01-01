@@ -276,7 +276,7 @@ bool http_server_group_state::owns_staged_listener_socket(native_socket socket) 
 }
 
 http_server_stats http_server_group_state::stats() const {
-    auto total = aggregate_stats(group_runtime_pin{*this});
+    auto total = server_listener_backend::aggregate_stats(group_runtime_pin{*this});
     std::lock_guard lock(config_mutex_);
     if (static_root_) {
         total.document_root_refresh_failures_ = static_root_->failures();
@@ -382,7 +382,7 @@ task<void> http_server_group_state::open_prepared(std::shared_ptr<http_server_gr
         caller, self->workers_.size(),
         [self](std::size_t worker_index) noexcept {
         auto& worker = *self->workers_[worker_index];
-        if (!worker.closing_.load(std::memory_order_acquire)) {
+        if (!worker.closing()) {
             worker.connections_.open_admission();
             worker.started_ = true;
         }
@@ -510,7 +510,7 @@ task<void> http_server_group_state::add_connection_service_owned(std::shared_ptr
     self->require_open();
     if (self->started_.load(std::memory_order_acquire)) {
         auto pin = group_runtime_pin{*self};
-        co_await install_listeners(*self, pin, std::move(caller), std::move(input), {});
+        co_await server_listener_backend::install_listeners(*self, pin, std::move(caller), std::move(input), {});
         co_return;
     }
     // The gate excludes start(); synchronous listener configuration on other
@@ -560,19 +560,10 @@ task<void> http_server_group_state::shutdown_owned(std::shared_ptr<http_server_g
 }
 
 task<void> http_server_group_state::join_closed(worker_ref caller) {
-    runtime_control_completion completion(caller);
-    std::exception_ptr registration_failure;
-    try {
-        for (const auto& worker : workers_) {
-            worker->subscribe_closed(completion.make_receipt());
-        }
-    } catch (...) {
-        registration_failure = std::current_exception();
-    }
-    co_await completion.wait();
-    (void)completion.failure();
-    if (registration_failure) {
-        std::rethrow_exception(registration_failure);
+    // close() already started every member. Their events stay set even if a
+    // later member finishes before the caller reaches it.
+    for (const auto& worker : workers_) {
+        (void)co_await worker->closed_.wait_for_cleanup(caller);
     }
     // An explicitly joined cold host may never have consumed its factory.
     callbacks_factory_ = {};

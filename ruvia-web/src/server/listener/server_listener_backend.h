@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -20,6 +21,7 @@
 
 #include "host/runtime_control.h"
 #include "routing/route_table.h"
+#include "ruvia/async_event.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_server.h"
@@ -33,6 +35,7 @@
 #include "ruvia/wait_result.h"
 #include "ruvia/worker_completion_node.h"
 #include "ruvia/worker_ref.h"
+#include "ruvia/worker_signal.h"
 #include "server/connection/connection_lifecycle.h"
 #include "server/connection/worker_connections.h"
 #include "server/listener/server_listener.h"
@@ -158,8 +161,7 @@ template <typename run_type, typename post_type, typename before_dispatch_type =
     runtime_control_completion completion(std::move(caller));
     listener_control_list controls;
     if constexpr (std::invocable<const run_type&, std::size_t, std::shared_ptr<void>>) {
-        auto lifetime = std::make_shared<runtime_control_completion::receipt>(completion.make_receipt());
-        build_worker_listener_controls(controls, worker_count, completion, [run = std::move(run), receipt = std::move(lifetime)](std::size_t worker_index) {
+        build_worker_listener_controls(controls, worker_count, completion, [run = std::move(run), receipt = std::shared_ptr<void>(completion.retain())](std::size_t worker_index) {
             run(worker_index, receipt);
         });
     } else {
@@ -284,91 +286,54 @@ private:
 class listener_publication final {
 public:
     explicit listener_publication(const worker_ref& caller) :
-        done_(caller),
-        receipt_(std::make_shared<runtime_control_completion::receipt>(done_.make_receipt())) {}
+        done_(caller) {}
 
     [[nodiscard]] auto dispatch(auto& participants, const listener_decision& decision) {
+        const std::shared_ptr<void> lifetime = done_.retain();
         for (auto& participant : participants) {
-            participant.dispatch(decision, receipt_);
+            participant.dispatch(decision, lifetime);
         }
-        receipt_.reset();
         return done_.wait();
     }
 
 private:
     runtime_control_completion done_;
-    std::shared_ptr<void> receipt_;
 };
 
-template <typename derived_type>
-class server_listener_backend {
+// The preparation task and its ticket take turns awaiting the same caller-local
+// signal. Only the decision can come from a different thread (ticket discard).
+class prepared_listener_state final {
 public:
-    [[nodiscard]] static std::shared_ptr<listener_backend> make_listener_backend(std::shared_ptr<derived_type> target) {
-        static constexpr listener_backend::operations ops{
-            .own_ = [](void* self, listen_config_source source) {
-            return static_cast<derived_type*>(self)->own_listener_configs(source);
-        },
-            .add_ = [](void* self, worker_ref caller, owned_listen_configs input, std::shared_ptr<prepared_listener_state> transaction) {
-            return static_cast<derived_type*>(self)->add(std::move(caller), std::move(input), std::move(transaction));
-        },
-            .remove_ = [](void* self, worker_ref caller, asio::ip::tcp::endpoint target_endpoint, listener_remove_options options) {
-            return static_cast<derived_type*>(self)->remove(std::move(caller), std::move(target_endpoint), options);
-        },
-            .replace_ = [](void* self, worker_ref caller, asio::ip::tcp::endpoint target_endpoint, owned_listen_configs input, listener_remove_options options) {
-            return static_cast<derived_type*>(self)->replace(std::move(caller), std::move(target_endpoint), std::move(input), options);
-        },
-            .wait_connections_ = [](void* self, worker_ref caller, asio::ip::tcp::endpoint target_endpoint, operation_options options) {
-            return static_cast<derived_type*>(self)->wait_connections(std::move(caller), std::move(target_endpoint), std::move(options));
-        },
-            .replace_tls_ = [](void* self, worker_ref caller, asio::ip::tcp::endpoint target_endpoint, owned_tls_config config) {
-            return static_cast<derived_type*>(self)->replace_tls(std::move(caller), std::move(target_endpoint), std::move(config));
-        },
-            .close_connection_ = [](void* self, worker_ref caller, std::uint64_t connection_id) {
-            return static_cast<derived_type*>(self)->close_connection(std::move(caller), connection_id);
-        },
-#if !defined(_WIN32)
-            .duplicate_ = [](void* self, worker_ref caller, asio::ip::tcp::endpoint target_endpoint) {
-            return static_cast<derived_type*>(self)->duplicate(std::move(caller), std::move(target_endpoint));
-        },
-#endif
-            .stats_ = [](const void* self) {
-            return static_cast<const derived_type*>(self)->stats();
-        },
-        };
-        return std::make_shared<listener_backend>(std::move(target), ops);
+    explicit prepared_listener_state(worker_ref caller) :
+        progress_(std::move(caller)) {}
+
+    template <typename state_type>
+    [[nodiscard]] static task<prepared_listener> prepare(std::shared_ptr<state_type> owner, worker_ref caller, owned_listen_configs input);
+    [[nodiscard]] static task<void> finish(prepared_listener owner, bool activate);
+    [[nodiscard]] task<void> checkpoint(stop_token stopping);
+    void discard() noexcept {
+        decision_.set();
     }
 
-    [[nodiscard]] task<void> add(worker_ref caller, owned_listen_configs input, std::shared_ptr<prepared_listener_state> transaction) {
-        return run_install(derived().shared_from_this(), std::move(caller), std::move(input), std::move(transaction), {}, {});
-    }
+private:
+    static void launch(std::shared_ptr<prepared_listener_state> state, task<void> operation);
 
-    [[nodiscard]] task<void> remove(worker_ref caller, asio::ip::tcp::endpoint target, listener_remove_options options) {
-        return run_remove(derived().shared_from_this(), std::move(caller), target, options);
-    }
+    worker_signal progress_;
+    async_event decision_;
+    std::exception_ptr failure_;
+    bool activate_{};
+};
 
-    [[nodiscard]] task<void> replace(worker_ref caller, asio::ip::tcp::endpoint target, owned_listen_configs input, listener_remove_options options) {
-        return run_install(derived().shared_from_this(), std::move(caller), std::move(input), {}, target, options);
-    }
+struct listener_replacement final {
+    asio::ip::tcp::endpoint target_;
+    listener_remove_options options_;
+};
 
-    [[nodiscard]] task<void> wait_connections(worker_ref caller, asio::ip::tcp::endpoint target, operation_options options) {
-        return run_wait_connections(derived().shared_from_this(), std::move(caller), target, std::move(options));
-    }
+// Install immediately, pause for a caller decision, or replace one generation.
+// The launch completion owns a paused transaction until its operation retires.
+using listener_install = std::variant<std::monostate, std::reference_wrapper<prepared_listener_state>, listener_replacement>;
 
-    [[nodiscard]] task<void> replace_tls(worker_ref caller, asio::ip::tcp::endpoint target, owned_tls_config config) {
-        return run_replace_tls(derived().shared_from_this(), std::move(caller), target, std::move(config));
-    }
-
-    [[nodiscard]] task<bool> close_connection(worker_ref caller, std::uint64_t connection_id) {
-        return run_close_connection(derived().shared_from_this(), std::move(caller), connection_id);
-    }
-
-#if !defined(_WIN32)
-    [[nodiscard]] task<listener_sockets> duplicate(worker_ref caller, asio::ip::tcp::endpoint target) {
-        return run_duplicate(derived().shared_from_this(), std::move(caller), target);
-    }
-#endif
-
-protected:
+struct server_listener_backend final {
     template <typename pin_type>
     [[nodiscard]] static http_server_stats aggregate_stats(const pin_type& pin) {
         http_server_stats total;
@@ -388,16 +353,18 @@ protected:
         return total;
     }
 
-    static task<void> run_install(std::shared_ptr<derived_type> self, worker_ref caller, owned_listen_configs input, std::shared_ptr<prepared_listener_state> transaction, std::optional<asio::ip::tcp::endpoint> target, listener_remove_options options) {
+    template <typename state_type>
+    [[nodiscard]] static task<void> run_install(std::shared_ptr<state_type> self, worker_ref caller, owned_listen_configs input, listener_install install = {}) {
         auto pin = self->pin_running_runtime("listeners can be installed only while the host is running");
         const auto serialized = co_await pin.controls().acquire(caller);
-        co_await install_listeners(*self, pin, std::move(caller), std::move(input), std::move(transaction), target, options);
+        co_await install_listeners(*self, pin, std::move(caller), std::move(input), install);
     }
 
-    template <typename pin_type>
-    static task<void> install_listeners(derived_type& self, pin_type& pin, worker_ref caller, owned_listen_configs input, std::shared_ptr<prepared_listener_state> transaction, std::optional<asio::ip::tcp::endpoint> target = {}, listener_remove_options options = {}) {
+    template <typename state_type, typename pin_type>
+    [[nodiscard]] static task<void> install_listeners(state_type& self, pin_type& pin, worker_ref caller, owned_listen_configs input, const listener_install& install) {
         auto& catalog = self.catalog();
-        const auto* previous = target ? std::addressof(*catalog.find(*target)) : nullptr;
+        const auto* replacement = std::get_if<listener_replacement>(&install);
+        const auto* previous = replacement ? std::addressof(*catalog.find(replacement->target_)) : nullptr;
         catalog.check_conflict(input, previous);
         const auto run = self.listener_settings(pin);
         const auto stopping = pin.controls().stopping_.token();
@@ -411,9 +378,10 @@ protected:
             pin.ensure_http3_directory(entries);
         }
 #endif
-        listener_decision decision{.count_ = entries.size(), .options_ = options};
-        if (previous) {
+        listener_decision decision{.count_ = entries.size()};
+        if (replacement) {
             decision.retired_slot_ = previous->slot_;
+            decision.options_ = replacement->options_;
         }
         // This may invalidate previous. The decision only retains slot IDs.
         catalog.allocate(entries, previous);
@@ -487,8 +455,8 @@ protected:
         auto failure = listener_control_round_failure(prepared_completion, posted, prepare_targets, "the host began stopping before every owner prepared the listeners", posting_failure);
         if (!failure) {
             try {
-                if (transaction) {
-                    co_await prepared_listener_access::checkpoint(*transaction, stopping);
+                if (const auto* transaction = std::get_if<std::reference_wrapper<prepared_listener_state>>(&install)) {
+                    co_await transaction->get().checkpoint(stopping);
                 }
                 if (!caller.accepting() || !self.backend_running()) {
                     throw std::logic_error("listener control is stopping");
@@ -537,10 +505,6 @@ protected:
     }
 
 private:
-    [[nodiscard]] derived_type& derived() noexcept {
-        return static_cast<derived_type&>(*this);
-    }
-
 #if defined(RUVIA_ENABLE_HTTP3) && !defined(_WIN32)
     static void close_unclaimed(http3_worker_directory& directory, std::span<const listener_entry> entries) noexcept {
         for (const auto& entry : entries) {
@@ -568,7 +532,9 @@ private:
             stopped_message, std::move(before_dispatch));
     }
 
-    static task<void> run_remove(std::shared_ptr<derived_type> self, worker_ref caller, asio::ip::tcp::endpoint target, listener_remove_options options) {
+public:
+    template <typename state_type>
+    [[nodiscard]] static task<void> run_remove(std::shared_ptr<state_type> self, worker_ref caller, asio::ip::tcp::endpoint target, listener_remove_options options) {
         auto pin = self->pin_running_runtime("listeners can be removed only while the host is running");
         const auto serialized = co_await pin.controls().acquire(caller);
         auto& catalog = self->catalog();
@@ -579,8 +545,7 @@ private:
         if (!entry->external_) {
             auto& acceptor = pin.acceptor();
             runtime_control_completion accepting_completion(caller);
-            auto accepting_lifetime = std::make_shared<runtime_control_completion::receipt>(accepting_completion.make_receipt());
-            const bool accepting_posted = acceptor.post_control(build_acceptor_listener_control(acceptor, accepting_completion, [slot, receipt = std::move(accepting_lifetime)](windows_acceptor& target_acceptor) {
+            const bool accepting_posted = acceptor.post_control(build_acceptor_listener_control(acceptor, accepting_completion, [slot, receipt = std::shared_ptr<void>(accepting_completion.retain())](windows_acceptor& target_acceptor) {
                 target_acceptor.remove_listener(slot, receipt);
             }));
             co_await accepting_completion.wait();
@@ -605,7 +570,8 @@ private:
         catalog.remove(entry);
     }
 
-    static task<void> run_wait_connections(std::shared_ptr<derived_type> self, worker_ref caller, asio::ip::tcp::endpoint target, operation_options options) {
+    template <typename state_type>
+    [[nodiscard]] static task<void> run_wait_connections(std::shared_ptr<state_type> self, worker_ref caller, asio::ip::tcp::endpoint target, operation_options options) {
         const operation_deadline deadline(options.timeout_);
         auto pin = self->pin_running_runtime("connections can be awaited only while the host is running");
         options.timeout_ = deadline.timeout();
@@ -641,7 +607,8 @@ private:
         }
     }
 
-    static task<void> run_replace_tls(std::shared_ptr<derived_type> self, worker_ref caller, asio::ip::tcp::endpoint target, owned_tls_config input) {
+    template <typename state_type>
+    [[nodiscard]] static task<void> run_replace_tls(std::shared_ptr<state_type> self, worker_ref caller, asio::ip::tcp::endpoint target, owned_tls_config input) {
         auto pin = self->pin_running_runtime("TLS identities can be replaced only while the host is running");
         const auto serialized = co_await pin.controls().acquire(caller);
         auto& catalog = self->catalog();
@@ -664,7 +631,8 @@ private:
         catalog.replace_tls(entry, std::move(identities));
     }
 
-    static task<bool> run_close_connection(std::shared_ptr<derived_type> self, worker_ref caller, std::uint64_t connection_id) {
+    template <typename state_type>
+    [[nodiscard]] static task<bool> run_close_connection(std::shared_ptr<state_type> self, worker_ref caller, std::uint64_t connection_id) {
         auto pin = self->pin_running_runtime("connections can be closed only while the host is running");
         const auto serialized = co_await pin.controls().acquire(caller);
         std::atomic<bool> closed{false};
@@ -681,7 +649,8 @@ private:
     }
 
 #if !defined(_WIN32)
-    static task<listener_sockets> run_duplicate(std::shared_ptr<derived_type> self, worker_ref caller, asio::ip::tcp::endpoint target) {
+    template <typename state_type>
+    [[nodiscard]] static task<listener_sockets> run_duplicate(std::shared_ptr<state_type> self, worker_ref caller, asio::ip::tcp::endpoint target) {
         auto pin = self->pin_running_runtime("listener sockets can be duplicated only while the host is running");
         const auto serialized = co_await pin.controls().acquire(caller);
         const auto& entry = *self->catalog().find(target);
@@ -710,4 +679,83 @@ private:
 #endif
 };
 
+template <typename state_type>
+task<prepared_listener> prepared_listener_state::prepare(std::shared_ptr<state_type> owner, worker_ref caller, owned_listen_configs input) {
+    if (!caller.is_current() || !caller.accepting()) {
+        throw std::logic_error("listener preparation must run on its live caller worker");
+    }
+    auto state = std::make_shared<prepared_listener_state>(caller);
+    launch(state, server_listener_backend::run_install(std::move(owner), std::move(caller), std::move(input), std::ref(*state)));
+    co_await state->progress_.wait();
+    if (state->failure_) {
+        std::rethrow_exception(state->failure_);
+    }
+    co_return prepared_listener(std::move(state));
+}
+
 }  // namespace ruvia::detail
+
+namespace ruvia {
+
+// Only the synchronous boundary touches the facade. Every returned task
+// owns the concrete host state and its inputs before it can be retained.
+template <typename host_type>
+const auto& listener_controls<host_type>::listener_owner() const noexcept {
+    return static_cast<const host_type&>(*this).state_;
+}
+
+template <typename host_type>
+task<prepared_listener> listener_controls<host_type>::prepare_listeners(worker_ref caller, argument_list<listen_config> configs) & {
+    auto owner = listener_owner();
+    auto input = owner->own_listener_configs(configs.span());
+    return detail::prepared_listener_state::prepare(std::move(owner), std::move(caller), std::move(input));
+}
+
+template <typename host_type>
+task<void> listener_controls<host_type>::add_listener(worker_ref caller, listen_config config) & {
+    auto owner = listener_owner();
+    auto input = owner->own_listener_configs(std::ref(config));
+    return detail::server_listener_backend::run_install(std::move(owner), std::move(caller), std::move(input));
+}
+
+template <typename host_type>
+task<void> listener_controls<host_type>::remove_listener(worker_ref caller, const listener_endpoint& endpoint, listener_remove_options options) & {
+    return detail::server_listener_backend::run_remove(listener_owner(), std::move(caller), detail::listener_target(endpoint), options);
+}
+
+template <typename host_type>
+task<void> listener_controls<host_type>::replace_listener(worker_ref caller, const listener_endpoint& endpoint, listen_config config, listener_remove_options options) & {
+    auto owner = listener_owner();
+    auto input = owner->own_listener_configs(std::ref(config));
+    return detail::server_listener_backend::run_install(std::move(owner), std::move(caller), std::move(input), detail::listener_replacement{detail::listener_target(endpoint), options});
+}
+
+template <typename host_type>
+task<void> listener_controls<host_type>::wait_connections_closed(worker_ref caller, const listener_endpoint& endpoint, operation_options options) & {
+    return detail::server_listener_backend::run_wait_connections(listener_owner(), std::move(caller), detail::listener_target(endpoint), std::move(options));
+}
+
+template <typename host_type>
+task<void> listener_controls<host_type>::replace_tls_identities(worker_ref caller, const listener_endpoint& endpoint, tls_config config) & {
+    detail::owned_tls_config input(std::move(config));
+    return detail::server_listener_backend::run_replace_tls(listener_owner(), std::move(caller), detail::listener_target(endpoint), std::move(input));
+}
+
+template <typename host_type>
+task<bool> listener_controls<host_type>::close_connection(worker_ref caller, std::uint64_t connection_id) & {
+    return detail::server_listener_backend::run_close_connection(listener_owner(), std::move(caller), connection_id);
+}
+
+#ifndef _WIN32
+template <typename host_type>
+task<listener_sockets> listener_controls<host_type>::duplicate_listener_sockets(worker_ref caller, const listener_endpoint& endpoint) const& {
+    return detail::server_listener_backend::run_duplicate(listener_owner(), std::move(caller), detail::listener_target(endpoint));
+}
+#endif
+
+template <typename host_type>
+http_server_stats listener_controls<host_type>::stats() const {
+    return listener_owner()->stats();
+}
+
+}  // namespace ruvia

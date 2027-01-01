@@ -146,9 +146,21 @@ struct application_config final {
     env env_{env::from_process()};
 };
 
+class app_runtime_pin;
+struct listener_run;
+
 struct app_state final {
     app_state();
     ~app_state();
+
+    [[nodiscard]] owned_listen_configs own_listener_configs(listen_config_source source);
+    [[nodiscard]] http_server_stats stats();
+    [[nodiscard]] app_runtime_pin pin_running_runtime(const char* message);
+    [[nodiscard]] listener_catalog& catalog() noexcept {
+        return config_.listeners_;
+    }
+    [[nodiscard]] bool backend_running() const;
+    [[nodiscard]] listener_run listener_settings(const app_runtime_pin& pin) const noexcept;
 
     application_config config_;
     std::unique_ptr<app_runtime_graph> runtime_;
@@ -183,8 +195,6 @@ application& mutate_stopped_app(application& app, app_state& state_value, const 
 // through app_state::runtime_controls_; application::run owns retirement.
 void request_runtime_stop(app_runtime_graph& runtime) noexcept;
 [[nodiscard]] std::unique_ptr<app_runtime_graph> prepare_application_runtime(application& owner, application_config& config);
-// The application's listener_controls backend; shares the state's lifetime.
-[[nodiscard]] std::shared_ptr<listener_backend> make_app_listener_backend(std::shared_ptr<app_state> state);
 
 struct app_worker_slot final {
     explicit app_worker_slot(std::unique_ptr<web_worker_runtime> configured_runtime) :

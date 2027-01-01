@@ -25,7 +25,6 @@ namespace ruvia {
 
 namespace detail {
 class prepared_listener_state;
-struct prepared_listener_access;
 }  // namespace detail
 
 // 拥有一批已绑定但尚未接入的监听事务。TCP 握手可能完成，但处理器不会执行。
@@ -53,25 +52,27 @@ public:
 private:
     explicit prepared_listener(std::shared_ptr<detail::prepared_listener_state>) noexcept;
     std::shared_ptr<detail::prepared_listener_state> state_;
-    friend struct detail::prepared_listener_access;
+    friend class detail::prepared_listener_state;
 };
 
 namespace detail {
 class http_server_group_state;
-class listener_backend;
 }  // namespace detail
 
-// The one runtime listener-control surface of a multi-worker host
-// (application and http_server_group). Every control is awaited from an
-// explicit caller worker -- which may be one of the host's own workers -- and
+// A host's runtime listener controls. application and http_server_group
+// expose the explicit caller; http_server binds it to its sole worker.
+// Every control is awaited from the caller (possibly a host worker) and
 // resumes there; controls take effect one at a time. Inputs (configurations,
 // inherited sockets, TLS secrets, endpoint text) are owned or resolved when
 // the call returns, before the task starts; secrets are cleansed when the
-// task completes or is dropped. An endpoint that is not a numeric address
+// task completes or is dropped. The task retains state, not the facade;
+// destroying a standalone host still requests stop.
+// An endpoint that is not a numeric address
 // with a nonzero port, or that no running listener serves, throws
 // std::invalid_argument. Every control requires a running host and throws
 // std::logic_error otherwise, or when the host starts stopping before every
 // worker accepted it; the host then serves as before.
+template <typename host_type>
 class listener_controls {
 public:
     // Compiles `configs` and takes custody of inherited sockets at the call.
@@ -81,8 +82,8 @@ public:
     // nothing accepts before activate(). Any failure rolls the whole batch
     // back. One configuration is a one-element span.
     [[nodiscard]] task<prepared_listener> prepare_listeners(worker_ref caller, argument_list<listen_config> configs) &;
-    // prepare_listeners() of one configuration, then activate(). The host
-    // keeps the listener for later runs.
+    // Prepare and commit one configuration without pausing for a ticket.
+    // An application keeps the listener for later runs.
     [[nodiscard]] task<void> add_listener(worker_ref caller, listen_config config) &;
     // Completes once every worker stopped admitting the TCP service
     // `endpoint` names (and its HTTP/3 service), closed the TCP listener and
@@ -131,15 +132,15 @@ public:
     // Summed across every worker; any thread.
     [[nodiscard]] http_server_stats stats() const;
 
-protected:
-    explicit listener_controls(std::shared_ptr<detail::listener_backend> backend) noexcept;
-    ~listener_controls();
+private:
+    friend host_type;
+
+    listener_controls() = default;
+    ~listener_controls() = default;
     listener_controls(const listener_controls&) = delete;
     listener_controls& operator=(const listener_controls&) = delete;
 
-private:
-    friend class application;
-    std::shared_ptr<detail::listener_backend> backend_;
+    [[nodiscard]] const auto& listener_owner() const noexcept;
 };
 
 // Every observation and dispatch callback of one host: http_server's
@@ -233,7 +234,7 @@ private:
 // they are released on the loop once shutdown has joined every session.
 // Pre-start listener/trusted-proxy configuration (owner loop, before start)
 // and request_stop() come from standalone_host_configuration<http_server>.
-class http_server final : public standalone_host_configuration<http_server>, public dispatch_configuration<http_server> {
+class http_server final : public standalone_host_configuration<http_server>, public dispatch_configuration<http_server>, private listener_controls<http_server> {
 public:
     explicit http_server(event_loop_ref loop);
     http_server(event_loop_ref loop, http_server_callbacks callbacks, server_config config = {});
@@ -294,12 +295,13 @@ public:
 
     [[nodiscard]] task<void> shutdown() &;
     // Any thread.
-    [[nodiscard]] http_server_stats stats() const;
+    using listener_controls<http_server>::stats;
     [[nodiscard]] const worker_ref& worker() const& noexcept RUVIA_LIFETIMEBOUND;
     const worker_ref& worker() const&& = delete;
 
 private:
     friend class standalone_host_configuration<http_server>;
+    friend class listener_controls<http_server>;
 
     // A one-member http_server_group_state: one implementation serves both hosts.
     std::shared_ptr<detail::http_server_group_state> state_;
@@ -324,7 +326,7 @@ using http_server_callbacks_factory = move_only_function<http_server_callbacks(c
 // start() throws std::invalid_argument. Shared thread-safe targets are allowed.
 // A throwing factory fails start() and closes every member; callbacks
 // already built retire on their own loops after their sessions, as at shutdown.
-class http_server_group final : public listener_controls, public standalone_host_configuration<http_server_group>, public dispatch_configuration<http_server_group> {
+class http_server_group final : public listener_controls<http_server_group>, public standalone_host_configuration<http_server_group>, public dispatch_configuration<http_server_group> {
 public:
     explicit http_server_group(argument_list<event_loop_ref> loops);
     http_server_group(argument_list<event_loop_ref> loops, http_server_callbacks_factory callbacks, server_config config = {});
@@ -350,8 +352,7 @@ public:
 
 private:
     friend class standalone_host_configuration<http_server_group>;
-
-    explicit http_server_group(std::shared_ptr<detail::http_server_group_state> state);
+    friend class listener_controls<http_server_group>;
     std::shared_ptr<detail::http_server_group_state> state_;
 };
 

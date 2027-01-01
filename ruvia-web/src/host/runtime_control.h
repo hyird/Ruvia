@@ -14,7 +14,9 @@
 #include "ruvia/async_semaphore.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/stop_token.h"
+#include "ruvia/suspend_race.h"
 #include "ruvia/task.h"
+#include "ruvia/worker_completion_node.h"
 #include "ruvia/worker_ref.h"
 
 namespace ruvia::detail {
@@ -22,20 +24,34 @@ namespace ruvia::detail {
 // Receipts cover execution AND destruction of posted controls. Waiting never
 // cancels early: borrowed command state cannot retire before every receipt.
 class runtime_control_completion final {
-    struct state final {
+    struct state final : worker_completion_node {
         explicit state(worker_ref caller) :
+            worker_completion_node{nullptr, &resume},
             caller_(std::move(caller)) {}
         ~state() {
             if (failure_ && !observed_) {
                 report_unhandled_failure("runtime control", failure_);
             }
         }
+        static void resume(worker_completion_node* node) noexcept {
+            static_cast<state*>(node)->released_.continuation().resume();
+        }
+
+        void release() noexcept {
+            {
+                const std::lock_guard lock(mutex_);
+                if (!released_.complete()) {
+                    return;
+                }
+            }
+            caller_.enqueue_completion_or_terminate(*this);
+        }
+
         worker_ref caller_;
         std::mutex mutex_;
         std::exception_ptr failure_;
-        std::coroutine_handle<> continuation_{};
+        suspend_race_state<void> released_;
         std::size_t completed_{};
-        bool released_{};
         bool observed_{};
     };
 
@@ -57,11 +73,9 @@ public:
         }
 
     private:
-        receipt(std::shared_ptr<state> state_value, std::shared_ptr<void> lifetime) noexcept :
-            state_(std::move(state_value)),
-            lifetime_(std::move(lifetime)) {}
+        explicit receipt(std::shared_ptr<state> lifetime) noexcept :
+            state_(std::move(lifetime)) {}
         std::shared_ptr<state> state_;
-        std::shared_ptr<void> lifetime_;
         friend class runtime_control_completion;
     };
 
@@ -103,22 +117,15 @@ public:
             if (!state_->caller_.is_current()) {
                 throw std::logic_error("runtime control completion must be awaited on its caller worker");
             }
-            std::lock_guard lock(state_->mutex_);
             started_ = true;
-            return state_->released_;
+            return false;
         }
-        bool await_suspend(std::coroutine_handle<> continuation) {
-            std::lock_guard lock(state_->mutex_);
-            if (state_->released_) {
-                return false;
-            }
-            if (state_->continuation_) {
-                std::terminate();
-            }
-            state_->continuation_ = continuation;
-            return true;
+        bool await_suspend(std::coroutine_handle<> continuation) noexcept {
+            const std::lock_guard lock(state_->mutex_);
+            return state_->released_.suspend(continuation);
         }
         void await_resume() noexcept {
+            state_->released_.take_value();
             resumed_ = true;
         }
 
@@ -132,24 +139,21 @@ public:
     };
     explicit runtime_control_completion(worker_ref caller) :
         state_(std::make_shared<state>(std::move(caller))),
-        lifetime_(state_.get(), [value = state_](void*) noexcept {
-            std::coroutine_handle<> continuation;
-            {
-                std::lock_guard lock(value->mutex_);
-                value->released_ = true;
-                continuation = std::exchange(value->continuation_, {});
-            }
-            if (continuation) {
-                value->caller_.defer_resume(continuation);
-            }
+        lifetime_(state_.get(), [value = state_](state*) noexcept {
+            value->release();
         }) {}
     runtime_control_completion(const runtime_control_completion&) = delete;
     runtime_control_completion& operator=(const runtime_control_completion&) = delete;
-    [[nodiscard]] receipt make_receipt() const {
+    // Commands and asynchronous work retained by them share one release
+    // barrier. Only commands need a receipt that can report a result.
+    [[nodiscard]] std::shared_ptr<state> retain() const {
         if (!lifetime_) {
             throw std::logic_error("runtime control completion is already waiting");
         }
-        return receipt(state_, lifetime_);
+        return lifetime_;
+    }
+    [[nodiscard]] receipt make_receipt() const {
+        return receipt(retain());
     }
     template <typename function_type>
     [[nodiscard]] command<std::decay_t<function_type>> make_command(function_type function) const {
@@ -159,10 +163,9 @@ public:
         if (!state_->caller_.is_current()) {
             throw std::logic_error("runtime control must wait on its caller worker");
         }
-        if (waiting_) {
+        if (!lifetime_) {
             throw std::logic_error("runtime control completion can only wait once");
         }
-        waiting_ = true;
         lifetime_.reset();
         return wait_operation(state_);
     }
@@ -179,8 +182,7 @@ public:
 
 private:
     std::shared_ptr<state> state_;
-    std::shared_ptr<void> lifetime_;
-    bool waiting_{};
+    std::shared_ptr<state> lifetime_;
 };
 
 // One run, one serialization order. Stop revokes pending admission and

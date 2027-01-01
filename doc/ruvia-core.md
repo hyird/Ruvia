@@ -172,7 +172,7 @@ flowchart LR
 - **Worker 亲和与校验时机切分**：
   - **构造期预检**：`task_group`、`capability_scope`、`worker_signal`、`pool_lease_scheduler` 在构造时仅校验 `worker_ref.valid()`（空句柄同步抛 `std::invalid_argument`），可在非绑定线程预构造；非空 `task_group`、`capability_scope` 或仍链入作用域的 `capability_link` / 冷 `task` 在非绑定 Worker 线程关闭或析构触发 `std::terminate()`。
   - **调用期同步校验 `worker.is_current()`（异线程立即同步抛 `std::logic_error`）**：创建冷等待物的 `task_group::join()`、`worker_signal::wait()`（二者在 `await_ready()` 再次校验），以及同步亲和入口 `pool_lease_scheduler::try_acquire`、`task_group::spawn`、`capability_scope::attach`、`capability_link` / `capability_registration` 有参构造与 `bind`、`worker_signal::notify`、`worker_timer_registration::schedule`、`wait_bounds::start`、`worker_cancellation_registration` 有参构造 / `arm`、`operation_abort_guard` 构造、`process_signal_watcher` 构造。
-  - **`co_await` 启动期校验（创建冷等待物或冷 `task` 时不检亲和，推迟至 `await_ready` / `await_suspend` / 协程体首部抛 `std::logic_error`）**：`capability_scope::close_and_join()`、`yield`、`run_task_group`、`when_all`、`when_any`、`sleep_for` / `sleep_until`、`pool_lease_scheduler::acquire`、`async_semaphore::acquire`、`async_event::wait`、`run_blocking` / `run_blocking_joined`、`worker_runtime::async_join`、`async_asio(worker, initiate)`，以及经 `capability_scope::attach` 绑定的冷 `task<T>`。
+  - **`co_await` 启动期校验（创建冷等待物或冷 `task` 时不检亲和，推迟至 `await_ready` / `await_suspend` / 协程体首部抛 `std::logic_error`）**：`capability_scope::close_and_join()`、`yield`、`run_task_group`、`when_all`、`when_any`、`sleep_for` / `sleep_until`、`pool_lease_scheduler::acquire`、`async_semaphore::acquire`、`async_event::wait` / `wait_for_cleanup`、`run_blocking` / `run_blocking_joined`、`worker_runtime::async_join`、`async_asio(worker, initiate)`，以及经 `capability_scope::attach` 绑定的冷 `task<T>`。
   - **单 Worker 无锁同步成员（跨线程并发调用无运行时检查、属数据竞争 UB）**：`pool_lease_scheduler` 的 `close()`、`closed()`、`leased_count()`，以及 `task_group` 的 `size()`、`empty()` 与停止控制。有效 `pool_lease` 只能在绑定 Worker 上归还，包括析构和移动赋值归还被覆盖的租约；违约触发 `std::terminate()`。
 - **跨线程安全入口**：`worker_ref` 的投递与延迟/侵入式完成方法、`event_loop_ref` 的提交/上报/清理/停机注册、`stop_source::request_stop`、`async_semaphore` 的获取、查询与关闭、`async_event` 的发布、查询与创建等待、`blocking_pool::post`、`worker_pool::request_stop`、`event_loop_attachment::request_stop`，以及非 Worker 线程上的 `root_task::wait` / `wait_for` / `take_value`。
 - **跨线程数据**：只传独立所有权数据或不可变快照；不得把 Worker 局部状态的引用交给其他线程。
@@ -1542,9 +1542,10 @@ ruvia::task<ruvia::wait_result<std::uintmax_t>> limited_file_size(
 | `void set() noexcept` | 任意线程发布，重复调用无副作用。先写好共享结果再发布；返回 `value` 的等待者可读取发布前的写入。已挂起者只在各自 Worker 恢复 |
 | `bool is_set() const noexcept` | 任意线程查询是否已经发布，不消费通知 |
 | `wait_operation wait(worker_ref worker, operation_options options = {}) const&` | 返回不可复制、不可移动的冷等待物，持有等待状态、Worker 和选项。`co_await event.wait(worker, options)` 返回 [`wait_status`](#api-wait-result-h)，在 `worker` 上启动；不接受临时事件 |
+| `wait_operation wait_for_cleanup(worker_ref worker) const&` | 仅用于已准入工作的必要收尾。在指定 Worker 上启动，即使该 Worker 已停止准入，仍等到发布（`value`）或未发布即析构（`closed`）。不接受临时事件、取消或截止期；调用方必须驱动循环至收尾完成 |
 
-- 每个等待独立处理 `cancelled`、`timed_out` 和 `worker_stopping`，不取消共享工作或其他等待者。未设截止期时不启动定时器。
-- 启动和发布时先检查该等待者是否已中断；未中断的迟到等待者立即得到 `value`。已经提交的结果不因恢复前发生的取消或停机而改变。
+- 普通 `wait` 独立处理 `cancelled`、`timed_out` 和 `worker_stopping`，不取消共享工作或其他等待者。未设截止期时不启动定时器。
+- 普通等待在启动和发布时先检查是否已中断；未中断的迟到等待者立即得到 `value`。两种等待已经提交的结果都不因恢复前发生的取消或停机而改变。
 
 ---
 
