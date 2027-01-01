@@ -278,6 +278,7 @@ struct blocking_pool_access final {
 
     [[nodiscard]] static post_status post_factory(std::shared_ptr<state_type> owner, function_ref<move_only_function<void()>()> factory);
     [[nodiscard]] static const char* join_rejection(const blocking_pool& pool) noexcept;
+    static void with_join_dependency(const worker_ref& worker, function_ref<void() noexcept> action) noexcept;
 };
 
 }  // namespace detail
@@ -359,20 +360,37 @@ public:
     blocking_job& operator=(blocking_job&&) = delete;
 
     ~blocking_job() {
-        if (state_ && state_->claim()) {
-            state_->retire();
-            state_->finish(wait_status::closed);
-        }
+        settle([](auto& state) noexcept {
+            state.retire();
+            state.finish(wait_status::closed);
+        });
     }
 
     void operator()() noexcept {
-        auto state = std::move(state_);
-        if (state->claim()) {
-            state->run();
-        }
+        settle([](auto& state) noexcept {
+            state.run();
+        });
     }
 
 private:
+    template <typename action_type>
+    void settle(action_type action) noexcept {
+        auto state = std::move(state_);
+        if (!state || !state->claim()) {
+            return;
+        }
+        if (state->joined_) {
+            // The caller cannot retire until this job publishes its reply,
+            // even when a stop thread is only destroying queued captures.
+            const auto complete = [&state, action]() noexcept {
+                action(*state);
+            };
+            blocking_pool_access::with_join_dependency(state->worker(), complete);
+        } else {
+            action(*state);
+        }
+    }
+
     std::shared_ptr<blocking_state<fn_type>> state_;
 };
 
@@ -476,6 +494,7 @@ template <blocking_callable fn_type>
 // beats the pool claim, the waiting worker destroys the unstarted callable
 // without waiting for a pool thread. After claim, the caller joins execution
 // and capture destruction, even on timeout, cancellation or worker shutdown.
+// Joining that worker from the claimed job throws std::logic_error.
 template <blocking_callable fn_type>
 [[nodiscard]] auto run_blocking_joined(worker_ref worker_value, fn_type fn, operation_options options = {}) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
     return detail::launch_blocking(std::move(worker_value), std::move(fn), std::move(options), detail::blocking_pool_target{.join_started_ = true});

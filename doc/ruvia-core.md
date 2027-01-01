@@ -706,6 +706,7 @@ ruvia::task<ruvia::wait_result<std::uintmax_t>> limited_file_size(
 - **投递**：池先预留槽位，再构造闭包、注册截止期、取消与停机通知，全部成功后才将工作交给池线程。准入时队列已满或池已停止，不构造闭包，分别返回 `queue_full` 或 `pool_stopped`。闭包构造或等待注册抛异常（如定时器分配失败）时立即归还预留槽位并传播异常，保证 `fn` 不会执行。准备期间池停止则不发布闭包，返回 `pool_stopped`。
 - **认领前**：池线程与等待端使用相同的停止令牌和绝对截止期，相对期限从任务启动时计。取消、超时或 Worker 停机先发生时，不执行 `fn`，分别返回 `cancelled`、`timed_out` 或 `worker_stopping`。`run_blocking_joined` 在等待 Worker 上销毁未认领的闭包再返回，无须等池线程空闲；队列槽位仍可能保留至出队或池停止。若池先丢弃该项，则销毁闭包后返回 `pool_stopped`。
 - **认领后**：无法中断已开始执行的 `fn`。`run_blocking` 在取消、超时或 Worker 停机后立即停止等待，迟到结果在池线程丢弃。**`run_blocking_joined` 始终等到 `fn` 执行结束且闭包捕获在池线程析构后才返回实际结果**（`completed` 持值或 `failed` 持异常）。调用方因此可以安全清理独占文件、缓冲或租约。
+- **反向等待**：`run_blocking_joined` 的工作函数及其捕获析构不得同步 `join()` 正在等它的 Worker 池。即使使用借用池或显式指定的阻塞池，或排队任务被丢弃，反向汇合也会在请求停机前抛 `std::logic_error`。不要让异常逃出析构函数。
 
 限制实际并发量时，参见[将许可移入工作闭包的示例](#api-async-semaphore-h)。
 

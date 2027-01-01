@@ -8,6 +8,8 @@
 #include "ruvia/wait_result.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
+#include "task/join_dependency.h"
+#include "worker/worker_dispatcher.h"
 
 namespace ruvia {
 
@@ -47,6 +49,11 @@ blocking_operation_rejected::blocking_operation_rejected(blocking_status status)
     status_(status) {}
 
 namespace detail {
+
+void blocking_pool_access::with_join_dependency(const worker_ref& worker, function_ref<void() noexcept> action) noexcept {
+    const join_dependency dependency(*worker_dispatcher::of(worker));
+    action();
+}
 
 blocking_status blocking_rejection(wait_status status) noexcept {
     switch (status) {

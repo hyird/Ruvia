@@ -454,6 +454,77 @@ TEST(Ruvia, blocking_pool_join_throws_on_forbidden_threads) {
     }
 }
 
+TEST(RuviaDeathTest, blocking_pool_joined_job_cannot_join_its_waiting_worker) {
+    ASSERT_EXIT(
+        {
+            ruvia::test::arm_death_watchdog(std::chrono::seconds(10));
+            ruvia::blocking_pool offload({.thread_count_ = 1});
+            ruvia::worker_pool workers({.worker_count_ = 1, .blocking_pool_ = &offload});
+            workers.start();
+            const auto worker = workers.worker(0);
+            auto submitted = worker.submit(ruvia::run_blocking_joined(worker, [&workers] {
+                try {
+                    workers.join();
+                } catch (const std::logic_error&) {
+                    return true;
+                }
+                return false;
+            }));
+            if (!submitted.ok()) {
+                std::_Exit(EXIT_FAILURE);
+            }
+            auto root = std::move(submitted).take_value();
+            const auto result = std::move(root).take_value();
+            const bool rejected = result.value() && worker.accepting();
+            workers.join();
+            offload.join();
+            std::_Exit(rejected ? EXIT_SUCCESS : EXIT_FAILURE);
+        },
+        ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+}
+
+TEST(RuviaDeathTest, blocking_pool_discarded_joined_capture_cannot_join_its_waiting_worker) {
+    ASSERT_EXIT(
+        {
+            ruvia::test::arm_death_watchdog(std::chrono::seconds(10));
+            ruvia::blocking_pool offload({.thread_count_ = 1});
+            ruvia::test::blocking_pool_tests::thread_gate gate;
+            gate.occupy(offload);
+            ruvia::worker_pool workers({.worker_count_ = 1, .blocking_pool_ = nullptr});
+            workers.start();
+            const auto worker = workers.worker(0);
+            bool rejected = false;
+            auto capture = std::shared_ptr<void>(nullptr, [&workers, &rejected](void*) noexcept {
+                try {
+                    workers.join();
+                } catch (const std::logic_error&) {
+                    rejected = true;
+                }
+            });
+            auto submitted = worker.submit(ruvia::run_blocking_joined(offload, worker, [owned = std::move(capture)] {
+                std::_Exit(EXIT_FAILURE);
+            }));
+            // The marker runs after the root has suspended on the queued job.
+            std::promise<void> queued;
+            const auto marker = worker.post([&queued] {
+                queued.set_value();
+            });
+            if (!submitted.ok() || !marker.accepted()) {
+                std::_Exit(EXIT_FAILURE);
+            }
+            queued.get_future().wait();
+            offload.request_stop();
+            gate.release_.release();
+            auto root = std::move(submitted).take_value();
+            const auto result = std::move(root).take_value();
+            const bool discarded = rejected && worker.accepting() && result.status() == ruvia::blocking_status::pool_stopped;
+            workers.join();
+            offload.join();
+            std::_Exit(discarded ? EXIT_SUCCESS : EXIT_FAILURE);
+        },
+        ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+}
+
 TEST(RuviaDeathTest, blocking_pool_destroy_terminates_on_forbidden_threads) {
     ASSERT_EXIT(
         {
