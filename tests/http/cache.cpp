@@ -382,6 +382,16 @@ TEST(RuviaHttpPublicApi, targeted_cache_strings_span_only_matching_lines) {
 
     lines[2] = {"CDN-Cache-Control", "X-Second\\"};
     EXPECT_FALSE(ruvia::parse_targeted_cache_control(lines));
+
+    lines = {http_header_view{"CDN-Cache-Control", R"(private="A)"}, http_header_view{"cdn-cache-control", ""}, http_header_view{"CDN-Cache-Control", R"(a, B";note="C", no-cache=("D"))"}, http_header_view{"CDN-Cache-Control", "max-age=7"}};
+    const auto split = ruvia::parse_targeted_cache_control(lines);
+    ASSERT_TRUE(split);
+    EXPECT_TRUE(split->has_private_field("A") && split->has_private_field("b") && !split->has_private_field("C"));
+    EXPECT_TRUE(!split->no_cache() && split->max_age() == 7U);
+
+    lines[0] = {"CDN-Cache-Control", R"(private="bad name)"};
+    lines[2] = {"CDN-Cache-Control", R"(B";note="bad\q")"};
+    EXPECT_FALSE(ruvia::parse_targeted_cache_control(lines));
 }
 
 TEST(RuviaHttpPublicApi, targeted_cache_control_rfc9213_selection_and_limits) {

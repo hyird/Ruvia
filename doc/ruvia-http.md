@@ -5776,7 +5776,7 @@ struct targeted_cache_control_selection final {
 | 符号 | 语义 |
 | --- | --- |
 | `parse_targeted_cache_control(value)` | 将字段值按 RFC 9651 Structured Field Dictionary 解析为缓存响应指令（RFC 9213 §2.1）；忽略只适用于请求的 `only-if-cached`、`min-fresh` 和 `max-stale`，不影响有效非空字典的选择。字段为空、仅含空白、语法错误或超出[结构化字段上限](#api-http-priority-h)时返回 `std::nullopt`（整个字段无效）。键按 SF 规则区分大小写；同名成员后出现者覆盖先出现者。布尔指令取 SF 布尔值（`?0` 清除）；delta 指令只接受非负 Integer，否则视为缺失；`private` / `no-cache` 取 `?1`（无限定）或 String 类型的字段名列表（限定），不把 Token 当作 String。 |
-| `parse_targeted_cache_control(headers, header_name)` | 把首部块中所有名为 `header_name` 的行合并为一个 SF 字典解析；`header_name` 为空时返回 `std::nullopt` |
+| `parse_targeted_cache_control(headers, header_name)` | 按行序将同名字段作为一个 SF 字典解析，不分配拼接缓冲。`private` / `no-cache` 的字符串跨行时，行间逗号分隔字段名；列表不可用时整条指令按无限定处理，SF 语法错误仍使整个字典无效。`header_name` 为空时返回 `std::nullopt` |
 | `resolve_targeted_cache_control(headers, target_headers)` | RFC 9213 §2.2：按 `target_headers` 顺序取第一个存在且有效、非空的定向字段。跳过空名以及标准字段 `Cache-Control`、`Expires`（大小写不敏感）。仅在没有可用的定向字段时才回退到标准 `Cache-Control` |
 | `targeted_cache_control_selection::control_` | 选中的指令集合 |
 | `targeted_cache_control_selection::selected_header_` | 选中的字段名：命中目标列表时借用 `target_headers` 中对应元素所指向的文本（调用方须保证其存活）；回退时为静态字面量 `"Cache-Control"`，块中没有 `Cache-Control` 时为空 |

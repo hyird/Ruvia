@@ -556,7 +556,7 @@ enum class cache_argument { flag,
             return item.integer().value_or(-1) >= 0;
         case cache_argument::field_names:
             if (item.kind_ == type::string) {
-                return !item.has_escapes_ && (item.text().empty() || valid_token_list(item.text(), http_field_list_role::sender));
+                return !item.has_escapes_ && (item.borrowed_.empty() || valid_token_list(item.borrowed_, http_field_list_role::sender));
             }
             [[fallthrough]];
         case cache_argument::flag:
@@ -565,7 +565,7 @@ enum class cache_argument { flag,
             return false;
         case cache_argument::extension:
             return item.boolean() == true || item.kind_ == type::string || item.kind_ == type::integer || item.kind_ == type::decimal ||
-                (item.kind_ == type::token && is_valid_http_header_name(item.text()));
+                (item.kind_ == type::token && is_valid_http_header_name(item.borrowed_));
     }
     return false;
 }
@@ -607,7 +607,7 @@ enum class cache_argument { flag,
     do {
         const auto key = parser.key();
         http_sf_value item;
-        if (!keys.add(key) || !parser.dictionary_value(item, kind == http_field_kind::cdn_cache_control) || !valid_dictionary_member(kind, key, item)) {
+        if (!keys.add(key) || !parser.dictionary_value(item) || !valid_dictionary_member(kind, key, item)) {
             return false;
         }
     } while (!parser.empty());
@@ -687,6 +687,7 @@ bool unique_dictionary_keys(std::string_view name, const http_header_range_view&
             continue;
         }
         // An empty line is not absent: joining it would leave a bare comma.
+        parser.spaces();
         do {
             http_sf_value item;
             if (!keys.add(parser.key()) || !parser.dictionary_value(item)) {

@@ -100,11 +100,11 @@ std::string_view http_sf_parser::key() noexcept {
     return read_key();
 }
 
-bool http_sf_parser::dictionary_value(http_sf_value& value, bool retain_text) {
+bool http_sf_parser::dictionary_value(http_sf_value& value) noexcept {
     // RFC 9651 §§3.2, 4.2.2: true is implicit. Only recipients accept
     // an explicitly serialized true for a member or parameter.
     if (consume('=')) {
-        if (!member(value, retain_text) || (mode_ != mode::recipient && value.boolean() == true)) {
+        if (!member(value) || (mode_ != mode::recipient && value.boolean() == true)) {
             return false;
         }
     } else {
@@ -128,7 +128,7 @@ bool http_sf_parser::finish_member() noexcept {
     return !empty();
 }
 
-bool http_sf_parser::parameters() {
+bool http_sf_parser::parameters() noexcept {
     if (!consume(';')) {
         return true;
     }
@@ -156,9 +156,9 @@ bool http_sf_parser::parameters() {
     return mode_ == mode::recipient || keys.unique();
 }
 
-bool http_sf_parser::member(http_sf_value& value, bool retain_text) {
+bool http_sf_parser::member(http_sf_value& value) noexcept {
     if (!consume('(')) {
-        return item(value, retain_text) && parameters();
+        return item(value) && parameters();
     }
     std::size_t count = 0;
     spaces();
@@ -194,15 +194,15 @@ std::optional<bool> http_sf_parser::boolean_item() noexcept {
     return empty() ? value.boolean() : std::nullopt;
 }
 
-bool http_sf_parser::item(http_sf_value& value, bool retain_text) {
+bool http_sf_parser::item(http_sf_value& value) noexcept {
     if (empty()) {
         return false;
     }
     if (consume('"')) {
-        return parse_string(value, retain_text);
+        return parse_string(value, [](std::string_view) noexcept {});
     }
     if (mode_ == mode::generate_text_list) {
-        return parse_token(value, retain_text);
+        return parse_token(value);
     }
     // RFC 9651 §2.4: extensions and parameters are bound to the same
     // Structured Fields version as the field that contains them.
@@ -232,43 +232,31 @@ bool http_sf_parser::item(http_sf_value& value, bool retain_text) {
     if (peek() == '-' || (peek() >= '0' && peek() <= '9')) {
         return parse_number_or_date(value, false);
     }
-    return parse_token(value, retain_text);
+    return parse_token(value);
 }
 
-bool http_sf_parser::parse_string(http_sf_value& value, bool retain_text) {
-    value = {};
-    value.kind_ = http_sf_value::kind_type::string;
-    while (!empty()) {
-        const auto chunk = remaining_;
-        for (std::size_t i = 0; i < chunk.size(); ++i) {
-            const auto ch = static_cast<unsigned char>(chunk[i]);
-            if (ch == '"') {
-                if (retain_text) {
-                    if (value.owned_.empty()) {
-                        value.borrowed_ = chunk.substr(0, i);
-                    } else {
-                        value.owned_.append(chunk.substr(0, i));
-                    }
-                }
-                advance(i + 1);
-                return true;
-            }
-            if (ch == '\\') {
-                // A field-line boundary inserts a comma, never a valid escape.
-                if (++i == chunk.size() || (chunk[i] != '\\' && chunk[i] != '"')) {
-                    return false;
-                }
-                value.has_escapes_ = true;
-            } else if (ch < 0x20 || ch > 0x7e) {
-                return false;
-            }
+http_sf_parser::string_status http_sf_parser::string_chunk(http_sf_value& value) noexcept {
+    const auto chunk = remaining_;
+    for (std::size_t i = 0; i < chunk.size(); ++i) {
+        const auto ch = static_cast<unsigned char>(chunk[i]);
+        if (ch == '"') {
+            value.borrowed_ = chunk.substr(0, i);
+            advance(i + 1);
+            return string_status::complete;
         }
-        advance(chunk.size());
-        if (retain_text && !empty()) {
-            value.owned_.append(chunk);
+        if (ch == '\\') {
+            // A field-line boundary inserts a comma, never a valid escape.
+            if (++i == chunk.size() || (chunk[i] != '\\' && chunk[i] != '"')) {
+                return string_status::invalid;
+            }
+            value.has_escapes_ = true;
+        } else if (ch < 0x20 || ch > 0x7e) {
+            return string_status::invalid;
         }
     }
-    return false;
+    value.borrowed_ = chunk;
+    advance(chunk.size());
+    return empty() ? string_status::invalid : string_status::more;
 }
 
 bool http_sf_parser::parse_byte_sequence(std::string_view& unpadded) noexcept {
@@ -339,7 +327,7 @@ bool http_sf_parser::parse_number_or_date(http_sf_value& value, bool is_date) no
     return true;
 }
 
-bool http_sf_parser::parse_token(http_sf_value& value, bool retain_text) noexcept {
+bool http_sf_parser::parse_token(http_sf_value& value) noexcept {
     const auto first = peek();
     if (!((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '*')) {
         return false;
@@ -354,9 +342,7 @@ bool http_sf_parser::parse_token(http_sf_value& value, bool retain_text) noexcep
     }
     value = {};
     value.kind_ = http_sf_value::kind_type::token;
-    if (retain_text) {
-        value.borrowed_ = remaining_.substr(0, length);
-    }
+    value.borrowed_ = remaining_.substr(0, length);
     advance(length);
     return true;
 }

@@ -880,14 +880,13 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
 }
 
 // RFC 10008 §3: the SF item contains only the media range; its
-// parameters are SF Strings or Tokens, not Accept weights. A single
-// field line never needs the scanner's cross-line string storage.
+// parameters are SF Strings or Tokens, not Accept weights.
 bool valid_generated_accept_query(std::string_view value) noexcept {
     http_sf_parser parser(value, http_sf_parser::mode::generate_text_list);
     do {
         http_sf_value item;
         http_media_type_parts range;
-        if (!parser.item(item, true) || !http_parse_media_type_token(item.text(), media_token_use::range, range) || !parser.parameters() || !parser.finish_member()) {
+        if (!parser.item(item) || !http_parse_media_type_token(item.borrowed_, media_token_use::range, range) || !parser.parameters() || !parser.finish_member()) {
             return false;
         }
     } while (!parser.empty());

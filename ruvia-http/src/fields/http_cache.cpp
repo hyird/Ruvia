@@ -477,7 +477,39 @@ struct targeted_cache_control_access final {
         while (!parser.empty()) {
             const auto key = parser.key();
             http_sf_value item;
-            if (key.empty() || !parser.dictionary_value(item, key == "private" || key == "no-cache")) {
+            if (key == "private" || key == "no-cache") {
+                const bool privacy = key == "private";
+                const auto flag = privacy ? cache_control_directive::private_ : cache_control_directive::no_cache;
+                const auto unqualified = privacy ? cache_control_directive::private_unqualified : cache_control_directive::no_cache_unqualified;
+                auto& fields = privacy ? result.private_fields_ : result.no_cache_fields_;
+                fields.clear();
+                // The inserted comma separates names. Keep parsing SF syntax
+                // after an unusable list, but never expose a partial set.
+                bool valid = true;
+                const auto add = [&fields](std::string_view name) noexcept {
+                    return fields.add_lowercase(name);
+                };
+                const auto collect = [&](std::string_view chunk) noexcept {
+                    valid = valid && !item.has_escapes_ && http_visit_token_list(chunk, http_field_list_role::recipient, add) == http_field_list_parse_status::ok;
+                };
+                if (!parser.dictionary_value(item, collect)) {
+                    return std::nullopt;
+                }
+                if (item.kind_ != http_sf_value::kind_type::string && item.boolean() != true) {
+                    result.clear_directive(flag);
+                    result.clear_directive(unqualified);
+                    continue;
+                }
+                result.set(flag);
+                if (valid && fields.count_ != 0) {
+                    result.clear_directive(unqualified);
+                } else {
+                    fields.clear();
+                    result.set(unqualified);
+                }
+                continue;
+            }
+            if (key.empty() || !parser.dictionary_value(item)) {
                 return std::nullopt;
             }
 
@@ -495,27 +527,6 @@ struct targeted_cache_control_access final {
                     target.reset();
                 }
             };
-            const auto apply_qualified_directive = [&](cache_control_directive flag_dir, cache_control_directive unqual_dir, cache_control::nominated_field_set& fields) noexcept {
-                fields.clear();
-                // RFC 9213 §2.1 maps qualified directives to Strings only.
-                if (item.kind_ != http_sf_value::kind_type::string) {
-                    apply_bool_directive(flag_dir);
-                    apply_bool_directive(unqual_dir);
-                    return;
-                }
-                result.set(flag_dir);
-                // Neither SF escape is legal in a field name. An unusable
-                // list applies to the entire response, never a partial set.
-                const auto add = [&fields](std::string_view name) noexcept {
-                    return fields.add_lowercase(name);
-                };
-                if (!item.has_escapes_ && http_visit_token_list(item.text(), http_field_list_role::recipient, add) == http_field_list_parse_status::ok && fields.count_ != 0) {
-                    result.clear_directive(unqual_dir);
-                } else {
-                    fields.clear();
-                    result.set(unqual_dir);
-                }
-            };
 
             if (key == "no-store") {
                 apply_bool_directive(cache_control_directive::no_store);
@@ -531,10 +542,6 @@ struct targeted_cache_control_access final {
                 apply_bool_directive(cache_control_directive::public_);
             } else if (key == "immutable") {
                 apply_bool_directive(cache_control_directive::immutable);
-            } else if (key == "private") {
-                apply_qualified_directive(cache_control_directive::private_, cache_control_directive::private_unqualified, result.private_fields_);
-            } else if (key == "no-cache") {
-                apply_qualified_directive(cache_control_directive::no_cache, cache_control_directive::no_cache_unqualified, result.no_cache_fields_);
             } else if (key == "max-age") {
                 apply_delta_directive(result.max_age_);
             } else if (key == "s-maxage") {
