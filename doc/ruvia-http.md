@@ -2604,6 +2604,7 @@ RFC 9111 / RFC 9213 缓存相关字段的解析与改写原语：`Cache-Control`
 | `weaken_http_cache_etag(headers)` | 编码转换后复用实体标签规则弱化 ETag；重复或非法标签拒绝且不修改，缺省或已经弱化成功。 |
 
 - **304 准入**：任一方的 `Connection` 语法无效、超出预算，或将 `ETag`、`Last-Modified`、`Date`、`Content-Encoding` 声明为逐跳字段时，`match_http_cache_validators` 返回 `none`，`merge_http_304_response_headers` 返回 `false` 且不修改缓存。其他逐跳字段不参与合并（[RFC 9110 §7.6.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.1)）。
+- **编码栈**：`304` 省略 `Content-Encoding` 时保留已存编码及顺序，包括语法合法的未知编码。已存编码列表语法错误时拒绝刷新，不改变缓存字段（[RFC 9110 §8.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.4)、[RFC 9111 §3.2](https://www.rfc-editor.org/rfc/rfc9111.html#section-3.2)）。
 - **重算年龄**：只采用验证响应首个 `Age` 列表成员（RFC 9111 §5.1）；没有首项或首项无效时清除旧 `Age`，避免用旧响应的年龄计算新一次验证（§4.2.3）。
 
 ### 9.2 [`"ruvia/http_representation.h"`](../ruvia-http/include/ruvia/http_representation.h)
@@ -4726,7 +4727,7 @@ nghttp3 在帧层识别的格式错误（伪首部缺失或非法、连接专属
 | `peer_draining()` | 收到合法对端 GOAWAY 后为 `true`。 |
 | `draining()` | `local_draining() \|\| peer_draining()`。 |
 | `drain_final()` | 本端进入最终排空阶段或收到合法对端 GOAWAY 后为 `true`。 |
-| `drained()` | 无连接错误、`drain_final()` 且无跟踪中的请求流；服务端还要求待发的最终 GOAWAY 与 ORIGIN 已交给 QUIC。已收到部分请求帧的流仍须排空，只有 `PRIORITY_UPDATE` 而未收到请求的流不阻塞排空（RFC 9218 §7）。不等待 ACK。 |
+| `drained()` | 无连接错误、`drain_final()` 且无跟踪中的请求流；本端待发的最终 GOAWAY 须已交给 QUIC，服务端还须交付待发的 ORIGIN。仅收到对端 GOAWAY 的客户端不必主动发送 GOAWAY。已收到部分请求帧的流仍须排空，只有 `PRIORITY_UPDATE` 而未收到请求的流不阻塞排空（RFC 9218 §7）。不等待 ACK。 |
 | `connection_error()` | 连接失败时的 HTTP/3 错误码，供 CONNECTION_CLOSE 使用；未失败为 `std::nullopt`。 |
 | `live_native_memory_bytes()` | 当前 `nghttp3` 原生状态占用的活跃负载字节数；与外部传输层共用同一 [`http_codec_memory_options`](#api-http-codec-memory-h) 账本时反映共享账本的合计活跃负载字节数。 |
 

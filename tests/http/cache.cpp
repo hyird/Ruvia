@@ -977,6 +977,21 @@ TEST(RuviaHttpPublicApi, browser_ttl_max_age_rewriting_removal_and_304_sanitizat
     EXPECT_TRUE(!resp.header("Content-Type") && !resp.header("Content-Encoding") && !resp.header("Content-Language") && resp.header("ETag") == "\"v2\"");
 }
 
+TEST(RuviaHttpPublicApi, cache_304_omitted_encoding_preserves_only_well_formed_stored_stacks) {
+    const std::array update{http_header_view{"ETag", R"("v1")"}, http_header_view{"Cache-Control", "max-age=600"}};
+    std::vector<http_header> cached{{"Content-Encoding", "gzip"}, {"Content-Encoding", "br, bad token"}, {"ETag", R"("v1")"}, {"Cache-Control", "max-age=30"}, {"Age", "12"}};
+    EXPECT_EQ(ruvia::match_http_cache_validators(cached, update), http_cache_validator_match::none);
+    EXPECT_FALSE(ruvia::merge_http_304_response_headers(cached, update));
+    EXPECT_EQ(ruvia::find_unique_http_header(cached, "Cache-Control").value_, "max-age=30");
+    EXPECT_EQ(ruvia::find_unique_http_header(cached, "Age").value_, "12");
+
+    cached[1] = {"Content-Encoding", "br, custom"};
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, update));
+    ASSERT_GE(cached.size(), 2U);
+    EXPECT_EQ(cached[0].value(), "gzip");
+    EXPECT_EQ(cached[1].value(), "br, custom");
+}
+
 TEST(RuviaHttpPublicApi, cache_304_rejects_connection_specific_validation_metadata_before_refresh) {
     auto cached = make_resp({{"ETag", R"("v1")"}, {"Date", "Sun, 06 Nov 1994 08:50:37 GMT"}, {"Last-Modified", kOriginDate}, {"Content-Encoding", "gzip"}, {"Cache-Control", "max-age=30"}, {"Age", "12"}});
     for (const auto option : {"eTaG", "LAST-modified", "date", "Content-Encoding", "bad option"}) {

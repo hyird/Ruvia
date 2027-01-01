@@ -481,10 +481,13 @@ private:
 
 [[nodiscard]] bool read_matching_cache_validators(cache_validator_fields& cached, cache_validator_fields& validating) noexcept {
     if (!validating.read_to_encoding()) {
-        // An omitted Content-Encoding preserves the stored representation.
-        while (cached.read_to_encoding()) {
+        // Omission preserves the stored stack, not a malformed coding list.
+        while (const auto coding = cached.next_coding()) {
+            if (coding->empty()) {
+                return true;
+            }
         }
-        return true;
+        return false;
     }
     for (;;) {
         const auto right = validating.next_coding();

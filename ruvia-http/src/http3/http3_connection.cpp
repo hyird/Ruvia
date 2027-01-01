@@ -938,13 +938,17 @@ bool http3_connection::drained() const noexcept {
     if (impl_->connection_error_ || !drain_final() || !impl_->streams_.empty()) {
         return false;
     }
-    if (impl_->role_ == http_connection_role::server) {
-        // nghttp3 counts idle PRIORITY_UPDATE targets as open streams.
-        // They may never carry a request (RFC 9218 §7). Wait for actual
-        // request bytes, including partial frame headers, and the final GOAWAY.
-        return impl_->drain_.final_goaway_submitted() && !impl_->raw_header_inspector_.has_request_streams() && output_flushed(static_cast<http_stream_id>(*impl_->control_stream_id_));
+    if (!impl_->drain_.final_goaway_submitted()) {
+        // Only a client draining at its peer's request owes no GOAWAY.
+        return impl_->role_ == http_connection_role::client;
     }
-    return true;
+    // nghttp3 counts idle PRIORITY_UPDATE targets as open streams. Wait
+    // only for actual request bytes (including partial frame headers) and
+    // for either endpoint's locally queued GOAWAY to reach the transport.
+    if (impl_->role_ == http_connection_role::server && impl_->raw_header_inspector_.has_request_streams()) {
+        return false;
+    }
+    return output_flushed(static_cast<http_stream_id>(*impl_->control_stream_id_));
 }
 
 std::optional<http3_error_code> http3_connection::connection_error() const noexcept {

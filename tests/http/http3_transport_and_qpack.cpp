@@ -714,6 +714,7 @@ TEST(Ruvia, http3_quic_retirement_preserves_a_complete_qpack_blocked_response) {
     ASSERT_EQ(peers.client_.close_stream(0, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
     ASSERT_TRUE(peers.client_.header_block_in_progress());
     ASSERT_EQ(peers.client_.finish_drain(), ruvia::http_submit_status::accepted);
+    ASSERT_TRUE(peers.to_server(request));
     EXPECT_FALSE(peers.client_.drained());
 
     std::string encoder;
@@ -1261,8 +1262,10 @@ TEST(Ruvia, http3_peer_drain_before_binding_replies_once_and_preserves_drain_his
     auto& server = peers.server_;
     ASSERT_EQ(peers.client_.bind_control_streams(2, 6, 10), ruvia::http3_transport_status::accepted);
     ASSERT_EQ(peers.client_.begin_drain(), ruvia::http_submit_status::accepted);
+    EXPECT_FALSE(peers.client_.drained());
     http3_event_log inbound, outbound;
     ASSERT_TRUE(peers.to_server(inbound));
+    EXPECT_TRUE(peers.client_.drained());
     EXPECT_TRUE(server.peer_draining() && server.drain_final() && !server.local_draining() && !server.drained());
     EXPECT_EQ(server.begin_drain(), ruvia::http_submit_status::invalid_state);
     ASSERT_EQ(server.bind_control_streams(3, 7, 11), ruvia::http3_transport_status::accepted);
