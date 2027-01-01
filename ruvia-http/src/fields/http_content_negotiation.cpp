@@ -317,7 +317,7 @@ struct charset_alias final {
 };
 
 // IANA Character Sets names and aliases for the supported Web charsets.
-// Keep the common UTF8, ASCII and SJIS spellings as well.
+// Keep common compact UTF labels, ASCII and SJIS spellings as well.
 inline constexpr auto http_charset_aliases = std::to_array<charset_alias>({
     {"utf-8", 106},
     {"utf8", 106},
@@ -439,16 +439,22 @@ inline constexpr auto http_charset_aliases = std::to_array<charset_alias>({
     {"latin10", 112},
     {"l10", 112},
     {"utf-16", 1015},
+    {"utf16", 1015},
     {"csutf16", 1015},
     {"utf-16le", 1014},
+    {"utf16le", 1014},
     {"csutf16le", 1014},
     {"utf-16be", 1013},
+    {"utf16be", 1013},
     {"csutf16be", 1013},
     {"utf-32", 1017},
+    {"utf32", 1017},
     {"csutf32", 1017},
     {"utf-32be", 1018},
+    {"utf32be", 1018},
     {"csutf32be", 1018},
     {"utf-32le", 1019},
+    {"utf32le", 1019},
     {"csutf32le", 1019},
     {"koi8-r", 2084},
     {"cskoi8r", 2084},
@@ -612,8 +618,8 @@ struct token_score final {
     std::optional<std::uint16_t> charset_{};
 };
 
-void http_accumulate_token_acceptance(std::string_view accept, std::span<const std::string_view> offers, std::span<token_score> scores, http_accept_token_match_mode mode, bool& quoted) noexcept {
-    visit_accept_tokens(accept, quoted, [&](std::string_view range, std::string_view suffix) noexcept {
+bool http_accumulate_token_acceptance(std::string_view accept, std::span<const std::string_view> offers, std::span<token_score> scores, http_accept_token_match_mode mode, bool& quoted) noexcept {
+    return visit_accept_tokens(accept, quoted, [&](std::string_view range, std::string_view suffix) noexcept {
         if (range.empty()) {
             return true;
         }
@@ -638,6 +644,11 @@ void http_accumulate_token_acceptance(std::string_view accept, std::span<const s
             if (specificity > score.specificity_ || quality > score.quality_) {
                 score.specificity_ = specificity;
                 score.quality_ = quality;
+                // The first offer wins ties. A wildcard or language prefix
+                // can still be overridden by a later, more specific exclusion.
+                if (i == 0 && quality == 1000 && !wildcard && (mode != http_accept_token_match_mode::language_prefix || range.size() == offers[i].size())) {
+                    return false;
+                }
             }
         }
         return true;
@@ -948,8 +959,7 @@ std::optional<std::string_view> negotiate_request_token(const http_request& requ
         const auto batch = offers.first((std::min)(scores.size(), offers.size()));
         bool quoted = false;
         (void)detail::http_request_access::visit_known_headers(request, kind, [batch, &scores, mode, &quoted](std::string_view value) noexcept {
-            detail::http_accumulate_token_acceptance(value, batch, scores, mode, quoted);
-            return true;
+            return detail::http_accumulate_token_acceptance(value, batch, scores, mode, quoted);
         });
         for (std::size_t i = 0; i < batch.size(); ++i) {
             selection.consider(batch[i], scores[i].quality_);

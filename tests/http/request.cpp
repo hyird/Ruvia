@@ -1683,6 +1683,14 @@ TEST(Ruvia, http_accept_registered_charset_defaults_and_aliases) {
     EXPECT_EQ(media_quality({R"(text/plain;charset="Extended_UNIX_Code_Packed_Format_for_Jap\anese";q=0.4)"}, "text/plain;charset=EUC-JP"), 400);
     EXPECT_EQ(media_quality({"text/html;charset=GBK;q=0, */*"}, "text/html;charset=CP936"), 0);
     constexpr auto charset = http_accept_token_match_mode::charset;
+    EXPECT_EQ(token_quality({"*, UTF16LE;q=0"}, "UTF-16LE", charset), 0);
+    EXPECT_EQ(token_quality({"UTF16LE"}, "UTF-16BE", charset), 0);
+    EXPECT_EQ(token_quality({"utf16"}, "UTF-16LE", charset), 0);
+    EXPECT_EQ(token_quality({"utf16"}, "UTF-16", charset), 1000);
+    EXPECT_EQ(token_quality({"utf16be"}, "UTF-16BE", charset), 1000);
+    EXPECT_EQ(token_quality({"utf32"}, "UTF-32", charset), 1000);
+    EXPECT_EQ(token_quality({"utf32le"}, "UTF-32LE", charset), 1000);
+    EXPECT_EQ(media_quality({R"(text/*, text/plain;charset="UTF32\BE";q=0)"}, "text/plain;charset=UTF-32BE"), 0);
     EXPECT_EQ(token_quality({"*, csUTF16LE;q=0"}, "UTF-16LE", charset), 0);
     EXPECT_EQ(token_quality({"*, csUTF16LE;q=0"}, "UTF-16BE", charset), 1000);
     EXPECT_EQ(token_quality({"MS_Kanji;q=0.3"}, "csShiftJIS", charset), 300);
@@ -1744,6 +1752,14 @@ TEST(Ruvia, http_accept_language_and_charset_token_negotiation) {
     EXPECT_EQ(token_quality({"de__DE, *;q=0.2"}, "de-DE", lang), 200);
     EXPECT_EQ(token_quality({"en_US"}, "en-US", exact), 0);
     EXPECT_EQ(token_quality({"x_test"}, "x-test", charset), 0);
+
+    const auto parsed_request = parse_http1_request_message("GET / HTTP/1.1\r\nHost: example.test\r\nAccept-Language: *, en, fr\r\nAccept-Language: en-US;q=0\r\nAccept-Charset: *, utf8\r\nAccept-Charset: UTF16LE;q=0\r\n\r\n");
+    ASSERT_TRUE(parsed_request.complete());
+    const auto& request = parsed_request.state_.request();
+    constexpr std::string_view languages[]{"en-US", "fr"};
+    constexpr std::string_view charsets[]{"UTF-16LE", "UTF-8"};
+    EXPECT_EQ(ruvia::negotiate_request_token(request, languages, lang), "fr");
+    EXPECT_EQ(ruvia::negotiate_request_token(request, charsets, charset), "UTF-8");
 
     // Wire multi-line Accept-Language order invariance.
     for (const std::string_view wire : {
