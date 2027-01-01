@@ -44,8 +44,8 @@ tl::expected<std::size_t, http_capsule_codec_error> encode_http_capsule_header(m
     if (output.size() < type_size + length_size) {
         return tl::unexpected(http_capsule_codec_error::output_too_small);
     }
-    (void)encode_quic_varint(output, type);
-    (void)encode_quic_varint(output.subspan(type_size), length);
+    detail::write_quic_varint(output.first(type_size), type);
+    detail::write_quic_varint(output.subspan(type_size, length_size), length);
     return type_size + length_size;
 }
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -42,6 +43,16 @@ namespace detail {
 [[nodiscard]] constexpr std::size_t quic_varint_width(std::byte first) noexcept {
     return std::size_t{1} << (std::to_integer<unsigned int>(first) >> 6);
 }
+
+// The caller supplies exactly quic_varint_size(value) bytes for a 62-bit value.
+constexpr void write_quic_varint(mutable_byte_view bytes, std::uint64_t value) noexcept {
+    for (auto i = bytes.size(); i > 1; --i) {
+        bytes[i - 1] = static_cast<std::byte>(value & 0xffU);
+        value >>= 8;
+    }
+    const auto tag = static_cast<unsigned>(std::countr_zero(bytes.size())) << 6;
+    bytes.front() = static_cast<std::byte>(value | tag);
+}
 }  // namespace detail
 
 // Returns nullopt until `input` holds the whole integer its first byte announces.
@@ -68,18 +79,7 @@ namespace detail {
     if (output.size() < size) {
         return tl::unexpected(quic_varint_error::output_too_small);
     }
-    for (std::size_t i = size; i != 0; --i) {
-        output[i - 1] = static_cast<std::byte>(value & 0xffU);
-        value >>= 8;
-    }
-    const unsigned int tag = size == 1
-        ? 0U
-        : size == 2
-        ? 0x40U
-        : size == 4
-        ? 0x80U
-        : 0xc0U;
-    output[0] = static_cast<std::byte>(std::to_integer<unsigned int>(output[0]) | tag);
+    detail::write_quic_varint(output.first(size), value);
     return size;
 }
 

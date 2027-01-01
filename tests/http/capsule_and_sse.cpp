@@ -645,6 +645,19 @@ TEST(Ruvia, http_udp_capsule_checks_payload_limit_when_context_id_completes) {
     EXPECT_EQ(col.received_.front().size(), 65527U);
 }
 
+TEST(Ruvia, capsule_header_uses_minimal_widths_and_writes_atomically) {
+    std::array<std::byte, 7> header{};
+    header.fill(std::byte{0xaa});
+    const auto before = header;
+    EXPECT_EQ(encode_http_capsule_header(std::span(header).first(5), 64, 16384).error(), http_capsule_codec_error::output_too_small);
+    EXPECT_EQ(header, before);
+    EXPECT_EQ(encode_http_capsule_header(header, 64, std::uint64_t{1} << 62).error(), http_capsule_codec_error::value_out_of_range);
+    EXPECT_EQ(header, before);
+    ASSERT_EQ(encode_http_capsule_header(header, 64, 16384).value(), 6U);
+    constexpr std::array expected{std::byte{0x40}, std::byte{0x40}, std::byte{0x80}, std::byte{0}, std::byte{0x40}, std::byte{0}, std::byte{0xaa}};
+    EXPECT_EQ(header, expected);
+}
+
 TEST(Ruvia, http_udp_capsule_varint_matrix_and_write_plan_lengths) {
     const auto put_vi = [](std::string& w, std::size_t v, unsigned tag) {
         if (tag != 0) {
