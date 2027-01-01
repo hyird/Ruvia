@@ -110,6 +110,13 @@ public:
         }
     }
 
+    // The caller has checked the token cannot contain DQUOTE or backslash.
+    void append_quoted_token(std::string_view prefix, std::string_view token) {
+        append_member(prefix, "\"");
+        append_bytes(token);
+        append_bytes("\"");
+    }
+
     [[nodiscard]] bool empty() const noexcept {
         return size_ == 0 && overflow_.empty();
     }

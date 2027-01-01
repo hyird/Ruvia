@@ -3463,9 +3463,11 @@ static_assert(sizeof(http_response_header) <= 24);
 
 HTTP/1、HTTP/2、HTTP/3 写出本地生成的 `Last-Modified` 时，如果它晚于显式或自动生成的 `Date`，线上使用该 `Date` 的值（RFC 9110 §8.8.2.1）。没有日期基准时保持原值。此处理不改动响应对象，也不改写转发或缓存刷新保留的 `Last-Modified`。
 
-提交新生成的 `Cache-Control` 时，`max-age`、`s-maxage`、`stale-if-error`、`stale-while-revalidate` 必须使用不加引号的十进制秒数；`no-store`、`immutable` 等不接受参数。响应 `private` 和 `no-cache` 可用字段名列表限定，如 `private="Set-Cookie, X-User"`。原样转发和 `304` 刷新保留收到的语法，应用替换后重新检查（RFC 9111 §5.2、RFC 5861 §§3–4、RFC 8246 §2）。
+提交新生成的 `Cache-Control` 时，已知指令须用于其定义的请求或响应方向；`max-age`、`s-maxage`、`stale-if-error`、`stale-while-revalidate` 必须使用不加引号的十进制秒数；`no-store`、`immutable` 等不接受参数。响应 `private` 和 `no-cache` 的字段名列表即使只有一项也须加引号，如 `private="Set-Cookie"`。接收仍兼容单个未加引号的字段名。原样转发和 `304` 刷新保留收到的语法，应用替换后重新检查（RFC 9111 §5.2、RFC 5861 §§3–4、RFC 8246 §2）。
 
 本地生成的 `Set-Cookie` 按 [RFC 10025 §4.1.1](https://www.rfc-editor.org/rfc/rfc10025.html#section-4.1.1) 校验：名称须为非空 token，值须符合 `cookie-value`，属性名大小写不敏感且不得重复。原始字段也不能写 `Max-Age=0`；删除请使用过去的 `Expires` 或 `cookie_options.max_age_ = 0s`。同一响应中按区分大小写的完整 Cookie 名称替换；临时响应和 WebSocket 握手的借用字段无法替换，因此拒绝重名。代理转发、`304` 刷新保留收到的各行及其顺序，不做逗号合并。
+
+直接设置 `Set-Cookie` 与 `set_cookie_plan` 遵循相同的存储约束：名称和值合计最多 4096 字节，每个属性值最多 1024 字节。`SameSite=None`、`Partitioned`、`__Secure-` 和 `__Host-` 均要求 `Secure`；`__Host-` 还要求显式 `Path=/` 且无 `Domain`。前缀按 ASCII 大小写不敏感比较，属性顺序不限。
 
 新生成的 `Location` 和 `Content-Location` 在写入字段时校验 URI 引用：只有 `Location` 允许片段，但 `ws` / `wss` URI 连空片段 `#` 也不允许。HTTP(S)、WS(S) 和 `//` 引用不得带用户信息或空主机（RFC 9110 §§4.2、8.7、10.2.2，[RFC 6455 §3](https://www.rfc-editor.org/rfc/rfc6455.html#section-3)）。`file` URI 要求绝对路径，不接受用户信息、端口或查询（[RFC 8089 §2](https://www.rfc-editor.org/rfc/rfc8089.html#section-2)）。两者和 `Capsule-Protocol` 均不允许 `append`。`Capsule-Protocol` 写入时检查布尔项，提交时检查响应状态。
 
@@ -3946,6 +3948,8 @@ public:
 [[nodiscard]] http_content_coding_field_result parse_http_request_content_coding(const http_request& request) noexcept;
 [[nodiscard]] bool is_http_media_type_compressible(std::string_view content_type_value) noexcept;
 ```
+
+本地生成请求或响应时，未编码的内容应省略 `Content-Encoding`，不能把 `identity` 单独或混在编码列表里发送（[RFC 9110 §8.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.4)）。接收和原样转发仍兼容 `identity`；`Accept-Encoding` 中仍可用它协商未编码的内容。
 
 `http_content_coding_field_result` 是三态之一（只能由解析函数产生，可复制/移动构造、不可赋值）：
 
@@ -6820,6 +6824,8 @@ struct http_media_range final {
 
 #### 9.7.2 `Accept` 匹配
 
+本地生成 `Accept` 时，权重 `q` 必须放在对应媒体范围的最后。接收时允许 `q` 出现在其他参数之前，后续参数仍参与媒体类型匹配（[RFC 9110 勘误 7138](https://www.rfc-editor.org/errata/eid7138)）。
+
 ```cpp
 enum class http_accept_token_match_mode : std::uint8_t {
     exact,
@@ -8253,7 +8259,7 @@ enum class http1_client_response_parse_error : std::uint8_t {
 | `header_too_large` | 0 | 响应头超出 `max_http_header_bytes`（64 KiB）或 `max_http_header_fields`（256）。 |
 | `invalid_status_line` | 1 | 版本不符合区分大小写的 `HTTP/数字.数字`，版本后缺少 SP，或状态行以裸 LF 结尾。 |
 | `unsupported_http_version` | 2 | 版本格式正确但主版本不为 1；`HTTP/1.1` 至 `HTTP/1.9` 均按 HTTP/1.1 处理。 |
-| `invalid_status_code` | 3 | 状态码不是恰好三位 ASCII 数字，或其后缺少必需的 SP（原因短语为空也须保留）。 |
+| `invalid_status_code` | 3 | 状态码不是恰好三位 ASCII 数字，或后续文本未以 SP 分隔。仅当三位数字后立即结束该行时，客户端兼容省略末尾 SP 的响应；发送端始终保留 SP。 |
 | `invalid_reason_phrase` | 4 | 原因短语含非法字节（原因短语可以以 SP/HTAB 开头或结尾，不做 OWS 修剪）。 |
 | `invalid_header` | 5 | 字段行语法错误，或状态行之后任一字段行以裸 LF 结尾。 |
 | `invalid_connection` | 6 | `Connection` 列表畸形，或成功的 CONNECT 响应要求关闭连接。 |
@@ -9332,7 +9338,7 @@ DATA 提交（双角色）：
   - 两种最终头提交都以 `invalid_message` 拒绝连接专用字段（RFC 9113 §8.2.2），唯一例外是值恰为 `chunked` 的 `Transfer-Encoding`（忽略 OWS 与 ASCII 大小写）：它是 HTTP/1 也会替换的分帧提示，HTTP/2 写入器将其省略。重复的 `Priority` 字段合成一个结构化字段字典，合法的响应参数覆盖对应的请求调度值。
 - `finish_response(stream_id, trailers)`：仅服务端角色可用（客户端调用抛 `std::logic_error`），全部正文已被消费后调用；返回前编码 Trailer，此后字段存储可释放。内容未达 `Content-Length` 或 Trailer 超过当前出站字段列表上限时，返回 `invalid_message`，不关闭发送半边。无 Trailer 时按 `finish_request()` 的窗口规则可能返回 `backpressured`。
 - `finish_stream(stream_id)`：任一角色不带 Trailer 地结束打开的发送半边（请求内容、响应内容、已建立隧道，或客户端仍在等待响应的 CONNECT），结果同无 Trailer 的 `finish_request()`；没有打开发送半边的流抛 `std::logic_error`。
-- `submit_push_request(associated_stream_id, request)`：服务端推送（[RFC 9113 §8.4](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.4)）；`request` 必须是带 authority、无内容的常规 GET 或 HEAD。关联请求流须处于打开或远端半关闭状态；CONNECT 在成功应答前也可关联推送，建立隧道后则不可（§§8.4.1、8.5）。PUSH_PROMISE 只预留流，不计入对端 `SETTINGS_MAX_CONCURRENT_STREAMS`，即使对端并发上限为 0 也可预留（§5.1.2、§8.4.2）。首次响应 HEADERS（含 1xx）须有并发空位，否则返回 `http_response_head_error::peer_stream_limit_reached`，承诺仍可在有空位后应答。成功提交承诺返回用于产生响应的独立服务端请求头 [`http_stream_request_head_event`](#api-http-multiplexed-stream-h)；失败返回 [`http_submit_status`](#api-http-multiplexed-stream-h)（角色/状态不符、未收到对端 SETTINGS、连接出错或正在排空、关联流不可用或流号耗尽返回 `invalid_state`；客户端禁用推送返回 `peer_capability_unavailable`；请求非法或超出字段节上限返回 `invalid_message`；本端无法再分配流槽位返回 `peer_stream_limit_reached`）。取消未应答的承诺使用 `submit_reset()`。
+- `submit_push_request(associated_stream_id, request)`：服务端推送（[RFC 9113 §8.4](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.4)）；`request` 必须带 authority、无内容，方法为 GET、HEAD 或带 `Content-Type` 的 QUERY。关联请求流须处于打开或远端半关闭状态；CONNECT 在成功应答前也可关联推送，建立隧道后则不可（§§8.4.1、8.5）。PUSH_PROMISE 只预留流，不计入对端 `SETTINGS_MAX_CONCURRENT_STREAMS`，即使对端并发上限为 0 也可预留（§5.1.2、§8.4.2）。首次响应 HEADERS（含 1xx）须有并发空位，否则返回 `http_response_head_error::peer_stream_limit_reached`，承诺仍可在有空位后应答。成功提交承诺返回用于产生响应的独立服务端请求头 [`http_stream_request_head_event`](#api-http-multiplexed-stream-h)；失败返回 [`http_submit_status`](#api-http-multiplexed-stream-h)（角色/状态不符、未收到对端 SETTINGS、连接出错或正在排空、关联流不可用或流号耗尽返回 `invalid_state`；客户端禁用推送返回 `peer_capability_unavailable`；请求非法或超出字段节上限返回 `invalid_message`；本端无法再分配流槽位返回 `peer_stream_limit_reached`）。取消未应答的承诺使用 `submit_reset()`。
 - Ruvia 遵循请求 `Cache-Control: no-store`，因此这类请求不可用作推送承诺。发送返回 `invalid_message`，收到时以 `PROTOCOL_ERROR` 只复位承诺流，不影响关联请求。`no-cache` 不禁止存储，也不阻止承诺；推送响应本身是否可存储另行判断（RFC 9113 §8.4、RFC 9111 §5.2.1.5）。
 - GOAWAY 排空时取消尚未以响应 HEADERS 打开的推送预约。已开始接收响应 HEADERS 的推送可在 GOAWAY 允许的流号范围内继续，即使该字段块仍在等待 CONTINUATION（RFC 9113 §§5.1、6.8、8.4.2）。
 
@@ -9374,7 +9380,7 @@ DATA 提交（双角色）：
 - **出站字段列表**：RFC 9113 §6.5.2 将 `SETTINGS_MAX_HEADER_LIST_SIZE` 定义为建议值；本库发送时取 `max_http_header_bytes`（64 KiB）与当前对端值的较小者。未收到设置时按 64 KiB；后续设置对下一次提交生效，包括已有流的响应和 Trailer。对端值为 0 时不能提交任何非空字段节，不影响无 Trailer 的终结。
 - **出站 HPACK**：复用连接唯一的 `nghttp2` 编码器，动态表容量取 `4096` 字节与对端 `SETTINGS_HEADER_TABLE_SIZE` 的较小值；对端扩大设置不会突破本端上限。
 - **压缩内存**：表容量按 RFC 7541 §4.1 的条目大小计算，不含库元数据；压缩状态不跨连接共享。
-- **凭据保护**：`authorization`、`proxy-authorization`、`cookie`、`set-cookie` 以 never-indexed 发送，不进入出站动态表。
+- **索引策略**：HPACK 和 QPACK 对 `authorization`、`proxy-authorization`、`cookie`、`set-cookie` 使用 never-indexed。转发的请求字段、重发的接收响应字段和无法区分来源的尾字段也按 never-indexed 发送，以保留上一跳可能设置的 N 位语义。
 - **入站同步**：字段被判定非法时以流错误复位该流，继续解码剩余字段块以保持动态表同步。每个字段块的帧载荷（含填充等附加字段）合计不得超过 `max_header_list_size_` 的 4 倍，即使解码字段被丢弃也计入；超限或 HPACK 解码失败是 `COMPRESSION_ERROR` 连接错误。
 - 接收字段文本增长时先为整个名/值对预留空间再复制；请求字段容量包含合成的 `Host` 与合并的 `Cookie`。无法放入公开请求视图的首部在发布前复位其流。
 - 1xx 信息头不结束接收半边，没有固定数量上限，每个字段节受解码上限约束；收到的 1xx 字段作为有序元数据保留，`Content-Length` 与 `Trailer` 不为临时或最终响应分帧；1xx 上的 END_STREAM 为畸形。
@@ -11214,6 +11220,8 @@ enum class http_connect_udp_error : std::uint8_t {
 | `invalid_capsule_protocol` | 发送方要求的 `Capsule-Protocol: ?1` 缺失、非 Boolean、为 `?0` 或重复 |
 
 #### 13.5.2 路径与请求 / 响应校验
+
+发送校验与请求写出共用字段语法、单值字段和字段组合限制，保留转发字段的来源。HTTP/1.1 升级请求不能同时声明 `Connection: close` 或携带冲突的协议声明。
 
 ```cpp
 namespace ruvia {

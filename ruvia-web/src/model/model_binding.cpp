@@ -1,6 +1,7 @@
 #include "ruvia/model_binding.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -27,70 +28,48 @@ namespace ruvia {
 namespace {
 
 [[nodiscard]] bool content_type_parameters_allow_utf8(std::string_view content_type) noexcept {
-    const auto first_semi = content_type.find(';');
-    if (first_semi == std::string_view::npos) {
-        return true;
-    }
-    auto rest = content_type.substr(first_semi + 1);
-    while (!rest.empty()) {
-        std::size_t idx = 0;
-        bool in_quotes = false;
-        while (idx < rest.size()) {
-            const char ch = rest[idx];
-            if (in_quotes) {
-                if (ch == '\\' && idx + 1 < rest.size()) {
-                    idx += 2;
-                    continue;
-                }
-                if (ch == '"') {
-                    in_quotes = false;
-                }
-            } else if (ch == '"') {
-                in_quotes = true;
-            } else if (ch == ';') {
-                break;
-            }
-            ++idx;
+    // Content-Type syntax and parameter uniqueness were already checked.
+    return http_all_parameters(content_type, [](std::string_view parameter) noexcept {
+        const auto equals = parameter.find('=');
+        if (!http_ascii_equals_ignore_case(parameter.substr(0, equals), "charset")) {
+            return true;
         }
-        const auto param = http_trim_ows(rest.substr(0, idx));
-        rest = idx < rest.size() ? rest.substr(idx + 1) : std::string_view{};
-        if (param.empty()) {
-            continue;
-        }
-        const auto eq = param.find('=');
-        if (eq == std::string_view::npos) {
-            return false;
-        }
-        const auto name = param.substr(0, eq);
-        auto value = param.substr(eq + 1);
-        if (!http_ascii_equals_ignore_case(name, "charset")) {
-            continue;
-        }
-        if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
-            value = value.substr(1, value.size() - 2);
-            constexpr std::string_view expected = "utf-8";
-            std::size_t matched = 0;
-            for (std::size_t pos = 0; pos < value.size(); ++pos) {
-                char ch = value[pos];
-                if (ch == '\\') {
-                    if (pos + 1 >= value.size()) {
-                        return false;
-                    }
-                    ch = value[++pos];
-                }
-                if (matched == expected.size() || http_ascii_to_lower(static_cast<unsigned char>(ch)) != static_cast<unsigned char>(expected[matched])) {
+        auto value = parameter.substr(equals + 1);
+        std::array<char, 6> decoded;
+        if (value.starts_with('"')) {
+            http_quoted_string_cursor cursor(value);
+            std::size_t size = 0;
+            unsigned char byte = 0;
+            while (cursor.next(byte)) {
+                if (size == decoded.size()) {
                     return false;
                 }
-                ++matched;
+                decoded[size++] = static_cast<char>(byte);
             }
-            if (matched != expected.size()) {
-                return false;
-            }
-        } else if (!http_ascii_equals_ignore_case(value, "utf-8")) {
-            return false;
+            value = {decoded.data(), size};
         }
+        // IANA's csUTF8 alias and the common Web encoding label utf8.
+        return http_ascii_equals_ignore_case(value, "utf-8") || http_ascii_equals_ignore_case(value, "csUTF8") || http_ascii_equals_ignore_case(value, "utf8");
+    });
+}
+
+void append_form_component(std::string& out, std::string_view text) {
+    // WHATWG URL §1.3 and §5.2: unlike a URI component, '*' is literal and '~' is escaped.
+    std::size_t start = 0;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const auto byte = static_cast<unsigned char>(text[i]);
+        if (byte == '*' || (byte != '~' && is_uri_unreserved_byte(byte))) {
+            continue;
+        }
+        out.append(text.substr(start, i - start));
+        if (byte == ' ') {
+            out.push_back('+');
+        } else {
+            append_percent_byte(out, byte);
+        }
+        start = i + 1;
     }
-    return true;
+    out.append(text.substr(start));
 }
 
 }  // namespace
@@ -155,13 +134,13 @@ void validate_request_parse_limits_and_status(const model_parse_limits& limits, 
     }
 }
 
-void append_url_encoded_form_pair(std::string& out, std::string_view key, std::string_view value, std::string& scratch) {
+void append_url_encoded_form_pair(std::string& out, std::string_view key, std::string_view value) {
     if (!out.empty()) {
         out.push_back('&');
     }
-    out.append(percent_encode_url_component(key, scratch, {.space_as_plus_ = true}));
+    append_form_component(out, key);
     out.push_back('=');
-    out.append(percent_encode_url_component(value, scratch, {.space_as_plus_ = true}));
+    append_form_component(out, value);
 }
 
 std::optional<std::string_view> form_parse_budget::decode(std::string_view input, form_decode_buffer& buffer) {

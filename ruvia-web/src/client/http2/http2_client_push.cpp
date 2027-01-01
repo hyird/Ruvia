@@ -90,9 +90,12 @@ std::optional<http_client_push> http2_push_inbox::next(const worker_ref& worker)
 void http2_push_inbox::accept(http_client_pool& pool, http_client_connection& connection, http2_push_promise_event&& promise) {
     const auto& config = pool.config();
     const bool https = config.scheme_ == http_scheme::https;
-    if (!config.push_.enabled_ || !connection.alias_route() || pushes_.size() >= config.push_.max_queued_pushes_.value() || active_ >= config.push_.max_concurrent_pushes_.value() || !http_ascii_equals_ignore_case(promise.request_.scheme_, https ? "https" : "http") || !http_authorities_equal(borrowed_text(promise.request_.authority_), borrowed_text(std::string_view(config.authority_)), https ? 443 : 80)) {
+    // RFC 9113 §8.4: an origin mismatch is a stream protocol error,
+    // distinct from declining an otherwise valid push for lack of space.
+    const bool foreign = connection.alias_route() && (!http_ascii_equals_ignore_case(promise.request_.scheme_, https ? "https" : "http") || !http_authorities_equal(borrowed_text(promise.request_.authority_), borrowed_text(std::string_view(config.authority_)), https ? 443 : 80));
+    if (foreign || !connection.alias_route() || !config.push_.enabled_ || pushes_.size() >= config.push_.max_queued_pushes_.value() || active_ >= config.push_.max_concurrent_pushes_.value()) {
         ++rejected_;
-        connection.http2_.submit_reset(promise.promised_stream_id_);
+        connection.http2_.submit_reset(promise.promised_stream_id_, foreign ? http2_error_code::protocol_error : http2_error_code::cancel);
         return;
     }
     bool claimed = false;

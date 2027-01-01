@@ -357,23 +357,22 @@ http1_client_status_line_parse_result_type parse_http1_client_status_line(std::s
         return tl::unexpected(http1_client_response_parse_error::unsupported_http_version);
     }
 
-    // status-line = HTTP-version SP status-code SP [ reason-phrase ]. The
-    // separator after the three digits is mandatory even for an empty phrase.
-    if (status_line.size() < separator + 5 || status_line[separator + 4] != ' ') {
-        return tl::unexpected(http1_client_response_parse_error::invalid_status_code);
-    }
-
-    // RFC 9110 section 15: a received 000..099 or 600..999 is processed as a
-    // 5xx response.
-    const auto parsed_status = http_received_status::try_parse(status_line.substr(separator + 1, 3));
+    // Some peers omit RFC 9112 §4's final SP when the reason is absent.
+    // Keep the three-digit boundary exact even for those responses.
+    status_line.remove_prefix(separator + 1);
+    const auto parsed_status = http_received_status::try_parse(status_line.substr(0, 3));
     if (!parsed_status) {
         return tl::unexpected(http1_client_response_parse_error::invalid_status_code);
     }
 
-    // Unlike a field value, reason-phrase can legitimately begin or end with
-    // SP/HTAB. Validate bytes directly instead of applying OWS trimming rules.
-    if (!is_valid_http_field_value_bytes(status_line.substr(separator + 5))) {
-        return tl::unexpected(http1_client_response_parse_error::invalid_reason_phrase);
+    status_line.remove_prefix(3);
+    if (!status_line.empty()) {
+        if (status_line.front() != ' ') {
+            return tl::unexpected(http1_client_response_parse_error::invalid_status_code);
+        }
+        if (!is_valid_http_field_value_bytes(status_line.substr(1))) {
+            return tl::unexpected(http1_client_response_parse_error::invalid_reason_phrase);
+        }
     }
 
     return http1_client_parsed_status_line{.received_status_ = *parsed_status, .protocol_version_ = version == http1_version_parse_result::http10 ? http_protocol_version::http10 : http_protocol_version::http11};

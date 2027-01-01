@@ -423,6 +423,20 @@ TEST(Ruvia, multipart_nested_media_type_requires_a_distinct_valid_boundary) {
     expect_both_parsers(wire, options, std::array{expected_part{"files", nested, std::nullopt, "MultiPart (files) / mixed; BoUnDaRy (id) = \"Outer\\:child\""}});
 }
 
+TEST(Ruvia, multipart_nested_boundary_compares_the_complete_mime_parameter) {
+    const auto options = make_options("outer");
+    const auto wire = [](std::string_view parameters) {
+        return "--outer\r\nContent-Disposition: form-data; name=files\r\nContent-Type: multipart/mixed; " + std::string(parameters) + "\r\n\r\n--in:ner\r\n\r\ndata\r\n--in:ner--\r\n--outer--\r\n";
+    };
+    constexpr auto sections = R"(boundary*2="n\er"; boundary*1*=; BOUNDARY*0*=us-ascii''in%3A)";
+    const auto type = std::string("multipart/mixed; ") + sections;
+    expect_both_parsers(wire(sections), options, std::array{expected_part{"files", "--in:ner\r\n\r\ndata\r\n--in:ner--", std::nullopt, type}});
+    for (const auto parameters : {"boundary=ok; boundary*0=other", "boundary=ok; boundary*=utf-8''other", "boundary*0=out; boundary*1*=%65r2", "boundary*0=in; boundary*2=ner", "boundary*=us-ascii''inner%20"}) {
+        SCOPED_TRACE(parameters);
+        expect_both_fail(wire(parameters), options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
+    }
+}
+
 TEST(Ruvia, multipart_preserves_nested_payload_and_borrowed_views) {
     constexpr std::string_view nested =
         "--inner\r\nContent-Disposition: attachment; filename=one.txt\r\nContent-Type: text/plain\r\n\r\nfirst\r\n"

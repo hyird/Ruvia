@@ -94,6 +94,27 @@ TEST(Ruvia, http2_push_head_empty_non_http_path_and_owned_metadata) {
     }
 }
 
+TEST(Ruvia, http2_push_allows_bodyless_query_with_its_media_type) {
+    http2_pair peers({.enable_push_ = true});
+    const auto parent = peers.send_request();
+    drain_events(peers.server_);
+    constexpr std::array fields{ruvia::http_header_view{"Content-Type", "text/plain"}};
+    ruvia::http_request_head_view query{.method_ = "QUERY", .authority_ = "example.test", .target_ = "/lookup"};
+    EXPECT_TRUE(rejected_with(peers.server_.submit_push_request(parent, query), ruvia::http_submit_status::invalid_message));
+    query.headers_ = fields;
+    query.content_ = ruvia::http_request_content_plan::known_length(1);
+    EXPECT_TRUE(rejected_with(peers.server_.submit_push_request(parent, query), ruvia::http_submit_status::invalid_message));
+    query.content_ = ruvia::http_request_content_plan::none();
+    ASSERT_TRUE(peers.server_.submit_push_request(parent, query));
+    peers.to_client();
+    const auto log = drain_log(peers.client_);
+    ASSERT_EQ(log.pushes_.size(), 1U);
+    const auto& request = log.pushes_.front().request_;
+    EXPECT_EQ(request.method_, "QUERY");
+    ASSERT_EQ(request.headers_.size(), 1U);
+    EXPECT_EQ(request.headers_[0].value(), "text/plain");
+}
+
 TEST(Ruvia, http2_push_requires_explicit_authority_and_resets_only_the_promise) {
     http2_pair peers({.enable_push_ = true});
     const auto parent = peers.send_request();

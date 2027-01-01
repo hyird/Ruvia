@@ -361,7 +361,7 @@ struct measured_request_head final {
     }
     measured.connect_udp_ = !connect_udp_headers.empty();
     if (measured.connect_udp_) {
-        if (!validate_http_connect_udp_request_to_send(http_protocol_version::http11, {.method_ = "GET", .protocol_ = "connect-udp", .authority_ = origin.host(), .target_ = target, .headers_ = connect_udp_headers}, policy.request_target_policy_)) {
+        if (!validate_http_connect_udp_request_to_send(http_protocol_version::http11, {.method_ = "GET", .protocol_ = "connect-udp", .authority_ = origin.host(), .target_ = target, .headers_ = connect_udp_headers, .field_source_ = field_source}, policy.request_target_policy_)) {
             return tl::unexpected(http1_client_request_prepare_error::invalid_header);
         }
     } else if (!measured.header_facts_.offers_.masque_.empty()) {

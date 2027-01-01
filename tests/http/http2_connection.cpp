@@ -20,6 +20,8 @@
 #include <gtest/gtest.h>
 
 #include "http2_fixture.h"
+#include "ruvia/http_cache.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_response_stream.h"
 #include "support/http2_hpack_fixture.h"
@@ -285,6 +287,40 @@ TEST(Ruvia, http2_public_hpack_table_sync_across_reset_and_table_size_changes) {
         }
         EXPECT_FALSE(peers.server_.connection_error());
     }
+}
+
+TEST(Ruvia, http2_forwarding_preserves_never_index_for_arbitrary_fields) {
+    http2_pair peers;
+    ruvia::test::hpack_decoder decoder;
+    constexpr std::array fields{ruvia::http_header_view{"X-Private", "opaque"}, ruvia::http_header_view{"Accept", "*/*"}};
+    const auto id = peers.client_.submit_request_head({.authority_ = "example.test", .headers_ = fields, .field_source_ = ruvia::http_request_field_source::forwarded});
+    ASSERT_TRUE(id);
+    const auto wire = ruvia::test::drain_output(peers.client_);
+    unsigned seen = 0;
+    ASSERT_EQ(decoder.decode(single_header_block(wire), [&](std::string_view name, std::string_view, bool never_indexed) {
+        EXPECT_TRUE(never_indexed) << name;
+        ++seen;
+        return true;
+    }),
+        ruvia::test::hpack_decode_status::accepted);
+    EXPECT_EQ(seen, 6U);
+    ASSERT_EQ(feed_and_log(peers.server_, wire).log_.sequence_, "RE");
+
+    ruvia::http_response cached;
+    constexpr std::array update{ruvia::http_header_view{"X-Private", "updated"}};
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(ruvia::editable_http_headers(cached), update));
+    ASSERT_EQ(submit_buffered_response(peers.server_, *id, cached), ruvia::http_submit_status::accepted);
+    const auto reply = ruvia::test::drain_output(peers.server_);
+    ruvia::test::hpack_decoder response_decoder;
+    bool protected_value = false;
+    ASSERT_EQ(response_decoder.decode(single_header_block(reply), [&](std::string_view name, std::string_view value, bool never_indexed) {
+        if (name == "x-private" && value == "updated") {
+            protected_value = never_indexed;
+        }
+        return true;
+    }),
+        ruvia::test::hpack_decode_status::accepted);
+    EXPECT_TRUE(protected_value);
 }
 
 TEST(Ruvia, http2_public_connection_compression_keeps_credentials_never_indexed) {

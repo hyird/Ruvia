@@ -465,6 +465,27 @@ TEST(Ruvia, http3_critical_stream_termination_and_transport_feedback) {
     }
 }
 
+TEST(Ruvia, http3_qpack_forwarded_static_match_is_a_never_indexed_literal) {
+    http3_peers peers({.settings_ = {.qpack_max_dtable_capacity_ = 0}});
+    ASSERT_TRUE(peers.exchange_settings());
+    ASSERT_EQ(peers.client_.submit_request_head(0, {.authority_ = "example.test", .field_source_ = ruvia::http_request_field_source::forwarded}), ruvia::http_submit_status::accepted);
+    ruvia::http3_stream_output out;
+    ASSERT_EQ(peers.client_.peek_output(65536, out).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(out.stream_id_, 0U);
+    std::vector<std::byte> bytes;
+    for (std::size_t i = 0; i < out.buffer_count_; ++i) {
+        bytes.insert(bytes.end(), out.buffers_[i].begin(), out.buffers_[i].end());
+    }
+    // Short HEADERS frame, zero Required Insert Count and Delta Base.
+    // :method GET has an exact static match but must still carry N (§4.5.4).
+    ASSERT_GE(bytes.size(), 5U);
+    ASSERT_EQ(bytes[0], std::byte{1});
+    ASSERT_EQ(std::to_integer<unsigned>(bytes[1]), bytes.size() - 2);
+    EXPECT_EQ(bytes[2], std::byte{0});
+    EXPECT_EQ(bytes[3], std::byte{0});
+    EXPECT_EQ(std::to_integer<unsigned>(bytes[4]) & 0xf0U, 0x70U);
+}
+
 TEST(Ruvia, http3_qpack_zero_maximum_allows_encoder_stream_but_not_capacity_updates) {
     for (const bool server : {false, true}) {
         for (const bool split : {false, true}) {

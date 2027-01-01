@@ -431,6 +431,13 @@ private:
     json_node_kind empty_kind_{json_node_kind::null};
 };
 
+// RFC 8259 §8.1 permits ignoring one UTF-8 BOM at the document boundary.
+// It is neither JSON whitespace nor part of a token that can be sent again.
+[[nodiscard]] constexpr std::string_view json_document_text(std::string_view body) noexcept {
+    constexpr std::string_view bom = "\xEF\xBB\xBF";
+    return body.starts_with(bom) ? body.substr(bom.size()) : body;
+}
+
 class json_token_storage final {
 public:
     explicit json_token_storage(std::string_view default_token) noexcept :
@@ -736,7 +743,7 @@ public:
     [[nodiscard]] static tl::expected<basic_json_token, model_parse_error> parse(borrowed_text body RUVIA_LIFETIMEBOUND, json_parse_options options = {})
         requires borrowed
     {
-        return parsed_token(detail::json_token_storage::parse_borrowed(body.view(), sizeof(basic_json_token), options, object_only, invalid_message));
+        return parsed_token(detail::json_token_storage::parse_borrowed(detail::json_document_text(body.view()), sizeof(basic_json_token), options, object_only, invalid_message));
     }
 
     [[nodiscard]] static tl::expected<basic_json_token, model_parse_error> parse(std::string_view body, json_parse_options options = {})
@@ -1494,6 +1501,9 @@ template <typename t_type, typename input_type>
     }
     using cursor_type = std::conditional_t<std::same_as<input_type, indexed_json_cursor>, const indexed_json_cursor&, std::string_view>;
     cursor_type input = source;
+    if constexpr (std::same_as<cursor_type, std::string_view>) {
+        input = json_document_text(input);
+    }
     bool element_had_issue = false;
     auto value = parse_json_value<t_type>(input, 0, budget, budget.has_issue_sink() ? &element_had_issue : nullptr);
     if constexpr (std::same_as<cursor_type, std::string_view>) {

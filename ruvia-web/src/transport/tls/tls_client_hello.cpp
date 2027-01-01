@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -409,13 +410,13 @@ struct client_hello_extension_sink final {
             if (!detail::parse_tls_server_name_extension(ext_bytes, false, 0U, host_name)) {
                 return false;
             }
-            if (!host_name.empty() && info.server_name_.empty()) {
+            if (!host_name.empty()) {
                 info.server_name_.assign(host_name);
             }
             return true;
         }
         case 0x000aU: {  // supported_groups
-            const auto list = detail::parse_tls_length_prefixed_list(ext_bytes, 2U);
+            const auto list = detail::parse_tls_length_prefixed_list(ext_bytes, 2U, 2U);
             return list && detail::for_each_tls_u16(*list, [&info](std::uint16_t group) {
                 if (!is_tls_grease_value(group)) {
                     info.supported_groups_.push_back(group);
@@ -433,7 +434,7 @@ struct client_hello_extension_sink final {
             return true;
         }
         case 0x000dU: {  // signature_algorithms
-            const auto list = detail::parse_tls_length_prefixed_list(ext_bytes, 2U);
+            const auto list = detail::parse_tls_length_prefixed_list(ext_bytes, 2U, 2U);
             return list && detail::for_each_tls_u16(*list, [&info](std::uint16_t scheme) {
                 if (!is_tls_grease_value(scheme)) {
                     info.signature_algorithms_.push_back(scheme);
@@ -541,6 +542,8 @@ std::optional<tls_client_hello> parse_tls_client_hello(std::span<const std::byte
         .alpn_ = info.alpn_,
         .supported_versions_ = info.supported_versions_,
     };
+    // RFC 9846 §4.3: each wire type occurs at most once, before GREASE filtering.
+    std::bitset<65536> seen_extensions;
     while (cursor < body.size()) {
         std::uint16_t ext_type = 0;
         std::uint16_t ext_len = 0;
@@ -549,6 +552,10 @@ std::optional<tls_client_hello> parse_tls_client_hello(std::span<const std::byte
         }
         const auto ext_bytes = body.subspan(cursor, ext_len);
         cursor += ext_len;
+        if (seen_extensions[ext_type] || (ext_type == 0x0029U && cursor != body.size())) {
+            return std::nullopt;
+        }
+        seen_extensions[ext_type] = true;
 
         if (is_tls_grease_value(ext_type)) {
             continue;

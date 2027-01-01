@@ -282,6 +282,13 @@ TEST(Ruvia, jwt_header_payload_security_non_string_claims_and_size_caps) {
     }
     EXPECT_EQ(verify_sub(signed_token(secret, R"({"alg":"HS256","kid":"k1","B64":false})", ok_pay), verify_options(secret)), "user-1");
 
+    for (const auto* header : {R"({"alg":"HS256","cty":"JWT"})", R"({"alg":"HS256","cty":"Application\/jWt"})", R"({"alg":"HS256","cty":true})"}) {
+        const auto token = signed_token(secret, header, ok_pay);
+        EXPECT_EQ(verify_token(token, verify_options(secret)).error(), jwt_error_code::invalid_header);
+        EXPECT_EQ(decode_unv(token).error(), jwt_error_code::invalid_header);
+    }
+    EXPECT_EQ(verify_sub(signed_token(secret, R"({"alg":"HS256","cty":"application/json"})", ok_pay), verify_options(secret)), "user-1");
+
     const auto b64_pay = wire_base64url(ok_pay);
     EXPECT_EQ(decode_unv("." + b64_pay + ".sig").error(), jwt_error_code::invalid_header);
     EXPECT_EQ(decode_unv("!!!." + b64_pay + ".sig").error(), jwt_error_code::malformed_token);

@@ -44,6 +44,22 @@ TEST(Ruvia, json_value_header_is_self_contained_for_document_parsing_and_extract
     EXPECT_TRUE(obj.get<std::int64_t>("id").take_value() == 42 && obj.get<std::string>("name").take_value() == "ruvia" && (*tags)[0] == "http" && (*tags)[1] == "db" && nested->get<bool>("ok").take_value() == true && nested_wire == R"({"ok":true})" && parse_get<std::uint32_t>("125") == 125U);
 }
 
+TEST(Ruvia, json_document_accepts_one_leading_utf8_bom_without_reemitting_it) {
+    constexpr std::string_view wire = "\xEF\xBB\xBF \t{\"id\":42}\n";
+    const auto view = ruvia::json_object_view::parse(wire);
+    ASSERT_TRUE(view.has_value());
+    EXPECT_EQ(ruvia::to_json(*view), wire.substr(3));
+    EXPECT_EQ(view->get<int>("id").take_value(), 42);
+
+    const auto owned = ruvia::json_value::parse(std::string(wire));
+    ASSERT_TRUE(owned.has_value());
+    EXPECT_EQ(owned->view(), R"({"id":42})");
+    expect_pointer_text(*owned, "/id", "42");
+    for (const auto invalid : {"\xEF\xBB\xBF\xEF\xBB\xBF{}", " \xEF\xBB\xBF{}", "[\xEF\xBB\xBF{}]", "{}\xEF\xBB\xBF"}) {
+        EXPECT_FALSE(ruvia::json_value::parse(invalid).has_value());
+    }
+}
+
 TEST(Ruvia, json_value_from_owns_text_and_indexes_scalars_and_containers) {
     using namespace std::string_view_literals;
     using ruvia::json_value;

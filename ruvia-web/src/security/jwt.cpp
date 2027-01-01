@@ -26,6 +26,7 @@
 #include "ruvia/byte_view.h"
 #include "ruvia/context.h"
 #include "ruvia/crypto.h"
+#include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_status.h"
@@ -287,6 +288,16 @@ struct jwt_parsed_header final {
             }
             key_id.emplace(text);
             return true;
+        }
+        if (name == "cty") {
+            const auto parsed = parse_json_string(value, &decoded_value);
+            if (!parsed) {
+                return false;
+            }
+            // RFC 7519 §7.2 step 8: a nested JWT is not a JSON claims set.
+            // RFC 7515 §4.1.10 permits omitting the application/ prefix.
+            const auto media_type = http_media_type_only(json_string_text(*parsed, decoded_value));
+            return !media_type.empty() && !http_ascii_equals_ignore_case(media_type, "JWT") && !http_ascii_equals_ignore_case(media_type, "application/jwt");
         }
         if (name == "crit" || name == "b64") {
             // No critical extensions are implemented. RFC 7797 section 7
@@ -1163,11 +1174,16 @@ struct jwt_auth_state final {
         if (config_.allow_query_token_ && config_.query_param_name_.empty()) {
             throw std::invalid_argument("JWT query token requires a parameter name");
         }
-        if (!config_.realm_.empty()) {
+        const bool bearer = http_ascii_equals_ignore_case(config_.scheme_, "Bearer");
+        if (bearer || !config_.realm_.empty()) {
             if (!is_valid_http_header_value(config_.realm_) || config_.realm_.find_first_of("\"\\") != std::string::npos) {
                 throw std::invalid_argument("invalid JWT authentication realm");
             }
             challenge_.append(" realm=\"").append(config_.realm_).push_back('"');
+        }
+        if (bearer) {
+            invalid_token_challenge_ = challenge_ + ", error=\"invalid_token\"";
+            invalid_request_challenge_ = challenge_ + ", error=\"invalid_request\"";
         }
         audiences_.reserve(config_.audiences_.size());
         for (const auto& aud : config_.audiences_) {
@@ -1200,30 +1216,40 @@ struct jwt_auth_state final {
     jwt_auth_state(const jwt_auth_state&) = delete;
     jwt_auth_state& operator=(const jwt_auth_state&) = delete;
 
-    [[nodiscard]] std::optional<std::string_view> token(const context& c) const {
+    [[nodiscard]] tl::expected<std::string_view, jwt_auth_failure> token(const context& c) const {
         const auto request = c.request();
         const auto header = request.unique_header(config_.header_name_);
         if (header.status_ == unique_lookup_status::repeated) {
-            return std::nullopt;
+            return tl::unexpected(jwt_auth_failure::invalid_request);
         }
         if (config_.allow_query_token_) {
             const auto query = request.unique_query(config_.query_param_name_);
             if (query.status_ == unique_lookup_status::repeated) {
-                return std::nullopt;
+                return tl::unexpected(jwt_auth_failure::invalid_request);
             }
             if (query.status_ == unique_lookup_status::found) {
                 if (header.status_ == unique_lookup_status::found || query.value_.empty()) {
-                    return std::nullopt;
+                    return tl::unexpected(jwt_auth_failure::invalid_request);
                 }
                 return query.value_;
             }
         }
-        return header.status_ == unique_lookup_status::found ? extract_auth_token(header.value_, config_.scheme_) : std::nullopt;
+        if (header.status_ == unique_lookup_status::found) {
+            if (const auto value = extract_auth_token(header.value_, config_.scheme_)) {
+                return *value;
+            }
+            if (http_ascii_equals_ignore_case(header.value_.substr(0, header.value_.find_first_of(" \t")), config_.scheme_)) {
+                return tl::unexpected(jwt_auth_failure::invalid_token);
+            }
+        }
+        return tl::unexpected(jwt_auth_failure::missing);
     }
 
     jwt_auth_config config_;
     std::vector<borrowed_text> audiences_;
     std::string challenge_;
+    std::string invalid_token_challenge_;
+    std::string invalid_request_challenge_;
     jwt_verify_options options_;
     jwt_verification_plan plan_;
 };
@@ -1232,19 +1258,34 @@ std::shared_ptr<const jwt_auth_state> prepare_jwt_auth(jwt_auth_config config) {
     return std::make_shared<const jwt_auth_state>(std::move(config));
 }
 
-verified_jwt verify_jwt_request(const jwt_auth_state& state, const context& c) {
+jwt_auth_result verify_jwt_request(const jwt_auth_state& state, const context& c) {
     const auto token = state.token(c);
     if (!token) {
-        return tl::unexpected(jwt_error(jwt_error_code::malformed_token));
+        return tl::unexpected(token.error());
     }
     auto options = state.options_;
     options.token_ = *token;
-    return verify_jwt_internal(options, state.plan_);
+    auto verified = verify_jwt_internal(options, state.plan_);
+    if (!verified) {
+        return tl::unexpected(jwt_auth_failure::invalid_token);
+    }
+    return std::move(*verified);
 }
 
-task<void> reject_jwt_request(const jwt_auth_state& state, context& c, const jwt_error&) {
-    const std::array<http_header_view, 1> headers{http_header_view{"WWW-Authenticate", state.challenge_}};
-    co_await c.response().respond_error(http_error_view{.status_ = http_status::unauthorized, .code_ = "unauthorized", .message_ = "missing, invalid or expired token"}, response_options{.headers_ = headers});
+task<void> reject_jwt_request(const jwt_auth_state& state, context& c, jwt_auth_failure failure) {
+    // RFC 6750 §§3–3.1 applies only to Bearer, not custom schemes.
+    std::string_view challenge = state.challenge_;
+    const bool bad_request = failure == jwt_auth_failure::invalid_request && !state.invalid_request_challenge_.empty();
+    if (bad_request) {
+        challenge = state.invalid_request_challenge_;
+    } else if (failure == jwt_auth_failure::invalid_token && !state.invalid_token_challenge_.empty()) {
+        challenge = state.invalid_token_challenge_;
+    }
+    const std::array<http_header_view, 1> headers{http_header_view{"WWW-Authenticate", challenge}};
+    const auto error = bad_request
+        ? http_error_view{.status_ = http_status::bad_request, .code_ = "invalid_request", .message_ = "invalid token request"}
+        : http_error_view{.status_ = http_status::unauthorized, .code_ = "unauthorized", .message_ = "missing, invalid or expired token"};
+    co_await c.response().respond_error(error, response_options{.headers_ = headers});
 }
 
 namespace {

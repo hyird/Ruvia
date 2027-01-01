@@ -316,16 +316,16 @@ TEST(Ruvia, model_binding_json_patch_compressed_strict_media_types_and_grouped_r
     expect_ok(app.dispatch(f_req.form("name=A%6C&unknown=%00%26%3D%FF")), R"({"name":"Al"})");
 
     // Structured JSON / form media types & custom 422 validation status.
-    for (const auto* t : {"application/json", "application/json; charset=utf-8", R"(application/merge-patch+json; charset="UTF-8")", "application/vnd.api+json"}) {
+    for (const auto* t : {"application/json", "application/json; charset=utf-8", R"(application/merge-patch+json; charset="UTF-8")", "application/vnd.api+json", "application/json;charset=CsUtF8", R"(application/json; x=";charset=latin1"; charset="utf\8")"}) {
         EXPECT_TRUE(ruvia::is_json_media_type(t)) << t;
     }
     for (const auto* t : {"application/+json", "text/plain+json", "application/json; charset=iso-8859-1"}) {
         EXPECT_FALSE(ruvia::is_json_media_type(t)) << t;
     }
-    for (const auto* t : {"application/x-www-form-urlencoded", "application/x-www-form-urlencoded; charset=UTF-8", R"(application/x-www-form-urlencoded; charset="\u\t\f\-8")"}) {
+    for (const auto* t : {"application/x-www-form-urlencoded", "application/x-www-form-urlencoded; charset=UTF-8", R"(application/x-www-form-urlencoded; charset="\u\t\f\-8")", R"(application/x-www-form-urlencoded; charset="cs\UTF8")", "application/x-www-form-urlencoded;charset=utf8"}) {
         EXPECT_TRUE(ruvia::is_form_urlencoded_media_type(t)) << t;
     }
-    for (const auto* t : {R"(application/x-www-form-urlencoded; charset="\l\a\t\i\n1")", "application/x-www-form-urlencoded; charset=latin1"}) {
+    for (const auto* t : {R"(application/x-www-form-urlencoded; charset="\l\a\t\i\n1")", "application/x-www-form-urlencoded; charset=latin1", R"(application/x-www-form-urlencoded; charset="csUTF8x")"}) {
         EXPECT_FALSE(ruvia::is_form_urlencoded_media_type(t)) << t;
     }
     constexpr auto mp = "application/merge-patch+json", valid_u8 = R"({"title":"你好","tags":["x"]})";

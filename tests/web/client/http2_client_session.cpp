@@ -551,6 +551,40 @@ TEST(Ruvia, http2_websocket_selects_upgrade_only_before_extended_connect_submiss
     SSL_CTX_set_alpn_select_cb(identity.context_.native_handle(), nullptr, nullptr);
 }
 
+TEST(Ruvia, http2_client_resets_foreign_push_with_protocol_error_only_on_promised_stream) {
+    std::optional<ruvia::http2_error_code> reset;
+    run_h2(
+        [&](scripted_origin& origin) -> asio::awaitable<void> {
+        tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
+        auto parent = co_await peer.next_request();
+        const auto promise = peer.connection().submit_push_request(parent.stream_id(), {.scheme_ = "http", .authority_ = "foreign.invalid", .target_ = "/other"});
+        if (!promise) {
+            throw std::runtime_error("scripted push rejected");
+        }
+        const auto receive = [&](const ruvia::http2_event& event) {
+            if (const auto* close = event.stream_closed(); close && close->stream_id() == promise->stream_id() && close->source() == ruvia::http_stream_close_source::peer) {
+                reset = close->error();
+            }
+        };
+        while (!reset) {
+            if (!co_await peer.read(receive)) {
+                throw std::runtime_error("client disconnected before resetting foreign push");
+            }
+        }
+        peer.respond(std::move(parent), "parent");
+        co_await peer.read_until_end();
+    },
+        [](ruvia::http_client_config& cfg) {
+        cfg.push_.enabled_ = true;
+    },
+        [](ruvia::http_client& client, scripted_origin&) -> ruvia::task<void> {
+        auto response = unwrap_client(co_await client.executor().get("/parent").send());
+        EXPECT_EQ(response_text(unwrap_client(co_await response.bytes())), "parent");
+        EXPECT_FALSE(client.executor().next_push());
+    });
+    EXPECT_EQ(reset, ruvia::http2_error_code::protocol_error);
+}
+
 TEST(Ruvia, http2_client_distinguishes_bodyless_requests_from_zero_length_and_streamed_uploads) {
     run_h2(
         [](scripted_origin& origin) -> asio::awaitable<void> {

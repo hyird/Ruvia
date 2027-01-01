@@ -148,9 +148,14 @@ private:
     };
 
     [[nodiscard]] static task<void> authenticate(std::shared_ptr<const typed_state> state, context& c, next& next_value) {
-        auto verified = detail::parse_jwt_claims<claims_type>(detail::verify_jwt_request(*state->auth_, c), state->parse_options_);
+        auto authenticated = detail::verify_jwt_request(*state->auth_, c);
+        if (!authenticated) {
+            co_await detail::reject_jwt_request(*state->auth_, c, authenticated.error());
+            co_return;
+        }
+        auto verified = detail::parse_jwt_claims<claims_type>(std::move(*authenticated), state->parse_options_);
         if (!verified) {
-            co_await detail::reject_jwt_request(*state->auth_, c, verified.error());
+            co_await detail::reject_jwt_request(*state->auth_, c, detail::jwt_auth_failure::invalid_token);
             co_return;
         }
         const auto claims_binding = c.state().bind(*verified);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -55,18 +56,15 @@ template <typename callback_type>
 // When `strict_single_host` is true (server handshake binding), requires
 // exactly one non-empty host_name entry within `max_host_name_length` bytes.
 // Otherwise (ClientHello fingerprinting), validates every entry and yields
-// the first host_name entry if present.
+// the unique host_name entry if present.
 [[nodiscard]] inline bool parse_tls_server_name_extension(std::span<const std::byte> ext_data, bool strict_single_host, std::size_t max_host_name_length, std::string_view& host_name_out) noexcept {
     host_name_out = {};
-    const auto list = parse_tls_length_prefixed_list(ext_data, 2U);
+    const auto list = parse_tls_length_prefixed_list(ext_data, 2U, 1U);
     if (!list) {
         return false;
     }
-    if (strict_single_host && list->empty()) {
-        return false;
-    }
     std::size_t pos = 0;
-    std::size_t entry_count = 0;
+    std::bitset<256> seen;
     while (pos < list->size()) {
         if (pos + 3U > list->size()) {
             return false;
@@ -77,18 +75,16 @@ template <typename callback_type>
         if (name_len == 0U || pos + name_len > list->size()) {
             return false;
         }
-        ++entry_count;
-        if (strict_single_host) {
-            if (entry_count > 1U || name_type != 0U || name_len > max_host_name_length) {
-                return false;
-            }
-            host_name_out = std::string_view(reinterpret_cast<const char*>(list->data() + pos), name_len);
-        } else if (name_type == 0U && host_name_out.empty()) {
+        if (seen[name_type] || (strict_single_host && (name_type != 0U || name_len > max_host_name_length))) {
+            return false;
+        }
+        seen[name_type] = true;
+        if (name_type == 0U) {
             host_name_out = std::string_view(reinterpret_cast<const char*>(list->data() + pos), name_len);
         }
         pos += name_len;
     }
-    return !strict_single_host || entry_count == 1U;
+    return true;
 }
 
 }  // namespace ruvia::detail

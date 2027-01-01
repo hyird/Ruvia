@@ -351,6 +351,34 @@ TEST(Ruvia, http_connect_udp_handshake_authority_and_field_matrix) {
     ASSERT_TRUE(h10_p.parse("GET /.well-known/masque/udp/192.0.2.1/443/ HTTP/1.0\r\nHost: example.test\r\nUpgrade: connect-udp\r\n\r\n").holds<decode_complete>() && !is_http_connect_udp_upgrade_request(h10_p.request()));
 }
 
+TEST(Ruvia, http_connect_udp_sender_checks_field_source_and_upgrade_intent) {
+    using enum http_protocol_version;
+    constexpr http_header_view capsule{"Capsule-Protocol", "?1"};
+    constexpr http_header_view host{"Host", "example.test"};
+    constexpr http_header_view upgrade{"Upgrade", "connect-udp"};
+    constexpr http_header_view connection{"Connection", "Upgrade"};
+    constexpr http_header_view condition{"If-Range", "\"v1\""};
+    constexpr http_header_view h1[]{host, connection, upgrade, capsule, condition};
+    constexpr http_header_view binary[]{capsule, condition};
+    for (const auto version : {http11, http2, http3}) {
+        const bool legacy = version == http11;
+        http_request_head_view request{.method_ = legacy ? "GET" : "CONNECT", .protocol_ = "connect-udp", .authority_ = "example.test", .headers_ = legacy ? std::span<const http_header_view>(h1) : std::span<const http_header_view>(binary)};
+        // RFC 9110 §13.1.5: do not generate If-Range without Range;
+        // recipients ignore it and intermediaries can preserve it.
+        EXPECT_TRUE(validate_http_connect_udp_request(version, request));
+        EXPECT_EQ(validate_http_connect_udp_request_to_send(version, request), tl::unexpected(http_connect_udp_error::invalid_request));
+        request.field_source_ = http_request_field_source::forwarded;
+        EXPECT_TRUE(validate_http_connect_udp_request_to_send(version, request));
+    }
+
+    constexpr http_header_view closing[]{host, connection, upgrade, capsule, {"Connection", "close"}};
+    EXPECT_EQ(validate_http_connect_udp_request_to_send(http11, {.authority_ = "example.test", .headers_ = closing}), tl::unexpected(http_connect_udp_error::invalid_request));
+    constexpr http_header_view valid[]{host, connection, upgrade, capsule};
+    EXPECT_EQ(validate_http_connect_udp_request_to_send(http11, {.protocol_ = "websocket", .authority_ = "example.test", .headers_ = valid}), tl::unexpected(http_connect_udp_error::invalid_request));
+    constexpr http_header_view repeated[]{capsule, {"Origin", "https://app.example"}, {"origin", "null"}};
+    EXPECT_EQ(validate_http_connect_udp_request_to_send(http2, {.method_ = "CONNECT", .protocol_ = "connect-udp", .authority_ = "example.test", .headers_ = repeated}), tl::unexpected(http_connect_udp_error::invalid_request));
+}
+
 TEST(Ruvia, http_connect_udp_request_and_response_preparation) {
     using enum http_protocol_version;
     http_response h1_r, h2_r, h2_p, body_r;

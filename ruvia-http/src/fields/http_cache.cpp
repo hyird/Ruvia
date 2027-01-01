@@ -154,8 +154,26 @@ public:
     void preserve_directives(std::string_view field_value) {
         detail::visit_http_list_line(field_value, quoted_, [this](std::string_view token, bool continued) {
             if (!continued) {
-                const auto name = http_trim_ows(token.substr(0, token.find('=')));
+                const auto eq = token.find('=');
+                const auto name = http_trim_ows(token.substr(0, eq));
                 preserve_ = !name.empty() && !http_ascii_equals_ignore_case(name, "max-age");
+                // A rewritten response is generated locally. Keep recognized
+                // values in sender form even when the peer used the alternate
+                // spelling permitted on receipt (RFC 9111 §5.2).
+                if (eq == name.size() && !quoted_) {
+                    const auto arg = token.substr(eq + 1);
+                    if ((http_ascii_equals_ignore_case(name, "private") || http_ascii_equals_ignore_case(name, "no-cache")) && is_valid_http_header_name(arg)) {
+                        text_.append_quoted_token(token.substr(0, eq + 1), arg);
+                        return true;
+                    }
+                    if (arg.starts_with('"') && (http_ascii_equals_ignore_case(name, "s-maxage") || http_ascii_equals_ignore_case(name, "stale-if-error") || http_ascii_equals_ignore_case(name, "stale-while-revalidate"))) {
+                        if (const auto seconds = parse_delta_seconds(arg)) {
+                            std::array<char, max_decimal_size> digits;
+                            text_.append_member(token.substr(0, eq + 1), format_decimal(digits, *seconds));
+                            return true;
+                        }
+                    }
+                }
             }
             if (preserve_) {
                 text_.append_member(token);

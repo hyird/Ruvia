@@ -499,12 +499,35 @@ TEST(Ruvia, JwtAuthMiddlewareTypedClaimsAndRejection) {
     // Invalid token -> 401.
     const auto invalid = app.dispatch(ruvia::test_request::get("/protected").set_header("Authorization", "Bearer invalid.jwt.token"));
     EXPECT_EQ(invalid.status(), ruvia::http_status::unauthorized);
+    EXPECT_EQ(invalid.header("WWW-Authenticate"), "Bearer realm=\"api\", error=\"invalid_token\"");
 
     // Repeated Authorization headers -> fail-closed 400 at HTTP parser boundary.
     const auto repeated = app.dispatch(ruvia::test_request::get("/protected")
             .append_header("Authorization", "Bearer " + token)
             .append_header("Authorization", "Bearer " + token));
     EXPECT_EQ(repeated.status(), ruvia::http_status::bad_request);
+}
+
+TEST(Ruvia, JwtAuthBearerDistinguishesMissingInvalidAndAmbiguousCredentials) {
+    ruvia::jwt_auth_config config;
+    config.keys_.push_back(ruvia::jwt_verification_key::hs256(std::string(32, 's')));
+    config.allow_query_token_ = true;
+    ruvia::test_app app;
+    app.routes(jwt_test_routes);
+    app.use(ruvia::jwt_auth_middleware<>(std::move(config)));
+
+    const auto missing = app.dispatch(ruvia::test_request::get("/subject").set_header("Authorization", "Basic YTpi"));
+    EXPECT_EQ(missing.status(), ruvia::http_status::unauthorized);
+    EXPECT_EQ(missing.header("WWW-Authenticate"), "Bearer realm=\"\"");
+    const auto invalid = app.dispatch(ruvia::test_request::get("/subject?access_token=invalid"));
+    EXPECT_EQ(invalid.status(), ruvia::http_status::unauthorized);
+    EXPECT_EQ(invalid.header("WWW-Authenticate"), "Bearer realm=\"\", error=\"invalid_token\"");
+    const auto both = app.dispatch(ruvia::test_request::get("/subject?access_token=one").set_header("Authorization", "Bearer two"));
+    EXPECT_EQ(both.status(), ruvia::http_status::bad_request);
+    EXPECT_EQ(both.header("WWW-Authenticate"), "Bearer realm=\"\", error=\"invalid_request\"");
+    const auto repeated = app.dispatch(ruvia::test_request::get("/subject?access_token=one&access_token=two"));
+    EXPECT_EQ(repeated.status(), ruvia::http_status::bad_request);
+    EXPECT_EQ(repeated.header("WWW-Authenticate"), "Bearer realm=\"\", error=\"invalid_request\"");
 }
 
 TEST(Ruvia, JwtAuthCustomSchemeAndQueryRequireOneSource) {

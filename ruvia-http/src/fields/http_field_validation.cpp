@@ -458,8 +458,10 @@ enum class uri_field { location,
 // RFC 9111 §§5.2.2.4, 5.2.2.7: check #field-name after unescaping,
 // without imposing the recipient's storage limits on generated names.
 [[nodiscard]] bool valid_cache_field_names(std::string_view arg) noexcept {
+    // Generate quoted-string even for one name. The cache reader still
+    // accepts a single token for interoperability (§5.2).
     if (!arg.starts_with('"')) {
-        return is_valid_http_header_name(arg);
+        return false;
     }
     http_quoted_string_cursor cursor(arg);
     unsigned char byte = 0;
@@ -491,6 +493,7 @@ enum class cache_message {
 enum class cache_argument { flag,
     delta_seconds,
     field_names,
+    wrong_direction,
     extension };
 
 [[nodiscard]] cache_argument cache_directive_argument(std::string_view name, cache_message message) noexcept {
@@ -500,15 +503,31 @@ enum class cache_argument { flag,
     };
     // RFC 9111 §5.2 and RFC 5861 §§3–4: delta-seconds is 1*DIGIT,
     // not a quoted-string. Only max-stale may omit the number.
-    if (is("max-age") || is("stale-if-error") || (request ? is("min-fresh") || is("max-stale") : is("s-maxage") || is("stale-while-revalidate"))) {
+    if (is("max-age") || is("stale-if-error")) {
         return cache_argument::delta_seconds;
     }
-    if (!request && (is("private") || is("no-cache"))) {
-        return cache_argument::field_names;
-    }
-    if (is("no-store") || is("no-transform") || is("immutable") ||
-        (request ? is("no-cache") || is("only-if-cached") : is("public") || is("must-revalidate") || is("must-understand") || is("proxy-revalidate"))) {
+    if (is("no-store") || is("no-transform")) {
         return cache_argument::flag;
+    }
+    if (is("no-cache")) {
+        return request ? cache_argument::flag : cache_argument::field_names;
+    }
+    // A known directive for the other direction is not an extension
+    // (RFC 9110 §2.2, RFC 9111 §§5.2.1–2). Forwarded lines bypass this.
+    if (is("min-fresh") || is("max-stale")) {
+        return request ? cache_argument::delta_seconds : cache_argument::wrong_direction;
+    }
+    if (is("only-if-cached")) {
+        return request ? cache_argument::flag : cache_argument::wrong_direction;
+    }
+    if (is("s-maxage") || is("stale-while-revalidate")) {
+        return request ? cache_argument::wrong_direction : cache_argument::delta_seconds;
+    }
+    if (is("private")) {
+        return request ? cache_argument::wrong_direction : cache_argument::field_names;
+    }
+    if (is("public") || is("immutable") || is("must-revalidate") || is("must-understand") || is("proxy-revalidate")) {
+        return request ? cache_argument::wrong_direction : cache_argument::flag;
     }
     return cache_argument::extension;
 }
@@ -521,7 +540,7 @@ enum class cache_argument { flag,
     const auto name = member.substr(0, size);
     const auto type = cache_directive_argument(name, message);
     if (size == member.size()) {
-        return type != cache_argument::delta_seconds || http_ascii_equals_ignore_case(name, "max-stale");
+        return type != cache_argument::wrong_direction && (type != cache_argument::delta_seconds || http_ascii_equals_ignore_case(name, "max-stale"));
     }
     const auto arg = member.substr(size + 1);
     switch (type) {
@@ -530,6 +549,7 @@ enum class cache_argument { flag,
         case cache_argument::field_names:
             return valid_cache_field_names(arg);
         case cache_argument::flag:
+        case cache_argument::wrong_direction:
             return false;
         case cache_argument::extension:
             return is_http_token_or_quoted_string(arg);
@@ -553,6 +573,8 @@ enum class cache_argument { flag,
             [[fallthrough]];
         case cache_argument::flag:
             return item.boolean() == true;
+        case cache_argument::wrong_direction:
+            return false;
         case cache_argument::extension:
             return item.boolean() == true || item.kind_ == type::string || item.kind_ == type::integer || item.kind_ == type::decimal ||
                 (item.kind_ == type::token && is_valid_http_header_name(item.text()));
@@ -614,7 +636,7 @@ enum class cache_argument { flag,
     }
     return http_visit_list_members(value, http_field_list_role::sender, [kind](std::string_view member) noexcept {
         if (kind == http_field_kind::accept) {
-            return parse_http_media_range(member) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
+            return valid_http_media_type(member, http_media_type_use::generated_accept) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
         }
         const auto [range, suffix] = split_http_field_parameters(member);
         const bool valid = kind == http_field_kind::accept_language ? valid_basic_language_range(range) : is_valid_http_header_name(range);

@@ -1032,6 +1032,28 @@ TEST(Ruvia, generated_integrity_fields_require_byte_sequences_in_headers_and_tra
     EXPECT_EQ(validate_http_response_trailers(received, http_field_list_role::recipient).fields()[0].value(), received[0].value());
 }
 
+TEST(Ruvia, accept_weights_are_generated_last_but_received_in_any_position) {
+    constexpr std::string_view ordered = R"(text/*;profile="a;q=0";Q=0.5, */*;q=0.1)";
+    constexpr std::string_view reordered = R"(text/*;Q=0.5;profile="a;q=0", */*;q=0.1)";
+    EXPECT_TRUE(is_valid_http_request_application_field("Accept", ordered));
+    EXPECT_TRUE(is_valid_http_response_field("Accept", ordered));
+    EXPECT_FALSE(is_valid_http_request_application_field("Accept", reordered));
+    EXPECT_FALSE(is_valid_http_response_field("Accept", reordered));
+    EXPECT_FALSE(is_valid_http_response_field("Accept", "text/plain;q=0.5;"));
+
+    http_accept_match matching;
+    matching.update_media_type(reordered, R"(text/plain;profile="a;q=0")");
+    EXPECT_EQ(matching.quality(), 500);
+    http_accept_match other;
+    other.update_media_type(reordered, "text/plain");
+    EXPECT_EQ(other.quality(), 100);
+
+    // RFC 9110 §12.5.1, Table 5 (verified erratum 7138).
+    http_accept_match html;
+    html.update_media_type("text/*;q=0.3, text/plain;q=0.7, text/plain;format=flowed, text/plain;format=fixed;q=0.4, */*;q=0.5", "text/html;level=3");
+    EXPECT_EQ(html.quality(), 300);
+}
+
 TEST(Ruvia, outbound_negotiation_and_preconditions_validate_single_field_grammar) {
     for (const auto& field : {http_header_view{"Accept", ""}, {"Accept", R"(text/plain;profile="a,b";q=0.125, */*;q=0)"}, {"Accept-Encoding", ""}, {"Accept-Encoding", "gzip; Q=1., br, *;q=0"}, {"If-Match", ""}, {"If-None-Match", "*"}, {"If-Match", R"("a,b\", W/"v2")"}, {"If-Range", R"("v1")"}, {"If-Range", "Sat, 31 Dec 2016 23:59:60 GMT"}, {"If-Modified-Since", "Sun, 06 Nov 1994 08:49:37 GMT"}, {"If-Unmodified-Since", "Thu, 01 Jan 1970 00:00:00 GMT"}}) {
         EXPECT_TRUE(is_valid_http_request_application_field(field.name(), field.value())) << field.name() << ": " << field.value();

@@ -148,9 +148,26 @@ TEST(RuviaHttpPublicApi, cache_control_generation_checks_directive_arguments_by_
     for (const auto value : {"no-cache=ETag", "only-if-cached=0", "min-fresh", R"(max-stale="1")", "max-stale="}) {
         EXPECT_FALSE(ruvia::is_valid_http_request_application_field("Cache-Control", value)) << value;
     }
-    EXPECT_TRUE(ruvia::is_valid_http_response_field("Cache-Control", R"(s-maxage=60, private="Set-Cookie\, X-\Key", no-cache=ETag)"));
+    EXPECT_TRUE(ruvia::is_valid_http_response_field("Cache-Control", R"(s-maxage=60, private="Set-Cookie\, X-\Key", no-cache="ETag")"));
+    EXPECT_FALSE(ruvia::is_valid_http_response_field("Cache-Control", "private=Set-Cookie"));
+    EXPECT_FALSE(ruvia::is_valid_http_response_field("Cache-Control", "no-cache=ETag"));
     for (const auto value : {"s-maxage=1.5", R"(S-MAXAGE="3")", "public=1", "immutable=true", "must-understand=yes", "stale-while-revalidate", R"(private="X, ,Y")", R"(no-cache="Bad Name")", R"(private="X,")"}) {
         EXPECT_FALSE(ruvia::is_valid_http_response_field("Cache-Control", value)) << value;
+    }
+}
+
+TEST(RuviaHttpPublicApi, generated_cache_directives_cannot_switch_message_direction) {
+    for (const auto value : {"max-stale", "max-stale=5", "min-fresh=10", "only-if-cached"}) {
+        SCOPED_TRACE(value);
+        EXPECT_TRUE(ruvia::is_valid_http_request_application_field("Cache-Control", value));
+        EXPECT_FALSE(ruvia::is_valid_http_response_field("Cache-Control", value));
+        EXPECT_FALSE(ruvia::is_valid_http_response_field("CDN-Cache-Control", value));
+    }
+    for (const auto value : {"private", "public", "immutable", "s-maxage=5", "stale-while-revalidate=10", "must-revalidate", "must-understand", "proxy-revalidate"}) {
+        SCOPED_TRACE(value);
+        EXPECT_FALSE(ruvia::is_valid_http_request_application_field("Cache-Control", value));
+        EXPECT_TRUE(ruvia::is_valid_http_response_field("Cache-Control", value));
+        EXPECT_TRUE(ruvia::is_valid_http_response_field("CDN-Cache-Control", value));
     }
 }
 
@@ -626,6 +643,15 @@ TEST(RuviaHttpPublicApi, vary_accept_distinguishes_quoted_weights_and_folds_quot
         EXPECT_FALSE(ruvia::http_vary_requests_match(vary, split, different)) << value;
         EXPECT_NE(ruvia::format_http_vary_cache_key(vary, split), ruvia::format_http_vary_cache_key(vary, different)) << value;
     }
+}
+
+TEST(RuviaHttpPublicApi, rewritten_cache_control_preserves_received_policy_in_sender_form) {
+    std::vector<http_header> fields{{"Cache-Control", R"(Private=Set-Cookie, no-cache=ETag, s-maxage="1\20", max-age="10")"}, {"Cache-Control", R"(stale-if-error="45", stale-while-revalidate="30", ext="private=X, s-maxage=5")"}};
+    ruvia::rewrite_http_response_cache_max_age(fields, 60);
+    ASSERT_EQ(fields.size(), 1U);
+    const auto value = fields.front().value();
+    EXPECT_TRUE(ruvia::is_valid_http_response_field("Cache-Control", value));
+    EXPECT_EQ(value, R"(Private="Set-Cookie", no-cache="ETag", s-maxage=120, stale-if-error=45, stale-while-revalidate=30, ext="private=X, s-maxage=5", max-age=60)");
 }
 
 TEST(RuviaHttpPublicApi, browser_ttl_max_age_rewriting_removal_and_304_sanitization) {

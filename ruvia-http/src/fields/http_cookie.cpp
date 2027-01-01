@@ -421,18 +421,33 @@ namespace {
     return http_trim_ows(member.substr(0, member.find('=')));
 }
 
-[[nodiscard]] bool valid_generated_attribute(std::string_view name, std::string_view member) noexcept {
+struct generated_cookie_attributes final {
+    std::string_view path_;
+    std::string_view domain_;
+    bool secure_{false};
+    bool requires_secure_{false};
+};
+
+[[nodiscard]] bool valid_generated_attribute(std::string_view name, std::string_view member, generated_cookie_attributes& attributes) noexcept {
     if (member.empty() || member.back() == ' ' || !detail::is_valid_cookie_attribute(member)) {
         return false;
     }
     // BWS around '=' is forbidden for the standard attributes. In an
     // extension-av the same spaces are ordinary interior av-octets.
+    if (member.size() > detail::max_cookie_attribute_value_bytes) {
+        const auto equals = member.find('=');
+        if (equals != std::string_view::npos && http_trim_ows(member.substr(equals + 1)).size() > detail::max_cookie_attribute_value_bytes) {
+            return false;
+        }
+    }
     const bool assigned = name.size() < member.size() && member[name.size()] == '=';
     const auto argument = assigned ? member.substr(name.size() + 1) : std::string_view{};
     if (http_ascii_equals_ignore_case(name, "Path")) {
+        attributes.path_ = argument;
         return assigned && !argument.starts_with(' ');
     }
     if (http_ascii_equals_ignore_case(name, "Domain")) {
+        attributes.domain_ = argument;
         return !argument.empty() && detail::is_valid_cookie_domain(argument);
     }
     if (http_ascii_equals_ignore_case(name, "Expires")) {
@@ -442,9 +457,19 @@ namespace {
         return !argument.starts_with('0') && parse_saturating_decimal(argument).has_value();
     }
     if (http_ascii_equals_ignore_case(name, "SameSite")) {
-        return parse_cookie_same_site(argument).has_value();
+        const auto same_site = parse_cookie_same_site(argument);
+        attributes.requires_secure_ |= same_site == cookie_same_site::none;
+        return same_site.has_value();
     }
-    if (http_ascii_equals_ignore_case(name, "Secure") || http_ascii_equals_ignore_case(name, "HttpOnly")) {
+    if (http_ascii_equals_ignore_case(name, "Secure")) {
+        attributes.secure_ = true;
+        return name.size() == member.size();
+    }
+    if (http_ascii_equals_ignore_case(name, "Partitioned")) {
+        attributes.requires_secure_ = true;
+        return name.size() == member.size();
+    }
+    if (http_ascii_equals_ignore_case(name, "HttpOnly")) {
         return name.size() == member.size();
     }
     return true;  // extension-av
@@ -631,12 +656,13 @@ std::optional<std::chrono::system_clock::time_point> parse_cookie_date(std::stri
 bool detail::valid_generated_set_cookie(std::string_view value) noexcept {
     const auto pair = value.substr(0, value.find(';'));
     const auto equals = pair.find('=');
-    if (equals == std::string_view::npos || !is_valid_http_header_name(pair.substr(0, equals)) || !is_valid_cookie_value(pair.substr(equals + 1))) {
+    if (equals == std::string_view::npos || pair.size() - 1 > max_cookie_name_value_bytes || !is_valid_http_header_name(pair.substr(0, equals)) || !is_valid_cookie_value(pair.substr(equals + 1))) {
         return false;
     }
 
     // Reject duplicate attribute names, including extensions. Rescan earlier
     // names only on a hash hit, keeping single-field validation allocation-free.
+    generated_cookie_attributes parsed;
     const auto attributes = value.substr(pair.size());
     auto remaining = attributes;
     std::uint64_t seen = 0;
@@ -644,7 +670,7 @@ bool detail::valid_generated_set_cookie(std::string_view value) noexcept {
         const auto offset = attributes.size() - remaining.size();
         const auto member = take_cookie_attribute(remaining);
         const auto name = cookie_attribute_name(member);
-        if (!valid_generated_attribute(name, member)) {
+        if (!valid_generated_attribute(name, member, parsed)) {
             return false;
         }
         const auto bit = std::uint64_t{1} << (http_ascii_case_insensitive_hash(name) & 63U);
@@ -658,7 +684,9 @@ bool detail::valid_generated_set_cookie(std::string_view value) noexcept {
         }
         seen |= bit;
     }
-    return true;
+    // RFC 10025 §§4.1.3, 5.7: attribute order does not affect storage.
+    const auto prefix = cookie_name_prefix(pair.substr(0, equals));
+    return (!parsed.requires_secure_ || parsed.secure_) && (!prefix || cookie_prefix_requirements_met(*prefix, parsed.secure_, parsed.path_, parsed.domain_));
 }
 
 std::optional<http_set_cookie_view> parse_set_cookie(std::string_view value) noexcept {

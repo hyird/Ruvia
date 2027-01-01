@@ -1179,6 +1179,10 @@ TEST(Ruvia, json_value_pointer_edges_traversal_exceptions_and_model_extraction) 
     expect_empty_lookup(name_val.get<std::int32_t>("name"), lookup_status::found);
     expect_empty_lookup(arr_val.get<std::int32_t>("age"), lookup_status::absent);
 
+    const auto bom = ruvia::parse_json<accessor_surface_request>("\xEF\xBB\xBF {\"message\":\"ok\"}");
+    ASSERT_TRUE(bom.has_value());
+    EXPECT_EQ(ruvia::to_json(*bom), R"({"message":"ok"})");
+    EXPECT_FALSE(ruvia::parse_json<accessor_surface_request>("{\"message\":\xEF\xBB\xBF\"ok\"}").has_value());
     const auto dec_key = ruvia::parse_json<accessor_surface_request>(R"({"mess\u0061ge":"ready"})").value();
     EXPECT_EQ(dec_key.get<"message">(), "ready");
     std::string fbuf("message=form-owned");
@@ -1717,6 +1721,18 @@ TEST(Ruvia, model_array_optional_elements_json_roundtrip_and_mutable_json_unific
     EXPECT_EQ(mj_val.view(), ruvia::to_json(rich));
     EXPECT_EQ(mj.find("branch")->find("kind")->to_json_string(), R"("leaf")");
     EXPECT_EQ(mj.find("payload")->to_json_string(), R"({"raw":[1,true]})");
+}
+
+TEST(Ruvia, form_serialization_uses_the_web_percent_encode_set_and_utf8) {
+    accessor_surface_request request;
+    request.set<"message">("aZ09*-._~ +&=%é");
+    EXPECT_EQ(ruvia::to_form(request), "message=aZ09*-._%7E+%2B%26%3D%25%C3%A9");
+    const auto parsed = ruvia::parse_form<accessor_surface_request>("message=%2a~+%2b");
+    ASSERT_TRUE(parsed.has_value());
+    EXPECT_EQ(parsed->get<"message">(), "*~ +");
+
+    request.set<"message">("\xFF");
+    EXPECT_THROW((void)ruvia::to_form(request), std::invalid_argument);
 }
 
 TEST(Ruvia, form_roundtrip_encodes_binary_fields_without_json_quotes) {

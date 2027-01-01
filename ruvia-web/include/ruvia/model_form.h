@@ -440,17 +440,21 @@ template <typename... descriptor_types>
 template <typename model_type>
 concept is_form_serializable_model = ruvia_model<model_type> && all_schema_fields_form_serializable(model_access::schema<std::remove_cvref_t<model_type>>());
 
-void append_url_encoded_form_pair(std::string& out, std::string_view key, std::string_view value, std::string& scratch);
+void append_url_encoded_form_pair(std::string& out, std::string_view key, std::string_view value);
 
 template <typename field_type, bytes_encoding bin_encoding>
-void append_form_scalar_pair(std::string& out, std::string_view key, const field_type& value, std::string& encode_scratch, std::string& value_scratch) {
+void append_form_scalar_pair(std::string& out, std::string_view key, const field_type& value, std::string& value_scratch) {
     if constexpr (is_model_text<field_type>) {
-        append_url_encoded_form_pair(out, key, std::string_view(value), encode_scratch);
+        const std::string_view text(value);
+        if (!is_valid_utf8(text)) {
+            throw std::invalid_argument("form text field must be valid UTF-8");
+        }
+        append_url_encoded_form_pair(out, key, text);
     } else if constexpr (std::same_as<field_type, bool>) {
-        append_url_encoded_form_pair(out, key, value ? std::string_view("true") : std::string_view("false"), encode_scratch);
+        append_url_encoded_form_pair(out, key, value ? std::string_view("true") : std::string_view("false"));
     } else if constexpr (is_model_integer<field_type>) {
         std::array<char, max_decimal_size> buffer{};
-        append_url_encoded_form_pair(out, key, format_decimal(buffer, value), encode_scratch);
+        append_url_encoded_form_pair(out, key, format_decimal(buffer, value));
     } else if constexpr (is_model_floating<field_type>) {
         if (!std::isfinite(value)) {
             throw std::invalid_argument("form floating-point field must be finite");
@@ -460,26 +464,26 @@ void append_form_scalar_pair(std::string& out, std::string_view key, const field
         if (ec != std::errc{}) {
             throw std::runtime_error("failed to format floating-point form field");
         }
-        append_url_encoded_form_pair(out, key, std::string_view(buffer.data(), static_cast<std::size_t>(end - buffer.data())), encode_scratch);
+        append_url_encoded_form_pair(out, key, std::string_view(buffer.data(), static_cast<std::size_t>(end - buffer.data())));
     } else if constexpr (is_ruvia_bytes<field_type>) {
         value_scratch.clear();
         append_encoded_binary(value_scratch, byte_view(value), bin_encoding);
-        append_url_encoded_form_pair(out, key, value_scratch, encode_scratch);
+        append_url_encoded_form_pair(out, key, value_scratch);
     } else if constexpr (is_ruvia_enum<field_type>) {
-        append_url_encoded_form_pair(out, key, require_enum_name(value), encode_scratch);
+        append_url_encoded_form_pair(out, key, require_enum_name(value));
     } else if constexpr (is_ruvia_uuid<field_type>) {
         std::array<char, uuid::text_size> buffer{};
-        append_url_encoded_form_pair(out, key, value.format_to(buffer), encode_scratch);
+        append_url_encoded_form_pair(out, key, value.format_to(buffer));
     } else if constexpr (is_ruvia_decimal<field_type>) {
         std::array<char, decimal::max_text_size> buffer{};
-        append_url_encoded_form_pair(out, key, value.format_to(buffer), encode_scratch);
+        append_url_encoded_form_pair(out, key, value.format_to(buffer));
     } else if constexpr (is_chrono_timestamp<field_type>) {
         std::array<char, rfc3339_utc_max_size> buffer{};
-        append_url_encoded_form_pair(out, key, format_model_timestamp(value, buffer), encode_scratch);
+        append_url_encoded_form_pair(out, key, format_model_timestamp(value, buffer));
     } else if constexpr (is_civil_date<field_type>) {
         std::array<char, civil_date_wire_size> buffer{};
         format_model_civil_date(value, buffer);
-        append_url_encoded_form_pair(out, key, std::string_view(buffer.data(), buffer.size()), encode_scratch);
+        append_url_encoded_form_pair(out, key, std::string_view(buffer.data(), buffer.size()));
     }
 }
 
@@ -490,7 +494,6 @@ namespace ruvia {
 template <ruvia_model t_type>
     requires detail::is_form_serializable_model<t_type>
 inline void append_form(std::string& output, const t_type& value) {
-    std::string encode_scratch;
     std::string value_scratch;
     detail::visit_serialized_fields(value, [&](const auto& slot, const auto* field_value) {
         using slot_type = std::remove_cvref_t<decltype(slot)>;
@@ -501,10 +504,10 @@ inline void append_form(std::string& output, const t_type& value) {
         if constexpr (detail::is_model_sequence<field_type>) {
             using elem_type = typename field_type::value_type;
             for (const auto& elem : *field_value) {
-                detail::append_form_scalar_pair<elem_type, slot_type::binary_encoding>(output, slot.wire_name(), elem, encode_scratch, value_scratch);
+                detail::append_form_scalar_pair<elem_type, slot_type::binary_encoding>(output, slot.wire_name(), elem, value_scratch);
             }
         } else {
-            detail::append_form_scalar_pair<field_type, slot_type::binary_encoding>(output, slot.wire_name(), *field_value, encode_scratch, value_scratch);
+            detail::append_form_scalar_pair<field_type, slot_type::binary_encoding>(output, slot.wire_name(), *field_value, value_scratch);
         }
     });
 }

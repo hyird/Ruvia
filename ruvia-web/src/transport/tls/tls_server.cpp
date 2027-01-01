@@ -419,7 +419,7 @@ int select_tcp_alpn_protocol(SSL* ssl, const unsigned char** out, unsigned char*
 // offered server_name (ASCII case-insensitively), and OpenSSL resumes a
 // session -- TLS 1.2 by ticket or session ID, TLS 1.3 by PSK -- only when the
 // contexts match, so any other name, or none, gets a full handshake (RFC 9846
-// §4.6.1 permits declining such a PSK). Names longer than a context are bound
+// §4.7.1 permits declining such a PSK). Names longer than a context are bound
 // by their SHA-256 digest.
 int bind_session_to_server_name(SSL* ssl, int* alert, void* argument) noexcept {
     // Without server_name: one NUL byte, which no host name contains.
@@ -852,7 +852,7 @@ tls_identity_plan::tls_identity_plan(const server_tls_config& config) {
         if (sni.host_.empty()) {
             throw std::invalid_argument("SNI host must not be empty");
         }
-        // RFC 6125 §6.4.3: a wildcard is the whole left-most label.
+        // RFC 9525 §6.3: a wildcard is the whole left-most label.
         const bool wildcard = sni.host_.starts_with("*.");
         const auto host = std::string_view(sni.host_).substr(wildcard ? 2 : 0);
         if (!is_valid_sni_host(host)) {
@@ -982,7 +982,7 @@ const http_server_tls_identities::identity& http_server_tls_identities::select(s
                 return named.value_;
             }
         }
-        // RFC 6125 §6.4.3: "*" stands for exactly one non-empty label.
+        // RFC 9525 §6.3: "*" stands for exactly one non-empty label.
         if (const auto dot = server_name.find('.'); dot != std::string_view::npos && dot != 0) {
             const auto parent = server_name.substr(dot + 1);
             for (const auto& named : wildcard_names_) {

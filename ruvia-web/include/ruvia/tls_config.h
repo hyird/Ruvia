@@ -67,8 +67,8 @@ struct tls_identity_config final {
 
 // Server listener identity pairing a certificate/key with an optional DER
 // OCSPResponse (RFC 6960 §4.2.1) stapled with this identity (RFC 6066 §8
-// status_request; in TLS 1.3 the leaf's CertificateEntry extension, RFC 8446
-// §4.4.2.1), sent only to a client that requests OCSP status and only with
+// status_request; in TLS 1.3 the leaf's CertificateEntry extension, RFC 9846
+// §4.5.1.1), sent only to a client that requests OCSP status and only with
 // this identity. Empty staples nothing. Invalid DER (including trailing bytes
 // or BER) throws std::invalid_argument when identities load. The bytes are
 // served as given; the caller owns certificate association, signature and
@@ -167,7 +167,7 @@ struct tls_client_certificate_config final {
 
 // An additional identity served when the client's server_name (RFC 6066 SNI)
 // equals host_, compared ASCII case-insensitively. A host_ "*.example.com" is
-// a wildcard covering exactly one whole left-most label (RFC 6125 §6.4.3):
+// a wildcard covering exactly one whole left-most label (RFC 9525 §6.3):
 // "a.example.com", but neither "example.com" nor "a.b.example.com". An exact
 // host_ wins over a wildcard covering the same name.
 struct tls_sni_config final {

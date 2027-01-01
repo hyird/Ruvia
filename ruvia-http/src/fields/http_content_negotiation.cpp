@@ -104,7 +104,8 @@ struct http_media_type_parts final {
 }
 
 enum class parameter_role : std::uint8_t { media_type,
-    range };
+    range,
+    generated_range };
 
 struct media_offer;
 
@@ -194,13 +195,18 @@ struct http_media_type_parameters final {
                 return false;
             }
             // A weight counts against the cap but never constrains the offer.
-            if (role == parameter_role::range && http_ascii_equals_ignore_case(name, "q")) {
+            if (role != parameter_role::media_type && http_ascii_equals_ignore_case(name, "q")) {
                 if (quality_) {
                     return false;
                 }
                 // A malformed weight still excludes this range in Accept.
                 // Consume it up to the next unquoted separator, not just a token prefix.
                 const auto end = http_find_unquoted_delimiter(remaining, 0, ';');
+                // RFC 9110 §12.5.1: generate weight last, but on receipt
+                // honor media parameters even when they follow the weight.
+                if (role == parameter_role::generated_range && end != remaining.size()) {
+                    return false;
+                }
                 const auto parsed = parse_http_quality_value(http_trim_ows(remaining.substr(0, end)));
                 remaining.remove_prefix(end);
                 if (!parsed && !candidates) {
@@ -729,7 +735,8 @@ void http_accumulate_media_type_acceptance(std::string_view accept, std::span<me
 bool valid_http_media_type(std::string_view value, http_media_type_use use) noexcept {
     const auto [token, suffix] = split_http_field_parameters(value);
     http_media_type_parts parts;
-    if (!http_parse_media_type_token(token, false, parts)) {
+    const bool accept = use == http_media_type_use::generated_accept;
+    if (!http_parse_media_type_token(token, accept, parts)) {
         return false;
     }
     // RFC 9110 §8.3.3: the boundary identifies the parts of an actual
@@ -738,7 +745,7 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use) noex
         return multipart_boundary_from_parameters(suffix).has_value();
     }
     http_media_type_parameters::storage_type storage;
-    return http_media_type_parameters{&storage}.parse(suffix, parts);
+    return http_media_type_parameters{&storage}.parse(suffix, parts, accept ? parameter_role::generated_range : parameter_role::media_type);
 }
 
 // RFC 10008 §3: the SF item contains only the media range; its

@@ -824,7 +824,7 @@ struct json_subtree_index final {
 
 [[nodiscard]] std::shared_ptr<json_document> parse_owned_json_document(std::string_view body, std::size_t token_struct_size, json_parse_options options, bool require_object, std::string* transfer, std::string_view& out_slice, bool& out_exhausted) {
     json_parse_budget budget(options);
-    auto doc = index_complete_json_document(body, token_struct_size, require_object, budget);
+    auto doc = index_complete_json_document(json_document_text(body), token_struct_size, require_object, budget);
     if (!doc) {
         out_exhausted = budget.exhausted();
         return nullptr;

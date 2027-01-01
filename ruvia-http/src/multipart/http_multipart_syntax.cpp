@@ -109,7 +109,15 @@ struct message_parameter final {
     bool standalone_{false};
     bool nonempty_{false};
 
-    [[nodiscard]] bool add(std::string_view suffix, std::string_view text, bool quoted) noexcept {
+    [[nodiscard]] bool consume(std::string_view suffix, std::string_view& input) noexcept {
+        const bool quoted = input.starts_with('"');
+        const auto value = consume_mime_parameter_value(input);
+        // RFC 2231 §7 permits zero octets in an encoded continuation.
+        // Section zero still needs the two single-quote delimiters below.
+        if (!value && (!suffix.ends_with('*') || quoted)) {
+            return false;
+        }
+        auto text = value ? value->text_ : std::string_view{};
         const bool encoded = suffix.ends_with('*');
         if (encoded) {
             if (quoted) {
@@ -242,23 +250,18 @@ struct fragment_number final {
 [[nodiscard]] bool valid_message_parameters(std::string_view input, bool partial) noexcept {
     message_parameter required, number, total;
     const bool valid = http_visit_mime_parameters(input, [&](std::string_view key, std::string_view& remaining) noexcept {
-        const bool quoted = remaining.starts_with('"');
-        const auto value = consume_mime_parameter_value(remaining);
-        if (!value) {
-            return false;
-        }
         const auto name = key.substr(0, key.find('*'));
         const auto suffix = key.substr(name.size());
         if (http_ascii_equals_ignore_case(name, partial ? "id" : "access-type")) {
-            return required.add(suffix, value->text_, quoted);
+            return required.consume(suffix, remaining);
         }
         if (partial && http_ascii_equals_ignore_case(name, "number")) {
-            return number.add(suffix, value->text_, quoted);
+            return number.consume(suffix, remaining);
         }
         if (partial && http_ascii_equals_ignore_case(name, "total")) {
-            return total.add(suffix, value->text_, quoted);
+            return total.consume(suffix, remaining);
         }
-        return true;
+        return consume_mime_parameter_value(remaining).has_value();
     });
     if (!valid || !required.complete()) {
         return false;
@@ -272,11 +275,38 @@ struct fragment_number final {
     return number.complete() && position.parse(number) && (total.seen_ == 0 || (total.complete() && count.parse(total) && !position.exceeds(count)));
 }
 
+// Only MIME part headers use RFC 2231 continuations. The enclosing HTTP
+// Content-Type still requires a single ordinary boundary parameter.
+[[nodiscard]] bool valid_nested_multipart(std::string_view input, const multipart_boundary& enclosing) noexcept {
+    message_parameter boundary;
+    const bool valid = http_visit_mime_parameters(input, [&](std::string_view key, std::string_view& remaining) noexcept {
+        const auto name = key.substr(0, key.find('*'));
+        if (http_ascii_equals_ignore_case(name, "boundary")) {
+            return boundary.consume(key.substr(name.size()), remaining);
+        }
+        return consume_mime_parameter_value(remaining).has_value();
+    });
+    if (!valid || !boundary.complete()) {
+        return false;
+    }
+    std::array<char, max_multipart_boundary_size> bytes;
+    std::size_t size = 0;
+    auto cursor = boundary.begin_value();
+    for (auto byte = cursor.next(); byte != -1; byte = cursor.next()) {
+        if (size == bytes.size()) {
+            return false;
+        }
+        bytes[size++] = static_cast<char>(byte);
+    }
+    const std::string_view text(bytes.data(), size);
+    return !text.starts_with(enclosing.value()) && multipart_boundary::try_parse(text).has_value();
+}
+
 [[nodiscard]] std::optional<multipart_boundary> consume_multipart_boundary(std::string_view& input) noexcept {
     if (!input.starts_with('"')) {
         return multipart_boundary::try_parse(consume_http_parameter_value(input));
     }
-    std::array<char, 70> decoded;
+    std::array<char, max_multipart_boundary_size> decoded;
     std::size_t size = 0;
     http_quoted_string_cursor cursor(input);
     unsigned char byte = 0;
@@ -364,26 +394,23 @@ bool valid_mime_media_type(std::string_view value, const multipart_boundary& enc
     if (partial || (message && is("external-body"))) {
         return (!encoding || *encoding == mime_transfer_encoding::seven_bit) && valid_message_parameters(value, partial);
     }
-    bool has_boundary = false;
-    const bool valid = http_visit_mime_parameters(value, [&](std::string_view key, std::string_view& remaining) noexcept {
-        if (multipart && http_ascii_equals_ignore_case(key, "boundary")) {
-            const auto boundary = consume_multipart_boundary(remaining);
-            has_boundary = true;
-            return boundary && !boundary->value().starts_with(enclosing_boundary.value());
-        }
+    if (multipart) {
+        return encoding != mime_transfer_encoding::encoded && valid_nested_multipart(value, enclosing_boundary);
+    }
+    const bool valid = http_visit_mime_parameters(value, [](std::string_view, std::string_view& remaining) noexcept {
         return consume_mime_parameter_value(remaining).has_value();
     });
-    if (!valid || (multipart && !has_boundary)) {
+    if (!valid) {
         return false;
     }
     // HTTP form data normally omits this field (RFC 7578 §4.7).
-    if (!encoding || (!multipart && !message)) {
+    if (!encoding || !message) {
         return true;
     }
     using mechanism = mime_transfer_encoding;
     // RFC 2046 §§5.1–5.2, RFC 9112 §10.1 and RFC 9292 §7.
     const bool eight_bit_or_binary = *encoding == mechanism::eight_bit || *encoding == mechanism::binary;
-    if (multipart || is("rfc822") || is("http")) {
+    if (is("rfc822") || is("http")) {
         return *encoding == mechanism::seven_bit || eight_bit_or_binary;
     }
     if (is("bhttp")) {

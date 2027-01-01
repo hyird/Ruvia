@@ -50,23 +50,28 @@ public:
     // Only a validated plan reaches native descriptor allocation.
     void prepare_request(const binary_request_plan& plan) {
         const auto& request = plan.request_;
+        // The forwarding API carries provenance, not the original per-line
+        // N bits. Preserve even an unknown never-indexed value across hops
+        // (RFC 7541 §6.2.3, RFC 9204 §7.1.3), including pseudo-fields.
+        const bool forwarded = request.field_source_ == http_request_field_source::forwarded;
+        const auto fixed_name = static_cast<std::uint8_t>(no_copy_name_flag | (forwarded ? never_index_flag : 0));
         const bool standard_connect = plan.method_ == http_known_method::connect && plan.protocol_.empty();
         const bool expect_continue = request.expectation_ == http_client_request_expectation::continue_;
         const auto length = plan.content_length();
         const auto pseudo_count = standard_connect ? 2U : 3U + static_cast<unsigned>(plan.authority_.has_value()) + static_cast<unsigned>(!plan.protocol_.empty());
         fields_.reserve(pseudo_count + plan.offer_.size() + request.headers_.size() + static_cast<std::size_t>(plan.emit_empty_host_) + static_cast<std::size_t>(expect_continue) + static_cast<std::size_t>(!length.empty()));
-        add(":method", request.method_, no_copy_name_flag);
+        add(":method", request.method_, fixed_name);
         if (!plan.protocol_.empty()) {
-            add(":protocol", plan.protocol_, no_copy_name_flag);
+            add(":protocol", plan.protocol_, fixed_name);
         }
         if (!standard_connect) {
-            add(":scheme", request.scheme_, no_copy_name_flag);
+            add(":scheme", request.scheme_, fixed_name);
         }
         if (plan.authority_) {
-            add(":authority", *plan.authority_, no_copy_name_flag);
+            add(":authority", *plan.authority_, fixed_name);
         }
         if (!standard_connect) {
-            add(":path", request.target_, no_copy_name_flag);
+            add(":path", request.target_, fixed_name);
         }
         if (plan.emit_empty_host_) {
             add("host", {}, no_copy_name_flag);
@@ -77,13 +82,13 @@ public:
         }
         for (const auto& field : request.headers_) {
             const auto& classification = plan.names_.at(index++, field.name());
-            add_field(field.name(), plan.wire_value(classification.kind_, field.value()), classification);
+            add_field(field.name(), plan.wire_value(classification.kind_, field.value()), classification, forwarded);
         }
         if (expect_continue) {
-            add("expect", http_continue_expectation_token, no_copy_name_flag);
+            add("expect", http_continue_expectation_token, fixed_name);
         }
         if (!length.empty()) {
-            add("content-length", length, no_copy_name_flag);
+            add("content-length", length, fixed_name);
         }
     }
 
@@ -162,7 +167,7 @@ public:
             }
             const auto& field = bit == 0 ? classify_http_field_name(header.name()) : response_known_header(bit);
             const auto value = bit == response_header_last_modified ? response_last_modified_value(headers, header, date) : header.value();
-            add_field(header.name(), value, field);
+            add_field(header.name(), value, field, http_response_header_access::field_role(header) == http_field_list_role::recipient);
         }
         if (!date.empty()) {
             add("date", date, no_copy_name_flag);
@@ -252,13 +257,13 @@ private:
         });
     }
 
-    void add_field(std::string_view name, std::string_view value, const http_field_classification& field) {
+    void add_field(std::string_view name, std::string_view value, const http_field_classification& field, bool forwarded = false) {
+        const auto indexing = forwarded || field.never_indexed() ? never_index_flag : std::uint8_t{0};
         if (field.name_.empty()) {
-            add(name, value, 0);
+            add(name, value, indexing);
             return;
         }
-        const auto flags = field.never_indexed() ? static_cast<std::uint8_t>(no_copy_name_flag | never_index_flag) : no_copy_name_flag;
-        add(field.name_, value, flags);
+        add(field.name_, value, static_cast<std::uint8_t>(no_copy_name_flag | indexing));
     }
 
     void add_response_fields(std::span<const http_header_view> fields, const binary_field_names& names, const http_unframed_response_sender_validator& validator, std::string_view date = {}) {
@@ -280,7 +285,8 @@ private:
         }
         fields_.reserve(trailers.size());
         for (const auto& field : trailers) {
-            add_field(field.name(), field.value(), classify_http_field_name(field.name()));
+            // Trailer views do not distinguish forwarded and local fields.
+            add_field(field.name(), field.value(), classify_http_field_name(field.name()), true);
         }
         return true;
     }

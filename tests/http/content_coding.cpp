@@ -736,9 +736,11 @@ TEST(RuviaHttpPublicApi, response_custom_codings_validators_vary_and_http1_round
 
     const auto coded_only = get_req("Accept-Encoding: gzip, custom, identity;q=0\r\n");
     ruvia::http_response mixed;
-    mixed.header("Content-Encoding", "Identity");
+    EXPECT_THROW(mixed.header("Content-Encoding", "Identity"), std::invalid_argument);
+    mixed.header("Content-Encoding", "");
     EXPECT_EQ(eval_ce(coded_only.msg(), mixed), status::not_acceptable);
-    mixed.header("Content-Encoding", "gzip, custom", ruvia::http_response_header_mode::append);
+    mixed.header("Content-Encoding", "gzip, custom");
+    EXPECT_THROW(mixed.header("Content-Encoding", "gzip, IDENTITY"), std::invalid_argument);
     EXPECT_EQ(eval_ce(coded_only.msg(), mixed), status::accepted);
     EXPECT_EQ(eval_ce(empty.msg(), mixed), status::not_acceptable);
 

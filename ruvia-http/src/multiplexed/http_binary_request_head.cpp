@@ -19,6 +19,7 @@
 #include "ruvia/http_cache.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_protocol.h"
@@ -175,8 +176,11 @@ namespace {
 
 // RFC 9113 §8.4 requires a safe, cacheable request with explicit
 // :authority. A request's no-store precludes storage (RFC 9111 §5.2.1.5).
-[[nodiscard]] bool can_promise_request(http_known_method method, std::string_view authority, const http_header_range_view& headers) noexcept {
-    return !authority.empty() && (method == http_known_method::get || method == http_known_method::head) && !parse_cache_control(headers).no_store();
+[[nodiscard]] bool can_promise_request(std::string_view method, std::string_view authority, const http_header_range_view& headers) noexcept {
+    // RFC 10008 §§2, 2.7: QUERY is safe and cacheable. Even an empty
+    // query requires its media type; a promise cannot carry content.
+    const bool query = method == "QUERY" && !find_first_http_header(headers, "content-type").value_or("").empty();
+    return !authority.empty() && (method == "GET" || method == "HEAD" || query) && !parse_cache_control(headers).no_store();
 }
 
 }  // namespace
@@ -184,7 +188,7 @@ namespace {
 bool binary_request_plan::prepare_push(std::uint64_t limit, http_request_target_policy target_policy) noexcept {
     return authority_ && !request_.protocol_ && request_.content_.without_content() &&
         prepare(limit, target_policy, http_submit_status::accepted) == http_submit_status::accepted &&
-        can_promise_request(method_, *authority_, request_.headers_);
+        can_promise_request(request_.method_.view(), *authority_, request_.headers_);
 }
 
 bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http_request_content_indication content) noexcept {
@@ -497,7 +501,7 @@ bool binary_request_head_decoder::finalize(completion_options options) {
 bool binary_request_head_decoder::finalize_push() {
     // 100-continue indicates forthcoming content (RFC 9110 §10.1.1),
     // which a promised request cannot signal (RFC 9113 §8.4).
-    return !event_.expectations_.has_continue() && can_promise_request(event_.known_method_, event_.authority_, event_.headers_) && finalize({.stream_ended_ = true, .enable_connect_protocol_ = false});
+    return !event_.expectations_.has_continue() && can_promise_request(event_.method_, event_.authority_, event_.headers_) && finalize({.stream_ended_ = true, .enable_connect_protocol_ = false});
 }
 
 http_header_block binary_request_head_decoder::extract_push_headers() const {

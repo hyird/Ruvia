@@ -464,8 +464,12 @@ struct jwt_auth_state;
 [[nodiscard]] std::string sign_jwt_with_custom_members(std::string_view custom_members, std::span<const std::string_view> custom_member_names, const jwt_sign_options& options);
 [[nodiscard]] verified_jwt verify_jwt_with_raw_payload(const jwt_verify_options& options);
 [[nodiscard]] std::shared_ptr<const jwt_auth_state> prepare_jwt_auth(jwt_auth_config config);
-[[nodiscard]] verified_jwt verify_jwt_request(const jwt_auth_state& state, const context& c);
-[[nodiscard]] task<void> reject_jwt_request(const jwt_auth_state& state, context& c, const jwt_error& error);
+enum class jwt_auth_failure : std::uint8_t { missing,
+    invalid_request,
+    invalid_token };
+using jwt_auth_result = tl::expected<verified_jwt::value_type, jwt_auth_failure>;
+[[nodiscard]] jwt_auth_result verify_jwt_request(const jwt_auth_state& state, const context& c);
+[[nodiscard]] task<void> reject_jwt_request(const jwt_auth_state& state, context& c, jwt_auth_failure failure);
 }  // namespace detail
 
 // Signs a JWT. Throws std::invalid_argument on invalid keys/options or

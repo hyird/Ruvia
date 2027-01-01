@@ -430,6 +430,58 @@ TEST(Ruvia, redis_result_types_ownership_moves_and_zero_copy_take) {
     });
 }
 
+TEST(Ruvia, redis_hello_requires_unambiguous_negotiated_protocol) {
+    using enum ruvia::redis_protocol_version;
+    for (const auto& [version, reply] : std::array<std::pair<ruvia::redis_protocol_version, const char*>, 5>{{
+             {resp2, "*3\r\n+proto\r\n:2\r\n+server\r\n"},
+             {resp3, "*2\r\n+proto\r\n:3\r\n"},
+             {resp3, "%1\r\n+proto\r\n:2\r\n"},
+             {resp3, "%1\r\n+server\r\n+redis\r\n"},
+             {resp3, "%2\r\n+proto\r\n:3\r\n+proto\r\n:2\r\n"},
+         }}) {
+        decltype(auto) io = ruvia::test::new_test_io_context();
+        ruvia::worker_attachment worker(io);
+        scripted_redis_peer peer({reply});
+        ruvia::redis_client client(worker.worker(), ruvia::test::redis_peer_config(peer.port(), version));
+        ruvia::test::run_worker_tasks(worker, [](ruvia::redis_client& c) -> ruvia::task<void> {
+            co_await expect_redis_error(c.connect(), ruvia::backend_error_code::protocol_error);
+            co_await c.shutdown();
+        }(client));
+        peer.join();
+    }
+
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::worker_attachment worker(io);
+    scripted_redis_peer peer({"*4\r\n+server\r\n+redis\r\n+proto\r\n:2\r\n", "+PONG\r\n"});
+    ruvia::redis_client client(worker.worker(), ruvia::test::redis_peer_config(peer.port(), resp2));
+    ruvia::test::drive_backend_client(worker, client, [](ruvia::redis_client& c) -> ruvia::task<void> {
+        const auto pong = co_await c.executor().command("PING");
+        EXPECT_EQ(pong.string(), "PONG");
+    });
+    peer.join();
+}
+
+TEST(Ruvia, redis_hello_selects_reply_format_against_live_redis) {
+    const auto port = ruvia::test::backend_port("RUVIA_REDIS_COMMANDS_PORT");
+    if (!port) {
+        GTEST_SKIP() << "Set RUVIA_REDIS_COMMANDS_PORT to an isolated Redis instance";
+    }
+    for (const auto version : {ruvia::redis_protocol_version::resp2, ruvia::redis_protocol_version::resp3}) {
+        decltype(auto) io = ruvia::test::new_test_io_context();
+        ruvia::worker_attachment worker(io);
+        ruvia::redis_client client(worker.worker(), ruvia::test::redis_peer_config(*port, version));
+        ruvia::test::drive_backend_client(worker, client, [version](ruvia::redis_client& connected) -> ruvia::task<void> {
+            const auto key = ruvia::test::isolated_name("ruvia:hello:absent");
+            const auto reply = co_await connected.executor().command("HGETALL", key);
+            if (version == ruvia::redis_protocol_version::resp3) {
+                EXPECT_TRUE(reply.is_map() && reply.map().empty());
+            } else {
+                EXPECT_TRUE(reply.is_array() && reply.array().empty());
+            }
+        });
+    }
+}
+
 TEST(Ruvia, redis_resp3_handshake_conversions_and_direct_unpack) {
     using namespace std::chrono_literals;
     using enum ruvia::conversion_error::code_type;

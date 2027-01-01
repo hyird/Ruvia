@@ -1472,7 +1472,7 @@ ruvia::server_tls_config tls{
 | `ca_` | `std::optional<tls_trust_source>` | `{}` | 验证客户端证书的信任源（支持系统信任、CA 文件或内存 `tls_ca_pem`）；`std::nullopt` 禁用客户端证书验证 |
 | `requirement_` | `tls_client_certificate_requirement` | `tls_client_certificate_requirement::optional` | 要求程度 |
 
-**`tls_sni_config`** —— 客户端 `server_name` 等于 `host_`（ASCII 大小写无关）时出示。`"*.example.com"` 通配恰好覆盖最左一个完整标签（RFC 6125 §6.4.3）：匹配 `a.example.com`，不匹配 `example.com` 或 `a.b.example.com`；精确主机优先于覆盖同名的通配。
+**`tls_sni_config`** —— 客户端 `server_name` 等于 `host_`（ASCII 大小写无关）时出示。`"*.example.com"` 通配恰好覆盖最左一个完整标签（RFC 9525 §6.3）：匹配 `a.example.com`，不匹配 `example.com` 或 `a.b.example.com`；精确主机优先于覆盖同名的通配。
 
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
@@ -1563,6 +1563,8 @@ listen_cfg.tls_.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ =
 源码：[../ruvia-web/include/ruvia/tls_client_hello.h](../ruvia-web/include/ruvia/tls_client_hello.h)
 
 解析原始 TLS ClientHello 握手消息（自动过滤 RFC 8701 GREASE 值，支持裸握手消息或带单条 ContentType `0x16` 记录头的缓冲区），并基于 OpenSSL `EVP_MD_CTX` 计算 JA3、JA4（区分 TCP `t` 与 QUIC `q`）及 PeetPrint 指纹；可直接配合 [`tls_client_hello_callback`](#api-server-observation-h) 使用。
+
+拒绝重复扩展类型、重复的 SNI 名称类型、规范要求非空的空列表，以及未放在最后的 `pre_shared_key` 扩展。
 
 | 符号 / 声明 | 说明 |
 | --- | --- |
@@ -4336,6 +4338,7 @@ co_return ruvia::response::text(std::move(*body).take_text());
 
 | 声明 | 说明 |
 | --- | --- |
+| 固定源客户端收到异源推送 | 只以 `PROTOCOL_ERROR` 复位承诺流，关联请求继续；容量不足时使用 `CANCEL` |
 | `http_client_push(const http_client_push&) = delete` | 禁止复制：独立拥有推送承诺与响应存储，只能转移 |
 | `http_client_push& operator=(const http_client_push&) = delete` | 禁止复制赋值：独立拥有推送承诺与响应存储，只能转移 |
 | `http_client_push(http_client_push&&) noexcept` | 移动构造 |
@@ -4513,6 +4516,8 @@ RFC 8259 单遍词法扫描、字符串快速跳读、Copy-on-Unescape 转义解
 
 ### 12.4 `"ruvia/json_value.h"`
 
+接收 JSON 文档时允许开头有一个 UTF-8 BOM，返回的 JSON 视图与重新生成的内容不含 BOM；原始 JSON 发送校验不接受 BOM。
+
 动态 JSON 叶子头：仅包含标量、视图、词法编解码与校验诊断头，不依赖模型容器或声明式 schema。`json_value` / `json_object` 持有原文，`json_value_view` / `json_object_view` 借用原文；前者适合留存或返回，后者适合在输入有效期间查询或立即编码。源码：[`ruvia-web/include/ruvia/json_value.h`](../ruvia-web/include/ruvia/json_value.h)
 
 | 声明 | 契约 |
@@ -4610,6 +4615,8 @@ struct signup final : ruvia::model_base<signup,
 
 ### 12.7 `"ruvia/model_json.h"`
 
+模型解析与动态 JSON 一样，仅在文档起始处兼容一个 UTF-8 BOM（RFC 8259 §8.1）。
+
 `tagged_variant` 定义，以及声明式模型与富值类型的 JSON 序列化、解析及声明式 schema 类型（`RUVIA_MODEL` / `RUVIA_ENUM` / `tagged_variant`）的 `json_value::get<T>` / `json_object::get<T>` 编解码实例化（不含 `http_header.h` 与 `url_encoding.h` 依赖）。源码：[`ruvia-web/include/ruvia/model_json.h`](../ruvia-web/include/ruvia/model_json.h)
 
 | 声明 | 契约 |
@@ -4631,6 +4638,8 @@ struct signup final : ruvia::model_base<signup,
 <a id="api-model-form-h"></a>
 
 ### 12.8 `"ruvia/model_form.h"`
+
+发送表单时，文本必须是合法 UTF-8，空格编码为 `+`，`*` 保留，`~` 编为 `%7E`。这与通用 URI 组件编码的保留字符集合不同。
 
 声明式模型 `RUVIA_MODEL` 的 `application/x-www-form-urlencoded` 表单编解码与校验入口。源码：[`ruvia-web/include/ruvia/model_form.h`](../ruvia-web/include/ruvia/model_form.h)
 
@@ -4674,7 +4683,7 @@ struct signup final : ruvia::model_base<signup,
 - **正文优先，空正文才取查询**：`request_input<T, options, status>` 与 `ruvia::read_input<T>(c, operation, parse_options)` 先沿用 `c.body().read_text_view()` 的正文读取、解码、缓存和大小限制。成功读到的解码后正文为零字节时，不论 `Content-Type` 是否匹配，都只绑定查询；没有查询时按空字段集应用默认值和必填校验。非空正文（包括空白、`{}`）只按 `Content-Type` 解析 JSON 或表单，不用查询补字段；读取、解码、超限、媒体类型、语法或校验错误均不改用查询。不要在它之前流式消费正文，已消费的字节不会重放。只需查询时用 `query_model<T, options, status>` 或 `ruvia::read_query<T>(c)`，它不读正文；只接受正文时用 `body_model<T, options, status>` 或 `ruvia::read_body_model<T>(c)`。
 - **按目标特化的解析选项**：路由绑定器与手动自由函数读取器按来源使用对应的专用选项类型（[`json_parse_options`](#api-validation-issue-h) 用于 `json_body`/`read_json`，[`form_parse_options`](#api-validation-issue-h) 用于 `form_body`/`query_model`/`read_form`/`read_query`，[`body_parse_options`](#api-validation-issue-h) 用于 `body_model`/`request_input`/`read_body_model`/`read_input`，[`model_parse_limits`](#api-validation-issue-h) 用于 `path_model`/`header_model`/`cookie_model`/`read_params`/`read_headers`/`read_cookies`）。三项配额均须为正。默认忽略未知字段，`limits_.reject_unknown_fields_ = true` 时收集并拒绝未知字段。`coerce_scalars_` 控制 JSON 标量转换；`bracket_notation_` 控制表单和查询的嵌套键解析。默认严格请求目标策略下，查询里的 `[` 和 `]` 须分别写成 `%5B` 和 `%5D`。读取查询原文用 `c.request().raw_query()`。
 - **传输失败不是绑定错误**：请求断连、流重置和读取取消继续抛异常，不作为 `request_bind_error` 或 400 交给错误处理器。
-- **媒体类型与字符集防线**：`is_json_media_type` 同时接受 `application/json` 与结构化后缀 `application/*+json`（RFC 6838 §4.2.8，如 `application/problem+json`、`application/vnd.api+json`）；`is_form_urlencoded_media_type` 接受 `application/x-www-form-urlencoded`。两者均要求合法 `Content-Type` 语法，且显式提供 `charset` 参数时仅允许 `utf-8`（大小写不敏感），不匹配时报告 `415`（`request_bind_error_code::unsupported_media_type`）。
+- **媒体类型与字符集防线**：`is_json_media_type` 同时接受 `application/json` 与结构化后缀 `application/*+json`（RFC 6838 §4.2.8，如 `application/problem+json`、`application/vnd.api+json`）；`is_form_urlencoded_media_type` 接受 `application/x-www-form-urlencoded`。两者均要求合法 `Content-Type` 语法，显式 `charset` 接受 `utf-8`、`csUTF8` 和常用拼写 `utf8`（大小写不敏感），不匹配时报告 `415`（`request_bind_error_code::unsupported_media_type`）。
 - **强类型校验状态码**：NTTP `validation_error_status` 仅接受 4xx/5xx `http_status_code`（编译期 `consteval` 拦截非错误状态码），默认 `http_status::bad_request`。结构、字段与规则校验失败可改为 `http_status::unprocessable_content`（422）；无校验问题的格式错误仍为 400，正文超限仍为 413，不支持的媒体类型或内容编码仍为 415。绑定中间件经 `co_await c.response().respond_error(...)` 将 [`request_bind_error`](#api-http-error-h) 及其 `validation_issues` 交付错误处理器。
 
 ```cpp
@@ -4836,7 +4845,7 @@ if (const auto bearer = ruvia::extract_bearer_token(authorization)) {
 | --- | --- |
 | 1. 本地边界、密钥与选项校验：`max_token_bytes_ == 0`、`leeway_` 为负、`expiration_claim_` 非法、`audience_` 与 `audiences_` 同时非空、`key_` 凭据非法、多密钥 `jwt_verifier::key_set` 为空或 `key_id` 非良构/重复 | **同步抛 `std::invalid_argument`**（OpenSSL 内部故障抛 `std::runtime_error`） |
 | 2. 令牌总长不超过 `max_token_bytes_`、三段式结构（两处 `.` 分隔）与签名段 Base64url 解码；JOSE Header 编码长度不超过 `max_jwt_header_bytes`（4 KiB）；定长 HMAC / ES256 / EdDSA 或 RS256 签名段字节数合法 | 超 `max_token_bytes_` / 非三段式 / Base64url 解码失败 / HMAC 输入超 `hmac_max_input_size` → `malformed_token`；JOSE Header 超 `max_jwt_header_bytes` → **`invalid_header`**；签名段字节长度不符 → **`signature_mismatch`** |
-| 3. 签名与 JOSE Header 验证：单密钥模式先验签（HMAC 常数时间比较或非对称 PEM 验签）再解析 Header 校验 `"alg"`、唯一键、非空 `"kid"` 并拒绝 `"crit"`/`"b64"`；多密钥模式（`jwt_verifier::key_set`）先解码校验 Header、按 `"kid"` 查表匹配密钥、强制 `"alg"` 与条目绑定凭据算法一致后再验签 | `malformed_token` / `invalid_header` / `unknown_key_id` / `algorithm_mismatch` / `signature_mismatch` |
+| 3. 签名与 JOSE Header 验证：单密钥模式先验签（HMAC 常数时间比较或非对称 PEM 验签）再解析 Header 校验 `"alg"`、唯一键、非空 `"kid"`；多密钥模式（`jwt_verifier::key_set`）先解码校验 Header、按 `"kid"` 查表匹配密钥、强制 `"alg"` 与条目绑定凭据算法一致后再验签。两种模式都拒绝 `"crit"`、`"b64"` 和声明嵌套 JWT 的 `"cty"` | `malformed_token` / `invalid_header` / `unknown_key_id` / `algorithm_mismatch` / `signature_mismatch` |
 | 4. 载荷：Base64url 解码 | `malformed_token` |
 | 5. 载荷：JSON 语法、声明名唯一、注册声明类型正确 | `invalid_payload` |
 | 6. `expiration_claim_ = require` 且无 `exp` | `missing_claim` |
@@ -5026,7 +5035,7 @@ if (const auto bearer = ruvia::extract_bearer_token(authorization)) {
 
 **`jwt_auth_middleware<M>(jwt_auth_config, json_parse_options = {})`**：基于 [`"ruvia/jwt.h"`](#api-jwt-h) 的 `jwt_auth_middleware<void>` 扩展结构化 `RUVIA_MODEL` 声明支持。构造时拥有配置与解析选项（`audience_` 单受众与 `audiences_` 多受众互斥），校验声明策略、令牌大小、非负时钟容差、密钥、唯一键 ID 与 `parse_options.limits_`。命中后同时向 `c.state()` 绑定 `jwt_claims_value<M>` 与标准 `jwt_payload`，下游（覆盖 `context`、`buffered_context`、`stream_context` 与 `upgraded_context`）既可调用 `try_jwt_claims<M>(c)` 读取结构化声明，也可由通用审计/日志中间件调用 `try_jwt_payload(c)` 读取标准注册声明。
 
-默认提取 `Authorization: Bearer <token>`，与 `extract_bearer_token` 使用相同的分隔符规则：一个或多个空格，不接受制表符。可配置 `header_name_`、`scheme_`、`realm_`。查询参数仅在 `allow_query_token_` 开启时参与认证，默认名为 `access_token`；重复参数、同时提供两种来源、缺失或无效令牌均拒绝。中间件返回 `401` 与 `WWW-Authenticate`，HTTP 解析器已拒绝的重复 `Authorization` 仍为 `400`。本地配置或密码服务故障不作为令牌错误返回 `401`。
+默认提取 `Authorization: Bearer <token>`，与 `extract_bearer_token` 使用相同的分隔符规则：一个或多个空格，不接受制表符。可配置 `header_name_`、`scheme_`、`realm_`。查询参数仅在 `allow_query_token_` 开启时参与认证，默认名为 `access_token`。Bearer 质询始终带 `realm`（可为 `""`）：缺少凭据返回 `401`，无效令牌返回 `401` 和 `invalid_token`，重复、双来源或空查询令牌返回 `400` 和 `invalid_request`。HTTP 解析器已拒绝的重复 `Authorization` 仍为 `400`。本地配置或密码服务故障不作为令牌错误返回 `401`。
 
 含 `model_string_view` 的模型可用于同步 `sign_jwt_claims`，来源须在签发完成前保持有效。验证、认证中间件以及 `try_jwt_claims` 读取要求 `M` 同时满足 `ruvia_model` 和 `model_input_field`，不能从临时载荷中借用字符串。
 
@@ -7745,7 +7754,7 @@ co_await client.shutdown();
 
 **建连握手顺序、ACL `nopass`、凭据擦除与错误脱敏**：每条新连接固定按 **`TCP 建连` $\rightarrow$ `可选 TLS 握手（无 ALPN）` $\rightarrow$ `AUTH` $\rightarrow$ `HELLO 2/3` $\rightarrow$ `SELECT`** 顺序完成握手：
 1. 只要 `username_` 或 `password_` **任一非空**即发送 `AUTH`：`username_` 为空发 `AUTH <password>`；`username_` 非空（**含 `password_` 为空的 ACL `nopass` 用户**）发 `AUTH <username> <password>`，绝不静默退回 `default` 用户，并确保开启保护或 ACL 的 Redis 6+ 服务端不会以 `NOAUTH` 拒绝后续 `HELLO`。序列化后的认证请求在写出完毕（含异常栈展开）后立即经 **`OPENSSL_cleanse` 清零擦除发送缓冲中的凭据明文**；
-2. 配置了 `redis_config::protocol_version_`（构造/注册期同步校验属于 `{resp2, resp3}`，非法枚举底层值立即抛 `std::invalid_argument`）时，在 `AUTH` 之后发送 `HELLO 2` 或 `HELLO 3` 并校验返回的协议映射；未设置时不发送 `HELLO`（保持与不支持 `HELLO` 命令的服务端兼容）；
+2. 配置了 `redis_config::protocol_version_`（构造/注册期同步校验属于 `{resp2, resp3}`，非法枚举底层值立即抛 `std::invalid_argument`）时，在 `AUTH` 之后发送 `HELLO 2` 或 `HELLO 3`。前者要求键值交替的数组，后者要求映射；唯一的 `proto` 必须是与请求版本一致的整数。未设置时不发送 `HELLO`（保持与不支持 `HELLO` 命令的服务端兼容）；
 3. `database_ != 0` 时发送 `SELECT <database_>`。
 `AUTH`、`HELLO`、`SELECT` 任一步收到服务端错误回复时，**统一脱敏为固定消息 `"Redis connection setup command was rejected"`** 并抛 `redis_error(backend_error_code::connect_failed)`（不泄露服务端原始认证/ACL 错误详情）；收到非预期回复形状抛 `redis_error(backend_error_code::protocol_error)`；握手期传输层 `io_error` 统一归一为 `backend_error_code::connect_failed`，且任何握手失败均立即关闭底层连接。
 

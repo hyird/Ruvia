@@ -1485,6 +1485,23 @@ TEST(Ruvia, content_disposition_sender_grammar_and_received_metadata) {
     EXPECT_NE(emit_buffered(response).find("Content-Disposition: attachment; filename*=ISO-8859-1''caf%E9\r\n"), std::string::npos);
 }
 
+TEST(Ruvia, generated_set_cookie_checks_storage_constraints_independent_of_attribute_order) {
+    for (const auto value : {"__Host-id=x; Path=/; Secure", "__secure-id=x; secure", "id=x; SameSite=None; Partitioned; Secure", "id=x; Secure; Partitioned; SameSite=Lax"}) {
+        EXPECT_TRUE(ruvia::is_valid_http_response_field("Set-Cookie", value)) << value;
+    }
+    for (const auto value : {"__Host-id=x; Secure", "__Host-id=x; Path=/; Secure; Domain=example.test", "__hOsT-id=x; Secure; Path=/app", "__Secure-id=x", "id=x; SameSite=None", "id=x; Partitioned; SameSite=Lax", "id=x; Secure; Partitioned=1"}) {
+        EXPECT_FALSE(ruvia::is_valid_http_response_field("Set-Cookie", value)) << value;
+    }
+    const auto pair = "a=" + std::string(4095, 'x');
+    const auto path = "a=x; Path=" + std::string(1024, '/');
+    const auto age = "a=x; Max-Age=" + std::string(1024, '1');
+    const auto extension = "a=x; Ext = " + std::string(1024, 'v');
+    for (const auto* value : {&pair, &path, &age, &extension}) {
+        EXPECT_TRUE(ruvia::is_valid_http_response_field("Set-Cookie", *value));
+        EXPECT_FALSE(ruvia::is_valid_http_response_field("Set-Cookie", *value + 'x'));
+    }
+}
+
 TEST(Ruvia, set_cookie_sender_grammar_and_received_lines_remain_distinct) {
     http_response generated;
     constexpr std::string_view valid = R"(sid="a=b"; Path=/my path; Max-Age=10; Expires=Wed, 09 Jun 2027 10:18:14 GMT; Domain=example.test; Secure; HttpOnly; SameSite=None; Priority=High; X = some value)";

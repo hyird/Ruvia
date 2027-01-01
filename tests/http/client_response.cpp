@@ -483,7 +483,13 @@ TEST(Ruvia, http1_client_status_line_version_syntax_and_support) {
         expect_parse_err(parse_wire("GET", line), http1_client_response_parse_error::invalid_status_line);
     }
     expect_parse_err(parse_wire("GET", "HTTP/2.0 200 OK\r\n"), http1_client_response_parse_error::unsupported_http_version);
-    expect_parse_err(parse_wire("GET", "HTTP/1.1 204\r\n"), http1_client_response_parse_error::invalid_status_code);
+    for (const auto line : {"HTTP/1.1 20\r\n", "HTTP/1.1 2040\r\n", "HTTP/1.1 204OK\r\n", "HTTP/1.1 204\tOK\r\n"}) {
+        expect_parse_err(parse_wire("GET", line), http1_client_response_parse_error::invalid_status_code);
+    }
+    for (const auto line : {"HTTP/1.0 204", "HTTP/1.1 204", "HTTP/1.1 204 "}) {
+        EXPECT_TRUE(has_framing(plan_of("GET", line), http1_framing_kind::no_content));
+    }
+    EXPECT_EQ(require_known_length(plan_of("GET", "HTTP/1.1 200\r\nContent-Length: 1")).content_length(), 1U);
     const auto newer = parse_head("GET", "HTTP/1.9 204 ");
     EXPECT_EQ(newer.head().protocol_version(), http_protocol_version::http11);
     EXPECT_TRUE(has_framing(newer.plan(), http1_framing_kind::no_content));

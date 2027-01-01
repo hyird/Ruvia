@@ -960,11 +960,11 @@ task<tl::expected<http_client_tunnel_result, http_client_failure>> http_client_t
         }
         const std::string_view protocol = udp_ ? std::string_view("connect-udp") : std::string_view(protocol_);
         const std::string_view authority = udp_ && request_options_.authority_ ? std::string_view(*request_options_.authority_) : std::string_view(authority_);
-        const http_request_head_view head{.method_ = "CONNECT", .protocol_ = protocol.empty() ? std::optional<borrowed_text>() : std::optional<borrowed_text>(protocol), .authority_ = authority, .target_ = target_, .headers_ = fields.view()};
+        const http_request_head_view head{.method_ = "CONNECT", .protocol_ = protocol.empty() ? std::optional<borrowed_text>() : std::optional<borrowed_text>(protocol), .scheme_ = client_.scheme() == http_scheme::https ? "https" : "http", .authority_ = authority, .target_ = target_, .headers_ = fields.view(), .field_source_ = request_options_.field_source_};
         if (head.kind() != (protocol.empty() ? http_request_head_kind::connect : http_request_head_kind::extended_connect) || (protocol.empty() ? (!is_valid_http_connect_authority(authority) || !head.target_.empty()) : (!is_valid_http_method_token(protocol) || !is_valid_http_origin_form_target(head.target_, target_policy) || !parse_http_authority(authority)))) {
             throw std::invalid_argument("invalid CONNECT request or tunnel policy");
         }
-        if (protocol == "connect-udp" && !validate_http_connect_udp_request_to_send(http_protocol_version::http2, {.method_ = "CONNECT", .protocol_ = "connect-udp", .scheme_ = client_.scheme() == http_scheme::https ? "https" : "http", .authority_ = authority, .target_ = target_, .headers_ = fields.view()}, target_policy).has_value()) {
+        if (protocol == "connect-udp" && !validate_http_connect_udp_request_to_send(http_protocol_version::http2, head, target_policy)) {
             throw std::invalid_argument("invalid CONNECT-UDP request head");
         }
     }

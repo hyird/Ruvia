@@ -25,6 +25,42 @@
 namespace ruvia::detail {
 namespace {
 
+[[nodiscard]] bool valid_hello_reply(const redis_value& reply, redis_protocol_version version) {
+    bool found = false;
+    const auto accept_property = [&](const redis_value& key, const redis_value& value) {
+        if (!key.is_string()) {
+            return false;
+        }
+        if (key.string() != "proto") {
+            return true;
+        }
+        if (found || !value.is_integer() || value.integer() != static_cast<int>(version)) {
+            return false;
+        }
+        found = true;
+        return true;
+    };
+    // HELLO itself uses the selected protocol. RESP2 flattens maps into pairs.
+    if (version == redis_protocol_version::resp3 && reply.is_map()) {
+        for (const auto& entry : reply.map()) {
+            if (!accept_property(entry.key_, entry.value_)) {
+                return false;
+            }
+        }
+    } else if (version == redis_protocol_version::resp2 && reply.is_array()) {
+        const auto items = reply.array();
+        if (items.size() % 2 != 0) {
+            return false;
+        }
+        for (std::size_t i = 0; i < items.size(); i += 2) {
+            if (!accept_property(items[i], items[i + 1])) {
+                return false;
+            }
+        }
+    }
+    return found;
+}
+
 // Redis has no ALPN identifier, so the TLS handshake offers none.
 [[nodiscard]] client_tcp_endpoint redis_endpoint(const redis_config_storage& config) noexcept {
     return {.host_ = config.host_, .port_ = config.port_, .tls_ = config.tls_.enabled() ? &config.tls_ : nullptr, .tcp_ = config.tcp_, .alpn_ = {}};
@@ -349,7 +385,7 @@ task<void> redis_connection::exchange_hello_command(redis_protocol_version versi
     if (reply.is_error()) {
         throw redis_error(backend_error_code::connect_failed, "Redis connection setup command was rejected");
     }
-    if (!reply.is_map() && !reply.is_array()) {
+    if (!valid_hello_reply(reply, version)) {
         throw redis_error(backend_error_code::protocol_error, "unexpected Redis HELLO reply");
     }
 }

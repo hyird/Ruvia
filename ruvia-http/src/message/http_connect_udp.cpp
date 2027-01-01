@@ -73,12 +73,6 @@ bool valid_host(std::string_view host) {
     return port_number(static_cast<std::uint16_t>(port));
 }
 
-enum class handshake_message_role : std::uint8_t {
-    request_recipient,
-    request_sender,
-    response_recipient,
-    response_sender,
-};
 enum class capsule_protocol_state : std::uint8_t {
     absent,
     valid_true,
@@ -90,18 +84,17 @@ struct handshake_fields final {
     bool forbidden_{false};
     std::optional<http_authority_view> host_;
 };
-tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(const http_header_range_view& headers, handshake_message_role role, http_protocol_version version, std::string_view protocol = "connect-udp") noexcept {
-    const bool response = role == handshake_message_role::response_recipient || role == handshake_message_role::response_sender;
+tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(const http_header_range_view& headers, http_field_list_role list_role, http_protocol_version version, std::string_view protocol = "connect-udp", detail::request_field_state* request_fields = nullptr) noexcept {
+    const bool response = request_fields == nullptr;
+    const bool sending = list_role == http_field_list_role::sender;
     const auto syntax_error = response ? http_connect_udp_error::invalid_response : http_connect_udp_error::invalid_request;
     const bool binary = version != http_protocol_version::http11;
-    const auto connection_role = role == handshake_message_role::request_recipient ? detail::http_connection_field_role::request_recipient : (role == handshake_message_role::response_recipient ? detail::http_connection_field_role::response_recipient : detail::http_connection_field_role::sender);
-    const auto list_role = (role == handshake_message_role::request_recipient || role == handshake_message_role::response_recipient) ? http_field_list_role::recipient : http_field_list_role::sender;
+    const auto connection_role = sending ? detail::http_connection_field_role::sender : (response ? detail::http_connection_field_role::response_recipient : detail::http_connection_field_role::request_recipient);
     handshake_fields found;
     detail::http_connection_options connection_options;
-    detail::request_field_state request_fields(binary ? detail::request_field_framing::binary : detail::request_field_framing::http1, list_role);
     bool has_te = false;
     std::uint32_t known_bits = 0;
-    const auto upgrade_mode = role == handshake_message_role::request_recipient ? detail::http_upgrade_match_mode::any_member : detail::http_upgrade_match_mode::single_target;
+    const auto upgrade_mode = !response && !sending ? detail::http_upgrade_match_mode::any_member : detail::http_upgrade_match_mode::single_target;
     detail::http_upgrade_protocol_matcher upgrade_matcher({protocol, {}}, upgrade_mode);
     for (const auto& field : headers) {
         if (!is_valid_http_header_name(field.name()) || !is_valid_http_header_value(field.value())) {
@@ -113,10 +106,10 @@ tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(con
         if (binary && classification.connection_specific()) {
             return tl::unexpected(syntax_error);
         }
-        // Expect is writer-owned; CONNECT-UDP never carries request content.
-        // Use the normal request grammar for TE, including repeated lines.
-        if (!response && (kind == detail::http_field_kind::te || kind == detail::http_field_kind::expect)) {
-            if (request_fields.validate(classification, field.value()) != detail::request_field_status::ok) {
+        // Apply the writer's application grammar and singleton rules, not
+        // just the Upgrade pair. Capsule-Protocol has its own error below.
+        if (request_fields && kind != detail::http_field_kind::capsule_protocol && (sending || kind == detail::http_field_kind::te || kind == detail::http_field_kind::expect)) {
+            if (request_fields->validate(classification, field.value()) != detail::request_field_status::ok) {
                 return tl::unexpected(syntax_error);
             }
             has_te = has_te || kind == detail::http_field_kind::te;
@@ -158,15 +151,12 @@ tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(con
             found.forbidden_ = true;
         }
     }
-    if (!request_fields.received_lists_complete()) {
-        return tl::unexpected(syntax_error);
-    }
     // RFC 9110 §7.6.1, RFC 9112 §7.4: only send paired control fields.
     if (!binary && connection_role == detail::http_connection_field_role::sender && (!connection_options.covers_persistence_fields(known_bits) || (has_te && !connection_options.te()))) {
         return tl::unexpected(syntax_error);
     }
     found.connection_field_ = connection_options.has_field();
-    found.connection_ = connection_options.upgrade() && (!response || !connection_options.close());
+    found.connection_ = connection_options.upgrade() && ((!response && !sending) || !connection_options.close());
     found.upgrade_field_ = upgrade_matcher.has_field();
     found.upgrade_ = upgrade_matcher.matched();
     if (found.upgrade_field_ && !found.upgrade_) {
@@ -244,9 +234,14 @@ tl::expected<void, http_connect_udp_error> validate_request(http_protocol_versio
     if (!authority || !is_valid_http_origin_form_target(request.target_, target_policy)) {
         return tl::unexpected(http_connect_udp_error::invalid_request);
     }
-    const auto parsed_value = scan_handshake_fields(request.headers_.view(), sending ? handshake_message_role::request_sender : handshake_message_role::request_recipient, version, protocol);
-    if (!parsed_value) {
-        return tl::unexpected(parsed_value.error());
+    if (sending && !detail::is_valid_http_request_field_source(request.field_source_)) {
+        return tl::unexpected(http_connect_udp_error::invalid_request);
+    }
+    const auto role = sending ? http_field_list_role::sender : http_field_list_role::recipient;
+    detail::request_field_state fields(version == http_protocol_version::http11 ? detail::request_field_framing::http1 : detail::request_field_framing::binary, role, request.field_source_);
+    const auto parsed_value = scan_handshake_fields(request.headers_.view(), role, version, protocol, &fields);
+    if (!parsed_value || !fields.received_lists_complete() || !fields.complete(request.headers_.view())) {
+        return tl::unexpected(http_connect_udp_error::invalid_request);
     }
     const auto& found = *parsed_value;
     if (sending && found.capsule_protocol_ != capsule_protocol_state::valid_true) {
@@ -276,7 +271,7 @@ tl::expected<void, http_connect_udp_error> validate_request(http_protocol_versio
         if (request.method_.view() != "CONNECT" || !request.protocol_.has_value() || !http_ascii_equals_ignore_case(request.protocol_->view(), protocol) || !detail::is_http_request_scheme(request.scheme_)) {
             return tl::unexpected(http_connect_udp_error::invalid_request);
         }
-    } else if (request.method_.view() != "GET" || (!request.scheme_.empty() && !detail::is_http_request_scheme(request.scheme_)) || !found.upgrade_ || !found.connection_ || !found.host_) {
+    } else if (request.method_.view() != "GET" || (request.protocol_ && !http_ascii_equals_ignore_case(request.protocol_->view(), protocol)) || (!request.scheme_.empty() && !detail::is_http_request_scheme(request.scheme_)) || !found.upgrade_ || !found.connection_ || !found.host_) {
         return tl::unexpected(http_connect_udp_error::invalid_request);
     }
     return {};
@@ -290,7 +285,7 @@ tl::expected<void, http_connect_udp_error> validate_http_connect_udp_request_to_
 }
 bool detail::valid_http1_masque_switch_fields(const http_header_range_view& headers, std::string_view protocol, http_field_list_role role) noexcept {
     const bool sending = role == http_field_list_role::sender;
-    const auto fields = scan_handshake_fields(headers, sending ? handshake_message_role::response_sender : handshake_message_role::response_recipient, http_protocol_version::http11, protocol);
+    const auto fields = scan_handshake_fields(headers, role, http_protocol_version::http11, protocol);
     return fields && !fields->forbidden_ && fields->upgrade_ && fields->connection_ && (!sending || fields->capsule_protocol_ == capsule_protocol_state::valid_true);
 }
 
@@ -303,7 +298,7 @@ tl::expected<void, http_connect_udp_error> validate_http_connect_udp_response(ht
             return tl::unexpected(http_connect_udp_error::invalid_response);
         }
     } else {
-        const auto fields = scan_handshake_fields(headers, handshake_message_role::response_recipient, version);
+        const auto fields = scan_handshake_fields(headers, http_field_list_role::recipient, version);
         if (!fields || fields->forbidden_ || !status.is_successful() || detail::forbids_capsule_protocol(status)) {
             return tl::unexpected(http_connect_udp_error::invalid_response);
         }
@@ -331,7 +326,8 @@ tl::expected<void, http_connect_udp_error> validate_received_request(const http_
     const auto path = request.target_form() == http_request_target_form::absolute ? request.path() : request.target();
     // RFC 9298 §3.4 requires :authority itself on Extended CONNECT.
     const auto authority = request.protocol_version() == http_protocol_version::http11 && request.authority().empty() ? detail::http_request_access::known_header(request, detail::http_field_kind::host) : request.authority();
-    return validate_request(request.protocol_version(), {.method_ = request.method(), .protocol_ = request.protocol(), .scheme_ = request.scheme(), .authority_ = authority, .target_ = path, .headers_ = request.headers()}, false, target_policy, protocol);
+    const auto requested_protocol = request.protocol().empty() ? std::nullopt : std::optional<borrowed_text>(request.protocol());
+    return validate_request(request.protocol_version(), {.method_ = request.method(), .protocol_ = requested_protocol, .scheme_ = request.scheme(), .authority_ = authority, .target_ = path, .headers_ = request.headers()}, false, target_policy, protocol);
 }
 }  // namespace
 
@@ -351,7 +347,7 @@ tl::expected<http_response, http_connect_udp_error> validate_connect_udp_respons
     }
     // The response's own fields go through the one CONNECT-UDP handshake walk;
     // the protocol, not the application, generates the Upgrade pair.
-    const auto parsed_value = scan_handshake_fields(response.headers(), handshake_message_role::response_sender, version);
+    const auto parsed_value = scan_handshake_fields(response.headers(), http_field_list_role::sender, version);
     if (!parsed_value) {
         return tl::unexpected(parsed_value.error());
     }
