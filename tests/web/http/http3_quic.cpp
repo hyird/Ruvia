@@ -620,7 +620,7 @@ TEST(Ruvia, http3_early_qpack_capacity_must_repeat_a_nonzero_remembered_value) {
 
 TEST(Ruvia, http3_quic_initial_output_and_retry_connection_ids) {
     using connection = ruvia::http3_quic_connection;
-    const ruvia::http3_quic_path path{loopback_endpoint(50000), loopback_endpoint(443)};
+    const ruvia::http3_quic_path path{ruvia::ip_endpoint("[fe80::1%3]:50000"), ruvia::ip_endpoint("[fe80::2%3]:443")};
     ruvia::http3_quic_client_options options{
         .transport_ = {
             .configure_crypto_callbacks_ = ruvia::install_http3_quic_client_crypto_callbacks,
@@ -645,6 +645,7 @@ TEST(Ruvia, http3_quic_initial_output_and_retry_connection_ids) {
     const auto initial = client.next_datagram(buffer, NGTCP2_SECONDS);
     ASSERT_EQ(initial.status_, ruvia::http3_quic_status::accepted);
     ASSERT_EQ(initial.written_bytes_, buffer.size());
+    EXPECT_EQ(initial.path_, path);
     auto server = accept_initial(buffer, {path.remote_, path.local_}, NGTCP2_SECONDS, {});
     ASSERT_EQ(server.original_destination_connection_id_, options.transport_.destination_connection_id_);
     server.transport_.version_ = 0x1a2a3a4a;

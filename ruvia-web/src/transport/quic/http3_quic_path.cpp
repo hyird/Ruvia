@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 
@@ -41,20 +42,18 @@ namespace {
     const auto addr = endpoint.address();
     const auto bytes = addr.bytes();
     if (addr.family() == ip_address_family::ipv4) {
-        sockaddr_in sin{};
+        auto& sin = *std::construct_at(&storage.in);
         sin.sin_family = AF_INET;
         sin.sin_port = convert_port_byte_order(endpoint.port().value());
-        std::memcpy(&sin.sin_addr, bytes.data(), 4);
-        std::memcpy(&storage.in, &sin, sizeof(sin));
-        return static_cast<ngtcp2_socklen>(sizeof(sockaddr_in));
+        std::memcpy(&sin.sin_addr, bytes.data(), bytes.size());
+        return static_cast<ngtcp2_socklen>(sizeof(sin));
     }
-    sockaddr_in6 sin6{};
+    auto& sin6 = *std::construct_at(&storage.in6);
     sin6.sin6_family = AF_INET6;
     sin6.sin6_port = convert_port_byte_order(endpoint.port().value());
     sin6.sin6_scope_id = addr.scope_id();
-    std::memcpy(&sin6.sin6_addr, bytes.data(), 16);
-    std::memcpy(&storage.in6, &sin6, sizeof(sin6));
-    return static_cast<ngtcp2_socklen>(sizeof(sockaddr_in6));
+    std::memcpy(&sin6.sin6_addr, bytes.data(), bytes.size());
+    return static_cast<ngtcp2_socklen>(sizeof(sin6));
 }
 
 [[nodiscard]] ip_endpoint decode_native_endpoint(const ngtcp2_addr& address) noexcept {
@@ -64,15 +63,13 @@ namespace {
     if (address.addr->sa_family == AF_INET && address.addrlen >= sizeof(sockaddr_in)) {
         sockaddr_in sin{};
         std::memcpy(&sin, address.addr, sizeof(sin));
-        std::array<std::uint8_t, 4> octets{};
-        std::memcpy(octets.data(), &sin.sin_addr, octets.size());
+        const auto octets = std::bit_cast<std::array<std::uint8_t, 4>>(sin.sin_addr);
         return ip_endpoint{ip_address::ipv4(octets), port_number{convert_port_byte_order(sin.sin_port)}};
     }
     if (address.addr->sa_family == AF_INET6 && address.addrlen >= sizeof(sockaddr_in6)) {
         sockaddr_in6 sin6{};
         std::memcpy(&sin6, address.addr, sizeof(sin6));
-        std::array<std::uint8_t, 16> octets{};
-        std::memcpy(octets.data(), &sin6.sin6_addr, octets.size());
+        const auto octets = std::bit_cast<std::array<std::uint8_t, 16>>(sin6.sin6_addr);
         return ip_endpoint{ip_address::ipv6(octets, sin6.sin6_scope_id), port_number{convert_port_byte_order(sin6.sin6_port)}};
     }
     return {};
