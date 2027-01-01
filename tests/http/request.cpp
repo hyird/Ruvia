@@ -263,7 +263,7 @@ TEST(Ruvia, early_data_and_end_to_end_controls_are_header_only) {
     EXPECT_FALSE(is_valid_http_response_field("EARLY-DATA", "1"));
     http_response response;
     EXPECT_THROW(response.header("Early-Data", "1"), std::invalid_argument);
-    for (const auto field : {http_header_view{"early-data", "1"}, {"Priority", "u=2"}, {"Want-Content-Digest", "sha-256=1"}, {"want-repr-digest", "sha-512=10"}}) {
+    for (const auto field : {http_header_view{"early-data", "1"}, {"Priority", "u=2"}, {"Want-Content-Digest", "sha-256=1"}, {"want-repr-digest", "sha-512=10"}, {"Accept-Patch", "text/patch"}, {"accept-query", "application/sql"}}) {
         SCOPED_TRACE(field.name());
         http_request_trailers request;
         EXPECT_EQ(request.append(field.name(), field.value()), http_request_trailer_status::forbidden_field);
@@ -271,6 +271,21 @@ TEST(Ruvia, early_data_and_end_to_end_controls_are_header_only) {
         EXPECT_TRUE(rejects_response_trailers(trailers));
         EXPECT_FALSE(is_valid_http_response_field("Trailer", field.name()));
         EXPECT_THROW(response.header("Connection", field.name()), std::invalid_argument);
+    }
+}
+
+TEST(Ruvia, patch_and_query_advertisements_use_distinct_response_grammars) {
+    EXPECT_FALSE(is_valid_http_request_application_field("ACCEPT-PATCH", "text/patch"));
+    EXPECT_FALSE(is_valid_http_request_application_field("Accept-Query", "application/sql"));
+    EXPECT_TRUE(is_valid_http_response_field("accept-patch", R"(application/json-patch+json, text/example;Charset="a,b")"));
+    for (const auto value : {"", "text/*", "*/*", "\"text/example\"", "text/example;flag", "text/example,,text/plain", "text/example,"}) {
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Patch", value)) << value;
+    }
+    for (const auto value : {R"("application/jsonpath", application/sql;charset="UTF-8")", R"("1example/query";profile="a,b\"c";charset=utf-8)", "text/*,\t*/*", R"("*/*";version="2")"}) {
+        EXPECT_TRUE(is_valid_http_response_field("aCcEpT-QuErY", value)) << value;
+    }
+    for (const auto value : {"", "1example/query", "*/json", "application", "text/a/b", "\" text/plain\"", "\"text/plain;charset=utf-8\"", "text/plain;flag", "text/plain;q=0.5", "text/plain;v=?1", "text/plain;Charset=utf-8", "text/plain;x=\"bad\\q\"", "(text/plain)", "?1", "text/*,,*/*", "text/*,"}) {
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Query", value)) << value;
     }
 }
 

@@ -192,8 +192,9 @@ private:
 // own framing. Returns http_response_head_error::response_plan_mismatch when
 // the response status disagrees with commit_plan, or
 // http_response_head_error::invalid_message for invalid trailer intent,
-// Transfer-Encoding, response metadata or required fields (206/401/405/407),
-// before the response changes. Byte ranges use the length kept by the writer.
+// Transfer-Encoding, method/status combinations (206/304/416), metadata or
+// required fields, before the response changes. Byte ranges use the length
+// kept by the writer.
 [[nodiscard]] tl::expected<http_response_stream_head, http_response_head_error> prepare_http_response_stream_head(http_response response, http_response_stream_commit_plan commit_plan);
 
 }  // namespace ruvia

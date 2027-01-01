@@ -21,6 +21,8 @@ http_protocol_error make_http_protocol_error(http_parse_error error) noexcept {
             return http_protocol_error(http_status::request_header_fields_too_large, static_text{"header_too_large"}, "request header is too large");
         case http_parse_error::uri_too_long:
             return http_protocol_error(http_status::uri_too_long, static_text{"uri_too_long"}, "request target is too long");
+        case http_parse_error::method_too_long:
+            return http_protocol_error(http_status::not_implemented, static_text{"method_too_long"}, "request method is too long");
         case http_parse_error::invalid_request_line:
             return http_protocol_error(http_status::bad_request, static_text{"invalid_request_line"}, "invalid request line");
         case http_parse_error::unsupported_http_version:

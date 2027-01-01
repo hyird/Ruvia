@@ -103,7 +103,7 @@ std::string_view http_sf_parser::key() noexcept {
     return read_key();
 }
 
-bool http_sf_parser::parameters() {
+bool http_sf_parser::parameters(parameter_types types) {
     std::size_t count = 0;
     while (consume(';')) {
         if (++count > max_parameters_) {
@@ -114,10 +114,12 @@ bool http_sf_parser::parameters() {
             return false;
         }
         if (consume('=')) {
-            http_sf_value ignored;
-            if (!item(ignored)) {
+            http_sf_value parameter;
+            if (!item(parameter) || (types == parameter_types::text && !parameter.is_text())) {
                 return false;
             }
+        } else if (types == parameter_types::text) {
+            return false;  // A bare parameter denotes Boolean true.
         }
     }
     return true;
@@ -189,6 +191,7 @@ bool http_sf_parser::parse_string(http_sf_value& value, bool retain_text) {
             advance();
             if (ch == '"') {
                 value = {};
+                value.kind_ = http_sf_value::kind_type::string;
                 return true;
             }
             if (ch == '\\') {

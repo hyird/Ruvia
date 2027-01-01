@@ -376,6 +376,11 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
             if (input.resume_) {
                 chunk = {&*input.resume_, 1};
             } else if (input.deferred_bytes_ != 0) {
+                // On an established tunnel PUSH_PROMISE itself is forbidden,
+                // regardless of the ID (RFC 9114 §4.4).
+                if (existing && existing->message_.tunnel_established()) {
+                    return impl_->fail(http3_error_code::frame_unexpected);
+                }
                 chunk = chunk.first(chunk.size() - input.deferred_bytes_);
                 credit += input.deferred_bytes_;
             }

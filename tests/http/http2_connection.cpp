@@ -581,6 +581,12 @@ TEST(Ruvia, http2_public_response_head_plan_content_encoding_and_transfer_encodi
         EXPECT_TRUE(rejected_with(peers.server_.submit_response_head(id, r), ruvia::http_response_head_error::invalid_message));
         EXPECT_FALSE(peers.server_.wants_write());
         r.remove_header("Connection");
+        ruvia::http_response range;
+        range.status(ruvia::http_status::partial_content);
+        range.header("Content-Range", "bytes 1-2/3");
+        range.header("Content-Length", "2");
+        EXPECT_TRUE(rejected_with(peers.server_.submit_streaming_response_head(id, std::move(range)), ruvia::http_response_head_error::invalid_message));
+        EXPECT_FALSE(peers.server_.wants_write());
         r.body("payload");
         const auto plan = peers.server_.submit_response_head(id, r);
         ASSERT_TRUE(plan.has_value());

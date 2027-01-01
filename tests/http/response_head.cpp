@@ -563,6 +563,48 @@ TEST(Ruvia, required_response_fields_are_checked_before_commit_and_on_emission) 
     }
 }
 
+TEST(Ruvia, conditional_and_range_responses_require_an_eligible_request_method) {
+    const auto post = ruvia::test::parse_http1_request_message("POST / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+    const auto query = ruvia::test::parse_http1_request_message("QUERY / HTTP/1.1\r\nHost: a\r\nContent-Type: text/plain\r\nContent-Length: 1\r\n\r\nx");
+    ASSERT_TRUE(post.complete() && query.complete());
+    const auto independent = conn_plan(http_protocol_version::http11);
+    const auto stream = ruvia::plan_http1_response_stream(post.state_.request(), independent, ruvia::http1_close_policy::allow_reuse, ruvia::http1_request_body_consumption::complete);
+    for (const auto status : {http_status::not_modified, http_status::partial_content, http_status::range_not_satisfiable}) {
+        SCOPED_TRACE(status.value());
+        http_response response;
+        response.status(status);
+        if (status == http_status::partial_content) {
+            response.header("Content-Range", "bytes 0-1/3");
+            response.body("ab");
+        }
+        const auto connection = post.state_.connection_plan().require_close();
+        EXPECT_EQ(ruvia::commit_http1_final_response(response, connection), tl::unexpected(http_response_head_error::invalid_message));
+        EXPECT_FALSE(response.header("Connection"));
+        ruvia::http_response_head_buffer output;
+        output.append("previous");
+        const auto get = ruvia::plan_buffered_http_response_write(http_known_method::get, response);
+        EXPECT_EQ(ruvia::append_http1_response_head(response, output, ruvia::plan_http1_buffered_response_head(get, connection)), tl::unexpected(http_response_head_error::response_plan_mismatch));
+        for (const auto method : {http_known_method::post, http_known_method::put, http_known_method::delete_, http_known_method::patch, http_known_method::options, http_known_method::head}) {
+            if (method == http_known_method::head && status == http_status::not_modified) {
+                EXPECT_TRUE(emit_buffered(response, method).starts_with("HTTP/1.1 304 "));
+                continue;
+            }
+            const auto write = ruvia::plan_buffered_http_response_write(method, response);
+            EXPECT_EQ(ruvia::append_http1_response_head(response, output, ruvia::plan_http1_buffered_response_head(write, independent)), tl::unexpected(http_response_head_error::invalid_message));
+        }
+        EXPECT_EQ(output.view(), "previous");
+        // QUERY is an extension in the method enum but supports retrieval of
+        // the selected result, including its ranges (RFC 10008 §§2.6, 2.8).
+        const auto accepted = ruvia::commit_http1_final_response(response, query.state_.connection_plan());
+        ASSERT_TRUE(accepted);
+        const auto write = ruvia::plan_buffered_http_response_write(query.state_.request().known_method(), response);
+        EXPECT_TRUE(emit_head(response, ruvia::plan_http1_buffered_response_head(write, *accepted)).starts_with("HTTP/1.1 " + std::to_string(status.value()) + " "));
+        const auto rejected = ruvia::prepare_http1_response_stream_head(std::move(response), stream);
+        ASSERT_FALSE(rejected);
+        EXPECT_EQ(rejected.error(), http_response_head_error::invalid_message);
+    }
+}
+
 TEST(Ruvia, partial_response_validates_the_selected_range_before_commit_or_emission) {
     const auto connection = ruvia::http1_request_connection_plan::http11_close();
     http_response response;
@@ -641,7 +683,9 @@ TEST(Ruvia, partial_stream_checks_only_the_length_kept_by_the_writer) {
         return response;
     };
     EXPECT_THROW((void)prepare_stream(get, partial()), std::logic_error);
-    EXPECT_THROW((void)prepare_stream("HEAD / HTTP/1.1\r\nHost: a\r\n\r\n", partial()), std::logic_error);
+    auto head = partial();
+    head.header("Content-Length", "2");
+    EXPECT_THROW((void)prepare_stream("HEAD / HTTP/1.1\r\nHost: a\r\n\r\n", std::move(head)), std::logic_error);
     auto correct = partial();
     correct.header("Content-Length", "2");
     const auto known = prepare_stream(get, std::move(correct));
@@ -699,6 +743,23 @@ TEST(Ruvia, content_language_keeps_empty_lists_separate_from_language_tags) {
     EXPECT_NE(emit_buffered(response).find("Content-Language: en_US\r\n"), std::string::npos);
     EXPECT_THROW(response.header("Content-Language", "*"), std::invalid_argument);
     EXPECT_EQ(response.header("Content-Language"), "en_US");
+}
+
+TEST(Ruvia, method_advertisements_preserve_received_lines_until_regenerated) {
+    for (const auto& [name, invalid] : {std::pair{"Accept-Query", "text/plain;q=1"}, {"Accept-Patch", "text/*"}}) {
+        SCOPED_TRACE(name);
+        const std::array received{http_header_view{name, invalid}};
+        EXPECT_TRUE(interim_rejects_untouched(received, '#'));
+        http_response response;
+        ASSERT_TRUE(ruvia::merge_http_304_response_headers(response, received));
+        EXPECT_NE(emit_buffered(response).find(invalid), std::string::npos);
+        response.header(name, "text/plain");
+        EXPECT_THROW(response.header(name, invalid), std::invalid_argument);
+        EXPECT_EQ(response.unique_header(name).value_, "text/plain");
+        response.header(name, "application/example", http_response_header_mode::append);
+        const auto wire = emit_buffered(response);
+        EXPECT_NE(wire.find(std::string(name) + ": text/plain\r\n" + name + ": application/example\r\n"), std::string::npos);
+    }
 }
 
 TEST(Ruvia, alt_svc_clear_stands_alone_only_when_generating_responses) {
@@ -1396,6 +1457,12 @@ TEST(Ruvia, http1_connect_and_upgrade_head_preparation) {
             r.status(ruvia::http_status_code(st));
             r.header("x-tunnel", "established");
             const auto plan = ruvia::prepare_http1_connect_response_head(r, ver);
+            if (r.status() == http_status::partial_content) {
+                // A tunnel cannot enclose a range of a representation.
+                ASSERT_FALSE(plan);
+                EXPECT_EQ(plan.error(), http_response_head_error::invalid_message);
+                continue;
+            }
             ruvia::http_response_head_buffer head;
             ASSERT_TRUE(plan && ruvia::append_http1_response_head(r, head, *plan));
             EXPECT_TRUE(head.view().starts_with("HTTP/1.1 ") && head.view().find("x-tunnel: established\r\n") != std::string_view::npos && head.view().find("Content-Length:") == std::string_view::npos && head.view().find("Transfer-Encoding:") == std::string_view::npos && head.view().ends_with("\r\n\r\n"));

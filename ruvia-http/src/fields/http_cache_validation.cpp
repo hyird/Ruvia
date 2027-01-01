@@ -51,6 +51,13 @@ public:
     // RFC 9111 §4.1: borrow up to the next edit. Only Accept-family
     // fields fold OWS and token case. The view lasts until the next call.
     [[nodiscard]] std::string_view next_part() noexcept {
+        if (quote_ == quote_mode::token && line_.starts_with('"')) {
+            line_.remove_prefix(1);
+            quote_ = quote_mode::none;
+        }
+        if (quote_ != quote_mode::none && redundant_escape(line_)) {
+            line_.remove_prefix(1);
+        }
         if (line_.empty()) {
             if (!next_line()) {
                 return {};
@@ -65,23 +72,35 @@ public:
         for (; size < line_.size(); ++size) {
             const char ch = line_[size];
             if (ch == '"') {
-                quoted_ = !quoted_;
-            } else if (quoted_) {
-                if (ch == '\\' && size + 1 < line_.size()) {
-                    ++size;
+                if (quote_ == quote_mode::token) {
+                    break;
                 }
+                quote_ = quote_ == quote_mode::none ? quote_mode::literal : quote_mode::none;
+            } else if (quote_ != quote_mode::none && ch == '\\') {
+                if (redundant_escape(line_.substr(size))) {
+                    break;
+                }
+                ++size;
+            } else if (quote_ == quote_mode::literal || (quote_ == quote_mode::token && !charset_)) {
+                continue;
             } else if (folds_separator(ch)) {
-                if (line_.size() - size < 3 || line_[size + 1] != ' ' || is_http_ows_char(line_[size + 2])) {
+                if ((ch == ';' && field_name_ == "accept") || line_.size() - size < 3 || line_[size + 1] != ' ' || is_http_ows_char(line_[size + 2])) {
                     break;
                 }
                 ++size;
             } else if (is_http_ows_char(ch)) {
                 break;
             } else if (ch == '=') {
-                // Parameter names are case-insensitive, but values need not
-                // be (RFC 9110 §5.6.6). Quoted values use the branch above.
-                while (size + 1 < line_.size() && is_http_token_char(static_cast<unsigned char>(line_[size + 1]))) {
-                    ++size;
+                // RFC 9110 §5.6.6: a token has the same value inside quotes.
+                const auto value = line_.substr(size + 1);
+                if (value.starts_with('"') && field_name_ == "accept" && quoted_parameter_is_token(value)) {
+                    const auto prefix = line_.substr(0, size + 1);
+                    line_.remove_prefix(size + 2);
+                    quote_ = quote_mode::token;
+                    return prefix;
+                }
+                if (!charset_) {
+                    size += http_token_prefix_size(value);
                 }
             } else if (ch >= 'A' && ch <= 'Z') {
                 if (size != 0) {
@@ -105,6 +124,9 @@ public:
         const char separator = line_.front();
         line_.remove_prefix(1);
         skip_ows();
+        // RFC 9110 §8.3.1: unlike arbitrary media type parameters, charset
+        // names are case-insensitive in both token and quoted form.
+        charset_ = separator == ';' && field_name_ == "accept" && http_ascii_equals_ignore_case(line_.substr(0, 8), "charset=");
         return separator == ',' ? ", " : "; ";
     }
 
@@ -145,8 +167,33 @@ public:
     }
 
 private:
+    enum class quote_mode { none,
+        literal,
+        token };
+
     [[nodiscard]] static bool folds_separator(char ch) noexcept {
         return ch == ',' || ch == ';';
+    }
+
+    // RFC 9110 §5.6.4: only DQUOTE and backslash need to stay escaped.
+    // At a field-line boundary the escaped octet is the joining comma.
+    [[nodiscard]] static bool redundant_escape(std::string_view value) noexcept {
+        return value.starts_with('\\') && (value.size() == 1 || (value[1] != '"' && value[1] != '\\'));
+    }
+
+    [[nodiscard]] static bool quoted_parameter_is_token(std::string_view value) noexcept {
+        http_quoted_string_cursor cursor(value);
+        unsigned char byte = 0;
+        while (cursor.next(byte)) {
+            if (!is_http_token_char(byte)) {
+                return false;
+            }
+        }
+        if (!cursor.closed() || cursor.consumed() == 2) {
+            return false;
+        }
+        const auto rest = http_trim_ows(value.substr(cursor.consumed()));
+        return rest.empty() || folds_separator(rest.front());
     }
 
     void skip_ows() noexcept {
@@ -160,7 +207,8 @@ private:
     std::string_view field_name_;
     std::string_view line_;
     bool fold_separators_;
-    bool quoted_{false};
+    quote_mode quote_{quote_mode::none};
+    bool charset_{false};
     char folded_{};
 };
 

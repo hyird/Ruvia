@@ -41,7 +41,8 @@ namespace ruvia::detail {
 
 // These lists are checked on insertion, before a response has a status.
 [[nodiscard]] constexpr bool response_list_checked_on_insertion(http_field_kind kind) noexcept {
-    return kind == http_field_kind::content_language || kind == http_field_kind::content_encoding || kind == http_field_kind::via ||
+    return kind == http_field_kind::accept_patch || kind == http_field_kind::accept_query ||
+        kind == http_field_kind::content_language || kind == http_field_kind::content_encoding || kind == http_field_kind::via ||
         kind == http_field_kind::authentication_info || kind == http_field_kind::proxy_authentication_info || kind == http_field_kind::alt_svc;
 }
 

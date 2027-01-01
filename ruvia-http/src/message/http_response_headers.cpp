@@ -1549,6 +1549,8 @@ bool http_connection_option_conflicts_with_managed_field(std::string_view option
         case http_field_kind::accept_charset:
         case http_field_kind::accept_encoding:
         case http_field_kind::accept_language:
+        case http_field_kind::accept_patch:
+        case http_field_kind::accept_query:
         case http_field_kind::cache_control:
         case http_field_kind::date:
         case http_field_kind::max_forwards:

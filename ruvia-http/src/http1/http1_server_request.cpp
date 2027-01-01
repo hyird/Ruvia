@@ -69,16 +69,23 @@ using ruvia::detail::parse_request_line;
 using ruvia::detail::parse_request_target;
 using ruvia::detail::parsed_request_header_block;
 
-// RFC 9112 §3: an oversized target gets 414 even if its terminating SP
-// arrived, but the fixed-width version suffix no longer fits in the line.
+// RFC 9112 §3: distinguish a method that can never fit even the shortest
+// request line (501) from a target that leaves no room for the version (414).
 [[nodiscard]] http_parse_error classify_head_cap(std::string_view buffer, std::size_t leading_bytes, std::size_t request_line_end) noexcept {
     buffer = buffer.substr(0, ruvia::max_http_header_bytes);
     if (request_line_end != 0 || leading_bytes >= buffer.size()) {
         return http_parse_error::header_too_large;
     }
     const auto line = buffer.substr(leading_bytes);
-    const auto method_end = line.find(' ');
-    if (method_end == std::string_view::npos || method_end + 1 == line.size()) {
+    const auto method_end = http_token_prefix_size(line);
+    if (method_end < line.size() && line[method_end] != ' ') {
+        return http_parse_error::invalid_request_line;
+    }
+    constexpr auto shortest_tail = std::string_view(" /").size() + detail::request_line_suffix_bytes;
+    if (method_end > max_http_header_bytes - shortest_tail) {
+        return http_parse_error::method_too_long;
+    }
+    if (method_end + 1 >= line.size()) {
         return http_parse_error::header_too_large;
     }
     const auto target_end = line.find_first_of(" \r\n", method_end + 1);
@@ -220,14 +227,6 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
     const auto known_method = request_.known_method();
     http_request_access::set_target(request_, target);
     http_request_access::set_protocol_version(request_, protocol_version);
-    // Publish the version-specific request contract before any validation that
-    // can fail after the version line itself has been accepted. The final
-    // disposition is already derived from the parsed Connection fields and is
-    // tightened to close by body/response policy later.
-    connection_plan_ = plan_http1_request_connection(protocol_version, {.close_ = block.connection_options_.close(), .keep_alive_ = block.connection_options_.keep_alive()});
-    if (known_method == http_known_method::connect) {
-        connection_plan_ = connection_plan_.with_tunnel_request();
-    }
     // RFC 9110 10.1.4 obliges the TE sender to list "TE" in Connection; it does
     // not oblige the recipient to reject. The server never acts on TE (it does
     // not condition trailers on it), so a bare TE is simply ignored.
@@ -248,6 +247,9 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
     if (!framing) {
         return fail(framing.error());
     }
+    // A rejected head keeps only the version and mandatory close established
+    // at the request line; publish the method together with a complete request.
+    connection_plan_ = plan_http1_request_connection(protocol_version, {.close_ = block.connection_options_.close(), .keep_alive_ = block.connection_options_.keep_alive()}, known_method);
     body_plan_ = http1_request_body_plan(framing->framing_, framing->expectations_);
     state_ = codec_state::finished;
     return http1_server_request_parse_result(header_bytes, decode_complete{});

@@ -580,11 +580,15 @@ std::optional<websocket_event> websocket_protocol::next_event() & {
             }
             impl_->bytes_received_ = saturating_add<std::uint64_t>(impl_->bytes_received_, impl_->pending_consume_);
             const auto& frame = *read.get_if<websocket_frame_view>();
+            const bool at_eof = impl_->eof_received_ && impl_->pending_input_bytes() == 0;
             if (is_websocket_control_frame_kind(frame.kind())) {
-                if (!batch.empty() && frame.kind() != websocket_frame_kind::close && !impl_->retain_fragments(batch)) {
+                // A received Ping already requires a Pong, even if saving the
+                // interrupted message then fails (RFC 6455 §§5.4, 5.5.2).
+                auto event = impl_->receive_control(frame);
+                if (!batch.empty() && !at_eof && frame.kind() != websocket_frame_kind::close && !impl_->retain_fragments(batch)) {
                     return impl_->fail(websocket_protocol_failure::message_too_large);
                 }
-                return impl_->receive_control(frame);
+                return event;
             }
             const bool continuation = frame.kind() == websocket_frame_kind::continuation;
             auto message = continuation ? *impl_->inbound_fragments_ : detail::websocket_inbound_fragments{static_cast<websocket_opcode>(frame.kind()), frame.compressed()};
@@ -596,6 +600,11 @@ std::optional<websocket_event> websocket_protocol::next_event() & {
                 // (RFC 6455 §§5.6, 7.1.7, 8.1). Compressed text is checked after inflate.
                 if (!message.compressed_ && message.opcode_ == websocket_opcode::text && (!message.utf8_.append(payload) || (frame.final() && !message.utf8_.complete()))) {
                     return impl_->fail(websocket_protocol_failure::invalid_payload_data);
+                }
+                // No continuation can arrive after EOF. Do not charge storage
+                // for a partial message that must be discarded (§7.1.5).
+                if (!frame.final() && at_eof) {
+                    break;
                 }
                 if (!impl_->collect_fragment(frame, batch)) {
                     return impl_->fail(websocket_protocol_failure::message_too_large);

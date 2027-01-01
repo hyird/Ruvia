@@ -46,10 +46,10 @@ inline constexpr std::string_view chunked_transfer_encoding_header = "Transfer-E
 
 inline constexpr std::string_view content_length_name = "Content-Length";
 
-// Separately supplied connection and body plans must agree on the message
-// boundary: a CONNECT rejection is not a HEAD response (RFC 9112 §6.3).
+// A separately constructed body plan cannot change the request method to
+// bypass conditional response rules or change the message boundary.
 [[nodiscard]] bool matches_http1_request_semantics(http1_request_connection_plan connection, http_response_body_plan body) noexcept {
-    return !connection.tunnel_request() || body.content_semantics() == classify_http_response_content_semantics(http_known_method::connect, body.response_status());
+    return connection.request_method() == http_known_method::unknown || connection.request_method() == body.request_method();
 }
 
 // RFC 9112 §6.3: neither a 101 nor a successful CONNECT carries HTTP
@@ -168,7 +168,7 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
     // commit_http1_response: either switch at the empty line or close after
     // the rejection, never resume HTTP (RFC 9112 §6.3, RFC 9931 §8).
     const bool reuse = plan.connection_plan_.close_policy() == http1_close_policy::allow_reuse;
-    if (!detail::matches_http1_request_semantics(plan.connection_plan_, body_plan) || (reuse && (plan.connection_plan_.tunnel_request() || body_plan.request_method() == http_known_method::connect))) {
+    if (!detail::matches_http1_request_semantics(plan.connection_plan_, body_plan) || (reuse && body_plan.request_method() == http_known_method::connect)) {
         return tl::unexpected(http_response_head_error::response_plan_mismatch);
     }
     const auto framed = buffered ? detail::plan_framed_buffered_response_fields(body_plan, framing.content_length(), response) : detail::plan_framed_streaming_response_fields(body_plan, response);
@@ -196,7 +196,7 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
     // Those delimiters replace Content-Length except suppressed HEAD metadata.
     const bool close_delimited = framing.kind() == http1_framing_kind::close_delimited && !body_plan.body_suppressed();
     const auto content_length = emit_chunked_transfer_encoding || close_delimited ? std::nullopt : framed->content_length();
-    if (!detail::has_required_response_fields(response, content_length, body_plan.content_semantics() == http_response_content_semantics::connect_tunnel)) {
+    if (!detail::has_required_response_fields(response, content_length, body_plan.request_method())) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     const auto known_bits = detail::response_known_header_bits(response);
@@ -477,13 +477,13 @@ void mark_http1_connection_close(http_response& response, http1_connection_close
 
 namespace {
 
-[[nodiscard]] tl::expected<http1_request_connection_plan, http_response_head_error> commit_http1_response(http_response& response, http1_request_connection_plan plan, std::optional<std::uint64_t> content_length) {
+[[nodiscard]] tl::expected<http1_request_connection_plan, http_response_head_error> commit_http1_response(http_response& response, http1_request_connection_plan plan, http_known_method method, std::optional<std::uint64_t> content_length) {
     // RFC 9112 §6.3: a 2xx CONNECT switches to tunnel bytes at the end of
     // the head. Only prepare_http1_connect_response_head handles that handoff.
     if (!response.status().is_final() || (plan.tunnel_request() && response.status().is_successful())) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
-    if (!detail::has_required_response_fields(response, content_length, plan.tunnel_request())) {
+    if (!detail::has_required_response_fields(response, content_length, method)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     const auto http1_control_result = detail::http1_final_response_control_plan(response);
@@ -530,7 +530,7 @@ namespace {
 
 tl::expected<http1_request_connection_plan, http_response_head_error> commit_http1_final_response(http_response& response, http1_request_connection_plan plan) {
     const auto length = response.status() == http_status::partial_content && response.has_body() ? std::optional{response.body_size()} : std::nullopt;
-    return commit_http1_response(response, plan, length);
+    return commit_http1_response(response, plan, plan.request_method(), length);
 }
 
 http1_response_stream_plan plan_http1_response_stream(const http_request& request, http1_request_connection_plan connection_plan, http1_close_policy close_policy, http1_request_body_consumption consumption) noexcept {
@@ -548,7 +548,7 @@ http1_response_stream_plan plan_http1_response_stream(const http_request& reques
         }
     }
     const auto method = request.known_method();
-    if (method == http_known_method::connect) {
+    if (method == http_known_method::connect && connection_plan.request_method() == http_known_method::unknown) {
         connection_plan = connection_plan.with_tunnel_request();
     }
     return http1_response_stream_plan(framing, connection_plan, close_policy, method);
@@ -580,15 +580,8 @@ tl::expected<prepared_http1_response_stream, http_response_head_error> prepare_h
     if (plan.close_policy() == http1_close_policy::close_after_response || (framing.kind() == http1_framing_kind::close_delimited && !body_plan.body_suppressed())) {
         planned_connection = planned_connection.require_close();
     }
-    auto length = framing.kind() == http1_framing_kind::known_length ? std::optional{framing.content_length()} : std::nullopt;
-    if (response.status() == http_status::partial_content && plan.request_method() == http_known_method::head) {
-        const auto fields = detail::plan_framed_streaming_response_fields(body_plan, response);
-        if (!fields) {
-            return tl::unexpected(fields.error());
-        }
-        length = fields->content_length();
-    }
-    const auto committed = commit_http1_response(response, planned_connection, length);
+    const auto length = framing.kind() == http1_framing_kind::known_length ? std::optional{framing.content_length()} : std::nullopt;
+    const auto committed = commit_http1_response(response, planned_connection, plan.request_method(), length);
     if (!committed) {
         return tl::unexpected(committed.error());
     }
@@ -762,7 +755,7 @@ std::variant<prepared_http1_interim_response, http1_interim_response_buffer_too_
 }
 
 tl::expected<http1_response_head_plan, http_response_head_error> prepare_http1_connect_response_head(const http_response& response, http_protocol_version version) {
-    if ((version != http_protocol_version::http10 && version != http_protocol_version::http11) || !response.status().is_successful() || !detail::valid_http1_handoff_body(response) || !detail::valid_http_response_metadata(response.headers())) {
+    if ((version != http_protocol_version::http10 && version != http_protocol_version::http11) || !response.status().is_successful() || !detail::valid_http1_handoff_body(response) || !detail::has_required_response_fields(response, std::nullopt, http_known_method::connect)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     const auto control = detail::http1_final_response_control_plan(response);

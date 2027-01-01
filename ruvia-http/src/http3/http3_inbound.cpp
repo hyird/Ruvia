@@ -216,7 +216,7 @@ int http3_connection::impl::recv_header_callback(nghttp3_conn*, std::int64_t str
 
 int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t stream_id, int fin, void* user_data, void* stream_user_data) noexcept {
     auto& self = *static_cast<impl*>(user_data);
-    return callback_guard(self, [&] {
+    const int status = callback_guard(self, [&] {
         auto* stream = stream_user_data != nullptr ? static_cast<stream_state*>(stream_user_data) : self.find_stream(stream_id);
         if (stream == nullptr || (!stream->message_.read_aborted() && !stream->decoding_section_)) {
             throw std::logic_error("nghttp3 ended unknown field section");
@@ -265,6 +265,12 @@ int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t str
             if (result != detail::binary_response_result::informational) {
                 self.highest_final_response_id_ = (std::max)(self.highest_final_response_id_, stream_id);
             }
+            // The promise header can arrive with the response or while its
+            // status is still blocked on QPACK. The tunnel starts at the 2xx.
+            if (raw.deferred_promise_ && stream->message_.tunnel_established()) {
+                (void)self.fail(http3_error_code::frame_unexpected);
+                return;
+            }
             if (result == detail::binary_response_result::cancel_request) {
                 ++self.received_stream_progress_;
                 self.reject_received_message(*stream, http3_error_code::request_cancelled, fin != 0);
@@ -282,6 +288,7 @@ int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t str
         ++self.received_stream_progress_;
         stream->section_.emplace<std::monostate>();
     });
+    return self.connection_error_ ? NGHTTP3_ERR_CALLBACK_FAILURE : status;
 }
 
 int http3_connection::impl::stop_sending_callback(nghttp3_conn*, std::int64_t stream_id, std::uint64_t error, void* user_data, void*) noexcept {

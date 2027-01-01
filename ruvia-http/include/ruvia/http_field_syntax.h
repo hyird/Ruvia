@@ -115,7 +115,7 @@ inline constexpr std::array<bool, 256> http_field_value_char_table = [] {
 // Content-Language, Trailer, ETag, Allow, Accept-Ranges, Vary, Accept,
 // Accept-Encoding, Date, Last-Modified, Expires, Age, Cache-Control, Retry-After, Server,
 // Location, Content-Location, Via, Authentication-Info, Proxy-Authentication-Info,
-// Alt-Svc and Capsule-Protocol), without allocating.
+// Alt-Svc, Accept-Patch, Accept-Query and Capsule-Protocol), without allocating.
 // Rejects Forwarded and Alt-Used in responses (RFC 7239 §4, RFC 7838 §5).
 // Does not apply request value grammar, request-managed
 // field bans, or recipient checks. Callers remain responsible

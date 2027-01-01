@@ -62,6 +62,8 @@ constexpr auto http_field_definitions = std::to_array<http_field_classification>
     {"set-cookie", http_field_kind::other, response_header_set_cookie},
     {"user-agent", http_field_kind::user_agent, 0},
     {"retry-after", http_field_kind::other, response_header_retry_after},
+    {"accept-patch", http_field_kind::accept_patch, 0},
+    {"accept-query", http_field_kind::accept_query, 0},
     {"content-type", http_field_kind::content_type, response_header_content_type},
     {"max-forwards", http_field_kind::max_forwards, 0},
     {"accept-ranges", http_field_kind::other, response_header_accept_ranges},
