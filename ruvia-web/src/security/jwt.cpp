@@ -20,6 +20,7 @@
 
 #include <openssl/crypto.h>
 
+#include "context/context_access.h"
 #include "context/inline_storage.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
@@ -1230,7 +1231,12 @@ struct jwt_auth_state final {
     jwt_auth_state(const jwt_auth_state&) = delete;
     jwt_auth_state& operator=(const jwt_auth_state&) = delete;
 
-    [[nodiscard]] tl::expected<std::string_view, jwt_auth_failure> token(const context& c) const {
+    struct request_token final {
+        std::string_view value_;
+        bool from_query_;
+    };
+
+    [[nodiscard]] tl::expected<request_token, jwt_auth_failure> token(const context& c) const {
         const auto request = c.request();
         const auto header = request.unique_header(config_.header_name_);
         if (header.status_ == unique_lookup_status::repeated) {
@@ -1245,12 +1251,12 @@ struct jwt_auth_state final {
                 if (header.status_ == unique_lookup_status::found || query.value_.empty()) {
                     return tl::unexpected(jwt_auth_failure::invalid_request);
                 }
-                return query.value_;
+                return request_token{query.value_, true};
             }
         }
         if (header.status_ == unique_lookup_status::found) {
             if (const auto value = extract_auth_token(header.value_, config_.scheme_)) {
-                return *value;
+                return request_token{*value, false};
             }
             if (http_ascii_equals_ignore_case(header.value_.substr(0, header.value_.find_first_of(" \t")), config_.scheme_)) {
                 return tl::unexpected(jwt_auth_failure::invalid_token);
@@ -1272,16 +1278,19 @@ std::shared_ptr<const jwt_auth_state> prepare_jwt_auth(jwt_auth_config config) {
     return std::make_shared<const jwt_auth_state>(std::move(config));
 }
 
-jwt_auth_result verify_jwt_request(const jwt_auth_state& state, const context& c) {
+jwt_auth_result verify_jwt_request(const jwt_auth_state& state, context& c) {
     const auto token = state.token(c);
     if (!token) {
         return tl::unexpected(token.error());
     }
     auto options = state.options_;
-    options.token_ = *token;
+    options.token_ = token->value_;
     auto verified = verify_jwt_internal(options, state.plan_);
     if (!verified) {
         return tl::unexpected(jwt_auth_failure::invalid_token);
+    }
+    if (token->from_query_ && http_ascii_equals_ignore_case(state.config_.scheme_, "Bearer")) {
+        context_access::response_state(c).default_private_cache_on_success();
     }
     return std::move(*verified);
 }

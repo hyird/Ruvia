@@ -15,7 +15,7 @@ enum class http_media_type_use { syntax,
     content_type,
     generated_accept };
 
-[[nodiscard]] bool valid_http_media_type(std::string_view value, http_media_type_use use) noexcept;
+[[nodiscard]] bool valid_http_media_type(std::string_view value, http_media_type_use use, std::string_view enclosing_boundary = {}) noexcept;
 [[nodiscard]] bool valid_generated_accept_query(std::string_view value) noexcept;
 
 struct offer_selection final {

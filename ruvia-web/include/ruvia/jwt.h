@@ -468,7 +468,7 @@ enum class jwt_auth_failure : std::uint8_t { missing,
     invalid_request,
     invalid_token };
 using jwt_auth_result = tl::expected<verified_jwt::value_type, jwt_auth_failure>;
-[[nodiscard]] jwt_auth_result verify_jwt_request(const jwt_auth_state& state, const context& c);
+[[nodiscard]] jwt_auth_result verify_jwt_request(const jwt_auth_state& state, context& c);
 [[nodiscard]] task<void> reject_jwt_request(const jwt_auth_state& state, context& c, jwt_auth_failure failure);
 }  // namespace detail
 

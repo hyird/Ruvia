@@ -732,7 +732,7 @@ void http_accumulate_media_type_acceptance(std::string_view accept, std::span<me
 
 }  // namespace
 
-bool valid_http_media_type(std::string_view value, http_media_type_use use) noexcept {
+bool valid_http_media_type(std::string_view value, http_media_type_use use, std::string_view enclosing_boundary) noexcept {
     const auto [token, suffix] = split_http_field_parameters(value);
     http_media_type_parts parts;
     const bool accept = use == http_media_type_use::generated_accept;
@@ -742,7 +742,8 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use) noex
     // RFC 9110 §8.3.3: the boundary identifies the parts of an actual
     // representation, not a media type advertised in Accept-Patch.
     if (use == http_media_type_use::content_type && http_ascii_equals_ignore_case(parts.type_, "multipart")) {
-        return multipart_boundary_from_parameters(suffix).has_value();
+        const auto boundary = multipart_boundary_from_parameters(suffix);
+        return boundary && (enclosing_boundary.empty() || !boundary->value().starts_with(enclosing_boundary));
     }
     http_media_type_parameters::storage_type storage;
     return http_media_type_parameters{&storage}.parse(suffix, parts, accept ? parameter_role::generated_range : parameter_role::media_type);

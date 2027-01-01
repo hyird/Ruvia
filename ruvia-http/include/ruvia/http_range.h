@@ -232,6 +232,7 @@ private:
     std::string content_type_;
     std::array<char, 68> content_range_{};
     std::uint8_t content_range_size_{0};
+    std::uint8_t delimiter_progress_{0};
     bool single_mode_{false};
     std::uint64_t representation_length_{0};
     std::uint64_t content_length_{0};

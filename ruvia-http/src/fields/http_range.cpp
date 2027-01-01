@@ -18,6 +18,7 @@
 
 #include "fields/http_content_range_wire.h"
 #include "fields/http_field_text.h"
+#include "fields/http_negotiation_common.h"
 #include "message/http_wire_writer.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
@@ -65,7 +66,35 @@ using range_type_buffer = std::array<char, range_type_prefix.size() + detail::ma
 }
 
 [[nodiscard]] bool valid_multipart_range_fields(std::string_view media_type, std::string_view boundary) noexcept {
-    return valid_range_media_type(media_type) && multipart_boundary::try_parse(boundary).has_value();
+    return multipart_boundary::try_parse(boundary).has_value() &&
+        (media_type.empty() || detail::valid_http_media_type(media_type, detail::http_media_type_use::content_type, boundary));
+}
+
+// RFC 2046 §5.1: even a line starting with the delimiter is reserved.
+// Match only the bytes of each selected slice. Its header supplies the
+// initial CRLF, and a partial match can continue in another input chunk.
+[[nodiscard]] std::uint8_t scan_range_payload(std::string_view bytes, std::string_view boundary, std::uint8_t matched) {
+    constexpr std::string_view prefix = "\r\n--";
+    static_assert(prefix.size() + detail::max_multipart_boundary_size <= UINT8_MAX);
+    while (!bytes.empty()) {
+        if (matched == 0) {
+            const auto cr = bytes.find('\r');
+            if (cr == std::string_view::npos) {
+                break;
+            }
+            bytes.remove_prefix(cr);
+        }
+        const auto expected = matched < prefix.size() ? prefix[matched] : boundary[matched - prefix.size()];
+        if (bytes.front() == expected) {
+            if (++matched == prefix.size() + boundary.size()) {
+                throw std::invalid_argument("multipart boundary occurs in byte-range payload");
+            }
+        } else {
+            matched = bytes.front() == '\r' ? 1 : 0;
+        }
+        bytes.remove_prefix(1);
+    }
+    return matched;
 }
 
 template <typename sink_type>
@@ -356,7 +385,9 @@ void detail::set_buffered_multipart_ranges(http_response& response, std::string_
     body.reserve(static_cast<std::size_t>(size.total_));
     detail::http_string_wire_sink sink(body);
     append_multipart_ranges(sink, input, representation.size(), [&](http_byte_range range) {
-        sink.append(representation.substr(static_cast<std::size_t>(range.offset_), static_cast<std::size_t>(range.length_)));
+        const auto bytes = representation.substr(static_cast<std::size_t>(range.offset_), static_cast<std::size_t>(range.length_));
+        (void)scan_range_payload(bytes, input.boundary_, 2);
+        sink.append(bytes);
     });
 
     // Finish reading any borrowed part type before replacing the outer field.
@@ -634,6 +665,7 @@ http_byte_range_slicer::http_byte_range_slicer(http_byte_range_slicer&& other) n
     content_type_(std::move(other.content_type_)),
     content_range_(other.content_range_),
     content_range_size_(std::exchange(other.content_range_size_, 0)),
+    delimiter_progress_(std::exchange(other.delimiter_progress_, 0)),
     single_mode_(std::exchange(other.single_mode_, false)),
     representation_length_(std::exchange(other.representation_length_, 0)),
     content_length_(std::exchange(other.content_length_, 0)),
@@ -650,6 +682,7 @@ http_byte_range_slicer& http_byte_range_slicer::operator=(http_byte_range_slicer
         content_type_ = std::move(other.content_type_);
         content_range_ = other.content_range_;
         content_range_size_ = std::exchange(other.content_range_size_, 0);
+        delimiter_progress_ = std::exchange(other.delimiter_progress_, 0);
         single_mode_ = std::exchange(other.single_mode_, false);
         representation_length_ = std::exchange(other.representation_length_, 0);
         content_length_ = std::exchange(other.content_length_, 0);
@@ -744,6 +777,7 @@ void http_byte_range_slicer::write(std::uint64_t chunk_offset, std::string_view 
     }
 
     const bool is_multipart = total_ranges > 1;
+    auto delimiter_progress = delimiter_progress_;
     const auto output_size = output.size();
     std::size_t planned_bytes = 0;
     {
@@ -770,6 +804,9 @@ void http_byte_range_slicer::write(std::uint64_t chunk_offset, std::string_view 
             const auto slice_start = static_cast<std::size_t>(next_needed - chunk_offset);
             const auto copy_bytes = static_cast<std::size_t>((std::min<std::uint64_t>)(range.length_ - dry_progress, chunk_size - slice_start));
             add_planned(copy_bytes);
+            if (is_multipart) {
+                delimiter_progress = scan_range_payload(chunk.substr(slice_start, copy_bytes), boundary_, dry_progress == 0 ? 2 : delimiter_progress);
+            }
             dry_progress += copy_bytes;
             if (dry_progress != range.length_) {
                 break;
@@ -823,6 +860,7 @@ void http_byte_range_slicer::write(std::uint64_t chunk_offset, std::string_view 
     current_offset_ = chunk_end;
     range_index_ = index;
     range_progress_ = progress;
+    delimiter_progress_ = delimiter_progress;
 }
 
 void http_byte_range_slicer::finish() const {
@@ -833,6 +871,7 @@ void http_byte_range_slicer::finish() const {
 
 void http_byte_range_slicer::reset(std::uint64_t start_offset) noexcept {
     current_offset_ = start_offset;
+    delimiter_progress_ = 0;
     range_progress_ = 0;
     range_index_ = 0;
 }

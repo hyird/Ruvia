@@ -26,6 +26,7 @@
 #include <asio/use_awaitable.hpp>
 #include <gtest/gtest.h>
 #include <ngtcp2/ngtcp2.h>
+#include <ngtcp2/ngtcp2_crypto.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
 
@@ -1472,6 +1473,45 @@ TEST(Ruvia, http3_version_negotiation_echoes_version_independent_connection_ids)
     EXPECT_EQ(header.version_, 0U);
     EXPECT_TRUE(std::ranges::equal(header.dcid_, source));
     EXPECT_TRUE(std::ranges::equal(header.scid_, destination));
+}
+
+TEST(Ruvia, http3_retry_listener_challenges_unrecognized_address_tokens) {
+    const auto endpoint = h3_group_server::shared().retry_endpoint();
+    for (const auto first : {std::uint8_t{0}, static_cast<std::uint8_t>(NGTCP2_CRYPTO_TOKEN_MAGIC_RETRY2)}) {
+        // v1 Initial with an opaque three-byte token, including a possible
+        // collision with this implementation's Retry prefix (erratum 7861).
+        std::string packet(
+            "\xc0\0\0\0\x01\x08"
+            "abcdefgh\x08"
+            "ABCDEFGH\x03",
+            24);
+        packet.push_back(static_cast<char>(first));
+        packet.append("xy");
+        const auto payload = 1200 - packet.size() - 2;
+        packet.push_back(static_cast<char>(0x40 | (payload >> 8)));
+        packet.push_back(static_cast<char>(payload & 0xff));
+        packet.resize(1200, '\0');
+
+        asio::io_context io;
+        asio::ip::udp::socket socket(io, asio::ip::udp::v4());
+        socket.connect(endpoint);
+        std::array<std::byte, 1200> reply{};
+        std::size_t received = 0;
+        socket.send(asio::buffer(packet));
+        socket.async_receive(asio::buffer(reply), [&received](std::error_code error, std::size_t size) {
+            if (!error) {
+                received = size;
+            }
+        });
+        io.run_for(3s);
+        ASSERT_GT(received, 0U);
+        EXPECT_EQ(reply.front() & std::byte{0xf0}, std::byte{0xf0});
+        const auto header = ruvia::decode_quic_packet_version_cid(ruvia::byte_view(reply).first(received), 0);
+        ASSERT_EQ(header.status_, ruvia::quic_packet_version_status::ok);
+        EXPECT_EQ(header.version_, ruvia::quic_version_v1);
+        EXPECT_EQ(ruvia::as_chars(header.dcid_), "ABCDEFGH");
+        EXPECT_NE(ruvia::as_chars(header.scid_), "abcdefgh");
+    }
 }
 
 TEST(Ruvia, http3_zero_rtt_resumption_retry_and_stateless_reset_for_retired_cid) {

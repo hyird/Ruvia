@@ -377,11 +377,14 @@ namespace {
 
 [[nodiscard]] std::optional<std::span<const std::byte>> unwrap_client_hello_body(std::span<const std::byte> message) noexcept {
     // Unwrap optional 5-byte TLS record header (ContentType::handshake = 0x16).
-    if (message.size() >= 9U && std::to_integer<std::uint8_t>(message[0]) == 0x16U && std::to_integer<std::uint8_t>(message[1]) == 0x03U) {
+    if (message.size() >= 9U && message[0] == std::byte{0x16}) {
+        // RFC 9846 §5.1: ignore legacy_record_version; the plaintext
+        // fragment limit applies only to the record, not a reassembled hello.
         const std::size_t record_len = detail::read_tls_be16(message.data() + 3U);
-        if (record_len == message.size() - 5U && std::to_integer<std::uint8_t>(message[5]) == 0x01U) {
-            message = message.subspan(5U);
+        if (record_len > 16384U || record_len != message.size() - 5U) {
+            return std::nullopt;
         }
+        message = message.subspan(5U);
     }
     // Handshake message header: msg_type == 1 (ClientHello) + 3-byte length.
     if (message.size() < 4U || std::to_integer<std::uint8_t>(message[0]) != 0x01U) {

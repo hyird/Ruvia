@@ -157,6 +157,12 @@ private:
                             reply += n == "denied" ? "-NOPERM no permissions\r\n" : ("*2\r\n" + redis_bulk_reply("subscribe") + redis_bulk_reply(n));
                             continue;
                         }
+                        if (n == "nil-name" || n == "zero-count" || n == "negative-count") {
+                            reply += "*3\r\n" + redis_bulk_reply(pat ? "psubscribe" : "subscribe");
+                            reply += n == "nil-name" ? "$-1\r\n" : redis_bulk_reply(n);
+                            reply += n == "nil-name" ? ":1\r\n" : (n == "zero-count" ? ":0\r\n" : ":-1\r\n");
+                            continue;
+                        }
                         (pat ? cur->patterns_ : cur->channels_).insert(n);
                         reply += push(pat ? "psubscribe" : "subscribe", n, cur->channels_.size() + cur->patterns_.size());
                         close_after |= n == "close";
@@ -312,10 +318,16 @@ TEST(Ruvia, redis_subscription_terminal_faults_and_read_options) {
         EXPECT_FALSE((co_await s1.read()).has_value());
         co_await expect_redis_error(s1.subscribe("close"), ruvia::backend_error_code::closing);
 
-        auto s2 = c.executor().subscription();
-        co_await s2.subscribe("malformed");
-        co_await expect_redis_error(s2.read(), ruvia::backend_error_code::protocol_error);
-        EXPECT_FALSE((co_await s2.read()).has_value());
+        for (const std::string_view channel : {"malformed", "nil-name", "zero-count", "negative-count"}) {
+            auto s2 = c.executor().subscription();
+            if (channel == "zero-count") {
+                co_await s2.psubscribe(channel);
+            } else {
+                co_await s2.subscribe(channel);
+            }
+            co_await expect_redis_error(s2.read(), ruvia::backend_error_code::protocol_error);
+            EXPECT_FALSE((co_await s2.read()).has_value());
+        }
 
         auto s3 = c.executor().with_options({.timeout_ = 150ms}).subscription();
         co_await s3.subscribe("silent");

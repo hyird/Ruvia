@@ -92,9 +92,16 @@ public:
     void omit_strict_transport_security() noexcept {
         omit_strict_transport_security_ = true;
     }
+    void default_private_cache_on_success() noexcept {
+        private_cache_on_success_ = true;
+    }
     void apply_policy(http_response& response) const {
         defaults_.apply_to(response, http_response_header_transfer::merge);
         policy_.apply_to(response, http_response_header_transfer::apply);
+        // RFC 6750 §2.3: default successful query Bearer responses to private.
+        if (private_cache_on_success_ && response.status().is_successful() && !response.header("Cache-Control")) {
+            response.header("Cache-Control", "private");
+        }
         // RFC 6797 §7.2: a non-secure response must not carry STS, even
         // if the application supplied the field itself.
         if (omit_strict_transport_security_) {
@@ -177,6 +184,7 @@ private:
     std::optional<http_response> final_;
     bool defer_buffered_policy_{false};
     bool omit_strict_transport_security_{false};
+    bool private_cache_on_success_{false};
     context_before_commit_hook* before_commit_head_{nullptr};
     context_before_commit_hook* before_commit_tail_{nullptr};
 };

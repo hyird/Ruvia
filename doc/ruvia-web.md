@@ -849,6 +849,7 @@ ruvia::app()
 - **分派与 Worker 资源**：同一宿主可提供不同分派的服务。显式请求流和原始连接不执行宿主路由、中间件、路由分发的限流、静态根或回退处理器。`use_worker_state` 和目录安装的能力属于整个 Worker，即使没有路由服务也随 Worker 装配和退役；请求流可直接通过 `stream.worker_state<T>()` 等接口使用它们。
 - **`connection_tls`**：`config_` 是 `server_tls_config`；可选 `plaintext_port_` 同时启用明文，同号按首字节分流，异号各自绑定。仅这里提供 `std::vector<std::string> alpn_`：每项 1..255 字节，按服务器偏好排序，空列表默认 `h2`、`http/1.1`。客户端提供 ALPN 却无交集时以 `no_application_protocol` 失败；未提供则握手成功但不选择协议。
 - **`http3_service`**（仅 `RUVIA_ENABLE_HTTP3`）：`port_` 指定 QUIC UDP 端口，复用 HTTPS 身份，仅用 TLS 1.3 与 ALPN `h3`。`std::chrono::seconds alt_svc_max_age_` 默认 24 小时，须为正。`bool early_data_` 启用可重放的 0-RTT（不安全方法返回 425）；`bool retry_` 要求无状态 Retry 地址验证，两者均默认 `false`。HTTP/3 与 PROXY 不能同时配置。
+  - 无法识别的 Initial 令牌不证明客户端地址。启用 `retry_` 时，服务器会重新发起 Retry；可识别为 Retry 但验证失败的令牌仍按 `INVALID_TOKEN` 拒绝（[RFC 9000 勘误 7861](https://www.rfc-editor.org/errata/eid7861)）。
 - **PROXY 头**：上限 4096 字节（v1 为 107 字节）；绝对期限取 `header_completion_timeout_` 与已设 `request_header_timeout_` 的较小值。PROXY 命令的源成为该连接对所有使用方的远端（准入、打开/关闭事件、`connection_info`、访问日志、限流、可信代理判定）；`LOCAL` 命令或无 IP 端点的地址族保留真实对端；本端保持 socket 的地址。
 
 **HTTP/3 行为**：POSIX worker 各以 `SO_REUSEPORT` 绑定 UDP 端口，按连接 ID 把包导向所属 worker；Windows 上 acceptor 线程独占 UDP socket，按连接 ID 转包，新连接 Initial 按客户端所选 ID 的键控哈希选 worker（重传落到同一 worker），并经有界队列发送 worker 交回的数据报（超出即丢，同 UDP 可丢包）。支持主动客户端连接迁移与 NAT 重绑定、按需 0-RTT（`early_data_`）与 Retry（`retry_`）、对已退役服务端连接 ID 发送 Stateless Reset，以及 CONNECT、RFC 9220 WebSocket、RFC 9297/9298 CONNECT-UDP / HTTP Datagrams。服务器限制像 HTTP/2 一样逐请求流生效：`idle_timeout_` 管理空闲连接，通告的 QUIC `max_idle_timeout` 比它多两个 `connection_scan_interval_` 加 2 s 关闭宽限（对端通告更小值时仍以其为界，RFC 9000 §10.1）；`header_completion_timeout_` 约束握手；请求体或输出等待超时只以 `H3_REQUEST_CANCELLED` 重置该流。请求上限或连接超时发送 shutdown-notice `GOAWAY`，`min(1 s, 三个探测超时)` 后发最终 `GOAWAY`，所有已接纳流关闭后发 `CONNECTION_CLOSE(H3_NO_ERROR)`；`application::request_stop()` 立即发送 `CONNECTION_CLOSE(H3_NO_ERROR)`。
@@ -1565,6 +1566,8 @@ listen_cfg.tls_.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ =
 解析原始 TLS ClientHello 握手消息（自动过滤 RFC 8701 GREASE 值，支持裸握手消息或带单条 ContentType `0x16` 记录头的缓冲区），并基于 OpenSSL `EVP_MD_CTX` 计算 JA3、JA4（区分 TCP `t` 与 QUIC `q`）及 PeetPrint 指纹；可直接配合 [`tls_client_hello_callback`](#api-server-observation-h) 使用。
 
 拒绝重复扩展类型、重复的 SNI 名称类型、规范要求非空的空列表，以及未放在最后的 `pre_shared_key` 扩展。声明支持 TLS 1.3 时，`legacy_version` 须为 `0x0303`，旧压缩方法列表须恰好含一个零字节。
+
+带记录头时忽略记录层的版本号，每条明文记录的载荷最多为 16 KiB。这个限制不适用于从多条记录重组出的裸握手消息。
 
 | 符号 / 声明 | 说明 |
 | --- | --- |
@@ -5039,6 +5042,8 @@ if (const auto bearer = ruvia::extract_bearer_token(authorization)) {
 
 默认提取 `Authorization: Bearer <token>`，与 `extract_bearer_token` 使用相同的分隔符规则：一个或多个空格，不接受制表符。可配置 `header_name_`、`scheme_`、`realm_`。查询参数仅在 `allow_query_token_` 开启时参与认证，默认名为 `access_token`。Bearer 质询始终带 `realm`（可为 `""`）：缺少凭据返回 `401`，无效令牌返回 `401` 和 `invalid_token`，重复、双来源或空查询令牌返回 `400` 和 `invalid_request`。HTTP 解析器已拒绝的重复 `Authorization` 仍为 `400`。本地配置或密码服务故障不作为令牌错误返回 `401`。
 
+`allow_query_token_` 仅用于兼容旧客户端。[RFC 9700 §4.3](https://www.rfc-editor.org/rfc/rfc9700.html#section-4.3) 禁止 OAuth 客户端在查询参数中传递访问令牌。服务端通过查询参数接受 Bearer 令牌后，若应用未设置 `Cache-Control`，2xx 响应默认带 `Cache-Control: private`。
+
 含 `model_string_view` 的模型可用于同步 `sign_jwt_claims`，来源须在签发完成前保持有效。验证、认证中间件以及 `try_jwt_claims` 读取要求 `M` 同时满足 `ruvia_model` 和 `model_input_field`，不能从临时载荷中借用字符串。
 
 **`jwt_claims_value<M>`** —— `verify_jwt_claims<M>` 成功载荷类型（不可拷贝）。
@@ -8416,6 +8421,8 @@ while (auto event = co_await sub.read()) {
 - **Worker 亲和与独立作用域**：`redis_subscription` 内置自身专属的 `capability_scope`（与父级句柄作用域联动）。须在所属 worker 上使用与销毁，并早于父级句柄作用域结束；带在途操作销毁会调用 `std::terminate()` 终止进程，而未启动的残留冷任务在订阅销毁后再 `co_await` 确定性抛 `std::logic_error`。
 
 #### 20.3.2 Pub/Sub 事件类型与 `redis_subscription`
+
+订阅成功确认必须带频道或模式名，且活动订阅数为正。空字符串是合法名称，与退订时的空值不同。退订确认允许活动数为零。
 
 **`enum class redis_pubsub_confirmation_kind : std::uint8_t`**
 

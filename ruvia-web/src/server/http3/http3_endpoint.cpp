@@ -355,32 +355,31 @@ void http3_endpoint::accept(std::span<const std::byte> bytes, const asio::ip::ud
     ngtcp2_cid original_dcid = header.dcid;
     std::optional<ngtcp2_cid> retry_scid;
     std::span<const std::uint8_t> retry_token;
-    const bool require_retry = session_.http3_->retry_;
-    if (require_retry || header.tokenlen != 0) {
-        if (header.tokenlen == 0) {
+    if (header.tokenlen != 0 && header.token[0] == NGTCP2_CRYPTO_TOKEN_MAGIC_RETRY2) {
+        const auto& server = services_.options_.server_;
+        const ngtcp2_duration token_lifetime = (std::max)(http3_ngtcp2_duration(server.header_completion_timeout_), ngtcp2_duration{NGTCP2_MILLISECONDS});
+        const auto timestamp = http3_quic_now();
+        const int verified = ngtcp2_crypto_verify_retry_token2(&original_dcid, header.token, header.tokenlen, reinterpret_cast<const std::uint8_t*>(secret().data()), secret().size(), header.version, reinterpret_cast<const ngtcp2_sockaddr*>(remote.data()), static_cast<ngtcp2_socklen>(remote.size()), &header.dcid, token_lifetime, timestamp);
+        if (verified == 0) {
+            retry_scid = header.dcid;
+            retry_token = std::span<const std::uint8_t>(header.token, header.tokenlen);
+        } else if (verified == NGTCP2_CRYPTO_ERR_VERIFY_TOKEN) {
+            send_stateless_connection_close(header, remote, NGTCP2_INVALID_TOKEN, local, interface_index);
+            return;
+        } else if (verified != NGTCP2_CRYPTO_ERR_UNREADABLE_TOKEN) {
+            return;
+        }
+    }
+    // RFC 9000 §§8.1.2-3, erratum 7861: an unreadable token may be a
+    // NEW_TOKEN from another server, even if its prefix looks like Retry.
+    if (!retry_scid) {
+        if (header.dcid.datalen < NGTCP2_MIN_INITIAL_DCIDLEN) {
+            return;
+        }
+        if (session_.http3_->retry_) {
             const auto max_bytes = bytes.size() > (std::numeric_limits<std::size_t>::max)() / 3 ? (std::numeric_limits<std::size_t>::max)() : bytes.size() * 3;
             send_retry(header, remote, max_bytes, local, interface_index);
             return;
-        }
-        if (header.token[0] != NGTCP2_CRYPTO_TOKEN_MAGIC_RETRY2) {
-            if (require_retry || header.dcid.datalen < NGTCP2_MIN_INITIAL_DCIDLEN) {
-                send_stateless_connection_close(header, remote, NGTCP2_INVALID_TOKEN, local, interface_index);
-                return;
-            }
-        } else {
-            const auto& server = services_.options_.server_;
-            const ngtcp2_duration token_lifetime = (std::max)(http3_ngtcp2_duration(server.header_completion_timeout_), ngtcp2_duration{NGTCP2_MILLISECONDS});
-            const auto timestamp = http3_quic_now();
-            const int verified = ngtcp2_crypto_verify_retry_token2(&original_dcid, header.token, header.tokenlen, reinterpret_cast<const std::uint8_t*>(secret().data()), secret().size(), header.version, reinterpret_cast<const ngtcp2_sockaddr*>(remote.data()), static_cast<ngtcp2_socklen>(remote.size()), &header.dcid, token_lifetime, timestamp);
-            if (verified != 0) {
-                if (verified == NGTCP2_CRYPTO_ERR_VERIFY_TOKEN || require_retry || header.dcid.datalen < NGTCP2_MIN_INITIAL_DCIDLEN) {
-                    send_stateless_connection_close(header, remote, NGTCP2_INVALID_TOKEN, local, interface_index);
-                    return;
-                }
-            } else {
-                retry_scid = header.dcid;
-                retry_token = std::span<const std::uint8_t>(header.token, header.tokenlen);
-            }
         }
     }
     const auto& max_connections = services_.options_.server_.max_connections_per_worker_;

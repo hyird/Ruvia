@@ -530,6 +530,39 @@ TEST(Ruvia, JwtAuthBearerDistinguishesMissingInvalidAndAmbiguousCredentials) {
     EXPECT_EQ(repeated.header("WWW-Authenticate"), "Bearer realm=\"\", error=\"invalid_request\"");
 }
 
+TEST(Ruvia, JwtAuthQueryBearerDefaultsOnlySuccessfulResponsesToPrivate) {
+    const std::string secret(32, 's');
+    const auto token = ruvia::sign_jwt({.key_ = ruvia::jwt_signing_key::hs256(secret), .subject_ = "u1"});
+    ruvia::jwt_auth_config config;
+    config.keys_.push_back(ruvia::jwt_verification_key::hs256(secret));
+    config.allow_query_token_ = true;
+    ruvia::test_app app;
+    app.routes([](ruvia::routes& r) {
+        jwt_test_routes(r);
+        r.get("/explicit", [](ruvia::buffered_context&) {
+            auto response = ruvia::response::text("explicit");
+            response.header("Cache-Control", "no-store");
+            return response;
+        });
+        r.get("/denied", [](ruvia::buffered_context&) {
+            return ruvia::response::text("denied", {.status_ = ruvia::http_status::forbidden});
+        });
+    });
+    app.use(ruvia::jwt_auth_middleware<>(std::move(config)));
+
+    const auto query = app.dispatch(ruvia::test_request::get("/subject?access_token=" + token));
+    EXPECT_EQ(query.body(), "u1");
+    EXPECT_EQ(query.header("Cache-Control"), "private");
+    const auto explicit_policy = app.dispatch(ruvia::test_request::get("/explicit?access_token=" + token));
+    EXPECT_EQ(explicit_policy.header("Cache-Control"), "no-store");
+    const auto denied = app.dispatch(ruvia::test_request::get("/denied?access_token=" + token));
+    EXPECT_EQ(denied.status(), ruvia::http_status::forbidden);
+    EXPECT_FALSE(denied.header("Cache-Control"));
+    const auto header = app.dispatch(ruvia::test_request::get("/subject").set_header("Authorization", "Bearer " + token));
+    EXPECT_EQ(header.body(), "u1");
+    EXPECT_FALSE(header.header("Cache-Control"));
+}
+
 TEST(Ruvia, JwtAuthCustomSchemeAndQueryRequireOneSource) {
     const std::string secret(32, 's');
     ruvia::jwt_auth_config policy;
@@ -546,6 +579,7 @@ TEST(Ruvia, JwtAuthCustomSchemeAndQueryRequireOneSource) {
     const auto path = "/subject?access_token=" + token;
     const auto query = app.dispatch(ruvia::test_request::get(path));
     EXPECT_EQ(query.body(), "u1");
+    EXPECT_FALSE(query.header("Cache-Control"));
     const auto both = app.dispatch(ruvia::test_request::get(path).set_header("X-Token", "Token " + token));
     EXPECT_EQ(both.status(), ruvia::http_status::unauthorized);
     EXPECT_EQ(both.header("WWW-Authenticate"), "Token");

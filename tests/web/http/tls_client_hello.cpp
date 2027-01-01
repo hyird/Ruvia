@@ -38,6 +38,31 @@ TEST(RuviaHttpPublicApi, tls_client_hello_rejects_ambiguous_extensions_and_empty
     EXPECT_FALSE(parse("\x00\x29\x00\x00\x00\x17\x00\x00"sv));
 }
 
+TEST(RuviaHttpPublicApi, tls_client_hello_record_limit_does_not_limit_reassembled_handshakes) {
+    using namespace std::string_view_literals;
+    for (const std::size_t length : {16384U, 16385U}) {
+        std::string record("\x16\x03\x01"sv);
+        const auto put16 = [&](std::size_t n) {
+            record.push_back(static_cast<char>(n >> 8U));
+            record.push_back(static_cast<char>(n & 0xffU));
+        };
+        put16(length);
+        record.append("\x01\x00"sv);
+        put16(length - 4U);
+        record.append("\x03\x03"sv);
+        record.append(32, 'r');
+        record.append("\x00\x00\x02\x13\x01\x01\x00"sv);
+        put16(length - 47U);
+        record.append("\x00\x2b\x00\x03\x02\x03\x04\x00\x15"sv);
+        put16(length - 58U);
+        record.resize(5U + length, '\0');
+        EXPECT_TRUE(ruvia::parse_tls_client_hello(std::string_view(record).substr(5)));
+        EXPECT_EQ(ruvia::parse_tls_client_hello(record).has_value(), length == 16384U);
+        record[1] = '\x7f';
+        EXPECT_EQ(ruvia::parse_tls_client_hello(record).has_value(), length == 16384U);
+    }
+}
+
 TEST(RuviaHttpPublicApi, tls_client_hello_yields_ja3_ja4_and_peetprint) {
     const auto put16 = [](std::vector<std::uint8_t>& v, std::initializer_list<std::uint16_t> vals) {
         for (const auto x : vals) {

@@ -210,6 +210,41 @@ TEST(RuviaHttpPublicApi, byte_range_slicer_streaming_aliasing_and_move_semantics
     EXPECT_TRUE(dst.complete() && out == "bcbc");
 }
 
+TEST(RuviaHttpPublicApi, multipart_ranges_reserve_delimiter_prefixes_only_inside_selected_parts) {
+    constexpr std::string_view payload = "a\r\n--part-more.b";
+    const auto ranges = ruvia::resolve_http_byte_range_set("bytes=0-13,15-", payload.size());
+    for (std::size_t split = 0; split < 9; ++split) {
+        ruvia::http_byte_range_slicer source(ranges, payload.size(), {}, "part");
+        std::string out;
+        source.write(payload.substr(0, split), out);
+        const auto before = out;
+        auto slicer = std::move(source);
+        EXPECT_THROW(slicer.write(payload.substr(split), out), std::invalid_argument);
+        EXPECT_EQ(out, before);
+        EXPECT_EQ(slicer.current_offset(), split);
+        constexpr std::string_view safe = "a\r\n--parT-more.b";
+        slicer.write(safe.substr(split), out);
+        slicer.finish();
+        EXPECT_EQ(out, materialize_multipart(ruvia::make_http_multipart_byte_range_plan(ranges, safe.size(), {}, "part"), safe));
+    }
+
+    const auto second = ruvia::resolve_http_byte_range_set("bytes=0-0,3-", payload.size());
+    ruvia::http_byte_range_slicer slicer(second, payload.size(), {}, "part");
+    std::string out;
+    EXPECT_THROW(slicer.write(payload, out), std::invalid_argument);
+    EXPECT_TRUE(out.empty());
+    const auto skipped = ruvia::resolve_http_byte_range_set("bytes=0-0,10-", payload.size());
+    slicer = ruvia::http_byte_range_slicer(skipped, payload.size(), {}, "part");
+    slicer.write(payload, out);
+    EXPECT_TRUE(slicer.complete());
+
+    constexpr std::string_view nested = R"(multipart/mixed; boundary="par\t-inner")";
+    EXPECT_FALSE(ruvia::compute_http_byte_range_content_length(ranges, payload.size(), nested, "part"));
+    EXPECT_THROW((void)ruvia::make_http_multipart_byte_range_plan(ranges, payload.size(), nested, "part"), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::http_byte_range_slicer(ranges, payload.size(), nested, "part"), std::invalid_argument);
+    EXPECT_TRUE(ruvia::compute_http_byte_range_content_length(ranges, payload.size(), nested, "PART"));
+}
+
 TEST(RuviaHttpPublicApi, maximum_uint64_range_bounds_overflow_and_if_range) {
     // Oversized suffix clamps to u64_max; closed end clamps at u64_max; out-of-range specs are 416, not invalid.
     const auto full = ruvia::resolve_http_byte_range_set("bytes=-18446744073709551616", u64_max);

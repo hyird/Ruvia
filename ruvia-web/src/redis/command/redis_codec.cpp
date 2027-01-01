@@ -969,8 +969,12 @@ redis_pubsub_event decode_redis_pubsub_event(const redis_value& value) {
             throw redis_error(backend_error_code::protocol_error, malformed);
         }
         const auto name = optional_name(items[1]);
+        const auto count = redis_value_integer(items[2]);
+        if (count < 0 || (subscribed && (!name || count == 0))) {
+            throw redis_error(backend_error_code::protocol_error, malformed);
+        }
         const auto confirmation_kind = pattern ? (subscribed ? redis_pubsub_confirmation_kind::pattern_subscribed : redis_pubsub_confirmation_kind::pattern_unsubscribed) : (subscribed ? redis_pubsub_confirmation_kind::subscribed : redis_pubsub_confirmation_kind::unsubscribed);
-        return redis_types_access::pubsub_confirmation(confirmation_kind, name, redis_value_integer(items[2]));
+        return redis_types_access::pubsub_confirmation(confirmation_kind, name, count);
     }
     if (kind != "pmessage") {
         throw redis_error(backend_error_code::protocol_error, malformed);

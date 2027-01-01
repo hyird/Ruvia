@@ -6286,6 +6286,8 @@ public:
 
 #### 9.3.4 `class http_multipart_byte_range_plan`
 
+`multipart/byteranges` 的外层边界不能是嵌套边界的前缀。缓冲和流式切片会检查实际选中的字节，拒绝与分隔行前缀冲突的内容，包括跨输入块的匹配。仅计算长度或生成文件偏移计划时不会读取正文，调用方仍须选择不会与文件内容冲突的边界。
+
 ```cpp
 class http_multipart_byte_range_plan final {
 public:
