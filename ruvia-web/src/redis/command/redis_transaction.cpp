@@ -27,6 +27,20 @@ enum class watched_tx_outcome : std::uint8_t {
     discarded,
 };
 
+task<void> unwatch(redis_connection& connection, slot_pool& slots, std::size_t slot, const operation_deadline& deadline) {
+    slots.throw_if_aborted(slot);
+    connection.write_buffer().assign("*1\r\n$7\r\nUNWATCH\r\n");
+    co_await connection.write_request(deadline);
+    const auto reply = co_await connection.read_reply(deadline);
+    slots.throw_if_aborted(slot);
+    if (reply.is_error()) {
+        throw redis_error(backend_error_code::command_failed, reply.error());
+    }
+    if (!reply.is_string() || !http_ascii_equals_ignore_case(reply.string(), "OK")) {
+        throw redis_error(backend_error_code::protocol_error, "unexpected redis UNWATCH reply");
+    }
+}
+
 }  // namespace
 
 class redis_watched_session final {
@@ -134,20 +148,7 @@ public:
         scope_.seal();
         connection_tainted_ = true;
         try {
-            slots_.throw_if_aborted(slot_);
-            connection_.write_buffer().assign("*1\r\n$7\r\nUNWATCH\r\n");
-            co_await connection_.write_request(deadline_);
-            auto unwatch_reply = connection_.try_read_buffered_reply();
-            if (!unwatch_reply) {
-                unwatch_reply.emplace(co_await connection_.read_reply(deadline_));
-            }
-            slots_.throw_if_aborted(slot_);
-            if (unwatch_reply->is_error()) {
-                throw redis_error(backend_error_code::command_failed, unwatch_reply->error());
-            }
-            if (!unwatch_reply->is_string() || !http_ascii_equals_ignore_case(unwatch_reply->string(), "OK")) {
-                throw redis_error(backend_error_code::protocol_error, "unexpected redis UNWATCH reply");
-            }
+            co_await unwatch(connection_, slots_, slot_, deadline_);
             watch_active_ = false;
             connection_tainted_ = false;
             outcome_ = watched_tx_outcome::discarded;
@@ -303,74 +304,40 @@ task<bool> redis_pool::execute_watched_transaction(
                     watch_active = true;
                 }
 
-                redis_batch_wire queued;
-                bool tx_settled = false;
-                {
-                    redis_watched_session session(*this, slot, connection, deadline_value, slots_, watch_active);
-                    redis_watch_session tx(session);
-                    std::exception_ptr callback_failure;
-                    try {
-                        co_await callback(tx);
-                        if (session.connection_tainted_) {
-                            connection_tainted = true;
-                            throw redis_error(backend_error_code::io_error, "watched transaction connection was tainted by an earlier failure");
-                        }
-                        tx_settled = tx.settled_;
-                        queued = std::exchange(tx.queue_.commands_, {});
-                    } catch (...) {
-                        callback_failure = std::current_exception();
-                    }
-                    tx.invalidate();
-                    co_await session.scope().close_and_join();
-                    connection_tainted = connection_tainted || session.connection_tainted_;
-                    outcome = session.outcome_;
-                    if (callback_failure != nullptr) {
-                        std::rethrow_exception(callback_failure);
-                    }
+                redis_watched_session session(*this, slot, connection, deadline_value, slots_, watch_active);
+                redis_watch_session tx(session);
+                std::exception_ptr callback_failure;
+                try {
+                    co_await callback(tx);
+                } catch (...) {
+                    callback_failure = std::current_exception();
                 }
-
+                tx.invalidate();
+                co_await session.scope().close_and_join();
+                // EXEC and UNWATCH mark the connection tainted while in flight.
+                // Only their final state can decide whether to reuse the slot.
+                connection_tainted = session.connection_tainted_;
+                if (callback_failure) {
+                    std::rethrow_exception(callback_failure);
+                }
+                if (connection_tainted) {
+                    throw redis_error(backend_error_code::io_error, "watched transaction connection was tainted by an earlier failure");
+                }
+                outcome = session.outcome_;
                 if (outcome == watched_tx_outcome::pending) {
-                    const auto queued_count = queued.size();
-                    if (queued_count == 0) {
+                    if (tx.queue_.empty()) {
                         if (watch_active) {
-                            connection_tainted = true;
-                            connection.write_buffer().assign("*1\r\n$7\r\nUNWATCH\r\n");
-                            co_await connection.write_request(deadline_value);
-                            auto unwatch_reply = connection.try_read_buffered_reply();
-                            if (!unwatch_reply) {
-                                unwatch_reply.emplace(co_await connection.read_reply(deadline_value));
-                            }
-                            slots_.throw_if_aborted(slot);
-                            if (unwatch_reply->is_error()) {
-                                throw redis_error(backend_error_code::command_failed, unwatch_reply->error());
-                            }
-                            if (!unwatch_reply->is_string() || !http_ascii_equals_ignore_case(unwatch_reply->string(), "OK")) {
-                                throw redis_error(backend_error_code::protocol_error, "unexpected redis UNWATCH reply");
-                            }
-                            watch_active = false;
-                            connection_tainted = false;
+                            co_await session.execute_discard();
                         }
-                        outcome = tx_settled ? watched_tx_outcome::discarded : watched_tx_outcome::committed;
+                        outcome = tx.settled_ ? watched_tx_outcome::discarded : watched_tx_outcome::committed;
                     } else {
-                        connection_tainted = true;
-                        const auto reply = co_await execute_transaction(slot, queued, deadline_value);
-                        connection_tainted = false;
-                        // A rejected MULTI leaves WATCH active; EXEC always clears it.
-                        watch_active = reply.index_ == 0;
-                        if (!watch_active && reply.index_ <= queued_count) {
-                            throw_if_redis_transaction_reply_error(reply.value_, reply.index_ - 1);
-                        }
-                        if (reply.value_.is_null()) {
-                            outcome = watched_tx_outcome::aborted_conflict;
-                        } else if (reply.value_.is_error()) {
-                            throw redis_error(backend_error_code::command_failed, reply.value_.error());
-                        } else {
-                            const auto exec_items = reply.value_.array();
-                            for (std::size_t idx = 0; idx < exec_items.size(); ++idx) {
-                                throw_if_redis_transaction_reply_error(exec_items[idx], idx);
+                        const auto replies = co_await session.execute_exec(std::exchange(tx.queue_.commands_, {}));
+                        if (replies) {
+                            for (std::size_t idx = 0; idx < replies->size(); ++idx) {
+                                throw_if_redis_transaction_reply_error((*replies)[idx], idx);
                             }
-                            outcome = watched_tx_outcome::committed;
                         }
+                        outcome = session.outcome_;
                     }
                 }
             } catch (...) {
@@ -380,20 +347,9 @@ task<bool> redis_pool::execute_watched_transaction(
             if (failure != nullptr) {
                 if (watch_active && !connection_tainted && connection.reusable_idle()) {
                     try {
-                        slots_.throw_if_aborted(slot);
                         const auto cleanup_deadline = operation_timeout_value.constrained_by(command_timeout_);
-                        connection.write_buffer().assign("*1\r\n$7\r\nUNWATCH\r\n");
-                        co_await connection.write_request(cleanup_deadline);
-                        auto unwatch_reply = connection.try_read_buffered_reply();
-                        if (!unwatch_reply) {
-                            unwatch_reply.emplace(co_await connection.read_reply(cleanup_deadline));
-                        }
-                        slots_.throw_if_aborted(slot);
-                        if (!unwatch_reply->is_error() && unwatch_reply->is_string() && http_ascii_equals_ignore_case(unwatch_reply->string(), "OK")) {
-                            watch_active = false;
-                        } else {
-                            connection_tainted = true;
-                        }
+                        co_await unwatch(connection, slots_, slot, cleanup_deadline);
+                        watch_active = false;
                     } catch (...) {
                         connection_tainted = true;
                     }

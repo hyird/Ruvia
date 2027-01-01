@@ -1,11 +1,14 @@
 #include <limits>
 #include <semaphore>
+#include <system_error>
 #include <vector>
 
+#include <asio/error.hpp>
 #include <asio/socket_base.hpp>
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/http_tunnel.h"
 #include "ruvia/routes.h"
@@ -49,6 +52,10 @@ public:
     }
 };
 
+bool stopped_read(ruvia::upgraded_context& c, std::error_code error) {
+    return c.stop_token().stop_requested() && (error == std::errc::operation_canceled || error == asio::error::operation_aborted);
+}
+
 class lifecycle_controller final {
 public:
     ruvia::task<ruvia::http_response> fast(ruvia::buffered_context&) {
@@ -70,33 +77,39 @@ public:
         s.stuck_cancelled_ = co_await ruvia::sleep_for(c.worker(), 1h, c.stop_token()) == ruvia::sleep_status::cancelled;
         co_return ruvia::response::text(std::string_view("stuck-done"));
     }
-    ruvia::task<void> held_socket(ruvia::upgraded_context&, ruvia::websocket& ws) {
+    ruvia::task<void> held_socket(ruvia::upgraded_context&, ruvia::websocket&) {
         state().upgrade_handler_ran_ = true;
-        try {
-            while (co_await ws.read()) {
-            }
-        } catch (...) {
-        }
+        co_return;
     }
-    ruvia::task<void> open_socket(ruvia::upgraded_context&, ruvia::websocket& ws) {
+    ruvia::task<void> open_socket(ruvia::upgraded_context& c, ruvia::websocket& ws) {
         state().socket_open_ = true;
-        while (const auto msg = co_await ws.read()) {
+        for (;;) {
+            const auto msg = co_await ws.read();
+            if (!msg) {
+                EXPECT_TRUE(stopped_read(c, msg.error())) << msg.error();
+                co_return;
+            }
             if (!*msg) {
-                break;
-            }
-        }
-    }
-    ruvia::task<void> echo_tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& t) {
-        state().tunnel_open_ = true;
-        while (auto b = co_await t.read()) {
-            if (!*b) {
-                break;
-            }
-            if (!(co_await t.write(**b))) {
                 co_return;
             }
         }
-        (void)co_await t.finish();
+    }
+    ruvia::task<void> echo_tunnel(ruvia::upgraded_context& c, ruvia::http_tunnel& t) {
+        state().tunnel_open_ = true;
+        for (;;) {
+            const auto b = co_await t.read();
+            if (!b) {
+                EXPECT_TRUE(stopped_read(c, b.error())) << b.error();
+                co_return;
+            }
+            if (!*b) {
+                if (!c.stop_token().stop_requested()) {
+                    ruvia::http_client_test::check_client(co_await t.finish());
+                }
+                co_return;
+            }
+            ruvia::http_client_test::check_client(co_await t.write(**b));
+        }
     }
 };
 

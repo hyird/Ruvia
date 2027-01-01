@@ -602,8 +602,20 @@ std::optional<websocket_event> websocket_protocol::next_event() & {
                 // A partial UTF-8 sequence may span fragments, but an invalid
                 // prefix must fail before any intervening control frame
                 // (RFC 6455 §§5.6, 7.1.7, 8.1). Compressed text is checked after inflate.
-                if (!message.compressed_ && message.opcode_ == websocket_opcode::text && (!message.utf8_.append(payload) || (frame.final() && message.utf8_.missing_bytes() != 0))) {
-                    return impl_->fail(websocket_protocol_failure::invalid_payload_data);
+                if (!message.compressed_ && message.opcode_ == websocket_opcode::text) {
+                    if (!message.utf8_.append(payload)) {
+                        return impl_->fail(websocket_protocol_failure::invalid_payload_data);
+                    }
+                    // A legal prefix still sets a lower bound on the reassembled
+                    // size. Do not wait for a continuation that cannot fit.
+                    if (const auto needed = message.utf8_.missing_bytes(); needed != 0) {
+                        if (frame.final()) {
+                            return impl_->fail(websocket_protocol_failure::invalid_payload_data);
+                        }
+                        if (impl_->receive_message_limit_.addition_exceeds(frame_options.prior_payload_bytes_ + payload.size(), needed)) {
+                            return impl_->fail(websocket_protocol_failure::message_too_large);
+                        }
+                    }
                 }
                 // No continuation can arrive after EOF. Do not charge storage
                 // for a partial message that must be discarded (§7.1.5).

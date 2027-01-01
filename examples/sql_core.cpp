@@ -207,19 +207,10 @@ struct loop_backends final {
         } catch (...) {
             failure = std::current_exception();
         }
-        auto close = [&failure](auto& client) -> task<void> {
-            try {
-                co_await client.shutdown();
-            } catch (...) {
-                if (!failure) {
-                    failure = std::current_exception();
-                }
-            }
-        };
 #ifdef RUVIA_ENABLE_REDIS
-        co_await close(redis_);
+        co_await example::shutdown_backend(redis_, failure);
 #endif
-        co_await close(db_);
+        co_await example::shutdown_backend(db_, failure);
         if (failure) {
             std::rethrow_exception(failure);
         }
@@ -246,12 +237,22 @@ void run_standalone_loops(const example::environment& env) {
         backends.push_back(std::make_unique<loop_backends>(pool.worker(i), sql));
 #endif
     }
-    pool.start();
     std::vector<root_task<void>> tasks;
-    for (auto& b : backends) {
-        tasks.push_back(b->loop_.submit(b->run_once()).take_value());
-    }
+    tasks.reserve(backends.size());
+    pool.start();
     std::exception_ptr failure;
+    try {
+        for (auto& b : backends) {
+            auto submitted = b->loop_.submit(b->run_once());
+            if (!submitted.accepted()) {
+                throw std::runtime_error("backend worker rejected lookup");
+            }
+            tasks.push_back(std::move(submitted).take_value());
+        }
+    } catch (...) {
+        // Accepted tasks borrow their backend until they finish.
+        failure = std::current_exception();
+    }
     for (auto& t : tasks) {
         try {
             std::move(t).take_value();

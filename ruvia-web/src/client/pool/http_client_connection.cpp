@@ -282,11 +282,17 @@ task<void> http_client_connection::watch_idle_http1() {
         }
         const auto period = idle_period_;
         idle_wait_pending_ = true;
-        (void)co_await transport_.wait_readable();
+        const auto ready = co_await transport_.wait_readable();
         if (period != idle_period_ || retired_) {
             continue;
         }
         idle_wait_pending_ = false;
+        // A failed wait is not a readiness event. A successful peek cannot
+        // make a broken readiness registration safe to rearm.
+        if (ready.code()) {
+            close();
+            break;
+        }
         const auto status = transport_.idle_status();
         if (status == client_idle_transport_status::reusable) {
             continue;

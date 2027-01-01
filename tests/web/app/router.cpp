@@ -728,7 +728,15 @@ ruvia::task<void> run_buffered_body_operations(asio::io_context& io, const ruvia
             interruptions += co_await fails_with_errc(c.body().read_bytes({.stop_token_ = stop.token()}), std::errc::operation_canceled);
             co_await stopper.join();
             phase = 2;
-            co_return ruvia::response::text(co_await c.body().read_text());
+            if (c.request().raw_query().empty()) {
+                co_return ruvia::response::text(co_await c.body().read_text());
+            }
+            // Switch lanes after two interrupted buffered reads. The staged
+            // prefix must precede new bytes and not reappear in the remainder.
+            const auto first = co_await c.body().stream().read_text();
+            std::string body(first.value_or(""));
+            body.append(co_await c.body().read_text());
+            co_return ruvia::response::text(std::move(body));
         });
         r.post("/reset-before-route", [&](ruvia::stream_context&) -> ruvia::task<void> {
             ++unexpected_route_calls;
@@ -753,23 +761,25 @@ ruvia::task<void> run_buffered_body_operations(asio::io_context& io, const ruvia
         false,
         10s,
         [&](ruvia::http_server&, std::uint16_t, ruvia::http_client& client, const client_target& tgt) -> ruvia::task<void> {
-        phase = 0;
-        auto ex = unwrap_client(co_await client.executor().post("/buffered").upload({}));
-        check_client(co_await ex.body().write("abc"));
-        EXPECT_TRUE(co_await await_condition(client.worker(), [&] {
-            return phase == 1;
-        })) << tgt.label_;
-        check_client(co_await ex.body().write("def"));
-        EXPECT_TRUE(co_await await_condition(client.worker(), [&] {
-            return phase == 2;
-        })) << tgt.label_;
-        check_client(co_await ex.body().write("ghi"));
-        check_client(co_await ex.body().finish());
-        auto resp = unwrap_client(co_await ex.response());
-        EXPECT_TRUE(resp.status() == ruvia::http_status::ok && co_await read_response_text(resp) == "abcdefghi") << tgt.label_;
+        for (const auto target : {"/buffered", "/buffered?stream"}) {
+            phase = 0;
+            auto ex = unwrap_client(co_await client.executor().post(target).upload({}));
+            check_client(co_await ex.body().write("abc"));
+            EXPECT_TRUE(co_await await_condition(client.worker(), [&] {
+                return phase == 1;
+            })) << tgt.label_;
+            check_client(co_await ex.body().write("def"));
+            EXPECT_TRUE(co_await await_condition(client.worker(), [&] {
+                return phase == 2;
+            })) << tgt.label_;
+            check_client(co_await ex.body().write("ghi"));
+            check_client(co_await ex.body().finish());
+            auto resp = unwrap_client(co_await ex.response());
+            EXPECT_TRUE(resp.status() == ruvia::http_status::ok && co_await read_response_text(resp) == "abcdefghi") << tgt.label_ << target;
+        }
         EXPECT_FALSE((co_await client.executor().post("/reset-before-route").send()).has_value()) << tgt.label_;
     });
-    EXPECT_TRUE(rejected == 3U * target_count && prestopped == target_count && interruptions == 2U * target_count && terminated_dispatches == target_count && unexpected_route_calls == 0U);
+    EXPECT_TRUE(rejected == 6U * target_count && prestopped == 2U * target_count && interruptions == 4U * target_count && terminated_dispatches == target_count && unexpected_route_calls == 0U);
 }
 
 ruvia::task<void> run_connect_protocol_validation_and_body_quota_accounting(asio::io_context& io, const ruvia::worker_ref& loop) {

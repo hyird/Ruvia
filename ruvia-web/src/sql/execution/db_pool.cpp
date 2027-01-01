@@ -1051,12 +1051,8 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
             transaction.record_boundary(false);
         }
     } catch (...) {
-        // Losing precision after delivery cannot make a committed write vanish.
-        transaction.committed_.wildcard_ = true;
-        if (!failure) {
-            throw;
-        }
-        report_unhandled_failure("collecting writes after failed database statement", std::current_exception());
+        fail_db_write_tracking(transaction.committed_, failure, "collecting writes after failed database statement");
+        std::rethrow_exception(failure);
     }
     if (!failure) {
         if (is_ddl_sql(sql, driver_type::driver)) {
@@ -1106,13 +1102,17 @@ task<std::vector<db_pipeline_result>> db_pool<driver_type>::execute_pipeline_on_
         failure = std::current_exception();
     }
     observe_batch_ddl(*this, batch);
+    try {
+        transaction.settle_batch(batch, driver_type::driver, started_outside_transaction || transaction.recovery_ == db_transaction_recovery::session_keep_alive, failure != nullptr);
+    } catch (...) {
+        fail_db_write_tracking(transaction.committed_, failure, "collecting writes after failed transaction pipeline");
+        std::rethrow_exception(failure);
+    }
     if (!failure) {
-        transaction.settle_batch(batch, driver_type::driver, started_outside_transaction || transaction.recovery_ == db_transaction_recovery::session_keep_alive, false);
         operation.deliver();
         co_return results;
     }
     try {
-        transaction.settle_batch(batch, driver_type::driver, started_outside_transaction || transaction.recovery_ == db_transaction_recovery::session_keep_alive, true);
         co_await operation.recover(failure);
     } catch (...) {
         report_unhandled_failure("recovering failed transaction pipeline", std::current_exception());

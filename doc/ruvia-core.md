@@ -231,9 +231,9 @@ flowchart LR
 
 [源码](../ruvia-core/include/ruvia/task_combinators.h)
 
-- `run_task_group` 调用 `body(task_group&)`，主体失败时调用 `on_error()` 并请求停止；所有出口先等子任务退出再传播失败。
+- `run_task_group` 调用 `body(task_group&)`，主体失败时调用 `on_error()` 并请求停止；所有出口先等子任务退出再传播失败。主体在其他线程结束时，先回到所属 Worker 再处理错误与汇合。
 - `when_all` 按输入顺序返回元组，`void` 用 `std::monostate`，全为 `void` 则直接返回 `task<void>`。
-- `when_any` 给工厂同一个停止令牌，首个结果按输入下标存入 `variant`（`void` 同上）。成功、子任务失败或存结果失败都会请求其余任务停止并等待退出。落后分支的非取消异常和已有结果后额外的派生或汇合异常均上报。
+- `when_any` 给工厂同一个停止令牌，按所属 Worker 收到结果的顺序裁决，异线程结束的分支先投递回来。首个结果按输入下标存入 `variant`（`void` 同上），移动结果时重入完成的分支不能抢占。成功、子任务失败或存结果失败都会请求其余任务停止并等待退出。落后分支的非取消异常和已有结果后额外的派生或汇合异常均上报。
 - `sync_wait` 禁止在 Worker 调用（`std::logic_error`）。临时池的零线程配置表示一个 Worker，在 0 号上执行工厂返回或直接传入的冷任务，等池退出再交付。任务与池汇合都失败时保留任务异常，以 `"sync_wait pool join"` 上报后者。
 
 **`call_on`** 在目标端执行同步或异步函数，调用端接收结果或异常。无效端点或空函数同步抛 `std::invalid_argument`。同 Worker 不排队，同步函数只在启动前检查界限，无界异步直接等待；有界异步先注册等待，首轮执行中取消也能阻止交付。

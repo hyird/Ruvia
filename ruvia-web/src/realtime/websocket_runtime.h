@@ -401,6 +401,8 @@ private:
     websocket_peer_close_info peer_close_{};
     websocket_write_lane write_lane_;
     worker_signal reader_done_signal_;
+    std::error_code reader_failure_;
+    bool stream_closed_{false};
     bool write_active_{false};
     bool reading_{false};
     std::optional<interrupt_reason> read_interrupt_;

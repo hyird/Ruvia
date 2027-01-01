@@ -17,7 +17,6 @@
 
 #include "ruvia/db_pipeline.h"
 #include "ruvia/db_query.h"
-#include "ruvia/failure_report.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/server_observation.h"
@@ -174,11 +173,7 @@ value_or_task<void> retire_transaction(auto& operation, request_io_metrics* io_m
         try {
             committed.merge_from(std::move(pending));
         } catch (...) {
-            if (!failure) {
-                throw;
-            }
-            report_unhandled_failure(context, std::current_exception());
-            committed.wildcard_ = true;
+            detail::fail_db_write_tracking(committed, failure, context);
         }
     }
     return detail::settle_db_writes(cache, committed, io_metrics, std::move(failure), context);

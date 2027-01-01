@@ -1057,18 +1057,99 @@ TEST(RuviaCoreCombinatorsTest, CallerShutdownPreventsQueuedTargetsFromStarting) 
     target.stop_and_run();
 }
 
-TEST(RuviaCoreCombinatorsTest, CancelledCallerCannotRetireSuspendedTarget) {
-    struct suspend_until_released final {
-        std::coroutine_handle<>& continuation_;
-        bool await_ready() const noexcept {
-            return false;
-        }
-        void await_suspend(std::coroutine_handle<> continuation) const noexcept {
-            continuation_ = continuation;
-        }
-        void await_resume() const noexcept {}
-    };
+struct suspend_until_released final {
+    std::coroutine_handle<>& continuation_;
+    bool await_ready() const noexcept {
+        return false;
+    }
+    void await_suspend(std::coroutine_handle<> continuation) const noexcept {
+        continuation_ = continuation;
+    }
+    void await_resume() const noexcept {}
+};
 
+TEST(RuviaCoreCombinatorsTest, ForeignBodyCompletionReturnsToOwnerBeforeCleanupAndJoin) {
+    ruvia::test::handoff_worker owner;
+    std::coroutine_handle<> suspended;
+    bool cleaned = false;
+    const auto body = [&suspended](ruvia::task_group&) -> ruvia::task<void> {
+        co_await suspend_until_released{suspended};
+        throw std::domain_error("body");
+    };
+    auto result = owner.worker_.submit(ruvia::run_task_group(owner.worker_, body, [&owner, &cleaned] {
+        cleaned = owner.worker_.is_current();
+    })).take_value();
+    owner.poll_as_runner();
+    ASSERT_TRUE(suspended);
+    suspended.resume();
+    owner.poll_as_runner();
+    EXPECT_TRUE(cleaned);
+    EXPECT_THROW(std::move(result).take_value(), std::domain_error);
+    owner.stop_and_run();
+}
+
+TEST(RuviaCoreCombinatorsTest, ForeignRaceCompletionRequestsStopOnOwner) {
+    for (const bool fail : {false, true}) {
+        ruvia::test::handoff_worker owner;
+        std::coroutine_handle<> suspended;
+        ruvia::stop_registration registration;
+        bool stopped_on_owner = false;
+        const auto child = [&owner, &suspended, &registration, &stopped_on_owner, fail](ruvia::stop_token stop) -> ruvia::task<int> {
+            stop.register_callback(registration, [&owner, &stopped_on_owner]() noexcept {
+                stopped_on_owner = owner.worker_.is_current();
+            });
+            co_await suspend_until_released{suspended};
+            if (fail) {
+                throw std::domain_error("child");
+            }
+            co_return 42;
+        };
+        auto result = owner.worker_.submit(ruvia::when_any(owner.worker_, child)).take_value();
+        owner.poll_as_runner();
+        ASSERT_TRUE(suspended);
+        suspended.resume();
+        owner.poll_as_runner();
+        EXPECT_TRUE(stopped_on_owner);
+        if (fail) {
+            EXPECT_THROW((void)std::move(result).take_value(), std::domain_error);
+        } else {
+            EXPECT_EQ(std::get<0>(std::move(result).take_value()), 42);
+        }
+        owner.stop_and_run();
+    }
+}
+
+struct reentrant_winner final {
+    explicit reentrant_winner(std::coroutine_handle<> sibling) noexcept :
+        sibling_(sibling) {}
+    reentrant_winner(reentrant_winner&& other) noexcept :
+        sibling_(std::exchange(other.sibling_, {})),
+        extracted_(true) {
+        if (other.extracted_ && sibling_) {
+            std::exchange(sibling_, {}).resume();
+        }
+    }
+
+    std::coroutine_handle<> sibling_;
+    bool extracted_{false};
+};
+
+TEST(RuviaCoreCombinatorsTest, WinnerMoveCannotBeDisplacedByReentrantSiblingFailure) {
+    ruvia::sync_wait([](ruvia::worker_ref worker) -> ruvia::task<void> {
+        std::coroutine_handle<> suspended;
+        const auto sibling = [&suspended](ruvia::stop_token) -> ruvia::task<void> {
+            co_await suspend_until_released{suspended};
+            throw std::system_error(std::make_error_code(std::errc::operation_canceled));
+        };
+        const auto first = [&suspended](ruvia::stop_token) -> ruvia::task<reentrant_winner> {
+            co_return suspended;
+        };
+        auto result = co_await ruvia::when_any(worker, sibling, first);
+        EXPECT_EQ(result.index(), 1U);
+    });
+}
+
+TEST(RuviaCoreCombinatorsTest, CancelledCallerCannotRetireSuspendedTarget) {
     for (const bool foreign_completion : {false, true}) {
         ruvia::test::handoff_worker caller, target;
         ruvia::stop_source stop;

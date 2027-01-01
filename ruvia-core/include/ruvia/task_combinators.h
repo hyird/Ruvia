@@ -1,6 +1,7 @@
 #pragma once
 
 #include <concepts>
+#include <coroutine>
 #include <cstddef>
 #include <exception>
 #include <functional>
@@ -26,6 +27,25 @@
 
 namespace ruvia {
 
+namespace detail {
+
+// An unbound awaitable can complete a child on a foreign thread. Return to
+// the owner before touching the group's state or invoking its callbacks.
+struct return_to_group_worker final {
+    const worker_ref& worker_;
+
+    [[nodiscard]] bool await_ready() const noexcept {
+        return worker_.is_current();
+    }
+    void await_suspend(std::coroutine_handle<> continuation) const noexcept {
+        const auto worker = worker_;
+        worker.defer_resume(continuation);
+    }
+    void await_resume() const noexcept {}
+};
+
+}  // namespace detail
+
 // Runs `body(group)` inside a local task_group. If `body` throws, invokes
 // `on_error()`, requests group stop and joins all spawned children before
 // rethrowing the original failure. Secondary failures go to the failure sink.
@@ -41,6 +61,9 @@ template <typename body_type, typename on_error_type>
         co_await std::invoke(body, group);
     } catch (...) {
         failure = std::current_exception();
+    }
+    co_await detail::return_to_group_worker{worker_value};
+    if (failure) {
         try {
             std::invoke(on_error);
         } catch (...) {
@@ -82,36 +105,56 @@ template <typename t_type>
     }
 }
 
-// Only the group's worker touches the result. A stop request publishes a
-// completed result (or a captured exception), never a reservation for one.
+template <typename variant_type>
+struct race_result final {
+    const worker_ref& worker_;
+    std::optional<variant_type> winner_{};
+    std::exception_ptr failure_{};
+    bool claimed_{false};
+
+    template <std::size_t index, typename... args_type>
+    void publish(task_group& group, args_type&&... args) noexcept {
+        // Moving the result can synchronously resume another child. Claim
+        // before entering user code, but publish stop only after construction.
+        if (std::exchange(claimed_, true)) {
+            return;
+        }
+        try {
+            winner_.emplace(std::in_place_index<index>, std::forward<args_type>(args)...);
+        } catch (...) {
+            failure_ = std::current_exception();
+        }
+        group.request_stop();
+    }
+};
+
 template <std::size_t index, typename variant_type, typename factory_type>
-[[nodiscard]] task<void> race_child_task(factory_type& factory, task_group& group, std::optional<variant_type>& winner, std::exception_ptr& failure) {
+[[nodiscard]] task<void> race_child_task(factory_type& factory, task_group& group, race_result<variant_type>& result) {
+    std::exception_ptr child_failure;
     try {
         auto token = group.token();
         auto child = std::invoke(factory, std::move(token));
         if constexpr (std::is_void_v<typename decltype(child)::value_type>) {
             co_await std::move(child);
-            if (group.stop_requested()) {
-                co_return;
-            }
-            winner.emplace(std::in_place_index<index>);
+            co_await return_to_group_worker{result.worker_};
+            result.template publish<index>(group);
         } else {
             auto value = co_await std::move(child);
-            if (group.stop_requested()) {
-                co_return;
-            }
-            winner.emplace(std::in_place_index<index>, std::move(value));
+            co_await return_to_group_worker{result.worker_};
+            result.template publish<index>(group, std::move(value));
         }
+        co_return;
     } catch (...) {
-        auto child_failure = std::current_exception();
-        if (group.stop_requested()) {
-            if (!is_cancellation_error(child_failure) && (!failure || !equivalent_failures(child_failure, failure))) {
-                report_unhandled_failure("when_any cancelled child", std::move(child_failure));
-            }
-            co_return;
-        }
-        failure = std::move(child_failure);
+        child_failure = std::current_exception();
     }
+    co_await return_to_group_worker{result.worker_};
+    if (std::exchange(result.claimed_, true)) {
+        if (!is_cancellation_error(child_failure) && (!result.failure_ || !equivalent_failures(child_failure, result.failure_))) {
+            report_unhandled_failure("when_any cancelled child", std::move(child_failure));
+        }
+        co_return;
+    }
+    result.failure_ = std::move(child_failure);
     group.request_stop();
 }
 
@@ -200,17 +243,16 @@ template <typename... factory_types>
         throw std::logic_error("when_any must run on its bound worker");
     }
     using result_variant = std::variant<detail::combinator_slot_t<typename std::invoke_result_t<factory_types&, stop_token>::value_type>...>;
-    std::optional<result_variant> winner;
-    std::exception_ptr failure;
+    detail::race_result<result_variant> result{worker_value};
     task_group group(worker_value);
     try {
         [&]<std::size_t... indices>(std::index_sequence<indices...>) {
-            (group.spawn(detail::race_child_task<indices>(factories, group, winner, failure)), ...);
+            (group.spawn(detail::race_child_task<indices>(factories, group, result)), ...);
         }(std::index_sequence_for<factory_types...>{});
     } catch (...) {
         auto spawn_failure = std::current_exception();
-        if (!winner && !failure) {
-            failure = std::move(spawn_failure);
+        if (!std::exchange(result.claimed_, true)) {
+            result.failure_ = std::move(spawn_failure);
         } else {
             report_unhandled_failure("when_any spawn", std::move(spawn_failure));
         }
@@ -219,15 +261,15 @@ template <typename... factory_types>
     try {
         co_await group.join();
     } catch (...) {
-        if (!winner && !failure) {
+        if (!result.claimed_) {
             throw;
         }
         report_unhandled_failure("when_any join", std::current_exception());
     }
-    if (failure) {
-        std::rethrow_exception(failure);
+    if (result.failure_) {
+        std::rethrow_exception(result.failure_);
     }
-    co_return std::move(*winner);
+    co_return std::move(*result.winner_);
 }
 
 // Executes `fn()` on `target` (either a plain callable or a `task<T>` factory)

@@ -404,7 +404,7 @@ struct test_app::impl_type final {
                         break;
                     }
                     if (chunk.kind() == detail::response_body_chunk::kind_type::failed) {
-                        throw std::runtime_error("failed to read file response in test_app");
+                        source.failure()->throw_error();
                     }
                     body.append(chunk.bytes());
                 }

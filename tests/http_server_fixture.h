@@ -204,8 +204,7 @@ struct standalone_server_options final {
     std::optional<listen_config> listener_{};
 };
 
-// Runs an isolated single-worker http_server + router without touching
-// ruvia::app() or static controller discovery.
+// Runs an isolated single-worker http_server + router without touching ruvia::app().
 class standalone_server_runner final {
 public:
     using router_setup = move_only_function<void(router&)>;

@@ -424,6 +424,14 @@ public:
                         date_.add_occurrence(field.value());
                     }
                     break;
+                case 10:
+                    if (http_ascii_equals_ignore_case(name, "Connection")) {
+                        if (!nominated_) {
+                            nominated_.emplace();
+                        }
+                        nominated_->update(field.value());
+                    }
+                    break;
                 case 13:
                     if (http_ascii_equals_ignore_case(name, "Last-Modified")) {
                         modified_.add_occurrence(field.value());
@@ -454,6 +462,13 @@ public:
         return std::string_view{};
     }
 
+    // Never identify a representation using metadata declared hop-by-hop,
+    // even when the Connection line follows the validator (RFC 9110 §7.6.1).
+    [[nodiscard]] bool valid_connection() const noexcept {
+        return !nominated_ || (nominated_->status() == http_connection_fields_status::valid && !nominated_->contains("ETag") && !nominated_->contains("Last-Modified") && !nominated_->contains("Date") && !nominated_->contains("Content-Encoding"));
+    }
+
+    std::optional<http_connection_nominated_fields> nominated_;
     http_unique_field_lookup etag_;
     http_unique_field_lookup modified_;
     http_unique_field_lookup date_;
@@ -621,10 +636,11 @@ void sanitize_http_304_response_headers(editable_http_headers headers) noexcept 
     headers.remove_if(is_http_304_forbidden_header);
 }
 
-http_cache_validator_match match_http_cache_validators(const http_header_range_view& cached_headers, const http_header_range_view& validating_headers, std::optional<std::time_t> rfc850_reference) noexcept {
-    cache_validator_fields cached(cached_headers);
-    cache_validator_fields validating(validating_headers);
-    if (!read_matching_cache_validators(cached, validating) || cached.etag_.status_ == unique_lookup_status::repeated || validating.etag_.status_ == unique_lookup_status::repeated) {
+namespace {
+
+[[nodiscard]] http_cache_validator_match match_cache_fields(cache_validator_fields& cached, cache_validator_fields& validating, std::optional<std::time_t> rfc850_reference) noexcept {
+    if (!read_matching_cache_validators(cached, validating) || !cached.valid_connection() || !validating.valid_connection() ||
+        cached.etag_.status_ == unique_lookup_status::repeated || validating.etag_.status_ == unique_lookup_status::repeated) {
         return http_cache_validator_match::none;
     }
     const bool has_etag = validating.etag_.status_ == unique_lookup_status::found;
@@ -668,6 +684,14 @@ http_cache_validator_match match_http_cache_validators(const http_header_range_v
     return !has_etag && cached.etag_.status_ == unique_lookup_status::absent && cached.modified_.status_ == unique_lookup_status::absent ? http_cache_validator_match::unvalidated : tag_match;
 }
 
+}  // namespace
+
+http_cache_validator_match match_http_cache_validators(const http_header_range_view& cached_headers, const http_header_range_view& validating_headers, std::optional<std::time_t> rfc850_reference) noexcept {
+    cache_validator_fields cached(cached_headers);
+    cache_validator_fields validating(validating_headers);
+    return match_cache_fields(cached, validating, rfc850_reference);
+}
+
 bool weaken_http_cache_etag(editable_http_headers headers) {
     const auto etag = find_unique_http_header(headers.headers(), "ETag");
     if (etag.status_ != unique_lookup_status::found) {
@@ -691,13 +715,13 @@ bool weaken_http_cache_etag(editable_http_headers headers) {
 }
 
 bool merge_http_304_response_headers(editable_http_headers cached_headers, const http_header_range_view& not_modified_headers, std::optional<std::time_t> rfc850_reference) {
-    if (match_http_cache_validators(cached_headers.headers(), not_modified_headers, rfc850_reference) == http_cache_validator_match::none) {
+    cache_validator_fields cached(cached_headers.headers());
+    cache_validator_fields validating(not_modified_headers);
+    if (match_cache_fields(cached, validating, rfc850_reference) == http_cache_validator_match::none) {
         return false;
     }
-    const auto nominated = parse_http_connection_nominated_fields(not_modified_headers);
-    if (nominated.status() != http_connection_fields_status::valid) {
-        return false;
-    }
+    static constexpr http_connection_nominated_fields empty;
+    const auto& nominated = validating.nominated_ ? *validating.nominated_ : empty;
     detail::http_header_descriptor_storage<http_header_view> lines;
     // Keep the last value in the first occurrence's position. All other
     // list fields pass through in wire order, without scanning earlier lines.

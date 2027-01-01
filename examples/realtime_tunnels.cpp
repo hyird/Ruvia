@@ -13,7 +13,10 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
+
+#include <tl/expected.hpp>
 
 #include "backend_config.h"
 #include "ruvia/app.h"
@@ -26,6 +29,16 @@
 
 namespace ruvia::examples::realtime_tunnels_example {
 
+template <typename value_type>
+value_type require_io(tl::expected<value_type, std::error_code>&& result, const char* operation) {
+    if (!result) {
+        throw std::system_error(result.error(), operation);
+    }
+    if constexpr (!std::is_void_v<value_type>) {
+        return *std::move(result);
+    }
+}
+
 class realtime_controller final {
 public:
     ruvia::task<ruvia::http_response> health(ruvia::buffered_context&) {
@@ -33,31 +46,18 @@ public:
     }
 
     ruvia::task<void> ws_echo(ruvia::upgraded_context&, ruvia::websocket& ws) {
-        while (auto message = co_await ws.read()) {
-            if (!*message) {
-                break;
-            }
-            if (!(co_await ws.send_borrowed(**message))) {
-                co_return;
-            }
+        while (auto message = require_io(co_await ws.read(), "websocket read")) {
+            require_io(co_await ws.send_borrowed(*message), "websocket echo");
         }
     }
 
     ruvia::task<void> ws_chat(ruvia::upgraded_context&, ruvia::websocket& ws) {
-        if (!(co_await ws.text("welcome"))) {
-            co_return;
-        }
-        while (auto message = co_await ws.read()) {
-            if (!*message) {
-                break;
-            }
-            if ((*message)->is_text()) {
-                if (!(co_await ws.send_borrowed(**message))) {
-                    co_return;
-                }
+        require_io(co_await ws.text("welcome"), "websocket welcome");
+        while (auto message = require_io(co_await ws.read(), "websocket read")) {
+            if (message->is_text()) {
+                require_io(co_await ws.send_borrowed(*message), "websocket chat");
             }
         }
-        (void)co_await ws.close({.code_ = ruvia::websocket_close_status::normal_closure, .reason_ = "bye"});
     }
 
     ruvia::task<void> ws_ticker(ruvia::upgraded_context& c, ruvia::websocket& ws) {
@@ -65,13 +65,16 @@ public:
         readers.spawn(drain_ws(ws));
         std::exception_ptr failure;
         try {
-            for (int tick = 0; tick < 5; ++tick) {
-                if (!(co_await ws.text("tick"))) {
+            for (int tick = 0; tick < 5 && ws.termination() == ruvia::websocket_termination::none; ++tick) {
+                require_io(co_await ws.text("tick"), "websocket tick");
+                if (co_await ruvia::sleep_for(c.worker(), std::chrono::seconds(1), c.stop_token()) != ruvia::sleep_status::elapsed) {
+                    ws.abort();
                     break;
                 }
-                (void)co_await ruvia::sleep_for(c.worker(), std::chrono::seconds(1));
             }
-            (void)co_await ws.close({.code_ = ruvia::websocket_close_code(4001), .reason_ = "subscription ended"});
+            if (ws.termination() == ruvia::websocket_termination::none) {
+                require_io(co_await ws.close({.code_ = ruvia::websocket_close_code(4001), .reason_ = "subscription ended"}), "websocket close");
+            }
         } catch (...) {
             failure = std::current_exception();
             ws.abort();
@@ -83,43 +86,28 @@ public:
     }
 
     ruvia::task<void> tunnel_bytes(ruvia::upgraded_context&, ruvia::http_tunnel& tunnel) {
-        while (auto chunk = co_await tunnel.read()) {
-            if (!*chunk) {
-                break;
-            }
-            if (!(co_await tunnel.write(**chunk))) {
-                co_return;
-            }
+        while (auto chunk = require_io(co_await tunnel.read(), "tunnel read")) {
+            require_io(co_await tunnel.write(*chunk), "tunnel echo");
         }
-        (void)co_await tunnel.finish();
+        require_io(co_await tunnel.finish(), "tunnel finish");
     }
 
     ruvia::task<void> tunnel_udp(ruvia::upgraded_context&, ruvia::http_tunnel& tunnel) {
         auto stream = tunnel.udp();
-        while (auto packet = co_await stream.read()) {
-            if (!*packet) {
-                break;
-            }
-            if (!(co_await stream.write((*packet)->bytes()))) {
-                co_return;
-            }
+        while (auto packet = require_io(co_await stream.read(), "datagram read")) {
+            require_io(co_await stream.write(packet->bytes()), "datagram echo");
         }
-        (void)co_await stream.finish();
+        require_io(co_await stream.finish(), "datagram finish");
     }
 
 private:
     static ruvia::task<void> drain_ws(ruvia::websocket& ws) {
-        for (;;) {
-            const auto msg = co_await ws.read({.timeout_ = std::chrono::seconds(30)});
-            if (!msg) {
-                if (msg.error() != std::errc::timed_out) {
-                    co_return;
-                }
-                continue;
+        try {
+            while (require_io(co_await ws.read(), "websocket ticker read")) {
             }
-            if (!*msg) {
-                co_return;
-            }
+        } catch (...) {
+            ws.abort();
+            throw;
         }
     }
 };
@@ -152,28 +140,20 @@ ruvia::task<void> run_ws_client(ruvia::worker_ref worker, ruvia::http_client_con
             throw std::system_error(err.code(), std::string(err.message()));
         }
         auto& peer = *peer_result;
-        if (const auto res = co_await peer.text("hello", {}, {.timeout_ = std::chrono::seconds(5)}); !res) {
-            throw std::system_error(res.error(), "websocket text write failed");
-        }
-        auto text = co_await peer.read({.timeout_ = std::chrono::seconds(5)});
-        if (!text || !*text || !(*text)->is_text() || (*text)->text() != "hello") {
+        require_io(co_await peer.text("hello", {}, {.timeout_ = std::chrono::seconds(5)}), "websocket text write");
+        auto text = require_io(co_await peer.read({.timeout_ = std::chrono::seconds(5)}), "websocket text read");
+        if (!text || !text->is_text() || text->text() != "hello") {
             throw std::runtime_error("unexpected text echo");
         }
-        std::cout << "text=" << (*text)->text() << '\n';
-        if (const auto res = co_await peer.binary(std::as_bytes(std::span(std::string_view("\0\1\2", 3)))); !res) {
-            throw std::system_error(res.error(), "websocket binary write failed");
-        }
-        auto binary = co_await peer.read();
-        if (!binary || !*binary || !(*binary)->is_binary() || (*binary)->text() != std::string_view("\0\1\2", 3)) {
+        std::cout << "text=" << text->text() << '\n';
+        require_io(co_await peer.binary(std::as_bytes(std::span(std::string_view("\0\1\2", 3)))), "websocket binary write");
+        auto binary = require_io(co_await peer.read(), "websocket binary read");
+        if (!binary || !binary->is_binary() || binary->text() != std::string_view("\0\1\2", 3)) {
             throw std::runtime_error("unexpected binary echo");
         }
-        std::cout << "binary bytes=" << (*binary)->bytes().size() << '\n';
-        if (const auto res = co_await peer.ping("alive"); !res) {
-            throw std::system_error(res.error(), "websocket ping failed");
-        }
-        if (const auto res = co_await peer.close({.code_ = ruvia::websocket_close_status::normal_closure, .reason_ = "example complete"}); !res) {
-            throw std::system_error(res.error(), "websocket close failed");
-        }
+        std::cout << "binary bytes=" << binary->bytes().size() << '\n';
+        require_io(co_await peer.ping("alive"), "websocket ping");
+        require_io(co_await peer.close({.code_ = ruvia::websocket_close_status::normal_closure, .reason_ = "example complete"}), "websocket close");
     } catch (...) {
         failure = std::current_exception();
     }

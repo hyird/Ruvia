@@ -643,6 +643,9 @@ task<tl::expected<std::optional<websocket_message>, std::error_code>> websocket_
         co_return tl::unexpected(std::make_error_code(*interrupted == interrupt_reason::timed_out ? std::errc::timed_out : std::errc::operation_canceled));
     }
     if (io_error.has_value()) {
+        // A concurrent close delegates the handshake to this reader. Its
+        // wakeup alone cannot distinguish a peer Close from a stream reset.
+        reader_failure_ = *io_error;
         co_return tl::unexpected(*io_error);
     }
     if (protocol_.termination() == websocket_termination::eof) {
@@ -669,7 +672,6 @@ task<bool> websocket_runtime_core::read_more() {
             co_return more;
         } catch (const inbound_transport_error&) {
             if (protocol_.liveness_mode() != websocket_liveness_mode::inactive) {
-                abort_transport(websocket_termination::io_error, transport_abort_mode::force);
                 throw;
             }
         }
@@ -723,7 +725,6 @@ task<bool> websocket_runtime_core::read_more() {
         if (read_interrupt_.has_value() && ec == asio::error::operation_aborted) {
             throw_interrupted(*read_interrupt_, "websocket read");
         }
-        abort_transport(websocket_termination::io_error, transport_abort_mode::force);
         throw inbound_transport_error(ec, "failed to read websocket bytes");
     }
     buffer_.commit(bytes_read);
@@ -791,6 +792,7 @@ task<tl::expected<void, std::error_code>> websocket_runtime_core::close(websocke
         if (operation.stop_token_.stop_requested()) {
             co_return tl::unexpected(std::make_error_code(std::errc::operation_canceled));
         }
+        reader_failure_.clear();
         write_interrupt_.reset();
         const operation_interrupt_registration interrupt_registration(*this, operation_lane::write, operation);
         try {
@@ -853,6 +855,9 @@ task<tl::expected<void, std::error_code>> websocket_runtime_core::close(websocke
     }
     if (io_error.has_value()) {
         co_return tl::unexpected(*io_error);
+    }
+    if (reader_failure_) {
+        co_return tl::unexpected(reader_failure_);
     }
     if (handshake_timed_out) {
         // The peer never answered: an inbound connection end, not a handler fault.
@@ -996,7 +1001,9 @@ void websocket_runtime_core::abort_transport(websocket_termination cause, transp
 }
 
 void websocket_runtime_core::close_stream() noexcept {
-    transport_.abort();
+    if (!std::exchange(stream_closed_, true)) {
+        transport_.abort();
+    }
 }
 
 // The route retains the session until the complete middleware chain

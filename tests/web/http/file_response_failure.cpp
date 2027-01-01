@@ -33,6 +33,7 @@
 #include "ruvia/blocking_pool_options.h"
 #include "ruvia/context.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_protocol.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_server.h"
 #include "ruvia/response_send.h"
@@ -40,6 +41,7 @@
 #include "ruvia/routes.h"
 #include "ruvia/static_root.h"
 #include "ruvia/streaming.h"
+#include "ruvia/test_app.h"
 #include "worker_task_fixture.h"
 
 namespace file_response_failure_test {
@@ -132,6 +134,18 @@ std::optional<std::string> get_to_close(const asio::ip::tcp::endpoint& ep, std::
     });
     io.run_for(5s);
     return closed ? std::optional{std::move(out)} : std::nullopt;
+}
+
+TEST(Ruvia, testing_facade_preserves_file_read_failure_after_framing) {
+    ruvia::test_app app;
+    app.routes(file_failure_routes);
+    try {
+        (void)app.dispatch(ruvia::test_request::get("/file-failure/changed"));
+        FAIL() << "file changed after framing";
+    } catch (const ruvia::http_protocol_error& error) {
+        EXPECT_EQ(error.status(), ruvia::http_status::internal_server_error);
+        EXPECT_EQ(error.code(), "file_read_failed");
+    }
 }
 
 TEST(Ruvia, file_failures_before_the_head_get_an_error_response_and_stalled_opens_time_out) {

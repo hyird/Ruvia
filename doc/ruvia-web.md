@@ -1753,7 +1753,8 @@ ruvia::task<void> echo(ruvia::upgraded_context&, ruvia::websocket& ws) {
 
 - **通道与 `send_borrowed(websocket_message)` 同步锁读车道**：同一时刻最多一个读取与一个输出操作，同方向重叠启动同步抛 `std::logic_error`；读者可与写者重叠并在消息边界轮询控制帧。注意：普通 `text()` / `binary()` 未启动的冷任务不占用通道，但 **`send_borrowed(message)` 因零拷贝借用底层读缓冲，在构造冷 `task` 返回前即同步锁定读车道**——在该冷任务 `co_await` 完成或销毁前发起 `read()` 或 `close()`（或在已有挂起读取时调用 `send_borrowed`）会立即同步抛 `std::logic_error`。
 - **结束信号**：服务端会话（路由参数 `websocket&`、`accept_websocket()`）的 `read()` 返回含 `std::nullopt` 的成功 `tl::expected` 是正常结束：双方关闭握手完成、传输 EOF（未收到 Close 帧，`termination()` 为 `eof`）、拒收帧、`abort()`、心跳或关闭超时；原因由 `termination()` 区分，首个原因胜出。
-- **客户端 EOF**：`http_client_websocket_request::connect()` 返回的会话在对端未发送 Close 帧即结束传输（`termination()` 为 `eof`）时，观察到该结束的 `read()` 与 `close()` 返回 `tl::unexpected(make_error_code(http_client_errc::websocket_eof_before_close))`（[客户端错误](#api-http-client-types-h)）。其余结束原因与服务端相同，`read()` 返回含 `std::nullopt` 的成功值。
+- **客户端 EOF**：`http_client_websocket_request::connect()` 返回的会话在对端未发送 Close 帧即结束传输（`termination()` 为 `eof`）时，观察到该结束的 `read()` 与 `close()` 返回 `tl::unexpected(make_error_code(http_client_errc::websocket_eof_before_close))`（[客户端错误](#api-http-client-types-h)）。
+- **关闭期间的传输错误**：若挂起的 `read()` 在关闭握手期间因传输错误终止会话，并发的 `close()` 返回相同的错误码。例如 HTTP/2 客户端在收到对端 Close 前遇到 `RST_STREAM(CANCEL)`，两者均返回 `std::errc::io_error`。单次读取的本地取消或超时不传给 `close()`。
 - **优雅关闭**：`close()` 只占写通道，可与挂起的 `read()` 并发——对端应答后该读取返回 `std::nullopt`（`local_close`），关闭握手超时则返回 `std::nullopt`（`timeout`）且 `close()` 返回 `tl::unexpected(std::make_error_code(std::errc::timed_out))`；无挂起读取时 `close()` 自己读到对端 Close，期间启动的 `read()` 抛 `std::logic_error`。
 - **单会话接收限额**：`max_message_bytes_` 只能收紧 `server_config::max_websocket_message_bytes_`；帧声明、分片累计与解压后增长都受限，超限发送 Close `1009`、记为 `message_too_large`。
 - **入站预算**：服务端读缓冲、分片重组与解压输出计入 `server_config::max_inbound_buffer_bytes_per_connection_` / `_per_worker_`。
@@ -3236,6 +3237,7 @@ int main() {
 - **避免死锁**：持有 `db_transaction` 或 `db_connection` 独占槽位期间，不得在回调内 `co_await` 外部远程网络 I/O（HTTP、Redis、外部 RPC）或重入同一数据库别名的外层池化 `db_executor`（同 Worker 池满时重入外层 `db_executor` 将造成确定性自死锁）。
 - **结果缓存**：只有池化 `db_executor` 提供 `with_cache(...)`。`db_query` / `pg_query` 只描述 SQL，同一个查询可交给不同执行器。`db_transaction`、`db_connection` 及其 ORM 均不提供结果缓存或流式读取；`db_pipeline` 只接收未绑定执行策略的 SQL 和查询。
 - **先释放槽位再远程失效缓存**：普通池化写、含写入的 `query_stream()`（在流建连失败、读尽 EOF、`close()` 或析构时）、池化 `db_pipeline::flush()`、`tx.commit()`、MariaDB 事务内发生隐式 DDL 提交后的失败/回滚/析构，以及 `tx.commit()` 因非 `command_failed` 异常导致提交结果未知（`commit_outcome_ambiguous`）时，一律**先释放或关闭数据库池槽位**，再以 `db_cache_config::invalidation_timeout_`（默认 `5s`，忽略调用方取消令牌）独立预算远程递增缓存表代际。
+- 写入可能已经提交但无法完整收集失效标签时，释放槽位后改为全局失效，并保留首个异常。调用方不能据此假定写入已回滚。
 - **停机顺序**：先停止普通缓存操作，再收回数据库池连接；已提交或可能已提交的写入仍在独立预算内完成缓存失效，包括在途操作及事务退役时移交的失效。宿主正常停机时，托管 Redis 保持可用至借用它的 SQL 能力汇合。失效命令排队、按主机名重连及脚本回退共用这笔预算，不重新开放普通请求准入。独立 `db_client` 的外部缓存存储由调用方保活至 `shutdown()` 完成。
 
 命令列表优先传具名容器或 `span`；选项里的借用字段要活到调用返回。AST / DDL 的 `argument_list` 同步复制，允许花括号列表。
@@ -4272,7 +4274,7 @@ co_await client.shutdown();
 
 - **消费后不可用**：`exec()` / `exec_as()` / `exec_each()` 成功消费之后（或能力过期后）再追加命令或再次执行抛 `std::logic_error`。
 
-WATCH 回调正常返回且未显式提交或丢弃时自动提交。WATCH 冲突时会话 `exec*` 返回 `std::nullopt`。`discard` 清空队列并发 `UNWATCH`，外层返回 `false`，不重试。
+WATCH 回调正常返回且未显式提交或丢弃时自动提交。WATCH 冲突时会话 `exec*` 返回 `std::nullopt`。`discard` 清空队列并发送 `UNWATCH`，外层返回 `false`，不重试。回调退出时，外层先等待已启动的会话操作结束，再决定是否需要清理以及连接能否复用。
 
 `BLPOP` / `BRPOP` 拒绝空键列表，等待超时返回空。`XREAD` 要求非空流列表和非空 ID，`XREADGROUP` 还要求非空组名与消费者名。
 

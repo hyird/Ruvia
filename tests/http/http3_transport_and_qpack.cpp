@@ -1100,6 +1100,30 @@ TEST(Ruvia, http3_missing_settings_precedes_push_id_and_extension_payload_checks
     }
 }
 
+TEST(Ruvia, http3_control_ids_reject_impossible_width_before_payload) {
+    for (const bool client : {false, true}) {
+        for (const char type : {'\x03', '\x07', '\x0d'}) {
+            http3_peers peers;
+            ASSERT_TRUE(peers.exchange_settings());
+            auto& receiver = client ? peers.client_ : peers.server_;
+            const auto stream = client ? 3U : 2U;
+            http3_event_log log;
+            // Split a two-byte length encoding. No QUIC varint occupies three bytes.
+            const std::string header{type, '\x40', '\x03'};
+            std::string_view bytes(header);
+            const bool forbidden = client && type == '\x0d';
+            if (!forbidden) {
+                ASSERT_EQ(receive_http3_wire(receiver, stream, bytes.substr(0, 2), false, peers.timestamp_, log).status_, ruvia::http3_transport_status::accepted);
+                bytes.remove_prefix(2);
+            }
+            const auto result = receive_http3_wire(receiver, stream, bytes, false, peers.timestamp_, log);
+            EXPECT_EQ(result.error_code_, forbidden ? ruvia::http3_error_code::frame_unexpected : ruvia::http3_error_code::frame_error);
+            EXPECT_TRUE(log.goaways_.empty());
+            EXPECT_FALSE(receiver.peer_draining());
+        }
+    }
+}
+
 TEST(Ruvia, http3_control_ids_consume_the_entire_payload_before_dispatch) {
     const auto check = [](bool client, unsigned type, std::string_view payload, bool split) {
         http3_peers peers;

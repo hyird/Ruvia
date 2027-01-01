@@ -489,17 +489,25 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
                 return;
             }
             const bool cancel = type == static_cast<std::uint64_t>(http3_frame_type::cancel_push);
-            if (!cancel && !is_priority_update(type)) {
-                return;
-            }
-            if (!cancel && role_ == http_connection_role::client) {
-                record_protocol_error(NGHTTP3_ERR_H3_FRAME_UNEXPECTED);
-            } else if (type == static_cast<std::uint64_t>(http3_frame_type::priority_update_request)) {
-                priority_id_pending_ = true;
-            } else if (length == 0 || (cancel && length != 1 && length != 2 && length != 4 && length != 8)) {
-                record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);
-            } else {
-                input.deferred_bytes_ = 1;
+            if (cancel || type == static_cast<std::uint64_t>(http3_frame_type::goaway) ||
+                (role_ == http_connection_role::server && type == static_cast<std::uint64_t>(http3_frame_type::max_push_id))) {
+                // Exactly one varint (RFC 9114 §§7.2.3, 7.2.6–7). Reject an
+                // impossible width even if no payload has arrived yet.
+                if (length != 1 && length != 2 && length != 4 && length != 8) {
+                    record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);
+                } else if (cancel) {
+                    input.deferred_bytes_ = 1;
+                }
+            } else if (is_priority_update(type)) {
+                if (role_ == http_connection_role::client) {
+                    record_protocol_error(NGHTTP3_ERR_H3_FRAME_UNEXPECTED);
+                } else if (type == static_cast<std::uint64_t>(http3_frame_type::priority_update_request)) {
+                    priority_id_pending_ = true;
+                } else if (length == 0) {
+                    record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);
+                } else {
+                    input.deferred_bytes_ = 1;
+                }
             }
         };
         std::size_t rejected_bytes = 0;

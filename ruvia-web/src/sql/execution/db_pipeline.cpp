@@ -12,7 +12,6 @@
 #include <vector>
 
 #include "ruvia/db_query.h"
-#include "ruvia/failure_report.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/server_observation.h"
@@ -149,10 +148,7 @@ task<std::vector<db_pipeline_result>> db_pipeline::flush_pooled_task(detail::db_
         try {
             batch.collect_write_tags(writes, detail::db_pool_driver(client));
         } catch (...) {
-            if (!failure) {
-                throw;
-            }
-            report_unhandled_failure("collecting writes after failed database pipeline", std::current_exception());
+            detail::fail_db_write_tracking(writes, failure, "collecting writes after failed database pipeline");
         }
         commands.clear();  // Release SQL and bound values before waiting on the cache.
     }

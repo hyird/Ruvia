@@ -190,6 +190,17 @@ task<void> invalidate_after_failure(task<void> cleanup, std::exception_ptr failu
 
 }  // namespace
 
+void fail_db_write_tracking(db_write_set& writes, std::exception_ptr& failure, const char* context) noexcept {
+    // Discard any partial list: the global generation covers every cache entry.
+    writes.tables_.clear();
+    writes.wildcard_ = true;
+    if (failure) {
+        report_unhandled_failure(context, std::current_exception());
+    } else {
+        failure = std::current_exception();
+    }
+}
+
 value_or_task<void> settle_db_writes(db_query_cache_state* cache, const db_write_set& writes, request_io_metrics* io_metrics, std::exception_ptr failure, const char* context) {
     if (cache && !writes.empty()) {
         if (!failure) {

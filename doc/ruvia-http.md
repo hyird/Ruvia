@@ -2603,7 +2603,7 @@ RFC 9111 / RFC 9213 缓存相关字段的解析与改写原语：`Cache-Control`
 | `match_http_cache_validators(cached, validating, rfc850_reference = std::nullopt)` | 强校验器独立匹配：相同的强 ETag 或相同且双方均以 `Date` 证实为强的 `Last-Modified` 任一成立即为 `strong`，即使另一项变化；因此可采纳新增或变化的合法 ETag。非法或重复的 ETag 不参与回退。`304` 含强校验器时，弱匹配不足以刷新；否则新弱标签使用弱比较，无新标签时比较 `Last-Modified`（[RFC 9111 §4.3.4](https://www.rfc-editor.org/rfc/rfc9111.html#section-4.3.4)）。`rfc850_reference` 为解析 `Last-Modified` / `Date` 时传给 [`parse_http_date`](#api-http-date-h) 的 RFC 850 两位年份 50 年滚动窗口基准（默认 `std::nullopt` 拒绝 RFC 850 日期）；闰秒与下一秒不相等，库以 60 秒为时钟安全余量并计入闰秒（RFC 9110 §8.8.2.2）。显式 Content-Encoding 须按存储编码栈的顺序匹配；`x-gzip` / `gzip`、`x-compress` / `compress` 各自等价，缺省则保留存储编码。返回 `none` 表示不匹配，`unvalidated` 表示双方均无校验器。 |
 | `weaken_http_cache_etag(headers)` | 编码转换后复用实体标签规则弱化 ETag；重复或非法标签拒绝且不修改，缺省或已经弱化成功。 |
 
-- **304 准入**：`merge_http_304_response_headers` 先检查校验器、编码与 Connection 语法/预算；拒绝返回 `false` 且不修改缓存，成功才执行上述合并并返回 `true`。
+- **304 准入**：任一方的 `Connection` 语法无效、超出预算，或将 `ETag`、`Last-Modified`、`Date`、`Content-Encoding` 声明为逐跳字段时，`match_http_cache_validators` 返回 `none`，`merge_http_304_response_headers` 返回 `false` 且不修改缓存。其他逐跳字段不参与合并（[RFC 9110 §7.6.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.1)）。
 - **重算年龄**：只采用验证响应首个 `Age` 列表成员（RFC 9111 §5.1）；没有首项或首项无效时清除旧 `Age`，避免用旧响应的年龄计算新一次验证（§4.2.3）。
 
 ### 9.2 [`"ruvia/http_representation.h"`](../ruvia-http/include/ruvia/http_representation.h)
@@ -3977,7 +3977,7 @@ if (auto* parsed = step.get_if<ruvia::http1_parsed_client_response_head>()) {
 | `stream_creation_error` | `0x0103` | H3_STREAM_CREATION_ERROR：对端创建了不可接受的流 |
 | `closed_critical_stream` | `0x0104` | H3_CLOSED_CRITICAL_STREAM：控制流或 QPACK 流被关闭或重置 |
 | `frame_unexpected` | `0x0105` | H3_FRAME_UNEXPECTED：帧在当前状态不允许 |
-| `frame_error` | `0x0106` | H3_FRAME_ERROR：帧布局或大小不合法 |
+| `frame_error` | `0x0106` | H3_FRAME_ERROR：帧布局或大小不合法。`GOAWAY`、`CANCEL_PUSH`、`MAX_PUSH_ID` 的载荷是单个 QUIC 变长整数；声明长度不是 1、2、4、8 之一时，不等载荷到达即报错 |
 | `excessive_load` | `0x0107` | H3_EXCESSIVE_LOAD：对端行为造成过量负载 |
 | `id_error` | `0x0108` | H3_ID_ERROR：流 ID 或推送 ID 使用不当 |
 | `settings_error` | `0x0109` | H3_SETTINGS_ERROR：SETTINGS 载荷错误 |
@@ -5049,7 +5049,7 @@ Extended CONNECT 请求头由连接成员 `submit_websocket_request_head` 发起
 | `eof` | 传输未经 Close 帧结束（RFC 6455 §7.1.5，对应 1006），含截断帧 |
 | `protocol_error` | 帧或消息非法（如未掩码 / 多余掩码、保留 opcode 或位、非法分片或控制帧），本端已发 Close `1002` |
 | `invalid_payload_data` | 文本消息或 Close 原因不是 UTF-8，已发 `1007`。未压缩文本分片允许字符跨片；一旦前缀已不可能补全为合法 UTF-8，立即失败，不再处理后续控制帧 |
-| `message_too_large` | 帧声明、分片累计、解压后消息或接收存储预算超过接收上限，已发 `1009` |
+| `message_too_large` | 帧声明、分片累计、解压后消息或接收存储预算超过接收上限，已发 `1009`。若非最终文本分片末尾是合法的 UTF-8 前缀，但剩余消息额度不足以补全该字符，也立即发 `1009`，不等待续帧 |
 | `timeout` | 驱动期限：心跳 Pong、关闭握手或操作超时（由驱动经 `abort(timeout)` 记录） |
 | `aborted` | 本地结束：`abort()`、本地故障或会话拆除 |
 | `io_error` | 传输读写失败（由驱动经 `abort(io_error)` 记录） |

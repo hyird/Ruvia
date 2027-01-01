@@ -143,11 +143,12 @@ long tls_tunnel_output::control_bio(BIO*, int command, long, void*) noexcept {
     return command == BIO_CTRL_FLUSH ? 1 : 0;
 }
 void tls_tunnel_output::fail(std::error_code error) noexcept {
-    if (!error_) {
-        if (record_ != nullptr) {
-            record_->note_error(error);
-        }
-        error_ = error;
+    if (error_) {
+        return;
+    }
+    error_ = error;
+    if (record_ != nullptr) {
+        record_->note_error(error);
     }
     close_socket(socket_);
     available_.notify();

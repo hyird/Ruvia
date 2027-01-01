@@ -3,6 +3,7 @@
 #include <chrono>
 #include <concepts>
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <optional>
 #include <span>
@@ -564,6 +565,29 @@ TEST(Ruvia, redis_host_install_bind_and_error_contracts) {
     loop.submit(client.shutdown()).take_value().take_value();
     pool.join();
     peer.join();
+}
+
+TEST(Ruvia, redis_watched_transaction_joins_inflight_discard_before_classifying_connection) {
+    using namespace ruvia;
+    using namespace std::chrono_literals;
+    (void)with_scripted_redis({"+OK\r\n", "+OK\r\n", "+PONG\r\n"}, [](redis_client& connected) -> task<void> {
+        const auto redis = connected.executor().with_options({.timeout_ = 5s});
+        task_group group(connected.worker());
+        std::exception_ptr failure;
+        try {
+            EXPECT_FALSE(co_await redis.in_watched_transaction("k", [&group](redis_watch_session& tx) -> task<void> {
+                group.spawn(tx.discard());
+                co_return;
+            }));
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        co_await group.join();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+        co_await redis.ping();
+    });
 }
 
 TEST(Ruvia, redis_watched_transaction_lifecycle_faults_and_isolation) {

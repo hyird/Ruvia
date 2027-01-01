@@ -290,8 +290,7 @@ if(RUVIA_BUILD_WEB)
     # Process-singleton application fixtures run in separate test executables;
     # their sources are excluded from ruvia_web_unit_tests.
     ruvia_add_web_test(ruvia_app_startup 30 web/app/startup.cpp)
-    # /connection has no symbol reference from the executable; its route
-    # must reach the startup tests through static controller registration.
+    # Explicit routes reference the controller in an ordinary static archive.
     add_library(ruvia_test_connection_controller STATIC web/app/archived_connection_controller.cpp)
     target_link_libraries(ruvia_test_connection_controller PRIVATE ruvia::web)
     ruvia_configure_development_target(ruvia_test_connection_controller)
@@ -309,8 +308,6 @@ if(RUVIA_BUILD_WEB)
     ruvia_add_web_test(ruvia_app_request_stream 120 web/app/request_stream.cpp)
     ruvia_add_web_test(ruvia_app_listener_transactions 120 web/app/listener_transactions.cpp)
     ruvia_add_web_test(ruvia_route_dispatch_isolation 60 web/app/route_dispatch_isolation.cpp)
-    # Invalid controllers self-register globally and would poison http_server_fixture.
-    ruvia_add_web_test(ruvia_route_conflict 30 web/app/route_conflict.cpp)
     # Zero-app() standalone http_server + router + transport suites consolidated
     # into one binary to minimize full-stack test link cost without relaxing
     # process-singleton application isolation.
@@ -378,6 +375,7 @@ if(RUVIA_BUILD_WEB)
     # Feature files join the unit suite only when their feature is built.
     set(_ruvia_web_unit_sources
         web/app/config_validation.cpp
+        web/app/route_conflict.cpp
         web/app/server_options_validation.cpp
         web/app/testing_facade.cpp
         web/client/client_tls.cpp

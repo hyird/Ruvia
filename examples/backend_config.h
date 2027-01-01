@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
 #include <optional>
 #include <stdexcept>
@@ -18,6 +19,7 @@
 
 #ifdef RUVIA_ENABLE_DATABASE
 #include "ruvia/db_repository.h"
+#include "ruvia/task.h"
 #endif
 #ifdef RUVIA_ENABLE_REDIS
 #include "ruvia/redis_config.h"
@@ -120,6 +122,18 @@ inline void assign_setting(std::string& target, const environment& env, std::str
 }
 
 #ifdef RUVIA_ENABLE_DATABASE
+// Finish every client even if a lookup or an earlier shutdown failed.
+template <typename client_type>
+ruvia::task<void> shutdown_backend(client_type& client, std::exception_ptr& failure) {
+    try {
+        co_await client.shutdown();
+    } catch (...) {
+        if (!failure) {
+            failure = std::current_exception();
+        }
+    }
+}
+
 [[nodiscard]] inline ruvia::db_config database_config(const environment& env, ruvia::db_driver driver) {
     ruvia::db_config config{.driver_ = driver};
     assign_setting(config.host_, env, "RUVIA_DB_HOST");

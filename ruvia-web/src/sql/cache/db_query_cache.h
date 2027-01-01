@@ -97,6 +97,9 @@ private:
     db_driver driver_{db_driver::unspecified};
 };
 
+// A write may already be durable when tracking its table tags throws.
+void fail_db_write_tracking(db_write_set& writes, std::exception_ptr& failure, const char* context) noexcept;
+
 // Called only once the database lease has been returned. Failure retains
 // precedence even if starting or awaiting the invalidation itself fails.
 [[nodiscard]] value_or_task<void> settle_db_writes(db_query_cache_state* cache, const db_write_set& writes, request_io_metrics* io_metrics, std::exception_ptr failure, const char* context);

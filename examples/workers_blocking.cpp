@@ -77,7 +77,7 @@ public:
         auto result_value = co_await c.run_blocking([input = std::string("expensive input")] {
             return slow_checksum(input);
         }, {.timeout_ = std::chrono::seconds(2)});
-        if (!result_value.completed()) {
+        if (result_value.status() == ruvia::blocking_status::queue_full || result_value.status() == ruvia::blocking_status::timed_out) {
             co_return ruvia::response::error({.status_ = ruvia::http_status::service_unavailable, .code_ = "busy", .message_ = ruvia::describe_blocking_status(result_value.status())});
         }
         std::string body;

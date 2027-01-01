@@ -211,6 +211,12 @@ task<void> demonstrate_relations(db_client& db) {
 }
 
 task<void> run(const db_config& settings, worker_attachment& attachment, const example::environment& env) {
+    struct stop_on_exit final {
+        worker_attachment& attachment_;
+        ~stop_on_exit() {
+            attachment_.request_stop();
+        }
+    } stop{attachment};
     std::exception_ptr failure;
     std::unique_ptr<db_client> db;
     db_client concurrent(attachment.worker(), settings);
@@ -248,15 +254,14 @@ task<void> run(const db_config& settings, worker_attachment& attachment, const e
         failure = std::current_exception();
     }
     if (db) {
-        co_await db->shutdown();
+        co_await example::shutdown_backend(*db, failure);
     }
-    co_await concurrent.shutdown();
+    co_await example::shutdown_backend(concurrent, failure);
 #ifdef RUVIA_ENABLE_REDIS
     if (redis) {
-        co_await redis->shutdown();
+        co_await example::shutdown_backend(*redis, failure);
     }
 #endif
-    attachment.request_stop();
     if (failure) {
         std::rethrow_exception(failure);
     }
@@ -295,9 +300,12 @@ int main(int argc, char** argv) {
         if (execute) {
             asio::io_context io(asio::config_from_concurrency_hint(ASIO_CONCURRENCY_HINT_UNSAFE_IO));
             worker_attachment attachment(io);
-            auto root = attachment.worker().submit(run(settings, attachment, env)).take_value();
+            auto submitted = attachment.worker().submit(run(settings, attachment, env));
+            if (!submitted.accepted()) {
+                throw std::runtime_error("ORM worker rejected demonstration");
+            }
             attachment.run();
-            std::move(root).take_value();
+            std::move(submitted).take_value().take_value();
         }
     } catch (...) {
         std::cerr << ruvia::exception_text(std::current_exception()) << '\n';

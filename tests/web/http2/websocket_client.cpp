@@ -28,6 +28,7 @@
 #include "ruvia/http2_connection.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_response.h"
+#include "ruvia/task_group.h"
 #include "ruvia/websocket_handshake.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
@@ -216,8 +217,8 @@ TEST(Ruvia, http2_websocket_client_flow_control_wss_deflate_and_peer_reset) {
 }
 
 TEST(Ruvia, http2_websocket_close_handshake_reset_and_handshake_end_modes) {
-    // 1. Peer close/reset variants: clean_release(0), no_close_after_end(1), cancel_after_close(2), end_without_close(3).
-    for (int mode = 0; mode != 4; ++mode) {
+    // 1. Peer close/reset variants: clean_release(0), no_close_after_end(1), cancel_after_close(2), end_without_close(3), reset_with_pending_read(4).
+    for (int mode = 0; mode != 5; ++mode) {
         SCOPED_TRACE(mode);
         bool rx_close = false, proto_err = false, clean = false;
         run_h2_peer([&](asio::ip::tcp::socket sock) -> asio::awaitable<void> {
@@ -258,12 +259,13 @@ TEST(Ruvia, http2_websocket_close_handshake_reset_and_handshake_end_modes) {
                     (void)conn.submit_data(1, cl.frame_text(), ruvia::http_stream_end::keep_open, 65535);
                     (void)ws->consume_output(cl.frame_text().size());
                 }
-                if (mode != 2) {
+                const bool cancel = mode == 2 || mode == 4;
+                if (!cancel) {
                     (void)conn.submit_data(1, {}, ruvia::http_stream_end::end_stream, 65535);
                 }
                 ruvia::test::drain_output(conn, out);
                 if (mode != 3) {
-                    (void)conn.submit_reset(1, mode == 2 ? ruvia::http2_error_code::cancel : ruvia::http2_error_code::no_error);
+                    (void)conn.submit_reset(1, cancel ? ruvia::http2_error_code::cancel : ruvia::http2_error_code::no_error);
                 }
                 std::string ret;
                 ruvia::test::drain_output(conn, ret);
@@ -273,7 +275,19 @@ TEST(Ruvia, http2_websocket_close_handshake_reset_and_handshake_end_modes) {
             }
         }, [&](ruvia::http_client& client) -> ruvia::task<void> {
             auto ws = unwrap_client(co_await client.executor().websocket("/").connect());
-            if (const auto closed = co_await ws.close({.code_ = ruvia::websocket_close_status::normal_closure, .reason_ = "complete"}); !closed) {
+            ruvia::task_group reads(ws.worker());
+            if (mode == 4) {
+                reads.spawn([](ruvia::websocket& socket) -> ruvia::task<void> {
+                    const auto read = co_await socket.read();
+                    EXPECT_TRUE(!read && read.error() == std::errc::io_error);
+                }(ws));
+            }
+            const auto closed = co_await ws.close({.code_ = ruvia::websocket_close_status::normal_closure, .reason_ = "complete"});
+            co_await reads.join();
+            if (mode == 4) {
+                EXPECT_TRUE(!closed && closed.error() == std::errc::io_error);
+            }
+            if (!closed) {
                 proto_err = true;
             } else {
                 clean = ws.termination() == ruvia::websocket_termination::local_close;

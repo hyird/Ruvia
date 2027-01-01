@@ -254,6 +254,13 @@ decoded_request_body_stream::~decoded_request_body_stream() {
     inbound_discard(raw_encoded_, raw_encoded_reservation_);
 }
 
+void decoded_request_body_stream::release_delivered_prefix() noexcept {
+    if (phase_ == stream_phase::prefix_delivered) {
+        inbound_clear_retaining_small(decoded_body_, decoded_body_reservation_);
+        phase_ = stream_phase::streaming;
+    }
+}
+
 void decoded_request_body_stream::ensure_initialized() {
     if (!content_coding_) {
         content_coding_.emplace(parse_non_identity_codings(request_, unsupported_request_content_coding::read_type::decoded));
@@ -313,6 +320,17 @@ task<std::optional<std::span<const std::byte>>> decoded_request_body_stream::rea
     require_request_body_read(steps);
     if (eof_reached_) {
         co_return std::nullopt;
+    }
+    release_delivered_prefix();
+    if (!decoded_body_.empty()) {
+        // An interrupted read-all consumed this prefix from the wire but never
+        // delivered it. The direct identity path did not charge decoded bytes;
+        // the incremental path already did. Keep the view until the next read.
+        if (phase_ == stream_phase::fresh) {
+            total_decoded_bytes_ = decoded_body_.size();
+        }
+        phase_ = stream_phase::prefix_delivered;
+        co_return as_bytes(decoded_body_);
     }
     try {
         ensure_initialized();
@@ -582,6 +600,7 @@ task<std::string_view> decoded_request_body_stream::read_all_buffered(operation_
     if (phase_ == stream_phase::buffered) {
         co_return borrowed_body_ ? *borrowed_body_ : std::string_view(decoded_body_);
     }
+    release_delivered_prefix();
     try {
         const auto effective_limit = services_.max_decoded_request_body_bytes();
         const auto wire_limit = services_.route_body_limit();
@@ -628,6 +647,7 @@ task<void> decoded_request_body_stream::discard(operation_options operation) {
     if (phase_ == stream_phase::buffered || phase_ == stream_phase::discarded) {
         co_return;
     }
+    release_delivered_prefix();
     try {
         if (auto* wire = services_.io().wire_request_body()) {
             const auto wire_limit = services_.route_body_limit();

@@ -86,11 +86,13 @@ private:
     enum class stream_phase : std::uint8_t {
         fresh,
         streaming,
+        prefix_delivered,
         buffered,
         discarded,
         failed,
     };
 
+    void release_delivered_prefix() noexcept;
     void ensure_initialized();
     [[nodiscard]] task<std::optional<std::span<const std::byte>>> read_chunk_unlocked(const operation_steps& steps);
     [[nodiscard]] task<std::string_view> read_all_uncompressed_fresh(const operation_steps& steps, std::size_t effective_limit);
