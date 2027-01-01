@@ -579,15 +579,13 @@ struct byte_content_range final {
 
 std::optional<http_content_range> parse_http_content_range(std::string_view field_value) noexcept {
     constexpr std::string_view unit = "bytes";
-    if (!http_ascii_starts_with_ignore_case(field_value, unit)) {
+    field_value = http_trim_ows(field_value);
+    if (field_value.size() <= unit.size() || !is_http_ows_char(field_value[unit.size()]) || !http_ascii_starts_with_ignore_case(field_value, unit)) {
         return std::nullopt;
     }
-    field_value.remove_prefix(unit.size());
-    const auto start = field_value.find_first_not_of(" \t");
-    if (start == 0 || start == std::string_view::npos) {
-        return std::nullopt;
-    }
-    const auto range = parse_byte_content_range(field_value.substr(start), range_syntax::received_range);
+    field_value.remove_prefix(unit.size() + 1);
+    detail::skip_http_ows(field_value);
+    const auto range = parse_byte_content_range(field_value, range_syntax::received_range);
     if (!range || !range->total_.exact()) {
         return std::nullopt;
     }

@@ -6251,7 +6251,7 @@ public:
 | 符号 | 语义 |
 | --- | --- |
 | `http_content_range` | 已解析或受检构造的 `bytes first-last/total`（RFC 9110 §14.4），恒满足类不变量 `first() <= last() && last() < total()`。通过 `try_make(first, last, total)` 构造（不满足不变量时返回 `std::nullopt`）或由 `parse_http_content_range()` 返回。`first()` / `last()` / `total()` 返回原值；`offset()` 等于 `first()`；`length()` 为 `last() - first() + 1`；`range()` 为对应 `http_byte_range`；`operator==` 逐成员比较 |
-| `parse_http_content_range(value)` | 接收时允许 `bytes`（大小写不敏感）后有一个或多个 SP/HTAB，`-`、`/` 两侧允许可选 SP/HTAB。发送仍要求单位后单个 SP，分隔符两侧无空白。字段两端及数字内部不允许空白；要求 `first <= last < total`。不支持未满足形式 `bytes */length` 与未知总长 `/*`，非法返回 `nullopt`。 |
+| `parse_http_content_range(value)` | 接收时去除字段两端的 SP/HTAB，允许 `bytes`（大小写不敏感）后有一个或多个 SP/HTAB，`-`、`/` 两侧允许可选 SP/HTAB。发送仍要求单位后单个 SP，字段两端和分隔符两侧无空白。数字内部不允许空白；要求 `first <= last < total`。不支持未满足形式 `bytes */length` 与未知总长 `/*`，非法返回 `nullopt`。 |
 | `compute_http_byte_range_content_length(ranges, length, media_type, boundary)` | 不分配、不生成正文，计算 `206` 正文字节数。区间为空、表示长度为 `0`、任一区间长度为 `0` 或越界时返回 `std::nullopt`；单区间返回其长度（忽略 `media_type` / `boundary`）。多区间要求合法 multipart 边界；`media_type` 可为空，否则必须为合法 `Content-Type` 值。长度计入各部分分隔行、存在的 `Content-Type`、`Content-Range` 与结尾边界；溢出返回 `std::nullopt` |
 | 集合重载 | `ignored()` 或 `unsatisfiable()` 时返回 `std::nullopt`，否则转发到 span 重载 |
 
