@@ -35,12 +35,7 @@ void merge_encoding_weight(int& quality, std::string_view suffix) noexcept {
     quality = (std::max)(quality, detail::http_weight_parameter(suffix));
 }
 
-[[nodiscard]] std::string_view canonical_coding(std::string_view token) noexcept {
-    if (is_http_gzip_coding_token(token)) {
-        return "gzip";
-    }
-    return detail::is_http_compress_coding_token(token) ? std::string_view("compress") : token;
-}
+using detail::canonical_coding;
 
 struct coding_preference final {
     std::string_view token_;

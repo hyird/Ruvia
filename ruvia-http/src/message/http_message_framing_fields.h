@@ -19,10 +19,17 @@
 
 namespace ruvia::detail {
 
-// RFC 9110 §8.4.1.1: the legacy spelling names the same coding, even
-// for policies that compare encoded representations without decoding them.
 [[nodiscard]] constexpr bool is_http_compress_coding_token(std::string_view token) noexcept {
     return http_ascii_equals_ignore_case(token, "compress") || http_ascii_equals_ignore_case(token, "x-compress");
+}
+
+// RFC 9110 §§8.4.1.1, 8.4.1.3: only these complete tokens are aliases.
+[[nodiscard]] constexpr bool is_legacy_coding_token(std::string_view token) noexcept {
+    return http_ascii_equals_ignore_case(token, "x-gzip") || http_ascii_equals_ignore_case(token, "x-compress");
+}
+
+[[nodiscard]] constexpr std::string_view canonical_coding(std::string_view token) noexcept {
+    return is_legacy_coding_token(token) ? token.substr(2) : token;
 }
 
 struct http_content_coding_field_result_access final {

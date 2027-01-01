@@ -283,14 +283,12 @@ private:
         return true;
     }
 
-    // RFC 9110 §§8.4.1.1, 8.4.1.3: x-compress and x-gzip are aliases
-    // only as complete content-coding tokens, not as arbitrary prefixes.
     [[nodiscard]] bool is_legacy_coding(std::string_view member) const noexcept {
         if (field_name_ != "accept-encoding" || !http_ascii_starts_with_ignore_case(member, "x-")) {
             return false;
         }
         const auto coding = member.substr(0, http_token_prefix_size(member));
-        return (is_http_gzip_coding_token(coding) || detail::is_http_compress_coding_token(coding)) && parameter_ends_here(member.substr(coding.size()));
+        return detail::is_legacy_coding_token(coding) && parameter_ends_here(member.substr(coding.size()));
     }
 
     void begin_member() noexcept {
@@ -438,9 +436,7 @@ private:
         if (left->empty() || right->empty()) {
             return left->empty() && right->empty();
         }
-        if (!http_ascii_equals_ignore_case(*left, *right) &&
-            !(is_http_gzip_coding_token(*left) && is_http_gzip_coding_token(*right)) &&
-            !(detail::is_http_compress_coding_token(*left) && detail::is_http_compress_coding_token(*right))) {
+        if (!http_ascii_equals_ignore_case(detail::canonical_coding(*left), detail::canonical_coding(*right))) {
             return false;
         }
     }
