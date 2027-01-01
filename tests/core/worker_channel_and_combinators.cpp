@@ -87,6 +87,35 @@ TEST(RuviaCoreEventTest, BroadcastCommitsEachWorkerIndependentlyOfStopAndShutdow
     EXPECT_EQ(std::move(late).take_value(), wait_status::value);
 }
 
+TEST(RuviaCoreEventTest, CleanupJoinsPublicationOrDestructionEvenAfterWorkerStop) {
+    using ruvia::wait_status;
+    ruvia::test::handoff_worker owner;
+    ruvia::async_event event;
+    std::optional<ruvia::async_event> abandoned(std::in_place);
+    auto join = [](const ruvia::async_event& published, const ruvia::async_event& closed, ruvia::worker_ref worker) -> ruvia::task<void> {
+        auto pending = closed.wait_for_cleanup(worker);
+        EXPECT_EQ(co_await published.wait_for_cleanup(worker), wait_status::value);
+        EXPECT_TRUE(worker.is_current());
+        EXPECT_EQ(co_await published.wait(worker), wait_status::worker_stopping);
+        EXPECT_EQ(co_await published.wait_for_cleanup(worker), wait_status::value);
+        EXPECT_EQ(co_await pending, wait_status::closed);
+    };
+    auto ordinary = owner.worker_.submit(observe_event(event, owner.worker_)).take_value();
+    auto cleanup = owner.worker_.submit(join(event, *abandoned, owner.worker_)).take_value();
+    owner.poll_as_runner();
+    owner.attachment_.request_stop();
+    owner.poll_as_runner();
+    EXPECT_TRUE(ordinary.ready());
+    EXPECT_FALSE(cleanup.ready());
+    event.set();
+    owner.poll_as_runner();
+    EXPECT_FALSE(cleanup.ready());
+    abandoned.reset();
+    owner.stop_and_run();
+    EXPECT_EQ(std::move(ordinary).take_value(), wait_status::worker_stopping);
+    std::move(cleanup).take_value();
+}
+
 TEST(RuviaCoreEventTest, PublicationRechecksDeadlinesEvenBeforeTheWaitingWorkerRunsItsTimer) {
     using ruvia::wait_status;
     ruvia::test::handoff_worker paused;

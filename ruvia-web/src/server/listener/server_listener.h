@@ -350,18 +350,6 @@ public:
     std::optional<asio::ssl::context> quic_tls_context_;
 };
 
-// The existing listener transaction stays alive across the public prepare/commit
-// boundary, retaining its serialization lease and rollback state.
-class prepared_listener_state;
-
-struct prepared_listener_access final {
-    [[nodiscard]] static task<void> add(task<prepared_listener> preparation);
-    [[nodiscard]] static std::shared_ptr<prepared_listener_state> make(worker_ref caller);
-    [[nodiscard]] static task<prepared_listener> launch(std::shared_ptr<prepared_listener_state> state, task<void> operation);
-    [[nodiscard]] static task<void> checkpoint(prepared_listener_state& state, stop_token stopping);
-    [[nodiscard]] static task<void> finish(prepared_listener owner, bool activate);
-};
-
 enum class listener_stage : std::uint8_t {
     append,
     replace,
@@ -459,67 +447,6 @@ struct owned_tls_config final {
     owned_tls_config& operator=(owned_tls_config&&) = delete;
     ~owned_tls_config();
     server_tls_config config_;
-};
-
-// The one runtime-control contract behind listener_controls: application and
-// http_server_group implement it. Every input is owned and every endpoint
-// resolved before the call; a returned cold task never borrows the backend
-// object (each implementation pins its state by shared_ptr).
-class listener_backend final {
-public:
-    struct operations final {
-        owned_listen_configs (*own_)(void*, listen_config_source);
-        task<void> (*add_)(void*, worker_ref, owned_listen_configs, std::shared_ptr<prepared_listener_state>);
-        task<void> (*remove_)(void*, worker_ref, asio::ip::tcp::endpoint, listener_remove_options);
-        task<void> (*replace_)(void*, worker_ref, asio::ip::tcp::endpoint, owned_listen_configs, listener_remove_options);
-        task<void> (*wait_connections_)(void*, worker_ref, asio::ip::tcp::endpoint, operation_options);
-        task<void> (*replace_tls_)(void*, worker_ref, asio::ip::tcp::endpoint, owned_tls_config);
-        task<bool> (*close_connection_)(void*, worker_ref, std::uint64_t);
-#ifndef _WIN32
-        task<listener_sockets> (*duplicate_)(void*, worker_ref, asio::ip::tcp::endpoint);
-#endif
-        http_server_stats (*stats_)(const void*);
-    };
-
-    listener_backend(std::shared_ptr<void> target, const operations& ops) noexcept :
-        target_(std::move(target)),
-        ops_(&ops) {}
-    listener_backend(const listener_backend&) = delete;
-    listener_backend& operator=(const listener_backend&) = delete;
-
-    [[nodiscard]] owned_listen_configs own(listen_config_source source) {
-        return ops_->own_(target_.get(), source);
-    }
-    [[nodiscard]] task<void> add(worker_ref caller, owned_listen_configs input, std::shared_ptr<prepared_listener_state> transaction) {
-        return ops_->add_(target_.get(), std::move(caller), std::move(input), std::move(transaction));
-    }
-    [[nodiscard]] task<void> remove(worker_ref caller, asio::ip::tcp::endpoint target, listener_remove_options options) {
-        return ops_->remove_(target_.get(), std::move(caller), std::move(target), options);
-    }
-    [[nodiscard]] task<void> replace(worker_ref caller, asio::ip::tcp::endpoint target, owned_listen_configs input, listener_remove_options options) {
-        return ops_->replace_(target_.get(), std::move(caller), std::move(target), std::move(input), options);
-    }
-    [[nodiscard]] task<void> wait_connections(worker_ref caller, asio::ip::tcp::endpoint target, operation_options options) {
-        return ops_->wait_connections_(target_.get(), std::move(caller), std::move(target), std::move(options));
-    }
-    [[nodiscard]] task<void> replace_tls(worker_ref caller, asio::ip::tcp::endpoint target, owned_tls_config config) {
-        return ops_->replace_tls_(target_.get(), std::move(caller), std::move(target), std::move(config));
-    }
-    [[nodiscard]] task<bool> close_connection(worker_ref caller, std::uint64_t connection_id) {
-        return ops_->close_connection_(target_.get(), std::move(caller), connection_id);
-    }
-#ifndef _WIN32
-    [[nodiscard]] task<listener_sockets> duplicate(worker_ref caller, asio::ip::tcp::endpoint target) {
-        return ops_->duplicate_(target_.get(), std::move(caller), std::move(target));
-    }
-#endif
-    [[nodiscard]] http_server_stats stats() const {
-        return ops_->stats_(target_.get());
-    }
-
-private:
-    std::shared_ptr<void> target_;
-    const operations* ops_;
 };
 
 // Binds a validated plan; parses each identity (primary, SNI and local-address identities) from

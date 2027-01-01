@@ -6,12 +6,10 @@
 #include <span>
 #include <stdexcept>
 #include <utility>
-#include <vector>
 
 #include <asio/bind_executor.hpp>
 
 #include "file/static_root_publisher.h"
-#include "host/locked_vector_ops.h"
 #include "routing/route_table.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/failure_report.h"
@@ -40,7 +38,6 @@ http_server_state::http_server_state(worker_ref worker, const http_server_option
     changed_(worker_) {
     options_.inbound_budget_ = &inbound_budget_;
     options_.codecs_ = &codecs_;
-    closed_waiters_.reserve(2);
 #if defined(RUVIA_ENABLE_HTTP3)
     directory_ = std::move(directory);
 #endif
@@ -58,7 +55,7 @@ void http_server_state::bind_stop() {
     });
     {
         std::lock_guard lock(closed_mutex_);
-        if (!closed_) {
+        if (!closing()) {
             std::swap(stop_registration_, registration);
         }
     }
@@ -106,7 +103,7 @@ void http_server_state::require_current() const {
 }
 
 void http_server_state::require_open() const {
-    if (closing_.load(std::memory_order_acquire)) {
+    if (closing()) {
         throw std::logic_error("HTTP server is closing");
     }
 }
@@ -173,49 +170,18 @@ task<void> http_server_state::close_on_loop_stop(std::weak_ptr<http_server_state
     if (auto state = owner.lock()) {
         state->require_current();
         close_server_group(state->group_);
-        runtime_control_completion completion(state->worker_);
-        state->subscribe_closed(completion.make_receipt());
-        co_await completion.wait();
-        (void)completion.failure();
+        (void)co_await state->closed_.wait_for_cleanup(state->worker_);
     }
 }
 
 void http_server_state::finish_closed() noexcept {
-    std::vector<runtime_control_completion::receipt> waiters;
     worker_stop_registration registration;
     {
         std::lock_guard lock(closed_mutex_);
-        closed_ = true;
         std::swap(stop_registration_, registration);
-        waiters.swap(closed_waiters_);
     }
     registration.reset();
-    for (const auto& waiter : waiters) {
-        waiter.complete();
-    }
-}
-
-void http_server_state::subscribe_closed(runtime_control_completion::receipt receipt) {
-    bool already_closed = false;
-    with_locked_vector_capacity(
-        closed_mutex_, closed_waiters_,
-        [&]() -> std::size_t {
-        if (closed_) {
-            already_closed = true;
-            return 0;
-        }
-        if (closed_waiters_.size() < closed_waiters_.capacity()) {
-            closed_waiters_.push_back(std::move(receipt));
-            return 0;
-        }
-        return locked_vector_growth_capacity(closed_waiters_.capacity());
-    },
-        [this]() noexcept {
-        return !closed_;
-    });
-    if (already_closed) {
-        receipt.complete();
-    }
+    closed_.set();
 }
 
 void http_server_state::request_close(const std::shared_ptr<http_server_group_state>& group) noexcept {
@@ -223,7 +189,6 @@ void http_server_state::request_close(const std::shared_ptr<http_server_group_st
     if (prior == close_gate::closing) {
         return;
     }
-    closing_.store(true, std::memory_order_release);
     if (prior == close_gate::untouched) {
 #if defined(_WIN32)
         // Startup touches every member before it can launch the acceptor.

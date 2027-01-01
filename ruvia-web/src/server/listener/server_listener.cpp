@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -37,6 +36,7 @@
 #include "ruvia/crypto.h"
 #include "ruvia/http_server.h"
 #include "ruvia/tls_config.h"
+#include "ruvia/wait_result.h"
 #include "server/listener/server_listener_backend.h"
 #include "server/server_options.h"
 #include "transport/asio_ip_endpoint.h"
@@ -119,131 +119,38 @@ task<async_semaphore::permit> listener_control::acquire(worker_ref caller) const
     co_return std::move(permit).take_value();
 }
 
-class prepared_listener_state final {
-public:
-    worker_shutdown_registration shutdown_registration_;
-
-    void worker_stopping() noexcept {
-        decide(false);
-    }
-
-    explicit prepared_listener_state(worker_ref caller) :
-        caller_(std::move(caller)),
-        ready_(caller_),
-        finished_(caller_),
-        ready_receipt_(ready_.make_receipt()),
-        finished_receipt_(finished_.make_receipt()) {}
-    ~prepared_listener_state() {
-        if (decision_ == false) {
-            (void)finished_.failure();
-        }
-    }
-
-    void decide(bool activate) noexcept {
-        std::coroutine_handle<> continuation;
-        {
-            std::lock_guard lock(mutex_);
-            if (decision_) {
-                return;
-            }
-            decision_ = activate;
-            continuation = std::exchange(continuation_, {});
-        }
-        if (continuation) {
-            caller_.defer_resume(continuation);
-        }
-    }
-    struct decision_wait final {
-        prepared_listener_state& state_;
-        bool await_ready() const noexcept {
-            return false;
-        }
-        bool await_suspend(std::coroutine_handle<> continuation) noexcept {
-            std::lock_guard lock(state_.mutex_);
-            if (state_.decision_) {
-                return false;
-            }
-            state_.continuation_ = continuation;
-            return true;
-        }
-        void await_resume() const noexcept {}
-        void operator&() const = delete;
-    };
-    task<void> checkpoint(stop_token stopping) {
-        auto registration = stopping.register_callback([this]() noexcept {
-            decide(false);
-        });
-        if (!caller_.accepting() || stopping.stop_requested()) {
-            throw std::logic_error("listener preparation is stopping");
-        }
-        ready_receipt_->complete();
-        ready_receipt_.reset();
-        co_await decision_wait{*this};
-        std::lock_guard lock(mutex_);
-        if (!*decision_) {
-            throw std::logic_error("prepared listener was cancelled or its host stopped");
-        }
-    }
-    void complete(std::exception_ptr failure) noexcept {
-        if (ready_receipt_) {
-            ready_receipt_->complete(failure);
-            ready_receipt_.reset();
-        }
-        finished_receipt_->complete(std::move(failure));
-        finished_receipt_.reset();
-    }
-    worker_ref caller_;
-    runtime_control_completion ready_;
-    runtime_control_completion finished_;
-
-private:
-    std::optional<runtime_control_completion::receipt> ready_receipt_;
-    std::optional<runtime_control_completion::receipt> finished_receipt_;
-    std::mutex mutex_;
-    std::optional<bool> decision_;
-    std::coroutine_handle<> continuation_;
-};
-
-task<void> prepared_listener_access::add(task<prepared_listener> preparation) {
-    auto prepared = co_await std::move(preparation);
-    co_await std::move(prepared).activate();
-}
-
-std::shared_ptr<prepared_listener_state> prepared_listener_access::make(worker_ref caller) {
-    return std::make_shared<prepared_listener_state>(std::move(caller));
-}
-
-task<prepared_listener> prepared_listener_access::launch(std::shared_ptr<prepared_listener_state> state, task<void> operation) {
-    if (!state->caller_.is_current() || !state->caller_.register_shutdown(state, &prepared_listener_state::shutdown_registration_)) {
-        throw std::logic_error("listener preparation must run on its live caller worker");
-    }
-    async_start(std::move(operation), asio::bind_executor(asio_executor(state->caller_), [state](std::exception_ptr failure) {
-        state->complete(std::move(failure));
+void prepared_listener_state::launch(std::shared_ptr<prepared_listener_state> state, task<void> operation) {
+    const auto executor = asio_executor(state->progress_.worker());
+    async_start(std::move(operation), asio::bind_executor(executor, [state = std::move(state)](std::exception_ptr failure) noexcept {
+        // The install frame has retired. A failure before the checkpoint
+        // wakes prepare(); after handoff it belongs to activate()/cancel().
+        state->failure_ = std::move(failure);
+        state->progress_.notify();
     }));
-    co_await state->ready_.wait();
-    if (auto failure = state->ready_.failure()) {
-        co_await state->finished_.wait();
-        (void)state->finished_.failure();
-        std::rethrow_exception(failure);
+}
+
+task<void> prepared_listener_state::checkpoint(stop_token stopping) {
+    const auto& caller = progress_.worker();
+    if (!caller.accepting() || stopping.stop_requested()) {
+        throw std::logic_error("listener preparation is stopping");
     }
-    co_return prepared_listener(std::move(state));
+    progress_.notify();
+    const auto result = co_await decision_.wait(caller, {.stop_token_ = std::move(stopping)});
+    if (result != wait_status::value || !activate_) {
+        throw std::logic_error("prepared listener was cancelled or its host stopped");
+    }
 }
 
-task<void> prepared_listener_access::checkpoint(prepared_listener_state& state, stop_token stopping) {
-    return state.checkpoint(std::move(stopping));
-}
-
-task<void> prepared_listener_access::finish(prepared_listener owner, bool activate) {
-    const auto state = owner.state_;
-    if (!state || !state->caller_.is_current()) {
+task<void> prepared_listener_state::finish(prepared_listener owner, bool activate) {
+    if (!owner.state_ || !owner.state_->progress_.worker().is_current()) {
         throw std::logic_error("prepared listener control must run on its preparation worker");
     }
-    state->decide(activate);
-    co_await state->finished_.wait();
-    const auto failure = state->finished_.failure();
-    owner.state_.reset();
-    if (activate && failure) {
-        std::rethrow_exception(failure);
+    const auto state = std::move(owner.state_);
+    state->activate_ = activate;
+    state->decision_.set();
+    co_await state->progress_.wait();
+    if (activate && state->failure_) {
+        std::rethrow_exception(state->failure_);
     }
 }
 
@@ -1140,21 +1047,21 @@ prepared_listener& prepared_listener::operator=(prepared_listener&& other) noexc
     if (this != &other) {
         auto retired = std::exchange(state_, std::move(other.state_));
         if (retired) {
-            retired->decide(false);
+            retired->discard();
         }
     }
     return *this;
 }
 prepared_listener::~prepared_listener() {
     if (auto retired = std::exchange(state_, {})) {
-        retired->decide(false);
+        retired->discard();
     }
 }
 task<void> prepared_listener::activate() && {
-    return detail::prepared_listener_access::finish(std::move(*this), true);
+    return detail::prepared_listener_state::finish(std::move(*this), true);
 }
 task<void> prepared_listener::cancel() && {
-    return detail::prepared_listener_access::finish(std::move(*this), false);
+    return detail::prepared_listener_state::finish(std::move(*this), false);
 }
 bool prepared_listener::valid() const noexcept {
     return state_ != nullptr;

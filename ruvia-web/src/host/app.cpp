@@ -54,7 +54,7 @@ void set_worker_config(application_config& settings, const application_worker_co
 }  // namespace
 
 app_state::app_state() {
-    // Register OpenSSL cleanup before activation takes custody of credentials.
+    // Register OpenSSL cleanup before the application finishes construction.
     if (OPENSSL_init_ssl(0, nullptr) != 1) {
         throw std::runtime_error("failed to initialize OpenSSL");
     }
@@ -67,35 +67,12 @@ app_state::~app_state() = default;
 
 namespace ruvia {
 
-application& application::instance() {
-    static application singleton;
-    return singleton;
-}
-
 application::application() :
-    listener_controls(nullptr) {}
-
-// Constructed only on the first app() call, never by a static controller.
-// Destruction runs before OpenSSL cleanup even when discovery preceded main.
-struct application::activation final {
-    explicit activation(application& owner) :
-        owner_(owner) {
-        auto state = std::make_shared<detail::app_state>();
-        owner_.backend_ = detail::make_app_listener_backend(state);
-        owner_.state_ = std::move(state);
-    }
-
-    ~activation() {
-        owner_.backend_.reset();
-        owner_.state_.reset();
-    }
-
-    application& owner_;
-};
+    state_(std::make_shared<detail::app_state>()) {}
 
 application& app() {
-    static const application::activation active(application::instance());
-    return active.owner_;
+    static application singleton;
+    return singleton;
 }
 
 application::~application() = default;

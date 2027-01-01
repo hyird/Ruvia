@@ -25,11 +25,9 @@
 
 namespace ruvia {
 
-class application;
-
 namespace detail {
 class prepared_listener_state;
-struct prepared_listener_access;
+class http_server_group_state;
 }  // namespace detail
 
 // 拥有一批已绑定但尚未接入的监听事务。TCP 握手可能完成，但处理器不会执行。
@@ -57,55 +55,19 @@ public:
 private:
     explicit prepared_listener(std::shared_ptr<detail::prepared_listener_state>) noexcept;
     std::shared_ptr<detail::prepared_listener_state> state_;
-    friend struct detail::prepared_listener_access;
+    friend class detail::prepared_listener_state;
 };
 
-namespace detail {
-class http_server_group_state;
-class listener_backend;
-
-// Shared non-template implementation behind listener_controls<Derived, ...>.
-class listener_controls_base {
-public:
-    // Summed across every worker; any thread.
-    [[nodiscard]] http_server_stats stats() const;
-
-protected:
-    explicit listener_controls_base(std::shared_ptr<listener_backend> backend) noexcept;
-    ~listener_controls_base();
-    listener_controls_base(const listener_controls_base&) = delete;
-    listener_controls_base& operator=(const listener_controls_base&) = delete;
-
-    [[nodiscard]] task<prepared_listener> do_prepare_listeners(worker_ref caller, argument_list<listen_config> configs) &;
-    [[nodiscard]] task<void> do_add_listener(worker_ref caller, listen_config config) &;
-    [[nodiscard]] task<void> do_remove_listener(worker_ref caller, const listener_endpoint& endpoint, listener_remove_options options) &;
-    [[nodiscard]] task<void> do_replace_listener(worker_ref caller, const listener_endpoint& endpoint, listen_config config, listener_remove_options options) &;
-    [[nodiscard]] task<void> do_wait_connections_closed(worker_ref caller, const listener_endpoint& endpoint, operation_options options) &;
-    [[nodiscard]] task<void> do_replace_tls_identities(worker_ref caller, const listener_endpoint& endpoint, server_tls_config config) &;
-    [[nodiscard]] task<bool> do_close_connection(worker_ref caller, std::uint64_t connection_id) &;
-#ifndef _WIN32
-    [[nodiscard]] task<listener_sockets> do_duplicate_listener_sockets(worker_ref caller, const listener_endpoint& endpoint) const&;
-#endif
-
-private:
-    friend class ::ruvia::application;
-    std::shared_ptr<listener_backend> backend_;
-};
-}  // namespace detail
-
-// The one runtime listener-control surface shared via CRTP by application,
-// http_server, and http_server_group. Multi-worker hosts take an explicit
-// caller worker_ref; single-worker hosts (implicit_caller == true) bind
-// automatically to derived.worker(). Controls take effect one at a time.
+// application and http_server_group take an explicit caller. http_server
+// binds the same operations to its sole worker. Controls resume on the
+// caller and take effect one at a time. Tasks retain the concrete state,
+// not the facade; destroying a standalone host still requests stop.
 // Inputs (configurations, inherited sockets, TLS secrets, endpoint text) are
-// owned or resolved when the call returns, before the task starts; secrets are
-// cleansed when the task completes or is dropped. An endpoint that is not a
-// numeric address with a nonzero port, or that no running listener serves,
-// throws std::invalid_argument. Every control requires a running host and
-// throws std::logic_error otherwise, or when the host starts stopping before
-// every worker accepted it; the host then serves as before.
-template <typename derived_type, bool implicit_caller = false>
-class listener_controls : public detail::listener_controls_base {
+// owned or resolved at the call. Secrets are cleansed on completion or drop.
+// Invalid endpoints throw std::invalid_argument. Controls require a running
+// host; a stop before all workers accept a control aborts its publication.
+template <typename host_type>
+class listener_controls {
 public:
     // Compiles `configs` and takes custody of inherited sockets at the call.
     // An endpoint a listener already serves throws std::invalid_argument.
@@ -113,29 +75,11 @@ public:
     // bind sockets and construct route instances. Returns once all are ready;
     // nothing accepts before activate(). Any failure rolls the whole batch
     // back. One configuration is a one-element span.
-    [[nodiscard]] task<prepared_listener> prepare_listeners(worker_ref caller, argument_list<listen_config> configs) &
-        requires(!implicit_caller)
-    {
-        return do_prepare_listeners(std::move(caller), configs.span());
-    }
-    [[nodiscard]] task<prepared_listener> prepare_listeners(argument_list<listen_config> configs) &
-        requires(implicit_caller)
-    {
-        return do_prepare_listeners(implicit_worker(), configs.span());
-    }
+    [[nodiscard]] task<prepared_listener> prepare_listeners(worker_ref caller, argument_list<listen_config> configs) &;
 
-    // prepare_listeners() of one configuration, then activate(). The host
-    // keeps the listener for later runs.
-    [[nodiscard]] task<void> add_listener(worker_ref caller, listen_config config) &
-        requires(!implicit_caller)
-    {
-        return do_add_listener(std::move(caller), std::move(config));
-    }
-    [[nodiscard]] task<void> add_listener(listen_config config) &
-        requires(implicit_caller)
-    {
-        return do_add_listener(implicit_worker(), std::move(config));
-    }
+    // Prepare and commit one configuration without pausing for a ticket.
+    // An application keeps the listener for later runs.
+    [[nodiscard]] task<void> add_listener(worker_ref caller, listen_config config) &;
 
     // Completes once every worker stopped admitting the TCP service
     // `endpoint` names (and its HTTP/3 service), closed the TCP listener and
@@ -143,16 +87,7 @@ public:
     // (including QUIC's UDP socket) until they end or the host stops;
     // close_connections_ closes them now, their sessions
     // retiring independently (a connection's own handler may remove it).
-    [[nodiscard]] task<void> remove_listener(worker_ref caller, const listener_endpoint& endpoint, listener_remove_options options = {}) &
-        requires(!implicit_caller)
-    {
-        return do_remove_listener(std::move(caller), endpoint, options);
-    }
-    [[nodiscard]] task<void> remove_listener(const listener_endpoint& endpoint, listener_remove_options options = {}) &
-        requires(implicit_caller)
-    {
-        return do_remove_listener(implicit_worker(), endpoint, options);
-    }
+    [[nodiscard]] task<void> remove_listener(worker_ref caller, const listener_endpoint& endpoint, listener_remove_options options = {}) &;
 
     // Atomically replaces the serving listener `endpoint` names with `config`
     // under one serialized runtime-control gate (e.g. switching between http,
@@ -162,16 +97,7 @@ public:
     // Matching endpoints with unchanged bind policy reuse the listening queue
     // unless explicit sockets were provided. Existing connections (including
     // QUIC) continue on the old generation unless close_connections_ is set.
-    [[nodiscard]] task<void> replace_listener(worker_ref caller, const listener_endpoint& endpoint, listen_config config, listener_remove_options options = {}) &
-        requires(!implicit_caller)
-    {
-        return do_replace_listener(std::move(caller), endpoint, std::move(config), options);
-    }
-    [[nodiscard]] task<void> replace_listener(const listener_endpoint& endpoint, listen_config config, listener_remove_options options = {}) &
-        requires(implicit_caller)
-    {
-        return do_replace_listener(implicit_worker(), endpoint, std::move(config), options);
-    }
+    [[nodiscard]] task<void> replace_listener(worker_ref caller, const listener_endpoint& endpoint, listen_config config, listener_remove_options options = {}) &;
 
     // Completes once the serving or latest removed listener `endpoint` names
     // has no live TCP/TLS or QUIC connection. A single deadline covers both
@@ -179,16 +105,7 @@ public:
     // to become idle. Timeout, cancellation, caller or host stop throws
     // std::system_error (timed_out or operation_canceled); the wait itself
     // never closes connections or cancels another control.
-    [[nodiscard]] task<void> wait_connections_closed(worker_ref caller, const listener_endpoint& endpoint, operation_options options = {}) &
-        requires(!implicit_caller)
-    {
-        return do_wait_connections_closed(std::move(caller), endpoint, std::move(options));
-    }
-    [[nodiscard]] task<void> wait_connections_closed(const listener_endpoint& endpoint, operation_options options = {}) &
-        requires(implicit_caller)
-    {
-        return do_wait_connections_closed(implicit_worker(), endpoint, std::move(options));
-    }
+    [[nodiscard]] task<void> wait_connections_closed(worker_ref caller, const listener_endpoint& endpoint, operation_options options = {}) &;
 
     // Replaces the identity source (server_tls_config::identities_) of the
     // HTTPS listener `endpoint` names, for TLS over TCP and its HTTP/3
@@ -197,29 +114,11 @@ public:
     // Credentials load on caller's blocking pool. Handshakes whose ClientHello
     // a worker processes afterwards select from the new set; established
     // connections keep their identity, and session caches and ticket keys stay.
-    [[nodiscard]] task<void> replace_tls_identities(worker_ref caller, const listener_endpoint& endpoint, server_tls_config config) &
-        requires(!implicit_caller)
-    {
-        return do_replace_tls_identities(std::move(caller), endpoint, std::move(config));
-    }
-    [[nodiscard]] task<void> replace_tls_identities(const listener_endpoint& endpoint, server_tls_config config) &
-        requires(implicit_caller)
-    {
-        return do_replace_tls_identities(implicit_worker(), endpoint, std::move(config));
-    }
+    [[nodiscard]] task<void> replace_tls_identities(worker_ref caller, const listener_endpoint& endpoint, server_tls_config config) &;
 
     // Closes every protocol stream of the connection; false means no live
     // connection has this ID. IDs never name another connection.
-    [[nodiscard]] task<bool> close_connection(worker_ref caller, std::uint64_t connection_id) &
-        requires(!implicit_caller)
-    {
-        return do_close_connection(std::move(caller), connection_id);
-    }
-    [[nodiscard]] task<bool> close_connection(std::uint64_t connection_id) &
-        requires(implicit_caller)
-    {
-        return do_close_connection(implicit_worker(), connection_id);
-    }
+    [[nodiscard]] task<bool> close_connection(worker_ref caller, std::uint64_t connection_id) &;
 
 #ifndef _WIN32
     // Duplicates (dup()) every worker's socket of the TCP service `endpoint`
@@ -228,32 +127,22 @@ public:
     // listen_config::inherited_sockets_. The duplicates are not close-on-exec
     // and belong to the caller. QUIC connections do not move with the UDP
     // sockets. POSIX only: on Windows the acceptor owns one exclusive socket.
-    [[nodiscard]] task<listener_sockets> duplicate_listener_sockets(worker_ref caller, const listener_endpoint& endpoint) const&
-        requires(!implicit_caller)
-    {
-        return do_duplicate_listener_sockets(std::move(caller), endpoint);
-    }
+    [[nodiscard]] task<listener_sockets> duplicate_listener_sockets(worker_ref caller, const listener_endpoint& endpoint) const&;
     task<listener_sockets> duplicate_listener_sockets(worker_ref, const listener_endpoint&) const&& = delete;
-
-    [[nodiscard]] task<listener_sockets> duplicate_listener_sockets(const listener_endpoint& endpoint) const&
-        requires(implicit_caller)
-    {
-        return do_duplicate_listener_sockets(implicit_worker(), endpoint);
-    }
-    task<listener_sockets> duplicate_listener_sockets(const listener_endpoint&) const&& = delete;
 #endif
 
-protected:
-    explicit listener_controls(std::shared_ptr<detail::listener_backend> backend) noexcept :
-        detail::listener_controls_base(std::move(backend)) {}
+    // Summed across every worker; any thread.
+    [[nodiscard]] http_server_stats stats() const;
+
+private:
+    friend host_type;
+
+    listener_controls() = default;
     ~listener_controls() = default;
     listener_controls(const listener_controls&) = delete;
     listener_controls& operator=(const listener_controls&) = delete;
 
-private:
-    [[nodiscard]] worker_ref implicit_worker() const noexcept {
-        return static_cast<const derived_type&>(*this).worker();
-    }
+    [[nodiscard]] const auto& listener_owner() const noexcept;
 };
 
 // Every observation and dispatch callback of one host: http_server's
@@ -348,13 +237,13 @@ private:
 // server_config belong to the caller's loop; limits apply here to this one
 // worker. The host owns callbacks until every session has retired; they are
 // released on the loop once shutdown has joined every session.
-// Runtime listener controls come from listener_controls<http_server, true>;
+// Runtime listener controls bind listener_controls<http_server> to worker();
 // middleware, routes, static root, worker capabilities, worker state,
 // fallback handlers and rate limits come from dispatch_configuration<http_server>;
 // pre-start listener, env, trusted-proxy configuration and request_stop() come
 // from standalone_host_configuration<http_server>.
 class http_server final
-    : public listener_controls<http_server, true>,
+    : private listener_controls<http_server>,
       public dispatch_configuration<http_server>,
       public standalone_host_configuration<http_server> {
 public:
@@ -365,6 +254,20 @@ public:
     http_server& operator=(const http_server&) = delete;
     http_server(http_server&&) = delete;
     http_server& operator=(http_server&&) = delete;
+
+    // Same contracts as listener_controls, with worker() as the caller.
+    [[nodiscard]] task<prepared_listener> prepare_listeners(argument_list<listen_config> configs) &;
+    [[nodiscard]] task<void> add_listener(listen_config config) &;
+    [[nodiscard]] task<void> remove_listener(const listener_endpoint& endpoint, listener_remove_options options = {}) &;
+    [[nodiscard]] task<void> replace_listener(const listener_endpoint& endpoint, listen_config config, listener_remove_options options = {}) &;
+    [[nodiscard]] task<void> wait_connections_closed(const listener_endpoint& endpoint, operation_options options = {}) &;
+    [[nodiscard]] task<void> replace_tls_identities(const listener_endpoint& endpoint, server_tls_config config) &;
+    [[nodiscard]] task<bool> close_connection(std::uint64_t connection_id) &;
+#ifndef _WIN32
+    [[nodiscard]] task<listener_sockets> duplicate_listener_sockets(const listener_endpoint& endpoint) const&;
+    task<listener_sockets> duplicate_listener_sockets(const listener_endpoint&) const&& = delete;
+#endif
+    using listener_controls<http_server>::stats;
 
     // Stages or adds a TCP/TLS service without binding a listening socket.
     // Before start(), reserves endpoints only; the final route configuration,
@@ -389,11 +292,10 @@ public:
     const worker_ref& worker() const&& = delete;
 
 private:
+    friend class listener_controls<http_server>;
     friend class dispatch_configuration<http_server>;
     friend class standalone_host_configuration<http_server>;
     friend struct detail::capability_host_access;
-
-    explicit http_server(std::shared_ptr<detail::http_server_group_state> state);
     void edit_configuration(function_ref<void(detail::app_configuration&)> edit) const;
     void require_stopped(const char* running_message = "cannot configure capability after HTTP server startup") const;
 
@@ -451,11 +353,10 @@ public:
     const worker_ref& worker(std::size_t) const&& = delete;
 
 private:
+    friend class listener_controls<http_server_group>;
     friend class dispatch_configuration<http_server_group>;
     friend class standalone_host_configuration<http_server_group>;
     friend struct detail::capability_host_access;
-
-    explicit http_server_group(std::shared_ptr<detail::http_server_group_state> state);
     void edit_configuration(function_ref<void(detail::app_configuration&)> edit) const;
     void require_stopped(const char* running_message = "cannot configure capability after HTTP server group startup") const;
 

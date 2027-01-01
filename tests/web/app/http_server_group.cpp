@@ -1039,6 +1039,8 @@ TEST(Ruvia, independent_group_prepared_batch_transactions_and_facade_destruction
             auto cold_commit = rt.call0(group.prepare_listeners(rt.w0(), ab_cfgs)).activate();
             (void)cold_commit;
         }
+        auto wrong_worker = rt.call0(group.prepare_listeners(rt.w0(), ab_cfgs));
+        EXPECT_THROW(rt.call(1, std::move(wrong_worker).activate()), std::logic_error);
         rt.call0(rt.call0(group.prepare_listeners(rt.w0(), ab_cfgs)).cancel());
         auto stopped = rt.call0(group.prepare_listeners(rt.w0(), ab_cfgs));
         rt.call0(group.shutdown(rt.w0()));
@@ -1050,6 +1052,7 @@ TEST(Ruvia, independent_group_prepared_batch_transactions_and_facade_destruction
     const auto w1 = rt.loops_[1];
     rt.call(1, group->start(w1));
     auto prepared = rt.call(1, group->prepare_listeners(w1, std::array{plain_cfg(port.endpoint().port())}));
+    auto cold_add = group->add_listener(w1, plain_cfg(port.endpoint().port()));
     held_work held;
     hold_worker(rt.loops_[1], held);
     group.reset();
@@ -1057,6 +1060,7 @@ TEST(Ruvia, independent_group_prepared_batch_transactions_and_facade_destruction
     rt.first_thread_.join();
     held.release();
     EXPECT_THROW(rt.call(1, std::move(prepared).activate()), std::logic_error);
+    EXPECT_THROW(rt.call(1, std::move(cold_add)), std::logic_error);
     expect_refused(port.endpoint());
 }
 

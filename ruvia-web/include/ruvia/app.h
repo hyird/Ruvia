@@ -193,6 +193,7 @@ public:
 
 private:
     friend application& app();
+    friend class listener_controls<application>;
     friend class dispatch_configuration<application>;
     friend struct detail::capability_host_access;
 
@@ -200,8 +201,6 @@ private:
     void edit_configuration(function_ref<void(detail::app_configuration&)> edit) const;
     void require_stopped(const char* running_message = "cannot configure capability while app is running") const;
 
-    struct activation;
-    static application& instance();
     application();
     ~application();
 

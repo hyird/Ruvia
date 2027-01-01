@@ -705,7 +705,7 @@ ruvia::task<void> run_on_worker(ruvia::worker_ref worker, std::size_t& result) {
 
 - **一份服务器配置**：`server_config` 由每个宿主整体校验并向所有 worker 发布相同的规范化值；`std::optional` 字段为空只禁用该项策略。worker 调度不在其中（`application` 用 [`application_worker_config`](#api-app-h)，独立宿主运行在调用方循环上）。
 - **一个监听描述**：`listen_config` 以 `service_` 选择明文 HTTP、HTTPS、HTTP 与 HTTPS 混合服务或原始连接。HTTP/3 只能附属 HTTPS。
-- **一套运行期控制**：`listener_controls<Derived, implicit_caller>` 是三种入站宿主（`application`、`http_server`、`http_server_group`）经 CRTP 共用的唯一运行期监听控制面；单循环 `http_server` 以 `implicit_caller = true` 自动绑定到 `worker()`，提供不带 `caller` 的同名成员。
+- **一套运行期控制**：三种入站宿主共用 `listener_controls<host_type>`。`application` 与 `http_server_group` 显式接收 `caller`；单循环 `http_server` 绑定自身 `worker()`，提供不带 `caller` 的同名成员。
 - **停止即断连**：三种宿主都没有排空模式；`request_stop()` 直接断开连接，“先移除监听 → 等待连接结束 → 关闭”需用 `remove_listener` + `wait_connections_closed` 组合。
 
 **连接收尾行为（`server_config` 所有宿主共同生效）**
@@ -929,16 +929,18 @@ publish_business_config();
 co_await std::move(prepared).activate();
 ```
 
-#### 5.1.8 `template <typename derived_type, bool implicit_caller = false> class listener_controls`
+#### 5.1.8 `template <typename host_type> class listener_controls`
 
 `application` 与独立宿主只在首次启用路由服务时编译路由计划，所有 worker 共享该计划。若首次启用发生在运行期，编译使用 caller 的阻塞池，控制器、中间件与处理器副本在各自 worker 上构造。准备失败或取消时，各 worker 退役本批实例，原服务继续可用；重试会重新准备。提交后增删、替换监听复用已绑定的路由与限流状态。仅添加明文服务且无需编译路由时，不要求 caller 配置阻塞池。
 
-`application`、`http_server`（`implicit_caller = true`，自动绑定到自身 `worker()`，提供无 `caller` 参数的重载）与 `http_server_group` 共用的唯一运行期监听控制面（构造函数与析构函数受保护，只能经宿主使用）。多 Worker 宿主的每个控制都在显式 `caller` worker（可为宿主自己的 worker）上等待并在其上恢复，控制逐个生效。输入（配置、继承 socket、TLS 秘密、端点文本）在调用返回、任务开始前即被拥有或解析；秘密在任务完成或被丢弃时清除。端点不是非零端口的数字地址，或无运行中监听服务该端点，抛 `std::invalid_argument`；宿主未运行、或在每个 worker 接受控制前开始停止，抛 `std::logic_error`，宿主照旧服务。各控制成员均为 `&`（或 `const&`）限定：返回的冷任务引用宿主，宿主须是活过任务的左值。
+`application` 和 `http_server_group` 公开继承该模板；`http_server` 绑定自己的 `worker()`。每个控制都在调用方 Worker 上等待并恢复，控制逐个生效。端点不是非零端口的数字地址，或无运行中监听服务该端点，抛 `std::invalid_argument`；宿主未运行，或在所有 Worker 接受控制前开始停止，抛 `std::logic_error`，不提交本次变更。
+
+控制须从具名左值宿主调用。返回的冷任务持有宿主状态，不借用宿主对象；配置、继承 socket、TLS 秘密和端点文本在调用返回前即被接管或解析，秘密在任务完成或丢弃时清除。任务启动时才检查 Worker 和当前运行状态。销毁独立宿主仍会请求停机，保留冷任务不能延长服务。
 
 | 声明 | 说明 |
 | --- | --- |
 | `task<prepared_listener> prepare_listeners([worker_ref caller,] argument_list<listen_config> configs) &` | 像宿主 `append_listener()` / `set_listeners()` 一样校验并加载（已服务的端点抛 `std::invalid_argument`），TLS 与首次路由准备使用 caller 的阻塞池，属主线程绑定或接管 socket；所有 worker 和宿主准备完整批后返回，`activate()` 前不接入；失败回滚整批。单个配置可用单元素列表 |
-| `task<void> add_listener([worker_ref caller,] listen_config config) &` | 单配置 `prepare_listeners` 后 `activate()`；宿主为之后的运行保留该监听 |
+| `task<void> add_listener([worker_ref caller,] listen_config config) &` | 准备并直接提交一项配置，不等待票据决定；`application` 为之后的运行保留该监听 |
 | `task<void> replace_listener([worker_ref caller,] const listener_endpoint& endpoint, listen_config config, listener_remove_options options = {}) &` | 整组新端点、TLS 身份及各 Worker 都准备就绪后才切换。任一准备失败保留原监听和既有连接，即使指定 `close_connections_`。成功后默认让既有连接（含 QUIC）沿用原服务至结束，开启该选项则立即关闭旧连接。绑定策略未变且未显式提供 socket 时，同端点复用监听队列 |
 | `task<void> remove_listener([worker_ref caller,] const listener_endpoint& endpoint, listener_remove_options options = {}) &` | 所有 worker 停止接入该 TCP 服务（及其 HTTP/3）、关闭 socket 且 accept 循环退出后完成；既有连接服务到结束或宿主停止，`close_connections_` 则立即关闭（会话独立退役，连接自己的处理器可移除其监听） |
 | `task<void> wait_connections_closed([worker_ref caller,] const listener_endpoint& endpoint, operation_options options = {}) &` | 排在同宿主的先前控制之后，选定服务中或最近移除的监听，随即让后续控制继续。该代监听在所有 worker 上同时没有 TCP/TLS 或 QUIC 连接时完成。相对超时从任务启动起算，排队与等待归零共用同一截止期。超时抛 `std::system_error`（`timed_out`），令牌取消、caller 或宿主停止抛 `operation_canceled`；等待本身不撤销其他事务，也不关闭连接 |
@@ -998,9 +1000,9 @@ co_await std::move(prepared).activate();
 | `[[nodiscard]] const ruvia::env& env() const& noexcept RUVIA_LIFETIMEBOUND` | 读取当前环境快照（`const&& = delete`） |
 | `void request_stop() & noexcept` | 任意线程：只停止本宿主，不影响循环上无关工作；析构请求相同停止；`shutdown()` 也会先请求停止再等待退役 |
 
-#### 5.1.11 `class http_server final : public listener_controls<http_server, true>, public dispatch_configuration<http_server>, public standalone_host_configuration<http_server>` —— 单 Worker 独立宿主
+#### 5.1.11 `class http_server final : private listener_controls<http_server>, public dispatch_configuration<http_server>, public standalone_host_configuration<http_server>` —— 单 Worker 独立宿主
 
-运行在调用方拥有的一个事件循环上；不涉及 `application`、业务线程或进程信号处理；Windows 监听复用专用原生 acceptor。`server_config` 的限额作用于这一个 worker。宿主拥有回调直到所有会话退役，在 shutdown join 全部会话后于该循环上释放。宿主地址被会话与冷任务引用，因此不可复制、不可移动；运行期监听控制继承自 `listener_controls<http_server, true>`（[5.1.8](#api-http-server-h)，隐式绑定自身 `worker()`，无需传 `caller`），中间件、Worker 能力（`.install(use_*)`）、Worker 状态、错误/未命中处理器与限流继承自 `dispatch_configuration<http_server>`（[6.2](#api-dispatch-configuration-h)），启动前配置与 `request_stop()` 继承自 `standalone_host_configuration<http_server>`（[5.1.10](#api-http-server-h)）；控制与生命周期入口均为 `&`（或 `const&`）限定，须在具名左值宿主上调用。
+运行在调用方拥有的一个事件循环上；不涉及 `application`、业务线程或进程信号处理；Windows 监听复用专用原生 acceptor。`server_config` 的限额作用于这一个 Worker。宿主持有回调直到所有会话退役，在 shutdown join 全部会话后于该循环上释放。宿主不可复制、不可移动。运行期监听控制（[5.1.8](#api-http-server-h)）隐式绑定自身 `worker()`，无需传 `caller`。中间件、Worker 能力（`.install(use_*)`）、Worker 状态、错误/未命中处理器与限流继承自 `dispatch_configuration<http_server>`（[6.2](#api-dispatch-configuration-h)），启动前配置与 `request_stop()` 继承自 `standalone_host_configuration<http_server>`（[5.1.10](#api-http-server-h)）；控制与生命周期入口须在具名左值宿主上调用。
 
 | 声明 | 说明 |
 | --- | --- |
@@ -1042,7 +1044,7 @@ ruvia::task<void> serve(ruvia::worker_ref worker, ruvia::stop_token stop) {
 
 同一服务部署在调用方拥有的多个 Worker 上。同步配置无需驱动循环；异步控制挂起时不阻塞成员循环并在显式 caller worker（可为成员）恢复；须驱动存活循环直到 shutdown 完成。`request_stop()` 从不停止调用方循环；任一成员退役停止整组。只有 `start()` 会在准备监听前依次构造回调，并在返回或抛错前销毁工厂。每个成员须设置相同的回调成员（比较有无，不比较目标），否则抛 `std::invalid_argument`；共享的线程安全目标仍受支持。工厂抛出时启动失败并关闭全部成员，已构造的回调像 shutdown 时一样在会话后于各自 Worker 退役。同一监听的 TLS 票据密钥、QUIC secret 与 CID 目录在组内共享；Windows 共用一个原生 acceptor。
 
-宿主地址被成员会话与冷任务引用，因此不可复制、不可移动；继承 `listener_controls<http_server_group>`、`dispatch_configuration<http_server_group>` 与 `standalone_host_configuration<http_server_group>` 全部成员。控制与生命周期入口均为 `&`（或 `const&`）限定，须在具名左值宿主上调用。传入静态根配置时，初始扫描使用 `start(caller)` 的 `caller` 阻塞池，周期刷新只用首个成员 `worker(0)` 的阻塞池，两者可以不同。
+宿主不可复制、不可移动；继承 `listener_controls<http_server_group>`、`dispatch_configuration<http_server_group>` 与 `standalone_host_configuration<http_server_group>` 全部公开成员。控制与生命周期入口均为 `&`（或 `const&`）限定，须在具名左值宿主上调用。传入静态根配置时，初始扫描使用 `start(caller)` 的 `caller` 阻塞池，周期刷新只用首个成员 `worker(0)` 的阻塞池，两者可以不同。
 
 | 声明 | 说明 |
 | --- | --- |

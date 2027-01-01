@@ -13,21 +13,6 @@
 namespace ruvia {
 namespace {
 
-// The one add chain of every host: inputs are owned before the cold task
-// exists, so a dropped task still closes inherited sockets and cleanses secrets.
-template <typename backend_type, typename config_arg>
-task<prepared_listener> prepare_owned(backend_type& backend, worker_ref caller, config_arg&& configs) {
-    auto input = [&] {
-        if constexpr (std::same_as<backend_type, detail::http_server_group_state>) {
-            return backend.own_listener_configs(std::forward<config_arg>(configs));
-        } else {
-            return backend.own(std::forward<config_arg>(configs));
-        }
-    }();
-    auto transaction = detail::prepared_listener_access::make(caller);
-    return detail::prepared_listener_access::launch(transaction, backend.add(std::move(caller), std::move(input), transaction));
-}
-
 // The single host's callbacks are built once, for its one member.
 http_server_callbacks_factory single_callbacks(http_server_callbacks callbacks) {
     return [callbacks = std::move(callbacks)](const worker_ref&) mutable {
@@ -36,44 +21,6 @@ http_server_callbacks_factory single_callbacks(http_server_callbacks callbacks) 
 }
 
 }  // namespace
-
-namespace detail {
-
-listener_controls_base::listener_controls_base(std::shared_ptr<listener_backend> backend) noexcept :
-    backend_(std::move(backend)) {}
-listener_controls_base::~listener_controls_base() = default;
-task<prepared_listener> listener_controls_base::do_prepare_listeners(worker_ref caller, argument_list<listen_config> configs) & {
-    return prepare_owned(*backend_, std::move(caller), configs.span());
-}
-task<void> listener_controls_base::do_add_listener(worker_ref caller, listen_config config) & {
-    return prepared_listener_access::add(prepare_owned(*backend_, std::move(caller), std::ref(config)));
-}
-task<void> listener_controls_base::do_remove_listener(worker_ref caller, const listener_endpoint& endpoint, listener_remove_options options) & {
-    return backend_->remove(std::move(caller), listener_target(endpoint), options);
-}
-task<void> listener_controls_base::do_replace_listener(worker_ref caller, const listener_endpoint& endpoint, listen_config config, listener_remove_options options) & {
-    auto input = backend_->own(std::ref(config));
-    return backend_->replace(std::move(caller), listener_target(endpoint), std::move(input), options);
-}
-task<void> listener_controls_base::do_wait_connections_closed(worker_ref caller, const listener_endpoint& endpoint, operation_options options) & {
-    return backend_->wait_connections(std::move(caller), listener_target(endpoint), std::move(options));
-}
-task<void> listener_controls_base::do_replace_tls_identities(worker_ref caller, const listener_endpoint& endpoint, server_tls_config config) & {
-    return backend_->replace_tls(std::move(caller), listener_target(endpoint), owned_tls_config(std::move(config)));
-}
-task<bool> listener_controls_base::do_close_connection(worker_ref caller, std::uint64_t connection_id) & {
-    return backend_->close_connection(std::move(caller), connection_id);
-}
-#ifndef _WIN32
-task<listener_sockets> listener_controls_base::do_duplicate_listener_sockets(worker_ref caller, const listener_endpoint& endpoint) const& {
-    return backend_->duplicate(std::move(caller), listener_target(endpoint));
-}
-#endif
-http_server_stats listener_controls_base::stats() const {
-    return backend_->stats();
-}
-
-}  // namespace detail
 
 template <typename derived_type>
 derived_type& standalone_host_configuration<derived_type>::append_listener(listen_config config) & {
@@ -126,15 +73,38 @@ void standalone_host_configuration<derived_type>::request_stop() & noexcept {
 http_server::http_server(worker_ref worker) :
     http_server(std::move(worker), http_server_callbacks{}, server_config{}) {}
 http_server::http_server(worker_ref worker, http_server_callbacks callbacks, server_config config) :
-    http_server(std::make_shared<detail::http_server_group_state>(std::span<const worker_ref>(&worker, 1), single_callbacks(std::move(callbacks)), std::move(config))) {}
-http_server::http_server(std::shared_ptr<detail::http_server_group_state> state) :
-    listener_controls<http_server, true>(detail::http_server_group_state::make_listener_backend(state)),
-    state_(std::move(state)) {
+    state_(std::make_shared<detail::http_server_group_state>(std::span<const worker_ref>(&worker, 1), single_callbacks(std::move(callbacks)), std::move(config))) {
     state_->bind_stop();
 }
 http_server::~http_server() {
     state_->close();
 }
+task<prepared_listener> http_server::prepare_listeners(argument_list<listen_config> configs) & {
+    return listener_controls::prepare_listeners(worker(), configs.span());
+}
+task<void> http_server::add_listener(listen_config config) & {
+    return listener_controls::add_listener(worker(), std::move(config));
+}
+task<void> http_server::remove_listener(const listener_endpoint& endpoint, listener_remove_options options) & {
+    return listener_controls::remove_listener(worker(), endpoint, options);
+}
+task<void> http_server::replace_listener(const listener_endpoint& endpoint, listen_config config, listener_remove_options options) & {
+    return listener_controls::replace_listener(worker(), endpoint, std::move(config), options);
+}
+task<void> http_server::wait_connections_closed(const listener_endpoint& endpoint, operation_options options) & {
+    return listener_controls::wait_connections_closed(worker(), endpoint, std::move(options));
+}
+task<void> http_server::replace_tls_identities(const listener_endpoint& endpoint, server_tls_config config) & {
+    return listener_controls::replace_tls_identities(worker(), endpoint, std::move(config));
+}
+task<bool> http_server::close_connection(std::uint64_t id) & {
+    return listener_controls::close_connection(worker(), id);
+}
+#ifndef _WIN32
+task<listener_sockets> http_server::duplicate_listener_sockets(const listener_endpoint& endpoint) const& {
+    return listener_controls::duplicate_listener_sockets(worker(), endpoint);
+}
+#endif
 task<void> http_server::add_connection_service(listen_config config) & {
     const auto state = state_;
     auto input = state->own_listener_configs(std::ref(config));
@@ -168,10 +138,7 @@ http_server_group::http_server_group(argument_list<worker_ref> workers) :
         return http_server_callbacks{};
     }, server_config{}) {}
 http_server_group::http_server_group(argument_list<worker_ref> workers, http_server_callbacks_factory callbacks, server_config config) :
-    http_server_group(std::make_shared<detail::http_server_group_state>(workers.span(), std::move(callbacks), std::move(config))) {}
-http_server_group::http_server_group(std::shared_ptr<detail::http_server_group_state> state) :
-    listener_controls<http_server_group>(detail::http_server_group_state::make_listener_backend(state)),
-    state_(std::move(state)) {
+    state_(std::make_shared<detail::http_server_group_state>(workers.span(), std::move(callbacks), std::move(config))) {
     state_->bind_stop();
 }
 http_server_group::~http_server_group() {
@@ -208,6 +175,8 @@ void http_server_group::require_stopped(const char* running_message) const {
     state_->require_stopped(running_message);
 }
 
+template class listener_controls<http_server>;
+template class listener_controls<http_server_group>;
 template class standalone_host_configuration<http_server>;
 template class standalone_host_configuration<http_server_group>;
 
