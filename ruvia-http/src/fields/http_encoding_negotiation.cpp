@@ -48,12 +48,17 @@ enum class coding_goal { best_offer,
                 return true;
             }
             token = canonical_coding(token);
+            int weight = -1;
             for (std::size_t i = 0; i < preferences.size(); ++i) {
                 auto& preference = preferences[i];
                 if (!http_ascii_equals_ignore_case(preference.token_, token)) {
                     continue;
                 }
-                merge_encoding_weight(preference.explicit_quality_, suffix);
+                // Aliases and repeated offers share this member's weight.
+                if (weight < 0) {
+                    weight = detail::http_weight_parameter(suffix);
+                }
+                preference.explicit_quality_ = (std::max)(preference.explicit_quality_, weight);
                 if (goal == coding_goal::accept_stack) {
                     // Unique stack tokens have no tie order. Retire confirmed
                     // matches; a later line can still override an explicit zero.

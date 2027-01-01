@@ -617,7 +617,7 @@ struct token_score final {
     std::optional<std::uint16_t> charset_{};
 };
 
-bool http_accumulate_token_acceptance(std::string_view accept, std::span<const std::string_view> offers, std::span<token_score> scores, http_accept_token_match_mode mode, bool& quoted) noexcept {
+bool http_accumulate_token_acceptance(std::string_view accept, std::span<const std::string_view>& offers, std::span<token_score> scores, http_accept_token_match_mode mode, bool& quoted) noexcept {
     return visit_accept_tokens(accept, quoted, [&](std::string_view range, std::string_view suffix) noexcept {
         if (range.empty()) {
             return true;
@@ -643,10 +643,11 @@ bool http_accumulate_token_acceptance(std::string_view accept, std::span<const s
             if (specificity > score.specificity_ || quality > score.quality_) {
                 score.specificity_ = specificity;
                 score.quality_ = quality;
-                // The first offer wins ties. A wildcard or language prefix
-                // can still be overridden by a later, more specific exclusion.
-                if (i == 0 && quality == 1000 && !wildcard && (mode != http_accept_token_match_mode::language_prefix || range.size() == offers[i].size())) {
-                    return false;
+                // Only earlier offers can beat an exact maximum on a tie.
+                // A wildcard or prefix can still receive a more specific exclusion.
+                if (quality == 1000 && !wildcard && (mode != http_accept_token_match_mode::language_prefix || range.size() == offers[i].size())) {
+                    offers = offers.first(i);
+                    return !offers.empty();
                 }
             }
         }
@@ -957,10 +958,11 @@ std::optional<std::string_view> negotiate_request_token(const http_request& requ
         std::array<detail::token_score, detail::offer_batch_size> scores;
         const auto batch = offers.first((std::min)(scores.size(), offers.size()));
         bool quoted = false;
-        (void)detail::http_request_access::visit_known_headers(request, kind, [batch, &scores, mode, &quoted](std::string_view value) noexcept {
-            return detail::http_accumulate_token_acceptance(value, batch, scores, mode, quoted);
+        auto pending = batch;
+        (void)detail::http_request_access::visit_known_headers(request, kind, [&](std::string_view value) noexcept {
+            return detail::http_accumulate_token_acceptance(value, pending, scores, mode, quoted);
         });
-        for (std::size_t i = 0; i < batch.size(); ++i) {
+        for (std::size_t i = 0; i < batch.size() && selection.quality_ < 1000; ++i) {
             selection.consider(batch[i], scores[i].quality_);
         }
         offers = offers.subspan(batch.size());
@@ -1038,7 +1040,8 @@ void http_accept_match::update_media_type(std::string_view field, std::string_vi
 
 void http_accept_match::update_token(std::string_view field, std::string_view offered, http_accept_token_match_mode mode) noexcept {
     detail::token_score score{specificity_, quality_};
-    detail::http_accumulate_token_acceptance(field, {&offered, 1}, {&score, 1}, mode, quoted_);
+    std::span<const std::string_view> pending{&offered, 1};
+    detail::http_accumulate_token_acceptance(field, pending, {&score, 1}, mode, quoted_);
     specificity_ = score.specificity_;
     quality_ = score.quality_;
 }

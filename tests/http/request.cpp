@@ -1436,6 +1436,24 @@ TEST(Ruvia, accept_encoding_skips_quoted_continuations_across_field_lines) {
     EXPECT_EQ(ruvia::negotiate_request_encoding(req, offers), "br");
 }
 
+TEST(Ruvia, negotiation_preserves_earlier_ties_and_later_exclusions_across_lines) {
+    const auto parsed = parse_http1_request_message(
+        "GET / HTTP/1.1\r\nHost: example.test\r\n"
+        "Accept-Language: en, fr, de\r\n"
+        "Accept-Language: en-US;q=0, de-DE\r\n"
+        "Accept-Charset: *, utf8, ascii\r\n"
+        "Accept-Charset: UTF-16LE;q=0, latin1\r\n"
+        "Accept-Encoding: *, gzip;q=.4, br;q=.5\r\n\r\n");
+    ASSERT_TRUE(parsed.complete());
+    const auto& request = parsed.state_.request();
+    constexpr std::string_view languages[]{"en-US", "de-DE", "fr"};
+    constexpr std::string_view charsets[]{"UTF-16LE", "iso-8859-1", "UTF-8"};
+    constexpr std::string_view encodings[]{"gzip", "x-gzip", "br"};
+    EXPECT_EQ(ruvia::negotiate_request_token(request, languages, http_accept_token_match_mode::language_prefix), "de-DE");
+    EXPECT_EQ(ruvia::negotiate_request_token(request, charsets, http_accept_token_match_mode::charset), "iso-8859-1");
+    EXPECT_EQ(ruvia::negotiate_request_encoding(request, encodings), "br");
+}
+
 TEST(Ruvia, accept_encoding_repeated_maxima_do_not_hide_later_explicit_weights) {
     constexpr std::string_view wire =
         "GET / HTTP/1.1\r\nHost: example.test\r\n"
