@@ -1052,6 +1052,11 @@ TEST(Ruvia, http1_request_etag_is_unique_across_head_and_trailers) {
 TEST(Ruvia, http1_request_combines_te_and_trailer_field_lines_before_sending) {
     const auto origin = http_origin_view(http_scheme::http, {.host_ = "example.test"});
     std::array<char, 512> head{};
+    // Even an empty TE is hop-by-hop, including when forwarding application fields.
+    constexpr http_header_view empty_te[]{{"te", ""}};
+    for (const auto source : {http_request_field_source::generated, http_request_field_source::forwarded}) {
+        EXPECT_EQ(prepare_error({.headers_ = empty_te, .field_source_ = source}), http1_client_request_prepare_error::te_connection_option_required);
+    }
     for (const auto& [name, value] : {std::pair{"TE", "trailers"}, std::pair{"Trailer", "Digest"}}) {
         const http_header_view single[] = {{"Connection", "TE"}, {name, ""}};
         const auto request = prepare_http1_client_request(origin, {.method_ = "POST", .headers_ = single, .content_ = http_request_content_plan::streaming()}, head);

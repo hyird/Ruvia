@@ -36,12 +36,9 @@ struct http1_client_request_field_facts final {
     std::size_t upgrade_field_count_{0};
     std::uint32_t known_bits_{0};
     http1_upgrade_kinds offers_;
-    bool has_te_{false};
     bool has_cookie_{false};
     bool has_cookie_value_{false};
     bool join_cookies_{false};
-    // The caller declared trailer fields; the writer requires chunked content.
-    bool has_trailer_{false};
 };
 
 [[nodiscard]] bool analyze_http1_client_request_field(http_header_view header, const http_field_classification& field, http1_client_request_field_facts& facts, http1_client_request_prepare_error& error) noexcept;

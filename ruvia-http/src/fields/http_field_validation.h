@@ -262,9 +262,15 @@ public:
         return field.kind_ == http_field_kind::other ? request_field_status::ok : validate_known(field.kind_, value);
     }
 
-    // True once a field that may occur only once (Host and every
-    // singleton_request_header_bit() kind) has been validated.
-    [[nodiscard]] bool seen(http_field_kind kind) const noexcept;
+    // Tracks validated singletons and sender lists with cross-line constraints.
+    [[nodiscard]] bool seen(http_field_kind kind) const noexcept {
+        return (seen_ & http_field_kind_known_bit(kind)) != 0;
+    }
+
+    // Only an empty Trailer list is exclusive; it declares no fields.
+    [[nodiscard]] bool declares_trailers() const noexcept {
+        return (seen_ & ~exclusive_lists_ & http_field_kind_known_bit(http_field_kind::trailer)) != 0;
+    }
 
     [[nodiscard]] bool received_lists_complete() const noexcept {
         return !te_.quoted_ && (expectations_.flags_ & http_request_expectations::quoted_flag) == 0;

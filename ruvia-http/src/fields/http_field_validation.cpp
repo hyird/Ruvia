@@ -950,10 +950,6 @@ bool request_field_state::valid_value(http_field_kind kind, std::string_view val
     }
 }
 
-bool request_field_state::seen(http_field_kind kind) const noexcept {
-    return (seen_ & once_only_bit(kind)) != 0;
-}
-
 request_field_status request_field_state::validate_known(http_field_kind kind, std::string_view value) noexcept {
     if (role_ == http_field_list_role::sender && (kind == http_field_kind::expect || kind == http_field_kind::content_length)) {
         return request_field_status::managed_by_sender;

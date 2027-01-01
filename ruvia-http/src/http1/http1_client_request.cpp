@@ -340,7 +340,7 @@ struct measured_request_head final {
     const bool chunked = measured.explicit_content_ && !has_declared_length;
     // A sender that will generate trailer fields SHOULD declare them (RFC 9110
     // section 6.6.2); only chunked content has a trailer section.
-    if (measured.header_facts_.has_trailer_ && !chunked) {
+    if (!chunked && measured.header_facts_.fields_.declares_trailers()) {
         return tl::unexpected(http1_client_request_prepare_error::trailer_requires_chunked_content);
     }
     measured.expect_continue_ = expectation == http_client_request_expectation::continue_;
@@ -676,11 +676,6 @@ bool analyze_http1_client_request_field(http_header_view header, const http_fiel
             return true;
         }
         facts.has_cookie_ = true;
-    } else if (kind == detail::http_field_kind::te) {
-        facts.has_te_ = true;
-    } else if (kind == detail::http_field_kind::trailer && !http_trim_ows(value).empty()) {
-        // An empty #field-name list declares no trailers (RFC 9110 §6.6.2).
-        facts.has_trailer_ = true;
     }
 
     if (!facts.section_.add_field(name, value)) {
@@ -699,7 +694,7 @@ bool finish_http1_client_request_fields(const http1_client_request_field_facts& 
         error = http1_client_request_prepare_error::upgrade_connection_option_required;
         return false;
     }
-    if (facts.has_te_ && !facts.connection_options_.te()) {
+    if (facts.fields_.seen(http_field_kind::te) && !facts.connection_options_.te()) {
         error = http1_client_request_prepare_error::te_connection_option_required;
         return false;
     }
