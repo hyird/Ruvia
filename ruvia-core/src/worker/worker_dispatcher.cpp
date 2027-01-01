@@ -128,14 +128,10 @@ void worker_dispatcher::publish(std::size_t index) {
 }
 
 void worker_dispatcher::release_abandoned_node(std::size_t index) noexcept {
-    // The caller exclusively claimed this pending node. Move its payload out
-    // before returning the slot; user destruction can reenter admission or
-    // reconcile higher-level work, and must run unlocked before sealing.
+    // The pending reservation pins this exclusive slot until destruction
+    // returns, including reentrant admission or shutdown from the target.
     const join_dependency reservation(*this);
-    auto abandoned = std::move(task_queue_.node_at(index).task_);
-    // Retire user payload unlocked while pending_count_ still blocks
-    // wait_for_reservations() and the idle transition.
-    function_access::retire_task(abandoned);
+    function_access::retire_task(task_queue_.node_at(index).task_);
     std::shared_ptr<worker_loop_gate> idle;
     std::vector<dispatcher_node> retired_nodes;
     bool all_pending_released = false;
@@ -293,12 +289,13 @@ void worker_dispatcher::drain() {
         try {
             node.task_();
         } catch (...) {
+            // Close admission before the failed target's destructor can
+            // post more work. Keep its slot active through that reentry.
+            const bool batch_active = begin_stopping(true);
             function_access::retire_task(node.task_);
-            bool batch_active = false;
             {
                 const std::lock_guard lock(mutex_);
                 task_queue_.fail_drain_batch_locked(batch, index, batch_count, completed);
-                batch_active = begin_stopping_locked(true);
             }
             // Attached loops report failures from their own queued callbacks
             // even when the host drives Asio directly. An owned runtime still
@@ -469,10 +466,12 @@ void worker_dispatcher::drain_completions() {
 
     bool post_next = false;
     bool track_defer = false;
+    bool batch_active = false;
     std::shared_ptr<worker_loop_gate> idle;
     std::vector<std::coroutine_handle<>> retired_resumes;
     {
         const std::lock_guard lock(mutex_);
+        batch_active = failure && begin_stopping_locked(true);
         post_next = completions_.return_unconsumed_locked(batch, resume_index, next_prefer_resume, attached_locked(), retired_resumes);
         if (post_next) {
             track_defer = track_defer_for_wakeup_locked();
@@ -486,7 +485,7 @@ void worker_dispatcher::drain_completions() {
     if (idle) {
         idle->seal_retirement();
     }
-    const bool rethrow = failure && !fail_work_item(failure, begin_stopping(true));
+    const bool rethrow = failure && !fail_work_item(failure, batch_active);
     if (retirement_work_) {
         try_finish_retirement(retirement_check::after_completion);
     }

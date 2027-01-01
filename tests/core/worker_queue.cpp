@@ -408,13 +408,22 @@ TEST(Ruvia, worker_completion_lane_resume_and_failure_drain) {
             auto owned = std::make_shared<int>(1);
             const std::weak_ptr weak = owned;
             bool skipped = false, unrelated = false;
-            ASSERT_TRUE(fw.worker_.post([&] {
+            struct retry_on_exit final {
+                ruvia::worker_ref worker_;
+                ruvia::post_status& result_;
+                ~retry_on_exit() {
+                    result_ = worker_.post([] {}).status();
+                }
+            };
+            auto retry_status = ruvia::post_status::accepted;
+            ASSERT_TRUE(fw.worker_.post([&, retry = std::make_unique<retry_on_exit>(fw.worker_, retry_status)]() mutable {
                 if (fail_comp) {
                     EXPECT_TRUE(fw.worker_.post([&, o = std::move(owned)] {
                         (void)o;
                         skipped = true;
                     }).accepted());
-                    EXPECT_TRUE(fw.worker_.defer_completion([] {
+                    EXPECT_TRUE(fw.worker_.defer_completion([retry = std::move(retry)] {
+                        (void)retry;
                         throw std::range_error("comp failed");
                     }));
                 } else {
@@ -431,6 +440,7 @@ TEST(Ruvia, worker_completion_lane_resume_and_failure_drain) {
                 unrelated = true;
             });
             fw.attachment_.run();
+            EXPECT_EQ(retry_status, ruvia::post_status::stopping);
             EXPECT_TRUE(!skipped && unrelated && weak.expired() && reports == 1U);
             EXPECT_THROW(std::rethrow_exception(reported), std::range_error);
         }
