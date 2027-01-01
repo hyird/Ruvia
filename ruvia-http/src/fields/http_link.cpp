@@ -57,6 +57,7 @@ namespace {
 // hreflang can repeat and title and title* can coexist (RFC 8288 §3.4.1).
 struct link_parameters final {
     bool rel_{false};
+    bool anchor_{false};
     bool media_{false};
     bool title_{false};
     bool extended_title_{false};
@@ -70,7 +71,8 @@ struct link_parameters final {
             return visit_http_parameter_value(value, valid_link_relations);
         }
         if (http_ascii_equals_ignore_case(name, "anchor")) {
-            return !value.empty() && visit_http_parameter_value(value, [](std::string_view anchor) noexcept {
+            // A link has one context (§3.2); don't make recipients choose an override.
+            return !std::exchange(anchor_, true) && !value.empty() && visit_http_parameter_value(value, [](std::string_view anchor) noexcept {
                 return valid_link_reference(anchor, false);
             });
         }
@@ -134,13 +136,10 @@ bool valid_generated_link(std::string_view value) noexcept {
             }
             value = http_trim_ows(value);
         }
-        if (!parameters.rel_) {
-            return false;
-        }
         if (value.empty()) {
-            return true;
+            return parameters.rel_;
         }
-        if (!value.starts_with(',')) {
+        if (!parameters.rel_ || !value.starts_with(',')) {
             return false;
         }
         value = http_trim_ows(value.substr(1));

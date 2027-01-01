@@ -299,7 +299,7 @@ TEST(Ruvia, early_data_and_end_to_end_controls_are_header_only) {
 TEST(Ruvia, generated_links_validate_each_target_and_its_own_relation_and_attributes) {
     for (const auto value : {
              "", "<>; rel=self", "</a,b;c?p=1,2#x>; REL=next; flag; ext=one; ext=two",
-             R"(</terms>; rel="copyright"; anchor="#foo"; hreflang=en; HREFLANG="fr-CA")",
+             R"(</terms>; rel="copyright"; anchor="#foo"; hreflang=en; HREFLANG="fr-CA", </b>; rel=next; anchor="")",
              R"(</>; rel="start  https://example.net/relation/other;a,b"; rev=prev; type="application/ld+json")",
              R"(</a>; rel="n\ext"; title="one\", two; three"; title*=UTF-8'de'n%c3%a4chstes, </b>; rel=prev; title=two)",
              R"(</style.css> ; rel=preload; as=style; media="screen, print"; crossorigin)"
@@ -313,6 +313,7 @@ TEST(Ruvia, generated_links_validate_each_target_and_its_own_relation_and_attrib
              "</a>", "</a>; rel", "</a>; rel=\"\"", "</a>; rel=next; ReL=prev", "</a>; rel=next, </b>; title=missing",
              "</a>; rel =next", "</a>; rel= next", "</a>; rel=/relative", "</a>; rel=bad_name", "</a>; rel=\"next \"",
              "</a>; rel=\"next\tprev\"", "</a>; rel=\"https:///bad\"", "</a>; rel=next; anchor=\"bad escape\"",
+             R"(</a>; anchor=""; rel=next; ANCHOR="#other")", "</a>; rel=next; anchor=one; anchor=one",
              "</a>; rel=next; hreflang=*", "</a>; rel=next; title*=UTF-8''%FF", "</a>; rel=next; type=\"text/*\"",
              "</a>; rel=next; title=x; TITLE=y", "</a>; rel=next; media=print; media=screen", "</a>; rel=next; type=\"a/b\"; type=\"c/d\"",
              "</a>; rel=next; ext=", "</a>; rel=next; ext=\"open", "</a>; rel=next;; flag"
