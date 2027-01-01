@@ -754,6 +754,16 @@ TEST(Ruvia, tls_admission_rejection_leaves_credentials_available_for_preparation
             });
         }),
             ruvia::post_status::accepted);
+        ruvia::tcp_client_config tcp_cfg{.host_ = "127.0.0.1", .port_ = 443};
+        tcp_cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
+        ruvia::tcp_client tcp(loop, tcp_cfg);
+        try {
+            check_client(co_await tcp.connect());
+            ADD_FAILURE() << "TCP TLS preparation bypassed full blocking queue";
+        } catch (const ruvia::blocking_operation_rejected& error) {
+            EXPECT_EQ(error.status(), ruvia::blocking_status::queue_full);
+        }
+        co_await tcp.shutdown();
         co_await with_http_client(loop, cfg, [&](ruvia::http_client& client) -> ruvia::task<void> {
             try {
                 (void)unwrap_client(co_await client.executor().get("/").send());

@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <type_traits>
 #include <utility>
 
@@ -241,7 +242,7 @@ task<void> client_lifecycle_core::connect_on_worker([[maybe_unused]] std::shared
                 break;
             }
         } else if (expected == lifecycle_state::closing || expected == lifecycle_state::closing_unpublished || expected == lifecycle_state::closed) {
-            throw std::runtime_error(format_client_message(ops_->client_name_, " closed before connecting"));
+            throw std::system_error(std::make_error_code(std::errc::operation_canceled), format_client_message(ops_->client_name_, " closed before connecting"));
         } else {
             throw std::logic_error(format_client_message(ops_->client_name_, " can only connect once"));
         }
@@ -250,7 +251,7 @@ task<void> client_lifecycle_core::connect_on_worker([[maybe_unused]] std::shared
     connecting_ = true;
     try {
         if (stop_.stop_requested() || !worker_.accepting()) {
-            throw std::runtime_error(format_client_message(ops_->client_name_, " closed before connecting"));
+            throw std::system_error(std::make_error_code(std::errc::operation_canceled), format_client_message(ops_->client_name_, " closed before connecting"));
         }
         // Host shutdown closes the backend independently. Linking that
         // stop into user cancellation would misreport closing as cancelled.
@@ -259,7 +260,7 @@ task<void> client_lifecycle_core::connect_on_worker([[maybe_unused]] std::shared
         }
         expected = lifecycle_state::connecting;
         if (!phase_.compare_exchange_strong(expected, lifecycle_state::connected, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            throw std::runtime_error(format_client_message(ops_->client_name_, " stopped while connecting"));
+            throw std::system_error(std::make_error_code(std::errc::operation_canceled), format_client_message(ops_->client_name_, " stopped while connecting"));
         }
     } catch (...) {
         failure = std::current_exception();

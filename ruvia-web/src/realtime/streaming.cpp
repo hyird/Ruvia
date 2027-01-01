@@ -132,6 +132,19 @@ bool detail::response_stream_channel::committed() const noexcept {
     return state_.committed();
 }
 
+bool detail::response_stream_channel::aborted() const noexcept {
+    if (aborted_(target_)) {
+        return true;
+    }
+    // A local reset can close the transport before the sink observes a
+    // failed write. Never auto-finish an open response in that interval.
+    if (context_ == nullptr || state_.ended()) {
+        return false;
+    }
+    const auto& services = context_access::services(*context_);
+    return services.connection_aborted() || services.io().request_reset();
+}
+
 void detail::response_stream_channel::require_unselected() const {
     // A saved head can outlive selection of a buffered response or a change
     // of output (upgrade or nested dispatch). Reject before touching the sink.
@@ -190,7 +203,7 @@ task<response_send_result> detail::response_stream_channel::send(value_or_task<h
             const auto prepared = ready != nullptr ? *ready : co_await tail_.finish_prepare(preparation, response, options_, routes_, services);
             validate_response_stream_status(context_access::request(*context_), response.status());
             services.require_handler_time();
-            if (aborted() || services.connection_aborted() || services.io().request_reset() || services.stop_token().stop_requested()) {
+            if (aborted() || services.stop_token().stop_requested()) {
                 throw inbound_transport_error(std::make_error_code(std::errc::operation_canceled), "response send interrupted");
             }
             if (auto* interim = context_access::interim_output(*context_)) {

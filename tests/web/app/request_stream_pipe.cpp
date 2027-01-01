@@ -606,7 +606,10 @@ ruvia::task<void> run_pipe_forwarding_builders_and_sse(asio::io_context& io, con
                     if (!part) {
                         break;
                     }
-                    EXPECT_TRUE(part->has_value());
+                    if (!*part) {
+                        ADD_FAILURE() << "truncated upstream response ended with clean EOF";
+                        co_return;
+                    }
                 }
                 EXPECT_FALSE(co_await resp.pipe_to(req));
                 if (auto w = co_await req.response().stream().commit()) {
@@ -617,6 +620,7 @@ ruvia::task<void> run_pipe_forwarding_builders_and_sse(asio::io_context& io, con
             } else if (path == "/body") {
                 if (auto w = co_await req.response().stream().commit()) {
                     EXPECT_FALSE(co_await resp.body().pipe_to(*w));
+                    EXPECT_TRUE(w->aborted());
                 }
             } else {
                 EXPECT_FALSE(co_await resp.pipe_to(req));

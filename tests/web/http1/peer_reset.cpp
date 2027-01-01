@@ -82,7 +82,12 @@ public:
         handlers_finished.fetch_add(1);
     }
     ruvia::task<void> throwing_tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& t) {
-        (void)co_await t.read();
+        const auto chunk = co_await t.read_text();
+        if (!chunk) {
+            ADD_FAILURE() << "reading tunnel payload: " << chunk.error();
+            co_return;
+        }
+        EXPECT_EQ(*chunk, "x");
         throw std::runtime_error("tunnel handler failed");
     }
 };

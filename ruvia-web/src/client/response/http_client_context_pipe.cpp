@@ -287,6 +287,14 @@ task<tl::expected<void, http_client_failure>> http_client_response_state::consum
     const operation_steps steps(operation);
     auto change = forwarded_body_change::unchanged;
     bool forwarded_head = false;
+    // A terminal source failure (including a stored exception) cannot
+    // become a clean EOF when the handler returns. A local read interrupt
+    // can still resume a body-only pipe.
+    const auto abort_if_terminal = [&] {
+        if (forwarded_head || (!output.forwarded_ && (state_value.failure_ || state_value.flags_.pool_closed_))) {
+            streaming_access::abort_committed(output.writer_);
+        }
+    };
     const auto require_source = [&state_value] {
         state_value.rethrow_response_failure();
         if (state_value.flags_.pool_closed_) {
@@ -348,17 +356,10 @@ task<tl::expected<void, http_client_failure>> http_client_response_state::consum
             state_value.body_.consumed_bytes_ = saturating_add(state_value.body_.consumed_bytes_, static_cast<std::uint64_t>(chunk.size()));
         }
     } catch (client_failure_exception& error) {
-        // A terminal upstream failure must not let handler return synthesize
-        // a clean end-of-body. A body-only local read interrupt, unlike a
-        // failed exchange, leaves the source available to resume.
-        if (forwarded_head || (!output.forwarded_ && (state_value.failure_ || state_value.flags_.pool_closed_))) {
-            streaming_access::abort_committed(output.writer_);
-        }
+        abort_if_terminal();
         co_return tl::unexpected(std::move(error).take_failure());
     } catch (...) {
-        if (forwarded_head) {
-            streaming_access::abort_committed(output.writer_);
-        }
+        abort_if_terminal();
         throw;
     }
 }

@@ -244,8 +244,6 @@ private:
             co_return tl::expected<void, std::error_code>{};
         } catch (const std::system_error& error) {
             co_return tl::unexpected(error.code());
-        } catch (const std::runtime_error&) {
-            co_return tl::unexpected(std::make_error_code(std::errc::operation_canceled));
         }
     }
     [[nodiscard]] static task<tl::expected<std::optional<std::span<const std::byte>>, std::error_code>> read_owned(std::shared_ptr<tcp_client_state> state, operation_options options) {

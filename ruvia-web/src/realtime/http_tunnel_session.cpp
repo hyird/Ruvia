@@ -409,6 +409,11 @@ task<tl::expected<std::optional<std::span<const std::byte>>, std::error_code>> h
         read_buffer_.consume(chunk.size());
         bytes_received_ += chunk.size();
         co_return std::optional<std::span<const std::byte>>{chunk};
+    } catch (const inbound_transport_error& error) {
+        // Unlike a local read interruption, a failed transport cannot be
+        // resumed or implicitly finished when the handler returns.
+        abort();
+        co_return tl::unexpected(error.code());
     } catch (const std::system_error& error) {
         co_return tl::unexpected(error.code());
     }
@@ -463,6 +468,9 @@ task<tl::expected<std::optional<http_tunnel_input>, std::error_code>> http_tunne
             bytes_received_ += input->bytes_.size();
         }
         co_return input;
+    } catch (const inbound_transport_error& error) {
+        abort();
+        co_return tl::unexpected(error.code());
     } catch (const std::system_error& error) {
         co_return tl::unexpected(error.code());
     }

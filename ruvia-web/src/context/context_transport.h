@@ -83,9 +83,7 @@ public:
 
     [[nodiscard]] bool committed() const noexcept;
     void require_unselected() const;
-    [[nodiscard]] bool aborted() const noexcept {
-        return aborted_(target_);
-    }
+    [[nodiscard]] bool aborted() const noexcept;
     enum class policy_state { pending,
         applied };
     [[nodiscard]] task<response_send_result> send(value_or_task<http_response> source, operation_options operation, policy_state policy = policy_state::pending);
