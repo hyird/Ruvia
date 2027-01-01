@@ -1337,6 +1337,18 @@ TEST(Ruvia, http_quoted_string_and_field_visitors) {
 
 // --- Content negotiation (Accept-Encoding, Accept, Accept-Language, Accept-Charset) ---
 
+TEST(Ruvia, negotiation_has_no_match_without_offers) {
+    for (const std::string_view wire : {"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n", "GET / HTTP/1.1\r\nHost: example.test\r\nAccept: */*\r\nAccept-Encoding: *\r\nAccept-Language: *\r\nAccept-Charset: *\r\n\r\n"}) {
+        const auto parsed = parse_http1_request_message(wire);
+        ASSERT_TRUE(parsed.complete());
+        const auto& request = parsed.state_.request();
+        EXPECT_FALSE(ruvia::negotiate_request_media_type(request, {}));
+        EXPECT_FALSE(ruvia::negotiate_request_encoding(request, {}));
+        EXPECT_FALSE(ruvia::negotiate_request_token(request, {}, http_accept_token_match_mode::language_prefix));
+        EXPECT_FALSE(ruvia::negotiate_request_token(request, {}, http_accept_token_match_mode::charset));
+    }
+}
+
 TEST(Ruvia, negotiation_tolerates_spacing_around_received_parameter_equals) {
     EXPECT_EQ(media_quality({"text/plain; q = 0, */*"}, "text/plain"), 0);
     EXPECT_EQ(media_quality({"text/plain;Q\t= .5;format=flowed"}, "text/plain;format=flowed"), 500);

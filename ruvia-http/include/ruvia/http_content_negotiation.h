@@ -360,8 +360,8 @@ enum class http_response_content_coding_status : std::uint8_t {
 // Accept-Encoding preference authority for HTTP/1, HTTP/2 and subrequests.
 [[nodiscard]] http_response_coding_selection http_response_coding_selection_for(const http_request& request) noexcept;
 
-// Offers are nonempty. Results borrow the chosen offer's text, never the
-// request or the span itself.
+// Empty offers or no acceptable match yield nullopt. Results borrow the
+// chosen offer's text, never the request or the span itself.
 [[nodiscard]] std::optional<std::string_view> negotiate_request_media_type(const http_request& request, std::span<const std::string_view> offers) noexcept;
 [[nodiscard]] std::optional<std::string_view> negotiate_request_encoding(const http_request& request, std::span<const std::string_view> offers) noexcept;
 [[nodiscard]] std::optional<std::string_view> negotiate_request_token(const http_request& request, std::span<const std::string_view> offers, http_accept_token_match_mode mode) noexcept;

@@ -7054,7 +7054,7 @@ enum class http_response_content_coding_status : std::uint8_t {
 [[nodiscard]] std::optional<std::string_view> negotiate_request_token(const http_request& request, std::span<const std::string_view> offers, http_accept_token_match_mode mode) noexcept;
 ```
 
-三者均零分配、`noexcept`，要求 `offers` 非空（按服务端偏好排序），返回被选中候选的 `std::string_view`（借用对应候选的字符存储，从不借用 `request` 或 `offers` span 自身）；无任何可接受候选时返回 `std::nullopt`：
+三者均零分配、`noexcept`。`offers` 为空或没有可接受候选时返回 `std::nullopt`。否则按服务端偏好顺序择优，返回被选中候选的 `std::string_view`（借用对应候选的字符存储，从不借用 `request` 或 `offers` span 自身）：
 
 | 函数 | 语义 |
 | --- | --- |

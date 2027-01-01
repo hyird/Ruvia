@@ -607,7 +607,10 @@ void http_accumulate_token_acceptance(std::string_view accept, std::span<const s
         int quality = -1;
         for (std::size_t i = 0; i < offers.size(); ++i) {
             auto& score = scores[i];
-            if (specificity < score.specificity_ || (!wildcard && !http_accept_token_matches(range, offers[i], mode, score.charset_, range_charset))) {
+            if (specificity < score.specificity_ || (specificity == score.specificity_ && score.quality_ == 1000)) {
+                continue;
+            }
+            if (!wildcard && !http_accept_token_matches(range, offers[i], mode, score.charset_, range_charset)) {
                 continue;
             }
             if (quality < 0) {
@@ -877,7 +880,7 @@ bool valid_generated_accept_query(std::string_view value) noexcept {
 namespace ruvia {
 
 std::optional<std::string_view> negotiate_request_media_type(const http_request& request, std::span<const std::string_view> offers) noexcept {
-    if (!detail::http_request_access::has_known_header(request, detail::http_field_kind::accept)) {
+    if (!offers.empty() && !detail::http_request_access::has_known_header(request, detail::http_field_kind::accept)) {
         return offers.front();
     }
     detail::offer_selection selection;
@@ -917,7 +920,7 @@ std::optional<std::string_view> negotiate_request_media_type(const http_request&
 
 std::optional<std::string_view> negotiate_request_token(const http_request& request, std::span<const std::string_view> offers, http_accept_token_match_mode mode) noexcept {
     const auto kind = mode == http_accept_token_match_mode::language_prefix ? detail::http_field_kind::accept_language : detail::http_field_kind::accept_charset;
-    if (!detail::http_request_access::has_known_header(request, kind)) {
+    if (!offers.empty() && !detail::http_request_access::has_known_header(request, kind)) {
         return offers.front();
     }
     detail::offer_selection selection;

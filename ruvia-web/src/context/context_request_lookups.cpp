@@ -820,9 +820,6 @@ std::optional<std::string_view> context_request::param(std::string_view name) co
 }
 
 std::optional<std::string_view> context_request::negotiate(negotiable_field field, argument_list<std::string_view> offers) const noexcept {
-    if (offers.empty()) {
-        return std::nullopt;
-    }
     switch (field) {
         case negotiable_field::media_type:
             return negotiate_request_media_type(storage_->request_, offers.span());

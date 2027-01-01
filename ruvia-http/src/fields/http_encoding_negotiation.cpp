@@ -63,7 +63,7 @@ struct coding_preference final {
 }  // namespace
 
 std::optional<std::string_view> negotiate_request_encoding(const http_request& request, std::span<const std::string_view> offers) noexcept {
-    if (!detail::http_request_access::has_known_header(request, detail::http_field_kind::accept_encoding)) {
+    if (!offers.empty() && !detail::http_request_access::has_known_header(request, detail::http_field_kind::accept_encoding)) {
         return offers.front();
     }
     detail::offer_selection selection;
@@ -95,9 +95,6 @@ void http_accepted_encoding_quality::update(std::string_view accept_encoding, st
 }
 
 bool http_accepts_encoding(std::string_view accept_encoding, std::string_view coding) noexcept {
-    if (accept_encoding.empty()) {
-        return http_ascii_equals_ignore_case(coding, "identity");
-    }
     http_accepted_encoding_quality quality;
     quality.update(accept_encoding, coding);
     return quality.accepts(http_ascii_equals_ignore_case(coding, "identity"));
