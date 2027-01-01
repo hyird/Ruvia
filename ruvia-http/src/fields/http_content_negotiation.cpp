@@ -377,6 +377,12 @@ inline constexpr auto http_charset_aliases = std::to_array<charset_alias>({
     {"asmo-708", 9},
     {"arabic", 9},
     {"csisolatinarabic", 9},
+    {"iso-8859-6-e", 81},
+    {"iso_8859-6-e", 81},
+    {"csiso88596e", 81},
+    {"iso-8859-6-i", 82},
+    {"iso_8859-6-i", 82},
+    {"csiso88596i", 82},
     {"iso-8859-7", 10},
     {"iso_8859-7", 10},
     {"iso_8859-7:1987", 10, true},
@@ -392,6 +398,12 @@ inline constexpr auto http_charset_aliases = std::to_array<charset_alias>({
     {"iso-ir-138", 11},
     {"hebrew", 11},
     {"csisolatinhebrew", 11},
+    {"iso-8859-8-e", 84},
+    {"iso_8859-8-e", 84},
+    {"csiso88598e", 84},
+    {"iso-8859-8-i", 85},
+    {"iso_8859-8-i", 85},
+    {"csiso88598i", 85},
     {"iso-8859-9", 12},
     {"iso_8859-9", 12},
     {"iso_8859-9:1989", 12, true},
@@ -467,6 +479,7 @@ inline constexpr auto http_charset_aliases = std::to_array<charset_alias>({
     {"cstis620", 2259},
     {"iso-8859-11", 2259},
     {"shift_jis", 17},
+    {"shift-jis", 17},
     {"sjis", 17},
     {"ms_kanji", 17},
     {"csshiftjis", 17},
@@ -477,15 +490,18 @@ inline constexpr auto http_charset_aliases = std::to_array<charset_alias>({
     {"cseuckr", 38},
     {"big5", 2026},
     {"csbig5", 2026},
+    {"big5-hkscs", 2101},
+    {"csbig5hkscs", 2101},
+    {"windows-874", 2109},
+    {"cswindows874", 2109},
+    {"macintosh", 2027},
+    {"mac", 2027},
+    {"csmacintosh", 2027},
+    {"ibm866", 2086},
+    {"cp866", 2086},
+    {"866", 2086},
+    {"csibm866", 2086},
 });
-
-inline constexpr std::size_t max_charset_alias_size = [] {
-    std::size_t size = 0;
-    for (const auto& entry : http_charset_aliases) {
-        size = (std::max)(size, entry.label_.size());
-    }
-    return size;
-}();
 
 // Split same-length aliases by their suffix, including numbered families.
 [[nodiscard]] constexpr std::uint8_t charset_bucket(std::string_view label) noexcept {
@@ -498,9 +514,12 @@ inline constexpr auto charset_index = [] {
     struct index final {
         std::array<std::uint8_t, 256> heads_{};
         std::array<std::uint8_t, http_charset_aliases.size()> next_{};
+        std::size_t max_size_{};
     } result;
     for (auto i = http_charset_aliases.size(); i != 0; --i) {
-        auto& head = result.heads_[charset_bucket(http_charset_aliases[i - 1].label_)];
+        const auto label = http_charset_aliases[i - 1].label_;
+        result.max_size_ = (std::max)(result.max_size_, label.size());
+        auto& head = result.heads_[charset_bucket(label)];
         result.next_[i - 1] = head;
         head = static_cast<std::uint8_t>(i);
     }
@@ -508,7 +527,7 @@ inline constexpr auto charset_index = [] {
 }();
 
 [[nodiscard]] std::uint16_t http_charset_mib(std::string_view label, bool allow_parameter_only = false) noexcept {
-    if (label.empty() || label.size() > max_charset_alias_size) {
+    if (label.empty() || label.size() > charset_index.max_size_) {
         return 0;
     }
     // IANA assigns Windows-1250..1258 consecutive MIBenums. Also accept
@@ -536,13 +555,13 @@ inline constexpr auto charset_index = [] {
         return http_charset_mib(value);
     }
     const auto label = value.substr(1, value.size() - 2);
-    if (label.size() > 2 * max_charset_alias_size) {
+    if (label.size() > 2 * charset_index.max_size_) {
         return 0;
     }
     if (label.find('\\') == std::string_view::npos) {
         return http_charset_mib(label, true);
     }
-    std::array<char, max_charset_alias_size> decoded;
+    std::array<char, charset_index.max_size_> decoded;
     std::size_t size = 0;
     http_quoted_string_cursor cursor(value);
     unsigned char byte = 0;

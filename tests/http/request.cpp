@@ -1673,6 +1673,17 @@ TEST(Ruvia, http_accept_registered_charset_defaults_and_aliases) {
     EXPECT_EQ(token_quality({"csISOLatin5;q=0.4"}, "ISO-8859-9", charset), 400);
     EXPECT_EQ(token_quality({"iso-ir-144;q=0.7"}, "Cyrillic", charset), 700);
     EXPECT_EQ(token_quality({"hebrew;q=0, *"}, "ISO-8859-8-I", charset), 1000);
+    EXPECT_EQ(token_quality({"*, csISO88598I;q=0"}, "ISO_8859-8-I", charset), 0);
+    EXPECT_EQ(token_quality({"*, csISO88598I;q=0"}, "ISO-8859-8-E", charset), 1000);
+    EXPECT_EQ(media_quality({R"(text/*, text/plain;charset="csISO88596\E";q=0)"}, "text/plain;charset=ISO-8859-6-E"), 0);
+    EXPECT_EQ(media_quality({"text/plain;charset=ISO_8859-6-I"}, "text/plain;charset=csISO88596E"), 0);
+    EXPECT_EQ(token_quality({"*, shift-jis;q=0"}, "Shift_JIS", charset), 0);
+    EXPECT_EQ(token_quality({"*, csBig5HKSCS;q=0"}, "Big5", charset), 1000);
+    EXPECT_EQ(token_quality({"*, csBig5HKSCS;q=0"}, "Big5-HKSCS", charset), 0);
+    EXPECT_EQ(token_quality({"csWindows874;q=0.4"}, "windows-874", charset), 400);
+    EXPECT_EQ(token_quality({"csWindows874"}, "TIS-620", charset), 0);
+    EXPECT_EQ(token_quality({"*, mac;q=0"}, "csMacintosh", charset), 0);
+    EXPECT_EQ(token_quality({"866;q=0.6"}, "cp866", charset), 600);
     EXPECT_EQ(token_quality({"ISO_8859-16:2001;q=0, *"}, "latin10", charset), 1000);
     EXPECT_EQ(media_quality({R"(text/*, text/plain;charset="ISO_8859-16\:2001";q=0)"}, "text/plain;charset=latin10"), 0);
     EXPECT_EQ(media_quality({"text/plain;charset=Latin-9"}, "text/plain;charset=ISO-8859-15"), 1000);
