@@ -896,6 +896,12 @@ TEST(Ruvia, sse_parser_event_limits_nul_id_utf8_repair_and_lifecycle) {
     const auto lr = lim11.parse(inter_wire);
     ASSERT_TRUE(lr.holds<sse_parse_failure>() && lr.consumed_bytes() == inter_wire.find("\r\ndata") + 1);
 
+    sse_parser partial;
+    ASSERT_TRUE(partial.parse("data:first\ndata:ascii").holds<decode_need_input>());
+    ASSERT_TRUE(partial.parse("\xe2").holds<decode_need_input>());
+    sse_parser resumed(std::move(partial));
+    EXPECT_EQ(parse_chunks(resumed, {"\x82", "\xac\xff\nid:abc", "\xff\nevent:x", "\xff\n\n"}), (std::vector<parsed_event>{{"x\xef\xbf\xbd", "first\nascii\xe2\x82\xac\xef\xbf\xbd", "abc\xef\xbf\xbd"}}));
+
     sse_parser p, p2, fin;
     ASSERT_TRUE(p.parse("id: previous\nretry: 30\n\nevent: update\nid: next\ndata: pre").holds<decode_need_input>());
     sse_parser moved(std::move(p));

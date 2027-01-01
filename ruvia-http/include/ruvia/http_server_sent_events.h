@@ -158,10 +158,10 @@ private:
     };
 
     [[nodiscard]] std::size_t remaining_event_bytes() const noexcept;
+    [[nodiscard]] std::string& field_value() noexcept;
     void begin_field(std::string_view name);
     [[nodiscard]] std::size_t consume_retry(std::string_view bytes) noexcept;
     [[nodiscard]] bool end_line();
-    [[nodiscard]] bool dispatch();
     void reset_line() noexcept;
     void release_event_buffers() noexcept;
     void discard_pending(codec_state next) noexcept;
@@ -175,13 +175,14 @@ private:
     std::string last_event_id_;
     std::optional<std::chrono::milliseconds> reconnection_time_{};
     std::size_t event_limit_;
+    // Earlier chunks of this field are ASCII and need no UTF-8 repair.
+    std::size_t utf8_start_{std::string::npos};
     std::uint64_t retry_value_{0};
     // Only names split across chunks need storage.
     std::array<char, 5> name_{};
     std::uint8_t name_size_{0};
     bool retry_digits_{false};
     bool event_id_pending_{false};
-    bool value_non_ascii_{false};
     data_phase data_phase_{data_phase::collecting};
     // An optional space after ':' or LF after CR straddles the chunk boundary.
     char optional_byte_{};

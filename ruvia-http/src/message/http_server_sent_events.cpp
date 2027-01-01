@@ -159,7 +159,7 @@ constexpr std::string_view sse_default_event_type = "message";
 // maximal subpart of an ill-formed sequence with one U+FFFD. The decoder never
 // consumes an ASCII byte, so repairing each field value after the line split
 // matches decoding the stream first.
-[[nodiscard]] bool replace_ill_formed_utf8(std::string& value, std::size_t growth_left, std::size_t start = 0) {
+[[nodiscard]] bool replace_ill_formed_utf8(std::string& value, std::size_t growth_left, std::size_t start) {
     const auto bytes = std::string_view(value).substr(start);
     std::optional<std::string> repaired;
     std::size_t copy_start = 0;
@@ -213,12 +213,12 @@ sse_parser::sse_parser(sse_parser&& other) noexcept :
     last_event_id_(std::move(other.last_event_id_)),
     reconnection_time_(std::exchange(other.reconnection_time_, std::nullopt)),
     event_limit_(other.event_limit_),
+    utf8_start_(other.utf8_start_),
     retry_value_(other.retry_value_),
     name_(other.name_),
     name_size_(other.name_size_),
     retry_digits_(other.retry_digits_),
     event_id_pending_(other.event_id_pending_),
-    value_non_ascii_(other.value_non_ascii_),
     data_phase_(other.data_phase_),
     optional_byte_(other.optional_byte_),
     bom_matched_(other.bom_matched_),
@@ -324,9 +324,11 @@ sse_parse_result sse_parser::parse(std::string_view input) & try {
                 field_ = field_kind::ignored;
                 continue;
             }
-            auto& target = field_ == field_kind::data ? data_ : (field_ == field_kind::event ? event_type_ : value_);
+            auto& target = field_value();
+            if (prefix.non_ascii_ && utf8_start_ == std::string::npos) {
+                utf8_start_ = target.size();
+            }
             target.append(rest.data(), prefix.size_);
-            value_non_ascii_ = value_non_ascii_ || prefix.non_ascii_;
         }
         if (position == input.size()) {
             break;
@@ -370,6 +372,10 @@ std::size_t sse_parser::remaining_event_bytes() const noexcept {
     return event_limit_ - data_.size() - event_type_.size() - value_.size() - static_cast<std::size_t>(data_phase_ == data_phase::pending_lf);
 }
 
+std::string& sse_parser::field_value() noexcept {
+    return field_ == field_kind::data ? data_ : (field_ == field_kind::event ? event_type_ : value_);
+}
+
 void sse_parser::begin_field(std::string_view name) {
     field_ = name == "data"
         ? field_kind::data
@@ -411,30 +417,29 @@ bool sse_parser::end_line() {
     switch (field_) {
         case field_kind::name:
             // Only a blank line reaches EOL without selecting a field.
-            return dispatch();
-        case field_kind::data: {
-            const auto room = remaining_event_bytes();
-            if (room == 0) {
-                return false;
+            if (std::exchange(event_id_pending_, false)) {
+                last_event_id_.swap(last_event_id_buffer_);
+                http_clear_string_retaining_small(last_event_id_buffer_);
             }
-            // Charge the decoded line and its LF before later fields can
-            // change the budget or update the reconnection time.
-            if (value_non_ascii_) {
-                const auto lf = data_.rfind('\n');
-                if (!replace_ill_formed_utf8(data_, room - 1, lf == std::string::npos ? 0 : lf + 1)) {
-                    return false;
-                }
+            if (data_phase_ == data_phase::pending_lf) {
+                data_phase_ = data_phase::published;
+            } else {
+                http_clear_string_retaining_small(event_type_);
             }
-            data_phase_ = data_phase::pending_lf;
-            break;
-        }
+            return true;
+        case field_kind::data:
         case field_kind::event:
         case field_kind::id: {
-            const bool is_id = field_ == field_kind::id;
-            if (value_non_ascii_ && !replace_ill_formed_utf8(is_id ? value_ : event_type_, remaining_event_bytes())) {
+            // Charge the decoded line and any pending LF before later fields
+            // can change the budget or update the reconnection time.
+            const auto room = remaining_event_bytes();
+            const auto lf = static_cast<std::size_t>(field_ == field_kind::data);
+            if (room < lf || (utf8_start_ != std::string::npos && !replace_ill_formed_utf8(field_value(), room - lf, utf8_start_))) {
                 return false;
             }
-            if (is_id) {
+            if (field_ == field_kind::data) {
+                data_phase_ = data_phase::pending_lf;
+            } else if (field_ == field_kind::id) {
                 last_event_id_buffer_.swap(value_);
                 event_id_pending_ = true;
             }
@@ -452,24 +457,11 @@ bool sse_parser::end_line() {
     return true;
 }
 
-bool sse_parser::dispatch() {
-    if (std::exchange(event_id_pending_, false)) {
-        last_event_id_.swap(last_event_id_buffer_);
-        http_clear_string_retaining_small(last_event_id_buffer_);
-    }
-    if (data_phase_ != data_phase::pending_lf) {
-        http_clear_string_retaining_small(event_type_);
-        return true;
-    }
-    data_phase_ = data_phase::published;
-    return true;
-}
-
 void sse_parser::reset_line() noexcept {
     field_ = field_kind::name;
     name_size_ = 0;
     http_clear_string_retaining_small(value_);
-    value_non_ascii_ = false;
+    utf8_start_ = std::string::npos;
     retry_value_ = 0;
     retry_digits_ = false;
 }
