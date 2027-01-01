@@ -307,8 +307,8 @@ struct fragment_number final {
     return number.complete() && position.parse(number) && (total.seen_ == 0 || (total.complete() && count.parse(total) && !position.exceeds(count)));
 }
 
-// RFC 1847 §§2.1–2.2 and RFC 2387 §3.1 (erratum 5578) apply to both
-// HTTP representations and nested MIME entities.
+// RFC 1847 §§2.1–2.2, RFC 2387 §3.1 (erratum 5578) and RFC 6522 §3
+// apply to both HTTP representations and nested MIME entities.
 struct multipart_requirements final {
     std::string_view media_type_key_{};
     bool micalg_{false};
@@ -319,16 +319,19 @@ struct multipart_requirements final {
             media_type_key_ = "protocol";
         } else if (http_ascii_equals_ignore_case(subtype, "related")) {
             media_type_key_ = "type";
+        } else if (http_ascii_equals_ignore_case(subtype, "report")) {
+            media_type_key_ = "report-type";
         }
     }
 };
 
-[[nodiscard]] bool valid_parameter_media_type(message_parameter::cursor input) noexcept {
-    bool slash = false;
+[[nodiscard]] bool valid_parameter_media_type(message_parameter::cursor input, std::string_view key) noexcept {
+    // report-type names only the second part's subtype, not a type/subtype pair.
+    bool in_subtype = key == "report-type";
     bool token = false;
     for (auto byte = input.next(); byte != -1; byte = input.next()) {
-        if (byte == '/' && token && !slash) {
-            slash = true;
+        if (byte == '/' && token && !in_subtype) {
+            in_subtype = true;
             token = false;
         } else if (is_http_token_char(static_cast<unsigned char>(byte)) && (byte != '*' || token)) {
             token = true;
@@ -336,7 +339,7 @@ struct multipart_requirements final {
             return false;
         }
     }
-    return slash && token;
+    return in_subtype && token;
 }
 
 [[nodiscard]] bool valid_micalg(message_parameter::cursor input) noexcept {
@@ -378,7 +381,7 @@ struct multipart_requirements final {
     if (!valid || !boundary.complete()) {
         return false;
     }
-    if (!required.media_type_key_.empty() && (!media_type.complete() || !valid_parameter_media_type(media_type.begin_value()))) {
+    if (!required.media_type_key_.empty() && (!media_type.complete() || !valid_parameter_media_type(media_type.begin_value(), required.media_type_key_))) {
         return false;
     }
     if (required.micalg_ && (!micalg.complete() || !valid_micalg(micalg.begin_value()))) {
@@ -448,8 +451,7 @@ std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string
         const message_parameter::section section{value.data(), value.size(), false};
         const message_parameter::cursor cursor{std::span(&section, 1)};
         if (media_type) {
-            required.media_type_key_ = {};
-            return valid_parameter_media_type(cursor);
+            return valid_parameter_media_type(cursor, std::exchange(required.media_type_key_, {}));
         }
         required.micalg_ = false;
         return valid_micalg(cursor);

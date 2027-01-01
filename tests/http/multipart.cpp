@@ -471,11 +471,11 @@ TEST(Ruvia, multipart_subtype_parameters_are_checked_after_decoding) {
     constexpr std::string_view escaped = R"(multipart/signed; boundary=b; protocol="application\/example"; micalg="a\, b")";
     EXPECT_TRUE(is_valid_http_content_type_field_value(escaped));
     EXPECT_FALSE(is_valid_http_content_type_field_value(R"(multipart/signed; boundary=b; protocol="a/b"; micalg="a\,\,b")"));
-    for (const std::string_view type : std::array<std::string_view, 3>{escaped, "multipart/related; boundary=b; TYPE*1=html; type*0*=us-ascii''text%2F", "multipart/signed; boundary=b; protocol*=us-ascii''a%2Fb; micalg*0=a; micalg*1*=%2Cb"}) {
+    for (const std::string_view type : std::array<std::string_view, 4>{escaped, "multipart/related; boundary=b; TYPE*1=html; type*0*=us-ascii''text%2F", "multipart/signed; boundary=b; protocol*=us-ascii''a%2Fb; micalg*0=a; micalg*1*=%2Cb", "multipart/report; boundary=b; REPORT-TYPE*1=status; report-type*0*=us-ascii''delivery%2D"}) {
         SCOPED_TRACE(type);
         expect_both_parsers(wire(type), options, std::array{expected_part{"file", "data", std::nullopt, type}});
     }
-    for (const auto type : {"multipart/related; boundary=b", "multipart/related; boundary=b; type=\"text/*\"", "multipart/encrypted; boundary=b", "multipart/encrypted; boundary=b; protocol*1=\"a/b\"", "multipart/signed; boundary=b; protocol=\"a/b\"", "multipart/signed; boundary=b; micalg=a", "multipart/signed; boundary=b; protocol=\"a/b\"; micalg*=us-ascii''a%2C%2Cb"}) {
+    for (const auto type : {"multipart/report; boundary=b", "multipart/report; boundary=b; report-type*=us-ascii''message%2Fdelivery-status", "multipart/related; boundary=b", "multipart/related; boundary=b; type=\"text/*\"", "multipart/encrypted; boundary=b", "multipart/encrypted; boundary=b; protocol*1=\"a/b\"", "multipart/signed; boundary=b; protocol=\"a/b\"", "multipart/signed; boundary=b; micalg=a", "multipart/signed; boundary=b; protocol=\"a/b\"; micalg*=us-ascii''a%2C%2Cb"}) {
         SCOPED_TRACE(type);
         expect_both_fail(wire(type), options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
     }

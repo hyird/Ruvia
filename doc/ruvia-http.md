@@ -6892,7 +6892,8 @@ struct http_media_range final {
 - 所有 `multipart` 子类型的 `Content-Type` 必须带一个合法的 `boundary`。去引号并解转义后长度为 1–70 字节，字符集按 [RFC 2046 §5.1.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.1.1)，不能以空格结尾。响应头写入时即检查，不限于 `206`；`Accept` 中的媒体范围不受此要求约束（[RFC 9110 §8.3.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.3.3)）。
 - 生成 `multipart/signed` 和 `multipart/encrypted` 的 `Content-Type` 时还须提供 `protocol="类型/子类型"`；前者另须 `micalg`，多个算法写成带引号的逗号列表。`Accept` 不要求列出这些参数；匹配这两种媒体类型时，`protocol` 忽略 ASCII 大小写，`boundary` 仍区分大小写（[RFC 1847 §2](https://www.rfc-editor.org/rfc/rfc1847.html#section-2)）。
 - 生成 `multipart/related` 的 `Content-Type` 时，须用 `type` 指明根部分的媒体类型，例如 `multipart/related; boundary=B; type="text/html"`。`type` 不含媒体参数；`Accept` 可省略它（[RFC 2387 §3.1](https://www.rfc-editor.org/rfc/rfc2387.html#section-3.1)）。
-- 解析嵌套部分时，`multipart/related`、`multipart/signed` 和 `multipart/encrypted` 同样要求上述参数，支持 MIME 分段参数和引号内转义。
+- 生成 `multipart/report` 的 `Content-Type` 时，`report-type` 必须写第二部分的子类型，例如 `delivery-status`，不能写完整的 `message/delivery-status`。`Accept` 可省略它；匹配时子类型忽略 ASCII 大小写，`boundary` 仍区分大小写（[RFC 6522 §3](https://www.rfc-editor.org/rfc/rfc6522.html#section-3)）。
+- 解析嵌套部分时，`multipart/related`、`multipart/signed`、`multipart/encrypted` 和 `multipart/report` 同样要求上述参数，支持 MIME 分段参数和引号内转义。
 - **权重原语**：`parse_http_quality_value` 严格解析单项 qvalue（无首尾空白），返回千分制 `0..1000`，非法与合法零权重可区分。
 - **媒体范围原语**：`http_media_range` 暴露借用的 `type_`、`subtype_`、`quality_`（默认 1000）与 `parameter_count_`；`parse_http_media_range` 直接支持 `*/*`、`type/*`，复用有界参数解析，无需修改输入来提取权重。
 - **缺省字符集**：未声明 `charset` 的 `text/calendar`、`text/csv`、`text/vcard` 按 UTF-8 匹配（RFC 5545 §3.1.4、RFC 7111 §5.1、RFC 6350 §§3.1、10.1）。日历的 `method`（RFC 6047 §2.4）与 `component` 值按 ASCII 忽略大小写。Accept 中的每项参数约束都须匹配。

@@ -1223,6 +1223,19 @@ TEST(Ruvia, multipart_content_types_require_a_boundary_but_capability_lists_do_n
     EXPECT_FALSE(is_valid_http_response_field("Accept-Patch", "multipart/*"));
 }
 
+TEST(Ruvia, multipart_report_identifies_the_second_part_by_subtype) {
+    constexpr std::string_view report = R"(Multipart/Report; boundary=B; REPORT-TYPE="Delivery-Status")";
+    EXPECT_TRUE(is_valid_http_request_application_field("Content-Type", report));
+    EXPECT_TRUE(is_valid_http_response_field("Content-Type", "multipart/report;boundary=B;report-type=global-delivery-status"));
+    for (const auto value : {"multipart/report;boundary=B", "multipart/report;boundary=B;report-type=*", R"(multipart/report;boundary=B;report-type="message/delivery-status")", R"(multipart/report;boundary=B;report-type="")"}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("Content-Type", value)) << value;
+        EXPECT_FALSE(is_valid_http_response_field("Content-Type", value)) << value;
+    }
+    EXPECT_TRUE(is_valid_http_request_application_field("Accept", "multipart/report"));
+    EXPECT_EQ(media_quality({"multipart/*, multipart/report;report-type=delivery-status;q=0"}, report), 0);
+    EXPECT_EQ(media_quality({"multipart/report;boundary=b"}, report), 0);
+}
+
 TEST(Ruvia, security_multipart_requires_control_parameters_only_for_representations) {
     constexpr std::string_view signed_type = R"(Multipart/Signed; micalg="a,b"; boundary=B; PROTOCOL="application/example")";
     constexpr std::string_view encrypted = R"(multipart/encrypted; protocol="application\/example"; boundary=B)";

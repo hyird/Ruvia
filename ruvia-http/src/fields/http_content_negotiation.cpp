@@ -51,6 +51,7 @@ struct http_media_type_parts final {
     return http_ascii_equals_ignore_case(name, "charset") ||
         (http_ascii_equals_ignore_case(name, "type") && (parts.equals("application", "atom+xml") || parts.equals("multipart", "related"))) ||
         (http_ascii_equals_ignore_case(name, "protocol") && (parts.equals("multipart", "signed") || parts.equals("multipart", "encrypted"))) ||
+        (http_ascii_equals_ignore_case(name, "report-type") && parts.equals("multipart", "report")) ||
         ((http_ascii_equals_ignore_case(name, "method") || http_ascii_equals_ignore_case(name, "component")) && parts.equals("text", "calendar"));
 }
 
