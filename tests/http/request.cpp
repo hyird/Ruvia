@@ -331,10 +331,10 @@ TEST(Ruvia, patch_and_query_advertisements_use_distinct_response_grammars) {
     for (const auto value : {"", "text/*", "*/*", "\"text/example\"", "text/example;flag", "text/example,,text/plain", "text/example,"}) {
         EXPECT_FALSE(is_valid_http_response_field("Accept-Patch", value)) << value;
     }
-    for (const auto value : {R"("application/jsonpath", application/sql;charset="UTF-8")", R"("1example/query";profile="a,b\"c";charset=utf-8)", "text/*, */*", R"("*/*";version="2")"}) {
+    for (const auto value : {R"("application/jsonpath", application/sql;charset="UTF-8")", R"("1example/query";profile="a,b\"c";charset=utf-8)", "text/*, */*", R"("*/*";version="2")", "text/plain;query=q"}) {
         EXPECT_TRUE(is_valid_http_response_field("aCcEpT-QuErY", value)) << value;
     }
-    for (const auto value : {"", "1example/query", "*/json", "application", "text/a/b", "\" text/plain\"", "\"text/plain;charset=utf-8\"", "text/plain;flag", "text/plain;q=0.5", "text/plain;v=?1", "text/plain;Charset=utf-8", "text/plain;x=\"bad\\q\"", "(text/plain)", "?1", "text/*,,*/*", "text/*,"}) {
+    for (const auto value : {"", "1example/query", "*/json", "application", "text/a/b", "\" text/plain\"", "\"text/plain;charset=utf-8\"", "text/plain;flag", "text/plain;q=0.5", "text/plain;q=low", R"(application/sql, "text/*";charset=utf-8;q="0.5")", "text/plain;v=?1", "text/plain;Charset=utf-8", "text/plain;x=\"bad\\q\"", "(text/plain)", "?1", "text/*,,*/*", "text/*,"}) {
         EXPECT_FALSE(is_valid_http_response_field("Accept-Query", value)) << value;
     }
 }

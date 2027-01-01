@@ -137,7 +137,8 @@ bool http_sf_parser::parameters() noexcept {
             if (key.empty() || ++count > max_parameters_) {
                 return false;
             }
-        } else if (!keys.add(key)) {
+        } else if (!keys.add(key) || (mode_ == mode::generate_text_list && key == "q")) {
+            // Accept-Query maps media parameters only, never Accept weights (RFC 10008 §3, RFC 9110 §12.5.1).
             return false;
         }
         if (consume('=')) {

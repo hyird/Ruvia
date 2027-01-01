@@ -61,6 +61,9 @@ public:
         if (count_ < 2) {
             return true;
         }
+        if (count_ == 2) {
+            return keys_[0].text() != keys_[1].text();
+        }
         const auto active = std::span(keys_).first(count_);
         std::ranges::sort(active, {}, &key_ref::text);
         return std::ranges::adjacent_find(active, {}, &key_ref::text) == active.end();
