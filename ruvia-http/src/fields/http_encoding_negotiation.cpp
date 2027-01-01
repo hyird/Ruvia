@@ -38,10 +38,9 @@ enum class coding_goal { best_offer,
 
 // Keep one wildcard for the whole set. A later explicit weight, even zero,
 // takes precedence over it regardless of field order or spelling.
-[[nodiscard]] int request_encoding_weights(const http_request& request, std::span<coding_preference> preferences, coding_goal goal) noexcept {
+[[nodiscard]] int request_encoding_weights(const http_request& request, std::span<coding_preference>& preferences, coding_goal goal) noexcept {
     int wildcard = -1;
     bool quoted = false;
-    auto unresolved = preferences.size();
     (void)detail::http_request_access::visit_known_headers(request, detail::http_field_kind::accept_encoding, [&](std::string_view value) noexcept {
         return detail::visit_accept_tokens(value, quoted, [&](std::string_view token, std::string_view suffix) noexcept {
             if (token == "*") {
@@ -54,15 +53,16 @@ enum class coding_goal { best_offer,
                 if (!http_ascii_equals_ignore_case(preference.token_, token)) {
                     continue;
                 }
-                if (goal == coding_goal::accept_stack) {
-                    // Stack tokens are unique. Any explicit positive weight is final.
-                    if (preference.explicit_quality_ > 0) {
-                        return true;
-                    }
-                    preference.explicit_quality_ = detail::http_weight_parameter(suffix);
-                    return preference.explicit_quality_ == 0 || --unresolved != 0;
-                }
                 merge_encoding_weight(preference.explicit_quality_, suffix);
+                if (goal == coding_goal::accept_stack) {
+                    // Unique stack tokens have no tie order. Retire confirmed
+                    // matches; a later line can still override an explicit zero.
+                    if (preference.explicit_quality_ > 0) {
+                        preference = preferences.back();
+                        preferences = preferences.first(preferences.size() - 1);
+                    }
+                    return !preferences.empty();
+                }
                 if (preference.explicit_quality_ == 1000) {
                     // Only earlier offers can win a tie with this explicit maximum.
                     preferences = preferences.first(i);
@@ -84,16 +84,17 @@ std::optional<std::string_view> negotiate_request_encoding(const http_request& r
     detail::offer_selection selection;
     while (!offers.empty() && selection.quality_ < 1000) {
         std::array<coding_preference, detail::offer_batch_size> preferences;
-        const auto batch = std::span(preferences).first((std::min)(preferences.size(), offers.size()));
-        for (std::size_t i = 0; i < batch.size(); ++i) {
-            batch[i].token_ = canonical_coding(offers[i]);
+        const auto count = (std::min)(preferences.size(), offers.size());
+        for (std::size_t i = 0; i < count; ++i) {
+            preferences[i].token_ = canonical_coding(offers[i]);
         }
-        const auto wildcard = request_encoding_weights(request, batch, coding_goal::best_offer);
-        for (std::size_t i = 0; i < batch.size(); ++i) {
-            const http_accepted_encoding_quality quality{batch[i].explicit_quality_, wildcard};
-            selection.consider(offers[i], quality.quality(http_ascii_equals_ignore_case(batch[i].token_, "identity")));
+        auto pending = std::span(preferences).first(count);
+        const auto wildcard = request_encoding_weights(request, pending, coding_goal::best_offer);
+        for (std::size_t i = 0; i < count && selection.quality_ < 1000; ++i) {
+            const http_accepted_encoding_quality quality{preferences[i].explicit_quality_, wildcard};
+            selection.consider(offers[i], quality.quality(http_ascii_equals_ignore_case(preferences[i].token_, "identity")));
         }
-        offers = offers.subspan(batch.size());
+        offers = offers.subspan(count);
     }
     return selection.best_;
 }
@@ -208,13 +209,10 @@ http_response_content_coding_status evaluate_http_response_content_coding(const 
     if (!accepted || (!has_coding && !selection.identity_accepted())) {
         return http_response_content_coding_status::not_acceptable;
     }
-    if (const auto values = extensions.mutable_view(); !values.empty()) {
-        const int wildcard_quality = request_encoding_weights(*request, values, coding_goal::accept_stack);
-        for (const auto& extension : values) {
-            const http_accepted_encoding_quality quality{.explicit_quality_ = extension.explicit_quality_, .wildcard_quality_ = wildcard_quality};
-            if (!quality.accepts()) {
-                return http_response_content_coding_status::not_acceptable;
-            }
+    if (auto pending = extensions.mutable_view(); !pending.empty()) {
+        const int wildcard = request_encoding_weights(*request, pending, coding_goal::accept_stack);
+        if (!pending.empty() && (wildcard <= 0 || std::ranges::find(pending, 0, &coding_preference::explicit_quality_) != pending.end())) {
+            return http_response_content_coding_status::not_acceptable;
         }
     }
     return http_response_content_coding_status::accepted;
