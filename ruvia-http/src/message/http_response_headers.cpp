@@ -206,7 +206,6 @@ template <typename headers_type>
         });
         return std::ranges::adjacent_find(names, http_ascii_equals_ignore_case) == names.end();
     };
-    bool found = false;
     bool quoted = false;
     bool generated_empty = false;
     std::size_t lines = 0;
@@ -236,7 +235,7 @@ template <typename headers_type>
                     return false;
                 }
                 parameters.clear();
-                found = true;
+                require_challenge = false;
                 if (size == member.size()) {
                     return true;
                 }
@@ -259,10 +258,9 @@ template <typename headers_type>
             return false;
         }
     }
-    if (generated_empty) {
-        return !require_challenge && lines == 1;
-    }
-    return found && !quoted && unique_parameters();
+    // Received empty members do not count (§5.6.1.2). Only a locally
+    // generated empty list must occupy the entire field by itself.
+    return !require_challenge && (!generated_empty || lines == 1) && !quoted && unique_parameters();
 }
 
 }  // namespace

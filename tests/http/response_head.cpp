@@ -946,6 +946,18 @@ TEST(Ruvia, optional_response_challenges_preserve_lists_and_check_generated_para
     EXPECT_THROW((void)emit_buffered(forwarded), std::invalid_argument);
 }
 
+TEST(Ruvia, forwarded_empty_challenge_lists_are_optional_only_outside_401) {
+    http_response response;
+    const std::array received{http_header_view{"WWW-Authenticate", ""}, http_header_view{"WWW-Authenticate", ", ,"}};
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(response, received));
+    EXPECT_NE(emit_buffered(response).find("WWW-Authenticate: \r\nWWW-Authenticate: , ,\r\n"), std::string::npos);
+
+    response.status(http_status::unauthorized);
+    EXPECT_THROW((void)emit_buffered(response), std::invalid_argument);
+    response.header("WWW-Authenticate", "Basic", http_response_header_mode::append);
+    EXPECT_NE(emit_buffered(response).find("WWW-Authenticate: Basic\r\n"), std::string::npos);
+}
+
 TEST(Ruvia, received_challenge_parameters_span_lines_but_not_token68) {
     http_response response;
     response.status(http_status::unauthorized);
