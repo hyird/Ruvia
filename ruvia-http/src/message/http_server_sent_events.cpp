@@ -481,19 +481,6 @@ void sse_parser::discard_pending(codec_state next) noexcept {
 }
 
 void append_sse_message(std::string& output, const sse_message& message) {
-    if (!message.event_.empty()) {
-        validate_sse_field(message.event_.view(), sse_field::event);
-    }
-    if (message.id_.has_value()) {
-        validate_sse_field(message.id_->view(), sse_field::id);
-    }
-    if (message.retry_.has_value() && message.retry_->count() < 0) {
-        throw std::invalid_argument("SSE retry delay must not be negative");
-    }
-    const auto data_size = message.data_ ? validate_sse_field(message.data_->view(), sse_field::data) : sse_field_size{};
-
-    std::array<char, max_decimal_size> retry_buffer{};
-    std::string_view retry_digits{};
     std::size_t total_size = 1U;
     const auto add_size = [&output, &total_size](std::size_t bytes) {
         if (bytes > output.max_size() - total_size) {
@@ -502,21 +489,30 @@ void append_sse_message(std::string& output, const sse_message& message) {
         total_size += bytes;
     };
     if (!message.event_.empty()) {
+        validate_sse_field(message.event_.view(), sse_field::event);
         add_size(8U);  // "event: " and LF
         add_size(message.event_.size());
     }
-    if (message.id_.has_value()) {
+    if (message.id_) {
+        validate_sse_field(message.id_->view(), sse_field::id);
         add_size(message.id_->empty() ? 4U : 5U);
         add_size(message.id_->size());
     }
-    if (message.retry_.has_value()) {
+    std::array<char, max_decimal_size> retry_buffer;
+    std::string_view retry_digits;
+    if (message.retry_) {
+        if (message.retry_->count() < 0) {
+            throw std::invalid_argument("SSE retry delay must not be negative");
+        }
         retry_digits = format_decimal(retry_buffer, static_cast<std::uint64_t>(message.retry_->count()));
         add_size(8U + retry_digits.size());
     }
 
+    const auto payload = message.data_ ? message.data_->view() : std::string_view{};
+    const auto data_size = message.data_ ? validate_sse_field(payload, sse_field::data) : sse_field_size{};
     const detail::http_append_text_source event(message.event_.view(), output);
     const detail::http_append_text_source id(message.id_ ? message.id_->view() : std::string_view{}, output);
-    const detail::http_append_text_source data(message.data_ ? message.data_->view() : std::string_view{}, output);
+    const detail::http_append_text_source data(payload, output);
     const auto original_size = output.size();
     reserve_sse_frame(output, data_size, 7U, total_size);
     try {
