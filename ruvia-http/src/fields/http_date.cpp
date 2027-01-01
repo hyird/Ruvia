@@ -156,7 +156,7 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
 }
 
 [[nodiscard]] bool parse_clock(std::string_view clock, int& hour, int& minute, int& second) noexcept {
-    return clock[2] == ':' && clock[5] == ':' && detail::parse_fixed_digits(clock, 0, 2, hour) && detail::parse_fixed_digits(clock, 3, 2, minute) && detail::parse_fixed_digits(clock, 6, 2, second);
+    return clock[2] == ':' && detail::parse_fixed_digits(clock, 0, 2, hour) && detail::parse_fixed_digits(clock, 3, 2, minute) && (clock.size() == 5 || (clock[5] == ':' && detail::parse_fixed_digits(clock, 6, 2, second)));
 }
 
 [[nodiscard]] std::optional<detail::parsed_http_date> parse_asctime_date(std::string_view value, bool ignore_case) noexcept {
@@ -195,7 +195,7 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     auto month_text = date.substr(day_digits, date.size() - day_digits - year_digits);
     if (!short_year_form && is_http_ows_char(month_text.front()) && is_http_ows_char(month_text.back())) {
         month_text = month_text.size() == 5 ? month_text.substr(1, 3) : http_trim_ows(month_text);
-    } else if (!name.empty() && month_text.front() == '-' && month_text.back() == '-') {
+    } else if (clock.size() == 8 && !name.empty() && month_text.front() == '-' && month_text.back() == '-') {
         month_text = month_text.substr(1, month_text.size() - 2);
     } else {
         return std::nullopt;
@@ -299,7 +299,7 @@ std::string_view detail::format_http_date_header_line(std::array<char, http_date
 std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::string_view value, std::optional<std::time_t> rfc850_reference, http_date_case casing) noexcept {
     const bool ignore_case = casing == http_date_case::ascii_insensitive;
     value = http_trim_ows(value);
-    if (value.size() < 21 || value.size() > 37) {
+    if (value.size() < 18 || value.size() > 37) {  // "6 Nov 1994 08:49UT"
         return std::nullopt;
     }
     // A forwarded Internet Message Format date may omit the weekday and comma together.
@@ -311,7 +311,7 @@ std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::stri
         }
         name = http_trim_ows(value.substr(0, comma));
         value.remove_prefix(comma + 1);
-        if (name.empty() || value.size() < 19) {
+        if (name.empty() || value.size() < 18) {
             return std::nullopt;
         }
     }
@@ -326,12 +326,16 @@ std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::stri
     } else {
         return std::nullopt;
     }
-    // Isolate the clock before measuring the date: extra SP/HTAB must not change the year width.
+    // RFC 5322 §3.3 allows forwarded mail dates to omit seconds.
     const auto body = http_trim_ows(value);
-    if (body.size() < 17 || !is_http_ows_char(body[body.size() - 9])) {
+    if (body.size() < 14) {
         return std::nullopt;
     }
-    return parse_zoned_date(name, http_trim_ows(body.substr(0, body.size() - 9)), body.substr(body.size() - 8), ignore_case, rfc850_reference);
+    const auto width = body[body.size() - 6] == ':' ? 8U : 5U;
+    if (!is_http_ows_char(body[body.size() - width - 1])) {
+        return std::nullopt;
+    }
+    return parse_zoned_date(name, http_trim_ows(body.substr(0, body.size() - width - 1)), body.substr(body.size() - width), ignore_case, rfc850_reference);
 }
 
 std::string_view detail::limit_http_last_modified(std::string_view modified, std::string_view date) noexcept {

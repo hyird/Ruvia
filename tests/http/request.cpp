@@ -1974,6 +1974,14 @@ TEST(Ruvia, http_date_formatting_parsing_and_boundaries) {
     for (const auto wire : {"Sun Nov 6 08:49:37                1994", "Sun Nov 006 08:49:37 1994", "Sun Nov  608:49:37 1994", "Sun Nov 6 08:49:37\r\n 1994", "Sun Nov 6 08:49:37 1994 GMT"}) {
         EXPECT_FALSE(parse_http_date(wire)) << wire;
     }
+    for (const auto wire : {"6 Nov 1994 08:49UT", "Sun,6 Nov 1994 08:49UT", "Sun, 06 Nov 1994 08:49 GMT", "06 Nov 1994 08:49\t+0000"}) {
+        EXPECT_EQ(parse_http_date(wire), std::time_t{784111740}) << wire;
+        EXPECT_FALSE(is_valid_http_response_field("Date", wire)) << wire;
+        EXPECT_FALSE(is_valid_http_request_application_field("If-Modified-Since", wire)) << wire;
+    }
+    for (const auto wire : {"Sun, 06 Nov 1994 08:49:", "Sun, 06 Nov 1994 08:49: GMT", "Sun, 06 Nov 1994 08:49+0000", "Sun, 06 Nov 1994 08:60 GMT", "Sunday, 06-Nov-94 08:49 GMT", "Sun Nov 6 08:49 1994"}) {
+        EXPECT_FALSE(parse_http_date(wire, std::time_t{784111777})) << wire;
+    }
     for (const auto wire : {"6 Nov 1994 08:49:37UT", "06 Nov 1994 08:49:37 GMT", "6\tNov 1994 08:49:37 +0000"}) {
         EXPECT_EQ(parse_http_date(wire), std::time_t{784111777}) << wire;
         EXPECT_FALSE(is_valid_http_response_field("Date", wire)) << wire;
