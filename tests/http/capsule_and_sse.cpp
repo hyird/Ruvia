@@ -829,6 +829,15 @@ TEST(Ruvia, sse_long_fields_preserve_line_boundaries_and_malformed_subparts) {
     }
 }
 
+TEST(Ruvia, sse_utf8_repair_preserves_valid_spans_across_line_and_chunk_boundaries) {
+    constexpr auto wire = "data:x\r\ndata:123456789abcdef\xf0\x9f\x92-\xff-middle-\xe2\x82-end\r\n\r\n"sv;
+    const std::vector<parsed_event> expected{{"message", "x\n123456789abcdef\xef\xbf\xbd-\xef\xbf\xbd-middle-\xef\xbf\xbd-end", ""}};
+    for (std::size_t split = 0; split <= wire.size(); ++split) {
+        EXPECT_EQ(parse_stream({wire.substr(0, split), wire.substr(split)}), expected) << split;
+    }
+    EXPECT_EQ(format_sse_message({.data_ = "a\r\n\xc3\xa9\n1234567890"}), "data: a\ndata: \xc3\xa9\ndata: 1234567890\n\n");
+}
+
 TEST(Ruvia, sse_replacement_event_type_reuses_the_previous_type_budget) {
     constexpr auto wire = "data:x\r\nevent:old\r\nevent:new\r\n\r\n"sv;
     for (std::size_t split = 0; split <= wire.size(); ++split) {

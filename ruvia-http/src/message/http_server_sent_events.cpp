@@ -41,13 +41,13 @@ struct sse_field_size final {
 
 struct sse_prefix final {
     std::size_t size_;
-    bool non_ascii_;
+    std::size_t utf8_start_;
 };
 
 // Only CR, LF and (for id) NUL can end a run. Only high bytes before
 // that delimiter belong to this value and require UTF-8 validation.
 [[nodiscard]] sse_prefix scan_sse_value(std::string_view input, char extra) noexcept {
-    unsigned seen = 0;
+    auto utf8_start = std::string_view::npos;
     std::size_t index = 0;
 #if defined(__SSE2__) || defined(_M_X64)
     while (input.size() - index >= 16) {
@@ -58,11 +58,14 @@ struct sse_prefix final {
         const auto other = _mm_cmpeq_epi8(bytes, _mm_set1_epi8(extra));
         const auto stop = static_cast<unsigned>(_mm_movemask_epi8(_mm_or_si128(_mm_or_si128(cr, lf), other)));
         const auto non_ascii = static_cast<unsigned>(_mm_movemask_epi8(bytes));
-        if (stop != 0) {
-            const auto count = std::countr_zero(stop);
-            return {index + static_cast<std::size_t>(count), seen != 0 || (non_ascii & ((1U << count) - 1)) != 0};
+        // Bits through the first (ASCII) delimiter, or all bits if none.
+        const auto through_stop = stop ^ (stop - 1U);
+        if (utf8_start == std::string_view::npos && (non_ascii & through_stop) != 0) {
+            utf8_start = index + static_cast<std::size_t>(std::countr_zero(non_ascii));
         }
-        seen |= non_ascii;
+        if (stop != 0) {
+            return {index + static_cast<std::size_t>(std::countr_zero(stop)), utf8_start};
+        }
         index += sizeof(bytes);
     }
 #endif
@@ -71,9 +74,11 @@ struct sse_prefix final {
         if (byte == '\r' || byte == '\n' || byte == extra) {
             break;
         }
-        seen |= static_cast<unsigned char>(byte) & 0x80U;
+        if (utf8_start == std::string_view::npos && static_cast<unsigned char>(byte) >= 0x80) {
+            utf8_start = index;
+        }
     }
-    return {index, seen != 0};
+    return {index, utf8_start};
 }
 
 // CR, LF and CRLF separate data lines but are not part of their values.
@@ -82,7 +87,7 @@ sse_field_size validate_sse_field(std::string_view value, sse_field field) {
     for (std::size_t index = 0; index < value.size();) {
         const auto rest = value.substr(index);
         const auto line = scan_sse_value(rest, field == sse_field::id ? '\0' : '\n');
-        if (line.non_ascii_ && !is_valid_utf8(rest.substr(0, line.size_))) {
+        if (line.utf8_start_ != std::string_view::npos && !is_valid_utf8(rest.substr(line.utf8_start_, line.size_ - line.utf8_start_))) {
             throw std::invalid_argument("SSE fields must be valid UTF-8");
         }
         if (field == sse_field::comment && line.size_ != 0) {
@@ -161,7 +166,8 @@ constexpr std::string_view sse_default_event_type = "message";
 // matches decoding the stream first.
 [[nodiscard]] bool replace_ill_formed_utf8(std::string& value, std::size_t growth_left, std::size_t start) {
     const auto bytes = std::string_view(value).substr(start);
-    std::optional<std::string> repaired;
+    std::string repaired;
+    std::size_t first = 0;
     std::size_t copy_start = 0;
     // Scan a valid event in blocks. After the first error, repair scalar by
     // scalar so a long run of invalid bytes never restarts block validation.
@@ -176,25 +182,25 @@ constexpr std::string_view sse_default_event_type = "message";
             return false;
         }
         growth_left -= growth;
-        if (growth == 0 && !repaired) {
+        if (growth == 0 && repaired.empty()) {
             std::memcpy(value.data() + start + index, sse_replacement_character.data(), sse_replacement_character.size());
         } else {
-            if (!repaired) {
-                repaired.emplace();
-                repaired->reserve(bytes.size() + growth);
+            if (repaired.empty()) {
+                first = index;
+            } else {
+                repaired.append(bytes.substr(copy_start, index - copy_start));
             }
-            repaired->append(bytes.substr(copy_start, index - copy_start));
-            repaired->append(sse_replacement_character);
+            repaired.append(sse_replacement_character);
             copy_start = index + sequence.length_;
         }
         index += sequence.length_;
     }
-    if (repaired) {
-        repaired->append(bytes.substr(copy_start));
-        if (start == 0) {
-            value.swap(*repaired);
+    // Stage only the span between the first expansion and the last error.
+    if (!repaired.empty()) {
+        if (start + first == 0 && copy_start == bytes.size()) {
+            value.swap(repaired);
         } else {
-            value.replace(start, bytes.size(), *repaired);
+            value.replace(start + first, copy_start - first, repaired);
         }
     }
     return true;
@@ -322,8 +328,8 @@ sse_parse_result sse_parser::parse(std::string_view input) & try {
             }
             if (prefix.size_ != 0) {
                 auto& target = field_value();
-                if (prefix.non_ascii_ && utf8_start_ == std::string::npos) {
-                    utf8_start_ = target.size();
+                if (prefix.utf8_start_ != std::string::npos && utf8_start_ == std::string::npos) {
+                    utf8_start_ = target.size() + prefix.utf8_start_;
                 }
                 target.append(rest.data(), prefix.size_);
             }
