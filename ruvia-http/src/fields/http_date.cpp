@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "fields/http_date_parts.h"
+#include "fields/http_field_text.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/detail/parsed_http_date.h"
@@ -148,11 +149,12 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
 }
 
 [[nodiscard]] std::optional<detail::parsed_http_date> parse_asctime_date(std::string_view value, bool ignore_case) noexcept {
-    auto rest = http_trim_ows(value.substr(4));
+    auto rest = value.substr(4);
+    detail::skip_http_ows(rest);
     const auto next = [&rest]() noexcept {
-        const auto end = rest.find_first_of(" \t");
-        const auto token = rest.substr(0, end);
-        rest = http_trim_ows(rest.substr(token.size()));
+        const auto token = rest.substr(0, rest.find_first_of(" \t"));
+        rest.remove_prefix(token.size());
+        detail::skip_http_ows(rest);
         return token;
     };
     const auto month = detail::http_month_number(next(), ignore_case);
@@ -322,10 +324,14 @@ std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::stri
         value.remove_suffix(3);
     } else if (http_date_text_equals(zone.substr(1), "UT", ignore_case)) {
         value.remove_suffix(2);
-    } else if (is_http_ows_char(value[value.size() - 6]) && (value.ends_with("+0000") || value.ends_with("-0000"))) {
-        value.remove_suffix(5);
     } else {
-        return std::nullopt;
+        // Also accept RFC 3339-style zero offsets on receipt, never local time.
+        const auto zero = zone == ":00" ? std::string_view{"00:00"} : std::string_view{"0000"};
+        const auto sign = value.size() - zero.size() - 1;
+        if (!is_http_ows_char(value[sign - 1]) || (value[sign] != '+' && value[sign] != '-') || !value.ends_with(zero)) {
+            return std::nullopt;
+        }
+        value = value.substr(0, sign);
     }
     // RFC 5322 §3.3 allows forwarded mail dates to omit seconds.
     const auto body = http_trim_ows(value);
