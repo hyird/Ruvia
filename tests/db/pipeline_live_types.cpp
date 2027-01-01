@@ -152,7 +152,8 @@ TEST(Ruvia, db_postgresql_live_prepared_temporal_intervals_and_infinities) {
         }
         const auto out_d = co_await db.query("SELECT DATE '0002-12-31 BC' AS past, DATE '10000-01-01' AS fut, DATE '65537-01-02' AS beyond");
         EXPECT_TRUE(out_d.front().at("past").as<civil_date>() == (year{-1} / 12 / 31) && out_d.front().at("fut").as<civil_date>() == (year{10000} / 1 / 1) && out_d.front().at("beyond").raw_text() == "65537-01-02");
-        EXPECT_EQ(out_d.front().at("past").try_as<std::string>().error().code(), conversion_error::code_type::out_of_range);
+        const auto past_text = out_d.front().at("past").try_as<std::string>();
+        EXPECT_TRUE(!past_text && past_text.error().code() == conversion_error::code_type::out_of_range);
 
         (void)co_await db.execute("SET TIME ZONE 'UTC'");
         constexpr std::string_view wide_sql = "SELECT $1::timestamptz AS stamp";

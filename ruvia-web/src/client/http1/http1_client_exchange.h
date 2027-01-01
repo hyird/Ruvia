@@ -54,7 +54,7 @@ private:
     [[nodiscard]] task<void> write_immediate(std::span<const asio::const_buffer> parts, http1_client_response_parser& parser, bool& completed, std::exception_ptr& failure);
     [[nodiscard]] task<void> write_upload(http_client_response_state& state_value, http1_request_content_writer writer, http1_client_response_parser& parser, std::exception_ptr& failure);
     [[nodiscard]] task<void> write(std::span<const asio::const_buffer> parts);
-    void restart_inactivity() noexcept;
+    void restart_inactivity();
     void stop_inactivity() noexcept;
     [[nodiscard]] task<client_transport_result> read_append(http_io_buffer& target, std::size_t max_bytes, bool apply_read_inactivity = true);
 

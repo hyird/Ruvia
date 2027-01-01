@@ -373,12 +373,13 @@ void throw_if_redis_transaction_reply_error(const redis_value& value, std::size_
 [[nodiscard]] std::int64_t decode_redis_integer(redis_value&& value);
 [[nodiscard]] std::int64_t decode_redis_counter_text(redis_value&& value);
 [[nodiscard]] bool decode_redis_integer_bool(redis_value&& value);
-// Accept only the OK / PONG status reply, compared case-insensitively.
+// Accept only the exact OK / PONG simple string.
 void decode_redis_ok(redis_value&& value);
 void decode_redis_pong(redis_value&& value);
 [[nodiscard]] std::vector<bool> decode_redis_bool_array(redis_value&& value);
 // Every element must be a string; a nil element is a protocol error.
 [[nodiscard]] std::vector<std::string> decode_redis_string_array(redis_value&& value);
+[[nodiscard]] std::vector<std::string> decode_redis_string_set(redis_value&& value);
 [[nodiscard]] std::vector<std::optional<std::string>> decode_redis_optional_string_array(redis_value&& value);
 [[nodiscard]] std::vector<redis_scored_value> decode_redis_scored_array(redis_value&& value);
 [[nodiscard]] redis_scan_result decode_redis_scan_result(redis_value&& value);

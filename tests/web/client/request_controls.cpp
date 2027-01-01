@@ -804,6 +804,16 @@ TEST(Ruvia, http1_client_informational_callbacks_backpressure_failure_and_cancel
     }
 }
 
+TEST(Ruvia, http1_client_response_failure_reaches_upload_waiting_for_continue) {
+    const auto observed = run_exchange("HTTP/1.1 200 OK\r\nContent-Length: invalid\r\n\r\n", [](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
+        auto exchange = unwrap_client(co_await client.executor().post("/continue").upload({.content_length_ = 3, .expectation_ = ruvia::http_client_request_expectation::continue_, .continue_timeout_ = 10s}));
+        const auto protocol_error = ruvia::make_error_code(ruvia::http_client_errc::protocol_error);
+        EXPECT_EQ(co_await client_error_code(exchange.body().write("abc")), protocol_error);
+        EXPECT_EQ(co_await client_error_code(exchange.response()), protocol_error);
+    });
+    EXPECT_TRUE(observed.payload_.empty());
+}
+
 TEST(Ruvia, http1_client_closing_informational_head_stops_upload_before_callback_returns) {
     for (const auto interim : {"HTTP/1.1 103 Early Hints\r\nConnection: close\r\n\r\n", "HTTP/1.0 103 Early Hints\r\nTransfer-Encoding: chunked\r\n\r\n"}) {
         run_exchange(interim + http_ok("unexpected"), [](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {

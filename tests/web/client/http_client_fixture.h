@@ -37,6 +37,7 @@
 #include "ruvia/task_group.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
+#include "ruvia/worker_timer.h"
 #include "worker_task_fixture.h"
 
 // Shared by the HTTP client suites.
@@ -186,7 +187,7 @@ class scripted_head_peer final {
 public:
     scripted_head_peer(asio::io_context& io, const worker_ref& worker, std::vector<std::string> heads) :
         acceptor_(io, {asio::ip::tcp::v4(), std::uint16_t{0}}),
-        deadline_(io),
+        socket_(io),
         done_(worker),
         heads_(std::move(heads)) {
         requests_.reserve(heads_.size());
@@ -204,16 +205,15 @@ public:
     }
 
     void start() {
-        deadline_.expires_after(std::chrono::seconds(5));
-        deadline_.async_wait([this](const std::error_code& error) {
-            if (!error) {
+        if (!deadline_.schedule(done_.worker(), std::chrono::steady_clock::now() + std::chrono::seconds(5), [this](worker_timer_status outcome) noexcept {
+            if (outcome == worker_timer_status::expired) {
                 stop();
             }
-        });
+        })) {
+            throw std::runtime_error("scripted peer worker is stopping");
+        }
         asio::co_spawn(acceptor_.get_executor(), serve(), [this](std::exception_ptr failure) {
-            if (!stopped_) {
-                failure_ = std::move(failure);
-            }
+            failure_ = std::move(failure);
             complete_ = true;
             deadline_.cancel();
             done_.notify();
@@ -221,9 +221,9 @@ public:
     }
 
     void stop() noexcept {
-        stopped_ = true;
         std::error_code ignored;
         acceptor_.close(ignored);
+        socket_.close(ignored);
     }
 
     [[nodiscard]] task<void> wait() {
@@ -240,19 +240,20 @@ public:
 private:
     asio::awaitable<void> serve() {
         for (const auto& head : heads_) {
-            auto socket = co_await acceptor_.async_accept(asio::use_awaitable);
+            co_await acceptor_.async_accept(socket_, asio::use_awaitable);
             auto& request = requests_.emplace_back();
-            co_await asio::async_read_until(socket, asio::dynamic_buffer(request), "\r\n\r\n", asio::use_awaitable);
-            co_await asio::async_write(socket, asio::buffer(head), asio::use_awaitable);
+            co_await asio::async_read_until(socket_, asio::dynamic_buffer(request), "\r\n\r\n", asio::use_awaitable);
+            co_await asio::async_write(socket_, asio::buffer(head), asio::use_awaitable);
+            socket_.close();
         }
     }
 
     asio::ip::tcp::acceptor acceptor_;
-    asio::steady_timer deadline_;
+    asio::ip::tcp::socket socket_;
+    worker_timer_registration deadline_;
     worker_signal done_;
     std::vector<std::string> heads_;
     std::exception_ptr failure_;
-    bool stopped_{false};
     bool complete_{false};
 };
 
@@ -266,7 +267,6 @@ public:
     scripted_origin(asio::io_context& io, const ruvia::worker_ref& worker_value) :
         io_(io),
         acceptor_(io, {asio::ip::make_address("127.0.0.1"), 0}),
-        guard_(io),
         gate_(io),
         progress_(worker_value) {
         gate_.expires_at(asio::steady_timer::time_point::max());
@@ -284,13 +284,13 @@ public:
     }
 
     void start(asio::awaitable<void> script) {
-        guard_.expires_after(std::chrono::seconds(10));
-        guard_.async_wait([this](const std::error_code& error) {
-            if (error || finished_) {
-                return;
+        if (!guard_.schedule(progress_.worker(), std::chrono::steady_clock::now() + std::chrono::seconds(10), [this](worker_timer_status outcome) noexcept {
+            if (outcome == worker_timer_status::expired) {
+                close_all();
             }
-            close_all();
-        });
+        })) {
+            throw std::runtime_error("scripted origin worker is stopping");
+        }
         asio::co_spawn(io_, std::move(script), [this](std::exception_ptr failure) {
             failure_ = std::move(failure);
             finished_ = true;
@@ -375,7 +375,7 @@ public:
 private:
     asio::io_context& io_;
     asio::ip::tcp::acceptor acceptor_;
-    asio::steady_timer guard_;
+    worker_timer_registration guard_;
     asio::steady_timer gate_;
     ruvia::worker_signal progress_;
     std::vector<asio::ip::tcp::socket::lowest_layer_type*> sockets_{};
@@ -456,7 +456,14 @@ inline void run_with_head_peer(
                 failure = std::current_exception();
                 peer.stop();
             }
-            co_await client.shutdown();
+            try {
+                co_await client.shutdown();
+            } catch (...) {
+                if (!failure) {
+                    failure = std::current_exception();
+                }
+                peer.stop();
+            }
             try {
                 co_await peer.wait();
             } catch (...) {
@@ -492,11 +499,6 @@ inline void run_scripted(
                    script_fn_type& s_fn, config_fn_type& cfg_fn, client_fn_type& c_fn,
                    ruvia::http_client_worker_config wcfg) -> ruvia::task<void> {
             http_client_pool_test::scripted_origin origin(io_ref, worker_ref_val);
-            if constexpr (std::is_invocable_v<script_fn_type&, asio::io_context&, http_client_pool_test::scripted_origin&>) {
-                origin.start(s_fn(io_ref, origin));
-            } else {
-                origin.start(s_fn(origin));
-            }
             const auto url = origin.url();
             ruvia::http_client_config config{.base_url_ = url, .request_timeout_ = std::chrono::seconds(3)};
             std::string custom_url;
@@ -509,6 +511,11 @@ inline void run_scripted(
             }
             ruvia::http_client client(loop_ref, config, std::move(wcfg));
             ruvia::task_group requests(worker_ref_val);
+            if constexpr (std::is_invocable_v<script_fn_type&, asio::io_context&, http_client_pool_test::scripted_origin&>) {
+                origin.start(s_fn(io_ref, origin));
+            } else {
+                origin.start(s_fn(origin));
+            }
             std::exception_ptr failure;
             try {
                 if constexpr (std::is_invocable_v<client_fn_type&, ruvia::http_client&, http_client_pool_test::scripted_origin&, const ruvia::worker_ref&>) {
@@ -521,8 +528,6 @@ inline void run_scripted(
                     co_await c_fn(client, origin, requests);
                 } else if constexpr (std::is_invocable_v<client_fn_type&, ruvia::http_client&, http_client_pool_test::scripted_origin&, asio::io_context&, const ruvia::worker_ref&>) {
                     co_await c_fn(client, origin, io_ref, worker_ref_val);
-                } else if constexpr (std::is_invocable_v<client_fn_type&, ruvia::http_client&, http_client_pool_test::scripted_origin&, const ruvia::worker_ref&>) {
-                    co_await c_fn(client, origin, worker_ref_val);
                 } else if constexpr (std::is_invocable_v<client_fn_type&, ruvia::http_client&, http_client_pool_test::scripted_origin&>) {
                     co_await c_fn(client, origin);
                 } else if constexpr (std::is_invocable_v<client_fn_type&, ruvia::http_client&, const ruvia::worker_ref&>) {
@@ -535,7 +540,14 @@ inline void run_scripted(
                 origin.release();
             }
             origin.stop_accepting();
-            co_await client.shutdown();
+            try {
+                co_await client.shutdown();
+            } catch (...) {
+                if (!failure) {
+                    failure = std::current_exception();
+                }
+                origin.close_all();
+            }
             try {
                 co_await requests.join();
             } catch (...) {

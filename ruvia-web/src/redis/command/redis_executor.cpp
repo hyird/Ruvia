@@ -839,9 +839,6 @@ auto redis_command_set<surface_type>::raw(command_surface& self, detail::redis_o
     } else if constexpr (std::same_as<surface_type, redis_watch_session>) {
         auto& session = self.require_session();
         return detail::watched_session_scope(session).attach(detail::run_redis_watched_session_raw(session, std::move(command)));
-    } else if constexpr (std::same_as<surface_type, redis_watch_queue>) {
-        self.require_ready();
-        return self.append_owned(std::move(command), {.result_type_key_ = type_key<redis_value>()});
     } else {
         self.require_ready();
         return self.append_owned(std::move(command), {.result_type_key_ = type_key<redis_value>()});
@@ -915,14 +912,14 @@ RUVIA_DETAIL_REDIS_TYPED(std::int64_t, sadd, (std::string_view key, std::string_
 RUVIA_DETAIL_REDIS_TYPED(std::int64_t, sadd, (std::string_view key, std::span<const std::string_view> members), detail::decode_redis_integer, detail::redis_command_with_key_fields("SADD", key, members))
 RUVIA_DETAIL_REDIS_TYPED(std::int64_t, srem, (std::string_view key, std::string_view member), detail::decode_redis_integer, detail::make_owned_redis_command({"SREM", key, member}))
 RUVIA_DETAIL_REDIS_TYPED(std::int64_t, srem, (std::string_view key, std::span<const std::string_view> members), detail::decode_redis_integer, detail::redis_command_with_key_fields("SREM", key, members))
-RUVIA_DETAIL_REDIS_TYPED(std::vector<std::string>, smembers, (std::string_view key), detail::decode_redis_string_array, detail::make_owned_redis_command({"SMEMBERS", key}))
+RUVIA_DETAIL_REDIS_TYPED(std::vector<std::string>, smembers, (std::string_view key), detail::decode_redis_string_set, detail::make_owned_redis_command({"SMEMBERS", key}))
 RUVIA_DETAIL_REDIS_TYPED(std::int64_t, scard, (std::string_view key), detail::decode_redis_integer, detail::make_owned_redis_command({"SCARD", key}))
 RUVIA_DETAIL_REDIS_TYPED(bool, sis_member, (std::string_view key, std::string_view member), detail::decode_redis_integer_bool, detail::make_owned_redis_command({"SISMEMBER", key, member}))
 RUVIA_DETAIL_REDIS_TYPED(std::optional<std::string>, spop, (std::string_view key), detail::decode_redis_optional_string, detail::make_owned_redis_command({"SPOP", key}))
 RUVIA_DETAIL_REDIS_TYPED(std::optional<std::string>, srand_member, (std::string_view key), detail::decode_redis_optional_string, detail::make_owned_redis_command({"SRANDMEMBER", key}))
-RUVIA_DETAIL_REDIS_TYPED(std::vector<std::string>, sinter, (std::span<const std::string_view> keys), detail::decode_redis_string_array, detail::redis_command_with_keys("SINTER", keys))
-RUVIA_DETAIL_REDIS_TYPED(std::vector<std::string>, sunion, (std::span<const std::string_view> keys), detail::decode_redis_string_array, detail::redis_command_with_keys("SUNION", keys))
-RUVIA_DETAIL_REDIS_TYPED(std::vector<std::string>, sdiff, (std::span<const std::string_view> keys), detail::decode_redis_string_array, detail::redis_command_with_keys("SDIFF", keys))
+RUVIA_DETAIL_REDIS_TYPED(std::vector<std::string>, sinter, (std::span<const std::string_view> keys), detail::decode_redis_string_set, detail::redis_command_with_keys("SINTER", keys))
+RUVIA_DETAIL_REDIS_TYPED(std::vector<std::string>, sunion, (std::span<const std::string_view> keys), detail::decode_redis_string_set, detail::redis_command_with_keys("SUNION", keys))
+RUVIA_DETAIL_REDIS_TYPED(std::vector<std::string>, sdiff, (std::span<const std::string_view> keys), detail::decode_redis_string_set, detail::redis_command_with_keys("SDIFF", keys))
 RUVIA_DETAIL_REDIS_TYPED(std::int64_t, zadd, (std::string_view key, double score, std::string_view member), detail::decode_redis_integer, detail::make_redis_zadd_command(key, score, member))
 RUVIA_DETAIL_REDIS_TYPED(std::int64_t, zadd, (std::string_view key, std::span<const std::pair<double, std::string_view>> members), detail::decode_redis_integer, detail::make_redis_zadd_command(key, members))
 RUVIA_DETAIL_REDIS_TYPED(std::int64_t, zrem, (std::string_view key, std::string_view member), detail::decode_redis_integer, detail::make_owned_redis_command({"ZREM", key, member}))

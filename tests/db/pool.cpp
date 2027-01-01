@@ -395,10 +395,11 @@ TEST(Ruvia, db_pool_config_startup_sizing_partial_failure_and_cancellation) {
         auto loop = pool.worker(0);
         std::binary_semaphore ent(0), rel(0);
         auto hold = loop.submit([](worker_ref w, std::binary_semaphore& e, std::binary_semaphore& r) -> task<void> {
-            (void)co_await run_blocking(w, [&e, &r] {
+            const auto held = co_await run_blocking(w, [&e, &r] {
                 e.release();
                 r.acquire();
             });
+            held.value();
         }(loop, ent, rel))
                         .take_value();
         ASSERT_TRUE(ent.try_acquire_for(5s));

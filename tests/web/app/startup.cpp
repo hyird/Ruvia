@@ -7,6 +7,7 @@
 #include <utility>
 
 #include "archived_connection_controller.h"
+#include "http_client_result.h"
 #include "request_stream_fixture.h"
 #include "ruvia/connection_info.h"
 #include "ruvia/move_only_function.h"
@@ -62,12 +63,12 @@ public:
     ruvia::task<void> read_websocket(ruvia::upgraded_context& c, ruvia::websocket& ws) {
         auto& s = *c.worker_state<worker_state>().state_;
         try {
-            const auto first = co_await ws.read();
-            s.websocket_message_ = first && *first && (*first)->text() == "hi";
-            const auto second = co_await ws.read();
-            s.websocket_end_ = second && !second->has_value();
+            const auto first = ruvia::http_client_test::unwrap_client(co_await ws.read());
+            s.websocket_message_ = first && first->text() == "hi";
+            s.websocket_end_ = !ruvia::http_client_test::unwrap_client(co_await ws.read());
         } catch (...) {
             s.websocket_failed_ = true;
+            throw;
         }
     }
 };

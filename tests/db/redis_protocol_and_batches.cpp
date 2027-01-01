@@ -221,6 +221,11 @@ TEST(Ruvia, redis_batches_wire_encoding_and_rejected_multi) {
     });
     EXPECT_EQ(rejected_cmds, (std::vector<std::vector<std::string>>{{"MULTI"}}));
 
+    const auto malformed_multi = with_scripted_redis({"$2\r\nOK\r\n", "+QUEUED\r\n", "*1\r\n+OK\r\n"}, [](ruvia::redis_client& connected) -> ruvia::task<void> {
+        co_await expect_redis_error(connected.executor().multi().set("key", "value").exec(), ruvia::backend_error_code::protocol_error);
+    });
+    EXPECT_EQ(malformed_multi, (std::vector<std::vector<std::string>>{{"MULTI"}}));
+
     constexpr std::array<std::string_view, 5> arg_r{":1\r\n", ":2\r\n", "*1\r\n$5\r\nentry\r\n", ":1\r\n", "*1\r\n$6\r\nmember\r\n"};
     std::vector<std::string> wire(arg_r.begin(), arg_r.end());
     wire.insert(wire.end(), arg_r.begin(), arg_r.end());
@@ -262,9 +267,11 @@ TEST(Ruvia, redis_batch_reply_slots_and_typed_exec_contracts) {
             co_await expect_redis_error(connected.executor().multi().get("k").exec(), ruvia::backend_error_code::protocol_error);
         });
     }
-    (void)with_scripted_redis({"+OK\r\n", "+OK\r\n", "*1\r\n:1\r\n"}, [](ruvia::redis_client& connected) -> ruvia::task<void> {
-        co_await expect_redis_error(connected.executor().multi().incr("k").exec(), ruvia::backend_error_code::protocol_error);
-    });
+    for (const auto* malformed : {"+OK\r\n", "$6\r\nQUEUED\r\n"}) {
+        (void)with_scripted_redis({"+OK\r\n", malformed, "*1\r\n:1\r\n"}, [](ruvia::redis_client& connected) -> ruvia::task<void> {
+            co_await expect_redis_error(connected.executor().multi().incr("k").exec(), ruvia::backend_error_code::protocol_error);
+        });
+    }
 
     using namespace std::chrono_literals;
     std::array<std::string_view, 8> slots{"+OK\r\n", "-WRONGTYPE wrong kind\r\n", "$-1\r\n", "+OK\r\n", "$0\r\n\r\n", "*0\r\n", "*3\r\n$0\r\n\r\n$-1\r\n$5\r\nvalue\r\n", ":1\r\n"};
@@ -516,6 +523,16 @@ TEST(Ruvia, redis_hello_selects_reply_format_against_live_redis) {
     }
 }
 
+TEST(Ruvia, redis_resp3_typed_collections_distinguish_arrays_sets_and_pushes) {
+    (void)with_scripted_redis({"%1\r\n+proto\r\n:3\r\n", "~1\r\n+a\r\n", "~1\r\n+a\r\n", ">1\r\n+a\r\n", "*1\r\n~2\r\n+a\r\n,1\r\n"}, [](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.executor();
+        EXPECT_EQ(co_await redis.smembers("set"), std::vector<std::string>{"a"});
+        co_await expect_redis_error(redis.lrange("list", 0, -1), ruvia::backend_error_code::protocol_error);
+        co_await expect_redis_error(redis.smembers("set"), ruvia::backend_error_code::protocol_error);
+        co_await expect_redis_error(redis.zrange_with_scores("scores", 0, -1), ruvia::backend_error_code::protocol_error);
+    }, ruvia::redis_protocol_version::resp3);
+}
+
 TEST(Ruvia, redis_resp3_big_numbers_require_digits) {
     const std::string hello = "%1\r\n$5\r\nproto\r\n:3\r\n";
     (void)with_scripted_redis({hello, "(-9223372036854775809\r\n", "(\r\n"}, [](ruvia::redis_client& c) -> ruvia::task<void> {
@@ -572,11 +589,18 @@ TEST(Ruvia, redis_resp3_handshake_conversions_and_direct_unpack) {
         EXPECT_TRUE(m.is_map() && m.map().size() == 6U);
         if (m.is_map() && m.map().size() == 6U) {
             const auto& e = m.map();
-            EXPECT_TRUE(e[0].value_.is_boolean() && e[0].value_.try_as<bool>().value() == true && e[0].value_.try_as<std::int64_t>().error().code() == invalid_format);
-            EXPECT_TRUE(e[1].value_.is_double() && e[1].value_.try_as<double>().value() == 3.5 && !e[1].value_.try_as<std::int64_t>());
-            EXPECT_TRUE(e[2].value_.is_big_number() && e[2].value_.try_as<std::int64_t>().value() == 12345 && e[2].value_.try_as<std::int8_t>().error().code() == out_of_range);
-            EXPECT_TRUE(e[3].value_.is_verbatim_string() && e[3].value_.verbatim_format() == "txt" && e[3].value_.try_as<std::string_view>().value() == "hello!");
-            EXPECT_TRUE(e[4].value_.is_set() && e[4].value_.set().size() == 2U && e[5].value_.is_null() && e[5].value_.try_as<std::int64_t>().value() == std::nullopt);
+            const auto flag = e[0].value_.try_as<bool>();
+            const auto invalid_integer = e[0].value_.try_as<std::int64_t>();
+            EXPECT_TRUE(e[0].value_.is_boolean() && flag && *flag == true && !invalid_integer && invalid_integer.error().code() == invalid_format);
+            const auto ratio = e[1].value_.try_as<double>();
+            EXPECT_TRUE(e[1].value_.is_double() && ratio && *ratio == 3.5 && !e[1].value_.try_as<std::int64_t>());
+            const auto big = e[2].value_.try_as<std::int64_t>();
+            const auto narrow = e[2].value_.try_as<std::int8_t>();
+            EXPECT_TRUE(e[2].value_.is_big_number() && big && *big == 12345 && !narrow && narrow.error().code() == out_of_range);
+            const auto text = e[3].value_.try_as<std::string_view>();
+            EXPECT_TRUE(e[3].value_.is_verbatim_string() && e[3].value_.verbatim_format() == "txt" && text && *text == "hello!");
+            const auto nil = e[5].value_.try_as<std::int64_t>();
+            EXPECT_TRUE(e[4].value_.is_set() && e[4].value_.set().size() == 2U && e[5].value_.is_null() && nil && !*nil);
         }
 
         const auto umap = co_await r.command<std::unordered_map<std::string, std::int64_t>>("HGETALL", "c");

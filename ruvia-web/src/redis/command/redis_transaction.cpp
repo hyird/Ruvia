@@ -31,14 +31,9 @@ task<void> unwatch(redis_connection& connection, slot_pool& slots, std::size_t s
     slots.throw_if_aborted(slot);
     connection.write_buffer().assign("*1\r\n$7\r\nUNWATCH\r\n");
     co_await connection.write_request(deadline);
-    const auto reply = co_await connection.read_reply(deadline);
+    auto reply = co_await connection.read_reply(deadline);
     slots.throw_if_aborted(slot);
-    if (reply.is_error()) {
-        throw redis_error(backend_error_code::command_failed, reply.error());
-    }
-    if (!reply.is_string() || !http_ascii_equals_ignore_case(reply.string(), "OK")) {
-        throw redis_error(backend_error_code::protocol_error, "unexpected redis UNWATCH reply");
-    }
+    decode_redis_ok(std::move(reply));
 }
 
 }  // namespace
@@ -208,9 +203,7 @@ task<redis_pool::transaction_reply> redis_pool::execute_transaction(std::size_t 
         if (reply.is_error()) {
             co_return transaction_reply{0, std::move(reply)};
         }
-        if (!reply.is_string() || !http_ascii_equals_ignore_case(reply.string(), "OK")) {
-            throw redis_error(backend_error_code::protocol_error, "unexpected redis MULTI reply");
-        }
+        decode_redis_ok(std::move(reply));
     }
 
     connection.write_buffer() = std::move(body);
@@ -244,7 +237,7 @@ task<redis_pool::transaction_reply> redis_pool::execute_transaction(std::size_t 
             if (!first_error) {
                 first_error.emplace(transaction_reply{index, std::move(*reply)});
             }
-        } else if (!reply->is_string() || !http_ascii_equals_ignore_case(reply->string(), "QUEUED")) {
+        } else if (!reply->is_simple_string() || reply->string() != "QUEUED") {
             throw redis_error(backend_error_code::protocol_error, "unexpected redis transaction queue reply");
         }
     }
@@ -301,14 +294,12 @@ task<bool> redis_pool::execute_watched_transaction(
                         watch_reply.emplace(co_await connection.read_reply(deadline_value));
                     }
                     slots_.throw_if_aborted(slot);
-                    connection_tainted = false;
                     if (watch_reply->is_error()) {
+                        connection_tainted = false;
                         throw redis_error(backend_error_code::command_failed, watch_reply->error());
                     }
-                    if (!watch_reply->is_string() || !http_ascii_equals_ignore_case(watch_reply->string(), "OK")) {
-                        connection_tainted = true;
-                        throw redis_error(backend_error_code::protocol_error, "unexpected redis WATCH reply");
-                    }
+                    decode_redis_ok(std::move(*watch_reply));
+                    connection_tainted = false;
                     watch_active = true;
                 }
 

@@ -156,8 +156,11 @@ task<void> worker_capability_runtime::stop_on_worker() {
             try {
                 co_await it->entry_.join_(it->registry_.get());
             } catch (...) {
+                auto teardown = std::current_exception();
                 if (!failure) {
-                    failure = std::current_exception();
+                    failure = std::move(teardown);
+                } else if (!equivalent_failures(failure, teardown)) {
+                    report_unhandled_failure("worker capability teardown", std::move(teardown));
                 }
             }
         }

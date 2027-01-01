@@ -200,11 +200,9 @@ struct upload_output_policy final {
     }
     [[noreturn]] static void throw_stopped(detail::http_client_response_state& state_value) {
         if (const auto& failure = state_value.upload()->failure_) {
-            std::rethrow_exception(failure);
+            state_value.rethrow_stored_failure(failure);
         }
-        if (state_value.failure_) {
-            std::rethrow_exception(state_value.failure_);
-        }
+        state_value.rethrow_response_failure();
         throw detail::client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP request upload stopped");
     }
 };

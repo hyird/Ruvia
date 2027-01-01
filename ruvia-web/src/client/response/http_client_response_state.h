@@ -725,6 +725,7 @@ public:
     void notify_producer_space() noexcept;
     [[nodiscard]] task<void> await_head(std::string_view head_message);
     void rethrow_response_failure() const;
+    [[noreturn]] void rethrow_stored_failure(const std::exception_ptr& failure) const;
     [[nodiscard]] const http_client_connection_info* bound_connection_info() const noexcept {
         return head_.connection_info_.id_ != 0 ? &head_.connection_info_ : nullptr;
     }

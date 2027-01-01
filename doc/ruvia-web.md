@@ -2461,7 +2461,7 @@ auto result = co_await ruvia::http(c).get("/users").headers(std::move(headers)).
 
 解码读取须等到 HTTP 正文及全部编码层结束才返回 EOF。编码栈畸形或过深、压缩流截断、编码内容带无效尾部均以 `protocol_error` 失败；HTTP/1 **正文边界之外**多收的字节则随连接退役丢弃，不使该响应失败。传输中途失败不使上一次已交付的视图提前失效。
 
-- `read`：下一块；视图在下一次正文操作启动前有效；空 `optional` 是唯一结束信号，从不返回空块；读取线性，并发操作被拒；传输/预算/中止返回 `http_client_failure`
+- `read`：下一块；视图在下一次正文操作启动前有效；空 `optional` 是唯一结束信号，从不返回空块；读取线性，并发操作被拒；传输/预算/中止返回 `http_client_failure`。正文因错误终止后再次读取，仍返回原失败详情，不把失败当作 EOF。
 - `read_text`：同一读通道，以字符视图返回，不解码或校验字符集
 - `pipe_to`：以自然背压转发正文，同时绑定上下游 `capability_scope`（任一已关闭同步抛 `std::logic_error`）；仅接受 `commit()` 返回的有效正文写入器。上游读取/解码失败、本次操作取消或超时（包括等待下游写出）返回 `tl::unexpected<http_client_failure>`。仅上游等待被本次操作中断时保留游标，可续传；上游硬失败或中断导致下游写出失败时，下游流中止。其他下游写出失败抛异常
 - `verify_complete`：尚有未读正文或接收未终止时返回 `false`；耗尽后仅正常完成返回 `true`；传输、解码或提前关闭失败返回 `unexpected(http_client_failure)`；独立上传失败不影响已完整接收的响应；移后空态或跨 Worker 调用同步抛 `std::logic_error`
@@ -4559,6 +4559,7 @@ auto reply = co_await redis.command(command);
 - `tcp_`：TCP 选项（默认开启保活）
 - `subscription_ping_interval_`：订阅连接在 `read()` 等待期间的空闲探活间隔（语义见 [20.3.1 Pub/Sub](#api-redis-subscription-h)）；`std::nullopt` 关闭；配置值必须大于零
 - `protocol_version_`：可选建连阶段在 `AUTH` 之后、`SELECT` 之前经 `HELLO 2` / `HELLO 3` 协商 RESP 版本（严格校验属于 `{resp2, resp3}`）；未设置时不发送 `HELLO`
+- 建连和事务命令的 `OK`、`QUEUED` 确认必须是 RESP 简单字符串，同内容的批量字符串不算成功。按位置对应命令的回复须为数组，不能用 RESP3 集合或推送替代。
 
 - **校验时机**：构造 `redis_client` 或注册别名时校验；端口为零、池大小/字节上限/深度为零（`positive_size` 构造处拦截）、配置的超时/探活间隔非正或非法 `protocol_version_` 枚举值均抛 `std::invalid_argument`。
 - **超时类型**：`timeout_duration` 见 [`"ruvia/timeout_duration.h"`](ruvia-core.md#api-timeout-duration-h)。

@@ -567,28 +567,6 @@ void throw_if_redis_error(const redis_value& value) {
     }
 }
 
-[[nodiscard]] std::span<redis_value> redis_sequence_mut(redis_value& value) {
-    throw_if_redis_error(value);
-    if (!value.is_array() && !value.is_set() && !value.is_pushed()) {
-        throw redis_error(backend_error_code::protocol_error, "redis reply is not an array");
-    }
-    return redis_types_access::elements(value);
-}
-
-[[nodiscard]] std::span<const redis_value> redis_sequence_view(const redis_value& value) {
-    throw_if_redis_error(value);
-    if (value.is_array()) {
-        return value.array();
-    }
-    if (value.is_set()) {
-        return value.set();
-    }
-    if (value.is_pushed()) {
-        return value.pushed();
-    }
-    throw redis_error(backend_error_code::protocol_error, "redis reply is not an array");
-}
-
 [[nodiscard]] double decode_score_value(const redis_value& score_value, std::string_view context_value) {
     throw_if_redis_error(score_value);
     if (score_value.is_double()) {
@@ -707,7 +685,7 @@ void decode_redis_pong(redis_value&& value) {
 }
 
 std::vector<bool> decode_redis_bool_array(redis_value&& value) {
-    const auto items = redis_sequence_view(value);
+    const auto items = redis_value_array(value);
     std::vector<bool> output;
     output.reserve(items.size());
     for (const auto& item : items) {
@@ -717,7 +695,7 @@ std::vector<bool> decode_redis_bool_array(redis_value&& value) {
 }
 
 std::vector<std::optional<std::string>> decode_redis_optional_string_array(redis_value&& value) {
-    const auto items = redis_sequence_mut(value);
+    const auto items = redis_value_array(value);
     std::vector<std::optional<std::string>> output;
     output.reserve(items.size());
     for (auto& item : items) {
@@ -800,7 +778,7 @@ std::vector<redis_key_value> decode_redis_key_value_array(redis_value&& value, s
         }
         return result;
     }
-    const auto values = redis_sequence_mut(value);
+    const auto values = redis_value_array(value);
     if (values.size() % 2 != 0) {
         throw redis_error(backend_error_code::protocol_error, context_value);
     }
@@ -824,12 +802,12 @@ std::vector<redis_scored_value> decode_redis_scored_array(redis_value&& value) {
         }
         return result;
     }
-    const auto values = redis_sequence_mut(value);
-    if (!values.empty() && (values[0].is_array() || values[0].is_set() || values[0].is_pushed())) {
+    const auto values = redis_value_array(value);
+    if (!values.empty() && values[0].is_array()) {
         std::vector<redis_scored_value> result;
         result.reserve(values.size());
         for (auto& pair_node : values) {
-            const auto pair = redis_sequence_mut(pair_node);
+            const auto pair = redis_value_array(pair_node);
             if (pair.size() != 2) {
                 throw redis_error(backend_error_code::protocol_error, "unexpected redis scored pair reply");
             }
@@ -850,14 +828,26 @@ std::vector<redis_scored_value> decode_redis_scored_array(redis_value&& value) {
     return result;
 }
 
-std::vector<std::string> decode_redis_string_array(redis_value&& value) {
-    const auto items = redis_sequence_mut(value);
+namespace {
+
+std::vector<std::string> take_redis_strings(std::span<redis_value> items) {
     std::vector<std::string> output;
     output.reserve(items.size());
     for (auto& item : items) {
         output.emplace_back(take_redis_string(std::move(item)));
     }
     return output;
+}
+
+}  // namespace
+
+std::vector<std::string> decode_redis_string_array(redis_value&& value) {
+    return take_redis_strings(redis_value_array(value));
+}
+
+std::vector<std::string> decode_redis_string_set(redis_value&& value) {
+    // RESP2 represents sets as arrays.
+    return take_redis_strings(value.is_set() ? redis_types_access::elements(value) : redis_value_array(value));
 }
 
 namespace {
@@ -914,11 +904,11 @@ std::optional<std::vector<redis_stream_read_result>> decode_redis_stream_read_re
 
     auto decode_stream_entries = [](std::string&& stream_name, redis_value&& entries_node) -> redis_stream_read_result {
         auto stream = redis_types_access::stream_read_result(std::move(stream_name));
-        const auto entry_values = redis_sequence_mut(entries_node);
+        const auto entry_values = redis_value_array(entries_node);
         auto& entries = redis_types_access::entries(stream);
         entries.reserve(entry_values.size());
         for (auto& entry_value : entry_values) {
-            const auto entry_parts = redis_sequence_mut(entry_value);
+            const auto entry_parts = redis_value_array(entry_value);
             if (entry_parts.size() != 2) {
                 throw redis_error(backend_error_code::protocol_error, "unexpected redis stream entry reply");
             }
@@ -941,11 +931,11 @@ std::optional<std::vector<redis_stream_read_result>> decode_redis_stream_read_re
         return streams;
     }
 
-    const auto stream_values = redis_sequence_mut(value);
+    const auto stream_values = redis_value_array(value);
     std::vector<redis_stream_read_result> streams;
     streams.reserve(stream_values.size());
     for (auto& stream_value : stream_values) {
-        const auto stream_parts = redis_sequence_mut(stream_value);
+        const auto stream_parts = redis_value_array(stream_value);
         if (stream_parts.size() != 2) {
             throw redis_error(backend_error_code::protocol_error, "unexpected redis stream read reply");
         }
@@ -960,7 +950,7 @@ std::optional<std::vector<redis_stream_read_result>> decode_redis_stream_read_re
 // with the matched pattern first for a pattern subscription.
 redis_pubsub_event decode_redis_pubsub_event(const redis_value& value) {
     constexpr std::string_view malformed = "unexpected redis pub/sub push";
-    const auto items = redis_sequence_view(value);
+    const auto items = value.is_pushed() ? value.pushed() : redis_value_array(value);
     if (items.size() < 3 || items.size() > 4) {
         throw redis_error(backend_error_code::protocol_error, malformed);
     }

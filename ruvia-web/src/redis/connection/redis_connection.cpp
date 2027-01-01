@@ -363,7 +363,7 @@ task<void> redis_connection::exchange_control_command(std::span<const std::strin
         const auto written = co_await start_transport_write(deadline);
         finish_transport_write(written);
     }
-    const auto reply = co_await read_reply(deadline);
+    auto reply = co_await read_reply(deadline);
     if (reply.is_error()) {
         throw redis_error(backend_error_code::connect_failed, "Redis connection setup command was rejected");
     }
@@ -371,8 +371,8 @@ task<void> redis_connection::exchange_control_command(std::span<const std::strin
         if (!valid_hello_reply(reply, *hello)) {
             throw redis_error(backend_error_code::protocol_error, "unexpected Redis HELLO reply");
         }
-    } else if (!reply.is_string() || !http_ascii_equals_ignore_case(reply.string(), "OK")) {
-        throw redis_error(backend_error_code::protocol_error, "unexpected Redis connection setup reply");
+    } else {
+        decode_redis_ok(std::move(reply));
     }
 }
 

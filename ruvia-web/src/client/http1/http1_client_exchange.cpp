@@ -125,7 +125,7 @@ task<void> http1_client_exchange::write(std::span<const asio::const_buffer> part
     }
 }
 
-void http1_client_exchange::restart_inactivity() noexcept {
+void http1_client_exchange::restart_inactivity() {
     inactivity_timer_.cancel();
     if (!shared_inactivity_armed_) {
         return;
@@ -134,14 +134,12 @@ void http1_client_exchange::restart_inactivity() noexcept {
     if (!deadline) {
         return;
     }
-    try {
-        (void)inactivity_timer_.schedule(pool_.worker(), *deadline, [this, generation = connection_.generation_](worker_timer_status outcome) noexcept {
-            if (outcome == worker_timer_status::expired) {
-                connection_.cancel(generation, client_abort_reason::timeout);
-            }
-        });
-    } catch (...) {
-        connection_.cancel(connection_.generation_, client_abort_reason::timeout);
+    if (!inactivity_timer_.schedule(pool_.worker(), *deadline, [this, generation = connection_.generation_](worker_timer_status outcome) noexcept {
+        if (outcome == worker_timer_status::expired) {
+            connection_.cancel(generation, client_abort_reason::timeout);
+        }
+    })) {
+        throw_http_client_wait_failure(wait_status::worker_stopping, "HTTP/1 inactivity timer");
     }
 }
 
@@ -275,8 +273,10 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
         }
     } catch (...) {
         receive_failure = std::current_exception();
-        if (upload != nullptr) {
-            upload->output_.stop();
+        // close() wakes a blocked upload before the writer joins and the
+        // pool publishes the exchange failure. Preserve its actual cause.
+        if (upload && !upload->output_.stopped_) {
+            upload->failure_ = receive_failure;
         }
         connection_.close();
     }
@@ -546,7 +546,6 @@ task<void> http1_client_exchange::wait_for_body_space(http_client_response_state
 
 void http1_client_exchange::expire_tunnel() noexcept {
     connection_.transport_.abort(client_abort_reason::timeout);
-    connection_.abort_http1_response();
     connection_.close();
 }
 
@@ -596,9 +595,10 @@ task<void> http1_client_exchange::write_tunnel_output(http_client_output_queue& 
             }
         }
     } catch (...) {
-        failure = std::current_exception();
-        connection_.close();
-        output.stop();
+        if (!failure) {
+            failure = std::current_exception();
+            connection_.close();
+        }
     }
 }
 
@@ -610,8 +610,9 @@ task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_v
     task_group writers(pool_.worker());
     worker_timer_registration lifetime_timer;
     client_tcp_tunnel tunnel(connection.transport_);
-    std::exception_ptr writer_failure;
-    std::exception_ptr receive_failure;
+    // Both halves run on this worker. Publish the first failure before
+    // closing wakes either half, so a cancelled sibling cannot replace it.
+    auto& failure = state_value.failure_;
     try {
         const auto& total = deadlines_.active_deadline();
         if (total.expired()) {
@@ -627,18 +628,18 @@ task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_v
         }
         shared_inactivity_armed_ = deadlines_.active_inactivity_duration().has_value();
         restart_inactivity();
-        writers.spawn(write_tunnel_output(output, tunnel, writer_failure));
+        writers.spawn(write_tunnel_output(output, tunnel, failure));
         auto& read_buffer = connection.read_buffer_;
         constexpr std::size_t read_chunk_bytes = 4096;
         for (;;) {
-            while (state_value.body_.pending_.size() >= max_response_bytes && !state_value.flags_.abandoned_ && connection.connected_ && !writer_failure) {
+            while (state_value.body_.pending_.size() >= max_response_bytes && !state_value.flags_.abandoned_ && connection.connected_) {
                 co_await state_value.attempt().space_signal().wait();
                 connection.throw_if_aborted();
             }
             if (state_value.flags_.abandoned_) {
                 throw client_failure_exception(std::make_error_code(std::errc::operation_canceled), "CONNECT tunnel abandoned");
             }
-            if (!connection.connected_ || writer_failure) {
+            if (!connection.connected_) {
                 break;
             }
             const auto room = max_response_bytes - state_value.body_.pending_.size();
@@ -665,9 +666,10 @@ task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_v
             }
         }
     } catch (...) {
-        receive_failure = std::current_exception();
-        connection.close();
-        output.stop();
+        if (!failure) {
+            failure = std::current_exception();
+            connection.close();
+        }
     }
     co_await writers.join();
     if (auto join = tunnel.join()) {
@@ -675,14 +677,11 @@ task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_v
     }
     stop_inactivity();
     lifetime_timer.cancel();
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
     connection.close();
     connection.retain_idle_buffers();
-    if (writer_failure) {
-        std::rethrow_exception(writer_failure);
-    }
-    if (receive_failure) {
-        std::rethrow_exception(receive_failure);
-    }
 }
 
 task<void> http1_client_exchange::write_immediate(std::span<const asio::const_buffer> parts, http1_client_response_parser& parser, bool& completed, std::exception_ptr& failure) {

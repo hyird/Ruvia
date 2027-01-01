@@ -118,18 +118,9 @@ inline void append(std::string& target, const std::optional<std::span<const std:
 }
 
 [[nodiscard]] inline ruvia::task<void> check_body_reads(ruvia::http_executor client, const ruvia::worker_ref& worker) {
-    auto response_result = co_await client.get("/operation/stalled-body").send();
-    EXPECT_TRUE(response_result.has_value());
-    if (!response_result) {
-        co_return;
-    }
-    auto& response = *response_result;
+    auto response = http_client_test::unwrap_client(co_await client.get("/operation/stalled-body").send());
     std::string body;
-    auto first = co_await response.body().read();
-    EXPECT_TRUE(first.has_value());
-    if (first) {
-        append(body, *first);
-    }
+    append(body, http_client_test::unwrap_client(co_await response.body().read()));
     EXPECT_EQ(body, "first-");
     EXPECT_EQ(co_await failure_of(response.body().read({.timeout_ = interruption})), timed_out);
     ruvia::stop_source stop;
@@ -139,38 +130,21 @@ inline void append(std::string& target, const std::optional<std::span<const std:
     co_await stopper.join();
     EXPECT_EQ(co_await failure_of(response.body().read({.stop_token_ = stop.token()})), cancelled);
     EXPECT_THROW((void)response.body().read({.timeout_ = std::chrono::milliseconds(0)}), std::invalid_argument);
-    while (true) {
-        auto chunk = co_await response.body().read();
-        EXPECT_TRUE(chunk.has_value());
-        if (!chunk || !*chunk) {
-            break;
-        }
-        append(body, *chunk);
+    while (auto chunk = http_client_test::unwrap_client(co_await response.body().read())) {
+        append(body, chunk);
     }
     EXPECT_EQ(body, "first-second");
 }
 
 [[nodiscard]] inline ruvia::task<void> check_body_collection(ruvia::http_executor client) {
-    auto response_result = co_await client.get("/operation/stalled-body").send();
-    EXPECT_TRUE(response_result.has_value());
-    if (!response_result) {
-        co_return;
-    }
-    EXPECT_EQ(co_await failure_of(response_result->bytes(ruvia::default_max_buffered_body_bytes, {.timeout_ = interruption})), timed_out);
-    const auto rest = co_await response_result->bytes();
-    EXPECT_TRUE(rest.has_value());
-    if (rest) {
-        EXPECT_EQ(rest->text(), "first-second");
-    }
+    auto response = http_client_test::unwrap_client(co_await client.get("/operation/stalled-body").send());
+    EXPECT_EQ(co_await failure_of(response.bytes(ruvia::default_max_buffered_body_bytes, {.timeout_ = interruption})), timed_out);
+    const auto rest = http_client_test::unwrap_client(co_await response.bytes());
+    EXPECT_EQ(rest.text(), "first-second");
 }
 
 [[nodiscard]] inline ruvia::task<void> check_upload_abort(ruvia::http_executor client, const ruvia::worker_ref& worker, bool cancel) {
-    auto exchange_result = co_await client.post("/operation/held-upload").upload({.expectation_ = ruvia::http_client_request_expectation::continue_, .continue_timeout_ = std::chrono::seconds(10)});
-    EXPECT_TRUE(exchange_result.has_value());
-    if (!exchange_result) {
-        co_return;
-    }
-    auto& exchange = *exchange_result;
+    auto exchange = http_client_test::unwrap_client(co_await client.post("/operation/held-upload").upload({.expectation_ = ruvia::http_client_request_expectation::continue_, .continue_timeout_ = std::chrono::seconds(10)}));
     ruvia::stop_source stop;
     ruvia::task_group stopper(worker);
     ruvia::operation_options operation{.timeout_ = interruption};
@@ -187,57 +161,29 @@ inline void append(std::string& target, const std::optional<std::span<const std:
 [[nodiscard]] inline ruvia::task<void> check_stopped_upload(ruvia::http_executor client) {
     ruvia::stop_source stop;
     stop.request_stop();
-    auto exchange_result = co_await client.post("/operation/echo-upload").upload({});
-    EXPECT_TRUE(exchange_result.has_value());
-    if (!exchange_result) {
-        co_return;
-    }
-    auto& exchange = *exchange_result;
+    auto exchange = http_client_test::unwrap_client(co_await client.post("/operation/echo-upload").upload({}));
     EXPECT_EQ(co_await failure_of(exchange.body().write("lost", {.stop_token_ = stop.token()})), cancelled);
     EXPECT_THROW((void)exchange.body().write("lost", {.timeout_ = std::chrono::milliseconds(0)}), std::invalid_argument);
     http_client_test::check_client(co_await exchange.body().write("kept"));
     EXPECT_EQ(co_await failure_of(exchange.body().finish({}, {.stop_token_ = stop.token()})), cancelled);
     http_client_test::check_client(co_await exchange.body().finish());
-    auto response_result = co_await exchange.response();
-    EXPECT_TRUE(response_result.has_value());
-    if (!response_result) {
-        co_return;
-    }
-    const auto echoed = co_await response_result->bytes();
-    EXPECT_TRUE(echoed.has_value());
-    if (echoed) {
-        EXPECT_EQ(echoed->text(), "echo:kept");
-    }
+    auto response = http_client_test::unwrap_client(co_await exchange.response());
+    const auto echoed = http_client_test::unwrap_client(co_await response.bytes());
+    EXPECT_EQ(echoed.text(), "echo:kept");
 }
 
 [[nodiscard]] inline ruvia::task<void> check_response_wait(ruvia::http_executor client) {
-    auto exchange_result = co_await client.post("/operation/late-head").upload({});
-    EXPECT_TRUE(exchange_result.has_value());
-    if (!exchange_result) {
-        co_return;
-    }
-    auto& exchange = *exchange_result;
+    auto exchange = http_client_test::unwrap_client(co_await client.post("/operation/late-head").upload({}));
     http_client_test::check_client(co_await exchange.body().finish());
     EXPECT_EQ(co_await failure_of(exchange.response({.timeout_ = interruption})), timed_out);
-    auto response_result = co_await exchange.response();
-    EXPECT_TRUE(response_result.has_value());
-    if (!response_result) {
-        co_return;
-    }
-    const auto text = co_await response_result->bytes();
-    EXPECT_TRUE(text.has_value());
-    if (text) {
-        EXPECT_EQ(text->text(), "late");
-    }
+    auto response = http_client_test::unwrap_client(co_await exchange.response());
+    const auto text = http_client_test::unwrap_client(co_await response.bytes());
+    EXPECT_EQ(text.text(), "late");
 }
 
 [[nodiscard]] inline ruvia::task<void> check_tunnel(ruvia::http_executor client) {
-    auto opened = co_await client.connect("operation.test:443").open();
-    EXPECT_TRUE(opened.has_value());
-    if (!opened) {
-        co_return;
-    }
-    auto* tunnel = opened->tunnel();
+    auto opened = http_client_test::unwrap_client(co_await client.connect("operation.test:443").open());
+    auto* tunnel = opened.tunnel();
     EXPECT_NE(tunnel, nullptr);
     if (tunnel == nullptr) {
         co_return;

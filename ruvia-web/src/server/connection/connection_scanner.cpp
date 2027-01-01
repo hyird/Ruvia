@@ -133,7 +133,15 @@ void connection_scanner::entry::expire_write() noexcept {
     if (record_ != nullptr) {
         record_->set_reason(connection_close_reason::timeout);
     }
-    transport_.close();
+    close_transport();
+}
+void connection_scanner::entry::close_transport() noexcept {
+    // A closed session can stay registered until its last handler returns.
+    // Retire the action before invoking it, including on reentrant shutdown.
+    if (transport_.valid()) {
+        unlink_reusable();
+        std::exchange(transport_, {}).close();
+    }
 }
 void connection_scanner::entry::set_phase(phase next_phase) noexcept {
     if (scanner_ == nullptr) {
@@ -363,7 +371,7 @@ bool connection_scanner::evict_oldest_reusable() noexcept {
             current->record_->set_reason(connection_close_reason::aborted);
         }
         impl_type::record_close_request(*current, impl_->cached_now_ms_);
-        current->transport_.close();
+        current->close_transport();
         return true;
     }
     return false;
@@ -437,7 +445,7 @@ void connection_scanner::impl_type::close_all() noexcept {
         if (current->record_ != nullptr) {
             current->record_->set_reason(connection_close_reason::cancelled);
         }
-        current->transport_.close();
+        current->close_transport();
     }
 }
 void connection_scanner::impl_type::schedule() {
@@ -541,7 +549,7 @@ bool connection_scanner::impl_type::scan(std::int64_t interval_start) noexcept {
             scan_current_->periodic_scan_next_ = registration->next_;
             registration->tick_(registration->target_, now);
         }
-        if (scan_current_ != nullptr && is_timed_out(*scan_current_, now)) {
+        if (scan_current_ != nullptr && scan_current_->transport_.valid() && is_timed_out(*scan_current_, now)) {
             expire(*scan_current_);
         }
         scan_current_ = nullptr;
@@ -577,7 +585,7 @@ void connection_scanner::impl_type::expire(entry& entry_value) noexcept {
             return;
         }
     }
-    entry_value.transport_.close();
+    entry_value.close_transport();
 }
 void connection_scanner::impl_type::request_close(entry& entry_value, std::int64_t deadline_ms) noexcept {
     // The pending read completes with operation_aborted; its owner then ends

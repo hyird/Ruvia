@@ -273,8 +273,16 @@ TEST(Ruvia, client_body_deadline_truncation_limit_and_trailer_ownership) {
     run_with_head_peer({"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nabcd"}, [](ruvia::http_client& client) -> ruvia::task<void> {
         auto response = unwrap_client(co_await client.executor().get("/trunc").send());
         EXPECT_EQ(unwrap_client(co_await response.body().read_text()), "abcd");
-        EXPECT_TRUE((co_await client_error_code(response.body().read())).has_value());
-        EXPECT_FALSE(response.body().verify_complete().has_value());
+        const auto read = co_await response.body().read();
+        const auto completion = response.body().verify_complete();
+        EXPECT_FALSE(read);
+        EXPECT_FALSE(completion);
+        if (!read && !completion) {
+            EXPECT_EQ(read.error().code(), ruvia::make_error_code(ruvia::http_client_errc::protocol_error));
+            EXPECT_EQ(completion.error().code(), read.error().code());
+            EXPECT_FALSE(read.error().message().empty());
+            EXPECT_EQ(completion.error().message(), read.error().message());
+        }
     });
 
     // 3. Collection limit rejects before end and preserves remaining bytes.

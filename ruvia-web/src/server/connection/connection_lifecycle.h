@@ -459,8 +459,10 @@ public:
         }
     }
     void abort() noexcept {
+        if (std::exchange(aborted_, true)) {
+            return;
+        }
         set_reason(connection_close_reason::aborted);
-        aborted_ = true;
         if (transport_.valid()) {
             transport_.close();
         }

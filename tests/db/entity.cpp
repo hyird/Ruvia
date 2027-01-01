@@ -353,8 +353,9 @@ TEST(Ruvia, db_entity_rvalue_transfer_reuses_payloads_and_outlives_both_sources)
     using namespace db_entity_interop_test;
     const std::string handle(130, 'h'), display(150, 'd'), tag(140, 't');
     const auto text = R"({"handle":")" + handle + R"(","display":")" + display + R"(","avatar":"AQL/","metadata":{"active":true,"plan":"transfer"},"tags":[")" + tag + R"("],"limits":[3,9],"flags":[true,false],"audit_seq":41})";
-    const auto transferred = [&] {
-        auto patch = parse_json<account_transfer>(text).value();
+    auto parsed = parse_json<account_transfer>(text);
+    ASSERT_TRUE(parsed.has_value());
+    const auto transferred = [](account_transfer patch) {
         const auto* name = patch.get<"handle">().data();
         const auto* label = patch.get<"display">().data();
         const auto* avatar = patch.get<"avatar">().data();
@@ -392,7 +393,7 @@ TEST(Ruvia, db_entity_rvalue_transfer_reuses_payloads_and_outlives_both_sources)
         EXPECT_FALSE(account.is_present<"handle">() || account.is_dirty<"handle">() || account.is_present<"department">());
         EXPECT_EQ(account.get<"department_id">(), 11);
         return result;
-    }();
+    }(std::move(*parsed));
     EXPECT_EQ(transferred.get<"handle">(), handle);
     EXPECT_EQ(transferred.get<"display">(), display);
     EXPECT_EQ(transferred.get<"tags">().front(), tag);
@@ -413,25 +414,29 @@ TEST(Ruvia, db_model_patch_updates_only_fields_present_in_the_original_input) {
     EXPECT_TRUE(target.is_null<"name">() && target.is_dirty<"name">() && !target.is_dirty<"id">());
     target.set<"name">("original").clear_dirty();
 
-    auto omitted = parse_json<user_patch>("{}").value();
-    ASSERT_TRUE(omitted.get<"name">() == "fallback" && !omitted.is_present<"name">());
-    omitted.set<"id">(9);
-    apply_patch(target, std::move(omitted));
+    auto omitted = parse_json<user_patch>("{}");
+    ASSERT_TRUE(omitted.has_value());
+    ASSERT_TRUE(omitted->get<"name">() == "fallback" && !omitted->is_present<"name">());
+    omitted->set<"id">(9);
+    apply_patch(target, std::move(*omitted));
     EXPECT_EQ(target.get<"id">(), 9);
     EXPECT_EQ(target.get<"name">(), "original");
     EXPECT_TRUE(target.is_dirty<"id">() && !target.is_dirty<"name">());
     target.clear_dirty();
 
-    auto supplied = parse_json<user_patch>(R"({"name":"input"})").value();
-    supplied.reset<"name">();
-    apply_patch(target, supplied);
+    auto supplied = parse_json<user_patch>(R"({"name":"input"})");
+    ASSERT_TRUE(supplied.has_value());
+    supplied->reset<"name">();
+    apply_patch(target, *supplied);
     EXPECT_FALSE(target.is_dirty<"name">());
-    supplied.set<"name">("normalized");
-    apply_patch(target, supplied);
+    supplied->set<"name">("normalized");
+    apply_patch(target, *supplied);
     EXPECT_EQ(target.get<"name">(), "normalized");
     EXPECT_TRUE(target.is_dirty<"name">());
     target.clear_dirty();
-    apply_patch(target, parse_json<user_patch>(R"({"name":null})").value());
+    auto cleared = parse_json<user_patch>(R"({"name":null})");
+    ASSERT_TRUE(cleared.has_value());
+    apply_patch(target, std::move(*cleared));
     EXPECT_TRUE(target.is_null<"name">() && target.is_dirty<"name">());
     EXPECT_FALSE(target.is_dirty<"id">());
 
@@ -495,15 +500,17 @@ TEST(Ruvia, db_entity_rvalue_patch_rolls_back_earlier_moves_and_preserves_dirty_
     const auto* department = &target.ensure<"department">().set<"id">(13);
     // owns_model_address covers loaded extensions_ (relations), rejecting moving ancestor into child relation.
     EXPECT_THROW(target.ensure<"department">().ensure<"accounts">().push_back(std::move(target)), std::invalid_argument);
-    auto bad = parse_json<checked_account_patch>(R"({"handle":"a replacement longer than the small string buffer","department_id":18446744073709551615})").value();
-    EXPECT_THROW(apply_patch(target, std::move(bad)), std::out_of_range);
+    auto bad = parse_json<checked_account_patch>(R"({"handle":"a replacement longer than the small string buffer","department_id":18446744073709551615})");
+    ASSERT_TRUE(bad.has_value());
+    EXPECT_THROW(apply_patch(target, std::move(*bad)), std::out_of_range);
     EXPECT_EQ(target.get<"handle">().data(), before);
     EXPECT_EQ(target.get<"handle">(), std::string(96, 'a'));
     EXPECT_EQ(&target.get<"department">(), department);
     EXPECT_TRUE(target.is_null<"department_id">() && target.is_dirty<"display">());
     EXPECT_FALSE(target.is_dirty<"handle">() || target.is_dirty<"department_id">());
-    auto nullable = parse_json<surface_account_patch_dto>(R"({"avatar":null,"metadata":null})").value();
-    apply_patch(target, std::move(nullable));
+    auto nullable = parse_json<surface_account_patch_dto>(R"({"avatar":null,"metadata":null})");
+    ASSERT_TRUE(nullable.has_value());
+    apply_patch(target, std::move(*nullable));
     EXPECT_TRUE(target.is_null<"avatar">() && target.is_dirty<"avatar">() && target.is_null<"metadata">());
     EXPECT_EQ(target.get<"handle">().data(), before);
 }
@@ -682,8 +689,9 @@ TEST(Ruvia, db_unified_model_combines_json_validation_sql_and_redis_end_to_end) 
 
     // 3. apply_patch updates present mutable fields and skips RUVIA_READ_ONLY.
     parsed->clear_dirty();
-    auto patch = parse_json<unified_profile_patch>(R"({"handle":"grace","email":null,"score":95,"revision":999})").value();
-    apply_patch(*parsed, std::move(patch));
+    auto patch = parse_json<unified_profile_patch>(R"({"handle":"grace","email":null,"score":95,"revision":999})");
+    ASSERT_TRUE(patch.has_value());
+    apply_patch(*parsed, std::move(*patch));
     EXPECT_EQ(parsed->get<"handle">(), "grace");
     EXPECT_TRUE(parsed->is_null<"email">() && parsed->is_dirty<"email">());
     EXPECT_EQ(parsed->get<"score">(), 95);
@@ -816,12 +824,14 @@ TEST(Ruvia, db_entity_state_numeric_overflow_json_patch_and_field_comparisons) {
     cloned.set<"handle">(std::string(128, 'h'));
     const char* const hptr = cloned.get<"handle">().data();
     const auto* const dptr = &cloned.get<"department">();
-    auto bad = parse_json<bad_null_patch>(R"({"balance":"999.99","handle":null})").value();
-    EXPECT_THROW(apply_patch(cloned, bad), std::invalid_argument);
+    auto bad = parse_json<bad_null_patch>(R"({"balance":"999.99","handle":null})");
+    ASSERT_TRUE(bad.has_value());
+    EXPECT_THROW(apply_patch(cloned, *bad), std::invalid_argument);
     EXPECT_TRUE(cloned.get<"balance">() == bal && cloned.get<"handle">().data() == hptr && &cloned.get<"department">() == dptr);
 
-    auto good = parse_json<surface_account_patch_dto>(R"({"tier":"enterprise","avatar":null,"metadata":{"theme":"light"},"tags":["v2"],"audit_seq":555})").value();
-    apply_patch(cloned, good);
+    auto good = parse_json<surface_account_patch_dto>(R"({"tier":"enterprise","avatar":null,"metadata":{"theme":"light"},"tags":["v2"],"audit_seq":555})");
+    ASSERT_TRUE(good.has_value());
+    apply_patch(cloned, *good);
     EXPECT_TRUE(cloned.get<"handle">().data() == hptr && cloned.get<"tier">() == account_tier::enterprise && cloned.is_null<"avatar">() && cloned.get<"metadata">() == R"({"theme":"light"})" && cloned.get<"tags">().size() == 1U && cloned.get<"tags">().front() == "v2" && cloned.get<"audit_seq">() == 99);
 
     const auto dto = project_fields<surface_account_dto>(cloned);

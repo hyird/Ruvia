@@ -853,14 +853,21 @@ void detail::http_client_response_state::release_response_credit() noexcept {
 
 void detail::http_client_response_state::rethrow_response_failure() const {
     if (failure_) {
-        try {
-            std::rethrow_exception(failure_);
-        } catch (const client_failure_exception& error) {
-            if (error.failure().connection_info() == nullptr && head_.connection_info_.id_ != 0) {
-                throw client_failure_exception(error.code(), error.failure().message(), error.failure().status(), &head_.connection_info_, flags_.request_written_);
-            }
-            throw;
+        rethrow_stored_failure(failure_);
+    }
+}
+
+void detail::http_client_response_state::rethrow_stored_failure(const std::exception_ptr& failure) const {
+    try {
+        std::rethrow_exception(failure);
+    } catch (const client_failure_exception& error) {
+        if (error.failure().connection_info() == nullptr && head_.connection_info_.id_ != 0) {
+            throw make_response_error(error.code(), error.failure().message(), error.failure().status());
         }
+        // A public result takes ownership of the failure. Rethrowing
+        // the stored object itself could move away its message and
+        // connection snapshot before the next read or verify_complete().
+        throw error;
     }
 }
 

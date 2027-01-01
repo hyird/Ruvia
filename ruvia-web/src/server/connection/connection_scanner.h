@@ -282,6 +282,7 @@ public:
         // handshake flight, a response the socket took at once outside a
         // write) is not write progress.
         void note_transport_write() noexcept;
+        void close_transport() noexcept;
         void release_write_progress() noexcept;
         [[nodiscard]] bool linked() const noexcept;
         // A write is under way: the write stall clock runs, and a timeout
@@ -298,7 +299,7 @@ public:
         // connection awaiting its next request head, or a multiplexed session
         // without a stream. Such a connection may give up its slot.
         [[nodiscard]] bool reusable() const noexcept {
-            return !close_requested_ && ((reading_request_head_ && phase_ == phase::idle) || phase_ == phase::awaiting_stream);
+            return transport_.valid() && !close_requested_ && ((reading_request_head_ && phase_ == phase::idle) || phase_ == phase::awaiting_stream);
         }
         // Links the entry at the newest end of the scanner's reusable list
         // when it became reusable, unlinks it when it stopped being so.

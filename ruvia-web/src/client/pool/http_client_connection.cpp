@@ -340,7 +340,6 @@ void http_client_connection::shutdown() noexcept {
     }
 #endif
     transport_.abort(client_abort_reason::closing);
-    abort_http1_response();
     close();
 }
 

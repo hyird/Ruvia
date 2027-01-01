@@ -152,12 +152,11 @@ TEST(Ruvia, http_client_retries_only_idempotent_non_streaming_requests_after_reu
         EXPECT_EQ(response_text(unwrap_client(co_await reprime.bytes())), "reprime");
         // Streaming PUT must not retry even though PUT is idempotent.
         auto upload = unwrap_client(co_await origin.request("PUT", "/stream").upload({.content_length_ = ruvia::http_content_length(6)}));
-        for (const auto* piece : {"abc", "def"}) {
-            if (co_await client_error_code(upload.body().write(piece))) {
-                break;
-            }
+        check_client(co_await upload.body().write("abc"));
+        check_client(co_await upload.body().write("def"));
+        if (const auto error = co_await client_error_code(upload.body().finish())) {
+            EXPECT_TRUE(*error == ruvia::http_client_errc::io_error || *error == std::errc::operation_canceled);
         }
-        (void)co_await client_error_code(upload.body().finish());
         EXPECT_EQ(co_await client_error_code(upload.response()), ruvia::make_error_code(ruvia::http_client_errc::io_error));
         const auto stats = origin.stats();
         EXPECT_TRUE(stats.completed_requests_ == 3U && stats.failed_requests_ == 2U);

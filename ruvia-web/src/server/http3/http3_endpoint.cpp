@@ -137,8 +137,10 @@ void http3_endpoint::release_after_last_connection() noexcept {
 }
 
 void http3_endpoint::close() noexcept {
+    if (!std::exchange(open_, false)) {
+        return;
+    }
     admitting_ = false;
-    open_ = false;
 #if !defined(_WIN32)
     activated_.notify();
     std::error_code ignored;
