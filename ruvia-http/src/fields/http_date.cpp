@@ -192,17 +192,16 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
 
 [[nodiscard]] std::optional<detail::parsed_http_date> parse_rfc850_date(std::string_view value, bool ignore_case, std::optional<std::time_t> rfc850_reference) noexcept {
     constexpr std::array<std::string_view, 7> weekdays{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
-    constexpr std::string_view separator = ", ";
-    constexpr std::size_t tail_size = separator.size() + 22;  // ", DD-Mon-YY HH:MM:SS GMT"
-    if (!rfc850_reference || value.size() < tail_size + 6 || value.size() > tail_size + 9) {
+    const auto weekday_size = value.find(", ");
+    if (!rfc850_reference || weekday_size < 6 || weekday_size > 9) {
         return std::nullopt;
     }
-    const auto weekday_size = value.size() - tail_size;
-    if (value.substr(weekday_size, separator.size()) != separator) {
+    const auto body = value.substr(weekday_size + 2);
+    if (body.size() != 17 && body.size() != 18) {
         return std::nullopt;
     }
-    const auto body = value.substr(weekday_size + separator.size());
-    if (body[2] != '-' || body[6] != '-' || body[9] != ' ' || !http_date_text_equals(body.substr(18), " GMT", ignore_case)) {
+    const auto suffix = body.substr(body.size() - 16);  // "-Mon-YY HH:MM:SS"
+    if (suffix[0] != '-' || suffix[4] != '-' || suffix[7] != ' ') {
         return std::nullopt;
     }
     int day = 0;
@@ -210,8 +209,8 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     int hour = 0;
     int minute = 0;
     int second = 0;
-    const auto month = month_index(body.substr(3, 3), ignore_case);
-    if (month == 0 || !detail::parse_fixed_digits(body, 0, 2, day) || !detail::parse_fixed_digits(body, 7, 2, short_year) || !parse_clock(body.substr(10, 8), hour, minute, second)) {
+    const auto month = month_index(suffix.substr(1, 3), ignore_case);
+    if (month == 0 || !detail::parse_fixed_digits(body, 0, body.size() - suffix.size(), day) || !detail::parse_fixed_digits(suffix, 5, 2, short_year) || !parse_clock(suffix.substr(8), hour, minute, second)) {
         return std::nullopt;
     }
     using namespace std::chrono;
@@ -301,15 +300,20 @@ std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::stri
     if (value.size() == 23 || value.size() == 24) {
         return parse_asctime_date(value, ignore_case);
     }
-    if (value.size() >= http_imf_fixdate_size - 1 && value.size() <= http_imf_fixdate_size + 2 && value[3] == ',') {
-        // A one-digit day and zero-offset mail dates are input-only.
-        const bool numeric = value.size() > http_imf_fixdate_size;
-        const auto zone_start = value.size() - (numeric ? 6U : 4U);
-        const auto zone = value.substr(zone_start);
-        if (numeric ? (zone != " +0000" && zone != " -0000") : (!http_date_text_equals(zone, " GMT", ignore_case) && !http_date_text_equals(zone, " UTC", ignore_case))) {
-            return std::nullopt;
-        }
-        return parse_imf_calendar(value.substr(0, zone_start), ignore_case);
+    if (value.size() < 28 || value.size() > 35) {
+        return std::nullopt;
+    }
+    // Both comma forms accept a one-digit day and zero-offset mail zones on receipt only.
+    const auto zone = value.substr(value.size() - 4);
+    if (http_date_text_equals(zone, " GMT", ignore_case) || http_date_text_equals(zone, " UTC", ignore_case)) {
+        value.remove_suffix(4);
+    } else if (value.ends_with(" +0000") || value.ends_with(" -0000")) {
+        value.remove_suffix(6);
+    } else {
+        return std::nullopt;
+    }
+    if (value[3] == ',' && (value.size() == 24 || value.size() == 25)) {
+        return parse_imf_calendar(value, ignore_case);
     }
     return parse_rfc850_date(value, ignore_case, rfc850_reference);
 }

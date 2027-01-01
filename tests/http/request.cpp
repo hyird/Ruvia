@@ -1737,35 +1737,17 @@ TEST(Ruvia, http_date_formatting_parsing_and_boundaries) {
 }
 
 TEST(Ruvia, http_date_rfc850_rolling_century_and_leap_seconds) {
-    using namespace std::chrono;
-    const auto now = std::time(nullptr);
-    ASSERT_NE(now, std::time_t{-1});
-    const sys_seconds current{seconds{now}};
-    constexpr std::array<std::string_view, 7> weekdays{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
-    for (const auto offset : std::array<minutes, 4>{-days{366}, -minutes{1}, minutes{1}, days{366}}) {
-        const auto reference = current + offset;
-        const auto reference_day = floor<days>(reference);
-        const year_month_day calendar{reference_day};
-        const auto wire_date = calendar + years{50};
-        const auto expected_date = calendar + years{offset > minutes{0} ? -50 : 50};
-        if (!wire_date.ok() || !expected_date.ok()) {
-            continue;
-        }
-        const auto day = sys_days{expected_date};
-        const auto unix_seconds = (day + (reference - reference_day)).time_since_epoch().count();
-        if (!std::in_range<std::time_t>(unix_seconds)) {
-            continue;
-        }
-        const auto expected = static_cast<std::time_t>(unix_seconds);
-        const auto canonical = format_date(expected);
-        std::string wire(weekdays[weekday{day}.c_encoding()]);
-        wire.append(", ").append(canonical, 5, 2).append("-").append(canonical, 8, 3).append("-").append(canonical, 14, 2).append(canonical, 16);
-        EXPECT_TRUE(!parse_http_date(wire).has_value() && parse_http_date(wire, now) == expected) << wire;
-    }
-
     constexpr std::time_t sunday{784111777};
-    EXPECT_TRUE(parse_http_date(" \tSunday, 06-Nov-94 08:49:37 GMT\t ", sunday) == sunday && parse_http_date("Wednesday, 09-Nov-94 08:49:37 GMT", sunday) == std::time_t{784370977});
-    for (const std::string_view bad : {"Sunday; 06-Nov-94 08:49:37 GMT", "Sunday,  06-Nov-94 08:49:37 GMT", ", 06-Nov-94 08:49:37 GMT"}) {
+    // Exactly 50 years ahead is 2044; one second later rolls back to 1944.
+    EXPECT_EQ(parse_http_date("Sunday, 6-Nov-44 08:49:37 GMT", sunday), std::time_t{2362034977});
+    EXPECT_EQ(parse_http_date("Monday, 06-Nov-44 08:49:38 GMT", sunday), std::time_t{-793725022});
+    EXPECT_EQ(parse_http_date("Wednesday, 09-Nov-94 08:49:37 GMT", sunday), std::time_t{784370977});
+    for (const auto wire : {" \tSunday, 06-Nov-94 08:49:37 GMT\t ", "Sunday, 6-Nov-94 08:49:37 UTC", "Sunday, 06-Nov-94 08:49:37 +0000", "Sunday, 6-Nov-94 08:49:37 -0000"}) {
+        EXPECT_EQ(parse_http_date(wire, sunday), sunday) << wire;
+        EXPECT_FALSE(parse_http_date(wire)) << wire;
+        EXPECT_FALSE(is_valid_http_response_field("Date", wire)) << wire;
+    }
+    for (const std::string_view bad : {"Sunday; 06-Nov-94 08:49:37 GMT", "Sunday,  06-Nov-94 08:49:37 GMT", ", 06-Nov-94 08:49:37 GMT", "Sunday, 006-Nov-94 08:49:37 GMT", "Sunday, 6-Nov-94 08:49:37 +0001", "Monday, 6-Nov-94 08:49:37 UTC"}) {
         EXPECT_EQ(parse_http_date(bad, sunday), std::nullopt) << bad;
     }
     constexpr std::time_t midnight{1'483'228'800};
