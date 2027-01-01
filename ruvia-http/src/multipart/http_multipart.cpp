@@ -73,32 +73,13 @@ std::string& emplace_owned_multipart_text(multipart_text& storage, std::size_t s
     return storage.emplace<std::string>();
 }
 
-void store_multipart_parameter(multipart_text& storage, const detail::mime_parameter_value& value, bool may_borrow) {
-    const auto text = value.text_;
-    if (text.empty()) {
-        storage = std::string_view{};
-        return;
+void store_multipart_parameter(multipart_text& storage, multipart_text& value, bool may_borrow) {
+    const auto* text = std::get_if<std::string_view>(&value);
+    if (text && !may_borrow && !text->empty()) {
+        emplace_owned_multipart_text(storage, text->size()).assign(*text);
+    } else {
+        storage = std::move(value);
     }
-    const bool escaped = value.decoded_size_ != text.size();
-    if (!escaped && may_borrow) {
-        storage = text;
-        return;
-    }
-    auto& owned = emplace_owned_multipart_text(storage, value.decoded_size_);
-    if (!escaped) {
-        owned.assign(text);
-        return;
-    }
-    // The quoted-string cursor validated each pair. Copy runs without
-    // revalidating them or growing the string one byte at a time.
-    owned.reserve(value.decoded_size_);
-    auto remaining = text;
-    for (auto escape = remaining.find('\\'); escape != std::string_view::npos; escape = remaining.find('\\')) {
-        owned.append(remaining.substr(0, escape));
-        owned.push_back(remaining[escape + 1]);
-        remaining.remove_prefix(escape + 2);
-    }
-    owned.append(remaining);
 }
 
 }  // namespace
@@ -436,7 +417,7 @@ multipart_parser::step_result_type multipart_parser::consume_headers() {
     } else {
         emplace_owned_multipart_text(current_content_type_, content_type.size()).assign(content_type);
     }
-    const auto fields = detail::parse_multipart_disposition(disposition->text(current_headers_));
+    auto fields = detail::parse_multipart_disposition(disposition->text(current_headers_));
     if (!fields) {
         return fields.error();
     }

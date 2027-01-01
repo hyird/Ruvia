@@ -2621,6 +2621,7 @@ enum class http_request_head_kind : std::uint8_t {
 - `Origin` 为 `null` 或以单个空格分隔的 ASCII 来源列表，主机须符合 URI 语法，不得连续重复同一来源。仅通过 WHATWG 序列化检查还不够，例如 `https://a{b}.test` 不能发出（RFC 6454 §§6.2、7.1、7.3，RFC 3986 §3.2.2）。
 - 请求和响应新生成的 `Priority`、`Content-Digest`、`Repr-Digest`、`Want-Content-Digest`、`Want-Repr-Digest` 均为非空结构化字典。字典成员和参数中的布尔真只写键名，如 `Priority: u=2, i`，不写 `i=?1`；顶层布尔项仍写 `Capsule-Protocol: ?1`。空字典省略整个字段（[RFC 9651 §§3.1.2、3.2](https://www.rfc-editor.org/rfc/rfc9651.html#section-3.2)）。
 - 同一字段节中，同名字典的成员键跨行也不能重复。每个项和内层列表各自拥有独立的参数名集合，例如 `x=(a;p b;p);p` 合法，`x=(a;p;p)` 不合法。此生成规则也适用于 `CDN-Cache-Control` 字典和 `Accept-Query`、`Capsule-Protocol` 的参数，不改变接收端遇到重复键时以后值为准的规则（[RFC 9651 §§4.1、4.2](https://www.rfc-editor.org/rfc/rfc9651.html#section-4.2)）。
+- 生成结构化数值时不写负零、多余的前导零或小数末尾多余的零；整数值的小数保留一位，如 `1.0`。接收时仍按数值解析 `02`、`-0`、`1.00` 等写法（[RFC 9651 §§4.1.4–4.1.5](https://www.rfc-editor.org/rfc/rfc9651.html#section-4.1.4)）。
 - 以上结构化字典以及 `Capsule-Protocol`、`CDN-Cache-Control` 的定义引用 RFC 8941。生成时，包括扩展成员、内层列表和参数在内，都不能使用 RFC 9651 新增的 Date（`@0`）或 Display String（`%"text"`）类型；接收时仍按新版语法识别未知扩展（[RFC 9651 §2.4](https://www.rfc-editor.org/rfc/rfc9651.html#section-2.4)）。
 - `Content-Digest` / `Repr-Digest` 的成员为字节序列，Base64 按需补齐 `=` 且填充位为零；这里只检查编码，不校验摘要内容。两种 `Want-` 偏好的成员为 `0..10` 的整数，例如 `sha-256=10, sha-512=0`。允许扩展算法（[RFC 9530 §§2–4](https://www.rfc-editor.org/rfc/rfc9530.html#section-4)）。
 - `Forwarded` 各行是非空的逗号列表。每个元素可用分号分隔参数，同一元素内参数名不得重复（不区分大小写）。`host` 按 HTTP `Host` 语法校验，端口为零个或多个十进制数字，不要求可拨号；`for` / `by` 节点的端口为 1–5 位数字或混淆标识。另校验 `proto`，保留合法扩展参数（RFC 7239 §§4–6、RFC 3986 §3.2.3）。
@@ -4385,6 +4386,8 @@ using multipart_body_parse_result = tl::expected<std::vector<multipart_part>, mu
 ```
 
 `multipart_parse_options`：`boundary_` 无默认值（必须提供）；`max_parts_` 默认 `1024`；`max_metadata_bytes_` 默认 `1024 * 1024`（1 MiB），按累计线上 part 首部字节限制解码后的名称、文件名与元数据。`max_parts_ == 0` 或 `max_metadata_bytes_ == 0` 在 `multipart_parser` 构造与 `parse_multipart_body` 入口均抛 `std::invalid_argument`。
+
+接收 `Content-Disposition` 时，`name` 和 `filename` 支持按编号拼接 MIME 分段参数，如 `filename*0*=utf-8''caf%C3%A9; filename*1=.txt`。仅解码带编码标记的段，不做字符集转换；缺段、重号或普通值与分段值并存均拒绝。独立的 `filename*` 仍忽略（[RFC 7578 §5.1.3](https://www.rfc-editor.org/rfc/rfc7578.html#section-5.1.3)）。
 
 `multipart_part`（一次性解析结果，不能由用户构造）：`name()` 为 `Content-Disposition` 的 `name`，`filename()` 为 `filename`（`has_filename()` 区分“无 filename 参数”与空 filename），`content_type()` 为 part 的媒体类型（未给出时为空；`Content-Transfer-Encoding` 为未知编码时按 RFC 2045 §6.4 返回 `application/octet-stream`），`body()` / `body_bytes()` 为 part 正文的文本或二进制视图。借用规则：未改写的名称、文件名、`Content-Type` 与正文借用调用方拥有的请求体；折叠续行的首部块与转义名称由对象自身拥有字符串存储。`name` / `filename` / `content_type` 的右值重载删除（可能指向对象内部存储）；右值可通过 `take_name() &&` / `take_filename() &&` / `take_content_type() &&` 提取为 `std::string`：内部已拥有独立字符串存储时零拷贝移出，当前仍借用请求体切片时需分配 `std::string` 复制（非 `noexcept`，抛 `std::bad_alloc` 时具强异常安全保证，原对象不变）；提取成功后仅被提取的对应元数据视图变空（`take_filename() &&` 同时将 `has_filename()` 置为 `false`），`body()` / `body_bytes()` 与其余未提取字段保持有效。`body()` / `body_bytes()` 始终借用原始输入，因此无右值限制。复制赋值先准备全部元数据再提交，失败时两端保持原值；移动不分配。
 
@@ -6881,6 +6884,8 @@ struct http_media_range final {
 #### 9.7.2 `Accept` 匹配
 
 本地生成 `Accept` 时，权重 `q` 必须放在对应媒体范围的最后。接收时允许 `q` 出现在其他参数之前，后续参数仍参与媒体类型匹配（[RFC 9110 勘误 7138](https://www.rfc-editor.org/errata/eid7138)）。
+
+仅在接收端协商 `Accept`、`Accept-Encoding`、`Accept-Language` 和 `Accept-Charset` 时，允许省略小数点前的零（如 `q=.5`），小数部分须为 1 至 3 位数字。生成字段和单项语法校验仍要求 `q=0.5` 形式。
 
 ```cpp
 enum class http_accept_token_match_mode : std::uint8_t {

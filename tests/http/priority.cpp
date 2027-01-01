@@ -33,6 +33,8 @@ void expect_priority_fields(const tl::expected<ruvia::http_priority_fields, ruvi
 }  // namespace
 
 TEST(Ruvia, http_priority_dictionary_roundtrip_and_out_of_range_peers) {
+    expect_priority_fields(ruvia::parse_http_priority("u=-0, ext=(00.1 -0.0 1.00), i;weight=0.120"), 0, true);
+    expect_priority_fields(ruvia::parse_http_priority("u=02"), 2, std::nullopt);
     for (const auto& [input, urgency, incremental] : std::array<std::tuple<std::string_view, std::optional<std::uint8_t>, std::optional<bool>>, 13>{{{"u=5;note=\"x\", i, extra=(token :YWJj:);p=?0", 5, true}, {"u=8, i=42, u=2, u=\"ignored\"", std::nullopt, std::nullopt}, {"u=0", 0, std::nullopt}, {"u=7, i=?0", 7, false}, {"extension=();u=0;i", std::nullopt, std::nullopt}, {"u=5, i", 5, true}, {"i=?1, visible, u=5", 5, true}, {R"(preview=(image;u=2 "thumbnail");enabled, i=?1;source=origin, i.preview=thumbnail)", std::nullopt, true}, {"i=?0, visible, u=3", 3, false}, {"visible, u=3", 3, std::nullopt}, {"visible, i=?0", std::nullopt, false}, {"visible", std::nullopt, std::nullopt}, {R"(ext=(image "preview");enabled, u=5)", 5, std::nullopt}}}) {
         SCOPED_TRACE(input);
         const auto parsed = ruvia::parse_http_priority(input);

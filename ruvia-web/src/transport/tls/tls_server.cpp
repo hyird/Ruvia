@@ -469,7 +469,9 @@ std::optional<std::span<const std::byte>> client_hello_list(SSL* ssl, unsigned i
     if (SSL_client_hello_get0_ext(ssl, type, &bytes, &size) != 1) {
         return std::span<const std::byte>{};
     }
-    return parse_tls_length_prefixed_list(std::as_bytes(std::span<const unsigned char>(bytes, size)), prefix);
+    // Each requested extension contains at least one uint16 or one
+    // nonempty, length-prefixed ALPN name. Only absence means no entries.
+    return parse_tls_length_prefixed_list(std::as_bytes(std::span<const unsigned char>(bytes, size)), prefix, 2U);
 }
 
 template <typename t_type, std::size_t inline_capacity>

@@ -314,6 +314,21 @@ TEST(Ruvia, multipart_disposition_quoting_case_utf8_and_filename_star) {
     expect_both_parsers(case_wire, make_options("form"), case_parts);
 }
 
+TEST(Ruvia, multipart_disposition_reassembles_numbered_mime_parameters) {
+    constexpr std::string_view wire =
+        "--b\r\nContent-Disposition: form-data; NAME*1=\"\\\"s\"; filename*2=.txt;\r\n"
+        " name*0=field; filename*0*=utf-8'en'caf%C3; Filename*1*=%A9%20report\r\n\r\nx\r\n"
+        "--b\r\nContent-Disposition: form-data; name*=utf-8''a%2Bb; filename*0=\"\"; filename*1*=\r\n\r\ny\r\n"
+        "--b\r\nContent-Disposition: form-data; name=a%2Bb; filename*=UTF-8''ignored\r\n\r\nz\r\n--b--\r\n";
+    const auto options = make_options("b");
+    expect_both_parsers(wire, options, std::array{expected_part{"field\"s", "x", "café report.txt"}, expected_part{"a+b", "y", ""}, expected_part{"a%2Bb", "z"}});
+
+    for (const auto parameters : {"name=x; name*0=y", "name*0=x; NAME*0*=''y", "name*1=x", "name*00=x", "name=x; filename=a; filename*0=b", "name=x; filename*0=a; filename*2=b", "name=x; filename*0*=utf-8''bad%2"}) {
+        SCOPED_TRACE(parameters);
+        expect_both_fail("--b\r\nContent-Disposition: form-data; " + std::string(parameters) + "\r\n\r\nx\r\n--b--\r\n", options, http_status::bad_request, {}, "multipart_invalid_content_disposition", true);
+    }
+}
+
 TEST(Ruvia, multipart_calendar_allows_repeated_components_and_optional_information) {
     const auto options = make_options("b");
     const auto wire = [](std::string_view type) {

@@ -1,10 +1,12 @@
 #include "fields/http_sf_parser.h"
 
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 #include "fields/http_field_text.h"
@@ -336,38 +338,35 @@ bool http_sf_parser::parse_byte_sequence() noexcept {
 
 bool http_sf_parser::parse_number_or_date(http_sf_value& value, bool is_date) noexcept {
     const bool negative = consume('-');
-    std::size_t digits = 0;
-    std::int64_t number = 0;
-    while (!empty() && peek() >= '0' && peek() <= '9') {
-        if (++digits > 15) {
-            return false;
-        }
-        number = number * 10 + (peek() - '0');
-        advance();
-    }
-    if (digits == 0) {
+    // A field-line boundary inserts a comma. Inspect at most one extra digit.
+    const auto text = remaining_.substr(0, 16);
+    std::uint64_t magnitude{};
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), magnitude);
+    const auto digits = static_cast<std::size_t>(end - text.data());
+    const bool generating = mode_ != mode::recipient;
+    if (error != std::errc{} || digits > 15 || (generating && digits > 1 && text.front() == '0')) {
         return false;
     }
+    advance_contiguous(digits);
+    value = {};
     if (consume('.')) {
-        if (is_date || digits > 12) {
+        const auto tail = remaining_.substr(0, 4);
+        const auto fraction = tail.substr(0, tail.find_first_not_of("0123456789"));
+        if (is_date || digits > 12 || fraction.empty() || fraction.size() > 3) {
             return false;
         }
-        std::size_t fraction_digits = 0;
-        while (!empty() && peek() >= '0' && peek() <= '9') {
-            if (++fraction_digits > 3) {
-                return false;
-            }
-            advance();
-        }
-        if (fraction_digits == 0) {
+        if (generating && fraction.ends_with('0') && (fraction.size() > 1 || (negative && magnitude == 0))) {
             return false;
         }
-        value = {};
+        advance_contiguous(fraction.size());
         value.kind_ = http_sf_value::kind_type::decimal;
         return true;
     }
-    value = {};
+    if (generating && negative && magnitude == 0) {
+        return false;
+    }
     if (!is_date) {
+        const auto number = static_cast<std::int64_t>(magnitude);
         value.kind_ = http_sf_value::kind_type::integer;
         value.int_ = negative ? -number : number;
     }

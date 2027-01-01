@@ -992,6 +992,14 @@ TEST(Ruvia, generated_digest_trailers_check_keys_across_lines_and_appends) {
     EXPECT_EQ(received.fields().back().value(), "b=:Yg==:, a=:Yw==:");
 }
 
+TEST(Ruvia, generated_structured_fields_use_canonical_numbers) {
+    for (const auto value : {"u=-0", "u=02", "ext=-0.0", "ext=(1.00)", "i;weight=0.120", "ext=00.1"}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("Priority", value)) << value;
+        EXPECT_FALSE(is_valid_http_response_field("Priority", value)) << value;
+    }
+    EXPECT_TRUE(is_valid_http_response_field("Priority", "u=0, ext=(-0.001 0.0 1.01);weight=0.12"));
+}
+
 TEST(Ruvia, generated_structured_fields_use_the_types_of_their_defining_rfc) {
     for (const auto value : {"u=3, ext=@123", R"(ext=%"demo")", "ext=(token @-1)", R"(ext=(token;label=%"demo"))", "ext=(token);at=@0"}) {
         SCOPED_TRACE(value);
@@ -1285,6 +1293,19 @@ TEST(Ruvia, http_quoted_string_and_field_visitors) {
 }
 
 // --- Content negotiation (Accept-Encoding, Accept, Accept-Language, Accept-Charset) ---
+
+TEST(Ruvia, negotiation_accepts_omitted_leading_zero_only_on_receipt) {
+    EXPECT_EQ(media_quality({"text/*, text/plain;q=.125"}, "text/plain"), 125);
+    EXPECT_EQ(token_quality({"en;Q=.5"}, "en-US", http_accept_token_match_mode::language_prefix), 500);
+    http_accepted_encoding_quality coding;
+    coding.update("gzip;q=.01, *;q=1", "gzip");
+    EXPECT_EQ(coding.quality(), 10);
+    for (auto weight : {".", ".1234", ".1x", "..5", ".0"}) {
+        EXPECT_EQ(media_quality({std::string("text/plain;q=") + weight, "*/*"}, "text/plain"), 0);
+    }
+    EXPECT_FALSE(is_valid_http_request_application_field("Accept", "text/plain;q=.5"));
+    EXPECT_FALSE(is_valid_http_response_field("Accept-Encoding", "gzip;q=.5"));
+}
 
 TEST(Ruvia, http_accept_encoding_negotiation_and_identity_defaults) {
     // Wire Accept-Encoding snapshot across absent, empty, wildcard, alias, and multi-line exclusion rules.

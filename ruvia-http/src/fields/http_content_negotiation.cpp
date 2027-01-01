@@ -206,7 +206,7 @@ struct http_media_type_parameters final {
                 if (role == parameter_role::generated_range && end != remaining.size()) {
                     return false;
                 }
-                const auto parsed = parse_http_quality_value(http_trim_ows(remaining.substr(0, end)));
+                const auto parsed = parse_negotiation_quality(http_trim_ows(remaining.substr(0, end)), candidates ? http_field_list_role::recipient : http_field_list_role::sender);
                 remaining.remove_prefix(end);
                 if (!parsed && !candidates) {
                     return false;
@@ -836,23 +836,33 @@ std::optional<std::string_view> negotiate_request_token(const http_request& requ
     return selection.best_;
 }
 
-std::optional<int> parse_http_quality_value(std::string_view value) noexcept {
-    if (value == "0" || value == "1") {
-        return value.front() == '1' ? 1000 : 0;
-    }
-    if (value.size() < 2 || value.size() > 5 || value[1] != '.' || (value[0] != '0' && value[0] != '1')) {
+std::optional<int> detail::parse_negotiation_quality(std::string_view value, http_field_list_role role) noexcept {
+    const bool one = value.starts_with('1');
+    if (one || value.starts_with('0')) {
+        value.remove_prefix(1);
+        if (value.empty()) {
+            return one ? 1000 : 0;
+        }
+    } else if (role == http_field_list_role::sender || value.size() < 2) {
         return std::nullopt;
     }
-    int quality = value[0] == '1' ? 1000 : 0;
+    if (!value.starts_with('.') || value.size() > 4) {
+        return std::nullopt;
+    }
+    int quality = one ? 1000 : 0;
     int scale = 100;
-    for (std::size_t index = 2; index < value.size(); ++index) {
-        if (value[index] < '0' || value[index] > '9' || (value[0] == '1' && value[index] != '0')) {
+    for (const char digit : value.substr(1)) {
+        if (digit < '0' || digit > (one ? '0' : '9')) {
             return std::nullopt;
         }
-        quality += (value[index] - '0') * scale;
+        quality += (digit - '0') * scale;
         scale /= 10;
     }
     return quality;
+}
+
+std::optional<int> parse_http_quality_value(std::string_view value) noexcept {
+    return detail::parse_negotiation_quality(value, http_field_list_role::sender);
 }
 
 std::optional<http_media_range> parse_http_media_range(borrowed_text value) noexcept {

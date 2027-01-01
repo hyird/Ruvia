@@ -74,6 +74,11 @@ template <typename visitor_type>
     return false;
 }
 
+struct mime_parameter_value final {
+    std::string_view text_;
+    std::size_t decoded_size_;
+};
+
 [[nodiscard]] std::optional<mime_parameter_value> consume_mime_parameter_value(std::string_view& input) noexcept {
     if (!input.starts_with('"')) {
         const auto token = http_consume_mime_token(input);
@@ -107,7 +112,7 @@ struct message_parameter final {
     std::array<section, max_mime_parameters> sections_;
     std::uint64_t seen_{0};
     bool standalone_{false};
-    bool nonempty_{false};
+    std::size_t decoded_size_{0};
 
     [[nodiscard]] bool consume(std::string_view suffix, std::string_view& input) noexcept {
         const bool quoted = input.starts_with('"');
@@ -154,6 +159,7 @@ struct message_parameter final {
                 }
             }
             for (std::size_t i = 0; i < text.size(); ++i) {
+                ++decoded_size_;
                 if (text[i] == '%') {
                     if (!decode_percent_byte(text, i)) {
                         return false;
@@ -163,15 +169,20 @@ struct message_parameter final {
                     return false;
                 }
             }
+        } else {
+            decoded_size_ += value->decoded_size_;
         }
         seen_ |= bit;
-        nonempty_ |= !text.empty();
         sections_[index] = {text.data(), text.size(), encoded};
         return true;
     }
 
+    [[nodiscard]] bool has_gap() const noexcept {
+        return (seen_ & (seen_ + 1)) != 0;
+    }
+
     [[nodiscard]] bool complete() const noexcept {
-        return nonempty_ && (seen_ & (seen_ + 1)) == 0;
+        return decoded_size_ != 0 && !has_gap();
     }
 
     // Read the validated sections in order without concatenating them.
@@ -202,6 +213,20 @@ struct message_parameter final {
 
     [[nodiscard]] cursor begin_value() const noexcept {
         return {std::span(sections_).first(static_cast<std::size_t>(std::popcount(seen_)))};
+    }
+
+    [[nodiscard]] multipart_disposition::text disposition_value() const {
+        const auto& first = sections_.front();
+        if (seen_ == 1 && first.size_ == decoded_size_) {
+            return std::string_view(first.data_, first.size_);
+        }
+        std::string result;
+        result.reserve(decoded_size_);
+        auto input = begin_value();
+        for (auto byte = input.next(); byte != -1; byte = input.next()) {
+            result.push_back(static_cast<char>(byte));
+        }
+        return result;
     }
 };
 
@@ -582,35 +607,33 @@ std::optional<mime_field> read_mime_field(std::string_view& headers) noexcept {
     return mime_field{name, value.substr(0, size), first_line_size};
 }
 
-tl::expected<multipart_disposition, multipart_parse_error> parse_multipart_disposition(std::string_view disposition) noexcept {
+tl::expected<multipart_disposition, multipart_parse_error> parse_multipart_disposition(std::string_view disposition) {
     if (!http_consume_mime_spacing(disposition) || !http_ascii_equals_ignore_case(http_consume_mime_token(disposition), "form-data")) {
         return tl::unexpected(multipart_parse_error::invalid_content_disposition);
     }
 
-    std::optional<mime_parameter_value> name;
-    std::optional<mime_parameter_value> filename;
+    message_parameter name, filename;
     const bool valid = http_visit_mime_parameters(disposition, [&](std::string_view key, std::string_view& remaining) noexcept {
-        const auto value = consume_mime_parameter_value(remaining);
-        if (!value) {
-            return false;
+        const auto attribute = key.substr(0, key.find('*'));
+        const auto suffix = key.substr(attribute.size());
+        if (http_ascii_equals_ignore_case(attribute, "name")) {
+            return name.consume(suffix, remaining);
         }
-        // RFC 7578 section 4.2 forbids senders to use filename*; recipients get no
-        // reject rule, so it falls through with the other unknown parameters.
-        if (http_ascii_equals_ignore_case(key, "name")) {
-            name = value;
-        } else if (http_ascii_equals_ignore_case(key, "filename")) {
-            filename = value;
+        // RFC 7578 §§4.2, 5.1.3: ignore standalone filename*, but recover
+        // numbered MIME continuations without guessing a character set.
+        if (suffix != "*" && http_ascii_equals_ignore_case(attribute, "filename")) {
+            return filename.consume(suffix, remaining);
         }
-        return true;
+        return consume_mime_parameter_value(remaining).has_value();
     });
-    if (!valid) {
+    if (!valid || name.has_gap() || filename.has_gap()) {
         return tl::unexpected(multipart_parse_error::invalid_content_disposition);
     }
-    if (!name) {
+    if (!name.seen_) {
         return tl::unexpected(multipart_parse_error::missing_field_name);
     }
 
-    return multipart_disposition{*name, filename};
+    return multipart_disposition{name.disposition_value(), filename.seen_ ? std::optional(filename.disposition_value()) : std::nullopt};
 }
 
 }  // namespace ruvia::detail

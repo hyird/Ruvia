@@ -471,6 +471,12 @@ TEST(RuviaHttpPublicApi, cookie_attributes_ignore_only_values_above_1024_trimmed
     const auto now = system_clock::time_point{};
     const std::string limit(1024, 'x');
     const auto path = "/" + limit.substr(1);
+    const auto extensions = "id=long; X=" + limit + "x; Flag; Y=" + limit + "x; X=" + limit;
+    const auto received = ruvia::parse_set_cookie(extensions);
+    ASSERT_TRUE(received);
+    const auto rewritten = received->rewrite();
+    ASSERT_TRUE(rewritten);
+    EXPECT_EQ(*rewritten, "id=long; Flag; X=" + limit);
     const auto field = "id=long; Path=\t" + path + " \t; Path=" + path + "x; Secure=" + limit + "y; HttpOnly=" + limit + "; SameSite=Lax; SameSite=" + limit + "x; Max-Age=60; Max-Age=" + std::string(1025, '0');
     const auto parsed = ruvia::parse_set_cookie(field);
     ASSERT_TRUE(parsed);

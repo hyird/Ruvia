@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
 
 #include "ruvia/http_multipart.h"
 
@@ -12,11 +13,6 @@ namespace ruvia::detail {
 
 inline constexpr std::size_t max_multipart_preamble_bytes = std::size_t{64} * 1024;
 inline constexpr std::size_t max_multipart_delimiter_line_bytes = std::size_t{64} * 1024;
-
-struct mime_parameter_value final {
-    std::string_view text_;
-    std::size_t decoded_size_{0};
-};
 
 [[nodiscard]] std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string_view suffix) noexcept;
 
@@ -90,10 +86,11 @@ struct mime_field final {
 [[nodiscard]] std::optional<mime_field> read_mime_field(std::string_view& headers) noexcept;
 
 struct multipart_disposition final {
-    mime_parameter_value name_;
-    std::optional<mime_parameter_value> filename_;
+    using text = std::variant<std::string_view, std::string>;
+    text name_;
+    std::optional<text> filename_;
 };
 
-[[nodiscard]] tl::expected<multipart_disposition, multipart_parse_error> parse_multipart_disposition(std::string_view disposition) noexcept;
+[[nodiscard]] tl::expected<multipart_disposition, multipart_parse_error> parse_multipart_disposition(std::string_view disposition);
 
 }  // namespace ruvia::detail

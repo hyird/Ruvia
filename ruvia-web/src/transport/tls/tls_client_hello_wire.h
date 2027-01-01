@@ -15,17 +15,23 @@ namespace ruvia::detail {
     return static_cast<std::uint16_t>((hi << 8U) | lo);
 }
 
-// Validates a 1-byte or 2-byte length-prefixed TLS vector that fills `raw`
-// exactly, returning the inner byte span.
-[[nodiscard]] inline std::optional<std::span<const std::byte>> parse_tls_length_prefixed_list(std::span<const std::byte> raw, std::size_t prefix_bytes, std::size_t min_length = 0) noexcept {
+// Consume one TLS vector, leaving any following fields for the caller.
+[[nodiscard]] inline std::optional<std::span<const std::byte>> consume_tls_vector(std::span<const std::byte>& raw, std::size_t prefix_bytes, std::size_t min_length = 0) noexcept {
     if (raw.size() < prefix_bytes) {
         return std::nullopt;
     }
     const std::size_t length = prefix_bytes == 1U ? static_cast<std::size_t>(std::to_integer<unsigned int>(raw[0])) : static_cast<std::size_t>(read_tls_be16(raw.data()));
-    if (length < min_length || length != raw.size() - prefix_bytes) {
+    if (length < min_length || length > raw.size() - prefix_bytes) {
         return std::nullopt;
     }
-    return raw.subspan(prefix_bytes, length);
+    const auto value = raw.subspan(prefix_bytes, length);
+    raw = raw.subspan(prefix_bytes + length);
+    return value;
+}
+
+[[nodiscard]] inline std::optional<std::span<const std::byte>> parse_tls_length_prefixed_list(std::span<const std::byte> raw, std::size_t prefix_bytes, std::size_t min_length = 0) noexcept {
+    const auto list = consume_tls_vector(raw, prefix_bytes, min_length);
+    return raw.empty() ? list : std::nullopt;
 }
 
 template <typename callback_type>
@@ -41,13 +47,12 @@ template <typename callback_type>
 
 template <typename callback_type>
 [[nodiscard]] bool for_each_tls_alpn(std::span<const std::byte> bytes, callback_type&& callback) {
-    for (std::size_t pos = 0; pos < bytes.size();) {
-        const auto length = static_cast<std::size_t>(std::to_integer<unsigned int>(bytes[pos]));
-        if (length == 0U || pos + 1U + length > bytes.size()) {
+    while (!bytes.empty()) {
+        const auto name = consume_tls_vector(bytes, 1U, 1U);
+        if (!name) {
             return false;
         }
-        callback(std::string_view(reinterpret_cast<const char*>(bytes.data() + pos + 1U), length));
-        pos += 1U + length;
+        callback(std::string_view(reinterpret_cast<const char*>(name->data()), name->size()));
     }
     return true;
 }
@@ -59,30 +64,22 @@ template <typename callback_type>
 // the unique host_name entry if present.
 [[nodiscard]] inline bool parse_tls_server_name_extension(std::span<const std::byte> ext_data, bool strict_single_host, std::size_t max_host_name_length, std::string_view& host_name_out) noexcept {
     host_name_out = {};
-    const auto list = parse_tls_length_prefixed_list(ext_data, 2U, 1U);
+    auto list = parse_tls_length_prefixed_list(ext_data, 2U, 4U);
     if (!list) {
         return false;
     }
-    std::size_t pos = 0;
     std::bitset<256> seen;
-    while (pos < list->size()) {
-        if (pos + 3U > list->size()) {
-            return false;
-        }
-        const auto name_type = std::to_integer<std::uint8_t>((*list)[pos]);
-        const std::size_t name_len = read_tls_be16(list->data() + pos + 1U);
-        pos += 3U;
-        if (name_len == 0U || pos + name_len > list->size()) {
-            return false;
-        }
-        if (seen[name_type] || (strict_single_host && (name_type != 0U || name_len > max_host_name_length))) {
+    while (!list->empty()) {
+        const auto name_type = std::to_integer<std::uint8_t>(list->front());
+        *list = list->subspan(1);
+        const auto name = consume_tls_vector(*list, 2U, 1U);
+        if (!name || seen[name_type] || (strict_single_host && (name_type != 0U || name->size() > max_host_name_length))) {
             return false;
         }
         seen[name_type] = true;
         if (name_type == 0U) {
-            host_name_out = std::string_view(reinterpret_cast<const char*>(list->data() + pos), name_len);
+            host_name_out = std::string_view(reinterpret_cast<const char*>(name->data()), name->size());
         }
-        pos += name_len;
     }
     return true;
 }

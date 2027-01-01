@@ -397,6 +397,22 @@ namespace {
     return message.subspan(4U, body_len);
 }
 
+// Check only the framing; the handshake verifies the binder data.
+[[nodiscard]] bool valid_offered_psks(std::span<const std::byte> bytes) noexcept {
+    auto identities = detail::consume_tls_vector(bytes, 2U, 7U);
+    auto binders = detail::parse_tls_length_prefixed_list(bytes, 2U, 33U);
+    if (!identities || !binders) {
+        return false;
+    }
+    while (!identities->empty()) {
+        if (!detail::consume_tls_vector(*identities, 2U, 1U) || identities->size() < 4U || !detail::consume_tls_vector(*binders, 1U, 32U)) {
+            return false;
+        }
+        *identities = identities->subspan(4U);  // obfuscated_ticket_age
+    }
+    return binders->empty();
+}
+
 struct client_hello_extension_sink final {
     std::string& server_name_;
     std::vector<std::uint16_t>& supported_groups_;
@@ -407,6 +423,14 @@ struct client_hello_extension_sink final {
 };
 
 [[nodiscard]] bool parse_client_hello_extension(std::uint16_t ext_type, std::span<const std::byte> ext_bytes, client_hello_extension_sink& info) {
+    const auto read_codes = [ext_bytes](std::size_t prefix, std::vector<std::uint16_t>& values) {
+        const auto list = detail::parse_tls_length_prefixed_list(ext_bytes, prefix, 2U);
+        return list && detail::for_each_tls_u16(*list, [&values](std::uint16_t value) {
+            if (!is_tls_grease_value(value)) {
+                values.push_back(value);
+            }
+        });
+    };
     switch (ext_type) {
         case 0x0000U: {  // server_name
             std::string_view host_name;
@@ -418,14 +442,12 @@ struct client_hello_extension_sink final {
             }
             return true;
         }
-        case 0x000aU: {  // supported_groups
-            const auto list = detail::parse_tls_length_prefixed_list(ext_bytes, 2U, 2U);
-            return list && detail::for_each_tls_u16(*list, [&info](std::uint16_t group) {
-                if (!is_tls_grease_value(group)) {
-                    info.supported_groups_.push_back(group);
-                }
-            });
-        }
+        case 0x000aU:  // supported_groups
+            return read_codes(2U, info.supported_groups_);
+        case 0x000dU:  // signature_algorithms
+            return read_codes(2U, info.signature_algorithms_);
+        case 0x002bU:  // supported_versions
+            return read_codes(1U, info.supported_versions_);
         case 0x000bU: {  // ec_point_formats
             const auto list = detail::parse_tls_length_prefixed_list(ext_bytes, 1U, 1U);
             if (!list) {
@@ -436,14 +458,6 @@ struct client_hello_extension_sink final {
             }
             return true;
         }
-        case 0x000dU: {  // signature_algorithms
-            const auto list = detail::parse_tls_length_prefixed_list(ext_bytes, 2U, 2U);
-            return list && detail::for_each_tls_u16(*list, [&info](std::uint16_t scheme) {
-                if (!is_tls_grease_value(scheme)) {
-                    info.signature_algorithms_.push_back(scheme);
-                }
-            });
-        }
         case 0x0010U: {  // application_layer_protocol_negotiation
             const auto list = detail::parse_tls_length_prefixed_list(ext_bytes, 2U, 1U);
             return list && detail::for_each_tls_alpn(*list, [&info](std::string_view proto) {
@@ -453,13 +467,42 @@ struct client_hello_extension_sink final {
                 }
             });
         }
-        case 0x002bU: {  // supported_versions
-            const auto list = detail::parse_tls_length_prefixed_list(ext_bytes, 1U, 2U);
-            return list && detail::for_each_tls_u16(*list, [&info](std::uint16_t ver) {
-                if (!is_tls_grease_value(ver)) {
-                    info.supported_versions_.push_back(ver);
-                }
+        case 0x0015U:  // padding (RFC 7685 §3)
+            return std::ranges::all_of(ext_bytes, [](std::byte byte) {
+                return byte == std::byte{0};
             });
+        case 0x0029U:  // pre_shared_key
+            return valid_offered_psks(ext_bytes);
+        case 0x002aU:  // early_data
+        case 0x0031U:  // post_handshake_auth
+            return ext_bytes.empty();
+        case 0x002cU:  // cookie
+            return detail::parse_tls_length_prefixed_list(ext_bytes, 2U, 1U).has_value();
+        case 0x002dU:  // psk_key_exchange_modes
+            return detail::parse_tls_length_prefixed_list(ext_bytes, 1U, 1U).has_value();
+        case 0x0032U: {  // signature_algorithms_cert, distinct from signature_algorithms
+            const auto list = detail::parse_tls_length_prefixed_list(ext_bytes, 2U, 2U);
+            return list && list->size() % 2U == 0U;
+        }
+        case 0x002fU:    // certificate_authorities
+        case 0x0033U: {  // key_share: an empty list requests a HelloRetryRequest
+            const bool shares = ext_type == 0x0033U;
+            auto list = detail::parse_tls_length_prefixed_list(ext_bytes, 2U, shares ? 0U : 3U);
+            if (!list) {
+                return false;
+            }
+            while (!list->empty()) {
+                if (shares) {
+                    if (list->size() < 2U) {
+                        return false;
+                    }
+                    *list = list->subspan(2U);  // NamedGroup
+                }
+                if (!detail::consume_tls_vector(*list, 2U, 1U)) {
+                    return false;
+                }
+            }
+            return true;
         }
         default:
             return true;
@@ -470,71 +513,30 @@ struct client_hello_extension_sink final {
 
 std::optional<tls_client_hello> parse_tls_client_hello(std::span<const std::byte> message) {
     const auto body_span = unwrap_client_hello_body(message);
-    if (!body_span) {
+    if (!body_span || body_span->size() < 34U) {
         return std::nullopt;
     }
-    const auto body = *body_span;
-    std::size_t cursor = 0;
-    const auto read_u8 = [&](std::uint8_t& out) noexcept {
-        if (cursor + 1U > body.size()) {
-            return false;
-        }
-        out = std::to_integer<std::uint8_t>(body[cursor++]);
-        return true;
-    };
-    const auto read_u16 = [&](std::uint16_t& out) noexcept {
-        if (cursor + 2U > body.size()) {
-            return false;
-        }
-        out = detail::read_tls_be16(body.data() + cursor);
-        cursor += 2U;
-        return true;
-    };
-
     tls_client_hello info;
-    if (!read_u16(info.legacy_version_)) {
+    info.legacy_version_ = detail::read_tls_be16(body_span->data());
+    auto body = body_span->subspan(34U);  // legacy_version and random
+    const auto session = detail::consume_tls_vector(body, 1U);
+    const auto suites = detail::consume_tls_vector(body, 2U, 2U);
+    const auto compression = detail::consume_tls_vector(body, 1U, 1U);
+    if (!session || session->size() > 32U || !suites || suites->size() % 2U != 0U || !compression) {
         return std::nullopt;
     }
-    // 32-byte ClientHello random.
-    if (cursor + 32U > body.size()) {
-        return std::nullopt;
-    }
-    cursor += 32U;
-
-    // Session ID (0..32 bytes).
-    std::uint8_t session_id_len = 0;
-    if (!read_u8(session_id_len) || session_id_len > 32U || cursor + session_id_len > body.size()) {
-        return std::nullopt;
-    }
-    cursor += session_id_len;
-
-    // Cipher suites (2-byte byte length, non-empty, even).
-    std::uint16_t cipher_bytes = 0;
-    if (!read_u16(cipher_bytes) || cipher_bytes < 2U || (cipher_bytes % 2U) != 0U || cursor + cipher_bytes > body.size()) {
-        return std::nullopt;
-    }
-    info.cipher_suites_.reserve(cipher_bytes / 2U);
-    (void)detail::for_each_tls_u16(body.subspan(cursor, cipher_bytes), [&info](std::uint16_t suite) {
+    info.cipher_suites_.reserve(suites->size() / 2U);
+    (void)detail::for_each_tls_u16(*suites, [&info](std::uint16_t suite) {
         if (!is_tls_grease_value(suite)) {
             info.cipher_suites_.push_back(suite);
         }
     });
-    cursor += cipher_bytes;
-
-    // Compression methods (1-byte length, non-empty).
-    std::uint8_t comp_len = 0;
-    if (!read_u8(comp_len) || comp_len == 0U || cursor + comp_len > body.size()) {
-        return std::nullopt;
-    }
-    const bool null_compression_only = comp_len == 1U && body[cursor] == std::byte{0};
-    cursor += comp_len;
-
-    if (cursor == body.size()) {
+    const bool null_compression_only = compression->size() == 1U && compression->front() == std::byte{0};
+    if (body.empty()) {
         return info;
     }
-
-    std::uint16_t extensions_len = 0;
-    if (!read_u16(extensions_len) || cursor + extensions_len != body.size()) {
+    auto extensions = detail::parse_tls_length_prefixed_list(body, 2U);
+    if (!extensions) {
         return std::nullopt;
     }
 
@@ -548,15 +550,14 @@ std::optional<tls_client_hello> parse_tls_client_hello(std::span<const std::byte
     };
     // RFC 9846 §4.3: each wire type occurs at most once, before GREASE filtering.
     std::bitset<65536> seen_extensions;
-    while (cursor < body.size()) {
-        std::uint16_t ext_type = 0;
-        std::uint16_t ext_len = 0;
-        if (!read_u16(ext_type) || !read_u16(ext_len) || cursor + ext_len > body.size()) {
+    while (!extensions->empty()) {
+        if (extensions->size() < 4U) {
             return std::nullopt;
         }
-        const auto ext_bytes = body.subspan(cursor, ext_len);
-        cursor += ext_len;
-        if (seen_extensions[ext_type] || (ext_type == 0x0029U && cursor != body.size())) {
+        const auto ext_type = detail::read_tls_be16(extensions->data());
+        *extensions = extensions->subspan(2U);
+        const auto ext_bytes = detail::consume_tls_vector(*extensions, 2U);
+        if (!ext_bytes || seen_extensions[ext_type] || (ext_type == 0x0029U && (!extensions->empty() || !seen_extensions[0x002dU]))) {
             return std::nullopt;
         }
         seen_extensions[ext_type] = true;
@@ -565,11 +566,14 @@ std::optional<tls_client_hello> parse_tls_client_hello(std::span<const std::byte
             continue;
         }
         info.extensions_.push_back(ext_type);
-        if (!parse_client_hello_extension(ext_type, ext_bytes, extension_sink)) {
+        if (!parse_client_hello_extension(ext_type, *ext_bytes, extension_sink)) {
             return std::nullopt;
         }
     }
 
+    if (seen_extensions[0x002aU] && !seen_extensions[0x0029U]) {
+        return std::nullopt;
+    }
     // RFC 9846 §§4.2.2, 4.3.1: supported_versions may also advertise
     // only older protocols, for which other compression methods are legal.
     if ((info.legacy_version_ != 0x0303U || !null_compression_only) && std::ranges::find(info.supported_versions_, 0x0304U) != info.supported_versions_.end()) {
@@ -579,7 +583,7 @@ std::optional<tls_client_hello> parse_tls_client_hello(std::span<const std::byte
 }
 
 std::optional<tls_client_hello> parse_tls_client_hello(std::string_view message) {
-    return parse_tls_client_hello(std::span<const std::byte>(reinterpret_cast<const std::byte*>(message.data()), message.size()));
+    return parse_tls_client_hello(std::as_bytes(std::span(message)));
 }
 
 std::optional<tls_client_hello_fingerprints> compute_tls_client_hello_fingerprints(std::span<const std::byte> message, connection_carrier carrier) {
@@ -591,11 +595,7 @@ std::optional<tls_client_hello_fingerprints> compute_tls_client_hello_fingerprin
 }
 
 std::optional<tls_client_hello_fingerprints> compute_tls_client_hello_fingerprints(std::string_view message, connection_carrier carrier) {
-    const auto parsed = parse_tls_client_hello(message);
-    if (!parsed.has_value()) {
-        return std::nullopt;
-    }
-    return parsed->fingerprints(carrier);
+    return compute_tls_client_hello_fingerprints(std::as_bytes(std::span(message)), carrier);
 }
 
 }  // namespace ruvia

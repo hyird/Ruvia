@@ -525,8 +525,13 @@ struct generated_cookie_attributes final {
 }
 
 struct set_cookie_member final {
+    std::string_view raw_;
     std::string_view name_;
     std::optional<std::string_view> value_;
+
+    [[nodiscard]] bool oversized_attribute() const noexcept {
+        return value_ && value_->size() > detail::max_cookie_attribute_value_bytes;
+    }
 };
 
 std::optional<set_cookie_member> scan_set_cookie_member(std::string_view& remaining) noexcept {
@@ -547,6 +552,7 @@ std::optional<set_cookie_member> scan_set_cookie_member(std::string_view& remain
     const auto member = remaining.substr(0, end);
     remaining.remove_prefix(end + (end != remaining.size()));
     return set_cookie_member{
+        .raw_ = member,
         .name_ = http_trim_ows(member.substr(0, equals)),
         .value_ = equals == std::string_view::npos ? std::nullopt : std::optional(http_trim_ows(member.substr(equals + 1))),
     };
@@ -756,13 +762,11 @@ std::optional<http_set_cookie_view> parse_set_cookie(std::string_view value) noe
         if (!member) {
             return std::nullopt;
         }
-        const auto attribute = member->name_;
-        const auto argument = member->value_.value_or(std::string_view{});
-        const auto kind = classify_cookie_attribute(attribute);
-        if (kind != cookie_attribute_kind::extension && argument.size() > detail::max_cookie_attribute_value_bytes) {
+        if (member->oversized_attribute()) {
             continue;
         }
-        switch (kind) {
+        const auto argument = member->value_.value_or(std::string_view{});
+        switch (classify_cookie_attribute(member->name_)) {
             case cookie_attribute_kind::path:
                 // A missing leading slash selects the default-path; last Path wins.
                 result.set(http_set_cookie_attribute::path);
@@ -796,11 +800,7 @@ std::optional<http_set_cookie_view> parse_set_cookie(std::string_view value) noe
                 result.set(http_set_cookie_attribute::partitioned);
                 break;
             case cookie_attribute_kind::extension: {
-                auto text = tail.substr(0, tail.size() - value.size());
-                if (text.ends_with(';')) {
-                    text.remove_suffix(1);
-                }
-                text = http_trim_ows(text);
+                const auto text = http_trim_ows(member->raw_);
                 if (!text.empty()) {
                     if (result.extension_tail_.empty()) {
                         result.extension_tail_ = tail;
@@ -851,10 +851,9 @@ tl::expected<std::string, set_cookie_rewrite_error> http_set_cookie_view::rewrit
         // order, without re-emitting any recognized attribute from the input.
         auto tail = extension_tail_;
         while (!tail.empty()) {
-            const auto member = tail.substr(0, tail.find(';'));
-            tail.remove_prefix(member.size() + (member.size() != tail.size()));
-            const auto text = http_trim_ows(member);
-            if (!text.empty() && classify_cookie_attribute(cookie_attribute_name(text)) == cookie_attribute_kind::extension) {
+            const auto member = *scan_set_cookie_member(tail);
+            const auto text = http_trim_ows(member.raw_);
+            if (!text.empty() && !member.oversized_attribute() && classify_cookie_attribute(member.name_) == cookie_attribute_kind::extension) {
                 wire.append("; ").append(text);
             }
         }

@@ -36,6 +36,38 @@ TEST(RuviaHttpPublicApi, tls_client_hello_rejects_ambiguous_extensions_and_empty
     EXPECT_FALSE(parse("\x00\x0a\x00\x02\x00\x00"sv));
     EXPECT_FALSE(parse("\x00\x0d\x00\x02\x00\x00"sv));
     EXPECT_FALSE(parse("\x00\x29\x00\x00\x00\x17\x00\x00"sv));
+
+    EXPECT_TRUE(parse("\x00\x15\x00\x00\x00\x31\x00\x00"sv));
+    EXPECT_FALSE(parse("\x00\x15\x00\x02\x00\x01"sv));
+    EXPECT_FALSE(parse("\x00\x31\x00\x01\x00"sv));
+    EXPECT_FALSE(parse("\x00\x2c\x00\x02\x00\x00"sv));
+    EXPECT_FALSE(parse("\x00\x2f\x00\x05\x00\x03\x00\x02x"sv));
+    EXPECT_FALSE(parse("\x00\x32\x00\x05\x00\x03\x04\x03\x04"sv));
+    const auto distinct = parse("\x00\x0d\x00\x04\x00\x02\x04\x03\x00\x32\x00\x04\x00\x02\x08\x04"sv);
+    ASSERT_TRUE(distinct);
+    ASSERT_EQ(distinct->signature_algorithms().size(), 1U);
+    EXPECT_EQ(distinct->signature_algorithms().front(), 0x0403U);
+
+    constexpr auto groups = "\x00\x0a\x00\x04\x00\x02\x00\x1d"sv;
+    EXPECT_TRUE(parse(std::string(groups).append("\x00\x33\x00\x02\x00\x00"sv)));
+    EXPECT_FALSE(parse(std::string(groups).append("\x00\x33\x00\x06\x00\x04\x00\x1d\x00\x00"sv)));
+    EXPECT_FALSE(parse(std::string(groups).append("\x00\x33\x00\x07\x00\x05\x00\x1d\x00\x02x"sv)));
+
+    constexpr auto modes = "\x00\x2d\x00\x02\x01\x01"sv;
+    constexpr auto early = "\x00\x2a\x00\x00"sv;
+    std::string offer("\x00\x29\x00\x2c\x00\x07\x00\x01x\x00\x00\x00\x00\x00\x21\x20"sv);
+    offer.append(32, 'b');
+    EXPECT_TRUE(parse(std::string(modes).append(early) + offer));
+    EXPECT_FALSE(parse(offer));
+    EXPECT_FALSE(parse(std::string(modes).append(early)));
+    EXPECT_FALSE(parse("\x00\x2d\x00\x01\x00"sv));
+    EXPECT_FALSE(parse(std::string(modes) + offer + std::string(early)));
+    // A second well-framed binder lacks a corresponding identity.
+    offer[3] = '\x4d';
+    offer[14] = '\x42';
+    offer.push_back('\x20');
+    offer.append(32, 'c');
+    EXPECT_FALSE(parse(std::string(modes) + offer));
 }
 
 TEST(RuviaHttpPublicApi, tls_client_hello_record_limit_does_not_limit_reassembled_handshakes) {

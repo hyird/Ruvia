@@ -31,9 +31,11 @@ struct offer_selection final {
     }
 };
 
+[[nodiscard]] std::optional<int> parse_negotiation_quality(std::string_view value, http_field_list_role role) noexcept;
+
 // Token-based Accept fields allow one optional weight, not media parameters.
 // Distinguish malformed weights from a valid explicit exclusion (q=0).
-[[nodiscard]] inline std::optional<int> parse_http_weight_parameter(std::string_view suffix) noexcept {
+[[nodiscard]] inline std::optional<int> parse_http_weight_parameter(std::string_view suffix, http_field_list_role role) noexcept {
     if (suffix.empty()) {
         return 1000;
     }
@@ -41,11 +43,11 @@ struct offer_selection final {
     if (weight.size() < 3 || http_ascii_to_lower(static_cast<unsigned char>(weight[0])) != 'q' || weight[1] != '=') {
         return std::nullopt;
     }
-    return parse_http_quality_value(weight.substr(2));
+    return parse_negotiation_quality(weight.substr(2), role);
 }
 
 [[nodiscard]] inline int http_weight_parameter(std::string_view suffix) noexcept {
-    return parse_http_weight_parameter(suffix).value_or(0);
+    return parse_http_weight_parameter(suffix, http_field_list_role::recipient).value_or(0);
 }
 
 }  // namespace ruvia::detail

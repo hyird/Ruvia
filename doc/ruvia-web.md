@@ -1565,7 +1565,7 @@ listen_cfg.tls_.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ =
 
 解析原始 TLS ClientHello 握手消息（自动过滤 RFC 8701 GREASE 值，支持裸握手消息或带单条 ContentType `0x16` 记录头的缓冲区），并基于 OpenSSL `EVP_MD_CTX` 计算 JA3、JA4（区分 TCP `t` 与 QUIC `q`）及 PeetPrint 指纹；可直接配合 [`tls_client_hello_callback`](#api-server-observation-h) 使用。
 
-拒绝重复扩展类型、重复的 SNI 名称类型、规范要求非空的空列表，以及未放在最后的 `pre_shared_key` 扩展。声明支持 TLS 1.3 时，`legacy_version` 须为 `0x0303`，旧压缩方法列表须恰好含一个零字节。
+拒绝重复扩展类型、重复的 SNI 名称类型、规范要求非空的空列表、非零填充及长度不符的扩展向量。`pre_shared_key` 必须位于最后，具有对应的 `psk_key_exchange_modes`，且身份和 binder 数量一致；`early_data` 要求同时提供 `pre_shared_key`。这里只检查编码结构，binder 验证由握手层负责。声明支持 TLS 1.3 时，`legacy_version` 须为 `0x0303`，旧压缩方法列表须恰好含一个零字节。
 
 带记录头时忽略记录层的版本号，每条明文记录的载荷最多为 16 KiB。这个限制不适用于从多条记录重组出的裸握手消息。
 
