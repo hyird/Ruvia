@@ -25,6 +25,12 @@ class http_unframed_response_sender_validator;
     return http_ascii_equals_ignore_case(name.substr(0, prefix.size()), prefix);
 }
 
+// RFC 6455 §4.1(8): generate the ASCII serialization of one origin (or
+// "null"), not RFC 6454 §7.1's space-separated list. HTTP checks the syntax.
+[[nodiscard]] inline bool has_websocket_origin_list(http_field_kind kind, std::string_view value) noexcept {
+    return kind == http_field_kind::origin && http_trim_ows(value).find(' ') != std::string_view::npos;
+}
+
 // RFC 9297 §§3.2, 3.4: ?1 announces Capsule framing, but this handshake
 // starts WebSocket frames. ?0 is equivalent to omitting the field.
 [[nodiscard]] inline bool conflicts_with_websocket_framing(http_field_kind kind, std::string_view value) noexcept {

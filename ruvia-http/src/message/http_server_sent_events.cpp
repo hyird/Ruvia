@@ -140,8 +140,8 @@ constexpr std::string_view sse_default_event_type = "message";
 // maximal subpart of an ill-formed sequence with one U+FFFD. The decoder never
 // consumes an ASCII byte, so repairing each field value after the line split
 // matches decoding the stream first.
-[[nodiscard]] bool replace_ill_formed_utf8(std::string& value, std::size_t growth_left) {
-    const std::string_view bytes(value);
+[[nodiscard]] bool replace_ill_formed_utf8(std::string& value, std::size_t growth_left, std::size_t start = 0) {
+    const auto bytes = std::string_view(value).substr(start);
     std::optional<std::string> repaired;
     std::size_t copy_start = 0;
     // Scan a valid event in blocks. After the first error, repair scalar by
@@ -158,7 +158,7 @@ constexpr std::string_view sse_default_event_type = "message";
         }
         growth_left -= growth;
         if (growth == 0 && !repaired) {
-            std::memcpy(value.data() + index, sse_replacement_character.data(), sse_replacement_character.size());
+            std::memcpy(value.data() + start + index, sse_replacement_character.data(), sse_replacement_character.size());
         } else {
             if (!repaired) {
                 repaired.emplace();
@@ -172,7 +172,11 @@ constexpr std::string_view sse_default_event_type = "message";
     }
     if (repaired) {
         repaired->append(bytes.substr(copy_start));
-        value.swap(*repaired);
+        if (start == 0) {
+            value.swap(*repaired);
+        } else {
+            value.replace(start, bytes.size(), *repaired);
+        }
     }
     return true;
 }
@@ -393,12 +397,23 @@ bool sse_parser::end_line() {
         case field_kind::name:
             // Only a blank line reaches EOL without selecting a field.
             return dispatch();
-        case field_kind::data:
-            if (remaining_event_bytes() == 0) {
+        case field_kind::data: {
+            const auto room = remaining_event_bytes();
+            if (room == 0) {
                 return false;
+            }
+            // Charge the decoded line and its LF before later fields can
+            // change the budget or update the reconnection time.
+            if (data_non_ascii_) {
+                const auto lf = data_.rfind('\n');
+                if (!replace_ill_formed_utf8(data_, room - 1, lf == std::string::npos ? 0 : lf + 1)) {
+                    return false;
+                }
+                data_non_ascii_ = false;
             }
             data_phase_ = data_phase::pending_lf;
             break;
+        }
         case field_kind::event:
         case field_kind::id: {
             const bool is_id = field_ == field_kind::id;
@@ -424,9 +439,6 @@ bool sse_parser::end_line() {
 }
 
 bool sse_parser::dispatch() {
-    if (data_non_ascii_ && !replace_ill_formed_utf8(data_, remaining_event_bytes())) {
-        return false;
-    }
     if (std::exchange(event_id_pending_, false)) {
         last_event_id_.swap(last_event_id_buffer_);
         http_clear_string_retaining_small(last_event_id_buffer_);

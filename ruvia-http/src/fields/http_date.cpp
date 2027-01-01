@@ -153,10 +153,11 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
 }
 
 // Both callers verify the zone and remove it with its separating space.
-[[nodiscard]] std::optional<detail::parsed_http_date> parse_imf_calendar(std::string_view value, bool ignore_case) noexcept {
+[[nodiscard]] std::optional<detail::parsed_http_date> parse_imf_calendar(std::string_view value, bool ignore_case, http_field_list_role role) noexcept {
     constexpr auto suffix_size = std::string_view(" Nov 1994 08:49:37").size();
     const auto suffix = value.substr(value.size() - suffix_size);
-    if (value[3] != ',' || value[4] != ' ' || suffix[0] != ' ' || suffix[4] != ' ' || suffix[9] != ' ') {
+    const bool legacy = role == http_field_list_role::recipient && suffix[0] == '-';
+    if (value[3] != ',' || value[4] != ' ' || (!legacy && suffix[0] != ' ') || suffix[4] != suffix[0] || suffix[9] != ' ') {
         return std::nullopt;
     }
     int day = 0;
@@ -271,7 +272,7 @@ constexpr auto http_date_first_second = detail::utc_year_start(1900);
 }  // namespace
 
 bool detail::valid_generated_http_date(std::string_view value) noexcept {
-    return value.size() == http_imf_fixdate_size && value.ends_with(" GMT") && parse_imf_calendar(value.substr(0, http_imf_fixdate_size - 4), false).has_value();
+    return value.size() == http_imf_fixdate_size && value.ends_with(" GMT") && parse_imf_calendar(value.substr(0, http_imf_fixdate_size - 4), false, http_field_list_role::sender).has_value();
 }
 
 std::optional<std::array<char, http_imf_fixdate_size>> format_http_date(std::time_t value) noexcept {
@@ -313,7 +314,7 @@ std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::stri
         return std::nullopt;
     }
     if (value[3] == ',' && (value.size() == 24 || value.size() == 25)) {
-        return parse_imf_calendar(value, ignore_case);
+        return parse_imf_calendar(value, ignore_case, http_field_list_role::recipient);
     }
     return parse_rfc850_date(value, ignore_case, rfc850_reference);
 }

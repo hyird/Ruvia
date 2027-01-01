@@ -1852,7 +1852,7 @@ inline constexpr std::size_t civil_date_wire_size = 10;
 | --- | --- |
 | `http_imf_fixdate_size` | `29`：IMF-fixdate 的线上宽度，例如 `Sun, 06 Nov 1994 08:49:37 GMT`。 |
 | `format_http_date(value)` | 把 UTC 时间戳格式化为 IMF-fixdate（RFC 9110 §5.6.7）；返回恰好 29 字节且不含结尾 NUL 的定长数组。发送端年份限 `1900..9999`，超界返回 `std::nullopt`；不依赖 C 运行库的时区设置。 |
-| `parse_http_date(value, rfc850_reference)` | 解析 IMF-fixdate、RFC 850 与 asctime（RFC 9110 §5.6.7、RFC 5322 §3.3）。接收时三种格式均兼容未补齐的单数字日，IMF-fixdate 和 RFC 850 还兼容零偏移时区 `UTC`、`+0000`、`-0000`；发送仅用补零的 IMF-fixdate 和 `GMT`。年份不得早于 1900，星期须与日期一致，`23:59:60` 须对应已公布的 UTC 正闰秒（与下文 RFC 3339 共用闰秒表），返回次日零点的 POSIX 时间戳。RFC 850 的两位年份需要调用方提供 `rfc850_reference` 作为未来 50 年滚动窗口基准（取不晚于 `*rfc850_reference + 50 年` 的最晚有效匹配日期，跨世纪按公历闰年校验）；默认不提供时拒绝 RFC 850 输入，不读取系统时钟。日期无效或超出 `time_t` 范围返回 `std::nullopt`。 |
+| `parse_http_date(value, rfc850_reference)` | 解析 IMF-fixdate、RFC 850 与 asctime（RFC 9110 §5.6.7、RFC 5322 §3.3）。接收时三种格式均兼容未补齐的单数字日，IMF-fixdate 和 RFC 850 还兼容零偏移时区 `UTC`、`+0000`、`-0000`；四位年份也接受 `Sun, 06-Nov-1994 08:49:37 GMT`，不接受混用空格和连字符的年月日。发送仅用补零的 IMF-fixdate 和 `GMT`。年份不得早于 1900，星期须与日期一致，`23:59:60` 须对应已公布的 UTC 正闰秒（与下文 RFC 3339 共用闰秒表），返回次日零点的 POSIX 时间戳。RFC 850 的两位年份需要调用方提供 `rfc850_reference` 作为未来 50 年滚动窗口基准（取不晚于 `*rfc850_reference + 50 年` 的最晚有效匹配日期，跨世纪按公历闰年校验）；默认不提供时拒绝 RFC 850 输入，不读取系统时钟。日期无效或超出 `time_t` 范围返回 `std::nullopt`。 |
 | `enum class rfc3339_subsecond_precision : std::uint8_t` | `seconds`（0 位）、`milliseconds`（3 位）、`microseconds`（6 位）。 |
 | `rfc3339_utc_max_size` | `27`：4 位年份微秒精度 RFC 3339 UTC 时间戳（`YYYY-MM-DDTHH:MM:SS.ffffffZ`）的最大线上字节宽度。 |
 | `parse_rfc3339_utc(std::string_view)` | 解析 RFC 3339 日期时间（UTC `Z`/`z` 或 `±HH:MM` 偏移），向下截断至 `std::chrono::sys_time<std::chrono::microseconds>`，非法返回 `std::nullopt`。秒值 `60` 按偏移换算后须对应[已公布的正闰秒](https://hpiers.obspm.fr/iers/bul/bulc/Leap_Second.dat)（内置至 IERS 公告 C 72，[RFC 3339 §5.7](https://www.rfc-editor.org/rfc/rfc3339.html#section-5.7)）。`sys_time` 无法表示闰秒，整个闰秒按 `utc_clock::to_sys` 规则映射到次日 UTC 零点前的最后一微秒。 |
@@ -6244,7 +6244,7 @@ public:
 | 符号 | 语义 |
 | --- | --- |
 | `http_content_range` | 已解析或受检构造的 `bytes first-last/total`（RFC 9110 §14.4），恒满足类不变量 `first() <= last() && last() < total()`。通过 `try_make(first, last, total)` 构造（不满足不变量时返回 `std::nullopt`）或由 `parse_http_content_range()` 返回。`first()` / `last()` / `total()` 返回原值；`offset()` 等于 `first()`；`length()` 为 `last() - first() + 1`；`range()` 为对应 `http_byte_range`；`operator==` 逐成员比较 |
-| `parse_http_content_range(value)` | 严格要求 `bytes`（大小写不敏感）后恰好单个 SP，随后为 `first-last/total`，无前后空白；要求 `first <= last < total`。不支持未满足形式 `bytes */length` 与未知总长 `/*`，非法返回 `nullopt`。 |
+| `parse_http_content_range(value)` | 接收时允许 `bytes`（大小写不敏感）与 `first-last/total` 间有一个或多个 SP/HTAB，发送仍要求单个 SP。字段两端及数字、分隔符之间不允许空白；要求 `first <= last < total`。不支持未满足形式 `bytes */length` 与未知总长 `/*`，非法返回 `nullopt`。 |
 | `compute_http_byte_range_content_length(ranges, length, media_type, boundary)` | 不分配、不生成正文，计算 `206` 正文字节数。区间为空、表示长度为 `0`、任一区间长度为 `0` 或越界时返回 `std::nullopt`；单区间返回其长度（忽略 `media_type` / `boundary`）。多区间要求合法 multipart 边界；`media_type` 可为空，否则必须为合法 `Content-Type` 值。长度计入各部分分隔行、存在的 `Content-Type`、`Content-Range` 与结尾边界；溢出返回 `std::nullopt` |
 | 集合重载 | `ignored()` 或 `unsatisfiable()` 时返回 `std::nullopt`，否则转发到 span 重载 |
 
@@ -10416,7 +10416,7 @@ public:
 - 方法必须为 `GET`、版本为 HTTP/1.1，`Host` 必须非空；`body_plan`（解析器给出的 [`http1_request_body_plan`](#api-http1-server-request-h)）的分帧不得需要消费正文。RFC 6455 不禁止 Upgrade 请求带 `Content-Length`，`Content-Length: 0` 被接受，正长度或 chunked 仍有字节须先消费，返回 `invalid_request`。
 - `Connection` 须含 `upgrade` 选项，`Upgrade` 须含无版本的 `websocket`（大小写不敏感）；`Sec-WebSocket-Key` 恰好一个且为 24 字符规范 base64（解码为 16 字节）；`Sec-WebSocket-Protocol`、`Sec-WebSocket-Extensions` 语法合法；然后检查版本 `13` 与 `options.require_subprotocol_`。
 - HTTP/1.1 与 Extended CONNECT 都要求 `Sec-WebSocket-Version` 是单个无前导零的十进制数 `0..255`。语法错误返回 `invalid_request`；只有合法但不支持的版本才返回 `unsupported_version` 并通告版本 `13`（RFC 6455 §§4.3、4.4）。
-- HTTP/1.1 和 Extended CONNECT 的服务端握手均允许省略 `Origin`；提供时须为 `null` 或合法的空格分隔来源列表（RFC 6454 §7.1）。这是语法校验，不代替应用的来源授权。
+- HTTP/1.1 和 Extended CONNECT 握手均允许省略 `Origin`。客户端本地生成时只允许 `null` 或单个 ASCII 来源（RFC 6455 §4.1）；转发和服务端接收时还允许合法的空格分隔来源列表（RFC 6454 §7.1）。这是语法校验，不代替应用的来源授权。
 - 返回 `tl::expected<void, websocket_handshake_error>`（见 [`websocket_handshake_error`](#api-websocket-handshake-common-h)）；`noexcept`。
 
 `prepare_http1_websocket_handshake(request, options)` 必须在校验成功后调用：计算 `Sec-WebSocket-Accept`，按 `options` 选择子协议并协商压缩，复制选中子协议与附加响应字段，返回不借用请求或服务端偏好存储的 `http1_websocket_handshake_plan`。异常：附加字段非法或属握手专有字段抛 `std::invalid_argument`；响应头超出字段节上限抛 `std::length_error`；`deflate_.deflater_` 越界抛 `std::invalid_argument`；分配失败传播。

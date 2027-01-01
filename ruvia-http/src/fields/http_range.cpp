@@ -225,16 +225,26 @@ struct byte_range_bounds final {
     range_decimal last_;
 };
 
+enum class range_syntax { range,
+    content_range };
+
 // Syntax and bound order are independent of the representation length.
-[[nodiscard]] std::optional<byte_range_bounds> consume_byte_range_bounds(std::string_view& input) noexcept {
+[[nodiscard]] std::optional<byte_range_bounds> consume_range_bounds(std::string_view& input, range_syntax syntax) noexcept {
     const auto first = consume_range_decimal(input);
     if (!input.starts_with('-')) {
         return std::nullopt;
     }
     input.remove_prefix(1);
     const auto last = consume_range_decimal(input);
-    input = http_trim_ows(input);
-    if ((!input.empty() && input.front() != ',') || (!first.has_digits_ && !last.has_digits_) || (last.has_digits_ && range_bound_greater(first, last))) {
+    if ((!first.has_digits_ && !last.has_digits_) || (last.has_digits_ && range_bound_greater(first, last))) {
+        return std::nullopt;
+    }
+    if (syntax == range_syntax::range) {
+        input = http_trim_ows(input);
+        if (!input.empty() && input.front() != ',') {
+            return std::nullopt;
+        }
+    } else if (!first.has_digits_ || !last.has_digits_ || !input.starts_with('/')) {
         return std::nullopt;
     }
     return byte_range_bounds{first, last};
@@ -243,7 +253,7 @@ struct byte_range_bounds final {
 // A missing result invalidates the field. A zero-length result is a valid
 // but unsatisfiable member and does not consume a retained range slot.
 [[nodiscard]] std::optional<http_byte_range> consume_byte_range(std::string_view& input, std::uint64_t length) noexcept {
-    const auto bounds = consume_byte_range_bounds(input);
+    const auto bounds = consume_range_bounds(input, range_syntax::range);
     if (!bounds) {
         return std::nullopt;
     }
@@ -406,7 +416,7 @@ bool detail::valid_generated_range(std::string_view value) noexcept {
     auto specs = http_trim_ows(value.substr(unit.size() + 1));
     for (;;) {
         if (bytes) {
-            if (!consume_byte_range_bounds(specs)) {
+            if (!consume_range_bounds(specs, range_syntax::range)) {
                 return false;
             }
         } else {
@@ -514,15 +524,11 @@ struct byte_content_range final {
 };
 
 [[nodiscard]] std::optional<byte_content_range> parse_byte_content_range(std::string_view spec) noexcept {
-    const auto first = consume_range_decimal(spec);
-    if (!first.has_digits_ || !spec.starts_with('-')) {
+    const auto bounds = consume_range_bounds(spec, range_syntax::content_range);
+    if (!bounds) {
         return std::nullopt;
     }
-    spec.remove_prefix(1);
-    const auto last = consume_range_decimal(spec);
-    if (!last.has_digits_ || !spec.starts_with('/') || range_bound_greater(first, last)) {
-        return std::nullopt;
-    }
+    const auto& [first, last] = *bounds;
     spec.remove_prefix(1);
     if (spec == "*") {
         return byte_content_range{first, last, {}};
@@ -564,10 +570,17 @@ struct byte_content_range final {
 }  // namespace
 
 std::optional<http_content_range> parse_http_content_range(std::string_view field_value) noexcept {
-    if (!http_ascii_starts_with_ignore_case(field_value, detail::http_content_range_prefix)) {
+    constexpr std::string_view unit = "bytes";
+    if (!http_ascii_starts_with_ignore_case(field_value, unit)) {
         return std::nullopt;
     }
-    const auto range = parse_byte_content_range(field_value.substr(detail::http_content_range_prefix.size()));
+    // Tolerate horizontal whitespace only at the received unit separator.
+    field_value.remove_prefix(unit.size());
+    const auto start = field_value.find_first_not_of(" \t");
+    if (start == 0 || start == std::string_view::npos) {
+        return std::nullopt;
+    }
+    const auto range = parse_byte_content_range(field_value.substr(start));
     if (!range || !range->total_.exact()) {
         return std::nullopt;
     }

@@ -482,8 +482,9 @@ struct client_hello_extension_sink final {
             return detail::parse_tls_length_prefixed_list(ext_bytes, 2U, 1U).has_value();
         case 0x002dU:  // psk_key_exchange_modes
             return detail::parse_tls_length_prefixed_list(ext_bytes, 1U, 1U).has_value();
+        case 0x001bU:    // compress_certificate (RFC 8879 §3)
         case 0x0032U: {  // signature_algorithms_cert, distinct from signature_algorithms
-            const auto list = detail::parse_tls_length_prefixed_list(ext_bytes, 2U, 2U);
+            const auto list = detail::parse_tls_length_prefixed_list(ext_bytes, ext_type == 0x001bU ? 1U : 2U, 2U);
             return list && list->size() % 2U == 0U;
         }
         case 0x002fU:    // certificate_authorities

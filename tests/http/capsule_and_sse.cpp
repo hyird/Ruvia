@@ -825,6 +825,22 @@ TEST(Ruvia, sse_replacement_event_type_reuses_the_previous_type_budget) {
     expect_sse_limit_error(parser.parse("data:x\nevent:old\nevent:long\n\n"), parser);
 }
 
+TEST(Ruvia, sse_decoded_data_limit_applies_before_later_fields) {
+    constexpr auto wire = "retry:7\nevent:a\ndata:x\ndata:\xff\r\nretry:9\nevent:\n\n"sv;
+    constexpr auto line_end = wire.find('\r') + 1;
+    for (std::size_t split = 0; split < line_end; ++split) {
+        sse_parser parser({.event_limit_ = protocol_byte_limit::limited(6)});
+        ASSERT_TRUE(parser.parse(wire.substr(0, split)).holds<decode_need_input>());
+        const auto result = parser.parse(wire.substr(split));
+        expect_sse_limit_error(result, parser);
+        EXPECT_EQ(result.consumed_bytes(), line_end - split);
+        EXPECT_EQ(parser.reconnection_time(), std::chrono::milliseconds{7});
+    }
+    sse_parser exact({.event_limit_ = protocol_byte_limit::limited(7)});
+    EXPECT_EQ(parse_chunks(exact, {wire.substr(0, line_end), wire.substr(line_end)}), (std::vector<parsed_event>{{"message", "x\n\xef\xbf\xbd", ""}}));
+    EXPECT_EQ(exact.reconnection_time(), std::chrono::milliseconds{9});
+}
+
 TEST(Ruvia, sse_parser_event_limits_nul_id_utf8_repair_and_lifecycle) {
     constexpr auto nul_id = "id: old\r\nid: 12345678\0ignored-suffix\r\ndata: ok\r\n\r\n"sv, off_wire = "data: caf\xc3\xa9 au lait\r\n\r\n"sv, inter_wire = "data: abcdefgh\r\nevent: \xff\r\ndata\r\n\r\n"sv;
     for (std::size_t split = 0; split <= nul_id.size(); ++split) {

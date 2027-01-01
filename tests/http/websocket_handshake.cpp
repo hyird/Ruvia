@@ -531,6 +531,29 @@ TEST(Ruvia, ws_http1_client_omits_only_an_empty_query_from_the_resource_name) {
     expect_target("/chat?", "GET /chat? HTTP/1.1\r\n", http_request_field_source::forwarded);
 }
 
+TEST(Ruvia, ws_client_generates_a_single_origin_and_preserves_forwarded_lists) {
+    const http_origin_view origin(http_scheme::https, {.host_ = "example.test"});
+    const websocket_client_negotiation negotiation({});
+    std::array<char, 24> key{};
+    (void)base64_encode(key, as_bytes(sample_nonce));
+    std::array<char, 1024> buffer{};
+    constexpr std::array origins{http_header_view{"Origin", "https://first.test https://second.test"}};
+    EXPECT_THROW(validate_websocket_client_handshake_headers(origins), std::invalid_argument);
+    EXPECT_EQ(std::get<http1_client_request_prepare_error>(prepare_http1_websocket_client_request(origin, "/", key, negotiation, origins, buffer)), http1_client_request_prepare_error::invalid_header);
+    const auto expect_origin = [&](std::string_view value, http_request_field_source source) {
+        const std::array fields{http_header_view{"Origin", value}};
+        const auto prepared = prepare_http1_websocket_client_request(origin, "/", key, negotiation, fields, buffer, source);
+        ASSERT_TRUE(std::holds_alternative<prepared_http1_client_request>(prepared));
+        const auto parsed = parse_http1_request_message(std::get<prepared_http1_client_request>(prepared).head());
+        ASSERT_TRUE(parsed.head_ready());
+        EXPECT_EQ(parsed.state_.request().header("Origin"), value);
+        EXPECT_TRUE(validate_http1_websocket_handshake(parsed.state_.request(), parsed.state_.body_plan()).has_value());
+    };
+    expect_origin(origins.front().value(), http_request_field_source::forwarded);
+    expect_origin("null", http_request_field_source::generated);
+    expect_origin("https://first.test:8443", http_request_field_source::generated);
+}
+
 TEST(Ruvia, ws_handshake_does_not_advertise_capsule_framing) {
     const http_origin_view origin(http_scheme::https, {.host_ = "example.test"});
     const websocket_client_negotiation negotiation({});
@@ -575,11 +598,14 @@ TEST(Ruvia, ws_extended_connect_sender_validates_offer_members) {
     constexpr std::array capsules{http_header_view{"capsule-protocol", "?1;ext"}};
     EXPECT_EQ(peers.client_.submit_websocket_request_head(negotiation, "https", "example.test", "/ws", capsules), tl::unexpected(http_submit_status::invalid_message));
     EXPECT_TRUE(peers.client_.submit_websocket_request_head(negotiation, "https", "example.test", "/ws", capsules, http_request_field_source::forwarded).has_value());
+    constexpr std::array origins{http_header_view{"origin", "https://first.test https://second.test"}};
+    EXPECT_EQ(peers.client_.submit_websocket_request_head(negotiation, "https", "example.test", "/ws", origins), tl::unexpected(http_submit_status::invalid_message));
+    EXPECT_TRUE(peers.client_.submit_websocket_request_head(negotiation, "https", "example.test", "/ws", origins, http_request_field_source::forwarded).has_value());
     const auto submit = [&](http_header_view field) {
         const std::array fields{http_header_view{"sec-websocket-version", "13"}, field};
         return peers.client_.submit_request_head({.method_ = "CONNECT", .protocol_ = "websocket", .authority_ = "example.test", .headers_ = fields});
     };
-    for (const auto field : {http_header_view{"sec-websocket-protocol", "chat,,superchat"}, http_header_view{"sec-websocket-extensions", "permessage-deflate,"}}) {
+    for (const auto field : {origins.front(), http_header_view{"sec-websocket-protocol", "chat,,superchat"}, http_header_view{"sec-websocket-extensions", "permessage-deflate,"}}) {
         EXPECT_EQ(submit(field), tl::unexpected(http_submit_status::invalid_message));
     }
     for (const auto offer : {"permessage-deflate; server_max_window_bits", "permessage-deflate; client_max_window_bits=08", "permessage-deflate; unknown, permessage-deflate", "permessage-deflate, permessage-deflate; server_no_context_takeover; server_no_context_takeover"}) {

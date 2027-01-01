@@ -270,7 +270,7 @@ namespace {
 // field.
 bool is_reserved_handshake_header(http_header_view header, const detail::http_field_classification& field, http_request_field_source source) noexcept {
     return field.managed_by_request_writer() || detail::is_sec_websocket_header(header.name()) ||
-        (source == http_request_field_source::generated && detail::conflicts_with_websocket_framing(field.kind_, header.value()));
+        (source == http_request_field_source::generated && (detail::has_websocket_origin_list(field.kind_, header.value()) || detail::conflicts_with_websocket_framing(field.kind_, header.value())));
 }
 }  // namespace
 
