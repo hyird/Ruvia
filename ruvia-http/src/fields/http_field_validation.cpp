@@ -160,9 +160,8 @@ bool valid_language_tag(std::string_view tag) noexcept {
         if (key == 'x') {
             return !rest.empty();
         }
-        // ASCII digits and lowercase letters fit in a 64-bit set when
-        // indexed modulo 64; their residues are disjoint.
-        const auto bit = std::uint64_t{1} << (key % 64);
+        const auto index = key <= '9' ? key - '0' : key - 'a' + 10;
+        const auto bit = std::uint64_t{1} << index;
         if ((singletons & bit) != 0) {
             return false;
         }

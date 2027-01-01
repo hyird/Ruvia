@@ -1131,12 +1131,12 @@ TEST(Ruvia, generated_content_range_checks_bounds_without_limiting_positions_to_
 }
 
 TEST(Ruvia, generated_content_language_requires_tags_not_language_ranges) {
-    for (const auto value : {"", "mi, en", "az-Arab,\tes-419, man-Nkoo-GN", "zh-cmn-Hans-CN", "de-CH-1901", "sl-rozaj-biske-1994", "en-a-abc-0-123-x-a-b", "x-pig-latin", "X-a", "i-KLINGON", "en-GB-oed", "sgn-BE-FR", "zh-min-nan"}) {
+    for (const auto value : {"", "mi, en", "az-Arab,\tes-419, man-Nkoo-GN", "zh-cmn-Hans-CN", "de-CH-1901", "sl-rozaj-biske-1994", "en-a-abc-0-123-x-a-b", "en-0-abc-P-def", "de-u-ca-gregory-5-abc-x-5", "x-pig-latin", "X-a", "i-KLINGON", "en-GB-oed", "sgn-BE-FR", "zh-min-nan"}) {
         SCOPED_TRACE(value);
         EXPECT_TRUE(is_valid_http_request_application_field("Content-Language", value));
         EXPECT_TRUE(is_valid_http_response_field("content-language", value));
     }
-    for (const auto value : {"*", "a", "x", "i-never", "en_US", "en;q=0.5", "en,,fr", ",en", "en,", "en-", "en-abcdefghi", "en-12", "en-a1b", "en-GB-Latn", "zh-cmn-gan", "de-CH-1901-1901", "sl-rozaj-biske-ROZAJ", "en-a", "en-a-b-abc", "en-a-bb-A-cc", "en-a-bb-x", "en-x-!"}) {
+    for (const auto value : {"*", "a", "x", "i-never", "en_US", "en;q=0.5", "en,,fr", ",en", "en,", "en-", "en-abcdefghi", "en-12", "en-a1b", "en-GB-Latn", "zh-cmn-gan", "de-CH-1901-1901", "sl-rozaj-biske-ROZAJ", "en-a", "en-a-b-abc", "en-a-bb-A-cc", "en-5-ab-u-ca-5-cd", "en-a-bb-x", "en-x-!"}) {
         SCOPED_TRACE(value);
         EXPECT_FALSE(is_valid_http_request_application_field("content-language", value));
         EXPECT_FALSE(is_valid_http_response_field("Content-Language", value));
