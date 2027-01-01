@@ -43,10 +43,10 @@ http_conditional_headers get_http_conditional_headers(const http_header_range_vi
         }
     }
     return http_conditional_headers{
-        if_unmodified_since.status_ == unique_lookup_status::found ? if_unmodified_since.value_ : std::string_view{},
-        if_modified_since.status_ == unique_lookup_status::found ? if_modified_since.value_ : std::string_view{},
-        range.status_ == unique_lookup_status::found ? range.value_ : std::string_view{},
-        if_range.status_ == unique_lookup_status::found ? if_range.value_ : std::string_view{},
+        if_unmodified_since.value_,
+        if_modified_since.value_,
+        range.value_,
+        if_range.value_,
         if_range.status_ != unique_lookup_status::absent,
     };
 }
@@ -230,58 +230,57 @@ http_representation_response_plan plan_http_representation_response(const http_r
 
     using detail::http_field_kind;
     using detail::http_request_access;
-    const auto unique_known_header = [&](http_field_kind kind) noexcept -> std::string_view {
-        return http_request_access::has_repeated_known_header(request, kind) ? std::string_view{} : http_request_access::known_header(request, kind);
+    // RFC 9110 §13.2.2: only read the conditions reached in precedence order.
+    const auto etag_condition = [&](http_field_kind kind) noexcept {
+        http_etag_field_condition condition;
+        (void)http_request_access::visit_known_headers(request, kind, [&](std::string_view value) noexcept {
+            condition.update(value, representation.etag_, kind == http_field_kind::if_match);
+            return condition.valid_;
+        });
+        return condition;
     };
-    const bool has_if_range = http_request_access::has_known_header(request, http_field_kind::if_range);
-    const http_conditional_headers headers{
-        unique_known_header(http_field_kind::if_unmodified_since),
-        unique_known_header(http_field_kind::if_modified_since),
-        unique_known_header(http_field_kind::range),
-        unique_known_header(http_field_kind::if_range),
-        has_if_range,
-    };
-    http_etag_preconditions etags;
-    (void)http_request_access::visit_known_headers(request, http_field_kind::if_match, [&](std::string_view value) noexcept {
-        etags.if_match_.update(value, representation.etag_, true);
-        return true;
-    });
-    (void)http_request_access::visit_known_headers(request, http_field_kind::if_none_match, [&](std::string_view value) noexcept {
-        etags.if_none_match_.update(value, representation.etag_, false);
-        return true;
-    });
     std::optional<detail::parsed_http_date> modified;
     if (representation.last_modified_) {
         modified = detail::parsed_http_date{*representation.last_modified_, representation.last_modified_leap_second_};
     }
-    if (etags.if_match_.present_) {
-        if (!etags.if_match_.matches()) {
-            return http_representation_response_plan(http_representation_response_plan::precondition_failed_type{});
+    const auto date_condition = [&](http_field_kind kind) noexcept -> std::optional<bool> {
+        if (!modified) {
+            return std::nullopt;
         }
-    } else if (modified && !headers.if_unmodified_since_.empty() && !modified_at_or_before(headers.if_unmodified_since_, *modified, options.rfc850_date_reference_).value_or(true)) {
+        const auto date = http_request_access::unique_known_header(request, kind).value_;
+        return date.empty() ? std::nullopt : modified_at_or_before(date, *modified, options.rfc850_date_reference_);
+    };
+    const auto match = etag_condition(http_field_kind::if_match);
+    const bool unmodified = match.present_ ? match.matches() : date_condition(http_field_kind::if_unmodified_since).value_or(true);
+    if (!unmodified) {
         return http_representation_response_plan(http_representation_response_plan::precondition_failed_type{});
     }
 
-    if (etags.if_none_match_.present_) {
-        if (etags.if_none_match_.matches()) {
+    if (const auto none = etag_condition(http_field_kind::if_none_match); none.present_) {
+        if (none.matches()) {
             if (method.uses_not_modified_response_) {
                 return http_representation_response_plan(http_representation_response_plan::not_modified_type{});
             }
             return http_representation_response_plan(http_representation_response_plan::precondition_failed_type{});
         }
-    } else if (method.evaluates_if_modified_since_ && modified && !headers.if_modified_since_.empty() && modified_at_or_before(headers.if_modified_since_, *modified, options.rfc850_date_reference_).value_or(false)) {
+    } else if (method.evaluates_if_modified_since_ && date_condition(http_field_kind::if_modified_since).value_or(false)) {
         return http_representation_response_plan(http_representation_response_plan::not_modified_type{});
     }
 
-    if (options.normal_status_ != http_status::ok || !method.evaluates_range_ || options.range_policy_ != http_range_request_policy::honor_byte_ranges || headers.range_.empty()) {
+    if (options.normal_status_ != http_status::ok || !method.evaluates_range_ || options.range_policy_ != http_range_request_policy::honor_byte_ranges) {
+        return make_full();
+    }
+    const auto range = http_request_access::unique_known_header(request, http_field_kind::range).value_;
+    if (range.empty()) {
+        return make_full();
+    }
+    const auto if_range = http_request_access::unique_known_header(request, http_field_kind::if_range);
+    const bool has_if_range = if_range.status_ != unique_lookup_status::absent;
+    if (has_if_range && !if_range_allows(if_range.value_, representation.etag_, representation.strong_date_validator_ ? modified : std::nullopt, options.rfc850_date_reference_)) {
         return make_full();
     }
 
-    if (headers.has_if_range_ && !if_range_allows(headers.if_range_, representation.etag_, representation.strong_date_validator_ ? modified : std::nullopt, options.rfc850_date_reference_)) {
-        return make_full();
-    }
-
-    auto ranges = resolve_http_byte_range_set(headers.range_, representation.length_);
+    auto ranges = resolve_http_byte_range_set(range, representation.length_);
     if (ranges.ignored()) {
         return make_full();
     }
@@ -289,12 +288,12 @@ http_representation_response_plan plan_http_representation_response(const http_r
         return http_representation_response_plan(http_representation_response_plan::range_unsatisfiable_type{});
     }
     if (ranges.size() == 1) {
-        return http_representation_response_plan(ranges[0], headers.has_if_range_);
+        return http_representation_response_plan(ranges[0], has_if_range);
     }
     if (representation.content_coded_) {
         return make_full();
     }
-    return http_representation_response_plan(std::move(ranges), headers.has_if_range_);
+    return http_representation_response_plan(std::move(ranges), has_if_range);
 }
 
 }  // namespace ruvia
