@@ -122,7 +122,7 @@ struct happy_eyeballs_race_state final {
 
     // Claims victory for attempt `index` if no winner or cancellation won first.
     [[nodiscard]] bool try_win(std::size_t index) noexcept {
-        if (cancelled_ || winner_) {
+        if (cancelled_ || failure_ || winner_) {
             return false;
         }
         winner_ = index;
@@ -190,17 +190,20 @@ struct happy_eyeballs_race_state final {
             winner_.reset();
         }
         delay_.cancel();
+        // Closing a QUIC candidate notifies changed_ itself. Only issue closes
+        // on entry and when a retained winner is revoked, never on every wake.
         adapter.close_losers(winner_);
-        for (;;) {
-            if (cancelled_ || failure_ || adapter.external_cancelled()) {
-                if (winner_) {
-                    winner_.reset();
-                }
-                adapter.close_losers(std::nullopt);
-            }
+        while (winner_ && !cancelled_ && !failure_ && !adapter.external_cancelled()) {
             if (!adapter.has_pending(winner_)) {
-                break;
+                co_return;
             }
+            co_await changed_.wait();
+        }
+        if (winner_) {
+            adapter.close_losers(std::nullopt);
+            winner_.reset();
+        }
+        while (adapter.has_pending(std::nullopt)) {
             co_await changed_.wait();
         }
     }

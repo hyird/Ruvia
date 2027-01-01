@@ -44,6 +44,7 @@
 #include "ruvia/http2_connection.h"
 #endif
 #include "ruvia/http_client.h"
+#include "ruvia/stop_token.h"
 #include "ruvia/task_group.h"
 #include "ruvia/worker_ref.h"
 #include "worker_task_fixture.h"
@@ -570,6 +571,33 @@ TEST(Ruvia, http_client_unauthenticated_https_never_dials_alt_svc) {
         EXPECT_EQ(co_await get(client, "/follow", {}, true), first.connection_info().id_);
     });
     EXPECT_EQ(candidates, std::vector<std::string>{"127.0.0.1"});
+}
+
+TEST(Ruvia, http3_cancelled_handshake_drains_and_releases_the_only_connection_for_a_retry) {
+    using namespace origin_routing_tests;
+    ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref&) -> ruvia::task<void> {
+        // A bound UDP socket silently drops the handshake instead of returning ICMP.
+        asio::ip::udp::socket sink(io, {asio::ip::address_v4::loopback(), 0});
+        const ruvia::http_client_config config{.base_url_ = make_url(sink.local_endpoint().port(), true), .dial_host_ = "127.0.0.1", .connection_limits_ = {.max_open_ = 1}, .connect_timeout_ = 2s, .versions_ = {.http1_ = false, .http2_ = false, .http3_ = true}, .tls_ = {.mode_ = ruvia::http_client_tls_mode::insecure_skip_verify}};
+        co_await with_http_client(loop, config, [&sink](ruvia::http_client& client) -> ruvia::task<void> {
+            auto stop = std::make_shared<ruvia::stop_source>();
+            sink.async_wait(asio::ip::udp::socket::wait_read, [stop](std::error_code error) {
+                if (!error) {
+                    stop->request_stop();
+                }
+            });
+            const auto cancelled = co_await client_error_code(client.executor().with_options({.stop_token_ = stop->token()}).get("/cancel").send());
+            EXPECT_EQ(cancelled, std::make_error_code(std::errc::operation_canceled));
+            std::array<char, 65536> packet;
+            asio::ip::udp::endpoint sender;
+            while (sink.available() != 0) {
+                sink.receive_from(asio::buffer(packet), sender);
+            }
+            const auto timeout = co_await client_error_code(client.executor().get("/timeout").configure({.timeouts_ = {.connect_ = 75ms}}).send());
+            EXPECT_EQ(timeout, std::make_error_code(std::errc::timed_out));
+            EXPECT_GT(sink.available(), 0U);  // The retry reached QUIC, not just the admission queue.
+        });
+    });
 }
 
 TEST(Ruvia, http3_direct_dial_excludes_admission_timeout_from_quic_handshake) {

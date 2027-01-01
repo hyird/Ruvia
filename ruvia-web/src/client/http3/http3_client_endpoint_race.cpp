@@ -86,6 +86,12 @@ bool http3_client_connection::address_race::pending(std::optional<std::size_t> k
 
 task<void> http3_client_connection::address_race::run_candidate(std::size_t index, std::string_view host, operation_deadline bound, const bool* abandoned) {
     auto& entry = candidates_[index];
+    // A queued candidate may first run after the race has already closed it.
+    if (reason_ || scheduler_.winner() || scheduler_.failure()) {
+        entry.running_ = false;
+        scheduler_.signal().notify();
+        co_return;
+    }
     auto& connection = *entry.connection_;
     try {
         co_await connection.connect_handshake(host, false, bound, {}, abandoned);
