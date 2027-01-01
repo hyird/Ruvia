@@ -114,6 +114,22 @@ TEST(Ruvia, http2_public_request_submission_refused_stream_and_status_contracts)
     }
 }
 
+TEST(Ruvia, http2_generated_host_precedes_regular_fields_without_reordering_forwarded_lines) {
+    http2_pair peers;
+    constexpr std::array fields{ruvia::http_header_view{"x-tag", "one"}, ruvia::http_header_view{"Host", "example.test"}, ruvia::http_header_view{"x-tag", "two"}};
+    for (const auto source : {ruvia::http_request_field_source::generated, ruvia::http_request_field_source::forwarded}) {
+        (void)peers.send_request({.authority_ = "example.test", .headers_ = fields, .field_source_ = source});
+        const auto head = take_request_head(peers.server_);
+        ASSERT_TRUE(head);
+        const auto request = head->build_request();
+        const auto host = source == ruvia::http_request_field_source::generated ? 0U : 1U;
+        ASSERT_EQ(request.headers().size(), 3U);
+        EXPECT_EQ(request.headers()[host].name(), "host");
+        EXPECT_EQ(request.headers()[1U - host].value(), "one");
+        EXPECT_EQ(request.headers()[2].value(), "two");
+    }
+}
+
 TEST(Ruvia, http2_public_server_request_joins_cookies_and_preserves_order) {
     struct cookie_case final {
         std::array<std::string_view, 3> crumbs_;

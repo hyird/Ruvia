@@ -24,8 +24,6 @@ namespace ruvia::detail {
     return status == http_status::no_content || status == http_status::reset_content || status == http_status::partial_content;
 }
 
-[[nodiscard]] bool valid_generated_http_date(std::string_view value) noexcept;
-
 [[nodiscard]] bool valid_language_tag(std::string_view tag) noexcept;
 [[nodiscard]] bool valid_extended_parameter(std::string_view value) noexcept;
 [[nodiscard]] bool valid_generated_link(std::string_view value) noexcept;

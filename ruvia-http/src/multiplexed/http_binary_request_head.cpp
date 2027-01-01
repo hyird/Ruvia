@@ -225,6 +225,9 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
             if (!valid_binary_host(version_, scheme, authority_, value)) {
                 return false;
             }
+            if (source == http_request_field_source::generated) {
+                generated_host_ = value;
+            }
         }
         if (websocket && (kind == http_field_kind::sec_websocket_key || (kind == http_field_kind::other && http_ascii_equals_ignore_case(name, "sec-websocket-accept")) || !websocket->observe_header(kind, value))) {
             return false;
@@ -261,8 +264,11 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
     // RFC 9110 §7.2: a user agent still sends Host when no :authority
     // carries it. HTTP/3 explicitly omits both for authority-less URIs.
     emit_empty_host_ = version_ == http_protocol_version::http2 && source == http_request_field_source::generated && !authority_ && !has_host;
-    if (emit_empty_host_ && !budget.add("host", {})) {
-        return false;
+    if (emit_empty_host_) {
+        if (!budget.add("host", {})) {
+            return false;
+        }
+        generated_host_ = std::string_view{};
     }
     if (connect) {
         connect_protocol_ = classify_binary_connect(protocol_, *authority_, request_.target_, request_.headers_);
@@ -291,11 +297,18 @@ http_stream_request_head_event http_stream_request_head_access::build_outbound_p
     event.path_ = request.target_.view();
     event.known_method_ = plan.method_;
     event.has_authority_ = true;
+    if (plan.generated_host_) {
+        event.headers_.append("host", *plan.generated_host_);
+        event.host_index_ = 0;
+    }
 
     std::size_t index = 0;
     for (const auto& header : request.headers_) {
         const auto& field = plan.names_.at(index++, header.name());
         const auto kind = field.kind_;
+        if (kind == http_field_kind::host && plan.generated_host_) {
+            continue;
+        }
         if (kind == http_field_kind::cookie) {
             if (!header.value().empty()) {
                 if (!event.cookie_.empty()) {

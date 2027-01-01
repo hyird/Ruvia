@@ -73,8 +73,10 @@ public:
         if (!standard_connect) {
             add(":path", request.target_, fixed_name);
         }
-        if (plan.emit_empty_host_) {
-            add("host", {}, no_copy_name_flag);
+        // RFC 9110 §7.2: a user agent sends Host first among regular
+        // fields. Forwarded lines keep their order and indexing policy.
+        if (plan.generated_host_) {
+            add("host", *plan.generated_host_, no_copy_name_flag);
         }
         std::size_t index = 0;
         for (const auto& field : plan.offer_) {
@@ -82,6 +84,9 @@ public:
         }
         for (const auto& field : request.headers_) {
             const auto& classification = plan.names_.at(index++, field.name());
+            if (classification.kind_ == http_field_kind::host && plan.generated_host_) {
+                continue;
+            }
             add_field(field.name(), plan.wire_value(classification.kind_, field.value()), classification, forwarded);
         }
         if (expect_continue) {

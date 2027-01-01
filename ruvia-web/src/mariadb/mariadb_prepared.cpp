@@ -110,6 +110,7 @@ void append_zerofill_integer_field(db_rows_storage& storage, integer_type value,
         case MYSQL_TYPE_DECIMAL:
             return (field.flags & ZEROFILL_FLAG) == 0 ? db_cell_kind::decimal : db_cell_kind::wire_text;
         case MYSQL_TYPE_BIT:
+        case MYSQL_TYPE_GEOMETRY:
             return db_cell_kind::wire_bytes;
         case MYSQL_TYPE_TINY_BLOB:
         case MYSQL_TYPE_MEDIUM_BLOB:

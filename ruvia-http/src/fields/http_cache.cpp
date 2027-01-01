@@ -153,6 +153,15 @@ class cache_control_rewrite final {
 public:
     void preserve_directives(std::string_view field_value) {
         detail::visit_http_list_line(field_value, quoted_, [this](std::string_view token, bool continued) {
+            if (continued && pending_immutable_) {
+                if (!quoted_) {
+                    pending_immutable_ = false;
+                    if (token.ends_with('"')) {
+                        text_.append_member("immutable");
+                    }
+                }
+                return true;
+            }
             if (!continued) {
                 const auto eq = token.find('=');
                 const auto name = http_trim_ows(token.substr(0, eq));
@@ -160,6 +169,19 @@ public:
                 // A rewritten response is generated locally. Keep recognized
                 // values in sender form even when the peer used the alternate
                 // spelling permitted on receipt (RFC 9111 §5.2).
+                if (eq == name.size() && http_ascii_equals_ignore_case(name, "immutable")) {
+                    // RFC 8246 §2: ignore the argument, not the directive.
+                    // Never promote a directive inside a continued quoted value.
+                    const auto arg = token.substr(eq + 1);
+                    if (quoted_ && arg.starts_with('"')) {
+                        pending_immutable_ = true;
+                        return true;
+                    }
+                    if (is_http_token_or_quoted_string(arg)) {
+                        text_.append_member(name);
+                        return true;
+                    }
+                }
                 if (eq == name.size() && !quoted_) {
                     const auto arg = token.substr(eq + 1);
                     if ((http_ascii_equals_ignore_case(name, "private") || http_ascii_equals_ignore_case(name, "no-cache")) && is_valid_http_header_name(arg)) {
@@ -209,6 +231,7 @@ private:
     detail::http_field_list_text text_;
     bool quoted_{false};
     bool preserve_{false};
+    bool pending_immutable_{false};
 };
 
 }  // namespace

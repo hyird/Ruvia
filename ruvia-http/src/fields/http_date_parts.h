@@ -20,6 +20,8 @@ inline constexpr std::array<std::string_view, 12> http_month_names{"Jan", "Feb",
 // is accepted as the leap second and counts into the following minute.
 [[nodiscard]] std::optional<std::time_t> http_civil_to_time_t(int year, int month, int day, int hour, int minute, int second) noexcept;
 
+[[nodiscard]] bool valid_generated_http_date(std::string_view value) noexcept;
+
 // RFC 9110 §8.8.2.1. Both generated fields use IMF-fixdate, so capping
 // Last-Modified cannot change a field section's measured wire size.
 [[nodiscard]] std::string_view limit_http_last_modified(std::string_view modified, std::string_view date) noexcept;

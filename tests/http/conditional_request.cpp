@@ -91,7 +91,7 @@ TEST(Ruvia, conditional_method_plan_and_date_precondition_primitives) {
 TEST(RuviaHttpPublicApi, conditional_dates_cover_all_formats_posix_bounds_and_leap_seconds) {
     constexpr http_representation_response_options date_opts{.rfc850_date_reference_ = kCanonicalTime};
     constexpr http_representation_response_options range_date_opts{.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges, .rfc850_date_reference_ = kCanonicalTime};
-    for (const std::string_view date : {kCanonicalDate, std::string_view("Sun Nov  6 08:49:37 1994"), std::string_view("Sunday, 06-Nov-94 08:49:37 GMT")}) {
+    for (const std::string_view date : {kCanonicalDate, std::string_view("Sun, 6 Nov 1994 08:49:37 GMT"), std::string_view("Sun Nov  6 08:49:37 1994"), std::string_view("Sunday, 06-Nov-94 08:49:37 GMT")}) {
         for (const int offset : {-1, 0, 1}) {
             SCOPED_TRACE(::testing::Message() << date << " offset=" << offset);
             http_selected_representation_metadata rep{.length_ = 10, .last_modified_ = kCanonicalTime + offset};

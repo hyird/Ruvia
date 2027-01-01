@@ -17,6 +17,7 @@
 #include "fields/http_sf_parser.h"
 #include "message/http_connection_fields.h"
 #include "message/http_message_access.h"
+#include "message/http_response_framing.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http1_connection_plan.h"
@@ -345,8 +346,13 @@ tl::expected<http_response, http_connect_udp_error> validate_connect_udp_respons
     if (!detail::is_valid_http_protocol_version(version) || version == http_protocol_version::http10 || !response.status().is_successful() || detail::forbids_capsule_protocol(response.status()) || detail::http_response_body_access::body(response).has_representation()) {
         return tl::unexpected(http_connect_udp_error::invalid_response);
     }
-    // The response's own fields go through the one CONNECT-UDP handshake walk;
-    // the protocol, not the application, generates the Upgrade pair.
+    // As in generic Upgrade, validate combined field lines before handing off
+    // the response. Individual lines cannot establish challenge parameter
+    // uniqueness (RFC 9110 §11.2) or the complete range-unit list (§14.3).
+    if (!detail::valid_http_response_metadata(response.headers(), response.status())) {
+        return tl::unexpected(http_connect_udp_error::invalid_response);
+    }
+    // The protocol, not the application, generates the Upgrade pair.
     const auto parsed_value = scan_handshake_fields(response.headers(), http_field_list_role::sender, version);
     if (!parsed_value) {
         return tl::unexpected(parsed_value.error());

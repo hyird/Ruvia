@@ -407,7 +407,9 @@ public:
     [[nodiscard]] std::optional<std::string_view> next_coding() noexcept {
         while (!codings_.empty() || read_to_encoding()) {
             const auto member = detail::read_http_field_name_member(codings_);
-            if (!member.name_ || !member.name_->empty()) {
+            // Match the decoder's treatment of a received identity token:
+            // it adds no layer to the stack (RFC 9110 §§8.4, 12.5.3).
+            if (!member.name_ || (!member.name_->empty() && !http_ascii_equals_ignore_case(*member.name_, "identity"))) {
                 return member.name_;
             }
         }

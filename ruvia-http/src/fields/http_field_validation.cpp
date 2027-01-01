@@ -22,7 +22,6 @@
 #include "ruvia/http_authority.h"
 #include "ruvia/http_content_length.h"
 #include "ruvia/http_content_negotiation.h"
-#include "ruvia/http_date.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
@@ -39,10 +38,6 @@
 #include "uri/http_uri_syntax.h"
 
 namespace ruvia::detail {
-
-bool valid_generated_http_date(std::string_view value) noexcept {
-    return value.size() == http_imf_fixdate_size && parse_http_date(value).has_value();
-}
 
 namespace {
 

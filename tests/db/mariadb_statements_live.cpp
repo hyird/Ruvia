@@ -586,6 +586,19 @@ TEST(Ruvia, db_mariadb_live_text_charsets_blobs_binary_padding_enum_set_and_json
         const auto bt = co_await db.query("SELECT bits, frac FROM bin_t WHERE frac = ?", 0.125);
         EXPECT_TRUE(bt.size() == 1U && std::ranges::equal(*bt[0][0].raw_bytes(), std::array{std::byte{0x0a}, std::byte{0xbc}}) && bt[0][1].as<float>() == 0.125F);
 
+        // Both row protocols carry the native geometry (SRID followed by WKB), not WKT.
+        (void)co_await db.execute("CREATE TEMPORARY TABLE spatial_values (p POINT)");
+        (void)co_await db.execute("INSERT INTO spatial_values VALUES (ST_GeomFromText('POINT(1 2)', 4326))");
+        const auto check_point = [](const db_rows& rows) {
+            ASSERT_EQ(rows.size(), 1U);
+            const auto point = rows.front().at("p");
+            ASSERT_TRUE(point.raw_bytes().has_value());
+            constexpr std::string_view encoded("\xe6\x10\0\0\x01\x01\0\0\0\0\0\0\0\0\0\xf0\x3f\0\0\0\0\0\0\0\x40", 25);
+            EXPECT_TRUE(std::ranges::equal(*point.raw_bytes(), as_bytes(encoded)));
+        };
+        check_point(co_await db.query("SELECT p FROM spatial_values"));
+        check_point(co_await db.query("SELECT p FROM spatial_values WHERE ST_SRID(p) = ?", 4326));
+
         // 2. Variable-width BLOB/VARBINARY(1200) across stream buffer sizes (255/256/257/1025), BINARY(255), CHAR padding & casts.
         (void)co_await db.execute("CREATE TEMPORARY TABLE payloads (id INT PRIMARY KEY, payload BLOB, token VARBINARY(1200), fixed BINARY(255))");
         constexpr std::array lens{257U, 0U, 256U, 1025U, 255U};

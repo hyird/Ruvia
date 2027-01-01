@@ -418,7 +418,7 @@ public:
         return carrier_ == connection_carrier::quic;
     }
 
-    // The complete handshake message (RFC 9846 §4.1.2, RFC 5246 §7.4.1.2):
+    // The complete handshake message (RFC 9846 §4.2.2, RFC 5246 §7.4.1.2):
     // msg_type 1, the 3-byte length and the body, reassembled from however
     // many records or CRYPTO frames carried it. The second ClientHello after a
     // HelloRetryRequest is delivered again, as its own record.

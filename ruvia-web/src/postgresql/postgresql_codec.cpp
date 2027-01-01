@@ -25,6 +25,7 @@
 #include "ruvia/crypto.h"
 #include "ruvia/db_result.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/ip_address.h"
 #include "ruvia/model_scalars.h"
 
 namespace ruvia::detail {
@@ -467,7 +468,7 @@ void append_pg_binary_numeric_field(db_rows_storage& storage, const std::byte* d
     return utc_microseconds{std::chrono::microseconds{pg_micros + pg_epoch_micros_offset}};
 }
 
-[[nodiscard]] std::string format_pg_binary_inet(const std::byte* data, std::size_t len) {
+void append_pg_binary_inet(db_rows_storage& storage, const std::byte* data, std::size_t len) {
     if (len < 4U) {
         throw postgresql_protocol_failure("PostgreSQL binary inet has invalid length");
     }
@@ -477,48 +478,31 @@ void append_pg_binary_numeric_field(db_rows_storage& storage, const std::byte* d
     if (len != 4U + addr_len) {
         throw postgresql_protocol_failure("PostgreSQL binary inet address length mismatch");
     }
+    ip_address address;
     if (family == 2U && addr_len == 4U) {
-        std::string out;
-        for (std::size_t i = 0; i < 4U; ++i) {
-            if (i > 0) {
-                out.push_back('.');
-            }
-            append_decimal(out, std::to_integer<std::uint8_t>(data[4U + i]));
-        }
-        if (bits != 32U || std::to_integer<std::uint8_t>(data[2]) != 0U) {
-            out.push_back('/');
-            append_decimal(out, bits);
-        }
-        return out;
+        std::array<std::uint8_t, 4> bytes;
+        std::memcpy(bytes.data(), data + 4, bytes.size());
+        address = ip_address::ipv4(bytes);
+    } else if (family == 3U && addr_len == 16U) {
+        std::array<std::uint8_t, 16> bytes;
+        std::memcpy(bytes.data(), data + 4, bytes.size());
+        address = ip_address::ipv6(bytes);
+    } else {
+        throw postgresql_protocol_failure("PostgreSQL binary inet has unsupported address family");
     }
-    if (family == 3U && addr_len == 16U) {
-        constexpr char hex_digits[] = "0123456789abcdef";
-        std::string out;
-        for (std::size_t i = 0; i < 8U; ++i) {
-            if (i > 0) {
-                out.push_back(':');
-            }
-            const auto word = read_be_u16(data + 4U + i * 2U);
-            if (word == 0) {
-                out.push_back('0');
-            } else {
-                bool started = false;
-                for (int shift = 12; shift >= 0; shift -= 4) {
-                    const auto nibble = static_cast<unsigned>((word >> shift) & 0xfU);
-                    if (nibble != 0 || started) {
-                        started = true;
-                        out.push_back(hex_digits[nibble]);
-                    }
-                }
-            }
+
+    // Match text results after switching to prepared binary rows: compress
+    // IPv6 zero runs and omit a full-width mask only for inet, not cidr.
+    std::array<char, ip_prefix::max_text_size> text;
+    if (bits == addr_len * 8U && data[2] == std::byte{0}) {
+        db_result_access::append_text(storage, address.format_to(std::span(text).first<ip_address::max_text_size>()));
+    } else {
+        const auto prefix = ip_prefix::try_from_value(address, bits);
+        if (!prefix) {
+            throw postgresql_protocol_failure("PostgreSQL binary inet has invalid prefix length");
         }
-        if (bits != 128U || std::to_integer<std::uint8_t>(data[2]) != 0U) {
-            out.push_back('/');
-            append_decimal(out, bits);
-        }
-        return out;
+        db_result_access::append_text(storage, prefix->format_to(text));
     }
-    throw postgresql_protocol_failure("PostgreSQL binary inet has unsupported address family");
 }
 
 template <typename float_type>
@@ -735,7 +719,7 @@ void append_pg_field(db_rows_storage& storage, const PGresult& result_value, int
             db_result_access::append_text(storage, std::string_view(raw_ptr + 1, len - 1U));
             return;
         case pg_field_codec::binary_inet:
-            db_result_access::append_text(storage, format_pg_binary_inet(bytes, len));
+            append_pg_binary_inet(storage, bytes, len);
             return;
         case pg_field_codec::binary_time:
             if (len != 8U) {

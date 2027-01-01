@@ -523,6 +523,7 @@ std::optional<tls_client_hello> parse_tls_client_hello(std::span<const std::byte
     if (!read_u8(comp_len) || comp_len == 0U || cursor + comp_len > body.size()) {
         return std::nullopt;
     }
+    const bool null_compression_only = comp_len == 1U && body[cursor] == std::byte{0};
     cursor += comp_len;
 
     if (cursor == body.size()) {
@@ -566,6 +567,11 @@ std::optional<tls_client_hello> parse_tls_client_hello(std::span<const std::byte
         }
     }
 
+    // RFC 9846 §§4.2.2, 4.3.1: supported_versions may also advertise
+    // only older protocols, for which other compression methods are legal.
+    if ((info.legacy_version_ != 0x0303U || !null_compression_only) && std::ranges::find(info.supported_versions_, 0x0304U) != info.supported_versions_.end()) {
+        return std::nullopt;
+    }
     return info;
 }
 

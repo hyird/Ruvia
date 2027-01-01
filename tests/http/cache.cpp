@@ -654,6 +654,30 @@ TEST(RuviaHttpPublicApi, rewritten_cache_control_preserves_received_policy_in_se
     EXPECT_EQ(value, R"(Private="Set-Cookie", no-cache="ETag", s-maxage=120, stale-if-error=45, stale-while-revalidate=30, ext="private=X, s-maxage=5", max-age=60)");
 }
 
+TEST(RuviaHttpPublicApi, cache_rewrite_ignores_immutable_arguments_without_exposing_quoted_directives) {
+    EXPECT_EQ(ruvia::rewrite_http_cache_control_max_age("public, Immutable=1, max-age=10", 60), "public, Immutable, max-age=60");
+    const std::array received{http_header_view{"Cache-Control", R"(immutable="ignored)"}, http_header_view{"Cache-Control", R"(no-store, max-age=900", s-maxage=120)"}};
+    http_response cached;
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, received));
+    ruvia::rewrite_http_response_cache_max_age(cached, 60);
+    EXPECT_EQ(cached.header("Cache-Control"), "immutable, s-maxage=120, max-age=60");
+    const auto policy = ruvia::parse_cache_control(cached);
+    EXPECT_TRUE(policy.immutable());
+    EXPECT_FALSE(policy.no_store());
+}
+
+TEST(RuviaHttpPublicApi, revalidation_compares_actual_coding_layers_even_with_received_identity) {
+    auto cached = make_resp({{"ETag", "\"v1\""}, {"Content-Encoding", "gzip, br"}});
+    ASSERT_TRUE(merge_304(cached, {{"ETag", "\"v1\""}, {"Content-Encoding", "identity, x-gzip"}, {"Content-Encoding", "IDENTITY, br"}, {"Cache-Control", "max-age=60"}}));
+    EXPECT_EQ(cached.header("Content-Encoding"), "gzip, br");
+    EXPECT_EQ(ruvia::parse_cache_control(cached).max_age(), 60U);
+    EXPECT_FALSE(merge_304(cached, {{"ETag", "\"v1\""}, {"Content-Encoding", "identity"}}));
+
+    auto plain = make_resp({{"ETag", "\"plain\""}});
+    EXPECT_TRUE(merge_304(plain, {{"ETag", "\"plain\""}, {"Content-Encoding", "identity"}}));
+    EXPECT_FALSE(plain.header("Content-Encoding"));
+}
+
 TEST(RuviaHttpPublicApi, browser_ttl_max_age_rewriting_removal_and_304_sanitization) {
     std::vector<http_header> vec{{"Cache-Control", "public, s-maxage=300, max-age=120, must-revalidate"}, {"Expires", "Wed, 21 Oct 2015 07:28:00 GMT"}};
     ruvia::rewrite_http_response_cache_max_age(vec, 45);

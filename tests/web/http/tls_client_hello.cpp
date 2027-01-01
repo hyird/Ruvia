@@ -10,17 +10,25 @@
 #include <gtest/gtest.h>
 
 TEST(RuviaHttpPublicApi, tls_client_hello_rejects_ambiguous_extensions_and_empty_vectors) {
-    const auto parse = [](std::string_view extensions) {
-        using namespace std::string_view_literals;
-        std::string message("\x01\x00\x00\x00\x03\x03", 6);
+    using namespace std::string_view_literals;
+    const auto parse = [](std::string_view extensions, std::string_view compression = "\x00"sv, char legacy_minor = '\x03') {
+        std::string message("\x01\x00\x00\x00\x03", 5);
+        message.push_back(legacy_minor);
         message.append(32, 'r');
-        message.append("\x00\x00\x02\xc0\x2f\x01\x00\x00"sv);
+        message.append("\x00\x00\x02\xc0\x2f"sv);
+        message.push_back(static_cast<char>(compression.size()));
+        message.append(compression);
+        message.push_back('\0');
         message.push_back(static_cast<char>(extensions.size()));
         message.append(extensions);
         message[3] = static_cast<char>(message.size() - 4);
         return ruvia::parse_tls_client_hello(message);
     };
-    using namespace std::string_view_literals;
+    constexpr auto tls13 = "\x00\x2b\x00\x05\x04\x03\x04\x03\x03"sv;
+    EXPECT_FALSE(parse(tls13, "\x00"sv, '\x02'));
+    EXPECT_FALSE(parse(tls13, "\x01"sv));
+    EXPECT_FALSE(parse(tls13, "\x01\x00"sv));
+    EXPECT_TRUE(parse("\x00\x2b\x00\x03\x02\x03\x03"sv, "\x01\x00"sv));
     ASSERT_TRUE(parse("\xfa\x01\x00\x00\xfa\x02\x00\x00"sv));
     EXPECT_FALSE(parse("\xfa\x01\x00\x00\xfa\x01\x00\x00"sv));
     EXPECT_FALSE(parse("\x00\x00\x00\x0a\x00\x08\x00\x00\x01x\x00\x00\x01y"sv));

@@ -149,7 +149,11 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
 }
 
 [[nodiscard]] std::optional<detail::parsed_http_date> parse_imf_fixdate(std::string_view value, bool ignore_case) noexcept {
-    if (value[3] != ',' || value[4] != ' ' || value[7] != ' ' || value[11] != ' ' || value[16] != ' ' || value[19] != ':' || value[22] != ':' || value[25] != ' ' || !http_date_text_equals(value.substr(26, 3), "GMT", ignore_case)) {
+    // Java's RFC_1123_DATE_TIME emits an unpadded day. Keep all other
+    // separators and widths fixed, including the four-digit year and GMT.
+    constexpr auto suffix_size = std::string_view(" Nov 1994 08:49:37 GMT").size();
+    const auto suffix = value.substr(value.size() - suffix_size);
+    if (value[3] != ',' || value[4] != ' ' || suffix[0] != ' ' || suffix[4] != ' ' || suffix[9] != ' ' || suffix[12] != ':' || suffix[15] != ':' || suffix[18] != ' ' || !http_date_text_equals(suffix.substr(19), "GMT", ignore_case)) {
         return std::nullopt;
     }
     int day = 0;
@@ -157,8 +161,8 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     int hour = 0;
     int minute = 0;
     int second = 0;
-    const auto month = month_index(value.substr(8, 3), ignore_case);
-    if (!detail::parse_fixed_digits(value, 5, 2, day) || month == 0 || !detail::parse_fixed_digits(value, 12, 4, year) || !detail::parse_fixed_digits(value, 17, 2, hour) || !detail::parse_fixed_digits(value, 20, 2, minute) || !detail::parse_fixed_digits(value, 23, 2, second)) {
+    const auto month = month_index(suffix.substr(1, 3), ignore_case);
+    if (!detail::parse_fixed_digits(value, 5, value.size() - suffix_size - 5, day) || month == 0 || !detail::parse_fixed_digits(suffix, 5, 4, year) || !detail::parse_fixed_digits(suffix, 10, 2, hour) || !detail::parse_fixed_digits(suffix, 13, 2, minute) || !detail::parse_fixed_digits(suffix, 16, 2, second)) {
         return std::nullopt;
     }
     return make_parsed_http_date(year, month, day, hour, minute, second, value.substr(0, 3), ignore_case);
@@ -279,6 +283,10 @@ constexpr auto http_date_first_second = detail::utc_year_start(1900);
 
 }  // namespace
 
+bool detail::valid_generated_http_date(std::string_view value) noexcept {
+    return value.size() == http_imf_fixdate_size && parse_imf_fixdate(value, false).has_value();
+}
+
 std::optional<std::array<char, http_imf_fixdate_size>> format_http_date(std::time_t value) noexcept {
     std::optional<std::array<char, http_imf_fixdate_size>> output(std::in_place);
     if (!write_utc_wire_date(*output, value)) {
@@ -306,6 +314,7 @@ std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::stri
     // than either fixed-width format.
     switch (value.size()) {
         case http_imf_fixdate_size:
+        case http_imf_fixdate_size - 1:
             return parse_imf_fixdate(value, ignore_case);
         case 24:  // asctime-date, including its day padding.
             return parse_asctime_date(value, ignore_case);

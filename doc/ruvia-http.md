@@ -1852,7 +1852,7 @@ inline constexpr std::size_t civil_date_wire_size = 10;
 | --- | --- |
 | `http_imf_fixdate_size` | `29`：IMF-fixdate 的线上宽度，例如 `Sun, 06 Nov 1994 08:49:37 GMT`。 |
 | `format_http_date(value)` | 把 UTC 时间戳格式化为 IMF-fixdate（RFC 9110 §5.6.7）；返回恰好 29 字节且不含结尾 NUL 的定长数组。发送端年份限 `1900..9999`，超界返回 `std::nullopt`；不依赖 C 运行库的时区设置。 |
-| `parse_http_date(value, rfc850_reference)` | 解析 IMF-fixdate、RFC 850 与 asctime（RFC 9110 §5.6.7、RFC 5322 §3.3）。年份不得早于 1900，星期须与日期一致，`23:59:60` 须对应已公布的 UTC 正闰秒（与下文 RFC 3339 共用闰秒表），返回次日零点的 POSIX 时间戳。RFC 850 的两位年份需要调用方提供 `rfc850_reference` 作为未来 50 年滚动窗口基准（取不晚于 `*rfc850_reference + 50 年` 的最晚有效匹配日期，跨世纪按公历闰年校验）；默认不提供时拒绝 RFC 850 输入，不读取系统时钟。日期无效或超出 `time_t` 范围返回 `std::nullopt`。 |
+| `parse_http_date(value, rfc850_reference)` | 解析 IMF-fixdate、RFC 850 与 asctime（RFC 9110 §5.6.7、RFC 5322 §3.3）。接收时也兼容 `Sun, 6 Nov 1994 08:49:37 GMT` 这样的单数字日；发送仍须补零。年份不得早于 1900，星期须与日期一致，`23:59:60` 须对应已公布的 UTC 正闰秒（与下文 RFC 3339 共用闰秒表），返回次日零点的 POSIX 时间戳。RFC 850 的两位年份需要调用方提供 `rfc850_reference` 作为未来 50 年滚动窗口基准（取不晚于 `*rfc850_reference + 50 年` 的最晚有效匹配日期，跨世纪按公历闰年校验）；默认不提供时拒绝 RFC 850 输入，不读取系统时钟。日期无效或超出 `time_t` 范围返回 `std::nullopt`。 |
 | `enum class rfc3339_subsecond_precision : std::uint8_t` | `seconds`（0 位）、`milliseconds`（3 位）、`microseconds`（6 位）。 |
 | `rfc3339_utc_max_size` | `27`：4 位年份微秒精度 RFC 3339 UTC 时间戳（`YYYY-MM-DDTHH:MM:SS.ffffffZ`）的最大线上字节宽度。 |
 | `parse_rfc3339_utc(std::string_view)` | 解析 RFC 3339 日期时间（UTC `Z`/`z` 或 `±HH:MM` 偏移），向下截断至 `std::chrono::sys_time<std::chrono::microseconds>`，非法返回 `std::nullopt`。秒值 `60` 按偏移换算后须对应[已公布的正闰秒](https://hpiers.obspm.fr/iers/bul/bulc/Leap_Second.dat)（内置至 IERS 公告 C 72，[RFC 3339 §5.7](https://www.rfc-editor.org/rfc/rfc3339.html#section-5.7)）。`sys_time` 无法表示闰秒，整个闰秒按 `utc_clock::to_sys` 规则映射到次日 UTC 零点前的最后一微秒。 |
@@ -5788,7 +5788,8 @@ struct targeted_cache_control_selection final {
 void rewrite_http_response_cache_max_age(editable_http_headers response_headers, std::optional<std::uint64_t> client_max_age);
 ```
 
-- **浏览器 TTL**：仅改写 `max-age`，保留 `s-maxage` 与其他指令原文。有值时追加新 `max-age`；`nullopt` 只移除已有 `max-age`，不强加 TTL。
+- **浏览器 TTL**：有值时替换 `max-age`，`nullopt` 时移除，不改变其他指令的含义。重新生成时将带引号的秒数改为十进制，给 `private` 和 `no-cache` 的单字段参数补引号，并去掉 `immutable` 的冗余参数。
+- **304 重验证**：比较 `Content-Encoding` 时跳过表示未编码的 `identity`，其余编码的顺序仍须一致。
 - **响应改写**：合并全部 `Cache-Control` 行；设置 TTL 时移除 `Expires`，只删除 `max-age` 时保留 `Expires`。写入失败保持原样。
 
 #### 9.1.7 `class http_vary_spec` 与 `Vary` 缓存键
@@ -9380,6 +9381,7 @@ DATA 提交（双角色）：
 - **出站字段列表**：RFC 9113 §6.5.2 将 `SETTINGS_MAX_HEADER_LIST_SIZE` 定义为建议值；本库发送时取 `max_http_header_bytes`（64 KiB）与当前对端值的较小者。未收到设置时按 64 KiB；后续设置对下一次提交生效，包括已有流的响应和 Trailer。对端值为 0 时不能提交任何非空字段节，不影响无 Trailer 的终结。
 - **出站 HPACK**：复用连接唯一的 `nghttp2` 编码器，动态表容量取 `4096` 字节与对端 `SETTINGS_HEADER_TABLE_SIZE` 的较小值；对端扩大设置不会突破本端上限。
 - **压缩内存**：表容量按 RFC 7541 §4.1 的条目大小计算，不含库元数据；压缩状态不跨连接共享。
+- **请求字段顺序**：HTTP/2 和 HTTP/3 本地生成的请求若带 `Host`，它排在所有伪字段之后、其余普通字段之前（RFC 9110 §7.2）。转发字段保留原顺序。
 - **索引策略**：HPACK 和 QPACK 对 `authorization`、`proxy-authorization`、`cookie`、`set-cookie` 使用 never-indexed。转发的请求字段、重发的接收响应字段和无法区分来源的尾字段也按 never-indexed 发送，以保留上一跳可能设置的 N 位语义。
 - **入站同步**：字段被判定非法时以流错误复位该流，继续解码剩余字段块以保持动态表同步。每个字段块的帧载荷（含填充等附加字段）合计不得超过 `max_header_list_size_` 的 4 倍，即使解码字段被丢弃也计入；超限或 HPACK 解码失败是 `COMPRESSION_ERROR` 连接错误。
 - 接收字段文本增长时先为整个名/值对预留空间再复制；请求字段容量包含合成的 `Host` 与合并的 `Cookie`。无法放入公开请求视图的首部在发布前复位其流。
@@ -11222,6 +11224,8 @@ enum class http_connect_udp_error : std::uint8_t {
 #### 13.5.2 路径与请求 / 响应校验
 
 发送校验与请求写出共用字段语法、单值字段和字段组合限制，保留转发字段的来源。HTTP/1.1 升级请求不能同时声明 `Connection: close` 或携带冲突的协议声明。
+
+响应规划时合并校验同名字段行。一个认证质询内不能重复参数名，即使分布在多行；不同质询可以各自带 `realm`。
 
 ```cpp
 namespace ruvia {

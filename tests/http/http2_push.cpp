@@ -38,11 +38,16 @@ TEST(Ruvia, http2_push_head_empty_non_http_path_and_owned_metadata) {
         const auto id = pushed->stream_id();
         const auto pushed_req = pushed->build_request();
         EXPECT_EQ(pushed_req.header("cookie"), "a=1; b=2");
+        ASSERT_EQ(pushed_req.headers().size(), 4U);
+        EXPECT_EQ(pushed_req.headers()[0].name(), "host");
         peers.to_client();
         const auto plog = drain_log(peers.client_);
         ASSERT_EQ(plog.sequence_, "P");
         const auto& p = plog.pushes_[0];
-        EXPECT_TRUE(p.associated_stream_id_ == parent_id && p.promised_stream_id_ == id && p.request_.method_ == "HEAD" && p.request_.headers_.size() == 4U && p.request_.headers_[3].value() == "a=1; b=2");
+        EXPECT_TRUE(p.associated_stream_id_ == parent_id && p.promised_stream_id_ == id && p.request_.method_ == "HEAD");
+        ASSERT_EQ(p.request_.headers_.size(), 4U);
+        EXPECT_EQ(p.request_.headers_[0].name(), "host");
+        EXPECT_EQ(p.request_.headers_[3].value(), "a=1; b=2");
 
         ruvia::http_response repr;
         repr.body("body that a GET would send");

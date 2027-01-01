@@ -379,6 +379,23 @@ TEST(Ruvia, http_connect_udp_sender_checks_field_source_and_upgrade_intent) {
     EXPECT_EQ(validate_http_connect_udp_request_to_send(http2, {.method_ = "CONNECT", .protocol_ = "connect-udp", .authority_ = "example.test", .headers_ = repeated}), tl::unexpected(http_connect_udp_error::invalid_request));
 }
 
+TEST(Ruvia, http_connect_udp_response_checks_combined_field_lines) {
+    using enum http_protocol_version;
+    for (const auto version : {http11, http2, http3}) {
+        const auto prepare = [version](std::string_view continuation) {
+            http_response response;
+            response.header("WWW-Authenticate", R"(Digest realm="proxy")");
+            response.header("www-authenticate", continuation, http_response_header_mode::append);
+            if (version == http11) {
+                return prepare_http1_connect_udp_response(std::move(response)).has_value();
+            }
+            return prepare_http_connect_udp_response(std::move(response), version).has_value();
+        };
+        EXPECT_TRUE(prepare(R"(nonce="abc", Basic realm="other")"));
+        EXPECT_FALSE(prepare(R"(nonce="abc", REALM="other")"));
+    }
+}
+
 TEST(Ruvia, http_connect_udp_request_and_response_preparation) {
     using enum http_protocol_version;
     http_response h1_r, h2_r, h2_p, body_r;

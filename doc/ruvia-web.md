@@ -1324,7 +1324,7 @@ ruvia::app().set_callbacks({
 | `[[nodiscard]] constexpr std::uint64_t connection_id() const noexcept`<br>`[[nodiscard]] constexpr ip_endpoint local() const noexcept`<br>`[[nodiscard]] constexpr ip_endpoint remote() const noexcept`<br>`[[nodiscard]] constexpr connection_endpoints endpoint_snapshot() const noexcept` | 连接 ID、本端端点、对端端点与可跨回调留存的值快照 |
 | `[[nodiscard]] constexpr connection_carrier carrier() const noexcept` | TLS 握手的底层传输承载（`tcp` 或 `quic`） |
 | `[[nodiscard]] constexpr bool quic() const noexcept` | HTTP/3（QUIC）的 TLS 为 `true`，TCP 上的 TLS 为 `false` |
-| `[[nodiscard]] constexpr std::span<const std::byte> message() const& noexcept RUVIA_LIFETIMEBOUND`（删除 `const&&`） | 完整握手消息（RFC 9846 §4.1.2、RFC 5246 §7.4.1.2）：`msg_type` 1、3 字节长度与正文，已从多个记录或 CRYPTO 帧重组；HelloRetryRequest 后的第二个 ClientHello 作为独立记录再次交付 |
+| `[[nodiscard]] constexpr std::span<const std::byte> message() const& noexcept RUVIA_LIFETIMEBOUND`（删除 `const&&`） | 完整握手消息（RFC 9846 §4.2.2、RFC 5246 §7.4.1.2）：`msg_type` 1、3 字节长度与正文，已从多个记录或 CRYPTO 帧重组；HelloRetryRequest 后的第二个 ClientHello 作为独立记录再次交付 |
 
 #### 5.4.7 `class http2_input_record final`（仅 `RUVIA_ENABLE_HTTP2`）
 
@@ -1564,7 +1564,7 @@ listen_cfg.tls_.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ =
 
 解析原始 TLS ClientHello 握手消息（自动过滤 RFC 8701 GREASE 值，支持裸握手消息或带单条 ContentType `0x16` 记录头的缓冲区），并基于 OpenSSL `EVP_MD_CTX` 计算 JA3、JA4（区分 TCP `t` 与 QUIC `q`）及 PeetPrint 指纹；可直接配合 [`tls_client_hello_callback`](#api-server-observation-h) 使用。
 
-拒绝重复扩展类型、重复的 SNI 名称类型、规范要求非空的空列表，以及未放在最后的 `pre_shared_key` 扩展。
+拒绝重复扩展类型、重复的 SNI 名称类型、规范要求非空的空列表，以及未放在最后的 `pre_shared_key` 扩展。声明支持 TLS 1.3 时，`legacy_version` 须为 `0x0303`，旧压缩方法列表须恰好含一个零字节。
 
 | 符号 / 声明 | 说明 |
 | --- | --- |
@@ -5662,6 +5662,8 @@ co_await db.with_options({.timeout_ = std::chrono::seconds(5), .stop_token_ = st
 | `template <typename fn_type> concept db_connection_callback`<br>`template <db_connection_callback fn_type> using db_connection_result_t` | 定义于 [`"ruvia/db_connection.h"`](#api-db-executor-h)：`std::move_constructible<fn_type> && std::invocable<fn_type&, db_connection&>` 且单参调用 `fn(conn)` 返回 `task<R>`；`db_connection_result_t<fn_type>` 为内层结果类型 `R` |
 
 #### 18.1.6 结果类型
+
+PostgreSQL 预备语句的二进制 `inet` / `cidr` 结果使用压缩的 IPv6 文本。MariaDB `GEOMETRY` 在普通查询和预备语句中都按二进制读取，保留 SRID 和 WKB。
 
 **`class db_field final`**：结果集中的一个轻量值句柄（`sizeof(db_field) <= 16`），只可安全借用所属 `db_rows`（或当前流式行）存储。
 

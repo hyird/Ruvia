@@ -473,9 +473,14 @@ TEST(Ruvia, http3_http_targets_require_authority_or_nonempty_host_even_for_aster
     ASSERT_TRUE(asterisk);
     EXPECT_EQ(asterisk->path(), "*");
     EXPECT_EQ(asterisk->authority(), "example.test");
-    const auto regular = peers.deliver_request_head(4, {.headers_ = host});
+    constexpr std::array fields{ruvia::http_header_view{"Accept", "*/*"}, host[0]};
+    const auto regular = peers.deliver_request_head(4, {.headers_ = fields});
     ASSERT_TRUE(regular);
     EXPECT_EQ(regular->authority(), "example.test");
+    const auto request = regular->build_request();
+    ASSERT_EQ(request.headers().size(), 2U);
+    EXPECT_EQ(request.headers()[0].name(), "host");
+    EXPECT_EQ(request.headers()[1].name(), "accept");
 }
 
 TEST(Ruvia, http3_mandatory_websocket_uri_authority_is_not_generic_userinfo) {

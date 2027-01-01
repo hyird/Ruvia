@@ -185,6 +185,7 @@ struct binary_request_plan final {
     binary_connect_protocol connect_protocol_{binary_connect_protocol::none};
     std::optional<std::uint64_t> declared_length_;
     bool ends_with_head_{true};
+    std::optional<std::string_view> generated_host_;
     bool emit_empty_host_{false};
     bool has_etag_{false};
     binary_field_names names_;

@@ -1114,6 +1114,7 @@ TEST(Ruvia, outbound_dates_durations_and_response_negotiation_use_sender_grammar
     EXPECT_FALSE(is_valid_http_request_application_field("Date", "Sunday, 06-Nov-94 08:49:37 GMT"));
     for (const auto name : {"Date", "Last-Modified", "Expires", "Retry-After"}) {
         EXPECT_TRUE(is_valid_http_response_field(name, date)) << name;
+        EXPECT_FALSE(is_valid_http_response_field(name, "Sun, 6 Nov 1994 08:49:37 GMT")) << name;
         EXPECT_FALSE(is_valid_http_response_field(name, "Sun Nov  6 08:49:37 1994")) << name;
         EXPECT_FALSE(is_valid_http_response_field(name, "Sunday, 06-Nov-94 08:49:37 GMT")) << name;
     }
@@ -1627,10 +1628,13 @@ TEST(Ruvia, http_date_formatting_parsing_and_boundaries) {
             EXPECT_FALSE(format_http_date(static_cast<std::time_t>(time)));
         }
     }
-    for (const auto wire : {"Sun, 06 Nov 1994 08:49:37 GMT", "Sun Nov  6 08:49:37 1994", "Sun Nov 06 08:49:37 1994"}) {
+    for (const auto wire : {"Sun, 06 Nov 1994 08:49:37 GMT", "Sun, 6 Nov 1994 08:49:37 GMT", "Sun Nov  6 08:49:37 1994", "Sun Nov 06 08:49:37 1994"}) {
         EXPECT_EQ(parse_http_date(wire), std::time_t{784111777}) << wire;
     }
     EXPECT_TRUE(parse_http_date("Tue Feb 29 23:59:59 2000") == std::time_t{951868799} && !parse_http_date("not a date").has_value());
+    for (const auto wire : {"Sun, 0 Nov 1994 08:49:37 GMT", "Mon, 6 Nov 1994 08:49:37 GMT", "Sun, 06 Nov 1994 8:49:37 GMT", "Sun, 6 Nov 1994 08:49:37 UTC"}) {
+        EXPECT_FALSE(parse_http_date(wire)) << wire;
+    }
     EXPECT_FALSE(parse_http_date("Sun, 31 Dec 1899 23:59:59 GMT"));
     EXPECT_FALSE(parse_http_date("Sat, 31 Dec 2016 22:59:60 GMT"));
     EXPECT_FALSE(parse_http_date("Sat, 31 Dec 2016 23:58:60 GMT"));
