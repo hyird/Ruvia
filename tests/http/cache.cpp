@@ -91,7 +91,7 @@ TEST(RuviaHttpPublicApi, cache_age_parsing_and_rfc9111_freshness_calculation) {
     EXPECT_EQ(ruvia::compute_http_cache_age({.date_value_ = 1000, .age_value_ = 10, .request_time_ = 1005, .response_time_ = 1008, .now_ = 1020}), 25U);
 
     // Mixed-case HTTP dates & invalid timezone rejection.
-    for (const auto& [date, expected] : {std::pair<std::string_view, std::uint64_t>{"sun, 06 nOv 1994 08:49:37 gmt", 19}, {"SUN NOV  6 08:49:37 1994", 19}, {"Sun, 06 Nov 1994 08:49:37 PST", 10}}) {
+    for (const auto& [date, expected] : {std::pair<std::string_view, std::uint64_t>{"sun, 06 nOv 1994 08:49:37 gmt", 19}, {"6 nov 1994 08:49:37 gmt", 19}, {"SUN NOV  6 08:49:37 1994", 19}, {"Sun, 06 Nov 1994 08:49:37 PST", 10}}) {
         EXPECT_EQ(age_of({{"Date", date}, {"Age", "5"}}, kOriginTime + 14, kOriginTime + 15, kOriginTime + 19), expected) << date;
     }
 

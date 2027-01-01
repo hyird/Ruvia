@@ -118,6 +118,9 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
 }
 
 [[nodiscard]] int month_index(std::string_view value, bool ignore_case) noexcept {
+    if (value.size() != 3) {
+        return 0;
+    }
     for (std::size_t i = 0; i < detail::http_month_names.size(); ++i) {
         if (http_date_text_equals(detail::http_month_names[i], value, ignore_case)) {
             return static_cast<int>(i) + 1;
@@ -143,9 +146,11 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     if (second == 60 && !follows_positive_leap_second(instant)) {
         return std::nullopt;
     }
-    const auto index = weekday{floor<days>(instant - seconds{second})}.c_encoding();
-    if (!http_date_text_equals(day_name, weekdays[index], ignore_case)) {
-        return std::nullopt;
+    if (!day_name.empty()) {
+        const auto index = weekday{floor<days>(instant - seconds{second})}.c_encoding();
+        if (!http_date_text_equals(day_name, weekdays[index], ignore_case)) {
+            return std::nullopt;
+        }
     }
     return detail::parsed_http_date{.seconds_ = *time, .leap_second_ = second == 60};
 }
@@ -177,7 +182,7 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
 }
 
 // The year width, not the weekday spelling, determines whether a rolling reference is needed.
-[[nodiscard]] std::optional<detail::parsed_http_date> parse_comma_date(std::string_view name, std::string_view date, std::string_view clock, bool ignore_case, std::optional<std::time_t> rfc850_reference) noexcept {
+[[nodiscard]] std::optional<detail::parsed_http_date> parse_zoned_date(std::string_view name, std::string_view date, std::string_view clock, bool ignore_case, std::optional<std::time_t> rfc850_reference) noexcept {
     if (date.size() < 8) {
         return std::nullopt;
     }
@@ -188,13 +193,12 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
         return std::nullopt;
     }
     auto month_text = date.substr(day_digits, date.size() - day_digits - year_digits);
-    const bool hyphenated = month_text.front() == '-' && month_text.back() == '-';
-    if (!hyphenated && (short_year_form || !is_http_ows_char(month_text.front()) || !is_http_ows_char(month_text.back()))) {
+    if (!short_year_form && is_http_ows_char(month_text.front()) && is_http_ows_char(month_text.back())) {
+        month_text = month_text.size() == 5 ? month_text.substr(1, 3) : http_trim_ows(month_text);
+    } else if (!name.empty() && month_text.front() == '-' && month_text.back() == '-') {
+        month_text = month_text.substr(1, month_text.size() - 2);
+    } else {
         return std::nullopt;
-    }
-    month_text = month_text.substr(1, month_text.size() - 2);
-    if (!hyphenated && month_text.size() > 3) {
-        month_text = http_trim_ows(month_text);
     }
     int day = 0;
     int wire_year = 0;
@@ -269,7 +273,7 @@ constexpr auto http_date_first_second = detail::utc_year_start(1900);
 }  // namespace
 
 bool detail::valid_generated_http_date(std::string_view value) noexcept {
-    return value.size() == http_imf_fixdate_size && value.substr(3, 2) == ", " && !is_http_ows_char(value[6]) && value[7] == ' ' && value[11] == ' ' && value[16] == ' ' && value.ends_with(" GMT") && parse_comma_date(value.substr(0, 3), value.substr(5, 11), value.substr(17, 8), false, std::nullopt).has_value();
+    return value.size() == http_imf_fixdate_size && value.substr(3, 2) == ", " && !is_http_ows_char(value[6]) && value[7] == ' ' && value[11] == ' ' && value[16] == ' ' && value.ends_with(" GMT") && parse_zoned_date(value.substr(0, 3), value.substr(5, 11), value.substr(17, 8), false, std::nullopt).has_value();
 }
 
 std::optional<std::array<char, http_imf_fixdate_size>> format_http_date(std::time_t value) noexcept {
@@ -295,14 +299,22 @@ std::string_view detail::format_http_date_header_line(std::array<char, http_date
 std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::string_view value, std::optional<std::time_t> rfc850_reference, http_date_case casing) noexcept {
     const bool ignore_case = casing == http_date_case::ascii_insensitive;
     value = http_trim_ows(value);
-    if (value.size() < 23 || value.size() > 37) {
+    if (value.size() < 21 || value.size() > 37) {
         return std::nullopt;
     }
-    const auto comma = value[3] == ',' ? 3U : value.find(',');
-    if (comma == std::string_view::npos) {
-        return is_http_ows_char(value[3]) ? parse_asctime_date(value, ignore_case) : std::nullopt;
+    // A forwarded Internet Message Format date may omit the weekday and comma together.
+    std::string_view name;
+    if (value.front() < '0' || value.front() > '9') {
+        const auto comma = value[3] == ',' ? 3U : value.find(',');
+        if (comma == std::string_view::npos) {
+            return is_http_ows_char(value[3]) ? parse_asctime_date(value, ignore_case) : std::nullopt;
+        }
+        name = http_trim_ows(value.substr(0, comma));
+        value.remove_prefix(comma + 1);
+        if (name.empty() || value.size() < 19) {
+            return std::nullopt;
+        }
     }
-    const auto name = http_trim_ows(value.substr(0, comma));
     // RFC 5322 §4.3 and erratum 6639: only named zones may abut the clock.
     const auto zone = value.substr(value.size() - 3);
     if (http_date_text_equals(zone, "GMT", ignore_case) || http_date_text_equals(zone, "UTC", ignore_case)) {
@@ -315,11 +327,11 @@ std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::stri
         return std::nullopt;
     }
     // Isolate the clock before measuring the date: extra SP/HTAB must not change the year width.
-    const auto body = http_trim_ows(value.substr(comma + 1));
+    const auto body = http_trim_ows(value);
     if (body.size() < 17 || !is_http_ows_char(body[body.size() - 9])) {
         return std::nullopt;
     }
-    return parse_comma_date(name, http_trim_ows(body.substr(0, body.size() - 9)), body.substr(body.size() - 8), ignore_case, rfc850_reference);
+    return parse_zoned_date(name, http_trim_ows(body.substr(0, body.size() - 9)), body.substr(body.size() - 8), ignore_case, rfc850_reference);
 }
 
 std::string_view detail::limit_http_last_modified(std::string_view modified, std::string_view date) noexcept {
