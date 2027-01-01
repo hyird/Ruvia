@@ -82,6 +82,14 @@ TEST(RuviaHttp, ip_address_parsing_rfc5952_roundtrip_and_rejection) {
     EXPECT_TRUE(ip_address::try_parse(bounded.substr(0, 9)).has_value() && !ip_address::try_parse(bounded).has_value());
 }
 
+TEST(RuviaHttp, nat64_mixed_notation_requires_the_full_well_known_prefix) {
+    const ip_address translated("64:FF9B::C000:221");
+    EXPECT_EQ(translated.to_string(), "64:ff9b::192.0.2.33");
+    EXPECT_EQ(ip_address("64:ff9b::192.0.2.33"), translated);
+    EXPECT_NE(translated.normalized_ipv4(), ip_address("192.0.2.33"));
+    EXPECT_EQ(ip_address("64:ff9b::1:192.0.2.33").to_string(), "64:ff9b::1:c000:221");
+}
+
 TEST(RuviaHttp, ipv6_default_zone_can_be_explicit_or_omitted) {
     EXPECT_EQ(ip_address("fe80::1%0"), ip_address("fe80::1"));
     EXPECT_EQ(ip_endpoint("[fe80::1%0]:443").to_string(), "[fe80::1]:443");
