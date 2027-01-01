@@ -129,7 +129,6 @@ inline constexpr std::string_view version_header_name = "sec-websocket-version";
 inline constexpr std::string_view version_storage = "sec-websocket-version13";
 inline constexpr std::string_view protocol_header_name = "sec-websocket-protocol";
 inline constexpr std::string_view extensions_header_name = "sec-websocket-extensions";
-inline constexpr std::string_view client_window_bits_suffix = "; client_max_window_bits";
 
 [[nodiscard]] const std::string_view* static_deflate_extension_storage(const websocket_client_deflate_offer& deflate) noexcept {
     const auto& offer = deflate.compression_;
@@ -162,8 +161,6 @@ struct client_offer_plan final {
     const std::string_view* static_extension_{nullptr};
     // A deflate offer carrying window parameters.
     std::optional<detail::websocket_compression_extension> encoded_extension_;
-    // The offer lists client_max_window_bits without a value after encoded_extension_.
-    bool client_window_bits_suffix_{false};
 };
 
 [[nodiscard]] client_offer_plan make_client_offer_plan(const websocket_client_negotiation_config_view& config) {
@@ -209,26 +206,13 @@ struct client_offer_plan final {
         if (plan.static_extension_ != nullptr) {
             add(extensions_header_name, plan.static_extension_->size() - extensions_header_name.size());
         } else {
-            const auto& encoded = plan.encoded_extension_.emplace(offer);
-            plan.client_window_bits_suffix_ = config.deflate_.offer_client_max_window_bits_ && !offer.client_max_window_bits_;
-            add(extensions_header_name, encoded.view().size() + (plan.client_window_bits_suffix_ ? client_window_bits_suffix.size() : 0));
+            const auto& encoded = plan.encoded_extension_.emplace(offer, config.deflate_.offer_client_max_window_bits_);
+            add(extensions_header_name, encoded.view().size());
         }
     }
     return plan;
 }
 
-// The static offer (a private, storage-borrowing http_header) is built by the
-// constructor; this handles the encoded offers that need owned storage.
-[[nodiscard]] http_header make_extension_field(const client_offer_plan& plan) {
-    const auto encoded = plan.encoded_extension_->view();
-    if (!plan.client_window_bits_suffix_) {
-        return http_header(extensions_header_name, encoded);
-    }
-    std::array<char, 128> offer_buffer;
-    std::memcpy(offer_buffer.data(), encoded.data(), encoded.size());
-    std::memcpy(offer_buffer.data() + encoded.size(), client_window_bits_suffix.data(), client_window_bits_suffix.size());
-    return http_header(extensions_header_name, std::string_view(offer_buffer.data(), encoded.size() + client_window_bits_suffix.size()));
-}
 }  // namespace
 void websocket_client_negotiation::validate_configuration(websocket_client_negotiation_config_view config) {
     (void)make_client_offer_plan(config);
@@ -253,7 +237,7 @@ websocket_client_negotiation::websocket_client_negotiation(websocket_client_nego
         offered_subprotocols_ = fields_[field_count_++].value();
     }
     if (config.deflate_.compression_.enabled_) {
-        fields_[field_count_++] = plan.static_extension_ != nullptr ? detail::http_header_access::make_static(plan.static_extension_->data(), extensions_header_name.size(), plan.static_extension_->size() - extensions_header_name.size()) : make_extension_field(plan);
+        fields_[field_count_++] = plan.static_extension_ != nullptr ? detail::http_header_access::make_static(plan.static_extension_->data(), extensions_header_name.size(), plan.static_extension_->size() - extensions_header_name.size()) : http_header(extensions_header_name, plan.encoded_extension_->view());
     }
 }
 tl::expected<websocket_client_negotiation_result_view, error_type> websocket_client_negotiation::validate_fields(const http_header_range_view& fields_value) const {

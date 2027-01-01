@@ -60,7 +60,7 @@ namespace detail {
 
 class websocket_compression_extension final {
 public:
-    explicit constexpr websocket_compression_extension(websocket_compression compression) noexcept {
+    explicit constexpr websocket_compression_extension(websocket_compression compression, bool offer_client_max_window_bits = false) noexcept {
         if (!compression.enabled_) {
             return;
         }
@@ -78,6 +78,8 @@ public:
         if (compression.client_max_window_bits_) {
             append("; client_max_window_bits=");
             number(*compression.client_max_window_bits_);
+        } else if (offer_client_max_window_bits) {
+            append("; client_max_window_bits");
         }
     }
     [[nodiscard]] constexpr std::string_view view() const& noexcept RUVIA_LIFETIMEBOUND {
