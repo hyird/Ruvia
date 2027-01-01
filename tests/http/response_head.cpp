@@ -805,7 +805,7 @@ TEST(Ruvia, response_generated_lists_distinguish_empty_from_repeated) {
 
 TEST(Ruvia, response_cache_refresh_preserves_received_metadata_until_replaced) {
     http_response cached;
-    const std::array received{http_header_view{"Date", "Sun Nov  6 08:49:37 1994"}, http_header_view{"Expires", "0"}, http_header_view{"Accept", ""}, http_header_view{"accept", "text/plain"}, http_header_view{"Retry-After", "1"}, http_header_view{"retry-after", "2"}, http_header_view{"Server", "legacy/"}};
+    const std::array received{http_header_view{"Date", "Sun Nov  6 08:49:37 1994"}, http_header_view{"Expires", "0"}, http_header_view{"Accept", ""}, http_header_view{"accept", "text/plain"}, http_header_view{"retry-after", "2"}, http_header_view{"Server", "legacy/"}};
     ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, received));
     cached.commit_headers(cached.headers().clone());
     http_response copy;

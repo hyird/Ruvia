@@ -1007,6 +1007,25 @@ TEST(RuviaHttpPublicApi, cache_304_rejects_connection_specific_validation_metada
     EXPECT_EQ(cached.header("Cache-Control"), "max-age=60");
 }
 
+TEST(RuviaHttpPublicApi, cache_304_rejects_ambiguous_metadata_even_with_a_matching_strong_tag) {
+    constexpr http_header_view tag{"ETag", R"("v1")"};
+    constexpr std::array unique{tag};
+    for (const auto name : {"Date", "Last-Modified"}) {
+        const std::array repeated{tag, http_header_view{name, kOriginDate}, http_header_view{"Content-Encoding", "identity"}, http_header_view{name, "Sun, 06 Nov 1994 08:51:37 GMT"}};
+        EXPECT_EQ(ruvia::match_http_cache_validators(repeated, unique), http_cache_validator_match::none);
+        EXPECT_EQ(ruvia::match_http_cache_validators(unique, repeated), http_cache_validator_match::none);
+    }
+
+    auto cached = make_resp({tag, {"Age", "40"}, {"Cache-Control", "max-age=30"}});
+    for (const auto& pair : {std::array{http_header_view{"Date", kOriginDate}, http_header_view{"date", kOriginDate}}, std::array{http_header_view{"Last-Modified", kOriginDate}, http_header_view{"last-modified", "Sun, 06 Nov 1994 08:51:37 GMT"}}, std::array{http_header_view{"Content-Location", "/old"}, http_header_view{"content-location", "/new"}}, std::array{http_header_view{"Retry-After", "1"}, http_header_view{"retry-after", "2"}}}) {
+        SCOPED_TRACE(pair[0].name());
+        EXPECT_FALSE(merge_304(cached, {tag, pair[0], {"Cache-Control", "max-age=90"}, pair[1]}));
+        EXPECT_EQ(cached.header("Cache-Control"), "max-age=30");
+        EXPECT_EQ(cached.header("Age"), "40");
+        EXPECT_FALSE(cached.header(pair[0].name()));
+    }
+}
+
 TEST(RuviaHttpPublicApi, cache_304_freshening_header_merge_aliasing_and_atomicity) {
     // Explicit zero ages stay distinct from validation directives after 304 merge.
     auto z = make_resp({{"ETag", "\"v1\""}, {"Cache-Control", "public, must-revalidate"}});
@@ -1059,7 +1078,7 @@ TEST(RuviaHttpPublicApi, cache_304_freshening_header_merge_aliasing_and_atomicit
     EXPECT_EQ(next, 20U);
 
     // Singleton positions, Set-Cookie target rules, invalid Age discard, and failed-write atomicity.
-    constexpr std::array pos_val{http_header_view{"Date", kOriginDate}, http_header_view{"X-List", "first"}, http_header_view{"Content-Location", "/old"}, http_header_view{"Set-Cookie", "sid=first; Path=/"}, http_header_view{"x-list", "second"}, http_header_view{"date", "Sun, 06 Nov 1994 08:51:37 GMT"}, http_header_view{"content-location", "/current"}, http_header_view{"set-cookie", "sid=other; Path=/other"}, http_header_view{"SET-COOKIE", "sid=last; Path=/"}};
+    constexpr std::array pos_val{http_header_view{"Date", "Sun, 06 Nov 1994 08:51:37 GMT"}, http_header_view{"X-List", "first"}, http_header_view{"Content-Location", "/current"}, http_header_view{"Set-Cookie", "sid=first; Path=/"}, http_header_view{"x-list", "second"}, http_header_view{"set-cookie", "sid=other; Path=/other"}, http_header_view{"SET-COOKIE", "sid=last; Path=/"}};
     std::vector<http_header> raw_t;
     ruvia::http_response_headers resp_t;
     for (auto target : {ruvia::editable_http_headers(raw_t), ruvia::editable_http_headers(resp_t)}) {

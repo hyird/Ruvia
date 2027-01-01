@@ -464,7 +464,10 @@ public:
 
     // Never identify a representation using metadata declared hop-by-hop,
     // even when the Connection line follows the validator (RFC 9110 §7.6.1).
-    [[nodiscard]] bool valid_connection() const noexcept {
+    [[nodiscard]] bool valid_metadata() const noexcept {
+        if (etag_.status_ == unique_lookup_status::repeated || modified_.status_ == unique_lookup_status::repeated || date_.status_ == unique_lookup_status::repeated) {
+            return false;
+        }
         return !nominated_ || (nominated_->status() == http_connection_fields_status::valid && !nominated_->contains("ETag") && !nominated_->contains("Last-Modified") && !nominated_->contains("Date") && !nominated_->contains("Content-Encoding"));
     }
 
@@ -642,8 +645,7 @@ void sanitize_http_304_response_headers(editable_http_headers headers) noexcept 
 namespace {
 
 [[nodiscard]] http_cache_validator_match match_cache_fields(cache_validator_fields& cached, cache_validator_fields& validating, std::optional<std::time_t> rfc850_reference) noexcept {
-    if (!read_matching_cache_validators(cached, validating) || !cached.valid_connection() || !validating.valid_connection() ||
-        cached.etag_.status_ == unique_lookup_status::repeated || validating.etag_.status_ == unique_lookup_status::repeated) {
+    if (!read_matching_cache_validators(cached, validating) || !cached.valid_metadata() || !validating.valid_metadata()) {
         return http_cache_validator_match::none;
     }
     const bool has_etag = validating.etag_.status_ == unique_lookup_status::found;
@@ -662,9 +664,6 @@ namespace {
     }
     // A changed tag does not veto an independent strong date match
     // (RFC 9111 §4.3.4). A strong tag can change with metadata alone.
-    if (cached.modified_.status_ == unique_lookup_status::repeated || validating.modified_.status_ == unique_lookup_status::repeated) {
-        return http_cache_validator_match::none;
-    }
     if (validating.modified_.status_ == unique_lookup_status::found) {
         const auto validated = detail::parse_http_date_fields(validating.modified_.value_, rfc850_reference, detail::http_date_case::ascii_insensitive);
         // RFC 9111 §4.3.4: use a weak tag match only in the absence of
@@ -726,10 +725,10 @@ bool merge_http_304_response_headers(editable_http_headers cached_headers, const
     static constexpr http_connection_nominated_fields empty;
     const auto& nominated = validating.nominated_ ? *validating.nominated_ : empty;
     detail::http_header_descriptor_storage<http_header_view> lines;
-    // Keep the last value in the first occurrence's position. All other
-    // list fields pass through in wire order, without scanning earlier lines.
-    constexpr std::array<std::string_view, 5> singletons{"Date", "ETag", "Content-Location", "Last-Modified", "Retry-After"};
-    std::array<std::size_t, singletons.size()> positions{};
+    // Validator fields are already unique. Reject ambiguous singleton
+    // metadata before committing any updates (RFC 9110 §5.3).
+    bool location_seen = false;
+    bool retry_seen = false;
     bool age_seen = false;
     bool expires_seen = false;
     for (auto field : not_modified_headers) {
@@ -753,18 +752,9 @@ bool merge_http_304_response_headers(editable_http_headers cached_headers, const
             if (std::exchange(expires_seen, true)) {
                 continue;
             }
-        } else {
-            const auto match = std::ranges::find_if(singletons, [name](std::string_view key) noexcept {
-                return http_ascii_equals_ignore_case(name, key);
-            });
-            if (match != singletons.end()) {
-                auto& position = positions[static_cast<std::size_t>(match - singletons.begin())];
-                if (position != 0) {
-                    lines.mutable_view()[position - 1] = field;
-                    continue;
-                }
-                position = lines.size() + 1;
-            }
+        } else if ((http_ascii_equals_ignore_case(name, "Content-Location") && std::exchange(location_seen, true)) ||
+            (http_ascii_equals_ignore_case(name, "Retry-After") && std::exchange(retry_seen, true))) {
+            return false;
         }
         lines.append(field);
     }
