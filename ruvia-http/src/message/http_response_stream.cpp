@@ -1,7 +1,5 @@
 #include "ruvia/http_response_stream.h"
 
-#include <cstdint>
-#include <optional>
 #include <utility>
 #include <variant>
 
@@ -14,24 +12,38 @@
 namespace ruvia {
 
 tl::expected<http_response_stream_head, http_response_head_error> prepare_http_response_stream_head(http_response response, http_response_stream_commit_plan commit_plan) {
-    if (response.status() != commit_plan.body_plan().response_status()) {
-        return tl::unexpected(http_response_head_error::response_plan_mismatch);
+    const auto fields = detail::prepare_stream_response_fields(response, commit_plan);
+    if (!fields) {
+        return tl::unexpected(fields.error());
     }
+    return http_response_stream_head(std::move(response), commit_plan);
+}
+
+detail::http_framed_response_head_plan_result detail::prepare_stream_response_fields(http_response& response, const http_response_stream_commit_plan& commit_plan) {
     const auto body = commit_plan.body_plan();
     const auto framing = commit_plan.framing();
-    std::optional<std::uint64_t> length;
-    if (response.status() == http_status::partial_content && (std::holds_alternative<http_multiplexed_frames>(framing) || framing == http_response_stream_framing(http1_framing_kind::known_length))) {
-        const auto fields = detail::plan_framed_streaming_response_fields(body, response);
-        if (!fields) {
-            return tl::unexpected(fields.error());
-        }
-        length = fields->content_length();
+    const auto* http1 = std::get_if<http1_framing_kind>(&framing);
+    if (response.status() != body.response_status() || (http1 && *http1 == http1_framing_kind::no_content && !body.body_suppressed())) {
+        return tl::unexpected(http_response_head_error::response_plan_mismatch);
     }
-    if (!commit_plan.trailer_intent_allowed() || !detail::response_transfer_encoding_replaceable(response) || !detail::has_required_response_fields(response, length, body.request_method())) {
+    if (!commit_plan.trailer_intent_allowed() || (http1 ? !response_transfer_encoding_replaceable(response) : !valid_http_binary_response_control(response))) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
-    detail::normalize_stream_response_headers(response, commit_plan);
-    return http_response_stream_head(std::move(response), commit_plan);
+    // RFC 9112 §6.3: a fixed-length stream needs an actual delimiter, even
+    // for zero bytes. Only inspect lengths the selected framing will keep.
+    const bool fixed = http1 && *http1 == http1_framing_kind::known_length && !body.body_suppressed();
+    const auto fields = !http1 || fixed || body.body_suppressed() ? plan_framed_streaming_response_fields(body, response) : http_framed_response_head_plan::omit(body);
+    if (!fields) {
+        return tl::unexpected(fields.error());
+    }
+    if (fixed && !fields->streaming_content_length()) {
+        return tl::unexpected(http_response_head_error::response_plan_mismatch);
+    }
+    if (!has_required_response_fields(response, fields->content_length(), body.request_method())) {
+        return tl::unexpected(http_response_head_error::invalid_message);
+    }
+    normalize_stream_response_headers(response, commit_plan);
+    return fields;
 }
 
 void detail::normalize_stream_response_headers(http_response& response, const http_response_stream_commit_plan& commit_plan) {

@@ -97,14 +97,14 @@ tl::expected<http_response_stream_commit_plan, http_response_head_error> http_st
     if (!stream) {
         return tl::unexpected(stream.error());
     }
-    const auto prepared = prepare_http_binary_streaming_response_head((*stream)->message_.request_method(), std::move(response), trailer_intent);
+    const auto prepared = prepare_http_binary_streaming_response_head((*stream)->message_.request_method(), response, trailer_intent);
     if (!prepared) {
         return tl::unexpected(prepared.error());
     }
-    if (const auto submitted = submit_binary_response(engine(), **stream, prepared->head_.response(), prepared->plan_, generated_date); !submitted) {
+    if (const auto submitted = submit_binary_response(engine(), **stream, response, prepared->plan_, generated_date); !submitted) {
         return tl::unexpected(submitted.error());
     }
-    return prepared->head_.commit_plan();
+    return prepared->commit_plan_;
 }
 
 template <typename engine_type, typename stream_type>

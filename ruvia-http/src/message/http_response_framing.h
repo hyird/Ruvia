@@ -282,31 +282,34 @@ struct http_binary_buffered_response_head final {
     return http_framed_response_head_plan::omit(body_plan);
 }
 
+// A chunked hint replaces the declared length only on HTTP/1, and never
+// replaces the representation metadata of a HEAD or 304 response.
+[[nodiscard]] inline http_framed_response_head_plan_result plan_http1_streaming_response_fields(http_response_body_plan body, const http_response& response) noexcept {
+    if (!body.body_suppressed() && response_has_known_header(response, response_header_transfer_encoding)) {
+        return http_framed_response_head_plan::omit(body);
+    }
+    return plan_framed_streaming_response_fields(body, response);
+}
+
+[[nodiscard]] http_framed_response_head_plan_result prepare_stream_response_fields(http_response& response, const http_response_stream_commit_plan& commit_plan);
+
 // The caller has matched the status and checked trailer intent and the
 // Transfer-Encoding hint before mutating the response.
 void normalize_stream_response_headers(http_response& response, const http_response_stream_commit_plan& commit_plan);
 
 struct http_binary_streaming_response_head final {
-    http_response_stream_head head_;
+    http_response_stream_commit_plan commit_plan_;
     http_binary_response_head_plan plan_;
 };
 
-[[nodiscard]] inline tl::expected<http_binary_streaming_response_head, http_response_head_error> prepare_http_binary_streaming_response_head(http_known_method request_method, http_response&& response, http_response_trailer_intent trailer_intent) {
+[[nodiscard]] inline tl::expected<http_binary_streaming_response_head, http_response_head_error> prepare_http_binary_streaming_response_head(http_known_method request_method, http_response& response, http_response_trailer_intent trailer_intent) {
     const auto commit_plan = plan_http_response_stream_commit(http_multiplexed_frames{}, request_method, response.status(), trailer_intent);
-    auto head = prepare_http_response_stream_head(std::move(response), commit_plan);
-    if (!head) {
-        return tl::unexpected(head.error());
-    }
-    // The common preparation already checked and removed Transfer-Encoding.
-    if (!valid_http_binary_response_control(head->response())) {
-        return tl::unexpected(http_response_head_error::invalid_message);
-    }
-    const auto fields = plan_framed_streaming_response_fields(commit_plan.body_plan(), head->response());
+    const auto fields = prepare_stream_response_fields(response, commit_plan);
     if (!fields) {
         return tl::unexpected(fields.error());
     }
     const auto end_stream = commit_plan.head_disposition() == http_response_stream_head_disposition::message_ended ? http_stream_end::end_stream : http_stream_end::keep_open;
-    return tl::expected<http_binary_streaming_response_head, http_response_head_error>(tl::in_place, std::move(*head), http_binary_response_head_plan{*fields, end_stream});
+    return http_binary_streaming_response_head{commit_plan, {*fields, end_stream}};
 }
 
 // A successful CONNECT opens a tunnel and carries no Content-Length (RFC 9110

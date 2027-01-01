@@ -1242,6 +1242,44 @@ TEST(Ruvia, http1_response_proxy_connection_pair_survives_close_and_is_rechecked
     EXPECT_TRUE(interim_rejects_untouched(fields, '#'));
 }
 
+TEST(Ruvia, stream_preparation_requires_a_valid_retained_length_and_body_delimiter) {
+    const auto prepare = [](http_response_stream_framing framing, http_response response) {
+        const auto plan = ruvia::plan_http_response_stream_commit(framing, http_known_method::get, response.status(), http_response_trailer_intent::none);
+        return ruvia::prepare_http_response_stream_head(std::move(response), plan);
+    };
+    for (const auto framing : {http1_framing_kind::no_content, http1_framing_kind::known_length}) {
+        const auto missing = prepare(framing, {});
+        ASSERT_FALSE(missing);
+        EXPECT_EQ(missing.error(), http_response_head_error::response_plan_mismatch);
+    }
+    http_response empty;
+    empty.header("Content-Length", "0");
+    const auto fixed = prepare(http1_framing_kind::known_length, std::move(empty));
+    ASSERT_TRUE(fixed);
+    EXPECT_EQ(fixed->response().header("Content-Length"), "0");
+
+    for (const auto framing : {http_response_stream_framing(http1_framing_kind::known_length), http_response_stream_framing(http_multiplexed_frames{})}) {
+        http_response response;
+        response.header("Content-Length", "5, 6");
+        const auto invalid = prepare(framing, std::move(response));
+        ASSERT_FALSE(invalid);
+        EXPECT_EQ(invalid.error(), http_response_head_error::invalid_message);
+    }
+    for (const auto wire : {"GET / HTTP/1.1\r\nHost: a\r\n\r\n", "HEAD / HTTP/1.0\r\n\r\n"}) {
+        ruvia::http1_server_request_parser parser;
+        ASSERT_TRUE(parser.parse(std::string_view(wire)).holds<ruvia::decode_complete>());
+        const auto plan = ruvia::plan_http1_response_stream(parser, ruvia::http1_close_policy::allow_reuse, ruvia::http1_request_body_consumption::complete);
+        for (const auto status : {http_status::ok, http_status::not_modified}) {
+            http_response response;
+            response.status(status);
+            response.header("Content-Length", "bad");
+            const auto invalid = ruvia::prepare_http1_response_stream_head(std::move(response), plan);
+            ASSERT_FALSE(invalid);
+            EXPECT_EQ(invalid.error(), http_response_head_error::invalid_message);
+        }
+    }
+}
+
 TEST(Ruvia, http1_stream_preparation_length_matching_and_trailer_commit_rules) {
     http_response cl_resp;
     cl_resp.header("Content-Length", "5");

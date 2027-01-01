@@ -1719,6 +1719,8 @@ Trailer 段是终止消息元数据，不是可独立排队的旁路；Trailer �
 
 `prepare_http_response_stream_head` 接管 `response`，把初始响应元数据规范化为与 `commit_plan` 一致，成功时返回持有二者的 `http_response_stream_head`（只能由该函数构造）。应用设置的 `Transfer-Encoding` 必须恰好是 `chunked` coding（忽略 OWS 与 ASCII 大小写），它只是提示，由框架写出器替换为自身分帧；响应状态与 `commit_plan` 不一致时在响应变更前返回 `http_response_head_error::response_plan_mismatch`，Trailer 意图、`Transfer-Encoding`、响应元数据或状态必需字段非法时返回 `http_response_head_error::invalid_message`（见 [`"ruvia/http_response_head_error.h"`](#api-http-response-head-error-h)）。`206` 只按写出器保留的长度检查字节区间，不把未知长度当作零，也不使用将被分帧覆盖的 `Content-Length`。
 
+正文开放时，`no_content` 不能定界流，`known_length` 必须有显式 `Content-Length`（零也须声明）；不满足时返回 `response_plan_mismatch`。保留的 `Content-Length` 非法时返回 `invalid_message`，包括 HEAD 和 `304` 的表示长度。多路复用帧不允许连接专用字段。
+
 `response()`（仅只读 `const http_response&` 以守护已校验不变量）与 `commit_plan()` 借用本对象，右值重载删除；需要转移所有权时经 `take_response() &&` 零复制移出规范化后的 `http_response`。
 
 ### 6.5 [`"ruvia/http_response_head_error.h"`](../ruvia-http/include/ruvia/http_response_head_error.h)
@@ -3635,7 +3637,7 @@ HTTP/1 响应头序列化与规划函数（`append_http1_response_head`、`commi
 
 `prepare_http1_response_stream_head(response, plan, trailer_intent)`：流式响应提交。
 
-- 分帧选择（RFC 9112 §6.3）：响应自身合法的 `Content-Length`、无 `Transfer-Encoding`（它覆盖 `Content-Length`）且正文未被抑制、状态允许正文时，在任一 HTTP/1 版本上选择 `known_length`（`response_head_plan().framing().content_length()` 给出长度），保留 `Content-Length`，连接可复用，不承载 Trailer；否则使用计划的 `chunked`（HTTP/1.1）或 `close_delimited`（HTTP/1.0）并移除 `Content-Length`。定长流的超长与不足由驱动拒绝并关闭连接（RFC 9112 §8）。
+- 分帧选择（RFC 9112 §6.3）：正文开放且无 `Transfer-Encoding` 提示时，显式 `Content-Length` 在任一 HTTP/1 版本上选择 `known_length`（`response_head_plan().framing().content_length()` 给出长度），连接可复用，不承载 Trailer；非法长度返回 `invalid_message`，不回退到其他分帧。未声明长度或提示 `chunked` 时使用计划的 `chunked`（HTTP/1.1）或 `close_delimited`（HTTP/1.0）并移除 `Content-Length`。HEAD 和 `304` 可保留合法的表示长度。定长流的超长与不足由驱动拒绝并关闭连接（RFC 9112 §8）。
 - 连接：仅当请求连接计划与运行时策略都允许复用，且分帧不是 `close_delimited`（或正文被抑制，已自定界）时保持复用，否则要求关闭；连接选项与缓冲响应遵循相同的提交规则。
 - 响应随后按 `http_response_stream_commit_plan`（见 [`"ruvia/http_response_stream.h"`](#api-http-response-stream-h)，`trailer_intent` 同样定义于该头）经 `prepare_http_response_stream_head()` 规范化。
 - 返回的 `prepared_http1_response_stream` 把请求/版本/运行时约束与响应方法/状态和 `Connection` 选项合并，并把确切首部字节绑定到权威连接计划：`response()`（仅左值只读访问以守护已校验不变量，右值重载被删除）、`take_response() && noexcept`（零拷贝移出规范化后的 `http_response`，移出后 `response_head_plan()`、`commit_plan()` 与 `connection_plan()` 仍可读）、`response_head_plan()`（传给 `append_http1_response_head()`）、`commit_plan()`、`connection_plan()`（提交后的权威连接计划）。

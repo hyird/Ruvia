@@ -1452,8 +1452,9 @@ bool detail::http_response_header_batch_access::prepare(http_response& response,
         return false;
     }
     const auto plan = plan_buffered_http_response_write(method, response);
-    const auto fields = streaming ? plan_framed_streaming_response_fields(plan.body_plan(), response)
-                                  : plan_framed_buffered_response_fields(plan.body_plan(), plan.content_length(), response);
+    const auto fields = !streaming ? plan_framed_buffered_response_fields(plan.body_plan(), plan.content_length(), response)
+        : binary                   ? plan_framed_streaming_response_fields(plan.body_plan(), response)
+                                   : plan_http1_streaming_response_fields(plan.body_plan(), response);
     if (!fields || !has_required_response_fields(response, fields->content_length(), method)) {
         return false;
     }
@@ -1467,8 +1468,7 @@ bool detail::http_response_header_batch_access::prepare(http_response& response,
         return budget.add_field(name, value) && (!binary || budget.add(32 - http_field_line_overhead));
     };
     const auto bits = response_known_header_bits(response);
-    const bool chunked = streaming && version == http_protocol_version::http11 && !plan.body_plan().body_suppressed() &&
-        (!(bits & response_header_content_length) || (bits & response_header_transfer_encoding));
+    const bool chunked = streaming && version == http_protocol_version::http11 && !plan.body_plan().body_suppressed() && !fields->streaming_content_length();
     for (const auto& field : response.headers_) {
         const auto bit = http_response_header_access::known_bit(field);
         if (bit == response_header_content_length || bit == response_header_transfer_encoding) {
