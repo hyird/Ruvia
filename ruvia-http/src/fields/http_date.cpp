@@ -177,15 +177,8 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     return make_parsed_http_date(year, month, day, hour, minute, second, value.substr(0, 3), ignore_case);
 }
 
-// Both callers remove the zone. The year width, not the weekday spelling,
-// determines whether a rolling reference is needed.
-[[nodiscard]] std::optional<detail::parsed_http_date> parse_comma_date(std::string_view value, bool ignore_case, std::optional<std::time_t> rfc850_reference) noexcept {
-    const auto comma = value[3] == ',' ? 3U : value.find(',');
-    if ((comma != 3 && (comma < 6 || comma > 9)) || value.substr(comma, 2) != ", ") {
-        return std::nullopt;
-    }
-    const auto name = value.substr(0, comma);
-    const auto body = value.substr(comma + 2);
+// The year width, not the weekday spelling, determines whether a rolling reference is needed.
+[[nodiscard]] std::optional<detail::parsed_http_date> parse_comma_date(std::string_view name, std::string_view body, bool ignore_case, std::optional<std::time_t> rfc850_reference) noexcept {
     if (body.size() < 17 || body.size() > 20) {
         return std::nullopt;
     }
@@ -268,7 +261,7 @@ constexpr auto http_date_first_second = detail::utc_year_start(1900);
 }  // namespace
 
 bool detail::valid_generated_http_date(std::string_view value) noexcept {
-    return value.size() == http_imf_fixdate_size && value[3] == ',' && value[5] != ' ' && value[7] == ' ' && value.ends_with(" GMT") && parse_comma_date(value.substr(0, http_imf_fixdate_size - 4), false, std::nullopt).has_value();
+    return value.size() == http_imf_fixdate_size && value.substr(3, 2) == ", " && value[5] != ' ' && value[7] == ' ' && value.ends_with(" GMT") && parse_comma_date(value.substr(0, 3), value.substr(5, 20), false, std::nullopt).has_value();
 }
 
 std::optional<std::array<char, http_imf_fixdate_size>> format_http_date(std::time_t value) noexcept {
@@ -312,7 +305,16 @@ std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::stri
         return std::nullopt;
     }
     value = http_trim_ows(value);
-    return value.size() < 22 ? std::nullopt : parse_comma_date(value, ignore_case, rfc850_reference);
+    if (value.size() < 21) {  // "Sun,6-Nov-94 08:49:37"
+        return std::nullopt;
+    }
+    const auto comma = value[3] == ',' ? 3U : value.find(',');
+    if (comma != 3 && (comma < 6 || comma > 9)) {
+        return std::nullopt;
+    }
+    // RFC 5322 §3.3 allows the day to follow the comma directly.
+    const auto start = comma + (is_http_ows_char(value[comma + 1]) ? 2U : 1U);
+    return parse_comma_date(value.substr(0, comma), value.substr(start), ignore_case, rfc850_reference);
 }
 
 std::string_view detail::limit_http_last_modified(std::string_view modified, std::string_view date) noexcept {

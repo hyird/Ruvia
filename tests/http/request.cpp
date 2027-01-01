@@ -1865,11 +1865,12 @@ TEST(Ruvia, http_date_formatting_parsing_and_boundaries) {
         EXPECT_EQ(parse_http_date(wire), std::time_t{784111777}) << wire;
         EXPECT_FALSE(is_valid_http_response_field("Date", wire)) << wire;
     }
-    for (const auto wire : {"Sun,  6 Nov 1994 08:49:37 GMT", "Sunday,  6-Nov-94 08:49:37 GMT"}) {
+    for (const auto wire : {"Sun,  6 Nov 1994 08:49:37 GMT", "Sunday,  6-Nov-94 08:49:37 GMT", "Sun,06 Nov 1994 08:49:37 GMT", "Sun,\t06 Nov 1994 08:49:37 GMT", "Sunday,06-Nov-94 08:49:37 GMT"}) {
         EXPECT_EQ(parse_http_date(wire, std::time_t{784111777}), std::time_t{784111777}) << wire;
         EXPECT_FALSE(is_valid_http_response_field("Date", wire)) << wire;
         EXPECT_FALSE(is_valid_http_request_application_field("If-Modified-Since", wire)) << wire;
     }
+    EXPECT_FALSE(parse_http_date("Sun,                    GMT"));
     EXPECT_FALSE(parse_http_date("Sun,   Nov 1994 08:49:37 GMT"));
     EXPECT_FALSE(parse_http_date("Sun, \t6 Nov 1994 08:49:37 GMT"));
     EXPECT_FALSE(parse_http_date("Sun, 06-Nov 1994 08:49:37 GMT"));
@@ -1912,7 +1913,7 @@ TEST(Ruvia, http_date_rfc850_rolling_century_and_leap_seconds) {
     for (const auto wire : {"Mon, 6-Nov-94 08:49:37 GMT", "Sunday, 06-Nov-994 08:49:37 GMT", "Sunday, 06 Nov-1994 08:49:37 GMT", "Sun, 06 Nov 94 08:49:37 GMT"}) {
         EXPECT_FALSE(parse_http_date(wire, sunday)) << wire;
     }
-    for (const auto wire : {" \tSunday, 06-Nov-94 08:49:37 GMT\t ", "Sunday, 6-Nov-94 08:49:37 UTC", "Sunday, 06-Nov-94 08:49:37 +0000", "Sunday, 6-Nov-94 08:49:37 -0000", "Sun, 6-Nov-94 08:49:37 GMT", "Sun, 06-Nov-94 08:49:37 +0000", "Sun, 6-Nov-94 08:49:37UT"}) {
+    for (const auto wire : {" \tSunday, 06-Nov-94 08:49:37 GMT\t ", "Sunday, 6-Nov-94 08:49:37 UTC", "Sunday, 06-Nov-94 08:49:37 +0000", "Sunday, 6-Nov-94 08:49:37 -0000", "Sun, 6-Nov-94 08:49:37 GMT", "Sun, 06-Nov-94 08:49:37 +0000", "Sun,6-Nov-94 08:49:37UT"}) {
         EXPECT_EQ(parse_http_date(wire, sunday), sunday) << wire;
         EXPECT_FALSE(parse_http_date(wire)) << wire;
         EXPECT_FALSE(is_valid_http_response_field("Date", wire)) << wire;
