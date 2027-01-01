@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include "http_client_result.h"
 #include "ruvia/context.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_response.h"
@@ -62,15 +63,10 @@ inline ruvia::task<ruvia::http_response> handle_late_head(ruvia::buffered_contex
 }
 
 inline ruvia::task<void> handle_echo_tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& tunnel) {
-    while (auto chunk = co_await tunnel.read()) {
-        if (!*chunk) {
-            break;
-        }
-        if (!(co_await tunnel.write(std::move(**chunk)))) {
-            co_return;
-        }
+    while (auto chunk = http_client_test::unwrap_client(co_await tunnel.read())) {
+        http_client_test::check_client(co_await tunnel.write(*chunk));
     }
-    (void)co_await tunnel.finish();
+    http_client_test::check_client(co_await tunnel.finish());
 }
 
 inline void register_routes(ruvia::router& target) {
@@ -199,9 +195,9 @@ inline void append(std::string& target, const std::optional<std::span<const std:
     auto& exchange = *exchange_result;
     EXPECT_EQ(co_await failure_of(exchange.body().write("lost", {.stop_token_ = stop.token()})), cancelled);
     EXPECT_THROW((void)exchange.body().write("lost", {.timeout_ = std::chrono::milliseconds(0)}), std::invalid_argument);
-    EXPECT_TRUE((co_await exchange.body().write("kept")).has_value());
+    http_client_test::check_client(co_await exchange.body().write("kept"));
     EXPECT_EQ(co_await failure_of(exchange.body().finish({}, {.stop_token_ = stop.token()})), cancelled);
-    EXPECT_TRUE((co_await exchange.body().finish()).has_value());
+    http_client_test::check_client(co_await exchange.body().finish());
     auto response_result = co_await exchange.response();
     EXPECT_TRUE(response_result.has_value());
     if (!response_result) {
@@ -221,7 +217,7 @@ inline void append(std::string& target, const std::optional<std::span<const std:
         co_return;
     }
     auto& exchange = *exchange_result;
-    EXPECT_TRUE((co_await exchange.body().finish()).has_value());
+    http_client_test::check_client(co_await exchange.body().finish());
     EXPECT_EQ(co_await failure_of(exchange.response({.timeout_ = interruption})), timed_out);
     auto response_result = co_await exchange.response();
     EXPECT_TRUE(response_result.has_value());
@@ -252,16 +248,11 @@ inline void append(std::string& target, const std::optional<std::span<const std:
     EXPECT_EQ(co_await failure_of(tunnel->stream().write("lost", {.stop_token_ = stop.token()})), cancelled);
     EXPECT_EQ(co_await failure_of(tunnel->stream().finish({.stop_token_ = stop.token()})), cancelled);
     EXPECT_THROW((void)tunnel->stream().read_text({.timeout_ = std::chrono::milliseconds(0)}), std::invalid_argument);
-    EXPECT_TRUE((co_await tunnel->stream().write("ping")).has_value());
-    EXPECT_TRUE((co_await tunnel->stream().finish()).has_value());
+    http_client_test::check_client(co_await tunnel->stream().write("ping"));
+    http_client_test::check_client(co_await tunnel->stream().finish());
     std::string echoed;
-    while (true) {
-        auto chunk = co_await tunnel->stream().read_text();
-        EXPECT_TRUE(chunk.has_value());
-        if (!chunk || !*chunk) {
-            break;
-        }
-        echoed.append(**chunk);
+    while (auto chunk = http_client_test::unwrap_client(co_await tunnel->stream().read_text())) {
+        echoed.append(*chunk);
     }
     EXPECT_EQ(echoed, "ping");
 }

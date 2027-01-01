@@ -65,11 +65,7 @@ struct env_state final {
 };
 
 namespace {
-struct dotenv_entries final {
-    std::vector<env_variable> values_;
-};
-
-[[nodiscard]] dotenv_entries read_dotenv_entries(std::istream& input, const std::filesystem::path& path);
+[[nodiscard]] env_map_type read_dotenv_entries(std::istream& input, const std::filesystem::path& path);
 [[nodiscard]] std::filesystem::path dotenv_executable_directory();
 // prefix followed by path in UTF-8. path::string() narrows a Windows wide path
 // through the ANSI code page, which throws or yields non-UTF-8 error text.
@@ -158,16 +154,17 @@ void validate_existing_policy(dotenv_existing_variable_policy policy) {
 }  // namespace
 
 struct env_access final {
-    [[nodiscard]] static std::optional<dotenv_entries> parse_dotenv(dotenv_options options) {
+    [[nodiscard]] static std::optional<env_map_type> parse_dotenv(dotenv_options options) {
         return parse_dotenv(dotenv_executable_directory() / ".env", options);
     }
 
-    [[nodiscard]] static std::optional<dotenv_entries> parse_dotenv(const std::filesystem::path& path, dotenv_options options) {
+    [[nodiscard]] static std::optional<env_map_type> parse_dotenv(const std::filesystem::path& path, dotenv_options options) {
         validate_existing_policy(options.existing_variables_);
         if (options.missing_file_ != dotenv_missing_file_policy::ignore && options.missing_file_ != dotenv_missing_file_policy::require) {
             throw std::invalid_argument("dotenv missing file policy is invalid");
         }
-        std::ifstream input(path);
+        // Windows text mode treats a literal Ctrl-Z as EOF and can publish a partial file.
+        std::ifstream input(path, std::ios::binary);
         if (!input) {
             std::error_code error;
             if (std::filesystem::exists(path, error) || error) {
@@ -181,7 +178,7 @@ struct env_access final {
         return read_dotenv_entries(input, path);
     }
 
-    [[nodiscard]] static env_snapshot build_merged_snapshot(const env_snapshot& current, std::span<const env_variable> incoming, dotenv_existing_variable_policy policy) {
+    [[nodiscard]] static env_snapshot build_merged_snapshot(const env_snapshot& current, const auto& incoming, dotenv_existing_variable_policy policy) {
         validate_existing_policy(policy);
         if (incoming.empty()) {
             return current;
@@ -189,18 +186,14 @@ struct env_access final {
         auto replacement = current ? std::make_shared<env_map_type>(*current) : std::make_shared<env_map_type>();
         replacement->reserve(replacement->size() + incoming.size());
         const bool override_existing = policy == dotenv_existing_variable_policy::override;
-        for (const auto& entry : incoming) {
+        for (const auto& [name, value] : incoming) {
             if (override_existing) {
-                replacement->insert_or_assign(entry.name_, entry.value_);
+                replacement->insert_or_assign(name, value);
             } else {
-                replacement->try_emplace(entry.name_, entry.value_);
+                replacement->try_emplace(name, value);
             }
         }
         return replacement;
-    }
-
-    [[nodiscard]] static env_snapshot build_dotenv_snapshot(const env_snapshot& current, const dotenv_entries& entries, dotenv_options options) {
-        return build_merged_snapshot(current, entries.values_, options.existing_variables_);
     }
 
     [[nodiscard]] static env_snapshot snapshot(const env& target) noexcept {
@@ -373,7 +366,7 @@ env& env::load_dotenv(const std::filesystem::path& path, dotenv_options options)
     if (!entries.has_value()) {
         return *this;
     }
-    state_->variables_ = detail::env_access::build_dotenv_snapshot(state_->variables_, *entries, options);
+    state_->variables_ = detail::env_access::build_merged_snapshot(state_->variables_, *entries, options.existing_variables_);
     state_->loaded_ = true;
     return *this;
 }
@@ -398,7 +391,7 @@ void load_dotenv_unlocked(std::mutex& mutex, env& target, const std::filesystem:
             ensure_stopped();
             base = env_access::snapshot(target);
         }
-        auto replacement = env_access::build_dotenv_snapshot(base, *entries, options);
+        auto replacement = env_access::build_merged_snapshot(base, *entries, options.existing_variables_);
         env_snapshot retired;
         {
             std::lock_guard lock(mutex);
@@ -629,9 +622,8 @@ void strip_utf8_bom(std::string_view& line) noexcept {
     return entry;
 }
 
-dotenv_entries read_dotenv_entries(std::istream& input, const std::filesystem::path& path) {
-    dotenv_entries entries;
-    env_map_type seen_names;
+env_map_type read_dotenv_entries(std::istream& input, const std::filesystem::path& path) {
+    env_map_type entries;
     std::string line;
     std::size_t line_number = 0;
 
@@ -651,13 +643,12 @@ dotenv_entries read_dotenv_entries(std::istream& input, const std::filesystem::p
         auto entry = parse_entry(view, path, line_number);
         // One file assigning a name twice is ambiguous configuration; the
         // existing-variable policy only arbitrates against other sources.
-        if (!seen_names.emplace(entry.name_, std::string{}).second) {
+        if (!entries.try_emplace(std::move(entry.name_), std::move(entry.value_)).second) {
             throw std::invalid_argument(location_message(path, line_number, "duplicate variable name").c_str());
         }
-        entries.values_.push_back(std::move(entry));
     }
 
-    if (input.bad()) {
+    if (input.bad() || !input.eof()) {
         throw std::runtime_error(dotenv_path_message("failed to read dotenv file: ", path).c_str());
     }
 

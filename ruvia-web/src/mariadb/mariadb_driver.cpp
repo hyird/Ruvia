@@ -384,16 +384,10 @@ task<result_type> run_mysql_statement(
     if (sql_state.starts_with("22")) {
         return db_error_kind::data_conversion_error;
     }
-    if (error_code == backend_error_code::timeout) {
-        return db_error_kind::statement_timeout;
-    }
-    if (error_code == backend_error_code::io_error || error_code == backend_error_code::connect_failed || error_code == backend_error_code::closing || session_ended(native_code)) {
+    if (error_code != backend_error_code::timeout && session_ended(native_code)) {
         return db_error_kind::connection_lost;
     }
-    if (error_code == backend_error_code::protocol_error) {
-        return db_error_kind::protocol_mismatch;
-    }
-    return db_error_kind::other;
+    return default_db_error_kind(error_code);
 }
 
 }  // namespace
@@ -927,11 +921,6 @@ task<void> mariadb_driver::close_stream(pool_type& pool, std::size_t index, void
     auto* raw_result = stream->text_result_;
     std::size_t drained_rows = 0;
     while (!raw_result->eof) {
-        if (drained_rows >= max_close_drain_rows) {
-            discard_stream(std::exchange(result_value, nullptr));
-            pool.close_slot(index);
-            co_return;
-        }
         MYSQL_ROW row = nullptr;
         int status = mysql_fetch_row_start(&row, raw_result);
         while (status != 0) {
@@ -940,7 +929,13 @@ task<void> mariadb_driver::close_stream(pool_type& pool, std::size_t index, void
         if (row == nullptr) {
             break;
         }
-        ++drained_rows;
+        // As for prepared results, the packet after the last allowed row
+        // can still be EOF or a server error.
+        if (++drained_rows > max_close_drain_rows) {
+            discard_stream(std::exchange(result_value, nullptr));
+            pool.close_slot(index);
+            co_return;
+        }
     }
     auto& connection = *pool.slot(index).connection_;
     if (mysql_errno(&connection) != 0) {

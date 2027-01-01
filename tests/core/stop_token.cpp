@@ -278,6 +278,41 @@ TEST(Ruvia, stop_registration_concurrent_reset_and_stop_race) {
         stopper.join();
     }
 
+    // A displaced callback and its replacement may finish concurrently on
+    // different requesters, even when neither is the original source.
+    {
+        ruvia::stop_source original, first, second;
+        ruvia::stop_registration reg;
+        original.token().register_callback(reg, []() noexcept {
+            ADD_FAILURE() << "replaced callback must not run";
+        });
+        const auto next = second.token();
+        std::barrier rearmed(2);
+        std::atomic_bool released{false};
+        int calls = 0;
+        first.token().register_callback(reg, [&reg, &next, &rearmed, &released, &calls]() noexcept {
+            next.register_callback(reg, [&calls]() noexcept {
+                ++calls;
+            });
+            rearmed.arrive_and_wait();
+            // Order the exits without supplying the synchronization that
+            // protects the registration's own bookkeeping.
+            released.wait(false, std::memory_order_relaxed);
+        });
+        std::thread requester([&first] {
+            first.request_stop();
+        });
+        rearmed.arrive_and_wait();
+        second.request_stop();
+        released.store(true, std::memory_order_relaxed);
+        released.notify_one();
+        requester.join();
+        reg.reset();
+        original.request_stop();
+        EXPECT_EQ(calls, 1);
+        EXPECT_FALSE(reg.registered());
+    }
+
     // Concurrent register_callback() racing request_stop() invokes each callback strictly once.
     {
         constexpr std::size_t rounds = 256;

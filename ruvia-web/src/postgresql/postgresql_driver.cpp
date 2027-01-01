@@ -65,7 +65,7 @@ namespace {
         return db_error_kind::data_conversion_error;
     }
 
-    return db_error(error_code, db_driver::postgresql, {}).kind();
+    return default_db_error_kind(error_code);
 }
 
 [[nodiscard]] bool send_stream_query(postgresql_pool& pool, std::size_t index, db_c_str_view sql, std::span<const db_value> params) {

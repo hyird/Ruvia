@@ -29,10 +29,8 @@ struct db_stream_result::state_type final {
     using operation_guard_type = detail::db_operation_guard<lease_type>;
 
     state_type(lease_type lease, std::vector<std::string> column_names) :
-        column_names_(column_names),
-        row_storage_(),
+        row_storage_{.column_names_ = std::move(column_names)},
         operation_(std::move(lease)) {
-        row_storage_.column_names_ = std::move(column_names);
         detail::db_result_access::finalize_columns(row_storage_);
     }
 
@@ -51,7 +49,11 @@ struct db_stream_result::state_type final {
     template <bool reading>
     static task<std::conditional_t<reading, std::optional<db_row>, void>> run(request_io_metrics* io_metrics, state_type& state, operation_guard_type pending, operation_options overrides, stop_token request_stop);
 
-    std::vector<std::string> column_names_;
+    void release_rows() noexcept {
+        // Keep outstanding column_names() spans valid through EOF and close.
+        row_storage_ = {.column_names_ = std::move(row_storage_.column_names_)};
+    }
+
     detail::db_rows_storage row_storage_;
     detail::db_query_cache_state* cache_{nullptr};
     detail::db_write_set writes_{};
@@ -78,7 +80,7 @@ bool db_stream_result::active() const noexcept {
 
 std::span<const std::string> db_stream_result::column_names() const& {
     registration_.require_active();
-    return state_ != nullptr ? std::span<const std::string>(state_->column_names_) : std::span<const std::string>{};
+    return state_ != nullptr ? std::span<const std::string>(state_->row_storage_.column_names_) : std::span<const std::string>{};
 }
 
 void db_stream_result::bind_capability_scope(::ruvia::capability_scope& scope, request_io_metrics* io_metrics, optional_operation_link request_link, stop_token request_stop) {
@@ -115,7 +117,6 @@ task<std::conditional_t<reading, std::optional<db_row>, void>> db_stream_result:
     operation_guard_type operation(std::move(pending));
     if constexpr (!reading) {
         if (operation.finished()) {
-            state.row_storage_ = {};
             co_return;
         }
     }
@@ -155,7 +156,7 @@ task<std::conditional_t<reading, std::optional<db_row>, void>> db_stream_result:
     // the same connection owner before cache invalidation can suspend.
     auto* cache = state.cache_;
     auto writes = std::exchange(state.writes_, {});
-    state.row_storage_ = {};
+    state.release_rows();
     if (failure) {
         operation.finish_failed();
     } else {
@@ -171,7 +172,7 @@ void db_stream_result::reset() noexcept {
     if (state_ != nullptr) {
         state_->operation_.reset();
         state_->schedule_pending_writes();
-        state_->row_storage_ = {};
+        state_->release_rows();
     }
     request_stop_ = {};
 }

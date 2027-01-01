@@ -18,6 +18,7 @@
 #include <asio.hpp>
 #include <gtest/gtest.h>
 
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
 #include "ruvia/asio_bridge.h"
@@ -36,6 +37,8 @@
 
 namespace http2_connect_tests {
 using namespace std::chrono_literals;
+using ruvia::http_client_test::check_client;
+using ruvia::http_client_test::unwrap_client;
 
 struct connect_obs final {
     std::mutex mutex_;
@@ -80,47 +83,40 @@ public:
         }
         std::optional<std::string> retained;
         (void)t.read();
-        while (auto chunk = co_await t.read()) {
-            if (!*chunk) {
-                break;
-            }
+        while (auto chunk = unwrap_client(co_await t.read())) {
+            const auto text = ruvia::as_chars(*chunk);
             {
                 std::lock_guard lock(o.mutex_);
-                o.received_.append(reinterpret_cast<const char*>((*chunk)->data()), (*chunk)->size());
+                o.received_.append(text);
             }
             if (!retained) {
-                retained.emplace(reinterpret_cast<const char*>((*chunk)->data()), (*chunk)->size());
+                retained.emplace(text);
             }
-            if (!(co_await t.write(**chunk))) {
-                co_return;
-            }
+            check_client(co_await t.write(*chunk));
             o.stable_ = o.stable_ && retained->find_first_not_of('t') == std::string_view::npos;
         }
         o.saw_eof_ = true;
-        (void)co_await t.finish();
+        check_client(co_await t.finish());
     }
     ruvia::task<void> slow_tunnel(ruvia::upgraded_context& c, ruvia::http_tunnel& t) {
         (void)co_await ruvia::sleep_for(c.worker(), 150ms);
         std::size_t n = 0;
-        while (auto chunk = co_await t.read()) {
-            if (!*chunk) {
-                break;
-            }
-            n += (*chunk)->size();
+        while (auto chunk = unwrap_client(co_await t.read())) {
+            n += chunk->size();
         }
         const auto s = std::to_string(n);
-        (void)co_await t.write(std::string_view(s));
-        (void)co_await t.finish();
+        check_client(co_await t.write(std::string_view(s)));
+        check_client(co_await t.finish());
     }
     ruvia::task<void> capsules(ruvia::upgraded_context& c, ruvia::http_tunnel& t) {
         auto stream = t.capsules();
         if (c.worker_state<std::shared_ptr<connect_obs>>()->halfclose_capsules_) {
-            (void)co_await stream.finish();
+            check_client(co_await stream.finish());
         }
-        while (const auto cap = co_await stream.read()) {
-            if (!*cap) {
-                break;
-            }
+        const auto cap = co_await stream.read();
+        EXPECT_FALSE(cap.has_value());
+        if (!cap) {
+            EXPECT_EQ(cap.error(), std::errc::protocol_error);
         }
     }
     ruvia::task<ruvia::http_response> slow_upload(ruvia::buffered_context& c) {
@@ -269,12 +265,13 @@ struct client_peer final {
             check_io((co_await write_wire(socket_, out)).code());
         }
     }
-    ruvia::task<bool> try_pump() {
+    ruvia::task<void> pump() {
         const auto r = co_await ruvia::async_asio<std::size_t>([&](auto h) {
             socket_.async_read_some(asio::buffer(in_), std::move(h));
         });
-        if (r.code() || r.value() == 0) {
-            co_return false;
+        check_io(r.code());
+        if (r.value() == 0) {
+            throw std::runtime_error("H2 peer EOF");
         }
         const std::string_view bytes(in_.data(), r.value());
         if (wire_log_) {
@@ -283,12 +280,6 @@ struct client_peer final {
         const auto feed_status = conn_.feed(bytes);
         if (feed_status != ruvia::http2_feed_status::accepted) {
             throw std::runtime_error("H2 peer feed failed");
-        }
-        co_return true;
-    }
-    ruvia::task<void> pump() {
-        if (!(co_await try_pump())) {
-            throw std::runtime_error("H2 peer EOF");
         }
     }
     ruvia::task<void> negotiate() {
@@ -301,7 +292,11 @@ struct client_peer final {
         }
     }
     [[nodiscard]] ruvia::http_stream_id submit(const ruvia::http_request_head_view& head) {
-        return conn_.submit_request_head(head).value();
+        const auto submitted = conn_.submit_request_head(head);
+        if (!submitted) {
+            throw std::runtime_error("H2 peer request rejected: " + std::to_string(static_cast<int>(submitted.error())));
+        }
+        return *submitted;
     }
     ruvia::task<ruvia::http_status_code> wait_head(ruvia::http_stream_id id, bool no_cl = false, bool* saw_closed = nullptr) {
         std::optional<ruvia::http_status_code> status;
@@ -500,7 +495,7 @@ TEST(Ruvia, http2_half_closed_ws_rejected_expectation_and_truncated_capsules) {
         const auto cid = cli.submit(cap_req);
         co_await cli.flush();
         for (bool end = false; !end;) {
-            EXPECT_TRUE(co_await cli.try_pump());
+            co_await cli.pump();
             while (auto ev = cli.conn_.next_event()) {
                 end = end || ev->tunnel_end() != nullptr;
             }
@@ -511,8 +506,9 @@ TEST(Ruvia, http2_half_closed_ws_rejected_expectation_and_truncated_capsules) {
         (void)co_await ruvia::sleep_for(w, 30ms);
         std::string ping;
         ruvia::test::append_frame(ping, ruvia::http2_frame_type::ping, 0, 0, "12345678");
-        (void)co_await write_wire(sock, ping);
-        while (!ping_acked() && co_await cli.try_pump()) {
+        check_io((co_await write_wire(sock, ping)).code());
+        while (!ping_acked()) {
+            co_await cli.pump();
         }
     });
     obs->halfclose_capsules_ = false;
@@ -567,7 +563,11 @@ TEST(Ruvia, http2_web_idle_priority_update_and_push_limit_before_first_response_
         std::string wire(ruvia::http2_client_preface);
         ruvia::test::append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, std::string_view("\x00\x02\x00\x00\x00\x01\x00\x03\x00\x00\x00\x02", 12));
         std::array<std::byte, 32> prio{};
-        wire.append(ruvia::as_chars(std::span<const std::byte>(prio)).data(), ruvia::encode_http2_priority_update(prio, 1, {.urgency_ = 1, .incremental_ = false}).value());
+        const auto encoded = ruvia::encode_http2_priority_update(prio, 1, {.urgency_ = 1, .incremental_ = false});
+        if (!encoded) {
+            throw std::runtime_error("H2 priority update encoding failed");
+        }
+        wire.append(ruvia::as_chars(std::span<const std::byte>(prio)).data(), *encoded);
         ruvia::test::append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 1, request_block("GET", "/prio-idle"));
         ruvia::test::append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 3, request_block("GET", "/push-parent-cancel"));
         check_io((co_await write_wire(sock, wire)).code());

@@ -92,6 +92,25 @@ struct db_error_info final {
     std::string_view column_name_{};
 };
 
+namespace detail {
+
+[[nodiscard]] constexpr db_error_kind default_db_error_kind(backend_error_code code) noexcept {
+    switch (code) {
+        case backend_error_code::timeout:
+            return db_error_kind::statement_timeout;
+        case backend_error_code::connect_failed:
+        case backend_error_code::io_error:
+        case backend_error_code::closing:
+            return db_error_kind::connection_lost;
+        case backend_error_code::protocol_error:
+            return db_error_kind::protocol_mismatch;
+        default:
+            return db_error_kind::other;
+    }
+}
+
+}  // namespace detail
+
 class db_error final : public std::system_error {
 private:
     struct detail_payload final {
@@ -104,7 +123,7 @@ private:
 
 public:
     db_error(backend_error_code code, std::optional<db_driver> driver, std::string_view message) :
-        db_error(code, driver, message, default_error_info(code)) {}
+        db_error(code, driver, message, {.kind_ = detail::default_db_error_kind(code)}) {}
 
     db_error(backend_error_code code, std::optional<db_driver> driver, std::string_view message, db_error_info info) :
         std::system_error(make_error_code(code), std::string(message)),
@@ -170,21 +189,6 @@ public:
     [[nodiscard]] std::optional<std::string_view> column_name() const&& = delete;
 
 private:
-    [[nodiscard]] static constexpr db_error_info default_error_info(backend_error_code code) noexcept {
-        switch (code) {
-            case backend_error_code::timeout:
-                return {.kind_ = db_error_kind::statement_timeout};
-            case backend_error_code::connect_failed:
-            case backend_error_code::io_error:
-            case backend_error_code::closing:
-                return {.kind_ = db_error_kind::connection_lost};
-            case backend_error_code::protocol_error:
-                return {.kind_ = db_error_kind::protocol_mismatch};
-            default:
-                return {.kind_ = db_error_kind::other};
-        }
-    }
-
     [[nodiscard]] std::optional<std::string_view> optional_detail(std::string detail_payload::* field) const& noexcept {
         if (details_ == nullptr || (details_.get()->*field).empty()) {
             return std::nullopt;

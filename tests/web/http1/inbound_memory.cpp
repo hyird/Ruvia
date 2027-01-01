@@ -109,11 +109,7 @@ public:
         for (;;) {
             std::optional<std::span<const std::byte>> chunk;
             try {
-                const auto res = co_await t.read();
-                if (!res) {
-                    break;
-                }
-                chunk = *res;
+                chunk = ruvia::http_client_test::unwrap_client(co_await t.read());
             } catch (const std::bad_alloc&) {
                 limited = true;
             }
@@ -121,12 +117,12 @@ public:
                 break;
             }
             const std::string exp(reinterpret_cast<const char*>(chunk->data()), chunk->size());
-            (void)co_await t.write("ok\n");
+            ruvia::http_client_test::check_client(co_await t.write("ok\n"));
             if (std::string_view(reinterpret_cast<const char*>(chunk->data()), chunk->size()) != exp) {
                 throw std::runtime_error("tunnel read view mutated");
             }
         }
-        (void)co_await t.write(limited ? "limited\n" : "end\n");
+        ruvia::http_client_test::check_client(co_await t.write(limited ? "limited\n" : "end\n"));
     }
 #if defined(RUVIA_ENABLE_HTTP2)
     ruvia::task<void> gated_echo_tunnel(ruvia::upgraded_context& c, ruvia::http_tunnel& s) {
@@ -135,15 +131,10 @@ public:
                 co_return;
             }
         }
-        while (const auto chunk = co_await s.read()) {
-            if (!*chunk) {
-                break;
-            }
-            if (!(co_await s.write(**chunk))) {
-                co_return;
-            }
+        while (const auto chunk = ruvia::http_client_test::unwrap_client(co_await s.read())) {
+            ruvia::http_client_test::check_client(co_await s.write(*chunk));
         }
-        (void)co_await s.finish();
+        ruvia::http_client_test::check_client(co_await s.finish());
     }
 #endif
 };

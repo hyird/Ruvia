@@ -583,6 +583,7 @@ TEST(Ruvia, db_postgresql_prepared_cache_reuse_and_stale_revalidation) {
                     ADD_FAILURE();
                 } catch (const db_error& e) {
                     EXPECT_EQ(e.sqlstate(), "0A000");
+                    EXPECT_EQ(e.kind(), db_error_kind::other);
                 }
                 EXPECT_FALSE(tx.active());
             });

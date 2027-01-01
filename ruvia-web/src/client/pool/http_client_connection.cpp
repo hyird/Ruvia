@@ -228,11 +228,16 @@ void http_client_connection::on_idle_if_unused() noexcept {
         if (idle_watcher_started_) {
             idle_watch_signal_.notify();
         } else {
+            idle_watcher_started_ = true;
             try {
                 pool_.tasks().spawn(watch_idle_http1());
-                idle_watcher_started_ = true;
             } catch (...) {
+                idle_watcher_started_ = false;
                 close();
+                return;
+            }
+            // spawn starts the watcher inline; even its first wait can fail.
+            if (!connected_) {
                 return;
             }
         }
@@ -275,6 +280,19 @@ void http_client_connection::close_http2_session() noexcept {
 #endif
 
 task<void> http_client_connection::watch_idle_http1() {
+    struct watcher_guard final {
+        http_client_connection& owner_;
+        ~watcher_guard() {
+            owner_.idle_watcher_started_ = false;
+            // A throwing wait must not leave an unwatched idle socket or
+            // pin its pool slot. A reclaimed lease has already ended idle.
+            if (owner_.idle_watch_wanted_) {
+                owner_.close();
+            } else {
+                owner_.pool_.connection_retired();
+            }
+        }
+    } guard{*this};
     while (!retired_ && connected_) {
         if (!idle_watch_wanted_) {
             co_await idle_watch_signal_.wait();
@@ -302,8 +320,6 @@ task<void> http_client_connection::watch_idle_http1() {
         }
         close();
     }
-    idle_watcher_started_ = false;
-    pool_.connection_retired();
 }
 
 void http_client_connection::retain_idle_buffers() noexcept {

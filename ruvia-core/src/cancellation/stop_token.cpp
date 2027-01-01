@@ -98,12 +98,11 @@ void stop_state_header::destroy() noexcept {
 class stop_callback_invocation final {
 public:
     stop_callback_invocation(stop_state& state, stop_registration& registration, std::thread::id requester) noexcept :
-        state_(state),
         requester_(requester),
-        sequence_(++state_.invocation_sequence_),
+        sequence_(++state.invocation_sequence_),
         owner_(registration.invocation_owner_),
-        previous_(&state_.invocations_),
-        next_(state_.invocations_) {
+        previous_(&state.invocations_),
+        next_(state.invocations_) {
         // The caller holds the anchor's mutex. Reusing an address after
         // destruction creates a different owner even if a claim still runs.
         if (owner_ == 0) {
@@ -116,27 +115,14 @@ public:
         *previous_ = this;
     }
 
-    ~stop_callback_invocation() {
-        if (previous_ != nullptr) {
-            std::lock_guard lock(state_.mutex_);
-            unlink_locked();
-            state_.notify_run_change();
-        }
-    }
-
     stop_callback_invocation(const stop_callback_invocation&) = delete;
     stop_callback_invocation& operator=(const stop_callback_invocation&) = delete;
 
     void unlink_locked() noexcept {
-        if (previous_ == nullptr) {
-            return;
-        }
         *previous_ = next_;
         if (next_ != nullptr) {
             next_->previous_ = previous_;
         }
-        previous_ = nullptr;
-        next_ = nullptr;
     }
 
     [[nodiscard]] static bool has_foreign_locked(const stop_state& state, std::uint64_t owner, std::uint64_t through, std::thread::id caller) noexcept {
@@ -165,7 +151,6 @@ public:
     }
 
 private:
-    stop_state& state_;
     std::thread::id requester_;
     std::uint64_t sequence_;
     std::uint64_t owner_;
@@ -226,9 +211,14 @@ bool stop_state::request_stop() noexcept {
             // User code can destroy the node and registration. Completion only
             // touches the stack invocation record and this stop state.
             registration.invoke_claimed();
-            if (anchor == this) {
-                lock.lock();
-                invocation.unlink_locked();
+            // Other sources can splice a neighbour into or out of the anchor
+            // list while the callback runs. Even reading its links needs the lock.
+            auto& invocation_lock = anchor == this ? lock : anchor_lock;
+            invocation_lock.lock();
+            invocation.unlink_locked();
+            if (anchor != this) {
+                anchor->notify_run_change();
+                anchor_lock.unlock();
             }
         }
         if (!lock.owns_lock()) {

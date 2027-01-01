@@ -5,7 +5,9 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 
+#include <asio/error.hpp>
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/write.hpp>
@@ -91,17 +93,30 @@ stream_outcome open_upgrade(const asio::ip::tcp::endpoint& endpoint, bool websoc
     return outcome;
 }
 
+// The peer closes its socket immediately after the upgrade response.
+ruvia::task<void> await_disconnect(auto& stream) {
+    for (;;) {
+        const auto input = co_await stream.read();
+        if (!input) {
+            const auto error = input.error();
+            EXPECT_TRUE(error == asio::error::eof || error == asio::error::connection_reset || error == asio::error::operation_aborted || error == std::errc::connection_reset || error == std::errc::operation_canceled) << error;
+            co_return;
+        }
+        if (!*input) {
+            co_return;
+        }
+    }
+}
+
 TEST(Ruvia, http2_upgrade_on_the_request_that_reaches_the_connection_limit_is_served) {
     ruvia::test::standalone_server_runner server(
         [](ruvia::router& router) {
         router.routes([](ruvia::routes& r) {
             r.connect("target.test:443", [](ruvia::upgraded_context&, ruvia::http_tunnel& t) -> ruvia::task<void> {
-                while (co_await t.read()) {
-                }
+                return await_disconnect(t);
             });
             r.websocket("/socket", [](ruvia::upgraded_context&, ruvia::websocket& ws) -> ruvia::task<void> {
-                while (co_await ws.read()) {
-                }
+                return await_disconnect(ws);
             });
         });
     },

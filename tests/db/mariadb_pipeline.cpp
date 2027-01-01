@@ -599,6 +599,23 @@ TEST(Ruvia, db_mariadb_stream_deadlines_session_state_and_pipeline_reuse) {
         }
     }
 
+    // The packet following the last drainable row may report a server error.
+    {
+        peer_type peer(std::vector<reply>{{.rows_ = std::vector<std::string>(64, "unread"), .error_ = "double overflow", .code_ = 1690, .sql_state_ = "22003", .error_after_rows_ = true}},
+            peer_type::after_startup::idle);
+        test::run_db_client(peer.config(db_driver::mariadb), {.queue_capacity_ = 8}, [](db_client& c) -> task<void> {
+            auto stream = co_await c.executor().query_stream("SELECT v FROM items");
+            try {
+                co_await stream.close();
+                ADD_FAILURE() << "stream close lost the server error";
+            } catch (const db_error& error) {
+                EXPECT_EQ(error.code(), backend_error_code::command_failed);
+                EXPECT_EQ(error.vendor_code(), 1690);
+            }
+            EXPECT_FALSE(stream.active());
+        });
+    }
+
     // 2. Shared read() deadline across EOF + procedure status vs fresh close() deadline after idle.
     for (const bool explicit_close : {false, true}) {
         peer_type peer(std::vector<reply>{

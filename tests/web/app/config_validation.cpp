@@ -148,7 +148,7 @@ TEST(Ruvia, dotenv_typed_lookup_policies_escapes_utf8_and_instance_isolation) {
     EXPECT_THROW((void)env.get<std::uint16_t>("BAD_PORT"), std::invalid_argument);
     EXPECT_THROW((void)env.get<bool>("ENABLED"), std::invalid_argument);
 
-    const auto first = write_temp_env(dir.path(), "first.env", "Z_OLD=old\nKEY=first\nB_OLD=kept\n");
+    const auto first = write_temp_env(dir.path(), "first.env", "Z_OLD=old\x1A!\r\nKEY=first\r\nB_OLD=kept\r\n");
     const auto second = write_temp_env(dir.path(), "second.env", "ZZ_NEW=last\nKEY=second\nNEW=value\nA_NEW=first\n");
     const auto empty = write_temp_env(dir.path(), "empty.env", "# comment\n"), missing = dir.path() / "missing.env";
     ruvia::env pol, other;
@@ -157,12 +157,13 @@ TEST(Ruvia, dotenv_typed_lookup_policies_escapes_utf8_and_instance_isolation) {
     pol.load_dotenv(empty);
     EXPECT_TRUE(pol.loaded() && pol.empty());
     pol.load_dotenv(first);
+    EXPECT_EQ(pol.get("Z_OLD"), "old\x1A!");
     other.load_dotenv(second);
     pol.load_dotenv(second);
     EXPECT_TRUE(pol.get("KEY") == "first" && pol.get("NEW") == "value" && pol.size() == 6U && !other.get("B_OLD").has_value());
     pol.load_dotenv(second, {.existing_variables_ = ruvia::dotenv_existing_variable_policy::override});
     pol.load_dotenv(empty, {.existing_variables_ = ruvia::dotenv_existing_variable_policy::override});
-    EXPECT_TRUE(pol.get("KEY") == "second" && pol.get("Z_OLD") == "old" && pol.size() == 6U);
+    EXPECT_TRUE(pol.get("KEY") == "second" && pol.get("Z_OLD") == "old\x1A!" && pol.size() == 6U);
     EXPECT_THROW(pol.load_dotenv(missing, {.missing_file_ = ruvia::dotenv_missing_file_policy::require}), std::runtime_error);
     EXPECT_THROW(pol.load_dotenv(first, {.existing_variables_ = static_cast<ruvia::dotenv_existing_variable_policy>(0xFF)}), std::invalid_argument);
     EXPECT_THROW(pol.load_dotenv(first, {.missing_file_ = static_cast<ruvia::dotenv_missing_file_policy>(0xFF)}), std::invalid_argument);
