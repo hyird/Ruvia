@@ -81,7 +81,7 @@ public:
         auto r = ruvia::response::text(std::string_view(small_body));
         const auto kind = c.request().query("k").value_or("");
         if (kind == "digest") {
-            r.header("Content-Digest", "sha-256=:AAAA:");
+            r.header("Content-Digest", "custom=:AAAA:");
         } else if (kind == "legacy") {
             r.header("dIGEST", "SHA-256=AAAA");
         } else if (kind == "nt") {
@@ -172,7 +172,7 @@ public:
         const auto mode = c.request().query("m").value_or("plain");
         if (mode == "digest" || mode == "late" || mode == "empty") {
             constexpr std::array headers{ruvia::http_header_view{"Trailer", "X-End, rEpR-Digest"}};
-            constexpr std::array trailers{ruvia::http_header_view{"Repr-Digest", "sha-256=:AAAA:"}, ruvia::http_header_view{"X-End", "done"}, ruvia::http_header_view{"ETag", "\"identity\""}};
+            constexpr std::array trailers{ruvia::http_header_view{"Repr-Digest", "custom=:AAAA:"}, ruvia::http_header_view{"X-End", "done"}, ruvia::http_header_view{"ETag", "\"identity\""}};
             if (mode == "empty") {
                 co_await c.response().stream_text().finish(trailers);
             } else if (auto writer = co_await (mode == "digest" ? c.response().stream_text({.headers_ = headers}) : c.response().stream_text()).commit()) {
@@ -440,7 +440,7 @@ TEST(Ruvia, http1_compression_policy_files_precompressed_ranges_and_head) {
         const bool encoded = std::string_view(mode) == "late";
         EXPECT_EQ(has_field(head_fields(streamed), "content-encoding: gzip"), encoded);
         EXPECT_NE(streamed.find("\r\nX-End: done\r\n"), std::string::npos);
-        EXPECT_EQ(streamed.find("\r\nRepr-Digest: sha-256=:AAAA:\r\n") == std::string::npos, encoded);
+        EXPECT_EQ(streamed.find("\r\nRepr-Digest: custom=:AAAA:\r\n") == std::string::npos, encoded);
         EXPECT_EQ(streamed.find("\r\nETag: \"identity\"\r\n") == std::string::npos, encoded);
     }
     EXPECT_FALSE(has_field(head_fields(fetch(server.endpoint(), req_str("GET", "/comp-policy?k=nt", "Accept-Encoding: gzip\r\n"))), "content-encoding:"));

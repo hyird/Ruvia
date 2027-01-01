@@ -446,10 +446,10 @@ TEST(Ruvia, response_body_ownership_static_encoding_and_stream_status) {
 TEST(Ruvia, response_coding_only_discards_old_digests_on_success) {
     for (const bool buffered : {false, true}) {
         http_response response;
-        response.header("Content-Digest", "sha-256=:YWJj:");
-        response.header("content-DIGEST", "sha-512=:ZGVm:", http_response_header_mode::append);
+        response.header("Content-Digest", "custom=:YWJj:");
+        response.header("content-DIGEST", "other=:ZGVm:", http_response_header_mode::append);
         response.header("cOntent-MD5", "YWJj");
-        response.header("Repr-Digest", "sha-256=:YWJj:");
+        response.header("Repr-Digest", "custom=:YWJj:");
         response.header("Digest", "custom");
         response.header("Want-Repr-Digest", "sha-256=1");
         response.header("ETag", R"("original")");
@@ -457,8 +457,8 @@ TEST(Ruvia, response_coding_only_discards_old_digests_on_success) {
         response.body("abc");
         EXPECT_THROW(response.replace_body_with_content_encoding("other", "bad;coding"), std::invalid_argument);
         EXPECT_EQ(response.body(), "abc");
-        EXPECT_EQ(response.header("Content-Digest"), "sha-256=:YWJj:");
-        EXPECT_EQ(response.header("Repr-Digest"), "sha-256=:YWJj:");
+        EXPECT_EQ(response.header("Content-Digest"), "custom=:YWJj:");
+        EXPECT_EQ(response.header("Repr-Digest"), "custom=:YWJj:");
         // The coding itself can borrow a field about to be removed.
         const auto coding = response.header("Digest").value();
         if (buffered) {

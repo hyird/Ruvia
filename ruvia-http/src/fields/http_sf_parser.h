@@ -134,7 +134,7 @@ private:
     [[nodiscard]] std::string_view read_key() noexcept;
     [[nodiscard]] bool member(http_sf_value& value, bool retain_text);
     [[nodiscard]] bool parse_string(http_sf_value& value, bool retain_text);
-    [[nodiscard]] bool parse_byte_sequence() noexcept;
+    [[nodiscard]] bool parse_byte_sequence(std::string_view& unpadded) noexcept;
     [[nodiscard]] bool parse_number_or_date(http_sf_value& value, bool is_date) noexcept;
     [[nodiscard]] bool parse_token(http_sf_value& value, bool retain_text) noexcept;
     [[nodiscard]] bool parse_display_string() noexcept;

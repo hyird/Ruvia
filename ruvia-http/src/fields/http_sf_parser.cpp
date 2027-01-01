@@ -224,7 +224,7 @@ bool http_sf_parser::item(http_sf_value& value, bool retain_text) {
     if (consume(':')) {
         value = {};
         value.kind_ = http_sf_value::kind_type::byte_sequence;
-        return parse_byte_sequence();
+        return parse_byte_sequence(value.borrowed_);
     }
     if (consume('@')) {
         return mode_ != mode::generate_rfc8941 && parse_number_or_date(value, true);
@@ -271,7 +271,7 @@ bool http_sf_parser::parse_string(http_sf_value& value, bool retain_text) {
     return false;
 }
 
-bool http_sf_parser::parse_byte_sequence() noexcept {
+bool http_sf_parser::parse_byte_sequence(std::string_view& unpadded) noexcept {
     if (empty()) {
         return false;
     }
@@ -301,6 +301,7 @@ bool http_sf_parser::parse_byte_sequence() noexcept {
             return false;
         }
     }
+    unpadded = encoded.substr(0, data_count);
     advance_contiguous(closing + 1);
     return true;
 }

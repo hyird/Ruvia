@@ -1025,7 +1025,7 @@ TEST(Ruvia, generated_integrity_fields_require_byte_sequences_in_headers_and_tra
     for (const auto name : {"Content-Digest", "rEpR-DiGeSt"}) {
         SCOPED_TRACE(name);
         http_request_trailers trailers;
-        for (const auto value : {"", "SHA-256=:YWJj:", "sha-256", "sha-256=YWJj", "a=(:YWJj:)", "a=:YQ:", "a=:YQ=:", "a=:YR==:", "a=:YWJ=:", "a=:YQ==:, b=1", "a=:YQ==:;x=?1", "a=:YQ==:;at=@0", R"(a=:YQ==:;label=%"demo")"}) {
+        for (const auto value : {"", "SHA-256=:YWJj:", "sha-256", "sha-256=YWJj", "sha-256=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==:", "sha-256=:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:", "sha-512=:YWJj:", "a=(:YWJj:)", "a=:YQ:", "a=:YQ=:", "a=:YR==:", "a=:YWJ=:", "a=:YQ==:, b=1", "a=:YQ==:;x=?1", "a=:YQ==:;at=@0", R"(a=:YQ==:;label=%"demo")"}) {
             SCOPED_TRACE(value);
             EXPECT_FALSE(is_valid_http_request_application_field(name, value));
             EXPECT_FALSE(is_valid_http_response_field(name, value));
@@ -1042,7 +1042,7 @@ TEST(Ruvia, generated_integrity_fields_require_byte_sequences_in_headers_and_tra
         const std::array fields{http_header_view{name, valid}};
         EXPECT_EQ(validate_http_response_trailers(fields).fields()[0].value(), valid);
     }
-    const std::array received{http_header_view{"content-digest", "custom=:YQ:"}};
+    const std::array received{http_header_view{"content-digest", "custom=:YQ:, sha-256=:YWJj:"}};
     http_request_trailers trailers;
     ASSERT_EQ(trailers.append_received(make_block({received[0]})), http_request_trailer_status::accepted);
     ASSERT_EQ(trailers.fields().size(), 1U);

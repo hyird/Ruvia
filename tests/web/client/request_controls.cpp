@@ -556,7 +556,7 @@ TEST(Ruvia, http_client_builders_enforce_consumed_state_websocket_options_and_di
         [](ruvia::http_client_config&) {},
         [](ruvia::http_client& client) -> ruvia::task<void> {
         auto builder = client.executor().post("/submit");
-        builder.set_header("Content-Type", "text/plain").set_header("Digest", "SHA-256=abc=").set_header("Repr-Digest", "sha-256=:abc=:").set_header("X-Trace", "keep-me").body("body");
+        builder.set_header("Content-Type", "text/plain").set_header("Digest", "SHA-256=abc=").set_header("Repr-Digest", "custom=:abc=:").set_header("X-Trace", "keep-me").body("body");
         auto response = unwrap_client(co_await std::move(builder).send());
         EXPECT_EQ(response_text(unwrap_client(co_await response.bytes())), "ok");
         EXPECT_THROW(client.executor().websocket("/ws").configure({.dial_port_ = 0}), std::invalid_argument);

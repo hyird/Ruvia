@@ -17,6 +17,7 @@
 #include "fields/http_negotiation_common.h"
 #include "fields/http_sf_parser.h"
 #include "message/http_message_framing_fields.h"
+#include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_authority.h"
@@ -581,8 +582,14 @@ enum class cache_argument { flag,
             }
             return key != "i" || item.boolean().has_value();
         case http_field_kind::content_digest:
-        case http_field_kind::repr_digest:
-            return item.kind_ == http_sf_value::kind_type::byte_sequence;
+        case http_field_kind::repr_digest: {
+            if (item.kind_ != http_sf_value::kind_type::byte_sequence) {
+                return false;
+            }
+            // RFC 9530 §7.2: the two active algorithms have fixed output sizes.
+            const auto bytes = base64_decoded_size_bound(item.borrowed_.size());
+            return (key != "sha-256" || bytes == 32) && (key != "sha-512" || bytes == 64);
+        }
         case http_field_kind::want_content_digest:
         case http_field_kind::want_repr_digest: {
             const auto weight = item.integer().value_or(-1);

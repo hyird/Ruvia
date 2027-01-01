@@ -402,7 +402,7 @@ TEST(Ruvia, file_digests_follow_the_selected_representation_and_actual_content) 
     write_file(sidecar, *coded_bytes);
     fs::last_write_time(sidecar, fs::last_write_time(path) + std::chrono::hours(1));
     const ruvia::static_root_snapshot root(dir.path(), {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}});
-    constexpr std::array fields{ruvia::http_header_view{"Content-Digest", "sha-256=:YWJj:"}, ruvia::http_header_view{"cONTENT-md5", "YWJj"}, ruvia::http_header_view{"Repr-Digest", "sha-256=:YWJj:"}, ruvia::http_header_view{"Digest", "SHA-256=YWJj"}, ruvia::http_header_view{"X-Trace", "kept"}};
+    constexpr std::array fields{ruvia::http_header_view{"Content-Digest", "custom=:YWJj:"}, ruvia::http_header_view{"cONTENT-md5", "YWJj"}, ruvia::http_header_view{"Repr-Digest", "custom=:YWJj:"}, ruvia::http_header_view{"Digest", "SHA-256=YWJj"}, ruvia::http_header_view{"X-Trace", "kept"}};
     const ruvia::response_options head{.headers_ = fields};
     const auto check = [](const ruvia::http_response& response, ruvia::http_status_code status, bool content, bool representation) {
         EXPECT_EQ(response.status(), status);
