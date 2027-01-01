@@ -4,12 +4,14 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <system_error>
 #include <type_traits>
 #include <utility>
 
 #include "ruvia/function_ref.h"
 #include "ruvia/lifetimebound.h"
+#include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -42,13 +44,12 @@ concept linked_operation_starter = (!std::is_reference_v<start_type>) && std::mo
 
 // Starts one operation of a host-bound handle: the handle's own options with
 // the host's cancellation linked, never replaced by a user token.
+// Even with a single token, the cold child may borrow both the starter
+// (a coroutine lambda's closure) and its options until it finishes.
 template <linked_operation_starter start_type>
 [[nodiscard]] std::invoke_result_t<start_type&, const operation_options&> start_linked_operation(const operation_options& options, const stop_token& host_stop, start_type start) {
-    if (!host_stop.stoppable() || options.stop_token_ == host_stop) {
-        return start(options);
-    }
-    if (!options.stop_token_.stoppable()) {
-        return start(operation_options{.timeout_ = options.timeout_, .stop_token_ = host_stop});
+    if (detail::is_null_callable(start)) {
+        throw std::invalid_argument("linked operation requires a starter");
     }
     using result_type = typename std::invoke_result_t<start_type&, const operation_options&>::value_type;
     return detail::run_linked_operation<result_type>(options, host_stop, std::move(start));
@@ -85,7 +86,7 @@ enum class operation_abort_cause : std::uint8_t {
 
 // The deadline and stop token of one running operation. Both are delivered on
 // the operation's worker, where the first records its cause and calls
-// `interrupt()` once. Any stop requested before or during construction throws
+// `interrupt()` once. Stop observed through the final admission check throws
 // operation_canceled without invoking `interrupt()`.
 class operation_abort_guard final {
 public:
@@ -116,8 +117,7 @@ private:
     function_ref<void() noexcept> interrupt_;
     const char* operation_name_;
     mutable std::optional<operation_abort_cause> cause_;
-    bool arming_{false};
-    mutable worker_timer_registration timer_;
+    worker_timer_registration timer_;
     // Withdraw pending stops before retiring the timer and its target.
     worker_cancellation_registration cancellation_;
 };

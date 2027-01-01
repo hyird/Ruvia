@@ -288,8 +288,9 @@ private:
             default:
                 throw std::invalid_argument("invalid blocking cancellation policy");
         }
+        detail::require_blocking_callable(callable);
         return operation_scope_->attach(start_linked_operation(options, *base_token, [worker = *worker_, fn = std::move(callable), join_started](const operation_options& linked) mutable {
-            return join_started ? ruvia::run_blocking_joined(std::move(worker), std::move(fn), linked) : ruvia::run_blocking(std::move(worker), std::move(fn), linked);
+            return detail::run_blocking_impl(std::move(worker), std::move(fn), linked, detail::blocking_pool_target{.join_started_ = join_started});
         }));
     }
 

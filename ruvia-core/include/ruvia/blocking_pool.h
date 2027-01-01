@@ -441,10 +441,15 @@ template <blocking_callable fn_type>
 }
 
 template <blocking_callable fn_type>
-[[nodiscard]] auto launch_blocking(worker_ref worker_value, fn_type&& fn, operation_options options, blocking_target target) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
+void require_blocking_callable(const fn_type& fn) {
     if (is_null_callable(fn)) {
         throw std::invalid_argument("blocking operation requires a callable");
     }
+}
+
+template <blocking_callable fn_type>
+[[nodiscard]] auto launch_blocking(worker_ref worker_value, fn_type&& fn, operation_options options, blocking_target target) -> task<blocking_result<std::invoke_result_t<fn_type&>>> {
+    require_blocking_callable(fn);
     return run_blocking_impl(std::move(worker_value), std::move(fn), std::move(options), std::move(target));
 }
 

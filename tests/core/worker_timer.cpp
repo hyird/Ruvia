@@ -1163,6 +1163,32 @@ TEST(Ruvia, timer_sleep_stoppable_submillisecond_and_shutdown_contracts) {
     }, 16);
 }
 
+TEST(Ruvia, linked_operation_owns_starter_and_options_until_child_finishes) {
+    using starter_type = ruvia::task<int> (*)(const ruvia::operation_options&);
+    EXPECT_THROW((void)ruvia::start_linked_operation({}, {}, starter_type{}), std::invalid_argument);
+
+    ruvia::test::run_on_io_loop([](const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        for (const bool with_host : {false, true}) {
+            ruvia::stop_source host;
+            auto value = std::make_shared<int>(42);
+            const std::weak_ptr<int> lifetime = value;
+            auto operation = ruvia::start_linked_operation({}, with_host ? host.token() : ruvia::stop_token{},
+                [value = std::move(value), worker](const ruvia::operation_options& options) -> ruvia::task<int> {
+                co_await ruvia::yield(worker);
+                co_return options.stop_token_.stop_requested() ? -*value : *value;
+            });
+            if (lifetime.expired()) {
+                ADD_FAILURE() << "cold operation lost its starter";
+                co_return;
+            }
+            host.request_stop();
+            const auto result = co_await std::move(operation);
+            EXPECT_EQ(result, with_host ? -42 : 42);
+            EXPECT_TRUE(lifetime.expired());
+        }
+    });
+}
+
 TEST(Ruvia, operation_abort_guard_and_linked_operation_contracts) {
     bool lane_active = true;
     EXPECT_THROW((void)ruvia::acquire_lane(lane_active, nullptr), std::logic_error);

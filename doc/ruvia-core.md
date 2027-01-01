@@ -513,12 +513,12 @@ ruvia::worker_cancellation_registration registration(worker, stop, cancel);
 
 [源码](../ruvia-core/include/ruvia/operation_abort.h)
 
-`start_linked_operation` 合并用户与宿主停止源，不让用户令牌覆盖宿主停机。仅两个独立可停止源才用包装协程保活链接选项，否则直接调用按值持有的启动器。跨调用的流、事务用 `optional_operation_link`，同样只在双独立源时堆分配，其余内联，`options()` 返回借用。
+`start_linked_operation` 合并用户与宿主停止源，不让用户令牌覆盖宿主停机。空启动器同步抛 `std::invalid_argument`。无论停止源数量，返回的冷任务都按值持有启动器和选项，启动时才调用启动器；子任务可借用启动器及传入的选项至完成。需要同步校验的输入应在调用 `start_linked_operation` 前检查。跨调用的流、事务用 `optional_operation_link`，只在双独立可停止源时堆分配，其余内联，`options()` 返回借用。
 
 `operation_abort_guard` 借用操作名与具名 `noexcept` 目标（或 [`from_member`](#api-function-ref-h) 绑定的对象），在所属 Worker 记录首个中断原因并同步调用一次。析构在该 Worker 撤回通知并静默取消定时器。
 
 - **同步拒绝**：构造时依次检查 Worker 亲和性（违约抛 `std::logic_error`）、回调与操作名非空（否则抛 `std::invalid_argument`）、已请求停止（`operation_canceled`）和截止期已过（`timed_out`）。需要定时器但队列已停止时抛 `operation_canceled`。后三项均为 `std::system_error`，不调用回调。
-- **登记期间的停止**：若停止请求在预检后、登记完成前到达，回调可能在构造返回前执行。应先准备回调所需的全部状态，并在提交 I/O 前检查 `interrupted()` 或调用 `throw_if_interrupted()`。
+- **登记期间的停止**：登记后再次检查停止令牌。此时已请求停止则同步抛 `operation_canceled`，撤销登记与定时器，不调用回调。通过检查后发生的停止由所属 Worker 交付。
 - `throw_if_interrupted()` 按记录原因抛 `std::system_error`：超时为 `timed_out`，令牌取消和 Worker 停机均为 `operation_canceled`。直接调用 `throw_cause` 时空名回落 `"operation interrupted"`。
 
 `operation_steps` 构造即解析绝对期限，`try_next()` 沿用同一期限与令牌，过期返回空。`interrupted()` 只有在超时码且本预算已过，或取消码且本令牌已停止或当前 Worker 仍有效但不再接收时，才归因为本操作中断。

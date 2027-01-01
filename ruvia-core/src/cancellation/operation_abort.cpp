@@ -16,12 +16,11 @@ optional_operation_link::optional_operation_link(const operation_options& option
 }
 
 operation_abort_guard::operation_abort_guard(const worker_ref& worker_value, const operation_options& options, function_ref<void() noexcept> interrupt, const char* operation_name) :
-    interrupt_(interrupt),
     operation_name_(operation_name) {
     if (!worker_value.is_current()) {
         throw std::logic_error("operation interrupt must be armed on its worker");
     }
-    if (interrupt_ == nullptr || operation_name_ == nullptr) {
+    if (interrupt == nullptr || operation_name_ == nullptr) {
         throw std::invalid_argument("operation interrupt requires a callback and operation name");
     }
     if (options.stop_token_.stop_requested()) {
@@ -44,23 +43,14 @@ operation_abort_guard::operation_abort_guard(const worker_ref& worker_value, con
         }
     }
     if (options.stop_token_.has_state()) {
-        arming_ = true;
-        try {
-            cancellation_.arm(worker_value, options.stop_token_, function_ref<void() noexcept>::from_member<&operation_abort_guard::cancel>(*this));
-        } catch (...) {
-            arming_ = false;
-            cancellation_.reset();
-            timer_.cancel();
-            throw;
-        }
-        arming_ = false;
-        if (cause_.has_value()) {
-            const auto abort_cause = *cause_;
-            cancellation_.reset();
-            timer_.cancel();
-            throw_cause(abort_cause, operation_name_);
+        cancellation_.arm(worker_value, options.stop_token_, function_ref<void() noexcept>::from_member<&operation_abort_guard::cancel>(*this));
+        // A foreign request can already have claimed the registration but
+        // only queued its delivery. Reject before publishing the I/O callback.
+        if (options.stop_token_.stop_requested()) {
+            throw_cause(operation_abort_cause::cancelled, operation_name_);
         }
     }
+    interrupt_ = interrupt;
 }
 
 void operation_abort_guard::throw_if_interrupted() const {
@@ -78,7 +68,7 @@ void operation_abort_guard::fire(operation_abort_cause cause) noexcept {
         return;
     }
     cause_ = cause;
-    if (!arming_) {
+    if (interrupt_) {
         interrupt_();
     }
 }
