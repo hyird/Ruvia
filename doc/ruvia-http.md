@@ -6847,6 +6847,7 @@ struct http_media_range final {
 - **权重原语**：`parse_http_quality_value` 严格解析单项 qvalue（无首尾空白），返回千分制 `0..1000`，非法与合法零权重可区分。
 - **接收兼容**：协商 `Accept`、`Accept-Encoding`、`Accept-Language` 和 `Accept-Charset` 时，允许小数点前省略 `0`（如 `q=.5`），小数点后须有 1 至 3 位数字。出站字段、`parse_http_quality_value` 和 `parse_http_media_range` 仍要求前导数字。
 - **媒体范围原语**：`http_media_range` 暴露借用的 `type_`、`subtype_`、`quality_`（默认 1000）与 `parameter_count_`；`parse_http_media_range` 直接支持 `*/*`、`type/*`，复用有界参数解析，无需修改输入来提取权重。
+- **权重位置**：生成请求或响应的 `Accept` 时，`q` 必须位于该成员末尾，后面不能再带分号。`parse_http_media_range` 同样按发送语法校验。接收协商允许 `q` 出现在媒体参数之间，后续参数仍参与匹配（[RFC 9110 §12.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1)）。
 - **缺省字符集**：未声明 `charset` 的 `text/calendar`、`text/csv`、`text/vcard` 按 UTF-8 匹配（RFC 5545 §3.1.4、RFC 7111 §5.1、RFC 6350 §§3.1、10.1）。日历的 `method`（RFC 6047 §2.4）与 `component` 值按 ASCII 忽略大小写。Accept 中的每项参数约束都须匹配。
 
 #### 9.7.2 `Accept` 匹配

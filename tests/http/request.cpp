@@ -1271,6 +1271,17 @@ TEST(Ruvia, http_quoted_string_and_field_visitors) {
 
 // --- Content negotiation (Accept-Encoding, Accept, Accept-Language, Accept-Charset) ---
 
+TEST(Ruvia, accept_weight_is_final_only_when_generating_a_media_range) {
+    for (const std::string_view value : {"text/plain;Q=0.4;format=flowed", "text/plain;q=0.4;"}) {
+        EXPECT_FALSE(ruvia::parse_http_media_range(value));
+        EXPECT_FALSE(is_valid_http_request_application_field("Accept", value));
+        EXPECT_FALSE(is_valid_http_response_field("Accept", value));
+        EXPECT_EQ(media_quality({value}, "text/plain;format=flowed"), 400);
+    }
+    EXPECT_EQ(media_quality({"text/plain;Q=0.4;format=flowed, text/*;q=0.2"}, "text/plain"), 200);
+    EXPECT_TRUE(is_valid_http_response_field("Accept", R"(text/plain;profile="a;q=1";Q=0.4, text/*)"));
+}
+
 TEST(Ruvia, negotiation_accepts_fractional_weights_without_a_leading_zero_only_on_input) {
     EXPECT_EQ(media_quality({"text/plain;q=.125;format=flowed"}, "text/plain;format=flowed"), 125);
     EXPECT_FALSE(ruvia::parse_http_media_range("text/plain;q=.5"));

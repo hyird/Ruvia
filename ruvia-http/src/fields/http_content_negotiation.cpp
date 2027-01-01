@@ -196,18 +196,19 @@ struct http_media_type_parameters final {
             }
             // A weight counts against the cap but never constrains the offer.
             if (role == parameter_role::range && http_ascii_equals_ignore_case(name, "q")) {
+                // RFC 9110 §12.5.1: generate the weight last, but match it anywhere.
+                if (!candidates) {
+                    quality_ = parse_quality(http_trim_ows(remaining), http_field_list_role::sender);
+                    remaining = {};
+                    return quality_.has_value();
+                }
                 if (quality_) {
                     return false;
                 }
                 // A malformed weight still excludes this range in Accept.
-                // Consume it up to the next unquoted separator, not just a token prefix.
                 const auto end = http_find_unquoted_delimiter(remaining, 0, ';');
-                const auto parsed = parse_quality(http_trim_ows(remaining.substr(0, end)), candidates ? http_field_list_role::recipient : http_field_list_role::sender);
+                quality_ = parse_quality(http_trim_ows(remaining.substr(0, end)), http_field_list_role::recipient).value_or(0);
                 remaining.remove_prefix(end);
-                if (!parsed && !candidates) {
-                    return false;
-                }
-                quality_ = parsed.value_or(0);
                 return true;
             }
             const auto parameter_value = consume_http_parameter_value(remaining);
