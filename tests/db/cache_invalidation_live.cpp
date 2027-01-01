@@ -43,6 +43,7 @@
 #include "ruvia/app.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/failure_report.h"
+#include "ruvia/http_server.h"
 #include "ruvia/worker_timer.h"
 #include "transport/dns/dns_resolver.h"
 #endif
@@ -755,11 +756,14 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_host_shutdown_reconnects_redis_by
     asio::io_context http_io;
     test::tcp_port_reservation res(http_io);
     const auto ep = res.endpoint();
+    const auto install_cache = [&](auto& target) {
+        target.install(use_db(db_registration_config{.config_ = *sql_cfg, .query_cache_ = db_query_cache_registration{.backend_ = std::string(alias), .policy_ = {.duration_ = 10min, .key_prefix_ = tables.front()}}}))
+            .install(use_redis(redis_registration_config{.alias_ = alias, .config_ = {.host_ = "localhost", .port_ = rport, .tls_ = {.mode_ = client_tls_mode::disabled}, .pool_size_per_worker_ = 1}}));
+    };
     auto& host = app();
     host.set_workers({.worker_count_ = 1})
-        .set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = ep.port()}}})
-        .install(use_db(db_registration_config{.config_ = *sql_cfg, .query_cache_ = db_query_cache_registration{.backend_ = std::string(alias), .policy_ = {.duration_ = 10min, .key_prefix_ = tables.front()}}}))
-        .install(use_redis(redis_registration_config{.alias_ = alias, .config_ = {.host_ = "localhost", .port_ = rport, .tls_ = {.mode_ = client_tls_mode::disabled}, .pool_size_per_worker_ = 1}}));
+        .set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = ep.port()}}});
+    install_cache(host);
 
     auto run_job = [&](auto job, bool retiring) {
         std::binary_semaphore prepared(0), serving(0);
@@ -825,6 +829,14 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_host_shutdown_reconnects_redis_by
     std::exception_ptr wf, rf;
     try {
         run_job([&](web_worker_context& w, std::size_t i) -> task<void> {
+            if (i == 0) {
+                // Retiring a second host on this worker must leave the first
+                // host able to reconnect Redis during worker shutdown.
+                http_server other(w.worker());
+                install_cache(other);
+                co_await other.start();
+                co_await other.shutdown();
+            }
             const auto& table = tables[i];
             const auto boundary = table + "_ddl";
             const auto sql = db(w).with_options({.timeout_ = 5s});

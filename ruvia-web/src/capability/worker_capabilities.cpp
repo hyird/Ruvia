@@ -1,6 +1,7 @@
 #include "capability/worker_capabilities.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <functional>
 #include <optional>
 #include <stdexcept>
@@ -34,34 +35,35 @@ public:
         asio::execution_context::service(owner) {}
 
     void shutdown() override {
-        owner_ = nullptr;
+        publishers_ = 0;
         worker_id_ = 0;
         token_ = {};
     }
 
-    void publish(const worker_capabilities* owner, const worker_ref& worker, retained_io_token token) noexcept {
-        owner_ = owner;
+    // All hosts on this worker lease the same dispatcher. Retiring one
+    // must not revoke the token needed by another host's pending cleanup.
+    void publish(const worker_ref& worker, retained_io_token token) noexcept {
+        ++publishers_;
         worker_id_ = worker.id();
         token_ = token;
     }
 
-    void clear(const worker_capabilities* owner) noexcept {
-        if (owner_ == owner) {
-            owner_ = nullptr;
+    void unpublish() noexcept {
+        if (--publishers_ == 0) {
             worker_id_ = 0;
             token_ = {};
         }
     }
 
     [[nodiscard]] retained_io_token token(const worker_ref& worker) const noexcept {
-        if (owner_ == nullptr || worker.id() != worker_id_) {
+        if (worker.id() != worker_id_) {
             return {};
         }
         return token_;
     }
 
 private:
-    const worker_capabilities* owner_{nullptr};
+    std::size_t publishers_{0};
     worker_id worker_id_{0};
     retained_io_token token_{};
 };
@@ -131,7 +133,7 @@ void worker_capabilities::activate_retained_io() {
     }
     auto& active = retained_io_.emplace(std::move(lease));
     retained_io_service_ = &service;
-    service.publish(this, worker_, active.token());
+    service.publish(worker_, active.token());
 }
 
 void worker_capabilities::release_retained_io() noexcept {
@@ -139,7 +141,7 @@ void worker_capabilities::release_retained_io() noexcept {
         return;
     }
     if (worker_.valid() && retained_io_service_ != nullptr) {
-        retained_io_service_->clear(this);
+        retained_io_service_->unpublish();
     }
     retained_io_service_ = nullptr;
     auto retired = std::exchange(retained_io_, std::nullopt);
