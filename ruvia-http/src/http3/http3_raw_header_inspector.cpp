@@ -179,7 +179,9 @@ bool http3_raw_header_inspector::decode_qpack_span(bidi_stream_state& stream, st
             memory_->throw_if_nomem(nread, NGHTTP3_ERR_NOMEM);
             memory_->rethrow_if_failed();
             stream.rejected_ = true;
-            record_protocol_error(static_cast<int>(nread));
+            // A blocked field section still belongs to its request when
+            // encoder instructions resume it (RFC 9204 §§2.2.1, 7.4).
+            record_protocol_error(nread == NGHTTP3_ERR_QPACK_HEADER_TOO_LARGE ? NGHTTP3_ERR_QPACK_DECOMPRESSION_FAILED : static_cast<int>(nread));
             return false;
         }
         offset += static_cast<std::size_t>(nread);
@@ -335,7 +337,7 @@ void http3_raw_header_inspector::feed_qpack_encoder(std::span<const std::byte> p
     if (rc < 0) {
         memory_->throw_if_nomem(rc, NGHTTP3_ERR_NOMEM);
         memory_->rethrow_if_failed();
-        record_protocol_error(static_cast<int>(rc));
+        record_protocol_error(rc == NGHTTP3_ERR_QPACK_HEADER_TOO_LARGE ? NGHTTP3_ERR_QPACK_ENCODER_STREAM_ERROR : static_cast<int>(rc));
         return;
     }
     drain_blocked_streams();

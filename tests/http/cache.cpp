@@ -508,7 +508,7 @@ TEST(RuviaHttpPublicApi, vary_parsing_normalization_key_formatting_and_matching)
     const auto v_join = ruvia::parse_http_vary("X-Label, Accept-Encoding");
     const std::array j_split{http_header_view{"X-Label", "alpha"}, http_header_view{"Accept-Encoding", "gzip"}, http_header_view{"x-label", "\t"}, http_header_view{"Accept-Encoding", ""}, http_header_view{"X-Label", "beta, gamma"}};
     std::array j_comb{http_header_view{"X-Label", "alpha, , beta"}, http_header_view{"X-Label", "gamma"}, http_header_view{"Accept-Encoding", "gzip,"}};
-    constexpr std::string_view j_key = "accept-encoding:1:gzip, \nx-label:1:alpha, , beta, gamma\n";
+    constexpr std::string_view j_key = "accept-encoding:1:gzip\nx-label:1:alpha, , beta, gamma\n";
     EXPECT_TRUE(ruvia::format_http_vary_cache_key(v_join, j_split) == j_key && ruvia::format_http_vary_cache_key(v_join, j_comb) == j_key && ruvia::http_vary_requests_match(v_join, j_split, j_comb));
     j_comb[1] = {"X-Label", "gamma, delta"};
     EXPECT_FALSE(ruvia::http_vary_requests_match(v_join, j_split, j_comb));
@@ -539,6 +539,19 @@ TEST(RuviaHttpPublicApi, vary_parsing_normalization_key_formatting_and_matching)
     const auto* const ptr = movable.field_names().data();
     const auto taken = std::move(movable).take_field_names();
     EXPECT_TRUE(taken.data() == ptr && taken.size() == 2U && movable.empty());
+}
+
+TEST(RuviaHttpPublicApi, vary_ignores_empty_negotiation_members_but_not_quoted_commas_or_field_presence) {
+    const auto vary = ruvia::parse_http_vary("Accept, Accept-Encoding");
+    const std::array split{http_header_view{"Accept", R"(, text/plain;profile="a,,b", ,)"}, http_header_view{"Accept", ""}, http_header_view{"Accept", ", text/html, , application/json,"}, http_header_view{"Accept-Encoding", ", ,"}};
+    std::array compact{http_header_view{"Accept", R"(text/plain;profile="a,,b", text/html, application/json)"}, http_header_view{"Accept-Encoding", ""}};
+    const auto key = ruvia::format_http_vary_cache_key(vary, split);
+    EXPECT_TRUE(ruvia::http_vary_requests_match(vary, split, compact));
+    EXPECT_EQ(key, ruvia::format_http_vary_cache_key(vary, compact));
+    EXPECT_FALSE(ruvia::http_vary_requests_match(vary, split, std::span(compact).first(1)));
+    compact[0] = {"Accept", R"(text/plain;profile="a,b", text/html, application/json)"};
+    EXPECT_FALSE(ruvia::http_vary_requests_match(vary, split, compact));
+    EXPECT_NE(key, ruvia::format_http_vary_cache_key(vary, compact));
 }
 
 TEST(RuviaHttpPublicApi, vary_folds_negotiation_tokens_but_preserves_parameter_values) {

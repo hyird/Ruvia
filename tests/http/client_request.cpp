@@ -827,10 +827,10 @@ TEST(Ruvia, http_client_redirect_resolution_rfc3986_and_validation) {
         ASSERT_TRUE(resolved) << reference;
         EXPECT_EQ(resolved->has_path(), has_path) << reference;
     }
-    for (const std::string_view location : {"g:h", "foo:", "file:///path", "custom://user:pw@[::1]:123456/x?", "ws://example.test/chat%23room", "WsS://[::1]:443/chat?room=%23a", "ftp://user@host/file"}) {
+    for (const std::string_view location : {"g:h", "foo:", "file:///path", "FILE:/path%3F#part", "file://[::1]/", "custom://user:pw@[::1]:123456/x?", "ws://example.test/chat%23room", "WsS://[::1]:443/chat?room=%23a", "ftp://user@host/file"}) {
         check_redirect_failure(rfc_origin, base, location, http_client_redirect_resolution_error::unsupported_scheme);
     }
-    for (const std::string_view location : {"custom://[broken/path", "urn:example:%zz", "custom:/path?q=%", "custom://host:nan/", "ws:chat", "wss:///chat", "ws://user@host/", "WsS://host/#", "ws://host/chat#part", "ftp:/file", "FTP://user@:21/file"}) {
+    for (const std::string_view location : {"custom://[broken/path", "urn:example:%zz", "custom:/path?q=%", "custom://host:nan/", "file:relative", "file://host", "file://user@host/path", "file://host:80/path", "file:////path", "file:/path?", "ws:chat", "wss:///chat", "ws://user@host/", "WsS://host/#", "ws://host/chat#part", "ftp:/file", "FTP://user@:21/file"}) {
         check_redirect_failure(rfc_origin, base, location, http_client_redirect_resolution_error::invalid_location);
     }
     check_redirect_failure(rfc_origin, base, "http:g", http_client_redirect_resolution_error::invalid_location);

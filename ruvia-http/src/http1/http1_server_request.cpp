@@ -41,7 +41,6 @@ struct parsed_request_header_block final {
     http_content_length_state content_length_;
     request_field_state fields_{request_field_framing::http1, http_field_list_role::recipient};
     http1_transfer_encoding_fields transfer_encoding_;
-    http_request_expectations expectations_;
 };
 
 struct finalized_request_framing final {
@@ -337,9 +336,6 @@ tl::expected<parsed_request_line, http_parse_error> parse_request_line(std::stri
                 return http_parse_error::invalid_connection;
             }
             break;
-        case http_field_kind::expect:
-            block.expectations_.update(value);
-            break;
         case http_field_kind::upgrade:
             // RFC 9110 section 7.8 requires a server to ignore Upgrade in
             // an HTTP/1.0 request. The bytes still have to be a valid
@@ -376,6 +372,9 @@ std::optional<http_parse_error> parse_header_fields(std::string_view section, ht
     }
     if (!block.transfer_encoding_.pending_.empty()) {
         return http_parse_error::invalid_transfer_encoding;
+    }
+    if (!block.fields_.received_lists_complete()) {
+        return http_parse_error::invalid_header;
     }
     return std::nullopt;
 }
@@ -431,7 +430,7 @@ tl::expected<finalized_request_framing, http_parse_error> finalize_request_frami
     if (block.transfer_encoding_.parsed_.unsupported()) {
         return tl::unexpected(http_parse_error::unsupported_transfer_encoding);
     }
-    auto expectations = block.expectations_;
+    auto expectations = block.fields_.expectations();
     if (protocol_version == http_protocol_version::http10) {
         expectations.ignore_continue();
     }

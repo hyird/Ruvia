@@ -158,6 +158,9 @@ tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(con
             found.forbidden_ = true;
         }
     }
+    if (!request_fields.received_lists_complete()) {
+        return tl::unexpected(syntax_error);
+    }
     // RFC 9110 §7.6.1, RFC 9112 §7.4: only send paired control fields.
     if (!binary && connection_role == detail::http_connection_field_role::sender && (!connection_options.covers_persistence_fields(known_bits) || (has_te && !connection_options.te()))) {
         return tl::unexpected(syntax_error);

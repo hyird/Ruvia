@@ -1423,6 +1423,36 @@ TEST(Ruvia, allow_header_and_cookie_plan_formatting_limits_and_validation) {
     EXPECT_EQ(part.header("Set-Cookie"), "session=p-final; Path=/; Secure; Partitioned");
 }
 
+TEST(Ruvia, content_disposition_sender_grammar_and_received_metadata) {
+    constexpr std::string_view valid = R"(attachment; filename = "EURO; \"rates\", 1"; FILENAME*=utf-8'en-GB'%e2%82%AC%20rates; x*=opaque)";
+    http_response response;
+    response.header("Content-Disposition", valid);
+    EXPECT_EQ(response.header("content-disposition"), valid);
+    for (const auto value : {"inline", "custom; file=one", "inline; filename=\"\"", "attachment; filename*=UTF-8''", "inline; filename*=UTF-8'zh-Hant'%F0%9F%93%84+%27%2A%25"}) {
+        EXPECT_TRUE(ruvia::is_valid_http_response_field("Content-Disposition", value)) << value;
+    }
+    for (const auto bad : {"", "inline, attachment", "attachment;", "attachment;; a=b", "inline; a", "inline; =name", "inline; bad name=x", "inline; filename=a b", "inline; filename=\"open", "inline; filename=a; FileName=b", "inline; X=a; x=b", "inline; filename*=UTF-8''a; FILENAME*=UTF-8''b", "inline; filename*=\"UTF-8''name\"", "inline; filename*=ISO-8859-1''a", "inline; filename*=UTF-8'en", "inline; filename*=UTF-8'en_US'file", "inline; filename*=UTF-8''a*b", "inline; filename*=UTF-8''a'b", "inline; filename*=UTF-8''%", "inline; filename*=UTF-8''%0g", "inline; filename*=UTF-8''%C0%AF", "inline; filename*=UTF-8''%E2%82", "inline; filename*=UTF-8''%E2x%82%AC", "inline; filename*=UTF-8''%ED%A0%80"}) {
+        EXPECT_FALSE(ruvia::is_valid_http_response_field("cOnTeNt-DiSpOsItIoN", bad)) << bad;
+        EXPECT_THROW(response.header("content-disposition", bad), std::invalid_argument) << bad;
+    }
+    EXPECT_THROW(response.header("Connection", "Content-Disposition"), std::invalid_argument);
+    EXPECT_THROW(response.header("content-disposition", "inline", http_response_header_mode::append), std::invalid_argument);
+    EXPECT_EQ(response.header("Content-Disposition"), valid);
+    constexpr std::array repeated{http_header_view{"Content-Disposition", "inline"}, http_header_view{"content-disposition", "attachment"}};
+    std::array<char, 128> buffer{};
+    const auto interim = ruvia::prepare_http1_interim_response_head(http_interim_response_head(http_status::early_hints, repeated), buffer);
+    EXPECT_TRUE(std::holds_alternative<http_response_head_error>(interim));
+    std::string parameters = "inline";
+    for (unsigned i = 0; i < 64; ++i) {
+        parameters.append("; x").append(std::to_string(i)).append("=v");
+    }
+    EXPECT_TRUE(ruvia::is_valid_http_response_field("Content-Disposition", parameters));
+    EXPECT_FALSE(ruvia::is_valid_http_response_field("Content-Disposition", parameters + "; next=v"));
+    constexpr std::array received{http_header_view{"Content-Disposition", "attachment; filename*=ISO-8859-1''caf%E9"}};
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(response, received));
+    EXPECT_NE(emit_buffered(response).find("Content-Disposition: attachment; filename*=ISO-8859-1''caf%E9\r\n"), std::string::npos);
+}
+
 TEST(Ruvia, set_cookie_sender_grammar_and_received_lines_remain_distinct) {
     http_response generated;
     constexpr std::string_view valid = R"(sid="a=b"; Path=/my path; Max-Age=10; Expires=Wed, 09 Jun 2027 10:18:14 GMT; Domain=example.test; Secure; HttpOnly; SameSite=None; Priority=High; X = some value)";

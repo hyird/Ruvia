@@ -13,6 +13,7 @@
 #include "ruvia/http_header_views.h"
 #include "ruvia/http_proxy_forwarding.h"
 #include "ruvia/http_request.h"
+#include "ruvia/http_request_expectation.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_status.h"
 
@@ -158,6 +159,7 @@ private:
     response_metadata_state metadata_;
     std::string_view date_;
     bool content_location_seen_{false};
+    bool content_disposition_seen_{false};
     generated_response_lists lists_;
 };
 
@@ -219,6 +221,13 @@ enum class request_field_status : std::uint8_t {
     managed_by_sender,
 };
 
+// An extension parameter can span several TE lines. Keep its coding's
+// weight state until the next unquoted list separator (RFC 9110 §10.1.4).
+struct http1_te_field_state final {
+    bool quoted_{false};
+    bool quality_seen_{false};
+};
+
 // One policy and one set of singleton bits per request header section.
 // Writers check the source before starting the section, even for zero fields.
 class request_field_state final {
@@ -247,6 +256,14 @@ public:
     // singleton_request_header_bit() kind) has been validated.
     [[nodiscard]] bool seen(http_field_kind kind) const noexcept;
 
+    [[nodiscard]] bool received_lists_complete() const noexcept {
+        return !te_.quoted_ && (expectations_.flags_ & http_request_expectations::quoted_flag) == 0;
+    }
+
+    [[nodiscard]] http_request_expectations expectations() const noexcept {
+        return expectations_;
+    }
+
     // Only a complete section establishes the If-Range pair (RFC 9110
     // §13.1.5) and the scope of a Dictionary (RFC 9651 §3.2).
     [[nodiscard]] bool complete(std::span<const http_header_view> fields) const noexcept {
@@ -254,7 +271,7 @@ public:
     }
 
 private:
-    [[nodiscard]] bool valid_value(http_field_kind kind, std::string_view value) const noexcept;
+    [[nodiscard]] bool valid_value(http_field_kind kind, std::string_view value) noexcept;
     [[nodiscard]] request_field_status validate_known(http_field_kind kind, std::string_view value) noexcept;
 
     generated_dictionary_fields dictionaries_;
@@ -264,6 +281,8 @@ private:
     http_field_list_role role_;
     http_field_list_role application_role_;
     bool generating_trace_;
+    http1_te_field_state te_;
+    http_request_expectations expectations_;
 };
 
 }  // namespace ruvia::detail

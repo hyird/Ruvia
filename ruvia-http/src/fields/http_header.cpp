@@ -96,6 +96,7 @@ constexpr auto http_field_definitions = std::to_array<http_field_classification>
     {"x-forwarded-proto", http_field_kind::x_forwarded_proto},
     {"proxy-authenticate", http_field_kind::other, use::response},
     {"authentication-info", http_field_kind::authentication_info, use::response},
+    {"content-disposition", http_field_kind::other, use::response},
     {"if-unmodified-since", http_field_kind::if_unmodified_since, use::request},
     {"proxy-authorization", http_field_kind::proxy_authorization, use::request},
     {"want-content-digest", http_field_kind::want_content_digest},

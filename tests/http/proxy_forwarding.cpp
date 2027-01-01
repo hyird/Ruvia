@@ -146,6 +146,13 @@ TEST(RuviaHttpPublicApi, proxy_target_normalization_does_not_repair_invalid_abso
     EXPECT_EQ(normalize_http_proxy_request_target("GET", "ftp://user@[::1]:21/file"), "/file");
     EXPECT_EQ(normalize_http_proxy_request_target("GET", "custom://user@example.test/a?"), "/a?");
     EXPECT_EQ(normalize_http_proxy_request_target("GET", "file:///Shared/Report%20A"), "/Shared/Report%20A");
+    EXPECT_EQ(normalize_http_proxy_request_target("GET", "file:/Shared/Report%20A"), "/Shared/Report%20A");
+    EXPECT_EQ(normalize_http_proxy_request_target("GET", "custom:/a/../b?x=/z?"), "/a/../b?x=/z?");
+    EXPECT_EQ(normalize_http_proxy_request_target("OPTIONS", "custom:?"), "/?");
+    EXPECT_EQ(normalize_http_proxy_request_target("OPTIONS", "custom:"), "*");
+    for (const std::string_view target : {"file://host:80/path", "http:/path", "ftp:/file", "mailto:user@example.test", "custom:/path#", "custom:/a%00/../b"}) {
+        EXPECT_EQ(normalize_http_proxy_request_target("GET", target), target) << target;
+    }
     EXPECT_EQ(normalize_http_proxy_request_target("OPTIONS", "custom://?"), "/?");
     EXPECT_EQ(normalize_http_proxy_request_target("OPTIONS", "custom://"), "*");
     EXPECT_EQ(normalize_http_proxy_request_target("GET", "https:///path"), "https:///path");

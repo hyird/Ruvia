@@ -497,6 +497,21 @@ TEST(Ruvia, request_lifecycle_parsing_and_recipient_field_rules) {
     EXPECT_TRUE(coding.invalid() == nullptr && coding.unsupported() == nullptr && coding.codings().size() == 1U && coding.codings().front() == http_content_coding::gzip);
 }
 
+TEST(Ruvia, request_factory_combines_http1_control_fields_without_relaxing_binary_te) {
+    const http_header_view fields[]{{"te", "custom; note=\"x"}, {"te", "y\""}, {"expect", "opt=\"x"}, {"expect", "y\""}};
+    const auto request = make_http_request("GET", "/", fields);
+    ASSERT_TRUE(request);
+    EXPECT_EQ(request->headers()[1].value(), "y\"");
+    const auto unclosed = make_http_request("GET", "/", std::span(fields).first(3));
+    ASSERT_FALSE(unclosed);
+    EXPECT_EQ(unclosed.error(), http_parse_error::invalid_header);
+    for (const auto version : {http_protocol_version::http2, http_protocol_version::http3}) {
+        const auto binary = make_http_request({.method_ = "GET", .target_ = "/", .protocol_version_ = version, .headers_ = fields});
+        ASSERT_FALSE(binary);
+        EXPECT_EQ(binary.error(), http_parse_error::invalid_header);
+    }
+}
+
 TEST(Ruvia, websocket_extended_connect_uses_http_schemes_in_semantic_requests) {
     for (const auto version : {http_protocol_version::http2, http_protocol_version::http3}) {
         http_request_options options{.method_ = "CONNECT", .target_ = "/chat", .protocol_version_ = version, .scheme_ = "HTTPS", .authority_ = "example.test", .protocol_ = "WebSocket"};
@@ -751,7 +766,7 @@ TEST(Ruvia, generated_fields_respect_request_and_response_roles) {
         EXPECT_FALSE(is_valid_http_response_field(field.name(), field.value()));
         EXPECT_THROW(response.header(field.name(), field.value()), std::invalid_argument);
     }
-    for (const auto field : {http_header_view{"Age", "60"}, {"Server", "origin/1"}, {"Expires", "Sun, 06 Nov 1994 08:49:37 GMT"}, {"Allow", "GET"}, {"Location", "/"}, {"Vary", "Origin"}, {"Retry-After", "120"}, {"Accept-Ranges", "bytes"}, {"sEt-CoOkIe", "a=b"}, {"WWW-Authenticate", "Basic realm=\"test\""}, {"Proxy-Authenticate", "Basic realm=\"test\""}, {"Access-Control-Allow-Origin", "*"}, {"Sec-WebSocket-Accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="}}) {
+    for (const auto field : {http_header_view{"Age", "60"}, {"Server", "origin/1"}, {"Expires", "Sun, 06 Nov 1994 08:49:37 GMT"}, {"Allow", "GET"}, {"Location", "/"}, {"Vary", "Origin"}, {"Retry-After", "120"}, {"Accept-Ranges", "bytes"}, {"cOntEnt-DisPosition", "attachment"}, {"sEt-CoOkIe", "a=b"}, {"WWW-Authenticate", "Basic realm=\"test\""}, {"Proxy-Authenticate", "Basic realm=\"test\""}, {"Access-Control-Allow-Origin", "*"}, {"Sec-WebSocket-Accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="}}) {
         SCOPED_TRACE(field.name());
         EXPECT_FALSE(is_valid_http_request_application_field(field.name(), field.value()));
         EXPECT_TRUE(is_valid_http_response_field(field.name(), field.value()));
@@ -1174,6 +1189,15 @@ TEST(Ruvia, http_methods_and_expectations) {
     EXPECT_EQ(exp.server_plan(http_request_content_indication::will_follow, http_unsupported_expectation_policy::ignore), http_server_expectation_plan::send_continue);
     exp.ignore_continue();
     EXPECT_TRUE(!exp.has_continue() && exp.has_unsupported());
+
+    http_request_expectations split;
+    split.update("feature=\"first");
+    split.update("100-continue");
+    split.update("last\"");
+    EXPECT_FALSE(split.continue_before_switching_protocols());
+    split.update("other=\"first");
+    split.update("last\", 100-continue");
+    EXPECT_TRUE(split.continue_before_switching_protocols());
 }
 
 TEST(Ruvia, http_quoted_string_and_field_visitors) {

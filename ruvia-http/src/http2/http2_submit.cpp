@@ -360,14 +360,12 @@ http_submit_status http2_connection::submit_reset(http_stream_id stream_id, http
         (void)engine.close_stream(stream, http_stream_close_source::local, error, detail::http2_engine::close_notification_type::owner_already_knows);
         engine.flush_session();
     } catch (...) {
-        engine.owner_reset_promised_stream_id_ = 0;
         if (auto* current = engine.streams_.find(*native_id); current != nullptr && current->take_owner_reset_pending() && current->closed() && current->window_debt() == 0) {
             engine.streams_.remove(*native_id);
         }
         engine.fail_connection(http2_error_code::internal_error);
         throw;
     }
-    engine.owner_reset_promised_stream_id_ = 0;
     if (auto* current = engine.streams_.find(*native_id); current != nullptr && current->take_owner_reset_pending() && current->closed() && current->window_debt() == 0) {
         engine.streams_.remove(*native_id);
     }

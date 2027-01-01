@@ -84,24 +84,22 @@ std::string_view normalize_http_proxy_request_target(http_known_method method, b
     if (target.empty() || target.front() == '/' || target == "*" || method == http_known_method::connect) {
         return target;
     }
-    const auto scheme_sep = target.find("://");
-    const auto scheme = target.substr(0, scheme_sep);
-    if (scheme_sep == std::string_view::npos || !detail::is_valid_uri_scheme(scheme)) {
+    // RFC 3986 §§3, 4.3: an absolute URI need not have an authority.
+    // Validate it before discarding anything, including a fragment delimiter.
+    const auto ref = detail::parse_uri_reference(target, http_request_target_policy::proxy_preserve_utf8);
+    if (!ref || ref->scheme_.empty() || ref->has_fragment_ || !detail::is_valid_uri_reference_for_scheme(*ref)) {
         return target;
     }
-    // Do not turn a malformed absolute-form into a usable path or "*"
-    // by discarding an invalid authority (RFC 9112 §3.2, RFC 9110 §4.2).
-    const auto remainder = target.substr(scheme_sep + 3U);
-    const auto authority = remainder.substr(0, remainder.find_first_of("/?"));
-    // An empty authority is scheme-dependent (e.g. file:///path).
-    if (!detail::is_valid_uri_authority_for_scheme(scheme, authority)) {
+    const auto& parts = ref->target_;
+    if (parts.path_.empty()) {
+        return project_empty_proxy_path(method, parts.query_suffix_, storage);
+    }
+    // A rootless path cannot be projected verbatim to origin-form. Unlike
+    // redirect resolution, forwarding never removes segments containing %00.
+    if (!parts.path_.starts_with('/') || parts.path_.find("%00") != std::string_view::npos) {
         return target;
     }
-    const auto suffix = remainder.substr(authority.size());
-    if (!suffix.empty() && !detail::parse_uri_path_query(suffix, detail::uri_path_kind::component, http_request_target_policy::proxy_preserve_utf8)) {
-        return target;
-    }
-    return suffix.starts_with('/') ? suffix : project_empty_proxy_path(method, suffix, storage);
+    return target.substr(target.size() - parts.path_.size() - parts.query_suffix_.size());
 }
 
 std::string_view normalize_http_proxy_request_target(const http_request& request, std::string& storage) {

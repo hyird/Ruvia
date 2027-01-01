@@ -1,6 +1,5 @@
 #include "fields/http_sf_parser.h"
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -8,10 +7,10 @@
 #include <string_view>
 #include <utility>
 
+#include "fields/http_field_text.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_field_syntax.h"
-#include "ruvia/utf8.h"
 
 namespace ruvia::detail {
 
@@ -403,15 +402,7 @@ bool http_sf_parser::parse_display_string() noexcept {
     if (!consume('"') || empty()) {
         return false;
     }
-    std::array<char, 4> codepoint{};
-    std::size_t codepoint_size = 0;
-    const auto complete_codepoint = [&] {
-        if (codepoint_size == 0) {
-            return true;
-        }
-        const auto sequence = scan_utf8_sequence({codepoint.data(), codepoint_size}, 0);
-        return sequence.well_formed_ && sequence.length_ == codepoint_size;
-    };
+    http_field_utf8 text;
     const auto read_hex = [&] {
         if (empty()) {
             return -1;
@@ -424,7 +415,7 @@ bool http_sf_parser::parse_display_string() noexcept {
         auto byte = static_cast<unsigned char>(peek());
         advance();
         if (byte == '"') {
-            return complete_codepoint();
+            return text.complete();
         }
         if (byte < 0x20 || byte > 0x7e) {
             return false;
@@ -437,17 +428,8 @@ bool http_sf_parser::parse_display_string() noexcept {
             }
             byte = static_cast<unsigned char>((high << 4) | low);
         }
-        if ((byte & 0xc0U) != 0x80U) {
-            if (!complete_codepoint()) {
-                return false;
-            }
-            codepoint_size = 0;
-        }
-        if (byte >= 0x80) {
-            if (codepoint_size == codepoint.size()) {
-                return false;
-            }
-            codepoint[codepoint_size++] = static_cast<char>(byte);
+        if (!text.accept(byte)) {
+            return false;
         }
     }
     return false;

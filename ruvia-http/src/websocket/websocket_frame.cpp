@@ -17,6 +17,7 @@
 
 #include "ruvia/byte_view.h"
 #include "ruvia/utf8.h"
+#include "websocket/websocket_close.h"
 #include "websocket_mask.h"
 
 #ifdef RUVIA_AVX2_DISPATCH
@@ -45,6 +46,17 @@ tl::expected<websocket_encoded_close_payload, websocket_close_payload_encode_err
     return websocket_encoded_close_payload(code, reason);
 }
 
+namespace {
+
+[[nodiscard]] std::optional<websocket_protocol_failure> close_reason_failure(byte_view payload) noexcept {
+    if (payload.size() > 2 && !is_valid_utf8(as_chars(payload.subspan(2)))) {
+        return websocket_protocol_failure::invalid_payload_data;
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
 std::optional<websocket_protocol_failure> websocket_close_payload_failure(byte_view payload_value) noexcept {
     // A malformed frame is a protocol error (close 1002); an otherwise-valid
     // frame whose reason is not valid UTF-8 is invalid payload data (close
@@ -52,16 +64,10 @@ std::optional<websocket_protocol_failure> websocket_close_payload_failure(byte_v
     if (detail::is_invalid_websocket_control_frame(websocket_frame_kind::close, payload_value.size())) {
         return websocket_protocol_failure::protocol_error;
     }
-    if (payload_value.size() < 2) {
-        return std::nullopt;
-    }
-    if (!websocket_close_code::is_valid_value(detail::read_websocket_uint16(payload_value))) {
+    if (payload_value.size() >= 2 && !websocket_close_code::is_valid_value(detail::read_websocket_uint16(payload_value))) {
         return websocket_protocol_failure::protocol_error;
     }
-    if (!is_valid_utf8(as_chars(payload_value.subspan(2)))) {
-        return websocket_protocol_failure::invalid_payload_data;
-    }
-    return std::nullopt;
+    return close_reason_failure(payload_value);
 }
 
 namespace detail {
@@ -176,18 +182,19 @@ websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer, std
     }
     const auto payload_offset = header_size + mask_bytes;
     const auto total_frame_bytes = payload_offset + static_cast<std::size_t>(length);
-    if (available < total_frame_bytes) {
-        // The optional reason cannot repair an invalid Close status (RFC 6455
-        // §§5.5.1, 7.4). Peek without unmasking a valid prefix twice on retry.
-        if (frame_start->kind() == websocket_frame_kind::close && available >= payload_offset + 2) {
-            auto code = detail::read_websocket_uint16(raw.subspan(payload_offset));
-            if (masked) {
-                code ^= detail::read_websocket_uint16(raw.subspan(header_size));
-            }
-            if (!websocket_close_code::is_valid_value(code)) {
-                return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
-            }
+    // The validated MASK bit identifies the sender (RFC 6455 §5.1). Check
+    // its status before considering the optional reason, even a partial one.
+    if (frame_start->kind() == websocket_frame_kind::close && length != 0 && available >= payload_offset + 2) {
+        auto code = detail::read_websocket_uint16(raw.subspan(payload_offset));
+        if (masked) {
+            code ^= detail::read_websocket_uint16(raw.subspan(header_size));
         }
+        const auto peer = masked ? websocket_protocol_role::client : websocket_protocol_role::server;
+        if (!websocket_close_code::is_valid_value(code) || !detail::can_send_websocket_close_code(peer, code)) {
+            return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
+        }
+    }
+    if (available < total_frame_bytes) {
         return {0, websocket_frame_need_input(total_frame_bytes - available)};
     }
     const auto payload_size = static_cast<std::size_t>(length);
@@ -196,7 +203,7 @@ websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer, std
         mask_websocket_payload(payload_slice, std::span<const std::byte, 4>(raw.data() + header_size, 4));
     }
     if (frame_start->kind() == websocket_frame_kind::close) {
-        if (const auto failure = websocket_close_payload_failure(byte_view(payload_slice))) {
+        if (const auto failure = close_reason_failure(payload_slice)) {
             return {0, websocket_frame_read_failure(*failure)};
         }
     }

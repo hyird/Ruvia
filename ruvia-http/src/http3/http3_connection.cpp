@@ -421,8 +421,11 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
     }
     if (result < 0) {
         impl_->throw_if_no_memory(static_cast<int>(result));
+        // nghttp3 maps oversized literals to H3_INTERNAL_ERROR without
+        // distinguishing encoder instructions from (possibly blocked) fields.
         // A missing QPACK prefix is not a decoded head missing pseudo-fields.
-        if (result == NGHTTP3_ERR_MALFORMED_HTTP_MESSAGING && inspector_error == NGHTTP3_ERR_QPACK_DECOMPRESSION_FAILED) {
+        if ((result == NGHTTP3_ERR_QPACK_HEADER_TOO_LARGE && inspector_error < 0) ||
+            (result == NGHTTP3_ERR_MALFORMED_HTTP_MESSAGING && inspector_error == NGHTTP3_ERR_QPACK_DECOMPRESSION_FAILED)) {
             return impl_->fail(inspector_error);
         }
         // nghttp3 treats every push priority update as an unknown push ID,

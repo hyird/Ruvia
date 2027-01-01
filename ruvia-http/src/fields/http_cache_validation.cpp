@@ -34,9 +34,10 @@ public:
         field_name_(field_name),
         fold_separators_(field_name == "accept" || field_name == "accept-charset" || field_name == "accept-encoding" || field_name == "accept-language") {}
 
-    // An empty line is present. Advance the source iterator, not an index:
-    // a forward-only header range would otherwise restart at every field.
-    [[nodiscard]] bool next_line() noexcept {
+    // An all-empty list is present, but contributes no members when
+    // combined with other lines (RFC 9110 §5.6.1.2, RFC 9111 §4.1).
+    [[nodiscard]] bool next_line(bool first = false) noexcept {
+        bool present = false;
         while (fields_left_ != 0) {
             const auto field = *next_;
             ++next_;
@@ -45,11 +46,18 @@ public:
                 line_ = http_trim_ows(field.value());
                 if (quote_ == quote_mode::none) {
                     parameter_ = parameter_kind::other;
+                    if (fold_separators_) {
+                        skip_empty_members();
+                        if (line_.empty()) {
+                            present = true;
+                            continue;
+                        }
+                    }
                 }
                 return true;
             }
         }
-        return false;
+        return first && present;
     }
 
     // RFC 9111 §4.1: borrow up to the next edit. Only Accept-family
@@ -88,7 +96,7 @@ public:
             } else if (quote_ != quote_mode::none && (parameter_ != parameter_kind::charset || ch < 'A' || ch > 'Z')) {
                 continue;
             } else if (folds_separator(ch)) {
-                if (ch == ';' || line_.size() - size < 3 || line_[size + 1] != ' ' || is_http_ows_char(line_[size + 2])) {
+                if (ch == ';' || line_.size() - size < 3 || line_[size + 1] != ' ' || line_[size + 2] == ',' || is_http_ows_char(line_[size + 2])) {
                     break;
                 }
                 parameter_ = parameter_kind::other;
@@ -148,22 +156,24 @@ public:
         // RFC 9110 §8.3.1: unlike arbitrary media type parameters, charset
         // names are case-insensitive in both token and quoted form.
         parameter_ = parameter_kind::other;
-        if (separator == ';') {
-            if (field_name_ == "accept" && http_ascii_starts_with_ignore_case(line_, "charset=")) {
-                parameter_ = parameter_kind::charset;
-            } else if (http_ascii_starts_with_ignore_case(line_, "q=")) {
-                parameter_ = parameter_kind::weight;
-            }
+        if (separator == ',') {
+            skip_empty_members();
+            return line_.empty() && !next_line() ? "" : ", ";
         }
-        return separator == ',' ? ", " : "; ";
+        if (field_name_ == "accept" && http_ascii_starts_with_ignore_case(line_, "charset=")) {
+            parameter_ = parameter_kind::charset;
+        } else if (http_ascii_starts_with_ignore_case(line_, "q=")) {
+            parameter_ = parameter_kind::weight;
+        }
+        return "; ";
     }
 
     [[nodiscard]] bool matches(vary_header_value_cursor& other) noexcept {
         // A quote can change how subsequent lines normalize. Start scanning
         // at that line even when both sides have exactly the same prefix.
-        for (;;) {
-            const bool present = next_line();
-            if (present != other.next_line()) {
+        for (bool first = true;; first = false) {
+            const bool present = next_line(first);
+            if (present != other.next_line(first)) {
                 return false;
             }
             if (!present) {
@@ -234,6 +244,13 @@ private:
     void skip_ows() noexcept {
         while (!line_.empty() && is_http_ows_char(line_.front())) {
             line_.remove_prefix(1);
+        }
+    }
+
+    void skip_empty_members() noexcept {
+        while (line_.starts_with(',')) {
+            line_.remove_prefix(1);
+            skip_ows();
         }
     }
 
@@ -458,7 +475,7 @@ std::optional<std::string> format_http_vary_cache_key(const http_vary_spec& vary
     auto& key = *result;
     for (const auto& field_name : vary.field_names()) {
         vary_header_value_cursor cursor(request_headers, field_name);
-        if (!cursor.next_line()) {
+        if (!cursor.next_line(true)) {
             key.append(field_name).append(":0\n");
             continue;
         }

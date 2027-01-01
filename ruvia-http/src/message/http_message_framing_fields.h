@@ -126,27 +126,60 @@ private:
     return transfer_coding.has_value() && is_http_transfer_coding(*transfer_coding);
 }
 
-[[nodiscard]] inline bool is_valid_http_te_field_item(std::string_view item, http_field_list_role role) noexcept {
-    const auto first_semicolon = http_find_unquoted_delimiter(item, 0, ';');
-    const auto coding = http_trim_ows(item.substr(0, first_semicolon));
-    if (!is_valid_http_header_name(coding)) {
-        return false;
+// RFC 9110 §§5.2, 5.5, 5.6.4: inside a quoted-string even the comma
+// joining field lines is data. The list walker tracks whether the quote
+// is still open; the grammar can resume at the next line without copying.
+[[nodiscard]] inline bool consume_http_list_quoted_tail(std::string_view& input) noexcept {
+    std::size_t position = 0;
+    unsigned char byte = 0;
+    quoted_text_step step;
+    do {
+        step = read_quoted_text(input, position, byte);
+    } while (step == quoted_text_step::byte);
+    input.remove_prefix(position);
+    return step != quoted_text_step::invalid;
+}
+
+[[nodiscard]] inline bool consume_http_list_parameter_value(std::string_view& input) noexcept {
+    if (input.starts_with('"')) {
+        input.remove_prefix(1);
+        return consume_http_list_quoted_tail(input);
     }
-    if (http_ascii_equals_ignore_case(coding, "trailers")) {
-        return first_semicolon == item.size();
-    }
-    // RFC 9112 section 7.4: a client MUST NOT list chunked in TE. That binds
-    // the sender; a recipient treats it as an always-acceptable coding.
-    if (role == http_field_list_role::sender && !http_is_client_supported_te_transfer_coding(coding)) {
-        return false;
+    const auto size = http_token_prefix_size(input);
+    input.remove_prefix(size);
+    return size != 0;
+}
+
+[[nodiscard]] inline bool is_valid_http_te_field_item(std::string_view item, http_field_list_role role, http1_te_field_state& state, bool continued) noexcept {
+    if (continued) {
+        if (!consume_http_list_quoted_tail(item)) {
+            return false;
+        }
+        item = http_trim_ows(item);
+        if (!item.empty() && !item.starts_with(';')) {
+            return false;
+        }
+    } else {
+        state.quality_seen_ = false;
+        const auto [coding, suffix] = split_http_field_parameters(item);
+        if (!is_valid_http_header_name(coding)) {
+            return false;
+        }
+        if (http_ascii_equals_ignore_case(coding, "trailers")) {
+            return suffix.empty();
+        }
+        // RFC 9112 §7.4: chunked is implicit, never advertised by a sender.
+        if (role == http_field_list_role::sender && !http_is_client_supported_te_transfer_coding(coding)) {
+            return false;
+        }
+        item = suffix;
     }
 
     // Validate transfer-parameter syntax and TE's weight in the same walk.
     // Unlike other parameters, q permits neither BWS around '=' nor a quoted
     // value. Recipients accept extension parameters; clients advertise only
     // the codings they can decode, with an optional weight.
-    bool quality_seen = false;
-    return http_all_parameters(item.substr(first_semicolon), [&quality_seen, role](std::string_view parameter) noexcept {
+    return http_all_parameters(item, [&state, role](std::string_view parameter) noexcept {
         const auto equals = parameter.find('=');
         if (equals == std::string_view::npos) {
             return false;
@@ -154,19 +187,27 @@ private:
         const auto raw_name = parameter.substr(0, equals);
         const auto raw_value = parameter.substr(equals + 1);
         const auto name = http_trim_ows(raw_name);
-        const auto value = http_trim_ows(raw_value);
+        auto value = http_trim_ows(raw_value);
         if (http_ascii_equals_ignore_case(name, "q")) {
-            if (quality_seen || raw_name != name || raw_value != value || !parse_http_quality_value(value)) {
+            if (state.quality_seen_ || raw_name != name || raw_value != value || !parse_http_quality_value(value)) {
                 return false;
             }
-            quality_seen = true;
+            state.quality_seen_ = true;
             return true;
         }
-        return role == http_field_list_role::recipient && is_valid_http_transfer_parameter(parameter);
+        return role == http_field_list_role::recipient && is_valid_http_header_name(name) && consume_http_list_parameter_value(value) && value.empty();
     });
 }
 
-[[nodiscard]] inline bool is_valid_http_te_field_value(std::string_view value, http_field_list_role role) noexcept {
+[[nodiscard]] inline bool is_valid_http_te_field_value(std::string_view value, http_field_list_role role, http1_te_field_state& state) noexcept {
+    if (role == http_field_list_role::recipient) {
+        bool valid = true;
+        visit_http_list_line(value, state.quoted_, [&](std::string_view item, bool continued) noexcept {
+            valid = is_valid_http_te_field_item(item, role, state, continued);
+            return valid;
+        });
+        return valid;
+    }
     // RFC 9112 section 7.4 explicitly permits an empty TE field. It advertises
     // no optional transfer coding; chunked remains implicitly acceptable.
     if (http_trim_ows(value).empty()) {
@@ -174,8 +215,8 @@ private:
     }
 
     // A client generating TE is held to the sender's no-empty-member rule.
-    return http_visit_list_members(value, role, [role](std::string_view item) noexcept {
-        return is_valid_http_te_field_item(item, role) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
+    return http_visit_list_members(value, role, [role, &state](std::string_view item) noexcept {
+        return is_valid_http_te_field_item(item, role, state, false) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
     }) == http_field_list_parse_status::ok;
 }
 

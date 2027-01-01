@@ -189,6 +189,60 @@ template <typename forbidden_name_type>
     return value.empty() || http_visit_token_list(value, http_field_list_role::sender, valid_language_tag) == http_field_list_parse_status::ok;
 }
 
+// RFC 8187 §3.2.1: producers use UTF-8; the optional language is a tag,
+// not a range. Both cases of HEXDIG are legal here (unlike SF strings).
+[[nodiscard]] bool valid_extended_filename(std::string_view value) noexcept {
+    constexpr std::string_view prefix = "UTF-8'";
+    if (!http_ascii_starts_with_ignore_case(value, prefix)) {
+        return false;
+    }
+    value.remove_prefix(prefix.size());
+    const auto end = value.find('\'');
+    if (end == std::string_view::npos || (end != 0 && !valid_language_tag(value.substr(0, end)))) {
+        return false;
+    }
+    http_field_utf8 text;
+    for (auto i = end + 1; i < value.size(); ++i) {
+        auto byte = static_cast<unsigned char>(value[i]);
+        if (byte == '%') {
+            const auto decoded = decode_percent_byte(value, i);
+            if (!decoded) {
+                return false;
+            }
+            byte = *decoded;
+            i += 2;
+        } else if (!is_http_token_char(byte) || byte == '*' || byte == '\'') {
+            return false;
+        }
+        if (!text.accept(byte)) {
+            return false;
+        }
+    }
+    return text.complete();
+}
+
+[[nodiscard]] bool valid_generated_content_disposition(std::string_view value) noexcept {
+    const auto [type, suffix] = split_http_field_parameters(value);
+    if (!is_valid_http_header_name(type)) {
+        return false;
+    }
+    // RFC 6266 §4.1 allows whitespace around '=' but no empty parameters.
+    // Only filename* opts into ext-value; unknown names may end in '*'.
+    http_mime_parameter_names names;
+    return http_all_parameters(suffix, [&names](std::string_view member) noexcept {
+        const auto equals = member.find('=');
+        if (equals == std::string_view::npos) {
+            return false;
+        }
+        const auto name = http_trim_ows(member.substr(0, equals));
+        if (!is_valid_http_header_name(name) || !names.record(name)) {
+            return false;
+        }
+        const auto argument = http_trim_ows(member.substr(equals + 1));
+        return http_ascii_equals_ignore_case(name, "filename*") ? valid_extended_filename(argument) : is_http_token_or_quoted_string(argument);
+    });
+}
+
 [[nodiscard]] bool consume_product(std::string_view& value) noexcept {
     const auto name = http_token_prefix_size(value);
     if (name == 0) {
@@ -568,34 +622,32 @@ enum class cache_argument { flag,
     return kind == http_field_kind::host ? http_field_kind_known_bit(kind) : singleton_request_header_bit(kind);
 }
 
-[[nodiscard]] bool http_expectation_item(std::string_view item) noexcept {
-    item = http_trim_ows(item);
-    const auto name_size = http_token_prefix_size(item);
-    if (name_size == 0) {
-        return false;
+[[nodiscard]] bool http_expectation_item(std::string_view item, bool continued) noexcept {
+    if (continued) {
+        if (!consume_http_list_quoted_tail(item)) {
+            return false;
+        }
+    } else {
+        const auto name_size = http_token_prefix_size(item);
+        if (name_size == 0) {
+            return false;
+        }
+        item.remove_prefix(name_size);
+        if (item.empty()) {
+            return true;
+        }
+        // Only a valued expectation can have parameters (RFC 9110 §10.1.1).
+        if (!item.starts_with('=')) {
+            return false;
+        }
+        item.remove_prefix(1);
+        if (!consume_http_list_parameter_value(item)) {
+            return false;
+        }
     }
-    item.remove_prefix(name_size);
-    if (item.empty()) {
-        return true;
-    }
-    // Only an expectation with a value can have parameters (RFC 9110 §10.1.1).
-    if (item.front() != '=') {
-        return false;
-    }
-    item.remove_prefix(1);
-    return !consume_http_parameter_value(item).empty() && consume_http_parameters(item, [](std::string_view, std::string_view& remaining) noexcept {
-        return !consume_http_parameter_value(remaining).empty();
+    return consume_http_parameters(item, [](std::string_view, std::string_view& remaining) noexcept {
+        return consume_http_list_parameter_value(remaining);
     });
-}
-
-// Recipient-side Expect grammar. Empty list members are ignored, but every
-// non-empty member still has to be a syntactically valid expectation before
-// product policy decides whether unsupported extensions are rejected with 417
-// or ignored.
-[[nodiscard]] bool is_valid_received_http_expect_field_value(std::string_view value) noexcept {
-    return http_visit_list_members(value, http_field_list_role::recipient, [](std::string_view item) noexcept {
-        return http_expectation_item(item) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
-    }) == http_field_list_parse_status::ok;
 }
 
 }  // namespace
@@ -726,7 +778,7 @@ bool is_valid_http_origin_field_value(std::string_view value, http_field_list_ro
     }
 }
 
-bool request_field_state::valid_value(http_field_kind kind, std::string_view value) const noexcept {
+bool request_field_state::valid_value(http_field_kind kind, std::string_view value) noexcept {
     if (negotiation_field(kind)) {
         return application_role_ == http_field_list_role::recipient || valid_generated_negotiation_field(kind, value);
     }
@@ -799,10 +851,10 @@ bool request_field_state::valid_value(http_field_kind kind, std::string_view val
             // The declaration neither frames content nor authorizes actual trailers.
             return role_ == http_field_list_role::recipient || is_valid_http_request_trailer_field_value(value, role_);
         case http_field_kind::te:
-            return framing_ == request_field_framing::binary ? is_valid_binary_http_te_field_value(value, role_) : is_valid_http_te_field_value(value, role_);
+            return framing_ == request_field_framing::binary ? is_valid_binary_http_te_field_value(value, role_) : is_valid_http_te_field_value(value, role_, te_);
         case http_field_kind::expect:
             // Binary field semantics feed the existing 417/ignore policy, not malformed-message rejection.
-            return framing_ == request_field_framing::binary || is_valid_received_http_expect_field_value(value);
+            return framing_ == request_field_framing::binary || expectations_.update_field(value, true);
         case http_field_kind::host:
             return is_valid_host_header(value);
         default:
@@ -908,14 +960,30 @@ bool is_valid_http_request_application_field(std::string_view name, std::string_
 }
 
 void http_request_expectations::update(std::string_view value) noexcept {
-    detail::http_visit_comma_separated_quoted(value, [this](std::string_view member) noexcept {
-        if (http_ascii_equals_ignore_case(member, detail::http_continue_expectation_token)) {
-            flags_ |= continue_flag;
-        } else {
-            flags_ |= unsupported_flag;
+    (void)update_field(value, false);
+}
+
+bool http_request_expectations::update_field(std::string_view value, bool check_syntax) noexcept {
+    bool quoted = (flags_ & quoted_flag) != 0;
+    bool valid = true;
+    detail::visit_http_list_line(value, quoted, [&](std::string_view member, bool continued) noexcept {
+        if (check_syntax && !detail::http_expectation_item(member, continued)) {
+            valid = false;
+            return false;
+        }
+        // A continuation is part of an already observed extension, even
+        // when the whole physical line reads "100-continue".
+        if (!continued) {
+            flags_ |= http_ascii_equals_ignore_case(member, detail::http_continue_expectation_token) ? continue_flag : unsupported_flag;
         }
         return true;
     });
+    if (quoted) {
+        flags_ |= quoted_flag;
+    } else {
+        flags_ &= static_cast<std::uint8_t>(~quoted_flag);
+    }
+    return valid;
 }
 
 std::optional<std::uint64_t> parse_http_content_length(std::string_view field_value) noexcept {
@@ -941,7 +1009,7 @@ bool is_forbidden_trailer_name_in_either_direction(std::string_view name, const 
         return !is_integrity_field(field.kind_) && field.kind_ != http_field_kind::authentication_info && field.kind_ != http_field_kind::proxy_authentication_info &&
             field.kind_ != http_field_kind::x_forwarded_for && field.kind_ != http_field_kind::x_forwarded_proto;
     }
-    return field.use_ != http_header_use::both || http_ascii_equals_ignore_case(name, "Pragma") || http_ascii_equals_ignore_case(name, "Warning") || http_ascii_equals_ignore_case(name, "Content-Disposition");
+    return field.use_ != http_header_use::both || http_ascii_equals_ignore_case(name, "Pragma") || http_ascii_equals_ignore_case(name, "Warning");
 }
 
 }  // namespace
@@ -1119,7 +1187,13 @@ bool valid_response_field_value(const http_field_classification& field, std::str
         case http_field_kind::content_location:
             return role == http_field_list_role::recipient || valid_generated_uri_field(value, uri_field::content_location);
         default:
-            return field.response_bit_ != response_header_location || role == http_field_list_role::recipient || valid_generated_uri_field(value, uri_field::location);
+            if (role == http_field_list_role::recipient) {
+                return true;
+            }
+            if (field.name_ == "content-disposition") {
+                return valid_generated_content_disposition(value);
+            }
+            return field.response_bit_ != response_header_location || valid_generated_uri_field(value, uri_field::location);
     }
 }
 
@@ -1204,6 +1278,12 @@ const http_field_classification* http_unframed_response_sender_validator::valida
             return nullptr;
         }
         content_location_seen_ = true;
+    }
+    if (field.name_ == "content-disposition") {
+        if (content_disposition_seen_) {
+            return nullptr;
+        }
+        content_disposition_seen_ = true;
     }
     if (!lists_.accept(kind, value)) {
         return nullptr;
