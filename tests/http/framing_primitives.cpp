@@ -288,7 +288,7 @@ TEST(RuviaHttpPrimitives, http_framing_syntax_connect_and_alt_svc_primitives) {
         const auto& a = parsed.entries_[i];
         EXPECT_TRUE(a.protocol_id_ == proto && a.host_ == host && a.port_.value() == port && a.max_age_ == ma && a.persist_ == persist);
     }
-    const auto canonical = ruvia::parse_http_alt_svc(R"(p%25%2F=":443", %68%33=":1", h%2f=":2", %aF=":3", h 3=":4", h3=":5"x, h3=":6"; flag, h3=":7"; ma =60; MA=2, h3=":8"; x=bad value, h3=":9";, h3=":10" ; ext="x;y"; ma=60)");
+    const auto canonical = ruvia::parse_http_alt_svc(R"(p%25%2F=":443", %68%33=":1", h%2f=":2", %aF=":3", h 3=":4", h3=":5"x, h3=":6"; flag, h3=":7"; ma =60;; MA=2, h3=":8"; x=bad value, h3=":9";;ma=, h3=":10" ; ext="x;y"; ma=60)");
     ASSERT_EQ(canonical.entries_.size(), 2U);
     EXPECT_EQ(canonical.entries_[0].protocol_id_, "p%25%2F");
     EXPECT_EQ(canonical.entries_[1].port_.value(), 10U);
@@ -342,7 +342,7 @@ TEST(RuviaHttpPrimitives, altsvc_frame_preserves_outer_whitespace_only_on_receip
 }
 
 TEST(RuviaHttpPrimitives, alt_svc_tolerates_extra_spacing_and_escaping_only_on_receipt) {
-    for (const auto value : {"h3 \t= \":443\"; ma=60; persist=1", "h3=\":443\"; ma =\t60; persist=1", "h3=\":443\"; ma=60; persist\t= \"1\"", R"(h3="\:443"; ma=60; persist=1)", R"(h3=":443"; ma="6\0"; persist=1)", R"(h3=":443"; ma=60; persist="\1")", R"(h3=":443"; ma=60; persist=1; ext="a\\b\,c")"}) {
+    for (const auto value : {"h3 \t= \":443\"; ma=60; persist=1", "h3=\":443\"; ma =\t60; persist=1", "h3=\":443\"; ma=60; persist\t= \"1\"", R"(h3=":443"; ma=60; persist=1;)", R"(h3=":443"; ; ma=60;;persist=1)", R"(h3="\:443"; ma=60; persist=1)", R"(h3=":443"; ma="6\0"; persist=1)", R"(h3=":443"; ma=60; persist="\1")", R"(h3=":443"; ma=60; persist=1; ext="a\\b\,c")"}) {
         const auto parsed = ruvia::parse_http_alt_svc(value);
         ASSERT_EQ(parsed.entries_.size(), 1U) << value;
         const auto& entry = parsed.entries_.front();

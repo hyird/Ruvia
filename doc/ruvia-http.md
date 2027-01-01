@@ -5622,7 +5622,7 @@ struct http_alt_svc_list final {
 | `http_alt_svc_default_max_age` | RFC 7838 §3.1 缺省新鲜期：86400 秒（24 小时）。 |
 | `http_alt_svc_entry` | 单条已解析替代服务：`protocol_id_` 保留大小写敏感的线上 ALPN token。解码后须为 1…255 字节；仅 `%` 和非 token 字节必须且只能用大写 `%XX` 编码（RFC 7838 §3、RFC 7301 §3.1）。`host_` 为 RFC 3986 `uri-host`（保留 IPv6 方括号，空字符串表示沿用源站 host）；`port_` 为显式非零端口（`1..65535`）；`max_age_` 为 `ma` 参数秒数（缺省 86400，溢出饱和，允许 `0`）；`persist_` 仅在 `persist=1`（token 或 quoted-string `"1"`）时为 `true`，其余值按 RFC 7838 §3.1 忽略。 |
 | `http_alt_svc_list` | `present_` 标识是否出现至少一条 `Alt-Svc` 字段；`clear_` 标识是否出现大小写敏感的 `"clear"`（使所有替代服务失效并清空 `entries_`，含同一响应中的其他条目）；`entries_` 按服务端优先级（线序）保存全部合法条目，畸形单项或含非法/重复 `ma` 的条目跳过，未知参数忽略。 |
-| `parse_http_alt_svc(field_value)` | 解析单条 `Alt-Svc` 字段值（`present_` 恒为 `true`）；仅分配失败抛 `std::bad_alloc`。两种解析入口都容忍协议名或参数名后的 `=` 两侧有空格或水平制表符；生成时必须紧写，如 `h3=":443"; ma=60`。 |
+| `parse_http_alt_svc(field_value)` | 解析单条 `Alt-Svc` 字段值（`present_` 恒为 `true`）；仅分配失败抛 `std::bad_alloc`。两种解析入口都容忍 `=` 两侧的空格或水平制表符，并忽略连续分号或末尾分号产生的空参数；`ma=` 等缺值参数仍使该条目无效。生成时 `=` 两侧不得留白，每个分号后必须有参数，如 `h3=":443"; ma=60`。 |
 | `parse_http_alt_svc(headers)` | 按线序合并 `Alt-Svc` 字段行（无该字段时 `present_ == false` 且零分配）。跨行引号内的逗号和 `clear` 都是参数数据；只有独立的 `clear` 成员才立即清空 `entries_` 并置 `clear_ = true`。 |
 
 ## 9. 缓存、条件请求、范围、Cookie、CORS 与内容协商

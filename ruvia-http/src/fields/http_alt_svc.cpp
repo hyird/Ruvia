@@ -112,6 +112,10 @@ struct alt_svc_member final {
         }
         member.remove_prefix(1);
         detail::skip_http_ows(member);
+        // Accept empty HTTP parameter slots on input only (RFC 9110 §5.6.6).
+        if (role == http_field_list_role::recipient && (member.empty() || member.front() == ';')) {
+            continue;
+        }
         const auto name = read_name();
         const auto value = detail::consume_http_parameter_value(member);
         if (name.empty() || value.empty()) {
