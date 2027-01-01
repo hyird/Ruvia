@@ -355,7 +355,9 @@ void http3_connection::impl::report_goaway_unprocessed(std::int64_t goaway_id) {
     detail::http_header_descriptor_storage<stream_state*, 64> candidates;
     std::size_t signals = 0;
     streams_.for_each([&](stream_state& stream) {
-        if ((stream.id_ & 3) == 0 && stream.id_ >= goaway_id && stream.message_.head_submitted() && !stream.unprocessed() && !stream.message_.received_any_response_head()) {
+        // A malformed head never reached the application, but its stream
+        // error must not be replaced by a retry signal (RFC 9114 §4.1.2).
+        if ((stream.id_ & 3) == 0 && stream.id_ >= goaway_id && stream.message_.head_submitted() && stream.disposition_ == stream_disposition::normal && !stream.message_.received_any_response_head()) {
             candidates.append(&stream);
             // One unprocessed event, plus a cancellation for each open half.
             signals += 1U + static_cast<std::size_t>(stream.read_open_on_transport()) + static_cast<std::size_t>(stream.write_open_on_transport());
@@ -409,12 +411,14 @@ int http3_connection::impl::stream_close_callback(nghttp3_conn*, std::uint32_t f
     const auto tx = static_cast<http3_error_code>(send_error);
     // Prefer a known failure (RX before TX). An unknown value has no error
     // semantics but carries more diagnostic information than H3_NO_ERROR.
-    auto error = rejection.value_or(http3_error_code::message_error);
-    if (has_rx) {
-        error = rx;
-    }
-    if (has_tx && (!has_rx || rx == http3_error_code::no_error || (effective_http_error(rx) == http3_error_code::no_error && effective_http_error(tx) != http3_error_code::no_error))) {
+    auto error = has_rx ? rx : http3_error_code::no_error;
+    if (has_tx && (error == http3_error_code::no_error || (effective_http_error(error) == http3_error_code::no_error && effective_http_error(tx) != http3_error_code::no_error))) {
         error = tx;
+    }
+    // A transport close without an effective error does not undo a local
+    // HTTP rejection, even when QUIC reports an explicit H3_NO_ERROR.
+    if (rejection && effective_http_error(error) == http3_error_code::no_error) {
+        error = *rejection;
     }
     return callback_guard(self, [&] {
         if (rejected) {

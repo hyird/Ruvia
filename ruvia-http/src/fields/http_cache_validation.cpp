@@ -177,18 +177,18 @@ public:
             // RFC 9110 §§5.6.6, 12.5.1: Accept media ranges can have
             // empty parameter slots. They contribute no constraints.
             if (field_name_ == "accept" && weight_budget_ >= 0) {
-                while (line_.starts_with(';')) {
-                    line_.remove_prefix(1);
-                    detail::skip_http_ows(line_);
-                }
+                skip_parameter_separators(line_);
                 if (line_.empty() || line_.starts_with(',')) {
                     return next_member();
                 }
             }
             const auto name = parameter_name();
             if (http_ascii_equals_ignore_case(name, "q")) {
-                if (std::exchange(weight_budget_, -1) > 0 && line_[1] == '=' && consume_default_weight()) {
-                    return next_member();
+                if (weight_budget_ > 0) {
+                    weight_budget_ = 0;
+                    if (line_[1] == '=' && consume_default_weight()) {
+                        return next_member();
+                    }
                 }
                 parameter_ = parameter_kind::weight;
             } else {
@@ -286,6 +286,13 @@ private:
         return rest.starts_with('=') ? line_.substr(0, length) : std::string_view{};
     }
 
+    static void skip_parameter_separators(std::string_view& rest) noexcept {
+        while (rest.starts_with(';')) {
+            rest.remove_prefix(1);
+            detail::skip_http_ows(rest);
+        }
+    }
+
     // RFC 9110 §12.4.2: the implicit weight is 1. Only omit a single
     // terminal weight; don't turn a repeated or malformed weight into one.
     [[nodiscard]] bool consume_default_weight() noexcept {
@@ -294,7 +301,10 @@ private:
             return false;
         }
         const auto length = http_token_prefix_size(value);
-        const auto rest = http_trim_ows(value.substr(length));
+        auto rest = http_trim_ows(value.substr(length));
+        if (field_name_ == "accept") {
+            skip_parameter_separators(rest);
+        }
         if ((!rest.empty() && !rest.starts_with(',')) || !parse_http_quality_value(value.substr(0, length))) {
             return false;
         }
@@ -310,8 +320,8 @@ private:
         return detail::is_legacy_coding_token(coding) && parameter_ends_here(member.substr(coding.size()));
     }
 
-    // Zero still allows empty media parameter slots, but not a 65th
-    // parameter. A missing member or a prior weight disables both edits.
+    // Zero allows empty slots but prevents eliding a repeated or 65th
+    // parameter. A missing member disables both edits.
     void reset_weight_budget(std::string_view member) noexcept {
         constexpr int media_limit = detail::max_media_parameters;
         const bool accept = field_name_ == "accept";

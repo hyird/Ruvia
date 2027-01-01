@@ -700,6 +700,21 @@ TEST(RuviaHttpPublicApi, vary_accept_ignores_empty_parameter_slots_only_outside_
     EXPECT_FALSE(ruvia::http_vary_requests_match(vary, split, different));
 }
 
+TEST(RuviaHttpPublicApi, vary_accept_ignores_empty_slots_after_weights_without_losing_constraints) {
+    const auto vary = ruvia::parse_http_vary("Accept");
+    const std::array split{http_header_view{"Accept", "text/plain;q=1.00; ;"}, http_header_view{"Accept", "text/html;q=0.5;;profile=Blue; ;, image/png;q=1;;"}};
+    const std::array joined{http_header_view{"Accept", "text/plain, text/html;q=0.50;profile=Blue, image/png"}};
+    EXPECT_TRUE(ruvia::http_vary_requests_match(vary, split, joined));
+    EXPECT_EQ(ruvia::format_http_vary_cache_key(vary, split), ruvia::format_http_vary_cache_key(vary, joined));
+
+    const std::array plain{http_header_view{"Accept", "text/plain"}};
+    for (const auto value : {"text/plain;q=1;;q=1", "text/plain;q=1;;profile=Blue", "text/plain;q=1.0000;;"}) {
+        const std::array other{http_header_view{"Accept", value}};
+        EXPECT_FALSE(ruvia::http_vary_requests_match(vary, plain, other)) << value;
+        EXPECT_NE(ruvia::format_http_vary_cache_key(vary, plain), ruvia::format_http_vary_cache_key(vary, other)) << value;
+    }
+}
+
 TEST(RuviaHttpPublicApi, vary_only_omits_default_weight_within_the_media_parameter_limit) {
     const auto vary = ruvia::parse_http_vary("Accept");
     std::string range = R"(text/plain;profile="a; b, c")";
