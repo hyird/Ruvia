@@ -16,6 +16,7 @@
 #include "ruvia/context.h"
 #include "ruvia/cookie_signing.h"
 #include "ruvia/crypto.h"
+#include "ruvia/detail/http_priority_text.h"
 #include "ruvia/detail/response_header_batch.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_cookie.h"
@@ -502,16 +503,12 @@ void write_cookie(http_response& response, const set_cookie_options& options) {
 }
 
 void write_priority(http_response& response, http_priority_fields fields_value) {
-    std::array<char, 12> value{};
-    const auto encoded = encode_http_priority(value, fields_value);
-    if (!encoded) {
-        throw std::invalid_argument("invalid HTTP priority parameters");
-    }
-    if (*encoded == 0) {
+    const auto value = detail::http_priority_text(fields_value);
+    if (value.empty()) {
         // RFC 9651 §3.2 represents an empty Dictionary by omitting the field.
         response.remove_header("Priority");
     } else {
-        response.header("Priority", std::string_view(value.data(), *encoded));
+        response.header("Priority", value);
     }
 }
 

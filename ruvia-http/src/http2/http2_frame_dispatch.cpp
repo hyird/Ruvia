@@ -538,23 +538,25 @@ void http2_engine::on_priority_update_frame(std::string_view payload) {
         fail_connection(http2_error_code::protocol_error);
         return;
     }
+    const bool idle = !push && id > highest_peer_stream_id_;
+    if (!idle) {
+        // RFC 9218 §7.1: no scheduling work remains after local END_STREAM.
+        const auto* stream = streams_.find(id);
+        if (stream == nullptr || stream->is_aborted() || stream->message_.send_ended()) {
+            return;
+        }
+    }
     const auto parsed = parse_http_priority(payload.substr(4));
     if (!parsed) {
         return;  // A malformed Priority field does not prioritize a stream.
     }
-    if (!push && id > highest_peer_stream_id_) {
+    if (idle) {
         // Rejected HEADERS advance the high-water mark without publishing a head.
         discard_idle_priorities_before(highest_peer_stream_id_ + 1U);
         if (!remember_idle_priority(id, *parsed)) {
             return;
         }
     } else {
-        // A PRIORITY_UPDATE cannot interrupt a field block (RFC 9113 §4.3).
-        // An open stream's snapshot is final; only the event changes priority.
-        const auto* stream = streams_.find(id);
-        if (stream == nullptr || stream->is_aborted() || stream->message_.send_ended()) {
-            return;
-        }
         apply_priority(id, *parsed);
     }
     progress_.mark_stream(id);

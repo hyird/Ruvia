@@ -1,5 +1,4 @@
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -20,6 +19,7 @@
 #include "multiplexed/http_binary_submission.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/detail/http_priority_text.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_multiplexed_stream.h"
@@ -424,12 +424,8 @@ http_submit_status http3_connection::submit_priority_update(http_stream_id strea
     if (impl_->role_ != http_connection_role::client || !impl_->control_streams_bound() || !native_id || (*native_id & 3) != 0) {
         return http_submit_status::invalid_state;
     }
-    std::array<char, 32> encoded{};
-    const auto size = encode_http_priority(encoded, fields);
-    if (!size) {
-        return http_submit_status::invalid_message;
-    }
-    const int result = nghttp3_conn_set_client_stream_priority(impl_->connection_.get(), *native_id, reinterpret_cast<const std::uint8_t*>(encoded.data()), *size);
+    const auto encoded = detail::http_priority_text(fields);
+    const int result = nghttp3_conn_set_client_stream_priority(impl_->connection_.get(), *native_id, reinterpret_cast<const std::uint8_t*>(encoded.data()), encoded.size());
     impl_->throw_if_no_memory(result);
     return impl_->submit_status_from(result);
 }

@@ -122,6 +122,7 @@ ruvia_feature(HTTP
         include/ruvia/http_multipart.h
         include/ruvia/http_multiplexed_stream.h
         include/ruvia/http_observation.h
+        include/ruvia/detail/http_priority_text.h
         include/ruvia/http_priority.h
         include/ruvia/http_protocol.h
         include/ruvia/http_proxy_forwarding.h

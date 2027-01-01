@@ -2,7 +2,6 @@
 // return, and stream lifecycle/query state.
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -15,6 +14,7 @@
 #include "fields/http_advertisement_payload.h"
 #include "http2/http2_engine.h"
 #include "http2/http2_stream_state.h"
+#include "ruvia/detail/http_priority_text.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_frame.h"
 #include "ruvia/http_multiplexed_stream.h"
@@ -240,16 +240,11 @@ http_submit_status http2_connection::submit_priority_update(http_stream_id strea
         if (stream == nullptr || stream->is_aborted() || stream->peer_half_closed()) {
             return http_submit_status::closed;
         }
-    }
-    std::array<char, 32> encoded{};
-    const auto size = encode_http_priority(encoded, fields_value);
-    if (!size) {
-        return http_submit_status::invalid_message;
-    }
-    if (idle_request && !engine.remember_idle_priority(*native_id, fields_value)) {
+    } else if (!engine.remember_idle_priority(*native_id, fields_value)) {
         return http_submit_status::peer_stream_limit_reached;
     }
-    engine.check_nghttp2(nghttp2_submit_priority_update(engine.session_.get(), NGHTTP2_FLAG_NONE, static_cast<std::int32_t>(*native_id), reinterpret_cast<const std::uint8_t*>(encoded.data()), *size));
+    const auto encoded = detail::http_priority_text(fields_value);
+    engine.check_nghttp2(nghttp2_submit_priority_update(engine.session_.get(), NGHTTP2_FLAG_NONE, static_cast<std::int32_t>(*native_id), reinterpret_cast<const std::uint8_t*>(encoded.data()), encoded.size()));
     engine.flush_session();
     return http_submit_status::accepted;
 }
