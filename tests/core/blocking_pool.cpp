@@ -676,27 +676,16 @@ TEST(Ruvia, blocking_pool_timeout_full_worker_stop_nulls_and_ownership) {
         EXPECT_TRUE(abandoned.expired());
     }
     {
-        struct reject_move final {
-            const bool& armed_;
-            explicit reject_move(const bool& a) noexcept :
-                armed_(a) {}
-            reject_move(reject_move&& o) :
-                armed_(o.armed_) {
-                if (armed_) {
-                    throw std::logic_error("moving offload failed");
-                }
-            }
-            int operator()() const noexcept {
-                return 1;
-            }
-        };
         blocking_worker_fixture fix({.thread_count_ = 1, .queue_capacity_ = 1});
         fix.occupy_thread();
-        fix.run_and_join([&](ruvia::worker_ref worker) -> ruvia::task<void> {
-            bool armed = false;
-            auto throwing = ruvia::run_blocking(worker, reject_move(armed));
-            auto full = ruvia::run_blocking(worker, reject_move(armed));
-            armed = true;
+        fix.run_and_join([&fix](ruvia::worker_ref worker) -> ruvia::task<void> {
+            ruvia::function_ref<void()> on_transfer;
+            auto throwing = ruvia::run_blocking(worker, ruvia::test::rejected_offload(on_transfer));
+            auto full = ruvia::run_blocking(worker, ruvia::test::rejected_offload(on_transfer));
+            const auto fail = [] {
+                throw std::logic_error("moving offload failed");
+            };
+            on_transfer = fail;
             EXPECT_THROW((void)co_await std::move(throwing), std::logic_error);
             EXPECT_EQ(fix.pool_.post([] {}), ruvia::post_status::accepted);
             EXPECT_EQ((co_await std::move(full)).status(), ruvia::blocking_status::queue_full);
@@ -845,6 +834,29 @@ TEST(Ruvia, blocking_pool_timeout_full_worker_stop_nulls_and_ownership) {
             ruvia::post_status::accepted);
         EXPECT_TRUE(ran.try_acquire_for(offload_wait));
         borrowed.join();
+    }
+}
+
+TEST(Ruvia, blocking_pool_stop_during_preparation_retires_work_before_resume) {
+    using namespace ruvia::test::blocking_pool_tests;
+    for (const bool joined : {false, true}) {
+        blocking_worker_fixture fix;
+        fix.run_and_join([&fix, joined](ruvia::worker_ref worker) -> ruvia::task<void> {
+            ruvia::stop_source stop;
+            const ruvia::operation_options options{.timeout_ = offload_wait, .stop_token_ = stop.token()};
+            ruvia::function_ref<void()> on_transfer;
+            ruvia::test::rejected_offload work(on_transfer);
+            const std::weak_ptr held = work.capture_;
+            auto operation = joined ? ruvia::run_blocking_joined(worker, std::move(work), options) : ruvia::run_blocking(worker, std::move(work), options);
+            const auto stop_pool = [&fix] {
+                fix.pool_.request_stop();
+            };
+            on_transfer = stop_pool;
+            const auto result = co_await std::move(operation);
+            EXPECT_EQ(result.status(), ruvia::blocking_status::pool_stopped);
+            EXPECT_TRUE(held.expired());
+            stop.request_stop();
+        }(fix.worker_));
     }
 }
 

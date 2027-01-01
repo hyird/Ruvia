@@ -1,7 +1,6 @@
 #pragma once
 
 #include <concepts>
-#include <coroutine>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -18,7 +17,6 @@
 #include "ruvia/task.h"
 #include "ruvia/wait_result.h"
 #include "ruvia/worker_ref.h"
-#include "ruvia/worker_timer.h"
 #include "ruvia/worker_wait.h"
 
 namespace ruvia {
@@ -415,116 +413,13 @@ private:
 namespace detail {
 
 template <worker_oneshot_value t_type>
-class worker_oneshot_state final {
-public:
+struct worker_oneshot_state final : worker_reply {
     using storage_type = std::conditional_t<std::is_void_v<t_type>, std::monostate, t_type>;
 
     explicit worker_oneshot_state(worker_ref worker_value) noexcept :
-        worker_(std::move(worker_value)) {}
+        worker_reply(std::move(worker_value)) {}
 
-    [[nodiscard]] const worker_ref& worker() const noexcept {
-        return worker_;
-    }
-
-    [[nodiscard]] bool expired() const noexcept {
-        const std::lock_guard lock(mutex_);
-        return terminal_.has_value() || !worker_.accepting();
-    }
-
-    void worker_stopping() noexcept {
-        finish(wait_status::worker_stopping);
-    }
-
-    // The sole sender constructs value_ directly before publishing it. Only
-    // a receiver that observed value may access it. Neither cancellation nor
-    // abandonment touches a possibly in-progress construction.
-    bool finish(wait_status status) noexcept {
-        bounded_wait_node<wait_status>* waiter = nullptr;
-        {
-            const std::lock_guard lock(mutex_);
-            if (terminal_) {
-                return false;
-            }
-            waiter = std::exchange(waiter_, nullptr);
-            if (!worker_.accepting()) {
-                status = wait_status::worker_stopping;
-            } else if (status == wait_status::value && waiter) {
-                status = waiter->bounds().ended().value_or(status);
-            }
-            terminal_ = status;
-            if (waiter) {
-                (void)waiter->completion().complete(wait_status(status));
-            }
-        }
-        if (waiter) {
-            waiter->wake();
-        }
-        return status == wait_status::value;
-    }
-
-    struct receive_waiter final {
-        receive_waiter(worker_oneshot_state& state, operation_options options) noexcept :
-            state_(state),
-            wait_(state.worker_, std::move(options)) {}
-
-        receive_waiter(const receive_waiter&) = delete;
-        receive_waiter& operator=(const receive_waiter&) = delete;
-        receive_waiter(receive_waiter&&) = delete;
-        receive_waiter& operator=(receive_waiter&&) = delete;
-        void operator&() const = delete;
-
-        [[nodiscard]] bool await_ready() {
-            wait_.bounds().start("worker_oneshot::receive must run on its bound worker");
-            const std::lock_guard lock(state_.mutex_);
-            return try_complete_locked(true);
-        }
-
-        [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
-            const bool armed = wait_.template arm<receive_waiter, &receive_waiter::on_end>(*this);
-            const std::lock_guard lock(state_.mutex_);
-            if (try_complete_locked(armed)) {
-                return false;
-            }
-            state_.waiter_ = std::addressof(wait_);
-            return wait_.completion().suspend(continuation);
-        }
-
-        [[nodiscard]] wait_status await_resume() noexcept {
-            return wait_.take_value();
-        }
-
-    private:
-        [[nodiscard]] bool try_complete_locked(bool armed) noexcept {
-            if (!state_.terminal_) {
-                if (!armed || !state_.worker_.accepting()) {
-                    state_.terminal_ = wait_status::worker_stopping;
-                } else {
-                    state_.terminal_ = wait_.bounds().ended();
-                }
-            }
-            if (!state_.terminal_) {
-                return false;
-            }
-            (void)wait_.completion().complete(wait_status(*state_.terminal_));
-            return true;
-        }
-
-        void on_end(wait_status status) noexcept {
-            state_.finish(status);
-        }
-
-        worker_oneshot_state& state_;
-        bounded_wait_node<wait_status> wait_;
-    };
-
-    worker_shutdown_registration shutdown_registration_;
     std::optional<storage_type> value_;
-
-private:
-    worker_ref worker_;
-    mutable std::mutex mutex_;
-    bounded_wait_node<wait_status>* waiter_{nullptr};
-    std::optional<wait_status> terminal_;
 };
 
 }  // namespace detail
@@ -666,7 +561,8 @@ private:
     // discarded while a sender holds a temporary strong reference.
     [[nodiscard]] static task<wait_result<t_type>> receive_task(worker_oneshot receiver, operation_options options) {
         auto& state = *receiver.state_;
-        typename detail::worker_oneshot_state<t_type>::receive_waiter waiter(state, std::move(options));
+        detail::worker_reply::receiver waiter(state.worker(), std::move(options), "worker_oneshot::receive must run on its bound worker");
+        waiter.prepare(state);
         const auto status = co_await waiter;
         if (status != wait_status::value) {
             co_return wait_result<t_type>::from_status(status);

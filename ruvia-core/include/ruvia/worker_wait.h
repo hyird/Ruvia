@@ -24,7 +24,6 @@ namespace ruvia {
 namespace detail {
 
 enum class bounded_wait_arm_mode : std::uint8_t {
-    none,
     regular,
     retained_io,
 };
@@ -32,19 +31,11 @@ enum class bounded_wait_arm_mode : std::uint8_t {
 // Shared intrusive completion node, deadline bounds, suspend-race state, and
 // stop registration for one bounded worker wait. Declare as the last member of
 // an awaiter so stop callback teardown completes before any state it touches.
-template <suspend_race_value outcome_type>
 class bounded_wait_node final : private worker_completion_node {
 public:
-    bounded_wait_node(worker_ref worker, operation_options options) noexcept :
-        worker_completion_node{nullptr, &run_completion},
-        bounds_(std::move(worker), std::move(options)) {}
-
+    bounded_wait_node(worker_ref worker, operation_options options) noexcept;
     bounded_wait_node(const bounded_wait_node&) = delete;
     bounded_wait_node& operator=(const bounded_wait_node&) = delete;
-    bounded_wait_node(bounded_wait_node&& other) noexcept :
-        worker_completion_node{nullptr, &run_completion},
-        bounds_(std::move(other.bounds_)) {}
-    bounded_wait_node& operator=(bounded_wait_node&&) = delete;
     void operator&() const = delete;
 
     [[nodiscard]] wait_bounds& bounds() noexcept {
@@ -53,35 +44,16 @@ public:
     [[nodiscard]] const wait_bounds& bounds() const noexcept {
         return bounds_;
     }
-    [[nodiscard]] suspend_race_state<outcome_type>& completion() noexcept {
-        return completion_;
-    }
-    [[nodiscard]] const suspend_race_state<outcome_type>& completion() const noexcept {
+    [[nodiscard]] suspend_race_state<wait_status>& completion() noexcept {
         return completion_;
     }
 
-    void reset_stop() noexcept {
-        stop_registration_.reset();
-    }
-
-    void cancel_deadline() noexcept {
-        bounds_.cancel_deadline();
-    }
-
-    // Pin the bound endpoint before publication: the awakened coroutine may
-    // immediately destroy this node on another thread.
-    void wake() noexcept {
-        const auto worker = bounds_.worker();
-        worker.enqueue_completion_or_terminate(*this);
-    }
+    void wake() noexcept;
 
     // Register before publishing the continuation, never under the domain
     // lock. A stop before linking is observed by the locked admission check.
     template <typename owner_type, void (owner_type::*on_end)(wait_status) noexcept>
     [[nodiscard]] bool arm(owner_type& owner, bounded_wait_arm_mode mode = bounded_wait_arm_mode::regular) {
-        if (mode == bounded_wait_arm_mode::none) {
-            return true;
-        }
         const bool armed = mode == bounded_wait_arm_mode::retained_io
             ? wait_bounds_access::arm_io_deadline<owner_type, on_end>(bounds_, owner)
             : bounds_.template arm_deadline<owner_type, on_end>(owner);
@@ -95,21 +67,82 @@ public:
         return armed;
     }
 
-    [[nodiscard]] outcome_type take_value() noexcept(noexcept(completion_.take_value())) {
-        reset_stop();
-        cancel_deadline();
-        return completion_.take_value();
-    }
+    [[nodiscard]] wait_status take_value() noexcept;
 
 private:
-    static void run_completion(worker_completion_node* node) {
-        static_cast<bounded_wait_node*>(node)->completion_.continuation().resume();
-    }
+    static void run_completion(worker_completion_node* node);
 
     wait_bounds bounds_;
-    suspend_race_state<outcome_type> completion_;
+    suspend_race_state<wait_status> completion_;
     // Last so callback unregistration completes before timer and completion teardown.
     stop_registration stop_registration_;
+};
+
+// One producer and one worker-bound consumer. The producer owns the payload
+// until finish(value) commits it. No payload code runs under the reply lock.
+class worker_reply {
+public:
+    class receiver final {
+    public:
+        receiver(worker_ref worker, operation_options options, const char* affinity_message);
+        receiver(const receiver&) = delete;
+        receiver& operator=(const receiver&) = delete;
+        void operator&() const = delete;
+
+        [[nodiscard]] const wait_bounds& bounds() const noexcept {
+            return wait_.bounds();
+        }
+
+        // Prepare before publishing work. False means a result is already
+        // committed; either way, this receiver must next be awaited.
+        bool prepare(worker_reply& reply);
+        [[nodiscard]] bool await_ready() const noexcept {
+            return pending_ == nullptr;
+        }
+        [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) noexcept;
+        [[nodiscard]] wait_status await_resume() noexcept {
+            return wait_.take_value();
+        }
+
+    private:
+        bool resolve_locked(worker_reply& reply) noexcept;
+
+        worker_reply* pending_{nullptr};
+        bounded_wait_node wait_;
+    };
+
+    worker_reply(const worker_reply&) = delete;
+    worker_reply& operator=(const worker_reply&) = delete;
+
+    [[nodiscard]] const worker_ref& worker() const noexcept {
+        return worker_;
+    }
+    [[nodiscard]] bool expired() const noexcept;
+    bool finish(wait_status status) noexcept;
+    void worker_stopping() noexcept;
+
+    // Unlink only after the derived payload and all reply state have retired.
+    worker_shutdown_registration shutdown_registration_;
+
+protected:
+    explicit worker_reply(worker_ref worker, bounded_wait_arm_mode mode = bounded_wait_arm_mode::regular) noexcept;
+    ~worker_reply() = default;
+
+    // With drain, a successful claim transfers exclusive retirement to the
+    // producer. Only its value or close may complete the wait from then on.
+    [[nodiscard]] bool try_claim(bool drain) noexcept;
+
+private:
+    struct draining final {};
+
+    [[nodiscard]] std::optional<wait_status> ended_locked(const bounded_wait_node* waiter) const noexcept;
+    [[nodiscard]] bounded_wait_node* commit_locked(wait_status status) noexcept;
+    void interrupt(wait_status status) noexcept;
+
+    worker_ref worker_;
+    mutable std::mutex mutex_;
+    bounded_wait_node* waiter_{nullptr};
+    std::variant<bounded_wait_arm_mode, draining, wait_status> state_;
 };
 
 }  // namespace detail
@@ -254,7 +287,7 @@ class bounded_wait_fifo final {
         entry* previous_{nullptr};
         entry* next_{nullptr};
         bool queued_{false};
-        bounded_wait_node<wait_status> wait_;
+        bounded_wait_node wait_;
         stop_registration shutdown_;
     };
 

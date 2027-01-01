@@ -680,8 +680,11 @@ TEST(RuviaCoreChannelTest, OneshotRejectsLateRepliesBeforeResumptionAndDuringCon
     auto committed = owner.worker_.submit(std::move(ready_rx).receive({.stop_token_ = stop.token()})).take_value();
     owner.poll_as_runner();
     EXPECT_TRUE(std::move(ready_tx).send());
+    auto [early_rx, early_tx] = ruvia::make_worker_oneshot<int>(owner.worker_);
+    EXPECT_TRUE(std::move(early_tx).send(42));
     stop.request_stop();
     EXPECT_FALSE(std::move(tx).send());
+    auto early = owner.worker_.submit(std::move(early_rx).receive({.stop_token_ = stop.token()})).take_value();
 
     auto [rx2, tx2] = ruvia::make_worker_oneshot<int>(owner.worker_);
     auto expired = owner.worker_.submit(std::move(rx2).receive({.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::time_point::min())})).take_value();
@@ -698,6 +701,7 @@ TEST(RuviaCoreChannelTest, OneshotRejectsLateRepliesBeforeResumptionAndDuringCon
     owner.stop_and_run();
     EXPECT_EQ(std::move(cancelled).take_value().status(), ruvia::wait_status::cancelled);
     EXPECT_EQ(std::move(committed).take_value().status(), ruvia::wait_status::value);
+    EXPECT_EQ(std::move(early).take_value().take_value(), 42);
     EXPECT_EQ(std::move(expired).take_value().status(), ruvia::wait_status::timed_out);
 }
 

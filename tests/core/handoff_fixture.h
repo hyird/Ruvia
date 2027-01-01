@@ -27,6 +27,7 @@
 #endif
 
 #include "ruvia/asio_bridge.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
 #include "ruvia/worker_ref.h"
@@ -182,6 +183,28 @@ inline void post_on_io_loop(fn_type&& fn, std::size_t capacity = 8) {
     });
     owner.attachment_.run();
 }
+
+// Set the hook after constructing a cold offload to intervene only when the
+// pool takes ownership. A rejected offload must never invoke its callable.
+struct rejected_offload final {
+    explicit rejected_offload(function_ref<void()>& on_transfer) :
+        on_transfer_(on_transfer) {}
+
+    rejected_offload(rejected_offload&& other) :
+        on_transfer_(other.on_transfer_),
+        capture_(std::move(other.capture_)) {
+        if (on_transfer_) {
+            on_transfer_();
+        }
+    }
+
+    void operator()() const {
+        ADD_FAILURE() << "rejected offload was executed";
+    }
+
+    function_ref<void()>& on_transfer_;
+    std::shared_ptr<int> capture_{std::make_shared<int>(42)};
+};
 
 struct destroyed_probe final {
     explicit destroyed_probe(int& destroyed) noexcept :

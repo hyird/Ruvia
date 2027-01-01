@@ -1493,7 +1493,7 @@ ruvia::worker_cancellation_registration registration(worker, stop, cancel);
 
 - **概念与发送结果**：`worker_channel_value<T>` 要求可移动构造的非 cv 对象类型，`worker_oneshot_value<T>` 另允许 `void`。发送状态 `channel_send_status` 为 `sent`、`full`、`closed`、`worker_stopping`、`timed_out` 或 `cancelled`；发送结果 `template <typename T> using channel_send_result = delivery_result<T, channel_send_status, channel_send_status::sent>;`（见 [5.2](#api-delivery-result-h)），被拒时经 `rejected()` / `take_rejected()` 原样退回未交付负载。
 - **有界队列**：`worker_channel<T>(worker, capacity = 64)` 允许多个线程经可复制弱句柄 `worker_channel_sender<T>`（`sender()`）发送，只有绑定的 Worker 消费；移后空态调用 `.worker()` 安全返回空 `worker_ref{}`。`try_send(value)` 与 `sender().try_send(value)` 非阻塞返回 `channel_send_result<T>`；`sender().send(caller, value, options)` 在队列满时于 `caller` 上挂起，返回 `task<channel_send_result<T>>`。接收端提供 `try_receive()`（绑定 Worker）、`receive(options)`（限左值，返回 `task<wait_result<T>>`）、`capacity()`、`size()`、`closed()`、`close()`（保留已排队项待排空）与 `close_and_clear()`（在锁外丢弃已排队项）。任一端停机都会结束相关挂起发送；目标停机后不再接纳新值；已交付的值不因发送方同时取消而撤回。
-- **一次性交付**：`auto [receiver, sender] = make_worker_oneshot<T>(worker)` 产生仅移动的 `worker_oneshot<T>` 与 `worker_oneshot_sender<T>`。发送用 `std::move(sender).send(value)`（`void` 用无参 `send()`；`sender` 另提供 `expired()` 与 `close()`），接收用 `co_await std::move(receiver).receive(options)`，得到 `wait_result<T>`；接收端另提供 `valid()`、`closed()` 与 `close()`（主动拒绝后续交付，移后空态 `.worker()` 返回空 `worker_ref{}`）。接收端已结束则发送返回 `false`；发送端放弃、关闭或构造载荷失败会关闭等待，构造异常原样交还发送方，不能重试。
+- **一次性交付**：`auto [receiver, sender] = make_worker_oneshot<T>(worker)` 产生仅移动的 `worker_oneshot<T>` 与 `worker_oneshot_sender<T>`。发送用 `std::move(sender).send(value)`（`void` 用无参 `send()`；`sender` 另提供 `expired()` 与 `close()`），接收用 `co_await std::move(receiver).receive(options)`，得到 `wait_result<T>`；接收端另提供 `valid()`、`closed()` 与 `close()`（主动拒绝后续交付，移后空态 `.worker()` 返回空 `worker_ref{}`）。接收端已结束则发送返回 `false`；发送成功后，即使接收任务尚未启动，后续取消也不会撤回已交付的值。发送端放弃、关闭或构造载荷失败会关闭等待，构造异常原样交还发送方，不能重试。
 
 <a id="api-process-signal-h"></a>
 ### 7.7 `process_signal.h`
@@ -1675,9 +1675,9 @@ ruvia::task<ruvia::wait_result<std::uintmax_t>> limited_file_size(
 
 - **校验时机切分（调用期同步判空 vs `co_await` 启动期亲和校验）**：全部四个重载在**调用创建冷 `task` 前**同步判空可空可调用对象（`move_only_function`、`function_ref`、`std::function`、函数指针、成员指针），为空时立即同步抛 `std::invalid_argument`（不分配协程帧）；而 `!worker_value.is_current()` 推迟到 **`co_await` 启动返回的 `task` 时**校验，不在目标 Worker 线程启动时在投递 `fn` 前抛 `std::logic_error`。
 - **预判**：启动后依次判定，命中即返回且不投递 `fn`：无池 → `unavailable`；令牌已停止 → `cancelled`；截止期已过 → `timed_out`；Worker 不再接收 → `worker_stopping`。
-- **投递**：池先预留槽位，再把 `fn` 移入队列闭包。准入时队列已满或池已停止，不构造闭包，分别返回 `queue_full` 或 `pool_stopped`。预留后构造失败会释放槽位并传播异常；构造期间池停止则不发布闭包，返回 `pool_stopped`。
+- **投递**：池先预留槽位，再构造闭包、注册截止期、取消与停机通知，全部成功后才将工作交给池线程。准入时队列已满或池已停止，不构造闭包，分别返回 `queue_full` 或 `pool_stopped`。闭包构造或等待注册抛异常（如定时器分配失败）时立即归还预留槽位并传播异常，保证 `fn` 不会执行。准备期间池停止则不发布闭包，返回 `pool_stopped`。
 - **认领前**：池线程与等待端使用相同的停止令牌和绝对截止期，相对期限从任务启动时计。取消、超时或 Worker 停机先发生时，不执行 `fn`，分别返回 `cancelled`、`timed_out` 或 `worker_stopping`。`run_blocking_joined` 在等待 Worker 上销毁未认领的闭包再返回，无须等池线程空闲；队列槽位仍可能保留至出队或池停止。若池先丢弃该项，则销毁闭包后返回 `pool_stopped`。
-- **认领后**：无法中断已开始执行的 `fn`。`run_blocking` 在取消、超时或 Worker 停机后立即停止等待，迟到结果在池线程丢弃。**`run_blocking_joined` 始终等到 `fn` 执行结束且闭包捕获在池线程析构后才返回实际结果**（`completed` 持值或 `failed` 持异常）；定时器分配等等待设施异常也在收尾后才重抛。调用方因此可以安全清理独占文件、缓冲或租约。
+- **认领后**：无法中断已开始执行的 `fn`。`run_blocking` 在取消、超时或 Worker 停机后立即停止等待，迟到结果在池线程丢弃。**`run_blocking_joined` 始终等到 `fn` 执行结束且闭包捕获在池线程析构后才返回实际结果**（`completed` 持值或 `failed` 持异常）。调用方因此可以安全清理独占文件、缓冲或租约。
 - **结果**：从不为拒绝抛出，状态说明发生了什么；`fn` 的异常保存在结果中；结果在接收 Worker 上移动失败时以 `from_error` 返回。用 `std::move(result).take_value()` 把拒绝转为异常并重抛 `fn` 自身的异常。
 - **池来源**：默认重载在任务启动时使用 `worker_ref::blocking_pool()`（见 [`worker_pool_options`](#api-worker-pool-h)）。显式传入 `blocking_pool&` 时，创建冷任务即固定目标，不延长池寿命；通过上述预判后，原池已停止或析构则返回 `pool_stopped`，不改投 Worker 绑定池或同址新池。
 

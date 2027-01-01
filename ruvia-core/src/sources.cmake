@@ -20,6 +20,7 @@ ruvia_feature(CORE
         src/resource/async_event.cpp
         src/resource/async_semaphore.cpp
         src/resource/pool_lease.cpp
+        src/resource/worker_wait.cpp
 
         src/task/task.cpp
         src/task/worker_task.cpp

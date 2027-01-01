@@ -1,21 +1,13 @@
-#include <coroutine>
 #include <exception>
-#include <memory>
-#include <mutex>
 #include <stdexcept>
 #include <string_view>
-#include <type_traits>
-#include <utility>
 #include <variant>
 
 #include "ruvia/blocking_pool.h"
 #include "ruvia/detail/worker_io_timer.h"
-#include "ruvia/move_only_function.h"
-#include "ruvia/operation_options.h"
-#include "ruvia/stop_token.h"
 #include "ruvia/wait_result.h"
 #include "ruvia/worker_ref.h"
-#include "ruvia/worker_wait.h"
+#include "ruvia/worker_timer.h"
 
 namespace ruvia {
 
@@ -56,357 +48,43 @@ blocking_operation_rejected::blocking_operation_rejected(blocking_status status)
 
 namespace detail {
 
-static_assert(!std::is_polymorphic_v<blocking_offload_state_base>);
-static_assert(!std::is_polymorphic_v<blocking_offload_wait_base>);
-
-blocking_offload_state_base::blocking_offload_state_base(worker_ref worker_value, operation_deadline deadline, stop_token stop_token_value, blocking_wait_mode mode, const blocking_offload_ops* ops) noexcept :
-    worker_(std::move(worker_value)),
-    deadline_(deadline),
-    stop_token_(std::move(stop_token_value)),
-    ops_(ops),
-    mode_(mode) {}
-
-blocking_offload_state_base::~blocking_offload_state_base() noexcept = default;
-
-operation_options blocking_offload_state_base::wait_options() const noexcept {
-    return {.timeout_ = deadline_.timeout(), .stop_token_ = stop_token_};
-}
-
-void blocking_offload_state_base::worker_stopping() noexcept {
-    blocking_offload_wait_base* wake = nullptr;
-    {
-        const std::lock_guard lock(mutex_);
-        if (phase_ != blocking_offload_phase::pending &&
-            !(phase_ == blocking_offload_phase::running && mode_ != blocking_wait_mode::join)) {
-            return;
-        }
-        wake = finish_without_payload_locked(blocking_offload_phase::worker_stopping, blocking_status::worker_stopping);
-    }
-    if (wake != nullptr) {
-        wake->wake();
-    }
-}
-
-bool blocking_offload_state_base::try_start() noexcept {
-    blocking_offload_wait_base* wake = nullptr;
-    {
-        const std::lock_guard lock(mutex_);
-        // Execution and pool discard must both claim the callable. A joined
-        // waiter that wins cancellation owns its destruction instead.
-        if (phase_ == blocking_offload_phase::pending && can_publish_locked(wake)) {
-            phase_ = blocking_offload_phase::running;
-            return true;
-        }
-    }
-    if (wake != nullptr) {
-        wake->wake();
-    }
-    if (mode_ != blocking_wait_mode::join) {
-        ops_->retire_(*this);
-    }
-    return false;
-}
-
-bool blocking_offload_state_base::register_shutdown(const std::shared_ptr<blocking_offload_state_base>& state) {
-    return state->worker_.register_shutdown(state, &blocking_offload_state_base::shutdown_registration_);
-}
-
-bool blocking_offload_state_base::begin_publish() noexcept {
-    blocking_offload_wait_base* wake = nullptr;
-    bool can_publish = false;
-    {
-        const std::lock_guard lock(mutex_);
-        can_publish = can_publish_locked(wake);
-    }
-    if (wake != nullptr) {
-        wake->wake();
-    }
-    return can_publish;
-}
-
-bool blocking_offload_state_base::commit_publish() noexcept {
-    blocking_offload_wait_base* wake = nullptr;
-    bool committed = false;
-    {
-        const std::lock_guard lock(mutex_);
-        if (can_publish_locked(wake)) {
-            committed = true;
-            if (waiter_ != nullptr) {
-                phase_ = blocking_offload_phase::consumed;
-                auto* const waiter = std::exchange(waiter_, nullptr);
-                wake = waiter->complete_result(blocking_status::completed) ? waiter : nullptr;
-            } else {
-                phase_ = blocking_offload_phase::ready;
-            }
-        }
-    }
-    if (wake != nullptr) {
-        wake->wake();
-    }
-    return committed;
-}
-
-bool blocking_offload_state_base::worker_accepts_locked() const noexcept {
-    return mode_ == blocking_wait_mode::retained_io || worker_.accepting();
-}
-
-bool blocking_offload_state_base::mandatory_drain_locked() const noexcept {
-    return mode_ == blocking_wait_mode::join && phase_ == blocking_offload_phase::running;
-}
-
-blocking_offload_wait_base* blocking_offload_state_base::finish_without_payload_locked(blocking_offload_phase next_phase, blocking_status outcome) noexcept {
-    phase_ = next_phase;
-    if (auto* const waiter = std::exchange(waiter_, nullptr)) {
-        return waiter->complete_result(outcome) ? waiter : nullptr;
-    }
-    return nullptr;
-}
-
-bool blocking_offload_state_base::can_publish_locked(blocking_offload_wait_base*& wake) noexcept {
-    if (phase_ != blocking_offload_phase::running && phase_ != blocking_offload_phase::pending) {
-        return false;
-    }
-    if (mandatory_drain_locked()) {
-        return true;
-    }
-    if (!worker_accepts_locked()) {
-        wake = finish_without_payload_locked(blocking_offload_phase::worker_stopping, blocking_status::worker_stopping);
-        return false;
-    }
-    if (stop_token_.stop_requested()) {
-        wake = finish_without_payload_locked(blocking_offload_phase::cancelled, blocking_status::cancelled);
-        return false;
-    }
-    if (deadline_.expired()) {
-        wake = finish_without_payload_locked(blocking_offload_phase::timed_out, blocking_status::timed_out);
-        return false;
-    }
-    return true;
-}
-
-blocking_offload_wait_base::blocking_offload_wait_base(std::shared_ptr<blocking_offload_state_base> state_value) noexcept :
-    state_(std::move(state_value)),
-    wait_(state_->worker(), state_->wait_options()) {}
-
-blocking_offload_wait_base::~blocking_offload_wait_base() noexcept = default;
-
-bool blocking_offload_wait_base::teardown_unsettled() noexcept {
-    if (settled_) {
-        return false;
-    }
-    wait_.reset_stop();
-    if (!state_) {
-        return false;
-    }
-    bool discard_payload = false;
-    bool retire_call = false;
-    {
-        const std::lock_guard lock(state_->mutex_);
-        if (wait_.completion().unconsumed_after_suspend()) {
+blocking_status blocking_rejection(wait_status status) noexcept {
+    switch (status) {
+        case wait_status::closed:
+            return blocking_status::pool_stopped;
+        case wait_status::worker_stopping:
+            return blocking_status::worker_stopping;
+        case wait_status::cancelled:
+            return blocking_status::cancelled;
+        case wait_status::timed_out:
+            return blocking_status::timed_out;
+        case wait_status::value:
             std::terminate();
-        }
-        if (state_->waiter_ == this) {
-            state_->waiter_ = nullptr;
-            if (state_->phase_ == blocking_offload_phase::pending) {
-                state_->phase_ = blocking_offload_phase::abandoned;
-            }
-        }
-        retire_call = state_->phase_ == blocking_offload_phase::abandoned;
-        if (const auto ready = wait_.completion().take_ready_before_suspend(); ready && *ready == blocking_status::completed) {
-            discard_payload = true;
-        }
     }
-    if (retire_call) {
-        state_->retire_unclaimed();
-    }
-    wait_.cancel_deadline();
-    settled_ = true;
-    return discard_payload;
+    std::terminate();
 }
 
-bool blocking_offload_wait_base::await_ready() {
-    wait_.bounds().start("blocking work must be awaited on its bound worker");
-    const std::lock_guard lock(state_->mutex_);
-    switch (state_->phase_) {
-        case blocking_offload_phase::ready:
-            state_->phase_ = blocking_offload_phase::consumed;
-            (void)complete_result(blocking_status::completed);
-            return true;
-        case blocking_offload_phase::cancelled:
-            (void)complete_result(blocking_status::cancelled);
-            return true;
-        case blocking_offload_phase::timed_out:
-            (void)complete_result(blocking_status::timed_out);
-            return true;
-        case blocking_offload_phase::worker_stopping:
-            (void)complete_result(blocking_status::worker_stopping);
-            return true;
-        case blocking_offload_phase::consumed:
-        case blocking_offload_phase::abandoned:
-            std::terminate();
-        case blocking_offload_phase::pending:
-        case blocking_offload_phase::running:
-            break;
-    }
-    const bool mandatory_drain = state_->mandatory_drain_locked();
-    if (!mandatory_drain) {
-        if (const auto ended = wait_.bounds().ended()) {
-            const auto status = *ended == wait_status::cancelled ? blocking_status::cancelled : blocking_status::timed_out;
-            const auto phase = *ended == wait_status::cancelled ? blocking_offload_phase::cancelled : blocking_offload_phase::timed_out;
-            state_->phase_ = phase;
-            (void)complete_result(status);
-            return true;
-        }
-    }
-    arm_bounds_ = !mandatory_drain;
-    state_->waiter_ = this;
-    return false;
-}
-
-bool blocking_offload_wait_base::await_suspend(std::coroutine_handle<> continuation) {
-    const auto arm_mode = !arm_bounds_
-        ? bounded_wait_arm_mode::none
-        : (state_->mode_ == blocking_wait_mode::retained_io ? bounded_wait_arm_mode::retained_io : bounded_wait_arm_mode::regular);
-    bool armed;
-    try {
-        armed = wait_.arm<blocking_offload_wait_base, &blocking_offload_wait_base::on_end>(*this, arm_mode);
-    } catch (...) {
-        auto failure = std::current_exception();
-        const std::lock_guard lock(state_->mutex_);
-        if (state_->mode_ == blocking_wait_mode::join && state_->phase_ != blocking_offload_phase::pending) {
-            // Already claimed by a pool thread: transition this waiter
-            // into mandatory-drain mode and rethrow after drain finishes.
-            infra_failure_ = std::move(failure);
-            return wait_.completion().suspend(continuation);
-        }
-        if (state_->waiter_ == this) {
-            state_->waiter_ = nullptr;
-            state_->phase_ = blocking_offload_phase::abandoned;
-            throw;
-        }
-        return wait_.completion().suspend(continuation);
-    }
-    const std::lock_guard lock(state_->mutex_);
-    if (!armed && state_->waiter_ == this && !state_->mandatory_drain_locked()) {
-        state_->waiter_ = nullptr;
-        state_->phase_ = blocking_offload_phase::worker_stopping;
-        (void)complete_result(blocking_status::worker_stopping);
-    }
-    return wait_.completion().suspend(continuation);
-}
-
-blocking_status blocking_offload_wait_base::prepare_resume() {
-    const auto outcome = wait_.take_value();
-    if (outcome != blocking_status::completed) {
-        state_->retire_unclaimed();
-        settled_ = true;
-        if (infra_failure_) {
-            std::rethrow_exception(infra_failure_);
-        }
-    }
-    return outcome;
-}
-
-void blocking_offload_wait_base::rethrow_infra_failure() {
-    settled_ = true;
-    std::rethrow_exception(infra_failure_);
-}
-
-bool blocking_offload_wait_base::complete_result(blocking_status status) noexcept {
-    return wait_.completion().complete(std::move(status));
-}
-
-void blocking_offload_wait_base::wake() noexcept {
-    wait_.wake();
-}
-
-void blocking_offload_wait_base::on_end(wait_status status) noexcept {
-    blocking_offload_wait_base* wake_target = nullptr;
-    {
-        const std::lock_guard lock(state_->mutex_);
-        if (state_->waiter_ != this || state_->mandatory_drain_locked()) {
-            return;
-        }
-        const auto outcome = status == wait_status::cancelled
-            ? blocking_status::cancelled
-            : (status == wait_status::timed_out ? blocking_status::timed_out : blocking_status::worker_stopping);
-        const auto next_phase = status == wait_status::cancelled
-            ? blocking_offload_phase::cancelled
-            : (status == wait_status::timed_out ? blocking_offload_phase::timed_out : blocking_offload_phase::worker_stopping);
-        wake_target = state_->finish_without_payload_locked(next_phase, outcome);
-    }
-    if (wake_target != nullptr) {
-        wake_target->wake();
-    }
-}
-
-blocking_admission_result prepare_blocking_admission(const worker_ref& worker_value, operation_options& options, const blocking_target& target, blocking_state_factory make_state) {
+blocking_destination select_blocking_pool(const wait_bounds& bounds, const blocking_target& target) {
+    const auto& worker = bounds.worker();
     const auto* ordinary = std::get_if<blocking_pool_target>(&target);
     const auto* explicit_pool = ordinary && ordinary->explicit_pool_ ? &*ordinary->explicit_pool_ : nullptr;
-    const operation_deadline deadline(options.timeout_);
-
-    // Every outcome the wait would decide without the callable is decided
-    // first, so a misplaced, cancelled, or expired call never occupies a pool
-    // thread or queue slot for a result nobody receives.
-    if (!worker_value.is_current()) {
-        throw std::logic_error("blocking work must be awaited on its bound worker");
-    }
-    // Only an omitted pool selects the worker's pool. Expiry is a stopped
-    // explicit destination, not permission to post elsewhere.
-    auto* const bound_pool = explicit_pool ? nullptr : worker_value.blocking_pool();
+    // An expired explicit destination never falls back to the bound pool.
+    auto* const bound_pool = explicit_pool ? nullptr : worker.blocking_pool();
     if (!explicit_pool && bound_pool == nullptr) {
         return blocking_status::unavailable;
     }
-    if (options.stop_token_.stop_requested()) {
-        return blocking_status::cancelled;
+    if (const auto ended = bounds.ended()) {
+        return blocking_rejection(*ended);
     }
-    if (deadline.expired()) {
-        return blocking_status::timed_out;
+    const bool admitted = ordinary ? worker.accepting() : wait_bounds_access::has_deadline(bounds) && std::get<retained_io_token>(target).available_for(worker);
+    if (!admitted) {
+        return blocking_status::worker_stopping;
     }
-    blocking_wait_mode mode;
-    if (ordinary) {
-        if (!worker_value.accepting()) {
-            return blocking_status::worker_stopping;
-        }
-        mode = ordinary->join_started_ ? blocking_wait_mode::join : blocking_wait_mode::detach;
-    } else {
-        if (!deadline.deadline() || !std::get<retained_io_token>(target).available_for(worker_value)) {
-            return blocking_status::worker_stopping;
-        }
-        mode = blocking_wait_mode::retained_io;
-    }
-
     auto pool = explicit_pool ? explicit_pool->lock() : blocking_pool_access::state(*bound_pool);
     if (!pool) {
         return blocking_status::pool_stopped;
     }
-
-    // Reserve pool capacity before allocating exchange/shutdown state so a
-    // saturated or stopped pool pays zero heap allocations or hook locks.
-    std::shared_ptr<blocking_offload_state_base> state;
-    bool worker_stopped_during_admission = false;
-    auto prepare = [&worker_value, deadline, &options, mode, make_state, &state, &worker_stopped_during_admission]() -> move_only_function<void()> {
-        auto candidate = make_state(worker_value, deadline, std::move(options.stop_token_), mode);
-        if (mode != blocking_wait_mode::retained_io && !blocking_offload_state_base::register_shutdown(candidate)) {
-            worker_stopped_during_admission = true;
-            return {};
-        }
-        state = candidate;
-        return function_access::make<void(), blocking_job>(std::move(candidate));
-    };
-    const auto posted = blocking_pool_access::post_factory(std::move(pool), prepare);
-    if (worker_stopped_during_admission) {
-        return blocking_status::worker_stopping;
-    }
-    if (posted != post_status::accepted) {
-        // The pool can stop after reserving but before publishing this job.
-        // Its discard has returned, and no waiter will be constructed.
-        if (state) {
-            state->retire_unclaimed();
-        }
-        return posted == post_status::queue_full ? blocking_status::queue_full : blocking_status::pool_stopped;
-    }
-    return state;
+    return pool;
 }
 
 }  // namespace detail

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <memory>
 #include <new>
+#include <semaphore>
 #include <stdexcept>
 #include <utility>
 
@@ -12,6 +13,7 @@
 #include "handoff_fixture.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/async_semaphore.h"
+#include "ruvia/blocking_pool.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/operation_options.h"
@@ -236,6 +238,35 @@ task<void> verify_fifo_registration_failure(const worker_ref& worker) {
     EXPECT_TRUE(gate.try_acquire());
 }
 
+task<void> verify_blocking_registration_failure(const worker_ref& worker, blocking_pool& pool) {
+    for (const bool joined : {false, true}) {
+        stop_source stop;
+        const operation_options options{.timeout_ = std::chrono::seconds(2), .stop_token_ = stop.token()};
+        function_ref<void()> on_transfer;
+        rejected_offload work(on_transfer);
+        const std::weak_ptr held = work.capture_;
+        auto operation = joined ? run_blocking_joined(pool, worker, std::move(work), options) : run_blocking(pool, worker, std::move(work), options);
+        // Fail timer setup, not the preceding allocation of the shared state.
+        const auto inject = [] {
+            fail_allocation = true;
+        };
+        on_transfer = inject;
+        bool failed = false;
+        try {
+            (void)co_await std::move(operation);
+        } catch (const std::bad_alloc&) {
+            failed = true;
+        }
+        fail_allocation = false;
+        EXPECT_TRUE(failed);
+        EXPECT_TRUE(held.expired());
+        stop.request_stop();
+    }
+    // The sole thread is still occupied. A published but abandoned job would
+    // keep the only queue slot and prevent this independent admission.
+    EXPECT_EQ(pool.post([] {}), post_status::accepted);
+}
+
 task<void> with_pending_timer(const worker_ref& worker, task<void> exercise) {
     // Occupy the timer heap's one pre-reserved entry. Arming the next timed
     // wait must allocate even if Asio's native timer initiation does not.
@@ -289,4 +320,21 @@ TEST(Ruvia, queued_admission_survives_allocation_pressure_and_rolls_back_failed_
 
 TEST(Ruvia, pool_lease_does_not_publish_before_timer_registration_succeeds) {
     ruvia::test::scoped_spawn_allocation_tests::run_registration_failure_test(ruvia::test::scoped_spawn_allocation_tests::verify_lease_registration_failure);
+}
+
+TEST(Ruvia, blocking_pool_releases_reservation_before_propagating_timer_failure) {
+    using namespace ruvia::test::scoped_spawn_allocation_tests;
+    std::binary_semaphore started{0}, release{0};
+    ruvia::blocking_pool pool({.thread_count_ = 1, .queue_capacity_ = 1});
+    ASSERT_EQ(pool.post([&started, &release] {
+        started.release();
+        EXPECT_TRUE(release.try_acquire_for(std::chrono::seconds(10)));
+    }),
+        ruvia::post_status::accepted);
+    ASSERT_TRUE(started.try_acquire_for(std::chrono::seconds(5)));
+    ruvia::test::run_on_io_loop([&pool](const ruvia::worker_ref& worker) {
+        return with_pending_timer(worker, verify_blocking_registration_failure(worker, pool));
+    }, 1);
+    release.release();
+    pool.join();
 }

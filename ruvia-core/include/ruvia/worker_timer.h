@@ -175,6 +175,10 @@ private:
 namespace detail {
 
 struct wait_bounds_access final {
+    [[nodiscard]] static bool has_deadline(const wait_bounds& bounds) noexcept {
+        return bounds.deadline_.deadline().has_value();
+    }
+
     template <typename owner_type, void (owner_type::*end)(wait_status) noexcept>
     [[nodiscard]] static bool arm_io_deadline(wait_bounds& bounds, owner_type& owner) {
         return bounds.arm_deadline(std::addressof(owner), [](void* target, wait_status status) noexcept {
