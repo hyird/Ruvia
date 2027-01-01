@@ -1757,7 +1757,7 @@ ruvia::task<void> echo(ruvia::upgraded_context&, ruvia::websocket& ws) {
 - **优雅关闭**：`close()` 只占写通道，可与挂起的 `read()` 并发——对端应答后该读取返回 `std::nullopt`（`local_close`），关闭握手超时则返回 `std::nullopt`（`timeout`）且 `close()` 返回 `tl::unexpected(std::make_error_code(std::errc::timed_out))`；无挂起读取时 `close()` 自己读到对端 Close，期间启动的 `read()` 抛 `std::logic_error`。
 - **单会话接收限额**：`max_message_bytes_` 只能收紧 `server_config::max_websocket_message_bytes_`；帧声明、分片累计与解压后增长都受限，超限发送 Close `1009`、记为 `message_too_large`。
 - **入站预算**：服务端读缓冲、分片重组与解压输出计入 `server_config::max_inbound_buffer_bytes_per_connection_` / `_per_worker_`。
-- **分片发送**：`begin_text()` / `begin_binary()` 返回 `websocket_message_writer`，适合按外部带宽预算发送大消息。
+- **分片发送**：`begin_text()` / `begin_binary()` 返回 `websocket_message_writer`，适合按外部带宽预算发送大消息。`finish()` 消耗写入器；丢弃任务、取消或发送失败时中止会话，防止下一条消息被当成续帧（[RFC 6455 §5.4](https://www.rfc-editor.org/rfc/rfc6455.html#section-5.4)）。关闭握手开始或会话结束后，提交新帧返回 `std::errc::not_connected`，不计为发送成功。
 - **计数口径**：`bytes_received()` / `bytes_sent()` 为 RFC 6455 帧线上字节（帧头、掩码键、负载，`permessage-deflate` 后），不含 HTTP 升级握手与 HTTP/2、HTTP/3 承载帧。
 - 服务端会话在处理器退出后失效。移走后的源对象报告未连接，元数据为空、计数归零，`abort()` 无操作，取 Worker 或操作会话抛 `std::logic_error`。非空会话在其他 Worker 上调用 `noexcept` 观察器导致 `std::terminate()`。见[实时会话示例](../examples/realtime_tunnels.cpp)。
 
@@ -3048,8 +3048,8 @@ if (const auto bearer = ruvia::extract_bearer_token(authorization)) {
 - **范围**：仅缓冲响应路由（含 404/405/501/`OPTIONS` 兜底）；流式/SSE/WebSocket 路由请改用真实回环服务器测试。测试需要访问出站 HTTP、数据库或 Redis 时，可在 `app.worker()` 上构造独立的 `http_client` / `db_client` / `redis_client` 并经 `.install(ruvia::bind_client(client, alias))`（或专用 `.install(ruvia::bind_http_client(...))` / `.install(ruvia::bind_db(...))` / `.install(ruvia::bind_redis(...))`）借入 `test_app`。
 - **隔离环境变量**：`test_app` 默认持空 `ruvia::env{}`，与宿主机环境变量隔离，按需经 `set_env(...)` 注入测试配置。
 - **配置时机**：首次 `dispatch()` 按 `(host, worker, Controller)` 实例化控制器并封存路由表，此前配置调用顺序任意；首次 `dispatch()` 后再配置抛 `std::logic_error`。`routes(fn)` 回调内只能通过传入的 `routes&` 声明路由；重入同一 `test_app` 的配置或 `dispatch()` 抛 `std::logic_error`。回调抛出时本批声明作废，宿主仍可配置。
-- **启动失败**：首次 `dispatch()` 启动失败时，先逆序销毁已构造的 Worker 状态、中间件和控制器实例，再把异常交给调用方。后续 `dispatch()` 重抛原异常，不重试启动。
-- **线程**：非线程安全；由一个线程驱动，如同它所代表的单线程 worker。
+- **启动失败**：首次 `dispatch()` 启动失败时，先逆序销毁已构造的 Worker 状态、中间件和控制器实例，停止并等待自有 Worker 和阻塞池退出，再把异常交给调用方。借用的 Worker 不受影响。后续 `dispatch()` 重抛原异常，不重试启动。
+- **线程**：非线程安全；由一个非 Worker 线程驱动。`dispatch()` 需要同步等待，在 Worker 上调用会在封存配置或投递请求前抛 `std::logic_error`。
 - **隔离**：同一进程内各 `test_app` 的路由集合互不影响；重复注册冲突路由时首次 `dispatch()` 失败，消息为 `duplicate route registration`。`application` 也同样只服务自身 `.routes(...)` 显式装配的路由。
 - **连接 ID**：`test_app` 请求没有传输连接，`c.transport().connection().connection_id()` 为 0，本端为空、端口为 0。
 
@@ -3438,7 +3438,7 @@ PostgreSQL 的 ISO `DATE` 在 `civil_date` 可表示的年份内返回原生日�
 转换为 `decimal` 时，合法 NUMERIC 超出精度或标度范围报告 `out_of_range`；`NaN` 和不符合十进制语法的文本仍报告 `invalid_format`。
 
 - `try_get` 对越界、缺列、NULL 返回空，重名抛 `std::invalid_argument`，转换失败抛 `conversion_error`。`get_or` 只为空值回退，返回视图时还要保持回退源存活。
-- `query_stream()` 即使零行也提供列名，直到流销毁。行借用到下一次 `read()` 或 `close()`；单次读期限含 EOF 与尾部排空。可重复关闭，使用独立期限。移动构造不打断在途读取，未读完析构先断开再还槽。
+- `query_stream()` 即使零行也提供列名，直到流销毁。行借用到下一次 `read()` 或 `close()`；单次读期限含 EOF 与尾部排空。即使首行已缓冲或无需等待网络，活动流的 `read()` / `close()` 也遵守绝对截止时间，超时结束流并淘汰连接。可重复关闭，使用独立期限。移动构造不打断在途读取，未读完析构先断开再还槽。
 
 #### SQL 校验与缓存读
 
@@ -4262,7 +4262,7 @@ co_await client.shutdown();
 - **结果为 `void`**：执行器与乐观锁事务返回 `task<void>`，`OK` / `PONG` 以外的状态回复抛 `redis_error(command_failed)`。
 - **类型化解码失败**：错误回复抛 `redis_error(command_failed)`；种类或形状不符、字符串数组中出现 nil、布尔回复不是 `0`/`1` 抛 `redis_error(protocol_error)`。允许缺失值的命令以 `std::optional` 表示 nil。
 
-- 多键、多成员和字段列表不能为空，传可变参数或具名容器转 `span`，不接受 `mget({...})` 等花括号列表。临时字符串在返回前复制。`mset` / `hset` 奇数个配对参数编译失败；`MGET`、`HMGET` 保持输入位置，缺项为空。
+- 多键、多成员和字段列表不能为空，传可变参数或具名容器转 `span`，不接受 `mget({...})` 等花括号列表。临时字符串在返回前复制。`mset` / `hset` 奇数个配对参数编译失败；`MGET`、`HMGET` 保持输入位置，缺项为空。`MGET`、`HMGET` 和 `SCRIPT EXISTS` 的类型化解码要求每个参数（含重复项）各对应一个有序回复元素，数量不符抛 `redis_error(protocol_error)`。
 - `expire` / `pexpire` 要求正时长，分别向上取整至秒 / 毫秒，`expire_at` 用毫秒绝对时间。`redis_incr_with_expire` 仅在无有效过期时间时设 TTL，返回精确有符号 64 位整数。`ZADD` 拒绝 NaN，无穷编码为 `+inf` / `-inf`，`ZCOUNT` 用闭区间。
 
 #### 批量执行与 WATCH
@@ -4286,7 +4286,7 @@ WATCH 回调正常返回且未显式提交或丢弃时自动提交。WATCH 冲�
 #### 阻塞、过期与游标
 
 - 有限阻塞时长必须为正，小数毫秒向上取整，超范围饱和；发送上限为 `INT64_MAX / 2` 毫秒。`redis_positive_count` 在窄化前拒绝零、负数和越界。消费组默认进入待确认列表，须 `XACK`；`NOACK` 不登记。
-- `SET` 可按键是否存在选择 `NX` / `XX`，正时长用 `PX` 向上取整至毫秒，`KEEPTTL` 保留过期时间。仅要求返回旧值时 `previous()` 才可能有值；不存在与空串不同。TTL 的 -2、-1 分别表示键不存在和永久有效，`ttl` / `pttl` 精度为秒 / 毫秒。
+- `SET` 可按键是否存在选择 `NX` / `XX`，正时长用 `PX` 向上取整至毫秒，`KEEPTTL` 保留过期时间。仅要求返回旧值时 `previous()` 才可能有值；不存在与空串不同。不要求旧值时，只有条件写入允许返回 nil；要求旧值时，回复必须是批量字符串或 nil，不能把状态 `OK` 当成旧值。TTL 的 -2、-1 分别表示键不存在和永久有效，`ttl` / `pttl` 精度为秒 / 毫秒。
 - SCAN 从游标 0 开始，空页不代表结束，按 `next_cursor()` 续扫。`COUNT` 仅是提示；`match_ = ""` 只匹配空名，清除过滤用 `std::nullopt`。
 
 ```cpp
