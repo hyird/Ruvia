@@ -98,10 +98,13 @@ void stamp_lifecycle_columns(db_query& query, const db_entity_runtime_meta& meta
 // rows that left a column unset; every auto-updated column must be set in all
 // rows or in none.
 template <typename e_type>
-void require_uniform_set_columns(std::span<const e_type> entities, std::span<const db_assignment> overridden) {
+void require_uniform_set_columns(std::span<const e_type> entities, std::span<const db_updates::entry> overridden) {
+    if (has_excluded_update(overridden)) {
+        return;
+    }
     for_each_descriptor<db_model_columns_t<e_type>>([&]<typename c_type, std::size_t> {
         if constexpr (is_conflict_updatable_db_column<c_type>()) {
-            if (std::ranges::any_of(overridden, [](const db_assignment& item) {
+            if (std::ranges::any_of(overridden, [](const auto& item) {
                 return item.column_ == c_type::sql_name.view();
             })) {
                 return;
@@ -110,7 +113,7 @@ void require_uniform_set_columns(std::span<const e_type> entities, std::span<con
                 return entity.template has_value<c_type::name>() || entity.template is_null<c_type::name>();
             }));
             if (set_count != 0 && set_count != entities.size()) {
-                throw std::invalid_argument("bulk upsert requires identical set columns or explicit update_columns");
+                throw std::invalid_argument("bulk upsert requires identical set columns or explicit excluded updates");
             }
         }
     });
@@ -295,11 +298,9 @@ struct db_selected_projection final {
 db_selected_projection apply_projection(db_query& query, std::span<const db_selection> selection, std::string_view qualifier, bool returning = false, std::string_view root_table = {}, const db_selected_projection* previous = nullptr);
 [[nodiscard]] std::string format_truncate_table(std::string_view table, db_driver driver);
 
-void apply_entity_upsert(db_query& query, std::span<const db_column_info> entity_columns, std::span<db_assignment> updates, std::span<const std::string_view> inserted_columns, const db_conflict_options& options, db_driver driver, std::string_view table, std::string_view qualifier, std::string_view update_date, std::string_view version);
-
 template <typename entity_type>
 void apply_entity_upsert(db_query& query, std::span<const std::string_view> inserted_columns, const db_conflict_options& options, db_driver driver, std::string_view qualifier) {
-    std::array<db_assignment, std::tuple_size_v<db_model_columns_t<entity_type>>> updates{};
+    std::array<db_updates::entry, std::tuple_size_v<db_model_columns_t<entity_type>>> updates{};
     apply_entity_upsert(query, db_entity_columns<entity_type>, updates, inserted_columns, options, driver, db_table_name<entity_type>(), qualifier, update_date_column<entity_type>(), version_column<entity_type>());
 }
 
@@ -1125,10 +1126,10 @@ private:
     db_query upsert_query(std::span<const entity_type> entities, const db_conflict_options& options) const {
         auto inserted = insert_query(entities);
         if (entities.size() > 1) {
-            if (const auto* action = std::get_if<db_do_update>(&options); action && action->update_.update_columns_.empty()) {
-                detail::require_uniform_set_columns<entity_type>(entities, action->update_.update_set_.view());
-            } else if (const auto* any = std::get_if<db_any_unique_key>(&options); any && any->update_columns_.empty()) {
-                detail::require_uniform_set_columns<entity_type>(entities, any->update_set_.view());
+            if (const auto* action = std::get_if<db_do_update>(&options)) {
+                detail::require_uniform_set_columns<entity_type>(entities, action->update_.updates_.view());
+            } else if (const auto* any = std::get_if<db_any_unique_key>(&options)) {
+                detail::require_uniform_set_columns<entity_type>(entities, any->updates_.view());
             }
         }
         detail::apply_entity_upsert<entity_type>(inserted.query_, inserted.columns(), options, runner_.query_driver(), db_table_name<entity_type>());

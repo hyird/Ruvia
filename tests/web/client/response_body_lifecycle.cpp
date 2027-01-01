@@ -427,13 +427,13 @@ TEST(Ruvia, http_client_heads_utf8_connect_error_and_incomplete_shutdown_error) 
     run_with_head_peer({http_ok("large-head", true), http_ok("small-head", true)}, [](ruvia::http_client& client) -> ruvia::task<void> {
         const std::string large_value(20 * 1024, 'v');
         const std::array large_hdr{ruvia::http_header_view{"X-Large", large_value}};
-        auto large = unwrap_client(co_await client.executor().get("/large").append_headers(large_hdr).send());
+        auto large = unwrap_client(co_await client.executor().get("/large").headers(large_hdr).send());
         EXPECT_EQ(response_text(unwrap_client(co_await large.bytes())), "large-head");
         auto small = unwrap_client(co_await client.executor().get("/small").send());
         EXPECT_EQ(response_text(unwrap_client(co_await small.bytes())), "small-head");
         const std::string oversized(ruvia::max_http_header_bytes + 2048, 'o');
         const std::array over_hdr{ruvia::http_header_view{"X-Over", oversized}};
-        EXPECT_EQ(co_await client_error_code(client.executor().get("/over").append_headers(over_hdr).send()), ruvia::make_error_code(ruvia::http_client_errc::invalid_request));
+        EXPECT_EQ(co_await client_error_code(client.executor().get("/over").headers(over_hdr).send()), ruvia::make_error_code(ruvia::http_client_errc::invalid_request));
     });
 
     // 2. Connect failure error message is valid UTF-8.

@@ -517,7 +517,7 @@ ruvia::task<void> run_representation_policy_and_rate_limit(asio::io_context& io,
         std::string label_{"router-owned"};
     } tag;
     ruvia::router routes(worker), def_routes(worker);
-    const ruvia::http_cors_policy_options open_cors{.allow_any_origin_ = true, .reflect_request_headers_ = true};
+    const ruvia::http_cors_policy_options open_cors{.allowed_origins_ = ruvia::cors_origins{}.any(), .allowed_headers_ = ruvia::cors_request_headers::reflect()};
     routes.bind_worker_state(tag).use<ruvia::cors_middleware>(open_cors).set_rate_limit({.rule_ = {.max_requests_ = 5, .window_ = 60s}, .capacity_per_worker_ = 64}).on_error([](ruvia::context& c, ruvia::http_error_view err) -> ruvia::task<ruvia::http_response> {
         co_return ruvia::response::text(err.status() == ruvia::http_status::not_acceptable ? ("custom-406:" + c.worker_state<router_error_tag>().label_) : "router error", {.status_ = err.status()});
     });

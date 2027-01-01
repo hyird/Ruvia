@@ -669,6 +669,34 @@ db_conflict_constraint::db_conflict_constraint(borrowed_text name) :
     detail::require_name(name_);
 }
 
+db_updates& db_updates::excluded(borrowed_text name) & {
+    entries_.push_back({name});
+    return *this;
+}
+
+db_updates& db_updates::set(borrowed_text name, db_expr value) & {
+    entries_.push_back({name, std::move(value)});
+    return *this;
+}
+
+void detail::validate_conflict_updates(std::span<const db_updates::entry> updates) {
+    for (auto it = updates.begin(); it != updates.end(); ++it) {
+        require_name(it->column_);
+        if (it->value_ && it->value_->empty()) {
+            throw std::invalid_argument("conflict update requires a nonempty expression");
+        }
+        if (std::ranges::find(updates.begin(), it, it->column_, &db_updates::entry::column_) != it) {
+            throw std::invalid_argument("duplicate conflict update column");
+        }
+    }
+}
+
+bool detail::has_excluded_update(std::span<const db_updates::entry> updates) noexcept {
+    return std::ranges::any_of(updates, [](const auto& item) {
+        return !item.value_;
+    });
+}
+
 db_query& db_query::on_conflict(const db_conflict_options& conflict) & {
     auto& s = storage();
     if (s.kind_ != db_query_kind::insert) {
@@ -697,30 +725,21 @@ db_query& db_query::on_conflict(const db_conflict_options& conflict) & {
         s.conflict_.emplace(std::move(owned));
         return *this;
     }
-    const auto import_assignments = [this](const auto& update) {
+    const auto import_assignments = [this](std::span<const db_updates::entry> updates) {
+        detail::validate_conflict_updates(updates);
         std::vector<detail::db_stored_assignment> assignments;
-        assignments.reserve(update.update_columns_.size() + update.update_set_.size());
-        const auto add_assignment = [&assignments](std::string_view column, std::size_t expression) {
-            detail::require_name(column);
-            if (std::ranges::find(assignments, column, &detail::db_stored_assignment::column_) != assignments.end()) {
-                throw std::invalid_argument("duplicate conflict update column");
-            }
-            assignments.emplace_back(column, expression);
-        };
-        for (const auto& column : update.update_columns_) {
-            add_assignment(column, excluded(column).node_);
-        }
-        for (const auto& assignment : update.update_set_) {
-            add_assignment(assignment.column_, bind(assignment.value_));
+        assignments.reserve(updates.size());
+        for (const auto& item : updates) {
+            assignments.emplace_back(item.column_.view(), item.value_ ? bind(*item.value_) : excluded(item.column_).node_);
         }
         return assignments;
     };
     if (const auto* any = std::get_if<db_any_unique_key>(&conflict)) {
-        s.conflict_.emplace(import_assignments(*any));
+        s.conflict_.emplace(import_assignments(any->updates_.view()));
         return *this;
     }
     const auto& action = std::get<db_do_update>(conflict);
-    detail::db_stored_do_update owned{import_target(action.target_), import_assignments(action.update_)};
+    detail::db_stored_do_update owned{import_target(action.target_), import_assignments(action.update_.updates_.view())};
     auto& update_where = owned.update_where_;
     if (action.update_.skip_update_if_no_values_changed_) {
         if (owned.assignments_.empty()) {

@@ -142,6 +142,57 @@ bool http_cors_policy::allow_list<kind>::contains(std::string_view token) const 
     return false;
 }
 
+cors_origins& cors_origins::add(kind type, std::string&& value) {
+    if (!rules_) {
+        throw std::invalid_argument("CORS any() excludes specific origins");
+    }
+    rules_->push_back({type, std::move(value)});
+    return *this;
+}
+
+cors_origins& cors_origins::exact(std::string origin) & {
+    return add(kind::exact, std::move(origin));
+}
+
+cors_origins cors_origins::exact(std::string origin) && {
+    exact(std::move(origin));
+    return std::move(*this);
+}
+
+cors_origins& cors_origins::suffix(std::string pattern) & {
+    return add(kind::suffix, std::move(pattern));
+}
+
+cors_origins cors_origins::suffix(std::string pattern) && {
+    suffix(std::move(pattern));
+    return std::move(*this);
+}
+
+cors_origins& cors_origins::any() & {
+    if (rules_ && !rules_->empty()) {
+        throw std::invalid_argument("CORS any() excludes specific origins");
+    }
+    rules_.reset();
+    return *this;
+}
+
+cors_origins cors_origins::any() && {
+    any();
+    return std::move(*this);
+}
+
+cors_request_headers cors_request_headers::named(std::vector<std::string> names) {
+    cors_request_headers result;
+    result.names_ = std::move(names);
+    return result;
+}
+
+cors_request_headers cors_request_headers::reflect() {
+    cors_request_headers result;
+    result.names_.reset();
+    return result;
+}
+
 http_cors_policy::http_cors_policy(const http_cors_policy_options& config) {
     initialize(config);
 }
@@ -168,9 +219,15 @@ http_cors_policy& http_cors_policy::operator=(const http_cors_policy& other) {
 
 template <typename config_type>
 void http_cors_policy::initialize(config_type&& config) {
-    allow_any_origin_ = config.allow_any_origin_;
-    reflect_request_headers_ = config.reflect_request_headers_;
+    auto& rules = config.allowed_origins_.rules_;
+    allow_any_origin_ = !rules;
     allow_credentials_ = config.allow_credentials_;
+    if (rules && rules->empty() && !allow_origin_) {
+        throw std::invalid_argument("CORS policy requires explicit allowed origins or an origin filter");
+    }
+    if (allow_any_origin_ && (allow_credentials_ || allow_origin_)) {
+        throw std::invalid_argument("CORS wildcard origins cannot be combined with credentials or an origin filter");
+    }
     constexpr bool move_owned = std::is_rvalue_reference_v<config_type&&>;
     const auto add_suffix = [this](std::string_view pattern) {
         if (pattern.empty()) {
@@ -205,36 +262,23 @@ void http_cors_policy::initialize(config_type&& config) {
         suffix_rules_.push_back(std::move(rule));
     };
 
-    for (auto& origin_entry : config.allowed_origins_) {
-        const std::string_view view(origin_entry);
-        if (view == "*") {
-            allow_any_origin_ = true;
-            continue;
+    if (rules) {
+        for (auto& rule : *rules) {
+            if (rule.kind_ == cors_origins::kind::suffix) {
+                add_suffix(rule.value_);
+            } else {
+                if (!is_valid_cors_origin_value(rule.value_)) {
+                    throw std::invalid_argument("CORS allowed origin must be a WHATWG serialized origin or null");
+                }
+                if constexpr (move_owned) {
+                    exact_origins_.push_back(std::move(rule.value_));
+                } else {
+                    exact_origins_.push_back(rule.value_);
+                }
+            }
         }
-        if (view.starts_with("*.") || view.starts_with('.') || view.find("://*.") != std::string_view::npos || view.find("://.") != std::string_view::npos) {
-            add_suffix(view);
-            continue;
-        }
-        if (!is_valid_cors_origin_value(view)) {
-            throw std::invalid_argument("CORS allowed origin must be a WHATWG serialized origin");
-        }
-        if constexpr (move_owned) {
-            exact_origins_.push_back(std::move(origin_entry));
-        } else {
-            exact_origins_.emplace_back(view);
-        }
+        std::ranges::sort(exact_origins_);
     }
-
-    for (const auto& suffix_entry : config.allowed_origin_suffixes_) {
-        add_suffix(suffix_entry);
-    }
-    if (!allow_any_origin_ && !allow_origin_ && exact_origins_.empty() && suffix_rules_.empty()) {
-        throw std::invalid_argument("CORS policy requires explicit allowed origins or allow_any_origin_");
-    }
-    if (allow_any_origin_ && (allow_credentials_ || allow_origin_)) {
-        throw std::invalid_argument("CORS wildcard origins cannot be combined with credentials or an origin filter");
-    }
-    std::ranges::sort(exact_origins_);
 
     bool any_method = config.allowed_methods_.empty();
     for (const auto& method : config.allowed_methods_) {
@@ -247,14 +291,15 @@ void http_cors_policy::initialize(config_type&& config) {
         allowed_methods_ = allow_list<token_kind::method>(config.allowed_methods_);
     }
 
-    for (const auto& name : config.allowed_headers_) {
-        if (!is_valid_http_header_name(name)) {
-            throw std::invalid_argument("CORS allowed header must be a valid HTTP field name");
+    const auto& names = config.allowed_headers_.names_;
+    reflect_request_headers_ = !names;
+    if (names) {
+        for (const auto& name : *names) {
+            if (name == "*" || !is_valid_http_header_name(name)) {
+                throw std::invalid_argument("CORS allowed header must be a concrete HTTP field name");
+            }
         }
-        reflect_request_headers_ = reflect_request_headers_ || name == "*";
-    }
-    if (!reflect_request_headers_) {
-        allowed_headers_ = allow_list<token_kind::field_name>(config.allowed_headers_);
+        allowed_headers_ = allow_list<token_kind::field_name>(*names);
     }
     for (const auto& expose_name : config.expose_headers_) {
         if (!is_valid_http_header_name(expose_name)) {

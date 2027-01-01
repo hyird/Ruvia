@@ -1316,7 +1316,7 @@ public:
         std::string out = "dup=" + std::to_string(c.request().header_fields().count("x-dup"));
         for (const auto& e : c.request().header_fields().entries()) {
             if (e.name().starts_with("X-") || e.name().starts_with("x-")) {
-                out.append(";").append(e.name()).append("=").append(e.value());
+                out.append(e.forwarded() ? ";forward:" : ";").append(e.name()).append("=").append(e.value());
             }
         }
         co_return ruvia::response::text(std::move(out));
@@ -1410,10 +1410,21 @@ TEST(Ruvia, testing_facade_extensions_rollback_nested_groups_headers_and_outboun
     const auto lim = rl_app.dispatch(ruvia::test_request::get("/g1/g2/limited").arrival(arrival));
     EXPECT_TRUE(bad_enc.status() == ruvia::http_status::unsupported_media_type && bad_enc.header("Accept-Encoding") == ruvia::http_supported_request_content_codings() && !bad_enc.header("Retry-After").has_value() && lim.status() == ruvia::http_status::too_many_requests && lim.header("Cache-Control") == "no-store" && err_calls == 2);
 
-    std::vector<ruvia::http_header_view> batch{{"X-Batch-One", "alpha"}, {"X-Batch-Two", "beta"}};
+    std::vector<ruvia::http_header> batch;
+    batch.push_back(ruvia::http_header::forward("X-Dup", "alpha"));
+    batch.emplace_back("X-Middle", "beta");
     auto lv = ruvia::test_request::get("/contract/headers");
-    lv.append_headers(batch);
-    EXPECT_TRUE(body_of(app, ruvia::test_request::get("/contract/headers").append_header("X-Dup", "1").append_header("x-dup", "2")) == "dup=2;X-Dup=1;x-dup=2" && body_of(app, ruvia::test_request::get("/contract/headers").append_header("X-Before", "0").append_header("X-Dup", "1").append_header("X-Middle", "m").append_header("x-dup", "2").set_header("X-DUP", "only")) == "dup=1;X-Before=0;X-DUP=only;X-Middle=m" && body_of(app, ruvia::test_request::get("/contract/headers").append_headers(batch)) == "dup=0;X-Batch-One=alpha;X-Batch-Two=beta" && body_of(app, lv) == "dup=0;X-Batch-One=alpha;X-Batch-Two=beta" && body_of(app, ruvia::test_request::get("/contract/const-state")) == "42");
+    lv.set_header("X-Discard", "discard").headers(batch);
+    ruvia::request_headers fields(batch);
+    batch.clear();
+    fields.append(fields);
+    EXPECT_EQ(body_of(app, lv), "dup=1;forward:X-Dup=alpha;X-Middle=beta");
+    EXPECT_EQ(body_of(app, ruvia::test_request::get("/contract/headers").headers(fields)), "dup=2;forward:X-Dup=alpha;X-Middle=beta;forward:X-Dup=alpha;X-Middle=beta");
+    fields.set("x-dup", "only");
+    EXPECT_EQ(body_of(app, ruvia::test_request::get("/contract/headers").headers(std::move(fields))), "dup=1;x-dup=only;X-Middle=beta;X-Middle=beta");
+    EXPECT_EQ(body_of(app, ruvia::test_request::get("/contract/headers").headers({{"X-Dup", "1"}}).append_header("x-dup", "2")), "dup=2;X-Dup=1;x-dup=2");
+    EXPECT_EQ(body_of(app, ruvia::test_request::get("/contract/headers").append_header("X-Before", "0").append_header("X-Dup", "1").append_header("X-Middle", "m").append_header("x-dup", "2").set_header("X-DUP", "only")), "dup=1;X-Before=0;X-DUP=only;X-Middle=m");
+    EXPECT_EQ(body_of(app, ruvia::test_request::get("/contract/const-state")), "42");
 
     // Outbound I/O metrics lookup & access_log_record miss never dangle.
     ruvia::request_io_metrics metrics;

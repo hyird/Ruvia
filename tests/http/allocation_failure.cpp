@@ -422,8 +422,8 @@ TEST(Ruvia, cache_rewrite_and_freshening_preserve_headers_on_allocation_failure)
 
 TEST(Ruvia, cors_assignment_and_preflight_preserve_grants_on_allocation_failure) {
     SKIP_IF_MSVC_DEBUG_PROXIES();
-    http_cors_policy current({.allowed_origins_ = {"https://old.example"}, .allowed_methods_ = {"GET", "HEAD"}, .allowed_headers_ = {"X-Old", "X-Trace"}});
-    const http_cors_policy next({.allowed_origins_ = {"https://new.example", "https://second.example"}, .allowed_methods_ = {"PUT", "PATCH"}, .allowed_headers_ = {"X-New", "X-Request-Identifier"}});
+    http_cors_policy current({.allowed_origins_ = ruvia::cors_origins{}.exact("https://old.example"), .allowed_methods_ = {"GET", "HEAD"}, .allowed_headers_ = ruvia::cors_request_headers::named({"X-Old", "X-Trace"})});
+    const http_cors_policy next({.allowed_origins_ = ruvia::cors_origins{}.exact("https://new.example").exact("https://second.example"), .allowed_methods_ = {"PUT", "PATCH"}, .allowed_headers_ = ruvia::cors_request_headers::named({"X-New", "X-Request-Identifier"})});
     ASSERT_GT(retry_each_bad_alloc([&] {
         current = next;
     }, [&] {
@@ -434,7 +434,7 @@ TEST(Ruvia, cors_assignment_and_preflight_preserve_grants_on_allocation_failure)
         0U);
     EXPECT_TRUE(current.allows_origin("https://new.example") && current.allows_method("PATCH") && current.allows_request_header("x-new"));
 
-    const http_cors_policy policy({.allowed_origins_ = {"https://client.example"}, .reflect_request_headers_ = true, .allow_credentials_ = true, .max_age_ = std::chrono::seconds{600}});
+    const http_cors_policy policy({.allowed_origins_ = ruvia::cors_origins{}.exact("https://client.example"), .allowed_headers_ = ruvia::cors_request_headers::reflect(), .allow_credentials_ = true, .max_age_ = std::chrono::seconds{600}});
     const std::array fields{http_header_view{"Origin", "https://client.example"}, http_header_view{"Access-Control-Request-Method", "POST"}, http_header_view{"Access-Control-Request-Headers", "X-Token, X-Region"}};
     const auto request = make_http_request("OPTIONS", "/", fields, {}).value();
     const http_cors_response_plan plan(request, policy);

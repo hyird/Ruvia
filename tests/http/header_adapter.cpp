@@ -113,7 +113,7 @@ TEST(RuviaHttpPublicApi, packed_range_view_lookups_null_view_and_editable_transa
     EXPECT_TRUE(ruvia::find_first_http_header(view, "VARY") == "Accept-Encoding, Accept-Language" && ruvia::find_unique_http_header(view, "VARY").status_ == ruvia::unique_lookup_status::repeated && ruvia::find_unique_http_header(view, "Server").status_ == ruvia::unique_lookup_status::absent && empty.status_ == ruvia::unique_lookup_status::found && empty.value_.empty());
 
     // Packed non-contiguous range drives CORS preflight shared budget & comma-flood defense.
-    const ruvia::http_cors_policy pf_pol({.allow_any_origin_ = true, .allowed_methods_ = {"GET"}, .reflect_request_headers_ = true});
+    const ruvia::http_cors_policy pf_pol({.allowed_origins_ = ruvia::cors_origins{}.any(), .allowed_methods_ = {"GET"}, .allowed_headers_ = ruvia::cors_request_headers::reflect()});
     packed_fields pf{{{"Origin", "https://app.test"}, {"Access-Control-Request-Method", "GET"}, {"Access-Control-Request-Headers", "X-One, X-Two"}, {"access-control-request-headers", "X-Three"}}};
     const auto ok = pf_pol.evaluate_preflight("OPTIONS", pf, 3);
     EXPECT_TRUE(ok && ruvia::find_first_http_header(ok.headers(), "Access-Control-Allow-Headers") == "X-One, X-Two, X-Three" && !pf_pol.evaluate_preflight("OPTIONS", pf, 2));

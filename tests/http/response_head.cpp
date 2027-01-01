@@ -1312,7 +1312,7 @@ TEST(Ruvia, response_header_staging_vary_transfer_and_self_aliasing) {
     auto staged = resp.headers().clone();
     staged.reserve(12);
     staged.header("Content-Type", "text/plain");
-    staged.allow_methods(mbit(http_known_method::get));
+    staged.allow_methods({mbit(http_known_method::get), {}});
     staged.content_range({.offset_ = 0, .length_ = 4, .total_ = 10});
     staged.content_range_unsatisfied(10);
     resp.commit_headers(std::move(staged));
@@ -1437,35 +1437,55 @@ TEST(Ruvia, response_header_staging_vary_transfer_and_self_aliasing) {
     }
     alias.header("Allow", "FOO, BAR");
     const auto cur_allow = *alias.header("Allow");
-    alias.allow_methods(0, std::array{cur_allow.substr(5), cur_allow.substr(0, 3)});
+    const std::array reordered{cur_allow.substr(5), cur_allow.substr(0, 3)};
+    alias.allow_methods({0, reordered});
     EXPECT_TRUE(alias.header("X-Copy") == "Value" && alias.header("X-Owned") == "longer-owned-header-value" && alias.headers().size() == 68U && alias.header("Allow") == "BAR, FOO");
 }
 
 TEST(Ruvia, allow_header_and_cookie_plan_formatting_limits_and_validation) {
     http_response r, ck, lim, part;
-    r.allow_methods(mbit(http_known_method::get) | mbit(http_known_method::post) | mbit(http_known_method::head));
+    ruvia::http_methods methods;
+    methods.add(http_known_method::get);
+    methods.add("POST");
+    methods.add("GET");
+    methods.add(http_known_method::head);
+    r.allow_methods(methods);
     EXPECT_EQ(r.header("Allow"), "GET, POST, HEAD");
-    r.allow_methods(mbit(http_known_method::connect));
+    r.allow_methods({mbit(http_known_method::connect), {}});
     EXPECT_EQ(r.header("Allow"), "CONNECT");
     std::string ext = "PROPFIND";
-    r.allow_methods(mbit(http_known_method::get) | mbit(http_known_method::options) | mbit(http_known_method::connect), std::array<std::string_view, 1>{ext});
+    ruvia::http_methods mixed;
+    mixed.add(http_known_method::get);
+    mixed.add(http_known_method::options);
+    mixed.add(http_known_method::connect);
+    mixed.add(ext);
+    mixed.add(ext);
     ext.assign("CHANGED!");
+    r.allow_methods(mixed);
     EXPECT_EQ(r.header("Allow"), "GET, OPTIONS, CONNECT, PROPFIND");
-    r.allow_methods(mbit(http_known_method::get), std::array<std::string_view, 2>{"custom", "!#$%&'*+-.^_`|~"});
+    const std::array<std::string_view, 2> custom{"custom", "!#$%&'*+-.^_`|~"};
+    r.allow_methods({mbit(http_known_method::get), custom});
     EXPECT_EQ(r.header("Allow"), "GET, custom, !#$%&'*+-.^_`|~");
 
-    r.allow_methods(0);
+    r.allow_methods({});
     r.status(http_status::method_not_allowed);
     const auto parsed_405 = ruvia::test::parse_wire("GET", emit_buffered(r));
     const auto* acc = parsed_405.get_if<ruvia::http1_parsed_client_response_head>();
     ASSERT_TRUE(acc != nullptr && acc->head().status() == http_status::method_not_allowed && acc->head().unique_header("Allow").status_ == ruvia::unique_lookup_status::found && acc->head().header("Allow") == std::optional(std::string_view{}));
-    r.allow_methods(mbit(http_known_method::get), std::array<std::string_view, 3>{"get", "PROPFIND", "PropFind"});
+    ruvia::http_methods variants;
+    variants.add("GET");
+    variants.add("get");
+    variants.add("PROPFIND");
+    variants.add("PropFind");
+    r.allow_methods(variants);
     EXPECT_NE(emit_buffered(r).find("\r\nAllow: GET, get, PROPFIND, PropFind\r\n"), std::string::npos);
 
     for (const std::string_view bad : {std::string_view{}, std::string_view("BAD METHOD"), std::string_view("GET, POST"), std::string_view("BAD\r\nX-Injected: yes"), std::string_view("BAD\0METHOD", 10), std::string_view("BAD\xff", 4)}) {
         http_response guard;
         guard.header("Allow", "GET");
-        EXPECT_THROW(guard.allow_methods(mbit(http_known_method::post), std::array{std::string_view("PROPFIND"), bad}), std::invalid_argument);
+        const std::array invalid{std::string_view("PROPFIND"), bad};
+        EXPECT_THROW(guard.allow_methods({mbit(http_known_method::post), invalid}), std::invalid_argument);
+        EXPECT_THROW(variants.add(bad), std::invalid_argument);
         EXPECT_EQ(guard.header("Allow"), "GET");
     }
 

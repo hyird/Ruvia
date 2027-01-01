@@ -338,9 +338,8 @@ bool response_stream_writer::aborted() const noexcept {
     return handle_.aborted();
 }
 
-task<void> detail::response_stream_channel::finish(argument_list<http_header_view> trailers, operation_options operation, finish_from origin) {
-    const auto role = origin == finish_from::forwarded_body ? http_field_list_role::recipient : http_field_list_role::sender;
-    auto owned = http_field_snapshot::response_trailers(trailers.span(), role);
+task<void> detail::response_stream_channel::finish(borrowed_response_headers trailers, operation_options operation, finish_from origin) {
+    auto owned = http_field_snapshot::response_trailers(trailers.view());
     return operation_scope_.attach(run_interrupted_write_lane(std::move(operation), "response stream end", [this, origin, fields = std::move(owned)]() mutable {
         if (origin == finish_from::head) {
             require_unselected();
@@ -349,18 +348,18 @@ task<void> detail::response_stream_channel::finish(argument_list<http_header_vie
     }));
 }
 
-task<void> response_stream_head::finish(argument_list<http_header_view> trailers, operation_options operation) && {
-    auto result = handle_.channel().finish(trailers.span(), std::move(operation), detail::response_stream_channel::finish_from::head);
+task<void> response_stream_head::finish(borrowed_response_headers trailers, operation_options operation) && {
+    auto result = handle_.channel().finish(trailers, std::move(operation), detail::response_stream_channel::finish_from::head);
     handle_.consume();
     return result;
 }
 
-task<void> sse_head::finish(argument_list<http_header_view> trailers, operation_options operation) && {
-    return std::move(head_).finish(trailers.span(), std::move(operation));
+task<void> sse_head::finish(borrowed_response_headers trailers, operation_options operation) && {
+    return std::move(head_).finish(trailers, std::move(operation));
 }
 
-task<void> response_stream_writer::finish(argument_list<http_header_view> trailers, operation_options operation) && {
-    auto result = handle_.channel().finish(trailers.span(), std::move(operation));
+task<void> response_stream_writer::finish(borrowed_response_headers trailers, operation_options operation) && {
+    auto result = handle_.channel().finish(trailers, std::move(operation));
     handle_.consume();
     return result;
 }
@@ -373,8 +372,8 @@ bool sse_writer::aborted() const noexcept {
     return writer_.aborted();
 }
 
-task<void> sse_writer::finish(argument_list<http_header_view> trailers, operation_options operation) && {
-    return std::move(writer_).finish(trailers.span(), std::move(operation));
+task<void> sse_writer::finish(borrowed_response_headers trailers, operation_options operation) && {
+    return std::move(writer_).finish(trailers, std::move(operation));
 }
 
 task<void> sse_writer::write(const sse_message& message, operation_options operation) & {
@@ -526,7 +525,7 @@ void response_stream_state::record_etag() {
 
 http_response_trailer_section http_streaming_response_compression::prepare_trailers(http_field_snapshot& trailers, response_stream_state& response_state) {
     auto fields = trailers.mutable_view();
-    const auto section = validate_http_response_trailers(fields, trailers.role());
+    const auto section = validate_http_response_trailers(fields);
     if (section.has_etag()) {
         response_state.record_etag();
     }
@@ -547,7 +546,7 @@ http_response_trailer_section http_streaming_response_compression::prepare_trail
     } else if (active()) {
         const auto removed = std::ranges::remove_if(fields, identity_metadata);
         if (!removed.empty()) {
-            return validate_http_response_trailers(fields.first(fields.size() - removed.size()), trailers.role());
+            return validate_http_response_trailers(fields.first(fields.size() - removed.size()));
         }
     }
     return section;

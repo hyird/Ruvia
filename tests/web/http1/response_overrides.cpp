@@ -258,7 +258,7 @@ TEST(Ruvia, cors_middleware_enforces_one_dynamic_decision_at_stream_commit) {
 TEST(Ruvia, http1_response_policy_cors_trailers_head_304_connect_and_access_log) {
     ruvia::test::standalone_server_runner server(
         [](ruvia::router& router) {
-        router.use<ruvia::cors_middleware>(ruvia::http_cors_policy_options{.allow_any_origin_ = true, .reflect_request_headers_ = true});
+        router.use<ruvia::cors_middleware>(ruvia::http_cors_policy_options{.allowed_origins_ = ruvia::cors_origins{}.any(), .allowed_headers_ = ruvia::cors_request_headers::reflect()});
         router.routes([](ruvia::routes& r) {
             r.get("/policy-stream", &response_policy_routes::stream);
             r.get("/policy-secure-stream", &response_policy_routes::stream, ruvia::security_headers_middleware{});

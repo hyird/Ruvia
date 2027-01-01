@@ -56,11 +56,7 @@
 namespace ruvia {
 namespace detail {
 
-void set_client_request_header(std::vector<http_header>& headers, std::string_view name, std::string_view value) {
-    editable_http_headers(headers).set(name, value);
-}
-
-void set_client_basic_auth_header(std::vector<http_header>& headers, std::string_view username, std::string_view password) {
+void set_client_basic_auth_header(request_headers& headers, std::string_view username, std::string_view password) {
     // RFC 7617 §2: only the first colon separates the two components.
     const auto control = [](unsigned char byte) noexcept {
         return byte < 0x20 || byte == 0x7f;
@@ -75,19 +71,19 @@ void set_client_basic_auth_header(std::vector<http_header>& headers, std::string
     raw.append(password);
     std::string header_value("Basic ");
     header_value.append(base64_encode(raw));
-    set_client_request_header(headers, "Authorization", header_value);
+    headers.set("Authorization", header_value);
 }
 
-void set_client_bearer_auth_header(std::vector<http_header>& headers, std::string_view token) {
+void set_client_bearer_auth_header(request_headers& headers, std::string_view token) {
     if (!is_valid_http_token68(token)) {
         throw std::invalid_argument("HTTP Bearer token must match the RFC 6750 b64token syntax");
     }
     std::string header_value("Bearer ");
     header_value.append(token);
-    set_client_request_header(headers, "Authorization", header_value);
+    headers.set("Authorization", header_value);
 }
 
-void append_client_request_cookie(std::vector<http_header>& headers, std::string_view name, std::string_view value) {
+void append_client_request_cookie(request_headers& headers, std::string_view name, std::string_view value) {
     if (!is_valid_http_header_name(name) || !is_valid_cookie_value(value)) {
         throw std::invalid_argument("HTTP client cookie name or value is invalid");
     }
@@ -96,29 +92,7 @@ void append_client_request_cookie(std::vector<http_header>& headers, std::string
     pair.append(name);
     pair.push_back('=');
     pair.append(value);
-    headers.emplace_back("Cookie", std::move(pair));
-}
-
-void append_client_request_headers(std::vector<http_header>& headers, std::span<const http_header_view> fields) {
-    const auto old_size = headers.size();
-    const auto available = headers.max_size() - old_size;
-    if (fields.size() > available) {
-        throw std::length_error("HTTP request header table is too large");
-    }
-    if (fields.size() > headers.capacity() - old_size) {
-        const auto growth = (std::min)(available, (std::max)(old_size, fields.size()));
-        headers.reserve(old_size + growth);
-    }
-    try {
-        for (const auto& field : fields) {
-            headers.emplace_back(field);
-        }
-    } catch (...) {
-        while (headers.size() > old_size) {
-            headers.pop_back();
-        }
-        throw;
-    }
+    headers.append("Cookie", pair);
 }
 
 void configure_client_request_options(http_client_request_options& target, std::shared_ptr<http_client_informational_callback>* informational_callback, http_client_request_options&& options) {
@@ -858,7 +832,7 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
             if (!location_fragment_suffix.empty()) {
                 fragment_suffix.assign(location_fragment_suffix);
             }
-            strip_redirect_request_headers(request.headers_, cross_origin, drop, stored_options.field_source_);
+            strip_redirect_request_headers(request.headers_.fields_, cross_origin, drop, stored_options.field_source_);
             if (drop) {
                 request.has_body_ = false;
                 replay_body.reset();
@@ -971,7 +945,7 @@ task<tl::expected<http_client_tunnel_result, http_client_failure>> http_client_t
     std::string authority = udp_ && request_options_.authority_ ? *request_options_.authority_ : std::move(authority_);
     std::string protocol = udp_ ? std::string("connect-udp") : std::move(protocol_);
     if (udp_) {
-        headers_.emplace_back("Capsule-Protocol", "?1");
+        headers_.append("Capsule-Protocol", "?1");
     }
     detail::http_client_request_storage request(std::string("CONNECT"), std::move(target_));
     request.options_ = detail::http_client_stored_request_options(std::move(request_options_));

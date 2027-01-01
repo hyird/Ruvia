@@ -257,6 +257,13 @@ TEST(NewSqlCapabilities, PgUnnestBatchSqlFormatting) {
     EXPECT_EQ(upsert_sql,
         "INSERT INTO \"metrics\" (\"id\", \"name\") SELECT \"id\", \"name\" FROM unnest($1::bigint[], $2::text[]) AS t(\"id\", \"name\") ON CONFLICT (\"id\") DO UPDATE SET \"name\" = EXCLUDED.\"name\" RETURNING *");
 
+    db_updates updates;
+    updates.set("name", db_expr::null()).excluded("id");
+    const auto mixed = batch.insert_into_sql("metrics", {.on_conflict_ = db_do_update{db_conflict_columns{conflict_cols}, {.updates_ = updates}}});
+    EXPECT_TRUE(mixed.ends_with(R"(DO UPDATE SET "name" = NULL, "id" = EXCLUDED."id")"));
+    updates.excluded("name");
+    EXPECT_THROW((void)batch.insert_into_sql("metrics", {.on_conflict_ = db_do_update{db_conflict_columns{conflict_cols}, {.updates_ = updates}}}), std::invalid_argument);
+
     const std::array<borrowed_text, 2> all_cols{"id", "name"};
     EXPECT_THROW((void)batch.insert_into_sql("metrics", {.on_conflict_ = ruvia::db_do_update{.target_ = ruvia::db_conflict_columns(all_cols)}}), std::invalid_argument);
     EXPECT_THROW((void)batch.insert_into_sql("metrics", {.returning_all_ = true, .returning_columns_ = {"id"}}), std::invalid_argument);

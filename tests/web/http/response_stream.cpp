@@ -32,6 +32,7 @@
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_multipart.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_response.h"
@@ -69,8 +70,12 @@ template <typename T>
 concept stream_lvalue_finish = requires(T& value) { value.finish(); };
 
 template <typename T>
-concept consuming_stream = std::move_constructible<T> && !std::copy_constructible<T> && !stream_lvalue_finish<T> && requires(T&& value) {
+concept consuming_stream = std::move_constructible<T> && !std::copy_constructible<T> && !stream_lvalue_finish<T> && requires(T&& value, const ruvia::response_headers& fields, ruvia::borrowed_response_headers borrowed) {
     { std::move(value).finish() } -> std::same_as<ruvia::task<void>>;
+    { std::move(value).finish(fields) } -> std::same_as<ruvia::task<void>>;
+    { std::move(value).finish(borrowed) } -> std::same_as<ruvia::task<void>>;
+    { std::move(value).finish({{"X-End", "yes"}}) } -> std::same_as<ruvia::task<void>>;
+    { std::move(value).finish(std::array{ruvia::http_header_view{"X-End", "yes"}}) } -> std::same_as<ruvia::task<void>>;
 };
 
 template <typename H, typename W>
@@ -355,7 +360,14 @@ public:
         const std::array cc{ruvia::http_header_view{"Cache-Control", "no-store"}};
         if (auto w = co_await c.response().stream_sse({.headers_ = cc}).commit()) {
             co_await w->write({.data_ = "tick"});
-            co_await std::move(*w).finish();
+            auto finish = [&w] {
+                ruvia::response_headers trailers;
+                trailers.append("X-Event", "first");
+                trailers.forward("Accept-Ranges", ", bytes,");
+                trailers.append("X-Event", "last");
+                return std::move(*w).finish(trailers);
+            }();
+            co_await std::move(finish);
         }
     }
 
@@ -591,6 +603,7 @@ TEST(Ruvia, response_stream_declared_length_head_atomicity_typed_sse_and_trailer
     ASSERT_TRUE(sse.has_value());
     const auto [sse_head, sse_rest] = split_head(*sse);
     EXPECT_TRUE(stream_lane_observed->sse_content_type_rejected_ && sse_head.find("Content-Type: text/event-stream") != std::string_view::npos && sse_head.find("Cache-Control: no-store\r\n") != std::string_view::npos && sse_head.find("no-cache") == std::string_view::npos && sse_rest.find("data: tick") != std::string_view::npos);
+    EXPECT_TRUE(sse_rest.ends_with("0\r\nX-Event: first\r\nAccept-Ranges: , bytes,\r\nX-Event: last\r\n\r\n"));
 
     server.finish();
 }

@@ -625,48 +625,36 @@ db_statement pg_unnest_batch::compile_insert(std::string_view table, const pg_un
             if (const auto* cols = std::get_if<db_conflict_columns>(&action.target_)) {
                 target_cols = cols->columns();
             }
-            const auto update_cols = update.update_columns_.view();
-            const auto update_set = update.update_set_.view();
-            std::vector<std::string_view> excluded_updates;
-            if (update_cols.empty() && update_set.empty()) {
+            detail::validate_conflict_updates(update.updates_.view());
+            sql.append(" DO UPDATE SET ");
+            bool first = true;
+            const auto append_update = [&](std::string_view name, const db_expr* expression) {
+                if (!first) {
+                    sql.append(", ");
+                }
+                first = false;
+                detail::append_db_identifier(sql, name, db_driver::postgresql);
+                if (expression) {
+                    sql.append(" = ");
+                    sql.append(db_query::render_expression(*expression, db_driver::postgresql));
+                } else {
+                    sql.append(" = EXCLUDED.");
+                    detail::append_db_identifier(sql, name, db_driver::postgresql);
+                }
+            };
+            if (update.updates_.empty()) {
                 for (const auto& col : columns_) {
-                    const bool is_target = std::ranges::any_of(target_cols, [&](borrowed_text target) {
-                        return target.view() == col.name_;
-                    });
-                    if (!is_target) {
-                        excluded_updates.push_back(col.name_);
+                    if (std::ranges::find(target_cols, borrowed_text(col.name_)) == target_cols.end()) {
+                        append_update(col.name_, nullptr);
                     }
                 }
             } else {
-                for (const auto& col : update_cols) {
-                    excluded_updates.push_back(col.view());
+                for (const auto& item : update.updates_) {
+                    append_update(item.column_, item.value_ ? &*item.value_ : nullptr);
                 }
             }
-            if (excluded_updates.empty() && update_set.empty()) {
+            if (first) {
                 throw std::invalid_argument("pg_unnest_batch DO UPDATE has no columns to update");
-            }
-            sql.append(" DO UPDATE SET ");
-            bool first = true;
-            for (const auto col : excluded_updates) {
-                if (!first) {
-                    sql.append(", ");
-                }
-                first = false;
-                detail::append_db_identifier(sql, col, db_driver::postgresql);
-                sql.append(" = EXCLUDED.");
-                detail::append_db_identifier(sql, col, db_driver::postgresql);
-            }
-            for (const auto& item : update_set) {
-                if (item.empty()) {
-                    throw std::invalid_argument("pg_unnest_batch DO UPDATE assignment requires an expression");
-                }
-                if (!first) {
-                    sql.append(", ");
-                }
-                first = false;
-                detail::append_db_identifier(sql, item.column_, db_driver::postgresql);
-                sql.append(" = ");
-                sql.append(db_query::render_expression(item.value_, db_driver::postgresql));
             }
             if (!update.update_where_.empty()) {
                 sql.append(" WHERE ");

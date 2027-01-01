@@ -230,7 +230,9 @@ void check_repository_builders_sync(db_driver driver, db_client& client) {
 
     entity_type input;
     input.set<"id">(1).set<"name">("Ada");
-    const std::array<borrowed_text, 1> keys{"id"}, upd_cols{"name"}, bad_cols{"missing"};
+    const std::array<borrowed_text, 1> keys{"id"}, bad_cols{"missing"};
+    db_updates upd_cols;
+    upd_cols.excluded("name");
     const db_conflict_options upsert_opts = is_pg ? db_conflict_options{db_do_update{db_conflict_columns{keys}}} : db_conflict_options{db_any_unique_key{}};
     const auto upsert_sql = repo.insert_builder(input).on_conflict(upsert_opts).returning().compile();
     EXPECT_NE(upsert_sql.sql().find(is_pg ? R"(ON CONFLICT ("id") DO UPDATE SET "name" = excluded."name")" : "ON DUPLICATE KEY UPDATE `name` = VALUES(`name`)"), std::string_view::npos);
@@ -238,7 +240,7 @@ void check_repository_builders_sync(db_driver driver, db_client& client) {
     upd_ret.where(db_column<entity_type, "id">() == 1).set({db_column<entity_type, "name">().set("next")}).returning({{"id"}});
     if (is_pg) {
         (void)upd_ret.get_first();
-        const auto conditional = repo.insert_builder(input).on_conflict(db_do_update{db_conflict_columns{keys, db_column<entity_type, "name">().is_not_null()}, {.update_columns_ = upd_cols, .skip_update_if_no_values_changed_ = true}}).compile();
+        const auto conditional = repo.insert_builder(input).on_conflict(db_do_update{db_conflict_columns{keys, db_column<entity_type, "name">().is_not_null()}, {.updates_ = upd_cols, .skip_update_if_no_values_changed_ = true}}).compile();
         EXPECT_NE(conditional.sql().find(R"(ON CONFLICT ("id") WHERE )"), std::string_view::npos);
         EXPECT_NE(conditional.sql().find(" IS DISTINCT FROM "), std::string_view::npos);
         EXPECT_THROW((void)repo.upsert(input, db_any_unique_key{}), std::invalid_argument);
@@ -260,7 +262,11 @@ void check_repository_builders_sync(db_driver driver, db_client& client) {
         EXPECT_THROW((void)client.executor().repository<key_only_type>().upsert(ko, db_any_unique_key{}), std::invalid_argument);
     }
     EXPECT_THROW((void)repo.upsert(input, bad_cols), std::invalid_argument);
-    EXPECT_THROW((void)repo.upsert(input, "id", {.update_columns_ = bad_cols}), std::invalid_argument);
+    db_updates bad_updates;
+    bad_updates.excluded("missing");
+    EXPECT_THROW((void)repo.upsert(input, "id", {.updates_ = bad_updates}), std::invalid_argument);
+    upd_cols.set("name", db_expr::value("duplicate"));
+    EXPECT_THROW((void)repo.upsert(input, "id", {.updates_ = upd_cols}), std::invalid_argument);
 
     if (driver != test::database_drivers.front()) {
         return;
@@ -282,8 +288,10 @@ void check_repository_builders_sync(db_driver driver, db_client& client) {
     computed_entity_type comp_only;
     comp_only.set<"name_length">(3);
     EXPECT_THROW((void)comp_repo.update(db_column<computed_entity_type, "id">() == 1, comp_only), std::exception);
-    const borrowed_text comp_cols[]{"name_length"};
-    EXPECT_THROW((void)comp_repo.upsert(comp_only, "id", {.update_columns_ = comp_cols}), std::exception);
+    comp_only.set<"id">(1);
+    db_updates comp_cols;
+    comp_cols.excluded("name_length");
+    EXPECT_THROW((void)comp_repo.upsert(comp_only, "id", {.updates_ = comp_cols}), std::invalid_argument);
 
     auto composite_repo = client.executor().repository<composite_entity_type>();
     composite_entity_type partial_pk;
@@ -505,6 +513,14 @@ TEST(Ruvia, db_repository_pg_typed_joins_read_only_soft_delete_and_lifecycle) {
         soft_entity item;
         item.set<"id">(1).set<"views">(7);
         (void)co_await articles.upsert(item, pk);
+        item.set<"title">("draft");
+        db_updates custom;
+        custom.set("views", db_expr::null());
+        const auto inferred = articles.insert_builder(item).on_conflict(db_do_update{db_conflict_columns{pk}, {.updates_ = custom}}).compile();
+        EXPECT_NE(inferred.sql().find(R"(SET "views" = NULL, "title" = excluded."title", "updated_at" = "now"())"), std::string_view::npos);
+        custom.excluded("revision");
+        const auto explicit_updates = articles.insert_builder(item).on_conflict(db_do_update{db_conflict_columns{pk}, {.updates_ = custom}}).compile();
+        EXPECT_TRUE(explicit_updates.sql().ends_with(R"(SET "views" = NULL, "revision" = excluded."revision", "updated_at" = "now"())"));
         soft_entity explicit_rev;
         explicit_rev.set<"revision">(42);
         (void)co_await articles.update(row, explicit_rev);

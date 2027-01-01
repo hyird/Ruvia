@@ -388,7 +388,7 @@ task<tl::expected<void, http_client_failure>> http_client_request::proxy_owned(h
             std::array<char, max_decimal_size> digits;
             request.set_header("Max-Forwards", format_decimal(digits, *next));
         } else {
-            editable_http_headers(request.headers_).remove("Max-Forwards");
+            editable_http_headers(request.headers_.fields_).remove("Max-Forwards");
         }
     }
     if (local_status) {

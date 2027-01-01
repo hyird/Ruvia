@@ -238,8 +238,8 @@ void http_response::content_type(http_content_type type) {
     headers_.content_type(type);
 }
 
-void http_response::allow_methods(std::uint32_t method_mask, argument_list<std::string_view> extension_methods) {
-    headers_.allow_methods(method_mask, extension_methods.span());
+void http_response::allow_methods(http_methods_view methods) {
+    headers_.allow_methods(methods);
 }
 
 void http_response::remove_header(std::string_view key) noexcept {

@@ -22,6 +22,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/connection_info.h"
 #include "ruvia/context.h"
+#include "ruvia/http_header.h"
 #include "ruvia/http_multipart.h"
 #include "ruvia/middleware.h"
 #include "ruvia/model_json.h"
@@ -199,7 +200,8 @@ public:
             co_return;
         }
         co_await stream->writeln("part 2");
-        const std::array<http_header_view, 1> trailers{{{"X-Example-Complete", "yes"}}};
+        response_headers trailers;
+        trailers.append("X-Example-Complete", "yes");
         co_await std::move(*stream).finish(trailers);
     }
 

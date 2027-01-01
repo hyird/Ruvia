@@ -447,8 +447,9 @@ TEST_P(repository_live_test, macro_free_hosts_composite_save_and_typed_returning
             return item;
         };
         const std::array<borrowed_text, 2> pk_target{"tenant", "id"};
-        const std::array no_op{db_column<live_saved_item, "tenant">().set(db_column<live_saved_item, "tenant">().to_expr()), db_column<live_saved_item, "revision">().set(db_column<live_saved_item, "revision">().to_expr())};
-        const db_conflict_options upsert_ret = db_do_update{db_conflict_columns{pk_target}, {.update_set_ = no_op}};
+        db_updates no_op;
+        no_op.set("tenant", db_column<live_saved_item, "tenant">().to_expr()).set("revision", db_column<live_saved_item, "revision">().to_expr());
+        const db_conflict_options upsert_ret = db_do_update{db_conflict_columns{pk_target}, {.updates_ = no_op}};
         const auto def = co_await repo.insert_builder(live_saved_item{}).on_conflict(upsert_ret).returning().get_first();
         EXPECT_TRUE(def && def->get<"tenant">() == 1 && def->get<"id">() == 1 && def->get<"label">() == "default" && def->get<"label_size">() == 7);
         auto orig = make_key(3);
@@ -897,9 +898,9 @@ TEST(Ruvia, db_repository_pg_builders_joins_ctes_writes_and_cancellation) {
         EXPECT_NE(rep_sql.sql().find(R"(SET "id" = 2)"), std::string_view::npos);
         EXPECT_EQ(rep_sql.sql().find(R"(SET "id" = 1)"), std::string_view::npos);
         const std::array<borrowed_text, 1> conflicts{"id"};
-        const db_assignment dup_upd{"name", db_expr::excluded("name")};
-        const std::array<db_assignment, 2> dup_set{dup_upd, dup_upd};
-        EXPECT_THROW((void)repo.upsert(e, conflicts, {.update_set_ = dup_set}), std::exception);
+        db_updates dup_set;
+        dup_set.set("name", db_expr::excluded("name")).set("name", db_expr::value("duplicate"));
+        EXPECT_THROW((void)repo.upsert(e, conflicts, {.updates_ = dup_set}), std::invalid_argument);
 
         // 5. Pre-cancelled write CTE operation releases input snapshots cleanly.
         stop_source stop;

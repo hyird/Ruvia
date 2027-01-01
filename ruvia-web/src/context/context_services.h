@@ -66,7 +66,7 @@ public:
         }
         resource_options_ = selected;
     }
-    void automatic_options(std::uint32_t methods, std::span<const std::string_view> extensions) noexcept;
+    void automatic_options(http_methods_view methods) noexcept;
     void bind(const std::shared_ptr<const http_cors_policy>& policy);
     void apply(http_response& response) const;
 

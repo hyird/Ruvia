@@ -644,8 +644,82 @@ void write_allow_header_value(http_response_header& header_value, std::uint32_t 
 
 }  // namespace
 
-void http_response_headers::allow_methods(std::uint32_t method_mask, argument_list<std::string_view> extension_methods_list) {
-    const auto extension_methods = extension_methods_list.span();
+bool http_methods_view::contains(std::string_view token) const noexcept {
+    const auto method = classify_http_method(token);
+    return method == http_known_method::unknown ? std::ranges::find(extensions_, token) != extensions_.end() : contains(method);
+}
+
+http_methods::http_methods(http_methods_view methods) :
+    known_(methods.known_mask()) {
+    tokens_.reserve(methods.extensions().size());
+    views_.reserve(methods.extensions().size());
+    for (auto token : methods.extensions()) {
+        views_.emplace_back(tokens_.emplace_back(token));
+    }
+}
+
+http_methods::http_methods(const http_methods& other) :
+    http_methods(static_cast<http_methods_view>(other)) {}
+
+http_methods& http_methods::operator=(const http_methods& other) {
+    if (this != &other) {
+        *this = http_methods(other);
+    }
+    return *this;
+}
+
+http_methods::http_methods(http_methods&& other) noexcept :
+    known_(std::exchange(other.known_, 0)),
+    tokens_(std::move(other.tokens_)),
+    views_(std::move(other.views_)) {}
+
+http_methods& http_methods::operator=(http_methods&& other) noexcept {
+    if (this != &other) {
+        known_ = std::exchange(other.known_, 0);
+        tokens_ = std::move(other.tokens_);
+        views_ = std::move(other.views_);
+    }
+    return *this;
+}
+
+void http_methods::add(http_known_method method) {
+    const auto bit = http_known_method_bit(method);
+    if (!bit) {
+        throw std::invalid_argument("unknown HTTP method requires a token");
+    }
+    known_ |= bit;
+}
+
+void http_methods::add(std::string_view token) {
+    if (const auto method = classify_http_method(token); method != http_known_method::unknown) {
+        add(method);
+        return;
+    }
+    if (!is_valid_http_method_token(token)) {
+        throw std::invalid_argument("invalid HTTP Allow method");
+    }
+    if (std::ranges::find(views_, token) != views_.end()) {
+        return;
+    }
+    // Reserve descriptors first. If token storage grows, rebind short strings.
+    if (views_.size() == views_.capacity()) {
+        views_.reserve(views_.empty() ? 1 : 2 * views_.size());
+    }
+    const bool relocate = tokens_.size() == tokens_.capacity();
+    tokens_.emplace_back(token);
+    if (relocate) {
+        views_.clear();
+        for (const auto& value : tokens_) {
+            views_.emplace_back(value);
+        }
+    } else {
+        views_.emplace_back(tokens_.back());
+    }
+}
+
+void http_response_headers::allow_methods(http_methods_view methods) {
+    const auto method_mask = methods.known_mask();
+    const auto extension_methods = methods.extensions();
     const auto value_size = allow_header_value_size(method_mask, extension_methods);
     for (const auto token : extension_methods) {
         if (!is_valid_http_method_token(token)) {

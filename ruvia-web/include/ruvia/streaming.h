@@ -1,7 +1,9 @@
 #pragma once
 
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -13,6 +15,7 @@
 #include "ruvia/capability_scope.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/http_multipart.h"
 #include "ruvia/http_server_sent_events.h"
@@ -31,6 +34,11 @@ class http_client_request_body_writer;
 namespace detail {
 class response_stream_channel;
 struct streaming_access;
+
+// finish() snapshots its input synchronously, so unlike stored options it
+// can also accept a braced list or a temporary array of views.
+template <typename range_type>
+concept immediate_trailer_list = !std::convertible_to<range_type&&, borrowed_response_headers> && std::constructible_from<argument_list<http_header_view>, range_type&&>;
 }  // namespace detail
 
 class body_reader final {
@@ -132,7 +140,11 @@ public:
 
     /// 返回冷任务前校验预算并拥有化 Trailer，成功返回即消费写入能力。
     /// HTTP/1.0 等分帧无法承载的可选 Trailer 会被省略。
-    [[nodiscard]] task<void> finish(argument_list<http_header_view> trailers = {}, operation_options operation = {}) &&;
+    [[nodiscard]] task<void> finish(borrowed_response_headers trailers = {}, operation_options operation = {}) &&;
+    template <detail::immediate_trailer_list range_type = std::initializer_list<http_header_view>>
+    [[nodiscard]] task<void> finish(range_type&& trailers, operation_options operation = {}) && {
+        return std::move(*this).finish(std::span<const http_header_view>(trailers), std::move(operation));
+    }
 
 private:
     friend class detail::response_stream_channel;
@@ -149,7 +161,11 @@ public:
     [[nodiscard]] task<void> write_comment(borrowed_text comment = {}, operation_options operation = {}) &;
     [[nodiscard]] task<sleep_status> sleep(timeout_duration duration, stop_token stop = {}) &;
     [[nodiscard]] bool aborted() const noexcept;
-    [[nodiscard]] task<void> finish(argument_list<http_header_view> trailers = {}, operation_options operation = {}) &&;
+    [[nodiscard]] task<void> finish(borrowed_response_headers trailers = {}, operation_options operation = {}) &&;
+    template <detail::immediate_trailer_list range_type = std::initializer_list<http_header_view>>
+    [[nodiscard]] task<void> finish(range_type&& trailers, operation_options operation = {}) && {
+        return std::move(*this).finish(std::span<const http_header_view>(trailers), std::move(operation));
+    }
 
 private:
     friend class detail::response_stream_channel;
@@ -165,7 +181,11 @@ public:
     /// 抛 system_error；启动前已停止则不发出字节。非正超时抛 invalid_argument。
     [[nodiscard]] task<std::optional<response_stream_writer>> commit(operation_options operation = {}) &&;
     /// 不生产正文，直接提交并结束响应。
-    [[nodiscard]] task<void> finish(argument_list<http_header_view> trailers = {}, operation_options operation = {}) &&;
+    [[nodiscard]] task<void> finish(borrowed_response_headers trailers = {}, operation_options operation = {}) &&;
+    template <detail::immediate_trailer_list range_type = std::initializer_list<http_header_view>>
+    [[nodiscard]] task<void> finish(range_type&& trailers, operation_options operation = {}) && {
+        return std::move(*this).finish(std::span<const http_header_view>(trailers), std::move(operation));
+    }
 
 private:
     friend class stream_context_response;
@@ -177,7 +197,11 @@ private:
 class sse_head final {
 public:
     [[nodiscard]] task<std::optional<sse_writer>> commit(operation_options operation = {}) &&;
-    [[nodiscard]] task<void> finish(argument_list<http_header_view> trailers = {}, operation_options operation = {}) &&;
+    [[nodiscard]] task<void> finish(borrowed_response_headers trailers = {}, operation_options operation = {}) &&;
+    template <detail::immediate_trailer_list range_type = std::initializer_list<http_header_view>>
+    [[nodiscard]] task<void> finish(range_type&& trailers, operation_options operation = {}) && {
+        return std::move(*this).finish(std::span<const http_header_view>(trailers), std::move(operation));
+    }
 
 private:
     friend class stream_context_response;

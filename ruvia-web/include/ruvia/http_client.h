@@ -32,6 +32,7 @@
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/outbound_bytes.h"
+#include "ruvia/request_headers.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/validation_issue.h"
@@ -86,11 +87,9 @@ private:
 using http_client_json_parser = function_ref<void(std::string_view, http_client_result_budget_lease&&)>;
 class http_client_state;
 class http_client_websocket_transport;
-void set_client_request_header(std::vector<http_header>& headers, std::string_view name, std::string_view value);
-void set_client_basic_auth_header(std::vector<http_header>& headers, std::string_view username, std::string_view password);
-void set_client_bearer_auth_header(std::vector<http_header>& headers, std::string_view token);
-void append_client_request_cookie(std::vector<http_header>& headers, std::string_view name, std::string_view value);
-void append_client_request_headers(std::vector<http_header>& headers, std::span<const http_header_view> fields);
+void set_client_basic_auth_header(request_headers& headers, std::string_view username, std::string_view password);
+void set_client_bearer_auth_header(request_headers& headers, std::string_view token);
+void append_client_request_cookie(request_headers& headers, std::string_view name, std::string_view value);
 void configure_client_request_options(http_client_request_options& target, std::shared_ptr<http_client_informational_callback>* informational_callback, http_client_request_options&& options);
 }  // namespace detail
 
@@ -723,7 +722,7 @@ class http_client_request_builder {
 public:
     derived_type& set_header(std::string_view name, std::string_view value) & RUVIA_LIFETIMEBOUND {
         derived().before_edit();
-        set_client_request_header(headers_, name, value);
+        headers_.set(name, value);
         return derived();
     }
     derived_type&& set_header(std::string_view name, std::string_view value) && RUVIA_LIFETIMEBOUND {
@@ -755,19 +754,19 @@ public:
     }
     derived_type& append_header(std::string_view name, std::string_view value) & RUVIA_LIFETIMEBOUND {
         derived().before_edit();
-        headers_.emplace_back(name, value);
+        headers_.append(name, value);
         return derived();
     }
     derived_type&& append_header(std::string_view name, std::string_view value) && RUVIA_LIFETIMEBOUND {
         return std::move(append_header(name, value));
     }
-    derived_type& append_headers(argument_list<http_header_view> fields) & RUVIA_LIFETIMEBOUND {
+    derived_type& headers(request_headers fields) & RUVIA_LIFETIMEBOUND {
         derived().before_edit();
-        append_client_request_headers(headers_, fields.span());
+        headers_ = std::move(fields);
         return derived();
     }
-    derived_type&& append_headers(argument_list<http_header_view> fields) && RUVIA_LIFETIMEBOUND {
-        return std::move(append_headers(fields.span()));
+    derived_type&& headers(request_headers fields) && RUVIA_LIFETIMEBOUND {
+        return std::move(headers(std::move(fields)));
     }
     // Replaces every per-request option, including the informational callback.
     derived_type& configure(http_client_request_options options) & RUVIA_LIFETIMEBOUND {
@@ -794,7 +793,7 @@ protected:
     }
 
     http_executor client_;
-    std::vector<http_header> headers_;
+    request_headers headers_;
     http_client_request_options request_options_;
 
 private:

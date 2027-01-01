@@ -1449,7 +1449,7 @@ HTTP/1、HTTP/2、HTTP/3 写出器按请求方法校验最终状态。已知方�
 | `headers() &` / `headers() const&` | 左值借用整个首部块（可变或只读），有效至本响应下一次首部变更或销毁；右值重载被删除，拒绝从临时响应取得悬垂引用。 |
 | `take_headers() && noexcept` | 移交首部块，不复制字段字节；源首部为空，状态与正文不变。迭代器应从结果重新获取。 |
 | `header(name) const&` / `unique_header(name) const&` | 按名称大小写不敏感首行查找或三态唯一查找，语义同 [`http_response_headers::header` / `unique_header`](#api-http-response-headers-h)；返回视图借用本响应。右值重载删除。 |
-| 修改首部 | 见 [响应首部](#api-http-response-headers-h)。`clear_headers()`、`reserve_headers()` 对应 `clear()`、`reserve()`。`allow_methods` 先写 `method_mask` 中的已知方法，再追加扩展方法（非空 HTTP token，可借用当前首部存储）。 |
+| 修改首部 | 见 [响应首部](#api-http-response-headers-h)。`clear_headers()`、`reserve_headers()` 对应 `clear()`、`reserve()`。`allow_methods(http_methods_view)` 先按枚举顺序写出已知方法，再按输入顺序追加扩展方法（非空 HTTP token，可借用当前首部存储）。 |
 | `transfer_headers_from(source, mode)` | 按 `mode` 把 `source` 的应用首部复制进本响应，规则见 `http_response_headers::transfer_from`；`assign` 保留目的端 `Content-Type`。 |
 | `commit_headers(staged) noexcept` | 发布一个由 `headers().clone()` 起始、在外部操作期间编辑的首部事务；发布不分配、不失败，`staged` 被置为空且独立。 |
 
@@ -1561,6 +1561,15 @@ HTTP/1、HTTP/2、HTTP/3 写出本地生成的 `Last-Modified` 时，如果它�
 | `size()` / `empty()` | 字段行数 / 是否无字段。 |
 | `header(name) const&` / `unique_header(name) const&` | 大小写不敏感查找第一行的值或三态唯一查找；右值重载删除。 |
 
+`Allow` 使用统一方法集合。`http_methods` 拥有扩展 token，`add()` 接受已知枚举或区分大小写的 token，重复添加同一方法只保留一次。非法 token 或 `http_known_method::unknown` 抛 `std::invalid_argument`。`http_methods_view` 可借用集合左值，也能直接引用路由已有的 `{mask, extensions}`；扩展列表和文本需保持有效，修改集合后重新取视图。用 `contains()` 检查单个方法，用 `known_mask()` 和 `extensions()` 分别读取已知位与扩展项。
+
+```cpp
+ruvia::http_methods methods;
+methods.add(ruvia::http_known_method::get);
+methods.add("PROPFIND");
+response.allow_methods(methods);
+```
+
 变更（输入可以借用当前首部存储；变更后须刷新先前取得的视图。除注明外，失败时抛异常且首部块不变）：
 
 | 成员 | 语义 |
@@ -1577,7 +1586,7 @@ HTTP/1、HTTP/2、HTTP/3 写出本地生成的 `Last-Modified` 时，如果它�
 | `remove_header(key)` | `noexcept` 删除所有同名行；字段名非法、超长或不存在时均静默无操作。匹配键的存储保留到描述符表截短与索引重建完成之后。 |
 | `clear()` | 清空全部字段行与已知字段位掩码，不释放已分配描述符容量。 |
 | `set_cookie(plan)` | 追加 `Set-Cookie`；若已有同名 Cookie，在首个位置替换并删除其余同名行。比较包含前缀的完整线路名称，区分大小写，与 `Domain`、`Path`、`Partitioned` 无关（RFC 10025 §4.1.1）。 |
-| `allow_methods(mask, extension_methods = {})` | 写出 `Allow`，规则见 [6.1.1](#api-http-response-h)；扩展方法非 token 时抛 `std::invalid_argument`。 |
+| `allow_methods(http_methods_view methods)` | 写出 `Allow`，规则见 [6.1.1](#api-http-response-h)；扩展方法非 token 时抛 `std::invalid_argument`。 |
 | `content_range(range)` | 按 `http_content_range_spec{.offset_, .length_, .total_}` 写出 `Content-Range: bytes offset-(offset+length-1)/total`。`length_ == 0` 或范围超出 `total_` 时抛 `std::logic_error`。 |
 | `content_range_unsatisfied(total)` | 写出 `416` 用的 `Content-Range: bytes */total`。 |
 | `add_vary_token(token)` | 把一个字段名 token 或 `*` 合并进 `Vary`：跨行去重（大小写不敏感），已含该成员或已有通配 `*` 时不变且不分配；新增 `*` 复用静态描述符。合并直接写入最终字段存储，完成前保留旧字段，因此 `token` 可借用当前首部、分配失败后可重试。非法 token 抛 `std::invalid_argument`，超长抛 `std::length_error`。 |
@@ -2986,21 +2995,33 @@ if (const auto cookie = ruvia::parse_set_cookie(value)) {
 
 #### 9.6.1 `struct http_cors_policy_options`
 
+```cpp
+ruvia::cors_origins origins;
+origins.exact("https://app.example.com");
+origins.suffix("https://*.partner.example:443");
+
+ruvia::http_cors_policy policy({
+    .allowed_origins_ = std::move(origins),
+    .allowed_methods_ = {"GET", "POST"},
+    .allowed_headers_ = ruvia::cors_request_headers::named({"Content-Type", "X-Token"}),
+    .allow_credentials_ = true,
+});
+```
+
+`cors_origins` 持有规则文本，`exact()`、`suffix()` 可连续追加。迁移时把精确源和尾缀列表中的每一项分别传给这两个操作，不再从字符串形状猜测规则类型。允许任意来源统一写 `ruvia::cors_origins{}.any()`；反射请求首部统一写 `ruvia::cors_request_headers::reflect()`，不用布尔开关或 `"*"`。
+
 | 字段 | 默认值 | 含义 |
 | --- | --- | --- |
-| `allow_any_origin_` | `false` | 允许任意合法 Origin，响应 `Access-Control-Allow-Origin: *`；不能与 `allow_credentials_` 同时开启 |
-| `allowed_origins_` | 空 | 精确 WHATWG 序列化源（如 `"https://example.com"`、`"null"`）、`"*"`（等价于任意 Origin），或以 `.` / `*.` 开头（或含 `://.` / `://*.`）的尾缀模式（按 `allowed_origin_suffixes_` 规则处理） |
-| `allowed_origin_suffixes_` | 空 | 在标签边界上匹配的域名尾缀：`"example.com"` 匹配该主机本身及其子域；`".example.com"` / `"*.example.com"` 只匹配子域；可加方案限定（`"https://.example.com"`，方案只能是 `http` / `https`）与端口限定 |
+| `allowed_origins_` | 空 | `cors_origins`：`exact()` 只匹配指定的 WHATWG 序列化源或 `"null"`；`suffix("example.com")` 匹配该主机及其子域，`suffix(".example.com")` / `suffix("*.example.com")` 只匹配子域，可限定 `http` / `https` 方案及端口；`any()` 允许任意合法 Origin（含 `"null"`），响应 `Access-Control-Allow-Origin: *` |
 | `allowed_methods_` | 空 | 允许的预检方法 token；有 `"*"` 时允许任意具体方法，不再用同列表的具体方法生成固定授权首部 |
-| `allowed_headers_` | 空 | 允许的请求首部名；`"*"` 表示反射 `Access-Control-Request-Headers` |
-| `reflect_request_headers_` | `false` | 反射 `Access-Control-Request-Headers` |
+| `allowed_headers_` | 空 | `cors_request_headers::named({...})` 指定允许的请求首部名；`cors_request_headers::reflect()` 反射 `Access-Control-Request-Headers` |
 | `expose_headers_` | 空 | 写入 `Access-Control-Expose-Headers` 的字段名 |
 | `allow_credentials_` | `false` | 写出 `Access-Control-Allow-Credentials: true`；要求显式 Origin 列表、尾缀或动态源回调 |
 | `max_age_` | 空 | 写出 `Access-Control-Max-Age` |
 
 Fail-Closed 默认语义：
-- **源授权**：不传动态回调时，必须显式配置至少一个有效 `allowed_origins_` / `allowed_origin_suffixes_` 条目（或 `"*"`），或显式设置 `.allow_any_origin_ = true`；三者均未启用（如默认构造的 `http_cors_policy_options{}` 或仅设置了 `allowed_methods_` / `max_age_` 而遗漏源白名单）时，`http_cors_policy` 构造函数直接抛出 `std::invalid_argument`，绝不静默退化为全源放行。
-- **方法与请求首部**：`allowed_methods_` 为空时允许任意具体方法；`allowed_headers_` 为空且 `reflect_request_headers_ == false` 时不放行任何额外预检请求首部（反射任意请求首部必须显式设 `.reflect_request_headers_ = true` 或在 `allowed_headers_` 中包含 `"*"`）。`"*"` 只在配置中表示通配，预检请求中的方法或首部名不能是字面值 `"*"`。
+- **源授权**：没有动态回调且 `allowed_origins_` 为空时，构造 `http_cors_policy` 抛出 `std::invalid_argument`。在同一个 `cors_origins` 上混用 `any()` 和具体规则时，无论先后，追加操作直接抛出 `std::invalid_argument`。
+- **方法与请求首部**：`allowed_methods_` 为空时允许任意具体方法；`allowed_headers_` 为空时不放行任何额外预检请求首部。`named()` 列表中的 `"*"` 是配置错误。预检请求中的方法或首部名也不能是字面值 `"*"`。
 
 #### 9.6.2 `struct http_cors_preflight_input` 与 `class http_cors_preflight_result`
 
@@ -3011,9 +3032,9 @@ Fail-Closed 默认语义：
 
 策略独立拥有配置，可复制、移动。拷贝赋值时若分配失败，目标策略保持不变。`evaluate_preflight` 只判断策略，不知道资源有哪些可用方法；返回的固定方法和首部列表保留配置顺序和拼写。服务端要结合最终响应限制授权，请用 `http_cors_response_plan`。
 
-双参数构造要求非空 `allow_origin`，拒绝与 `allow_any_origin_` 或 `"*"` 联用。允许仅用回调授权，也可与精确源或尾缀取交集：仅在输入为合法序列化源或 `"null"` 且通过已配置的静态限制时，同步调用回调，返回 `true` 才授权。回调只借用本次输入，异常原样传播；跨线程共享策略时回调也必须支持并发调用。静态与动态策略都不会为缺少 `Origin` 的请求授权。
+双参数构造要求非空 `allow_origin`，拒绝与 `any()` 联用。允许仅用回调授权，也可与精确源或尾缀取交集：仅在输入为合法序列化源或 `"null"` 且通过已配置的静态限制时，同步调用回调，返回 `true` 才授权。回调只借用本次输入，异常原样传播；跨线程共享策略时回调也必须支持并发调用。静态与动态策略都不会为缺少 `Origin` 的请求授权。
 
-构造时校验全部配置，通配符不豁免同列表中其他条目的校验。以下情形抛出 `std::invalid_argument`：没有任何有效源规则；动态回调为空或与通配源联用；开启凭据时允许任意来源（包括 `allowed_origins_` 中的 `"*"`）；精确 Origin 不是 WHATWG 序列化源或 `"null"`；尾缀模式为空、方案不是 `http` / `https`、主机不是合法域名（IP 字面量、空端口、首尾为 `.` 均拒绝）；方法不是合法 token；首部名或公开首部名不是合法字段名；`max_age_` 为负。
+构造时校验全部配置，通配方法不豁免同列表中其他条目的校验。以下情形抛出 `std::invalid_argument`：没有任何有效源规则；动态回调为空；`any()` 与凭据或动态回调联用；精确 Origin 不是 WHATWG 序列化源或 `"null"`；尾缀模式为空、方案不是 `http` / `https`、主机不是合法域名（IP 字面量、空端口、首尾为 `.` 均拒绝）；方法不是合法 token；请求首部名为 `"*"`；首部名或公开首部名不是合法字段名；`max_age_` 为负。
 
 | 成员 | 语义 |
 | --- | --- |

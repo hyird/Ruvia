@@ -40,7 +40,7 @@ void validate_insert_columns(std::span<const db_column_info> entity_columns, std
     }
 }
 
-void apply_entity_upsert(db_query& query, std::span<const db_column_info> entity_columns, std::span<db_assignment> updates, std::span<const std::string_view> inserted_columns, const db_conflict_options& options, db_driver driver, std::string_view table, std::string_view qualifier, std::string_view update_date, std::string_view version) {
+void apply_entity_upsert(db_query& query, std::span<const db_column_info> entity_columns, std::span<db_updates::entry> updates, std::span<const std::string_view> inserted_columns, const db_conflict_options& options, db_driver driver, std::string_view table, std::string_view qualifier, std::string_view update_date, std::string_view version) {
     const auto alias = qualifier == table ? std::string_view{} : qualifier;
     const auto resolve_target = [&](const db_conflict_target& target) -> db_conflict_target {
         if (const auto* constraint = std::get_if<db_conflict_constraint>(&target)) {
@@ -75,8 +75,7 @@ void apply_entity_upsert(db_query& query, std::span<const db_column_info> entity
 
     std::optional<db_conflict_target> target;
     std::span<const borrowed_text> conflict_columns;
-    std::span<const borrowed_text> update_columns;
-    std::span<const db_assignment> update_set;
+    std::span<const db_updates::entry> requested;
     const auto* action = std::get_if<db_do_update>(&options);
     if (action) {
         const auto& update = action->update_;
@@ -87,50 +86,38 @@ void apply_entity_upsert(db_query& query, std::span<const db_column_info> entity
         if (const auto* columns = std::get_if<db_conflict_columns>(&*target)) {
             conflict_columns = columns->columns();
         }
-        update_columns = update.update_columns_.view();
-        update_set = update.update_set_.view();
+        requested = update.updates_.view();
     } else {
         if (driver != db_driver::mariadb) {
             throw std::invalid_argument("any_unique_key is specific to MariaDB");
         }
-        const auto& any = std::get<db_any_unique_key>(options);
-        update_columns = any.update_columns_.view();
-        update_set = any.update_set_.view();
+        requested = std::get<db_any_unique_key>(options).updates_.view();
     }
-    for (const auto& name : update_columns) {
-        if (!require_db_column(entity_columns, name).writable_) {
-            throw std::invalid_argument("repository upsert cannot update a generated column");
-        }
-    }
-    for (std::size_t i = 0; i < update_set.size(); ++i) {
-        const auto& item = update_set[i];
-        if (!require_db_column(entity_columns, item.column_).writable_ || item.empty()) {
-            throw std::invalid_argument("upsert expression requires a writable column");
-        }
-        for (std::size_t j = 0; j < i; ++j) {
-            if (update_set[j].column_ == item.column_) {
-                throw std::invalid_argument("duplicate upsert expression column");
-            }
-        }
-    }
+    // Validate before filling the one-slot-per-entity-column scratch space.
+    validate_conflict_updates(requested);
     std::size_t update_count = 0;
     db_expression update_where;
-    for (const auto& column : entity_columns) {
-        const auto name = column.name_;
-        const auto custom = std::ranges::find_if(update_set, [name](const auto& item) {
-            return item.column_ == name;
-        });
-        if (custom == update_set.end()) {
-            const bool selected = update_columns.empty() ? column.conflict_updatable_ && std::ranges::find(inserted_columns, name) != inserted_columns.end() && std::ranges::find(conflict_columns, borrowed_text(name)) == conflict_columns.end() : std::ranges::find(update_columns, borrowed_text(name)) != update_columns.end();
-            if (!selected) {
-                continue;
-            }
-        }
-        const auto value = custom == update_set.end() ? query.excluded(name) : custom->expression(query, table, alias);
+    const auto append = [&](std::string_view name, db_expression value) {
         updates[update_count++] = {name, db_expr(value, {}, db_qualifier_binding::explicit_alias)};
         if (action && action->update_.skip_update_if_no_values_changed_) {
             const auto changed = query.binary(query.column(name, qualifier), db_binary_op::is_distinct_from, value);
             update_where = update_where.empty() ? changed : query.binary(update_where, db_binary_op::or_, changed);
+        }
+    };
+    for (const auto& item : requested) {
+        if (!require_db_column(entity_columns, item.column_).writable_) {
+            throw std::invalid_argument("repository upsert requires a writable column");
+        }
+        append(item.column_, item.value_ ? item.value_->expression(query, table, alias) : query.excluded(item.column_));
+    }
+    if (!has_excluded_update(requested)) {
+        for (const auto& column : entity_columns) {
+            const auto name = column.name_;
+            if (column.conflict_updatable_ && std::ranges::find(inserted_columns, name) != inserted_columns.end() &&
+                std::ranges::find(conflict_columns, borrowed_text(name)) == conflict_columns.end() &&
+                std::ranges::find(requested, borrowed_text(name), &db_updates::entry::column_) == requested.end()) {
+                append(name, query.excluded(name));
+            }
         }
     }
     if (update_count == 0) {
@@ -154,14 +141,14 @@ void apply_entity_upsert(db_query& query, std::span<const db_column_info> entity
     });
     const auto assignments = updates.first(update_count);
     if (driver == db_driver::mariadb) {
-        query.on_conflict(db_any_unique_key{.update_set_ = assignments});
+        query.on_conflict(db_any_unique_key{.updates_ = assignments});
         return;
     }
     if (!action->update_.update_where_.empty()) {
         const auto condition = action->update_.update_where_.expression(query, table, alias);
         update_where = update_where.empty() ? condition : query.binary(update_where, db_binary_op::and_, condition);
     }
-    query.on_conflict(db_do_update{std::move(*target), {.update_set_ = assignments, .update_where_ = update_where}});
+    query.on_conflict(db_do_update{std::move(*target), {.updates_ = assignments, .update_where_ = update_where}});
 }
 
 db_selected_projection apply_projection(db_query& query, std::span<const db_selection> selection, std::string_view qualifier, bool returning, std::string_view root_table, const db_selected_projection* previous) {
@@ -812,11 +799,11 @@ void db_write_builder_core::on_conflict(const db_conflict_options& options) {
         heap_inserted.insert(heap_inserted.end(), inserted_overflow_.begin(), inserted_overflow_.end());
         inserted = heap_inserted;
     }
-    std::array<db_assignment, 64> inline_updates{};
-    std::vector<db_assignment> heap_updates;
-    std::span<db_assignment> updates;
+    std::array<db_updates::entry, 64> inline_updates{};
+    std::vector<db_updates::entry> heap_updates;
+    std::span<db_updates::entry> updates;
     if (meta_->columns_.size() <= inline_updates.size()) {
-        updates = std::span<db_assignment>(inline_updates.data(), meta_->columns_.size());
+        updates = std::span(inline_updates).first(meta_->columns_.size());
     } else {
         heap_updates.resize(meta_->columns_.size());
         updates = heap_updates;

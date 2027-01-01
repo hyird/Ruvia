@@ -767,6 +767,9 @@ void verify_standalone_origins_and_host_cancel(server& srv) {
                     const auto rejected = co_await src.get("/fluent/inspect").set_header("rEfErEr", referer).send();
                     EXPECT_TRUE(!rejected && rejected.error().code() == ruvia::http_client_errc::invalid_request && !rejected.error().request_written());
                 }
+                const std::array tagged{ruvia::http_header_view::forward("Referer", "https://example.test/private")};
+                const auto blocked = co_await src.get("/fluent/inspect").headers(tagged).send();
+                EXPECT_TRUE(!blocked && blocked.error().code() == ruvia::http_client_errc::invalid_request && !blocked.error().request_written());
                 const auto referrer = s.targets().secure_ + "/private";
                 const auto tls = client.executor("secure");
                 auto secure_request = unwrap_client(co_await tls.head("/fluent/inspect").set_header("Referer", referrer).send());
@@ -901,7 +904,7 @@ TEST(Ruvia, http_client_fluent_ownership_json_pipe_redirects_and_websocket) {
                         std::string path("/fluent/inspect"), name("x-owned"), value("owned-value"), qn("escaped name"), qv("a &b=+/%?#\xc3\xa9"), sv("span-value"), body("owned-payload");
                         const std::array fields{ruvia::http_header_view{"x-span", sv}};
                         auto req = origin.post(path);
-                        req.set_header(name, value).append_headers(fields).query(qn, qv).body(std::as_bytes(std::span(body)));
+                        req.headers(fields).set_header(name, value).query(qn, qv).body(std::as_bytes(std::span(body)));
                         path = "/changed";
                         name = "x-changed";
                         value = "changed";
@@ -1122,7 +1125,11 @@ TEST(Ruvia, http_client_builders_set_header_replaces_first_and_clears_case_insen
         const auto origin = client.executor();
         const std::array batch{ruvia::http_header_view{"X-Middle", "keep-middle"}, ruvia::http_header_view{"X-DUP", "second"}};
         const auto apply = [&](auto& builder) {
-            builder.append_header("X-Before", "keep-before").append_header("x-dup", "first").append_headers(batch).append_header("x-DuP", "third").set_header("X-Dup", "final").append_header("X-After", "keep-after");
+            ruvia::request_headers fields;
+            fields.append("X-Before", "keep-before");
+            fields.append("x-dup", "first");
+            fields.append(batch);
+            builder.set_header("X-Discard", "obsolete").headers(std::move(fields)).append_header("x-DuP", "third").set_header("X-Dup", "final").append_header("X-After", "keep-after");
         };
         auto req = origin.get("/req");
         apply(req);
@@ -1149,6 +1156,7 @@ TEST(Ruvia, http_client_builders_set_header_replaces_first_and_clears_case_insen
         const auto pos_after = wire.find("X-After: keep-after\r\n");
         EXPECT_TRUE(pos_before != std::string::npos && pos_before < pos_dup && pos_dup < pos_middle && pos_middle < pos_after && pos_after != std::string::npos);
         EXPECT_TRUE(wire.find("first") == std::string::npos && wire.find("second") == std::string::npos && wire.find("third") == std::string::npos);
+        EXPECT_EQ(wire.find("obsolete"), std::string::npos);
     }
 }
 

@@ -1345,10 +1345,12 @@ TEST(Ruvia, http2_client_retries_idempotent_only_preserves_headers_and_handles_h
     },
         [&caller](ruvia::http_client& client) -> ruvia::task<void> {
         auto req = client.executor().get("/");
-        req.append_header("Cookie", caller);
+        ruvia::request_headers headers;
+        headers.append("Cookie", caller);
         std::array<ruvia::http_header_view, 20> extra;
         extra.fill({"X-Extra", "value"});
-        req.append_headers(extra);
+        headers.append(extra);
+        req.headers(std::move(headers));
         req.append_header("X-Last", "kept");
         auto resp = unwrap_client(co_await std::move(req).send());
         EXPECT_EQ(response_text(unwrap_client(co_await resp.bytes())), "ok");

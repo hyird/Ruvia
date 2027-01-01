@@ -11,9 +11,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
-#include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
 #include "ruvia/detail/route_registration.h"
 #include "ruvia/dispatch_configuration.h"
@@ -21,13 +19,13 @@
 #include "ruvia/function_ref.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_error.h"
-#include "ruvia/http_header.h"
 #include "ruvia/http_server.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/middleware.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/rate_limiting.h"
+#include "ruvia/request_headers.h"
 #include "ruvia/routes.h"
 #include "ruvia/validation_issue.h"
 #include "ruvia/worker_capability.h"
@@ -92,9 +90,9 @@ public:
         return std::move(append_header(name, value));
     }
 
-    test_request& append_headers(argument_list<http_header_view> headers) & RUVIA_LIFETIMEBOUND;
-    test_request&& append_headers(argument_list<http_header_view> headers) && RUVIA_LIFETIMEBOUND {
-        return std::move(append_headers(headers.span()));
+    test_request& headers(request_headers fields) & RUVIA_LIFETIMEBOUND;
+    test_request&& headers(request_headers fields) && RUVIA_LIFETIMEBOUND {
+        return std::move(headers(std::move(fields)));
     }
 
     test_request& query(std::string_view name, std::string_view value) & RUVIA_LIFETIMEBOUND;
@@ -184,7 +182,7 @@ private:
 
     std::string method_;
     std::string target_;
-    std::vector<std::pair<std::string, std::string>> headers_;
+    request_headers headers_;
     std::string cookies_;
     std::string body_;
     std::string remote_address_{"127.0.0.1"};

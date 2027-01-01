@@ -44,8 +44,7 @@ struct db_lock_options final {
 
 // MariaDB ON DUPLICATE KEY UPDATE 没有显式目标、谓词或 DO NOTHING。
 struct db_any_unique_key final {
-    borrowed_span<borrowed_text> update_columns_{};
-    borrowed_span<db_assignment> update_set_{};
+    borrowed_span<db_updates::entry> updates_{};
 };
 
 using db_conflict_options = std::variant<db_do_update, db_do_nothing, db_any_unique_key>;
@@ -83,7 +82,7 @@ struct db_column_info;
 // conflict update reused by its skip-unchanged condition keeps one $n.
 template <typename e_type, typename c_type>
 db_expression entity_column_value(db_query& query, const e_type& entity);
-void apply_entity_upsert(db_query& query, std::span<const db_column_info> entity_columns, std::span<db_assignment> updates, std::span<const std::string_view> inserted_columns, const db_conflict_options& options, db_driver driver, std::string_view table, std::string_view qualifier, std::string_view update_date, std::string_view version);
+void apply_entity_upsert(db_query& query, std::span<const db_column_info> entity_columns, std::span<db_updates::entry> updates, std::span<const std::string_view> inserted_columns, const db_conflict_options& options, db_driver driver, std::string_view table, std::string_view qualifier, std::string_view update_date, std::string_view version);
 
 }  // namespace detail
 
@@ -340,7 +339,7 @@ private:
     friend class db_repository;
     template <typename e_type, typename c_type>
     friend db_expression detail::entity_column_value(db_query& query, const e_type& entity);
-    friend void detail::apply_entity_upsert(db_query& query, std::span<const detail::db_column_info> entity_columns, std::span<db_assignment> updates, std::span<const std::string_view> inserted_columns, const db_conflict_options& options, db_driver driver, std::string_view table, std::string_view qualifier, std::string_view update_date, std::string_view version);
+    friend void detail::apply_entity_upsert(db_query& query, std::span<const detail::db_column_info> entity_columns, std::span<db_updates::entry> updates, std::span<const std::string_view> inserted_columns, const db_conflict_options& options, db_driver driver, std::string_view table, std::string_view qualifier, std::string_view update_date, std::string_view version);
 
     [[nodiscard]] db_query& target_query() noexcept {
         return *this;

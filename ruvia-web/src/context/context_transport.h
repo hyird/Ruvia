@@ -17,6 +17,7 @@
 #include "ruvia/capability_scope.h"
 #include "ruvia/context_response.h"
 #include "ruvia/function_ref.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_priority.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response.h"
@@ -98,9 +99,8 @@ public:
     [[nodiscard]] response_send_progress send_progress() const noexcept;
     [[nodiscard]] task<sleep_status> sleep(timeout_duration duration, stop_token stop);
     enum class finish_from { head,
-        body_or_dispatch,
-        forwarded_body };
-    [[nodiscard]] task<void> finish(argument_list<http_header_view> trailers = {}, operation_options operation = {}, finish_from origin = finish_from::body_or_dispatch);
+        body_or_dispatch };
+    [[nodiscard]] task<void> finish(borrowed_response_headers trailers = {}, operation_options operation = {}, finish_from origin = finish_from::body_or_dispatch);
 
 private:
     friend struct streaming_access;

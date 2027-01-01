@@ -193,7 +193,7 @@ void exercise_client(bool reset_peer, bool secure = false) {
         }
     }, [&](ruvia::http_client& client) -> ruvia::task<void> {
         const std::array<ruvia::http_header_view, 1> hdr{{{"X-Client", "unified"}}};
-        auto ws = (co_await client.executor().websocket("/").append_headers(hdr).deflate({.compression_ = {.enabled_ = true}}).connect()).value();
+        auto ws = (co_await client.executor().websocket("/").headers(hdr).deflate({.compression_ = {.enabled_ = true}}).connect()).value();
         if (reset_peer) {
             reset_obs = !(co_await ws.read()).has_value();
         } else {

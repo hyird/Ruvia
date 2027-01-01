@@ -111,7 +111,7 @@ void apply_error_response_metadata(http_response& response, http_error_view erro
         response.header("Accept-Encoding", error.accepted_codings());
     }
     if (response.status() == http_status::method_not_allowed && error.has_allowed_methods() && !response.header("Allow")) {
-        response.allow_methods(error.allowed_methods(), error.extension_methods());
+        response.allow_methods(error.allowed_methods());
     }
 }
 

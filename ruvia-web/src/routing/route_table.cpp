@@ -806,15 +806,15 @@ task<void> detail::route_table::dispatch_buffered_response(const http_request& r
                 // document-root file -- does not support it. Allow names what
                 // the routes register for this path plus what the file supports.
                 const auto* denied = resolution.method_not_allowed();
-                const auto methods = (denied ? denied->allowed_methods() : 0U) | (has_file ? document_root_method_mask : 0U);
-                const auto extensions = denied ? denied->extension_methods() : std::span<const std::string_view>{};
+                const auto routed = denied ? denied->allowed_methods() : http_methods_view{};
+                const http_methods_view methods{routed.known_mask() | (has_file ? document_root_method_mask : 0U), routed.extensions()};
                 if (method == http_known_method::options) {
-                    services.cors().automatic_options(methods, extensions);
+                    services.cors().automatic_options(methods);
                     auto& staged = unmatched_response.emplace();
-                    staged.allow_methods(methods, extensions);
+                    staged.allow_methods(methods);
                     staged.status(http_status::no_content);
                 } else {
-                    error = http_error_view{.status_ = http_status::method_not_allowed, .message_ = "method not allowed", .allowed_methods_ = methods, .extension_methods_ = extensions};
+                    error = http_error_view{.status_ = http_status::method_not_allowed, .message_ = "method not allowed", .allowed_methods_ = methods};
                 }
             }
 

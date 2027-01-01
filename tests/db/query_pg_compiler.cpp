@@ -324,8 +324,9 @@ TEST(Ruvia, pg_query_dml_distinct_on_locks_joins_set_ops_and_validation) {
     EXPECT_THROW((void)del.query().compile(db_driver::mariadb), std::exception);
 
     const borrowed_text target_cols[]{"id"};
-    const db_assignment upd_set[]{{"payload", pg_expr::json_concat(db_expr::column("payload"), db_expr::excluded("payload"))}};
-    upsert.insert_into("events", {"id", "payload"}, "e").values({db_expr::value(1), pg_expr::jsonb_build_object({db_expr::value("ts"), pg_expr::clock_timestamp()})}).on_conflict(db_do_update{db_conflict_columns{target_cols, pg_expr::ilike(db_expr::column("kind"), "metric%")}, {.update_set_ = upd_set, .update_where_ = pg_expr::json_get_text(db_expr::table_column("e", "payload"), "locked") != "true"}}).returning({db_expr::column("id")});
+    db_updates upd_set;
+    upd_set.set("payload", pg_expr::json_concat(db_expr::column("payload"), db_expr::excluded("payload")));
+    upsert.insert_into("events", {"id", "payload"}, "e").values({db_expr::value(1), pg_expr::jsonb_build_object({db_expr::value("ts"), pg_expr::clock_timestamp()})}).on_conflict(db_do_update{db_conflict_columns{target_cols, pg_expr::ilike(db_expr::column("kind"), "metric%")}, {.updates_ = upd_set, .update_where_ = pg_expr::json_get_text(db_expr::table_column("e", "payload"), "locked") != "true"}}).returning({db_expr::column("id")});
     const auto us = upsert.compile();
     EXPECT_NE(us.sql().find(R"("clock_timestamp"())"), std::string_view::npos);
     EXPECT_NE(us.sql().find(R"(ON CONFLICT ("id") WHERE ("kind" ILIKE )"), std::string_view::npos);
@@ -333,7 +334,9 @@ TEST(Ruvia, pg_query_dml_distinct_on_locks_joins_set_ops_and_validation) {
     pg_query conflict_constraint;
     conflict_constraint.insert_into("d", {"id"}).values({db_expr::value(1)}).on_conflict(db_do_nothing{db_conflict_constraint{"d_pkey"}});
     EXPECT_NE(sql_of(conflict_constraint).find(R"(ON CONSTRAINT "d_pkey" DO NOTHING)"), std::string::npos);
-    conflict_constraint.on_conflict(db_do_update{db_conflict_constraint{"d_pkey"}, {.update_columns_ = target_cols}});
+    db_updates upd_id;
+    upd_id.excluded("id");
+    conflict_constraint.on_conflict(db_do_update{db_conflict_constraint{"d_pkey"}, {.updates_ = upd_id}});
     EXPECT_NE(sql_of(conflict_constraint).find(R"(ON CONSTRAINT "d_pkey" DO UPDATE SET "id" = excluded."id")"), std::string::npos);
 
     // DISTINCT ON parameter reuse & signed-zero preservation.

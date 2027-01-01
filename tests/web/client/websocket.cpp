@@ -390,7 +390,7 @@ TEST(Ruvia, websocket_client_handshake_large_head_subprotocols_user_agent_and_re
                 .dial_host_ = std::string("127.0.0.1"),
                 .dial_port_ = origin.port(),
             };
-            return client.executor().websocket(path).append_headers(large_headers).configure(std::move(opts)).connect();
+            return client.executor().websocket(path).headers(large_headers).configure(std::move(opts)).connect();
         }();
         connected = unwrap_client(co_await std::move(pending)).connected();
     });
@@ -454,7 +454,7 @@ TEST(Ruvia, websocket_client_handshake_large_head_subprotocols_user_agent_and_re
             }
         },
             [&tc](ruvia::http_client& client) -> ruvia::task<void> {
-            (void)unwrap_client(co_await client.executor().websocket("/").append_headers(tc.headers_).connect());
+            (void)unwrap_client(co_await client.executor().websocket("/").headers(tc.headers_).connect());
         });
         ruvia::http1_server_request_parser parsed;
         EXPECT_TRUE(parsed.parse(request).holds<ruvia::decode_complete>());

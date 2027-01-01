@@ -377,7 +377,7 @@ ruvia::app()
         .compression_ = ruvia::compression_config{},
     })
     .use<ruvia::cors_middleware>(ruvia::http_cors_policy_options{
-        .allowed_origins_ = {"https://app.example.com"},
+        .allowed_origins_ = ruvia::cors_origins{}.exact("https://app.example.com"),
     })
     .append_listener({
         .address_ = "0.0.0.0",
@@ -1259,14 +1259,14 @@ app.on_error_at({.prefix_ = "/api", .handler_ = &api_error});
 
 `validation_issue` 与 `validation_issue_options` 定义于 [`"ruvia/validation_issue.h"`](#api-validation-issue-h) 并被本头引入：每段文本仅保留不超过 `max_validation_text_bytes` 的最长合法 UTF-8 前缀，公开收集入口为 [`validator`](#api-model-rules-h)。
 
-`http_error_view`：支持指定初始化的非拥有错误元数据视图（`borrowed_text`、`borrowed_span` 与 `borrowed_validation_issues` 自动拒绝临时拥有型字符串/容器）；提供 `status()`、`status_text()`、`code()`、`message()`、`details()`、`validation_issues()`、`accepted_codings()`、`allowed_methods()`、`extension_methods()`、`has_allowed_methods()` 访问器及显式拥有化 `http_error_value to_owned() const`。
+`http_error_view`：支持指定初始化的非拥有错误元数据视图（`borrowed_text`、`borrowed_span` 与 `borrowed_validation_issues` 自动拒绝临时拥有型字符串/容器）；提供 `status()`、`status_text()`、`code()`、`message()`、`details()`、`validation_issues()`、`accepted_codings()`、`allowed_methods()`、`has_allowed_methods()` 访问器及显式拥有化 `http_error_value to_owned() const`。
 
 - `validation_issues_`：校验诊断
-- `allowed_methods_`：`405` 允许的已知 HTTP 方法位掩码（`http_known_method_bit(method)` 按位或，含隐式 `HEAD`/`OPTIONS` 及静态文件支持的方法）
+- `allowed_methods_`：`405` 的 `http_methods_view`，同时借用已注册的扩展方法并携带标准方法位掩码（含隐式 `HEAD`/`OPTIONS` 及静态文件支持的方法）。原先分传的位掩码与扩展列表改用 `{mask, extensions}`，手工构造可直接传 `http_methods` 左值。跨异步边界保留时使用 `to_owned()`。
 
-`on_error` 可直接检查结构化 `error.allowed_methods()` 位掩码、`error.extension_methods()` 与 `error.has_allowed_methods()`，无需手拆字符串。无论是路由自动触发的 `405`，还是业务主动调用 `ruvia::response::error` / `c.response().respond_error` / `c.response().invoke_error` 传入携带允许方法集的 `405` `http_error_view`，只要最终响应仍为 `405` 且业务未自行设置 `Allow`，框架都会经 `http_response::allow_methods` 自动补齐规范的 `Allow` 头；若 `on_error` 将状态改为 `404` 等非 `405` 状态，自动补入的 `Allow` 会被移除（业务显式设置的 `Allow` 原样保留）。
+`on_error` 可直接检查结构化 `error.allowed_methods().contains("PROPFIND")`、`error.allowed_methods().extensions()` 与 `error.has_allowed_methods()`，无需手拆字符串。无论是路由自动触发的 `405`，还是业务主动调用 `ruvia::response::error` / `c.response().respond_error` / `c.response().invoke_error` 传入携带允许方法集的 `405` `http_error_view`，只要最终响应仍为 `405` 且业务未自行设置 `Allow`，框架都会经 `http_response::allow_methods` 自动补齐规范的 `Allow` 头；若 `on_error` 将状态改为 `404` 等非 `405` 状态，自动补入的 `Allow` 会被移除（业务显式设置的 `Allow` 原样保留）。
 
-手工构造 `405` 且没有提供方法集时，须显式设置 `Allow`（可用 `allow_methods(0)` 表示暂不允许任何方法）。`401` 和 `407` 分别须提供 `WWW-Authenticate` 和 `Proxy-Authenticate` 质询。写出器不会猜测认证方案或允许的方法；缺少必需字段的响应头不能提交。
+手工构造 `405` 且没有提供方法集时，须显式设置 `Allow`（可用 `allow_methods({})` 表示暂不允许任何方法）。`401` 和 `407` 分别须提供 `WWW-Authenticate` 和 `Proxy-Authenticate` 质询。写出器不会猜测认证方案或允许的方法；缺少必需字段的响应头不能提交。
 
 <a id="web-middleware"></a>
 
@@ -1389,18 +1389,18 @@ public:
 ```cpp
 // 静态：只允许这个前端访问。
 host.use<ruvia::cors_middleware>(ruvia::http_cors_policy_options{
-    .allowed_origins_ = {"https://app.example.com"},
+    .allowed_origins_ = ruvia::cors_origins{}.exact("https://app.example.com"),
     .allowed_methods_ = {"GET", "POST"},
-    .allowed_headers_ = {"Content-Type"},
+    .allowed_headers_ = ruvia::cors_request_headers::named({"Content-Type"}),
 });
 
 // 动态：应用可以随时用 enabled->store(false) 停止向该源授权。
 auto enabled = std::make_shared<std::atomic<bool>>(true);
 other_host.use<ruvia::cors_middleware>(
     ruvia::http_cors_policy_options{
-        .allowed_origin_suffixes_ = {"https://*.example.com:443"},
+        .allowed_origins_ = ruvia::cors_origins{}.suffix("https://*.example.com:443"),
         .allowed_methods_ = {"GET", "POST"},
-        .allowed_headers_ = {"Content-Type", "X-CSRF-Token"},
+        .allowed_headers_ = ruvia::cors_request_headers::named({"Content-Type", "X-CSRF-Token"}),
         .expose_headers_ = {"X-Request-Id"},
         .allow_credentials_ = true,
     },
@@ -1651,6 +1651,7 @@ ruvia::task<void> stream_events(ruvia::stream_context& c) {
 
 - `commit`：提交响应头（含 session 持久化），返回字节写入器；提交前失败仍可由框架替换为缓冲错误响应
 - `finish`：两种头都可直接提交并结束空正文，可附 Trailer；状态禁止 Trailer 时在发送头前拒绝非空 Trailer
+- **尾字段输入**：普通流和 SSE 的头、写入器都可调用 `finish(trailers, operation)`。`borrowed_response_headers` 可直接借用已有的 `response_headers` 或 `http_header_view` 数组、`span`；`finish` 也接受花括号列表和临时视图容器。返回冷任务前即检查预算并复制字段名和值，保留顺序、重复项以及逐项的生成（`append`）或原样转发（`forward`）来源。转发仍须遵守尾字段禁用规则。
 
 - **无正文**：HEAD、304、204 等正常完成返回 `std::nullopt`，不触发取消。此时无需再结束响应，也没有可用于写入或睡眠的句柄。
 - **一次性操作**：`commit()` 和 `finish()` 仅接受右值；命名的头用 `std::move(head).commit()`。冷任务返回时即消费句柄，即使之后丢弃任务或启动失败也不恢复。移后、已消费或请求结束的句柄不能发起操作，否则同步抛 `std::logic_error`。已创建的任务绑定到请求而非局部句柄；请求结束时撤销未启动的任务，已启动的任务须在处理器返回前等待完成。
@@ -1665,7 +1666,9 @@ if (!writer) {
     co_return;
 }
 co_await writer->writeln("hello");
-co_await std::move(*writer).finish();
+ruvia::response_headers trailers;
+trailers.append("X-Result", "success");
+co_await std::move(*writer).finish(trailers);
 ```
 
 - `write`：写正文；复制视图、接管拥有型右值，或用 `shared_bytes` 保活共享缓存（见 [`outbound_bytes`](ruvia-http.md#api-outbound-bytes-h)）。遵循协议背压；逐块写入不等同于 `send()` 的完整响应写出确认
@@ -2281,7 +2284,7 @@ ruvia::app().install(ruvia::use_http_client({
 
 - **两种拥有者**：独立 `http_client(worker_ref, ...)` 可直接用于其他项目，不要求 `application`、路由或 `context`；应用或独立服务器内用 `.install(ruvia::use_http_client(config))` / `.install(ruvia::use_http_client_worker(worker_config))` 注册，处理器经纯能力自由函数 `ruvia::http(c)` / `ruvia::http(c, alias)` 借用，独立拥有者经 `executor()` / `executor(alias)` 借用。两者都返回 `http_executor` 句柄。
 - **句柄作用域**：请求中的 `http_executor` 受请求作用域约束，不能跨请求保存；`with_options(operation_options)` 附加用户取消与更紧期限，但不能替换请求宿主取消。
-- **单次消费构建器**：`http_client_request`、`http_client_tunnel_request`、`http_client_websocket_request` 的终结方法为 `&&` 限定，设置方法保持值类别，具名构建器须用 `std::move(builder).send()` 等右值形式消费。首部操作提供 `.set_header(name, value)`（替换首条同名字段并擦除后续全部大小写不敏感重复行）、`.append_header(name, value)` 与 `.append_headers(argument_list<http_header_view>)`。构建器在返回冷任务前拥有全部输入。允许重定向时，各跳共享超出字符串内联容量的不可变缓冲正文；丢弃正文时也移除 `Last-Modified` 等正文相关首部（RFC 9110 §15.4），在途驱动仍持有自己的正文份额。
+- **单次消费构建器**：`http_client_request`、`http_client_tunnel_request`、`http_client_websocket_request` 的终结方法为 `&&` 限定，设置方法保持值类别，具名构建器须用 `std::move(builder).send()` 等右值形式消费。三者与 `test_request` 共用[请求首部集合](#api-request-headers-h)。构建器在返回冷任务前拥有全部输入。允许重定向时，各跳共享超出字符串内联容量的不可变缓冲正文；丢弃正文时也移除 `Last-Modified` 等正文相关首部（RFC 9110 §15.4），在途驱动仍持有自己的正文份额。
 - **请求认证**：`.basic_auth(username, password)` 和 `.bearer_auth(token)` 设置 `Authorization` 请求头。Basic 用户名不能含 `:`，用户名和密码都不能含 ASCII 控制字节（`0x00`–`0x1F`、`0x7F`）；密码允许 `:`（RFC 7617 §2）。Bearer 须符合 RFC 6750 §2.1 的 `b64token` 语法。非法输入抛 `std::invalid_argument`，不替换已有凭据。使用验证对端身份的 HTTPS 连接传输凭据。
 - **来源字段**：明文 HTTP 请求若自生成的 `Referer` 指向 `https:` 或 `wss:`，客户端在写出请求前返回 `invalid_request`。自动跟随跨源重定向时移除自生成的 `Referer`，即使回调允许降级也不携带。`field_source_ = forwarded` 保留原值（[RFC 9110 §§10.1.3、15.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.1.3)）。
 - **终结动词**：`send()` 一次 HTTP 交换；`upload()` 流式上传交换；`proxy_to()` 双向流式转发；`upgrade()` 建立 HTTP/1.1 Upgrade 隧道；`open()` 建立 `CONNECT` / `CONNECT-UDP` 隧道；`connect()` 建立客户端 WebSocket。
@@ -2371,13 +2374,31 @@ co_return ruvia::response::text(std::move(*body).take_text());
 - `resolve_dns`：同上，解析指定主机（空/非法主机名同步抛 `std::invalid_argument`）
 - `close_connection`：按物理连接 id 关闭（旧 id 不命中新连接）；共享多路复用连接上的流一并终止
 
+<a id="api-request-headers-h"></a>
+
+#### `request_headers.h`：请求首部集合
+
+源码：[`request_headers.h`](../ruvia-web/include/ruvia/request_headers.h)（`http_client.h` 和 `test_app.h` 均已包含）
+
+```cpp
+ruvia::request_headers headers;
+headers.set("Accept", "application/json");
+headers.append("X-Tag", "a");
+headers.append("X-Tag", "b");
+auto result = co_await ruvia::http(c).get("/users").headers(std::move(headers)).send();
+```
+
+- `headers(std::move(fields))` 接管整个集合，**替换**构建器此前设置的所有请求首部，包括认证、Cookie 和正文类型；传集合左值则复制。空集合清空这些字段。客户端配置与协议自动生成的字段不受此操作影响。
+- `.headers(source)` 也可直接传首部列表、`http_header_view` 数组、`std::vector<http_header>` 或其他 [`http_header_range_view`](ruvia-http.md#api-http-header-views-h) 支持的来源。调用时即复制，不要求借用对象存活到发送或测试派发时。
+- `set(name, value)` 在首条同名行的位置写入新名称和值，并移除其余同名行（ASCII 大小写不敏感）；不存在则追加。`append(name, value)` 追加新行，不合并同名字段。构建器的 `.set_header()` 和 `.append_header()` 分别提供相同的单项操作。
+- `append(field)` 和 `append(source)` 按原顺序保留重复行与每行的 `forwarded()` 标记；按名称和值写入的新行则标为生成。逐行标记不会切换出站请求的 `field_source_`，也不放宽发送校验。集合支持 `size()` 和只读遍历，修改后应重新取得迭代器。
+- 迁移批量追加时，不要把多次追加改成多次 `.headers()`：先在同一个 `request_headers` 上依次 `append(source)`，最后一次性交给构建器。
+
 #### `http_client_request`
 
 设置方法的 `&` 版本返回 `http_client_request&`，`&&` 版本返回 `http_client_request&&`（`std::move` 自身），值类别保持。
 
-- `set_header`：替换首条同名字段并擦除后续全部大小写不敏感同名重复行；若不存在则追加
-- `append_header`：追加单条字段（保留同名重复行）
-- `append_headers`：复制并按输入顺序追加所有字段，包括同名字段
+- `headers`、`set_header`、`append_header`：整体替换或逐项编辑[请求首部](#api-request-headers-h)
 - `cookie`：校验 RFC 10025 Cookie 名称/值语法后向唯一 `Cookie` 请求头追加 `"name=value"`（非法 token/cookie-octet 同步抛 `std::invalid_argument`）
 - `form`：设置原始或由 `RUVIA_MODEL` 序列化的 `application/x-www-form-urlencoded` 正文（模型版需按需包含 [`"ruvia/model_form.h"`](#api-model-form-h)）并设置 `Content-Type`
 - `on_redirect`：每跳（同源与跨源）跟随前回调，返回 `false` 停止并返回重定向响应
@@ -2393,8 +2414,7 @@ co_return ruvia::response::text(std::move(*body).take_text());
 
 由 `connect(authority)` 或 `connect_udp(path)` 构建；设置方法同样保持值类别。
 
-- `set_header`：替换首条同名字段并擦除后续全部大小写不敏感重复行；若不存在则追加
-- `append_headers`：复制并按输入顺序追加所有字段，包括同名字段
+- `headers`、`set_header`、`append_header`：整体替换或逐项编辑[请求首部](#api-request-headers-h)
 - `basic_auth`、`bearer_auth`、`cookie`：与 `http_client_request` 共享的认证与 Cookie 构建器方法
 - `target`：覆盖请求目标
 - `open`：建立隧道（仅右值消费；`config.idle_timeout_` 非正值同步抛 `std::invalid_argument`）
@@ -2405,7 +2425,7 @@ co_return ruvia::response::text(std::move(*body).take_text());
 
 同一客户端拥有者在同一 Worker 上的所有 alias 共用握手限制：同一 IP 和端口一次只允许一个 WebSocket 处于建连与握手阶段（[RFC 6455 §4.1 勘误 3473](https://www.rfc-editor.org/errata/eid3473)）。新连接按实际拨号候选地址协调，复用连接按对端地址协调；IPv4 映射地址视为对应 IPv4 地址。等待计入握手期限，可被取消。握手成功或失败后释放名额，不等已建立的会话关闭；普通 HTTP 请求不受此限制。
 
-- `set_header`：替换首条同名应用字段并擦除后续大小写不敏感重复行；若不存在则追加
+- `headers`、`set_header`、`append_header`：整体替换或逐项编辑[应用请求首部](#api-request-headers-h)
 - `basic_auth`、`bearer_auth`、`cookie`：与 `http_client_request` 共享的认证与 Cookie 构建器方法
 - `deflate`：`permessage-deflate` 提议（[ruvia-http](ruvia-http.md#api-websocket-protocol-h)）
 - `lifecycle`：活性策略（见 [`"ruvia/websocket.h"`](#api-websocket-h)）；Pong 过期只在接收能观察时运行，阻塞写保留独立活性界限；无 Ping 间隔则不探测
@@ -3051,7 +3071,7 @@ auto res = app.dispatch(
 - **分发配置**：`routes` / `clear_routes`、中间件、Worker 状态、回退处理器、静态根、限流及 `install` 继承自 [`dispatch_configuration<test_app>`](#api-dispatch-configuration-h)，在首次 `dispatch()` 前接受。
 - 示例：[`testing.cpp`](../examples/testing.cpp)。
 
-`test_request` 拥有输入，副本可独立复用。默认远端为 `127.0.0.1:0`。`set_header` 替换首行并删除大小写无关的重复项，`append_header` 保留重复；`cookie` 合并进唯一 Cookie 行，查询名和值分别百分号编码。`json` / `form` 同时替换 Content-Type。
+`test_request` 拥有输入，副本可独立复用。默认远端为 `127.0.0.1:0`。`headers` 整体替换[请求首部](#api-request-headers-h)，`set_header` 替换首行并删除大小写无关的重复项，`append_header` 保留重复；连续调用 `cookie` 合并成一行，查询名和值分别百分号编码。`json` / `form` 同时替换 Content-Type。
 
 默认 `test_app` 独占 Worker 和阻塞池；借用外部 [Worker](ruvia-core.md#api-worker-ref-h) 或[池](ruvia-core.md#api-worker-pool-h)时，调用方须已在另一线程启动并保证其活过测试应用，应用不停止或 join 它。无效句柄或空池抛 `std::invalid_argument`。
 
@@ -3548,10 +3568,11 @@ auto rows = co_await db.query(stmt.sql(), stmt.params());
 
 ruvia::db_query ins;
 const std::array<ruvia::borrowed_text, 1> target{"email"};
-const std::array<ruvia::borrowed_text, 1> update{"name"};
+ruvia::db_updates updates;
+updates.excluded("name").set("updated_at", db_expr::now());
 ins.insert_into("users", {"email", "name"})
     .values({db_expr::value(email), db_expr::value(name)})
-    .on_conflict(ruvia::db_do_update{ruvia::db_conflict_columns{target}, {.update_columns_ = update}})
+    .on_conflict(ruvia::db_do_update{ruvia::db_conflict_columns{target}, {.updates_ = updates}})
     .returning({"id"});
 ```
 
@@ -3570,9 +3591,11 @@ ins.insert_into("users", {"email", "name"})
 - `db_conflict_constraint{"users_email_key"}` 使用非空 `borrowed_text`，生成 `ON CONSTRAINT`；`name()` 返回约束名。不接受索引谓词。
 - `db_query` 不会推导更新列；更新动作至少要有一列赋值。`db_do_nothing{}`、`db_do_nothing{db_conflict_columns{target}}` 和 `db_do_nothing{db_conflict_constraint{"users_email_key"}}` 分别表示省略目标、按列和按约束忽略冲突。
 
+`db_conflict_update` 和 `db_any_unique_key` 统一用 `updates_` 保留赋值顺序。原先分别提供的插入值列和表达式赋值，改为在同一个 `db_updates` 上调用 `excluded(name)` 和 `set(name, expr)`。前者取同名插入值，后者使用指定表达式。入口拒绝空表达式和重复显式列（包括两种操作混用同一列），抛 `std::invalid_argument`。`updates_` 借用具名 `db_updates` 或 `db_updates::entry` 数组、连续容器；集合、列名和表达式借用的对象在入口返回前须保持有效且不变，不能传临时集合。
+
 MariaDB 的 `db_any_unique_key` 匹配任一唯一键，不接受条件或 `DO NOTHING`；`pg_query` 在编译期排除此分支。
 
-ORM 仓储的 `upsert` / `on_conflict` 也消费 `db_conflict_options`。ORM 默认从已插入的可更新列中排除冲突目标列；没有可更新列时，PostgreSQL 改为 `DO NOTHING`，但若显式指定 `update_where_` 则抛 `std::invalid_argument`；MariaDB 无可更新列时始终抛 `std::invalid_argument`。见 [`db_repository.h`](#api-db-repository-h)。
+ORM 仓储的 `upsert` / `on_conflict` 也消费 `db_conflict_options`。未调用 `excluded()` 时，ORM 在显式 `set()` 之后按实体列顺序补齐已插入的可更新列，跳过冲突目标列和已显式赋值的列。批量写入时，自动推导的列须在各行一致设置。只要有一个 `excluded()`，就不再补齐默认列；两种模式都会按[生命周期规则](#api-db-repository-h)补充未显式赋值的更新时间和版本。没有可更新列时，PostgreSQL 改为 `DO NOTHING`，但若显式指定 `update_where_` 则抛 `std::invalid_argument`；MariaDB 无可更新列时始终抛 `std::invalid_argument`。
 
 简单列名直接投影该列，具名表达式生成 `expression AS name`。`db_query` 允许无名表达式，ORM 投影必须有名称。
 
@@ -3697,7 +3720,7 @@ PostgreSQL 15 起，`regexp_replace` 的起始位置和匹配序号可直接绑�
 所有执行自由函数直接复用传入句柄（`db_executor` / `db_transaction` / `db_connection`）上通过 `with_options(...)` 配置的超时与取消源，并在调用期校验目标驱动为 `db_driver::postgresql`（MariaDB 上抛 `std::invalid_argument`）。
 
 - `pg_notify` 在事务提交时交付；事务咨询锁与会话咨询锁分别用事务和独占连接。`pg_listen(db)` 使用[池外专用连接](../ruvia-web/include/ruvia/db_pg_listener.h)，沿用别名配置与能力作用域。
-- `pg_unnest_batch` 按列追加，每列行数相同且非零，失败不留半列。传 PostgreSQL 元素标量名（如 `bigint`），按列顺序绑定生成的数组文本参数。
+- `pg_unnest_batch` 按列追加，每列行数相同且非零，失败不留半列。传 PostgreSQL 元素标量名（如 `bigint`），按列顺序绑定生成的数组文本参数。`DO UPDATE` 仅在 `updates_` 为空时自动更新冲突目标列之外的插入列；非空时严格按给定顺序赋值。
 - 临时表与 `unlogged` 互斥。`NOT VALID` 约束稍后用 `validate_constraint` 验证。`pg_procedure::body()` 有未闭合控制块时抛 `std::invalid_argument`；删除函数按参数类型匹配。`ALTER DATABASE` 非事务，须独占批次。`timescale()` 视图借用原构建器。
 
 <a id="api-db-config-h"></a>

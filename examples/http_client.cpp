@@ -73,12 +73,12 @@ class gateway_controller final {
 public:
     task<http_response> forward(buffered_context& c) {
         const auto incoming = co_await c.body().read_bytes();
-        std::array<http_header_view, 2> headers{{{"content-type", c.request().header("content-type").value_or("application/octet-stream")}}};
-        std::size_t n = 1;
+        request_headers headers;
+        headers.set("content-type", c.request().header("content-type").value_or("application/octet-stream"));
         if (const auto auth = c.request().header("authorization")) {
-            headers[n++] = {"authorization", *auth};
+            headers.append("authorization", *auth);
         }
-        auto resp = co_await http(c).with_options({.timeout_ = std::chrono::seconds(5)}).post("/api/upload/raw").append_headers(std::span(headers).first(n)).body(incoming).send();
+        auto resp = co_await http(c).with_options({.timeout_ = std::chrono::seconds(5)}).post("/api/upload/raw").headers(std::move(headers)).body(incoming).send();
         if (!resp) {
             const auto [status, msg] = report_upstream_failure(resp.error());
             co_return response::error({.status_ = status, .code_ = "upstream_error", .message_ = msg});
@@ -169,7 +169,7 @@ task<http_client_response_bytes> exercise_standalone(worker_ref worker, http_cli
         auto bounded = origin.with_options({.timeout_ = std::chrono::seconds(5)});
         {
             const std::array<http_header_view, 1> headers{{{"content-type", "application/octet-stream"}}};
-            auto ex = unwrap_client(co_await bounded.post("/api/upload/raw").append_headers(headers).upload({.expectation_ = http_client_request_expectation::continue_, .max_chunk_bytes_ = 1024}));
+            auto ex = unwrap_client(co_await bounded.post("/api/upload/raw").headers(headers).upload({.expectation_ = http_client_request_expectation::continue_, .max_chunk_bytes_ = 1024}));
             check_client(co_await ex.body().write("hello "));
             check_client(co_await ex.body().write("world!"));
             const std::array<http_header_view, 1> trailers{{{"X-Upload-Complete", "yes"}}};

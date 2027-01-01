@@ -74,40 +74,21 @@ test_request test_request::options(std::string_view target) {
 }
 
 test_request& test_request::set_header(std::string_view name, std::string_view value) & {
-    bool replaced = false;
-    std::size_t write_index = 0;
-    for (std::size_t index = 0; index < headers_.size(); ++index) {
-        if (http_ascii_equals_ignore_case(headers_[index].first, name)) {
-            if (!replaced) {
-                headers_[write_index].first.assign(name);
-                headers_[write_index].second.assign(value);
-                ++write_index;
-                replaced = true;
-            }
-            continue;
-        }
-        if (write_index != index) {
-            headers_[write_index] = std::move(headers_[index]);
-        }
-        ++write_index;
-    }
-    headers_.erase(headers_.begin() + static_cast<std::ptrdiff_t>(write_index), headers_.end());
-    if (!replaced) {
-        headers_.emplace_back(name, value);
+    headers_.set(name, value);
+    if (http_ascii_equals_ignore_case(name, "Cookie")) {
+        cookies_.clear();
     }
     return *this;
 }
 
 test_request& test_request::append_header(std::string_view name, std::string_view value) & {
-    headers_.emplace_back(name, value);
+    headers_.append(name, value);
     return *this;
 }
 
-test_request& test_request::append_headers(argument_list<http_header_view> headers) & {
-    headers_.reserve(headers_.size() + headers.size());
-    for (const auto& entry : headers) {
-        headers_.emplace_back(entry.name(), entry.value());
-    }
+test_request& test_request::headers(request_headers fields) & {
+    headers_ = std::move(fields);
+    cookies_.clear();
     return *this;
 }
 
@@ -331,10 +312,10 @@ struct test_app::impl_type final {
         const auto request_start = std::chrono::steady_clock::now();
         detail::inline_http_header_views<16> active_headers(request.headers_.size() + (!request.cookies_.empty() ? 1U : 0U));
         http_request_expectations expectations;
-        for (const auto& [name, value] : request.headers_) {
-            active_headers.push_back(http_header_view(name, value));
-            if (http_ascii_equals_ignore_case(name, "Expect")) {
-                expectations.update(value);
+        for (const auto& field : request.headers_) {
+            active_headers.push_back(field.view());
+            if (http_ascii_equals_ignore_case(field.name(), "Expect")) {
+                expectations.update(field.value());
             }
         }
         if (!request.cookies_.empty()) {

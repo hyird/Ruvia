@@ -36,6 +36,7 @@ static_assert(!std::is_constructible_v<db_conflict_constraint, borrowed_text, db
 static_assert(!std::is_constructible_v<db_do_nothing, db_conflict_target, db_conflict_update>);
 static_assert(!std::is_constructible_v<db_do_nothing, db_any_unique_key>);
 static_assert(!std::is_constructible_v<db_do_update, db_any_unique_key, db_conflict_update>);
+static_assert(!std::is_constructible_v<decltype(db_conflict_update::updates_), db_updates&&>);
 static_assert(db_entity<qc_device> && db_projection<qc_device>);
 static_assert(!db_entity<qc_projection_schema> && db_projection<qc_projection_schema>);
 static_assert(db_table_name<qc_device>() == "device");
@@ -230,10 +231,11 @@ TEST(Ruvia, db_query_dml_set_insert_widening_upsert_returning_and_set_ops) {
     // Bulk upsert & RETURNING rules (PG vs MariaDB).
     db_query pg_ups;
     const borrowed_text conflict_cols[]{"id"};
-    const db_assignment pg_upd[]{{"revision", db_expr::table_column("excluded", "revision")}};
-    pg_ups.insert_into("device", {"id", "revision"}, "d").values({db_expr::value(7), db_expr::value(2)}).values({db_expr::value(8), db_expr::default_value()}).on_conflict(db_do_update{db_conflict_columns{conflict_cols}, {.update_set_ = pg_upd, .update_where_ = db_expr::table_column("excluded", "revision") > db_expr::table_column("d", "revision")}}).returning({db_expr::column("id")});
+    db_updates pg_upd;
+    pg_upd.set("revision", db_expr::table_column("excluded", "revision")).excluded("id");
+    pg_ups.insert_into("device", {"id", "revision"}, "d").values({db_expr::value(7), db_expr::value(2)}).values({db_expr::value(8), db_expr::default_value()}).on_conflict(db_do_update{db_conflict_columns{conflict_cols}, {.updates_ = pg_upd, .update_where_ = db_expr::table_column("excluded", "revision") > db_expr::table_column("d", "revision")}}).returning({db_expr::column("id")});
     const auto pg_ups_s = pg_ups.clone().compile(db_driver::postgresql);
-    EXPECT_EQ(pg_ups_s.sql(), R"(INSERT INTO "device" AS "d" ("id", "revision") VALUES ($1, $2), ($3, DEFAULT) ON CONFLICT ("id") DO UPDATE SET "revision" = "excluded"."revision" WHERE ("excluded"."revision" > "d"."revision") RETURNING "id")");
+    EXPECT_EQ(pg_ups_s.sql(), R"(INSERT INTO "device" AS "d" ("id", "revision") VALUES ($1, $2), ($3, DEFAULT) ON CONFLICT ("id") DO UPDATE SET "revision" = "excluded"."revision", "id" = excluded."id" WHERE ("excluded"."revision" > "d"."revision") RETURNING "id")");
     EXPECT_TRUE(pg_ups_s.returns_rows());
     EXPECT_THROW((void)pg_ups.compile(db_driver::mariadb), std::exception);
     EXPECT_THROW((void)db_conflict_columns(std::span<const borrowed_text>{}), std::invalid_argument);
@@ -245,9 +247,14 @@ TEST(Ruvia, db_query_dml_set_insert_widening_upsert_returning_and_set_ops) {
     EXPECT_EQ(sql_of(ignore.clone()), R"(INSERT INTO "device" ("id") VALUES ($1) ON CONFLICT ("id") WHERE ("active" = $2) DO NOTHING)");
 
     db_query m_ups, m_del, m_upd;
-    const db_assignment m_set[]{{"revision", db_expr::excluded("revision")}};
-    m_ups.insert_into("device", {"id", "revision"}).values({db_expr::value(7), db_expr::value(2)}).on_conflict(db_any_unique_key{.update_set_ = m_set}).returning({db_expr::column("id"), db_expr::column("revision").as("rev")});
+    db_updates m_set;
+    m_set.excluded("revision");
+    m_ups.insert_into("device", {"id", "revision"}).values({db_expr::value(7), db_expr::value(2)}).on_conflict(db_any_unique_key{.updates_ = m_set}).returning({db_expr::column("id"), db_expr::column("revision").as("rev")});
     EXPECT_EQ(sql_of(m_ups.clone(), db_driver::mariadb), "INSERT INTO `device` (`id`, `revision`) VALUES (?, ?) ON DUPLICATE KEY UPDATE `revision` = VALUES(`revision`) RETURNING `id`, `revision` AS `rev`");
+    m_set.excluded("revision");
+    EXPECT_THROW(m_ups.on_conflict(db_any_unique_key{.updates_ = m_set}), std::invalid_argument);
+    const db_updates::entry invalid[]{{"revision", db_expr{}}};
+    EXPECT_THROW(m_ups.on_conflict(db_any_unique_key{.updates_ = invalid}), std::invalid_argument);
     EXPECT_THROW((void)m_ups.compile(db_driver::postgresql), std::invalid_argument);
     m_del.delete_from("device").where(db_expr::binary(db_expr::column("id"), op_type::equal, db_expr::value(7))).returning({db_expr::column("id")});
     EXPECT_EQ(sql_of(m_del, db_driver::mariadb), "DELETE FROM `device` WHERE (`id` = ?) RETURNING `id`");

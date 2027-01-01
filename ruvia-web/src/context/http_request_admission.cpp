@@ -78,7 +78,7 @@ namespace {
 
 }  // namespace
 
-void context_cors_policy::automatic_options(std::uint32_t methods, std::span<const std::string_view> extensions) noexcept {
+void context_cors_policy::automatic_options(http_methods_view methods) noexcept {
     // Preserve the route's decision even if middleware later replaces Allow.
     // The protocol plan also checks duplicate fields and the final Allow.
     const auto field = request_.header("Access-Control-Request-Method");
@@ -86,11 +86,7 @@ void context_cors_policy::automatic_options(std::uint32_t methods, std::span<con
         resource_options_ = true;
         return;
     }
-    const auto token = http_trim_ows(*field);
-    const auto method = classify_http_method(token);
-    resource_options_ = method == http_known_method::unknown
-        ? std::ranges::find(extensions, token) != extensions.end()
-        : (methods & http_known_method_bit(method)) != 0;
+    resource_options_ = methods.contains(http_trim_ows(*field));
 }
 
 void context_cors_policy::decide(const http_cors_policy& policy) const {

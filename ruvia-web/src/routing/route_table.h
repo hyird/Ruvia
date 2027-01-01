@@ -575,24 +575,16 @@ private:
 
 class route_method_not_allowed final {
 public:
-    [[nodiscard]] constexpr std::uint32_t allowed_methods() const noexcept {
-        return allowed_methods_;
-    }
-    // The distinct extension tokens registered on the resource, for Allow.
-    // Borrowed from the compiled route plan.
-    [[nodiscard]] constexpr std::span<const std::string_view> extension_methods() const noexcept {
-        return extension_methods_;
+    [[nodiscard]] constexpr http_methods_view allowed_methods() const noexcept {
+        return methods_;
     }
 
 private:
     friend class route_resolution;
+    explicit constexpr route_method_not_allowed(http_methods_view methods) noexcept :
+        methods_(methods) {}
 
-    constexpr route_method_not_allowed(std::uint32_t allowed_methods, std::span<const std::string_view> extension_methods) noexcept :
-        allowed_methods_(allowed_methods),
-        extension_methods_(extension_methods) {}
-
-    std::uint32_t allowed_methods_;
-    std::span<const std::string_view> extension_methods_;
+    http_methods_view methods_;
 };
 
 class resolved_route final {
@@ -660,7 +652,7 @@ public:
         }
         // Every existing resource also has an automatic OPTIONS response,
         // including a resource whose only registered methods are extensions.
-        return route_resolution(route_method_not_allowed(allowed_methods | http_known_method_bit(http_known_method::options), extension_methods));
+        return route_resolution(route_method_not_allowed({allowed_methods | http_known_method_bit(http_known_method::options), extension_methods}));
     }
 
     [[nodiscard]] static route_resolution reject() noexcept {

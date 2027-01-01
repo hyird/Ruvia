@@ -61,7 +61,7 @@ public:
     // Format Allow from known-method bits followed by extension method values.
     // Extension methods must be nonempty HTTP tokens and may borrow current headers.
     // The resulting field is owned by this response; refresh views after mutation.
-    void allow_methods(std::uint32_t method_mask, argument_list<std::string_view> extension_methods = {});
+    void allow_methods(http_methods_view methods);
     void remove_header(std::string_view key) noexcept;
     void clear_headers() noexcept;
     void set_cookie(const set_cookie_plan& plan);

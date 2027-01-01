@@ -33,7 +33,7 @@ public:
         return http_field_snapshot(fields, budget.bytes() - fields.size() * http_field_line_overhead);
     }
 
-    [[nodiscard]] static http_field_snapshot response_trailers(std::span<const http_header_view> fields, http_field_list_role role) {
+    [[nodiscard]] static http_field_snapshot response_trailers(const http_header_range_view& fields) {
         auto budget = http_trailer_section_budget();
         for (const auto& field : fields) {
             if (!budget.add_field(field.name(), field.value())) {
@@ -41,11 +41,7 @@ public:
             }
         }
         const auto framing = http_trailer_section_budget().bytes() + fields.size() * http_field_line_overhead;
-        return http_field_snapshot(fields, budget.bytes() - framing, role);
-    }
-
-    [[nodiscard]] http_field_list_role role() const noexcept {
-        return role_;
+        return http_field_snapshot(fields, budget.bytes() - framing);
     }
 
     [[nodiscard]] static http_field_snapshot subrequest(std::span<const http_header_view> fields, std::size_t limit) {
@@ -78,8 +74,7 @@ public:
 private:
     // The admission pass measured the sum of the name and value lengths,
     // excluding any framing bytes. Empty slices need no backing storage.
-    http_field_snapshot(const http_header_range_view& fields, std::size_t text_bytes, http_field_list_role role = http_field_list_role::sender) :
-        role_(role) {
+    http_field_snapshot(const http_header_range_view& fields, std::size_t text_bytes) {
         fields_.reserve(fields.size());
         if (text_bytes != 0) {
             text_ = std::make_unique_for_overwrite<char[]>(text_bytes);
@@ -103,7 +98,6 @@ private:
 
     std::unique_ptr<char[]> text_;
     std::vector<http_header_view> fields_;
-    http_field_list_role role_;
 };
 
 }  // namespace ruvia::detail

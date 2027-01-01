@@ -115,7 +115,7 @@ void configure_cors(ruvia::test_app& app, ruvia::http_cors_policy_options option
 
 TEST(Ruvia, cors_middleware_static_enforcement_and_automatic_options) {
     ruvia::test_app app;
-    configure_cors(app, {.allowed_origins_ = {"https://app.test"}, .allowed_methods_ = {"GET", "POST"}, .allowed_headers_ = {"X-Tag"}, .expose_headers_ = {"X-Data"}});
+    configure_cors(app, {.allowed_origins_ = ruvia::cors_origins{}.exact("https://app.test"), .allowed_methods_ = {"GET", "POST"}, .allowed_headers_ = ruvia::cors_request_headers::named({"X-Tag"}), .expose_headers_ = {"X-Data"}});
     const auto actual = app.dispatch(ruvia::test_request::get("/cors/data").set_header("Origin", "https://app.test"));
     expect_single_header(actual, "Access-Control-Allow-Origin", "https://app.test");
     expect_single_header(actual, "Access-Control-Expose-Headers", "X-Data");
@@ -169,7 +169,7 @@ TEST(Ruvia, cors_middleware_static_enforcement_and_automatic_options) {
 
 TEST(Ruvia, cors_middleware_preflight_respects_route_constraints_before_response_overrides) {
     ruvia::test_app app;
-    configure_cors(app, {.allowed_origins_ = {"https://app.test"}});
+    configure_cors(app, {.allowed_origins_ = ruvia::cors_origins{}.exact("https://app.test")});
     app.use<ruvia::security_headers_middleware>(security_headers_config{.custom_headers_ = {{"Allow", "GET, POST"}, {"Access-Control-Allow-Origin", "*"}}, .existing_headers_ = security_header_conflict_policy::replace_existing})
         .on_not_found([](ruvia::context&) -> ruvia::task<ruvia::http_response> {
         co_return ruvia::response::text("fallback");
@@ -207,7 +207,7 @@ TEST(Ruvia, cors_middleware_live_origin_credentials_and_denials) {
     bool enabled = true;
     unsigned calls = 0;
     ruvia::test_app app;
-    app.routes(cors_routes).use(ruvia::cors_middleware({.allowed_headers_ = {"X-Tag"}, .allow_credentials_ = true, .max_age_ = std::chrono::seconds(90)}, [&enabled, &calls](std::string_view origin) {
+    app.routes(cors_routes).use(ruvia::cors_middleware({.allowed_headers_ = ruvia::cors_request_headers::named({"X-Tag"}), .allow_credentials_ = true, .max_age_ = std::chrono::seconds(90)}, [&enabled, &calls](std::string_view origin) {
         ++calls;
         return enabled && origin == "https://app.test";
     }));
@@ -291,7 +291,7 @@ TEST(Ruvia, cors_middleware_does_not_combine_grants_with_other_policies) {
     app.routes(cors_routes)
         .use<ruvia::cors_middleware>(ruvia::http_cors_policy_options{}, [](std::string_view) {
         return true;
-    }).use<ruvia::cors_middleware>(ruvia::http_cors_policy_options{.allow_any_origin_ = true});
+    }).use<ruvia::cors_middleware>(ruvia::http_cors_policy_options{.allowed_origins_ = ruvia::cors_origins{}.any()});
     const auto denied = app.dispatch(ruvia::test_request::get("/cors/data").set_header("Origin", "https://app.test"));
     EXPECT_EQ(denied.body(), "data");
     EXPECT_FALSE(denied.header("Access-Control-Allow-Origin"));
@@ -570,8 +570,8 @@ TEST(Ruvia, csrf_format_config_validation_double_submit_ipv6_and_secret_isolatio
     // 5. Path-scoped cors_middleware and security_headers_middleware via use_at cover automatic OPTIONS and 404 under prefix only.
     {
         ruvia::test_app app;
-        app.use_at<ruvia::cors_middleware>({.prefix_ = "/api"}, ruvia::http_cors_policy_options{.allowed_origins_ = {"https://api.example.test"}, .allowed_methods_ = {"GET", "POST"}})
-            .use_at<ruvia::cors_middleware>({.prefix_ = "/public"}, ruvia::http_cors_policy_options{.allow_any_origin_ = true, .allowed_methods_ = {"GET"}})
+        app.use_at<ruvia::cors_middleware>({.prefix_ = "/api"}, ruvia::http_cors_policy_options{.allowed_origins_ = ruvia::cors_origins{}.exact("https://api.example.test"), .allowed_methods_ = {"GET", "POST"}})
+            .use_at<ruvia::cors_middleware>({.prefix_ = "/public"}, ruvia::http_cors_policy_options{.allowed_origins_ = ruvia::cors_origins{}.any(), .allowed_methods_ = {"GET"}})
             .use_at<ruvia::security_headers_middleware>({.prefix_ = "/api"}, ruvia::security_headers_config{.content_security_policy_ = "default-src 'none'"});
         const auto api_miss = app.dispatch(ruvia::test_request::get("/api/missing").https().set_header("Origin", "https://api.example.test"));
         EXPECT_EQ(api_miss.status(), ruvia::http_status::not_found);

@@ -99,7 +99,7 @@ int main() {
     const auto created = app.dispatch(ruvia::test_request::post("/notes").json(R"({"text":"remember"})"));
     expect(created.status() == ruvia::http_status::created, "valid JSON is 201");
     expect(created.body() == "remember", "created body echoes the model field");
-    const auto wrong_type = app.dispatch(ruvia::test_request::post("/notes").body("text", "text/plain"));
+    const auto wrong_type = app.dispatch(ruvia::test_request::post("/notes").headers({{"Content-Type", "text/plain"}}).body("text"));
     expect(wrong_type.status() == ruvia::http_status::unsupported_media_type, "wrong media type is 415");
 
     // Worker state persisted across the requests above.

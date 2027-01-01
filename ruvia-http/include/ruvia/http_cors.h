@@ -24,27 +24,53 @@ namespace ruvia {
 class http_request;
 class http_cors_response_plan;
 
+class cors_origins final {
+public:
+    // A serialized origin or "null". Never interpreted as a suffix pattern.
+    cors_origins& exact(std::string origin) &;
+    cors_origins exact(std::string origin) &&;
+    // Optional http(s) scheme and port; a leading "." or "*." excludes
+    // the domain itself. Subdomains always match on a label boundary.
+    cors_origins& suffix(std::string pattern) &;
+    cors_origins suffix(std::string pattern) &&;
+    // Exclusive of exact/suffix rules, credentials and dynamic filters.
+    cors_origins& any() &;
+    cors_origins any() &&;
+
+private:
+    friend class http_cors_policy;
+    enum class kind : std::uint8_t { exact,
+        suffix };
+    struct rule final {
+        kind kind_;
+        std::string value_;
+    };
+    cors_origins& add(kind type, std::string&& value);
+    std::optional<std::vector<rule>> rules_{std::in_place};  // Disengaged for any().
+};
+
+class cors_request_headers final {
+public:
+    cors_request_headers() = default;
+    [[nodiscard]] static cors_request_headers named(std::vector<std::string> names);
+    [[nodiscard]] static cors_request_headers reflect();
+
+private:
+    friend class http_cors_policy;
+    std::optional<std::vector<std::string>> names_{std::in_place};
+};
+
 struct http_cors_policy_options final {
-    // Without a dynamic filter, at least one allowed origin/suffix or
-    // allow_any_origin_ = true (or "*") is required.
-    bool allow_any_origin_{false};
-    // Exact WHATWG serialized origins ("https://example.com", "null"), "*", or
-    // suffix domain patterns starting with "." or "*." (e.g. ".example.com").
-    std::vector<std::string> allowed_origins_{};
-    // Domain suffixes matched on a label boundary (".example.com", "example.com",
-    // "*.example.com", or scheme-qualified "https://.example.com").
-    std::vector<std::string> allowed_origin_suffixes_{};
+    // Required unless a dynamic filter supplies the whole origin rule.
+    cors_origins allowed_origins_{};
     // Allowed preflight methods (e.g. "GET", "POST", "OPTIONS"). A "*" entry
     // or empty list allows any concrete method, never a requested literal "*".
     std::vector<std::string> allowed_methods_{};
-    // Allowed request header names, or "*" to reflect Access-Control-Request-Headers.
-    // An empty list without reflect_request_headers_ = true permits no
-    // non-safelisted requested headers.
-    std::vector<std::string> allowed_headers_{};
-    bool reflect_request_headers_{false};
+    // By default no extra preflight headers are permitted.
+    cors_request_headers allowed_headers_{};
     std::vector<std::string> expose_headers_{};
     // Credentials require explicit origins, suffixes or a filter. An unrestricted
-    // origin rule, including "*", is rejected at policy construction.
+    // origin rule is rejected at policy construction.
     bool allow_credentials_{false};
     std::optional<std::chrono::seconds> max_age_{};
 };

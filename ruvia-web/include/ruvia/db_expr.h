@@ -15,6 +15,7 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/data_common.h"
@@ -1021,10 +1022,35 @@ private:
 
 using db_conflict_target = std::variant<db_conflict_columns, db_conflict_constraint>;
 
+// 列名借用；未指定表达式表示读取同名插入值，不同于显式设置空表达式。
+class db_updates final {
+public:
+    struct entry final {
+        borrowed_text column_;
+        std::optional<db_expr> value_{};
+    };
+
+    db_updates& excluded(borrowed_text name) & RUVIA_LIFETIMEBOUND;
+    db_updates& set(borrowed_text name, db_expr value) & RUVIA_LIFETIMEBOUND;
+
+    [[nodiscard]] auto begin() const noexcept {
+        return entries_.begin();
+    }
+    [[nodiscard]] auto end() const noexcept {
+        return entries_.end();
+    }
+
+private:
+    std::vector<entry> entries_;
+};
+
+namespace detail {
+void validate_conflict_updates(std::span<const db_updates::entry> updates);
+[[nodiscard]] bool has_excluded_update(std::span<const db_updates::entry> updates) noexcept;
+}  // namespace detail
+
 struct db_conflict_update final {
-    // 列名依次赋 EXCLUDED.column；update_set_ 另给表达式。
-    borrowed_span<borrowed_text> update_columns_{};
-    borrowed_span<db_assignment> update_set_{};
+    borrowed_span<db_updates::entry> updates_{};
     db_predicate update_where_{};
     bool skip_update_if_no_values_changed_{false};
 };

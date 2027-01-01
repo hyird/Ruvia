@@ -17,6 +17,7 @@ ruvia_feature(WEB
         src/context/context_response.cpp
         src/context/context_transport.cpp
         src/context/http_request_admission.cpp
+        src/context/request_headers.cpp
         src/context/request_stream.cpp
 
         src/file/file_response.cpp
@@ -111,6 +112,7 @@ ruvia_feature(WEB
         include/ruvia/model_schema.h
         include/ruvia/detail/model_wire_dispatch.h
         include/ruvia/rate_limiting.h
+        include/ruvia/request_headers.h
         include/ruvia/request_state.h
         include/ruvia/request_stream.h
         include/ruvia/response_send.h

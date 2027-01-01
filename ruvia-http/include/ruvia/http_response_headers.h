@@ -4,16 +4,68 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <vector>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_content_length.h"
+#include "ruvia/http_message.h"
 
 namespace ruvia {
 
 class set_cookie_plan;
+
+// Route plans already own the extension tokens. Borrow them without allocating.
+class http_methods_view final {
+public:
+    constexpr http_methods_view() noexcept = default;
+    constexpr http_methods_view(std::uint32_t known, borrowed_span<std::string_view> extensions) noexcept :
+        known_(known),
+        extensions_(extensions) {}
+
+    [[nodiscard]] constexpr std::uint32_t known_mask() const noexcept {
+        return known_;
+    }
+    [[nodiscard]] constexpr std::span<const std::string_view> extensions() const noexcept {
+        return extensions_.view();
+    }
+    [[nodiscard]] constexpr bool empty() const noexcept {
+        return known_ == 0 && extensions_.empty();
+    }
+    [[nodiscard]] constexpr bool contains(http_known_method method) const noexcept {
+        return (known_ & http_known_method_bit(method)) != 0;
+    }
+    [[nodiscard]] bool contains(std::string_view token) const noexcept;
+
+private:
+    std::uint32_t known_{};
+    borrowed_span<std::string_view> extensions_{};
+};
+
+class http_methods final {
+public:
+    http_methods() noexcept = default;
+    explicit http_methods(http_methods_view methods);
+    http_methods(const http_methods& other);
+    http_methods& operator=(const http_methods& other);
+    http_methods(http_methods&& other) noexcept;
+    http_methods& operator=(http_methods&& other) noexcept;
+
+    void add(http_known_method method);
+    void add(std::string_view token);
+    [[nodiscard]] operator http_methods_view() const& noexcept RUVIA_LIFETIMEBOUND {
+        return {known_, views_};
+    }
+    operator http_methods_view() const&& = delete;
+
+private:
+    std::uint32_t known_{};
+    std::vector<std::string> tokens_;
+    std::vector<std::string_view> views_;
+};
 
 enum class http_response_header_mode : std::uint8_t {
     replace,
@@ -143,7 +195,7 @@ public:
     // Replace all Set-Cookie lines for the same case-sensitive wire name,
     // regardless of Domain, Path or Partitioned (RFC 10025 §4.1.1).
     void set_cookie(const set_cookie_plan& plan);
-    void allow_methods(std::uint32_t method_mask, argument_list<std::string_view> extension_methods = {});
+    void allow_methods(http_methods_view methods);
     void content_range(http_content_range_spec range);
     void content_range_unsatisfied(http_content_length total);
     void add_vary_token(std::string_view token);

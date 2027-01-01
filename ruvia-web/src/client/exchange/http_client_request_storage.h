@@ -10,7 +10,6 @@
 #include <string_view>
 #include <utility>
 #include <variant>
-#include <vector>
 
 #include "context/inline_storage.h"
 #include "ruvia/http_authority.h"
@@ -19,6 +18,7 @@
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/intrusive_list.h"
 #include "ruvia/lifetimebound.h"
+#include "ruvia/request_headers.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/timeout_duration.h"
 #include "ruvia/websocket_client_handshake.h"
@@ -183,14 +183,14 @@ public:
 
     // A replayable request keeps the table in the redirect owner, suspended
     // until the head is delivered. The last hop takes ownership instead.
-    void set_headers(std::vector<http_header>&& fields) noexcept {
-        headers_.emplace<std::vector<http_header>>(std::move(fields));
+    void set_headers(request_headers&& fields) noexcept {
+        headers_.emplace<request_headers>(std::move(fields));
     }
     void borrow_redirect_headers(std::span<const http_header> fields) noexcept {
         headers_.emplace<std::span<const http_header>>(fields);
     }
     [[nodiscard]] std::span<const http_header> headers() const& noexcept RUVIA_LIFETIMEBOUND {
-        if (const auto* owned = std::get_if<std::vector<http_header>>(&headers_)) {
+        if (const auto* owned = std::get_if<request_headers>(&headers_)) {
             return *owned;
         }
         return std::get<std::span<const http_header>>(headers_);
@@ -286,7 +286,7 @@ public:
 private:
     std::string method_;
     std::string target_;
-    std::variant<std::span<const http_header>, std::vector<http_header>> headers_;
+    std::variant<std::span<const http_header>, request_headers> headers_;
     std::variant<std::monostate, std::string, std::shared_ptr<const std::string>> body_;
     std::string tunnel_authority_;
     std::string tunnel_protocol_;
