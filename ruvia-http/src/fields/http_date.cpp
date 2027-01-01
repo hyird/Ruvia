@@ -155,18 +155,22 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
 }
 
 [[nodiscard]] std::optional<detail::parsed_http_date> parse_asctime_date(std::string_view value, bool ignore_case) noexcept {
-    const auto suffix = value.substr(value.size() - 14);  // " HH:MM:SS YYYY"
-    if (value[3] != ' ' || value[7] != ' ' || suffix[0] != ' ' || suffix[9] != ' ') {
-        return std::nullopt;
-    }
-    const auto month = month_index(value.substr(4, 3), ignore_case);
+    auto rest = http_trim_ows(value.substr(4));
+    const auto next = [&rest]() noexcept {
+        const auto end = rest.find_first_of(" \t");
+        const auto token = rest.substr(0, end);
+        rest = http_trim_ows(rest.substr(token.size()));
+        return token;
+    };
+    const auto month = month_index(next(), ignore_case);
+    const auto day_text = next();
+    const auto clock = next();
     int day = 0;
     int hour = 0;
     int minute = 0;
     int second = 0;
     int year = 0;
-    const auto start = value.size() == 24 && value[8] == ' ' ? 9U : 8U;
-    if (month == 0 || !detail::parse_fixed_digits(value, start, value.size() - suffix.size() - start, day) || !parse_clock(suffix.substr(1, 8), hour, minute, second) || !detail::parse_fixed_digits(suffix, 10, 4, year)) {
+    if (month == 0 || day_text.empty() || day_text.size() > 2 || clock.size() != 8 || rest.size() != 4 || !detail::parse_fixed_digits(day_text, 0, day_text.size(), day) || !parse_clock(clock, hour, minute, second) || !detail::parse_fixed_digits(rest, 0, 4, year)) {
         return std::nullopt;
     }
     return make_parsed_http_date(year, month, day, hour, minute, second, value.substr(0, 3), ignore_case);
@@ -294,7 +298,7 @@ std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::stri
     if (value.size() < 23 || value.size() > 37) {
         return std::nullopt;
     }
-    if (value[3] == ' ' && value.size() <= 24) {
+    if (is_http_ows_char(value[3])) {
         return parse_asctime_date(value, ignore_case);
     }
     // RFC 5322 §4.3 and erratum 6639: only named zones may abut the clock.
