@@ -280,6 +280,15 @@ TEST(Ruvia, http_connect_udp_handshake_authority_and_field_matrix) {
     const auto h2 = [](std::string_view m, std::string_view p, std::string_view s, std::span<const http_header_view> h) {
         return http_request_head_view{.method_ = m, .protocol_ = p, .scheme_ = s, .authority_ = "example.test", .target_ = "/proxy", .headers_ = h};
     };
+    for (const auto version : {http2, http3}) {
+        const auto mixed = h2("CONNECT", "Connect-UDP", "https", cap_true);
+        EXPECT_TRUE(validate_http_connect_udp_request(version, mixed));
+        EXPECT_TRUE(validate_http_connect_udp_request_to_send(version, mixed));
+        const std::array noncanonical{http_header_view{"capsule-protocol", "?1;flag=?1"}};
+        const auto extension = h2("CONNECT", "connect-udp", "https", noncanonical);
+        EXPECT_TRUE(validate_http_connect_udp_request(version, extension));
+        EXPECT_EQ(validate_http_connect_udp_request_to_send(version, extension), tl::unexpected(invalid_capsule_protocol));
+    }
     EXPECT_TRUE(validate_http_connect_udp_request(http2, h2("CONNECT", "connect-udp", "https", cap_true)).has_value() && validate_http_connect_udp_request_to_send(http2, h2("CONNECT", "connect-udp", "https", cap_true)).has_value() && validate_http_connect_udp_request(http2, h2("CONNECT", "connect-udp", "https", te_ok)).has_value() && validate_http_connect_udp_request_to_send(http2, h2("CONNECT", "connect-udp", "https", te_ok)).has_value());
     for (const auto& content : {http_request_content_plan::bytes(""sv), http_request_content_plan::bytes("payload"), http_request_content_plan::streaming()}) {
         auto request = h2("CONNECT", "connect-udp", "https", cap_true);

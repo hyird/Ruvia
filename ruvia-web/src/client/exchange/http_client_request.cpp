@@ -933,7 +933,7 @@ http_client_tunnel_request& http_client_tunnel_request::protocol(std::string_vie
     if (udp_) {
         throw std::logic_error("CONNECT protocol cannot be changed");
     }
-    protocol_.assign(value);
+    protocol_.assign(http_canonical_extended_connect_protocol(value));
     return *this;
 }
 http_client_tunnel_request& http_client_tunnel_request::target(std::string_view value) & {

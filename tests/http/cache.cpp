@@ -326,6 +326,24 @@ TEST(RuviaHttpPublicApi, cache_control_qualified_private_and_no_cache_stripping)
     EXPECT_TRUE(!prot.header("X-Secret").has_value() && !prot.header("ETag").has_value());
 }
 
+TEST(RuviaHttpPublicApi, generated_cdn_cache_control_maps_response_directives_to_structured_types) {
+    EXPECT_FALSE(ruvia::is_valid_http_request_application_field("CDN-Cache-Control", "max-age=60"));
+    for (const auto value : {"max-age=0, s-maxage=30;ext, public", "private, no-cache, no-store", R"(private="Set-Cookie", no-cache="ETag, X-Key")", R"(max-age=5, custom=Edge, ratio=0.25, tag="42")"}) {
+        EXPECT_TRUE(ruvia::is_valid_http_response_field("cdn-cache-control", value)) << value;
+    }
+    http_response response;
+    response.header("CDN-Cache-Control", "max-age=60");
+    for (const auto value : {"", "Max-Age=60", "max-age", "max-age=1.0", R"(s-maxage="60")", "stale-if-error=-1", "public=?1", "no-store=?0", "private=Set-Cookie", R"(no-cache="ETag,,X-Key")", "custom=(one two)", "custom=:YWJj:", "max-age=60,"}) {
+        SCOPED_TRACE(value);
+        EXPECT_FALSE(ruvia::is_valid_http_response_field("CDN-Cache-Control", value));
+        EXPECT_THROW(response.header("CDN-Cache-Control", value), std::invalid_argument);
+    }
+    EXPECT_EQ(response.header("CDN-Cache-Control"), "max-age=60");
+    const auto received = ruvia::parse_targeted_cache_control("max-age=1.0, public=?1, no-store=?0");
+    ASSERT_TRUE(received);
+    EXPECT_TRUE(!received->max_age() && received->is_public() && !received->no_store());
+}
+
 TEST(RuviaHttpPublicApi, targeted_cache_control_rfc9213_selection_and_limits) {
     const auto cdn = ruvia::parse_targeted_cache_control("max-age=60, max-age=300, stale-while-revalidate=45; param=1, no-store=?0, must-revalidate=?1");
     ASSERT_TRUE(cdn.has_value());
@@ -550,6 +568,20 @@ TEST(RuviaHttpPublicApi, vary_accept_matches_equivalent_media_type_parameters) {
         const std::array different{http_header_view{"Accept", value}};
         EXPECT_FALSE(ruvia::http_vary_requests_match(vary, original, different)) << value;
         EXPECT_NE(ruvia::format_http_vary_cache_key(vary, different), key) << value;
+    }
+}
+
+TEST(RuviaHttpPublicApi, vary_accept_distinguishes_quoted_weights_and_folds_quoted_charsets) {
+    const auto vary = ruvia::parse_http_vary("Accept");
+    const std::array split{http_header_view{"Accept", R"(text/plain;CHARSET="ISO_8859-1:1987";Q=1)"}, http_header_view{"Accept", R"(text/html;profile="Blue")"}};
+    const std::array joined{http_header_view{"accept", R"(TEXT/PLAIN;charset="iso_8859-1\:1987";q=1, text/html;profile=Blue)"}};
+    EXPECT_TRUE(ruvia::http_vary_requests_match(vary, split, joined));
+    EXPECT_EQ(ruvia::format_http_vary_cache_key(vary, split), ruvia::format_http_vary_cache_key(vary, joined));
+
+    for (const auto value : {R"(text/plain;charset="iso_8859-1:1987";Q="1", text/html;profile=Blue)", R"(text/plain;charset="iso_8859-1:1987";q=1, text/html;profile=blue)"}) {
+        const std::array different{http_header_view{"Accept", value}};
+        EXPECT_FALSE(ruvia::http_vary_requests_match(vary, split, different)) << value;
+        EXPECT_NE(ruvia::format_http_vary_cache_key(vary, split), ruvia::format_http_vary_cache_key(vary, different)) << value;
     }
 }
 

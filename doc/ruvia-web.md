@@ -1653,7 +1653,7 @@ inline void user_routes(ruvia::routes& r) {
 - **匹配阶段约束**：例如 `r.group("/api/v1/:admin", ruvia::where("admin", is_admin_path), [](auto& g) { ... })`。返回 `false` 等价于该候选路由不存在，先于中间件、正文上限及升级端点选择；`HEAD` 回退、`405` 和自动 `OPTIONS` 也只考虑匹配的路由。
 - **扩展方法**：`add(method, path, handler, ...)` 按精确线上 token 路由（区分大小写）。非法 token 和 `CONNECT` 在注册时抛 `std::invalid_argument`；隧道须用 `connect()` 或 `connect_protocol()`。扩展方法只接受静态路径，405 与 `OPTIONS` 的 `Allow` 按 token 字典序列出该路径的扩展方法。
 - **`QUERY`**：用 `add("QUERY", path, handler)` 注册。按 [RFC 10008 §§2–2.1](https://www.rfc-editor.org/rfc/rfc10008.html#section-2) 视为安全且幂等；即使请求体为空，缺失或语法无效的 `Content-Type` 也在分派前按 `400` 拒绝。处理器负责检查资源是否支持该类型（不支持可回 `415`），并对内容与声明不一致的请求返回 `4xx`，不可猜测类型代替声明。
-- **CONNECT 隧道**：`connect(authority, handler, ...)` **仅在顶层 `ruvia::routes` 上提供**（不在 `route_group` 上），先匹配 `host:port`，未命中才回退到 `"*"`，与声明顺序无关。匹配与检重都按规范主机和端口数值比较，例如 `EXAMPLE.test:0443` 与 `example.test:443` 等价。`connect_protocol(protocol, path, handler, ...)` 按协议和路径匹配，协议须为非空 HTTP token，拒绝保留给 WebSocket 的 `websocket`（不区分大小写），`"connect-udp"` 自动启用 HTTP Datagram。组前缀只作用于升级协议隧道路径；组级中间件总会运行。
+- **CONNECT 隧道**：`connect(authority, handler, ...)` **仅在顶层 `ruvia::routes` 上提供**（不在 `route_group` 上），先匹配 `host:port`，未命中才回退到 `"*"`，与声明顺序无关。匹配与检重都按规范主机和端口数值比较，例如 `EXAMPLE.test:0443` 与 `example.test:443` 等价。`connect_protocol(protocol, path, handler, ...)` 按协议和路径匹配，协议须为非空 HTTP token，拒绝保留给 WebSocket 的 `websocket`。`websocket`、`connect-udp` 和 `connect-ip` 均不区分大小写；`connect-udp` 自动启用 HTTP Datagram。组前缀只作用于升级协议隧道路径；组级中间件总会运行。
 
 #### 6.1.3 `ruvia::routes`、`ruvia::route_group` 与 `route_configurator`
 
@@ -2029,7 +2029,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | `status_` | `std::optional<http_status_code>` | `{}` | 响应状态 |
 | `headers_` | `borrowed_http_headers` | `{}` | 首行替换、后续同名追加 |
 | `cookies_` | `borrowed_span<set_cookie_options>` | `{}` | 设置 Cookie（须为具名数组/vector 左值，见 [`borrowed_text.h`](ruvia-http.md#api-borrowed-text-h)） |
-| `priority_` | `std::optional<http_priority_fields>` | `{}` | RFC 9218 优先级（[`http_priority.h`](ruvia-http.md#api-http-priority-h)） |
+| `priority_` | `std::optional<http_priority_fields>` | `{}` | RFC 9218 优先级（[`http_priority.h`](ruvia-http.md#api-http-priority-h)）。未设置时保留已有 `Priority`；显式传入 `http_priority_fields{}` 则删除该字段 |
 
 `context_response_editor`（仅 `context::response().edit()`）与 `context_response_overrides`（`overrides()`）：不暴露可绕过提交检查的引用，每次修改都检查尚未提交；构造私有。
 
@@ -2037,7 +2037,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | --- | --- |
 | `void context_response_editor::status(http_status_code status_code)` | 仅 `context_response_editor`：修改当前已选响应状态（`context_response_overrides` 刻意不提供 `status()`） |
 | `void header(std::string_view name, std::string_view value, http_response_header_mode mode = http_response_header_mode::replace)` | 两者共用：设置头，默认替换，可用 `http_response_header_mode::append` 追加（[`http_response_headers.h`](ruvia-http.md#api-http-response-headers-h)） |
-| `void priority(http_priority_fields fields)` | 两者共用：设置响应优先级 |
+| `void priority(http_priority_fields fields)` | 两者共用：设置响应优先级；`priority({})` 清除当前编辑目标的 `Priority`，不写出空字段 |
 | `void remove_header(std::string_view name)` | 两者共用：移除头 |
 | `void set_cookie(set_cookie_options options)` | 两者共用：设置 Cookie |
 
@@ -4004,7 +4004,7 @@ co_return ruvia::response::text(std::move(*body).take_text());
 - **SSE 上游**：把 `body().read()` 的分块交给 `sse_parser`（见 [`"ruvia/http_server_sent_events.h"`](ruvia-http.md#api-http-server-sent-events-h)）。
 - **通用 Upgrade**：`request.upgrade()` 总在 HTTP/1.1 上进行（复用 HTTP/1.1 空闲连接或新建只报价 `http/1.1` 的连接），校验 HTTP 切换协定并交付 101 之后的原始字节。显式提供 `connect-udp` 或 `connect-ip` 时也检查无正文 GET、实际选中的协议及 Capsule Protocol 字段约束。非 101 保留为普通 HTTP 响应，拒绝这两种升级后连接不回池。普通 `send()` 不接受意外的 101。
 - **HTTP/1.1 CONNECT-UDP**：`connect_udp(...).open()` 只在 `101` 满足 CONNECT-UDP 和 Capsule Protocol 握手要求时交付隧道；不合规的切换返回 `protocol_error`。非 `101` 最终响应保留状态、字段与正文，连接不回池（RFC 9298 §3.3）。
-- **HTTP/2 与 HTTP/3 的 MASQUE 隧道**：`connect-udp` / `connect-ip` 收到非 2xx 最终响应时保留状态和响应头，立即取消该请求，不继续读取拒绝正文。普通 CONNECT 和其他 Capsule 扩展的拒绝响应仍可正常读取（RFC 9298 §3.5、RFC 9484 §4.5）。
+- **HTTP/2 与 HTTP/3 的 MASQUE 隧道**：`protocol(...)` 不区分大小写识别 `connect-udp` / `connect-ip`，发送注册的小写拼写。收到非 2xx 最终响应时保留状态和响应头，立即取消该请求，不继续读取拒绝正文。普通 CONNECT 和其他 Capsule 扩展的拒绝响应仍可正常读取（RFC 9298 §§3.4–3.5、RFC 9484 §§4.4–4.5）。
 - **放弃上传**：`exchange.body().abandon()` 只停止发送；HTTP/1 读完响应后关闭连接，HTTP/2 / HTTP/3 只结束发送方向。据 `writable()` 停止泵送正文。
 - **WebSocket 客户端**：协议选择以请求的有效 `versions_` 为准。HTTP/2 和 HTTP/3 只有在对端通告 `SETTINGS_ENABLE_CONNECT_PROTOCOL=1` 后才发送扩展 CONNECT（[RFC 8441 §3](https://www.rfc-editor.org/rfc/rfc8441.html#section-3)、[RFC 9220 §3](https://www.rfc-editor.org/rfc/rfc9220.html#section-3)）。收到的 SETTINGS 中该项缺失或为 `0` 时：
   - HTTP/3 改按原路由允许的 TCP 版本协商，不将 Alt-Svc 标记为失效；HTTP/2 则改用另一条 HTTP/1.1 连接进行 Upgrade。没有允许的后续版本时返回 `protocol_unavailable`，`request_written()` 为 `false`。

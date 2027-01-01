@@ -152,6 +152,8 @@ struct http_serialized_origin final {
 
 // The component views borrow the original serialized origin.
 [[nodiscard]] std::optional<http_serialized_origin> parse_http_serialized_origin(std::string_view value) noexcept;
+// RFC 6454 §§6.2, 7.1 also requires RFC 3986 host syntax.
+[[nodiscard]] bool is_valid_ascii_origin(std::string_view value) noexcept;
 [[nodiscard]] std::optional<std::uint16_t> http_serialized_origin_default_port(std::string_view scheme) noexcept;
 
 // Asterisk-form is only valid for OPTIONS.

@@ -104,8 +104,9 @@ public:
     void reset() noexcept;
 
     // The request, body plan and connection plan parse() derived from its
-    // input. A failure keeps the accepted request version and a connection
-    // plan that requires close; an incomplete head keeps an empty request.
+    // input. A failure preserves the accepted version and HEAD response
+    // semantics, requires close, and retains no input views. An incomplete
+    // head keeps an empty request.
     [[nodiscard]] const http_request& request() const& noexcept RUVIA_LIFETIMEBOUND {
         return request_;
     }
@@ -126,8 +127,6 @@ public:
     http1_parsed_request take_parsed_request() & = delete;
 
 private:
-    [[nodiscard]] http1_server_request_parse_result fail(http_parse_error error) noexcept;
-
     http_request request_;
     http1_request_body_plan body_plan_{http1_message_framing::no_content(), http_request_expectations{}};
     http1_request_connection_plan connection_plan_{http1_request_connection_plan::http11_close()};

@@ -26,6 +26,7 @@
 #include "ruvia/http_error.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_message.h"
+#include "ruvia/http_request.h"
 #include "ruvia/http_server.h"
 #include "ruvia/middleware.h"
 #include "ruvia/rate_limiting.h"
@@ -107,10 +108,11 @@ std::string_view require_extended_connect_protocol(std::string_view protocol) {
     if (!is_valid_http_header_name(protocol)) {
         throw std::invalid_argument("CONNECT protocol must be an HTTP token");
     }
-    if (http_ascii_equals_ignore_case(protocol, "websocket")) {
+    const auto name = http_canonical_extended_connect_protocol(protocol);
+    if (name == "websocket") {
         throw std::invalid_argument("websocket routes must use websocket()");
     }
-    return protocol;
+    return name;
 }
 
 route_methods::route_methods(std::string_view token) :

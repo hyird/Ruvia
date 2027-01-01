@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header_views.h"
 
 namespace ruvia::detail {
@@ -14,6 +15,8 @@ struct http_sf_value final {
     enum class kind_type : std::uint8_t { other,
         boolean,
         integer,
+        decimal,
+        byte_sequence,
         token,
         string };
 
@@ -53,8 +56,9 @@ class http_sf_parser final {
 public:
     enum class parameter_types { any,
         text };
-    explicit http_sf_parser(std::string_view text) noexcept :
-        remaining_(text) {}
+    explicit http_sf_parser(std::string_view text, http_field_list_role role = http_field_list_role::recipient) noexcept :
+        remaining_(text),
+        role_(role) {}
     http_sf_parser(const http_header_range_view& headers, std::string_view field_name) noexcept;
 
     [[nodiscard]] bool empty() const noexcept {
@@ -66,10 +70,12 @@ public:
     [[nodiscard]] bool consume(char ch) noexcept;
     void spaces() noexcept;
     void ows() noexcept;
-    [[nodiscard]] std::string_view key() noexcept;
+    [[nodiscard]] std::optional<bool> boolean_item() noexcept;
     [[nodiscard]] bool item(http_sf_value& value, bool retain_text = false);
     [[nodiscard]] bool parameters(parameter_types types = parameter_types::any);
-    [[nodiscard]] bool member(http_sf_value& value, bool retain_text = false);
+    // Read the key first so callers can retain text only for selected members.
+    [[nodiscard]] std::string_view key() noexcept;
+    [[nodiscard]] bool dictionary_value(http_sf_value& value, bool retain_text = false);
 
 private:
     // RFC 9651 §§3.1.1, 3.1.2, 3.2: each container has its own limit.
@@ -82,6 +88,7 @@ private:
     [[nodiscard]] bool select_next(std::string_view& value) noexcept;
     void normalize() noexcept;
     [[nodiscard]] std::string_view read_key() noexcept;
+    [[nodiscard]] bool member(http_sf_value& value, bool retain_text);
     [[nodiscard]] bool parse_string(http_sf_value& value, bool retain_text);
     [[nodiscard]] bool parse_byte_sequence() noexcept;
     [[nodiscard]] bool parse_number_or_date(http_sf_value& value, bool is_date) noexcept;
@@ -94,6 +101,7 @@ private:
     std::string_view remaining_{};
     std::string_view pending_{};
     std::size_t dictionary_members_{0};
+    http_field_list_role role_{http_field_list_role::recipient};
     bool separator_{false};
 };
 

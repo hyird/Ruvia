@@ -509,7 +509,12 @@ void write_priority(http_response& response, http_priority_fields fields_value) 
     if (!encoded) {
         throw std::invalid_argument("invalid HTTP priority parameters");
     }
-    response.header("Priority", std::string_view(value.data(), *encoded));
+    if (*encoded == 0) {
+        // RFC 9651 §3.2 represents an empty Dictionary by omitting the field.
+        response.remove_header("Priority");
+    } else {
+        response.header("Priority", std::string_view(value.data(), *encoded));
+    }
 }
 
 [[nodiscard]] bool redirect_location_contains_line_break(std::string_view location) noexcept {

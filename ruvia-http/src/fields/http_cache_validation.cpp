@@ -42,6 +42,9 @@ public:
             --fields_left_;
             if (http_ascii_equals_ignore_case(field.name(), field_name_)) {
                 line_ = http_trim_ows(field.value());
+                if (quote_ == quote_mode::none) {
+                    parameter_ = parameter_kind::other;
+                }
                 return true;
             }
         }
@@ -81,25 +84,27 @@ public:
                     break;
                 }
                 ++size;
-            } else if (quote_ == quote_mode::literal || (quote_ == quote_mode::token && !charset_)) {
+            } else if (quote_ != quote_mode::none && (parameter_ != parameter_kind::charset || ch < 'A' || ch > 'Z')) {
                 continue;
             } else if (folds_separator(ch)) {
                 if ((ch == ';' && field_name_ == "accept") || line_.size() - size < 3 || line_[size + 1] != ' ' || is_http_ows_char(line_[size + 2])) {
                     break;
                 }
+                parameter_ = parameter_kind::other;
                 ++size;
             } else if (is_http_ows_char(ch)) {
                 break;
             } else if (ch == '=') {
-                // RFC 9110 §5.6.6: a token has the same value inside quotes.
+                // RFC 9110 §§5.6.6, 12.4.2: media parameters may quote a
+                // token, but a quoted weight is not a valid qvalue.
                 const auto value = line_.substr(size + 1);
-                if (value.starts_with('"') && field_name_ == "accept" && quoted_parameter_is_token(value)) {
+                if (value.starts_with('"') && field_name_ == "accept" && parameter_ != parameter_kind::weight && quoted_parameter_is_token(value)) {
                     const auto prefix = line_.substr(0, size + 1);
                     line_.remove_prefix(size + 2);
                     quote_ = quote_mode::token;
                     return prefix;
                 }
-                if (!charset_) {
+                if (parameter_ != parameter_kind::charset) {
                     size += http_token_prefix_size(value);
                 }
             } else if (ch >= 'A' && ch <= 'Z') {
@@ -126,7 +131,14 @@ public:
         skip_ows();
         // RFC 9110 §8.3.1: unlike arbitrary media type parameters, charset
         // names are case-insensitive in both token and quoted form.
-        charset_ = separator == ';' && field_name_ == "accept" && http_ascii_equals_ignore_case(line_.substr(0, 8), "charset=");
+        parameter_ = parameter_kind::other;
+        if (separator == ';' && field_name_ == "accept") {
+            if (http_ascii_starts_with_ignore_case(line_, "charset=")) {
+                parameter_ = parameter_kind::charset;
+            } else if (http_ascii_starts_with_ignore_case(line_, "q=")) {
+                parameter_ = parameter_kind::weight;
+            }
+        }
         return separator == ',' ? ", " : "; ";
     }
 
@@ -170,6 +182,9 @@ private:
     enum class quote_mode { none,
         literal,
         token };
+    enum class parameter_kind { other,
+        charset,
+        weight };
 
     [[nodiscard]] static bool folds_separator(char ch) noexcept {
         return ch == ',' || ch == ';';
@@ -208,7 +223,7 @@ private:
     std::string_view line_;
     bool fold_separators_;
     quote_mode quote_{quote_mode::none};
-    bool charset_{false};
+    parameter_kind parameter_{parameter_kind::other};
     char folded_{};
 };
 

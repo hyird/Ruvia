@@ -174,17 +174,26 @@ websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer, std
     if (length > static_cast<std::uint64_t>((std::numeric_limits<std::size_t>::max)() - header_size - mask_bytes)) {
         return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
     }
-    const auto total_frame_bytes = header_size + mask_bytes + static_cast<std::size_t>(length);
+    const auto payload_offset = header_size + mask_bytes;
+    const auto total_frame_bytes = payload_offset + static_cast<std::size_t>(length);
     if (available < total_frame_bytes) {
+        // The optional reason cannot repair an invalid Close status (RFC 6455
+        // §§5.5.1, 7.4). Peek without unmasking a valid prefix twice on retry.
+        if (frame_start->kind() == websocket_frame_kind::close && available >= payload_offset + 2) {
+            auto code = detail::read_websocket_uint16(raw.subspan(payload_offset));
+            if (masked) {
+                code ^= detail::read_websocket_uint16(raw.subspan(header_size));
+            }
+            if (!websocket_close_code::is_valid_value(code)) {
+                return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
+            }
+        }
         return {0, websocket_frame_need_input(total_frame_bytes - available)};
     }
-
-    const auto mask_offset = header_size;
-    const auto payload_offset = mask_offset + mask_bytes;
     const auto payload_size = static_cast<std::size_t>(length);
     const auto payload_slice = raw.subspan(payload_offset, payload_size);
     if (masked) {
-        mask_websocket_payload(payload_slice, std::span<const std::byte, 4>(raw.data() + mask_offset, 4));
+        mask_websocket_payload(payload_slice, std::span<const std::byte, 4>(raw.data() + header_size, 4));
     }
     if (frame_start->kind() == websocket_frame_kind::close) {
         if (const auto failure = websocket_close_payload_failure(byte_view(payload_slice))) {

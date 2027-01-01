@@ -391,21 +391,10 @@ struct targeted_cache_control_access final {
             return std::nullopt;
         }
         cache_control result;
-        bool saw_member = false;
         while (!parser.empty()) {
             const auto key = parser.key();
-            if (key.empty()) {
-                return std::nullopt;
-            }
-            saw_member = true;
-            auto item = http_sf_value::make_boolean(true);
-            if (parser.consume('=')) {
-                item = {};
-                const bool retain_text = (key == "private" || key == "no-cache") && !parser.empty() && parser.peek() == '"';
-                if (!parser.member(item, retain_text)) {
-                    return std::nullopt;
-                }
-            } else if (!parser.parameters()) {
+            http_sf_value item;
+            if (key.empty() || !parser.dictionary_value(item, key == "private" || key == "no-cache")) {
                 return std::nullopt;
             }
 
@@ -496,21 +485,6 @@ struct targeted_cache_control_access final {
             } else if (key == "stale-if-error") {
                 apply_delta_directive(result.stale_if_error_);
             }
-
-            parser.ows();
-            if (parser.empty()) {
-                break;
-            }
-            if (!parser.consume(',')) {
-                return std::nullopt;
-            }
-            parser.ows();
-            if (parser.empty()) {
-                return std::nullopt;
-            }
-        }
-        if (!saw_member) {
-            return std::nullopt;
         }
         return result;
     }

@@ -179,7 +179,7 @@ void udp_tunnel_routes(ruvia::routes& r) {
     r.connect_protocol("connect-udp", "/.well-known/masque/udp/retained-capsule.test/53/", &udp_tunnel_controller::retain_capsule);
     r.connect_protocol("connect-udp", "/.well-known/masque/udp/retained-datagram.test/53/", &udp_tunnel_controller::retain_datagram);
     r.get("/udp-tunnel-retained", &udp_tunnel_controller::take_retained);
-    r.connect_protocol("connect-udp", "/udp-tunnel/:host/:port", &udp_tunnel_controller::dynamic);
+    r.connect_protocol("Connect-UDP", "/udp-tunnel/:host/:port", &udp_tunnel_controller::dynamic);
     r.get("/udp-tunnel-sibling", &udp_tunnel_controller::sibling);
 }
 

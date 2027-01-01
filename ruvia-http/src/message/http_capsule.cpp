@@ -41,19 +41,7 @@ tl::expected<http_datagram_write_plan, http_datagram_error> http_datagram_sessio
 }
 
 std::optional<bool> parse_http_capsule_protocol(std::string_view value) noexcept {
-    detail::http_sf_parser parser{value};
-    parser.spaces();
-    detail::http_sf_value item;
-    if (!parser.item(item, false) || !parser.parameters()) {
-        return std::nullopt;
-    }
-    // RFC 9651 §4.2: only SP surrounds a top-level Item; OWS (with HTAB)
-    // belongs between List and Dictionary members.
-    parser.spaces();
-    if (!parser.empty()) {
-        return std::nullopt;
-    }
-    return item.boolean();
+    return detail::http_sf_parser(value).boolean_item();
 }
 
 std::optional<http_udp_datagram_view> decode_http_udp_datagram(byte_view input) noexcept {

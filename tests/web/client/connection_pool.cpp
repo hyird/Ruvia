@@ -485,7 +485,7 @@ TEST(Ruvia, http_client_scopes_cookies_to_the_origin_authority_for_tunnels) {
     },
         [](ruvia::http_client& client, scripted_head_peer& peer) -> ruvia::task<void> {
         const std::array fields{ruvia::http_header_view{"Capsule-Protocol", "?1"}};
-        auto result = unwrap_client(co_await client.executor().connect("proxy.test:8443").protocol("connect-udp").target("/.well-known/masque/udp/target.test/53/").append_headers(fields).open());
+        auto result = unwrap_client(co_await client.executor().connect("proxy.test:8443").protocol("Connect-Udp").target("/.well-known/masque/udp/target.test/53/").append_headers(fields).open());
         EXPECT_TRUE(result.tunnel() == nullptr && result.response() != nullptr);
         if (auto* r = result.response()) {
             EXPECT_TRUE(r->status().value() == 407U && unwrap_client(co_await r->bytes()).empty());

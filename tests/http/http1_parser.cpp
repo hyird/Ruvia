@@ -445,6 +445,51 @@ TEST(Ruvia, http1_parse_head_failures_preserve_http10_and_close_policy) {
     }
 }
 
+TEST(Ruvia, http1_rejected_head_request_suppresses_error_response_content) {
+    http1_server_request_parser parser;
+    const auto expect_response = [&](bool send_body) {
+        ruvia::http_response response;
+        response.status(ruvia::http_status::bad_request);
+        response.static_body(ruvia::static_text{"bad"});
+        const auto connection = ruvia::commit_http1_final_response(response, parser.connection_plan());
+        ASSERT_TRUE(connection);
+        EXPECT_EQ(connection->close_policy(), http1_close_policy::close_after_response);
+        const auto plan = ruvia::plan_http1_buffered_response_head(ruvia::plan_buffered_http_response_write(parser.request().known_method(), response), *connection);
+        ruvia::http_response_head_buffer output;
+        ASSERT_TRUE(ruvia::append_http1_response_head(response, output, plan));
+        EXPECT_EQ(plan.send_body(), send_body);
+        EXPECT_NE(output.view().find("\r\nContent-Length: 3\r\n"), std::string_view::npos);
+    };
+
+    ASSERT_TRUE(parser.parse("\r\nHEAD / HTTP/1.0\r\n").holds<ruvia::decode_need_input>());
+    EXPECT_TRUE(parser.request().method().empty());
+    std::string wire = "\r\nHEAD / HTTP/1.0\r\nX-Trace: value\r\nContent-Length: invalid\r\n\r\n";
+    ASSERT_TRUE(is_failure(parser.parse(wire), http_parse_error::invalid_content_length));
+    std::ranges::fill(wire, 'x');
+    EXPECT_EQ(parser.request().method(), "HEAD");
+    EXPECT_TRUE(parser.request().headers().empty());
+    EXPECT_EQ(parser.connection_plan().request_method(), http_known_method::head);
+    EXPECT_EQ(parser.connection_plan().protocol_version(), http_protocol_version::http10);
+    expect_response(false);
+
+    parser.reset();
+    ASSERT_TRUE(is_failure(parser.parse("HEAD / HTTP/1.1\r\n\r\n"), http_parse_error::missing_host));
+    expect_response(false);
+
+    parser.reset();
+    wire = "HEAD /";
+    wire.append(ruvia::max_http_header_bytes, 'a');
+    ASSERT_TRUE(parser.parse(std::string_view(wire).substr(0, 4)).holds<ruvia::decode_need_input>());
+    ASSERT_TRUE(is_failure(parser.parse(wire), http_parse_error::uri_too_long));
+    expect_response(false);
+
+    for (const std::string_view other : {"head / HTTP/1.1\r\n\r\n", "HEADX / HTTP/1.1\r\n\r\n"}) {
+        parser.reset();
+        ASSERT_TRUE(is_failure(parser.parse(other), http_parse_error::missing_host));
+        expect_response(true);
+    }
+}
+
 TEST(Ruvia, http1_parse_absolute_uri_and_authority_normalization) {
     const auto abs = parse_http1_request_message("GET http://a.example/ HTTP/1.1\r\nHost: b.example\r\n\r\n");
     ASSERT_TRUE(abs.complete());

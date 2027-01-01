@@ -729,7 +729,7 @@ void http_accumulate_media_type_acceptance(std::string_view accept, std::span<me
 // parameters are SF Strings or Tokens, not Accept weights. A single
 // field line never needs the scanner's cross-line string storage.
 bool valid_generated_accept_query(std::string_view value) noexcept {
-    http_sf_parser parser(value);
+    http_sf_parser parser(value, http_field_list_role::sender);
     for (;;) {
         http_sf_value item;
         http_media_type_parts range;

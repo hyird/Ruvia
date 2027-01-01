@@ -103,6 +103,30 @@ std::string_view http_sf_parser::key() noexcept {
     return read_key();
 }
 
+bool http_sf_parser::dictionary_value(http_sf_value& value, bool retain_text) {
+    // RFC 9651 §§3.2, 4.2.2: true is implicit. Only recipients accept
+    // an explicitly serialized true for a member or parameter.
+    if (consume('=')) {
+        if (!member(value, retain_text) || (role_ == http_field_list_role::sender && value.boolean() == true)) {
+            return false;
+        }
+    } else {
+        value = http_sf_value::make_boolean(true);
+        if (!parameters()) {
+            return false;
+        }
+    }
+    ows();
+    if (empty()) {
+        return true;
+    }
+    if (!consume(',')) {
+        return false;
+    }
+    ows();
+    return !empty();
+}
+
 bool http_sf_parser::parameters(parameter_types types) {
     std::size_t count = 0;
     while (consume(';')) {
@@ -115,7 +139,7 @@ bool http_sf_parser::parameters(parameter_types types) {
         }
         if (consume('=')) {
             http_sf_value parameter;
-            if (!item(parameter) || (types == parameter_types::text && !parameter.is_text())) {
+            if (!item(parameter) || (types == parameter_types::text && !parameter.is_text()) || (role_ == http_field_list_role::sender && parameter.boolean() == true)) {
                 return false;
             }
         } else if (types == parameter_types::text) {
@@ -148,6 +172,18 @@ bool http_sf_parser::member(http_sf_value& value, bool retain_text) {
     return true;
 }
 
+std::optional<bool> http_sf_parser::boolean_item() noexcept {
+    // RFC 9651 §4.2: only SP surrounds a top-level Item. Discard the
+    // parameters without retaining (or allocating) any text.
+    spaces();
+    http_sf_value value;
+    if (!item(value) || !parameters()) {
+        return std::nullopt;
+    }
+    spaces();
+    return empty() ? value.boolean() : std::nullopt;
+}
+
 bool http_sf_parser::item(http_sf_value& value, bool retain_text) {
     if (empty()) {
         return false;
@@ -172,6 +208,7 @@ bool http_sf_parser::item(http_sf_value& value, bool retain_text) {
     }
     if (consume(':')) {
         value = {};
+        value.kind_ = http_sf_value::kind_type::byte_sequence;
         return parse_byte_sequence();
     }
     const bool is_date = consume('@');
@@ -277,6 +314,13 @@ bool http_sf_parser::parse_byte_sequence() noexcept {
             return false;
         }
     }
+    // RFC 9651 §§4.1.8, 4.2.7: tolerate missing padding and nonzero
+    // pad bits on input, never generate them (RFC 4648 §§3.2, 3.5).
+    if (role_ == http_field_list_role::sender) {
+        if (encoded.size() % 4 != 0 || (padding != 0 && (base64_decode_char(encoded[data_count - 1]) & (padding == 2 ? 0x0f : 0x03)) != 0)) {
+            return false;
+        }
+    }
     advance_contiguous(closing + 1);
     return true;
 }
@@ -310,6 +354,7 @@ bool http_sf_parser::parse_number_or_date(http_sf_value& value, bool is_date) no
             return false;
         }
         value = {};
+        value.kind_ = http_sf_value::kind_type::decimal;
         return true;
     }
     value = {};

@@ -800,6 +800,29 @@ TEST(Ruvia, ws_control_header_rejects_fragmentation_and_one_byte_close) {
     }
 }
 
+TEST(Ruvia, ws_close_status_is_checked_before_waiting_for_the_reason) {
+    for (const bool masked : {false, true}) {
+        peer_pair p;
+        auto& receiver = p.resp(masked);
+        // Mask 00 05 turns wire 1000 into the reserved code 1005.
+        const auto prefix = masked ? "\x88\x83\x00\x05\x00\x00\x03\xe8"sv : "\x88\x03\x03\xed"sv;
+        feed_ok(receiver, prefix.substr(0, prefix.size() - 1));
+        ASSERT_FALSE(receiver.next_event());
+        feed_ok(receiver, prefix.substr(prefix.size() - 1));
+        expect_error(receiver, 1002, websocket_termination::protocol_error);
+        relay(receiver, p.init(masked));
+        expect_close(p.init(masked), websocket_close_code(1002));
+    }
+
+    // Conversely, a masked 1000 can look like 1005 before unmasking.
+    websocket_protocol server;
+    feed_ok(server, "\x88\x83\x00\x05\x00\x00\x03\xed"sv);
+    ASSERT_FALSE(server.next_event());
+    EXPECT_EQ(server.needed_input_bytes(), 1U);
+    feed_ok(server, "x");
+    expect_close(server, websocket_close_status::normal_closure, "x");
+}
+
 TEST(Ruvia, ws_invalid_peer_close_stops_before_following_ping) {
     // RFC 6455 §7.4.1: 1005, 1006 and 1015 are local-only status codes.
     for (const auto payload : {"\x03\xed"sv, "\x03\xee"sv, "\x03\xf7"sv}) {

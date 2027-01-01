@@ -14,17 +14,18 @@
 #include "fields/http_field_kind.h"
 #include "fields/http_field_text.h"
 #include "fields/http_negotiation_common.h"
+#include "fields/http_sf_parser.h"
 #include "message/http_message_framing_fields.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_authority.h"
-#include "ruvia/http_capsule.h"
 #include "ruvia/http_content_length.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_date.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
+#include "ruvia/http_priority.h"
 #include "ruvia/http_proxy_forwarding.h"
 #include "ruvia/http_representation.h"
 #include "ruvia/http_request.h"
@@ -352,34 +353,113 @@ enum class cache_message {
     response,
 };
 
-[[nodiscard]] bool valid_cache_directive(std::string_view member, cache_message message) noexcept {
-    const auto size = http_token_prefix_size(member);
-    if (size == 0 || (size != member.size() && member[size] != '=')) {
-        return false;
-    }
-    const auto name = member.substr(0, size);
-    const bool has_arg = size != member.size();
-    const auto arg = has_arg ? member.substr(size + 1) : std::string_view{};
+enum class cache_argument { flag,
+    delta_seconds,
+    field_names,
+    extension };
+
+[[nodiscard]] cache_argument cache_directive_argument(std::string_view name, cache_message message) noexcept {
     const bool request = message == cache_message::request;
     const auto is = [name](std::string_view token) noexcept {
         return http_ascii_equals_ignore_case(name, token);
     };
     // RFC 9111 §5.2 and RFC 5861 §§3–4: delta-seconds is 1*DIGIT,
     // not a quoted-string. Only max-stale may omit the number.
-    if (is("max-age") || is("stale-if-error") || (request ? is("min-fresh") || (has_arg && is("max-stale")) : is("s-maxage") || is("stale-while-revalidate"))) {
-        return !arg.empty() && std::ranges::all_of(arg, is_decimal_digit);
-    }
-    if (!has_arg) {
-        return true;
+    if (is("max-age") || is("stale-if-error") || (request ? is("min-fresh") || is("max-stale") : is("s-maxage") || is("stale-while-revalidate"))) {
+        return cache_argument::delta_seconds;
     }
     if (!request && (is("private") || is("no-cache"))) {
-        return valid_cache_field_names(arg);
+        return cache_argument::field_names;
     }
     if (is("no-store") || is("no-transform") || is("immutable") ||
         (request ? is("no-cache") || is("only-if-cached") : is("public") || is("must-revalidate") || is("must-understand") || is("proxy-revalidate"))) {
+        return cache_argument::flag;
+    }
+    return cache_argument::extension;
+}
+
+[[nodiscard]] bool valid_cache_directive(std::string_view member, cache_message message) noexcept {
+    const auto size = http_token_prefix_size(member);
+    if (size == 0 || (size != member.size() && member[size] != '=')) {
         return false;
     }
-    return is_http_token_or_quoted_string(arg);
+    const auto name = member.substr(0, size);
+    const auto type = cache_directive_argument(name, message);
+    if (size == member.size()) {
+        return type != cache_argument::delta_seconds || http_ascii_equals_ignore_case(name, "max-stale");
+    }
+    const auto arg = member.substr(size + 1);
+    switch (type) {
+        case cache_argument::delta_seconds:
+            return !arg.empty() && std::ranges::all_of(arg, is_decimal_digit);
+        case cache_argument::field_names:
+            return valid_cache_field_names(arg);
+        case cache_argument::flag:
+            return false;
+        case cache_argument::extension:
+            return is_http_token_or_quoted_string(arg);
+    }
+    return false;
+}
+
+// RFC 9213 §2.1 maps response directives to Structured Field types,
+// not the token / quoted-string grammar of Cache-Control itself.
+[[nodiscard]] bool valid_targeted_directive(std::string_view key, const http_sf_value& item) noexcept {
+    using type = http_sf_value::kind_type;
+    switch (cache_directive_argument(key, cache_message::response)) {
+        case cache_argument::delta_seconds:
+            return item.integer().value_or(-1) >= 0;
+        case cache_argument::field_names:
+            if (item.kind_ == type::string) {
+                return !item.has_escapes_ && (item.text().empty() || http_visit_token_list(item.text(), http_field_list_role::sender, [](std::string_view) noexcept {
+                    return true;
+                }) == http_field_list_parse_status::ok);
+            }
+            [[fallthrough]];
+        case cache_argument::flag:
+            return item.boolean() == true;
+        case cache_argument::extension:
+            return item.boolean() == true || item.kind_ == type::string || item.kind_ == type::integer || item.kind_ == type::decimal ||
+                (item.kind_ == type::token && is_valid_http_header_name(item.text()));
+    }
+    return false;
+}
+
+[[nodiscard]] bool valid_dictionary_member(http_field_kind kind, std::string_view key, const http_sf_value& item) noexcept {
+    switch (kind) {
+        case http_field_kind::cdn_cache_control:
+            return valid_targeted_directive(key, item);
+        case http_field_kind::priority:
+            // RFC 9218 §4: unknown priority parameters are extensible.
+            if (key == "u") {
+                return http_priority_urgency::try_from_value(item.integer().value_or(-1)).has_value();
+            }
+            return key != "i" || item.boolean().has_value();
+        case http_field_kind::content_digest:
+        case http_field_kind::repr_digest:
+            return item.kind_ == http_sf_value::kind_type::byte_sequence;
+        case http_field_kind::want_content_digest:
+        case http_field_kind::want_repr_digest: {
+            const auto weight = item.integer().value_or(-1);
+            return weight >= 0 && weight <= 10;
+        }
+        default:
+            return false;
+    }
+}
+
+// A generated line must contain complete members and cannot be empty
+// (RFC 9651 §3.2). Text retained for cache directives borrows this line.
+[[nodiscard]] bool valid_generated_dictionary(http_field_kind kind, std::string_view value) noexcept {
+    http_sf_parser parser(value, http_field_list_role::sender);
+    do {
+        const auto key = parser.key();
+        http_sf_value item;
+        if (key.empty() || !parser.dictionary_value(item, kind == http_field_kind::cdn_cache_control) || !valid_dictionary_member(kind, key, item)) {
+            return false;
+        }
+    } while (!parser.empty());
+    return true;
 }
 
 [[nodiscard]] bool valid_generated_cache_control(std::string_view value, cache_message message) noexcept {
@@ -506,7 +586,7 @@ bool is_valid_http_origin_field_value(std::string_view value, http_field_list_ro
     for (;;) {
         const auto separator = value.find(' ');
         const auto origin = value.substr(0, separator);
-        if (!is_valid_http_serialized_origin(origin) || (role == http_field_list_role::sender && origin == previous)) {
+        if (!is_valid_ascii_origin(origin) || (role == http_field_list_role::sender && origin == previous)) {
             return false;
         }
         if (separator == std::string_view::npos) {
@@ -538,11 +618,18 @@ bool request_field_state::valid_value(http_field_kind kind, std::string_view val
         case http_field_kind::accept_patch:
         case http_field_kind::accept_query:
         case http_field_kind::alt_svc:
+        case http_field_kind::cdn_cache_control:
         case http_field_kind::authentication_info:
         case http_field_kind::proxy_authentication_info:
             return application_role_ == http_field_list_role::recipient;
         case http_field_kind::cache_control:
             return application_role_ == http_field_list_role::recipient || valid_generated_cache_control(value, cache_message::request);
+        case http_field_kind::content_digest:
+        case http_field_kind::repr_digest:
+        case http_field_kind::want_content_digest:
+        case http_field_kind::want_repr_digest:
+        case http_field_kind::priority:
+            return application_role_ == http_field_list_role::recipient || valid_generated_dictionary(kind, value);
         case http_field_kind::user_agent:
             return application_role_ == http_field_list_role::recipient || valid_generated_product_list(value);
         case http_field_kind::forwarded:
@@ -556,7 +643,7 @@ bool request_field_state::valid_value(http_field_kind kind, std::string_view val
         case http_field_kind::content_range:
             return application_role_ == http_field_list_role::recipient || valid_generated_content_range(value);
         case http_field_kind::capsule_protocol:
-            return application_role_ == http_field_list_role::recipient || parse_http_capsule_protocol(value).has_value();
+            return application_role_ == http_field_list_role::recipient || http_sf_parser(value, http_field_list_role::sender).boolean_item().has_value();
         case http_field_kind::if_match:
         case http_field_kind::if_none_match:
             return application_role_ == http_field_list_role::recipient || value == "*" || http_parse_etag_list(value, application_role_).valid_;
@@ -720,10 +807,10 @@ bool is_forbidden_trailer_name_in_either_direction(std::string_view name, const 
         return field.response_bit_ != response_header_etag && field.response_bit_ != response_header_accept_ranges;
     }
     if (field.kind_ != http_field_kind::other) {
-        return field.kind_ != http_field_kind::authentication_info && field.kind_ != http_field_kind::proxy_authentication_info &&
+        return !is_integrity_field(field.kind_) && field.kind_ != http_field_kind::authentication_info && field.kind_ != http_field_kind::proxy_authentication_info &&
             field.kind_ != http_field_kind::x_forwarded_for && field.kind_ != http_field_kind::x_forwarded_proto;
     }
-    return is_header_only_end_to_end_extension(name) || http_ascii_equals_ignore_case(name, "Proxy-Authenticate") || http_ascii_equals_ignore_case(name, "WWW-Authenticate") ||
+    return http_ascii_equals_ignore_case(name, "Proxy-Authenticate") || http_ascii_equals_ignore_case(name, "WWW-Authenticate") ||
         http_ascii_equals_ignore_case(name, "Pragma") || http_ascii_equals_ignore_case(name, "Warning") || http_ascii_equals_ignore_case(name, "Content-Disposition") ||
         http_ascii_equals_ignore_case(name, "Sec-WebSocket-Accept");
 }
@@ -871,6 +958,13 @@ bool valid_response_field_value(const http_field_classification& field, std::str
             return false;  // RFC 7239 §4, RFC 8470 §5.1: requests only, even at proxies.
         case http_field_kind::via:
             return role == http_field_list_role::recipient || valid_generated_via(value);
+        case http_field_kind::cdn_cache_control:
+        case http_field_kind::content_digest:
+        case http_field_kind::repr_digest:
+        case http_field_kind::want_content_digest:
+        case http_field_kind::want_repr_digest:
+        case http_field_kind::priority:
+            return role == http_field_list_role::recipient || valid_generated_dictionary(field.kind_, value);
         case http_field_kind::accept_patch:
             // RFC 5789 §3.1: 1#media-type, not a list of media ranges.
             return role == http_field_list_role::recipient || http_visit_list_members(value, role, [](std::string_view member) noexcept {
@@ -893,7 +987,7 @@ bool valid_response_field_value(const http_field_classification& field, std::str
         case http_field_kind::trailer:
             return is_valid_http_response_trailer_field_value(value, http_field_list_role::sender);
         case http_field_kind::capsule_protocol:
-            return role == http_field_list_role::recipient || parse_http_capsule_protocol(value).has_value();
+            return role == http_field_list_role::recipient || http_sf_parser(value, http_field_list_role::sender).boolean_item().has_value();
         case http_field_kind::content_language:
             return role == http_field_list_role::recipient || valid_generated_content_language(value);
         case http_field_kind::content_location:
@@ -940,10 +1034,11 @@ http_response_trailer_section validate_http_response_trailers(std::span<const ht
 namespace detail {
 
 http_request_trailer_status charge_http_request_trailer_field(http_field_section_budget& budget, std::string_view name, std::string_view value) noexcept {
-    if (!is_valid_http_header_name(name) || !is_valid_http_header_value(value)) {
+    const auto& field = classify_http_field_name(name);
+    if (!field.valid_name(name) || !is_valid_http_header_value(value) || (is_integrity_field(field.kind_) && !valid_generated_dictionary(field.kind_, value))) {
         return http_request_trailer_status::invalid_field;
     }
-    if (is_forbidden_http_request_trailer_field_name(name)) {
+    if (forbidden_request_trailer(name, field)) {
         return http_request_trailer_status::forbidden_field;
     }
     if (!budget.add_field(name, value)) {
