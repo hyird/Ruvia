@@ -185,7 +185,8 @@ public:
                     return next_member();
                 }
             }
-            if (parameter_named("q")) {
+            const auto name = parameter_name();
+            if (http_ascii_equals_ignore_case(name, "q")) {
                 if (std::exchange(weight_budget_, -1) > 0 && line_[1] == '=' && consume_default_weight()) {
                     return next_member();
                 }
@@ -194,7 +195,7 @@ public:
                 if (weight_budget_ > 0) {
                     --weight_budget_;
                 }
-                if (field_name_ == "accept" && (parameter_named("charset") || (plain_text_ && (parameter_named("format") || parameter_named("delsp"))))) {
+                if (field_name_ == "accept" && media_.folds_parameter(name)) {
                     parameter_ = parameter_kind::folded;
                 }
             }
@@ -278,13 +279,11 @@ private:
         return rest.empty() || folds_separator(rest.front());
     }
 
-    [[nodiscard]] bool parameter_named(std::string_view name) const noexcept {
-        if (!http_ascii_starts_with_ignore_case(line_, name)) {
-            return false;
-        }
-        auto rest = line_.substr(name.size());
+    [[nodiscard]] std::string_view parameter_name() const noexcept {
+        const auto length = http_token_prefix_size(line_);
+        auto rest = line_.substr(length);
         detail::skip_http_ows(rest);
-        return rest.starts_with('=');
+        return rest.starts_with('=') ? line_.substr(0, length) : std::string_view{};
     }
 
     // RFC 9110 §12.4.2: the implicit weight is 1. Only omit a single
@@ -316,8 +315,11 @@ private:
     void reset_weight_budget(std::string_view member) noexcept {
         constexpr int media_limit = detail::max_media_parameters;
         const bool accept = field_name_ == "accept";
-        constexpr std::string_view plain = "text/plain";
-        plain_text_ = accept && http_ascii_starts_with_ignore_case(member, plain) && parameter_ends_here(member.substr(plain.size()));
+        if (accept) {
+            const auto token = http_trim_ows(member.substr(0, member.find_first_of(";,")));
+            const auto slash = token.find('/');
+            media_ = slash == std::string_view::npos ? detail::http_media_type_parts{} : detail::http_media_type_parts{token.substr(0, slash), token.substr(slash + 1)};
+        }
         const int limit = accept ? media_limit : 1;
         weight_budget_ = member.starts_with(';') ? -1 : limit;
     }
@@ -343,7 +345,7 @@ private:
     std::string_view field_name_;
     std::string_view line_;
     bool fold_separators_;
-    bool plain_text_{};
+    detail::http_media_type_parts media_{};
     int weight_budget_{};
     quote_mode quote_{quote_mode::none};
     parameter_kind parameter_{parameter_kind::other};

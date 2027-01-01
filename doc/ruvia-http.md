@@ -2570,6 +2570,8 @@ RFC 9111 / RFC 9213 缓存相关字段的解析与改写原语：`Cache-Control`
 
 `Vary: Accept` 比较和生成缓存键时，只有明确写出 `text/plain` 的成员才对 `format`、`delsp` 的值忽略 ASCII 大小写（[RFC 3676 §4](https://www.rfc-editor.org/rfc/rfc3676.html#section-4)）。例如 `text/plain;format="Flowed"` 与 `text/plain;format=flowed` 等价，通配范围和其他媒体类型保留这两个参数值的大小写。
 
+`Vary: Accept` 也按明确指定的媒体类型忽略以下参数值的 ASCII 大小写：`text/calendar` 的 `method`、`component`，`application/atom+xml` 的 `type`，`message/external-body` 的 `access-type`、`permission`、`mode`，以及 `multipart/related` 的 `type`、`multipart/signed` 和 `multipart/encrypted` 的 `protocol`、`multipart/report` 的 `report-type`。`boundary` 仍区分大小写。升级后，包含这些参数的旧缓存键可能无法命中。
+
 带引号的 `q` 权重不是标准写法，上游可能采用不同的容错规则。因此 `q="0.5"` 和 `q="0\.5"` 在本地协商时等价，但不共用缓存键。
 
 #### 9.1.8 `Age` 计算

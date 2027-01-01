@@ -636,6 +636,28 @@ TEST(RuviaHttpPublicApi, vary_folds_format_and_delsp_only_for_plain_text) {
     }
 }
 
+TEST(RuviaHttpPublicApi, vary_accept_folds_registered_parameters_only_for_their_media_range) {
+    const auto vary = ruvia::parse_http_vary("Accept");
+    const std::array split{
+        http_header_view{"Accept", R"(application/atom+xml;type="En\try", TEXT/CALENDAR;note="a)"},
+        http_header_view{"Accept", R"(b";method=REQUEST;component="VEVENT")"},
+        http_header_view{"Accept", R"(multipart/related;type="Text/HTML";boundary=Blue, multipart/signed;protocol="Application/PGP-Signature")"},
+        http_header_view{"Accept", "multipart/report;report-type=Delivery-Status, message/external-body;access-type=FTP;mode=IMAGE;permission=Read-Only"}
+    };
+    const std::array joined{http_header_view{"Accept", R"(application/atom+xml;type=entry, text/calendar;note="a, b";method=request;component=vevent, multipart/related;type="text/html";boundary=Blue, multipart/signed;protocol="application/pgp-signature", multipart/report;report-type=delivery-status, message/external-body;access-type=ftp;mode=image;permission=read-only)"}};
+    EXPECT_TRUE(ruvia::http_vary_requests_match(vary, split, joined));
+    EXPECT_EQ(ruvia::format_http_vary_cache_key(vary, split), ruvia::format_http_vary_cache_key(vary, joined));
+
+    for (const auto prefix : {"text/calendar;method=request, text/*;method=", "application/*;type=", "multipart/related;boundary=", "multipart/mixed;type=", "message/external-body;name="}) {
+        const auto upper = std::string(prefix) + "Blue";
+        const auto lower = std::string(prefix) + "blue";
+        const std::array first{http_header_view{"Accept", upper}};
+        const std::array second{http_header_view{"Accept", lower}};
+        EXPECT_FALSE(ruvia::http_vary_requests_match(vary, first, second)) << prefix;
+        EXPECT_NE(ruvia::format_http_vary_cache_key(vary, first), ruvia::format_http_vary_cache_key(vary, second)) << prefix;
+    }
+}
+
 TEST(RuviaHttpPublicApi, vary_preserves_spaced_accept_parameter_semantics) {
     const auto vary = ruvia::parse_http_vary("Accept");
     const std::array original{http_header_view{"Accept", "text/plain;Profile = \tBlue;Charset = UTF-8"}};

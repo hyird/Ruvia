@@ -28,31 +28,35 @@
 
 namespace ruvia::detail {
 
+// RFC 9110 §8.3.1: value case depends on the media type. Negotiation
+// knows the offer; Vary can only use the type named by the range.
+bool http_media_type_parts::folds_parameter(std::string_view name) const noexcept {
+    if (http_ascii_equals_ignore_case(name, "charset")) {
+        return true;
+    }
+    if (http_ascii_equals_ignore_case(type_, "multipart")) {
+        return multipart_requirements(subtype_).names_media_type(name);
+    }
+    if (equals("text", "plain")) {
+        return http_ascii_equals_ignore_case(name, "format") || http_ascii_equals_ignore_case(name, "delsp");
+    }
+    if (equals("text", "calendar")) {
+        return http_ascii_equals_ignore_case(name, "method") || http_ascii_equals_ignore_case(name, "component");
+    }
+    if (equals("message", "external-body")) {
+        return http_ascii_equals_ignore_case(name, "access-type") || http_ascii_equals_ignore_case(name, "permission") || http_ascii_equals_ignore_case(name, "mode");
+    }
+    return equals("application", "atom+xml") && http_ascii_equals_ignore_case(name, "type");
+}
+
 namespace {
 
 [[nodiscard]] std::uint16_t http_media_charset_mib(std::string_view value) noexcept;
-
-struct http_media_type_parts final {
-    std::string_view type_;
-    std::string_view subtype_;
-
-    [[nodiscard]] bool equals(std::string_view type, std::string_view subtype) const noexcept {
-        return http_ascii_equals_ignore_case(type_, type) && http_ascii_equals_ignore_case(subtype_, subtype);
-    }
-};
 
 // A standalone media range may cover text/calendar via either wildcard.
 [[nodiscard]] inline bool http_media_parameter_can_repeat(std::string_view name, const http_media_type_parts& parts) noexcept {
     return repeatable_calendar_parameter(name) &&
         (parts.equals("text", "calendar") || parts.equals("text", "*") || parts.type_ == "*");
-}
-
-[[nodiscard]] bool fold_media_parameter(std::string_view name, const http_media_type_parts& parts) noexcept {
-    return http_ascii_equals_ignore_case(name, "charset") ||
-        (http_ascii_equals_ignore_case(parts.type_, "multipart") && multipart_requirements(parts.subtype_).names_media_type(name)) ||
-        (http_ascii_equals_ignore_case(name, "type") && parts.equals("application", "atom+xml")) ||
-        (parts.equals("message", "external-body") && (http_ascii_equals_ignore_case(name, "access-type") || http_ascii_equals_ignore_case(name, "permission") || http_ascii_equals_ignore_case(name, "mode"))) ||
-        ((http_ascii_equals_ignore_case(name, "method") || http_ascii_equals_ignore_case(name, "component")) && parts.equals("text", "calendar"));
 }
 
 // Both values have already passed parameter syntax validation. Compare their
@@ -259,7 +263,7 @@ struct http_media_type_parameters final {
         // Parameter value semantics depend on the offered media type. See RFC
         // 2978 section 2.3, RFC 5023 section 12.1, RFC 2387 section 3.1,
         // RFC 5545 section 8.1 and RFC 6047 section 2.4.
-        const bool ascii_case_insensitive = fold_media_parameter(name, parts);
+        const bool ascii_case_insensitive = parts.folds_parameter(name);
         if (http_media_parameter_value_equals(parameter_value, value, ascii_case_insensitive)) {
             return true;
         }
@@ -871,7 +875,7 @@ bool media_offer::constrain(std::string_view name, std::string_view value, bool 
     }
     state.values_ = slots;
     state.position_ = std::has_single_bit(slots) ? 1 : 0;
-    state.fold_case_ = fold_media_parameter(name, parts_);
+    state.fold_case_ = parts_.folds_parameter(name);
     return match_fragment(value) && state.values_ != 0;
 }
 

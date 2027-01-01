@@ -13,6 +13,17 @@ namespace ruvia::detail {
 inline constexpr std::size_t offer_batch_size = 8;
 inline constexpr std::size_t max_media_parameters = 64;
 
+struct http_media_type_parts final {
+    std::string_view type_;
+    std::string_view subtype_;
+
+    [[nodiscard]] bool equals(std::string_view type, std::string_view subtype) const noexcept {
+        return http_ascii_equals_ignore_case(type_, type) && http_ascii_equals_ignore_case(subtype_, subtype);
+    }
+
+    [[nodiscard]] bool folds_parameter(std::string_view name) const noexcept;
+};
+
 enum class http_media_type_use { syntax,
     content_type,
     generated_accept_patch,
