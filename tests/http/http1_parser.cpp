@@ -307,6 +307,31 @@ TEST(Ruvia, http1_parse_expect_header_semantics_and_syntax) {
     }
 }
 
+TEST(Ruvia, http1_expect_and_te_combine_quoted_members_before_interpretation) {
+    // The implicit comma after the backslash is quoted; the two open
+    // strings belong to different fields and close independently.
+    constexpr std::string_view prefix =
+        "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nConnection: TE\r\n"
+        "Expect: feature=on; note=\"a\\\r\nTE: sample; mode=\"x\r\n"
+        "expect: 100-continue\r\ntE: y\";q=0.5, trailers\r\n";
+    for (const bool send_continue : {false, true}) {
+        const auto wire = std::string(prefix) + (send_continue ? "Expect: b\", 100-Continue\r\n\r\nx" : "Expect: b\"\r\n\r\nx");
+        http1_server_request_parser parser;
+        const auto parsed = parser.parse(wire);
+        ASSERT_TRUE(parsed.holds<ruvia::decode_complete>());
+        EXPECT_EQ(std::string_view(wire).substr(parsed.consumed_bytes()), "x");
+        const auto& plan = parser.body_plan();
+        EXPECT_TRUE(plan.expectations().has_unsupported());
+        EXPECT_EQ(plan.expectation_plan(http_unsupported_expectation_policy::ignore), send_continue ? ruvia::http_server_expectation_plan::send_continue : ruvia::http_server_expectation_plan::no_action);
+    }
+
+    for (const auto fields : {"Expect: ext=\"unfinished", "TE: ext;a=\"unfinished", "Expect: ext=\"a\r\nExpect: b\"tail", "TE: ext;a=\"a\r\nTE: b\"tail", "TE: ext;q=1;a=\"a\r\nTE: b\";q=0"}) {
+        const auto wire = std::string("GET / HTTP/1.1\r\nHost: x\r\n") + fields + "\r\n\r\n";
+        http1_server_request_parser parser;
+        EXPECT_TRUE(is_failure(parser.parse(wire), http_parse_error::invalid_header)) << fields;
+    }
+}
+
 TEST(Ruvia, http1_parse_header_smuggling_and_duplicate_fields) {
     for (const auto prefix : {15U, 16U, 31U, 32U}) {
         const std::string before(prefix, 'v');
@@ -707,6 +732,25 @@ TEST(Ruvia, http1_connect_handoff_distinguishes_request_and_response_close) {
     EXPECT_EQ(ruvia::prepare_http1_connect_response_head(response, http_protocol_version::http11), tl::unexpected(ruvia::http_response_head_error::invalid_message));
     EXPECT_EQ(ruvia::append_http1_response_head(response, head, *plan), tl::unexpected(ruvia::http_response_head_error::invalid_message));
     EXPECT_TRUE(head.view().empty());
+}
+
+TEST(Ruvia, http1_response_signals_planned_persistence_after_connection_field_changes) {
+    for (const auto& [wire, option] : {
+             std::pair{"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", "close"},
+             std::pair{"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", "keep-alive"}
+         }) {
+        http1_server_request_parser parser;
+        ASSERT_TRUE(parser.parse(wire).holds<ruvia::decode_complete>());
+        ruvia::http_response response;
+        const auto connection = ruvia::commit_http1_final_response(response, parser.connection_plan());
+        ASSERT_TRUE(connection);
+        const auto plan = ruvia::plan_http1_buffered_response_head(ruvia::plan_buffered_http_response_write(http_known_method::get, response), *connection);
+        response.header("Connection", "X-Hop");
+        ruvia::http_response_head_buffer output;
+        ASSERT_TRUE(ruvia::append_http1_response_head(response, output, plan));
+        EXPECT_NE(output.view().find("\r\nConnection: X-Hop\r\n"), std::string_view::npos);
+        EXPECT_NE(output.view().find(std::string("\r\nConnection: ") + option + "\r\n"), std::string_view::npos);
+    }
 }
 
 TEST(Ruvia, http1_stream_commit_rejects_mixed_request_versions) {

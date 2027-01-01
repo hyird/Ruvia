@@ -841,6 +841,18 @@ TEST(Ruvia, ws_invalid_peer_close_stops_before_following_ping) {
     expect_transport_end(receiver);
 }
 
+TEST(Ruvia, ws_frame_reader_rejects_server_1010_before_the_close_reason) {
+    for (const auto wire : {"\x88\x03\x03\xf2"sv, "\x88\x03\x03\xf2\xff"sv}) {
+        http_io_buffer input;
+        input.append(wire);
+        std::size_t pending = 0;
+        const auto read = websocket_try_read_frame(input, pending, protocol_byte_limit::unlimited(), {.masking_ = websocket_frame_masking::unmasked});
+        const auto* failure = read.get_if<websocket_frame_read_failure>();
+        ASSERT_NE(failure, nullptr);
+        EXPECT_EQ(failure->error(), websocket_protocol_failure::protocol_error);
+    }
+}
+
 TEST(Ruvia, ws_client_rejects_server_use_of_mandatory_extension_close) {
     // RFC 6455 §7.4.1: only the client can report a missing extension.
     for (const bool already_closing : {false, true}) {

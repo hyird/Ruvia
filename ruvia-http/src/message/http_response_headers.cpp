@@ -166,7 +166,7 @@ void validate_response_header_value(const http_field_classification& field, std:
 }
 
 void require_appendable_header(const http_field_classification& field, const http_response_headers& headers, std::string_view value, http_field_list_role role) {
-    if (field.kind_ == http_field_kind::content_location || response_header_append_forbidden(field.response_bit_)) {
+    if (field.kind_ == http_field_kind::content_location || field.name_ == "content-disposition" || response_header_append_forbidden(field.response_bit_)) {
         throw std::invalid_argument("HTTP response header cannot be appended");
     }
     if (is_dictionary_field(field.kind_)) {
@@ -1539,7 +1539,7 @@ bool http_connection_option_conflicts_with_managed_field(std::string_view option
         case http_field_kind::other:
             // Routing, integrity and origin authentication fields are not
             // connection options (RFC 9110 §§7.6.1, 7.6.3, 11.6; RFC 9530 §§2–4).
-            if (http_ascii_equals_ignore_case(option, "X-Forwarded-Host") || field.name_ == "www-authenticate" ||
+            if (http_ascii_equals_ignore_case(option, "X-Forwarded-Host") || field.name_ == "www-authenticate" || field.name_ == "content-disposition" ||
                 http_digest_field(option) != http_digest_scope::none) {
                 return true;
             }

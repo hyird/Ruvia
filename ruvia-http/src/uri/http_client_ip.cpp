@@ -87,7 +87,7 @@ struct forwarded_hop final {
 
 // A valid node need not disclose an IP address. Node ports follow 1*5DIGIT,
 // not the URI port or endpoint grammar.
-[[nodiscard]] bool parse_forwarded_node(std::string_view value, forwarded_hop* hop = nullptr) noexcept {
+[[nodiscard]] bool parse_forwarded_node(std::string_view value, forwarded_hop* hop) noexcept {
     std::string_view name;
     std::string_view port;
     bool has_port = false;
@@ -142,54 +142,51 @@ template <typename visitor_type>
     return visitor(http_trim_quoted_field_value(value));
 }
 
-[[nodiscard]] bool valid_forwarded_node(std::string_view value) noexcept {
-    return visit_forwarded_value(value, [](std::string_view node) noexcept {
-        return parse_forwarded_node(node);
-    });
-}
-
-template <typename visitor_type>
-[[nodiscard]] bool visit_forwarded_pairs(std::string_view element, visitor_type visitor) noexcept {
-    // RFC 7239 §4 allows empty slots but no OWS within a forwarded-element.
-    while (!element.empty()) {
-        if (element.front() == ';') {
-            element.remove_prefix(1);
-            continue;
-        }
-        const auto size = http_token_prefix_size(element);
-        if (size == 0 || size == element.size() || element[size] != '=') {
-            return false;
-        }
-        const auto name = element.substr(0, size);
-        element.remove_prefix(size + 1);
-        const auto value = detail::consume_http_parameter_value(element);
-        if (value.empty() || (!element.empty() && element.front() != ';')) {
-            return false;
-        }
-        // RFC 7239 §§5.1, 5.3: even when extracting only for/proto, a
-        // malformed by or host makes this element an unidentified hop.
-        if (http_ascii_equals_ignore_case(name, "by") && !valid_forwarded_node(value)) {
-            return false;
-        }
-        if (http_ascii_equals_ignore_case(name, "host")) {
-            // RFC 7239 §5.3 imports Host ABNF, not a TCP endpoint or
-            // the distinct 1*5DIGIT node-port grammar of "for" and "by".
-            if (!visit_forwarded_value(value, [](std::string_view host) noexcept {
-                return detail::is_valid_uri_host_port(host, false);
-            })) {
-                return false;
+[[nodiscard]] bool parse_forwarded_pair(std::string_view name, std::string_view value, forwarded_hop* hop) noexcept {
+    const bool is_for = http_ascii_equals_ignore_case(name, "for");
+    if (is_for || http_ascii_equals_ignore_case(name, "by")) {
+        return visit_forwarded_value(value, [is_for, hop](std::string_view node) noexcept {
+            return parse_forwarded_node(node, is_for ? hop : nullptr);
+        });
+    }
+    if (http_ascii_equals_ignore_case(name, "host")) {
+        // RFC 7239 §5.3 imports Host ABNF, not a TCP endpoint or
+        // the distinct 1*5DIGIT node-port grammar of "for" and "by".
+        return visit_forwarded_value(value, [](std::string_view host) noexcept {
+            return detail::is_valid_uri_host_port(host, false);
+        });
+    }
+    if (http_ascii_equals_ignore_case(name, "proto")) {
+        return visit_forwarded_value(value, [hop](std::string_view scheme) noexcept {
+            if (hop) {
+                hop->scheme_ = parse_http_scheme_name(scheme);
             }
-        }
-        if (!visitor(name, value)) {
-            return false;
-        }
+            return (hop && hop->scheme_) || detail::is_valid_uri_scheme(scheme);
+        });
     }
     return true;
 }
 
-[[nodiscard]] bool valid_generated_forwarded_element(std::string_view element) noexcept {
+// RFC 7239 §4: empty slots are allowed, but internal OWS and repeated
+// parameter names (including extensions) invalidate the whole element.
+[[nodiscard]] bool parse_forwarded_element(std::string_view element, forwarded_hop* hop = nullptr) noexcept {
     std::uint64_t seen = 0;
-    return visit_forwarded_pairs(element, [element, &seen](std::string_view name, std::string_view value) noexcept {
+    auto remaining = element;
+    while (!remaining.empty()) {
+        if (remaining.front() == ';') {
+            remaining.remove_prefix(1);
+            continue;
+        }
+        const auto size = http_token_prefix_size(remaining);
+        if (size == 0 || size == remaining.size() || remaining[size] != '=') {
+            return false;
+        }
+        const auto name = remaining.substr(0, size);
+        remaining.remove_prefix(size + 1);
+        const auto value = detail::consume_http_parameter_value(remaining);
+        if (value.empty() || (!remaining.empty() && remaining.front() != ';')) {
+            return false;
+        }
         // Confirm hash collisions against earlier pairs, not against text
         // inside quoted values. Extension names are also case-insensitive.
         const auto bit = std::uint64_t{1} << (detail::http_ascii_case_insensitive_hash(name) % 64);
@@ -205,42 +202,17 @@ template <typename visitor_type>
             }
         }
         seen |= bit;
-        if (http_ascii_equals_ignore_case(name, "for")) {
-            return valid_forwarded_node(value);
+        if (!parse_forwarded_pair(name, value, hop)) {
+            return false;
         }
-        return !http_ascii_equals_ignore_case(name, "proto") || visit_forwarded_value(value, detail::is_valid_uri_scheme);
-    });
+    }
+    return true;
 }
 
 [[nodiscard]] forwarded_hop parse_rfc7239_element(std::string_view element) noexcept {
-    forwarded_hop hop{};
-    bool saw_for = false;
-    bool saw_proto = false;
-    const bool valid = visit_forwarded_pairs(element, [&](std::string_view name, std::string_view value) noexcept {
-        if (http_ascii_equals_ignore_case(name, "for")) {
-            if (saw_for) {
-                hop.address_.reset();
-            } else {
-                saw_for = true;
-                return visit_forwarded_value(value, [&hop](std::string_view node) noexcept {
-                    return parse_forwarded_node(node, &hop);
-                });
-            }
-        } else if (http_ascii_equals_ignore_case(name, "proto")) {
-            if (saw_proto) {
-                hop.scheme_.reset();
-            } else {
-                saw_proto = true;
-                return visit_forwarded_value(value, [&hop](std::string_view scheme) noexcept {
-                    hop.scheme_ = parse_http_scheme_name(scheme);
-                    return hop.scheme_.has_value() || detail::is_valid_uri_scheme(scheme);
-                });
-            }
-        }
-        return true;
-    });
     // Keep a malformed element as an unidentified hop rather than skipping it.
-    return valid ? hop : forwarded_hop{};
+    forwarded_hop hop{};
+    return parse_forwarded_element(element, &hop) ? hop : forwarded_hop{};
 }
 
 // RFC 9110 §5.2: a field-line boundary inside a quoted value contributes
@@ -480,7 +452,7 @@ private:
 
 bool detail::is_valid_forwarded_field(std::string_view value) noexcept {
     return http_visit_list_members(value, http_field_list_role::sender, [](std::string_view element) noexcept {
-        return valid_generated_forwarded_element(element) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
+        return parse_forwarded_element(element) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
     }) == http_field_list_parse_status::ok;
 }
 

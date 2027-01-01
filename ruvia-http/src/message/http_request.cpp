@@ -342,6 +342,9 @@ namespace {
         }
         writer.append(header, kind);
     }
+    if (!fields.received_lists_complete()) {
+        return tl::unexpected(http_parse_error::invalid_header);
+    }
 
     http_request_access::apply_target_view(request, target_view);
     if (!explicit_protocol.empty()) {

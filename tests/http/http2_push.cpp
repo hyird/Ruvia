@@ -220,6 +220,7 @@ TEST(Ruvia, http2_parent_reset_cancels_fragmented_push_and_keeps_hpack_state) {
             EXPECT_EQ(peers.client_.feed(cont), ruvia::http2_feed_status::accepted);
         }
         EXPECT_FALSE(peers.client_.header_block_in_progress() || peers.client_.next_event());
+        EXPECT_FALSE(peers.client_.wants_write());  // No second CANCEL at END_HEADERS.
         ASSERT_EQ(feed_wire(peers.client_, make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, 2, "\x88")), ruvia::http2_feed_status::accepted);
         EXPECT_FALSE(peers.client_.next_event());
 

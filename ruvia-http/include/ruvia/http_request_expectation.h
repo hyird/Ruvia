@@ -9,6 +9,10 @@
 
 namespace ruvia {
 
+namespace detail {
+class request_field_state;
+}
+
 // Transport-independent sender policy for RFC 9110's only standardized
 // request expectation. Every writer owns generation of the Expect field so
 // callers cannot create a wire/state-machine mismatch.
@@ -103,8 +107,14 @@ public:
     }
 
 private:
+    friend class detail::request_field_state;
+
+    // HTTP/1 also validates the grammar while collecting the expectation flags.
+    [[nodiscard]] bool update_field(std::string_view value, bool check_syntax) noexcept;
+
     static constexpr std::uint8_t continue_flag = 1U << 0;
     static constexpr std::uint8_t unsupported_flag = 1U << 1;
+    static constexpr std::uint8_t quoted_flag = 1U << 2;
 
     std::uint8_t flags_{0};
 };

@@ -32,36 +32,6 @@ namespace {
     });
 }
 
-constexpr std::size_t max_mime_parameters = 64;
-
-class http_mime_parameter_names final {
-public:
-    [[nodiscard]] bool record(std::string_view name) noexcept {
-        for (std::size_t index = 0; index < size_; ++index) {
-            const auto& previous = names_[index];
-            if (http_ascii_equals_ignore_case({previous.data_, previous.size_}, name)) {
-                return false;
-            }
-        }
-        // Parameter-heavy input is hostile in practice. A fixed bound keeps
-        // duplicate detection allocation-free and its worst-case work constant.
-        if (size_ == names_.size()) {
-            return false;
-        }
-        names_[size_++] = {name.data(), name.size()};
-        return true;
-    }
-
-private:
-    // Only the occupied prefix is initialized, even for a one-parameter part.
-    struct name_ref final {
-        const char* data_;
-        std::size_t size_;
-    };
-    std::array<name_ref, max_mime_parameters> names_;
-    std::size_t size_ = 0;
-};
-
 [[nodiscard]] std::string_view http_consume_mime_token(std::string_view& input) noexcept {
     const auto original = input;
     for (;;) {

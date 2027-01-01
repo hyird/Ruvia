@@ -543,6 +543,45 @@ TEST(Ruvia, http3_qpack_deferred_data_is_owned_when_direct_data_is_borrowed) {
     EXPECT_TRUE(server.ended(0));
 }
 
+TEST(Ruvia, http3_qpack_literal_limits_report_the_failing_instruction_or_field_section) {
+    // The name exceeds the QPACK decoder's literal limit but fits both
+    // the advertised field section size and the dynamic table.
+    const std::string name(1024, 'x');
+    for (const bool blocked : {false, true}) {
+        http3_peers peers;
+        ASSERT_TRUE(peers.exchange_settings());
+        http3_event_log request, response;
+        ASSERT_TRUE(peers.send_request(0, get_request_head, true, request));
+        // Static :status 200, optionally preceded by a nonzero Required
+        // Insert Count and followed by a reference to dynamic entry 0.
+        std::string section = blocked ? std::string("\x02\0\xd9\x80", 4) : std::string("\0\0\xd9", 3);
+        append_qpack_integer(section, name.size(), 3, 0x20);
+        section.append(name).push_back('\0');
+        std::string wire;
+        append_http3_wire_frame(wire, 1, section);
+        auto result = receive_http3_wire_response(peers, 0, wire, true, response);
+        if (blocked) {
+            ASSERT_EQ(result.status_, ruvia::http3_transport_status::accepted);
+            std::string encoder;
+            append_qpack_integer(encoder, 4096, 5, 0x20);
+            encoder.append("\x41x\x01y");
+            result = receive_http3_wire(peers.client_, 7, encoder, false, peers.timestamp_, response);
+        }
+        EXPECT_EQ(result.error_code_, ruvia::http3_error_code::qpack_decompression_failed);
+        EXPECT_FALSE(response.names_message(0));
+    }
+
+    http3_peers peers;
+    ASSERT_TRUE(peers.exchange_settings());
+    http3_event_log log;
+    std::string encoder;
+    append_qpack_integer(encoder, 4096, 5, 0x20);
+    append_qpack_integer(encoder, name.size(), 5, 0x40);
+    encoder.append(name).push_back('\0');
+    const auto result = receive_http3_wire(peers.client_, 7, encoder, false, peers.timestamp_, log);
+    EXPECT_EQ(result.error_code_, ruvia::http3_error_code::qpack_encoder_stream_error);
+}
+
 TEST(Ruvia, http3_headers_require_a_qpack_prefix_even_for_empty_trailers) {
     for (const bool blocked : {false, true}) {
         http3_peers peers;

@@ -20,6 +20,7 @@
 #include "ruvia/http_protocol.h"
 #include "ruvia/utf8.h"
 #include "ruvia/websocket_frame.h"
+#include "websocket/websocket_close.h"
 #include "websocket/websocket_deflate.h"
 
 namespace ruvia::detail {
@@ -29,10 +30,6 @@ enum class websocket_payload_storage : std::uint8_t {
     copy,
     borrow,
 };
-
-[[nodiscard]] constexpr bool can_send_websocket_close_code(websocket_protocol_role role, std::uint16_t code) noexcept {
-    return role != websocket_protocol_role::server || code != 1010;
-}
 
 [[nodiscard]] constexpr websocket_termination websocket_failure_termination(websocket_protocol_failure failure) noexcept {
     switch (failure) {
@@ -364,12 +361,6 @@ public:
         std::optional<websocket_close_code> code;
         if (payload.size() >= 2) {
             code = websocket_close_code(detail::read_websocket_uint16(frame.bytes()));
-            // The frame reader checks the numeric range; the connection knows
-            // which endpoint sent the Close (RFC 6455 §§5.5.1, 7.4.1).
-            const auto peer = role_ == websocket_protocol_role::client ? websocket_protocol_role::server : websocket_protocol_role::client;
-            if (!detail::can_send_websocket_close_code(peer, code->value())) {
-                return fail(websocket_protocol_failure::protocol_error);
-            }
         }
         const auto reason = payload.size() > 2 ? payload.substr(2) : std::string_view{};
         const bool peer_initiated = close_phase_ == close_phase_type::open;

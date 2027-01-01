@@ -90,9 +90,12 @@ TEST(Ruvia, forwarded_requires_complete_pairs_without_internal_ows) {
     EXPECT_FALSE(bad_node.scheme().has_value());
     EXPECT_FALSE(resolve(R"(for=192.0.2.1;proto="1http")").from_forwarded_header());
     EXPECT_EQ(resolve("for=192.0.2.1;proto=coap+tcp").address().to_string(), "192.0.2.1");
-    const auto duplicate = resolve("for=192.0.2.1;proto=https;PROTO=http");
-    EXPECT_EQ(duplicate.address().to_string(), "192.0.2.1");
-    EXPECT_FALSE(duplicate.scheme().has_value());
+    for (const std::string_view duplicate : {"for=192.0.2.1;proto=https;PROTO=http", "for=192.0.2.1;For=unknown;proto=https", "for=192.0.2.1;by=_a;BY=_b", "for=192.0.2.1;host=a;Host=a", R"(ext="a;b";for=192.0.2.1;EXT=x)"}) {
+        EXPECT_FALSE(resolve(duplicate).from_forwarded_header()) << duplicate;
+    }
+    const auto duplicate_hop = resolve("for=192.0.2.1, for=127.0.0.3;by=_a;BY=_b;proto=http, for=127.0.0.2");
+    EXPECT_EQ(duplicate_hop.address().to_string(), "127.0.0.2");
+    EXPECT_FALSE(duplicate_hop.scheme().has_value());
     const auto valid = resolve(R"(;for=192.0.2.1;;ext="a;b";proto=https;,  for=127.0.0.1)");
     EXPECT_EQ(valid.address().to_string(), "192.0.2.1");
     EXPECT_EQ(valid.scheme(), ruvia::http_scheme::https);

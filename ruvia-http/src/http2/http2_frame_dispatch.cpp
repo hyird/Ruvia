@@ -597,9 +597,6 @@ void http2_engine::on_rst_stream_frame(const nghttp2_frame& frame) {
 }
 
 int http2_engine::on_stream_close(std::uint32_t stream_id, std::uint32_t error_code) {
-    if (owner_reset_promised_stream_id_ == stream_id) {
-        owner_reset_promised_stream_id_ = 0;
-    }
     auto* stream = streams_.find(stream_id);
     // PUSH_PROMISE blocks are decoded without a bound stream.
     if (stream != nullptr && header_block_.has_value() && header_block_->stream_ == stream) {
@@ -640,8 +637,10 @@ int http2_engine::before_frame_send(const nghttp2_frame& frame) {
         highest_peer_stream_id_ = (std::max)(highest_peer_stream_id_, stream_id);
     }
     if (owner_reset_promised_stream_id_ == stream_id) {
-        owner_reset_promised_stream_id_ = 0;
-        return 0;
+        // After a parent reset, nghttp2 cancels the promise again at
+        // END_HEADERS. Only our first CANCEL has a live reservation (RFC 9113
+        // §5.4.2). Field blocks cannot interleave, and IDs never repeat.
+        return nghttp2_session_find_stream(session_.get(), frame.hd.stream_id) == nullptr ? NGHTTP2_ERR_CANCEL : 0;
     }
     if (auto* stream = streams_.find(stream_id); stream != nullptr && stream->take_owner_reset_pending()) {
         if (stream->closed() && stream->window_debt() == 0) {

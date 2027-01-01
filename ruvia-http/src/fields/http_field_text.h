@@ -24,6 +24,7 @@
 #include "ruvia/detail/fnv1a.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_status.h"
+#include "ruvia/utf8.h"
 
 namespace ruvia::detail {
 
@@ -393,6 +394,69 @@ struct http_field_parameter_split final {
 
 template <http_temporary_owning_char_string value_type>
 http_field_parameter_split split_http_field_parameters(value_type&&) = delete;
+
+// Validate percent-decoded field bytes without materializing the text.
+// Each field grammar decides which literals and hex digits it accepts.
+class http_field_utf8 final {
+public:
+    [[nodiscard]] bool accept(unsigned char byte) noexcept {
+        if ((byte & 0xc0U) != 0x80U) {
+            if (!complete()) {
+                return false;
+            }
+            size_ = 0;
+        }
+        if (byte >= 0x80) {
+            if (size_ == bytes_.size()) {
+                return false;
+            }
+            bytes_[size_++] = static_cast<char>(byte);
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool complete() const noexcept {
+        if (size_ == 0) {
+            return true;
+        }
+        const auto sequence = scan_utf8_sequence({bytes_.data(), size_}, 0);
+        return sequence.well_formed_ && sequence.length_ == size_;
+    }
+
+private:
+    std::array<char, 4> bytes_;
+    std::size_t size_{0};
+};
+
+inline constexpr std::size_t max_mime_parameters = 64;
+
+// HTTP Content-Disposition and MIME parts share case-insensitive parameter
+// uniqueness, not the same whitespace, token or filename grammar.
+class http_mime_parameter_names final {
+public:
+    [[nodiscard]] bool record(std::string_view name) noexcept {
+        for (std::size_t index = 0; index < size_; ++index) {
+            const auto& previous = names_[index];
+            if (http_ascii_equals_ignore_case({previous.data_, previous.size_}, name)) {
+                return false;
+            }
+        }
+        if (size_ == names_.size()) {
+            return false;
+        }
+        names_[size_++] = {name.data(), name.size()};
+        return true;
+    }
+
+private:
+    // Only the occupied prefix is initialized.
+    struct name_ref final {
+        const char* data_;
+        std::size_t size_;
+    };
+    std::array<name_ref, max_mime_parameters> names_;
+    std::size_t size_ = 0;
+};
 
 // RFC 9110 §5.6.6. A quoted value includes both quotes, so an empty view
 // unambiguously reports a missing or malformed value.

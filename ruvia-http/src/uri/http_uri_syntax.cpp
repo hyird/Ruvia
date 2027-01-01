@@ -475,6 +475,13 @@ bool is_valid_uri_reference_for_scheme(const uri_reference& ref) noexcept {
     if (ref.has_fragment_ && is_websocket_uri_scheme(ref.scheme_)) {
         return false;
     }
+    if (http_ascii_equals_ignore_case(ref.scheme_, "file")) {
+        // RFC 8089 §2: optional host only, path-absolute, no query.
+        // A fragment belongs to the reference, not the file URI.
+        const auto path = ref.target_.path_;
+        return path.starts_with('/') && !path.starts_with("//") && ref.target_.query_suffix_.empty() &&
+            (!ref.authority_ || ref.authority_->empty() || is_valid_http_host(*ref.authority_));
+    }
     return ref.authority_ ? is_valid_uri_authority_for_scheme(ref.scheme_, *ref.authority_) : !requires_host_authority(ref.scheme_);
 }
 

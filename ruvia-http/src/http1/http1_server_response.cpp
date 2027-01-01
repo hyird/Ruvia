@@ -94,7 +94,7 @@ struct emitted_upgrade final {
     }
 }
 
-void emit_response_head(const http_response_headers& headers, http_raw_wire_sink& sink_value, http_status_code response_status, std::string_view reason_phrase, std::string_view date_header, bool emit_chunked_transfer_encoding, std::string_view content_length_value) noexcept {
+void emit_response_head(const http_response_headers& headers, http_raw_wire_sink& sink_value, http_status_code response_status, std::string_view reason_phrase, std::string_view date_header, std::string_view persistence_option, bool emit_chunked_transfer_encoding, std::string_view content_length_value) noexcept {
     emit_http1_status_line(sink_value, response_status, reason_phrase);
 
     for (const auto& header : headers) {
@@ -116,6 +116,9 @@ void emit_response_head(const http_response_headers& headers, http_raw_wire_sink
     const auto known_bits = http_response_header_state_access::known_bits(headers);
     if ((known_bits & response_header_date) == 0 && !date_header.empty()) {
         sink_value.append(date_header);
+    }
+    if (!persistence_option.empty()) {
+        emit_http1_field_line(sink_value, http_connection_field_name, persistence_option);
     }
     if (emit_chunked_transfer_encoding) {
         sink_value.append(chunked_transfer_encoding_header);
@@ -247,6 +250,20 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
     if (reuse && (close_delimited || connection_options.close())) {
         return tl::unexpected(http_response_head_error::response_plan_mismatch);
     }
+    // Direct plans and heads edited after commit must still signal the
+    // planned lifetime to the peer (RFC 9112 §§9.3, 9.6). A handoff ends
+    // HTTP reuse without closing the transport.
+    std::string_view persistence_option;
+    if (response_status.is_final() && !tunnel) {
+        if (!reuse && !connection_options.close()) {
+            persistence_option = "close";
+        } else if (reuse && plan.protocol_version() == http_protocol_version::http10 && !connection_options.keep_alive()) {
+            persistence_option = detail::http_connection_keep_alive_option;
+        }
+    }
+    if (!persistence_option.empty() && !head_budget.add_field(detail::http_connection_field_name, persistence_option)) {
+        return tl::unexpected(http_response_head_error::invalid_message);
+    }
     if (!date_header.empty() && !detail::charge_http1_wire_field(head_budget, date_header.size())) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
@@ -264,7 +281,7 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
 
     head.append_generated(head_budget.bytes(), [&](char* cursor_value) noexcept {
         detail::http_raw_wire_sink sink_value(cursor_value);
-        detail::emit_response_head(response.headers(), sink_value, response_status, reason_phrase, date_header, emit_chunked_transfer_encoding, content_length_value);
+        detail::emit_response_head(response.headers(), sink_value, response_status, reason_phrase, date_header, persistence_option, emit_chunked_transfer_encoding, content_length_value);
         detail::check_http_wire_end(sink_value.position(), cursor_value + head_budget.bytes());
     });
     return {};
@@ -310,7 +327,7 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
 
     head.append_generated(head_budget.bytes(), [&](char* cursor_value) noexcept {
         detail::http_raw_wire_sink sink_value(cursor_value);
-        detail::emit_response_head(headers, sink_value, http_status::switching_protocols, reason_phrase, date_header, false, {});
+        detail::emit_response_head(headers, sink_value, http_status::switching_protocols, reason_phrase, date_header, {}, false, {});
         detail::check_http_wire_end(sink_value.position(), cursor_value + head_budget.bytes());
     });
     return {};
