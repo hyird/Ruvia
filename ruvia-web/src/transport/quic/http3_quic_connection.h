@@ -259,6 +259,8 @@ struct http3_quic_output_access final {
         // Newly accepted DATA payload only, never framing or retransmission.
         std::size_t data_bytes_{};
         bool fin_{};
+        // A discarded datagram frees queue capacity even without a UDP packet.
+        bool datagram_released_{};
     };
 
     [[nodiscard]] static http3_quic_datagram_result next_datagram(http3_quic_connection& connection, std::span<std::byte> buffer, quic_timestamp timestamp, packet_write* write);

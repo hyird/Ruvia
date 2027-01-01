@@ -600,16 +600,12 @@ void http3_client_connection::session::consume_events() {
         }
     }
     dispatch_http3_progress();
-    if (!streams_.waiting_.empty() && (!usable() || quic_->handshake_completed() || !quic_->http3_started() || quic_->http3().peer_settings().has_value() || streams_.active_.size() < pool_.config().http3_.max_concurrent_streams_.value())) {
-        wake_unassigned();
-    }
     if (auto* entry = shared_tls_.find(route_); entry != nullptr && entry->session_) {
         if (const auto settings = quic_->http3().peer_settings()) {
             entry->settings_ = *settings;
             entry->settings_valid_ = true;
         }
     }
-    changed_.notify();
 }
 
 void http3_client_connection::session::check_quic(http3_quic_status status) {
@@ -628,6 +624,14 @@ void http3_client_connection::session::step_quic(http3_quic_status status) {
         send_close_packet();
     }
     check_quic(status);
+    // Drain codec events even on a blocked write, but an empty output poll
+    // is not a new opportunity for migration or stream admission.
+    if (status == http3_quic_status::accepted) {
+        changed_.notify();
+        if (!streams_.waiting_.empty()) {
+            wake_unassigned();
+        }
+    }
 }
 
 void http3_client_connection::session::send_close_packet() noexcept {
@@ -713,6 +717,9 @@ task<void> http3_client_connection::session::write_packets() {
                 const auto result = http3_quic_output_access::next_datagram(*quic_, std::span(packet_bytes_), http3_quic_now(), &write);
                 step_quic(result.status_);
                 if (result.status_ == http3_quic_status::would_block) {
+                    if (write.datagram_released_) {
+                        changed_.notify();
+                    }
                     break;
                 }
                 // Both sockets are connected to this peer, including during

@@ -96,7 +96,10 @@ public:
         return false;
     }
 
-    void pop_front() noexcept {
+    void pop_front(detail::http3_quic_output_access::packet_write* write) noexcept {
+        if (write) {
+            write->datagram_released_ = true;
+        }
         const auto size = entries_[head_].size_;
         payload_bytes_.consume(size);
         head_ = (head_ + 1) & (max_count - 1);
@@ -691,13 +694,13 @@ public:
         };
     }
 
-    [[nodiscard]] std::optional<http3_quic_datagram_result> try_write_queued_datagram(std::uint8_t* packet_buf, std::size_t capacity, ngtcp2_path_storage& path_storage, quic_timestamp timestamp, const http3_stream_output* output) {
+    [[nodiscard]] std::optional<http3_quic_datagram_result> try_write_queued_datagram(std::uint8_t* packet_buf, std::size_t capacity, ngtcp2_path_storage& path_storage, quic_timestamp timestamp, const http3_stream_output* output, detail::http3_quic_output_access::packet_write* write) {
         auto queued = is_http3_started() ? datagrams_.front() : std::nullopt;
         // A path change can strand an unfragmentable datagram ahead of FIN.
         // Recheck the path limit, not the caller's transient buffer capacity.
         const auto maximum = queued ? datagram_payload_limit() : 0;
         while (queued && (queued->bytes_.size() > maximum || !detail::http3_transport_access::can_flush_datagram(http3_, queued->stream_id_))) {
-            datagrams_.pop_front();
+            datagrams_.pop_front(write);
             queued = datagrams_.front();
         }
         if (!queued) {
@@ -714,7 +717,7 @@ public:
         int accepted = 0;
         const auto written = ngtcp2_conn_writev_datagram(connection_.get(), &path_storage.path, &packet_info, packet_buf, capacity, &accepted, NGTCP2_WRITE_DATAGRAM_FLAG_NONE, 0, &vector, 1, timestamp);
         if (accepted != 0) {
-            datagrams_.pop_front();
+            datagrams_.pop_front(write);
         }
         datagram_turn_ = false;
         rethrow_if_failed(written < 0 ? static_cast<int>(written) : 0);
@@ -1130,7 +1133,7 @@ http3_quic_datagram_result detail::http3_quic_output_access::next_datagram(http3
     for (;;) {
         http3_stream_output stream_output;
         const auto pending = engine.is_http3_started() ? engine.http3_.peek_output(capacity, stream_output) : http3_transport_result{.status_ = http3_transport_status::would_block};
-        if (auto datagram = engine.try_write_queued_datagram(packet_buf, capacity, path_storage, timestamp, pending.status_ == http3_transport_status::accepted ? &stream_output : nullptr)) {
+        if (auto datagram = engine.try_write_queued_datagram(packet_buf, capacity, path_storage, timestamp, pending.status_ == http3_transport_status::accepted ? &stream_output : nullptr, write)) {
             return *datagram;
         }
         engine.datagram_turn_ = true;

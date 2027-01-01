@@ -198,11 +198,12 @@ auto http3_client_connection::session::prepare_stream_attempt(http3_client_strea
         }
         if (!quic_->http3_started()) {
             check_quic(quic_->start_http3());
-            writer_.notify();
             if (!quic_->http3_started()) {
+                // Only peer credit can unblock the control streams.
                 co_await item.signal_.wait();
                 continue;
             }
+            writer_.notify();
         }
         if (awaiting_settings) {
             const auto settings = quic_->http3().peer_settings();
@@ -401,8 +402,9 @@ task<void> http3_client_connection::migrate(ip_address local_address, std::uint1
     self.receive_buffers_[next_buffer].resize(http3_max_udp_payload_bytes);
     for (;;) {
         check();
+        // HANDSHAKE_DONE and spare connection IDs arrive from the peer.
+        // There is no migration output to flush until migrate() succeeds.
         if (!self.handshake_confirmed_) {
-            self.writer_.notify();
             co_await self.changed_.wait();
             continue;
         }
@@ -413,7 +415,6 @@ task<void> http3_client_connection::migrate(ip_address local_address, std::uint1
         if (result.status_ != http3_quic_status::would_block) {
             throw client_failure_exception(make_error_code(http_client_errc::protocol_unavailable), "peer or QUIC state forbids active migration");
         }
-        self.writer_.notify();
         co_await self.changed_.wait();
     }
     self.old_local_ = self.local_;

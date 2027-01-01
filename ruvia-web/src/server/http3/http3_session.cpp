@@ -561,6 +561,7 @@ task<void> http3_session::flush() {
             }
         }};
         const auto result = http3_quic_output_access::next_datagram(*connection_, std::span(datagram_bytes_), now(), &write);
+        pending_output_wake = pending_output_wake || write.datagram_released_;
         // Writing can close streams (an acknowledged final frame).
         drain_events();
         if (result.status_ == http3_quic_status::accepted && result.written_bytes_ != 0) {

@@ -853,9 +853,13 @@ TEST(Ruvia, http3_quic_datagram_frame_and_path_limits_before_fin) {
 }
 
 struct quic_peer_state final {
+    enum class handshake_mode { normal,
+        delay_control_credit,
+        withhold_confirmation };
+    handshake_mode handshake_{};
     bool started_{};
     bool defer_output_{};
-    std::optional<std::uint64_t> transport_error_;
+    std::optional<std::uint64_t> transport_error_{};
 };
 
 // One real QUIC session with selectable transport limits and SETTINGS.
@@ -881,7 +885,19 @@ ruvia::task<void> serve_quic_peer(asio::ip::udp::socket& socket, SSL_CTX& contex
         const auto bytes = std::span<const std::byte>(packet.data(), received.value());
         const ruvia::http3_quic_path path{local, loopback_endpoint(sender.port())};
         if (!connection) {
-            connection.emplace(ruvia::http3_quic_connection::server(accept_initial(bytes, path, now, options)));
+            auto config = accept_initial(bytes, path, now, options);
+            if (state.handshake_ == quic_peer_state::handshake_mode::withhold_confirmation) {
+                config.disable_active_migration_ = false;
+            }
+            connection.emplace(ruvia::http3_quic_connection::server(config));
+            if (state.handshake_ == quic_peer_state::handshake_mode::delay_control_credit) {
+                auto* native = connection->native();
+                auto params = *ngtcp2_conn_get_local_transport_params2(native);
+                params.initial_max_streams_uni = 2;
+                if (ngtcp2_conn_set_local_transport_params(native, &params) != 0) {
+                    throw std::runtime_error("failed to limit peer control streams");
+                }
+            }
             tls.bind(*connection);
         }
         const auto input = connection->receive_datagram(path, NGTCP2_ECN_NOT_ECT, bytes, now);
@@ -893,6 +909,11 @@ ruvia::task<void> serve_quic_peer(asio::ip::udp::socket& socket, SSL_CTX& contex
         if (!state.started_ && connection->handshake_completed()) {
             EXPECT_EQ(connection->start_http3(), ruvia::http3_quic_status::accepted);
             state.started_ = true;
+            if (state.handshake_ == quic_peer_state::handshake_mode::delay_control_credit) {
+                ngtcp2_conn_extend_max_streams_uni(connection->native(), 3);
+            } else if (state.handshake_ == quic_peer_state::handshake_mode::withhold_confirmation) {
+                state.defer_output_ = true;
+            }
         }
         while (auto event = connection->next_event()) {
             handle(*connection, *event);
@@ -965,6 +986,53 @@ TEST(Ruvia, http3_client_requires_negotiated_alpn_before_writing_requests) {
     });
 }
 
+TEST(Ruvia, http3_migration_waiting_for_handshake_confirmation_allows_worker_cancellation) {
+    ruvia::test::tls_identity identity("localhost");
+    ruvia::configure_http3_server_tls_context(*identity.context_.native_handle(), ruvia::http3_quic_early_data::disabled);
+    run_on_pool(1, [&identity](ruvia::worker_ref loop) -> ruvia::task<void> {
+        asio::ip::udp::socket peer(ruvia::asio_context(loop), {asio::ip::address_v4::loopback(), 0});
+        const auto url = "https://localhost:" + std::to_string(peer.local_endpoint().port());
+        ruvia::http_client_config cfg{.base_url_ = url, .dial_host_ = "127.0.0.1", .request_timeout_ = 3s, .versions_ = {.http1_ = false, .http2_ = false, .http3_ = true}};
+        cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
+        quic_peer_state state{.handshake_ = quic_peer_state::handshake_mode::withhold_confirmation};
+        ruvia::http_client owner(loop, cfg);
+        ruvia::task_group tasks(loop);
+        ruvia::stop_source stop;
+        std::optional<std::error_code> outcome;
+        // Start migration only once the client can send requests. The peer
+        // holds HANDSHAKE_DONE, so a different task must be able to cancel it.
+        tasks.spawn(serve_quic_peer(peer, *identity.context_.native_handle(), {}, state, [&tasks, &owner, &stop, &outcome](ruvia::http3_quic_connection&, const ruvia::http3_event& event) {
+            if (event.request_head()) {
+                tasks.spawn([](ruvia::http_executor client, ruvia::stop_token token, std::optional<std::error_code>& result) -> ruvia::task<void> {
+                    auto migrated = co_await client.with_options({.timeout_ = 1s, .stop_token_ = token}).migrate(ruvia::ip_address("127.0.0.1"));
+                    if (!migrated) {
+                        result = migrated.error().code();
+                    }
+                }(owner.executor(), stop.token(), outcome));
+                tasks.spawn([](ruvia::worker_ref worker, ruvia::stop_source& source) -> ruvia::task<void> {
+                    (void)co_await ruvia::sleep_for(worker, 10ms);
+                    source.request_stop();
+                }(owner.worker(), stop));
+            }
+        }));
+        std::exception_ptr failure;
+        try {
+            auto result = co_await owner.executor().get("/wait").send();
+            EXPECT_FALSE(result);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        std::error_code ignored;
+        peer.close(ignored);
+        co_await tasks.join();
+        co_await owner.shutdown();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+        EXPECT_EQ(outcome, std::make_error_code(std::errc::operation_canceled));
+    });
+}
+
 TEST(Ruvia, http3_client_stream_admission_timeout_preserves_active_tunnel) {
     using ruvia::http_client_test::unwrap_client;
     ruvia::test::tls_identity identity("localhost");
@@ -976,7 +1044,8 @@ TEST(Ruvia, http3_client_stream_admission_timeout_preserves_active_tunnel) {
         cfg.connection_limits_.max_open_ = 1;
         cfg.http3_.max_concurrent_streams_ = 2;
         cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
-        quic_peer_state state;
+        // The client must resume control stream setup when MAX_STREAMS arrives.
+        quic_peer_state state{.handshake_ = quic_peer_state::handshake_mode::delay_control_credit};
         ruvia::task_group tasks(loop);
         // Withhold all packets (including ACKs) from the first DATA until
         // FIN. A write awaiting peer acknowledgement would deadlock here.
