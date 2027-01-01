@@ -1246,6 +1246,15 @@ TEST(RuviaHttpPublicApi, cache_validators_etags_content_encoding_and_dates) {
         ASSERT_TRUE(merge_304(c, {{"Last-Modified", same}, {"Cache-Control", "max-age=120"}}));
         EXPECT_EQ(ruvia::parse_cache_control(c).max_age(), 120U);
     }
+    // The leap second can also lie strictly between the two timestamps.
+    constexpr std::string_view before = "Sat, 31 Dec 2016 23:59:01 GMT";
+    auto crossing = make_resp({{"Last-Modified", before}, {"Date", leap}});
+    EXPECT_EQ(match_validators(crossing, {{"Last-Modified", before}}), http_cache_validator_match::weak);
+    crossing.header("Date", mid);
+    EXPECT_EQ(match_validators(crossing, {{"Last-Modified", before}}), http_cache_validator_match::strong);
+    ASSERT_TRUE(merge_304(crossing, {{"Last-Modified", before}, {"Date", mid}, {"ETag", "\"after\""}}));
+    EXPECT_EQ(crossing.header("ETag"), "\"after\"");
+
     auto ls = make_resp({{"Last-Modified", leap}, {"Date", "Sun, 01 Jan 2017 00:00:58 GMT"}});
     EXPECT_EQ(match_validators(ls, {{"Last-Modified", "Sat Dec 31 23:59:60 2016"}}), http_cache_validator_match::weak);
     ls.header("Date", "Sun, 01 Jan 2017 00:00:59 GMT");

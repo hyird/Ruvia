@@ -8,6 +8,7 @@
 #include <string_view>
 #include <utility>
 
+#include "fields/http_date_parts.h"
 #include "fields/http_field_text.h"
 #include "fields/http_field_validation.h"
 #include "fields/http_negotiation_common.h"
@@ -478,11 +479,7 @@ private:
         return false;
     }
     const auto date = detail::parse_http_date_fields(fields.date_.value_, rfc850_reference, detail::http_date_case::ascii_insensitive);
-    // The date parser represents :60 as the next midnight. The encoded
-    // interval from that leap second to a later Date is one second short.
-    const auto minimum_encoded_interval = modified.leap_second_ ? 59U : 60U;
-    return date && date->seconds_ >= modified.seconds_ &&
-        static_cast<std::uint64_t>(date->seconds_) - static_cast<std::uint64_t>(modified.seconds_) >= minimum_encoded_interval;
+    return date && detail::http_date_minute_elapsed(modified, *date);
 }
 
 }  // namespace

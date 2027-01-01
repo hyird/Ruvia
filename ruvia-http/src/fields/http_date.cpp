@@ -261,6 +261,20 @@ void write_clock(std::span<char, 8> output, unsigned hour, unsigned minute, unsi
 
 }  // namespace
 
+bool detail::http_date_minute_elapsed(const parsed_http_date& start, const parsed_http_date& end) noexcept {
+    using namespace std::chrono;
+    const sys_seconds first{seconds{start.seconds_}};
+    const sys_seconds last{seconds{end.seconds_}};
+    const auto elapsed = last - first;
+    // POSIX folds :60 into midnight. Only a 59-second difference can
+    // cross the threshold, and only if the interval includes that leap.
+    if (elapsed != seconds{59}) {
+        return elapsed >= minutes{1};
+    }
+    const auto midnight = floor<days>(last);
+    return start.leap_second_ || (!end.leap_second_ && first < midnight && follows_positive_leap_second(midnight));
+}
+
 int detail::http_month_number(std::string_view value, bool ignore_case) noexcept {
     if (value.size() != 3) {
         return 0;

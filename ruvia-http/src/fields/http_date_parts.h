@@ -12,6 +12,10 @@
 
 namespace ruvia::detail {
 
+struct parsed_http_date;
+
+[[nodiscard]] bool http_date_minute_elapsed(const parsed_http_date& start, const parsed_http_date& end) noexcept;
+
 // IMF-fixdate month names (RFC 9110 section 5.6.7), in calendar order.
 inline constexpr std::array<std::string_view, 12> http_month_names{"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
 
