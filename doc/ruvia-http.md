@@ -11511,7 +11511,7 @@ Close 原因文本的 UTF-8 前缀一旦无法在声明的帧长内补全，即�
 
 ### 13.7 `"ruvia/websocket_handshake_common.h"`
 
-WebSocket 使用自己的帧格式。类型化客户端和服务端握手均拒绝在本地生成 `Capsule-Protocol: ?1`，包括附带参数的真值；`?0` 不表示启用 Capsule，仍可使用。接收端不因对方的指示切换帧格式。
+WebSocket 使用自己的帧格式。类型化客户端和服务端握手，以及通过 `submit_request_head` 构造的 HTTP/2、HTTP/3 WebSocket 扩展 CONNECT 请求，均拒绝在本地生成 `Capsule-Protocol: ?1`，包括附带参数的真值；`?0` 不表示启用 Capsule，仍可使用。转发请求可保留对端的指示，接收端不因此切换帧格式。
 <a id="api-websocket-handshake-common-h"></a>
 
 HTTP/1.1 Upgrade 与 RFC 8441 / RFC 9220 Extended CONNECT 共用的 WebSocket 服务端握手选项、错误枚举、错误映射/首部辅助与 Extended CONNECT 协商结果。无条件安装；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)、[`"ruvia/websocket_protocol.h"`](#api-websocket-protocol-h)（前置声明 `http_response`）。[`"ruvia/websocket_handshake.h"`](#api-websocket-handshake-h)、[`"ruvia/http2_connection.h"`](#api-http2-connection-h) 与 [`"ruvia/http3_connection.h"`](#api-http3-connection-h) 均公开包含本头。源码：[`ruvia-http/include/ruvia/websocket_handshake_common.h`](../ruvia-http/include/ruvia/websocket_handshake_common.h)

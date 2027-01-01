@@ -1713,6 +1713,7 @@ TEST(Ruvia, http3_datagrams_abort_only_an_open_request_without_datagram_semantic
     http3_peers peers({.settings_ = {.enable_h3_datagram_ = true}, .enable_connect_protocol_ = true}, {.settings_ = {.enable_h3_datagram_ = true}});
     ASSERT_TRUE(peers.exchange_settings());
     constexpr std::array websocket{ruvia::http_header_view{"sec-websocket-version", "13"}, ruvia::http_header_view{"capsule-protocol", "?1"}};
+    EXPECT_EQ(peers.client_.submit_request_head(0, {.method_ = "CONNECT", .protocol_ = "websocket", .authority_ = "example.test", .headers_ = websocket}), ruvia::http_submit_status::invalid_message);
     constexpr std::array repeated{ruvia::http_header_view{"capsule-protocol", "?1"}, ruvia::http_header_view{"Capsule-Protocol", "?1"}};
     EXPECT_EQ(peers.client_.submit_request_head(0, {.method_ = "CONNECT", .protocol_ = "example", .authority_ = "example.test", .headers_ = repeated}), ruvia::http_submit_status::invalid_message);
     constexpr std::array disabled{ruvia::http_header_view{"capsule-protocol", "?0"}};
@@ -1720,7 +1721,7 @@ TEST(Ruvia, http3_datagrams_abort_only_an_open_request_without_datagram_semantic
         {.authority_ = "example.test", .content_ = ruvia::http_request_content_plan::streaming()},
         {.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::streaming()},
         {.method_ = "CONNECT", .authority_ = "example.test:443"},
-        {.method_ = "CONNECT", .protocol_ = "websocket", .authority_ = "example.test", .headers_ = websocket},
+        {.method_ = "CONNECT", .protocol_ = "websocket", .authority_ = "example.test", .headers_ = websocket, .field_source_ = ruvia::http_request_field_source::forwarded},
         {.method_ = "CONNECT", .protocol_ = "example", .authority_ = "example.test", .headers_ = disabled},
     });
     ruvia::http_stream_id id = 0;

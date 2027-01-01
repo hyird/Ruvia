@@ -237,7 +237,7 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
         if (websocket && (kind == http_field_kind::sec_websocket_key || (kind == http_field_kind::other && http_ascii_equals_ignore_case(name, "sec-websocket-accept")) || !websocket->observe_header(kind, value))) {
             return false;
         }
-        if (websocket && source == http_request_field_source::generated && (has_websocket_origin_list(kind, value) || (!offer_.empty() && conflicts_with_websocket_framing(kind, value)))) {
+        if (websocket && source == http_request_field_source::generated && (has_websocket_origin_list(kind, value) || conflicts_with_websocket_framing(kind, value))) {
             return false;
         }
         if (kind == http_field_kind::cookie) {

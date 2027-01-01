@@ -608,7 +608,8 @@ TEST(Ruvia, ws_extended_connect_sender_validates_offer_members) {
         const std::array fields{http_header_view{"sec-websocket-version", "13"}, field};
         return peers.client_.submit_request_head({.method_ = "CONNECT", .protocol_ = "websocket", .authority_ = "example.test", .headers_ = fields});
     };
-    for (const auto field : {origins.front(), http_header_view{"sec-websocket-protocol", "chat,,superchat"}, http_header_view{"sec-websocket-extensions", "permessage-deflate,"}}) {
+    EXPECT_TRUE(submit({"capsule-protocol", "?0;ext"}).has_value());
+    for (const auto field : {capsules.front(), origins.front(), http_header_view{"sec-websocket-protocol", "chat,,superchat"}, http_header_view{"sec-websocket-extensions", "permessage-deflate,"}}) {
         EXPECT_EQ(submit(field), tl::unexpected(http_submit_status::invalid_message));
     }
     for (const auto offer : {"permessage-deflate; server_max_window_bits", "permessage-deflate; client_max_window_bits=08", "permessage-deflate; unknown, permessage-deflate", "permessage-deflate, permessage-deflate; server_no_context_takeover; server_no_context_takeover"}) {
