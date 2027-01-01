@@ -1235,6 +1235,21 @@ TEST(Ruvia, multipart_content_types_require_a_boundary_but_capability_lists_do_n
     EXPECT_FALSE(is_valid_http_response_field("Accept-Patch", "multipart/*"));
 }
 
+TEST(Ruvia, multipart_advertisements_validate_only_supplied_constraints) {
+    for (const auto value : {R"(multipart/related;type="text/html")", "multipart/report;report-type=delivery-status", R"(multipart/signed;micalg="a,b")", R"(multipart/encrypted;protocol="application\/example")", R"(multipart/mixed;boundary="a\: b")"}) {
+        EXPECT_TRUE(is_valid_http_request_application_field("Accept", value)) << value;
+        EXPECT_TRUE(is_valid_http_response_field("Accept-Patch", value)) << value;
+    }
+    for (const auto value : {"multipart/related;type=text", "multipart/report;report-type=*", R"(multipart/signed;micalg="a,,b")", R"(multipart/encrypted;protocol="a/*")", "multipart/mixed;boundary=wrong!", "multipart/mixed;boundary=a;BOUNDARY=b"}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("Accept", value)) << value;
+        EXPECT_FALSE(is_valid_http_response_field("Accept", value)) << value;
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Patch", value)) << value;
+    }
+    EXPECT_TRUE(is_valid_http_request_application_field("Accept", "multipart/*;boundary=B;q=0.5"));
+    EXPECT_FALSE(is_valid_http_request_application_field("Accept", "multipart/*;boundary=wrong!;q=0.5"));
+    EXPECT_FALSE(is_valid_http_request_application_field("Accept", "multipart/*;q=0.5;boundary=B"));
+}
+
 TEST(Ruvia, multipart_report_identifies_the_second_part_by_subtype) {
     constexpr std::string_view report = R"(Multipart/Report; boundary=B; REPORT-TYPE="Delivery-Status")";
     EXPECT_TRUE(is_valid_http_request_application_field("Content-Type", report));

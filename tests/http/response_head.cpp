@@ -745,7 +745,7 @@ TEST(Ruvia, content_language_keeps_empty_lists_separate_from_language_tags) {
 }
 
 TEST(Ruvia, method_advertisements_preserve_received_lines_until_regenerated) {
-    for (const auto& [name, invalid] : {std::pair{"Accept-Query", "text/plain;q=1"}, {"Accept-Query", R"(text/plain;q="1")"}, {"Accept-Patch", "text/*"}}) {
+    for (const auto& [name, invalid] : {std::pair{"Accept-Query", "text/plain;q=1"}, {"Accept-Query", R"(text/plain;q="1")"}, {"Accept-Patch", "text/*"}, {"Accept-Patch", "multipart/related;type=text"}}) {
         SCOPED_TRACE(name);
         const std::array received{http_header_view{name, invalid}};
         EXPECT_TRUE(interim_rejects_untouched(received, '#'));

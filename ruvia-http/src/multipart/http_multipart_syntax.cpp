@@ -436,33 +436,38 @@ multipart_requirements::multipart_requirements(std::string_view subtype) noexcep
     }
 }
 
+std::string_view multipart_requirements::consume(std::string_view key, std::string_view& remaining, std::optional<multipart_boundary>* boundary) noexcept {
+    if (http_ascii_equals_ignore_case(key, "boundary")) {
+        const auto before = remaining;
+        auto parsed = consume_multipart_boundary(remaining);
+        if (!parsed) {
+            return {};
+        }
+        if (boundary) {
+            *boundary = std::move(parsed);
+        }
+        return before.substr(0, before.size() - remaining.size());
+    }
+    const auto value = consume_http_parameter_value(remaining);
+    const bool media_type = names_media_type(key);
+    if (value.empty() || (!media_type && !(micalg_ && http_ascii_equals_ignore_case(key, "micalg")))) {
+        return value;
+    }
+    const auto section = http_parameter_section(value);
+    const message_parameter::cursor cursor{std::span(&section, 1)};
+    if (media_type) {
+        return valid_parameter_media_type(cursor, std::exchange(media_type_key_, {})) ? value : std::string_view{};
+    }
+    micalg_ = false;
+    return valid_micalg(cursor) ? value : std::string_view{};
+}
+
 std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string_view suffix, std::string_view subtype) noexcept {
     multipart_requirements required(subtype);
     std::optional<multipart_boundary> boundary;
     http_mime_parameter_names parameter_names;
     const bool valid = consume_http_parameters(suffix, [&](std::string_view key, std::string_view& remaining) noexcept {
-        if (!parameter_names.record(key)) {
-            return false;
-        }
-        if (http_ascii_equals_ignore_case(key, "boundary")) {
-            boundary = consume_multipart_boundary(remaining);
-            return boundary.has_value();
-        }
-        const auto value = consume_http_parameter_value(remaining);
-        if (value.empty()) {
-            return false;
-        }
-        const bool media_type = required.names_media_type(key);
-        if (!media_type && !(required.micalg_ && http_ascii_equals_ignore_case(key, "micalg"))) {
-            return true;
-        }
-        const auto section = http_parameter_section(value);
-        const message_parameter::cursor cursor{std::span(&section, 1)};
-        if (media_type) {
-            return valid_parameter_media_type(cursor, std::exchange(required.media_type_key_, {}));
-        }
-        required.micalg_ = false;
-        return valid_micalg(cursor);
+        return parameter_names.record(key) && !required.consume(key, remaining, &boundary).empty();
     });
     if (!valid || !required.media_type_key_.empty() || required.micalg_) {
         return std::nullopt;

@@ -1258,7 +1258,7 @@ bool valid_response_field_value(const http_field_classification& field, std::str
         case http_field_kind::accept_patch:
             // RFC 5789 §3.1: 1#media-type, not a list of media ranges.
             return role == http_field_list_role::recipient || http_visit_list_members(value, role, [](std::string_view member) noexcept {
-                return valid_http_media_type(member, http_media_type_use::syntax) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
+                return valid_http_media_type(member, http_media_type_use::generated_accept_patch) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
             }) == http_field_list_parse_status::ok;
         case http_field_kind::accept_query:
             return role == http_field_list_role::recipient || valid_generated_accept_query(value);

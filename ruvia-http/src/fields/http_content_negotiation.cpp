@@ -161,7 +161,7 @@ struct http_media_type_parameters final {
         return slots;
     }
 
-    [[nodiscard]] bool parse(std::string_view suffix, const http_media_type_parts& parts, parameter_role role = parameter_role::media_type, media_candidates* candidates = nullptr) noexcept {
+    [[nodiscard]] bool parse(std::string_view suffix, const http_media_type_parts& parts, parameter_role role = parameter_role::media_type, media_candidates* candidates = nullptr, multipart_requirements* multipart = nullptr) noexcept {
         if (suffix.empty()) {
             return true;
         }
@@ -191,7 +191,7 @@ struct http_media_type_parameters final {
                 quality_ = parsed.value_or(0);
                 return true;
             }
-            const auto parameter_value = consume_http_parameter_value(remaining);
+            const auto parameter_value = multipart ? multipart->consume(name, remaining) : consume_http_parameter_value(remaining);
             if (candidates) {
                 // Track constraints by offer slot, never by borrowing range text.
                 ++size_;
@@ -993,7 +993,13 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
     }
     http_media_type_parameters::storage_type storage;
     http_media_type_parameters parameters{&storage};
-    if (!parameters.parse(suffix, parts, accept ? parameter_role::generated_range : parameter_role::media_type)) {
+    const auto role = accept ? parameter_role::generated_range : parameter_role::media_type;
+    if ((accept || use == http_media_type_use::generated_accept_patch) && !suffix.empty() && http_ascii_equals_ignore_case(parts.type_, "multipart")) {
+        // Advertisements constrain only the parameters they actually supply.
+        multipart_requirements constraints(parts.subtype_);
+        return parameters.parse(suffix, parts, role, nullptr, &constraints);
+    }
+    if (!parameters.parse(suffix, parts, role)) {
         return false;
     }
     if (use != http_media_type_use::content_type || !http_ascii_equals_ignore_case(parts.type_, "message")) {

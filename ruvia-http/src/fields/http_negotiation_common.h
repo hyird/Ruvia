@@ -15,6 +15,7 @@ inline constexpr std::size_t max_media_parameters = 64;
 
 enum class http_media_type_use { syntax,
     content_type,
+    generated_accept_patch,
     generated_accept };
 
 [[nodiscard]] bool valid_http_media_type(std::string_view value, http_media_type_use use, std::string_view enclosing_boundary = {}) noexcept;
