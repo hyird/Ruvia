@@ -64,6 +64,7 @@ TEST(Ruvia, http_priority_byte_sequences_validate_padding_and_quartets) {
 }
 
 TEST(Ruvia, http_priority_repeated_headers_combine_and_validate_boundaries) {
+    expect_priority_fields(ruvia::parse_http_priority("u=2 \t,\ti; flag,x=( a  b ), y=( )"), 2, true);
     const std::vector<std::tuple<std::vector<ruvia::http_header_view>, std::optional<std::uint8_t>, std::optional<bool>>> valid_cases{
         {{}, std::nullopt, std::nullopt},
         {{{"Priority", R"(u=7; i;tag="a\"b", i=?0;u=1)"}, {"priority", R"(ext=(Token:/path;flag -999999999999.999; n=999999999999999 :+/8=:);*meta=?1, empty=(), more="c\\d", u=0)"}}, 0, false},

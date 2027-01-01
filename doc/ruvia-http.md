@@ -2621,6 +2621,7 @@ enum class http_request_head_kind : std::uint8_t {
 - `Origin` 为 `null` 或以单个空格分隔的 ASCII 来源列表，主机须符合 URI 语法，不得连续重复同一来源。仅通过 WHATWG 序列化检查还不够，例如 `https://a{b}.test` 不能发出（RFC 6454 §§6.2、7.1、7.3，RFC 3986 §3.2.2）。
 - 请求和响应新生成的 `Priority`、`Content-Digest`、`Repr-Digest`、`Want-Content-Digest`、`Want-Repr-Digest` 均为非空结构化字典。字典成员和参数中的布尔真只写键名，如 `Priority: u=2, i`，不写 `i=?1`；顶层布尔项仍写 `Capsule-Protocol: ?1`。空字典省略整个字段（[RFC 9651 §§3.1.2、3.2](https://www.rfc-editor.org/rfc/rfc9651.html#section-3.2)）。
 - 同一字段节中，同名字典的成员键跨行也不能重复。每个项和内层列表各自拥有独立的参数名集合，例如 `x=(a;p b;p);p` 合法，`x=(a;p;p)` 不合法。此生成规则也适用于 `CDN-Cache-Control` 字典和 `Accept-Query`、`Capsule-Protocol` 的参数，不改变接收端遇到重复键时以后值为准的规则（[RFC 9651 §§4.1、4.2](https://www.rfc-editor.org/rfc/rfc9651.html#section-4.2)）。
+- 新生成的结构化列表和字典以逗号加一个空格分隔成员；参数紧跟分号，内层列表仅在项之间写一个空格，如 `x=(a b);flag, y=()`。接收时仍允许逗号两侧的可选空白、分号后的空格和内层列表中的额外空格（[RFC 9651 §§4.1–4.2](https://www.rfc-editor.org/rfc/rfc9651.html#section-4.1)）。
 - 生成结构化数值时不写负零、多余的前导零或小数末尾多余的零；整数值的小数保留一位，如 `1.0`。接收时仍按数值解析 `02`、`-0`、`1.00` 等写法（[RFC 9651 §§4.1.4–4.1.5](https://www.rfc-editor.org/rfc/rfc9651.html#section-4.1.4)）。
 - 以上结构化字典以及 `Capsule-Protocol`、`CDN-Cache-Control` 的定义引用 RFC 8941。生成时，包括扩展成员、内层列表和参数在内，都不能使用 RFC 9651 新增的 Date（`@0`）或 Display String（`%"text"`）类型；接收时仍按新版语法识别未知扩展（[RFC 9651 §2.4](https://www.rfc-editor.org/rfc/rfc9651.html#section-2.4)）。
 - `Content-Digest` / `Repr-Digest` 的成员为字节序列，Base64 按需补齐 `=` 且填充位为零；这里只检查编码，不校验摘要内容。两种 `Want-` 偏好的成员为 `0..10` 的整数，例如 `sha-256=10, sha-512=0`。允许扩展算法（[RFC 9530 §§2–4](https://www.rfc-editor.org/rfc/rfc9530.html#section-4)）。

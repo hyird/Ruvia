@@ -330,7 +330,7 @@ TEST(Ruvia, patch_and_query_advertisements_use_distinct_response_grammars) {
     for (const auto value : {"", "text/*", "*/*", "\"text/example\"", "text/example;flag", "text/example,,text/plain", "text/example,"}) {
         EXPECT_FALSE(is_valid_http_response_field("Accept-Patch", value)) << value;
     }
-    for (const auto value : {R"("application/jsonpath", application/sql;charset="UTF-8")", R"("1example/query";profile="a,b\"c";charset=utf-8)", "text/*,\t*/*", R"("*/*";version="2")"}) {
+    for (const auto value : {R"("application/jsonpath", application/sql;charset="UTF-8")", R"("1example/query";profile="a,b\"c";charset=utf-8)", "text/*, */*", R"("*/*";version="2")"}) {
         EXPECT_TRUE(is_valid_http_response_field("aCcEpT-QuErY", value)) << value;
     }
     for (const auto value : {"", "1example/query", "*/json", "application", "text/a/b", "\" text/plain\"", "\"text/plain;charset=utf-8\"", "text/plain;flag", "text/plain;q=0.5", "text/plain;v=?1", "text/plain;Charset=utf-8", "text/plain;x=\"bad\\q\"", "(text/plain)", "?1", "text/*,,*/*", "text/*,"}) {
@@ -990,6 +990,16 @@ TEST(Ruvia, generated_digest_trailers_check_keys_across_lines_and_appends) {
     EXPECT_TRUE(rejects_response_trailers(fields));
     const auto received = validate_http_response_trailers(fields, http_field_list_role::recipient);
     EXPECT_EQ(received.fields().back().value(), "b=:Yg==:, a=:Yw==:");
+}
+
+TEST(Ruvia, structured_field_generation_uses_canonical_separators) {
+    for (const auto value : {"u=2,i", "u=2 , i", "u=2,  i", "i; flag", "x=( a)", "x=(a  b)", "x=(a )", "x=( )"}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("Priority", value)) << value;
+        EXPECT_FALSE(is_valid_http_response_field("Priority", value)) << value;
+    }
+    EXPECT_TRUE(is_valid_http_response_field("Priority", R"(x=(), y=(a "b  c");flag)"));
+    EXPECT_FALSE(is_valid_http_response_field("Accept-Query", "text/*,\t*/*"));
+    EXPECT_FALSE(is_valid_http_request_application_field("Capsule-Protocol", "?1; flag"));
 }
 
 TEST(Ruvia, generated_structured_fields_use_canonical_numbers) {

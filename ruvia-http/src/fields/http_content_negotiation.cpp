@@ -753,22 +753,15 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
 // field line never needs the scanner's cross-line string storage.
 bool valid_generated_accept_query(std::string_view value) noexcept {
     http_sf_parser parser(value, http_sf_parser::mode::generate_rfc9651);
-    for (;;) {
+    do {
         http_sf_value item;
         http_media_type_parts range;
         if (!parser.item(item, true) || !item.is_text() || !http_parse_media_type_token(item.text(), true, range) ||
-            !parser.parameters(http_sf_parser::parameter_types::text)) {
+            !parser.parameters(http_sf_parser::parameter_types::text) || !parser.finish_member()) {
             return false;
         }
-        parser.ows();
-        if (parser.empty()) {
-            return true;
-        }
-        if (!parser.consume(',')) {
-            return false;
-        }
-        parser.ows();
-    }
+    } while (!parser.empty());
+    return true;
 }
 
 }  // namespace ruvia::detail

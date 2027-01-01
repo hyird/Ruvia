@@ -68,7 +68,7 @@ bool http_sf_parser::consume(char ch) noexcept {
 }
 
 void http_sf_parser::spaces() noexcept {
-    while (consume(' ')) {
+    while (mode_ == mode::recipient && consume(' ')) {
     }
 }
 
@@ -117,12 +117,16 @@ bool http_sf_parser::dictionary_value(http_sf_value& value, bool retain_text) {
             return false;
         }
     }
-    ows();
-    if (empty()) {
-        return true;
+    return finish_member();
+}
+
+bool http_sf_parser::finish_member() noexcept {
+    if (mode_ != mode::recipient) {
+        return empty() || (consume(',') && consume(' ') && !empty());
     }
+    ows();
     if (!consume(',')) {
-        return false;
+        return empty();
     }
     ows();
     return !empty();
@@ -163,6 +167,9 @@ bool http_sf_parser::member(http_sf_value& value, bool retain_text) {
     std::size_t count = 0;
     spaces();
     while (!consume(')')) {
+        if (count != 0 && mode_ != mode::recipient && !consume(' ')) {
+            return false;
+        }
         http_sf_value element;
         if (++count > max_inner_list_members_ || !item(element) || !parameters()) {
             return false;

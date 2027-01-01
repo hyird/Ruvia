@@ -109,9 +109,8 @@ public:
     [[nodiscard]] char peek() const noexcept {
         return remaining_.front();
     }
-    [[nodiscard]] bool consume(char ch) noexcept;
     void spaces() noexcept;
-    void ows() noexcept;
+    [[nodiscard]] bool finish_member() noexcept;
     [[nodiscard]] std::optional<bool> boolean_item() noexcept;
     [[nodiscard]] bool item(http_sf_value& value, bool retain_text = false);
     [[nodiscard]] bool parameters(parameter_types types = parameter_types::any);
@@ -126,6 +125,8 @@ private:
     static constexpr std::size_t max_inner_list_members_ = 256;
     static constexpr std::size_t max_parameters_ = 256;
 
+    [[nodiscard]] bool consume(char ch) noexcept;
+    void ows() noexcept;
     void advance() noexcept;
     void advance_contiguous(std::size_t count) noexcept;
     [[nodiscard]] bool select_next(std::string_view& value) noexcept;
