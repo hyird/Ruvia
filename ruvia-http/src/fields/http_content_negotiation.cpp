@@ -309,266 +309,348 @@ enum class media_token_use { concrete,
 template <http_temporary_owning_char_string value_type>
 bool http_parse_media_type(value_type&&, http_media_type_parts&, http_media_type_parameters&) = delete;
 
-struct charset_alias final {
-    std::string_view label_;
+// https://www.iana.org/assignments/character-sets/character-sets-1.csv
+// One group per MIBenum. Also accept ASCII, SJIS, Shift-JIS, compact UTF
+// labels and CP1250..CP1258. Do not infer aliases from similar spellings.
+struct charset_group final {
     std::uint16_t mib_;
-    bool parameter_only_{false};
+    const char* labels_;
 };
 
-// IANA Character Sets names and aliases for the supported Web charsets.
-// Keep common compact UTF labels, ASCII and SJIS spellings as well.
-inline constexpr auto http_charset_aliases = std::to_array<charset_alias>({
-    {"utf-8", 106},
-    {"utf8", 106},
-    {"csutf8", 106},
-    {"iso-10646-ucs-2", 1000},
-    {"csunicode", 1000},
-    {"iso-10646-ucs-4", 1001},
-    {"csucs4", 1001},
-    {"unicode-1-1", 1010},
-    {"csunicode11", 1010},
-    {"unicode-1-1-utf-7", 103},
-    {"csunicode11utf7", 103},
-    {"utf-7", 1012},
-    {"csutf7", 1012},
-    {"utf-7-imap", 1021},
-    {"csutf7imap", 1021},
-    {"scsu", 1011},
-    {"csscsu", 1011},
-    {"cesu-8", 1016},
-    {"cscesu8", 1016},
-    {"cscesu-8", 1016},
-    {"bocu-1", 1020},
-    {"csbocu1", 1020},
-    {"csbocu-1", 1020},
-    {"us-ascii", 3},
-    {"ascii", 3},
-    {"ansi_x3.4-1968", 3},
-    {"ansi_x3.4-1986", 3},
-    {"cp367", 3},
-    {"csascii", 3},
-    {"ibm367", 3},
-    {"iso-ir-6", 3},
-    {"iso646-us", 3},
-    {"iso_646.irv:1991", 3, true},
-    {"us", 3},
-    {"iso-8859-1", 4},
-    {"iso_8859-1", 4},
-    {"iso_8859-1:1987", 4, true},
-    {"iso-ir-100", 4},
-    {"csisolatin1", 4},
-    {"latin1", 4},
-    {"l1", 4},
-    {"cp819", 4},
-    {"ibm819", 4},
-    {"iso-8859-2", 5},
-    {"iso_8859-2", 5},
-    {"iso_8859-2:1987", 5, true},
-    {"iso-ir-101", 5},
-    {"csisolatin2", 5},
-    {"latin2", 5},
-    {"l2", 5},
-    {"iso-8859-3", 6},
-    {"iso_8859-3", 6},
-    {"iso_8859-3:1988", 6, true},
-    {"iso-ir-109", 6},
-    {"csisolatin3", 6},
-    {"latin3", 6},
-    {"l3", 6},
-    {"iso-8859-4", 7},
-    {"iso_8859-4", 7},
-    {"iso_8859-4:1988", 7, true},
-    {"iso-ir-110", 7},
-    {"csisolatin4", 7},
-    {"latin4", 7},
-    {"l4", 7},
-    {"iso-8859-5", 8},
-    {"iso_8859-5", 8},
-    {"iso_8859-5:1988", 8, true},
-    {"iso-ir-144", 8},
-    {"cyrillic", 8},
-    {"csisolatincyrillic", 8},
-    {"iso-8859-6", 9},
-    {"iso_8859-6", 9},
-    {"iso_8859-6:1987", 9, true},
-    {"iso-ir-127", 9},
-    {"ecma-114", 9},
-    {"asmo-708", 9},
-    {"arabic", 9},
-    {"csisolatinarabic", 9},
-    {"iso-8859-6-e", 81},
-    {"iso_8859-6-e", 81},
-    {"csiso88596e", 81},
-    {"iso-8859-6-i", 82},
-    {"iso_8859-6-i", 82},
-    {"csiso88596i", 82},
-    {"iso-8859-7", 10},
-    {"iso_8859-7", 10},
-    {"iso_8859-7:1987", 10, true},
-    {"iso-ir-126", 10},
-    {"elot_928", 10},
-    {"ecma-118", 10},
-    {"greek", 10},
-    {"greek8", 10},
-    {"csisolatingreek", 10},
-    {"iso-8859-8", 11},
-    {"iso_8859-8", 11},
-    {"iso_8859-8:1988", 11, true},
-    {"iso-ir-138", 11},
-    {"hebrew", 11},
-    {"csisolatinhebrew", 11},
-    {"iso-8859-8-e", 84},
-    {"iso_8859-8-e", 84},
-    {"csiso88598e", 84},
-    {"iso-8859-8-i", 85},
-    {"iso_8859-8-i", 85},
-    {"csiso88598i", 85},
-    {"iso-8859-9", 12},
-    {"iso_8859-9", 12},
-    {"iso_8859-9:1989", 12, true},
-    {"iso-ir-148", 12},
-    {"csisolatin5", 12},
-    {"latin5", 12},
-    {"l5", 12},
-    {"iso-8859-10", 13},
-    {"iso_8859-10:1992", 13, true},
-    {"iso-ir-157", 13},
-    {"csisolatin6", 13},
-    {"latin6", 13},
-    {"l6", 13},
-    {"iso-8859-13", 109},
-    {"csiso885913", 109},
-    {"iso-8859-14", 110},
-    {"iso_8859-14", 110},
-    {"iso_8859-14:1998", 110, true},
-    {"iso-ir-199", 110},
-    {"csiso885914", 110},
-    {"iso-celtic", 110},
-    {"latin8", 110},
-    {"l8", 110},
-    {"iso-8859-15", 111},
-    {"iso_8859-15", 111},
-    {"csiso885915", 111},
-    {"latin-9", 111},
-    {"iso-8859-16", 112},
-    {"iso_8859-16", 112},
-    {"iso_8859-16:2001", 112, true},
-    {"iso-ir-226", 112},
-    {"csiso885916", 112},
-    {"latin10", 112},
-    {"l10", 112},
-    {"utf-16", 1015},
-    {"utf16", 1015},
-    {"csutf16", 1015},
-    {"utf-16le", 1014},
-    {"utf16le", 1014},
-    {"csutf16le", 1014},
-    {"utf-16be", 1013},
-    {"utf16be", 1013},
-    {"csutf16be", 1013},
-    {"utf-32", 1017},
-    {"utf32", 1017},
-    {"csutf32", 1017},
-    {"utf-32be", 1018},
-    {"utf32be", 1018},
-    {"csutf32be", 1018},
-    {"utf-32le", 1019},
-    {"utf32le", 1019},
-    {"csutf32le", 1019},
-    {"koi8-r", 2084},
-    {"cskoi8r", 2084},
-    {"koi8-u", 2088},
-    {"cskoi8u", 2088},
-    {"gbk", 113},
-    {"cp936", 113},
-    {"ms936", 113},
-    {"windows-936", 113},
-    {"csgbk", 113},
-    {"gb18030", 114},
-    {"csgb18030", 114},
-    {"gb2312", 2025},
-    {"csgb2312", 2025},
-    {"iso-2022-jp", 39},
-    {"csiso2022jp", 39},
-    {"iso-2022-jp-2", 40},
-    {"csiso2022jp2", 40},
-    {"iso-2022-kr", 37},
-    {"csiso2022kr", 37},
-    {"iso-2022-cn", 104},
-    {"csiso2022cn", 104},
-    {"iso-2022-cn-ext", 105},
-    {"csiso2022cnext", 105},
-    {"windows-31j", 2024},
-    {"cswindows31j", 2024},
-    {"tis-620", 2259},
-    {"cstis620", 2259},
-    {"iso-8859-11", 2259},
-    {"shift_jis", 17},
-    {"shift-jis", 17},
-    {"sjis", 17},
-    {"ms_kanji", 17},
-    {"csshiftjis", 17},
-    {"euc-jp", 18},
-    {"extended_unix_code_packed_format_for_japanese", 18},
-    {"cseucpkdfmtjapanese", 18},
-    {"euc-kr", 38},
-    {"cseuckr", 38},
-    {"big5", 2026},
-    {"csbig5", 2026},
-    {"big5-hkscs", 2101},
-    {"csbig5hkscs", 2101},
-    {"windows-874", 2109},
-    {"cswindows874", 2109},
-    {"macintosh", 2027},
-    {"mac", 2027},
-    {"csmacintosh", 2027},
-    {"ibm866", 2086},
-    {"cp866", 2086},
-    {"866", 2086},
-    {"csibm866", 2086},
-});
+constexpr charset_group charset_groups[]{
+    {3, "us-ascii iso-ir-6 ansi_x3.4-1968 ansi_x3.4-1986 iso_646.irv:1991 iso646-us us ibm367 cp367 csascii ascii"},
+    {4, "iso_8859-1:1987 iso-8859-1 iso-ir-100 iso_8859-1 latin1 l1 ibm819 cp819 csisolatin1"},
+    {5, "iso_8859-2:1987 iso-8859-2 iso-ir-101 iso_8859-2 latin2 l2 csisolatin2"},
+    {6, "iso_8859-3:1988 iso-8859-3 iso-ir-109 iso_8859-3 latin3 l3 csisolatin3"},
+    {7, "iso_8859-4:1988 iso-8859-4 iso-ir-110 iso_8859-4 latin4 l4 csisolatin4"},
+    {8, "iso_8859-5:1988 iso-8859-5 iso-ir-144 iso_8859-5 cyrillic csisolatincyrillic"},
+    {9, "iso_8859-6:1987 iso-8859-6 iso-ir-127 iso_8859-6 ecma-114 asmo-708 arabic csisolatinarabic"},
+    {10, "iso_8859-7:1987 iso-8859-7 iso-ir-126 iso_8859-7 elot_928 ecma-118 greek greek8 csisolatingreek"},
+    {11, "iso_8859-8:1988 iso-8859-8 iso-ir-138 iso_8859-8 hebrew csisolatinhebrew"},
+    {12, "iso_8859-9:1989 iso-8859-9 iso-ir-148 iso_8859-9 latin5 l5 csisolatin5"},
+    {13, "iso-8859-10 iso-ir-157 l6 iso_8859-10:1992 csisolatin6 latin6"},
+    {14, "iso_6937-2-add iso-ir-142 csisotextcomm"},
+    {15, "jis_x0201 x0201 cshalfwidthkatakana"},
+    {16, "jis_encoding csjisencoding"},
+    {17, "shift_jis ms_kanji csshiftjis shift-jis sjis"},
+    {18, "extended_unix_code_packed_format_for_japanese euc-jp cseucpkdfmtjapanese"},
+    {19, "extended_unix_code_fixed_width_for_japanese cseucfixwidjapanese"},
+    {20, "bs_4730 iso-ir-4 iso646-gb gb uk csiso4unitedkingdom"},
+    {21, "sen_850200_c iso-ir-11 iso646-se2 se2 csiso11swedishfornames"},
+    {22, "it iso-ir-15 iso646-it csiso15italian"},
+    {23, "es iso-ir-17 iso646-es csiso17spanish"},
+    {24, "din_66003 iso-ir-21 de iso646-de csiso21german"},
+    {25, "ns_4551-1 iso-ir-60 iso646-no no csiso60danishnorwegian csiso60norwegian1"},
+    {26, "nf_z_62-010 iso-ir-69 iso646-fr fr csiso69french"},
+    {27, "iso-10646-utf-1 csiso10646utf1"},
+    {28, "iso_646.basic:1983 ref csiso646basic1983"},
+    {29, "invariant csinvariant"},
+    {30, "iso_646.irv:1983 iso-ir-2 irv csiso2intlrefversion"},
+    {31, "nats-sefi iso-ir-8-1 csnatssefi"},
+    {32, "nats-sefi-add iso-ir-8-2 csnatssefiadd"},
+    {33, "nats-dano iso-ir-9-1 csnatsdano"},
+    {34, "nats-dano-add iso-ir-9-2 csnatsdanoadd"},
+    {35, "sen_850200_b iso-ir-10 fi iso646-fi iso646-se se csiso10swedish"},
+    {36, "ks_c_5601-1987 iso-ir-149 ks_c_5601-1989 ksc_5601 korean csksc56011987"},
+    {37, "iso-2022-kr csiso2022kr"},
+    {38, "euc-kr cseuckr"},
+    {39, "iso-2022-jp csiso2022jp"},
+    {40, "iso-2022-jp-2 csiso2022jp2"},
+    {41, "jis_c6220-1969-jp jis_c6220-1969 iso-ir-13 katakana x0201-7 csiso13jisc6220jp"},
+    {42, "jis_c6220-1969-ro iso-ir-14 jp iso646-jp csiso14jisc6220ro"},
+    {43, "pt iso-ir-16 iso646-pt csiso16portuguese"},
+    {44, "greek7-old iso-ir-18 csiso18greek7old"},
+    {45, "latin-greek iso-ir-19 csiso19latingreek"},
+    {46, "nf_z_62-010_(1973) iso-ir-25 iso646-fr1 csiso25french"},
+    {47, "latin-greek-1 iso-ir-27 csiso27latingreek1"},
+    {48, "iso_5427 iso-ir-37 csiso5427cyrillic"},
+    {49, "jis_c6226-1978 iso-ir-42 csiso42jisc62261978"},
+    {50, "bs_viewdata iso-ir-47 csiso47bsviewdata"},
+    {51, "inis iso-ir-49 csiso49inis"},
+    {52, "inis-8 iso-ir-50 csiso50inis8"},
+    {53, "inis-cyrillic iso-ir-51 csiso51iniscyrillic"},
+    {54, "iso_5427:1981 iso-ir-54 iso5427cyrillic1981 csiso54271981"},
+    {55, "iso_5428:1980 iso-ir-55 csiso5428greek"},
+    {56, "gb_1988-80 iso-ir-57 cn iso646-cn csiso57gb1988"},
+    {57, "gb_2312-80 iso-ir-58 chinese csiso58gb231280"},
+    {58, "ns_4551-2 iso646-no2 iso-ir-61 no2 csiso61norwegian2"},
+    {59, "videotex-suppl iso-ir-70 csiso70videotexsupp1"},
+    {60, "pt2 iso-ir-84 iso646-pt2 csiso84portuguese2"},
+    {61, "es2 iso-ir-85 iso646-es2 csiso85spanish2"},
+    {62, "msz_7795.3 iso-ir-86 iso646-hu hu csiso86hungarian"},
+    {63, "jis_c6226-1983 iso-ir-87 x0208 jis_x0208-1983 csiso87jisx0208"},
+    {64, "greek7 iso-ir-88 csiso88greek7"},
+    {65, "asmo_449 iso_9036 arabic7 iso-ir-89 csiso89asmo449"},
+    {66, "iso-ir-90 csiso90"},
+    {67, "jis_c6229-1984-a iso-ir-91 jp-ocr-a csiso91jisc62291984a"},
+    {68, "jis_c6229-1984-b iso-ir-92 iso646-jp-ocr-b jp-ocr-b csiso92jisc62991984b"},
+    {69, "jis_c6229-1984-b-add iso-ir-93 jp-ocr-b-add csiso93jis62291984badd"},
+    {70, "jis_c6229-1984-hand iso-ir-94 jp-ocr-hand csiso94jis62291984hand"},
+    {71, "jis_c6229-1984-hand-add iso-ir-95 jp-ocr-hand-add csiso95jis62291984handadd"},
+    {72, "jis_c6229-1984-kana iso-ir-96 csiso96jisc62291984kana"},
+    {73, "iso_2033-1983 iso-ir-98 e13b csiso2033"},
+    {74, "ansi_x3.110-1983 iso-ir-99 csa_t500-1983 naplps csiso99naplps"},
+    {75, "t.61-7bit iso-ir-102 csiso102t617bit"},
+    {76, "t.61-8bit t.61 iso-ir-103 csiso103t618bit"},
+    {77, "ecma-cyrillic iso-ir-111 koi8-e csiso111ecmacyrillic"},
+    {78, "csa_z243.4-1985-1 iso-ir-121 iso646-ca csa7-1 csa71 ca csiso121canadian1"},
+    {79, "csa_z243.4-1985-2 iso-ir-122 iso646-ca2 csa7-2 csa72 csiso122canadian2"},
+    {80, "csa_z243.4-1985-gr iso-ir-123 csiso123csaz24341985gr"},
+    {81, "iso_8859-6-e iso-8859-6-e csiso88596e"},
+    {82, "iso_8859-6-i iso-8859-6-i csiso88596i"},
+    {83, "t.101-g2 iso-ir-128 csiso128t101g2"},
+    {84, "iso_8859-8-e iso-8859-8-e csiso88598e"},
+    {85, "iso_8859-8-i iso-8859-8-i csiso88598i"},
+    {86, "csn_369103 iso-ir-139 csiso139csn369103"},
+    {87, "jus_i.b1.002 iso-ir-141 iso646-yu js yu csiso141jusib1002"},
+    {88, "iec_p27-1 iso-ir-143 csiso143iecp271"},
+    {89, "jus_i.b1.003-serb iso-ir-146 serbian csiso146serbian"},
+    {90, "jus_i.b1.003-mac macedonian iso-ir-147 csiso147macedonian"},
+    {91, "greek-ccitt iso-ir-150 csiso150 csiso150greekccitt"},
+    {92, "nc_nc00-10:81 cuba iso-ir-151 iso646-cu csiso151cuba"},
+    {93, "iso_6937-2-25 iso-ir-152 csiso6937add"},
+    {94, "gost_19768-74 st_sev_358-88 iso-ir-153 csiso153gost1976874"},
+    {95, "iso_8859-supp iso-ir-154 latin1-2-5 csiso8859supp"},
+    {96, "iso_10367-box iso-ir-155 csiso10367box"},
+    {97, "latin-lap lap iso-ir-158 csiso158lap"},
+    {98, "jis_x0212-1990 x0212 iso-ir-159 csiso159jisx02121990"},
+    {99, "ds_2089 ds2089 iso646-dk dk csiso646danish"},
+    {100, "us-dk csusdk"},
+    {101, "dk-us csdkus"},
+    {102, "ksc5636 iso646-kr csksc5636"},
+    {103, "unicode-1-1-utf-7 csunicode11utf7"},
+    {104, "iso-2022-cn csiso2022cn"},
+    {105, "iso-2022-cn-ext csiso2022cnext"},
+    {106, "utf-8 csutf8 utf8"},
+    {109, "iso-8859-13 csiso885913"},
+    {110, "iso-8859-14 iso-ir-199 iso_8859-14:1998 iso_8859-14 latin8 iso-celtic l8 csiso885914"},
+    {111, "iso-8859-15 iso_8859-15 latin-9 csiso885915"},
+    {112, "iso-8859-16 iso-ir-226 iso_8859-16:2001 iso_8859-16 latin10 l10 csiso885916"},
+    {113, "gbk cp936 ms936 windows-936 csgbk"},
+    {114, "gb18030 csgb18030"},
+    {115, "osd_ebcdic_df04_15 csosdebcdicdf0415"},
+    {116, "osd_ebcdic_df03_irv csosdebcdicdf03irv"},
+    {117, "osd_ebcdic_df04_1 csosdebcdicdf041"},
+    {118, "iso-11548-1 iso_11548-1 iso_tr_11548-1 csiso115481"},
+    {119, "kz-1048 strk1048-2002 rk1048 cskz1048"},
+    {1000, "iso-10646-ucs-2 csunicode"},
+    {1001, "iso-10646-ucs-4 csucs4"},
+    {1002, "iso-10646-ucs-basic csunicodeascii"},
+    {1003, "iso-10646-unicode-latin1 csunicodelatin1 iso-10646"},
+    {1004, "iso-10646-j-1 csunicodejapanese"},
+    {1005, "iso-unicode-ibm-1261 csunicodeibm1261"},
+    {1006, "iso-unicode-ibm-1268 csunicodeibm1268"},
+    {1007, "iso-unicode-ibm-1276 csunicodeibm1276"},
+    {1008, "iso-unicode-ibm-1264 csunicodeibm1264"},
+    {1009, "iso-unicode-ibm-1265 csunicodeibm1265"},
+    {1010, "unicode-1-1 csunicode11"},
+    {1011, "scsu csscsu"},
+    {1012, "utf-7 csutf7"},
+    {1013, "utf-16be csutf16be utf16be"},
+    {1014, "utf-16le csutf16le utf16le"},
+    {1015, "utf-16 csutf16 utf16"},
+    {1016, "cesu-8 cscesu8 cscesu-8"},
+    {1017, "utf-32 csutf32 utf32"},
+    {1018, "utf-32be csutf32be utf32be"},
+    {1019, "utf-32le csutf32le utf32le"},
+    {1020, "bocu-1 csbocu1 csbocu-1"},
+    {1021, "utf-7-imap csutf7imap"},
+    {2000, "iso-8859-1-windows-3.0-latin-1 cswindows30latin1"},
+    {2001, "iso-8859-1-windows-3.1-latin-1 cswindows31latin1"},
+    {2002, "iso-8859-2-windows-latin-2 cswindows31latin2"},
+    {2003, "iso-8859-9-windows-latin-5 cswindows31latin5"},
+    {2004, "hp-roman8 roman8 r8 cshproman8"},
+    {2005, "adobe-standard-encoding csadobestandardencoding"},
+    {2006, "ventura-us csventuraus"},
+    {2007, "ventura-international csventurainternational"},
+    {2008, "dec-mcs dec csdecmcs"},
+    {2009, "ibm850 cp850 850 cspc850multilingual"},
+    {2010, "ibm852 cp852 852 cspcp852"},
+    {2011, "ibm437 cp437 437 cspc8codepage437"},
+    {2012, "pc8-danish-norwegian cspc8danishnorwegian"},
+    {2013, "ibm862 cp862 862 cspc862latinhebrew"},
+    {2014, "pc8-turkish cspc8turkish"},
+    {2015, "ibm-symbols csibmsymbols"},
+    {2016, "ibm-thai csibmthai"},
+    {2017, "hp-legal cshplegal"},
+    {2018, "hp-pi-font cshppifont"},
+    {2019, "hp-math8 cshpmath8"},
+    {2020, "adobe-symbol-encoding cshppsmath"},
+    {2021, "hp-desktop cshpdesktop"},
+    {2022, "ventura-math csventuramath"},
+    {2023, "microsoft-publishing csmicrosoftpublishing"},
+    {2024, "windows-31j cswindows31j"},
+    {2025, "gb2312 csgb2312"},
+    {2026, "big5 csbig5"},
+    {2027, "macintosh mac csmacintosh"},
+    {2028, "ibm037 cp037 ebcdic-cp-us ebcdic-cp-ca ebcdic-cp-wt ebcdic-cp-nl csibm037"},
+    {2029, "ibm038 ebcdic-int cp038 csibm038"},
+    {2030, "ibm273 cp273 csibm273"},
+    {2031, "ibm274 ebcdic-be cp274 csibm274"},
+    {2032, "ibm275 ebcdic-br cp275 csibm275"},
+    {2033, "ibm277 ebcdic-cp-dk ebcdic-cp-no csibm277"},
+    {2034, "ibm278 cp278 ebcdic-cp-fi ebcdic-cp-se csibm278"},
+    {2035, "ibm280 cp280 ebcdic-cp-it csibm280"},
+    {2036, "ibm281 ebcdic-jp-e cp281 csibm281"},
+    {2037, "ibm284 cp284 ebcdic-cp-es csibm284"},
+    {2038, "ibm285 cp285 ebcdic-cp-gb csibm285"},
+    {2039, "ibm290 cp290 ebcdic-jp-kana csibm290"},
+    {2040, "ibm297 cp297 ebcdic-cp-fr csibm297"},
+    {2041, "ibm420 cp420 ebcdic-cp-ar1 csibm420"},
+    {2042, "ibm423 cp423 ebcdic-cp-gr csibm423"},
+    {2043, "ibm424 cp424 ebcdic-cp-he csibm424"},
+    {2044, "ibm500 cp500 ebcdic-cp-be ebcdic-cp-ch csibm500"},
+    {2045, "ibm851 cp851 851 csibm851"},
+    {2046, "ibm855 cp855 855 csibm855"},
+    {2047, "ibm857 cp857 857 csibm857"},
+    {2048, "ibm860 cp860 860 csibm860"},
+    {2049, "ibm861 cp861 861 cp-is csibm861"},
+    {2050, "ibm863 cp863 863 csibm863"},
+    {2051, "ibm864 cp864 csibm864"},
+    {2052, "ibm865 cp865 865 csibm865"},
+    {2053, "ibm868 cp868 cp-ar csibm868"},
+    {2054, "ibm869 cp869 869 cp-gr csibm869"},
+    {2055, "ibm870 cp870 ebcdic-cp-roece ebcdic-cp-yu csibm870"},
+    {2056, "ibm871 cp871 ebcdic-cp-is csibm871"},
+    {2057, "ibm880 cp880 ebcdic-cyrillic csibm880"},
+    {2058, "ibm891 cp891 csibm891"},
+    {2059, "ibm903 cp903 csibm903"},
+    {2060, "ibm904 cp904 904 csibbm904"},
+    {2061, "ibm905 cp905 ebcdic-cp-tr csibm905"},
+    {2062, "ibm918 cp918 ebcdic-cp-ar2 csibm918"},
+    {2063, "ibm1026 cp1026 csibm1026"},
+    {2064, "ebcdic-at-de csibmebcdicatde"},
+    {2065, "ebcdic-at-de-a csebcdicatdea"},
+    {2066, "ebcdic-ca-fr csebcdiccafr"},
+    {2067, "ebcdic-dk-no csebcdicdkno"},
+    {2068, "ebcdic-dk-no-a csebcdicdknoa"},
+    {2069, "ebcdic-fi-se csebcdicfise"},
+    {2070, "ebcdic-fi-se-a csebcdicfisea"},
+    {2071, "ebcdic-fr csebcdicfr"},
+    {2072, "ebcdic-it csebcdicit"},
+    {2073, "ebcdic-pt csebcdicpt"},
+    {2074, "ebcdic-es csebcdices"},
+    {2075, "ebcdic-es-a csebcdicesa"},
+    {2076, "ebcdic-es-s csebcdicess"},
+    {2077, "ebcdic-uk csebcdicuk"},
+    {2078, "ebcdic-us csebcdicus"},
+    {2079, "unknown-8bit csunknown8bit"},
+    {2080, "mnemonic csmnemonic"},
+    {2081, "mnem csmnem"},
+    {2082, "viscii csviscii"},
+    {2083, "viqr csviqr"},
+    {2084, "koi8-r cskoi8r"},
+    {2085, "hz-gb-2312"},
+    {2086, "ibm866 cp866 866 csibm866"},
+    {2087, "ibm775 cp775 cspc775baltic"},
+    {2088, "koi8-u cskoi8u"},
+    {2089, "ibm00858 ccsid00858 cp00858 pc-multilingual-850+euro csibm00858"},
+    {2090, "ibm00924 ccsid00924 cp00924 ebcdic-latin9--euro csibm00924"},
+    {2091, "ibm01140 ccsid01140 cp01140 ebcdic-us-37+euro csibm01140"},
+    {2092, "ibm01141 ccsid01141 cp01141 ebcdic-de-273+euro csibm01141"},
+    {2093, "ibm01142 ccsid01142 cp01142 ebcdic-dk-277+euro ebcdic-no-277+euro csibm01142"},
+    {2094, "ibm01143 ccsid01143 cp01143 ebcdic-fi-278+euro ebcdic-se-278+euro csibm01143"},
+    {2095, "ibm01144 ccsid01144 cp01144 ebcdic-it-280+euro csibm01144"},
+    {2096, "ibm01145 ccsid01145 cp01145 ebcdic-es-284+euro csibm01145"},
+    {2097, "ibm01146 ccsid01146 cp01146 ebcdic-gb-285+euro csibm01146"},
+    {2098, "ibm01147 ccsid01147 cp01147 ebcdic-fr-297+euro csibm01147"},
+    {2099, "ibm01148 ccsid01148 cp01148 ebcdic-international-500+euro csibm01148"},
+    {2100, "ibm01149 ccsid01149 cp01149 ebcdic-is-871+euro csibm01149"},
+    {2101, "big5-hkscs csbig5hkscs"},
+    {2102, "ibm1047 ibm-1047 csibm1047"},
+    {2103, "ptcp154 csptcp154 pt154 cp154 cyrillic-asian"},
+    {2104, "amiga-1251 ami1251 amiga1251 ami-1251 csamiga1251"},
+    {2105, "koi7-switched cskoi7switched"},
+    {2106, "brf csbrf"},
+    {2107, "tscii cstscii"},
+    {2108, "cp51932 cscp51932"},
+    {2109, "windows-874 cswindows874"},
+    {2250, "windows-1250 cswindows1250 cp1250"},
+    {2251, "windows-1251 cswindows1251 cp1251"},
+    {2252, "windows-1252 cswindows1252 cp1252"},
+    {2253, "windows-1253 cswindows1253 cp1253"},
+    {2254, "windows-1254 cswindows1254 cp1254"},
+    {2255, "windows-1255 cswindows1255 cp1255"},
+    {2256, "windows-1256 cswindows1256 cp1256"},
+    {2257, "windows-1257 cswindows1257 cp1257"},
+    {2258, "windows-1258 cswindows1258 cp1258"},
+    {2259, "tis-620 cstis620 iso-8859-11"},
+    {2260, "cp50220 cscp50220"},
+};
 
-// Split same-length aliases by their suffix, including numbered families.
-[[nodiscard]] constexpr std::uint8_t charset_bucket(std::string_view label) noexcept {
-    return static_cast<std::uint8_t>(label.size() * 31 + http_ascii_to_lower(static_cast<unsigned char>(label.back())));
+constexpr auto charset_alias_count = [] {
+    std::size_t count = 0;
+    for (const auto& group : charset_groups) {
+        ++count;
+        for (auto p = group.labels_; *p; ++p) {
+            count += *p == ' ';
+        }
+    }
+    return count;
+}();
+
+constexpr std::size_t charset_bucket_count = 1024;
+
+[[nodiscard]] constexpr std::size_t charset_bucket(std::string_view label) noexcept {
+    const auto first = http_ascii_to_lower(static_cast<unsigned char>(label.front()));
+    const auto last = http_ascii_to_lower(static_cast<unsigned char>(label.back()));
+    return (label.size() * 131 + first * 31U + last) % charset_bucket_count;
 }
 
-// Zero terminates each one-based chain.
-inline constexpr auto charset_index = [] {
-    static_assert(http_charset_aliases.size() <= UINT8_MAX);
+// Store slices within each group, not a pointer per alias. Links are one-based.
+constexpr auto charset_index = [] {
+    static_assert(charset_alias_count <= UINT16_MAX);
+    struct entry final {
+        std::uint16_t group_;
+        std::uint16_t next_;
+        std::uint8_t offset_;
+        std::uint8_t size_;
+        bool parameter_only_;
+    };
     struct index final {
-        std::array<std::uint8_t, 256> heads_{};
-        std::array<std::uint8_t, http_charset_aliases.size()> next_{};
+        std::uint16_t heads_[charset_bucket_count]{};
+        entry entries_[charset_alias_count]{};
         std::size_t max_size_{};
     } result;
-    for (auto i = http_charset_aliases.size(); i != 0; --i) {
-        const auto label = http_charset_aliases[i - 1].label_;
-        result.max_size_ = (std::max)(result.max_size_, label.size());
-        auto& head = result.heads_[charset_bucket(label)];
-        result.next_[i - 1] = head;
-        head = static_cast<std::uint8_t>(i);
+    std::uint16_t count = 0;
+    std::uint16_t group_id = 0;
+    for (const auto& group : charset_groups) {
+        std::size_t start = 0;
+        for (std::size_t i = 0;; ++i) {
+            const char c = group.labels_[i];
+            if (c != ' ' && c != '\0') {
+                continue;
+            }
+            if (i == start || i > UINT8_MAX) {
+                throw "invalid charset alias group";
+            }
+            const std::string_view label(group.labels_ + start, i - start);
+            auto& head = result.heads_[charset_bucket(label)];
+            result.entries_[count] = {group_id, head, static_cast<std::uint8_t>(start), static_cast<std::uint8_t>(label.size()), http_token_prefix_size(label) != label.size()};
+            head = ++count;
+            result.max_size_ = (std::max)(result.max_size_, label.size());
+            if (c == '\0') {
+                break;
+            }
+            start = i + 1;
+        }
+        ++group_id;
     }
     return result;
 }();
 
-[[nodiscard]] std::uint16_t http_charset_mib(std::string_view label, bool allow_parameter_only = false) noexcept {
+[[nodiscard]] std::uint16_t http_charset_mib(std::string_view label, bool quoted = false) noexcept {
     if (label.empty() || label.size() > charset_index.max_size_) {
         return 0;
     }
-    // IANA assigns Windows-1250..1258 consecutive MIBenums. Also accept
-    // the corresponding CP spelling, but never infer other code pages.
-    const auto digit = label.back();
-    if (digit >= '0' && digit <= '8') {
-        const auto prefix = label.substr(0, label.size() - 1);
-        if (http_ascii_equals_ignore_case(prefix, "windows-125") || http_ascii_equals_ignore_case(prefix, "cswindows125") || http_ascii_equals_ignore_case(prefix, "cp125")) {
-            return static_cast<std::uint16_t>(2250 + (digit - '0'));
+    auto link = charset_index.heads_[charset_bucket(label)];
+    while (link != 0) {
+        const auto& entry = charset_index.entries_[link - 1U];
+        const auto& group = charset_groups[entry.group_];
+        if ((quoted || !entry.parameter_only_) && http_ascii_equals_ignore_case({group.labels_ + entry.offset_, entry.size_}, label)) {
+            return group.mib_;
         }
-    }
-    for (auto link = charset_index.heads_[charset_bucket(label)]; link != 0; link = charset_index.next_[link - 1U]) {
-        const auto& entry = http_charset_aliases[link - 1U];
-        if ((allow_parameter_only || !entry.parameter_only_) && http_ascii_equals_ignore_case(entry.label_, label)) {
-            return entry.mib_;
-        }
+        link = entry.next_;
     }
     return 0;
 }

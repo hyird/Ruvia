@@ -1750,6 +1750,18 @@ TEST(Ruvia, http_accept_registered_charset_defaults_and_aliases) {
     EXPECT_EQ(media_quality({"text/plain;charset=csKOI8U"}, "text/plain;charset=KOI8-R"), 0);
 }
 
+TEST(Ruvia, registered_charset_exclusions_respect_code_pages_and_quoted_names) {
+    constexpr auto charset = http_accept_token_match_mode::charset;
+    EXPECT_EQ(token_quality({"*, cp850;q=0"}, "IBM850", charset), 0);
+    EXPECT_EQ(token_quality({"*, cp850;q=0"}, "IBM852", charset), 1000);
+    EXPECT_EQ(token_quality({"csPC850Multilingual;q=.4"}, "850", charset), 400);
+    EXPECT_EQ(token_quality({"*, Chinese;q=0"}, "GB_2312-80", charset), 0);
+    EXPECT_EQ(token_quality({"*, Chinese;q=0"}, "GB2312", charset), 1000);
+    EXPECT_EQ(token_quality({"*, NF_Z_62-010_(1973);q=0"}, "ISO646-FR1", charset), 1000);
+    EXPECT_EQ(media_quality({R"field(text/plain;charset="NF_Z_62-010_\(1973\)";q=0, text/*)field"}, "text/plain;charset=ISO646-FR1"), 0);
+    EXPECT_EQ(media_quality({"text/plain;charset=csCP50220;q=0.4"}, "text/plain;charset=CP50220"), 400);
+}
+
 TEST(Ruvia, unicode_charset_alias_exclusions_do_not_apply_to_related_encodings) {
     constexpr auto charset = http_accept_token_match_mode::charset;
     for (const auto& [alias, name, distinct] : {
