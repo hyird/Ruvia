@@ -6226,6 +6226,8 @@ public:
 
 #### 9.3.2 `Content-Range` 与正文长度
 
+生成范围响应时，切片器和 multipart 计划原样写入非空的 `media_type`，因此要求它不含首尾空格或制表符。多区间长度计算也执行此检查。
+
 ```cpp
 class http_content_range final {
 public:
