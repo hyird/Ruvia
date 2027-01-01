@@ -27,6 +27,7 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/stop_token.h"
+#include "ruvia/task_combinators.h"
 #include "ruvia/task_group.h"
 #include "ruvia/value_or_task.h"
 #include "ruvia/worker_pool.h"
@@ -789,6 +790,7 @@ TEST(Ruvia, scoped_operation_cross_worker_affinity_and_asio_bridge) {
         }).accepted());
         owner.poll_as_runner();
         EXPECT_THROW((void)std::move(*bound).operator co_await(), std::logic_error);
+        EXPECT_THROW(ruvia::sync_wait(std::move(*bound)), std::logic_error);
         EXPECT_TRUE(bound->valid());
         ASSERT_TRUE(owner.worker_.post([&] {
             bound.reset();

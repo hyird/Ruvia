@@ -35,7 +35,7 @@ public:
             state_.template emplace<suspended_type>(continuation);
             return true;
         }
-        if (std::holds_alternative<ready_before_suspend_type>(state_)) {
+        if (auto* ready = std::get_if<ready_before_suspend_type>(&state_); ready && !std::exchange(ready->suspend_attempted_, true)) {
             return false;
         }
         std::terminate();
@@ -150,6 +150,7 @@ private:
         explicit ready_before_suspend_storage(value_type&& value) noexcept(std::is_nothrow_move_constructible_v<value_type>) :
             value_(std::move(value)) {}
         value_type value_;
+        bool suspend_attempted_{false};
     };
 
     template <typename value_type>
@@ -161,7 +162,9 @@ private:
         value_type value_;
     };
 
-    struct ready_before_suspend_void final {};
+    struct ready_before_suspend_void final {
+        bool suspend_attempted_{false};
+    };
 
     struct ready_after_suspend_void final {
         explicit ready_after_suspend_void(std::coroutine_handle<> continuation) noexcept :

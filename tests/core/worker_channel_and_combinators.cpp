@@ -930,6 +930,26 @@ struct throwing_winner final {
     int moves_left_;
 };
 
+TEST(RuviaCoreCombinatorsTest, EmptyCallbacksAreRejectedBeforeWorkStarts) {
+    using factory = ruvia::task<void> (*)(ruvia::worker_ref);
+    EXPECT_THROW(ruvia::sync_wait(factory{}), std::invalid_argument);
+    ruvia::sync_wait([](ruvia::worker_ref worker) -> ruvia::task<void> {
+        bool started = false;
+        auto child = [&started](ruvia::stop_token) -> ruvia::task<void> {
+            started = true;
+            co_return;
+        };
+        auto body = [&started](ruvia::task_group&) -> ruvia::task<void> {
+            started = true;
+            co_return;
+        };
+        ruvia::move_only_function<ruvia::task<void>(ruvia::stop_token)> empty;
+        EXPECT_THROW((void)co_await ruvia::when_any(worker, child, std::move(empty)), std::invalid_argument);
+        EXPECT_THROW(co_await ruvia::run_task_group(worker, body, ruvia::move_only_function<void()>{}), std::invalid_argument);
+        EXPECT_FALSE(started);
+    });
+}
+
 TEST(RuviaCoreCombinatorsTest, FailedWinnerCancelsAndJoinsBeforeRethrow) {
     ruvia::sync_wait([](ruvia::worker_ref worker) -> ruvia::task<void> {
         bool cancelled = false;

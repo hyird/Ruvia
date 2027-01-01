@@ -55,6 +55,9 @@ template <typename body_type, typename on_error_type>
     if (!worker_value.is_current()) {
         throw std::logic_error("run_task_group must run on its bound worker");
     }
+    if (detail::is_null_callable(body) || detail::is_null_callable(on_error)) {
+        throw std::invalid_argument("run_task_group requires a body and an error handler");
+    }
     task_group group(worker_value);
     std::exception_ptr failure;
     try {
@@ -254,6 +257,9 @@ template <typename... factory_types>
     if (!worker_value.is_current()) {
         throw std::logic_error("when_any must run on its bound worker");
     }
+    if ((detail::is_null_callable(factories) || ...)) {
+        throw std::invalid_argument("when_any requires callable factories");
+    }
     using result_variant = std::variant<detail::combinator_slot_t<typename std::invoke_result_t<factory_types&, stop_token>::value_type>...>;
     detail::race_result<result_variant> result{worker_value};
     task_group group(worker_value);
@@ -349,6 +355,9 @@ template <typename fn_type>
     if (worker_ref::current().valid()) {
         throw std::logic_error("sync_wait cannot block a worker thread");
     }
+    if (detail::is_null_callable(fn)) {
+        throw std::invalid_argument("sync_wait requires a callable factory");
+    }
     if (options.worker_count_ == 0) {
         options.worker_count_ = 1;
     }
@@ -389,14 +398,12 @@ template <typename fn_type>
 
 template <typename t_type>
 [[nodiscard]] t_type sync_wait(task<t_type>&& task_value, worker_pool_options options = {}) {
-    if (worker_ref::current().valid()) {
-        throw std::logic_error("sync_wait cannot block a worker thread");
-    }
-    return sync_wait(
-        [task_value = std::move(task_value)](worker_ref) mutable -> task<t_type> {
+    // Reject a live scoped frame before transferring ownership off its worker.
+    detail::task_start_access::check_worker(task_value);
+    auto take = [&task_value](worker_ref) {
         return std::move(task_value);
-    },
-        std::move(options));
+    };
+    return sync_wait(take, std::move(options));
 }
 
 }  // namespace ruvia

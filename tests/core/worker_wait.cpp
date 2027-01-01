@@ -278,7 +278,21 @@ TEST(Ruvia, worker_wait_result_and_suspend_race_contracts) {
 
     ruvia::suspend_race_state<void> race;
     EXPECT_FALSE(race.complete());
+    EXPECT_FALSE(race.suspend(std::noop_coroutine()));
     EXPECT_TRUE(race.take_ready_before_suspend());
+}
+
+TEST(RuviaDeathTest, worker_wait_inline_completion_rejects_second_suspension_attempt) {
+    ASSERT_EXIT(
+        {
+            ruvia::suspend_race_state<int> result;
+            ASSERT_FALSE(result.complete(42));
+            ASSERT_FALSE(result.suspend(std::noop_coroutine()));
+            ruvia::test::exit_success_on_terminate();
+            (void)result.suspend(std::noop_coroutine());
+            std::_Exit(EXIT_FAILURE);
+        },
+        ::testing::ExitedWithCode(EXIT_SUCCESS), "");
 }
 
 TEST(RuviaDeathTest, worker_wait_suspended_result_must_be_consumed_even_after_completion) {

@@ -231,6 +231,8 @@ flowchart LR
 
 [源码](../ruvia-core/include/ruvia/task_combinators.h)
 
+`run_task_group` 的主体或错误处理器、`when_any` 的任一工厂、`sync_wait` 的工厂为空时，在执行用户工作前抛 `std::invalid_argument`。直接传给 `sync_wait` 的冷任务若仍绑定活跃作用域，则抛 `std::logic_error`，不接管源任务。
+
 - `run_task_group` 调用 `body(task_group&)`，主体失败时调用 `on_error()` 并请求停止；所有出口先等子任务退出再传播失败。主体在其他线程结束时，先回到所属 Worker 再处理错误与汇合。
 - `when_all` 按输入顺序返回元组，`void` 用 `std::monostate`，全为 `void` 则直接返回 `task<void>`。
 - `when_any` 给工厂同一个停止令牌，按所属 Worker 收到结果的顺序裁决，异线程结束的分支先投递回来。首个结果按输入下标存入 `variant`（`void` 同上），移动结果时重入完成的分支不能抢占。成功、子任务失败或存结果失败都会请求其余任务停止并等待退出。落后分支的非取消异常和已有结果后额外的派生或汇合异常均上报。
