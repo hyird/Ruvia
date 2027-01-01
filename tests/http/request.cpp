@@ -1232,6 +1232,29 @@ TEST(Ruvia, external_body_permission_and_transfer_mode_depend_on_access_type) {
     }
 }
 
+TEST(Ruvia, external_body_size_is_an_optional_decimal_octet_count) {
+    for (const auto size : {"0", "18446744073709551616", R"("0\1")"}) {
+        EXPECT_TRUE(is_valid_http_content_type_field_value(std::string("message/external-body;access-type=x-custom;size=") + size));
+    }
+    for (const auto size : {"-1", "+2", "1.5", "12KB", R"("")", R"("1 2")"}) {
+        const auto value = std::string("message/external-body;access-type=local-file;name=x;size=") + size;
+        EXPECT_FALSE(is_valid_http_request_application_field("Content-Type", value)) << value;
+        EXPECT_FALSE(is_valid_http_response_field("Content-Type", value)) << value;
+    }
+}
+
+TEST(Ruvia, external_body_accept_uses_access_specific_defaults) {
+    constexpr std::string_view ftp = R"(message/external-body;access-type="F\TP";site=example.org;name=x)";
+    EXPECT_EQ(media_quality({"message/*;permission=READ;mode=ASCII;q=0.3, message/*;q=0.8"}, ftp), 300);
+    EXPECT_EQ(media_quality({"*/*, message/external-body;mode=ascii;q=0"}, "message/external-body;access-type=anon-ftp;name=x;site=example.org"), 0);
+    EXPECT_EQ(media_quality({"message/*;mode=netascii"}, "message/external-body;access-type=tftp;name=x;site=example.org"), 1000);
+    EXPECT_EQ(media_quality({"message/*;mode=ascii"}, "message/external-body;access-type=ftp;name=x;site=example.org;mode=image"), 0);
+    EXPECT_EQ(media_quality({"message/*;permission=read"}, "message/external-body;access-type=x-custom;permission=read-write"), 0);
+    EXPECT_EQ(media_quality({"message/*;mode=ascii"}, "message/external-body;access-type=x-custom"), 0);
+    EXPECT_EQ(media_quality({"message/*;mode=ascii"}, "message/external-body"), 0);
+    EXPECT_EQ(media_quality({"message/*;permission=read;PERMISSION=read"}, ftp), 0);
+}
+
 TEST(Ruvia, external_body_requires_the_locator_for_its_access_type) {
     for (const auto value : {"message/external-body;access-type=ftp;name=x", "message/external-body;access-type=anon-ftp;site=example.org", R"(message/external-body;access-type="T\FTP";site="";name=x)", "message/external-body;access-type=local-file", "message/external-body;access-type=mail-server;subject=x", "message/external-body;access-type=url"}) {
         EXPECT_FALSE(is_valid_http_request_application_field("Content-Type", value)) << value;

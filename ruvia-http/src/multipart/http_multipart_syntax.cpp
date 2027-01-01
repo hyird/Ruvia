@@ -311,26 +311,28 @@ struct fragment_number final {
     return {value.data(), value.size(), false};
 }
 
-[[nodiscard]] bool valid_ftp_mode(message_parameter::cursor mode) noexcept {
-    if (mode.equals_lowercase("ascii") || mode.equals_lowercase("ebcdic") || mode.equals_lowercase("image")) {
-        return true;
-    }
-    if (!mode.consume_lowercase("local")) {
-        return false;
-    }
-    // LOCALn is a decimal spelling, not a machine-sized integer.
-    int ch = mode.next();
+// SIZE and the suffix of LOCALn need digits, not a machine-sized integer.
+[[nodiscard]] bool decimal_digits(message_parameter::cursor input) noexcept {
+    int ch = input.next();
     do {
         if (ch < '0' || ch > '9') {
             return false;
         }
-        ch = mode.next();
+        ch = input.next();
     } while (ch != -1);
     return true;
 }
 
+[[nodiscard]] bool valid_ftp_mode(message_parameter::cursor mode) noexcept {
+    return mode.equals_lowercase("ascii") || mode.equals_lowercase("ebcdic") || mode.equals_lowercase("image") ||
+        (mode.consume_lowercase("local") && decimal_digits(mode));
+}
+
 // RFC 2046 §§5.2.3.1–5 and RFC 2017 §3. Only FTP and TFTP define MODE here.
-[[nodiscard]] std::optional<external_body_requirements> external_body_parameters(message_parameter::cursor access, message_parameter::cursor permission, message_parameter::cursor mode) noexcept {
+[[nodiscard]] std::optional<external_body_requirements> external_body_parameters(message_parameter::cursor access, message_parameter::cursor permission, message_parameter::cursor mode, message_parameter::cursor size) noexcept {
+    if (!size.rest_.empty() && !decimal_digits(size)) {
+        return std::nullopt;
+    }
     if (!permission.rest_.empty() && !permission.equals_lowercase("read") && !permission.equals_lowercase("read-write")) {
         return std::nullopt;
     }
@@ -375,11 +377,12 @@ struct fragment_number final {
     // Access-Type can follow its dependent parameters or span MIME sections.
     std::optional<external_body_requirements> keys;
     {
-        message_parameter access, permission, mode;
-        if (!collect({{"access-type", access}, {"permission", permission}, {"mode", mode}}) || !access.complete() || permission.has_gap() || mode.has_gap()) {
+        message_parameter access, permission, mode, size;
+        if (!collect({{"access-type", access}, {"permission", permission}, {"mode", mode}, {"size", size}}) ||
+            !access.complete() || permission.has_gap() || mode.has_gap() || size.has_gap()) {
             return false;
         }
-        keys = external_body_parameters(access.begin_value(), permission.begin_value(), mode.begin_value());
+        keys = external_body_parameters(access.begin_value(), permission.begin_value(), mode.begin_value(), size.begin_value());
     }
     if (!keys || keys->primary_.empty()) {
         return keys.has_value();
@@ -486,11 +489,13 @@ struct fragment_number final {
 
 }  // namespace
 
-std::optional<external_body_requirements> http_external_body_requirements(std::string_view access_type, std::string_view permission, std::string_view mode) noexcept {
+std::optional<external_body_requirements> http_external_body_requirements(std::string_view access_type, std::string_view permission, std::string_view mode, std::string_view size) noexcept {
     const auto access = http_parameter_section(access_type);
     const auto rights = http_parameter_section(permission);
     const auto transfer = http_parameter_section(mode);
-    return external_body_parameters({std::span(&access, 1)}, {std::span(&rights, permission.empty() ? 0U : 1U)}, {std::span(&transfer, mode.empty() ? 0U : 1U)});
+    const auto octets = http_parameter_section(size);
+    return external_body_parameters({std::span(&access, 1)}, {std::span(&rights, permission.empty() ? 0U : 1U)},
+        {std::span(&transfer, mode.empty() ? 0U : 1U)}, {std::span(&octets, size.empty() ? 0U : 1U)});
 }
 
 bool valid_http_fragment_numbers(std::string_view number, std::string_view total) noexcept {

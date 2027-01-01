@@ -140,7 +140,8 @@ struct http_media_type_parameters final {
     }
 
     // Even an empty quoted value includes its quotes. Only a miss is empty.
-    [[nodiscard]] std::string_view next_value(std::string_view name, std::uint8_t& link) const noexcept {
+    [[nodiscard]] std::string_view value_for(std::string_view name) const noexcept {
+        auto link = heads_[bucket(name)];
         while (link != 0) {
             const auto index = link - 1U;
             link = storage_->previous_[index];
@@ -215,8 +216,7 @@ struct http_media_type_parameters final {
                 return false;
             }
             auto& head = heads_[bucket(name)];
-            auto link = head;
-            if (!next_value(name, link).empty() && !http_media_parameter_can_repeat(name, parts)) {
+            if (head != 0 && !http_media_parameter_can_repeat(name, parts) && !value_for(name).empty()) {
                 return false;
             }
             storage_->values_[index] = {name.data(), name.size() + 1 + parameter_value.size()};
@@ -247,12 +247,26 @@ struct http_media_type_parameters final {
                 return http_media_parameter_value_equals(is_value(parameter_value, "flowed") ? "flowed" : "fixed", value, true);
             }
             if (http_ascii_equals_ignore_case(name, "delsp")) {
-                auto format = heads_[bucket("format")];
-                return is_value(next_value("format", format), "flowed") &&
+                return is_value(value_for("format"), "flowed") &&
                     http_media_parameter_value_equals(is_value(parameter_value, "yes") ? "yes" : "no", value, true);
             }
             if (charset && parameter_value.empty()) {
                 parameter_value = "US-ASCII";  // RFC 6657 §4.
+            }
+        } else if (parameter_value.empty() && parts.equals("message", "external-body")) {
+            // RFC 2046 §§5.2.3.1–3: permission applies to every access type.
+            if (http_ascii_equals_ignore_case(name, "permission")) {
+                parameter_value = "read";
+            } else if (http_ascii_equals_ignore_case(name, "mode")) {
+                const auto access = value_for("access-type");
+                if (access.empty()) {
+                    return false;
+                }
+                if (http_media_parameter_value_equals(access, "tftp", true)) {
+                    parameter_value = "netascii";
+                } else if (http_media_parameter_value_equals(access, "ftp", true) || http_media_parameter_value_equals(access, "anon-ftp", true)) {
+                    parameter_value = "ascii";
+                }
             }
         } else if (charset && parameter_value.empty() && (parts.equals("text", "calendar") || parts.equals("text", "csv") || parts.equals("text", "vcard"))) {
             parameter_value = "UTF-8";  // RFC 5545 §3.1.4, RFC 7111 §5.1 and RFC 6350 §3.1.
@@ -854,9 +868,12 @@ bool media_offer::constrain(std::string_view name, std::string_view value, bool 
         if (open || !parameters_.contains(name, value, parts_, slots)) {
             return false;
         }
-        // Only charset, format and delsp can match without an explicit slot.
-        const auto bit = http_ascii_equals_ignore_case(name, "charset") ? 1U : http_ascii_equals_ignore_case(name, "format") ? implicit_format
-                                                                                                                             : 4U;
+        // Implicit parameters have no offer slot to mark across field lines.
+        const auto bit = http_ascii_equals_ignore_case(name, "charset") ? 1U
+            : http_ascii_equals_ignore_case(name, "format")             ? implicit_format
+            : http_ascii_equals_ignore_case(name, "delsp")              ? 4U
+            : http_ascii_equals_ignore_case(name, "permission")         ? 8U
+                                                                        : 16U;
         if ((state.defaults_ & bit) != 0) {
             return false;
         }
@@ -1014,22 +1031,18 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
     if (!partial && !http_ascii_equals_ignore_case(parts.subtype_, "external-body")) {
         return true;
     }
-    const auto value_for = [&parameters](std::string_view name) noexcept {
-        auto link = parameters.heads_[parameters.bucket(name)];
-        return parameters.next_value(name, link);
-    };
     const auto nonempty = [](std::string_view value) noexcept {
         return !value.empty() && value != "\"\"";
     };
     if (partial) {
-        return nonempty(value_for("id")) && valid_http_fragment_numbers(value_for("number"), value_for("total"));
+        return nonempty(parameters.value_for("id")) && valid_http_fragment_numbers(parameters.value_for("number"), parameters.value_for("total"));
     }
-    const auto access = value_for("access-type");
+    const auto access = parameters.value_for("access-type");
     if (!nonempty(access)) {
         return false;
     }
-    const auto keys = http_external_body_requirements(access, value_for("permission"), value_for("mode"));
-    return keys && (keys->primary_.empty() || nonempty(value_for(keys->primary_))) && (keys->secondary_.empty() || nonempty(value_for(keys->secondary_)));
+    const auto keys = http_external_body_requirements(access, parameters.value_for("permission"), parameters.value_for("mode"), parameters.value_for("size"));
+    return keys && (keys->primary_.empty() || nonempty(parameters.value_for(keys->primary_))) && (keys->secondary_.empty() || nonempty(parameters.value_for(keys->secondary_)));
 }
 
 // RFC 10008 §3: the SF item contains only the media range; its

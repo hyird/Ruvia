@@ -36,7 +36,7 @@ struct external_body_requirements final {
     std::string_view secondary_{};
 };
 
-[[nodiscard]] std::optional<external_body_requirements> http_external_body_requirements(std::string_view access_type, std::string_view permission, std::string_view mode) noexcept;
+[[nodiscard]] std::optional<external_body_requirements> http_external_body_requirements(std::string_view access_type, std::string_view permission, std::string_view mode, std::string_view size) noexcept;
 
 enum class mime_transfer_encoding : std::uint8_t {
     seven_bit,

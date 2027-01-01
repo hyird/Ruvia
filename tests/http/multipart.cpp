@@ -429,6 +429,9 @@ TEST(Ruvia, multipart_message_parts_require_their_mime_parameters) {
              "message/external-body; mode*=us-ascii''%49mage; access-type=tftp; site=example.org; name=x",
              "message/external-body; permission*0=read; permission*2=-write; access-type=local-file; name=x",
              "message/external-body; permission*=us-ascii''%77rite; access-type=x-custom",
+             "message/external-body; size*0=1; size*2=2; access-type=x-custom",
+             "message/external-body; size*0=1; size*1*=%41; access-type=x-custom",
+             "message/external-body; size*=us-ascii''; access-type=x-custom",
              "message/external-body; server*1=x; access-type=mail-server", "message/external-body; access-type=local-file; name*=utf-8''"
          }) {
         SCOPED_TRACE(type);
@@ -439,14 +442,14 @@ TEST(Ruvia, multipart_message_parts_require_their_mime_parameters) {
         "--b\r\nContent-Disposition: form-data; name=fragment\r\nContent-Type: Message/Partial; ID*1=end;\r\n NUMBER=1; id*0=start\r\n\r\nfirst\r\n"
         "--b\r\nContent-Disposition: form-data; name=last\r\nContent-Type: message/partial; id=x; total=12; number=\"01\\2\"\r\n\r\nlast\r\n"
         "--b\r\nContent-Disposition: form-data; name=split\r\nContent-Type: message/partial; id*=utf-8''ab%40c; number*1*=2; total*=us-ascii''%31%32; number*0=1\r\n\r\nsplit\r\n"
-        "--b\r\nContent-Disposition: form-data; name=external\r\nContent-Type: message/external-body; Access-Type=local-file; name=x\r\n\r\nContent-ID: <x@example.test>\r\n\r\n"
+        "--b\r\nContent-Disposition: form-data; name=external\r\nContent-Type: message/external-body; Access-Type=local-file; name=x; size*1*=%32; size*0=1\r\n\r\nContent-ID: <x@example.test>\r\n\r\n"
         "--b\r\nContent-Disposition: form-data; name=ftp\r\nContent-Type: message/external-body; site=example.org; name*1=b; name*0=a; mode*1*=%38; mode*0=LOCAL; permission*=us-ascii''read%2Dwrite; access-type*=us-ascii''%46tp\r\n\r\nfile\r\n"
         "--b\r\nContent-Disposition: form-data; name=opaque\r\nContent-Type: message/partial\r\nContent-Transfer-Encoding: x-pack\r\n\r\nbytes\r\n--b--\r\n";
     constexpr std::array parts{
         expected_part{"fragment", "first", std::nullopt, "Message/Partial; ID*1=end; NUMBER=1; id*0=start"},
         expected_part{"last", "last", std::nullopt, "message/partial; id=x; total=12; number=\"01\\2\""},
         expected_part{"split", "split", std::nullopt, "message/partial; id*=utf-8''ab%40c; number*1*=2; total*=us-ascii''%31%32; number*0=1"},
-        expected_part{"external", "Content-ID: <x@example.test>\r\n", std::nullopt, "message/external-body; Access-Type=local-file; name=x"},
+        expected_part{"external", "Content-ID: <x@example.test>\r\n", std::nullopt, "message/external-body; Access-Type=local-file; name=x; size*1*=%32; size*0=1"},
         expected_part{"ftp", "file", std::nullopt, "message/external-body; site=example.org; name*1=b; name*0=a; mode*1*=%38; mode*0=LOCAL; permission*=us-ascii''read%2Dwrite; access-type*=us-ascii''%46tp"},
         expected_part{"opaque", "bytes", std::nullopt, "application/octet-stream"}
     };
