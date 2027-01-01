@@ -27,6 +27,15 @@
 #include "uri/http_uri_syntax.h"
 
 namespace ruvia {
+namespace {
+
+// RFC 9000 §§16, 19.4–5: unknown application errors are valid, but
+// transport feedback must still describe a representable QUIC varint.
+[[nodiscard]] bool valid_stream_error(std::optional<http3_error_code> error) noexcept {
+    return !error || static_cast<std::uint64_t>(*error) <= quic_varint_max;
+}
+
+}  // namespace
 
 std::size_t http3_stream_output::byte_size() const noexcept {
     std::size_t total = 0;
@@ -794,9 +803,12 @@ void http3_connection::impl::retire_stream(std::int64_t stream_id) noexcept {
     });
 }
 http3_transport_status http3_connection::close_stream(http_stream_id stream_id, std::optional<http3_error_code> receive_error, std::optional<http3_error_code> send_error) {
-    const auto native_id = impl_->transport_stream_id(stream_id, {});
+    const auto native_id = impl_->transport_stream_id(stream_id, {.read_ = receive_error.has_value(), .write_ = send_error.has_value()});
     if (!native_id) {
         return native_id.error();
+    }
+    if (!valid_stream_error(receive_error) || !valid_stream_error(send_error)) {
+        return http3_transport_status::invalid_state;
     }
     if (!impl_->accept_peer_stream(*native_id)) {
         return http3_transport_status::protocol_error;
@@ -969,6 +981,9 @@ http3_transport_status http3_connection::shutdown_stream_read(http_stream_id str
     if (!native_id) {
         return native_id.error();
     }
+    if (!valid_stream_error(peer_error)) {
+        return http3_transport_status::invalid_state;
+    }
     if ((*native_id & 2) != 0) {
         // Its receive half is the entire stream. Let nghttp3 distinguish
         // recognized critical streams from ignored unidirectional streams.
@@ -983,6 +998,9 @@ http3_transport_status http3_connection::shutdown_stream_write(http_stream_id st
     const auto native_id = impl_->transport_stream_id(stream_id, {.write_ = true});
     if (!native_id) {
         return native_id.error();
+    }
+    if (!valid_stream_error(peer_error)) {
+        return http3_transport_status::invalid_state;
     }
     if ((*native_id & 2) != 0 && impl_->unidirectional_unacked(*native_id) != nullptr) {
         return impl_->fail(NGHTTP3_ERR_H3_CLOSED_CRITICAL_STREAM).status_;

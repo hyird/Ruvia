@@ -703,6 +703,19 @@ TEST(RuviaHttpPublicApi, rewritten_cache_control_preserves_received_policy_in_se
     EXPECT_EQ(value, R"(Private="Set-Cookie", no-cache="ETag", s-maxage=120, stale-if-error=45, stale-while-revalidate=30, ext="private=X, s-maxage=5", max-age=60)");
 }
 
+TEST(RuviaHttpPublicApi, cache_rewrite_rejects_unsendable_policy_before_replacing_headers) {
+    for (const auto value : {R"(public, ext="unfinished)", "s-maxage=invalid", "ext=bad value"}) {
+        EXPECT_THROW((void)ruvia::rewrite_http_cache_control_max_age(value, 60), std::invalid_argument) << value;
+    }
+    std::vector<http_header> fields{{"Cache-Control", R"(private, ext="start)"}, {"Expires", kOriginDate}, {"Cache-Control", "max-age=900"}};
+    EXPECT_THROW((void)ruvia::rewrite_http_cache_control_max_age(fields, std::nullopt), std::invalid_argument);
+    EXPECT_THROW(ruvia::rewrite_http_response_cache_max_age(fields, 60), std::invalid_argument);
+    ASSERT_EQ(fields.size(), 3U);
+    EXPECT_EQ(fields[0].value(), R"(private, ext="start)");
+    EXPECT_EQ(fields[1].value(), kOriginDate);
+    EXPECT_EQ(fields[2].value(), "max-age=900");
+}
+
 TEST(RuviaHttpPublicApi, cache_rewrite_removes_empty_qualified_list_members_across_lines) {
     const std::array received{http_header_view{"Cache-Control", R"(private=", Set-Cookie, ,)"}, http_header_view{"Cache-Control", R"(X-\Key,", no-cache="ETag\, , X-Refresh", max-age=5)"}};
     http_response cached;

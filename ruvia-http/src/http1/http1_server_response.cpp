@@ -52,27 +52,13 @@ inline constexpr std::string_view content_length_name = "Content-Length";
     return !response.has_body() && !response_has_known_header(response, response_header_content_length | response_header_transfer_encoding | response_header_trailer);
 }
 
-// RFC 9110 §7.8: a 101 selects an ordered stack. Compare protocols rather
-// than field lines, so regrouping, OWS and protocol-name case do not matter.
 struct emitted_upgrade final {
     http_upgrade_protocols protocols_;
     http1_upgrade_kinds selection_;
-    // A match must exhaust the prepared list. Disengaged means no
-    // negotiated stack or a mismatch, not a successful empty remainder.
-    std::optional<std::string_view> remaining_;
 
     [[nodiscard]] bool accept(std::string_view value) noexcept {
         return protocols_.parse_field(value, http_field_list_role::sender, [this](const http_upgrade_protocol& protocol) noexcept {
             selection_.observe(protocol);
-            if (remaining_) {
-                const auto comma = remaining_->find(',');
-                http_upgrade_protocol expected;
-                if (!http_parse_upgrade_protocol(http_trim_ows(remaining_->substr(0, comma)), expected) || !http_upgrade_protocol_equals(protocol, expected)) {
-                    remaining_.reset();
-                } else {
-                    remaining_->remove_prefix(comma == std::string_view::npos ? remaining_->size() : comma + 1);
-                }
-            }
             return true;
         }) == http_field_list_parse_status::ok;
     }
@@ -641,7 +627,7 @@ tl::expected<http1_upgrade_response_head, http_response_head_error> prepare_http
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     // RFC 9110 §7.8: the server switches only to protocols the client offered.
-    std::string selected_protocols;
+    std::string_view offered_protocol;
     detail::http1_upgrade_kinds selection;
     const bool needs_upgrade_header = !http1_control.upgrade_protocols().has_field();
     if (!needs_upgrade_header) {
@@ -657,20 +643,14 @@ tl::expected<http1_upgrade_response_head, http_response_head_error> prepare_http
             if (!budget.add_field(header.name(), header.value()) || http_upgrade_protocols{}.parse_field(header.value(), http_field_list_role::sender, offered) != http_field_list_parse_status::ok) {
                 return tl::unexpected(http_response_head_error::invalid_message);
             }
-            if (!selected_protocols.empty()) {
-                selected_protocols.push_back(',');
-            }
-            selected_protocols.append(header.value());
         }
     } else {
-        std::string_view offered_protocol;
         visit_offered_upgrade_protocols(request, [&offered_protocol, &selection](const http_upgrade_protocol& protocol) noexcept {
             selection.observe(protocol);
             const auto end = protocol.version_.empty() ? protocol.name_.data() + protocol.name_.size() : protocol.version_.data() + protocol.version_.size();
             offered_protocol = std::string_view(protocol.name_.data(), static_cast<std::size_t>(end - protocol.name_.data()));
             return false;
         });
-        selected_protocols = offered_protocol;
     }
     const auto masque_protocol = selection.masque_;
     if (!masque_protocol.empty() && !detail::valid_http1_masque_request(request, masque_protocol)) {
@@ -687,7 +667,7 @@ tl::expected<http1_upgrade_response_head, http_response_head_error> prepare_http
     const bool needs_capsule = !masque_protocol.empty() && !response.header("Capsule-Protocol");
     auto staged = response.headers().clone(static_cast<std::size_t>(needs_upgrade_header) + static_cast<std::size_t>(needs_connection_upgrade) + static_cast<std::size_t>(needs_capsule));
     if (needs_upgrade_header) {
-        staged.header("Upgrade", selected_protocols);
+        staged.header("Upgrade", offered_protocol);
     }
     if (needs_connection_upgrade) {
         if (http1_control.connection_options().has_field()) {

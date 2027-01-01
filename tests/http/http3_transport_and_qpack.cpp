@@ -404,6 +404,8 @@ TEST(Ruvia, http3_unidirectional_feedback_requires_the_corresponding_stream_half
         EXPECT_FALSE(result.error_code_);
         EXPECT_EQ(connection.shutdown_stream_read(local, error), invalid);
         EXPECT_EQ(connection.shutdown_stream_write(peer, error), invalid);
+        EXPECT_EQ(connection.close_stream(local, error, std::nullopt), invalid);
+        EXPECT_EQ(connection.close_stream(peer, std::nullopt, error), invalid);
         EXPECT_EQ(connection.block_stream(peer), invalid);
         EXPECT_EQ(connection.unblock_stream(peer), invalid);
         EXPECT_EQ(connection.acknowledge_output(peer, 1), invalid);
@@ -414,6 +416,25 @@ TEST(Ruvia, http3_unidirectional_feedback_requires_the_corresponding_stream_half
     ASSERT_TRUE(peers.exchange_settings());
     EXPECT_TRUE(peers.client_.peer_settings());
     EXPECT_TRUE(peers.server_.peer_settings());
+}
+
+TEST(Ruvia, http3_transport_errors_must_fit_a_quic_varint_before_retirement) {
+    http3_peers peers;
+    http3_event_log log;
+    ASSERT_TRUE(peers.send_request(0, get_request_head, false, log));
+    auto& server = peers.server_;
+    constexpr auto invalid = ruvia::http3_transport_status::invalid_state;
+    constexpr auto overflow = static_cast<ruvia::http3_error_code>(std::uint64_t{1} << 62);
+    constexpr auto largest = static_cast<ruvia::http3_error_code>((std::uint64_t{1} << 62) - 1);
+    EXPECT_EQ(server.shutdown_stream_read(0, overflow), invalid);
+    EXPECT_EQ(server.shutdown_stream_write(0, overflow), invalid);
+    EXPECT_EQ(server.close_stream(0, overflow, std::nullopt), invalid);
+    EXPECT_EQ(server.close_stream(0, std::nullopt, overflow), invalid);
+    EXPECT_FALSE(server.next_event());
+    ASSERT_EQ(server.shutdown_stream_read(0, largest), ruvia::http3_transport_status::accepted);
+    drain_events(server, log);
+    ASSERT_EQ(log.transport_actions_.size(), 1U);
+    EXPECT_EQ(log.transport_actions_.front().received_error(), largest);
 }
 
 TEST(Ruvia, http3_critical_stream_termination_and_transport_feedback) {

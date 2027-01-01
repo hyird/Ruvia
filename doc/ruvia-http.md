@@ -5809,6 +5809,7 @@ void rewrite_http_response_cache_max_age(editable_http_headers response_headers,
 ```
 
 - **浏览器 TTL**：有值时替换 `max-age`，`nullopt` 时移除，不改变其他指令的含义。重新生成时将带引号的秒数改为十进制，给 `private` 和 `no-cache` 的单字段参数补引号，并去掉 `immutable` 和 `no-store` 的冗余参数。
+- **改写失败**：合并各行并规范化后，若保留的指令仍不符合响应发送语法（例如扩展参数的引号未闭合），改写函数抛出 `std::invalid_argument`，原 `Cache-Control` 和 `Expires` 均不变。
 - **304 重验证**：比较 `Content-Encoding` 时跳过表示未编码的 `identity`，其余编码的顺序仍须一致。
 - **响应改写**：合并全部 `Cache-Control` 行；移除 `private`、`no-cache` 字段名列表中的空项，列表畸形时按无限定指令处理。接收和改写时，`private`、`no-cache`、`no-store` 在 `=` 前有空格或制表符时仍按无限定指令生效，不据此放宽新鲜度限制。设置 TTL 时移除 `Expires`，只删除 `max-age` 时保留 `Expires`。写入失败保持原样。
 
@@ -7480,6 +7481,7 @@ public:
 |---|---|
 | 构造函数 | 绑定分帧与配置。分帧中的编码不是传输编码时抛 `std::invalid_argument`；编解码器无法启动时抛 `http_content_codec_error`（见 [`"ruvia/http_content_codec.h"`](#api-http-content-codec-h)）。不可复制、不可移动。 |
 | `decode(available, scratch, max_output_bytes)` | 推进一步。输出在分帧不含传输编码时借用 `available`，否则借用 `scratch`；须在改变任一存储或进行下一次调用前消费输出。仅在活动状态解码传输编码时要求 `scratch` 非空，否则抛 `std::invalid_argument`；重放终态不需要暂存区。`max_output_bytes` 必须为正（为 0 抛 `std::invalid_argument`），每步最多发布这么多字节。调用方从 `available` 中精确删除 `consumed_bytes()`。`finish_input()` 之后的 `decode()` 沿用同一 EOF 状态：可以排出已缓冲的输入/输出，但缺失的正文字节报告 `incomplete_body` 而不是请求更多输入。 |
+| 传输解码缓冲区 | `decode()` 和 `finish_input()` 实际可写的 `scratch` 前缀不得与整个 `available` 重叠，包括下一条消息。重叠时抛 `std::invalid_argument`，不提交 EOF 或分块进度，可更换缓冲区重试。 |
 | `finish_input(...)` | 声明 EOF（单调，不可撤销）并提供剩余缓冲字节；之后的调用可以排出解码器输出，但不会再请求网络输入。`close_delimited` 无编码时 EOF 即正常结束；`known_length` 与 `chunked` 在分帧结束前遇到 EOF 报告 `incomplete_body`。 |
 | 删除的 `decode` / `finish_input` 重载 | `&& = delete` 拒绝临时或 `std::move` 后的解码器，避免结果中的 Trailer 视图借用即将销毁的 owner；`&` 上的输入删除重载拒绝任何元素为 `char` 的右值临时拥有型连续容器（`std::string`、`std::vector<char>`、`std::array<char, N>`），避免正文输出借用临时输入。两类限制互不替代。 |
 | `discard_content()` | 自此起，分帧界定的内容被消费但不做传输解码、也不发布：单步只报告 need-input、Trailer、结束或分帧失败。用于接收方不得使用（`205` 响应，RFC 9110 §15.3.6）或不再需要（未读请求体）而连接仍可复用的内容。 |
@@ -9424,7 +9426,7 @@ DATA 提交（双角色）：
 控制帧与通告：
 
 - `submit_origin_advertisement(origins)` / `submit_alternative_service_advertisement(stream_id, origin, field_value)`：以 `nghttp2` 扩展帧发送 ORIGIN / ALTSVC（`origins` 为单次调用内同步消费的 `argument_list<std::string_view>`）；载荷上限为对端 `SETTINGS_MAX_FRAME_SIZE` 与 16384 字节中的较小者，超出上限或通告不符合[编码规则](#api-http-connection-advertisement-h)时返回 `invalid_message`。
-- **排空中的 ALTSVC**：收到对端正常 GOAWAY 后，服务端仍可在未关闭的普通请求流上发送流级通告（RFC 7838 §4、RFC 9113 §6.8）；连接级通告仍不再接纳。
+- **流级 ALTSVC**：服务端只能在响应 `END_STREAM` 前发送，即使客户端仍在上传。客户端在接收半边已关闭的流上收到有效流级通告时，按 `STREAM_CLOSED` 重置该流（RFC 9113 §5.1）。收到对端正常 GOAWAY 后，服务端仍可在满足上述条件的普通请求流上发送流级通告，不再接纳连接级通告（RFC 7838 §4、RFC 9113 §6.8）。
 - `submit_priority_update(stream_id, fields)`：仅客户端。Ruvia 等到首个服务端 SETTINGS 确认 `SETTINGS_NO_RFC7540_PRIORITIES=1` 才发送更新；未收到、缺项或值为零时返回 `peer_capability_unavailable`，不占用空闲流额度。响应已结束、流已复位或流号已跳过时返回 `closed`。可以更新空闲请求流或已预约的推送流，但不能指定空闲推送流。
   - 已指定优先级的空闲请求流与活跃请求流合计不得超过对端并发上限；重复更新同一流不重复计数。额度已满时，新请求可跳过较低的空闲流号，打开已指定优先级的流。超额更新不发帧并返回 `peer_stream_limit_reached`；服务端收到超额更新、目标为零或指向空闲推送流的更新，报 `PROTOCOL_ERROR` 连接错误（RFC 9218 §§2.1、7.1）。
 - `submit_reset(stream_id, error)`：复位流。不归还连接发送额度，也不重新打开其他流的发送窗口；复位关联请求会取消其上仍在进行的 PUSH_PROMISE 字段块（承诺流以 CANCEL 复位，不发布事件）。`nghttp2` 已不再跟踪的流（不保留已关闭流历史，RFC 9113 §5.1）返回 `closed`。双方 END_STREAM 已关闭流后，只接受针对畸形消息的 `PROTOCOL_ERROR`，仅在本地退役该流、不发送帧。
@@ -10072,6 +10074,8 @@ public:
 | `shutdown_stream_write(id, peer_error)` | 报告本地发送半边终止，带码时发布 `peer` 来源的 STOP_SENDING 通知；其余规则同上。两个 `shutdown_stream_*` 都不发送 QUIC 帧，也不关闭相反半边；最终退役仍须调用 `close_stream()`。连接错误后返回 `closed`。 |
 | `set_max_client_streams_bidi(max_streams)` | 仅服务端：QUIC 授予的客户端双向流累计绝对上限（不是增量或并发流数），只增不减。独立编解码器以 `max_concurrent_streams_` 为初值；QUIC 驱动使用传输层的初始额度和后续 `MAX_STREAMS`。客户端调用无效果（RFC 9000 §§4.6、19.11）。 |
 | `close_stream(id, receive_error, send_error)` | QUIC 流最终退役时调用一次，分别报告接收、发送半边的应用错误码（如有）。正常 FIN+FIN 不发布关闭事件；已收齐但仍被 QPACK 阻塞的响应在解阻后交付。若此时首次报告接收重置，即使已收到 FIN 也取消未完成的字段节，之后解阻不再交付响应（[RFC 9204 §2.2.2.2](https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.2.2)）。异常退役通常发布 `http3_event::stream_closed_type`；客户端尚未收到任何响应头时，首次报告的 `H3_REQUEST_REJECTED` 改为发布 `http_stream_request_unprocessed_event`。 |
+
+`shutdown_stream_read()`、`shutdown_stream_write()`、`close_stream()` 的应用错误码须在 QUIC 62 位整数范围内，允许未知码。`close_stream()` 对本地发起的单向流只能报告发送错误，对对端发起的单向流只能报告接收错误。错误码越界或向不存在的半边报告错误时返回 `invalid_state`，不退役流。
 
 服务端编解码器按客户端双向请求流执行 [Rapid Reset 预算](#api-http-protocol-h)。对端首次 RESET_STREAM 或 STOP_SENDING 计一次，包括尚未解码请求头、仅在退役时报告接收方向复位的流。另一方向的中止及对本地取消的回显不重复计数。请求正常结束且 QUIC 通过 `commit_output()` 完整接受响应 FIN 后，才抵消一次已有复位；不以处理函数返回、提交响应头或收到 ACK 为准。超限的调用立即返回 `protocol_error`，`connection_error()` 为 `excessive_load`，QUIC 据此发送 CONNECTION_CLOSE。
 
@@ -11493,7 +11497,7 @@ inline void consume_websocket_read_frame(http_io_buffer& buffer, std::size_t& pe
 | `websocket_protocol_failure`、`websocket_protocol_failure_close_code(failure)` | 线上帧违规值枚举（`protocol_error = 1002`、`invalid_payload_data = 1007`、`message_too_large = 1009`）及底层 `std::uint16_t` Close 状态码提取函数 |
 | `websocket_frame_kind`、`is_websocket_control_frame_kind(kind)` | 含 `continuation = 0x0` 的原始线上帧类型；`is_websocket_control_frame_kind` 对 `>= 0x8`（`close` / `ping` / `pong`）返回 `true` |
 | `websocket_frame_masking`、`websocket_frame_read_options`、`websocket_frame_header_options` | 掩码方向（`unmasked` / `masked`）、读帧选项（`.permessage_deflate_ = false`、`.masking_ = unmasked`）与写帧头选项（`.final_ = true`、`.rsv1_ = false`、`.masking_ = unmasked`） |
-| `websocket_next_data_frame`、`next_data_frame_`、`prior_payload_bytes_` | 独立读帧默认 `any`。`first` 要求下一数据帧为文本或二进制首帧，`continuation` 要求为续帧；顺序错误读到前两字节即报 `1002`。续帧检查消息上限时计入此前的载荷字节（默认 0），超限报 `1009`。控制帧可穿插且不占消息额度（RFC 6455 §§5.4–5.5、10.4）。 |
+| `websocket_next_data_frame`、`next_data_frame_`、`prior_payload_bytes_` | 独立读帧默认 `any`。`first` 要求下一数据帧为文本或二进制首帧，`continuation` 要求为续帧；顺序错误读到前两字节即报 `1002`。续帧检查消息上限时计入此前的载荷字节（默认 0）。长度标记或已收到的扩展长度高位足以确定超限时即报 `1009`，无需等齐长度字节。控制帧可穿插且不占消息额度（RFC 6455 §§5.4–5.5、10.4）。 |
 | `websocket_frame_start`、`decode_websocket_frame_start(first, second, options)` | 校验前 2 字节的 FIN、RSV1/RSV2/RSV3、MASK 位、opcode 与长度标记。控制帧不得分片或使用 126/127 长度标记，Close 载荷不得恰为 1 字节（RFC 6455 §§5.5、5.5.1）。仅在 `options.permessage_deflate_` 开启且为非续帧数据帧 `text`/`binary` 时接纳 RSV1（RFC 7692 §6.1）。合法时返回只读 `websocket_frame_start`（无公开构造，提供 `kind()`、`final()`、`compressed()`），否则返回 `std::nullopt` |
 | `encode_websocket_frame_header(output, opcode_bits, payload_size, options)` | 写出 2 / 4 / 10 字节未含掩码键的帧头（续帧传 `opcode_bits = 0`）。空间不足、长度超过 63 位、非法 opcode、对续帧或控制帧设置 RSV1、控制帧分片或超过 125 字节、Close 载荷恰为 1 字节时返回 `0` 且不写入；若选择 `masked`，调用方随后追加 4 字节掩码键与已掩码载荷 |
 | `mask_websocket_payload(payload, mask_key)` | 从掩码偏移 0 起原地异或掩码/解掩码。支持任意对齐，键与载荷重叠时使用写入前的键。支持 SSE2/NEON；x64 在 CPU 和操作系统均支持时可对长帧使用 AVX2，不要求调用方启用 AVX2。 |

@@ -44,7 +44,7 @@ void install_http3_quic_server_crypto_callbacks(ngtcp2_callbacks& callbacks) noe
 void configure_http3_client_tls_context(ssl_ctx_st& context, const client_tls_config_storage& config);
 
 // Startup only, before `context` creates a session. Restricts the context to
-// TLS 1.3 (RFC 9001 §4.2) and ALPN "h3" (RFC 9114 §3.1; an offer without it
+// TLS 1.3 (RFC 9001 §4.2) and ALPN "h3" (RFC 9114 §3.2; an offer without it
 // fails the handshake, RFC 9001 §8.1), and binds every session ticket to the
 // resumption context derived from the connection by bind().
 // `early_data` admits 0-RTT and turns off OpenSSL's single-process

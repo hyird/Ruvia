@@ -239,18 +239,14 @@ namespace {
 }
 
 [[nodiscard]] bool consume_product(std::string_view& value) noexcept {
-    const auto name = http_token_prefix_size(value);
-    if (name == 0) {
+    if (take_http_token(value).empty()) {
         return false;
     }
-    value.remove_prefix(name);
     if (!value.starts_with('/')) {
         return true;
     }
     value.remove_prefix(1);
-    const auto version = http_token_prefix_size(value);
-    value.remove_prefix(version);
-    return version != 0;
+    return !take_http_token(value).empty();
 }
 
 // RFC 9110 §5.6.5. The field-byte check already excludes illegal controls.
@@ -359,20 +355,25 @@ namespace {
         if (!consume_product(value) || value.empty() || !is_http_ows_char(value.front())) {
             return false;
         }
-        value = http_trim_ows(value);
-        const auto by = value.substr(0, value.find_first_of(" \t,"));
-        // RFC 9110 §7.6.3: received-by = pseudonym [ ":" port ],
-        // where pseudonym is a token, not the broader URI host grammar.
-        const auto colon = by.find(':');
-        if (!is_valid_http_header_name(by.substr(0, colon)) || (colon != std::string_view::npos && by.find_first_not_of("0123456789", colon + 1) != std::string_view::npos)) {
+        skip_http_ows(value);
+        // RFC 9110 §7.6.3: received-by = pseudonym [ ":" port ].
+        if (take_http_token(value).empty()) {
             return false;
         }
-        value = http_trim_ows(value.substr(by.size()));
-        if (value.starts_with('(')) {
-            if (!consume_comment(value)) {
-                return false;
+        if (value.starts_with(':')) {
+            value.remove_prefix(1);
+            while (!value.empty() && is_decimal_digit(value.front())) {
+                value.remove_prefix(1);
             }
-            value = http_trim_ows(value);
+        }
+        if (!value.empty() && is_http_ows_char(value.front())) {
+            skip_http_ows(value);
+            if (value.starts_with('(')) {
+                if (!consume_comment(value)) {
+                    return false;
+                }
+                skip_http_ows(value);
+            }
         }
         if (value.empty()) {
             return true;
@@ -419,9 +420,7 @@ namespace {
         if (!is_http_ows_char(value.front())) {
             return false;
         }
-        do {
-            value.remove_prefix(1);
-        } while (!value.empty() && is_http_ows_char(value.front()));
+        skip_http_ows(value);
         if (!(value.starts_with('(') ? consume_comment(value) : consume_product(value))) {
             return false;
         }
@@ -768,20 +767,12 @@ http_etag_list_match_result http_parse_etag_list(std::string_view values, http_f
 }
 
 std::string_view http_auth_param_name(std::string_view member, http_field_list_role role) noexcept {
-    const auto size = http_token_prefix_size(member);
-    auto suffix = member.substr(size);
+    const auto name = take_http_token(member);
     // Only recipients strip BWS around '=' (RFC 9110 §§5.6.3, 11.2).
-    if (role == http_field_list_role::recipient) {
-        suffix = http_trim_ows(suffix);
-    }
-    if (size == 0 || !suffix.starts_with('=')) {
+    if (name.empty() || !consume_parameter_equals(member, role == http_field_list_role::recipient)) {
         return {};
     }
-    suffix.remove_prefix(1);
-    if (role == http_field_list_role::recipient) {
-        suffix = http_trim_ows(suffix);
-    }
-    return consume_http_list_parameter_value(suffix) && suffix.empty() ? member.substr(0, size) : std::string_view{};
+    return consume_http_list_parameter_value(member) && member.empty() ? name : std::string_view{};
 }
 
 bool is_valid_http_origin_field_value(std::string_view value, http_field_list_role role) noexcept {

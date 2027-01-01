@@ -148,38 +148,27 @@ websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer, std
     if (!frame_start) {
         return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
     }
-    if (length == 126) {
-        if (available < header_size + 2) {
-            return {0, websocket_frame_need_input{}};
-        }
-        length = detail::read_websocket_uint16(raw.subspan(header_size, 2));
-        if (length < 126) {
-            return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
-        }
-        header_size += 2;
-    } else if (length == 127) {
-        // RFC 6455 §5.2: this is a 63-bit length, even before the remaining
-        // seven octets arrive.
-        if (available > header_size && (raw[header_size] & std::byte{0x80}) != std::byte{}) {
-            return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
-        }
-        // Six leading zero octets already prove that a 16-bit length
-        // would suffice, regardless of the last two octets (§5.2).
-        if (available < header_size + 6) {
-            return {0, websocket_frame_need_input{}};
-        }
+    if (length >= 126) {
+        // RFC 6455 §§5.2, 10.4: zero-fill missing low octets to bound the
+        // payload before asking for more input. A minimal encoding also
+        // imposes a lower bound even when only the marker has arrived.
+        const bool wide = length == 127;
+        const auto minimum = wide ? 65536U : 126U;
+        header_size += wide ? 8U : 2U;
         length = 0;
-        for (const auto byte : raw.subspan(header_size, 6)) {
-            length = (length << 8) | std::to_integer<unsigned int>(byte);
+        for (std::size_t i = 2; i < header_size && i < available; ++i) {
+            length |= std::to_integer<std::uint64_t>(raw[i]) << (8 * (header_size - i - 1));
         }
-        if (length == 0) {
+        if (length >> 63) {
             return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
         }
-        if (available < header_size + 8) {
-            return {0, websocket_frame_need_input{}};
+        if (length < minimum) {
+            // Six leading zero octets already rule out a 64-bit encoding.
+            if (available >= (wide ? header_size - 2 : header_size)) {
+                return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
+            }
+            length = minimum;
         }
-        length = (length << 16) | detail::read_websocket_uint16(raw.subspan(header_size + 6, 2));
-        header_size += 8;
     }
     // A continuation has only the remaining message budget. Interleaved
     // control frames have their own 125-byte limit (RFC 6455 §§5.4–5.5).
@@ -189,6 +178,9 @@ websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer, std
         if (prior > limit || length > limit - prior) {
             return {0, websocket_frame_read_failure(websocket_protocol_failure::message_too_large)};
         }
+    }
+    if (available < header_size) {
+        return {0, websocket_frame_need_input{}};
     }
     const auto mask_bytes = masked ? std::size_t{4} : std::size_t{0};
     // header_size is at most 10, so only the payload length can overflow.

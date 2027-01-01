@@ -49,6 +49,7 @@
 #include "ruvia/websocket.h"
 #include "ruvia/worker_pool.h"
 #include "ruvia/worker_signal.h"
+#include "ruvia/worker_timer.h"
 #include "transport/quic/http3_quic_connection.h"
 #include "transport/quic/http3_quic_tls.h"
 #include "transport/quic/quic_connection_id.h"
@@ -854,6 +855,7 @@ TEST(Ruvia, http3_quic_datagram_frame_and_path_limits_before_fin) {
 struct quic_peer_state final {
     bool started_{};
     bool defer_output_{};
+    std::optional<std::uint64_t> transport_error_;
 };
 
 // One real QUIC session with selectable transport limits and SETTINGS.
@@ -884,6 +886,7 @@ ruvia::task<void> serve_quic_peer(asio::ip::udp::socket& socket, SSL_CTX& contex
         }
         const auto input = connection->receive_datagram(path, NGTCP2_ECN_NOT_ECT, bytes, now);
         if (input.status_ == ruvia::http3_quic_status::closed) {
+            state.transport_error_ = input.transport_error_code_;
             co_return;
         }
         EXPECT_EQ(input.status_, ruvia::http3_quic_status::accepted);
@@ -916,6 +919,50 @@ ruvia::task<void> serve_quic_peer(asio::ip::udp::socket& socket, SSL_CTX& contex
             }
         }
     }
+}
+
+TEST(Ruvia, http3_client_requires_negotiated_alpn_before_writing_requests) {
+    ruvia::test::tls_identity identity("localhost");
+    ruvia::configure_http3_server_tls_context(*identity.context_.native_handle());
+    // A TLS peer that accepts the handshake but omits ALPN entirely.
+    SSL_CTX_set_alpn_select_cb(identity.context_.native_handle(), nullptr, nullptr);
+    run_on_pool(1, [&identity](ruvia::worker_ref loop) -> ruvia::task<void> {
+        asio::ip::udp::socket peer(ruvia::asio_context(loop), {asio::ip::address_v4::loopback(), 0});
+        const auto url = "https://localhost:" + std::to_string(peer.local_endpoint().port());
+        ruvia::http_client_config cfg{.base_url_ = url, .dial_host_ = "127.0.0.1", .request_timeout_ = 3s, .versions_ = {.http1_ = false, .http2_ = false, .http3_ = true}};
+        cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
+        quic_peer_state state;
+        ruvia::task_group tasks(loop);
+        ruvia::worker_timer_registration timeout;
+        if (!timeout.schedule(loop, std::chrono::steady_clock::now() + 3s, [&peer](ruvia::worker_timer_status) noexcept {
+            std::error_code ignored;
+            peer.close(ignored);
+        })) {
+            throw std::runtime_error("cannot bound QUIC peer wait");
+        }
+        tasks.spawn(serve_quic_peer(peer, *identity.context_.native_handle(), {}, state, [](ruvia::http3_quic_connection&, const ruvia::http3_event& event) {
+            EXPECT_EQ(event.request_head(), nullptr);
+        }));
+        std::exception_ptr failure;
+        try {
+            co_await with_client(loop, cfg, [](ruvia::http_client& owner) -> ruvia::task<void> {
+                const auto client = owner.executor();
+                auto result = co_await client.get("/").send();
+                EXPECT_FALSE(result);
+                if (!result) {
+                    EXPECT_EQ(result.error().code(), ruvia::http_client_errc::protocol_unavailable);
+                    EXPECT_FALSE(result.error().request_written());
+                }
+            });
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        co_await tasks.join();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+        EXPECT_EQ(state.transport_error_, 0x0178U);
+    });
 }
 
 TEST(Ruvia, http3_client_stream_admission_timeout_preserves_active_tunnel) {

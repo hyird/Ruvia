@@ -427,6 +427,13 @@ int bind_session_to_server_name(SSL* ssl, int* alert, void* argument) noexcept {
     std::size_t context_size = 1;
     const unsigned char* extension = nullptr;
     std::size_t extension_size = 0;
+    auto& session = *static_cast<http_server_session_config*>(argument);
+    // OpenSSL skips the ALPN selector entirely when the extension is absent.
+    // QUIC must reject that ClientHello before resumption or 0-RTT (RFC 9001 §8.1).
+    if (session.quic_tls_context_ && SSL_get_SSL_CTX(ssl) == session.quic_tls_context_->native_handle() && SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_application_layer_protocol_negotiation, &extension, &extension_size) != 1) {
+        *alert = SSL_AD_NO_APPLICATION_PROTOCOL;
+        return SSL_CLIENT_HELLO_ERROR;
+    }
     std::string_view server_name;
     if (SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_server_name, &extension, &extension_size) == 1) {
         // One non-empty host_name entry: any other ServerNameList shape fails
@@ -457,7 +464,7 @@ int bind_session_to_server_name(SSL* ssl, int* alert, void* argument) noexcept {
         *alert = SSL_AD_INTERNAL_ERROR;
         return SSL_CLIENT_HELLO_ERROR;
     }
-    if (!select_handshake_certificate(ssl, *static_cast<http_server_session_config*>(argument), server_name, alert)) {
+    if (!select_handshake_certificate(ssl, session, server_name, alert)) {
         return SSL_CLIENT_HELLO_ERROR;
     }
     return SSL_CLIENT_HELLO_SUCCESS;

@@ -410,6 +410,22 @@ TEST(Ruvia, http1_response_body_decoder_transfer_errors_and_terminal_replay) {
     }
 }
 
+TEST(Ruvia, http1_transfer_output_cannot_overwrite_unread_wire_bytes) {
+    const auto plan = plan_of("GET", "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked");
+    const auto wire = chunked(gzip_hello) + std::string(following_get_response);
+    for (const auto offset : {wire.find(gzip_hello), wire.size() - following_get_response.size()}) {
+        ASSERT_NE(offset, std::string::npos);
+        auto input = wire;
+        client_body_decoder decoder(plan);
+        EXPECT_THROW((void)decoder.finish_input(input, std::span<char>(input).subspan(offset, 5)), std::invalid_argument);
+        EXPECT_EQ(input, wire);
+        const auto retried = drain_body(decoder, input, 5, drain_eof::none);
+        EXPECT_TRUE(retried.complete_ && retried.trailers_seen_);
+        EXPECT_EQ(retried.output_, "hello");
+        EXPECT_EQ(retried.remaining_, following_get_response);
+    }
+}
+
 TEST(Ruvia, http1_response_body_decoder_drains_buffered_transfer_output_and_range) {
     constexpr std::string_view deflate_aaaa{"\x78\x9c\x73\x04\x02\x00\x02\x8e\x01\x05", 10};
     for (const bool is_chunked : {false, true}) {

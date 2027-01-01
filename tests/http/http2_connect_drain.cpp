@@ -1195,6 +1195,28 @@ TEST(Ruvia, http2_wire_observers_preserve_raw_frames_hpack_and_extensions) {
     }
 }
 
+TEST(Ruvia, http2_stream_alt_svc_ends_with_the_response_not_the_upload) {
+    http2_pair peers;
+    const auto id = peers.send_request({.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::streaming()});
+    ASSERT_TRUE(take_request_head(peers.server_));
+    ASSERT_TRUE(peers.server_.submit_response_head(id, ruvia::http_response{}));
+    peers.to_client();
+    ASSERT_TRUE(drain_log(peers.client_).ended(id));
+
+    EXPECT_EQ(peers.server_.submit_alternative_service_advertisement(id, {}, "clear"), ruvia::http_submit_status::invalid_state);
+    ASSERT_EQ(peers.server_.submit_alternative_service_advertisement(0, "https://example.test", "clear"), ruvia::http_submit_status::accepted);
+    peers.to_client();
+    ASSERT_EQ(drain_log(peers.client_).altsvc_.size(), 1U);
+
+    const auto late = make_frame(ruvia::http2_frame_type::alternative_service, 0, id, std::string_view("\0\0clear", 7));
+    const auto result = feed_and_log(peers.client_, late);
+    ASSERT_EQ(result.status_, ruvia::http2_feed_status::accepted);
+    EXPECT_TRUE(result.log_.altsvc_.empty());
+    ASSERT_EQ(result.log_.closes_.size(), 1U);
+    EXPECT_EQ(result.log_.closes_.front().error(), ruvia::http2_error_code::stream_closed);
+    EXPECT_EQ(ruvia::test::drain_output(peers.client_), rst_stream_frame(id, ruvia::http2_error_code::stream_closed));
+}
+
 TEST(Ruvia, http2_alternative_service_on_open_request_and_websocket_client_validation) {
     // 1. ALTSVC on connection & open stream survives peer graceful drain across 1-byte fragmentation.
     {

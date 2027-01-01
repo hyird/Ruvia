@@ -21,6 +21,7 @@
 #include <asio/error.hpp>
 #include <asio/ip/udp.hpp>
 #include <asio/socket_base.hpp>
+#include <ngtcp2/ngtcp2.h>
 #include <openssl/ssl.h>
 
 #include "client/exchange/http_client_execution.h"
@@ -54,7 +55,6 @@
 #include "transport/quic/http3_quic_connection.h"
 #include "transport/quic/http3_quic_driver.h"
 #include "transport/quic/http3_quic_tls.h"
-#include "transport/tls/tls.h"
 
 namespace ruvia::detail {
 namespace {
@@ -615,6 +615,9 @@ void http3_client_connection::session::consume_events() {
 void http3_client_connection::session::check_quic(http3_quic_status status) {
     if (status != http3_quic_status::accepted && status != http3_quic_status::would_block) {
         unlink_owner_idle();
+        if (quic_->transport_error() == (NGTCP2_CRYPTO_ERROR | SSL_AD_NO_APPLICATION_PROTOCOL)) {
+            throw client_failure_exception(make_error_code(http_client_errc::protocol_unavailable), "peer did not negotiate HTTP/3");
+        }
         throw client_failure_exception(tls_ && SSL_get_verify_result(&tls_->native()) != X509_V_OK ? make_error_code(http_client_errc::tls_failed) : make_error_code(http_client_errc::io_error), "QUIC connection failed");
     }
 }
@@ -845,9 +848,6 @@ void http3_client_connection::session::build_quic_and_tls_session(std::string_vi
     owner_callbacks.handshake_completed_ = [](void* target) noexcept {
         auto& owner = *static_cast<session*>(target);
         owner.tls_duration_ = std::chrono::steady_clock::now() - owner.tls_started_at_;
-        if (tls_selected_alpn(owner.tls_->native()) != "h3") {
-            return false;
-        }
         if (owner.early_started_ && SSL_get_early_data_status(&owner.tls_->native()) != SSL_EARLY_DATA_ACCEPTED) {
             try {
                 return owner.quic_->reject_early_data() == http3_quic_status::accepted;
@@ -933,9 +933,6 @@ task<void> http3_client_connection::session::start_io_and_await_ready(const oper
         check_connect_state(connect_bound, stop, abandoned);
         co_await changed_.wait();
     }
-    if (quic_->handshake_completed() && tls_selected_alpn(tls_->native()) != "h3") {
-        throw client_failure_exception(make_error_code(http_client_errc::protocol_unavailable), "peer did not negotiate HTTP/3");
-    }
     if (!early_started_) {
         while (!quic_->http3_started()) {
             check_connect_state(connect_bound, stop, abandoned);
@@ -999,6 +996,8 @@ task<void> http3_client_connection::session::connect_handshake(std::string_view 
     }
     build_quic_and_tls_session(host, allow_early, connect_bound);
     co_await start_io_and_await_ready(connect_bound, stop, abandoned);
+    // Cancellation or close can win the same wake as handshake completion.
+    check_connect_state(connect_bound, stop, abandoned);
     attempt.completed_ = true;
 }
 

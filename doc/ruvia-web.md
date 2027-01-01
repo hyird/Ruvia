@@ -3922,7 +3922,7 @@ ruvia::app().install(ruvia::use_http_client({
 | `resolve_failed` | `3` | DNS 解析失败 |
 | `connect_failed` | `4` | 建连失败 |
 | `tls_failed` | `5` | TLS 失败 |
-| `protocol_unavailable` | `6` | 所选版本集合或对端协议能力不满足请求（如 HTTP/2 或 HTTP/3 对端未启用扩展 CONNECT 且没有其他可用版本） |
+| `protocol_unavailable` | `6` | 所选版本集合或对端协议能力不满足请求（如 HTTP/2 或 HTTP/3 对端未启用扩展 CONNECT 且没有其他可用版本）。HTTP/3 握手未协商出 ALPN `h3` 时，客户端以 QUIC `0x0178` 关闭连接，不在该连接上写入新请求。 |
 | `io_error` | `7` | 传输 I/O 错误 |
 | `protocol_error` | `8` | 协议错误（含畸形 `Content-Encoding`） |
 | `response_too_large` | `9` | 响应超过上限 |

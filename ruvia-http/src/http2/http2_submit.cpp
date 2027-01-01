@@ -304,8 +304,10 @@ http_submit_status http2_connection::submit_alternative_service_advertisement(ht
     if (engine.connection_error_ || engine.peer_goaway_failed_ || (*native_id == 0 && engine.drain_.peer_draining())) {
         return http_submit_status::closed;
     }
-    const auto* stream = *native_id != 0 ? engine.streams_.find(*native_id) : nullptr;
-    if (!engine.peer_settings_.has_value() || (*native_id != 0 && (stream == nullptr || stream->closed() || stream->push_reservation() == detail::http2_push_reservation::local || !stream->message_.received_head() || stream->message_.is_connect()))) {
+    // RFC 9113 §5.1: an upload can outlive the response, but the server
+    // cannot send stream-scoped ALTSVC after its END_STREAM.
+    const auto* stream = *native_id != 0 ? engine.find_outbound_stream(*native_id) : nullptr;
+    if (!engine.peer_settings_.has_value() || (*native_id != 0 && (stream == nullptr || stream->message_.send_ended() || stream->push_reservation() == detail::http2_push_reservation::local || !stream->message_.received_head() || stream->message_.is_connect()))) {
         return http_submit_status::invalid_state;
     }
     const auto payload_size = http2_alternative_service_payload_size(*native_id, origin, field_value, detail::extension_payload_limit(engine.peer_setting(NGHTTP2_SETTINGS_MAX_FRAME_SIZE)));

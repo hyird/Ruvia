@@ -525,6 +525,10 @@ void http2_engine::on_advertisement_frame(const nghttp2_frame_hd& header) {
     if (!advertisement) {
         return;  // Ignore invalid origin associations first (RFC 7838 §4).
     }
+    if (stream != nullptr && stream->peer_half_closed()) {
+        reset_stream_for_peer_error(stream_id, http2_error_code::stream_closed);
+        return;
+    }
     if (stream != nullptr && stream->message_.is_connect()) {
         if (stream->message_.tunnel_established()) {
             // RFC 9113 §8.5 permits only DATA and stream management on a tunnel.

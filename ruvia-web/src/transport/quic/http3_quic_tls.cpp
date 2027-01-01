@@ -61,8 +61,25 @@ int call_quic_handshake(argument_type... arguments) noexcept {
     return call_quic_crypto<callback>(arguments...);
 }
 
+int receive_crypto_data(ngtcp2_conn* connection, ngtcp2_encryption_level level, std::uint64_t offset, const std::uint8_t* data, std::size_t size, void* user_data) noexcept {
+    const int status = call_quic_handshake<ngtcp2_crypto_recv_crypto_data_cb>(connection, level, offset, data, size, user_data);
+    if (status != 0 || level != NGTCP2_ENCRYPTION_LEVEL_HANDSHAKE) {
+        return status;
+    }
+    // The external TLS adapter, unlike OpenSSL's own QUIC stack, can finish
+    // TLS without ALPN. Fail before ngtcp2 publishes handshake completion:
+    // a handshake_completed callback failure would send INTERNAL_ERROR.
+    auto* crypto = static_cast<ngtcp2_crypto_ossl_ctx*>(ngtcp2_conn_get_tls_native_handle2(connection));
+    auto* ssl = ngtcp2_crypto_ossl_ctx_get_ssl(crypto);
+    if (SSL_is_init_finished(ssl) && detail::tls_selected_alpn(*ssl) != "h3") {
+        ngtcp2_conn_set_tls_alert(connection, SSL_AD_NO_APPLICATION_PROTOCOL);
+        return NGTCP2_ERR_CRYPTO;
+    }
+    return 0;
+}
+
 void install_common_crypto_callbacks(ngtcp2_callbacks& callbacks) noexcept {
-    callbacks.recv_crypto_data = call_quic_handshake<ngtcp2_crypto_recv_crypto_data_cb>;
+    callbacks.recv_crypto_data = receive_crypto_data;
     callbacks.encrypt = call_quic_crypto<ngtcp2_crypto_encrypt_cb>;
     callbacks.decrypt = call_quic_crypto<ngtcp2_crypto_decrypt_cb>;
     callbacks.hp_mask = call_quic_crypto<ngtcp2_crypto_hp_mask_cb>;
@@ -84,7 +101,7 @@ void restrict_to_tls_1_3(SSL_CTX& context) {
 
 constexpr std::array<unsigned char, 3> h3_alpn{2, 'h', '3'};
 
-// RFC 9114 §3.1: an HTTP/3 connection negotiates "h3", and RFC 9001 §8.1
+// RFC 9114 §3.2: an HTTP/3 connection negotiates "h3", and RFC 9001 §8.1
 // requires the handshake to fail when ALPN agrees on nothing.
 int select_h3(SSL*, const unsigned char** out, unsigned char* out_length, const unsigned char* in, unsigned int in_length, void*) noexcept {
     return detail::select_server_alpn(h3_alpn, out, out_length, in, in_length);

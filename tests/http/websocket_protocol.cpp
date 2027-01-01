@@ -759,6 +759,34 @@ TEST(Ruvia, ws_rejects_impossible_data_headers_before_payload) {
     }
 }
 
+TEST(Ruvia, ws_extended_length_prefix_respects_remaining_message_budget) {
+    for (const auto prefix : {"\x82\xfe\x01"sv, "\x82\xff"sv}) {
+        websocket_protocol receiver({.receive_message_limit_ = protocol_byte_limit::limited(255)});
+        feed_ok(receiver, prefix.substr(0, prefix.size() - 1));
+        ASSERT_FALSE(receiver.next_event());
+        feed_ok(receiver, prefix.substr(prefix.size() - 1));
+        expect_error(receiver, 1009, websocket_termination::message_too_large);
+        EXPECT_EQ(drain(receiver), "\x88\x02\x03\xf1"sv);
+    }
+
+    // The marker alone requires at least 65536 bytes in addition to
+    // the first fragment. Equality must still allow completion.
+    for (const auto limit : {65536U, 65537U}) {
+        websocket_protocol receiver({.receive_message_limit_ = protocol_byte_limit::limited(limit)});
+        feed_ok(receiver, masked_frame(0x02, "x") + "\x80\xff");
+        if (limit == 65536U) {
+            expect_error(receiver, 1009, websocket_termination::message_too_large);
+        } else {
+            ASSERT_FALSE(receiver.next_event());
+            feed_ok(receiver, "\0\0\0\0\0\x01\0"sv);
+            ASSERT_FALSE(receiver.next_event());
+            feed_ok(receiver, "\0"sv);
+            ASSERT_FALSE(receiver.next_event());
+            EXPECT_EQ(receiver.needed_input_bytes(), 65536U + 4U);
+        }
+    }
+}
+
 TEST(Ruvia, ws_empty_fragment_still_requires_continuation_at_message_limit) {
     websocket_protocol receiver({.receive_message_limit_ = protocol_byte_limit::limited(1)});
     feed_ok(receiver, masked_frame(0x01, "") + masked_frame(0x00, "a") + masked_frame(0x89, "ping"));

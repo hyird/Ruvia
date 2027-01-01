@@ -10,6 +10,7 @@
 #include <string_view>
 #include <utility>
 
+#include "fields/http_field_text.h"
 #include "ruvia/http1_chunked_body.h"
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http_content_coding.h"
@@ -134,12 +135,20 @@ http1_body_decode_result http1_body_decoder::run(std::string_view available, std
     if (state_ == codec_state::finished) {
         return http1_body_decode_result(0, decode_complete{});
     }
-    if (transfer_ && scratch.empty()) {
-        throw std::invalid_argument("HTTP/1 body decoder scratch must be non-empty for transfer-coded content");
+    scratch = scratch.first((std::min)(scratch.size(), max_output_bytes));
+    if (transfer_) {
+        if (scratch.empty()) {
+            throw std::invalid_argument("HTTP/1 body decoder scratch must be non-empty for transfer-coded content");
+        }
+        // Validate before committing EOF or a chunk prefix. The codec sees
+        // only payload, not unread delimiters, trailers or a following head.
+        if (detail::http_text_overlaps(available, std::string_view(scratch.data(), scratch.size()))) {
+            throw std::invalid_argument("HTTP/1 body decoder input overlaps output");
+        }
     }
     eof_ = eof_ || eof;
     try {
-        return step(available, scratch.first((std::min)(scratch.size(), max_output_bytes)), max_output_bytes, eof_);
+        return step(available, scratch, max_output_bytes, eof_);
     } catch (...) {
         // Transfer faults cannot report wire progress. A trailer allocation
         // failure instead leaves the chunk decoder ready to retry.
@@ -154,16 +163,13 @@ http1_body_decode_result http1_body_decoder::step(std::string_view available, st
     if (!discard_content_ || chunked_) {
         return step_content(available, scratch, max_output_bytes, eof);
     }
-    // Consume what the framing delimits without publishing it, then report the
-    // next non-output result over every byte consumed by this call.
-    std::size_t discarded = 0;
-    for (;;) {
-        const auto result_value = step_content(available.substr(discarded), scratch, max_output_bytes, eof);
-        if (!result_value.holds<decode_output>()) {
-            return result_value.with_consumed_bytes(discarded + result_value.consumed_bytes());
-        }
-        discarded += result_value.consumed_bytes();
+    // Discard bypasses transfer decoding and publishes no output. One pull
+    // consumes the entire available body prefix, regardless of output quota.
+    const auto result = step_content(available, scratch, available.size(), eof);
+    if (!result.holds<decode_output>()) {
+        return result;
     }
+    return step_content({}, scratch, max_output_bytes, eof).with_consumed_bytes(result.consumed_bytes());
 }
 
 http1_body_decode_result http1_body_decoder::step_content(std::string_view available, std::span<char> scratch, std::size_t max_output_bytes, bool eof) {

@@ -7,6 +7,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -123,6 +124,31 @@ constexpr std::string_view cache_control_name = "Cache-Control";
 
 class cache_control_rewrite final {
 public:
+    cache_control_rewrite(const auto& source, std::optional<std::uint64_t> client_max_age) {
+        preserve_directives(source);
+        if (qualifier_start_ != 0) {
+            text_.truncate(qualifier_start_);
+        }
+        // A retained extension can span lines. Validate the combined policy
+        // before an open quoted-string could swallow the new max-age.
+        if (!text_.empty() && !is_valid_http_response_field(cache_control_name, text_.view())) {
+            throw std::invalid_argument("Cannot regenerate invalid Cache-Control directives");
+        }
+        if (client_max_age) {
+            std::array<char, max_decimal_size> digits;
+            text_.append_member("max-age=", format_decimal(digits, *client_max_age));
+        }
+    }
+
+    [[nodiscard]] std::string_view view() const& noexcept {
+        return text_.view();
+    }
+
+    [[nodiscard]] std::string take() && {
+        return std::move(text_).take();
+    }
+
+private:
     void preserve_directives(std::string_view field_value) {
         detail::visit_http_list_line(field_value, quoted_, [this](std::string_view token, bool continued) {
             if (continued && qualifier_start_ != 0) {
@@ -193,25 +219,6 @@ public:
         }
     }
 
-    void append_max_age(std::optional<std::uint64_t> client_max_age) {
-        if (qualifier_start_ != 0) {
-            text_.truncate(qualifier_start_);
-        }
-        if (client_max_age) {
-            std::array<char, max_decimal_size> digits;
-            text_.append_member("max-age=", format_decimal(digits, *client_max_age));
-        }
-    }
-
-    [[nodiscard]] std::string_view view() const noexcept {
-        return text_.view();
-    }
-
-    [[nodiscard]] std::string take() && {
-        return std::move(text_).take();
-    }
-
-private:
     // RFC 9110 §5.6.1: ignore empty #field-name members on receipt,
     // but never regenerate them inside private or no-cache. As in the
     // cache parser, a malformed or unfinished qualifier restricts all fields.
@@ -604,23 +611,15 @@ bool strip_http_cache_no_cache_headers(editable_http_headers headers, const cach
 }
 
 std::string rewrite_http_cache_control_max_age(std::string_view field_value, std::optional<std::uint64_t> client_max_age) {
-    cache_control_rewrite rewritten;
-    rewritten.preserve_directives(field_value);
-    rewritten.append_max_age(client_max_age);
-    return std::move(rewritten).take();
+    return cache_control_rewrite(field_value, client_max_age).take();
 }
 
 std::string rewrite_http_cache_control_max_age(const http_header_range_view& headers, std::optional<std::uint64_t> client_max_age) {
-    cache_control_rewrite rewritten;
-    rewritten.preserve_directives(headers);
-    rewritten.append_max_age(client_max_age);
-    return std::move(rewritten).take();
+    return cache_control_rewrite(headers, client_max_age).take();
 }
 
 void rewrite_http_response_cache_max_age(editable_http_headers response_headers, std::optional<std::uint64_t> client_max_age) {
-    cache_control_rewrite rewritten;
-    rewritten.preserve_directives(response_headers.headers());
-    rewritten.append_max_age(client_max_age);
+    const cache_control_rewrite rewritten(response_headers.headers(), client_max_age);
     const auto text = rewritten.view();
     // The only throwing write is atomic. Retire Expires afterwards with a
     // noexcept removal, without cloning unrelated fields or their storage.
