@@ -26,6 +26,7 @@
 
 #include <nghttp2/nghttp2.h>
 
+#include "fields/http_advertisement_payload.h"
 #include "http2/http2_engine.h"
 #include "http2/http2_stream_state.h"
 #include "multiplexed/http_c_library_memory.h"
@@ -122,7 +123,17 @@ struct http2_session_callbacks final {
         if (payload.size_ > length) {
             return NGHTTP2_ERR_CANCEL;
         }
-        payload.write_(payload, std::span<char>(reinterpret_cast<char*>(buffer), payload.size_));
+        const auto output = as_mutable_bytes(std::span(buffer, payload.size_));
+        switch (static_cast<http2_frame_type>(frame->hd.type)) {
+            case http2_frame_type::origin:
+                write_http_origin_payload(output, payload.origins_);
+                break;
+            case http2_frame_type::alternative_service:
+                http2_write_alternative_service_payload(output, payload.origin_, payload.field_value_);
+                break;
+            default:
+                return NGHTTP2_ERR_CANCEL;
+        }
         return static_cast<nghttp2_ssize>(payload.size_);
     }
     // DATA frames may use the peer's whole SETTINGS_MAX_FRAME_SIZE (RFC 9113

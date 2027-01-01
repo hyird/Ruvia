@@ -33,7 +33,7 @@ http_submit_status http3_control_extension_output::queue(std::span<const std::st
     // Until the first offer, consecutive frames share one wire interval.
     const auto dst = runs_->append_copy(total_bytes);
     dst[0] = std::byte{0x0c};
-    (void)encode_quic_varint(dst.subspan(1, length_varint_bytes), length);
+    write_quic_varint(dst.subspan(1, length_varint_bytes), length);
     write_http_origin_payload(dst.subspan(1 + length_varint_bytes), origins);
     pending_bytes_ += total_bytes;
     return http_submit_status::accepted;

@@ -309,7 +309,6 @@ private:
 // session, and the single in-tree payload encoder writes exactly size_ bytes.
 struct http2_extension_payload final {
     std::size_t size_{0};
-    void (*write_)(const http2_extension_payload&, std::span<char>) noexcept {nullptr};
     std::span<const std::string_view> origins_{};
     std::string_view origin_{};
     std::string_view field_value_{};

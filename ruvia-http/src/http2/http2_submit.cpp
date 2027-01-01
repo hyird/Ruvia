@@ -11,13 +11,13 @@
 
 #include <nghttp2/nghttp2.h>
 
-#include "fields/http_advertisement_payload.h"
 #include "http2/http2_engine.h"
 #include "http2/http2_stream_state.h"
 #include "multiplexed/http_binary_fields.h"
 #include "multiplexed/http_binary_message.h"
 #include "multiplexed/http_binary_submission.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/detail/http2_wire.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_frame.h"
 #include "ruvia/http2_push.h"
@@ -285,13 +285,7 @@ http_submit_status http2_connection::submit_origin_advertisement(argument_list<s
     if (!payload_size) {
         return http_submit_status::invalid_message;
     }
-    detail::http2_extension_payload payload{
-        .size_ = *payload_size,
-        .write_ = [](const detail::http2_extension_payload& value, std::span<char> output) noexcept {
-        (void)encode_http_origin_payload(as_writable_bytes(output), value.origins_);
-    },
-        .origins_ = origins,
-    };
+    detail::http2_extension_payload payload{.size_ = *payload_size, .origins_ = origins};
     return engine.submit_extension_frame(http2_frame_type::origin, 0, payload);
 }
 
@@ -314,14 +308,7 @@ http_submit_status http2_connection::submit_alternative_service_advertisement(ht
     if (!payload_size) {
         return http_submit_status::invalid_message;
     }
-    detail::http2_extension_payload payload{
-        .size_ = *payload_size,
-        .write_ = [](const detail::http2_extension_payload& value, std::span<char> output) noexcept {
-        detail::http2_write_alternative_service_payload(as_writable_bytes(output), value.origin_, value.field_value_);
-    },
-        .origin_ = origin,
-        .field_value_ = field_value,
-    };
+    detail::http2_extension_payload payload{.size_ = *payload_size, .origin_ = origin, .field_value_ = field_value};
     return engine.submit_extension_frame(http2_frame_type::alternative_service, *native_id, payload);
 }
 
