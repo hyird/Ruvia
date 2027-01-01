@@ -35,6 +35,10 @@ namespace ruvia::detail {
     return hash;
 }
 
+// Skip whitespace and nested comments between tokens in an unfolded MIME
+// field or an RFC 5322 mailbox. An unterminated comment fails the field.
+[[nodiscard]] bool http_consume_mime_spacing(std::string_view& input) noexcept;
+
 struct http_field_name_member final {
     std::optional<std::string_view> name_;
     bool has_more_{false};

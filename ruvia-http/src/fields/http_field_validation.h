@@ -7,8 +7,10 @@
 
 #include "fields/http_field_kind.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_proxy_forwarding.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_head_view.h"
@@ -30,11 +32,34 @@ namespace ruvia::detail {
 // unframed writer enforce singletons across the complete field section.
 [[nodiscard]] bool valid_response_field_value(const http_field_classification& field, std::string_view value, http_field_list_role role = http_field_list_role::sender) noexcept;
 
-// The single rule for one generated request trailer field: valid field syntax
-// (RFC 9110 section 5), a name a sender may place in request trailers (RFC 9110
-// section 6.5.1), and a charge to the section `budget`, which is unchanged on
-// failure.
-[[nodiscard]] http_request_trailer_status charge_http_request_trailer_field(http_field_section_budget& budget, std::string_view name, std::string_view value) noexcept;
+// Repeated lines of a structured Dictionary share one key space. Individual
+// lines have already passed sender grammar; only a split map needs a rescan.
+[[nodiscard]] bool unique_dictionary_keys(std::string_view name, const http_header_range_view& fields, const http_header_range_view& prior) noexcept;
+
+class generated_dictionary_fields final {
+public:
+    void observe(http_field_kind kind) noexcept {
+        const auto bit = http_field_kind_known_bit(kind);
+        repeated_ |= seen_ & bit;
+        seen_ |= bit;
+    }
+
+    [[nodiscard]] bool valid(const http_header_range_view& fields, const http_header_range_view& prior = {}) const noexcept;
+
+private:
+    std::uint64_t seen_{0};
+    std::uint64_t repeated_{0};
+};
+
+// RFC 9110 §§5.3, 6.5.1, 8.8.3: ETag is a singleton across both sections.
+// A rejected field commits neither its charge nor its presence.
+struct request_trailer_state final {
+    http_field_section_budget budget_{http_trailer_section_budget()};
+    bool has_etag_{false};
+    generated_dictionary_fields dictionaries_{};
+
+    [[nodiscard]] http_request_trailer_status charge(std::string_view name, std::string_view value) noexcept;
+};
 
 [[nodiscard]] bool forbidden_request_trailer(std::string_view name, const http_field_classification& field) noexcept;
 [[nodiscard]] bool forbidden_response_trailer(std::string_view name, const http_field_classification& field) noexcept;
@@ -55,6 +80,10 @@ namespace ruvia::detail {
 class generated_response_lists final {
 public:
     [[nodiscard]] bool accept(http_field_kind kind, std::string_view value) noexcept {
+        if (is_dictionary_field(kind)) {
+            dictionaries_.observe(kind);
+            return true;
+        }
         if (!response_list_checked_on_insertion(kind)) {
             return true;
         }
@@ -70,7 +99,12 @@ public:
         return true;
     }
 
+    [[nodiscard]] bool complete(std::span<const http_header_view> fields) const noexcept {
+        return dictionaries_.valid(fields);
+    }
+
 private:
+    generated_dictionary_fields dictionaries_;
     std::uint64_t seen_{0};
     std::uint64_t exclusive_{0};
 };
@@ -213,15 +247,17 @@ public:
     // singleton_request_header_bit() kind) has been validated.
     [[nodiscard]] bool seen(http_field_kind kind) const noexcept;
 
-    // RFC 9110 §13.1.5: check the pair only after seeing all field lines.
-    [[nodiscard]] bool complete() const noexcept {
-        return application_role_ == http_field_list_role::recipient || !seen(http_field_kind::if_range) || seen(http_field_kind::range);
+    // Only a complete section establishes the If-Range pair (RFC 9110
+    // §13.1.5) and the scope of a Dictionary (RFC 9651 §3.2).
+    [[nodiscard]] bool complete(std::span<const http_header_view> fields) const noexcept {
+        return application_role_ == http_field_list_role::recipient || ((!seen(http_field_kind::if_range) || seen(http_field_kind::range)) && dictionaries_.valid(fields));
     }
 
 private:
     [[nodiscard]] bool valid_value(http_field_kind kind, std::string_view value) const noexcept;
     [[nodiscard]] request_field_status validate_known(http_field_kind kind, std::string_view value) noexcept;
 
+    generated_dictionary_fields dictionaries_;
     std::uint64_t seen_{0};
     std::uint64_t exclusive_lists_{0};
     request_field_framing framing_;

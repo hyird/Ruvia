@@ -40,7 +40,7 @@ struct parsed_request_header_block final {
     http_connection_options connection_options_;
     http_content_length_state content_length_;
     request_field_state fields_{request_field_framing::http1, http_field_list_role::recipient};
-    http_transfer_encoding_state transfer_encoding_;
+    http1_transfer_encoding_fields transfer_encoding_;
     http_request_expectations expectations_;
 };
 
@@ -328,8 +328,8 @@ tl::expected<parsed_request_line, http_parse_error> parse_request_line(std::stri
             }
             break;
         case http_field_kind::transfer_encoding:
-            if (const auto error = parse_http1_transfer_encoding_field<http_parse_error>(value, block.transfer_encoding_)) {
-                return error;
+            if (!block.transfer_encoding_.parse_field(value)) {
+                return http_parse_error::invalid_transfer_encoding;
             }
             break;
         case http_field_kind::connection:
@@ -374,7 +374,9 @@ std::optional<http_parse_error> parse_header_fields(std::string_view section, ht
         }
         writer.append(*field, classification.kind_);
     }
-
+    if (!block.transfer_encoding_.pending_.empty()) {
+        return http_parse_error::invalid_transfer_encoding;
+    }
     return std::nullopt;
 }
 
@@ -399,7 +401,7 @@ std::optional<http_parse_error> scan_request_line(std::string_view prefix, std::
 
 tl::expected<finalized_request_framing, http_parse_error> finalize_request_framing(http_known_method known_method, http_protocol_version protocol_version, const parsed_request_header_block& block) noexcept {
     const auto content_length = block.content_length_.value();
-    const auto& transfer_encoding = block.transfer_encoding_.value();
+    const auto& transfer_encoding = block.transfer_encoding_.parsed_.value();
     if (transfer_encoding.has_value() && content_length.has_value()) {
         return tl::unexpected(http_parse_error::invalid_transfer_encoding);
     }
@@ -426,7 +428,7 @@ tl::expected<finalized_request_framing, http_parse_error> finalize_request_frami
     if (transfer_encoding.has_value() && protocol_version == http_protocol_version::http10) {
         return tl::unexpected(http_parse_error::invalid_transfer_encoding);
     }
-    if (block.transfer_encoding_.unsupported()) {
+    if (block.transfer_encoding_.parsed_.unsupported()) {
         return tl::unexpected(http_parse_error::unsupported_transfer_encoding);
     }
     auto expectations = block.expectations_;

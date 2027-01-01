@@ -54,8 +54,8 @@ struct http1_client_request_prepare_result_access final {
         return result_type(error);
     }
 
-    [[nodiscard]] static result_type prepared(std::string_view head, http_request_content_plan content, bool continue_gated, http1_client_exchange_state state_value) noexcept {
-        return result_type(prepared_http1_client_request(head, content, continue_gated, std::move(state_value)));
+    [[nodiscard]] static result_type prepared(std::string_view head, http_request_content_plan content, bool continue_gated, bool has_etag, http1_client_exchange_state state_value) noexcept {
+        return result_type(prepared_http1_client_request(head, content, continue_gated, has_etag, std::move(state_value)));
     }
 };
 
@@ -303,7 +303,7 @@ struct measured_request_head final {
             return tl::unexpected(error);
         }
     }
-    if (!detail::finish_http1_client_request_fields(measured.header_facts_, error)) {
+    if (!detail::finish_http1_client_request_fields(measured.header_facts_, headers, error)) {
         return tl::unexpected(error);
     }
     // A sender that will generate trailer fields SHOULD declare them (RFC 9110
@@ -435,7 +435,7 @@ struct measured_request_head final {
         buffer.commit(output.size());
         head = std::string_view(output.data(), head_bytes);
     }
-    return detail::http1_client_request_prepare_result_access::prepared(head, measured.content_, measured.expect_continue_, std::move(exchange_state));
+    return detail::http1_client_request_prepare_result_access::prepared(head, measured.content_, measured.expect_continue_, measured.header_facts_.fields_.seen(detail::http_field_kind::etag), std::move(exchange_state));
 }
 
 [[nodiscard]] http1_client_request_prepare_result prepare_request(const http_origin_view& origin, std::string_view method, http_known_method known_method, std::string_view target, std::span<const http_header_view> headers, const http_request_content_plan& requested_content, http_client_request_expectation expectation, http_request_field_source field_source, const detail::http1_client_head_output& destination, http1_client_request_wire_policy policy, std::span<const http_header_view> connect_udp_headers = {}) {
@@ -679,8 +679,8 @@ bool analyze_http1_client_request_field(http_header_view header, const http_fiel
     return true;
 }
 
-bool finish_http1_client_request_fields(const http1_client_request_field_facts& facts, http1_client_request_prepare_error& error) noexcept {
-    if (!facts.fields_.complete()) {
+bool finish_http1_client_request_fields(const http1_client_request_field_facts& facts, std::span<const http_header_view> headers, http1_client_request_prepare_error& error) noexcept {
+    if (!facts.fields_.complete(headers)) {
         error = http1_client_request_prepare_error::invalid_header;
         return false;
     }
@@ -716,7 +716,8 @@ namespace {
 }  // namespace
 
 using error_type = http1_request_content_write_error;
-http1_request_content_writer::http1_request_content_writer(const prepared_http1_client_request& prepared) noexcept {
+http1_request_content_writer::http1_request_content_writer(const prepared_http1_client_request& prepared) noexcept :
+    sent_etag_(prepared.has_etag_) {
     const auto* streaming = prepared.content().streaming_content();
     if (streaming == nullptr) {
         phase_ = phase::stopped;
@@ -790,14 +791,17 @@ tl::expected<std::string_view, error_type> http1_request_content_writer::plan_fi
     if (length_ && !trailers.empty()) {
         return tl::unexpected(error_type::trailers_require_chunked);
     }
-    auto section = http_trailer_section_budget();
+    detail::request_trailer_state section{.has_etag_ = sent_etag_};
     const auto trailer_span = trailers.span();
     for (const auto& field : trailer_span) {
-        if (const auto status = detail::charge_http_request_trailer_field(section, field.name(), field.value()); status != http_request_trailer_status::accepted) {
+        if (const auto status = section.charge(field.name(), field.value()); status != http_request_trailer_status::accepted) {
             return tl::unexpected(status == http_request_trailer_status::section_too_large ? error_type::header_too_large : error_type::invalid_trailer);
         }
     }
-    const auto required = length_ ? std::size_t{0} : http1_last_chunk_prefix.size() + section.bytes();
+    if (!section.dictionaries_.valid(trailer_span)) {
+        return tl::unexpected(error_type::invalid_trailer);
+    }
+    const auto required = length_ ? std::size_t{0} : http1_last_chunk_prefix.size() + section.budget_.bytes();
     if (buffer.size() < required) {
         return tl::unexpected(error_type::output_too_small);
     }

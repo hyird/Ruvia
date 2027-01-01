@@ -38,13 +38,16 @@ enum class http_field_kind : std::uint8_t { other,
     cookie,
     date,
     early_data,
+    etag,
     expect,
+    from,
     host,
     if_match,
     if_modified_since,
     if_none_match,
     if_range,
     if_unmodified_since,
+    last_modified,
     max_forwards,
     origin,
     priority,
@@ -98,6 +101,9 @@ inline constexpr std::size_t http_field_kind_count = static_cast<std::uint8_t>(h
         case http_field_kind::referer:
         case http_field_kind::date:
         case http_field_kind::early_data:
+        case http_field_kind::etag:
+        case http_field_kind::from:
+        case http_field_kind::last_modified:
         case http_field_kind::if_modified_since:
         case http_field_kind::if_range:
         case http_field_kind::if_unmodified_since:
@@ -203,6 +209,11 @@ inline constexpr std::uint32_t last_response_header_bit = response_header_capsul
 // RFC 9530 §§2–4: only the integrity fields, not preferences, can be trailers.
 [[nodiscard]] constexpr bool is_integrity_field(http_field_kind kind) noexcept {
     return kind == http_field_kind::content_digest || kind == http_field_kind::repr_digest;
+}
+
+[[nodiscard]] constexpr bool is_dictionary_field(http_field_kind kind) noexcept {
+    return is_integrity_field(kind) || kind == http_field_kind::want_content_digest || kind == http_field_kind::want_repr_digest ||
+        kind == http_field_kind::priority || kind == http_field_kind::cdn_cache_control;
 }
 
 [[nodiscard]] constexpr bool is_request_credential_field(http_field_kind kind) noexcept {

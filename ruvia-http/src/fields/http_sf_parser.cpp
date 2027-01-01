@@ -96,7 +96,7 @@ std::string_view http_sf_parser::read_key() noexcept {
 }
 
 std::string_view http_sf_parser::key() noexcept {
-    if (dictionary_members_ == max_dictionary_members_) {
+    if (dictionary_members_ == max_dictionary_members) {
         return {};
     }
     ++dictionary_members_;
@@ -128,13 +128,19 @@ bool http_sf_parser::dictionary_value(http_sf_value& value, bool retain_text) {
 }
 
 bool http_sf_parser::parameters(parameter_types types) {
+    if (!consume(';')) {
+        return true;
+    }
+    http_sf_keys<max_parameters_> keys;
     std::size_t count = 0;
-    while (consume(';')) {
-        if (++count > max_parameters_) {
-            return false;
-        }
+    do {
         spaces();
-        if (read_key().empty()) {
+        const auto key = read_key();
+        if (mode_ == mode::recipient) {
+            if (key.empty() || ++count > max_parameters_) {
+                return false;
+            }
+        } else if (!keys.add(key)) {
             return false;
         }
         if (consume('=')) {
@@ -145,8 +151,8 @@ bool http_sf_parser::parameters(parameter_types types) {
         } else if (types == parameter_types::text) {
             return false;  // A bare parameter denotes Boolean true.
         }
-    }
-    return true;
+    } while (consume(';'));
+    return mode_ == mode::recipient || keys.unique();
 }
 
 bool http_sf_parser::member(http_sf_value& value, bool retain_text) {

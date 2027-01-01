@@ -188,13 +188,8 @@ template <bool allow_connect, typename engine_type, typename trailers_type>
     if (trailers.empty()) {
         return engine.end_body_stream(*stream);
     }
-    if constexpr (std::is_same_v<trailers_type, http_response_trailer_section>) {
-        if (trailers.has_etag() && stream->message_.sent_etag()) {
-            return http_finish_status::invalid_message;
-        }
-    }
     typename engine_type::outbound_fields fields;
-    if (!fields.prepare_trailers(trailers, engine.outbound_field_limit())) {
+    if (!fields.prepare_trailers(trailers, engine.outbound_field_limit(), stream->message_.sent_etag())) {
         return http_finish_status::invalid_message;
     }
     return engine.end_body_stream(*stream, fields.nv());

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -223,6 +224,80 @@ template <typename forbidden_name_type>
         }
     }
     return false;
+}
+
+// RFC 5322 §3.2.3: atext is printable ASCII other than "specials".
+// A display name contains words, not dot-atoms (obs-phrase is receive-only).
+[[nodiscard]] bool consume_mailbox_atom(std::string_view& input) noexcept {
+    const auto size = (std::min)(input.size(), input.find_first_of(" \t()<>[]:;@\\,.\""));
+    input.remove_prefix(size);
+    return size != 0;
+}
+
+[[nodiscard]] bool consume_mailbox_dot_atom(std::string_view& input) noexcept {
+    if (!consume_mailbox_atom(input)) {
+        return false;
+    }
+    while (input.starts_with('.')) {
+        input.remove_prefix(1);
+        if (!consume_mailbox_atom(input)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool consume_addr_spec(std::string_view& input) noexcept {
+    if (input.starts_with('"') ? consume_http_parameter_value(input).empty() : !consume_mailbox_dot_atom(input)) {
+        return false;
+    }
+    if (!http_consume_mime_spacing(input) || !input.starts_with('@')) {
+        return false;
+    }
+    input.remove_prefix(1);
+    if (!http_consume_mime_spacing(input)) {
+        return false;
+    }
+    if (input.starts_with('[')) {
+        // A domain-literal allows whitespace, but no nested '[' or quoted-pair.
+        const auto end = input.find_first_of("[]\\", 1);
+        if (end == std::string_view::npos || input[end] != ']') {
+            return false;
+        }
+        input.remove_prefix(end + 1);
+    } else if (!consume_mailbox_dot_atom(input)) {
+        return false;
+    }
+    return http_consume_mime_spacing(input);
+}
+
+// RFC 9110 §10.1.2 imports one RFC 5322 §3.4 mailbox, not the mail
+// header's address list. HTTP field syntax has already ruled out folding.
+[[nodiscard]] bool valid_generated_from(std::string_view value) noexcept {
+    if (std::ranges::any_of(value, [](unsigned char ch) {
+        return ch > 0x7f;
+    }) ||
+        !http_consume_mime_spacing(value)) {
+        return false;
+    }
+    auto bare = value;
+    if (consume_addr_spec(bare) && bare.empty()) {
+        return true;
+    }
+    while (!value.starts_with('<')) {
+        if (value.starts_with('"') ? consume_http_parameter_value(value).empty() : !consume_mailbox_atom(value)) {
+            return false;
+        }
+        if (!http_consume_mime_spacing(value)) {
+            return false;
+        }
+    }
+    value.remove_prefix(1);
+    if (!http_consume_mime_spacing(value) || !consume_addr_spec(value) || !value.starts_with('>')) {
+        return false;
+    }
+    value.remove_prefix(1);
+    return http_consume_mime_spacing(value) && value.empty();
 }
 
 // Via comments can contain commas and nested comments, so splitting the
@@ -452,14 +527,15 @@ enum class cache_argument { flag,
 // (RFC 9651 §3.2). Text retained for cache directives borrows this line.
 [[nodiscard]] bool valid_generated_dictionary(http_field_kind kind, std::string_view value) noexcept {
     http_sf_parser parser(value, http_sf_parser::mode::generate_rfc8941);
+    http_sf_keys<http_sf_parser::max_dictionary_members> keys;
     do {
         const auto key = parser.key();
         http_sf_value item;
-        if (key.empty() || !parser.dictionary_value(item, kind == http_field_kind::cdn_cache_control) || !valid_dictionary_member(kind, key, item)) {
+        if (!keys.add(key) || !parser.dictionary_value(item, kind == http_field_kind::cdn_cache_control) || !valid_dictionary_member(kind, key, item)) {
             return false;
         }
     } while (!parser.empty());
-    return true;
+    return keys.unique();
 }
 
 [[nodiscard]] bool valid_generated_cache_control(std::string_view value, cache_message message) noexcept {
@@ -523,6 +599,59 @@ enum class cache_argument { flag,
 }
 
 }  // namespace
+
+bool unique_dictionary_keys(std::string_view name, const http_header_range_view& fields, const http_header_range_view& prior) noexcept {
+    http_sf_keys<http_sf_parser::max_dictionary_members> keys;
+    for (const auto* section : {&prior, &fields}) {
+        // Existing lines may have been received. Read their keys without
+        // imposing sender spelling on their values or retaining any text.
+        http_sf_parser parser(*section, name);
+        while (!parser.empty()) {
+            http_sf_value item;
+            if (!keys.add(parser.key()) || !parser.dictionary_value(item)) {
+                return false;
+            }
+        }
+    }
+    return keys.unique();
+}
+
+bool generated_dictionary_fields::valid(const http_header_range_view& fields, const http_header_range_view& prior) const noexcept {
+    auto pending = prior.empty() ? repeated_ : seen_;
+    if (pending == 0) {
+        return true;
+    }
+    for (const auto field : fields) {
+        const auto& entry = classify_http_field_name(field.name());
+        if (!is_dictionary_field(entry.kind_)) {
+            continue;
+        }
+        const auto bit = http_field_kind_known_bit(entry.kind_);
+        if ((pending & bit) != 0) {
+            if (!unique_dictionary_keys(entry.name_, fields, prior)) {
+                return false;
+            }
+            pending &= ~bit;
+            if (pending == 0) {
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+bool http_consume_mime_spacing(std::string_view& input) noexcept {
+    while (!input.empty()) {
+        if (is_http_ows_char(input.front())) {
+            input.remove_prefix(1);
+        } else if (input.front() != '(') {
+            break;
+        } else if (!consume_comment(input)) {
+            return false;
+        }
+    }
+    return true;
+}
 
 http_etag_list_match_result http_parse_etag_list(std::string_view values, http_field_list_role role, std::string_view expected, bool strong) noexcept {
     // An opaque-tag can contain commas and treats backslash as data, not
@@ -601,6 +730,9 @@ bool request_field_state::valid_value(http_field_kind kind, std::string_view val
     if (negotiation_field(kind)) {
         return application_role_ == http_field_list_role::recipient || valid_generated_negotiation_field(kind, value);
     }
+    if (is_dictionary_field(kind)) {
+        return application_role_ == http_field_list_role::recipient || valid_generated_dictionary(kind, value);
+    }
     switch (kind) {
         case http_field_kind::authorization:
         case http_field_kind::proxy_authorization:
@@ -617,12 +749,10 @@ bool request_field_state::valid_value(http_field_kind kind, std::string_view val
             return role_ == http_field_list_role::recipient || value == "1";
         case http_field_kind::cache_control:
             return application_role_ == http_field_list_role::recipient || valid_generated_cache_control(value, cache_message::request);
-        case http_field_kind::content_digest:
-        case http_field_kind::repr_digest:
-        case http_field_kind::want_content_digest:
-        case http_field_kind::want_repr_digest:
-        case http_field_kind::priority:
-            return application_role_ == http_field_list_role::recipient || valid_generated_dictionary(kind, value);
+        case http_field_kind::from:
+            return application_role_ == http_field_list_role::recipient || valid_generated_from(value);
+        case http_field_kind::etag:
+            return application_role_ == http_field_list_role::recipient || is_valid_http_entity_tag(value);
         case http_field_kind::user_agent:
             return application_role_ == http_field_list_role::recipient || valid_generated_product_list(value);
         case http_field_kind::forwarded:
@@ -646,6 +776,7 @@ bool request_field_state::valid_value(http_field_kind kind, std::string_view val
             }
             [[fallthrough]];
         case http_field_kind::date:
+        case http_field_kind::last_modified:
         case http_field_kind::if_modified_since:
         case http_field_kind::if_unmodified_since:
             return application_role_ == http_field_list_role::recipient || valid_generated_http_date(value);
@@ -691,6 +822,10 @@ request_field_status request_field_state::validate_known(http_field_kind kind, s
     if ((generating_trace_ && is_request_credential_field(kind)) || !valid_value(kind, value)) {
         return request_field_status::invalid;
     }
+    if (application_role_ == http_field_list_role::sender && is_dictionary_field(kind)) {
+        dictionaries_.observe(kind);
+        return request_field_status::ok;
+    }
     // Empty #lists and the "*" alternative to #entity-tag must stand
     // alone across field lines (RFC 9110 §§5.2, 5.6.1.1, 13.1.1–2).
     const bool etag_list = kind == http_field_kind::if_match || kind == http_field_kind::if_none_match;
@@ -718,6 +853,9 @@ request_field_status request_field_state::validate_known(http_field_kind kind, s
             case http_field_kind::if_modified_since:
             case http_field_kind::if_unmodified_since:
             case http_field_kind::date:
+            case http_field_kind::etag:
+            case http_field_kind::from:
+            case http_field_kind::last_modified:
             case http_field_kind::user_agent:
             case http_field_kind::max_forwards:
             case http_field_kind::referer:
@@ -946,19 +1084,15 @@ bool valid_response_field_value(const http_field_classification& field, std::str
     if (field.response_bit_ == response_header_set_cookie) {
         return role == http_field_list_role::recipient || valid_generated_set_cookie(value);
     }
+    if (is_dictionary_field(field.kind_)) {
+        return role == http_field_list_role::recipient || valid_generated_dictionary(field.kind_, value);
+    }
     switch (field.kind_) {
         case http_field_kind::forwarded:
         case http_field_kind::early_data:
             return false;  // RFC 7239 §4, RFC 8470 §5.1: requests only, even at proxies.
         case http_field_kind::via:
             return role == http_field_list_role::recipient || valid_generated_via(value);
-        case http_field_kind::cdn_cache_control:
-        case http_field_kind::content_digest:
-        case http_field_kind::repr_digest:
-        case http_field_kind::want_content_digest:
-        case http_field_kind::want_repr_digest:
-        case http_field_kind::priority:
-            return role == http_field_list_role::recipient || valid_generated_dictionary(field.kind_, value);
         case http_field_kind::accept_patch:
             // RFC 5789 §3.1: 1#media-type, not a list of media ranges.
             return role == http_field_list_role::recipient || http_visit_list_members(value, role, [](std::string_view member) noexcept {
@@ -1016,6 +1150,9 @@ http_response_trailer_section validate_http_response_trailers(std::span<const ht
             throw std::invalid_argument("invalid HTTP response trailer section");
         }
     }
+    if (!lists.complete(trailers)) {
+        throw std::invalid_argument("repeated HTTP trailer dictionary key");
+    }
     if (!metadata.valid_range_units()) {
         throw std::invalid_argument("empty HTTP Accept-Ranges trailer");
     }
@@ -1025,7 +1162,7 @@ http_response_trailer_section validate_http_response_trailers(std::span<const ht
 
 namespace detail {
 
-http_request_trailer_status charge_http_request_trailer_field(http_field_section_budget& budget, std::string_view name, std::string_view value) noexcept {
+http_request_trailer_status request_trailer_state::charge(std::string_view name, std::string_view value) noexcept {
     const auto& field = classify_http_field_name(name);
     if (!field.valid_name(name) || !is_valid_http_header_value(value) || (is_integrity_field(field.kind_) && !valid_generated_dictionary(field.kind_, value))) {
         return http_request_trailer_status::invalid_field;
@@ -1033,9 +1170,17 @@ http_request_trailer_status charge_http_request_trailer_field(http_field_section
     if (forbidden_request_trailer(name, field)) {
         return http_request_trailer_status::forbidden_field;
     }
-    if (!budget.add_field(name, value)) {
+    const bool etag = field.kind_ == http_field_kind::etag;
+    if (etag && (has_etag_ || !is_valid_http_entity_tag(value))) {
+        return http_request_trailer_status::invalid_field;
+    }
+    if (!budget_.add_field(name, value)) {
         return http_request_trailer_status::section_too_large;
     }
+    if (is_integrity_field(field.kind_)) {
+        dictionaries_.observe(field.kind_);
+    }
+    has_etag_ = has_etag_ || etag;
     return http_request_trailer_status::accepted;
 }
 

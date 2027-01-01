@@ -245,9 +245,10 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
             return false;
         }
     }
-    if (!fields.complete()) {
+    if (!fields.complete(request_.headers_)) {
         return false;
     }
+    has_etag_ = fields.seen(http_field_kind::etag);
     // Direct HTTP/2 requests use :authority; HTTP/3 also allows Host alone.
     const bool has_host = fields.seen(http_field_kind::host);
     if (!binary_request_has_required_authority(version_, scheme, request_.target_, authority_.has_value() || (version_ == http_protocol_version::http3 && has_host))) {

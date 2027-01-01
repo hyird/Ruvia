@@ -296,6 +296,15 @@ TEST(Ruvia, http1_client_checks_combined_lists_and_if_range_before_writing) {
         EXPECT_EQ(std::get<http1_client_request_prepare_error>(result), http1_client_request_prepare_error::invalid_header);
         EXPECT_TRUE(all_eq(output, 'z'));
     };
+    constexpr http_header_view repeated_key[]{{"Priority", "u=3"}, {"X-Extra", "1"}, {"priority", "i, u=1"}};
+    reject(repeated_key);
+    const auto forwarded_keys = prepare_field_request(0, repeated_key, output, http_request_field_source::forwarded);
+    ASSERT_TRUE(std::holds_alternative<prepared_http1_client_request>(forwarded_keys));
+    EXPECT_NE(std::get<prepared_http1_client_request>(forwarded_keys).head().find("Priority: u=3\r\nX-Extra: 1\r\npriority: i, u=1\r\n"), std::string_view::npos);
+    constexpr http_header_view split_keys[]{{"Priority", "u=3"}, {"priority", "i"}};
+    const auto split = prepare_field_request(0, split_keys, output, generated);
+    ASSERT_TRUE(std::holds_alternative<prepared_http1_client_request>(split));
+    EXPECT_NE(std::get<prepared_http1_client_request>(split).head().find("Priority: u=3\r\npriority: i\r\n"), std::string_view::npos);
     constexpr http_header_view validator{"If-Range", R"("v1")"};
     constexpr http_header_view range{"Range", "bytes=0-1"};
     reject(std::span{&validator, 1});
@@ -321,11 +330,14 @@ TEST(Ruvia, http1_client_checks_combined_lists_and_if_range_before_writing) {
     reject(invalid_early);
     EXPECT_TRUE(std::holds_alternative<http1_client_request_prepare_error>(prepare_field_request(0, invalid_early, output, http_request_field_source::forwarded)));
     constexpr http_header_view duplicate_early[]{{"Early-Data", "1"}, {"early-data", "1"}};
-    for (const auto fields : {std::span{duplicate_limit}, std::span{duplicate_date}, std::span{duplicate_referer}, std::span{duplicate_location}, std::span{duplicate_range}, std::span{duplicate_capsule}, std::span{duplicate_early}}) {
+    constexpr http_header_view duplicate_from[]{{"From", "a@example.org"}, {"from", "b@example.org"}};
+    constexpr http_header_view duplicate_etag[]{{"ETag", "\"one\""}, {"etag", "W/\"two\""}};
+    constexpr http_header_view duplicate_modified[]{{"Last-Modified", "Sun, 06 Nov 1994 08:49:37 GMT"}, {"last-modified", "Sun, 06 Nov 1994 08:49:37 GMT"}};
+    for (const auto fields : {std::span{duplicate_limit}, std::span{duplicate_date}, std::span{duplicate_referer}, std::span{duplicate_location}, std::span{duplicate_range}, std::span{duplicate_capsule}, std::span{duplicate_early}, std::span{duplicate_from}, std::span{duplicate_etag}, std::span{duplicate_modified}}) {
         reject(fields);
         EXPECT_TRUE(std::holds_alternative<http1_client_request_prepare_error>(prepare_field_request(0, fields, output, http_request_field_source::forwarded)));
     }
-    for (const auto field : {http_header_view{"Referer", "/old#fragment"}, {"Content-Type", "multipart/mixed"}, {"Priority", "u=2, ext=@0"}, {"Set-Cookie", "a=b"}, {"WWW-Authenticate", "Basic"}, {"Accept-Query", "application/sql"}, {"Accept-Patch", "text/patch"}, {"Content-Location", "bad escape%"}, {"Content-Range", "bytes 4-3/*"}, {"Content-Language", "en_US"}, {"Capsule-Protocol", "1"}, {"Priority", "u=9, i=?1"}, {"Content-Digest", "custom=:YQ:"}, {"Want-Repr-Digest", "sha-512=11"}, {"CDN-Cache-Control", "max-age=60"}, {"User-Agent", "agent/"}, {"Forwarded", "for=192.0.2.1;FoR=unknown"}, {"Origin", "https://a.test https://a.test"}, {"Authorization", "Digest realm = \"old\""}, {"Proxy-Authorization", "Custom a=b,"}}) {
+    for (const auto field : {http_header_view{"Referer", "/old#fragment"}, {"From", "a@b, c@d"}, {"ETag", "unquoted"}, {"Last-Modified", "Sunday, 06-Nov-94 08:49:37 GMT"}, {"Content-Type", "multipart/mixed"}, {"Priority", "u=2, ext=@0"}, {"Set-Cookie", "a=b"}, {"WWW-Authenticate", "Basic"}, {"Accept-Query", "application/sql"}, {"Accept-Patch", "text/patch"}, {"Content-Location", "bad escape%"}, {"Content-Range", "bytes 4-3/*"}, {"Content-Language", "en_US"}, {"Capsule-Protocol", "1"}, {"Priority", "u=9, i=?1"}, {"Content-Digest", "custom=:YQ:"}, {"Want-Repr-Digest", "sha-512=11"}, {"CDN-Cache-Control", "max-age=60"}, {"User-Agent", "agent/"}, {"Forwarded", "for=192.0.2.1;FoR=unknown"}, {"Origin", "https://a.test https://a.test"}, {"Authorization", "Digest realm = \"old\""}, {"Proxy-Authorization", "Custom a=b,"}}) {
         const std::array fields{field};
         reject(fields);
         const auto forwarded = prepare_field_request(0, fields, output, http_request_field_source::forwarded);
@@ -951,6 +963,11 @@ TEST(Ruvia, http1_streaming_request_declares_and_validates_trailers) {
     finish_buf.fill('X');
     const http_header_view forbidden_trailer[] = {{"Content-Length", "0"}};
     EXPECT_TRUE(!writer.plan_finish(finish_buf, forbidden_trailer).has_value() && finish_buf.front() == 'X');
+    constexpr http_header_view repeated[]{{"Content-Digest", "a=:YQ==:"}, {"content-digest", "a=:Yg==:"}};
+    const auto duplicate_key = writer.plan_finish(finish_buf, repeated);
+    ASSERT_FALSE(duplicate_key.has_value());
+    EXPECT_EQ(duplicate_key.error(), http1_request_content_write_error::invalid_trailer);
+    EXPECT_TRUE(all_eq(finish_buf, 'X'));
     const http_header_view valid_trailer[] = {{"Digest", "value"}};
     EXPECT_TRUE(writer.plan_finish(finish_buf, valid_trailer).has_value());
 
@@ -962,6 +979,23 @@ TEST(Ruvia, http1_streaming_request_declares_and_validates_trailers) {
     EXPECT_EQ(fixed_request->head(), "POST / HTTP/1.1\r\nHost: example.com\r\nTrailer: \r\nContent-Length: 3\r\n\r\n");
     const http_header_view forbidden_decl[] = {{"Trailer", "Content-Length"}};
     EXPECT_EQ(std::get<http1_client_request_prepare_error>(prepare_http1_client_request(origin, {.method_ = "POST", .headers_ = forbidden_decl, .content_ = http_request_content_plan::streaming()}, head)), http1_client_request_prepare_error::invalid_header);
+}
+
+TEST(Ruvia, http1_request_etag_is_unique_across_head_and_trailers) {
+    constexpr http_header_view fields[]{{"ETag", "\"head\""}};
+    const prepared_fixture prepared(origin_for("example.test", 80), {.method_ = "POST", .headers_ = fields, .content_ = http_request_content_plan::streaming()});
+    http1_request_content_writer writer(std::get<prepared_http1_client_request>(prepared.result_));
+    constexpr http_header_view tail[]{{"eTag", "W/\"tail\""}};
+    std::array<char, 64> output;
+    output.fill('z');
+    EXPECT_EQ(writer.plan_finish(output, tail).error(), http1_request_content_write_error::invalid_trailer);
+    EXPECT_TRUE(all_eq(output, 'z'));
+    EXPECT_EQ(writer.plan_finish(output).value(), "0\r\n\r\n");
+
+    auto other = chunked_request_writer();
+    constexpr http_header_view duplicate[]{{"ETag", "\"one\""}, tail[0]};
+    EXPECT_EQ(other.plan_finish(output, duplicate).error(), http1_request_content_write_error::invalid_trailer);
+    EXPECT_EQ(other.plan_finish(output, tail).value(), "0\r\neTag: W/\"tail\"\r\n\r\n");
 }
 
 TEST(Ruvia, http1_request_combines_te_and_trailer_field_lines_before_sending) {
