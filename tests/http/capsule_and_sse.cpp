@@ -512,9 +512,11 @@ TEST(Ruvia, http_capsule_decoder_push_pull_state_reset_and_budgets) {
     const auto rep = state_dec.feed(as_bytes(one), http_stream_end::end_stream, capture::fn, &c1);
     EXPECT_TRUE(rep.holds<decode_complete>() && rep.consumed_bytes() == 0U && c1.body_ == "hello");
     state_dec.reset();
-    const auto cut = state_dec.feed(as_bytes(one).first(one.size() - 1), http_stream_end::end_stream, nullptr, nullptr);
-    EXPECT_TRUE(cut.holds<http_capsule_decode_failure>() && cut.get_if<http_capsule_decode_failure>()->error() == http_capsule_decode_error::truncated && state_dec.state() == codec_state::failed);
-    state_dec.reset();
+    for (std::size_t split = 1; split < one.size(); ++split) {
+        const auto cut = state_dec.feed(as_bytes(one).first(split), http_stream_end::end_stream, nullptr, nullptr);
+        EXPECT_TRUE(cut.holds<http_capsule_decode_failure>() && cut.get_if<http_capsule_decode_failure>()->error() == http_capsule_decode_error::truncated && state_dec.state() == codec_state::failed);
+        state_dec.reset();
+    }
     EXPECT_TRUE(state_dec.state() == codec_state::active && state_dec.feed(as_bytes(one), http_stream_end::end_stream, capture::fn, &c2).holds<decode_complete>() && state_dec.state() == codec_state::finished && c2.body_ == "hello");
 
     const std::vector<std::pair<std::uint64_t, std::string>> expected{{0x123456789ULL, "first"}, {0, ""}, {7, "last"}};
@@ -552,12 +554,13 @@ TEST(Ruvia, http_capsule_retention_limits_fin_and_streaming) {
     append_capsule(wire, 0, std::string("\x03", 1) + std::string(200, 'c'));
     append_capsule(wire, 0, std::string("\x40\x00", 2) + "two-byte-zero");
     append_capsule(wire, 0, std::string("\0", 1) + "after");
-    append_capsule(wire, 0, std::string("\x41", 1));
-    const std::vector<std::pair<std::uint64_t, std::string>> kept_expected{{0, std::string("\x40\x00", 2) + "two-byte-zero"}, {0, std::string("\0", 1) + "after"}, {0, std::string("\x41", 1)}};
+    append_capsule(wire, 0, std::string("\xc0\x01", 2));
+    append_capsule(wire, 0, std::string("\0", 1) + "next");
+    const std::vector<std::pair<std::uint64_t, std::string>> kept_expected{{0, std::string("\x40\x00", 2) + "two-byte-zero"}, {0, std::string("\0", 1) + "after"}, {0, std::string("\xc0\x01", 2)}, {0, std::string("\0", 1) + "next"}};
     for (const std::size_t block : {std::size_t{1}, std::size_t{7}, wire.size()}) {
         http_capsule_decoder dec({.max_capsule_bytes_ = 100});
         capture cap;
-        EXPECT_TRUE(pull_blocks(dec, as_bytes(wire), block, udp_payloads, cap) == kept_expected && dec.state() == codec_state::finished && cap.ends_ == 3U);
+        EXPECT_TRUE(pull_blocks(dec, as_bytes(wire), block, udp_payloads, cap) == kept_expected && dec.state() == codec_state::finished && cap.ends_ == kept_expected.size());
     }
 
     append_capsule(dgrams, 0x17, std::string(200, 'u'));

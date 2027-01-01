@@ -156,11 +156,12 @@ private:
     [[nodiscard]] step_outcome consume_context_id(byte_view& input, http_capsule_callback callback, void* context, bool one, http_capsule_retention retention, bool& completed);
     [[nodiscard]] step_outcome deliver_payload(byte_view& input, http_capsule_callback callback, void* context, bool one, bool& completed);
     [[nodiscard]] http_capsule_feed_result feed_impl(byte_view input, http_stream_end end_stream, http_capsule_callback callback, void* context, bool one, http_capsule_retention retention);
+    [[nodiscard]] byte_view take_integer(byte_view& input, std::uint64_t limit) noexcept;
     http_capsule_options config_;
-    std::array<std::byte, 16> header_{};
-    std::array<std::byte, 8> context_id_{};
-    std::size_t header_size_{0}, type_size_{0}, context_id_size_{0};
+    std::array<std::byte, 8> partial_{};
     std::uint64_t type_{0}, remaining_{0};
+    std::uint8_t buffered_{0};
+    bool have_type_{false};
     payload_mode mode_{payload_mode::deliver};
     bool payload_{false}, feeding_{false};
     codec_state state_{codec_state::active};

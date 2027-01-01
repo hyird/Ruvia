@@ -57,9 +57,8 @@ http_capsule_decoder::http_capsule_decoder(http_capsule_options config) :
 }
 
 void http_capsule_decoder::reset() noexcept {
-    header_size_ = 0;
-    type_size_ = 0;
-    context_id_size_ = 0;
+    buffered_ = 0;
+    have_type_ = false;
     type_ = 0;
     remaining_ = 0;
     mode_ = payload_mode::deliver;
@@ -86,24 +85,35 @@ http_capsule_decoder::step_outcome http_capsule_decoder::finish_capsule_delivery
     return one ? step_outcome::stop_boundary : step_outcome::continue_;
 }
 
-http_capsule_decoder::step_outcome http_capsule_decoder::consume_header(byte_view& input, http_capsule_callback callback_value, void* context_value, bool one, http_capsule_retention retention, bool& completed) {
-    header_[header_size_++] = input.front();
-    input = input.subspan(1);
-    if (type_size_ == 0) {
-        const auto type = decode_quic_varint(byte_view(header_).first(header_size_));
-        if (!type) {
-            return step_outcome::continue_;
-        }
-        type_ = type->value_;
-        type_size_ = type->encoded_bytes_;
+// Type, length and Context ID never overlap. Borrow contiguous wire bytes;
+// retain only a split integer, never crossing the current capsule boundary.
+byte_view http_capsule_decoder::take_integer(byte_view& input, std::uint64_t limit) noexcept {
+    const auto width = detail::quic_varint_width(buffered_ ? partial_[0] : input.front());
+    const auto needed = static_cast<std::size_t>((std::min<std::uint64_t>)(width - buffered_, limit));
+    const auto count = (std::min)(needed, input.size());
+    const auto part = input.first(count);
+    input = input.subspan(count);
+    if (!buffered_ && count == needed) {
+        return part;
     }
-    const auto length = decode_quic_varint(byte_view(header_).subspan(type_size_, header_size_ - type_size_));
-    if (!length) {
+    std::ranges::copy(part, partial_.begin() + buffered_);
+    const auto total = buffered_ + count;
+    buffered_ = count == needed ? 0 : static_cast<std::uint8_t>(total);
+    return byte_view(partial_).first(total);
+}
+
+http_capsule_decoder::step_outcome http_capsule_decoder::consume_header(byte_view& input, http_capsule_callback callback_value, void* context_value, bool one, http_capsule_retention retention, bool& completed) {
+    const auto integer = decode_quic_varint(take_integer(input, quic_varint_max));
+    if (!integer) {
         return step_outcome::continue_;
     }
-    remaining_ = length->value_;
-    header_size_ = 0;
-    type_size_ = 0;
+    if (!have_type_) {
+        type_ = integer->value_;
+        have_type_ = true;
+        return step_outcome::continue_;
+    }
+    remaining_ = integer->value_;
+    have_type_ = false;
     const bool kept_type = retention == http_capsule_retention::all || type_ == http_datagram_capsule_type;
     if (!kept_type) {
         // RFC 9297 section 3.2: drop and skip over it, at any length.
@@ -112,7 +122,6 @@ http_capsule_decoder::step_outcome http_capsule_decoder::consume_header(byte_vie
         // RFC 9298 section 5: an unknown Context ID drops the
         // datagram, so the limits wait for the Context ID.
         mode_ = payload_mode::context_id;
-        context_id_size_ = 0;
     } else if (remaining_ > config_.max_capsule_bytes_) {
         return step_outcome::limit_exceeded;
     } else {
@@ -126,10 +135,10 @@ http_capsule_decoder::step_outcome http_capsule_decoder::consume_header(byte_vie
 }
 
 http_capsule_decoder::step_outcome http_capsule_decoder::consume_context_id(byte_view& input, http_capsule_callback callback_value, void* context_value, bool one, http_capsule_retention retention, bool& completed) {
-    context_id_[context_id_size_++] = input.front();
-    input = input.subspan(1);
-    --remaining_;
-    const auto context_id = decode_quic_varint(byte_view(context_id_).first(context_id_size_));
+    const auto before = input.size();
+    const auto prefix = take_integer(input, remaining_);
+    remaining_ -= before - input.size();
+    const auto context_id = decode_quic_varint(prefix);
     if (!context_id && remaining_ != 0) {
         return step_outcome::continue_;
     }
@@ -147,11 +156,11 @@ http_capsule_decoder::step_outcome http_capsule_decoder::consume_context_id(byte
     }
     // The completion call keeps this DATAGRAM; include the prefix
     // buffered while the retention decision was pending.
-    if (context_id_size_ + remaining_ > config_.max_capsule_bytes_) {
+    if (prefix.size() + remaining_ > config_.max_capsule_bytes_) {
         return step_outcome::limit_exceeded;
     }
     mode_ = payload_mode::deliver;
-    return finish_capsule_delivery(byte_view(context_id_).first(context_id_size_), !payload_, callback_value, context_value, one, completed);
+    return finish_capsule_delivery(prefix, !payload_, callback_value, context_value, one, completed);
 }
 
 http_capsule_decoder::step_outcome http_capsule_decoder::deliver_payload(byte_view& input, http_capsule_callback callback_value, void* context_value, bool one, bool& completed) {
@@ -214,7 +223,7 @@ http_capsule_feed_result http_capsule_decoder::feed_impl(byte_view input, http_s
         }
         const auto consumed = initial_size - input.size();
         if (fin && input.empty()) {
-            if (payload_ || header_size_ != 0) {
+            if (payload_ || have_type_ || buffered_ != 0) {
                 return fail(http_capsule_decode_error::truncated);
             }
             state_ = codec_state::finished;

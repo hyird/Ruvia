@@ -38,17 +38,22 @@ enum class quic_varint_error : std::uint8_t {
         : 8;
 }
 
+namespace detail {
+[[nodiscard]] constexpr std::size_t quic_varint_width(std::byte first) noexcept {
+    return std::size_t{1} << (std::to_integer<unsigned int>(first) >> 6);
+}
+}  // namespace detail
+
 // Returns nullopt until `input` holds the whole integer its first byte announces.
 [[nodiscard]] constexpr std::optional<quic_varint> decode_quic_varint(byte_view input) noexcept {
     if (input.empty()) {
         return std::nullopt;
     }
-    const auto first = std::to_integer<unsigned int>(input.front());
-    const std::size_t size = std::size_t{1} << (first >> 6);
+    const auto size = detail::quic_varint_width(input.front());
     if (input.size() < size) {
         return std::nullopt;
     }
-    std::uint64_t value = first & 0x3fU;
+    std::uint64_t value = std::to_integer<unsigned int>(input.front()) & 0x3fU;
     for (std::size_t i = 1; i < size; ++i) {
         value = (value << 8) | std::to_integer<unsigned int>(input[i]);
     }
