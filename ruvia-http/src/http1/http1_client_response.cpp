@@ -339,10 +339,6 @@ namespace {
     return http_upgrade_field_offers_protocol(offered_protocols, selected, http_field_list_role::recipient);
 }
 
-}  // namespace
-
-namespace {
-
 http1_client_status_line_parse_result_type parse_http1_client_status_line(std::string_view status_line) noexcept {
     // RFC 9112 §4 permits preceding whitespace and word separators.
     // Tolerate SP padding, not control bytes, at both boundaries.
@@ -352,8 +348,8 @@ http1_client_status_line_parse_result_type parse_http1_client_status_line(std::s
         }
     };
     skip_spaces();
-    const auto separator = status_line.find(' ');
-    if (separator == std::string_view::npos) {
+    constexpr auto separator = std::string_view("HTTP/1.1").size();
+    if (status_line.size() <= separator || status_line[separator] != ' ') {
         return tl::unexpected(http1_client_response_parse_error::invalid_status_line);
     }
 
