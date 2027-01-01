@@ -148,17 +148,15 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     return detail::parsed_http_date{.seconds_ = *time, .leap_second_ = second == 60};
 }
 
-[[nodiscard]] std::optional<detail::parsed_http_date> parse_imf_fixdate(std::string_view value, bool ignore_case) noexcept {
-    // Java's RFC_1123_DATE_TIME emits an unpadded day. Forwarded mail
-    // dates can spell UTC as +0000 or -0000 (RFC 5322 §3.3).
-    const bool numeric_zone = value.size() > http_imf_fixdate_size;
-    const auto suffix_size = std::string_view(" Nov 1994 08:49:37 GMT").size() + (numeric_zone ? 2U : 0U);
+[[nodiscard]] bool parse_clock(std::string_view clock, int& hour, int& minute, int& second) noexcept {
+    return clock[2] == ':' && clock[5] == ':' && detail::parse_fixed_digits(clock, 0, 2, hour) && detail::parse_fixed_digits(clock, 3, 2, minute) && detail::parse_fixed_digits(clock, 6, 2, second);
+}
+
+// Both callers verify the zone and remove it with its separating space.
+[[nodiscard]] std::optional<detail::parsed_http_date> parse_imf_calendar(std::string_view value, bool ignore_case) noexcept {
+    constexpr auto suffix_size = std::string_view(" Nov 1994 08:49:37").size();
     const auto suffix = value.substr(value.size() - suffix_size);
-    const auto zone = suffix.substr(19);
-    if (numeric_zone ? (zone != "+0000" && zone != "-0000") : !http_date_text_equals(zone, "GMT", ignore_case)) {
-        return std::nullopt;
-    }
-    if (value[3] != ',' || value[4] != ' ' || suffix[0] != ' ' || suffix[4] != ' ' || suffix[9] != ' ' || suffix[12] != ':' || suffix[15] != ':' || suffix[18] != ' ') {
+    if (value[3] != ',' || value[4] != ' ' || suffix[0] != ' ' || suffix[4] != ' ' || suffix[9] != ' ') {
         return std::nullopt;
     }
     int day = 0;
@@ -167,14 +165,14 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     int minute = 0;
     int second = 0;
     const auto month = month_index(suffix.substr(1, 3), ignore_case);
-    if (!detail::parse_fixed_digits(value, 5, value.size() - suffix_size - 5, day) || month == 0 || !detail::parse_fixed_digits(suffix, 5, 4, year) || !detail::parse_fixed_digits(suffix, 10, 2, hour) || !detail::parse_fixed_digits(suffix, 13, 2, minute) || !detail::parse_fixed_digits(suffix, 16, 2, second)) {
+    if (month == 0 || !detail::parse_fixed_digits(value, 5, value.size() - suffix_size - 5, day) || !detail::parse_fixed_digits(suffix, 5, 4, year) || !parse_clock(suffix.substr(10), hour, minute, second)) {
         return std::nullopt;
     }
     return make_parsed_http_date(year, month, day, hour, minute, second, value.substr(0, 3), ignore_case);
 }
 
 [[nodiscard]] std::optional<detail::parsed_http_date> parse_asctime_date(std::string_view value, bool ignore_case) noexcept {
-    if (value[3] != ' ' || value[7] != ' ' || value[10] != ' ' || value[13] != ':' || value[16] != ':' || value[19] != ' ') {
+    if (value[3] != ' ' || value[7] != ' ' || value[10] != ' ' || value[19] != ' ') {
         return std::nullopt;
     }
     const auto month = month_index(value.substr(4, 3), ignore_case);
@@ -185,7 +183,7 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     int minute = 0;
     int second = 0;
     int year = 0;
-    if (month == 0 || !detail::parse_fixed_digits(value, padded_day ? 9 : 8, padded_day ? 1 : 2, day) || !detail::parse_fixed_digits(value, 11, 2, hour) || !detail::parse_fixed_digits(value, 14, 2, minute) || !detail::parse_fixed_digits(value, 17, 2, second) || !detail::parse_fixed_digits(value, 20, 4, year)) {
+    if (month == 0 || !detail::parse_fixed_digits(value, padded_day ? 9 : 8, padded_day ? 1 : 2, day) || !parse_clock(value.substr(11, 8), hour, minute, second) || !detail::parse_fixed_digits(value, 20, 4, year)) {
         return std::nullopt;
     }
     return make_parsed_http_date(year, month, day, hour, minute, second, value.substr(0, 3), ignore_case);
@@ -203,7 +201,7 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
         return std::nullopt;
     }
     const auto body = value.substr(weekday_size + separator.size());
-    if (body[2] != '-' || body[6] != '-' || body[9] != ' ' || body[12] != ':' || body[15] != ':' || body[18] != ' ' || !http_date_text_equals(body.substr(19, 3), "GMT", ignore_case)) {
+    if (body[2] != '-' || body[6] != '-' || body[9] != ' ' || !http_date_text_equals(body.substr(18), " GMT", ignore_case)) {
         return std::nullopt;
     }
     int day = 0;
@@ -212,7 +210,7 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     int minute = 0;
     int second = 0;
     const auto month = month_index(body.substr(3, 3), ignore_case);
-    if (!detail::parse_fixed_digits(body, 0, 2, day) || month == 0 || !detail::parse_fixed_digits(body, 7, 2, short_year) || !detail::parse_fixed_digits(body, 10, 2, hour) || !detail::parse_fixed_digits(body, 13, 2, minute) || !detail::parse_fixed_digits(body, 16, 2, second)) {
+    if (month == 0 || !detail::parse_fixed_digits(body, 0, 2, day) || !detail::parse_fixed_digits(body, 7, 2, short_year) || !parse_clock(body.substr(10, 8), hour, minute, second)) {
         return std::nullopt;
     }
     using namespace std::chrono;
@@ -273,7 +271,7 @@ constexpr auto http_date_first_second = detail::utc_year_start(1900);
 }  // namespace
 
 bool detail::valid_generated_http_date(std::string_view value) noexcept {
-    return value.size() == http_imf_fixdate_size && parse_imf_fixdate(value, false).has_value();
+    return value.size() == http_imf_fixdate_size && value.ends_with(" GMT") && parse_imf_calendar(value.substr(0, http_imf_fixdate_size - 4), false).has_value();
 }
 
 std::optional<std::array<char, http_imf_fixdate_size>> format_http_date(std::time_t value) noexcept {
@@ -303,7 +301,14 @@ std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::stri
         return parse_asctime_date(value, ignore_case);
     }
     if (value.size() >= http_imf_fixdate_size - 1 && value.size() <= http_imf_fixdate_size + 2 && value[3] == ',') {
-        return parse_imf_fixdate(value, ignore_case);
+        // A one-digit day and zero-offset mail dates are input-only.
+        const bool numeric = value.size() > http_imf_fixdate_size;
+        const auto zone_start = value.size() - (numeric ? 6U : 4U);
+        const auto zone = value.substr(zone_start);
+        if (numeric ? (zone != " +0000" && zone != " -0000") : (!http_date_text_equals(zone, " GMT", ignore_case) && !http_date_text_equals(zone, " UTC", ignore_case))) {
+            return std::nullopt;
+        }
+        return parse_imf_calendar(value.substr(0, zone_start), ignore_case);
     }
     return parse_rfc850_date(value, ignore_case, rfc850_reference);
 }
@@ -329,14 +334,14 @@ std::optional<std::time_t> parse_http_date(std::string_view value, std::optional
 
 std::optional<std::chrono::sys_time<std::chrono::microseconds>> parse_rfc3339_utc(std::string_view value) noexcept {
     // Minimum "YYYY-MM-DDTHH:MM:SSZ" is 20 bytes.
-    if (value.size() < 20 || (value[10] != 'T' && value[10] != 't' && value[10] != ' ') || value[13] != ':' || value[16] != ':') {
+    if (value.size() < 20 || (value[10] != 'T' && value[10] != 't' && value[10] != ' ')) {
         return std::nullopt;
     }
     const auto date = try_parse_civil_date(value.substr(0, civil_date_wire_size));
     int hour = 0;
     int minute = 0;
     int second = 0;
-    if (!date || !detail::parse_fixed_digits(value, 11, 2, hour) || !detail::parse_fixed_digits(value, 14, 2, minute) || !detail::parse_fixed_digits(value, 17, 2, second) || hour > 23 || minute > 59 || second > 60) {
+    if (!date || !parse_clock(value.substr(11, 8), hour, minute, second) || hour > 23 || minute > 59 || second > 60) {
         return std::nullopt;
     }
     std::size_t pos = 19;
