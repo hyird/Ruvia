@@ -2120,6 +2120,11 @@ TEST(Ruvia, http_date_rfc850_rolling_century_and_leap_seconds) {
     // Exactly 50 years ahead is 2044; one second later rolls back to 1944.
     EXPECT_EQ(parse_http_date("Sunday, 6-Nov-44 08:49:37 GMT", sunday), std::time_t{2362034977});
     EXPECT_EQ(parse_http_date("Monday, 06-Nov-44 08:49:38 GMT", sunday), std::time_t{-793725022});
+    // The window selects the year before calendar validation. 2100 has no February 29.
+    constexpr auto leap_day = "Tuesday, 29-Feb-00 00:00:00 GMT";
+    EXPECT_EQ(parse_http_date(leap_day, sunday), std::time_t{951782400});
+    constexpr auto march_2050 = std::chrono::sys_days{std::chrono::year{2050} / 3 / 1};
+    EXPECT_FALSE(parse_http_date(leap_day, std::chrono::system_clock::to_time_t(march_2050)));
     EXPECT_EQ(parse_http_date("Wednesday, 09-Nov-94 08:49:37 GMT", sunday), std::time_t{784370977});
     for (const auto wire : {"Sunday, 6-Nov-1994 08:49:37 GMT", "Sunday, 06 Nov 1994 08:49:37 UTC"}) {
         EXPECT_EQ(parse_http_date(wire), sunday) << wire;

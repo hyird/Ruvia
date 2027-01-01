@@ -219,12 +219,6 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     if (year > upper_year || (year == upper_year && date_fields > reference_fields)) {
         year -= 100;
     }
-    // A year ending in 00 can represent February 29 only every 400 years.
-    // If the selected century has no leap day, use the most recent one
-    // that can represent this timestamp.
-    if (wire_year == 0 && month == 2 && day == 29) {
-        year -= year % 400;
-    }
     return make_parsed_http_date(year, month, day, hour, minute, second, name, ignore_case);
 }
 
