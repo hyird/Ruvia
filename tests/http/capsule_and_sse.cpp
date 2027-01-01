@@ -713,6 +713,22 @@ TEST(Ruvia, sse_formatting_validation_and_utf8_round_trip) {
     }
 }
 
+TEST(Ruvia, sse_comment_preserves_aliased_terminator_as_last_line) {
+    for (const bool grow : {false, true}) {
+        std::string output = "prefix";
+        if (grow) {
+            output.resize(output.capacity() - 5, 'x');
+        } else {
+            output.reserve(64);
+        }
+        output.append("\r\nx\n\r");
+        const auto expected = output + std::string(":\n: x\n:\n: \0\n\n"sv);
+        const std::string_view comment(output.data() + output.size() - 5, 6);
+        append_sse_comment(output, comment);
+        EXPECT_EQ(output, expected);
+    }
+}
+
 TEST(Ruvia, sse_parser_whatwg_fields_chunks_line_endings_bom_retry_and_utf8) {
     sse_parser parser, byte_p, one_p, rp;
     EXPECT_TRUE(parse_chunks(parser, {whatwg_stream}) == whatwg_events && parser.state() == codec_state::active && parser.last_event_id().empty() && parse_chunks(parser, {"id: 9\nevent: ignored\n\n"}).empty() && parser.last_event_id() == "9");
