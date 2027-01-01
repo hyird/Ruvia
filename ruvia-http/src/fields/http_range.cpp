@@ -769,7 +769,8 @@ void http_byte_range_slicer::write(std::uint64_t chunk_offset, std::string_view 
         current_offset_ = chunk_offset + chunk.size();
         return;
     }
-    const auto needed_offset = range_at(range_index_).offset_ + range_progress_;
+    const auto current = range_at(range_index_);
+    const auto needed_offset = current.offset_ + range_progress_;
     if (chunk_offset > needed_offset) {
         throw std::invalid_argument("HTTP byte-range slicer chunk skipped over required range bytes");
     }
@@ -781,85 +782,76 @@ void http_byte_range_slicer::write(std::uint64_t chunk_offset, std::string_view 
     }
 
     const detail::http_append_text_source source(chunk, output);
-    if (single_mode_) {
+    auto delimiter_progress = delimiter_progress_;
+    // Inside an open part there is no framing to measure or append.
+    if (single_mode_ || (range_progress_ != 0 && chunk_end < current.offset_ + current.length_)) {
         const auto start = static_cast<std::size_t>(needed_offset - chunk_offset);
-        const auto count = (std::min<std::uint64_t>)(single_range_.length_ - range_progress_, chunk_size - start);
-        source.append(output, start, static_cast<std::size_t>(count));
+        const auto count = static_cast<std::size_t>((std::min<std::uint64_t>)(current.length_ - range_progress_, chunk_size - start));
+        if (!single_mode_) {
+            delimiter_progress = scan_range_payload(chunk, boundary_, delimiter_progress);
+        }
+        source.append(output, start, count);
+        delimiter_progress_ = delimiter_progress;
         current_offset_ = chunk_end;
         range_progress_ += count;
-        if (range_progress_ == single_range_.length_) {
+        if (range_progress_ == current.length_) {
             ++range_index_;
         }
         return;
     }
-    auto delimiter_progress = delimiter_progress_;
+
+    // Preflight before reserve can invalidate an aliased chunk. The resulting
+    // cursor describes all completed parts and at most one partial tail.
     const auto output_size = output.size();
     std::size_t planned_bytes = 0;
-    {
-        const auto fixed_part_head = boundary_prefix.size() + boundary_.size() + (media_type_.empty() ? 0 : part_type_prefix.size() + media_type_.size()) + part_range_prefix.size() + detail::http_content_range_fixed_size(representation_length_) + part_head_end.size();
-        auto dry_index = range_index_;
-        auto dry_progress = range_progress_;
-        const auto add_planned = [&](std::size_t bytes) {
-            if (bytes > output.max_size() - output_size - planned_bytes) {
-                throw std::length_error("HTTP byte-range slicer output exceeds string size limit");
-            }
-            planned_bytes += bytes;
-        };
-        while (dry_index < total_ranges) {
-            const auto& range = ranges_[dry_index];
-            const std::uint64_t next_needed = range.offset_ + dry_progress;
-            if (chunk_end <= next_needed) {
-                break;
-            }
-            if (dry_progress == 0) {
-                add_planned(fixed_part_head + detail::http_content_range_bounds_size(range));
-            }
-            const auto slice_start = static_cast<std::size_t>(next_needed - chunk_offset);
-            const auto copy_bytes = static_cast<std::size_t>((std::min<std::uint64_t>)(range.length_ - dry_progress, chunk_size - slice_start));
-            add_planned(copy_bytes);
-            delimiter_progress = scan_range_payload(chunk.substr(slice_start, copy_bytes), boundary_, dry_progress == 0 ? 2 : delimiter_progress);
-            dry_progress += copy_bytes;
-            if (dry_progress != range.length_) {
-                break;
-            }
-            add_planned(part_end.size());
-            ++dry_index;
-            dry_progress = 0;
+    const auto add_planned = [&](std::size_t bytes) {
+        if (bytes > output.max_size() - output_size - planned_bytes) {
+            throw std::length_error("HTTP byte-range slicer output exceeds string size limit");
         }
-        if (dry_index == total_ranges) {
-            add_planned(boundary_prefix.size() + boundary_.size() + multipart_end.size());
+        planned_bytes += bytes;
+    };
+    const auto fixed_part_head = boundary_prefix.size() + boundary_.size() + (media_type_.empty() ? 0 : part_type_prefix.size() + media_type_.size()) + part_range_prefix.size() + detail::http_content_range_fixed_size(representation_length_) + part_head_end.size();
+    auto index = range_index_;
+    auto progress = range_progress_;
+    while (index < total_ranges && ranges_[index].offset_ < chunk_end) {
+        const auto& range = ranges_[index];
+        if (progress == 0) {
+            add_planned(fixed_part_head + detail::http_content_range_bounds_size(range));
         }
+        const auto start = static_cast<std::size_t>(range.offset_ + progress - chunk_offset);
+        const auto count = static_cast<std::size_t>((std::min<std::uint64_t>)(range.length_ - progress, chunk_size - start));
+        add_planned(count);
+        delimiter_progress = scan_range_payload(chunk.substr(start, count), boundary_, progress == 0 ? 2 : delimiter_progress);
+        progress += count;
+        if (progress != range.length_) {
+            break;
+        }
+        add_planned(part_end.size());
+        ++index;
+        progress = 0;
+    }
+    if (index == total_ranges) {
+        add_planned(boundary_prefix.size() + boundary_.size() + multipart_end.size());
     }
     output.reserve(output_size + planned_bytes);
     detail::http_string_wire_sink sink(output);
-    auto index = range_index_;
-    auto progress = range_progress_;
     try {
-        while (index < total_ranges) {
-            const auto& range = ranges_[index];
-            const std::uint64_t next_needed = range.offset_ + progress;
-            if (chunk_end <= next_needed) {
-                break;
-            }
-            if (progress == 0) {
+        for (auto i = range_index_; i < index + (progress != 0); ++i) {
+            const auto& range = ranges_[i];
+            const auto begin = i == range_index_ ? range_progress_ : 0;
+            if (begin == 0) {
                 append_range_part_head(sink, boundary_, media_type_, range, representation_length_);
             }
-            const auto slice_start = static_cast<std::size_t>(next_needed - chunk_offset);
-            const auto copy_bytes = static_cast<std::size_t>((std::min<std::uint64_t>)(range.length_ - progress, chunk_size - slice_start));
-            source.append(output, slice_start, copy_bytes);
-            progress += copy_bytes;
-            if (progress != range.length_) {
-                break;
+            const auto end = i == index ? progress : range.length_;
+            source.append(output, static_cast<std::size_t>(range.offset_ + begin - chunk_offset), static_cast<std::size_t>(end - begin));
+            if (i != index) {
+                output.append(part_end);
             }
-            output.append(part_end);
-            ++index;
-            progress = 0;
         }
         if (index == total_ranges) {
             append_multipart_range_end(sink, boundary_);
         }
     } catch (...) {
-        // All writes append; shrinking restores the original bytes without allocation.
         output.erase(output_size);
         throw;
     }

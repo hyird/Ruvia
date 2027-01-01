@@ -165,6 +165,14 @@ TEST(RuviaHttpPublicApi, byte_range_slicer_streaming_aliasing_and_move_semantics
     slicer.finish();
     EXPECT_TRUE(slicer.complete() && sliced == expected);
 
+    // Every pair of cuts, including empty chunks, gaps and partial part tails.
+    for (std::size_t first = 0; first <= payload.size(); ++first) {
+        for (auto second = first; second <= payload.size(); ++second) {
+            slicer.reset();
+            EXPECT_EQ(slice_all(slicer, {payload.substr(0, first), payload.substr(first, second - first), payload.substr(second)}), expected) << first << ", " << second;
+        }
+    }
+
     // Suffix, open-ended, clamped, and adjacent ranges emit identical single-range metadata.
     constexpr std::string_view digits = "0123456789";
     for (const auto field : {"bytes=-3", "bytes=7-", "bytes=7-99", "bytes=7-7,8-9"}) {
@@ -232,6 +240,15 @@ TEST(RuviaHttpPublicApi, multipart_ranges_reserve_delimiter_prefixes_only_inside
         slicer.finish();
         EXPECT_EQ(out, materialize_multipart(ruvia::make_http_multipart_byte_range_plan(ranges, safe.size(), {}, "part"), safe));
     }
+
+    ruvia::http_byte_range_slicer continued(ranges, payload.size(), {}, "part");
+    std::string prefix;
+    continued.write(payload.substr(0, 3), prefix);
+    continued.write(payload.substr(3, 4), prefix);
+    const auto saved = prefix;
+    EXPECT_THROW(continued.write(payload.substr(7, 2), prefix), std::invalid_argument);
+    EXPECT_EQ(prefix, saved);
+    EXPECT_EQ(continued.current_offset(), 7U);
 
     const auto second = ruvia::resolve_http_byte_range_set("bytes=0-0,3-", payload.size());
     ruvia::http_byte_range_slicer slicer(second, payload.size(), {}, "part");
