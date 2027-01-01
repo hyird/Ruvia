@@ -566,6 +566,15 @@ TEST(Ruvia, ws_fragmentation_utf8_and_interleaved_controls) {
     }
 }
 
+TEST(Ruvia, ws_split_utf8_must_fit_before_committing_a_fragment) {
+    websocket_protocol sender({.send_message_limit_ = protocol_byte_limit::limited(5)});
+    send_ok(sender, websocket_opcode::text, "x", {.final_ = false});
+    EXPECT_EQ(sender.submit_borrowed_frame(websocket_opcode::text, "a\xf0", {.final_ = false}), websocket_frame_submit_status::message_too_large);
+    send_ok(sender, websocket_opcode::text, "\xf0", {.final_ = false});
+    send_ok(sender, websocket_opcode::text, "\x9f\x99\x82");
+    EXPECT_EQ(drain(sender), "\x01\x01x\x00\x01\xf0\x80\x03\x9f\x99\x82"sv);
+}
+
 TEST(Ruvia, ws_invalid_utf8_fragment_fails_before_interleaved_control) {
     websocket_protocol receiver;
     feed_ok(receiver, masked_frame(0x01, "\xed"));

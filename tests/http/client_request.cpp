@@ -389,6 +389,19 @@ TEST(Ruvia, http1_client_combines_cookie_fields_on_the_wire) {
     ASSERT_NE(ready, nullptr);
     EXPECT_NE(ready->head().find("\r\nCookie: a=1; b=2\r\n"), std::string_view::npos);
     EXPECT_EQ(prepare_error({.headers_ = fields}), http1_client_request_prepare_error::header_too_large);
+
+    // CONNECT-UDP adds Host and two switch fields. Four crumbs still
+    // consume just one slot, leaving room for all three generated fields.
+    fields[2] = {"Cookie", "c=3"};
+    fields[3] = {"Cookie", "d=4"};
+    fields[4] = {"Capsule-Protocol", "?1"};
+    const prepared_fixture udp(origin, {.protocol_ = "connect-udp", .headers_ = std::span(fields).first(max_http_header_fields)});
+    const auto* handshake = std::get_if<prepared_http1_client_request>(&udp.result_);
+    ASSERT_NE(handshake, nullptr);
+    EXPECT_NE(handshake->head().find("\r\nCookie: a=1; b=2; c=3; d=4\r\n"), std::string_view::npos);
+    EXPECT_NE(handshake->head().find("\r\nConnection: Upgrade\r\n"), std::string_view::npos);
+    EXPECT_NE(handshake->head().find("\r\nUpgrade: connect-udp\r\n"), std::string_view::npos);
+    EXPECT_EQ(prepare_error({.protocol_ = "connect-udp", .headers_ = fields}), http1_client_request_prepare_error::header_too_large);
 }
 
 TEST(Ruvia, http_client_query_requires_media_type_even_without_content) {

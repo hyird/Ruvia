@@ -81,7 +81,7 @@ enum class capsule_protocol_state : std::uint8_t {
 };
 struct handshake_fields final {
     capsule_protocol_state capsule_protocol_{capsule_protocol_state::absent};
-    bool upgrade_{false}, upgrade_field_{false}, connection_{false}, connection_field_{false};
+    bool has_switch_fields_{false}, valid_switch_{false};
     bool forbidden_{false};
     std::optional<http_authority_view> host_;
 };
@@ -121,9 +121,9 @@ tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(con
             // RFC 9297 section 3.4: recipients handle a non-Boolean value as if the
             // field were absent; ?0 has the same meaning as absence. Only senders
             // require a single ?1 Capsule-Protocol field.
-            if (list_role == http_field_list_role::sender) {
-                const auto value = detail::http_sf_parser(field.value(), detail::http_sf_parser::mode::generate_rfc8941).boolean_item();
-                found.capsule_protocol_ = (found.capsule_protocol_ == capsule_protocol_state::absent && value == std::optional<bool>(true)) ? capsule_protocol_state::valid_true : capsule_protocol_state::invalid;
+            if (sending) {
+                const bool valid = found.capsule_protocol_ == capsule_protocol_state::absent && detail::http_sf_parser(field.value(), detail::http_sf_parser::mode::generate_rfc8941).boolean_item() == true;
+                found.capsule_protocol_ = valid ? capsule_protocol_state::valid_true : capsule_protocol_state::invalid;
             }
         } else if (kind == detail::http_field_kind::upgrade) {
             // RFC 9298 §3.3 and RFC 9484 §4.3 require one Upgrade field,
@@ -156,13 +156,11 @@ tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(con
     if (!binary && connection_role == detail::http_connection_field_role::sender && (!connection_options.covers_persistence_fields(known_bits) || (has_te && !connection_options.te()))) {
         return tl::unexpected(syntax_error);
     }
-    found.connection_field_ = connection_options.has_field();
-    found.connection_ = connection_options.upgrade() && ((!response && !sending) || !connection_options.close());
-    found.upgrade_field_ = upgrade_matcher.has_field();
-    found.upgrade_ = upgrade_matcher.matched();
-    if (found.upgrade_field_ && !found.upgrade_) {
+    if (upgrade_matcher.has_field() && !upgrade_matcher.matched()) {
         return tl::unexpected(syntax_error);
     }
+    found.has_switch_fields_ = connection_options.has_field() || upgrade_matcher.has_field();
+    found.valid_switch_ = upgrade_matcher.matched() && connection_options.upgrade() && ((!response && !sending) || !connection_options.close());
     return found;
 }
 }  // namespace
@@ -272,7 +270,7 @@ tl::expected<void, http_connect_udp_error> validate_request(http_protocol_versio
         if (request.method_.view() != "CONNECT" || !request.protocol_.has_value() || !http_ascii_equals_ignore_case(request.protocol_->view(), protocol) || !detail::is_http_request_scheme(request.scheme_)) {
             return tl::unexpected(http_connect_udp_error::invalid_request);
         }
-    } else if (request.method_.view() != "GET" || (request.protocol_ && !http_ascii_equals_ignore_case(request.protocol_->view(), protocol)) || (!request.scheme_.empty() && !detail::is_http_request_scheme(request.scheme_)) || !found.upgrade_ || !found.connection_ || !found.host_) {
+    } else if (request.method_.view() != "GET" || (request.protocol_ && !http_ascii_equals_ignore_case(request.protocol_->view(), protocol)) || (!request.scheme_.empty() && !detail::is_http_request_scheme(request.scheme_)) || !found.valid_switch_ || !found.host_) {
         return tl::unexpected(http_connect_udp_error::invalid_request);
     }
     return {};
@@ -287,7 +285,7 @@ tl::expected<void, http_connect_udp_error> validate_http_connect_udp_request_to_
 bool detail::valid_http1_masque_switch_fields(const http_header_range_view& headers, std::string_view protocol, http_field_list_role role) noexcept {
     const bool sending = role == http_field_list_role::sender;
     const auto fields = scan_handshake_fields(headers, role, http_protocol_version::http11, protocol);
-    return fields && !fields->forbidden_ && fields->upgrade_ && fields->connection_ && (!sending || fields->capsule_protocol_ == capsule_protocol_state::valid_true);
+    return fields && !fields->forbidden_ && fields->valid_switch_ && (!sending || fields->capsule_protocol_ == capsule_protocol_state::valid_true);
 }
 
 tl::expected<void, http_connect_udp_error> validate_http_connect_udp_response(http_protocol_version version, http_status_code status, const http_header_range_view& headers) noexcept {
@@ -358,7 +356,7 @@ tl::expected<http_response, http_connect_udp_error> validate_connect_udp_respons
         return tl::unexpected(parsed_value.error());
     }
     const auto& found = *parsed_value;
-    if (found.upgrade_field_ || found.connection_field_ || found.forbidden_) {
+    if (found.has_switch_fields_ || found.forbidden_) {
         return tl::unexpected(http_connect_udp_error::invalid_response);
     }
     // As the sender, the planner only lets a single ?1 through.

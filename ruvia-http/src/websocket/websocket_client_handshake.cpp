@@ -47,7 +47,7 @@ std::optional<websocket_compression> parse_response_extension(std::string_view t
     }
     // A response must give client_max_window_bits a value, and may only send it
     // when the offer included it (RFC 7692 section 7.1.2.2).
-    if (params->client_max_window_bits_present_ && (!params->client_max_window_bits_.has_value() || (!deflate.offer_client_max_window_bits_ && !offer.client_max_window_bits_))) {
+    if (params->client_max_window_bits_present_ && (!params->client_max_window_bits_ || !deflate.offer_client_max_window_bits_)) {
         return {};
     }
     websocket_compression result_value{

@@ -335,6 +335,9 @@ TEST(Ruvia, http_connect_udp_handshake_authority_and_field_matrix) {
 
     const std::array no_cap{http_header_view{"Host", "example.test"}, http_header_view{"Connection", "Upgrade"}, http_header_view{"Upgrade", "connect-udp"}}, list_resp{http_header_view{"Connection", "Upgrade"}, http_header_view{"Upgrade", ", connect-udp,"}, cap_true[0]};
     const std::array dup_cap{cap_true[0], cap_true[0]};
+    const auto repeated = h2("CONNECT", "connect-udp", "https", dup_cap);
+    EXPECT_TRUE(validate_http_connect_udp_request(http2, repeated));
+    EXPECT_EQ(validate_http_connect_udp_request_to_send(http2, repeated), tl::unexpected(invalid_capsule_protocol));
     const std::array list_req{http_header_view{"Host", "example.test"}, http_header_view{"Connection", "Upgrade"}, http_header_view{"Upgrade", ", connect-udp, fallback"}, cap_true[0]};
     EXPECT_TRUE(validate_http_connect_udp_request(http11, {.authority_ = "example.test", .target_ = "/proxy", .headers_ = no_cap}).has_value() && validate_http_connect_udp_response(http11, http_status::switching_protocols, std::span(no_cap).subspan(1)).has_value() && validate_http_connect_udp_response(http2, http_status::ok, dup_cap).has_value() && validate_http_connect_udp_response(http2, http_status::ok, std::span<const http_header_view>{}).has_value());
     for (const auto val : {"1", "?0", "\"yes\""}) {

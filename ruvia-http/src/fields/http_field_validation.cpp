@@ -216,25 +216,27 @@ namespace {
 }
 
 [[nodiscard]] bool valid_generated_content_disposition(std::string_view value) noexcept {
-    const auto [type, suffix] = split_http_field_parameters(value);
-    if (!is_valid_http_header_name(type)) {
+    if (take_http_token(value).empty()) {
         return false;
     }
     // RFC 6266 §4.1 allows whitespace around '=' but no empty parameters.
-    // Only filename* opts into ext-value; unknown names may end in '*'.
     http_mime_parameter_names names;
-    return http_all_parameters(suffix, [&names](std::string_view member) noexcept {
-        const auto equals = member.find('=');
-        if (equals == std::string_view::npos) {
+    skip_http_ows(value);
+    while (value.starts_with(';')) {
+        value.remove_prefix(1);
+        skip_http_ows(value);
+        const auto name = take_http_token(value);
+        if (name.empty() || !names.record(name) || !consume_parameter_equals(value, true)) {
             return false;
         }
-        const auto name = http_trim_ows(member.substr(0, equals));
-        if (!is_valid_http_header_name(name) || !names.record(name)) {
+        // Only filename* opts into ext-value; unknown names may end in '*'.
+        const auto argument = consume_http_parameter_value(value);
+        if (argument.empty() || (http_ascii_equals_ignore_case(name, "filename*") && !valid_extended_parameter(argument))) {
             return false;
         }
-        const auto argument = http_trim_ows(member.substr(equals + 1));
-        return http_ascii_equals_ignore_case(name, "filename*") ? valid_extended_parameter(argument) : is_http_token_or_quoted_string(argument);
-    });
+        skip_http_ows(value);
+    }
+    return value.empty();
 }
 
 [[nodiscard]] bool consume_product(std::string_view& value) noexcept {

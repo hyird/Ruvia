@@ -170,28 +170,31 @@ http2_stream_state* http2_engine::find_outbound_stream(http_stream_id stream_id)
 
 bool http2_engine::remember_idle_priority(std::uint32_t id, http_priority_fields fields) {
     const auto entry = std::ranges::lower_bound(idle_priorities_, id, std::ranges::greater{}, &idle_priority_entry::stream_id_);
-    if (entry != idle_priorities_.end() && entry->stream_id_ == id) {
-        entry->fields_ = fields;
-        return true;
-    }
+    const bool existing = entry != idle_priorities_.end() && entry->stream_id_ == id;
 
-    // RFC 9218 §7.1 counts each prioritized idle request once, alongside
-    // active requests. A pending reduction isn't binding until acknowledged.
+    // RFC 9218 §7.1 counts each prioritized idle request once. A reduction
+    // can leave even a replacement update above the new combined limit.
+    const auto idle = idle_priorities_.size() + static_cast<std::size_t>(!existing);
     if (role_ == http_connection_role::client) {
-        if (idle_priorities_.size() + active_local_request_streams_ >= peer_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS)) {
+        if (idle + active_local_request_streams_ > peer_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS)) {
             return false;
         }
     } else {
-        const auto used = idle_priorities_.size() + active_peer_request_streams_;
-        if (used >= local_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS)) {
+        const auto used = idle + active_peer_request_streams_;
+        if (used > local_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS)) {
             fail_connection(http2_error_code::protocol_error);
             return false;
         }
-        if (used >= pending_local_max_concurrent_streams_) {
+        // A pending reduction isn't binding until acknowledged.
+        if (!existing && used > pending_local_max_concurrent_streams_) {
             return false;
         }
     }
-    idle_priorities_.insert(entry, {id, fields});
+    if (existing) {
+        entry->fields_ = fields;
+    } else {
+        idle_priorities_.insert(entry, {id, fields});
+    }
     return true;
 }
 

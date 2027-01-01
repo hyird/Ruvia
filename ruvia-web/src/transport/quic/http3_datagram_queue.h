@@ -7,13 +7,10 @@
 #include <type_traits>
 #include <utility>
 
-#include "ruvia/byte_view.h"
-
 namespace ruvia::detail {
 
-// QUIC queues prefixed bytes with their stream ID. Tunnel readers queue the
-// unprefixed payload with its reservation. Neither may split a datagram or
-// confuse an empty payload with an empty queue.
+// Tunnel readers hold each received payload with its memory reservation.
+// An empty payload is a datagram, not an empty queue.
 template <typename context_type>
 class http3_datagram_queue final {
     static_assert(std::is_nothrow_move_constructible_v<context_type>);
@@ -21,12 +18,12 @@ class http3_datagram_queue final {
     static constexpr unsigned first_ring_capacity = 8;
     static constexpr unsigned max_count = 64;
 
-public:
     struct datagram final {
         context_type context_;
         std::string payload_;
     };
 
+public:
     http3_datagram_queue() noexcept = default;
     http3_datagram_queue(const http3_datagram_queue&) = delete;
     http3_datagram_queue& operator=(const http3_datagram_queue&) = delete;
@@ -56,22 +53,19 @@ public:
         }
     }
 
-    // ngtcp2 borrows the front only during a write, until it accepts it or
-    // declines it. No queue mutation is allowed during that borrow.
-    [[nodiscard]] datagram* front() & noexcept RUVIA_LIFETIMEBOUND {
-        return count_ == 0 ? nullptr : &*at(0);
-    }
-
-    void pop_front() noexcept {
-        retire_front(at(0)->payload_.size());
-    }
-
     [[nodiscard]] std::optional<std::string> take_payload() noexcept {
         if (count_ == 0) {
             return std::nullopt;
         }
-        std::optional<std::string> payload(std::move(at(0)->payload_));
-        retire_front(payload->size());
+        auto& front = at(0);
+        std::optional<std::string> payload(std::move(front->payload_));
+        front.reset();
+        bytes_ -= payload->size();
+        head_ = (head_ + 1) & (capacity_ - 1);
+        // Retain capacity for sustained bursts, not a subsequent trickle.
+        if (--count_ == 0 && std::exchange(peak_, 0U) < capacity_ / 4) {
+            clear();
+        }
         return payload;
     }
 
@@ -90,17 +84,6 @@ private:
 
     [[nodiscard]] slot& at(unsigned offset) noexcept {
         return ring_ ? ring_[(head_ + offset) & (capacity_ - 1)] : first_;
-    }
-
-    void retire_front(std::size_t bytes) noexcept {
-        at(0).reset();
-        bytes_ -= bytes;
-        head_ = (head_ + 1) & (capacity_ - 1);
-        // Reuse the ring for sustained bursts, but do not pin a large
-        // burst's slots once traffic falls back to a trickle.
-        if (--count_ == 0 && std::exchange(peak_, 0U) < capacity_ / 4) {
-            clear();
-        }
     }
 
     slot first_;

@@ -9434,7 +9434,7 @@ DATA 提交（双角色）：
 - `submit_origin_advertisement(origins)` / `submit_alternative_service_advertisement(stream_id, origin, field_value)`：以 `nghttp2` 扩展帧发送 ORIGIN / ALTSVC（`origins` 为单次调用内同步消费的 `argument_list<std::string_view>`）；载荷上限为对端 `SETTINGS_MAX_FRAME_SIZE` 与 16384 字节中的较小者，超出上限或通告不符合[编码规则](#api-http-connection-advertisement-h)时返回 `invalid_message`。
 - **流级 ALTSVC**：服务端只能在响应 `END_STREAM` 前发送，即使客户端仍在上传。客户端在接收半边已关闭的流上收到有效流级通告时，按 `STREAM_CLOSED` 重置该流（RFC 9113 §5.1）。收到对端正常 GOAWAY 后，服务端仍可在满足上述条件的普通请求流上发送流级通告，不再接纳连接级通告（RFC 7838 §4、RFC 9113 §6.8）。
 - `submit_priority_update(stream_id, fields)`：仅客户端。Ruvia 等到首个服务端 SETTINGS 确认 `SETTINGS_NO_RFC7540_PRIORITIES=1` 才发送更新；未收到、缺项或值为零时返回 `peer_capability_unavailable`，不占用空闲流额度。响应已结束、流已复位或流号已跳过时返回 `closed`。可以更新空闲请求流或已预约的推送流，但不能指定空闲推送流。
-  - 已指定优先级的空闲请求流与活跃请求流合计不得超过对端并发上限；重复更新同一流不重复计数。额度已满时，新请求可跳过较低的空闲流号，打开已指定优先级的流。超额更新不发帧并返回 `peer_stream_limit_reached`；服务端收到超额更新、目标为零或指向空闲推送流的更新，报 `PROTOCOL_ERROR` 连接错误（RFC 9218 §§2.1、7.1）。
+  - 已指定优先级的空闲请求流与活跃请求流合计不得超过对端并发上限。重复更新同一空闲流不重复计数，但上限降低后若合计已超限，也不能更新。额度已满时，新请求可跳过较低的空闲流号，打开已指定优先级的流。超额更新不发帧并返回 `peer_stream_limit_reached`；服务端收到超额更新、目标为零或指向空闲推送流的更新，报 `PROTOCOL_ERROR` 连接错误（RFC 9218 §§2.1、7.1）。
 - `submit_reset(stream_id, error)`：复位流。不归还连接发送额度，也不重新打开其他流的发送窗口；复位关联请求会取消其上仍在进行的 PUSH_PROMISE 字段块（承诺流以 CANCEL 复位，不发布事件）。`nghttp2` 已不再跟踪的流（不保留已关闭流历史，RFC 9113 §5.1）返回 `closed`。双方 END_STREAM 已关闭流后，只接受针对畸形消息的 `PROTOCOL_ERROR`，仅在本地退役该流、不发送帧。
 - 服务端仅在能保证请求未交给应用处理时才可用 `REFUSED_STREAM`（RFC 9113 §8.7）。提交过响应头（含 `1xx`）或关联推送承诺后，对该请求提交 `REFUSED_STREAM` 返回 `invalid_state`。
 - `submit_ping()`：排队一个非 ACK PING，载荷不同于优雅排空的 PING。存活证据是收到的任何帧（含其 ACK）；ACK 不产生事件。一个探测未确认期间再次调用返回 `accepted` 但不再排队新帧。连接错误后返回 `closed`。
@@ -10863,7 +10863,7 @@ enum class websocket_feed_status : std::uint8_t { accepted, inactive, backpressu
 | `accepted` | 帧已排入输出 |
 | `not_open` | 连接已不在打开阶段（已发起或收到 Close、已终止） |
 | `invalid_opcode` | opcode 不是 `text` / `binary` / `ping` / `pong`，或控制帧带 `final_ = false`（控制帧不可分片，RFC 6455 §5.5） |
-| `message_too_large` | 消息累计（未压缩）长度超过对应方向的消息上限 |
+| `message_too_large` | 消息累计（未压缩）长度超过上限，或发送非最终文本分片后剩余字节额度不足以补全末尾的 UTF-8 字符。该分片未入队，可重试 |
 | `invalid_text_payload` | 文本消息不是合法 UTF-8（跨分片校验） |
 | `control_frame_too_large` | Ping / Pong 负载超过 125 字节 |
 | `message_in_progress` | 分片数据消息尚未结束，只能提交控制帧或同 opcode 的后续分片 |

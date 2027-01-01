@@ -48,8 +48,7 @@ public:
     [[nodiscard]] bool append(std::string_view fragment) noexcept {
         std::size_t index = 0;
         if (pending_size_ != 0) {
-            const auto lead = static_cast<unsigned char>(pending_[0]);
-            const std::size_t length = lead >= 0xF0 ? 4 : (lead >= 0xE0 ? 3 : 2);
+            const auto length = pending_size_ + missing_bytes();
             while (pending_size_ < length && index < fragment.size()) {
                 pending_[pending_size_++] = fragment[index++];
             }
@@ -87,8 +86,12 @@ public:
         return true;
     }
 
-    [[nodiscard]] bool complete() const noexcept {
-        return pending_size_ == 0;
+    [[nodiscard]] std::size_t missing_bytes() const noexcept {
+        if (pending_size_ == 0) {
+            return 0;
+        }
+        const auto lead = static_cast<unsigned char>(pending_[0]);
+        return (lead >= 0xF0 ? 4U : (lead >= 0xE0 ? 3U : 2U)) - pending_size_;
     }
 
 private:
@@ -436,8 +439,20 @@ public:
             return websocket_frame_submit_status::message_too_large;
         }
         auto utf8 = first ? websocket_utf8_fragments{} : outbound_fragments_->utf8_;
-        if (opcode == websocket_opcode::text && (!utf8.append(payload_value) || (final && !utf8.complete()))) {
-            return websocket_frame_submit_status::invalid_text_payload;
+        if (opcode == websocket_opcode::text) {
+            if (!utf8.append(payload_value)) {
+                return websocket_frame_submit_status::invalid_text_payload;
+            }
+            // A split scalar must still fit in the message. Reject before
+            // committing a fragment that no valid continuation can finish.
+            if (const auto missing = utf8.missing_bytes(); missing != 0) {
+                if (final) {
+                    return websocket_frame_submit_status::invalid_text_payload;
+                }
+                if (message_limit_.addition_exceeds(sent + uncompressed_size, missing)) {
+                    return websocket_frame_submit_status::message_too_large;
+                }
+            }
         }
         const auto position = first ? (final ? websocket_fragment_position::whole : websocket_fragment_position::first) : (final ? websocket_fragment_position::last : websocket_fragment_position::middle);
         const bool try_deflate = first ? options.compress_ && deflate_ && (!final || deflate_->can_shrink(uncompressed_size)) : outbound_fragments_->compressed_;
@@ -587,7 +602,7 @@ std::optional<websocket_event> websocket_protocol::next_event() & {
                 // A partial UTF-8 sequence may span fragments, but an invalid
                 // prefix must fail before any intervening control frame
                 // (RFC 6455 §§5.6, 7.1.7, 8.1). Compressed text is checked after inflate.
-                if (!message.compressed_ && message.opcode_ == websocket_opcode::text && (!message.utf8_.append(payload) || (frame.final() && !message.utf8_.complete()))) {
+                if (!message.compressed_ && message.opcode_ == websocket_opcode::text && (!message.utf8_.append(payload) || (frame.final() && message.utf8_.missing_bytes() != 0))) {
                     return impl_->fail(websocket_protocol_failure::invalid_payload_data);
                 }
                 // No continuation can arrive after EOF. Do not charge storage

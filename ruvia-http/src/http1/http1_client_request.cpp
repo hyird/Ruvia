@@ -15,8 +15,8 @@
 
 #include "fields/http_capsule_fields.h"
 #include "fields/http_field_kind.h"
-#include "fields/http_field_text.h"
 #include "fields/http_field_validation.h"
+#include "fields/http_sf_parser.h"
 #include "http1/http1_client_request_fields.h"
 #include "message/http_connection_fields.h"
 #include "message/http_message_framing_fields.h"
@@ -27,7 +27,6 @@
 #include "ruvia/http1_chunked_body.h"
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http_authority.h"
-#include "ruvia/http_connect_udp.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_message.h"
@@ -72,6 +71,10 @@ constexpr std::string_view expect_prefix = "Expect: ";
 constexpr std::string_view connection_close = "Connection: close\r\n";
 constexpr std::string_view chunked_header = "Transfer-Encoding: chunked\r\n";
 constexpr std::string_view cookie_separator = "; ";
+constexpr std::array connect_udp_fields{
+    http_header_view{detail::http_connection_field_name, detail::http_connection_upgrade_option},
+    http_header_view{"Upgrade", "connect-udp"},
+};
 
 void append_authority(detail::http_raw_wire_sink& sink, std::string_view host, std::string_view port) noexcept {
     sink.append(host);
@@ -96,6 +99,7 @@ struct request_head_write_plan final {
     bool expect_continue_;
     bool generate_connection_close_;
     bool join_cookies_;
+    bool connect_udp_;
 };
 
 // RFC 10025 §5.8.1 and RFC 9113 §8.2.3: emit split Cookie values as one
@@ -142,6 +146,11 @@ void write_joined_cookie(detail::http_raw_wire_sink& sink, std::span<const http_
             }
         } else {
             detail::emit_http1_field_line(sink, header.name(), header.value());
+        }
+    }
+    if (plan.connect_udp_) {
+        for (const auto& field : connect_udp_fields) {
+            detail::emit_http1_field_line(sink, field.name(), field.value());
         }
     }
     if (plan.explicit_content_ && plan.content_length_.empty()) {
@@ -291,15 +300,31 @@ struct measured_request_head final {
     }
 };
 
-[[nodiscard]] tl::expected<measured_request_head, http1_client_request_prepare_error> plan_and_measure_request_head(const http_origin_view& origin, std::string_view method, http_known_method known_method, std::string_view target, std::span<const http_header_view> headers, const http_request_content_plan& requested_content, http_client_request_expectation expectation, http_request_field_source field_source, http1_client_request_wire_policy policy, std::span<const http_header_view> connect_udp_headers) noexcept {
+[[nodiscard]] tl::expected<measured_request_head, http1_client_request_prepare_error> plan_and_measure_request_head(const http_origin_view& origin, std::string_view method, http_known_method known_method, std::string_view target, std::span<const http_header_view> headers, const http_request_content_plan& requested_content, http_client_request_expectation expectation, http_request_field_source field_source, http1_client_request_wire_policy policy, bool connect_udp) noexcept {
     if (!detail::is_valid_http_request_field_source(field_source)) {
         return tl::unexpected(http1_client_request_prepare_error::invalid_header);
     }
     measured_request_head measured(field_source, method);
     measured.connect_ = known_method == http_known_method::connect;
+    measured.connect_udp_ = connect_udp;
     http1_client_request_prepare_error error = http1_client_request_prepare_error::invalid_header;
+    bool capsule = false;
     for (const auto& header : headers) {
-        if (!detail::analyze_http1_client_request_field(header, detail::classify_http_field_name(header.name()), measured.header_facts_, error)) {
+        const auto& field = detail::classify_http_field_name(header.name());
+        if (connect_udp) {
+            if (field.kind_ == detail::http_field_kind::connection) {
+                return tl::unexpected(http1_client_request_prepare_error::invalid_connection);
+            }
+            if (field.kind_ == detail::http_field_kind::upgrade) {
+                return tl::unexpected(http1_client_request_prepare_error::invalid_upgrade);
+            }
+            if (field.kind_ == detail::http_field_kind::capsule_protocol) {
+                // The typed handshake originates this indication even when
+                // the application fields were forwarded (RFC 9297 §3.4).
+                capsule = detail::http_sf_parser(header.value(), detail::http_sf_parser::mode::generate_rfc8941).boolean_item() == true;
+            }
+        }
+        if (!detail::analyze_http1_client_request_field(header, field, measured.header_facts_, error)) {
             return tl::unexpected(error);
         }
     }
@@ -366,12 +391,19 @@ struct measured_request_head final {
         !head_budget.add(crlf.size())) {
         return tl::unexpected(http1_client_request_prepare_error::header_too_large);
     }
-    measured.connect_udp_ = !connect_udp_headers.empty();
-    if (measured.connect_udp_) {
-        if (!validate_http_connect_udp_request_to_send(http_protocol_version::http11, {.method_ = "GET", .protocol_ = "connect-udp", .authority_ = origin.host(), .target_ = target, .headers_ = connect_udp_headers, .field_source_ = field_source}, policy.request_target_policy_)) {
+    if (connect_udp) {
+        // Charge the generated pair against emitted fields, not input
+        // descriptors: split Cookie lines share one slot (RFC 9113 §8.2.3).
+        for (const auto& field : connect_udp_fields) {
+            if (!head_budget.add_field(field.name(), field.value())) {
+                return tl::unexpected(http1_client_request_prepare_error::header_too_large);
+            }
+        }
+        if (!capsule) {
             return tl::unexpected(http1_client_request_prepare_error::invalid_header);
         }
-    } else if (!measured.header_facts_.offers_.masque_.empty()) {
+    }
+    if (connect_udp || !measured.header_facts_.offers_.masque_.empty()) {
         // Explicit offers have the same HTTP/1 constraints as a typed
         // handshake (RFC 9298 §3.2, RFC 9484 §4.2, RFC 9297 §3.2).
         if (known_method != http_known_method::get) {
@@ -412,11 +444,11 @@ struct measured_request_head final {
     // Upgrade is the only response-planning fact that cannot be reduced to a
     // fixed-size value. Own it before mutating the caller's output buffer so an
     // allocation failure leaves request preparation transactional.
-    auto offered_upgrade_protocols = !measured.connect_udp_ && measured.header_facts_.upgrade_protocols_.has_protocol() ? own_offered_upgrade_protocols(headers, measured.header_facts_) : std::string();
+    auto offered_upgrade_protocols = measured.header_facts_.upgrade_protocols_.has_protocol() ? own_offered_upgrade_protocols(headers, measured.header_facts_) : std::string();
 
     const auto content_state = measured.expect_continue_ ? detail::http1_client_initial_content_state::awaiting_continue : (measured.content_indication_ == http_request_content_indication::will_follow ? detail::http1_client_initial_content_state::pending : detail::http1_client_initial_content_state::complete);
     auto exchange_state = detail::http1_client_request_prepare_result_access::exchange_state(known_method, measured.effective_close_policy_, content_state, std::move(offered_upgrade_protocols), measured.connect_udp_, measured.upgrade_fields_);
-    const request_head_write_plan write_plan{origin.host(), measured.port_view(), method, measured.absolute_scheme_, measured.emitted_target_, headers, measured.content_length_view(), measured.connect_, measured.explicit_content_, measured.expect_continue_, measured.generate_connection_close_, measured.header_facts_.join_cookies_};
+    const request_head_write_plan write_plan{origin.host(), measured.port_view(), method, measured.absolute_scheme_, measured.emitted_target_, headers, measured.content_length_view(), measured.connect_, measured.explicit_content_, measured.expect_continue_, measured.generate_connection_close_, measured.header_facts_.join_cookies_, measured.connect_udp_};
     std::string_view head;
     if (fixed != nullptr) {
         const auto output = fixed->first(head_bytes);
@@ -445,8 +477,8 @@ struct measured_request_head final {
     return detail::http1_client_request_prepare_result_access::prepared(head, measured.content_, measured.expect_continue_, measured.header_facts_.fields_.seen(detail::http_field_kind::etag), std::move(exchange_state));
 }
 
-[[nodiscard]] http1_client_request_prepare_result prepare_request(const http_origin_view& origin, std::string_view method, http_known_method known_method, std::string_view target, std::span<const http_header_view> headers, const http_request_content_plan& requested_content, http_client_request_expectation expectation, http_request_field_source field_source, const detail::http1_client_head_output& destination, http1_client_request_wire_policy policy, std::span<const http_header_view> connect_udp_headers = {}) {
-    const auto measured = plan_and_measure_request_head(origin, method, known_method, target, headers, requested_content, expectation, field_source, policy, connect_udp_headers);
+[[nodiscard]] http1_client_request_prepare_result prepare_request(const http_origin_view& origin, std::string_view method, http_known_method known_method, std::string_view target, std::span<const http_header_view> headers, const http_request_content_plan& requested_content, http_client_request_expectation expectation, http_request_field_source field_source, const detail::http1_client_head_output& destination, http1_client_request_wire_policy policy, bool connect_udp = false) {
+    const auto measured = plan_and_measure_request_head(origin, method, known_method, target, headers, requested_content, expectation, field_source, policy, connect_udp);
     if (!measured) {
         return detail::http1_client_request_prepare_result_access::failure(measured.error());
     }
@@ -475,8 +507,7 @@ struct measured_request_head final {
 }
 
 // RFC 9298 section 3.2: GET with Connection: Upgrade and Upgrade: connect-udp.
-// The caller's fields may not carry either; Host remains owned by the writer
-// and joins only the CONNECT-UDP validation.
+// The writer owns both fields and Host.
 [[nodiscard]] http1_client_request_prepare_result prepare_connect_udp_request(const http_origin_view& origin, const http_request_head_view& request, const detail::http1_client_head_output& head_buffer, http1_client_request_wire_policy policy) {
     // RFC 9298 §§3.2-3.3: CONNECT-UDP requires an Upgrade handshake. A
     // closing exchange cannot accept the required 101 response.
@@ -490,34 +521,7 @@ struct measured_request_head final {
     if (const auto error = validate_non_connect_request_line("GET", request.target_, known_method, policy.request_target_policy_)) {
         return detail::http1_client_request_prepare_result_access::failure(*error);
     }
-    const auto headers = static_cast<std::span<const http_header_view>>(request.headers_);
-    const std::array upgrade_fields{
-        http_header_view{detail::http_connection_field_name, detail::http_connection_upgrade_option},
-        http_header_view{"Upgrade", "connect-udp"},
-    };
-    if (headers.size() > max_http_header_fields - upgrade_fields.size()) {
-        return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::header_too_large);
-    }
-    for (const auto& field : headers) {
-        if (http_ascii_equals_ignore_case(field.name(), "connection")) {
-            return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::invalid_connection);
-        }
-        if (http_ascii_equals_ignore_case(field.name(), "upgrade")) {
-            return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::invalid_upgrade);
-        }
-    }
-    detail::http_header_descriptor_storage<http_header_view> staged_fields;
-    staged_fields.reserve(headers.size() + upgrade_fields.size() + 1U);
-    for (const auto& field : headers) {
-        staged_fields.append(field);
-    }
-    for (const auto& field : upgrade_fields) {
-        staged_fields.append(field);
-    }
-    staged_fields.append(http_header_view{"Host", origin.host()});
-    const auto all_fields = staged_fields.view();
-    const auto emitted_headers = all_fields.first(all_fields.size() - 1U);
-    return prepare_request(origin, "GET", known_method, request.target_, emitted_headers, http_request_content_plan::none(), request.expectation_, request.field_source_, head_buffer, policy, all_fields);
+    return prepare_request(origin, "GET", known_method, request.target_, static_cast<std::span<const http_header_view>>(request.headers_), http_request_content_plan::none(), request.expectation_, request.field_source_, head_buffer, policy, true);
 }
 
 }  // namespace
