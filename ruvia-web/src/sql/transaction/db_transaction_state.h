@@ -94,6 +94,8 @@ public:
     // Survives lease retirement: the callback may fail after committing.
     bool retry_allowed_{false};
     const savepoint_scope_options* active_savepoint_scope_{nullptr};
+    // A statement still owns the slot when its enclosing callback exits.
+    std::exception_ptr savepoint_exit_failure_;
     request_io_metrics* io_metrics_{nullptr};
     capability_registration<&db_transaction_state::reset> registration_;
 

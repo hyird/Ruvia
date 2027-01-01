@@ -219,12 +219,18 @@ TEST(Ruvia, parse_cache_control_directives_quotes_whitespace_and_duplicates) {
     const auto comb = std::move(parser).take_control();
     EXPECT_TRUE(comb.is_public() && comb.no_transform() && !comb.max_age() && comb.s_maxage() == 120U);
     parser.update("max-age=90");
-    EXPECT_EQ(parser.control().max_age(), 90U);
+    EXPECT_EQ(std::move(parser).take_control().max_age(), 90U);
 
     const auto dup = ruvia::parse_cache_control("max-age=60, MAX-AGE=3600, s-maxage=120, s-maxage=7200, stale-while-revalidate=30, stale-while-revalidate=300, stale-if-error=45, stale-if-error=450");
     EXPECT_EQ(std::tuple(dup.max_age(), dup.s_maxage(), dup.stale_while_revalidate(), dup.stale_if_error()), std::tuple(std::optional<std::uint64_t>{60}, std::optional<std::uint64_t>{120}, std::optional<std::uint64_t>{30}, std::optional<std::uint64_t>{45}));
     const auto bad_first = ruvia::parse_cache_control("max-age=invalid, max-age=3600, s-maxage=, s-maxage=7200");
     EXPECT_TRUE(!bad_first.max_age() && !bad_first.s_maxage());
+
+    parser.update("max-age =60, s-maxage\t=120, min-fresh =5, max-stale =30, stale-while-revalidate =15, stale-if-error =45, MAX-AGE=600");
+    parser.update("s-maxage=900, min-fresh=10, max-stale, stale-while-revalidate=300, stale-if-error=600, public");
+    const auto malformed_first = std::move(parser).take_control();
+    EXPECT_TRUE(malformed_first.is_public());
+    EXPECT_FALSE(malformed_first.max_age() || malformed_first.s_maxage() || malformed_first.min_fresh() || malformed_first.max_stale() || malformed_first.max_stale_any() || malformed_first.stale_while_revalidate() || malformed_first.stale_if_error());
 
     // Quoted-pairs in delta-seconds & overflow saturation.
     const auto qp = ruvia::parse_cache_control(R"(max-age="6\0", s-maxage="1\20", stale-while-revalidate="\30", stale-if-error="4\5")");

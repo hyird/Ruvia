@@ -520,7 +520,7 @@ ruvia::worker_cancellation_registration registration(worker, stop, cancel);
 `operation_abort_guard` 借用操作名与具名 `noexcept` 目标（或 [`from_member`](#api-function-ref-h) 绑定的对象），在所属 Worker 记录首个中断原因并同步调用一次。析构在该 Worker 撤回通知并静默取消定时器。
 
 - **同步拒绝**：构造时依次检查 Worker 亲和性（违约抛 `std::logic_error`）、回调与操作名非空（否则抛 `std::invalid_argument`）、已请求停止（`operation_canceled`）和截止期已过（`timed_out`）。需要定时器但队列已停止时抛 `operation_canceled`。后三项均为 `std::system_error`，不调用回调。
-- **登记期间的停止**：登记后再次检查停止令牌。此时已请求停止则同步抛 `operation_canceled`，撤销登记与定时器，不调用回调。通过检查后发生的停止由所属 Worker 交付。
+- **登记期间的停止**：以构造时传入的 Worker 和停止令牌为准，在定时器登记期间重入改写原句柄或选项不改变绑定。登记后再次检查原令牌，此时已请求停止则同步抛 `operation_canceled`，撤销登记与定时器，不调用回调。通过检查后发生的停止由所属 Worker 交付。
 - `throw_if_interrupted()` 按记录原因抛 `std::system_error`：超时为 `timed_out`，令牌取消和 Worker 停机均为 `operation_canceled`。直接调用 `throw_cause` 时空名回落 `"operation interrupted"`。
 
 `operation_steps` 构造即解析绝对期限，`try_next()` 沿用同一期限与令牌，过期返回空。`interrupted()` 只有在超时码且本预算已过，或取消码且本令牌已停止或当前 Worker 仍有效但不再接收时，才归因为本操作中断。

@@ -229,8 +229,8 @@ void append_http3_wire_headers(std::string& bytes, std::initializer_list<http3_w
 
 [[nodiscard]] bool has_local_action(const http3_event_log& log, ruvia::http_stream_id stream_id, ruvia::http3_error_code error, ruvia::http3_transport_action action);
 [[nodiscard]] bool has_local_reset_pair(const http3_event_log& log, ruvia::http_stream_id stream_id, ruvia::http3_error_code error);
-[[nodiscard]] bool has_local_message_error(const http3_event_log& log, ruvia::http_stream_id stream_id);
-[[nodiscard]] bool rejected_http3_message(const ruvia::http3_transport_result& result, const ruvia::http3_connection& connection, const http3_event_log& log, ruvia::http_stream_id stream_id);
+[[nodiscard]] bool has_local_message_error(const http3_event_log& log, ruvia::http_stream_id stream_id, bool fin);
+[[nodiscard]] bool rejected_http3_message(const ruvia::http3_transport_result& result, const ruvia::http3_connection& connection, const http3_event_log& log, ruvia::http_stream_id stream_id, bool fin);
 [[nodiscard]] bool has_local_cancel(const http3_event_log& log, ruvia::http_stream_id stream_id, ruvia::http3_transport_action action);
 
 inline constexpr ruvia::http_request_head_view get_request_head{.authority_ = "example.test", .target_ = "/resource"};
@@ -243,6 +243,7 @@ inline constexpr ruvia::http_request_head_view get_request_head{.authority_ = "e
 [[nodiscard]] bool submit_buffered_response(ruvia::http3_connection& server, ruvia::http_stream_id stream_id, const ruvia::http_response& response, std::optional<std::time_t> now = std::nullopt);
 
 struct received_request final {
+    bool fin_{false};
     ruvia::http3_transport_result result_;
     http3_event_log log_;
     std::optional<ruvia::http_stream_request_head_event> head_;

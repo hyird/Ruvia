@@ -5,6 +5,7 @@
 #include <new>
 #include <semaphore>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
 #include <asio/io_context.hpp>
@@ -16,6 +17,7 @@
 #include "ruvia/blocking_pool.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/function_ref.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/pool_lease.h"
 #include "ruvia/stop_token.h"
@@ -357,6 +359,36 @@ TEST(Ruvia, queued_admission_survives_allocation_pressure_and_rolls_back_failed_
 
 TEST(Ruvia, pool_lease_does_not_publish_before_timer_registration_succeeds) {
     ruvia::test::scoped_spawn_allocation_tests::run_registration_failure_test(ruvia::test::scoped_spawn_allocation_tests::verify_lease_registration_failure);
+}
+
+TEST(Ruvia, operation_abort_guard_keeps_original_stop_during_timer_growth) {
+    using namespace ruvia::test::scoped_spawn_allocation_tests;
+    ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {
+        ruvia::worker_timer_registration pending;
+        ASSERT_TRUE(pending.schedule(worker, pending_deadline, [](ruvia::worker_timer_status) noexcept {}));
+        auto endpoint = worker;
+        ruvia::stop_source source;
+        ruvia::operation_options options{.timeout_ = ruvia::operation_timeout(pending_deadline), .stop_token_ = source.token()};
+        const auto cancel = [&endpoint, &options, &source] {
+            endpoint = {};
+            options = {};
+            source.request_stop();
+        };
+        unsigned calls = 0;
+        const auto interrupt = [&calls]() noexcept {
+            ++calls;
+        };
+        before_allocation = cancel;
+        std::error_code rejection;
+        try {
+            const ruvia::operation_abort_guard guard(endpoint, options, interrupt, "timer growth");
+        } catch (const std::system_error& error) {
+            rejection = error.code();
+        }
+        before_allocation = nullptr;
+        EXPECT_EQ(rejection, std::errc::operation_canceled);
+        EXPECT_EQ(calls, 0U);
+    }, 1);
 }
 
 TEST(Ruvia, timer_growth_does_not_publish_a_retired_registration) {

@@ -26,7 +26,7 @@ template <typename value_type, typename guard_type>
 void ensure_capacity_outside_lock(std::mutex& mutex, std::vector<value_type>& target, std::size_t min_capacity, guard_type&& guard) {
     std::vector<value_type> grown;
     grown.reserve(min_capacity);
-    std::vector<value_type> retired;
+    static_assert(std::is_nothrow_move_constructible_v<value_type>);
     {
         std::lock_guard lock(mutex);
         if constexpr (std::is_void_v<std::invoke_result_t<guard_type&>>) {
@@ -38,8 +38,7 @@ void ensure_capacity_outside_lock(std::mutex& mutex, std::vector<value_type>& ta
             for (auto& existing : target) {
                 grown.push_back(std::move(existing));
             }
-            retired.swap(target);
-            target.swap(grown);
+            target.swap(grown);  // Retire the old storage after unlocking.
         }
     }
 }

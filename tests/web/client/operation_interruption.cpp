@@ -41,6 +41,7 @@ TEST(Ruvia, http_client_operations_end_one_wait_or_abort_their_stream_over_http1
                     EXPECT_TRUE(tunnel->stream().connected());
                     (void)co_await ruvia::sleep_for(worker, ruvia::test::client_operations::server_stall);
                     EXPECT_TRUE(tunnel->stream().aborted());
+                    EXPECT_EQ(co_await ruvia::test::client_operations::failure_of(tunnel->stream().read()), ruvia::test::client_operations::timed_out);
                 }
             });
         });

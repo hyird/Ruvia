@@ -1367,6 +1367,58 @@ TEST(Ruvia, db_live_transaction_views_do_not_keep_an_abandoned_lease) {
     }
 }
 
+TEST(Ruvia, db_savepoint_out_of_order_exit_retires_the_transaction) {
+    using peer_type = test::backend_startup_peer;
+    for (const bool in_flight : {false, true}) {
+#ifdef RUVIA_ENABLE_POSTGRESQL
+        const peer_type::postgres_reply sp{.column_ = "", .command_ = "SAVEPOINT", .status_ = 'T'};
+        auto child = sp;
+        child.deferred_ = in_flight;
+        peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.column_ = "", .command_ = "BEGIN", .status_ = 'T'}, sp, child});
+        const auto cfg = peer.config();
+#else
+        const peer_type::maria_reply sp{.column_ = "", .status_ = 3};
+        auto child = sp;
+        child.deferred_ = in_flight;
+        peer_type peer({sp, sp, child}, peer_type::after_startup::idle);
+        const auto cfg = peer.config(db_driver::mariadb);
+#endif
+        test::run_db_client(cfg, {}, [&peer, in_flight](db_client& c) -> task<void> {
+            co_await c.executor().in_transaction([&peer, in_flight](db_transaction& tx) -> task<void> {
+                task_group group(tx.worker());
+                worker_signal entered(tx.worker());
+                worker_signal resume(tx.worker());
+                const auto child_scope = [&tx, &entered, &resume]() -> task<void> {
+                    try {
+                        co_await tx.in_savepoint("child", [&entered, &resume]() -> task<void> {
+                            entered.notify();
+                            co_await resume.wait();
+                        });
+                        ADD_FAILURE() << "Overlapping savepoint succeeded";
+                    } catch (const std::logic_error&) {
+                        entered.notify();
+                        EXPECT_FALSE(tx.active());
+                    } catch (...) {
+                        entered.notify();
+                        throw;
+                    }
+                };
+                EXPECT_THROW(co_await tx.in_savepoint("parent", [&]() -> task<void> {
+                    group.spawn(child_scope());
+                    if (!in_flight) {
+                        co_await entered.wait();
+                    }
+                }),
+                    std::logic_error);
+                peer.release_replies();
+                resume.notify();
+                co_await group.join();
+                EXPECT_FALSE(tx.active());
+            });
+        });
+    }
+}
+
 TEST(Ruvia, db_transaction_options_savepoint_cancel_and_deadlines) {
     using namespace std::chrono_literals;
     using peer_type = test::backend_startup_peer;

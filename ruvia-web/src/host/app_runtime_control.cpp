@@ -45,8 +45,10 @@ public:
     ~app_runtime_pin() {
         if (runtime_) {
             const std::lock_guard lock(state_.mutex_);
-            --state_.runtime_controls_;
-            state_.lifecycle_changed_.notify_all();
+            // A control can only unblock retirement, never the serving wait.
+            if (--state_.runtime_controls_ == 0 && !state_.lifecycle_.running()) {
+                state_.lifecycle_changed_.notify_one();
+            }
         }
     }
     app_runtime_pin(const app_runtime_pin&) = delete;

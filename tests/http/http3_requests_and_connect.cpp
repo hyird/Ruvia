@@ -156,7 +156,7 @@ TEST(Ruvia, http3_request_head_bounds_single_and_joined_cookie_values) {
                 EXPECT_FALSE(received.log_.names_message(0));
             } else if (excess != 0) {
                 EXPECT_TRUE(rejected(received, peers.server_));
-                EXPECT_TRUE(has_local_message_error(received.log_, 0));
+                EXPECT_TRUE(has_local_message_error(received.log_, 0, true));
             } else {
                 ASSERT_TRUE(received.head_.has_value());
                 const auto req = received.head_->build_request();
@@ -279,7 +279,7 @@ TEST(Ruvia, http3_connect_preserves_zero_length_and_rejects_fragmented_nonzero_o
     ASSERT_EQ(receive_http3_wire(peers.server_, 0, wire.substr(0, wire.size() - 1), false, peers.timestamp_, log).status_, ruvia::http3_transport_status::accepted);
     EXPECT_TRUE(peers.server_.header_block_in_progress());
     ASSERT_EQ(receive_http3_wire(peers.server_, 0, wire.substr(wire.size() - 1), false, peers.timestamp_, log).status_, ruvia::http3_transport_status::accepted);
-    EXPECT_TRUE(has_local_message_error(log, 0));
+    EXPECT_TRUE(has_local_message_error(log, 0, false));
     EXPECT_FALSE(log.names_message(0) || peers.server_.header_block_in_progress() || peers.server_.connection_error());
 
     obs.fields_.clear();
@@ -350,7 +350,7 @@ TEST(Ruvia, http3_capsule_tunnels_reject_content_fields_and_incompatible_success
     ASSERT_TRUE(peers.deliver_request_head(8, request));
     const auto wire = wire_headers({{":status", "200"}, {"content-type", "application/octet-stream"}});
     EXPECT_EQ(receive_http3_wire_response(peers, 8, wire, false, client).status_, ruvia::http3_transport_status::accepted);
-    EXPECT_TRUE(has_local_message_error(client, 8));
+    EXPECT_TRUE(has_local_message_error(client, 8, false));
     EXPECT_FALSE(client.header(8));
 }
 
@@ -396,7 +396,7 @@ TEST(Ruvia, http3_capsule_response_rejects_filtered_content_length_only_on_the_t
         ASSERT_EQ(receive_http3_wire_response(peers, id, wire, false, client).status_, ruvia::http3_transport_status::accepted);
         ASSERT_EQ(client.headers_.size(), 1U);
         EXPECT_EQ(client.headers_.front().status_, ruvia::http_received_status{103});
-        EXPECT_TRUE(has_local_message_error(client, id));
+        EXPECT_TRUE(has_local_message_error(client, id, false));
         EXPECT_TRUE(client.data(id).empty());
         EXPECT_FALSE(peers.client_.connection_error());
         client.clear();
@@ -419,7 +419,7 @@ TEST(Ruvia, http3_server_resets_only_the_stream_of_a_semantically_malformed_requ
         http3_peers peers;
         const auto received = receive_request(peers, fields, false);
         EXPECT_EQ(received.result_.status_, ruvia::http3_transport_status::accepted);
-        EXPECT_TRUE(has_local_message_error(received.log_, 0));
+        EXPECT_TRUE(has_local_message_error(received.log_, 0, false));
         EXPECT_FALSE(received.head_.has_value());
         EXPECT_EQ(received.log_.sequence_, "TT");
         EXPECT_FALSE(peers.server_.connection_error());
@@ -1078,7 +1078,7 @@ TEST(Ruvia, http3_rejected_connect_trailers_and_data_handling) {
         ASSERT_NO_FATAL_FAILURE(reject_connect(peers, server));
         const auto res = receive_http3_wire(peers.server_, 0, wire_headers({{"x-checksum", "abc"}}), with_fin, peers.timestamp_, server);
         const bool transport_rej = res.status_ == ruvia::http3_transport_status::protocol_error && res.error_code_ == ruvia::http3_error_code::frame_unexpected && peers.server_.connection_error() == ruvia::http3_error_code::frame_unexpected;
-        const bool codec_rej = res.status_ == ruvia::http3_transport_status::accepted && has_local_message_error(server, 0);
+        const bool codec_rej = res.status_ == ruvia::http3_transport_status::accepted && has_local_message_error(server, 0, with_fin);
         EXPECT_TRUE(transport_rej || codec_rej);
         EXPECT_FALSE(server.ended(0) || server.tunnel_ended(0));
     }

@@ -680,6 +680,9 @@ task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_v
     if (failure) {
         std::rethrow_exception(failure);
     }
+    // After peer FIN the writer may be waiting only for a chunk. An abort
+    // stops that queue without a socket completion to report its cause.
+    connection.throw_if_aborted();
     connection.close();
     connection.retain_idle_buffers();
 }

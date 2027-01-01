@@ -2530,7 +2530,7 @@ RFC 9111 / RFC 9213 缓存相关字段的解析与改写原语：`Cache-Control`
 
 - 指令名 ASCII 大小写不敏感；未知指令被忽略。无参数指令误带参数通常不生效；`no-store=1` 等仍按 `no-store` 处理，`immutable` 忽略合法的 token 或 quoted-string 参数。
 - 先按线序合并同名字段再解释引号（RFC 9110 §§5.2、5.5）。跨行 quoted-string 内的逗号不会引入新指令，闭引号之后的指令仍生效。`private` / `no-cache` 的字段列表未闭合时暂按无限定处理；`no-transform` 判断和 `max-age` 改写使用相同的指令边界。
-- delta-seconds 指令（`max-age`、`s-maxage`、`max-stale=N`、`min-fresh`、`stale-while-revalidate`、`stale-if-error`）以首次出现为准，即使首次出现的参数无效（结果为 `std::nullopt`）也不会被后续行覆盖。参数可以是 DQUOTE 包裹的数字（quoted-pair 按 RFC 9110 §5.6.4 解码，`"6\0"` 等价于 `60`）；语法合法但溢出的值饱和为 `std::uint64_t` 最大值；空或含非数字字节的参数无效。
+- delta-seconds 指令（`max-age`、`s-maxage`、`max-stale=N`、`min-fresh`、`stale-while-revalidate`、`stale-if-error`）以首次出现为准。即使首个参数无效（包括 `=` 两侧出现空白），结果也为 `std::nullopt`，同一行或后续行的重复指令不能覆盖它。参数可以是 DQUOTE 包裹的数字（quoted-pair 按 RFC 9110 §5.6.4 解码，`"6\0"` 等价于 `60`）；语法合法但溢出的值饱和为 `std::uint64_t` 最大值；空或含非数字字节的参数无效。
 - `private` / `no-cache` 的无参数形式在任意位置出现都会覆盖限定形式并清空字段列表；限定形式的参数可以是 token 或 quoted-string，内容为字段名列表。
 
 `parse_cache_control(value)` 解析单行或已用逗号连接的多行值；`parse_cache_control(headers)` 遍历首部块中所有名为 `Cache-Control`（大小写不敏感）的行。二者均不分配、不抛出。
@@ -4745,7 +4745,7 @@ QPACK 字符串字面量超出解码上限时，错误码按字面量所在位�
 
 本地 Trailer 字段数和字节预算也在过滤前计量，包括未交付给应用的 `Host`、`Content-Length` 等字段。超出该预算时按流级消息错误处理，不把过滤后的子集作为正常消息结束交付。
 
-请求头、响应头和 Trailer 逐字段校验语法、禁止字段、字段数和消息语义。CONNECT 请求无消息内容：非 Capsule 隧道允许省略 `Content-Length` 或声明一次十进制零；Capsule 隧道须省略它。字段节中的流级语义错误以本地 `STOP_SENDING` 与 `RESET_STREAM`（`H3_MESSAGE_ERROR`，RFC 9114 §4.1.2）中止该流，不发布非法头。字段节结束时再核对必备伪首部、`enable_connect_protocol_` 与 `:protocol`、`:authority` 与 `Host` 的原始值、声明长度及合成 `Host` 和合并 `Cookie` 后的字段总数。通过后发布 [`http_stream_request_head_event`](#api-http-multiplexed-stream-h) 或响应头事件；有正文的消息还须满足声明长度与实际正文及终结一致。
+请求头、响应头和 Trailer 逐字段校验语法、禁止字段、字段数和消息语义。CONNECT 请求无消息内容：非 Capsule 隧道允许省略 `Content-Length` 或声明一次十进制零；Capsule 隧道须省略它。字段节中的流级语义错误以 `H3_MESSAGE_ERROR` 中止该流，不发布非法头（RFC 9114 §4.1.2）。接收方向已收齐至 FIN（包括本次输入携带 FIN）时不再请求 `STOP_SENDING`，发送方向仍可请求 `RESET_STREAM`。字段节结束时再核对必备伪首部、`enable_connect_protocol_` 与 `:protocol`、`:authority` 与 `Host` 的原始值、声明长度及合成 `Host` 和合并 `Cookie` 后的字段总数。通过后发布 [`http_stream_request_head_event`](#api-http-multiplexed-stream-h) 或响应头事件；有正文的消息还须满足声明长度与实际正文及终结一致。
 
 ### 12.2 [`"ruvia/quic_varint.h"`](../ruvia-http/include/ruvia/quic_varint.h)
 <a id="api-quic-varint-h"></a>

@@ -68,7 +68,7 @@ void http3_connection::impl::reject_received_message(stream_state& stream, http3
         abort_stream(stream, {.read_ = true, .write_ = reset});
         // QPACK can resume after QUIC delivered FIN. Cancel decoder work,
         // but the receive half can no longer send STOP_SENDING (RFC 9000 §19.5).
-        if (!stream.received_fin_) {
+        if (!received_fin(id, &stream)) {
             publish_action(id, http3_transport_action::stop_sending, error, http3_transport_action_origin::local);
         }
     }
@@ -148,7 +148,7 @@ int http3_connection::impl::recv_data_callback(nghttp3_conn*, std::int64_t strea
         }
         // DATA delivered while reading the QPACK encoder stream comes from
         // nghttp3's buffered request input, which it frees before returning.
-        const bool own_payload = self.own_data_events_ || self.input_stream_id_ != stream_id;
+        const bool own_payload = self.own_data_events_ || self.input_.id_ != stream_id;
         self.events_.push_data(detail::http_stream_event_access::make<http_stream_data_event>(public_stream_id, *delivery, byte_view(reinterpret_cast<const std::byte*>(data), size), own_payload, *self.credit_ledger_));
     });
 }
@@ -320,7 +320,7 @@ int http3_connection::impl::stop_sending_callback(nghttp3_conn*, std::int64_t st
         if ((stream_id & 3) == 0 && self.local_settings_.qpack_max_dtable_capacity_ != 0) {
             self.deferred_shutdowns_.push_back({stream_id, {.read_ = true}});
         }
-        if (stream == nullptr || !stream->received_fin_) {
+        if (!self.received_fin(stream_id, stream)) {
             self.publish_action(stream_id, http3_transport_action::stop_sending, static_cast<http3_error_code>(error), http3_transport_action_origin::local);
         }
     });

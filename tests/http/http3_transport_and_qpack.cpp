@@ -1589,7 +1589,7 @@ TEST(Ruvia, http3_goaway_and_transport_retirement_preserve_a_malformed_response_
         ASSERT_TRUE(peers.send_request(4, get_request_head, true, server));
         const auto malformed = wire_headers({{":status", "200"}, {"te", "trailers"}});
         ASSERT_EQ(receive_http3_wire_response(peers, 0, malformed, true, client).status_, accepted);
-        ASSERT_TRUE(has_local_message_error(client, 0));
+        ASSERT_TRUE(has_local_message_error(client, 0, true));
         client.clear();
         ASSERT_EQ(receive_http3_wire(peers.client_, 3, wire_goaway(0), false, peers.timestamp_, client).status_, accepted);
         EXPECT_EQ(client.unprocessed_, (std::vector<ruvia::http_stream_id>{4}));

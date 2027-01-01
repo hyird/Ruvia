@@ -831,7 +831,7 @@ TEST(Ruvia, http3_client_response_status_and_invalid_head_validation) {
         ASSERT_TRUE(peers.send_request(0, get_request_head, true, server));
         const auto res = receive_http3_wire_response(peers, 0, wire_headers(invalid_heads[i]), true, client);
         EXPECT_TRUE(client.headers_.empty() && !client.ended(0)) << i;
-        EXPECT_TRUE(rejected_http3_message(res, peers.client_, client, 0)) << i;
+        EXPECT_TRUE(rejected_http3_message(res, peers.client_, client, 0, true)) << i;
     }
     // 3. Short & excess Content-Length rejected without completion.
     for (const std::string_view declared : {"2", "4"}) {
@@ -841,7 +841,7 @@ TEST(Ruvia, http3_client_response_status_and_invalid_head_validation) {
         ASSERT_EQ(receive_http3_wire_response(peers, 0, wire_headers({{":status", "200"}, {"content-length", declared}}), false, client).status_, ruvia::http3_transport_status::accepted);
         const auto res = receive_http3_wire_response(peers, 0, wire_data("abc"), true, client);
         EXPECT_FALSE(client.ended(0));
-        EXPECT_TRUE(rejected_http3_message(res, peers.client_, client, 0));
+        EXPECT_TRUE(rejected_http3_message(res, peers.client_, client, 0, true));
     }
     // 4. Core response-specific validation (TE: trailers) resets only stream 0.
     {
@@ -850,7 +850,7 @@ TEST(Ruvia, http3_client_response_status_and_invalid_head_validation) {
         ASSERT_TRUE(peers.send_request(0, get_request_head, true, server));
         ASSERT_TRUE(peers.send_request(4, get_request_head, true, server));
         ASSERT_EQ(receive_http3_wire_response(peers, 0, wire_headers({{":status", "200"}, {"te", "trailers"}}), true, client).status_, ruvia::http3_transport_status::accepted);
-        EXPECT_TRUE(has_local_message_error(client, 0) && client.headers_.empty() && !peers.client_.connection_error());
+        EXPECT_TRUE(has_local_message_error(client, 0, true) && client.headers_.empty() && !peers.client_.connection_error());
         ASSERT_EQ(receive_http3_wire_response(peers, 4, wire_headers({{":status", "200"}, {"content-length", "2"}}) + wire_data("ok"), true, client).status_, ruvia::http3_transport_status::accepted);
         EXPECT_EQ(client.data(4), "ok");
         EXPECT_TRUE(client.ended(4));
@@ -869,7 +869,7 @@ TEST(Ruvia, http3_discarded_trailers_still_consume_the_field_count_budget) {
         ASSERT_EQ(receive_http3_wire(peers.client_, 0, wire, true, peers.timestamp_, client).status_, ruvia::http3_transport_status::accepted);
         ASSERT_NE(client.header(0), nullptr);
         if (over) {
-            EXPECT_TRUE(has_local_message_error(client, 0));
+            EXPECT_TRUE(has_local_message_error(client, 0, true));
             EXPECT_FALSE(client.ended(0));
         } else {
             ASSERT_NE(client.end(0), nullptr);
@@ -884,13 +884,13 @@ TEST(Ruvia, http3_prohibited_trailers_abort_only_the_affected_message) {
     http3_event_log server, client;
     ASSERT_TRUE(peers.send_request(0, {.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::streaming()}, false, server));
     ASSERT_EQ(receive_http3_wire(peers.server_, 0, wire_headers({{"te", "trailers"}}), true, peers.timestamp_, server).status_, ruvia::http3_transport_status::accepted);
-    EXPECT_TRUE(has_local_message_error(server, 0));
+    EXPECT_TRUE(has_local_message_error(server, 0, true));
     EXPECT_FALSE(server.ended(0));
 
     ASSERT_TRUE(peers.send_request(4, get_request_head, true, server));
     const auto wire = wire_headers({{":status", "304"}, {"content-length", "8"}}) + wire_headers({{"etag", "\"v1\""}});
     ASSERT_EQ(receive_http3_wire_response(peers, 4, wire, true, client).status_, ruvia::http3_transport_status::accepted);
-    EXPECT_TRUE(has_local_message_error(client, 4));
+    EXPECT_TRUE(has_local_message_error(client, 4, true));
     EXPECT_FALSE(client.ended(4));
     EXPECT_FALSE(peers.client_.connection_error() || peers.server_.connection_error());
 }
@@ -940,7 +940,7 @@ TEST(Ruvia, http3_wire_trailers_filtering_separate_fin_rejection_and_budget) {
         ASSERT_EQ(receive_http3_wire_response(peers, 0, wire_headers({{":status", "200"}, {"content-length", "3"}}) + wire_data("abc"), false, client).status_, ruvia::http3_transport_status::accepted);
         const auto res = receive_http3_wire_response(peers, 0, wire_headers(t), true, client);
         EXPECT_FALSE(client.ended(0));
-        EXPECT_TRUE(rejected_http3_message(res, peers.client_, client, 0));
+        EXPECT_TRUE(rejected_http3_message(res, peers.client_, client, 0, true));
     }
     // 4. Received request trailers obey shared byte budget.
     for (const bool over : {false, true}) {
@@ -953,7 +953,7 @@ TEST(Ruvia, http3_wire_trailers_filtering_separate_fin_rejection_and_budget) {
         ASSERT_EQ(receive_http3_wire(peers.server_, 0, wire_headers({{discarded, "x"}, {n1, v1}, {n2, v2}}), true, peers.timestamp_, server).status_, ruvia::http3_transport_status::accepted);
         if (over) {
             EXPECT_EQ(server.end(0), nullptr);
-            EXPECT_TRUE(has_local_message_error(server, 0));
+            EXPECT_TRUE(has_local_message_error(server, 0, true));
         } else {
             ASSERT_NE(server.end(0), nullptr);
             EXPECT_EQ(server.end(0)->field(n1), v1);
@@ -1239,7 +1239,7 @@ TEST(Ruvia, http3_inbound_rejects_invalid_request_and_response_fields_incrementa
     ASSERT_TRUE(peers.send_request(4, get_request_head, true, slog));
     EXPECT_EQ(receive_http3_wire_response(peers, 4, wire_headers({{":status", "200"}, {"te", "trailers"}, {"x-tail", noise}}), true, clog).status_, ruvia::http3_transport_status::accepted);
     EXPECT_FALSE(peers.client_.header_block_in_progress() || peers.client_.connection_error() || clog.names_message(4));
-    EXPECT_TRUE(has_local_message_error(clog, 4));
+    EXPECT_TRUE(has_local_message_error(clog, 4, true));
 }
 
 TEST(Ruvia, http3_field_section_budget_counts_filtered_fields_and_resets_between_sections) {
@@ -1281,7 +1281,8 @@ TEST(Ruvia, http3_malformed_response_with_fin_and_qpack_stream_cancellation) {
         ASSERT_TRUE(peers.send_request(0, get_request_head, true, slog));
         ASSERT_TRUE(peers.send_request(4, get_request_head, true, slog));
         EXPECT_EQ(receive_http3_wire_response(peers, 0, bad_wire, true, clog).status_, ruvia::http3_transport_status::accepted);
-        EXPECT_TRUE(has_local_message_error(clog, 0) && clog.closes_.empty());
+        ASSERT_EQ(clog.transport_actions_.size(), 1U);
+        EXPECT_TRUE(has_local_message_error(clog, 0, true) && clog.closes_.empty());
         ASSERT_EQ(peers.client_.close_stream(0, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
         drain_events(peers.client_, clog);
         ASSERT_EQ(clog.closes_.size(), 1U);
@@ -1289,7 +1290,7 @@ TEST(Ruvia, http3_malformed_response_with_fin_and_qpack_stream_cancellation) {
         EXPECT_EQ(clog.closes_[0].source(), ruvia::http_stream_close_source::local);
 
         EXPECT_EQ(receive_http3_wire_response(peers, 4, bad_wire, false, open_log).status_, ruvia::http3_transport_status::accepted);
-        EXPECT_TRUE(has_local_message_error(open_log, 4) && !peers.client_.connection_error());
+        EXPECT_TRUE(has_local_message_error(open_log, 4, false) && !peers.client_.connection_error());
     }
     // 2. A stalled decoder stream must retain each Stream Cancellation
     // (RFC 9204 §4.4.2), including IDs that need a continuation byte.
@@ -1306,7 +1307,7 @@ TEST(Ruvia, http3_malformed_response_with_fin_and_qpack_stream_cancellation) {
         std::string expected;
         for (const auto id : ids) {
             ASSERT_EQ(receive_http3_wire_response(peers, id, bad_wire, false, client).status_, ruvia::http3_transport_status::accepted);
-            EXPECT_TRUE(has_local_message_error(client, id));
+            EXPECT_TRUE(has_local_message_error(client, id, false));
             append_qpack_integer(expected, id, 6, 0x40);
         }
         ruvia::http3_stream_output out;

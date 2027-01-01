@@ -318,12 +318,14 @@ bool has_local_reset_pair(const http3_event_log& log, ruvia::http_stream_id stre
     return has_local_action(log, stream_id, error, ruvia::http3_transport_action::stop_sending) && has_local_action(log, stream_id, error, ruvia::http3_transport_action::reset_stream);
 }
 
-bool has_local_message_error(const http3_event_log& log, ruvia::http_stream_id stream_id) {
-    return has_local_reset_pair(log, stream_id, ruvia::http3_error_code::message_error);
+bool has_local_message_error(const http3_event_log& log, ruvia::http_stream_id stream_id, bool fin) {
+    constexpr auto error = ruvia::http3_error_code::message_error;
+    return has_local_action(log, stream_id, error, ruvia::http3_transport_action::reset_stream) &&
+        has_local_action(log, stream_id, error, ruvia::http3_transport_action::stop_sending) == !fin;
 }
 
-bool rejected_http3_message(const ruvia::http3_transport_result& result, const ruvia::http3_connection& connection, const http3_event_log& log, ruvia::http_stream_id stream_id) {
-    return (result.status_ == ruvia::http3_transport_status::protocol_error && result.error_code_ == ruvia::http3_error_code::message_error && connection.connection_error() == ruvia::http3_error_code::message_error) || (result.status_ == ruvia::http3_transport_status::accepted && has_local_message_error(log, stream_id));
+bool rejected_http3_message(const ruvia::http3_transport_result& result, const ruvia::http3_connection& connection, const http3_event_log& log, ruvia::http_stream_id stream_id, bool fin) {
+    return (result.status_ == ruvia::http3_transport_status::protocol_error && result.error_code_ == ruvia::http3_error_code::message_error && connection.connection_error() == ruvia::http3_error_code::message_error) || (result.status_ == ruvia::http3_transport_status::accepted && has_local_message_error(log, stream_id, fin));
 }
 
 bool has_local_cancel(const http3_event_log& log, ruvia::http_stream_id stream_id, ruvia::http3_transport_action action) {
@@ -355,6 +357,7 @@ bool submit_buffered_response(ruvia::http3_connection& server, ruvia::http_strea
 received_request receive_request(http3_peers& peers, std::span<const http3_wire_field> fields, bool stream_ended, ruvia::http_stream_id stream_id) {
     const auto wire = wire_headers(fields);
     received_request received;
+    received.fin_ = stream_ended;
     received.result_ = peers.server_.read_stream(stream_id, ruvia::as_bytes(wire), stream_ended ? ruvia::http_stream_end::end_stream : ruvia::http_stream_end::keep_open, peers.timestamp_++);
     while (auto event = peers.server_.next_event()) {
         received.log_(*event);
@@ -366,7 +369,7 @@ received_request receive_request(http3_peers& peers, std::span<const http3_wire_
 }
 
 bool rejected(const received_request& received, const ruvia::http3_connection& server, ruvia::http_stream_id stream_id) {
-    return !received.head_.has_value() && !received.log_.names_message(stream_id) && rejected_http3_message(received.result_, server, received.log_, stream_id);
+    return !received.head_.has_value() && !received.log_.names_message(stream_id) && rejected_http3_message(received.result_, server, received.log_, stream_id, received.fin_);
 }
 
 }  // namespace ruvia::test::http3

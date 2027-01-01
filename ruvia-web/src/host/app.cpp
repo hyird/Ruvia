@@ -139,7 +139,8 @@ void application::request_stop() & noexcept {
     {
         std::lock_guard lock(state_value.mutex_);
         const auto request = state_value.lifecycle_.request_stop();
-        if (request == detail::app_stop_request::ignored) {
+        // Before publication the run owner checks the latched stop directly.
+        if (request == detail::app_stop_request::ignored || !state_value.runtime_) {
             return;
         }
         // A serving app's run() owner wakes below and stops admission, then
@@ -147,25 +148,18 @@ void application::request_stop() & noexcept {
         // rolls back a published runtime here instead; the control count pins
         // it against retirement while its stop callbacks run outside the lock,
         // where they may reenter the application.
-        if (state_value.runtime_ != nullptr) {
-            runtime = state_value.runtime_.get();
-            rollback = request == detail::app_stop_request::startup;
-            ++state_value.runtime_controls_;
-        }
+        runtime = state_value.runtime_.get();
+        rollback = request == detail::app_stop_request::startup;
+        ++state_value.runtime_controls_;
     }
-    if (runtime != nullptr) {
-        runtime->controls_.stopping_.request_stop();
-        if (rollback) {
-            detail::request_runtime_stop(*runtime);
-        }
-        // Notify before unlocking: the woken run() owner retires the runtime
-        // and may return, ending the application, as soon as the lock frees.
-        std::lock_guard lock(state_value.mutex_);
-        --state_value.runtime_controls_;
-        state_value.lifecycle_changed_.notify_all();
-        return;
+    runtime->controls_.stopping_.request_stop();
+    if (rollback) {
+        detail::request_runtime_stop(*runtime);
     }
-    state_value.lifecycle_changed_.notify_all();
+    // Wake the sole run() owner even if other controls still pin retirement.
+    std::lock_guard lock(state_value.mutex_);
+    --state_value.runtime_controls_;
+    state_value.lifecycle_changed_.notify_one();
 }
 
 }  // namespace ruvia

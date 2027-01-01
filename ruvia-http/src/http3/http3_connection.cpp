@@ -257,7 +257,7 @@ void http3_connection::impl::abort_stream(stream_state& stream, stream_halves ha
         mark_stream_write_aborted(stream);
     }
     // Neither native shutdown operation may re-enter nghttp3 from a callback.
-    if (input_stream_id_) {
+    if (input_.id_ >= 0) {
         deferred_shutdowns_.push_back({stream.id_, halves});
     } else {
         (void)apply_shutdown(stream.id_, halves);
@@ -398,7 +398,7 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
             const bool at_fin = fin && bytes.empty() && inspector_error == 0;
             const bool missing_head = at_fin && track_bidi && !read_aborted && impl_->raw_header_inspector_.fin_before_final_headers(*native_id);
             auto* incomplete = missing_head ? (existing ? existing : &impl_->ensure_stream(*native_id)) : nullptr;
-            const detail::scoped_value_guard input_scope(impl_->input_stream_id_, std::optional<std::int64_t>(*native_id));
+            const detail::scoped_value_guard input_scope(impl_->input_, impl::stream_input{*native_id, fin});
             result = nghttp3_conn_read_stream2(impl_->connection_.get(), *native_id, reinterpret_cast<const std::uint8_t*>(chunk.data()), chunk.size(), at_fin && !incomplete ? 1 : 0, ts_nanoseconds);
             impl_->rethrow_callback_error();
             if (result < 0 || inspector_error < 0) {

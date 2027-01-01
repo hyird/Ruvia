@@ -352,6 +352,12 @@ public:
         return self.callback_error_.guard(NGHTTP3_ERR_CALLBACK_FAILURE, std::forward<function_type>(function));
     }
 
+    // QUIC delivered the entire input before nghttp3 invokes callbacks. A
+    // stream may not yet be bound, or QPACK may resume it on a later input.
+    [[nodiscard]] bool received_fin(std::int64_t id, const stream_state* stream) const noexcept {
+        return (input_.id_ == id && input_.fin_) || (stream && stream->received_fin_);
+    }
+
     void publish_action(std::int64_t stream_id, http3_transport_action action, http3_error_code error, http3_transport_action_origin origin) {
         events_.push(http3_transport_action_event(static_cast<http_stream_id>(stream_id), action, error, origin));
     }
@@ -473,7 +479,11 @@ public:
     std::optional<output_offer> output_offer_;
     fin_ready_list fin_ready_;
     detail::http_multiplex_progress_tracker progress_;
-    std::optional<std::int64_t> input_stream_id_;
+    struct stream_input final {
+        std::int64_t id_{-1};
+        bool fin_{false};
+    };
+    stream_input input_;
     std::vector<stream_shutdown> deferred_shutdowns_;
     detail::http3_control_extension_output control_output_;
     // RFC 9297 §2.1.1: track the first control frame, not later ORIGIN

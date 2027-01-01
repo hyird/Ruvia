@@ -116,7 +116,13 @@ task<void> db_transaction::execute_in_savepoint(
         savepoint_scope_guard(const savepoint_scope_guard&) = delete;
         savepoint_scope_guard& operator=(const savepoint_scope_guard&) = delete;
         ~savepoint_scope_guard() {
-            state_.active_savepoint_scope_ = frame_.parent_;
+            // An out-of-order exit invalidates the entire chain. Descendants
+            // must never restore a pointer to a callback frame that has left.
+            state_.active_savepoint_scope_ = overlaps() ? nullptr : frame_.parent_;
+        }
+
+        [[nodiscard]] bool overlaps() const noexcept {
+            return state_.active_savepoint_scope_ != &frame_ || (!state_.operation_.active() && !state_.operation_.finished());
         }
 
         state_type& state_;
@@ -130,19 +136,32 @@ task<void> db_transaction::execute_in_savepoint(
     const auto resolved_timeout = sp_deadline.timeout();
     co_await state.run_identifier_command("SAVEPOINT ", name, operation_options{.timeout_ = resolved_timeout, .stop_token_ = options.stop_token_}, state_type::savepoint_op::create, state_type::statement_context::scoped);
     std::exception_ptr failure;
+    bool overlap = false;
     {
         savepoint_scope_guard scope_guard(state, resolved_timeout, std::move(options.stop_token_));
         try {
             co_await callback();
+            if (scope_guard.overlaps()) {
+                throw std::logic_error("database savepoint callback exited with an overlapping operation");
+            }
             if (state.operation_.active()) {
                 co_await state.run_identifier_command("RELEASE SAVEPOINT ", name, {}, state_type::savepoint_op::release, state_type::statement_context::scoped);
             }
             co_return;
         } catch (...) {
             failure = std::current_exception();
+            overlap = scope_guard.overlaps();
         }
     }
-    if (state.operation_.active()) {
+    // Rolling back or releasing an ancestor would also invalidate the
+    // descendant's savepoint. Only the current slot owner may retire it.
+    if (overlap) {
+        if (state.operation_.active()) {
+            co_await state.retire_after_savepoint_failure(borrow, failure);
+        } else if (!state.operation_.finished()) {
+            state.savepoint_exit_failure_ = failure;
+        }
+    } else if (state.operation_.active()) {
         bool recovered = false;
         try {
             co_await state.recover_savepoint(name);

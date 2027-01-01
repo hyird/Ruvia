@@ -177,9 +177,9 @@ value_or_task<void> retire_transaction(auto& operation, request_io_metrics* io_m
     return detail::settle_db_writes(cache, committed, io_metrics, std::move(failure), context);
 }
 
-value_or_task<void> settle_transaction_statement(auto& operation, const detail::db_transaction_statement& transaction, request_io_metrics* io_metrics, std::exception_ptr failure) {
-    if (failure && !transaction.retain_on_failure_) {
-        return retire_transaction(operation, io_metrics, std::move(failure));
+value_or_task<void> settle_transaction_statement(auto& operation, const detail::db_transaction_statement& transaction, detail::db_transaction_state& state, std::exception_ptr failure) {
+    if (state.savepoint_exit_failure_ || (failure && !transaction.retain_on_failure_)) {
+        return retire_transaction(operation, state.io_metrics_, failure ? std::move(failure) : std::move(state.savepoint_exit_failure_));
     }
     operation.finish_active();
     if (failure) {
@@ -261,7 +261,7 @@ task<detail::db_query_result<with_count>> detail::db_transaction_state::query_pl
     } catch (...) {
         failure = std::current_exception();
     }
-    co_await settle_transaction_statement(operation, transaction, backend.io_metrics_, std::move(failure));
+    co_await settle_transaction_statement(operation, transaction, state, std::move(failure));
     co_return std::move(*result);
 }
 
@@ -346,7 +346,7 @@ task<result_type> detail::db_transaction_state::statement_task(db_transaction_st
     } catch (...) {
         failure = std::current_exception();
     }
-    co_await settle_transaction_statement(operation, transaction, io_metrics, std::move(failure));
+    co_await settle_transaction_statement(operation, transaction, state, std::move(failure));
     if constexpr (!std::is_void_v<result_type>) {
         co_return std::move(*result);
     }
@@ -402,7 +402,7 @@ task<std::vector<db_pipeline_result>> db_pipeline::flush_transaction_task(std::w
     } catch (...) {
         failure = std::current_exception();
     }
-    auto cleanup = settle_transaction_statement(operation, transaction, io_metrics, std::move(failure));
+    auto cleanup = settle_transaction_statement(operation, transaction, *state, std::move(failure));
     commands.clear();
     co_await cleanup;
     co_return results;

@@ -1,6 +1,7 @@
 #include "ruvia/operation_abort.h"
 
 #include <chrono>
+#include <optional>
 #include <stdexcept>
 
 namespace ruvia {
@@ -23,16 +24,25 @@ operation_abort_guard::operation_abort_guard(const worker_ref& worker_value, con
     if (interrupt == nullptr || operation_name_ == nullptr) {
         throw std::invalid_argument("operation interrupt requires a callback and operation name");
     }
-    if (options.stop_token_.stop_requested()) {
+    // Growing the timer queue can reenter the caller and replace either
+    // borrowed input. Bind first and keep the original token for admission.
+    const auto stop = options.stop_token_;
+    if (stop.stop_requested()) {
         throw_cause(operation_abort_cause::cancelled, operation_name_);
     }
+    std::optional<std::chrono::steady_clock::time_point> deadline;
     if (options.timeout_) {
         const auto now = std::chrono::steady_clock::now();
-        const auto deadline = options.timeout_->deadline_from(now);
-        if (deadline <= now) {
+        deadline = options.timeout_->deadline_from(now);
+        if (*deadline <= now) {
             throw_cause(operation_abort_cause::timed_out, operation_name_);
         }
-        if (!timer_.schedule(worker_value, deadline, [this](worker_timer_status outcome) noexcept {
+    }
+    if (stop.has_state()) {
+        cancellation_.arm(worker_value, stop, function_ref<void() noexcept>::from_member<&operation_abort_guard::cancel>(*this));
+    }
+    if (deadline) {
+        if (!timer_.schedule(worker_value, *deadline, [this](worker_timer_status outcome) noexcept {
             if (outcome == worker_timer_status::expired) {
                 fire(operation_abort_cause::timed_out);
             } else if (outcome == worker_timer_status::cancelled) {
@@ -42,13 +52,9 @@ operation_abort_guard::operation_abort_guard(const worker_ref& worker_value, con
             throw_cause(operation_abort_cause::worker_stopping, operation_name_);
         }
     }
-    if (options.stop_token_.has_state()) {
-        cancellation_.arm(worker_value, options.stop_token_, function_ref<void() noexcept>::from_member<&operation_abort_guard::cancel>(*this));
-        // A foreign request can already have claimed the registration but
-        // only queued its delivery. Reject before publishing the I/O callback.
-        if (options.stop_token_.stop_requested()) {
-            throw_cause(operation_abort_cause::cancelled, operation_name_);
-        }
+    // A foreign request may have queued its delivery without firing yet.
+    if (stop.stop_requested()) {
+        throw_cause(operation_abort_cause::cancelled, operation_name_);
     }
     interrupt_ = interrupt;
 }

@@ -331,11 +331,9 @@ void cache_control_field_parser::update(std::string_view value) noexcept {
         const auto eq = token.find('=');
         const bool has_argument = eq != std::string_view::npos;
         const auto name = http_trim_ows(token.substr(0, eq));
-        // Whitespace before '=' must not hide a restriction or narrow its
-        // scope. Do not repair freshness grants or other directives.
-        if (has_argument && eq != name.size() && !is_cache_restriction(name)) {
-            return true;
-        }
+        // Whitespace before '=' invalidates the argument, not the occurrence.
+        // Keep restrictions unqualified and never promote a later delta-seconds
+        // value over a malformed first one (RFC 9111 §§4.2.1, 5.2).
         const auto arg = eq == name.size() ? token.substr(eq + 1) : std::string_view{};
         switch (name.size()) {
             case 6U:
