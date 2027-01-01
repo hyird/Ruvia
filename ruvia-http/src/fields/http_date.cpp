@@ -243,6 +243,14 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
 // RFC 9110 §5.6.7 imports RFC 5322's minimum year for HTTP dates.
 constexpr auto http_date_first_second = detail::utc_year_start(1900);
 
+void write_clock(std::span<char, 8> output, unsigned hour, unsigned minute, unsigned second) noexcept {
+    detail::write_padded_decimal(output.first<2>(), hour);
+    output[2] = ':';
+    detail::write_padded_decimal(output.subspan<3, 2>(), minute);
+    output[5] = ':';
+    detail::write_padded_decimal(output.last<2>(), second);
+}
+
 // An out-of-range date leaves the output untouched. Use fixed English names
 // independently of the process locale (RFC 9110 §5.6.7).
 [[nodiscard]] bool write_utc_wire_date(std::span<char, http_imf_fixdate_size> output, std::time_t value) noexcept {
@@ -250,22 +258,15 @@ constexpr auto http_date_first_second = detail::utc_year_start(1900);
     if (!utc) {
         return false;
     }
-    const auto put2 = [output](std::size_t offset, int field) noexcept {
-        detail::write_padded_decimal(output.subspan(offset, 2), static_cast<unsigned>(field));
-    };
     std::memcpy(output.data(), http_weekday_names[static_cast<std::size_t>(utc->tm_wday)].data(), 3);
     std::memcpy(output.data() + 3, ", ", 2);
-    put2(5, utc->tm_mday);
+    detail::write_padded_decimal(output.subspan<5, 2>(), static_cast<unsigned>(utc->tm_mday));
     output[7] = ' ';
     std::memcpy(output.data() + 8, detail::http_month_names[static_cast<std::size_t>(utc->tm_mon)].data(), 3);
     output[11] = ' ';
     detail::write_padded_decimal(output.subspan<12, 4>(), static_cast<unsigned>(utc->tm_year + 1900));
     output[16] = ' ';
-    put2(17, utc->tm_hour);
-    output[19] = ':';
-    put2(20, utc->tm_min);
-    output[22] = ':';
-    put2(23, utc->tm_sec);
+    write_clock(output.subspan<17, 8>(), static_cast<unsigned>(utc->tm_hour), static_cast<unsigned>(utc->tm_min), static_cast<unsigned>(utc->tm_sec));
     std::memcpy(output.data() + 25, " GMT", 4);
     return true;
 }
@@ -425,38 +426,25 @@ std::optional<std::string_view> format_rfc3339_utc_to(std::chrono::sys_time<std:
         return std::nullopt;
     }
     const auto dp = std::chrono::floor<std::chrono::days>(value);
-    const std::chrono::year_month_day ymd{dp};
-    const auto time_of_day = value - dp;
-    const auto hh = std::chrono::duration_cast<std::chrono::hours>(time_of_day);
-    const auto mm = std::chrono::duration_cast<std::chrono::minutes>(time_of_day - hh);
-    const auto ss = std::chrono::duration_cast<std::chrono::seconds>(time_of_day - hh - mm);
-    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(time_of_day - hh - mm - ss);
-
-    detail::write_civil_date(output.first<civil_date_wire_size>(), ymd);
-    auto* out = output.data() + civil_date_wire_size;
-    const auto put_digits = [&out](unsigned number, std::size_t width) noexcept {
-        detail::write_padded_decimal(std::span(out, width), number);
-        out += width;
-    };
-    *out++ = 'T';
-    put_digits(static_cast<unsigned>(hh.count()), 2);
-    *out++ = ':';
-    put_digits(static_cast<unsigned>(mm.count()), 2);
-    *out++ = ':';
-    put_digits(static_cast<unsigned>(ss.count()), 2);
-    if (precision == rfc3339_subsecond_precision::milliseconds) {
-        *out++ = '.';
-        put_digits(static_cast<unsigned>(us.count() / 1000), 3);
-    } else if (precision == rfc3339_subsecond_precision::microseconds) {
-        *out++ = '.';
-        put_digits(static_cast<unsigned>(us.count()), 6);
+    const std::chrono::hh_mm_ss clock{value - dp};
+    detail::write_civil_date(output.first<civil_date_wire_size>(), std::chrono::year_month_day{dp});
+    output[10] = 'T';
+    write_clock(output.subspan<11, 8>(), static_cast<unsigned>(clock.hours().count()), static_cast<unsigned>(clock.minutes().count()), static_cast<unsigned>(clock.seconds().count()));
+    std::size_t size = 19;
+    if (precision != rfc3339_subsecond_precision::seconds) {
+        output[size++] = '.';
+        const bool millis = precision == rfc3339_subsecond_precision::milliseconds;
+        const auto digits = millis ? 3U : 6U;
+        const auto micros = static_cast<unsigned>(clock.subseconds().count());
+        detail::write_padded_decimal(output.subspan(size, digits), millis ? micros / 1000 : micros);
+        size += digits;
     }
-    *out++ = 'Z';
-    return std::string_view(output.data(), static_cast<std::size_t>(out - output.data()));
+    output[size++] = 'Z';
+    return std::string_view(output.data(), size);
 }
 
 std::optional<std::string> format_rfc3339_utc(std::chrono::sys_time<std::chrono::microseconds> value, rfc3339_subsecond_precision precision) {
-    std::array<char, rfc3339_utc_max_size> buffer{};
+    std::array<char, rfc3339_utc_max_size> buffer;
     const auto formatted = format_rfc3339_utc_to(value, buffer, precision);
     if (!formatted.has_value()) {
         return std::nullopt;
