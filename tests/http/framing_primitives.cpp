@@ -316,6 +316,28 @@ TEST(RuviaHttpPrimitives, advertisements_require_ascii_origins_and_skip_only_inv
     EXPECT_EQ(ruvia::decode_http2_alternative_service(0, bytes), tl::unexpected(error));
 }
 
+TEST(RuviaHttpPrimitives, altsvc_frame_preserves_outer_whitespace_only_on_receipt) {
+    using error = ruvia::http_connection_advertisement_error;
+    for (const auto& [value, clear] : std::array<std::tuple<std::string_view, bool>, 2>{{{"\t clear ", true}, {" h3=\":443\"\t", false}}}) {
+        std::string wire(2, '\0');
+        wire.append(value);
+        const auto decoded = ruvia::decode_http2_alternative_service(1, ruvia::as_bytes(wire));
+        ASSERT_TRUE(decoded);
+        EXPECT_EQ(decoded->field_value_, value);
+        const auto parsed = ruvia::parse_http_alt_svc(decoded->field_value_);
+        EXPECT_EQ(parsed.clear_, clear);
+        if (!clear) {
+            ASSERT_EQ(parsed.entries_.size(), 1U);
+            EXPECT_EQ(parsed.entries_.front().port_.value(), 443U);
+        }
+        EXPECT_EQ(ruvia::http2_alternative_service_payload_size(1, {}, value), tl::unexpected(error::invalid_field));
+    }
+    for (const char control : {'\0', '\r', '\n', '\x7f'}) {
+        const auto wire = std::string(2, '\0') + " clear" + control;
+        EXPECT_EQ(ruvia::decode_http2_alternative_service(1, ruvia::as_bytes(wire)), tl::unexpected(error::invalid_field));
+    }
+}
+
 TEST(RuviaHttpPrimitives, alt_svc_tolerates_spacing_around_equals_only_on_receipt) {
     for (const auto value : {"h3 \t= \":443\"; ma=60; persist=1", "h3=\":443\"; ma =\t60; persist=1", "h3=\":443\"; ma=60; persist\t= \"\\1\""}) {
         const auto parsed = ruvia::parse_http_alt_svc(value);

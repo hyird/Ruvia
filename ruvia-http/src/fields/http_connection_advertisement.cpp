@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -17,10 +18,17 @@ namespace ruvia {
 
 namespace {
 
-constexpr std::size_t advertisement_length_prefix_bytes = 2;
-
-[[nodiscard]] std::size_t read_advertisement_length(byte_view bytes_value) noexcept {
-    return (std::to_integer<std::size_t>(bytes_value[0]) << 8) | std::to_integer<std::size_t>(bytes_value[1]);
+[[nodiscard]] std::optional<std::string_view> take_origin(byte_view& payload) noexcept {
+    if (payload.size() < detail::http_origin_length_prefix_bytes) {
+        return std::nullopt;
+    }
+    const auto size = (std::to_integer<std::size_t>(payload[0]) << 8) | std::to_integer<std::size_t>(payload[1]);
+    const auto body = payload.subspan(detail::http_origin_length_prefix_bytes);
+    if (size > body.size()) {
+        return std::nullopt;
+    }
+    payload = body.subspan(size);
+    return as_chars(body.first(size));
 }
 
 [[nodiscard]] std::vector<std::byte> make_advertisement_http2_frame(std::uint8_t type, http_stream_id stream_id, std::size_t payload_size) {
@@ -34,20 +42,14 @@ constexpr std::size_t advertisement_length_prefix_bytes = 2;
 tl::expected<http_origin_advertisement, http_connection_advertisement_error> decode_http_origin_advertisement(byte_view payload_value) {
     http_origin_advertisement result;
     while (!payload_value.empty()) {
-        if (payload_value.size() < advertisement_length_prefix_bytes) {
+        const auto origin = take_origin(payload_value);
+        if (!origin) {
             return tl::unexpected(http_connection_advertisement_error::malformed_payload);
         }
-        const auto size = read_advertisement_length(payload_value);
-        payload_value = payload_value.subspan(advertisement_length_prefix_bytes);
-        if (size > payload_value.size()) {
-            return tl::unexpected(http_connection_advertisement_error::malformed_payload);
-        }
-        const std::string_view origin = as_chars(payload_value.first(size));
-        if (detail::is_valid_ascii_origin(origin)) {
+        if (detail::is_valid_ascii_origin(*origin)) {
             detail::reserve_geometric(result.origins_, result.origins_.size() + 1);
-            result.origins_.emplace_back(origin);
+            result.origins_.emplace_back(*origin);
         }
-        payload_value = payload_value.subspan(size);
     }
     return result;
 }
@@ -90,28 +92,23 @@ tl::expected<std::vector<std::byte>, http_connection_advertisement_error> encode
 }
 
 tl::expected<http_alternative_service_advertisement, http_connection_advertisement_error> decode_http2_alternative_service(http_stream_id stream_id, byte_view payload_value) {
-    if (payload_value.size() < advertisement_length_prefix_bytes) {
+    const auto origin = take_origin(payload_value);
+    if (!origin) {
         return tl::unexpected(http_connection_advertisement_error::malformed_payload);
     }
-    const auto size = read_advertisement_length(payload_value);
-    payload_value = payload_value.subspan(advertisement_length_prefix_bytes);
-    if (size > payload_value.size()) {
-        return tl::unexpected(http_connection_advertisement_error::malformed_payload);
-    }
-    if (!detail::is_valid_alternative_service_stream(stream_id, size != 0)) {
+    if (!detail::is_valid_alternative_service_stream(stream_id, !origin->empty())) {
         return tl::unexpected(http_connection_advertisement_error::invalid_stream);
     }
-    const std::string_view origin = as_chars(payload_value.first(size));
-    if (!origin.empty() && !detail::is_valid_ascii_origin(origin)) {
+    if (!origin->empty() && !detail::is_valid_ascii_origin(*origin)) {
         return tl::unexpected(http_connection_advertisement_error::invalid_origin);
     }
-    const std::string_view value = as_chars(payload_value.subspan(size));
-    if (!is_valid_http_header_value(value)) {
+    const auto value = as_chars(payload_value);
+    if (!is_valid_http_field_value_bytes(value)) {
         return tl::unexpected(http_connection_advertisement_error::invalid_field);
     }
     http_alternative_service_advertisement result;
     result.stream_id_ = stream_id;
-    result.origin_ = origin;
+    result.origin_ = *origin;
     result.field_value_ = value;
     return result;
 }
@@ -130,7 +127,7 @@ tl::expected<std::size_t, http_connection_advertisement_error> http2_alternative
     if (!detail::reserve_http_prefixed_origin(remaining, origin) || field_value.size() > remaining) {
         return tl::unexpected(http_connection_advertisement_error::limit);
     }
-    return std::size_t{2} + origin.size() + field_value.size();
+    return detail::http_origin_length_prefix_bytes + origin.size() + field_value.size();
 }
 
 tl::expected<std::size_t, http_connection_advertisement_error> encode_http2_alternative_service_payload(mutable_byte_view output, http_stream_id stream_id, std::string_view origin, std::string_view field_value, std::uint32_t max_frame_size) noexcept {

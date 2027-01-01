@@ -5416,7 +5416,7 @@ enum class http_connection_advertisement_error : std::uint8_t {
 | 拷贝/移动 | 两个值类型的拷贝赋值在分配失败时保留两端原值；移动不分配。 |
 | `malformed_payload` | 载荷截断：长度前缀不完整或长度超出剩余字节。 |
 | `invalid_origin` | 编码输入或 ALTSVC 非空来源不符合 ASCII 来源语法，包括主机含 URI 不允许的字符（RFC 6454 §6.2）。 |
-| `invalid_field` | `ALTSVC` 字段值不符合规范化字段值语法，或生成时不符合 [`Alt-Svc` 通告语法](#api-http-alt-svc-h)。解码保留原值，供接收方逐项处理。 |
+| `invalid_field` | `ALTSVC` 字段值含非法字节，或生成时带首尾空格、制表符或不符合 [`Alt-Svc` 通告语法](#api-http-alt-svc-h)。解码保留原值（包括首尾 SP、HTAB），可交给 `parse_http_alt_svc` 逐项解析。 |
 | `invalid_stream` | ALTSVC 流号与源站不匹配（流 0 必须带 origin，非 0 流必须不带）或超过 31 位。 |
 | `limit` | 编码结果超过帧载荷上限。 |
 | `output_too_small` | 有界编码输出缓冲 `output` 容量小于编码后的载荷字节数（不修改缓冲剩余部分，调用方可先用 `*_payload_size` 测量）。 |
