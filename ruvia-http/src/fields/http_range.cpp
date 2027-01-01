@@ -226,27 +226,30 @@ struct byte_range_bounds final {
 };
 
 enum class range_syntax { received_range,
-    generated_range,
-    content_range };
+    generated_range };
 
-// Syntax and bound order are independent of the representation length.
-[[nodiscard]] std::optional<byte_range_bounds> consume_range_bounds(std::string_view& input, range_syntax syntax) noexcept {
-    const auto first = consume_range_decimal(input);
+[[nodiscard]] bool consume_range_separator(std::string_view& input, char separator, range_syntax syntax) noexcept {
     if (syntax == range_syntax::received_range) {
         detail::skip_http_ows(input);
     }
-    if (!input.starts_with('-')) {
-        return std::nullopt;
+    if (!input.starts_with(separator)) {
+        return false;
     }
     input.remove_prefix(1);
     if (syntax == range_syntax::received_range) {
         detail::skip_http_ows(input);
     }
-    const auto last = consume_range_decimal(input);
-    if ((!first.has_digits_ && !last.has_digits_) || (last.has_digits_ && range_bound_greater(first, last))) {
+    return true;
+}
+
+// Syntax and bound order are independent of the representation length.
+[[nodiscard]] std::optional<byte_range_bounds> consume_range_bounds(std::string_view& input, range_syntax syntax) noexcept {
+    const auto first = consume_range_decimal(input);
+    if (!consume_range_separator(input, '-', syntax)) {
         return std::nullopt;
     }
-    if (syntax == range_syntax::content_range && (!first.has_digits_ || !last.has_digits_ || !input.starts_with('/'))) {
+    const auto last = consume_range_decimal(input);
+    if ((!first.has_digits_ && !last.has_digits_) || (last.has_digits_ && range_bound_greater(first, last))) {
         return std::nullopt;
     }
     return byte_range_bounds{first, last};
@@ -532,13 +535,12 @@ struct byte_content_range final {
     range_decimal total_;  // No digits denotes '*'.
 };
 
-[[nodiscard]] std::optional<byte_content_range> parse_byte_content_range(std::string_view spec) noexcept {
-    const auto bounds = consume_range_bounds(spec, range_syntax::content_range);
-    if (!bounds) {
+[[nodiscard]] std::optional<byte_content_range> parse_byte_content_range(std::string_view spec, range_syntax syntax) noexcept {
+    const auto bounds = consume_range_bounds(spec, syntax);
+    if (!bounds || !bounds->first_.has_digits_ || !bounds->last_.has_digits_ || !consume_range_separator(spec, '/', syntax)) {
         return std::nullopt;
     }
     const auto& [first, last] = *bounds;
-    spec.remove_prefix(1);
     if (spec == "*") {
         return byte_content_range{first, last, {}};
     }
@@ -583,13 +585,12 @@ std::optional<http_content_range> parse_http_content_range(std::string_view fiel
     if (!http_ascii_starts_with_ignore_case(field_value, unit)) {
         return std::nullopt;
     }
-    // Tolerate horizontal whitespace only at the received unit separator.
     field_value.remove_prefix(unit.size());
     const auto start = field_value.find_first_not_of(" \t");
     if (start == 0 || start == std::string_view::npos) {
         return std::nullopt;
     }
-    const auto range = parse_byte_content_range(field_value.substr(start));
+    const auto range = parse_byte_content_range(field_value.substr(start), range_syntax::received_range);
     if (!range || !range->total_.exact()) {
         return std::nullopt;
     }
@@ -637,7 +638,7 @@ bool detail::valid_partial_content_range(std::string_view value, std::optional<s
         // Integer bounds use the same ordering rules but do not count octets.
         content_length.reset();
     }
-    const auto range = parse_byte_content_range(spec);
+    const auto range = parse_byte_content_range(spec, range_syntax::generated_range);
     return range && (!content_length || matches_byte_range_length(*range, *content_length));
 }
 
@@ -679,21 +680,9 @@ http_byte_range_slicer& http_byte_range_slicer::operator=(const http_byte_range_
     return *this;
 }
 
-http_byte_range_slicer::http_byte_range_slicer(http_byte_range_slicer&& other) noexcept :
-    single_range_(other.single_range_),
-    ranges_(std::move(other.ranges_)),
-    media_type_(std::move(other.media_type_)),
-    boundary_(std::move(other.boundary_)),
-    content_type_(std::move(other.content_type_)),
-    content_range_(other.content_range_),
-    content_range_size_(std::exchange(other.content_range_size_, 0)),
-    delimiter_progress_(std::exchange(other.delimiter_progress_, 0)),
-    single_mode_(std::exchange(other.single_mode_, false)),
-    representation_length_(std::exchange(other.representation_length_, 0)),
-    content_length_(std::exchange(other.content_length_, 0)),
-    current_offset_(std::exchange(other.current_offset_, 0)),
-    range_progress_(std::exchange(other.range_progress_, 0)),
-    range_index_(std::exchange(other.range_index_, 0)) {}
+http_byte_range_slicer::http_byte_range_slicer(http_byte_range_slicer&& other) noexcept {
+    *this = std::move(other);
+}
 
 http_byte_range_slicer& http_byte_range_slicer::operator=(http_byte_range_slicer&& other) noexcept {
     if (this != &other) {
@@ -798,14 +787,23 @@ void http_byte_range_slicer::write(std::uint64_t chunk_offset, std::string_view 
         return;
     }
 
-    const bool is_multipart = total_ranges > 1;
+    const detail::http_append_text_source source(chunk, output);
+    if (single_mode_) {
+        const auto start = static_cast<std::size_t>(needed_offset - chunk_offset);
+        const auto count = (std::min<std::uint64_t>)(single_range_.length_ - range_progress_, chunk_size - start);
+        source.append(output, start, static_cast<std::size_t>(count));
+        current_offset_ = chunk_end;
+        range_progress_ += count;
+        if (range_progress_ == single_range_.length_) {
+            ++range_index_;
+        }
+        return;
+    }
     auto delimiter_progress = delimiter_progress_;
     const auto output_size = output.size();
     std::size_t planned_bytes = 0;
     {
-        const auto fixed_part_head = is_multipart
-            ? boundary_prefix.size() + boundary_.size() + (media_type_.empty() ? 0 : part_type_prefix.size() + media_type_.size()) + part_range_prefix.size() + detail::http_content_range_fixed_size(representation_length_) + part_head_end.size()
-            : std::size_t{0};
+        const auto fixed_part_head = boundary_prefix.size() + boundary_.size() + (media_type_.empty() ? 0 : part_type_prefix.size() + media_type_.size()) + part_range_prefix.size() + detail::http_content_range_fixed_size(representation_length_) + part_head_end.size();
         auto dry_index = range_index_;
         auto dry_progress = range_progress_;
         const auto add_planned = [&](std::size_t bytes) {
@@ -815,47 +813,42 @@ void http_byte_range_slicer::write(std::uint64_t chunk_offset, std::string_view 
             planned_bytes += bytes;
         };
         while (dry_index < total_ranges) {
-            const auto range = range_at(dry_index);
+            const auto& range = ranges_[dry_index];
             const std::uint64_t next_needed = range.offset_ + dry_progress;
             if (chunk_end <= next_needed) {
                 break;
             }
-            if (dry_progress == 0 && is_multipart) {
+            if (dry_progress == 0) {
                 add_planned(fixed_part_head + detail::http_content_range_bounds_size(range));
             }
             const auto slice_start = static_cast<std::size_t>(next_needed - chunk_offset);
             const auto copy_bytes = static_cast<std::size_t>((std::min<std::uint64_t>)(range.length_ - dry_progress, chunk_size - slice_start));
             add_planned(copy_bytes);
-            if (is_multipart) {
-                delimiter_progress = scan_range_payload(chunk.substr(slice_start, copy_bytes), boundary_, dry_progress == 0 ? 2 : delimiter_progress);
-            }
+            delimiter_progress = scan_range_payload(chunk.substr(slice_start, copy_bytes), boundary_, dry_progress == 0 ? 2 : delimiter_progress);
             dry_progress += copy_bytes;
             if (dry_progress != range.length_) {
                 break;
             }
-            if (is_multipart) {
-                add_planned(part_end.size());
-            }
+            add_planned(part_end.size());
             ++dry_index;
             dry_progress = 0;
         }
-        if (dry_index == total_ranges && is_multipart) {
+        if (dry_index == total_ranges) {
             add_planned(boundary_prefix.size() + boundary_.size() + multipart_end.size());
         }
     }
-    const detail::http_append_text_source source(chunk, output);
     output.reserve(output_size + planned_bytes);
     detail::http_string_wire_sink sink(output);
     auto index = range_index_;
     auto progress = range_progress_;
     try {
         while (index < total_ranges) {
-            const auto range = range_at(index);
+            const auto& range = ranges_[index];
             const std::uint64_t next_needed = range.offset_ + progress;
             if (chunk_end <= next_needed) {
                 break;
             }
-            if (progress == 0 && is_multipart) {
+            if (progress == 0) {
                 append_range_part_head(sink, boundary_, media_type_, range, representation_length_);
             }
             const auto slice_start = static_cast<std::size_t>(next_needed - chunk_offset);
@@ -865,13 +858,11 @@ void http_byte_range_slicer::write(std::uint64_t chunk_offset, std::string_view 
             if (progress != range.length_) {
                 break;
             }
-            if (is_multipart) {
-                output.append(part_end);
-            }
+            output.append(part_end);
             ++index;
             progress = 0;
         }
-        if (index == total_ranges && is_multipart) {
+        if (index == total_ranges) {
             append_multipart_range_end(sink, boundary_);
         }
     } catch (...) {
