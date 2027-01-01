@@ -439,6 +439,14 @@ task<void> db_executor::execute_in_transaction(
             std::rethrow_exception(failure);
         }
 
+        // No slot is held during backoff. A caller token may have replaced
+        // the client's default, so pool shutdown must also interrupt this wait.
+        const auto shutdown = detail::visit_db_pool(executor.client_, [](const auto& pool) {
+            return pool.shutdown_stop_token();
+        });
+        if (shutdown.stop_requested() || executor.options_.stop_token_.stop_requested() || executor.request_stop_.stop_requested()) {
+            throw db_error(backend_error_code::cancelled, driver, "database transaction retry cancelled");
+        }
         std::uint64_t cap_ticks = max_ticks;
         if (attempt < 62U) {
             const std::uint64_t factor = std::uint64_t{1} << attempt;
@@ -462,7 +470,7 @@ task<void> db_executor::execute_in_transaction(
                         throw db_error(backend_error_code::timeout, driver, "database transaction timed out");
                     }
                 }
-                linked_operation_options linked(executor.options_, executor.request_stop_);
+                const linked_operation_options linked(executor.options_, executor.request_stop_, shutdown);
                 const auto sleep_res = co_await sleep_for(executor.worker(), jitter, linked.options().stop_token_);
                 if (sleep_res != sleep_status::elapsed) {
                     throw db_error(backend_error_code::cancelled, driver, "database transaction retry cancelled");

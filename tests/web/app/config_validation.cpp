@@ -182,6 +182,11 @@ TEST(Ruvia, dotenv_rejects_duplicates_invalid_utf8_embedded_nul_and_reports_utf8
     const auto earlier = write_temp_env(dir.path(), "earlier.env", "DUP=earlier\n");
     const auto dup = write_temp_env(dir.path(), "dup.env", "OTHER=kept\nDUP=first\n\n# comment\nexport DUP = second\n");
     ruvia::env env;
+    auto invalid_path = earlier.native();
+    invalid_path.push_back(std::filesystem::path::value_type{});
+    invalid_path += std::filesystem::path("suffix").native();
+    EXPECT_THROW(env.load_dotenv(std::filesystem::path(invalid_path)), std::invalid_argument);
+    EXPECT_FALSE(env.loaded());
     const auto error_text = [&env](const std::filesystem::path& p, ruvia::dotenv_options opts = {}) {
         try {
             env.load_dotenv(p, opts);

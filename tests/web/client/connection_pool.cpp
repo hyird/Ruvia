@@ -29,6 +29,7 @@
 #include "ruvia/http_connect_udp.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
+#include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
 #include "worker_task_fixture.h"
@@ -327,6 +328,61 @@ TEST(Ruvia, http_client_finishes_upload_after_an_early_persistent_response_befor
             EXPECT_TRUE(next_request.starts_with("GET /next HTTP/1.1\r\n"));
         }
     }
+}
+
+TEST(Ruvia, http1_client_reports_upload_length_failure_after_complete_early_response) {
+    run_scripted(
+        [](scripted_origin& origin) -> asio::awaitable<void> {
+        auto socket = co_await origin.acceptor().async_accept(asio::use_awaitable);
+        auto watched = origin.watch_scoped(socket.lowest_layer());
+        (void)co_await read_http_head(socket);
+        co_await write_bytes(socket, http_ok("ok"));
+        EXPECT_EQ(co_await drain_until_error(socket), asio::error::eof);
+    },
+        [](ruvia::http_client_config& cfg) {
+        cfg.versions_.http2_ = false;
+    },
+        [](ruvia::http_client& client) -> ruvia::task<void> {
+        auto exchange = unwrap_client(co_await client.executor().post("/short").upload({.content_length_ = 3}));
+        auto response = unwrap_client(co_await exchange.response());
+        EXPECT_EQ(response_text(unwrap_client(co_await response.bytes())), "ok");
+        EXPECT_EQ(co_await client_error_code(exchange.body().finish()), ruvia::make_error_code(ruvia::http_client_errc::invalid_request));
+        EXPECT_TRUE(unwrap_client(response.body().verify_complete()));
+    });
+}
+
+TEST(Ruvia, http1_client_cancelled_upload_releases_blocked_socket_after_complete_response) {
+    ruvia::stop_source stop;
+    run_scripted(
+        [&stop](scripted_origin& origin) -> asio::awaitable<void> {
+        auto socket = co_await origin.acceptor().async_accept(asio::use_awaitable);
+        auto watched = origin.watch_scoped(socket.lowest_layer());
+        socket.set_option(asio::socket_base::receive_buffer_size(64 * 1024));
+        (void)co_await read_http_head(socket);
+        co_await write_bytes(socket, http_ok("ok"));
+        std::array<char, 1> prefix;
+        co_await asio::async_read(socket, asio::buffer(prefix), asio::use_awaitable);
+        stop.request_stop();
+        // Keep the first socket open without draining the rest of the chunk.
+        auto next = co_await origin.acceptor().async_accept(asio::use_awaitable);
+        auto next_watch = origin.watch_scoped(next.lowest_layer());
+        (void)co_await read_http_head(next);
+        co_await write_bytes(next, http_ok("next", true));
+    },
+        [](ruvia::http_client_config& cfg) {
+        cfg.versions_.http2_ = false;
+        cfg.connection_limits_.max_open_ = 1;
+        cfg.request_timeout_ = 5s;
+    },
+        [&stop](ruvia::http_client& client) -> ruvia::task<void> {
+        constexpr std::size_t size = 16 * 1024 * 1024;
+        auto exchange = unwrap_client(co_await client.executor().post("/early").upload({.max_chunk_bytes_ = size}));
+        auto response = unwrap_client(co_await exchange.response());
+        EXPECT_EQ(response_text(unwrap_client(co_await response.bytes())), "ok");
+        EXPECT_EQ(co_await client_error_code(exchange.body().write(std::string(size, 'x'), {.stop_token_ = stop.token()})), std::make_error_code(std::errc::operation_canceled));
+        auto next = unwrap_client(co_await client.executor().with_options({.timeout_ = 1s}).get("/next").send());
+        EXPECT_EQ(response_text(unwrap_client(co_await next.bytes())), "next");
+    });
 }
 
 TEST(Ruvia, http_client_upload_abandonment_timeout_and_transport_reset_during_response) {

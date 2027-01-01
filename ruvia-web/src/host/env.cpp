@@ -163,6 +163,9 @@ struct env_access final {
         if (options.missing_file_ != dotenv_missing_file_policy::ignore && options.missing_file_ != dotenv_missing_file_policy::require) {
             throw std::invalid_argument("dotenv missing file policy is invalid");
         }
+        if (path.native().find(std::filesystem::path::value_type{}) != std::filesystem::path::string_type::npos) {
+            throw std::invalid_argument("dotenv file path contains a null character");
+        }
         // Windows text mode treats a literal Ctrl-Z as EOF and can publish a partial file.
         std::ifstream input(path, std::ios::binary);
         if (!input) {
@@ -196,17 +199,11 @@ struct env_access final {
         return replacement;
     }
 
-    [[nodiscard]] static env_snapshot snapshot(const env& target) noexcept {
-        return target.state_->variables_;
-    }
-
-    [[nodiscard]] static bool try_commit_snapshot(env& target, const env_snapshot& expected, env_snapshot&& replacement, env_snapshot& retired) noexcept {
-        if (target.state_->variables_ != expected) {
-            return false;
+    [[nodiscard]] static env_state& mutable_state(env& target) {
+        if (!target.state_) {
+            throw std::logic_error("cannot mutate moved-from env");
         }
-        retired = std::exchange(target.state_->variables_, std::move(replacement));
-        target.state_->loaded_ = true;
-        return true;
+        return *target.state_;
     }
 };
 
@@ -240,20 +237,16 @@ env env::load(const std::filesystem::path& path, dotenv_options options) {
 }
 
 env& env::load_process(dotenv_existing_variable_policy policy) & {
-    if (!state_) {
-        throw std::logic_error("cannot mutate moved-from env");
-    }
+    auto& state = detail::env_access::mutable_state(*this);
     detail::validate_existing_policy(policy);
     auto captured = detail::capture_process_variables();
-    state_->variables_ = detail::env_access::build_merged_snapshot(state_->variables_, captured, policy);
-    state_->loaded_ = true;
+    state.variables_ = detail::env_access::build_merged_snapshot(state.variables_, captured, policy);
+    state.loaded_ = true;
     return *this;
 }
 
 env& env::set(std::string_view name, std::string_view value, dotenv_existing_variable_policy policy) & {
-    if (!state_) {
-        throw std::logic_error("cannot mutate moved-from env");
-    }
+    auto& state = detail::env_access::mutable_state(*this);
     detail::validate_existing_policy(policy);
     if (name.empty() || name.find('=') != std::string_view::npos || name.find('\0') != std::string_view::npos || !::ruvia::is_valid_utf8(name)) {
         throw std::invalid_argument("env variable name is invalid");
@@ -262,8 +255,8 @@ env& env::set(std::string_view name, std::string_view value, dotenv_existing_var
         throw std::invalid_argument("env variable value is invalid");
     }
     const detail::env_variable single{std::string(name), std::string(value)};
-    state_->variables_ = detail::env_access::build_merged_snapshot(state_->variables_, std::span(&single, 1), policy);
-    state_->loaded_ = true;
+    state.variables_ = detail::env_access::build_merged_snapshot(state.variables_, std::span(&single, 1), policy);
+    state.loaded_ = true;
     return *this;
 }
 
@@ -359,15 +352,13 @@ env& env::load_dotenv(dotenv_options options) & {
 }
 
 env& env::load_dotenv(const std::filesystem::path& path, dotenv_options options) & {
-    if (!state_) {
-        throw std::logic_error("cannot mutate moved-from env");
-    }
+    auto& state = detail::env_access::mutable_state(*this);
     auto entries = detail::env_access::parse_dotenv(path, options);
     if (!entries.has_value()) {
         return *this;
     }
-    state_->variables_ = detail::env_access::build_merged_snapshot(state_->variables_, *entries, options.existing_variables_);
-    state_->loaded_ = true;
+    state.variables_ = detail::env_access::build_merged_snapshot(state.variables_, *entries, options.existing_variables_);
+    state.loaded_ = true;
     return *this;
 }
 
@@ -379,24 +370,26 @@ void load_dotenv_unlocked(std::mutex& mutex, env& target, const std::filesystem:
         ensure_stopped();
     }
     auto entries = path != nullptr ? env_access::parse_dotenv(*path, options) : env_access::parse_dotenv(options);
-    if (!entries.has_value()) {
-        std::lock_guard lock(mutex);
-        ensure_stopped();
-        return;
-    }
     for (;;) {
         env_snapshot base;
         {
             std::lock_guard lock(mutex);
             ensure_stopped();
-            base = env_access::snapshot(target);
+            auto& state = env_access::mutable_state(target);
+            if (!entries) {
+                return;
+            }
+            base = state.variables_;
         }
         auto replacement = env_access::build_merged_snapshot(base, *entries, options.existing_variables_);
         env_snapshot retired;
         {
             std::lock_guard lock(mutex);
             ensure_stopped();
-            if (env_access::try_commit_snapshot(target, base, std::move(replacement), retired)) {
+            auto& state = env_access::mutable_state(target);
+            if (state.variables_ == base) {
+                retired = std::exchange(state.variables_, std::move(replacement));
+                state.loaded_ = true;
                 return;
             }
         }

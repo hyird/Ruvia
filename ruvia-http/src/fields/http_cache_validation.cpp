@@ -182,22 +182,25 @@ public:
                     return next_member();
                 }
             }
-            const auto name = parameter_name();
+            auto name = parameter_name();
             if (http_ascii_equals_ignore_case(name, "q")) {
+                const bool omit = weight_budget_ > 0 && line_[1] == '=' && consume_default_weight();
                 if (weight_budget_ > 0) {
                     weight_budget_ = 0;
-                    if (line_[1] == '=' && consume_default_weight()) {
-                        return next_member();
-                    }
                 }
-                parameter_ = parameter_kind::weight;
-            } else {
-                if (weight_budget_ > 0) {
-                    --weight_budget_;
+                if (!omit) {
+                    parameter_ = parameter_kind::weight;
+                    return "; ";
                 }
-                if (field_name_ == "accept" && media_.folds_parameter(name)) {
-                    parameter_ = parameter_kind::folded;
+                if (line_.empty() || line_.starts_with(',')) {
+                    return next_member();
                 }
+                name = parameter_name();
+            } else if (weight_budget_ > 0) {
+                --weight_budget_;
+            }
+            if (field_name_ == "accept" && media_.folds_parameter(name)) {
+                parameter_ = parameter_kind::folded;
             }
             return "; ";
         }
@@ -293,20 +296,33 @@ private:
         }
     }
 
-    // RFC 9110 §12.4.2: the implicit weight is 1. Only omit a single
-    // terminal weight; don't turn a repeated or malformed weight into one.
+    // RFC 9110 §§12.4.2, 12.5.1: Accept can have constraints after q.
+    // Only omit a default if the rest of this member proves it is unique
+    // and removing it cannot bring an over-limit range back into budget.
     [[nodiscard]] bool consume_default_weight() noexcept {
         const auto value = line_.substr(2);
         if (!value.starts_with('1')) {
             return false;
         }
         const auto length = http_token_prefix_size(value);
-        auto rest = http_trim_ows(value.substr(length));
-        if (field_name_ == "accept") {
-            skip_parameter_separators(rest);
-        }
-        if ((!rest.empty() && !rest.starts_with(',')) || !parse_http_quality_value(value.substr(0, length))) {
+        if (!parse_http_quality_value(value.substr(0, length))) {
             return false;
+        }
+        auto rest = value.substr(length);
+        detail::skip_http_ows(rest);
+        if (!rest.empty() && !rest.starts_with(',')) {
+            if (field_name_ != "accept") {
+                return false;
+            }
+            const auto suffix = rest.substr(0, http_find_unquoted_delimiter(rest, 0, ','));
+            auto budget = weight_budget_;
+            const auto read_constraint = [&budget](std::string_view name, std::string_view& input) noexcept {
+                return --budget > 0 && !http_ascii_equals_ignore_case(name, "q") && !detail::consume_http_parameter_value(input).empty();
+            };
+            if (!detail::consume_http_parameters(suffix, read_constraint)) {
+                return false;
+            }
+            skip_parameter_separators(rest);
         }
         line_ = rest;
         return true;

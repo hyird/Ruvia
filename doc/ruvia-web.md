@@ -218,6 +218,7 @@ int main() {
 
 - **不可变快照与实例隔离**：`env` 内部持有不可变透明哈希快照（`O(1)` `string_view` 查找），只加载到自身实例，从不修改进程环境；可通过 `env::from_process()` / `env::load()` 在启动期捕获进程环境变量快照，运行期读取绝不调用非线程安全的 `std::getenv()`。`app().env()`、`c.env()`（[`worker_services_access`](#api-worker-services-h)）与独立实例使用同一契约。
 - **原子加载**：文件完整解析后才替换快照；被拒绝的文件不改变任何变量。格式错误抛 `std::invalid_argument`，消息含 `<path>:<line>`。
+- **路径与实例状态**：`load_dotenv()` 不接受内嵌 NUL 的路径，即使允许文件缺失也不会按截断路径打开文件。独立实例与 `application` 都不能向已移出状态的 `env` 加载文件。
 - **视图寿命**：`get()` 返回的视图借用实例当前快照；成功调用 `load_dotenv()` / `load_process()` / `set()` 或移动赋值可能使之前的视图失效。并发读取前完成加载。
 
 **文件格式**
@@ -702,6 +703,7 @@ ruvia::app()
 - `write`：返回前拥有 `bytes`（[`outbound_bytes`](ruvia-http.md#api-outbound-bytes-h)；精确 `std::string` / `std::vector<std::byte>` 右值移动不复制），等待时发送。`operation` 超时/停止中止连接（部分写无法撤回）并抛 `std::system_error`；操作开始前已停止则不发送；`write_timeout_` 仍生效
 - `finish`：结束发送方向（TCP 关闭发送侧，TLS 发 `close_notify`），仍可读到对端结束；之后写抛 `std::logic_error`，重复 finish 无操作；超时/停止语义同 `write`
 - `abort`：立即关闭，使运行中的操作失败
+- 连接因空闲超时或停机关闭后，空写也不能成功。传输失败后，即使处理器捕获异常并正常返回，宿主也不会再隐式调用 `finish()`。
 
 <a id="api-server-observation-h"></a>
 
@@ -2486,7 +2488,7 @@ auto result = co_await ruvia::http(c).get("/users").headers(std::move(headers)).
 
 `http_client_request_body_writer`：嵌入交换的上传通道（析构私有）。每个块/Trailer 在返回前拥有化；`write()` 完成表示本地传输已接受整块，不表示对端已经读取。HTTP/3 的上传和隧道写入均以本流对应报文完成本地 UDP 发送为准，不等待对端 ACK；QUIC 为重传保留的数据仍计入流输出预算，预算耗尽时后续写入须等待额度。相同通道同一时刻只能运行一个 `write` / `finish`，冷操作可共存；块大小受 `max_chunk_bytes_` 约束。HTTP/1 传输写失败不丢弃对端已到达的完整最终响应，`response()` 仍可消费，失败上传独立报告且连接不复用。
 
-- `write`：写一块；超时/停止中止交换并报告 `http_client_failure`
+- `write`：写一块；超时/停止中止交换并报告 `http_client_failure`。HTTP/1 已收完最终响应时，取消仍会打断阻塞的上传写入；已确定的上传长度错误不会改报取消。
 - `writable`：`write()` / `finish()` 是否仍可启动：内容已结束或 `finish()` 已开始、`abandon()` 之后、交换自行停止上传（提前收到完成交换的最终响应或失败）时为 `false`；`false` 从不让之后的响应变为失败
 - `abandon`：停止发送而不使交换失败：HTTP/1 响应后关闭连接，HTTP/2、HTTP/3 只结束发送方向（RFC 9113 §8.1、RFC 9114 §4.1）；运行中的 `write()` / `finish()` 以 `operation_canceled` 完成；幂等，`complete()` 后无操作
 
@@ -3486,7 +3488,7 @@ auto page = co_await cached.repository<user>().find_and_count({.limit_ = 20});
 
 `db_client`：绑定到一个 Ruvia Worker 的单池独立客户端，是 Worker 资源 `db(host)` 的独立对应物。
 
-客户端可接入同 Worker 的自定义缓存存储或已启用的 Redis 客户端。`request_stop()` 可跨线程且幂等，`shutdown()` 在绑定 Worker 上等待操作和清理完成。
+客户端可接入同 Worker 的自定义缓存存储或已启用的 Redis 客户端。`request_stop()` 可跨线程且幂等，`shutdown()` 在绑定 Worker 上等待操作和清理完成。即使 `with_options()` 指定了独立的取消令牌，关闭客户端也会中断事务重试退避，不必等到下一次尝试。
 
 ```cpp
 ruvia::worker_pool workers({.worker_count_ = 1});
@@ -4233,7 +4235,7 @@ co_await client.shutdown();
 
 - **建连预算**：`connect(options)` 在调用处拥有选项，返回 lazy、单次启动、worker 亲和的任务；相对预算从被等待时开始，覆盖全部常规连接的 DNS、凭据／默认 CA 准备、TCP/TLS、`AUTH`、`HELLO`（若配置 `protocol_version_`）与 `SELECT`；配置超时仍生效。构造／注册不读取凭据；成功后复用不可变 TLS 快照，已启动准备须 join 后才返回超时／取消，详见 [11.1](#api-client-transport-config-h)。
 - **就绪前置**：`executor()` 须在绑定事件循环上、`connect()` 完成后调用，否则抛 `std::logic_error`。
-- **默认取消**：`executor()` 返回的句柄不带操作选项，但以客户端生命周期令牌作为默认取消，因此无限阻塞与订阅无需额外令牌；`with_options()` 提供的令牌会替换它，客户端关闭仍独立取消全部池与订阅。
+- **默认取消**：`executor()` 返回的句柄不带操作选项，但以客户端生命周期令牌作为默认取消，因此无限阻塞与订阅无需额外令牌；`with_options()` 提供的令牌会替换它，客户端关闭仍独立取消全部池与订阅，并中断 `WATCH` 冲突后的重试等待。
 - **停止与回收**：`request_stop()` 立即、非阻塞、线程安全，socket I/O 只在绑定循环上执行；在绑定循环上 `co_await shutdown()` 取消并等待全部已启动操作与能力作用域退休。
 - **结果寿命**：命令结果可跨客户端退休与销毁保存；`redis_pubsub_event` 文本除外。
 - **借给路由与测试**：`target.install(ruvia::bind_client(client, alias))`（见 [4.5](#api-worker-capability-h)）把同 Worker 的独立客户端按别名借给独立 [`router`](#api-router-h) 或 [`test_app`](#api-test-app-h)；客户端须活过全部相关请求。

@@ -377,6 +377,11 @@ task<bool> redis_pool::execute_watched_transaction(
             co_return false;
         }
 
+        // The slot cancellation guard has retired. Pool shutdown must still
+        // wake the retry even when with_options() replaced the client token.
+        if (io_tasks_.stop_requested() || options.stop_token_.stop_requested()) {
+            throw redis_error(backend_error_code::cancelled, "redis watched transaction retry cancelled");
+        }
         if (base_ticks > 0) {
             std::uint64_t cap_ticks = max_ticks;
             if (attempt < 62U) {
@@ -398,7 +403,8 @@ task<bool> redis_pool::execute_watched_transaction(
                 if (remaining && *remaining <= jitter) {
                     throw redis_error(backend_error_code::timeout, "redis watched transaction timed out");
                 }
-                const auto sleep_res = co_await sleep_for(slots_.worker(), jitter, options.stop_token_);
+                const linked_operation_options linked(options, io_tasks_.token());
+                const auto sleep_res = co_await sleep_for(slots_.worker(), jitter, linked.options().stop_token_);
                 if (sleep_res != sleep_status::elapsed) {
                     throw redis_error(backend_error_code::cancelled, "redis watched transaction retry cancelled");
                 }

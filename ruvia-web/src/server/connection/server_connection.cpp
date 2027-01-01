@@ -59,7 +59,7 @@ public:
         return facade_;
     }
     [[nodiscard]] bool aborted() const noexcept {
-        return lane_.aborted();
+        return lane_.aborted() || !transport_.is_open();
     }
     void abort() noexcept {
         if (!lane_.mark_aborted()) {
@@ -82,11 +82,12 @@ public:
         lane_.mark_send_ended();
     }
     [[nodiscard]] task<void> end_send(operation_options operation) {
+        require_open();
         auto interrupt = lane_.arm_write_interrupt(operation, abort_callback(), "server connection finish");
         const auto error = co_await transport_.write_bytes({}, http_stream_end::end_stream);
         interrupt.throw_if_interrupted();
         if (error) {
-            throw inbound_transport_error(error, "server connection finish");
+            fail_transport(error, "server connection finish");
         }
     }
 
@@ -95,20 +96,48 @@ private:
     static constexpr const char* send_ended_message = "server connection send direction has ended";
     static constexpr const char* lane_in_progress = "server connection operation already in progress on this direction";
 
+    // The scanner and worker shutdown can close the socket without going
+    // through the lane. Buffered reads and empty writes must see that close.
+    void require_open() const {
+        if (!transport_.is_open()) {
+            throw inbound_transport_error(std::make_error_code(std::errc::operation_canceled), "server connection closed");
+        }
+    }
+
+    void abort_transport(std::error_code error) noexcept {
+        if (lifecycle_ != nullptr) {
+            lifecycle_->note_error(error);
+        }
+        abort();
+    }
+
+    [[noreturn]] void fail_transport(std::error_code error, const char* operation) {
+        abort_transport(error);
+        throw inbound_transport_error(error, operation);
+    }
+
     [[nodiscard]] task<std::optional<std::span<const std::byte>>> read_chunk(operation_options operation) {
         auto lease = lane_.claim_read(lane_in_progress);
+        require_open();
         auto interrupt = lane_.arm_read_interrupt(operation, "server connection read");
         if (lane_.receive_ended()) {
             co_return std::nullopt;
         }
         // A cancellation can be observed after the socket committed bytes.
         // Consume only on delivery; the view survives until the next prepare.
-        if (read_buffer_.empty() && !(co_await transport_.read_more(read_buffer_, duplex_byte_lane::make_read_check(interrupt), lane_.read_cancellation_slot(), &read_reservation_))) {
-            lane_.mark_receive_ended();
-            if (lifecycle_ != nullptr) {
-                lifecycle_->set_reason(connection_close_reason::peer_eof);
+        try {
+            if (read_buffer_.empty() && !(co_await transport_.read_more(read_buffer_, duplex_byte_lane::make_read_check(interrupt), lane_.read_cancellation_slot(), &read_reservation_))) {
+                lane_.mark_receive_ended();
+                if (lifecycle_ != nullptr) {
+                    lifecycle_->set_reason(connection_close_reason::peer_eof);
+                }
+                co_return std::nullopt;
             }
-            co_return std::nullopt;
+        } catch (const inbound_transport_error& error) {
+            // A local read interruption is resumable; a transport failure
+            // must prevent implicit finish even if the handler catches it.
+            abort_transport(error.code());
+            throw;
         }
         entry_.touch();
         const auto chunk = read_buffer_.bytes();
@@ -119,11 +148,12 @@ private:
     [[nodiscard]] task<void> write_chunk(outbound_bytes bytes, operation_options operation) {
         auto lease = lane_.claim_write(lane_in_progress);
         lane_.require_send_open(send_ended_message);
+        require_open();
         auto interrupt = lane_.arm_write_interrupt(operation, abort_callback(), "server connection write");
         const auto error = co_await transport_.write_bytes(bytes.text(), http_stream_end::keep_open);
         interrupt.throw_if_interrupted();
         if (error) {
-            throw inbound_transport_error(error, "server connection write");
+            fail_transport(error, "server connection write");
         }
     }
 

@@ -262,6 +262,17 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
                 });
             }
         }
+        if (upload != nullptr) {
+            // An early response can finish before an upload blocked in the
+            // socket. A queue stop wakes the producer, not that socket write.
+            auto& output = upload->output_;
+            while (!output.ended_ && !output.stopped_) {
+                co_await output.space_.wait();
+            }
+            if (!output.ended_ && connection_.connected_) {
+                connection_.close();
+            }
+        }
     } catch (...) {
         receive_failure = std::current_exception();
         if (upload != nullptr) {
@@ -271,9 +282,6 @@ task<void> http1_client_exchange::run(const http_client_request_storage& request
     }
     co_await writers.join();
     upload_completion_timer.cancel();
-    if ((upload != nullptr && !upload->output_.ended_) || (immediate_content && !immediate_completed)) {
-        connection_.close();
-    }
     connection_.retain_idle_buffers();
     const bool receive_decides_write = immediate_content && writer_failure && http_client_failure_code(writer_failure) == make_error_code(http_client_errc::io_error);
     if (writer_failure && !receive_decides_write) {
@@ -782,14 +790,14 @@ task<void> http1_client_exchange::write_upload(http_client_response_state& state
     } catch (...) {
         const auto upload_failure = std::current_exception();
         const bool preserve_response = !state_value.flags_.abandoned_ && connection_.transport_.abort_reason() == client_abort_reason::none && http_client_failure_code(upload_failure) == make_error_code(http_client_errc::io_error);
-        if (preserve_response) {
+        // A complete early response stays readable, but the outstanding
+        // write/finish still needs its own failure, not a generic cancellation.
+        if (preserve_response || (state_value.flags_.complete_ && !upload.output_.stopped_)) {
             upload.failure_ = upload_failure;
-            if (!state_value.flags_.complete_ && !upload.output_.stopped_) {
-                failure = upload_failure;
-            }
-        } else if (!state_value.flags_.complete_ && !upload.output_.stopped_) {
+        }
+        if (!upload.output_.stopped_) {
             failure = upload_failure;
-            if (state_value.failure_ == nullptr) {
+            if (!preserve_response && !state_value.flags_.complete_ && state_value.failure_ == nullptr) {
                 state_value.failure_ = failure;
             }
         }

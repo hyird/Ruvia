@@ -2583,7 +2583,7 @@ RFC 9111 / RFC 9213 缓存相关字段的解析与改写原语：`Cache-Control`
 
 `Vary: Accept` 也按明确指定的媒体类型忽略以下参数值的 ASCII 大小写：`text/calendar` 的 `method`、`component`，`application/atom+xml` 的 `type`，`message/external-body` 的 `access-type`、`permission`、`mode`，以及 `multipart/related` 的 `type`、`multipart/signed` 和 `multipart/encrypted` 的 `protocol`、`multipart/report` 的 `report-type`。`boundary` 仍区分大小写。升级后，包含这些参数的旧缓存键可能无法命中。
 
-`Vary: Accept` 忽略引号外的空参数槽，包括权重后的空槽。例如 `text/plain;q=1;;` 与 `text/plain` 共用缓存键；`text/plain;q=0.5;;profile=Blue` 仍按 `profile=Blue` 区分（[RFC 9110 §5.6.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.6)、[§12.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1)）。
+`Vary: Accept` 忽略引号外的空参数槽。单个 `q=1` 后还有媒体参数时，若能在当前字段行内完整解析该成员且未超出参数上限，也省略默认权重。例如 `text/plain;q=1;;profile=Blue` 与 `text/plain;profile=Blue` 共用缓存键；`text/plain;q=0.5;;profile=Blue` 则保留权重和 `profile` 约束（[RFC 9110 §5.6.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.6)、[§12.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1)）。
 
 带引号的 `q` 权重不是标准写法，上游可能采用不同的容错规则。因此 `q="0.5"` 和 `q="0\.5"` 在本地协商时等价，但不共用缓存键。
 
@@ -4555,7 +4555,7 @@ nghttp3 在帧层识别的格式错误（伪首部缺失或非法、连接专属
   - `http_stream_message_end_event`：普通请求或响应的对端发送半边正常结束时发布（CONNECT 隧道接收方向结束改发 `http_stream_tunnel_end_event`）。`trailers()` 借用事件自身存储；无 Trailer 时为空。客户端收到的 Trailer 已验证并丢弃仅违反发送方 trailer 限制的字段；服务端收到解码后的普通 trailer 字段（nghttp3 拒绝 trailer 中的伪首部，RFC 9114 §4.3），可经 `take_validated_trailers() &&` 交 `http_request_trailers::adopt_validated()` 或经 `take_trailers() &&` 交 `http_request_trailers::append_received()` 吸收。
   - `http_stream_tunnel_end_event`（经 `tunnel_end()` 取得）：对端正常结束已建立隧道的发送半边。服务端接受 CONNECT 时也可能有先前收到的 FIN 等待交付，提交成功后应继续排空事件，见[共享流事件](#api-http-multiplexed-stream-h)。
   - `http3_event::stream_closed_type`（`http_stream_closed_event<http3_error_code>`）：HTTP/3 流异常退役时发布一次，正常 FIN+FIN 或已报告 `http_stream_request_unprocessed_event` 的流不发布。`source()` 记录首次中止的发起端，不因另一方向的回显而改变。两个方向均带码时，优先使用已知且非 `no_error` 的错误，同等时接收方向优先；两者均无错误语义时，先保留未知原始码，再退到 `no_error`。退役后不得再用该流 ID 提交。
-  - `http_stream_request_unprocessed_event`（客户端）：只为尚未收到任何响应头（含 `1xx`）的流发布。GOAWAY 排除的流在 `http3_goaway_event` 之后按流号升序报告；也报告以 `H3_REQUEST_REJECTED` 拒绝的流（RFC 9114 §4.1.1、§5.2）。编解码器只为该流仍开启的方向排队本地 `H3_REQUEST_CANCELLED` 传输动作；之后不再发布该流的消息或关闭事件。
+  - `http_stream_request_unprocessed_event`（客户端）：只为尚未收到任何响应头（含 `1xx`）且未放弃接收响应的流发布。GOAWAY 排除的流在 `http3_goaway_event` 之后按流号升序报告；也报告以 `H3_REQUEST_REJECTED` 拒绝的流（RFC 9114 §4.1.1、§5.2）。已放弃的响应不会因后续 GOAWAY 或另一方向的拒绝而改报可重试。发布未处理事件后，编解码器只为该流仍开启的方向排队本地 `H3_REQUEST_CANCELLED` 传输动作；之后不再发布该流的消息或关闭事件。
 - `http3_transport_action` / `http3_transport_action_origin` / `http3_transport_action_event`：
 
   | 枚举值 | 含义 |

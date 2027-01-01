@@ -359,6 +359,49 @@ TEST(Ruvia, pool_lease_does_not_publish_before_timer_registration_succeeds) {
     ruvia::test::scoped_spawn_allocation_tests::run_registration_failure_test(ruvia::test::scoped_spawn_allocation_tests::verify_lease_registration_failure);
 }
 
+TEST(Ruvia, timer_growth_does_not_publish_a_retired_registration) {
+    using namespace ruvia::test::scoped_spawn_allocation_tests;
+    ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {
+        ruvia::worker_timer_registration pending;
+        ASSERT_TRUE(pending.schedule(worker, pending_deadline, [](ruvia::worker_timer_status) noexcept {}));
+        auto timer = std::make_unique<ruvia::worker_timer_registration>();
+        const auto retire = [&timer] {
+            timer.reset();
+        };
+        before_allocation = retire;
+        const bool scheduled = timer->schedule(worker, pending_deadline, [](ruvia::worker_timer_status) noexcept {
+            ADD_FAILURE() << "retired timer received a completion";
+        });
+        before_allocation = nullptr;
+        EXPECT_FALSE(scheduled);
+        EXPECT_TRUE(pending.registered());
+    }, 1);
+}
+
+TEST(Ruvia, timer_heap_reclamation_preserves_reentrant_deadline) {
+    using namespace ruvia::test::scoped_spawn_allocation_tests;
+    ruvia::test::handoff_worker owner(1);
+    ruvia::worker_timer_registration first, second, next;
+    bool expired = false;
+    {
+        const ruvia::worker_runner_guard runner(owner.attachment_);
+        ASSERT_TRUE(first.schedule(owner.worker_, pending_deadline, [](ruvia::worker_timer_status) noexcept {}));
+        ASSERT_TRUE(second.schedule(owner.worker_, pending_deadline, [](ruvia::worker_timer_status) noexcept {}));
+        first.cancel();
+        const auto rearm = [&owner, &next, &expired] {
+            EXPECT_TRUE(next.schedule(owner.worker_, std::chrono::steady_clock::time_point::min(), [&expired](ruvia::worker_timer_status status) noexcept {
+                expired = status == ruvia::worker_timer_status::expired;
+            }));
+        };
+        before_allocation = rearm;
+        second.cancel();
+        before_allocation = nullptr;
+    }
+    owner.poll_as_runner();
+    EXPECT_TRUE(expired);
+    owner.stop_and_run();
+}
+
 TEST(Ruvia, worker_call_rolls_back_failed_wait_and_job_preparation_before_publication) {
     using namespace ruvia::test::scoped_spawn_allocation_tests;
     ruvia::test::handoff_worker target(1);

@@ -271,14 +271,21 @@ TEST(Ruvia, raw_connection_idle_timeout_stop_failure_hook_and_expired_tasks) {
             return ruvia::http_server_callbacks{.connection_ = [&](ruvia::server_connection& c) -> ruvia::task<void> {
                 auto v = describe(c);
                 entered.release();
+                std::exception_ptr failure;
                 try {
                     (void)co_await c.read();
                 } catch (const std::system_error&) {
+                    failure = std::current_exception();
                     v.read_failed_ = true;
                     v.stop_requested_ = c.stop_token().stop_requested();
-                    std::lock_guard lock(m);
-                    views.push_back(std::move(v));
-                    throw;
+                }
+                if (failure) {
+                    EXPECT_TRUE(co_await fails_with_errc(c.write(bytes_of("")), std::errc::operation_canceled));
+                    {
+                        std::lock_guard lock(m);
+                        views.push_back(std::move(v));
+                    }
+                    std::rethrow_exception(failure);
                 }
             }};
         };

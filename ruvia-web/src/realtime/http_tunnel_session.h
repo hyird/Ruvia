@@ -138,6 +138,9 @@ public:
         }
 #endif
     }
+    [[nodiscard]] bool is_open() const noexcept {
+        return stream_.lowest_layer().is_open();
+    }
     // A cancellation emitted on `slot` ends only this transport read (a TLS
     // stream shields its record writes), after which `check` may throw to
     // abandon it.

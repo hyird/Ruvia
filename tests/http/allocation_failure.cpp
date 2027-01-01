@@ -48,6 +48,7 @@
 #include "ruvia/http_server_sent_events.h"
 #include "ruvia/proxy_protocol.h"
 #include "ruvia/url_encoding.h"
+#include "ruvia/websocket_protocol.h"
 
 // Replacement operators belong only to this isolated test executable.
 // The thread-local arm confines each fault to one public operation.
@@ -309,6 +310,33 @@ void operator delete(void* ptr, std::align_val_t, const std::nothrow_t&) noexcep
 }
 void operator delete[](void* ptr, std::align_val_t, const std::nothrow_t&) noexcept {
     release_aligned_allocation(ptr);
+}
+
+TEST(Ruvia, websocket_takeover_retries_first_frame_after_compressor_allocation_failure) {
+    const websocket_compression compression{.enabled_ = true, .server_no_context_takeover_ = false};
+    const std::string payload(4096, 'x');
+    websocket_protocol reference({.compression_ = compression});
+    ASSERT_EQ(reference.submit_frame(websocket_opcode::binary, payload), websocket_frame_submit_status::accepted);
+    const auto expected = reference.output_plan().frame_text();
+    ASSERT_FALSE(expected.empty());
+    ASSERT_EQ(static_cast<unsigned char>(expected.front()), 0xC2U);
+
+    for (std::size_t failure = 0;; ++failure) {
+        websocket_protocol sender({.compression_ = compression});
+        websocket_frame_submit_status status;
+        try {
+            const allocation_scope scope(failure);
+            status = sender.submit_frame(websocket_opcode::binary, payload);
+        } catch (const std::bad_alloc&) {
+            ASSERT_TRUE(sender.output_plan().frame_text().empty());
+            ASSERT_EQ(sender.submit_frame(websocket_opcode::binary, payload), websocket_frame_submit_status::accepted);
+            EXPECT_EQ(sender.output_plan().frame_text(), expected);
+            continue;
+        }
+        ASSERT_EQ(status, websocket_frame_submit_status::accepted);
+        EXPECT_EQ(sender.output_plan().frame_text(), expected);
+        break;
+    }
 }
 
 TEST(Ruvia, http_field_block_and_io_buffer_growth_failure_rollback_and_retry) {

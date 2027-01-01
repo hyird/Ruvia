@@ -731,6 +731,23 @@ TEST(RuviaHttpPublicApi, vary_accept_ignores_empty_slots_after_weights_without_l
     }
 }
 
+TEST(RuviaHttpPublicApi, vary_accept_preserves_constraints_after_a_default_weight) {
+    const auto vary = ruvia::parse_http_vary("Accept");
+    const std::array original{http_header_view{"Accept", R"(text/plain;Q=1.00;;CHARSET="UTF-8";profile="Blue, q=0", text/html;q=0)"}};
+    const std::array equivalent{http_header_view{"Accept", R"(text/plain;charset=utf-8;profile="Blue, q=0")"}, http_header_view{"Accept", "text/html;q=0"}};
+    EXPECT_TRUE(ruvia::http_vary_requests_match(vary, original, equivalent));
+    EXPECT_EQ(ruvia::format_http_vary_cache_key(vary, original), ruvia::format_http_vary_cache_key(vary, equivalent));
+
+    for (const auto suffix : {";profile=Blue;q=0", ";profile=Blue;Q=1", ";profile", ";profile=\"open"}) {
+        const std::string weighted = std::string("text/plain;q=1") + suffix;
+        const std::string plain = std::string("text/plain") + suffix;
+        const std::array first{http_header_view{"Accept", weighted}};
+        const std::array second{http_header_view{"Accept", plain}};
+        EXPECT_FALSE(ruvia::http_vary_requests_match(vary, first, second)) << suffix;
+        EXPECT_NE(ruvia::format_http_vary_cache_key(vary, first), ruvia::format_http_vary_cache_key(vary, second)) << suffix;
+    }
+}
+
 TEST(RuviaHttpPublicApi, vary_only_omits_default_weight_within_the_media_parameter_limit) {
     const auto vary = ruvia::parse_http_vary("Accept");
     std::string range = R"(text/plain;profile="a; b, c")";
@@ -746,6 +763,10 @@ TEST(RuviaHttpPublicApi, vary_only_omits_default_weight_within_the_media_paramet
         const std::array combined{http_header_view{"Accept", joined}};
         EXPECT_EQ(ruvia::http_vary_requests_match(vary, split, combined), fits);
         EXPECT_EQ(ruvia::format_http_vary_cache_key(vary, split) == ruvia::format_http_vary_cache_key(vary, combined), fits);
+        const auto early = "text/plain;q=1" + range.substr(range.find(';'));
+        const std::array weighted{http_header_view{"Accept", early}, split[1]};
+        EXPECT_EQ(ruvia::http_vary_requests_match(vary, split, weighted), fits);
+        EXPECT_EQ(ruvia::format_http_vary_cache_key(vary, split) == ruvia::format_http_vary_cache_key(vary, weighted), fits);
     }
 }
 

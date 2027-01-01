@@ -415,8 +415,14 @@ void client_tcp_transport::abort(client_abort_reason reason) noexcept {
     std::error_code ignored;
     if (connecting_ != nullptr) {
         connecting_->cancel();
-    } else if (stream_) {
-        stream_->cancel(ignored);
+    } else if (stream_ && stream_->socket().is_open()) {
+        // cancel() cannot reach a composed write between a queued partial
+        // completion and its next socket operation. Prevent resubmission.
+        if (writing_) {
+            stream_->close(ignored);
+        } else {
+            stream_->cancel(ignored);
+        }
     }
 }
 
@@ -429,7 +435,7 @@ void client_tcp_transport::close() noexcept {
     if (connecting_ != nullptr) {
         connecting_->cancel();
     }
-    if (!stream_) {
+    if (!stream_ || !stream_->socket().is_open()) {
         return;
     }
     send_close_notify();

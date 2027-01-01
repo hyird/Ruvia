@@ -182,6 +182,32 @@ TEST(Ruvia, db_retry_classification_move_only_result_permanent_errors_and_cancel
     });
 }
 
+TEST(Ruvia, db_retry_observes_client_shutdown_with_an_override_token) {
+    using namespace std::chrono_literals;
+    using peer_type = test::backend_startup_peer;
+#ifdef RUVIA_ENABLE_POSTGRESQL
+    peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.column_ = "", .command_ = "BEGIN", .status_ = 'T'}, {.column_ = "", .command_ = "ROLLBACK"}});
+#else
+    peer_type peer({{.column_ = "", .status_ = 3}, {.column_ = "", .status_ = 2}}, peer_type::after_startup::idle);
+#endif
+    test::run_db_client(retry_test_config(peer), {}, [](db_client& client) -> task<void> {
+        stop_source user;
+        const auto db = client.executor().with_options({.stop_token_ = user.token()});
+        try {
+            co_await db.in_transaction([&client](db_transaction& tx) -> task<void> {
+                const auto driver = tx.driver();
+                co_await tx.rollback();
+                client.request_stop();
+                throw db_error(backend_error_code::command_failed, driver, "retry", {.kind_ = db_error_kind::serialization_failure});
+            }, {.max_retries_ = 1, .retry_base_delay_ = 2ms, .retry_max_delay_ = 2ms});
+            ADD_FAILURE() << "expected retry cancellation";
+        } catch (const db_error& error) {
+            EXPECT_EQ(error.code(), backend_error_code::cancelled);
+        }
+        EXPECT_FALSE(user.stop_requested());
+    });
+}
+
 TEST(Ruvia, db_pool_config_startup_sizing_partial_failure_and_cancellation) {
     using namespace std::chrono_literals;
     using peer_type = test::backend_startup_peer;

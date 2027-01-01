@@ -9,6 +9,7 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -281,6 +282,22 @@ bool worker_timer_queue::schedule(worker_dispatcher& dispatcher, worker_timer_re
     if (!guard.registration_ || stopped()) {
         return false;
     }
+    // Allocation can cancel a peer or retire this registration. Grow separate
+    // storage so a reentrant removal never mutates a vector being reallocated.
+    while (heap_.size() == heap_.capacity()) {
+        if (heap_.size() == heap_.max_size()) {
+            throw std::length_error("worker timer capacity exhausted");
+        }
+        std::vector<timer_entry> grown;
+        grown.reserve((std::min)(heap_.max_size(), (std::max)(baseline_capacity_, heap_.size() * 2)));
+        if (!guard.registration_ || stopped()) {
+            return false;
+        }
+        if (heap_.size() == heap_.capacity() && heap_.size() < grown.capacity()) {
+            grown.assign(heap_.begin(), heap_.end());
+            heap_.swap(grown);
+        }
+    }
     // Assign in publication order: moving the callback can schedule a peer.
     const auto generation = next_sequence_++;
     if (next_sequence_ == 0) {
@@ -460,13 +477,10 @@ void worker_timer_queue::erase_heap_entry(std::size_t slot_index) noexcept {
     } else {
         heap_.pop_back();
     }
-    if (heap_.empty() && !dispatching_) {
-        release_drained_heap();
-        if (armed_ && timer_) {
-            ++arm_generation_;
-            armed_ = false;
-            timer_->cancel();
-        }
+    if (heap_.empty() && !dispatching_ && armed_ && timer_) {
+        ++arm_generation_;
+        armed_ = false;
+        timer_->cancel();
     }
 }
 
@@ -475,13 +489,18 @@ void worker_timer_queue::release_drained_heap() noexcept {
         return;
     }
     if (heap_.capacity() > baseline_capacity_) {
+        // The slot has been claimed and released before any allocation here.
+        // A new timer published during reserve must keep its heap and wakeup.
+        std::vector<timer_entry> baseline;
         try {
-            std::vector<timer_entry> baseline;
             baseline.reserve(baseline_capacity_);
-            heap_.swap(baseline);
-        } catch (...) {
-            std::vector<timer_entry>().swap(heap_);
+        } catch (const std::bad_alloc&) {
+            // Reclaim the burst storage even if the baseline cannot be restored.
         }
+        if (!heap_.empty()) {
+            return;
+        }
+        heap_.swap(baseline);
     }
     if (slots_.size() <= baseline_capacity_ || slots_in_use_ != 0) {
         return;

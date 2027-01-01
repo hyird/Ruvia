@@ -213,6 +213,9 @@ public:
         [[nodiscard]] bool write_open_on_transport() const noexcept {
             return !write_aborted() && write_phase_ != write_phase::fin_committed;
         }
+        [[nodiscard]] bool awaiting_response_head() const noexcept {
+            return message_.head_submitted() && message_.read_open() && !message_.received_any_response_head();
+        }
         [[nodiscard]] bool unprocessed() const noexcept {
             return disposition_ == stream_disposition::unprocessed;
         }
@@ -394,7 +397,7 @@ public:
     // --- inbound decoding & callbacks (http3_inbound.cpp) ---------------------
     void reject_received_message(stream_state& stream, http3_error_code error = http3_error_code::message_error, bool fin = false);
     [[nodiscard]] bool peer_rejected_request(const stream_state* stream, http3_error_code error) const noexcept {
-        return role_ == http_connection_role::client && stream && error == http3_error_code::request_rejected && stream->message_.head_submitted() && !stream->message_.received_any_response_head();
+        return role_ == http_connection_role::client && stream && error == http3_error_code::request_rejected && stream->awaiting_response_head();
     }
     void report_unprocessed(stream_state& stream);
     void report_goaway_unprocessed(std::int64_t goaway_id);

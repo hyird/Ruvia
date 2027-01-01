@@ -148,8 +148,6 @@ private:
 
     void cancel() noexcept {
         transport_.abort(client_abort_reason::cancelled);
-        // A composed write may have a completion queued but no socket wait
-        // to interrupt. Close before that completion can start another write.
         transport_.close();
     }
 

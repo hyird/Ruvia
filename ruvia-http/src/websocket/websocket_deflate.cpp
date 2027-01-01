@@ -344,6 +344,9 @@ bool websocket_deflate::reset_deflater(byte_view history) noexcept {
     // from the restored dictionary in a fresh raw DEFLATE stream.
     auto* const stream = deflater_->impl_->stream_.get();
     if (stream == nullptr) {
+        // Initialization failed before a dictionary existed. The next
+        // takeover trial must not try to snapshot this empty encoder.
+        deflater_.reset();
         return true;
     }
     return stream->reset() && (history.empty() || deflateSetDictionary(&stream->native(), reinterpret_cast<const Bytef*>(history.data()), static_cast<uInt>(history.size())) == Z_OK);

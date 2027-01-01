@@ -1,4 +1,5 @@
 #include <atomic>
+#include <fstream>
 #include <future>
 #include <semaphore>
 #include <stdexcept>
@@ -595,7 +596,13 @@ TEST(Ruvia, web_worker_root_retires_jobs_and_completes_discarded_admissions) {
     auto& app = ruvia::app();
     asio::io_context io;
     ruvia::test::tcp_port_reservation port(io);
-    ruvia::env custom_env;
+    const ruvia::test::scoped_temp_directory dir("ruvia-startup-env");
+    const auto path = dir.path() / "startup.env";
+    ASSERT_TRUE(std::ofstream(path) << "RUVIA_STARTUP_ENV=configured\n");
+    ruvia::env source;
+    ruvia::env custom_env(std::move(source));
+    app.set_env(std::move(source));
+    EXPECT_THROW(app.load_dotenv(path), std::logic_error);
     custom_env.set("RUVIA_STARTUP_ENV", "configured");
     app.set_env(std::move(custom_env));
     EXPECT_EQ(app.env().get("RUVIA_STARTUP_ENV"), "configured");

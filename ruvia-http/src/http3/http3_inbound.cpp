@@ -361,9 +361,9 @@ void http3_connection::impl::report_goaway_unprocessed(std::int64_t goaway_id) {
     detail::http_header_descriptor_storage<stream_state*, 64> candidates;
     std::size_t signals = 0;
     streams_.for_each([&](stream_state& stream) {
-        // A malformed head never reached the application, but its stream
-        // error must not be replaced by a retry signal (RFC 9114 §4.1.2).
-        if ((stream.id_ & 3) == 0 && stream.id_ >= goaway_id && stream.message_.head_submitted() && stream.disposition_ == stream_disposition::normal && !stream.message_.received_any_response_head()) {
+        // A response abandoned by the owner or rejected by either decoder
+        // must not be reclassified as retryable (RFC 9114 §§4.1.1–2, 5.2).
+        if ((stream.id_ & 3) == 0 && stream.id_ >= goaway_id && stream.awaiting_response_head()) {
             candidates.append(&stream);
             // One unprocessed event, plus a cancellation for each open half.
             signals += 1U + static_cast<std::size_t>(stream.read_open_on_transport()) + static_cast<std::size_t>(stream.write_open_on_transport());
@@ -408,7 +408,7 @@ int http3_connection::impl::stream_close_callback(nghttp3_conn*, std::uint32_t f
     const auto rx = static_cast<http3_error_code>(receive_error);
     const auto rejection = stream ? stream->rejection_error() : std::nullopt;
     const bool notify = !(stream && stream->unprocessed()) && (has_rx || has_tx || rejection);
-    const bool rejected = has_rx && self.peer_rejected_request(stream, rx) && !stream->message_.read_aborted();
+    const bool rejected = has_rx && self.peer_rejected_request(stream, rx);
     const auto source = stream && stream->abort_source_ ? *stream->abort_source_ : (has_rx ? http_stream_close_source::peer : http_stream_close_source::local);
     self.retire_stream(stream_id);
     if (!notify) {
@@ -442,6 +442,9 @@ http3_transport_status http3_connection::impl::shutdown_stream(std::int64_t stre
     }
     const stream_halves halves{.read_ = action == http3_transport_action::reset_stream, .write_ = action == http3_transport_action::stop_sending};
     auto* stream = stream_for_shutdown(stream_id);
+    // Evaluate before RESET_STREAM aborts the read half. A later STOP_SENDING
+    // cannot turn an already cancelled response into a rejected request.
+    const bool rejected = peer_error && peer_rejected_request(stream, *peer_error);
     if (stream) {
         // RESET_STREAM and STOP_SENDING terminate independent halves. A
         // duplicate must not cancel QPACK again or reclassify a cancellation
@@ -471,7 +474,7 @@ http3_transport_status http3_connection::impl::shutdown_stream(std::int64_t stre
         return http3_transport_status::accepted;
     }
     try {
-        if (peer_rejected_request(stream, *peer_error)) {
+        if (rejected) {
             report_unprocessed(*stream);
             return connection_error_ ? http3_transport_status::protocol_error : http3_transport_status::accepted;
         }
