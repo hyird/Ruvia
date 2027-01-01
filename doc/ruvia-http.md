@@ -6888,7 +6888,7 @@ struct http_media_range final {
 
 本地生成 `Accept` 时，权重 `q` 必须放在对应媒体范围的最后。接收时允许 `q` 出现在其他参数之前，后续参数仍参与媒体类型匹配（[RFC 9110 勘误 7138](https://www.rfc-editor.org/errata/eid7138)）。
 
-仅在接收端协商 `Accept`、`Accept-Encoding`、`Accept-Language` 和 `Accept-Charset` 时，允许省略小数点前的零（如 `q=.5`），小数部分须为 1 至 3 位数字。生成字段和单项语法校验仍要求 `q=0.5` 形式。
+接收端协商 `Accept`、`Accept-Encoding`、`Accept-Language` 和 `Accept-Charset` 时，允许省略小数点前的零（如 `q=.5`），也接受第三位小数后全为零的权重（如 `q=0.125000`）。不截断或舍入 `q=0.1251`。生成字段和单项语法校验仍要求小数点前有整数、小数最多三位（[RFC 9110 §12.4.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.4.2)）。
 
 ```cpp
 enum class http_accept_token_match_mode : std::uint8_t {

@@ -839,13 +839,14 @@ std::optional<int> detail::parse_negotiation_quality(std::string_view value, htt
     } else if (role == http_field_list_role::sender || value.size() < 2) {
         return std::nullopt;
     }
-    if (!value.starts_with('.') || value.size() > 4) {
+    // Accept fixed-precision padding only when the weight is exact in thousandths.
+    if (!value.starts_with('.') || (role == http_field_list_role::sender && value.size() > 4)) {
         return std::nullopt;
     }
     int quality = one ? 1000 : 0;
     int scale = 100;
     for (const char digit : value.substr(1)) {
-        if (digit < '0' || digit > (one ? '0' : '9')) {
+        if (digit < '0' || digit > (one || scale == 0 ? '0' : '9')) {
             return std::nullopt;
         }
         quality += (digit - '0') * scale;

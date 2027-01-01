@@ -1304,6 +1304,21 @@ TEST(Ruvia, http_quoted_string_and_field_visitors) {
 
 // --- Content negotiation (Accept-Encoding, Accept, Accept-Language, Accept-Charset) ---
 
+TEST(Ruvia, negotiation_accepts_only_exact_thousandths_with_extra_decimal_places_on_receipt) {
+    EXPECT_EQ(media_quality({"text/plain;q=0.125000"}, "text/plain"), 125);
+    EXPECT_EQ(token_quality({"en;Q=.5000"}, "en-US", http_accept_token_match_mode::language_prefix), 500);
+    EXPECT_EQ(token_quality({"utf-8;q=1.0000"}, "utf-8", http_accept_token_match_mode::exact), 1000);
+    http_accepted_encoding_quality coding;
+    coding.update("gzip;q=0.001000, *;q=1", "gzip");
+    EXPECT_EQ(coding.quality(), 1);
+    for (auto weight : {"0.0000", "0.12301", "1.00001", "0.5000x"}) {
+        EXPECT_EQ(media_quality({std::string("text/plain;q=") + weight, "*/*"}, "text/plain"), 0);
+    }
+    EXPECT_FALSE(is_valid_http_request_application_field("Accept", "text/plain;q=0.5000"));
+    EXPECT_FALSE(is_valid_http_response_field("Accept-Encoding", "gzip;q=1.0000"));
+    EXPECT_FALSE(parse_http_quality_value("0.125000"));
+}
+
 TEST(Ruvia, negotiation_accepts_omitted_leading_zero_only_on_receipt) {
     EXPECT_EQ(media_quality({"text/*, text/plain;q=.125"}, "text/plain"), 125);
     EXPECT_EQ(token_quality({"en;Q=.5"}, "en-US", http_accept_token_match_mode::language_prefix), 500);
