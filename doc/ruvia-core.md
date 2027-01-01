@@ -234,7 +234,7 @@ flowchart LR
 `run_task_group` 的主体或错误处理器、`when_any` 的任一工厂、`sync_wait` 的工厂为空时，在执行用户工作前抛 `std::invalid_argument`。直接传给 `sync_wait` 的冷任务若仍绑定活跃作用域，则抛 `std::logic_error`，不接管源任务。
 
 - `run_task_group` 调用 `body(task_group&)`，主体失败时调用 `on_error()` 并请求停止；所有出口先等子任务退出再传播失败。主体在其他线程结束时，先回到所属 Worker 再处理错误与汇合。
-- `when_all` 按输入顺序返回元组，`void` 用 `std::monostate`，全为 `void` 则直接返回 `task<void>`。
+- `when_all` 在接管任务前检查所有输入的作用域归属。任一任务绑定到其他 Worker 的活跃作用域时，同步抛 `std::logic_error`，调用方保留全部原任务。成功时按输入顺序返回元组，`void` 用 `std::monostate`，全为 `void` 则直接返回 `task<void>`。
 - `when_any` 给工厂同一个停止令牌，按所属 Worker 收到结果的顺序裁决，异线程结束的分支先投递回来。首个结果按输入下标存入 `variant`（`void` 同上），移动结果时重入完成的分支不能抢占。成功、子任务失败或存结果失败都会请求其余任务停止并等待退出。落后分支的非取消异常和已有结果后额外的派生或汇合异常均上报。
 - `sync_wait` 禁止在 Worker 调用（`std::logic_error`）。临时池的零线程配置表示一个 Worker，在 0 号上执行工厂返回或直接传入的冷任务，等池退出再交付。任务与池汇合都失败时保留任务异常，以 `"sync_wait pool join"` 上报后者。
 
@@ -276,7 +276,7 @@ int first_value() {
 `submit` 接受时返回 `root_task`，拒绝时[退回冷任务](#api-delivery-result-h)。已接受却因停机或队列销毁未能启动，根任务以 `worker_submit_rejected(post_status::stopping)` 失败。
 
 - `wait()` / `wait_for()` 禁止在任何 Worker 上调用；`take_value()` 在 Worker 上只能取已就绪结果，否则抛 `std::logic_error`。相对上限自调用计，已过截止期只查当前状态。移后或已消费的句柄不再就绪，等待和取值均抛 `std::logic_error`。
-- 取值在锁外移动结果，期间句柄必须存活，允许重入替换状态。移动赋值先接管再退役旧状态。放弃句柄不销毁挂起帧；未观察失败交给 Worker，循环独占结果在退役前销毁，析构可再提交清理。
+- 取值先从句柄分离已就绪的状态，再在锁外移动结果。移动期间可重入替换或销毁原句柄，不影响本次取值。移动赋值先接管再退役旧状态。放弃句柄不销毁挂起帧；未观察失败交给 Worker，循环独占结果在退役前销毁，析构可再提交清理。
 
 **`worker_stop_registration` 控制 [`on_stop`](#api-worker-ref-h) 回调是否启动。** `reset()` 或析构可撤回已排队但还没进入 `fn()` 的回调。进入后既不取消也不等待，捕获保留到异步清理完成。取消、完成、端点分离或移后 `registered()` 为假。移动赋值先接管新注册，旧捕获析构中重入写入的注册最终生效。
 

@@ -52,7 +52,10 @@ template <linked_operation_starter start_type>
         throw std::invalid_argument("linked operation requires a starter");
     }
     using result_type = typename std::invoke_result_t<start_type&, const operation_options&>::value_type;
-    return detail::run_linked_operation<result_type>(options, host_stop, std::move(start));
+    // Moving the starter can retire the owner of either borrowed argument.
+    auto operation = options;
+    auto stop = host_stop;
+    return detail::run_linked_operation<result_type>(std::move(operation), std::move(stop), std::move(start));
 }
 
 // Movable owner of a long-lived host-bound operation's effective options.
@@ -116,7 +119,7 @@ private:
 
     function_ref<void() noexcept> interrupt_;
     const char* operation_name_;
-    mutable std::optional<operation_abort_cause> cause_;
+    std::optional<operation_abort_cause> cause_;
     worker_timer_registration timer_;
     // Withdraw pending stops before retiring the timer and its target.
     worker_cancellation_registration cancellation_;

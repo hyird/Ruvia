@@ -1167,7 +1167,31 @@ TEST(Ruvia, linked_operation_owns_starter_and_options_until_child_finishes) {
     using starter_type = ruvia::task<int> (*)(const ruvia::operation_options&);
     EXPECT_THROW((void)ruvia::start_linked_operation({}, {}, starter_type{}), std::invalid_argument);
 
+    struct resetting_starter final {
+        ruvia::operation_options& options_;
+        ruvia::stop_token& host_;
+        resetting_starter(ruvia::operation_options& options, ruvia::stop_token& host) noexcept :
+            options_(options),
+            host_(host) {}
+        resetting_starter(resetting_starter&& other) noexcept :
+            options_(other.options_),
+            host_(other.host_) {
+            options_ = {};
+            host_ = {};
+        }
+        ruvia::task<bool> operator()(const ruvia::operation_options& linked) const {
+            co_return linked.timeout_.has_value() && linked.stop_token_.stop_requested();
+        }
+    };
+
     ruvia::test::run_on_io_loop([](const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        ruvia::stop_source source;
+        auto token = source.token();
+        ruvia::operation_options original{.timeout_ = std::chrono::seconds(1)};
+        auto captured = ruvia::start_linked_operation(original, token, resetting_starter(original, token));
+        source.request_stop();
+        EXPECT_TRUE(co_await std::move(captured));
+
         for (const bool with_host : {false, true}) {
             ruvia::stop_source host;
             auto value = std::make_shared<int>(42);

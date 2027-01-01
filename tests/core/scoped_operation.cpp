@@ -816,6 +816,8 @@ TEST(Ruvia, scoped_operation_cross_worker_affinity_and_asio_bridge) {
             op_submit.emplace(scope.attach(work(tracked_payload(512, 's', &res), owner.worker_)));
             op_asio.emplace(scope.attach(work(tracked_payload(256, 'a', &res), owner.worker_)));
             EXPECT_THROW((void)other.worker_.submit(std::move(*op_submit)), std::logic_error);
+            EXPECT_THROW((void)ruvia::when_all(other.worker_, std::move(*op_submit)), std::logic_error);
+            EXPECT_TRUE(op_submit->valid());
             EXPECT_TRUE(owner.worker_.post([] {}).accepted());
             auto full = owner.worker_.submit(std::move(*op_submit));
             EXPECT_EQ(full.status(), ruvia::post_status::queue_full);
@@ -836,6 +838,11 @@ TEST(Ruvia, scoped_operation_cross_worker_affinity_and_asio_bridge) {
             ruvia::capability_scope destination(other.worker_);
             int expired = 0;
             test_capability capability(destination, expired);
+            {
+                auto local = destination.attach(expired_task());
+                EXPECT_THROW((void)ruvia::when_all(other.worker_, std::move(local), std::move(*op_submit)), std::logic_error);
+                EXPECT_TRUE(local.valid() && op_submit->valid());
+            }
             EXPECT_THROW((void)destination.attach(std::move(*op_submit)), std::logic_error);
             EXPECT_THROW((void)capability.attach(std::move(*op_asio)), std::logic_error);
             EXPECT_TRUE(op_submit->valid() && op_asio->valid());

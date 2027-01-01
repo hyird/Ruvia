@@ -120,10 +120,6 @@ public:
     }
 
     t_type take_value() {
-        auto failure = completion_.take_failure();
-        if (failure) {
-            std::rethrow_exception(failure);
-        }
         struct retire_value final {
             explicit retire_value(std::optional<t_type>& value) noexcept :
                 value_(value) {}
@@ -174,13 +170,6 @@ public:
 
     void complete_failure(std::exception_ptr failure, bool report_failure = true) noexcept {
         completion_.complete_failure(std::move(failure), report_failure);
-    }
-
-    void take_value() {
-        auto failure = completion_.take_failure();
-        if (failure) {
-            std::rethrow_exception(failure);
-        }
     }
 
 protected:
@@ -315,22 +304,16 @@ private:
         if (!state_) {
             throw std::logic_error("root task has no result");
         }
-        auto state_value = state_;
-        struct retire_state final {
-            retire_state(std::shared_ptr<detail::root_result_state<t_type>>& state, const std::shared_ptr<detail::root_result_state<t_type>>& expected) noexcept :
-                state_(state),
-                expected_(expected) {}
-            retire_state(const retire_state&) = delete;
-            retire_state& operator=(const retire_state&) = delete;
-            ~retire_state() {
-                if (state_ == expected_ && !expected_->completion().valid()) {
-                    state_.reset();
-                }
-            }
-            std::shared_ptr<detail::root_result_state<t_type>>& state_;
-            const std::shared_ptr<detail::root_result_state<t_type>>& expected_;
-        } retire{state_, state_value};
-        return state_value->take_value();
+        // A rejected worker-thread wait must leave the handle usable. Once
+        // claimed, detach before user code can destroy or replace this handle.
+        auto failure = state_->completion().take_failure();
+        auto state = std::move(state_);
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+        if constexpr (!std::is_void_v<t_type>) {
+            return state->take_value();
+        }
     }
 
     [[nodiscard]] const detail::root_result_state<t_type>& require_state() const {

@@ -50,6 +50,7 @@ static_assert(std::is_constructible_v<task_group, worker_ref&> && std::is_constr
 struct task_result_source final {
     int constructions_{0}, moves_{0}, live_{0};
     bool fail_move_{false};
+    ruvia::move_only_function<void()> on_move_{};
 };
 
 struct task_result_value final {
@@ -62,6 +63,9 @@ struct task_result_value final {
     task_result_value(task_result_value&& o) :
         source_(o.source_) {
         ++source_->moves_;
+        if (source_->on_move_) {
+            source_->on_move_();
+        }
         if (source_->fail_move_) {
             throw std::runtime_error("task result move failed");
         }
@@ -216,6 +220,19 @@ TEST(Ruvia, task_result_construction_and_throwing_extraction) {
     source.fail_move_ = true;
     EXPECT_THROW((void)std::move(root).take_value(), std::runtime_error);
     EXPECT_TRUE(!root.valid() && source.live_ == 0 && owner.worker_.accepting());
+
+    auto handle = std::make_unique<ruvia::root_task<task_result_value>>(owner.worker_.submit(make_task_result(source)).take_value());
+    source.fail_move_ = false;
+    owner.poll_as_runner();
+    ASSERT_TRUE(handle->ready());
+    source.on_move_ = [&handle] {
+        handle.reset();
+    };
+    {
+        const auto result = std::move(*handle).take_value();
+        EXPECT_TRUE(!handle && result.source_ == &source && source.live_ == 1);
+    }
+    EXPECT_EQ(source.live_, 0);
     owner.stop_and_run();
     EXPECT_EQ(reported, nullptr);
 }

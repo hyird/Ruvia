@@ -206,13 +206,8 @@ template <typename result_type, typename fn_type>
     }
 }
 
-}  // namespace detail
-
-// Runs every task concurrently on `worker_value` and waits for all to finish.
-// Rethrows the first child failure after joining every sibling.
 template <typename... value_types>
-    requires(sizeof...(value_types) > 0)
-[[nodiscard]] auto when_all(worker_ref worker_value, task<value_types>... tasks)
+[[nodiscard]] auto run_when_all(worker_ref worker_value, task<value_types>... tasks)
     -> task<std::conditional_t<(std::is_void_v<value_types> && ...), void, std::tuple<detail::combinator_slot_t<value_types>...>>> {
     if (!worker_value.is_current()) {
         throw std::logic_error("when_all must run on its bound worker");
@@ -245,6 +240,18 @@ template <typename... value_types>
             return std::tuple<detail::combinator_slot_t<value_types>...>(std::move(*std::get<indices>(slots))...);
         }(std::index_sequence_for<value_types...>{});
     }
+}
+
+}  // namespace detail
+
+// Runs every task concurrently on `worker_value` and waits for all to finish.
+// Rethrows the first child failure after joining every sibling. Reject foreign
+// scoped frames before transferring ownership of any input into the cold task.
+template <typename... value_types>
+    requires(sizeof...(value_types) > 0)
+[[nodiscard]] auto when_all(worker_ref worker_value, task<value_types>&&... tasks) {
+    (detail::task_start_access::check_worker(tasks, &worker_value), ...);
+    return detail::run_when_all(std::move(worker_value), std::move(tasks)...);
 }
 
 // Races factories taking `(stop_token)` concurrently on `worker_value`. As soon
