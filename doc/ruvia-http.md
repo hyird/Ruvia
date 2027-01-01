@@ -6891,7 +6891,7 @@ struct http_media_range final {
 
 仅在接收 `Accept` 并协商时，将单独的 `*` 视为 `*/*`，其参数和权重照常参与匹配。生成字段和 `parse_http_media_range` 仍要求完整的 `*/*`。
 
-接收协商时仅对权重参数兼容等号两侧的空格和水平制表符，例如 `text/plain; q = 0, */*` 仍排除 `text/plain`。生成时必须写成 `q=0`；普通媒体参数不放宽。
+接收协商时，权重和 `Accept` 媒体参数的等号两侧可有空格和水平制表符。例如 `text/plain; format = flowed; q = 0, */*` 只排除 `format=flowed` 的 `text/plain`。生成字段、解析单项媒体范围和校验本地候选时仍要求 `name=value`，等号两侧不留空白（[RFC 9110 §5.6.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.6)）。
 
 接收端协商 `Accept`、`Accept-Encoding`、`Accept-Language` 和 `Accept-Charset` 时，允许省略小数点前的零（如 `q=.5`）、在第三位小数后补零（如 `q=0.125000`），也接受一对双引号包裹的数字（如 `q="0.5"`）。引号内不接受空白、转义或逗号，不截断或舍入 `q=0.1251`。生成字段和单项语法校验仍要求无引号、小数点前有整数、小数最多三位（[RFC 9110 §12.4.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.4.2)）。
 

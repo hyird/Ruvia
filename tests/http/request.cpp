@@ -1315,10 +1315,15 @@ TEST(Ruvia, http_quoted_string_and_field_visitors) {
 
 // --- Content negotiation (Accept-Encoding, Accept, Accept-Language, Accept-Charset) ---
 
-TEST(Ruvia, negotiation_tolerates_spacing_only_around_received_weight_equals) {
+TEST(Ruvia, negotiation_tolerates_spacing_around_received_parameter_equals) {
     EXPECT_EQ(media_quality({"text/plain; q = 0, */*"}, "text/plain"), 0);
     EXPECT_EQ(media_quality({"text/plain;Q\t= .5;format=flowed"}, "text/plain;format=flowed"), 500);
-    EXPECT_EQ(media_quality({"text/plain;format =flowed;q=1"}, "text/plain;format=flowed"), 0);
+    constexpr auto spaced = "text/plain;format \t= flowed;q=0, */*";
+    EXPECT_EQ(media_quality({spaced}, "text/plain;format=flowed"), 0);
+    EXPECT_EQ(media_quality({spaced}, "text/plain;format=fixed"), 1000);
+    EXPECT_FALSE(is_valid_http_request_application_field("Accept", spaced));
+    EXPECT_FALSE(is_valid_http_response_field("Accept", spaced));
+    EXPECT_FALSE(parse_http_media_range("text/plain;format =flowed"));
     EXPECT_EQ(token_quality({"utf-8;q =\t0.125"}, "utf-8", http_accept_token_match_mode::exact), 125);
     EXPECT_FALSE(http_accepts_encoding("gzip;q = 0, *", "gzip"));
     EXPECT_FALSE(http_accepts_encoding("gzip;q = 0. 5", "gzip"));
@@ -1486,7 +1491,7 @@ TEST(Ruvia, http_accept_media_type_specificity_parameters_and_limits) {
 
     // Empty parameter slots & quality/parameter validation consistency across field orders.
     for (const std::string_view off : {"text/plain;charset=utf-8", "text/plain;;charset=utf-8; ;"}) {
-        for (const auto& [field, exp_q] : std::array<std::pair<std::string_view, int>, 16>{{{"", 0}, {", ,", 0}, {"text/plain;", 1000}, {"text/plain; \t; charset=utf-8;;", 1000}, {"text/plain;;q=0.6; ;", 600}, {"text/plain;;q=0;;", 0}, {"text/*;;q=0.4;", 400}, {"*/*;;q=0.3;", 300}, {"text/plain;;q=;", 0}, {"text/plain;;q=\"0.6\";", 600}, {"text/plain;;q=0.6;;Q=0.8;", 0}, {"text/plain;;q=0.1234;", 0}, {"text/plain;;charset=;q=1;", 0}, {"text/plain;;charset =utf-8;q=1;", 0}, {"text/plain;;charset= utf-8;q=1;", 0}, {"text/plain;;charset=latin1;q=1;", 0}}}) {
+        for (const auto& [field, exp_q] : std::array<std::pair<std::string_view, int>, 16>{{{"", 0}, {", ,", 0}, {"text/plain;", 1000}, {"text/plain; \t; charset=utf-8;;", 1000}, {"text/plain;;q=0.6; ;", 600}, {"text/plain;;q=0;;", 0}, {"text/*;;q=0.4;", 400}, {"*/*;;q=0.3;", 300}, {"text/plain;;q=;", 0}, {"text/plain;;q=\"0.6\";", 600}, {"text/plain;;q=0.6;;Q=0.8;", 0}, {"text/plain;;q=0.1234;", 0}, {"text/plain;;charset=;q=1;", 0}, {"text/plain;;charset =utf-8;q=1;", 1000}, {"text/plain;;charset= utf-8;q=1;", 1000}, {"text/plain;;charset=latin1;q=1;", 0}}}) {
             EXPECT_EQ(media_quality({field}, off), exp_q) << field;
         }
     }
@@ -1495,7 +1500,7 @@ TEST(Ruvia, http_accept_media_type_specificity_parameters_and_limits) {
     EXPECT_TRUE(media_quality({gen_slot, spec_slot}, "text/plain;;charset=utf-8;") == 0 && media_quality({spec_slot, gen_slot}, "text/plain;;charset=utf-8;") == 0 && media_quality({gen_slot, spec_slot}, "text/plain;;charset=latin1;") == 800 && media_quality({spec_slot, gen_slot}, "text/plain;;charset=latin1;") == 800 && media_quality({gen_slot, "text/plain;q=0.2"}, "text/plain;") == 800 && media_quality({"text/plain;q=0.2", gen_slot}, "text/plain;") == 800);
 
     constexpr std::string_view prof_offered = R"(text/plain;profile="a;b=c";charset=UTF-8)";
-    for (const auto& [field, exp_q] : std::array<std::pair<std::string_view, int>, 11>{{{R"(text/plain;q=0.2;profile="a;b=c";charset=utf-8)", 200}, {R"(text/plain;charset="utf-8";profile="a;b=c";q=0.3)", 300}, {R"(text/plain;profile="a;b=c";q=0)", 0}, {R"(text/plain;q=invalid;profile="a;b=c")", 0}, {R"(text/plain;profile="a;b=c";q="0.5")", 500}, {R"(text/plain;q=;profile="a;b=c")", 800}, {R"(text/plain;q=0.5;Q=0.4;profile="a;b=c")", 800}, {R"(text/plain;profile="a;b=c"suffix;q=0.5)", 800}, {R"(text/plain;profile=a/b;q=0.5)", 800}, {R"(text/plain;profile="a;b=c";charset =utf-8;q=0.5)", 800}, {R"(text/plain;profile="a;b=c";charset= utf-8;q=0.5)", 800}}}) {
+    for (const auto& [field, exp_q] : std::array<std::pair<std::string_view, int>, 11>{{{R"(text/plain;q=0.2;profile="a;b=c";charset=utf-8)", 200}, {R"(text/plain;charset="utf-8";profile="a;b=c";q=0.3)", 300}, {R"(text/plain;profile="a;b=c";q=0)", 0}, {R"(text/plain;q=invalid;profile="a;b=c")", 0}, {R"(text/plain;profile="a;b=c";q="0.5")", 500}, {R"(text/plain;q=;profile="a;b=c")", 800}, {R"(text/plain;q=0.5;Q=0.4;profile="a;b=c")", 800}, {R"(text/plain;profile="a;b=c"suffix;q=0.5)", 800}, {R"(text/plain;profile=a/b;q=0.5)", 800}, {R"(text/plain;profile = "a;b=c";charset =utf-8;q=0.5)", 500}, {R"(text/plain;profile="a;b=c";charset= utf-8;CHARSET=utf-8;q=0.5)", 800}}}) {
         EXPECT_TRUE(media_quality({"text/*;q=0.8", field}, prof_offered) == exp_q && media_quality({field, "text/*;q=0.8"}, prof_offered) == exp_q) << field;
     }
 }

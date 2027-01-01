@@ -573,9 +573,8 @@ template <typename reader_type>
             continue;
         }
         const auto name = take_http_token(suffix);
-        // Ordinary media parameters must remain contiguous name=value slices.
-        const bool weight = role == http_field_list_role::recipient && http_ascii_equals_ignore_case(name, "q");
-        if (name.empty() || !consume_parameter_equals(suffix, weight) || !read_value(name, suffix)) {
+        // Only received Accept constraints are matched without storing contiguous name=value slices.
+        if (name.empty() || !consume_parameter_equals(suffix, role == http_field_list_role::recipient) || !read_value(name, suffix)) {
             return false;
         }
         skip_http_ows(suffix);
