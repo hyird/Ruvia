@@ -565,7 +565,7 @@ TEST(Ruvia, redis_entity_state_overflow_error_and_interop) {
     num.set<"id">(7);
     EXPECT_THROW(num.set<"id">(static_cast<std::int64_t>((std::numeric_limits<std::int32_t>::max)()) + 1), std::out_of_range);
     EXPECT_EQ(num.get<"id">(), 7);
-    const auto oversized = ruvia::parse_json<double>("1.7976931348623157e308").value();
+    constexpr auto oversized = (std::numeric_limits<double>::max)();
     for (int st = 0; st < 3; ++st) {
         if (st == 1) {
             num.set_null<"score">();
@@ -579,14 +579,16 @@ TEST(Ruvia, redis_entity_state_overflow_error_and_interop) {
     EXPECT_EQ(num.get<"id">(), (std::numeric_limits<std::int32_t>::min)());
 
     test_redis_user u;
-    EXPECT_TRUE(!u.is_present<"id">() && !u.is_null<"id">() && ruvia::test::throws_on([&] {
-        (void)u.get<"id">();
-    }));
+    EXPECT_FALSE(u.is_present<"id">());
+    EXPECT_FALSE(u.is_null<"id">());
+    EXPECT_THROW((void)u.get<"id">(), std::logic_error);
     u.set<"id">(std::string(120, 'i')).set<"name">(std::string(120, 'n')).set<"active">(true).set<"age">(32);
     u.set_null<"age">();
-    EXPECT_TRUE(u.is_present<"age">() && u.is_null<"age">() && !u.has_value<"age">() && u.try_get<"age">() == nullptr && ruvia::test::throws_on([&] {
-        (void)u.get<"age">();
-    }));
+    EXPECT_TRUE(u.is_present<"age">());
+    EXPECT_TRUE(u.is_null<"age">());
+    EXPECT_FALSE(u.has_value<"age">());
+    EXPECT_EQ(u.try_get<"age">(), nullptr);
+    EXPECT_THROW((void)u.get<"age">(), std::logic_error);
     u.reset<"age">();
     EXPECT_TRUE(!u.is_present<"age">() && !u.is_null<"age">() && !u.has_value<"age">());
     test_redis_user moved(std::move(u));
@@ -610,7 +612,9 @@ TEST(Ruvia, redis_entity_state_overflow_error_and_interop) {
     const ruvia::uuid uid("018f3b5c-7d8e-7000-8000-010203040506");
     acct.set<"id">(uid).set<"handle">("alice").set<"tier">(account_tier::pro).set<"credits">(100).set<"note">("vip");
     auto cloned = acct.clone();
-    ruvia::apply_patch(cloned, ruvia::parse_json<surface_redis_patch_dto>(R"({"credits":250,"note":null})").value());
+    auto patch = ruvia::parse_json<surface_redis_patch_dto>(R"({"credits":250,"note":null})");
+    ASSERT_TRUE(patch);
+    ruvia::apply_patch(cloned, std::move(*patch));
     EXPECT_TRUE(cloned.get<"credits">() == 250 && cloned.is_null<"note">() && acct.has_value<"note">() && acct.get<"note">() == "vip" && ruvia::to_json(cloned) == R"({"id":"018f3b5c-7d8e-7000-8000-010203040506","handle":"alice","tier":"pro","credits":250,"note":null})");
     const auto dto = ruvia::project_fields<surface_redis_dto>(cloned);
     EXPECT_TRUE(dto.get<"id">() == uid && dto.get<"tier">() == account_tier::pro && dto.get<"credits">() == 250 && dto.is_null<"note">());

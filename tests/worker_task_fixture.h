@@ -25,19 +25,6 @@
 
 namespace ruvia::test {
 
-#ifndef RUVIA_TEST_THROWS_ON_DEFINED
-#define RUVIA_TEST_THROWS_ON_DEFINED
-template <typename fn_type>
-[[nodiscard]] inline bool throws_on(fn_type&& fn) {
-    try {
-        fn();
-        return false;
-    } catch (const std::exception&) {
-        return true;
-    }
-}
-#endif
-
 #if defined(ASIO_HAS_IOCP)
 // Avoid rapid IOCP timer-service teardown between cases. Destroy the retained
 // contexts at process shutdown, after the test workers have joined.

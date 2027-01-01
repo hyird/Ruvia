@@ -80,9 +80,12 @@ http_request_trailer_status append_received_http1(http_request_trailers& trailer
 }
 
 bool rejects_response_trailers(std::span<const http_header_view> fields) {
-    return ruvia::test::throws_on([&] {
+    try {
         (void)validate_http_response_trailers(fields);
-    });
+        return false;
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
 }
 
 struct target_origin_snapshot final {
