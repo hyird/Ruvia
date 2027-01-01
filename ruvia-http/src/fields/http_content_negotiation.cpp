@@ -51,6 +51,7 @@ struct http_media_type_parts final {
     return http_ascii_equals_ignore_case(name, "charset") ||
         (http_ascii_equals_ignore_case(parts.type_, "multipart") && multipart_requirements(parts.subtype_).names_media_type(name)) ||
         (http_ascii_equals_ignore_case(name, "type") && parts.equals("application", "atom+xml")) ||
+        (parts.equals("message", "external-body") && (http_ascii_equals_ignore_case(name, "access-type") || http_ascii_equals_ignore_case(name, "permission") || http_ascii_equals_ignore_case(name, "mode"))) ||
         ((http_ascii_equals_ignore_case(name, "method") || http_ascii_equals_ignore_case(name, "component")) && parts.equals("text", "calendar"));
 }
 
@@ -1013,8 +1014,18 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
         auto link = parameters.heads_[parameters.bucket(name)];
         return parameters.next_value(name, link);
     };
-    const auto required = value_for(partial ? "id" : "access-type");
-    return !required.empty() && required != "\"\"" && (!partial || valid_http_fragment_numbers(value_for("number"), value_for("total")));
+    const auto nonempty = [](std::string_view value) noexcept {
+        return !value.empty() && value != "\"\"";
+    };
+    if (partial) {
+        return nonempty(value_for("id")) && valid_http_fragment_numbers(value_for("number"), value_for("total"));
+    }
+    const auto access = value_for("access-type");
+    if (!nonempty(access)) {
+        return false;
+    }
+    const auto keys = http_external_body_requirements(access);
+    return (keys.primary_.empty() || nonempty(value_for(keys.primary_))) && (keys.secondary_.empty() || nonempty(value_for(keys.secondary_)));
 }
 
 // RFC 10008 §3: the SF item contains only the media range; its

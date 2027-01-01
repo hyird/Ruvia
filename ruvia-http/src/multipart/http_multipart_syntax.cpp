@@ -295,28 +295,59 @@ struct fragment_number final {
     return {value.data(), value.size(), false};
 }
 
+// RFC 2046 §§5.2.3.2–5 and RFC 2017 §3. Unknown access types are extensible.
+[[nodiscard]] external_body_requirements external_body_parameters(message_parameter::cursor access) noexcept {
+    const auto is = [access](std::string_view name) noexcept {
+        auto input = access;
+        for (const char ch : name) {
+            const auto byte = input.next();
+            if (byte < 0 || http_ascii_to_lower(static_cast<unsigned char>(byte)) != ch) {
+                return false;
+            }
+        }
+        return input.next() == -1;
+    };
+    if (is("ftp") || is("anon-ftp") || is("tftp")) {
+        return {"name", "site"};
+    }
+    if (is("local-file")) {
+        return {"name"};
+    }
+    if (is("mail-server")) {
+        return {"server"};
+    }
+    if (is("url")) {
+        return {"url"};
+    }
+    return {};
+}
+
 [[nodiscard]] bool valid_message_parameters(std::string_view input, bool partial) noexcept {
-    message_parameter required, number, total;
-    const bool valid = http_visit_mime_parameters(input, [&](std::string_view key, std::string_view& remaining) noexcept {
-        const auto name = key.substr(0, key.find('*'));
-        if (http_ascii_equals_ignore_case(name, partial ? "id" : "access-type")) {
-            return required.consume(key, name.size(), remaining);
-        }
-        if (partial && http_ascii_equals_ignore_case(name, "number")) {
-            return number.consume(key, name.size(), remaining);
-        }
-        if (partial && http_ascii_equals_ignore_case(name, "total")) {
-            return total.consume(key, name.size(), remaining);
-        }
-        return consume_mime_parameter_value(key, remaining).has_value();
-    });
-    if (!valid || !required.complete()) {
+    message_parameter required, first, second;
+    const auto collect = [&](std::string_view main, std::string_view a, std::string_view b) noexcept {
+        return http_visit_mime_parameters(input, [&](std::string_view key, std::string_view& remaining) noexcept {
+            const auto name = key.substr(0, key.find('*'));
+            if (!main.empty() && http_ascii_equals_ignore_case(name, main)) {
+                return required.consume(key, name.size(), remaining);
+            }
+            if (!a.empty() && http_ascii_equals_ignore_case(name, a)) {
+                return first.consume(key, name.size(), remaining);
+            }
+            if (!b.empty() && http_ascii_equals_ignore_case(name, b)) {
+                return second.consume(key, name.size(), remaining);
+            }
+            return consume_mime_parameter_value(key, remaining).has_value();
+        });
+    };
+    if (partial) {
+        return collect("id", "number", "total") && required.complete() && !first.has_gap() && !second.has_gap() && valid_fragment_numbers(first.begin_value(), second.begin_value());
+    }
+    // Access-Type can follow its dependent parameters or span MIME sections.
+    if (!collect("access-type", {}, {}) || !required.complete()) {
         return false;
     }
-    if (!partial) {
-        return true;
-    }
-    return !number.has_gap() && !total.has_gap() && valid_fragment_numbers(number.begin_value(), total.begin_value());
+    const auto keys = external_body_parameters(required.begin_value());
+    return keys.primary_.empty() || (collect({}, keys.primary_, keys.secondary_) && first.complete() && (keys.secondary_.empty() || second.complete()));
 }
 
 [[nodiscard]] bool valid_parameter_media_type(message_parameter::cursor input, std::string_view key) noexcept {
@@ -416,6 +447,11 @@ struct fragment_number final {
 }
 
 }  // namespace
+
+external_body_requirements http_external_body_requirements(std::string_view access_type) noexcept {
+    const auto section = http_parameter_section(access_type);
+    return external_body_parameters({std::span(&section, 1)});
+}
 
 bool valid_http_fragment_numbers(std::string_view number, std::string_view total) noexcept {
     const auto position = http_parameter_section(number);

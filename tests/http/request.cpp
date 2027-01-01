@@ -1214,6 +1214,23 @@ TEST(Ruvia, message_content_types_require_parameters_only_for_representations) {
     EXPECT_TRUE(is_valid_http_response_field("Accept-Patch", "message/partial, message/external-body"));
 }
 
+TEST(Ruvia, external_body_requires_the_locator_for_its_access_type) {
+    for (const auto value : {"message/external-body;access-type=ftp;name=x", "message/external-body;access-type=anon-ftp;site=example.org", R"(message/external-body;access-type="T\FTP";site="";name=x)", "message/external-body;access-type=local-file", "message/external-body;access-type=mail-server;subject=x", "message/external-body;access-type=url"}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("Content-Type", value)) << value;
+        EXPECT_FALSE(is_valid_http_response_field("Content-Type", value)) << value;
+    }
+    for (const auto value : {"message/external-body;NAME=x;Site=example.org;access-type=FTP", R"(message/external-body;access-type=mail-server;server="list@example.org")", R"(message/external-body;access-type=URL;url="https://example.org/x")", "message/external-body;access-type=x-custom"}) {
+        EXPECT_TRUE(is_valid_http_content_type_field_value(value)) << value;
+    }
+    EXPECT_TRUE(is_valid_http_request_application_field("Accept", "message/external-body;access-type=ftp"));
+    EXPECT_TRUE(is_valid_http_response_field("Accept-Patch", "message/external-body;access-type=ftp"));
+
+    constexpr std::string_view offer = "message/external-body;access-type=ftp;site=example.org;name=File;permission=read;mode=image";
+    EXPECT_EQ(media_quality({R"(message/*;access-type="F\TP";permission=READ;mode=IMAGE)"}, offer), 1000);
+    EXPECT_EQ(media_quality({"message/external-body;name=file"}, offer), 0);
+    EXPECT_EQ(media_quality({"application/example;access-type=FTP"}, "application/example;access-type=ftp"), 0);
+}
+
 TEST(Ruvia, multipart_content_types_require_a_boundary_but_capability_lists_do_not) {
     for (const auto value : {"multipart/mixed", "MULTIPART/related; type=\"text/html\"", "multipart/form-data; boundary=wrong!", "multipart/x-custom; boundary=a; BOUNDARY=b", R"(multipart/mixed; boundary="bad ")"}) {
         SCOPED_TRACE(value);

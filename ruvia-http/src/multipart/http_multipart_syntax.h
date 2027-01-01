@@ -31,6 +31,13 @@ struct multipart_requirements final {
 [[nodiscard]] std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string_view suffix, std::string_view subtype) noexcept;
 [[nodiscard]] bool valid_http_fragment_numbers(std::string_view number, std::string_view total) noexcept;
 
+struct external_body_requirements final {
+    std::string_view primary_{};
+    std::string_view secondary_{};
+};
+
+[[nodiscard]] external_body_requirements http_external_body_requirements(std::string_view access_type) noexcept;
+
 enum class mime_transfer_encoding : std::uint8_t {
     seven_bit,
     eight_bit,

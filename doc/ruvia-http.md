@@ -3083,6 +3083,7 @@ Fail-Closed 默认语义：
 - 更具体的匹配覆盖较不具体的匹配，包括 `q=0` 排除；同等具体度取最高质量，与字段顺序无关。
 - `update_media_type(field, offered)`：`offered` 必须是合法媒体类型（不含通配），否则不更新。具体度依次为 `*/*` < `type/*` < `type/subtype`；同级时匹配的非 `q` 参数越多越具体。空参数槽不影响具体度与质量，非空参数即使位于 `q` 之后也约束候选类型。参数名大小写不敏感；`charset` 按 IANA 注册别名或 ASCII 大小写不敏感比较（支持合法的带引号别名）。其他参数值区分大小写，带引号值按解码后的字节比较。任一方的非空参数（含 `q`）超过 64 个时不匹配；非法 `q` 视为 `0`。
 - **`text/plain`**：候选表示未声明 `charset` 时按 `US-ASCII` 匹配（[RFC 6657 §4](https://www.rfc-editor.org/rfc/rfc6657.html#section-4)）。`format` 和 `delsp` 忽略 ASCII 大小写；缺省或未知 `format` 按 `fixed`，`delsp` 仅在 `format=flowed` 时生效，缺省或未知值按 `no`（[RFC 3676 §4](https://www.rfc-editor.org/rfc/rfc3676.html#section-4)）。未声明 `format` 时，`format=fixed` 只作回退，不计入匹配参数数目；同级同数时优先采用直接匹配的权重。例如 `Accept: text/plain;q=0.7, text/plain;format=fixed;q=0.4` 对 `text/plain` 和 `text/plain;format=fixed` 分别给出 `0.7` 和 `0.4`。
+- **`message/external-body`**：`Accept` 匹配 `access-type`、`permission` 和 `mode` 时忽略 ASCII 大小写，文件名 `name` 仍区分大小写。实际 `Content-Type`（含 multipart 部件）须提供非空 `access-type` 和对应的非空定位参数：`ftp`、`anon-ftp`、`tftp` 要求 `name` 和 `site`，`local-file` 要求 `name`，`mail-server` 要求 `server`，`url` 要求 `url`。`Accept` 和 `Accept-Patch` 可只指定访问方式（[RFC 2046 §5.2.3](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.2.3)、[RFC 2017 §3](https://www.rfc-editor.org/rfc/rfc2017.html#section-3)）。
 - `update_token(field, offered, mode)`：令牌字段只允许可选的 `q` 权重，未知或额外参数使该成员不可接受（质量 `0`）。`language_prefix` 模式取最长的匹配范围。
 - `matched()`：存在具体度不小于通配且质量大于 0 的匹配。
 - `quality()`：未匹配时为 `0`，否则为 HTTP qvalue 的千分制值（`1` 到 `1000`）。
