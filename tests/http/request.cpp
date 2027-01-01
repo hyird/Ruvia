@@ -2041,6 +2041,9 @@ TEST(Ruvia, rfc3339_utc_and_civil_date_parsing_formatting_and_rollovers) {
         ASSERT_EQ(parsed, instant) << wire;
         EXPECT_EQ(format_rfc3339_utc(*parsed, rfc3339_subsecond_precision::microseconds), utc);
     }
+    for (const auto wire : {"1985-04-12T23:20:50.+00:00", "1985-04-12T23:20:50.123456x-01:00", "1985-04-12T23:20:50Z+00:00", "1985-04-12T23:20:50+01:00Z", "1985-04-12T23:20:50.123456"}) {
+        EXPECT_FALSE(parse_rfc3339_utc(wire)) << wire;
+    }
     constexpr auto z_instant = sys_days{year{1985} / April / 12} + hours{23} + minutes{20} + seconds{50} + milliseconds{500};
     for (const auto wire : {"1985-04-12T23:20:50.5Z", "1985-04-12T23:20:50.5+00:00", "1985-04-12T23:20:50.5-00:00"}) {
         EXPECT_EQ(parse_rfc3339_utc(wire), z_instant) << wire;

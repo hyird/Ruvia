@@ -365,46 +365,39 @@ std::optional<std::chrono::sys_time<std::chrono::microseconds>> parse_rfc3339_ut
     if (!date || !parse_clock(value.substr(11, 8), hour, minute, second) || hour > 23 || minute > 59 || second > 60) {
         return std::nullopt;
     }
-    std::size_t pos = 19;
-    std::int64_t subsecond_micros = 0;
-    if (pos < value.size() && value[pos] == '.') {
-        ++pos;
-        std::size_t frac_digits = 0;
-        while (pos < value.size() && value[pos] >= '0' && value[pos] <= '9') {
-            if (frac_digits < 6) {
-                subsecond_micros = subsecond_micros * 10 + (value[pos] - '0');
-            }
-            ++frac_digits;
-            ++pos;
-        }
-        if (frac_digits == 0) {
+    auto tail = value.substr(19);
+    int tz_offset_seconds = 0;
+    if (tail.back() == 'Z' || tail.back() == 'z') {
+        tail.remove_suffix(1);
+    } else {
+        if (tail.size() < 6) {
             return std::nullopt;
         }
-        while (frac_digits++ < 6) {
-            subsecond_micros *= 10;
-        }
-    }
-    if (pos >= value.size()) {
-        return std::nullopt;
-    }
-    int tz_offset_seconds = 0;
-    if (value[pos] == 'Z' || value[pos] == 'z') {
-        ++pos;
-    } else if (value[pos] == '+' || value[pos] == '-') {
-        const bool negative = value[pos] == '-';
-        ++pos;
+        const auto zone = tail.substr(tail.size() - 6);
         int tz_hour = 0;
         int tz_minute = 0;
-        if (pos + 5 != value.size() || value[pos + 2] != ':' || !detail::parse_fixed_digits(value, pos, 2, tz_hour) || !detail::parse_fixed_digits(value, pos + 3, 2, tz_minute) || tz_hour > 23 || tz_minute > 59) {
+        if ((zone.front() != '+' && zone.front() != '-') || zone[3] != ':' || !detail::parse_fixed_digits(zone, 1, 2, tz_hour) || !detail::parse_fixed_digits(zone, 4, 2, tz_minute) || tz_hour > 23 || tz_minute > 59) {
             return std::nullopt;
         }
-        pos += 5;
-        tz_offset_seconds = (tz_hour * 3600 + tz_minute * 60) * (negative ? -1 : 1);
-    } else {
-        return std::nullopt;
+        tz_offset_seconds = (tz_hour * 3600 + tz_minute * 60) * (zone.front() == '-' ? -1 : 1);
+        tail.remove_suffix(zone.size());
     }
-    if (pos != value.size()) {
-        return std::nullopt;
+    int subsecond_micros = 0;
+    if (!tail.empty()) {
+        if (tail.front() != '.' || tail.size() == 1) {
+            return std::nullopt;
+        }
+        tail.remove_prefix(1);
+        // RFC 3339 §5.6 permits arbitrary precision. Validate even the discarded digits.
+        const auto digits = std::min<std::size_t>(tail.size(), 6);
+        if (!detail::parse_fixed_digits(tail, 0, digits, subsecond_micros) || !std::ranges::all_of(tail.substr(digits), [](char ch) {
+            return ch >= '0' && ch <= '9';
+        })) {
+            return std::nullopt;
+        }
+        for (auto i = digits; i < 6; ++i) {
+            subsecond_micros *= 10;
+        }
     }
     const auto utc = std::chrono::sys_days{*date} + std::chrono::seconds{hour * 3600 + minute * 60 + second - tz_offset_seconds};
     if (second == 60) {
