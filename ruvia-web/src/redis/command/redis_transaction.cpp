@@ -3,14 +3,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <new>
 #include <optional>
 #include <utility>
 #include <vector>
 
+#include "data/transaction_retry.h"
 #include "redis/command/redis_codec.h"
 #include "redis/connection/redis_pool.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/capability_scope.h"
+#include "ruvia/failure_report.h"
 #include "ruvia/lane_lease.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/server_observation.h"
@@ -251,9 +254,8 @@ task<bool> redis_pool::execute_watched_transaction(
     request_io_metrics* io_metrics) {
     scoped_request_io_timer timer(io_metrics, "redis");
     const operation_deadline operation_timeout_value(options.timeout_);
-    const auto base_ticks = static_cast<std::uint64_t>(watch_options.retry_delay_.value().count());
-    const auto default_max_ticks = static_cast<std::uint64_t>(saturating_duration_cast(std::chrono::milliseconds(200)).count());
-    const auto max_ticks = (std::max)(base_ticks, default_max_ticks);
+    const auto base = watch_options.retry_delay_.value();
+    const auto maximum = (std::max)(base, saturating_duration_cast(std::chrono::milliseconds(200)));
 
     for (std::uint32_t attempt = 0;; ++attempt) {
         if (options.stop_token_.stop_requested()) {
@@ -349,8 +351,10 @@ task<bool> redis_pool::execute_watched_transaction(
                         const auto cleanup_deadline = operation_timeout_value.constrained_by(command_timeout_);
                         co_await unwatch(connection, slots_, slot, cleanup_deadline);
                         watch_active = false;
+                    } catch (const std::bad_alloc&) {
+                        report_unhandled_failure("cleaning up failed Redis WATCH", std::current_exception());
                     } catch (...) {
-                        connection_tainted = true;
+                        // WATCH is still active: discard the connection below.
                     }
                 }
                 if (watch_active || connection_tainted || !connection.reusable_idle()) {
@@ -373,32 +377,16 @@ task<bool> redis_pool::execute_watched_transaction(
         if (io_tasks_.stop_requested() || options.stop_token_.stop_requested()) {
             throw redis_error(backend_error_code::cancelled, "redis watched transaction retry cancelled");
         }
-        if (base_ticks > 0) {
-            std::uint64_t cap_ticks = max_ticks;
-            if (attempt < 62U) {
-                const std::uint64_t factor = std::uint64_t{1} << attempt;
-                if (base_ticks <= max_ticks / factor) {
-                    cap_ticks = (std::min)(max_ticks, base_ticks * factor);
-                }
+        const auto jitter = transaction_retry_jitter(base, maximum, attempt, this);
+        if (jitter > timeout_duration::duration_type::zero()) {
+            const auto remaining = operation_timeout_value.remaining();
+            if (remaining && *remaining <= jitter) {
+                throw redis_error(backend_error_code::timeout, "redis watched transaction timed out");
             }
-            auto seed = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
-                (static_cast<std::uint64_t>(attempt) * 0x9e3779b97f4a7c15ULL) ^
-                reinterpret_cast<std::uintptr_t>(this);
-            seed += 0x9e3779b97f4a7c15ULL;
-            seed = (seed ^ (seed >> 30)) * 0xbf58476d1ce4e5b9ULL;
-            seed = (seed ^ (seed >> 27)) * 0x94d049bb133111ebULL;
-            seed ^= (seed >> 31);
-            const auto jitter = timeout_duration::duration_type(static_cast<timeout_duration::duration_type::rep>(seed % (cap_ticks + 1ULL)));
-            if (jitter > timeout_duration::duration_type::zero()) {
-                const auto remaining = operation_timeout_value.remaining();
-                if (remaining && *remaining <= jitter) {
-                    throw redis_error(backend_error_code::timeout, "redis watched transaction timed out");
-                }
-                const linked_operation_options linked(options, io_tasks_.token());
-                const auto sleep_res = co_await sleep_for(slots_.worker(), jitter, linked.options().stop_token_);
-                if (sleep_res != sleep_status::elapsed) {
-                    throw redis_error(backend_error_code::cancelled, "redis watched transaction retry cancelled");
-                }
+            const linked_operation_options linked(options, io_tasks_.token());
+            const auto sleep_res = co_await sleep_for(slots_.worker(), jitter, linked.options().stop_token_);
+            if (sleep_res != sleep_status::elapsed) {
+                throw redis_error(backend_error_code::cancelled, "redis watched transaction retry cancelled");
             }
         }
     }

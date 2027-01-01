@@ -68,7 +68,6 @@ struct redis_pool::shared_slot_group final {
     std::size_t pending_{0};
     std::size_t sent_{0};
     std::size_t live_members_{0};
-    std::exception_ptr failure_{};
     worker_signal state_changed_;
     worker_signal writer_idle_;
     std::optional<pool_lease> lease_;
@@ -333,7 +332,6 @@ void redis_pool::join_shared_slot(shared_member& member, std::optional<pool_leas
     if (lease) {
         group.lease_.emplace(std::move(*lease));
         group.closing_ = false;
-        group.failure_ = nullptr;
         const bool already_connected = connections_[slot]->reusable_idle();
         group.connecting_ = !already_connected;
         group.write_scheduled_ = already_connected;
@@ -422,17 +420,14 @@ void redis_pool::abandon_shared_member(shared_member& member, client_abort_reaso
 void redis_pool::fail_shared_group(std::size_t slot, const std::exception_ptr& failure) noexcept {
     admission_.load_.remove(slot);
     auto& group = *shared_groups_[slot];
-    if (!group.closing_) {
-        group.closing_ = true;
-        group.failure_ = failure;
-    }
+    group.closing_ = true;
     connections_[slot]->close();
     for (std::size_t offset = 0; offset < group.pending_; ++offset) {
         const auto idx = (group.head_ + offset) % pipeline_depth;
         if (auto* member = std::exchange(group.records_[idx], nullptr)) {
             member->timer_.cancel();
             member->phase_ = shared_phase::settled;
-            member->failure_ = group.failure_;
+            member->failure_ = failure;
             member->settle(shared_event::failed);
         }
     }
@@ -613,7 +608,6 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
     group.pending_ = 0;
     group.sent_ = 0;
     group.live_members_ = 0;
-    group.failure_ = nullptr;
     group.connecting_ = false;
     group.closing_ = false;
 }

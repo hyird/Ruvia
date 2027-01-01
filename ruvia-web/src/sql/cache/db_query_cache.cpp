@@ -129,7 +129,7 @@ public:
         try {
             state_.index_fill_dependencies(*fill_);
         } catch (...) {
-            state_.fills_.erase(std::string_view(fill_->key_));
+            state_.unlist_fill(*fill_);
             throw;
         }
     }
@@ -262,35 +262,16 @@ void db_query_cache_state::check_wait(wait_status status, const async_event& don
 
 void db_query_cache_state::index_fill_dependencies(fill& listed) {
     const auto tag_offset = prefix_.size() + db_cache_generation_prefix.size();
-    std::size_t indexed_count = 0;
-    try {
-        for (const auto& gk : listed.gen_keys_) {
-            const auto tag = std::string_view(gk).substr(tag_offset);
-            if (tag == db_cache_global_generation_tag) {
-                ++indexed_count;
-                continue;
-            }
-            auto it = fills_by_tag_.find(tag);
-            if (it == fills_by_tag_.end()) {
-                it = fills_by_tag_.emplace(std::string(tag), std::vector<fill*>{}).first;
-            }
-            it->second.push_back(&listed);
-            ++indexed_count;
+    for (const auto& gk : listed.gen_keys_) {
+        const auto tag = std::string_view(gk).substr(tag_offset);
+        if (tag == db_cache_global_generation_tag) {
+            continue;
         }
-    } catch (...) {
-        for (std::size_t index = 0; index < indexed_count; ++index) {
-            const auto tag = std::string_view(listed.gen_keys_[index]).substr(tag_offset);
-            if (tag == db_cache_global_generation_tag) {
-                continue;
-            }
-            if (const auto it = fills_by_tag_.find(tag); it != fills_by_tag_.end()) {
-                std::erase(it->second, &listed);
-                if (it->second.empty()) {
-                    fills_by_tag_.erase(it);
-                }
-            }
+        auto it = fills_by_tag_.find(tag);
+        if (it == fills_by_tag_.end()) {
+            it = fills_by_tag_.emplace(std::string(tag), std::vector<fill*>{}).first;
         }
-        throw;
+        it->second.push_back(&listed);
     }
 }
 

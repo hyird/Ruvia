@@ -1,6 +1,5 @@
 #include "ruvia/db_executor.h"
 
-#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -16,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "data/transaction_retry.h"
 #include "sql/cache/db_query_cache.h"
 #include "sql/execution/db_pipeline.h"
 #include "sql/execution/db_pool.h"
@@ -384,8 +384,6 @@ task<void> db_executor::execute_in_transaction(
     function_ref<task<void>(db_transaction&)> callback,
     db_transaction_options tx_options) {
     const auto driver = executor.query_driver();
-    const auto base_ticks = static_cast<std::uint64_t>(tx_options.retry_base_delay_.value().count());
-    const auto max_ticks = static_cast<std::uint64_t>(tx_options.retry_max_delay_.value().count());
     std::optional<operation_deadline> overall_deadline;
     if (executor.options_.timeout_) {
         overall_deadline.emplace(executor.options_.timeout_->deadline_from(std::chrono::steady_clock::now()));
@@ -449,34 +447,18 @@ task<void> db_executor::execute_in_transaction(
         if (shutdown.stop_requested() || executor.options_.stop_token_.stop_requested() || executor.request_stop_.stop_requested()) {
             throw db_error(backend_error_code::cancelled, driver, "database transaction retry cancelled");
         }
-        std::uint64_t cap_ticks = max_ticks;
-        if (attempt < 62U) {
-            const std::uint64_t factor = std::uint64_t{1} << attempt;
-            if (base_ticks <= max_ticks / factor) {
-                cap_ticks = (std::min)(max_ticks, base_ticks * factor);
+        const auto jitter = detail::transaction_retry_jitter(tx_options.retry_base_delay_.value(), tx_options.retry_max_delay_.value(), attempt, &executor);
+        if (jitter > timeout_duration::duration_type::zero()) {
+            if (overall_deadline) {
+                const auto remaining = overall_deadline->remaining();
+                if (!remaining || *remaining <= jitter) {
+                    throw db_error(backend_error_code::timeout, driver, "database transaction timed out");
+                }
             }
-        }
-        if (cap_ticks > 0) {
-            auto seed = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
-                (static_cast<std::uint64_t>(attempt) * 0x9e3779b97f4a7c15ULL) ^
-                reinterpret_cast<std::uintptr_t>(&executor);
-            seed += 0x9e3779b97f4a7c15ULL;
-            seed = (seed ^ (seed >> 30)) * 0xbf58476d1ce4e5b9ULL;
-            seed = (seed ^ (seed >> 27)) * 0x94d049bb133111ebULL;
-            seed ^= (seed >> 31);
-            const auto jitter = timeout_duration::duration_type(static_cast<timeout_duration::duration_type::rep>(seed % (cap_ticks + 1ULL)));
-            if (jitter > timeout_duration::duration_type::zero()) {
-                if (overall_deadline) {
-                    const auto remaining = overall_deadline->remaining();
-                    if (!remaining || *remaining <= jitter) {
-                        throw db_error(backend_error_code::timeout, driver, "database transaction timed out");
-                    }
-                }
-                const linked_operation_options linked(executor.options_, executor.request_stop_, shutdown);
-                const auto sleep_res = co_await sleep_for(executor.worker(), jitter, linked.options().stop_token_);
-                if (sleep_res != sleep_status::elapsed) {
-                    throw db_error(backend_error_code::cancelled, driver, "database transaction retry cancelled");
-                }
+            const linked_operation_options linked(executor.options_, executor.request_stop_, shutdown);
+            const auto sleep_res = co_await sleep_for(executor.worker(), jitter, linked.options().stop_token_);
+            if (sleep_res != sleep_status::elapsed) {
+                throw db_error(backend_error_code::cancelled, driver, "database transaction retry cancelled");
             }
         }
     }

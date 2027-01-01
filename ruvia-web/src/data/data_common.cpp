@@ -8,6 +8,8 @@
 #include <string_view>
 #include <system_error>
 
+#include "data/transaction_retry.h"
+
 namespace ruvia {
 
 std::error_code make_error_code(backend_error_code code) noexcept {
@@ -50,6 +52,25 @@ std::error_code make_error_code(backend_error_code code) noexcept {
 }
 
 namespace detail {
+
+timeout_duration::duration_type transaction_retry_jitter(timeout_duration::duration_type base, timeout_duration::duration_type maximum, std::uint32_t attempt, const void* owner) noexcept {
+    using duration = timeout_duration::duration_type;
+    if (base == duration::zero()) {
+        return duration::zero();
+    }
+    const auto ticks = static_cast<std::uint64_t>(base.count());
+    const auto limit = static_cast<std::uint64_t>(maximum.count());
+    // Saturate before shifting, even for retries beyond the tick width.
+    const auto cap = attempt < 64 && ticks <= (limit >> attempt) ? ticks << attempt : limit;
+    auto seed = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^
+        (static_cast<std::uint64_t>(attempt) * 0x9e3779b97f4a7c15ULL) ^
+        reinterpret_cast<std::uintptr_t>(owner);
+    seed += 0x9e3779b97f4a7c15ULL;
+    seed = (seed ^ (seed >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    seed = (seed ^ (seed >> 27)) * 0x94d049bb133111ebULL;
+    seed ^= (seed >> 31);
+    return duration(static_cast<duration::rep>(seed % (cap + 1)));
+}
 
 std::optional<civil_date> try_parse_db_calendar_date(std::string_view text, std::size_t year_size, bool before_common_era) noexcept {
     if (text.size() < year_size + 6 || text[year_size] != '-' || text[year_size + 3] != '-') {

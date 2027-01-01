@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -22,7 +23,6 @@
 #include "ruvia/db_stream_result.h"
 #include "ruvia/db_transaction.h"
 #include "ruvia/decimal_text.h"
-#include "ruvia/failure_report.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
@@ -926,6 +926,8 @@ public:
             try {
                 pool_.leases_.throw_if_aborted(index);
                 (void)co_await driver_type::execute(pool_, index, "ROLLBACK", {}, timeout_.constrained_by(pool_.config_.command_timeout_), pool_.config_.statement_policy_);
+            } catch (const std::bad_alloc&) {
+                throw;
             } catch (...) {
                 // Keep the original failure and let the lease disconnect.
                 co_return;
@@ -959,6 +961,8 @@ public:
             if (open.has_value()) {
                 pool_.leave_lease_operation(index);
             }
+        } catch (const std::bad_alloc&) {
+            throw;
         } catch (...) {
             // The original error survives a failed probe. A known outcome
             // followed by lease expiry is instead a transaction timeout.
@@ -1061,13 +1065,9 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
         operation.deliver();
         co_return std::move(*result);
     }
-    try {
-        std::string().swap(sql);
-        std::vector<db_value>().swap(params);
-        co_await operation.recover(failure);
-    } catch (...) {
-        report_unhandled_failure("recovering failed transaction statement", std::current_exception());
-    }
+    std::string().swap(sql);
+    std::vector<db_value>().swap(params);
+    co_await operation.recover(failure);
     std::rethrow_exception(failure);
 }
 
@@ -1114,11 +1114,7 @@ task<std::vector<db_pipeline_result>> db_pool<driver_type>::execute_pipeline_on_
         operation.deliver();
         co_return results;
     }
-    try {
-        co_await operation.recover(failure);
-    } catch (...) {
-        report_unhandled_failure("recovering failed transaction pipeline", std::current_exception());
-    }
+    co_await operation.recover(failure);
     std::rethrow_exception(failure);
 }
 
@@ -1181,11 +1177,7 @@ task<void> db_pool<driver_type>::finish_transaction(db_connection_lease& connect
         failure = std::current_exception();
     }
     if (failure != nullptr) {
-        try {
-            co_await operation.recover(failure);
-        } catch (...) {
-            // Failure to start recovery also leaves the lease unclean.
-        }
+        co_await operation.recover(failure);
         std::rethrow_exception(failure);
     }
     operation.release();
