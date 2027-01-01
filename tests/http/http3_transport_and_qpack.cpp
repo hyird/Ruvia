@@ -2298,6 +2298,34 @@ TEST(Ruvia, http3_priority_updates_stop_when_the_response_half_closes_during_upl
     }
 }
 
+TEST(Ruvia, http3_blocked_response_stays_blocked_across_headers_and_priority_updates) {
+    for (const bool block_before_head : {false, true}) {
+        http3_peers peers({}, {.settings_ = {.qpack_max_dtable_capacity_ = 0}});
+        http3_event_log server, client;
+        ASSERT_TRUE(peers.send_request(0, get_request_head, true, server));
+        ASSERT_TRUE(peers.send_request(4, get_request_head, true, server));
+        if (block_before_head) {
+            ASSERT_EQ(peers.server_.block_stream(0), ruvia::http3_transport_status::accepted);
+        }
+        ASSERT_TRUE(submit_no_content_response(peers.server_, 0).has_value());
+        if (!block_before_head) {
+            ASSERT_EQ(peers.server_.block_stream(0), ruvia::http3_transport_status::accepted);
+            ASSERT_EQ(peers.client_.submit_priority_update(0, {.urgency_ = 0}), ruvia::http_submit_status::accepted);
+            ASSERT_TRUE(peers.to_server(server));
+        }
+        ASSERT_TRUE(submit_no_content_response(peers.server_, 4).has_value());
+        ASSERT_TRUE(peers.to_client(client));
+        EXPECT_TRUE(client.ended(4));
+        EXPECT_FALSE(client.names_message(0));
+        EXPECT_FALSE(peers.server_.output_flushed(0));
+
+        ASSERT_EQ(peers.server_.unblock_stream(0), ruvia::http3_transport_status::accepted);
+        ASSERT_TRUE(peers.to_client(client));
+        EXPECT_TRUE(client.ended(0));
+        EXPECT_TRUE(peers.server_.output_flushed(0));
+    }
+}
+
 TEST(Ruvia, http3_priority_updates_reschedule_queued_response_data) {
     struct sched_case final {
         ruvia::http_priority_fields update_;

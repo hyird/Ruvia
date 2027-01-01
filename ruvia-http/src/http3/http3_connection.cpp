@@ -533,14 +533,32 @@ http3_transport_result http3_connection::peek_output(std::size_t max_bytes, http
     std::array<nghttp3_vec, 16> vectors;
     std::int64_t stream_id = -1;
     int fin = 0;
-    const auto result = nghttp3_conn_writev_stream(impl_->connection_.get(), &stream_id, &fin, vectors.data(), vectors.size());
-    impl_->rethrow_callback_error();
-    if (result < 0) {
-        impl_->throw_if_no_memory(static_cast<int>(result));
-        return impl_->fail(static_cast<int>(result));
-    }
-    if (stream_id == -1) {
-        return {.status_ = http3_transport_status::would_block};
+    nghttp3_ssize result;
+    for (;;) {
+        result = nghttp3_conn_writev_stream(impl_->connection_.get(), &stream_id, &fin, vectors.data(), vectors.size());
+        impl_->rethrow_callback_error();
+        if (result < 0) {
+            impl_->throw_if_no_memory(static_cast<int>(result));
+            return impl_->fail(static_cast<int>(result));
+        }
+        if (stream_id == -1) {
+            return {.status_ = http3_transport_status::would_block};
+        }
+        if ((stream_id & 2) != 0) {
+            break;
+        }
+        // Queuing HEADERS or changing priority can reschedule a blocked
+        // request in nghttp3. Neither grants QUIC credit. Remove that stream
+        // from the scheduler and let other streams make progress.
+        auto& stream = *impl_->find_stream(stream_id);
+        const bool blocked = stream.write_phase_ == impl::write_phase::blocked || stream.write_phase_ == impl::write_phase::fin_blocked;
+        if (fin && result == 0) {
+            impl_->set_write_phase(stream, blocked ? impl::write_phase::fin_blocked : impl::write_phase::fin_ready);
+        }
+        if (!blocked) {
+            break;
+        }
+        nghttp3_conn_block_stream(impl_->connection_.get(), stream_id);
     }
 
     std::size_t offered = 0;
@@ -565,10 +583,6 @@ http3_transport_result http3_connection::peek_output(std::size_t max_bytes, http
         impl_->settings_output_.offer(output);
     }
     impl_->output_offer_.emplace(stream_id, offered, output.fin_ ? impl::output_kind::native_fin : impl::output_kind::native);
-    if (output.fin_ && offered == 0) {
-        auto& stream = *impl_->find_stream(stream_id);
-        impl_->set_write_phase(stream, stream.write_phase_ == impl::write_phase::blocked ? impl::write_phase::fin_blocked : impl::write_phase::fin_ready);
-    }
     return {};
 }
 
