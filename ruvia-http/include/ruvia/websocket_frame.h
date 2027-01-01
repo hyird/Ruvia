@@ -32,8 +32,13 @@ struct websocket_close_code_policy final {
     static constexpr const char* invalid_value_message = "invalid WebSocket Close status code";
 
     template <standard_integer integer_type>
+    [[nodiscard]] static constexpr bool intersects(integer_type low, integer_type high) noexcept {
+        return (std::cmp_less_equal(low, 1003) && std::cmp_greater_equal(high, 1000)) || (std::cmp_less_equal(low, 1014) && std::cmp_greater_equal(high, 1007)) || (std::cmp_less_equal(low, 4999) && std::cmp_greater_equal(high, 3000));
+    }
+
+    template <standard_integer integer_type>
     [[nodiscard]] static constexpr bool is_valid_value(integer_type value) noexcept {
-        return (std::cmp_greater_equal(value, 1000) && std::cmp_less_equal(value, 1003)) || (std::cmp_greater_equal(value, 1007) && std::cmp_less_equal(value, 1014)) || (std::cmp_greater_equal(value, 3000) && std::cmp_less_equal(value, 4999));
+        return intersects(value, value);
     }
 };
 }  // namespace detail

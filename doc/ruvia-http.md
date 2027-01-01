@@ -11507,7 +11507,7 @@ inline void consume_websocket_read_frame(http_io_buffer& buffer, std::size_t& pe
 | `consume_websocket_read_frame(buffer, pending_consume)` | 消费上一帧占用的 `pending_consume` 前缀字节并清零 `pending_consume`；`buffer` 排空后按 `websocket_retained_buffer_bytes`（16 KiB）收缩容量 |
 | `websocket_try_read_frame(buffer, pending_consume, message_limit, options)` | 先调用 `consume_websocket_read_frame` 释放上一帧，再单遍校验帧头、控制帧 125 字节上限、数据帧 `message_limit`、Close 载荷并原地解掩码。非法 opcode、保留位、控制帧分片及续帧顺序在首字节即可报告 `protocol_error`；控制帧使用 126/127 长度标记或 Close 长度为 1 时在第二字节判错。Close 载荷的前两字节到齐即可报告非法状态码，不等待可选的原因文本。载荷长度须用最短编码（RFC 6455 §5.2）；64 位长度的高六字节全零时不再等待低两字节。成功时将整帧线上字节数写入 `pending_consume`（等于 `consumed_bytes()`），返回的 `websocket_frame_view` 借用 `buffer` 直到下一次调用或 `consume_websocket_read_frame()` |
 
-Close 原因文本的 UTF-8 前缀一旦无法在声明的帧长内补全，即使帧未收齐也立即返回 `invalid_payload_data`。未消费的帧保留线上字节（包括掩码）。调用方应终止连接，不能跳过错误继续通信。
+Close 状态码的高字节若已排除全部合法取值，立即返回 `protocol_error`，不等待低字节。原因文本的 UTF-8 前缀一旦无法在声明的帧长内补全，即使帧未收齐也立即返回 `invalid_payload_data`。未消费的帧保留线上字节（包括掩码）。调用方应终止连接，不能跳过错误继续通信。
 
 ### 13.7 `"ruvia/websocket_handshake_common.h"`
 

@@ -828,6 +828,29 @@ TEST(Ruvia, ws_control_header_rejects_fragmentation_and_one_byte_close) {
     }
 }
 
+TEST(Ruvia, ws_close_rejects_only_impossible_status_prefixes_before_the_low_octet) {
+    for (const auto wire : {"\x88\x02\x02"sv, "\x88\x02\x04"sv, "\x88\x02\x0a"sv, "\x88\x02\x14"sv, "\x88\x82\x01\x00\x00\x00\x03"sv}) {
+        peer_pair p;
+        auto& receiver = p.resp(wire.size() == 7);
+        feed_ok(receiver, wire);
+        expect_error(receiver, 1002, websocket_termination::protocol_error);
+    }
+
+    // Mask ff turns the otherwise impossible f4 into 0b (3000).
+    websocket_protocol server;
+    feed_ok(server, "\x88\x82\xff\x00\x00\x00\xf4"sv);
+    ASSERT_FALSE(server.next_event());
+    EXPECT_EQ(server.needed_input_bytes(), 1U);
+    feed_ok(server, "\xb8"sv);
+    expect_close(server, websocket_close_code(3000));
+
+    peer_pair p;
+    feed_ok(p.cli_, "\x88\x02\x13"sv);
+    ASSERT_FALSE(p.cli_.next_event());
+    feed_ok(p.cli_, "\x87"sv);
+    expect_close(p.cli_, websocket_close_code(4999));
+}
+
 TEST(Ruvia, ws_close_status_is_checked_before_waiting_for_the_reason) {
     for (const bool masked : {false, true}) {
         peer_pair p;

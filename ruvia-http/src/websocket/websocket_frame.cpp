@@ -192,6 +192,15 @@ websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer, std
     const auto missing = available < total_frame_bytes ? total_frame_bytes - available : 0;
     const bool close = frame_start->kind() == websocket_frame_kind::close;
     if (missing != 0 && (!close || available < payload_offset + 2)) {
+        if (close && available == payload_offset + 1) {
+            // The first network-order octet bounds every possible status.
+            // Inspect it without modifying a partially received masked frame.
+            const auto first = raw[payload_offset] ^ (masked ? raw[header_size] : std::byte{});
+            const auto low = std::to_integer<unsigned>(first) << 8;
+            if (!detail::websocket_close_code_policy::intersects(low, low + 255U)) {
+                return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
+            }
+        }
         return {0, websocket_frame_need_input(missing)};
     }
     const auto payload_size = static_cast<std::size_t>(length);
