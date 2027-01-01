@@ -30,13 +30,6 @@
 namespace ruvia::detail {
 namespace {
 
-[[nodiscard]] const worker_ref& require_redis_worker(const worker_ref& worker_value) {
-    if (!worker_value.valid()) {
-        throw std::invalid_argument("redis pool requires a valid worker");
-    }
-    return worker_value;
-}
-
 [[nodiscard]] std::string_view command_wire_view(const redis_request_wire& wire) noexcept {
     if (const auto* owned = std::get_if<std::string>(&wire)) {
         return *owned;
@@ -104,7 +97,7 @@ redis_pool::shared_member::~shared_member() {
 
 void redis_pool::shared_member::join() noexcept {
     try {
-        pool_.join_shared_slot(*this);
+        pool_.join_shared_slot(*this, std::nullopt);
     } catch (...) {
         failure_ = std::current_exception();
         phase_ = shared_phase::settled;
@@ -136,11 +129,11 @@ void redis_pool::shared_member::arm_command_timer() {
     }
 }
 
-redis_pool::redis_pool(asio::io_context& io_context, const redis_config_storage& config, asio::ssl::context& tls_context, std::optional<timeout_duration> command_timeout, std::size_t pool_size, const worker_ref& worker_value, bool allow_sharing) :
+redis_pool::redis_pool(asio::io_context& io_context, const redis_config_storage& config, asio::ssl::context& tls_context, std::optional<timeout_duration> command_timeout, std::size_t pool_size, worker_ref worker_value, bool allow_sharing) :
     config_(config),
     command_timeout_(command_timeout),
     allow_sharing_(allow_sharing),
-    slots_(*this, pool_size, require_redis_worker(worker_value)),
+    slots_(*this, pool_size, std::move(worker_value)),
     admission_(slots_, allow_sharing),
     io_tasks_(slots_.worker()) {
     connections_.reserve(pool_size);
@@ -224,19 +217,8 @@ task<void> redis_pool::join() {
     co_await io_tasks_.join();
 }
 
-void redis_pool::slot_policy::throw_acquire_failure(const redis_pool&, wait_status status) {
-    switch (status) {
-        case wait_status::timed_out:
-            throw redis_error(backend_error_code::timeout, "redis connection pool acquire timed out");
-        case wait_status::cancelled:
-            throw redis_error(backend_error_code::cancelled, "redis operation cancelled");
-        case wait_status::closed:
-        case wait_status::worker_stopping:
-            throw redis_error(backend_error_code::closing, "redis pool is closing");
-        case wait_status::value:
-            break;
-    }
-    std::terminate();
+void redis_pool::slot_policy::throw_acquire_timeout(const redis_pool&) {
+    throw redis_error(backend_error_code::timeout, "redis connection pool acquire timed out");
 }
 
 void redis_pool::slot_policy::throw_aborted(const redis_pool&, pool_slot_abort_reason reason) {
@@ -340,7 +322,7 @@ void redis_pool::sync_shared_slot_load(std::size_t slot) noexcept {
     admission_.load_.update(slot, group.joinable(), group.pending_);
 }
 
-void redis_pool::join_shared_slot(shared_member& member) {
+void redis_pool::join_shared_slot(shared_member& member, std::optional<pool_lease> lease) {
     const auto slot = member.slot_;
     auto& group = *shared_groups_[slot];
     const auto idx = (group.head_ + group.pending_) % pipeline_depth;
@@ -357,9 +339,8 @@ void redis_pool::join_shared_slot(shared_member& member) {
     member.record_index_ = idx;
     member.phase_ = shared_phase::in_flight;
 
-    if (member.lease_) {
-        group.lease_.emplace(std::move(*member.lease_));
-        member.lease_.reset();
+    if (lease) {
+        group.lease_.emplace(std::move(*lease));
         group.closing_ = false;
         group.failure_ = nullptr;
         const bool already_connected = connections_[slot]->reusable_idle();
@@ -377,7 +358,6 @@ void redis_pool::join_shared_slot(shared_member& member) {
             admission_.load_.remove(slot);
             http_clear_string_retaining_small(group.staging_buffer_, 0);
             member.phase_ = shared_phase::admitting;
-            member.lease_.emplace(std::move(*group.lease_));
             group.lease_.reset();
             throw;
         }
@@ -613,32 +593,21 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
 
 task<void> redis_pool::execute_shared_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, stop_token stop_token_value, retained_io_token retained_io) {
     shared_member member(*this, std::move(wire), target, operation_timeout_value, std::move(stop_token_value));
-    member.admit(operation_timeout_value.constrained_by(config_.acquire_timeout_), retained_io);
-    auto outcome = co_await shared_member::wait{member};
-    if (outcome == shared_event::leased) {
-        // A lease is committed before resumption. A stop in that gap must
-        // return it without sending the command or starting a reader.
-        if (slots_.closing() || member.stopped()) {
-            slot_policy::throw_acquire_failure(*this, slots_.closing() ? wait_status::closed : wait_status::cancelled);
-        }
-        join_shared_slot(member);
+    if (auto lease = co_await member.admit(operation_timeout_value.constrained_by(config_.acquire_timeout_), retained_io)) {
+        join_shared_slot(member, std::move(lease));
         admission_.dispatch();
-        outcome = co_await shared_member::wait{member};
     }
-    switch (outcome) {
+    switch (co_await shared_member::wait{member}) {
         case shared_event::completed:
             co_return;
         case shared_event::failed:
             std::rethrow_exception(member.failure_);
-        case shared_event::acquire_timed_out:
-            slot_policy::throw_acquire_failure(*this, wait_status::timed_out);
         case shared_event::command_timed_out:
             throw redis_error(backend_error_code::timeout, "redis command timed out");
         case shared_event::cancelled:
             throw redis_error(backend_error_code::cancelled, "redis operation cancelled");
         case shared_event::closing:
             throw redis_error(backend_error_code::closing, "redis pool is closing");
-        case shared_event::leased:
         case shared_event::none:
             std::terminate();
     }

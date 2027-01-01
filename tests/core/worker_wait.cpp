@@ -40,6 +40,16 @@
 
 namespace ruvia::test::worker_wait_tests {
 
+template <typename scheduler_type>
+concept accepts_slot_return = requires(scheduler_type& scheduler, std::size_t slot) { scheduler.release(slot); };
+
+template <typename lease_type>
+concept detachable_slot = requires(lease_type& lease) { lease.detach_slot(); };
+
+static_assert(!std::default_initializable<pool_lease>);
+static_assert(!accepts_slot_return<pool_lease_scheduler>);
+static_assert(!detachable_slot<pool_lease>);
+
 struct counting_observer final {
     void worker_stopping() noexcept {
         ++stopping_;

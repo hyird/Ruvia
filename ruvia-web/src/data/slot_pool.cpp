@@ -1,16 +1,21 @@
 #include "data/slot_pool.h"
 
 #include <cstddef>
+#include <exception>
 #include <memory>
 #include <stdexcept>
 #include <utility>
 
 #include "ruvia/function_ref.h"
 #include "ruvia/stop_token.h"
+#include "ruvia/wait_result.h"
 #include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_ref.h"
 
 namespace ruvia::detail {
+namespace {
+constexpr std::size_t max_slot_count = 65'536;
+}
 
 slot_pool::slot_pool(void* owner, std::size_t slot_count, worker_ref worker, const operations_type& ops) :
     owner_(owner),
@@ -24,8 +29,32 @@ pool_lease slot_pool::acquire_awaiter::await_resume() {
     if (result.has_value()) {
         return std::move(result).take_value();
     }
-    pool_.ops_.throw_acquire_failure_(pool_.owner_, result.status());
-    throw std::logic_error("slot pool policy returned from throw_acquire_failure");
+    pool_.throw_acquire_failure(result.status());
+}
+
+void slot_pool::throw_acquire_failure(wait_status status) const {
+    switch (status) {
+        case wait_status::timed_out:
+            ops_.throw_acquire_timeout_(owner_);
+            throw std::logic_error("slot pool policy returned from throw_acquire_timeout");
+        case wait_status::cancelled:
+            throw_aborted(pool_slot_abort_reason::cancelled);
+        case wait_status::closed:
+        case wait_status::worker_stopping:
+            throw_aborted(pool_slot_abort_reason::closing);
+        case wait_status::value:
+            break;
+    }
+    std::terminate();
+}
+
+void slot_pool::require_active(bool stop_requested) const {
+    if (closing()) {
+        throw_aborted(pool_slot_abort_reason::closing);
+    }
+    if (stop_requested) {
+        throw_aborted(pool_slot_abort_reason::cancelled);
+    }
 }
 
 slot_pool::cancellation_guard::cancellation_guard(slot_pool& pool, std::size_t slot, const stop_token& stop) :

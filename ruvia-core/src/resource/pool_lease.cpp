@@ -51,14 +51,6 @@ void pool_lease::release() noexcept {
     }
 }
 
-std::size_t pool_lease::detach_slot() {
-    if (!valid()) {
-        throw std::logic_error("pool lease is no longer active");
-    }
-    owner_ = nullptr;
-    return slot_;
-}
-
 struct pool_lease_scheduler::waiter_state_type final {
     explicit waiter_state_type(const worker_ref& worker) :
         stopping_(detail::wait_shutdown_token(worker)) {}
@@ -137,7 +129,7 @@ struct pool_lease_scheduler::waiter_state_type final {
         }
         while (auto* waiter = ready.front()) {
             (void)ready.remove(*waiter);
-            waiter->ops_->resolve_(*waiter, wait_result<pool_lease>::from_status(status));
+            waiter->deliver(wait_result<pool_lease>::from_status(status));
         }
     }
 
@@ -257,6 +249,14 @@ void detail::pool_lease_waiter::retire() noexcept {
     unlink();
 }
 
+void detail::pool_lease_waiter::deliver(wait_result<pool_lease> result) noexcept {
+    if (shared_) {
+        shared_->resolve_(*this, std::move(result));
+    } else {
+        static_cast<pool_lease_acquire_operation&>(*this).resolve(std::move(result));
+    }
+}
+
 void detail::pool_lease_waiter::finish(wait_result<pool_lease> result) noexcept {
     unlink();
     // A request with an active phase retains its single stop subscription
@@ -265,20 +265,20 @@ void detail::pool_lease_waiter::finish(wait_result<pool_lease> result) noexcept 
     if (!active_) {
         cancellation_.reset();
     }
-    ops_->resolve_(*this, std::move(result));
+    deliver(std::move(result));
 }
 
 bool detail::pool_lease_waiter::try_share() noexcept {
     if (!can_share()) {
         return false;
     }
-    const auto slot = ops_->available_(*this);
+    const auto slot = shared_->available_(*this);
     if (!slot) {
         return false;
     }
     unlink();
     active_ = true;
-    ops_->share_(*this, *slot);
+    shared_->share_(*this, *slot);
     return true;
 }
 
@@ -292,7 +292,7 @@ void detail::pool_lease_waiter::interrupt(wait_status status) noexcept {
 
 void detail::pool_lease_waiter::cancel() noexcept {
     if (active_) {
-        ops_->cancel_active_(*this);
+        shared_->cancel_active_(*this);
     } else {
         interrupt(wait_status::cancelled);
     }
@@ -384,14 +384,14 @@ void pool_lease_acquire_operation::run_completion(worker_completion_node* node) 
 
 pool_lease_acquire_operation::pool_lease_acquire_operation(pool_lease_scheduler& owner_value, operation_options options) noexcept :
     worker_completion_node{nullptr, &run_completion},
-    pool_lease_waiter(std::in_place_type<pool_lease_acquire_operation>, &owner_value, std::move(options.stop_token_)),
+    pool_lease_waiter(&owner_value, std::move(options.stop_token_)),
     timeout_(options.timeout_) {
     owner_->reserved_acquires_.fetch_add(1, std::memory_order_relaxed);
 }
 
 pool_lease_acquire_operation::pool_lease_acquire_operation(pool_lease_acquire_operation&& other) noexcept :
     worker_completion_node{nullptr, &run_completion},
-    pool_lease_waiter(std::in_place_type<pool_lease_acquire_operation>, std::exchange(other.owner_, nullptr), std::move(other.stop_)),
+    pool_lease_waiter(std::exchange(other.owner_, nullptr), std::move(other.stop_)),
     wait_(std::move(other.wait_)),
     timeout_(other.timeout_),
     on_leave_(std::exchange(other.on_leave_, nullptr)) {}

@@ -319,13 +319,12 @@ public:
     using slot_type = db_slot<driver_type>;
 
     struct slot_policy final {
-        [[noreturn]] static void throw_acquire_failure(const db_pool& pool, wait_status status);
+        [[noreturn]] static void throw_acquire_timeout(const db_pool& pool);
         [[noreturn]] static void throw_aborted(const db_pool& pool, pool_slot_abort_reason reason);
         static void cancel_slot(db_pool& pool, std::size_t slot) noexcept;
     };
 
-    db_pool(asio::io_context& io_context, const worker_ref& worker_value, db_config_storage config);
-    db_pool(asio::io_context&, worker_ref&&, db_config_storage) = delete;
+    db_pool(asio::io_context& io_context, worker_ref worker_value, db_config_storage config);
     ~db_pool();
 
     db_pool(const db_pool&) = delete;
@@ -366,7 +365,7 @@ public:
     }
     const client_tls_config_storage& tls_storage() const&& = delete;
     [[nodiscard]] const worker_ref& worker() const noexcept {
-        return worker_;
+        return leases_.worker();
     }
     [[nodiscard]] slot_type& slot(std::size_t index) noexcept {
         return slots_[index];
@@ -385,9 +384,6 @@ public:
     }
     void throw_if_aborted(std::size_t index) const {
         leases_.throw_if_aborted(index);
-    }
-    void reset_abort(std::size_t index) noexcept {
-        leases_.reset_abort(index);
     }
     [[nodiscard]] typename driver_type::state_type& state() noexcept {
         return state_;
@@ -505,15 +501,14 @@ private:
     asio::io_context& io_context_;
     db_config_storage config_;
     client_tls_config_storage tls_storage_;
-    const worker_ref& worker_;
     std::uint64_t ddl_epoch_{0};
     stop_source shutdown_stop_{};
     bool joined_{false};
     bool tls_prepared_{false};
     bool tls_preparing_{false};
-    contiguous_slots slots_;
     slot_pool leases_;
-    // Declared after the lease pool, whose leases it borrows.
+    // Resolvers borrow the scheduler's worker; groups hold its leases.
+    contiguous_slots slots_;
     [[no_unique_address]] typename driver_type::state_type state_;
     task_group maintenance_scope_;
 };

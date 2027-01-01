@@ -2,7 +2,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <concepts>
 #include <coroutine>
 #include <cstddef>
 #include <memory>
@@ -23,7 +22,6 @@
 
 namespace ruvia {
 
-class pool_lease;
 class pool_lease_acquire_operation;
 class pool_lease_scheduler;
 
@@ -31,7 +29,6 @@ class pool_lease_scheduler;
 // scheduler must outlive the grant, which is retired on its bound worker.
 class pool_lease final {
 public:
-    pool_lease() noexcept = default;
     pool_lease(const pool_lease&) = delete;
     pool_lease& operator=(const pool_lease&) = delete;
     pool_lease(pool_lease&& other) noexcept;
@@ -41,12 +38,8 @@ public:
     [[nodiscard]] bool valid() const noexcept {
         return owner_ != nullptr;
     }
-    [[nodiscard]] explicit operator bool() const noexcept {
-        return valid();
-    }
     [[nodiscard]] std::size_t slot() const;
     void release() noexcept;
-    [[nodiscard]] std::size_t detach_slot();
 
 private:
     friend class pool_lease_scheduler;
@@ -54,8 +47,8 @@ private:
         owner_(&owner),
         slot_(slot) {}
 
-    pool_lease_scheduler* owner_{nullptr};
-    std::size_t slot_{0};
+    pool_lease_scheduler* owner_;
+    std::size_t slot_;
 };
 
 template <typename waiter_type>
@@ -78,10 +71,17 @@ public:
     static void dispatch(pool_lease_scheduler& scheduler) noexcept;
 
 protected:
-    template <typename waiter_type>
-    pool_lease_waiter(std::in_place_type_t<waiter_type>, pool_lease_scheduler* owner, stop_token stop) noexcept :
-        owner_(owner),
-        ops_(&operations<waiter_type>),
+    // Only shared waiters have a second, active phase after admission.
+    struct shared_operations final {
+        void (*resolve_)(pool_lease_waiter&, wait_result<pool_lease>) noexcept;
+        std::optional<std::size_t> (*available_)(const pool_lease_waiter&) noexcept;
+        void (*share_)(pool_lease_waiter&, std::size_t) noexcept;
+        void (*cancel_active_)(pool_lease_waiter&) noexcept;
+    };
+
+    pool_lease_waiter(pool_lease_scheduler& owner, stop_token stop, const shared_operations& ops) noexcept :
+        owner_(&owner),
+        shared_(&ops),
         stop_(std::move(stop)) {}
     ~pool_lease_waiter() = default;
 
@@ -98,39 +98,16 @@ protected:
     std::optional<std::chrono::steady_clock::time_point> deadline_;
 
 private:
-    struct operations_type final {
-        void (*resolve_)(pool_lease_waiter&, wait_result<pool_lease>) noexcept;
-        std::optional<std::size_t> (*available_)(const pool_lease_waiter&) noexcept;
-        void (*share_)(pool_lease_waiter&, std::size_t) noexcept;
-        void (*cancel_active_)(pool_lease_waiter&) noexcept;
-    };
-
-    template <typename waiter_type>
-    static consteval operations_type make_operations() {
-        operations_type ops{};
-        ops.resolve_ = [](pool_lease_waiter& node, wait_result<pool_lease> result) noexcept {
-            static_cast<waiter_type&>(node).resolve(std::move(result));
-        };
-        if constexpr (!std::same_as<waiter_type, pool_lease_acquire_operation>) {
-            ops.available_ = [](const pool_lease_waiter& node) noexcept {
-                return static_cast<const waiter_type&>(node).available_slot();
-            };
-            ops.share_ = [](pool_lease_waiter& node, std::size_t slot) noexcept {
-                static_cast<waiter_type&>(node).share(slot);
-            };
-            ops.cancel_active_ = [](pool_lease_waiter& node) noexcept {
-                static_cast<waiter_type&>(node).cancel_active();
-            };
-        }
-        return ops;
-    }
-
-    template <typename waiter_type>
-    static constexpr operations_type operations = make_operations<waiter_type>();
+    // Only pool_lease_acquire_operation can select exclusive delivery.
+    pool_lease_waiter(pool_lease_scheduler* owner, stop_token stop) noexcept :
+        owner_(owner),
+        shared_(nullptr),
+        stop_(std::move(stop)) {}
 
     [[nodiscard]] bool can_share() const noexcept {
-        return ops_->available_ != nullptr;
+        return shared_ != nullptr;
     }
+    void deliver(wait_result<pool_lease> result) noexcept;
     [[nodiscard]] bool expired() const noexcept;
     [[nodiscard]] bool try_complete() noexcept;
     [[nodiscard]] bool try_share() noexcept;
@@ -140,7 +117,7 @@ private:
     void cancel() noexcept;
     void interrupt(wait_status status) noexcept;
 
-    const operations_type* ops_;
+    const shared_operations* shared_;
     pool_lease_waiter* previous_{nullptr};
     pool_lease_waiter* next_{nullptr};
     bool queued_{false};
@@ -175,7 +152,6 @@ public:
     pool_lease_acquire_operation acquire(operation_options = {}) && = delete;
     [[nodiscard]] std::optional<pool_lease> try_acquire() & RUVIA_LIFETIMEBOUND;
     std::optional<pool_lease> try_acquire() && = delete;
-    void release(std::size_t slot) noexcept;
     [[nodiscard]] bool close() noexcept;
     [[nodiscard]] bool closed() const noexcept;
     [[nodiscard]] std::size_t leased_count() const noexcept {
@@ -194,6 +170,7 @@ private:
         return slot == 0 ? first_link_ : remaining_links_[slot - 1];
     }
     [[nodiscard]] std::optional<pool_lease> take_free_slot() noexcept;
+    void release(std::size_t slot) noexcept;
     void prepare_waiters();
 
     worker_ref worker_;

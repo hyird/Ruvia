@@ -25,11 +25,9 @@ enum class pool_slot_abort_reason : std::uint8_t {
 // timers; neither a deadline nor a driver handle belongs to a lease.
 class slot_pool final {
 public:
-    static constexpr std::size_t max_slot_count = 65'536;
-
     template <typename owner_type>
     slot_pool(owner_type& owner RUVIA_LIFETIMEBOUND, std::size_t slot_count, worker_ref worker) :
-        slot_pool(std::addressof(owner), slot_count, std::move(worker), operations<owner_type>) {}
+        slot_pool(std::addressof(owner), slot_count, std::move(worker), owner_binding<owner_type>::operations) {}
 
     slot_pool(const slot_pool&) = delete;
     slot_pool& operator=(const slot_pool&) = delete;
@@ -82,31 +80,35 @@ public:
     void reset_abort(std::size_t slot) noexcept;
     [[nodiscard]] bool aborted(std::size_t slot) const noexcept;
     void throw_if_aborted(std::size_t slot) const;
-    [[noreturn]] void throw_aborted(pool_slot_abort_reason reason) const;
+    void require_active(bool stop_requested) const;
 
 private:
     template <typename, typename, std::size_t>
     friend class pipeline_admission;
 
     struct operations_type final {
-        void (*throw_acquire_failure_)(const void*, wait_status);
+        void (*throw_acquire_timeout_)(const void*);
         void (*throw_aborted_)(const void*, pool_slot_abort_reason);
         void (*cancel_slot_)(void*, std::size_t) noexcept;
     };
     template <typename owner_type>
-    static constexpr operations_type operations{
-        [](const void* owner, wait_status status) {
-        owner_type::slot_policy::throw_acquire_failure(*static_cast<const owner_type*>(owner), status);
-    },
-        [](const void* owner, pool_slot_abort_reason reason) {
-        owner_type::slot_policy::throw_aborted(*static_cast<const owner_type*>(owner), reason);
-    },
-        [](void* owner, std::size_t slot) noexcept {
-        owner_type::slot_policy::cancel_slot(*static_cast<owner_type*>(owner), slot);
-    }
+    struct owner_binding final {
+        static void throw_acquire_timeout(const void* owner) {
+            owner_type::slot_policy::throw_acquire_timeout(*static_cast<const owner_type*>(owner));
+        }
+        static void throw_aborted(const void* owner, pool_slot_abort_reason reason) {
+            owner_type::slot_policy::throw_aborted(*static_cast<const owner_type*>(owner), reason);
+        }
+        static void cancel_slot(void* owner, std::size_t slot) noexcept {
+            owner_type::slot_policy::cancel_slot(*static_cast<owner_type*>(owner), slot);
+        }
+
+        static constexpr operations_type operations{&throw_acquire_timeout, &throw_aborted, &cancel_slot};
     };
 
     slot_pool(void* owner, std::size_t slot_count, worker_ref worker, const operations_type& ops);
+    [[noreturn]] void throw_acquire_failure(wait_status status) const;
+    [[noreturn]] void throw_aborted(pool_slot_abort_reason reason) const;
 
     void* owner_;
     const operations_type& ops_;

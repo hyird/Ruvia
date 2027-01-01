@@ -67,13 +67,6 @@ void append_db_resolved_address(db_resolved_addresses_type& addresses, const asi
     }
 }
 
-[[nodiscard]] const worker_ref& require_db_worker(const worker_ref& worker_value) {
-    if (!worker_value.valid()) {
-        throw std::invalid_argument("database pool requires a valid worker");
-    }
-    return worker_value;
-}
-
 [[noreturn]] void rethrow_db_wait_failure(db_driver driver, const std::exception_ptr& failure) {
     try {
         std::rethrow_exception(failure);
@@ -307,24 +300,9 @@ std::array<char, 6> format_db_port(std::uint16_t port) {
 }
 
 template <typename driver_type>
-void db_pool<driver_type>::slot_policy::throw_acquire_failure(const db_pool& pool, wait_status status) {
-    switch (status) {
-        case wait_status::timed_out:
-            throw db_error(backend_error_code::timeout, pool.config_.driver_, "database connection pool acquire timed out",
-                db_error_info{.kind_ = db_error_kind::statement_timeout});
-        case wait_status::cancelled:
-            if (pool.leases_.closing()) {
-                throw pool.closing_error();
-            }
-            throw db_error(backend_error_code::cancelled, pool.config_.driver_, "database operation cancelled",
-                db_error_info{.kind_ = db_error_kind::other});
-        case wait_status::closed:
-        case wait_status::worker_stopping:
-            throw pool.closing_error();
-        case wait_status::value:
-            break;
-    }
-    std::terminate();
+void db_pool<driver_type>::slot_policy::throw_acquire_timeout(const db_pool& pool) {
+    throw db_error(backend_error_code::timeout, pool.config_.driver_, "database connection pool acquire timed out",
+        db_error_info{.kind_ = db_error_kind::statement_timeout});
 }
 
 template <typename driver_type>
@@ -343,7 +321,7 @@ void db_pool<driver_type>::slot_policy::cancel_slot(db_pool& pool, std::size_t i
 
 template <typename driver_type>
 db_pool<driver_type>::contiguous_slots::contiguous_slots(std::size_t count, asio::io_context& io_context, const worker_ref& worker) :
-    storage_(count == 0 ? nullptr : std::make_unique<slot_cell[]>(count)) {
+    storage_(std::make_unique<slot_cell[]>(count)) {
     try {
         while (size_ < count) {
             std::construct_at(&storage_[size_].value_, io_context, worker);
@@ -373,23 +351,19 @@ db_config_storage db_pool<driver_type>::validate_pool_config(db_config_storage c
     if (config.driver_ != driver_type::driver) {
         throw std::invalid_argument(std::string(driver_type::name).append(" pool requires its own driver"));
     }
-    if (config.pool_size_per_worker_ == 0 || config.pool_size_per_worker_ > slot_pool::max_slot_count) {
-        throw std::invalid_argument("slot pool size must be between 1 and maximum addressable slot count");
-    }
     return config;
 }
 
 template <typename driver_type>
-db_pool<driver_type>::db_pool(asio::io_context& io_context, const worker_ref& worker_value, db_config_storage config) :
+db_pool<driver_type>::db_pool(asio::io_context& io_context, worker_ref worker_value, db_config_storage config) :
     io_context_(io_context),
     config_(validate_pool_config(std::move(config))),
     tls_storage_(config_.tls_),
-    worker_(require_db_worker(worker_value)),
     tls_prepared_(!config_.tls_.enabled()),
-    slots_(config_.pool_size_per_worker_, io_context_, worker_),
-    leases_(*this, config_.pool_size_per_worker_, worker_),
+    leases_(*this, config_.pool_size_per_worker_, std::move(worker_value)),
+    slots_(config_.pool_size_per_worker_, io_context_, leases_.worker()),
     state_(*this, leases_),
-    maintenance_scope_(worker_) {}
+    maintenance_scope_(leases_.worker()) {}
 
 template <typename driver_type>
 db_pool<driver_type>::~db_pool() {
@@ -410,15 +384,7 @@ db_error db_pool<driver_type>::closing_error() const {
 template <typename driver_type>
 task<void> db_pool<driver_type>::connect(operation_options options) {
     const operation_deadline timeout(options.timeout_);
-    if (leases_.closing()) {
-        throw closing_error();
-    }
-    if (options.stop_token_.stop_requested()) {
-        slot_policy::throw_aborted(*this, pool_slot_abort_reason::cancelled);
-    }
-    if (slots_.size() == 0) {
-        co_return;
-    }
+    leases_.require_active(options.stop_token_.stop_requested());
     if (!tls_prepared_) {
         slot_pool::cancellation_guard cancellation(leases_, 0, options.stop_token_);
         if (timeout.expired()) {
@@ -484,7 +450,7 @@ void db_pool<driver_type>::wake_tls_waiters() noexcept {
         auto& s = slots_[index];
         if (std::exchange(s.tls_waiting_, false)) {
             if (auto continuation = std::exchange(s.deadline_continuation_, {})) {
-                (void)worker_.defer_resume(continuation);
+                (void)worker().defer_resume(continuation);
             }
         }
     }
@@ -516,7 +482,7 @@ task<void> db_pool<driver_type>::ensure_tls_prepared(std::size_t index, const op
             operation_options tls_options;
             tls_options.timeout_ = deadline.timeout();
             tls_options.stop_token_ = slot(index).startup_stop_ ? slot(index).startup_stop_->token() : shutdown_stop_.token();
-            auto prepared = co_await prepare_client_tls_config(worker_, config_.tls_, tls_options);
+            auto prepared = co_await prepare_client_tls_config(worker(), config_.tls_, tls_options);
             tls_storage_ = std::move(prepared);
             tls_prepared_ = true;
             tls_preparing_ = false;
@@ -578,7 +544,7 @@ void db_pool<driver_type>::start_lease(std::size_t index, const operation_deadli
     leased.lease_busy_ = true;
     leased.lease_timeout_ = outer.constrained_by(config_.transaction_timeout_);
     if (const auto deadline = leased.lease_timeout_.deadline(); deadline.has_value()) {
-        (void)leased.lease_timer_.schedule(worker_, *deadline, [this, index](worker_timer_status outcome) noexcept {
+        (void)leased.lease_timer_.schedule(worker(), *deadline, [this, index](worker_timer_status outcome) noexcept {
             if (outcome == worker_timer_status::expired) {
                 expire_idle_lease(index);
             }
@@ -660,7 +626,7 @@ void db_pool<driver_type>::close_slot(std::size_t index) noexcept {
     slot_ref.resolver_.cancel();
     if (slot_ref.wait_active_) {
         if (auto continuation = std::exchange(slot_ref.deadline_continuation_, {})) {
-            (void)worker_.defer_resume(continuation);
+            (void)worker().defer_resume(continuation);
         } else {
             slot_ref.wait_socket_.cancel();
         }
@@ -787,7 +753,7 @@ bool db_pool<driver_type>::slot_wait::await_ready() {
             expired_ = true;
             return true;
         }
-        if (!timer_.schedule(pool_.worker_, *wait_deadline_, [this](worker_timer_status outcome) noexcept {
+        if (!timer_.schedule(pool_.worker(), *wait_deadline_, [this](worker_timer_status outcome) noexcept {
             if (outcome == worker_timer_status::cancelled) {
                 pool_.close_slot(index_);
                 return;
@@ -797,7 +763,7 @@ bool db_pool<driver_type>::slot_wait::await_ready() {
             if (kind_ == db_deadline_kind::socket) {
                 slot.wait_socket_.cancel();
             } else if (auto continuation = std::exchange(slot.deadline_continuation_, {})) {
-                (void)pool_.worker_.defer_resume(continuation);
+                (void)pool_.worker().defer_resume(continuation);
             }
         })) {
             throw pool_.closing_error();
@@ -1156,7 +1122,7 @@ task<std::shared_ptr<db_transaction_state>> db_pool<driver_type>::begin_lease(op
 template <typename driver_type>
 operation_abort_guard db_pool<driver_type>::watch_session_stop(db_transaction_state& state) {
     try {
-        return {worker_, {.stop_token_ = state.request_stop_}, function_ref<void() noexcept>::from_member<&db_transaction_state::cancel_idle_session>(state), "database session"};
+        return {worker(), {.stop_token_ = state.request_stop_}, function_ref<void() noexcept>::from_member<&db_transaction_state::cancel_idle_session>(state), "database session"};
     } catch (const std::system_error& error) {
         if (error.code() == std::errc::operation_canceled) {
             slot_policy::throw_aborted(*this, pool_slot_abort_reason::cancelled);

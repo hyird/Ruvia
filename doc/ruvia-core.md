@@ -1390,21 +1390,7 @@ ruvia::worker_cancellation_registration registration(worker, stop, cancel);
 
 源码：[../ruvia-core/include/ruvia/pool_lease.h](../ruvia-core/include/ruvia/pool_lease.h)。单 Worker 连接 / 槽位池的 RAII 租约许可与调度器。
 
-**`class pool_lease final`**：从 `pool_lease_scheduler` 租出的单个槽位的仅移动 RAII 许可；析构自动归还槽位，除非显式 `release()` 或 `detach_slot()`（许可须在绑定 Worker 线程归还或析构，且调度器须活过其签发的全部许可）。
-
-| 声明 | 契约 |
-| --- | --- |
-| `pool_lease() noexcept = default;` | 空许可（`valid() == false`） |
-| `pool_lease(const pool_lease&) = delete;`、`pool_lease& operator=(const pool_lease&) = delete;` | 唯一所有权 |
-| `pool_lease(pool_lease&& other) noexcept;` | 转移槽位许可；移后源 `valid() == false` |
-| `pool_lease& operator=(pool_lease&& other) noexcept;` | 先归还目标原有许可（若有），再接管源许可 |
-| `~pool_lease();` | 等同 `release()` |
-| `[[nodiscard]] bool valid() const noexcept;`、`[[nodiscard]] explicit operator bool() const noexcept;` | 是否持有有效槽位许可 |
-| `[[nodiscard]] std::size_t slot() const;` | 读取槽位下标；空许可抛 `std::logic_error` |
-| `void release() noexcept;` | 幂等在绑定 Worker 线程归还槽位给所属调度器，归还后 `valid() == false` |
-| `[[nodiscard]] std::size_t detach_slot();` | 解除 RAII 归还责任并返回槽位下标（供按槽位下标手动调用 `scheduler.release(slot)` 的底层槽位池使用）；空许可抛 `std::logic_error` |
-
-**`class pool_lease final`**：唯一持有一个槽位的归还权。下标只用于定位资源，不能用来归还槽位；资源的使用期不得超过租约。
+**`class pool_lease final`**：只能由调度器签发，不能默认构造。租约唯一持有一个槽位的归还权。下标只用于定位资源，不能用来归还槽位；资源的使用期不得超过租约。
 
 | 声明 | 契约 |
 | --- | --- |
@@ -1414,7 +1400,7 @@ ruvia::worker_cancellation_registration registration(worker, stop, cancel);
 | `[[nodiscard]] std::size_t slot() const;` | 返回所租槽位下标；已归还或移后源抛 `std::logic_error` |
 | `void release() noexcept;`、`~pool_lease();` | 先使自身失效，再在绑定 Worker 上归还；重复归还无操作，异线程归还有效租约触发 `std::terminate()` |
 
-`co_await` 成功后，保留 `wait_result<pool_lease>` 即可持有槽位，用 `result.value().slot()` 定位资源。要提前归还或把租约交给其他对象，用 `auto lease = std::move(result).take_value();`，不再调用 `scheduler.release(index)`。
+`co_await` 成功后，保留 `wait_result<pool_lease>` 即可持有槽位，用 `result.value().slot()` 定位资源。需要转交时，用 `auto lease = std::move(result).take_value();` 移出整个租约，再移动给新持有者。可空持有用 `std::optional<pool_lease>`；提前归还用 `lease.release()`。
 
 **`class pool_lease_scheduler final`**
 

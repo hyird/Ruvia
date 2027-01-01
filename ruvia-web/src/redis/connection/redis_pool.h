@@ -25,13 +25,13 @@
 #include "ruvia/detail/worker_io_timer.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/operation_options.h"
+#include "ruvia/pool_lease.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
 #include "ruvia/timeout_duration.h"
-#include "ruvia/wait_result.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 #include "transport/tcp/client_tcp_transport.h"
@@ -47,11 +47,9 @@ public:
 
     // `tls_context` is borrowed from the owning runtime and shared by every
     // pool of the alias; it is configured only when TLS is enabled.
-    redis_pool(asio::io_context& io_context, const redis_config_storage& config, asio::ssl::context& tls_context, std::optional<timeout_duration> command_timeout, std::size_t pool_size, const worker_ref& worker_value, bool allow_sharing = false);
-    redis_pool(asio::io_context&, redis_config_storage&&, asio::ssl::context&, std::optional<timeout_duration>, std::size_t, const worker_ref&, bool = false) = delete;
-    redis_pool(asio::io_context&, const redis_config_storage&&, asio::ssl::context&, std::optional<timeout_duration>, std::size_t, const worker_ref&, bool = false) = delete;
-    redis_pool(asio::io_context&, const redis_config_storage&, asio::ssl::context&, std::optional<timeout_duration>, std::size_t, worker_ref&&, bool = false) = delete;
-    redis_pool(asio::io_context&, const redis_config_storage&, asio::ssl::context&, std::optional<timeout_duration>, std::size_t, const worker_ref&&, bool = false) = delete;
+    redis_pool(asio::io_context& io_context, const redis_config_storage& config, asio::ssl::context& tls_context, std::optional<timeout_duration> command_timeout, std::size_t pool_size, worker_ref worker_value, bool allow_sharing = false);
+    redis_pool(asio::io_context&, redis_config_storage&&, asio::ssl::context&, std::optional<timeout_duration>, std::size_t, worker_ref, bool = false) = delete;
+    redis_pool(asio::io_context&, const redis_config_storage&&, asio::ssl::context&, std::optional<timeout_duration>, std::size_t, worker_ref, bool = false) = delete;
     ~redis_pool();
 
     redis_pool(const redis_pool&) = delete;
@@ -91,10 +89,8 @@ private:
     };
     enum class shared_event : std::uint8_t {
         none,
-        leased,
         completed,
         failed,
-        acquire_timed_out,
         command_timed_out,
         cancelled,
         closing,
@@ -105,7 +101,7 @@ private:
     };
 
     struct slot_policy final {
-        [[noreturn]] static void throw_acquire_failure(const redis_pool& pool, wait_status status);
+        [[noreturn]] static void throw_acquire_timeout(const redis_pool& pool);
         [[noreturn]] static void throw_aborted(const redis_pool& pool, pool_slot_abort_reason reason);
         static void cancel_slot(redis_pool& pool, std::size_t slot) noexcept;
     };
@@ -150,7 +146,7 @@ private:
     task<void> execute_exclusive_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, std::optional<timeout_duration> reply_timeout, stop_token stop_token_value);
     task<void> execute_shared_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, stop_token stop_token_value, retained_io_token retained_io);
 
-    void join_shared_slot(shared_member& member);
+    void join_shared_slot(shared_member& member, std::optional<pool_lease> lease);
     void sync_shared_slot_load(std::size_t slot) noexcept;
     void abandon_shared_member(shared_member& member, client_abort_reason abort_if_empty) noexcept;
     void fail_shared_group(std::size_t slot, const std::exception_ptr& failure) noexcept;

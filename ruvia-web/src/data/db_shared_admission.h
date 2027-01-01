@@ -10,6 +10,7 @@
 #include <limits>
 #include <optional>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "data/connection_startup.h"
@@ -148,9 +149,48 @@ public:
     // One registration covers both admission and the active flight.
     // The driver supplies join() and cancel_active() for its protocol only.
     class request : public pool_lease_waiter {
-        friend class pool_lease_waiter;
+        struct pending final {};
+        struct joined final {};
 
     public:
+        // A founder takes the unique grant. A follower already has a place
+        // in the group; its driver may also have completed the command.
+        struct admission_wait final {
+            request& member_;
+
+            [[nodiscard]] bool await_ready() const noexcept {
+                return !std::holds_alternative<pending>(member_.result_);
+            }
+            void operator&() const = delete;
+            void await_suspend(std::coroutine_handle<> continuation) noexcept {
+                member_.continuation_ = continuation;
+            }
+            [[nodiscard]] std::optional<pool_lease> await_resume() {
+                auto& result = member_.result_;
+                if (std::holds_alternative<joined>(result)) {
+                    return std::nullopt;
+                }
+                auto& slots = member_.admission_.slots_;
+                if (const auto* failure = std::get_if<wait_status>(&result)) {
+                    slots.throw_acquire_failure(*failure);
+                }
+                // The grant is committed, but no command has started. A stop
+                // in the handoff gap returns the lease without touching I/O.
+                slots.require_active(member_.stopped());
+                auto& lease = std::get<pool_lease>(result);
+                member_.slot_ = lease.slot();
+                slots.reset_abort(member_.slot_);
+                return std::move(lease);
+            }
+        };
+
+        [[nodiscard]] admission_wait admit(const operation_deadline& deadline, retained_io_token retained_io = {}) & RUVIA_LIFETIMEBOUND {
+            if (!prepare(deadline, retained_io)) {
+                enqueue();
+            }
+            return {*this};
+        }
+
         struct wait final {
             request& member_;
 
@@ -171,67 +211,61 @@ public:
         }
         void settle(event_type event) noexcept {
             event_ = event;
-            if (auto continuation = std::exchange(continuation_, {})) {
-                (void)admission_.slots_.worker().defer_resume(continuation);
-            }
+            wake();
         }
 
         using pool_lease_waiter::deadline_;
         using pool_lease_waiter::stopped;
         using pool_lease_waiter::timer_;
 
-        void admit(const operation_deadline& deadline, retained_io_token retained_io = {}) {
-            if (!prepare(deadline, retained_io)) {
-                enqueue();
-            }
-        }
-
-        void resolve(wait_result<pool_lease> result) noexcept {
-            switch (result.status()) {
-                case wait_status::value:
-                    lease_.emplace(std::move(result).take_value());
-                    slot_ = lease_->slot();
-                    settle(event_type::leased);
-                    return;
-                case wait_status::cancelled:
-                    settle(event_type::cancelled);
-                    return;
-                case wait_status::timed_out:
-                    settle(event_type::acquire_timed_out);
-                    return;
-                case wait_status::closed:
-                case wait_status::worker_stopping:
-                    settle(event_type::closing);
-                    return;
-            }
-        }
-
-        // Only a founder receives a physical grant. Followers borrow the
-        // group's index and cannot return its lease.
-        std::optional<pool_lease> lease_;
         std::size_t slot_{0};
         event_type event_{event_type::none};
         std::exception_ptr failure_{};
 
     protected:
         request(pipeline_admission& admission, stop_token stop) noexcept :
-            pool_lease_waiter(std::in_place_type<request>, &admission.slots_.scheduler_, std::move(stop)),
+            pool_lease_waiter(admission.slots_.scheduler_, std::move(stop), operations_),
             admission_(admission) {}
         ~request() = default;
 
-    private:
-        [[nodiscard]] std::optional<std::size_t> available_slot() const noexcept {
-            return admission_.load_.roomiest_slot();
-        }
-        void share(std::size_t slot) noexcept {
-            slot_ = slot;
-            static_cast<member_type&>(*this).join();
-        }
-        void cancel_active() noexcept {
-            static_cast<member_type&>(*this).cancel_active();
+        // A reservation needs the caller to send. A driver that stages a
+        // command in join() wakes only when its reply or failure arrives.
+        void wake() noexcept {
+            if (auto continuation = std::exchange(continuation_, {})) {
+                (void)admission_.slots_.worker().defer_resume(continuation);
+            }
         }
 
+    private:
+        static void resolve(pool_lease_waiter& waiter, wait_result<pool_lease> result) noexcept {
+            auto& member = static_cast<request&>(waiter);
+            if (result.has_value()) {
+                member.result_.template emplace<pool_lease>(std::move(result).take_value());
+            } else {
+                member.result_.template emplace<wait_status>(result.status());
+            }
+            member.wake();
+        }
+
+        [[nodiscard]] static std::optional<std::size_t> available(const pool_lease_waiter& waiter) noexcept {
+            return static_cast<const request&>(waiter).admission_.load_.roomiest_slot();
+        }
+
+        static void share(pool_lease_waiter& waiter, std::size_t slot) noexcept {
+            auto& member = static_cast<member_type&>(waiter);
+            member.slot_ = slot;
+            member.result_.template emplace<joined>();
+            member.join();
+        }
+
+        static void cancel_flight(pool_lease_waiter& waiter) noexcept {
+            static_cast<member_type&>(waiter).cancel_active();
+        }
+
+        static constexpr shared_operations operations_{&resolve, &available, &share, &cancel_flight};
+
         pipeline_admission& admission_;
+        std::variant<pending, joined, pool_lease, wait_status> result_;
         std::coroutine_handle<> continuation_{};
     };
 
@@ -257,12 +291,7 @@ template <typename connect_slot_fn, typename close_all_fn, typename throw_timeou
         slots.throw_if_aborted(slot);
     },
         [&slots, throw_timeout](const stop_token& stop, const operation_deadline& timeout) {
-        if (slots.closing()) {
-            slots.throw_aborted(pool_slot_abort_reason::closing);
-        }
-        if (stop.stop_requested()) {
-            slots.throw_aborted(pool_slot_abort_reason::cancelled);
-        }
+        slots.require_active(stop.stop_requested());
         if (timeout.expired()) {
             throw_timeout();
         }

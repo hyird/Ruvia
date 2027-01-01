@@ -20,12 +20,11 @@
 #include "ruvia/db_result.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
+#include "ruvia/pool_lease.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/timeout_duration.h"
-#include "ruvia/wait_result.h"
-#include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 #include "sql/execution/db_config_storage.h"
 #include "sql/execution/db_connection_lease.h"
@@ -85,10 +84,6 @@ enum class db_pipeline_phase : std::uint8_t {
 // What woke a waiting member.
 enum class db_pipeline_event : std::uint8_t {
     none,
-    // Admission: a connection was leased for it, or room in a group reserved.
-    leased,
-    joined,
-    acquire_timed_out,
     // It reads the group's results now.
     reader,
     // Its statement finished; failure_ tells how.
@@ -99,7 +94,6 @@ enum class db_pipeline_event : std::uint8_t {
     failed,
     timed_out,
     cancelled,
-    closing,
 };
 
 // How the head flight of a group ended, as the driver read it.
@@ -262,8 +256,7 @@ public:
         return admission_.acquire(timeout, pool_.config().acquire_timeout_, stop);
     }
 
-    // The first member founds the group; followers already own a reservation.
-    [[nodiscard]] bool starts_group(member_type& member, db_pipeline_event event);
+    void start_group(member_type& member, pool_lease lease);
     void connected(member_type& member, const std::exception_ptr& failure);
     void found_group(member_type& member);
     // Queues the member's flight in its reserved room; it becomes the reader
@@ -284,9 +277,6 @@ public:
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> earliest_deadline(std::size_t slot) const noexcept;
     // Fails every pending member and closes the connection.
     void fail_group(std::size_t slot, const std::exception_ptr& failure) noexcept;
-    [[nodiscard]] const worker_ref& worker() const noexcept {
-        return worker_;
-    }
 
     // Services for the driver's hooks.
     [[nodiscard]] pool_type& pool() const noexcept {
@@ -315,7 +305,6 @@ private:
     void dissolve(std::size_t slot) noexcept;
 
     pool_type& pool_;
-    const worker_ref& worker_;
     typename member_type::admission_type admission_;
     std::size_t statements_{0};
 };
@@ -376,7 +365,6 @@ db_pipeline_member<io_type>::~db_pipeline_member() {
 template <typename io_type>
 db_pipeline_state<io_type>::db_pipeline_state(pool_type& pool, slot_pool& leases) :
     pool_(pool),
-    worker_(leases.worker()),
     admission_(leases) {}
 
 template <typename io_type>
@@ -419,35 +407,14 @@ void db_pipeline_member<io_type>::join() noexcept {
     ++joined.reserved_;
     phase_ = db_pipeline_phase::reserved;
     state_.sync_group_bucket(this->slot_);
-    this->settle(db_pipeline_event::joined);
+    this->wake();
 }
 
 template <typename io_type>
-bool db_pipeline_state<io_type>::starts_group(member_type& member, db_pipeline_event event) {
-    switch (event) {
-        case db_pipeline_event::leased:
-            break;
-        case db_pipeline_event::joined:
-            return false;
-        case db_pipeline_event::acquire_timed_out:
-            pool_type::slot_policy::throw_acquire_failure(pool_, wait_status::timed_out);
-        case db_pipeline_event::cancelled:
-            throw cancelled();
-        case db_pipeline_event::closing:
-            throw pool_.closing_error();
-        default:
-            std::terminate();
-    }
-    if (member.stopped()) {
-        throw cancelled();
-    }
-    pool_.reset_abort(member.slot_);
-    pool_.throw_if_aborted(member.slot_);
-    group(member.slot_).connection_.emplace(pool_, std::move(*member.lease_));
-    member.lease_.reset();
+void db_pipeline_state<io_type>::start_group(member_type& member, pool_lease lease) {
+    group(member.slot_).connection_.emplace(pool_, std::move(lease));
     member.phase_ = db_pipeline_phase::leased;
     member.connecting_ = !pool_.slot(member.slot_).connected_;
-    return true;
 }
 
 // A stop while connecting closed the slot, which ended the connect.
@@ -831,7 +798,7 @@ public:
         }
         [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) noexcept {
             if (!wait_.has_value()) {
-                (void)reader_.pool_.state().worker().defer_resume(continuation);
+                (void)reader_.pool_.worker().defer_resume(continuation);
                 return true;
             }
             return wait_->await_suspend(continuation);
@@ -948,9 +915,8 @@ task<result_type> run_pipelined(typename db_pipeline_state<io_type>::pool_type& 
     auto output = db_result_access::make_result();
     member_type member(pipeline, returns_rows ? &output : nullptr, std::move(options.stop_token_), commit);
 
-    // Waiting for admission is bounded like acquiring a lease.
-    member.admit(timeout.constrained_by(pool.config().acquire_timeout_));
-    if (pipeline.starts_group(member, co_await typename member_type::wait{member})) {
+    if (auto lease = co_await member.admit(timeout.constrained_by(pool.config().acquire_timeout_))) {
+        pipeline.start_group(member, std::move(*lease));
         if (member.connecting_) {
             std::exception_ptr failure;
             try {
