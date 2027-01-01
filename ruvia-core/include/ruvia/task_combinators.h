@@ -30,8 +30,8 @@ namespace ruvia {
 namespace detail {
 
 // An unbound awaitable can complete a child on a foreign thread. Return to
-// the owner before touching the group's state or invoking its callbacks.
-struct return_to_group_worker final {
+// the owner before touching worker-local state or resuming the caller.
+struct return_to_owner_worker final {
     const worker_ref& worker_;
 
     [[nodiscard]] bool await_ready() const noexcept {
@@ -62,7 +62,7 @@ template <typename body_type, typename on_error_type>
     } catch (...) {
         failure = std::current_exception();
     }
-    co_await detail::return_to_group_worker{worker_value};
+    co_await detail::return_to_owner_worker{worker_value};
     if (failure) {
         try {
             std::invoke(on_error);
@@ -136,18 +136,18 @@ template <std::size_t index, typename variant_type, typename factory_type>
         auto child = std::invoke(factory, std::move(token));
         if constexpr (std::is_void_v<typename decltype(child)::value_type>) {
             co_await std::move(child);
-            co_await return_to_group_worker{result.worker_};
+            co_await return_to_owner_worker{result.worker_};
             result.template publish<index>(group);
         } else {
             auto value = co_await std::move(child);
-            co_await return_to_group_worker{result.worker_};
+            co_await return_to_owner_worker{result.worker_};
             result.template publish<index>(group, std::move(value));
         }
         co_return;
     } catch (...) {
         child_failure = std::current_exception();
     }
-    co_await return_to_group_worker{result.worker_};
+    co_await return_to_owner_worker{result.worker_};
     if (std::exchange(result.claimed_, true)) {
         if (!is_cancellation_error(child_failure) && (!result.failure_ || !equivalent_failures(child_failure, result.failure_))) {
             report_unhandled_failure("when_any cancelled child", std::move(child_failure));
@@ -178,14 +178,26 @@ void run_remote_target(fn_type& fn, typename worker_call_reply<result_type>::sen
 
 template <typename result_type, typename fn_type>
 [[nodiscard]] task<result_type> run_local_call_on(worker_ref caller, fn_type fn, operation_options options) {
-    {
-        wait_bounds bounds(std::move(caller), std::move(options));
-        bounds.start(worker_call_affinity);
-        require_active_call(bounds);
-    }
+    wait_bounds bounds(std::move(caller), std::move(options));
+    bounds.start(worker_call_affinity);
+    require_active_call(bounds);
     if constexpr (remote_task_traits<std::invoke_result_t<fn_type&>>::is_task) {
-        // This frame owns fn until the returned task has finished borrowing it.
-        co_return co_await std::invoke(fn);
+        std::exception_ptr failure;
+        try {
+            if constexpr (std::is_void_v<result_type>) {
+                co_await std::invoke(fn);
+                co_await return_to_owner_worker{bounds.worker()};
+                co_return;
+            } else {
+                auto value = co_await std::invoke(fn);
+                co_await return_to_owner_worker{bounds.worker()};
+                co_return value;
+            }
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        co_await return_to_owner_worker{bounds.worker()};
+        std::rethrow_exception(failure);
     } else {
         co_return std::invoke(fn);
     }
@@ -292,7 +304,9 @@ template <typename fn_type>
     if (detail::is_null_callable(fn)) {
         throw std::invalid_argument("call_on requires a callable");
     }
-    if (caller.id() == target.id() && (!traits::is_task || (!options.timeout_.has_value() && !options.stop_token_.stoppable()))) {
+    // Even a synchronous target can cross a deadline or request stop before
+    // returning. Bounded calls commit through the same reply on either worker.
+    if (caller.id() == target.id() && !options.timeout_ && !options.stop_token_.stoppable()) {
         return detail::run_local_call_on<value_type>(std::move(caller), std::move(fn), std::move(options));
     }
     return detail::dispatch_worker_call<value_type>(std::move(caller), std::move(options), [target = std::move(target), fn = std::move(fn)](auto& prepare_reply) mutable {

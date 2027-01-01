@@ -959,6 +959,16 @@ ruvia::task<void> verify_call_bounds(ruvia::worker_ref other) {
     } catch (const std::system_error& e) {
         EXPECT_EQ(e.code(), std::errc::operation_canceled);
     }
+    ruvia::stop_source synchronous;
+    try {
+        (void)co_await ruvia::call_on(self, self, [&synchronous] {
+            synchronous.request_stop();
+            return 42;
+        }, {.stop_token_ = synchronous.token()});
+        ADD_FAILURE() << "cancelled synchronous reply succeeded";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code(), std::errc::operation_canceled);
+    }
     for (const bool cancel : {false, true}) {
         ruvia::stop_source interrupt;
         ruvia::worker_signal release(self), retired(self);
@@ -1067,6 +1077,35 @@ struct suspend_until_released final {
     }
     void await_resume() const noexcept {}
 };
+
+TEST(RuviaCoreCombinatorsTest, SameWorkerCallReturnsToCallerAfterForeignCompletion) {
+    for (const bool fail : {false, true}) {
+        ruvia::test::handoff_worker owner;
+        std::coroutine_handle<> suspended;
+        const auto caller = [&owner, &suspended, fail]() -> ruvia::task<bool> {
+            const auto target = [&suspended, fail]() -> ruvia::task<int> {
+                co_await suspend_until_released{suspended};
+                if (fail) {
+                    throw std::domain_error("target");
+                }
+                co_return 42;
+            };
+            try {
+                const auto value = co_await ruvia::call_on(owner.worker_, owner.worker_, target);
+                co_return !fail && value == 42 && owner.worker_.is_current();
+            } catch (const std::domain_error&) {
+                co_return fail&& owner.worker_.is_current();
+            }
+        };
+        auto result = owner.worker_.submit(caller()).take_value();
+        owner.poll_as_runner();
+        ASSERT_TRUE(suspended);
+        suspended.resume();
+        owner.poll_as_runner();
+        EXPECT_TRUE(std::move(result).take_value());
+        owner.stop_and_run();
+    }
+}
 
 TEST(RuviaCoreCombinatorsTest, ForeignBodyCompletionReturnsToOwnerBeforeCleanupAndJoin) {
     ruvia::test::handoff_worker owner;
