@@ -502,7 +502,8 @@ struct generated_cookie_attributes final {
             attributes.domain_ = argument;
             return !argument.empty() && detail::is_valid_cookie_domain(argument);
         case cookie_attribute_kind::expires:
-            return detail::valid_generated_http_date(argument);
+            // RFC 10025 §5.1.1: even a real leap second makes the UA ignore Expires.
+            return detail::valid_generated_http_date(argument) && !argument.ends_with(":60 GMT");
         case cookie_attribute_kind::max_age:
             return !argument.starts_with('0') && parse_saturating_decimal(argument).has_value();
         case cookie_attribute_kind::same_site: {
@@ -626,27 +627,14 @@ std::optional<cookie_date_time> parse_cookie_date_time(std::string_view value) n
     return cookie_date_time{*hour, *minute, *second};
 }
 
-std::optional<int> parse_cookie_date_month(std::string_view value) noexcept {
-    if (value.size() < 3) {
-        return std::nullopt;
-    }
-    value = value.substr(0, 3);
-    for (std::size_t index = 0; index < detail::http_month_names.size(); ++index) {
-        if (http_ascii_equals_ignore_case(value, detail::http_month_names[index])) {
-            return static_cast<int>(index + 1);
-        }
-    }
-    return std::nullopt;
-}
-
 std::optional<std::chrono::sys_seconds> parse_cookie_date(std::string_view value) noexcept {
     std::optional<cookie_date_time> time;
     std::optional<int> day;
-    std::optional<int> month;
+    int month = 0;
     std::optional<int> year;
 
     std::size_t cursor_value = 0;
-    while (cursor_value < value.size()) {
+    while (cursor_value < value.size() && (!time || !day || !month || !year)) {
         while (cursor_value < value.size() && is_cookie_date_delimiter(static_cast<unsigned char>(value[cursor_value]))) {
             ++cursor_value;
         }
@@ -658,6 +646,12 @@ std::optional<std::chrono::sys_seconds> parse_cookie_date(std::string_view value
             continue;
         }
         auto token = value.substr(begin, cursor_value - begin);
+        if (token.front() < '0' || token.front() > '9') {
+            if (!month) {
+                month = detail::http_month_number(token.substr(0, 3), true);
+            }
+            continue;
+        }
         if (!time) {
             time = parse_cookie_date_time(token);
             if (time) {
@@ -667,12 +661,6 @@ std::optional<std::chrono::sys_seconds> parse_cookie_date(std::string_view value
         if (!day) {
             day = consume_cookie_date_digits(token, 1, 2);
             if (day) {
-                continue;
-            }
-        }
-        if (!month) {
-            month = parse_cookie_date_month(token);
-            if (month) {
                 continue;
             }
         }
@@ -689,10 +677,10 @@ std::optional<std::chrono::sys_seconds> parse_cookie_date(std::string_view value
     } else if (*year <= 69) {
         *year += 2000;
     }
-    if (*year < 1601 || *day < 1 || *day > 31 || time->hour_ > 23 || time->minute_ > 59 || time->second_ > 59) {
+    if (*year < 1601 || time->second_ > 59) {
         return std::nullopt;
     }
-    const auto parsed_time = detail::http_civil_to_time_t(*year, *month, *day, time->hour_, time->minute_, time->second_);
+    const auto parsed_time = detail::http_civil_to_time_t(*year, month, *day, time->hour_, time->minute_, time->second_);
     if (!parsed_time.has_value()) {
         return std::nullopt;
     }

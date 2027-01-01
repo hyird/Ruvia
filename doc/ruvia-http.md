@@ -6496,6 +6496,8 @@ struct cookie_options final {
 
 #### 9.4.5 `class set_cookie_plan`
 
+新生成的 `Set-Cookie`（包括直接设置的响应字段）不接受闰秒 `:60`。即使该时刻是合法的 HTTP 日期，接收端也会忽略这条 `Expires` 属性，而非按下一分钟处理（[RFC 10025 §5.1.1](https://www.rfc-editor.org/rfc/rfc10025.html#section-5.1.1)）。
+
 ```cpp
 class set_cookie_plan final {
 public:

@@ -117,18 +117,6 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     return ignore_case ? http_ascii_equals_ignore_case(left, right) : left == right;
 }
 
-[[nodiscard]] int month_index(std::string_view value, bool ignore_case) noexcept {
-    if (value.size() != 3) {
-        return 0;
-    }
-    for (std::size_t i = 0; i < detail::http_month_names.size(); ++i) {
-        if (http_date_text_equals(detail::http_month_names[i], value, ignore_case)) {
-            return static_cast<int>(i) + 1;
-        }
-    }
-    return 0;
-}
-
 [[nodiscard]] std::optional<detail::parsed_http_date> make_parsed_http_date(int year, int month, int day, int hour, int minute, int second, std::string_view day_name, bool ignore_case) noexcept {
     static constexpr std::array<std::string_view, 7> long_names{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
     const auto& weekdays = day_name.size() == 3 ? http_weekday_names : long_names;
@@ -167,7 +155,7 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
         rest = http_trim_ows(rest.substr(token.size()));
         return token;
     };
-    const auto month = month_index(next(), ignore_case);
+    const auto month = detail::http_month_number(next(), ignore_case);
     const auto day_text = next();
     const auto clock = next();
     int day = 0;
@@ -205,7 +193,7 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     int hour = 0;
     int minute = 0;
     int second = 0;
-    const auto month = month_index(month_text, ignore_case);
+    const auto month = detail::http_month_number(month_text, ignore_case);
     if (month == 0 || !detail::parse_fixed_digits(date, 0, day_digits, day) || !detail::parse_fixed_digits(date, date.size() - year_digits, year_digits, wire_year) || !parse_clock(clock, hour, minute, second)) {
         return std::nullopt;
     }
@@ -272,6 +260,18 @@ void write_clock(std::span<char, 8> output, unsigned hour, unsigned minute, unsi
 }
 
 }  // namespace
+
+int detail::http_month_number(std::string_view value, bool ignore_case) noexcept {
+    if (value.size() != 3) {
+        return 0;
+    }
+    for (std::size_t i = 0; i < http_month_names.size(); ++i) {
+        if (http_date_text_equals(http_month_names[i], value, ignore_case)) {
+            return static_cast<int>(i) + 1;
+        }
+    }
+    return 0;
+}
 
 bool detail::valid_generated_http_date(std::string_view value) noexcept {
     return value.size() == http_imf_fixdate_size && value.substr(3, 2) == ", " && !is_http_ows_char(value[6]) && value[7] == ' ' && value[11] == ' ' && value[16] == ' ' && value.ends_with(" GMT") && parse_zoned_date(value.substr(0, 3), value.substr(5, 11), value.substr(17, 8), false, std::nullopt).has_value();

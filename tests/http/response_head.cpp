@@ -1543,6 +1543,8 @@ TEST(Ruvia, set_cookie_sender_grammar_and_received_lines_remain_distinct) {
     http_response generated;
     constexpr std::string_view valid = R"(sid="a=b"; Path=/my path; Max-Age=10; Expires=Wed, 09 Jun 2027 10:18:14 GMT; Domain=example.test; Secure; HttpOnly; SameSite=None; Priority=High; X = some value)";
     generated.header("Set-Cookie", valid);
+    EXPECT_TRUE(ruvia::is_valid_http_response_field("Set-Cookie", "sid=x; Expires=Sat, 31 Dec 2016 23:59:59 GMT"));
+    EXPECT_FALSE(ruvia::is_valid_http_response_field("Set-Cookie", "sid=x; Expires=Sat, 31 Dec 2016 23:59:60 GMT"));
     for (const auto bad : {"opaque", "=value", "a =b", "a= value", "a=b c", "a=1;", "a=b; Path =/", "a=b; Path= /", "a=b; Path=/; PATH=/x", "a=b; Domain=.example.test", "a=b; Secure=1", "a=b; Secure =1", "a=b; HttpOnly; httponly", "a=b; SameSite=maybe", "a=b; Max-Age=0", "a=b; Max-Age=010", "a=b; Expires=01 Jan 1970 0:0:0", "a=b; X=A; x = B", "a=b; X=\x80"}) {
         EXPECT_FALSE(ruvia::is_valid_http_response_field("Set-Cookie", bad)) << bad;
         EXPECT_THROW(generated.header("set-cookie", bad, http_response_header_mode::append), std::invalid_argument) << bad;
