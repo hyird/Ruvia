@@ -477,7 +477,7 @@ void borrowed_client_installer::operator()(test_app& target) && {
 
 test_app& test_app::bind_erased_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) & {
     impl_->require_configurable();
-    impl_->clients_.bind(impl_->worker_, kind_key, client_worker, alias, client);
+    impl_->clients_.bind(impl_->worker_, kind_key, client_worker.id(), alias, client);
     return *this;
 }
 

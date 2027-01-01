@@ -10,6 +10,7 @@
 #include "request_stream_fixture.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/connection_info.h"
+#include "ruvia/env.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/server_connection.h"
@@ -89,7 +90,18 @@ ruvia::task<void> run_shared_external_loop(asio::io_context& io, const ruvia::wo
     ruvia::test::tcp_port_reservation first(io), second(io), secure(io);
     ruvia::test::udp_port_reservation udp(io);
     const ruvia::test::tls_identity id("localhost", "DNS:localhost,IP:127.0.0.1");
-    ruvia::http_server server(loop, {.request_stream_ = &answer}), other(loop, {.request_stream_ = &answer});
+    const auto check_host = [](std::string_view expected) {
+        return [expected](ruvia::request_stream& stream) {
+            EXPECT_EQ(stream.env().get("HOST_NAME"), expected);
+            return answer(stream);
+        };
+    };
+    ruvia::http_server server(loop, {.request_stream_ = check_host("first")}), other(loop, {.request_stream_ = check_host("second")});
+    ruvia::env first_env, second_env;
+    first_env.set("HOST_NAME", "first");
+    second_env.set("HOST_NAME", "second");
+    server.set_env(std::move(first_env));
+    other.set_env(std::move(second_env));
     const auto plain = first.endpoint().port(), sec = secure.endpoint().port(), another = second.endpoint().port();
     auto tls = tls_listener_cfg("127.0.0.1", sec, udp.endpoint().port(), id, sec);
     server.append_listener(plain_cfg(plain)).append_listener(std::move(tls));

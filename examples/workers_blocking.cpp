@@ -1,10 +1,10 @@
 // Worker-local state and blocking work: use_worker_state<T> per-worker
 // instances shared by the HTTP and dispatch paths, cross-worker task posting
-// via application::worker_for / web_worker_ref::post, and worker_services_access::run_blocking() --
+// via application::worker_refs / web_worker_ref::post, and worker_services_access::run_blocking() --
 // the escape hatch for calls that block, which run on application::blocking_pool()'s
 // threads so the worker stays free to serve its other connections.
 // Run ruvia_example_workers_blocking on port 8090; inspect its route declarations
-// for stats, awaited dispatch, fanout and overload shedding endpoints.
+// for stats, blocking work, fanout and overload shedding endpoints.
 // Offloaded work takes owned input. Do not capture context or worker state
 // in a blocking job: stopping a request does not stop that native thread.
 
@@ -87,9 +87,8 @@ public:
         co_return ruvia::response::text(std::move(body));
     }
 
-    // Cross-worker dispatch: pick a worker by key and post a job onto its
-    // event loop. The job sees the SAME per-worker state instance that
-    // worker's HTTP requests see.
+    // Post once to every worker. Each job sees the same worker-local state
+    // as HTTP requests on that worker. Count accepted jobs, not completions.
     ruvia::task<ruvia::http_response> fanout(ruvia::buffered_context&) {
         std::size_t accepted = 0;
         for (const auto& worker : ruvia::app().worker_refs()) {

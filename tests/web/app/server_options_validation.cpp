@@ -90,6 +90,9 @@ struct reentrant_target final {
         }
     }
     void operator()() const {}
+    ruvia::task<void> operator()(ruvia::web_worker_context&) const {
+        co_return;
+    }
     void operator()(const ruvia::access_log_record&) const noexcept {}
     void operator()(const ruvia::connection_failure_record&) const noexcept {}
     ruvia::task<ruvia::http_response> operator()(ruvia::context&, ruvia::http_error_view) const {
@@ -110,7 +113,8 @@ TEST(Ruvia, application_callbacks_and_hooks_retire_outside_lock_own_state_and_re
     EXPECT_TRUE(access_destroyed == 1 && failure_destroyed == 1);
     app.set_callbacks({});
     app.add_start_hook(reentrant_target(hooks_destroyed)).add_start_hook(reentrant_target(hooks_destroyed)).clear_start_hooks().add_stop_hook(reentrant_target(hooks_destroyed)).clear_stop_hooks().on_error(ruvia::http_error_handler(reentrant_target(hooks_destroyed))).clear_error_handler().on_not_found(ruvia::http_not_found_handler(reentrant_target(hooks_destroyed))).clear_not_found_handler();
-    EXPECT_TRUE(access_destroyed == 2 && failure_destroyed == 2 && hooks_destroyed == 5);
+    app.add_background_task(reentrant_target(hooks_destroyed)).clear_background_tasks();
+    EXPECT_TRUE(access_destroyed == 2 && failure_destroyed == 2 && hooks_destroyed == 6);
 
     const auto check_owned = [](auto&& build) {
         std::weak_ptr<int> weak;
@@ -190,6 +194,7 @@ TEST(Ruvia, application_callbacks_and_hooks_retire_outside_lock_own_state_and_re
     app.set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 8080}}, {.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 8081}}}).clear_listeners();
     EXPECT_THROW(app.add_start_hook(ruvia::app_hook{}), std::invalid_argument);
     EXPECT_THROW(app.add_stop_hook(ruvia::app_hook{}), std::invalid_argument);
+    EXPECT_THROW(app.add_background_task(ruvia::app_background_task{}), std::invalid_argument);
     EXPECT_THROW(app.on_error(ruvia::http_error_handler{nullptr}), std::invalid_argument);
     EXPECT_THROW(app.on_not_found(ruvia::http_not_found_handler{nullptr}), std::invalid_argument);
     app.add_start_hook([] {}).clear_start_hooks().add_stop_hook([] {}).clear_stop_hooks().on_error([](ruvia::context&, ruvia::http_error_view info) -> ruvia::task<ruvia::http_response> {

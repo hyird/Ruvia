@@ -107,7 +107,7 @@ public:
         return bindings_.empty();
     }
     void bind(const worker_ref& worker, const borrowed_client_installer& binding);
-    void bind(const worker_ref& worker, const void* key, const worker_ref& client_worker, std::string_view alias, const void* client);
+    void bind(const worker_ref& worker, const void* key, worker_id client_worker, std::string_view alias, const void* client);
     [[nodiscard]] const void* find(const void* key, std::string_view alias) const noexcept;
 
 private:

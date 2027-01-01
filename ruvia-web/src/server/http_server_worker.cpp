@@ -139,7 +139,6 @@ task<void> http_server_state::prepare_start_owned(std::shared_ptr<http_server_st
     self->phase_ = http_server_worker_state::running;
     std::exception_ptr failure;
     try {
-        self->options_.env_ = &group.env_;
         self->connections_.prepare(group.route_plan_.get());
         self->require_open();
         self->connections_.prepare_listeners(group.listeners_.entries(), std::move(prepared)

@@ -276,6 +276,7 @@ private:
     std::unique_ptr<app_configuration> configuration_{std::make_unique<app_configuration>()};
     std::shared_ptr<static_root_publisher_state> static_root_;
     compiled_route_plan_ptr_type route_plan_;
+    ruvia::env env_{};
     std::vector<std::shared_ptr<http_server_state>> workers_;
     http_server_callbacks_factory callbacks_factory_;
 #if defined(RUVIA_ENABLE_HTTP3)
@@ -290,7 +291,6 @@ private:
     std::vector<std::unique_ptr<owned_listen_configs>> staged_;
     std::vector<std::unique_ptr<owned_listen_configs>> staged_external_;
     std::optional<std::vector<http_client_ip_extractor>> staged_trusted_proxies_;
-    ruvia::env env_{};
     bool startup_requested_{};
     std::mutex failure_mutex_;
     std::exception_ptr failure_;

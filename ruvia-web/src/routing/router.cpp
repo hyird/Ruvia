@@ -338,7 +338,7 @@ detail::router_state& router::editable_state() {
 
 ::ruvia::router& ::ruvia::router::bind_erased_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) & {
     auto& state = editable_state();
-    state.clients_.bind(state.worker_, kind_key, client_worker, alias, client);
+    state.clients_.bind(state.worker_, kind_key, client_worker.id(), alias, client);
     return *this;
 }
 

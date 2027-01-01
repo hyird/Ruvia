@@ -567,6 +567,7 @@ co_await std::move(prepared).activate();
 `http_server` 与 `http_server_group` 直接公开继承此基类，取得启动前监听、可信代理配置和任意线程可调用的 `request_stop()`。两者还分别直接公开继承 [`dispatch_configuration<自身>`](#api-dispatch-configuration-h)，由它提供 `routes(fn)` / `clear_routes()` 等分发配置。
 
 - **配置期限**：`http_server` 在所属循环上配置，`http_server_group` 可在任意线程配置。仅取得 `start()` / `start(caller)` 返回的冷任务不封存配置；任务实际执行并封存后或已请求停止后，配置、读取和条件发布能力目录均抛 `std::logic_error`。`shutdown` 不重新开放配置。
+- **环境隔离**：`set_env()` 设置本宿主的环境快照，默认空。各成员上的 `context::env()` 和 `request_stream::env()` 读取该快照；共用同一 Worker 的不同宿主仍各自独立。
 - **Worker 装配与收尾**：启动时在各成员 Worker 上创建本地状态和已安装的能力。启动失败先关闭并汇合已准备的资源再传播异常；正常退出时等待 `shutdown`，让会话、能力和托管刷新任务退役后再停止调用方的循环与阻塞池。仅调用 `request_stop()` 不等于已完成收尾。
 
 在 `start()` 前配置监听、环境、可信代理、静态根与[能力目录](#api-worker-capability-h)。启动后修改抛 `std::logic_error`。`request_stop()` 任意线程可调用，只停止本宿主；循环必须继续驱动到退役完成。

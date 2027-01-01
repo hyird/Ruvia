@@ -63,6 +63,9 @@ http_server_group_state::http_server_group_state(std::span<const worker_ref> wor
     http_server_options options;
     options.set_server(std::move(config));
     options.worker_count_ = workers.size();
+    // Each member captures the address when constructing its worker services.
+    // set_env() swaps the snapshot in place until startup seals configuration.
+    options.env_ = &env_;
 #if defined(RUVIA_ENABLE_HTTP3)
     directory_ = std::make_shared<http3_worker_directory>(workers.size());
 #endif

@@ -196,20 +196,11 @@ std::vector<borrowed_clients::binding_type>::const_iterator borrowed_clients::lo
 }
 
 void borrowed_clients::bind(const worker_ref& worker, const borrowed_client_installer& binding) {
-    if (worker.id() != binding.worker_) {
-        throw std::invalid_argument("borrowed client must belong to the host worker");
-    }
-    const auto alias = binding.alias_.view();
-    validate_capability_alias(alias, "borrowed client alias must not be empty");
-    const auto pos = lower_bound(binding.key_, alias);
-    if (pos != bindings_.end() && pos->key_ == binding.key_ && pos->alias_ == alias) {
-        throw std::invalid_argument("borrowed client alias is already bound");
-    }
-    bindings_.insert(pos, binding_type{binding.key_, std::string(alias), binding.client_});
+    bind(worker, binding.key_, binding.worker_, binding.alias_.view(), binding.client_);
 }
 
-void borrowed_clients::bind(const worker_ref& worker, const void* key, const worker_ref& client_worker, std::string_view alias, const void* client) {
-    if (worker.id() != client_worker.id()) {
+void borrowed_clients::bind(const worker_ref& worker, const void* key, worker_id client_worker, std::string_view alias, const void* client) {
+    if (worker.id() != client_worker) {
         throw std::invalid_argument("borrowed client must belong to the host worker");
     }
     validate_capability_alias(alias, "borrowed client alias must not be empty");

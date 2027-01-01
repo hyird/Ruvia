@@ -174,9 +174,11 @@ namespace ruvia {
 
 namespace {
 
-using app_hook_vector_member = std::vector<detail::callback_registration<app_hook>> detail::application_config::*;
+template <typename callback_type>
+using app_hook_vector_member = std::vector<detail::callback_registration<callback_type>> detail::application_config::*;
 
-application& append_app_hook_stopped(application& app, detail::app_state& state_value, app_hook_vector_member member, app_hook hook, const char* running_message, const char* null_message) {
+template <typename callback_type>
+application& append_app_hook_stopped(application& app, detail::app_state& state_value, app_hook_vector_member<callback_type> member, callback_type&& hook, const char* running_message, const char* null_message) {
     {
         std::lock_guard lock(state_value.mutex_);
         detail::ensure_app_not_running(state_value.lifecycle_.active(), running_message);
@@ -281,31 +283,7 @@ application& application::clear_stop_hooks() & {
 }
 
 application& application::add_background_task(app_background_task task_value) & {
-    auto& state_value = *state_;
-    {
-        std::lock_guard lock(state_value.mutex_);
-        detail::ensure_app_not_running(state_value.lifecycle_.active(), "cannot register background task while app is running");
-    }
-    auto owned = detail::own_callback(std::move(task_value));
-    if (!owned) {
-        throw std::invalid_argument("background task must not be null");
-    }
-    const auto ensure_stopped = [&state_value] {
-        detail::ensure_app_not_running(state_value.lifecycle_.active(), "cannot register background task while app is running");
-    };
-    detail::with_locked_vector_capacity(
-        state_value.mutex_, state_value.config_.background_tasks_,
-        [&]() -> std::size_t {
-        ensure_stopped();
-        auto& tasks = state_value.config_.background_tasks_;
-        if (tasks.size() < tasks.capacity()) {
-            tasks.push_back(std::move(owned));
-            return 0;
-        }
-        return detail::locked_vector_growth_capacity(tasks.capacity());
-    },
-        ensure_stopped);
-    return *this;
+    return append_app_hook_stopped(*this, *state_, &detail::application_config::background_tasks_, std::move(task_value), "cannot register background task while app is running", "background task must not be null");
 }
 
 application& application::clear_background_tasks() & {
