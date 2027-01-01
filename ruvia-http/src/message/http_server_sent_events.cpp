@@ -292,17 +292,13 @@ sse_parse_result sse_parser::parse(std::string_view input) & try {
             }
             if (colon) {
                 ++position;
-                skip_optional(' ');
+                if (field_ != field_kind::ignored) {
+                    skip_optional(' ');
+                }
                 continue;
             }
         } else if (field_ == field_kind::ignored) {
-            // Below one word, discarded text needs only the line break.
-            const auto stop = rest.size() < sizeof(std::uint64_t) ? rest.find_first_of("\r\n") : scan_sse_value(rest, '\n').size_;
-            if (stop == std::string_view::npos) {
-                position = input.size();
-                break;
-            }
-            position += stop;
+            position += scan_sse_value(rest, '\n').size_;
         } else if (field_ == field_kind::retry) {
             position += consume_retry(rest);
             if (field_ == field_kind::ignored) {
@@ -324,11 +320,13 @@ sse_parse_result sse_parser::parse(std::string_view input) & try {
                 field_ = field_kind::ignored;
                 continue;
             }
-            auto& target = field_value();
-            if (prefix.non_ascii_ && utf8_start_ == std::string::npos) {
-                utf8_start_ = target.size();
+            if (prefix.size_ != 0) {
+                auto& target = field_value();
+                if (prefix.non_ascii_ && utf8_start_ == std::string::npos) {
+                    utf8_start_ = target.size();
+                }
+                target.append(rest.data(), prefix.size_);
             }
-            target.append(rest.data(), prefix.size_);
         }
         if (position == input.size()) {
             break;
