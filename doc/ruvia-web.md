@@ -974,11 +974,17 @@ rt.routes([](ruvia::routes& r) {
         co_await c.response().stream().finish();
     });
     r.websocket("/ws", [](ruvia::upgraded_context&, ruvia::websocket& ws) -> ruvia::task<void> {
-        while (auto message = co_await ws.read()) {
-            if (!*message) {
-                break;
+        for (;;) {
+            auto message = co_await ws.read();
+            if (!message) {
+                throw std::system_error(message.error(), "websocket read");
             }
-            (void)co_await ws.send_borrowed(**message);
+            if (!*message) {
+                co_return;
+            }
+            if (auto sent = co_await ws.send_borrowed(**message); !sent) {
+                throw std::system_error(sent.error(), "websocket echo");
+            }
         }
     });
 });
@@ -1535,15 +1541,21 @@ ruvia::task<void> proxy(ruvia::request_stream& stream) {
             stream.request().known_method() == ruvia::http_known_method::connect ? ruvia::http_status::ok
                                                                                  : ruvia::http_status::switching_protocols);
         auto& tunnel = accepted.tunnel();
-        while (auto chunk = co_await tunnel.read()) {
+        for (;;) {
+            auto chunk = co_await tunnel.read();
+            if (!chunk) {
+                throw std::system_error(chunk.error(), "tunnel read");
+            }
             if (!*chunk) {
                 break;
             }
-            if (!(co_await tunnel.write(**chunk))) {
-                co_return;
+            if (auto sent = co_await tunnel.write(**chunk); !sent) {
+                throw std::system_error(sent.error(), "tunnel echo");
             }
         }
-        (void)co_await tunnel.finish();
+        if (auto done = co_await tunnel.finish(); !done) {
+            throw std::system_error(done.error(), "tunnel finish");
+        }
         co_return;
     }
     const std::array head{ruvia::http_header_view{"content-type", "application/octet-stream"}};
@@ -1742,15 +1754,18 @@ inline const ruvia::websocket_route_config chat_ws_options{
 };
 
 ruvia::task<void> echo(ruvia::upgraded_context&, ruvia::websocket& ws) {
-    while (auto message = co_await ws.read()) {
-        if (!*message) {
-            break;
+    for (;;) {
+        auto message = co_await ws.read();
+        if (!message) {
+            throw std::system_error(message.error(), "websocket read");
         }
-        if (!(co_await ws.send_borrowed(**message))) {
+        if (!*message) {
             co_return;
         }
+        if (auto sent = co_await ws.send_borrowed(**message); !sent) {
+            throw std::system_error(sent.error(), "websocket echo");
+        }
     }
-    (void)co_await ws.close({.code_ = ruvia::websocket_close_status::normal_closure, .reason_ = "bye"});
 }
 ```
 
@@ -1842,35 +1857,27 @@ ruvia::task<void> echo(ruvia::upgraded_context&, ruvia::websocket& ws) {
 - **UDP 长度**：`udp()` 收到 Context ID 0 的 UDP 负载超过 65527 字节时中止对应流（RFC 9298 §5）。可靠 DATAGRAM Capsule 读完 ID 即可判定，无须先缓存整个负载；未知 ID 仍静默丢弃。
 - **预算**：服务端隧道的入站队列与保留读缓冲分别计入连接级与 worker 级入站缓冲预算（`server_config::max_inbound_buffer_bytes_per_connection_` / `_per_worker_`），超出时读取抛 `std::bad_alloc`；客户端隧道每次写入受 `http_client_tunnel_config::max_chunk_bytes_` 约束（`std::length_error`），传输失败、中断与已关闭隧道上的操作返回 `std::error_code`（`http_client_errc` 或 `std::errc`）。
 
+以下使用 [实时会话示例](../examples/realtime_tunnels.cpp) 的 `require_io`：失败时保留错误码抛出 `std::system_error`，只有正常 EOF 才结束循环并调用 `finish()`。
+
 ```cpp
 ruvia::task<void> handle_connect(ruvia::upgraded_context&, ruvia::http_tunnel& tunnel) {
-    while (auto chunk = co_await tunnel.read()) {
-        if (!*chunk) {
-            break;
-        }
-        if (!(co_await tunnel.write(**chunk))) {
-            co_return;
-        }
+    while (auto chunk = require_io(co_await tunnel.read(), "tunnel read")) {
+        require_io(co_await tunnel.write(*chunk), "tunnel echo");
     }
-    (void)co_await tunnel.finish();
+    require_io(co_await tunnel.finish(), "tunnel finish");
 }
 
 ruvia::task<void> handle_udp(ruvia::upgraded_context&, ruvia::http_tunnel& tunnel) {
     auto udp = tunnel.udp();
-    while (auto datagram = co_await udp.read()) {
-        if (!*datagram) {
-            break;
-        }
-        if (!(co_await udp.write((*datagram)->bytes()))) {
-            co_return;
-        }
+    while (auto datagram = require_io(co_await udp.read(), "datagram read")) {
+        require_io(co_await udp.write(datagram->bytes()), "datagram echo");
     }
-    (void)co_await udp.finish();
+    require_io(co_await udp.finish(), "datagram finish");
 }
 ```
 
 - **通道**：一个读取与一个输出操作可并发；操作在启动时占用通道，未启动冷任务可共存。
-- **读取中断**：`operation` 超时/停止只结束本次读取并返回 `std::errc::timed_out` / `operation_canceled`，不丢输入，半个 Capsule 留给下一次读取。
+- **读取中断**：`operation` 超时/停止只结束本次读取并返回 `std::errc::timed_out` / `operation_canceled`，不丢输入，半个 Capsule 留给下一次读取。客户端显式 `abort()` 则终止隧道，后续字节流读取返回错误，不再交付缓冲数据或正常 EOF。
 - **输出中断**：`write()` / `finish()` 中的超时或停止中止隧道（部分写出无法撤回）并返回错误码；启动前已停止则不发送任何内容。
 - **半关闭**：`finish()` 只关闭发送方向，读取继续到对端 EOF；成功后幂等。
 - **原生数据报**：HTTP/3 在协商 `SETTINGS_H3_DATAGRAM` 与 QUIC DATAGRAM 且在路径上限内时使用原生数据报，否则使用可靠 DATAGRAM Capsule。正常 `finish()` 不会让 FIN 在本地越过该流已排队的数据报；原生数据报不重传，成功 `write()` 或 `finish()` 均不代表对端已收到。
@@ -2529,21 +2536,28 @@ auto result = co_await ruvia::http(c).get("/users").headers(std::move(headers)).
 
 ```cpp
 ruvia::tcp_client client(worker, {.host_ = "example.com", .port_ = ruvia::port_number(443), .alpn_ = {"http/1.1"}});
-if (auto ok = co_await client.connect(); !ok) {
-    co_await client.shutdown();
-    co_return;
+auto result = co_await client.connect();
+if (result) {
+    std::vector<ruvia::outbound_bytes> parts;
+    parts.emplace_back("GET / HTTP/1.1\r\n");
+    parts.emplace_back("Host: example.com\r\nConnection: close\r\n\r\n");
+    result = co_await client.writev(std::move(parts));
 }
-std::vector<ruvia::outbound_bytes> parts;
-parts.emplace_back("GET / HTTP/1.1\r\n");
-parts.emplace_back("Host: example.com\r\nConnection: close\r\n\r\n");
-(void)co_await client.writev(std::move(parts));
-while (auto bytes = co_await client.read()) {
+while (result) {
+    auto bytes = co_await client.read();
+    if (!bytes) {
+        result = tl::unexpected(bytes.error());
+        break;
+    }
     if (!*bytes) {
         break;
     }
     // **bytes 借用至下一次 read 启动
 }
 co_await client.shutdown();
+if (!result) {
+    throw std::system_error(result.error(), "TCP exchange");
+}
 ```
 
 - **明文**：TLS 默认验证身份；明文须显式设置 `tls_.mode_ = client_tls_mode::disabled`，此时 `alpn_` 必须为空。

@@ -734,6 +734,7 @@ public:
         return read_operation_ != nullptr && read_operation_->interrupted();
     }
     void throw_if_read_interrupted() const;
+    void throw_if_tunnel_aborted() const;
     void throw_if_output_interrupted() const;
     [[nodiscard]] operation_options downstream_step(const operation_steps& steps) const;
     [[noreturn]] void rethrow_downstream_failure(const operation_steps& steps) const;

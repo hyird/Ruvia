@@ -950,6 +950,15 @@ void detail::http_client_response_state::throw_if_read_interrupted() const {
     }
 }
 
+void detail::http_client_response_state::throw_if_tunnel_aborted() const {
+    // A local abort wins over queued data and peer FIN, even before the
+    // exchange publishes its terminal failure.
+    if (flags_.abandoned_ && accepted_tunnel()) {
+        rethrow_response_failure();
+        throw make_response_error(std::make_error_code(std::errc::operation_canceled), "HTTP client tunnel aborted");
+    }
+}
+
 operation_options detail::http_client_response_state::downstream_step(const operation_steps& steps) const {
     auto step = steps.try_next();
     if (!step.has_value()) {
@@ -1186,11 +1195,14 @@ task<tl::expected<std::conditional_t<std::is_void_v<view>, void, std::optional<v
     auto activity = acquire_lane(state_value.flags_.body_operation_active_, "HTTP client response body operation is already active");
     try {
         const http_client_operation_interruption interruption(state_value, http_client_operation_lane::read, operation);
-        promote_pending_body();
-        while (awaiting_body_delivery()) {
+        for (;;) {
+            throw_if_tunnel_aborted();
+            promote_pending_body();
+            if (!awaiting_body_delivery()) {
+                break;
+            }
             co_await body_signal_.wait();
             throw_if_read_interrupted();
-            promote_pending_body();
         }
         const auto buffered = buffered_body();
         if (body_.offset_ == buffered.size()) {

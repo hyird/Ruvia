@@ -507,9 +507,8 @@ public:
         return read_more(buffer, []() noexcept {}, asio::cancellation_slot{});
     }
 
-    // A cancellation emitted on `slot` wakes the wait; `check` runs before
-    // every wait and may throw to abandon it. Input that has not been
-    // consumed stays queued for the next read_more().
+    // Cancellation and input may share a wake. Check before consuming
+    // queued bytes or EOF so an interrupted read leaves them available.
     template <typename check_type>
     [[nodiscard]] task<bool> read_more(http_io_buffer& buffer, check_type check, asio::cancellation_slot slot, inbound_buffer_reservation* reservation = nullptr) {
         const wake_assignment assignment(signal_, slot);
@@ -518,6 +517,7 @@ public:
         };
         for (;;) {
             derived().require_live();
+            check();
             // Return any prior view's credit before an append can throw or
             // the reader can wait for more input.
             if (body_queue_.release_active()) {
@@ -530,7 +530,6 @@ public:
                 co_return false;
             }
             derived().require_live();
-            check();
             co_await signal_.wait();
         }
     }

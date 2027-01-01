@@ -95,12 +95,13 @@ public:
     explicit http3_tunnel_transport(http3_session::dispatch_adapter& io) noexcept;
 
     // Like read_more(): a cancellation emitted on `slot` wakes the wait and
-    // `check` runs before every wait; unread input stays queued.
+    // `check` runs before consuming any input on resumption.
     template <typename check_type>
     [[nodiscard]] task<std::optional<http_tunnel_input>> read_datagram(check_type check, asio::cancellation_slot slot) {
         const wake_assignment assignment(signal_, slot);
         for (;;) {
             require_live();
+            check();
             // Reliable input is not starved by a native datagram flood.
             if (auto bytes = body_queue_.take_queued(); !bytes.empty()) {
                 io_.engine_.wake_writer();
@@ -112,7 +113,6 @@ public:
             if (io_.stream_.request_ended()) {
                 co_return std::nullopt;
             }
-            check();
             co_await signal_.wait();
         }
     }

@@ -773,6 +773,9 @@ void http_client_pool::abandon_response(http_client_response_state& state_value,
         return;
     }
     state_value.flags_.abandoned_ = true;
+    if (state_value.accepted_tunnel()) {
+        state_value.body_signal_.notify();
+    }
     state_value.request_informational_stop();
     const bool bound = state_value.visit_stream([malformed](auto& stream) noexcept {
         stream.abandon(malformed);
@@ -871,6 +874,7 @@ task<tl::expected<std::optional<http_tunnel_input>, std::error_code>> http_clien
     try {
         const http_client_operation_interruption interruption(state, http_client_operation_lane::read, operation);
         for (;;) {
+            state.throw_if_tunnel_aborted();
             state.release_consumed_body_prefix();
             if (state.body_.offset_ < state.body_.buffered_.size()) {
                 http_tunnel_input result{state.body_.buffered_.take_string_from(state.body_.offset_), false};
@@ -899,7 +903,7 @@ task<tl::expected<std::optional<http_tunnel_input>, std::error_code>> http_clien
                 }
             }
             state.rethrow_response_failure();
-            if (state.flags_.pool_closed_ || state.flags_.abandoned_) {
+            if (state.flags_.pool_closed_) {
                 co_return tl::unexpected(make_error_code(http_client_errc::closing));
             }
             if (state.receive_complete()) {
@@ -908,8 +912,8 @@ task<tl::expected<std::optional<http_tunnel_input>, std::error_code>> http_clien
             if (state.pool_ == nullptr) {
                 co_return tl::unexpected(make_error_code(http_client_errc::closing));
             }
-            state.throw_if_read_interrupted();
             co_await state.body_signal_.wait();
+            state.throw_if_read_interrupted();
         }
     } catch (const client_failure_exception& error) {
         co_return tl::unexpected(error.code());

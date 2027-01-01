@@ -248,8 +248,11 @@ TEST(Ruvia, http2_client_tunnel_and_capsule_lifecycle) {
                         EXPECT_EQ(echoed, "greeting");
                     }
                     if (round == 3) {
+                        auto late_read = tunnel.stream().read();
                         tunnel.stream().abort();
                         EXPECT_TRUE(tunnel.stream().aborted() && !tunnel.stream().connected());
+                        const auto aborted = co_await std::move(late_read);
+                        EXPECT_TRUE(!aborted && aborted.error() == std::errc::operation_canceled);
                         EXPECT_FALSE((co_await tunnel.stream().write("late")).has_value());
                         EXPECT_EQ(co_await get_text(origin, "/sibling"), "sibling");
                         retained_tunnel.emplace(std::move(tunnel));
@@ -470,6 +473,7 @@ TEST(Ruvia, http2_tunnel_held_read_views_count_against_inbound_budgets) {
         ruvia::test::run_on_loop([worker_budget](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
             ruvia::test::tcp_port_reservation port(io);
             std::deque<std::pair<std::size_t, bool>> reads;
+            std::exception_ptr handler_failure;
             ruvia::worker_signal read_ready(worker), exit_ready(worker), permit(worker), release(worker);
             bool releasing = false, stopping = false;
             unsigned entered = 0, retired = 0, intact = 0;
@@ -490,11 +494,7 @@ TEST(Ruvia, http2_tunnel_held_read_views_count_against_inbound_budgets) {
                         std::optional<std::span<const std::byte>> view;
                         bool limited = false;
                         try {
-                            if (const auto res = co_await t.read({.timeout_ = 5s})) {
-                                view = *res;
-                            } else {
-                                limited = true;
-                            }
+                            view = unwrap_client(co_await t.read({.timeout_ = 5s}));
                         } catch (const std::bad_alloc&) {
                             limited = true;
                         }
@@ -516,6 +516,10 @@ TEST(Ruvia, http2_tunnel_held_read_views_count_against_inbound_budgets) {
                         }
                     }
                 } catch (...) {
+                    if (!handler_failure) {
+                        handler_failure = std::current_exception();
+                    }
+                    read_ready.notify();
                     req.transport().reset_stream();
                 }
                 ++retired;
@@ -541,8 +545,11 @@ TEST(Ruvia, http2_tunnel_held_read_views_count_against_inbound_budgets) {
                     const auto bb = unwrap_client(co_await barrier.bytes());
                     EXPECT_EQ(bb.text(), "barrier");
                     permit.notify();
-                    while (reads.empty()) {
+                    while (reads.empty() && !handler_failure) {
                         co_await read_ready.wait();
+                    }
+                    if (handler_failure) {
+                        std::rethrow_exception(handler_failure);
                     }
                     auto r = reads.front();
                     reads.pop_front();
@@ -563,8 +570,7 @@ TEST(Ruvia, http2_tunnel_held_read_views_count_against_inbound_budgets) {
                 }
                 EXPECT_TRUE(held >= 2U && limited);
                 const auto reset_read = co_await tunnels.back().stream().read({.timeout_ = 5s});
-                const bool reset = !reset_read && reset_read.error() != std::make_error_code(std::errc::timed_out);
-                EXPECT_TRUE(reset);
+                EXPECT_TRUE(!reset_read && reset_read.error() == ruvia::http_client_errc::protocol_error);
                 for (unsigned i = 0; i != held; ++i) {
                     check_client(co_await tunnels[i].stream().finish({.timeout_ = 5s}));
                 }
@@ -578,8 +584,8 @@ TEST(Ruvia, http2_tunnel_held_read_views_count_against_inbound_budgets) {
                     EXPECT_FALSE(unwrap_client(co_await tunnels[i].stream().read({.timeout_ = 5s})).has_value());
                 }
                 const auto [rsz, rlim] = co_await queue_and_read(64);
-                const auto rtext = co_await tunnels.back().stream().read_text({.timeout_ = 5s});
-                EXPECT_TRUE(!rlim && rsz == 64U && rtext && *rtext == std::optional<std::string_view>("held"));
+                const auto rtext = unwrap_client(co_await tunnels.back().stream().read_text({.timeout_ = 5s}));
+                EXPECT_TRUE(!rlim && rsz == 64U && rtext == std::optional<std::string_view>("held"));
                 check_client(co_await tunnels.back().stream().finish({.timeout_ = 5s}));
                 EXPECT_FALSE(unwrap_client(co_await tunnels.back().stream().read({.timeout_ = 5s})).has_value());
                 while (retired < tunnels.size()) {
@@ -600,6 +606,9 @@ TEST(Ruvia, http2_tunnel_held_read_views_count_against_inbound_budgets) {
             EXPECT_TRUE(entered == retired && server.stats().active_connections_ == 0U);
             if (err) {
                 std::rethrow_exception(err);
+            }
+            if (handler_failure) {
+                std::rethrow_exception(handler_failure);
             }
         });
     }
