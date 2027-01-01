@@ -100,8 +100,7 @@ struct media_candidates final {
 };
 
 struct http_media_type_parameters final {
-    static constexpr std::size_t max_parameters = 64;
-    static_assert(max_parameters <= std::numeric_limits<std::uint64_t>::digits);
+    static_assert(max_media_parameters <= std::numeric_limits<std::uint64_t>::digits);
 
     // RFC 9110 §5.6.6: name=value is contiguous. A lookup supplies the
     // name length; checking '=' distinguishes a name from a longer prefix.
@@ -117,8 +116,8 @@ struct http_media_type_parameters final {
         }
     };
     struct storage_type final {
-        std::array<parameter, max_parameters> values_;
-        std::array<std::uint8_t, max_parameters> previous_;
+        std::array<parameter, max_media_parameters> values_;
+        std::array<std::uint8_t, max_media_parameters> previous_;
     };
 
     // Each offer owns its bucket heads, but links share the same slice as
@@ -168,7 +167,7 @@ struct http_media_type_parameters final {
         }
         const auto field_role = candidates ? http_field_list_role::recipient : http_field_list_role::sender;
         const auto read_parameter = [&](std::string_view name, std::string_view& remaining) noexcept {
-            if (size_ + static_cast<std::size_t>(quality_.has_value()) == max_parameters) {
+            if (size_ + static_cast<std::size_t>(quality_.has_value()) == max_media_parameters) {
                 return false;
             }
             // A weight counts against the cap but never constrains the offer.
@@ -207,7 +206,7 @@ struct http_media_type_parameters final {
                 return candidates->constrain(name, fragment, true);
             }
             const auto index = first_ + size_;
-            if (index == max_parameters || parameter_value.empty()) {
+            if (index == max_media_parameters || parameter_value.empty()) {
                 return false;
             }
             auto& head = heads_[bucket(name)];
@@ -924,7 +923,7 @@ std::optional<std::string_view> negotiate_request_media_type(const http_request&
             offer.parameters_.storage_ = &storage;
             offer.parameters_.first_ = used;
             if (!detail::http_parse_media_type(offers[count], offer.parts_, offer.parameters_)) {
-                if (used != 0 && used + offer.parameters_.size_ == detail::http_media_type_parameters::max_parameters) {
+                if (used != 0 && used + offer.parameters_.size_ == detail::max_media_parameters) {
                     // Earlier offers filled the scratch space. Give this one
                     // its full 64-parameter allowance in the next batch.
                     break;

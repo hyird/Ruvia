@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "fields/http_field_text.h"
+#include "fields/http_negotiation_common.h"
 #include "message/http_message_access.h"
 #include "message/http_message_framing_fields.h"
 #include "ruvia/decimal_text.h"
@@ -107,7 +108,7 @@ public:
                 if (is_legacy_coding(member)) {
                     break;
                 }
-                can_omit_weight_ = !member.starts_with(';');
+                reset_weight_budget(member);
                 parameter_ = parameter_kind::other;
                 ++size;
             } else if (is_http_ows_char(ch)) {
@@ -173,7 +174,7 @@ public:
         if (separator == ';') {
             // RFC 9110 §§5.6.6, 12.5.1: Accept media ranges can have
             // empty parameter slots. They contribute no constraints.
-            if (field_name_ == "accept" && can_omit_weight_) {
+            if (field_name_ == "accept" && weight_budget_ >= 0) {
                 while (line_.starts_with(';')) {
                     line_.remove_prefix(1);
                     detail::skip_http_ows(line_);
@@ -182,13 +183,18 @@ public:
                     return next_member();
                 }
             }
-            if (field_name_ == "accept" && parameter_named("charset")) {
-                parameter_ = parameter_kind::charset;
-            } else if (parameter_named("q")) {
-                if (std::exchange(can_omit_weight_, false) && line_[1] == '=' && consume_default_weight()) {
+            if (parameter_named("q")) {
+                if (std::exchange(weight_budget_, -1) > 0 && line_[1] == '=' && consume_default_weight()) {
                     return next_member();
                 }
                 parameter_ = parameter_kind::weight;
+            } else {
+                if (weight_budget_ > 0) {
+                    --weight_budget_;
+                }
+                if (field_name_ == "accept" && parameter_named("charset")) {
+                    parameter_ = parameter_kind::charset;
+                }
             }
             return "; ";
         }
@@ -303,6 +309,14 @@ private:
         return detail::is_legacy_coding_token(coding) && parameter_ends_here(member.substr(coding.size()));
     }
 
+    // Zero still allows empty media parameter slots, but not a 65th
+    // parameter. A missing member or a prior weight disables both edits.
+    void reset_weight_budget(std::string_view member) noexcept {
+        constexpr int media_limit = detail::max_media_parameters;
+        const int limit = field_name_ == "accept" ? media_limit : 1;
+        weight_budget_ = member.starts_with(';') ? -1 : limit;
+    }
+
     void begin_member() noexcept {
         while (line_.starts_with(',')) {
             line_.remove_prefix(1);
@@ -311,7 +325,7 @@ private:
         if (is_legacy_coding(line_)) {
             line_.remove_prefix(2);
         }
-        can_omit_weight_ = !line_.starts_with(';');
+        reset_weight_budget(line_);
     }
 
     [[nodiscard]] std::string_view next_member() noexcept {
@@ -324,7 +338,7 @@ private:
     std::string_view field_name_;
     std::string_view line_;
     bool fold_separators_;
-    bool can_omit_weight_{false};
+    int weight_budget_{};
     quote_mode quote_{quote_mode::none};
     parameter_kind parameter_{parameter_kind::other};
     char folded_{};

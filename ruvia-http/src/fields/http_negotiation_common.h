@@ -11,6 +11,7 @@
 namespace ruvia::detail {
 
 inline constexpr std::size_t offer_batch_size = 8;
+inline constexpr std::size_t max_media_parameters = 64;
 
 enum class http_media_type_use { syntax,
     content_type,
