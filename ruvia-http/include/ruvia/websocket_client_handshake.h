@@ -72,7 +72,8 @@ public:
     // Validates the subprotocols and the deflate offer, including its deflater.
     static void validate_configuration(websocket_client_negotiation_config_view config);
     explicit websocket_client_negotiation(websocket_client_negotiation_config_view config);
-    websocket_client_negotiation(websocket_client_negotiation&&) noexcept = default;
+    // The source retains only the WebSocket version, with no optional offers.
+    websocket_client_negotiation(websocket_client_negotiation&& other) noexcept;
     websocket_client_negotiation& operator=(websocket_client_negotiation&&) = delete;
     websocket_client_negotiation(const websocket_client_negotiation&) = delete;
     websocket_client_negotiation& operator=(const websocket_client_negotiation&) = delete;

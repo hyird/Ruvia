@@ -321,20 +321,40 @@ private:
         auto rest = value.substr(length);
         detail::skip_http_ows(rest);
         if (!rest.empty() && !rest.starts_with(',')) {
-            if (field_name_ != "accept") {
-                return false;
-            }
-            const auto suffix = rest.substr(0, http_find_unquoted_delimiter(rest, 0, ','));
-            auto budget = weight_budget_;
-            const auto read_constraint = [&budget](std::string_view name, std::string_view& input) noexcept {
-                return --budget > 0 && !http_ascii_equals_ignore_case(name, "q") && !detail::consume_http_parameter_value(input).empty();
-            };
-            if (!detail::consume_http_parameters(suffix, read_constraint)) {
+            if (field_name_ != "accept" || !valid_weight_suffix(rest)) {
                 return false;
             }
             skip_parameter_separators(rest);
         }
         line_ = rest;
+        return true;
+    }
+
+    [[nodiscard]] bool valid_weight_suffix(std::string_view rest) const noexcept {
+        auto budget = weight_budget_;
+        const auto read_constraint = [&budget](std::string_view name, std::string_view& input) noexcept {
+            return --budget > 0 && !http_ascii_equals_ignore_case(name, "q") && detail::consume_http_list_parameter_value(input);
+        };
+        bool quoted = false;
+        const auto valid_part = [&](std::string_view input) noexcept {
+            const bool continued = quoted;
+            input = input.substr(0, detail::http_scan_unquoted_delimiter(input, 0, ',', quoted));
+            return (!continued || detail::consume_http_list_quoted_tail(input)) && detail::consume_http_parameters(input, read_constraint);
+        };
+        if (!valid_part(rest)) {
+            return false;
+        }
+        if (quoted) {
+            // A field boundary inside a quoted value contributes data, not a
+            // new member. Look ahead without advancing the emitting cursor.
+            auto lookahead = *this;
+            lookahead.quote_ = quote_mode::literal;
+            do {
+                if (!lookahead.next_line() || !valid_part(lookahead.line_)) {
+                    return false;
+                }
+            } while (quoted);
+        }
         return true;
     }
 

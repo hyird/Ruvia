@@ -423,7 +423,7 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
         if (const auto error = impl_->raw_header_inspector_.inspect_fin(*native_id); error < 0) {
             return impl_->fail(error);
         }
-        if ((*native_id & 3) == 0 && (impl_->role_ == http_connection_role::client || impl_->local_settings_.enable_h3_datagram_)) {
+        if ((*native_id & 3) == 0) {
             if (auto* stream = impl_->find_stream(*native_id)) {
                 stream->received_fin_ = true;
             }

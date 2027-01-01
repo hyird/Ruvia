@@ -2585,7 +2585,7 @@ RFC 9111 / RFC 9213 缓存相关字段的解析与改写原语：`Cache-Control`
 
 `Vary: Accept` 也按明确指定的媒体类型忽略以下参数值的 ASCII 大小写：`text/calendar` 的 `method`、`component`，`application/atom+xml` 的 `type`，`message/external-body` 的 `access-type`、`permission`、`mode`，以及 `multipart/related` 的 `type`、`multipart/signed` 和 `multipart/encrypted` 的 `protocol`、`multipart/report` 的 `report-type`。`boundary` 仍区分大小写。升级后，包含这些参数的旧缓存键可能无法命中。
 
-`Vary: Accept` 忽略引号外的空参数槽。单个 `q=1` 后还有媒体参数时，若能在当前字段行内完整解析该成员且未超出参数上限，也省略默认权重。例如 `text/plain;q=1;;profile=Blue` 与 `text/plain;profile=Blue` 共用缓存键；`text/plain;q=0.5;;profile=Blue` 则保留权重和 `profile` 约束（[RFC 9110 §5.6.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.6)、[§12.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1)）。
+`Vary: Accept` 忽略引号外的空参数槽。单个 `q=1` 后还有媒体参数时，若能完整解析该成员且未超出参数上限，也省略默认权重。带引号的参数值跨越同名字段行时，连接行的 `, ` 属于参数值，仍须检查闭引号后的参数。例如 `text/plain;q=1;;profile=Blue` 与 `text/plain;profile=Blue` 共用缓存键；`text/plain;q=0.5;;profile=Blue` 则保留权重和 `profile` 约束（[RFC 9110 §5.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.2)、[§12.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1)）。
 
 带引号的 `q` 权重不是标准写法，上游可能采用不同的容错规则。因此 `q="0.5"` 和 `q="0\.5"` 在本地协商时等价，但不共用缓存键。
 
@@ -4017,7 +4017,7 @@ if (auto* parsed = step.get_if<ruvia::http1_parsed_client_response_head>()) {
 | `peer_capability_unavailable` | 共有 | 对端 SETTINGS 未启用该特性 |
 | `peer_settings_pending` | 仅 HTTP/3 | 操作依赖尚未到达的对端 SETTINGS（RFC 9114 §7.2.4）；待 `peer_settings()` 报告后重试 |
 | `backpressured` | 仅 HTTP/3 | `submit_origin_advertisement()` 发现控制流输出预算已满；确认释放后重试 |
-| `peer_stream_limit_reached` | 仅 HTTP/2 | 新请求或空闲请求流的 `PRIORITY_UPDATE` 超过对端 `SETTINGS_MAX_CONCURRENT_STREAMS`（RFC 9113 §5.1.2、RFC 9218 §7.1）；额度释放后重试 |
+| `peer_stream_limit_reached` | 仅 HTTP/2 | 新请求或请求流的 `PRIORITY_UPDATE` 超过对端 `SETTINGS_MAX_CONCURRENT_STREAMS`（RFC 9113 §5.1.2、RFC 9218 §7.1）；额度释放后重试 |
 | `local_stream_capacity_reached` | 仅 HTTP/2 | `submit_request_head()` 发现本端固定流容量已占满；请求流关闭后重试 |
 
 `http_finish_status`（结束发送半边的结果）：
@@ -4412,7 +4412,7 @@ DATA 提交（双角色）：
 - 通用字节合法的 `Expect` 成员按所有者既有的 417/忽略策略分类，不因成员语法被判为畸形。
 - 收到的请求 `TE` 允许空列表并忽略空成员，每个非空成员必须是 `trailers`（不区分大小写）；响应 `TE` 即使为空也是畸形。
 - 新生成的 OPTIONS 请求携带正文时须有 `Content-Type`，发送 TRACE 不得有正文。接收方按消息分帧消费内容，不因上述发送方约束单独拒绝请求（RFC 9110 §§9.3.7、9.3.8）。
-- 活跃请求流与收到 `PRIORITY_UPDATE` 的空闲请求流合计受并发上限约束。`PRIORITY_UPDATE` 使总数超限是连接级 `PROTOCOL_ERROR`；打开低编号请求流使总数超限时，仅以 `REFUSED_STREAM` 拒绝该流，保留高编号空闲流的优先级（[RFC 9218 §7.1](https://www.rfc-editor.org/rfc/rfc9218.html#section-7.1)、[RFC 9113 §5.1.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-5.1.2)）。
+- 活跃请求流与收到 `PRIORITY_UPDATE` 的空闲请求流合计受并发上限约束。服务端收到降低上限的 SETTINGS ACK 后，若合计已超限，即使更新的是活跃请求流，也按连接级 `PROTOCOL_ERROR` 处理。推送流的更新不占请求额度。打开低编号请求流使总数超限时，仅以 `REFUSED_STREAM` 拒绝该流，保留高编号空闲流的优先级（[RFC 9218 §7.1](https://www.rfc-editor.org/rfc/rfc9218.html#section-7.1)、[RFC 9113 §5.1.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-5.1.2)）。
 
 异常与失败：
 
@@ -4568,7 +4568,7 @@ nghttp3 在帧层识别的格式错误（伪首部缺失或非法、连接专属
   | `http3_transport_action_origin::local` | 编解码器要求 QUIC 拥有者发送此帧（须执行） |
   | `http3_transport_action_origin::peer` | 对端的帧，已应用于编解码器；禁止回显 |
 
-  `stream_id()`、`action()`、`received_error()`、`error()`、`origin()` 为只读访问器。执行本地动作时发送 `received_error()` 原始值；判断错误时使用 `error()`，未知码按 `no_error` 处理。畸形消息（RFC 9114 §4.1.2）通常触发本地 STOP_SENDING 与 RESET_STREAM（`H3_MESSAGE_ERROR`）；因 FIN 缺少最终响应头时只复位发送方向。此后没有消息事件提及该流。
+  `stream_id()`、`action()`、`received_error()`、`error()`、`origin()` 为只读访问器。执行本地动作时发送 `received_error()` 原始值；判断错误时使用 `error()`，未知码按 `no_error` 处理。畸形消息（RFC 9114 §4.1.2）通常触发本地 STOP_SENDING 与 RESET_STREAM（`H3_MESSAGE_ERROR`）；接收方向已收齐至 FIN 时只复位发送方向，包括 QPACK 解阻后才发现的消息错误。此后没有消息事件提及该流。
 - `http3_deferred_consume_event`：`read_stream()` 返回后 nghttp3 自行消费的流字节——被阻塞字段节解码后释放的分帧与 QPACK 输入，以及编解码器丢弃的 DATA（nghttp3 deferred_consume 语义）。无人持有，QUIC 拥有者应像 `credit_bytes_` 一样立即归还，不转为凭证。
 - `http3_goaway_event`：对端发送 GOAWAY（[RFC 9114 §5.2](https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2)）。客户端收到时 `id()` 是服务端不会处理的首个请求流 ID；服务端收到时是客户端不再接受的首个推送 ID。仅对应角色的最大标识用 `std::nullopt` 表示排空预告（服务端发送 2^62−4，客户端发送 2^62−1）；即使是预告，标识本身仍在截断范围内。若截止范围内已有请求收到最终响应头，即使流已退役，客户端也按 `H3_ID_ERROR` 关闭连接，不据此发布排空或重试事件。被判定未处理的请求会取消挂起的 QPACK 解码；已收齐 FIN 的方向不再请求 `STOP_SENDING`（[RFC 9000 §19.5](https://www.rfc-editor.org/rfc/rfc9000.html#section-19.5)）。
 - `http3_datagram_event`：本编解码器已解码请求头的请求流上的 HTTP/3 Datagram（RFC 9297 §2.1）。`bytes()` / `text()` 为 Quarter Stream ID 之后的载荷（`const&&` 删除）：**`own_data_events_ == false`（默认）时借用传入 `read_datagram(payload)` 的外部输入缓冲**，调用方必须保持 `payload` 底层存储存活且不变，直到 `next_event()` 取出的该事件视图被消费或经 `take_*()` 提取；开启 `own_data_events_ == true`（由 `ruvia-web` 的 QUIC 传输驱动开启）时拥有字节副本。`take_bytes() &&` / `take_text() &&` 分别提取为 `std::vector<std::byte>` 或 `std::string`（跨表示或从借用视图复制时非 `noexcept`，分配失败抛 `std::bad_alloc`；成功后原事件载荷置为空视图）。仅可移动构造，不可赋值。
@@ -4894,7 +4894,7 @@ if (!checked) {
 
 #### 13.2.2 `class websocket_client_negotiation`
 
-与 HTTP 版本无关的 RFC 6455 / RFC 7692 客户端协商拥有者，只能移动构造。配置在构造时复制一次；它为 HTTP/1.1 Upgrade 或 Extended CONNECT 提供请求字段，并校验服务端的确切选择。所有提议视图随本对象失效；响应结果视图随响应头失效。
+与 HTTP 版本无关的 RFC 6455 / RFC 7692 客户端协商拥有者，只能移动构造。配置在构造时复制一次；它为 HTTP/1.1 Upgrade 或 Extended CONNECT 提供请求字段，并校验服务端的确切选择。移动后请从新对象重新获取提议视图；源对象只发送版本字段，不再接受子协议或压缩扩展。响应结果视图随响应头失效。
 
 | 成员 | 语义 |
 | --- | --- |
@@ -5194,7 +5194,7 @@ RFC 9297 Capsule Protocol 的增量帧解码、Capsule 头编码、`Capsule-Prot
 | --- | --- |
 | 构造函数 | 保存配置；`max_capsule_bytes_ == 0` 或越界抛 `std::invalid_argument` |
 | `state()` | [`codec_state`](#api-decode-step-h)：活动、已完成或已失败 |
-| `reset()` | 以构造时配置开始新的 Capsule 流 |
+| `reset()` | 以构造时配置开始新的 Capsule 流。回调中重入会抛 `std::logic_error`，因此不再声明为 `noexcept`；需要重置时请等 `feed` / `feed_one` 退出后再调用 |
 | `feed(input, end_stream, callback, context, retention)` | `end_stream` 为非法枚举值时抛 `std::invalid_argument`。消费全部 `input`（保留 Capsule 超限时除外），对保留 Capsule 的每个片段在当前调用栈同步调用 `callback`（仅单次调用期间借用 `callback` 与 `context`；允许 `callback == nullptr`，此时跳过回调但照常执行分帧与长度上限校验）。`end_stream == http_stream_end::end_stream` 且全部消费时：处于 Capsule 中途返回 `truncated` 失败，否则进入完成状态返回 `decode_complete`；否则返回 `decode_need_input` |
 | `feed_one(...)` | `end_stream` 非法枚举校验与 `callback == nullptr` 规则同 `feed()`；在第一个完整的保留 Capsule 处停止，返回 `http_capsule_boundary`，未消费后缀留给调用方；FIN 只在全部输入消费后才提交，因此恰好在 FIN 处结束的 Capsule 报告边界且解码器已完成。便于拉取式适配器，无需缓冲完整 Capsule 队列 |
 | 模板 `feed` / `feed_one`（visitor） | 将 `visitor` 以左值引用包装为同步回调转发到上面的重载；`visitor` 只在该次 `feed` / `feed_one` 调用期间被借用，不留存 |

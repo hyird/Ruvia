@@ -638,6 +638,23 @@ TEST(Ruvia, ws_extended_connect_rejects_duplicate_response_date_before_accepting
 }
 #endif
 
+TEST(Ruvia, ws_client_negotiation_move_transfers_only_the_advertised_offers) {
+    constexpr std::array protocols{"chat"sv};
+    websocket_client_negotiation source({.subprotocols_ = protocols, .deflate_ = {.compression_ = {.enabled_ = true}}});
+    constexpr std::array protocol{http_header_view{"sec-websocket-protocol", "chat"}};
+    constexpr std::array extension{http_header_view{"sec-websocket-extensions", "permessage-deflate; server_no_context_takeover"}};
+    {
+        const websocket_client_negotiation destination(std::move(source));
+        EXPECT_TRUE(destination.validate_fields(protocol).has_value());
+        EXPECT_TRUE(destination.validate_fields(extension).has_value());
+        EXPECT_FALSE(source.validate_fields(protocol).has_value());
+        EXPECT_FALSE(source.validate_fields(extension).has_value());
+    }
+    ASSERT_EQ(source.request_fields().size(), 1U);
+    EXPECT_EQ(find_first_http_header(source.request_fields(), "sec-websocket-version"), "13");
+    EXPECT_FALSE(source.validate_fields(protocol).has_value());
+}
+
 TEST(Ruvia, ws_client_negotiation_subprotocols_extensions_and_extended_connect) {
     const auto long_neg = [] {
         const std::string first(180, 'a'), second(120, 'b');

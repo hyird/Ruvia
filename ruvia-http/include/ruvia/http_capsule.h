@@ -98,7 +98,9 @@ public:
         return state_;
     }
     // Starts a new capsule stream with the constructed configuration.
-    void reset() noexcept;
+    // Like feed() and feed_one(), throws std::logic_error if called from
+    // a callback on this decoder.
+    void reset();
     // Consumes all of input unless a kept capsule exceeds the length limit.
     [[nodiscard]] http_capsule_feed_result feed(byte_view input, http_stream_end end_stream, http_capsule_callback callback, void* context, http_capsule_retention retention = http_capsule_retention::all) &;
     http_capsule_feed_result feed(byte_view, http_stream_end, http_capsule_callback, void*, http_capsule_retention = http_capsule_retention::all) && = delete;

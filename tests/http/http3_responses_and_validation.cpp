@@ -1391,7 +1391,8 @@ TEST(Ruvia, http3_blocked_qpack_streams_unblock_incrementally_and_malformed_enco
         EXPECT_EQ(slog.headers_[0].field("x-one"), "alpha");
         ASSERT_NE(slog.end(0), nullptr);
         EXPECT_EQ(slog.end(0)->field("x-tail"), trailer);
-        EXPECT_FALSE(slog.names_message(4) || has_local_message_error(slog, 4));
+        EXPECT_FALSE(slog.names_message(4));
+        EXPECT_TRUE(slog.transport_actions_.empty());
 
         std::string enc2;
         append_qpack_integer(enc2, 5, 5, 0x40);
@@ -1401,7 +1402,11 @@ TEST(Ruvia, http3_blocked_qpack_streams_unblock_incrementally_and_malformed_enco
         ASSERT_EQ(receive_http3_wire(peers.server_, 6, enc2, false, peers.timestamp_, slog).status_, ruvia::http3_transport_status::accepted);
         EXPECT_EQ(slog.headers_.size(), 1U);
         EXPECT_FALSE(slog.names_message(4));
-        EXPECT_TRUE(has_local_message_error(slog, 4) && !peers.server_.connection_error());
+        // The request FIN arrived before QPACK unblocked. Only the response
+        // can still be reset; no STOP_SENDING is possible on the request.
+        ASSERT_EQ(slog.transport_actions_.size(), 1U);
+        EXPECT_TRUE(has_local_action(slog, 4, ruvia::http3_error_code::message_error, ruvia::http3_transport_action::reset_stream));
+        EXPECT_FALSE(peers.server_.connection_error());
     }
     // 2. Malformed QPACK encoder stream fails connection with or without frame observer.
     for (const bool with_obs : {false, true}) {

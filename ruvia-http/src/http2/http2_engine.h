@@ -111,6 +111,7 @@ public:
     void on_settings_frame(const nghttp2_frame& frame);
     void on_ping_frame(const nghttp2_frame& frame);
     void on_priority_update_frame(std::string_view payload);
+    [[nodiscard]] bool priority_limit_allows(std::size_t idle);
     [[nodiscard]] bool remember_idle_priority(std::uint32_t id, http_priority_fields fields);
     void apply_priority(std::uint32_t id, http_priority_fields fields);
     [[nodiscard]] bool accepts_origin(const nghttp2_frame_hd& header) const noexcept;

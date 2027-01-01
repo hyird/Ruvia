@@ -56,7 +56,10 @@ http_capsule_decoder::http_capsule_decoder(http_capsule_options config) :
     }
 }
 
-void http_capsule_decoder::reset() noexcept {
+void http_capsule_decoder::reset() {
+    if (feeding_) {
+        throw std::logic_error("cannot reset a capsule decoder during delivery");
+    }
     buffered_ = 0;
     have_type_ = false;
     type_ = 0;

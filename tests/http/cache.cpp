@@ -761,6 +761,21 @@ TEST(RuviaHttpPublicApi, vary_accept_preserves_constraints_after_a_default_weigh
     }
 }
 
+TEST(RuviaHttpPublicApi, vary_accept_checks_the_entire_quoted_member_before_omitting_a_weight) {
+    const auto vary = ruvia::parse_http_vary("Accept");
+    const std::array split{http_header_view{"Accept", R"(text/plain;q=1;profile="a)"}, http_header_view{"Other", "ignored"}, http_header_view{"accept", R"(q=0)"}, http_header_view{"Accept", R"(b";charset=UTF-8, image/png;q=0)"}};
+    const std::array joined{http_header_view{"Accept", R"(text/plain;profile="a, q=0, b";charset=utf-8, image/png;q=0)"}};
+    EXPECT_TRUE(ruvia::http_vary_requests_match(vary, split, joined));
+    EXPECT_EQ(ruvia::format_http_vary_cache_key(vary, split), ruvia::format_http_vary_cache_key(vary, joined));
+
+    for (const auto tail : {R"(b";q=0)", R"(b";bad)", "unclosed"}) {
+        const std::array weighted{split.front(), http_header_view{"Accept", tail}};
+        const std::array plain{http_header_view{"Accept", R"(text/plain;profile="a)"}, weighted.back()};
+        EXPECT_FALSE(ruvia::http_vary_requests_match(vary, weighted, plain)) << tail;
+        EXPECT_NE(ruvia::format_http_vary_cache_key(vary, weighted), ruvia::format_http_vary_cache_key(vary, plain)) << tail;
+    }
+}
+
 TEST(RuviaHttpPublicApi, vary_only_omits_default_weight_within_the_media_parameter_limit) {
     const auto vary = ruvia::parse_http_vary("Accept");
     std::string range = R"(text/plain;profile="a; b, c")";
@@ -780,6 +795,11 @@ TEST(RuviaHttpPublicApi, vary_only_omits_default_weight_within_the_media_paramet
         const std::array weighted{http_header_view{"Accept", early}, split[1]};
         EXPECT_EQ(ruvia::http_vary_requests_match(vary, split, weighted), fits);
         EXPECT_EQ(ruvia::format_http_vary_cache_key(vary, split) == ruvia::format_http_vary_cache_key(vary, weighted), fits);
+
+        const auto continuation = std::string_view(range).substr(range.find(", ") + 2);
+        const std::array continued{http_header_view{"Accept", R"(text/plain;q=1;profile="a; b)"}, http_header_view{"Accept", continuation}, split[1]};
+        EXPECT_EQ(ruvia::http_vary_requests_match(vary, split, continued), fits);
+        EXPECT_EQ(ruvia::format_http_vary_cache_key(vary, split) == ruvia::format_http_vary_cache_key(vary, continued), fits);
     }
 }
 

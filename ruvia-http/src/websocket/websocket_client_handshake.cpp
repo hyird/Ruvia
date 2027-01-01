@@ -138,6 +138,10 @@ inline constexpr std::string_view version_storage = "sec-websocket-version13";
 inline constexpr std::string_view protocol_header_name = "sec-websocket-protocol";
 inline constexpr std::string_view extensions_header_name = "sec-websocket-extensions";
 
+[[nodiscard]] http_header version_header() noexcept {
+    return detail::http_header_access::make_static(version_storage.data(), version_header_name.size(), 2);
+}
+
 [[nodiscard]] const std::string_view* static_deflate_extension_storage(const websocket_client_deflate_offer& deflate) noexcept {
     const auto& offer = deflate.compression_;
     if (!offer.enabled_ || offer.server_max_window_bits_.has_value() || offer.client_max_window_bits_.has_value()) {
@@ -229,7 +233,7 @@ websocket_client_negotiation::websocket_client_negotiation(websocket_client_nego
     deflate_(config.deflate_),
     fields_{detail::http_header_access::make_empty(), detail::http_header_access::make_empty(), detail::http_header_access::make_empty()} {
     const auto plan = make_client_offer_plan(config);
-    fields_[field_count_++] = detail::http_header_access::make_static(version_storage.data(), version_header_name.size(), 2);
+    fields_[field_count_++] = version_header();
     if (plan.subprotocol_bytes_ != 0) {
         fields_[field_count_] = detail::http_header_access::make_filled(protocol_header_name, plan.subprotocol_bytes_, [protocols = config.subprotocols_](char* start) noexcept {
             auto* output = start;
@@ -248,6 +252,15 @@ websocket_client_negotiation::websocket_client_negotiation(websocket_client_nego
         fields_[field_count_++] = plan.static_extension_ != nullptr ? detail::http_header_access::make_static(plan.static_extension_->data(), extensions_header_name.size(), plan.static_extension_->size() - extensions_header_name.size()) : http_header(extensions_header_name, plan.encoded_extension_->view());
     }
 }
+
+websocket_client_negotiation::websocket_client_negotiation(websocket_client_negotiation&& other) noexcept :
+    deflate_(std::exchange(other.deflate_, {})),
+    fields_(std::move(other.fields_)),
+    field_count_(std::exchange(other.field_count_, 1)),
+    offered_subprotocols_(std::exchange(other.offered_subprotocols_, {})) {
+    other.fields_[0] = version_header();
+}
+
 tl::expected<websocket_client_negotiation_result_view, error_type> websocket_client_negotiation::validate_fields(const http_header_range_view& fields_value) const {
     return detail::validate_websocket_client_selection(*this, fields_value, false);
 }

@@ -898,6 +898,24 @@ TEST(Ruvia, http2_idle_priority_replacement_obeys_acknowledged_concurrency_limit
     EXPECT_EQ(peers.server_.connection_error(), ruvia::http2_error_code::protocol_error);
 }
 
+TEST(Ruvia, http2_active_priority_update_counts_idle_requests_after_limit_reduction) {
+    http2_pair peers({}, {.settings_ = {.max_concurrent_streams_ = 2}});
+    ASSERT_EQ(peers.send_request(), 1U);
+    drain_events(peers.server_);
+    ASSERT_EQ(peers.client_.submit_priority_update(3, {}), ruvia::http_submit_status::accepted);
+    peers.to_server();
+    ASSERT_EQ(drain_log(peers.server_).sequence_, "Y");
+    ASSERT_EQ(peers.server_.submit_max_concurrent_streams(1), ruvia::http_submit_status::accepted);
+    const auto update = make_frame(ruvia::http2_frame_type::priority_update, 0, 0, u32_bytes(1) + "u=2");
+    ASSERT_EQ(feed_and_log(peers.server_, update).log_.sequence_, "Y");
+    peers.to_client();
+    peers.to_server();
+    EXPECT_EQ(peers.client_.submit_priority_update(1, {.urgency_ = 2}), ruvia::http_submit_status::peer_stream_limit_reached);
+    EXPECT_FALSE(peers.client_.wants_write());
+    EXPECT_EQ(feed_wire(peers.server_, update), ruvia::http2_feed_status::protocol_failure);
+    EXPECT_EQ(peers.server_.connection_error(), ruvia::http2_error_code::protocol_error);
+}
+
 TEST(Ruvia, http2_priority_update_request_capacity_respects_remaining_stream_ids) {
     http2_pair peers({}, {.settings_ = {.max_concurrent_streams_ = 2}});
     constexpr auto last = 0x7fffffffU;

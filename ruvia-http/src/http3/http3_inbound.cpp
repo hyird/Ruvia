@@ -66,7 +66,11 @@ void http3_connection::impl::reject_received_message(stream_state& stream, http3
         }
     } else {
         abort_stream(stream, {.read_ = true, .write_ = reset});
-        publish_action(id, http3_transport_action::stop_sending, error, http3_transport_action_origin::local);
+        // QPACK can resume after QUIC delivered FIN. Cancel decoder work,
+        // but the receive half can no longer send STOP_SENDING (RFC 9000 §19.5).
+        if (!stream.received_fin_) {
+            publish_action(id, http3_transport_action::stop_sending, error, http3_transport_action_origin::local);
+        }
     }
     if (reset) {
         publish_action(id, http3_transport_action::reset_stream, error, http3_transport_action_origin::local);
@@ -300,7 +304,8 @@ int http3_connection::impl::stop_sending_callback(nghttp3_conn*, std::int64_t st
         return 0;
     }
     return callback_guard(self, [&] {
-        if (auto* stream = self.find_stream(stream_id); stream != nullptr) {
+        auto* stream = self.find_stream(stream_id);
+        if (stream != nullptr) {
             if (stream->message_.read_aborted()) {
                 return;
             }
@@ -315,7 +320,9 @@ int http3_connection::impl::stop_sending_callback(nghttp3_conn*, std::int64_t st
         if ((stream_id & 3) == 0 && self.local_settings_.qpack_max_dtable_capacity_ != 0) {
             self.deferred_shutdowns_.push_back({stream_id, {.read_ = true}});
         }
-        self.publish_action(stream_id, http3_transport_action::stop_sending, static_cast<http3_error_code>(error), http3_transport_action_origin::local);
+        if (stream == nullptr || !stream->received_fin_) {
+            self.publish_action(stream_id, http3_transport_action::stop_sending, static_cast<http3_error_code>(error), http3_transport_action_origin::local);
+        }
     });
 }
 

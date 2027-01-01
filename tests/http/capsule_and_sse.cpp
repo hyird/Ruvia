@@ -550,6 +550,34 @@ TEST(Ruvia, http_capsule_decoder_push_pull_state_reset_and_budgets) {
     EXPECT_THROW((void)http_capsule_decoder({.max_capsule_bytes_ = 0}), std::invalid_argument);
 }
 
+TEST(Ruvia, http_capsule_reset_during_delivery_preserves_framing_or_fails_the_stream) {
+    http_capsule_decoder decoder;
+    const auto wire = as_bytes("\x17\x03xyz"sv);
+    const auto first = decoder.feed(wire.first(3), http_stream_end::keep_open, [&decoder](http_capsule_event event) {
+        EXPECT_EQ(as_chars(event.payload_), "x");
+        EXPECT_FALSE(event.end_capsule_);
+        EXPECT_THROW(decoder.reset(), std::logic_error);
+    });
+    ASSERT_TRUE(first.holds<decode_need_input>());
+    capture tail;
+    ASSERT_TRUE(decoder.feed(wire.subspan(first.consumed_bytes()), http_stream_end::end_stream, std::ref(tail)).holds<decode_complete>());
+    EXPECT_EQ(tail.type_, 0x17U);
+    EXPECT_EQ(tail.body_, "yz");
+    EXPECT_EQ(tail.ends_, 1U);
+
+    decoder.reset();
+    const auto reset = [&decoder](http_capsule_event) {
+        decoder.reset();
+    };
+    EXPECT_THROW((void)decoder.feed_one(wire, http_stream_end::end_stream, reset), std::logic_error);
+    const auto replay = decoder.feed(wire, http_stream_end::end_stream, nullptr, nullptr);
+    ASSERT_TRUE(replay.holds<http_capsule_decode_failure>());
+    EXPECT_EQ(replay.get_if<http_capsule_decode_failure>()->error(), http_capsule_decode_error::callback_failed);
+    EXPECT_EQ(replay.consumed_bytes(), 0U);
+    decoder.reset();
+    EXPECT_TRUE(decoder.feed(wire, http_stream_end::end_stream, nullptr, nullptr).holds<decode_complete>());
+}
+
 TEST(Ruvia, http_capsule_retention_limits_fin_and_streaming) {
     using enum http_capsule_retention;
     std::string wire, dgrams;

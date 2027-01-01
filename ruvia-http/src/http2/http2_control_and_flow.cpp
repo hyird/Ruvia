@@ -167,27 +167,26 @@ http2_stream_state* http2_engine::find_outbound_stream(http_stream_id stream_id)
     return stream != nullptr && !stream->is_aborted() ? stream : nullptr;
 }
 
+bool http2_engine::priority_limit_allows(std::size_t idle) {
+    // RFC 9218 §7.1: a reduction can leave even an update to an active
+    // request above the combined active and prioritized-idle limit.
+    if (role_ == http_connection_role::client) {
+        return idle + active_local_request_streams_ <= peer_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS);
+    }
+    const auto used = idle + active_peer_request_streams_;
+    if (used > local_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS)) {
+        fail_connection(http2_error_code::protocol_error);
+        return false;
+    }
+    // Before ACK, only decline to store new idle entries above the pending limit.
+    return idle == idle_priorities_.size() || used <= pending_local_max_concurrent_streams_;
+}
+
 bool http2_engine::remember_idle_priority(std::uint32_t id, http_priority_fields fields) {
     const auto entry = std::ranges::lower_bound(idle_priorities_, id, std::ranges::greater{}, &idle_priority_entry::stream_id_);
     const bool existing = entry != idle_priorities_.end() && entry->stream_id_ == id;
-
-    // RFC 9218 §7.1 counts each prioritized idle request once. A reduction
-    // can leave even a replacement update above the new combined limit.
-    const auto idle = idle_priorities_.size() + static_cast<std::size_t>(!existing);
-    if (role_ == http_connection_role::client) {
-        if (idle + active_local_request_streams_ > peer_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS)) {
-            return false;
-        }
-    } else {
-        const auto used = idle + active_peer_request_streams_;
-        if (used > local_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS)) {
-            fail_connection(http2_error_code::protocol_error);
-            return false;
-        }
-        // A pending reduction isn't binding until acknowledged.
-        if (!existing && used > pending_local_max_concurrent_streams_) {
-            return false;
-        }
+    if (!priority_limit_allows(idle_priorities_.size() + static_cast<std::size_t>(!existing))) {
+        return false;
     }
     if (existing) {
         entry->fields_ = fields;
@@ -238,6 +237,9 @@ http_submit_status http2_connection::submit_priority_update(http_stream_id strea
         const auto* stream = engine.streams_.find(*native_id);
         if (stream == nullptr || stream->is_aborted() || stream->peer_half_closed()) {
             return http_submit_status::closed;
+        }
+        if (!push && !engine.priority_limit_allows(engine.idle_priorities_.size())) {
+            return http_submit_status::peer_stream_limit_reached;
         }
     } else if (!engine.remember_idle_priority(*native_id, fields_value)) {
         return http_submit_status::peer_stream_limit_reached;

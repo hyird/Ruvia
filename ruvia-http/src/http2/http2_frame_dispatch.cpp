@@ -551,13 +551,14 @@ void http2_engine::on_priority_update_frame(std::string_view payload) {
     if (!parsed) {
         return;  // A malformed Priority field does not prioritize a stream.
     }
-    if (idle) {
+    if (!push) {
         // Rejected HEADERS advance the high-water mark without publishing a head.
         discard_idle_priorities_before(highest_peer_stream_id_ + 1U);
-        if (!remember_idle_priority(id, *parsed)) {
+        if (idle ? !remember_idle_priority(id, *parsed) : !priority_limit_allows(idle_priorities_.size())) {
             return;
         }
-    } else {
+    }
+    if (!idle) {
         apply_priority(id, *parsed);
     }
     progress_.mark_stream(id);
