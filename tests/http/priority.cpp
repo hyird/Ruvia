@@ -12,7 +12,6 @@
 #include <gtest/gtest.h>
 #include <tl/expected.hpp>
 
-#include "ruvia/http2_frame.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_priority.h"
 
@@ -106,13 +105,17 @@ TEST(Ruvia, http_priority_http2_frame_roundtrips_and_output_bounds) {
         SCOPED_TRACE(id);
         const auto encoded = ruvia::encode_http2_priority_update(bytes, id, submitted);
         ASSERT_TRUE(encoded.has_value() && *encoded <= bytes.size());
-        const auto header = ruvia::parse_http2_frame_header(bytes);
-        ASSERT_TRUE(header.has_value());
-        EXPECT_TRUE(header->type_ == static_cast<std::uint8_t>(ruvia::http2_frame_type::priority_update) && header->stream_id_ == 0U && *encoded == ruvia::http2_frame_header_bytes + header->length_ && header->length_ >= 4U);
+        const auto frame = std::span(bytes).first(*encoded);
+        ASSERT_GE(frame.size(), 13U);
+        EXPECT_EQ(frame[0] | frame[1], std::byte{0});
+        EXPECT_EQ(frame[2], static_cast<std::byte>(frame.size() - 9));
+        EXPECT_EQ(ruvia::as_chars(frame.subspan(3, 6)), std::string_view("\x10\0\0\0\0\0", 6));
+        EXPECT_EQ(frame[9] & std::byte{0x80}, std::byte{0});
         if (!submitted.urgency_ && !submitted.incremental_) {
-            EXPECT_EQ(header->length_, 4U);
+            EXPECT_EQ(frame.size(), 13U);
         }
-        const auto decoded = ruvia::decode_http2_priority_update(std::span(bytes).subspan(ruvia::http2_frame_header_bytes, header->length_));
+        frame[9] |= std::byte{0x80};
+        const auto decoded = ruvia::decode_http2_priority_update(frame.subspan(9));
         ASSERT_TRUE(decoded.has_value());
         EXPECT_TRUE(decoded->element_id_ == id && decoded->push_ == push && decoded->fields_.urgency_.has_value() == submitted.urgency_.has_value() && decoded->fields_.incremental_ == submitted.incremental_);
         EXPECT_TRUE(decoded->fields_.request_priority().urgency_.value() == urgency && decoded->fields_.request_priority().incremental_ == incremental);
@@ -127,7 +130,7 @@ TEST(Ruvia, http_priority_http2_frame_roundtrips_and_output_bounds) {
     expect_priority_fields(decoded->fields_, 5, false);
     const auto reencoded = ruvia::encode_http2_priority_update(bytes, 3, decoded->fields_);
     ASSERT_TRUE(reencoded.has_value());
-    const auto reencoded_payload = std::span(bytes).first(*reencoded).subspan(ruvia::http2_frame_header_bytes);
+    const auto reencoded_payload = std::span(bytes).first(*reencoded).subspan(9);
     ASSERT_GE(reencoded_payload.size(), 4U);
     EXPECT_EQ(ruvia::as_chars(reencoded_payload.subspan(4)), "u=5, i=?0");
     const auto roundtrip = ruvia::decode_http2_priority_update(reencoded_payload);

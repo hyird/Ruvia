@@ -9,8 +9,8 @@
 #include <string>
 #include <string_view>
 
-#include "fields/http_advertisement_payload.h"
 #include "fields/http_sf_parser.h"
+#include "ruvia/detail/http2_wire.h"
 #include "ruvia/http_header_views.h"
 
 namespace ruvia {
@@ -88,7 +88,7 @@ tl::expected<http_priority_update, http_priority_error> decode_http2_priority_up
     if (payload_value.size() < http2_priority_target_bytes) {
         return tl::unexpected(http_priority_error::invalid_frame);
     }
-    const auto id = ((std::to_integer<std::uint32_t>(payload_value[0]) & 0x7fU) << 24) | (std::to_integer<std::uint32_t>(payload_value[1]) << 16) | (std::to_integer<std::uint32_t>(payload_value[2]) << 8) | std::to_integer<std::uint32_t>(payload_value[3]);
+    const auto id = detail::read_http2_u32(payload_value) & detail::http2_max_stream_id;
     if (!id) {
         return tl::unexpected(http_priority_error::invalid_value);
     }
@@ -110,11 +110,8 @@ tl::expected<std::size_t, http_priority_error> encode_http2_priority_update(muta
     if (!length) {
         return tl::unexpected(length.error());
     }
-    detail::write_http2_wire_frame_header(output.first(detail::http2_wire_frame_header_bytes), static_cast<std::uint32_t>(http2_priority_target_bytes + *length), 0x10, 0, 0);
-    const auto target_id = static_cast<std::uint32_t>(id);
-    for (std::size_t index = 0; index < http2_priority_target_bytes; ++index) {
-        output[detail::http2_wire_frame_header_bytes + index] = static_cast<std::byte>((target_id >> (24 - 8 * index)) & 0xffU);
-    }
+    detail::write_http2_wire_frame_header(output, static_cast<std::uint32_t>(http2_priority_target_bytes + *length), 0x10, 0, 0);
+    detail::write_http2_stream_id(output.subspan(detail::http2_wire_frame_header_bytes), static_cast<std::uint32_t>(id));
     return prefix_bytes + *length;
 }
 }  // namespace ruvia

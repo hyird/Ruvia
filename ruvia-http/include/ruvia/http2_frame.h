@@ -8,13 +8,14 @@
 #include <string_view>
 
 #include "ruvia/byte_view.h"
+#include "ruvia/detail/http2_wire.h"
 
 namespace ruvia {
 
 inline constexpr std::string_view http2_client_preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
-inline constexpr std::size_t http2_frame_header_bytes = 9;
+inline constexpr std::size_t http2_frame_header_bytes = detail::http2_wire_frame_header_bytes;
 inline constexpr std::uint32_t http2_default_max_frame_size = 16 * 1024;
-inline constexpr std::uint32_t http2_max_frame_size = 16 * 1024 * 1024 - 1;
+inline constexpr std::uint32_t http2_max_frame_size = detail::http2_max_frame_payload_size;
 
 enum class http2_frame_type : std::uint8_t { data = 0x0,
     headers = 0x1,
@@ -71,23 +72,15 @@ struct http2_frame_header final {
         .length_ = (byte(0) << 16) | (byte(1) << 8) | byte(2),
         .type_ = std::to_integer<std::uint8_t>(bytes_value[3]),
         .flags_ = std::to_integer<std::uint8_t>(bytes_value[4]),
-        .stream_id_ = ((byte(5) & 0x7fU) << 24) | (byte(6) << 16) | (byte(7) << 8) | byte(8),
+        .stream_id_ = detail::read_http2_u32(bytes_value.subspan(5)) & detail::http2_max_stream_id,
     };
 }
 
 [[nodiscard]] inline constexpr bool encode_http2_frame_header(mutable_byte_view output, std::uint32_t length, http2_frame_type type, std::uint8_t flags, std::uint32_t stream_id) noexcept {
-    if (output.size() < http2_frame_header_bytes || length > http2_max_frame_size || stream_id > 0x7fffffffU) {
+    if (output.size() < http2_frame_header_bytes || length > http2_max_frame_size || stream_id > detail::http2_max_stream_id) {
         return false;
     }
-    output[0] = static_cast<std::byte>((length >> 16) & 0xffU);
-    output[1] = static_cast<std::byte>((length >> 8) & 0xffU);
-    output[2] = static_cast<std::byte>(length & 0xffU);
-    output[3] = static_cast<std::byte>(type);
-    output[4] = static_cast<std::byte>(flags);
-    output[5] = static_cast<std::byte>((stream_id >> 24) & 0x7fU);
-    output[6] = static_cast<std::byte>((stream_id >> 16) & 0xffU);
-    output[7] = static_cast<std::byte>((stream_id >> 8) & 0xffU);
-    output[8] = static_cast<std::byte>(stream_id & 0xffU);
+    detail::write_http2_wire_frame_header(output, length, static_cast<std::uint8_t>(type), flags, stream_id);
     return true;
 }
 

@@ -174,6 +174,7 @@ ruvia_feature(HTTP FEATURE HTTP2 PUBLIC
         src/http2/http2_inbound_message.cpp
         src/http2/http2_submit.cpp
     PUBLIC_HEADERS
+        include/ruvia/detail/http2_wire.h
         include/ruvia/http2_connection.h
         include/ruvia/http2_frame.h
         include/ruvia/http2_observation.h

@@ -7,6 +7,7 @@
 #include <string_view>
 
 #include "ruvia/byte_view.h"
+#include "ruvia/detail/http2_wire.h"
 #include "ruvia/http_connection_advertisement.h"
 
 // ORIGIN (RFC 8336 / RFC 9412) and ALTSVC (RFC 7838) payload codecs shared by
@@ -38,23 +39,6 @@ inline void write_http_origin_payload(mutable_byte_view payload, std::span<const
     for (const auto origin : origins) {
         out = write_http_prefixed_origin(out, origin);
     }
-}
-
-// RFC 9113 §4.1 / §5.1.1: 24-bit frame payload limit and 31-bit stream ID limit.
-inline constexpr std::size_t http2_wire_frame_header_bytes = 9;
-inline constexpr std::uint32_t http2_max_frame_payload_size = 16 * 1024 * 1024 - 1;
-inline constexpr std::uint32_t http2_max_stream_id = 0x7fffffffU;
-
-inline void write_http2_wire_frame_header(mutable_byte_view output, std::uint32_t length, std::uint8_t type, std::uint8_t flags, std::uint32_t stream_id) noexcept {
-    output[0] = static_cast<std::byte>((length >> 16) & 0xffU);
-    output[1] = static_cast<std::byte>((length >> 8) & 0xffU);
-    output[2] = static_cast<std::byte>(length & 0xffU);
-    output[3] = static_cast<std::byte>(type);
-    output[4] = static_cast<std::byte>(flags);
-    output[5] = static_cast<std::byte>((stream_id >> 24) & 0x7fU);
-    output[6] = static_cast<std::byte>((stream_id >> 16) & 0xffU);
-    output[7] = static_cast<std::byte>((stream_id >> 8) & 0xffU);
-    output[8] = static_cast<std::byte>(stream_id & 0xffU);
 }
 
 // RFC 7838 §§3–4: the response field and the frame carry the same value.

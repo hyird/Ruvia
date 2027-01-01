@@ -14,11 +14,11 @@
 
 #include <nghttp2/nghttp2.h>
 
-#include "fields/http_advertisement_payload.h"
 #include "fields/http_field_text.h"
 #include "http2/http2_engine.h"
 #include "http2/http2_stream_state.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/detail/http2_wire.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_frame.h"
 #include "ruvia/http_connection_advertisement.h"
@@ -43,10 +43,6 @@ namespace {
 
 [[nodiscard]] std::string_view bytes_view(const std::uint8_t* data, std::size_t size) noexcept {
     return size == 0 ? std::string_view{} : std::string_view(reinterpret_cast<const char*>(data), size);
-}
-
-[[nodiscard]] std::uint32_t read_u32(byte_view bytes) noexcept {
-    return (std::to_integer<std::uint32_t>(bytes[0]) << 24) | (std::to_integer<std::uint32_t>(bytes[1]) << 16) | (std::to_integer<std::uint32_t>(bytes[2]) << 8) | std::to_integer<std::uint32_t>(bytes[3]);
 }
 
 // Frame types that cannot advance a stream, judged from the header alone:
@@ -142,13 +138,13 @@ void http2_wire_observer::observe_frame_payload(std::string_view input) noexcept
         const auto scalar = std::as_bytes(std::span(scalar_));
         if (settings) {
             if (frame_.settings_count_ < frame_.settings_.size()) {
-                frame_.settings_[frame_.settings_count_++] = {static_cast<http2_setting_id>((std::uint16_t{scalar_[0]} << 8) | scalar_[1]), read_u32(scalar.subspan(2))};
+                frame_.settings_[frame_.settings_count_++] = {static_cast<http2_setting_id>((std::uint16_t{scalar_[0]} << 8) | scalar_[1]), read_http2_u32(scalar.subspan(2))};
             }
             scalar_size_ = 0;
         } else if (window) {
-            frame_.window_increment_ = read_u32(scalar) & 0x7fffffffU;
+            frame_.window_increment_ = read_http2_u32(scalar) & 0x7fffffffU;
         } else {
-            const auto dependency = read_u32(scalar);
+            const auto dependency = read_http2_u32(scalar);
             frame_.priority_ = http2_received_priority{.stream_id_ = frame_.stream_id_, .stream_dependency_ = dependency & 0x7fffffffU, .weight_ = static_cast<std::uint16_t>(scalar_[4] + 1), .exclusive_ = (dependency & 0x80000000U) != 0};
         }
     }
@@ -536,7 +532,7 @@ void http2_engine::apply_priority(std::uint32_t id, http_priority_fields fields)
 
 void http2_engine::on_priority_update_frame(std::string_view payload) {
     // RFC 9218 §7.1: invalid targets are errors even with unparseable fields.
-    const auto id = read_u32(as_bytes(payload)) & 0x7fffffffU;
+    const auto id = read_http2_u32(as_bytes(payload)) & http2_max_stream_id;
     const bool push = (id & 1U) == 0;
     if (id == 0 || (push && id >= nghttp2_session_get_next_stream_id(session_.get()))) {
         fail_connection(http2_error_code::protocol_error);
