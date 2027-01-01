@@ -2731,7 +2731,7 @@ RFC 9111 / RFC 9213 缓存相关字段的解析与改写原语：`Cache-Control`
 `resolve_http_byte_range_set(field_value, length, options)` 的规则：
 
 - `options.max_ranges_ == 0` 或 `options.order_policy_` 非合法枚举值属于非法本地配置，在解析前直接抛 `std::invalid_argument`。
-- 接收 `Range` 时 `bytes` 不区分大小写，允许 `=` 和 `-` 两侧有空格或水平制表符，但不能拆开数字。发送时允许 `=` 后有 OWS，禁止在 `=` 前或 `-` 两侧插入空白（RFC 9110 §14.1.1，勘误 7306）。
+- `Range` 的 `bytes` 不区分大小写。收发均允许 `=` 后和列表逗号两侧有空格或水平制表符，禁止在 `=` 前、`-` 两侧或数字内部插入空白（RFC 9110 §14.1.1，[勘误 7306](https://www.rfc-editor.org/errata/eid7306)）。例如 `bytes= 0-1, -2` 有效，`bytes=0-1, - 2` 整个字段被忽略。
 - 结果为 `ignored()`：单位不是 `bytes`、缺少 `=` 或范围集为空；任一非空成员语法错误（缺少或多个 `-`、非数字、`first > last`）；空成员超过 32 个；仅含空成员；需要新增区间但已达到 `max_ranges_`；`strict_ascending_disjoint` 下出现非升序或交叠。已达上限时仍允许合并。
 - 数值按饱和十进制解析。`first-last` 中 `last` 超出表示时截断到末字节；`first-` 取到末字节；`-suffix` 取末尾 `min(suffix, length)` 字节。`first >= length` 或 `-0` 的成员不可满足并被跳过。
 - 未被忽略的范围集合没有可满足区间时，结果为 `unsatisfiable()`。
@@ -2745,7 +2745,7 @@ RFC 9111 / RFC 9213 缓存相关字段的解析与改写原语：`Cache-Control`
 | 符号 | 语义 |
 | --- | --- |
 | `http_content_range` | 已解析或受检构造的 `bytes first-last/total`（RFC 9110 §14.4），恒满足类不变量 `first() <= last() && last() < total()`。通过 `try_make(first, last, total)` 构造（不满足不变量时返回 `std::nullopt`）或由 `parse_http_content_range()` 返回。`first()` / `last()` / `total()` 返回原值；`offset()` 等于 `first()`；`length()` 为 `last() - first() + 1`；`range()` 为对应 `http_byte_range`；`operator==` 逐成员比较 |
-| `parse_http_content_range(value)` | 接收时去除字段两端的 SP/HTAB，允许 `bytes`（大小写不敏感）后有一个或多个 SP/HTAB，`-`、`/` 两侧允许可选 SP/HTAB。发送仍要求单位后单个 SP，字段两端和分隔符两侧无空白。数字内部不允许空白；要求 `first <= last < total`。不支持未满足形式 `bytes */length` 与未知总长 `/*`，非法返回 `nullopt`。 |
+| `parse_http_content_range(value)` | 接收时去除字段两端的 SP/HTAB。`bytes`（大小写不敏感）后必须恰有一个 SP，`-`、`/` 两侧和数字内部不允许空白；要求 `first <= last < total`。不支持未满足形式 `bytes */length` 与未知总长 `/*`，非法返回 `nullopt`。 |
 | `compute_http_byte_range_content_length(ranges, length, media_type, boundary)` | 不分配、不生成正文，计算 `206` 正文字节数。区间为空、表示长度为 `0`、任一区间长度为 `0` 或越界时返回 `std::nullopt`；单区间返回其长度（忽略 `media_type` / `boundary`）。多区间要求合法 multipart 边界；`media_type` 可为空，否则必须为合法 `Content-Type` 值。长度计入各部分分隔行、存在的 `Content-Type`、`Content-Range` 与结尾边界；溢出返回 `std::nullopt` |
 | 集合重载 | `ignored()` 或 `unsatisfiable()` 时返回 `std::nullopt`，否则转发到 span 重载 |
 

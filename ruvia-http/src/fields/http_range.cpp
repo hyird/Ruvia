@@ -222,29 +222,13 @@ struct byte_range_bounds final {
     range_decimal last_;
 };
 
-enum class range_syntax { received_range,
-    generated_range };
-
-[[nodiscard]] bool consume_range_separator(std::string_view& input, char separator, range_syntax syntax) noexcept {
-    if (syntax == range_syntax::received_range) {
-        detail::skip_http_ows(input);
-    }
-    if (!input.starts_with(separator)) {
-        return false;
-    }
-    input.remove_prefix(1);
-    if (syntax == range_syntax::received_range) {
-        detail::skip_http_ows(input);
-    }
-    return true;
-}
-
-// Syntax and bound order are independent of the representation length.
-[[nodiscard]] std::optional<byte_range_bounds> consume_range_bounds(std::string_view& input, range_syntax syntax) noexcept {
+// RFC 9110 §§14.1.1, 14.4: OWS belongs to the list, not the bounds.
+[[nodiscard]] std::optional<byte_range_bounds> consume_range_bounds(std::string_view& input) noexcept {
     const auto first = consume_range_decimal(input);
-    if (!consume_range_separator(input, '-', syntax)) {
+    if (!input.starts_with('-')) {
         return std::nullopt;
     }
+    input.remove_prefix(1);
     const auto last = consume_range_decimal(input);
     if ((!first.has_digits_ && !last.has_digits_) || (last.has_digits_ && range_bound_greater(first, last))) {
         return std::nullopt;
@@ -260,7 +244,7 @@ enum class range_syntax { received_range,
 // A missing result invalidates the field. A zero-length result is a valid
 // but unsatisfiable member and does not consume a retained range slot.
 [[nodiscard]] std::optional<http_byte_range> consume_byte_range(std::string_view& input, std::uint64_t length) noexcept {
-    const auto bounds = consume_range_bounds(input, range_syntax::received_range);
+    const auto bounds = consume_range_bounds(input);
     if (!bounds || !at_range_member_end(input)) {
         return std::nullopt;
     }
@@ -424,7 +408,7 @@ bool detail::valid_generated_range(std::string_view value) noexcept {
     for (;;) {
         skip_http_ows(specs);
         if (bytes) {
-            if (!consume_range_bounds(specs, range_syntax::generated_range)) {
+            if (!consume_range_bounds(specs)) {
                 return false;
             }
         } else {
@@ -463,9 +447,7 @@ http_byte_range_set resolve_http_byte_range_set(std::string_view field_value, ht
     if (!http_ascii_starts_with_ignore_case(field_value, unit)) {
         return result;
     }
-    // Only recipients tolerate whitespace before '='.
     auto specs = field_value.substr(unit.size());
-    detail::skip_http_ows(specs);
     if (!specs.starts_with('=')) {
         return result;
     }
@@ -532,11 +514,12 @@ struct byte_content_range final {
     range_decimal total_;  // No digits denotes '*'.
 };
 
-[[nodiscard]] std::optional<byte_content_range> parse_byte_content_range(std::string_view spec, range_syntax syntax) noexcept {
-    const auto bounds = consume_range_bounds(spec, syntax);
-    if (!bounds || !bounds->first_.has_digits_ || !bounds->last_.has_digits_ || !consume_range_separator(spec, '/', syntax)) {
+[[nodiscard]] std::optional<byte_content_range> parse_byte_content_range(std::string_view spec) noexcept {
+    const auto bounds = consume_range_bounds(spec);
+    if (!bounds || !bounds->first_.has_digits_ || !bounds->last_.has_digits_ || !spec.starts_with('/')) {
         return std::nullopt;
     }
+    spec.remove_prefix(1);
     const auto& [first, last] = *bounds;
     if (spec == "*") {
         return byte_content_range{first, last, {}};
@@ -578,14 +561,12 @@ struct byte_content_range final {
 }  // namespace
 
 std::optional<http_content_range> parse_http_content_range(std::string_view field_value) noexcept {
-    constexpr std::string_view unit = "bytes";
+    constexpr std::string_view prefix = "bytes ";
     field_value = http_trim_ows(field_value);
-    if (field_value.size() <= unit.size() || !is_http_ows_char(field_value[unit.size()]) || !http_ascii_starts_with_ignore_case(field_value, unit)) {
+    if (!http_ascii_starts_with_ignore_case(field_value, prefix)) {
         return std::nullopt;
     }
-    field_value.remove_prefix(unit.size() + 1);
-    detail::skip_http_ows(field_value);
-    const auto range = parse_byte_content_range(field_value, range_syntax::received_range);
+    const auto range = parse_byte_content_range(field_value.substr(prefix.size()));
     if (!range || !range->total_.exact()) {
         return std::nullopt;
     }
@@ -631,7 +612,7 @@ bool detail::valid_content_range(std::string_view value, content_range_use use, 
         // Integer bounds use the same ordering rules but do not count octets.
         content_length.reset();
     }
-    const auto range = parse_byte_content_range(spec, range_syntax::generated_range);
+    const auto range = parse_byte_content_range(spec);
     return range && (!content_length || matches_byte_range_length(*range, *content_length));
 }
 

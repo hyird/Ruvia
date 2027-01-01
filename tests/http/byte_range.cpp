@@ -141,8 +141,12 @@ TEST(RuviaHttpPublicApi, byte_range_and_content_range_parsing_policies_and_limit
     const auto largest = ruvia::parse_http_content_range("BYTES 0000-18446744073709551614/00018446744073709551615");
     ASSERT_TRUE(largest.has_value());
     EXPECT_EQ(largest->length(), u64_max);
-    for (const auto value : {" bytes 10-19/100", "bytes 10-19/100\t", "\t BYTES 10-19/100 \t", "bytes\t10-19/100", "BYTES  10-19/100", "bytes \t 10-19/100", "bytes 10 - 19/100", "bytes 10-19 /100", "bytes 10-19/\t100", "BYTES\t10\t- 19 \t/ 100"}) {
+    for (const auto value : {" bytes 10-19/100", "bytes 10-19/100\t", "\t BYTES 10-19/100 \t"}) {
         EXPECT_EQ(ruvia::parse_http_content_range(value), cr) << value;
+        EXPECT_FALSE(ruvia::is_valid_http_response_field("Content-Range", value)) << value;
+    }
+    for (const auto value : {"bytes\t10-19/100", "BYTES  10-19/100", "bytes \t 10-19/100", "bytes 10 -19/100", "bytes 10- 19/100", "bytes 10-19 /100", "bytes 10-19/\t100"}) {
+        EXPECT_FALSE(ruvia::parse_http_content_range(value)) << value;
         EXPECT_FALSE(ruvia::is_valid_http_response_field("Content-Range", value)) << value;
     }
     for (const auto bad : {"bytes 20-10/100", "bytes 0-100/100", "bytes */100", "bytes0-1/2", "bytes \t", "bytes\n0-1/2", "bytes -1/2", "bytes 0-/2", "bytes 0-1 / 1", "bytes 0-1 /\r2", "bytes 0-1 / 2 0", "bytes 0-1 0/20", "bytes 0 1-2/3", "\r bytes 0-1/2", "bytes 0-1/2\n", " \t ", "bytes 0--1/2", "bytes 0-1/2/3", "bytes 0-1/000+2", "bytes 0-1/18446744073709551616"}) {

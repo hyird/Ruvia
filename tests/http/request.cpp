@@ -1899,7 +1899,7 @@ TEST(Ruvia, http_accept_language_and_charset_token_negotiation) {
 // --- Byte range set ---
 
 TEST(Ruvia, byte_range_set_outcomes_ows_and_huge_numerals) {
-    for (const auto& [hdr, off, len] : std::array<std::tuple<std::string_view, std::uint64_t, std::uint64_t>, 5>{{{"bytes=10-19", 10, 10}, {"bytes= \t10-19", 10, 10}, {"bytes=10-19 \t", 10, 10}, {" \tbytes=20-29\t ", 20, 10}, {"ByTeS \t= \t-5", 95, 5}}}) {
+    for (const auto& [hdr, off, len] : std::array<std::tuple<std::string_view, std::uint64_t, std::uint64_t>, 5>{{{"bytes=10-19", 10, 10}, {"bytes= \t10-19", 10, 10}, {"bytes=10-19 \t", 10, 10}, {" \tbytes=20-29\t ", 20, 10}, {"ByTeS= \t-5", 95, 5}}}) {
         const auto r = resolve_http_byte_range_set(hdr, 100);
         ASSERT_TRUE(!r.ignored() && !r.unsatisfiable() && r.size() == 1U) << hdr;
         EXPECT_TRUE(r[0].offset_ == off && r[0].length_ == len);
@@ -1907,7 +1907,10 @@ TEST(Ruvia, byte_range_set_outcomes_ows_and_huge_numerals) {
     const auto ignored = resolve_http_byte_range_set("items=10-19", 100);
     const auto unsat = resolve_http_byte_range_set("bytes=100-", 100);
     EXPECT_TRUE(ignored.ignored() && ignored.size() == 0U && !unsat.ignored() && unsat.unsatisfiable() && unsat.size() == 0U);
-    const auto spaced = resolve_http_byte_range_set("bytes=0 -\t1, - 2, 10\t- 12", 100);
+    for (const auto bad : {"bytes =0-1", "bytes\t=0-1", "bytes=0 -1", "bytes=0-\t1", "bytes=0-1, - 2", "bytes=0-1, 10\t-12"}) {
+        EXPECT_TRUE(resolve_http_byte_range_set(bad, 100).ignored()) << bad;
+    }
+    const auto spaced = resolve_http_byte_range_set("bytes= 0-1 \t, -2, \t10-12", 100);
     ASSERT_EQ(spaced.size(), 3U);
     EXPECT_TRUE(spaced[0].offset() == 0 && spaced[0].length() == 2);
     EXPECT_TRUE(spaced[1].offset() == 98 && spaced[1].length() == 2);
