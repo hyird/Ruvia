@@ -36,10 +36,6 @@ struct http_sf_value final {
         return out;
     }
 
-    [[nodiscard]] bool is_text() const noexcept {
-        return kind_ == kind_type::string || kind_ == kind_type::token;
-    }
-
     [[nodiscard]] std::string_view text() const noexcept {
         return owned_.empty() ? borrowed_ : std::string_view(owned_);
     }
@@ -93,11 +89,9 @@ private:
 // Internal RFC 9651 structured field scanner.
 class http_sf_parser final {
 public:
-    enum class parameter_types { any,
-        text };
     enum class mode : std::uint8_t { recipient,
         generate_rfc8941,
-        generate_rfc9651 };
+        generate_text_list };  // RFC 10008 §3: String or Token, including parameter values.
     explicit http_sf_parser(std::string_view text, mode input_mode = mode::recipient) noexcept :
         remaining_(text),
         mode_(input_mode) {}
@@ -113,7 +107,7 @@ public:
     [[nodiscard]] bool finish_member() noexcept;
     [[nodiscard]] std::optional<bool> boolean_item() noexcept;
     [[nodiscard]] bool item(http_sf_value& value, bool retain_text = false);
-    [[nodiscard]] bool parameters(parameter_types types = parameter_types::any);
+    [[nodiscard]] bool parameters();
     // Read the key first so callers can retain text only for selected members.
     [[nodiscard]] std::string_view key() noexcept;
     [[nodiscard]] bool dictionary_value(http_sf_value& value, bool retain_text = false);
@@ -127,8 +121,7 @@ private:
 
     [[nodiscard]] bool consume(char ch) noexcept;
     void ows() noexcept;
-    void advance() noexcept;
-    void advance_contiguous(std::size_t count) noexcept;
+    void advance(std::size_t count = 1) noexcept;
     [[nodiscard]] bool select_next(std::string_view& value) noexcept;
     void normalize() noexcept;
     [[nodiscard]] std::string_view read_key() noexcept;

@@ -858,12 +858,11 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
 // parameters are SF Strings or Tokens, not Accept weights. A single
 // field line never needs the scanner's cross-line string storage.
 bool valid_generated_accept_query(std::string_view value) noexcept {
-    http_sf_parser parser(value, http_sf_parser::mode::generate_rfc9651);
+    http_sf_parser parser(value, http_sf_parser::mode::generate_text_list);
     do {
         http_sf_value item;
         http_media_type_parts range;
-        if (!parser.item(item, true) || !item.is_text() || !http_parse_media_type_token(item.text(), true, range) ||
-            !parser.parameters(http_sf_parser::parameter_types::text) || !parser.finish_member()) {
+        if (!parser.item(item, true) || !http_parse_media_type_token(item.text(), true, range) || !parser.parameters() || !parser.finish_member()) {
             return false;
         }
     } while (!parser.empty());
