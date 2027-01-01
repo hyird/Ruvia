@@ -174,22 +174,31 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
 
 // The year width, not the weekday spelling, determines whether a rolling reference is needed.
 [[nodiscard]] std::optional<detail::parsed_http_date> parse_comma_date(std::string_view name, std::string_view date, std::string_view clock, bool ignore_case, std::optional<std::time_t> rfc850_reference) noexcept {
-    if (date.size() < 8 || date.size() > 11) {
+    if (date.size() < 8) {
         return std::nullopt;
     }
-    const bool short_year_form = date.size() <= 9;
+    const auto day_digits = date[1] == '-' || is_http_ows_char(date[1]) ? 1U : 2U;
+    const bool short_year_form = date.size() == day_digits + 7;
     const auto year_digits = short_year_form ? 2U : 4U;
-    const auto suffix = date.substr(date.size() - (5 + year_digits));  // "-Mon-YY[YY]"
-    if ((suffix[0] != '-' && (short_year_form || suffix[0] != ' ')) || suffix[4] != suffix[0]) {
+    if (date.size() < day_digits + 5 + year_digits) {
         return std::nullopt;
+    }
+    auto month_text = date.substr(day_digits, date.size() - day_digits - year_digits);
+    const bool hyphenated = month_text.front() == '-' && month_text.back() == '-';
+    if (!hyphenated && (short_year_form || !is_http_ows_char(month_text.front()) || !is_http_ows_char(month_text.back()))) {
+        return std::nullopt;
+    }
+    month_text = month_text.substr(1, month_text.size() - 2);
+    if (!hyphenated && month_text.size() > 3) {
+        month_text = http_trim_ows(month_text);
     }
     int day = 0;
     int wire_year = 0;
     int hour = 0;
     int minute = 0;
     int second = 0;
-    const auto month = month_index(suffix.substr(1, 3), ignore_case);
-    if (month == 0 || !detail::parse_fixed_digits(date, 0, date.size() - suffix.size(), day) || !detail::parse_fixed_digits(suffix, 5, year_digits, wire_year) || !parse_clock(clock, hour, minute, second)) {
+    const auto month = month_index(month_text, ignore_case);
+    if (month == 0 || !detail::parse_fixed_digits(date, 0, day_digits, day) || !detail::parse_fixed_digits(date, date.size() - year_digits, year_digits, wire_year) || !parse_clock(clock, hour, minute, second)) {
         return std::nullopt;
     }
     if (!short_year_form) {
@@ -256,7 +265,7 @@ constexpr auto http_date_first_second = detail::utc_year_start(1900);
 }  // namespace
 
 bool detail::valid_generated_http_date(std::string_view value) noexcept {
-    return value.size() == http_imf_fixdate_size && value.substr(3, 2) == ", " && value[7] == ' ' && value[16] == ' ' && value.ends_with(" GMT") && parse_comma_date(value.substr(0, 3), value.substr(5, 11), value.substr(17, 8), false, std::nullopt).has_value();
+    return value.size() == http_imf_fixdate_size && value.substr(3, 2) == ", " && !is_http_ows_char(value[6]) && value[7] == ' ' && value[11] == ' ' && value[16] == ' ' && value.ends_with(" GMT") && parse_comma_date(value.substr(0, 3), value.substr(5, 11), value.substr(17, 8), false, std::nullopt).has_value();
 }
 
 std::optional<std::array<char, http_imf_fixdate_size>> format_http_date(std::time_t value) noexcept {
