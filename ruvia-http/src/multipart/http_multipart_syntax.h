@@ -7,12 +7,24 @@
 #include <string_view>
 #include <variant>
 
+#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_multipart.h"
 
 namespace ruvia::detail {
 
 inline constexpr std::size_t max_multipart_preamble_bytes = std::size_t{64} * 1024;
 inline constexpr std::size_t max_multipart_delimiter_line_bytes = std::size_t{64} * 1024;
+
+struct multipart_requirements final {
+    std::string_view media_type_key_{};
+    bool micalg_{false};
+
+    explicit multipart_requirements(std::string_view subtype) noexcept;
+
+    [[nodiscard]] bool names_media_type(std::string_view name) const noexcept {
+        return !media_type_key_.empty() && http_ascii_equals_ignore_case(name, media_type_key_);
+    }
+};
 
 [[nodiscard]] std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string_view suffix, std::string_view subtype) noexcept;
 

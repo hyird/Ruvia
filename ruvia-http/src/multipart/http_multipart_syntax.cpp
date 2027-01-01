@@ -307,24 +307,6 @@ struct fragment_number final {
     return number.complete() && position.parse(number) && (total.seen_ == 0 || (total.complete() && count.parse(total) && !position.exceeds(count)));
 }
 
-// RFC 1847 §§2.1–2.2, RFC 2387 §3.1 (erratum 5578) and RFC 6522 §3
-// apply to both HTTP representations and nested MIME entities.
-struct multipart_requirements final {
-    std::string_view media_type_key_{};
-    bool micalg_{false};
-
-    explicit multipart_requirements(std::string_view subtype) noexcept {
-        micalg_ = http_ascii_equals_ignore_case(subtype, "signed");
-        if (micalg_ || http_ascii_equals_ignore_case(subtype, "encrypted")) {
-            media_type_key_ = "protocol";
-        } else if (http_ascii_equals_ignore_case(subtype, "related")) {
-            media_type_key_ = "type";
-        } else if (http_ascii_equals_ignore_case(subtype, "report")) {
-            media_type_key_ = "report-type";
-        }
-    }
-};
-
 [[nodiscard]] bool valid_parameter_media_type(message_parameter::cursor input, std::string_view key) noexcept {
     // report-type names only the second part's subtype, not a type/subtype pair.
     bool in_subtype = key == "report-type";
@@ -370,7 +352,7 @@ struct multipart_requirements final {
         if (http_ascii_equals_ignore_case(name, "boundary")) {
             return boundary.consume(key, name.size(), remaining);
         }
-        if (!required.media_type_key_.empty() && http_ascii_equals_ignore_case(name, required.media_type_key_)) {
+        if (required.names_media_type(name)) {
             return media_type.consume(key, name.size(), remaining);
         }
         if (required.micalg_ && http_ascii_equals_ignore_case(name, "micalg")) {
@@ -423,6 +405,19 @@ struct multipart_requirements final {
 
 }  // namespace
 
+// RFC 1847 §§2.1–2.2, RFC 2387 §3.1 (erratum 5578) and RFC 6522 §3.
+multipart_requirements::multipart_requirements(std::string_view subtype) noexcept
+    :
+    micalg_(http_ascii_equals_ignore_case(subtype, "signed")) {
+    if (micalg_ || http_ascii_equals_ignore_case(subtype, "encrypted")) {
+        media_type_key_ = "protocol";
+    } else if (http_ascii_equals_ignore_case(subtype, "related")) {
+        media_type_key_ = "type";
+    } else if (http_ascii_equals_ignore_case(subtype, "report")) {
+        media_type_key_ = "report-type";
+    }
+}
+
 std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string_view suffix, std::string_view subtype) noexcept {
     multipart_requirements required(subtype);
     std::optional<multipart_boundary> boundary;
@@ -439,7 +434,7 @@ std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string
         if (value.empty()) {
             return false;
         }
-        const bool media_type = !required.media_type_key_.empty() && http_ascii_equals_ignore_case(key, required.media_type_key_);
+        const bool media_type = required.names_media_type(key);
         if (!media_type && !(required.micalg_ && http_ascii_equals_ignore_case(key, "micalg"))) {
             return true;
         }
