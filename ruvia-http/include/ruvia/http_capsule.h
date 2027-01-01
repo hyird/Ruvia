@@ -148,13 +148,13 @@ private:
         context_id };
     enum class step_outcome : std::uint8_t {
         continue_,
-        stop_boundary,
+        boundary,
         limit_exceeded,
     };
-    [[nodiscard]] step_outcome finish_capsule_delivery(byte_view part, bool end_capsule, http_capsule_callback callback, void* context, bool one, bool& completed);
-    [[nodiscard]] step_outcome consume_header(byte_view& input, http_capsule_callback callback, void* context, bool one, http_capsule_retention retention, bool& completed);
-    [[nodiscard]] step_outcome consume_context_id(byte_view& input, http_capsule_callback callback, void* context, bool one, http_capsule_retention retention, bool& completed);
-    [[nodiscard]] step_outcome deliver_payload(byte_view& input, http_capsule_callback callback, void* context, bool one, bool& completed);
+    [[nodiscard]] step_outcome finish_capsule_delivery(byte_view part, http_capsule_callback callback, void* context);
+    [[nodiscard]] step_outcome consume_header(byte_view& input, http_capsule_callback callback, void* context, http_capsule_retention retention);
+    [[nodiscard]] step_outcome consume_context_id(byte_view& input, http_capsule_callback callback, void* context, http_capsule_retention retention);
+    [[nodiscard]] step_outcome deliver_payload(byte_view& input, http_capsule_callback callback, void* context);
     [[nodiscard]] http_capsule_feed_result feed_impl(byte_view input, http_stream_end end_stream, http_capsule_callback callback, void* context, bool one, http_capsule_retention retention);
     [[nodiscard]] byte_view take_integer(byte_view& input, std::uint64_t limit) noexcept;
     http_capsule_options config_;
@@ -163,7 +163,7 @@ private:
     std::uint8_t buffered_{0};
     bool have_type_{false};
     payload_mode mode_{payload_mode::deliver};
-    bool payload_{false}, feeding_{false};
+    bool feeding_{false};
     codec_state state_{codec_state::active};
     // Meaningful only while state_ is failed.
     http_capsule_decode_error error_{http_capsule_decode_error::truncated};
