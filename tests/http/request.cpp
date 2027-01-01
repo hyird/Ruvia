@@ -1445,6 +1445,8 @@ TEST(Ruvia, accept_encoding_repeated_maxima_do_not_hide_later_explicit_weights) 
     ASSERT_TRUE(parsed.complete());
     constexpr std::array<std::string_view, 3> offers{"br", "zstd", "gzip"};
     EXPECT_EQ(ruvia::negotiate_request_encoding(parsed.state_.request(), offers), "zstd");
+    constexpr std::array<std::string_view, 4> aliases{"br", "X-GZIP", "zstd", "gzip"};
+    EXPECT_EQ(ruvia::negotiate_request_encoding(parsed.state_.request(), aliases), "X-GZIP");
 }
 
 TEST(Ruvia, http_accept_encoding_negotiation_and_identity_defaults) {

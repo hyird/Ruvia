@@ -715,7 +715,7 @@ TEST(RuviaHttpPublicApi, response_custom_codings_validators_vary_and_http1_round
 
     // Custom coding negotiation: missing vs empty, multi-line override, duplicate stack, > decoder depth.
     const auto missing = get_req(""), empty = get_req("Accept-Encoding:\r\n"), multi = get_req("Accept-Encoding: *;q=0.8, custom;q=0, gzip\r\nAccept-Encoding: CUSTOM;q=0.4, unrelated;note=\"a, compress;q=1, tail\", x-compress;q=0, *;q=0\r\n");
-    const auto sreq = get_req("Accept-Encoding: gzip, custom, other, br;q=0\r\n"), dreq = get_req("Accept-Encoding: *, ninth;q=0\r\n");
+    const auto sreq = get_req("Accept-Encoding: gzip, custom, other, br;q=0\r\n"), dreq = get_req("Accept-Encoding: *, first, FIRST, second;q=0.2\r\nAccept-Encoding: ninth;q=0\r\n");
     const auto msel = ruvia::http_response_coding_selection_for(multi.msg().state_.request());
     ruvia::http_response cresp, sresp, dresp, hresp;
     cresp.header("Content-Encoding", "custom");
