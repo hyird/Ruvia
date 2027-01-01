@@ -290,22 +290,18 @@ sse_parse_result sse_parser::parse(std::string_view input) & try {
             if (prefix.size_ > room) {
                 return over_limit();
             }
-            if (field_ == field_kind::data) {
-                data_.append(rest.data(), prefix.size_);
-                if (prefix.non_ascii_) {
-                    data_non_ascii_ = true;
-                }
-            } else {
-                if (position < input.size() && input[position] == '\0') {
-                    ++position;
-                    http_clear_string_retaining_small(value_);
-                    field_ = field_kind::ignored;
-                    continue;
-                }
-                value_.append(rest.data(), prefix.size_);
-                if (prefix.non_ascii_) {
-                    value_non_ascii_ = true;
-                }
+            if (position < input.size() && input[position] == '\0') {
+                // Only id scanning stops at NUL. Keep the previous valid ID.
+                ++position;
+                http_clear_string_retaining_small(value_);
+                field_ = field_kind::ignored;
+                continue;
+            }
+            const bool data = field_ == field_kind::data;
+            auto& target = data ? data_ : (field_ == field_kind::event ? event_type_ : value_);
+            target.append(rest.data(), prefix.size_);
+            if (prefix.non_ascii_) {
+                (data ? data_non_ascii_ : value_non_ascii_) = true;
             }
         }
         if (position == input.size()) {
@@ -360,7 +356,10 @@ void sse_parser::begin_field(std::string_view name) {
         : name == "retry"
         ? field_kind::retry
         : field_kind::ignored;
-    if (field_ == field_kind::data && data_phase_ == data_phase::pending_lf) {
+    if (field_ == field_kind::event) {
+        // Unlike id, an event field always replaces its predecessor.
+        http_clear_string_retaining_small(event_type_);
+    } else if (field_ == field_kind::data && data_phase_ == data_phase::pending_lf) {
         // WHATWG drops the final LF. Materialize only separators between lines.
         data_.push_back('\n');
         data_phase_ = data_phase::collecting;
@@ -398,11 +397,13 @@ bool sse_parser::end_line() {
         case field_kind::event:
         case field_kind::id: {
             const bool is_id = field_ == field_kind::id;
-            if (value_non_ascii_ && !replace_ill_formed_utf8(value_, remaining_event_bytes())) {
+            if (value_non_ascii_ && !replace_ill_formed_utf8(is_id ? value_ : event_type_, remaining_event_bytes())) {
                 return false;
             }
-            (is_id ? last_event_id_buffer_ : event_type_).swap(value_);
-            event_id_pending_ = event_id_pending_ || is_id;
+            if (is_id) {
+                last_event_id_buffer_.swap(value_);
+                event_id_pending_ = true;
+            }
             break;
         }
         case field_kind::retry:

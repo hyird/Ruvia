@@ -42,7 +42,7 @@ void append_sse_comment(std::string& output, borrowed_text comment);
 
 struct sse_parser_options final {
     // Bytes buffered for the event being assembled: its data lines with their
-    // LFs, its event type, and a pending event or id field value. Comments and
+    // LFs, its current event type, and a pending id field value. Comments and
     // ignored fields buffer nothing. UTF-8 replacement bytes count toward the
     // same limit. Exceeding it fails the stream.
     protocol_byte_limit event_limit_{protocol_byte_limit::limited(default_max_sse_event_bytes)};
@@ -168,7 +168,7 @@ private:
 
     std::string data_;
     std::string event_type_;
-    // A pending event or id value, committed at its line end.
+    // An id value cannot replace its predecessor until the line is NUL-free.
     std::string value_;
     // Published only at a blank line; an empty ID is a valid pending update.
     std::string last_event_id_buffer_;

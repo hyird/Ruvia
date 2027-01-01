@@ -805,6 +805,18 @@ TEST(Ruvia, sse_long_fields_preserve_line_boundaries_and_malformed_subparts) {
     }
 }
 
+TEST(Ruvia, sse_replacement_event_type_reuses_the_previous_type_budget) {
+    constexpr auto wire = "data:x\r\nevent:old\r\nevent:new\r\n\r\n"sv;
+    for (std::size_t split = 0; split <= wire.size(); ++split) {
+        sse_parser parser({.event_limit_ = protocol_byte_limit::limited(5)});
+        EXPECT_EQ(parse_chunks(parser, {wire.substr(0, split), wire.substr(split)}), (std::vector<parsed_event>{{"new", "x", ""}})) << split;
+    }
+    sse_parser parser({.event_limit_ = protocol_byte_limit::limited(5)});
+    EXPECT_EQ(parse_chunks(parser, {"event:older\nevent\ndata:test\n\n"}), (std::vector<parsed_event>{{"message", "test", ""}}));
+    EXPECT_EQ(parse_chunks(parser, {"event:older\nevent:\xff\ndata:x\n\n"}), (std::vector<parsed_event>{{"\xef\xbf\xbd", "x", ""}}));
+    expect_sse_limit_error(parser.parse("data:x\nevent:old\nevent:long\n\n"), parser);
+}
+
 TEST(Ruvia, sse_parser_event_limits_nul_id_utf8_repair_and_lifecycle) {
     constexpr auto nul_id = "id: old\r\nid: 12345678\0ignored-suffix\r\ndata: ok\r\n\r\n"sv, off_wire = "data: caf\xc3\xa9 au lait\r\n\r\n"sv, inter_wire = "data: abcdefgh\r\nevent: \xff\r\ndata\r\n\r\n"sv;
     for (std::size_t split = 0; split <= nul_id.size(); ++split) {
