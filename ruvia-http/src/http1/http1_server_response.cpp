@@ -52,33 +52,48 @@ inline constexpr std::string_view content_length_name = "Content-Length";
     return !response.has_body() && !response_has_known_header(response, response_header_content_length | response_header_transfer_encoding | response_header_trailer);
 }
 
-struct emitted_upgrade final {
+struct emitted_fields final {
+    http_field_section_budget budget_;
+    http_connection_options connection_;
     http_upgrade_protocols protocols_;
     http1_upgrade_kinds selection_;
 
-    [[nodiscard]] bool accept(std::string_view value) noexcept {
-        return protocols_.parse_field(value, http_field_list_role::sender, [this](const http_upgrade_protocol& protocol) noexcept {
-            selection_.observe(protocol);
-            return true;
-        }) == http_field_list_parse_status::ok;
+    // Insertion checks individual fields. Recheck cross-line rules and
+    // framing here because a prepared response can still be edited.
+    [[nodiscard]] bool measure(const http_response_headers& headers, std::uint32_t known_bits, std::string_view reason, bool chunked) noexcept {
+        if (!budget_.add(http1_status_line_size(reason))) {
+            return false;
+        }
+        const bool controls = (known_bits & (response_header_trailer | response_header_connection | response_header_upgrade)) != 0;
+        for (const auto& header : headers) {
+            const auto bit = http_response_header_access::known_bit(header);
+            if (bit == response_header_transfer_encoding || bit == response_header_content_length) {
+                continue;
+            }
+            if ((controls && !accept_control(bit, header.value(), chunked)) || !budget_.add_field(header.name(), header.value())) {
+                return false;
+            }
+        }
+        return http_response_upgrade_pair_valid(connection_, protocols_) && connection_.covers_persistence_fields(known_bits);
+    }
+
+private:
+    [[nodiscard]] bool accept_control(std::uint32_t bit, std::string_view value, bool chunked) noexcept {
+        switch (bit) {
+            case response_header_trailer:
+                return chunked || http_trim_ows(value).empty();
+            case response_header_connection:
+                return connection_.parse_field(value, http_connection_field_role::sender) == http_field_list_parse_status::ok;
+            case response_header_upgrade:
+                return protocols_.parse_field(value, http_field_list_role::sender, [this](const http_upgrade_protocol& protocol) noexcept {
+                    selection_.observe(protocol);
+                    return true;
+                }) == http_field_list_parse_status::ok;
+            default:
+                return true;
+        }
     }
 };
-
-// Every field line was validated when it was inserted into the response
-// (name, value, per-field grammar, forbidden fields, singletons). Only the
-// rules that span several lines or depend on this head's framing remain.
-[[nodiscard]] bool is_valid_http1_emitted_response_header(std::uint32_t known_bit, std::string_view value, bool trailer_header_allowed, http_connection_options& connection_options, emitted_upgrade& upgrade) noexcept {
-    switch (known_bit) {
-        case response_header_trailer:
-            return trailer_header_allowed || http_trim_ows(value).empty();
-        case response_header_connection:
-            return connection_options.parse_field(value, http_connection_field_role::sender) == http_field_list_parse_status::ok;
-        case response_header_upgrade:
-            return upgrade.accept(value);
-        default:
-            return true;
-    }
-}
 
 void emit_response_head(const http_response_headers& headers, http_raw_wire_sink& sink_value, http_status_code response_status, std::string_view reason_phrase, std::string_view date_header, std::string_view persistence_option, bool emit_chunked_transfer_encoding, std::string_view content_length_value) noexcept {
     emit_http1_status_line(sink_value, response_status, reason_phrase);
@@ -99,8 +114,7 @@ void emit_response_head(const http_response_headers& headers, http_raw_wire_sink
         emit_http1_field_line(sink_value, header.name(), value);
     }
 
-    const auto known_bits = http_response_header_state_access::known_bits(headers);
-    if ((known_bits & response_header_date) == 0 && !date_header.empty()) {
+    if (!date_header.empty()) {
         sink_value.append(date_header);
     }
     if (!persistence_option.empty()) {
@@ -110,10 +124,7 @@ void emit_response_head(const http_response_headers& headers, http_raw_wire_sink
         sink_value.append(chunked_transfer_encoding_header);
     }
     if (!content_length_value.empty()) {
-        sink_value.append(content_length_name);
-        sink_value.append(std::string_view(": "));
-        sink_value.append(content_length_value);
-        sink_value.append(std::string_view("\r\n"));
+        emit_http1_field_line(sink_value, content_length_name, content_length_value);
     }
     sink_value.append(std::string_view("\r\n"));
 }
@@ -195,34 +206,13 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
     std::array<char, max_decimal_size> content_length_buffer;
     const auto content_length_value = content_length.has_value() ? format_decimal(content_length_buffer, *content_length) : std::string_view{};
 
-    // Measure the exact emitted head before touching reusable output storage.
-    // This both bounds the unchecked raw stack sink and enforces the shared
-    // field-section rule used by request parsing.
-    http_field_section_budget head_budget;
-    if (!head_budget.add(detail::http1_status_line_size(reason_phrase))) {
+    detail::emitted_fields fields;
+    if (!fields.measure(response.headers(), known_bits, reason_phrase, emit_chunked_transfer_encoding)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
-    detail::http_connection_options connection_options;
-    detail::emitted_upgrade upgrade;
-    const bool check_control_headers = (known_bits & (detail::response_header_trailer | detail::response_header_connection | detail::response_header_upgrade)) != 0;
-    for (const auto& header : response.headers()) {
-        const auto known_bit = detail::http_response_header_access::known_bit(header);
-        if (known_bit == detail::response_header_transfer_encoding || known_bit == detail::response_header_content_length) {
-            continue;
-        }
-        if (check_control_headers && !detail::is_valid_http1_emitted_response_header(known_bit, header.value(), emit_chunked_transfer_encoding, connection_options, upgrade)) {
-            return tl::unexpected(http_response_head_error::invalid_message);
-        }
-        if (!head_budget.add_field(header.name(), header.value())) {
-            return tl::unexpected(http_response_head_error::invalid_message);
-        }
-    }
-    // This API also accepts directly planned heads and responses whose
-    // control fields changed after preparation (RFC 9110 §§7.6.1, 7.8).
-    if (!detail::http_response_upgrade_pair_valid(connection_options, upgrade.protocols_) || !connection_options.covers_persistence_fields(known_bits)) {
-        return tl::unexpected(http_response_head_error::invalid_message);
-    }
-    if (response_status == http_status::upgrade_required && !upgrade.protocols_.has_protocol()) {
+    auto& head_budget = fields.budget_;
+    const auto& connection_options = fields.connection_;
+    if (response_status == http_status::upgrade_required && !fields.protocols_.has_protocol()) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     // RFC 9112 §9.6: a sender of close must initiate shutdown after
@@ -256,10 +246,8 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
     if (emit_chunked_transfer_encoding && !detail::charge_http1_wire_field(head_budget, detail::chunked_transfer_encoding_header.size())) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
-    if (!content_length_value.empty()) {
-        if (!head_budget.add_field(detail::content_length_name.size(), content_length_value.size())) {
-            return tl::unexpected(http_response_head_error::invalid_message);
-        }
+    if (!content_length_value.empty() && !head_budget.add_field(detail::content_length_name, content_length_value)) {
+        return tl::unexpected(http_response_head_error::invalid_message);
     }
     if (!head_budget.add(2)) {
         return tl::unexpected(http_response_head_error::invalid_message);
@@ -283,27 +271,14 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
     std::array<char, detail::http_date_header_line_size> date_storage{};
     const auto date_header = (known_bits & detail::response_header_date) == 0 ? detail::format_http_date_header_line(date_storage, generated_date) : std::string_view{};
 
-    http_field_section_budget head_budget;
-    if (!head_budget.add(detail::http1_status_line_size(reason_phrase))) {
+    detail::emitted_fields fields;
+    if (!fields.measure(headers, known_bits, reason_phrase, false) || fields.connection_.close() || !fields.protocols_.has_protocol()) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
-    detail::http_connection_options connection_options;
-    detail::emitted_upgrade upgrade;
-    for (const auto& header : headers) {
-        const auto known_bit = detail::http_response_header_access::known_bit(header);
-        if (!detail::is_valid_http1_emitted_response_header(known_bit, header.value(), false, connection_options, upgrade)) {
-            return tl::unexpected(http_response_head_error::invalid_message);
-        }
-        if (!head_budget.add_field(header.name(), header.value())) {
-            return tl::unexpected(http_response_head_error::invalid_message);
-        }
-    }
-    if (connection_options.close() || !connection_options.upgrade() || !upgrade.protocols_.has_protocol() || !detail::http_response_upgrade_pair_valid(connection_options, upgrade.protocols_) || !connection_options.covers_persistence_fields(known_bits)) {
+    if (!fields.selection_.masque_.empty() && !detail::valid_http1_masque_switch_fields(headers, fields.selection_.masque_, http_field_list_role::sender)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
-    if (!upgrade.selection_.masque_.empty() && !detail::valid_http1_masque_switch_fields(headers, upgrade.selection_.masque_, http_field_list_role::sender)) {
-        return tl::unexpected(http_response_head_error::invalid_message);
-    }
+    auto& head_budget = fields.budget_;
     if (!date_header.empty() && !detail::charge_http1_wire_field(head_budget, date_header.size())) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
