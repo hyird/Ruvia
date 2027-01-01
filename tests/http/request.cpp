@@ -1199,6 +1199,12 @@ TEST(Ruvia, multipart_content_types_require_a_boundary_but_capability_lists_do_n
     constexpr std::string_view related = R"(Multipart/Related; type="text/html";; BOUNDARY="a\: b")";
     EXPECT_TRUE(is_valid_http_request_application_field("Content-Type", related));
     EXPECT_TRUE(is_valid_http_response_field("Content-Type", related));
+    EXPECT_TRUE(is_valid_http_response_field("Content-Type", R"(multipart/related;boundary=B;TYPE="Application/Vnd.Example+Json")"));
+    for (const auto value : {"multipart/related;boundary=B", "multipart/related;boundary=B;type=text", R"(multipart/related;boundary=B;type="text/*")", R"(multipart/related;boundary=B;type="text/html;charset=utf-8")"}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("Content-Type", value)) << value;
+        EXPECT_FALSE(is_valid_http_response_field("Content-Type", value)) << value;
+    }
+    EXPECT_TRUE(is_valid_http_request_application_field("Accept", "multipart/related"));
     EXPECT_TRUE(is_valid_http_request_application_field("Accept", "multipart/mixed, multipart/*;q=0.5"));
     EXPECT_TRUE(is_valid_http_response_field("Accept-Patch", "multipart/mixed, text/plain"));
     EXPECT_FALSE(is_valid_http_response_field("Accept-Patch", "multipart/*"));

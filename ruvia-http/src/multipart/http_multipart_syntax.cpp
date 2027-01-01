@@ -355,8 +355,8 @@ struct fragment_number final {
     return multipart_boundary::try_parse({decoded.data(), size});
 }
 
-// RFC 1847 §§2.1–2.2: protocol is a quoted media type without parameters.
-[[nodiscard]] bool consume_security_protocol(std::string_view& input) noexcept {
+// RFC 1847 §§2.1–2.2 and RFC 2387 §3.1: only type/subtype, no parameters.
+[[nodiscard]] bool consume_quoted_media_type(std::string_view& input) noexcept {
     if (!input.starts_with('"')) {
         return false;
     }
@@ -385,7 +385,12 @@ struct fragment_number final {
 
 std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string_view suffix, std::string_view subtype) noexcept {
     bool need_micalg = http_ascii_equals_ignore_case(subtype, "signed");
-    bool need_protocol = need_micalg || http_ascii_equals_ignore_case(subtype, "encrypted");
+    std::string_view required_type;
+    if (need_micalg || http_ascii_equals_ignore_case(subtype, "encrypted")) {
+        required_type = "protocol";
+    } else if (http_ascii_equals_ignore_case(subtype, "related")) {
+        required_type = "type";
+    }
     std::optional<multipart_boundary> boundary;
     http_mime_parameter_names parameter_names;
     const bool valid = consume_http_parameters(suffix, [&](std::string_view key, std::string_view& remaining) noexcept {
@@ -396,9 +401,9 @@ std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string
             boundary = consume_multipart_boundary(remaining);
             return boundary.has_value();
         }
-        if (need_protocol && http_ascii_equals_ignore_case(key, "protocol")) {
-            need_protocol = false;
-            return consume_security_protocol(remaining);
+        if (!required_type.empty() && http_ascii_equals_ignore_case(key, required_type)) {
+            required_type = {};
+            return consume_quoted_media_type(remaining);
         }
         auto value = consume_http_parameter_value(remaining);
         if (need_micalg && http_ascii_equals_ignore_case(key, "micalg")) {
@@ -412,7 +417,7 @@ std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string
         }
         return !value.empty();
     });
-    if (!valid || need_protocol || need_micalg) {
+    if (!valid || !required_type.empty() || need_micalg) {
         return std::nullopt;
     }
     return boundary;
