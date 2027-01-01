@@ -49,6 +49,11 @@ TEST(RuviaHttpPublicApi, trusted_proxy_client_ip_extractor) {
     EXPECT_EQ(right_aligned->address().to_string(), "203.0.113.9");
     EXPECT_EQ(right_aligned->scheme(), ruvia::http_scheme::https);
 
+    const std::array split{multi_hop[0], ruvia::http_header_view{"X-Forwarded-Proto", ", https,"}, ruvia::http_header_view{"X-Forwarded-Proto", "http"}};
+    EXPECT_EQ(proto_extractor.resolve(ruvia::ip_address("127.0.0.1"), split).scheme(), ruvia::http_scheme::https);
+    const std::array edge{spoofed_xff[0], split[1], split[2]};
+    EXPECT_EQ(proto_extractor.resolve(ruvia::ip_address("127.0.0.1"), edge).scheme(), ruvia::http_scheme::http);
+
     const std::array<ruvia::http_header_view, 2> real_ip_proto{{{"X-Real-IP", "203.0.113.9"}, {"X-Forwarded-Proto", "https"}}};
     const auto single_ip_res = proto_extractor.resolve("127.0.0.1", real_ip_proto);
     ASSERT_TRUE(single_ip_res.has_value());
@@ -82,7 +87,7 @@ TEST(Ruvia, proxy_address_headers_validate_whole_nodes_and_preserve_hop_boundari
     EXPECT_EQ(extractor.resolve(peer, trusted).address().to_string(), "127.0.0.2");
 }
 
-TEST(Ruvia, forwarded_requires_complete_pairs_without_internal_ows) {
+TEST(Ruvia, forwarded_tolerates_whitespace_only_around_separators) {
     ruvia::http_client_ip_options config;
     config.trusted_proxies_.emplace_back("127.0.0.0/8");
     const ruvia::http_client_ip_extractor extractor(config);
@@ -92,7 +97,10 @@ TEST(Ruvia, forwarded_requires_complete_pairs_without_internal_ows) {
         return extractor.resolve(peer, fields);
     };
 
-    for (const std::string_view bad : {"for =192.0.2.1", "proto=\thttps", "for=192.0.2.1; proto=https", "for=192.0.2.1;flag", "for=192.0.2.1;ext=", R"(proto=https;ext="x"tail)"}) {
+    const auto spaced = resolve("for=192.0.2.1; proto=https \t; ext=\"a; b\" ;\tby=_edge, for=127.0.0.2");
+    EXPECT_EQ(spaced.address().to_string(), "192.0.2.1");
+    EXPECT_EQ(spaced.scheme(), ruvia::http_scheme::https);
+    for (const std::string_view bad : {"for =192.0.2.1", "proto=\thttps", "for=192.0.2.1 ; For=unknown", "for=192.0.2.1 proto=https", "for=192.0.2.1;flag", "for=192.0.2.1;ext=", R"(proto=https;ext="x"tail)"}) {
         const auto result = resolve(bad);
         EXPECT_FALSE(result.from_forwarded_header()) << bad;
     }

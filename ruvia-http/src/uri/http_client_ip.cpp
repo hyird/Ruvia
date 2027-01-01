@@ -138,14 +138,17 @@ struct forwarded_hop final {
     return true;
 }
 
-// RFC 7239 §4: empty slots are allowed, but internal OWS and repeated
-// parameter names (including extensions) invalidate the whole element.
+// RFC 7239 §4 allows empty slots. Only extraction tolerates OWS around
+// semicolons; generation and the name=value boundary stay strict.
 [[nodiscard]] bool parse_forwarded_element(std::string_view element, forwarded_hop* hop = nullptr) noexcept {
     std::uint64_t seen = 0;
     auto remaining = element;
     while (!remaining.empty()) {
         if (remaining.front() == ';') {
             remaining.remove_prefix(1);
+            if (hop) {
+                detail::skip_http_ows(remaining);
+            }
             continue;
         }
         const auto size = http_token_prefix_size(remaining);
@@ -155,6 +158,9 @@ struct forwarded_hop final {
         const auto name = remaining.substr(0, size);
         remaining.remove_prefix(size + 1);
         const auto value = detail::consume_http_parameter_value(remaining);
+        if (hop) {
+            detail::skip_http_ows(remaining);
+        }
         if (value.empty() || (!remaining.empty() && remaining.front() != ';')) {
             return false;
         }
@@ -247,54 +253,41 @@ private:
 }
 
 [[nodiscard]] std::optional<http_scheme> resolve_x_forwarded_proto_chain(const http_header_range_view& headers, std::size_t hops_from_right) noexcept {
-    std::size_t proto_count = 0;
-    for (const auto& field : headers) {
-        if (!http_ascii_equals_ignore_case(field.name(), "X-Forwarded-Proto")) {
-            continue;
-        }
-        http_visit_comma_separated_quoted_field_items(field.value(), [&](std::string_view item) noexcept {
-            if (!item.empty()) {
-                ++proto_count;
+    const auto visit = [&headers](auto visitor) noexcept {
+        for (const auto& field : headers) {
+            if (http_ascii_equals_ignore_case(field.name(), "X-Forwarded-Proto")) {
+                bool more = true;
+                http_visit_comma_separated_quoted_field_items(field.value(), [&](std::string_view item) noexcept {
+                    more = item.empty() || visitor(item);
+                    return more;
+                });
+                if (!more) {
+                    break;
+                }
             }
-            return true;
-        });
+        }
+    };
+    std::size_t count = 0;
+    std::string_view selected;
+    visit([&](std::string_view item) noexcept {
+        ++count;
+        selected = item;
+        return true;
+    });
+    // A single value describes the trusted edge. Otherwise align from the
+    // right, ignoring client-prepended entries. The last value is already known.
+    if (count == 1 || hops_from_right == 0) {
+        return parse_forwarded_http_scheme(selected);
     }
-    if (proto_count == 0) {
+    if (count <= hops_from_right) {
         return std::nullopt;
     }
-    // A single X-Forwarded-Proto value represents the edge protocol set by the
-    // trusted gateway; multi-hop lists right-align with trusted XFF hops so
-    // client-prepended entries cannot force a scheme downgrade or upgrade.
-    std::size_t target_proto_index = 0;
-    if (proto_count > 1) {
-        if (proto_count <= hops_from_right) {
-            return std::nullopt;
-        }
-        target_proto_index = proto_count - 1 - hops_from_right;
-    }
-    std::size_t current_index = 0;
-    std::optional<http_scheme> matched_scheme{};
-    for (const auto& field : headers) {
-        if (!http_ascii_equals_ignore_case(field.name(), "X-Forwarded-Proto")) {
-            continue;
-        }
-        http_visit_comma_separated_quoted_field_items(field.value(), [&](std::string_view item) noexcept {
-            if (item.empty()) {
-                return true;
-            }
-            if (current_index == target_proto_index) {
-                matched_scheme = parse_forwarded_http_scheme(item);
-                ++current_index;
-                return false;
-            }
-            ++current_index;
-            return true;
-        });
-        if (current_index > target_proto_index) {
-            break;
-        }
-    }
-    return matched_scheme;
+    auto remaining = count - hops_from_right;
+    visit([&](std::string_view item) noexcept {
+        selected = item;
+        return --remaining != 0;
+    });
+    return parse_forwarded_http_scheme(selected);
 }
 
 [[nodiscard]] std::optional<http_client_ip_result> resolve_from_header(const http_client_ip_extractor& extractor, const ip_address& normalized_peer, std::string_view header_name, http_forwarded_header_kind kind, const http_header_range_view& headers) noexcept {
