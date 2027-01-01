@@ -2,16 +2,21 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 
 #include "fields/http_field_text.h"
 #include "ruvia/borrowed_text.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_multipart.h"
+#include "ruvia/url_encoding.h"
 
 namespace ruvia::detail {
 
@@ -26,6 +31,8 @@ namespace {
         return character >= 33 && character <= 126 && byte != ':';
     });
 }
+
+constexpr std::size_t max_mime_parameters = 64;
 
 class http_mime_parameter_names final {
 public:
@@ -51,43 +58,9 @@ private:
         const char* data_;
         std::size_t size_;
     };
-    std::array<name_ref, 64> names_;
+    std::array<name_ref, max_mime_parameters> names_;
     std::size_t size_ = 0;
 };
-
-// MIME structured part fields allow RFC 822 spacing and comments between
-// lexical tokens. The enclosing HTTP Content-Type uses different syntax.
-[[nodiscard]] bool http_consume_mime_spacing(std::string_view& input) noexcept {
-    while (!input.empty()) {
-        const auto byte = input.front();
-        if (is_http_ows_char(byte)) {
-            input.remove_prefix(1);
-        } else if (byte == '(') {
-            input.remove_prefix(1);
-            std::size_t depth = 1;
-            while (depth != 0) {
-                if (input.empty()) {
-                    return false;
-                }
-                const auto comment_byte = input.front();
-                input.remove_prefix(1);
-                if (comment_byte == '\\') {
-                    if (input.empty()) {
-                        return false;
-                    }
-                    input.remove_prefix(1);
-                } else if (comment_byte == '(') {
-                    ++depth;
-                } else if (comment_byte == ')') {
-                    --depth;
-                }
-            }
-        } else {
-            break;
-        }
-    }
-    return true;
-}
 
 [[nodiscard]] std::string_view http_consume_mime_token(std::string_view& input) noexcept {
     const auto original = input;
@@ -151,6 +124,182 @@ template <typename visitor_type>
     const auto text = input.substr(1, quoted.consumed() - 2);
     input.remove_prefix(quoted.consumed());
     return mime_parameter_value{text, size};
+}
+
+// RFC 2231 §§3–4, 7: sections arrive in any order, start at zero and
+// cannot skip or repeat an index, even with a different encoding marker.
+struct message_parameter final {
+    struct section final {
+        const char* data_;
+        std::size_t size_;
+        bool encoded_;
+    };
+    std::array<section, max_mime_parameters> sections_;
+    std::uint64_t seen_{0};
+    bool standalone_{false};
+    bool nonempty_{false};
+
+    [[nodiscard]] bool add(std::string_view suffix, std::string_view text, bool quoted) noexcept {
+        const bool encoded = suffix.ends_with('*');
+        if (encoded) {
+            if (quoted) {
+                return false;
+            }
+            suffix.remove_suffix(1);
+        }
+        if (standalone_ || (suffix.empty() && seen_ != 0)) {
+            return false;
+        }
+        standalone_ = suffix.empty();
+        std::size_t index = 0;
+        if (!standalone_) {
+            suffix.remove_prefix(1);  // '*'
+            const auto position = parse_integer<std::size_t>(suffix);
+            if (!position || *position >= max_mime_parameters || (suffix.size() > 1 && suffix.starts_with('0'))) {
+                return false;
+            }
+            index = *position;
+        }
+        const auto bit = std::uint64_t{1} << index;
+        if ((seen_ & bit) != 0) {
+            return false;
+        }
+        if (encoded) {
+            if (index == 0) {
+                // The charset and language can be empty, not their separators.
+                for (int i = 0; i != 2; ++i) {
+                    const auto end = text.find('\'');
+                    if (end == std::string_view::npos) {
+                        return false;
+                    }
+                    text.remove_prefix(end + 1);
+                }
+            }
+            for (std::size_t i = 0; i < text.size(); ++i) {
+                if (text[i] == '%') {
+                    if (!decode_percent_byte(text, i)) {
+                        return false;
+                    }
+                    i += 2;
+                } else if (text[i] == '\'' || text[i] == '*') {
+                    return false;
+                }
+            }
+        }
+        seen_ |= bit;
+        nonempty_ |= !text.empty();
+        sections_[index] = {text.data(), text.size(), encoded};
+        return true;
+    }
+
+    [[nodiscard]] bool complete() const noexcept {
+        return nonempty_ && (seen_ & (seen_ + 1)) == 0;
+    }
+
+    // Read the validated sections in order without concatenating them.
+    struct cursor final {
+        std::span<const section> rest_;
+        std::size_t offset_{0};
+
+        [[nodiscard]] int next() noexcept {
+            while (!rest_.empty()) {
+                const auto& part = rest_.front();
+                if (offset_ == part.size_) {
+                    rest_ = rest_.subspan(1);
+                    offset_ = 0;
+                    continue;
+                }
+                if (part.encoded_ && part.data_[offset_] == '%') {
+                    offset_ += 3;
+                    return *decode_percent_byte({part.data_, part.size_}, offset_ - 3);
+                }
+                if (part.data_[offset_] == '\\') {
+                    ++offset_;  // Already checked by the quoted-string cursor.
+                }
+                return static_cast<unsigned char>(part.data_[offset_++]);
+            }
+            return -1;
+        }
+    };
+
+    [[nodiscard]] cursor begin_value() const noexcept {
+        return {std::span(sections_).first(static_cast<std::size_t>(std::popcount(seen_)))};
+    }
+};
+
+// RFC 2046 §5.2.2: compare significant digits, not machine-sized integers.
+struct fragment_number final {
+    message_parameter::cursor significant_{};
+    std::size_t digits_{0};
+
+    [[nodiscard]] bool parse(const message_parameter& parameter) noexcept {
+        auto input = parameter.begin_value();
+        for (;;) {
+            const auto start = input;
+            const int ch = input.next();
+            if (ch == -1) {
+                return digits_ != 0;
+            }
+            if (ch < '0' || ch > '9') {
+                return false;
+            }
+            if (digits_ == 0) {
+                if (ch == '0') {
+                    continue;
+                }
+                significant_ = start;
+            }
+            ++digits_;
+        }
+    }
+
+    [[nodiscard]] bool exceeds(const fragment_number& total) const noexcept {
+        if (digits_ != total.digits_) {
+            return digits_ > total.digits_;
+        }
+        auto left = significant_;
+        auto right = total.significant_;
+        for (std::size_t i = 0; i < digits_; ++i) {
+            const auto difference = left.next() - right.next();
+            if (difference != 0) {
+                return difference > 0;
+            }
+        }
+        return false;
+    }
+};
+
+[[nodiscard]] bool valid_message_parameters(std::string_view input, bool partial) noexcept {
+    message_parameter required, number, total;
+    const bool valid = http_visit_mime_parameters(input, [&](std::string_view key, std::string_view& remaining) noexcept {
+        const bool quoted = remaining.starts_with('"');
+        const auto value = consume_mime_parameter_value(remaining);
+        if (!value) {
+            return false;
+        }
+        const auto name = key.substr(0, key.find('*'));
+        const auto suffix = key.substr(name.size());
+        if (http_ascii_equals_ignore_case(name, partial ? "id" : "access-type")) {
+            return required.add(suffix, value->text_, quoted);
+        }
+        if (partial && http_ascii_equals_ignore_case(name, "number")) {
+            return number.add(suffix, value->text_, quoted);
+        }
+        if (partial && http_ascii_equals_ignore_case(name, "total")) {
+            return total.add(suffix, value->text_, quoted);
+        }
+        return true;
+    });
+    if (!valid || !required.complete()) {
+        return false;
+    }
+    if (!partial) {
+        return true;
+    }
+    // Only the final fragment must include total. A single part does not
+    // establish whether another fragment will follow.
+    fragment_number position, count;
+    return number.complete() && position.parse(number) && (total.seen_ == 0 || (total.complete() && count.parse(total) && !position.exceeds(count)));
 }
 
 [[nodiscard]] std::optional<multipart_boundary> consume_multipart_boundary(std::string_view& input) noexcept {
@@ -233,10 +382,18 @@ bool valid_mime_media_type(std::string_view value, const multipart_boundary& enc
         return false;
     }
     // RFC 2045 §6.4: an unknown transfer encoding makes the part opaque.
-    // Still check the field syntax, but do not interpret its parameters
-    // as a nested multipart boundary (RFC 2046 §§5.1–5.1.1).
+    // Still check the field syntax, but do not interpret its parameters.
     const bool opaque = encoding == mime_transfer_encoding::unknown;
     const bool multipart = !opaque && http_ascii_equals_ignore_case(type, "multipart");
+    const bool message = !opaque && http_ascii_equals_ignore_case(type, "message");
+    const auto is = [subtype](std::string_view name) noexcept {
+        return http_ascii_equals_ignore_case(subtype, name);
+    };
+    // RFC 2046 §§5.2.2, 5.2.3.1: both subtypes require 7bit.
+    const bool partial = message && is("partial");
+    if (partial || (message && is("external-body"))) {
+        return (!encoding || *encoding == mime_transfer_encoding::seven_bit) && valid_message_parameters(value, partial);
+    }
     bool has_boundary = false;
     const bool valid = http_visit_mime_parameters(value, [&](std::string_view key, std::string_view& remaining) noexcept {
         if (multipart && http_ascii_equals_ignore_case(key, "boundary")) {
@@ -250,12 +407,9 @@ bool valid_mime_media_type(std::string_view value, const multipart_boundary& enc
         return false;
     }
     // HTTP form data normally omits this field (RFC 7578 §4.7).
-    if (!encoding || opaque || (!multipart && !http_ascii_equals_ignore_case(type, "message"))) {
+    if (!encoding || (!multipart && !message)) {
         return true;
     }
-    const auto is = [subtype](std::string_view name) noexcept {
-        return http_ascii_equals_ignore_case(subtype, name);
-    };
     using mechanism = mime_transfer_encoding;
     // RFC 2046 §§5.1–5.2, RFC 9112 §10.1 and RFC 9292 §7.
     const bool eight_bit_or_binary = *encoding == mechanism::eight_bit || *encoding == mechanism::binary;
@@ -265,9 +419,8 @@ bool valid_mime_media_type(std::string_view value, const multipart_boundary& enc
     if (is("bhttp")) {
         return eight_bit_or_binary;
     }
-    // RFC 2046 §§5.2.2–5.2.3, RFC 3464 §2.1, RFC 3886 §3.1,
-    // RFC 5965 §7.1 and RFC 8098 §3.1 require 7bit for these subtypes.
-    if (is("partial") || is("external-body") || is("delivery-status") || is("tracking-status") || is("feedback-report") || is("disposition-notification")) {
+    // RFC 3464 §2.1, RFC 3886 §3.1, RFC 5965 §7.1 and RFC 8098 §3.1.
+    if (is("delivery-status") || is("tracking-status") || is("feedback-report") || is("disposition-notification")) {
         return *encoding == mechanism::seven_bit;
     }
     // RFC 6533 §§6.4–6.5 allow base64/quoted-printable on 7-bit transports.

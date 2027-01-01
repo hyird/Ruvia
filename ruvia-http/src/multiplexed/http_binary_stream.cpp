@@ -70,6 +70,7 @@ binary_connect_protocol binary_stream_state::connect_response_protocol(http_stat
 
 void binary_stream_state::send_request_head(const binary_request_plan& plan) noexcept {
     method_ = plan.method_;
+    sent_etag_ = plan.has_etag_;
     if (is_connect()) {
         protocol_ = plan.connect_protocol_;
         send_ = send_phase::connect_pending;

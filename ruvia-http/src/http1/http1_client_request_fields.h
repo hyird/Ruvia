@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string_view>
 
 #include "fields/http_field_kind.h"
@@ -45,6 +46,6 @@ struct http1_client_request_field_facts final {
 
 [[nodiscard]] bool analyze_http1_client_request_field(http_header_view header, const http_field_classification& field, http1_client_request_field_facts& facts, http1_client_request_prepare_error& error) noexcept;
 
-[[nodiscard]] bool finish_http1_client_request_fields(const http1_client_request_field_facts& facts, http1_client_request_prepare_error& error) noexcept;
+[[nodiscard]] bool finish_http1_client_request_fields(const http1_client_request_field_facts& facts, std::span<const http_header_view> headers, http1_client_request_prepare_error& error) noexcept;
 
 }  // namespace ruvia::detail

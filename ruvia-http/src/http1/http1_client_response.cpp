@@ -106,7 +106,7 @@ struct http1_client_parsed_response_head final {
     http_connection_options connection_options_;
     http_upgrade_protocols upgrade_protocols_;
     http_content_length_state content_length_;
-    http_transfer_encoding_state transfer_encoding_;
+    http1_transfer_encoding_fields transfer_encoding_;
 
     // Two compact slices and the unfolding tag keep 64 inline slots within 640 bytes.
     http_header_descriptor_storage<parsed_response_field, 64> headers_;
@@ -470,10 +470,8 @@ std::optional<http1_client_response_parse_error> http1_client_parsed_response_he
                 saw_transfer_encoding_ = true;
                 // Only a response with content is framed by Transfer-Encoding;
                 // successful CONNECT is ignored by client-side rule.
-                if (framing_fields_apply && protocol_version_ == http_protocol_version::http11) {
-                    if (const auto error = parse_http1_transfer_encoding_field<http1_client_response_parse_error>(value, transfer_encoding_)) {
-                        return error;
-                    }
+                if (framing_fields_apply && protocol_version_ == http_protocol_version::http11 && !transfer_encoding_.parse_field(value)) {
+                    return http1_client_response_parse_error::invalid_transfer_encoding;
                 }
                 break;
             case http_field_kind::upgrade:
@@ -492,6 +490,9 @@ std::optional<http1_client_response_parse_error> http1_client_parsed_response_he
         }
     }
 
+    if (!transfer_encoding_.pending_.empty()) {
+        return http1_client_response_parse_error::invalid_transfer_encoding;
+    }
     // A typed request cannot switch to a different MASQUE protocol.
     if (typed_udp_switch) {
         selection.masque_ = "connect-udp";
@@ -653,8 +654,8 @@ http1_client_response_planning_result_type plan_http1_client_response(const http
             return tl::unexpected(http1_client_response_parse_error::invalid_transfer_encoding);
         }
     }
-    if (const auto& transfer_encoding = response.transfer_encoding_.value()) {
-        if (response.transfer_encoding_.unsupported()) {
+    if (const auto& transfer_encoding = response.transfer_encoding_.parsed_.value()) {
+        if (response.transfer_encoding_.parsed_.unsupported()) {
             return tl::unexpected(http1_client_response_parse_error::unsupported_transfer_encoding);
         }
         if (const auto* final_chunked = transfer_encoding->final_chunked()) {

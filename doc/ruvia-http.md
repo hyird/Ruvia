@@ -2604,6 +2604,8 @@ enum class http_request_head_kind : std::uint8_t {
 - `Content-Language` 描述表示的目标受众所用的自然语言，不必列出内容中出现的所有语言。值为语言标签列表（如 `zh-Hant-TW, en`），不接受 `*` 或权重。空列表只能单独一行。检查标签结构、重复变体和重复扩展标识符，支持私用和历史保留标签，不查询 IANA 注册表（[RFC 9110 §8.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.5)、[RFC 5646 §2](https://www.rfc-editor.org/rfc/rfc5646.html#section-2)）。
 - `Cache-Control` 是指令列表，空列表只能单独一行。`max-age`、`min-fresh` 等秒数必须为不加引号的十进制数字，`max-stale` 可省略参数；请求 `no-cache`、`no-store` 等不带参数。扩展指令可带 token 或带引号字符串，`=` 两侧不得留空白。原样转发不按新生成的指令重验（[RFC 9111 §5.2](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2)）。
 - `Date` 和 `Max-Forwards` 各只允许一行；前者使用 IMF-fixdate，后者为非空十进制数字串，允许前导零（§§5.3、5.6.7、6.6.1、7.6.2）。
+- `From` 只能有一行，值是单个邮箱（例如 `robot@example.org` 或 `"Web Robot" <robot@example.org>`），不是地址列表。允许带引号的本地部分、域字面量和嵌套注释，不生成已废弃的地址语法（[RFC 9110 §10.1.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.1.2)、[RFC 5322 §3.4](https://www.rfc-editor.org/rfc/rfc5322.html#section-3.4)）。
+- 请求中的 `Last-Modified` 使用 IMF-fixdate，`ETag` 使用单个强或弱实体标签。两者各只允许一行，`ETag` 可放在头部或尾部，但不能同时出现在两处（[RFC 9110 §§5.3、8.8](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.8)）。
 - `Alt-Used` 只能有一行，标明实际使用的替代服务主机和可选端口，如 `alt.example:8443`，不带用户信息或路径。`Alt-Svc` 用于响应，不能在请求中生成（[RFC 7838 §§3、5](https://www.rfc-editor.org/rfc/rfc7838.html#section-5)）。
 - `Via` 每项为 `[协议名/]版本`、至少一个 SP 或 HTAB、接收节点及可选的空白分隔注释。新生成的节点名必须是 token，可带十进制端口；IPv6 节点请用代号，不直接写 `[地址]`。注释允许嵌套、转义和逗号，如 `HTTP/1.1 edge:8080 (east, a), 2 relay`。原样转发保留收到的值（RFC 9110 §§2.2、7.6.3）。
 - `Content-Encoding` 是编码 token 列表。它与 `Via` 都可单独发送一行空列表，但不得生成空成员，重复行也不能夹带空行；响应同样适用（RFC 9110 §§5.6.1、8.4）。实际应用编码时仍须指定非空列表。
@@ -2611,6 +2613,7 @@ enum class http_request_head_kind : std::uint8_t {
 - `Authorization`、`Proxy-Authorization` 必须是单个认证方案名，可用一个或多个 SP 后接 `token68` 或逗号分隔的 `名称=值` 列表。值为 token 或带引号字符串，等号两侧不得有空白。这里只检查通用语法，不解释具体方案；转发时保留原值（[RFC 9110 §§11.2、11.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-11.4)）。
 - `Origin` 为 `null` 或以单个空格分隔的 ASCII 来源列表，主机须符合 URI 语法，不得连续重复同一来源。仅通过 WHATWG 序列化检查还不够，例如 `https://a{b}.test` 不能发出（RFC 6454 §§6.2、7.1、7.3，RFC 3986 §3.2.2）。
 - 请求和响应新生成的 `Priority`、`Content-Digest`、`Repr-Digest`、`Want-Content-Digest`、`Want-Repr-Digest` 均为非空结构化字典。字典成员和参数中的布尔真只写键名，如 `Priority: u=2, i`，不写 `i=?1`；顶层布尔项仍写 `Capsule-Protocol: ?1`。空字典省略整个字段（[RFC 9651 §§3.1.2、3.2](https://www.rfc-editor.org/rfc/rfc9651.html#section-3.2)）。
+- 同一字段节中，同名字典的成员键跨行也不能重复。每个项和内层列表各自拥有独立的参数名集合，例如 `x=(a;p b;p);p` 合法，`x=(a;p;p)` 不合法。此生成规则也适用于 `CDN-Cache-Control` 字典和 `Accept-Query`、`Capsule-Protocol` 的参数，不改变接收端遇到重复键时以后值为准的规则（[RFC 9651 §§4.1、4.2](https://www.rfc-editor.org/rfc/rfc9651.html#section-4.2)）。
 - 以上结构化字典以及 `Capsule-Protocol`、`CDN-Cache-Control` 的定义引用 RFC 8941。生成时，包括扩展成员、内层列表和参数在内，都不能使用 RFC 9651 新增的 Date（`@0`）或 Display String（`%"text"`）类型；接收时仍按新版语法识别未知扩展（[RFC 9651 §2.4](https://www.rfc-editor.org/rfc/rfc9651.html#section-2.4)）。
 - `Content-Digest` / `Repr-Digest` 的成员为字节序列，Base64 按需补齐 `=` 且填充位为零；这里只检查编码，不校验摘要内容。两种 `Want-` 偏好的成员为 `0..10` 的整数，例如 `sha-256=10, sha-512=0`。允许扩展算法（[RFC 9530 §§2–4](https://www.rfc-editor.org/rfc/rfc9530.html#section-4)）。
 - `Forwarded` 各行是非空的逗号列表。每个元素可用分号分隔参数，同一元素内参数名不得重复（不区分大小写）。`host` 按 HTTP `Host` 语法校验，端口为零个或多个十进制数字，不要求可拨号；`for` / `by` 节点的端口为 1–5 位数字或混淆标识。另校验 `proto`，保留合法扩展参数（RFC 7239 §§4–6、RFC 3986 §3.2.3）。
@@ -4252,7 +4255,9 @@ public:
 | `http_transfer_encoding_parse_status` | `ok`（0，语法合法且全部为受支持的传输编码）、`malformed`（1，语法畸形、出现带参数的已知编码或重复 `chunked`）、`unsupported`（2，语法合法但含未知/非传输编码、`chunked` 不在末位或压缩层数超过 `max_content_codings`）。 |
 | `http_non_chunked_transfer_encoding` / `http_final_chunked_transfer_encoding` | 已解析 `Transfer-Encoding` 列表的两种封闭形态（无公开构造，仅由 `http_transfer_encoding_state` 产生）：分别表示尚未以 `chunked` 结尾的压缩栈，与以单个最终 `chunked` 结尾的压缩栈；`transfer_codings() const&` 借用对象内联栈，右值重载删除。 |
 | `http_transfer_encoding_value` | 持有上述二选一形态的值对象（可拷贝/无异常移动构造，禁止拷贝/移动赋值）；`non_chunked() const&` 与 `final_chunked() const&` 返回指向当前分支的指针或 `nullptr`，右值重载删除。 |
-| `http_transfer_encoding_state` | 跨多条 `Transfer-Encoding` 字段行的接收方有序累积器（RFC 9110 §5.6.1.2 忽略空成员）。每次 `parse_field(field_value)` 先在候选状态上继续检验后续成员语法（即使已遇 `unsupported` 仍会捕获后续 `malformed`）；返回 `malformed` 时不提交本行变更，返回 `ok` 或 `unsupported` 时更新 `value()` 与 `unsupported()`。`value() const&` 尚未调用成功前为 `std::nullopt`，右值重载删除。 |
+| `http_transfer_encoding_state` | 按顺序累积 `Transfer-Encoding`，每次 `parse_field(field_value)` 需传入完整的列表成员，忽略空成员（RFC 9110 §5.6.1.2）。即使已遇 `unsupported` 也会捕获后续 `malformed`；返回 `malformed` 时不提交本次变更，返回 `ok` 或 `unsupported` 时更新 `value()` 与 `unsupported()`。`value() const&` 尚未调用成功前为 `std::nullopt`，右值重载删除。 |
+
+HTTP/1 请求和响应头解析器按顺序合并同名 `Transfer-Encoding` 字段。若带引号的编码参数跨越字段行，行间的逗号属于参数值，不会引入新的编码。未闭合的引号仍报告 `invalid_transfer_encoding`；语法和分帧合法但编码不受支持时报告 `unsupported_transfer_encoding`（[RFC 9110 §§5.2、10.1.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.2)、[RFC 9112 §6.1](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.1)）。
 
 #### 7.3.2 `class http_transfer_coding_stack_decoder`
 
@@ -4421,7 +4426,7 @@ using multipart_body_parse_result = tl::expected<std::vector<multipart_part>, mu
 | `invalid_delimiter` | 首个分隔符就是收尾符（没有任何 part）、part 首部行以边界前缀开头，或正文中的边界前缀后没有合法的 part 分隔符或收尾分隔符。单个空值 part 合法。 |
 | `preamble_too_large` | 前导内容超过 64 KiB，不计属于首个分隔符的 CRLF（RFC 2046 §5.1.1）。 |
 | `part_headers_too_large` | 单个 part 首部块（含结尾 CRLF CRLF）超过 64 KiB。 |
-| `invalid_part_headers` | 首部行缺少 `:`、字段名或字段值非法，`Content-Type` 重复或不是合法媒体类型，或 `Content-Transfer-Encoding` 重复、不是单个编码 token 或与媒体类型不兼容。嵌套 `multipart/*` 必须声明合法的 `boundary`，解开引号和反斜线转义后不得与外层边界相同或以它为前缀（[RFC 2046 §5.1.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.1.1)）。未知传输编码按 `application/octet-stream` 处理，不解释内层边界（[RFC 2045 §6.4](https://www.rfc-editor.org/rfc/rfc2045.html#section-6.4)）。 |
+| `invalid_part_headers` | 首部行缺少 `:`、字段名或字段值非法，`Content-Type` 重复或不是合法媒体类型，或 `Content-Transfer-Encoding` 重复、不是单个编码 token 或与媒体类型不兼容。嵌套 `multipart/*` 须声明合法的 `boundary`，解码后不得与外层边界相同或以它为前缀。`message/partial` 须含 `id` 和 `number`；分片编号从 1 开始，不能超过给出的 `total`。单个 part 不足以判定是否为必须携带 `total` 的末片。`message/external-body` 须含 `access-type`（[RFC 2046 §§5.1.1、5.2.2、5.2.3.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.2)）。这些参数可按 [RFC 2231 §§3–4](https://www.rfc-editor.org/rfc/rfc2231.html#section-3) 分段和百分号编码，段号从 0 开始、连续且不重复。未知传输编码按 `application/octet-stream` 处理，不解释这些参数（[RFC 2045 §6.4](https://www.rfc-editor.org/rfc/rfc2045.html#section-6.4)）。 |
 | `invalid_content_disposition` | `Content-Disposition` 缺失、重复、不是 `form-data`，或其参数语法非法/参数名重复。空首部块在首个空行即报缺失，不继续把正文当作首部读取（RFC 7578 §4.2）。 |
 | `missing_field_name` | `Content-Disposition` 合法但缺少 `name` 参数。 |
 | `delimiter_line_too_large` | 分隔符行（含尾随填充）超过 64 KiB。 |
@@ -5000,7 +5005,7 @@ http_connection_nominated_fields parse_http_connection_nominated_fields(std::ini
   - `From`、`Vary`、`Age`、`Expires`、`Retry-After`、`Server`、`Allow`、`Last-Modified`、`Location`、`WWW-Authenticate`、`Pragma`、`Warning`、`Content-Disposition`。
   - `Origin`、`Access-Control-Request-Headers`、`Access-Control-Request-Method`、`Access-Control-Allow-Origin`、`Access-Control-Allow-Credentials`、`Access-Control-Allow-Methods`、`Access-Control-Allow-Headers`、`Access-Control-Max-Age`、`Access-Control-Expose-Headers`。
   - `Sec-WebSocket-Key`、`Sec-WebSocket-Accept`、`Sec-WebSocket-Version`、`Sec-WebSocket-Protocol`、`Sec-WebSocket-Extensions`（RFC 6455 §4.3）。
-- 请求额外禁止 `Accept-Ranges`、`Authentication-Info`、`Proxy-Authentication-Info`。响应 trailer 可带 `ETag`、`Accept-Ranges`，以及认证方案明确允许的 `Authentication-Info`、`Proxy-Authentication-Info`（RFC 9110 §§8.8.3、14.3、11.6.3、11.7.3）。
+- 请求和响应 trailer 均可带单个 `ETag`，不能与初始头中的 `ETag` 重复。请求额外禁止 `Accept-Ranges`、`Authentication-Info`、`Proxy-Authentication-Info`；响应 trailer 可带 `Accept-Ranges`，以及认证方案明确允许的 `Authentication-Info`、`Proxy-Authentication-Info`（RFC 9110 §§5.3、8.8.3、14.3、11.6.3、11.7.3）。
 - 响应额外禁止 `X-Frame-Options`、`Referrer-Policy`、`Clear-Site-Data`、`X-XSS-Protection`、`Permissions-Policy`、`X-Content-Type-Options`、`Content-Security-Policy`、`Strict-Transport-Security`、`Content-Security-Policy-Report-Only`。
 
 ### 8.4 `"ruvia/http_client_ip.h"`

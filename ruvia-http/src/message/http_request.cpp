@@ -170,14 +170,14 @@ void append_aliased_trailers(http_header_block& retained, std::span<const http_h
 
 template <typename range_type>
 [[nodiscard]] http_request_trailer_status append_trailer_fields(http_header_block& retained, http_field_section_budget& retained_budget, const range_type& fields) {
-    auto budget = retained_budget;
+    detail::request_trailer_state section{retained_budget};
     std::size_t added_bytes = 0;
     bool aliases = false;
     if constexpr (std::same_as<range_type, http_header_block>) {
         aliases = &fields == &retained;
     }
     for (const auto& field : fields) {
-        if (const auto status = detail::charge_http_request_trailer_field(budget, field.name(), field.value()); status != http_request_trailer_status::accepted) {
+        if (const auto status = section.charge(field.name(), field.value()); status != http_request_trailer_status::accepted) {
             return status;
         }
         added_bytes += field.name().size() + field.value().size();
@@ -189,6 +189,9 @@ template <typename range_type>
         }
     }
 
+    if ((section.has_etag_ && retained.find("etag")) || !section.dictionaries_.valid(fields, retained)) {
+        return http_request_trailer_status::invalid_field;
+    }
     if (!aliases) {
         detail::http_header_block_access::reserve_append(retained, fields.size(), added_bytes);
         for (const auto& field : fields) {
@@ -203,7 +206,7 @@ template <typename range_type>
             append_aliased_trailers(retained, fields, added_bytes);
         }
     }
-    retained_budget = budget;
+    retained_budget = section.budget_;
     return http_request_trailer_status::accepted;
 }
 

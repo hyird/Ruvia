@@ -279,6 +279,28 @@ TEST(Ruvia, transfer_coding_stack_layer_limits_bombs_and_wire_failures) {
     EXPECT_THROW((void)no_scratch.decode("input", {}), std::invalid_argument);
 }
 
+TEST(Ruvia, http1_transfer_encoding_combines_quoted_parameters_before_framing) {
+    // The apparent chunked token is parameter data, not a second coding.
+    const std::string fields = "Transfer-Encoding: sample; note=\"a\\\r\nX-Other: ok\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: b\"";
+    for (const auto& [suffix, valid] : {std::pair{", chunked", true}, {", chunked, chunked", false}, {";missing, chunked", false}}) {
+        const auto head = fields + suffix + "\r\n\r\n";
+        const auto request = parse_http1_request_message("POST / HTTP/1.1\r\nHost: x\r\n" + head);
+        EXPECT_EQ(request.head_error_, valid ? ruvia::http_parse_error::unsupported_transfer_encoding : ruvia::http_parse_error::invalid_transfer_encoding);
+        const auto response = parse_wire("GET", "HTTP/1.1 200 OK\r\n" + head);
+        const auto* failure = response.get_if<ruvia::http1_client_response_parse_failure>();
+        ASSERT_NE(failure, nullptr);
+        EXPECT_EQ(failure->error(), valid ? http1_client_response_parse_error::unsupported_transfer_encoding : http1_client_response_parse_error::invalid_transfer_encoding);
+    }
+
+    constexpr std::string_view unclosed = "Transfer-Encoding: chunked, sample; note=\"a\r\nTransfer-Encoding: b\r\n\r\n";
+    const auto request = parse_http1_request_message("POST / HTTP/1.1\r\nHost: x\r\n" + std::string(unclosed));
+    EXPECT_EQ(request.head_error_, ruvia::http_parse_error::invalid_transfer_encoding);
+    const auto response = parse_wire("GET", "HTTP/1.1 200 OK\r\n" + std::string(unclosed));
+    const auto* failure = response.get_if<ruvia::http1_client_response_parse_failure>();
+    ASSERT_NE(failure, nullptr);
+    EXPECT_EQ(failure->error(), http1_client_response_parse_error::invalid_transfer_encoding);
+}
+
 TEST(Ruvia, http1_body_decoder_transfer_coded_errors_extensions_and_end_to_end) {
     // Close-delimited terminal replay without scratch & chunked error on chunk data after deflate stream end.
     ruvia::http_content_codings gz_only, def_only;

@@ -835,11 +835,15 @@ TEST(Ruvia, http3_typed_streaming_request_and_zero_length_trailers) {
     // 1. Streaming known-length upload validates trailer count & forbidden names.
     {
         http3_peers peers;
-        constexpr std::array headers{ruvia::http_header_view{"Content-Type", "application/octet-stream"}};
+        constexpr std::array headers{ruvia::http_header_view{"Content-Type", "application/octet-stream"}, ruvia::http_header_view{"ETag", "\"head\""}};
         ASSERT_EQ(peers.client_.submit_request_head(0, {.method_ = "POST", .authority_ = "example.test", .target_ = "/upload", .headers_ = headers, .content_ = ruvia::http_request_content_plan::streaming(3)}), ruvia::http_submit_status::accepted);
         constexpr auto trailers = std::to_array<ruvia::http_header_view>({{"X-Checksum", "sha-256=abc"}, {"Server-Timing", "db;dur=5"}});
         EXPECT_EQ(peers.client_.finish_request(0, trailers), ruvia::http_finish_status::invalid_message);
         ASSERT_EQ(peers.client_.submit_data(0, "abc").consumed_bytes_, 3U);
+        constexpr auto repeated = std::to_array<ruvia::http_header_view>({{"Repr-Digest", "a=:YQ==:"}, {"repr-digest", "a=:Yg==:"}});
+        EXPECT_EQ(peers.client_.finish_request(0, repeated), ruvia::http_finish_status::invalid_message);
+        constexpr std::array duplicate{ruvia::http_header_view{"etag", "W/\"tail\""}};
+        EXPECT_EQ(peers.client_.finish_request(0, duplicate), ruvia::http_finish_status::invalid_message);
         for (const std::string_view bad : {":path", "Content-Length", "Connection", "Host"}) {
             const std::array invalid{ruvia::http_header_view{bad, "invalid"}};
             EXPECT_EQ(peers.client_.finish_request(0, invalid), ruvia::http_finish_status::invalid_message);

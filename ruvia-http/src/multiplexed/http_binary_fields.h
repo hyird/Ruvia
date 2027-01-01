@@ -216,17 +216,16 @@ public:
 
     // Raw request trailers still need syntax and permission checks (RFC 9110
     // §6.5.1). The response section type already proves both.
-    [[nodiscard]] bool prepare_trailers(std::span<const http_header_view> trailers, std::uint64_t limit) {
-        auto budget = http_trailer_section_budget();
-        return prepare_trailer_fields(trailers, limit, [&budget](const http_header_view& field) noexcept {
-            return charge_http_request_trailer_field(budget, field.name(), field.value()) == http_request_trailer_status::accepted;
-        });
+    [[nodiscard]] bool prepare_trailers(std::span<const http_header_view> trailers, std::uint64_t limit, bool sent_etag) {
+        request_trailer_state section{.has_etag_ = sent_etag};
+        return prepare_trailer_fields(trailers, limit, &section);
     }
 
-    [[nodiscard]] bool prepare_trailers(const http_response_trailer_section& trailers, std::uint64_t limit) {
-        return prepare_trailer_fields(trailers.fields(), limit, [](const http_header_view&) noexcept {
-            return true;
-        });
+    [[nodiscard]] bool prepare_trailers(const http_response_trailer_section& trailers, std::uint64_t limit, bool sent_etag) {
+        if (sent_etag && trailers.has_etag()) {
+            return false;
+        }
+        return prepare_trailer_fields(trailers.fields(), limit, nullptr);
     }
 
 private:
@@ -269,13 +268,15 @@ private:
         }
     }
 
-    template <typename validator_type>
-    [[nodiscard]] bool prepare_trailer_fields(std::span<const http_header_view> trailers, std::uint64_t limit, const validator_type& valid) {
+    [[nodiscard]] bool prepare_trailer_fields(std::span<const http_header_view> trailers, std::uint64_t limit, request_trailer_state* request) {
         binary_field_section_size section_size(limit);
         for (const auto& field : trailers) {
-            if (!valid(field) || !section_size.add(field.name(), field.value())) {
+            if ((request && request->charge(field.name(), field.value()) != http_request_trailer_status::accepted) || !section_size.add(field.name(), field.value())) {
                 return false;
             }
+        }
+        if (request && !request->dictionaries_.valid(trailers)) {
+            return false;
         }
         fields_.reserve(trailers.size());
         for (const auto& field : trailers) {

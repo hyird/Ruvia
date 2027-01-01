@@ -861,6 +861,16 @@ TEST(Ruvia, response_cache_refresh_checks_received_lists_as_a_field_section) {
     }
 }
 
+TEST(Ruvia, received_response_dictionaries_preserve_repeated_keys_on_forwarding) {
+    http_response cached;
+    const std::array received{http_header_view{"Priority", "u=4"}, http_header_view{"Priority", "i=?1, u=2"}};
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, received));
+    EXPECT_NE(emit_buffered(cached).find("Priority: u=4\r\nPriority: i=?1, u=2\r\n"), std::string::npos);
+    EXPECT_THROW(cached.header("priority", "u=5", http_response_header_mode::append), std::invalid_argument);
+    cached.header("Priority", "u=0");
+    EXPECT_NE(emit_buffered(cached).find("Priority: u=0\r\n"), std::string::npos);
+}
+
 TEST(Ruvia, generated_response_lists_cannot_mix_empty_and_nonempty_lines) {
     for (const auto field : {http_header_view{"Via", "1.1 relay"}, {"Content-Encoding", "gzip"}, {"Authentication-Info", "nextnonce=\"a,b\""}, {"Proxy-Authentication-Info", "qop=auth"}}) {
         SCOPED_TRACE(field.name());
@@ -1624,6 +1634,8 @@ TEST(Ruvia, http1_interim_response_writer_formatting_aliasing_and_transaction_sa
     for (const auto field : {http_header_view{"Server", "edge/"}, {"Forwarded", "for=unknown"}, {"Content-Range", "bytes */*"}, {"Proxy-Authenticate", "Basic realm = x"}}) {
         EXPECT_TRUE(interim_rejects_untouched(std::span(&field, 1), '@')) << field.name();
     }
+    const http_header_view duplicate_priority[]{{"Priority", "i, u=2"}, {"priority", "i=?0"}};
+    EXPECT_TRUE(interim_rejects_untouched(duplicate_priority, '@'));
     const http_header_view duplicate_parameter[]{{"WWW-Authenticate", "Digest realm=x"}, {"www-authenticate", "REALM=y"}};
     EXPECT_TRUE(interim_rejects_untouched(duplicate_parameter, '@'));
     const http_header_view dup_srv[]{{"Server", "one"}, {"server", "two"}}, bad_upg[]{{"Connection", "Upgrade"}, {"Upgrade", "bad protocol"}};

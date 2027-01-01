@@ -163,12 +163,37 @@ template <typename error_type>
     return std::nullopt;
 }
 
-template <typename error_type>
-[[nodiscard]] std::optional<error_type> parse_http1_transfer_encoding_field(std::string_view value, http_transfer_encoding_state& state) {
-    if (state.parse_field(value) == http_transfer_encoding_parse_status::malformed) {
-        return error_type::invalid_transfer_encoding;
+// RFC 9110 §§5.2, 5.5, 10.1.4: the comma joining two Transfer-Encoding
+// lines can be part of a quoted transfer-parameter. Only a member spanning
+// lines needs storage; ordinary coding lists go straight to the accumulator.
+struct http1_transfer_encoding_fields final {
+    http_transfer_encoding_state parsed_;
+    http_field_list_text pending_;
+
+    [[nodiscard]] bool parse_field(std::string_view value) {
+        const auto parse = [this](std::string_view text) {
+            return parsed_.parse_field(text) != http_transfer_encoding_parse_status::malformed;
+        };
+        bool quoted = !pending_.empty();
+        if (!quoted && value.find('"') == std::string_view::npos) {
+            return parse(value);
+        }
+        bool valid = true;
+        visit_http_list_line(value, quoted, [&](std::string_view part, bool continued) {
+            if (continued || quoted) {
+                pending_.append_member(part);
+                if (quoted) {
+                    return true;
+                }
+                valid = parse(pending_.view());
+                pending_.clear();
+            } else {
+                valid = parse(part);
+            }
+            return valid;
+        });
+        return valid;
     }
-    return std::nullopt;
-}
+};
 
 }  // namespace ruvia::detail

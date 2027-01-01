@@ -144,17 +144,20 @@ public:
 
 private:
     friend struct detail::http1_client_request_prepare_result_access;
+    friend class http1_request_content_writer;
 
-    prepared_http1_client_request(std::string_view head, http_request_content_plan content, bool continue_gated, http1_client_exchange_state exchange_state) noexcept :
+    prepared_http1_client_request(std::string_view head, http_request_content_plan content, bool continue_gated, bool has_etag, http1_client_exchange_state exchange_state) noexcept :
         head_(head),
         content_(content),
         exchange_state_(std::move(exchange_state)),
-        continue_gated_(continue_gated) {}
+        continue_gated_(continue_gated),
+        has_etag_(has_etag) {}
 
     std::string_view head_;
     http_request_content_plan content_;
     http1_client_exchange_state exchange_state_;
     bool continue_gated_;
+    bool has_etag_;
 };
 
 using http1_client_request_prepare_result = std::variant<prepared_http1_client_request, http1_client_request_buffer_too_small, http1_client_request_prepare_error>;
@@ -235,6 +238,7 @@ private:
     std::uint64_t committed_{0};
     std::size_t pending_{0};
     phase phase_{phase::stopped};
+    bool sent_etag_;
 };
 
 }  // namespace ruvia

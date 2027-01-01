@@ -376,6 +376,36 @@ TEST(Ruvia, multipart_message_transfer_encoding_depends_on_subtype) {
     expect_both_parsers(wire("message/http", "x-custom"), options, std::array{expected_part{"message", "data", std::nullopt, "application/octet-stream"}});
 }
 
+TEST(Ruvia, multipart_message_parts_require_their_mime_parameters) {
+    const auto options = make_options("b");
+    for (const std::string_view type : {
+             "message/partial; number=1; total=2", "message/partial; id=x; total=2", "message/partial; id*1=x; number=2", "message/partial; id=\"\"; number=1",
+             "message/partial; id=x; number=0", "message/partial; id=x; number=\"\\0\"", "message/partial; id=x; number=1a", "message/partial; id=x; number=1; total=0",
+             "message/partial; id=x; number=3; total=\"02\"", "message/partial; id=x; number=18446744073709551617; total=18446744073709551616",
+             "message/partial; id=x; number*=us-ascii''%30", "message/partial; id=x; number*0=1; number*2=2", "message/partial; id=x; number*0=1; number*0*=''2",
+             "message/partial; id=x; number*0=1; number*1*=%32; total=11", "message/partial; id=x; number=1; total*0=2; total*01=0",
+             "message/external-body; name=x", "message/external-body; access-type=\"\"", "message/external-body; access-type*=utf-8''%4"
+         }) {
+        SCOPED_TRACE(type);
+        expect_both_fail("--b\r\nContent-Disposition: form-data; name=file\r\nContent-Type: " + std::string(type) + "\r\n\r\nbytes\r\n--b--\r\n", options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
+    }
+
+    constexpr std::string_view wire =
+        "--b\r\nContent-Disposition: form-data; name=fragment\r\nContent-Type: Message/Partial; ID*1=end;\r\n NUMBER=1; id*0=start\r\n\r\nfirst\r\n"
+        "--b\r\nContent-Disposition: form-data; name=last\r\nContent-Type: message/partial; id=x; total=12; number=\"01\\2\"\r\n\r\nlast\r\n"
+        "--b\r\nContent-Disposition: form-data; name=split\r\nContent-Type: message/partial; id*=utf-8''ab%40c; number*1*=2; total*=us-ascii''%31%32; number*0=1\r\n\r\nsplit\r\n"
+        "--b\r\nContent-Disposition: form-data; name=external\r\nContent-Type: message/external-body; Access-Type=local-file; name=x\r\n\r\nContent-ID: <x@example.test>\r\n\r\n"
+        "--b\r\nContent-Disposition: form-data; name=opaque\r\nContent-Type: message/partial\r\nContent-Transfer-Encoding: x-pack\r\n\r\nbytes\r\n--b--\r\n";
+    constexpr std::array parts{
+        expected_part{"fragment", "first", std::nullopt, "Message/Partial; ID*1=end; NUMBER=1; id*0=start"},
+        expected_part{"last", "last", std::nullopt, "message/partial; id=x; total=12; number=\"01\\2\""},
+        expected_part{"split", "split", std::nullopt, "message/partial; id*=utf-8''ab%40c; number*1*=2; total*=us-ascii''%31%32; number*0=1"},
+        expected_part{"external", "Content-ID: <x@example.test>\r\n", std::nullopt, "message/external-body; Access-Type=local-file; name=x"},
+        expected_part{"opaque", "bytes", std::nullopt, "application/octet-stream"}
+    };
+    expect_both_parsers(wire, options, parts);
+}
+
 TEST(Ruvia, multipart_nested_media_type_requires_a_distinct_valid_boundary) {
     const auto options = make_options("outer");
     constexpr std::string_view start = "--outer\r\nContent-Disposition: form-data; name=files\r\nContent-Type: ";

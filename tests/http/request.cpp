@@ -255,6 +255,28 @@ TEST(Ruvia, trailer_sections_enforce_representation_and_negotiation_field_rules)
     EXPECT_EQ(checked.fields()[2].value(), "pages, items");
 }
 
+TEST(Ruvia, generated_request_trailers_accept_one_entity_tag_atomically) {
+    http_request_trailers trailers;
+    for (const auto value : {"", "unquoted", "w/\"tag\"", "\"one\", \"two\""}) {
+        EXPECT_EQ(trailers.append("ETag", value), http_request_trailer_status::invalid_field) << value;
+    }
+    const std::array batch{http_header_view{"eTag", "\"one\""}, http_header_view{"X-Trace", "ok"}, http_header_view{"ETag", "W/\"two\""}};
+    EXPECT_EQ(trailers.append(batch), http_request_trailer_status::invalid_field);
+    EXPECT_TRUE(trailers.fields().empty());
+    ASSERT_EQ(trailers.append("ETag", "W/\"one,two\""), http_request_trailer_status::accepted);
+    EXPECT_EQ(trailers.append(std::span(batch).last(2)), http_request_trailer_status::invalid_field);
+    EXPECT_FALSE(trailers.field("X-Trace"));
+    EXPECT_EQ(trailers.field("etag"), "W/\"one,two\"");
+    const auto field = std::move(trailers).take_fields();
+    EXPECT_EQ(trailers.append(field), http_request_trailer_status::accepted);
+    EXPECT_EQ(trailers.append(trailers.fields()), http_request_trailer_status::invalid_field);
+
+    http_request_trailers received;
+    ASSERT_EQ(received.append_received(make_block({{"etag", "unquoted"}})), http_request_trailer_status::accepted);
+    EXPECT_EQ(received.append("ETag", "\"new\""), http_request_trailer_status::invalid_field);
+    EXPECT_EQ(received.field("etag"), "unquoted");
+}
+
 TEST(Ruvia, early_data_and_end_to_end_controls_are_header_only) {
     EXPECT_TRUE(is_valid_http_request_application_field("Early-Data", "1"));
     for (const auto value : {"", "0", "01", "1, 1", "?1"}) {
@@ -741,6 +763,27 @@ TEST(Ruvia, generated_fields_respect_request_and_response_roles) {
     }
 }
 
+TEST(Ruvia, generated_from_contains_one_rfc5322_mailbox) {
+    for (const auto value : {"spider-admin@example.org", "a.b+c/=?{}@sub.example", "<robot@example.org>", "Web Robot <bot@[IPv6:2001:db8::1]>", R"("Last, First" <"a@b\"c"@example.org>)", R"((owner) a (b(c\))) @ [127.0.0.1] (team))", "\"\"@example", "Bot\t(comment) <user@host>"}) {
+        EXPECT_TRUE(is_valid_http_request_application_field("fRoM", value)) << value;
+    }
+    for (const auto value : {"", "robot", "@example.org", "robot@", "x@y.", ".a@b", "x..y@host", "x@a..b", "a@b@c", "a@b, c@d", "Bot: a@b;", "a b@host", "Bot <x@y", "<x@y> z", "<@relay:a@b>", "A. Bot <x@y>", "a.\"b\"@c", "x@[a[b]", "x@[a\\b]", "x@[a", "x@y(open", "x@y)", "\"open@host", "a@\x80", "\"\x80\"@host", "a@host(\x80)"}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("From", value)) << value;
+    }
+}
+
+TEST(Ruvia, request_validator_fields_use_sender_grammar_only_on_generation) {
+    EXPECT_TRUE(is_valid_http_request_application_field("eTaG", "W/\"a,b\""));
+    EXPECT_FALSE(is_valid_http_request_application_field("ETag", "\"a\", \"b\""));
+    EXPECT_FALSE(is_valid_http_request_application_field("Last-Modified", "Sunday, 06-Nov-94 08:49:37 GMT"));
+    constexpr http_header_view received[]{{"From", "old"}, {"from", "user@example.org"}, {"ETag", "first"}, {"etag", "second"}, {"Last-Modified", "unknown"}, {"last-modified", "again"}};
+    const auto request = make_http_request("GET", "/", received);
+    ASSERT_TRUE(request.has_value());
+    for (const auto name : {"From", "ETag", "Last-Modified"}) {
+        EXPECT_EQ(request->unique_header(name).status_, unique_lookup_status::repeated);
+    }
+}
+
 TEST(Ruvia, origin_field_requires_uri_host_syntax_beyond_whatwg_serialization) {
     for (const auto origin : {"https://a\"b.test", "https://a`b.test", "https://a{b}.test", "https://a}b.test:8443"}) {
         EXPECT_TRUE(is_valid_http_serialized_origin(origin)) << origin;
@@ -859,6 +902,52 @@ TEST(Ruvia, generated_priority_and_digest_preferences_check_dictionary_member_ty
         EXPECT_FALSE(is_valid_http_request_application_field(field.name(), field.value()));
         EXPECT_FALSE(is_valid_http_response_field(field.name(), field.value()));
     }
+}
+
+TEST(Ruvia, generated_structured_keys_are_unique_per_dictionary_and_parameter_scope) {
+    for (const auto value : {"u=2, i, u=6", "x, x=?0", "x;tag=1;flag;tag=2", "x=(a;p=1;p=2)", "x=(a;p b;p);p;p=2"}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("Priority", value)) << value;
+        EXPECT_FALSE(is_valid_http_response_field("Priority", value)) << value;
+    }
+    EXPECT_TRUE(is_valid_http_request_application_field("Priority", R"(x=(a;p b;p);p, y="x, y";p)"));
+    EXPECT_FALSE(is_valid_http_request_application_field("Capsule-Protocol", "?1;a;b;a"));
+    EXPECT_FALSE(is_valid_http_response_field("Accept-Query", "application/sql;v=one;v=two"));
+    EXPECT_TRUE(is_valid_http_response_field("Accept-Query", "application/sql;v=one, text/plain;v=two"));
+    EXPECT_FALSE(is_valid_http_response_field("CDN-Cache-Control", "max-age=30, max-age=60"));
+
+    http_response response;
+    response.header("Priority", R"(u=3, note="x, i")");
+    response.header("priority", "i", http_response_header_mode::append);
+    EXPECT_THROW(response.header("PRIORITY", "x, u=1", http_response_header_mode::append), std::invalid_argument);
+    EXPECT_EQ(response.headers().size(), 2U);
+    EXPECT_EQ(response.header("priority"), R"(u=3, note="x, i")");
+}
+
+TEST(Ruvia, generated_structured_maps_support_the_rfc_minimum_capacities) {
+    std::string value = "ext";
+    for (unsigned i = 0; i < 256; ++i) {
+        value.append(";p").append(std::to_string(i));
+    }
+    for (unsigned i = 1; i < 1024; ++i) {
+        value.append(", k").append(std::to_string(i));
+    }
+    EXPECT_TRUE(is_valid_http_request_application_field("Priority", value));
+    value.replace(value.rfind("k1023"), 5, "k1");
+    EXPECT_FALSE(is_valid_http_request_application_field("Priority", value));
+}
+
+TEST(Ruvia, generated_digest_trailers_check_keys_across_lines_and_appends) {
+    constexpr std::array fields{http_header_view{"Content-Digest", "a=:YQ==:"}, http_header_view{"Repr-Digest", "a=:Yg==:"}, http_header_view{"content-digest", "b=:Yg==:, a=:Yw==:"}};
+    http_request_trailers trailers;
+    EXPECT_EQ(trailers.append(fields), http_request_trailer_status::invalid_field);
+    EXPECT_TRUE(trailers.fields().empty());
+    ASSERT_EQ(trailers.append(std::span(fields).first(2)), http_request_trailer_status::accepted);
+    EXPECT_EQ(trailers.append(std::span(fields).last(1)), http_request_trailer_status::invalid_field);
+    EXPECT_EQ(trailers.append("Content-Digest", "b=:Yg==:"), http_request_trailer_status::accepted);
+    EXPECT_EQ(trailers.fields().back().value(), "b=:Yg==:");
+    EXPECT_TRUE(rejects_response_trailers(fields));
+    const auto received = validate_http_response_trailers(fields, http_field_list_role::recipient);
+    EXPECT_EQ(received.fields().back().value(), "b=:Yg==:, a=:Yw==:");
 }
 
 TEST(Ruvia, generated_structured_fields_use_the_types_of_their_defining_rfc) {

@@ -1,8 +1,11 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -50,6 +53,43 @@ struct http_sf_value final {
     }
 };
 
+// RFC 9651 §§3.1.2, 3.2: keys are unique in each generated map.
+// Borrow only the occupied prefix; never initialize an entire maximum-size
+// dictionary for the common single-member case.
+template <std::size_t capacity>
+class http_sf_keys final {
+public:
+    [[nodiscard]] bool add(std::string_view key) noexcept {
+        if (key.empty() || count_ == capacity) {
+            return false;
+        }
+        keys_[count_++] = {key.data(), key.size()};
+        return true;
+    }
+
+    [[nodiscard]] bool unique() noexcept {
+        if (count_ < 2) {
+            return true;
+        }
+        const auto active = std::span(keys_).first(count_);
+        std::ranges::sort(active, {}, &key_ref::text);
+        return std::ranges::adjacent_find(active, {}, &key_ref::text) == active.end();
+    }
+
+private:
+    struct key_ref final {
+        const char* data_;
+        std::size_t size_;
+
+        [[nodiscard]] std::string_view text() const noexcept {
+            return {data_, size_};
+        }
+    };
+
+    std::array<key_ref, capacity> keys_;
+    std::size_t count_{0};
+};
+
 // Internal RFC 9651 structured field scanner.
 class http_sf_parser final {
 public:
@@ -79,9 +119,10 @@ public:
     [[nodiscard]] std::string_view key() noexcept;
     [[nodiscard]] bool dictionary_value(http_sf_value& value, bool retain_text = false);
 
-private:
     // RFC 9651 §§3.1.1, 3.1.2, 3.2: each container has its own limit.
-    static constexpr std::size_t max_dictionary_members_ = 1024;
+    static constexpr std::size_t max_dictionary_members = 1024;
+
+private:
     static constexpr std::size_t max_inner_list_members_ = 256;
     static constexpr std::size_t max_parameters_ = 256;
 

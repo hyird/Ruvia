@@ -41,6 +41,8 @@ TEST(Ruvia, http_priority_dictionary_roundtrip_and_out_of_range_peers) {
             expect_priority_fields(ruvia::parse_http_priority(ruvia::format_http_priority(*parsed)), urgency, incremental);
         }
     }
+    // RFC 9651 §4.2: last occurrence wins on receipt, including parameters.
+    expect_priority_fields(ruvia::parse_http_priority("u=4, u=2;a=1;a=2, i"), 2, true);
     // RFC 9218 §4 ignores parsed urgency values outside 0..7, including when replacing a valid member.
     for (const std::string_view out_of_range : {"u=-256", "u=-1", "u=8", "u=256", "u=259", "u=2, u=256"}) {
         expect_priority_fields(ruvia::parse_http_priority(out_of_range), std::nullopt, std::nullopt);

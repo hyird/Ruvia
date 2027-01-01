@@ -432,6 +432,22 @@ TEST(Ruvia, http2_trailers_across_head_streaming_interleaved_and_rejected_connec
         ASSERT_EQ(received.ends_[0].trailers_.size(), 1U);
         EXPECT_EQ(received.ends_[0].trailers_.front().name(), "x-final");
     }
+    {
+        http2_pair peers;
+        constexpr std::array head{ruvia::http_header_view{"ETag", "\"head\""}};
+        const auto id = peers.send_request({.method_ = "POST", .authority_ = "example.test", .headers_ = head, .content_ = ruvia::http_request_content_plan::streaming()});
+        drain_events(peers.server_);
+        constexpr std::array duplicate{ruvia::http_header_view{"etag", "\"tail\""}};
+        EXPECT_EQ(peers.client_.finish_request(id, duplicate), ruvia::http_finish_status::invalid_message);
+        EXPECT_FALSE(peers.client_.wants_write());
+        constexpr std::array replacement{ruvia::http_header_view{"X-Final", "ok"}};
+        ASSERT_EQ(peers.client_.finish_request(id, replacement), ruvia::http_finish_status::accepted);
+        peers.to_server();
+        const auto received = drain_log(peers.server_);
+        ASSERT_EQ(received.sequence_, "E");
+        ASSERT_EQ(received.ends_[0].trailers_.size(), 1U);
+        EXPECT_EQ(received.ends_[0].trailers_.front().name(), "x-final");
+    }
     // 2. Bidirectional streaming trailers for both nonempty and zero-length messages.
     for (const std::string_view body : {"abc", ""}) {
         http2_pair peers;

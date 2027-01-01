@@ -310,7 +310,7 @@ void validate_websocket_client_handshake_headers(argument_list<http_header_view>
             throw std::invalid_argument(std::string(http1_client_request_prepare_error_message(error)));
         }
     }
-    if (!detail::finish_http1_client_request_fields(facts, error)) {
+    if (!detail::finish_http1_client_request_fields(facts, headers.span(), error)) {
         throw std::invalid_argument(std::string(http1_client_request_prepare_error_message(error)));
     }
 }

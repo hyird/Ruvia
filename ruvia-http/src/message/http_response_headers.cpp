@@ -169,6 +169,17 @@ void require_appendable_header(const http_field_classification& field, const htt
     if (field.kind_ == http_field_kind::content_location || response_header_append_forbidden(field.response_bit_)) {
         throw std::invalid_argument("HTTP response header cannot be appended");
     }
+    if (is_dictionary_field(field.kind_)) {
+        for (const auto& prior : headers) {
+            if (http_ascii_equals_ignore_case(prior.name(), field.name_) && (role == http_field_list_role::sender || http_response_header_access::field_role(prior) == http_field_list_role::sender)) {
+                const std::array next{http_header_view{field.name_, value}};
+                if (!unique_dictionary_keys(field.name_, next, headers)) {
+                    throw std::invalid_argument("repeated HTTP response dictionary key");
+                }
+                break;
+            }
+        }
+    }
     if (response_list_checked_on_insertion(field.kind_)) {
         const bool exclusive = exclusive_response_list_line(field.kind_, value);
         for (const auto& prior : headers) {
@@ -283,7 +294,7 @@ bool http_unframed_response_sender_validator::complete(std::span<const http_head
             return false;
         }
     }
-    return metadata_.complete(headers, http_status::ok);
+    return lists_.complete(headers) && metadata_.complete(headers, http_status::ok);
 }
 
 bool valid_http_response_metadata(const http_response_headers& headers, http_status_code status) {
@@ -1528,7 +1539,7 @@ bool http_connection_option_conflicts_with_managed_field(std::string_view option
         case http_field_kind::other:
             // Routing, integrity and origin authentication fields are not
             // connection options (RFC 9110 §§7.6.1, 7.6.3, 11.6; RFC 9530 §§2–4).
-            if (http_ascii_equals_ignore_case(option, "X-Forwarded-Host") || field.name_ == "www-authenticate" || field.name_ == "from" ||
+            if (http_ascii_equals_ignore_case(option, "X-Forwarded-Host") || field.name_ == "www-authenticate" ||
                 http_digest_field(option) != http_digest_scope::none) {
                 return true;
             }
@@ -1544,6 +1555,9 @@ bool http_connection_option_conflicts_with_managed_field(std::string_view option
         case http_field_kind::alt_svc:
         case http_field_kind::alt_used:
         case http_field_kind::early_data:
+        case http_field_kind::etag:
+        case http_field_kind::from:
+        case http_field_kind::last_modified:
         case http_field_kind::authentication_info:
         case http_field_kind::forwarded:
         case http_field_kind::x_forwarded_for:
