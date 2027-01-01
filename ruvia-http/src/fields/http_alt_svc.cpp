@@ -145,13 +145,12 @@ void receive_alt_svc_member(std::string_view member, http_alt_svc_list& result) 
         result.entries_.clear();
         result.clear_ = true;
     } else if (const auto entry = parse_alt_svc_member(member, http_field_list_role::recipient)) {
-        auto& retained = result.entries_.emplace_back(http_alt_svc_entry{
-            .protocol_id_ = std::string(entry->protocol_id_),
-            .host_ = std::string(entry->wire_host_),
-            .port_ = entry->port_,
-            .max_age_ = entry->max_age_,
-            .persist_ = entry->persist_,
-        });
+        auto& retained = result.entries_.emplace_back();
+        retained.protocol_id_ = entry->protocol_id_;
+        retained.host_ = entry->wire_host_;
+        retained.port_ = entry->port_;
+        retained.max_age_ = entry->max_age_;
+        retained.persist_ = entry->persist_;
         // A decoded uri-host cannot contain a literal backslash.
         std::erase(retained.host_, '\\');
     }

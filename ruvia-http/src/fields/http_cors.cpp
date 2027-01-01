@@ -301,20 +301,17 @@ bool http_cors_policy::matches_origin(std::string_view origin) const noexcept {
     }
     const auto host = parsed->domain_;
     // Suffix rules use URI reg-names, a narrower grammar than WHATWG domains.
-    if (host.empty() || !detail::is_valid_reg_name(host)) {
+    if (host.empty() || !parsed->has_uri_host()) {
         return false;
     }
     const auto scheme = parsed->scheme_;
-
+    const auto port = parsed->effective_port();
     for (const auto& rule : suffix_rules_) {
         if (rule.scheme_ && scheme != (*rule.scheme_ == http_scheme::https ? "https" : "http")) {
             continue;
         }
-        if (rule.port_.has_value()) {
-            const auto effective_port = parsed->port_.has_value() ? parsed->port_ : detail::http_serialized_origin_default_port(scheme);
-            if (!effective_port.has_value() || *effective_port != rule.port_->value()) {
-                continue;
-            }
+        if (rule.port_ && port != rule.port_->value()) {
+            continue;
         }
         const std::string_view suffix(rule.host_suffix_);
         if (!rule.subdomain_only_ && http_ascii_equals_ignore_case(host, suffix)) {

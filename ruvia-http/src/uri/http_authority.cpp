@@ -146,8 +146,8 @@ using detail::parse_ipv4_address;
 
 }  // namespace
 
-std::optional<std::uint16_t> detail::http_serialized_origin_default_port(std::string_view scheme) noexcept {
-    return known_scheme_default_port(scheme);
+std::optional<std::uint16_t> detail::http_serialized_origin::effective_port() const noexcept {
+    return port_ ? port_ : known_scheme_default_port(scheme_);
 }
 
 std::optional<detail::http_serialized_origin> detail::parse_http_serialized_origin(std::string_view value) noexcept {
