@@ -915,7 +915,7 @@ TEST(Ruvia, generated_alternative_service_fields_enforce_direction_and_whole_lis
     for (const auto value : {"", ":443", "user@alt.example", "alt.example/path", "[::1", "alt.example:http"}) {
         EXPECT_FALSE(is_valid_http_request_application_field("Alt-Used", value)) << value;
     }
-    for (const auto value : {"clear", R"(h3=":1", h2="alt.example:65535"; ma=0; persist=1)", R"(http%2F1.1="[::1]:80"; x="a,b;c\"d")", R"(h3=":443"; ma="3\60"; persist="\1")", R"(clear=":80")"}) {
+    for (const auto value : {"clear", R"(h3=":1", h2="alt.example:65535"; ma=0; persist=1)", R"(http%2F1.1="[::1]:80"; x="a,b;c\"d\\e")", R"(h3=":443"; ma="360"; persist="1")", R"(clear=":80")"}) {
         EXPECT_TRUE(is_valid_http_response_field("aLt-SvC", value)) << value;
     }
     for (const auto value : {"", "CLEAR", "clear, clear", "h3", R"(clear, h3=":443")", R"(h3=":443",)", R"(h3=":443", , h2=":80")", R"(%68%33=":443")", R"(http%2f1.1=":80")", R"(h3 =":443")", "h3=:443", R"(h3="host")", R"(h3=":0")", R"(h3=":65536")", R"(h3="a@b:443")", R"(h3="al%tx:443")", R"(h3="[1:2]:443")", R"(h3="[v2.]:443")", R"(h3="[vF.a:443")", R"(h3="[::1]x:443")", R"(h3=":443"; ma=-1)", R"(h3=":443"; ma=1; MA=2)", R"(h3=":443"; persist=2)", R"(h3=":443"; flag)", R"(h3=":443"; ext="unfinished)"}) {

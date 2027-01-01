@@ -5586,7 +5586,7 @@ struct http_url_normalize_options final {
 
 RFC 7838 §3 `Alt-Svc` 响应字段的纯 Sans-I/O 协议解析（不含时钟、缓存淘汰或连接拨号策略）。无条件编译；公开 include [`"ruvia/http_header_views.h"`](#api-http-header-views-h) 与 [`"ruvia/ip_address.h"`](#api-ip-address-h)（`port_number`）。HTTP/2 `ALTSVC` 帧编解码见 [`"ruvia/http_connection_advertisement.h"`](#api-http-connection-advertisement-h)。源码：[`ruvia-http/include/ruvia/http_alt_svc.h`](../ruvia-http/include/ruvia/http_alt_svc.h)
 
-本地生成响应字段或 HTTP/2 `ALTSVC` 帧时，值只能为小写 `clear` 或非空的替代服务列表，如 `h3=":443"; ma=3600, h2="edge.example:8443"`。每项须有规范编码的 ALPN 标识和带引号的 `[主机]:端口`，端口为 `1..65535`。参数写作 `名称=值`，值为 token 或带引号字符串，`ma` 只能出现一次且须为十进制秒数，`persist` 仅能为 `1`。不允许空成员或将 `clear` 与其他行合并。下表的接收方容错规则不用于生成（[RFC 7838 §§3–4](https://www.rfc-editor.org/rfc/rfc7838.html#section-3)）。
+本地生成响应字段或 HTTP/2 `ALTSVC` 帧时，值只能为小写 `clear` 或非空的替代服务列表，如 `h3=":443"; ma=3600, h2="edge.example:8443"`。每项须有规范编码的 ALPN 标识和带引号的 `[主机]:端口`，端口为 `1..65535`。参数写作 `名称=值`，值为 token 或带引号字符串，`ma` 只能出现一次且须为十进制秒数，`persist` 仅能为 `1`。不允许空成员或将 `clear` 与其他行合并。按 [RFC 9110 §5.6.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.4) 的建议，生成时只允许转义双引号和反斜杠；接收时仍解码合法的 quoted-pair，如 `ma="6\0"` 表示 60 秒（[RFC 7838 §§3–4](https://www.rfc-editor.org/rfc/rfc7838.html#section-3)）。
 
 ```cpp
 namespace ruvia {

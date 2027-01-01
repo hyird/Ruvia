@@ -21,20 +21,18 @@ namespace {
 // RFC 7838 §3 requires a unique wire spelling. The ALPN length bound
 // (RFC 7301 §3.1) applies to decoded octets, not the token's wire size.
 [[nodiscard]] bool valid_alt_svc_protocol_id(std::string_view token) noexcept {
-    std::size_t octets = 0;
-    for (std::size_t i = 0; i < token.size(); ++i) {
-        if (++octets > 255) {
+    auto octets = token.size();
+    if (octets == 0 || octets > 3 * 255) {
+        return false;
+    }
+    for (auto i = token.find('%'); i != token.npos; i = token.find('%', i + 3)) {
+        const auto byte = decode_percent_byte(token, i);
+        if (!byte || token[i + 1] >= 'a' || token[i + 2] >= 'a' || (*byte != '%' && is_http_token_char(*byte))) {
             return false;
         }
-        if (token[i] == '%') {
-            const auto byte = decode_percent_byte(token, i);
-            if (!byte || token[i + 1] >= 'a' || token[i + 2] >= 'a' || (*byte != '%' && is_http_token_char(*byte))) {
-                return false;
-            }
-            i += 2;
-        }
+        octets -= 2;
     }
-    return octets != 0;
+    return octets <= 255;
 }
 
 struct alt_svc_member final {
@@ -159,7 +157,17 @@ void receive_alt_svc_member(std::string_view member, http_alt_svc_list& result) 
 }  // namespace
 
 bool detail::is_valid_generated_alt_svc(std::string_view value) noexcept {
-    return value == "clear" || http_visit_list_members(value, http_field_list_role::sender, [](std::string_view member) noexcept {
+    if (value == "clear") {
+        return true;
+    }
+    // RFC 9110 §5.6.4: only DQUOTE and backslash need quoting. Outside
+    // quoted strings the member grammar already excludes backslashes.
+    for (auto i = value.find('\\'); i != value.npos; i = value.find('\\', i + 2)) {
+        if (i + 1 == value.size() || (value[i + 1] != '"' && value[i + 1] != '\\')) {
+            return false;
+        }
+    }
+    return http_visit_list_members(value, http_field_list_role::sender, [](std::string_view member) noexcept {
         return parse_alt_svc_member(member, http_field_list_role::sender) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
     }) == http_field_list_parse_status::ok;
 }

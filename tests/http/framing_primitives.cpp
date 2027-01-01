@@ -341,8 +341,8 @@ TEST(RuviaHttpPrimitives, altsvc_frame_preserves_outer_whitespace_only_on_receip
     }
 }
 
-TEST(RuviaHttpPrimitives, alt_svc_tolerates_spacing_around_equals_only_on_receipt) {
-    for (const auto value : {"h3 \t= \":443\"; ma=60; persist=1", "h3=\":443\"; ma =\t60; persist=1", "h3=\":443\"; ma=60; persist\t= \"\\1\""}) {
+TEST(RuviaHttpPrimitives, alt_svc_tolerates_extra_spacing_and_escaping_only_on_receipt) {
+    for (const auto value : {"h3 \t= \":443\"; ma=60; persist=1", "h3=\":443\"; ma =\t60; persist=1", "h3=\":443\"; ma=60; persist\t= \"1\"", R"(h3="\:443"; ma=60; persist=1)", R"(h3=":443"; ma="6\0"; persist=1)", R"(h3=":443"; ma=60; persist="\1")", R"(h3=":443"; ma=60; persist=1; ext="a\\b\,c")"}) {
         const auto parsed = ruvia::parse_http_alt_svc(value);
         ASSERT_EQ(parsed.entries_.size(), 1U) << value;
         const auto& entry = parsed.entries_.front();
@@ -351,6 +351,7 @@ TEST(RuviaHttpPrimitives, alt_svc_tolerates_spacing_around_equals_only_on_receip
         EXPECT_EQ(entry.max_age_, 60U);
         EXPECT_TRUE(entry.persist_);
         EXPECT_FALSE(ruvia::is_valid_http_response_field("Alt-Svc", value)) << value;
+        EXPECT_EQ(ruvia::http2_alternative_service_payload_size(1, {}, value), tl::unexpected(ruvia::http_connection_advertisement_error::invalid_field)) << value;
     }
 }
 
@@ -363,9 +364,9 @@ TEST(RuviaHttpPrimitives, alt_svc_decodes_quoted_host_and_port_before_validation
     EXPECT_EQ(alternatives.entries_[1].host_, "[::1]");
     EXPECT_EQ(alternatives.entries_[1].port_.value(), 80U);
     EXPECT_EQ(alternatives.entries_[2].host_, "[vF.a:b]");
-    EXPECT_TRUE(ruvia::is_valid_http_response_field("Alt-Svc", value));
+    EXPECT_FALSE(ruvia::is_valid_http_response_field("Alt-Svc", value));
 
-    const auto extended = R"(h3="[v1.)" + std::string(ruvia::max_http_header_bytes, 'x') + R"(\a]:443")";
+    const auto extended = R"(h3="[v1.)" + std::string(ruvia::max_http_header_bytes, 'x') + R"(a]:443")";
     EXPECT_EQ(ruvia::http2_alternative_service_payload_size(1, {}, extended, 100000).value(), extended.size() + 2);
 }
 
