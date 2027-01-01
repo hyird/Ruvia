@@ -68,6 +68,7 @@ struct ruvia_map_traits<model_map<mapped_type>> final : std::true_type {
 template <typename derived_type, typename element_type>
 class model_sequence_mixin {
     static constexpr bool is_bool = std::same_as<element_type, bool>;
+    static constexpr bool contiguous_bool = std::same_as<derived_type, model_array<bool>>;
     static constexpr bool is_boxed = is_ruvia_boxed_array<derived_type>;
 
 public:
@@ -76,7 +77,7 @@ public:
     }
 
     [[nodiscard]] std::size_t size() const noexcept {
-        if constexpr (is_bool) {
+        if constexpr (contiguous_bool) {
             return derived().size_;
         } else {
             return derived().items_.size();
@@ -124,7 +125,7 @@ public:
     void end() const&& = delete;
 
     void clear() & noexcept {
-        if constexpr (is_bool) {
+        if constexpr (contiguous_bool) {
             derived().size_ = 0;
         } else {
             derived().items_.clear();
@@ -132,7 +133,7 @@ public:
     }
 
     [[nodiscard]] derived_type clone() const
-        requires(!is_bool)
+        requires(!contiguous_bool)
     {
         derived_type copy;
         copy.reserve(size());
@@ -164,8 +165,8 @@ public:
         (void)derived().emplace_back(value);
     }
 
-    friend bool operator==(const derived_type& left, const derived_type& right) noexcept(is_bool) {
-        if constexpr (is_bool) {
+    friend bool operator==(const derived_type& left, const derived_type& right) noexcept(contiguous_bool) {
+        if constexpr (contiguous_bool) {
             return left.equals(right);
         } else {
             return left.size() == right.size() && std::equal(left.begin(), left.end(), right.begin(), model_values_equal<element_type>);
@@ -190,7 +191,7 @@ private:
 
     template <typename self_type>
     [[nodiscard]] static decltype(auto) element_ref(self_type& self, std::size_t index) noexcept {
-        if constexpr (is_bool) {
+        if constexpr (contiguous_bool) {
             return (self.data_[index]);
         } else if constexpr (is_boxed) {
             return (*self.items_[index]);
@@ -201,8 +202,8 @@ private:
 
     template <typename self_type>
     [[nodiscard]] static auto iter_begin(self_type& self) noexcept {
-        if constexpr (is_bool) {
-            return self.data_.get();
+        if constexpr (contiguous_bool) {
+            return self.data();
         } else if constexpr (is_boxed) {
             return std::conditional_t<std::is_const_v<self_type>, typename derived_type::const_iterator, typename derived_type::iterator>(self.items_.begin());
         } else {
@@ -212,8 +213,8 @@ private:
 
     template <typename self_type>
     [[nodiscard]] static auto iter_end(self_type& self) noexcept {
-        if constexpr (is_bool) {
-            return self.data_.get() + self.size_;
+        if constexpr (contiguous_bool) {
+            return self.data() + self.size_;
         } else if constexpr (is_boxed) {
             return std::conditional_t<std::is_const_v<self_type>, typename derived_type::const_iterator, typename derived_type::iterator>(self.items_.end());
         } else {

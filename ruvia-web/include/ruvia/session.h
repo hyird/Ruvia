@@ -197,6 +197,7 @@ public:
     [[nodiscard]] static bool is_valid_id(std::string_view session_id) noexcept;
 
 private:
+    friend struct detail::session_access;
     struct state;
     std::shared_ptr<const state> state_;
 };

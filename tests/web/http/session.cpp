@@ -243,6 +243,22 @@ TEST(Ruvia, csrf_rejects_repeated_token_cookie_or_header) {
     EXPECT_EQ(dispatch(csrf, ruvia::test_request::post("/").cookie("XSRF-TOKEN", *tok).append_header("X-XSRF-TOKEN", *tok).append_header("X-XSRF-TOKEN", *tok)).status(), ruvia::http_status::forbidden);
 }
 
+TEST(Ruvia, run_session_rejects_empty_policy_before_returning_a_cold_task) {
+    struct middleware final {
+        ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) {
+            memory_session_store store;
+            ruvia::session_cookie_policy policy;
+            auto pending = ruvia::run_session(std::move(policy), store, c, next);
+            EXPECT_THROW((void)ruvia::run_session(policy, store, c, next), std::invalid_argument);
+            co_await std::move(pending);
+        }
+    };
+    ruvia::test_app app;
+    app.routes(memory_session_routes).use(middleware{});
+    const auto response = app.dispatch(ruvia::test_request::get("/mem-session/read"));
+    EXPECT_EQ(response.body(), "empty");
+}
+
 TEST(Ruvia, session_middleware_lifecycle_csrf_buffered_conflict_and_factory) {
     auto store = std::make_shared<memory_session_store>();
     const ruvia::session_config cfg{.cookie_name_ = "mem_sid", .ttl_ = std::chrono::seconds(600), .secret_ = "0123456789abcdef0123456789abcdef"};

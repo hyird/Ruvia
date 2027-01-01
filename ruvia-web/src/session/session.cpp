@@ -150,6 +150,11 @@ private:
 
 struct session_access final {
     class binding_guard;
+    static void require_policy(const session_cookie_policy& policy) {
+        if (!policy.state_) {
+            throw std::invalid_argument("session cookie policy must not be empty");
+        }
+    }
     [[nodiscard]] static bool try_commit_sync(void* target, context& context_value);
     [[nodiscard]] static task<void> commit(void* target, context& context_value);
     enum class commit_target { buffered_response,
@@ -872,6 +877,7 @@ task<void> detail::session_access::commit(context& context_value, context_sessio
 }
 
 task<void> run_session(session_cookie_policy policy, session_store_resolver resolve_store, context& c, next& next_value) {
+    detail::session_access::require_policy(policy);
     if (!resolve_store) {
         throw std::invalid_argument("session store resolver must not be null");
     }
