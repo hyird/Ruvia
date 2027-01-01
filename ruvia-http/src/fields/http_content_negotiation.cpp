@@ -706,13 +706,7 @@ constexpr auto charset_index = [] {
 // matches registered charset identities (RFC 2978 section 2.3).
 [[nodiscard]] bool http_accept_token_matches(std::string_view range, std::string_view offered, http_accept_token_match_mode mode, std::optional<std::uint16_t>& offered_charset, std::optional<std::uint16_t>& range_charset) noexcept {
     if (mode == http_accept_token_match_mode::language_prefix) {
-        if (range.size() > offered.size() || (range.size() < offered.size() && offered[range.size()] != '-')) {
-            return false;
-        }
-        // Accept locale-style separators only in received language ranges.
-        return std::equal(range.begin(), range.end(), offered.begin(), [](unsigned char a, unsigned char b) noexcept {
-            return (a == '_' && b == '-') || http_ascii_to_lower(a) == http_ascii_to_lower(b);
-        });
+        return http_ascii_starts_with_ignore_case(offered, range) && (range.size() == offered.size() || offered[range.size()] == '-');
     }
     if (http_ascii_equals_ignore_case(range, offered)) {
         return true;
@@ -748,6 +742,9 @@ bool http_accumulate_token_acceptance(std::string_view accept, std::span<const s
         const bool wildcard = range == "*";
         int specificity = wildcard ? 0 : 1;
         if (!wildcard && mode == http_accept_token_match_mode::language_prefix) {
+            if (!valid_basic_language_range(range)) {
+                return true;
+            }
             specificity = static_cast<int>((std::min)(range.size(), static_cast<std::size_t>((std::numeric_limits<int>::max)())));
         }
         std::optional<std::uint16_t> range_charset;

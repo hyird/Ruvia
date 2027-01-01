@@ -1910,14 +1910,14 @@ TEST(Ruvia, http_accept_language_and_charset_token_negotiation) {
     EXPECT_TRUE(token_quality({"zh-Hant;q=0.9, zh-Hant-TW-u-ca-roc; q=0.075"}, "zh-Hant-TW-u-ca-roc-nu-hanidec", lang) == 75 && token_quality({"zh-Hant;q=0.9, zh-Hant-TW-u-ca-roc; q=0.075"}, "zh-Hant-TW-u-ca-gregory-nu-hanidec", lang) == 900);
     EXPECT_TRUE(token_quality({"en;q=0.9, fr;q=0.7, de;q=0.7", "en-GB;q=0"}, "en-GB", lang) == 0 && token_quality({"en;q=0.9, fr;q=0.7, de;q=0.7", "en-GB;q=0"}, "en-GB-x-local", lang) == 0 && token_quality({"en;q=0.9, fr;q=0.7, de;q=0.7", "en-GB;q=0"}, "fr-CA", lang) == 700 && token_quality({"en;q=0.9, fr;q=0.7, de;q=0.7", "en-GB;q=0"}, "en-US", lang) == 900);
 
-    EXPECT_EQ(token_quality({"EN_us;q=.5, en;q=1"}, "en-US", lang), 500);
-    EXPECT_EQ(token_quality({"*, zh_Hant_TW;q=0"}, "zh-Hant-TW-x-local", lang), 0);
-    EXPECT_EQ(token_quality({"de_DE, *;q=0.2"}, "de-Deva", lang), 200);
-    EXPECT_EQ(token_quality({"de__DE, *;q=0.2"}, "de-DE", lang), 200);
+    EXPECT_EQ(token_quality({"EN_us;q=0.5, en;q=1"}, "en-US", lang), 1000);
+    EXPECT_EQ(token_quality({"*, zh_Hant_TW;q=0"}, "zh-Hant-TW-x-local", lang), 1000);
+    EXPECT_EQ(token_quality({"en-US;q=0", "en_US"}, "en-US", lang), 0);
+    EXPECT_EQ(token_quality({"en_US"}, "en_US", lang), 0);
     EXPECT_EQ(token_quality({"en_US"}, "en-US", exact), 0);
     EXPECT_EQ(token_quality({"x_test"}, "x-test", charset), 0);
 
-    const auto parsed_request = parse_http1_request_message("GET / HTTP/1.1\r\nHost: example.test\r\nAccept-Language: *, en, fr\r\nAccept-Language: en-US;q=0\r\nAccept-Charset: *, utf8\r\nAccept-Charset: UTF16LE;q=0\r\n\r\n");
+    const auto parsed_request = parse_http1_request_message("GET / HTTP/1.1\r\nHost: example.test\r\nAccept-Language: *, en_US, en, fr\r\nAccept-Language: en-US;q=0\r\nAccept-Charset: *, utf8\r\nAccept-Charset: UTF16LE;q=0\r\n\r\n");
     ASSERT_TRUE(parsed_request.complete());
     const auto& request = parsed_request.state_.request();
     constexpr std::string_view languages[]{"en-US", "fr"};

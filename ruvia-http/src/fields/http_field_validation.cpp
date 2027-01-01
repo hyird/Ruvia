@@ -129,9 +129,11 @@ template <typename forbidden_name_type>
     }) == http_field_list_parse_status::ok;
 }
 
+}  // namespace
+
 // RFC 4647 §2.1: only a complete "*" is a wildcard. The first subtag
 // contains letters only; subsequent subtags can also contain digits.
-[[nodiscard]] bool valid_basic_language_range(std::string_view range) noexcept {
+bool valid_basic_language_range(std::string_view range) noexcept {
     if (range == "*") {
         return true;
     }
@@ -150,6 +152,8 @@ template <typename forbidden_name_type>
     }
     return length != 0;
 }
+
+namespace {
 
 [[nodiscard]] std::string_view take_language_subtag(std::string_view& rest) noexcept {
     const auto part = rest.substr(0, rest.find('-'));
