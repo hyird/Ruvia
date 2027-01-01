@@ -162,7 +162,6 @@ private:
     std::string_view pending_{};
     std::size_t dictionary_members_{0};
     mode mode_{mode::recipient};
-    bool separator_{false};
     bool absent_{false};
 };
 

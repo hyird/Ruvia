@@ -19,14 +19,16 @@ http_sf_parser::http_sf_parser(const http_header_range_view& headers, std::strin
     last_(headers.end()),
     field_name_(field_name) {
     absent_ = !select_next(remaining_);
-    if (!absent_) {
+    if (!absent_ && empty()) {
         normalize();
     }
 }
 
 void http_sf_parser::advance(std::size_t count) noexcept {
     remaining_.remove_prefix(count);
-    normalize();
+    if (empty()) {
+        normalize();
+    }
 }
 
 bool http_sf_parser::select_next(std::string_view& value) noexcept {
@@ -42,16 +44,10 @@ bool http_sf_parser::select_next(std::string_view& value) noexcept {
 }
 
 void http_sf_parser::normalize() noexcept {
-    while (remaining_.empty()) {
-        if (separator_) {
-            separator_ = false;
-            remaining_ = pending_;
-        } else if (select_next(pending_)) {
-            remaining_ = ", ";
-            separator_ = true;
-        } else {
-            return;
-        }
+    if (!pending_.empty()) {
+        remaining_.swap(pending_);
+    } else if (select_next(pending_)) {
+        remaining_ = ", ";
     }
 }
 
@@ -348,38 +344,42 @@ bool http_sf_parser::parse_token(http_sf_value& value) noexcept {
 }
 
 bool http_sf_parser::parse_display_string() noexcept {
-    if (!consume('"') || empty()) {
+    if (!consume('"')) {
         return false;
     }
-    http_field_utf8 text;
-    const auto read_hex = [&] {
-        if (empty()) {
-            return -1;
-        }
-        const auto ch = peek();
-        advance();
-        return (ch >= 'A' && ch <= 'F') ? -1 : decode_hex_nibble(ch);
+    const auto hex = [](char ch) {
+        return ch >= 'A' && ch <= 'F' ? -1 : decode_hex_nibble(ch);
     };
+    http_field_utf8 text;
     while (!empty()) {
-        auto byte = static_cast<unsigned char>(peek());
-        advance();
-        if (byte == '"') {
-            return text.complete();
-        }
-        if (byte < 0x20 || byte > 0x7e) {
-            return false;
-        }
-        if (byte == '%') {
-            const auto high = read_hex();
-            const auto low = read_hex();
-            if ((high | low) < 0) {
+        const auto chunk = remaining_;
+        for (std::size_t i = 0; i < chunk.size(); ++i) {
+            auto byte = static_cast<unsigned char>(chunk[i]);
+            if (byte == '"') {
+                advance(i + 1);
+                return text.complete();
+            }
+            if (byte < 0x20 || byte > 0x7e) {
                 return false;
             }
-            byte = static_cast<unsigned char>((high << 4) | low);
+            if (byte == '%') {
+                // A field-line join inserts a comma, never part of a hex pair.
+                if (chunk.size() - i < 3) {
+                    return false;
+                }
+                const auto high = hex(chunk[i + 1]);
+                const auto low = hex(chunk[i + 2]);
+                if ((high | low) < 0) {
+                    return false;
+                }
+                byte = static_cast<unsigned char>((high << 4) | low);
+                i += 2;
+            }
+            if (!text.accept(byte)) {
+                return false;
+            }
         }
-        if (!text.accept(byte)) {
-            return false;
-        }
+        advance(chunk.size());
     }
     return false;
 }

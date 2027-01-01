@@ -63,6 +63,16 @@ TEST(Ruvia, http_priority_byte_sequences_validate_padding_and_quartets) {
     }
 }
 
+TEST(Ruvia, http_priority_display_strings_preserve_field_line_joins) {
+    const std::array headers{ruvia::http_header_view{"Priority", R"(title=%"caf%c3%a9)"}, ruvia::http_header_view{"priority", R"(%22tea%22";flag, u=2, i)"}};
+    expect_priority_fields(ruvia::parse_http_priority(headers), 2, true);
+
+    for (const auto first : {R"(title=%"%)", R"(title=%"a%c)", R"(title=%"%c3)", R"(title=%"%C3%a9)"}) {
+        const std::array split{ruvia::http_header_view{"Priority", first}, ruvia::http_header_view{"priority", R"(abc", u=2)"}};
+        EXPECT_FALSE(ruvia::parse_http_priority(split).has_value()) << first;
+    }
+}
+
 TEST(Ruvia, http_priority_repeated_headers_combine_and_validate_boundaries) {
     expect_priority_fields(ruvia::parse_http_priority("u=2 \t,\ti; flag,x=( a  b ), y=( )"), 2, true);
     const std::vector<std::tuple<std::vector<ruvia::http_header_view>, std::optional<std::uint8_t>, std::optional<bool>>> valid_cases{
