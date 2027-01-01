@@ -306,6 +306,31 @@ TEST(Ruvia, redis_batch_reply_slots_and_typed_exec_contracts) {
     });
 }
 
+TEST(Ruvia, redis_positional_replies_require_one_slot_per_argument) {
+    (void)with_scripted_redis({"*1\r\n$-1\r\n", "*1\r\n$-1\r\n", "*1\r\n$-1\r\n", "+OK\r\n", "+QUEUED\r\n", "*1\r\n*2\r\n:1\r\n:0\r\n", "-WRONGTYPE wrong kind\r\n", "+PONG\r\n"}, [](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.executor();
+        using values = std::vector<std::optional<std::string>>;
+        co_await expect_redis_error(redis.mget("a", "a"), ruvia::backend_error_code::protocol_error);
+        co_await expect_redis_error(redis.pipeline().mget("a").hmget("h", "a", "b").exec_each<values>(), ruvia::backend_error_code::protocol_error);
+        co_await expect_redis_error(redis.multi().script_exists("digest").exec_as<std::vector<bool>>(), ruvia::backend_error_code::protocol_error);
+        co_await expect_redis_error(redis.hmget("h", "a"), ruvia::backend_error_code::command_failed);
+        co_await redis.ping();
+    });
+}
+
+TEST(Ruvia, redis_typed_status_distinguishes_rejection_from_malformed_reply) {
+    (void)with_scripted_redis({"$-1\r\n", "$-1\r\n", "+OK\r\n", "$2\r\nOK\r\n", "+WRONG\r\n", "-ERR refused\r\n"}, [](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.executor();
+        const auto skipped = co_await redis.set("k", "v", {.condition_ = ruvia::redis_set_condition::if_present});
+        EXPECT_FALSE(skipped.applied());
+        co_await expect_redis_error(redis.set("k", "v"), ruvia::backend_error_code::protocol_error);
+        co_await expect_redis_error(redis.set("k", "v", {.previous_value_ = ruvia::redis_set_previous_value_policy::return_}), ruvia::backend_error_code::protocol_error);
+        co_await expect_redis_error(redis.pipeline().rename("a", "b").exec_as<void>(), ruvia::backend_error_code::protocol_error);
+        co_await expect_redis_error(redis.ping(), ruvia::backend_error_code::protocol_error);
+        co_await expect_redis_error(redis.ping(), ruvia::backend_error_code::command_failed);
+    });
+}
+
 TEST(Ruvia, redis_typed_reply_decoding_binary_infinities_and_malformed_shapes) {
     const auto zcmds = with_scripted_redis({":1\r\n", "$3\r\ninf\r\n", "$4\r\n-inf\r\n", "*4\r\n$1\r\na\r\n$4\r\n-inf\r\n$1\r\nb\r\n$3\r\ninf\r\n", ":2\r\n", "$3\r\nnan\r\n", "$5\r\n1e999\r\n"}, [](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto r = connected.executor();

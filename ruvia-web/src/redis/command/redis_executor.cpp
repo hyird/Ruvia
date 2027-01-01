@@ -552,17 +552,21 @@ template <redis_set_previous_value_policy previous_policy, bool has_condition = 
     return detail::decode_redis_optional_double(std::move(reply), "invalid redis zscore reply");
 }
 
+template <redis_set_previous_value_policy previous_policy>
+[[nodiscard]] detail::redis_typed_decoder<redis_set_result> select_redis_set_decoder(std::optional<redis_set_condition> condition) noexcept {
+    if (!condition) {
+        return detail::make_redis_typed_decoder<redis_set_result, &decode_redis_set_mode<previous_policy>>();
+    }
+    if (*condition == redis_set_condition::if_absent) {
+        return detail::make_redis_typed_decoder<redis_set_result, &decode_redis_set_mode<previous_policy, true, redis_set_condition::if_absent>>();
+    }
+    return detail::make_redis_typed_decoder<redis_set_result, &decode_redis_set_mode<previous_policy, true, redis_set_condition::if_present>>();
+}
+
 [[nodiscard]] detail::redis_typed_decoder<redis_set_result> select_redis_set_decoder(const redis_set_options& options) noexcept {
-    if (!detail::redis_set_returns_previous(options.previous_value_)) {
-        return detail::make_redis_typed_decoder<redis_set_result, &decode_redis_set_mode<redis_set_previous_value_policy::discard>>();
-    }
-    if (!options.condition_.has_value()) {
-        return detail::make_redis_typed_decoder<redis_set_result, &decode_redis_set_mode<redis_set_previous_value_policy::return_>>();
-    }
-    if (*options.condition_ == redis_set_condition::if_absent) {
-        return detail::make_redis_typed_decoder<redis_set_result, &decode_redis_set_mode<redis_set_previous_value_policy::return_, true, redis_set_condition::if_absent>>();
-    }
-    return detail::make_redis_typed_decoder<redis_set_result, &decode_redis_set_mode<redis_set_previous_value_policy::return_, true, redis_set_condition::if_present>>();
+    return detail::redis_set_returns_previous(options.previous_value_)
+        ? select_redis_set_decoder<redis_set_previous_value_policy::return_>(options.condition_)
+        : select_redis_set_decoder<redis_set_previous_value_policy::discard>(options.condition_);
 }
 
 }  // namespace
@@ -682,7 +686,7 @@ task<result_type> redis_executor::execute_mapped(detail::redis_pool& pool_value,
 template <typename result_type>
 task<result_type> redis_executor::issue(detail::redis_owned_command&& command, detail::redis_typed_decoder<result_type> decoder) const {
     registration_.require_active();
-    return execute_mapped<result_type>(pool(), std::move(command), decoder.decode_);
+    return execute_mapped<result_type>(pool(), std::move(command), decoder);
 }
 
 task<std::optional<redis_key_value>> redis_executor::blpop(argument_list<std::string_view> keys, redis_block_wait wait) const {
@@ -858,7 +862,7 @@ auto redis_command_set<surface_type>::raw(command_surface& self, detail::redis_o
 RUVIA_DETAIL_REDIS_TYPED(void, ping, (), detail::decode_redis_pong, detail::make_owned_redis_command("PING"))
 RUVIA_DETAIL_REDIS_TYPED(std::string, ping, (std::string_view message), detail::take_redis_string, detail::make_owned_redis_command({"PING", message}))
 RUVIA_DETAIL_REDIS_TYPED(std::optional<std::string>, get, (std::string_view key), detail::decode_redis_optional_string, detail::make_owned_redis_command({"GET", key}))
-RUVIA_DETAIL_REDIS_TYPED(std::vector<std::optional<std::string>>, mget, (std::span<const std::string_view> keys), detail::decode_redis_optional_string_array, detail::redis_command_with_keys("MGET", keys))
+RUVIA_DETAIL_REDIS_TYPED(std::vector<std::optional<std::string>>, mget, (std::span<const std::string_view> keys), detail::decode_redis_optional_string_array, detail::redis_command_with_keys("MGET", keys), keys.size())
 RUVIA_DETAIL_REDIS_IMPL(redis_set_result, set, (std::string_view key, std::string_view value, redis_set_options options), auto command = detail::redis_set_args(key, value, options); return typed<redis_set_result>(self, std::move(command), select_redis_set_decoder(options));)
 RUVIA_DETAIL_REDIS_TYPED(void, mset, (std::span<const std::pair<std::string_view, std::string_view>> items), detail::decode_redis_ok, detail::redis_mset_args(items))
 RUVIA_DETAIL_REDIS_TYPED(std::optional<std::string>, get_del, (std::string_view key), detail::decode_redis_optional_string, detail::make_owned_redis_command({"GETDEL", key}))
@@ -886,7 +890,7 @@ RUVIA_DETAIL_REDIS_TYPED(redis_ttl, pttl, (std::string_view key), decode_redis_m
 RUVIA_DETAIL_REDIS_TYPED(std::optional<std::string>, hget, (std::string_view key, std::string_view field), detail::decode_redis_optional_string, detail::make_owned_redis_command({"HGET", key, field}))
 RUVIA_DETAIL_REDIS_TYPED(std::int64_t, hset, (std::string_view key, std::string_view field, std::string_view value), detail::decode_redis_integer, detail::make_owned_redis_command({"HSET", key, field, value}))
 RUVIA_DETAIL_REDIS_TYPED(std::int64_t, hset, (std::string_view key, std::span<const std::pair<std::string_view, std::string_view>> fields), detail::decode_redis_integer, detail::redis_hset_fields_args(key, fields))
-RUVIA_DETAIL_REDIS_TYPED(std::vector<std::optional<std::string>>, hmget, (std::string_view key, std::span<const std::string_view> fields), detail::decode_redis_optional_string_array, detail::redis_command_with_key_fields("HMGET", key, fields))
+RUVIA_DETAIL_REDIS_TYPED(std::vector<std::optional<std::string>>, hmget, (std::string_view key, std::span<const std::string_view> fields), detail::decode_redis_optional_string_array, detail::redis_command_with_key_fields("HMGET", key, fields), fields.size())
 RUVIA_DETAIL_REDIS_TYPED(std::vector<redis_key_value>, hget_all, (std::string_view key), decode_redis_hgetall_reply, detail::make_owned_redis_command({"HGETALL", key}))
 RUVIA_DETAIL_REDIS_TYPED(std::int64_t, hdel, (std::string_view key, std::string_view field), detail::decode_redis_integer, detail::make_owned_redis_command({"HDEL", key, field}))
 RUVIA_DETAIL_REDIS_TYPED(std::int64_t, hdel, (std::string_view key, std::span<const std::string_view> fields), detail::decode_redis_integer, detail::redis_command_with_key_fields("HDEL", key, fields))
@@ -935,7 +939,7 @@ RUVIA_DETAIL_REDIS_TYPED(redis_zscan_result, zscan, (std::string_view key, redis
 RUVIA_DETAIL_REDIS_IMPL(redis_value, eval, (std::string_view script, std::span<const std::string_view> keys, std::span<const std::string_view> args), return raw(self, detail::redis_eval_args("EVAL", script, keys, args));)
 RUVIA_DETAIL_REDIS_IMPL(redis_value, eval_sha, (std::string_view sha1, std::span<const std::string_view> keys, std::span<const std::string_view> args), return raw(self, detail::redis_eval_args("EVALSHA", sha1, keys, args));)
 RUVIA_DETAIL_REDIS_TYPED(std::string, script_load, (std::string_view script), detail::take_redis_string, detail::make_owned_redis_command({"SCRIPT", "LOAD", script}))
-RUVIA_DETAIL_REDIS_TYPED(std::vector<bool>, script_exists, (std::span<const std::string_view> sha1s), detail::decode_redis_bool_array, detail::redis_command_with_key_fields("SCRIPT", "EXISTS", sha1s))
+RUVIA_DETAIL_REDIS_TYPED(std::vector<bool>, script_exists, (std::span<const std::string_view> sha1s), detail::decode_redis_bool_array, detail::redis_command_with_key_fields("SCRIPT", "EXISTS", sha1s), sha1s.size())
 RUVIA_DETAIL_REDIS_IMPL(std::string, info, (std::string_view section), return typed<std::string, detail::take_redis_string>(self, section.empty() ? detail::make_owned_redis_command({"INFO"}) : detail::make_owned_redis_command({"INFO", section}));)
 RUVIA_DETAIL_REDIS_TYPED(std::int64_t, publish, (std::string_view channel, std::string_view payload), detail::decode_redis_integer, detail::make_owned_redis_command({"PUBLISH", channel, payload}))
 

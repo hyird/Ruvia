@@ -37,6 +37,13 @@
 namespace ruvia::detail {
 namespace {
 
+// A buffered row, EOF or close can complete without a socket wait.
+void check_stream_deadline(const auto& pool, const operation_deadline& deadline) {
+    if (deadline.expired()) {
+        throw pool.timed_out();
+    }
+}
+
 void observe_batch_ddl(auto& pool, const db_pipeline_batch& batch) noexcept {
     const auto driver = pool.config().driver_;
     if (std::ranges::any_of(batch.ddl_affected(), [driver](const auto& cmd) {
@@ -1240,11 +1247,14 @@ task<db_stream_result> db_pool<driver_type>::stream(std::string sql, std::vector
         if (!slot(index).connected_) {
             co_await connect_slot(index, start_timeout);
         }
-        start = co_await driver_type::start_stream(*this, index, sql, std::span<const db_value>(params), start_timeout.constrained_by(config_.command_timeout_), resolve_statement_policy(policy));
+        const auto deadline = start_timeout.constrained_by(config_.command_timeout_);
+        check_stream_deadline(*this, deadline);
+        start = co_await driver_type::start_stream(*this, index, sql, std::span<const db_value>(params), deadline, resolve_statement_policy(policy));
+        slot(index).stream_result_ = start.result_;
+        check_stream_deadline(*this, deadline);
         if (!start.returns_rows_) {
             throw std::invalid_argument("query_stream() requires row-producing SQL");
         }
-        slot(index).stream_result_ = start.result_;
         leave_lease_operation(index);
     } catch (...) {
         if (db_slot_reusable_after(std::current_exception())) {
@@ -1258,12 +1268,14 @@ task<db_stream_result> db_pool<driver_type>::stream(std::string sql, std::vector
 template <typename driver_type>
 task<std::optional<db_row>> db_pool<driver_type>::read_stream_row(db_connection_lease& connection, db_rows_storage& row_storage, const operation_options& options) {
     const auto index = connection.slot();
-    const auto timeout = lease_operation_timeout(index, operation_deadline(options.timeout_));
+    const auto deadline = lease_operation_timeout(index, operation_deadline(options.timeout_)).constrained_by(config_.command_timeout_);
     db_stream_step step;
     try {
         slot_pool::cancellation_guard cancellation(leases_, index, options.stop_token_);
         enter_lease_operation(index);
-        step = co_await driver_type::read_stream_row(*this, index, slot(index).stream_result_, row_storage, timeout.constrained_by(config_.command_timeout_));
+        check_stream_deadline(*this, deadline);
+        step = co_await driver_type::read_stream_row(*this, index, slot(index).stream_result_, row_storage, deadline);
+        check_stream_deadline(*this, deadline);
         if (step == db_stream_step::row) {
             leave_lease_operation(index);
             co_return db_result_access::stream_row(row_storage);
@@ -1284,15 +1296,17 @@ task<std::optional<db_row>> db_pool<driver_type>::read_stream_row(db_connection_
 template <typename driver_type>
 task<void> db_pool<driver_type>::close_stream(db_connection_lease& connection, const operation_options& options) {
     const auto index = connection.slot();
+    const auto deadline = lease_operation_timeout(index, operation_deadline(options.timeout_)).constrained_by(config_.command_timeout_);
     {
         slot_pool::cancellation_guard cancellation(leases_, index, options.stop_token_);
         enter_lease_operation(index);
+        check_stream_deadline(*this, deadline);
         if constexpr (driver_type::driver == db_driver::postgresql) {
             driver_type::close_stream(*this, index, slot(index).stream_result_);
         } else {
-            const auto timeout = lease_operation_timeout(index, operation_deadline(options.timeout_));
-            co_await driver_type::close_stream(*this, index, slot(index).stream_result_, timeout.constrained_by(config_.command_timeout_));
+            co_await driver_type::close_stream(*this, index, slot(index).stream_result_, deadline);
         }
+        check_stream_deadline(*this, deadline);
     }
     connection.finish(db_connection_lease::outcome::drained);
     co_return;

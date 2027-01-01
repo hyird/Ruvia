@@ -839,6 +839,41 @@ TEST(NewSqlCapabilities, LiveTransactionDoesNotReplayCommittedWrites) {
     }
 }
 
+TEST(NewSqlCapabilities, LiveExpiredStreamOperationRetiresBufferedResult) {
+    bool exercised = false;
+    for (const auto driver : test::database_drivers) {
+        const auto config = test::live_db_config(driver == db_driver::postgresql ? "QUERY_PG_PORT" : "QUERY_MARIA_PORT", driver, 1);
+        if (!config) {
+            continue;
+        }
+        exercised = true;
+        test::run_db_client(*config, {.queue_capacity_ = 8}, [](db_client& ready) -> task<void> {
+            const auto db = ready.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+            const operation_options expired{.timeout_ = operation_timeout(std::chrono::steady_clock::now())};
+            for (const bool close : {false, true}) {
+                auto stream = co_await db.query_stream("SELECT 42");
+                try {
+                    if (close) {
+                        co_await stream.close(expired);
+                    } else {
+                        (void)co_await stream.read(expired);
+                    }
+                    ADD_FAILURE() << "An expired stream operation succeeded";
+                } catch (const db_error& error) {
+                    EXPECT_EQ(error.code(), backend_error_code::timeout);
+                }
+                EXPECT_FALSE(stream.active());
+                co_await stream.close();
+                const auto rows = co_await db.query("SELECT 7");
+                EXPECT_EQ(rows.front().at(0).as<std::int32_t>(), 7);
+            }
+        });
+    }
+    if (!exercised) {
+        GTEST_SKIP() << "Set QUERY_PG_PORT or QUERY_MARIA_PORT to run live stream tests";
+    }
+}
+
 TEST(NewSqlCapabilities, LiveSessionTimeoutCoversIdleTimeAndPreventsLateWrites) {
     bool exercised = false;
     for (const auto driver : test::database_drivers) {

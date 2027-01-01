@@ -695,14 +695,14 @@ bool decode_redis_integer_bool(redis_value&& value) {
 }
 
 void decode_redis_ok(redis_value&& value) {
-    if (!http_ascii_equals_ignore_case(redis_value_string(value), "OK")) {
-        throw redis_error(backend_error_code::command_failed, "unexpected redis status reply");
+    if (redis_value_string(value) != "OK" || !value.is_simple_string()) {
+        throw redis_error(backend_error_code::protocol_error, "unexpected redis status reply");
     }
 }
 
 void decode_redis_pong(redis_value&& value) {
-    if (!http_ascii_equals_ignore_case(redis_value_string(value), "PONG")) {
-        throw redis_error(backend_error_code::command_failed, "unexpected redis ping reply");
+    if (redis_value_string(value) != "PONG" || !value.is_simple_string()) {
+        throw redis_error(backend_error_code::protocol_error, "unexpected redis ping reply");
     }
 }
 
@@ -735,19 +735,21 @@ std::optional<double> decode_redis_optional_double(redis_value&& value, std::str
 }
 
 redis_set_result decode_redis_set_reply(redis_value&& value, const redis_set_options& options) {
-    const auto returns_previous = redis_set_returns_previous(options.previous_value_);
-    if (value.is_null()) {
-        const bool applied = returns_previous && (!options.condition_.has_value() || *options.condition_ == redis_set_condition::if_absent);
-        return redis_types_access::set_result(applied);
-    }
-    if (!returns_previous) {
-        if (!http_ascii_equals_ignore_case(redis_value_string(value), "OK")) {
-            throw redis_error(backend_error_code::command_failed, "unexpected redis set reply");
+    if (!redis_set_returns_previous(options.previous_value_)) {
+        if (options.condition_.has_value() && value.is_null()) {
+            return redis_types_access::set_result(false);
         }
+        decode_redis_ok(std::move(value));
         return redis_types_access::set_result(true);
     }
-    const bool applied = !options.condition_.has_value() || *options.condition_ != redis_set_condition::if_absent;
-    return redis_types_access::set_result(applied, take_redis_string(std::move(value)));
+    if (value.is_null()) {
+        return redis_types_access::set_result(options.condition_ != redis_set_condition::if_present);
+    }
+    throw_if_redis_error(value);
+    if (!value.is_bulk_string()) {
+        throw redis_error(backend_error_code::protocol_error, "unexpected redis SET GET reply");
+    }
+    return redis_types_access::set_result(options.condition_ != redis_set_condition::if_absent, std::move(value).take_string());
 }
 
 redis_ttl decode_redis_ttl(redis_value&& value, bool seconds_precision) {

@@ -86,10 +86,24 @@ void invoke_redis_batch_decoder(redis_value&& reply_val, void* out) {
     }
 }
 
+// Positional commands always have nonempty input. Preserve server errors for
+// the regular decoder; a set cannot substitute for an ordered array.
+inline void check_redis_reply_count(const redis_value& reply, std::size_t expected) {
+    if (expected != 0 && !reply.is_error() && (!reply.is_array() || reply.array().size() != expected)) {
+        throw redis_error(backend_error_code::protocol_error, "redis reply does not match requested positions");
+    }
+}
+
 template <typename result_type>
 struct redis_typed_decoder final {
     result_type (*decode_)(redis_value&&);
     void (*decode_slot_)(redis_value&&, void*);
+    std::size_t expected_count_{0};
+
+    result_type operator()(redis_value&& reply) const {
+        check_redis_reply_count(reply, expected_count_);
+        return decode_(std::move(reply));
+    }
 };
 
 template <typename result_type, result_type (*decoder)(redis_value&&)>
@@ -853,8 +867,10 @@ protected:
 private:
     // Hands one encoded command and its reply decoder to the surface.
     template <typename result_type, result_type (*decoder)(redis_value&&)>
-    static reply<result_type> typed(command_surface& self, detail::redis_owned_command&& command) {
-        return self.template issue<result_type>(std::move(command), detail::make_redis_typed_decoder<result_type, decoder>());
+    static reply<result_type> typed(command_surface& self, detail::redis_owned_command&& command, std::size_t expected_count = 0) {
+        auto entry = detail::make_redis_typed_decoder<result_type, decoder>();
+        entry.expected_count_ = expected_count;
+        return self.template issue<result_type>(std::move(command), entry);
     }
 
     template <typename result_type>
@@ -887,6 +903,7 @@ using ::ruvia::redis_batch_slot_t;
 struct redis_batch_decoder_entry final {
     const void* result_type_key_{nullptr};
     void (*invoke_)(redis_value&&, void*){nullptr};
+    std::size_t expected_count_{0};
 
     friend bool operator==(const redis_batch_decoder_entry&, const redis_batch_decoder_entry&) noexcept = default;
 };
@@ -924,6 +941,7 @@ template <typename requested_type>
     if constexpr (std::is_same_v<slot_type, redis_value>) {
         return std::move(reply);
     } else {
+        check_redis_reply_count(reply, entry.expected_count_);
         std::optional<slot_type> out;
         entry.invoke_(std::move(reply), &out);
         return std::move(*out);
@@ -1115,7 +1133,7 @@ private:
     redis_batch& issue(detail::redis_owned_command&& command, detail::redis_typed_decoder<result_type> decoder) {
         using slot_type = detail::redis_batch_slot_t<result_type>;
         require_ready();
-        return append_owned(std::move(command), detail::redis_batch_decoder_entry{type_key<slot_type>(), decoder.decode_slot_});
+        return append_owned(std::move(command), detail::redis_batch_decoder_entry{type_key<slot_type>(), decoder.decode_slot_, decoder.expected_count_});
     }
 
     void expire_capability() noexcept;
@@ -1181,7 +1199,7 @@ private:
     redis_watch_queue& issue(detail::redis_owned_command&& command, detail::redis_typed_decoder<result_type> decoder) {
         using slot_type = detail::redis_batch_slot_t<result_type>;
         require_ready();
-        return append_owned(std::move(command), detail::redis_batch_decoder_entry{type_key<slot_type>(), decoder.decode_slot_});
+        return append_owned(std::move(command), detail::redis_batch_decoder_entry{type_key<slot_type>(), decoder.decode_slot_, decoder.expected_count_});
     }
 
     detail::redis_batch_wire commands_;
@@ -1298,7 +1316,7 @@ private:
     template <typename result_type>
     [[nodiscard]] task<result_type> issue(detail::redis_owned_command&& command, detail::redis_typed_decoder<result_type> decoder) {
         auto& session = require_session();
-        return detail::watched_session_scope(session).attach(detail::map_redis_command<result_type>(detail::run_redis_watched_session_raw(session, std::move(command)), decoder.decode_));
+        return detail::watched_session_scope(session).attach(detail::map_redis_command<result_type>(detail::run_redis_watched_session_raw(session, std::move(command)), decoder));
     }
 
     detail::redis_watched_session* session_{nullptr};
