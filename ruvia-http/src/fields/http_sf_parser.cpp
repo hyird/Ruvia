@@ -4,10 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <string>
 #include <string_view>
 #include <system_error>
-#include <utility>
 
 #include "fields/http_field_text.h"
 #include "ruvia/binary_text_encoding.h"
@@ -36,7 +34,8 @@ void http_sf_parser::advance_contiguous(std::size_t count) noexcept {
 
 bool http_sf_parser::select_next(std::string_view& value) noexcept {
     while (next_ != last_) {
-        const auto header_value = *next_++;
+        const auto header_value = *next_;
+        ++next_;
         if (http_ascii_equals_ignore_case(header_value.name(), field_name_)) {
             value = header_value.value();
             return true;
@@ -237,73 +236,36 @@ bool http_sf_parser::item(http_sf_value& value, bool retain_text) {
 }
 
 bool http_sf_parser::parse_string(http_sf_value& value, bool retain_text) {
-    if (empty()) {
-        return false;
-    }
-    if (!retain_text) {
-        while (!empty()) {
-            const auto ch = static_cast<unsigned char>(peek());
-            advance();
+    value = {};
+    value.kind_ = http_sf_value::kind_type::string;
+    while (!empty()) {
+        const auto chunk = remaining_;
+        for (std::size_t i = 0; i < chunk.size(); ++i) {
+            const auto ch = static_cast<unsigned char>(chunk[i]);
             if (ch == '"') {
-                value = {};
-                value.kind_ = http_sf_value::kind_type::string;
+                if (retain_text) {
+                    if (value.owned_.empty()) {
+                        value.borrowed_ = chunk.substr(0, i);
+                    } else {
+                        value.owned_.append(chunk.substr(0, i));
+                    }
+                }
+                advance_contiguous(i + 1);
                 return true;
             }
             if (ch == '\\') {
-                if (empty() || (peek() != '\\' && peek() != '"')) {
+                // A field-line boundary inserts a comma, never a valid escape.
+                if (++i == chunk.size() || (chunk[i] != '\\' && chunk[i] != '"')) {
                     return false;
                 }
-                advance();
+                value.has_escapes_ = true;
             } else if (ch < 0x20 || ch > 0x7e) {
                 return false;
             }
         }
-        return false;
-    }
-    const char* chunk = remaining_.data();
-    std::size_t length = 0;
-    std::optional<std::string> fragmented;
-    bool has_escapes = false;
-    const auto advance_text = [&] {
-        const bool boundary = remaining_.size() == 1;
-        ++length;
-        advance();
-        if (boundary && !empty()) {
-            if (!fragmented) {
-                fragmented.emplace();
-            }
-            fragmented->append(chunk, length);
-            chunk = remaining_.data();
-            length = 0;
-        }
-    };
-    while (!empty()) {
-        const auto ch = static_cast<unsigned char>(peek());
-        if (ch == '"') {
-            http_sf_value candidate;
-            candidate.kind_ = http_sf_value::kind_type::string;
-            candidate.has_escapes_ = has_escapes;
-            if (fragmented) {
-                fragmented->append(chunk, length);
-                candidate.owned_ = std::move(*fragmented);
-            } else {
-                candidate.borrowed_ = {chunk, length};
-            }
-            advance();
-            value = std::move(candidate);
-            return true;
-        }
-        if (ch == '\\') {
-            advance_text();
-            if (empty() || (peek() != '\\' && peek() != '"')) {
-                return false;
-            }
-            has_escapes = true;
-            advance_text();
-        } else if (ch < 0x20 || ch > 0x7e) {
-            return false;
-        } else {
-            advance_text();
+        advance_contiguous(chunk.size());
+        if (retain_text && !empty()) {
+            value.owned_.append(chunk);
         }
     }
     return false;

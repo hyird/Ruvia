@@ -453,7 +453,8 @@ struct targeted_cache_control_access final {
         if (parser.empty()) {
             return std::nullopt;
         }
-        cache_control result;
+        std::optional<cache_control> parsed(std::in_place);
+        auto& result = *parsed;
         while (!parser.empty()) {
             const auto key = parser.key();
             http_sf_value item;
@@ -462,12 +463,8 @@ struct targeted_cache_control_access final {
             }
 
             const auto apply_bool_directive = [&](cache_control_directive dir) noexcept {
-                if (const auto b = item.boolean()) {
-                    if (*b) {
-                        result.set(dir);
-                    } else {
-                        result.clear_directive(dir);
-                    }
+                if (item.boolean() == true) {
+                    result.set(dir);
                 } else {
                     result.clear_directive(dir);
                 }
@@ -480,44 +477,24 @@ struct targeted_cache_control_access final {
                 }
             };
             const auto apply_qualified_directive = [&](cache_control_directive flag_dir, cache_control_directive unqual_dir, cache_control::nominated_field_set& fields) noexcept {
-                if (const auto b = item.boolean()) {
-                    fields.clear();
-                    if (*b) {
-                        result.set(flag_dir);
-                        result.set(unqual_dir);
-                    } else {
-                        result.clear_directive(flag_dir);
-                        result.clear_directive(unqual_dir);
-                    }
-                } else if (item.kind_ == http_sf_value::kind_type::string) {
-                    // RFC 9213 §2.1 maps qualified directives to Strings only.
-                    fields.clear();
-                    result.set(flag_dir);
-                    // Neither SF escape (DQUOTE or backslash) can occur in a
-                    // field name. Treat such a list as unqualified.
-                    if (item.has_escapes_) {
-                        result.set(unqual_dir);
-                        return;
-                    }
+                fields.clear();
+                // RFC 9213 §2.1 maps qualified directives to Strings only.
+                if (item.kind_ != http_sf_value::kind_type::string) {
+                    apply_bool_directive(flag_dir);
+                    apply_bool_directive(unqual_dir);
+                    return;
+                }
+                result.set(flag_dir);
+                // Neither SF escape is legal in a field name. An unusable
+                // list applies to the entire response, never a partial set.
+                const auto add = [&fields](std::string_view name) noexcept {
+                    return fields.add_lowercase(name);
+                };
+                if (!item.has_escapes_ && http_visit_token_list(item.text(), http_field_list_role::recipient, add) == http_field_list_parse_status::ok && fields.count_ != 0) {
                     result.clear_directive(unqual_dir);
-                    http_field_name_list names(item.text());
-                    bool saw_name = false;
-                    bool ok = true;
-                    while (const auto field_name = names.next()) {
-                        saw_name = true;
-                        if (!fields.add_lowercase(*field_name)) {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if (!saw_name || !names.valid() || !ok) {
-                        result.set(unqual_dir);
-                        fields.clear();
-                    }
                 } else {
                     fields.clear();
-                    result.clear_directive(flag_dir);
-                    result.clear_directive(unqual_dir);
+                    result.set(unqual_dir);
                 }
             };
 
@@ -549,7 +526,7 @@ struct targeted_cache_control_access final {
                 apply_delta_directive(result.stale_if_error_);
             }
         }
-        return result;
+        return parsed;
     }
 };
 

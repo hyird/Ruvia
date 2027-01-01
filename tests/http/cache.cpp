@@ -361,6 +361,29 @@ TEST(RuviaHttpPublicApi, generated_cdn_cache_control_maps_response_directives_to
     EXPECT_TRUE(!received->max_age() && received->is_public() && !received->no_store());
 }
 
+TEST(RuviaHttpPublicApi, targeted_cache_strings_span_only_matching_lines) {
+    std::array lines{http_header_view{"CDN-Cache-Control", R"(private="X-First-Long-Field)"}, http_header_view{"Cache-Control", "no-store"}, http_header_view{"cdn-cache-control", R"(X-Second", no-cache="ETag)"}, http_header_view{"CDN-Cache-Control", R"(X-Key", private=?0)"}};
+    const auto replaced = ruvia::parse_targeted_cache_control(lines);
+    ASSERT_TRUE(replaced);
+    EXPECT_FALSE(replaced->is_private() || replaced->no_store());
+    EXPECT_TRUE(replaced->has_no_cache_field("ETag") && replaced->has_no_cache_field("X-Key"));
+
+    lines.back() = {"CDN-Cache-Control", R"(X-\"Key")"};
+    const auto escaped = ruvia::parse_targeted_cache_control(lines);
+    ASSERT_TRUE(escaped);
+    EXPECT_TRUE(escaped->has_private_field("X-First-Long-Field") && escaped->has_private_field("X-Second"));
+    EXPECT_TRUE(escaped->is_unqualified_no_cache());
+
+    const std::string oversized = std::string(256, 'x') + '"';
+    lines.back() = {"CDN-Cache-Control", oversized};
+    const auto overflow = ruvia::parse_targeted_cache_control(lines);
+    ASSERT_TRUE(overflow);
+    EXPECT_TRUE(overflow->is_unqualified_no_cache() && !overflow->has_no_cache_field("ETag"));
+
+    lines[2] = {"CDN-Cache-Control", "X-Second\\"};
+    EXPECT_FALSE(ruvia::parse_targeted_cache_control(lines));
+}
+
 TEST(RuviaHttpPublicApi, targeted_cache_control_rfc9213_selection_and_limits) {
     const auto cdn = ruvia::parse_targeted_cache_control("max-age=60, max-age=300, stale-while-revalidate=45; param=1, no-store=?0, must-revalidate=?1");
     ASSERT_TRUE(cdn.has_value());
