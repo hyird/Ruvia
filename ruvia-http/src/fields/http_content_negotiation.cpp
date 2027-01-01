@@ -189,7 +189,8 @@ struct http_media_type_parameters final {
         if (suffix.empty()) {
             return true;
         }
-        return consume_http_parameters(suffix, [&](std::string_view name, std::string_view& remaining) noexcept {
+        const auto field_role = candidates ? http_field_list_role::recipient : http_field_list_role::sender;
+        const auto read_parameter = [&](std::string_view name, std::string_view& remaining) noexcept {
             if (size_ + static_cast<std::size_t>(quality_.has_value()) == max_parameters) {
                 return false;
             }
@@ -206,7 +207,7 @@ struct http_media_type_parameters final {
                 if (role == parameter_role::generated_range && end != remaining.size()) {
                     return false;
                 }
-                const auto parsed = parse_negotiation_quality(http_trim_ows(remaining.substr(0, end)), candidates ? http_field_list_role::recipient : http_field_list_role::sender);
+                const auto parsed = parse_negotiation_quality(http_trim_ows(remaining.substr(0, end)), field_role);
                 remaining.remove_prefix(end);
                 if (!parsed && !candidates) {
                     return false;
@@ -246,7 +247,8 @@ struct http_media_type_parameters final {
             head = static_cast<std::uint8_t>(index + 1);
             ++size_;
             return !candidates || candidates->constrain(name, parameter_value);
-        });
+        };
+        return consume_http_parameters(suffix, read_parameter, field_role);
     }
 
     [[nodiscard]] bool contains(std::string_view name, std::string_view value, const http_media_type_parts& parts) const noexcept {

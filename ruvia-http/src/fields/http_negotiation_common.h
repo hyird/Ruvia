@@ -4,6 +4,7 @@
 #include <optional>
 #include <string_view>
 
+#include "fields/http_field_text.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_field_syntax.h"
 
@@ -39,11 +40,15 @@ struct offer_selection final {
     if (suffix.empty()) {
         return 1000;
     }
-    const auto weight = http_trim_ows(suffix.substr(1));
-    if (weight.size() < 3 || http_ascii_to_lower(static_cast<unsigned char>(weight[0])) != 'q' || weight[1] != '=') {
+    auto weight = http_trim_ows(suffix.substr(1));
+    if (weight.empty() || http_ascii_to_lower(static_cast<unsigned char>(weight.front())) != 'q') {
         return std::nullopt;
     }
-    return parse_negotiation_quality(weight.substr(2), role);
+    weight.remove_prefix(1);
+    if (!consume_parameter_equals(weight, role == http_field_list_role::recipient)) {
+        return std::nullopt;
+    }
+    return parse_negotiation_quality(weight, role);
 }
 
 [[nodiscard]] inline int http_weight_parameter(std::string_view suffix) noexcept {

@@ -1304,6 +1304,17 @@ TEST(Ruvia, http_quoted_string_and_field_visitors) {
 
 // --- Content negotiation (Accept-Encoding, Accept, Accept-Language, Accept-Charset) ---
 
+TEST(Ruvia, negotiation_tolerates_spacing_only_around_received_weight_equals) {
+    EXPECT_EQ(media_quality({"text/plain; q = 0, */*"}, "text/plain"), 0);
+    EXPECT_EQ(media_quality({"text/plain;Q\t= .5;format=flowed"}, "text/plain;format=flowed"), 500);
+    EXPECT_EQ(media_quality({"text/plain;format =flowed;q=1"}, "text/plain;format=flowed"), 0);
+    EXPECT_EQ(token_quality({"utf-8;q =\t0.125"}, "utf-8", http_accept_token_match_mode::exact), 125);
+    EXPECT_FALSE(http_accepts_encoding("gzip;q = 0, *", "gzip"));
+    EXPECT_FALSE(http_accepts_encoding("gzip;q = 0. 5", "gzip"));
+    EXPECT_FALSE(is_valid_http_request_application_field("Accept", "text/plain;q =0"));
+    EXPECT_FALSE(is_valid_http_response_field("Accept-Encoding", "gzip;q= 1"));
+}
+
 TEST(Ruvia, negotiation_accepts_only_exact_thousandths_with_extra_decimal_places_on_receipt) {
     EXPECT_EQ(media_quality({"text/plain;q=0.125000"}, "text/plain"), 125);
     EXPECT_EQ(token_quality({"en;Q=.5000"}, "en-US", http_accept_token_match_mode::language_prefix), 500);
@@ -1580,7 +1591,7 @@ TEST(Ruvia, http_accept_language_and_charset_token_negotiation) {
     EXPECT_TRUE(token_quality({"de-DE;q=1"}, "de-DE-1996", exact) == 0 && token_quality({"de-DE;q=1", "*;q=0.8"}, "de-DE-1996", exact) == 800 && token_quality({"de-DE;q=1", "*;q=0.8", "DE-de-1996;q=0.2"}, "de-DE-1996", exact) == 200);
     for (const auto mode : {exact, lang}) {
         const std::string_view off = mode == exact ? "en" : "en-US";
-        for (const auto& [field, exp_q] : std::array<std::pair<std::string_view, int>, 19>{{{"en", 1000}, {"EN \t; \tQ=0.5", 500}, {"en;q=0", 0}, {"en;q=0.999", 999}, {"en;level=1", 0}, {"en;q=0.5;level=1", 0}, {"en;level=1;q=0.5", 0}, {"en;q=\"0.5\"", 0}, {"en;q=0.8;q=0.6", 0}, {"en;q =1", 0}, {"en;q= 1", 0}, {"en;q=0.1234", 0}, {"*;level=1", 0}, {"*;q=0.5;level=1", 0}, {"en;", 0}, {"en;;q=0.5", 0}, {"en;q=0.5;", 0}, {"*;;", 0}, {"*;q=0.4", 400}}}) {
+        for (const auto& [field, exp_q] : std::array<std::pair<std::string_view, int>, 19>{{{"en", 1000}, {"EN \t; \tQ=0.5", 500}, {"en;q=0", 0}, {"en;q=0.999", 999}, {"en;level=1", 0}, {"en;q=0.5;level=1", 0}, {"en;level=1;q=0.5", 0}, {"en;q=\"0.5\"", 0}, {"en;q=0.8;q=0.6", 0}, {"en;q =1", 1000}, {"en;q= 1", 1000}, {"en;q=0.1234", 0}, {"*;level=1", 0}, {"*;q=0.5;level=1", 0}, {"en;", 0}, {"en;;q=0.5", 0}, {"en;q=0.5;", 0}, {"*;;", 0}, {"*;q=0.4", 400}}}) {
             EXPECT_EQ(token_quality({field}, off, mode), exp_q) << field;
         }
         EXPECT_TRUE(token_quality({"en;q=0.6", "en;level=1"}, off, mode) == 600 && token_quality({"en;level=1", "en;q=0.6"}, off, mode) == 600);

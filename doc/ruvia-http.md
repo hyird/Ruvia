@@ -6887,7 +6887,9 @@ struct http_media_range final {
 
 #### 9.7.2 `Accept` 匹配
 
-本地生成 `Accept` 时，权重 `q` 必须放在对应媒体范围的最后。接收时允许 `q` 出现在其他参数之前，后续参数仍参与媒体类型匹配（[RFC 9110 勘误 7138](https://www.rfc-editor.org/errata/eid7138)）。
+本地生成 `Accept` 时，权重 `q` 必须放在对应媒体范围的最后。接收时允许 `q` 出现在其他参数之前，后续参数仍参与媒体类型匹配（[RFC 9110 §12.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1)）。具体匹配优先于通配项，包括权重为零的排除项（[勘误 7138](https://www.rfc-editor.org/errata/eid7138)）。
+
+接收协商时仅对权重参数兼容等号两侧的空格和水平制表符，例如 `text/plain; q = 0, */*` 仍排除 `text/plain`。生成时必须写成 `q=0`；普通媒体参数不放宽。
 
 接收端协商 `Accept`、`Accept-Encoding`、`Accept-Language` 和 `Accept-Charset` 时，允许省略小数点前的零（如 `q=.5`），也接受第三位小数后全为零的权重（如 `q=0.125000`）。不截断或舍入 `q=0.1251`。生成字段和单项语法校验仍要求小数点前有整数、小数最多三位（[RFC 9110 §12.4.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.4.2)）。
 

@@ -47,18 +47,19 @@ struct http_field_name_member final {
     bool has_more_{false};
 };
 
+inline void skip_http_ows(std::string_view& input) noexcept {
+    while (!input.empty() && is_http_ows_char(input.front())) {
+        input.remove_prefix(1);
+    }
+}
+
 // An engaged empty name denotes an empty member; nullopt denotes bad syntax.
 // Leave the empty member after a trailing comma for the next call.
 [[nodiscard]] inline http_field_name_member read_http_field_name_member(std::string_view& remaining) noexcept {
-    const auto skip_ows = [&remaining]() noexcept {
-        while (!remaining.empty() && is_http_ows_char(remaining.front())) {
-            remaining.remove_prefix(1);
-        }
-    };
-    skip_ows();
+    skip_http_ows(remaining);
     const auto name = remaining.substr(0, http_token_prefix_size(remaining));
     remaining.remove_prefix(name.size());
-    skip_ows();
+    skip_http_ows(remaining);
     if (remaining.empty()) {
         return {name, false};
     }
@@ -538,35 +539,42 @@ template <typename visitor_type>
     return visitor(http_trim_quoted_field_value(value));
 }
 
+[[nodiscard]] inline bool consume_parameter_equals(std::string_view& input, bool allow_ows) noexcept {
+    if (allow_ows) {
+        skip_http_ows(input);
+    }
+    if (!input.starts_with('=')) {
+        return false;
+    }
+    input.remove_prefix(1);
+    if (allow_ows) {
+        skip_http_ows(input);
+    }
+    return !input.empty() && input.front() != ';' && !is_http_ows_char(input.front());
+}
+
 // The field-specific reader consumes one value after '='. This lets a
 // boundary decode quoted-pairs in the same pass and Accept interpret q.
 template <typename reader_type>
-[[nodiscard]] inline bool consume_http_parameters(std::string_view suffix, reader_type&& read_value) noexcept {
-    const auto skip_ows = [&suffix]() noexcept {
-        while (!suffix.empty() && is_http_ows_char(suffix.front())) {
-            suffix.remove_prefix(1);
-        }
-    };
-    skip_ows();
+[[nodiscard]] inline bool consume_http_parameters(std::string_view suffix, reader_type&& read_value, http_field_list_role role = http_field_list_role::sender) noexcept {
+    skip_http_ows(suffix);
     while (!suffix.empty()) {
         if (suffix.front() != ';') {
             return false;
         }
         suffix.remove_prefix(1);
-        skip_ows();
+        skip_http_ows(suffix);
         if (suffix.empty() || suffix.front() == ';') {
             continue;
         }
-        const auto size = http_token_prefix_size(suffix);
-        if (size == 0 || size == suffix.size() || suffix[size] != '=') {
+        const auto name = suffix.substr(0, http_token_prefix_size(suffix));
+        suffix.remove_prefix(name.size());
+        // Ordinary media parameters must remain contiguous name=value slices.
+        const bool weight = role == http_field_list_role::recipient && http_ascii_equals_ignore_case(name, "q");
+        if (name.empty() || !consume_parameter_equals(suffix, weight) || !read_value(name, suffix)) {
             return false;
         }
-        const auto name = suffix.substr(0, size);
-        suffix.remove_prefix(size + 1);
-        if (suffix.empty() || suffix.front() == ';' || is_http_ows_char(suffix.front()) || !read_value(name, suffix)) {
-            return false;
-        }
-        skip_ows();
+        skip_http_ows(suffix);
     }
     return true;
 }
