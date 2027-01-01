@@ -1214,6 +1214,24 @@ TEST(Ruvia, message_content_types_require_parameters_only_for_representations) {
     EXPECT_TRUE(is_valid_http_response_field("Accept-Patch", "message/partial, message/external-body"));
 }
 
+TEST(Ruvia, external_body_permission_and_transfer_mode_depend_on_access_type) {
+    for (const auto parameters : {
+             "ftp;mode=binary", "anon-ftp;mode=TENEX", "ftp;mode=local", "ftp;mode=local8x", "ftp;mode=octet",
+             "tftp;mode=image", "tftp;mode=\"\"", "x-custom;permission=write", "ftp;permission=\"\""
+         }) {
+        const auto value = std::string("message/external-body;site=example.org;name=x;access-type=") + parameters;
+        EXPECT_FALSE(is_valid_http_request_application_field("Content-Type", value)) << value;
+        EXPECT_FALSE(is_valid_http_response_field("Content-Type", value)) << value;
+    }
+    for (const auto parameters : {
+             R"(ftp;permission="Read\-Write";mode="Lo\cal8")", "anon-ftp;mode=ebcdic", "ftp;mode=ASCII",
+             "tftp;mode=NetASCII", "tftp;mode=octet", "tftp;mode=MAIL", "x-custom;mode=custom;permission=read"
+         }) {
+        const auto value = std::string("message/external-body;site=example.org;name=x;access-type=") + parameters;
+        EXPECT_TRUE(is_valid_http_content_type_field_value(value)) << value;
+    }
+}
+
 TEST(Ruvia, external_body_requires_the_locator_for_its_access_type) {
     for (const auto value : {"message/external-body;access-type=ftp;name=x", "message/external-body;access-type=anon-ftp;site=example.org", R"(message/external-body;access-type="T\FTP";site="";name=x)", "message/external-body;access-type=local-file", "message/external-body;access-type=mail-server;subject=x", "message/external-body;access-type=url"}) {
         EXPECT_FALSE(is_valid_http_request_application_field("Content-Type", value)) << value;

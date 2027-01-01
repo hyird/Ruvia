@@ -5,6 +5,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <optional>
 #include <span>
 #include <string>
@@ -217,6 +218,21 @@ struct message_parameter final {
             }
             return -1;
         }
+
+        [[nodiscard]] bool consume_lowercase(std::string_view prefix) noexcept {
+            for (const char ch : prefix) {
+                const auto byte = next();
+                if (byte < 0 || http_ascii_to_lower(static_cast<unsigned char>(byte)) != ch) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        [[nodiscard]] bool equals_lowercase(std::string_view value) const noexcept {
+            auto input = *this;
+            return input.consume_lowercase(value) && input.next() == -1;
+        }
     };
 
     [[nodiscard]] cursor begin_value() const noexcept {
@@ -295,59 +311,81 @@ struct fragment_number final {
     return {value.data(), value.size(), false};
 }
 
-// RFC 2046 §§5.2.3.2–5 and RFC 2017 §3. Unknown access types are extensible.
-[[nodiscard]] external_body_requirements external_body_parameters(message_parameter::cursor access) noexcept {
-    const auto is = [access](std::string_view name) noexcept {
-        auto input = access;
-        for (const char ch : name) {
-            const auto byte = input.next();
-            if (byte < 0 || http_ascii_to_lower(static_cast<unsigned char>(byte)) != ch) {
-                return false;
+[[nodiscard]] bool valid_ftp_mode(message_parameter::cursor mode) noexcept {
+    if (mode.equals_lowercase("ascii") || mode.equals_lowercase("ebcdic") || mode.equals_lowercase("image")) {
+        return true;
+    }
+    if (!mode.consume_lowercase("local")) {
+        return false;
+    }
+    // LOCALn is a decimal spelling, not a machine-sized integer.
+    int ch = mode.next();
+    do {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        ch = mode.next();
+    } while (ch != -1);
+    return true;
+}
+
+// RFC 2046 §§5.2.3.1–5 and RFC 2017 §3. Only FTP and TFTP define MODE here.
+[[nodiscard]] std::optional<external_body_requirements> external_body_parameters(message_parameter::cursor access, message_parameter::cursor permission, message_parameter::cursor mode) noexcept {
+    if (!permission.rest_.empty() && !permission.equals_lowercase("read") && !permission.equals_lowercase("read-write")) {
+        return std::nullopt;
+    }
+    const bool tftp = access.equals_lowercase("tftp");
+    if (tftp || access.equals_lowercase("ftp") || access.equals_lowercase("anon-ftp")) {
+        if (!mode.rest_.empty()) {
+            const bool valid = tftp ? mode.equals_lowercase("netascii") || mode.equals_lowercase("octet") || mode.equals_lowercase("mail") : valid_ftp_mode(mode);
+            if (!valid) {
+                return std::nullopt;
             }
         }
-        return input.next() == -1;
-    };
-    if (is("ftp") || is("anon-ftp") || is("tftp")) {
-        return {"name", "site"};
+        return external_body_requirements{"name", "site"};
     }
-    if (is("local-file")) {
-        return {"name"};
+    if (access.equals_lowercase("local-file")) {
+        return external_body_requirements{"name"};
     }
-    if (is("mail-server")) {
-        return {"server"};
+    if (access.equals_lowercase("mail-server")) {
+        return external_body_requirements{"server"};
     }
-    if (is("url")) {
-        return {"url"};
+    if (access.equals_lowercase("url")) {
+        return external_body_requirements{"url"};
     }
-    return {};
+    return external_body_requirements{};
 }
 
 [[nodiscard]] bool valid_message_parameters(std::string_view input, bool partial) noexcept {
-    message_parameter required, first, second;
-    const auto collect = [&](std::string_view main, std::string_view a, std::string_view b) noexcept {
-        return http_visit_mime_parameters(input, [&](std::string_view key, std::string_view& remaining) noexcept {
+    const auto collect = [input](std::initializer_list<std::pair<std::string_view, message_parameter&>> fields) noexcept {
+        return http_visit_mime_parameters(input, [fields](std::string_view key, std::string_view& remaining) noexcept {
             const auto name = key.substr(0, key.find('*'));
-            if (!main.empty() && http_ascii_equals_ignore_case(name, main)) {
-                return required.consume(key, name.size(), remaining);
-            }
-            if (!a.empty() && http_ascii_equals_ignore_case(name, a)) {
-                return first.consume(key, name.size(), remaining);
-            }
-            if (!b.empty() && http_ascii_equals_ignore_case(name, b)) {
-                return second.consume(key, name.size(), remaining);
+            for (const auto& [field, value] : fields) {
+                if (http_ascii_equals_ignore_case(name, field)) {
+                    return value.consume(key, name.size(), remaining);
+                }
             }
             return consume_mime_parameter_value(key, remaining).has_value();
         });
     };
     if (partial) {
-        return collect("id", "number", "total") && required.complete() && !first.has_gap() && !second.has_gap() && valid_fragment_numbers(first.begin_value(), second.begin_value());
+        message_parameter id, number, total;
+        return collect({{"id", id}, {"number", number}, {"total", total}}) && id.complete() && !number.has_gap() && !total.has_gap() && valid_fragment_numbers(number.begin_value(), total.begin_value());
     }
     // Access-Type can follow its dependent parameters or span MIME sections.
-    if (!collect("access-type", {}, {}) || !required.complete()) {
-        return false;
+    std::optional<external_body_requirements> keys;
+    {
+        message_parameter access, permission, mode;
+        if (!collect({{"access-type", access}, {"permission", permission}, {"mode", mode}}) || !access.complete() || permission.has_gap() || mode.has_gap()) {
+            return false;
+        }
+        keys = external_body_parameters(access.begin_value(), permission.begin_value(), mode.begin_value());
     }
-    const auto keys = external_body_parameters(required.begin_value());
-    return keys.primary_.empty() || (collect({}, keys.primary_, keys.secondary_) && first.complete() && (keys.secondary_.empty() || second.complete()));
+    if (!keys || keys->primary_.empty()) {
+        return keys.has_value();
+    }
+    message_parameter first, second;
+    return collect({{keys->primary_, first}, {keys->secondary_, second}}) && first.complete() && (keys->secondary_.empty() || second.complete());
 }
 
 [[nodiscard]] bool valid_parameter_media_type(message_parameter::cursor input, std::string_view key) noexcept {
@@ -448,9 +486,11 @@ struct fragment_number final {
 
 }  // namespace
 
-external_body_requirements http_external_body_requirements(std::string_view access_type) noexcept {
-    const auto section = http_parameter_section(access_type);
-    return external_body_parameters({std::span(&section, 1)});
+std::optional<external_body_requirements> http_external_body_requirements(std::string_view access_type, std::string_view permission, std::string_view mode) noexcept {
+    const auto access = http_parameter_section(access_type);
+    const auto rights = http_parameter_section(permission);
+    const auto transfer = http_parameter_section(mode);
+    return external_body_parameters({std::span(&access, 1)}, {std::span(&rights, permission.empty() ? 0U : 1U)}, {std::span(&transfer, mode.empty() ? 0U : 1U)});
 }
 
 bool valid_http_fragment_numbers(std::string_view number, std::string_view total) noexcept {

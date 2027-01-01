@@ -1024,8 +1024,8 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
     if (!nonempty(access)) {
         return false;
     }
-    const auto keys = http_external_body_requirements(access);
-    return (keys.primary_.empty() || nonempty(value_for(keys.primary_))) && (keys.secondary_.empty() || nonempty(value_for(keys.secondary_)));
+    const auto keys = http_external_body_requirements(access, value_for("permission"), value_for("mode"));
+    return keys && (keys->primary_.empty() || nonempty(value_for(keys->primary_))) && (keys->secondary_.empty() || nonempty(value_for(keys->secondary_)));
 }
 
 // RFC 10008 §3: the SF item contains only the media range; its
