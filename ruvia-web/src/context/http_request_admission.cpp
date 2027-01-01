@@ -306,7 +306,7 @@ http_request_admission http_response_tail::admit(const http_request_admission_in
         if (request_stream) {
             // Unlike a registered CONNECT route, the callback can also
             // accept an HTTP/1 Upgrade; its protocol is carried in headers.
-            const auto connect_kind = classify_connect_tunnel(request.protocol());
+            const auto connect_kind = classify_connect_tunnel(http_canonical_extended_connect_protocol(request.protocol()));
             if (connect_kind == tunnel_request_kind::connect_udp || is_http_connect_udp_upgrade_request(request)) {
                 admission.tunnel_kind_ = tunnel_request_kind::connect_udp;
             } else if (request.known_method() != http_known_method::connect) {

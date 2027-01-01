@@ -8,7 +8,6 @@
 #include <span>
 #include <string>
 #include <string_view>
-#include <variant>
 
 #include "fields/http_sf_parser.h"
 #include "ruvia/http2_frame.h"
@@ -20,20 +19,13 @@ namespace {
 constexpr std::size_t max_priority_text_bytes = std::string_view("u=0, i=?0").size();
 constexpr std::size_t http2_priority_target_bytes = 4;
 
-tl::expected<void, http_priority_error> parse_priority_members(detail::http_sf_parser parser, http_priority_fields& fields_value) noexcept {
+tl::expected<http_priority_fields, http_priority_error> parse_priority_members(detail::http_sf_parser parser) noexcept {
+    http_priority_fields fields_value;
     parser.spaces();
     while (!parser.empty()) {
         const auto key = parser.key();
-        if (key.empty()) {
-            return tl::unexpected(http_priority_error::invalid_syntax);
-        }
-        auto item = detail::http_sf_value::make_boolean(true);
-        if (parser.consume('=')) {
-            item = {};
-            if (!parser.member(item, false)) {
-                return tl::unexpected(http_priority_error::invalid_syntax);
-            }
-        } else if (!parser.parameters()) {
+        detail::http_sf_value item;
+        if (key.empty() || !parser.dictionary_value(item)) {
             return tl::unexpected(http_priority_error::invalid_syntax);
         }
         if (key == "u") {
@@ -43,35 +35,16 @@ tl::expected<void, http_priority_error> parse_priority_members(detail::http_sf_p
         if (key == "i") {
             fields_value.incremental_ = item.boolean();
         }
-        parser.ows();
-        if (parser.empty()) {
-            break;
-        }
-        if (!parser.consume(',')) {
-            return tl::unexpected(http_priority_error::invalid_syntax);
-        }
-        parser.ows();
-        if (parser.empty()) {
-            return tl::unexpected(http_priority_error::invalid_syntax);
-        }
     }
-    return {};
+    return fields_value;
 }
 }  // namespace
 
 tl::expected<http_priority_fields, http_priority_error> parse_http_priority(std::string_view value) noexcept {
-    http_priority_fields fields;
-    if (auto parsed_value = parse_priority_members(detail::http_sf_parser{value}, fields); !parsed_value) {
-        return tl::unexpected(parsed_value.error());
-    }
-    return fields;
+    return parse_priority_members(detail::http_sf_parser{value});
 }
 tl::expected<http_priority_fields, http_priority_error> parse_http_priority(const http_header_range_view& headers) noexcept {
-    http_priority_fields fields;
-    if (auto parsed_value = parse_priority_members(detail::http_sf_parser{headers, "priority"}, fields); !parsed_value) {
-        return tl::unexpected(parsed_value.error());
-    }
-    return fields;
+    return parse_priority_members(detail::http_sf_parser{headers, "priority"});
 }
 namespace {
 

@@ -160,20 +160,6 @@ void http1_server_request_parser::reset() noexcept {
     state_ = codec_state::active;
 }
 
-http1_server_request_parse_result http1_server_request_parser::fail(http_parse_error error) noexcept {
-    // A rejected head leaves the message boundary unknown and its content
-    // unconsumed, so the connection cannot be reused (RFC 9112 sections 6.1
-    // and 6.3). The request version may already have been accepted when a
-    // later target/framing semantic check fails; preserve it so an HTTP/1.0
-    // error response is not silently upgraded to HTTP/1.1.
-    const auto connection_plan = connection_plan_.require_close();
-    http_request_access::reset(request_);
-    request_clean_ = true;
-    connection_plan_ = connection_plan;
-    state_ = codec_state::failed;
-    return http1_server_request_parse_result(0, http1_server_request_parse_failure(error));
-}
-
 http1_server_request_parse_result http1_server_request_parser::parse(borrowed_text buffer_text) & {
     const auto buffer = buffer_text.view();
     if (state_ != codec_state::active) {
@@ -185,6 +171,20 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
         reset();
     }
     const auto prefix = buffer.substr(0, max_http_header_bytes);
+    const auto fail = [this, prefix](http_parse_error error) noexcept {
+        // Even an error response to HEAD ends at the empty line (RFC 9112
+        // section 6.3). The target can exceed the cap before the line ends,
+        // so recognize the exact method and SP without borrowing the input.
+        http_request_access::reset(request_);
+        if (prefix.substr(leading_bytes_).starts_with("HEAD ")) {
+            http_request_access::set_method(request_, "HEAD", http_known_method::head);
+        }
+        http_request_access::set_protocol_version(request_, connection_plan_.protocol_version());
+        request_clean_ = false;
+        connection_plan_ = plan_http1_request_connection(connection_plan_.protocol_version(), {.close_ = true}, request_.known_method());
+        state_ = codec_state::failed;
+        return http1_server_request_parse_result(0, http1_server_request_parse_failure(error));
+    };
     if (request_line_end_ == 0) {
         if (const auto error = detail::scan_request_line(prefix, leading_bytes_, scanned_bytes_, request_line_end_, method_bytes_, line_version_)) {
             return fail(*error);
@@ -247,8 +247,7 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
     if (!framing) {
         return fail(framing.error());
     }
-    // A rejected head keeps only the version and mandatory close established
-    // at the request line; publish the method together with a complete request.
+    // Only a complete head can authorize reuse or a CONNECT handoff.
     connection_plan_ = plan_http1_request_connection(protocol_version, {.close_ = block.connection_options_.close(), .keep_alive_ = block.connection_options_.keep_alive()}, known_method);
     body_plan_ = http1_request_body_plan(framing->framing_, framing->expectations_);
     state_ = codec_state::finished;

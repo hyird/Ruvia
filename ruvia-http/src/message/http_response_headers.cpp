@@ -1526,7 +1526,7 @@ bool http_connection_option_conflicts_with_managed_field(std::string_view option
             // Routing, integrity and origin authentication fields are not
             // connection options (RFC 9110 §§7.6.1, 7.6.3, 11.6; RFC 9530 §§2–4).
             if (http_ascii_equals_ignore_case(option, "X-Forwarded-Host") || http_ascii_equals_ignore_case(option, "WWW-Authenticate") ||
-                http_digest_field(option) != http_digest_scope::none || is_header_only_end_to_end_extension(option)) {
+                http_digest_field(option) != http_digest_scope::none) {
                 return true;
             }
             break;
@@ -1552,6 +1552,12 @@ bool http_connection_option_conflicts_with_managed_field(std::string_view option
         case http_field_kind::accept_patch:
         case http_field_kind::accept_query:
         case http_field_kind::cache_control:
+        case http_field_kind::cdn_cache_control:
+        case http_field_kind::content_digest:
+        case http_field_kind::priority:
+        case http_field_kind::repr_digest:
+        case http_field_kind::want_content_digest:
+        case http_field_kind::want_repr_digest:
         case http_field_kind::date:
         case http_field_kind::max_forwards:
         case http_field_kind::access_control_request_headers:

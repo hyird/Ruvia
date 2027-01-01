@@ -172,7 +172,7 @@ public:
 private:
     friend struct http_request_access;
     static constexpr std::size_t inline_capacity = 16;
-    static constexpr std::size_t known_slots = 50;
+    static constexpr std::size_t known_slots = 56;
     static_assert(max_http_header_fields - 1 <= (std::numeric_limits<std::uint8_t>::max)());
 
     struct inline_fields final {
@@ -208,12 +208,17 @@ private:
 
 }  // namespace detail
 
-// RFC 9110 section 7.8 matches protocol names case-insensitively, while RFC
-// 8441 section 4 and RFC 9220 section 3 register the lowercase "websocket"
-// :protocol token. Any spelling of websocket maps to that token; other
-// protocols are returned as is, borrowing `protocol`.
+// RFC 9110 §16.7: match registered protocol names case-insensitively and
+// send the preferred spelling. Unknown names still borrow the original text.
 [[nodiscard]] constexpr std::string_view http_canonical_extended_connect_protocol(borrowed_text protocol RUVIA_LIFETIMEBOUND) noexcept {
-    return http_ascii_equals_ignore_case(protocol.view(), "websocket") ? std::string_view("websocket") : protocol.view();
+    const auto name = protocol.view();
+    if (http_ascii_equals_ignore_case(name, "websocket")) {
+        return "websocket";
+    }
+    if (http_ascii_equals_ignore_case(name, "connect-udp")) {
+        return "connect-udp";
+    }
+    return http_ascii_equals_ignore_case(name, "connect-ip") ? std::string_view("connect-ip") : name;
 }
 
 class http_request final {

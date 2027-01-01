@@ -14,6 +14,7 @@
 #include <vector>
 
 #include <gtest/gtest.h>
+#include <tl/expected.hpp>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
@@ -305,6 +306,20 @@ TEST(RuviaHttpPrimitives, http_framing_syntax_connect_and_alt_svc_primitives) {
     const auto cleared = ruvia::parse_http_alt_svc(R"(h3=":443", clear)"), wrong_case = ruvia::parse_http_alt_svc("CLEAR");
     const auto multi = ruvia::parse_http_alt_svc(std::array{ruvia::http_header_view{"Alt-Svc", R"(h3=":443"; ma=3600)"}, ruvia::http_header_view{"alt-svc", "clear"}});
     EXPECT_TRUE(cleared.present_ && cleared.clear_ && cleared.entries_.empty() && wrong_case.present_ && !wrong_case.clear_ && wrong_case.entries_.empty() && multi.present_ && multi.clear_ && multi.entries_.empty());
+}
+
+TEST(RuviaHttpPrimitives, advertisements_require_ascii_origins_and_skip_only_invalid_entries) {
+    constexpr std::array<std::string_view, 1> invalid{"https://a{b}.test"};
+    const auto error = ruvia::http_connection_advertisement_error::invalid_origin;
+    EXPECT_EQ(ruvia::http_origin_payload_size(invalid, 64), tl::unexpected(error));
+    EXPECT_EQ(ruvia::http2_alternative_service_payload_size(0, invalid.front(), "clear", 64), tl::unexpected(error));
+
+    constexpr char wire[] = "\0\x11https://a{b}.test\0\x0ehttps://b.test";
+    const auto bytes = ruvia::as_bytes(std::string_view(wire, sizeof(wire) - 1));
+    const auto origins = ruvia::decode_http_origin_advertisement(bytes);
+    ASSERT_TRUE(origins);
+    EXPECT_EQ(origins->origins_, std::vector<std::string>{"https://b.test"});
+    EXPECT_EQ(ruvia::decode_http2_alternative_service(0, bytes), tl::unexpected(error));
 }
 
 TEST(RuviaHttpPrimitives, alt_svc_decodes_quoted_host_and_port_before_validation) {

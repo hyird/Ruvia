@@ -11,8 +11,8 @@
 #include "fields/http_field_text.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http2_frame.h"
-#include "ruvia/http_authority.h"
 #include "ruvia/http_field_syntax.h"
+#include "uri/http_uri_syntax.h"
 
 namespace ruvia {
 
@@ -44,7 +44,7 @@ tl::expected<http_origin_advertisement, http_connection_advertisement_error> dec
             return tl::unexpected(http_connection_advertisement_error::malformed_payload);
         }
         const std::string_view origin = as_chars(payload_value.first(size));
-        if (is_valid_http_serialized_origin(origin)) {
+        if (detail::is_valid_ascii_origin(origin)) {
             detail::reserve_geometric(result.origins_, result.origins_.size() + 1);
             result.origins_.emplace_back(origin);
         }
@@ -57,7 +57,7 @@ tl::expected<http_origin_advertisement, http_connection_advertisement_error> dec
 tl::expected<std::size_t, http_connection_advertisement_error> http_origin_payload_size(argument_list<std::string_view> origins, std::size_t max_payload_bytes) noexcept {
     std::size_t remaining = max_payload_bytes;
     for (const auto origin : origins) {
-        if (!is_valid_http_serialized_origin(origin)) {
+        if (!detail::is_valid_ascii_origin(origin)) {
             return tl::unexpected(http_connection_advertisement_error::invalid_origin);
         }
         if (!detail::reserve_http_prefixed_origin(remaining, origin)) {
@@ -103,7 +103,7 @@ tl::expected<http_alternative_service_advertisement, http_connection_advertiseme
         return tl::unexpected(http_connection_advertisement_error::invalid_stream);
     }
     const std::string_view origin = as_chars(payload_value.first(size));
-    if (!origin.empty() && !is_valid_http_serialized_origin(origin)) {
+    if (!origin.empty() && !detail::is_valid_ascii_origin(origin)) {
         return tl::unexpected(http_connection_advertisement_error::invalid_origin);
     }
     const std::string_view value = as_chars(payload_value.subspan(size));
@@ -121,7 +121,7 @@ tl::expected<std::size_t, http_connection_advertisement_error> http2_alternative
     if (!detail::is_valid_alternative_service_stream(stream_id, !origin.empty())) {
         return tl::unexpected(http_connection_advertisement_error::invalid_stream);
     }
-    if (!origin.empty() && !is_valid_http_serialized_origin(origin)) {
+    if (!origin.empty() && !detail::is_valid_ascii_origin(origin)) {
         return tl::unexpected(http_connection_advertisement_error::invalid_origin);
     }
     if (!is_valid_http_header_value(field_value) || !detail::is_valid_generated_alt_svc(field_value)) {

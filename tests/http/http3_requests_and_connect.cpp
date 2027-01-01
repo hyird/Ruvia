@@ -299,6 +299,19 @@ TEST(Ruvia, http3_masque_requires_a_path_component_before_the_query) {
     EXPECT_EQ(head->path(), "/?target=*");
 }
 
+TEST(Ruvia, http3_masque_protocol_matching_preserves_capsule_restrictions_across_case) {
+    for (const std::string_view protocol : {"Connect-Udp", "CONNECT-IP"}) {
+        http3_peers peers({.enable_connect_protocol_ = true});
+        ASSERT_TRUE(peers.exchange_settings());
+        const auto fields = std::to_array<http3_wire_field>({{":method", "CONNECT"}, {":protocol", protocol}, {":scheme", "https"}, {":authority", "proxy.test"}, {":path", "/tunnel"}, {"content-length", "0"}});
+        EXPECT_TRUE(rejected(receive_request(peers, fields, false), peers.server_));
+        const auto accepted = receive_request(peers, std::span(fields).first(5), false, 4);
+        ASSERT_TRUE(accepted.head_);
+        EXPECT_EQ(accepted.head_->protocol(), protocol);
+        EXPECT_EQ(accepted.head_->connect_protocol(), protocol == "Connect-Udp" ? "connect-udp" : "connect-ip");
+    }
+}
+
 TEST(Ruvia, http3_capsule_tunnels_reject_content_fields_and_incompatible_success_codes) {
     http3_peers peers({.enable_connect_protocol_ = true});
     ASSERT_TRUE(peers.exchange_settings());

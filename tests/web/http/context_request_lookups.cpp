@@ -26,6 +26,7 @@
 #include "ruvia/context.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_priority.h"
 #include "ruvia/http_representation.h"
 #include "ruvia/http_response.h"
 #include "ruvia/middleware.h"
@@ -483,6 +484,12 @@ TEST(Ruvia, context_response_builders_headers_overrides_and_owned_fields) {
         EXPECT_THROW((void)ruvia::response::body("rej", {.headers_ = bad_conn}), std::invalid_argument);
         const auto ok_r = ruvia::response::body("ok");
         EXPECT_FALSE(ok_r.header("Connection").has_value());
+
+        const std::array prior{http_header_view{"Priority", "u=1"}};
+        const auto cleared = ruvia::response::text("ok", {.headers_ = prior, .priority_ = ruvia::http_priority_fields{}});
+        EXPECT_FALSE(cleared.header("Priority").has_value());
+        const auto incremental = ruvia::response::text("ok", {.headers_ = prior, .priority_ = ruvia::http_priority_fields{.incremental_ = false}});
+        EXPECT_EQ(incremental.header("Priority"), "i=?0");
 
         const auto plain = ruvia::response::text("plain");
         EXPECT_TRUE(plain.header("Content-Type") == "text/plain; charset=UTF-8" && plain.header("X-Content-Type-Options") == "nosniff");

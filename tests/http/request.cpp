@@ -263,7 +263,7 @@ TEST(Ruvia, early_data_and_end_to_end_controls_are_header_only) {
     EXPECT_FALSE(is_valid_http_response_field("EARLY-DATA", "1"));
     http_response response;
     EXPECT_THROW(response.header("Early-Data", "1"), std::invalid_argument);
-    for (const auto field : {http_header_view{"early-data", "1"}, {"Priority", "u=2"}, {"Want-Content-Digest", "sha-256=1"}, {"want-repr-digest", "sha-512=10"}, {"Accept-Patch", "text/patch"}, {"accept-query", "application/sql"}}) {
+    for (const auto field : {http_header_view{"early-data", "1"}, {"Priority", "u=2"}, {"CDN-Cache-Control", "public"}, {"Want-Content-Digest", "sha-256=1"}, {"want-repr-digest", "sha-512=10"}, {"Accept-Patch", "text/patch"}, {"accept-query", "application/sql"}}) {
         SCOPED_TRACE(field.name());
         http_request_trailers request;
         EXPECT_EQ(request.append(field.name(), field.value()), http_request_trailer_status::forbidden_field);
@@ -722,6 +722,15 @@ TEST(Ruvia, http_header_and_outbound_field_validation) {
     }
 }
 
+TEST(Ruvia, origin_field_requires_uri_host_syntax_beyond_whatwg_serialization) {
+    for (const auto origin : {"https://a\"b.test", "https://a`b.test", "https://a{b}.test", "https://a}b.test:8443"}) {
+        EXPECT_TRUE(is_valid_http_serialized_origin(origin)) << origin;
+        EXPECT_FALSE(is_valid_http_request_application_field("Origin", origin)) << origin;
+    }
+    EXPECT_FALSE(is_valid_http_request_application_field("Origin", "https://a.test https://b{c}.test"));
+    EXPECT_TRUE(is_valid_http_request_application_field("Origin", "https://a_b.test http://127.0.0.1 https://[::1]:8443"));
+}
+
 TEST(Ruvia, generated_products_require_a_first_product_and_separated_comments) {
     for (const auto value : {"tool", "tool/1.0 lib/2.1", "tool\t()  name", "tool (outer (nested) \\(a\\) \\\\) lib", "tool (\x80\t\xff)"}) {
         SCOPED_TRACE(value);
@@ -814,10 +823,52 @@ TEST(Ruvia, generated_capsule_indications_require_a_boolean_item) {
         EXPECT_TRUE(is_valid_http_request_application_field("Capsule-Protocol", value));
         EXPECT_TRUE(is_valid_http_response_field("Capsule-Protocol", value));
     }
-    for (const auto value : {"1", "true", "?2", "?1, ?1", "?0;key="}) {
+    for (const auto value : {"1", "true", "?2", "?1, ?1", "?0;key=", "?1;flag=?1", "?1;bytes=:YQ:"}) {
         EXPECT_FALSE(is_valid_http_request_application_field("capsule-protocol", value));
         EXPECT_FALSE(is_valid_http_response_field("CAPSULE-PROTOCOL", value));
     }
+}
+
+TEST(Ruvia, generated_priority_and_digest_preferences_check_dictionary_member_types) {
+    for (const auto field : {http_header_view{"Priority", "u=0, i"}, {"priority", "u=7;flag, i=?0, ext=(?1 :YQ==:);v=1"}, {"Want-Content-Digest", "sha-256=0, sha-512=10"}, {"want-repr-digest", "custom=5;flag"}}) {
+        SCOPED_TRACE(field.value());
+        EXPECT_TRUE(is_valid_http_request_application_field(field.name(), field.value()));
+        EXPECT_TRUE(is_valid_http_response_field(field.name(), field.value()));
+    }
+    for (const auto field : {http_header_view{"Priority", ""}, {"Priority", "u=-1"}, {"Priority", "u=8"}, {"Priority", "u=1.0"}, {"Priority", "i=1"}, {"Priority", "i=?1"}, {"Priority", "u=2, x=(token;flag=?1)"}, {"Priority", "ext=:YWJ=:"}, {"Priority", "i,"}, {"Want-Content-Digest", "sha-256=-1"}, {"want-content-digest", "sha-256=1.0"}, {"Want-Repr-Digest", "sha-512=11"}, {"want-repr-digest", "custom"}}) {
+        SCOPED_TRACE(field.value());
+        EXPECT_FALSE(is_valid_http_request_application_field(field.name(), field.value()));
+        EXPECT_FALSE(is_valid_http_response_field(field.name(), field.value()));
+    }
+}
+
+TEST(Ruvia, generated_integrity_fields_require_byte_sequences_in_headers_and_trailers) {
+    for (const auto name : {"Content-Digest", "rEpR-DiGeSt"}) {
+        SCOPED_TRACE(name);
+        http_request_trailers trailers;
+        for (const auto value : {"", "SHA-256=:YWJj:", "sha-256", "sha-256=YWJj", "a=(:YWJj:)", "a=:YQ:", "a=:YQ=:", "a=:YR==:", "a=:YWJ=:", "a=:YQ==:, b=1", "a=:YQ==:;x=?1"}) {
+            SCOPED_TRACE(value);
+            EXPECT_FALSE(is_valid_http_request_application_field(name, value));
+            EXPECT_FALSE(is_valid_http_response_field(name, value));
+            EXPECT_EQ(trailers.append(name, value), http_request_trailer_status::invalid_field);
+            const std::array fields{http_header_view{name, value}};
+            EXPECT_TRUE(rejects_response_trailers(fields));
+        }
+        constexpr std::string_view valid = "custom=:YQ==:;v=1, other=:YWI=:, third=:YWJj:";
+        EXPECT_TRUE(is_valid_http_request_application_field(name, valid));
+        EXPECT_TRUE(is_valid_http_response_field(name, valid));
+        ASSERT_EQ(trailers.append(name, valid), http_request_trailer_status::accepted);
+        ASSERT_EQ(trailers.fields().size(), 1U);
+        EXPECT_EQ(trailers.fields()[0].value(), valid);
+        const std::array fields{http_header_view{name, valid}};
+        EXPECT_EQ(validate_http_response_trailers(fields).fields()[0].value(), valid);
+    }
+    const std::array received{http_header_view{"content-digest", "custom=:YQ:"}};
+    http_request_trailers trailers;
+    ASSERT_EQ(trailers.append_received(make_block({received[0]})), http_request_trailer_status::accepted);
+    ASSERT_EQ(trailers.fields().size(), 1U);
+    EXPECT_EQ(trailers.fields()[0].value(), received[0].value());
+    EXPECT_EQ(validate_http_response_trailers(received, http_field_list_role::recipient).fields()[0].value(), received[0].value());
 }
 
 TEST(Ruvia, outbound_negotiation_and_preconditions_validate_single_field_grammar) {

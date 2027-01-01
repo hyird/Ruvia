@@ -26,7 +26,9 @@ enum class http_field_kind : std::uint8_t { other,
     authorization,
     cache_control,
     capsule_protocol,
+    cdn_cache_control,
     connection,
+    content_digest,
     content_encoding,
     content_language,
     content_length,
@@ -45,14 +47,18 @@ enum class http_field_kind : std::uint8_t { other,
     if_unmodified_since,
     max_forwards,
     origin,
+    priority,
     range,
     referer,
+    repr_digest,
     sec_websocket_key,
     sec_websocket_protocol,
     sec_websocket_version,
     transfer_encoding,
     upgrade,
     user_agent,
+    want_content_digest,
+    want_repr_digest,
     forwarded,
     x_forwarded_for,
     x_forwarded_proto,
@@ -112,6 +118,12 @@ inline constexpr std::size_t http_field_kind_count = static_cast<std::uint8_t>(h
         case http_field_kind::access_control_request_headers:
         case http_field_kind::alt_svc:
         case http_field_kind::cache_control:
+        case http_field_kind::cdn_cache_control:
+        case http_field_kind::content_digest:
+        case http_field_kind::priority:
+        case http_field_kind::repr_digest:
+        case http_field_kind::want_content_digest:
+        case http_field_kind::want_repr_digest:
         case http_field_kind::connection:
         case http_field_kind::content_encoding:
         case http_field_kind::content_language:
@@ -188,11 +200,9 @@ inline constexpr std::uint32_t last_response_header_bit = response_header_capsul
     return (bit & singletons) != 0;
 }
 
-// These control fields are end-to-end and have no trailer semantics.
-// Unlike the integrity fields themselves, digest preferences belong in
-// the head (RFC 9110 §§6.5.1, 7.6.1; RFC 9218 §5; RFC 9530 §§2–4).
-[[nodiscard]] inline bool is_header_only_end_to_end_extension(std::string_view name) noexcept {
-    return http_ascii_equals_ignore_case(name, "Priority") || http_ascii_equals_ignore_case(name, "Want-Content-Digest") || http_ascii_equals_ignore_case(name, "Want-Repr-Digest");
+// RFC 9530 §§2–4: only the integrity fields, not preferences, can be trailers.
+[[nodiscard]] constexpr bool is_integrity_field(http_field_kind kind) noexcept {
+    return kind == http_field_kind::content_digest || kind == http_field_kind::repr_digest;
 }
 
 [[nodiscard]] constexpr bool is_request_credential_field(http_field_kind kind) noexcept {

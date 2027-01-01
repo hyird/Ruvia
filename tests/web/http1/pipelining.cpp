@@ -138,6 +138,14 @@ TEST(Ruvia, http1_pipelining_order_burst_interim_error_partial_head_and_isolatio
         }
         EXPECT_EQ(pos, r.size());
     }
+    // A rejected HEAD still ends at the header terminator after the prior GET.
+    {
+        const auto r = ruvia::test::exchange(io, ep, get("/pipelining/item/before") + "HEAD /pipelining/item/invalid HTTP/1.1\r\n\r\n");
+        const auto error = r.find("HTTP/1.1 400 ");
+        ASSERT_NE(error, std::string::npos);
+        EXPECT_LT(r.find("item-before"), error);
+        EXPECT_EQ(r.find("\r\n\r\n", error), r.size() - 4);
+    }
     // 3. Unserializable 500 flushes prior response and aborts subsequent pipelined request cleanly.
     {
         const auto f0 = ruvia::app().stats().connection_failures_;

@@ -14,6 +14,7 @@
 
 #include "fields/http_field_kind.h"
 #include "fields/http_field_validation.h"
+#include "fields/http_sf_parser.h"
 #include "message/http_connection_fields.h"
 #include "message/http_message_access.h"
 #include "ruvia/borrowed_text.h"
@@ -21,7 +22,6 @@
 #include "ruvia/http1_connection_plan.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_authority.h"
-#include "ruvia/http_capsule.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header_views.h"
 #include "ruvia/http_request.h"
@@ -128,7 +128,7 @@ tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(con
             // field were absent; ?0 has the same meaning as absence. Only senders
             // require a single ?1 Capsule-Protocol field.
             if (list_role == http_field_list_role::sender) {
-                const auto value = parse_http_capsule_protocol(field.value());
+                const auto value = detail::http_sf_parser(field.value(), list_role).boolean_item();
                 found.capsule_protocol_ = (found.capsule_protocol_ == capsule_protocol_state::absent && value == std::optional<bool>(true)) ? capsule_protocol_state::valid_true : capsule_protocol_state::invalid;
             }
         } else if (kind == detail::http_field_kind::upgrade) {
@@ -270,7 +270,7 @@ tl::expected<void, http_connect_udp_error> validate_request(http_protocol_versio
         }
     }
     if (version != http_protocol_version::http11) {
-        if (request.method_.view() != "CONNECT" || !request.protocol_.has_value() || request.protocol_->view() != protocol || !detail::is_http_request_scheme(request.scheme_)) {
+        if (request.method_.view() != "CONNECT" || !request.protocol_.has_value() || !http_ascii_equals_ignore_case(request.protocol_->view(), protocol) || !detail::is_http_request_scheme(request.scheme_)) {
             return tl::unexpected(http_connect_udp_error::invalid_request);
         }
     } else if (request.method_.view() != "GET" || (!request.scheme_.empty() && !detail::is_http_request_scheme(request.scheme_)) || !found.upgrade_ || !found.connection_ || !found.host_) {

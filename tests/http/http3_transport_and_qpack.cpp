@@ -22,6 +22,7 @@
 #include "ruvia/byte_view.h"
 #include "ruvia/http3_connection.h"
 #include "ruvia/http3_quic_connection.h"
+#include "ruvia/http_cache.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_request.h"
@@ -1675,9 +1676,11 @@ TEST(Ruvia, http3_origin_ignores_empty_entries_and_preserves_control_frame_order
         http3_event_log log;
         std::string origins(2, '\0');
         constexpr std::string_view valid = "https://example.test";
-        origins.push_back('\0');
-        origins.push_back(static_cast<char>(valid.size()));
-        origins.append(valid);
+        for (const auto origin : {std::string_view("https://a{b}.test"), valid}) {
+            origins.push_back('\0');
+            origins.push_back(static_cast<char>(origin.size()));
+            origins.append(origin);
+        }
         origins.append(2, '\0');
         std::string wire;
         append_http3_wire_frame(wire, 0x0c, origins);
@@ -1920,7 +1923,10 @@ TEST(Ruvia, http3_priority_headers_updates_push_credit_and_varint_boundary) {
         ASSERT_EQ(peers.client_.submit_priority_update(4, {.urgency_ = 6, .incremental_ = true}), ruvia::http_submit_status::accepted);
         ASSERT_TRUE(peers.to_server(slog));
         ruvia::http_response r2;
-        r2.header("Priority", "u=9, i=?0");
+        // Forward received metadata: an out-of-range urgency must not
+        // override the stream, but the valid incremental member still does.
+        const std::array received{ruvia::http_header_view{"Priority", "u=9, i=?0"}};
+        ASSERT_TRUE(ruvia::merge_http_304_response_headers(r2, received));
         ASSERT_TRUE(submit_buffered_response(peers.server_, 4, r2));
         EXPECT_TRUE(peers.server_.stream_priority(4)->urgency_.value() == 6 && !peers.server_.stream_priority(4)->incremental_);
     }

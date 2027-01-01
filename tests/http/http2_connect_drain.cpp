@@ -195,6 +195,16 @@ TEST(Ruvia, http2_websocket_negotiation_owns_offer_fields) {
     ASSERT_EQ(client.submit_request_head({.method_ = "CONNECT", .protocol_ = "websocket", .authority_ = "example.test", .target_ = "/ws", .headers_ = fields}).value(), 1U);
 }
 
+TEST(Ruvia, http2_masque_protocol_uses_registered_spelling_without_changing_other_extensions) {
+    http2_pair peers;
+    for (const auto& [protocol, expected] : {std::pair{"Connect-Udp", "connect-udp"}, std::pair{"CONNECT-IP", "connect-ip"}, std::pair{"Example", "Example"}}) {
+        const auto id = peers.send_request({.method_ = "CONNECT", .protocol_ = protocol, .authority_ = "proxy.test", .target_ = "/tunnel"});
+        const auto head = take_request_head(peers.server_);
+        ASSERT_TRUE(head && head->stream_id() == id);
+        EXPECT_EQ(head->protocol(), expected);
+    }
+}
+
 TEST(Ruvia, http2_masque_failure_cancels_only_the_proxy_request) {
     http2_pair peers;
     const auto id = peers.send_request({.method_ = "CONNECT", .protocol_ = "connect-udp", .authority_ = "proxy.test", .target_ = "/udp"});

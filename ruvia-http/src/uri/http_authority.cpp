@@ -296,6 +296,11 @@ std::optional<detail::http_serialized_origin> detail::parse_http_serialized_orig
     return detail::http_serialized_origin{scheme, domain, port_value};
 }
 
+bool detail::is_valid_ascii_origin(std::string_view value) noexcept {
+    const auto origin = parse_http_serialized_origin(value);
+    return origin && (origin->domain_.empty() || is_valid_reg_name(origin->domain_));
+}
+
 bool is_valid_http_serialized_origin(std::string_view value) noexcept {
     return detail::parse_http_serialized_origin(value).has_value();
 }
