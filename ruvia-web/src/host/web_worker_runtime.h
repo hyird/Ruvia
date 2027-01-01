@@ -13,6 +13,7 @@
 #include "context/response_coding_policy.h"
 #include "routing/route_table.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/http_server.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/stop_token.h"
@@ -45,7 +46,7 @@ namespace ruvia::detail {
 class web_worker_dispatch final {
 public:
     using job_type = web_worker_ref::job_type;
-    using completion_type = std::shared_ptr<root_result_state<void>>;
+    using completion_type = web_worker_ref::completion_type;
 
     web_worker_dispatch(ruvia::worker_runtime& runtime, worker_capabilities& capabilities, task_group& jobs, const stop_token& stop_token_value);
 
@@ -57,7 +58,7 @@ public:
     [[nodiscard]] bool accepting() const noexcept;
     [[nodiscard]] bool is_current() const noexcept;
     [[nodiscard]] worker_id id() const noexcept;
-    [[nodiscard]] post_status post(job_type&& job, completion_type* tracked);
+    [[nodiscard]] post_status post(function_ref<job_type()> prepare, completion_type* tracked);
     [[nodiscard]] web_worker_stats stats() const noexcept;
 
 private:

@@ -93,8 +93,9 @@ public:
             return wait_.bounds();
         }
 
-        // Prepare before publishing work. False means a result is already
-        // committed; either way, this receiver must next be awaited.
+        // Prepare before publishing work. False means the result can be
+        // consumed inline. If publication throws, the producer must close
+        // the reply before this unsuspended receiver leaves scope.
         bool prepare(worker_reply& reply);
         [[nodiscard]] bool await_ready() const noexcept {
             return pending_ == nullptr;
@@ -143,6 +144,72 @@ private:
     mutable std::mutex mutex_;
     bounded_wait_node* waiter_{nullptr};
     std::variant<bounded_wait_arm_mode, draining, wait_status> state_;
+};
+
+template <typename t_type>
+using worker_reply_value_t = std::conditional_t<std::is_void_v<t_type>, std::monostate, t_type>;
+
+// A weak, single-producer endpoint. The receiver owns the slot; only a
+// delivery in progress pins it. Dropping an unsent endpoint closes the wait.
+template <typename t_type>
+struct worker_reply_slot final : worker_reply {
+    explicit worker_reply_slot(worker_ref worker) noexcept :
+        worker_reply(std::move(worker)) {}
+
+    std::optional<worker_reply_value_t<t_type>> value_;
+
+    class sender final {
+    public:
+        sender() noexcept = default;
+        explicit sender(const std::shared_ptr<worker_reply_slot>& state) noexcept :
+            state_(state) {}
+
+        sender(const sender&) = delete;
+        sender& operator=(const sender&) = delete;
+        sender(sender&&) noexcept = default;
+        sender& operator=(sender&& other) noexcept {
+            if (this != &other) {
+                sender incoming(std::move(other));
+                state_.swap(incoming.state_);
+            }
+            return *this;
+        }
+
+        ~sender() {
+            close();
+        }
+
+        [[nodiscard]] bool expired() const noexcept {
+            const auto state = state_.lock();
+            return !state || state->expired();
+        }
+
+        void close() noexcept {
+            if (const auto state = std::exchange(state_, {}).lock()) {
+                state->finish(wait_status::closed);
+            }
+        }
+
+        // A throwing constructor leaves the slot empty and the endpoint
+        // live: the producer can report that failure or let the endpoint close.
+        template <typename... args_type>
+        bool emplace(args_type&&... args) {
+            const auto state = state_.lock();
+            if (!state || state->expired()) {
+                return false;
+            }
+            state->value_.emplace(std::forward<args_type>(args)...);
+            state_.reset();
+            if (state->finish(wait_status::value)) {
+                return true;
+            }
+            state->value_.reset();
+            return false;
+        }
+
+    private:
+        std::weak_ptr<worker_reply_slot> state_;
+    };
 };
 
 }  // namespace detail

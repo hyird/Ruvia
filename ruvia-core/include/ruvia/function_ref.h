@@ -19,45 +19,6 @@ namespace detail {
 template <typename value_type>
 inline constexpr bool is_function_pointer_v = std::is_pointer_v<value_type> && std::is_function_v<std::remove_pointer_t<value_type>>;
 
-template <typename signature_type>
-concept valid_function_ref_signature =
-    requires { typename function_signature<signature_type>::plain_type; };
-
-template <typename other_signature, typename signature_type>
-inline constexpr bool is_convertible_function_ref_signature_v = false;
-
-template <typename other_signature, typename signature_type>
-    requires valid_function_ref_signature<other_signature> && valid_function_ref_signature<signature_type>
-inline constexpr bool is_convertible_function_ref_signature_v<other_signature, signature_type> =
-    (!std::same_as<other_signature, signature_type>) &&
-    std::same_as<typename function_signature<other_signature>::plain_type, typename function_signature<signature_type>::plain_type> &&
-    (!function_signature<signature_type>::is_const || function_signature<other_signature>::is_const) &&
-    (!function_signature<signature_type>::is_noexcept || function_signature<other_signature>::is_noexcept);
-
-template <typename owner_signature, typename signature_type, bool const_owner>
-inline constexpr bool is_function_ref_owner_signature_v = false;
-
-template <typename owner_signature, typename signature_type, bool const_owner>
-    requires valid_function_ref_signature<owner_signature> && valid_function_ref_signature<signature_type>
-inline constexpr bool is_function_ref_owner_signature_v<owner_signature, signature_type, const_owner> =
-    std::same_as<typename function_signature<owner_signature>::plain_type, typename function_signature<signature_type>::plain_type> &&
-    (const_owner ? function_signature<owner_signature>::is_const : (!function_signature<owner_signature>::is_const && !function_signature<signature_type>::is_const)) &&
-    (!function_signature<signature_type>::is_noexcept || function_signature<owner_signature>::is_noexcept);
-
-template <typename signature_type, typename target_type, typename plain_signature = typename function_signature<signature_type>::plain_type>
-inline constexpr bool is_function_ref_invocable_v = false;
-
-template <typename signature_type, typename target_type, typename result_type, typename... args_type>
-inline constexpr bool is_function_ref_invocable_v<signature_type, target_type, result_type(args_type...)> =
-    qualified_function_target<result_type, target_type, args_type...> &&
-    (!function_signature<signature_type>::is_noexcept || std::is_nothrow_invocable_r_v<result_type, target_type, args_type...>);
-
-template <typename signature_type, typename callable_type>
-using function_ref_qualified_callable = std::conditional_t<
-    function_signature<signature_type>::is_const,
-    const std::remove_reference_t<callable_type>,
-    callable_type>;
-
 template <typename signature_type, typename plain_signature = typename function_signature<signature_type>::plain_type>
 class function_ref_base;
 
@@ -111,11 +72,6 @@ protected:
         return invoke(function_access::object(owner), std::forward<args_type>(args)...);
     }
 
-    template <typename member_type, typename object_type>
-    static constexpr bool accepts_member =
-        qualified_function_target<result_type, member_type, object_type&, args_type...> &&
-        (!is_noexcept || std::is_nothrow_invocable_r_v<result_type, member_type, object_type&, args_type...>);
-
     template <auto member, typename object_type>
     static result_type invoke_member(void* target, args_type&&... args) noexcept(is_noexcept) {
         auto& object = *static_cast<object_type*>(target);
@@ -143,30 +99,29 @@ protected:
 
 }  // namespace detail
 
-template <typename other_signature, typename signature_type>
-concept convertible_function_ref_signature = detail::is_convertible_function_ref_signature_v<other_signature, signature_type>;
+template <typename owner_signature, typename signature_type>
+concept mutable_function_ref_owner_signature =
+    compatible_function_signature<owner_signature, signature_type> && !detail::function_signature<owner_signature>::is_const;
 
 template <typename owner_signature, typename signature_type>
-concept mutable_function_ref_owner_signature = detail::is_function_ref_owner_signature_v<owner_signature, signature_type, false>;
-
-template <typename owner_signature, typename signature_type>
-concept const_function_ref_owner_signature = detail::is_function_ref_owner_signature_v<owner_signature, signature_type, true>;
+concept const_function_ref_owner_signature =
+    compatible_function_signature<owner_signature, signature_type> && detail::function_signature<owner_signature>::is_const;
 
 template <typename signature_type, typename fn_type>
 concept function_ref_function_target =
-    detail::valid_function_ref_signature<signature_type> &&
+    detail::supported_function_signature<signature_type> &&
     std::is_function_v<fn_type> &&
-    detail::is_function_ref_invocable_v<signature_type, fn_type*>;
+    detail::function_signature<signature_type>::template accepts<fn_type*>;
 
 template <typename signature_type, typename callable_type>
 concept function_ref_callable_target =
-    detail::valid_function_ref_signature<signature_type> &&
+    detail::supported_function_signature<signature_type> &&
     (!detail::is_function_ref_v<std::remove_cvref_t<callable_type>>) &&
     (!detail::is_move_only_function_v<std::remove_cvref_t<callable_type>>) &&
     (!detail::is_function_pointer_v<std::remove_cvref_t<callable_type>>) &&
     (!std::is_member_pointer_v<std::remove_cvref_t<callable_type>>) &&
     std::is_object_v<std::remove_reference_t<callable_type>> &&
-    detail::is_function_ref_invocable_v<signature_type, detail::function_ref_qualified_callable<signature_type, callable_type>&>;
+    detail::function_signature<signature_type>::template accepts<detail::function_object_t<signature_type, callable_type>&>;
 
 template <typename callable_type>
 concept function_ref_non_borrowing_rvalue =
@@ -178,9 +133,9 @@ concept function_ref_non_borrowing_rvalue =
 
 template <typename signature_type, auto function_value>
 concept function_ref_nontype_target =
-    detail::valid_function_ref_signature<signature_type> &&
+    detail::supported_function_signature<signature_type> &&
     (!std::is_member_pointer_v<decltype(function_value)>) &&
-    detail::is_function_ref_invocable_v<signature_type, decltype(function_value)>;
+    detail::function_signature<signature_type>::template accepts<decltype(function_value)>;
 
 // Non-owning, allocation-free callable view. Borrows an lvalue callable object,
 // free function reference/pointer, or move_only_function wrapper without
@@ -197,7 +152,7 @@ public:
     constexpr function_ref(std::nullptr_t) noexcept {}
 
     template <typename other_signature>
-        requires convertible_function_ref_signature<other_signature, signature_type>
+        requires compatible_function_signature<other_signature, signature_type>
     constexpr function_ref(const function_ref<other_signature>& other) noexcept :
         base_type(other.raw_target(), other.raw_invoke()) {}
 
@@ -238,7 +193,7 @@ public:
     constexpr function_ref(callable_type& callable RUVIA_LIFETIMEBOUND) noexcept :
         base_type(
             const_cast<void*>(static_cast<const void*>(std::addressof(callable))),
-            &base_type::template invoke_callable<detail::function_ref_qualified_callable<signature_type, callable_type>>) {}
+            &base_type::template invoke_callable<detail::function_object_t<signature_type, callable_type>>) {}
 
     template <typename callable_type>
         requires function_ref_non_borrowing_rvalue<callable_type>
@@ -253,9 +208,9 @@ public:
     // The member is part of the thunk, not a borrowed member-pointer object.
     template <auto member, typename object_type>
         requires(std::is_member_function_pointer_v<decltype(member)> && member != nullptr &&
-            base_type::template accepts_member<decltype(member), detail::function_ref_qualified_callable<signature_type, object_type>>)
+            detail::function_signature<signature_type>::template accepts<decltype(member), detail::function_object_t<signature_type, object_type>&>)
     [[nodiscard]] static constexpr function_ref from_member(object_type& object RUVIA_LIFETIMEBOUND) noexcept {
-        using target_type = detail::function_ref_qualified_callable<signature_type, object_type>;
+        using target_type = detail::function_object_t<signature_type, object_type>;
         return function_ref(const_cast<void*>(static_cast<const volatile void*>(std::addressof(object))), &base_type::template invoke_member<member, target_type>);
     }
 

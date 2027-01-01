@@ -19,6 +19,7 @@
 #include "ruvia/operation_options.h"
 #include "ruvia/pool_lease.h"
 #include "ruvia/stop_token.h"
+#include "ruvia/task_combinators.h"
 #include "ruvia/task_group.h"
 #include "ruvia/wait_result.h"
 #include "ruvia/worker_cancellation.h"
@@ -267,6 +268,42 @@ task<void> verify_blocking_registration_failure(const worker_ref& worker, blocki
     EXPECT_EQ(pool.post([] {}), post_status::accepted);
 }
 
+task<void> verify_call_registration_failure(const worker_ref& caller, const worker_ref& target) {
+    for (const bool fail_timer : {true, false}) {
+        stop_source stop;
+        function_ref<void()> on_transfer;
+        rejected_offload work(on_transfer);
+        const std::weak_ptr held = work.capture_;
+        auto operation = call_on(caller, target, std::move(work), {.timeout_ = std::chrono::seconds(2), .stop_token_ = stop.token()});
+        // Fail timer growth after the reply allocation, then fail the target
+        // capture transfer with the timer and stop callback already armed.
+        const auto fail_next = [] {
+            fail_allocation = true;
+        };
+        const auto fail_transfer = [] {
+            throw std::bad_alloc();
+        };
+        if (fail_timer) {
+            before_allocation = fail_next;
+        } else {
+            on_transfer = fail_transfer;
+        }
+        bool failed = false;
+        try {
+            co_await std::move(operation);
+        } catch (const std::bad_alloc&) {
+            failed = true;
+        }
+        fail_allocation = false;
+        before_allocation = nullptr;
+        EXPECT_TRUE(failed);
+        EXPECT_TRUE(held.expired());
+        stop.request_stop();
+    }
+    // The target has not run a single turn. No abandoned job may occupy it.
+    EXPECT_EQ(target.post([] {}), post_status::accepted);
+}
+
 task<void> with_pending_timer(const worker_ref& worker, task<void> exercise) {
     // Occupy the timer heap's one pre-reserved entry. Arming the next timed
     // wait must allocate even if Asio's native timer initiation does not.
@@ -320,6 +357,15 @@ TEST(Ruvia, queued_admission_survives_allocation_pressure_and_rolls_back_failed_
 
 TEST(Ruvia, pool_lease_does_not_publish_before_timer_registration_succeeds) {
     ruvia::test::scoped_spawn_allocation_tests::run_registration_failure_test(ruvia::test::scoped_spawn_allocation_tests::verify_lease_registration_failure);
+}
+
+TEST(Ruvia, worker_call_rolls_back_failed_wait_and_job_preparation_before_publication) {
+    using namespace ruvia::test::scoped_spawn_allocation_tests;
+    ruvia::test::handoff_worker target(1);
+    ruvia::test::run_on_io_loop([&target](const ruvia::worker_ref& worker) {
+        return with_pending_timer(worker, verify_call_registration_failure(worker, target.worker_));
+    }, 1);
+    target.stop_and_run();
 }
 
 TEST(Ruvia, blocking_pool_releases_reservation_before_propagating_timer_failure) {

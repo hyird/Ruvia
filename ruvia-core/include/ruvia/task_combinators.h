@@ -6,25 +6,23 @@
 #include <functional>
 #include <optional>
 #include <stdexcept>
-#include <system_error>
 #include <tuple>
 #include <type_traits>
 #include <utility>
 #include <variant>
 
 #include "ruvia/delivery_result.h"
+#include "ruvia/detail/worker_call.h"
 #include "ruvia/detail/worker_task.h"
 #include "ruvia/failure_report.h"
-#include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
-#include "ruvia/wait_result.h"
-#include "ruvia/worker_channel.h"
 #include "ruvia/worker_pool.h"
 #include "ruvia/worker_ref.h"
+#include "ruvia/worker_timer.h"
 
 namespace ruvia {
 
@@ -117,146 +115,36 @@ template <std::size_t index, typename variant_type, typename factory_type>
     group.request_stop();
 }
 
-// The oneshot is consumed on the first send. If moving a user value during
-// handoff fails, hand the exception to the caller instead of losing the reply.
-template <typename t_type>
-struct remote_call_outcome final {
-    using payload_type = std::variant<combinator_slot_t<t_type>, std::exception_ptr>;
-    payload_type payload_{std::in_place_index<1>};
-
-    remote_call_outcome() noexcept = default;
-    remote_call_outcome(remote_call_outcome&& other) noexcept :
-        payload_(transfer(std::move(other.payload_))) {}
-
-private:
-    static payload_type transfer(payload_type&& payload) noexcept {
-        try {
-            return std::move(payload);
-        } catch (...) {
-            return payload_type(std::in_place_index<1>, std::current_exception());
-        }
-    }
-};
-
-template <typename fn_type>
-struct remote_task_traits;
-
-template <typename t_type>
-struct remote_task_traits<task<t_type>> final {
-    static constexpr bool is_task = true;
-    using value_type = t_type;
-};
-
-template <typename t_type>
-struct remote_task_traits final {
-    static constexpr bool is_task = false;
-    using value_type = t_type;
-};
-
-inline void require_active_call(const operation_options& options) {
-    if (options.stop_token_.stop_requested()) {
-        throw std::system_error(std::make_error_code(std::errc::operation_canceled), "worker call cancelled");
-    }
-    if (options.timeout_ && operation_deadline(options.timeout_).expired()) {
-        throw std::system_error(std::make_error_code(std::errc::timed_out), "worker call timed out");
-    }
-}
-
-// A synchronous call runs directly in the admitted turn, without a task frame.
+// Synchronous targets run in the admitted turn without a coroutine frame.
 template <typename result_type, typename fn_type>
-void run_remote_target(fn_type& fn, worker_oneshot_sender<remote_call_outcome<result_type>> reply, const operation_options& options) {
-    remote_call_outcome<result_type> outcome;
+void run_remote_target(fn_type& fn, typename worker_call_reply<result_type>::sender reply) {
+    if (reply.expired()) {
+        return;
+    }
     try {
-        require_active_call(options);
         if constexpr (std::is_void_v<result_type>) {
             std::invoke(fn);
-            outcome.payload_.template emplace<0>();
+            reply.emplace(std::in_place_index<0>);
         } else {
-            outcome.payload_.template emplace<0>(std::invoke(fn));
+            reply.emplace(std::in_place_index<0>, std::invoke(fn));
         }
     } catch (...) {
-        outcome.payload_.template emplace<1>(std::current_exception());
-    }
-    (void)std::move(reply).send(std::move(outcome));
-}
-
-// Core owns the callable in this frame. A host can instead lend the callable
-// and context from the job that awaits this task.
-template <typename result_type, typename fn_type, typename... context_types>
-[[nodiscard]] task<void> run_remote_target_task(fn_type fn, worker_oneshot_sender<remote_call_outcome<result_type>> reply, operation_options options, context_types&... contexts) {
-    remote_call_outcome<result_type> outcome;
-    try {
-        require_active_call(options);
-        if constexpr (std::is_void_v<result_type>) {
-            co_await std::invoke(fn, contexts...);
-            outcome.payload_.template emplace<0>();
-        } else {
-            outcome.payload_.template emplace<0>(co_await std::invoke(fn, contexts...));
-        }
-    } catch (...) {
-        outcome.payload_.template emplace<1>(std::current_exception());
-    }
-    (void)std::move(reply).send(std::move(outcome));
-}
-
-// Both Core and Web use the same cold admission, deadline and reply protocol.
-// The host supplies only the way to enqueue the target's work.
-template <typename result_type, typename dispatch_type>
-[[nodiscard]] task<result_type> dispatch_worker_call(std::optional<worker_ref> caller, operation_options options, dispatch_type dispatch) {
-    if (!caller) {
-        caller.emplace(worker_ref::current());
-    }
-    if (!caller->is_current()) {
-        throw std::logic_error("worker call must be awaited on its caller worker");
-    }
-    options.timeout_ = operation_deadline(options.timeout_).timeout();
-    require_active_call(options);
-    if (!caller->accepting()) {
-        throw std::system_error(std::make_error_code(std::errc::operation_canceled), "caller worker is stopping");
-    }
-    auto [receiver, sender] = make_worker_oneshot<remote_call_outcome<result_type>>(*caller);
-    const auto status = dispatch(std::move(sender), options);
-    if (status != post_status::accepted) {
-        const auto code = status == post_status::queue_full ? std::errc::resource_unavailable_try_again : std::errc::operation_canceled;
-        throw std::system_error(std::make_error_code(code), "target worker rejected call");
-    }
-    auto response = co_await std::move(receiver).receive(std::move(options));
-    if (!response.has_value()) {
-        const auto code = response.status() == wait_status::timed_out ? std::errc::timed_out : std::errc::operation_canceled;
-        throw std::system_error(std::make_error_code(code), "worker call interrupted");
-    }
-    auto outcome = std::move(response).take_value();
-    if (const auto* failure = std::get_if<1>(&outcome.payload_)) {
-        std::rethrow_exception(*failure);
-    }
-    if constexpr (!std::is_void_v<result_type>) {
-        co_return std::get<0>(std::move(outcome.payload_));
+        reply.emplace(std::in_place_index<1>, std::current_exception());
     }
 }
 
 template <typename result_type, typename fn_type>
 [[nodiscard]] task<result_type> run_local_call_on(worker_ref caller, fn_type fn, operation_options options) {
-    if (!caller.is_current()) {
-        throw std::logic_error("worker call must be awaited on its caller worker");
+    {
+        wait_bounds bounds(std::move(caller), std::move(options));
+        bounds.start(worker_call_affinity);
+        require_active_call(bounds);
     }
-    options.timeout_ = operation_deadline(options.timeout_).timeout();
-    require_active_call(options);
-    if (!caller.accepting()) {
-        throw std::system_error(std::make_error_code(std::errc::operation_canceled), "caller worker is stopping");
-    }
-    using traits = remote_task_traits<std::invoke_result_t<fn_type&>>;
-    if constexpr (traits::is_task) {
-        if constexpr (std::is_void_v<result_type>) {
-            co_await std::invoke(fn);
-        } else {
-            co_return co_await std::invoke(fn);
-        }
+    if constexpr (remote_task_traits<std::invoke_result_t<fn_type&>>::is_task) {
+        // This frame owns fn until the returned task has finished borrowing it.
+        co_return co_await std::invoke(fn);
     } else {
-        if constexpr (std::is_void_v<result_type>) {
-            std::invoke(fn);
-        } else {
-            co_return std::invoke(fn);
-        }
+        co_return std::invoke(fn);
     }
 }
 
@@ -365,12 +253,11 @@ template <typename fn_type>
     if (caller.id() == target.id() && (!traits::is_task || (!options.timeout_.has_value() && !options.stop_token_.stoppable()))) {
         return detail::run_local_call_on<value_type>(std::move(caller), std::move(fn), std::move(options));
     }
-    return detail::dispatch_worker_call<value_type>(std::move(caller), std::move(options), [target = std::move(target), fn = std::move(fn)](auto reply, operation_options bounds) mutable {
-        // The caller prepares the entire job only after reserving a slot.
-        // Dropping it before start closes the reply without invoking user code.
-        auto prepare = [&] {
+    return detail::dispatch_worker_call<value_type>(std::move(caller), std::move(options), [target = std::move(target), fn = std::move(fn)](auto& prepare_reply) mutable {
+        auto prepare = [&target, &fn, &prepare_reply] {
+            auto reply = prepare_reply();
             if constexpr (traits::is_task) {
-                auto task_value = detail::run_remote_target_task<value_type>(std::move(fn), std::move(reply), std::move(bounds));
+                auto task_value = detail::run_remote_target_task<value_type>(std::move(fn), std::move(reply));
                 detail::worker_task execution(std::move(task_value), [](std::exception_ptr failure) noexcept {
                     if (failure) {
                         report_unhandled_failure("call_on target task", std::move(failure));
@@ -382,9 +269,9 @@ template <typename fn_type>
                     }
                 };
             } else {
-                return [target, fn = std::move(fn), reply = std::move(reply), bounds = std::move(bounds)]() mutable {
+                return [target, fn = std::move(fn), reply = std::move(reply)]() mutable {
                     if (target.accepting()) {
-                        detail::run_remote_target<value_type>(fn, std::move(reply), bounds);
+                        detail::run_remote_target<value_type>(fn, std::move(reply));
                     }
                 };
             }

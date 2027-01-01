@@ -2,6 +2,7 @@
 #include <future>
 #include <semaphore>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
 #include "archived_connection_controller.h"
@@ -10,6 +11,7 @@
 #include "ruvia/move_only_function.h"
 #include "ruvia/routes.h"
 #include "ruvia/streaming.h"
+#include "ruvia/task_combinators.h"
 #include "ruvia/web_worker.h"
 #include "ruvia/websocket.h"
 
@@ -632,6 +634,32 @@ TEST(Ruvia, web_worker_root_retires_jobs_and_completes_discarded_admissions) {
             co_return;
         });
         EXPECT_TRUE(full.status() == ruvia::post_status::queue_full && static_cast<bool>(std::move(full).take_rejected()));
+
+        // The cold call already owns its callback. Full queues must reject
+        // before transferring it into a target job, even if that move throws.
+        struct guarded_job final {
+            explicit guarded_job(bool& reject) noexcept :
+                reject_(reject) {}
+            guarded_job(guarded_job&& other) :
+                reject_(other.reject_) {
+                if (reject_) {
+                    throw std::logic_error("prepared work without a reservation");
+                }
+            }
+            ruvia::task<void> operator()(ruvia::web_worker_context&) const {
+                throw std::logic_error("full queue invoked a rejected call");
+            }
+            bool& reject_;
+        };
+        bool reject = false;
+        auto call = worker.call(guarded_job(reject), {.timeout_ = 2s});
+        reject = true;
+        try {
+            ruvia::sync_wait(std::move(call));
+            ADD_FAILURE() << "full queue admitted a call";
+        } catch (const std::system_error& error) {
+            EXPECT_EQ(error.code(), std::errc::resource_unavailable_try_again);
+        }
         app.request_stop();
         release.release();
         EXPECT_TRUE(cancelled->wait_for(3s));
@@ -640,7 +668,7 @@ TEST(Ruvia, web_worker_root_retires_jobs_and_completes_discarded_admissions) {
     app.clear_start_hooks();
     const auto stats = worker.stats();
     EXPECT_EQ(stats.accepted_, 3U);
-    EXPECT_EQ(stats.queue_full_, 1U);
+    EXPECT_EQ(stats.queue_full_, 2U);
     EXPECT_EQ(stats.completed_, 2U);
     EXPECT_EQ(stats.failed_, 1U);
     EXPECT_EQ(stats.outstanding_, 0U);

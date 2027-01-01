@@ -20,6 +20,7 @@
 #include "routing/route_table.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/http_client.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/stop_token.h"
@@ -79,14 +80,21 @@ web_worker_stats web_worker_ref::stats() const noexcept {
     return dispatch_ ? dispatch_->stats() : web_worker_stats{};
 }
 
+post_status web_worker_ref::post_factory(function_ref<job_type()> prepare, completion_type* tracked) const {
+    return dispatch_ ? dispatch_->post(prepare, tracked) : post_status::stopping;
+}
+
 template <typename result_type>
 result_type web_worker_ref::deliver(job_type&& job) const {
     if (!job) {
         throw std::invalid_argument("web worker job requires a callable");
     }
     constexpr bool tracked = std::same_as<result_type, web_worker_submit_result>;
-    detail::web_worker_dispatch::completion_type completion;
-    const auto status = dispatch_ ? dispatch_->post(std::move(job), tracked ? &completion : nullptr) : post_status::stopping;
+    completion_type completion;
+    auto prepare = [&job]() noexcept {
+        return std::move(job);
+    };
+    const auto status = post_factory(prepare, tracked ? &completion : nullptr);
     if (status != post_status::accepted) {
         return detail::delivery_access::reject<result_type>(status, std::move(job));
     }
@@ -173,12 +181,12 @@ worker_id web_worker_dispatch::id() const noexcept {
     return worker_.id();
 }
 
-post_status web_worker_dispatch::post(job_type&& job, completion_type* tracked) {
-    const auto status = worker_.post_factory([&]() -> move_only_function<void()> {
+post_status web_worker_dispatch::post(function_ref<job_type()> prepare, completion_type* tracked) {
+    const auto status = worker_.post_factory([this, prepare, tracked]() -> move_only_function<void()> {
         if (tracked) {
             *tracked = std::make_shared<root_result_state<void>>(worker_);
         }
-        auto runner = [this, work = run(admitted_job(*this, std::move(job), tracked ? *tracked : nullptr))]() mutable {
+        auto runner = [this, work = run(admitted_job(*this, prepare(), tracked ? *tracked : nullptr))]() mutable {
             // Closing admission drains queued work but cannot create new
             // borrowers of the server's retiring capabilities.
             if (worker_.accepting() && !stop_token_.stop_requested()) {

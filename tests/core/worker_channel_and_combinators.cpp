@@ -934,10 +934,30 @@ ruvia::task<void> verify_call_bounds(ruvia::worker_ref other) {
         });
         co_await ruvia::yield(self);
         EXPECT_EQ(co_await std::move(cold), 42);
-        EXPECT_THROW((void)co_await ruvia::call_on(self, target, [] {
-            return throwing_winner(1);
-        }),
-            std::domain_error);
+        for (const int moves : {0, 1}) {
+            EXPECT_THROW((void)co_await ruvia::call_on(self, target, [moves] {
+                return throwing_winner(moves);
+            }),
+                std::domain_error);
+        }
+    }
+    const auto error_value = std::make_exception_ptr(std::domain_error("payload"));
+    const auto received = co_await ruvia::call_on(self, other, [error_value]() -> ruvia::task<std::exception_ptr> {
+        co_return error_value;
+    });
+    EXPECT_EQ(received, error_value);
+
+    // A bounded same-worker target can finish before the caller suspends.
+    // Cancellation inside that first turn must win over its subsequent value.
+    ruvia::stop_source before_return;
+    try {
+        (void)co_await ruvia::call_on(self, self, [&before_return]() -> ruvia::task<int> {
+            before_return.request_stop();
+            co_return 42;
+        }, {.stop_token_ = before_return.token()});
+        ADD_FAILURE() << "cancelled inline reply succeeded";
+    } catch (const std::system_error& e) {
+        EXPECT_EQ(e.code(), std::errc::operation_canceled);
     }
     for (const bool cancel : {false, true}) {
         ruvia::stop_source interrupt;
@@ -1012,6 +1032,29 @@ TEST(RuviaCoreCombinatorsTest, QueueFullAndStopBeforeStartDoNotInvokeTargets) {
     expect_call_error(std::move(second), std::errc::operation_canceled);
     EXPECT_EQ(invoked, 0);
     caller.stop_and_run();
+}
+
+TEST(RuviaCoreCombinatorsTest, CallerShutdownPreventsQueuedTargetsFromStarting) {
+    ruvia::test::handoff_worker caller, target;
+    int invoked = 0;
+    auto plain = caller.worker_.submit(ruvia::call_on(caller.worker_, target.worker_, [&invoked] {
+        ++invoked;
+    })).take_value();
+    auto async = caller.worker_.submit(ruvia::call_on(caller.worker_, target.worker_, [&invoked]() -> ruvia::task<void> {
+        ++invoked;
+        co_return;
+    })).take_value();
+    caller.poll_as_runner();
+    EXPECT_FALSE(plain.ready() || async.ready());
+    caller.stop_and_run();
+    expect_call_error(std::move(plain), std::errc::operation_canceled);
+    expect_call_error(std::move(async), std::errc::operation_canceled);
+
+    // The target is still accepting. Only retirement of its caller prevents
+    // the already queued work from running.
+    target.poll_as_runner();
+    EXPECT_EQ(invoked, 0);
+    target.stop_and_run();
 }
 
 TEST(RuviaCoreCombinatorsTest, CancelledCallerCannotRetireSuspendedTarget) {

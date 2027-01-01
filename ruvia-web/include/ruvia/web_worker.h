@@ -13,11 +13,13 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/delivery_result.h"
+#include "ruvia/detail/worker_call.h"
+#include "ruvia/function_ref.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
+#include "ruvia/root_task.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/task_combinators.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_services.h"
 
@@ -120,10 +122,13 @@ public:
             throw std::invalid_argument("web worker call requires a callable");
         }
         auto worker = *this;
-        return detail::dispatch_worker_call<result_type>(std::nullopt, std::move(operation), [target = std::move(worker), fn = std::forward<fn_type>(fn)](auto reply, operation_options bounds) mutable {
-            return target.post([fn = std::move(fn), reply = std::move(reply), bounds = std::move(bounds)](web_worker_context& context) mutable {
-                return detail::run_remote_target_task<result_type>(std::ref(fn), std::move(reply), std::move(bounds), context);
-            }).status();
+        return detail::dispatch_worker_call<result_type>(std::nullopt, std::move(operation), [target = std::move(worker), fn = std::forward<fn_type>(fn)](auto& prepare_reply) mutable {
+            auto prepare = [&fn, &prepare_reply]() -> job_type {
+                return [reply = prepare_reply(), fn = std::move(fn)](web_worker_context& context) mutable {
+                    return detail::run_remote_target_task<result_type>(std::ref(fn), std::move(reply), context);
+                };
+            };
+            return target.post_factory(prepare);
         });
     }
 
@@ -133,6 +138,9 @@ private:
     web_worker_ref(std::shared_ptr<detail::web_worker_dispatch> dispatch) noexcept;
 
     using job_type = move_only_function<task<void>(web_worker_context&)>;
+    using completion_type = std::shared_ptr<detail::root_result_state<void>>;
+
+    [[nodiscard]] post_status post_factory(function_ref<job_type()> prepare, completion_type* tracked = nullptr) const;
     template <typename result_type>
     [[nodiscard]] result_type deliver(job_type&& job) const;
 

@@ -410,20 +410,6 @@ private:
     std::shared_ptr<detail::worker_channel_state<t_type>> state_;
 };
 
-namespace detail {
-
-template <worker_oneshot_value t_type>
-struct worker_oneshot_state final : worker_reply {
-    using storage_type = std::conditional_t<std::is_void_v<t_type>, std::monostate, t_type>;
-
-    explicit worker_oneshot_state(worker_ref worker_value) noexcept :
-        worker_reply(std::move(worker_value)) {}
-
-    std::optional<storage_type> value_;
-};
-
-}  // namespace detail
-
 template <worker_oneshot_value t_type>
 class worker_oneshot;
 
@@ -434,25 +420,9 @@ template <worker_oneshot_value t_type>
 class worker_oneshot_sender final {
 public:
     worker_oneshot_sender() noexcept = default;
-    worker_oneshot_sender(const worker_oneshot_sender&) = delete;
-    worker_oneshot_sender& operator=(const worker_oneshot_sender&) = delete;
-    worker_oneshot_sender(worker_oneshot_sender&&) noexcept = default;
-    worker_oneshot_sender& operator=(worker_oneshot_sender&& other) noexcept {
-        if (this == &other) {
-            return *this;
-        }
-        worker_oneshot_sender incoming(std::move(other));
-        state_.swap(incoming.state_);
-        return *this;
-    }
-
-    ~worker_oneshot_sender() {
-        close();
-    }
 
     [[nodiscard]] bool expired() const noexcept {
-        const auto state = state_.lock();
-        return !state || state->expired();
+        return sender_.expired();
     }
 
     template <typename u_type = t_type>
@@ -468,37 +438,24 @@ public:
     }
 
     void close() noexcept {
-        if (const auto state = std::exchange(state_, {}).lock()) {
-            state->finish(wait_status::closed);
-        }
+        sender_.close();
     }
 
 private:
     template <worker_oneshot_value u_type>
     friend std::pair<worker_oneshot<u_type>, worker_oneshot_sender<u_type>> make_worker_oneshot(const worker_ref& worker_value);
 
-    explicit worker_oneshot_sender(std::weak_ptr<detail::worker_oneshot_state<t_type>> state) noexcept :
-        state_(std::move(state)) {}
+    explicit worker_oneshot_sender(const std::shared_ptr<detail::worker_reply_slot<t_type>>& state) noexcept :
+        sender_(state) {}
 
     template <typename... args_type>
     bool deliver(args_type&&... args) {
-        // Consume the endpoint before invoking user code, but retain its close
-        // obligation until construction succeeds (including during unwinding).
-        worker_oneshot_sender guard(std::move(*this));
-        const auto state = guard.state_.lock();
-        if (!state || state->expired()) {
-            return false;
-        }
-        state->value_.emplace(std::forward<args_type>(args)...);
-        guard.state_.reset();
-        if (state->finish(wait_status::value)) {
-            return true;
-        }
-        state->value_.reset();
-        return false;
+        // A public send consumes the endpoint even when construction throws.
+        auto sender = std::move(sender_);
+        return sender.emplace(std::forward<args_type>(args)...);
     }
 
-    std::weak_ptr<detail::worker_oneshot_state<t_type>> state_;
+    typename detail::worker_reply_slot<t_type>::sender sender_;
 };
 
 // Single-use cross-thread reply receiver bound to one worker.
@@ -554,7 +511,7 @@ private:
     template <worker_oneshot_value u_type>
     friend std::pair<worker_oneshot<u_type>, worker_oneshot_sender<u_type>> make_worker_oneshot(const worker_ref& worker_value);
 
-    explicit worker_oneshot(std::shared_ptr<detail::worker_oneshot_state<t_type>> state) noexcept :
+    explicit worker_oneshot(std::shared_ptr<detail::worker_reply_slot<t_type>> state) noexcept :
         state_(std::move(state)) {}
 
     // The cold task owns the receiver, including the duty to close if it is
@@ -574,7 +531,7 @@ private:
         }
     }
 
-    std::shared_ptr<detail::worker_oneshot_state<t_type>> state_;
+    std::shared_ptr<detail::worker_reply_slot<t_type>> state_;
 };
 
 template <worker_oneshot_value t_type>
@@ -582,7 +539,7 @@ template <worker_oneshot_value t_type>
     if (!worker_value.valid()) {
         throw std::invalid_argument("make_worker_oneshot requires a valid worker");
     }
-    auto state = make_worker_wait_state<detail::worker_oneshot_state<t_type>>(worker_value);
+    auto state = make_worker_wait_state<detail::worker_reply_slot<t_type>>(worker_value);
     worker_oneshot_sender<t_type> sender(state);
     return {worker_oneshot<t_type>(std::move(state)), std::move(sender)};
 }

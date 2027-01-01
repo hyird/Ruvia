@@ -129,8 +129,8 @@ flowchart LR
 | `ruvia/failure_report.h` | 失败文本与上报 | `error_code_text`、`system_error_text`、`is_cancellation_error`、`unhandled_failure_sink`、`set_unhandled_failure_sink`、`get_unhandled_failure_sink`、`report_unhandled_failure`、`equivalent_failures` | [4.7](#api-failure-report-h) |
 | `ruvia/lifetimebound.h` | 生命周期属性 | `RUVIA_LIFETIMEBOUND`、`RUVIA_LIFETIME_CAPTURE_BY_THIS` | [5.1](#api-lifetimebound-h) |
 | `ruvia/delivery_result.h` | 投递结果 | `delivery_result`、`post_status`、`post_result` | [5.2](#api-delivery-result-h) |
-| `ruvia/move_only_function.h` | 拥有型可调用包装 | `move_only_function_inline_size`、`move_only_function_inline_alignment`、`move_only_function_fits_inline`、`move_only_function_target`、`convertible_move_only_function_signature`、`move_only_function` | [5.3](#api-move-only-function-h) |
-| `ruvia/function_ref.h` | 零分配可调用借用视图 | `convertible_function_ref_signature`、`mutable_function_ref_owner_signature`、`const_function_ref_owner_signature`、`function_ref_function_target`、`function_ref_callable_target`、`function_ref_non_borrowing_rvalue`、`function_ref_nontype_target`、`function_ref` | [5.4](#api-function-ref-h) |
+| `ruvia/move_only_function.h` | 可调用签名与拥有型包装 | `compatible_function_signature`、`move_only_function_inline_size`、`move_only_function_inline_alignment`、`move_only_function_fits_inline`、`move_only_function_target`、`move_only_function` | [5.3](#api-move-only-function-h) |
+| `ruvia/function_ref.h` | 零分配可调用借用视图 | `mutable_function_ref_owner_signature`、`const_function_ref_owner_signature`、`function_ref_function_target`、`function_ref_callable_target`、`function_ref_non_borrowing_rvalue`、`function_ref_nontype_target`、`function_ref` | [5.4](#api-function-ref-h) |
 | `ruvia/stop_token.h` | 取消 | `stop_registration`、`stop_token`、`stop_source`、`stop_group` | [6.1](#api-stop-token-h) |
 | `ruvia/timeout_duration.h` | 时长 | `duration_rep`、`saturating_duration_cast`、`timeout_duration`、`deadline_after`、`ceil_milliseconds` | [6.2](#api-timeout-duration-h) |
 | `ruvia/operation_options.h` | 操作上限 | `operation_timeout`、`operation_options`、`override_operation_options`、`linked_operation_options`、`operation_deadline` | [6.3](#api-operation-options-h) |
@@ -573,10 +573,10 @@ flowchart LR
 | `run_task_group(worker, body[, on_error])` | 启动时校验 `worker.is_current()`（异线程抛 `std::logic_error`），随后调用 `body(task_group&)`。主体失败时调用 `on_error()` 并请求组停止；所有出口先等待已启动的子任务退出，再传播失败。 |
 | `when_all(worker, tasks...)` | 启动时校验 `worker.is_current()`（异线程抛 `std::logic_error`），按输入顺序返回结果元组。`void` 用 `std::monostate` 占位，全部为 `void` 时返回 `task<void>`。 |
 | `when_any(worker, factories...)` | 启动时校验 `worker.is_current()`（异线程抛 `std::logic_error`）；每个工厂接收同一个 `stop_token` 并返回 `task<T>`。首个结果按输入下标存入 `std::variant`，`void` 用 `std::monostate` 占位。成功、子任务失败或存放结果失败均请求其余任务停止并等待退出；兄弟任务须协作响应取消，请求停止后落后分支若抛出非取消异常（`!is_cancellation_error(child_failure)`），或已有胜出/失败时 `spawn` / `join` 另抛异常，均经 `report_unhandled_failure` 上报。 |
-| `call_on(caller, target, fn, options = {})` | 在 `target` 执行返回 `T` 或 `task<T>` 的 `fn()`，在 `caller` 接收结果或异常（`!caller.valid()`、`!target.valid()` 或空可调用对象同步抛 `std::invalid_argument`）。目标与调用方为同一 Worker 且（为普通可调用对象，或未设置 `timeout_` 且 `stop_token_` 不可停止）时直接本地启动，不经过队列和 oneshot；同 Worker 的有界异步 `task<T>` 调用仍通过 oneshot 保证 `options` 上限生效。 |
+| `call_on(caller, target, fn, options = {})` | 在 `target` 执行返回 `T` 或 `task<T>` 的 `fn()`，在 `caller` 接收结果或异常（`!caller.valid()`、`!target.valid()` 或空可调用对象同步抛 `std::invalid_argument`）。同 Worker 不排队：同步函数只在启动前检查界限，无界异步任务直接等待；有界异步任务与跨 Worker 调用一样，在启动前注册等待，首轮执行中触发的取消也能阻止随后返回的值。 |
 | `sync_wait(factory, options = {})` / `sync_wait(std::move(task), options = {})` | 仅供非 Worker 线程（在 Worker 线程调用立即同步抛 `std::logic_error`）。按 `worker_pool_options` 创建临时池，`worker_count_ == 0` 时默认一个 Worker。在 `pool.worker(0)` 上运行 `factory(worker_ref)` 返回的任务或传入的冷任务，等待池退出后返回值或重抛异常（任务已失败而 `pool.join()` 另抛异常时经 `report_unhandled_failure("sync_wait pool join", ...)` 上报，保留主异常）。 |
 
-- **准入**：`call_on` 的期限从冷任务启动时起算，包含排队和等待。跨 Worker 调用先预留队列槽，再在调用方准备目标作业；准备失败时释放预留，异常交还调用方。目标在排队期间停止接收，或 `fn` 开始前已取消、过期，均不调用 `fn`。超时、取消或停机、队列满分别抛出错误码为 `timed_out`、`operation_canceled`、`resource_unavailable_try_again` 的 `std::system_error`。
+- **准入**：`call_on` 的期限从冷任务启动时起算，包含排队和等待。跨 Worker 调用先预留目标队列槽，再在调用方注册等待、准备作业，全部成功后才投递。队列满不准备作业；注册或构造失败释放预留，异常交还调用方。`fn` 开始前任一端停机、调用取消或到期，均不调用 `fn`。超时、取消或停机、队列满分别抛出错误码为 `timed_out`、`operation_canceled`、`resource_unavailable_try_again` 的 `std::system_error`。
 - **退役**：停止等待不会撤销已经开始的工作。即使调用方已退出，目标 Worker 仍保持执行上下文附着，直至已启动的协程完成并在目标 Worker 上销毁。回调须持有其使用的数据；停机不会强制销毁挂起帧。
 
 ```cpp
@@ -936,14 +936,14 @@ int first_value() {
 | `inline constexpr std::size_t move_only_function_inline_alignment = alignof(std::max_align_t);` | 内联存储对齐保证 |
 | `template <typename stored_type> inline constexpr bool move_only_function_fits_inline = sizeof(stored_type) <= move_only_function_inline_size && alignof(stored_type) <= move_only_function_inline_alignment && std::is_nothrow_move_constructible_v<stored_type>;` | 目标类型是否可无堆分配内联存放 |
 | `template <typename signature_type, typename fn_type> concept move_only_function_target` | 约束支持的 4 种无引用限定签名（`R(Args...)`、`R(Args...) noexcept`、`R(Args...) const`、`R(Args...) const noexcept`）及可构造/可调用目标；要求目标同时可按左值 `[const] T&` 与右值 `[const] T` 调用（对齐 C++23 `std::move_only_function`） |
-| `template <typename other_signature, typename signature_type> concept convertible_move_only_function_signature` | 平面签名相同且 `const` / `noexcept` 限定兼容（去 `noexcept` 或 `const` → 非 `const`）的不同签名包装间可 O(1) 接管 |
+| `template <typename source, typename destination> concept compatible_function_signature` | `move_only_function` 与 `function_ref` 共用的方向性判定。两端都是支持的签名，返回类型与参数列表相同，目标只可保留或去掉源的 `const` / `noexcept` 限定。相同的有效签名也兼容。 |
 
 **`template <typename signature_type> class move_only_function final`**：真正的单模板参数公开类（可直接匹配 `template <template <typename> class>`，无额外默认模板参数），支持 4 种无引用限定签名：`R(Args...)`、`R(Args...) noexcept`、`R(Args...) const` 与 `R(Args...) const noexcept`。
 
 | 声明 | 契约 |
 | --- | --- |
 | `move_only_function() noexcept = default;`、`move_only_function(std::nullptr_t) noexcept;` | 空包装 |
-| `template <typename other_signature> requires convertible_move_only_function_signature<other_signature, signature_type> move_only_function(move_only_function<other_signature>&& other) noexcept;` | 兼容签名的 O(1) `noexcept` 跨签名移动接管（如 `void() noexcept` → `void()`、`void() const` → `void()`）：空源保持空包装，非空源直接转移底层内联或堆目标，零二次包装与零堆分配 |
+| `template <typename other_signature> requires compatible_function_signature<other_signature, signature_type> move_only_function(move_only_function<other_signature>&& other) noexcept;` | 兼容签名的 O(1) `noexcept` 跨签名移动接管（如 `void() noexcept` → `void()`、`void() const` → `void()`）：空源保持空包装，非空源直接转移底层内联或堆目标，零二次包装与零堆分配 |
 | `template <typename fn_type> requires(!std::same_as<std::remove_cvref_t<fn_type>, move_only_function>) && move_only_function_target<signature_type, fn_type> move_only_function(fn_type&& fn) noexcept(move_only_function_fits_inline<std::decay_t<fn_type>> && std::is_nothrow_constructible_v<std::decay_t<fn_type>, fn_type&&>);` | 接受满足签名对应 `const` / `noexcept` 与返回规则的目标（`void` 签名接受任意可调用返回值并丢弃结果，引用签名规则见下）；`std::nullptr_t`、空函数/成员指针、空的 `move_only_function` / `function_ref` / `std::function`，以及递归包装了空可调用对象的 `std::reference_wrapper` 均得到空包装 |
 | `~move_only_function() = default;` | 销毁目标 |
 | `move_only_function(const move_only_function&) = delete;`、`move_only_function& operator=(const move_only_function&) = delete;` | 仅移动 |
@@ -965,7 +965,6 @@ int first_value() {
 
 | 声明 | 契约 |
 | --- | --- |
-| `template <typename other_signature, typename signature_type> concept convertible_function_ref_signature` | 平面签名相同且 `const` / `noexcept` 兼容（去 `noexcept` 或 `const` → 非 `const`）的不同 `function_ref` 签名转换 |
 | `template <typename owner_signature, typename signature_type> concept mutable_function_ref_owner_signature` | 从非常量左值 `move_only_function` 借用：平面签名相同、**两者均非 `const`** 且 `noexcept` 兼容 |
 | `template <typename owner_signature, typename signature_type> concept const_function_ref_owner_signature` | 从常量左值 `move_only_function` 借用：平面签名相同、`owner_signature` **为 `const`** 且 `noexcept` 兼容（`signature_type` 可 `const` 或非 `const`） |
 | `template <typename signature_type, typename fn_type> concept function_ref_function_target` | 满足 `std::is_function_v<fn_type>` 且与 `signature_type` 调用/返回/`noexcept` 兼容的自由函数目标 |
@@ -979,7 +978,7 @@ int first_value() {
 | --- | --- |
 | `using invoke_type = R (*)(void*, Args&&...) [noexcept];` | 底层类型擦除调用跳板函数指针类型（随 `signature_type` 带或不带 `noexcept`） |
 | `constexpr function_ref() noexcept = default;`、`constexpr function_ref(std::nullptr_t) noexcept;` | 空视图 |
-| `template <typename other_signature> requires convertible_function_ref_signature<other_signature, signature_type> constexpr function_ref(const function_ref<other_signature>& other) noexcept;` | 兼容签名的零开销视图转换 |
+| `template <typename other_signature> requires compatible_function_signature<other_signature, signature_type> constexpr function_ref(const function_ref<other_signature>& other) noexcept;` | 按[共用签名规则](#api-move-only-function-h)进行零开销视图转换 |
 | `template <typename owner_signature> requires mutable_function_ref_owner_signature<owner_signature, signature_type> function_ref(move_only_function<owner_signature>& owner RUVIA_LIFETIMEBOUND) noexcept;`<br>`template <typename owner_signature> requires const_function_ref_owner_signature<owner_signature, signature_type> function_ref(const move_only_function<owner_signature>& owner RUVIA_LIFETIMEBOUND) noexcept;`<br>`template <typename owner_signature> function_ref(move_only_function<owner_signature>&&) = delete;`<br>`template <typename owner_signature> function_ref(const move_only_function<owner_signature>&&) = delete;` | 借用左值 `move_only_function`；显式删除右值重载 |
 | `template <typename fn_type> requires function_ref_function_target<signature_type, fn_type> function_ref(fn_type* fn) noexcept;`<br>`template <typename fn_type> requires function_ref_function_target<signature_type, fn_type> function_ref(fn_type& fn) noexcept;` | 接受自由函数指针与函数引用；空函数指针得到空视图 |
 | `template <typename callable_type> requires function_ref_callable_target<signature_type, callable_type> constexpr function_ref(callable_type& callable RUVIA_LIFETIMEBOUND) noexcept;`<br>`template <typename callable_type> requires function_ref_non_borrowing_rvalue<callable_type> function_ref(callable_type&&) = delete;` | 借用左值可调用对象（`void` 签名可丢弃返回值）；编译期拒绝非借用右值临时可调用对象 |

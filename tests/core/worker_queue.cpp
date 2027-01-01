@@ -139,7 +139,10 @@ template <typename signature_type>
 concept owning_callable_signature = requires { sizeof(move_only_function<signature_type>); };
 static_assert(owning_callable_signature<int&()> && owning_callable_signature<int&() const> && owning_callable_signature<int&() noexcept> && owning_callable_signature<int&() const noexcept>);
 static_assert(!owning_callable_signature<int&() &> && !owning_callable_signature<int&() const&> && !owning_callable_signature<int&() &&> && !owning_callable_signature<int&() const&&>);
-static_assert(!convertible_move_only_function_signature<int&() const, int&() &&>);
+static_assert(compatible_function_signature<int&() const, int&() const>);
+static_assert(compatible_function_signature<int&() const noexcept, int&()>);
+static_assert(!compatible_function_signature<int&(), int&() const> && !compatible_function_signature<int&(), int&() noexcept>);
+static_assert(!compatible_function_signature<int&() const, int&() &&> && !compatible_function_signature<int&(), int()>);
 
 struct captured_failure_record final {
     std::string context_;
@@ -650,7 +653,7 @@ TEST(Ruvia, move_only_function_and_function_ref_contracts) {
     static_assert(std::is_constructible_v<plain_ref, noexcept_ref&> && std::is_constructible_v<plain_ref, const noexcept_ref&> && std::is_constructible_v<plain_ref, noexcept_ref&&> && std::is_convertible_v<noexcept_ref, plain_ref>);
     static_assert(std::is_constructible_v<plain_ref, const_ref&> && std::is_constructible_v<plain_ref, const_noexcept_ref&> && std::is_constructible_v<const_ref, const_noexcept_ref&> && std::is_constructible_v<noexcept_ref, const_noexcept_ref&>);
     static_assert(!std::is_constructible_v<noexcept_ref, plain_ref&> && !std::is_constructible_v<const_ref, plain_ref&> && !std::is_constructible_v<const_noexcept_ref, plain_ref&> && !std::is_constructible_v<const_ref, noexcept_ref&> && !std::is_constructible_v<noexcept_ref, const_ref&> && !std::is_constructible_v<plain_ref, ruvia::function_ref<int()>&>);
-    static_assert(!ruvia::convertible_function_ref_signature<int, void()> && !ruvia::mutable_function_ref_owner_signature<void() &, int> && !ruvia::const_function_ref_owner_signature<void() const&, int>);
+    static_assert(!ruvia::compatible_function_signature<int, void()> && !ruvia::mutable_function_ref_owner_signature<void() &, int> && !ruvia::const_function_ref_owner_signature<void() const&, int>);
     static_assert(!ruvia::function_ref_function_target<int, decltype(double_value)> && !ruvia::function_ref_callable_target<int, decltype([](int v) {
         return v;
     })> &&
