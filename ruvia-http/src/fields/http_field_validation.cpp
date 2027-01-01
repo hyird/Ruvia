@@ -451,7 +451,7 @@ enum class cache_argument { flag,
 // A generated line must contain complete members and cannot be empty
 // (RFC 9651 §3.2). Text retained for cache directives borrows this line.
 [[nodiscard]] bool valid_generated_dictionary(http_field_kind kind, std::string_view value) noexcept {
-    http_sf_parser parser(value, http_field_list_role::sender);
+    http_sf_parser parser(value, http_sf_parser::mode::generate_rfc8941);
     do {
         const auto key = parser.key();
         http_sf_value item;
@@ -615,13 +615,6 @@ bool request_field_state::valid_value(http_field_kind kind, std::string_view val
             // RFC 8470 §5.1: any received instance signals early data,
             // but a sender, including an intermediary, can emit only "1".
             return role_ == http_field_list_role::recipient || value == "1";
-        case http_field_kind::accept_patch:
-        case http_field_kind::accept_query:
-        case http_field_kind::alt_svc:
-        case http_field_kind::cdn_cache_control:
-        case http_field_kind::authentication_info:
-        case http_field_kind::proxy_authentication_info:
-            return application_role_ == http_field_list_role::recipient;
         case http_field_kind::cache_control:
             return application_role_ == http_field_list_role::recipient || valid_generated_cache_control(value, cache_message::request);
         case http_field_kind::content_digest:
@@ -643,7 +636,7 @@ bool request_field_state::valid_value(http_field_kind kind, std::string_view val
         case http_field_kind::content_range:
             return application_role_ == http_field_list_role::recipient || valid_generated_content_range(value);
         case http_field_kind::capsule_protocol:
-            return application_role_ == http_field_list_role::recipient || http_sf_parser(value, http_field_list_role::sender).boolean_item().has_value();
+            return application_role_ == http_field_list_role::recipient || http_sf_parser(value, http_sf_parser::mode::generate_rfc8941).boolean_item().has_value();
         case http_field_kind::if_match:
         case http_field_kind::if_none_match:
             return application_role_ == http_field_list_role::recipient || value == "*" || http_parse_etag_list(value, application_role_).valid_;
@@ -773,7 +766,7 @@ bool is_valid_http_request_application_field(std::string_view name, std::string_
     // TE 是唯一按 HTTP 版本区分的请求字段语义，已由托管字段边界排除。
     // 每次只检查一个字段；重复检测由调用方持有的字段集合负责。
     detail::request_field_state state(detail::request_field_framing::http1, http_field_list_role::sender);
-    return state.validate(field.kind_, value) == detail::request_field_status::ok;
+    return state.validate(field, value) == detail::request_field_status::ok;
 }
 
 void http_request_expectations::update(std::string_view value) noexcept {
@@ -810,9 +803,7 @@ bool is_forbidden_trailer_name_in_either_direction(std::string_view name, const 
         return !is_integrity_field(field.kind_) && field.kind_ != http_field_kind::authentication_info && field.kind_ != http_field_kind::proxy_authentication_info &&
             field.kind_ != http_field_kind::x_forwarded_for && field.kind_ != http_field_kind::x_forwarded_proto;
     }
-    return http_ascii_equals_ignore_case(name, "Proxy-Authenticate") || http_ascii_equals_ignore_case(name, "WWW-Authenticate") ||
-        http_ascii_equals_ignore_case(name, "Pragma") || http_ascii_equals_ignore_case(name, "Warning") || http_ascii_equals_ignore_case(name, "Content-Disposition") ||
-        http_ascii_equals_ignore_case(name, "Sec-WebSocket-Accept");
+    return field.use_ != http_header_use::both || http_ascii_equals_ignore_case(name, "Pragma") || http_ascii_equals_ignore_case(name, "Warning") || http_ascii_equals_ignore_case(name, "Content-Disposition");
 }
 
 }  // namespace
@@ -949,6 +940,9 @@ bool response_metadata_state::accept(std::uint32_t bit, std::string_view value, 
 }
 
 bool valid_response_field_value(const http_field_classification& field, std::string_view value, http_field_list_role role) noexcept {
+    if (role == http_field_list_role::sender && field.use_ == http_header_use::request) {
+        return false;
+    }
     if (field.response_bit_ == response_header_set_cookie) {
         return role == http_field_list_role::recipient || valid_generated_set_cookie(value);
     }
@@ -968,26 +962,24 @@ bool valid_response_field_value(const http_field_classification& field, std::str
         case http_field_kind::accept_patch:
             // RFC 5789 §3.1: 1#media-type, not a list of media ranges.
             return role == http_field_list_role::recipient || http_visit_list_members(value, role, [](std::string_view member) noexcept {
-                return is_valid_http_content_type_field_value(member) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
+                return valid_http_media_type(member, http_media_type_use::syntax) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
             }) == http_field_list_parse_status::ok;
         case http_field_kind::accept_query:
             return role == http_field_list_role::recipient || valid_generated_accept_query(value);
         case http_field_kind::alt_svc:
             return role == http_field_list_role::recipient || is_valid_generated_alt_svc(value);
-        case http_field_kind::alt_used:
-            return role == http_field_list_role::recipient;
         case http_field_kind::authentication_info:
         case http_field_kind::proxy_authentication_info:
             // RFC 9110 §§11.6.3, 11.7.3: only auth-param, no scheme or token68.
             return role == http_field_list_role::recipient || valid_generated_auth_params(value);
         case http_field_kind::content_type:
-            return is_valid_http_content_type_field_value(value);
+            return role == http_field_list_role::sender ? is_valid_http_content_type_field_value(value) : valid_http_media_type(value, http_media_type_use::syntax);
         case http_field_kind::content_encoding:
             return is_valid_http_content_encoding_field_value(value, role);
         case http_field_kind::trailer:
             return is_valid_http_response_trailer_field_value(value, http_field_list_role::sender);
         case http_field_kind::capsule_protocol:
-            return role == http_field_list_role::recipient || http_sf_parser(value, http_field_list_role::sender).boolean_item().has_value();
+            return role == http_field_list_role::recipient || http_sf_parser(value, http_sf_parser::mode::generate_rfc8941).boolean_item().has_value();
         case http_field_kind::content_language:
             return role == http_field_list_role::recipient || valid_generated_content_language(value);
         case http_field_kind::content_location:

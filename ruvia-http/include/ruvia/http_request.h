@@ -39,7 +39,7 @@ namespace ruvia {
 // §5.5 normalized syntax (no leading or trailing SP/HTAB), and known fields
 // must pass sender-side request writer validation; valid unknown extensions
 // may have an empty value. Rejects the protocol-managed fields above
-// case-insensitively, so no HTTP version parameter is needed. Not a response
+// and known response-only fields case-insensitively. Not a response
 // or recipient validator; callers remain responsible for duplicates and
 // whole-message constraints. Retains no input or cross-call state.
 [[nodiscard]] bool is_valid_http_request_application_field(std::string_view name, std::string_view value) noexcept;

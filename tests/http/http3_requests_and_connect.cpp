@@ -512,7 +512,9 @@ TEST(Ruvia, http3_regular_request_submission_rejects_invalid_heads_without_consu
     constexpr std::array forbidden{ruvia::http_header_view{"Connection", "close"}};
     constexpr std::array pseudo{ruvia::http_header_view{":path", "/injected"}};
     constexpr std::array unpaired{ruvia::http_header_view{"if-range", "\"unpaired\""}};
-    const std::array<ruvia::http_request_head_view, 10> bad_heads{{
+    constexpr std::array response_only{ruvia::http_header_view{"Set-Cookie", "sid=1"}};
+    const std::array<ruvia::http_request_head_view, 11> bad_heads{{
+        {.authority_ = "example.test", .headers_ = response_only},
         {.authority_ = "example.test", .headers_ = unpaired},
         {.method_ = "QUERY", .authority_ = "example.test"},
         {.method_ = "GET\r\n", .authority_ = "example.test", .target_ = "/search?q=h3"},

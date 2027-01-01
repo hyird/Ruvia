@@ -138,7 +138,7 @@ void validate_response_header_syntax(const http_field_classification& field, std
 
 void validate_response_header_value(const http_field_classification& field, std::string_view value, http_field_list_role role) {
     const auto kind = field.kind_;
-    if (kind == http_field_kind::other && field.response_bit_ != response_header_location && field.response_bit_ != response_header_set_cookie) {
+    if (field.name_.empty()) {
         return;
     }
     http_connection_options connection_options;
@@ -311,9 +311,12 @@ bool valid_http_response_metadata(const http_response_headers& headers, http_sta
 
 bool valid_partial_response_fields(const http_response_headers& headers, std::optional<std::uint64_t> content_length) noexcept {
     const auto* range = http_response_header_state_access::known_header(headers, response_header_content_range);
-    const auto [type, parameters] = split_http_field_parameters(http_response_header_state_access::known_header_value(headers, response_header_content_type));
-    if (http_ascii_equals_ignore_case(type, "multipart/byteranges")) {
-        return !range && content_length != 0 && multipart_boundary_from_parameters(parameters).has_value();
+    if (const auto* content_type = http_response_header_state_access::known_header(headers, response_header_content_type)) {
+        const auto [type, parameters] = split_http_field_parameters(content_type->value());
+        if (http_ascii_equals_ignore_case(type, "multipart/byteranges")) {
+            // Locally generated Content-Type already checked the boundary on insertion.
+            return !range && content_length != 0 && (http_response_header_access::field_role(*content_type) == http_field_list_role::sender || multipart_boundary_from_parameters(parameters).has_value());
+        }
     }
     return range && valid_partial_content_range(range->value(), content_length, http_response_header_access::field_role(*range));
 }
@@ -1525,7 +1528,7 @@ bool http_connection_option_conflicts_with_managed_field(std::string_view option
         case http_field_kind::other:
             // Routing, integrity and origin authentication fields are not
             // connection options (RFC 9110 §§7.6.1, 7.6.3, 11.6; RFC 9530 §§2–4).
-            if (http_ascii_equals_ignore_case(option, "X-Forwarded-Host") || http_ascii_equals_ignore_case(option, "WWW-Authenticate") ||
+            if (http_ascii_equals_ignore_case(option, "X-Forwarded-Host") || field.name_ == "www-authenticate" || field.name_ == "from" ||
                 http_digest_field(option) != http_digest_scope::none) {
                 return true;
             }

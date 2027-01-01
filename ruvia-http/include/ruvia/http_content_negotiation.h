@@ -20,7 +20,7 @@ class http_request;
 // Validates one Content-Type field value, including RFC 9110's optional empty
 // semicolon-delimited parameter slots. Nonempty parameters require name=value
 // without whitespace around '='. A value with more than 64 nonempty parameters
-// is invalid.
+// is invalid. All multipart subtypes require a valid boundary (RFC 9110 §8.3.3).
 [[nodiscard]] bool is_valid_http_content_type_field_value(std::string_view value) noexcept;
 
 // Parses exactly one RFC 9110 qvalue (no surrounding whitespace), on the

@@ -201,10 +201,12 @@ public:
         return application_role_;
     }
 
-    // Callers check wire syntax and connection-specific rules. A field with
-    // no request identity needs neither a value parser nor a singleton bit.
-    [[nodiscard]] request_field_status validate(http_field_kind kind, std::string_view value) noexcept {
-        return kind == http_field_kind::other ? request_field_status::ok : validate_known(kind, value);
+    // Check direction even for fields without a request lookup slot.
+    [[nodiscard]] request_field_status validate(const http_field_classification& field, std::string_view value) noexcept {
+        if (application_role_ == http_field_list_role::sender && field.use_ == http_header_use::response) {
+            return request_field_status::invalid;
+        }
+        return field.kind_ == http_field_kind::other ? request_field_status::ok : validate_known(field.kind_, value);
     }
 
     // True once a field that may occur only once (Host and every

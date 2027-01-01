@@ -11,6 +11,10 @@ namespace ruvia::detail {
 
 inline constexpr std::size_t offer_batch_size = 8;
 
+enum class http_media_type_use { syntax,
+    content_type };
+
+[[nodiscard]] bool valid_http_media_type(std::string_view value, http_media_type_use use) noexcept;
 [[nodiscard]] bool valid_generated_accept_query(std::string_view value) noexcept;
 
 struct offer_selection final {

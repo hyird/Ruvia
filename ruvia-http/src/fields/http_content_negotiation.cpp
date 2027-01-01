@@ -15,6 +15,7 @@
 #include "fields/http_negotiation_common.h"
 #include "fields/http_sf_parser.h"
 #include "message/http_message_access.h"
+#include "multipart/http_multipart_syntax.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_request.h"
@@ -725,11 +726,26 @@ void http_accumulate_media_type_acceptance(std::string_view accept, std::span<me
 
 }  // namespace
 
+bool valid_http_media_type(std::string_view value, http_media_type_use use) noexcept {
+    const auto [token, suffix] = split_http_field_parameters(value);
+    http_media_type_parts parts;
+    if (!http_parse_media_type_token(token, false, parts)) {
+        return false;
+    }
+    // RFC 9110 §8.3.3: the boundary identifies the parts of an actual
+    // representation, not a media type advertised in Accept-Patch.
+    if (use == http_media_type_use::content_type && http_ascii_equals_ignore_case(parts.type_, "multipart")) {
+        return multipart_boundary_from_parameters(suffix).has_value();
+    }
+    http_media_type_parameters::storage_type storage;
+    return http_media_type_parameters{&storage}.parse(suffix, parts);
+}
+
 // RFC 10008 §3: the SF item contains only the media range; its
 // parameters are SF Strings or Tokens, not Accept weights. A single
 // field line never needs the scanner's cross-line string storage.
 bool valid_generated_accept_query(std::string_view value) noexcept {
-    http_sf_parser parser(value, http_field_list_role::sender);
+    http_sf_parser parser(value, http_sf_parser::mode::generate_rfc9651);
     for (;;) {
         http_sf_value item;
         http_media_type_parts range;
@@ -848,10 +864,7 @@ std::string_view http_media_type_only(borrowed_text value) noexcept {
 }
 
 bool is_valid_http_content_type_field_value(std::string_view value) noexcept {
-    detail::http_media_type_parts parts;
-    detail::http_media_type_parameters::storage_type storage;
-    detail::http_media_type_parameters parameters{&storage};
-    return detail::http_parse_media_type(value, parts, parameters);
+    return detail::valid_http_media_type(value, detail::http_media_type_use::content_type);
 }
 
 void http_accept_match::update_media_type(std::string_view field, std::string_view offered) noexcept {

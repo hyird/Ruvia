@@ -750,6 +750,49 @@ TEST(Ruvia, http1_stream_independent_plan_cannot_relax_request_persistence) {
     }
 }
 
+TEST(Ruvia, http1_extension_method_preserves_response_framing_across_plans) {
+    const auto parsed = parse_http1_request_message("head / HTTP/1.1\r\nHost: example.test\r\n\r\n");
+    ASSERT_TRUE(parsed.complete());
+    const auto& request = parsed.state_.request();
+    ASSERT_EQ(request.known_method(), http_known_method::unknown);
+    ruvia::http_response response;
+    response.static_body(ruvia::static_text{"abc"});
+    const auto committed = ruvia::commit_http1_final_response(response, parsed.state_.connection_plan().require_close());
+    ASSERT_TRUE(committed);
+    ruvia::http_response_head_buffer output;
+    output.append("previous");
+    for (const auto method : {http_known_method::head, http_known_method::connect, http_known_method::get}) {
+        const auto buffered = ruvia::plan_http1_buffered_response_head(ruvia::plan_buffered_http_response_write(method, response), *committed);
+        EXPECT_EQ(ruvia::append_http1_response_head(response, output, buffered), tl::unexpected(ruvia::http_response_head_error::response_plan_mismatch));
+    }
+    EXPECT_EQ(output.view(), "previous");
+    output.reset();
+    const auto correct = ruvia::plan_http1_buffered_response_head(ruvia::plan_buffered_http_response_write(request.known_method(), response), *committed);
+    ASSERT_TRUE(ruvia::append_http1_response_head(response, output, correct));
+    EXPECT_TRUE(correct.send_body());
+    EXPECT_NE(output.view().find("\r\nContent-Length: 3\r\n"), std::string_view::npos);
+
+    // An independent plan can acquire the request method once. A later
+    // stream must not reinterpret that extension as HEAD or CONNECT.
+    const auto independent = ruvia::plan_http1_request_connection(http_protocol_version::http11);
+    const auto stream = ruvia::plan_http1_response_stream(request, independent, http1_close_policy::allow_reuse, ruvia::http1_request_body_consumption::complete);
+    const auto prepared = ruvia::prepare_http1_response_stream_head(ruvia::http_response{}, stream);
+    ASSERT_TRUE(prepared);
+    output.reset();
+    const auto wrong = ruvia::plan_http1_response_stream_head(ruvia::plan_http_response_body(http_known_method::head, prepared->response().status()), prepared->connection_plan(), ruvia::http1_message_framing::chunked());
+    EXPECT_EQ(ruvia::append_http1_response_head(prepared->response(), output, wrong), tl::unexpected(ruvia::http_response_head_error::response_plan_mismatch));
+    EXPECT_TRUE(output.view().empty());
+    ASSERT_TRUE(ruvia::append_http1_response_head(prepared->response(), output, prepared->response_head_plan()));
+    EXPECT_NE(output.view().find("\r\nTransfer-Encoding: chunked\r\n"), std::string_view::npos);
+
+    const auto tunnel = parse_http1_request_message("CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n");
+    ASSERT_TRUE(tunnel.complete());
+    const auto mixed = ruvia::plan_http1_response_stream(tunnel.state_.request(), parsed.state_.connection_plan(), http1_close_policy::allow_reuse, ruvia::http1_request_body_consumption::complete);
+    const auto rejected = ruvia::prepare_http1_response_stream_head(ruvia::http_response{}, mixed);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error(), ruvia::http_response_head_error::response_plan_mismatch);
+}
+
 TEST(Ruvia, http1_connect_independent_plans_preserve_the_tunnel_boundary) {
     const auto parsed = parse_http1_request_message("CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n");
     ASSERT_TRUE(parsed.complete());
