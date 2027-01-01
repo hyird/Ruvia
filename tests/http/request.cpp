@@ -1750,6 +1750,27 @@ TEST(Ruvia, http_accept_registered_charset_defaults_and_aliases) {
     EXPECT_EQ(media_quality({"text/plain;charset=csKOI8U"}, "text/plain;charset=KOI8-R"), 0);
 }
 
+TEST(Ruvia, unicode_charset_alias_exclusions_do_not_apply_to_related_encodings) {
+    constexpr auto charset = http_accept_token_match_mode::charset;
+    for (const auto& [alias, name, distinct] : {
+             std::tuple{"csUnicode", "ISO-10646-UCS-2", "UTF-16"},
+             std::tuple{"csUCS4", "ISO-10646-UCS-4", "UTF-32"},
+             std::tuple{"csUnicode11", "UNICODE-1-1", "ISO-10646-UCS-2"},
+             std::tuple{"csUnicode11UTF7", "UNICODE-1-1-UTF-7", "UTF-7"},
+             std::tuple{"csUTF7", "UTF-7", "UTF-7-IMAP"},
+             std::tuple{"csUTF7IMAP", "UTF-7-IMAP", "UTF-7"},
+             std::tuple{"csSCSU", "SCSU", "BOCU-1"},
+             std::tuple{"csCESU8", "CESU-8", "UTF-8"},
+             std::tuple{"csBOCU1", "BOCU-1", "SCSU"},
+         }) {
+        const auto exclusion = std::string(alias) + ";q=0";
+        EXPECT_EQ(token_quality({"*", exclusion}, name, charset), 0) << alias;
+        EXPECT_EQ(token_quality({"*", exclusion}, distinct, charset), 1000) << alias;
+    }
+    EXPECT_EQ(media_quality({R"(text/plain;charset="csCESU-8";q=0, text/*)"}, "text/plain;charset=CESU-8"), 0);
+    EXPECT_EQ(media_quality({"text/plain;charset=BOCU-1;q=.3"}, "text/plain;charset=csBOCU-1"), 300);
+}
+
 TEST(Ruvia, http_accept_language_and_charset_token_negotiation) {
     constexpr auto lang = http_accept_token_match_mode::language_prefix;
     constexpr auto exact = http_accept_token_match_mode::exact;
