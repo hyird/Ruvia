@@ -569,15 +569,11 @@ std::optional<websocket_event> websocket_protocol::next_event() & {
                 .next_data_frame_ = impl_->inbound_fragments_ ? websocket_next_data_frame::continuation : websocket_next_data_frame::first,
                 .prior_payload_bytes_ = impl_->reassembly_.size() + batch.size(),
                 .pending_utf8_bytes_ = impl_->inbound_fragments_ ? impl_->inbound_fragments_->utf8_.missing_bytes() : 0,
+                .max_frame_bytes_ = &impl_->input_ == &impl_->owned_input_ ? impl_->max_buffered_input_bytes_ : (std::numeric_limits<std::size_t>::max)(),
             };
             const auto read = websocket_try_read_frame(impl_->input_, impl_->pending_consume_, impl_->receive_message_limit_, frame_options);
             if (const auto* need_input = read.get_if<websocket_frame_need_input>()) {
                 missing = need_input->missing_bytes();
-                // Only an external buffer can grow independently of feed().
-                // If this frame alone cannot fit, smaller feeds cannot help.
-                if (&impl_->input_ == &impl_->owned_input_ && (impl_->input_.size() >= impl_->max_buffered_input_bytes_ || missing > impl_->max_buffered_input_bytes_ - impl_->input_.size())) {
-                    return impl_->fail(websocket_protocol_failure::message_too_large);
-                }
                 break;
             }
             if (const auto* failure = read.get_if<websocket_frame_read_failure>()) {

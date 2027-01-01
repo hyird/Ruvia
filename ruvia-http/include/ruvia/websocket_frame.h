@@ -121,6 +121,8 @@ struct websocket_frame_read_options final {
     std::size_t prior_payload_bytes_{0};
     // Bytes needed to complete a split scalar in uncompressed text.
     std::size_t pending_utf8_bytes_{0};
+    // Wire capacity for one frame, including extended length and masking key.
+    std::size_t max_frame_bytes_{(std::numeric_limits<std::size_t>::max)()};
 };
 
 struct websocket_frame_header_options final {

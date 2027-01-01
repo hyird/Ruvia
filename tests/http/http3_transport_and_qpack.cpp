@@ -1165,9 +1165,10 @@ TEST(Ruvia, http3_control_ids_consume_the_entire_payload_before_dispatch) {
         append_http3_wire_frame(wire, type, payload);
         std::string_view bytes(wire);
         if (split) {
-            const auto prefix = bytes.substr(0, bytes.size() - payload.size() + 1);
-            ASSERT_EQ(receive_http3_wire(receiver, stream, prefix, false, peers.timestamp_, log).status_, ruvia::http3_transport_status::accepted);
-            bytes.remove_prefix(prefix.size());
+            const auto header = bytes.substr(0, bytes.size() - payload.size());
+            ASSERT_EQ(receive_http3_wire(receiver, stream, header, false, peers.timestamp_, log).status_, ruvia::http3_transport_status::accepted);
+            // The first ID octet already contradicts the declared length.
+            bytes = payload.substr(0, 1);
         }
         const auto result = receive_http3_wire(receiver, stream, bytes, false, peers.timestamp_, log);
         EXPECT_EQ(result.error_code_, client && type == 0x0d ? ruvia::http3_error_code::frame_unexpected : ruvia::http3_error_code::frame_error);
@@ -1185,6 +1186,9 @@ TEST(Ruvia, http3_control_ids_consume_the_entire_payload_before_dispatch) {
             check(false, 0x0d, payload, split);
         }
     }
+    // PRIORITY_UPDATE can have a field value after the ID, but even
+    // without one the four-byte ID cannot fit in a two-byte payload.
+    check(false, 0xf0700, std::string_view("\x80\0", 2), true);
 }
 
 TEST(Ruvia, http3_max_push_id_allows_equal_values_but_not_decreasing_credit) {

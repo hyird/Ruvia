@@ -542,7 +542,9 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
                 // RFC 9114 §§7.1, 7.2.6–7: exactly one varint. nghttp3
                 // otherwise dispatches GOAWAY and parses extra bytes as frames.
                 const auto id = control_integer_.take(payload);
-                if (!id && !ended) {
+                // The first octet fixes the width even across reads. An
+                // incomplete ID must consume exactly the remaining frame.
+                if (!id && control_integer_.remaining_bytes() == control_scanner_.remaining_payload()) {
                     return true;
                 }
                 if (!id || !ended || !payload.empty()) {
@@ -561,7 +563,7 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
                     if ((*id & 3U) != 0 || *id / 4 >= client_stream_limit_) {
                         record_protocol_error(NGHTTP3_ERR_H3_ID_ERROR);
                     }
-                } else if (ended) {
+                } else if (ended || control_integer_.remaining_bytes() > control_scanner_.remaining_payload()) {
                     record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);
                 }
             } else if (type == static_cast<std::uint64_t>(http3_frame_type::origin) && role_ == http_connection_role::client && receive_origin_advertisements_) {

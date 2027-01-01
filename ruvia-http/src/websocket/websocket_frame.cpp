@@ -4,7 +4,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <limits>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -132,12 +131,16 @@ websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer, std
     const auto raw = buffer.mutable_bytes();
     const auto available = raw.size();
     const bool masked = options.masking_ == websocket_frame_masking::masked;
+    const auto mask_bytes = masked ? std::size_t{4} : std::size_t{0};
     if (available < 2) {
         // Every legal first octet admits a zero-length payload with the
         // expected mask bit. Fail on impossible flags or opcodes now, even
         // if the peer never sends the length (RFC 6455 §§5.2, 5.4–5.5).
         if (available == 1 && !decode_websocket_frame_start(raw[0], masked ? std::byte{0x80} : std::byte{}, options)) {
             return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
+        }
+        if (available != 0 && options.max_frame_bytes_ < 2 + mask_bytes) {
+            return {0, websocket_frame_read_failure(websocket_protocol_failure::message_too_large)};
         }
         return {0, websocket_frame_need_input{}};
     }
@@ -184,15 +187,15 @@ websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer, std
     if (frame_start->kind() == websocket_frame_kind::continuation && frame_start->final() && length < options.pending_utf8_bytes_) {
         return {0, websocket_frame_read_failure(websocket_protocol_failure::invalid_payload_data)};
     }
+    // The length prefix already gives a lower bound. A smaller feed
+    // cannot make a frame fit a fixed input buffer (RFC 6455 §10.4).
+    const auto payload_offset = header_size + mask_bytes;
+    if (payload_offset > options.max_frame_bytes_ || length > options.max_frame_bytes_ - payload_offset) {
+        return {0, websocket_frame_read_failure(websocket_protocol_failure::message_too_large)};
+    }
     if (available < header_size) {
         return {0, websocket_frame_need_input{}};
     }
-    const auto mask_bytes = masked ? std::size_t{4} : std::size_t{0};
-    // header_size is at most 10, so only the payload length can overflow.
-    if (length > static_cast<std::uint64_t>((std::numeric_limits<std::size_t>::max)() - header_size - mask_bytes)) {
-        return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
-    }
-    const auto payload_offset = header_size + mask_bytes;
     const auto total_frame_bytes = payload_offset + static_cast<std::size_t>(length);
     const auto missing = available < total_frame_bytes ? total_frame_bytes - available : 0;
     const bool close = frame_start->kind() == websocket_frame_kind::close;

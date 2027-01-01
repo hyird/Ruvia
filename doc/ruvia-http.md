@@ -2577,6 +2577,8 @@ RFC 9111 / RFC 9213 缓存相关字段的解析与改写原语：`Cache-Control`
 | `format_http_vary_cache_key(vary, request_headers)` | 通配时返回 `std::nullopt`；否则按 `field_names()` 顺序生成 `name:1:value`（存在）或 `name:0`（缺失），每行以 `\n` 结尾。去除值首尾 OWS，多行 `Cookie` 以 `"; "` 连接（RFC 9113 §8.2.3、RFC 9114 §4.2.1），其他多行字段以 `", "` 连接。`Accept`、`Accept-Charset`、`Accept-Encoding`、`Accept-Language` 把媒体类型、字符集、内容编码、语言范围和参数名按 ASCII 转为小写，并在引号外将逗号、分号统一为分隔符后一个空格。`Accept` 的 `charset` 值即使带引号也不区分大小写；媒体参数按解转义后的值匹配，可写成 token 的值不区分有无引号。`Accept-Encoding` 中 `x-gzip`、`x-compress` 分别等同 `gzip`、`compress`。四种协商字段按数值匹配合法权重，如 `q=0.50` 与 `q=0.5`；单个末尾 `q=1` 等同省略权重，但若它使 `Accept` 媒体范围超过 64 个非空参数，则保留该权重。重复权重、`q="1"`、`q=1.0000` 不按默认权重处理。保留其他参数值的大小写、引号内空白、分隔符和列表顺序。其余字段保留值内部的字节，不推断空白是否有语义（[RFC 9111 §4.1](https://www.rfc-editor.org/rfc/rfc9111.html#section-4.1)、[RFC 9110 §§8.4.1、12.4.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.4.2)） |
 | `http_vary_requests_match(vary, a, b)` | 两个请求的缓存键均存在且相等时返回 `true`；通配时恒为 `false` |
 
+若 `Vary` 选中的任一请求字段值含非法控制字符，则不生成缓存键（`std::nullopt`），即使与自身比较也返回 `false`。这同样适用于直接传入的字段视图，不要求先经线路解析。
+
 四个协商字段在生成缓存键和匹配时均忽略引号外的空列表成员，包括同名字段中的空行；字段存在但列表为空仍不同于字段缺失（[RFC 9110 §5.6.1.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.1.2)、[RFC 9111 §4.1](https://www.rfc-editor.org/rfc/rfc9111.html#section-4.1)）。
 
 `Vary: Accept` 比较和生成缓存键时，只有明确写出 `text/plain` 的成员才对 `format`、`delsp` 的值忽略 ASCII 大小写（[RFC 3676 §4](https://www.rfc-editor.org/rfc/rfc3676.html#section-4)）。例如 `text/plain;format="Flowed"` 与 `text/plain;format=flowed` 等价，通配范围和其他媒体类型保留这两个参数值的大小写。
@@ -2605,6 +2607,7 @@ RFC 9111 / RFC 9213 缓存相关字段的解析与改写原语：`Cache-Control`
 
 - **304 准入**：任一方的 `Connection` 语法无效、超出预算，或将 `ETag`、`Last-Modified`、`Date`、`Content-Encoding` 声明为逐跳字段时，`match_http_cache_validators` 返回 `none`，`merge_http_304_response_headers` 返回 `false` 且不修改缓存。其他逐跳字段不参与合并（[RFC 9110 §7.6.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.1)）。
 - **编码栈**：`304` 省略 `Content-Encoding` 时保留已存编码及顺序，包括语法合法的未知编码。已存编码列表语法错误时拒绝刷新，不改变缓存字段（[RFC 9110 §8.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.4)、[RFC 9111 §3.2](https://www.rfc-editor.org/rfc/rfc9111.html#section-3.2)）。
+- **字段行错误**：`304` 中任一字段名非法或字段值含非法控制字符时，`merge_http_304_response_headers` 返回 `false`，原缓存不变。即使该行不参与合并，也不能丢弃它再选取后续同名行（[RFC 9110 §5.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.5)）。
 - **重算年龄**：只采用验证响应首个 `Age` 列表成员（RFC 9111 §5.1）；没有首项或首项无效时清除旧 `Age`，避免用旧响应的年龄计算新一次验证（§4.2.3）。
 
 ### 9.2 [`"ruvia/http_representation.h"`](../ruvia-http/include/ruvia/http_representation.h)
@@ -4639,7 +4642,7 @@ nghttp3 在帧层识别的格式错误（伪首部缺失或非法、连接专属
 - 在完整帧边界收到 FIN 时，服务端若未收到请求 `HEADERS`，以 `request_incomplete`（`H3_REQUEST_INCOMPLETE`）复位响应方向；客户端若未收到最终响应头（包括流为空或只有 `1xx`），以 `H3_MESSAGE_ERROR` 复位请求方向。两者都只报告该流的 `RESET_STREAM`，不再要求对端停止发送，其他流可继续。截断帧和非法帧顺序仍属连接错误；完整 `HEADERS` 等待 QPACK 解阻不算缺失头（[RFC 9114 §4.1](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1)、[§4.3.2](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.2)、[§7.2.8](https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.8)）。
 - 同一 SETTINGS 帧内重复已知标识符触发 `H3_SETTINGS_ERROR`，即使两次的整数编码长度不同。两端收到保留标识符 `0x00`、`0x02..0x05` 或非 `0` / `1` 的 `ENABLE_CONNECT_PROTOCOL` 也报 `H3_SETTINGS_ERROR`（[RFC 9114 §11.2.2](https://www.rfc-editor.org/rfc/rfc9114.html#section-11.2.2)、[RFC 9220 §3](https://www.rfc-editor.org/rfc/rfc9220.html#section-3)）。未知设置及 `0x1f * N + 0x21` 探测设置忽略；第二个 SETTINGS 帧触发 `H3_FRAME_UNEXPECTED`，不改变首帧已公布的限制（RFC 9114 §§7.2.4、9）。
 - 客户端收到服务端发起的双向流即报 `stream_creation_error`，即使先到达的是 `RESET_STREAM` 或 `STOP_SENDING` 而非数据（RFC 9114 §6.1、RFC 9000 §3.2）。
-- 控制流的首帧不是 `SETTINGS` 时先报 `missing_settings`。`GOAWAY`、`MAX_PUSH_ID`、`CANCEL_PUSH` 的载荷必须恰为一个完整变长整数，截断或多余字节均报 `frame_error`；校验完整载荷后才执行操作。`MAX_PUSH_ID` 可重复相同值，减小则报 `id_error`（RFC 9114 §§6.2.1、7.1、7.2）。
+- 控制流的首帧不是 `SETTINGS` 时先报 `missing_settings`。`GOAWAY`、`MAX_PUSH_ID`、`CANCEL_PUSH` 的载荷必须恰为一个完整变长整数。若 ID 首字节指示的编码宽度与载荷长度不符，立即报 `frame_error`；校验完整载荷后才执行操作。`MAX_PUSH_ID` 可重复相同值，减小则报 `id_error`（RFC 9114 §§6.2.1、7.1、7.2）。
 - 推送流、`PUSH_PROMISE`、`CANCEL_PUSH` 或推送型 `PRIORITY_UPDATE` 引用未获准的推送 ID 时触发 `id_error`。允许推送的位置上，`PUSH_PROMISE` 的推送 ID 可跨多次输入；收齐变长整数才检查 ID，超出帧载荷或在整数中途收到 FIN 则报 `frame_error`。已建立的 CONNECT 隧道禁止该帧，识别帧头即报连接错误 `H3_FRAME_UNEXPECTED`，不等推送 ID；若此前的响应头等待 QPACK 解阻，则在确认隧道已建立后判定（RFC 9114 §§4.4、4.6、6.2.2、7.1、7.2.5，RFC 9204 §2.2.1）。
 - 请求型 `PRIORITY_UPDATE` 必须指向累计额度内的客户端双向请求流，否则报 `id_error`，即使优先级字段过长而被忽略。流方向非法为 `stream_creation_error`，帧方向或位置非法为 `frame_unexpected`；两种 `PRIORITY_UPDATE` 均只允许出现在客户端控制流上（RFC 9218 §7.2）。导致连接错误的更新之后，同批输入中的 `GOAWAY` 不再生效。
 
@@ -5314,6 +5317,8 @@ RFC 6455 §5.2–§5.5 底层帧头编解码、共享关闭码/opcode/掩码键�
 | `websocket_frame_view`、`websocket_frame_need_input`、`websocket_frame_read_failure`、`websocket_frame_read_result` | 复用 [`decode_step`](#api-decode-step-h) 单步结果模型：`websocket_frame_need_input::missing_bytes()` 在帧头已完整且未超限时给出尚缺字节数（帧头自身不完整时为 `0`）；`websocket_frame_view` 暴露借用 `buffer` 的已解掩码帧（`kind()`、`text()`、`bytes()`、`final()`、`compressed()`）；`websocket_frame_read_failure` 携带 `websocket_protocol_failure` |
 | `consume_websocket_read_frame(buffer, pending_consume)` | 消费上一帧占用的 `pending_consume` 前缀字节并清零 `pending_consume`；`buffer` 排空后按 `websocket_retained_buffer_bytes`（16 KiB）收缩容量 |
 | `websocket_try_read_frame(buffer, pending_consume, message_limit, options)` | 先调用 `consume_websocket_read_frame` 释放上一帧，再单遍校验帧头、控制帧 125 字节上限、数据帧 `message_limit`、Close 载荷并原地解掩码。非法 opcode、保留位、控制帧分片及续帧顺序在首字节即可报告 `protocol_error`；控制帧使用 126/127 长度标记或 Close 长度为 1 时在第二字节判错。Close 载荷的前两字节到齐即可报告非法状态码，不等待可选的原因文本。载荷长度须用最短编码（RFC 6455 §5.2）；64 位长度的高六字节全零时不再等待低两字节。成功时将整帧线上字节数写入 `pending_consume`（等于 `consumed_bytes()`），返回的 `websocket_frame_view` 借用 `buffer` 直到下一次调用或 `consume_websocket_read_frame()` |
+
+扩展长度尚未收齐时，若已知高位表明整帧必然超出接收缓冲区可表示的大小，即使消息额度仍有余量，也立即报 `1009`。
 
 Close 状态码的高字节若已排除全部合法取值，立即返回 `protocol_error`，不等待低字节。原因文本的 UTF-8 前缀一旦无法在声明的帧长内补全，即使帧未收齐也立即返回 `invalid_payload_data`。未消费的帧保留线上字节（包括掩码）。调用方应终止连接，不能跳过错误继续通信。
 

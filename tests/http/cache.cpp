@@ -607,6 +607,19 @@ TEST(RuviaHttpPublicApi, vary_never_reuses_a_partial_set_of_selecting_fields) {
     }
 }
 
+TEST(RuviaHttpPublicApi, vary_rejects_invalid_selecting_values_even_after_a_matching_prefix) {
+    const auto vary = ruvia::parse_http_vary("Accept, X-Label");
+    const std::array valid{http_header_view{"Accept", "text/plain"}, http_header_view{"X-Label", "blue"}};
+    for (const auto field : {http_header_view{"Accept", "text/plain\nx-label:0"}, http_header_view{"X-Label", "blue\r"}, http_header_view{"X-Label", std::string_view{"a\0b", 3}}}) {
+        const std::array invalid{valid[0], valid[1], field};
+        EXPECT_FALSE(ruvia::format_http_vary_cache_key(vary, invalid));
+        EXPECT_FALSE(ruvia::format_http_vary_cache_key(vary, std::span(invalid).last(1)));
+        EXPECT_FALSE(ruvia::http_vary_requests_match(vary, invalid, invalid));
+        EXPECT_FALSE(ruvia::http_vary_requests_match(vary, valid, invalid));
+        EXPECT_FALSE(ruvia::http_vary_requests_match(vary, invalid, valid));
+    }
+}
+
 TEST(RuviaHttpPublicApi, vary_ignores_empty_negotiation_members_but_not_quoted_commas_or_field_presence) {
     const auto vary = ruvia::parse_http_vary("Accept, Accept-Encoding");
     const std::array split{http_header_view{"Accept", R"(, text/plain;profile="a,,b", ,)"}, http_header_view{"Accept", ""}, http_header_view{"Accept", ", text/html, , application/json,"}, http_header_view{"Accept-Encoding", ", ,"}};
@@ -1061,6 +1074,21 @@ TEST(RuviaHttpPublicApi, cache_304_rejects_ambiguous_metadata_even_with_a_matchi
         EXPECT_EQ(cached.header("Age"), "40");
         EXPECT_FALSE(cached.header(pair[0].name()));
     }
+}
+
+TEST(RuviaHttpPublicApi, cache_304_rejects_malformed_field_lines_before_filtering_or_selecting_first_values) {
+    constexpr http_header_view tag{"ETag", R"("v1")"};
+    auto cached = make_resp({tag, {"Age", "40"}, {"Cache-Control", "max-age=30"}});
+    for (const auto field : {http_header_view{"Bad Name", "x"}, http_header_view{"Age", "1\r2"}, http_header_view{"Expires", "0\n"}, http_header_view{"Content-Type", std::string_view{"a\0b", 3}}}) {
+        SCOPED_TRACE(field.name());
+        EXPECT_FALSE(merge_304(cached, {tag, {"Cache-Control", "max-age=90"}, field, {"age", "1"}, {"expires", kOriginDate}}));
+        EXPECT_EQ(cached.header("Cache-Control"), "max-age=30");
+        EXPECT_EQ(cached.header("Age"), "40");
+        EXPECT_FALSE(cached.header("Expires"));
+    }
+    ASSERT_TRUE(merge_304(cached, {tag, {"Age", " 10\t"}, {"age", "1"}, {"X-Label", "\tblue "}}));
+    EXPECT_EQ(cached.header("Age"), "10");
+    EXPECT_EQ(cached.header("X-Label"), "blue");
 }
 
 TEST(RuviaHttpPublicApi, cache_304_freshening_header_merge_aliasing_and_atomicity) {

@@ -30,6 +30,10 @@ public:
         return remaining_ != 0;
     }
 
+    [[nodiscard]] unsigned remaining_bytes() const noexcept {
+        return remaining_;
+    }
+
     [[nodiscard]] std::optional<std::uint64_t> take(std::span<const std::byte>& bytes) noexcept {
         while (!bytes.empty()) {
             const auto byte = std::to_integer<unsigned>(bytes.front());

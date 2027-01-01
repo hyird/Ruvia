@@ -1120,11 +1120,22 @@ TEST(Ruvia, ws_owned_input_rejects_frames_that_cannot_fit_after_backpressure) {
     expect_error(receiver, 1009, websocket_termination::message_too_large);
     EXPECT_EQ(drain(receiver), "\x88\x02\x03\xf1"sv);
 
-    // An incomplete extended length can fill the buffer before a payload
-    // length is known. A borrowed input can instead grow outside feed().
-    websocket_protocol short_header({.max_buffered_input_bytes_ = positive_size(2)});
-    feed_ok(short_header, "\x82\xfe"sv);
-    expect_error(short_header, 1009, websocket_termination::message_too_large);
+    // Even an incomplete header can rule out every legal frame that
+    // would fit, without filling the buffer or receiving the masking key.
+    for (const auto& [limit, prefix] : {std::pair{5U, "\x82"sv}, std::pair{2U, "\x82\xfe"sv}, std::pair{133U, "\x82\xfe"sv}, std::pair{263U, "\x82\xfe\x01"sv}}) {
+        websocket_protocol short_header({.max_buffered_input_bytes_ = positive_size(limit)});
+        feed_ok(short_header, prefix);
+        expect_error(short_header, 1009, websocket_termination::message_too_large);
+    }
+    websocket_protocol exact({.max_buffered_input_bytes_ = positive_size(134)});
+    const std::string payload(126, 'x');
+    feed_ok(exact, "\x82\xfe"sv);
+    ASSERT_FALSE(exact.next_event());
+    feed_ok(exact, "\x00\x7e\0\0\0\0"sv);
+    feed_ok(exact, payload);
+    expect_message(exact, payload, websocket_opcode::binary);
+
+    // A borrowed input can grow outside feed().
     http_io_buffer external;
     websocket_protocol borrowed(external, {.max_buffered_input_bytes_ = positive_size(8)});
     feed_ok(borrowed, "\x82\x83"sv);

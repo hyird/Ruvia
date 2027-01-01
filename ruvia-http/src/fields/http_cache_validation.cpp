@@ -47,6 +47,12 @@ public:
             --fields_left_;
             if (http_ascii_equals_ignore_case(field.name(), field_name_)) {
                 line_ = http_trim_ows(field.value());
+                // Raw header views can bypass wire parsing. In particular,
+                // a newline cannot be data in the line-delimited cache key.
+                if (!is_valid_http_field_value_bytes(line_)) {
+                    valid_ = false;
+                    return false;
+                }
                 if (quote_ == quote_mode::none) {
                     parameter_ = parameter_kind::other;
                     if (fold_separators_) {
@@ -205,6 +211,10 @@ public:
             return "; ";
         }
         return next_member();
+    }
+
+    [[nodiscard]] bool valid() const noexcept {
+        return valid_;
     }
 
     [[nodiscard]] bool matches(vary_header_value_cursor& other) noexcept {
@@ -371,6 +381,7 @@ private:
     std::string_view field_name_;
     std::string_view line_;
     bool fold_separators_;
+    bool valid_{true};
     detail::http_media_type_parts media_{};
     int weight_budget_{};
     quote_mode quote_{quote_mode::none};
@@ -592,6 +603,9 @@ std::optional<std::string> format_http_vary_cache_key(const http_vary_spec& vary
     for (const auto& field_name : vary.field_names()) {
         vary_header_value_cursor cursor(request_headers, field_name);
         if (!cursor.next_line(true)) {
+            if (!cursor.valid()) {
+                return std::nullopt;
+            }
             key.append(field_name).append(":0\n");
             continue;
         }
@@ -607,6 +621,9 @@ std::optional<std::string> format_http_vary_cache_key(const http_vary_spec& vary
             key.append(part);
             part = cursor.next_part();
         }
+        if (!cursor.valid()) {
+            return std::nullopt;
+        }
         key.push_back('\n');
     }
     return result;
@@ -619,7 +636,7 @@ bool http_vary_requests_match(const http_vary_spec& vary, const http_header_rang
     for (const auto& field_name : vary.field_names()) {
         vary_header_value_cursor first_cursor(first_request, field_name);
         vary_header_value_cursor second_cursor(second_request, field_name);
-        if (!first_cursor.matches(second_cursor)) {
+        if (!first_cursor.matches(second_cursor) || !first_cursor.valid() || !second_cursor.valid()) {
             return false;
         }
     }
@@ -749,10 +766,16 @@ bool merge_http_304_response_headers(editable_http_headers cached_headers, const
     bool expires_seen = false;
     for (auto field : not_modified_headers) {
         const auto name = field.name();
-        if (!is_valid_http_header_name(name) || !is_valid_http_header_value(field.value()) || is_http_hop_by_hop_or_nominated_field(name, nominated) || is_http_304_cache_merge_excluded_header(name)) {
+        // Reject malformed field lines before filtering (RFC 9110 §5.5).
+        // Dropping one could promote a later Age or Expires to first place.
+        const auto value = http_trim_ows(field.value());
+        if (!is_valid_http_header_name(name) || !is_valid_http_field_value_bytes(value)) {
+            return false;
+        }
+        if (is_http_hop_by_hop_or_nominated_field(name, nominated) || is_http_304_cache_merge_excluded_header(name)) {
             continue;
         }
-        field = http_header_view::forward(name, field.value());
+        field = http_header_view::forward(name, value);
         if (http_ascii_equals_ignore_case(name, "Age")) {
             // RFC 9111 §5.1: an invalid first Age is not repaired by a later one.
             if (std::exchange(age_seen, true)) {

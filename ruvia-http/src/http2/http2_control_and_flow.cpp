@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <exception>
 #include <functional>
 #include <optional>
 #include <string_view>
@@ -201,9 +200,6 @@ bool http2_engine::remember_idle_priority(std::uint32_t id, http_priority_fields
 std::optional<http_submit_status> http2_engine::local_request_admission_error() const noexcept {
     if (role_ != http_connection_role::client) {
         return http_submit_status::invalid_state;
-    }
-    if (!started_) {
-        std::terminate();
     }
     if (connection_error_ || drain_.draining() || nghttp2_session_get_next_stream_id(session_.get()) > http2_max_stream_id) {
         return http_submit_status::closed;

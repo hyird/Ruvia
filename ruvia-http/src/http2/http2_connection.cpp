@@ -199,6 +199,11 @@ http2_engine::http2_engine(const http2_engine_options& options) :
     abuse_budgets_(local_settings_.max_non_progress_frames_),
     credit_target_(http_received_data_target::create(return_credit, this)) {
     create_session();
+    std::array<nghttp2_settings_entry, 8> entries{};
+    const auto entry_count = http2_local_settings_entries(role_, enable_push_, enable_connect_protocol_, local_settings_, entries);
+    check_nghttp2(nghttp2_submit_settings(session_.get(), NGHTTP2_FLAG_NONE, entries.data(), entry_count));
+    check_nghttp2(nghttp2_session_set_local_window_size(session_.get(), NGHTTP2_FLAG_NONE, 0, static_cast<std::int32_t>((std::max)(local_settings_.initial_window_size_, std::uint32_t{65535}))));
+    flush_session();
 }
 
 http2_engine::~http2_engine() {
@@ -362,18 +367,6 @@ void http2_engine::flush_session() {
     }
 }
 
-void http2_engine::begin_connection() {
-    if (started_) {
-        return;
-    }
-    std::array<nghttp2_settings_entry, 8> entries{};
-    const auto entry_count = http2_local_settings_entries(role_, enable_push_, enable_connect_protocol_, local_settings_, entries);
-    check_nghttp2(nghttp2_submit_settings(session_.get(), NGHTTP2_FLAG_NONE, entries.data(), entry_count));
-    check_nghttp2(nghttp2_session_set_local_window_size(session_.get(), NGHTTP2_FLAG_NONE, 0, static_cast<std::int32_t>((std::max)(local_settings_.initial_window_size_, std::uint32_t{65535}))));
-    started_ = true;
-    flush_session();
-}
-
 int http2_engine::receive_input(std::string_view input) {
     while (!input.empty()) {
         const auto preface_bytes = (std::min)(input.size(), inbound_preface_remaining_);
@@ -506,7 +499,6 @@ http2_connection::http2_connection(const detail::http2_engine_options& options) 
         throw std::invalid_argument("invalid HTTP/2 local SETTINGS options");
     }
     impl_ = std::make_unique<detail::http2_engine>(options);
-    impl_->begin_connection();
 }
 
 http2_connection http2_connection::server(const http2_server_options& options) {
@@ -543,9 +535,6 @@ std::uint64_t http2_connection::received_stream_progress() const noexcept {
 
 http2_feed_status http2_connection::feed(borrowed_text input) & {
     auto& engine = *impl_;
-    if (!engine.started_) {
-        std::terminate();
-    }
     if (!engine.events_.empty()) {
         return http2_feed_status::events_pending;
     }

@@ -74,7 +74,6 @@ public:
 
     // --- session & nghttp2 callbacks (http2_connection.cpp) --------------------
     void create_session();
-    void begin_connection();
     void flush_session();
     void flush_output() noexcept;
     void fail_on_nghttp2_error(int error);
@@ -186,7 +185,6 @@ public:
     bool inbound_header_block_is_push_{false};
     bool end_header_block_on_payload_end_{false};
     http2_wire_observer wire_observer_;
-    bool started_{false};
     std::optional<http2_peer_settings> peer_settings_{};
     bool liveness_ping_outstanding_{false};
     std::uint32_t last_peer_stream_id_{0};
