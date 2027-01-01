@@ -3907,7 +3907,7 @@ enum class http_content_decode_error : std::uint8_t {
 | 符号 | 语义 |
 | --- | --- |
 | `http_content_coding_token(c)` | 上表 token。 |
-| `parse_http_content_coding_token(token)` | 去除首尾 OWS 后大小写不敏感匹配；`x-gzip` 为 `gzip`；空或其他 token 返回 `std::nullopt`。 |
+| `parse_http_content_coding_token(token)` | 调用方先去除首尾 OWS。匹配不区分大小写；`x-gzip` 为 `gzip`；空或其他 token 返回 `std::nullopt`。 |
 | `max_content_codings` | `8`。编码栈深度上限，防止对端构造无界解码级数：更长的 `Content-Encoding` 栈报告为不支持，更长的 `Transfer-Encoding` 栈被拒绝。 |
 | `is_http_transfer_coding(c)` | 本库支持的压缩传输编码为 `gzip`（含 `x-gzip`）和 `deflate`，不支持 RFC 9112 §7.2 另列的 `compress`（含 `x-compress`）。`br`、`zstd` 只用作内容编码。 |
 | `is_http_gzip_coding_token(token)` | 已修剪 token 是否为 `gzip` 或 `x-gzip`（大小写不敏感）。 |
@@ -3962,6 +3962,8 @@ public:
 ```
 
 本地生成请求或响应时，未编码的内容应省略 `Content-Encoding`，不能把 `identity` 单独或混在编码列表里发送（[RFC 9110 §8.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.4)）。接收和原样转发仍兼容 `identity`；`Accept-Encoding` 中仍可用它协商未编码的内容。
+
+本地生成 `Content-Encoding` 或 `Accept-Encoding` 时使用 `gzip`、`compress`，不接受 [IANA 已弃用的别名](https://www.iana.org/assignments/http-parameters/content-coding.csv) `x-gzip`、`x-compress`。接收时按对应的标准名称协商，转发时保留原拼写。识别别名不代表支持解码 `compress`。
 
 `http_content_coding_field_result` 是三态之一（只能由解析函数产生，可复制/移动构造、不可赋值）：
 

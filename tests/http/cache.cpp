@@ -1047,14 +1047,13 @@ TEST(RuviaHttpPublicApi, cache_validators_etags_content_encoding_and_dates) {
     EXPECT_EQ(ruvia::match_http_cache_validators(ce_stored, std::span(ce_val).first(2)), http_cache_validator_match::none);
 
     // Legacy compress / x-compress aliases without reordering.
-    constexpr std::array<std::string_view, 2> legacy{"compress, br", "X-Compress, br"};
-    for (std::size_t i = 0; i < 2; ++i) {
-        auto lc = make_resp({{"ETag", "\"legacy-v1\""}, {"Content-Encoding", legacy[i]}, {"Cache-Control", "max-age=30"}});
-        EXPECT_EQ(match_validators(lc, {{"ETag", "\"legacy-v1\""}, {"Content-Encoding", legacy[1 - i]}, {"Cache-Control", "max-age=120"}}), http_cache_validator_match::strong);
-        EXPECT_TRUE(merge_304(lc, {{"ETag", "\"legacy-v1\""}, {"Content-Encoding", legacy[1 - i]}, {"Cache-Control", "max-age=120"}}));
-        EXPECT_TRUE(ruvia::parse_cache_control(lc).max_age() == 120U && lc.header("Content-Encoding") == legacy[i]);
-        EXPECT_FALSE(merge_304(lc, {{"ETag", "\"legacy-v1\""}, {"Content-Encoding", "br, x-compress"}}));
-    }
+    auto lc = make_resp({{"ETag", "\"legacy-v1\""}, {"Content-Encoding", "compress, br"}, {"Cache-Control", "max-age=30"}});
+    const std::initializer_list<http_header_view> legacy{{"ETag", "\"legacy-v1\""}, {"Content-Encoding", "X-Compress, br"}, {"Cache-Control", "max-age=120"}};
+    EXPECT_EQ(match_validators(lc, legacy), http_cache_validator_match::strong);
+    EXPECT_EQ(ruvia::match_http_cache_validators(std::span(legacy), lc.headers()), http_cache_validator_match::strong);
+    EXPECT_TRUE(merge_304(lc, legacy));
+    EXPECT_TRUE(ruvia::parse_cache_control(lc).max_age() == 120U && lc.header("Content-Encoding") == "compress, br");
+    EXPECT_FALSE(merge_304(lc, {{"ETag", "\"legacy-v1\""}, {"Content-Encoding", "br, x-compress"}}));
 
     // Last-Modified 60s strength threshold, unvalidated merge, and adding ETag only on strong Last-Modified.
     auto lm = make_resp({{"Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT"}, {"Date", "Wed, 21 Oct 2015 07:28:59 GMT"}});

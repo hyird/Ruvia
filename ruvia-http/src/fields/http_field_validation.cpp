@@ -634,6 +634,9 @@ enum class cache_argument { flag,
             return valid_http_media_type(member, http_media_type_use::generated_accept) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
         }
         const auto [range, suffix] = split_http_field_parameters(member);
+        if (kind == http_field_kind::accept_encoding && is_legacy_coding_token(range)) {
+            return http_field_list_parse_status::malformed;
+        }
         const bool valid = kind == http_field_kind::accept_language ? valid_basic_language_range(range) : is_valid_http_header_name(range);
         return valid && parse_http_weight_parameter(suffix, http_field_list_role::sender) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
     }) == http_field_list_parse_status::ok;

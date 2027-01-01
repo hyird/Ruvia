@@ -722,7 +722,9 @@ TEST(RuviaHttpPublicApi, response_custom_codings_validators_vary_and_http1_round
     EXPECT_TRUE(ruvia::http_accepts_encoding(missing.msg().state_.request(), "custom") && !ruvia::http_accepts_encoding(empty.msg().state_.request(), "custom") && ruvia::http_accepts_encoding(empty.msg().state_.request(), "identity") && eval_ce(missing.msg(), cresp) == status::accepted && eval_ce(empty.msg(), cresp) == status::not_acceptable && msel.accepts("CuStOm", multi.msg().state_.request()) && msel.accepts("another", multi.msg().state_.request()) && !msel.accepts("compress", multi.msg().state_.request()));
     cresp.header("Content-Encoding", "gzip, CUSTOM, another");
     EXPECT_EQ(eval_ce(multi.msg(), cresp), status::accepted);
-    cresp.header("Content-Encoding", "compress, X-COMPRESS", ruvia::http_response_header_mode::append);
+    EXPECT_THROW(cresp.header("Content-Encoding", "compress, X-COMPRESS", ruvia::http_response_header_mode::append), std::invalid_argument);
+    EXPECT_EQ(eval_ce(multi.msg(), cresp), status::accepted);
+    cresp.header("Content-Encoding", "compress, COMPRESS", ruvia::http_response_header_mode::append);
     EXPECT_TRUE(eval_ce(multi.msg(), cresp) == status::not_acceptable && eval_ce(sreq.msg(), sresp) == status::absent);
     sresp.header("Content-Encoding", "gzip, CUSTOM, other, custom");
     EXPECT_EQ(eval_ce(sreq.msg(), sresp), status::accepted);

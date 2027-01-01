@@ -674,10 +674,10 @@ TEST(Ruvia, http1_client_connect_udp_errors_proxy_utf8_and_forwarding) {
     EXPECT_TRUE(std::holds_alternative<http1_client_request_prepare_error>(prepare_http1_client_request(origin, {.protocol_ = "connect-udp", .target_ = "/udp", .field_source_ = static_cast<ruvia::http_request_field_source>(0xff)}, output)));
 }
 
-TEST(Ruvia, http1_client_preserves_identity_content_encoding_only_when_forwarding) {
+TEST(Ruvia, http1_client_preserves_reserved_and_legacy_codings_only_when_forwarding) {
     std::array<char, 1024> output{};
-    for (const auto value : {"identity", "gzip, IdEntity"}) {
-        const http_header_view fields[] = {{"Content-Encoding", value}};
+    for (const auto field : {http_header_view{"Content-Encoding", "identity"}, {"Content-Encoding", "gzip, IdEntity"}, {"Content-Encoding", "br, X-Gzip"}, {"Content-Encoding", "x-compress"}, {"Accept-Encoding", "br, x-gzip;q=0"}, {"Accept-Encoding", "X-Compress ;q=0.5"}}) {
+        const http_header_view fields[] = {field};
         const auto generated = prepare_field_request(0, fields, output, http_request_field_source::generated);
         ASSERT_TRUE(std::holds_alternative<http1_client_request_prepare_error>(generated));
         EXPECT_EQ(std::get<http1_client_request_prepare_error>(generated), http1_client_request_prepare_error::invalid_header);
@@ -686,7 +686,7 @@ TEST(Ruvia, http1_client_preserves_identity_content_encoding_only_when_forwardin
         ASSERT_NE(prepared, nullptr);
         http1_server_request_parser upstream;
         ASSERT_TRUE(upstream.parse(prepared->head()).holds<decode_complete>());
-        EXPECT_EQ(upstream.request().header("Content-Encoding"), value);
+        EXPECT_EQ(upstream.request().header(field.name()), field.value());
     }
 }
 

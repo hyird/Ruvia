@@ -1137,6 +1137,11 @@ TEST(Ruvia, generated_content_language_requires_tags_not_language_ranges) {
 }
 
 TEST(Ruvia, outbound_dates_durations_and_response_negotiation_use_sender_grammar) {
+    for (const auto name : {"Content-Encoding", "Accept-Encoding"}) {
+        EXPECT_FALSE(is_valid_http_response_field(name, "X-GZIP"));
+        EXPECT_FALSE(is_valid_http_response_field(name, "br, x-compress"));
+        EXPECT_TRUE(is_valid_http_response_field(name, "gzip, compress, x-gzip2, x-compress2"));
+    }
     constexpr std::string_view date = "Sun, 06 Nov 1994 08:49:37 GMT";
     EXPECT_TRUE(is_valid_http_request_application_field("Date", date));
     EXPECT_FALSE(is_valid_http_request_application_field("Date", "Mon, 06 Nov 1994 08:49:37 GMT"));
