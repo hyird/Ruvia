@@ -75,23 +75,13 @@ namespace {
     return true;
 }
 
-// Invalid permessage-deflate parameters disqualify a received offer, not its
-// alternatives (RFC 7692 §7). A sender must validate every offer it generates.
-[[nodiscard]] bool consume_websocket_extension(std::string_view input, http_field_list_role role, std::optional<permessage_deflate_params>* selected) noexcept {
-    const auto name = take_http_token(input);
-    if (name.empty()) {
-        return false;
-    }
-    std::optional<permessage_deflate_params> generated;
-    auto* candidate = role == http_field_list_role::sender ? &generated : selected;
-    const bool deflate = candidate != nullptr && http_ascii_equals_ignore_case(name, "permessage-deflate");
-    if (deflate) {
-        candidate->emplace();
-    }
+// Check generic syntax for every received extension. Apply RFC 7692 §7
+// only when generating or selecting a permessage-deflate offer.
+[[nodiscard]] bool consume_extension_parameters(std::string_view input, permessage_deflate_params* deflate) noexcept {
     for (;;) {
         skip_http_ows(input);
         if (input.empty()) {
-            return role == http_field_list_role::recipient || !deflate || generated.has_value();
+            return true;
         }
         if (input.front() != ';') {
             return false;
@@ -105,8 +95,8 @@ namespace {
         skip_http_ows(input);
         const bool has_value = input.starts_with('=');
         std::optional<int>* window = nullptr;
-        if (candidate != nullptr && *candidate) {
-            auto& params = **candidate;
+        if (deflate != nullptr) {
+            auto& params = *deflate;
             if (has_value && !params.server_max_window_bits_ && http_ascii_equals_ignore_case(parameter, "server_max_window_bits")) {
                 window = &params.server_max_window_bits_;
             } else if (!params.client_max_window_bits_present_ && http_ascii_equals_ignore_case(parameter, "client_max_window_bits")) {
@@ -119,17 +109,14 @@ namespace {
             } else if (!has_value && !params.client_no_context_takeover_ && http_ascii_equals_ignore_case(parameter, "client_no_context_takeover")) {
                 params.client_no_context_takeover_ = true;
             } else {
-                candidate->reset();
+                return false;
             }
         }
         if (has_value) {
             input.remove_prefix(1);
             skip_http_ows(input);
-            if (!consume_extension_value(input, window)) {
+            if (!consume_extension_value(input, window) || (window != nullptr && !*window)) {
                 return false;
-            }
-            if (window != nullptr && !*window) {
-                candidate->reset();
             }
         }
     }
@@ -251,7 +238,13 @@ bool websocket_request_header_validator::observe_header(http_field_kind kind, st
         extensions_present_ = true;
         valid_ = valid_ && http_visit_list_members(value, role_, [this](std::string_view member) noexcept {
             has_extension_ = true;
-            return consume_websocket_extension(member, role_, nullptr) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
+            const auto name = take_http_token(member);
+            if (name.empty()) {
+                return http_field_list_parse_status::malformed;
+            }
+            permessage_deflate_params params;
+            const bool deflate = role_ == http_field_list_role::sender && http_ascii_equals_ignore_case(name, "permessage-deflate");
+            return consume_extension_parameters(member, deflate ? &params : nullptr) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
         }) == http_field_list_parse_status::ok;
     }
     return valid_;
@@ -312,8 +305,8 @@ namespace ruvia {
 
 std::optional<permessage_deflate_params> parse_permessage_deflate_params(std::string_view element) noexcept {
     detail::skip_http_ows(element);
-    std::optional<permessage_deflate_params> params;
-    if (!detail::consume_websocket_extension(element, http_field_list_role::recipient, &params)) {
+    permessage_deflate_params params;
+    if (!http_ascii_equals_ignore_case(detail::take_http_token(element), "permessage-deflate") || !detail::consume_extension_parameters(element, &params)) {
         return std::nullopt;
     }
     return params;
