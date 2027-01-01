@@ -6,7 +6,6 @@
 #include <string>
 #include <string_view>
 
-#include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header_views.h"
 
 namespace ruvia::detail {
@@ -56,9 +55,12 @@ class http_sf_parser final {
 public:
     enum class parameter_types { any,
         text };
-    explicit http_sf_parser(std::string_view text, http_field_list_role role = http_field_list_role::recipient) noexcept :
+    enum class mode : std::uint8_t { recipient,
+        generate_rfc8941,
+        generate_rfc9651 };
+    explicit http_sf_parser(std::string_view text, mode input_mode = mode::recipient) noexcept :
         remaining_(text),
-        role_(role) {}
+        mode_(input_mode) {}
     http_sf_parser(const http_header_range_view& headers, std::string_view field_name) noexcept;
 
     [[nodiscard]] bool empty() const noexcept {
@@ -101,7 +103,7 @@ private:
     std::string_view remaining_{};
     std::string_view pending_{};
     std::size_t dictionary_members_{0};
-    http_field_list_role role_{http_field_list_role::recipient};
+    mode mode_{mode::recipient};
     bool separator_{false};
 };
 

@@ -46,12 +46,6 @@ inline constexpr std::string_view chunked_transfer_encoding_header = "Transfer-E
 
 inline constexpr std::string_view content_length_name = "Content-Length";
 
-// A separately constructed body plan cannot change the request method to
-// bypass conditional response rules or change the message boundary.
-[[nodiscard]] bool matches_http1_request_semantics(http1_request_connection_plan connection, http_response_body_plan body) noexcept {
-    return connection.request_method() == http_known_method::unknown || connection.request_method() == body.request_method();
-}
-
 // RFC 9112 §6.3: neither a 101 nor a successful CONNECT carries HTTP
 // content. Recheck at emission because the response remains mutable.
 [[nodiscard]] bool valid_http1_handoff_body(const http_response& response) noexcept {
@@ -168,7 +162,7 @@ tl::expected<void, http_response_head_error> append_http1_response_head(const ht
     // commit_http1_response: either switch at the empty line or close after
     // the rejection, never resume HTTP (RFC 9112 §6.3, RFC 9931 §8).
     const bool reuse = plan.connection_plan_.close_policy() == http1_close_policy::allow_reuse;
-    if (!detail::matches_http1_request_semantics(plan.connection_plan_, body_plan) || (reuse && body_plan.request_method() == http_known_method::connect)) {
+    if (!plan.connection_plan_.matches_request_method(body_plan.request_method()) || (reuse && body_plan.request_method() == http_known_method::connect)) {
         return tl::unexpected(http_response_head_error::response_plan_mismatch);
     }
     const auto framed = buffered ? detail::plan_framed_buffered_response_fields(body_plan, framing.content_length(), response) : detail::plan_framed_streaming_response_fields(body_plan, response);
@@ -522,10 +516,7 @@ http1_response_stream_plan plan_http1_response_stream(const http_request& reques
         }
     }
     const auto method = request.known_method();
-    if (method == http_known_method::connect && connection_plan.request_method() == http_known_method::unknown) {
-        connection_plan = connection_plan.with_tunnel_request();
-    }
-    return http1_response_stream_plan(framing, connection_plan, close_policy, method);
+    return http1_response_stream_plan(framing, connection_plan.bind_request_method(method), close_policy, method);
 }
 
 tl::expected<prepared_http1_response_stream, http_response_head_error> prepare_http1_response_stream_head(http_response response, const http1_response_stream_plan& plan, http_response_trailer_intent trailer_intent) {
@@ -548,7 +539,7 @@ tl::expected<prepared_http1_response_stream, http_response_head_error> prepare_h
     // payload is already self-delimited. Make this decision at head commit, when
     // the response is finally known, instead of pessimistically baking close into
     // the pre-commit plan.
-    if (!detail::matches_http1_request_semantics(planned_connection, body_plan)) {
+    if (!planned_connection.matches_request_method(body_plan.request_method())) {
         return tl::unexpected(http_response_head_error::response_plan_mismatch);
     }
     if (plan.close_policy() == http1_close_policy::close_after_response || (framing.kind() == http1_framing_kind::close_delimited && !body_plan.body_suppressed())) {

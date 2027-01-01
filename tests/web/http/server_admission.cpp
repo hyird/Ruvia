@@ -122,6 +122,7 @@ TEST(Ruvia, http1_admission_query_requires_media_type_before_continue_or_dispatc
     EXPECT_EQ(status_codes(send("QUERY", "\r\n")), "400");
     EXPECT_EQ(status_codes(send("QUERY", "Expect: 100-continue\r\nContent-Length: 1\r\n\r\nx")), "400");
     EXPECT_EQ(status_codes(send("QUERY", "Content-Type: invalid\r\n\r\n")), "400");
+    EXPECT_EQ(status_codes(send("QUERY", "Content-Type: multipart/mixed\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\nx")), "400");
     const auto accepted = send("QUERY", "Early-Data: 1\r\nContent-Type: application/sql\r\nContent-Length: 8\r\n\r\nSELECT 1");
     EXPECT_TRUE(accepted.starts_with("HTTP/1.1 200 ") && accepted.ends_with("uploaded"));
     EXPECT_EQ(status_codes(send("query", "\r\n")), "200");

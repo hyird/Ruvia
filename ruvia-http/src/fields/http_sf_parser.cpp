@@ -107,7 +107,7 @@ bool http_sf_parser::dictionary_value(http_sf_value& value, bool retain_text) {
     // RFC 9651 §§3.2, 4.2.2: true is implicit. Only recipients accept
     // an explicitly serialized true for a member or parameter.
     if (consume('=')) {
-        if (!member(value, retain_text) || (role_ == http_field_list_role::sender && value.boolean() == true)) {
+        if (!member(value, retain_text) || (mode_ != mode::recipient && value.boolean() == true)) {
             return false;
         }
     } else {
@@ -139,7 +139,7 @@ bool http_sf_parser::parameters(parameter_types types) {
         }
         if (consume('=')) {
             http_sf_value parameter;
-            if (!item(parameter) || (types == parameter_types::text && !parameter.is_text()) || (role_ == http_field_list_role::sender && parameter.boolean() == true)) {
+            if (!item(parameter) || (types == parameter_types::text && !parameter.is_text()) || (mode_ != mode::recipient && parameter.boolean() == true)) {
                 return false;
             }
         } else if (types == parameter_types::text) {
@@ -188,9 +188,11 @@ bool http_sf_parser::item(http_sf_value& value, bool retain_text) {
     if (empty()) {
         return false;
     }
+    // RFC 9651 §2.4: extensions and parameters are bound to the same
+    // Structured Fields version as the field that contains them.
     if (consume('%')) {
         value = {};
-        return parse_display_string();
+        return mode_ != mode::generate_rfc8941 && parse_display_string();
     }
     if (consume('?')) {
         if (consume('1')) {
@@ -211,9 +213,11 @@ bool http_sf_parser::item(http_sf_value& value, bool retain_text) {
         value.kind_ = http_sf_value::kind_type::byte_sequence;
         return parse_byte_sequence();
     }
-    const bool is_date = consume('@');
-    if (is_date || peek() == '-' || (peek() >= '0' && peek() <= '9')) {
-        return parse_number_or_date(value, is_date);
+    if (consume('@')) {
+        return mode_ != mode::generate_rfc8941 && parse_number_or_date(value, true);
+    }
+    if (peek() == '-' || (peek() >= '0' && peek() <= '9')) {
+        return parse_number_or_date(value, false);
     }
     return parse_token(value, retain_text);
 }
@@ -316,7 +320,7 @@ bool http_sf_parser::parse_byte_sequence() noexcept {
     }
     // RFC 9651 §§4.1.8, 4.2.7: tolerate missing padding and nonzero
     // pad bits on input, never generate them (RFC 4648 §§3.2, 3.5).
-    if (role_ == http_field_list_role::sender) {
+    if (mode_ != mode::recipient) {
         if (encoded.size() % 4 != 0 || (padding != 0 && (base64_decode_char(encoded[data_count - 1]) & (padding == 2 ? 0x0f : 0x03)) != 0)) {
             return false;
         }

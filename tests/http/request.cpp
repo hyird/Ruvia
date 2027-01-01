@@ -229,7 +229,7 @@ TEST(Ruvia, request_trailers_append_received_atomic_order_and_zero_copy) {
 }
 
 TEST(Ruvia, trailer_sections_enforce_representation_and_negotiation_field_rules) {
-    for (const auto name : {"Content-Language", "content-location", "Accept", "Accept-Charset", "Accept-Encoding", "accept-language", "Date", "Max-Forwards", "User-Agent", "fOrWaRdEd", "referer", "Capsule-Protocol", "vIa", "alt-svc", "Alt-Used", "Origin", "Access-Control-Request-Method", "Access-Control-Request-Headers", "Access-Control-Allow-Origin", "Sec-WebSocket-Key", "Sec-WebSocket-Accept", "Sec-WebSocket-Protocol", "Sec-WebSocket-Extensions", "Sec-WebSocket-Version", "Age", "Expires", "Retry-After", "Vary", "Allow", "Server", "Location", "Last-Modified", "www-authenticate", "Pragma", "Warning", "Content-Disposition"}) {
+    for (const auto name : {"Content-Language", "content-location", "Accept", "Accept-Charset", "Accept-Encoding", "accept-language", "Date", "Max-Forwards", "User-Agent", "From", "fOrWaRdEd", "referer", "Capsule-Protocol", "vIa", "alt-svc", "Alt-Used", "Origin", "Access-Control-Request-Method", "Access-Control-Request-Headers", "Access-Control-Allow-Origin", "Sec-WebSocket-Key", "Sec-WebSocket-Accept", "Sec-WebSocket-Protocol", "Sec-WebSocket-Extensions", "Sec-WebSocket-Version", "Age", "Expires", "Retry-After", "Vary", "Allow", "Server", "Location", "Last-Modified", "www-authenticate", "Pragma", "Warning", "Content-Disposition"}) {
         SCOPED_TRACE(name);
         http_request_trailers request;
         EXPECT_EQ(request.append(name, "value"), http_request_trailer_status::forbidden_field);
@@ -716,9 +716,28 @@ TEST(Ruvia, http_header_and_outbound_field_validation) {
     EXPECT_TRUE(is_valid_http_response_field("Accept-Ranges", "NoNe"));
     EXPECT_FALSE(is_valid_http_response_field("Accept-Ranges", "bytes, NONE"));
     EXPECT_FALSE(is_valid_http_response_field("Accept-Ranges", "none, exampleunit"));
-    // Response field validation does not apply request-only admission rules.
-    for (const auto& f : std::array<http_header_view, 8>{{{"Origin", "https://example.test/path"}, {"Access-Control-Request-Method", "GET, POST"}, {"Access-Control-Request-Headers", "X-Good, Bad Header"}, {"Expect", "extension"}, {"Origin", ""}, {"Content-Length", "0"}, {"Connection", "close"}, {"Upgrade", "websocket"}}}) {
+    // Fields owned by the request writer can still have response semantics.
+    for (const auto& f : {http_header_view{"Content-Length", "0"}, {"Connection", "close"}, {"Upgrade", "websocket"}}) {
         EXPECT_TRUE(is_valid_http_response_field(f.name(), f.value()) && !is_valid_http_request_application_field(f.name(), f.value())) << f.name();
+    }
+}
+
+TEST(Ruvia, generated_fields_respect_request_and_response_roles) {
+    http_response response;
+    for (const auto field : {http_header_view{"Host", "example.test"}, {"From", "robot@example.test"}, {"TE", "trailers"}, {"Expect", "100-continue"}, {"cOoKiE", "a=b"}, {"Authorization", "Basic YTpi"}, {"Proxy-Authorization", "Basic YTpi"}, {"User-Agent", "client/1"}, {"Origin", "https://example.test"}, {"Access-Control-Request-Method", "GET"}, {"Access-Control-Request-Headers", "X-Mode"}, {"Referer", "/"}, {"If-None-Match", "*"}, {"Range", "bytes=0-1"}, {"Accept-Language", "en"}, {"Accept-Charset", "utf-8"}, {"Max-Forwards", "1"}, {"Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="}}) {
+        SCOPED_TRACE(field.name());
+        EXPECT_FALSE(is_valid_http_response_field(field.name(), field.value()));
+        EXPECT_THROW(response.header(field.name(), field.value()), std::invalid_argument);
+    }
+    for (const auto field : {http_header_view{"Age", "60"}, {"Server", "origin/1"}, {"Expires", "Sun, 06 Nov 1994 08:49:37 GMT"}, {"Allow", "GET"}, {"Location", "/"}, {"Vary", "Origin"}, {"Retry-After", "120"}, {"Accept-Ranges", "bytes"}, {"sEt-CoOkIe", "a=b"}, {"WWW-Authenticate", "Basic realm=\"test\""}, {"Proxy-Authenticate", "Basic realm=\"test\""}, {"Access-Control-Allow-Origin", "*"}, {"Sec-WebSocket-Accept", "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="}}) {
+        SCOPED_TRACE(field.name());
+        EXPECT_FALSE(is_valid_http_request_application_field(field.name(), field.value()));
+        EXPECT_TRUE(is_valid_http_response_field(field.name(), field.value()));
+    }
+    for (const auto field : {http_header_view{"Accept", "text/plain"}, {"Accept-Encoding", "gzip"}, {"Content-Range", "bytes 0-1/4"}, {"Last-Modified", "Sun, 06 Nov 1994 08:49:37 GMT"}, {"Via", "1.1 proxy"}}) {
+        SCOPED_TRACE(field.name());
+        EXPECT_TRUE(is_valid_http_request_application_field(field.name(), field.value()));
+        EXPECT_TRUE(is_valid_http_response_field(field.name(), field.value()));
     }
 }
 
@@ -823,7 +842,7 @@ TEST(Ruvia, generated_capsule_indications_require_a_boolean_item) {
         EXPECT_TRUE(is_valid_http_request_application_field("Capsule-Protocol", value));
         EXPECT_TRUE(is_valid_http_response_field("Capsule-Protocol", value));
     }
-    for (const auto value : {"1", "true", "?2", "?1, ?1", "?0;key=", "?1;flag=?1", "?1;bytes=:YQ:"}) {
+    for (const auto value : {"1", "true", "?2", "?1, ?1", "?0;key=", "?1;flag=?1", "?1;bytes=:YQ:", "?1;at=@0", R"(?0;label=%"demo")"}) {
         EXPECT_FALSE(is_valid_http_request_application_field("capsule-protocol", value));
         EXPECT_FALSE(is_valid_http_response_field("CAPSULE-PROTOCOL", value));
     }
@@ -842,11 +861,22 @@ TEST(Ruvia, generated_priority_and_digest_preferences_check_dictionary_member_ty
     }
 }
 
+TEST(Ruvia, generated_structured_fields_use_the_types_of_their_defining_rfc) {
+    for (const auto value : {"u=3, ext=@123", R"(ext=%"demo")", "ext=(token @-1)", R"(ext=(token;label=%"demo"))", "ext=(token);at=@0"}) {
+        SCOPED_TRACE(value);
+        EXPECT_FALSE(is_valid_http_request_application_field("Priority", value));
+        EXPECT_FALSE(is_valid_http_response_field("Priority", value));
+    }
+    EXPECT_FALSE(is_valid_http_response_field("CDN-Cache-Control", "max-age=60;at=@0"));
+    EXPECT_FALSE(is_valid_http_request_application_field("Want-Content-Digest", R"(custom=5;label=%"demo")"));
+    EXPECT_TRUE(is_valid_http_response_field("Priority", R"(ext="@123";label="100%")"));
+}
+
 TEST(Ruvia, generated_integrity_fields_require_byte_sequences_in_headers_and_trailers) {
     for (const auto name : {"Content-Digest", "rEpR-DiGeSt"}) {
         SCOPED_TRACE(name);
         http_request_trailers trailers;
-        for (const auto value : {"", "SHA-256=:YWJj:", "sha-256", "sha-256=YWJj", "a=(:YWJj:)", "a=:YQ:", "a=:YQ=:", "a=:YR==:", "a=:YWJ=:", "a=:YQ==:, b=1", "a=:YQ==:;x=?1"}) {
+        for (const auto value : {"", "SHA-256=:YWJj:", "sha-256", "sha-256=YWJj", "a=(:YWJj:)", "a=:YQ:", "a=:YQ=:", "a=:YR==:", "a=:YWJ=:", "a=:YQ==:, b=1", "a=:YQ==:;x=?1", "a=:YQ==:;at=@0", R"(a=:YQ==:;label=%"demo")"}) {
             SCOPED_TRACE(value);
             EXPECT_FALSE(is_valid_http_request_application_field(name, value));
             EXPECT_FALSE(is_valid_http_response_field(name, value));
@@ -974,6 +1004,21 @@ TEST(Ruvia, http_token68_distinguishes_data_and_padding) {
     for (const std::string_view value : std::array<std::string_view, 8>{"", "==", "a=b", "a b", "a,b", "a%", "a\x80", std::string_view("a\0", 2)}) {
         EXPECT_FALSE(is_valid_http_token68(value)) << value;
     }
+}
+
+TEST(Ruvia, multipart_content_types_require_a_boundary_but_capability_lists_do_not) {
+    for (const auto value : {"multipart/mixed", "MULTIPART/related; type=\"text/html\"", "multipart/form-data; boundary=wrong!", "multipart/x-custom; boundary=a; BOUNDARY=b", R"(multipart/mixed; boundary="bad ")"}) {
+        SCOPED_TRACE(value);
+        EXPECT_FALSE(is_valid_http_content_type_field_value(value));
+        EXPECT_FALSE(is_valid_http_request_application_field("Content-Type", value));
+        EXPECT_FALSE(is_valid_http_response_field("Content-Type", value));
+    }
+    constexpr std::string_view related = R"(Multipart/Related; type="text/html";; BOUNDARY="a\: b")";
+    EXPECT_TRUE(is_valid_http_request_application_field("Content-Type", related));
+    EXPECT_TRUE(is_valid_http_response_field("Content-Type", related));
+    EXPECT_TRUE(is_valid_http_request_application_field("Accept", "multipart/mixed, multipart/*;q=0.5"));
+    EXPECT_TRUE(is_valid_http_response_field("Accept-Patch", "multipart/mixed, text/plain"));
+    EXPECT_FALSE(is_valid_http_response_field("Accept-Patch", "multipart/*"));
 }
 
 TEST(Ruvia, http_field_name_list_and_content_type_syntax) {

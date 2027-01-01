@@ -663,8 +663,7 @@ TEST(Ruvia, partial_response_requires_a_boundary_and_no_top_level_range_for_mult
     response.status(http_status::partial_content);
     response.body("--a:b\r\nContent-Range: bytes 0-0/4\r\n\r\na\r\n--a:b\r\nContent-Range: bytes 3-3/4\r\n\r\nd\r\n--a:b--\r\n");
     for (const auto type : {"multipart/byteranges", "multipart/byteranges; boundary=\"\"", "multipart/byteranges; boundary=\"end \"", "multipart/byteranges; boundary=12345678901234567890123456789012345678901234567890123456789012345678901"}) {
-        response.header("Content-Type", type);
-        EXPECT_THROW((void)emit_buffered(response), std::invalid_argument) << type;
+        EXPECT_THROW(response.header("Content-Type", type), std::invalid_argument) << type;
     }
     response.header("Content-Type", "Multipart/ByteRanges; boundary=\"a:b\"");
     response.header("Content-Range", "bytes 0-0/4");

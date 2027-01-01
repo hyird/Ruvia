@@ -65,6 +65,7 @@ TEST(Ruvia, http_priority_repeated_headers_combine_and_validate_boundaries) {
         {{{"Priority", R"(u=7; i;tag="a\"b", i=?0;u=1)"}, {"priority", R"(ext=(Token:/path;flag -999999999999.999; n=999999999999999 :+/8=:);*meta=?1, empty=(), more="c\\d", u=0)"}}, 0, false},
         {{{"Priority", "i=?0;source=origin, i.preview;mode=thumbnail"}, {"priority", "u=3;source=origin, u.fine=2;weight=0.5"}}, 3, false},
         {{{"Priority", "u=4, i"}, {"priority", "u=7, i=?0, i.preview=?1, u.preview=2"}}, 7, false},
+        {{{"Priority", "u=4;at=@-1"}, {"priority", R"(ext=(%"demo" @0), i)"}}, 4, true},
         {{{"Priority", "u=4"}, {"priority", "u=7, i.preview=?1, u.preview=2"}}, 7, std::nullopt},
         {{{"Priority", "u=2, i"}, {"X-Other", "u=0"}, {"pRIORITY", "u=\"ignored\""}}, std::nullopt, true},
         {{{"Priority", "extra=\"alpha"}, {"X-Other", "ignored"}, {"priority", "beta\", u=1, i"}}, 1, true},

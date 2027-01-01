@@ -116,7 +116,7 @@ tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(con
         // Expect is writer-owned; CONNECT-UDP never carries request content.
         // Use the normal request grammar for TE, including repeated lines.
         if (!response && (kind == detail::http_field_kind::te || kind == detail::http_field_kind::expect)) {
-            if (request_fields.validate(kind, field.value()) != detail::request_field_status::ok) {
+            if (request_fields.validate(classification, field.value()) != detail::request_field_status::ok) {
                 return tl::unexpected(syntax_error);
             }
             has_te = has_te || kind == detail::http_field_kind::te;
@@ -128,7 +128,7 @@ tl::expected<handshake_fields, http_connect_udp_error> scan_handshake_fields(con
             // field were absent; ?0 has the same meaning as absence. Only senders
             // require a single ?1 Capsule-Protocol field.
             if (list_role == http_field_list_role::sender) {
-                const auto value = detail::http_sf_parser(field.value(), list_role).boolean_item();
+                const auto value = detail::http_sf_parser(field.value(), detail::http_sf_parser::mode::generate_rfc8941).boolean_item();
                 found.capsule_protocol_ = (found.capsule_protocol_ == capsule_protocol_state::absent && value == std::optional<bool>(true)) ? capsule_protocol_state::valid_true : capsule_protocol_state::invalid;
             }
         } else if (kind == detail::http_field_kind::upgrade) {

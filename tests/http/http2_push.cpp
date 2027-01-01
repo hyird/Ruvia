@@ -110,6 +110,22 @@ TEST(Ruvia, http2_push_requires_explicit_authority_and_resets_only_the_promise) 
     EXPECT_EQ(feed_and_log(peers.client_, response).log_.sequence_, "HE");
 }
 
+TEST(Ruvia, http2_push_rejects_continue_expectation_only_on_the_promised_stream) {
+    http2_pair peers({.enable_push_ = true});
+    const auto parent = peers.send_request();
+    drain_events(peers.server_);
+
+    const auto invalid = request_block("GET", "/upload", {{"expect", "example"}, {"expect", "other, 100-Continue"}});
+    ASSERT_EQ(feed_wire(peers.client_, push_promise_frame(parent, 2, invalid)), ruvia::http2_feed_status::accepted);
+    EXPECT_FALSE(peers.client_.next_event());
+    EXPECT_EQ(ruvia::test::drain_output(peers.client_), rst_stream_frame(2, ruvia::http2_error_code::protocol_error));
+
+    const auto valid = request_block("GET", "/asset", {{"expect", "example=\"x,100-continue,y\""}});
+    EXPECT_EQ(feed_and_log(peers.client_, push_promise_frame(parent, 4, valid)).log_.sequence_, "P");
+    const auto response = make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, parent, status_block("200"));
+    EXPECT_EQ(feed_and_log(peers.client_, response).log_.sequence_, "HE");
+}
+
 TEST(Ruvia, http2_push_rejects_no_store_without_rejecting_no_cache_or_the_parent) {
     http2_pair peers({.enable_push_ = true});
     const auto parent = peers.send_request();

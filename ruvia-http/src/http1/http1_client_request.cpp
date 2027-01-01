@@ -620,7 +620,7 @@ bool analyze_http1_client_request_field(http_header_view header, const http_fiel
         default:
             break;
     }
-    switch (facts.fields_.validate(kind, value)) {
+    switch (facts.fields_.validate(field, value)) {
         case detail::request_field_status::ok:
             break;
         case detail::request_field_status::invalid:

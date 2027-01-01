@@ -248,7 +248,7 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
         return fail(framing.error());
     }
     // Only a complete head can authorize reuse or a CONNECT handoff.
-    connection_plan_ = plan_http1_request_connection(protocol_version, {.close_ = block.connection_options_.close(), .keep_alive_ = block.connection_options_.keep_alive()}, known_method);
+    connection_plan_ = plan_http1_request_connection(protocol_version, {.close_ = block.connection_options_.close(), .keep_alive_ = block.connection_options_.keep_alive()}).bind_request_method(known_method);
     body_plan_ = http1_request_body_plan(framing->framing_, framing->expectations_);
     state_ = codec_state::finished;
     return http1_server_request_parse_result(header_bytes, decode_complete{});
@@ -316,8 +316,9 @@ tl::expected<parsed_request_line, http_parse_error> parse_request_line(std::stri
 // decides whether the value is acceptable, and the HTTP/1-specific fields are
 // parsed into typed state on the block. Finding the bytes is the loop's job
 // below; every rule about what they mean is here.
-[[nodiscard]] std::optional<http_parse_error> apply_request_header(http_field_kind kind, std::string_view value, http_protocol_version version, parsed_request_header_block& block) {
-    if (block.fields_.validate(kind, value) != request_field_status::ok) {
+[[nodiscard]] std::optional<http_parse_error> apply_request_header(const http_field_classification& field, std::string_view value, http_protocol_version version, parsed_request_header_block& block) {
+    const auto kind = field.kind_;
+    if (block.fields_.validate(field, value) != request_field_status::ok) {
         return kind == http_field_kind::host ? http_parse_error::invalid_host : http_parse_error::invalid_header;
     }
     switch (kind) {
@@ -367,11 +368,11 @@ std::optional<http_parse_error> parse_header_fields(std::string_view section, ht
         if (!field) {
             return http_parse_error::invalid_header;
         }
-        const auto kind = classify_http_field_name(field->name()).kind_;
-        if (const auto error = apply_request_header(kind, field->value(), version, block)) {
+        const auto& classification = classify_http_field_name(field->name());
+        if (const auto error = apply_request_header(classification, field->value(), version, block)) {
             return error;
         }
-        writer.append(*field, kind);
+        writer.append(*field, classification.kind_);
     }
 
     return std::nullopt;

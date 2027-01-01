@@ -346,7 +346,7 @@ namespace {
             return tl::unexpected(http_parse_error::header_too_large);
         }
         const auto kind = field.kind_;
-        if (fields.validate(kind, header.value()) != detail::request_field_status::ok) {
+        if (fields.validate(field, header.value()) != detail::request_field_status::ok) {
             return tl::unexpected(kind == detail::http_field_kind::host ? http_parse_error::invalid_host : http_parse_error::invalid_header);
         }
         if (binary_framing && kind == detail::http_field_kind::host) {

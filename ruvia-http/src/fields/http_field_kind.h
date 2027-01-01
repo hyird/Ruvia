@@ -209,11 +209,18 @@ inline constexpr std::uint32_t last_response_header_bit = response_header_capsul
     return kind == http_field_kind::authorization || kind == http_field_kind::proxy_authorization || kind == http_field_kind::cookie;
 }
 
+// RFC 9110 §2.2 restricts generation, not receipt or forwarding. A field's
+// direction is independent of its lookup slots and its trailer semantics.
+enum class http_header_use : std::uint8_t { both,
+    request,
+    response };
+
 // Registry entries have static storage. An empty name denotes an extension;
 // only registered names can outlive the input without a backend copy.
 struct http_field_classification final {
     std::string_view name_{};
     http_field_kind kind_{http_field_kind::other};
+    http_header_use use_{http_header_use::both};
     std::uint32_t response_bit_{0};
 
     // A match already proves token syntax, including for mixed case.

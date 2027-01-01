@@ -120,10 +120,27 @@ public:
         return close_policy_;
     }
     [[nodiscard]] constexpr http1_request_connection_plan require_close() const noexcept {
-        return {version_, http1_close_policy::close_after_response, request_method_};
+        auto plan = *this;
+        plan.close_policy_ = http1_close_policy::close_after_response;
+        return plan;
     }
     [[nodiscard]] constexpr http_known_method request_method() const noexcept {
         return request_method_;
+    }
+
+    // A parsed extension method (including lowercase "head") is not a
+    // wildcard. Only a standalone plan can take its method from a later
+    // request or body plan (RFC 9112 §§3.1, 6.3).
+    [[nodiscard]] constexpr http1_request_connection_plan bind_request_method(http_known_method method) const noexcept {
+        auto plan = *this;
+        if (!method_bound_) {
+            plan.request_method_ = method;
+            plan.method_bound_ = true;
+        }
+        return plan;
+    }
+    [[nodiscard]] constexpr bool matches_request_method(http_known_method method) const noexcept {
+        return !method_bound_ || request_method_ == method;
     }
 
     // A CONNECT request. A 2xx final response turns the connection into a
@@ -143,10 +160,12 @@ private:
     constexpr http1_request_connection_plan(http_protocol_version version, http1_close_policy close_policy, http_known_method request_method) noexcept :
         version_(version),
         close_policy_(close_policy),
+        method_bound_(request_method != http_known_method::unknown),
         request_method_(request_method) {}
 
     http_protocol_version version_;
-    http1_close_policy close_policy_;
+    http1_close_policy close_policy_ : 1;
+    bool method_bound_ : 1;
     http_known_method request_method_;
 };
 

@@ -208,7 +208,7 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
         if (!budget.add(name, wire_value(kind, value)) || field.connection_specific() || !field.valid_name(name) || !is_valid_http_header_value(value)) {
             return false;
         }
-        if ((connect && kind == http_field_kind::trailer) || (!allow_host && kind == http_field_kind::host) || fields.validate(kind, value) != request_field_status::ok) {
+        if ((connect && kind == http_field_kind::trailer) || (!allow_host && kind == http_field_kind::host) || fields.validate(field, value) != request_field_status::ok) {
             return false;
         }
         if (kind == http_field_kind::host) {
@@ -405,7 +405,7 @@ bool binary_request_head_decoder::accept_header(std::string_view name, std::stri
     }
     regular_seen_ = true;
     const auto kind = field->kind_;
-    if (request_fields_.validate(kind, value) != request_field_status::ok) {
+    if (request_fields_.validate(*field, value) != request_field_status::ok) {
         return false;
     }
     switch (kind) {
@@ -496,7 +496,9 @@ bool binary_request_head_decoder::finalize(completion_options options) {
 }
 
 bool binary_request_head_decoder::finalize_push() {
-    return can_promise_request(event_.known_method_, event_.authority_, event_.headers_) && finalize({.stream_ended_ = true, .enable_connect_protocol_ = false});
+    // 100-continue indicates forthcoming content (RFC 9110 §10.1.1),
+    // which a promised request cannot signal (RFC 9113 §8.4).
+    return !event_.expectations_.has_continue() && can_promise_request(event_.known_method_, event_.authority_, event_.headers_) && finalize({.stream_ended_ = true, .enable_connect_protocol_ = false});
 }
 
 http_header_block binary_request_head_decoder::extract_push_headers() const {

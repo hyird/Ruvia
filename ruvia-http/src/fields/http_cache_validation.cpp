@@ -17,6 +17,7 @@
 #include "ruvia/detail/response_header_batch.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_content_coding.h"
+#include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header_views.h"
 #include "ruvia/http_proxy_forwarding.h"
@@ -87,7 +88,7 @@ public:
             } else if (quote_ != quote_mode::none && (parameter_ != parameter_kind::charset || ch < 'A' || ch > 'Z')) {
                 continue;
             } else if (folds_separator(ch)) {
-                if ((ch == ';' && field_name_ == "accept") || line_.size() - size < 3 || line_[size + 1] != ' ' || is_http_ows_char(line_[size + 2])) {
+                if (ch == ';' || line_.size() - size < 3 || line_[size + 1] != ' ' || is_http_ows_char(line_[size + 2])) {
                     break;
                 }
                 parameter_ = parameter_kind::other;
@@ -105,7 +106,22 @@ public:
                     return prefix;
                 }
                 if (parameter_ != parameter_kind::charset) {
-                    size += http_token_prefix_size(value);
+                    const auto length = http_token_prefix_size(value);
+                    auto token = value.substr(0, length);
+                    // RFC 9111 §4.1, RFC 9110 §12.4.2: explicit weights
+                    // compare numerically. Never repair an invalid qvalue.
+                    if (parameter_ == parameter_kind::weight && length > 1 && (token.ends_with('0') || token.ends_with('.')) && parse_http_quality_value(token) && parameter_ends_here(value.substr(length))) {
+                        while (token.ends_with('0')) {
+                            token.remove_suffix(1);
+                        }
+                        if (token.ends_with('.')) {
+                            token.remove_suffix(1);
+                        }
+                        const auto prefix = line_.substr(0, size + 1 + token.size());
+                        line_.remove_prefix(size + 1 + length);
+                        return prefix;
+                    }
+                    size += length;
                 }
             } else if (ch >= 'A' && ch <= 'Z') {
                 if (size != 0) {
@@ -132,8 +148,8 @@ public:
         // RFC 9110 §8.3.1: unlike arbitrary media type parameters, charset
         // names are case-insensitive in both token and quoted form.
         parameter_ = parameter_kind::other;
-        if (separator == ';' && field_name_ == "accept") {
-            if (http_ascii_starts_with_ignore_case(line_, "charset=")) {
+        if (separator == ';') {
+            if (field_name_ == "accept" && http_ascii_starts_with_ignore_case(line_, "charset=")) {
                 parameter_ = parameter_kind::charset;
             } else if (http_ascii_starts_with_ignore_case(line_, "q=")) {
                 parameter_ = parameter_kind::weight;
@@ -207,7 +223,11 @@ private:
         if (!cursor.closed() || cursor.consumed() == 2) {
             return false;
         }
-        const auto rest = http_trim_ows(value.substr(cursor.consumed()));
+        return parameter_ends_here(value.substr(cursor.consumed()));
+    }
+
+    [[nodiscard]] static bool parameter_ends_here(std::string_view rest) noexcept {
+        rest = http_trim_ows(rest);
         return rest.empty() || folds_separator(rest.front());
     }
 
