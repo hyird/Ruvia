@@ -1790,6 +1790,7 @@ TEST(Ruvia, unicode_charset_alias_exclusions_do_not_apply_to_related_encodings) 
              std::tuple{"csUTF7IMAP", "UTF-7-IMAP", "UTF-7"},
              std::tuple{"csSCSU", "SCSU", "BOCU-1"},
              std::tuple{"csCESU8", "CESU-8", "UTF-8"},
+             std::tuple{"CP65001", "UTF-8", "CESU-8"},
              std::tuple{"csBOCU1", "BOCU-1", "SCSU"},
          }) {
         const auto exclusion = std::string(alias) + ";q=0";
@@ -1798,6 +1799,14 @@ TEST(Ruvia, unicode_charset_alias_exclusions_do_not_apply_to_related_encodings) 
     }
     EXPECT_EQ(media_quality({R"(text/plain;charset="csCESU-8";q=0, text/*)"}, "text/plain;charset=CESU-8"), 0);
     EXPECT_EQ(media_quality({"text/plain;charset=BOCU-1;q=.3"}, "text/plain;charset=csBOCU-1"), 300);
+    EXPECT_EQ(media_quality({R"(text/*, text/plain;charset="Cp65001";q=0)"}, "text/plain;charset=UTF-8"), 0);
+    EXPECT_EQ(media_quality({"text/plain;charset=UTF8;q=.6"}, "text/plain;charset=cp65001"), 600);
+    EXPECT_EQ(token_quality({"CP65001"}, "UTF-8", http_accept_token_match_mode::exact), 0);
+
+    const auto parsed = parse_http1_request_message("GET / HTTP/1.1\r\nHost: example.test\r\nAccept-Charset: *, cp65001;q=0, cp65002;q=0\r\n\r\n");
+    ASSERT_TRUE(parsed.complete());
+    constexpr std::string_view offers[]{"UTF-8", "CP65002", "UTF-16LE"};
+    EXPECT_EQ(negotiate_request_token(parsed.state_.request(), offers, charset), "UTF-16LE");
 }
 
 TEST(Ruvia, http_accept_language_and_charset_token_negotiation) {

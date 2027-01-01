@@ -311,7 +311,7 @@ bool http_parse_media_type(value_type&&, http_media_type_parts&, http_media_type
 
 // https://www.iana.org/assignments/character-sets/character-sets-1.csv
 // One group per MIBenum. Also accept ASCII, SJIS, Shift-JIS, compact UTF
-// labels and CP1250..CP1258. Do not infer aliases from similar spellings.
+// labels, CP65001 and CP1250..CP1258. Do not infer aliases from spelling.
 struct charset_group final {
     std::uint16_t mib_;
     const char* labels_;
@@ -421,7 +421,7 @@ constexpr charset_group charset_groups[]{
     {103, "unicode-1-1-utf-7 csunicode11utf7"},
     {104, "iso-2022-cn csiso2022cn"},
     {105, "iso-2022-cn-ext csiso2022cnext"},
-    {106, "utf-8 csutf8 utf8"},
+    {106, "utf-8 csutf8 utf8 cp65001"},
     {109, "iso-8859-13 csiso885913"},
     {110, "iso-8859-14 iso-ir-199 iso_8859-14:1998 iso_8859-14 latin8 iso-celtic l8 csiso885914"},
     {111, "iso-8859-15 iso_8859-15 latin-9 csiso885915"},
@@ -701,14 +701,16 @@ constexpr auto charset_index = [] {
     if (mode != http_accept_token_match_mode::charset) {
         return false;
     }
-    if (!offered_charset) {
-        offered_charset = http_charset_mib(offered);
-    }
-    if (*offered_charset == 0) {
-        return false;
-    }
+    // An unknown range can only match literally. Resolve it once per
+    // batch before looking up any of the offered aliases.
     if (!range_charset) {
         range_charset = http_charset_mib(range);
+    }
+    if (*range_charset == 0) {
+        return false;
+    }
+    if (!offered_charset) {
+        offered_charset = http_charset_mib(offered);
     }
     return *offered_charset == *range_charset;
 }

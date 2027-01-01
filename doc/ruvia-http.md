@@ -6933,7 +6933,7 @@ public:
 | `http_accept_token_match_mode::language_prefix` | RFC 4647 §3.3.1 基本过滤：语言范围等于标签，或在子标签边界上是其前缀（`en` 匹配 `en-US`，不匹配 `english`），或为 `*`。仅接收 `Accept-Language` 时兼容以 `_` 分隔子标签（如 `en_US`）；生成时仍须使用 `-`。 |
 | `http_accept_token_match_mode::charset` | `Accept-Charset`：按 [IANA Character Sets](https://www.iana.org/assignments/character-sets/character-sets.xhtml) 的 MIBenum 匹配名称和别名。显式排除优先于 `*`，例如 `*, cp850;q=0` 排除 `IBM850`，不排除 `IBM852`。 |
 
-`Accept` 的 `charset` 参数使用同一登记表。含冒号或括号的名称只能用于带引号的参数。另兼容 `ASCII`、`SJIS`、`Shift-JIS`、`CP1250` 至 `CP1258` 及省略连字符的 UTF 名称（如 `UTF16LE`）。不混用不同字节序、`GB_2312-80` 与 `GB2312`、`Shift_JIS` 与 `Windows-31J` 等不同编码，也不执行转码。
+`Accept` 的 `charset` 参数使用同一登记表。含冒号或括号的名称只能用于带引号的参数。另兼容 `ASCII`、`SJIS`、`Shift-JIS`、`CP1250` 至 `CP1258`、`CP65001`（UTF-8）及省略连字符的 UTF 名称（如 `UTF16LE`）。不混用不同字节序、`GB_2312-80` 与 `GB2312`、`Shift_JIS` 与 `Windows-31J` 等不同编码，也不执行转码。
 
 `http_accept_match` 累积一个候选表示跨多行 `Accept*` 字段的匹配结果，等价于按线序用逗号和空格连接，不分配也不复制字段。`Accept` 的引号参数跨行时，连接符属于参数值，整个媒体范围解析完成后才计分（[RFC 9110 §§5.2、5.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.2)）。默认构造为“无匹配”。每个候选表示使用一个独立对象，每行调用一次 `update_*`，每次传入相同的 `offered` 文本；调用结束后不借用这两个输入。
 
