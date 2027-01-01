@@ -1422,6 +1422,17 @@ TEST(Ruvia, http_accept_encoding_negotiation_and_identity_defaults) {
     }
 }
 
+TEST(Ruvia, accept_bare_wildcard_is_only_an_inbound_media_range) {
+    EXPECT_EQ(media_quality({"*;q=.4", "text/*;q=0"}, "image/png"), 400);
+    EXPECT_EQ(media_quality({"text/*;q=0", "*"}, "text/plain"), 0);
+    EXPECT_EQ(media_quality({"*;profile=small;q=0, */*"}, R"(text/html;profile="sm\all")"), 0);
+    EXPECT_EQ(media_quality({"*;profile=small;q=0, */*"}, R"(text/html;profile="smaller")"), 1000);
+    EXPECT_EQ(media_quality({"*/json, application"}, "application/json"), 0);
+    EXPECT_FALSE(parse_http_media_range("*"));
+    EXPECT_FALSE(is_valid_http_request_application_field("Accept", "*"));
+    EXPECT_FALSE(is_valid_http_response_field("Accept", "*;q=0.4"));
+}
+
 TEST(Ruvia, http_accept_media_type_specificity_parameters_and_limits) {
     // 64-parameter cap (q included) on both offered media types and Accept ranges.
     const auto full = media_type_with_parameters(64);

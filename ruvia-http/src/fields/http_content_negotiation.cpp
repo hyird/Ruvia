@@ -59,38 +59,15 @@ struct http_media_type_parts final {
     if (left.front() != '"' && right.front() != '"') {
         return ascii_case_insensitive ? http_ascii_equals_ignore_case(left, right) : left == right;
     }
-    struct cursor final {
-        std::string_view value_;
-        http_quoted_string_cursor quoted_cursor_;
-        std::size_t position_{0};
-
-        explicit cursor(std::string_view value) noexcept :
-            value_(value),
-            quoted_cursor_(value) {}
-
-        [[nodiscard]] bool next(unsigned char& out) noexcept {
-            if (value_.front() == '"') {
-                return quoted_cursor_.next(out);
-            }
-            if (position_ == value_.size()) {
-                return false;
-            }
-            out = static_cast<unsigned char>(value_[position_++]);
-            return true;
-        }
-    };
-    cursor lhs(left);
-    cursor rhs(right);
-    while (true) {
-        unsigned char lhs_char = 0;
-        unsigned char rhs_char = 0;
-        const bool has_left = lhs.next(lhs_char);
-        const bool has_right = rhs.next(rhs_char);
-        if (has_left != has_right) {
+    // Tokens contain neither DQUOTE nor backslash. The same reader can
+    // consume both forms, stopping at the closing quote or the token end.
+    std::size_t lhs = left.starts_with('"') ? 1 : 0;
+    std::size_t rhs = right.starts_with('"') ? 1 : 0;
+    unsigned char lhs_char = 0;
+    unsigned char rhs_char = 0;
+    while (read_quoted_text(left, lhs, lhs_char) == quoted_text_step::byte) {
+        if (read_quoted_text(right, rhs, rhs_char) != quoted_text_step::byte) {
             return false;
-        }
-        if (!has_left) {
-            return true;
         }
         if (ascii_case_insensitive) {
             lhs_char = http_ascii_to_lower(lhs_char);
@@ -100,6 +77,7 @@ struct http_media_type_parts final {
             return false;
         }
     }
+    return read_quoted_text(right, rhs, rhs_char) != quoted_text_step::byte;
 }
 
 enum class parameter_role : std::uint8_t { media_type,
@@ -814,7 +792,10 @@ void http_accumulate_media_type_acceptance(std::string_view accept, std::span<me
         } else {
             const auto split = split_http_field_parameters(item);
             suffix = split.suffix_;
-            if (!http_parse_media_type_token(split.token_, true, range)) {
+            // Some clients abbreviate */* as a bare * in Accept only.
+            if (split.token_ == "*") {
+                range = {"*", "*"};
+            } else if (!http_parse_media_type_token(split.token_, true, range)) {
                 return true;
             }
             specificity = range.type_ == "*" ? 0 : (range.subtype_ == "*" ? 1 : 2);
