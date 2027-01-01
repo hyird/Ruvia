@@ -470,6 +470,21 @@ inline constexpr auto http_charset_aliases = std::to_array<charset_alias>({
     {"csgb18030", 114},
     {"gb2312", 2025},
     {"csgb2312", 2025},
+    {"iso-2022-jp", 39},
+    {"csiso2022jp", 39},
+    {"iso-2022-jp-2", 40},
+    {"csiso2022jp2", 40},
+    {"iso-2022-kr", 37},
+    {"csiso2022kr", 37},
+    {"iso-2022-cn", 104},
+    {"csiso2022cn", 104},
+    {"iso-2022-cn-ext", 105},
+    {"csiso2022cnext", 105},
+    {"windows-31j", 2024},
+    {"cswindows31j", 2024},
+    {"tis-620", 2259},
+    {"cstis620", 2259},
+    {"iso-8859-11", 2259},
     {"shift_jis", 17},
     {"sjis", 17},
     {"ms_kanji", 17},
@@ -491,16 +506,20 @@ inline constexpr std::size_t max_charset_alias_size = [] {
     return size;
 }();
 
-// Keep registrations grouped by MIBenum above, but only compare labels
-// of the same length at run time. Zero terminates each one-based chain.
+// Split same-length aliases by their suffix, including numbered families.
+[[nodiscard]] constexpr std::uint8_t charset_bucket(std::string_view label) noexcept {
+    return static_cast<std::uint8_t>(label.size() * 31 + http_ascii_to_lower(static_cast<unsigned char>(label.back())));
+}
+
+// Zero terminates each one-based chain.
 inline constexpr auto charset_index = [] {
     static_assert(http_charset_aliases.size() <= UINT8_MAX);
     struct index final {
-        std::array<std::uint8_t, max_charset_alias_size + 1> heads_{};
+        std::array<std::uint8_t, 256> heads_{};
         std::array<std::uint8_t, http_charset_aliases.size()> next_{};
     } result;
     for (auto i = http_charset_aliases.size(); i != 0; --i) {
-        auto& head = result.heads_[http_charset_aliases[i - 1].label_.size()];
+        auto& head = result.heads_[charset_bucket(http_charset_aliases[i - 1].label_)];
         result.next_[i - 1] = head;
         head = static_cast<std::uint8_t>(i);
     }
@@ -520,7 +539,7 @@ inline constexpr auto charset_index = [] {
             return static_cast<std::uint16_t>(2250 + (digit - '0'));
         }
     }
-    for (auto link = charset_index.heads_[label.size()]; link != 0; link = charset_index.next_[link - 1U]) {
+    for (auto link = charset_index.heads_[charset_bucket(label)]; link != 0; link = charset_index.next_[link - 1U]) {
         const auto& entry = http_charset_aliases[link - 1U];
         if ((allow_parameter_only || !entry.parameter_only_) && http_ascii_equals_ignore_case(entry.label_, label)) {
             return entry.mib_;

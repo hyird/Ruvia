@@ -1558,6 +1558,13 @@ TEST(Ruvia, http_accept_registered_charset_defaults_and_aliases) {
     EXPECT_EQ(token_quality({"*, csUTF16LE;q=0"}, "UTF-16LE", charset), 0);
     EXPECT_EQ(token_quality({"*, csUTF16LE;q=0"}, "UTF-16BE", charset), 1000);
     EXPECT_EQ(token_quality({"MS_Kanji;q=0.3"}, "csShiftJIS", charset), 300);
+    EXPECT_EQ(token_quality({"*, csWindows31J;q=0"}, "Windows-31J", charset), 0);
+    EXPECT_EQ(token_quality({"*, csWindows31J;q=0"}, "Shift_JIS", charset), 1000);
+    EXPECT_EQ(token_quality({"csTIS620;q=0.4"}, "ISO-8859-11", charset), 400);
+    EXPECT_EQ(token_quality({"*, csISO2022JP;q=0"}, "ISO-2022-JP", charset), 0);
+    EXPECT_EQ(token_quality({"*, csISO2022JP;q=0"}, "ISO-2022-JP-2", charset), 1000);
+    EXPECT_EQ(media_quality({R"(text/*, text/plain;charset="csISO2022CN\EXT";q=0)"}, "text/plain;charset=ISO-2022-CN-EXT"), 0);
+    EXPECT_EQ(media_quality({"text/plain;charset=csISO2022CN"}, "text/plain;charset=ISO-2022-CN-EXT"), 0);
     EXPECT_EQ(token_quality({"*", "Latin2;q=0"}, "ISO-8859-2", charset), 0);
     EXPECT_EQ(token_quality({"csISOLatin5;q=0.4"}, "ISO-8859-9", charset), 400);
     EXPECT_EQ(token_quality({"iso-ir-144;q=0.7"}, "Cyrillic", charset), 700);
