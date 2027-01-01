@@ -118,11 +118,10 @@ bool valid_generated_link(std::string_view value) noexcept {
         link_parameters parameters;
         while (value.starts_with(';')) {
             value = http_trim_ows(value.substr(1));
-            const auto name = value.substr(0, http_token_prefix_size(value));
+            const auto name = detail::take_http_token(value);
             if (name.empty()) {
                 return false;
             }
-            value.remove_prefix(name.size());
             std::string_view argument;
             if (value.starts_with('=')) {
                 value.remove_prefix(1);

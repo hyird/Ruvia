@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "fields/http_field_kind.h"
+#include "fields/http_field_text.h"
 #include "fields/http_field_validation.h"
 #include "message/http_connection_fields.h"
 #include "message/http_message_access.h"
@@ -32,18 +33,6 @@
 namespace ruvia::detail {
 namespace {
 
-void skip_extension_ows(std::string_view& input) noexcept {
-    while (!input.empty() && is_http_ows_char(input.front())) {
-        input.remove_prefix(1);
-    }
-}
-
-[[nodiscard]] std::string_view take_extension_token(std::string_view& input) noexcept {
-    const auto token = input.substr(0, http_token_prefix_size(input));
-    input.remove_prefix(token.size());
-    return token;
-}
-
 // RFC 6455 §4.3: even a quoted value must decode to a nonempty token.
 // A token outside RFC 7692's 8..15 range declines only this deflate offer.
 [[nodiscard]] bool consume_extension_value(std::string_view& input, std::optional<int>* window) noexcept {
@@ -57,7 +46,7 @@ void skip_extension_ows(std::string_view& input) noexcept {
             if (!is_http_token_char(byte)) {
                 return false;
             }
-            if (length < decoded.size()) {
+            if (window != nullptr && length < decoded.size()) {
                 decoded[length] = static_cast<char>(byte);
             }
             ++length;
@@ -66,12 +55,12 @@ void skip_extension_ows(std::string_view& input) noexcept {
             return false;
         }
         input.remove_prefix(quoted.consumed());
-        if (length > decoded.size()) {
+        if (window == nullptr || length > decoded.size()) {
             return true;
         }
         token = {decoded.data(), length};
     } else {
-        token = take_extension_token(input);
+        token = take_http_token(input);
         if (token.empty()) {
             return false;
         }
@@ -89,7 +78,7 @@ void skip_extension_ows(std::string_view& input) noexcept {
 // Invalid permessage-deflate parameters disqualify a received offer, not its
 // alternatives (RFC 7692 §7). A sender must validate every offer it generates.
 [[nodiscard]] bool consume_websocket_extension(std::string_view input, http_field_list_role role, std::optional<permessage_deflate_params>* selected) noexcept {
-    const auto name = take_extension_token(input);
+    const auto name = take_http_token(input);
     if (name.empty()) {
         return false;
     }
@@ -100,7 +89,7 @@ void skip_extension_ows(std::string_view& input) noexcept {
         candidate->emplace();
     }
     for (;;) {
-        skip_extension_ows(input);
+        skip_http_ows(input);
         if (input.empty()) {
             return role == http_field_list_role::recipient || !deflate || generated.has_value();
         }
@@ -108,12 +97,12 @@ void skip_extension_ows(std::string_view& input) noexcept {
             return false;
         }
         input.remove_prefix(1);
-        skip_extension_ows(input);
-        const auto parameter = take_extension_token(input);
+        skip_http_ows(input);
+        const auto parameter = take_http_token(input);
         if (parameter.empty()) {
             return false;
         }
-        skip_extension_ows(input);
+        skip_http_ows(input);
         const bool has_value = input.starts_with('=');
         std::optional<int>* window = nullptr;
         if (candidate != nullptr && *candidate) {
@@ -135,7 +124,7 @@ void skip_extension_ows(std::string_view& input) noexcept {
         }
         if (has_value) {
             input.remove_prefix(1);
-            skip_extension_ows(input);
+            skip_http_ows(input);
             if (!consume_extension_value(input, window)) {
                 return false;
             }
@@ -327,7 +316,7 @@ websocket_handshake_validation_result validate_extended_connect_websocket_header
 namespace ruvia {
 
 std::optional<permessage_deflate_params> parse_permessage_deflate_params(std::string_view element) noexcept {
-    detail::skip_extension_ows(element);
+    detail::skip_http_ows(element);
     std::optional<permessage_deflate_params> params;
     if (!detail::consume_websocket_extension(element, http_field_list_role::recipient, &params)) {
         return std::nullopt;

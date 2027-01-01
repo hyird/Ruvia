@@ -53,12 +53,17 @@ inline void skip_http_ows(std::string_view& input) noexcept {
     }
 }
 
+[[nodiscard]] inline std::string_view take_http_token(std::string_view& input) noexcept {
+    const auto token = input.substr(0, http_token_prefix_size(input));
+    input.remove_prefix(token.size());
+    return token;
+}
+
 // An engaged empty name denotes an empty member; nullopt denotes bad syntax.
 // Leave the empty member after a trailing comma for the next call.
 [[nodiscard]] inline http_field_name_member read_http_field_name_member(std::string_view& remaining) noexcept {
     skip_http_ows(remaining);
-    const auto name = remaining.substr(0, http_token_prefix_size(remaining));
-    remaining.remove_prefix(name.size());
+    const auto name = take_http_token(remaining);
     skip_http_ows(remaining);
     if (remaining.empty()) {
         return {name, false};
@@ -567,8 +572,7 @@ template <typename reader_type>
         if (suffix.empty() || suffix.front() == ';') {
             continue;
         }
-        const auto name = suffix.substr(0, http_token_prefix_size(suffix));
-        suffix.remove_prefix(name.size());
+        const auto name = take_http_token(suffix);
         // Ordinary media parameters must remain contiguous name=value slices.
         const bool weight = role == http_field_list_role::recipient && http_ascii_equals_ignore_case(name, "q");
         if (name.empty() || !consume_parameter_equals(suffix, weight) || !read_value(name, suffix)) {

@@ -99,8 +99,7 @@ struct alt_svc_member final {
 
 [[nodiscard]] std::optional<alt_svc_member> parse_alt_svc_member(std::string_view member, http_field_list_role role) noexcept {
     const auto read_name = [&member, role]() noexcept {
-        const auto name = member.substr(0, http_token_prefix_size(member));
-        member.remove_prefix(name.size());
+        const auto name = detail::take_http_token(member);
         return detail::consume_parameter_equals(member, role == http_field_list_role::recipient) ? name : std::string_view{};
     };
     alt_svc_member entry{.protocol_id_ = read_name(), .wire_host_ = {}};
