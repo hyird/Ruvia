@@ -1873,14 +1873,14 @@ TEST(Ruvia, http_date_formatting_parsing_and_boundaries) {
         EXPECT_EQ(parse_http_date(wire), std::time_t{784111777}) << wire;
         EXPECT_FALSE(is_valid_http_response_field("Date", wire)) << wire;
     }
-    for (const auto wire : {"Sun,  6 Nov 1994 08:49:37 GMT", "Sunday,  6-Nov-94 08:49:37 GMT", "Sun,06 Nov 1994 08:49:37 GMT", "Sun,\t06 Nov 1994 08:49:37 GMT", "Sunday,06-Nov-94 08:49:37 GMT"}) {
+    for (const auto wire : {"Sun,  6 Nov 1994 08:49:37 GMT", "Sunday,  6-Nov-94 08:49:37 GMT", "Sun,06 Nov 1994 08:49:37 GMT", "Sun,\t06 Nov 1994 08:49:37 GMT", "Sunday,06-Nov-94 08:49:37 GMT", "Sun, \t6 Nov 1994 08:49:37 GMT", "Sunday,  06-Nov-94 08:49:37 GMT", "Sun,\t  06 Nov 1994 08:49:37 +0000"}) {
         EXPECT_EQ(parse_http_date(wire, std::time_t{784111777}), std::time_t{784111777}) << wire;
         EXPECT_FALSE(is_valid_http_response_field("Date", wire)) << wire;
         EXPECT_FALSE(is_valid_http_request_application_field("If-Modified-Since", wire)) << wire;
     }
     EXPECT_FALSE(parse_http_date("Sun,                    GMT"));
     EXPECT_FALSE(parse_http_date("Sun,   Nov 1994 08:49:37 GMT"));
-    EXPECT_FALSE(parse_http_date("Sun, \t6 Nov 1994 08:49:37 GMT"));
+    EXPECT_FALSE(parse_http_date("Sun,\r\n 6 Nov 1994 08:49:37 GMT"));
     EXPECT_FALSE(parse_http_date("Sun, 06-Nov 1994 08:49:37 GMT"));
     EXPECT_FALSE(parse_http_date("Sun, 06 Nov-1994 08:49:37 GMT"));
     EXPECT_FALSE(parse_http_date("Sun, 06 Nov 1994 08:49:37 +0001"));
@@ -1926,7 +1926,7 @@ TEST(Ruvia, http_date_rfc850_rolling_century_and_leap_seconds) {
         EXPECT_FALSE(parse_http_date(wire)) << wire;
         EXPECT_FALSE(is_valid_http_response_field("Date", wire)) << wire;
     }
-    for (const std::string_view bad : {"Sunday; 06-Nov-94 08:49:37 GMT", "Sunday,  06-Nov-94 08:49:37 GMT", ", 06-Nov-94 08:49:37 GMT", "Sunday, 006-Nov-94 08:49:37 GMT", "Sunday, 6-Nov-94 08:49:37 +0001", "Monday, 6-Nov-94 08:49:37 UTC"}) {
+    for (const std::string_view bad : {"Sunday; 06-Nov-94 08:49:37 GMT", "Sunday,  0 6-Nov-94 08:49:37 GMT", ", 06-Nov-94 08:49:37 GMT", "Sunday, 006-Nov-94 08:49:37 GMT", "Sunday, 6-Nov-94 08:49:37 +0001", "Monday, 6-Nov-94 08:49:37 UTC"}) {
         EXPECT_EQ(parse_http_date(bad, sunday), std::nullopt) << bad;
     }
     constexpr std::time_t midnight{1'483'228'800};

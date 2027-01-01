@@ -304,17 +304,12 @@ std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::stri
     } else {
         return std::nullopt;
     }
-    value = http_trim_ows(value);
-    if (value.size() < 21) {  // "Sun,6-Nov-94 08:49:37"
-        return std::nullopt;
-    }
     const auto comma = value[3] == ',' ? 3U : value.find(',');
     if (comma != 3 && (comma < 6 || comma > 9)) {
         return std::nullopt;
     }
-    // RFC 5322 §3.3 allows the day to follow the comma directly.
-    const auto start = comma + (is_http_ows_char(value[comma + 1]) ? 2U : 1U);
-    return parse_comma_date(value.substr(0, comma), value.substr(start), ignore_case, rfc850_reference);
+    // Allow horizontal whitespace around the date and clock, never line folding.
+    return parse_comma_date(value.substr(0, comma), http_trim_ows(value.substr(comma + 1)), ignore_case, rfc850_reference);
 }
 
 std::string_view detail::limit_http_last_modified(std::string_view modified, std::string_view date) noexcept {
