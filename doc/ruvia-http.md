@@ -6211,7 +6211,7 @@ public:
 `resolve_http_byte_range_set(field_value, length, options)` 的规则：
 
 - `options.max_ranges_ == 0` 或 `options.order_policy_` 非合法枚举值属于非法本地配置，在解析前直接抛 `std::invalid_argument`。
-- 接收时 `bytes` 不区分大小写，允许 `=` 两侧有空格或水平制表符。发送时仅允许 `=` 后有 OWS（RFC 9110 §14.1.1，勘误 7306）。
+- 接收 `Range` 时 `bytes` 不区分大小写，允许 `=` 和 `-` 两侧有空格或水平制表符，但不能拆开数字。发送时允许 `=` 后有 OWS，禁止在 `=` 前或 `-` 两侧插入空白（RFC 9110 §14.1.1，勘误 7306）。
 - 结果为 `ignored()`：单位不是 `bytes`、缺少 `=` 或范围集为空；任一非空成员语法错误（缺少或多个 `-`、非数字、`first > last`）；空成员超过 32 个；仅含空成员；需要新增区间但已达到 `max_ranges_`；`strict_ascending_disjoint` 下出现非升序或交叠。已达上限时仍允许合并。
 - 数值按饱和十进制解析。`first-last` 中 `last` 超出表示时截断到末字节；`first-` 取到末字节；`-suffix` 取末尾 `min(suffix, length)` 字节。`first >= length` 或 `-0` 的成员不可满足并被跳过。
 - 未被忽略的范围集合没有可满足区间时，结果为 `unsatisfiable()`。

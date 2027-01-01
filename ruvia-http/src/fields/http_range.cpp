@@ -225,36 +225,43 @@ struct byte_range_bounds final {
     range_decimal last_;
 };
 
-enum class range_syntax { range,
+enum class range_syntax { received_range,
+    generated_range,
     content_range };
 
 // Syntax and bound order are independent of the representation length.
 [[nodiscard]] std::optional<byte_range_bounds> consume_range_bounds(std::string_view& input, range_syntax syntax) noexcept {
     const auto first = consume_range_decimal(input);
+    if (syntax == range_syntax::received_range) {
+        detail::skip_http_ows(input);
+    }
     if (!input.starts_with('-')) {
         return std::nullopt;
     }
     input.remove_prefix(1);
+    if (syntax == range_syntax::received_range) {
+        detail::skip_http_ows(input);
+    }
     const auto last = consume_range_decimal(input);
     if ((!first.has_digits_ && !last.has_digits_) || (last.has_digits_ && range_bound_greater(first, last))) {
         return std::nullopt;
     }
-    if (syntax == range_syntax::range) {
-        input = http_trim_ows(input);
-        if (!input.empty() && input.front() != ',') {
-            return std::nullopt;
-        }
-    } else if (!first.has_digits_ || !last.has_digits_ || !input.starts_with('/')) {
+    if (syntax == range_syntax::content_range && (!first.has_digits_ || !last.has_digits_ || !input.starts_with('/'))) {
         return std::nullopt;
     }
     return byte_range_bounds{first, last};
 }
 
+[[nodiscard]] bool at_range_member_end(std::string_view& input) noexcept {
+    detail::skip_http_ows(input);
+    return input.empty() || input.front() == ',';
+}
+
 // A missing result invalidates the field. A zero-length result is a valid
 // but unsatisfiable member and does not consume a retained range slot.
 [[nodiscard]] std::optional<http_byte_range> consume_byte_range(std::string_view& input, std::uint64_t length) noexcept {
-    const auto bounds = consume_range_bounds(input, range_syntax::range);
-    if (!bounds) {
+    const auto bounds = consume_range_bounds(input, range_syntax::received_range);
+    if (!bounds || !at_range_member_end(input)) {
         return std::nullopt;
     }
     const auto& [first, last] = *bounds;
@@ -413,10 +420,11 @@ bool detail::valid_generated_range(std::string_view value) noexcept {
     }
     const bool bytes = http_ascii_equals_ignore_case(unit, "bytes");
     // RFC 9110 §14.1.1, verified erratum 7306: "=" OWS range-set.
-    auto specs = http_trim_ows(value.substr(unit.size() + 1));
+    auto specs = value.substr(unit.size() + 1);
     for (;;) {
+        skip_http_ows(specs);
         if (bytes) {
-            if (!consume_range_bounds(specs, range_syntax::range)) {
+            if (!consume_range_bounds(specs, range_syntax::generated_range)) {
                 return false;
             }
         } else {
@@ -429,16 +437,15 @@ bool detail::valid_generated_range(std::string_view value) noexcept {
             if (size == 0) {
                 return false;
             }
-            specs = http_trim_ows(specs.substr(size));
-            if (!specs.empty() && specs.front() != ',') {
-                return false;
-            }
+            specs.remove_prefix(size);
+        }
+        if (!at_range_member_end(specs)) {
+            return false;
         }
         if (specs.empty()) {
             return true;
         }
         specs.remove_prefix(1);
-        specs = http_trim_ows(specs);
     }
 }
 
@@ -451,13 +458,14 @@ http_byte_range_set resolve_http_byte_range_set(std::string_view field_value, ht
     }
     const auto representation_length = representation_length_value.value();
     http_byte_range_set result;
-    field_value = http_trim_ows(field_value);
+    detail::skip_http_ows(field_value);
     constexpr std::string_view unit = "bytes";
     if (!http_ascii_starts_with_ignore_case(field_value, unit)) {
         return result;
     }
     // Only recipients tolerate whitespace before '='.
-    auto specs = http_trim_ows(field_value.substr(unit.size()));
+    auto specs = field_value.substr(unit.size());
+    detail::skip_http_ows(specs);
     if (!specs.starts_with('=')) {
         return result;
     }
@@ -492,7 +500,8 @@ http_byte_range_set resolve_http_byte_range_set(std::string_view field_value, ht
 
     std::size_t empty_members = 0;
     do {
-        specs = http_trim_ows(specs.substr(1));  // Skip '=' or ','.
+        specs.remove_prefix(1);  // Skip '=' or ','.
+        detail::skip_http_ows(specs);
         if (specs.empty() || specs.front() == ',') {
             if (++empty_members > 32) {
                 return {};

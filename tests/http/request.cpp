@@ -1153,7 +1153,7 @@ TEST(Ruvia, outbound_range_checks_bounds_without_a_representation_length) {
     for (const auto value : {"bytes=0-0, 2- \t, -0", "bytes= 0-999, 4500-5499, -1000", "ByTeS=00018446744073709551616-18446744073709551617", "bytes=-184467440737095516160", "exampleunit=1.2-4.3, segment:abc", "none-other=\t first"}) {
         EXPECT_TRUE(is_valid_http_request_application_field("rAnGe", value)) << value;
     }
-    for (const auto value : {"", "bytes=", "bytes =0-1", "bytes=-", "bytes=-2,", "bytes=,0-", "bytes=\t,0-", "bytes=1-2,,4-5", "bytes=0 -2", "bytes=1--2", "bytes=2-1", "bytes=18446744073709551617-00018446744073709551616", "bytes=0-1x", "NoNe=0-1", "=0-1", "items =first", "items=bad name", "items=a,\x80", "items=a, ,b"}) {
+    for (const auto value : {"", "bytes=", "bytes =0-1", "bytes=-", "bytes=-2,", "bytes=,0-", "bytes=\t,0-", "bytes=1-2,,4-5", "bytes=0 -2", "bytes=0-\t2", "bytes=- 2", "bytes=1--2", "bytes=2-1", "bytes=18446744073709551617-00018446744073709551616", "bytes=0-1x", "NoNe=0-1", "=0-1", "items =first", "items=bad name", "items=a,\x80", "items=a, ,b"}) {
         EXPECT_FALSE(is_valid_http_request_application_field("Range", value)) << value;
     }
 }
@@ -1659,7 +1659,12 @@ TEST(Ruvia, byte_range_set_outcomes_ows_and_huge_numerals) {
     const auto ignored = resolve_http_byte_range_set("items=10-19", 100);
     const auto unsat = resolve_http_byte_range_set("bytes=100-", 100);
     EXPECT_TRUE(ignored.ignored() && ignored.size() == 0U && !unsat.ignored() && unsat.unsatisfiable() && unsat.size() == 0U);
-    for (const std::string_view bad : {"items=0-99", "0-99", "bytes=500-100", "bytes=abc", "bytes=x-9", "bytes=0-x", "bytes=-x", "bytes=-", "bytes=0--1", "bytes=0 -1", "bytes=0- 1", "bytes=0-1 \t 2-3", "bytes=", "bytes=184467440737095516160x-", "bytes=184467440737095516160-184467440737095516159", "bytes=184467440737095516160-00018446744073709551616", "bytes=18446744073709551616-18446744073709551615"}) {
+    const auto spaced = resolve_http_byte_range_set("bytes=0 -\t1, - 2, 10\t- 12", 100);
+    ASSERT_EQ(spaced.size(), 3U);
+    EXPECT_TRUE(spaced[0].offset() == 0 && spaced[0].length() == 2);
+    EXPECT_TRUE(spaced[1].offset() == 98 && spaced[1].length() == 2);
+    EXPECT_TRUE(spaced[2].offset() == 10 && spaced[2].length() == 3);
+    for (const std::string_view bad : {"items=0-99", "0-99", "bytes=500-100", "bytes=abc", "bytes=x-9", "bytes=0-x", "bytes=-x", "bytes=-", "bytes=0--1", "bytes=0 1-2", "bytes=0-1 2", "bytes=0-\r1", "bytes=0-1, 3 - 2", "bytes=0-1 \t 2-3", "bytes=", "bytes=184467440737095516160x-", "bytes=184467440737095516160-184467440737095516159", "bytes=184467440737095516160-00018446744073709551616", "bytes=18446744073709551616-18446744073709551615"}) {
         EXPECT_TRUE(resolve_http_byte_range_set(bad, 1000).ignored()) << bad;
     }
     // Huge decimal numerals (> UINT64_MAX) preserve RFC range comparison & clamping semantics.
