@@ -366,7 +366,7 @@ TEST(Ruvia, http1_parse_connection_upgrade_and_te_headers) {
         const auto parsed = parse_http1_request_message(wire);
         ASSERT_TRUE(parsed.complete() && parsed.state_.request().header("TE").has_value()) << wire;
     }
-    for (const std::string_view value : {",trailers", "trailers,", ", trailers,,", ",,", ",gzip;q=0.5,,trailers,", ",chunked,", "gzip;level=1", "deflate; window=\"15\", trailers", "x-custom;a=b;q=0.5", "chunked;x=1", "X-gzip; Q = \".5\", deflate;q=0.125000", "sample;a=b;q = 0"}) {
+    for (const std::string_view value : {",trailers", "trailers,", ", trailers,,", ",,", ",gzip;q=0.5,,trailers,", ",chunked,", "gzip;level=1", "deflate; window=\"15\", trailers", "x-custom;a=b;q=0.5", "chunked;x=1", "X-gzip; Q = \".5\", deflate;q=0.125000", R"(gzip;q="0\.\5")", "sample;a=b;q = 0"}) {
         const std::string wire = "GET / HTTP/1.1\r\nHost: x\r\nConnection: TE\r\nTE: " + std::string(value) + "\r\n\r\n";
         const auto parsed = parse_http1_request_message(wire);
         ASSERT_TRUE(parsed.complete() && parsed.state_.request().header("TE") == value) << value;

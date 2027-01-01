@@ -1410,7 +1410,11 @@ TEST(Ruvia, negotiation_accepts_quoted_numeric_weights_only_on_receipt) {
     EXPECT_EQ(token_quality({R"(utf-8;Q="0.125")"}, "utf-8", http_accept_token_match_mode::charset), 125);
     EXPECT_TRUE(http_accepts_encoding(R"(gzip;q="0.5", *;q=0)", "gzip"));
     EXPECT_FALSE(http_accepts_encoding(R"(gzip;q="0", *)", "gzip"));
-    for (auto value : {R"(gzip;q="")", R"(gzip;q=" 1")", R"(gzip;q="0\.5")", R"(gzip;q="0.5"x)", R"(gzip;q="0.5)", R"(gzip;q="0.1,br")"}) {
+    EXPECT_EQ(media_quality({R"(text/plain;q="\0\.\5")"}, "text/plain"), 500);
+    EXPECT_EQ(token_quality({R"(en;q="\.125\0")"}, "en-US", http_accept_token_match_mode::language_prefix), 125);
+    EXPECT_TRUE(http_accepts_encoding(R"(gzip;q="0\.5")", "gzip"));
+    EXPECT_FALSE(is_valid_http_response_field("Accept-Encoding", R"(gzip;q="0\.5")"));
+    for (auto value : {R"(gzip;q="")", R"(gzip;q=" 1")", R"(gzip;q="0\\5")", R"(gzip;q="0.5\")", R"(gzip;q="0.5\ 0")", R"(gzip;q="0.500\1")", R"(gzip;q="0.5"x)", R"(gzip;q="0.5)", R"(gzip;q="0.1,br")"}) {
         EXPECT_FALSE(http_accepts_encoding(value, "gzip")) << value;
     }
     EXPECT_FALSE(is_valid_http_request_application_field("Accept", R"(text/plain;q="0.5")"));

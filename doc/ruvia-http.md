@@ -5857,7 +5857,7 @@ public:
 
 `Vary: Accept` 比较和生成缓存键时，只有明确写出 `text/plain` 的成员才对 `format`、`delsp` 的值忽略 ASCII 大小写（[RFC 3676 §4](https://www.rfc-editor.org/rfc/rfc3676.html#section-4)）。例如 `text/plain;format="Flowed"` 与 `text/plain;format=flowed` 等价，通配范围和其他媒体类型保留这两个参数值的大小写。
 
-带引号的 `q` 权重不按普通媒体参数解转义。比如 `q="0.5"` 可参与协商，`q="0\.5"` 不可用，两者不能共用缓存键。
+带引号的 `q` 权重不是标准写法，上游可能采用不同的容错规则。因此 `q="0.5"` 和 `q="0\.5"` 在本地协商时等价，但不共用缓存键。
 
 #### 9.1.8 `Age` 计算
 
@@ -6906,7 +6906,7 @@ struct http_media_range final {
 
 接收协商时，权重和 `Accept` 媒体参数的等号两侧可有空格和水平制表符。例如 `text/plain; format = flowed; q = 0, */*` 只排除 `format=flowed` 的 `text/plain`。生成字段、解析单项媒体范围和校验本地候选时仍要求 `name=value`，等号两侧不留空白（[RFC 9110 §5.6.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.6)）。
 
-接收端协商 `Accept`、`Accept-Encoding`、`Accept-Language` 和 `Accept-Charset` 时，允许省略小数点前的零（如 `q=.5`）、在第三位小数后补零（如 `q=0.125000`），也接受一对双引号包裹的数字（如 `q="0.5"`）。引号内不接受空白、转义或逗号，不截断或舍入 `q=0.1251`。生成字段和单项语法校验仍要求无引号、小数点前有整数、小数最多三位（[RFC 9110 §12.4.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.4.2)）。
+接收端协商 `Accept`、`Accept-Encoding`、`Accept-Language` 和 `Accept-Charset` 时，允许省略小数点前的零（如 `q=.5`）、在第三位小数后补零（如 `q=0.125000`），也接受一对双引号包裹的数字。引号内按 [RFC 9110 §5.6.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.4) 解转义，如 `q="0\.5"` 等价于 `q="0.5"`；解码后不接受空白或逗号，不截断或舍入 `q=0.1251`。生成字段和单项语法校验仍要求无引号、小数点前有整数、小数最多三位（[RFC 9110 §12.4.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.4.2)）。
 
 ```cpp
 enum class http_accept_token_match_mode : std::uint8_t {

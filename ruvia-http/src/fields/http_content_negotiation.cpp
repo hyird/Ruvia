@@ -1073,36 +1073,48 @@ std::optional<std::string_view> negotiate_request_token(const http_request& requ
 }
 
 std::optional<int> detail::parse_negotiation_quality(std::string_view value, http_field_list_role role) noexcept {
-    if (role == http_field_list_role::recipient && value.size() >= 2 && value.front() == '"' && value.back() == '"') {
-        value = value.substr(1, value.size() - 2);
+    if (role == http_field_list_role::sender && value.size() > 5) {
+        return std::nullopt;
     }
-    const bool one = value.starts_with('1');
-    if (one || value.starts_with('0')) {
-        value.remove_prefix(1);
-        if (value.empty()) {
-            return one ? 1000 : 0;
+    const auto parse = [role](auto next) noexcept -> std::optional<int> {
+        const int first = next();
+        const bool one = first == '1';
+        const bool integer = one || first == '0';
+        int quality = one ? 1000 : 0;
+        const int point = integer ? next() : first;
+        if (integer && point < 0) {
+            return quality;
         }
-    } else if (role == http_field_list_role::sender || value.size() < 2) {
-        return std::nullopt;
-    }
-    // Accept fixed-precision padding only when the weight is exact in thousandths.
-    if (!value.starts_with('.') || (role == http_field_list_role::sender && value.size() > 4)) {
-        return std::nullopt;
-    }
-    value.remove_prefix(1);
-    int quality = one ? 1000 : 0;
-    for (int scale = one ? 0 : 100; scale && !value.empty(); scale /= 10) {
-        const char digit = value.front();
-        if (digit < '0' || digit > '9') {
+        if (point != '.' || (!integer && role == http_field_list_role::sender)) {
             return std::nullopt;
         }
-        quality += (digit - '0') * scale;
+        int scale = 100;
+        for (int digit = next(); digit >= 0; digit = next()) {
+            // Extra decimal places are harmless only when all are zero.
+            if (digit < '0' || digit > (one || scale == 0 ? '0' : '9')) {
+                return std::nullopt;
+            }
+            quality += (digit - '0') * scale;
+            scale /= 10;
+        }
+        return integer || scale != 100 ? std::optional(quality) : std::nullopt;
+    };
+    if (role == http_field_list_role::recipient && value.starts_with('"')) {
+        http_quoted_string_cursor cursor(value);
+        const auto quality = parse([&cursor]() noexcept -> int {
+            unsigned char byte = 0;
+            return cursor.next(byte) ? byte : -1;
+        });
+        return cursor.closed() && cursor.consumed() == value.size() ? quality : std::nullopt;
+    }
+    return parse([&value]() noexcept -> int {
+        if (value.empty()) {
+            return -1;
+        }
+        const auto byte = static_cast<unsigned char>(value.front());
         value.remove_prefix(1);
-    }
-    if (value.find_first_not_of('0') != std::string_view::npos) {
-        return std::nullopt;
-    }
-    return quality;
+        return byte;
+    });
 }
 
 std::optional<int> parse_http_quality_value(std::string_view value) noexcept {

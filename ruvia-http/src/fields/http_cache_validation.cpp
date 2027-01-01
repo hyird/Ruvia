@@ -251,8 +251,8 @@ private:
 
     // RFC 9110 §5.6.4: only DQUOTE and backslash need to stay escaped.
     // At a field-line boundary the escaped octet is the joining comma.
-    // A quoted qvalue is tolerated only as literal digits and a decimal
-    // point. Unescaping it could turn a refused weight into an accepted one.
+    // Quoted weights are nonstandard: an upstream origin need not apply
+    // our recovery rules, so retain their wire spelling in Vary keys.
     [[nodiscard]] bool redundant_escape(std::string_view value) const noexcept {
         return parameter_ != parameter_kind::weight && value.starts_with('\\') && (value.size() == 1 || (value[1] != '"' && value[1] != '\\'));
     }
