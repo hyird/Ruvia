@@ -49,7 +49,6 @@ struct process_signal_watcher::impl_type final : std::enable_shared_from_this<im
     }
 
     void start(std::span<const int> signals) {
-        validate_signal_list(signals);
         if (!worker_.is_current()) {
             throw std::logic_error("process_signal_watcher must be constructed on its bound worker");
         }
@@ -81,7 +80,7 @@ struct process_signal_watcher::impl_type final : std::enable_shared_from_this<im
             return;
         }
         auto self = shared_from_this();
-        signals_->async_wait([self = std::move(self)](const std::error_code& error, int signal_number) noexcept {
+        signals_->async_wait([self = std::move(self)](const std::error_code& error, int signal_number) {
             if (error || self->cancelled_.load(std::memory_order_acquire)) {
                 return;
             }
@@ -169,8 +168,9 @@ process_signal_watcher::process_signal_watcher(const worker_ref& worker, std::sp
         throw std::invalid_argument("process_signal_watcher requires a non-empty callback");
     }
     validate_signal_list(signals);
-    impl_ = std::make_shared<impl_type>(worker, std::move(on_signal));
-    impl_->start(signals);
+    auto state = std::make_shared<impl_type>(worker, std::move(on_signal));
+    state->start(signals);
+    impl_ = state;
 }
 
 process_signal_watcher::process_signal_watcher(const worker_ref& worker, std::initializer_list<int> signals, callback_type on_signal) :
@@ -180,8 +180,9 @@ process_signal_watcher::process_signal_watcher(process_signal_watcher&&) noexcep
 
 process_signal_watcher& process_signal_watcher::operator=(process_signal_watcher&& other) noexcept {
     if (this != &other) {
-        cancel();
-        impl_ = std::move(other.impl_);
+        // Retiring the old callback may install another watcher into *this.
+        process_signal_watcher incoming(std::move(other));
+        impl_.swap(incoming.impl_);
     }
     return *this;
 }
@@ -191,7 +192,7 @@ process_signal_watcher::~process_signal_watcher() {
 }
 
 void process_signal_watcher::cancel() noexcept {
-    if (auto state = std::exchange(impl_, nullptr)) {
+    if (auto state = impl_.lock()) {
         state->cancel();
     }
 }

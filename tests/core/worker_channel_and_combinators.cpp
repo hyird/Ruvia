@@ -842,6 +842,51 @@ TEST(RuviaCoreCombinatorsTest, WhenAllWhenAnyYieldAndCallOn) {
     pool.join();
 }
 
+TEST(RuviaCoreRuntimeHelpersTest, SignalWatcherMoveRetiresReplacedWaitEvenOnReentrantAssignment) {
+    ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {
+        std::optional<ruvia::process_signal_watcher> watcher;
+        auto replacement = std::make_shared<int>();
+        auto incoming = std::make_shared<int>();
+        const std::weak_ptr<int> replacement_capture = replacement;
+        const std::weak_ptr<int> incoming_capture = incoming;
+        ruvia::process_signal_watcher nested(worker, [held = std::move(replacement)](int) {});
+        ruvia::process_signal_watcher next(worker, [held = std::move(incoming)](int) {});
+        auto rebind = [&watcher, &nested](int*) noexcept {
+            *watcher = std::move(nested);
+        };
+        int marker = 0;
+        watcher.emplace(worker, [guard = std::unique_ptr<int, decltype(rebind)>(&marker, rebind)](int) {});
+        *watcher = std::move(next);
+        EXPECT_TRUE(incoming_capture.expired());
+        EXPECT_FALSE(replacement_capture.expired());
+        watcher->cancel();
+        EXPECT_TRUE(replacement_capture.expired());
+    });
+}
+
+TEST(RuviaCoreRuntimeHelpersTest, ConcurrentSignalCancellationReleasesCaptureOnWorker) {
+    ruvia::test::handoff_worker owner;
+    std::optional<ruvia::process_signal_watcher> watcher;
+    auto capture = std::make_shared<int>();
+    const std::weak_ptr<int> lifetime = capture;
+    {
+        const ruvia::worker_runner_guard runner(owner.attachment_);
+        watcher.emplace(owner.worker_, [held = std::move(capture)](int) {});
+    }
+    std::barrier start(2);
+    auto cancel = [&start, &watcher] {
+        start.arrive_and_wait();
+        watcher->cancel();
+    };
+    std::jthread other(cancel);
+    cancel();
+    other.join();
+    EXPECT_FALSE(lifetime.expired());
+    owner.poll_as_runner();
+    EXPECT_TRUE(lifetime.expired());
+    owner.stop_and_run();
+}
+
 TEST(RuviaCoreRuntimeHelpersTest, SignalWatcherDisconnectClassificationAndAllocatorPurge) {
     ruvia::configure_allocator_purge({.purge_delay_ms_ = 50, .arena_purge_mult_ = 2, .page_reclaim_on_free_ = true});
     ruvia::collect_thread_heap(false);

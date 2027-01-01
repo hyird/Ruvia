@@ -31,7 +31,8 @@ public:
 
 private:
     struct impl_type;
-    std::shared_ptr<impl_type> impl_;
+    // The outstanding wait owns the state. Concurrent cancel calls only pin it.
+    std::weak_ptr<impl_type> impl_;
 };
 
 }  // namespace ruvia
