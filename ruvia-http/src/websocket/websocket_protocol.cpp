@@ -250,13 +250,8 @@ public:
         const bool masked = role_ == websocket_protocol_role::client;
         const auto queued = out_buffer_.view();
         auto offset = std::string_view::npos;
-        std::optional<std::string> snapshot;
         if (!payload_value.empty() && detail::address_within_range(payload_value.data(), queued.data(), queued.size())) {
-            if (masked) {
-                payload_value = snapshot.emplace(payload_value);
-            } else {
-                offset = static_cast<std::size_t>(payload_value.data() - queued.data());
-            }
+            offset = static_cast<std::size_t>(payload_value.data() - queued.data());
         }
         websocket_mask_key mask{};
         if (masked && !mask_key_generator_(mask_key_context_, mask)) {
@@ -283,6 +278,10 @@ public:
             additional_size += size;
         }
         auto* cursor = out_buffer_.prepare_bytes(additional_size).data();
+        // prepare_bytes may compact or relocate the readable prefix.
+        if (offset != std::string_view::npos) {
+            payload_value = {out_buffer_.data() + offset, copied_size};
+        }
         if (!borrowed_output_.empty()) {
             std::memcpy(cursor, borrowed_output_.data(), borrowed_output_.size());
             cursor += borrowed_output_.size();
@@ -295,8 +294,7 @@ public:
                 detail::mask_websocket_payload_to(cursor + mask.size(), as_bytes(payload_value).data(), copied_size, mask);
             }
         } else if (copied_size != 0) {
-            const auto* const source = offset == std::string_view::npos ? payload_value.data() : out_buffer_.data() + offset;
-            std::memcpy(cursor, source, copied_size);
+            std::memcpy(cursor, payload_value.data(), copied_size);
         }
         out_buffer_.commit(additional_size);
         borrowed_output_ = borrow ? payload_value : std::string_view{};

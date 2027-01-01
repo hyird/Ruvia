@@ -1013,6 +1013,21 @@ TEST(Ruvia, ws_owned_input_rejects_frames_that_cannot_fit_after_backpressure) {
     expect_message(borrowed, "abc", websocket_opcode::binary);
 }
 
+TEST(Ruvia, ws_client_masks_queued_slices_after_partial_writes) {
+    const auto probe = window_probe_prefix(8192);
+    for (const auto ack : {16U, 6144U}) {
+        peer_pair peers;
+        send_ok(peers.cli_, websocket_opcode::binary, probe);
+        feed_ok(peers.srv_, peers.cli_.output_plan().frame_text().substr(0, ack));
+        ASSERT_EQ(peers.cli_.consume_output(ack), websocket_output_consume_status::pending);
+        const auto slice = peers.cli_.output_plan().frame_text().substr(9);
+        const std::string expected(slice);
+        send_relay(peers.cli_, peers.srv_, websocket_opcode::binary, slice);
+        expect_message(peers.srv_, probe, websocket_opcode::binary);
+        expect_message(peers.srv_, expected, websocket_opcode::binary);
+    }
+}
+
 TEST(Ruvia, ws_borrowed_output_slicing_and_partial_writes) {
     const auto probe = window_probe_prefix(512);
     for (const auto ack : {16U, 384U}) {
