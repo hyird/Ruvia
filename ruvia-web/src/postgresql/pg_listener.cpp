@@ -425,6 +425,7 @@ pg_listener::pg_listener(detail::pg_listener_binding&& binding) :
     state_(std::make_shared<detail::pg_listener_state>(std::move(binding.worker_), std::move(binding.config_), binding.options_, binding.request_stop_)) {
     if (binding.scope_ != nullptr) {
         registration_.bind(*binding.scope_, *this);
+        registration_.require_active();
     }
 }
 

@@ -255,22 +255,24 @@ task<db_stream_result> db_executor::query_stream_prepared(detail::db_pool_ref_ty
     // The stream outlives this call, so it owns the link its reads use.
     optional_operation_link request_link(options, request_stop);
     auto stream_options = request_link.options();
-    std::optional<db_stream_result> result_value;
     std::exception_ptr failure;
     try {
-        result_value.emplace(co_await detail::visit_db_pool(client, [&](auto& pool) {
+        auto stream = co_await detail::visit_db_pool(client, [&](auto& pool) {
             return pool.stream(std::move(sql), std::move(params), std::move(stream_options), policy);
-        }));
+        });
+        // A seal lets this operation finish but cannot register a new lease.
+        // Unwind the stream before invalidating any writes from the statement.
+        if (!capability_scope.active()) {
+            throw db_error(backend_error_code::closing, detail::db_pool_driver(client), "database stream scope is closing");
+        }
+        stream.bind_capability_scope(capability_scope, io_metrics, std::move(request_link), std::move(request_stop));
+        stream.attach_write_invalidation(cache, std::move(writes));
+        co_return stream;
     } catch (...) {
         failure = std::current_exception();
     }
-    if (failure != nullptr) {
-        co_await detail::settle_db_writes(cache, writes, io_metrics, std::move(failure), "invalidating cache after failed streaming database statement");
-        std::terminate();  // unreachable: settle_db_writes rethrows non-null failure
-    }
-    result_value->bind_capability_scope(capability_scope, io_metrics, std::move(request_link), std::move(request_stop));
-    result_value->attach_write_invalidation(cache, std::move(writes));
-    co_return std::move(*result_value);
+    co_await detail::settle_db_writes(cache, writes, io_metrics, std::move(failure), "invalidating cache after failed streaming database statement");
+    std::terminate();  // unreachable: settle_db_writes rethrows non-null failure
 }
 
 namespace {

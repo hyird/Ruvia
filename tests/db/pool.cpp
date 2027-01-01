@@ -33,6 +33,7 @@
 #include "ruvia/db_client.h"
 #include "ruvia/db_installer.h"
 #ifdef RUVIA_ENABLE_POSTGRESQL
+#include "ruvia/db_pg_listener.h"
 #include "ruvia/db_pg_query.h"
 #endif
 #include "ruvia/db_query.h"
@@ -194,10 +195,14 @@ TEST(Ruvia, db_retry_observes_client_shutdown_with_an_override_token) {
         stop_source user;
         const auto db = client.executor().with_options({.stop_token_ = user.token()});
         try {
-            co_await db.in_transaction([&client](db_transaction& tx) -> task<void> {
-                const auto driver = tx.driver();
+            co_await db.in_transaction([&client, &db](db_transaction& tx) -> task<void> {
+                const auto driver = db.driver();
                 co_await tx.rollback();
                 client.request_stop();
+#ifdef RUVIA_ENABLE_POSTGRESQL
+                // The running callback keeps db alive, but cannot publish a new listener.
+                EXPECT_THROW((void)pg_listen(db), std::logic_error);
+#endif
                 throw db_error(backend_error_code::command_failed, driver, "retry", {.kind_ = db_error_kind::serialization_failure});
             }, {.max_retries_ = 1, .retry_base_delay_ = 2ms, .retry_max_delay_ = 2ms});
             ADD_FAILURE() << "expected retry cancellation";
@@ -805,6 +810,39 @@ void contract_db_install_routes(ruvia::routes& r) {
     group.get("/borrowed", &contract_db_install_controller::query_borrowed);
 }
 }  // namespace db_public_contract_test
+
+TEST(Ruvia, db_stream_cannot_publish_a_lease_after_request_scope_seals) {
+    using peer_type = test::backend_startup_peer;
+#ifdef RUVIA_ENABLE_POSTGRESQL
+    peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.rows_ = {"row"}, .deferred_ = true}});
+#else
+    peer_type peer({{.rows_ = {"row"}, .deferred_ = true}}, peer_type::after_startup::idle);
+#endif
+    test_app app;
+    app.install(use_db(retry_test_config(peer))).routes([&peer](ruvia::routes& routes) {
+        routes.get("/stream", [&peer](buffered_context& c) -> task<http_response> {
+            const auto services = c.worker_services();
+            task_group group(services.worker());
+            const auto open = [&c]() -> task<void> {
+                (void)co_await db(c).query_stream("SELECT v FROM records");
+            };
+            group.spawn(open());
+            services.capability_scope().seal();
+            peer.release_replies();
+            try {
+                co_await group.join();
+            } catch (const db_error& error) {
+                if (error.code() == backend_error_code::closing) {
+                    co_return response::text("closed");
+                }
+                throw;
+            }
+            co_return response::text("published");
+        });
+    });
+    const auto result = app.dispatch(test_request::get("/stream"));
+    EXPECT_EQ(result.body(), "closed");
+}
 
 TEST(Ruvia, db_live_handler_deadline_bounds_registered_and_borrowed_queries) {
     bool ran = false;

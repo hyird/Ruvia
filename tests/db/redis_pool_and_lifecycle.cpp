@@ -38,6 +38,7 @@
 #include "ruvia/redis_client.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/redis_installer.h"
+#include "ruvia/redis_subscription.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/router.h"
 #include "ruvia/routes.h"
@@ -652,10 +653,11 @@ TEST(Ruvia, redis_watch_retry_observes_client_shutdown_with_an_override_token) {
     (void)with_scripted_redis({"+OK\r\n", "+OK\r\n", "+QUEUED\r\n", "*-1\r\n"}, [](redis_client& client) -> task<void> {
         stop_source user;
         const auto redis = client.executor().with_options({.stop_token_ = user.token()});
-        auto transaction = redis.in_watched_transaction("k", [&client](redis_watch_session& tx) -> task<void> {
+        auto transaction = redis.in_watched_transaction("k", [&client, &redis](redis_watch_session& tx) -> task<void> {
             tx.queue().incr("k");
             EXPECT_FALSE((co_await tx.exec()).has_value());
             client.request_stop();
+            EXPECT_THROW((void)redis.subscription(), std::logic_error);
         }, {.max_retries_ = 1, .retry_delay_ = 2ms});
         co_await expect_redis_error(std::move(transaction), backend_error_code::cancelled);
         EXPECT_FALSE(user.stop_requested());

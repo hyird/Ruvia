@@ -436,7 +436,9 @@ namespace ruvia {
 redis_subscription::redis_subscription(detail::redis_subscription_set& subscriptions, ::ruvia::capability_scope& scope, const operation_options& options, const stop_token& request_stop) :
     cancellation_(options, request_stop),
     connection_(subscriptions.open(cancellation_.options())),
-    registration_(scope, *this) {}
+    registration_(scope, *this) {
+    registration_.require_active();
+}
 
 redis_subscription::~redis_subscription() = default;
 
