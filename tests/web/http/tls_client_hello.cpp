@@ -86,6 +86,7 @@ TEST(RuviaHttpPublicApi, tls_client_hello_yields_ja3_ja4_and_peetprint) {
 
     std::vector<std::uint8_t> exts;
     put16(exts, {0x1a1a, 0, 0x0000, 16, 14});
+    const auto name_type_offset = exts.size();
     exts.push_back(0);
     put16(exts, {11});
     put_str(exts, "example.com");
@@ -93,6 +94,7 @@ TEST(RuviaHttpPublicApi, tls_client_hello_yields_ja3_ja4_and_peetprint) {
     exts.insert(exts.end(), {1, 0});
     put16(exts, {0x000d, 6, 4, 0x0403, 0x0804, 0x0010, 14, 12});
     exts.push_back(2);
+    const auto alpn_offset = exts.size();
     put_str(exts, "h2");
     exts.push_back(8);
     put_str(exts, "http/1.1");
@@ -120,4 +122,18 @@ TEST(RuviaHttpPublicApi, tls_client_hello_yields_ja3_ja4_and_peetprint) {
     ASSERT_TRUE(comp.has_value() && comp->ja4_ == quic_ja4);
     EXPECT_EQ(parsed->peetprint(), "772-771|4865-49199|0-10-11-13-16-43|29-23|0|h2-http/1.1|1027-2052");
     EXPECT_EQ(parsed->peetprint_hash(), "b308f5858ccef86e46e03d24b7489aaa");
+
+    const auto extension_start = msg.size() - exts.size();
+    msg[extension_start + alpn_offset] = std::byte{0xab};
+    msg[extension_start + alpn_offset + 1] = std::byte{0xcd};
+    const auto opaque = ruvia::compute_tls_client_hello_fingerprints(msg);
+    ASSERT_TRUE(opaque);
+    EXPECT_EQ(opaque->ja4_, "t13d0206ad_c1929292aa6b_fb71836bce29");
+
+    // An unrecognized name type leaves the host empty but SNI is present.
+    msg[extension_start + name_type_offset] = std::byte{1};
+    const auto unknown_name = ruvia::parse_tls_client_hello(msg);
+    ASSERT_TRUE(unknown_name);
+    EXPECT_TRUE(unknown_name->server_name().empty());
+    EXPECT_EQ(unknown_name->ja4(), opaque->ja4_);
 }

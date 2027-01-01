@@ -1569,6 +1569,8 @@ listen_cfg.tls_.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ =
 
 带记录头时忽略记录层的版本号，每条明文记录的载荷最多为 16 KiB。这个限制不适用于从多条记录重组出的裸握手消息。
 
+[JA4](https://github.com/FoxIO-LLC/ja4/blob/main/technical_details/JA4.md) 按是否存在 SNI 扩展选择 `d` 或 `i`。首个 ALPN 标识的首尾字节若有一个不是 ASCII 字母或数字，则取该标识完整十六进制表示的首尾字符。
+
 | 符号 / 声明 | 说明 |
 | --- | --- |
 | `[[nodiscard]] constexpr bool is_tls_grease_value(std::uint16_t value) noexcept` | RFC 8701 GREASE 值判定 |

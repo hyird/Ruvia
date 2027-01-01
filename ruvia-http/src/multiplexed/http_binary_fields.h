@@ -74,9 +74,10 @@ public:
             add(":path", request.target_, fixed_name);
         }
         // RFC 9110 §7.2: a user agent sends Host first among regular
-        // fields. Forwarded lines keep their order and indexing policy.
+        // fields. Even a locally built request can copy individual lines
+        // from a peer; moving Host first must preserve its indexing policy.
         if (plan.generated_host_) {
-            add("host", *plan.generated_host_, no_copy_name_flag);
+            add("host", *plan.generated_host_, static_cast<std::uint8_t>(no_copy_name_flag | (plan.host_forwarded_ ? never_index_flag : 0)));
         }
         std::size_t index = 0;
         for (const auto& field : plan.offer_) {
@@ -87,7 +88,7 @@ public:
             if (classification.kind_ == http_field_kind::host && plan.generated_host_) {
                 continue;
             }
-            add_field(field.name(), plan.wire_value(classification.kind_, field.value()), classification, forwarded);
+            add_field(field.name(), plan.wire_value(classification.kind_, field.value()), classification, forwarded || field.forwarded());
         }
         if (expect_continue) {
             add("expect", http_continue_expectation_token, fixed_name);

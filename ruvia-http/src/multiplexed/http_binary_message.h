@@ -186,6 +186,7 @@ struct binary_request_plan final {
     std::optional<std::uint64_t> declared_length_;
     bool ends_with_head_{true};
     std::optional<std::string_view> generated_host_;
+    bool host_forwarded_{false};
     bool emit_empty_host_{false};
     bool has_etag_{false};
     binary_field_names names_;

@@ -208,7 +208,9 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
     request_field_state fields{request_field_framing::binary, http_field_list_role::sender, source, request_.method_.view()};
     std::size_t materialized = static_cast<std::size_t>(request_.expectation_ == http_client_request_expectation::continue_) + static_cast<std::size_t>(length_size_ != 0);
     bool has_cookie = false;
-    const auto accept = [&](std::string_view name, std::string_view value) noexcept {
+    const auto accept = [&](const auto& line) noexcept {
+        const auto name = line.name();
+        const auto value = line.value();
         const auto& field = classify_http_field_name(name);
         const auto kind = field.kind_;
         if (!budget.add(name, wire_value(kind, value)) || field.connection_specific() || !field.valid_name(name) || !is_valid_http_header_value(value)) {
@@ -229,6 +231,7 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
             }
             if (source == http_request_field_source::generated) {
                 generated_host_ = value;
+                host_forwarded_ = line.forwarded();
             }
         }
         if (websocket && (kind == http_field_kind::sec_websocket_key || (kind == http_field_kind::other && http_ascii_equals_ignore_case(name, "sec-websocket-accept")) || !websocket->observe_header(kind, value))) {
@@ -246,14 +249,14 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
         return true;
     };
     for (const auto& field : offer_) {
-        if (!accept(field.name(), field.value())) {
+        if (!accept(field)) {
             return false;
         }
     }
     // The typed WebSocket handshake must validate the server's selection
     // against exactly the offer sent. Generic CONNECT owns its own fields.
     for (const auto& field : request_.headers_) {
-        if ((!offer_.empty() && is_sec_websocket_header(field.name())) || !accept(field.name(), field.value())) {
+        if ((!offer_.empty() && is_sec_websocket_header(field.name())) || !accept(field)) {
             return false;
         }
     }

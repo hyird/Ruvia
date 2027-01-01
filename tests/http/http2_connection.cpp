@@ -359,6 +359,26 @@ TEST(Ruvia, http2_forwarding_preserves_never_index_for_arbitrary_fields) {
     EXPECT_TRUE(protected_value);
 }
 
+TEST(Ruvia, http2_generated_request_preserves_never_index_on_individually_forwarded_lines) {
+    http2_pair peers;
+    constexpr std::array fields{ruvia::http_header_view{"X-Local", "new"}, ruvia::http_header_view::forward("X-Private", "opaque"), ruvia::http_header_view::forward("Host", "example.test")};
+    ASSERT_TRUE(peers.client_.submit_request_head({.authority_ = "example.test", .headers_ = fields}));
+    const auto wire = ruvia::test::drain_output(peers.client_);
+    ruvia::test::hpack_decoder decoder;
+    std::vector<std::string> regular;
+    ASSERT_EQ(decoder.decode(single_header_block(wire), [&](std::string_view name, std::string_view, bool never_indexed) {
+        if (!name.starts_with(':')) {
+            regular.emplace_back(name);
+            if (name != "x-local") {
+                EXPECT_TRUE(never_indexed) << name;
+            }
+        }
+        return true;
+    }),
+        ruvia::test::hpack_decode_status::accepted);
+    EXPECT_EQ(regular, (std::vector<std::string>{"host", "x-local", "x-private"}));
+}
+
 TEST(Ruvia, http2_interim_forwarding_preserves_never_index_after_rejection) {
     http2_pair peers;
     const auto id = peers.send_request();

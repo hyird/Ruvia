@@ -111,7 +111,7 @@ void append_client_request_headers(std::vector<http_header>& headers, std::span<
     }
     try {
         for (const auto& field : fields) {
-            headers.emplace_back(field.name(), field.value());
+            headers.emplace_back(field);
         }
     } catch (...) {
         while (headers.size() > old_size) {
@@ -431,7 +431,7 @@ http_request_head_view client_request_policy::prepare_request(const http_client_
             append_cookie_field(field.value());
             continue;
         }
-        prepared.push_back(http_header_view{name, field.value()});
+        prepared.push_back(field.view());
     }
 
     // RFC 9110 §9.3.8: never add stored credentials to TRACE. The protocol
@@ -953,7 +953,7 @@ task<tl::expected<http_client_tunnel_result, http_client_failure>> http_client_t
             if (udp_ && http_ascii_equals_ignore_case(field.name(), "capsule-protocol")) {
                 throw std::invalid_argument("CONNECT-UDP Capsule-Protocol is driver-owned");
             }
-            fields.push_back(http_header_view{field.name(), field.value()});
+            fields.push_back(field.view());
         }
         if (udp_) {
             fields.push_back(http_header_view{"Capsule-Protocol", "?1"});

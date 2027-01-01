@@ -21,7 +21,6 @@
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/crypto.h"
 #include "ruvia/decimal_text.h"
-#include "ruvia/ip_address.h"
 #include "transport/tls/openssl_raii.h"
 #include "transport/tls/tls_client_hello_wire.h"
 
@@ -266,8 +265,8 @@ std::string tls_client_hello::ja4(connection_carrier carrier) const {
     out.push_back(carrier == connection_carrier::quic ? 'q' : 't');
     out.append(ja4_version_code(version()));
 
-    const bool has_domain_sni = !server_name_.empty() && !ip_address::try_parse(server_name_).has_value();
-    out.push_back(has_domain_sni ? 'd' : 'i');
+    // JA4 records the presence of the extension, not the decoded host type.
+    out.push_back(std::ranges::find(extensions_, 0x0000U) != extensions_.end() ? 'd' : 'i');
 
     const auto append_two_digits = [&out](std::size_t count) {
         const auto clamped = (std::min)(std::size_t{99}, count);
@@ -287,7 +286,8 @@ std::string tls_client_hello::ja4(connection_carrier carrier) const {
             out.push_back(first_char);
             out.push_back(last_char);
         } else {
-            append_lower_hex(out, first_alpn.substr(0, 1));
+            out.push_back(lower_hex_digit(static_cast<unsigned char>(first_char) >> 4U));
+            out.push_back(lower_hex_digit(static_cast<unsigned char>(last_char)));
         }
     }
     out.push_back('_');
