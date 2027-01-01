@@ -40,6 +40,7 @@ constexpr auto http_field_definitions = std::to_array<http_field_classification>
     {"etag", http_field_kind::etag, use::both, response_header_etag},
     {"from", http_field_kind::from, use::request},
     {"host", http_field_kind::host, use::request},
+    {"link", http_field_kind::link},
     {"vary", http_field_kind::other, use::response, response_header_vary},
     {"allow", http_field_kind::other, use::response, response_header_allow},
     {"range", http_field_kind::range, use::request},

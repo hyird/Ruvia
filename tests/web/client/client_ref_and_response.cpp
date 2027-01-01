@@ -595,7 +595,7 @@ public:
     ruvia::task<void> pipe(ruvia::stream_context& c) {
         auto resp = unwrap_client(co_await c.http_client("source").get("/fluent/stream-source").send());
         auto forwarding = resp.pipe_to(c);
-        const std::array fields{ruvia::http_header_view{"link", "</stale>"}, ruvia::http_header_view{"X-Local", "preserved"}, ruvia::http_header_view{"LINK", "</also-stale>"}, ruvia::http_header_view{"X-LOCAL", "second"}, ruvia::http_header_view{"Content-Type", "text/plain"}};
+        const std::array fields{ruvia::http_header_view{"link", "</stale>; rel=prev"}, ruvia::http_header_view{"X-Local", "preserved"}, ruvia::http_header_view{"LINK", "</also-stale>; rel=next"}, ruvia::http_header_view{"X-LOCAL", "second"}, ruvia::http_header_view{"Content-Type", "text/plain"}};
         (void)c.response().stream({.headers_ = fields});
         auto moved = std::move(resp);
         check_client(co_await std::move(forwarding));

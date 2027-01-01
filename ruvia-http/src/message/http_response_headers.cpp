@@ -206,6 +206,7 @@ template <typename headers_type>
         return std::ranges::adjacent_find(names, http_ascii_equals_ignore_case) == names.end();
     };
     bool found = false;
+    bool quoted = false;
     bool generated_empty = false;
     std::size_t lines = 0;
     for (const auto& header : headers) {
@@ -217,49 +218,53 @@ template <typename headers_type>
         if constexpr (std::is_same_v<headers_type, http_response_headers>) {
             role = http_response_header_access::field_role(header);
         }
-        if (header.value().empty() && role == http_field_list_role::sender) {
+        if (!quoted && header.value().empty() && role == http_field_list_role::sender) {
             generated_empty = true;
             continue;
         }
-        const auto status = http_visit_list_members(header.value(), role, [&](std::string_view member) {
+        const auto accept = [&](std::string_view member, bool continued) {
+            if (continued) {
+                // The joining comma belongs to the preceding parameter value.
+                return consume_http_list_quoted_tail(member) && member.empty();
+            }
             const auto size = http_token_prefix_size(member);
             if (size == 0) {
-                return http_field_list_parse_status::malformed;
+                return false;
             }
             // In a received continuation, SP before '=' is BWS, not the
             // separator between a new scheme and its credentials.
             if (size == member.size() || (member[size] == ' ' && !http_trim_ows(member.substr(size)).starts_with('='))) {
                 if (!unique_parameters()) {
-                    return http_field_list_parse_status::malformed;
+                    return false;
                 }
                 parameters.clear();
                 found = true;
                 if (size == member.size()) {
-                    return http_field_list_parse_status::ok;
+                    return true;
                 }
                 member.remove_prefix(member.find_first_not_of(' ', size));
                 if (is_valid_http_token68(member)) {
-                    return http_field_list_parse_status::ok;
+                    return true;
                 }
             } else if (parameters.size() == 0) {
                 // Neither a bare scheme nor token68 can take more parameters.
-                return http_field_list_parse_status::malformed;
+                return false;
             }
             const auto parameter = http_auth_param_name(member, role);
             if (parameter.empty()) {
-                return http_field_list_parse_status::malformed;
+                return false;
             }
             parameters.append(parameter);
-            return http_field_list_parse_status::ok;
-        });
-        if (status != http_field_list_parse_status::ok) {
+            return true;
+        };
+        if (!visit_http_list_line(header.value(), quoted, accept, role)) {
             return false;
         }
     }
     if (generated_empty) {
         return !require_challenge && lines == 1;
     }
-    return found && unique_parameters();
+    return found && !quoted && unique_parameters();
 }
 
 }  // namespace
@@ -1558,6 +1563,7 @@ bool http_connection_option_conflicts_with_managed_field(std::string_view option
         case http_field_kind::etag:
         case http_field_kind::from:
         case http_field_kind::last_modified:
+        case http_field_kind::link:
         case http_field_kind::authentication_info:
         case http_field_kind::forwarded:
         case http_field_kind::x_forwarded_for:

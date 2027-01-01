@@ -599,6 +599,21 @@ TEST(RuviaHttpPublicApi, vary_matches_equivalent_explicit_negotiation_weights) {
     }
 }
 
+TEST(RuviaHttpPublicApi, vary_matches_implicit_quality_and_legacy_content_codings) {
+    const auto vary = ruvia::parse_http_vary("Accept, Accept-Charset, Accept-Encoding, Accept-Language");
+    const std::array baseline{http_header_view{"Accept", "text/plain;level=1"}, http_header_view{"Accept-Charset", "UTF-8"}, http_header_view{"Accept-Encoding", "br, gzip;q=0.5, compress"}, http_header_view{"Accept-Language", "en, fr"}};
+    const auto key = ruvia::format_http_vary_cache_key(vary, baseline);
+    std::array equivalent{http_header_view{"Accept", "text/plain;level=1;Q=1.0"}, http_header_view{"Accept-Charset", "utf-8; q=1."}, http_header_view{"Accept-Encoding", "br, X-GZip;q=0.50"}, http_header_view{"Accept-Encoding", "x-compress ; q=1"}, http_header_view{"Accept-Language", "en;q=1.000 , fr;Q=1"}};
+    EXPECT_TRUE(ruvia::http_vary_requests_match(vary, baseline, equivalent));
+    EXPECT_EQ(ruvia::format_http_vary_cache_key(vary, equivalent), key);
+
+    for (const auto value : {"x-compress2", "x-compress;q=0", "compress;q=1.0000", "compress;q=1;q=1", R"(compress;q="1")"}) {
+        equivalent[3] = {"Accept-Encoding", value};
+        EXPECT_FALSE(ruvia::http_vary_requests_match(vary, baseline, equivalent)) << value;
+        EXPECT_NE(ruvia::format_http_vary_cache_key(vary, equivalent), key) << value;
+    }
+}
+
 TEST(RuviaHttpPublicApi, vary_accept_distinguishes_quoted_weights_and_folds_quoted_charsets) {
     const auto vary = ruvia::parse_http_vary("Accept");
     const std::array split{http_header_view{"Accept", R"(text/plain;CHARSET="ISO_8859-1:1987";Q=1)"}, http_header_view{"Accept", R"(text/html;profile="Blue")"}};

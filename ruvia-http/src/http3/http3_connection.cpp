@@ -413,7 +413,7 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
         if (const auto error = impl_->raw_header_inspector_.inspect_fin(*native_id); error < 0) {
             return impl_->fail(error);
         }
-        if (impl_->local_settings_.enable_h3_datagram_ && (*native_id & 3) == 0) {
+        if ((*native_id & 3) == 0 && (impl_->role_ == http_connection_role::client || impl_->local_settings_.enable_h3_datagram_)) {
             if (auto* stream = impl_->find_stream(*native_id)) {
                 stream->received_fin_ = true;
             }
@@ -749,7 +749,7 @@ http3_transport_result http3_connection::read_datagram(std::span<const std::byte
     auto* stream = impl_->find_stream(static_cast<std::int64_t>(id));
     // RFC 9297 §§2–2.1: drop before the request is known and after FIN.
     // A known request without Datagram semantics is a stream error instead.
-    if (!stream || stream->received_fin_ || !stream->message_.read_open() || !(impl_->role_ == http_connection_role::client ? stream->message_.head_submitted() : stream->message_.received_head())) {
+    if (!stream || !stream->read_open_on_transport() || !(impl_->role_ == http_connection_role::client ? stream->message_.head_submitted() : stream->message_.received_head())) {
         return {};
     }
     if (!stream->message_.supports_datagrams()) {
@@ -833,10 +833,12 @@ http3_transport_status http3_connection::close_stream(http_stream_id stream_id, 
         if (!impl_->accept_peer_abort(*native_id, stream)) {
             return impl_->fail(http3_error_code::excessive_load).status_;
         }
-        // close_stream2 alone does not cancel an incomplete, unblocked
-        // field section or a reset before the first byte (RFC 9204 §2.2.2.2).
+        // close_stream2 normally cancels a blocked section, but defers a
+        // response after FIN so it can be decoded later. An explicit reset
+        // must abandon even that pending response (RFC 9204 §2.2.2.2).
         const bool read_open = stream ? stream->message_.read_open() : impl_->role_ == http_connection_role::server;
-        if ((*native_id & 3) == 0 && read_open && !impl_->raw_header_inspector_.qpack_blocked(*native_id)) {
+        const bool response_fin = impl_->role_ == http_connection_role::client && stream && stream->received_fin_;
+        if ((*native_id & 3) == 0 && read_open && (response_fin || !impl_->raw_header_inspector_.qpack_blocked(*native_id))) {
             const auto shutdown = impl_->apply_shutdown(*native_id, {.read_ = true});
             if (shutdown.status_ != http3_transport_status::accepted) {
                 return shutdown.status_;

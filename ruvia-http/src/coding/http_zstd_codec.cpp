@@ -39,6 +39,14 @@ zstd_decoder_stream::zstd_decoder_stream(std::size_t max_memory_bytes, http_code
 
 zstd_decoder_stream::~zstd_decoder_stream() = default;
 
+bool zstd_decoder_stream::exceeds_http_window(std::string_view input) noexcept {
+    // A complete frame that fits the output can take libzstd's single-pass
+    // path, where ZSTD_d_windowLogMax does not apply. Split headers always
+    // go through the streaming window check.
+    ZSTD_frameHeader header;
+    return ZSTD_getFrameHeader(&header, input.data(), input.size()) == 0 && header.frameType == ZSTD_frame && header.windowSize > (1ULL << http_zstd_window_log_max);
+}
+
 bool zstd_decoder_stream::reset() noexcept {
     allocation_.clear_allocation_failure();
     return stream_ != nullptr && ZSTD_isError(ZSTD_DCtx_reset(stream_.get(), ZSTD_reset_session_only)) == 0;

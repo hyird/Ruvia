@@ -23,6 +23,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/detail/fnv1a.h"
 #include "ruvia/http_field_syntax.h"
+#include "ruvia/http_protocol.h"
 #include "ruvia/http_status.h"
 #include "ruvia/utf8.h"
 
@@ -348,16 +349,21 @@ private:
 
 // RFC 9110 §§5.2, 5.5: inside a quoted string the comma joining two
 // field lines is data. Report even empty continuations to the consumer.
-inline void visit_http_list_line(std::string_view line, bool& quoted, auto&& visit) {
+// Only recipients may skip empty members outside quotes (§5.6.1).
+inline bool visit_http_list_line(std::string_view line, bool& quoted, auto&& visit, http_field_list_role role = http_field_list_role::recipient) {
     for (;;) {
         const bool continued = quoted;
         const auto end = http_scan_unquoted_delimiter(line, 0, ',', quoted);
         const auto part = http_trim_ows(line.substr(0, end));
-        if ((!part.empty() || continued) && !visit(part, continued)) {
-            return;
+        if (part.empty() && !continued) {
+            if (role == http_field_list_role::sender) {
+                return false;
+            }
+        } else if (!visit(part, continued)) {
+            return false;
         }
         if (end == line.size()) {
-            return;
+            return true;
         }
         line.remove_prefix(end + 1);
     }
@@ -465,6 +471,31 @@ private:
     const auto value = input.substr(0, size);
     input.remove_prefix(size);
     return value;
+}
+
+// Only an inspected value with quoted-pairs needs scratch storage. The
+// lexical pass already checked the entire quoted-string.
+template <typename visitor_type>
+[[nodiscard]] bool visit_escaped_http_parameter(std::string_view value, visitor_type visitor) noexcept {
+    std::array<char, max_http_header_bytes> decoded;
+    std::size_t size = 0;
+    http_quoted_string_cursor cursor(value);
+    unsigned char byte = 0;
+    while (cursor.next(byte)) {
+        if (size == decoded.size()) {
+            return false;
+        }
+        decoded[size++] = static_cast<char>(byte);
+    }
+    return visitor(std::string_view(decoded.data(), size));
+}
+
+template <typename visitor_type>
+[[nodiscard]] bool visit_http_parameter_value(std::string_view value, visitor_type visitor) noexcept {
+    if (value.starts_with('"') && value.find('\\') != std::string_view::npos) {
+        return visit_escaped_http_parameter(value, visitor);
+    }
+    return visitor(http_trim_quoted_field_value(value));
 }
 
 // The field-specific reader consumes one value after '='. This lets a
