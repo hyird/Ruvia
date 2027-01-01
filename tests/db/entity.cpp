@@ -1489,12 +1489,39 @@ TEST(Ruvia, db_transaction_options_savepoint_cancel_and_deadlines) {
             });
         }
         {
+            auto p = make_peer(drv, {step::begin, step::held});
+            drive(*p, drv, 5s, [&](db_client& c) -> task<void> {
+                stop_source outer, local;
+                co_await c.executor().with_options({.stop_token_ = outer.token()}).in_transaction([&](db_transaction& tx) -> task<void> {
+                    task_group group(c.worker());
+                    group.spawn([](task<db_rows> query) -> task<void> {
+                        try {
+                            (void)co_await std::move(query);
+                            ADD_FAILURE() << "transaction cancellation was ignored";
+                        } catch (const db_error& e) {
+                            EXPECT_EQ(e.code(), backend_error_code::cancelled);
+                        }
+                    }(tx.with_options({.stop_token_ = local.token()}).query("SELECT v FROM records")));
+                    outer.request_stop();
+                    co_await group.join();
+                    EXPECT_FALSE(local.stop_requested());
+                    EXPECT_FALSE(tx.active());
+                });
+                p->release_replies();
+                co_await await_dc(c.worker(), *p);
+            });
+        }
+        for (const bool executor_deadline : {false, true}) {
             auto p = make_peer(drv, {step::begin});
-            drive(*p, drv, 100ms, [&](db_client& c) -> task<void> {
-                co_await c.executor().in_transaction([&](db_transaction& tx) -> task<void> {
-                    (void)co_await sleep_for(c.worker(), 250ms);
+            drive(*p, drv, executor_deadline ? 5s : 100ms, [&](db_client& c) -> task<void> {
+                co_await c.executor().with_options({.timeout_ = executor_deadline ? 100ms : 5s}).in_transaction([&](db_transaction& tx) -> task<void> {
                     co_await await_dc(c.worker(), *p);
-                    EXPECT_THROW(co_await tx.commit(), db_error);
+                    try {
+                        co_await tx.commit();
+                        ADD_FAILURE() << "expired transaction committed";
+                    } catch (const db_error& e) {
+                        EXPECT_EQ(e.code(), backend_error_code::timeout);
+                    }
                     EXPECT_FALSE(tx.active());
                 });
             });

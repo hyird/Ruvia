@@ -520,7 +520,7 @@ public:
 
     ruvia::task<ruvia::http_response> framed_source(ruvia::buffered_context& c) {
         const auto mode = c.request().query("mode").value_or("");
-        if (mode == "decoded" || mode == "raw") {
+        if (mode == "decoded" || mode.starts_with("raw")) {
             ruvia::http_response resp;
             resp.header("content-encoding", "gzip");
             resp.header("etag", "\"gzip-v1\"");
@@ -547,12 +547,13 @@ public:
 
     ruvia::task<void> pipe_fixed(ruvia::stream_context& c) {
         const auto mode = c.request().query("mode").value_or("");
-        auto req = ruvia::http(c, "source").get(mode == "decoded-trailer" ? "/fluent/stream-source" : "/fluent/framed-source");
+        const auto origin = ruvia::http(c, "source");
+        auto req = mode == "raw-head" ? origin.head("/fluent/framed-source") : origin.get(mode == "decoded-trailer" ? "/fluent/stream-source" : "/fluent/framed-source");
         const bool range = mode.starts_with("range");
         if (range) {
             req.set_header("Range", requested_range);
         }
-        if (mode == "raw") {
+        if (mode.starts_with("raw")) {
             req.configure({.decode_content_ = false});
         }
         req.query("mode", mode);
@@ -567,7 +568,7 @@ public:
             co_return;
         }
         std::size_t consumed = 0;
-        if (mode == "partial" || mode == "range-partial" || mode.starts_with("no-transform")) {
+        if (mode == "partial" || mode == "range-partial" || mode == "raw-partial" || mode.starts_with("no-transform")) {
             const auto first = unwrap_client(co_await resp.body().read_text());
             consumed += first ? first->size() : 0;
             const auto second = unwrap_client(co_await resp.body().read());
@@ -577,7 +578,7 @@ public:
         if (mode == "no-transform-taken") {
             (void)std::move(resp).take_headers();
         }
-        if (mode == "range-partial" || mode.starts_with("no-transform")) {
+        if (mode == "range-partial" || mode == "raw-partial" || mode == "raw-head" || mode.starts_with("no-transform")) {
             if (co_await throws_on_await<std::logic_error>(std::move(forwarding))) {
                 const std::array headers{ruvia::http_header_view{"x-consumed", consumed_text}};
                 if (auto out = co_await c.response().stream_text({.status_ = ruvia::http_status::conflict, .headers_ = headers}).commit()) {
@@ -641,6 +642,7 @@ void fluent_routes(ruvia::routes& r) {
     r.get("/fluent/registered", &fluent_controller::registered_redirect);
     r.get("/fluent/stream-source", &fluent_controller::stream_source);
     r.get("/fluent/framed-source", &fluent_controller::framed_source);
+    r.head("/fluent/framed-source", &fluent_controller::framed_source);
     r.get("/fluent/pipe-fixed", &fluent_controller::pipe_fixed);
     r.get("/fluent/host-cancel", &fluent_controller::host_cancel);
     r.get("/fluent/hold", &fluent_controller::hold);
@@ -1004,10 +1006,10 @@ TEST(Ruvia, http_client_fluent_ownership_json_pipe_redirects_and_websocket) {
                         EXPECT_EQ(rng_p.status(), ruvia::http_status::conflict);
                         EXPECT_EQ(response_text(unwrap_client(co_await rng_p.bytes())), "range already read");
 
-                        for (const auto mode : {"no-transform", "no-transform-taken"}) {
+                        for (const std::string_view mode : {"no-transform", "no-transform-taken", "raw-partial", "raw-head"}) {
                             auto rejected = unwrap_client(co_await origin.get("/fluent/pipe-fixed").query("mode", mode).send());
                             EXPECT_EQ(rejected.status(), ruvia::http_status::conflict);
-                            EXPECT_GT(std::stoull(std::string(rejected.header("x-consumed").value_or("0"))), 0U);
+                            EXPECT_EQ(std::stoull(std::string(rejected.header("x-consumed").value_or("0"))) > 0, mode != "raw-head");
                             EXPECT_EQ(response_text(unwrap_client(co_await rejected.bytes())), "transformation forbidden");
                         }
 

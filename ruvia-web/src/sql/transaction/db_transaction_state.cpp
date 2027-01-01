@@ -48,9 +48,9 @@ private:
 };
 
 template <typename savepoint_scope_type, typename guard_type>
-[[nodiscard]] transaction_linked_options admit_transaction_operation(const savepoint_scope_type* savepoint_scope, guard_type& operation, operation_options overrides, const stop_token& request_stop, bool recovering_savepoint = false) {
+[[nodiscard]] transaction_linked_options admit_transaction_operation(const savepoint_scope_type* savepoint_scope, guard_type& operation, operation_options overrides, bool recovering_savepoint = false) {
     const auto& base_options = operation.lease().options_;
-    if (base_options.stop_token_.stop_requested() || request_stop.stop_requested() || overrides.stop_token_.stop_requested()) {
+    if (base_options.stop_token_.stop_requested() || overrides.stop_token_.stop_requested()) {
         const auto driver = detail::db_pool_driver(operation.lease().connection_.pool());
         operation.finish_active();
         throw db_error(backend_error_code::cancelled, driver, "database operation cancelled");
@@ -101,12 +101,10 @@ template <typename savepoint_scope_type, typename guard_type>
             }
             heap_tokens.push_back(tok);
         };
-        if (overrides.stop_token_.has_state()) {
-            push_token(overrides.stop_token_);
-            push_token(request_stop);
-        } else {
-            push_token(base_options.stop_token_);
-        }
+        // The lease already links request and executor cancellation. A local
+        // command token must not mask either once the command is in flight.
+        push_token(base_options.stop_token_);
+        push_token(overrides.stop_token_);
         for (const auto* scope = savepoint_scope; scope != nullptr; scope = scope->parent_) {
             push_token(scope->stop_token_);
         }
@@ -212,7 +210,6 @@ void detail::db_transaction_state::reset() noexcept {
             });
         }
     }
-    request_stop_ = {};
     request_link_ = {};
     io_metrics_ = nullptr;
 }
@@ -253,7 +250,7 @@ template <bool with_count>
 task<detail::db_query_result<with_count>> detail::db_transaction_state::query_plan_prepared(db_transaction_state& state, detail::db_query_plan plan, detail::db_query_backend backend, operation_guard_type pending, operation_options options, db_statement_policy policy) {
     operation_guard_type operation(std::move(pending));
     operation.start();
-    auto linked = admit_transaction_operation(state.active_savepoint_scope_, operation, std::move(options), state.request_stop_);
+    auto linked = admit_transaction_operation(state.active_savepoint_scope_, operation, std::move(options));
     auto transaction = transaction_statement(state, operation.lease());
     // A failed plan is terminal even if its deadline precedes the first command.
     transaction.retain_on_failure_ = false;
@@ -281,7 +278,7 @@ task<result_type> detail::db_transaction_state::statement_task(db_transaction_st
     operation.start();
     const bool recovering_savepoint = context == statement_context::savepoint_recovery;
     const auto* savepoint_scope = recovering_savepoint ? nullptr : state.active_savepoint_scope_;
-    auto linked = admit_transaction_operation(savepoint_scope, operation, std::move(options), state.request_stop_, recovering_savepoint);
+    auto linked = admit_transaction_operation(savepoint_scope, operation, std::move(options), recovering_savepoint);
     auto& lease_value = operation.lease();
     auto transaction = transaction_statement(state, lease_value, sp_op == savepoint_op::none);
     std::optional<std::conditional_t<std::is_void_v<result_type>, bool, result_type>> result;
@@ -361,7 +358,7 @@ task<void> detail::db_transaction_state::finish_task(db_transaction_state& state
     scoped_request_io_timer timer(io_metrics, "db");
     operation_guard_type operation(std::move(pending));
     operation.start();
-    auto linked = admit_transaction_operation(state.active_savepoint_scope_, operation, std::move(options), state.request_stop_);
+    auto linked = admit_transaction_operation(state.active_savepoint_scope_, operation, std::move(options));
     auto& lease_value = operation.lease();
     std::exception_ptr failure;
     bool finish_started = false;
@@ -392,7 +389,7 @@ task<std::vector<db_pipeline_result>> db_pipeline::flush_transaction_task(std::w
     operation.start();
     auto* io_metrics = state->io_metrics_;
     scoped_request_io_timer timer(io_metrics, "db");
-    auto linked = admit_transaction_operation(state->active_savepoint_scope_, operation, std::move(options), state->request_stop_);
+    auto linked = admit_transaction_operation(state->active_savepoint_scope_, operation, std::move(options));
     if (commands.empty()) {
         operation.finish_active();
         co_return std::vector<db_pipeline_result>{};

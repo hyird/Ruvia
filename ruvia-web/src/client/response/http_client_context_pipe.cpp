@@ -27,6 +27,7 @@
 #include "ruvia/http_cache.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_client_types.h"
+#include "ruvia/http_content_coding.h"
 #include "ruvia/http_date.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
@@ -147,13 +148,19 @@ void announce_forwarded_trailers(detail::inline_http_header_views<>& headers, st
 
 void prepare_forwarded_response_head(const detail::http_client_response_state& state, const detail::http_client_forwarded_response& output, forwarded_body_change change) {
     const auto status = state.head_.status_.status();
-    if (status == http_status::partial_content && change == forwarded_body_change::shortened) {
-        // The original Content-Range or multipart sections no longer describe
-        // an arbitrary suffix of the body (RFC 9110 §15.3.7).
-        throw std::logic_error("cannot forward a partially consumed 206 response with its original range metadata");
-    }
     const auto body_plan = plan_http_response_body(output.request_method_, status);
     const auto& fields = state.head_.headers_;
+    if (change == forwarded_body_change::shortened || change == forwarded_body_change::representation_missing) {
+        if (status == http_status::partial_content) {
+            throw std::logic_error("cannot forward an incomplete 206 response with its original range metadata");
+        }
+        // Neither an arbitrary suffix nor an empty replacement for a HEAD
+        // representation is a complete coded stream (RFC 9110 §8.4).
+        const auto coding = parse_http_content_coding_headers(fields);
+        if (coding.invalid() || coding.unsupported() || !coding.codings().empty()) {
+            throw std::logic_error("cannot forward an incomplete HTTP response with its original Content-Encoding");
+        }
+    }
     // RFC 9110 §7.7: forwarding only the unread suffix also changes the content.
     if (!body_plan.body_suppressed() && (change == forwarded_body_change::decoded || change == forwarded_body_change::shortened) &&
         (state.flags_.taken_headers_no_transform_ || has_http_cache_no_transform(fields))) {
@@ -329,8 +336,8 @@ task<tl::expected<void, http_client_failure>> http_client_response_state::consum
             // A pipe commits its cursor only after the downstream write succeeds.
             promote_pending_body();
             while (state_value.awaiting_body_delivery()) {
-                state_value.throw_if_read_interrupted();
                 co_await state_value.body_signal_.wait();
+                state_value.throw_if_read_interrupted();
                 promote_pending_body();
             }
             const auto buffered = state_value.buffered_body();

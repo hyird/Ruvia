@@ -95,7 +95,6 @@ public:
     bool retry_allowed_{false};
     const savepoint_scope_options* active_savepoint_scope_{nullptr};
     request_io_metrics* io_metrics_{nullptr};
-    stop_token request_stop_;
     capability_registration<&db_transaction_state::reset> registration_;
 
 private:

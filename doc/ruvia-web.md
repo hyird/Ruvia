@@ -2333,7 +2333,7 @@ co_return ruvia::response::text(std::move(*body).take_text());
 - **透明中继**：上游有 `Cache-Control: no-transform` 时，完整 `pipe_to()` 不得把自动解码后的正文或读走部分字节后的剩余正文作为原响应转发（[RFC 9110 §7.7](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.7)）。即使已取出响应头，也会在提交下游前抛 `std::logic_error`。要原样转发，请设置上游请求 `decode_content_ = false` 并保留完整正文；普通客户端读取仍按配置解码。
 - **转发校验元数据**：`pipe_to()` 按实际发出的内容与选定表示处理头、尾字段和 `Trailer` 声明。解码时丢弃原摘要并弱化强 `ETag`；调用方已消费部分或全部正文时丢弃原正文和表示的摘要及 `ETag`。把上游正文响应转发给 HEAD 时仅移除不再适用的正文摘要；把上游 HEAD 转发成空正文时，不把原表示的摘要或 `ETag` 用于空正文（RFC 9110 §8.8.3.3、RFC 9530 §§2–3）。
 - **转发准入**：元数据在冷任务启动后、目标输出通道内从本响应当前的 `headers()` 准备，不留存冷任务构造时的响应头引用；目标已提交时抛 `std::logic_error`。
-- **范围转发**：上游 `206` 的正文已读走任意字节时，完整 `pipe_to()` 在提交前抛 `std::logic_error`，不沿用已失效的范围元数据（RFC 9110 §15.3.7）。应用可通过仅转发正文的入口，自行选择适用的状态与元数据。
+- **编码与范围转发**：已消费部分或全部正文，或把上游 HEAD 转成普通正文响应时，剩余内容不能再作为完整的编码流或 `206` 范围响应发送。若仍带有实际内容编码或状态为 `206`，完整 `pipe_to()` 在提交前抛 `std::logic_error`（RFC 9110 §8.4、§15.3.7）。应用可通过仅转发正文的入口，自行选择适用的状态与元数据。
 - **`Connection` 字段非法或超限**：上游 `Connection` 提名字段集不为 `http_connection_fields_status::valid`（状态与上限见 [ruvia-http 8.3.3](ruvia-http.md#api-http-proxy-forwarding-h)）时以 `http_client_failure`（`code()` 为 `http_client_errc::protocol_error`）报告。准备转发头时检出：目标头未改动、仍未提交；正文结束、有 Trailer 需要转发时检出：已提交下游被中止，不发送结束与 Trailer。
 - **转发长度**：冷任务启动时按累计成功消费量重建未读 `Content-Length`，覆盖目标原有分帧字段；仅当上游字段中仍有未被 `Connection` 提名的 `Content-Length`、没有 `Transfer-Encoding` 且分帧为 `fixed_length` / `none` / `stream` 时才写出，否则由目标按流式分帧；解码后不沿用原始线面长度；上游 HEAD 转成普通正文响应时长度为零，HEAD / 304 的表示长度元数据仍按无正文规则处理。
 - **`take_headers()` 之后转发**：字段数组已移出，`pipe_to(c)` / `pipe_to(request_stream)` 只转发状态、未读正文与 Trailer：不转发任何上游字段，也不再按上游 `Content-Length` 重建长度（即使 `content_length()` 仍返回解析值；仅上游 HEAD 的零长度规则仍适用），Trailer 只按固定逐跳名单过滤（已无 `Connection` 提名可用）。
@@ -3464,6 +3464,8 @@ auto page = co_await cached.repository<user>().find_and_count({.limit_ = 20});
 缓存视图不提供原始 SQL、事务、流水线或流式读取入口。`id_` 为空时按 SQL 与参数区分条目；非空时同一别名下的相同 id 按行集、单行、存在性、计数分别缓存，**同一形状不再区分 SQL 和参数**。请勿在不同用户、权限、筛选条件或分页之间复用同一个显式 id。`remove(id)` 一次移除全部形状。
 
 #### 独占租约与保存点
+
+事务的总期限包含命令之间的空闲时间。局部命令的取消令牌与事务的取消令牌同时生效，不能替代外层取消。
 
 - [`db_transaction`](../ruvia-web/include/ruvia/db_transaction.h) 与 [`db_connection`](../ruvia-web/include/ruvia/db_connection.h) 的所有副本都只弱引用租约，回调退出或事务结束后操作抛 `std::logic_error`。`in_connection` 不开启事务，可用临时表、会话锁与 `SET`；退出时一律关闭物理连接再还槽。
 - 保存点入口同步检查事务和名称；空名、NUL、超长或非法字符抛 `std::invalid_argument`。`in_savepoint` 从建立到释放共用截止期，内部查询、流水线和嵌套保存点继承各层截止期与取消令牌。局部失败但外层仍活跃时，按外层预算回滚至保存点并释放；成功可继续外层事务，恢复失败淘汰连接并中止租约。两者都重抛原异常。

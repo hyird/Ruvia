@@ -278,16 +278,10 @@ namespace {
 task<std::shared_ptr<detail::db_transaction_state>> begin_db_lease(detail::db_query_backend backend, capability_scope& scope, operation_options options, stop_token request_stop, std::optional<db_transaction_options> transaction) {
     scoped_request_io_timer timer(backend.io_metrics_, "db");
     optional_operation_link request_link(options, request_stop);
-    auto linked = request_link.options();
-    // Session cancellation bounds every child, even one with a local token.
-    if (!transaction) {
-        request_stop = linked.stop_token_;
-    }
     auto state = co_await detail::visit_db_pool(backend.pool_, [&](auto& pool) {
-        return pool.begin_lease(std::move(linked), std::move(transaction), backend.cache_);
+        return pool.begin_lease(request_link.options(), std::move(transaction), backend.cache_);
     });
     state->request_link_ = std::move(request_link);
-    state->request_stop_ = std::move(request_stop);
     state->io_metrics_ = backend.io_metrics_;
     state->registration_.bind(scope, *state);
     co_return state;
@@ -309,7 +303,7 @@ task<void> db_executor::execute_in_connection(
     state = co_await begin_db_lease(executor.query_backend(), scope, std::move(options), executor.request_stop_, std::nullopt);
     const operation_deadline deadline(state->operation_.preparation_payload().options_.timeout_);
     const auto require_live = [&] {
-        if (state->request_stop_.stop_requested()) {
+        if (state->request_link_.options().stop_token_.stop_requested()) {
             throw db_error(backend_error_code::cancelled, driver, "database connection cancelled");
         }
         if (deadline.expired()) {

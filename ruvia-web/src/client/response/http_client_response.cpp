@@ -915,8 +915,9 @@ task<void> detail::http_client_response_state::dispatch_informational(const oper
 
 task<void> detail::http_client_response_state::await_head(std::string_view head_message) {
     while ((!flags_.head_ready_ || informational_active()) && !failure_ && !flags_.pool_closed_) {
-        throw_if_read_interrupted();
         co_await head_signal_.wait();
+        // The head can arrive after interruption but before this waiter runs.
+        throw_if_read_interrupted();
     }
     if (!flags_.head_ready_ || informational_active() || flags_.informational_failed_) {
         rethrow_response_failure();
@@ -1180,8 +1181,8 @@ task<tl::expected<std::conditional_t<std::is_void_v<view>, void, std::optional<v
         const http_client_operation_interruption interruption(state_value, http_client_operation_lane::read, operation);
         promote_pending_body();
         while (awaiting_body_delivery()) {
-            throw_if_read_interrupted();
             co_await body_signal_.wait();
+            throw_if_read_interrupted();
             promote_pending_body();
         }
         const auto buffered = buffered_body();

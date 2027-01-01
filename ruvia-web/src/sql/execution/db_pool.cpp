@@ -1128,8 +1128,8 @@ task<std::shared_ptr<db_transaction_state>> db_pool<driver_type>::begin_lease(op
     const auto index = connection.slot();
     {
         slot_pool::cancellation_guard cancellation(leases_, index, options.stop_token_);
-        start_lease(index, transaction ? operation_deadline{} : timeout);
-        const auto start_timeout = lease_operation_timeout(index, timeout);
+        start_lease(index, timeout);
+        const auto& start_timeout = slot(index).lease_timeout_;
         leases_.throw_if_aborted(index);
         if (!slot(index).connected_) {
             co_await connect_slot(index, start_timeout);
@@ -1151,7 +1151,7 @@ task<std::shared_ptr<db_transaction_state>> db_pool<driver_type>::begin_lease(op
 template <typename driver_type>
 operation_abort_guard db_pool<driver_type>::watch_session_stop(db_transaction_state& state) {
     try {
-        return {worker(), {.stop_token_ = state.request_stop_}, function_ref<void() noexcept>::from_member<&db_transaction_state::cancel_idle_session>(state), "database session"};
+        return {worker(), {.stop_token_ = state.request_link_.options().stop_token_}, function_ref<void() noexcept>::from_member<&db_transaction_state::cancel_idle_session>(state), "database session"};
     } catch (const std::system_error& error) {
         if (error.code() == std::errc::operation_canceled) {
             slot_policy::throw_aborted(*this, pool_slot_abort_reason::cancelled);
