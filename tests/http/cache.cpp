@@ -608,6 +608,22 @@ TEST(RuviaHttpPublicApi, vary_folds_negotiation_tokens_but_preserves_parameter_v
     }
 }
 
+TEST(RuviaHttpPublicApi, vary_preserves_spaced_accept_parameter_semantics) {
+    const auto vary = ruvia::parse_http_vary("Accept");
+    const std::array original{http_header_view{"Accept", "text/plain;Profile = \tBlue;Charset = UTF-8"}};
+    const std::array equivalent{http_header_view{"Accept", "text/plain;profile = \t\"Blue\";charset = utf-8"}};
+    const auto key = ruvia::format_http_vary_cache_key(vary, original);
+    EXPECT_TRUE(ruvia::http_vary_requests_match(vary, original, equivalent));
+    EXPECT_EQ(ruvia::format_http_vary_cache_key(vary, equivalent), key);
+
+    for (const auto& [left, right] : {std::pair{"text/plain;profile= Blue", "text/plain;profile= blue"}, {"text/plain;q =0.5", "text/plain;q =0.5;q=1"}}) {
+        const std::array first{http_header_view{"Accept", left}};
+        const std::array second{http_header_view{"Accept", right}};
+        EXPECT_FALSE(ruvia::http_vary_requests_match(vary, first, second));
+        EXPECT_NE(ruvia::format_http_vary_cache_key(vary, first), ruvia::format_http_vary_cache_key(vary, second));
+    }
+}
+
 TEST(RuviaHttpPublicApi, vary_accept_matches_equivalent_media_type_parameters) {
     const auto vary = ruvia::parse_http_vary("Accept");
     const std::array original{http_header_view{"Accept", R"(text/html;charset=utf-8;profile=Blue;title="a, b\"c\\d")"}};

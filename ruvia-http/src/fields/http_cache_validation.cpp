@@ -113,6 +113,11 @@ public:
             } else if (ch == '=') {
                 // RFC 9110 §§5.6.6, 12.4.2: media parameters may quote a
                 // token, but a quoted weight is not a valid qvalue.
+                // Keep nonstandard spacing in the key, but never fold a
+                // case-sensitive value as if it were a parameter name.
+                while (size + 1 < line_.size() && is_http_ows_char(line_[size + 1])) {
+                    ++size;
+                }
                 const auto value = line_.substr(size + 1);
                 if (value.starts_with('"') && field_name_ == "accept" && parameter_ != parameter_kind::weight && quoted_parameter_is_token(value)) {
                     const auto prefix = line_.substr(0, size + 1);
@@ -153,13 +158,13 @@ public:
             return part;
         }
         // A trimmed line cannot end in OWS.
-        skip_ows();
+        detail::skip_http_ows(line_);
         if (!folds_separator(line_.front())) {
             return " ";
         }
         const char separator = line_.front();
         line_.remove_prefix(1);
-        skip_ows();
+        detail::skip_http_ows(line_);
         // RFC 9110 §8.3.1: unlike arbitrary media type parameters, charset
         // names are case-insensitive in both token and quoted form.
         parameter_ = parameter_kind::other;
@@ -169,16 +174,16 @@ public:
             if (field_name_ == "accept" && can_omit_weight_) {
                 while (line_.starts_with(';')) {
                     line_.remove_prefix(1);
-                    skip_ows();
+                    detail::skip_http_ows(line_);
                 }
                 if (line_.empty() || line_.starts_with(',')) {
                     return next_member();
                 }
             }
-            if (field_name_ == "accept" && http_ascii_starts_with_ignore_case(line_, "charset=")) {
+            if (field_name_ == "accept" && parameter_named("charset")) {
                 parameter_ = parameter_kind::charset;
-            } else if (http_ascii_starts_with_ignore_case(line_, "q=")) {
-                if (std::exchange(can_omit_weight_, false) && consume_default_weight()) {
+            } else if (parameter_named("q")) {
+                if (std::exchange(can_omit_weight_, false) && line_[1] == '=' && consume_default_weight()) {
                     return next_member();
                 }
                 parameter_ = parameter_kind::weight;
@@ -261,10 +266,13 @@ private:
         return rest.empty() || folds_separator(rest.front());
     }
 
-    void skip_ows() noexcept {
-        while (!line_.empty() && is_http_ows_char(line_.front())) {
-            line_.remove_prefix(1);
+    [[nodiscard]] bool parameter_named(std::string_view name) const noexcept {
+        if (!http_ascii_starts_with_ignore_case(line_, name)) {
+            return false;
         }
+        auto rest = line_.substr(name.size());
+        detail::skip_http_ows(rest);
+        return rest.starts_with('=');
     }
 
     // RFC 9110 §12.4.2: the implicit weight is 1. Only omit a single
@@ -294,7 +302,7 @@ private:
     void begin_member() noexcept {
         while (line_.starts_with(',')) {
             line_.remove_prefix(1);
-            skip_ows();
+            detail::skip_http_ows(line_);
         }
         if (is_legacy_coding(line_)) {
             line_.remove_prefix(2);
