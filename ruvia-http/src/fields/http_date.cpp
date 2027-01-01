@@ -149,11 +149,16 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
 }
 
 [[nodiscard]] std::optional<detail::parsed_http_date> parse_imf_fixdate(std::string_view value, bool ignore_case) noexcept {
-    // Java's RFC_1123_DATE_TIME emits an unpadded day. Keep all other
-    // separators and widths fixed, including the four-digit year and GMT.
-    constexpr auto suffix_size = std::string_view(" Nov 1994 08:49:37 GMT").size();
+    // Java's RFC_1123_DATE_TIME emits an unpadded day. Forwarded mail
+    // dates can spell UTC as +0000 or -0000 (RFC 5322 §3.3).
+    const bool numeric_zone = value.size() > http_imf_fixdate_size;
+    const auto suffix_size = std::string_view(" Nov 1994 08:49:37 GMT").size() + (numeric_zone ? 2U : 0U);
     const auto suffix = value.substr(value.size() - suffix_size);
-    if (value[3] != ',' || value[4] != ' ' || suffix[0] != ' ' || suffix[4] != ' ' || suffix[9] != ' ' || suffix[12] != ':' || suffix[15] != ':' || suffix[18] != ' ' || !http_date_text_equals(suffix.substr(19), "GMT", ignore_case)) {
+    const auto zone = suffix.substr(19);
+    if (numeric_zone ? (zone != "+0000" && zone != "-0000") : !http_date_text_equals(zone, "GMT", ignore_case)) {
+        return std::nullopt;
+    }
+    if (value[3] != ',' || value[4] != ' ' || suffix[0] != ' ' || suffix[4] != ' ' || suffix[9] != ' ' || suffix[12] != ':' || suffix[15] != ':' || suffix[18] != ' ') {
         return std::nullopt;
     }
     int day = 0;
@@ -245,39 +250,23 @@ constexpr auto http_date_first_second = detail::utc_year_start(1900);
     if (!utc) {
         return false;
     }
-    auto* out = output.data();
-    const long year = static_cast<long>(utc->tm_year) + 1900;
-
-    std::size_t i = 0;
-    const auto put2 = [out, &i](int field) noexcept {
-        detail::write_padded_decimal(std::span(out + i, 2), static_cast<unsigned>(field));
-        i += 2;
+    const auto put2 = [output](std::size_t offset, int field) noexcept {
+        detail::write_padded_decimal(output.subspan(offset, 2), static_cast<unsigned>(field));
     };
-    const auto put3 = [out, &i](std::string_view name) noexcept {
-        out[i++] = name[0];
-        out[i++] = name[1];
-        out[i++] = name[2];
-    };
-
-    put3(http_weekday_names[static_cast<std::size_t>(utc->tm_wday)]);
-    out[i++] = ',';
-    out[i++] = ' ';
-    put2(utc->tm_mday);
-    out[i++] = ' ';
-    put3(detail::http_month_names[static_cast<std::size_t>(utc->tm_mon)]);
-    out[i++] = ' ';
-    detail::write_padded_decimal(std::span(out + i, 4), static_cast<unsigned>(year));
-    i += 4;
-    out[i++] = ' ';
-    put2(utc->tm_hour);
-    out[i++] = ':';
-    put2(utc->tm_min);
-    out[i++] = ':';
-    put2(utc->tm_sec);
-    out[i++] = ' ';
-    out[i++] = 'G';
-    out[i++] = 'M';
-    out[i++] = 'T';
+    std::memcpy(output.data(), http_weekday_names[static_cast<std::size_t>(utc->tm_wday)].data(), 3);
+    std::memcpy(output.data() + 3, ", ", 2);
+    put2(5, utc->tm_mday);
+    output[7] = ' ';
+    std::memcpy(output.data() + 8, detail::http_month_names[static_cast<std::size_t>(utc->tm_mon)].data(), 3);
+    output[11] = ' ';
+    detail::write_padded_decimal(output.subspan<12, 4>(), static_cast<unsigned>(utc->tm_year + 1900));
+    output[16] = ' ';
+    put2(17, utc->tm_hour);
+    output[19] = ':';
+    put2(20, utc->tm_min);
+    output[22] = ':';
+    put2(23, utc->tm_sec);
+    std::memcpy(output.data() + 25, " GMT", 4);
     return true;
 }
 
@@ -310,17 +299,13 @@ std::string_view detail::format_http_date_header_line(std::array<char, http_date
 std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::string_view value, std::optional<std::time_t> rfc850_reference, http_date_case casing) noexcept {
     const bool ignore_case = casing == http_date_case::ascii_insensitive;
     value = http_trim_ows(value);
-    // RFC 9110 §5.6.7: the full weekday makes RFC 850 dates longer
-    // than either fixed-width format.
-    switch (value.size()) {
-        case http_imf_fixdate_size:
-        case http_imf_fixdate_size - 1:
-            return parse_imf_fixdate(value, ignore_case);
-        case 24:  // asctime-date, including its day padding.
-            return parse_asctime_date(value, ignore_case);
-        default:
-            return parse_rfc850_date(value, ignore_case, rfc850_reference);
+    if (value.size() == 24) {
+        return parse_asctime_date(value, ignore_case);
     }
+    if (value.size() >= http_imf_fixdate_size - 1 && value.size() <= http_imf_fixdate_size + 2 && value[3] == ',') {
+        return parse_imf_fixdate(value, ignore_case);
+    }
+    return parse_rfc850_date(value, ignore_case, rfc850_reference);
 }
 
 std::string_view detail::limit_http_last_modified(std::string_view modified, std::string_view date) noexcept {
