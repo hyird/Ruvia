@@ -5855,6 +5855,8 @@ public:
 
 四个协商字段在生成缓存键和匹配时均忽略引号外的空列表成员，包括同名字段中的空行；字段存在但列表为空仍不同于字段缺失（[RFC 9110 §5.6.1.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.1.2)、[RFC 9111 §4.1](https://www.rfc-editor.org/rfc/rfc9111.html#section-4.1)）。
 
+`Vary: Accept` 比较和生成缓存键时，只有明确写出 `text/plain` 的成员才对 `format`、`delsp` 的值忽略 ASCII 大小写（[RFC 3676 §4](https://www.rfc-editor.org/rfc/rfc3676.html#section-4)）。例如 `text/plain;format="Flowed"` 与 `text/plain;format=flowed` 等价，通配范围和其他媒体类型保留这两个参数值的大小写。
+
 带引号的 `q` 权重不按普通媒体参数解转义。比如 `q="0.5"` 可参与协商，`q="0\.5"` 不可用，两者不能共用缓存键。
 
 #### 9.1.8 `Age` 计算

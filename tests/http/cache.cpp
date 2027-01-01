@@ -618,6 +618,24 @@ TEST(RuviaHttpPublicApi, vary_folds_negotiation_tokens_but_preserves_parameter_v
     }
 }
 
+TEST(RuviaHttpPublicApi, vary_folds_format_and_delsp_only_for_plain_text) {
+    const auto vary = ruvia::parse_http_vary("Accept");
+    const std::array split{http_header_view{"Accept", "image/png"}, http_header_view{"Accept", R"(TEXT/PLAIN ;Format="Fl\owed";DelSp=YES, text/html;format=Blue)"}};
+    const std::array joined{http_header_view{"Accept", R"(image/png, text/plain;format=flowed;delsp="yes", text/html;format=Blue)"}};
+    EXPECT_TRUE(ruvia::http_vary_requests_match(vary, split, joined));
+    EXPECT_EQ(ruvia::format_http_vary_cache_key(vary, split), ruvia::format_http_vary_cache_key(vary, joined));
+
+    for (const auto type : {"text/html", "text/plain+xml", "text/*"}) {
+        const auto prefix = std::string("text/plain;format=flowed, ") + type;
+        const auto upper = prefix + ";format=Blue;delsp=Yes";
+        const auto lower = prefix + ";format=blue;delsp=yes";
+        const std::array first{http_header_view{"Accept", upper}};
+        const std::array second{http_header_view{"Accept", lower}};
+        EXPECT_FALSE(ruvia::http_vary_requests_match(vary, first, second));
+        EXPECT_NE(ruvia::format_http_vary_cache_key(vary, first), ruvia::format_http_vary_cache_key(vary, second));
+    }
+}
+
 TEST(RuviaHttpPublicApi, vary_preserves_spaced_accept_parameter_semantics) {
     const auto vary = ruvia::parse_http_vary("Accept");
     const std::array original{http_header_view{"Accept", "text/plain;Profile = \tBlue;Charset = UTF-8"}};

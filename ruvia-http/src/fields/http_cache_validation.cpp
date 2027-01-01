@@ -96,7 +96,7 @@ public:
                 if (size + 1 < line_.size()) {
                     ++size;
                 }
-            } else if (quote_ != quote_mode::none && (parameter_ != parameter_kind::charset || ch < 'A' || ch > 'Z')) {
+            } else if (quote_ != quote_mode::none && (parameter_ != parameter_kind::folded || ch < 'A' || ch > 'Z')) {
                 continue;
             } else if (folds_separator(ch)) {
                 if (ch == ';' || line_.size() - size < 3 || line_[size + 1] != ' ' || line_[size + 2] == ',' || is_http_ows_char(line_[size + 2])) {
@@ -128,7 +128,7 @@ public:
                     quote_ = quote_mode::token;
                     return prefix;
                 }
-                if (parameter_ != parameter_kind::charset) {
+                if (parameter_ != parameter_kind::folded) {
                     const auto length = http_token_prefix_size(value);
                     auto token = value.substr(0, length);
                     // RFC 9111 §4.1, RFC 9110 §12.4.2: explicit weights
@@ -168,8 +168,8 @@ public:
         const char separator = line_.front();
         line_.remove_prefix(1);
         detail::skip_http_ows(line_);
-        // RFC 9110 §8.3.1: unlike arbitrary media type parameters, charset
-        // names are case-insensitive in both token and quoted form.
+        // RFC 9110 §8.3.1 and RFC 3676 §4: case folding applies equally
+        // to token and quoted values, and depends on the media range.
         parameter_ = parameter_kind::other;
         if (separator == ';') {
             // RFC 9110 §§5.6.6, 12.5.1: Accept media ranges can have
@@ -192,8 +192,8 @@ public:
                 if (weight_budget_ > 0) {
                     --weight_budget_;
                 }
-                if (field_name_ == "accept" && parameter_named("charset")) {
-                    parameter_ = parameter_kind::charset;
+                if (field_name_ == "accept" && (parameter_named("charset") || (plain_text_ && (parameter_named("format") || parameter_named("delsp"))))) {
+                    parameter_ = parameter_kind::folded;
                 }
             }
             return "; ";
@@ -242,7 +242,7 @@ private:
         literal,
         token };
     enum class parameter_kind { other,
-        charset,
+        folded,
         weight };
 
     [[nodiscard]] static bool folds_separator(char ch) noexcept {
@@ -313,7 +313,10 @@ private:
     // parameter. A missing member or a prior weight disables both edits.
     void reset_weight_budget(std::string_view member) noexcept {
         constexpr int media_limit = detail::max_media_parameters;
-        const int limit = field_name_ == "accept" ? media_limit : 1;
+        const bool accept = field_name_ == "accept";
+        constexpr std::string_view plain = "text/plain";
+        plain_text_ = accept && http_ascii_starts_with_ignore_case(member, plain) && parameter_ends_here(member.substr(plain.size()));
+        const int limit = accept ? media_limit : 1;
         weight_budget_ = member.starts_with(';') ? -1 : limit;
     }
 
@@ -338,6 +341,7 @@ private:
     std::string_view field_name_;
     std::string_view line_;
     bool fold_separators_;
+    bool plain_text_{};
     int weight_budget_{};
     quote_mode quote_{quote_mode::none};
     parameter_kind parameter_{parameter_kind::other};
