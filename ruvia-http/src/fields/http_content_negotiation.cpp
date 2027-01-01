@@ -334,7 +334,7 @@ struct charset_alias final {
 };
 
 // IANA Character Sets names and aliases for the supported Web charsets.
-// Keep the common UTF8, ASCII, CP1252 and SJIS spellings as well.
+// Keep the common UTF8, ASCII and SJIS spellings as well.
 inline constexpr auto http_charset_aliases = std::to_array<charset_alias>({
     {"utf-8", 106},
     {"utf8", 106},
@@ -359,15 +359,22 @@ inline constexpr auto http_charset_aliases = std::to_array<charset_alias>({
     {"l1", 4},
     {"cp819", 4},
     {"ibm819", 4},
-    {"windows-1252", 2252},
-    {"cp1252", 2252},
-    {"cswindows1252", 2252},
     {"utf-16", 1015},
     {"csutf16", 1015},
     {"utf-16le", 1014},
     {"csutf16le", 1014},
     {"utf-16be", 1013},
     {"csutf16be", 1013},
+    {"utf-32", 1017},
+    {"csutf32", 1017},
+    {"utf-32be", 1018},
+    {"csutf32be", 1018},
+    {"utf-32le", 1019},
+    {"csutf32le", 1019},
+    {"koi8-r", 2084},
+    {"cskoi8r", 2084},
+    {"koi8-u", 2088},
+    {"cskoi8u", 2088},
     {"gbk", 113},
     {"cp936", 113},
     {"ms936", 113},
@@ -399,8 +406,17 @@ inline constexpr std::size_t max_charset_alias_size = [] {
 }();
 
 [[nodiscard]] std::uint16_t http_charset_mib(std::string_view label, bool allow_parameter_only = false) noexcept {
-    if (label.size() > max_charset_alias_size) {
+    if (label.empty() || label.size() > max_charset_alias_size) {
         return 0;
+    }
+    // IANA assigns Windows-1250..1258 consecutive MIBenums. Also accept
+    // the corresponding CP spelling, but never infer other code pages.
+    const auto digit = label.back();
+    if (digit >= '0' && digit <= '8') {
+        const auto prefix = label.substr(0, label.size() - 1);
+        if (http_ascii_equals_ignore_case(prefix, "windows-125") || http_ascii_equals_ignore_case(prefix, "cswindows125") || http_ascii_equals_ignore_case(prefix, "cp125")) {
+            return static_cast<std::uint16_t>(2250 + (digit - '0'));
+        }
     }
     for (const auto& entry : http_charset_aliases) {
         if ((allow_parameter_only || !entry.parameter_only_) && http_ascii_equals_ignore_case(entry.label_, label)) {

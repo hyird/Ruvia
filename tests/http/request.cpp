@@ -1529,6 +1529,15 @@ TEST(Ruvia, http_accept_registered_charset_defaults_and_aliases) {
     EXPECT_EQ(token_quality({"*, csUTF16LE;q=0"}, "UTF-16LE", charset), 0);
     EXPECT_EQ(token_quality({"*, csUTF16LE;q=0"}, "UTF-16BE", charset), 1000);
     EXPECT_EQ(token_quality({"MS_Kanji;q=0.3"}, "csShiftJIS", charset), 300);
+    EXPECT_EQ(token_quality({"*, csWindows1250;q=0"}, "CP1250", charset), 0);
+    EXPECT_EQ(token_quality({"windows-1258;q=0.7"}, "csWindows1258", charset), 700);
+    EXPECT_EQ(token_quality({"windows-1259"}, "CP1259", charset), 0);
+    EXPECT_EQ(token_quality({"*, csUTF32BE;q=0"}, "UTF-32BE", charset), 0);
+    EXPECT_EQ(token_quality({"*, csUTF32BE;q=0"}, "UTF-32LE", charset), 1000);
+    EXPECT_EQ(token_quality({"csUTF32"}, "UTF-32", charset), 1000);
+    EXPECT_EQ(media_quality({R"(text/plain;charset="cp1251";q=0, text/*)"}, "text/plain;charset=windows-1251"), 0);
+    EXPECT_EQ(media_quality({"text/plain;charset=csKOI8R"}, "text/plain;charset=KOI8-R"), 1000);
+    EXPECT_EQ(media_quality({"text/plain;charset=csKOI8U"}, "text/plain;charset=KOI8-R"), 0);
 }
 
 TEST(Ruvia, http_accept_language_and_charset_token_negotiation) {
