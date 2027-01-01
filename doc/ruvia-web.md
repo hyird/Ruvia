@@ -3229,7 +3229,7 @@ int main() {
 #### 连接池共享自动流水线 vs 独占租约与异常淘汰
 
 - **准入顺序**：同一 Worker 的同一连接池中，共享命令和独占租约按等待顺序获得连接。归还连接时跳过已取消或已到期的请求，不必等待取消或定时回调。已有流水线腾出容量时，只接纳排在首个有效独占请求之前的共享命令。
-- **共享自动流水线**：事务外的 `db_executor::query/execute` 与 `redis_executor` 非阻塞单命令走 Worker 本地有界共享自动流水线。流水线组处于 `stalled` 时不再接纳新成员；非当前读者成员取消后由后继读者吸收孤儿响应，全组成员均取消或超时则直接断连。
+- **共享自动流水线**：事务外的 `db_executor::query/execute` 与 `redis_executor` 非阻塞单命令走 Worker 本地有界共享自动流水线。流水线组处于 `stalled` 时不再接纳新成员；非当前读者成员取消后由后继读者吸收孤儿响应，全组成员均取消或超时则直接断连。Redis 交付最后一个有效回复后若只剩已取消的尾部请求，也会断连，不等待这些回复。
 - **独占槽位与专用连接**：`in_transaction()`、`in_connection()`、`db_stream_result`、池化 `db_pipeline::flush()`、`redis_pipeline`、`redis_transaction`、`in_watched_transaction` 独占常规池槽位；Redis 阻塞命令走独立懒连接 `blocking_pool_size_per_worker_` 池（不受 `command_timeout_` 截断）；`redis_subscription` 使用池外专用连接。
 - **超时/取消/异常立即断连淘汰**：除服务端已完整排空响应、连接回到干净空闲态的应用层命令拒绝（SQL `backend_error_code::command_failed` / 调用方结果形状 `std::invalid_argument`，或 Redis 普通错误回复）外，**任何超时（含 `db_config::transaction_timeout_` 空闲超时）、取消、I/O 错误、协议错误或半途退出，均在归还池槽位前立即关闭并淘汰该物理连接**。`in_transaction()` 回调异常或未提交退出时，仅在连接干净空闲时执行 `ROLLBACK` 回收，否则直接断连淘汰；`in_connection()` 退出时始终关闭该物理连接再归还槽位。
 
@@ -3469,6 +3469,7 @@ auto page = co_await cached.repository<user>().find_and_count({.limit_ = 20});
 事务的总期限包含命令之间的空闲时间。局部命令的取消令牌与事务的取消令牌同时生效，不能替代外层取消。
 
 - [`db_transaction`](../ruvia-web/include/ruvia/db_transaction.h) 与 [`db_connection`](../ruvia-web/include/ruvia/db_connection.h) 的所有副本都只弱引用租约，回调退出或事务结束后操作抛 `std::logic_error`。`in_connection` 不开启事务，可用临时表、会话锁与 `SET`；退出时一律关闭物理连接再还槽。
+- 事务流水线即使没有待发送命令，刷新时也会检查租约和截止期；过期连接不会回到可复用池。
 - 保存点入口同步检查事务和名称；空名、NUL、超长或非法字符抛 `std::invalid_argument`。`in_savepoint` 从建立到释放共用截止期，内部查询、流水线和嵌套保存点继承各层截止期与取消令牌。局部失败但外层仍活跃时，按外层预算回滚至保存点并释放；成功可继续外层事务，恢复失败淘汰连接并中止租约。两者都重抛原异常。
 - `pipeline()` 创建时继承选项，`flush()` 按入队顺序给结果；空批返回空数组。语句是否返回行须与 `query` / `execute` 匹配，租约过期不会回退到池。
 

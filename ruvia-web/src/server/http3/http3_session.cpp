@@ -589,6 +589,9 @@ task<void> http3_session::flush() {
                     pending_output_wake = false;
                     wake_output_waiters();
                 }
+                if (session_.terminated()) {
+                    break;
+                }
                 // Only a full socket send buffer stalls the writer; the scanner's
                 // write clock bounds it like a blocked TCP write.
                 if (!write_stall_clock) {
@@ -596,13 +599,13 @@ task<void> http3_session::flush() {
                     const auto* pending = write.stream_ ? find_stream(*write.stream_) : nullptr;
                     awaiting_handoff = pending && pending->response_write_pending();
                 }
-                if (const auto wait_error = co_await endpoint_.wait_writable()) {
-                    // The socket closed: the datagram is lost, as UDP may lose any.
-                    error = wait_error;
-                    break;
-                }
+                const auto wait_error = co_await endpoint_.wait_writable(write_cancellation_.slot());
                 if (lifecycle_ != lifecycle_type::open) {
                     co_return;
+                }
+                if (wait_error || session_.terminated()) {
+                    error = wait_error ? wait_error : asio::error::operation_aborted;
+                    break;
                 }
                 // A reset can finish an awaited send while UDP is blocked.
                 // Never hand off that stale packet after reporting its total.
@@ -780,6 +783,10 @@ void http3_session::terminate(std::error_code error) noexcept {
     if (!session_.terminate(error)) {
         return;
     }
+#if !defined(_WIN32)
+    // Cancel only this session's readiness wait, never the shared listener.
+    write_cancellation_.emit(asio::cancellation_type::terminal);
+#endif
     streams_.for_each([](http_stream_id, http3_stream& stream) noexcept {
         if (auto* signal = stream.signal()) {
             signal->stop();

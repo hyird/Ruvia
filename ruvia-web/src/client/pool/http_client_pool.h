@@ -271,15 +271,14 @@ private:
     public:
         connection_use_guard(http_client_pool& pool, connection_type& connection) noexcept :
             pool_(pool),
-            connection_(connection) {}
+            connection_(connection) {
+            ++connection_.users_;
+        }
         connection_use_guard(const connection_use_guard&) = delete;
         connection_use_guard& operator=(const connection_use_guard&) = delete;
         connection_use_guard(connection_use_guard&&) = delete;
         connection_use_guard& operator=(connection_use_guard&&) = delete;
         ~connection_use_guard() noexcept {
-            if (connection_.fresh_) {
-                connection_.close();
-            }
             pool_.release_connection(connection_);
         }
 
@@ -287,6 +286,9 @@ private:
         http_client_pool& pool_;
         connection_type& connection_;
     };
+#ifdef RUVIA_ENABLE_HTTP2
+    friend class http2_push_inbox;
+#endif
 
     template <typename callback_type>
     void for_each_connection(callback_type&& callback) const {

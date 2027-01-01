@@ -557,6 +557,13 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
                     }
                     member->settle(shared_event::completed);
                 }
+                // Cancelled followers can outlast the last live reply. There
+                // is no caller left to bound a drain or cancel a stuck writer.
+                if (group.live_members_ == 0 && group.pending_ != 0) {
+                    group.closing_ = true;
+                    connection.abort(client_abort_reason::cancelled);
+                    break;
+                }
             }
             sync_shared_slot_load(slot);
             admission_.dispatch();

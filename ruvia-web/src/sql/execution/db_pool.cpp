@@ -549,12 +549,12 @@ void db_pool<driver_type>::retire_slot(pool_lease grant, db_connection_lease::ou
     const auto index = grant.slot();
     auto& released = slot(index);
     released.lease_timer_.cancel();
-    released.lease_timeout_ = operation_deadline();
+    const auto lease_timeout = std::exchange(released.lease_timeout_, operation_deadline{});
     released.lease_busy_ = false;
     // close_slot now owns any unconsumed stream result. Destruction of grant
     // can admit the next owner only after all driver state has been retired.
     if (released.stream_result_ != nullptr || released.close_requested_ ||
-        (released.connected_ && (result == db_connection_lease::outcome::discard || leases_.aborted(index) || !driver_type::reusable_connection(*released.connection_)))) {
+        (released.connected_ && (result == db_connection_lease::outcome::discard || leases_.aborted(index) || lease_timeout.expired() || !driver_type::reusable_connection(*released.connection_)))) {
         close_slot(index);
     }
 }
@@ -1083,12 +1083,14 @@ task<db_exec_result> db_pool<driver_type>::execute_on_transaction_slot(db_transa
 
 template <typename driver_type>
 task<std::vector<db_pipeline_result>> db_pool<driver_type>::execute_pipeline_on_transaction_slot(db_transaction_statement& transaction, db_pipeline_batch& batch, const operation_options& options) {
-    if (batch.commands_.empty()) {
-        co_return std::vector<db_pipeline_result>{};
-    }
     transaction_operation operation(*this, transaction);
     const auto index = transaction.connection_.slot();
     const auto& command_timeout = operation.start(options);
+    // Even an empty flush must observe an expired or disconnected lease.
+    if (batch.commands_.empty()) {
+        operation.deliver();
+        co_return std::vector<db_pipeline_result>{};
+    }
     std::exception_ptr failure;
     bool started_outside_transaction = false;
     batch.track_cache_writes_ = transaction.tracks_writes();

@@ -390,10 +390,6 @@ task<std::vector<db_pipeline_result>> db_pipeline::flush_transaction_task(std::w
     auto* io_metrics = state->io_metrics_;
     scoped_request_io_timer timer(io_metrics, "db");
     auto linked = admit_transaction_operation(state->active_savepoint_scope_, operation, std::move(options));
-    if (commands.empty()) {
-        operation.finish_active();
-        co_return std::vector<db_pipeline_result>{};
-    }
     auto& lease_value = operation.lease();
     auto transaction = transaction_statement(*state, lease_value);
     detail::db_pipeline_batch batch{commands};

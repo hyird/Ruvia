@@ -23,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include <asio/cancellation_signal.hpp>
 #include <asio/ip/udp.hpp>
 #include <ngtcp2/ngtcp2.h>
 #include <ngtcp2/ngtcp2_crypto.h>
@@ -464,9 +465,8 @@ public:
     [[nodiscard]] std::error_code send(const asio::ip::udp::endpoint& remote, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& local, std::uint32_t interface_index, std::shared_ptr<http3_datagram_writes> writes = {}, std::size_t data_bytes = 0) noexcept;
 #else
     [[nodiscard]] std::error_code send(const asio::ip::udp::endpoint& remote, std::span<const std::byte> bytes, const asio::ip::udp::endpoint& local, std::uint32_t interface_index) noexcept;
-    // Completes once the socket can send again, or with the error that ended
-    // waiting (the socket closed).
-    [[nodiscard]] task<std::error_code> wait_writable();
+    // A connection can end while the listener socket stays open for others.
+    [[nodiscard]] task<std::error_code> wait_writable(asio::cancellation_slot cancellation);
 #endif
     // False when another connection already holds the ID.
     [[nodiscard]] bool register_connection_id(const http3_cid_key& key, http3_session& session);

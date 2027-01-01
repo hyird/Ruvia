@@ -54,6 +54,7 @@ struct http2_push_inbox::driver final {
         inbox_(inbox),
         response_(std::move(response)),
         exchange_(state_value, http_client_exchange_control_state::reserve(state_value), nullptr),
+        use_(pool, connection),
         stream_(
             connection,
             state_value,
@@ -72,6 +73,8 @@ struct http2_push_inbox::driver final {
     http2_push_inbox& inbox_;
     http_client_response response_;
     http_client_exchange_control_state exchange_;
+    // A push can outlive its parent. Release the pool slot only after detach.
+    http_client_pool::connection_use_guard<http_client_connection> use_;
     http2_client_stream stream_;
 };
 

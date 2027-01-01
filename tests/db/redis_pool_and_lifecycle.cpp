@@ -148,33 +148,19 @@ struct batch_wave_redis_peer final : peer_base {
     ~batch_wave_redis_peer() {
         stop();
     }
-    void release_wave() {
-        asio::post(io_, [this] {
-            released_ = true;
-            maybe_reply();
+    void release_wave(std::size_t replies) {
+        asio::post(io_, [this, replies] {
+            replied_wave_ = true;
+            std::string wire = "v1\r\n";
+            for (std::size_t i = 2; i < replies; ++i) {
+                wire += ruvia::test::redis_bulk_reply("v" + std::to_string(i));
+            }
+            std::error_code ec;
+            asio::write(socket_, asio::buffer(wire), ec);
         });
     }
     void stop() {
         stop_redis_peer(thread_, acceptor_, socket_);
-    }
-    void maybe_reply() {
-        if (received_ < wave_size_ || replied_wave_) {
-            return;
-        }
-        std::error_code ec;
-        if (!primed_) {
-            primed_ = true;
-            asio::write(socket_, asio::buffer(std::string_view("$2\r\nv0\r\n$2\r\n")), ec);
-        }
-        if (!released_) {
-            return;
-        }
-        replied_wave_ = true;
-        std::string wire = "v1\r\n";
-        for (std::size_t i = 2; i < wave_size_; ++i) {
-            wire += ruvia::test::redis_bulk_reply("v" + std::to_string(i));
-        }
-        asio::write(socket_, asio::buffer(wire), ec);
     }
     asio::awaitable<void> serve() {
         std::error_code ec;
@@ -188,22 +174,33 @@ struct batch_wave_redis_peer final : peer_base {
         for (;;) {
             const auto n = co_await socket_.async_read_some(asio::buffer(buf), asio::redirect_error(asio::use_awaitable, ec));
             if (ec) {
-                co_return;
+                if (!replied_wave_ || !acceptor_.is_open()) {
+                    co_return;
+                }
+                socket_.close(ec);
+                co_await acceptor_.async_accept(socket_, asio::redirect_error(asio::use_awaitable, ec));
+                if (ec) {
+                    co_return;
+                }
+                ++accepts_;
+                reader = {};
+                continue;
             }
             reader.append({buf.data(), n});
             while (reader.take_command()) {
                 ++received_;
                 if (replied_wave_) {
                     asio::write(socket_, asio::buffer(std::string_view("$5\r\nafter\r\n")), ec);
+                } else if (received_ == wave_size_) {
+                    asio::write(socket_, asio::buffer(std::string_view("$2\r\nv0\r\n$2\r\n")), ec);
                 }
             }
-            maybe_reply();
         }
     }
     std::size_t wave_size_, received_{0};
     asio::ip::tcp::socket socket_{io_};
     std::atomic<std::size_t> accepts_{0};
-    bool released_{false}, primed_{false}, replied_wave_{false};
+    bool replied_wave_{false};
 };
 
 template <typename t>
@@ -509,13 +506,43 @@ TEST(Ruvia, redis_pool_shared_pipeline_drains_cancelled_head_and_middle_reply) {
             co_await first.join();
             cancel.request_stop();
             co_await drop.join();
-            peer.release_wave();
+            peer.release_wave(4);
             co_await live.join();
             after = co_await redis.get("k_after");
         });
         peer.stop();
         EXPECT_TRUE(peer.accepts_.load() == 1U && cancelled[0] == ruvia::backend_error_code::cancelled && cancelled[1] == ruvia::backend_error_code::cancelled && values[0] == "v0" && !values[1] && !values[2] && values[3] == "v3" && after == "after");
     }
+}
+
+TEST(Ruvia, redis_pool_releases_slot_when_only_cancelled_tail_remains) {
+    using namespace ruvia;
+    using namespace std::chrono_literals;
+    decltype(auto) io = test::new_test_io_context();
+    worker_attachment worker(io);
+    batch_wave_redis_peer peer(3);
+    auto config = test::redis_peer_config(peer.port());
+    config.command_timeout_ = std::nullopt;
+    redis_client client(worker.worker(), config);
+    test::drive_backend_client(worker, client, [&peer](redis_client& connected) -> task<void> {
+        const auto redis = connected.executor().with_options({.timeout_ = 5s});
+        stop_source cancel;
+        task_group first(connected.worker()), live(connected.worker()), tail(connected.worker());
+        auto read = [](task<std::optional<std::string>> request, std::string_view expected) -> task<void> {
+            EXPECT_EQ(co_await std::move(request), expected);
+        };
+        first.spawn(read(redis.get("k0"), "v0"));
+        live.spawn(read(redis.get("k1"), "v1"));
+        tail.spawn(expect_redis_error(redis.with_options({.stop_token_ = cancel.token()}).get("k2"), backend_error_code::cancelled));
+        co_await first.join();
+        cancel.request_stop();
+        co_await tail.join();
+        peer.release_wave(2);
+        co_await live.join();
+        EXPECT_EQ(co_await redis.get("k_after"), "after");
+    });
+    peer.stop();
+    EXPECT_EQ(peer.accepts_.load(), 2U);
 }
 
 TEST(Ruvia, redis_live_handler_deadline_bounds_registered_and_borrowed_commands) {

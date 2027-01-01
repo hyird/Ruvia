@@ -354,6 +354,7 @@ void http3_client_connection::session::reset_transport() noexcept {
     quic_.reset();
     tls_.reset();
     old_socket_.reset();
+    old_local_ = {};
     socket_.reset();
     failure_ = nullptr;
     connect_error_.reset();
@@ -784,7 +785,7 @@ task<void> http3_client_connection::session::drain_and_reset_previous(const oper
     // A completed wire stream can still own a suspended upload or callback.
     // Never reuse its ID or replace its codec until the driver detaches.
     worker_timer_registration drain_timer;
-    if (!streams_.active_.empty() || io_tasks_ != 0) {
+    if (!streams_.active_.empty() || io_tasks_ != 0 || borrowed_operations_ != 0) {
         if (const auto deadline = acquire_bound.deadline()) {
             (void)drain_timer.schedule(pool_.worker(), *deadline, [this](worker_timer_status outcome) noexcept {
                 if (outcome == worker_timer_status::expired) {
@@ -809,7 +810,8 @@ task<void> http3_client_connection::session::drain_and_reset_previous(const oper
         co_await changed_.wait();
     }
     close(make_error_code(http_client_errc::io_error));
-    while (io_tasks_ != 0) {
+    // A migration can still be retiring its old socket after both I/O loops exit.
+    while (io_tasks_ != 0 || borrowed_operations_ != 0) {
         check_wait();
         co_await changed_.wait();
     }

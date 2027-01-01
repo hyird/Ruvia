@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include <asio/cancellation_signal.hpp>
 #include <asio/ip/udp.hpp>
 #include <ngtcp2/ngtcp2.h>
 #include <openssl/ssl.h>
@@ -271,6 +272,9 @@ private:
     multiplexed_session session_;
     std::optional<connection_context_services> base_services_;
     worker_signal write_signal_;
+#if !defined(_WIN32)
+    asio::cancellation_signal write_cancellation_;
+#endif
     http3_stream_table streams_;
     lifecycle_type lifecycle_{lifecycle_type::open};
     std::optional<connection_scanner::phase> inactivity_phase_{};

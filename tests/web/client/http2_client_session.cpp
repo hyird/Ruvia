@@ -551,6 +551,53 @@ TEST(Ruvia, http2_websocket_selects_upgrade_only_before_extended_connect_submiss
     SSL_CTX_set_alpn_select_cb(identity.context_.native_handle(), nullptr, nullptr);
 }
 
+TEST(Ruvia, http2_push_outlives_parent_and_releases_the_last_pool_slot) {
+    for (const bool fresh : {false, true}) {
+        SCOPED_TRACE(fresh);
+        run_h2(
+            [](scripted_origin& origin) -> asio::awaitable<void> {
+            tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
+            auto parent = co_await peer.next_request();
+            auto push = peer.connection().submit_push_request(parent.stream_id(), {.scheme_ = "http", .authority_ = parent.request_view().authority_, .target_ = "/asset"});
+            if (!push) {
+                throw std::runtime_error("scripted push rejected");
+            }
+            peer.respond(std::move(parent), "parent");
+            if (!co_await peer.flush()) {
+                throw std::runtime_error("parent response failed");
+            }
+            co_await origin.wait_for_release();
+            peer.respond(std::move(*push), "asset");
+            co_await peer.read_until_end();
+            tcp_origin_connection next(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
+            next.respond(co_await next.next_request(), "next");
+            co_await next.read_until_end();
+        },
+            [](ruvia::http_client_config& cfg) {
+            cfg.push_.enabled_ = true;
+            cfg.idle_timeout_ = std::nullopt;
+        },
+            [fresh](ruvia::http_client& client, scripted_origin& origin, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+            auto parent = unwrap_client(co_await client.executor().get("/parent").configure({.fresh_connection_ = fresh}).send());
+            EXPECT_EQ(response_text(unwrap_client(co_await parent.bytes())), "parent");
+            auto push = client.executor().next_push();
+            if (!push) {
+                throw std::runtime_error("missing server push");
+            }
+            ruvia::task_group requests(worker);
+            requests.spawn([](ruvia::http_client& owner) -> ruvia::task<void> {
+                auto next = unwrap_client(co_await owner.executor().get("/next").configure({.fresh_connection_ = true}).send());
+                EXPECT_EQ(response_text(unwrap_client(co_await next.bytes())), "next");
+            }(client));
+            EXPECT_EQ(client.executor().stats().buffered_requests_, 1U);
+            origin.release();
+            co_await requests.join();
+            auto asset = unwrap_client(co_await push->response());
+            EXPECT_EQ(response_text(unwrap_client(co_await asset.bytes())), "asset");
+        });
+    }
+}
+
 TEST(Ruvia, http2_client_resets_foreign_push_with_protocol_error_only_on_promised_stream) {
     std::optional<ruvia::http2_error_code> reset;
     run_h2(

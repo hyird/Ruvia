@@ -527,8 +527,11 @@ void http_client_pool::release_connection(connection_type& connection_value) noe
     if (connection_value.users_ == 0) {
         std::terminate();
     }
-    --connection_value.users_;
-    connection_value.on_idle_if_unused();
+    if (--connection_value.users_ == 0 && connection_value.fresh_) {
+        connection_value.close();
+    } else {
+        connection_value.on_idle_if_unused();
+    }
     if (connection_value.reclaimable()) {
         connection_retired();
     } else {
@@ -659,7 +662,6 @@ task<connection_type*> http_client_pool::acquire_connection(client_request_execu
         }
         if (auto* selected = select()) {
             unlink_idle(selected->idle_node_);
-            ++selected->users_;
             admission.admit();
             auto& exchange = *response.exchange_control();
             exchange.connection_index_ = selected->index();

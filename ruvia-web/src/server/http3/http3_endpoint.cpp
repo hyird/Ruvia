@@ -18,6 +18,7 @@
 #include <system_error>
 #include <utility>
 
+#include <asio/bind_cancellation_slot.hpp>
 #include <asio/error.hpp>
 #include <asio/ip/udp.hpp>
 #include <asio/socket_base.hpp>
@@ -167,9 +168,9 @@ std::error_code http3_endpoint::send(const asio::ip::udp::endpoint& remote, std:
     return send_http3_packet(socket_, remote, bytes, local, interface_index);
 }
 
-task<std::error_code> http3_endpoint::wait_writable() {
-    const auto completion = co_await ruvia::async_asio([this](auto handler) {
-        socket_.async_wait(asio::socket_base::wait_write, std::move(handler));
+task<std::error_code> http3_endpoint::wait_writable(asio::cancellation_slot cancellation) {
+    const auto completion = co_await ruvia::async_asio([this, cancellation](auto handler) {
+        socket_.async_wait(asio::socket_base::wait_write, asio::bind_cancellation_slot(cancellation, std::move(handler)));
     });
     co_return completion.code();
 }

@@ -547,13 +547,15 @@ TEST(Ruvia, http2_push_routes_and_client_preserve_owners_flow_control_and_wait_c
 
                 auto dp = ruvia::http_client_test::unwrap_client(co_await origin.get("/parent?k=delayed").send());
                 (void)co_await collect_text(dp);
-                auto dpush = origin.next_push();
-                EXPECT_THROW((void)dpush->response({.timeout_ = 0ms}), std::invalid_argument);
-                EXPECT_EQ((co_await dpush->response({.timeout_ = 30ms})).error().code(), std::make_error_code(std::errc::timed_out));
+                auto dpush = origin.next_push().value();
+                EXPECT_THROW((void)dpush.response({.timeout_ = 0ms}), std::invalid_argument);
+                const auto timed_out = co_await dpush.response({.timeout_ = 30ms});
+                EXPECT_TRUE(!timed_out && timed_out.error().code() == std::make_error_code(std::errc::timed_out));
                 ruvia::stop_source stop;
                 stop.request_stop();
-                EXPECT_EQ((co_await dpush->response({.stop_token_ = stop.token()})).error().code(), std::make_error_code(std::errc::operation_canceled));
-                auto dr = ruvia::http_client_test::unwrap_client(co_await dpush->response());
+                const auto cancelled = co_await dpush.response({.stop_token_ = stop.token()});
+                EXPECT_TRUE(!cancelled && cancelled.error().code() == std::make_error_code(std::errc::operation_canceled));
+                auto dr = ruvia::http_client_test::unwrap_client(co_await dpush.response());
                 EXPECT_TRUE(co_await collect_text(dr) == "late-asset" && origin.stats().received_pushes_ == 7U && origin.stats().rejected_pushes_ == 0U);
             } catch (...) {
                 err = std::current_exception();

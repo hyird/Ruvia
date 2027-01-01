@@ -38,6 +38,7 @@
 #include "ruvia/db_pg_query.h"
 #endif
 #include "ruvia/data_common.h"
+#include "ruvia/db_pipeline.h"
 #include "ruvia/db_query.h"
 #include "ruvia/db_repository.h"
 #include "ruvia/http_date.h"
@@ -1511,14 +1512,18 @@ TEST(Ruvia, db_transaction_options_savepoint_cancel_and_deadlines) {
                 co_await await_dc(c.worker(), *p);
             });
         }
-        for (const bool executor_deadline : {false, true}) {
+        for (const auto& [executor_deadline, empty_flush] : {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}}) {
             auto p = make_peer(drv, {step::begin});
             drive(*p, drv, executor_deadline ? 5s : 100ms, [&](db_client& c) -> task<void> {
                 co_await c.executor().with_options({.timeout_ = executor_deadline ? 100ms : 5s}).in_transaction([&](db_transaction& tx) -> task<void> {
                     co_await await_dc(c.worker(), *p);
                     try {
-                        co_await tx.commit();
-                        ADD_FAILURE() << "expired transaction committed";
+                        if (empty_flush) {
+                            (void)co_await tx.pipeline().flush();
+                        } else {
+                            co_await tx.commit();
+                        }
+                        ADD_FAILURE() << "expired transaction accepted an operation";
                     } catch (const db_error& e) {
                         EXPECT_EQ(e.code(), backend_error_code::timeout);
                     }

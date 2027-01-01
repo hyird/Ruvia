@@ -87,13 +87,8 @@ http2_client_stream::~http2_client_stream() {
     connection_.http2_streams_.detach(*this);
     auto& session = connection_.http2_;
     session.state_signal().notify();
-    if (connection_.http2_streams_.empty()) {
-        if (session.draining() && session.running()) {
-            connection_.close_http2_session();
-        } else if (response_.push()) {
-            // Server push has no pool use guard and may outlive its parent.
-            connection_.on_idle_if_unused();
-        }
+    if (connection_.http2_streams_.empty() && session.draining() && session.running()) {
+        connection_.close_http2_session();
     }
 }
 

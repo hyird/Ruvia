@@ -701,17 +701,19 @@ task<void> http1_client_exchange::write_immediate(std::span<const asio::const_bu
 
 task<void> http1_client_exchange::write_upload(http_client_response_state& state_value, http1_request_content_writer writer, http1_client_response_parser& parser, std::exception_ptr& failure) {
     auto& upload = *state_value.upload();
-    worker_timer_registration continue_timer;
-    if (!upload.content_released_) {
-        (void)continue_timer.schedule(pool_.worker(), deadline_after(upload.config_.continue_timeout_.value()), [&upload, &parser](worker_timer_status outcome) noexcept {
-            if (outcome == worker_timer_status::expired && !upload.output_.stopped_) {
-                parser.release_request_content();
-                upload.content_released_ = true;
-                upload.output_.notify_chunk();
-            }
-        });
-    }
     try {
+        worker_timer_registration continue_timer;
+        if (!upload.content_released_) {
+            if (!continue_timer.schedule(pool_.worker(), deadline_after(upload.config_.continue_timeout_.value()), [&upload, &parser](worker_timer_status outcome) noexcept {
+                if (outcome == worker_timer_status::expired && !upload.output_.stopped_) {
+                    parser.release_request_content();
+                    upload.content_released_ = true;
+                    upload.output_.notify_chunk();
+                }
+            })) {
+                throw_http_client_wait_failure(wait_status::worker_stopping, "HTTP request content");
+            }
+        }
         for (;;) {
             if (upload.output_.stopped_) {
                 writer.abort();
