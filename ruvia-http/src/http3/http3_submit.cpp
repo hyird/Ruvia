@@ -165,7 +165,7 @@ void http3_connection::impl::schedule_response(stream_state& stream, const std::
 }
 
 http3_connection::impl::stream_state* http3_connection::impl::find_outbound_stream(http_stream_id stream_id) noexcept {
-    const auto native_id = transport_stream_id(stream_id);
+    const auto native_id = transport_stream_id(stream_id, {.write_ = true});
     auto* stream = native_id ? find_stream(*native_id) : nullptr;
     return stream != nullptr && !stream->write_aborted() ? stream : nullptr;
 }

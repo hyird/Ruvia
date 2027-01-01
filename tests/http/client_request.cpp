@@ -531,6 +531,27 @@ TEST(Ruvia, http1_client_request_preparation_expect_policy_and_method_content) {
     }
 }
 
+TEST(Ruvia, http1_client_frames_empty_generated_representations) {
+    const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test"});
+    constexpr http_header_view type[]{{"Content-Type", "text/plain"}};
+    for (const std::string_view method : {"POST", "PUT", "PATCH", "QUERY"}) {
+        SCOPED_TRACE(method);
+        const prepared_fixture generated(origin, {.method_ = method, .headers_ = type});
+        const auto* request = std::get_if<prepared_http1_client_request>(&generated.result_);
+        ASSERT_NE(request, nullptr);
+        EXPECT_EQ(request->head(), std::string(method) + " / HTTP/1.1\r\nHost: example.test\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n");
+        EXPECT_EQ(request->content().declared_length(), http_content_length{0});
+    }
+
+    constexpr http_header_view offer[]{{"Connection", "Upgrade"}, {"Upgrade", "echo/1"}, {"Capsule-Protocol", "?1"}};
+    for (const auto& request : {http_request_head_view{.method_ = "post"}, http_request_head_view{.method_ = "POST", .headers_ = offer}, http_request_head_view{.method_ = "POST", .field_source_ = http_request_field_source::forwarded}}) {
+        const prepared_fixture unchanged(origin, request);
+        const auto* prepared = std::get_if<prepared_http1_client_request>(&unchanged.result_);
+        ASSERT_NE(prepared, nullptr);
+        EXPECT_EQ(prepared->head().find("Content-Length"), std::string_view::npos);
+    }
+}
+
 TEST(Ruvia, http1_client_trace_omits_synthesized_zero_length) {
     const auto origin = http_origin_view(http_scheme::https, {.host_ = "example.test"});
     const auto empty = http_request_content_plan::known_length(0);
@@ -595,6 +616,7 @@ TEST(Ruvia, http1_client_request_preparation_buffer_limits_and_atomicity) {
         EXPECT_TRUE(err != nullptr && *err == http1_client_request_prepare_error::header_too_large && all_eq(out, 'z'));
     };
     verify_cap({}, {}, 1);
+    verify_cap({.method_ = "POST"}, {}, 2);
     verify_cap({.method_ = "POST", .content_ = http_request_content_plan::streaming(1)}, {}, 2);
     verify_cap({.method_ = "POST", .content_ = http_request_content_plan::streaming(), .expectation_ = ruvia::http_client_request_expectation::continue_}, {.close_policy_ = http1_close_policy::close_after_response}, 4);
 }

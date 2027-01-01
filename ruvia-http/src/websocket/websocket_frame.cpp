@@ -48,11 +48,26 @@ tl::expected<websocket_encoded_close_payload, websocket_close_payload_encode_err
 
 namespace {
 
-[[nodiscard]] std::optional<websocket_protocol_failure> close_reason_failure(byte_view payload) noexcept {
-    if (payload.size() > 2 && !is_valid_utf8(as_chars(payload.subspan(2)))) {
-        return websocket_protocol_failure::invalid_payload_data;
+[[nodiscard]] std::optional<websocket_protocol_failure> close_reason_failure(byte_view payload, std::size_t missing = 0) noexcept {
+    if (payload.size() <= 2) {
+        return std::nullopt;
     }
-    return std::nullopt;
+    const auto reason = as_chars(payload.subspan(2));
+    const auto prefix = utf8_prefix(reason, reason.size()).size();
+    if (prefix == reason.size()) {
+        return std::nullopt;
+    }
+    // RFC 6455 §§5.5.1, 8.1: a split scalar is possible only if its
+    // entire prefix is legal and the declared Close has room to finish it.
+    if (missing != 0) {
+        const auto lead = static_cast<unsigned char>(reason[prefix]);
+        const std::size_t width = lead >= 0xF0 ? 4 : (lead >= 0xE0 ? 3 : 2);
+        const auto tail = reason.size() - prefix;
+        if (lead >= 0xC2 && lead <= 0xF4 && tail + missing >= width && scan_utf8_sequence(reason, prefix).length_ == tail) {
+            return std::nullopt;
+        }
+    }
+    return websocket_protocol_failure::invalid_payload_data;
 }
 
 }  // namespace
@@ -182,34 +197,31 @@ websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer, std
     }
     const auto payload_offset = header_size + mask_bytes;
     const auto total_frame_bytes = payload_offset + static_cast<std::size_t>(length);
-    // The validated MASK bit identifies the sender (RFC 6455 §5.1). Check
-    // its status before considering the optional reason, even a partial one.
-    if (frame_start->kind() == websocket_frame_kind::close && length != 0 && available >= payload_offset + 2) {
-        auto code = detail::read_websocket_uint16(raw.subspan(payload_offset));
-        if (masked) {
-            code ^= detail::read_websocket_uint16(raw.subspan(header_size));
-        }
-        const auto peer = masked ? websocket_protocol_role::client : websocket_protocol_role::server;
-        if (!websocket_close_code::is_valid_value(code) || !detail::can_send_websocket_close_code(peer, code)) {
-            return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
-        }
-    }
-    if (available < total_frame_bytes) {
-        return {0, websocket_frame_need_input(total_frame_bytes - available)};
+    const auto missing = available < total_frame_bytes ? total_frame_bytes - available : 0;
+    const bool close = frame_start->kind() == websocket_frame_kind::close;
+    if (missing != 0 && (!close || available < payload_offset + 2)) {
+        return {0, websocket_frame_need_input(missing)};
     }
     const auto payload_size = static_cast<std::size_t>(length);
-    const auto payload_slice = raw.subspan(payload_offset, payload_size);
+    const auto payload_slice = raw.subspan(payload_offset, payload_size - missing);
     const auto toggle_mask = [&] {
         if (masked) {
             mask_websocket_payload(payload_slice, std::span<const std::byte, 4>(raw.data() + header_size, 4));
         }
     };
     toggle_mask();
-    if (frame_start->kind() == websocket_frame_kind::close) {
-        if (const auto failure = close_reason_failure(payload_slice)) {
-            // No bytes consumed: leave the rejected frame in its wire representation.
+    if (close && !payload_slice.empty()) {
+        // The validated MASK bit identifies the sender (RFC 6455 §5.1).
+        const auto peer = masked ? websocket_protocol_role::client : websocket_protocol_role::server;
+        const auto code = detail::read_websocket_uint16(payload_slice);
+        const auto failure = websocket_close_code::is_valid_value(code) && detail::can_send_websocket_close_code(peer, code) ? close_reason_failure(payload_slice, missing) : websocket_protocol_failure::protocol_error;
+        if (failure || missing != 0) {
+            // Neither rejected nor incomplete frames consume any wire bytes.
             toggle_mask();
-            return {0, websocket_frame_read_failure(*failure)};
+            if (failure) {
+                return {0, websocket_frame_read_failure(*failure)};
+            }
+            return {0, websocket_frame_need_input(missing)};
         }
     }
     pending_consume = total_frame_bytes;

@@ -823,6 +823,32 @@ TEST(Ruvia, ws_close_status_is_checked_before_waiting_for_the_reason) {
     expect_close(server, websocket_close_status::normal_closure, "x");
 }
 
+TEST(Ruvia, ws_close_reason_rejects_impossible_utf8_before_frame_end) {
+    // ED A0 starts a surrogate; F0 cannot fit in a two-byte reason.
+    for (const auto prefix : {"\x88\x05\x03\xe8\xed\xa0"sv, "\x88\x04\x03\xe8\xf0"sv}) {
+        peer_pair p;
+        feed_ok(p.cli_, prefix);
+        expect_error(p.cli_, 1007, websocket_termination::invalid_payload_data);
+        relay(p.cli_, p.srv_);
+        expect_close(p.srv_, websocket_close_code(1007));
+    }
+
+    // Mask 00 05 80 01 hides both the status and the partial scalar.
+    for (const bool valid : {false, true}) {
+        websocket_protocol server;
+        feed_ok(server, "\x88\x85\x00\x05\x80\x01\x03\xed\x6d"sv);
+        ASSERT_FALSE(server.next_event());
+        feed_ok(server, valid ? "\x9e"sv : "\xa1"sv);
+        if (valid) {
+            ASSERT_FALSE(server.next_event());
+            feed_ok(server, "\xbf"sv);
+            expect_close(server, websocket_close_status::normal_closure, "\xed\x9f\xbf"sv);
+        } else {
+            expect_error(server, 1007, websocket_termination::invalid_payload_data);
+        }
+    }
+}
+
 TEST(Ruvia, ws_invalid_peer_close_stops_before_following_ping) {
     // RFC 6455 §7.4.1: 1005, 1006 and 1015 are local-only status codes.
     for (const auto payload : {"\x03\xed"sv, "\x03\xee"sv, "\x03\xf7"sv}) {

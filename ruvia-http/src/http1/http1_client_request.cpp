@@ -241,7 +241,13 @@ void write_joined_cookie(detail::http_raw_wire_sink& sink, std::span<const http_
 // none, known length with borrowed bytes (Content-Length), or streaming
 // (Content-Length when known, chunked otherwise). known_length(n) without
 // bytes streams n bytes; known_length(0) normally means explicit empty content.
-[[nodiscard]] constexpr http_request_content_plan http1_wire_content(std::string_view method, const http_request_content_plan& content) noexcept {
+[[nodiscard]] constexpr http_request_content_plan http1_wire_content(std::string_view method, const http_request_content_plan& content, bool generate_length) noexcept {
+    // RFC 9110 §8.6: make even an empty representation explicit for methods
+    // that define its meaning. Preserve absent framing on forwarded messages
+    // and Upgrade handshakes, where content fields can be forbidden.
+    if (generate_length && content.without_content() && (method == "POST" || method == "PUT" || method == "PATCH" || method == "QUERY")) {
+        return http_request_content_plan::bytes(std::string_view{});
+    }
     if (const auto* known = content.known_length_content()) {
         if (known->text()) {
             return content;
@@ -292,12 +298,6 @@ struct measured_request_head final {
     measured_request_head measured(field_source, method);
     measured.connect_ = known_method == http_known_method::connect;
     http1_client_request_prepare_error error = http1_client_request_prepare_error::invalid_header;
-    measured.content_ = http1_wire_content(method, requested_content);
-    measured.explicit_content_ = measured.content_.without_content() == nullptr;
-    const auto declared = measured.content_.declared_length();
-    const bool has_declared_length = declared.has_value();
-    const std::uint64_t declared_bytes = has_declared_length ? declared->value() : 0;
-    const bool chunked = measured.explicit_content_ && !has_declared_length;
     for (const auto& header : headers) {
         if (!detail::analyze_http1_client_request_field(header, detail::classify_http_field_name(header.name()), measured.header_facts_, error)) {
             return tl::unexpected(error);
@@ -306,6 +306,13 @@ struct measured_request_head final {
     if (!detail::finish_http1_client_request_fields(measured.header_facts_, headers, error)) {
         return tl::unexpected(error);
     }
+    const bool generate_length = field_source == http_request_field_source::generated && !measured.header_facts_.upgrade_protocols_.has_protocol();
+    measured.content_ = http1_wire_content(method, requested_content, generate_length);
+    measured.explicit_content_ = measured.content_.without_content() == nullptr;
+    const auto declared = measured.content_.declared_length();
+    const bool has_declared_length = declared.has_value();
+    const std::uint64_t declared_bytes = has_declared_length ? declared->value() : 0;
+    const bool chunked = measured.explicit_content_ && !has_declared_length;
     // A sender that will generate trailer fields SHOULD declare them (RFC 9110
     // section 6.6.2); only chunked content has a trailer section.
     if (measured.header_facts_.has_trailer_ && !chunked) {

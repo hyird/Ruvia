@@ -307,18 +307,81 @@ struct fragment_number final {
     return number.complete() && position.parse(number) && (total.seen_ == 0 || (total.complete() && count.parse(total) && !position.exceeds(count)));
 }
 
+// RFC 1847 §§2.1–2.2 and RFC 2387 §3.1 (erratum 5578) apply to both
+// HTTP representations and nested MIME entities.
+struct multipart_requirements final {
+    std::string_view media_type_key_{};
+    bool micalg_{false};
+
+    explicit multipart_requirements(std::string_view subtype) noexcept {
+        micalg_ = http_ascii_equals_ignore_case(subtype, "signed");
+        if (micalg_ || http_ascii_equals_ignore_case(subtype, "encrypted")) {
+            media_type_key_ = "protocol";
+        } else if (http_ascii_equals_ignore_case(subtype, "related")) {
+            media_type_key_ = "type";
+        }
+    }
+};
+
+[[nodiscard]] bool valid_parameter_media_type(message_parameter::cursor input) noexcept {
+    bool slash = false;
+    bool token = false;
+    for (auto byte = input.next(); byte != -1; byte = input.next()) {
+        if (byte == '/' && token && !slash) {
+            slash = true;
+            token = false;
+        } else if (is_http_token_char(static_cast<unsigned char>(byte)) && (byte != '*' || token)) {
+            token = true;
+        } else {
+            return false;
+        }
+    }
+    return slash && token;
+}
+
+[[nodiscard]] bool valid_micalg(message_parameter::cursor input) noexcept {
+    bool token = false;
+    bool trailing_space = false;
+    for (auto byte = input.next(); byte != -1; byte = input.next()) {
+        if (byte == ',' && token) {
+            token = false;
+            trailing_space = false;
+        } else if (byte == ' ' || byte == '\t') {
+            trailing_space = token;
+        } else if (!trailing_space && (is_http_token_char(static_cast<unsigned char>(byte)) || byte == '{' || byte == '}')) {
+            token = true;
+        } else {
+            return false;
+        }
+    }
+    return token;
+}
+
 // Only MIME part headers use RFC 2231 continuations. The enclosing HTTP
 // Content-Type still requires a single ordinary boundary parameter.
-[[nodiscard]] bool valid_nested_multipart(std::string_view input, const multipart_boundary& enclosing) noexcept {
-    message_parameter boundary;
+[[nodiscard]] bool valid_nested_multipart(std::string_view input, std::string_view subtype, const multipart_boundary& enclosing) noexcept {
+    const multipart_requirements required(subtype);
+    message_parameter boundary, media_type, micalg;
     const bool valid = http_visit_mime_parameters(input, [&](std::string_view key, std::string_view& remaining) noexcept {
         const auto name = key.substr(0, key.find('*'));
         if (http_ascii_equals_ignore_case(name, "boundary")) {
             return boundary.consume(key, name.size(), remaining);
         }
+        if (!required.media_type_key_.empty() && http_ascii_equals_ignore_case(name, required.media_type_key_)) {
+            return media_type.consume(key, name.size(), remaining);
+        }
+        if (required.micalg_ && http_ascii_equals_ignore_case(name, "micalg")) {
+            return micalg.consume(key, name.size(), remaining);
+        }
         return consume_mime_parameter_value(key, remaining).has_value();
     });
     if (!valid || !boundary.complete()) {
+        return false;
+    }
+    if (!required.media_type_key_.empty() && (!media_type.complete() || !valid_parameter_media_type(media_type.begin_value()))) {
+        return false;
+    }
+    if (required.micalg_ && (!micalg.complete() || !valid_micalg(micalg.begin_value()))) {
         return false;
     }
     std::array<char, max_multipart_boundary_size> bytes;
@@ -355,42 +418,10 @@ struct fragment_number final {
     return multipart_boundary::try_parse({decoded.data(), size});
 }
 
-// RFC 1847 §§2.1–2.2 and RFC 2387 §3.1: only type/subtype, no parameters.
-[[nodiscard]] bool consume_quoted_media_type(std::string_view& input) noexcept {
-    if (!input.starts_with('"')) {
-        return false;
-    }
-    http_quoted_string_cursor cursor(input);
-    bool slash = false;
-    bool token = false;
-    unsigned char byte = 0;
-    while (cursor.next(byte)) {
-        if (byte == '/' && token && !slash) {
-            slash = true;
-            token = false;
-        } else if (is_http_token_char(byte) && (byte != '*' || token)) {
-            token = true;
-        } else {
-            return false;
-        }
-    }
-    if (!cursor.closed() || !slash || !token) {
-        return false;
-    }
-    input.remove_prefix(cursor.consumed());
-    return true;
-}
-
 }  // namespace
 
 std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string_view suffix, std::string_view subtype) noexcept {
-    bool need_micalg = http_ascii_equals_ignore_case(subtype, "signed");
-    std::string_view required_type;
-    if (need_micalg || http_ascii_equals_ignore_case(subtype, "encrypted")) {
-        required_type = "protocol";
-    } else if (http_ascii_equals_ignore_case(subtype, "related")) {
-        required_type = "type";
-    }
+    multipart_requirements required(subtype);
     std::optional<multipart_boundary> boundary;
     http_mime_parameter_names parameter_names;
     const bool valid = consume_http_parameters(suffix, [&](std::string_view key, std::string_view& remaining) noexcept {
@@ -401,23 +432,29 @@ std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string
             boundary = consume_multipart_boundary(remaining);
             return boundary.has_value();
         }
-        if (!required_type.empty() && http_ascii_equals_ignore_case(key, required_type)) {
-            required_type = {};
-            return consume_quoted_media_type(remaining);
-        }
         auto value = consume_http_parameter_value(remaining);
-        if (need_micalg && http_ascii_equals_ignore_case(key, "micalg")) {
-            need_micalg = false;
-            if (value.starts_with('"')) {
-                value = value.substr(1, value.size() - 2);
-                return !value.empty() && http_visit_token_list(value, http_field_list_role::sender, [](std::string_view) {
-                    return true;
-                }) == http_field_list_parse_status::ok;
-            }
+        if (value.empty()) {
+            return false;
         }
-        return !value.empty();
+        const bool media_type = !required.media_type_key_.empty() && http_ascii_equals_ignore_case(key, required.media_type_key_);
+        if (!media_type && !(required.micalg_ && http_ascii_equals_ignore_case(key, "micalg"))) {
+            return true;
+        }
+        if (value.starts_with('"')) {
+            value = value.substr(1, value.size() - 2);
+        }
+        // A validated HTTP value is a single section with quoted-pairs
+        // but no percent decoding (RFC 9110 §5.6.4).
+        const message_parameter::section section{value.data(), value.size(), false};
+        const message_parameter::cursor cursor{std::span(&section, 1)};
+        if (media_type) {
+            required.media_type_key_ = {};
+            return valid_parameter_media_type(cursor);
+        }
+        required.micalg_ = false;
+        return valid_micalg(cursor);
     });
-    if (!valid || !required_type.empty() || need_micalg) {
+    if (!valid || !required.media_type_key_.empty() || required.micalg_) {
         return std::nullopt;
     }
     return boundary;
@@ -474,7 +511,7 @@ bool valid_mime_media_type(std::string_view value, const multipart_boundary& enc
         return (!encoding || *encoding == mime_transfer_encoding::seven_bit) && valid_message_parameters(value, partial);
     }
     if (multipart) {
-        return encoding != mime_transfer_encoding::encoded && valid_nested_multipart(value, enclosing_boundary);
+        return encoding != mime_transfer_encoding::encoded && valid_nested_multipart(value, subtype, enclosing_boundary);
     }
     const bool calendar = http_ascii_equals_ignore_case(type, "text") && is("calendar");
     const bool valid = http_visit_mime_parameters(value, [](std::string_view key, std::string_view& remaining) noexcept {

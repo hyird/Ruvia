@@ -343,12 +343,9 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
     if (events_pending() && !impl_->packet_input_) {
         return {.status_ = http3_transport_status::events_pending};
     }
-    if (impl_->connection_error_) {
-        return {.status_ = http3_transport_status::closed, .error_code_ = impl_->connection_error_};
-    }
-    const auto native_id = detail::try_http3_stream_id(stream_id);
+    const auto native_id = impl_->transport_stream_id(stream_id, {.read_ = true});
     if (!native_id) {
-        return {.status_ = http3_transport_status::invalid_state};
+        return {.status_ = native_id.error(), .error_code_ = impl_->connection_error_};
     }
     const bool fin = http_stream_ends(end_stream);
     int inspector_error = 0;
@@ -593,7 +590,7 @@ std::size_t http3_connection::impl::count_accepted_data(const http3_stream_outpu
 }
 
 http3_transport_status http3_connection::commit_output(http_stream_id stream_id, std::size_t bytes) {
-    const auto native_id = impl_->transport_stream_id(stream_id);
+    const auto native_id = impl_->transport_stream_id(stream_id, {.write_ = true});
     if (!native_id) {
         return native_id.error();
     }
@@ -629,7 +626,7 @@ http3_transport_status http3_connection::commit_output(http_stream_id stream_id,
 }
 
 http3_transport_status http3_connection::acknowledge_output(http_stream_id stream_id, std::uint64_t bytes) {
-    const auto native_id = impl_->transport_stream_id(stream_id);
+    const auto native_id = impl_->transport_stream_id(stream_id, {.write_ = true});
     if (!native_id) {
         return native_id.error();
     }
@@ -665,7 +662,7 @@ http3_transport_status http3_connection::acknowledge_output(http_stream_id strea
 }
 
 http3_transport_status http3_connection::block_stream(http_stream_id stream_id) noexcept {
-    const auto native_id = impl_->transport_stream_id(stream_id);
+    const auto native_id = impl_->transport_stream_id(stream_id, {.write_ = true});
     if (!native_id) {
         return native_id.error();
     }
@@ -685,7 +682,7 @@ http3_transport_status http3_connection::block_stream(http_stream_id stream_id) 
 }
 
 http3_transport_status http3_connection::unblock_stream(http_stream_id stream_id) {
-    const auto native_id = impl_->transport_stream_id(stream_id);
+    const auto native_id = impl_->transport_stream_id(stream_id, {.write_ = true});
     if (!native_id) {
         return native_id.error();
     }
@@ -797,7 +794,7 @@ void http3_connection::impl::retire_stream(std::int64_t stream_id) noexcept {
     });
 }
 http3_transport_status http3_connection::close_stream(http_stream_id stream_id, std::optional<http3_error_code> receive_error, std::optional<http3_error_code> send_error) {
-    const auto native_id = impl_->transport_stream_id(stream_id);
+    const auto native_id = impl_->transport_stream_id(stream_id, {});
     if (!native_id) {
         return native_id.error();
     }
@@ -968,12 +965,11 @@ http3_connection::impl::stream_state* http3_connection::impl::stream_for_shutdow
 }
 
 http3_transport_status http3_connection::shutdown_stream_read(http_stream_id stream_id, std::optional<http3_error_code> peer_error) {
-    const auto native_id = impl_->transport_stream_id(stream_id);
+    const auto native_id = impl_->transport_stream_id(stream_id, {.read_ = true});
     if (!native_id) {
         return native_id.error();
     }
-    const auto peer_uni = impl_->role_ == http_connection_role::client ? 3 : 2;
-    if ((*native_id & 3) == peer_uni) {
+    if ((*native_id & 2) != 0) {
         // Its receive half is the entire stream. Let nghttp3 distinguish
         // recognized critical streams from ignored unidirectional streams.
         if (const auto status = close_stream(stream_id, std::nullopt, std::nullopt); status != http3_transport_status::accepted) {
@@ -984,7 +980,7 @@ http3_transport_status http3_connection::shutdown_stream_read(http_stream_id str
 }
 
 http3_transport_status http3_connection::shutdown_stream_write(http_stream_id stream_id, std::optional<http3_error_code> peer_error) {
-    const auto native_id = impl_->transport_stream_id(stream_id);
+    const auto native_id = impl_->transport_stream_id(stream_id, {.write_ = true});
     if (!native_id) {
         return native_id.error();
     }

@@ -587,10 +587,7 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
     }
     const bool unidirectional = (stream_id & 0x2) != 0;
     if (unidirectional) {
-        const bool peer_uni = role_ == http_connection_role::server ? (stream_id & 0x3) == 2 : (stream_id & 0x3) == 3;
-        if (peer_uni) {
-            inspect_unidirectional(stream_id, bytes, input);
-        }
+        inspect_unidirectional(stream_id, bytes, input);
         return protocol_error_;
     }
     if ((stream_id & 0x3) != 0 || !track_bidi_stream) {

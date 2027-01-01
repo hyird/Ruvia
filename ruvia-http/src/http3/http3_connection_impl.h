@@ -275,15 +275,25 @@ public:
         nghttp3_conn_set_max_client_streams_bidi(connection_.get(), raw_header_inspector_.client_stream_limit());
     }
     [[nodiscard]] http3_transport_status transport_status_from(int result) noexcept;
-    // The native ID for a transport stream operation, or the status it reports
-    // on a failed connection or an out-of-range ID.
-    [[nodiscard]] tl::expected<std::int64_t, http3_transport_status> transport_stream_id(http_stream_id stream_id) const noexcept {
+    struct stream_halves final {
+        bool read_{false};
+        bool write_{false};
+    };
+    [[nodiscard]] tl::expected<std::int64_t, http3_transport_status> transport_stream_id(http_stream_id stream_id, stream_halves required) const noexcept {
         if (connection_error_) {
             return tl::unexpected(http3_transport_status::closed);
         }
         const auto native_id = detail::try_http3_stream_id(stream_id);
         if (!native_id) {
             return tl::unexpected(http3_transport_status::invalid_state);
+        }
+        // RFC 9000 §2.1: QUIC checks direction on the wire. Reporting a
+        // nonexistent half to the codec is a transport API error, not H3.
+        if ((stream_id & 2U) != 0) {
+            const bool local = (stream_id & 1U) == (role_ == http_connection_role::client ? 0U : 1U);
+            if (local ? required.read_ : required.write_) {
+                return tl::unexpected(http3_transport_status::invalid_state);
+            }
         }
         return *native_id;
     }
@@ -322,10 +332,6 @@ public:
         stream.message_.abort_read();
         raw_header_inspector_.abort_stream_read(stream.id_);
     }
-    struct stream_halves final {
-        bool read_{false};
-        bool write_{false};
-    };
     struct stream_shutdown final {
         std::int64_t id_;
         stream_halves halves_;

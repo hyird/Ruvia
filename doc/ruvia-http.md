@@ -3087,7 +3087,7 @@ public:
 
 | 成员 | 语义 |
 | --- | --- |
-| `none()` | 无内容、不发送内容分帧；请求头结束请求流。 |
+| `none()` | 无内容，请求头结束请求流。HTTP/1 客户端为自行生成的非 Upgrade `POST`、`PUT`、`PATCH`、`QUERY` 补 `Content-Length: 0`。 |
 | `known_length(length)` | 已知长度、内容在头之后由驱动提交；仅当长度为零时头才结束流。零表示无内容：不要求 OPTIONS `Content-Type`，不能使用 `Expect: 100-continue`；TRACE 省略零值 `Content-Length`。 |
 | `bytes(borrowed_text)` / `bytes(span<const std::byte>)` | 借用内容及其精确长度。`bytes("")` 与 `none()` 不同：它要求显式 `Content-Length: 0`。字节必须存活且不变直到发送完毕。 |
 | `bytes(range_type&&) = delete` / `bytes(std::initializer_list<element_type>) = delete` | 拒绝临时拥有型字节容器和字节初始化列表（包括具名列表）；`borrowed_text` 重载拒绝临时拥有型字符串。 |
@@ -5810,7 +5810,7 @@ void rewrite_http_response_cache_max_age(editable_http_headers response_headers,
 
 - **浏览器 TTL**：有值时替换 `max-age`，`nullopt` 时移除，不改变其他指令的含义。重新生成时将带引号的秒数改为十进制，给 `private` 和 `no-cache` 的单字段参数补引号，并去掉 `immutable` 和 `no-store` 的冗余参数。
 - **304 重验证**：比较 `Content-Encoding` 时跳过表示未编码的 `identity`，其余编码的顺序仍须一致。
-- **响应改写**：合并全部 `Cache-Control` 行；移除 `private`、`no-cache` 字段名列表中的空项，列表畸形时按无限定指令处理。设置 TTL 时移除 `Expires`，只删除 `max-age` 时保留 `Expires`。写入失败保持原样。
+- **响应改写**：合并全部 `Cache-Control` 行；移除 `private`、`no-cache` 字段名列表中的空项，列表畸形时按无限定指令处理。接收和改写时，`private`、`no-cache`、`no-store` 在 `=` 前有空格或制表符时仍按无限定指令生效，不据此放宽新鲜度限制。设置 TTL 时移除 `Expires`，只删除 `max-age` 时保留 `Expires`。写入失败保持原样。
 
 #### 9.1.7 `class http_vary_spec` 与 `Vary` 缓存键
 
@@ -6887,6 +6887,7 @@ struct http_media_range final {
 - 所有 `multipart` 子类型的 `Content-Type` 必须带一个合法的 `boundary`。去引号并解转义后长度为 1–70 字节，字符集按 [RFC 2046 §5.1.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.1.1)，不能以空格结尾。响应头写入时即检查，不限于 `206`；`Accept` 中的媒体范围不受此要求约束（[RFC 9110 §8.3.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.3.3)）。
 - 生成 `multipart/signed` 和 `multipart/encrypted` 的 `Content-Type` 时还须提供 `protocol="类型/子类型"`；前者另须 `micalg`，多个算法写成带引号的逗号列表。`Accept` 不要求列出这些参数；匹配这两种媒体类型时，`protocol` 忽略 ASCII 大小写，`boundary` 仍区分大小写（[RFC 1847 §2](https://www.rfc-editor.org/rfc/rfc1847.html#section-2)）。
 - 生成 `multipart/related` 的 `Content-Type` 时，须用 `type` 指明根部分的媒体类型，例如 `multipart/related; boundary=B; type="text/html"`。`type` 不含媒体参数；`Accept` 可省略它（[RFC 2387 §3.1](https://www.rfc-editor.org/rfc/rfc2387.html#section-3.1)）。
+- 解析嵌套部分时，`multipart/related`、`multipart/signed` 和 `multipart/encrypted` 同样要求上述参数，支持 MIME 分段参数和引号内转义。
 - **权重原语**：`parse_http_quality_value` 严格解析单项 qvalue（无首尾空白），返回千分制 `0..1000`，非法与合法零权重可区分。
 - **媒体范围原语**：`http_media_range` 暴露借用的 `type_`、`subtype_`、`quality_`（默认 1000）与 `parameter_count_`；`parse_http_media_range` 直接支持 `*/*`、`type/*`，复用有界参数解析，无需修改输入来提取权重。
 - **缺省字符集**：未声明 `charset` 的 `text/calendar`、`text/csv`、`text/vcard` 按 UTF-8 匹配（RFC 5545 §3.1.4、RFC 7111 §5.1、RFC 6350 §§3.1、10.1）。日历的 `method`（RFC 6047 §2.4）与 `component` 值按 ASCII 忽略大小写。Accept 中的每项参数约束都须匹配。
@@ -8131,7 +8132,7 @@ HTTP/1.1 CONNECT-UDP 在暂存字段前先检查字段数量，为自动生成�
 - `Expect` 归写出器所有（`request.expectation_`），因此写出的字段与得到的内容门控不会不一致。
 - `Keep-Alive`、`Proxy-Connection` 必须在 `Connection` 中各自列出同名选项；`keep-alive` 不能代替 `Proxy-Connection`（RFC 9110 §7.6.1）。不建议生成 `Proxy-Connection`（RFC 9112 附录 C.2.2）。
 - 字段来源 `request.field_source_`（`generated` / `forwarded`）的值语义见 [`"ruvia/http_request_head_view.h"`](#api-http-request-head-view-h)；`forwarded` 时 `Upgrade` 按接收方规则容忍空列表成员，OPTIONS 内容不要求 `Content-Type`（该要求只针对新生成的请求），写出器也不补造该字段。
-- 内容计划（[`"ruvia/http_request_content_plan.h"`](#api-http-request-content-plan-h)）按 HTTP/1 线上形态规范化后由 `content()` 返回：`none()` 无内容字段；带借用字节的已知长度写 `Content-Length`（显式空内容 `bytes("")` 写 `Content-Length: 0`，且不触发 TRACE 的内容禁止或 OPTIONS 的 `Content-Type` 要求）；不带字节的 `known_length(n)` 作为 `streaming(n)` 写 `Content-Length: n`。`known_length(0)` 通常规范化为显式空内容，但 TRACE 规范化为 `none()`，不合成长度字段（RFC 9110 §§8.6、9.3.8）。无长度的 `streaming()` 写 `Transfer-Encoding: chunked`。
+- 内容计划（[`"ruvia/http_request_content_plan.h"`](#api-http-request-content-plan-h)）按 HTTP/1 线上形态规范化后由 `content()` 返回：自行生成的非 Upgrade `POST`、`PUT`、`PATCH`、`QUERY` 将 `none()` 规范化为显式空内容，其他方法及转发请求保留 `none()`，不补长度字段。带借用字节的已知长度写 `Content-Length`（显式空内容 `bytes("")` 写 `Content-Length: 0`，且不触发 TRACE 的内容禁止或 OPTIONS 的 `Content-Type` 要求）；不带字节的 `known_length(n)` 作为 `streaming(n)` 写 `Content-Length: n`。`known_length(0)` 通常规范化为显式空内容，但 TRACE 规范化为 `none()`，不合成长度字段（RFC 9110 §§8.6、9.3.8）。无长度的 `streaming()` 写 `Transfer-Encoding: chunked`。
 - 别名：元数据文本与首部描述符数组可以与 `head_buffer` 重叠，成功的准备在覆盖输出前已消费它们。借用的内容不得与写出的头字节重叠；它可以位于 `head_buffer` 未使用的尾部，并须在运行时发送前保持不变。
 - 分配失败（仅 Upgrade 值的拥有存储）发生在修改输出之前，准备保持事务性。
 
@@ -10059,7 +10060,7 @@ public:
 - 推送流、`PUSH_PROMISE`、`CANCEL_PUSH` 或推送型 `PRIORITY_UPDATE` 引用未获准的推送 ID 时触发 `id_error`。允许推送的位置上，`PUSH_PROMISE` 的推送 ID 可跨多次输入；收齐变长整数才检查 ID，超出帧载荷或在整数中途收到 FIN 则报 `frame_error`。已建立的 CONNECT 隧道禁止该帧，识别帧头即报连接错误 `H3_FRAME_UNEXPECTED`，不等推送 ID；若此前的响应头等待 QPACK 解阻，则在确认隧道已建立后判定（RFC 9114 §§4.4、4.6、6.2.2、7.1、7.2.5，RFC 9204 §2.2.1）。
 - 请求型 `PRIORITY_UPDATE` 必须指向累计额度内的客户端双向请求流，否则报 `id_error`，即使优先级字段过长而被忽略。流方向非法为 `stream_creation_error`，帧方向或位置非法为 `frame_unexpected`；两种 `PRIORITY_UPDATE` 均只允许出现在客户端控制流上（RFC 9218 §7.2）。导致连接错误的更新之后，同批输入中的 `GOAWAY` 不再生效。
 
-输出与流控反馈（供 QUIC 传输驱动调用）：
+输出与流控反馈（供 QUIC 传输驱动调用）：单向流只有发起方能发送、对端能接收。向不存在的半边报告读写终止或流控反馈返回 `invalid_state`，不发布流事件。
 
 | 成员 | 说明 |
 | --- | --- |
@@ -11502,7 +11503,7 @@ inline void consume_websocket_read_frame(http_io_buffer& buffer, std::size_t& pe
 | `consume_websocket_read_frame(buffer, pending_consume)` | 消费上一帧占用的 `pending_consume` 前缀字节并清零 `pending_consume`；`buffer` 排空后按 `websocket_retained_buffer_bytes`（16 KiB）收缩容量 |
 | `websocket_try_read_frame(buffer, pending_consume, message_limit, options)` | 先调用 `consume_websocket_read_frame` 释放上一帧，再单遍校验帧头、控制帧 125 字节上限、数据帧 `message_limit`、Close 载荷并原地解掩码。非法 opcode、保留位、控制帧分片及续帧顺序在首字节即可报告 `protocol_error`；控制帧使用 126/127 长度标记或 Close 长度为 1 时在第二字节判错。Close 载荷的前两字节到齐即可报告非法状态码，不等待可选的原因文本。载荷长度须用最短编码（RFC 6455 §5.2）；64 位长度的高六字节全零时不再等待低两字节。成功时将整帧线上字节数写入 `pending_consume`（等于 `consumed_bytes()`），返回的 `websocket_frame_view` 借用 `buffer` 直到下一次调用或 `consume_websocket_read_frame()` |
 
-带掩码的 Close 帧若因原因文本不是合法 UTF-8 而被拒绝，未消费的帧仍保留线上字节。调用方应终止连接，不能跳过错误继续通信。
+Close 原因文本的 UTF-8 前缀一旦无法在声明的帧长内补全，即使帧未收齐也立即返回 `invalid_payload_data`。未消费的帧保留线上字节（包括掩码）。调用方应终止连接，不能跳过错误继续通信。
 
 ### 13.7 `"ruvia/websocket_handshake_common.h"`
 

@@ -394,6 +394,28 @@ TEST(Ruvia, http3_server_bidirectional_stream_is_forbidden_even_before_data) {
     EXPECT_EQ(client.connection_error(), ruvia::http3_error_code::stream_creation_error);
 }
 
+TEST(Ruvia, http3_unidirectional_feedback_requires_the_corresponding_stream_half) {
+    http3_peers peers;
+    const auto check = [&](ruvia::http3_connection& connection, ruvia::http_stream_id local, ruvia::http_stream_id peer) {
+        constexpr auto invalid = ruvia::http3_transport_status::invalid_state;
+        constexpr auto error = ruvia::http3_error_code::request_cancelled;
+        const auto result = connection.read_stream(local, ruvia::byte_view{}, ruvia::http_stream_end::end_stream, peers.timestamp_++);
+        EXPECT_EQ(result.status_, invalid);
+        EXPECT_FALSE(result.error_code_);
+        EXPECT_EQ(connection.shutdown_stream_read(local, error), invalid);
+        EXPECT_EQ(connection.shutdown_stream_write(peer, error), invalid);
+        EXPECT_EQ(connection.block_stream(peer), invalid);
+        EXPECT_EQ(connection.unblock_stream(peer), invalid);
+        EXPECT_EQ(connection.acknowledge_output(peer, 1), invalid);
+        EXPECT_FALSE(connection.next_event());
+    };
+    check(peers.client_, 2, 3);
+    check(peers.server_, 3, 2);
+    ASSERT_TRUE(peers.exchange_settings());
+    EXPECT_TRUE(peers.client_.peer_settings());
+    EXPECT_TRUE(peers.server_.peer_settings());
+}
+
 TEST(Ruvia, http3_critical_stream_termination_and_transport_feedback) {
     // 1. Critical stream closure is a connection error.
     {

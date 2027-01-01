@@ -339,7 +339,7 @@ void exercise_request_framing(ruvia::test::tls_identity* tls) {
         const auto host = "Host: 127.0.0.1:" + std::to_string(origin.port()) + "\r\n";
         expected = {
             "HEAD /head HTTP/1.1\r\n" + host + "\r\n",
-            "POST /none HTTP/1.1\r\n" + host + "\r\n",
+            "POST /none HTTP/1.1\r\n" + host + "Content-Length: 0\r\n\r\n",
             "POST /empty HTTP/1.1\r\n" + host + "Content-Length: 0\r\n\r\n",
             "PUT /buffered HTTP/1.1\r\n" + host + "Content-Length: 512\r\n\r\n" + small,
             "PUT /large HTTP/1.1\r\n" + host + "Content-Length: 4096\r\n\r\n" + large,

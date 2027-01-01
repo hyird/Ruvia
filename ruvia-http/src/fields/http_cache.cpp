@@ -84,6 +84,10 @@ void parse_first_delta_seconds(std::string_view arg, bool& seen, std::optional<s
     }
 }
 
+[[nodiscard]] bool is_cache_restriction(std::string_view name) noexcept {
+    return http_ascii_equals_ignore_case(name, "private") || http_ascii_equals_ignore_case(name, "no-cache") || http_ascii_equals_ignore_case(name, "no-store");
+}
+
 [[nodiscard]] bool is_bare_no_transform(std::string_view directive) noexcept {
     return http_ascii_equals_ignore_case(directive, "no-transform");
 }
@@ -141,11 +145,13 @@ public:
                 // A rewritten response is generated locally. Keep recognized
                 // values in sender form even when the peer used the alternate
                 // spelling permitted on receipt (RFC 9111 §5.2).
-                if (eq == name.size() && http_ascii_equals_ignore_case(name, "no-store")) {
-                    // The reader honors no-store even with an unexpected
-                    // argument. Emit only the flag, skipping any continuation.
+                if (eq != std::string_view::npos && is_cache_restriction(name)) {
                     preserve_ = false;
                     text_.append_member(name);
+                    if (eq == name.size() && !http_ascii_equals_ignore_case(name, "no-store")) {
+                        qualifier_start_ = text_.view().size();
+                        append_qualifier(token.substr(eq + 1), false);
+                    }
                     return true;
                 }
                 if (eq == name.size() && http_ascii_equals_ignore_case(name, "immutable")) {
@@ -160,13 +166,6 @@ public:
                         text_.append_member(name);
                         return true;
                     }
-                }
-                if (eq == name.size() && (http_ascii_equals_ignore_case(name, "private") || http_ascii_equals_ignore_case(name, "no-cache"))) {
-                    preserve_ = false;
-                    text_.append_member(name);
-                    qualifier_start_ = text_.view().size();
-                    append_qualifier(token.substr(eq + 1), false);
-                    return true;
                 }
                 if (eq == name.size() && !quoted_) {
                     const auto arg = token.substr(eq + 1);
@@ -302,8 +301,13 @@ void cache_control_field_parser::update(std::string_view value) noexcept {
         }
         const auto eq = token.find('=');
         const bool has_argument = eq != std::string_view::npos;
-        const auto name = token.substr(0, eq);
-        const auto arg = has_argument ? token.substr(eq + 1) : std::string_view{};
+        const auto name = http_trim_ows(token.substr(0, eq));
+        // Whitespace before '=' must not hide a restriction or narrow its
+        // scope. Do not repair freshness grants or other directives.
+        if (has_argument && eq != name.size() && !is_cache_restriction(name)) {
+            return true;
+        }
+        const auto arg = eq == name.size() ? token.substr(eq + 1) : std::string_view{};
         switch (name.size()) {
             case 6U:
                 if (!has_argument && http_ascii_equals_ignore_case(name, "public")) {
