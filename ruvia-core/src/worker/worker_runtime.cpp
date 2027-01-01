@@ -341,7 +341,12 @@ public:
 
     template <bool launch_startup>
     static void* run_on_thread(void* state) noexcept {
-        static_cast<impl_type*>(state)->run(launch_startup);
+        auto& owner = *static_cast<impl_type*>(state);
+        // Native join waits for user TLS destructors even after run_context()
+        // drops the worker identity. Register first so this dependency retires
+        // last, without extending worker affinity past detachment.
+        thread_local const detail::join_dependency native_join(*owner.dispatcher_);
+        owner.run(launch_startup);
         return nullptr;
     }
 
@@ -486,7 +491,7 @@ public:
             throw std::logic_error("cannot join a worker runtime while notifying its shutdown observers");
         }
         if (detail::join_dependency<detail::worker_dispatcher>::contains(*dispatcher_)) {
-            throw std::logic_error("cannot join a worker runtime while posting to it");
+            throw std::logic_error("cannot join a worker runtime from a thread it must wait for");
         }
         const std::lock_guard lock(mutex_);
         if (stop_dispatch_thread_ == std::this_thread::get_id()) {

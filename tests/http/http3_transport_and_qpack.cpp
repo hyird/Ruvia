@@ -665,6 +665,34 @@ TEST(Ruvia, http3_qpack_literal_limits_report_the_failing_instruction_or_field_s
     EXPECT_EQ(result.error_code_, ruvia::http3_error_code::qpack_encoder_stream_error);
 }
 
+TEST(Ruvia, http3_forbidden_request_stream_frames_do_not_wait_for_qpack) {
+    for (const bool client : {false, true}) {
+        for (const auto type : {0x02U, 0x03U, 0x04U, 0x05U, 0x06U, 0x07U, 0x08U, 0x09U, 0x0dU}) {
+            if (client && type == 0x05) {
+                continue;  // A server can send PUSH_PROMISE on a request stream.
+            }
+            http3_peers peers;
+            ASSERT_TRUE(peers.exchange_settings());
+            http3_event_log log;
+            if (client) {
+                ASSERT_TRUE(peers.send_request(0, get_request_head, true, log));
+            }
+            auto& receiver = client ? peers.client_ : peers.server_;
+            // Required Insert Count 1. No encoder instructions will arrive.
+            std::string wire;
+            append_http3_wire_frame(wire, 1, std::string_view("\x02\0\x80", 3));
+            append_http3_wire_frame(wire, 0x21, "padding");
+            ASSERT_EQ(receive_http3_wire(receiver, 0, wire, false, peers.timestamp_, log).status_, ruvia::http3_transport_status::accepted);
+            ASSERT_TRUE(receiver.header_block_in_progress());
+            wire.clear();
+            append_http3_wire_frame(wire, type, std::string_view("\0", 1));
+            const auto result = receive_http3_wire(receiver, 0, wire, false, peers.timestamp_, log);
+            EXPECT_EQ(result.error_code_, ruvia::http3_error_code::frame_unexpected) << type;
+            EXPECT_FALSE(receiver.peer_draining());
+        }
+    }
+}
+
 TEST(Ruvia, http3_headers_require_a_qpack_prefix_even_for_empty_trailers) {
     for (const bool blocked : {false, true}) {
         http3_peers peers;

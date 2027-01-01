@@ -28,6 +28,26 @@ namespace {
     return type == static_cast<std::uint64_t>(http3_frame_type::priority_update_request) || type == static_cast<std::uint64_t>(http3_frame_type::priority_update_push);
 }
 
+// RFC 9114 §§7.2.3–8, 11.2.1 and erratum 7780. Stream placement is
+// independent of the header section that may be blocking nghttp3 on QPACK.
+[[nodiscard]] constexpr bool forbidden_on_request_stream(std::uint64_t type, http_connection_role receiver) noexcept {
+    switch (type) {
+        case 0x02:  // Reserved HTTP/2 frame types, not HTTP/3 padding.
+        case 0x06:
+        case 0x08:
+        case 0x09:
+        case static_cast<std::uint64_t>(http3_frame_type::cancel_push):
+        case static_cast<std::uint64_t>(http3_frame_type::settings):
+        case static_cast<std::uint64_t>(http3_frame_type::goaway):
+        case static_cast<std::uint64_t>(http3_frame_type::max_push_id):
+            return true;
+        case static_cast<std::uint64_t>(http3_frame_type::push_promise):
+            return receiver == http_connection_role::server;
+        default:
+            return is_priority_update(type);
+    }
+}
+
 [[nodiscard]] std::string_view rcbuf_view(nghttp3_rcbuf* buffer) noexcept {
     const auto value = nghttp3_rcbuf_get_buf(buffer);
     return {reinterpret_cast<const char*>(value.base), value.len};
@@ -625,7 +645,7 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
     const bool accepts_promise = !stream->read_aborted_ && role_ == http_connection_role::client;
     const auto frame_callback = [this, stream, accepts_promise, &input](std::uint64_t type, std::uint64_t length) noexcept {
         observe_frame(stream->id_, type, length);
-        if (!stream->read_aborted_ && is_priority_update(type)) {
+        if (!stream->read_aborted_ && forbidden_on_request_stream(type, role_)) {
             record_protocol_error(NGHTTP3_ERR_H3_FRAME_UNEXPECTED);
         } else if (accepts_promise && type == static_cast<std::uint64_t>(http3_frame_type::push_promise)) {
             if (length == 0) {

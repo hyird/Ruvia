@@ -251,7 +251,7 @@ struct proxy_transfer final {
                 fail(std::move(error).take_failure());
             }
         } catch (const std::system_error& error) {
-            if (!tasks_.stop_requested()) {
+            if (error.code() != std::errc::operation_canceled || !tasks_.stop_requested()) {
                 fail(downstream_failure(error, &state));
             }
         } catch (...) {
@@ -305,8 +305,10 @@ task<void> http_client_request_body_writer::relay_body(http_client_response pin,
         std::optional<std::span<const std::byte>> chunk;
         try {
             chunk = co_await source.read_(std::move(read_operation));
-        } catch (...) {
-            if (downstream_stop.stop_requested() && !operation.stop_token_.stop_requested()) {
+        } catch (const std::system_error& error) {
+            // Only cancellation caused by the stopped output belongs to the
+            // upload. A concurrent source failure still belongs to the reader.
+            if (error.code() == std::errc::operation_canceled && downstream_stop.stop_requested() && !operation.stop_token_.stop_requested()) {
                 upload_output_policy::throw_stopped(state);
             }
             throw;

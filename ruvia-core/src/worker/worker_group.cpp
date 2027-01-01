@@ -298,7 +298,7 @@ const char* worker_group::join_rejection() const noexcept {
             return "cannot join a worker group while notifying one of its members to stop";
         }
         if (detail::join_dependency<detail::worker_dispatcher>::contains(*dispatcher)) {
-            return "cannot join a worker group while posting to one of its members";
+            return "cannot join a worker group from a thread one of its members must wait for";
         }
     }
     // Exception diagnostics can run user code before the join result is published.

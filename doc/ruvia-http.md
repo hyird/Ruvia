@@ -4635,6 +4635,7 @@ nghttp3 在帧层识别的格式错误（伪首部缺失或非法、连接专属
 | `next_event()` | 取出下一个事件；无事件时返回 `std::nullopt`。传输动作事件以 `origin()` 区分须执行的本地命令与已应用的对端通知。 |
 
 - 在收全单向流类型之前收到 FIN 不报错。控制流或 QPACK 流一经识别，关闭即为 `closed_critical_stream`；HTTP 帧在类型、长度或载荷未收全时正常结束则为 `frame_error`（RFC 9114 §§6.2、7.1；RFC 9204 §4.2）。
+- 请求流上收到仅限控制流的帧（如 `GOAWAY`）、保留的 HTTP/2 帧类型或客户端发送的 `PUSH_PROMISE`，识别帧头即报连接错误 `H3_FRAME_UNEXPECTED`，不等待之前的字段节从 QPACK 解阻。未知扩展帧仍可跳过（[RFC 9114 §7.2](https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2)、[勘误 7780](https://www.rfc-editor.org/errata/eid7780)）。
 - 在完整帧边界收到 FIN 时，服务端若未收到请求 `HEADERS`，以 `request_incomplete`（`H3_REQUEST_INCOMPLETE`）复位响应方向；客户端若未收到最终响应头（包括流为空或只有 `1xx`），以 `H3_MESSAGE_ERROR` 复位请求方向。两者都只报告该流的 `RESET_STREAM`，不再要求对端停止发送，其他流可继续。截断帧和非法帧顺序仍属连接错误；完整 `HEADERS` 等待 QPACK 解阻不算缺失头（[RFC 9114 §4.1](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1)、[§4.3.2](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.2)、[§7.2.8](https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.8)）。
 - 同一 SETTINGS 帧内重复已知标识符触发 `H3_SETTINGS_ERROR`，即使两次的整数编码长度不同。两端收到保留标识符 `0x00`、`0x02..0x05` 或非 `0` / `1` 的 `ENABLE_CONNECT_PROTOCOL` 也报 `H3_SETTINGS_ERROR`（[RFC 9114 §11.2.2](https://www.rfc-editor.org/rfc/rfc9114.html#section-11.2.2)、[RFC 9220 §3](https://www.rfc-editor.org/rfc/rfc9220.html#section-3)）。未知设置及 `0x1f * N + 0x21` 探测设置忽略；第二个 SETTINGS 帧触发 `H3_FRAME_UNEXPECTED`，不改变首帧已公布的限制（RFC 9114 §§7.2.4、9）。
 - 客户端收到服务端发起的双向流即报 `stream_creation_error`，即使先到达的是 `RESET_STREAM` 或 `STOP_SENDING` 而非数据（RFC 9114 §6.1、RFC 9000 §3.2）。

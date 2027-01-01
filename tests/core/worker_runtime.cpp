@@ -1298,6 +1298,32 @@ TEST(RuviaDeathTest, worker_runtime_pool_and_group_reject_reentrant_join_without
             EXPECT_THROW(std::rethrow_exception(rejected), std::logic_error);
             EXPECT_TRUE(group.join() == primary && member.state() == state::stopped);
         }
+        // 6. Native join includes TLS teardown after the dispatcher detaches.
+        for (const bool launch : {false, true}) {
+            struct exit_probe final {
+                ruvia::worker_runtime& runtime_;
+                ruvia::worker_group& group_;
+                bool& rejected_;
+
+                ~exit_probe() {
+                    EXPECT_THROW(runtime_.join(), std::logic_error);
+                    EXPECT_THROW((void)group_.join(), std::logic_error);
+                    rejected_ = true;
+                }
+            };
+            ruvia::worker_runtime runtime;
+            ruvia::worker_group group;
+            group.add(runtime);
+            bool rejected = false;
+            ASSERT_TRUE(runtime.worker().post([&runtime, &group, &rejected] {
+                thread_local exit_probe probe{runtime, group, rejected};
+            }).accepted());
+            if (launch) {
+                group.launch();
+            }
+            EXPECT_EQ(group.join(), nullptr);
+            EXPECT_TRUE(rejected);
+        }
         std::_Exit(::testing::Test::HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS);
     };
     ASSERT_EXIT(verify(), ::testing::ExitedWithCode(EXIT_SUCCESS), "");

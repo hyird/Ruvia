@@ -164,6 +164,30 @@ TEST(Ruvia, redis_cancel_after_exclusive_handoff_does_not_send_or_strand_next_co
     });
 }
 
+TEST(Ruvia, redis_cancel_before_shared_flush_skips_unsent_writes_and_keeps_reply_order) {
+    using namespace ruvia;
+    with_live_redis_commands([](redis_client& connected) -> task<void> {
+        const auto key = test::isolated_name("ruvia:unsent");
+        const auto redis = connected.executor();
+        stop_source cancel;
+        const auto stopped = redis.with_options({.stop_token_ = cancel.token()});
+        task_group commands(connected.worker());
+        auto read = [](redis_executor ex, const std::string& name) -> task<void> {
+            EXPECT_FALSE((co_await ex.get(name)).has_value());
+        };
+        // All four commands join the same worker-local batch before its writer runs.
+        commands.spawn(expect_redis_error(stopped.set(key, "head"), backend_error_code::cancelled));
+        commands.spawn(read(redis, key));
+        commands.spawn(expect_redis_error(stopped.set(key, "middle"), backend_error_code::cancelled));
+        commands.spawn([](redis_executor ex) -> task<void> {
+            EXPECT_EQ(co_await ex.ping("after"), "after");
+        }(redis));
+        cancel.request_stop();
+        co_await commands.join();
+        EXPECT_FALSE((co_await redis.get_del(key)).has_value());
+    });
+}
+
 TEST(Ruvia, redis_shared_and_pipelined_binary_payloads_against_live_redis) {
     using namespace ruvia;
     with_live_redis_commands([](redis_client& connected) -> task<void> {

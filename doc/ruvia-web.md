@@ -2329,7 +2329,7 @@ co_return ruvia::response::text(std::move(*body).take_text());
 - **全文转发**：`response.pipe_to(c)` 与 `response.pipe_to(request_stream)` 共用提交、正文消费与结束主链；转发状态、端到端字段、未读正文与 Trailer，移除逐跳与 `Connection` 命名字段。不转发仅限请求的 `Forwarded` 和 `Early-Data`（RFC 7239 §4、RFC 8470 §5.1），`Trailer` 声明只保留可转发的字段名。
 - **转发日期**：保留上游的 `Date`；上游未提供时，以收到最终响应头的时刻补写，替换下游预设的日期，不以开始转发的时刻重新计时（[RFC 9110 §6.6.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-6.6.1)）。
 - **上游字段**：转发 `Allow`、`Vary`、`Accept-Ranges`、`Content-Encoding` 及认证质询时，校验忽略列表空成员，不放宽非空成员语法。`Allow` 和 `WWW-Authenticate` 保留原字段值；质询参数 `=` 两侧的空白只在解析时忽略。保留上游 `Authentication-Info` 头或尾部字段的原值，不转发逐跳的 `Proxy-Authentication-Info`。本地生成字段仍用严格语法，合并 `Vary` 时去除空成员（RFC 9110 §§5.6.1、5.6.3、10.2.1、11.6.1、11.6.3、11.7.3）。
-- **双向代理**：`co_await ruvia::http(c).post("/upload").proxy_to(c)` 在同一 Worker 上并发上传下游剩余正文、按全文转发规则回送上游最终响应。方法、目标和普通字段由构建器指定；除网关管理的 `Via` 和 `Max-Forwards` 外，不自动复制请求头或请求 Trailer，不可同时设置缓冲正文。共享调用方、请求宿主和下游的取消信号与最早期限。上游响应提前结束会停止剩余上传，返回前回收子任务并释放读取通道。提交前失败可另选响应，提交后失败中断下游，不追加错误页。见 [网关示例](../examples/http_client.cpp)。
+- **双向代理**：`co_await ruvia::http(c).post("/upload").proxy_to(c)` 在同一 Worker 上并发上传下游剩余正文、按全文转发规则回送上游最终响应。方法、目标和普通字段由构建器指定；除网关管理的 `Via` 和 `Max-Forwards` 外，不自动复制请求头或请求 Trailer，不可同时设置缓冲正文。共享调用方、请求宿主和下游的取消信号与最早期限。上游响应提前结束会停止剩余上传，但不会把同时发生的正文读取错误当作取消。返回前回收子任务并释放读取通道。提交前失败可另选响应，提交后失败中断下游，不追加错误页。见 [网关示例](../examples/http_client.cpp)。
 - **早期数据**：`proxy_to()` 不假设上游能识别 `Early-Data` 和正确返回 `425`。下游请求的 `transport().early_data()` 为真时，即使方法安全，也在本跳直接回 `425`，不打开上游交换（[RFC 8470 §6.1](https://www.rfc-editor.org/rfc/rfc8470.html#section-6.1)）。
 - **转发次数**：下游方法为 `OPTIONS` 或 `TRACE` 时，`proxy_to()` 以收到的 `Max-Forwards` 为准，覆盖构建器设置。缺席则不发送；正数减一，上限为 `UINT64_MAX`。值为零时本跳回答 `OPTIONS`（204），拒绝自动回显 `TRACE`（403）；字段重复或非法时回答 400。以上本地答复不打开上游交换，成功写出即返回成功。其他方法不改写该字段。代理无正文的请求可显式指定 `{.content_length_ = http_content_length(0)}`，避免按未知长度发起上传（[RFC 9110 §7.6.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.2)、§§9.3.7–8）。
 - **网关标识**：`proxy_to()` 在构建器已有的 `Via` 之后追加本跳，全文 `response.pipe_to()` 在可转发的上游 `Via` 之后追加本跳。使用接收消息时的 HTTP 版本和化名 `ruvia`，例如把 HTTP/2 响应转给 HTTP/1.1 客户端时追加 `Via: 2.0 ruvia`。普通 `send()`、`upload()` 和仅复制正文的 `body().pipe_to()` 不生成该字段（[RFC 9110 §7.6.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.3)）。
@@ -3231,7 +3231,7 @@ int main() {
 #### 连接池共享自动流水线 vs 独占租约与异常淘汰
 
 - **准入顺序**：同一 Worker 的同一连接池中，共享命令和独占租约按等待顺序获得连接。归还连接时跳过已取消或已到期的请求，不必等待取消或定时回调。已有流水线腾出容量时，只接纳排在首个有效独占请求之前的共享命令。
-- **共享自动流水线**：事务外的 `db_executor::query/execute` 与 `redis_executor` 非阻塞单命令走 Worker 本地有界共享自动流水线。流水线组处于 `stalled` 时不再接纳新成员；非当前读者成员取消后由后继读者吸收孤儿响应，全组成员均取消或超时则直接断连。Redis 交付最后一个有效回复后若只剩已取消的尾部请求，也会断连，不等待这些回复。
+- **共享自动流水线**：事务外的 `db_executor::query/execute` 与 `redis_executor` 非阻塞单命令走 Worker 本地有界共享自动流水线。流水线组处于 `stalled` 时不再接纳新成员；全组成员均取消或超时则直接断连。Redis 组装写入批次时跳过已取消或已超时的命令并释放名额。已发出的命令不能撤回，后继读者按序吸收孤儿回复；交付最后一个有效回复后若只剩已取消的尾部请求，则断连而不等待这些回复。
 - **独占槽位与专用连接**：`in_transaction()`、`in_connection()`、`db_stream_result`、池化 `db_pipeline::flush()`、`redis_pipeline`、`redis_transaction`、`in_watched_transaction` 独占常规池槽位；Redis 阻塞命令走独立懒连接 `blocking_pool_size_per_worker_` 池（不受 `command_timeout_` 截断）；`redis_subscription` 使用池外专用连接。
 - **超时/取消/异常立即断连淘汰**：除服务端已完整排空响应、连接回到干净空闲态的应用层命令拒绝（SQL `backend_error_code::command_failed` / 调用方结果形状 `std::invalid_argument`，或 Redis 普通错误回复）外，**任何超时（含 `db_config::transaction_timeout_` 空闲超时）、取消、I/O 错误、协议错误或半途退出，均在归还池槽位前立即关闭并淘汰该物理连接**。`in_transaction()` 回调异常或未提交退出时，仅在连接干净空闲时执行 `ROLLBACK` 回收，否则直接断连淘汰；`in_connection()` 退出时始终关闭该物理连接再归还槽位。
 

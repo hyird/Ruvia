@@ -117,14 +117,26 @@ void http_server_state::require_running() const {
 
 void http_server_state::fail(void* target, const std::exception_ptr& error) noexcept {
     auto& self = *static_cast<http_server_state*>(target);
-    {
-        std::lock_guard lock(self.failure_mutex_);
-        if (!self.failure_) {
-            self.failure_ = error;
-        }
-    }
     self.fatal_count_.fetch_add(1, std::memory_order_relaxed);
-    fail_server_group(self.group_, error);
+    if (self.record_failure(error)) {
+        fail_server_group(self.group_, error);
+    }
+}
+
+bool http_server_state::record_failure(const std::exception_ptr& error) noexcept {
+    std::exception_ptr first;
+    {
+        std::lock_guard lock(failure_mutex_);
+        if (!failure_) {
+            failure_ = error;
+            return true;
+        }
+        first = failure_;
+    }
+    if (!equivalent_failures(first, error)) {
+        report_unhandled_failure("HTTP server", error);
+    }
+    return false;
 }
 
 task<void> http_server_state::prepare_start_owned(std::shared_ptr<http_server_state> self, const http_server_group_state& group, worker_capability_definitions capabilities, http_server_listener_sessions prepared) {
@@ -226,13 +238,7 @@ void http_server_state::begin_close(std::shared_ptr<http_server_group_state> gro
     try {
         auto operation = cleanup(*group);
         ruvia::async_start(std::move(operation), asio::bind_executor(asio_executor(worker_), [self = shared_from_this(), group = std::move(group)](std::exception_ptr failure) noexcept {
-            if (failure) {
-                {
-                    std::lock_guard lock(self->failure_mutex_);
-                    if (!self->failure_) {
-                        self->failure_ = failure;
-                    }
-                }
+            if (failure && self->record_failure(failure)) {
                 group->record_failure(failure);
             }
             self->finish_closed();
@@ -255,8 +261,11 @@ task<void> http_server_state::cleanup([[maybe_unused]] http_server_group_state& 
     try {
         co_await capabilities_.stop();
     } catch (...) {
+        auto teardown = std::current_exception();
         if (!failure) {
-            failure = std::current_exception();
+            failure = std::move(teardown);
+        } else if (!equivalent_failures(failure, teardown)) {
+            report_unhandled_failure("HTTP server capability teardown", std::move(teardown));
         }
     }
     capabilities_.release_retained_io();

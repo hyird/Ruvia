@@ -137,6 +137,7 @@ private:
     void require_open() const;
     void require_running() const;
     static void fail(void* target, const std::exception_ptr& error) noexcept;
+    [[nodiscard]] bool record_failure(const std::exception_ptr& error) noexcept;
     [[nodiscard]] static task<void> prepare_start_owned(std::shared_ptr<http_server_state> self, const http_server_group_state& group, worker_capability_definitions capabilities, http_server_listener_sessions prepared);
     [[nodiscard]] static task<void> close_on_loop_stop(std::weak_ptr<http_server_state> owner);
     void finish_closed() noexcept;

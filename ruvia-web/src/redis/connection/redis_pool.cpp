@@ -22,7 +22,6 @@
 #include "redis/command/redis_codec.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/detail/worker_io_timer.h"
-#include "ruvia/http_io_buffer.h"
 #include "ruvia/pool_lease.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/worker_signal.h"
@@ -67,10 +66,8 @@ struct redis_pool::shared_slot_group final {
     std::array<shared_member*, redis_pool::pipeline_depth> records_{};
     std::size_t head_{0};
     std::size_t pending_{0};
-    std::size_t staged_count_{0};
     std::size_t sent_{0};
     std::size_t live_members_{0};
-    std::string staging_buffer_{};
     std::exception_ptr failure_{};
     worker_signal state_changed_;
     worker_signal writer_idle_;
@@ -114,7 +111,8 @@ void redis_pool::shared_member::cancel_active() noexcept {
 
 void redis_pool::shared_member::arm_command_timer() {
     timer_.cancel();
-    if (const auto deadline_point = operation_timeout_.constrained_by(pool_.command_timeout_).deadline()) {
+    operation_timeout_ = operation_timeout_.constrained_by(pool_.command_timeout_);
+    if (const auto deadline_point = operation_timeout_.deadline()) {
         if (*deadline_point <= std::chrono::steady_clock::now()) {
             pool_.abandon_shared_member(*this, client_abort_reason::timeout);
             settle(shared_event::command_timed_out);
@@ -326,15 +324,8 @@ void redis_pool::join_shared_slot(shared_member& member, std::optional<pool_leas
     const auto slot = member.slot_;
     auto& group = *shared_groups_[slot];
     const auto idx = (group.head_ + group.pending_) % pipeline_depth;
-    if (auto* const owned = std::get_if<std::string>(&member.wire_); owned != nullptr && group.staging_buffer_.empty()) {
-        group.staging_buffer_.swap(*owned);
-    } else {
-        group.staging_buffer_.append(command_wire_view(member.wire_));
-    }
-    member.wire_.emplace<borrowed_text>();
     group.records_[idx] = &member;
     ++group.pending_;
-    ++group.staged_count_;
     ++group.live_members_;
     member.record_index_ = idx;
     member.phase_ = shared_phase::in_flight;
@@ -351,12 +342,10 @@ void redis_pool::join_shared_slot(shared_member& member, std::optional<pool_leas
         } catch (...) {
             group.records_[idx] = nullptr;
             group.pending_ = 0;
-            group.staged_count_ = 0;
             group.live_members_ = 0;
             group.connecting_ = false;
             group.write_scheduled_ = false;
             admission_.load_.remove(slot);
-            http_clear_string_retaining_small(group.staging_buffer_, 0);
             member.phase_ = shared_phase::admitting;
             group.lease_.reset();
             throw;
@@ -374,25 +363,21 @@ void redis_pool::join_shared_slot(shared_member& member, std::optional<pool_leas
     }
 
     sync_shared_slot_load(slot);
-    const auto schedule_flush = [&]() noexcept {
-        if (!group.closing_ && !group.writing_ && !group.write_scheduled_ && group.staged_count_ != 0) {
-            group.write_scheduled_ = true;
-            try {
-                io_tasks_.spawn(flush_shared_writes(slot, shared_write_start::scheduled));
-            } catch (...) {
-                group.write_scheduled_ = false;
-                fail_shared_group(slot, std::current_exception());
-            }
-        }
-    };
     try {
         member.arm_command_timer();
     } catch (...) {
         abandon_shared_member(member, client_abort_reason::cancelled);
-        schedule_flush();
         throw;
     }
-    schedule_flush();
+    if (!group.closing_ && !group.writing_ && !group.write_scheduled_ && group.pending_ != group.sent_) {
+        group.write_scheduled_ = true;
+        try {
+            io_tasks_.spawn(flush_shared_writes(slot, shared_write_start::scheduled));
+        } catch (...) {
+            group.write_scheduled_ = false;
+            fail_shared_group(slot, std::current_exception());
+        }
+    }
 }
 
 void redis_pool::abandon_shared_member(shared_member& member, client_abort_reason abort_if_empty) noexcept {
@@ -402,9 +387,23 @@ void redis_pool::abandon_shared_member(shared_member& member, client_abort_reaso
     }
     auto& group = *shared_groups_[member.slot_];
     if (group.records_[member.record_index_] == &member) {
-        group.records_[member.record_index_] = nullptr;
-        if (member.record_index_ == group.head_ && connections_[member.slot_]->reply_in_progress()) {
-            connections_[member.slot_]->detach_direct_sink();
+        const auto offset = (member.record_index_ + pipeline_depth - group.head_) % pipeline_depth;
+        const bool frees_capacity = offset >= group.sent_ && group.pending_ == pipeline_depth;
+        if (offset < group.sent_) {
+            // Only a command already handed to the transport leaves an orphan reply.
+            group.records_[member.record_index_] = nullptr;
+            if (offset == 0 && connections_[member.slot_]->reply_in_progress()) {
+                connections_[member.slot_]->detach_direct_sink();
+            }
+        } else {
+            --group.pending_;
+            for (auto i = offset; i < group.pending_; ++i) {
+                const auto index = (group.head_ + i) % pipeline_depth;
+                auto* next = group.records_[(index + 1) % pipeline_depth];
+                group.records_[index] = next;
+                next->record_index_ = index;
+            }
+            group.records_[(group.head_ + group.pending_) % pipeline_depth] = nullptr;
         }
         if (group.live_members_ != 0 && --group.live_members_ == 0) {
             group.closing_ = true;
@@ -412,6 +411,10 @@ void redis_pool::abandon_shared_member(shared_member& member, client_abort_reaso
             group.state_changed_.notify();
         }
         sync_shared_slot_load(member.slot_);
+        // Removing an unsent command can admit a waiter before any reply arrives.
+        if (frees_capacity && group.joinable()) {
+            admission_.dispatch();
+        }
     }
     member.phase_ = shared_phase::settled;
 }
@@ -445,26 +448,45 @@ task<void> redis_pool::flush_shared_writes(std::size_t slot, shared_write_start 
         // Only the scheduled writer may clear its reservation.
         group.write_scheduled_ = false;
     }
-    if (!group.closing_ && !slots_.closing() && !group.writing_ && group.staged_count_ != 0) {
+    if (!group.closing_ && !slots_.closing() && !group.writing_ && group.pending_ != group.sent_) {
         auto& connection = *connections_[slot];
         group.writing_ = true;
         try {
             do {
                 auto& write_buffer = connection.write_buffer();
-                // The transport borrows the sent batch until completion. New
-                // commands stage in the buffer just returned by the connection.
-                write_buffer.swap(group.staging_buffer_);
-                http_clear_string_retaining_small(group.staging_buffer_, redis_retained_write_buffer_bytes);
-                group.sent_ += std::exchange(group.staged_count_, 0);
-                group.state_changed_.notify();
-
                 const redis_connection::request_buffer_guard release(write_buffer, redis_request_content::ordinary);
+                write_buffer.clear();
+                // Keep each wire with its caller until the writer's turn. Stop
+                // callbacks and timers can still be queued behind this writer.
+                while (group.sent_ != group.pending_) {
+                    auto& member = *group.records_[(group.head_ + group.sent_) % pipeline_depth];
+                    if (member.stopped()) {
+                        member.cancel_active();
+                        continue;
+                    }
+                    if (member.operation_timeout_.expired()) {
+                        abandon_shared_member(member, client_abort_reason::timeout);
+                        member.settle(shared_event::command_timed_out);
+                        continue;
+                    }
+                    if (auto* owned = std::get_if<std::string>(&member.wire_); owned && write_buffer.empty()) {
+                        write_buffer = std::move(*owned);
+                    } else {
+                        write_buffer.append(command_wire_view(member.wire_));
+                    }
+                    member.wire_.emplace<borrowed_text>();
+                    ++group.sent_;
+                }
+                if (write_buffer.empty()) {
+                    break;
+                }
+                group.state_changed_.notify();
                 const auto written = co_await connection.start_transport_write(operation_deadline(command_timeout_));
                 if (group.closing_ || slots_.closing()) {
                     break;
                 }
                 connection.finish_transport_write(written);
-            } while (group.staged_count_ != 0);
+            } while (group.pending_ != group.sent_);
         } catch (...) {
             if (!group.closing_ && !slots_.closing()) {
                 fail_shared_group(slot, std::current_exception());
@@ -500,7 +522,7 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
             group.writer_idle_.notify();
         }
 
-        if (!group.closing_ && !slots_.closing() && group.staged_count_ != 0 && !group.writing_) {
+        if (!group.closing_ && !slots_.closing() && group.pending_ != group.sent_ && !group.writing_) {
             co_await flush_shared_writes(slot, shared_write_start::immediate);
         }
 
@@ -512,7 +534,7 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
                 }
             }
             if (group.sent_ == 0) {
-                if (!group.writing_ && !group.write_scheduled_ && group.staged_count_ != 0) {
+                if (!group.writing_ && !group.write_scheduled_) {
                     co_await flush_shared_writes(slot, shared_write_start::immediate);
                     continue;
                 }
@@ -589,13 +611,11 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
     group.records_.fill(nullptr);
     group.head_ = 0;
     group.pending_ = 0;
-    group.staged_count_ = 0;
     group.sent_ = 0;
     group.live_members_ = 0;
     group.failure_ = nullptr;
     group.connecting_ = false;
     group.closing_ = false;
-    http_clear_string_retaining_small(group.staging_buffer_, redis_retained_write_buffer_bytes);
 }
 
 task<void> redis_pool::execute_shared_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, stop_token stop_token_value, retained_io_token retained_io) {
