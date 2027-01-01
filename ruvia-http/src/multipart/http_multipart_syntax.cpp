@@ -243,8 +243,7 @@ struct fragment_number final {
     message_parameter::cursor significant_{};
     std::size_t digits_{0};
 
-    [[nodiscard]] bool parse(const message_parameter& parameter) noexcept {
-        auto input = parameter.begin_value();
+    [[nodiscard]] bool parse(message_parameter::cursor input) noexcept {
         for (;;) {
             const auto start = input;
             const int ch = input.next();
@@ -280,6 +279,22 @@ struct fragment_number final {
     }
 };
 
+// Only the final fragment must include total. A single part does not
+// establish whether another fragment will follow.
+[[nodiscard]] bool valid_fragment_numbers(message_parameter::cursor number, message_parameter::cursor total) noexcept {
+    fragment_number position, count;
+    return position.parse(number) && (total.rest_.empty() || (count.parse(total) && !position.exceeds(count)));
+}
+
+// A validated HTTP parameter has one section with quoted-pairs but no
+// MIME continuations or percent decoding (RFC 9110 §5.6.4).
+[[nodiscard]] message_parameter::section http_parameter_section(std::string_view value) noexcept {
+    if (value.starts_with('"')) {
+        value = value.substr(1, value.size() - 2);
+    }
+    return {value.data(), value.size(), false};
+}
+
 [[nodiscard]] bool valid_message_parameters(std::string_view input, bool partial) noexcept {
     message_parameter required, number, total;
     const bool valid = http_visit_mime_parameters(input, [&](std::string_view key, std::string_view& remaining) noexcept {
@@ -301,10 +316,7 @@ struct fragment_number final {
     if (!partial) {
         return true;
     }
-    // Only the final fragment must include total. A single part does not
-    // establish whether another fragment will follow.
-    fragment_number position, count;
-    return number.complete() && position.parse(number) && (total.seen_ == 0 || (total.complete() && count.parse(total) && !position.exceeds(count)));
+    return !number.has_gap() && !total.has_gap() && valid_fragment_numbers(number.begin_value(), total.begin_value());
 }
 
 [[nodiscard]] bool valid_parameter_media_type(message_parameter::cursor input, std::string_view key) noexcept {
@@ -405,6 +417,12 @@ struct fragment_number final {
 
 }  // namespace
 
+bool valid_http_fragment_numbers(std::string_view number, std::string_view total) noexcept {
+    const auto position = http_parameter_section(number);
+    const auto count = http_parameter_section(total);
+    return valid_fragment_numbers({std::span(&position, 1)}, {std::span(&count, total.empty() ? 0U : 1U)});
+}
+
 // RFC 1847 §§2.1–2.2, RFC 2387 §3.1 (erratum 5578) and RFC 6522 §3.
 multipart_requirements::multipart_requirements(std::string_view subtype) noexcept
     :
@@ -430,7 +448,7 @@ std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string
             boundary = consume_multipart_boundary(remaining);
             return boundary.has_value();
         }
-        auto value = consume_http_parameter_value(remaining);
+        const auto value = consume_http_parameter_value(remaining);
         if (value.empty()) {
             return false;
         }
@@ -438,12 +456,7 @@ std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string
         if (!media_type && !(required.micalg_ && http_ascii_equals_ignore_case(key, "micalg"))) {
             return true;
         }
-        if (value.starts_with('"')) {
-            value = value.substr(1, value.size() - 2);
-        }
-        // A validated HTTP value is a single section with quoted-pairs
-        // but no percent decoding (RFC 9110 §5.6.4).
-        const message_parameter::section section{value.data(), value.size(), false};
+        const auto section = http_parameter_section(value);
         const message_parameter::cursor cursor{std::span(&section, 1)};
         if (media_type) {
             return valid_parameter_media_type(cursor, std::exchange(required.media_type_key_, {}));

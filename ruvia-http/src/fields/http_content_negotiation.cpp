@@ -992,7 +992,23 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
         return boundary && (enclosing_boundary.empty() || !boundary->value().starts_with(enclosing_boundary));
     }
     http_media_type_parameters::storage_type storage;
-    return http_media_type_parameters{&storage}.parse(suffix, parts, accept ? parameter_role::generated_range : parameter_role::media_type);
+    http_media_type_parameters parameters{&storage};
+    if (!parameters.parse(suffix, parts, accept ? parameter_role::generated_range : parameter_role::media_type)) {
+        return false;
+    }
+    if (use != http_media_type_use::content_type || !http_ascii_equals_ignore_case(parts.type_, "message")) {
+        return true;
+    }
+    const bool partial = http_ascii_equals_ignore_case(parts.subtype_, "partial");
+    if (!partial && !http_ascii_equals_ignore_case(parts.subtype_, "external-body")) {
+        return true;
+    }
+    const auto value_for = [&parameters](std::string_view name) noexcept {
+        auto link = parameters.heads_[parameters.bucket(name)];
+        return parameters.next_value(name, link);
+    };
+    const auto required = value_for(partial ? "id" : "access-type");
+    return !required.empty() && required != "\"\"" && (!partial || valid_http_fragment_numbers(value_for("number"), value_for("total")));
 }
 
 // RFC 10008 §3: the SF item contains only the media range; its

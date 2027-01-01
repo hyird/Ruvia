@@ -1202,6 +1202,18 @@ TEST(Ruvia, http_token68_distinguishes_data_and_padding) {
     }
 }
 
+TEST(Ruvia, message_content_types_require_parameters_only_for_representations) {
+    for (const auto value : {"message/partial;id=x;number=1", R"(Message/Partial; TOTAL="012"; ID="a@b"; Number="1\2")", "message/partial;id=x;number=18446744073709551616;total=18446744073709551617", "message/external-body;Access-Type=local-file;name=x"}) {
+        EXPECT_TRUE(is_valid_http_content_type_field_value(value)) << value;
+    }
+    for (const auto value : {"message/partial;number=1", "message/partial;id=x", "message/partial;id=\"\";number=1", "message/partial;id=x;number=0", "message/partial;id=x;number=1;total=\"\"", "message/partial;id=x;number=18446744073709551617;total=18446744073709551616", "message/external-body", "message/external-body;access-type=\"\""}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("Content-Type", value)) << value;
+        EXPECT_FALSE(is_valid_http_response_field("Content-Type", value)) << value;
+    }
+    EXPECT_TRUE(is_valid_http_request_application_field("Accept", "message/partial, message/external-body"));
+    EXPECT_TRUE(is_valid_http_response_field("Accept-Patch", "message/partial, message/external-body"));
+}
+
 TEST(Ruvia, multipart_content_types_require_a_boundary_but_capability_lists_do_not) {
     for (const auto value : {"multipart/mixed", "MULTIPART/related; type=\"text/html\"", "multipart/form-data; boundary=wrong!", "multipart/x-custom; boundary=a; BOUNDARY=b", R"(multipart/mixed; boundary="bad ")"}) {
         SCOPED_TRACE(value);
