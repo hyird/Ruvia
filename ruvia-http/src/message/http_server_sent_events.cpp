@@ -36,6 +36,7 @@ struct sse_field_size final {
     std::size_t lines_;
     std::size_t content_bytes_;
     std::size_t first_break_{std::string_view::npos};
+    std::size_t comment_spaces_{0};
 };
 
 struct sse_prefix final {
@@ -84,6 +85,9 @@ sse_field_size validate_sse_field(std::string_view value, sse_field field) {
         if (line.non_ascii_ && !is_valid_utf8(rest.substr(0, line.size_))) {
             throw std::invalid_argument("SSE fields must be valid UTF-8");
         }
+        if (field == sse_field::comment && line.size_ != 0) {
+            ++size.comment_spaces_;
+        }
         index += line.size_;
         if (index == value.size()) {
             break;
@@ -103,6 +107,21 @@ sse_field_size validate_sse_field(std::string_view value, sse_field field) {
         index += separator;
     }
     return size;
+}
+
+// Each data line adds "data: " and LF. Comments add ':' and LF, with a
+// space only on nonempty lines. Both frames end with a blank line.
+void reserve_sse_frame(std::string& output, const sse_field_size& size, std::size_t line_overhead, std::size_t fixed_bytes) {
+    const auto room = output.max_size() - output.size();
+    if (fixed_bytes > room || size.content_bytes_ > room - fixed_bytes || size.lines_ > (room - fixed_bytes - size.content_bytes_) / line_overhead) {
+        throw std::length_error("SSE frame exceeds string capacity");
+    }
+    const auto required = output.size() + fixed_bytes + size.content_bytes_ + size.lines_ * line_overhead;
+    if (output.empty()) {
+        output.reserve(required);
+    } else {
+        detail::reserve_geometric(output, required);
+    }
 }
 
 void append_sse_lines(const detail::http_append_text_source& data, const sse_field_size& size, sse_field field, std::string& frame) {
@@ -497,44 +516,23 @@ void append_sse_message(std::string& output, const sse_message& message) {
         total_size += bytes;
     };
     if (!message.event_.empty()) {
-        add_size(7U);
+        add_size(8U);  // "event: " and LF
         add_size(message.event_.size());
-        add_size(1U);
     }
     if (message.id_.has_value()) {
-        add_size(3U);
-        if (!message.id_->empty()) {
-            add_size(1U);
-            add_size(message.id_->size());
-        }
-        add_size(1U);
+        add_size(message.id_->empty() ? 4U : 5U);
+        add_size(message.id_->size());
     }
     if (message.retry_.has_value()) {
         retry_digits = format_decimal(retry_buffer, static_cast<std::uint64_t>(message.retry_->count()));
-        add_size(7U);
-        add_size(retry_digits.size());
-        add_size(1U);
-    }
-    if (message.data_.has_value()) {
-        add_size(data_size.content_bytes_);
-        if (data_size.lines_ > (output.max_size() - total_size) / 7U) {
-            throw std::length_error("SSE frame exceeds string capacity");
-        }
-        total_size += data_size.lines_ * 7U;
-    }
-    if (total_size > output.max_size() - output.size()) {
-        throw std::length_error("SSE frame exceeds string capacity");
+        add_size(8U + retry_digits.size());
     }
 
     const detail::http_append_text_source event(message.event_.view(), output);
     const detail::http_append_text_source id(message.id_ ? message.id_->view() : std::string_view{}, output);
     const detail::http_append_text_source data(message.data_ ? message.data_->view() : std::string_view{}, output);
     const auto original_size = output.size();
-    if (original_size == 0) {
-        output.reserve(total_size);
-    } else {
-        detail::reserve_geometric(output, original_size + total_size);
-    }
+    reserve_sse_frame(output, data_size, 7U, total_size);
     try {
         if (!message.event_.empty()) {
             output.append("event: ");
@@ -573,27 +571,9 @@ std::string format_sse_message(const sse_message& message) {
 void append_sse_comment(std::string& output, borrowed_text comment) {
     const auto view = comment.view();
     const auto comment_size = validate_sse_field(view, sse_field::comment);
-    std::size_t total_size = 1U;  // trailing blank line
-    if (comment_size.content_bytes_ > output.max_size() - total_size) {
-        throw std::length_error("SSE comment exceeds string capacity");
-    }
-    total_size += comment_size.content_bytes_;
-    // Each line contributes ": " (or ":" for empty comment) + "\n" (at most 3 bytes).
-    if (comment_size.lines_ > (output.max_size() - total_size) / 3U) {
-        throw std::length_error("SSE comment exceeds string capacity");
-    }
-    total_size += comment_size.lines_ * 3U;
-    if (total_size > output.max_size() - output.size()) {
-        throw std::length_error("SSE comment exceeds string capacity");
-    }
-
     const detail::http_append_text_source source(view, output);
     const auto original_size = output.size();
-    if (original_size == 0) {
-        output.reserve(total_size);
-    } else {
-        detail::reserve_geometric(output, original_size + total_size);
-    }
+    reserve_sse_frame(output, comment_size, 2U, 1U + comment_size.comment_spaces_);
     try {
         append_sse_lines(source, comment_size, sse_field::comment, output);
         output.push_back('\n');
