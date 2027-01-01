@@ -366,6 +366,10 @@ TEST(RuviaHttpPublicApi, targeted_cache_control_rfc9213_selection_and_limits) {
     const auto qualified = ruvia::parse_targeted_cache_control(R"(private="Set-Cookie", no-cache="ETag, X-Refresh")");
     ASSERT_TRUE(qualified);
     EXPECT_TRUE(qualified->has_private_field("Set-Cookie") && qualified->has_no_cache_field("ETag") && qualified->has_no_cache_field("X-Refresh"));
+    const std::array split{http_header_view{"CDN-Cache-Control", "private=\"Set-Cookie"}, http_header_view{"cdn-cache-control", "X-Private\", max-age=30"}};
+    const auto combined = ruvia::parse_targeted_cache_control(split);
+    ASSERT_TRUE(combined);
+    EXPECT_TRUE(combined->has_private_field("Set-Cookie") && combined->has_private_field("X-Private") && combined->max_age() == 30U);
     const auto tokens = ruvia::parse_targeted_cache_control("max-age=30, private=Set-Cookie, no-cache=ETag");
     ASSERT_TRUE(tokens);
     EXPECT_TRUE(tokens->max_age() == 30U && !tokens->is_private() && !tokens->no_cache());

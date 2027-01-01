@@ -946,6 +946,14 @@ TEST(Ruvia, generated_priority_and_digest_preferences_check_dictionary_member_ty
     }
 }
 
+TEST(Ruvia, generated_structured_numbers_use_canonical_decimal_notation) {
+    for (const auto value : {"u=-0", "u=07", "x=-0.0", "x=01.2", "x=(1.00)", "i;p=1.20", "x=-0.010"}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("Priority", value)) << value;
+        EXPECT_FALSE(is_valid_http_response_field("Priority", value)) << value;
+    }
+    EXPECT_TRUE(is_valid_http_response_field("Priority", "u=0, x=(0.0 -0.001 -1.0 999999999999.999);p=-999999999999999"));
+}
+
 TEST(Ruvia, generated_structured_keys_are_unique_per_dictionary_and_parameter_scope) {
     for (const auto value : {"u=2, i, u=6", "x, x=?0", "x;tag=1;flag;tag=2", "x=(a;p=1;p=2)", "x=(a;p b;p);p;p=2"}) {
         EXPECT_FALSE(is_valid_http_request_application_field("Priority", value)) << value;

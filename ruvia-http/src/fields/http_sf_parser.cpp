@@ -3,9 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <string>
 #include <string_view>
-#include <utility>
 
 #include "fields/http_field_text.h"
 #include "ruvia/binary_text_encoding.h"
@@ -228,73 +226,36 @@ bool http_sf_parser::item(http_sf_value& value, bool retain_text) {
 }
 
 bool http_sf_parser::parse_string(http_sf_value& value, bool retain_text) {
-    if (empty()) {
-        return false;
-    }
-    if (!retain_text) {
-        while (!empty()) {
-            const auto ch = static_cast<unsigned char>(peek());
-            advance();
+    value = {};
+    value.kind_ = http_sf_value::kind_type::string;
+    while (!empty()) {
+        for (std::size_t i = 0; i < remaining_.size(); ++i) {
+            const auto ch = static_cast<unsigned char>(remaining_[i]);
             if (ch == '"') {
-                value = {};
-                value.kind_ = http_sf_value::kind_type::string;
+                if (retain_text) {
+                    if (value.owned_.empty()) {
+                        value.borrowed_ = remaining_.substr(0, i);
+                    } else {
+                        value.owned_.append(remaining_.substr(0, i));
+                    }
+                }
+                advance_contiguous(i + 1);
                 return true;
             }
             if (ch == '\\') {
-                if (empty() || (peek() != '\\' && peek() != '"')) {
+                // A field-line boundary inserts ", ", never a valid escape.
+                if (++i == remaining_.size() || (remaining_[i] != '\\' && remaining_[i] != '"')) {
                     return false;
                 }
-                advance();
+                value.has_escapes_ = true;
             } else if (ch < 0x20 || ch > 0x7e) {
                 return false;
             }
         }
-        return false;
-    }
-    const char* chunk = remaining_.data();
-    std::size_t length = 0;
-    std::optional<std::string> fragmented;
-    bool has_escapes = false;
-    const auto advance_text = [&] {
-        const bool boundary = remaining_.size() == 1;
-        ++length;
-        advance();
-        if (boundary && !empty()) {
-            if (!fragmented) {
-                fragmented.emplace();
-            }
-            fragmented->append(chunk, length);
-            chunk = remaining_.data();
-            length = 0;
-        }
-    };
-    while (!empty()) {
-        const auto ch = static_cast<unsigned char>(peek());
-        if (ch == '"') {
-            http_sf_value candidate;
-            candidate.kind_ = http_sf_value::kind_type::string;
-            candidate.has_escapes_ = has_escapes;
-            if (fragmented) {
-                fragmented->append(chunk, length);
-                candidate.owned_ = std::move(*fragmented);
-            } else {
-                candidate.borrowed_ = {chunk, length};
-            }
-            advance();
-            value = std::move(candidate);
-            return true;
-        }
-        if (ch == '\\') {
-            advance_text();
-            if (empty() || (peek() != '\\' && peek() != '"')) {
-                return false;
-            }
-            has_escapes = true;
-            advance_text();
-        } else if (ch < 0x20 || ch > 0x7e) {
-            return false;
-        } else {
-            advance_text();
+        const auto chunk = remaining_;
+        advance_contiguous(chunk.size());
+        if (retain_text && !empty()) {
+            value.owned_.append(chunk);
         }
     }
     return false;
@@ -336,35 +297,41 @@ bool http_sf_parser::parse_byte_sequence() noexcept {
 
 bool http_sf_parser::parse_number_or_date(http_sf_value& value, bool is_date) noexcept {
     const bool negative = consume('-');
+    // A combined field's synthetic comma cannot be part of a number.
     std::size_t digits = 0;
     std::int64_t number = 0;
-    while (!empty() && peek() >= '0' && peek() <= '9') {
-        if (++digits > 15) {
+    while (digits < remaining_.size() && remaining_[digits] >= '0' && remaining_[digits] <= '9') {
+        if (digits == 15) {
             return false;
         }
-        number = number * 10 + (peek() - '0');
-        advance();
+        number = number * 10 + (remaining_[digits++] - '0');
     }
-    if (digits == 0) {
+    const bool generating = mode_ != mode::recipient;
+    if (digits == 0 || (generating && digits > 1 && remaining_.front() == '0')) {
         return false;
     }
+    advance_contiguous(digits);
     if (consume('.')) {
         if (is_date || digits > 12) {
             return false;
         }
-        std::size_t fraction_digits = 0;
-        while (!empty() && peek() >= '0' && peek() <= '9') {
-            if (++fraction_digits > 3) {
+        std::size_t fraction = 0;
+        while (fraction < remaining_.size() && remaining_[fraction] >= '0' && remaining_[fraction] <= '9') {
+            if (++fraction > 3) {
                 return false;
             }
-            advance();
         }
-        if (fraction_digits == 0) {
+        // RFC 9651 §4.1.5: a zero fraction is ".0"; otherwise end on a significant digit.
+        if (fraction == 0 || (generating && remaining_[fraction - 1] == '0' && (fraction > 1 || (negative && number == 0)))) {
             return false;
         }
+        advance_contiguous(fraction);
         value = {};
         value.kind_ = http_sf_value::kind_type::decimal;
         return true;
+    }
+    if (generating && negative && number == 0) {
+        return false;
     }
     value = {};
     if (!is_date) {
