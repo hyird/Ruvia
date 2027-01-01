@@ -114,7 +114,6 @@ struct media_candidates final {
     std::array<media_offer*, offer_batch_size> offers_;
     std::size_t size_{0};
 
-    bool fragmented_{false};
     bool more_{false};
 
     [[nodiscard]] bool constrain(std::string_view name, std::string_view value, bool open = false) noexcept;
@@ -149,7 +148,6 @@ struct http_media_type_parameters final {
     std::size_t first_{0};
     std::size_t size_{0};
     std::optional<int> quality_{};
-    bool repeated_{false};
     std::array<std::uint8_t, 32> heads_{};
 
     [[nodiscard]] std::size_t bucket(std::string_view name) const noexcept {
@@ -216,9 +214,8 @@ struct http_media_type_parameters final {
                 return true;
             }
             const auto parameter_value = consume_http_parameter_value(remaining);
-            if (candidates && candidates->fragmented_) {
-                // The next field need not share the lifetime of this one.
-                // Check duplicate names by offer slot rather than borrowed text.
+            if (candidates) {
+                // Track constraints by offer slot, never by borrowing range text.
                 ++size_;
                 if (!parameter_value.empty()) {
                     return candidates->constrain(name, parameter_value);
@@ -236,24 +233,26 @@ struct http_media_type_parameters final {
             }
             auto& head = heads_[bucket(name)];
             auto link = head;
-            if (!next_value(name, link).empty()) {
-                if (!http_media_parameter_can_repeat(name, parts)) {
-                    return false;
-                }
-                repeated_ = true;
+            if (!next_value(name, link).empty() && !http_media_parameter_can_repeat(name, parts)) {
+                return false;
             }
             storage_->values_[index] = {name.data(), name.size() + 1 + parameter_value.size()};
             storage_->previous_[index] = head;
             head = static_cast<std::uint8_t>(index + 1);
             ++size_;
-            return !candidates || candidates->constrain(name, parameter_value);
+            return true;
         };
         return consume_http_parameters(suffix, read_parameter, field_role);
     }
 
-    [[nodiscard]] bool contains(std::string_view name, std::string_view value, const http_media_type_parts& parts) const noexcept {
-        auto link = heads_[bucket(name)];
-        auto parameter_value = next_value(name, link);
+    [[nodiscard]] bool contains(std::string_view name, std::string_view value, const http_media_type_parts& parts, std::uint64_t slots) const noexcept {
+        const auto take_value = [&]() noexcept {
+            const auto index = first_ + static_cast<std::size_t>(std::countr_zero(slots));
+            slots &= slots - 1;
+            const auto& pair = storage_->values_[index];
+            return std::string_view(pair.data_, pair.size_).substr(name.size() + 1);
+        };
+        auto parameter_value = slots == 0 ? std::string_view{} : take_value();
         const bool charset = http_ascii_equals_ignore_case(name, "charset");
         if (parts.equals("text", "plain")) {
             // RFC 3676 §4: only Flowed opts out of Fixed, and only Yes
@@ -289,9 +288,8 @@ struct http_media_type_parameters final {
             const auto mib = http_media_charset_mib(value);
             return mib != 0 && mib == http_media_charset_mib(parameter_value);
         }
-        while (repeated_ && link != 0) {
-            const auto other = next_value(name, link);
-            if (!other.empty() && http_media_parameter_value_equals(other, value, ascii_case_insensitive)) {
+        while (slots != 0) {
+            if (http_media_parameter_value_equals(take_value(), value, ascii_case_insensitive)) {
                 return true;
             }
         }
@@ -649,7 +647,8 @@ struct media_offer final {
     http_partial_media_match partial_{};
 
     [[nodiscard]] bool match_fragment(std::string_view& input) noexcept;
-    [[nodiscard]] bool constrain_fragment(std::string_view name, std::string_view value, bool open) noexcept;
+    [[nodiscard]] bool constrain(std::string_view name, std::string_view value, bool open) noexcept;
+    static constexpr unsigned implicit_format = 2;
 };
 
 // Compare directly against quoted offer values. A split always inserts a
@@ -722,15 +721,15 @@ bool media_offer::match_fragment(std::string_view& input) noexcept {
     return true;
 }
 
-bool media_offer::constrain_fragment(std::string_view name, std::string_view value, bool open) noexcept {
+bool media_offer::constrain(std::string_view name, std::string_view value, bool open) noexcept {
     auto& state = partial_;
     const auto slots = parameters_.matching_slots(name);
     if (slots == 0) {
-        if (open || !parameters_.contains(name, value, parts_)) {
+        if (open || !parameters_.contains(name, value, parts_, slots)) {
             return false;
         }
         // Only charset, format and delsp can match without an explicit slot.
-        const auto bit = http_ascii_equals_ignore_case(name, "charset") ? 1U : http_ascii_equals_ignore_case(name, "format") ? 2U
+        const auto bit = http_ascii_equals_ignore_case(name, "charset") ? 1U : http_ascii_equals_ignore_case(name, "format") ? implicit_format
                                                                                                                              : 4U;
         if ((state.defaults_ & bit) != 0) {
             return false;
@@ -743,7 +742,7 @@ bool media_offer::constrain_fragment(std::string_view name, std::string_view val
     }
     state.seen_ |= slots;
     if (!open) {
-        return parameters_.contains(name, value, parts_);
+        return parameters_.contains(name, value, parts_, slots);
     }
     if (parts_.equals("text", "plain") && (http_ascii_equals_ignore_case(name, "format") || http_ascii_equals_ignore_case(name, "delsp"))) {
         return false;
@@ -758,7 +757,7 @@ bool media_candidates::constrain(std::string_view name, std::string_view value, 
     std::size_t kept = 0;
     for (std::size_t i = 0; i < size_; ++i) {
         auto* offer = offers_[i];
-        if (fragmented_ ? offer->constrain_fragment(name, value, open) : offer->parameters_.contains(name, value, offer->parts_)) {
+        if (offer->constrain(name, value, open)) {
             offers_[kept++] = offer;
         }
     }
@@ -789,12 +788,10 @@ void media_candidates::resume(std::span<media_offer> offers, std::string_view it
 }
 
 void http_accumulate_media_type_acceptance(std::string_view accept, std::span<media_offer> offers, bool& quoted) noexcept {
-    http_media_type_parameters::storage_type storage;
     visit_http_list_line(accept, quoted, [&](std::string_view item, bool continued) noexcept {
         http_media_type_parts range;
-        http_media_type_parameters parameters{&storage};
+        http_media_type_parameters parameters;
         media_candidates candidates;
-        candidates.fragmented_ = continued || quoted;
         candidates.more_ = quoted;
         int specificity = -1;
         std::string_view suffix;
@@ -817,11 +814,6 @@ void http_accumulate_media_type_acceptance(std::string_view accept, std::span<me
         } else {
             const auto split = split_http_field_parameters(item);
             suffix = split.suffix_;
-            if (quoted) {
-                for (auto& offer : offers) {
-                    offer.partial_ = {};
-                }
-            }
             if (!http_parse_media_type_token(split.token_, true, range)) {
                 return true;
             }
@@ -832,6 +824,7 @@ void http_accumulate_media_type_acceptance(std::string_view accept, std::span<me
                     (specificity == 2 && !http_ascii_equals_ignore_case(range.subtype_, offer.parts_.subtype_))) {
                     continue;
                 }
+                offer.partial_ = {};
                 candidates.offers_[candidates.size_++] = &offer;
             }
         }
@@ -846,16 +839,15 @@ void http_accumulate_media_type_acceptance(std::string_view accept, std::span<me
                 offer->partial_.quality_ = parameters.quality_.value_or(-1);
                 continue;
             }
-            // A wildcard can carry repeatable calendar parameters, but their
-            // repetitions must not match an unrelated representation.
-            if (parameters.repeated_ && !offer->parts_.equals("text", "calendar")) {
-                continue;
-            }
-            if (specificity == offer->specificity_ && (parameters.size_ < offer->parameter_specificity_ || (parameters.size_ == offer->parameter_specificity_ && quality <= offer->quality_))) {
+            // RFC 9110 §12.5.1 Table 5: implicit Fixed is a fallback, not
+            // an extra constraint. Prefer a direct match on equal counts.
+            const bool fallback = (offer->partial_.defaults_ & media_offer::implicit_format) != 0;
+            const auto rank = 2 * (parameters.size_ - fallback) + !fallback;
+            if (specificity == offer->specificity_ && (rank < offer->parameter_specificity_ || (rank == offer->parameter_specificity_ && quality <= offer->quality_))) {
                 continue;
             }
             offer->specificity_ = specificity;
-            offer->parameter_specificity_ = parameters.size_;
+            offer->parameter_specificity_ = rank;
             offer->quality_ = quality;
         }
         return true;

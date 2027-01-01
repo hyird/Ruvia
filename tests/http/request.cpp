@@ -1066,11 +1066,21 @@ TEST(Ruvia, accept_weights_are_generated_last_but_received_in_any_position) {
     http_accept_match other;
     other.update_media_type(reordered, "text/plain");
     EXPECT_EQ(other.quality(), 100);
+}
 
+TEST(Ruvia, accept_distinguishes_explicit_format_from_the_plain_text_default) {
     // RFC 9110 §12.5.1, Table 5 (verified erratum 7138).
-    http_accept_match html;
-    html.update_media_type("text/*;q=0.3, text/plain;q=0.7, text/plain;format=flowed, text/plain;format=fixed;q=0.4, */*;q=0.5", "text/html;level=3");
-    EXPECT_EQ(html.quality(), 300);
+    constexpr std::string_view field = "text/*;q=0.3, text/plain;q=0.7, text/plain;format=flowed, text/plain;format=fixed;q=0.4, */*;q=0.5";
+    EXPECT_EQ(media_quality({field}, "text/plain;format=flowed"), 1000);
+    EXPECT_EQ(media_quality({field}, "text/plain"), 700);
+    EXPECT_EQ(media_quality({field}, "text/html"), 300);
+    EXPECT_EQ(media_quality({field}, "image/jpeg"), 500);
+    EXPECT_EQ(media_quality({field}, "text/plain;format=fixed"), 400);
+    EXPECT_EQ(media_quality({field}, "text/html;level=3"), 300);
+
+    EXPECT_EQ(media_quality({"text/plain;format=fixed", "text/plain;q=0"}, "text/plain"), 0);
+    EXPECT_EQ(media_quality({"text/plain;q=0", "text/plain;format=fixed"}, "text/plain"), 0);
+    EXPECT_EQ(media_quality({R"(text/plain;profile="a, b";q=0.2, text/plain;format=fixed;profile="a)", R"(b")"}, R"(text/plain;profile="a, b")"), 200);
 }
 
 TEST(Ruvia, outbound_negotiation_and_preconditions_validate_single_field_grammar) {
