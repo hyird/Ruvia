@@ -832,6 +832,34 @@ TEST(Ruvia, ws_client_rejects_server_use_of_mandatory_extension_close) {
     }
 }
 
+TEST(Ruvia, ws_interleaved_ping_is_answered_before_reassembly_budget_close) {
+    receive_budget budget{.limit_ = 0};
+    websocket_protocol receiver({.receive_storage_ = budget.view()});
+    // The first fragment fits in the input buffer, but cannot be retained
+    // across a control event. Only the Ping already received gets a Pong.
+    feed_ok(receiver, masked_frame(0x02, std::string(64, 'a')) + masked_frame(0x89, "p") + masked_frame(0x89, "later"));
+    expect_error(receiver, 1009, websocket_termination::message_too_large);
+    EXPECT_EQ(drain(receiver), "\x8a\x01p\x88\x02\x03\xf1"sv);
+    expect_transport_end(receiver);
+}
+
+TEST(Ruvia, ws_read_eof_discards_unfinishable_fragments_without_a_size_error) {
+    for (const bool with_ping : {false, true}) {
+        receive_budget budget{.limit_ = 0};
+        websocket_protocol receiver({.receive_storage_ = budget.view()});
+        feed_ok(receiver, masked_frame(0x02, std::string(64, 'a')));
+        if (with_ping) {
+            feed_ok(receiver, masked_frame(0x89, "p"));
+        }
+        receiver.notify_transport_eof();
+        if (with_ping) {
+            expect_ping(receiver, "p");
+        }
+        expect_transport_end(receiver, websocket_termination::eof);
+        EXPECT_EQ(drain(receiver), with_ping ? "\x8a\x01p"sv : ""sv);
+    }
+}
+
 TEST(Ruvia, ws_small_message_limit_allows_interleaved_full_size_ping) {
     const std::string payload(125, 'p');
     for (const bool client_sends : {false, true}) {

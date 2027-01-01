@@ -13,6 +13,7 @@
 #include "fields/http_field_kind.h"
 #include "fields/http_field_text.h"
 #include "fields/http_negotiation_common.h"
+#include "fields/http_sf_parser.h"
 #include "message/http_message_access.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/detail/request_negotiation.h"
@@ -724,6 +725,29 @@ void http_accumulate_media_type_acceptance(std::string_view accept, std::span<me
 }
 
 }  // namespace
+
+// RFC 10008 §3: the SF item contains only the media range; its
+// parameters are SF Strings or Tokens, not Accept weights. A single
+// field line never needs the scanner's cross-line string storage.
+bool valid_generated_accept_query(std::string_view value) noexcept {
+    http_sf_parser parser(value);
+    for (;;) {
+        http_sf_value item;
+        http_media_type_parts range;
+        if (!parser.item(item, true) || !item.is_text() || !http_parse_media_type_token(item.text(), true, range) ||
+            !parser.parameters(http_sf_parser::parameter_types::text)) {
+            return false;
+        }
+        parser.ows();
+        if (parser.empty()) {
+            return true;
+        }
+        if (!parser.consume(',')) {
+            return false;
+        }
+        parser.ows();
+    }
+}
 
 std::optional<std::string_view> negotiate_request_media_type(const http_request& request, std::span<const std::string_view> offers) noexcept {
     if (!http_request_access::has_known_header(request, http_field_kind::accept)) {

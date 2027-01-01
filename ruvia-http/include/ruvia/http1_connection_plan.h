@@ -105,12 +105,12 @@ struct http1_connection_tokens final {
     bool keep_alive_{false};
 };
 
-// Immutable request-side HTTP/1 persistence contract. Parsing establishes the
-// version and initial close policy; later body-consumption policy may only close.
+// Parsing binds the method and version to the persistence decision. Later
+// body-consumption policy can require closure, not relax the request contract.
 class http1_request_connection_plan final {
 public:
     [[nodiscard]] static constexpr http1_request_connection_plan http11_close() noexcept {
-        return {http_protocol_version::http11, http1_close_policy::close_after_response, false};
+        return {http_protocol_version::http11, http1_close_policy::close_after_response, http_known_method::unknown};
     }
 
     [[nodiscard]] constexpr http_protocol_version protocol_version() const noexcept {
@@ -120,7 +120,10 @@ public:
         return close_policy_;
     }
     [[nodiscard]] constexpr http1_request_connection_plan require_close() const noexcept {
-        return {version_, http1_close_policy::close_after_response, tunnel_request_};
+        return {version_, http1_close_policy::close_after_response, request_method_};
+    }
+    [[nodiscard]] constexpr http_known_method request_method() const noexcept {
+        return request_method_;
     }
 
     // A CONNECT request. A 2xx final response turns the connection into a
@@ -128,31 +131,32 @@ public:
     // already have sent tunnel bytes optimistically (RFC 9110 9.3.6) and they
     // must never be parsed as further requests.
     [[nodiscard]] constexpr bool tunnel_request() const noexcept {
-        return tunnel_request_;
+        return request_method_ == http_known_method::connect;
     }
     [[nodiscard]] constexpr http1_request_connection_plan with_tunnel_request() const noexcept {
-        return {version_, close_policy_, true};
+        return {version_, close_policy_, http_known_method::connect};
     }
 
 private:
-    friend constexpr http1_request_connection_plan plan_http1_request_connection(http_protocol_version, http1_connection_tokens) noexcept;
+    friend constexpr http1_request_connection_plan plan_http1_request_connection(http_protocol_version, http1_connection_tokens, http_known_method) noexcept;
 
-    constexpr http1_request_connection_plan(http_protocol_version version, http1_close_policy close_policy, bool tunnel_request) noexcept :
+    constexpr http1_request_connection_plan(http_protocol_version version, http1_close_policy close_policy, http_known_method request_method) noexcept :
         version_(version),
         close_policy_(close_policy),
-        tunnel_request_(tunnel_request) {}
+        request_method_(request_method) {}
 
     http_protocol_version version_;
     http1_close_policy close_policy_;
-    bool tunnel_request_;
+    http_known_method request_method_;
 };
 
 // The persistence a request's version and Connection options ask for (RFC 9112
 // section 9.3): HTTP/1.1 persists unless `close_` is present; HTTP/1.0 persists
 // only with `keep_alive_` and no `close_`. `version` is http10 or http11.
-[[nodiscard]] inline constexpr http1_request_connection_plan plan_http1_request_connection(http_protocol_version version, http1_connection_tokens tokens = {}) noexcept {
+// A standalone plan may leave the method to the eventual body plan.
+[[nodiscard]] inline constexpr http1_request_connection_plan plan_http1_request_connection(http_protocol_version version, http1_connection_tokens tokens = {}, http_known_method request_method = http_known_method::unknown) noexcept {
     const bool reuse = !tokens.close_ && (version == http_protocol_version::http11 || tokens.keep_alive_);
-    return {version, reuse ? http1_close_policy::allow_reuse : http1_close_policy::close_after_response, false};
+    return {version, reuse ? http1_close_policy::allow_reuse : http1_close_policy::close_after_response, request_method};
 }
 
 [[nodiscard]] inline constexpr http1_request_connection_plan apply_request_body_consumption(http1_request_connection_plan plan, http1_request_body_consumption consumption) noexcept {

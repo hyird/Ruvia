@@ -19,6 +19,8 @@ enum class http_field_kind : std::uint8_t { other,
     accept_charset,
     accept_encoding,
     accept_language,
+    accept_patch,
+    accept_query,
     access_control_request_headers,
     access_control_request_method,
     authorization,
@@ -105,6 +107,8 @@ inline constexpr std::size_t http_field_kind_count = static_cast<std::uint8_t>(h
         case http_field_kind::accept_charset:
         case http_field_kind::accept_encoding:
         case http_field_kind::accept_language:
+        case http_field_kind::accept_patch:
+        case http_field_kind::accept_query:
         case http_field_kind::access_control_request_headers:
         case http_field_kind::alt_svc:
         case http_field_kind::cache_control:

@@ -535,6 +535,8 @@ bool request_field_state::valid_value(http_field_kind kind, std::string_view val
             // RFC 8470 §5.1: any received instance signals early data,
             // but a sender, including an intermediary, can emit only "1".
             return role_ == http_field_list_role::recipient || value == "1";
+        case http_field_kind::accept_patch:
+        case http_field_kind::accept_query:
         case http_field_kind::alt_svc:
         case http_field_kind::authentication_info:
         case http_field_kind::proxy_authentication_info:
@@ -869,6 +871,13 @@ bool valid_response_field_value(const http_field_classification& field, std::str
             return false;  // RFC 7239 §4, RFC 8470 §5.1: requests only, even at proxies.
         case http_field_kind::via:
             return role == http_field_list_role::recipient || valid_generated_via(value);
+        case http_field_kind::accept_patch:
+            // RFC 5789 §3.1: 1#media-type, not a list of media ranges.
+            return role == http_field_list_role::recipient || http_visit_list_members(value, role, [](std::string_view member) noexcept {
+                return is_valid_http_content_type_field_value(member) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
+            }) == http_field_list_parse_status::ok;
+        case http_field_kind::accept_query:
+            return role == http_field_list_role::recipient || valid_generated_accept_query(value);
         case http_field_kind::alt_svc:
             return role == http_field_list_role::recipient || is_valid_generated_alt_svc(value);
         case http_field_kind::alt_used:

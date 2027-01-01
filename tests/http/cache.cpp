@@ -537,6 +537,22 @@ TEST(RuviaHttpPublicApi, vary_folds_negotiation_tokens_but_preserves_parameter_v
     }
 }
 
+TEST(RuviaHttpPublicApi, vary_accept_matches_equivalent_media_type_parameters) {
+    const auto vary = ruvia::parse_http_vary("Accept");
+    const std::array original{http_header_view{"Accept", R"(text/html;charset=utf-8;profile=Blue;title="a, b\"c\\d")"}};
+    const auto key = ruvia::format_http_vary_cache_key(vary, original);
+    for (const auto value : {R"(Text/HTML; Charset="UTF-8"; Profile="Blue"; Title="a, b\"c\\d")", R"(text/html;CHARSET=UTF-8;profile="Bl\ue";title="a\,\ b\"c\\d")", R"(text/html ; charset="U\TF-8";profile=Blue;title="a, b\"c\\d")"}) {
+        const std::array equivalent{http_header_view{"Accept", value}};
+        EXPECT_TRUE(ruvia::http_vary_requests_match(vary, original, equivalent)) << value;
+        EXPECT_EQ(ruvia::format_http_vary_cache_key(vary, equivalent), key) << value;
+    }
+    for (const auto value : {R"(text/html;charset=utf-8;profile="blue";title="a, b\"c\\d")", R"(text/html;charset=utf-8;profile=Blue;title="a, b\"cd")", R"(text/html;charset=us-ascii;profile=Blue;title="a, b\"c\\d")"}) {
+        const std::array different{http_header_view{"Accept", value}};
+        EXPECT_FALSE(ruvia::http_vary_requests_match(vary, original, different)) << value;
+        EXPECT_NE(ruvia::format_http_vary_cache_key(vary, different), key) << value;
+    }
+}
+
 TEST(RuviaHttpPublicApi, browser_ttl_max_age_rewriting_removal_and_304_sanitization) {
     std::vector<http_header> vec{{"Cache-Control", "public, s-maxage=300, max-age=120, must-revalidate"}, {"Expires", "Wed, 21 Oct 2015 07:28:00 GMT"}};
     ruvia::rewrite_http_response_cache_max_age(vec, 45);

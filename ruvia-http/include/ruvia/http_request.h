@@ -172,7 +172,7 @@ public:
 private:
     friend struct http_request_access;
     static constexpr std::size_t inline_capacity = 16;
-    static constexpr std::size_t known_slots = 48;
+    static constexpr std::size_t known_slots = 50;
     static_assert(max_http_header_fields - 1 <= (std::numeric_limits<std::uint8_t>::max)());
 
     struct inline_fields final {

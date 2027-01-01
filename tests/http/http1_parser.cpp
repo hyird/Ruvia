@@ -896,7 +896,14 @@ TEST(Ruvia, http1_parse_head_byte_and_field_count_limits) {
         EXPECT_TRUE(is_failure(parser.parse(request), expected)) << suffix_bytes;
         EXPECT_EQ(parser.connection_plan().close_policy(), http1_close_policy::close_after_response);
     }
-    EXPECT_TRUE(is_failure(parse_http1_request_message(std::string(ruvia::max_http_header_bytes, 'G')), http_parse_error::header_too_large));
+    std::string method(ruvia::max_http_header_bytes, 'G');
+    const auto oversized = parse_http1_request_message(method);
+    ASSERT_EQ(oversized.head_error_, http_parse_error::method_too_long);
+    EXPECT_EQ(ruvia::make_http_protocol_error(*oversized.head_error_).status(), ruvia::http_status::not_implemented);
+    method.replace(method.size() - 2, 2, " /");
+    EXPECT_TRUE(is_failure(parse_http1_request_message(method), http_parse_error::method_too_long));
+    method[3] = '\t';
+    EXPECT_TRUE(is_failure(parse_http1_request_message(method), http_parse_error::invalid_request_line));
     EXPECT_TRUE(is_failure(parse_http1_request_message("GET / " + std::string(ruvia::max_http_header_bytes, 'H')), http_parse_error::header_too_large));
 
     for (const std::size_t excess : {std::size_t{0}, std::size_t{1}}) {

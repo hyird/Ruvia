@@ -31,6 +31,10 @@ struct http_sf_value final {
         return out;
     }
 
+    [[nodiscard]] bool is_text() const noexcept {
+        return kind_ == kind_type::string || kind_ == kind_type::token;
+    }
+
     [[nodiscard]] std::string_view text() const noexcept {
         return owned_.empty() ? borrowed_ : std::string_view(owned_);
     }
@@ -44,10 +48,11 @@ struct http_sf_value final {
     }
 };
 
-// Internal RFC 9651 structured field scanner for Capsule-Protocol, Priority,
-// and Targeted Cache-Control.
+// Internal RFC 9651 structured field scanner.
 class http_sf_parser final {
 public:
+    enum class parameter_types { any,
+        text };
     explicit http_sf_parser(std::string_view text) noexcept :
         remaining_(text) {}
     http_sf_parser(const http_header_range_view& headers, std::string_view field_name) noexcept;
@@ -63,7 +68,7 @@ public:
     void ows() noexcept;
     [[nodiscard]] std::string_view key() noexcept;
     [[nodiscard]] bool item(http_sf_value& value, bool retain_text = false);
-    [[nodiscard]] bool parameters();
+    [[nodiscard]] bool parameters(parameter_types types = parameter_types::any);
     [[nodiscard]] bool member(http_sf_value& value, bool retain_text = false);
 
 private:

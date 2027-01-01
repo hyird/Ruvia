@@ -938,6 +938,40 @@ TEST(Ruvia, http3_connect_fin_is_directional_and_rejection_finishes_a_stalled_wr
     }
 }
 
+TEST(Ruvia, http3_connected_stream_rejects_push_promise_without_waiting_for_its_id) {
+    for (const bool split : {false, true}) {
+        http3_peers peers;
+        ASSERT_TRUE(peers.exchange_settings());
+        ASSERT_TRUE(peers.deliver_request_head(0, {.method_ = "CONNECT", .authority_ = "proxy.test:443"}));
+        http3_event_log client;
+        auto response = wire_headers({{":status", "200"}});
+        if (split) {
+            ASSERT_EQ(receive_http3_wire_response(peers, 0, response, false, client).status_, ruvia::http3_transport_status::accepted);
+            response.clear();
+        }
+        response.append("\x05\x08");  // PUSH_PROMISE header, payload still in flight.
+        const auto result = receive_http3_wire_response(peers, 0, response, false, client);
+        EXPECT_EQ(result.status_, ruvia::http3_transport_status::protocol_error);
+        EXPECT_EQ(peers.client_.connection_error(), ruvia::http3_error_code::frame_unexpected);
+    }
+
+    http3_peers peers;
+    ASSERT_TRUE(peers.exchange_settings());
+    ASSERT_TRUE(peers.deliver_request_head(0, {.method_ = "CONNECT", .authority_ = "proxy.test:443"}));
+    http3_event_log client;
+    // Required Insert Count 1, Base 1, static :status 200 and dynamic index 0.
+    std::string blocked;
+    append_http3_wire_frame(blocked, 1, std::string_view("\x02\0\xd9\x80", 4));
+    blocked.append("\x05\x08");
+    ASSERT_EQ(receive_http3_wire_response(peers, 0, blocked, false, client).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_TRUE(client.headers_.empty());
+    std::string encoder;
+    append_qpack_integer(encoder, 4096, 5, 0x20);
+    encoder.append("\x41x\x01y");
+    const auto result = receive_http3_wire(peers.client_, 7, encoder, false, peers.timestamp_, client);
+    EXPECT_EQ(result.error_code_, ruvia::http3_error_code::frame_unexpected);
+}
+
 TEST(Ruvia, http3_rejected_connect_trailers_and_data_handling) {
     // 1. CONNECT may advertise TE: trailers for a non-2xx streaming response.
     {

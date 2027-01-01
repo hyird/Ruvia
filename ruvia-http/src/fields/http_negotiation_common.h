@@ -11,6 +11,8 @@ namespace ruvia::detail {
 
 inline constexpr std::size_t offer_batch_size = 8;
 
+[[nodiscard]] bool valid_generated_accept_query(std::string_view value) noexcept;
+
 struct offer_selection final {
     std::optional<std::string_view> best_;
     int quality_{0};

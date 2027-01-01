@@ -686,7 +686,7 @@ http3_raw_header_inspector::section_report http3_raw_header_inspector::take_sect
     if (stream->accepted_sections_ != 0) {
         --stream->accepted_sections_;
     }
-    return {.rejected_ = rejected, .final_response_has_length_ = stream->final_response_has_length_, .connect_length_ = std::move(stream->connect_length_), .trailer_budget_ = stream->trailer_budget_};
+    return {.rejected_ = rejected, .final_response_has_length_ = stream->final_response_has_length_, .deferred_promise_ = stream->frame_scanner_.deferred_push_length_.has_value(), .connect_length_ = std::move(stream->connect_length_), .trailer_budget_ = stream->trailer_budget_};
 }
 
 }  // namespace ruvia::detail

@@ -1040,7 +1040,7 @@ TEST(Ruvia, http1_client_connect_handoff_requires_a_live_transport) {
 
     // A request-side close does not preclude successful CONNECT. The first
     // octet after the empty line belongs to the tunnel, not HTTP framing.
-    for (const std::string_view wire : {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\nxyz", "HTTP/1.0 200 OK\r\n\r\nxyz"}) {
+    for (const std::string_view wire : {"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 3\r\n\r\nxyz", "HTTP/1.1 206 Partial Content\r\n\r\nxyz", "HTTP/1.0 200 OK\r\n\r\nxyz"}) {
         const auto result = parse_wire("CONNECT", wire, http1_close_policy::close_after_response);
         const auto* head = result.get_if<http1_parsed_client_response_head>();
         ASSERT_NE(head, nullptr);

@@ -153,6 +153,7 @@ public:
     struct section_report final {
         bool rejected_{false};
         bool final_response_has_length_{false};
+        bool deferred_promise_{false};
         rcbuf_owner connect_length_;
         http_field_section_budget trailer_budget_{http_trailer_section_budget()};
     };

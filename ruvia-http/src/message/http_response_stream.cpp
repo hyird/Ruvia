@@ -20,14 +20,14 @@ tl::expected<http_response_stream_head, http_response_head_error> prepare_http_r
     const auto body = commit_plan.body_plan();
     const auto framing = commit_plan.framing();
     std::optional<std::uint64_t> length;
-    if (response.status() == http_status::partial_content && (body.body_suppressed() || std::holds_alternative<http_multiplexed_frames>(framing) || framing == http_response_stream_framing(http1_framing_kind::known_length))) {
+    if (response.status() == http_status::partial_content && (std::holds_alternative<http_multiplexed_frames>(framing) || framing == http_response_stream_framing(http1_framing_kind::known_length))) {
         const auto fields = detail::plan_framed_streaming_response_fields(body, response);
         if (!fields) {
             return tl::unexpected(fields.error());
         }
         length = fields->content_length();
     }
-    if (!commit_plan.trailer_intent_allowed() || !detail::response_transfer_encoding_replaceable(response) || !detail::has_required_response_fields(response, length, body.content_semantics() == http_response_content_semantics::connect_tunnel)) {
+    if (!commit_plan.trailer_intent_allowed() || !detail::response_transfer_encoding_replaceable(response) || !detail::has_required_response_fields(response, length, body.request_method())) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     detail::normalize_stream_response_headers(response, commit_plan);

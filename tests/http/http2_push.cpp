@@ -526,15 +526,19 @@ TEST(Ruvia, http2_push_rejects_incomplete_connect_and_discards_after_goaway) {
         ASSERT_EQ(feed_wire(peers.server_, make_frame(ruvia::http2_frame_type::continuation, flag_end_headers, 1)), ruvia::http2_feed_status::accepted);
         drain_events(peers.server_);
     }
-    // 2. Pending CONNECT rejects server push, allows client PUSH_PROMISE; established tunnel resets both streams.
+    // 2. CONNECT permits push until the successful response switches to a tunnel.
     {
         http2_pair peers({.enable_push_ = true});
         const auto cid = peers.send_request({.method_ = "CONNECT", .authority_ = "example.test:443"});
         ASSERT_TRUE(take_request_head(peers.server_).has_value());
-        EXPECT_EQ(peers.server_.submit_push_request(cid, {.authority_ = "example.test", .target_ = "/a"}).error(), ruvia::http2_push_submit_error::invalid_state);
-        EXPECT_EQ(feed_and_log(peers.client_, push_promise_frame(cid, 2, request_block("GET", "/pushed"))).log_.sequence_, "P");
+        const auto push = peers.server_.submit_push_request(cid, {.authority_ = "example.test", .target_ = "/pushed"});
+        ASSERT_TRUE(push);
+        EXPECT_EQ(push->stream_id(), 2U);
+        peers.to_client();
+        EXPECT_EQ(drain_log(peers.client_).sequence_, "P");
 
         ASSERT_TRUE(peers.server_.submit_connect_response_head(cid, ruvia::http_response{}).has_value());
+        EXPECT_TRUE(rejected_with(peers.server_.submit_push_request(cid, {.authority_ = "example.test", .target_ = "/a"}), ruvia::http2_push_submit_error::invalid_state));
         peers.to_client();
         drain_events(peers.client_);
         const auto fed = feed_and_log(peers.client_, push_promise_frame(cid, 4, request_block("GET", "/bad")));

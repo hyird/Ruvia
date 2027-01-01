@@ -205,6 +205,7 @@ TEST(Ruvia, http3_bodyless_head_304_and_204_responses_end_without_data) {
         not_mod.header("etag", etag);
         not_mod.header("content-length", "8");
         del.status(ruvia::http_status::no_content);
+        EXPECT_TRUE(rejected_with(peers.server_.submit_response_head(8, not_mod), ruvia::http_response_head_error::invalid_message));
         ASSERT_TRUE(submit_buffered_response(peers.server_, 4, not_mod));
         ASSERT_TRUE(submit_buffered_response(peers.server_, 8, del));
 
@@ -631,6 +632,9 @@ TEST(Ruvia, http3_connect_response_has_no_content_framing_and_preserves_half_clo
     ASSERT_TRUE(peers.to_server(server));
     ruvia::http_response bad, ok;
     bad.header("content-length", "0");
+    EXPECT_TRUE(rejected_with(peers.server_.submit_connect_response_head(0, bad), ruvia::http_response_head_error::invalid_message));
+    bad.remove_header("content-length");
+    bad.status(ruvia::http_status::partial_content);
     EXPECT_TRUE(rejected_with(peers.server_.submit_connect_response_head(0, bad), ruvia::http_response_head_error::invalid_message));
     ASSERT_TRUE(peers.server_.submit_connect_response_head(0, ok).has_value());
     ASSERT_TRUE(peers.to_client(client));
