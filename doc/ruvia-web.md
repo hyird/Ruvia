@@ -2027,9 +2027,10 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `status_` | `std::optional<http_status_code>` | `{}` | 响应状态 |
-| `headers_` | `borrowed_http_headers` | `{}` | 首行替换、后续同名追加 |
+| `headers_` | `borrowed_http_headers` | `{}` | 节点新生成或改写的字段，按发送方规则校验；首行替换（含同名转发字段），后续同名追加 |
 | `cookies_` | `borrowed_span<set_cookie_options>` | `{}` | 设置 Cookie（须为具名数组/vector 左值，见 [`borrowed_text.h`](ruvia-http.md#api-borrowed-text-h)） |
 | `priority_` | `std::optional<http_priority_fields>` | `{}` | RFC 9218 优先级（[`http_priority.h`](ruvia-http.md#api-http-priority-h)）。未设置时保留已有 `Priority`；显式传入 `http_priority_fields{}` 则删除该字段 |
+| `forwarded_headers_` | `borrowed_http_headers` | `{}` | 原样转发的上游端到端字段，先于 `headers_` 导入，按接收方规则保留字段值及各行（如多个 `Set-Cookie`）。拒绝逐跳字段；调用方须先过滤 `Connection` 指名的字段，并在变换正文时更新表示元数据 |
 
 `context_response_editor`（仅 `context::response().edit()`）与 `context_response_overrides`（`overrides()`）：不暴露可绕过提交检查的引用，每次修改都检查尚未提交；构造私有。
 
@@ -2082,7 +2083,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | `template <json_serializable t_type> static http_response json(const t_type& value, response_options options = {})` | 序列化 `RUVIA_MODEL`（含 SQL/Redis 实体与 `model_array<M>`）、模型数组/JSON 值、[`project_as`](#api-model-json-h) 投影或任意满足 `json_model_codec<t_type>::serialize(value)` / `to_json(value)` 的类型为 `application/json` |
 | `static http_response json_raw(outbound_bytes content, response_options options = {})`<br>`static http_response json_raw(static_text content, response_options options = {})` | 以已构造或静态 JSON 字节生成 `application/json` 响应 |
 | `static http_response html(outbound_bytes content, response_options options = {})`<br>`static http_response html(static_text content, response_options options = {})` | `text/html` 响应 |
-| `static http_response redirect(redirect_response_options options, response_options extra = {})` | 状态取自 `options`；`extra.status_` 或 `extra.headers_` 含 `Location` 抛 `std::invalid_argument` |
+| `static http_response redirect(redirect_response_options options, response_options extra = {})` | 状态取自 `options`；`extra.status_` 或任一头字段表含 `Location` 抛 `std::invalid_argument` |
 | `static http_response error(http_status_code status, response_options extra = {})`<br>`static http_response error(http_error_view info, response_options extra = {})` | 默认错误正文（见 [`http_error.h`](#api-http-error-h)；`http_error_value`、`request_param_error`、`request_bind_error` 均可隐式转为 `http_error_view`）；状态与 `Content-Type` 来自错误信息，`extra.status_` 或 `Content-Type` 抛 `std::invalid_argument` |
 | `static http_response health(response_options extra = {})` | `200` 健康探针响应；`extra.status_` 抛 `std::invalid_argument` |
 | `static http_response readiness(readiness_response_options options = {}, response_options extra = {})` | `ready` 返回 `200`，`unavailable` 返回 `503`；`extra.status_` 抛 `std::invalid_argument` |

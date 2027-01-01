@@ -9,6 +9,7 @@
 
 #include "ruvia/context_response.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_status.h"
 #include "ruvia/task.h"
@@ -203,22 +204,18 @@ private:
     context_before_commit_hook hook_;
 };
 
-// A fresh response carrying `options`: status, header lines (the first line of
-// a name replaces, later ones append), cookies (signed when secret_ is set)
-// and priority. Throws for invalid input before anything else is touched.
+// A fresh response carrying `options`: status, forwarded and generated
+// headers, cookies (signed when secret_ is set) and priority. Invalid
+// options throw before the response is published.
 [[nodiscard]] http_response make_response(const response_options& options, std::optional<http_content_type> default_type = std::nullopt);
 
 [[nodiscard]] inline bool is_default_response_options(const response_options& options) noexcept {
-    return !options.status_ && options.headers_.empty() && options.cookies_.empty() && !options.priority_;
+    return !options.status_ && options.headers_.empty() && options.cookies_.empty() && !options.priority_ && options.forwarded_headers_.empty();
 }
 
 [[nodiscard]] inline bool response_options_carry_header(const response_options& options, std::string_view name) noexcept {
-    for (const auto& field : options.headers_) {
-        if (http_ascii_equals_ignore_case(field.name(), name)) {
-            return true;
-        }
-    }
-    return false;
+    return find_first_http_header(options.headers_.view(), name).has_value() ||
+        find_first_http_header(options.forwarded_headers_.view(), name).has_value();
 }
 
 }  // namespace ruvia::detail

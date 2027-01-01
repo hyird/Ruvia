@@ -75,13 +75,17 @@ struct set_cookie_options final {
 };
 
 // 只由接收它的调用读取，不保存。status_ 未设置时用 builder 默认值。
-// headers_ 中某名称首次出现替换已有同名字段，之后的同名行追加（ASCII 不分大小写）。
+// 先导入 forwarded_headers_，再应用 headers_ 中按发送方规则校验的新字段；
+// 某名称首次出现替换已有同名字段，之后的同名行追加（ASCII 不分大小写）。
 // builder 自己决定的字段由调用方提供时抛 std::invalid_argument，不静默丢弃。
 struct response_options final {
     std::optional<http_status_code> status_{};
     borrowed_http_headers headers_{};
     borrowed_span<set_cookie_options> cookies_{};
     std::optional<http_priority_fields> priority_{};
+    // 原样转发的上游端到端字段，按接收方规则导入（RFC 9110 §2.2）。
+    // 调用方须先过滤 Connection 指名的字段；此处拒绝逐跳字段。
+    borrowed_http_headers forwarded_headers_{};
 };
 
 // 显式编辑已选缓冲响应的元数据（状态码、头、优先级、Cookie）；不暴露可绕过提交检查的引用。
@@ -226,11 +230,11 @@ struct response final {
     [[nodiscard]] static http_response html(static_text content, response_options options = {});
 
     // The status comes from `options`; extra.status_ or a Location in
-    // extra.headers_ throws std::invalid_argument.
+    // either header section throws std::invalid_argument.
     [[nodiscard]] static http_response redirect(redirect_response_options options, response_options extra = {});
 
     // The status and Content-Type come from `info`; extra.status_ or a
-    // Content-Type in extra.headers_ throws std::invalid_argument.
+    // Content-Type in either header section throws std::invalid_argument.
     [[nodiscard]] static http_response error(http_status_code status, response_options extra = {});
     [[nodiscard]] static http_response error(http_error_view info, response_options extra = {});
 

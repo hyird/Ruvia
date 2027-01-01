@@ -1,6 +1,9 @@
+#include <array>
 #include <ctime>
 #include <semaphore>
+#include <stdexcept>
 #include <utility>
+#include <vector>
 
 #include <asio/post.hpp>
 #include <tl/expected.hpp>
@@ -1055,6 +1058,68 @@ TEST(Ruvia, response_pipe_strips_request_only_fields_and_preserves_received_prod
             EXPECT_EQ(request.find("Via:"), std::string::npos);
         }
     });
+}
+
+TEST(Ruvia, response_options_preserve_forwarded_expiry_and_cookie_fields) {
+    ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref&) -> ruvia::task<void> {
+        static constexpr std::array forwarded{
+            ruvia::http_header_view{"Expires", "@"},
+            ruvia::http_header_view{"Set-Cookie", "id=; Path=/; Max-Age=0"},
+            ruvia::http_header_view{"Set-Cookie", "id=; Path=/app; Expires=Thu, 01-Jan-1970 00:00:00 GMT"},
+            ruvia::http_header_view{"X-Source", "upstream"},
+        };
+        (void)co_await with_multi_proto_server(io, loop, {.request_stream_ = [](ruvia::request_stream& req) -> ruvia::task<void> {
+            if (req.request().path() == "/buffered") {
+                constexpr std::array generated{ruvia::http_header_view{"x-source", "gateway"}};
+                auto response = ruvia::response::body(ruvia::static_text{"buffered body"}, {.headers_ = generated, .forwarded_headers_ = forwarded});
+                (void)co_await req.response().send(std::move(response));
+                co_return;
+            }
+            auto writer = co_await req.response().stream({.forwarded_headers_ = forwarded}).commit();
+            co_await writer.value().write("streamed body");
+            co_await std::move(*writer).finish();
+        }},
+            false, 3s, [](ruvia::http_server&, auto, ruvia::http_client& client, const client_target& target) -> ruvia::task<void> {
+            for (const bool buffered : {false, true}) {
+                SCOPED_TRACE(target.label_);
+                SCOPED_TRACE(buffered);
+                auto response = unwrap_client(co_await client.executor().get(buffered ? "/buffered" : "/streamed").send());
+                EXPECT_EQ(response.status(), ruvia::http_status::ok);
+                EXPECT_EQ(response.header("Expires"), "@");
+                EXPECT_EQ(response.header("X-Source"), buffered ? "gateway" : "upstream");
+                std::vector<std::string_view> cookies;
+                for (const auto& field : response.headers()) {
+                    if (ruvia::http_ascii_equals_ignore_case(field.name(), "Set-Cookie")) {
+                        cookies.push_back(field.value());
+                    }
+                }
+                EXPECT_EQ(cookies, (std::vector<std::string_view>{forwarded[1].value(), forwarded[2].value()}));
+                EXPECT_EQ(co_await read_response_text(response), buffered ? "buffered body" : "streamed body");
+            }
+        });
+    });
+}
+
+TEST(Ruvia, forwarded_response_options_preserve_validation_boundaries) {
+    for (const auto field : {
+             ruvia::http_header_view{"Connection", "close"},
+             ruvia::http_header_view{"Transfer-Encoding", "chunked"},
+             ruvia::http_header_view{"Bad Name", "value"},
+             ruvia::http_header_view{"X-Invalid", "bad\rvalue"},
+         }) {
+        SCOPED_TRACE(field.name());
+        const std::array fields{field};
+        EXPECT_THROW((void)ruvia::response::body({.forwarded_headers_ = fields}), std::invalid_argument);
+    }
+    constexpr std::array conflicting{ruvia::http_header_view{"Content-Length", "5"}, ruvia::http_header_view{"content-length", "6"}};
+    EXPECT_THROW((void)ruvia::response::body({.forwarded_headers_ = conflicting}), std::invalid_argument);
+
+    constexpr std::array metadata{ruvia::http_header_view{"Expires", "@"}};
+    constexpr std::array generated{ruvia::http_header_view{"Set-Cookie", "local=; Max-Age=0"}};
+    EXPECT_THROW((void)ruvia::response::body({.headers_ = generated, .forwarded_headers_ = metadata}), std::invalid_argument);
+
+    constexpr std::array location{ruvia::http_header_view{"Location", "/upstream"}};
+    EXPECT_THROW((void)ruvia::response::redirect({.location_ = "/local"}, {.forwarded_headers_ = location}), std::invalid_argument);
 }
 
 TEST(Ruvia, response_pipe_truncation_forwarding_builders_and_sse) {

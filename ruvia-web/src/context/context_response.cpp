@@ -22,6 +22,7 @@
 #include "ruvia/http_header.h"
 #include "ruvia/http_priority.h"
 #include "ruvia/http_protocol.h"
+#include "ruvia/http_proxy_forwarding.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response.h"
@@ -554,6 +555,14 @@ void write_priority(http_response& response, http_priority_fields fields_value) 
 void apply_response_options(http_response& response, const response_options& options, std::optional<http_content_type> default_type) {
     if (options.status_) {
         response.status(*options.status_);
+    }
+    if (!options.forwarded_headers_.empty()) {
+        for (const auto& field : options.forwarded_headers_) {
+            if (is_http_hop_by_hop_field_name(field.name())) {
+                throw std::invalid_argument("forwarded response options require end-to-end fields");
+            }
+        }
+        response.commit_headers(detail::http_response_header_batch_access::forwarded_fields(response.headers(), options.forwarded_headers_.view()));
     }
     if (!options.headers_.empty()) {
         const auto defaults = static_cast<std::size_t>(default_type.has_value()) + static_cast<std::size_t>(default_type == http_content_type::text_plain_utf8);
