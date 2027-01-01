@@ -594,7 +594,7 @@ void expect_connect_fails(const tcp_client_config& cfg) {
 }
 
 [[nodiscard]] task<void> read_all(tcp_client& client, std::string& received) {
-    while (const auto bytes = (co_await client.read()).value()) {
+    while (const auto bytes = unwrap_client(co_await client.read())) {
         received.append(as_chars(*bytes));
     }
 }
@@ -614,7 +614,7 @@ void expect_connect_fails(const tcp_client_config& cfg) {
     check_client(co_await std::move(moved));
     co_await tasks.join();
     EXPECT_EQ(received, std::string(5000, 'a') + std::string(5000, 'b'));
-    EXPECT_FALSE((co_await client.read()).value().has_value());
+    EXPECT_FALSE(unwrap_client(co_await client.read()).has_value());
     co_await client.shutdown();
 }
 
@@ -1254,7 +1254,7 @@ TEST(Ruvia, http1_client_tunnel_half_close_and_rejected_keep_alive_connect_retir
             EXPECT_EQ(tunnel.header("x-tunnel"), "owned-metadata");
             const auto read_greeting = [](ruvia::http_client_tunnel& t) -> ruvia::task<void> {
                 std::string got;
-                while (auto b = (co_await t.stream().read()).value()) {
+                while (auto b = unwrap_client(co_await t.stream().read())) {
                     got.append(reinterpret_cast<const char*>(b->data()), b->size());
                 }
                 EXPECT_EQ(got, std::string(100003, 's'));

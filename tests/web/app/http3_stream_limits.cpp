@@ -106,7 +106,7 @@ void register_routes(ruvia::router& router_val, observation& state) {
             auto tunnel = raw.udp();
             co_await await_release(c, state);
             std::size_t pkts = 0, bytes = 0;
-            while (const auto p = (co_await tunnel.read()).value()) {
+            while (const auto p = ruvia::http_client_test::unwrap_client(co_await tunnel.read())) {
                 ++pkts;
                 bytes += p->text().size();
             }
@@ -125,7 +125,7 @@ void register_routes(ruvia::router& router_val, observation& state) {
         routes.connect("slow-tunnel.test:443", [](ruvia::upgraded_context& c, ruvia::http_tunnel& tunnel) -> ruvia::task<void> {
             (void)co_await ruvia::sleep_for(c.worker(), 200ms);
             std::size_t n = 0;
-            while (const auto chunk = (co_await tunnel.read()).value()) {
+            while (const auto chunk = ruvia::http_client_test::unwrap_client(co_await tunnel.read())) {
                 n += chunk->size();
             }
             ruvia::http_client_test::check_client(co_await tunnel.write(std::to_string(n)));

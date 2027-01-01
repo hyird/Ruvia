@@ -212,22 +212,31 @@ public:
         co_return ruvia::response::text("slow-done");
     }
     ruvia::task<void> tcp_tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& tunnel) {
-        while (auto chunk = (co_await tunnel.read()).value()) {
+        while (auto chunk = unwrap_client(co_await tunnel.read())) {
             check_client(co_await tunnel.write(*chunk));
         }
         check_client(co_await tunnel.finish());
     }
     ruvia::task<void> websocket(ruvia::upgraded_context&, ruvia::websocket& socket) {
-        while (auto msg = (co_await socket.read()).value()) {
+        while (auto msg = unwrap_client(co_await socket.read())) {
             check_client(co_await socket.send_borrowed(std::move(*msg)));
         }
     }
     ruvia::task<void> udp_tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& raw) {
         auto tunnel = raw.udp();
-        while (auto pkt = (co_await tunnel.read()).value()) {
-            check_client(co_await tunnel.write(pkt->text()));
+        for (;;) {
+            const auto packet = co_await tunnel.read();
+            if (!packet) {
+                // The malformed context ID case must reset only this tunnel.
+                EXPECT_EQ(packet.error(), std::make_error_code(std::errc::protocol_error));
+                co_return;
+            }
+            if (!*packet) {
+                check_client(co_await tunnel.finish());
+                co_return;
+            }
+            check_client(co_await tunnel.write((*packet)->text()));
         }
-        check_client(co_await tunnel.finish());
     }
 };
 
@@ -341,7 +350,7 @@ ruvia::task<void> run_protocol_lane(ruvia::http_executor client, ruvia::http_pro
     auto ws = unwrap_client(co_await client.websocket("/websocket").deflate({.compression_ = {.enabled_ = true}}).connect());
     const std::string msg("ws-" + std::to_string(loop_idx));
     check_client(co_await ws.text(msg, {.compress_ = true}));
-    const auto reply = (co_await ws.read()).value();
+    const auto reply = unwrap_client(co_await ws.read());
     EXPECT_TRUE(reply && reply->text() == msg);
     check_client(co_await ws.close());
 
@@ -352,7 +361,7 @@ ruvia::task<void> run_protocol_lane(ruvia::http_executor client, ruvia::http_pro
         check_client(co_await tun.tunnel()->stream().write(tmsg));
         check_client(co_await tun.tunnel()->stream().finish());
         std::string out;
-        while (auto c = (co_await tun.tunnel()->stream().read_text()).value()) {
+        while (auto c = unwrap_client(co_await tun.tunnel()->stream().read_text())) {
             out.append(*c);
         }
         EXPECT_EQ(out, tmsg);
@@ -364,10 +373,10 @@ ruvia::task<void> run_protocol_lane(ruvia::http_executor client, ruvia::http_pro
             auto udp = udp_res.tunnel()->stream().udp();
             const std::string dgram("udp-" + std::to_string(loop_idx));
             check_client(co_await udp.write(dgram));
-            const auto got = (co_await udp.read()).value();
+            const auto got = unwrap_client(co_await udp.read());
             EXPECT_TRUE(got && got->text() == dgram);
             check_client(co_await udp.finish());
-            EXPECT_FALSE((co_await udp.read()).value().has_value());
+            EXPECT_FALSE(unwrap_client(co_await udp.read()).has_value());
         }
     }
     ++completed_ops;
@@ -475,7 +484,7 @@ TEST(Ruvia, independent_http3_connect_retained_read_views_obey_inbound_budget) {
             auto accepted = co_await req.accept_tunnel();
             auto& t = accepted.tunnel();
             if (stopping) {
-                if (const auto b = (co_await t.read_text()).value()) {
+                if (const auto b = unwrap_client(co_await t.read_text())) {
                     check_client(co_await t.write(*b));
                 }
                 check_client(co_await t.finish());
@@ -829,10 +838,18 @@ TEST(Ruvia, http3_client_udp_tunnel_shutdown_and_reused_connection_retry) {
             if (s.tunnel_requested()) {
                 auto accepted = co_await s.accept_tunnel();
                 auto udp = accepted.tunnel().udp();
-                while (const auto pkt = (co_await udp.read()).value()) {
-                    check_client(co_await udp.write(pkt->text()));
+                for (;;) {
+                    const auto packet = co_await udp.read();
+                    if (!packet) {
+                        // Client shutdown aborts all three live tunnels.
+                        EXPECT_EQ(packet.error(), std::make_error_code(std::errc::connection_aborted));
+                        co_return;
+                    }
+                    if (!*packet) {
+                        co_return;
+                    }
+                    check_client(co_await udp.write((*packet)->text()));
                 }
-                co_return;
             }
             if (path == "/hello") {
                 s.response().set(ruvia::response::text("hello"));
@@ -870,7 +887,8 @@ TEST(Ruvia, http3_client_udp_tunnel_shutdown_and_reused_connection_retry) {
                 if (o1.tunnel() && o2.tunnel() && o3.tunnel()) {
                     auto u1 = o1.tunnel()->stream().udp(), u2 = o2.tunnel()->stream().udp(), u3 = o3.tunnel()->stream().udp();
                     check_client(co_await u1.write("ping"));
-                    EXPECT_EQ((co_await u1.read()).value()->text(), "ping");
+                    const auto ping = unwrap_client(co_await u1.read());
+                    EXPECT_TRUE(ping && ping->text() == "ping");
                     auto def_read = u2.read();
                     auto def_write = u3.write("after-shutdown");
                     std::optional<std::error_code> suspended_err;

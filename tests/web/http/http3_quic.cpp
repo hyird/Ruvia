@@ -57,6 +57,7 @@
 #include "worker_task_fixture.h"
 
 namespace http3_quic_test {
+using ruvia::http_client_test::unwrap_client;
 using namespace std::chrono_literals;
 
 template <typename T>
@@ -403,12 +404,12 @@ private:
 };
 
 ruvia::task<std::string> read_text(ruvia::http_client_response& resp) {
-    auto b = (co_await resp.bytes()).value();
+    auto b = unwrap_client(co_await resp.bytes());
     co_return std::string(b.text());
 }
 
 ruvia::task<std::string> get_text(ruvia::http_executor c, std::string_view p) {
-    auto r = (co_await c.get(p).send()).value();
+    auto r = unwrap_client(co_await c.get(p).send());
     EXPECT_TRUE(r.ok());
     co_return co_await read_text(r);
 }
@@ -521,7 +522,7 @@ struct route_obs final {
 };
 
 ruvia::task<route_obs> observe_route(ruvia::http_executor c, ruvia::http_client_request_options opts) {
-    auto r = (co_await c.get("/resumption/route").configure(std::move(opts)).send()).value();
+    auto r = unwrap_client(co_await c.get("/resumption/route").configure(std::move(opts)).send());
     EXPECT_TRUE(r.ok() && r.protocol_version() == ruvia::http_protocol_version::http3);
     const auto t = co_await read_text(r);
     const auto p1 = t.find('|'), p2 = t.find('|', p1 + 1), p3 = t.find('|', p2 + 1);
@@ -1034,7 +1035,6 @@ TEST(Ruvia, http3_migration_waiting_for_handshake_confirmation_allows_worker_can
 }
 
 TEST(Ruvia, http3_client_stream_admission_timeout_preserves_active_tunnel) {
-    using ruvia::http_client_test::unwrap_client;
     ruvia::test::tls_identity identity("localhost");
     ruvia::configure_http3_server_tls_context(*identity.context_.native_handle(), ruvia::http3_quic_early_data::disabled);
     run_on_pool(1, [&identity](ruvia::worker_ref loop) -> ruvia::task<void> {
@@ -1086,7 +1086,7 @@ TEST(Ruvia, http3_client_stream_admission_timeout_preserves_active_tunnel) {
                 ruvia::http_client_test::check_client(co_await tunnel.stream().write("still open"));
                 ruvia::http_client_test::check_client(co_await tunnel.stream().finish());
                 std::string echoed;
-                while (auto chunk = (co_await tunnel.stream().read_text()).value()) {
+                while (auto chunk = unwrap_client(co_await tunnel.stream().read_text())) {
                     echoed.append(*chunk);
                 }
                 EXPECT_EQ(echoed, prefix + "still open");
@@ -1104,7 +1104,6 @@ TEST(Ruvia, http3_client_stream_admission_timeout_preserves_active_tunnel) {
 }
 
 TEST(Ruvia, http3_websocket_reselects_tcp_without_replaying_or_disabling_alt_svc) {
-    using ruvia::http_client_test::unwrap_client;
     ruvia::test::tls_identity identity("localhost");
     ruvia::configure_http3_server_tls_context(*identity.context_.native_handle(), ruvia::http3_quic_early_data::disabled);
     asio::io_context ports;
@@ -1195,7 +1194,7 @@ TEST(Ruvia, http3_websocket_reselects_tcp_without_replaying_or_disabling_alt_svc
                     } else {
                         auto ws = unwrap_client(std::move(opened));
                         EXPECT_EQ(ws.subprotocol(), "chat");
-                        const auto greeting = (co_await ws.read()).value();
+                        const auto greeting = unwrap_client(co_await ws.read());
                         EXPECT_TRUE(greeting && greeting->text() == (versions.http2_ ? "h2" : "http/1.1"));
                         ruvia::http_client_test::check_client(co_await ws.close());
                         if (single_slot) {
@@ -1249,14 +1248,14 @@ TEST(Ruvia, http3_alt_svc_scopes_421_to_the_selected_service_and_origin) {
             const auto tcp = ruvia::http_protocol_version::http11;
             const auto h3 = ruvia::http_protocol_version::http3;
             const auto reject = [&](ruvia::http_client_request_options options, std::string_view field, ruvia::http_protocol_version version) -> ruvia::task<void> {
-                auto response = (co_await client.get("/resumption/misdirected").configure(std::move(options)).set_header("x-advertise-alternative", field).set_header("Alt-Used", "caller.example").send()).value();
+                auto response = unwrap_client(co_await client.get("/resumption/misdirected").configure(std::move(options)).set_header("x-advertise-alternative", field).set_header("Alt-Used", "caller.example").send());
                 EXPECT_EQ(response.status(), ruvia::http_status::misdirected_request);
                 EXPECT_EQ(response.protocol_version(), version);
                 EXPECT_EQ(response.header("alt-svc"), field);
                 (void)co_await read_text(response);
             };
             const auto fetch = [&](ruvia::http_client_request_options options, std::string_view field, ruvia::http_protocol_version version, std::optional<std::string_view> used = std::nullopt) -> ruvia::task<void> {
-                auto response = (co_await client.get("/resumption/route").configure(std::move(options)).set_header("x-advertise-alternative", field).send()).value();
+                auto response = unwrap_client(co_await client.get("/resumption/route").configure(std::move(options)).set_header("x-advertise-alternative", field).send());
                 EXPECT_TRUE(response.ok());
                 EXPECT_EQ(response.protocol_version(), version);
                 EXPECT_EQ(response.header("x-received-alt-used"), used);
@@ -1277,10 +1276,10 @@ TEST(Ruvia, http3_alt_svc_scopes_421_to_the_selected_service_and_origin) {
             co_await reject(std::move(direct), "clear", h3);
 
             // Reject the first alternative, preserving the second even though the 421 says clear.
-            auto rejected = (co_await client.get("/resumption/misdirected").configure(route_options("A.LOCALHOST:443", "a.localhost")).set_header("x-advertise-alternative", "clear").send()).value();
+            auto rejected = unwrap_client(co_await client.get("/resumption/misdirected").configure(route_options("A.LOCALHOST:443", "a.localhost")).set_header("x-advertise-alternative", "clear").send());
             EXPECT_EQ(rejected.status(), ruvia::http_status::misdirected_request);
             EXPECT_EQ(rejected.header("x-received-alt-used"), "A.LOCALHOST:" + first);
-            auto next = (co_await client.get("/resumption/misdirected").set_header("x-advertise-alternative", advertise).send()).value();
+            auto next = unwrap_client(co_await client.get("/resumption/misdirected").set_header("x-advertise-alternative", advertise).send());
             EXPECT_EQ(next.status(), ruvia::http_status::misdirected_request);
             EXPECT_EQ(next.header("x-received-alt-used"), "a.localhost:" + second);
             (void)co_await read_text(rejected);
@@ -1322,7 +1321,7 @@ TEST(Ruvia, http3_outbound_alt_svc_isolation_425_retry_origin_reprioritize_and_s
                 if (caller) {
                     req.set_header("Alt-Used", *caller);
                 }
-                auto r = (co_await std::move(req).send()).value();
+                auto r = unwrap_client(co_await std::move(req).send());
                 auto h = r.header("x-received-alt-used");
                 std::optional<std::string> owned = h ? std::optional<std::string>(*h) : std::nullopt;
                 (void)co_await read_text(r);
@@ -1337,18 +1336,18 @@ TEST(Ruvia, http3_outbound_alt_svc_isolation_425_retry_origin_reprioritize_and_s
             auto direct_opts = route_options("a.localhost:443");
             direct_opts.versions_ = {.http1_ = false, .http2_ = false, .http3_ = true};
             direct_opts.dial_port_ = ruvia::port_number(udp_port);
-            auto direct = (co_await c.get("/resumption/route").configure(std::move(direct_opts)).send()).value();
+            auto direct = unwrap_client(co_await c.get("/resumption/route").configure(std::move(direct_opts)).send());
             EXPECT_TRUE(direct.protocol_version() == ruvia::http_protocol_version::http3 && !direct.header("x-received-alt-used"));
             (void)co_await read_text(direct);
 
             const auto explicit_ep = "localhost:" + std::to_string(udp_port);
             auto tcp_opts = route_options(auth_a);
             tcp_opts.versions_ = {.http2_ = false, .http3_ = false};
-            auto adv = (co_await c.get("/resumption/route").configure(std::move(tcp_opts)).set_header("x-advertise-alternative", "h3=\"" + explicit_ep + '"').send()).value();
+            auto adv = unwrap_client(co_await c.get("/resumption/route").configure(std::move(tcp_opts)).set_header("x-advertise-alternative", "h3=\"" + explicit_ep + '"').send());
             (void)co_await read_text(adv);
-            auto up = (co_await c.post("/resumption/route").configure(route_options(auth_a)).upload()).value();
+            auto up = unwrap_client(co_await c.post("/resumption/route").configure(route_options(auth_a)).upload());
             EXPECT_TRUE((co_await up.body().write(std::string_view("streamed"))).has_value() && (co_await up.body().finish()).has_value());
-            auto ur = (co_await up.response()).value();
+            auto ur = unwrap_client(co_await up.response());
             EXPECT_TRUE(ur.protocol_version() == ruvia::http_protocol_version::http3 && ur.header("x-received-alt-used") == explicit_ep);
             (void)co_await read_text(ur);
         });
@@ -1389,27 +1388,27 @@ TEST(Ruvia, http3_outbound_alt_svc_isolation_425_retry_origin_reprioritize_and_s
             EXPECT_EQ(co_await get_text(c, "/resumption/safe"), "one-rtt");
             (void)co_await ruvia::sleep_for(owner.worker(), 250ms);
             const auto before = early_retries.load();
-            auto r425 = (co_await c.get("/resumption/retry").query("slow", "1").configure({.timeouts_ = {.acquire_ = 150ms}}).send()).value();
+            auto r425 = unwrap_client(co_await c.get("/resumption/retry").query("slow", "1").configure({.timeouts_ = {.acquire_ = 150ms}}).send());
             EXPECT_TRUE(co_await read_text(r425) == "retried" && early_retries.load() - before == 1U);
             (void)co_await ruvia::sleep_for(owner.worker(), 250ms);
-            auto previous_hop = (co_await c.get("/resumption/retry").set_header("Early-Data", "1").send()).value();
+            auto previous_hop = unwrap_client(co_await c.get("/resumption/retry").set_header("Early-Data", "1").send());
             EXPECT_EQ(previous_hop.status(), ruvia::http_status::too_early);
             EXPECT_TRUE(co_await read_text(previous_hop) == "retry" && early_retries.load() - before == 2U);
             (void)co_await ruvia::sleep_for(owner.worker(), 250ms);
-            auto rbody = (co_await c.get("/resumption/body").body("buffered").send()).value();
+            auto rbody = unwrap_client(co_await c.get("/resumption/body").body("buffered").send());
             EXPECT_EQ(co_await read_text(rbody), "one-rtt:buffered");
-            auto radv = (co_await c.get("/resumption/advertise").set_header("priority", "u=4, i").send()).value();
+            auto radv = unwrap_client(co_await c.get("/resumption/advertise").set_header("priority", "u=4, i").send());
             EXPECT_TRUE(co_await read_text(radv) == "u=4,i=1" && radv.header("priority") == std::optional<std::string_view>("u=2, i"));
             const auto adv = c.next_advertisement();
             EXPECT_TRUE(adv && adv->origins() != nullptr && adv->protocol_version() == ruvia::http_protocol_version::http3);
             if (adv && adv->origins() != nullptr) {
                 EXPECT_EQ(adv->origins()->origins_, (std::vector<std::string>{"https://localhost:8443", "https://api.localhost:8443"}));
             }
-            auto rpri = (co_await c.get("/resumption/reprioritize").set_header("priority", "u=6").send()).value();
+            auto rpri = unwrap_client(co_await c.get("/resumption/reprioritize").set_header("priority", "u=6").send());
             const auto first = co_await rpri.body().read_text();
             EXPECT_TRUE(first && *first && **first == "u=6,i=0\n" && rpri.reprioritize({.urgency_ = ruvia::http_priority_urgency(1), .incremental_ = true}).has_value());
             std::string rem;
-            while (auto chunk = (co_await rpri.body().read_text()).value()) {
+            while (auto chunk = unwrap_client(co_await rpri.body().read_text())) {
                 rem.append(*chunk);
             }
             EXPECT_EQ(rem, "u=1,i=1");
@@ -1418,10 +1417,10 @@ TEST(Ruvia, http3_outbound_alt_svc_isolation_425_retry_origin_reprioritize_and_s
             EXPECT_EQ(co_await get_text(owner.executor(), "/resumption/safe"), "one-rtt");
         });
         co_await with_client(loop, decomp_cfg, [](ruvia::http_client& owner) -> ruvia::task<void> {
-            auto r = (co_await owner.executor().get("/resumption/gzip").send()).value();
+            auto r = unwrap_client(co_await owner.executor().get("/resumption/gzip").send());
             const auto body = co_await r.body().read_text();
             EXPECT_TRUE(!body && body.error().code() == ruvia::make_error_code(ruvia::http_client_errc::response_too_large));
-            auto rec = (co_await owner.executor().get("/resumption/safe").send()).value();
+            auto rec = unwrap_client(co_await owner.executor().get("/resumption/safe").send());
             EXPECT_TRUE(co_await read_text(rec) == "one-rtt" && rec.connection_info().id_ == r.connection_info().id_);
         });
     });
@@ -1459,7 +1458,7 @@ TEST(Ruvia, http3_outbound_migration_cid_replenishment_and_cancellation) {
                     auto c = owner.executor();
                     ruvia::http_client_request_options wo;
                     wo.dial_host_.emplace("127.0.0.1");
-                    auto warm = (co_await c.get("/resumption/safe").configure(std::move(wo)).send()).value();
+                    auto warm = unwrap_client(co_await c.get("/resumption/safe").configure(std::move(wo)).send());
                     (void)co_await read_text(warm);
                     relay.block();
                     ruvia::stop_source stop;
@@ -1722,7 +1721,7 @@ TEST(Ruvia, http3_outbound_concurrent_stress_and_edge_cases) {
                 scope.spawn([](ruvia::http_executor c, ruvia::http_executor rc, int id) -> ruvia::task<void> {
                     EXPECT_EQ(co_await get_text(c, "/resumption/retry"), "retried");
                     const std::string p("p-" + std::to_string(id));
-                    auto r2 = (co_await c.get("/resumption/body").body(p).send()).value();
+                    auto r2 = unwrap_client(co_await c.get("/resumption/body").body(p).send());
                     const auto t2 = co_await read_text(r2);
                     EXPECT_TRUE(t2 == "early:" + p || t2 == "one-rtt:" + p);
                     EXPECT_EQ(co_await get_text(rc, "/resumption/safe"), "one-rtt");
@@ -1750,9 +1749,9 @@ TEST(Ruvia, http3_outbound_concurrent_stress_and_edge_cases) {
         (void)raw_udp.send_to(asio::buffer(zero_cid), ep, 0, se);
         co_await with_client(loop, edge_cfg, [](ruvia::http_client& owner) -> ruvia::task<void> {
             auto c = owner.executor();
-            auto up = (co_await c.post("/resumption/route").upload({.expectation_ = ruvia::http_client_request_expectation::continue_, .continue_timeout_ = 25ms})).value();
+            auto up = unwrap_client(co_await c.post("/resumption/route").upload({.expectation_ = ruvia::http_client_request_expectation::continue_, .continue_timeout_ = 25ms}));
             EXPECT_TRUE((co_await up.body().write(std::string_view("chunk-a"))).has_value() && (co_await up.body().finish()).has_value());
-            auto ur = (co_await up.response()).value();
+            auto ur = unwrap_client(co_await up.response());
             EXPECT_TRUE(ur.ok() && ur.protocol_version() == ruvia::http_protocol_version::http3);
             (void)co_await read_text(ur);
             EXPECT_THROW((void)ruvia::ip_address(std::string_view("127.0.0.1\0bad", 13)), std::invalid_argument);

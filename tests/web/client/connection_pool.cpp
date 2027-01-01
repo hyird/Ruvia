@@ -454,16 +454,16 @@ TEST(Ruvia, http_capsule_client_retains_payloads_across_reads_and_rejects_trunca
             std::optional<ruvia::http_capsule> retained;
             {
                 auto stream = result.tunnel()->stream().capsules();
-                retained = (co_await stream.read()).value();
+                retained = unwrap_client(co_await stream.read());
                 EXPECT_TRUE(retained && retained->type() == 17 && retained->text() == first_payload);
                 const auto second_res = co_await stream.read();
                 if (truncated) {
                     EXPECT_TRUE(!second_res && second_res.error() == std::errc::protocol_error);
                 } else {
                     EXPECT_TRUE(second_res && *second_res && (*second_res)->type() == 18 && (*second_res)->text() == second_payload);
-                    const auto empty = (co_await stream.read()).value();
+                    const auto empty = unwrap_client(co_await stream.read());
                     EXPECT_TRUE(empty && empty->type() == 19 && empty->text().empty());
-                    EXPECT_FALSE((co_await stream.read()).value().has_value());
+                    EXPECT_FALSE(unwrap_client(co_await stream.read()).has_value());
                     check_client(co_await stream.finish());
                 }
             }

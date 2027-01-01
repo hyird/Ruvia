@@ -251,7 +251,7 @@ void check_server_closes_first(bool client_initiates, bool server_closes) {
         if (client_initiates) {
             check_client(co_await ws.close({}));
         } else {
-            EXPECT_FALSE((co_await ws.read()).value().has_value());
+            EXPECT_FALSE(unwrap_client(co_await ws.read()).has_value());
         }
         EXPECT_TRUE(!ws.connected() && ws.peer_close_code() == std::optional<ruvia::websocket_close_code>(ruvia::websocket_close_status::normal_closure) && ws.peer_close_reason() == "bye");
         EXPECT_EQ(ws.termination(), client_initiates ? ruvia::websocket_termination::local_close : ruvia::websocket_termination::peer_close);
@@ -328,7 +328,7 @@ TEST(Ruvia, websocket_client_negotiates_deflate_and_enforces_single_lane_concurr
             EXPECT_TRUE(co_await throws_on_await<std::logic_error>(ws.close({})));
             ruvia::task_group reading(worker);
             reading.spawn([](auto op, std::string& out) -> ruvia::task<void> {
-                const auto msg = (co_await std::move(op)).value();
+                const auto msg = unwrap_client(co_await std::move(op));
                 if (msg) {
                     out.assign(msg->text());
                 }
@@ -340,7 +340,7 @@ TEST(Ruvia, websocket_client_negotiates_deflate_and_enforces_single_lane_concurr
         }
         EXPECT_EQ(first_payload, payload);
         check_client(co_await std::move(second));
-        const auto second_msg = (co_await std::move(second_read)).value();
+        const auto second_msg = unwrap_client(co_await std::move(second_read));
         EXPECT_TRUE(second_msg && second_msg->text() == payload);
         for (const bool borrowed : {true, false}) {
             const std::string src(payload);
@@ -348,7 +348,7 @@ TEST(Ruvia, websocket_client_negotiates_deflate_and_enforces_single_lane_concurr
                 ? ws.send_borrowed(ruvia::websocket_message::borrow(ruvia::websocket_opcode::text, src))
                 : ws.binary(std::as_bytes(std::span(std::string_view(src))));
             check_client(co_await std::move(op));
-            const auto msg = (co_await ws.read()).value();
+            const auto msg = unwrap_client(co_await ws.read());
             EXPECT_TRUE(msg && msg->text() == payload && ws.connected());
         }
         client.request_stop();
@@ -618,7 +618,7 @@ TEST(Ruvia, websocket_client_reads_large_frame_and_rejects_untrusted_tls_peer) {
     },
         [&](ruvia::http_client& client) -> ruvia::task<void> {
         auto ws = unwrap_client(co_await client.executor().websocket("/").max_message_bytes(payload.size()).connect());
-        const auto msg = (co_await ws.read()).value();
+        const auto msg = unwrap_client(co_await ws.read());
         matched = msg && msg->text() == payload;
         check_client(co_await ws.close({}));
     });
@@ -765,7 +765,7 @@ TEST(Ruvia, websocket_client_opening_limits_do_not_bound_messages_or_disable_htt
     },
         [](ruvia::http_client& client) -> ruvia::task<void> {
         auto ws = unwrap_client(co_await client.executor().with_options({.timeout_ = 100ms}).websocket("/").configure({.timeouts_ = {.read_ = 60ms}}).lifecycle({.heartbeat_ = {.ping_interval_ = 20ms, .pong_timeout_ = 1s}}).connect());
-        const auto message = (co_await ws.read({.timeout_ = 2s})).value();
+        const auto message = unwrap_client(co_await ws.read({.timeout_ = 2s}));
         EXPECT_TRUE(message && message->text() == "ready");
         EXPECT_EQ(co_await system_error_code(ws.read({.timeout_ = 10ms})), std::make_error_code(std::errc::timed_out));
         EXPECT_TRUE(ws.connected());
@@ -820,11 +820,11 @@ TEST(Ruvia, websocket_client_heartbeat_policy_and_failure_termination) {
                 EXPECT_TRUE(ws.connected());
             }
             check_client(co_await ws.text("check"));
-            const auto ready = (co_await ws.read()).value();
+            const auto ready = unwrap_client(co_await ws.read());
             EXPECT_TRUE(ready && ready->text() == "ready");
             if (enabled) {
                 const auto started = std::chrono::steady_clock::now();
-                EXPECT_FALSE((co_await ws.read()).value().has_value());
+                EXPECT_FALSE(unwrap_client(co_await ws.read()).has_value());
                 EXPECT_TRUE(std::chrono::steady_clock::now() - started < 2s && ws.termination() == ruvia::websocket_termination::timeout);
             } else {
                 check_client(co_await ws.close());
@@ -875,7 +875,7 @@ TEST(Ruvia, websocket_client_heartbeat_policy_and_failure_termination) {
             if (scenario == scenario_t::aborted) {
                 ws.abort();
             } else {
-                EXPECT_FALSE((co_await ws.read()).value().has_value());
+                EXPECT_FALSE(unwrap_client(co_await ws.read()).has_value());
             }
             ws.abort();  // Later abort keeps the first cause.
             termination = ws.termination();
@@ -926,7 +926,7 @@ TEST(Ruvia, websocket_client_pong_progress_while_idle_and_read_progress_during_w
         auto ws = unwrap_client(co_await client.executor().websocket("/").lifecycle({.heartbeat_ = {.ping_interval_ = 20ms, .pong_timeout_ = 50ms}}).connect());
         (void)co_await ruvia::sleep_for(worker, 300ms);
         connected_before_read = ws.connected();
-        const auto msg = (co_await ws.read()).value();
+        const auto msg = unwrap_client(co_await ws.read());
         received = msg && msg->text() == "ready";
         check_client(co_await ws.close({}));
     });
@@ -960,7 +960,7 @@ TEST(Ruvia, websocket_client_pong_progress_while_idle_and_read_progress_during_w
         auto ws = unwrap_client(co_await client.executor().websocket("/").connect());
         ruvia::task_group reader(worker);
         reader.spawn([](ruvia::websocket& s, std::size_t& w, std::size_t& w_before, bool& rec) -> ruvia::task<void> {
-            const auto msg = (co_await s.read()).value();
+            const auto msg = unwrap_client(co_await s.read());
             w_before = w;
             rec = msg && msg->text() == "hello";
         }(ws, writes, writes_before_read, read_received));

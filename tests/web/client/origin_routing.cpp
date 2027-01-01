@@ -795,7 +795,7 @@ TEST(Ruvia, http_client_upgrade_tunnels_follow_their_own_idle_timeout) {
         if (auto opened = unwrap_client(co_await upgrade({})); auto* t = opened.tunnel()) {
             (void)co_await ruvia::sleep_for(worker, 150ms);
             check_client(co_await t->stream().write(std::string_view("ping")));
-            EXPECT_EQ((co_await t->stream().read_text()).value(), std::optional<std::string_view>("ping"));
+            EXPECT_EQ(unwrap_client(co_await t->stream().read_text()), std::optional<std::string_view>("ping"));
         } else {
             ADD_FAILURE();
         }
@@ -803,7 +803,7 @@ TEST(Ruvia, http_client_upgrade_tunnels_follow_their_own_idle_timeout) {
             for (int r = 0; r != 2; ++r) {
                 (void)co_await ruvia::sleep_for(worker, 75ms);
                 check_client(co_await t->stream().write(std::string_view("tick")));
-                EXPECT_EQ((co_await t->stream().read_text()).value(), std::optional<std::string_view>("tick"));
+                EXPECT_EQ(unwrap_client(co_await t->stream().read_text()), std::optional<std::string_view>("tick"));
             }
             EXPECT_EQ(co_await system_error_code(t->stream().read()), std::make_error_code(std::errc::timed_out));
         } else {
@@ -1078,17 +1078,26 @@ TEST(Ruvia, http3_client_tunnels_preserve_request_timeout_while_websockets_are_e
                 if (s.request().protocol() == "websocket") {
                     auto acc = co_await s.accept_websocket();
                     if (auto* ws = acc.session()) {
-                        while (const auto m = (co_await ws->read()).value()) {
+                        while (const auto m = unwrap_client(co_await ws->read())) {
                             check_client(co_await ws->text(m->text()));
                         }
                     }
                 } else if (s.tunnel_requested()) {
                     auto accepted = co_await s.accept_tunnel();
                     auto& t = accepted.tunnel();
-                    while (const auto c = (co_await t.read_text()).value()) {
-                        check_client(co_await t.write(std::string(*c)));
+                    for (;;) {
+                        const auto chunk = co_await t.read_text();
+                        if (!chunk) {
+                            // The request deadline resets CONNECT, not the whole connection.
+                            EXPECT_EQ(chunk.error(), std::make_error_code(std::errc::connection_reset));
+                            co_return;
+                        }
+                        if (!*chunk) {
+                            check_client(co_await t.finish());
+                            co_return;
+                        }
+                        check_client(co_await t.write(std::string(**chunk)));
                     }
-                    check_client(co_await t.finish());
                 }
             }});
             server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = https_port.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}}}, .dispatch_ = ruvia::http_dispatch::request_stream, .transport_ = ruvia::http3_service{.port_ = http3_port.endpoint().port()}}});
@@ -1103,7 +1112,7 @@ TEST(Ruvia, http3_client_tunnels_preserve_request_timeout_while_websockets_are_e
                         EXPECT_EQ(t->protocol_version(), ruvia::http_protocol_version::http3);
                         (void)co_await ruvia::sleep_for(w, 100ms);
                         check_client(co_await t->stream().write(std::string_view("ping")));
-                        EXPECT_EQ((co_await t->stream().read_text()).value(), std::optional<std::string_view>("ping"));
+                        EXPECT_EQ(unwrap_client(co_await t->stream().read_text()), std::optional<std::string_view>("ping"));
                         EXPECT_EQ(co_await system_error_code(t->stream().read()), std::make_error_code(std::errc::timed_out));
                     } else {
                         ADD_FAILURE();
@@ -1111,7 +1120,7 @@ TEST(Ruvia, http3_client_tunnels_preserve_request_timeout_while_websockets_are_e
                     auto ws = unwrap_client(co_await client.executor().websocket("/ws").connect());
                     (void)co_await ruvia::sleep_for(w, 350ms);
                     check_client(co_await ws.text("alive"));
-                    const auto reply = (co_await ws.read()).value();
+                    const auto reply = unwrap_client(co_await ws.read());
                     EXPECT_TRUE(reply && reply->text() == "alive");
                     check_client(co_await ws.close());
                 });

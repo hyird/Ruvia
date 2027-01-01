@@ -22,6 +22,7 @@
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
@@ -371,12 +372,12 @@ TEST(Ruvia, http1_offloaded_decoding_and_proxy_adopted_prefix_budgets) {
         ruvia::http_client client(loop, {.base_url_ = url, .versions_ = {.http2_ = false}});
         co_await server.start();
         for (const auto& [coding, payload] : std::array<std::pair<std::string_view, std::string_view>, 2>{{{"gzip", *fits_gz}, {"gzip, gzip", *stacked}}}) {
-            auto ok = (co_await client.executor().post("/inbound-buffered").set_header("Content-Encoding", coding).body(payload).send()).value();
-            const auto b = (co_await ok.bytes()).value();
+            auto ok = ruvia::http_client_test::unwrap_client(co_await client.executor().post("/inbound-buffered").set_header("Content-Encoding", coding).body(payload).send());
+            const auto b = ruvia::http_client_test::unwrap_client(co_await ok.bytes());
             EXPECT_TRUE(ok.status() == ruvia::http_status::ok && b.text() == std::to_string(fits_inflated.size()));
         }
-        auto bomb = (co_await client.executor().post("/inbound-buffered").set_header("Content-Encoding", "gzip").body(*bomb_gz).send()).value();
-        const auto bb = (co_await bomb.bytes()).value();
+        auto bomb = ruvia::http_client_test::unwrap_client(co_await client.executor().post("/inbound-buffered").set_header("Content-Encoding", "gzip").body(*bomb_gz).send());
+        const auto bb = ruvia::http_client_test::unwrap_client(co_await bomb.bytes());
         EXPECT_TRUE(bomb.status() == ruvia::http_status::service_unavailable && bb.text().find("inbound_buffer_limit") != std::string_view::npos);
         co_await client.shutdown();
         co_await server.shutdown();
@@ -492,8 +493,8 @@ TEST(Ruvia, http2_inbound_budgets_tunnel_transfer_body_503_and_held_view) {
         ruvia::http_client client(loop, {.base_url_ = url, .versions_ = {.http1_ = false, .http2_ = true}});
         const std::string payload(16000, 'h');
         for (const std::string_view p : {"/inbound-buffered", "/inbound-stream"}) {
-            auto r = (co_await client.executor().post(p).body(payload).send()).value();
-            const auto b = (co_await r.bytes()).value();
+            auto r = ruvia::http_client_test::unwrap_client(co_await client.executor().post(p).body(payload).send());
+            const auto b = ruvia::http_client_test::unwrap_client(co_await r.bytes());
             EXPECT_TRUE(r.status() == ruvia::http_status::service_unavailable && b.text().find("inbound_buffer_limit") != std::string_view::npos);
         }
         co_await client.shutdown();

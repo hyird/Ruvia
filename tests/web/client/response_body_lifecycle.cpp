@@ -699,10 +699,10 @@ TEST(Ruvia, http_client_tunnel_claims_output_when_started_and_retires_after_abor
                 check_client(co_await std::move(second));
                 check_client(co_await std::move(ending));
                 std::string echoed;
-                if (const auto bytes = (co_await std::move(reading)).value()) {
+                if (const auto bytes = unwrap_client(co_await std::move(reading))) {
                     echoed.append(reinterpret_cast<const char*>(bytes->data()), bytes->size());
                 }
-                while (const auto bytes = (co_await tunnel->stream().read()).value()) {
+                while (const auto bytes = unwrap_client(co_await tunnel->stream().read())) {
                     echoed.append(reinterpret_cast<const char*>(bytes->data()), bytes->size());
                 }
                 EXPECT_EQ(echoed, "abcdef");

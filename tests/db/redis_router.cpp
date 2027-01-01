@@ -9,6 +9,7 @@
 #include <asio/io_context.hpp>
 #include <gtest/gtest.h>
 
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/context.h"
 #include "ruvia/http_client.h"
@@ -36,13 +37,11 @@ ruvia::task<std::pair<std::string, std::string>> http_get(ruvia::http_client& cl
     if (!cookie.empty()) {
         req.set_header("Cookie", cookie);
     }
-    auto resp = co_await std::move(req).send();
-    EXPECT_TRUE(resp.has_value()) << path;
-    std::string sc(resp ? resp->header("Set-Cookie").value_or("") : "");
+    auto resp = ruvia::http_client_test::unwrap_client(co_await std::move(req).send());
+    std::string sc(resp.header("Set-Cookie").value_or(""));
     sc = sc.substr(0, sc.find(';'));
-    const auto body = resp ? co_await resp->bytes() : tl::unexpected(resp.error());
-    EXPECT_TRUE(body.has_value()) << path;
-    co_return std::pair<std::string, std::string>(body ? body->text() : std::string_view{}, std::move(sc));
+    const auto body = ruvia::http_client_test::unwrap_client(co_await resp.bytes());
+    co_return std::pair<std::string, std::string>(body.text(), std::move(sc));
 }
 
 ruvia::task<void> run_router_lending(asio::io_context& io, ruvia::worker_ref loop, ruvia::worker_ref worker, std::uint16_t redis_port) {
@@ -80,10 +79,10 @@ ruvia::task<void> run_router_lending(asio::io_context& io, ruvia::worker_ref loo
                 co_return ruvia::response::text("plain");
             });
             r.add("GET", "/relay", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                auto up = co_await ruvia::http(c).get("/plain").send();
-                const auto body = co_await up.value().bytes();
+                auto up = ruvia::http_client_test::unwrap_client(co_await ruvia::http(c).get("/plain").send());
+                const auto body = ruvia::http_client_test::unwrap_client(co_await up.bytes());
                 const auto stored = co_await ruvia::redis(c).get("absent");
-                co_return ruvia::response::text(std::string(body.value().text()) + (stored ? ":stored" : ":absent"));
+                co_return ruvia::response::text(std::string(body.text()) + (stored ? ":stored" : ":absent"));
             });
         });
         routes.freeze();

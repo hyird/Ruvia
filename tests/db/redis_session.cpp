@@ -19,6 +19,7 @@
 
 #include "backend_harness_common.h"
 #include "db/redis_session_peer.h"
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/context.h"
 #include "ruvia/crypto.h"
@@ -50,11 +51,10 @@ ruvia::task<http_reply> get_http(ruvia::http_client& client, std::string_view pa
     if (!cookie.empty()) {
         req.set_header("Cookie", cookie);
     }
-    auto resp = co_await std::move(req).send();
-    auto& r = resp.value();
+    auto r = ruvia::http_client_test::unwrap_client(co_await std::move(req).send());
     std::string sc(r.header("Set-Cookie").value_or(""));
-    const auto body = co_await r.bytes();
-    co_return http_reply{r.status(), std::string(body.value().text()), sc.substr(0, sc.find(';')), std::move(r).take_headers()};
+    const auto body = ruvia::http_client_test::unwrap_client(co_await r.bytes());
+    co_return http_reply{r.status(), std::string(body.text()), sc.substr(0, sc.find(';')), std::move(r).take_headers()};
 }
 
 ruvia::task<http_reply> expect_ok(ruvia::http_client& client, std::string_view path, std::string_view cookie, std::string_view expected) {

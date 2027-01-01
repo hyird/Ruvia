@@ -1053,7 +1053,7 @@ TEST(Ruvia, asio_endpoint_conversions_dns_primitives_and_in_memory_mtls_tcp_clie
             check_client(co_await owner->write(chunks));
             check_client(co_await owner->finish());
             std::string reply;
-            while (const auto part = (co_await owner->read_text()).value()) {
+            while (const auto part = unwrap_client(co_await owner->read_text())) {
                 reply.append(*part);
             }
             EXPECT_EQ(reply, "ack:hello-mtls");

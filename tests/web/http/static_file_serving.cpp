@@ -29,6 +29,7 @@
 #include <gtest/gtest.h>
 
 #include "file/response_file.h"
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/borrowed_text.h"
@@ -762,24 +763,24 @@ TEST(Ruvia, static_precompressed_sidecars_revalidation_and_refresh_tracking) {
                 constexpr std::array<std::string_view, 2> prefs{"gzip;q=0.4, identity;q=0.8", "br, gzip;q=0.8, identity;q=0"};
                 std::array<std::string, 2> tags;
                 for (std::size_t i = 0; i < 2; ++i) {
-                    auto r = (co_await fetch(prefs[i])).value();
+                    auto r = ruvia::http_client_test::unwrap_client(co_await fetch(prefs[i]));
                     co_await check_body(r, i == 1);
                     tags[i] = std::string(r.header("ETag").value_or(""));
                     EXPECT_TRUE(tags[i].size() >= 2 && tags[i].front() == '"' && tags[i].back() == '"');
                 }
                 EXPECT_NE(tags[0], tags[1]);
-                auto tied = (co_await fetch("identity;q=0.5, gzip;q=0.5")).value();
+                auto tied = ruvia::http_client_test::unwrap_client(co_await fetch("identity;q=0.5, gzip;q=0.5"));
                 const bool gz = tied.header("Content-Encoding").has_value();
                 co_await check_body(tied, gz);
                 EXPECT_EQ(tied.header("ETag"), tags[gz ? 1 : 0]);
                 for (std::size_t i = 0; i < 2; ++i) {
                     for (const auto& tag : {tags[i], "W/" + tags[i]}) {
-                        auto cur = (co_await fetch(prefs[i], tag)).value();
+                        auto cur = ruvia::http_client_test::unwrap_client(co_await fetch(prefs[i], tag));
                         check_cache(cur);
                         const auto b = co_await cur.bytes();
                         EXPECT_TRUE(cur.status() == ruvia::http_status::not_modified && cur.header("ETag") == tags[i] && b && b->text().empty());
                     }
-                    auto other = (co_await fetch(prefs[i], "W/" + tags[1 - i])).value();
+                    auto other = ruvia::http_client_test::unwrap_client(co_await fetch(prefs[i], "W/" + tags[1 - i]));
                     co_await check_body(other, i == 1);
                     EXPECT_EQ(other.header("ETag"), tags[i]);
                 }

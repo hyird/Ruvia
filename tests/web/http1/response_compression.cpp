@@ -23,6 +23,7 @@
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
@@ -326,8 +327,8 @@ TEST(Ruvia, http2_compression_ws_failure_and_overlapping_decode) {
         ruvia::test::run_on_loop([&](const ruvia::worker_ref& loop) -> ruvia::task<void> {
             const std::string url = "http://127.0.0.1:" + std::to_string(server.endpoint().port());
             ruvia::http_client client(loop, {.base_url_ = url, .versions_ = {.http1_ = false}});
-            auto resp = (co_await client.executor().post("/comp-overlap").set_header("Content-Encoding", "gzip").body(std::move(*enc)).send()).value();
-            const auto rx = (co_await resp.bytes()).value();
+            auto resp = ruvia::http_client_test::unwrap_client(co_await client.executor().post("/comp-overlap").set_header("Content-Encoding", "gzip").body(std::move(*enc)).send());
+            const auto rx = ruvia::http_client_test::unwrap_client(co_await resp.bytes());
             EXPECT_TRUE(resp.status() == ruvia::http_status::ok && rx.text() == plain);
             co_await client.shutdown();
         });

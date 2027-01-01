@@ -536,7 +536,7 @@ TEST(Ruvia, http2_websocket_selects_upgrade_only_before_extended_connect_submiss
                 } else {
                     auto socket = unwrap_client(std::move(result));
                     EXPECT_EQ(socket.subprotocol(), "chat");
-                    const auto greeting = (co_await socket.read()).value();
+                    const auto greeting = unwrap_client(co_await socket.read());
                     EXPECT_TRUE(greeting && greeting->text() == "ready");
                 }
             }

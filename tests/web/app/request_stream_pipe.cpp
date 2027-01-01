@@ -8,6 +8,7 @@
 #include <asio/post.hpp>
 #include <tl/expected.hpp>
 
+#include "http_client_result.h"
 #include "request_stream_fixture.h"
 #include "ruvia/http_content_length.h"
 #include "ruvia/http_cookie.h"
@@ -257,7 +258,7 @@ ruvia::task<void> run_stream_tunnel_and_pipe_bounds(asio::io_context& io, const 
                 });
                 read_int += co_await fails_with_errc(ch.read({.timeout_ = 50ms}), std::errc::timed_out);
                 phase = 4;
-                const auto cap = (co_await ch.read()).value();
+                const auto cap = unwrap_client(co_await ch.read());
                 EXPECT_TRUE(cap.has_value());
                 read_int += co_await stop_pending_read(w, [&ch](ruvia::operation_options o) {
                     return ch.read(std::move(o));
@@ -274,7 +275,7 @@ ruvia::task<void> run_stream_tunnel_and_pipe_bounds(asio::io_context& io, const 
                 });
                 read_int += co_await fails_with_errc(ch.read({.timeout_ = 50ms}), std::errc::timed_out);
                 phase = 6;
-                const auto dg = (co_await ch.read()).value();
+                const auto dg = unwrap_client(co_await ch.read());
                 EXPECT_TRUE(dg.has_value());
                 prestopped += co_await fails_with_errc(ch.write(std::string_view("x"), stopped), std::errc::operation_canceled);
                 if (dg) {
@@ -382,8 +383,8 @@ ruvia::task<void> run_stream_tunnel_and_pipe_bounds(asio::io_context& io, const 
                 stop.request_stop();
                 EXPECT_TRUE(co_await fails_with_errc(ch.write(std::string_view("lost"), {.stop_token_ = stop.token()}), std::errc::operation_canceled) && co_await wait_phase(6)) << tgt.label_;
                 check_client(co_await ch.write(std::string_view("dgram")));
-                const auto echoed = (co_await ch.read()).value();
-                EXPECT_TRUE(echoed && echoed->text() == "dgram" && !(co_await ch.read()).value().has_value()) << tgt.label_;
+                const auto echoed = unwrap_client(co_await ch.read());
+                EXPECT_TRUE(echoed && echoed->text() == "dgram" && !unwrap_client(co_await ch.read()).has_value()) << tgt.label_;
                 check_client(co_await ch.finish());
             } else {
                 ADD_FAILURE() << tgt.label_;
@@ -1084,14 +1085,17 @@ TEST(Ruvia, response_options_preserve_forwarded_expiry_and_cookie_fields) {
                 EXPECT_FALSE(output.committed());
                 fields.erase("Connection");
                 auto accepted = co_await req.try_accept_tunnel({.headers_ = fields});
-                co_await echo_tunnel(accepted.value().tunnel());
+                if (!accepted) {
+                    ADD_FAILURE() << "Tunnel response rejected: " << testing::PrintToString(accepted.error());
+                    co_return;
+                }
+                co_await echo_tunnel(accepted->tunnel());
                 co_return;
             }
             if (req.request().path() == "/invalid") {
                 fields.set("Expires", "@");
                 const auto rejected = output.prepare_stream({.headers_ = fields});
-                EXPECT_FALSE(rejected);
-                EXPECT_EQ(rejected.error(), ruvia::http_response_head_error::invalid_message);
+                EXPECT_TRUE(!rejected && rejected.error() == ruvia::http_response_head_error::invalid_message);
                 EXPECT_FALSE(output.prepare({.status_ = ruvia::http_status::method_not_allowed}));
                 EXPECT_FALSE(output.prepare_stream({.status_ = ruvia::http_status::partial_content}));
                 fields.clear();
@@ -1106,13 +1110,29 @@ TEST(Ruvia, response_options_preserve_forwarded_expiry_and_cookie_fields) {
                 fields.set("x-source", "gateway");
                 auto prepared = output.prepare("buffered body", {.headers_ = fields});
                 fields.clear();
-                EXPECT_TRUE(co_await output.send(std::move(prepared.value())));
+                if (!prepared) {
+                    ADD_FAILURE() << "Buffered response rejected: " << testing::PrintToString(prepared.error());
+                    co_return;
+                }
+                EXPECT_TRUE(co_await output.send(std::move(*prepared)));
                 co_return;
             }
             auto prepared = output.prepare_stream({.headers_ = fields});
             fields.clear();
-            auto committed = co_await output.commit(std::move(prepared.value()));
-            auto& writer = committed.value().value();
+            if (!prepared) {
+                ADD_FAILURE() << "Stream response rejected: " << testing::PrintToString(prepared.error());
+                co_return;
+            }
+            auto committed = co_await output.commit(std::move(*prepared));
+            if (!committed) {
+                ADD_FAILURE() << "Stream commit failed: " << testing::PrintToString(committed.error());
+                co_return;
+            }
+            if (!*committed) {
+                ADD_FAILURE() << "Stream closed before writing the body";
+                co_return;
+            }
+            auto& writer = **committed;
             co_await writer.write("streamed body");
             co_await std::move(writer).finish();
         }},

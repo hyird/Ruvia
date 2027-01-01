@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include "file/response_file.h"
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
 #include "ruvia/asio_bridge.h"
@@ -479,12 +480,12 @@ TEST(Ruvia, http2_concurrent_credit_waiters_survive_stream_abandonment) {
             ruvia::http_client client(loop, {.base_url_ = url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = 5s, .versions_ = {.http1_ = false}});
             ruvia::task_group ops(worker);
             std::array<bool, 16> rx{};
-            EXPECT_TRUE((co_await client.executor().get(target).send()).value().ok());
+            EXPECT_TRUE(ruvia::http_client_test::unwrap_client(co_await client.executor().get(target).send()).ok());
             for (std::size_t i = 0; i < rx.size(); ++i) {
                 ops.spawn([](ruvia::http_executor ex, std::string_view t, std::string_view exp, std::size_t idx, std::array<bool, 16>& r) -> ruvia::task<void> {
-                    auto resp = (co_await ex.get(t).send()).value();
+                    auto resp = ruvia::http_client_test::unwrap_client(co_await ex.get(t).send());
                     if (idx % 3 != 0) {
-                        const auto b = (co_await resp.bytes()).value();
+                        const auto b = ruvia::http_client_test::unwrap_client(co_await resp.bytes());
                         r[idx] = resp.ok() && b.text() == exp;
                     }
                 }(client.executor(), target, expected, i, rx));
@@ -697,18 +698,18 @@ TEST(Ruvia, http2_client_early_final_upload_flow_control_and_retries) {
                     EXPECT_TRUE(!res && res.error().code() == ruvia::http_client_errc::protocol_error && res.error().request_written() && peer.requests_ == 2U);
                 } else if (mode == response_mode::refused) {
                 } else if (mode == response_mode::goaway_upload) {
-                    auto ex = (co_await client.executor().post("/upload").configure({.allow_replay_ = false}).upload({.content_length_ = 7})).value();
+                    auto ex = ruvia::http_client_test::unwrap_client(co_await client.executor().post("/upload").configure({.allow_replay_ = false}).upload({.content_length_ = 7}));
                     EXPECT_TRUE((co_await ex.body().write("payload")).has_value() && (co_await ex.body().finish()).has_value());
-                    auto resp = (co_await ex.response()).value();
-                    const auto rb = (co_await resp.bytes()).value();
+                    auto resp = ruvia::http_client_test::unwrap_client(co_await ex.response());
+                    const auto rb = ruvia::http_client_test::unwrap_client(co_await resp.bytes());
                     EXPECT_EQ(rb.text(), "ok");
                     co_await peer.join();
                     EXPECT_TRUE(peer.requests_ == 1U && peer.received_ == "payload" && peer.request_ended_);
                 } else if (mode == response_mode::abandoned_pending) {
                     std::optional<ruvia::http_client_response> retained;
                     {
-                        auto ex = (co_await client.executor().post("/upload").upload({.content_length_ = 7})).value();
-                        retained.emplace((co_await ex.response()).value());
+                        auto ex = ruvia::http_client_test::unwrap_client(co_await client.executor().post("/upload").upload({.content_length_ = 7}));
+                        retained.emplace(ruvia::http_client_test::unwrap_client(co_await ex.response()));
                         const auto comp = retained->body().verify_complete();
                         EXPECT_TRUE(retained->status() == ruvia::http_status::ok && comp && !*comp);
                     }
@@ -716,15 +717,15 @@ TEST(Ruvia, http2_client_early_final_upload_flow_control_and_retries) {
                     EXPECT_TRUE(!col && col.error().code() == std::make_error_code(std::errc::operation_canceled));
                 } else if (mode == response_mode::streaming) {
                     const std::string payload(streaming_payload_bytes, 's');
-                    auto ex = (co_await client.executor().request("POST", "/upload").upload({.content_length_ = payload.size(), .max_chunk_bytes_ = payload.size()})).value();
-                    auto resp = (co_await ex.response()).value();
-                    const auto rb = (co_await resp.bytes()).value();
+                    auto ex = ruvia::http_client_test::unwrap_client(co_await client.executor().request("POST", "/upload").upload({.content_length_ = payload.size(), .max_chunk_bytes_ = payload.size()}));
+                    auto resp = ruvia::http_client_test::unwrap_client(co_await ex.response());
+                    const auto rb = ruvia::http_client_test::unwrap_client(co_await resp.bytes());
                     EXPECT_TRUE(resp.status() == ruvia::http_status::no_content && rb.bytes().empty() && (co_await ex.body().write(payload)).has_value() && (co_await ex.body().finish()).has_value());
                 } else {
                     const bool expect = mode == response_mode::continued || mode == response_mode::rejected;
-                    auto ex = (co_await client.executor().request("POST", "/upload").upload({.content_length_ = 7, .expectation_ = expect ? ruvia::http_client_request_expectation::continue_ : ruvia::http_client_request_expectation::none})).value();
-                    auto resp = (co_await ex.response()).value();
-                    const auto rb = (co_await resp.bytes()).value();
+                    auto ex = ruvia::http_client_test::unwrap_client(co_await client.executor().request("POST", "/upload").upload({.content_length_ = 7, .expectation_ = expect ? ruvia::http_client_request_expectation::continue_ : ruvia::http_client_request_expectation::none}));
+                    auto resp = ruvia::http_client_test::unwrap_client(co_await ex.response());
+                    const auto rb = ruvia::http_client_test::unwrap_client(co_await resp.bytes());
                     EXPECT_TRUE(resp.status().value() == (mode == response_mode::rejected ? 413 : 200) && rb.text() == (mode == response_mode::rejected ? "no" : "ok"));
                     if (mode == response_mode::disconnected) {
                         ruvia::worker_signal started(worker);
@@ -749,8 +750,8 @@ TEST(Ruvia, http2_client_early_final_upload_flow_control_and_retries) {
                     }
                 }
                 if (mode != response_mode::disconnected && mode != response_mode::goaway_upload && mode != response_mode::refused_always) {
-                    auto next = (co_await client.executor().get("/next").send()).value();
-                    const auto nb = (co_await next.bytes()).value();
+                    auto next = ruvia::http_client_test::unwrap_client(co_await client.executor().get("/next").send());
+                    const auto nb = ruvia::http_client_test::unwrap_client(co_await next.bytes());
                     EXPECT_EQ(nb.text(), "next");
                     co_await peer.join();
                     EXPECT_EQ(peer.requests_, 2U);
@@ -842,10 +843,10 @@ TEST(Ruvia, http2_abandoned_unsubmitted_upload_retires_while_older_stream_drains
         });
         const std::string url = "http://127.0.0.1:" + std::to_string(acceptor.local_endpoint().port());
         ruvia::http_client client(loop, {.base_url_ = url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = 5s, .versions_ = {.http1_ = false}});
-        auto held = (co_await client.executor().get("/hold").send()).value();
+        auto held = ruvia::http_client_test::unwrap_client(co_await client.executor().get("/hold").send());
         EXPECT_EQ(held.status(), ruvia::http_status::ok);
         {
-            auto ex = (co_await client.executor().post("/abandon").upload({.content_length_ = 7})).value();
+            auto ex = ruvia::http_client_test::unwrap_client(co_await client.executor().post("/abandon").upload({.content_length_ = 7}));
             for (unsigned i = 0; i != 100 && client.executor().stats().buffered_requests_ != 1; ++i) {
                 (void)co_await ruvia::sleep_for(worker, 10ms);
             }

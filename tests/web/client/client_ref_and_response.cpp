@@ -619,7 +619,7 @@ public:
         if (c.request().header("x-owned") != "pooled") {
             throw std::runtime_error("WebSocket builder did not retain its fields");
         }
-        while (auto msg = (co_await ws.read()).value()) {
+        while (auto msg = unwrap_client(co_await ws.read())) {
             check_client(co_await ws.send_borrowed(std::move(*msg)));
         }
     }
@@ -1076,12 +1076,12 @@ TEST(Ruvia, http_client_fluent_ownership_json_pipe_redirects_and_websocket) {
                             EXPECT_EQ(co_await ruvia::sleep_for(worker_val, 120ms), ruvia::sleep_status::elapsed);
                             EXPECT_TRUE(session.connected());
                             check_client(co_await session.text("fluent-ws", {.compress_ = true}));
-                            const auto msg = (co_await session.read()).value();
+                            const auto msg = unwrap_client(co_await session.read());
                             EXPECT_TRUE(msg && msg->text() == "fluent-ws");
                             EXPECT_EQ(co_await system_error_code(session.read({.timeout_ = 20ms})), std::make_error_code(std::errc::timed_out));
                             EXPECT_TRUE(session.connected());
                             check_client(co_await session.close({.code_ = ruvia::websocket_close_status::normal_closure, .reason_ = "pooled"}));
-                            EXPECT_FALSE((co_await session.read()).value().has_value());
+                            EXPECT_FALSE(unwrap_client(co_await session.read()).has_value());
                             EXPECT_EQ(session.peer_close_reason(), "pooled");
                         });
                     }

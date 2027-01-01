@@ -19,6 +19,7 @@
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
 #include "ruvia/context.h"
@@ -427,7 +428,7 @@ namespace http2_push_tests {
 using namespace std::chrono_literals;
 
 ruvia::task<std::string> collect_text(ruvia::http_client_response& resp) {
-    const auto b = (co_await resp.bytes()).value();
+    const auto b = ruvia::http_client_test::unwrap_client(co_await resp.bytes());
     co_return std::string(b.text());
 }
 
@@ -505,7 +506,7 @@ TEST(Ruvia, http2_push_routes_and_client_preserve_owners_flow_control_and_wait_c
             std::exception_ptr err;
             try {
                 for (unsigned repeat = 0; repeat != 3; ++repeat) {
-                    auto p = (co_await origin.get("/parent").send()).value();
+                    auto p = ruvia::http_client_test::unwrap_client(co_await origin.get("/parent").send());
                     EXPECT_EQ(co_await collect_text(p), "parent");
                     auto push = origin.next_push();
                     if (!push) {
@@ -519,32 +520,32 @@ TEST(Ruvia, http2_push_routes_and_client_preserve_owners_flow_control_and_wait_c
                     auto pending = push->response();
                     EXPECT_THROW((void)push->response(), std::logic_error);
                     auto moved = std::move(*push);
-                    auto resp = (co_await std::move(pending)).value();
+                    auto resp = ruvia::http_client_test::unwrap_client(co_await std::move(pending));
                     EXPECT_TRUE(resp.status() == ruvia::http_status::ok && resp.header("x-asset") == "metadata" && co_await collect_text(resp) == "pushed-body" && !origin.next_push());
                     if (repeat == 0) {
                         retained.emplace(std::move(moved));
                         retained_resp.emplace(std::move(resp));
                     }
                 }
-                auto lp = (co_await origin.get("/parent?k=large").send()).value();
+                auto lp = ruvia::http_client_test::unwrap_client(co_await origin.get("/parent?k=large").send());
                 (void)co_await collect_text(lp);
-                auto lresp = (co_await origin.next_push()->response()).value();
+                auto lresp = ruvia::http_client_test::unwrap_client(co_await origin.next_push()->response());
                 std::size_t n = 0;
-                while (auto chunk = (co_await lresp.body().read_text()).value()) {
+                while (auto chunk = ruvia::http_client_test::unwrap_client(co_await lresp.body().read_text())) {
                     EXPECT_EQ(chunk->find_first_not_of('p'), std::string_view::npos);
                     n += chunk->size();
                 }
                 EXPECT_TRUE(n == 40U * 16384U && obs->streamed_ == 1U);
 
-                auto cp = (co_await origin.get("/parent?k=large").send()).value();
+                auto cp = ruvia::http_client_test::unwrap_client(co_await origin.get("/parent?k=large").send());
                 (void)co_await collect_text(cp);
                 origin.next_push().reset();
-                auto ap = (co_await origin.get("/parent").send()).value();
+                auto ap = ruvia::http_client_test::unwrap_client(co_await origin.get("/parent").send());
                 (void)co_await collect_text(ap);
-                auto ar = (co_await origin.next_push()->response()).value();
+                auto ar = ruvia::http_client_test::unwrap_client(co_await origin.next_push()->response());
                 EXPECT_EQ(co_await collect_text(ar), "pushed-body");
 
-                auto dp = (co_await origin.get("/parent?k=delayed").send()).value();
+                auto dp = ruvia::http_client_test::unwrap_client(co_await origin.get("/parent?k=delayed").send());
                 (void)co_await collect_text(dp);
                 auto dpush = origin.next_push();
                 EXPECT_THROW((void)dpush->response({.timeout_ = 0ms}), std::invalid_argument);
@@ -552,7 +553,7 @@ TEST(Ruvia, http2_push_routes_and_client_preserve_owners_flow_control_and_wait_c
                 ruvia::stop_source stop;
                 stop.request_stop();
                 EXPECT_EQ((co_await dpush->response({.stop_token_ = stop.token()})).error().code(), std::make_error_code(std::errc::operation_canceled));
-                auto dr = (co_await dpush->response()).value();
+                auto dr = ruvia::http_client_test::unwrap_client(co_await dpush->response());
                 EXPECT_TRUE(co_await collect_text(dr) == "late-asset" && origin.stats().received_pushes_ == 7U && origin.stats().rejected_pushes_ == 0U);
             } catch (...) {
                 err = std::current_exception();
@@ -570,12 +571,12 @@ TEST(Ruvia, http2_push_routes_and_client_preserve_owners_flow_control_and_wait_c
             obs->promised_ = obs->refused_ = 0;
             ruvia::http_client client(loop, {.base_url_ = url, .versions_ = {.http1_ = false}, .push_ = {.enabled_ = enabled, .max_queued_pushes_ = 1}});
             auto origin = client.executor();
-            auto p = (co_await origin.get("/parent?k=two").send()).value();
+            auto p = ruvia::http_client_test::unwrap_client(co_await origin.get("/parent?k=two").send());
             EXPECT_EQ(co_await collect_text(p), "parent");
             auto push = origin.next_push();
             EXPECT_EQ(push.has_value(), enabled);
             if (push) {
-                auto r = (co_await push->response()).value();
+                auto r = ruvia::http_client_test::unwrap_client(co_await push->response());
                 EXPECT_EQ(co_await collect_text(r), "pushed-body");
             }
             EXPECT_TRUE(origin.stats().received_pushes_ == (enabled ? 1U : 0U) && origin.stats().rejected_pushes_ == (enabled ? 1U : 0U) && obs->refused_.load() == (enabled ? 0U : 2U));

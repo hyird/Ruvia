@@ -37,6 +37,7 @@
 namespace http2_websocket_client_tests {
 using namespace std::chrono_literals;
 using ruvia::http_client_test::check_client;
+using ruvia::http_client_test::unwrap_client;
 
 template <typename fn_type>
 void feed_all(ruvia::http2_connection& conn, std::string_view bytes, fn_type&& on_event) {
@@ -193,13 +194,13 @@ void exercise_client(bool reset_peer, bool secure = false) {
         }
     }, [&](ruvia::http_client& client) -> ruvia::task<void> {
         const std::array<ruvia::http_header_view, 1> hdr{{{"X-Client", "unified"}}};
-        auto ws = (co_await client.executor().websocket("/").headers(hdr).deflate({.compression_ = {.enabled_ = true}}).connect()).value();
+        auto ws = unwrap_client(co_await client.executor().websocket("/").headers(hdr).deflate({.compression_ = {.enabled_ = true}}).connect());
         if (reset_peer) {
             reset_obs = !(co_await ws.read()).has_value();
         } else {
             for (const bool comp : {false, true}) {
                 check_client(co_await ws.binary(std::as_bytes(std::span(std::string_view(large))), {.compress_ = comp}));
-                const auto echo = (co_await ws.read()).value();
+                const auto echo = unwrap_client(co_await ws.read());
                 EXPECT_TRUE(echo && echo->text() == large);
             }
             check_client(co_await ws.close({}));
@@ -271,7 +272,7 @@ TEST(Ruvia, http2_websocket_close_handshake_reset_and_handshake_end_modes) {
                 co_return;
             }
         }, [&](ruvia::http_client& client) -> ruvia::task<void> {
-            auto ws = (co_await client.executor().websocket("/").connect()).value();
+            auto ws = unwrap_client(co_await client.executor().websocket("/").connect());
             if (const auto closed = co_await ws.close({.code_ = ruvia::websocket_close_status::normal_closure, .reason_ = "complete"}); !closed) {
                 proto_err = true;
             } else {
@@ -432,15 +433,18 @@ TEST(Ruvia, http2_websocket_negotiation_and_orderly_close_preserve_sibling_strea
         const auto open = [&](std::string_view p) {
             return client.executor().websocket(p).subprotocol(protos[1]).subprotocol(protos[0]).deflate({.compression_ = {.enabled_ = true}}).lifecycle({.close_handshake_timeout_ = 2s}).connect();
         };
-        auto comp = (co_await open(paths[0])).value();
-        auto plain = (co_await open(paths[1])).value();
+        auto comp = unwrap_client(co_await open(paths[0]));
+        auto plain = unwrap_client(co_await open(paths[1]));
         EXPECT_TRUE(comp.subprotocol() == protos[0] && plain.subprotocol() == protos[1]);
-        EXPECT_EQ((co_await comp.read()).value()->text(), greetings[0]);
-        EXPECT_EQ((co_await plain.read()).value()->text(), greetings[1]);
+        const auto compressed_greeting = unwrap_client(co_await comp.read());
+        const auto plain_greeting = unwrap_client(co_await plain.read());
+        EXPECT_TRUE(compressed_greeting && compressed_greeting->text() == greetings[0]);
+        EXPECT_TRUE(plain_greeting && plain_greeting->text() == greetings[1]);
         EXPECT_TRUE(comp.bytes_received() < greetings[0].size() && plain.bytes_received() > greetings[1].size());
 
         check_client(co_await comp.text(message));
-        EXPECT_TRUE(comp.bytes_sent() < message.size() && (co_await comp.read()).value()->text() == "received");
+        const auto compressed_reply = unwrap_client(co_await comp.read());
+        EXPECT_TRUE(comp.bytes_sent() < message.size() && compressed_reply && compressed_reply->text() == "received");
         check_client(co_await comp.close({.reason_ = reasons[0]}));
         EXPECT_TRUE(comp.termination() == ruvia::websocket_termination::local_close && comp.peer_close_reason() == reasons[0]);
 
@@ -449,8 +453,8 @@ TEST(Ruvia, http2_websocket_negotiation_and_orderly_close_preserve_sibling_strea
         const auto plain_end = co_await plain.read();
         EXPECT_TRUE(plain.bytes_sent() > message.size() && plain_rx && *plain_rx && (*plain_rx)->text() == "received" && plain_end && !plain_end->has_value() && plain.termination() == ruvia::websocket_termination::peer_close && plain.peer_close_reason() == reasons[1]);
 
-        auto resp = (co_await client.executor().get("/after").send()).value();
-        const auto body = (co_await resp.bytes()).value();
+        auto resp = unwrap_client(co_await client.executor().get("/after").send());
+        const auto body = unwrap_client(co_await resp.bytes());
         EXPECT_TRUE(resp.status() == ruvia::http_status::ok && resp.header("x-after") == "ordinary response" && resp.connection_info().reused_ && body.text() == "connection stayed open");
     });
     for (const auto& s : streams) {

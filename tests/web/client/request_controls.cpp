@@ -643,7 +643,7 @@ TEST(Ruvia, http1_client_generic_upgrade_tunnel_rejection_and_invalid_switch) {
                 check_client(co_await tunnel->stream().write(outgoing));
                 check_client(co_await tunnel->stream().finish());
                 std::string received;
-                while (auto bytes = (co_await tunnel->stream().read_text()).value()) {
+                while (auto bytes = unwrap_client(co_await tunnel->stream().read_text())) {
                     received.append(*bytes);
                 }
                 EXPECT_EQ(received, early);
