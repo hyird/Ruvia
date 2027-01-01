@@ -21,7 +21,9 @@ namespace ruvia {
 namespace {
 
 void merge_encoding_weight(int& quality, std::string_view suffix) noexcept {
-    quality = (std::max)(quality, detail::http_weight_parameter(suffix));
+    if (quality < 1000) {
+        quality = (std::max)(quality, detail::http_weight_parameter(suffix));
+    }
 }
 
 using detail::canonical_coding;
@@ -45,7 +47,7 @@ struct coding_preference final {
             token = canonical_coding(token);
             int weight = -1;
             for (auto& preference : preferences) {
-                if (http_ascii_equals_ignore_case(preference.token_, token)) {
+                if (preference.explicit_quality_ < 1000 && http_ascii_equals_ignore_case(preference.token_, token)) {
                     if (weight < 0) {
                         weight = detail::http_weight_parameter(suffix);
                     }
@@ -135,7 +137,9 @@ bool http_accepts_encoding(const http_request& request, std::string_view coding)
     (void)detail::http_request_access::visit_known_headers(request, detail::http_field_kind::accept_encoding, [&](std::string_view value) noexcept {
         present = true;
         quality.update(value, coding);
-        return true;
+        // A positive explicit weight survives later lines (maximum wins).
+        // Wildcards and the implicit identity default can still be overridden.
+        return quality.explicit_quality_ <= 0;
     });
     return !present || quality.accepts(http_ascii_equals_ignore_case(coding, "identity"));
 }
