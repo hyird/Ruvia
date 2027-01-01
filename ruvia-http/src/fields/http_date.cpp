@@ -148,9 +148,7 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     return clock[2] == ':' && detail::parse_fixed_digits(clock, 0, 2, hour) && detail::parse_fixed_digits(clock, 3, 2, minute) && (clock.size() == 5 || (clock[5] == ':' && detail::parse_fixed_digits(clock, 6, 2, second)));
 }
 
-[[nodiscard]] std::optional<detail::parsed_http_date> parse_asctime_date(std::string_view value, bool ignore_case) noexcept {
-    auto rest = value.substr(4);
-    detail::skip_http_ows(rest);
+[[nodiscard]] std::optional<detail::parsed_http_date> parse_asctime_date(std::string_view name, std::string_view rest, bool ignore_case) noexcept {
     const auto next = [&rest]() noexcept {
         const auto token = rest.substr(0, rest.find_first_of(" \t"));
         rest.remove_prefix(token.size());
@@ -168,7 +166,7 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
     if (month == 0 || day_text.empty() || day_text.size() > 2 || clock.size() != 8 || rest.size() != 4 || !detail::parse_fixed_digits(day_text, 0, day_text.size(), day) || !parse_clock(clock, hour, minute, second) || !detail::parse_fixed_digits(rest, 0, 4, year)) {
         return std::nullopt;
     }
-    return make_parsed_http_date(year, month, day, hour, minute, second, value.substr(0, 3), ignore_case);
+    return make_parsed_http_date(year, month, day, hour, minute, second, name, ignore_case);
 }
 
 // The year width, not the weekday spelling, determines whether a rolling reference is needed.
@@ -303,19 +301,25 @@ std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::stri
     const bool ignore_case = casing == http_date_case::ascii_insensitive;
     value = http_trim_ows(value);
     constexpr std::string_view shortest = "6 Nov 1994 08:49UT";
-    constexpr std::string_view longest = "Wednesday, 09 Nov 1994 08:49:37 +00:00";
-    if (value.size() < shortest.size() || value.size() > longest.size()) {
+    if (value.size() < shortest.size()) {
         return std::nullopt;
     }
     // A forwarded Internet Message Format date may omit the weekday and comma together.
     std::string_view name;
     if (value.front() < '0' || value.front() > '9') {
-        const auto comma = value[3] == ',' ? 3U : value.find(',');
-        if (comma == std::string_view::npos) {
-            return is_http_ows_char(value[3]) ? parse_asctime_date(value, ignore_case) : std::nullopt;
+        // Bound the weekday, not the whitespace between date components.
+        constexpr std::string_view longest_prefix = "Wednesday,";
+        const auto end = value[3] == ',' ? 3U : value.substr(0, longest_prefix.size()).find_first_of(", \t");
+        if (end == std::string_view::npos) {
+            return std::nullopt;
         }
-        name = http_trim_ows(value.substr(0, comma));
-        value.remove_prefix(comma + 1);
+        name = value.substr(0, end);
+        value.remove_prefix(end);
+        detail::skip_http_ows(value);
+        if (!value.starts_with(',')) {
+            return name.size() == 3 ? parse_asctime_date(name, value, ignore_case) : std::nullopt;
+        }
+        value.remove_prefix(1);
         if (name.empty() || value.size() < shortest.size()) {
             return std::nullopt;
         }
