@@ -43,8 +43,7 @@ void parse_first_delta_seconds(std::string_view arg, bool& seen, std::optional<s
         arg.remove_suffix(1);
     }
 
-    // Rewriters retain the original quoted-pairs. Only the receiving
-    // cache needs to decode and bound the names it stores.
+    // Report both the source span and decoded length to skip unescaping plain names.
     std::size_t name_start = 0;
     std::size_t name_end = 0;
     std::size_t name_size = 0;
@@ -83,6 +82,12 @@ void parse_first_delta_seconds(std::string_view arg, bool& seen, std::optional<s
             ++name_size;
         }
     }
+}
+
+// RFC 8246 §2 ignores the value, not malformed syntax. A closing quote
+// must end the argument, even when the list walker sees another open quote.
+[[nodiscard]] bool valid_immutable_argument(std::string_view part, bool continued) noexcept {
+    return (continued ? detail::consume_http_list_quoted_tail(part) : detail::consume_http_list_parameter_value(part)) && part.empty();
 }
 
 [[nodiscard]] bool is_cache_restriction(std::string_view name) noexcept {
@@ -156,11 +161,10 @@ private:
                 return true;
             }
             if (continued && pending_immutable_) {
-                if (!quoted_) {
-                    pending_immutable_ = false;
-                    if (token.ends_with('"')) {
-                        text_.append_member("immutable");
-                    }
+                const bool valid = valid_immutable_argument(token, true);
+                pending_immutable_ = valid && quoted_;
+                if (valid && !quoted_) {
+                    text_.append_member("immutable");
                 }
                 return true;
             }
@@ -183,12 +187,13 @@ private:
                 if (eq == name.size() && http_ascii_equals_ignore_case(name, "immutable")) {
                     // RFC 8246 §2: ignore the argument, not the directive.
                     // Never promote a directive inside a continued quoted value.
-                    const auto arg = token.substr(eq + 1);
-                    if (quoted_ && arg.starts_with('"')) {
-                        pending_immutable_ = true;
+                    const bool valid = valid_immutable_argument(token.substr(eq + 1), false);
+                    if (quoted_) {
+                        preserve_ = false;
+                        pending_immutable_ = valid;
                         return true;
                     }
-                    if (is_http_token_or_quoted_string(arg)) {
+                    if (valid) {
                         text_.append_member(name);
                         return true;
                     }
@@ -223,13 +228,16 @@ private:
     // but never regenerate them inside private or no-cache. As in the
     // cache parser, a malformed or unfinished qualifier restricts all fields.
     void append_qualifier(std::string_view arg, bool continued) {
-        const bool valid = parse_nominated_field_list_arg(arg, continued, quoted_, [this](std::string_view name, std::size_t) {
-            if (text_.view().size() == qualifier_start_) {
-                text_.append_bytes("=\"");
-                text_.append_bytes(name);
-            } else {
-                text_.append_member(name);
+        const bool valid = parse_nominated_field_list_arg(arg, continued, quoted_, [this](std::string_view name, std::size_t size) {
+            text_.append_bytes(text_.view().size() == qualifier_start_ ? "=\"" : ", ");
+            // Field names are tokens: no decoded byte needs quoting (§5.6.4).
+            while (size != name.size()) {
+                const auto escape = name.find('\\');
+                text_.append_bytes(name.substr(0, escape));
+                name.remove_prefix(escape + 1);
+                size -= escape;
             }
+            text_.append_bytes(name);
             return true;
         });
         if (!valid) {
@@ -297,10 +305,10 @@ void cache_control_field_parser::update(std::string_view value) noexcept {
             const auto pending = std::exchange(pending_directive_, {});
             if (pending == cache_control_directive::private_ || pending == cache_control_directive::no_cache) {
                 parse_field_qualified(pending, token);
-            } else if (pending == cache_control_directive::immutable) {
+            } else if (pending == cache_control_directive::immutable && valid_immutable_argument(token, true)) {
                 if (quoted_) {
                     pending_directive_ = pending;
-                } else if (token.ends_with('"')) {
+                } else {
                     value_.set(pending);
                 }
             }
@@ -339,10 +347,10 @@ void cache_control_field_parser::update(std::string_view value) noexcept {
                 break;
             case 9U:
                 // RFC 8246 §2 ignores the argument, not the directive.
-                if (http_ascii_equals_ignore_case(name, "immutable")) {
-                    if (quoted_ && arg.starts_with('"')) {
+                if (http_ascii_equals_ignore_case(name, "immutable") && (!has_argument || valid_immutable_argument(arg, false))) {
+                    if (quoted_) {
                         pending_directive_ = cache_control_directive::immutable;
-                    } else if (!has_argument || is_http_token_or_quoted_string(arg)) {
+                    } else {
                         value_.set(cache_control_directive::immutable);
                     }
                 } else if (http_ascii_equals_ignore_case(name, "max-stale")) {

@@ -5808,7 +5808,7 @@ struct targeted_cache_control_selection final {
 void rewrite_http_response_cache_max_age(editable_http_headers response_headers, std::optional<std::uint64_t> client_max_age);
 ```
 
-- **浏览器 TTL**：有值时替换 `max-age`，`nullopt` 时移除，不改变其他指令的含义。重新生成时将带引号的秒数改为十进制，给 `private` 和 `no-cache` 的单字段参数补引号，并去掉 `immutable` 和 `no-store` 的冗余参数。
+- **浏览器 TTL**：有值时替换 `max-age`，`nullopt` 时移除，不改变其他指令的含义。重新生成时将带引号的秒数改为十进制，给 `private` 和 `no-cache` 的单字段参数补引号，去掉字段名中多余的反斜杠转义，以及 `immutable` 和 `no-store` 的冗余参数。跨行 `immutable` 参数必须是一个完整的引号字符串，闭合引号后夹杂其他文本时不启用该指令。
 - **改写失败**：合并各行并规范化后，若保留的指令仍不符合响应发送语法（例如扩展参数的引号未闭合），改写函数抛出 `std::invalid_argument`，原 `Cache-Control` 和 `Expires` 均不变。
 - **304 重验证**：比较 `Content-Encoding` 时跳过表示未编码的 `identity`，其余编码的顺序仍须一致。
 - **响应改写**：合并全部 `Cache-Control` 行；移除 `private`、`no-cache` 字段名列表中的空项，列表畸形时按无限定指令处理。接收和改写时，`private`、`no-cache`、`no-store` 在 `=` 前有空格或制表符时仍按无限定指令生效，不据此放宽新鲜度限制。设置 TTL 时移除 `Expires`，只删除 `max-age` 时保留 `Expires`。写入失败保持原样。

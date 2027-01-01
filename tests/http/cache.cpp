@@ -727,6 +727,8 @@ TEST(RuviaHttpPublicApi, cache_rewrite_removes_empty_qualified_list_members_acro
     const auto policy = ruvia::parse_cache_control(cached);
     EXPECT_TRUE(policy.has_private_field("Set-Cookie") && policy.has_private_field("X-Key"));
     EXPECT_TRUE(policy.has_no_cache_field("ETag") && policy.has_no_cache_field("X-Refresh"));
+    EXPECT_EQ(*value, R"(private="Set-Cookie, X-Key", no-cache="ETag, X-Refresh", max-age=60)");
+    EXPECT_EQ(ruvia::rewrite_http_cache_control_max_age(R"(private="\X-\K\e\y", no-cache="\E\Tag")", std::nullopt), R"(private="X-Key", no-cache="ETag")");
     EXPECT_EQ(policy.max_age(), 60U);
 
     EXPECT_EQ(ruvia::rewrite_http_cache_control_max_age(R"(private="X, Bad Name", no-cache=", ,")", 15), "private, no-cache, max-age=15");
@@ -754,6 +756,23 @@ TEST(RuviaHttpPublicApi, cache_rewrite_preserves_no_store_without_regenerating_i
     const auto policy = ruvia::parse_cache_control(cached);
     EXPECT_TRUE(policy.no_store());
     EXPECT_FALSE(policy.is_public());
+}
+
+TEST(RuviaHttpPublicApi, immutable_requires_one_complete_argument_across_cache_lines) {
+    for (const auto& lines : {
+             std::array{R"(immutable="a"junk"b)", "c", R"(d", no-store)"},
+             std::array{R"(immutable="a)", R"(b"junk"c)", R"(d", no-store)"},
+             std::array{R"(immutable="a)", "b", R"(c"junk"d", no-store)"}
+         }) {
+        const std::array fields{http_header_view{"Cache-Control", lines[0]}, http_header_view{"Cache-Control", lines[1]}, http_header_view{"Cache-Control", lines[2]}};
+        const auto policy = ruvia::parse_cache_control(fields);
+        EXPECT_FALSE(policy.immutable());
+        EXPECT_TRUE(policy.no_store());
+        EXPECT_EQ(ruvia::rewrite_http_cache_control_max_age(fields, 5), "no-store, max-age=5");
+    }
+    const std::array escaped{http_header_view{"Cache-Control", R"(immutable="a\)"}, http_header_view{"Cache-Control", R"(b\"c", no-cache)"}};
+    EXPECT_TRUE(ruvia::parse_cache_control(escaped).immutable());
+    EXPECT_EQ(ruvia::rewrite_http_cache_control_max_age(escaped, std::nullopt), "immutable, no-cache");
 }
 
 TEST(RuviaHttpPublicApi, cache_rewrite_ignores_immutable_arguments_without_exposing_quoted_directives) {

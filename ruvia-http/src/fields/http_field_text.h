@@ -385,6 +385,30 @@ inline bool visit_http_list_line(std::string_view line, bool& quoted, auto&& vis
     }
 }
 
+// RFC 9110 §§5.2, 5.5, 5.6.4: inside a quoted-string even the comma
+// joining field lines is data. The list walker tracks whether the quote
+// is still open; the grammar can resume at the next line without copying.
+[[nodiscard]] inline bool consume_http_list_quoted_tail(std::string_view& input) noexcept {
+    std::size_t position = 0;
+    unsigned char byte = 0;
+    quoted_text_step step;
+    do {
+        step = read_quoted_text(input, position, byte);
+    } while (step == quoted_text_step::byte);
+    input.remove_prefix(position);
+    return step != quoted_text_step::invalid;
+}
+
+[[nodiscard]] inline bool consume_http_list_parameter_value(std::string_view& input) noexcept {
+    if (input.starts_with('"')) {
+        input.remove_prefix(1);
+        return consume_http_list_quoted_tail(input);
+    }
+    const auto size = http_token_prefix_size(input);
+    input.remove_prefix(size);
+    return size != 0;
+}
+
 // Plain comma-delimited token scan for fields whose grammar never permits
 // quoted-string (such as Connection and Vary). Empty segments are skipped.
 template <typename visitor_type>

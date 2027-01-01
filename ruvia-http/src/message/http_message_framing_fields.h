@@ -128,30 +128,6 @@ private:
     std::optional<std::uint64_t> value_;
 };
 
-// RFC 9110 §§5.2, 5.5, 5.6.4: inside a quoted-string even the comma
-// joining field lines is data. The list walker tracks whether the quote
-// is still open; the grammar can resume at the next line without copying.
-[[nodiscard]] inline bool consume_http_list_quoted_tail(std::string_view& input) noexcept {
-    std::size_t position = 0;
-    unsigned char byte = 0;
-    quoted_text_step step;
-    do {
-        step = read_quoted_text(input, position, byte);
-    } while (step == quoted_text_step::byte);
-    input.remove_prefix(position);
-    return step != quoted_text_step::invalid;
-}
-
-[[nodiscard]] inline bool consume_http_list_parameter_value(std::string_view& input) noexcept {
-    if (input.starts_with('"')) {
-        input.remove_prefix(1);
-        return consume_http_list_quoted_tail(input);
-    }
-    const auto size = http_token_prefix_size(input);
-    input.remove_prefix(size);
-    return size != 0;
-}
-
 [[nodiscard]] inline bool is_valid_http_te_field_item(std::string_view item, http_field_list_role role, http1_te_field_state& state, bool continued) noexcept {
     if (continued) {
         if (!consume_http_list_quoted_tail(item)) {
