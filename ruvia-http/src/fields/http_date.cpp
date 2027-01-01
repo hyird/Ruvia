@@ -290,22 +290,25 @@ std::string_view detail::format_http_date_header_line(std::array<char, http_date
 std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::string_view value, std::optional<std::time_t> rfc850_reference, http_date_case casing) noexcept {
     const bool ignore_case = casing == http_date_case::ascii_insensitive;
     value = http_trim_ows(value);
-    if (value.size() == 23 || value.size() == 24) {
-        return parse_asctime_date(value, ignore_case);
-    }
-    if (value.size() < 26 || value.size() > 37) {
+    if (value.size() < 23 || value.size() > 37) {
         return std::nullopt;
     }
-    // Both comma forms accept a one-digit day and zero-offset mail zones on receipt only.
-    const auto zone = value.substr(value.size() - 4);
-    if (http_date_text_equals(zone, " GMT", ignore_case) || http_date_text_equals(zone, " UTC", ignore_case)) {
-        value.remove_suffix(4);
-    } else if (value.ends_with(" +0000") || value.ends_with(" -0000")) {
-        value.remove_suffix(6);
+    if (value[3] == ' ' && value.size() <= 24) {
+        return parse_asctime_date(value, ignore_case);
+    }
+    // RFC 5322 §4.3 and erratum 6639: only named zones may abut the clock.
+    const auto zone = value.substr(value.size() - 3);
+    if (http_date_text_equals(zone, "GMT", ignore_case) || http_date_text_equals(zone, "UTC", ignore_case)) {
+        value.remove_suffix(3);
+    } else if (http_date_text_equals(zone.substr(1), "UT", ignore_case)) {
+        value.remove_suffix(2);
+    } else if (is_http_ows_char(value[value.size() - 6]) && (value.ends_with("+0000") || value.ends_with("-0000"))) {
+        value.remove_suffix(5);
     } else {
         return std::nullopt;
     }
-    return parse_comma_date(value, ignore_case, rfc850_reference);
+    value = http_trim_ows(value);
+    return value.size() < 22 ? std::nullopt : parse_comma_date(value, ignore_case, rfc850_reference);
 }
 
 std::string_view detail::limit_http_last_modified(std::string_view modified, std::string_view date) noexcept {
