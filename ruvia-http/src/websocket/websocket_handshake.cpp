@@ -35,7 +35,7 @@ namespace {
 
 // RFC 6455 §4.3: even a quoted value must decode to a nonempty token.
 // A token outside RFC 7692's 8..15 range declines only this deflate offer.
-[[nodiscard]] bool consume_extension_value(std::string_view& input, std::optional<int>* window) noexcept {
+[[nodiscard]] bool consume_extension_value(std::string_view& input, std::optional<int>* window, http_field_list_role role) noexcept {
     std::array<char, 2> decoded;
     std::string_view token;
     if (input.starts_with('"')) {
@@ -51,7 +51,9 @@ namespace {
             }
             ++length;
         }
-        if (!quoted.closed() || length == 0) {
+        // A token never needs escaping (RFC 9110 §5.6.4). Count the two
+        // quotes but no extra wire bytes when generating an offer.
+        if (!quoted.closed() || length == 0 || (role == http_field_list_role::sender && quoted.consumed() != length + 2)) {
             return false;
         }
         input.remove_prefix(quoted.consumed());
@@ -77,7 +79,7 @@ namespace {
 
 // Check generic syntax for every received extension. Apply RFC 7692 §7
 // only when generating or selecting a permessage-deflate offer.
-[[nodiscard]] bool consume_extension_parameters(std::string_view input, permessage_deflate_params* deflate) noexcept {
+[[nodiscard]] bool consume_extension_parameters(std::string_view input, permessage_deflate_params* deflate, http_field_list_role role) noexcept {
     for (;;) {
         skip_http_ows(input);
         if (input.empty()) {
@@ -115,7 +117,7 @@ namespace {
         if (has_value) {
             input.remove_prefix(1);
             skip_http_ows(input);
-            if (!consume_extension_value(input, window) || (window != nullptr && !*window)) {
+            if (!consume_extension_value(input, window, role) || (window != nullptr && !*window)) {
                 return false;
             }
         }
@@ -244,7 +246,7 @@ bool websocket_request_header_validator::observe_header(http_field_kind kind, st
             }
             permessage_deflate_params params;
             const bool deflate = role_ == http_field_list_role::sender && http_ascii_equals_ignore_case(name, "permessage-deflate");
-            return consume_extension_parameters(member, deflate ? &params : nullptr) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
+            return consume_extension_parameters(member, deflate ? &params : nullptr, role_) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
         }) == http_field_list_parse_status::ok;
     }
     return valid_;
@@ -306,7 +308,7 @@ namespace ruvia {
 std::optional<permessage_deflate_params> parse_permessage_deflate_params(std::string_view element) noexcept {
     detail::skip_http_ows(element);
     permessage_deflate_params params;
-    if (!http_ascii_equals_ignore_case(detail::take_http_token(element), "permessage-deflate") || !detail::consume_extension_parameters(element, &params)) {
+    if (!http_ascii_equals_ignore_case(detail::take_http_token(element), "permessage-deflate") || !detail::consume_extension_parameters(element, &params, http_field_list_role::recipient)) {
         return std::nullopt;
     }
     return params;

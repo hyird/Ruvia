@@ -10388,6 +10388,7 @@ public:
 ```
 
 - `websocket_accept_key` / `encode_websocket_accept(output, key)` / `compute_websocket_accept(key)`：按 RFC 6455 §4.2.2 计算 `base64(SHA-1(key + GUID))`（固定 28 个 ASCII 字符），分别原地写入 `std::span<char, 28>` 或返回 `std::string`。
+- `Sec-WebSocket-Extensions` 的带引号参数值解码后必须是非空 token。生成扩展 CONNECT 提议时可写 `server_max_window_bits="8"`，但不能写 `server_max_window_bits="\8"`；接收时两者都表示 8（RFC 6455 §9.1、RFC 9110 §5.6.4）。
 - `permessage_deflate_params` / `parse_permessage_deflate_params(element)`：解析单条 `Sec-WebSocket-Extensions` 扩展元素（提议与响应共用语法，RFC 7692 §7.1）：名称须为 `permessage-deflate`，每个参数已定义、至多出现一次且窗口位在 `8..15`；因 `client_max_window_bits` 在客户端提议中可无值而在响应中须带值，以 `client_max_window_bits_present_` 与 `client_max_window_bits_` 区分“出现无值”与“携带数值”（角色策略由外部握手校验执行）。其他扩展名或语法畸形返回 `std::nullopt`。
 
 `websocket_subprotocol_set` 是无分配、已校验的 RFC 6455 子协议集合，内联保存最多 `max_websocket_subprotocols`（64）个不同协议的 `std::string_view`。集合只借用：每个元素借用传入 `borrowed_text` 指向的存储（`borrowed_text` 拒绝右值拥有型字符串，见 [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)），集合存活期间该存储必须保持有效且不变。默认构造为空集合，可复制。

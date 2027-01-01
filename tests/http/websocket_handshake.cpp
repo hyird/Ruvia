@@ -612,7 +612,7 @@ TEST(Ruvia, ws_extended_connect_sender_validates_offer_members) {
     for (const auto field : {capsules.front(), origins.front(), http_header_view{"sec-websocket-protocol", "chat,,superchat"}, http_header_view{"sec-websocket-extensions", "permessage-deflate,"}}) {
         EXPECT_EQ(submit(field), tl::unexpected(http_submit_status::invalid_message));
     }
-    for (const auto offer : {"permessage-deflate; server_max_window_bits", "permessage-deflate; client_max_window_bits=08", "permessage-deflate; unknown, permessage-deflate", "permessage-deflate, permessage-deflate; server_no_context_takeover; server_no_context_takeover"}) {
+    for (const auto offer : {R"(x-test; value="to\ken")", R"(permessage-deflate; server_max_window_bits="\8")", "permessage-deflate; server_max_window_bits", "permessage-deflate; client_max_window_bits=08", "permessage-deflate; unknown, permessage-deflate", "permessage-deflate, permessage-deflate; server_no_context_takeover; server_no_context_takeover"}) {
         EXPECT_EQ(submit({"sec-websocket-extensions", offer}), tl::unexpected(http_submit_status::invalid_message)) << offer;
     }
     EXPECT_TRUE(submit({"sec-websocket-protocol", "chat, superchat"}).has_value());
