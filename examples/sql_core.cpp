@@ -114,12 +114,9 @@ void print_offline_sql() {
 
 class database_controller final {
 public:
-    static void set_driver(db_driver driver) noexcept {
-        driver_ = driver;
-    }
-
     task<http_response> find_user(buffered_context& c) {
-        auto result = co_await db(c).query(driver_ == db_driver::postgresql ? "SELECT id, name FROM users WHERE id = $1" : "SELECT id, name FROM users WHERE id = ?", c.request().param("id").value_or(""));
+        const auto sql = db(c);
+        auto result = co_await sql.query(sql.driver() == db_driver::postgresql ? "SELECT id, name FROM users WHERE id = $1" : "SELECT id, name FROM users WHERE id = ?", c.request().param("id").value_or(""));
         co_return response::text(result.empty() ? "not found\n" : "found\n", {.status_ = result.empty() ? http_status::not_found : http_status::ok});
     }
 
@@ -138,33 +135,40 @@ public:
 
     task<http_response> create_user(buffered_context& c) {
         const auto name = co_await c.body().read_text();
-        std::uint64_t id = 0;
-        if (driver_ == db_driver::postgresql) {
-            auto res = co_await db(c).query<"INSERT INTO users(name) VALUES ($1) RETURNING id", db_driver::postgresql>(name);
+        const auto sql = db(c);
+        std::optional<std::uint64_t> id;
+        if (sql.driver() == db_driver::postgresql) {
+            auto res = co_await sql.query<"INSERT INTO users(name) VALUES ($1) RETURNING id", db_driver::postgresql>(name);
             const auto col = res.empty() ? db_field_lookup{} : res.front().find("id");
-            if (col.status_ != unique_lookup_status::found) {
-                throw std::runtime_error("PostgreSQL INSERT did not return id");
+            if (col.status_ == unique_lookup_status::found) {
+                id = col.value_.as<std::uint64_t>();
             }
-            id = col.value_.as<std::uint64_t>().value();
         } else {
-            id = (co_await db(c).execute<"INSERT INTO users(name) VALUES (?)">(name)).last_insert_id().value_or(0);
+            id = (co_await sql.execute<"INSERT INTO users(name) VALUES (?)">(name)).last_insert_id();
+        }
+        if (!id) {
+            throw std::runtime_error("INSERT did not return a valid user id");
         }
         std::string body("created id=");
-        append_decimal(body, id);
+        append_decimal(body, *id);
         body.push_back('\n');
         co_return response::text(std::move(body), {.status_ = http_status::created});
     }
 
     task<http_response> transfer(buffered_context& c) {
-        co_await db(c).with_options({.timeout_ = std::chrono::seconds(5)}).in_transaction([](db_transaction& tx) -> task<void> {
-            (void)co_await tx.execute(driver_ == db_driver::postgresql ? "UPDATE accounts SET balance = balance - $1 WHERE id = $2" : "UPDATE accounts SET balance = balance - ? WHERE id = ?", 100, 1);
-            (void)co_await tx.execute(driver_ == db_driver::postgresql ? "UPDATE accounts SET balance = balance + $1 WHERE id = $2" : "UPDATE accounts SET balance = balance + ? WHERE id = ?", 100, 2);
+        const bool transferred = co_await db(c).with_options({.timeout_ = std::chrono::seconds(5)}).in_transaction([](db_transaction& tx) -> task<bool> {
+            const auto update = tx.driver() == db_driver::postgresql ? "UPDATE accounts SET balance = balance + $1 WHERE id = $2" : "UPDATE accounts SET balance = balance + ? WHERE id = ?";
+            if ((co_await tx.execute(update, -100, 1)).affected_rows() != 1 || (co_await tx.execute(update, 100, 2)).affected_rows() != 1) {
+                co_await tx.rollback();
+                co_return false;
+            }
+            co_return true;
         });
+        if (!transferred) {
+            co_return response::text("transfer account missing\n", {.status_ = http_status::conflict});
+        }
         co_return response::text("transfer committed\n");
     }
-
-private:
-    static inline db_driver driver_{db_driver::mariadb};
 };
 
 void database_routes(routes& r) {
@@ -306,7 +310,6 @@ int main(int argc, char** argv) {
                 ruvia::db_migrator::run(config, mariadb_migrations);
             }
         }
-        database_controller::set_driver(config.driver_);
         app.install(ruvia::use_db(config))
             .routes(database_routes)
             .append_listener({.address_ = "0.0.0.0", .service_ = ruvia::http_service{.port_ = 8086}})

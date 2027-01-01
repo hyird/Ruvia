@@ -91,6 +91,8 @@ public:
     // bound once to this address, never to a movable transaction facade.
     optional_operation_link request_link_;
     operation_state_type operation_;
+    // Survives lease retirement: the callback may fail after committing.
+    bool retry_allowed_{false};
     const savepoint_scope_options* active_savepoint_scope_{nullptr};
     request_io_metrics* io_metrics_{nullptr};
     stop_token request_stop_;

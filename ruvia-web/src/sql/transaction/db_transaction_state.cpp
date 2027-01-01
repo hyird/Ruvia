@@ -195,11 +195,11 @@ value_or_task<void> settle_transaction_statement(auto& operation, const detail::
     return {};
 }
 
-detail::db_transaction_statement transaction_statement(auto& lease, bool track = true) {
+detail::db_transaction_statement transaction_statement(detail::db_transaction_state& state, auto& lease, bool track = true) {
     const auto recovery = lease.session_mode_
         ? detail::db_transaction_recovery::session_keep_alive
         : (lease.savepoints_.empty() ? detail::db_transaction_recovery::retire_lease : detail::db_transaction_recovery::recover_at_savepoint);
-    return {lease.connection_, recovery, lease.cache_ && track ? &lease.writes_ : nullptr, lease.committed_writes_};
+    return {lease.connection_, recovery, lease.cache_ && track ? &lease.writes_ : nullptr, lease.committed_writes_, state.retry_allowed_ && track ? &state.retry_allowed_ : nullptr};
 }
 
 }  // namespace
@@ -259,7 +259,7 @@ task<detail::db_query_result<with_count>> detail::db_transaction_state::query_pl
     operation_guard_type operation(std::move(pending));
     operation.start();
     auto linked = admit_transaction_operation(state.active_savepoint_scope_, operation, std::move(options), state.request_stop_);
-    auto transaction = transaction_statement(operation.lease());
+    auto transaction = transaction_statement(state, operation.lease());
     // A failed plan is terminal even if its deadline precedes the first command.
     transaction.retain_on_failure_ = false;
     std::optional<detail::db_query_result<with_count>> result;
@@ -288,7 +288,7 @@ task<result_type> detail::db_transaction_state::statement_task(db_transaction_st
     const auto* savepoint_scope = recovering_savepoint ? nullptr : state.active_savepoint_scope_;
     auto linked = admit_transaction_operation(savepoint_scope, operation, std::move(options), state.request_stop_, recovering_savepoint);
     auto& lease_value = operation.lease();
-    auto transaction = transaction_statement(lease_value, sp_op == savepoint_op::none);
+    auto transaction = transaction_statement(state, lease_value, sp_op == savepoint_op::none);
     std::optional<std::conditional_t<std::is_void_v<result_type>, bool, result_type>> result;
     std::exception_ptr failure;
     try {
@@ -380,6 +380,9 @@ task<void> detail::db_transaction_state::finish_task(db_transaction_state& state
         failure = std::current_exception();
     }
     const bool include_pending = commit_lease && finish_started && (!failure || is_ambiguous_db_commit_failure(failure));
+    if (include_pending) {
+        state.retry_allowed_ = false;
+    }
     co_await retire_transaction(operation, io_metrics, std::move(failure), "invalidating cache after failed transaction finish", include_pending);
 }
 
@@ -400,7 +403,7 @@ task<std::vector<db_pipeline_result>> db_pipeline::flush_transaction_task(std::w
         co_return std::vector<db_pipeline_result>{};
     }
     auto& lease_value = operation.lease();
-    auto transaction = transaction_statement(lease_value);
+    auto transaction = transaction_statement(*state, lease_value);
     detail::db_pipeline_batch batch{commands};
     std::vector<db_pipeline_result> results;
     std::exception_ptr failure;

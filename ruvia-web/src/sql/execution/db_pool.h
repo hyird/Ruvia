@@ -103,11 +103,12 @@ struct db_pipeline_batch;
 // A plan may borrow its transaction's connection for several commands.
 // Once a command starts, only a conclusive recovery can keep it on failure.
 struct db_transaction_statement final {
-    db_transaction_statement(db_connection_lease& connection, db_transaction_recovery recovery, db_write_set* pending, db_write_set& committed) noexcept :
+    db_transaction_statement(db_connection_lease& connection, db_transaction_recovery recovery, db_write_set* pending, db_write_set& committed, bool* retry_allowed = nullptr) noexcept :
         connection_(connection),
         recovery_(recovery),
         pending_(pending),
-        committed_(committed) {}
+        committed_(committed),
+        retry_allowed_(retry_allowed) {}
     db_transaction_statement(const db_transaction_statement&) = delete;
     db_transaction_statement& operator=(const db_transaction_statement&) = delete;
 
@@ -124,6 +125,7 @@ struct db_transaction_statement final {
     const db_transaction_recovery recovery_;
     db_write_set* const pending_;
     db_write_set& committed_;
+    bool* const retry_allowed_;
     bool retain_on_failure_{true};
 };
 

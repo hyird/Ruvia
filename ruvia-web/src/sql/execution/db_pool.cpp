@@ -168,6 +168,9 @@ void db_transaction_statement::discard_pending() noexcept {
 }
 
 void db_transaction_statement::record_boundary(bool certain) {
+    if (retry_allowed_ != nullptr) {
+        *retry_allowed_ = false;
+    }
     if (pending_ == nullptr || pending_->empty()) {
         return;
     }
@@ -185,10 +188,19 @@ void db_transaction_statement::record_boundary(bool certain) {
 }
 
 void db_transaction_statement::settle_batch(const db_pipeline_batch& batch, db_driver driver, bool started_outside_transaction, bool failed) {
-    if (pending_ == nullptr) {
+    if (pending_ == nullptr && retry_allowed_ == nullptr) {
         return;
     }
+    if (retry_allowed_ != nullptr && batch.committed_prefix_ != 0) {
+        *retry_allowed_ = false;
+    }
     if (const auto& pg = batch.postgresql_) {
+        if (pending_ == nullptr) {
+            if (pg->pending_commit_ != db_statement_commit::none) {
+                record_boundary(false);
+            }
+            return;
+        }
         if (pg->first_boundary_ == db_postgresql_batch::boundary::committed) {
             record_boundary(true);
         } else if (pg->first_boundary_ == db_postgresql_batch::boundary::discarded) {
@@ -208,24 +220,26 @@ void db_transaction_statement::settle_batch(const db_pipeline_batch& batch, db_d
         return;
     }
     const auto affected = batch.affected();
-    collect_batch_writes(*pending_, affected.first(batch.committed_prefix_), driver);
-    if (batch.committed_prefix_ != 0) {
-        record_boundary(true);
-    }
-    bool ambiguous = started_outside_transaction || batch.committed_prefix_ != 0;
     const auto remaining = affected.subspan(batch.committed_prefix_);
-    for (auto& cmd : remaining) {
-        cmd.statement_.collect_writes(*pending_, driver);
-#ifdef RUVIA_ENABLE_MARIADB
-        if (driver == db_driver::mariadb) {
-            ambiguous |= failed && possible_maria_commit_on_error(cmd.statement_.sql_);
+    if (pending_ != nullptr) {
+        if (batch.committed_prefix_ != 0) {
+            collect_batch_writes(*pending_, affected.first(batch.committed_prefix_), driver);
+            record_boundary(true);
         }
-#else
-        (void)driver;
-#endif
+        collect_batch_writes(*pending_, remaining, driver);
     }
-    if (failed && ambiguous && !remaining.empty()) {
-        record_boundary(false);
+    if (failed && !remaining.empty()) {
+        bool ambiguous = started_outside_transaction || batch.committed_prefix_ != 0;
+#ifdef RUVIA_ENABLE_MARIADB
+        if (driver == db_driver::mariadb && !ambiguous) {
+            ambiguous = std::ranges::any_of(remaining, [](const auto& cmd) {
+                return possible_maria_commit_on_error(cmd.statement_.sql_);
+            });
+        }
+#endif
+        if (ambiguous) {
+            record_boundary(false);
+        }
     }
 }
 
@@ -985,12 +999,20 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
     std::optional<result_type> result;
     try {
         db_statement_commit* progress = nullptr;
-        if (transaction.tracks_writes()) {
+        if (transaction.tracks_writes() || transaction.retry_allowed_ != nullptr) {
             if constexpr (driver_type::driver == db_driver::postgresql) {
                 pg_boundary = driver_type::classify_transaction_boundary(sql);
+                if (transaction.retry_allowed_ != nullptr && !driver_type::transaction_open(*slot(index).connection_).value_or(false)) {
+                    progress = &commit;
+                }
             } else {
                 started_outside_transaction = !driver_type::transaction_open(*slot(index).connection_);
+                if (transaction.retry_allowed_ != nullptr) {
+                    progress = &commit;
+                }
             }
+        }
+        if (transaction.tracks_writes()) {
             statement.collect_writes(session ? session_writes : *transaction.pending_, driver_type::driver);
             if ((session || driver_type::driver == db_driver::mariadb) && (!session_writes.empty() || !transaction.pending_->empty())) {
                 progress = &commit;
@@ -1068,7 +1090,7 @@ task<std::vector<db_pipeline_result>> db_pool<driver_type>::execute_pipeline_on_
     bool started_outside_transaction = false;
     batch.track_cache_writes_ = transaction.tracks_writes();
     if constexpr (driver_type::driver == db_driver::mariadb) {
-        started_outside_transaction = transaction.tracks_writes() && !driver_type::transaction_open(*slot(index).connection_);
+        started_outside_transaction = (transaction.tracks_writes() || transaction.retry_allowed_ != nullptr) && !driver_type::transaction_open(*slot(index).connection_);
     }
     std::vector<db_pipeline_result> results;
     try {

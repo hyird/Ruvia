@@ -135,7 +135,7 @@ set_property(TARGET my_web_service PROPERTY RUVIA_CORE_USE_SYSTEM_ALLOCATOR ON)
 | [files_static.cpp](../examples/files_static.cpp) | — | 8083 | 文件发送进度、静态快照刷新、Range、ETag 和预压缩 |
 | [testing.cpp](../examples/testing.cpp) | — | — | 用 `test_app` 在内存中测试路由和中间件 |
 | [workers_blocking.cpp](../examples/workers_blocking.cpp) | — | 8090 | Worker 局部状态、跨 Worker 投递与阻塞卸载 |
-| [sql_core.cpp](../examples/sql_core.cpp) | `MARIADB` 或 `POSTGRESQL` | 8086 | 默认离线生成 SQL；`--serve` 演示迁移、游标与事务；`--loops` 自管数据库和 Redis 客户端 |
+| [sql_core.cpp](../examples/sql_core.cpp) | `MARIADB` 或 `POSTGRESQL` | 8086 | 默认离线生成 SQL；`--serve` 演示迁移、游标与事务（`POST /db/transfer` 从账户 1 向账户 2 转账 100，任一账户缺失则回滚并返回 409）；`--loops` 自管数据库和 Redis 客户端 |
 | [sql_orm.cpp](../examples/sql_orm.cpp) | `POSTGRESQL` | — | 实体与投影、窗口函数、生成列、事务隔离、关系预加载和可选 Redis 缓存 |
 | [redis_core.cpp](../examples/redis_core.cpp) | `REDIS` | 8090 | 连接池、数据类型、流水线、事务、Lua、Streams、订阅推送与 Session |
 | [redis_orm.cpp](../examples/redis_orm.cpp) | `REDIS` | 8091 | 模型声明、RediSearch 索引、TTL 写入和分页检索 |

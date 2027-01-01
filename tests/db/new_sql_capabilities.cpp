@@ -787,6 +787,58 @@ TEST(NewSqlCapabilities, LiveTransactionRevokesColdOperationsOnCommitAndRollback
     }
 }
 
+TEST(NewSqlCapabilities, LiveTransactionDoesNotReplayCommittedWrites) {
+    bool exercised = false;
+    for (const auto driver : test::database_drivers) {
+        const auto config = test::live_db_config(driver == db_driver::postgresql ? "QUERY_PG_PORT" : "QUERY_MARIA_PORT", driver, 1);
+        if (!config) {
+            continue;
+        }
+        exercised = true;
+        test::run_db_client(*config, {.queue_capacity_ = 8}, [driver](db_client& ready) -> task<void> {
+            const auto db = ready.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+            const auto table = test::isolated_name("ruvia_tx_retry");
+            (void)co_await db.execute("CREATE TABLE " + table + " (v INT)");
+            std::exception_ptr failure;
+            try {
+                enum class boundary { explicit_commit,
+                    statement,
+                    pipeline };
+                for (const auto mode : {boundary::explicit_commit, boundary::statement, boundary::pipeline}) {
+                    const auto write = [driver, mode, &table](db_transaction& tx) -> task<void> {
+                        (void)co_await tx.execute("INSERT INTO " + table + " VALUES (1)");
+                        if (mode == boundary::explicit_commit) {
+                            co_await tx.commit();
+                        } else if (mode == boundary::statement) {
+                            (void)co_await tx.execute(driver == db_driver::mariadb ? "ALTER TABLE " + table + " COMMENT = 'committed'" : "COMMIT");
+                        } else {
+                            (void)co_await tx.pipeline().execute("COMMIT").flush();
+                        }
+                        throw db_error(backend_error_code::command_failed, driver, "late conflict", {.kind_ = db_error_kind::serialization_failure});
+                    };
+                    try {
+                        co_await db.in_transaction(write, {.max_retries_ = 1});
+                        ADD_FAILURE() << "Lost callback failure";
+                    } catch (const db_error& error) {
+                        EXPECT_EQ(error.kind(), db_error_kind::serialization_failure);
+                    }
+                    EXPECT_EQ((co_await db.query("SELECT v FROM " + table)).size(), 1U);
+                    (void)co_await db.execute("DELETE FROM " + table);
+                }
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            (void)co_await db.execute("DROP TABLE " + table);
+            if (failure) {
+                std::rethrow_exception(failure);
+            }
+        });
+    }
+    if (!exercised) {
+        GTEST_SKIP() << "Set QUERY_PG_PORT or QUERY_MARIA_PORT to run live transaction tests";
+    }
+}
+
 TEST(NewSqlCapabilities, LiveSessionTimeoutCoversIdleTimeAndPreventsLateWrites) {
     bool exercised = false;
     for (const auto driver : test::database_drivers) {
