@@ -302,7 +302,9 @@ std::string_view detail::format_http_date_header_line(std::array<char, http_date
 std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::string_view value, std::optional<std::time_t> rfc850_reference, http_date_case casing) noexcept {
     const bool ignore_case = casing == http_date_case::ascii_insensitive;
     value = http_trim_ows(value);
-    if (value.size() < 18 || value.size() > 37) {  // "6 Nov 1994 08:49UT"
+    constexpr std::string_view shortest = "6 Nov 1994 08:49UT";
+    constexpr std::string_view longest = "Wednesday, 09 Nov 1994 08:49:37 +00:00";
+    if (value.size() < shortest.size() || value.size() > longest.size()) {
         return std::nullopt;
     }
     // A forwarded Internet Message Format date may omit the weekday and comma together.
@@ -314,7 +316,7 @@ std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::stri
         }
         name = http_trim_ows(value.substr(0, comma));
         value.remove_prefix(comma + 1);
-        if (name.empty() || value.size() < 18) {
+        if (name.empty() || value.size() < shortest.size()) {
             return std::nullopt;
         }
     }

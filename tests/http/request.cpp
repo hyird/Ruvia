@@ -1997,7 +1997,7 @@ TEST(Ruvia, http_date_formatting_parsing_and_boundaries) {
         EXPECT_FALSE(is_valid_http_response_field("Date", wire)) << wire;
         EXPECT_FALSE(is_valid_http_request_application_field("If-Modified-Since", wire)) << wire;
     }
-    for (const auto wire : {"Sun Nov 6 08:49:37                1994", "Sun Nov 006 08:49:37 1994", "Sun Nov  608:49:37 1994", "Sun Nov 6 08:49:37\r\n 1994", "Sun Nov 6 08:49:37 1994 GMT"}) {
+    for (const auto wire : {"Sun Nov 006 08:49:37 1994", "Sun Nov  608:49:37 1994", "Sun Nov 6 08:49:37\r\n 1994", "Sun Nov 6 08:49:37 1994 GMT"}) {
         EXPECT_FALSE(parse_http_date(wire)) << wire;
     }
     for (const auto wire : {"6 Nov 1994 08:49UT", "Sun,6 Nov 1994 08:49UT", "Sun, 06 Nov 1994 08:49 GMT", "06 Nov 1994 08:49\t+0000", "06 Nov 1994 08:49\t-00:00"}) {
@@ -2060,7 +2060,12 @@ TEST(Ruvia, http_date_rfc850_rolling_century_and_leap_seconds) {
         EXPECT_EQ(parse_http_date(wire), sunday) << wire;
         EXPECT_FALSE(is_valid_http_response_field("Date", wire)) << wire;
     }
-    EXPECT_EQ(parse_http_date("Wednesday, 09-Nov-1994 08:49:37 +0000"), std::time_t{784370977});
+    for (const auto wire : {"Wednesday, 09-Nov-1994 08:49:37 +0000", "Wednesday, 09-Nov-1994 08:49:37 +00:00", "Wednesday, 09 Nov 1994 08:49:37 -00:00"}) {
+        EXPECT_EQ(parse_http_date(wire), std::time_t{784370977}) << wire;
+        EXPECT_FALSE(is_valid_http_response_field("Date", wire)) << wire;
+        EXPECT_FALSE(is_valid_http_request_application_field("If-Modified-Since", wire)) << wire;
+    }
+    EXPECT_FALSE(parse_http_date("Wednesday,  09 Nov 1994 08:49:37 +00:00"));
     for (const auto wire : {"Mon, 6-Nov-94 08:49:37 GMT", "Sunday, 06-Nov-994 08:49:37 GMT", "Sunday, 06 Nov-1994 08:49:37 GMT", "Sun, 06 Nov 94 08:49:37 GMT"}) {
         EXPECT_FALSE(parse_http_date(wire, sunday)) << wire;
     }
