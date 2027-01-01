@@ -601,6 +601,16 @@ TEST(RuviaHttpPublicApi, vary_accept_matches_equivalent_media_type_parameters) {
     }
 }
 
+TEST(RuviaHttpPublicApi, vary_accept_ignores_empty_parameter_slots_only_outside_quoted_values) {
+    const auto vary = ruvia::parse_http_vary("Accept");
+    const std::array split{http_header_view{"Accept", R"(text/html; ;profile="a;;b";;)"}, http_header_view{"Accept", "text/plain; , image/*;;q=0.5"}};
+    const std::array joined{http_header_view{"Accept", R"(text/html;profile="a;;b", text/plain, image/*;q=0.5)"}};
+    const std::array different{http_header_view{"Accept", R"(text/html;profile="a;b", text/plain, image/*;q=0.5)"}};
+    EXPECT_TRUE(ruvia::http_vary_requests_match(vary, split, joined));
+    EXPECT_EQ(ruvia::format_http_vary_cache_key(vary, split), ruvia::format_http_vary_cache_key(vary, joined));
+    EXPECT_FALSE(ruvia::http_vary_requests_match(vary, split, different));
+}
+
 TEST(RuviaHttpPublicApi, vary_matches_equivalent_explicit_negotiation_weights) {
     const auto vary = ruvia::parse_http_vary("Accept, Accept-Charset, Accept-Encoding, Accept-Language");
     const std::array original{http_header_view{"Accept", "text/plain;level=0.50;q=0.50"}, http_header_view{"Accept-Charset", "utf-8; q=1."}, http_header_view{"Accept-Encoding", "gzip; Q=0.000"}, http_header_view{"Accept-Encoding", "br;q=1.00"}, http_header_view{"Accept-Language", "en;q=0.010"}};
@@ -652,6 +662,23 @@ TEST(RuviaHttpPublicApi, rewritten_cache_control_preserves_received_policy_in_se
     const auto value = fields.front().value();
     EXPECT_TRUE(ruvia::is_valid_http_response_field("Cache-Control", value));
     EXPECT_EQ(value, R"(Private="Set-Cookie", no-cache="ETag", s-maxage=120, stale-if-error=45, stale-while-revalidate=30, ext="private=X, s-maxage=5", max-age=60)");
+}
+
+TEST(RuviaHttpPublicApi, cache_rewrite_removes_empty_qualified_list_members_across_lines) {
+    const std::array received{http_header_view{"Cache-Control", R"(private=", Set-Cookie, ,)"}, http_header_view{"Cache-Control", R"(X-\Key,", no-cache="ETag\, , X-Refresh", max-age=5)"}};
+    http_response cached;
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, received));
+    ruvia::rewrite_http_response_cache_max_age(cached, 60);
+    const auto value = cached.header("Cache-Control");
+    ASSERT_TRUE(value);
+    EXPECT_TRUE(ruvia::is_valid_http_response_field("Cache-Control", *value));
+    const auto policy = ruvia::parse_cache_control(cached);
+    EXPECT_TRUE(policy.has_private_field("Set-Cookie") && policy.has_private_field("X-Key"));
+    EXPECT_TRUE(policy.has_no_cache_field("ETag") && policy.has_no_cache_field("X-Refresh"));
+    EXPECT_EQ(policy.max_age(), 60U);
+
+    EXPECT_EQ(ruvia::rewrite_http_cache_control_max_age(R"(private="X, Bad Name", no-cache=", ,")", 15), "private, no-cache, max-age=15");
+    EXPECT_EQ(ruvia::rewrite_http_cache_control_max_age(R"(private="X, Y)", 15), "private, max-age=15");
 }
 
 TEST(RuviaHttpPublicApi, cache_rewrite_ignores_immutable_arguments_without_exposing_quoted_directives) {

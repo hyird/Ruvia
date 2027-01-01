@@ -305,7 +305,7 @@ const http_field_classification& validate_websocket_response_header(const http_h
     if (field == nullptr) {
         throw std::invalid_argument("invalid WebSocket handshake response header");
     }
-    if (field->connection_specific() || field->kind_ == http_field_kind::te || is_sec_websocket_header(name)) {
+    if (field->connection_specific() || field->kind_ == http_field_kind::te || is_sec_websocket_header(name) || conflicts_with_websocket_framing(field->kind_, header.value())) {
         throw std::invalid_argument("WebSocket handshake controls this response header");
     }
     return *field;

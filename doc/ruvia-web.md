@@ -4639,7 +4639,7 @@ struct signup final : ruvia::model_base<signup,
 
 ### 12.8 `"ruvia/model_form.h"`
 
-发送表单时，文本必须是合法 UTF-8，空格编码为 `+`，`*` 保留，`~` 编为 `%7E`。这与通用 URI 组件编码的保留字符集合不同。
+发送表单时，文本必须是合法 UTF-8 且不含 NUL；二进制字段可包含零字节。空格编码为 `+`，`*` 保留，`~` 编为 `%7E`。这与通用 URI 组件编码的保留字符集合不同。
 
 声明式模型 `RUVIA_MODEL` 的 `application/x-www-form-urlencoded` 表单编解码与校验入口。源码：[`ruvia-web/include/ruvia/model_form.h`](../ruvia-web/include/ruvia/model_form.h)
 
@@ -4782,6 +4782,8 @@ co_return ruvia::response::json(*page);
 <a id="api-jwt-h"></a>
 
 ### 13.1 `"ruvia/jwt.h"` —— JWT 签发与验证（HMAC / 非对称与多密钥轮换）
+
+`iss`、`sub` 和每个 `aud` 值遵循 [RFC 7519 §2](https://www.rfc-editor.org/rfc/rfc7519.html#section-2) 的 `StringOrURI` 规则：不含冒号时可用普通字符串；含冒号时须是合法 URI，例如 `urn:example:customer:42`。匹配时区分大小写，不做 URI 归一化。`jti` 不受此限制。
 
 源码：[../ruvia-web/include/ruvia/jwt.h](../ruvia-web/include/ruvia/jwt.h)
 无条件安装（仅依赖 `"ruvia/borrowed_text.h"`、`"ruvia/crypto.h"` 与 `"ruvia/validation_issue.h"`，不引入声明式模型 schema；结构化 `RUVIA_MODEL` 声明见 [13.2 `"ruvia/jwt_model.h"`](#api-jwt-model-h)）。

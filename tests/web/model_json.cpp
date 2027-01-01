@@ -1733,6 +1733,9 @@ TEST(Ruvia, form_serialization_uses_the_web_percent_encode_set_and_utf8) {
 
     request.set<"message">("\xFF");
     EXPECT_THROW((void)ruvia::to_form(request), std::invalid_argument);
+    request.set<"message">(std::string("a\0b", 3));
+    EXPECT_THROW((void)ruvia::to_form(request), std::invalid_argument);
+    EXPECT_FALSE(ruvia::parse_form<accessor_surface_request>("message=a%00b").has_value());
 }
 
 TEST(Ruvia, form_roundtrip_encodes_binary_fields_without_json_quotes) {

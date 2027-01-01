@@ -5790,9 +5790,11 @@ void rewrite_http_response_cache_max_age(editable_http_headers response_headers,
 
 - **浏览器 TTL**：有值时替换 `max-age`，`nullopt` 时移除，不改变其他指令的含义。重新生成时将带引号的秒数改为十进制，给 `private` 和 `no-cache` 的单字段参数补引号，并去掉 `immutable` 的冗余参数。
 - **304 重验证**：比较 `Content-Encoding` 时跳过表示未编码的 `identity`，其余编码的顺序仍须一致。
-- **响应改写**：合并全部 `Cache-Control` 行；设置 TTL 时移除 `Expires`，只删除 `max-age` 时保留 `Expires`。写入失败保持原样。
+- **响应改写**：合并全部 `Cache-Control` 行；移除 `private`、`no-cache` 字段名列表中的空项，列表畸形时按无限定指令处理。设置 TTL 时移除 `Expires`，只删除 `max-age` 时保留 `Expires`。写入失败保持原样。
 
 #### 9.1.7 `class http_vary_spec` 与 `Vary` 缓存键
+
+`Vary: Accept` 比较和生成缓存键时忽略媒体范围内空的参数槽，保留引号中的分号。
 
 ```cpp
 class http_vary_spec final {
@@ -11425,6 +11427,8 @@ inline void consume_websocket_read_frame(http_io_buffer& buffer, std::size_t& pe
 | `websocket_try_read_frame(buffer, pending_consume, message_limit, options)` | 先调用 `consume_websocket_read_frame` 释放上一帧，再单遍校验帧头、控制帧 125 字节上限、数据帧 `message_limit`、Close 载荷并原地解掩码。非法 opcode、保留位、控制帧分片及续帧顺序在首字节即可报告 `protocol_error`；控制帧使用 126/127 长度标记或 Close 长度为 1 时在第二字节判错。Close 载荷的前两字节到齐即可报告非法状态码，不等待可选的原因文本。载荷长度须用最短编码（RFC 6455 §5.2）；64 位长度的高六字节全零时不再等待低两字节。成功时将整帧线上字节数写入 `pending_consume`（等于 `consumed_bytes()`），返回的 `websocket_frame_view` 借用 `buffer` 直到下一次调用或 `consume_websocket_read_frame()` |
 
 ### 13.7 `"ruvia/websocket_handshake_common.h"`
+
+WebSocket 使用自己的帧格式。类型化客户端和服务端握手均拒绝在本地生成 `Capsule-Protocol: ?1`，包括附带参数的真值；`?0` 不表示启用 Capsule，仍可使用。接收端不因对方的指示切换帧格式。
 <a id="api-websocket-handshake-common-h"></a>
 
 HTTP/1.1 Upgrade 与 RFC 8441 / RFC 9220 Extended CONNECT 共用的 WebSocket 服务端握手选项、错误枚举、错误映射/首部辅助与 Extended CONNECT 协商结果。无条件安装；公开 include [`"ruvia/borrowed_text.h"`](#api-borrowed-text-h)、[`"ruvia/http_header.h"`](#api-http-header-h)、[`"ruvia/http_protocol.h"`](#api-http-protocol-h)、[`"ruvia/websocket_protocol.h"`](#api-websocket-protocol-h)（前置声明 `http_response`）。[`"ruvia/websocket_handshake.h"`](#api-websocket-handshake-h)、[`"ruvia/http2_connection.h"`](#api-http2-connection-h) 与 [`"ruvia/http3_connection.h"`](#api-http3-connection-h) 均公开包含本头。源码：[`ruvia-http/include/ruvia/websocket_handshake_common.h`](../ruvia-http/include/ruvia/websocket_handshake_common.h)

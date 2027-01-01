@@ -110,11 +110,13 @@ public:
         }
     }
 
-    // The caller has checked the token cannot contain DQUOTE or backslash.
-    void append_quoted_token(std::string_view prefix, std::string_view token) {
-        append_member(prefix, "\"");
-        append_bytes(token);
-        append_bytes("\"");
+    // Discard a partially written suffix, even if it caused a spill.
+    void truncate(std::size_t size) noexcept {
+        if (overflow_.empty()) {
+            size_ = size;
+        } else {
+            overflow_.resize(size);
+        }
     }
 
     [[nodiscard]] bool empty() const noexcept {
@@ -137,7 +139,6 @@ public:
         return overflow_.empty() ? std::string(buffer_.data(), size_) : std::move(overflow_);
     }
 
-private:
     void append_bytes(std::string_view text) {
         if (!overflow_.empty()) {
             overflow_.append(text);
@@ -156,6 +157,7 @@ private:
         overflow_.append(text);
     }
 
+private:
     std::array<char, 256> buffer_;
     std::size_t size_{0};
     std::string overflow_;

@@ -446,8 +446,8 @@ template <typename field_type, bytes_encoding bin_encoding>
 void append_form_scalar_pair(std::string& out, std::string_view key, const field_type& value, std::string& value_scratch) {
     if constexpr (is_model_text<field_type>) {
         const std::string_view text(value);
-        if (!is_valid_utf8(text)) {
-            throw std::invalid_argument("form text field must be valid UTF-8");
+        if (text.find('\0') != std::string_view::npos || !is_valid_utf8(text)) {
+            throw std::invalid_argument("form text field must be valid UTF-8 without NUL");
         }
         append_url_encoded_form_pair(out, key, text);
     } else if constexpr (std::same_as<field_type, bool>) {

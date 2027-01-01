@@ -53,10 +53,10 @@ void parse_first_delta_seconds(std::string_view arg, bool& seen, std::optional<s
     }
 }
 
-[[nodiscard]] bool parse_nominated_field_list_arg(std::string_view arg, bool continued, bool more, auto&& add_field) noexcept {
+[[nodiscard]] bool parse_nominated_field_list_arg(std::string_view arg, bool continued, bool more, auto&& add_field) {
     if (!continued) {
         if (!arg.starts_with('"')) {
-            return is_valid_http_header_name(arg) && add_field(arg);
+            return is_valid_http_header_name(arg) && add_field(arg, arg.size());
         }
         arg.remove_prefix(1);
     }
@@ -67,16 +67,16 @@ void parse_first_delta_seconds(std::string_view arg, bool& seen, std::optional<s
         arg.remove_suffix(1);
     }
 
-    // Only decoded field names count against the storage limit. Borrow each
-    // name unless a quoted-pair interrupts its contiguous spelling.
-    std::array<char, (std::numeric_limits<std::uint8_t>::max)()> decoded_name;
+    // Rewriters retain the original quoted-pairs. Only the receiving
+    // cache needs to decode and bound the names it stores.
     std::size_t name_start = 0;
+    std::size_t name_end = 0;
     std::size_t name_size = 0;
-    bool copied = false;
     bool trailing_ows = false;
     for (std::size_t byte_offset = 0;; ++byte_offset) {
         // Even a quoted-pair encoding the implicit comma separates names
         // after decoding, so no field name can straddle a line boundary.
+        const auto start = byte_offset;
         if (byte_offset < arg.size() && arg[byte_offset] == '\\') {
             if (++byte_offset == arg.size() && !more) {
                 return false;
@@ -85,8 +85,7 @@ void parse_first_delta_seconds(std::string_view arg, bool& seen, std::optional<s
         const auto byte = static_cast<unsigned char>(byte_offset == arg.size() ? ',' : arg[byte_offset]);
         if (byte == ',') {
             if (name_size != 0) {
-                const auto name = copied ? std::string_view(decoded_name.data(), name_size) : arg.substr(name_start, name_size);
-                if (!add_field(name)) {
+                if (!add_field(arg.substr(name_start, name_end - name_start), name_size)) {
                     return false;
                 }
             }
@@ -98,19 +97,13 @@ void parse_first_delta_seconds(std::string_view arg, bool& seen, std::optional<s
         } else if (is_http_ows_char(static_cast<char>(byte))) {
             trailing_ows = name_size != 0;
         } else {
-            if (trailing_ows || name_size == decoded_name.size() || !is_http_token_char(byte)) {
+            if (trailing_ows || !is_http_token_char(byte)) {
                 return false;
             }
             if (name_size == 0) {
-                name_start = byte_offset;
-                copied = false;
-            } else if (!copied && byte_offset != name_start + name_size) {
-                std::copy_n(arg.data() + name_start, name_size, decoded_name.data());
-                copied = true;
+                name_start = start;
             }
-            if (copied) {
-                decoded_name[name_size] = static_cast<char>(byte);
-            }
+            name_end = byte_offset + 1;
             ++name_size;
         }
     }
@@ -153,6 +146,10 @@ class cache_control_rewrite final {
 public:
     void preserve_directives(std::string_view field_value) {
         detail::visit_http_list_line(field_value, quoted_, [this](std::string_view token, bool continued) {
+            if (continued && qualifier_start_ != 0) {
+                append_qualifier(token, true);
+                return true;
+            }
             if (continued && pending_immutable_) {
                 if (!quoted_) {
                     pending_immutable_ = false;
@@ -182,12 +179,15 @@ public:
                         return true;
                     }
                 }
+                if (eq == name.size() && (http_ascii_equals_ignore_case(name, "private") || http_ascii_equals_ignore_case(name, "no-cache"))) {
+                    preserve_ = false;
+                    text_.append_member(name);
+                    qualifier_start_ = text_.view().size();
+                    append_qualifier(token.substr(eq + 1), false);
+                    return true;
+                }
                 if (eq == name.size() && !quoted_) {
                     const auto arg = token.substr(eq + 1);
-                    if ((http_ascii_equals_ignore_case(name, "private") || http_ascii_equals_ignore_case(name, "no-cache")) && is_valid_http_header_name(arg)) {
-                        text_.append_quoted_token(token.substr(0, eq + 1), arg);
-                        return true;
-                    }
                     if (arg.starts_with('"') && (http_ascii_equals_ignore_case(name, "s-maxage") || http_ascii_equals_ignore_case(name, "stale-if-error") || http_ascii_equals_ignore_case(name, "stale-while-revalidate"))) {
                         if (const auto seconds = parse_delta_seconds(arg)) {
                             std::array<char, max_decimal_size> digits;
@@ -213,6 +213,9 @@ public:
     }
 
     void append_max_age(std::optional<std::uint64_t> client_max_age) {
+        if (qualifier_start_ != 0) {
+            text_.truncate(qualifier_start_);
+        }
         if (client_max_age) {
             std::array<char, max_decimal_size> digits;
             text_.append_member("max-age=", format_decimal(digits, *client_max_age));
@@ -228,6 +231,30 @@ public:
     }
 
 private:
+    // RFC 9110 §5.6.1: ignore empty #field-name members on receipt,
+    // but never regenerate them inside private or no-cache. As in the
+    // cache parser, a malformed or unfinished qualifier restricts all fields.
+    void append_qualifier(std::string_view arg, bool continued) {
+        const bool valid = parse_nominated_field_list_arg(arg, continued, quoted_, [this](std::string_view name, std::size_t) {
+            if (text_.view().size() == qualifier_start_) {
+                text_.append_bytes("=\"");
+                text_.append_bytes(name);
+            } else {
+                text_.append_member(name);
+            }
+            return true;
+        });
+        if (!valid) {
+            text_.truncate(qualifier_start_);
+        } else if (quoted_) {
+            return;
+        } else if (text_.view().size() != qualifier_start_) {
+            text_.append_bytes("\"");
+        }
+        qualifier_start_ = 0;
+    }
+
+    std::size_t qualifier_start_{0};
     detail::http_field_list_text text_;
     bool quoted_{false};
     bool preserve_{false};
@@ -249,9 +276,22 @@ void cache_control_field_parser::update(std::string_view value) noexcept {
                 }
                 saw_field_name_ = false;
             }
-            const auto add_field = [this, &fields](std::string_view field_name) noexcept {
+            const auto add_field = [this, &fields](std::string_view field_name, std::size_t size) noexcept {
                 saw_field_name_ = true;
-                return fields.add_lowercase(field_name);
+                if (size == field_name.size()) {
+                    return fields.add_lowercase(field_name);
+                }
+                std::array<char, (std::numeric_limits<std::uint8_t>::max)()> decoded;
+                if (size > decoded.size()) {
+                    return false;
+                }
+                std::size_t used = 0;
+                for (const char byte : field_name) {
+                    if (byte != '\\') {
+                        decoded[used++] = byte;
+                    }
+                }
+                return fields.add_lowercase({decoded.data(), used});
             };
             // RFC 9111 §§5.2.2.4 and 5.2.2.7: do not expose a partial
             // field list. An incomplete or malformed list is unqualified.

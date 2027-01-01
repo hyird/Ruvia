@@ -11,6 +11,7 @@
 
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/detail/uri_syntax.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/url_encoding.h"
 #include "ruvia/utf8.h"
@@ -485,10 +486,9 @@ bool is_valid_uri_reference_for_scheme(const uri_reference& ref) noexcept {
     return ref.authority_ ? is_valid_uri_authority_for_scheme(ref.scheme_, *ref.authority_) : !requires_host_authority(ref.scheme_);
 }
 
-bool is_valid_uri_authority_for_scheme(std::string_view scheme, std::string_view value) noexcept {
-    if (scheme.empty() || requires_http_authority(scheme)) {
-        return parse_http_authority(value).has_value();
-    }
+namespace {
+
+[[nodiscard]] bool is_valid_generic_authority(std::string_view value, bool require_host) noexcept {
     auto host_and_port = value;
     if (const auto delimiter = value.find('@'); delimiter != std::string_view::npos) {
         if (scan_uri_component(value.substr(0, delimiter), uri_mask_userinfo) != delimiter) {
@@ -496,7 +496,21 @@ bool is_valid_uri_authority_for_scheme(std::string_view scheme, std::string_view
         }
         host_and_port = value.substr(delimiter + 1);
     }
-    return is_valid_uri_host_port(host_and_port, requires_host_authority(scheme));
+    return is_valid_uri_host_port(host_and_port, require_host);
+}
+
+}  // namespace
+
+bool is_valid_uri(std::string_view value) noexcept {
+    const auto ref = parse_uri_reference(value, http_request_target_policy::strict_rfc3986);
+    return ref && !ref->scheme_.empty() && (!ref->authority_ || is_valid_generic_authority(*ref->authority_, false));
+}
+
+bool is_valid_uri_authority_for_scheme(std::string_view scheme, std::string_view value) noexcept {
+    if (scheme.empty() || requires_http_authority(scheme)) {
+        return parse_http_authority(value).has_value();
+    }
+    return is_valid_generic_authority(value, requires_host_authority(scheme));
 }
 
 bool is_valid_uri_host_port(std::string_view value, bool require_host) noexcept {

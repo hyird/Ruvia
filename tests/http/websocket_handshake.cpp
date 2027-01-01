@@ -531,6 +531,28 @@ TEST(Ruvia, ws_http1_client_omits_only_an_empty_query_from_the_resource_name) {
     expect_target("/chat?", "GET /chat? HTTP/1.1\r\n", http_request_field_source::forwarded);
 }
 
+TEST(Ruvia, ws_handshake_does_not_advertise_capsule_framing) {
+    const http_origin_view origin(http_scheme::https, {.host_ = "example.test"});
+    const websocket_client_negotiation negotiation({});
+    std::array<char, 24> key{};
+    (void)base64_encode(key, as_bytes(sample_nonce));
+    std::array<char, 1024> buffer{};
+    const auto request = parse_request(base_handshake);
+    for (const auto value : {"?1", "?1;ext=1"}) {
+        const std::array fields{http_header_view{"Capsule-Protocol", value}};
+        EXPECT_THROW(validate_websocket_client_handshake_headers(fields), std::invalid_argument);
+        EXPECT_EQ(std::get<http1_client_request_prepare_error>(prepare_http1_websocket_client_request(origin, "/", key, negotiation, fields, buffer)), http1_client_request_prepare_error::invalid_header);
+        EXPECT_THROW((void)prepare_http1_websocket_handshake(request, {.response_headers_ = fields}), std::invalid_argument);
+        EXPECT_TRUE(std::holds_alternative<prepared_http1_client_request>(prepare_http1_websocket_client_request(origin, "/", key, negotiation, fields, buffer, http_request_field_source::forwarded)));
+    }
+    constexpr std::array disabled{http_header_view{"Capsule-Protocol", "?0;ext"}};
+    const auto prepared = prepare_http1_websocket_client_request(origin, "/", key, negotiation, disabled, buffer);
+    ASSERT_TRUE(std::holds_alternative<prepared_http1_client_request>(prepared));
+    EXPECT_NE(std::get<prepared_http1_client_request>(prepared).head().find("Capsule-Protocol: ?0;ext\r\n"), std::string_view::npos);
+    const auto plan = prepare_http1_websocket_handshake(request, {.response_headers_ = disabled});
+    EXPECT_NE(serialize_handshake(plan).find("capsule-protocol: ?0;ext\r\n"), std::string::npos);
+}
+
 TEST(Ruvia, ws_client_request_rejects_noncanonical_nonce_and_extra_offers) {
     const http_origin_view origin(http_scheme::https, {.host_ = "example.test"});
     const websocket_client_negotiation neg({});
@@ -549,6 +571,10 @@ TEST(Ruvia, ws_client_request_rejects_noncanonical_nonce_and_extra_offers) {
 #if defined(RUVIA_ENABLE_HTTP2)
 TEST(Ruvia, ws_extended_connect_sender_validates_offer_members) {
     ruvia::test::http2::http2_pair peers({}, {.enable_connect_protocol_ = true});
+    const websocket_client_negotiation negotiation({});
+    constexpr std::array capsules{http_header_view{"capsule-protocol", "?1;ext"}};
+    EXPECT_EQ(peers.client_.submit_websocket_request_head(negotiation, "https", "example.test", "/ws", capsules), tl::unexpected(http_submit_status::invalid_message));
+    EXPECT_TRUE(peers.client_.submit_websocket_request_head(negotiation, "https", "example.test", "/ws", capsules, http_request_field_source::forwarded).has_value());
     const auto submit = [&](http_header_view field) {
         const std::array fields{http_header_view{"sec-websocket-version", "13"}, field};
         return peers.client_.submit_request_head({.method_ = "CONNECT", .protocol_ = "websocket", .authority_ = "example.test", .headers_ = fields});
@@ -572,6 +598,8 @@ TEST(Ruvia, ws_extended_connect_rejects_duplicate_response_date_before_accepting
     const auto request = fed.log_.requests_.front().build_request();
     const auto validation = server.validate_websocket_handshake(1, request);
     ASSERT_TRUE(validation.has_value());
+    constexpr std::array capsules{http_header_view{"capsule-protocol", "?1;ext"}};
+    EXPECT_THROW((void)server.submit_websocket_handshake(1, request, validation, {.response_headers_ = capsules}), std::invalid_argument);
     constexpr auto date = "Tue, 15 Nov 1994 08:12:31 GMT"sv;
     const std::array duplicate{http_header_view{"Date", date}, http_header_view{"date", date}};
     EXPECT_THROW((void)server.submit_websocket_handshake(1, request, validation, {.response_headers_ = duplicate}), std::invalid_argument);

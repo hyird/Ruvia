@@ -164,6 +164,17 @@ public:
         // names are case-insensitive in both token and quoted form.
         parameter_ = parameter_kind::other;
         if (separator == ';') {
+            // RFC 9110 §§5.6.6, 12.5.1: Accept media ranges can have
+            // empty parameter slots. They contribute no constraints.
+            if (field_name_ == "accept" && can_omit_weight_) {
+                while (line_.starts_with(';')) {
+                    line_.remove_prefix(1);
+                    skip_ows();
+                }
+                if (line_.empty() || line_.starts_with(',')) {
+                    return next_member();
+                }
+            }
             if (field_name_ == "accept" && http_ascii_starts_with_ignore_case(line_, "charset=")) {
                 parameter_ = parameter_kind::charset;
             } else if (http_ascii_starts_with_ignore_case(line_, "q=")) {

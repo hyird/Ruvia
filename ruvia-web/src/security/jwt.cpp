@@ -26,6 +26,7 @@
 #include "ruvia/byte_view.h"
 #include "ruvia/context.h"
 #include "ruvia/crypto.h"
+#include "ruvia/detail/uri_syntax.h"
 #include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
@@ -171,6 +172,16 @@ template <typename visitor_type>
     return true;
 }
 
+// RFC 7519 §2: a colon makes URI syntax mandatory. Preserve the exact
+// decoded spelling, including scheme case and percent escapes, for comparison.
+[[nodiscard]] bool jwt_string_or_uri(std::string_view text) noexcept {
+    return text.find(':') == std::string_view::npos || is_valid_uri(text);
+}
+
+[[nodiscard]] bool jwt_decode_string_or_uri(std::string_view& value, std::string& decoded) {
+    return jwt_decode_json_string_into(value, decoded) && jwt_string_or_uri(decoded);
+}
+
 // Decode the JWT "aud" claim (RFC 7519 §4.1.3): either a single JSON string or a
 // JSON array of strings. Each decoded audience is appended to `out`. On any
 // malformed structure (non-string element, unterminated array, trailing junk)
@@ -183,7 +194,7 @@ template <typename visitor_type>
     }
     if (value.front() != '[') {
         auto& item = out.emplace_back();
-        if (!jwt_decode_json_string_into(value, item)) {
+        if (!jwt_decode_string_or_uri(value, item)) {
             out.pop_back();
             return false;
         }
@@ -192,7 +203,7 @@ template <typename visitor_type>
 
     const bool consumed = consume_json_array_elements(value, 1, [&out](std::string_view& element) {
         auto& item = out.emplace_back();
-        if (!jwt_decode_json_string_into(element, item)) {
+        if (!jwt_decode_string_or_uri(element, item)) {
             out.pop_back();
             return false;
         }
@@ -528,9 +539,9 @@ bool jwt_payload_access::decode_jwt_payload_claim(jwt_payload& payload_value, st
         seen_reserved_mask |= bit;
         switch (bit) {
             case 1U << 0:
-                return detail::jwt_decode_json_string_into(value, payload_value.issuer_);
+                return detail::jwt_decode_string_or_uri(value, payload_value.issuer_);
             case 1U << 1:
-                return detail::jwt_decode_json_string_into(value, payload_value.subject_);
+                return detail::jwt_decode_string_or_uri(value, payload_value.subject_);
             case 1U << 2:
                 return jwt_decode_audiences(payload_value.audiences_, value);
             case 1U << 3:
@@ -706,9 +717,12 @@ std::string sign_jwt_with_custom_members(std::string_view custom_members, std::s
     if (!options.audience_.empty() && !options.audiences_.empty()) {
         throw std::invalid_argument("JWT signing accepts either audience_ or audiences_, not both");
     }
+    if (!jwt_string_or_uri(options.issuer_.view()) || !jwt_string_or_uri(options.subject_.view()) || !jwt_string_or_uri(options.audience_.view())) {
+        throw std::invalid_argument("JWT issuer, subject and audience must be StringOrURI values");
+    }
     for (const auto& aud : options.audiences_) {
-        if (aud.empty()) {
-            throw std::invalid_argument("JWT audience entry must not be empty");
+        if (aud.empty() || !jwt_string_or_uri(aud.view())) {
+            throw std::invalid_argument("JWT audience entry must be a non-empty StringOrURI");
         }
     }
     if (!options.key_id_.empty() && !::ruvia::is_valid_utf8(options.key_id_.view())) {

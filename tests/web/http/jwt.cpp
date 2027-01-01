@@ -474,6 +474,31 @@ TEST(Ruvia, jwt_time_claims_numeric_dates_leeway_and_large_offsets) {
     }
 }
 
+TEST(Ruvia, jwt_string_or_uri_checks_decoded_claims_without_normalizing_them) {
+    const std::array<ruvia::borrowed_text, 2> audiences{"api team", "custom://user@[::1]:9000/a%2Fb?q#part"};
+    const auto token = sign_jwt({.key_ = jwt_signing_key::hs256(secret), .issuer_ = "HTTPS://Example.org", .subject_ = "urn:example:user:42", .audiences_ = audiences, .id_ = "id: not a URI"});
+    auto options = verify_options(secret);
+    options.issuer_ = "HTTPS://Example.org";
+    options.audience_ = audiences[1];
+    const auto verified = verify_token(token, options);
+    ASSERT_TRUE(verified.has_value());
+    EXPECT_EQ(verified->subject(), "urn:example:user:42");
+    EXPECT_EQ(verified->id(), "id: not a URI");
+    options.issuer_ = "https://Example.org";
+    EXPECT_EQ(verify_token(token, options).error(), jwt_error_code::claim_mismatch);
+
+    const std::array<ruvia::borrowed_text, 2> bad_audiences{"api", "urn:bad%2"};
+    EXPECT_THROW((void)sign_jwt({.key_ = jwt_signing_key::hs256(secret), .issuer_ = "bad scheme:value"}), std::invalid_argument);
+    EXPECT_THROW((void)sign_jwt({.key_ = jwt_signing_key::hs256(secret), .subject_ = "/relative:name"}), std::invalid_argument);
+    EXPECT_THROW((void)sign_jwt({.key_ = jwt_signing_key::hs256(secret), .audience_ = "x://host:abc"}), std::invalid_argument);
+    EXPECT_THROW((void)sign_jwt({.key_ = jwt_signing_key::hs256(secret), .audiences_ = bad_audiences}), std::invalid_argument);
+    for (const auto* payload : {R"({"iss":"bad scheme\u003avalue"})", R"({"sub":"/relative:name"})", R"({"aud":"x://host:abc"})", R"({"aud":["api","urn:bad%2"]})"}) {
+        const auto invalid = signed_payload(secret, payload);
+        EXPECT_EQ(decode_unv(invalid).error(), jwt_error_code::invalid_payload);
+        EXPECT_EQ(verify_token(invalid, verify_options(secret)).error(), jwt_error_code::invalid_payload);
+    }
+}
+
 TEST(Ruvia, jwt_registered_claims_audiences_and_bearer_extraction) {
     auto so = sign_options(secret);
     so.audience_ = "api";

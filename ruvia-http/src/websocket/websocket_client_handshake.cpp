@@ -284,8 +284,9 @@ namespace {
 // writer owns every protocol-managed field (Host, framing, Expect and the
 // Upgrade/Connection pair) and the handshake generates every Sec-WebSocket-*
 // field.
-bool is_reserved_handshake_header(std::string_view name, const detail::http_field_classification& field) noexcept {
-    return field.managed_by_request_writer() || detail::is_sec_websocket_header(name);
+bool is_reserved_handshake_header(http_header_view header, const detail::http_field_classification& field, http_request_field_source source) noexcept {
+    return field.managed_by_request_writer() || detail::is_sec_websocket_header(header.name()) ||
+        (source == http_request_field_source::generated && detail::conflicts_with_websocket_framing(field.kind_, header.value()));
 }
 }  // namespace
 
@@ -294,7 +295,7 @@ void validate_websocket_client_handshake_headers(argument_list<http_header_view>
     http1_client_request_prepare_error error{};
     for (const auto& header : headers.span()) {
         const auto& field = detail::classify_http_field_name(header.name());
-        if (is_reserved_handshake_header(header.name(), field)) {
+        if (is_reserved_handshake_header(header, field, http_request_field_source::generated)) {
             throw std::invalid_argument("invalid or reserved WebSocket handshake header");
         }
         if (!detail::analyze_http1_client_request_field(header, field, facts, error)) {
@@ -312,7 +313,7 @@ http1_client_request_prepare_result prepare_http1_websocket_client_request(const
     }
     // Unlike the generic HTTP writer, the handshake owns the entire offer.
     for (const auto& header : headers) {
-        if (is_reserved_handshake_header(header.name(), detail::classify_http_field_name(header.name()))) {
+        if (is_reserved_handshake_header(header, detail::classify_http_field_name(header.name()), source)) {
             return http1_client_request_prepare_error::invalid_header;
         }
     }

@@ -4,6 +4,7 @@
 #include <string_view>
 
 #include "fields/http_field_kind.h"
+#include "ruvia/http_capsule.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
@@ -22,6 +23,12 @@ class http_unframed_response_sender_validator;
 [[nodiscard]] inline bool is_sec_websocket_header(std::string_view name) noexcept {
     constexpr std::string_view prefix = "sec-websocket-";
     return http_ascii_equals_ignore_case(name.substr(0, prefix.size()), prefix);
+}
+
+// RFC 9297 §§3.2, 3.4: ?1 announces Capsule framing, but this handshake
+// starts WebSocket frames. ?0 is equivalent to omitting the field.
+[[nodiscard]] inline bool conflicts_with_websocket_framing(http_field_kind kind, std::string_view value) noexcept {
+    return kind == http_field_kind::capsule_protocol && parse_http_capsule_protocol(value) == true;
 }
 
 [[nodiscard]] bool is_valid_websocket_key(std::string_view key) noexcept;
