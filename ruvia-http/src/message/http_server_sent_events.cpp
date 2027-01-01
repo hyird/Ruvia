@@ -218,7 +218,6 @@ sse_parser::sse_parser(sse_parser&& other) noexcept :
     name_size_(other.name_size_),
     retry_digits_(other.retry_digits_),
     event_id_pending_(other.event_id_pending_),
-    data_non_ascii_(other.data_non_ascii_),
     value_non_ascii_(other.value_non_ascii_),
     data_phase_(other.data_phase_),
     optional_byte_(other.optional_byte_),
@@ -325,12 +324,9 @@ sse_parse_result sse_parser::parse(std::string_view input) & try {
                 field_ = field_kind::ignored;
                 continue;
             }
-            const bool data = field_ == field_kind::data;
-            auto& target = data ? data_ : (field_ == field_kind::event ? event_type_ : value_);
+            auto& target = field_ == field_kind::data ? data_ : (field_ == field_kind::event ? event_type_ : value_);
             target.append(rest.data(), prefix.size_);
-            if (prefix.non_ascii_) {
-                (data ? data_non_ascii_ : value_non_ascii_) = true;
-            }
+            value_non_ascii_ = value_non_ascii_ || prefix.non_ascii_;
         }
         if (position == input.size()) {
             break;
@@ -423,12 +419,11 @@ bool sse_parser::end_line() {
             }
             // Charge the decoded line and its LF before later fields can
             // change the budget or update the reconnection time.
-            if (data_non_ascii_) {
+            if (value_non_ascii_) {
                 const auto lf = data_.rfind('\n');
                 if (!replace_ill_formed_utf8(data_, room - 1, lf == std::string::npos ? 0 : lf + 1)) {
                     return false;
                 }
-                data_non_ascii_ = false;
             }
             data_phase_ = data_phase::pending_lf;
             break;
@@ -482,7 +477,6 @@ void sse_parser::reset_line() noexcept {
 void sse_parser::release_event_buffers() noexcept {
     http_clear_string_retaining_small(data_);
     http_clear_string_retaining_small(event_type_);
-    data_non_ascii_ = false;
     data_phase_ = data_phase::collecting;
 }
 

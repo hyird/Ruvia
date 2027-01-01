@@ -108,7 +108,7 @@ public:
     explicit sse_parser(sse_parser_options options = {}) noexcept;
     sse_parser(const sse_parser&) = delete;
     sse_parser& operator=(const sse_parser&) = delete;
-    // Transfers stream progress. Reset the failed source before reusing it.
+    // Transfers stream progress and resets the source for a new stream.
     sse_parser(sse_parser&& other) noexcept;
     sse_parser& operator=(sse_parser&&) = delete;
     ~sse_parser() = default;
@@ -181,7 +181,6 @@ private:
     std::uint8_t name_size_{0};
     bool retry_digits_{false};
     bool event_id_pending_{false};
-    bool data_non_ascii_{false};
     bool value_non_ascii_{false};
     data_phase data_phase_{data_phase::collecting};
     // An optional space after ':' or LF after CR straddles the chunk boundary.
