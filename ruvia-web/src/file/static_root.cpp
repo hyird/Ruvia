@@ -752,7 +752,7 @@ static_root_config_storage::static_root_config_storage(const std::filesystem::pa
     if (response_validators_ != static_response_validator_policy::omit && response_validators_ != static_response_validator_policy::emit) {
         throw std::invalid_argument("invalid static response validator policy");
     }
-    if (!is_valid_http_header_value(options.cache_control_.view()) || (!options.default_content_type_.view().empty() && !is_valid_http_content_type_field_value(options.default_content_type_.view()))) {
+    if (!is_valid_http_response_field("Cache-Control", options.cache_control_.view()) || (!options.default_content_type_.view().empty() && !is_valid_http_response_field("Content-Type", options.default_content_type_.view()))) {
         throw std::invalid_argument("invalid static file header value");
     }
     if (!valid_static_name(options.index_file_.view())) {
@@ -803,7 +803,7 @@ static_root_config_storage::static_root_config_storage(const std::filesystem::pa
     mime_types_.reserve(options.mime_types_.size());
     for (const auto& mime : options.mime_types_) {
         const auto extension = mime.extension_.view();
-        if (extension.empty() || !valid_static_name(extension) || mime.content_type_.view().empty() || !is_valid_http_content_type_field_value(mime.content_type_.view())) {
+        if (extension.empty() || !valid_static_name(extension) || !is_valid_http_response_field("Content-Type", mime.content_type_.view())) {
             throw std::invalid_argument("invalid static file mime type");
         }
         auto& stored = mime_types_.emplace_back();

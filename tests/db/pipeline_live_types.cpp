@@ -155,6 +155,14 @@ TEST(Ruvia, db_postgresql_live_prepared_temporal_intervals_and_infinities) {
         EXPECT_EQ(out_d.front().at("past").try_as<std::string>().error().code(), conversion_error::code_type::out_of_range);
 
         (void)co_await db.execute("SET TIME ZONE 'UTC'");
+        constexpr std::string_view wide_sql = "SELECT $1::timestamptz AS stamp";
+        std::string wide_stamp = "10000-01-02 00:00:00.123+00";
+        for (int i = 0; i < 4; ++i) {
+            const auto rows = co_await db.query(wide_sql, wide_stamp);
+            wide_stamp = rows.front().at("stamp").as<std::string>().value();
+            EXPECT_EQ(wide_stamp, "10000-01-02 00:00:00.123+00");
+        }
+        EXPECT_GE(plan_executions(co_await db.query(plan_query, wide_sql)), 2);
         constexpr std::string_view inf_sql = "SELECT day::date AS day, plain::timestamp AS plain, zoned::timestamptz AS zoned FROM (VALUES (0, $1::text, $1::text, $1::text), (1, NULL, NULL, NULL), (2, $2::text, $2::text, $2::text)) AS s(p, day, plain, zoned) ORDER BY p";
         const auto inf_rows = co_await db.query(inf_sql, "infinity", "-infinity");
         EXPECT_EQ(inf_rows.size(), 3U);
@@ -352,6 +360,9 @@ TEST(Ruvia, db_postgresql_live_prepared_text_json_bytea_arrays_and_native_fallba
         };
         const std::array native_cases{
             native_case{"SELECT v FROM (VALUES (0,$1::text::xml),(1,NULL)) AS s(p,v) ORDER BY p", "<note>caf\xc3\xa9</note>", "<note>caf\xc3\xa9</note>"},
+            native_case{"SELECT v FROM (VALUES (0,$1::\"char\"),(1,NULL)) AS s(p,v) ORDER BY p", "", ""},
+            native_case{"SELECT v FROM (VALUES (0,$1::timestamp),(1,NULL)) AS s(p,v) ORDER BY p", "294276-12-31 23:59:59.999999", "294276-12-31 23:59:59.999999"},
+            native_case{"SELECT v FROM (VALUES (0,$1::timestamp),(1,NULL)) AS s(p,v) ORDER BY p", "0002-01-02 00:00:00.12 BC", "0002-01-02 00:00:00.12 BC"},
             native_case{"SELECT v FROM (VALUES (0,$1::oid),(1,NULL)) AS s(p,v) ORDER BY p", "4294967295", "4294967295", db_value_type::unsigned_value},
             native_case{"SELECT v FROM (VALUES (0,$1::tid),(1,NULL)) AS s(p,v) ORDER BY p", "(12,3)", "(12,3)"},
             native_case{"SELECT v FROM (VALUES (0,ROW(7,$1::text)::pg_temp.comp_res),(1,NULL)) AS s(p,v) ORDER BY p", "", R"((7,""))"},

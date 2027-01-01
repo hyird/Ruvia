@@ -4419,6 +4419,8 @@ using multipart_body_parse_result = tl::expected<std::vector<multipart_part>, mu
 
 #### 7.4.3 `class multipart_parser` 与一次性解析
 
+分段的 `Content-Type: text/calendar` 可重复指定 `component` 和 `optinfo` 参数（RFC 5545 §8.1）。这不允许重复整个 `Content-Type` 字段。
+
 ```cpp
 class multipart_parser final {
 public:
@@ -9435,6 +9437,7 @@ DATA 提交（双角色）：
 - **出站 HPACK**：复用连接唯一的 `nghttp2` 编码器，动态表容量取 `4096` 字节与对端 `SETTINGS_HEADER_TABLE_SIZE` 的较小值；对端扩大设置不会突破本端上限。
 - **压缩内存**：表容量按 RFC 7541 §4.1 的条目大小计算，不含库元数据；压缩状态不跨连接共享。
 - **请求字段顺序**：HTTP/2 和 HTTP/3 本地生成的请求若带 `Host`，它排在所有伪字段之后、其余普通字段之前（RFC 9110 §7.2）。转发字段保留原顺序。
+- **普通 CONNECT**：转发时可保留解析器根据 `:authority` 补出的 `Host`。HTTP/2 按规范化后的主机和端口比较，HTTP/3 要求逐字节相同。本地构造普通 CONNECT 请求时仍由目标决定 authority，不另加 `Host`。
 - **索引策略**：HPACK 和 QPACK 对 `authorization`、`proxy-authorization`、`cookie`、`set-cookie` 使用 never-indexed。转发的请求字段、重发的接收响应字段和无法区分来源的尾字段也按 never-indexed 发送，以保留上一跳可能设置的 N 位语义。
 - **入站同步**：字段被判定非法时以流错误复位该流，继续解码剩余字段块以保持动态表同步。每个字段块的帧载荷（含填充等附加字段）合计不得超过 `max_header_list_size_` 的 4 倍，即使解码字段被丢弃也计入；超限或 HPACK 解码失败是 `COMPRESSION_ERROR` 连接错误。
 - 接收字段文本增长时先为整个名/值对预留空间再复制；请求字段容量包含合成的 `Host` 与合并的 `Cookie`。无法放入公开请求视图的首部在发布前复位其流。

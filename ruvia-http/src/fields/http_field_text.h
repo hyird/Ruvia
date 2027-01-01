@@ -445,15 +445,22 @@ private:
 
 inline constexpr std::size_t max_mime_parameters = 64;
 
+// RFC 5545 §8.1 permits these parameters to repeat on text/calendar.
+[[nodiscard]] inline bool repeatable_calendar_parameter(std::string_view name) noexcept {
+    return http_ascii_equals_ignore_case(name, "component") || http_ascii_equals_ignore_case(name, "optinfo");
+}
+
 // HTTP Content-Disposition and MIME parts share case-insensitive parameter
 // uniqueness, not the same whitespace, token or filename grammar.
 class http_mime_parameter_names final {
 public:
-    [[nodiscard]] bool record(std::string_view name) noexcept {
-        for (std::size_t index = 0; index < size_; ++index) {
-            const auto& previous = names_[index];
-            if (http_ascii_equals_ignore_case({previous.data_, previous.size_}, name)) {
-                return false;
+    [[nodiscard]] bool record(std::string_view name, bool repeatable = false) noexcept {
+        if (!repeatable) {
+            for (std::size_t index = 0; index < size_; ++index) {
+                const auto& previous = names_[index];
+                if (http_ascii_equals_ignore_case({previous.data_, previous.size_}, name)) {
+                    return false;
+                }
             }
         }
         if (size_ == names_.size()) {

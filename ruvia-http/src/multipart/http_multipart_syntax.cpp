@@ -54,7 +54,7 @@ namespace {
 
 // As with consume_http_parameters, the visitor consumes one value after '='.
 template <typename visitor_type>
-[[nodiscard]] bool http_visit_mime_parameters(std::string_view input, visitor_type&& visit) noexcept {
+[[nodiscard]] bool http_visit_mime_parameters(std::string_view input, visitor_type&& visit, bool calendar = false) noexcept {
     http_mime_parameter_names parameter_names;
     while (http_consume_mime_spacing(input)) {
         if (input.empty()) {
@@ -64,7 +64,7 @@ template <typename visitor_type>
             return false;
         }
         const auto name = http_consume_mime_token(input);
-        if (name.empty() || !parameter_names.record(name) || !http_consume_mime_spacing(input) || !http_consume_mime_separator(input, '=')) {
+        if (name.empty() || !parameter_names.record(name, calendar && repeatable_calendar_parameter(name)) || !http_consume_mime_spacing(input) || !http_consume_mime_separator(input, '=')) {
             return false;
         }
         if (!visit(name, input)) {
@@ -397,9 +397,10 @@ bool valid_mime_media_type(std::string_view value, const multipart_boundary& enc
     if (multipart) {
         return encoding != mime_transfer_encoding::encoded && valid_nested_multipart(value, enclosing_boundary);
     }
+    const bool calendar = http_ascii_equals_ignore_case(type, "text") && is("calendar");
     const bool valid = http_visit_mime_parameters(value, [](std::string_view, std::string_view& remaining) noexcept {
         return consume_mime_parameter_value(remaining).has_value();
-    });
+    }, calendar);
     if (!valid) {
         return false;
     }

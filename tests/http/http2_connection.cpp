@@ -130,6 +130,26 @@ TEST(Ruvia, http2_generated_host_precedes_regular_fields_without_reordering_forw
     }
 }
 
+TEST(Ruvia, http2_forwarded_connect_retains_materialized_host_and_explicit_port) {
+    http2_pair incoming;
+    (void)incoming.send_request({.method_ = "CONNECT", .authority_ = "proxy.test:443"});
+    const auto head = take_request_head(incoming.server_);
+    ASSERT_TRUE(head);
+    const auto request = head->build_request();
+    ASSERT_EQ(request.header("host"), "proxy.test:443");
+
+    http2_pair outgoing;
+    ruvia::http_request_head_view forwarded{.method_ = request.method(), .authority_ = "proxy.test:8443", .headers_ = request.headers(), .field_source_ = ruvia::http_request_field_source::forwarded};
+    EXPECT_TRUE(rejected_with(outgoing.client_.submit_request_head(forwarded), ruvia::http_submit_status::invalid_message));
+    forwarded.authority_ = request.authority();
+    (void)outgoing.send_request(forwarded);
+    const auto received = take_request_head(outgoing.server_);
+    ASSERT_TRUE(received);
+    EXPECT_TRUE(received->connect());
+    EXPECT_EQ(received->authority(), "proxy.test:443");
+    EXPECT_EQ(request_header(*received, "host"), "proxy.test:443");
+}
+
 TEST(Ruvia, http2_public_server_request_joins_cookies_and_preserves_order) {
     struct cookie_case final {
         std::array<std::string_view, 3> crumbs_;

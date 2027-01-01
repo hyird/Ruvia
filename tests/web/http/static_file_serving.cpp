@@ -225,7 +225,11 @@ TEST(Ruvia, static_root_mime_utf8_default_types_policies_lookup_and_option_valid
             rejects({.mime_types_ = {{.extension_ = ext, .content_type_ = "text/plain"}}});
         }
         rejects({.cache_control_ = " private"});
+        rejects({.cache_control_ = R"(public, max-age="60")"});
+        rejects({.cache_control_ = "only-if-cached"});
         rejects({.default_content_type_ = "text plain"});
+        rejects({.default_content_type_ = "text/plain "});
+        rejects({.mime_types_ = {{.extension_ = ".custom", .content_type_ = "\ttext/plain"}}});
         rejects({.mime_types_ = {{.extension_ = ".custom", .content_type_ = "text plain"}}});
         rejects({.mime_types_ = {{.extension_ = "CUSTOM", .content_type_ = "application/x-1"}, {.extension_ = ".custom", .content_type_ = "application/x-2"}}});
         rejects({.index_file_ = "data.custom\0suffix"sv});

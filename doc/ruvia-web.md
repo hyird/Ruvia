@@ -3510,6 +3510,8 @@ ruvia::task<ruvia::http_response> serve_asset(ruvia::buffered_context& c) {
 
 #### 10.1.6 `struct static_root_options final`
 
+静态文件配置会按响应头发送规则校验 `cache_control_`、默认媒体类型和自定义 MIME 映射。例如，`Cache-Control: max-age="60"` 应改为 `max-age=60`，不会等到第一次请求才报错。
+
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `cache_control_` | `borrowed_text` | `{}` | 响应 `Cache-Control`；空不发送 |
@@ -4672,7 +4674,7 @@ struct signup final : ruvia::model_base<signup,
 
 | 声明 | 契约 |
 | --- | --- |
-| `template <ruvia_model Model> tl::expected<Model, model_parse_error> parse_form(std::string_view body, form_parse_options options = {})` | 拥有型 URL 表单解析：按 `url_decode_mode::form` 解码键值，施加 `options.limits_` 的元素总数、扫描键值对与表示字节配额（`0` 配额抛 `std::invalid_argument`），强制 `std::string` 为合法 UTF-8 且不含内嵌 `'\0'`，支持标量、`std::vector<std::byte>`（按字段 `RUVIA_BYTES_*` 编码，默认 Base64）、`model_array<T>` 重复键收集、`options.limits_.reject_unknown_fields_` 未知字段拒绝、可选 `options.bracket_notation_`（`qs`/PHP/Express 风格嵌套方括号，如 `filter[0][key]=email`、`group_id[]=1`、`tls[sni]=a.com`，受深度/元素/字节配额与路径冲突保护）、默认值回填与全部声明式校验规则 |
+| `template <ruvia_model Model> tl::expected<Model, model_parse_error> parse_form(std::string_view body, form_parse_options options = {})` | 拥有型 URL 表单解析：按 `url_decode_mode::form` 解码键值，施加 `options.limits_` 的元素总数、扫描键值对与表示字节配额（`0` 配额抛 `std::invalid_argument`），强制 `std::string` 为合法 UTF-8 且不含内嵌 `'\0'`，支持标量、`std::vector<std::byte>`（按字段 `RUVIA_BYTES_*` 编码，默认 Base64）、`model_array<T>` 和 `model_boxed_array<T>` 按重复键收集扁平元素、`options.limits_.reject_unknown_fields_` 未知字段拒绝、可选 `options.bracket_notation_`（`qs`/PHP/Express 风格嵌套方括号，如 `filter[0][key]=email`、`group_id[]=1`、`tls[sni]=a.com`，受深度/元素/字节配额与路径冲突保护）、默认值回填与全部声明式校验规则 |
 | `template <ruvia_model Model> void append_form(std::string& output, const Model& model)`、`template <ruvia_model Model> std::string to_form(const Model& model)`、`form_model_codec<Model>`、`concept form_serializable` | 将扁平 `RUVIA_MODEL`（标量、`std::vector<std::byte>`、标量数组/只读 `span`）编码为 `application/x-www-form-urlencoded` 文本（跳过未设置与 `null` 字段；未赋值必填字段抛 `std::logic_error`，含嵌套对象/动态 JSON 等非扁平字段的模型不满足 `form_serializable`） |
 
 开启 `bracket_notation_` 时按字段类型解释路径：数组接受 `[]` 追加或无前导零的非负十进制下标，稀疏下标的空洞也计入元素配额；`model_map` 的非空键一律按字符串处理，`meta[0]`、`meta[01]` 和 `meta[name]` 可按任意顺序混用。别名和正式字段名指向同一字段。表单里的二进制值只做指定的 Base64、Base64URL 或十六进制编码和 URL 转义，不含 JSON 双引号。
@@ -5695,6 +5697,8 @@ co_await db.with_options({.timeout_ = std::chrono::seconds(5), .stop_token_ = st
 #### 18.1.6 结果类型
 
 PostgreSQL 预备语句的二进制 `inet` / `cidr` 结果使用压缩的 IPv6 文本。MariaDB `GEOMETRY` 在普通查询和预备语句中都按二进制读取，保留 SRID 和 WKB。
+
+PostgreSQL 预备语句保留可重新绑定的扩展年份时间戳文本，包括公元前日期和超过四位数的年份。内部类型 `"char"` 使用服务器文本表示，零字节对应空字符串，区别于 SQL `NULL`。
 
 **`class db_field final`**：结果集中的一个轻量值句柄（`sizeof(db_field) <= 16`），只可安全借用所属 `db_rows`（或当前流式行）存储。
 

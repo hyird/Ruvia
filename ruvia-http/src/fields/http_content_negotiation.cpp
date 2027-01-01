@@ -41,10 +41,9 @@ struct http_media_type_parts final {
     }
 };
 
-// RFC 5545 section 8.1 explicitly permits repeating these parameters.
 // A standalone media range may cover text/calendar via either wildcard.
 [[nodiscard]] inline bool http_media_parameter_can_repeat(std::string_view name, const http_media_type_parts& parts) noexcept {
-    return (http_ascii_equals_ignore_case(name, "component") || http_ascii_equals_ignore_case(name, "optinfo")) &&
+    return repeatable_calendar_parameter(name) &&
         (parts.equals("text", "calendar") || parts.equals("text", "*") || parts.type_ == "*");
 }
 

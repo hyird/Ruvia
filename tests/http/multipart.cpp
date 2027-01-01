@@ -314,6 +314,18 @@ TEST(Ruvia, multipart_disposition_quoting_case_utf8_and_filename_star) {
     expect_both_parsers(case_wire, make_options("form"), case_parts);
 }
 
+TEST(Ruvia, multipart_calendar_allows_repeated_components_and_optional_information) {
+    const auto options = make_options("b");
+    const auto wire = [](std::string_view type) {
+        return "--b\r\nContent-Disposition: form-data; name=file\r\nContent-Type: " + std::string(type) + "\r\n\r\ndata\r\n--b--\r\n";
+    };
+    constexpr std::string_view type = R"(Text/Calendar; component=VEVENT; Component="VTODO"; optinfo=accepted; OPTINFO=declined)";
+    expect_both_parsers(wire(type), options, std::array{expected_part{"file", "data", std::nullopt, type}});
+    for (const auto invalid : {"text/calendar; method=REQUEST; Method=REPLY", "text/plain; component=VEVENT; Component=VTODO"}) {
+        expect_both_fail(wire(invalid), options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
+    }
+}
+
 TEST(Ruvia, multipart_transfer_encoding_requires_one_mechanism_and_preserves_wire_bytes) {
     const auto options = make_options("b");
     constexpr std::string_view wire =

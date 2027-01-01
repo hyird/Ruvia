@@ -181,6 +181,17 @@ TEST(Ruvia, http3_request_head_parses_connect_authority_and_validates_semantics)
         EXPECT_EQ(req.protocol_version(), ruvia::http_protocol_version::http3);
         EXPECT_EQ(req.target(), "proxy.test:443");
         EXPECT_EQ(req.body(), "tunnel");
+
+        http3_peers outgoing;
+        ruvia::http_request_head_view forwarded{.method_ = req.method(), .authority_ = "PROXY.test:443", .headers_ = req.headers(), .field_source_ = ruvia::http_request_field_source::forwarded};
+        EXPECT_EQ(outgoing.client_.submit_request_head(0, forwarded), ruvia::http_submit_status::invalid_message);
+        forwarded.authority_ = req.authority();
+        const auto received = outgoing.deliver_request_head(0, forwarded);
+        ASSERT_TRUE(received);
+        EXPECT_TRUE(received->connect());
+        EXPECT_EQ(received->authority(), "proxy.test:443");
+        const auto relayed = received->build_request();
+        EXPECT_EQ(relayed.header("host"), "proxy.test:443");
     }
 
     // Host-only https request synthesizes authority; open POST preserves Content-Length.

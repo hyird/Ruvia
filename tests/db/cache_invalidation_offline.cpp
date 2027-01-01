@@ -715,16 +715,22 @@ TEST(Ruvia, db_query_result_cache_postgresql_single_write_respects_server_commit
     using peer_type = test::backend_startup_peer;
     enum class outcome { wrong_query,
         wrong_exec,
+        conversion_failure,
         batch_wrong,
         rejected,
         sync_rejected,
         lost_sync };
-    for (const auto p : {outcome::wrong_query, outcome::wrong_exec, outcome::batch_wrong, outcome::rejected, outcome::sync_rejected, outcome::lost_sync}) {
+    for (const auto p : {outcome::wrong_query, outcome::wrong_exec, outcome::conversion_failure, outcome::batch_wrong, outcome::rejected, outcome::sync_rejected, outcome::lost_sync}) {
         constexpr std::string_view upd = "UPDATE records SET v = 'new'";
         peer_type::postgres_reply w{.column_ = "", .command_ = "UPDATE 1"};
         if (p == outcome::wrong_exec) {
             w.column_ = "v";
             w.rows_ = {"new"};
+        } else if (p == outcome::conversion_failure) {
+            // A malformed bytea result fails materialization after the write succeeds.
+            w.column_ = "v";
+            w.type_ = 17;
+            w.rows_ = {"\\x0"};
         } else if (p == outcome::rejected || p == outcome::sync_rejected) {
             w.error_ = "fk";
             w.sql_state_ = "23503";
@@ -740,6 +746,13 @@ TEST(Ruvia, db_query_result_cache_postgresql_single_write_respects_server_commit
                 EXPECT_THROW((void)co_await db.query(upd), std::invalid_argument);
             } else if (p == outcome::wrong_exec) {
                 EXPECT_THROW((void)co_await db.execute("UPDATE records SET v = 'new' RETURNING v"), std::invalid_argument);
+            } else if (p == outcome::conversion_failure) {
+                try {
+                    (void)co_await db.query("UPDATE records SET v = 'new' RETURNING v::bytea");
+                    ADD_FAILURE();
+                } catch (const db_error& e) {
+                    EXPECT_EQ(e.kind(), db_error_kind::protocol_mismatch);
+                }
             } else if (p == outcome::batch_wrong) {
                 EXPECT_THROW((void)co_await db.pipeline().query(upd).flush(), std::invalid_argument);
             } else {

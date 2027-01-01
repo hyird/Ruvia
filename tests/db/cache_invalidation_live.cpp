@@ -357,7 +357,7 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_single_write_delivery_failure_inv
 #endif
 
 #ifdef RUVIA_ENABLE_POSTGRESQL
-TEST(Ruvia, db_query_result_cache_postgresql_conversion_failure_invalidates_committed_write) {
+TEST(Ruvia, db_query_result_cache_postgresql_extended_timestamp_invalidates_committed_write) {
     using namespace ruvia;
     const auto config = test::live_db_config("RUVIA_PG_PREPARED_PORT", db_driver::postgresql);
     if (!config) {
@@ -376,12 +376,9 @@ TEST(Ruvia, db_query_result_cache_postgresql_conversion_failure_invalidates_comm
             (void)co_await db.query(upd, "warm");
             (void)co_await db.query(upd, "old");
             EXPECT_EQ(first_cell_str(co_await reads.query(cached)), "old");
-            try {
-                (void)co_await db.query(upd, "new");
-                ADD_FAILURE();
-            } catch (const db_error& e) {
-                EXPECT_EQ(e.kind(), db_error_kind::protocol_mismatch);
-            }
+            const auto result = co_await db.query(upd, "new");
+            EXPECT_EQ(result.front().at("stamp").raw_text(), "294276-01-01 00:00:00");
+            EXPECT_THROW((void)result.front().at("stamp").as<utc_microseconds>(), conversion_error);
             EXPECT_EQ(first_cell_str(co_await reads.query(cached)), "new");
 
             // Query-path DDL also increments DDL epoch for cached SELECT * statements.

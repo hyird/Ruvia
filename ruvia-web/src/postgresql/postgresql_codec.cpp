@@ -34,7 +34,6 @@ namespace {
 // PostgreSQL built-in pg_type OIDs.
 constexpr unsigned int pg_bool_oid = 16;
 constexpr unsigned int pg_bytea_oid = 17;
-constexpr unsigned int pg_char_oid = 18;
 constexpr unsigned int pg_name_oid = 19;
 constexpr unsigned int pg_int8_oid = 20;
 constexpr unsigned int pg_int2_oid = 21;
@@ -274,6 +273,7 @@ enum class pg_field_codec : std::uint8_t {
     binary_uuid,
     binary_date,
     binary_timestamp,
+    binary_timestamptz,
     binary_numeric,
     binary_jsonb,
     binary_inet,
@@ -312,8 +312,9 @@ struct pg_column_codecs final {
         case pg_date_oid:
             return {text_date, binary_date};
         case pg_timestamp_oid:
-        case pg_timestamptz_oid:
             return {text_timestamp, binary_timestamp};
+        case pg_timestamptz_oid:
+            return {text_timestamp, binary_timestamptz};
         case pg_numeric_oid:
             return {text_numeric, binary_numeric};
         case pg_jsonb_oid:
@@ -327,11 +328,12 @@ struct pg_column_codecs final {
         case pg_varchar_oid:
         case pg_bpchar_oid:
         case pg_name_oid:
-        case pg_char_oid:
         case pg_json_oid:
         case pg_xml_oid:
             return {text, text};
         default:
+            // Includes catalog "char" (OID 18): its zero byte is empty in
+            // text output, not a NUL that could be rebound as a text parameter.
             return {text, unsupported_binary};
     }
 }
@@ -460,12 +462,38 @@ void append_pg_binary_numeric_field(db_rows_storage& storage, const std::byte* d
     return ymd;
 }
 
-[[nodiscard]] utc_microseconds decode_pg_binary_timestamp(std::int64_t pg_micros) {
-    if (pg_micros > (std::numeric_limits<std::int64_t>::max)() - pg_epoch_micros_offset ||
-        pg_micros < (std::numeric_limits<std::int64_t>::min)() + pg_epoch_micros_offset) {
-        throw postgresql_protocol_failure("PostgreSQL binary timestamp out of supported range");
+void append_pg_binary_timestamp(db_rows_storage& storage, std::int64_t pg_micros, bool zoned) {
+    using namespace std::chrono;
+    constexpr sys_days epoch{year{2000} / January / 1};
+    constexpr auto first = duration_cast<microseconds>(sys_days{year{0} / January / 1} - epoch);
+    constexpr auto end = duration_cast<microseconds>(sys_days{year{10000} / January / 1} - epoch);
+    const microseconds elapsed{pg_micros};
+    if (elapsed >= first && elapsed < end) {
+        db_result_access::append_timestamp(storage, utc_microseconds{elapsed + microseconds{pg_epoch_micros_offset}});
+        return;
     }
-    return utc_microseconds{std::chrono::microseconds{pg_micros + pg_epoch_micros_offset}};
+
+    // Preserve extended years as PostgreSQL text. Reduce before shifting
+    // epochs: the last decades of PG timestamps overflow Unix microseconds.
+    constexpr microseconds cycle = pg_calendar_cycle;
+    const utc_microseconds representative = epoch + elapsed % cycle;
+    const civil_date date{floor<days>(representative)};
+    const int full_year = static_cast<int>(date.year()) + static_cast<int>(elapsed / cycle) * 400;
+    std::array<char, postgresql_params::value_slot_size> text;
+    auto length = format_model_timestamp(representative, std::span(text).first<rfc3339_utc_max_size>()).size() - 1;  // omit Z
+    text[civil_date_wire_size] = ' ';
+    while (text[length - 1] == '0') {
+        --length;
+    }
+    if (text[length - 1] == '.') {
+        --length;
+    }
+    if (zoned) {
+        std::memcpy(text.data() + length, "+00", 3);
+        length += 3;
+    }
+    length = replace_pg_calendar_year(text.data(), length, full_year);
+    db_result_access::append_text(storage, {text.data(), length});
 }
 
 void append_pg_binary_inet(db_rows_storage& storage, const std::byte* data, std::size_t len) {
@@ -695,6 +723,7 @@ void append_pg_field(db_rows_storage& storage, const PGresult& result_value, int
             }
             return;
         case pg_field_codec::binary_timestamp:
+        case pg_field_codec::binary_timestamptz:
             if (len != 8U) {
                 throw postgresql_protocol_failure("PostgreSQL binary timestamp has invalid length");
             }
@@ -705,7 +734,7 @@ void append_pg_field(db_rows_storage& storage, const PGresult& result_value, int
                 } else if (us == (std::numeric_limits<std::int64_t>::min)()) {
                     db_result_access::append_text(storage, "-infinity");
                 } else {
-                    db_result_access::append_timestamp(storage, decode_pg_binary_timestamp(us));
+                    append_pg_binary_timestamp(storage, us, codec == pg_field_codec::binary_timestamptz);
                 }
             }
             return;

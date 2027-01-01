@@ -39,12 +39,12 @@ template <typename t_type>
 inline constexpr bool is_form_scalar_or_text = is_ruvia_string<t_type> || is_model_scalar<t_type> || is_ruvia_bytes<t_type> || is_ruvia_enum<t_type> || is_ruvia_uuid<t_type> || is_ruvia_decimal<t_type> || is_chrono_timestamp<t_type> || is_civil_date<t_type>;
 
 template <typename t_type>
-inline constexpr bool is_form_field = is_form_scalar_or_text<t_type> || (is_ruvia_array<t_type> && [] {
-    if constexpr (is_ruvia_array<t_type>) {
-        return is_form_scalar_or_text<typename std::remove_cvref_t<t_type>::value_type>;
-    }
-    return false;
-}());
+inline constexpr bool is_form_output_scalar = is_form_scalar_or_text<t_type> || std::same_as<t_type, model_string_view>;
+
+// Both directions represent scalar sequences as repeated keys. Input models
+// already exclude borrowed spans and string views.
+template <typename t_type>
+concept form_scalar_sequence = is_model_sequence<t_type> && is_form_output_scalar<typename std::remove_cvref_t<t_type>::value_type>;
 
 template <typename model_type>
 concept is_form_parsable_model = ruvia_model<model_type> && model_input_field<model_type> &&
@@ -380,7 +380,7 @@ private:
     template <typename slot_type>
     [[nodiscard]] bool bind_flat(slot_type& slot, std::string_view raw, model_field_errors<model_type>& errors) {
         using value_type = typename slot_type::value_type;
-        if constexpr (is_ruvia_array<value_type> && is_form_field<value_type>) {
+        if constexpr (form_scalar_sequence<value_type>) {
             if (!budget_.consume_element() || !budget_.consume_bytes(model_collection_item_bytes<value_type>)) {
                 return false;
             }
@@ -422,15 +422,7 @@ private:
 namespace ruvia::detail {
 
 template <typename t_type>
-inline constexpr bool is_form_output_scalar = is_form_scalar_or_text<t_type> || std::same_as<t_type, model_string_view>;
-
-template <typename t_type>
-inline constexpr bool is_form_output_field = is_form_output_scalar<t_type> || (is_model_sequence<t_type> && [] {
-    if constexpr (is_model_sequence<t_type>) {
-        return is_form_output_scalar<typename std::remove_cvref_t<t_type>::value_type>;
-    }
-    return false;
-}());
+inline constexpr bool is_form_output_field = is_form_output_scalar<t_type> || form_scalar_sequence<t_type>;
 
 template <typename... descriptor_types>
 [[nodiscard]] consteval bool all_schema_fields_form_serializable(model_schema<descriptor_types...>) noexcept {

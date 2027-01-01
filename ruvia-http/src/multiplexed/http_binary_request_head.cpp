@@ -197,7 +197,9 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
         return false;
     }
     const bool connect = method_ == http_known_method::connect;
-    const bool allow_host = !connect || (!protocol_.empty() && protocol_ != "websocket");
+    // A forwarded plain CONNECT can retain the Host materialized from
+    // :authority (RFC 9113 §§8.3.1, 8.5; RFC 9114 §§4.3.1, 4.4).
+    const bool allow_host = !connect || (protocol_.empty() ? source == http_request_field_source::forwarded : protocol_ != "websocket");
     const auto scheme = connect && protocol_.empty() ? std::string_view{} : request_.scheme_.view();
     std::optional<websocket_request_header_validator> websocket;
     if (protocol_ == "websocket") {

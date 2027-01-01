@@ -303,7 +303,13 @@ TEST(Ruvia, model_bytes_and_string_ownership_aliasing_and_json_encoding) {
         EXPECT_TRUE(invalid_format(ruvia::parse_json<url_binary_model>(bad))) << bad;
     }
 
-    auto nested = ruvia::parse_json<binary_array_model>(R"({"items":["AQI=",""],"boxed":["/w=="]})").value();
+    auto nested = ruvia::parse_json<binary_array_model>(R"({"items":["AQI=",""],"boxed":["/w==","","+w=="]})").value();
+    const auto form = ruvia::to_form(nested);
+    EXPECT_EQ(form, "items=AQI%3D&items=&boxed=%2Fw%3D%3D&boxed=&boxed=%2Bw%3D%3D");
+    const auto restored = ruvia::parse_form<binary_array_model>(form);
+    ASSERT_TRUE(restored.has_value());
+    EXPECT_EQ(*restored, nested);
+    EXPECT_FALSE(ruvia::parse_form<binary_array_model>(form, {.limits_ = {.max_array_elements_ = 4}}).has_value());
     auto bm = ruvia::parse_json<binary_model>(R"({"bytes":"AQI=","optional":null,"empty":""})").value();
     EXPECT_TRUE(nested.get<"items">()[0].size() == 2U && nested.get<"boxed">().front().front() == std::byte{255} && ruvia::to_json(bm) == R"({"bytes":"AQI=","optional":null})" && invalid_format(ruvia::parse_json<ruvia::model_array<std::vector<std::byte>>>(R"(["AQIDBA==","Zh=="])")));
     bm.set<"bytes">(std::vector<std::byte>(128, std::byte{7}));
@@ -505,7 +511,11 @@ TEST(Ruvia, model_presence_nullability_patch_form_and_256_state_emission) {
     const auto named_f = ruvia::parse_form<named_value>("wire_value=null").value();
     const auto tags_f = ruvia::parse_form<form_unrepresentable_values>("tags=a&tags=b&data=YQ%3D%3D").value();
     EXPECT_TRUE(ruvia::parse_json<named_value>(R"({"wire_value":null})").value().is_null<"value">() && named_f.get<"value">() == "null" && invalid_format(ruvia::parse_form<named_value>("wire_value=a&wire_value=b")) && !nested.get<"children">()[0].is_present<"value">() && nested.get<"children">()[1].is_null<"value">() && !nested.get<"children">()[2].is_null<"value">() && tags_f.get<"tags">().size() == 2U && tags_f.get<"data">().size() == 1U);
-    for (const auto body : {"children=a", "children=a&children=b", "boxed=a", "data=a", "child=a"}) {
+    const auto boxed = ruvia::parse_form<form_unrepresentable_values>("boxed=a&boxed=b%2Bc").value();
+    ASSERT_EQ(boxed.get<"boxed">().size(), 2U);
+    EXPECT_EQ(boxed.get<"boxed">()[0], "a");
+    EXPECT_EQ(boxed.get<"boxed">()[1], "b+c");
+    for (const auto body : {"children=a", "children=a&children=b", "boxed=a&boxed=%FF", "data=a", "child=a"}) {
         EXPECT_TRUE(invalid_format(ruvia::parse_form<form_unrepresentable_values>(body))) << body;
     }
 
