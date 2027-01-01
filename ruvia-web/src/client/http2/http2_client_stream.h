@@ -7,10 +7,10 @@
 #include <string_view>
 
 #include "client/exchange/http_client_multiplexed.h"
-#include "client/pool/http_client_idle_lru.h"
 #include "ruvia/http2_frame.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_priority.h"
+#include "ruvia/intrusive_list.h"
 #include "ruvia/task.h"
 #include "transport/tcp/client_tcp_transport.h"
 

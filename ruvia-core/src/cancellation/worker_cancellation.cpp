@@ -52,10 +52,10 @@ void worker_cancellation_registration::reset() noexcept {
         if (dispatcher->attached() && !dispatcher->is_current()) {
             std::terminate();
         }
-        // Join the only foreign writer of queued_ before inspecting it. Other
-        // producers can still change our links, so unlink under the queue lock.
+        // Join the only foreign writer of our membership. Other producers
+        // can still change our neighbours, so unlink under the queue lock.
         registration_.reset();
-        if (queued_) {
+        if (link_.linked()) {
             dispatcher->withdraw_cancellation(*this);
         }
         worker_ = {};
@@ -86,14 +86,14 @@ void worker_dispatcher::drain_cancellations(worker_completion_node* node) noexce
     auto& drain = *static_cast<cancellation_drain*>(node);
     auto& owner = drain.owner_;
     std::unique_lock lock(owner.mutex_);
-    for (std::size_t count = 0; auto* registration = drain.pending_.front(); ++count) {
+    for (std::size_t count = 0; !drain.pending_.empty(); ++count) {
         if (count == completion_lane::max_batch || owner.local_defer_posted_) {
             // The current completion batch still owns the wakeup; its normal
             // return path will schedule another turn for this marker.
             (void)owner.completions_.enqueue_node_locked(drain);
             return;
         }
-        (void)drain.pending_.remove(*registration);
+        auto* registration = drain.pending_.try_pop_front();
         lock.unlock();
         // Claim only one at a time. This callback may destroy any of its peers.
         const auto callback = registration->cancel_;

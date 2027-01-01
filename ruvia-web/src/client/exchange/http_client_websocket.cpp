@@ -73,7 +73,7 @@ template <typename predicate>
 // RFC 6455 §4.1 step 2 (EID 3473). Reserve all possible Happy Eyeballs
 // destinations together; opposite DNS order cannot deadlock two openings.
 [[nodiscard]] client_websocket_opening* earlier_opening(const client_websocket_opening& opening) noexcept {
-    for (auto* prior = opening.previous_; prior; prior = prior->previous_) {
+    for (auto* prior = opening.link_.previous(); prior; prior = prior->link_.previous()) {
         if (any_endpoint(opening.endpoints_, [prior](const asio::ip::tcp::endpoint& a) {
             return any_endpoint(prior->endpoints_, [&a](const asio::ip::tcp::endpoint& b) {
                 return a.port() == b.port() && to_ip_address(a.address()).normalized_ipv4() == to_ip_address(b.address()).normalized_ipv4();
@@ -119,13 +119,13 @@ task<void> http_client_pool::acquire_websocket_opening(client_websocket_opening&
 }
 
 void http_client_pool::release_websocket_opening(client_websocket_opening& opening) noexcept {
-    auto* next = opening.next_;
+    auto* next = opening.link_.next();
     if (!worker_limits_->websocket_openings_.remove(opening)) {
         return;
     }
     opening.endpoints_ = {};
     opening.blocked_by_ = nullptr;
-    for (; next; next = next->next_) {
+    for (; next; next = next->link_.next()) {
         if (next->blocked_by_ == &opening) {
             next->blocked_by_ = earlier_opening(*next);
             if (!next->blocked_by_) {

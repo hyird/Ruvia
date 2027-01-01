@@ -46,6 +46,7 @@
 #include "ruvia/http_header_views.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_tunnel.h"
+#include "ruvia/intrusive_list.h"
 #include "ruvia/ip_address.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
@@ -55,7 +56,6 @@
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
-#include "ruvia/worker_wait.h"
 
 namespace ruvia::detail {
 
@@ -94,14 +94,14 @@ public:
         idle_lists_[static_cast<std::size_t>(node.kind_)].push_back(node);
     }
     void unlink_idle(http_client_idle_node& node) noexcept {
-        idle_lists_[static_cast<std::size_t>(node.kind_)].erase(node);
+        (void)idle_lists_[static_cast<std::size_t>(node.kind_)].remove(node);
     }
     // Closes the least recently used idle connections of any alias in O(1)
     // while the worker keeps more than its bound; alias bounds apply first.
     void enforce_idle_limits() noexcept;
     [[nodiscard]] bool try_begin_dns_refresh() noexcept;
     void end_dns_refresh() noexcept;
-    intrusive_waiter_fifo<client_websocket_opening> websocket_openings_;
+    intrusive_list<client_websocket_opening, &client_websocket_opening::link_> websocket_openings_;
 
 private:
     using worker_idle_list = http_client_idle_lru_list<&http_client_idle_node::worker_link_>;

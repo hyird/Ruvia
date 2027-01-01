@@ -25,6 +25,7 @@
 #include "ruvia/asio_completion.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/function_ref.h"
+#include "ruvia/intrusive_list.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/pool_lease.h"
@@ -49,6 +50,16 @@ concept detachable_slot = requires(lease_type& lease) { lease.detach_slot(); };
 static_assert(!std::default_initializable<pool_lease>);
 static_assert(!accepts_slot_return<pool_lease_scheduler>);
 static_assert(!detachable_slot<pool_lease>);
+
+struct queue_node final {
+    intrusive_list_link<queue_node> pending_;
+    intrusive_list_link<queue_node> idle_;
+    void operator&() const = delete;
+};
+
+using pending_list = intrusive_list<queue_node, &queue_node::pending_>;
+static_assert(!std::is_copy_constructible_v<pending_list> && !std::is_move_constructible_v<pending_list>);
+static_assert(!std::is_copy_constructible_v<queue_node> && !std::is_move_constructible_v<queue_node>);
 
 struct counting_observer final {
     void worker_stopping() noexcept {
@@ -1072,11 +1083,91 @@ TEST(Ruvia, pool_lease_acquire_completes_with_worker_stopping) {
     });
 }
 
-TEST(Ruvia, intrusive_waiter_fifo_and_typed_on_leave_contracts) {
+TEST(Ruvia, intrusive_list_rejects_foreign_removal_and_duplicate_membership_without_reordering) {
     using namespace ruvia::test::worker_wait_tests;
+    queue_node first, middle, last, other;
+    pending_list pending, foreign;
+    ruvia::intrusive_list<queue_node, &queue_node::idle_> idle;
+    foreign.push_back(other);
+    idle.push_back(middle);
+    for (auto* node : {std::addressof(first), std::addressof(middle), std::addressof(last)}) {
+        pending.push_back(*node);
+    }
+    for (auto* node : {std::addressof(first), std::addressof(middle), std::addressof(last)}) {
+        EXPECT_FALSE(foreign.contains(*node));
+        EXPECT_FALSE(foreign.remove(*node));
+        EXPECT_THROW(foreign.push_back(*node), std::logic_error);
+        EXPECT_THROW(pending.push_back(*node), std::logic_error);
+        EXPECT_TRUE(pending.contains(*node));
+    }
+    EXPECT_EQ(pending.size(), 3U);
+    EXPECT_EQ(foreign.size(), 1U);
+    EXPECT_EQ(foreign.try_pop_front(), std::addressof(other));
+    EXPECT_EQ(pending.front(), std::addressof(first));
+    EXPECT_EQ(middle.pending_.previous(), std::addressof(first));
+    EXPECT_EQ(middle.pending_.next(), std::addressof(last));
+    EXPECT_TRUE(pending.remove(middle));
+    EXPECT_FALSE(pending.remove(middle));
+    EXPECT_EQ(first.pending_.next(), std::addressof(last));
+    EXPECT_EQ(last.pending_.previous(), std::addressof(first));
+    EXPECT_TRUE(idle.contains(middle));
+    foreign.push_back(middle);
+    EXPECT_TRUE(pending.remove(last));
+    EXPECT_EQ(first.pending_.next(), nullptr);
+    pending.push_back(last);
+    EXPECT_EQ(pending.try_pop_front(), std::addressof(first));
+    EXPECT_EQ(last.pending_.previous(), nullptr);
+    EXPECT_EQ(pending.try_pop_front(), std::addressof(last));
+    EXPECT_EQ(pending.try_pop_front(), nullptr);
+    EXPECT_TRUE(pending.empty());
+    EXPECT_EQ(foreign.try_pop_front(), std::addressof(middle));
+    EXPECT_EQ(idle.try_pop_front(), std::addressof(middle));
+}
 
-    static_assert(!std::is_copy_constructible_v<ruvia::intrusive_waiter_fifo<ruvia::pool_lease_acquire_operation>>);
-    static_assert(!std::is_move_constructible_v<ruvia::intrusive_waiter_fifo<ruvia::pool_lease_acquire_operation>>);
+TEST(Ruvia, intrusive_list_visitors_can_retire_the_current_node_and_lists_release_live_links) {
+    using namespace ruvia::test::worker_wait_tests;
+    std::array<std::optional<queue_node>, 3> nodes;
+    queue_node survivor;
+    {
+        pending_list pending;
+        for (auto& node : nodes) {
+            pending.push_back(node.emplace());
+        }
+        std::size_t index = 0;
+        pending.for_each([&pending, &nodes, &index](queue_node& node) {
+            ASSERT_LT(index, nodes.size());
+            EXPECT_EQ(std::addressof(node), std::addressof(*nodes[index]));
+            ASSERT_TRUE(pending.remove(node));
+            nodes[index++].reset();
+        });
+        EXPECT_EQ(index, nodes.size());
+        EXPECT_TRUE(pending.empty());
+        pending.push_back(survivor);
+    }
+    EXPECT_FALSE(survivor.pending_.linked());
+    pending_list reused;
+    reused.push_back(survivor);
+    reused.clear();
+    EXPECT_FALSE(survivor.pending_.linked());
+    EXPECT_EQ(reused.size(), 0U);
+}
+
+TEST(RuviaDeathTest, intrusive_list_link_cannot_die_while_registered) {
+    using namespace ruvia::test::worker_wait_tests;
+    ASSERT_EXIT(
+        {
+            pending_list pending;
+            {
+                queue_node node;
+                pending.push_back(node);
+                ruvia::test::exit_success_on_terminate();
+            }
+            std::_Exit(EXIT_FAILURE);
+        },
+        ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+}
+
+TEST(Ruvia, pool_lease_typed_on_leave_contracts) {
     static_assert(ruvia::suspend_race_value<void>);
     static_assert(ruvia::suspend_race_value<int>);
     static_assert(!ruvia::suspend_race_value<const int>);

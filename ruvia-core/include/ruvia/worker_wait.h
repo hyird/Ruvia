@@ -11,11 +11,13 @@
 #include <utility>
 #include <variant>
 
+#include "ruvia/intrusive_list.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/suspend_race.h"
 #include "ruvia/wait_result.h"
+#include "ruvia/worker_completion_node.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 
@@ -49,6 +51,18 @@ public:
     }
 
     void wake() noexcept;
+
+    // Pending membership stays under the resource lock. Once committed,
+    // reuse the completion link until handing it to the worker, never the
+    // pending link that a racing stop callback can still inspect.
+    class wake_batch final {
+    public:
+        ~wake_batch();
+        void complete(bounded_wait_node& node, wait_status status) noexcept;
+
+    private:
+        intrusive_fifo<worker_completion_node, &worker_completion_node::next_> ready_;
+    };
 
     // Register before publishing the continuation, never under the domain
     // lock. A stop before linking is observed by the locked admission check.
@@ -234,59 +248,6 @@ template <typename state_type, typename... arg_types>
     return state_value;
 }
 
-// Non-allocating intrusive FIFO linked through previous_/next_/queued_ members.
-// Caller's lock guards every call; a waiter must be removed before destruction.
-template <typename waiter_type>
-class intrusive_waiter_fifo final {
-public:
-    intrusive_waiter_fifo() noexcept = default;
-    intrusive_waiter_fifo(const intrusive_waiter_fifo&) = delete;
-    intrusive_waiter_fifo& operator=(const intrusive_waiter_fifo&) = delete;
-    intrusive_waiter_fifo(intrusive_waiter_fifo&&) = delete;
-    intrusive_waiter_fifo& operator=(intrusive_waiter_fifo&&) = delete;
-
-    [[nodiscard]] waiter_type* front() const noexcept {
-        return head_;
-    }
-
-    void push_back(waiter_type& waiter) noexcept {
-        waiter.previous_ = tail_;
-        waiter.next_ = nullptr;
-        waiter.queued_ = true;
-        if (tail_ != nullptr) {
-            tail_->next_ = std::addressof(waiter);
-        } else {
-            head_ = std::addressof(waiter);
-        }
-        tail_ = std::addressof(waiter);
-    }
-
-    // False when `waiter` was not queued.
-    [[nodiscard]] bool remove(waiter_type& waiter) noexcept {
-        if (!waiter.queued_) {
-            return false;
-        }
-        if (waiter.previous_ != nullptr) {
-            waiter.previous_->next_ = waiter.next_;
-        } else {
-            head_ = waiter.next_;
-        }
-        if (waiter.next_ != nullptr) {
-            waiter.next_->previous_ = waiter.previous_;
-        } else {
-            tail_ = waiter.previous_;
-        }
-        waiter.previous_ = nullptr;
-        waiter.next_ = nullptr;
-        waiter.queued_ = false;
-        return true;
-    }
-
-private:
-    waiter_type* head_{nullptr};
-    waiter_type* tail_{nullptr};
-};
-
 namespace detail {
 
 // Shared by the contended waits of one caller worker. The registration in
@@ -341,19 +302,17 @@ class bounded_wait_fifo final {
         }
 
         void on_end(wait_status status) noexcept {
-            batch ready;
+            bounded_wait_node::wake_batch ready;
             const std::lock_guard lock(queue_.mutex_);
             if (queue_.pending_.remove(*this)) {
-                ready.complete(*this, status);
+                ready.complete(wait_, status);
             }
         }
 
         bounded_wait_fifo& queue_;
         payload_type payload_;
         fifo_wait_mode mode_;
-        entry* previous_{nullptr};
-        entry* next_{nullptr};
-        bool queued_{false};
+        intrusive_list_link<entry> link_;
         bounded_wait_node wait_;
         stop_registration shutdown_;
     };
@@ -363,16 +322,9 @@ public:
     // then publish exactly one resumption per entry after releasing the lock.
     class batch final {
     public:
-        ~batch() {
-            while (auto* node = ready_.try_pop_front()) {
-                node->wait_.wake();
-            }
-        }
-
         void complete_all(bounded_wait_fifo& queue, wait_status status) noexcept {
-            while (auto* node = queue.pending_.front()) {
-                (void)queue.pending_.remove(*node);
-                complete(*node, status);
+            while (auto* node = queue.pending_.try_pop_front()) {
+                ready_.complete(node->wait_, status);
             }
         }
 
@@ -381,27 +333,19 @@ public:
         // A non-null slot is already committed; fill or consume it before
         // unlocking. The waiting worker cannot resume until this batch flushes.
         [[nodiscard]] std::remove_reference_t<payload_type>* grant_one(bounded_wait_fifo& queue) noexcept {
-            while (auto* node = queue.pending_.front()) {
-                (void)queue.pending_.remove(*node);
+            while (auto* node = queue.pending_.try_pop_front()) {
                 if (const auto ended = node->ended()) {
-                    complete(*node, *ended);
+                    ready_.complete(node->wait_, *ended);
                     continue;
                 }
-                complete(*node, wait_status::value);
+                ready_.complete(node->wait_, wait_status::value);
                 return std::addressof(node->payload_);
             }
             return nullptr;
         }
 
     private:
-        friend struct entry;
-
-        void complete(entry& node, wait_status status) noexcept {
-            (void)node.wait_.completion().complete(std::move(status));
-            ready_.push_back(node);
-        }
-
-        intrusive_fifo<entry, &entry::next_> ready_;
+        bounded_wait_node::wake_batch ready_;
     };
 
     // If the resource itself observes a worker's shutdown, its queues do
@@ -411,7 +355,7 @@ public:
         owner_(owner) {}
 
     [[nodiscard]] bool empty() const noexcept {
-        return pending_.front() == nullptr;
+        return pending_.empty();
     }
 
     template <typename probe_type>
@@ -487,7 +431,7 @@ public:
 private:
     std::mutex& mutex_;
     worker_id owner_;
-    intrusive_waiter_fifo<entry> pending_;
+    intrusive_list<entry, &entry::link_> pending_;
 };
 
 }  // namespace detail

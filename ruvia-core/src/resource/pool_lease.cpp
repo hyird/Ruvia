@@ -11,6 +11,7 @@
 
 #include "ruvia/detail/worker_io_timer.h"
 #include "ruvia/function_ref.h"
+#include "ruvia/intrusive_list.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/wait_result.h"
@@ -52,13 +53,15 @@ void pool_lease::release() noexcept {
 }
 
 struct pool_lease_scheduler::waiter_state_type final {
+    using waiter_list = intrusive_list<detail::pool_lease_waiter, &detail::pool_lease_waiter::link_>;
+
     explicit waiter_state_type(const worker_ref& worker) :
         stopping_(detail::wait_shutdown_token(worker)) {}
 
     // Subscribe only while the queue is nonempty. Reset joins a foreign
     // producer and withdraws a posted stop before the last waiter leaves.
     void push(detail::pool_lease_waiter& waiter) {
-        if (!stopped_ && !waiters_.front()) {
+        if (!stopped_ && waiters_.empty()) {
             shutdown_.arm(waiter.owner_->worker_, stopping_, function_ref<void() noexcept>::from_member<&waiter_state_type::stop>(*this));
         }
         if (stopped_ && !waiter.retained_io_) {
@@ -72,11 +75,13 @@ struct pool_lease_scheduler::waiter_state_type final {
     }
 
     void remove(detail::pool_lease_waiter& waiter) noexcept {
-        (void)waiters_.remove(waiter);
+        if (!waiters_.remove(waiter)) {
+            return;
+        }
         if (waiter.can_share()) {
             --shared_waiters_;
         }
-        if (!waiters_.front()) {
+        if (waiters_.empty()) {
             shutdown_.reset();
         }
     }
@@ -118,17 +123,14 @@ struct pool_lease_scheduler::waiter_state_type final {
     void complete_waiters(wait_status status) noexcept {
         // Disarm and detach the entire interrupted batch before a leave
         // callback can cancel a peer, return a slot or close the pool.
-        intrusive_waiter_fifo<detail::pool_lease_waiter> ready;
-        for (auto* waiter = waiters_.front(); waiter;) {
-            auto* next = waiter->next_;
-            if (status == wait_status::closed || !waiter->retained_io_) {
-                waiter->retire();
-                ready.push_back(*waiter);
+        waiter_list ready;
+        waiters_.for_each([&ready, status](detail::pool_lease_waiter& waiter) noexcept {
+            if (status == wait_status::closed || !waiter.retained_io_) {
+                waiter.retire();
+                ready.push_back(waiter);
             }
-            waiter = next;
-        }
-        while (auto* waiter = ready.front()) {
-            (void)ready.remove(*waiter);
+        });
+        while (auto* waiter = ready.try_pop_front()) {
             waiter->deliver(wait_result<pool_lease>::from_status(status));
         }
     }
@@ -143,7 +145,7 @@ struct pool_lease_scheduler::waiter_state_type final {
     // A physical handoff need not inspect the next waiter unless someone
     // behind it can use capacity on an already leased slot.
     std::size_t shared_waiters_{0};
-    intrusive_waiter_fifo<detail::pool_lease_waiter> waiters_;
+    waiter_list waiters_;
     stop_token stopping_;
     worker_cancellation_registration shutdown_;
     bool stopped_{false};
@@ -160,7 +162,7 @@ pool_lease_scheduler::pool_lease_scheduler(std::size_t pool_size, worker_ref wor
 }
 
 pool_lease_scheduler::~pool_lease_scheduler() {
-    if (reserved_acquires_.load(std::memory_order_acquire) != 0 || leased_count_ != 0 || (waiter_state_ && waiter_state_->waiters_.front())) {
+    if (reserved_acquires_.load(std::memory_order_acquire) != 0 || leased_count_ != 0 || (waiter_state_ && !waiter_state_->waiters_.empty())) {
         std::terminate();
     }
 }
@@ -238,8 +240,8 @@ bool detail::pool_lease_waiter::expired() const noexcept {
 }
 
 void detail::pool_lease_waiter::unlink() noexcept {
-    if (queued_) {
-        owner_->waiter_state_->remove(*this);
+    if (auto* queue = owner_->waiter_state_.get()) {
+        queue->remove(*this);
     }
     timer_.cancel();
 }
@@ -283,7 +285,7 @@ bool detail::pool_lease_waiter::try_share() noexcept {
 }
 
 void detail::pool_lease_waiter::interrupt(wait_status status) noexcept {
-    if (queued_) {
+    if (auto* queue = owner_->waiter_state_.get(); queue && queue->waiters_.contains(*this)) {
         auto& scheduler = *owner_;
         finish(wait_result<pool_lease>::from_status(status));
         dispatch(scheduler);
@@ -320,7 +322,7 @@ bool detail::pool_lease_waiter::try_complete() noexcept {
         } else if (auto lease = owner_->take_free_slot()) {
             finish(wait_result<pool_lease>::from_value(std::move(*lease)));
         } else {
-            return (!owner_->waiter_state_ || !owner_->waiter_state_->waiters_.front()) && try_share();
+            return (!owner_->waiter_state_ || owner_->waiter_state_->waiters_.empty()) && try_share();
         }
     }
     return true;

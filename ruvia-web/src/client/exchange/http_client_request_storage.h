@@ -17,6 +17,7 @@
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request_head_view.h"
+#include "ruvia/intrusive_list.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/timeout_duration.h"
@@ -157,9 +158,7 @@ struct http_client_route final {
 // result shares Asio's immutable resolver list, or holds one literal inline.
 struct client_websocket_opening final {
     dns_resolve_result endpoints_{};
-    client_websocket_opening* previous_{};
-    client_websocket_opening* next_{};
-    bool queued_{};
+    intrusive_list_link<client_websocket_opening> link_;
     client_websocket_opening* blocked_by_{};
     worker_oneshot_sender<void> ready_;
 };

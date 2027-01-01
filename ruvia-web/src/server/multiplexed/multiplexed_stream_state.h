@@ -23,6 +23,7 @@
 #include "ruvia/http_request.h"
 #include "ruvia/http_request_body_failure.h"
 #include "ruvia/http_status.h"
+#include "ruvia/intrusive_list.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -31,7 +32,6 @@
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
-#include "ruvia/worker_wait.h"
 #include "server/connection/connection_scanner.h"
 #include "transport/inbound_buffer.h"
 
@@ -150,11 +150,20 @@ public:
     [[nodiscard]] task<bool> open_file_body(response_file_source& source, bool send_body, multiplexed_stream_signal& signal);
 
 private:
-    struct waiter;
+    // A stream reset or shutdown interrupts the wait even when other
+    // flow-controlled streams hold all the slots.
+    struct waiter final {
+        multiplexed_file_read_limiter& owner_;
+        multiplexed_stream_signal& signal_;
+        intrusive_list_link<waiter> link_{};
+
+        ~waiter();
+    };
+
     void wake_next() noexcept;
     static constexpr std::size_t max_slots_ = 4;
     response_file_io io_;
-    intrusive_waiter_fifo<waiter> waiters_;
+    intrusive_list<waiter, &waiter::link_> waiters_;
     std::size_t active_{0};
 };
 

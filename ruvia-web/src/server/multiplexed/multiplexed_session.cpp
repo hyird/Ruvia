@@ -524,20 +524,10 @@ multiplexed_file_read_limiter::slot::~slot() noexcept {
     }
 }
 
-// Wait on the stream's own signal so reset and shutdown also end a slot
-// wait, even if every slot is held by another flow-controlled stream.
-struct multiplexed_file_read_limiter::waiter final {
-    multiplexed_file_read_limiter& owner_;
-    multiplexed_stream_signal& signal_;
-    waiter* previous_{};
-    waiter* next_{};
-    bool queued_{};
-
-    ~waiter() {
-        (void)owner_.waiters_.remove(*this);
-        owner_.wake_next();
-    }
-};
+multiplexed_file_read_limiter::waiter::~waiter() {
+    (void)owner_.waiters_.remove(*this);
+    owner_.wake_next();
+}
 
 void multiplexed_file_read_limiter::wake_next() noexcept {
     if (auto* next = waiters_.front(); next != nullptr && active_ < max_slots_) {
@@ -546,7 +536,7 @@ void multiplexed_file_read_limiter::wake_next() noexcept {
 }
 
 task<std::optional<multiplexed_file_read_limiter::slot>> multiplexed_file_read_limiter::acquire(multiplexed_stream_signal& signal) {
-    if (active_ >= max_slots_ || waiters_.front() != nullptr) {
+    if (active_ >= max_slots_ || !waiters_.empty()) {
         waiter waiting{*this, signal};
         waiters_.push_back(waiting);
         while (!signal.stopped() && (active_ >= max_slots_ || waiters_.front() != &waiting)) {

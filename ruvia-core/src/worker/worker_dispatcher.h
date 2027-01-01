@@ -22,18 +22,15 @@
 #include "ruvia/detail/worker_capacity.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/function_ref.h"
+#include "ruvia/intrusive_list.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/stop_token.h"
+#include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
-#include "ruvia/worker_wait.h"
 #include "worker/worker_lanes.h"
 #include "worker/worker_shutdown_registry.h"
 #include "worker/worker_timer_queue.h"
-
-namespace ruvia {
-class worker_cancellation_registration;
-}
 
 namespace ruvia::detail {
 
@@ -188,7 +185,7 @@ private:
     // every registration remains individually removable, even during a drain.
     struct cancellation_drain final : worker_completion_node {
         worker_dispatcher& owner_;
-        intrusive_waiter_fifo<worker_cancellation_registration> pending_;
+        intrusive_list<worker_cancellation_registration, &worker_cancellation_registration::link_> pending_;
         bool scheduled_{false};
     };
 

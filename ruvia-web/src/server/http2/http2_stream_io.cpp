@@ -36,7 +36,7 @@ http2_data_output_budget::response_write_wait::~response_write_wait() {
 void http2_data_output_budget::reset_pending_write(http_stream_id stream_id) noexcept {
     // Only late peer resets need this lookup. Detach before notifying so a
     // later batch completion cannot turn this failure into success.
-    for (auto* waiter = write_waiters_.front(); waiter != nullptr; waiter = waiter->next_) {
+    for (auto* waiter = write_waiters_.front(); waiter != nullptr; waiter = waiter->link_.next()) {
         if (waiter->stream_id_ == stream_id) {
             (void)write_waiters_.remove(*waiter);
             waiter->signal_.wake();
@@ -162,7 +162,7 @@ void http2_data_output_budget::reconcile(const ruvia::http2_connection& connecti
             if (waiter->end_offset_ - written_bytes_ > in_flight_bytes_) {
                 break;
             }
-            (void)write_waiters_.remove(*waiter);
+            (void)write_waiters_.try_pop_front();
             if (!waiter->signal_.stopped()) {
                 waiter->written_ = true;
                 waiter->signal_.wake();

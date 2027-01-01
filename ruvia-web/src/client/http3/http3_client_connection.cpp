@@ -275,7 +275,7 @@ task<client_attempt_result> http3_client_connection::execute(client_request_exec
     }
     // A reused session skipped DNS. Do not hold the selection lease while
     // waiting, or stall unrelated HTTP streams on the same QUIC connection.
-    if (auto* websocket = request.websocket(); websocket && !websocket->opening_.queued_) {
+    if (auto* websocket = request.websocket(); websocket && !websocket->opening_.link_.linked()) {
         const auto id = connection_id();
         const auto& remote = session_->remote_;
         const dns_resolve_result peer{.literal_ = asio::ip::tcp::endpoint(remote.address(), remote.port())};

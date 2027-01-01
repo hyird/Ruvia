@@ -11,9 +11,9 @@
 
 #include "client/exchange/http_client_deadlines.h"
 #include "client/exchange/http_client_execution.h"
-#include "client/pool/http_client_idle_lru.h"
 #include "ruvia/detail/indexed_stream_table.h"
 #include "ruvia/http_multiplexed_stream.h"
+#include "ruvia/intrusive_list.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"
 
@@ -97,7 +97,7 @@ struct multiplexed_client_streams final {
     }
 
     void assign(stream_type& stream, http_stream_id id) {
-        waiting_.erase(stream);
+        (void)waiting_.remove(stream);
         assign_id(stream, id);
     }
 
@@ -112,7 +112,7 @@ struct multiplexed_client_streams final {
         if (stream.id_) {
             (void)active_.erase(*stream.id_);
         } else {
-            waiting_.erase(stream);
+            (void)waiting_.remove(stream);
         }
     }
 

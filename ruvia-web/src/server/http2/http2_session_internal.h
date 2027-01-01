@@ -17,11 +17,11 @@
 #include "routing/route_table.h"
 #include "ruvia/detail/indexed_stream_table.h"
 #include "ruvia/http2_connection.h"
+#include "ruvia/intrusive_list.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
-#include "ruvia/worker_wait.h"
 #include "server/connection/connection_scanner.h"
 #include "server/connection/worker_connections.h"
 #include "server/multiplexed/multiplexed_response_output.h"
@@ -84,7 +84,7 @@ public:
         ~response_write_wait();
 
         [[nodiscard]] bool pending() const noexcept {
-            return queued_;
+            return link_.linked();
         }
         [[nodiscard]] bool written() const noexcept {
             return written_;
@@ -92,15 +92,12 @@ public:
 
     private:
         friend class http2_data_output_budget;
-        friend class intrusive_waiter_fifo<response_write_wait>;
 
         http2_data_output_budget& budget_;
         multiplexed_stream_signal& signal_;
         http_stream_id stream_id_;
         std::size_t end_offset_;
-        response_write_wait* previous_{};
-        response_write_wait* next_{};
-        bool queued_{};
+        intrusive_list_link<response_write_wait> link_;
         bool written_{};
     };
 
@@ -151,7 +148,7 @@ private:
     std::size_t waiting_streams_{0};
     std::size_t written_bytes_{};
     std::size_t in_flight_bytes_{};
-    intrusive_waiter_fifo<response_write_wait> write_waiters_;
+    intrusive_list<response_write_wait, &response_write_wait::link_> write_waiters_;
 };
 
 // Only pushes have a parent. A completed response may leave the peer's

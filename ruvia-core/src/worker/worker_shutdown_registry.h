@@ -4,6 +4,7 @@
 #include <memory>
 #include <mutex>
 
+#include "ruvia/intrusive_list.h"
 #include "ruvia/worker_ref.h"
 
 namespace ruvia::detail {
@@ -25,8 +26,7 @@ public:
 
 private:
     std::mutex hooks_mutex_;
-    worker_shutdown_registration* hooks_head_{nullptr};
-    worker_shutdown_registration* hooks_tail_{nullptr};
+    intrusive_list<worker_shutdown_registration, &worker_shutdown_registration::link_> hooks_;
 };
 
 }  // namespace ruvia::detail

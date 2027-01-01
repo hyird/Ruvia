@@ -11,6 +11,7 @@
 #include "ruvia/detail/cold_wait.h"
 #include "ruvia/detail/worker_io_timer.h"
 #include "ruvia/function_ref.h"
+#include "ruvia/intrusive_list.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
@@ -51,16 +52,12 @@ private:
     std::size_t slot_;
 };
 
-template <typename waiter_type>
-class intrusive_waiter_fifo;
-
 namespace detail {
 
 // One admission protocol for a physical lease or a reservation on an
 // already leased slot. Only the head can accept an alternative. The owner
 // supplies the availability probe and commits the reservation synchronously.
 class pool_lease_waiter {
-    friend class ::ruvia::intrusive_waiter_fifo<pool_lease_waiter>;
     friend class ::ruvia::pool_lease_scheduler;
     friend class ::ruvia::pool_lease_acquire_operation;
 
@@ -118,9 +115,7 @@ private:
     void interrupt(wait_status status) noexcept;
 
     const shared_operations* shared_;
-    pool_lease_waiter* previous_{nullptr};
-    pool_lease_waiter* next_{nullptr};
-    bool queued_{false};
+    intrusive_list_link<pool_lease_waiter> link_;
     bool active_{false};
     retained_io_token retained_io_;
     stop_token stop_;

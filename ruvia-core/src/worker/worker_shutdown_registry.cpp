@@ -41,30 +41,13 @@ bool worker_shutdown_registry::register_hook(worker_dispatcher& dispatcher, cons
     hook.operations_ = &operations;
     hook.registry_ = std::move(registry);
     hook.owner_ = std::move(owner);
-    hook.previous_ = hooks_tail_;
-    if (hooks_tail_ != nullptr) {
-        hooks_tail_->next_ = &hook;
-    } else {
-        hooks_head_ = &hook;
-    }
-    hooks_tail_ = &hook;
+    hooks_.push_back(hook);
     return true;
 }
 
 void worker_shutdown_registry::unlink(worker_shutdown_registration& hook) noexcept {
     const std::lock_guard lock(hooks_mutex_);
-    if (hook.previous_ != nullptr) {
-        hook.previous_->next_ = hook.next_;
-    } else if (hooks_head_ == &hook) {
-        hooks_head_ = hook.next_;
-    } else {
-        return;  // Detachment already unlinked it.
-    }
-    if (hook.next_ != nullptr) {
-        hook.next_->previous_ = hook.previous_;
-    } else {
-        hooks_tail_ = hook.previous_;
-    }
+    (void)hooks_.remove(hook);  // Detachment may already have unlinked it.
 }
 
 void worker_shutdown_registry::notify_all() noexcept {
@@ -80,7 +63,7 @@ void worker_shutdown_registry::notify_all() noexcept {
     const auto first_live = [](worker_shutdown_registration* hook) noexcept {
         pinned_hook pinned;
         while (hook != nullptr && !(pinned.owner_ = hook->owner_.lock())) {
-            hook = hook->next_;
+            hook = hook->link_.next();
         }
         pinned.hook_ = hook;
         return pinned;
@@ -90,7 +73,7 @@ void worker_shutdown_registry::notify_all() noexcept {
         pinned_hook current;
         {
             const std::lock_guard lock(hooks_mutex_);
-            current = first_live(hooks_head_);
+            current = first_live(hooks_.front());
         }
         while (current.owner_) {
             if (const auto callback = current.hook_->operations_->*phase) {
@@ -99,7 +82,7 @@ void worker_shutdown_registry::notify_all() noexcept {
             pinned_hook next;
             {
                 const std::lock_guard lock(hooks_mutex_);
-                next = first_live(current.hook_->next_);
+                next = first_live(current.hook_->link_.next());
             }
             current = std::move(next);
         }
@@ -111,14 +94,7 @@ void worker_shutdown_registry::notify_all() noexcept {
 void worker_shutdown_registry::detach_all() noexcept {
     // Detached hooks are never notified; their destructors find them unlinked.
     const std::lock_guard lock(hooks_mutex_);
-    auto* hook = std::exchange(hooks_head_, nullptr);
-    hooks_tail_ = nullptr;
-    while (hook != nullptr) {
-        auto* const next = hook->next_;
-        hook->previous_ = nullptr;
-        hook->next_ = nullptr;
-        hook = next;
-    }
+    hooks_.clear();
 }
 
 }  // namespace ruvia::detail

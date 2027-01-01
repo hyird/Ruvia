@@ -1,13 +1,11 @@
 #pragma once
 
 #include "ruvia/function_ref.h"
+#include "ruvia/intrusive_list.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/worker_ref.h"
 
 namespace ruvia {
-
-template <typename waiter_type>
-class intrusive_waiter_fifo;
 
 // One address-stable, worker-affine stop callback. The callable is borrowed
 // until reset or destruction. A stop on this worker runs it inline; a foreign
@@ -26,14 +24,11 @@ public:
 
 private:
     friend class detail::worker_dispatcher;
-    friend class intrusive_waiter_fifo<worker_cancellation_registration>;
 
     worker_ref worker_;
     function_ref<void() noexcept> cancel_;
     // A const RAII guard still participates in delivery and retirement.
-    mutable worker_cancellation_registration* previous_{nullptr};
-    mutable worker_cancellation_registration* next_{nullptr};
-    mutable bool queued_{false};
+    mutable intrusive_list_link<worker_cancellation_registration> link_;
     mutable stop_registration registration_;
 };
 

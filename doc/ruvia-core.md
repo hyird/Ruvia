@@ -24,7 +24,7 @@
 - [4. 事件循环与 Worker](#4-事件循环与-worker)：`root_task.h`、`worker_pool.h`、`worker_completion_node.h`、`worker_ref.h`、`worker_runtime.h`、`allocator.h`、`failure_report.h`
 - [5. 生命周期标注、投递结果与可调用包装](#5-生命周期标注投递结果与可调用包装)：`lifetimebound.h`、`delivery_result.h`、`move_only_function.h`、`function_ref.h`
 - [6. 取消、时长、定时与操作中断](#6-取消时长定时与操作中断)：`stop_token.h`、`timeout_duration.h`、`operation_options.h`、`worker_timer.h`、`worker_cancellation.h`、`lane_lease.h`、`operation_abort.h`
-- [7. Worker 等待与同步原语](#7-worker-等待与同步原语)：`wait_result.h`、`worker_signal.h`、`pool_lease.h`、`worker_wait.h`、`suspend_race.h`、`worker_channel.h`、`process_signal.h`、`async_semaphore.h`、`async_event.h`
+- [7. Worker 等待与同步原语](#7-worker-等待与同步原语)：`wait_result.h`、`worker_signal.h`、`pool_lease.h`、`worker_wait.h`、`suspend_race.h`、`worker_channel.h`、`process_signal.h`、`async_semaphore.h`、`async_event.h`、`intrusive_list.h`
 - [8. 阻塞卸载](#8-阻塞卸载)：`blocking_pool_options.h`、`blocking_pool.h`
 - [9. 示例索引](#9-示例索引)
 
@@ -141,12 +141,13 @@ flowchart LR
 | `ruvia/wait_result.h` | 等待结果 | `wait_status`、`wait_result` | [7.1](#api-wait-result-h) |
 | `ruvia/worker_signal.h` | 同 Worker 通知 | `worker_signal`、`worker_signal::wait_operation` | [7.2](#api-worker-signal-h) |
 | `ruvia/pool_lease.h` | 槽位租约 | `pool_lease`、`pool_lease_scheduler`、`pool_lease_acquire_operation` | [7.3](#api-pool-lease-h) |
-| `ruvia/worker_wait.h` | 等待原语构件 | `worker_shutdown_registered`、`make_worker_wait_state`、`intrusive_waiter_fifo` | [7.4](#api-worker-wait-h) |
+| `ruvia/worker_wait.h` | 等待原语构件 | `worker_shutdown_registered`、`make_worker_wait_state` | [7.4](#api-worker-wait-h) |
 | `ruvia/suspend_race.h` | 挂起竞争裁决 | `suspend_race_value`、`suspend_race_state` | [7.5](#api-suspend-race-h) |
 | `ruvia/worker_channel.h` | 跨线程 / 跨 Worker 通道 | `channel_send_status`、`channel_send_result`、`worker_channel_value`、`worker_oneshot_value`、`worker_channel_sender`、`worker_channel`、`worker_oneshot_sender`、`worker_oneshot`、`make_worker_oneshot` | [7.6](#api-worker-channel-h) |
 | `ruvia/process_signal.h` | 进程信号回调与停止请求 | `process_signal_watcher` | [7.7](#api-process-signal-h) |
 | `ruvia/async_semaphore.h` | 跨 Worker 并发配额 | `async_semaphore`、`async_semaphore::permit` | [7.8](#api-async-semaphore-h) |
 | `ruvia/async_event.h` | 跨 Worker 一次性完成广播 | `async_event`、`async_event::wait_operation` | [7.9](#api-async-event-h) |
+| `ruvia/intrusive_list.h` | 非拥有侵入式双向链表 | `intrusive_list_link`、`intrusive_list` | [7.10](#api-intrusive-list-h) |
 | `ruvia/blocking_pool_options.h` | 阻塞池配置 | `blocking_pool_options` | [8.1](#api-blocking-pool-options-h) |
 | `ruvia/blocking_pool.h` | 阻塞卸载 | `blocking_result_value`、`blocking_pool_stats`、`blocking_pool`、`blocking_status`、`describe_blocking_status`、`blocking_operation_rejected`、`blocking_result`、`blocking_callable`、`run_blocking`、`run_blocking_joined` | [8.2](#api-blocking-pool-h) |
 
@@ -1442,13 +1443,12 @@ ruvia::worker_cancellation_registration registration(worker, stop, cancel);
 <a id="api-worker-wait-h"></a>
 ### 7.4 `worker_wait.h`
 
-源码：[../ruvia-core/include/ruvia/worker_wait.h](../ruvia-core/include/ruvia/worker_wait.h)。Worker 绑定等待状态的停机注册辅助与非分配侵入式等待者 FIFO 队列。
+源码：[../ruvia-core/include/ruvia/worker_wait.h](../ruvia-core/include/ruvia/worker_wait.h)。Worker 绑定等待状态的停机注册辅助。可撤销的 FIFO 排队见 [7.10](#api-intrusive-list-h)。
 
 | 声明 | 契约 |
 | --- | --- |
 | `template <typename state_type> concept worker_shutdown_registered` | 满足 [`worker_shutdown_observer`](#api-worker-ref-h)，且有类型为 [`worker_shutdown_registration`](#api-worker-ref-h)、名为 `shutdown_registration_` 的数据成员 |
 | `template <typename state_type, typename... arg_types> requires worker_shutdown_registered<state_type> && requires(const state_type& state) { { state.worker() } -> std::same_as<const worker_ref&>; } [[nodiscard]] std::shared_ptr<state_type> make_worker_wait_state(arg_types&&... args);` | 以 `args` 构造状态（其构造须绑定 `worker()` 返回的 Worker），并把 `shutdown_registration_` 链入 Worker 停机登记；Worker 已停止接收抛 `std::system_error`（`operation_canceled`） |
-| `template <typename waiter_type> class intrusive_waiter_fifo final` | 不分配的等待者 FIFO（`intrusive_waiter_fifo() noexcept = default;`，显式 `= delete` 复制与移动），经等待者自身的 `previous_` / `next_` / `queued_` 成员串链；成员为 `[[nodiscard]] waiter_type* front() const noexcept;`、`void push_back(waiter_type& waiter) noexcept;`、`[[nodiscard]] bool remove(waiter_type& waiter) noexcept;`（未在队列中返回 `false`）。全部调用由属主的锁保护，等待者析构前须先移除；私有链接成员的等待者类型须声明其为友元 |
 
 - **停机注册布局**：`shutdown_registration_` 应声明为状态首个数据成员，使其在其他成员析构完成后才从 Worker 停机登记表摘链。
 
@@ -1551,6 +1551,24 @@ ruvia::task<ruvia::wait_result<std::uintmax_t>> limited_file_size(
 
 - 普通 `wait` 独立处理 `cancelled`、`timed_out` 和 `worker_stopping`，不取消共享工作或其他等待者。未设截止期时不启动定时器。
 - 普通等待在启动和发布时先检查是否已中断；未中断的迟到等待者立即得到 `value`。两种等待已经提交的结果都不因恢复前发生的取消或停机而改变。
+
+<a id="api-intrusive-list-h"></a>
+### 7.10 `intrusive_list.h`
+
+源码：[../ruvia-core/include/ruvia/intrusive_list.h](../ruvia-core/include/ruvia/intrusive_list.h)。用 `intrusive_list<T, &T::link_>` 把节点按到达顺序排队，取消时可按节点直接摘除。节点内嵌 `intrusive_list_link<T> link_;`，不要求固定成员名。需要同时参与多个队列时，每种用途各嵌一个链接。
+
+| 声明 | 契约 |
+| --- | --- |
+| `intrusive_list_link<T>::linked() const noexcept` | 当前链接是否已挂在任意表中。`previous()` 和 `next()` 返回相邻 `T*`；没有对应邻居或已摘链时返回 `nullptr` |
+| `bool contains(const T&) const noexcept` | 只认本表使用的链接和本表的身份；即使只有一个节点也能区分所属表 |
+| `bool empty() const noexcept`、`std::size_t size() const noexcept`、`T* front() const noexcept` | 是否为空、节点数、首节点（空表返回 `nullptr`） |
+| `void push_back(T&) &` | 追加至尾部；同一链接仍在本表或其他表时抛 `std::logic_error`，两表均不改变 |
+| `bool remove(T&) noexcept`、`T* try_pop_front() noexcept` | 摘除指定节点或弹出首节点。非本表成员返回 `false`，空表弹出返回 `nullptr`。摘下的链接可立即复用 |
+| `void clear() noexcept`、`~intrusive_list()` | 逐个摘除全部链接，不销毁节点 |
+| `void for_each(visitor&&) const` | 按入队顺序以 `T&` 调用访问者，允许摘除并销毁当前节点，不得改变其余节点的入队关系或向本表追加。访问者异常向外传播 |
+
+- 表和链接均可默认构造，不可复制或移动。调用方保证节点地址稳定、串行化表和链接的访问，并在节点销毁前摘链。仍在表中的链接析构触发 `std::terminate()`。
+- 正常操作不分配内存；遍历、清空和析构表为 O(n)，其余操作为 O(1)。
 
 ---
 

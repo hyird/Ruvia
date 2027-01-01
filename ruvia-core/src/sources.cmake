@@ -66,6 +66,7 @@ ruvia_feature(CORE
         include/ruvia/detail/worker_task.h
         include/ruvia/failure_report.h
         include/ruvia/function_ref.h
+        include/ruvia/intrusive_list.h
         include/ruvia/lane_lease.h
         include/ruvia/lifetimebound.h
         include/ruvia/move_only_function.h

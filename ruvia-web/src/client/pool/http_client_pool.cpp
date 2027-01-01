@@ -83,21 +83,17 @@ void throw_if_abandoned(const http_client_response_state& state_value) {
 void client_idle_lru_registry::link(http_client_idle_node& node, http_client_idle_kind kind) noexcept {
     node.kind_ = kind;
     node.order_ = worker_limits_->next_idle_order();
-    node.linked_ = true;
     idle_lists_[static_cast<std::size_t>(kind)].push_back(node);
     worker_limits_->link_idle(node);
     enforce_limits();
 }
 
 void client_idle_lru_registry::unlink(http_client_idle_node& node) noexcept {
-    if (!node.linked_) {
-        node.order_ = 0;
+    if (!idle_lists_[static_cast<std::size_t>(node.kind_)].remove(node)) {
         return;
     }
     node.timer_.cancel();
-    idle_lists_[static_cast<std::size_t>(node.kind_)].erase(node);
     worker_limits_->unlink_idle(node);
-    node.linked_ = false;
     node.order_ = 0;
 }
 
@@ -589,7 +585,7 @@ void http_client_pool::reclaim_connections() noexcept {
 }
 
 void http_client_pool::link_idle(http_client_idle_node& node, http_client_idle_kind kind) noexcept {
-    if (closing_ || node.linked_) {
+    if (closing_ || node.pool_link_.linked()) {
         return;
     }
     // The idle deadline and the two LRU links have exactly the same lifetime.

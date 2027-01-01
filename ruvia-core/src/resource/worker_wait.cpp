@@ -25,6 +25,17 @@ void bounded_wait_node::wake() noexcept {
     worker.enqueue_completion_or_terminate(*this);
 }
 
+bounded_wait_node::wake_batch::~wake_batch() {
+    while (auto* node = ready_.try_pop_front()) {
+        static_cast<bounded_wait_node*>(node)->wake();
+    }
+}
+
+void bounded_wait_node::wake_batch::complete(bounded_wait_node& node, wait_status status) noexcept {
+    (void)node.completion_.complete(std::move(status));
+    ready_.push_back(node);
+}
+
 void bounded_wait_node::run_completion(worker_completion_node* node) {
     static_cast<bounded_wait_node*>(node)->completion_.continuation().resume();
 }

@@ -15,6 +15,7 @@
 #include "ruvia/delivery_result.h"
 #include "ruvia/detail/cold_wait.h"
 #include "ruvia/function_ref.h"
+#include "ruvia/intrusive_list.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/root_task.h"
 #include "ruvia/worker_completion_node.h"
@@ -212,8 +213,8 @@ private:
     const detail::worker_shutdown_operations_type* operations_{nullptr};
     std::shared_ptr<detail::worker_dispatcher> registry_;
     std::weak_ptr<void> owner_;
-    worker_shutdown_registration* previous_{nullptr};
-    worker_shutdown_registration* next_{nullptr};
+    intrusive_list_link<worker_shutdown_registration> link_;
+    // Registries on different workers do not share a mutex.
     std::atomic_flag claimed_{};
 };
 
