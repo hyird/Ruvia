@@ -710,6 +710,14 @@ TEST(Ruvia, http_response_coding_negotiation_and_accept_encoding_rules) {
         const auto s = select_field(h);
         EXPECT_TRUE(s.acceptable() && s.coding() == e) << h;
     }
+    http_response_coding_qualities repeated;
+    repeated.update("*;q=.2, gzip;q=.1, identity;q=0");
+    repeated.update("br, gzip, deflate");
+    EXPECT_EQ(repeated.gzip_.quality(), 1000);
+    EXPECT_EQ(repeated.deflate_.quality(), 1000);
+    EXPECT_EQ(repeated.brotli_.quality(), 1000);
+    EXPECT_EQ(repeated.zstd_.quality(), 200);
+    EXPECT_FALSE(repeated.accepts(http_content_coding::identity));
     http_response_coding_qualities sq;
     sq.update("gzip;q=0.9, *;q=0.8");
     sq.update("gzip;q=0.1, *;q=0.2");

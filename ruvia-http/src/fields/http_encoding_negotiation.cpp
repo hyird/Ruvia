@@ -114,41 +114,25 @@ bool http_accepts_encoding(std::string_view accept_encoding, std::string_view co
 }
 
 void http_response_coding_qualities::update(std::string_view accept_encoding) noexcept {
-    if (!field_present_) {
-        field_present_ = true;
-        if (accept_encoding == "gzip, deflate, br, zstd") {
-            has_non_empty_item_ = true;
-            gzip_.explicit_quality_ = 1000;
+    field_present_ = true;
+    // These unweighted lists set the maximum explicit quality even when
+    // earlier lines already contributed weights or a wildcard.
+    const bool zstd = accept_encoding == "gzip, deflate, br, zstd";
+    const bool brotli = zstd || accept_encoding == "gzip, deflate, br" || accept_encoding == "br, gzip, deflate";
+    const bool deflate = brotli || accept_encoding == "gzip, deflate";
+    if (deflate || accept_encoding == "gzip") {
+        has_non_empty_item_ = true;
+        gzip_.explicit_quality_ = 1000;
+        if (deflate) {
             deflate_.explicit_quality_ = 1000;
+        }
+        if (brotli) {
             brotli_.explicit_quality_ = 1000;
+        }
+        if (zstd) {
             zstd_.explicit_quality_ = 1000;
-            return;
         }
-        if (accept_encoding == "gzip, deflate, br" || accept_encoding == "br, gzip, deflate") {
-            has_non_empty_item_ = true;
-            gzip_.explicit_quality_ = 1000;
-            deflate_.explicit_quality_ = 1000;
-            brotli_.explicit_quality_ = 1000;
-            return;
-        }
-        if (accept_encoding == "gzip, deflate") {
-            has_non_empty_item_ = true;
-            gzip_.explicit_quality_ = 1000;
-            deflate_.explicit_quality_ = 1000;
-            return;
-        }
-        if (accept_encoding == "gzip") {
-            has_non_empty_item_ = true;
-            gzip_.explicit_quality_ = 1000;
-            return;
-        }
-        if (accept_encoding == "*") {
-            has_non_empty_item_ = true;
-            for (auto* coding_quality : {&gzip_, &deflate_, &brotli_, &zstd_, &identity_}) {
-                coding_quality->wildcard_quality_ = 1000;
-            }
-            return;
-        }
+        return;
     }
     visit_accept_encoding_members(accept_encoding, [this](std::string_view token, std::string_view suffix) noexcept {
         has_non_empty_item_ = true;

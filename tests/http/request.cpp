@@ -1263,6 +1263,15 @@ TEST(Ruvia, http_quoted_string_and_field_visitors) {
 
 // --- Content negotiation (Accept-Encoding, Accept, Accept-Language, Accept-Charset) ---
 
+TEST(Ruvia, negotiation_accepts_fractional_weights_without_a_leading_zero_only_on_input) {
+    EXPECT_EQ(media_quality({"text/plain;q=.125;format=flowed"}, "text/plain;format=flowed"), 125);
+    EXPECT_FALSE(ruvia::parse_http_media_range("text/plain;q=.5"));
+    for (const auto& field : {http_header_view{"Accept", "text/plain;q=.5"}, {"Accept-Encoding", "gzip;q=.5"}}) {
+        EXPECT_FALSE(is_valid_http_request_application_field(field.name(), field.value()));
+        EXPECT_FALSE(is_valid_http_response_field(field.name(), field.value()));
+    }
+}
+
 TEST(Ruvia, http_accept_encoding_negotiation_and_identity_defaults) {
     // Wire Accept-Encoding snapshot across absent, empty, wildcard, alias, and multi-line exclusion rules.
     for (const auto& [fields, identity, gzip, compress, ext] : std::array<std::tuple<std::string_view, bool, bool, bool, bool>, 9>{{{"", true, true, true, true}, {"Accept-Encoding:\r\n", true, false, false, false}, {"Accept-Encoding: identity;q=0\r\n", false, false, false, false}, {"Accept-Encoding: *;q=0\r\n", false, false, false, false}, {"Accept-Encoding: *;q=0.4\r\n", true, true, true, true}, {"Accept-Encoding: *;q=0.4\r\naccept-encoding: identity;q=0, X-GZIP;q=0, X-COMPRESS;q=0\r\n", false, false, false, true}, {"Accept-Encoding: identity;q=0, X-GZIP;q=0, X-COMPRESS;q=0, *;q=0.4\r\n", false, false, false, true}, {"Accept-Encoding: *;q=0\r\naccept-encoding: identity;q=0.4, X-GZIP;q=0.6, X-COMPRESS;q=0.8\r\n", true, true, true, false}, {"Accept-Encoding:\r\naccept-encoding: x-gzip, x-compress\r\n", true, true, true, false}}}) {
@@ -1289,6 +1298,11 @@ TEST(Ruvia, http_accept_encoding_negotiation_and_identity_defaults) {
         }
         return q.quality(http_ascii_equals_ignore_case(offer, "identity"));
     };
+    EXPECT_EQ(enc_quality({"*;q=.9", "X-GZIP;Q=.05"}, "gzip"), 50);
+    EXPECT_EQ(enc_quality({"gzip;q=.001"}, "gzip"), 1);
+    for (const auto malformed : {"gzip;q=.", "gzip;q=.1234", "gzip;q=.5x", "gzip;q=..5"}) {
+        EXPECT_EQ(enc_quality({"*;q=1", malformed}, "gzip"), 0) << malformed;
+    }
     EXPECT_TRUE(enc_quality({"gzip"}, "identity") == 1000 && enc_quality({"*;q=0"}, "identity") == 0);
     EXPECT_TRUE(enc_quality({"gzip;q=0.5, *;q=0.2"}, "identity") == 1000 && enc_quality({"gzip;q=0.5, *;q=0.2"}, "gzip") == 500);
     EXPECT_TRUE(enc_quality({"gzip;q=0.5, identity;q=0.1"}, "identity") == 100 && enc_quality({"gzip;q=0.5, identity;q=0.1"}, "gzip") == 500);
@@ -1495,6 +1509,7 @@ TEST(Ruvia, http_accept_language_and_charset_token_negotiation) {
     EXPECT_TRUE(token_quality({"de-DE;q=1"}, "de-DE-1996", exact) == 0 && token_quality({"de-DE;q=1", "*;q=0.8"}, "de-DE-1996", exact) == 800 && token_quality({"de-DE;q=1", "*;q=0.8", "DE-de-1996;q=0.2"}, "de-DE-1996", exact) == 200);
     for (const auto mode : {exact, lang}) {
         const std::string_view off = mode == exact ? "en" : "en-US";
+        EXPECT_EQ(token_quality({"en;q=.5"}, off, mode), 500);
         for (const auto& [field, exp_q] : std::array<std::pair<std::string_view, int>, 19>{{{"en", 1000}, {"EN \t; \tQ=0.5", 500}, {"en;q=0", 0}, {"en;q=0.999", 999}, {"en;level=1", 0}, {"en;q=0.5;level=1", 0}, {"en;level=1;q=0.5", 0}, {"en;q=\"0.5\"", 0}, {"en;q=0.8;q=0.6", 0}, {"en;q =1", 0}, {"en;q= 1", 0}, {"en;q=0.1234", 0}, {"*;level=1", 0}, {"*;q=0.5;level=1", 0}, {"en;", 0}, {"en;;q=0.5", 0}, {"en;q=0.5;", 0}, {"*;;", 0}, {"*;q=0.4", 400}}}) {
             EXPECT_EQ(token_quality({field}, off, mode), exp_q) << field;
         }

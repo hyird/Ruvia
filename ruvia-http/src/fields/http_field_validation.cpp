@@ -618,7 +618,7 @@ enum class cache_argument { flag,
         }
         const auto [range, suffix] = split_http_field_parameters(member);
         const bool valid = kind == http_field_kind::accept_language ? valid_basic_language_range(range) : is_valid_http_header_name(range);
-        return valid && parse_http_weight_parameter(suffix) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
+        return valid && parse_http_weight_parameter(suffix, http_field_list_role::sender) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;
     }) == http_field_list_parse_status::ok;
 }
 
