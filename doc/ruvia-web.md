@@ -2276,6 +2276,7 @@ ruvia::app().install(ruvia::use_http_client({
 远端和交换失败由 `http_client_failure` 返回，错误码为 `http_client_errc` 或 `std::errc::timed_out` / `operation_canceled`。
 
 - `request_written`：`false` 保证尚未向传输提交任何字节（排队、拨号、TLS 阶段）；`true` 表示可能已有字节到达对端，超时与取消同样保留
+- `redirect_hops()` 返回已跟随的重定向次数，`followed_redirect()` 表示是否至少跟随了一跳。响应交付后，读取正文、解析 JSON 或调整优先级失败时仍保留跳数，`connection_info()` 指向最终响应的连接快照。
 
 #### `http_client_stats`
 

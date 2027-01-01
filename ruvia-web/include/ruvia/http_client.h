@@ -356,18 +356,18 @@ private:
     // Invokes parse synchronously on the read lane; it must not retain its input.
     [[nodiscard]] static tl::expected<bool, http_client_failure> try_parse_ready_response_body(detail::http_client_response_state& state, std::size_t max_bytes, const operation_options& operation, detail::http_client_json_parser parse);
     [[nodiscard]] static task<tl::expected<void, http_client_failure>> parse_response_body(detail::http_client_response_state& state, std::size_t max_bytes, operation_options operation, detail::http_client_json_parser parse);
-    [[nodiscard]] static http_client_failure make_invalid_json_failure(std::string_view message, std::vector<validation_issue> issues);
+    [[nodiscard]] static http_client_failure make_invalid_json_failure(const detail::http_client_response_state& state, std::string_view message, std::vector<validation_issue> issues);
     template <json_parsable value_type>
     static task<tl::expected<http_client_response_json<value_type>, http_client_failure>> decode_json(detail::http_client_response_state& state, std::size_t max_bytes, operation_options operation, json_parse_options parse_options) {
         using result_type = tl::expected<http_client_response_json<value_type>, http_client_failure>;
         std::optional<result_type> result;
-        auto parse = [&result, &parse_options](std::string_view text, detail::http_client_result_budget_lease&& lease) {
+        auto parse = [&state, &result, &parse_options](std::string_view text, detail::http_client_result_budget_lease&& lease) {
             auto parsed = detail::parse_json_value_with_options<value_type>(text, parse_options);
             if (parsed) {
                 result.emplace(http_client_response_json<value_type>(std::move(*parsed), std::move(lease)));
             } else {
                 auto err = std::move(parsed.error());
-                result.emplace(tl::unexpected(make_invalid_json_failure(err.message(), std::move(err).take_issues())));
+                result.emplace(tl::unexpected(make_invalid_json_failure(state, err.message(), std::move(err).take_issues())));
             }
         };
         const detail::http_client_json_parser callback(parse);

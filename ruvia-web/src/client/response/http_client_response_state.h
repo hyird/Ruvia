@@ -729,6 +729,7 @@ public:
     [[nodiscard]] const http_client_connection_info* bound_connection_info() const noexcept {
         return head_.connection_info_.id_ != 0 ? &head_.connection_info_ : nullptr;
     }
+    [[nodiscard]] http_client_failure make_response_failure(std::error_code code, std::string_view message, std::optional<http_status_code> status = std::nullopt, std::vector<validation_issue> issues = {}) const;
     [[nodiscard]] client_failure_exception make_response_error(std::error_code code, std::string_view message, std::optional<http_status_code> status = std::nullopt) const;
     [[nodiscard]] bool read_interrupted() const noexcept {
         return read_operation_ != nullptr && read_operation_->interrupted();
@@ -899,6 +900,7 @@ public:
     response_body_buffer body_{};
     std::exception_ptr failure_;
     std::size_t references_{1};
+    std::size_t redirect_hops_{};
     const operation_abort_guard* read_operation_{};
     const operation_abort_guard* output_operation_{};
     response_lifecycle_flags flags_{};

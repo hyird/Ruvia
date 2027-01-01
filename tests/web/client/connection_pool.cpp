@@ -29,6 +29,7 @@
 #include "ruvia/http_connect_udp.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
+#include "ruvia/json_value.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
@@ -553,6 +554,50 @@ TEST(Ruvia, http_client_scopes_cookies_to_the_origin_authority_for_tunnels) {
             EXPECT_EQ(peer.requests_[0].find("secret"), std::string::npos);
             EXPECT_NE(peer.requests_[1].find("sid=secret"), std::string::npos);
             EXPECT_EQ(peer.requests_[1].find("tunnel=other"), std::string::npos);
+        }
+    });
+}
+
+TEST(Ruvia, http_client_redirect_body_failures_keep_final_connection_and_hop_count) {
+    run_scripted(
+        [](scripted_origin& origin) -> asio::awaitable<void> {
+        for (const bool truncate : {true, false}) {
+            auto socket = co_await origin.acceptor().async_accept(asio::use_awaitable);
+            auto watched = origin.watch_scoped(socket.lowest_layer());
+            std::string buffered;
+            (void)co_await read_http_head(socket, buffered);
+            co_await write_bytes(socket, "HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n");
+            (void)co_await read_http_head(socket, buffered);
+            co_await write_bytes(socket, "HTTP/1.1 307 Temporary Redirect\r\nLocation: /final\r\nContent-Length: 0\r\n\r\n");
+            (void)co_await read_http_head(socket, buffered);
+            if (truncate) {
+                co_await write_bytes(socket, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nx");
+            } else {
+                co_await write_bytes(socket, http_ok("not-json", true));
+            }
+        }
+    },
+        [](ruvia::http_client_config& cfg) {
+        cfg.connection_limits_.max_open_ = 1;
+    },
+        [](ruvia::http_client& client) -> ruvia::task<void> {
+        std::uint64_t previous_id = 0;
+        for (const bool truncate : {true, false}) {
+            auto response = unwrap_client(co_await client.executor().get("/start").redirects(2).send());
+            const auto& info = response.connection_info();
+            EXPECT_TRUE(info.reused_);
+            EXPECT_NE(info.id_, previous_id);
+            previous_id = info.id_;
+            const auto result = co_await response.json<ruvia::json_value>();
+            EXPECT_FALSE(result);
+            if (!result) {
+                const auto& failure = result.error();
+                EXPECT_EQ(failure.code(), truncate ? ruvia::http_client_errc::protocol_error : ruvia::http_client_errc::invalid_json);
+                EXPECT_EQ(failure.redirect_hops(), 2U);
+                EXPECT_TRUE(failure.request_written());
+                const auto* connection = failure.connection_info();
+                EXPECT_TRUE(connection && connection->id_ == info.id_ && connection->reused_);
+            }
         }
     });
 }

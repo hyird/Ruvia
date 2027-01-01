@@ -147,7 +147,7 @@ public:
     http_client_pool(const http_client_pool&) = delete;
     http_client_pool& operator=(const http_client_pool&) = delete;
 
-    [[nodiscard]] task<tl::expected<http_client_response, http_client_failure>> execute(http_client_request_storage request, operation_options options);
+    [[nodiscard]] task<tl::expected<http_client_response, http_client_failure>> execute(http_client_request_storage request, operation_options options, std::size_t redirect_hops = 0);
     [[nodiscard]] http_client_exchange open_request(http_client_request_storage request, http_client_upload_config upload, operation_options options, std::unique_ptr<http_client_request> redirect);
     [[nodiscard]] task<tl::expected<http_client_tunnel_result, http_client_failure>> open_tunnel(http_client_request_storage request, http_client_tunnel_config config, operation_options options);
     void close_now() noexcept;

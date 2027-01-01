@@ -400,11 +400,12 @@ http_client_exchange http_client_pool::open_request(http_client_request_storage 
     return http_client_exchange(std::move(response));
 }
 
-task<tl::expected<http_client_response, http_client_failure>> http_client_pool::execute(http_client_request_storage request, operation_options options) {
+task<tl::expected<http_client_response, http_client_failure>> http_client_pool::execute(http_client_request_storage request, operation_options options, std::size_t redirect_hops) {
     try {
         require_accepting();
         http_client_response response(*this);
         auto& state_value = *response.state_;
+        state_value.redirect_hops_ = redirect_hops;
         spawn_request(std::move(request), std::move(options), state_value);
         co_await state_value.await_head("HTTP client request failed before the response head");
         co_return response;

@@ -364,8 +364,12 @@ bool response_body_buffer::awaiting_space() const noexcept {
     return !pending_.empty() || !buffered_view().empty();
 }
 
+http_client_failure http_client_response_state::make_response_failure(std::error_code code, std::string_view message, std::optional<http_status_code> status, std::vector<validation_issue> issues) const {
+    return http_client_failure(code, message, status, bound_connection_info(), flags_.request_written_, redirect_hops_, std::move(issues));
+}
+
 client_failure_exception http_client_response_state::make_response_error(std::error_code code, std::string_view message, std::optional<http_status_code> status) const {
-    return client_failure_exception(code, message, status, bound_connection_info(), flags_.request_written_);
+    return client_failure_exception(make_response_failure(code, message, status));
 }
 
 http_client_in_flight_reservation http_client_exchange_control_state::reserve(http_client_response_state& response) {

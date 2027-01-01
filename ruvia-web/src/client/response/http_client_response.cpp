@@ -787,17 +787,17 @@ tl::expected<void, http_client_failure> http_client_response::reprioritize(http_
         return {};
     }
     if (state_value.flags_.abandoned_ || state_value.pool_ == nullptr) {
-        return tl::unexpected(state_value.make_response_error(make_error_code(http_client_errc::closing), "response transport is retired").take_failure());
+        return tl::unexpected(state_value.make_response_failure(make_error_code(http_client_errc::closing), "response transport is retired"));
     }
     try {
         if (!state_value.visit_stream([priority](auto& stream) {
             stream.reprioritize(priority);
         })) {
-            throw detail::client_failure_exception(make_error_code(http_client_errc::protocol_unavailable), "priority updates require HTTP/2 or HTTP/3");
+            return tl::unexpected(state_value.make_response_failure(make_error_code(http_client_errc::protocol_unavailable), "priority updates require HTTP/2 or HTTP/3"));
         }
         return {};
-    } catch (detail::client_failure_exception& error) {
-        return tl::unexpected(std::move(error).take_failure());
+    } catch (const detail::client_failure_exception& error) {
+        return tl::unexpected(state_value.make_response_failure(error.code(), error.failure().message(), error.failure().status()));
     }
 }
 const http_header_block& http_client_response::headers() const& {
@@ -930,7 +930,7 @@ task<void> detail::http_client_response_state::await_head(std::string_view head_
         rethrow_response_failure();
     }
     if (flags_.pool_closed_) {
-        throw client_failure_exception(make_error_code(http_client_errc::closing), head_message, std::nullopt, bound_connection_info());
+        throw make_response_error(make_error_code(http_client_errc::closing), head_message);
     }
     if (exchange_ && exchange_->request_) {
         exchange_->request_->informational_.reset();
@@ -1170,7 +1170,7 @@ tl::expected<bool, http_client_failure> http_client_response_body::verify_comple
     try {
         state_value.rethrow_response_failure();
         if (state_value.flags_.pool_closed_) {
-            return tl::unexpected(http_client_failure(make_error_code(http_client_errc::closing), "HTTP response body read failed", std::nullopt, state_value.bound_connection_info()));
+            return tl::unexpected(state_value.make_response_failure(make_error_code(http_client_errc::closing), "HTTP response body read failed"));
         }
         return true;
     } catch (detail::client_failure_exception& error) {
@@ -1234,8 +1234,8 @@ task<tl::expected<http_client_response_bytes, http_client_failure>> http_client_
     return state_value.body_operation_scope_.attach(state_value.collect_body<http_client_response_bytes>(max_bytes, std::move(operation)));
 }
 
-http_client_failure http_client_response::make_invalid_json_failure(std::string_view message, std::vector<validation_issue> issues) {
-    return http_client_failure(make_error_code(http_client_errc::invalid_json), message, std::nullopt, nullptr, true, 0, std::move(issues));
+http_client_failure http_client_response::make_invalid_json_failure(const detail::http_client_response_state& state, std::string_view message, std::vector<validation_issue> issues) {
+    return state.make_response_failure(make_error_code(http_client_errc::invalid_json), message, std::nullopt, std::move(issues));
 }
 
 ::ruvia::capability_scope& http_client_response::body_scope() & {

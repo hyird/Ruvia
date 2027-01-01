@@ -716,7 +716,7 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
                 } else {
                     stored.borrow_redirect_headers(request.headers_);
                 }
-                auto task_value = request.client_.pool_->execute(std::move(stored), request.client_.options_);
+                auto task_value = request.client_.pool_->execute(std::move(stored), request.client_.options_, redirects);
                 auto hop_result = (redirects != 0 || upload_initial_hop)
                     ? co_await request.client_.registration_.attach(std::move(task_value))
                     : co_await std::move(task_value);
