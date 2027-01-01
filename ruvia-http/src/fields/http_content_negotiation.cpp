@@ -361,6 +361,90 @@ inline constexpr auto http_charset_aliases = std::to_array<charset_alias>({
     {"l1", 4},
     {"cp819", 4},
     {"ibm819", 4},
+    {"iso-8859-2", 5},
+    {"iso_8859-2", 5},
+    {"iso_8859-2:1987", 5, true},
+    {"iso-ir-101", 5},
+    {"csisolatin2", 5},
+    {"latin2", 5},
+    {"l2", 5},
+    {"iso-8859-3", 6},
+    {"iso_8859-3", 6},
+    {"iso_8859-3:1988", 6, true},
+    {"iso-ir-109", 6},
+    {"csisolatin3", 6},
+    {"latin3", 6},
+    {"l3", 6},
+    {"iso-8859-4", 7},
+    {"iso_8859-4", 7},
+    {"iso_8859-4:1988", 7, true},
+    {"iso-ir-110", 7},
+    {"csisolatin4", 7},
+    {"latin4", 7},
+    {"l4", 7},
+    {"iso-8859-5", 8},
+    {"iso_8859-5", 8},
+    {"iso_8859-5:1988", 8, true},
+    {"iso-ir-144", 8},
+    {"cyrillic", 8},
+    {"csisolatincyrillic", 8},
+    {"iso-8859-6", 9},
+    {"iso_8859-6", 9},
+    {"iso_8859-6:1987", 9, true},
+    {"iso-ir-127", 9},
+    {"ecma-114", 9},
+    {"asmo-708", 9},
+    {"arabic", 9},
+    {"csisolatinarabic", 9},
+    {"iso-8859-7", 10},
+    {"iso_8859-7", 10},
+    {"iso_8859-7:1987", 10, true},
+    {"iso-ir-126", 10},
+    {"elot_928", 10},
+    {"ecma-118", 10},
+    {"greek", 10},
+    {"greek8", 10},
+    {"csisolatingreek", 10},
+    {"iso-8859-8", 11},
+    {"iso_8859-8", 11},
+    {"iso_8859-8:1988", 11, true},
+    {"iso-ir-138", 11},
+    {"hebrew", 11},
+    {"csisolatinhebrew", 11},
+    {"iso-8859-9", 12},
+    {"iso_8859-9", 12},
+    {"iso_8859-9:1989", 12, true},
+    {"iso-ir-148", 12},
+    {"csisolatin5", 12},
+    {"latin5", 12},
+    {"l5", 12},
+    {"iso-8859-10", 13},
+    {"iso_8859-10:1992", 13, true},
+    {"iso-ir-157", 13},
+    {"csisolatin6", 13},
+    {"latin6", 13},
+    {"l6", 13},
+    {"iso-8859-13", 109},
+    {"csiso885913", 109},
+    {"iso-8859-14", 110},
+    {"iso_8859-14", 110},
+    {"iso_8859-14:1998", 110, true},
+    {"iso-ir-199", 110},
+    {"csiso885914", 110},
+    {"iso-celtic", 110},
+    {"latin8", 110},
+    {"l8", 110},
+    {"iso-8859-15", 111},
+    {"iso_8859-15", 111},
+    {"csiso885915", 111},
+    {"latin-9", 111},
+    {"iso-8859-16", 112},
+    {"iso_8859-16", 112},
+    {"iso_8859-16:2001", 112, true},
+    {"iso-ir-226", 112},
+    {"csiso885916", 112},
+    {"latin10", 112},
+    {"l10", 112},
     {"utf-16", 1015},
     {"csutf16", 1015},
     {"utf-16le", 1014},
@@ -407,6 +491,22 @@ inline constexpr std::size_t max_charset_alias_size = [] {
     return size;
 }();
 
+// Keep registrations grouped by MIBenum above, but only compare labels
+// of the same length at run time. Zero terminates each one-based chain.
+inline constexpr auto charset_index = [] {
+    static_assert(http_charset_aliases.size() <= UINT8_MAX);
+    struct index final {
+        std::array<std::uint8_t, max_charset_alias_size + 1> heads_{};
+        std::array<std::uint8_t, http_charset_aliases.size()> next_{};
+    } result;
+    for (auto i = http_charset_aliases.size(); i != 0; --i) {
+        auto& head = result.heads_[http_charset_aliases[i - 1].label_.size()];
+        result.next_[i - 1] = head;
+        head = static_cast<std::uint8_t>(i);
+    }
+    return result;
+}();
+
 [[nodiscard]] std::uint16_t http_charset_mib(std::string_view label, bool allow_parameter_only = false) noexcept {
     if (label.empty() || label.size() > max_charset_alias_size) {
         return 0;
@@ -420,7 +520,8 @@ inline constexpr std::size_t max_charset_alias_size = [] {
             return static_cast<std::uint16_t>(2250 + (digit - '0'));
         }
     }
-    for (const auto& entry : http_charset_aliases) {
+    for (auto link = charset_index.heads_[label.size()]; link != 0; link = charset_index.next_[link - 1U]) {
+        const auto& entry = http_charset_aliases[link - 1U];
         if ((allow_parameter_only || !entry.parameter_only_) && http_ascii_equals_ignore_case(entry.label_, label)) {
             return entry.mib_;
         }

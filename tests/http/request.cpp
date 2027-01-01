@@ -1540,6 +1540,13 @@ TEST(Ruvia, http_accept_registered_charset_defaults_and_aliases) {
     EXPECT_EQ(token_quality({"*, csUTF16LE;q=0"}, "UTF-16LE", charset), 0);
     EXPECT_EQ(token_quality({"*, csUTF16LE;q=0"}, "UTF-16BE", charset), 1000);
     EXPECT_EQ(token_quality({"MS_Kanji;q=0.3"}, "csShiftJIS", charset), 300);
+    EXPECT_EQ(token_quality({"*", "Latin2;q=0"}, "ISO-8859-2", charset), 0);
+    EXPECT_EQ(token_quality({"csISOLatin5;q=0.4"}, "ISO-8859-9", charset), 400);
+    EXPECT_EQ(token_quality({"iso-ir-144;q=0.7"}, "Cyrillic", charset), 700);
+    EXPECT_EQ(token_quality({"hebrew;q=0, *"}, "ISO-8859-8-I", charset), 1000);
+    EXPECT_EQ(token_quality({"ISO_8859-16:2001;q=0, *"}, "latin10", charset), 1000);
+    EXPECT_EQ(media_quality({R"(text/*, text/plain;charset="ISO_8859-16\:2001";q=0)"}, "text/plain;charset=latin10"), 0);
+    EXPECT_EQ(media_quality({"text/plain;charset=Latin-9"}, "text/plain;charset=ISO-8859-15"), 1000);
     EXPECT_EQ(token_quality({"*, csWindows1250;q=0"}, "CP1250", charset), 0);
     EXPECT_EQ(token_quality({"windows-1258;q=0.7"}, "csWindows1258", charset), 700);
     EXPECT_EQ(token_quality({"windows-1259"}, "CP1259", charset), 0);
