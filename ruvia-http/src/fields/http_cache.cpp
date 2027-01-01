@@ -198,15 +198,11 @@ private:
                         return true;
                     }
                 }
-                if (eq == name.size() && !quoted_) {
-                    const auto arg = token.substr(eq + 1);
-                    if (arg.starts_with('"') && (http_ascii_equals_ignore_case(name, "s-maxage") || http_ascii_equals_ignore_case(name, "stale-if-error") || http_ascii_equals_ignore_case(name, "stale-while-revalidate"))) {
-                        if (const auto seconds = detail::parse_delta_seconds(arg)) {
-                            std::array<char, max_decimal_size> digits;
-                            text_.append_member(token.substr(0, eq + 1), format_decimal(digits, *seconds));
-                            return true;
-                        }
-                    }
+                if (eq == name.size() && !quoted_ && token.substr(eq + 1).starts_with('"') && (http_ascii_equals_ignore_case(name, "s-maxage") || http_ascii_equals_ignore_case(name, "stale-if-error") || http_ascii_equals_ignore_case(name, "stale-while-revalidate"))) {
+                    // RFC 9111 §1.2.2: saturate for arithmetic, not for forwarding.
+                    text_.append_member(token.substr(0, eq + 1));
+                    append_seconds(token.substr(eq + 2));
+                    return true;
                 }
             }
             if (preserve_) {
@@ -222,6 +218,24 @@ private:
                 preserve_directives(field.value());
             }
         }
+    }
+
+    void append_seconds(std::string_view tail) {
+        std::size_t start = 0;
+        for (std::size_t i = 0; i < tail.size(); ++i) {
+            if (tail[i] == '"' && i + 1 == tail.size() && i != 0) {
+                text_.append_bytes(tail.substr(start, i - start));
+                return;
+            }
+            if (tail[i] == '\\') {
+                text_.append_bytes(tail.substr(start, i - start));
+                start = ++i;
+            }
+            if (i == tail.size() || tail[i] < '0' || tail[i] > '9') {
+                break;
+            }
+        }
+        throw std::invalid_argument("Invalid quoted Cache-Control seconds");
     }
 
     // RFC 9110 §5.6.1: ignore empty #field-name members on receipt,
