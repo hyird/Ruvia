@@ -1546,6 +1546,18 @@ TEST(Ruvia, http_accept_media_type_specificity_parameters_and_limits) {
     }
 }
 
+TEST(Ruvia, split_accept_weight_preserves_constraints_for_every_offer) {
+    constexpr std::string_view wire =
+        "GET / HTTP/1.1\r\nHost: example.test\r\n"
+        "Accept: */*;q=0.5, text / *;q=\"0\r\n"
+        "Accept: ignored;level=2\r\n"
+        "Accept: end\";level=1\r\n\r\n";
+    const auto parsed = parse_http1_request_message(wire);
+    ASSERT_TRUE(parsed.complete());
+    constexpr std::array<std::string_view, 3> offers{"text/html;level=1", "text/plain;level=1", "text/html;level=2"};
+    EXPECT_EQ(negotiate_request_media_type(parsed.state_.request(), offers), offers.back());
+}
+
 TEST(Ruvia, http_accept_combines_fragmented_parameters_before_scoring) {
     constexpr std::string_view offered = R"(text/plain;profile="alpha, beta";level=2)";
     http_accept_match match;

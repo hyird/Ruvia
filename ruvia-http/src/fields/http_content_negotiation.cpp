@@ -754,18 +754,19 @@ void media_candidates::resume(std::span<media_offer> offers, std::string_view it
         if (partial.specificity_ < 0) {
             continue;
         }
-        auto remaining = item;
         if (partial.values_ != 0) {
+            auto remaining = item;
             if (!offer.match_fragment(remaining)) {
                 partial.specificity_ = -1;
                 continue;
             }
-        } else {
-            // A split weight contains an implicit comma, so it cannot be numeric.
+            suffix = remaining;
+        } else if (size_ == 0) {
+            // A split weight contains an implicit comma. All candidates
+            // share its zero quality and the same following parameters.
             bool inside = true;
-            remaining.remove_prefix(http_scan_unquoted_delimiter(remaining, 0, ';', inside));
+            suffix = item.substr(http_scan_unquoted_delimiter(item, 0, ';', inside));
         }
-        suffix = remaining;
         offers_[size_++] = &offer;
     }
 }
