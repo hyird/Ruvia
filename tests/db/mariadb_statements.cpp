@@ -205,9 +205,9 @@ TEST(Ruvia, db_mariadb_binary_protocol_decoding_and_parameter_binding) {
         expect_commands(peer, {"prepare:SELECT v FROM t WHERE id = ?", "execute:1:i:7", "execute:1:i:7", "execute:1:i:7", "query:SELECT v FROM t", "prepare:SELECT v FROM t", "execute:2:"});
     }
     {
-        peer_type peer(std::vector<reply>(11, reply{.rows_ = {"v"}}), peer_type::after_startup::idle);
+        peer_type peer(std::vector<reply>(13, reply{.rows_ = {"v"}}), peer_type::after_startup::idle);
         const std::string with_nul("a\0b", 3);
-        std::array<pipeline_test::outcome, 9> out;
+        std::array<pipeline_test::outcome, 11> out;
         with_scripted_mariadb(peer, [&](const db_executor ex) -> task<void> {
             for (int i = 0; i < 2; ++i) {
                 const auto r = co_await ex.query("SELECT v FROM t WHERE a = ? AND b = ? AND c = ? AND d <=> ? AND e = ? AND f = ?",
@@ -224,6 +224,8 @@ TEST(Ruvia, db_mariadb_binary_protocol_decoding_and_parameter_binding) {
             co_await query_with(ex, sql, out[6], -2.5);
             co_await query_with(ex, sql, out[7], -0.0);
             co_await query_with(ex, sql, out[8], std::string_view(with_nul));
+            co_await query_with(ex, sql, out[9], decimal("-0.0000000000000000000000000001"));
+            co_await query_with(ex, sql, out[10], decimal("0.00"));
         });
         for (const auto& r : out) {
             EXPECT_EQ(r.value_, "v");
@@ -245,6 +247,9 @@ TEST(Ruvia, db_mariadb_binary_protocol_decoding_and_parameter_binding) {
                                   "execute:4:d:-0",
                                   "prepare:SELECT v FROM t WHERE a = ?",
                                   std::string("execute:5:s:") + with_nul,
+                                  "prepare:SELECT v FROM t WHERE a = ?",
+                                  "execute:6:s:-0.0000000000000000000000000001",
+                                  "execute:6:s:0.00",
                               });
     }
     {

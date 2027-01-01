@@ -471,6 +471,8 @@ struct client_hello_extension_sink final {
             return std::ranges::all_of(ext_bytes, [](std::byte byte) {
                 return byte == std::byte{0};
             });
+        case 0x001cU:  // record_size_limit (RFC 8449 §4): future versions may allow larger records.
+            return ext_bytes.size() == 2U && detail::read_tls_be16(ext_bytes.data()) >= 64U;
         case 0x0029U:  // pre_shared_key
             return valid_offered_psks(ext_bytes);
         case 0x002aU:  // early_data
@@ -550,6 +552,7 @@ std::optional<tls_client_hello> parse_tls_client_hello(std::span<const std::byte
     };
     // RFC 9846 §4.3: each wire type occurs at most once, before GREASE filtering.
     std::bitset<65536> seen_extensions;
+    bool valid_fragment_length = true;
     while (!extensions->empty()) {
         if (extensions->size() < 4U) {
             return std::nullopt;
@@ -566,11 +569,18 @@ std::optional<tls_client_hello> parse_tls_client_hello(std::span<const std::byte
             continue;
         }
         info.extensions_.push_back(ext_type);
-        if (!parse_client_hello_extension(ext_type, *ext_bytes, extension_sink)) {
+        if (ext_type == 0x0001U) {
+            // RFC 6066 §4, RFC 8449 §5: ignore max_fragment_length if
+            // record_size_limit is also offered, in either extension order.
+            valid_fragment_length = ext_bytes->size() == 1U && ext_bytes->front() >= std::byte{1} && ext_bytes->front() <= std::byte{4};
+        } else if (!parse_client_hello_extension(ext_type, *ext_bytes, extension_sink)) {
             return std::nullopt;
         }
     }
 
+    if (!valid_fragment_length && !seen_extensions[0x001cU]) {
+        return std::nullopt;
+    }
     if (seen_extensions[0x002aU] && !seen_extensions[0x0029U]) {
         return std::nullopt;
     }

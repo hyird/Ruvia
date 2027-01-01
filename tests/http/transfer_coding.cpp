@@ -326,7 +326,7 @@ TEST(Ruvia, http1_body_decoder_transfer_coded_errors_extensions_and_end_to_end) 
     EXPECT_TRUE(ed.err_ == ruvia::http1_body_decode_error::invalid_transfer_coding && ed.out_ == "done" && ed.consumed_ == first_bytes + 3 && chunk_dec.state() == ruvia::codec_state::failed);
 
     // RFC 9112 §7.2 extensions & compress/x-compress -> unsupported (501), not malformed; empty chunked body completes.
-    for (const std::string_view c : {R"(sample-coding; profile="a,b;c\"d\\e"; mode=fast)", "CoMpReSs", "X-CoMpReSs"}) {
+    for (const std::string_view c : {R"(sample-coding; profile="a,b;c\"d\\e"; mode=fast)", "sample \t; profile \t= \t\";\"", "CoMpReSs", "X-CoMpReSs"}) {
         const std::string fields = "Transfer-Encoding: " + std::string(c) + ", DeFlAtE\r\nTransfer-Encoding: ChUnKeD\r\n\r\n";
         const std::string req_w = "POST / HTTP/1.1\r\nHost: x\r\n" + fields;
         ruvia::http1_server_request_parser rp;
@@ -335,7 +335,7 @@ TEST(Ruvia, http1_body_decoder_transfer_coded_errors_extensions_and_end_to_end) 
         const auto rs = parse_wire("GET", "HTTP/1.1 200 OK\r\n" + fields);
         ASSERT_TRUE(rs.holds<ruvia::http1_client_response_parse_failure>() && rs.get_if<ruvia::http1_client_response_parse_failure>()->error() == http1_client_response_parse_error::unsupported_transfer_encoding);
     }
-    for (const std::string_view coding : {"compress;level=1", "X-CoMpReSs; mode=\"fast\""}) {
+    for (const std::string_view coding : {"compress;level=1", "X-CoMpReSs; mode=\"fast\"", "sample;", "sample; profile=\";\"; "}) {
         const std::string fields = "Transfer-Encoding: " + std::string(coding) + ", chunked\r\n\r\n";
         const auto req = parse_http1_request_message("POST / HTTP/1.1\r\nHost: x\r\n" + fields);
         EXPECT_EQ(req.head_error_, ruvia::http_parse_error::invalid_transfer_encoding);

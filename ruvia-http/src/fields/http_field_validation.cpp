@@ -55,15 +55,10 @@ template <typename forbidden_name_type>
     return is_valid_http_trailer_field_value(value, role, is_forbidden_http_request_trailer_field_name);
 }
 
-[[nodiscard]] bool is_valid_http_cors_request_header_names(std::string_view value) noexcept {
-    http_field_name_list names(value);
-    bool saw_name = false;
-    while (names.next()) {
-        saw_name = true;
-    }
-    // Access-Control-Request-Headers requires at least one field name, unlike
-    // the general #field-name grammar.
-    return saw_name && names.valid();
+[[nodiscard]] bool valid_token_list(std::string_view value, http_field_list_role role) noexcept {
+    return http_visit_token_list(value, role, [](std::string_view) noexcept {
+        return true;
+    }) == http_field_list_parse_status::ok;
 }
 
 // RFC 4647 §2.1: only a complete "*" is a wildcard. The first subtag
@@ -561,9 +556,7 @@ enum class cache_argument { flag,
             return item.integer().value_or(-1) >= 0;
         case cache_argument::field_names:
             if (item.kind_ == type::string) {
-                return !item.has_escapes_ && (item.text().empty() || http_visit_token_list(item.text(), http_field_list_role::sender, [](std::string_view) noexcept {
-                    return true;
-                }) == http_field_list_parse_status::ok);
+                return !item.has_escapes_ && (item.text().empty() || valid_token_list(item.text(), http_field_list_role::sender));
             }
             [[fallthrough]];
         case cache_argument::flag:
@@ -864,7 +857,7 @@ bool request_field_state::valid_value(http_field_kind kind, std::string_view val
         case http_field_kind::access_control_request_method:
             return application_role_ == http_field_list_role::recipient || is_valid_http_method_token(value);
         case http_field_kind::access_control_request_headers:
-            return application_role_ == http_field_list_role::recipient || is_valid_http_cors_request_header_names(value);
+            return application_role_ == http_field_list_role::recipient || valid_token_list(value, application_role_);
         case http_field_kind::content_type:
             // Recipients interpret media types at the application boundary.
             return application_role_ == http_field_list_role::recipient || is_valid_http_content_type_field_value(value);
@@ -1107,6 +1100,11 @@ bool response_metadata_state::accept(std::uint32_t bit, std::string_view value, 
             return received || valid_generated_http_date(value);
         case response_header_retry_after:
             return received || parse_saturating_decimal(value).has_value() || valid_generated_http_date(value);
+        case response_header_access_control_allow_origin:
+            return received || value == "*" || value == "null" || is_valid_http_serialized_origin(value);
+        case response_header_access_control_allow_credentials:
+            return received || value == "true";
+        case response_header_access_control_max_age:
         case response_header_age:
             return received || parse_saturating_decimal(value).has_value();
         case response_header_content_range:
@@ -1117,6 +1115,9 @@ bool response_metadata_state::accept(std::uint32_t bit, std::string_view value, 
             return is_valid_http_entity_tag(value);
         case response_header_accept:
         case response_header_accept_encoding:
+        case response_header_access_control_allow_methods:
+        case response_header_access_control_allow_headers:
+        case response_header_access_control_expose_headers:
         case response_header_allow:
         case response_header_cache_control:
         case response_header_vary:
@@ -1163,9 +1164,7 @@ bool response_metadata_state::accept(std::uint32_t bit, std::string_view value, 
     }
     // Trailer names were checked on insertion. The other lists contain
     // methods or field names (including '*'), all tokens.
-    return value.empty() || bit == response_header_trailer || http_visit_token_list(value, role, [](std::string_view) noexcept {
-        return true;
-    }) == http_field_list_parse_status::ok;
+    return value.empty() || bit == response_header_trailer || (received && (bit & response_cors_lists) != 0) || valid_token_list(value, role);
 }
 
 bool valid_response_field_value(const http_field_classification& field, std::string_view value, http_field_list_role role) noexcept {

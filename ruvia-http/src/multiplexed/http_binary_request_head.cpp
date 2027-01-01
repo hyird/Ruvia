@@ -326,10 +326,11 @@ http_stream_request_head_event http_stream_request_head_access::build_outbound_p
             }
             continue;
         }
+        const auto value = plan.wire_value(kind, header.value());
         if (field.name_.empty()) {
-            event.headers_.append_lowercase(header.name(), header.value());
+            event.headers_.append_lowercase(header.name(), value);
         } else {
-            event.headers_.append(field.name_, header.value());
+            event.headers_.append(field.name_, value);
         }
         if (kind == http_field_kind::host) {
             event.host_index_ = static_cast<std::uint16_t>(event.headers_.size() - 1);

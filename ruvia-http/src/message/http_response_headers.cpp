@@ -305,6 +305,7 @@ bool valid_http_response_metadata(const http_response_headers& headers, http_sta
     }
     // 206 and 416 have their own stricter Content-Range checks.
     const auto checked = response_header_allow | response_header_trailer | response_header_accept_ranges | response_header_etag | response_header_vary | response_header_cache_control |
+        response_cors_lists | response_header_access_control_allow_origin | response_header_access_control_allow_credentials | response_header_access_control_max_age |
         response_header_accept | response_header_accept_encoding | response_header_date | response_header_last_modified | response_header_expires | response_header_retry_after | response_header_age | response_header_server |
         (status == http_status::partial_content || status == http_status::range_not_satisfiable ? 0U : response_header_content_range);
     const auto bits = http_response_header_state_access::known_bits(headers);

@@ -32,22 +32,24 @@ TEST(Ruvia, http2_push_head_empty_non_http_path_and_owned_metadata) {
         http2_pair peers({.enable_push_ = true});
         const auto parent_id = peers.send_request({.method_ = "POST", .scheme_ = "http", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::streaming()});
         ASSERT_TRUE(drain_log(peers.server_).requests_[0].snapshot().body_open_);
-        const auto fields = std::to_array<ruvia::http_header_view>({{"Accept", "text/css"}, {"Cookie", "a=1"}, {"Accept", "text/plain;q=0.5"}, {"cookie", ""}, {"Host", "EXAMPLE.TEST"}, {"CoOkIe", "b=2"}});
+        const auto fields = std::to_array<ruvia::http_header_view>({{"Accept", "text/css"}, {"Cookie", "a=1"}, {"Accept", "text/plain;q=0.5"}, {"cookie", ""}, {"Host", "EXAMPLE.TEST"}, {"CoOkIe", "b=2"}, {"TE", "trailers, TRAILERS"}});
         const auto pushed = peers.server_.submit_push_request(parent_id, {.method_ = "HEAD", .scheme_ = "http", .authority_ = "example.test:80", .target_ = "/asset?version=1", .headers_ = fields});
         ASSERT_TRUE(pushed.has_value());
         const auto id = pushed->stream_id();
         const auto pushed_req = pushed->build_request();
         EXPECT_EQ(pushed_req.header("cookie"), "a=1; b=2");
-        ASSERT_EQ(pushed_req.headers().size(), 4U);
+        EXPECT_EQ(pushed_req.header("te"), "trailers");
+        ASSERT_EQ(pushed_req.headers().size(), 5U);
         EXPECT_EQ(pushed_req.headers()[0].name(), "host");
         peers.to_client();
         const auto plog = drain_log(peers.client_);
         ASSERT_EQ(plog.sequence_, "P");
         const auto& p = plog.pushes_[0];
         EXPECT_TRUE(p.associated_stream_id_ == parent_id && p.promised_stream_id_ == id && p.request_.method_ == "HEAD");
-        ASSERT_EQ(p.request_.headers_.size(), 4U);
+        ASSERT_EQ(p.request_.headers_.size(), 5U);
         EXPECT_EQ(p.request_.headers_[0].name(), "host");
-        EXPECT_EQ(p.request_.headers_[3].value(), "a=1; b=2");
+        EXPECT_EQ(p.request_.headers_[3].value(), "trailers");
+        EXPECT_EQ(p.request_.headers_[4].value(), "a=1; b=2");
 
         ruvia::http_response repr;
         repr.body("body that a GET would send");

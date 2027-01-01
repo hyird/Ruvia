@@ -344,6 +344,14 @@ namespace {
 namespace {
 
 http1_client_status_line_parse_result_type parse_http1_client_status_line(std::string_view status_line) noexcept {
+    // RFC 9112 §4 permits preceding whitespace and word separators.
+    // Tolerate SP padding, not control bytes, at both boundaries.
+    const auto skip_spaces = [&status_line]() noexcept {
+        while (status_line.starts_with(' ')) {
+            status_line.remove_prefix(1);
+        }
+    };
+    skip_spaces();
     const auto separator = status_line.find(' ');
     if (separator == std::string_view::npos) {
         return tl::unexpected(http1_client_response_parse_error::invalid_status_line);
@@ -357,19 +365,14 @@ http1_client_status_line_parse_result_type parse_http1_client_status_line(std::s
         return tl::unexpected(http1_client_response_parse_error::unsupported_http_version);
     }
 
-    // Some peers omit RFC 9112 §4's final SP when the reason is absent.
-    // Keep the three-digit boundary exact even for those responses.
     status_line.remove_prefix(separator + 1);
-    // RFC 9112 §4 permits whitespace-delimited words. Tolerate extra
-    // spaces before the code without accepting control-byte separators.
-    while (status_line.starts_with(' ')) {
-        status_line.remove_prefix(1);
-    }
+    skip_spaces();
     const auto parsed_status = http_received_status::try_parse(status_line.substr(0, 3));
     if (!parsed_status) {
         return tl::unexpected(http1_client_response_parse_error::invalid_status_code);
     }
 
+    // Some peers omit the final SP when the reason is absent.
     status_line.remove_prefix(3);
     if (!status_line.empty()) {
         if (status_line.front() != ' ') {

@@ -841,6 +841,21 @@ TEST(Ruvia, ws_invalid_peer_close_stops_before_following_ping) {
     expect_transport_end(receiver);
 }
 
+TEST(Ruvia, ws_frame_reader_preserves_rejected_masked_close) {
+    // Mask 00 05 80 00 hides both a valid 1000 and an invalid UTF-8 reason.
+    constexpr auto wire = "\x88\x83\x00\x05\x80\x00\x03\xed\x7f"sv;
+    http_io_buffer input;
+    input.append(wire);
+    std::size_t pending = 0;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const auto read = websocket_try_read_frame(input, pending, protocol_byte_limit::unlimited(), {.masking_ = websocket_frame_masking::masked});
+        const auto* failure = read.get_if<websocket_frame_read_failure>();
+        ASSERT_NE(failure, nullptr);
+        EXPECT_EQ(failure->error(), websocket_protocol_failure::invalid_payload_data);
+        EXPECT_EQ(std::string_view(input.data(), input.size()), wire);
+    }
+}
+
 TEST(Ruvia, ws_frame_reader_rejects_server_1010_before_the_close_reason) {
     for (const auto wire : {"\x88\x03\x03\xf2"sv, "\x88\x03\x03\xf2\xff"sv}) {
         http_io_buffer input;

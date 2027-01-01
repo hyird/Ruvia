@@ -34,80 +34,42 @@ struct http_chunk_size_line final {
 };
 
 bool is_valid_http_chunk_extension(std::string_view value) noexcept {
-    if (value.empty()) {
-        return true;
-    }
-
-    std::size_t cursor_value = 0;
-    const auto skip_bws = [&value, &cursor_value]() noexcept {
-        while (cursor_value < value.size() && is_http_ows_char(value[cursor_value])) {
-            ++cursor_value;
+    const auto skip_bws = [&value]() noexcept {
+        while (!value.empty() && is_http_ows_char(value.front())) {
+            value.remove_prefix(1);
         }
     };
-    const auto parse_token = [&value, &cursor_value]() noexcept {
-        const auto begin = cursor_value;
-        while (cursor_value < value.size() && is_http_token_char(static_cast<unsigned char>(value[cursor_value]))) {
-            ++cursor_value;
-        }
-        return cursor_value != begin;
-    };
 
-    while (cursor_value < value.size()) {
+    // RFC 9112 §7.1.1: BWS belongs to a delimiter, never to the line end.
+    while (!value.empty()) {
         skip_bws();
-        if (cursor_value == value.size()) {
-            // Reached end-of-line after consuming whitespace with no ";": the
-            // chunk-ext grammar (RFC 9112 7.1) permits BWS only before ";"/"=",
-            // never as trailing space before CRLF. Accepting "5 " is a
-            // request-smuggling differential of the same class as the leading-OWS
-            // case that parse_http_chunk_size_line already rejects.
+        if (!value.starts_with(';')) {
             return false;
         }
-        if (value[cursor_value] != ';') {
+        value.remove_prefix(1);
+        skip_bws();
+        const auto name_size = http_token_prefix_size(value);
+        if (name_size == 0) {
             return false;
         }
-        ++cursor_value;
-        skip_bws();
-        if (!parse_token()) {
-            return false;
+        value.remove_prefix(name_size);
+        if (value.empty()) {
+            return true;
         }
-        const auto after_name = cursor_value;
         skip_bws();
-        if (cursor_value == value.size()) {
-            // Bare ext-name at end-of-line: valid only with no trailing BWS
-            // between the name and the CRLF (RFC 9112 7.1).
-            return cursor_value == after_name;
-        }
-        if (value[cursor_value] == ';') {
+        if (value.starts_with(';')) {
             continue;
         }
-        if (value[cursor_value] != '=') {
+        if (!value.starts_with('=')) {
             return false;
         }
-        ++cursor_value;
+        value.remove_prefix(1);
         skip_bws();
-        if (cursor_value == value.size()) {
+        const auto size = value.starts_with('"') ? http_quoted_string_size(value) : http_token_prefix_size(value);
+        if (size == 0) {
             return false;
         }
-        if (value[cursor_value] == '"') {
-            const auto quoted_size = http_quoted_string_size(value.substr(cursor_value));
-            if (quoted_size == 0) {
-                return false;
-            }
-            cursor_value += quoted_size;
-        } else if (!parse_token()) {
-            return false;
-        }
-        const auto before_trailing_bws = cursor_value;
-        skip_bws();
-        if (cursor_value == value.size()) {
-            // End-of-line after a chunk-ext value is valid only if it lands
-            // exactly on the value; whitespace between the value and CRLF is
-            // rejected for the same reason as trailing space after the size.
-            return cursor_value == before_trailing_bws;
-        }
-        if (value[cursor_value] != ';') {
-            return false;
-        }
+        value.remove_prefix(size);
     }
     return true;
 }

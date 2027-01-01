@@ -37,6 +37,21 @@ TEST(RuviaHttpPublicApi, tls_client_hello_rejects_ambiguous_extensions_and_empty
     EXPECT_FALSE(parse("\x00\x0d\x00\x02\x00\x00"sv));
     EXPECT_FALSE(parse("\x00\x29\x00\x00\x00\x17\x00\x00"sv));
 
+    constexpr auto limit = "\x00\x1c\x00\x02\x00\x40"sv;
+    constexpr auto invalid_fragment = "\x00\x01\x00\x01\x05"sv;
+    EXPECT_TRUE(parse(limit));
+    EXPECT_TRUE(parse("\x00\x1c\x00\x02\xff\xff"sv));
+    EXPECT_FALSE(parse("\x00\x1c\x00\x02\x00\x3f"sv));
+    EXPECT_FALSE(parse("\x00\x1c\x00\x01\x40"sv));
+    EXPECT_FALSE(parse("\x00\x1c\x00\x03\x00\x40\x00"sv));
+    EXPECT_TRUE(parse("\x00\x01\x00\x01\x01"sv));
+    EXPECT_TRUE(parse("\x00\x01\x00\x01\x04"sv));
+    EXPECT_FALSE(parse("\x00\x01\x00\x00"sv));
+    EXPECT_FALSE(parse("\x00\x01\x00\x01\x00"sv));
+    EXPECT_FALSE(parse(invalid_fragment));
+    EXPECT_TRUE(parse(std::string(limit).append(invalid_fragment)));
+    EXPECT_TRUE(parse(std::string(invalid_fragment).append(limit)));
+
     EXPECT_TRUE(parse("\x00\x15\x00\x00\x00\x31\x00\x00"sv));
     EXPECT_FALSE(parse("\x00\x15\x00\x02\x00\x01"sv));
     EXPECT_FALSE(parse("\x00\x31\x00\x01\x00"sv));

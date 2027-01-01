@@ -192,6 +192,7 @@ inline constexpr std::uint32_t response_header_expires = 1U << 29;
 inline constexpr std::uint32_t response_header_retry_after = 1U << 30;
 inline constexpr std::uint32_t response_header_capsule_protocol = 1U << 31;
 inline constexpr std::uint32_t last_response_header_bit = response_header_capsule_protocol;
+inline constexpr auto response_cors_lists = response_header_access_control_allow_methods | response_header_access_control_allow_headers | response_header_access_control_expose_headers;
 
 [[nodiscard]] inline constexpr std::size_t response_known_header_slot(std::uint32_t bit) noexcept {
     constexpr std::uint32_t known_mask = (1U << response_known_header_count) - 1U;

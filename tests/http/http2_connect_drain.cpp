@@ -885,6 +885,21 @@ TEST(Ruvia, http2_generated_optional_authority_cannot_be_conveyed_by_host_alone)
     EXPECT_EQ(request_header(*head, "host"), "example.test");
 }
 
+TEST(Ruvia, http2_request_te_list_round_trips_with_exact_wire_budget) {
+    http2_pair peers;
+    constexpr std::uint32_t limit = std::string_view(":methodGET:schemehttps:authorityexample.test:path/tetrailers").size() + 5U * 32U;
+    constexpr std::array repeated{ruvia::http_header_view{"TE", "TRAILERS , trailers"}};
+    constexpr std::array mixed{ruvia::http_header_view{"TE", "trailers, gzip"}};
+    apply_peer_header_limit(peers.client_, limit - 1);
+    EXPECT_TRUE(rejected_with(peers.client_.submit_request_head({.authority_ = "example.test", .headers_ = repeated}), ruvia::http_submit_status::invalid_message));
+    apply_peer_header_limit(peers.client_, limit);
+    EXPECT_TRUE(rejected_with(peers.client_.submit_request_head({.authority_ = "example.test", .headers_ = mixed}), ruvia::http_submit_status::invalid_message));
+    (void)peers.send_request({.authority_ = "example.test", .headers_ = repeated});
+    const auto head = take_request_head(peers.server_);
+    ASSERT_TRUE(head);
+    EXPECT_EQ(request_header(*head, "te"), "trailers");
+}
+
 TEST(Ruvia, http2_generated_request_without_authority_budgets_and_sends_empty_host) {
     http2_pair peers;
     const ruvia::http_request_head_view request{.method_ = "OPTIONS", .target_ = "*"};

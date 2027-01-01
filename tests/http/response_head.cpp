@@ -871,6 +871,31 @@ TEST(Ruvia, received_response_dictionaries_preserve_repeated_keys_on_forwarding)
     EXPECT_NE(emit_buffered(cached).find("Priority: u=0\r\n"), std::string::npos);
 }
 
+TEST(Ruvia, cors_generation_distinguishes_request_and_response_lists) {
+    for (const auto value : {",X-A", "X-A,,X-B", "X-A, "}) {
+        EXPECT_FALSE(ruvia::is_valid_http_request_application_field("Access-Control-Request-Headers", value));
+    }
+    for (const auto name : {"Access-Control-Allow-Headers", "Access-Control-Expose-Headers", "Access-Control-Allow-Methods"}) {
+        EXPECT_TRUE(ruvia::is_valid_http_response_field(name, ""));
+        EXPECT_TRUE(ruvia::is_valid_http_response_field(name, "GET, CUSTOM"));
+        EXPECT_FALSE(ruvia::is_valid_http_response_field(name, "GET,,POST"));
+        http_response response;
+        response.header(name, "");
+        response.header(name, "GET", http_response_header_mode::append);
+        EXPECT_THROW((void)emit_buffered(response), std::invalid_argument);
+    }
+    for (const auto field : {http_header_view{"Access-Control-Allow-Origin", "https://example.org/"}, {"Access-Control-Allow-Credentials", "True"}, {"Access-Control-Max-Age", "-1"}}) {
+        SCOPED_TRACE(field.name());
+        const std::array fields{field};
+        EXPECT_TRUE(interim_rejects_untouched(fields, '@'));
+        http_response response;
+        ASSERT_TRUE(ruvia::merge_http_304_response_headers(response, fields));
+        EXPECT_NE(emit_buffered(response).find(field.value()), std::string::npos);
+        response.header(field.name(), field.value());
+        EXPECT_THROW((void)emit_buffered(response), std::invalid_argument);
+    }
+}
+
 TEST(Ruvia, generated_response_lists_cannot_mix_empty_and_nonempty_lines) {
     for (const auto field : {http_header_view{"Via", "1.1 relay"}, {"Content-Encoding", "gzip"}, {"Link", "</a>; rel=next"}, {"Authentication-Info", "nextnonce=\"a,b\""}, {"Proxy-Authentication-Info", "qop=auth"}}) {
         SCOPED_TRACE(field.name());

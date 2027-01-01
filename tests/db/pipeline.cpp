@@ -61,6 +61,23 @@ TEST(Ruvia, db_transaction_pipeline_follows_moves_and_rejects_expired_flushes) {
     });
 }
 
+TEST(Ruvia, db_postgresql_numeric_bind_preserves_scale_and_group_weights) {
+    peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.rows_ = {"ok"}}});
+    test::run_db_client(peer.config(), {}, [](db_client& connected) -> task<void> {
+        (void)co_await connected.executor().query("SELECT $1::numeric + $2 + $3 + $4 AS v",
+            decimal("0.00"), decimal("-0.00001230"), decimal("10000.0000"), decimal("1.000000000000000000000000001"));
+    });
+    const auto parses = peer.postgres_parses();
+    ASSERT_EQ(parses.size(), 1U);
+    EXPECT_EQ(parses[0].parameter_types_, (std::vector<std::uint32_t>{1700, 1700, 1700, 1700}));
+    EXPECT_EQ(parses[0].parameter_values_, (std::vector<std::optional<std::string>>{
+                                               std::string("\0\0\0\0\0\0\0\2", 8),
+                                               std::string("\0\1\xff\xfe\x40\0\0\x08\4\xce", 10),
+                                               std::string("\0\1\0\1\0\0\0\4\0\1", 10),
+                                               std::string("\0\x08\0\0\0\0\0\x1b\0\1\0\0\0\0\0\0\0\0\0\0\0\0\0\x0a", 24),
+                                           }));
+}
+
 TEST(Ruvia, db_postgresql_stream_lifecycle_utc_params_and_rejected_streams) {
     // 1. Exhausted stream (populated & empty) preserves column_names, buffered results, connection, and allows concurrent pipeline reuse.
     for (const bool empty : {false, true}) {

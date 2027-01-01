@@ -649,12 +649,9 @@ std::exception_ptr bind_mariadb_stmt_params(mariadb_statement_cache& cache, MYSQ
                 break;
             }
             case db_value_type::decimal: {
-                const auto d = param.decimal_value();
-                std::array<char, decimal::max_text_size> scratch{};
-                const auto sv = d.format_to(scratch);
-                std::memcpy(value.buffer_.data(), sv.data(), sv.size());
+                const auto sv = param.decimal_value().format_to(std::span(value.buffer_).first<decimal::max_text_size>());
                 bind.buffer_type = MYSQL_TYPE_STRING;
-                bind.buffer = value.buffer_.data();
+                bind.buffer = const_cast<char*>(sv.data());
                 bind.buffer_length = static_cast<unsigned long>(sv.size());
                 break;
             }

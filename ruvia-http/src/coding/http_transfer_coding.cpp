@@ -22,14 +22,15 @@ bool is_valid_http_transfer_parameter(std::string_view part) noexcept {
 
 bool http_parse_transfer_coding_syntax(borrowed_text item, std::string_view& coding, bool& has_parameters) noexcept {
     const auto text = item.view();
-    const auto first_semicolon = http_find_unquoted_delimiter(text, 0, ';');
+    // No quoted string can occur in the leading coding token.
+    const auto first_semicolon = text.find(';');
     coding = http_trim_ows(text.substr(0, first_semicolon));
     if (!is_valid_http_header_name(coding)) {
         return false;
     }
 
-    has_parameters = first_semicolon < text.size();
-    return http_all_parameters(text, is_valid_http_transfer_parameter);
+    has_parameters = first_semicolon != std::string_view::npos;
+    return !has_parameters || http_all_parameters(text.substr(first_semicolon), is_valid_http_transfer_parameter);
 }
 
 http_transfer_encoding_parse_status http_transfer_encoding_state::parse_field(std::string_view field_value) {

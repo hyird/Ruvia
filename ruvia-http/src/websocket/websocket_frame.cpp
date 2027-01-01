@@ -199,11 +199,16 @@ websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer, std
     }
     const auto payload_size = static_cast<std::size_t>(length);
     const auto payload_slice = raw.subspan(payload_offset, payload_size);
-    if (masked) {
-        mask_websocket_payload(payload_slice, std::span<const std::byte, 4>(raw.data() + header_size, 4));
-    }
+    const auto toggle_mask = [&] {
+        if (masked) {
+            mask_websocket_payload(payload_slice, std::span<const std::byte, 4>(raw.data() + header_size, 4));
+        }
+    };
+    toggle_mask();
     if (frame_start->kind() == websocket_frame_kind::close) {
         if (const auto failure = close_reason_failure(payload_slice)) {
+            // No bytes consumed: leave the rejected frame in its wire representation.
+            toggle_mask();
             return {0, websocket_frame_read_failure(*failure)};
         }
     }

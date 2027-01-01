@@ -329,6 +329,18 @@ TEST(Ruvia, multipart_disposition_reassembles_numbered_mime_parameters) {
     }
 }
 
+TEST(Ruvia, multipart_ignored_parameters_allow_empty_encoded_continuations) {
+    constexpr std::string_view wire =
+        "--b\r\nContent-Disposition: form-data; x*1*=; name=file; x*0=a\r\n"
+        "Content-Type: text/plain; title*0*=utf-8''a; title*1*=\r\n\r\nx\r\n--b--\r\n";
+    const auto options = make_options("b");
+    expect_both_parsers(wire, options, std::array{expected_part{"file", "x", std::nullopt, "text/plain; title*0*=utf-8''a; title*1*="}});
+    for (const auto parameter : {"x=", "x*=", "x*0*=", "x*01*=", "x*1=", "x*a*=", "*1*="}) {
+        SCOPED_TRACE(parameter);
+        expect_both_fail("--b\r\nContent-Disposition: form-data; name=file; " + std::string(parameter) + "\r\n\r\nx\r\n--b--\r\n", options, http_status::bad_request, {}, "multipart_invalid_content_disposition", true);
+    }
+}
+
 TEST(Ruvia, multipart_calendar_allows_repeated_components_and_optional_information) {
     const auto options = make_options("b");
     const auto wire = [](std::string_view type) {

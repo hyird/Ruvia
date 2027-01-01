@@ -94,7 +94,7 @@ public:
     void detach_direct_sink() noexcept;
 
     // After the reader failed, reports a rejection raised by this builder:
-    // the budget's redis_error or the exception a node construction threw.
+    // a protocol error or the exception a node construction threw.
     // Returns when the failure was the reader's own protocol error.
     void throw_if_rejected();
     // Deliver a decoder failure only after the whole reply has been drained.
@@ -107,6 +107,7 @@ private:
     enum class rejection_type : std::uint8_t { none,
         elements,
         depth,
+        missing_digits,
         failed };
 
     template <typename factory_type>

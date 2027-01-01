@@ -482,6 +482,19 @@ TEST(Ruvia, redis_hello_selects_reply_format_against_live_redis) {
     }
 }
 
+TEST(Ruvia, redis_resp3_big_numbers_require_digits) {
+    const std::string hello = "%1\r\n$5\r\nproto\r\n:3\r\n";
+    (void)with_scripted_redis({hello, "(-9223372036854775809\r\n", "(\r\n"}, [](ruvia::redis_client& c) -> ruvia::task<void> {
+        const auto r = c.executor();
+        const auto value = co_await r.command("GET", "large");
+        EXPECT_TRUE(value.is_big_number() && value.as<std::string>() == "-9223372036854775809");
+        co_await expect_redis_error(r.command("GET", "empty"), ruvia::backend_error_code::protocol_error);
+    }, ruvia::redis_protocol_version::resp3);
+    (void)with_scripted_redis({hello, "*1\r\n(-\r\n"}, [](ruvia::redis_client& c) -> ruvia::task<void> {
+        co_await expect_redis_error(c.executor().command<std::vector<std::string>>("LRANGE", "numbers", "0", "-1"), ruvia::backend_error_code::protocol_error);
+    }, ruvia::redis_protocol_version::resp3);
+}
+
 TEST(Ruvia, redis_resp3_handshake_conversions_and_direct_unpack) {
     using namespace std::chrono_literals;
     using enum ruvia::conversion_error::code_type;

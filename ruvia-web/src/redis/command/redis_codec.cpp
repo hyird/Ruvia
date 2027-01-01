@@ -313,6 +313,8 @@ void redis_reply_builder::throw_if_rejected() {
             throw redis_error(backend_error_code::protocol_error, "redis reply exceeds configured element limit");
         case rejection_type::depth:
             throw redis_error(backend_error_code::protocol_error, "redis array nesting is too deep");
+        case rejection_type::missing_digits:
+            throw redis_error(backend_error_code::protocol_error, "redis big number has no digits");
         case rejection_type::failed:
             std::rethrow_exception(failure);
     }
@@ -395,6 +397,11 @@ void* redis_reply_builder::dispatch_direct(const redisReadTask* task_value, cons
 void* redis_reply_builder::create_string(const redisReadTask* task_value, char* data, std::size_t size) noexcept {
     auto& builder = builder_of(task_value);
     std::string_view text(data, size);
+    // hiredis checks each digit but can accept an empty or sign-only line.
+    if (task_value->type == REDIS_REPLY_BIGNUM && (text.empty() || text == "-" || text == "+")) {
+        builder.rejection_ = rejection_type::missing_digits;
+        return nullptr;
+    }
     std::array<char, 3> verb_format{'t', 'x', 't'};
     if (task_value->type == REDIS_REPLY_VERB && size >= 4) {
         verb_format = {data[0], data[1], data[2]};

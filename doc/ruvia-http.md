@@ -2619,6 +2619,7 @@ enum class http_request_head_kind : std::uint8_t {
 - `User-Agent` 以产品名开头，可紧跟 `/版本`，名称与版本均为非空 token。后续产品或注释前至少有一个 SP 或 HTAB；括号注释可嵌套并支持反斜线转义（RFC 9110 §§5.6.5、10.1.5）。
 - `Authorization`、`Proxy-Authorization` 必须是单个认证方案名，可用一个或多个 SP 后接 `token68` 或逗号分隔的 `名称=值` 列表。值为 token 或带引号字符串，等号两侧不得有空白。这里只检查通用语法，不解释具体方案；转发时保留原值（[RFC 9110 §§11.2、11.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-11.4)）。
 - `Origin` 为 `null` 或以单个空格分隔的 ASCII 来源列表，主机须符合 URI 语法，不得连续重复同一来源。仅通过 WHATWG 序列化检查还不够，例如 `https://a{b}.test` 不能发出（RFC 6454 §§6.2、7.1、7.3，RFC 3986 §3.2.2）。
+- 生成 `Access-Control-Request-Headers` 时至少写一个字段名，不得夹带空成员。预检接收时忽略空成员，但仍须校验实际请求的字段名。
 - 请求和响应新生成的 `Priority`、`Content-Digest`、`Repr-Digest`、`Want-Content-Digest`、`Want-Repr-Digest` 均为非空结构化字典。字典成员和参数中的布尔真只写键名，如 `Priority: u=2, i`，不写 `i=?1`；顶层布尔项仍写 `Capsule-Protocol: ?1`。空字典省略整个字段（[RFC 9651 §§3.1.2、3.2](https://www.rfc-editor.org/rfc/rfc9651.html#section-3.2)）。
 - 同一字段节中，同名字典的成员键跨行也不能重复。每个项和内层列表各自拥有独立的参数名集合，例如 `x=(a;p b;p);p` 合法，`x=(a;p;p)` 不合法。此生成规则也适用于 `CDN-Cache-Control` 字典和 `Accept-Query`、`Capsule-Protocol` 的参数，不改变接收端遇到重复键时以后值为准的规则（[RFC 9651 §§4.1、4.2](https://www.rfc-editor.org/rfc/rfc9651.html#section-4.2)）。
 - 新生成的结构化列表和字典以逗号加一个空格分隔成员；参数紧跟分号，内层列表仅在项之间写一个空格，如 `x=(a b);flag, y=()`。接收时仍允许逗号两侧的可选空白、分号后的空格和内层列表中的额外空格（[RFC 9651 §§4.1–4.2](https://www.rfc-editor.org/rfc/rfc9651.html#section-4.1)）。
@@ -2641,7 +2642,7 @@ enum class http_request_head_kind : std::uint8_t {
 - 代理仍负责按 [RFC 9110 §7.6.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.1) 移除 / 重建逐跳字段；`Connection`、`TE`、`Trailer` 及协议专属限制不放宽：HTTP/1 `Upgrade` 仍须有正确的 `Connection: Upgrade`，HTTP/2 继续禁止 `Connection`、`Upgrade` 等逐跳字段（RFC 9113 §8.2.2），CONNECT-UDP 的 `Capsule-Protocol` 与禁止表示 / 分帧字段规则仍生效。新生成的专用 WebSocket 握手与 PUSH_PROMISE 仍按 `generated` 检查。
 - 不要把收到的字段当作新配置字段逐项送入 [`is_valid_http_request_application_field`](#api-http-request-h)。
 
-写出请求时，单独一行 `Trailer` 或 HTTP/1 `TE` 可表示空列表；同名字段有多行时各行都不得为空，否则合并会产生空成员（RFC 9110 §§5.2、5.6.1.1）。HTTP/2 和 HTTP/3 发送的 `TE` 只允许非空 `trailers` 列表。HTTP/3 将一行中重复的 `trailers` 规范化为单个 `trailers`，字段节预算按实际编码的值计算。接收端受 nghttp3 限制，可能拒绝对端直接发来的重复成员列表。
+写出请求时，单独一行 `Trailer` 或 HTTP/1 `TE` 可表示空列表；同名字段有多行时各行都不得为空，否则合并会产生空成员（RFC 9110 §§5.2、5.6.1.1）。HTTP/2 和 HTTP/3 发送的 `TE` 只允许非空 `trailers` 列表，均将一行中重复的 `trailers` 规范化为单个 `trailers`，字段节预算按实际编码的值计算。HTTP/3 接收端受 nghttp3 限制，可能拒绝对端直接发来的重复成员列表。
 
 `http_request_head_kind`：仅由方法与 `protocol_` 推导出的请求头种类。
 
@@ -3550,6 +3551,7 @@ public:
 | `Authentication-Info`、`Proxy-Authentication-Info` | 仅用于响应。新生成时是认证参数列表，不带方案名；值为 token 或带引号字符串，`=` 两侧不留空白，如 `nextnonce="one,two", qop=auth`。空列表须单独成行；原样转发不重写 `Authentication-Info`（RFC 9110 §§11.6.3、11.7.3）。 |
 | `Alt-Svc` | 生成[替代服务通告](#api-http-alt-svc-h)时，`clear` 必须独占整个字段，不能与其他值或同名行并存。`Connection` 不得提名 `Alt-Svc` 或 `Alt-Used`。 |
 | `Link` | 每项形如 `</a,b>; rel="next alternate"; hreflang=en`。尖括号和引号内的逗号不是列表分隔符。`rel` 必须且只能出现一次，可用空格分隔多个关系名或带方案的扩展 URI。`hreflang` 可重复，`media`、`title`、`title*`、`type` 各至多一次；`title*` 用 UTF-8 扩展值。允许无值的扩展参数。媒体查询的含义和扩展参数语义由应用解释。不得用 `Connection` 提名 `Link`（[RFC 8288 §3](https://www.rfc-editor.org/rfc/rfc8288.html#section-3)）。 |
+| [CORS 响应字段](https://fetch.spec.whatwg.org/#http-new-header-syntax) | 发送时 `Access-Control-Allow-Origin` 只能是单个序列化来源、`null` 或 `*`，`Access-Control-Allow-Credentials` 只接受小写 `true`，`Access-Control-Max-Age` 为非负十进制秒数。`Access-Control-Allow-Methods`、`Access-Control-Allow-Headers` 和 `Access-Control-Expose-Headers` 可单独为空，不得生成空成员。转发不重写收到的值。 |
 | `CDN-Cache-Control` | 只在响应首部生成，不能由 `Connection` 提名。使用非空结构化字典，秒数为非负整数，无参数指令只写键名，`private` / `no-cache` 可用字符串列出字段名，如 `max-age=60, private="Set-Cookie"`（[RFC 9213 §§2.1、3](https://www.rfc-editor.org/rfc/rfc9213.html#section-2.1)）。 |
 | `Priority`、摘要与摘要偏好 | 新生成的值遵循[与请求相同的字典类型约束](#api-http-request-head-view-h)。转发已接收的元数据不按生成规则重写。 |
 | `Accept-Patch`、`Accept-Query` | 只在响应首部生成，不能由 `Connection` 提名。`Accept-Patch` 列出至少一种具体媒体类型，声明支持的 multipart 类型时不必指定某次传输的 `boundary`（[RFC 5789 §3.1](https://www.rfc-editor.org/rfc/rfc5789.html#section-3.1)）。`Accept-Query` 是结构化列表，成员是无参数的媒体范围（允许 `*/*`、`type/*`），成员与参数值均用 Token 或 String，如 `"application/jsonpath", application/sql;charset="UTF-8"`。空列表应省略整个字段；不使用 `Accept` 的数字权重语法（[RFC 10008 §3](https://www.rfc-editor.org/rfc/rfc10008.html#section-3)、[RFC 9651 §4](https://www.rfc-editor.org/rfc/rfc9651.html#section-4)）。 |
@@ -4412,7 +4414,7 @@ using multipart_body_parse_result = tl::expected<std::vector<multipart_part>, mu
 | `invalid_delimiter` | 首个分隔符就是收尾符（没有任何 part）、part 首部行以边界前缀开头，或正文中的边界前缀后没有合法的 part 分隔符或收尾分隔符。单个空值 part 合法。 |
 | `preamble_too_large` | 前导内容超过 64 KiB，不计属于首个分隔符的 CRLF（RFC 2046 §5.1.1）。 |
 | `part_headers_too_large` | 单个 part 首部块（含结尾 CRLF CRLF）超过 64 KiB。 |
-| `invalid_part_headers` | 首部行缺少 `:`、字段名或字段值非法，`Content-Type` 重复或不是合法媒体类型，或 `Content-Transfer-Encoding` 重复、不是单个编码 token 或与媒体类型不兼容。嵌套 `multipart/*` 须声明合法的 `boundary`，解码后不得与外层边界相同或以它为前缀。`message/partial` 须含 `id` 和 `number`；分片编号从 1 开始，不能超过给出的 `total`。单个 part 不足以判定是否为必须携带 `total` 的末片。`message/external-body` 须含 `access-type`（[RFC 2046 §§5.1.1、5.2.2、5.2.3.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.2)）。这些参数可按 [RFC 2231 §§3–4](https://www.rfc-editor.org/rfc/rfc2231.html#section-3) 分段和百分号编码，段号从 0 开始、连续且不重复。未知传输编码按 `application/octet-stream` 处理，不解释这些参数（[RFC 2045 §6.4](https://www.rfc-editor.org/rfc/rfc2045.html#section-6.4)）。 |
+| `invalid_part_headers` | 首部行缺少 `:`、字段名或字段值非法，`Content-Type` 重复或不是合法媒体类型，或 `Content-Transfer-Encoding` 重复、不是单个编码 token 或与媒体类型不兼容。嵌套 `multipart/*` 须声明合法的 `boundary`，解码后不得与外层边界相同或以它为前缀。`message/partial` 须含 `id` 和 `number`；分片编号从 1 开始，不能超过给出的 `total`。单个 part 不足以判定是否为必须携带 `total` 的末片。`message/external-body` 须含 `access-type`（[RFC 2046 §§5.1.1、5.2.2、5.2.3.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.2)）。这些参数可按 [RFC 2231 §§3–4](https://www.rfc-editor.org/rfc/rfc2231.html#section-3) 分段和百分号编码，段号从 0 开始、连续且不重复。忽略的扩展参数允许空的编码续段，如 `note*1*=`，但首段不可省略字符集和语言分隔符。未知传输编码按 `application/octet-stream` 处理，不解释这些参数（[RFC 2045 §6.4](https://www.rfc-editor.org/rfc/rfc2045.html#section-6.4)）。 |
 | `invalid_content_disposition` | `Content-Disposition` 缺失、重复、不是 `form-data`，或其参数语法非法/参数名重复。空首部块在首个空行即报缺失，不继续把正文当作首部读取（RFC 7578 §4.2）。 |
 | `missing_field_name` | `Content-Disposition` 合法但缺少 `name` 参数。 |
 | `delimiter_line_too_large` | 分隔符行（含尾随填充）超过 64 KiB。 |
@@ -8319,7 +8321,7 @@ enum class http1_client_response_parse_error : std::uint8_t {
 | 成员 | 值 | 含义 |
 |---|---|---|
 | `header_too_large` | 0 | 响应头超出 `max_http_header_bytes`（64 KiB）或 `max_http_header_fields`（256）。 |
-| `invalid_status_line` | 1 | 版本不符合区分大小写的 `HTTP/数字.数字`，版本后缺少 SP，或状态行以裸 LF 结尾。接收端允许版本和状态码之间有多个 SP，不接受制表符代替 SP；发送端只写一个 SP。 |
+| `invalid_status_line` | 1 | 版本不符合区分大小写的 `HTTP/数字.数字`，版本后缺少 SP，或状态行以裸 LF 结尾。接收端允许版本前有空格、版本和状态码之间有多个 SP，不接受制表符代替 SP；发送端不写前导空格，版本后只写一个 SP。 |
 | `unsupported_http_version` | 2 | 版本格式正确但主版本不为 1；`HTTP/1.1` 至 `HTTP/1.9` 均按 HTTP/1.1 处理。 |
 | `invalid_status_code` | 3 | 状态码不是恰好三位 ASCII 数字，或后续文本未以 SP 分隔。仅当三位数字后立即结束该行时，客户端兼容省略末尾 SP 的响应；发送端始终保留 SP。 |
 | `invalid_reason_phrase` | 4 | 原因短语含非法字节（原因短语可以以 SP/HTAB 开头或结尾，不做 OWS 修剪）。 |
@@ -11485,6 +11487,8 @@ inline void consume_websocket_read_frame(http_io_buffer& buffer, std::size_t& pe
 | `websocket_frame_view`、`websocket_frame_need_input`、`websocket_frame_read_failure`、`websocket_frame_read_result` | 复用 [`decode_step`](#api-decode-step-h) 单步结果模型：`websocket_frame_need_input::missing_bytes()` 在帧头已完整且未超限时给出尚缺字节数（帧头自身不完整时为 `0`）；`websocket_frame_view` 暴露借用 `buffer` 的已解掩码帧（`kind()`、`text()`、`bytes()`、`final()`、`compressed()`）；`websocket_frame_read_failure` 携带 `websocket_protocol_failure` |
 | `consume_websocket_read_frame(buffer, pending_consume)` | 消费上一帧占用的 `pending_consume` 前缀字节并清零 `pending_consume`；`buffer` 排空后按 `websocket_retained_buffer_bytes`（16 KiB）收缩容量 |
 | `websocket_try_read_frame(buffer, pending_consume, message_limit, options)` | 先调用 `consume_websocket_read_frame` 释放上一帧，再单遍校验帧头、控制帧 125 字节上限、数据帧 `message_limit`、Close 载荷并原地解掩码。非法 opcode、保留位、控制帧分片及续帧顺序在首字节即可报告 `protocol_error`；控制帧使用 126/127 长度标记或 Close 长度为 1 时在第二字节判错。Close 载荷的前两字节到齐即可报告非法状态码，不等待可选的原因文本。载荷长度须用最短编码（RFC 6455 §5.2）；64 位长度的高六字节全零时不再等待低两字节。成功时将整帧线上字节数写入 `pending_consume`（等于 `consumed_bytes()`），返回的 `websocket_frame_view` 借用 `buffer` 直到下一次调用或 `consume_websocket_read_frame()` |
+
+带掩码的 Close 帧若因原因文本不是合法 UTF-8 而被拒绝，未消费的帧仍保留线上字节。调用方应终止连接，不能跳过错误继续通信。
 
 ### 13.7 `"ruvia/websocket_handshake_common.h"`
 

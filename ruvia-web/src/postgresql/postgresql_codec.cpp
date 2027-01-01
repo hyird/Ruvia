@@ -143,84 +143,46 @@ void write_be_u64(char* dst, std::uint64_t v) noexcept {
         return 8;
     }
 
-    std::array<char, decimal::max_text_size> text_buf{};
-    std::string_view text = value.format_to(text_buf);
-    const std::uint16_t sign = (!text.empty() && text.front() == '-') ? 0x4000U : 0x0000U;
-    if (!text.empty() && text.front() == '-') {
+    std::array<char, decimal::max_text_size> text_buf;
+    auto text = value.format_to(text_buf);
+    const bool negative = text.starts_with('-');
+    if (negative) {
         text.remove_prefix(1);
     }
 
-    const auto dot = text.find('.');
-    std::string_view int_part = (dot == std::string_view::npos) ? text : text.substr(0, dot);
-    std::string_view frac_part = (dot == std::string_view::npos) ? std::string_view{} : text.substr(dot + 1);
-    while (!int_part.empty() && int_part.front() == '0') {
-        int_part.remove_prefix(1);
-    }
-    while (!frac_part.empty() && frac_part.back() == '0') {
-        frac_part.remove_suffix(1);
-    }
-
-    std::array<std::uint16_t, 16> digits{};
+    // Align base-10000 groups at the decimal point. Only the first integer
+    // group can be short; pad the last fractional group on the right.
+    const auto integer_digits = text.size() - value.scale() - (value.scale() != 0 ? 1U : 0U);
+    int weight = static_cast<int>((integer_digits + 3U) / 4U) - 1;
+    std::size_t width = (integer_digits - 1U) % 4U + 1U;
+    std::size_t groups = 0;
     std::size_t ndigits = 0;
-    std::int16_t weight = 0;
-
-    if (!int_part.empty()) {
-        const std::size_t int_groups = (int_part.size() + 3U) / 4U;
-        weight = static_cast<std::int16_t>(int_groups - 1U);
-        std::size_t first_len = int_part.size() % 4U;
-        if (first_len == 0) {
-            first_len = 4U;
+    while (!text.empty()) {
+        if (text.front() == '.') {
+            text.remove_prefix(1);
         }
-        std::size_t pos = 0;
-        for (std::size_t g = 0; g < int_groups; ++g) {
-            const std::size_t len = (g == 0) ? first_len : 4U;
-            std::uint16_t chunk = 0;
-            for (std::size_t k = 0; k < len; ++k) {
-                chunk = static_cast<std::uint16_t>(chunk * 10U + static_cast<unsigned>(int_part[pos++] - '0'));
-            }
-            digits[ndigits++] = chunk;
+        std::uint16_t chunk = 0;
+        for (std::size_t i = 0; i < width; ++i) {
+            const char ch = i < text.size() ? text[i] : '0';
+            chunk = static_cast<std::uint16_t>(chunk * 10U + static_cast<unsigned>(ch - '0'));
         }
-    }
-
-    if (!frac_part.empty()) {
-        const std::size_t frac_groups = (frac_part.size() + 3U) / 4U;
-        std::size_t pos = 0;
-        for (std::size_t g = 0; g < frac_groups; ++g) {
-            std::uint16_t chunk = 0;
-            for (std::size_t k = 0; k < 4U; ++k) {
-                const char ch = (pos < frac_part.size()) ? frac_part[pos++] : '0';
-                chunk = static_cast<std::uint16_t>(chunk * 10U + static_cast<unsigned>(ch - '0'));
-            }
-            if (ndigits == 0 && chunk == 0) {
-                --weight;
-            } else {
-                digits[ndigits++] = chunk;
-            }
+        text.remove_prefix((std::min)(width, text.size()));
+        width = 4;
+        if (groups == 0 && chunk == 0) {
+            --weight;
+            continue;
         }
-        if (ndigits > 0 && int_part.empty()) {
-            weight = static_cast<std::int16_t>(weight - 1);
+        write_be_u16(dst + 8U + groups * 2U, chunk);
+        ++groups;
+        if (chunk != 0) {
+            ndigits = groups;
         }
     }
 
-    while (ndigits > 0 && digits[ndigits - 1] == 0) {
-        --ndigits;
-    }
-
-    if (ndigits == 0) {
-        write_be_u16(dst + 0, 0U);
-        write_be_u16(dst + 2, 0U);
-        write_be_u16(dst + 4, 0x0000U);
-        write_be_u16(dst + 6, static_cast<std::uint16_t>(value.scale()));
-        return 8;
-    }
-
-    write_be_u16(dst + 0, static_cast<std::uint16_t>(ndigits));
+    write_be_u16(dst, static_cast<std::uint16_t>(ndigits));
     write_be_u16(dst + 2, static_cast<std::uint16_t>(weight));
-    write_be_u16(dst + 4, sign);
+    write_be_u16(dst + 4, negative ? 0x4000U : 0U);
     write_be_u16(dst + 6, static_cast<std::uint16_t>(value.scale()));
-    for (std::size_t i = 0; i < ndigits; ++i) {
-        write_be_u16(dst + 8 + i * 2U, digits[i]);
-    }
     return static_cast<int>(8U + ndigits * 2U);
 }
 
@@ -346,6 +308,9 @@ void append_pg_binary_numeric_field(db_rows_storage& storage, const std::byte* d
     const int first_weight = read_be_i16(data + 2);
     const auto sign = read_be_u16(data + 4);
     const int scale = read_be_u16(data + 6);
+    if (scale > 0x3FFF) {
+        throw postgresql_protocol_failure("PostgreSQL binary numeric has invalid scale");
+    }
     if (len != 8U + static_cast<std::size_t>(ndigits) * 2U) {
         throw postgresql_protocol_failure("PostgreSQL binary numeric digit count mismatch");
     }
@@ -788,7 +753,8 @@ void append_pg_single_row(db_rows_storage& storage, const PGresult& result, std:
 constexpr char pg_binary_false_byte = '\x00';
 constexpr char pg_binary_true_byte = '\x01';
 constexpr std::size_t pg_integer_text_scratch_bytes = 24;
-constexpr std::size_t pg_decimal_binary_scratch_bytes = 40;
+// Eight header bytes plus independently rounded integer and fractional groups.
+constexpr std::size_t pg_decimal_binary_scratch_bytes = 8U + 2U * ((decimal::max_digits + 6U) / 4U);
 
 [[nodiscard]] std::int32_t encode_pg_binary_date_days(civil_date ymd) noexcept {
     static_assert(min_chrono_unix_days - pg_epoch_days_offset > (std::numeric_limits<std::int32_t>::min)());

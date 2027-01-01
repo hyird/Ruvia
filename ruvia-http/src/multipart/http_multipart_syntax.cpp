@@ -79,11 +79,20 @@ struct mime_parameter_value final {
     std::size_t decoded_size_;
 };
 
-[[nodiscard]] std::optional<mime_parameter_value> consume_mime_parameter_value(std::string_view& input) noexcept {
+[[nodiscard]] std::optional<mime_parameter_value> consume_mime_parameter_value(std::string_view key, std::string_view& input) noexcept {
     if (!input.starts_with('"')) {
         const auto token = http_consume_mime_token(input);
         if (token.empty()) {
-            return std::nullopt;
+            // RFC 2231 §7: only a noninitial encoded section (*1*, *2*, ...)
+            // can have zero wire octets, even for an ignored parameter.
+            const auto star = key.find('*');
+            if (star == 0 || star == std::string_view::npos || key.size() - star < 3 || !key.ends_with('*')) {
+                return std::nullopt;
+            }
+            const auto index = key.substr(star + 1, key.size() - star - 2);
+            if (index.front() == '0' || index.find_first_not_of("0123456789") != std::string_view::npos) {
+                return std::nullopt;
+            }
         }
         return mime_parameter_value{token, token.size()};
     }
@@ -114,15 +123,14 @@ struct message_parameter final {
     bool standalone_{false};
     std::size_t decoded_size_{0};
 
-    [[nodiscard]] bool consume(std::string_view suffix, std::string_view& input) noexcept {
+    [[nodiscard]] bool consume(std::string_view key, std::size_t name_size, std::string_view& input) noexcept {
+        auto suffix = key.substr(name_size);
         const bool quoted = input.starts_with('"');
-        const auto value = consume_mime_parameter_value(input);
-        // RFC 2231 §7 permits zero octets in an encoded continuation.
-        // Section zero still needs the two single-quote delimiters below.
-        if (!value && (!suffix.ends_with('*') || quoted)) {
+        const auto value = consume_mime_parameter_value(key, input);
+        if (!value) {
             return false;
         }
-        auto text = value ? value->text_ : std::string_view{};
+        auto text = value->text_;
         const bool encoded = suffix.ends_with('*');
         if (encoded) {
             if (quoted) {
@@ -276,17 +284,16 @@ struct fragment_number final {
     message_parameter required, number, total;
     const bool valid = http_visit_mime_parameters(input, [&](std::string_view key, std::string_view& remaining) noexcept {
         const auto name = key.substr(0, key.find('*'));
-        const auto suffix = key.substr(name.size());
         if (http_ascii_equals_ignore_case(name, partial ? "id" : "access-type")) {
-            return required.consume(suffix, remaining);
+            return required.consume(key, name.size(), remaining);
         }
         if (partial && http_ascii_equals_ignore_case(name, "number")) {
-            return number.consume(suffix, remaining);
+            return number.consume(key, name.size(), remaining);
         }
         if (partial && http_ascii_equals_ignore_case(name, "total")) {
-            return total.consume(suffix, remaining);
+            return total.consume(key, name.size(), remaining);
         }
-        return consume_mime_parameter_value(remaining).has_value();
+        return consume_mime_parameter_value(key, remaining).has_value();
     });
     if (!valid || !required.complete()) {
         return false;
@@ -307,9 +314,9 @@ struct fragment_number final {
     const bool valid = http_visit_mime_parameters(input, [&](std::string_view key, std::string_view& remaining) noexcept {
         const auto name = key.substr(0, key.find('*'));
         if (http_ascii_equals_ignore_case(name, "boundary")) {
-            return boundary.consume(key.substr(name.size()), remaining);
+            return boundary.consume(key, name.size(), remaining);
         }
-        return consume_mime_parameter_value(remaining).has_value();
+        return consume_mime_parameter_value(key, remaining).has_value();
     });
     if (!valid || !boundary.complete()) {
         return false;
@@ -423,8 +430,8 @@ bool valid_mime_media_type(std::string_view value, const multipart_boundary& enc
         return encoding != mime_transfer_encoding::encoded && valid_nested_multipart(value, enclosing_boundary);
     }
     const bool calendar = http_ascii_equals_ignore_case(type, "text") && is("calendar");
-    const bool valid = http_visit_mime_parameters(value, [](std::string_view, std::string_view& remaining) noexcept {
-        return consume_mime_parameter_value(remaining).has_value();
+    const bool valid = http_visit_mime_parameters(value, [](std::string_view key, std::string_view& remaining) noexcept {
+        return consume_mime_parameter_value(key, remaining).has_value();
     }, calendar);
     if (!valid) {
         return false;
@@ -617,14 +624,14 @@ tl::expected<multipart_disposition, multipart_parse_error> parse_multipart_dispo
         const auto attribute = key.substr(0, key.find('*'));
         const auto suffix = key.substr(attribute.size());
         if (http_ascii_equals_ignore_case(attribute, "name")) {
-            return name.consume(suffix, remaining);
+            return name.consume(key, attribute.size(), remaining);
         }
         // RFC 7578 §§4.2, 5.1.3: ignore standalone filename*, but recover
         // numbered MIME continuations without guessing a character set.
         if (suffix != "*" && http_ascii_equals_ignore_case(attribute, "filename")) {
-            return filename.consume(suffix, remaining);
+            return filename.consume(key, attribute.size(), remaining);
         }
-        return consume_mime_parameter_value(remaining).has_value();
+        return consume_mime_parameter_value(key, remaining).has_value();
     });
     if (!valid || name.has_gap() || filename.has_gap()) {
         return tl::unexpected(multipart_parse_error::invalid_content_disposition);
