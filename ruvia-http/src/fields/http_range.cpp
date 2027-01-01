@@ -61,13 +61,13 @@ using range_type_buffer = std::array<char, range_type_prefix.size() + detail::ma
     return range.length_ != 0 && range.offset_ < representation_length && range.length_ <= representation_length - range.offset_;
 }
 
-[[nodiscard]] bool valid_range_media_type(std::string_view media_type) noexcept {
-    return media_type.empty() || is_valid_http_content_type_field_value(media_type);
+[[nodiscard]] bool valid_range_media_type(std::string_view media_type, std::string_view boundary = {}) noexcept {
+    // Part headers copy this value verbatim, without a field-line normalizer.
+    return media_type.empty() || (!is_http_ows_char(media_type.front()) && !is_http_ows_char(media_type.back()) && detail::valid_http_media_type(media_type, detail::http_media_type_use::content_type, boundary));
 }
 
 [[nodiscard]] bool valid_multipart_range_fields(std::string_view media_type, std::string_view boundary) noexcept {
-    return multipart_boundary::try_parse(boundary).has_value() &&
-        (media_type.empty() || detail::valid_http_media_type(media_type, detail::http_media_type_use::content_type, boundary));
+    return multipart_boundary::try_parse(boundary).has_value() && valid_range_media_type(media_type, boundary);
 }
 
 // RFC 2046 §5.1: even a line starting with the delimiter is reserved.
