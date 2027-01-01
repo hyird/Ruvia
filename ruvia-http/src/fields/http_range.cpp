@@ -442,8 +442,13 @@ http_byte_range_set resolve_http_byte_range_set(std::string_view field_value, ht
     const auto representation_length = representation_length_value.value();
     http_byte_range_set result;
     field_value = http_trim_ows(field_value);
-    constexpr std::string_view unit_prefix = "bytes=";
-    if (!http_ascii_starts_with_ignore_case(field_value, unit_prefix)) {
+    constexpr std::string_view unit = "bytes";
+    if (!http_ascii_starts_with_ignore_case(field_value, unit)) {
+        return result;
+    }
+    // Only recipients tolerate whitespace before '='.
+    auto specs = http_trim_ows(field_value.substr(unit.size()));
+    if (!specs.starts_with('=')) {
         return result;
     }
 
@@ -475,10 +480,9 @@ http_byte_range_set resolve_http_byte_range_set(std::string_view field_value, ht
         return true;
     };
 
-    auto specs = field_value.substr(unit_prefix.size());
     std::size_t empty_members = 0;
-    for (;;) {
-        specs = http_trim_ows(specs);
+    do {
+        specs = http_trim_ows(specs.substr(1));  // Skip '=' or ','.
         if (specs.empty() || specs.front() == ',') {
             if (++empty_members > 32) {
                 return {};
@@ -490,11 +494,7 @@ http_byte_range_set resolve_http_byte_range_set(std::string_view field_value, ht
             }
             result.ignored_ = false;
         }
-        if (specs.empty()) {
-            break;
-        }
-        specs.remove_prefix(1);
-    }
+    } while (!specs.empty());
 
     // Reuse spill storage throughout parsing, but never pin it to a result
     // that a later bridge reduced to the inline capacity.

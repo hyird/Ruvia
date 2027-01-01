@@ -1152,7 +1152,7 @@ TEST(Ruvia, outbound_range_checks_bounds_without_a_representation_length) {
     for (const auto value : {"bytes=0-0, 2- \t, -0", "bytes= 0-999, 4500-5499, -1000", "ByTeS=00018446744073709551616-18446744073709551617", "bytes=-184467440737095516160", "exampleunit=1.2-4.3, segment:abc", "none-other=\t first"}) {
         EXPECT_TRUE(is_valid_http_request_application_field("rAnGe", value)) << value;
     }
-    for (const auto value : {"", "bytes=", "bytes=-", "bytes=-2,", "bytes=,0-", "bytes=\t,0-", "bytes=1-2,,4-5", "bytes=0 -2", "bytes=1--2", "bytes=2-1", "bytes=18446744073709551617-00018446744073709551616", "bytes=0-1x", "NoNe=0-1", "=0-1", "items =first", "items=bad name", "items=a,\x80", "items=a, ,b"}) {
+    for (const auto value : {"", "bytes=", "bytes =0-1", "bytes=-", "bytes=-2,", "bytes=,0-", "bytes=\t,0-", "bytes=1-2,,4-5", "bytes=0 -2", "bytes=1--2", "bytes=2-1", "bytes=18446744073709551617-00018446744073709551616", "bytes=0-1x", "NoNe=0-1", "=0-1", "items =first", "items=bad name", "items=a,\x80", "items=a, ,b"}) {
         EXPECT_FALSE(is_valid_http_request_application_field("Range", value)) << value;
     }
 }
@@ -1595,7 +1595,7 @@ TEST(Ruvia, http_accept_language_and_charset_token_negotiation) {
 // --- Byte range set ---
 
 TEST(Ruvia, byte_range_set_outcomes_ows_and_huge_numerals) {
-    for (const auto& [hdr, off, len] : std::array<std::tuple<std::string_view, std::uint64_t, std::uint64_t>, 4>{{{"bytes=10-19", 10, 10}, {"bytes= \t10-19", 10, 10}, {"bytes=10-19 \t", 10, 10}, {" \tbytes=20-29\t ", 20, 10}}}) {
+    for (const auto& [hdr, off, len] : std::array<std::tuple<std::string_view, std::uint64_t, std::uint64_t>, 5>{{{"bytes=10-19", 10, 10}, {"bytes= \t10-19", 10, 10}, {"bytes=10-19 \t", 10, 10}, {" \tbytes=20-29\t ", 20, 10}, {"ByTeS \t= \t-5", 95, 5}}}) {
         const auto r = resolve_http_byte_range_set(hdr, 100);
         ASSERT_TRUE(!r.ignored() && !r.unsatisfiable() && r.size() == 1U) << hdr;
         EXPECT_TRUE(r[0].offset_ == off && r[0].length_ == len);
