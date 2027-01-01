@@ -23,8 +23,11 @@ namespace {
 // Keep the shared quote-aware list walk, but let each consumer decide
 // whether the member's weight is relevant before parsing it.
 template <typename visitor_type>
-void visit_accept_encoding_members(std::string_view accept_encoding, visitor_type&& visitor) noexcept {
-    detail::http_visit_comma_separated_quoted(accept_encoding, [&visitor](std::string_view item) noexcept {
+void visit_accept_encoding_members(std::string_view accept_encoding, bool& quoted, visitor_type&& visitor) noexcept {
+    detail::visit_http_list_line(accept_encoding, quoted, [&visitor](std::string_view item, bool continued) noexcept {
+        if (continued) {
+            return true;
+        }
         const auto [token, suffix] = detail::split_http_field_parameters(item);
         visitor(token, suffix);
         return true;
@@ -46,16 +49,21 @@ struct coding_preference final {
 // takes precedence over it regardless of field order or spelling.
 [[nodiscard]] int request_encoding_weights(const http_request& request, std::span<coding_preference> preferences) noexcept {
     int wildcard = -1;
+    bool quoted = false;
     (void)detail::http_request_access::visit_known_headers(request, detail::http_field_kind::accept_encoding, [&](std::string_view value) noexcept {
-        visit_accept_encoding_members(value, [&](std::string_view token, std::string_view suffix) noexcept {
+        visit_accept_encoding_members(value, quoted, [&](std::string_view token, std::string_view suffix) noexcept {
             if (token == "*") {
                 merge_encoding_weight(wildcard, suffix);
                 return;
             }
             token = canonical_coding(token);
+            int weight = -1;
             for (auto& preference : preferences) {
                 if (http_ascii_equals_ignore_case(preference.token_, token)) {
-                    merge_encoding_weight(preference.explicit_quality_, suffix);
+                    if (weight < 0) {
+                        weight = detail::http_weight_parameter(suffix);
+                    }
+                    preference.explicit_quality_ = (std::max)(preference.explicit_quality_, weight);
                 }
             }
         });
@@ -89,7 +97,7 @@ std::optional<std::string_view> negotiate_request_encoding(const http_request& r
 
 void http_accepted_encoding_quality::update(std::string_view accept_encoding, std::string_view coding) noexcept {
     coding = canonical_coding(coding);
-    visit_accept_encoding_members(accept_encoding, [coding, this](std::string_view token, std::string_view suffix) noexcept {
+    visit_accept_encoding_members(accept_encoding, quoted_, [coding, this](std::string_view token, std::string_view suffix) noexcept {
         if (http_ascii_equals_ignore_case(canonical_coding(token), coding)) {
             merge_encoding_weight(explicit_quality_, suffix);
         } else if (token == "*") {
@@ -122,7 +130,7 @@ void http_response_coding_qualities::update(std::string_view accept_encoding) no
             return;
         }
     }
-    visit_accept_encoding_members(accept_encoding, [this](std::string_view token, std::string_view suffix) noexcept {
+    visit_accept_encoding_members(accept_encoding, quoted_, [this](std::string_view token, std::string_view suffix) noexcept {
         has_non_empty_item_ = true;
         if (const auto coding = parse_http_content_coding_token(token)) {
             merge_encoding_weight((this->*quality_member(*coding)).explicit_quality_, suffix);

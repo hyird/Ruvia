@@ -1343,6 +1343,24 @@ TEST(Ruvia, negotiation_accepts_omitted_leading_zero_only_on_receipt) {
     EXPECT_FALSE(is_valid_http_response_field("Accept-Encoding", "gzip;q=.5"));
 }
 
+TEST(Ruvia, accept_encoding_skips_quoted_continuations_across_field_lines) {
+    constexpr std::string_view wire =
+        "GET / HTTP/1.1\r\nHost: example.test\r\n"
+        "Accept-Encoding: other;note=\"start\r\n"
+        "Accept-Encoding: gzip, custom, *\r\n"
+        "Accept-Encoding: end\", br;q=0.5\r\n\r\n";
+    const auto parsed = parse_http1_request_message(wire);
+    ASSERT_TRUE(parsed.complete());
+    const auto& req = parsed.state_.request();
+    const auto selection = http_response_coding_selection_for(req);
+    EXPECT_FALSE(selection.accepts(http_content_coding::gzip));
+    EXPECT_TRUE(selection.accepts(http_content_coding::brotli));
+    EXPECT_FALSE(http_accepts_encoding(req, "custom"));
+    EXPECT_TRUE(http_accepts_encoding(req, "br"));
+    constexpr std::array<std::string_view, 3> offers{"custom", "gzip", "br"};
+    EXPECT_EQ(ruvia::negotiate_request_encoding(req, offers), "br");
+}
+
 TEST(Ruvia, http_accept_encoding_negotiation_and_identity_defaults) {
     // Wire Accept-Encoding snapshot across absent, empty, wildcard, alias, and multi-line exclusion rules.
     for (const auto& [fields, identity, gzip, compress, ext] : std::array<std::tuple<std::string_view, bool, bool, bool, bool>, 9>{{{"", true, true, true, true}, {"Accept-Encoding:\r\n", true, false, false, false}, {"Accept-Encoding: identity;q=0\r\n", false, false, false, false}, {"Accept-Encoding: *;q=0\r\n", false, false, false, false}, {"Accept-Encoding: *;q=0.4\r\n", true, true, true, true}, {"Accept-Encoding: *;q=0.4\r\naccept-encoding: identity;q=0, X-GZIP;q=0, X-COMPRESS;q=0\r\n", false, false, false, true}, {"Accept-Encoding: identity;q=0, X-GZIP;q=0, X-COMPRESS;q=0, *;q=0.4\r\n", false, false, false, true}, {"Accept-Encoding: *;q=0\r\naccept-encoding: identity;q=0.4, X-GZIP;q=0.6, X-COMPRESS;q=0.8\r\n", true, true, true, false}, {"Accept-Encoding:\r\naccept-encoding: x-gzip, x-compress\r\n", true, true, true, false}}}) {

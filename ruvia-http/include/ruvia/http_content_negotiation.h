@@ -103,6 +103,7 @@ private:
 struct http_accepted_encoding_quality final {
     int explicit_quality_{-1};
     int wildcard_quality_{-1};
+    bool quoted_{false};
 
     void update(std::string_view accept_encoding, std::string_view coding) noexcept;
 
@@ -132,6 +133,7 @@ struct http_response_coding_qualities final {
     // the identity/no-encoding representation.
     bool field_present_{false};
     bool has_non_empty_item_{false};
+    bool quoted_{false};
     http_accepted_encoding_quality gzip_;
     http_accepted_encoding_quality deflate_;
     http_accepted_encoding_quality brotli_;

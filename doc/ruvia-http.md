@@ -6931,6 +6931,7 @@ public:
 struct http_accepted_encoding_quality final {
     int explicit_quality_{-1};
     int wildcard_quality_{-1};
+    bool quoted_{false};
 
     void update(std::string_view accept_encoding, std::string_view coding) noexcept;
 
@@ -6944,6 +6945,7 @@ struct http_accepted_encoding_quality final {
 struct http_response_coding_qualities final {
     bool field_present_{false};
     bool has_non_empty_item_{false};
+    bool quoted_{false};
     http_accepted_encoding_quality gzip_;
     http_accepted_encoding_quality deflate_;
     http_accepted_encoding_quality brotli_;
@@ -6962,6 +6964,7 @@ struct http_response_coding_qualities final {
 | --- | --- |
 | `http_accepted_encoding_quality::explicit_quality_` | 显式列出该编码时的最高权重 |
 | `http_accepted_encoding_quality::wildcard_quality_` | `*` 的最高权重 |
+| `quoted_`（两种累加器） | 按接收顺序逐行 `update` 时保留引号状态。接收端忽略跨行引号内的编码和通配符，闭引号后的下一个列表成员正常参与协商；发送端不接受带引号的编码参数。 |
 | `update(accept_encoding, coding)` | 吸收一行，为 `coding` 累积权重；同一编码重复出现取最高权重。`gzip` 与已弃用的 `x-gzip`、`compress` 与 `x-compress` 共享同一权重，名称大小写不敏感。成员若带 `q` 以外的参数或 `q` 非法，其权重为 `0` |
 | `quality(is_identity)` | 显式权重优先于通配；对 `identity`，没有显式权重时默认 `1000`，除非 `*;q=0` 将其排除；对其他编码，没有显式权重时取正的通配权重，否则为 `0` |
 | `accepts(is_identity)` | `quality(is_identity) > 0` |
