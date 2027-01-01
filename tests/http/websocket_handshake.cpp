@@ -494,6 +494,9 @@ TEST(Ruvia, ws_client_handshake_request_response_and_subprotocol_matrix) {
     expect_reject(plain, valid_response("Sec-WebSocket-Extensions: permessage-deflate\r\n"), websocket_client_handshake_error::extensions);
     expect_reject(plain, valid_response("Upgrade: websocket\r\n"), websocket_client_handshake_error::upgrade);
     expect_reject(chat_client, valid_response("Sec-WebSocket-Protocol: Chat\r\n"), websocket_client_handshake_error::subprotocol);
+    for (const auto selection : {"", "Red", "fish", "Redfish, mqtt"}) {
+        expect_reject(handshake, valid_response("Sec-WebSocket-Protocol: " + std::string(selection) + "\r\n"), websocket_client_handshake_error::subprotocol);
+    }
     expect_reject(chat_client, valid_response("Sec-WebSocket-Protocol: chat\r\nSec-WebSocket-Protocol: chat\r\n"), websocket_client_handshake_error::subprotocol);
 
     constexpr std::array ver_fields{http_header_view{"Connection", "Upgrade"}, http_header_view{"Upgrade", "websocket/13"}};

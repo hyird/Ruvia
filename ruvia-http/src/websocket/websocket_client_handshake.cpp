@@ -72,33 +72,40 @@ std::optional<websocket_compression> parse_response_extension(std::string_view t
 
     return result_value;
 }
-[[nodiscard]] bool subprotocol_offered(std::string_view offered_list, std::string_view selected) noexcept {
-    if (selected.empty()) {
-        return false;
-    }
-    return !http_find_header_token(offered_list, [selected](std::string_view token) noexcept {
-        return token == selected;
-    }).empty();
-}
 
-tl::expected<websocket_client_negotiation_result_view, error_type> validate(const http_header_range_view& fields_value, std::string_view offered_subprotocols, const websocket_client_deflate_offer& offer, bool extended) {
+[[nodiscard]] bool subprotocol_offered(std::string_view offered_list, std::string_view selected) noexcept {
+    // Our offer contains only validated tokens joined with ", ".
+    while (!offered_list.empty()) {
+        const auto end = offered_list.find(',');
+        if (offered_list.substr(0, end) == selected) {
+            return true;
+        }
+        if (end == std::string_view::npos) {
+            break;
+        }
+        offered_list.remove_prefix(end + 2);
+    }
+    return false;
+}
+}  // namespace
+
+tl::expected<websocket_client_negotiation_result_view, error_type> detail::validate_websocket_client_selection(const websocket_client_negotiation& negotiation, const http_header_range_view& fields_value, bool extended) {
     websocket_client_negotiation_result_view result;
-    std::size_t selected = 0;
     bool extensions_present = false;
     for (const auto& field : fields_value) {
         const auto& classification = detail::classify_http_field_name(field.name());
         const auto kind = classification.kind_;
         if (kind == detail::http_field_kind::sec_websocket_protocol) {
-            ++selected;
-            result.selected_subprotocol_ = http_trim_ows(field.value());
-            if (selected > 1 || !subprotocol_offered(offered_subprotocols, result.selected_subprotocol_)) {
+            const auto selected = http_trim_ows(field.value());
+            if (!result.selected_subprotocol_.empty() || !subprotocol_offered(negotiation.offered_subprotocols_, selected)) {
                 return tl::unexpected(error_type::subprotocol);
             }
+            result.selected_subprotocol_ = selected;
         } else if (kind == detail::http_field_kind::sec_websocket_extensions) {
             // RFC 6455 §§9.1, 11.3.2 (erratum 3433): all response lines
             // form one list. Only one permessage-deflate can be selected.
             extensions_present = true;
-            const auto status = http_visit_list_members(field.value(), http_field_list_role::recipient, [&result, &offer](std::string_view member) {
+            const auto status = http_visit_list_members(field.value(), http_field_list_role::recipient, [&result, &offer = negotiation.deflate_](std::string_view member) {
                 if (result.compression_.enabled_) {
                     return http_field_list_parse_status::rejected;
                 }
@@ -125,6 +132,7 @@ tl::expected<websocket_client_negotiation_result_view, error_type> validate(cons
     return result;
 }
 
+namespace {
 inline constexpr std::string_view version_header_name = "sec-websocket-version";
 inline constexpr std::string_view version_storage = "sec-websocket-version13";
 inline constexpr std::string_view protocol_header_name = "sec-websocket-protocol";
@@ -256,12 +264,6 @@ tl::expected<websocket_client_negotiation_result_view, error_type> validate_exte
     }
     return detail::validate_websocket_client_selection(negotiation, head.headers(), true);
 }
-
-namespace detail {
-tl::expected<websocket_client_negotiation_result_view, error_type> validate_websocket_client_selection(const websocket_client_negotiation& negotiation, const http_header_range_view& fields, bool extended) {
-    return validate(fields, negotiation.offered_subprotocols_, negotiation.deflate_, extended);
-}
-}  // namespace detail
 
 namespace {
 // The one application-header policy of the client handshake: the request
