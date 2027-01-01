@@ -298,9 +298,11 @@ std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::stri
     if (value.size() < 23 || value.size() > 37) {
         return std::nullopt;
     }
-    if (is_http_ows_char(value[3])) {
-        return parse_asctime_date(value, ignore_case);
+    const auto comma = value[3] == ',' ? 3U : value.find(',');
+    if (comma == std::string_view::npos) {
+        return is_http_ows_char(value[3]) ? parse_asctime_date(value, ignore_case) : std::nullopt;
     }
+    const auto name = http_trim_ows(value.substr(0, comma));
     // RFC 5322 §4.3 and erratum 6639: only named zones may abut the clock.
     const auto zone = value.substr(value.size() - 3);
     if (http_date_text_equals(zone, "GMT", ignore_case) || http_date_text_equals(zone, "UTC", ignore_case)) {
@@ -312,16 +314,12 @@ std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::stri
     } else {
         return std::nullopt;
     }
-    const auto comma = value[3] == ',' ? 3U : value.find(',');
-    if (comma != 3 && (comma < 6 || comma > 9)) {
-        return std::nullopt;
-    }
     // Isolate the clock before measuring the date: extra SP/HTAB must not change the year width.
     const auto body = http_trim_ows(value.substr(comma + 1));
     if (body.size() < 17 || !is_http_ows_char(body[body.size() - 9])) {
         return std::nullopt;
     }
-    return parse_comma_date(value.substr(0, comma), http_trim_ows(body.substr(0, body.size() - 9)), body.substr(body.size() - 8), ignore_case, rfc850_reference);
+    return parse_comma_date(name, http_trim_ows(body.substr(0, body.size() - 9)), body.substr(body.size() - 8), ignore_case, rfc850_reference);
 }
 
 std::string_view detail::limit_http_last_modified(std::string_view modified, std::string_view date) noexcept {
