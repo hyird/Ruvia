@@ -52,6 +52,9 @@ TEST(RuviaHttp, ip_address_value_semantics_formatting_and_endpoints) {
     EXPECT_EQ(ip_endpoint("192.0.2.1:8080").to_string(), "192.0.2.1:8080");
     EXPECT_EQ(ip_endpoint("[2001:db8::1]:443").to_string(), "[2001:db8::1]:443");
     EXPECT_EQ(ip_endpoint("[fe80::1%12]:8443").to_string(), "[fe80::1%12]:8443");
+    constexpr std::string_view longest = "[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff%4294967295]:65535";
+    std::array<char, ip_endpoint::max_text_size> endpoint_text;
+    EXPECT_EQ(ip_endpoint(longest).format_to(endpoint_text), longest);
     EXPECT_FALSE(ip_endpoint::try_parse("192.0.2.1").has_value());
     EXPECT_FALSE(ip_endpoint::try_parse("[192.0.2.1]:80").has_value());
     EXPECT_FALSE(ip_endpoint::try_parse("2001:db8::1:80").has_value());

@@ -34,6 +34,14 @@ namespace {
     return cursor;
 }
 
+[[nodiscard]] std::string_view format_ip_prefix(const ip_address& address, std::uint8_t bits, std::span<char, ip_prefix::max_text_size> output) noexcept {
+    const auto addr = address.format_to(output.first<ip_address::max_text_size>());
+    char* cursor = output.data() + addr.size();
+    *cursor++ = '/';
+    cursor = std::to_chars(cursor, output.data() + output.size(), bits).ptr;
+    return {output.data(), static_cast<std::size_t>(cursor - output.data())};
+}
+
 [[nodiscard]] constexpr unsigned max_prefix_bits(ip_address_family family) noexcept {
     return family == ip_address_family::ipv4 ? 32U : 128U;
 }
@@ -266,9 +274,7 @@ std::string_view ip_endpoint::format_to(std::span<char, max_text_size> output) c
     if (ipv6) {
         *cursor++ = '[';
     }
-    std::array<char, ip_address::max_text_size> addr_buf;
-    const auto addr = address_.format_to(addr_buf);
-    cursor = std::copy(addr.begin(), addr.end(), cursor);
+    cursor += address_.format_to(std::span<char, ip_address::max_text_size>(cursor, ip_address::max_text_size)).size();
     if (ipv6) {
         *cursor++ = ']';
     }
@@ -373,12 +379,7 @@ bool ip_cidr::contains(std::string_view address_text) const noexcept {
 }
 
 std::string_view ip_cidr::format_to(std::span<char, max_text_size> output) const noexcept {
-    const auto addr = network_address().format_to(std::span<char, ip_address::max_text_size>(output.data(), ip_address::max_text_size));
-    char* cursor = output.data() + addr.size();
-    char* const end = output.data() + output.size();
-    *cursor++ = '/';
-    cursor = std::to_chars(cursor, end, static_cast<unsigned>(prefix_length_), 10).ptr;
-    return {output.data(), static_cast<std::size_t>(cursor - output.data())};
+    return format_ip_prefix(network_address(), prefix_length_, output);
 }
 
 std::string ip_cidr::to_string() const {
@@ -486,12 +487,7 @@ bool ip_prefix::contains(std::string_view address_text) const noexcept {
 }
 
 std::string_view ip_prefix::format_to(std::span<char, max_text_size> output) const noexcept {
-    const auto addr = address_.format_to(std::span<char, ip_address::max_text_size>(output.data(), ip_address::max_text_size));
-    char* cursor = output.data() + addr.size();
-    char* const end = output.data() + output.size();
-    *cursor++ = '/';
-    cursor = std::to_chars(cursor, end, static_cast<unsigned>(prefix_length_), 10).ptr;
-    return {output.data(), static_cast<std::size_t>(cursor - output.data())};
+    return format_ip_prefix(address_, prefix_length_, output);
 }
 
 std::string ip_prefix::to_string() const {
