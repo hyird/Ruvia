@@ -2120,6 +2120,23 @@ TEST(Ruvia, http3_priority_headers_updates_push_credit_and_varint_boundary) {
     }
 }
 
+TEST(Ruvia, http3_priority_updates_stop_when_the_response_half_closes_during_upload) {
+    for (const bool cancel : {false, true}) {
+        http3_peers peers;
+        http3_event_log server, client;
+        ASSERT_TRUE(peers.send_request(0, {.method_ = "POST", .authority_ = "example.test"}, false, server));
+        if (cancel) {
+            ASSERT_EQ(peers.client_.shutdown_stream_read(0), ruvia::http3_transport_status::accepted);
+        } else {
+            ruvia::http_response response;
+            ASSERT_TRUE(submit_buffered_response(peers.server_, 0, response));
+            ASSERT_TRUE(peers.to_client(client));
+            ASSERT_TRUE(client.ended(0));
+        }
+        EXPECT_EQ(peers.client_.submit_priority_update(0, {.urgency_ = 1}), ruvia::http_submit_status::closed);
+    }
+}
+
 TEST(Ruvia, http3_priority_updates_reschedule_queued_response_data) {
     struct sched_case final {
         ruvia::http_priority_fields update_;

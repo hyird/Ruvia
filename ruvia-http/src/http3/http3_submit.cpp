@@ -424,6 +424,10 @@ http_submit_status http3_connection::submit_priority_update(http_stream_id strea
     if (impl_->role_ != http_connection_role::client || !impl_->control_streams_bound() || !native_id || (*native_id & 3) != 0) {
         return http_submit_status::invalid_state;
     }
+    // QUIC FIN ends scheduling even when QPACK still blocks the response.
+    if (const auto* stream = impl_->find_stream(*native_id); stream && !stream->read_open_on_transport()) {
+        return http_submit_status::closed;
+    }
     const auto encoded = detail::http_priority_text(fields);
     const int result = nghttp3_conn_set_client_stream_priority(impl_->connection_.get(), *native_id, reinterpret_cast<const std::uint8_t*>(encoded.data()), encoded.size());
     impl_->throw_if_no_memory(result);
