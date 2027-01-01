@@ -1175,9 +1175,13 @@ TEST(Ruvia, http2_wire_observers_preserve_raw_frames_hpack_and_extensions) {
     const auto origin_frame = ruvia::encode_http2_origin_frame(origins).value();
     const auto altsvc_frame = ruvia::encode_http2_alternative_service_frame(0, origins[0], "h3=\":443\"").value();
     auto adv_wire = settings_frame();
-    adv_wire.append(ruvia::as_chars(origin_frame));
+    const auto payload = ruvia::as_chars(origin_frame).substr(ruvia::http2_frame_header_bytes);
+    append_frame(adv_wire, ruvia::http2_frame_type::origin, 0x08, 0, payload);
+    append_frame(adv_wire, ruvia::http2_frame_type::origin, 0, 1, payload);
+    append_frame(adv_wire, ruvia::http2_frame_type::origin, 0xf0, 0, payload);
     append_frame(adv_wire, static_cast<ruvia::http2_frame_type>(0xee), 0, 0, "discard me");
     adv_wire.append(ruvia::as_chars(altsvc_frame));
+    append_frame(adv_wire, ruvia::http2_frame_type::origin, 0, 0, {});
     for (const bool observe : {false, true}) {
         for (const std::size_t frag : {std::size_t{1}, std::size_t{4096}}) {
             wire_observation_log obs;
@@ -1187,10 +1191,13 @@ TEST(Ruvia, http2_wire_observers_preserve_raw_frames_hpack_and_extensions) {
                 ASSERT_EQ(client.feed(std::string_view(adv_wire).substr(pos, frag)), ruvia::http2_feed_status::accepted);
                 log.drain(client);
             }
-            ASSERT_TRUE(log.origins_.size() == 1U && log.altsvc_.size() == 1U);
+            ASSERT_EQ(log.origins_.size(), 2U);
+            ASSERT_EQ(log.origins_[0].origins_.size(), 1U);
             EXPECT_EQ(log.origins_[0].origins_[0], origins[0]);
+            EXPECT_TRUE(log.origins_[1].origins_.empty());
+            ASSERT_EQ(log.altsvc_.size(), 1U);
             EXPECT_EQ(log.altsvc_[0].field_value_, "h3=\":443\"");
-            EXPECT_EQ(obs.frames_.size(), observe ? 4U : 0U);
+            EXPECT_EQ(obs.frames_.size(), observe ? 7U : 0U);
         }
     }
 }

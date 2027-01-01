@@ -223,9 +223,11 @@ int http2_engine::on_begin_frame(const nghttp2_frame_hd& header) {
                 fail_connection(http2_error_code::frame_size_error);
             }
             break;
-        case static_cast<std::uint8_t>(http2_frame_type::alternative_service):
         case static_cast<std::uint8_t>(http2_frame_type::origin):
-            extension_payload_.clear();
+            // An empty ORIGIN initializes the set without a payload callback.
+            if (header.length == 0 && accepts_origin(header)) {
+                events_.push(http2_event(http_origin_advertisement{}));
+            }
             break;
         default:
             break;
@@ -233,22 +235,36 @@ int http2_engine::on_begin_frame(const nghttp2_frame_hd& header) {
     return 0;
 }
 
+bool http2_engine::accepts_origin(const nghttp2_frame_hd& header) const noexcept {
+    // RFC 8336 §2.2: only the low four flags change semantics.
+    return receive_origin_advertisements_ && header.stream_id == 0 && (header.flags & 0xf) == 0;
+}
+
 int http2_engine::on_extension_chunk(const nghttp2_frame_hd& header, std::string_view data) {
-    if (header.type == NGHTTP2_PRIORITY_UPDATE) {
-        // The ID is mandatory, so the last chunk always completes this frame.
-        // Only fragmented updates need storage beyond the current feed().
-        if (data.size() != header.length) {
-            extension_payload_.append(data);
-            if (extension_payload_.size() != header.length) {
-                return 0;
-            }
-            data = extension_payload_;
-        }
-        on_priority_update_frame(data);
-        http_clear_string_retaining_small(extension_payload_);
-    } else if (role_ == http_connection_role::client && (header.type == static_cast<std::uint8_t>(http2_frame_type::alternative_service) || (header.type == static_cast<std::uint8_t>(http2_frame_type::origin) && receive_origin_advertisements_))) {
-        extension_payload_.append(data);
+    const auto type = static_cast<http2_frame_type>(header.type);
+    const bool origin = type == http2_frame_type::origin && accepts_origin(header);
+    const bool alt_svc = type == http2_frame_type::alternative_service && role_ == http_connection_role::client;
+    if (data.empty() || (!origin && !alt_svc && type != http2_frame_type::priority_update)) {
+        return 0;
     }
+    // Only fragmented payloads need storage beyond the current feed().
+    if (data.size() != header.length) {
+        extension_payload_.append(data);
+        if (extension_payload_.size() != header.length) {
+            return 0;
+        }
+        data = extension_payload_;
+    }
+    if (type == http2_frame_type::priority_update) {
+        on_priority_update_frame(data);
+    } else if (origin) {
+        if (auto advertisement = decode_http_origin_advertisement(as_bytes(data))) {
+            events_.push(http2_event(std::move(*advertisement)));
+        }
+    } else {
+        on_alternative_service_frame(static_cast<std::uint32_t>(header.stream_id), as_bytes(data));
+    }
+    http_clear_string_retaining_small(extension_payload_);
     return 0;
 }
 
@@ -306,12 +322,6 @@ int http2_engine::on_frame_recv(const nghttp2_frame& frame) {
             }
             if (receive_frame_metadata_) {
                 events_.push(http2_received_window_update{.stream_id_ = static_cast<std::uint32_t>(frame.hd.stream_id), .increment_ = static_cast<std::uint32_t>(frame.window_update.window_size_increment)});
-            }
-            break;
-        case static_cast<std::uint8_t>(http2_frame_type::alternative_service):
-        case static_cast<std::uint8_t>(http2_frame_type::origin):
-            if (role_ == http_connection_role::client && (frame.hd.type == static_cast<std::uint8_t>(http2_frame_type::alternative_service) || receive_origin_advertisements_)) {
-                on_advertisement_frame(frame.hd);
             }
             break;
         default:
@@ -495,28 +505,7 @@ void http2_engine::on_goaway_frame(const nghttp2_frame& frame) {
     }
 }
 
-void http2_engine::on_advertisement_frame(const nghttp2_frame_hd& header) {
-    struct payload_guard final {
-        std::string& payload_;
-        ~payload_guard() {
-            http_clear_string_retaining_small(payload_);
-        }
-    } guard{extension_payload_};
-    if (role_ != http_connection_role::client) {
-        return;
-    }
-    const auto payload = as_bytes(extension_payload_);
-    if (header.type == static_cast<std::uint8_t>(http2_frame_type::origin)) {
-        if (!receive_origin_advertisements_ || header.stream_id != 0 || (header.flags & 0xf) != 0) {
-            return;
-        }
-        auto advertisement = decode_http_origin_advertisement(payload);
-        if (advertisement) {
-            events_.push(http2_event(std::move(*advertisement)));
-        }
-        return;
-    }
-    const auto stream_id = static_cast<std::uint32_t>(header.stream_id);
+void http2_engine::on_alternative_service_frame(std::uint32_t stream_id, byte_view payload) {
     const auto* stream = stream_id == 0 ? nullptr : streams_.find(stream_id);
     if (stream_id != 0 && (stream == nullptr || stream->closed() || stream->push_reservation() != http2_push_reservation::none)) {
         return;

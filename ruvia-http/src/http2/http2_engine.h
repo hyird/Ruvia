@@ -114,7 +114,8 @@ public:
     void on_priority_update_frame(std::string_view payload);
     [[nodiscard]] bool remember_idle_priority(std::uint32_t id, http_priority_fields fields);
     void apply_priority(std::uint32_t id, http_priority_fields fields);
-    void on_advertisement_frame(const nghttp2_frame_hd& header);
+    [[nodiscard]] bool accepts_origin(const nghttp2_frame_hd& header) const noexcept;
+    void on_alternative_service_frame(std::uint32_t stream_id, byte_view payload);
     void reject_header_block(std::uint32_t stream_id, bool malformed_request_head);
 
     void discard_idle_priorities_before(std::uint32_t stream_id) noexcept {
