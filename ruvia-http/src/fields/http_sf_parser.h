@@ -97,6 +97,9 @@ public:
         mode_(input_mode) {}
     http_sf_parser(const http_header_range_view& headers, std::string_view field_name) noexcept;
 
+    [[nodiscard]] bool absent() const noexcept {
+        return absent_;
+    }
     [[nodiscard]] bool empty() const noexcept {
         return remaining_.empty();
     }
@@ -140,6 +143,7 @@ private:
     std::size_t dictionary_members_{0};
     mode mode_{mode::recipient};
     bool separator_{false};
+    bool absent_{false};
 };
 
 }  // namespace ruvia::detail

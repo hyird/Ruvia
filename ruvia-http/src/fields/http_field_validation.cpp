@@ -683,12 +683,16 @@ bool unique_dictionary_keys(std::string_view name, const http_header_range_view&
         // Existing lines may have been received. Read their keys without
         // imposing sender spelling on their values or retaining any text.
         http_sf_parser parser(*section, name);
-        while (!parser.empty()) {
+        if (parser.absent()) {
+            continue;
+        }
+        // An empty line is not absent: joining it would leave a bare comma.
+        do {
             http_sf_value item;
             if (!keys.add(parser.key()) || !parser.dictionary_value(item)) {
                 return false;
             }
-        }
+        } while (!parser.empty());
     }
     return keys.unique();
 }

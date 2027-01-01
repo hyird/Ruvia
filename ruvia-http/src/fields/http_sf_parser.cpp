@@ -18,8 +18,10 @@ http_sf_parser::http_sf_parser(const http_header_range_view& headers, std::strin
     next_(headers.begin()),
     last_(headers.end()),
     field_name_(field_name) {
-    (void)select_next(remaining_);
-    normalize();
+    absent_ = !select_next(remaining_);
+    if (!absent_) {
+        normalize();
+    }
 }
 
 void http_sf_parser::advance(std::size_t count) noexcept {
@@ -270,37 +272,33 @@ bool http_sf_parser::parse_string(http_sf_value& value, bool retain_text) {
 }
 
 bool http_sf_parser::parse_byte_sequence(std::string_view& unpadded) noexcept {
-    if (empty()) {
-        return false;
-    }
-    const auto closing = remaining_.find(':');
-    if (closing == std::string_view::npos) {
-        return false;
-    }
-    const auto encoded = remaining_.substr(0, closing);
-    std::size_t padding = 0;
-    while (padding < encoded.size() && padding < 2 && encoded[encoded.size() - 1 - padding] == '=') {
-        ++padding;
-    }
-    const auto data_count = encoded.size() - padding;
-    const auto data_remainder = data_count % 4;
-    if (data_remainder == 1 || padding > (4 - data_remainder) % 4) {
-        return false;
-    }
-    for (std::size_t i = 0; i < data_count; ++i) {
-        if (base64_decode_char(encoded[i]) < 0) {
-            return false;
+    // A field-line boundary inserts a comma, never a Base64 digit.
+    std::size_t digits = 0;
+    int last = 0;
+    while (digits < remaining_.size()) {
+        const auto digit = base64_decode_char(remaining_[digits]);
+        if (digit < 0) {
+            break;
         }
+        last = digit;
+        ++digits;
     }
-    // RFC 9651 §§4.1.8, 4.2.7: tolerate missing padding and nonzero
-    // pad bits on input, never generate them (RFC 4648 §§3.2, 3.5).
-    if (mode_ != mode::recipient) {
-        if (encoded.size() % 4 != 0 || (padding != 0 && (base64_decode_char(encoded[data_count - 1]) & (padding == 2 ? 0x0f : 0x03)) != 0)) {
-            return false;
-        }
+    const auto remainder = digits % 4;
+    const auto required = (4 - remainder) % 4;
+    auto end = digits;
+    while (end - digits < required && end < remaining_.size() && remaining_[end] == '=') {
+        ++end;
     }
-    unpadded = encoded.substr(0, data_count);
-    advance(closing + 1);
+    if (remainder == 1 || end == remaining_.size() || remaining_[end] != ':') {
+        return false;
+    }
+    // RFC 9651 §§4.1.8, 4.2.7: only recipients tolerate missing padding
+    // and nonzero pad bits (two unused bits per padding character).
+    if (mode_ != mode::recipient && (end % 4 != 0 || (last & ((1 << (2 * required)) - 1)) != 0)) {
+        return false;
+    }
+    unpadded = remaining_.substr(0, digits);
+    advance(end + 1);
     return true;
 }
 

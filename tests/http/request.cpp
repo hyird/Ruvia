@@ -980,6 +980,14 @@ TEST(Ruvia, generated_structured_maps_support_the_rfc_minimum_capacities) {
 }
 
 TEST(Ruvia, generated_digest_trailers_check_keys_across_lines_and_appends) {
+    http_request_trailers received_empty;
+    ASSERT_EQ(received_empty.append_received(make_block({{"content-digest", ""}})), http_request_trailer_status::accepted);
+    EXPECT_EQ(received_empty.append("Content-Digest", "a=:YQ==:"), http_request_trailer_status::invalid_field);
+    ASSERT_EQ(received_empty.append("Repr-Digest", "a=:YQ==:"), http_request_trailer_status::accepted);
+    ASSERT_EQ(received_empty.fields().size(), 2U);
+    EXPECT_TRUE(received_empty.fields()[0].value().empty());
+    EXPECT_EQ(received_empty.fields()[1].name(), "repr-digest");
+
     constexpr std::array fields{http_header_view{"Content-Digest", "a=:YQ==:"}, http_header_view{"Repr-Digest", "a=:Yg==:"}, http_header_view{"content-digest", "b=:Yg==:, a=:Yw==:"}};
     http_request_trailers trailers;
     EXPECT_EQ(trailers.append(fields), http_request_trailer_status::invalid_field);

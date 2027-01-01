@@ -2818,7 +2818,7 @@ public:
 
 | 成员 | 语义 |
 | --- | --- |
-| `append(name, value)` / `append(const http_header_range_view&)` | 生成方追加，全有或全无：先对全部字段计预算并校验，任何一个失败则返回对应状态且对象不变；成功后以小写名复制保存并返回 `accepted`。`const http_header_range_view&` 统一接受任意满足 [`http_header_field_source`](#api-http-header-views-h) 的字段集合。不允许出现在请求 Trailer 中的名称报告 `forbidden_field`。分配失败抛 `std::bad_alloc`，对象不变。 |
+| `append(name, value)` / `append(const http_header_range_view&)` | 生成方追加，全有或全无：先对全部字段计预算并校验，任何一个失败则返回对应状态且对象不变；成功后以小写名复制保存并返回 `accepted`。已收到空的 `Content-Digest` 或 `Repr-Digest` 时，追加同名行会使合并后的字典以逗号开头，返回 `invalid_field`。`const http_header_range_view&` 统一接受任意满足 [`http_header_field_source`](#api-http-header-views-h) 的字段集合。不允许出现在请求 Trailer 中的名称报告 `forbidden_field`。分配失败抛 `std::bad_alloc`，对象不变。 |
 | `append_received(http_header_block&&)` | 接管解码器发布的请求 Trailer 字段块（HTTP/1 的 `decoder.extract_trailers()`，或 HTTP/2 / HTTP/3 消息结束事件的 `take_trailers()`）。每行必须是名称小写的合法普通字段，否则整段返回 `invalid_field`。所有传入行均计入字节和行数预算，超限返回 `section_too_large`；禁用字段计入预算后丢弃（RFC 9110 §6.5.1、RFC 9112 §7.1.2），其余行保持顺序。成功才消耗源块并返回 `accepted`；目标没有已保存字段时直接移入过滤后的块。 |
 | `adopt_validated(http_validated_request_trailers&&)` | 直接接管多路复用流已校验并计费的 `http_validated_request_trailers`（跳过重复语法校验）；合并预算超限时返回 `section_too_large` 且不改变原对象。 |
 | `take_fields() &&` | 移出已保存字段并把预算重置为 `http_trailer_section_budget()`；仅限右值调用。 |
