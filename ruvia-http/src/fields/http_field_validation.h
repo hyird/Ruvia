@@ -167,8 +167,7 @@ public:
 private:
     response_metadata_state metadata_;
     std::string_view date_;
-    bool content_location_seen_{false};
-    bool content_disposition_seen_{false};
+    std::uint64_t unindexed_singletons_{0};
     generated_response_lists lists_;
 };
 

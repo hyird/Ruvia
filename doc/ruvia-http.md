@@ -2601,7 +2601,7 @@ RFC 9111 / RFC 9213 缓存相关字段的解析与改写原语：`Cache-Control`
 | --- | --- |
 | `is_http_304_forbidden_header(name)` | 大小写不敏感地判断本库发送 `304` 时排除的字段：`Content-Type`、`Content-Length`、`Content-Range`、`Content-Encoding`、`Content-Language`、`Content-Disposition`、`Content-MD5`、`Content-Digest`、`Repr-Digest`、`Digest`、`Transfer-Encoding`、`Trailer`、`Forwarded`、`Early-Data`。该列表是本库发送策略，不是 RFC 对所有 `304` 的通用字段禁令。 |
 | `sanitize_http_304_response_headers(headers)` | 删除上述全部字段；不会失败 |
-| `merge_http_304_response_headers(cached, not_modified, rfc850_reference = std::nullopt)` | RFC 9111 §3.2、§4.3.4 刷新：按下一行的 `rfc850_reference` 解释两方的日期校验器。只采用名称与值合法、非逐跳、未被 `Connection` 提名（见 [`"ruvia/http_proxy_forwarding.h"`](#api-http-proxy-forwarding-h)）的字段。缓存合并继续保护上表中除 `Content-Language` 和 `Content-Disposition` 外的字段；这两项可更新语言、下载文件名等元数据而不改动正文。出现的字段名替换存储块的全部同名行；列表按 `304` 的原顺序写回，未出现的字段保留（`Age` 除外）。重复 `Expires` 只取首行（§4.2.1）；任一方重复 `Date`、`ETag` 或 `Last-Modified` 时匹配返回 `none`；待合并的 `Content-Location` 或 `Retry-After` 重复时也拒绝刷新，不取末行覆盖。输入可整体或部分借用存储块。所有支持的目标均保证全部成功或原子回滚至原样；可能抛出 `std::bad_alloc`。 |
+| `merge_http_304_response_headers(cached, not_modified, rfc850_reference = std::nullopt)` | RFC 9111 §3.2、§4.3.4 刷新：按下一行的 `rfc850_reference` 解释两方的日期校验器。只采用名称与值合法、非逐跳、未被 `Connection` 提名（见 [`"ruvia/http_proxy_forwarding.h"`](#api-http-proxy-forwarding-h)）的字段。缓存合并继续保护上表中除 `Content-Language` 和 `Content-Disposition` 外的字段；这两项可更新语言、下载文件名等元数据而不改动正文。出现的字段名替换存储块的全部同名行；列表按 `304` 的原顺序写回，未出现的字段保留（`Age` 除外）。重复 `Expires` 只取首行（§4.2.1）；任一方重复 `Date`、`ETag` 或 `Last-Modified` 时匹配返回 `none`。除 `Age` 和 `Expires` 外，待合并的已知单值字段（如 `Server`、`Location`、`Content-Disposition`）重复时，所有存储目标均返回 `false`，原缓存不变。输入可整体或部分借用存储块。可能抛出 `std::bad_alloc`。 |
 | `match_http_cache_validators(cached, validating, rfc850_reference = std::nullopt)` | 强校验器独立匹配：相同的强 ETag 或相同且双方均以 `Date` 证实为强的 `Last-Modified` 任一成立即为 `strong`，即使另一项变化；因此可采纳新增或变化的合法 ETag。非法或重复的 ETag 不参与回退。`304` 含强校验器时，弱匹配不足以刷新；否则新弱标签使用弱比较，无新标签时比较 `Last-Modified`（[RFC 9111 §4.3.4](https://www.rfc-editor.org/rfc/rfc9111.html#section-4.3.4)）。`rfc850_reference` 为解析 `Last-Modified` / `Date` 时传给 [`parse_http_date`](#api-http-date-h) 的 RFC 850 两位年份 50 年滚动窗口基准（默认 `std::nullopt` 拒绝 RFC 850 日期）；闰秒与下一秒不相等，库以 60 秒为时钟安全余量并计入闰秒（RFC 9110 §8.8.2.2）。显式 Content-Encoding 须按存储编码栈的顺序匹配；`x-gzip` / `gzip`、`x-compress` / `compress` 各自等价，缺省则保留存储编码。返回 `none` 表示不匹配，`unvalidated` 表示双方均无校验器。 |
 | `weaken_http_cache_etag(headers)` | 编码转换后复用实体标签规则弱化 ETag；重复或非法标签拒绝且不修改，缺省或已经弱化成功。 |
 
@@ -5054,7 +5054,7 @@ Extended CONNECT 请求头由连接成员 `submit_websocket_request_head` 发起
 | `eof` | 传输未经 Close 帧结束（RFC 6455 §7.1.5，对应 1006），含截断帧 |
 | `protocol_error` | 帧或消息非法（如未掩码 / 多余掩码、保留 opcode 或位、非法分片或控制帧），本端已发 Close `1002` |
 | `invalid_payload_data` | 文本消息或 Close 原因不是 UTF-8，已发 `1007`。未压缩文本分片允许字符跨片；一旦前缀已不可能补全为合法 UTF-8，立即失败，不再处理后续控制帧 |
-| `message_too_large` | 帧声明、分片累计、解压后消息或接收存储预算超过接收上限，已发 `1009`。若非最终文本分片末尾是合法的 UTF-8 前缀，但剩余消息额度不足以补全该字符，也立即发 `1009`，不等待续帧 |
+| `message_too_large` | 帧声明、分片累计、解压后消息或接收存储预算超过接收上限，已发 `1009`。若非最终文本分片末尾是合法的 UTF-8 前缀，但剩余消息额度不足以补全该字符，也立即发 `1009`。对未压缩的最终续帧，收到首字节即可确定补全字符所需的最小载荷；接收缓冲区放不下该帧时不再等待 |
 | `timeout` | 驱动期限：心跳 Pong、关闭握手或操作超时（由驱动经 `abort(timeout)` 记录） |
 | `aborted` | 本地结束：`abort()`、本地故障或会话拆除 |
 | `io_error` | 传输读写失败（由驱动经 `abort(io_error)` 记录） |

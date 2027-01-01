@@ -242,6 +242,18 @@ struct http_field_classification final {
         return !name_.empty() || is_valid_http_header_name(input);
     }
 
+    // Section-local identity, not a response lookup slot. The two unindexed
+    // singletons must obey the same rules on append, emission and refresh.
+    [[nodiscard]] std::uint64_t response_singleton_bit() const noexcept {
+        if (response_bit_ != 0) {
+            return response_header_append_forbidden(response_bit_) ? response_bit_ : 0;
+        }
+        if (kind_ == http_field_kind::content_location) {
+            return std::uint64_t{1} << 32;
+        }
+        return name_ == "content-disposition" ? std::uint64_t{1} << 33 : 0;
+    }
+
     // RFC 7541 §7.1.3 / RFC 9204 §4.2.1.
     [[nodiscard]] constexpr bool never_indexed() const noexcept {
         return is_request_credential_field(kind_) || response_bit_ == response_header_set_cookie;

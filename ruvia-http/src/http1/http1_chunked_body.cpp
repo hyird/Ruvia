@@ -11,6 +11,7 @@
 #include <utility>
 #include <variant>
 
+#include "fields/http_field_text.h"
 #include "fields/http_field_validation.h"
 #include "http1/http1_head.h"
 #include "message/http_message_access.h"
@@ -34,29 +35,21 @@ struct http_chunk_size_line final {
 };
 
 bool is_valid_http_chunk_extension(std::string_view value) noexcept {
-    const auto skip_bws = [&value]() noexcept {
-        while (!value.empty() && is_http_ows_char(value.front())) {
-            value.remove_prefix(1);
-        }
-    };
-
     // RFC 9112 §7.1.1: BWS belongs to a delimiter, never to the line end.
     while (!value.empty()) {
-        skip_bws();
+        detail::skip_http_ows(value);
         if (!value.starts_with(';')) {
             return false;
         }
         value.remove_prefix(1);
-        skip_bws();
-        const auto name_size = http_token_prefix_size(value);
-        if (name_size == 0) {
+        detail::skip_http_ows(value);
+        if (detail::take_http_token(value).empty()) {
             return false;
         }
-        value.remove_prefix(name_size);
         if (value.empty()) {
             return true;
         }
-        skip_bws();
+        detail::skip_http_ows(value);
         if (value.starts_with(';')) {
             continue;
         }
@@ -64,7 +57,7 @@ bool is_valid_http_chunk_extension(std::string_view value) noexcept {
             return false;
         }
         value.remove_prefix(1);
-        skip_bws();
+        detail::skip_http_ows(value);
         const auto size = value.starts_with('"') ? http_quoted_string_size(value) : http_token_prefix_size(value);
         if (size == 0) {
             return false;

@@ -167,7 +167,7 @@ void validate_response_header_value(const http_field_classification& field, std:
 }
 
 void require_appendable_header(const http_field_classification& field, const http_response_headers& headers, std::string_view value, http_field_list_role role) {
-    if (field.kind_ == http_field_kind::content_location || field.name_ == "content-disposition" || response_header_append_forbidden(field.response_bit_)) {
+    if (field.response_singleton_bit() != 0) {
         throw std::invalid_argument("HTTP response header cannot be appended");
     }
     if (is_dictionary_field(field.kind_)) {

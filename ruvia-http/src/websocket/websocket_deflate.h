@@ -101,6 +101,14 @@ public:
     static constexpr int max_window_bits = 15;
     static constexpr std::size_t max_history_bytes = std::size_t{1} << max_window_bits;
 
+    [[nodiscard]] static constexpr bool valid_window_bits(int bits) noexcept {
+        return bits >= min_window_bits && bits <= max_window_bits;
+    }
+
+    [[nodiscard]] static constexpr bool valid_windows(const websocket_compression& compression) noexcept {
+        return valid_window_bits(compression.server_max_window_bits_.value_or(max_window_bits)) && valid_window_bits(compression.client_max_window_bits_.value_or(max_window_bits));
+    }
+
     struct direction_options final {
         bool context_takeover_{true};
         int window_bits_{max_window_bits};

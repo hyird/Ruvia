@@ -165,7 +165,7 @@ struct websocket_deflate_decoder::impl_type final {
 };
 
 websocket_deflate_encoder::websocket_deflate_encoder(websocket_deflate_message_options options) {
-    if (options.window_bits_ < detail::websocket_deflate::min_window_bits || options.window_bits_ > detail::websocket_deflate::max_window_bits) {
+    if (!detail::websocket_deflate::valid_window_bits(options.window_bits_)) {
         throw std::invalid_argument("invalid WebSocket DEFLATE window");
     }
     validate_websocket_zlib_options({.compression_level_ = options.compression_level_, .mem_level_ = options.mem_level_});
@@ -209,7 +209,7 @@ websocket_deflate_message_options websocket_deflate_encoder::options() const noe
 }
 
 websocket_deflate_decoder::websocket_deflate_decoder(int window_bits) {
-    if (window_bits < detail::websocket_deflate::min_window_bits || window_bits > detail::websocket_deflate::max_window_bits) {
+    if (!detail::websocket_deflate::valid_window_bits(window_bits)) {
         throw std::invalid_argument("invalid WebSocket DEFLATE window");
     }
     impl_ = std::make_unique<impl_type>(window_bits);

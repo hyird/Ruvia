@@ -6,6 +6,7 @@
 #include <string_view>
 #include <system_error>
 
+#include "fields/http_field_text.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_field_syntax.h"
 
@@ -82,33 +83,28 @@ public:
             return http_content_length_parse_status::invalid;
         }
         const auto* const end = field_value.data() + field_value.size();
-        const auto skip_ows = [end](const char* cursor) noexcept {
-            while (cursor != end && is_http_ows_char(*cursor)) {
-                ++cursor;
-            }
-            return cursor;
-        };
         auto parsed_value = value_;
-        auto* cursor = skip_ows(field_value.data());
         for (;;) {
+            skip_http_ows(field_value);
             std::uint64_t member{};
-            const auto [digits_end, error] = std::from_chars(cursor, end, member);
+            const auto [digits_end, error] = std::from_chars(field_value.data(), end, member);
             if (error != std::errc{}) {
                 return http_content_length_parse_status::invalid;
             }
-            const auto* const next = skip_ows(digits_end);
-            if (next != end && *next != ',') {
+            field_value = std::string_view(digits_end, end);
+            skip_http_ows(field_value);
+            if (!field_value.empty() && field_value.front() != ',') {
                 return http_content_length_parse_status::invalid;
             }
             if (parsed_value && *parsed_value != member) {
                 return http_content_length_parse_status::conflicting;
             }
-            if (next == end) {
+            if (field_value.empty()) {
                 value_ = member;
                 return http_content_length_parse_status::ok;
             }
             parsed_value = member;
-            cursor = skip_ows(next + 1);
+            field_value.remove_prefix(1);
         }
     }
 

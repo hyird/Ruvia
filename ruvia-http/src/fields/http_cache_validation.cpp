@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "fields/http_date_parts.h"
+#include "fields/http_field_kind.h"
 #include "fields/http_field_text.h"
 #include "fields/http_field_validation.h"
 #include "fields/http_negotiation_common.h"
@@ -778,42 +779,37 @@ bool merge_http_304_response_headers(editable_http_headers cached_headers, const
     static constexpr http_connection_nominated_fields empty;
     const auto& nominated = validating.nominated_ ? *validating.nominated_ : empty;
     detail::http_header_descriptor_storage<http_header_view> lines;
-    // Validator fields are already unique. Reject ambiguous singleton
-    // metadata before committing any updates (RFC 9110 §5.3).
-    bool location_seen = false;
-    bool retry_seen = false;
-    bool age_seen = false;
-    bool expires_seen = false;
+    // Check before handing off to any storage adapter (RFC 9110 §5.3).
+    std::uint64_t seen = 0;
     for (auto field : not_modified_headers) {
         const auto name = field.name();
         // Reject malformed field lines before filtering (RFC 9110 §5.5).
         // Dropping one could promote a later Age or Expires to first place.
         const auto value = http_trim_ows(field.value());
-        if (!is_valid_http_header_name(name) || !is_valid_http_field_value_bytes(value)) {
+        const auto& classification = detail::classify_http_field_name(name);
+        if (!classification.valid_name(name) || !is_valid_http_field_value_bytes(value)) {
             return false;
         }
         if (is_http_hop_by_hop_or_nominated_field(name, nominated) || is_http_304_cache_merge_excluded_header(name)) {
             continue;
         }
-        field = http_header_view::forward(name, value);
-        if (http_ascii_equals_ignore_case(name, "Age")) {
-            // RFC 9111 §5.1: an invalid first Age is not repaired by a later one.
-            if (std::exchange(age_seen, true)) {
+        const auto singleton = classification.response_singleton_bit();
+        if ((seen & singleton) != 0) {
+            // RFC 9111 §§4.2.1, 5.1: only the first value counts, even
+            // when a malformed first Age was discarded.
+            if (singleton == detail::response_header_age || singleton == detail::response_header_expires) {
                 continue;
             }
+            return false;
+        }
+        seen |= singleton;
+        field = http_header_view::forward(name, value);
+        if (singleton == detail::response_header_age) {
             const auto age = parse_http_age_field(field.value());
             if (!age) {
                 continue;
             }
             field = {name, age->digits_};
-        } else if (http_ascii_equals_ignore_case(name, "Expires")) {
-            // RFC 9111 §4.2.1: use the first Expires value.
-            if (std::exchange(expires_seen, true)) {
-                continue;
-            }
-        } else if ((http_ascii_equals_ignore_case(name, "Content-Location") && std::exchange(location_seen, true)) ||
-            (http_ascii_equals_ignore_case(name, "Retry-After") && std::exchange(retry_seen, true))) {
-            return false;
         }
         lines.append(field);
     }

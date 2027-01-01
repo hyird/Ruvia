@@ -1368,20 +1368,15 @@ const http_field_classification* http_unframed_response_sender_validator::valida
     if (!valid_response_field_value(field, value, role) || !metadata_.accept(field.response_bit_, value, role)) {
         return nullptr;
     }
-    if (field.response_bit_ == 0 && !header.forwarded()) {
-        metadata_.observe_generated_extension(name);
-    }
-    if (kind == http_field_kind::content_location) {
-        if (content_location_seen_) {
+    if (field.response_bit_ == 0) {
+        const auto singleton = field.response_singleton_bit();
+        if ((unindexed_singletons_ & singleton) != 0) {
             return nullptr;
         }
-        content_location_seen_ = true;
-    }
-    if (field.name_ == "content-disposition") {
-        if (content_disposition_seen_) {
-            return nullptr;
+        unindexed_singletons_ |= singleton;
+        if (!header.forwarded()) {
+            metadata_.observe_generated_extension(name);
         }
-        content_disposition_seen_ = true;
     }
     if (!lists_.accept(kind, value, role)) {
         return nullptr;

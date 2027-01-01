@@ -1087,12 +1087,18 @@ TEST(RuviaHttpPublicApi, cache_304_rejects_ambiguous_metadata_even_with_a_matchi
     }
 
     auto cached = make_resp({tag, {"Age", "40"}, {"Cache-Control", "max-age=30"}});
-    for (const auto& pair : {std::array{http_header_view{"Date", kOriginDate}, http_header_view{"date", kOriginDate}}, std::array{http_header_view{"Last-Modified", kOriginDate}, http_header_view{"last-modified", "Sun, 06 Nov 1994 08:51:37 GMT"}}, std::array{http_header_view{"Content-Location", "/old"}, http_header_view{"content-location", "/new"}}, std::array{http_header_view{"Retry-After", "1"}, http_header_view{"retry-after", "2"}}}) {
+    std::vector<http_header> raw{{"ETag", tag.value()}, {"Age", "40"}, {"Cache-Control", "max-age=30"}};
+    for (const auto& pair : {std::array{http_header_view{"Date", kOriginDate}, http_header_view{"date", kOriginDate}}, std::array{http_header_view{"Last-Modified", kOriginDate}, http_header_view{"last-modified", "Sun, 06 Nov 1994 08:51:37 GMT"}}, std::array{http_header_view{"Content-Location", "/old"}, http_header_view{"content-location", "/new"}}, std::array{http_header_view{"Content-Disposition", "inline"}, http_header_view{"content-disposition", "attachment"}}, std::array{http_header_view{"Server", "edge-a"}, http_header_view{"server", "edge-b"}}, std::array{http_header_view{"Location", "/a"}, http_header_view{"location", "/b"}}, std::array{http_header_view{"Retry-After", "1"}, http_header_view{"retry-after", "2"}}}) {
         SCOPED_TRACE(pair[0].name());
-        EXPECT_FALSE(merge_304(cached, {tag, pair[0], {"Cache-Control", "max-age=90"}, pair[1]}));
-        EXPECT_EQ(cached.header("Cache-Control"), "max-age=30");
-        EXPECT_EQ(cached.header("Age"), "40");
-        EXPECT_FALSE(cached.header(pair[0].name()));
+        const std::array update{tag, pair[0], http_header_view{"Cache-Control", "max-age=90"}, pair[1]};
+        for (auto target : {ruvia::editable_http_headers(raw), ruvia::editable_http_headers(cached)}) {
+            EXPECT_FALSE(ruvia::merge_http_304_response_headers(target, update));
+            const auto headers = target.headers();
+            ASSERT_EQ(headers.size(), 3U);
+            EXPECT_EQ(headers[0].value(), tag.value());
+            EXPECT_EQ(headers[1].value(), "40");
+            EXPECT_EQ(headers[2].value(), "max-age=30");
+        }
     }
 }
 
@@ -1191,11 +1197,6 @@ TEST(RuviaHttpPublicApi, cache_304_freshening_header_merge_aliasing_and_atomicit
         const auto res = target.headers();
         EXPECT_TRUE(res.size() == 2U && res[0].value() == "text/plain" && res[1].value() == "preserved");
     }
-
-    auto atomic = make_resp({{"ETag", "\"v1\""}, {"X-Trace", "kept"}, {"Age", "60"}});
-    const auto orig_count = atomic.headers().size();
-    EXPECT_THROW((void)merge_304(atomic, {{"ETag", "\"v1\""}, {"Server", "edge-a"}, {"Server", "edge-b"}}), std::invalid_argument);
-    EXPECT_TRUE(atomic.header("ETag") == "\"v1\"" && atomic.header("Age") == "60" && !atomic.header("Server") && atomic.headers().size() == orig_count);
 
     // Replaces multiline Cache-Control, Allow, Accept-Ranges; preserves omitted Date/Expires/CC/Vary; uses first Expires & Age.
     auto cc_rep = make_resp({{"Content-Type", "text/plain"}, {"ETag", "\"v1\""}, {"Cache-Control", "max-age=30, must-revalidate"}, {"cache-control", "stale-if-error=15"}}, "cached representation");

@@ -154,15 +154,7 @@ public:
         if (role_ != websocket_protocol_role::server && role_ != websocket_protocol_role::client) {
             throw std::invalid_argument("invalid WebSocket connection role");
         }
-        const websocket_deflate::direction_options server{
-            .context_takeover_ = !compression.server_no_context_takeover_,
-            .window_bits_ = compression.server_max_window_bits_.value_or(websocket_deflate::max_window_bits),
-        };
-        const websocket_deflate::direction_options client{
-            .context_takeover_ = !compression.client_no_context_takeover_,
-            .window_bits_ = compression.client_max_window_bits_.value_or(websocket_deflate::max_window_bits),
-        };
-        if (server.window_bits_ < websocket_deflate::min_window_bits || server.window_bits_ > websocket_deflate::max_window_bits || client.window_bits_ < websocket_deflate::min_window_bits || client.window_bits_ > websocket_deflate::max_window_bits) {
+        if (!websocket_deflate::valid_windows(compression)) {
             throw std::invalid_argument("invalid WebSocket compression window");
         }
         if (role_ == websocket_protocol_role::client && mask_key_generator_ == nullptr) {
@@ -170,6 +162,14 @@ public:
         }
         validate_websocket_zlib_options(options.deflater_);
         if (compression.enabled_) {
+            const websocket_deflate::direction_options server{
+                .context_takeover_ = !compression.server_no_context_takeover_,
+                .window_bits_ = compression.server_max_window_bits_.value_or(websocket_deflate::max_window_bits),
+            };
+            const websocket_deflate::direction_options client{
+                .context_takeover_ = !compression.client_no_context_takeover_,
+                .window_bits_ = compression.client_max_window_bits_.value_or(websocket_deflate::max_window_bits),
+            };
             const bool local_is_server = role_ == websocket_protocol_role::server;
             deflate_.emplace(websocket_deflate::options{
                 .shared_ = options.shared_deflate_,

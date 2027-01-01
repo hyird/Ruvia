@@ -30,6 +30,7 @@
 #include "ruvia/http_status.h"
 #include "ruvia/websocket_handshake.h"
 #include "ruvia/websocket_protocol.h"
+#include "websocket/websocket_deflate.h"
 #include "websocket/websocket_negotiation.h"
 
 namespace ruvia {
@@ -177,10 +178,7 @@ struct client_offer_plan final {
 
 [[nodiscard]] client_offer_plan make_client_offer_plan(const websocket_client_negotiation_config_view& config) {
     const auto& offer = config.deflate_.compression_;
-    auto valid_window = [](std::optional<int> window_bits) {
-        return !window_bits || (*window_bits >= 8 && *window_bits <= 15);
-    };
-    if (!valid_window(offer.server_max_window_bits_) || !valid_window(offer.client_max_window_bits_) || (offer.client_max_window_bits_ && !config.deflate_.offer_client_max_window_bits_)) {
+    if (!detail::websocket_deflate::valid_windows(offer) || (offer.client_max_window_bits_ && !config.deflate_.offer_client_max_window_bits_)) {
         throw std::invalid_argument("invalid WebSocket client deflate offer");
     }
     validate_websocket_zlib_options(config.deflate_.deflater_);

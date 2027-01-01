@@ -132,26 +132,21 @@ websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer, std
     const auto available = raw.size();
     const bool masked = options.masking_ == websocket_frame_masking::masked;
     const auto mask_bytes = masked ? std::size_t{4} : std::size_t{0};
-    if (available < 2) {
-        // Every legal first octet admits a zero-length payload with the
-        // expected mask bit. Fail on impossible flags or opcodes now, even
-        // if the peer never sends the length (RFC 6455 §§5.2, 5.4–5.5).
-        if (available == 1 && !decode_websocket_frame_start(raw[0], masked ? std::byte{0x80} : std::byte{}, options)) {
-            return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
-        }
-        if (available != 0 && options.max_frame_bytes_ < 2 + mask_bytes) {
-            return {0, websocket_frame_read_failure(websocket_protocol_failure::message_too_large)};
-        }
+    if (available == 0) {
         return {0, websocket_frame_need_input{}};
     }
-    std::uint64_t length = std::to_integer<unsigned int>(raw[1]) & 0x7FU;
-    std::size_t header_size = 2;
-
-    const auto frame_start = decode_websocket_frame_start(raw[0], raw[1], options);
+    // Check the opcode and flags even before the length octet arrives.
+    const auto second = available == 1 ? (masked ? std::byte{0x80} : std::byte{}) : raw[1];
+    const auto frame_start = decode_websocket_frame_start(raw[0], second, options);
     if (!frame_start) {
         return {0, websocket_frame_read_failure(websocket_protocol_failure::protocol_error)};
     }
-    if (length >= 126) {
+    const auto minimum_payload = frame_start->kind() == websocket_frame_kind::continuation && frame_start->final() ? options.pending_utf8_bytes_ : 0;
+    std::size_t header_size = 2;
+    // Before the length arrives, apply the same limits to the shortest
+    // possible payload. A final continuation must finish a split scalar.
+    std::uint64_t length = available == 1 ? minimum_payload : std::to_integer<unsigned int>(second) & 0x7FU;
+    if (available >= 2 && length >= 126) {
         // RFC 6455 §§5.2, 10.4: zero-fill missing low octets to bound the
         // payload before asking for more input. A minimal encoding also
         // imposes a lower bound even when only the marker has arrived.
@@ -184,7 +179,7 @@ websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer, std
     }
     // RFC 6455 §§5.6, 8.1: only a non-final fragment can defer the
     // remaining UTF-8 bytes. No masking key or payload can change this.
-    if (frame_start->kind() == websocket_frame_kind::continuation && frame_start->final() && length < options.pending_utf8_bytes_) {
+    if (length < minimum_payload) {
         return {0, websocket_frame_read_failure(websocket_protocol_failure::invalid_payload_data)};
     }
     // The length prefix already gives a lower bound. A smaller feed

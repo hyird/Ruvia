@@ -1127,6 +1127,20 @@ TEST(Ruvia, ws_owned_input_rejects_frames_that_cannot_fit_after_backpressure) {
         feed_ok(short_header, prefix);
         expect_error(short_header, 1009, websocket_termination::message_too_large);
     }
+    // FIN alone commits the next frame to all three remaining UTF-8 bytes.
+    for (const auto capacity : {4U, 5U}) {
+        websocket_protocol text({.role_ = websocket_protocol_role::client, .mask_key_generator_ = &zero_mask, .max_buffered_input_bytes_ = positive_size(capacity)});
+        feed_ok(text, "\x01\x01\xf0"sv);
+        ASSERT_FALSE(text.next_event());
+        feed_ok(text, "\x80"sv);
+        if (capacity == 4) {
+            expect_error(text, 1009, websocket_termination::message_too_large);
+        } else {
+            ASSERT_FALSE(text.next_event());
+            feed_ok(text, "\x03\x90\x80\x80"sv);
+            expect_message(text, "\xf0\x90\x80\x80"sv);
+        }
+    }
     websocket_protocol exact({.max_buffered_input_bytes_ = positive_size(134)});
     const std::string payload(126, 'x');
     feed_ok(exact, "\x82\xfe"sv);
