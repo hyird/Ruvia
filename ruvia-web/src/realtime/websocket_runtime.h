@@ -165,15 +165,11 @@ public:
         write_in_progress_ = true;
     }
 
-    void release() noexcept {
+    void finish() noexcept {
         if (!write_in_progress_) {
             std::terminate();
         }
         write_in_progress_ = false;
-    }
-
-    void finish() noexcept {
-        release();
         signal_.notify();
     }
 
@@ -383,7 +379,6 @@ private:
     void record_peer_close(const websocket_close_event& close_event) noexcept {
         peer_close_.record(close_event);
     }
-    void notify_write_idle() noexcept;
     [[nodiscard]] bool has_operations_to_drain() const noexcept {
         return reading_ || write_active_ || write_lane_.write_in_progress();
     }

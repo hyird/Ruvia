@@ -15,7 +15,9 @@
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
+#include "http_client_result.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/websocket.h"
 #include "ruvia/websocket_protocol.h"
@@ -110,6 +112,35 @@ TEST(Ruvia, websocket_session_runs_over_caller_owned_tcp_sockets) {
     };
     ruvia::test::run_worker_tasks(att, serve(srv_sock, srv_end, close_reason), connect(cli_sock, echoed, cli_end, close_reason));
     EXPECT_TRUE(echoed == "composed" && srv_end == ruvia::websocket_termination::peer_close && cli_end == ruvia::websocket_termination::local_close);
+}
+
+TEST(Ruvia, websocket_cancelled_final_fragment_cannot_absorb_the_next_message) {
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::worker_attachment att(io);
+    auto [server, peer] = make_socket_pair(io);
+    auto serve = [](asio::ip::tcp::socket& socket) -> ruvia::task<void> {
+        ruvia::native_duplex_byte_transport<asio::ip::tcp::socket> transport(socket);
+        ruvia::websocket_runtime session(transport.transport(), ruvia::worker_ref::current(), {});
+        auto ws = session.open();
+        ruvia::stop_source stop;
+        auto message = ws.begin_text();
+        ruvia::http_client_test::check_client(co_await message.write("part"));
+        auto finish = std::move(message).finish("end", {.stop_token_ = stop.token()});
+        stop.request_stop();
+        const auto cancelled = co_await std::move(finish);
+        EXPECT_TRUE(!cancelled && cancelled.error() == std::errc::operation_canceled);
+        EXPECT_EQ(ws.termination(), ruvia::websocket_termination::aborted);
+        const auto next = co_await ws.text("new");
+        EXPECT_TRUE(!next && next.error() == std::errc::not_connected);
+        co_await session.join();
+    };
+    ruvia::test::run_worker_tasks(att, serve(server));
+    ASSERT_FALSE(server.is_open());
+    std::string wire;
+    std::error_code ec;
+    asio::read(peer, asio::dynamic_buffer(wire), ec);
+    EXPECT_EQ(ec, asio::error::eof);
+    EXPECT_EQ(wire, "\x01\x04part");
 }
 
 TEST(Ruvia, websocket_session_closes_native_transport_after_protocol_failure) {

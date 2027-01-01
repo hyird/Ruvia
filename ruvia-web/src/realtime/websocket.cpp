@@ -48,13 +48,13 @@ struct final_fragment_guard final {
         message_id_(other.message_id_) {}
     final_fragment_guard& operator=(final_fragment_guard&&) = delete;
     ~final_fragment_guard() {
-        if (state_ != nullptr && state_->lane_.active() && state_->fragmented_message_active_ && state_->fragmented_message_sequence_ == message_id_) {
+        if (state_ != nullptr && state_->lane_.active() && owns_fragmented_message(*state_, message_id_)) {
             state_->fragmented_message_active_ = false;
             state_->abort();
         }
     }
     void release() noexcept {
-        if (state_ != nullptr && state_->fragmented_message_active_ && state_->fragmented_message_sequence_ == message_id_) {
+        if (state_ != nullptr && owns_fragmented_message(*state_, message_id_)) {
             state_->fragmented_message_active_ = false;
         }
         state_ = nullptr;
@@ -65,6 +65,9 @@ struct final_fragment_guard final {
 // RFC 6455 §5.4: only control frames may interrupt that writer's message.
 // The final fragment releases the data lane of its fragmented message.
 ruvia::task<tl::expected<void, std::error_code>> write_websocket_payload(ruvia::detail::websocket_state& state, ruvia::websocket_opcode opcode, ruvia::outbound_bytes payload_value, bool compress, ruvia::detail::websocket_write_extent extent, ruvia::operation_options operation, std::uint64_t message_id, final_fragment_guard final_guard) {
+    // Resolve the final fragment before reporting completion, even if the
+    // caller retains the completed coroutine frame.
+    auto pending_final = std::move(final_guard);
     auto lease = state.lane_.claim_write("concurrent websocket output operations are not supported");
     if (extent == ruvia::detail::websocket_write_extent::message) {
         if (opcode == ruvia::websocket_opcode::text || opcode == ruvia::websocket_opcode::binary) {
@@ -74,8 +77,8 @@ ruvia::task<tl::expected<void, std::error_code>> write_websocket_payload(ruvia::
         throw std::logic_error("websocket message writer is finished");
     }
     const auto result = co_await state.core_.write(opcode, payload_value.text(), compress, extent, std::move(operation));
-    if (extent == ruvia::detail::websocket_write_extent::final_fragment) {
-        final_guard.release();
+    if (result && extent == ruvia::detail::websocket_write_extent::final_fragment) {
+        pending_final.release();
     }
     co_return result;
 }

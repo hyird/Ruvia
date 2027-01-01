@@ -107,6 +107,10 @@ public:
         }
         if (options.stop_token_.has_state()) {
             cancellation_.arm(connection.worker_, options.stop_token_, function_ref<void() noexcept>::from_member<&operation_interrupt_registration::cancel>(*this));
+            // A stop from another thread may still be queued on this worker.
+            if (options.stop_token_.stop_requested()) {
+                cancel();
+            }
         }
     }
 
@@ -178,7 +182,7 @@ public:
                 std::terminate();
             }
             connection_->write_active_ = false;
-            connection_->notify_write_idle();
+            connection_->write_lane_.notify();
         }
     }
 
@@ -402,11 +406,10 @@ void websocket_runtime_core::resume_pong_window_on_read_start() noexcept {
 }
 
 void websocket_runtime_core::finish_write(pong_window_policy pong_window) noexcept {
-    write_lane_.release();
     if (pong_window == pong_window_policy::restart && liveness_clock_.awaiting_pong()) {
         liveness_clock_.restart_pong_window(steady_stamp_ms());
     }
-    write_lane_.notify();
+    write_lane_.finish();
 }
 
 void websocket_runtime_core::heartbeat_tick(std::int64_t now) noexcept {
@@ -537,6 +540,9 @@ task<tl::expected<std::optional<websocket_message>, std::error_code>> websocket_
         const duplex_read_check check_interrupt{this, &throw_if_read_interrupted_thunk};
         try {
             for (;;) {
+                // A cancelled read must not consume a buffered message, even
+                // when the preceding automatic Pong completed successfully.
+                throw_if_read_interrupted();
                 std::optional<websocket_event> event;
                 {
                     // RFC 6455 sections 5.5.1/5.5.2: poll() may queue an
@@ -755,19 +761,15 @@ task<tl::expected<void, std::error_code>> websocket_runtime_core::write_owned(we
             if (borrowed_frame.submitted()) {
                 co_await flush_protocol_output_now();
                 borrowed_frame.release();
+            } else {
+                io_error = std::make_error_code(std::errc::not_connected);
             }
         } catch (const std::system_error& error) {
-            if (write_interrupt_.has_value()) {
-                interrupted = write_interrupt_;
-            } else {
-                io_error = error.code();
-            }
-        } catch (...) {
-            if (!write_interrupt_.has_value()) {
-                throw;
-            }
-            interrupted = write_interrupt_;
+            io_error = error.code();
         }
+        // Cancellation may win after the transport has queued a successful
+        // write completion, not just on the exceptional path.
+        interrupted = write_interrupt_;
     }
     if (interrupted.has_value()) {
         co_return tl::unexpected(std::make_error_code(*interrupted == interrupt_reason::timed_out ? std::errc::timed_out : std::errc::operation_canceled));
@@ -842,13 +844,7 @@ task<tl::expected<void, std::error_code>> websocket_runtime_core::close(websocke
             }
             handshake_timed_out = awaiting_peer_close && protocol_.termination() == websocket_termination::timeout;
         } catch (const std::system_error& error) {
-            if (!write_interrupt_.has_value()) {
-                io_error = error.code();
-            }
-        } catch (...) {
-            if (!write_interrupt_.has_value()) {
-                throw;
-            }
+            io_error = error.code();
         }
         interrupted = write_interrupt_;
     }
@@ -901,10 +897,6 @@ task<void> websocket_runtime_core::detach_and_drain_writes() {
         auto facade = std::exchange(facade_, nullptr);
         co_await facade->lane_.scope().close_and_join();
     }
-}
-
-void websocket_runtime_core::notify_write_idle() noexcept {
-    write_lane_.notify();
 }
 
 bool websocket_runtime_core::accept_submitted_frame(websocket_frame_submit_status status) {
@@ -999,7 +991,7 @@ void websocket_runtime_core::abort_transport(websocket_termination cause, transp
     const auto disposition = protocol_.abort(cause);
     if (mode == transport_abort_mode::force || disposition == websocket_abort_disposition::abort_transport) {
         close_stream();
-        notify_write_idle();
+        write_lane_.notify();
     }
 }
 
