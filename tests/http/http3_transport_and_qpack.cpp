@@ -1944,6 +1944,33 @@ TEST(Ruvia, http3_datagrams_abort_only_an_open_request_without_datagram_semantic
     EXPECT_TRUE(has_local_reset_pair(rejected, id, ruvia::http3_error_code::datagram_error));
 }
 
+TEST(Ruvia, http3_rejected_connect_discards_datagrams_without_canceling_the_error_response) {
+    http3_peers peers({.settings_ = {.enable_h3_datagram_ = true}, .enable_connect_protocol_ = true}, {.settings_ = {.enable_h3_datagram_ = true}});
+    ASSERT_TRUE(peers.exchange_settings());
+    constexpr std::array headers{ruvia::http_header_view{"capsule-protocol", "?1"}};
+    ASSERT_TRUE(peers.deliver_request_head(0, {.method_ = "CONNECT", .protocol_ = "example", .authority_ = "example.test", .headers_ = headers}));
+    ASSERT_TRUE(peers.client_.datagram_prefix(0));
+
+    ruvia::http_response response;
+    response.status(ruvia::http_status::forbidden);
+    ASSERT_TRUE(peers.server_.submit_streaming_response_head(0, std::move(response)));
+    http3_event_log client;
+    ASSERT_TRUE(peers.to_client(client));
+    ASSERT_EQ(client.headers_.size(), 1U);
+    ASSERT_TRUE(client.headers_.front().status_);
+    EXPECT_EQ(client.headers_.front().status_->status(), ruvia::http_status::forbidden);
+    constexpr std::array<std::byte, 1> datagram{};
+    for (auto* endpoint : {&peers.server_, &peers.client_}) {
+        EXPECT_FALSE(endpoint->datagram_prefix(0));
+        ASSERT_EQ(endpoint->read_datagram(datagram).status_, ruvia::http3_transport_status::accepted);
+        EXPECT_FALSE(endpoint->next_event());
+    }
+    ASSERT_EQ(peers.server_.submit_data(0, "denied", ruvia::http_stream_end::end_stream).status_, ruvia::http_data_submit_status::complete);
+    ASSERT_TRUE(peers.to_client(client));
+    EXPECT_EQ(client.data(0), "denied");
+    EXPECT_TRUE(client.ended(0));
+}
+
 TEST(Ruvia, http3_datagrams_follow_capsule_negotiation_and_each_stream_half) {
     http3_peers peers({.settings_ = {.enable_h3_datagram_ = true}, .enable_connect_protocol_ = true}, {.settings_ = {.enable_h3_datagram_ = true}});
     ASSERT_TRUE(peers.exchange_settings());

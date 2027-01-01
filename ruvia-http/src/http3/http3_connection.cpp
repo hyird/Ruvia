@@ -783,6 +783,11 @@ http3_transport_result http3_connection::read_datagram(std::span<const std::byte
         }
         return {};
     }
+    // RFC 9297 §3.2: a failed CONNECT did not establish a Capsule
+    // Protocol tunnel. Discard in-flight datagrams just like optimistic DATA.
+    if (stream->message_.connect_rejected()) {
+        return {};
+    }
     const auto content = payload.subspan(parsed->encoded_bytes_);
     impl_->events_.push(http3_event(http3_datagram_event(id, content, impl_->own_data_events_)));
     return {};

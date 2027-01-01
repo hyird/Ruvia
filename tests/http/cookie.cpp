@@ -820,6 +820,11 @@ TEST(RuviaHttpPublicApi, cookie_jar_expiry_precision_and_precedence) {
 }
 
 TEST(RuviaHttpPublicApi, cookie_jar_paths_targets_and_ordering) {
+    EXPECT_TRUE(http_cookie_jar::cookie_path_matches("", ""));
+    EXPECT_TRUE(http_cookie_jar::cookie_path_matches("/cart", ""));
+    EXPECT_FALSE(http_cookie_jar::cookie_path_matches("", "/"));
+    EXPECT_FALSE(http_cookie_jar::cookie_path_matches("cart", ""));
+
     const auto jan1 = sys_days{year{2024} / 1 / 1};
 
     // Absolute request target path extraction (including query-only target).

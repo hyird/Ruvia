@@ -143,13 +143,9 @@ bool http_cookie_jar::cookie_domain_matches(std::string_view host, std::string_v
 }
 
 bool http_cookie_jar::cookie_path_matches(std::string_view request_path, std::string_view cookie_path) noexcept {
-    if (cookie_path.empty() || cookie_path == "/") {
-        return !request_path.empty() && request_path.front() == '/';
-    }
-    if (!request_path.starts_with(cookie_path)) {
-        return false;
-    }
-    return request_path.size() == cookie_path.size() || cookie_path.back() == '/' || request_path[cookie_path.size()] == '/';
+    // RFC 10025 §5.1.4 compares the paths verbatim, including two empty paths.
+    return request_path.starts_with(cookie_path) &&
+        (request_path.size() == cookie_path.size() || cookie_path.ends_with('/') || request_path[cookie_path.size()] == '/');
 }
 
 bool http_cookie_jar::resolve_request_target(std::string_view& target) const noexcept {
@@ -189,7 +185,7 @@ std::string_view http_cookie_jar::default_cookie_path(std::string_view target) n
         return "/";
     }
     const auto slash = path.rfind('/');
-    return slash == 0 || slash == std::string_view::npos ? std::string_view("/") : path.substr(0, slash);
+    return slash == 0 ? std::string_view("/") : path.substr(0, slash);
 }
 
 std::size_t http_cookie_jar::stored_cookie::storage_bytes() const noexcept {

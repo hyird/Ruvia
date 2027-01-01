@@ -95,6 +95,11 @@ public:
     [[nodiscard]] bool can_send_datagram() const noexcept {
         return supports_datagrams() && (send_ == send_phase::connect_pending || send_ == send_phase::tunnel);
     }
+    [[nodiscard]] bool connect_rejected() const noexcept {
+        // A server discards the remaining request. A client still reads the
+        // rejection as an ordinary response, including its body and trailers.
+        return is_connect() && (receive_ == receive_phase::rejected_connect || receive_ == receive_phase::content || receive_ == receive_phase::trailers);
+    }
     void send_response_head(const http_binary_response_head_plan& plan, bool has_etag) noexcept;
     [[nodiscard]] bool sent_etag() const noexcept {
         return sent_etag_;
