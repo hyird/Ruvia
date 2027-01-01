@@ -1330,6 +1330,18 @@ TEST(Ruvia, negotiation_accepts_only_exact_thousandths_with_extra_decimal_places
     EXPECT_FALSE(parse_http_quality_value("0.125000"));
 }
 
+TEST(Ruvia, negotiation_accepts_quoted_numeric_weights_only_on_receipt) {
+    EXPECT_EQ(token_quality({R"(utf-8;Q="0.125")"}, "utf-8", http_accept_token_match_mode::charset), 125);
+    EXPECT_TRUE(http_accepts_encoding(R"(gzip;q="0.5", *;q=0)", "gzip"));
+    EXPECT_FALSE(http_accepts_encoding(R"(gzip;q="0", *)", "gzip"));
+    for (auto value : {R"(gzip;q="")", R"(gzip;q=" 1")", R"(gzip;q="0\.5")", R"(gzip;q="0.5"x)", R"(gzip;q="0.5)", R"(gzip;q="0.1,br")"}) {
+        EXPECT_FALSE(http_accepts_encoding(value, "gzip")) << value;
+    }
+    EXPECT_FALSE(is_valid_http_request_application_field("Accept", R"(text/plain;q="0.5")"));
+    EXPECT_FALSE(is_valid_http_response_field("Accept-Encoding", R"(gzip;q="1")"));
+    EXPECT_FALSE(parse_http_quality_value(R"("1")"));
+}
+
 TEST(Ruvia, negotiation_accepts_omitted_leading_zero_only_on_receipt) {
     EXPECT_EQ(media_quality({"text/*, text/plain;q=.125"}, "text/plain"), 125);
     EXPECT_EQ(token_quality({"en;Q=.5"}, "en-US", http_accept_token_match_mode::language_prefix), 500);
@@ -1452,7 +1464,7 @@ TEST(Ruvia, http_accept_media_type_specificity_parameters_and_limits) {
 
     // Empty parameter slots & quality/parameter validation consistency across field orders.
     for (const std::string_view off : {"text/plain;charset=utf-8", "text/plain;;charset=utf-8; ;"}) {
-        for (const auto& [field, exp_q] : std::array<std::pair<std::string_view, int>, 16>{{{"", 0}, {", ,", 0}, {"text/plain;", 1000}, {"text/plain; \t; charset=utf-8;;", 1000}, {"text/plain;;q=0.6; ;", 600}, {"text/plain;;q=0;;", 0}, {"text/*;;q=0.4;", 400}, {"*/*;;q=0.3;", 300}, {"text/plain;;q=;", 0}, {"text/plain;;q=\"0.6\";", 0}, {"text/plain;;q=0.6;;Q=0.8;", 0}, {"text/plain;;q=0.1234;", 0}, {"text/plain;;charset=;q=1;", 0}, {"text/plain;;charset =utf-8;q=1;", 0}, {"text/plain;;charset= utf-8;q=1;", 0}, {"text/plain;;charset=latin1;q=1;", 0}}}) {
+        for (const auto& [field, exp_q] : std::array<std::pair<std::string_view, int>, 16>{{{"", 0}, {", ,", 0}, {"text/plain;", 1000}, {"text/plain; \t; charset=utf-8;;", 1000}, {"text/plain;;q=0.6; ;", 600}, {"text/plain;;q=0;;", 0}, {"text/*;;q=0.4;", 400}, {"*/*;;q=0.3;", 300}, {"text/plain;;q=;", 0}, {"text/plain;;q=\"0.6\";", 600}, {"text/plain;;q=0.6;;Q=0.8;", 0}, {"text/plain;;q=0.1234;", 0}, {"text/plain;;charset=;q=1;", 0}, {"text/plain;;charset =utf-8;q=1;", 0}, {"text/plain;;charset= utf-8;q=1;", 0}, {"text/plain;;charset=latin1;q=1;", 0}}}) {
             EXPECT_EQ(media_quality({field}, off), exp_q) << field;
         }
     }
@@ -1461,7 +1473,7 @@ TEST(Ruvia, http_accept_media_type_specificity_parameters_and_limits) {
     EXPECT_TRUE(media_quality({gen_slot, spec_slot}, "text/plain;;charset=utf-8;") == 0 && media_quality({spec_slot, gen_slot}, "text/plain;;charset=utf-8;") == 0 && media_quality({gen_slot, spec_slot}, "text/plain;;charset=latin1;") == 800 && media_quality({spec_slot, gen_slot}, "text/plain;;charset=latin1;") == 800 && media_quality({gen_slot, "text/plain;q=0.2"}, "text/plain;") == 800 && media_quality({"text/plain;q=0.2", gen_slot}, "text/plain;") == 800);
 
     constexpr std::string_view prof_offered = R"(text/plain;profile="a;b=c";charset=UTF-8)";
-    for (const auto& [field, exp_q] : std::array<std::pair<std::string_view, int>, 11>{{{R"(text/plain;q=0.2;profile="a;b=c";charset=utf-8)", 200}, {R"(text/plain;charset="utf-8";profile="a;b=c";q=0.3)", 300}, {R"(text/plain;profile="a;b=c";q=0)", 0}, {R"(text/plain;q=invalid;profile="a;b=c")", 0}, {R"(text/plain;profile="a;b=c";q="0.5")", 0}, {R"(text/plain;q=;profile="a;b=c")", 800}, {R"(text/plain;q=0.5;Q=0.4;profile="a;b=c")", 800}, {R"(text/plain;profile="a;b=c"suffix;q=0.5)", 800}, {R"(text/plain;profile=a/b;q=0.5)", 800}, {R"(text/plain;profile="a;b=c";charset =utf-8;q=0.5)", 800}, {R"(text/plain;profile="a;b=c";charset= utf-8;q=0.5)", 800}}}) {
+    for (const auto& [field, exp_q] : std::array<std::pair<std::string_view, int>, 11>{{{R"(text/plain;q=0.2;profile="a;b=c";charset=utf-8)", 200}, {R"(text/plain;charset="utf-8";profile="a;b=c";q=0.3)", 300}, {R"(text/plain;profile="a;b=c";q=0)", 0}, {R"(text/plain;q=invalid;profile="a;b=c")", 0}, {R"(text/plain;profile="a;b=c";q="0.5")", 500}, {R"(text/plain;q=;profile="a;b=c")", 800}, {R"(text/plain;q=0.5;Q=0.4;profile="a;b=c")", 800}, {R"(text/plain;profile="a;b=c"suffix;q=0.5)", 800}, {R"(text/plain;profile=a/b;q=0.5)", 800}, {R"(text/plain;profile="a;b=c";charset =utf-8;q=0.5)", 800}, {R"(text/plain;profile="a;b=c";charset= utf-8;q=0.5)", 800}}}) {
         EXPECT_TRUE(media_quality({"text/*;q=0.8", field}, prof_offered) == exp_q && media_quality({field, "text/*;q=0.8"}, prof_offered) == exp_q) << field;
     }
 }
@@ -1623,7 +1635,7 @@ TEST(Ruvia, http_accept_language_and_charset_token_negotiation) {
     EXPECT_TRUE(token_quality({"de-DE;q=1"}, "de-DE-1996", exact) == 0 && token_quality({"de-DE;q=1", "*;q=0.8"}, "de-DE-1996", exact) == 800 && token_quality({"de-DE;q=1", "*;q=0.8", "DE-de-1996;q=0.2"}, "de-DE-1996", exact) == 200);
     for (const auto mode : {exact, lang}) {
         const std::string_view off = mode == exact ? "en" : "en-US";
-        for (const auto& [field, exp_q] : std::array<std::pair<std::string_view, int>, 19>{{{"en", 1000}, {"EN \t; \tQ=0.5", 500}, {"en;q=0", 0}, {"en;q=0.999", 999}, {"en;level=1", 0}, {"en;q=0.5;level=1", 0}, {"en;level=1;q=0.5", 0}, {"en;q=\"0.5\"", 0}, {"en;q=0.8;q=0.6", 0}, {"en;q =1", 1000}, {"en;q= 1", 1000}, {"en;q=0.1234", 0}, {"*;level=1", 0}, {"*;q=0.5;level=1", 0}, {"en;", 0}, {"en;;q=0.5", 0}, {"en;q=0.5;", 0}, {"*;;", 0}, {"*;q=0.4", 400}}}) {
+        for (const auto& [field, exp_q] : std::array<std::pair<std::string_view, int>, 19>{{{"en", 1000}, {"EN \t; \tQ=0.5", 500}, {"en;q=0", 0}, {"en;q=0.999", 999}, {"en;level=1", 0}, {"en;q=0.5;level=1", 0}, {"en;level=1;q=0.5", 0}, {"en;q=\"0.5\"", 500}, {"en;q=0.8;q=0.6", 0}, {"en;q =1", 1000}, {"en;q= 1", 1000}, {"en;q=0.1234", 0}, {"*;level=1", 0}, {"*;q=0.5;level=1", 0}, {"en;", 0}, {"en;;q=0.5", 0}, {"en;q=0.5;", 0}, {"*;;", 0}, {"*;q=0.4", 400}}}) {
             EXPECT_EQ(token_quality({field}, off, mode), exp_q) << field;
         }
         EXPECT_TRUE(token_quality({"en;q=0.6", "en;level=1"}, off, mode) == 600 && token_quality({"en;level=1", "en;q=0.6"}, off, mode) == 600);

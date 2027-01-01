@@ -779,8 +779,7 @@ void media_candidates::resume(std::span<media_offer> offers, std::string_view it
                 continue;
             }
         } else {
-            // A quoted qvalue is malformed (quality zero); skip its
-            // continuation up to the next parameter as on one line.
+            // A split weight contains an implicit comma, so it cannot be numeric.
             bool inside = true;
             remaining.remove_prefix(http_scan_unquoted_delimiter(remaining, 0, ';', inside));
         }
@@ -964,6 +963,9 @@ std::optional<std::string_view> negotiate_request_token(const http_request& requ
 }
 
 std::optional<int> detail::parse_negotiation_quality(std::string_view value, http_field_list_role role) noexcept {
+    if (role == http_field_list_role::recipient && value.size() >= 2 && value.front() == '"' && value.back() == '"') {
+        value = value.substr(1, value.size() - 2);
+    }
     const bool one = value.starts_with('1');
     if (one || value.starts_with('0')) {
         value.remove_prefix(1);
@@ -977,14 +979,18 @@ std::optional<int> detail::parse_negotiation_quality(std::string_view value, htt
     if (!value.starts_with('.') || (role == http_field_list_role::sender && value.size() > 4)) {
         return std::nullopt;
     }
+    value.remove_prefix(1);
     int quality = one ? 1000 : 0;
-    int scale = 100;
-    for (const char digit : value.substr(1)) {
-        if (digit < '0' || digit > (one || scale == 0 ? '0' : '9')) {
+    for (int scale = one ? 0 : 100; scale && !value.empty(); scale /= 10) {
+        const char digit = value.front();
+        if (digit < '0' || digit > '9') {
             return std::nullopt;
         }
         quality += (digit - '0') * scale;
-        scale /= 10;
+        value.remove_prefix(1);
+    }
+    if (value.find_first_not_of('0') != std::string_view::npos) {
+        return std::nullopt;
     }
     return quality;
 }
