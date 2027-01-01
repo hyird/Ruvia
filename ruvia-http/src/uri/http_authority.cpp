@@ -118,99 +118,11 @@ using detail::parse_ipv4_address;
     });
 }
 
-[[nodiscard]] std::size_t find_serialized_origin_ipv6_compression_index(const std::array<std::uint16_t, 8>& pieces) noexcept {
-    constexpr std::size_t no_compression = 8;
-    std::size_t longest_index = no_compression;
-    std::size_t longest_size = 1;
-    std::size_t found_index = no_compression;
-    std::size_t found_size = 0;
-
-    for (std::size_t piece_index = 0; piece_index < pieces.size(); ++piece_index) {
-        if (pieces[piece_index] != 0) {
-            if (found_size > longest_size) {
-                longest_index = found_index;
-                longest_size = found_size;
-            }
-            found_index = no_compression;
-            found_size = 0;
-            continue;
-        }
-        if (found_index == no_compression) {
-            found_index = piece_index;
-        }
-        ++found_size;
-    }
-    if (found_size > longest_size) {
-        return found_index;
-    }
-    return longest_index;
-}
-
-[[nodiscard]] bool append_serialized_origin_ipv6_hex(std::array<char, 39>& output, std::size_t& size, std::uint16_t value) noexcept {
-    bool emitted = false;
-    for (int shift = 12; shift >= 0; shift -= 4) {
-        const auto nibble = static_cast<unsigned>((value >> shift) & 0xFU);
-        if (nibble == 0 && !emitted && shift != 0) {
-            continue;
-        }
-        if (size == output.size()) {
-            return false;
-        }
-        output[size++] = lower_hex_digit(static_cast<int>(nibble));
-        emitted = true;
-    }
-    return true;
-}
-
-[[nodiscard]] bool append_serialized_origin_ipv6_byte(std::array<char, 39>& output, std::size_t& size, char byte) noexcept {
-    if (size == output.size()) {
-        return false;
-    }
-    output[size++] = byte;
-    return true;
-}
-
-[[nodiscard]] bool is_canonical_serialized_origin_ipv6(std::string_view literal, const std::array<std::uint16_t, 8>& pieces) noexcept {
-    std::array<char, 39> serialized{};
-    std::size_t size = 0;
-    const auto compression_index = find_serialized_origin_ipv6_compression_index(pieces);
-    bool ignore_zero = false;
-
-    for (std::size_t piece_index = 0; piece_index < pieces.size(); ++piece_index) {
-        if (ignore_zero && pieces[piece_index] == 0) {
-            continue;
-        }
-        if (ignore_zero) {
-            ignore_zero = false;
-        }
-        if (compression_index == piece_index) {
-            if (piece_index == 0) {
-                if (!append_serialized_origin_ipv6_byte(serialized, size, ':')) {
-                    return false;
-                }
-            }
-            if (!append_serialized_origin_ipv6_byte(serialized, size, ':')) {
-                return false;
-            }
-            ignore_zero = true;
-            continue;
-        }
-        if (!append_serialized_origin_ipv6_hex(serialized, size, pieces[piece_index])) {
-            return false;
-        }
-        if (piece_index != pieces.size() - 1 && !append_serialized_origin_ipv6_byte(serialized, size, ':')) {
-            return false;
-        }
-    }
-
-    return literal.size() == size && std::equal(serialized.begin(), serialized.begin() + static_cast<std::ptrdiff_t>(size), literal.begin());
-}
-
-// The canonical re-serialization (lowercase, no leading zeros, longest-run
-// "::", no dotted IPv4) is the gate; the RFC 3986 parser only supplies pieces.
+// WHATWG URL serializes even IPv4-mapped addresses as hexadecimal pieces.
 [[nodiscard]] bool is_valid_serialized_origin_ipv6(std::string_view literal) noexcept {
     const auto pieces = detail::parse_ipv6_address(literal);
-    return pieces.has_value() && is_canonical_serialized_origin_ipv6(literal, *pieces);
+    std::array<char, detail::ipv6_hex_capacity> text;
+    return pieces && literal == std::string_view(text.data(), detail::format_ipv6_hex(*pieces, text));
 }
 
 [[nodiscard]] std::optional<std::uint16_t> parse_serialized_origin_port(std::string_view value) noexcept {

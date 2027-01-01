@@ -319,6 +319,11 @@ TEST(Ruvia, model_binding_json_patch_compressed_strict_media_types_and_grouped_r
     for (const auto* t : {"application/json", "application/json; charset=utf-8", R"(application/merge-patch+json; charset="UTF-8")", "application/vnd.api+json", "application/json;charset=CsUtF8", R"(application/json; x=";charset=latin1"; charset="utf\8")"}) {
         EXPECT_TRUE(ruvia::is_json_media_type(t)) << t;
     }
+    for (const std::string label : {R"("Unicode-1-1-UTF\-8")", "unicode11utf8", "unicode20utf8", "X-Unicode20UTF8"}) {
+        EXPECT_TRUE(ruvia::is_json_media_type("application/json; charset=" + label)) << label;
+        EXPECT_TRUE(ruvia::is_form_urlencoded_media_type("application/x-www-form-urlencoded; charset=" + label)) << label;
+    }
+    EXPECT_FALSE(ruvia::is_json_media_type(R"(application/json; charset="unicode-1-1-utf-8x")"));
     for (const auto* t : {"application/+json", "text/plain+json", "application/json; charset=iso-8859-1"}) {
         EXPECT_FALSE(ruvia::is_json_media_type(t)) << t;
     }
@@ -431,6 +436,7 @@ TEST(Ruvia, request_input_selects_one_source_and_shares_query_options) {
 
         // Only the selected source is validated, including its unknown fields.
         expect_ok(app.dispatch(test_request::post(route + "?unknown=1").body(json, "application/vnd.api+json; charset=utf-8")), from_json);
+        expect_ok(app.dispatch(test_request::post(route).body(json, "application/json; charset=unicode-1-1-utf-8")), from_json);
         expect_ok(app.dispatch(test_request::post(target).form("primary[id]=5&items[0][id]=6&tags[]=a&tags[]=b")), R"({"primary":{"id":5},"items":[{"id":6}],"tags":["a","b"]})");
     }
 

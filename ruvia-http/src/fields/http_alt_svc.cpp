@@ -10,7 +10,6 @@
 #include "fields/http_field_text.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
-#include "ruvia/decimal_text.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header_views.h"
 #include "ruvia/url_encoding.h"
@@ -97,25 +96,6 @@ struct alt_svc_member final {
     return true;
 }
 
-[[nodiscard]] std::optional<std::uint64_t> parse_alt_svc_max_age(std::string_view field) noexcept {
-    if (!field.starts_with('"')) {
-        return parse_saturating_decimal(field);
-    }
-    http_quoted_string_cursor cursor(field);
-    unsigned char byte = 0;
-    if (!cursor.next(byte)) {
-        return std::nullopt;
-    }
-    std::uint64_t age = 0;
-    do {
-        if (byte < '0' || byte > '9') {
-            return std::nullopt;
-        }
-        age = accumulate_decimal_digit(age, static_cast<unsigned>(byte - '0'));
-    } while (cursor.next(byte));
-    return cursor.closed() && cursor.consumed() == field.size() ? std::optional(age) : std::nullopt;
-}
-
 [[nodiscard]] bool is_alt_svc_persist_one(std::string_view field) noexcept {
     if (!field.starts_with('"')) {
         return field == "1";
@@ -152,7 +132,7 @@ struct alt_svc_member final {
             if (age_seen) {
                 return false;
             }
-            const auto seconds = parse_alt_svc_max_age(param_value);
+            const auto seconds = detail::parse_delta_seconds(param_value);
             if (!seconds) {
                 return false;
             }

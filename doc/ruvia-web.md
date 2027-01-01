@@ -4714,7 +4714,7 @@ struct signup final : ruvia::model_base<signup,
 - **正文优先，空正文才取查询**：`request_input<T, options, status>` 与 `ruvia::read_input<T>(c, operation, parse_options)` 先沿用 `c.body().read_text_view()` 的正文读取、解码、缓存和大小限制。成功读到的解码后正文为零字节时，不论 `Content-Type` 是否匹配，都只绑定查询；没有查询时按空字段集应用默认值和必填校验。非空正文（包括空白、`{}`）只按 `Content-Type` 解析 JSON 或表单，不用查询补字段；读取、解码、超限、媒体类型、语法或校验错误均不改用查询。不要在它之前流式消费正文，已消费的字节不会重放。只需查询时用 `query_model<T, options, status>` 或 `ruvia::read_query<T>(c)`，它不读正文；只接受正文时用 `body_model<T, options, status>` 或 `ruvia::read_body_model<T>(c)`。
 - **按目标特化的解析选项**：路由绑定器与手动自由函数读取器按来源使用对应的专用选项类型（[`json_parse_options`](#api-validation-issue-h) 用于 `json_body`/`read_json`，[`form_parse_options`](#api-validation-issue-h) 用于 `form_body`/`query_model`/`read_form`/`read_query`，[`body_parse_options`](#api-validation-issue-h) 用于 `body_model`/`request_input`/`read_body_model`/`read_input`，[`model_parse_limits`](#api-validation-issue-h) 用于 `path_model`/`header_model`/`cookie_model`/`read_params`/`read_headers`/`read_cookies`）。三项配额均须为正。默认忽略未知字段，`limits_.reject_unknown_fields_ = true` 时收集并拒绝未知字段。`coerce_scalars_` 控制 JSON 标量转换；`bracket_notation_` 控制表单和查询的嵌套键解析。默认严格请求目标策略下，查询里的 `[` 和 `]` 须分别写成 `%5B` 和 `%5D`。读取查询原文用 `c.request().raw_query()`。
 - **传输失败不是绑定错误**：请求断连、流重置和读取取消继续抛异常，不作为 `request_bind_error` 或 400 交给错误处理器。
-- **媒体类型与字符集防线**：`is_json_media_type` 同时接受 `application/json` 与结构化后缀 `application/*+json`（RFC 6838 §4.2.8，如 `application/problem+json`、`application/vnd.api+json`）；`is_form_urlencoded_media_type` 接受 `application/x-www-form-urlencoded`。两者均要求合法 `Content-Type` 语法，显式 `charset` 接受 `utf-8`、`csUTF8` 和常用拼写 `utf8`（大小写不敏感），不匹配时报告 `415`（`request_bind_error_code::unsupported_media_type`）。
+- **媒体类型与字符集**：`is_json_media_type` 接受 `application/json` 与 `application/*+json`（如 `application/problem+json`）；`is_form_urlencoded_media_type` 接受 `application/x-www-form-urlencoded`。两者均要求合法 `Content-Type` 语法。显式 `charset` 接受 `csUTF8` 和 [WHATWG UTF-8 标签](https://encoding.spec.whatwg.org/#names-and-labels)（包括 `utf-8`、`utf8`、`unicode-1-1-utf-8`，大小写不敏感），不匹配时报告 `415`（`request_bind_error_code::unsupported_media_type`）。
 - **强类型校验状态码**：NTTP `validation_error_status` 仅接受 4xx/5xx `http_status_code`（编译期 `consteval` 拦截非错误状态码），默认 `http_status::bad_request`。结构、字段与规则校验失败可改为 `http_status::unprocessable_content`（422）；无校验问题的格式错误仍为 400，正文超限仍为 413，不支持的媒体类型或内容编码仍为 415。绑定中间件经 `co_await c.response().respond_error(...)` 将 [`request_bind_error`](#api-http-error-h) 及其 `validation_issues` 交付错误处理器。
 
 ```cpp
@@ -5698,7 +5698,7 @@ co_await db.with_options({.timeout_ = std::chrono::seconds(5), .stop_token_ = st
 
 #### 18.1.6 结果类型
 
-PostgreSQL 预备语句的二进制 `inet` / `cidr` 结果使用压缩的 IPv6 文本。MariaDB `GEOMETRY` 在普通查询和预备语句中都按二进制读取，保留 SRID 和 WKB。
+PostgreSQL 预备语句的二进制 `inet` / `cidr` 结果按服务器格式压缩 IPv6 文本，兼容地址使用点分十进制尾部，前缀长度仍按 IPv6 计算。`TIME` 支持 `00:00:00` 至 `24:00:00`。MariaDB `GEOMETRY` 在普通查询和预备语句中都按二进制读取，保留 SRID 和 WKB。
 
 PostgreSQL 预备语句保留可重新绑定的扩展年份时间戳文本，包括公元前日期和超过四位数的年份。内部类型 `"char"` 使用服务器文本表示，零字节对应空字符串，区别于 SQL `NULL`。
 

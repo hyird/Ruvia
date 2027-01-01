@@ -21,6 +21,7 @@
 #endif
 
 #include "ruvia/borrowed_text.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/detail/fnv1a.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_protocol.h"
@@ -479,6 +480,29 @@ private:
     std::array<name_ref, max_mime_parameters> names_;
     std::size_t size_ = 0;
 };
+
+// Cache-Control and Alt-Svc ma accept an optionally DQUOTE-wrapped
+// delta-seconds value (RFC 9111 §1.2.2, RFC 7838 §3.1). Quoted-pairs
+// have their RFC 9110 §5.6.4 semantic value, so `"6\0"` equals `60`.
+// Overflow saturates; non-digit / empty input remains invalid.
+[[nodiscard]] inline std::optional<std::uint64_t> parse_delta_seconds(std::string_view value) noexcept {
+    if (!value.starts_with('"')) {
+        return parse_saturating_decimal(value);
+    }
+    http_quoted_string_cursor cursor(value);
+    unsigned char byte = 0;
+    if (!cursor.next(byte)) {
+        return std::nullopt;
+    }
+    std::uint64_t age = 0;
+    do {
+        if (byte < '0' || byte > '9') {
+            return std::nullopt;
+        }
+        age = accumulate_decimal_digit(age, static_cast<unsigned>(byte - '0'));
+    } while (cursor.next(byte));
+    return cursor.closed() && cursor.consumed() == value.size() ? std::optional(age) : std::nullopt;
+}
 
 // RFC 9110 §5.6.6. A quoted value includes both quotes, so an empty view
 // unambiguously reports a missing or malformed value.

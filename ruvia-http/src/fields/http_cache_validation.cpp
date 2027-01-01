@@ -328,26 +328,11 @@ struct http_age_field final {
 
 [[nodiscard]] std::optional<http_age_field> parse_http_age_field(std::string_view field_value) noexcept {
     // RFC 9111 §5.1: discard later members before validating the first.
-    while (!field_value.empty() && is_http_ows_char(field_value.front())) {
-        field_value.remove_prefix(1);
+    const auto spelling = http_trim_ows(field_value.substr(0, field_value.find(',')));
+    if (const auto age = parse_saturating_decimal(spelling)) {
+        return http_age_field{*age, spelling};
     }
-    std::uint64_t age = 0;
-    std::size_t digits = 0;
-    for (; digits < field_value.size() && field_value[digits] >= '0' && field_value[digits] <= '9'; ++digits) {
-        age = accumulate_decimal_digit(age, static_cast<unsigned>(field_value[digits] - '0'));
-    }
-    if (digits == 0) {
-        return std::nullopt;
-    }
-    const auto spelling = field_value.substr(0, digits);
-    field_value.remove_prefix(digits);
-    while (!field_value.empty() && is_http_ows_char(field_value.front())) {
-        field_value.remove_prefix(1);
-    }
-    if (!field_value.empty() && field_value.front() != ',') {
-        return std::nullopt;
-    }
-    return http_age_field{age, spelling};
+    return std::nullopt;
 }
 
 [[nodiscard]] bool is_http_304_cache_merge_excluded_header(std::string_view field_name) noexcept {

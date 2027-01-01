@@ -100,7 +100,6 @@ public:
     int on_extension_chunk(const nghttp2_frame_hd& header, std::string_view data);
 
     int begin_request_headers(const nghttp2_frame& frame);
-    int begin_response_headers(const nghttp2_frame& frame);
     int begin_push_promise(const nghttp2_frame& frame);
     void finish_header_block();
     void submit_rejected_connect_fin(http2_stream_state& stream);

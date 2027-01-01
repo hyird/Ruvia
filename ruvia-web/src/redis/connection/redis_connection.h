@@ -140,10 +140,8 @@ private:
     void ensure_reader();
     [[nodiscard]] bool step_buffered_reply(redis_direct_sink* sink, std::optional<redis_value>* value_out, std::exception_ptr* sink_failure);
     task<void> finish_reply(const operation_deadline& timeout, std::chrono::steady_clock::time_point* input_time, std::optional<redis_value>* value_out, std::exception_ptr* sink_failure);
-    // Runs a connection-setup command (AUTH, SELECT), requiring its OK reply.
-    task<void> exchange_control_command(std::span<const std::string_view> args, operation_deadline deadline, redis_request_content content);
-    // Runs HELLO <2|3>, accepting a RESP3 map or RESP2 array reply.
-    task<void> exchange_hello_command(redis_protocol_version version, operation_deadline deadline);
+    // AUTH and SELECT require OK; HELLO requires a map or array matching the requested version.
+    task<void> exchange_control_command(std::span<const std::string_view> args, operation_deadline deadline, redis_request_content content, std::optional<redis_protocol_version> hello = std::nullopt);
 
     const redis_config_storage& config_;
     client_tcp_transport transport_;

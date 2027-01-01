@@ -360,6 +360,11 @@ http1_client_status_line_parse_result_type parse_http1_client_status_line(std::s
     // Some peers omit RFC 9112 §4's final SP when the reason is absent.
     // Keep the three-digit boundary exact even for those responses.
     status_line.remove_prefix(separator + 1);
+    // RFC 9112 §4 permits whitespace-delimited words. Tolerate extra
+    // spaces before the code without accepting control-byte separators.
+    while (status_line.starts_with(' ')) {
+        status_line.remove_prefix(1);
+    }
     const auto parsed_status = http_received_status::try_parse(status_line.substr(0, 3));
     if (!parsed_status) {
         return tl::unexpected(http1_client_response_parse_error::invalid_status_code);

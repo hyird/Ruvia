@@ -681,6 +681,18 @@ TEST(RuviaHttpPublicApi, cache_rewrite_removes_empty_qualified_list_members_acro
     EXPECT_EQ(ruvia::rewrite_http_cache_control_max_age(R"(private="X, Y)", 15), "private, max-age=15");
 }
 
+TEST(RuviaHttpPublicApi, cache_rewrite_preserves_no_store_without_regenerating_its_argument) {
+    EXPECT_EQ(ruvia::rewrite_http_cache_control_max_age("No-Store=1, max-age=10", std::nullopt), "No-Store");
+    const std::array received{http_header_view{"Cache-Control", R"(no-store="ignored)"}, http_header_view{"Cache-Control", R"(public, max-age=900", s-maxage=120)"}};
+    http_response cached;
+    ASSERT_TRUE(ruvia::merge_http_304_response_headers(cached, received));
+    ruvia::rewrite_http_response_cache_max_age(cached, 60);
+    EXPECT_EQ(cached.header("Cache-Control"), "no-store, s-maxage=120, max-age=60");
+    const auto policy = ruvia::parse_cache_control(cached);
+    EXPECT_TRUE(policy.no_store());
+    EXPECT_FALSE(policy.is_public());
+}
+
 TEST(RuviaHttpPublicApi, cache_rewrite_ignores_immutable_arguments_without_exposing_quoted_directives) {
     EXPECT_EQ(ruvia::rewrite_http_cache_control_max_age("public, Immutable=1, max-age=10", 60), "public, Immutable, max-age=60");
     const std::array received{http_header_view{"Cache-Control", R"(immutable="ignored)"}, http_header_view{"Cache-Control", R"(no-store, max-age=900", s-maxage=120)"}};

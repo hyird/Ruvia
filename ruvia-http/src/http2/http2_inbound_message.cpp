@@ -33,105 +33,81 @@ int http2_engine::on_begin_headers(const nghttp2_frame& frame) {
         return 0;
     }
     const auto stream_id = static_cast<std::uint32_t>(frame.hd.stream_id);
-    const auto section = [&]() noexcept {
-        if (frame.hd.type == NGHTTP2_PUSH_PROMISE) {
-            return http_field_section::header;
-        }
-        if (role_ == http_connection_role::server) {
-            return frame.headers.cat == NGHTTP2_HCAT_REQUEST ? http_field_section::header : http_field_section::trailer;
-        }
-        const auto* stream = streams_.find(stream_id);
-        return stream != nullptr && stream->message_.received_head() ? http_field_section::trailer : http_field_section::header;
-    }();
-    wire_observer_.on_begin_headers(stream_id, section);
+    if (frame.hd.type == NGHTTP2_PUSH_PROMISE) {
+        wire_observer_.on_begin_headers(stream_id, http_field_section::header);
+        return begin_push_promise(frame);
+    }
+    const bool server = role_ == http_connection_role::server;
+    const bool request = server && frame.headers.cat == NGHTTP2_HCAT_REQUEST;
+    auto* stream = request ? nullptr : streams_.find(stream_id);
+    const bool trailers = server ? !request : stream != nullptr && stream->message_.received_head();
+    wire_observer_.on_begin_headers(stream_id, trailers ? http_field_section::trailer : http_field_section::header);
     if (frame.hd.type == NGHTTP2_HEADERS && receive_frame_metadata_ && (frame.hd.flags & NGHTTP2_FLAG_PRIORITY) != 0) {
         // RFC 9113 §5.3.2 priority fields are advisory metadata, queued ahead
         // of every event the frame produces.
         events_.push(http2_received_priority{.stream_id_ = static_cast<std::uint32_t>(frame.hd.stream_id), .stream_dependency_ = static_cast<std::uint32_t>(frame.headers.pri_spec.stream_id), .weight_ = static_cast<std::uint16_t>(frame.headers.pri_spec.weight), .exclusive_ = frame.headers.pri_spec.exclusive != 0});
     }
-    if (role_ == http_connection_role::server) {
+    if (request) {
         return begin_request_headers(frame);
     }
-    return frame.hd.type == NGHTTP2_PUSH_PROMISE ? begin_push_promise(frame) : begin_response_headers(frame);
-}
-
-int http2_engine::begin_request_headers(const nghttp2_frame& frame) {
-    const auto stream_id = static_cast<std::uint32_t>(frame.hd.stream_id);
-    const bool end_stream = (frame.hd.flags & NGHTTP2_FLAG_END_STREAM) != 0;
-    if (frame.headers.cat == NGHTTP2_HCAT_REQUEST) {
-        // nghttp2 counts active streams only. RFC 9218 §7.1 also counts
-        // prioritized idle requests. Opening this ID retires all lower IDs
-        // and moves its own priority, if any, into the active slot.
-        discard_idle_priorities_before(stream_id);
-        const auto still_idle = idle_priorities_.size() - static_cast<std::size_t>(!idle_priorities_.empty() && idle_priorities_.back().stream_id_ == stream_id);
-        const bool priority_limit = still_idle != 0 && active_peer_request_streams_ + still_idle >= local_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS);
-        const bool beyond_round_trip = drain_.awaiting_round_trip() && stream_id > round_trip_stream_limit_;
-        auto* stream = beyond_round_trip || drain_.drain_final() || priority_limit ? nullptr : streams_.create(stream_id);
-        if (stream == nullptr) {
-            // RFC 9113 §8.7: refused before any processing; the client may
-            // retry. The refusal is queued ahead of a final GOAWAY because
-            // sending that GOAWAY closes every stream above its boundary.
-            check_nghttp2(nghttp2_submit_rst_stream(session_.get(), NGHTTP2_FLAG_NONE, frame.hd.stream_id, NGHTTP2_REFUSED_STREAM));
-            if (beyond_round_trip) {
-                // The final boundary is the high-water mark before this stream.
-                submit_final_goaway();
-            }
-            return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
-        }
-        last_peer_stream_id_ = stream_id;
-        highest_peer_stream_id_ = (std::max)(highest_peer_stream_id_, stream_id);
-        if (stream->hold_local_concurrency_slot()) {
-            ++active_peer_request_streams_;
-        }
-        if (end_stream) {
-            stream->record_remote_head_end_stream();
-        }
-        auto& block = header_block_.emplace(stream, local_settings_.max_header_list_size_);
-        block.decoder_.emplace<binary_request_head_decoder>(stream_id, http_protocol_version::http2);
-        return 0;
-    }
-
-    auto* stream = streams_.find(stream_id);
     if (stream == nullptr || stream->is_aborted()) {
         // A locally reset stream: nghttp2 still decodes the block for HPACK.
         return 0;
     }
+    const bool end_stream = (frame.hd.flags & NGHTTP2_FLAG_END_STREAM) != 0;
     // CONNECT has no trailers, and a second initial head or a trailer section
     // without END_STREAM is malformed (RFC 9113 §8.1, §8.5).
-    if (!stream->message_.receiving_content() || !end_stream) {
+    if (trailers && (!stream->message_.receiving_content() || !end_stream)) {
         reset_stream_for_peer_error(stream_id, http2_error_code::protocol_error);
         return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
     }
-    stream->record_remote_head_end_stream();
-    header_block_.emplace(stream, local_settings_.max_header_list_size_).decoder_.emplace<binary_trailer_decoder>();
-    return 0;
-}
-
-int http2_engine::begin_response_headers(const nghttp2_frame& frame) {
-    const auto stream_id = static_cast<std::uint32_t>(frame.hd.stream_id);
-    const bool end_stream = (frame.hd.flags & NGHTTP2_FLAG_END_STREAM) != 0;
-    auto* stream = streams_.find(stream_id);
-    if (stream == nullptr || stream->is_aborted()) {
-        return 0;
+    if (end_stream) {
+        stream->record_remote_head_end_stream();
     }
-    if (!stream->message_.received_head()) {
+    auto& block = header_block_.emplace(stream, local_settings_.max_header_list_size_);
+    if (trailers) {
+        block.decoder_.emplace<binary_trailer_decoder>();
+    } else {
         // nghttp2 already enforced SETTINGS_MAX_CONCURRENT_STREAMS for a pushed
         // response opening its stream (RFC 9113 §5.1.2). The first HEADERS
         // opens it even when more CONTINUATION frames will follow.
         stream->activate_push();
-        if (end_stream) {
-            stream->record_remote_head_end_stream();
-        }
-        auto& block = header_block_.emplace(stream, local_settings_.max_header_list_size_);
         block.decoder_.emplace<binary_response_head_decoder>(http_protocol_version::http2, stream->message_.request_method());
-        return 0;
     }
-    if (!stream->message_.receiving_content() || !end_stream) {
-        reset_stream_for_peer_error(stream_id, http2_error_code::protocol_error);
+    return 0;
+}
+
+int http2_engine::begin_request_headers(const nghttp2_frame& frame) {
+    const auto stream_id = static_cast<std::uint32_t>(frame.hd.stream_id);
+    // nghttp2 counts active streams only. RFC 9218 §7.1 also counts
+    // prioritized idle requests. Opening this ID retires all lower IDs
+    // and moves its own priority, if any, into the active slot.
+    discard_idle_priorities_before(stream_id);
+    const auto still_idle = idle_priorities_.size() - static_cast<std::size_t>(!idle_priorities_.empty() && idle_priorities_.back().stream_id_ == stream_id);
+    const bool priority_limit = still_idle != 0 && active_peer_request_streams_ + still_idle >= local_setting(NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS);
+    const bool beyond_round_trip = drain_.awaiting_round_trip() && stream_id > round_trip_stream_limit_;
+    auto* stream = beyond_round_trip || drain_.drain_final() || priority_limit ? nullptr : streams_.create(stream_id);
+    if (stream == nullptr) {
+        // RFC 9113 §8.7: refused before any processing; the client may
+        // retry. The refusal is queued ahead of a final GOAWAY because
+        // sending that GOAWAY closes every stream above its boundary.
+        check_nghttp2(nghttp2_submit_rst_stream(session_.get(), NGHTTP2_FLAG_NONE, frame.hd.stream_id, NGHTTP2_REFUSED_STREAM));
+        if (beyond_round_trip) {
+            // The final boundary is the high-water mark before this stream.
+            submit_final_goaway();
+        }
         return NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
     }
-    stream->record_remote_head_end_stream();
-    header_block_.emplace(stream, local_settings_.max_header_list_size_).decoder_.emplace<binary_trailer_decoder>();
+    last_peer_stream_id_ = stream_id;
+    highest_peer_stream_id_ = (std::max)(highest_peer_stream_id_, stream_id);
+    if (stream->hold_local_concurrency_slot()) {
+        ++active_peer_request_streams_;
+    }
+    if ((frame.hd.flags & NGHTTP2_FLAG_END_STREAM) != 0) {
+        stream->record_remote_head_end_stream();
+    }
+    auto& block = header_block_.emplace(stream, local_settings_.max_header_list_size_);
+    block.decoder_.emplace<binary_request_head_decoder>(stream_id, http_protocol_version::http2);
     return 0;
 }
 

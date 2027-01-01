@@ -77,44 +77,29 @@ struct sse_prefix final {
 // CR, LF and CRLF separate data lines but are not part of their values.
 sse_field_size validate_sse_field(std::string_view value, sse_field field) {
     sse_field_size size{1, value.size()};
-    std::size_t index = 0;
-    if (value.size() >= 16) {
-        const auto line = scan_sse_value(value, field == sse_field::id ? '\0' : '\n');
-        index = line.size_;
-        if (line.non_ascii_ && !is_valid_utf8(value.substr(0, index))) {
+    for (std::size_t index = 0; index < value.size();) {
+        const auto rest = value.substr(index);
+        const auto line = scan_sse_value(rest, field == sse_field::id ? '\0' : '\n');
+        if (line.non_ascii_ && !is_valid_utf8(rest.substr(0, line.size_))) {
             throw std::invalid_argument("SSE fields must be valid UTF-8");
         }
-    }
-    for (; index < value.size();) {
-        const auto byte = static_cast<unsigned char>(value[index]);
-        if (byte == '\r' || byte == '\n') {
-            if (field != sse_field::data) {
-                throw std::invalid_argument("SSE event and id must not contain CR or LF");
-            }
-            if (size.lines_ == 1) {
-                size.first_break_ = index;
-            }
-            const auto line_end = index++;
-            if (byte == '\r' && index < value.size() && value[index] == '\n') {
-                ++index;
-            }
-            ++size.lines_;
-            size.content_bytes_ -= index - line_end;
-        } else if (byte < 0x80) {
-            if (field == sse_field::id && byte == '\0') {
-                throw std::invalid_argument("SSE id must not contain a NUL character");
-            }
-            ++index;
-            while (index < value.size() && static_cast<unsigned char>(value[index]) > 0x0dU && static_cast<unsigned char>(value[index]) < 0x80U) {
-                ++index;
-            }
-        } else {
-            const auto sequence = scan_utf8_sequence(value, index);
-            if (!sequence.well_formed_) {
-                throw std::invalid_argument("SSE fields must be valid UTF-8");
-            }
-            index += sequence.length_;
+        index += line.size_;
+        if (index == value.size()) {
+            break;
         }
+        if (value[index] == '\0') {
+            throw std::invalid_argument("SSE id must not contain a NUL character");
+        }
+        if (field != sse_field::data) {
+            throw std::invalid_argument("SSE event and id must not contain CR or LF");
+        }
+        if (size.lines_ == 1) {
+            size.first_break_ = index;
+        }
+        const auto separator = value.substr(index).starts_with("\r\n") ? 2U : 1U;
+        ++size.lines_;
+        size.content_bytes_ -= separator;
+        index += separator;
     }
     return size;
 }

@@ -449,17 +449,13 @@ void append_pg_binary_numeric_field(db_rows_storage& storage, const std::byte* d
     return {slot.data(), replace_pg_calendar_year(slot.data(), civil_date_wire_size, year)};
 }
 
-[[nodiscard]] civil_date decode_pg_binary_date(std::int32_t pg_days) {
-    const std::int64_t unix_days = static_cast<std::int64_t>(pg_days) + pg_epoch_days_offset;
-    if (unix_days < min_chrono_unix_days || unix_days > max_chrono_unix_days) {
-        throw postgresql_protocol_failure("PostgreSQL binary date out of supported range");
+// Both ISO time and timestamp end in a six-digit microsecond fraction.
+[[nodiscard]] std::size_t pg_trim_fraction(std::span<const char> text) noexcept {
+    auto length = text.size();
+    while (text[length - 1] == '0') {
+        --length;
     }
-    const std::chrono::sys_days sys{std::chrono::days{unix_days}};
-    const civil_date ymd{sys};
-    if (!ymd.ok()) {
-        throw postgresql_protocol_failure("PostgreSQL binary date out of supported range");
-    }
-    return ymd;
+    return text[length - 1] == '.' ? length - 1 : length;
 }
 
 void append_pg_binary_timestamp(db_rows_storage& storage, std::int64_t pg_micros, bool zoned) {
@@ -480,14 +476,9 @@ void append_pg_binary_timestamp(db_rows_storage& storage, std::int64_t pg_micros
     const civil_date date{floor<days>(representative)};
     const int full_year = static_cast<int>(date.year()) + static_cast<int>(elapsed / cycle) * 400;
     std::array<char, postgresql_params::value_slot_size> text;
-    auto length = format_model_timestamp(representative, std::span(text).first<rfc3339_utc_max_size>()).size() - 1;  // omit Z
+    const auto stamp = format_model_timestamp(representative, std::span(text).first<rfc3339_utc_max_size>());
+    auto length = pg_trim_fraction(std::span(text).first(stamp.size() - 1));  // omit Z
     text[civil_date_wire_size] = ' ';
-    while (text[length - 1] == '0') {
-        --length;
-    }
-    if (text[length - 1] == '.') {
-        --length;
-    }
     if (zoned) {
         std::memcpy(text.data() + length, "+00", 3);
         length += 3;
@@ -506,6 +497,11 @@ void append_pg_binary_inet(db_rows_storage& storage, const std::byte* data, std:
     if (len != 4U + addr_len) {
         throw postgresql_protocol_failure("PostgreSQL binary inet address length mismatch");
     }
+    if (bits > addr_len * 8U) {
+        throw postgresql_protocol_failure("PostgreSQL binary inet has invalid prefix length");
+    }
+    std::array<char, ip_prefix::max_text_size> text;
+    std::size_t length = 0;
     ip_address address;
     if (family == 2U && addr_len == 4U) {
         std::array<std::uint8_t, 4> bytes;
@@ -514,23 +510,27 @@ void append_pg_binary_inet(db_rows_storage& storage, const std::byte* data, std:
     } else if (family == 3U && addr_len == 16U) {
         std::array<std::uint8_t, 16> bytes;
         std::memcpy(bytes.data(), data + 4, bytes.size());
-        address = ip_address::ipv6(bytes);
+        // PostgreSQL also prints a dotted tail after exactly six leading
+        // zero groups. The mask still describes the full IPv6 address.
+        if (read_be_u64(data + 4) == 0 && read_be_u32(data + 12) == 0 && read_be_u16(data + 16) != 0) {
+            text[0] = text[1] = ':';
+            length = 2;
+            address = ip_address::ipv4({bytes[12], bytes[13], bytes[14], bytes[15]});
+        } else {
+            address = ip_address::ipv6(bytes);
+        }
     } else {
         throw postgresql_protocol_failure("PostgreSQL binary inet has unsupported address family");
     }
 
     // Match text results after switching to prepared binary rows: compress
     // IPv6 zero runs and omit a full-width mask only for inet, not cidr.
-    std::array<char, ip_prefix::max_text_size> text;
-    if (bits == addr_len * 8U && data[2] == std::byte{0}) {
-        db_result_access::append_text(storage, address.format_to(std::span(text).first<ip_address::max_text_size>()));
-    } else {
-        const auto prefix = ip_prefix::try_from_value(address, bits);
-        if (!prefix) {
-            throw postgresql_protocol_failure("PostgreSQL binary inet has invalid prefix length");
-        }
-        db_result_access::append_text(storage, prefix->format_to(text));
+    length += address.format_to(std::span(text).subspan(length).first<ip_address::max_text_size>()).size();
+    if (bits != addr_len * 8U || data[2] != std::byte{0}) {
+        text[length++] = '/';
+        length = static_cast<std::size_t>(std::to_chars(text.data() + length, text.data() + text.size(), bits).ptr - text.data());
     }
+    db_result_access::append_text(storage, {text.data(), length});
 }
 
 template <typename float_type>
@@ -718,7 +718,7 @@ void append_pg_field(db_rows_storage& storage, const PGresult& result_value, int
                     std::array<char, postgresql_params::value_slot_size> text;
                     db_result_access::append_text(storage, format_pg_wide_date_text(text, std::chrono::days{unix_days}));
                 } else {
-                    db_result_access::append_date(storage, decode_pg_binary_date(days));
+                    db_result_access::append_date(storage, civil_date{std::chrono::sys_days{std::chrono::days{unix_days}}});
                 }
             }
             return;
@@ -755,45 +755,20 @@ void append_pg_field(db_rows_storage& storage, const PGresult& result_value, int
                 throw postgresql_protocol_failure("PostgreSQL binary time has invalid length");
             }
             {
-                const auto micros = read_be_i64(bytes);
-                if (micros < 0) {
-                    throw postgresql_protocol_failure("PostgreSQL binary time negative");
+                const auto micros = read_be_u64(bytes);
+                if (micros > 86'400'000'000ULL) {
+                    throw postgresql_protocol_failure("PostgreSQL binary time out of range");
                 }
-                const auto total_sec = micros / 1'000'000LL;
-                const auto rem_us = micros % 1'000'000LL;
-                const auto hh = total_sec / 3600LL;
-                const auto mm = (total_sec / 60LL) % 60LL;
-                const auto ss = total_sec % 60LL;
-                std::string text;
-                if (hh < 10) {
-                    text.push_back('0');
-                }
-                append_decimal(text, hh);
-                text.push_back(':');
-                if (mm < 10) {
-                    text.push_back('0');
-                }
-                append_decimal(text, mm);
-                text.push_back(':');
-                if (ss < 10) {
-                    text.push_back('0');
-                }
-                append_decimal(text, ss);
-                if (rem_us > 0) {
-                    text.push_back('.');
-                    std::array<char, 6> us_buf{};
-                    auto v = rem_us;
-                    for (int idx = 5; idx >= 0; --idx) {
-                        us_buf[static_cast<std::size_t>(idx)] = static_cast<char>('0' + (v % 10));
-                        v /= 10;
-                    }
-                    std::size_t keep = 6;
-                    while (keep > 0 && us_buf[keep - 1] == '0') {
-                        --keep;
-                    }
-                    text.append(us_buf.data(), keep);
-                }
-                db_result_access::append_text(storage, text);
+                const auto seconds = micros / 1'000'000U;
+                std::array<char, 15> text;
+                write_padded_decimal(std::span(text).first<2>(), seconds / 3600U);
+                text[2] = ':';
+                write_padded_decimal(std::span(text).subspan<3, 2>(), seconds / 60U % 60U);
+                text[5] = ':';
+                write_padded_decimal(std::span(text).subspan<6, 2>(), seconds % 60U);
+                text[8] = '.';
+                write_padded_decimal(std::span(text).last<6>(), micros % 1'000'000U);
+                db_result_access::append_text(storage, {text.data(), pg_trim_fraction(text)});
             }
             return;
         case pg_field_codec::unsupported_binary:

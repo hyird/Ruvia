@@ -35,7 +35,7 @@ namespace {
             return true;
         }
         auto value = parameter.substr(equals + 1);
-        std::array<char, 6> decoded;
+        std::array<char, std::string_view("unicode-1-1-utf-8").size()> decoded;
         if (value.starts_with('"')) {
             http_quoted_string_cursor cursor(value);
             std::size_t size = 0;
@@ -48,8 +48,11 @@ namespace {
             }
             value = {decoded.data(), size};
         }
-        // IANA's csUTF8 alias and the common Web encoding label utf8.
-        return http_ascii_equals_ignore_case(value, "utf-8") || http_ascii_equals_ignore_case(value, "csUTF8") || http_ascii_equals_ignore_case(value, "utf8");
+        // WHATWG Encoding §4.2 UTF-8 labels plus IANA's csUTF8 alias.
+        static constexpr std::string_view labels[]{"utf-8", "utf8", "csUTF8", "unicode-1-1-utf-8", "unicode11utf8", "unicode20utf8", "x-unicode20utf8"};
+        return std::ranges::any_of(labels, [value](std::string_view label) {
+            return http_ascii_equals_ignore_case(value, label);
+        });
     });
 }
 

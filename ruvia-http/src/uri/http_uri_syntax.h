@@ -79,6 +79,8 @@ void append_normalized_uri_path(std::string& output, std::string_view directory,
 // IPv6 and IPvFuture literals are supplied without surrounding brackets.
 [[nodiscard]] std::optional<std::array<std::uint8_t, 4>> parse_ipv4_address(std::string_view value) noexcept;
 [[nodiscard]] std::optional<std::array<std::uint16_t, 8>> parse_ipv6_address(std::string_view literal) noexcept;
+inline constexpr std::size_t ipv6_hex_capacity = 8 * 4 + 7;
+[[nodiscard]] std::size_t format_ipv6_hex(const std::array<std::uint16_t, 8>& groups, std::span<char, ipv6_hex_capacity> output) noexcept;
 [[nodiscard]] bool is_valid_ipv_future(std::string_view literal) noexcept;
 // After the opening '[', consume a quoted IP-literal through its closing ']'.
 [[nodiscard]] bool consume_quoted_ip_literal(http_quoted_string_cursor& cursor) noexcept;

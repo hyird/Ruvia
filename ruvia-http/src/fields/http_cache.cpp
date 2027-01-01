@@ -21,35 +21,10 @@
 namespace ruvia {
 namespace {
 
-// Parse a delta-seconds value (RFC 9111 section 1.2.2): an optionally DQUOTE-wrapped non-negative
-// integer. Quoted-pairs have their RFC 9110 section 5.6.4 semantic value, so
-// `"6\0"` is equivalent to `60`. Syntactically valid overflow saturates to the
-// greatest convenient representation; non-digit / empty input remains invalid.
-[[nodiscard]] std::optional<std::uint64_t> parse_delta_seconds(std::string_view value) noexcept {
-    if (value.empty() || value.front() != '"') {
-        return parse_saturating_decimal(value);
-    }
-    std::uint64_t result_value = 0;
-    bool any_digit = false;
-    http_quoted_string_cursor cursor(value);
-    unsigned char ch = 0;
-    while (cursor.next(ch)) {
-        if (ch < '0' || ch > '9') {
-            return std::nullopt;
-        }
-        result_value = accumulate_decimal_digit(result_value, static_cast<unsigned>(ch - '0'));
-        any_digit = true;
-    }
-    if (!cursor.closed() || cursor.consumed() != value.size() || !any_digit) {
-        return std::nullopt;
-    }
-    return result_value;
-}
-
 void parse_first_delta_seconds(std::string_view arg, bool& seen, std::optional<std::uint64_t>& seconds) noexcept {
     if (!seen) {
         seen = true;
-        seconds = parse_delta_seconds(arg);
+        seconds = detail::parse_delta_seconds(arg);
     }
 }
 
@@ -166,6 +141,13 @@ public:
                 // A rewritten response is generated locally. Keep recognized
                 // values in sender form even when the peer used the alternate
                 // spelling permitted on receipt (RFC 9111 §5.2).
+                if (eq == name.size() && http_ascii_equals_ignore_case(name, "no-store")) {
+                    // The reader honors no-store even with an unexpected
+                    // argument. Emit only the flag, skipping any continuation.
+                    preserve_ = false;
+                    text_.append_member(name);
+                    return true;
+                }
                 if (eq == name.size() && http_ascii_equals_ignore_case(name, "immutable")) {
                     // RFC 8246 §2: ignore the argument, not the directive.
                     // Never promote a directive inside a continued quoted value.
@@ -189,7 +171,7 @@ public:
                 if (eq == name.size() && !quoted_) {
                     const auto arg = token.substr(eq + 1);
                     if (arg.starts_with('"') && (http_ascii_equals_ignore_case(name, "s-maxage") || http_ascii_equals_ignore_case(name, "stale-if-error") || http_ascii_equals_ignore_case(name, "stale-while-revalidate"))) {
-                        if (const auto seconds = parse_delta_seconds(arg)) {
+                        if (const auto seconds = detail::parse_delta_seconds(arg)) {
                             std::array<char, max_decimal_size> digits;
                             text_.append_member(token.substr(0, eq + 1), format_decimal(digits, *seconds));
                             return true;

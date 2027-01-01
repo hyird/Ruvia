@@ -154,6 +154,35 @@ bool ip_address::is_public_unicast() const noexcept {
     return (b[0] & 0xe0) == 0x20 && !(b[0] == 0x20 && b[1] == 0x01 && b[2] < 2) && !(b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0d && b[3] == 0xb8) && !(b[0] == 0x20 && b[1] == 0x02) && !(b[0] == 0x3f && b[1] == 0xfe) && !(b[0] == 0x3f && b[1] == 0xff && (b[2] & 0xf0) == 0);
 }
 
+std::size_t detail::format_ipv6_hex(const std::array<std::uint16_t, 8>& groups, std::span<char, ipv6_hex_capacity> output) noexcept {
+    // RFC 5952 §4.2: compress the first longest run of at least two zeros.
+    std::size_t begin = groups.size();
+    std::size_t length = 1;
+    std::size_t run = 0;
+    for (std::size_t i = 0; i < groups.size(); ++i) {
+        run = groups[i] == 0 ? run + 1 : 0;
+        if (run > length) {
+            begin = i + 1 - run;
+            length = run;
+        }
+    }
+    auto* cursor = output.data();
+    for (std::size_t i = 0; i < groups.size();) {
+        if (i == begin) {
+            *cursor++ = ':';
+            *cursor++ = ':';
+            i += length;
+        } else {
+            if (i != 0 && i != begin + length) {
+                *cursor++ = ':';
+            }
+            cursor = std::to_chars(cursor, output.data() + output.size(), groups[i], 16).ptr;
+            ++i;
+        }
+    }
+    return static_cast<std::size_t>(cursor - output.data());
+}
+
 std::string_view ip_address::format_to(std::span<char, max_text_size> output) const noexcept {
     char* const end = output.data() + output.size();
     char* cursor = output.data();
@@ -173,38 +202,7 @@ std::string_view ip_address::format_to(std::span<char, max_text_size> output) co
             for (std::size_t i = 0; i < groups.size(); ++i) {
                 groups[i] = static_cast<std::uint16_t>(bytes_[2 * i] << 8 | bytes_[2 * i + 1]);
             }
-            // RFC 5952 §4.2: compress the first longest run of two or more
-            // zero groups.
-            std::size_t best_begin = groups.size();
-            std::size_t best_size = 1;
-            for (std::size_t i = 0; i < groups.size();) {
-                if (groups[i] != 0) {
-                    ++i;
-                    continue;
-                }
-                std::size_t run_end = i;
-                while (run_end < groups.size() && groups[run_end] == 0) {
-                    ++run_end;
-                }
-                if (run_end - i > best_size) {
-                    best_begin = i;
-                    best_size = run_end - i;
-                }
-                i = run_end;
-            }
-            for (std::size_t i = 0; i < groups.size();) {
-                if (i == best_begin) {
-                    *cursor++ = ':';
-                    *cursor++ = ':';
-                    i += best_size;
-                    continue;
-                }
-                if (i != 0 && i != best_begin + best_size) {
-                    *cursor++ = ':';
-                }
-                cursor = std::to_chars(cursor, end, groups[i], 16).ptr;
-                ++i;
-            }
+            cursor += detail::format_ipv6_hex(groups, output.first<detail::ipv6_hex_capacity>());
         }
         if (scope_id_ != 0) {
             *cursor++ = '%';

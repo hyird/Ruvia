@@ -84,6 +84,9 @@ TEST(RuviaHttpPublicApi, cors_policy_validation_origin_matching_and_ownership) {
         EXPECT_EQ(https_suffix.allows_origin(origin), ok) << origin;
     }
 
+    const http_cors_policy mapped({.allowed_origins_ = {"https://[::ffff:c000:201]"}});
+    EXPECT_TRUE(mapped.allows_origin("https://[::ffff:c000:201]"));
+    EXPECT_FALSE(mapped.allows_origin("https://[::ffff:192.0.2.1]"));
     const http_cors_policy exact({.allowed_origins_ = {"null", "https://[::1]:8443", "https://a\".example.com"}});
     EXPECT_TRUE(exact.allows_origin("null") && exact.allows_origin("https://[::1]:8443") && exact.allows_origin("https://a\".example.com") && !exact.allows_origin("https://[0::1]:8443"));
 

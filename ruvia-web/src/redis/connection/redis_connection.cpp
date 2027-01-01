@@ -335,7 +335,8 @@ task<void> redis_connection::connect(const operation_deadline* operation_timeout
             co_await exchange_control_command(auth_args, control_deadline, redis_request_content::credential);
         }
         if (config_.protocol_version_.has_value()) {
-            co_await exchange_hello_command(*config_.protocol_version_, control_deadline);
+            const std::array<std::string_view, 2> args{"HELLO", *config_.protocol_version_ == redis_protocol_version::resp3 ? "3" : "2"};
+            co_await exchange_control_command(args, control_deadline, redis_request_content::ordinary, config_.protocol_version_);
         }
         if (config_.database_ != 0) {
             std::array<char, max_decimal_size> database_digits;
@@ -354,7 +355,7 @@ task<void> redis_connection::connect(const operation_deadline* operation_timeout
     }
 }
 
-task<void> redis_connection::exchange_control_command(std::span<const std::string_view> args, operation_deadline deadline, redis_request_content content) {
+task<void> redis_connection::exchange_control_command(std::span<const std::string_view> args, operation_deadline deadline, redis_request_content content, std::optional<redis_protocol_version> hello) {
     {
         const request_buffer_guard release(write_buffer_, content);
         write_buffer_.clear();
@@ -366,27 +367,12 @@ task<void> redis_connection::exchange_control_command(std::span<const std::strin
     if (reply.is_error()) {
         throw redis_error(backend_error_code::connect_failed, "Redis connection setup command was rejected");
     }
-    if (!reply.is_string() || !http_ascii_equals_ignore_case(reply.string(), "OK")) {
+    if (hello) {
+        if (!valid_hello_reply(reply, *hello)) {
+            throw redis_error(backend_error_code::protocol_error, "unexpected Redis HELLO reply");
+        }
+    } else if (!reply.is_string() || !http_ascii_equals_ignore_case(reply.string(), "OK")) {
         throw redis_error(backend_error_code::protocol_error, "unexpected Redis connection setup reply");
-    }
-}
-
-task<void> redis_connection::exchange_hello_command(redis_protocol_version version, operation_deadline deadline) {
-    const std::string_view version_arg = version == redis_protocol_version::resp3 ? "3" : "2";
-    const std::array<std::string_view, 2> args{"HELLO", version_arg};
-    {
-        const request_buffer_guard release(write_buffer_, redis_request_content::ordinary);
-        write_buffer_.clear();
-        append_resp_command(write_buffer_, args);
-        const auto written = co_await start_transport_write(deadline);
-        finish_transport_write(written);
-    }
-    const auto reply = co_await read_reply(deadline);
-    if (reply.is_error()) {
-        throw redis_error(backend_error_code::connect_failed, "Redis connection setup command was rejected");
-    }
-    if (!valid_hello_reply(reply, version)) {
-        throw redis_error(backend_error_code::protocol_error, "unexpected Redis HELLO reply");
     }
 }
 
