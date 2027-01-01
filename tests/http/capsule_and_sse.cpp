@@ -740,6 +740,11 @@ TEST(Ruvia, sse_formatting_validation_and_utf8_round_trip) {
     append_sse_message(out, {.data_ = with_nul, .event_ = with_nul.substr(out.size())});
     EXPECT_EQ(out, exp);
 
+    std::string comment = "\r\nkeepalive\n\r";
+    const std::string_view aliased(comment.data(), comment.size() + 1);
+    ruvia::append_sse_comment(comment, aliased);
+    EXPECT_EQ(comment, "\r\nkeepalive\n\r:\n: keepalive\n:\n: \0\n\n"sv);
+
     const auto frame = format_sse_message({.data_ = "\xef\xbb\xbf  caf\xc3\xa9: \r\n\0\xf0\x9f\x98\x80\r"sv, .event_ = " \xe2\x82\xac: update ", .id_ = " \xf0\x9f\x98\x80 ", .retry_ = std::chrono::milliseconds{120}});
     const std::string_view wire = frame;
     const std::vector<parsed_event> rt{{" \xe2\x82\xac: update ", std::string("\xef\xbb\xbf  caf\xc3\xa9: \n\0\xf0\x9f\x98\x80\n"sv), " \xf0\x9f\x98\x80 "}};

@@ -29,6 +29,7 @@ enum class sse_field {
     event,
     id,
     data,
+    comment,
 };
 
 struct sse_field_size final {
@@ -90,7 +91,7 @@ sse_field_size validate_sse_field(std::string_view value, sse_field field) {
         if (value[index] == '\0') {
             throw std::invalid_argument("SSE id must not contain a NUL character");
         }
-        if (field != sse_field::data) {
+        if (field == sse_field::event || field == sse_field::id) {
             throw std::invalid_argument("SSE event and id must not contain CR or LF");
         }
         if (size.lines_ == 1) {
@@ -104,10 +105,15 @@ sse_field_size validate_sse_field(std::string_view value, sse_field field) {
     return size;
 }
 
-void append_sse_data_lines(const detail::http_append_text_source& data, const sse_field_size& size, std::string& frame) {
+void append_sse_lines(const detail::http_append_text_source& data, const sse_field_size& size, sse_field field, std::string& frame) {
+    const auto append_line = [&data, &frame, field](std::size_t begin, std::size_t count) {
+        frame.append(field == sse_field::data ? "data: " : (count == 0 ? ":" : ": "));
+        data.append(frame, begin, count);
+        frame.push_back('\n');
+    };
     std::size_t begin = 0;
+    auto remaining = size.content_bytes_;
     auto newline = size.first_break_;
-    frame.append("data: ");
     // Validation guarantees a separator for each non-final line.
     for (std::size_t line = 1; line < size.lines_; ++line) {
         const auto bytes = data.prefix(frame);
@@ -118,13 +124,12 @@ void append_sse_data_lines(const detail::http_append_text_source& data, const ss
         if (bytes[newline] == '\r' && next < bytes.size() && bytes[next] == '\n') {
             ++next;
         }
-        data.append(frame, begin, newline - begin);
-        frame.append("\ndata: ");
+        append_line(begin, newline - begin);
+        remaining -= newline - begin;
         begin = next;
         newline = next;
     }
-    data.append(frame, begin);
-    frame.push_back('\n');
+    append_line(begin, remaining);
 }
 
 constexpr std::string_view sse_utf8_bom = "\xEF\xBB\xBF";
@@ -538,7 +543,7 @@ void append_sse_message(std::string& output, const sse_message& message) {
             output.push_back('\n');
         }
         if (message.data_) {
-            append_sse_data_lines(data, data_size, output);
+            append_sse_lines(data, data_size, sse_field::data, output);
         }
         output.push_back('\n');
     } catch (...) {
@@ -555,7 +560,7 @@ std::string format_sse_message(const sse_message& message) {
 
 void append_sse_comment(std::string& output, borrowed_text comment) {
     const auto view = comment.view();
-    const auto comment_size = validate_sse_field(view, sse_field::data);
+    const auto comment_size = validate_sse_field(view, sse_field::comment);
     std::size_t total_size = 1U;  // trailing blank line
     if (comment_size.content_bytes_ > output.max_size() - total_size) {
         throw std::length_error("SSE comment exceeds string capacity");
@@ -578,33 +583,8 @@ void append_sse_comment(std::string& output, borrowed_text comment) {
         detail::reserve_geometric(output, original_size + total_size);
     }
     try {
-        std::size_t begin = 0;
-        auto newline = comment_size.first_break_;
-        for (std::size_t line = 1; line < comment_size.lines_; ++line) {
-            const auto bytes = source.prefix(output);
-            while (bytes[newline] != '\r' && bytes[newline] != '\n') {
-                ++newline;
-            }
-            auto next = newline + 1;
-            if (bytes[newline] == '\r' && next < bytes.size() && bytes[next] == '\n') {
-                ++next;
-            }
-            output.push_back(':');
-            if (newline > begin) {
-                output.push_back(' ');
-                source.append(output, begin, newline - begin);
-            }
-            output.push_back('\n');
-            begin = next;
-            newline = next;
-        }
-        output.push_back(':');
-        const auto bytes = source.prefix(output);
-        if (bytes.size() > begin) {
-            output.push_back(' ');
-            source.append(output, begin);
-        }
-        output.append("\n\n");
+        append_sse_lines(source, comment_size, sse_field::comment, output);
+        output.push_back('\n');
     } catch (...) {
         output.resize(original_size);
         throw;
