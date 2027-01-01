@@ -1,7 +1,6 @@
 #include "ruvia/http_capsule.h"
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -16,29 +15,9 @@
 namespace ruvia {
 
 namespace {
-// CONNECT-UDP context ID 0 (RFC 9298 section 5) as its one-byte variable-length integer.
-constexpr std::array<std::byte, 1> udp_payload_context_id{std::byte{0}};
 // Largest UDP payload: 65535 minus the 8-byte UDP header.
 constexpr std::size_t max_udp_payload_size = 65527;
 }  // namespace
-
-// One DATAGRAM capsule (RFC 9297 section 3.5) whose value is `context_prefix`
-// followed by the borrowed payload.
-tl::expected<http_datagram_write_plan, http_datagram_error> http_datagram_session::plan_datagram_capsule(byte_view payload_value, byte_view context_prefix) noexcept {
-    if (payload_value.size() > quic_varint_max - context_prefix.size()) {
-        return tl::unexpected(http_datagram_error::payload_too_large);
-    }
-    http_datagram_write_plan plan;
-    plan.payload_ = payload_value;
-    const auto header = encode_http_capsule_header(plan.prefix_, http_datagram_capsule_type, context_prefix.size() + payload_value.size());
-    if (!header) {
-        return tl::unexpected(http_datagram_error::payload_too_large);
-    }
-    plan.prefix_size_ = *header;
-    std::ranges::copy(context_prefix, plan.prefix_.data() + plan.prefix_size_);
-    plan.prefix_size_ += context_prefix.size();
-    return plan;
-}
 
 std::optional<bool> parse_http_capsule_protocol(std::string_view value) noexcept {
     return detail::http_sf_parser(value).boolean_item();
@@ -261,13 +240,21 @@ tl::expected<http_datagram_write_plan, http_datagram_error> http_datagram_sessio
     if (!send_open_) {
         return tl::unexpected(http_datagram_error::send_closed);
     }
-    if (mode == http_datagram_mode::raw) {
-        return plan_datagram_capsule(payload_value, {});
-    }
-    if (payload_value.size() > max_udp_payload_size) {
+    const bool udp = mode == http_datagram_mode::connect_udp;
+    if (udp && payload_value.size() > max_udp_payload_size) {
         return tl::unexpected(http_datagram_error::payload_too_large);
     }
-    return plan_datagram_capsule(payload_value, udp_payload_context_id);
+    http_datagram_write_plan plan;
+    const auto header = encode_http_capsule_header(plan.prefix_, http_datagram_capsule_type, payload_value.size() + (udp ? 1U : 0U));
+    if (!header) {
+        return tl::unexpected(http_datagram_error::payload_too_large);
+    }
+    plan.prefix_size_ = static_cast<std::uint8_t>(*header);
+    if (udp) {
+        plan.prefix_[plan.prefix_size_++] = std::byte{0};  // RFC 9298 §5: Context ID 0.
+    }
+    plan.payload_ = payload_value;
+    return plan;
 }
 
 tl::expected<std::optional<byte_view>, http_datagram_error> http_datagram_session::receive_datagram(http_datagram_mode mode, byte_view input) const noexcept {

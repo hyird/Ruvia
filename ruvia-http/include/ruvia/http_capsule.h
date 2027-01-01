@@ -191,8 +191,9 @@ private:
     friend class http_datagram_session;
     http_datagram_write_plan() noexcept = default;
 
-    std::array<std::byte, 24> prefix_{};
-    std::size_t prefix_size_{0};
+    // DATAGRAM type + length: 1 + 8 raw, 1 + 4 + Context ID 0 for UDP.
+    std::array<std::byte, 9> prefix_{};
+    std::uint8_t prefix_size_{0};
     byte_view payload_{};
 };
 // What one DATAGRAM capsule value carries. `raw` is the HTTP Datagram payload
@@ -236,8 +237,6 @@ public:
     tl::expected<std::optional<byte_view>, http_datagram_error> receive_datagram(http_datagram_mode, std::initializer_list<element_type>) const noexcept = delete;
 
 private:
-    [[nodiscard]] static tl::expected<http_datagram_write_plan, http_datagram_error> plan_datagram_capsule(byte_view payload RUVIA_LIFETIMEBOUND, byte_view context_prefix) noexcept;
-
     bool send_open_{true};
     bool receive_open_{true};
 };
