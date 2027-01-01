@@ -124,7 +124,8 @@ public:
             connection_.close();
             throw;
         }
-        // A rejected MULTI leaves WATCH active; EXEC always clears it.
+        // A rejected MULTI leaves WATCH active. Otherwise EXEC has settled
+        // the transaction or execute_transaction has closed the socket.
         watch_active_ = reply.index_ == 0;
         if (!watch_active_ && reply.index_ <= queued_count) {
             throw_if_redis_transaction_reply_error(reply.value_, reply.index_ - 1);
@@ -224,7 +225,14 @@ task<redis_pool::transaction_reply> redis_pool::execute_transaction(std::size_t 
         }
         slots_.throw_if_aborted(slot);
         if (index > count) {
-            if (!reply->is_error() && !reply->is_null() && (!reply->is_array() || reply->array().size() != count)) {
+            if (reply->is_error()) {
+                // Only EXECABORT confirms that Redis discarded MULTI. A
+                // rejected EXEC can leave the socket in queueing mode.
+                const auto error = reply->error();
+                if (error != "EXECABORT" && !error.starts_with("EXECABORT ")) {
+                    connection.close();
+                }
+            } else if (!reply->is_null() && (!reply->is_array() || reply->array().size() != count)) {
                 throw redis_error(backend_error_code::protocol_error, "unexpected redis transaction EXEC reply");
             }
             if (first_error) {

@@ -567,6 +567,35 @@ TEST(Ruvia, redis_host_install_bind_and_error_contracts) {
     peer.join();
 }
 
+TEST(Ruvia, redis_rejected_exec_retires_the_transaction_connection) {
+    using namespace ruvia;
+    for (const bool watched : {false, true}) {
+        std::vector<std::string> replies{"+OK\r\n", "+QUEUED\r\n", "-ERR unknown command 'EXEC'\r\n"};
+        if (watched) {
+            replies.insert(replies.begin(), "+OK\r\n");
+        }
+        two_pool_redis_peer peer(std::move(replies), {"+PONG\r\n"});
+        decltype(auto) io = test::new_test_io_context();
+        worker_attachment worker(io);
+        redis_client client(worker.worker(), test::redis_peer_config(peer.port()));
+        test::drive_backend_client(worker, client, [watched](redis_client& connected) -> task<void> {
+            const auto redis = connected.executor();
+            if (watched) {
+                auto transaction = redis.in_watched_transaction("k", [](redis_watch_session& tx) -> task<void> {
+                    tx.queue().set("k", "v");
+                    co_return;
+                });
+                co_await expect_redis_error(std::move(transaction), backend_error_code::command_failed, "unknown command");
+            } else {
+                co_await expect_redis_error(redis.multi().set("k", "v").exec(), backend_error_code::command_failed, "unknown command");
+            }
+            co_await redis.ping();
+        });
+        peer.stop();
+        EXPECT_EQ(peer.scripts_[1].commands_, (std::vector<std::vector<std::string>>{{"PING"}}));
+    }
+}
+
 TEST(Ruvia, redis_watched_transaction_joins_inflight_discard_before_classifying_connection) {
     using namespace ruvia;
     using namespace std::chrono_literals;
