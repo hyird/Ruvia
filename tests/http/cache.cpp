@@ -690,6 +690,27 @@ TEST(RuviaHttpPublicApi, vary_matches_implicit_quality_and_legacy_content_coding
     }
 }
 
+TEST(RuviaHttpPublicApi, vary_preserves_escapes_in_quoted_negotiation_weights) {
+    for (const auto& [name, member] : {std::pair{"Accept", "text/plain"}, {"Accept-Encoding", "gzip"}, {"Accept-Language", "en"}, {"Accept-Charset", "utf-8"}}) {
+        const auto vary = ruvia::parse_http_vary(name);
+        const std::string prefix = std::string(member) + ";Q=\"";
+        const auto plain = prefix + "0.5\"";
+        const std::array original{http_header_view{name, plain}};
+        const auto key = ruvia::format_http_vary_cache_key(vary, original);
+        for (const auto suffix : {R"(\0.5")", R"(0\.5")", R"(0.\5")"}) {
+            const auto escaped = prefix + suffix;
+            const std::array other{http_header_view{name, escaped}};
+            EXPECT_FALSE(ruvia::http_vary_requests_match(vary, original, other)) << escaped;
+            EXPECT_NE(key, ruvia::format_http_vary_cache_key(vary, other)) << escaped;
+        }
+    }
+    const auto vary = ruvia::parse_http_vary("Accept-Encoding");
+    const std::array split{http_header_view{"Accept-Encoding", "gzip;q=\"0\\"}, http_header_view{"Accept-Encoding", "5\", br"}};
+    const std::array joined{http_header_view{"Accept-Encoding", R"(gzip;q="0\, 5", br)"}};
+    EXPECT_TRUE(ruvia::http_vary_requests_match(vary, split, joined));
+    EXPECT_EQ(ruvia::format_http_vary_cache_key(vary, split), ruvia::format_http_vary_cache_key(vary, joined));
+}
+
 TEST(RuviaHttpPublicApi, vary_accept_distinguishes_quoted_weights_and_folds_quoted_charsets) {
     const auto vary = ruvia::parse_http_vary("Accept");
     const std::array split{http_header_view{"Accept", R"(text/plain;CHARSET="ISO_8859-1:1987";Q=1)"}, http_header_view{"Accept", R"(text/html;profile="Blue")"}};

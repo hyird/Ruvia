@@ -92,7 +92,9 @@ public:
                 if (redundant_escape(line_.substr(size))) {
                     break;
                 }
-                ++size;
+                if (size + 1 < line_.size()) {
+                    ++size;
+                }
             } else if (quote_ != quote_mode::none && (parameter_ != parameter_kind::charset || ch < 'A' || ch > 'Z')) {
                 continue;
             } else if (folds_separator(ch)) {
@@ -243,8 +245,10 @@ private:
 
     // RFC 9110 §5.6.4: only DQUOTE and backslash need to stay escaped.
     // At a field-line boundary the escaped octet is the joining comma.
-    [[nodiscard]] static bool redundant_escape(std::string_view value) noexcept {
-        return value.starts_with('\\') && (value.size() == 1 || (value[1] != '"' && value[1] != '\\'));
+    // A quoted qvalue is tolerated only as literal digits and a decimal
+    // point. Unescaping it could turn a refused weight into an accepted one.
+    [[nodiscard]] bool redundant_escape(std::string_view value) const noexcept {
+        return parameter_ != parameter_kind::weight && value.starts_with('\\') && (value.size() == 1 || (value[1] != '"' && value[1] != '\\'));
     }
 
     [[nodiscard]] static bool quoted_parameter_is_token(std::string_view value) noexcept {
