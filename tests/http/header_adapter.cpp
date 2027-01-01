@@ -278,6 +278,56 @@ TEST(RuviaHttpPublicApi, http2_client_preserves_content_language_list_lines_in_w
 }
 #endif
 
+TEST(RuviaHttpPublicApi, response_field_origin_survives_projection_ownership_and_compaction) {
+    ruvia::response_headers fields;
+    fields.forward("Expires", "@");
+    fields.append("Set-Cookie", "local=1");
+    fields.append(fields.front());
+    const ruvia::http_header_range_view view(fields);
+    ASSERT_TRUE(view[0].forwarded() && !view[1].forwarded() && view[2].forwarded());
+    std::vector<ruvia::http_header> owned(view.begin(), view.end());
+    auto copy = fields;
+    fields.clear();
+    auto moved = std::move(copy);
+    moved.erase_if([](ruvia::http_header_view field) noexcept {
+        return !field.forwarded();
+    });
+    ASSERT_EQ(moved.size(), 2U);
+    EXPECT_TRUE(moved.front().forwarded() && moved.back().forwarded());
+    const ruvia::http_header_range_view projected(owned);
+    EXPECT_TRUE(projected[0].forwarded() && !projected[1].forwarded() && projected[2].forwarded());
+    const auto forwarded = ruvia::http_header::forward("Expires", "@");
+    owned[1] = forwarded;
+    owned[0] = std::move(owned[1]);
+    EXPECT_TRUE(owned[0].view().forwarded());
+    EXPECT_EQ(owned[0], ruvia::http_header("Expires", "@"));
+    fields.append("Expires", "@");
+    fields.append("Expires", "@");
+    EXPECT_EQ(moved.front(), fields.front());
+    EXPECT_EQ(moved, fields);
+}
+
+TEST(RuviaHttpPublicApi, response_field_rewrites_are_local_generated_and_alias_safe) {
+    ruvia::response_headers fields;
+    fields.forward("Set-Cookie", "first=1");
+    fields.forward("X-Test", "old");
+    fields.forward("Set-Cookie", "b=2");
+    fields.append("x-test", "replacement");
+    fields.forward("Set-Cookie", "third=3; Secure; HttpOnly");
+    fields.replace_at(2, fields[2].name(), fields.back().value());
+    EXPECT_TRUE(fields[2].value() == "third=3; Secure; HttpOnly" && !fields[2].forwarded());
+    fields.replace_at(2, "Set-Cookie", "b=3");
+    fields.set(fields[3].name(), fields[3].value());
+    ASSERT_EQ(fields.size(), 4U);
+    EXPECT_TRUE(fields[1].name() == "x-test" && fields[1].value() == "replacement" && !fields[1].forwarded());
+    EXPECT_TRUE(fields[0].forwarded() && fields[0].value() == "first=1" && !fields[2].forwarded() && fields[2].value() == "b=3" && fields[3].forwarded() && fields[3].value() == "third=3; Secure; HttpOnly");
+    EXPECT_THROW(fields.replace_at(fields.size(), "X", "invalid"), std::out_of_range);
+    fields.set("X-New", fields[0].value());
+    fields.erase(fields.front().name());
+    ASSERT_EQ(fields.size(), 2U);
+    EXPECT_TRUE(fields.front().name() == "x-test" && fields.back().name() == "X-New" && fields.back().value() == "first=1" && !fields.back().forwarded());
+}
+
 TEST(RuviaHttpPublicApi, http_field_block_arena_aliasing_lookups_and_compaction) {
     ruvia::http_header_block block, compact, other;
     block.reserve(4, 64);

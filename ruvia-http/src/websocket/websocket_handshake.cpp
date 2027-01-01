@@ -301,7 +301,7 @@ websocket_handshake_validation_result websocket_request_header_validator::finish
 
 const http_field_classification& validate_websocket_response_header(const http_header_view& header, http_unframed_response_sender_validator& validator) {
     const auto name = header.name();
-    const auto* field = validator.validate(name, header.value());
+    const auto* field = validator.validate(header);
     if (field == nullptr) {
         throw std::invalid_argument("invalid WebSocket handshake response header");
     }

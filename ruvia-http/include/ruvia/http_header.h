@@ -41,11 +41,25 @@ public:
         return value_;
     }
 
-    friend constexpr bool operator==(const http_header_view&, const http_header_view&) noexcept = default;
+    [[nodiscard]] static constexpr http_header_view forward(borrowed_text name, borrowed_text value) noexcept {
+        http_header_view field(name, value);
+        field.forwarded_ = true;
+        return field;
+    }
+
+    [[nodiscard]] constexpr bool forwarded() const noexcept {
+        return forwarded_;
+    }
+
+    // Provenance affects validation, not field value equality.
+    friend constexpr bool operator==(const http_header_view& left, const http_header_view& right) noexcept {
+        return left.name_ == right.name_ && left.value_ == right.value_;
+    }
 
 private:
     std::string_view name_;
     std::string_view value_;
+    bool forwarded_{false};
 };
 
 // An owned field returned by protocol parsers and events. The same value type
@@ -55,11 +69,25 @@ public:
     http_header(std::string_view name, std::string_view value) :
         http_header(name, value, name_case::preserve) {}
 
+    explicit http_header(http_header_view field) :
+        http_header(field.name(), field.value()) {
+        forwarded_ = field.forwarded();
+    }
+
+    [[nodiscard]] static http_header forward(std::string_view name, std::string_view value) {
+        return http_header(http_header_view::forward(name, value));
+    }
+
+    [[nodiscard]] bool forwarded() const noexcept {
+        return forwarded_;
+    }
+
     http_header(const http_header& other) :
         bytes_(!other.owned_ ? other.bytes_ : nullptr),
         name_size_(other.name_size_),
         value_size_(other.value_size_),
-        owned_(other.owned_) {
+        owned_(other.owned_),
+        forwarded_(other.forwarded_) {
         if (owned_) {
             const auto size = name_size_ + value_size_;
             if (size != 0) {
@@ -74,7 +102,8 @@ public:
         bytes_(std::exchange(other.bytes_, nullptr)),
         name_size_(std::exchange(other.name_size_, 0)),
         value_size_(std::exchange(other.value_size_, 0)),
-        owned_(std::exchange(other.owned_, false)) {}
+        owned_(std::exchange(other.owned_, false)),
+        forwarded_(std::exchange(other.forwarded_, false)) {}
 
     http_header& operator=(const http_header& other) {
         if (this != &other) {
@@ -86,11 +115,8 @@ public:
 
     http_header& operator=(http_header&& other) noexcept {
         if (this != &other) {
-            http_header retired(std::move(*this));
-            bytes_ = std::exchange(other.bytes_, nullptr);
-            name_size_ = std::exchange(other.name_size_, 0);
-            value_size_ = std::exchange(other.value_size_, 0);
-            owned_ = std::exchange(other.owned_, false);
+            http_header replacement(std::move(other));
+            swap_storage(replacement);
         }
         return *this;
     }
@@ -115,7 +141,7 @@ public:
     std::string_view value() const&& = delete;
 
     [[nodiscard]] http_header_view view() const& noexcept RUVIA_LIFETIMEBOUND {
-        return http_header_view(name(), value());
+        return forwarded_ ? http_header_view::forward(name(), value()) : http_header_view(name(), value());
     }
     http_header_view view() const&& = delete;
 
@@ -186,12 +212,14 @@ private:
         std::swap(name_size_, other.name_size_);
         std::swap(value_size_, other.value_size_);
         std::swap(owned_, other.owned_);
+        std::swap(forwarded_, other.forwarded_);
     }
 
     const char* bytes_{nullptr};
     std::size_t name_size_{};
     std::size_t value_size_{};
     bool owned_{false};
+    bool forwarded_{false};
 };
 
 // Zero-copy HTTP header-view span held by a request, response, handshake, or
@@ -312,14 +340,21 @@ public:
     template <typename predicate>
         requires std::is_nothrow_invocable_r_v<bool, predicate&, http_header_view>
     void erase_if(predicate remove) noexcept {
-        std::size_t kept = 0, start = 0, removed = 0, run = 0;
+        erase_if_from(0, remove);
+    }
+
+private:
+    template <typename predicate>
+    void erase_if_from(std::size_t first, predicate&& remove) noexcept {
+        std::size_t start = first == 0 ? 0 : entries_[first - 1].value_end_;
+        std::size_t kept = first, removed = 0, run = start;
         // Move each uninterrupted run of retained fields just once.
         const auto compact_run = [&]() noexcept {
             if (removed != 0 && run != start) {
                 std::memmove(storage_.data() + (run - removed), storage_.data() + run, start - run);
             }
         };
-        for (std::size_t i = 0; i < size(); ++i) {
+        for (std::size_t i = first; i < size(); ++i) {
             const auto ends = entries_[i];
             if (remove(field_view(start, ends))) {
                 compact_run();
@@ -327,7 +362,7 @@ public:
                 run = ends.value_end_;
             } else {
                 if (kept != i) {
-                    entries_[kept] = {ends.name_end_ - removed, ends.value_end_ - removed};
+                    entries_[kept] = {ends.name_end_ - removed, ends.value_end_ - removed, ends.forwarded_};
                 }
                 ++kept;
             }
@@ -339,6 +374,8 @@ public:
             storage_.resize(start - removed);
         }
     }
+
+public:
     [[nodiscard]] std::string_view storage_view() const& noexcept RUVIA_LIFETIMEBOUND {
         return storage_;
     }
@@ -391,10 +428,15 @@ public:
         storage_.clear();
     }
 
+    // Explicit text creates a generated line; copying a view preserves its origin.
     void append(std::string_view name, std::string_view value);
-    void append(http_header_view field) {
-        append(field.name(), field.value());
-    }
+    void append(http_header_view field);
+    void forward(std::string_view name, std::string_view value);
+    // Replace all case-insensitive matches at the first match, or append if absent.
+    void set(std::string_view name, std::string_view value);
+    void erase(std::string_view name);
+    // Replace just one line with a generated field; throws out_of_range for a missing index.
+    void replace_at(std::size_t index, std::string_view name, std::string_view value);
     void append_lowercase(std::string_view name, std::string_view value);
     friend bool operator==(const http_header_block& left, const http_header_block& right) noexcept;
 
@@ -405,20 +447,24 @@ private:
     struct field_ends final {
         std::size_t name_end_;
         std::size_t value_end_;
+        bool forwarded_{false};
 
-        bool operator==(const field_ends&) const noexcept = default;
+        bool operator==(const field_ends& other) const noexcept {
+            return name_end_ == other.name_end_ && value_end_ == other.value_end_;
+        }
     };
 
     [[nodiscard]] http_header_view field_view(std::size_t start, field_ends ends) const noexcept {
-        return {
-            std::string_view(storage_.data() + start, ends.name_end_ - start),
-            std::string_view(storage_.data() + ends.name_end_, ends.value_end_ - ends.name_end_),
-        };
+        const std::string_view name(storage_.data() + start, ends.name_end_ - start);
+        const std::string_view value(storage_.data() + ends.name_end_, ends.value_end_ - ends.name_end_);
+        return ends.forwarded_ ? http_header_view::forward(name, value) : http_header_view(name, value);
     }
 
     std::string storage_;
     std::vector<field_ends> entries_;
 };
+
+using response_headers = http_header_block;
 
 inline http_header_view http_header_block::const_iterator::operator*() const noexcept {
     return (*owner_)[index_];

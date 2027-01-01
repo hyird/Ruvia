@@ -12,6 +12,8 @@
 #include <utility>
 #include <vector>
 
+#include <tl/expected.hpp>
+
 #include "ruvia/borrowed_text.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/context_dispatch.h"
@@ -193,6 +195,9 @@ protected:
 // upgrade completes.
 class http_context_transport final : public context_transport {
 public:
+    // Both forms snapshot the fields immediately. A rejected head leaves the
+    // exchange available for another interim head or a final response.
+    [[nodiscard]] task<tl::expected<void, http_response_head_error>> try_inform(const http_interim_response_head& response, operation_options operation = {}) const;
     [[nodiscard]] task<void> inform(const http_interim_response_head& response, operation_options operation = {}) const;
     [[nodiscard]] bool push(http_request_head_view request) const;
     [[nodiscard]] bool advertise_origins(argument_list<std::string_view> origins) const;

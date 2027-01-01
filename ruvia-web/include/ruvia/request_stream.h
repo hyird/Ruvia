@@ -3,16 +3,21 @@
 #include <cstdint>
 #include <optional>
 #include <string_view>
+#include <utility>
+
+#include <tl/expected.hpp>
 
 #include "ruvia/capability_scope.h"
 #include "ruvia/context.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_response.h"
+#include "ruvia/http_response_head_error.h"
 #include "ruvia/http_status.h"
 #include "ruvia/http_tunnel.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
+#include "ruvia/streaming.h"
 #include "ruvia/task.h"
 #include "ruvia/websocket.h"
 #include "ruvia/worker_services.h"
@@ -40,6 +45,30 @@ using request_stream_websocket_accept = function_ref<task<websocket_accept_resul
 [[nodiscard]] ::ruvia::capability_scope& context_operation_scope(request_stream& stream) noexcept;
 }  // namespace detail
 
+// A one-use, request-bound response. No mutable access between validation and
+// submission; a discarded candidate never selects a response.
+template <bool streaming>
+class prepared_response final {
+public:
+    prepared_response(prepared_response&& other) noexcept :
+        owner_(std::exchange(other.owner_, nullptr)),
+        response_(std::move(other.response_)) {}
+
+    [[nodiscard]] const http_response& response() const& noexcept RUVIA_LIFETIMEBOUND {
+        return response_;
+    }
+    const http_response& response() const&& = delete;
+
+private:
+    friend class request_stream_response;
+    prepared_response(request_stream& owner, http_response&& response) noexcept :
+        owner_(&owner),
+        response_(std::move(response)) {}
+
+    request_stream* owner_;
+    http_response response_;
+};
+
 // Response selection, streaming, and file facet returned by
 // `request_stream::response()`. Enforces single response selection across
 // set(), send(), send_file(), send_static_file(), stream(), accept_tunnel(),
@@ -54,6 +83,13 @@ public:
     [[nodiscard]] task<http_response> static_file(const static_root_snapshot& root, static_file_response_options options, response_options head = {}) const;
     task<http_response> static_file(const static_root_snapshot&&, static_file_response_options, response_options = {}) const = delete;
 
+    [[nodiscard]] tl::expected<prepared_response<false>, http_response_head_error> prepare(response_options options = {}) const;
+    [[nodiscard]] tl::expected<prepared_response<false>, http_response_head_error> prepare(outbound_bytes body, response_options options = {}) const;
+    [[nodiscard]] tl::expected<prepared_response<false>, http_response_head_error> prepare(response_body_sequence&& body, response_options options) const;
+    [[nodiscard]] tl::expected<prepared_response<true>, http_response_head_error> prepare_stream(response_options options = {}) const;
+    [[nodiscard]] task<tl::expected<response_send_result, http_response_head_error>> send(prepared_response<false>&& response, operation_options operation = {}) const;
+    [[nodiscard]] task<tl::expected<std::optional<response_stream_writer>, http_response_head_error>> commit(prepared_response<true>&& response, operation_options operation = {}) const;
+
     [[nodiscard]] task<response_send_result> send(http_response&& response, operation_options operation = {}) const;
     [[nodiscard]] task<response_send_result> send_file(file_response_options options, response_options head = {}, operation_options operation = {}) const;
     [[nodiscard]] task<response_send_result> send_static_file(const static_root_snapshot& root, static_file_response_options options, response_options head = {}, operation_options operation = {}) const;
@@ -65,6 +101,9 @@ public:
 
 private:
     friend class request_stream;
+
+    template <bool streaming, typename... body_type>
+    [[nodiscard]] tl::expected<prepared_response<streaming>, http_response_head_error> prepare_impl(response_options options, body_type&&... body) const;
 
     explicit request_stream_response(request_stream& owner) noexcept :
         owner_(&owner) {}
@@ -116,6 +155,7 @@ public:
     [[nodiscard]] bool tunnel_requested() const noexcept;
     [[nodiscard]] bool websocket_requested() const noexcept;
     [[nodiscard]] task<http_tunnel_accept_result> accept_tunnel(http_status_code status = http_status::ok, http_tunnel_route_config config = {}) &;
+    [[nodiscard]] task<tl::expected<http_tunnel_accept_result, http_response_head_error>> try_accept_tunnel(response_options head, http_tunnel_route_config config = {}) &;
     [[nodiscard]] task<websocket_accept_result> accept_websocket(websocket_route_config config = {}) &;
 
 private:
@@ -150,6 +190,7 @@ private:
     }
 
     [[nodiscard]] task<http_tunnel_accept_result> accept_tunnel_impl(http_status_code status, http_tunnel_route_config config);
+    [[nodiscard]] task<tl::expected<http_tunnel_accept_result, http_response_head_error>> try_accept_tunnel_impl(http_status_code status, http_tunnel_route_config config, tl::expected<http_response, http_response_head_error> head);
     [[nodiscard]] task<websocket_accept_result> accept_websocket_impl(websocket_route_config config);
     [[nodiscard]] lane_lease claim_websocket_accept();
 

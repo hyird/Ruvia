@@ -745,7 +745,7 @@ public:
     }
 
 private:
-    static task<void> write(void* raw, const http_interim_response_head& response);
+    static task<http_interim_response_output::result_type> write(void* raw, const http_interim_response_head& response);
 
     server_byte_stream& stream_;
     const http_request& request_;

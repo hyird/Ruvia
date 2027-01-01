@@ -2032,10 +2032,11 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 | 字段 | 类型 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `status_` | `std::optional<http_status_code>` | `{}` | 响应状态 |
-| `headers_` | `borrowed_http_headers` | `{}` | 节点新生成或改写的字段，按发送方规则校验；首行替换（含同名转发字段），后续同名追加 |
+| `headers_` | `borrowed_response_headers` | `{}` | 借用 `response_headers` 左值或连续的 `http_header_view` 序列，按输入顺序逐行校验；普通行严格生成，显式 `forward` 的端到端字段保留接收语法 |
 | `cookies_` | `borrowed_span<set_cookie_options>` | `{}` | 设置 Cookie（须为具名数组/vector 左值，见 [`borrowed_text.h`](ruvia-http.md#api-borrowed-text-h)） |
 | `priority_` | `std::optional<http_priority_fields>` | `{}` | RFC 9218 优先级（[`http_priority.h`](ruvia-http.md#api-http-priority-h)）。未设置时保留已有 `Priority`；显式传入 `http_priority_fields{}` 则删除该字段 |
-| `forwarded_headers_` | `borrowed_http_headers` | `{}` | 原样转发的上游端到端字段，先于 `headers_` 导入，按接收方规则保留字段值及各行（如多个 `Set-Cookie`）。拒绝逐跳字段；调用方须先过滤 `Connection` 指名的字段，并在变换正文时更新表示元数据 |
+
+转发与改写共用 `headers_`。先过滤源站 `Connection` 指名的字段，再按原顺序 `forward`。只改一行时用 `replace_at`，不要把整个集合重新标成生成或转发。多个 `Set-Cookie` 不按 Cookie 名合并；另传 `cookies_` 则按 Cookie 名整体覆盖。
 
 `context_response_editor`（仅 `context::response().edit()`）与 `context_response_overrides`（`overrides()`）：不暴露可绕过提交检查的引用，每次修改都检查尚未提交；构造私有。
 
@@ -2924,6 +2925,29 @@ ruvia::task<void> proxy(ruvia::request_stream& stream) {
 ```
 
 #### 9.1.3 `class request_stream final`（及分面 `request_stream_response`）
+
+需要选择错误策略时，用 `response().prepare(options)`、`prepare(body, options)` 或 `prepare_stream(options)`。同步返回 `tl::expected`，失败不选中响应、不写网络。成功结果拥有只读响应，绑定本次请求，只能消费一次。正文可以是 `outbound_bytes` 或移动的 `response_body_sequence`。
+
+```cpp
+ruvia::response_headers fields;
+fields.forward("Expires", "@");
+fields.set("Cache-Control", "max-age=60");
+auto output = stream.response();
+auto prepared = output.prepare_stream({.headers_ = fields});
+if (prepared) {
+    auto committed = co_await output.commit(std::move(*prepared));
+    if (committed) {
+        if (auto& writer = *committed) {
+            co_await writer->write("payload");
+            co_await std::move(*writer).finish();
+        }
+        co_return;
+    }
+}
+(void)co_await output.send(ruvia::response::text("upstream error", {.status_ = ruvia::http_status::bad_gateway}));
+```
+
+`send(std::move(*prepared))`（一次性）与 `commit(std::move(*prepared))`（流式）也返回可检查结果：提交时对端限额等仍可拒绝未发布的头。成功的空 writer 表示 HEAD 等已完成的响应。`transport().try_inform(head)` 和 `try_accept_tunnel(options, config)` 在各自握手边界返回同一 `http_response_head_error`。校验失败可重新构造响应；超时、断连等传输异常不转成校验错误，不能再补发错误头。示例中的 502 是调用方策略。
 
 基类：`worker_services_access<request_stream>`。`request_body_framing` 与 `request_body_state` 定义于 [`"ruvia/context.h"`](#api-context-h) 并经 `body().state()` 读取。
 

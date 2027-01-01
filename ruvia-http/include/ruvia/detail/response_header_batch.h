@@ -12,9 +12,11 @@
 namespace ruvia::detail {
 
 struct http_response_header_batch_access final {
+    [[nodiscard]] static bool prepare(http_response& response, const http_request& request, bool streaming);
+
     // The caller discards this unpublished response on failure. The first
     // line replaces inherited values; later lines append in input order.
-    static void apply_fields(http_response& response, std::span<const http_header_view> fields, std::size_t additional_fields);
+    static void apply_fields(http_response& response, const http_header_range_view& fields, std::size_t additional_fields);
 
     // Consume a validated, one-use options head. The destination keeps its
     // status and body, and its fields remain intact if preparation fails.
@@ -25,7 +27,7 @@ struct http_response_header_batch_access final {
     [[nodiscard]] static http_response_headers forwarded_fields(const http_response_headers& downstream, std::span<const http_header_view> fields);
 
     struct field_update final {
-        std::span<const http_header_view> fields_;
+        const http_header_range_view& fields_;
         // Names to discard from the original even without a replacement.
         // Unlike field lines, these names must outlive the mutation.
         std::span<const std::string_view> discard_names_{};

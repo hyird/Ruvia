@@ -18,6 +18,7 @@
 #include "fields/http_field_kind.h"
 #include "fields/http_field_validation.h"
 #include "message/http_message_access.h"
+#include "message/http_wire_writer.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_header.h"
@@ -322,12 +323,24 @@ void http_response::add_vary_token(std::string_view token) {
 // 101 is a protocol transition rather than an interim progress head. It is
 // intentionally owned by a dedicated Upgrade driver instead of either generic
 // response-head type.
-http_interim_response_head::http_interim_response_head(http_status_code status_code, borrowed_http_headers headers) :
+http_interim_response_head::http_interim_response_head(http_status_code status_code, borrowed_response_headers headers) :
     status_code_(status_code),
-    headers_(headers.view()) {
+    headers_(headers) {
     if (!status_code.is_informational() || status_code == http_status::switching_protocols) {
         throw std::invalid_argument(status_code == http_status::switching_protocols ? "Switching Protocols requires a dedicated protocol driver" : "invalid interim HTTP status code");
     }
+}
+
+bool http_interim_response_head::overlaps(std::string_view output) const noexcept {
+    if (const auto fields = headers_.descriptors(); !fields.empty()) {
+        return detail::http_wire_inputs_overlap(output, fields);
+    }
+    for (const auto field : headers()) {
+        if (detail::http_text_overlaps(field.name(), output) || detail::http_text_overlaps(field.value(), output)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 }  // namespace ruvia

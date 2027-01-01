@@ -7,6 +7,7 @@
 #include <iterator>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -173,6 +174,16 @@ public:
 private:
     struct bind_range_tag final {};
 
+    template <typename field_type>
+    [[nodiscard]] static constexpr http_header_view project(const field_type& field) noexcept {
+        if constexpr (requires { { field.forwarded() } -> std::same_as<bool>; }) {
+            if (field.forwarded()) {
+                return http_header_view::forward(field.name(), field.value());
+            }
+        }
+        return {field.name(), field.value()};
+    }
+
     // A message can already return an erased view. Retain its underlying
     // source and cursor operations, not a pointer to its temporary wrapper.
     constexpr http_header_range_view(const http_header_range_view& fields, bind_range_tag) noexcept :
@@ -190,7 +201,7 @@ private:
             data_ = std::ranges::data(fields);
             at_ = +[](const void* base, std::size_t index) noexcept -> http_header_view {
                 const auto& field = static_cast<const std::ranges::range_value_t<const range_type>*>(base)[index];
-                return {field.name(), field.value()};
+                return project(field);
             };
         } else {
             using cursor_type = std::ranges::iterator_t<const range_type>;
@@ -199,7 +210,7 @@ private:
             data_ = &fields;
             at_ = +[](const void* base, std::size_t index) noexcept -> http_header_view {
                 const auto& field = *std::ranges::next(std::ranges::begin(*static_cast<const range_type*>(base)), static_cast<std::ranges::range_difference_t<const range_type>>(index));
-                return {field.name(), field.value()};
+                return project(field);
             };
             begin_cursor_ = +[](const void* base, std::byte* storage) noexcept {
                 const auto cursor = std::ranges::begin(*static_cast<const range_type*>(base));
@@ -209,7 +220,7 @@ private:
                 cursor_type cursor;
                 std::memcpy(&cursor, storage, sizeof(cursor));
                 const auto& field = *cursor;
-                return {field.name(), field.value()};
+                return project(field);
             };
             next_cursor_ = +[](std::byte* storage) noexcept {
                 cursor_type cursor;
@@ -346,6 +357,39 @@ private:
     void run_transaction(void (*edit)(void* callable, editable_http_headers candidate), void* callable, std::size_t additional_fields);
 
     std::variant<std::vector<http_header>*, http_response_headers*> target_;
+};
+
+// Options borrow either a packed owner or a contiguous sequence of field views.
+// Never store a pointer to the caller's span object.
+class borrowed_response_headers final {
+public:
+    constexpr borrowed_response_headers() noexcept = default;
+    constexpr borrowed_response_headers(const response_headers& fields RUVIA_LIFETIMEBOUND) noexcept :
+        block_(&fields) {}
+    borrowed_response_headers(const response_headers&&) = delete;
+
+    template <typename range_type>
+        requires(!std::same_as<std::remove_cvref_t<range_type>, borrowed_response_headers> && std::constructible_from<borrowed_http_headers, range_type&&>)
+    constexpr borrowed_response_headers(range_type&& fields) noexcept(noexcept(borrowed_http_headers(std::forward<range_type>(fields)))) :
+        lines_(std::forward<range_type>(fields)) {}
+
+    [[nodiscard]] bool empty() const noexcept {
+        return block_ ? block_->empty() : lines_.empty();
+    }
+    // Only the span representation borrows an external descriptor array.
+    [[nodiscard]] std::span<const http_header_view> descriptors() const noexcept {
+        return lines_.view();
+    }
+    [[nodiscard]] http_header_range_view view() const noexcept {
+        if (block_) {
+            return http_header_range_view(*block_);
+        }
+        return http_header_range_view(lines_.view());
+    }
+
+private:
+    borrowed_http_headers lines_{};
+    const response_headers* block_{};
 };
 
 }  // namespace ruvia

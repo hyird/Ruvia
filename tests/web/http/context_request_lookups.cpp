@@ -600,11 +600,16 @@ TEST(Ruvia, context_response_builders_headers_overrides_and_owned_fields) {
         const std::array h{http_header_view{nm, val}, http_header_view{"Set-Cookie", "sid=old; Path=/"}, http_header_view{"Cache-Control", "no-store"}, http_header_view{"Vary", "Origin"}, http_header_view{"X-Empty", ""}, http_header_view{"set-cookie", "sid=other; Path=/other"}, http_header_view{"x-CUSTOM", "second"}, http_header_view{"SET-COOKIE", "sid=new; Path=/"}, http_header_view{"vary", "X-Region"}, http_header_view{"X-Last", val}};
         return ruvia::response::health({.headers_ = h});
     }();
-    ASSERT_EQ(owned_resp.headers().size(), 9U);
-    EXPECT_TRUE(owned_resp.headers().begin()[0].value() == "borrowed application value" && owned_resp.headers().begin()[1].value() == "sid=new; Path=/" && owned_resp.headers().begin()[7].value() == "borrowed application value");
+    std::vector<std::string_view> cookies;
+    for (const auto& field : owned_resp.headers()) {
+        if (ruvia::http_ascii_equals_ignore_case(field.name(), "Set-Cookie")) {
+            cookies.push_back(field.value());
+        }
+    }
+    EXPECT_EQ(cookies, (std::vector<std::string_view>{"sid=old; Path=/", "sid=other; Path=/other", "sid=new; Path=/"}));
     owned_resp.header("X-CUSTOM", "updated");
     owned_resp.header("Vary", "Accept");
-    EXPECT_TRUE(owned_resp.headers().size() == 7U && owned_resp.header("x-custom") == "updated" && owned_resp.header("vary") == "Accept" && owned_resp.header("X-Last") == "borrowed application value");
+    EXPECT_TRUE(owned_resp.header("x-custom") == "updated" && owned_resp.header("vary") == "Accept" && owned_resp.header("X-Last") == "borrowed application value");
 
     const std::array dup_ct{http_header_view{"Content-Type", "application/json"}, http_header_view{"X-R", "1"}, http_header_view{"content-TYPE", "text/plain"}};
     EXPECT_THROW((void)ruvia::response::health({.headers_ = dup_ct}), std::invalid_argument);

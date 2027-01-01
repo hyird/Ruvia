@@ -2257,6 +2257,10 @@ using http_unique_field_lookup = unique_lookup<std::string_view>;
 
 #### 5.2.2 `class http_header_block`
 
+`response_headers` 是同一紧凑容器的响应头名称。`forward(name, value)` 仅用于原样转发，`append(name, value)` 新增生成行，`set(name, value)` 在首个匹配位置替换全部同名行，`erase(name)` 删除全部同名行，`replace_at(index, name, value)` 只改指定行并改为生成来源。名称按 ASCII 大小写不敏感匹配，索引从零开始。修改后重新取得视图。
+
+`http_header_view::forward`、`http_header::forward` 显式创建转发行；`forwarded()` 读取来源，`append(view)` 和 `http_header(view)` 保留来源。来源不改变字段文本相等性。构造容器不代表已经通过 HTTP 校验。转发仍检查名称、字节、逐跳字段和消息约束；`Expires: @`、历史 Cookie 日期与 `Max-Age=0` 可原样保留，不等于允许生成这些值。改写 Cookie 用 `parse_set_cookie` 后的 `rewrite`，成功再 `replace_at`。见 RFC 9110 §5.3、RFC 9111 §5.3、RFC 10025 §3.2。
+
 ```cpp
 namespace ruvia {
 
@@ -2333,6 +2337,10 @@ public:
     void clear() noexcept;
     void append(std::string_view name, std::string_view value);
     void append(http_header_view field);
+    void forward(std::string_view name, std::string_view value);
+    void set(std::string_view name, std::string_view value);
+    void erase(std::string_view name);
+    void replace_at(std::size_t index, std::string_view name, std::string_view value);
     void append_lowercase(std::string_view name, std::string_view value);
     friend bool operator==(const http_header_block& left, const http_header_block& right) noexcept;
 };
@@ -6535,6 +6543,7 @@ public:
     [[nodiscard]] constexpr bool partitioned() const noexcept;
     [[nodiscard]] constexpr bool same_site_none() const noexcept;
     [[nodiscard]] constexpr std::optional<cookie_same_site> same_site() const noexcept;
+    [[nodiscard]] tl::expected<std::string, set_cookie_rewrite_error> rewrite(const set_cookie_patch& patch = {}) const;
 };
 
 [[nodiscard]] std::optional<http_set_cookie_view> parse_set_cookie(std::string_view value RUVIA_LIFETIMEBOUND) noexcept;
@@ -6562,6 +6571,46 @@ std::optional<http_set_cookie_view> parse_set_cookie(value_type&&) = delete;
 | `same_site_none()` | `same_site() == cookie_same_site::none` |
 
 `Partitioned` 独立于 `Secure` 报告；来源策略（`Secure` 与方案、域匹配、前缀约束）由调用方负责，参见 [`http_cookie_jar`](#api-http-cookie-jar-h)。
+
+#### 9.4.7 局部改写一行 `Set-Cookie`
+
+原样转发无需解析，也不要调用 `rewrite()`。只有要改写的行才按 [RFC 10025 §5.6](https://www.rfc-editor.org/rfc/rfc10025.html#section-5.6) 宽松接收，再按 [§4.1.1](https://www.rfc-editor.org/rfc/rfc10025.html#section-4.1.1) 严格生成。`rewrite()` 不带参数时仅规范化，成功返回拥有内容的字段值（不含字段名）。把它作为**生成字段**原位替换，不要按字段名覆盖全部 `Set-Cookie`。
+
+```cpp
+if (const auto cookie = ruvia::parse_set_cookie(value)) {
+    auto wire = cookie->rewrite({.path_ = "/shop", .secure_ = ruvia::cookie_attribute_policy::emit});
+    if (wire) {
+        headers.replace_at(index, "Set-Cookie", *wire);
+    }
+}
+```
+
+```cpp
+struct set_cookie_patch final {
+    std::optional<borrowed_text> name_{};
+    std::optional<borrowed_text> value_{};
+    std::optional<borrowed_text> path_{};
+    std::optional<borrowed_text> domain_{};
+    std::optional<std::optional<cookie_same_site>> same_site_{};
+    std::optional<std::optional<std::chrono::system_clock::time_point>> expires_{};
+    std::optional<std::optional<std::chrono::seconds>> max_age_{};
+    std::optional<cookie_attribute_policy> http_only_{};
+    std::optional<cookie_attribute_policy> secure_{};
+    std::optional<cookie_attribute_policy> partitioned_{};
+};
+
+enum class set_cookie_rewrite_error : std::uint8_t {
+    unrepresentable_lifetime,
+    invalid_extension,
+    invalid_cookie,
+    too_large,
+};
+```
+
+- 未指定的成员保留接收语义；指定 `""` 可清空值、移除 `Path` 或 `Domain`，`omit` 移除标志。`same_site_`、`expires_`、`max_age_` 的外层空值表示不变，内层空值表示移除，例如 `.max_age_ = std::optional<std::chrono::seconds>{}`。借用的原文及补丁文本须保持不变直到调用结束。
+- 已知属性按接收算法取有效结果，不重复输出。缺失或回退到默认路径时不擅自加 `Path=/`；`Domain` 去掉一个前导点；保留引号、`HttpOnly`、`Secure`、`SameSite`、`Partitioned`。`Priority` 等扩展按原顺序保留在已知属性之后，不猜测其含义。
+- 历史 `Expires` 日期转为 IMF-fixdate。正 `Max-Age` 保留原秒数，不套用接收端 400 天上限。收到的非正 `Max-Age` 优先于 `Expires`，按删除语义生成 `Expires=Thu, 01 Jan 1970 00:00:00 GMT`；显式设置 `max_age_` 时与 `cookie_options` 相同，零表示删除、负值非法。
+- 无法保留的寿命（正秒数超出 `int64_t` 或日期被系统时钟钳制）返回 `unrepresentable_lifetime`；扩展重复或不符合生成语法返回 `invalid_extension`；不满足 `set_cookie_plan` 的规则（如无名、前缀限制、日期早于 1900 年）返回 `invalid_cookie`；长度不可表示返回 `too_large`。不返回部分结果，分配失败仍抛 `std::bad_alloc`。调用方可选择保留原行、调整补丁或拒绝响应。
 
 ### 9.5 `"ruvia/http_cookie_jar.h"`
 <a id="api-http-cookie-jar-h"></a>

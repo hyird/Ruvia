@@ -67,9 +67,17 @@ public:
     context_response_state(const context_response_state&) = delete;
     context_response_state& operator=(const context_response_state&) = delete;
 
-    [[nodiscard]] http_response take_stream_head() noexcept {
+    void stage_prepared_head(http_response&& response) {
+        stream_head() = std::move(response);
+        prepared_ = true;
+    }
+    [[nodiscard]] http_response take_stream_head() {
         auto head = std::move(stream_head_);
-        return head ? std::move(*head) : http_response{};
+        auto response = head ? std::move(*head) : http_response{};
+        if (!std::exchange(prepared_, false)) {
+            apply_policy(response);
+        }
+        return response;
     }
     [[nodiscard]] http_response& stream_head() {
         if (!stream_head_) {
@@ -182,6 +190,7 @@ private:
     response_header_policy policy_;
     response_header_policy defaults_;
     std::optional<http_response> final_;
+    bool prepared_{false};
     bool defer_buffered_policy_{false};
     bool omit_strict_transport_security_{false};
     bool private_cache_on_success_{false};
@@ -218,12 +227,11 @@ private:
 [[nodiscard]] http_response make_response(const response_options& options, std::optional<http_content_type> default_type = std::nullopt);
 
 [[nodiscard]] inline bool is_default_response_options(const response_options& options) noexcept {
-    return !options.status_ && options.headers_.empty() && options.cookies_.empty() && !options.priority_ && options.forwarded_headers_.empty();
+    return !options.status_ && options.headers_.empty() && options.cookies_.empty() && !options.priority_;
 }
 
 [[nodiscard]] inline bool response_options_carry_header(const response_options& options, std::string_view name) noexcept {
-    return find_first_http_header(options.headers_.view(), name).has_value() ||
-        find_first_http_header(options.forwarded_headers_.view(), name).has_value();
+    return find_first_http_header(options.headers_.view(), name).has_value();
 }
 
 }  // namespace ruvia::detail

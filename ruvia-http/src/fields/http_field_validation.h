@@ -41,9 +41,11 @@ namespace ruvia::detail {
 
 class generated_dictionary_fields final {
 public:
-    void observe(http_field_kind kind) noexcept {
+    void observe(http_field_kind kind, bool has_generated_line = true) noexcept {
         const auto bit = http_field_kind_known_bit(kind);
-        repeated_ |= seen_ & bit;
+        if (has_generated_line) {
+            repeated_ |= seen_ & bit;
+        }
         seen_ |= bit;
     }
 
@@ -82,17 +84,21 @@ struct request_trailer_state final {
 
 class generated_response_lists final {
 public:
-    [[nodiscard]] bool accept(http_field_kind kind, std::string_view value) noexcept {
-        if (is_dictionary_field(kind)) {
-            dictionaries_.observe(kind);
-            return true;
-        }
-        if (!response_list_checked_on_insertion(kind)) {
+    [[nodiscard]] bool accept(http_field_kind kind, std::string_view value, http_field_list_role role = http_field_list_role::sender) noexcept {
+        const bool dictionary = is_dictionary_field(kind);
+        if (!dictionary && !response_list_checked_on_insertion(kind)) {
             return true;
         }
         const auto bit = http_field_kind_known_bit(kind);
+        if (role == http_field_list_role::sender) {
+            generated_ |= bit;
+        }
+        if (dictionary) {
+            dictionaries_.observe(kind, (generated_ & bit) != 0);
+            return true;
+        }
         const bool exclusive = exclusive_response_list_line(kind, value);
-        if ((exclusive_ & bit) != 0 || (exclusive && (seen_ & bit) != 0)) {
+        if ((generated_ & bit) != 0 && ((exclusive_ & bit) != 0 || (exclusive && (seen_ & bit) != 0))) {
             return false;
         }
         seen_ |= bit;
@@ -102,7 +108,7 @@ public:
         return true;
     }
 
-    [[nodiscard]] bool complete(std::span<const http_header_view> fields) const noexcept {
+    [[nodiscard]] bool complete(const http_header_range_view& fields) const noexcept {
         return dictionaries_.valid(fields);
     }
 
@@ -110,6 +116,7 @@ private:
     generated_dictionary_fields dictionaries_;
     std::uint64_t seen_{0};
     std::uint64_t exclusive_{0};
+    std::uint64_t generated_{0};
 };
 
 // Validate a section at the point of emission, after any representation
@@ -149,9 +156,9 @@ private:
 // framing advertisements on a 1xx do not establish content.
 class http_unframed_response_sender_validator final {
 public:
-    [[nodiscard]] const http_field_classification* validate(std::string_view name, std::string_view value) noexcept;
-    [[nodiscard]] const http_field_classification* validate_interim(std::string_view name, std::string_view value) noexcept;
-    [[nodiscard]] bool complete(std::span<const http_header_view> headers) const;
+    [[nodiscard]] const http_field_classification* validate(const http_header_view& header) noexcept;
+    [[nodiscard]] const http_field_classification* validate_interim(const http_header_view& header) noexcept;
+    [[nodiscard]] bool complete(const http_header_range_view& headers) const;
     [[nodiscard]] std::string_view wire_value(const http_header_view& field, std::string_view generated_date = {}) const noexcept;
     [[nodiscard]] bool has_date() const noexcept {
         return !date_.empty();

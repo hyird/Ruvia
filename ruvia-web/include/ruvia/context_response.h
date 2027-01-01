@@ -12,6 +12,7 @@
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_priority.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_status.h"
@@ -75,17 +76,13 @@ struct set_cookie_options final {
 };
 
 // 只由接收它的调用读取，不保存。status_ 未设置时用 builder 默认值。
-// 先导入 forwarded_headers_，再应用 headers_ 中按发送方规则校验的新字段；
-// 某名称首次出现替换已有同名字段，之后的同名行追加（ASCII 不分大小写）。
+// headers_ 按输入顺序逐行校验；只有显式 forward 的端到端字段使用接收方语法。
 // builder 自己决定的字段由调用方提供时抛 std::invalid_argument，不静默丢弃。
 struct response_options final {
     std::optional<http_status_code> status_{};
-    borrowed_http_headers headers_{};
+    borrowed_response_headers headers_{};
     borrowed_span<set_cookie_options> cookies_{};
     std::optional<http_priority_fields> priority_{};
-    // 原样转发的上游端到端字段，按接收方规则导入（RFC 9110 §2.2）。
-    // 调用方须先过滤 Connection 指名的字段；此处拒绝逐跳字段。
-    borrowed_http_headers forwarded_headers_{};
 };
 
 // 显式编辑已选缓冲响应的元数据（状态码、头、优先级、Cookie）；不暴露可绕过提交检查的引用。

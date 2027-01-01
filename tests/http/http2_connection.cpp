@@ -339,6 +339,32 @@ TEST(Ruvia, http2_forwarding_preserves_never_index_for_arbitrary_fields) {
     EXPECT_TRUE(protected_value);
 }
 
+TEST(Ruvia, http2_interim_forwarding_preserves_never_index_after_rejection) {
+    http2_pair peers;
+    const auto id = peers.send_request();
+    drain_events(peers.server_);
+    ruvia::response_headers fields;
+    fields.forward("X-Private", "secret");
+    fields.forward("Connection", "close");
+    const ruvia::http_interim_response_head hints(ruvia::http_status::early_hints, fields);
+    EXPECT_TRUE(rejected_with(peers.server_.submit_interim_response_head(id, hints), ruvia::http_response_head_error::invalid_message));
+    EXPECT_FALSE(peers.server_.wants_write());
+
+    fields.erase("connection");
+    ASSERT_TRUE(peers.server_.submit_interim_response_head(id, hints));
+    const auto wire = ruvia::test::drain_output(peers.server_);
+    ruvia::test::hpack_decoder decoder;
+    bool protected_value = false;
+    ASSERT_EQ(decoder.decode(single_header_block(wire), [&](std::string_view name, std::string_view value, bool never_indexed) {
+        if (name == "x-private" && value == "secret") {
+            protected_value = never_indexed;
+        }
+        return true;
+    }),
+        ruvia::test::hpack_decode_status::accepted);
+    EXPECT_TRUE(protected_value);
+}
+
 TEST(Ruvia, http2_public_connection_compression_keeps_credentials_never_indexed) {
     http2_pair peers;
     ruvia::test::hpack_decoder request_decoder;

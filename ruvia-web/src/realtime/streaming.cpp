@@ -171,8 +171,8 @@ auto detail::response_stream_channel::run_interrupted_write_lane(operation_optio
     }
 }
 
-task<response_send_result> detail::response_stream_channel::send(value_or_task<http_response> source, operation_options operation) {
-    return operation_scope_.attach(run_interrupted_write_lane(std::move(operation), "send response", [this, source = std::move(source)]() mutable -> task<response_send_result> {
+task<response_send_result> detail::response_stream_channel::send(value_or_task<http_response> source, operation_options operation, policy_state policy) {
+    return operation_scope_.attach(run_interrupted_write_lane(std::move(operation), "send response", [this, policy, source = std::move(source)]() mutable -> task<response_send_result> {
         require_unselected();
         auto& tracker = state_.tracker();
         tracker.begin();
@@ -181,7 +181,9 @@ task<response_send_result> detail::response_stream_channel::send(value_or_task<h
             auto response = co_await source;
             opening.reset();
             co_await context_access::prepare_stream_commit(*context_);
-            context_access::apply_stream_policy(*context_, response);
+            if (policy == policy_state::pending) {
+                context_access::apply_stream_policy(*context_, response);
+            }
             const auto& services = context_access::services(*context_);
             const auto preparation = tail_.prepare(response, options_, worker_);
             const auto* ready = preparation.ready();
@@ -196,7 +198,16 @@ task<response_send_result> detail::response_stream_channel::send(value_or_task<h
             }
             const auto plan = prepared.write_plan_;
             tracker.sending(plan.send_body() ? plan.content_length() : 0);
-            co_await send_(target_, response, plan);
+            try {
+                co_await send_(target_, response, plan);
+            } catch (const std::invalid_argument&) {
+                if (!committed()) {
+                    if (auto* interim = context_access::interim_output(*context_)) {
+                        interim->reject_final();
+                    }
+                }
+                throw;
+            }
             co_return response_send_result{plan.body_plan().response_status(), tracker.snapshot().body_bytes_};
         } catch (...) {
             tracker.finish(false);

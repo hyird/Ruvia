@@ -336,6 +336,9 @@ private:
             const auto head = io_.codec().submit_streaming_response_head(io_.stream_.id(), std::move(response), trailer_intent, current_http_date_seconds());
             if (!head) {
                 throw_if_multiplexed_head_unavailable(io_, head.error());
+                if (head.error() == http_response_head_error::invalid_message) {
+                    throw std::invalid_argument("invalid streaming response head");
+                }
                 throw std::logic_error("streaming response head submission failed");
             }
             commit_multiplexed_head(io_, head->head_disposition() == http_response_stream_head_disposition::message_ended, true);
@@ -677,14 +680,15 @@ public:
     http_interim_response_output interim_;
 
 private:
-    static void write_interim(void* raw, const http_interim_response_head& interim) {
+    static http_interim_response_output::result_type write_interim(void* raw, const http_interim_response_head& interim) {
         auto& target = *static_cast<adapter_type*>(raw);
         const auto submitted = target.codec().submit_interim_response_head(target.stream_.id(), interim);
         if (!submitted) {
             throw_if_multiplexed_head_unavailable(target, submitted.error());
-            throw std::invalid_argument("interim response rejected");
+            return submitted;
         }
         target.engine_.wake_writer();
+        return submitted;
     }
     static bool advertise_origins(void* raw, std::span<const std::string_view> origins) {
         auto& target = *static_cast<adapter_type*>(raw);

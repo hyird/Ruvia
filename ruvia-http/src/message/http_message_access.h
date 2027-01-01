@@ -267,6 +267,10 @@ struct http_response_body_access final {
 };
 
 struct http_response_header_state_access final {
+    [[nodiscard]] static bool validated(const http_response_headers& headers, http_status_code status) noexcept {
+        return headers.validated_status_ == status.value();
+    }
+
     [[nodiscard]] static std::uint32_t known_bits(const http_response_headers& headers) noexcept {
         return headers.known_header_bits_;
     }
@@ -409,7 +413,7 @@ struct http_header_block_access final {
         block.storage_.append(source.storage_);
         for (std::size_t i = 0; i < count; ++i) {
             const auto ends = source.entries_[i];
-            block.entries_.push_back({base + ends.name_end_, base + ends.value_end_});
+            block.entries_.push_back({base + ends.name_end_, base + ends.value_end_, ends.forwarded_});
         }
     }
 };

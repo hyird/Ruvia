@@ -8,6 +8,7 @@
 #include "routing/route_table.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/context.h"
+#include "ruvia/detail/response_header_batch.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_protocol.h"
@@ -153,6 +154,91 @@ task<http_response> request_stream_response::static_file(const static_root_snaps
     return owner_->operation_scope_.attach(detail::response_builder(*owner_).static_file(root, options, head));
 }
 
+namespace {
+
+template <typename build_type>
+tl::expected<http_response, http_response_head_error> build_candidate(context& context_value, build_type build) {
+    try {
+        auto response = build();
+        detail::context_access::apply_stream_policy(context_value, response);
+        return response;
+    } catch (const std::invalid_argument&) {
+        return tl::unexpected(http_response_head_error::invalid_message);
+    } catch (const std::length_error&) {
+        return tl::unexpected(http_response_head_error::invalid_message);
+    }
+}
+
+// A peer can reduce its field-section limit after preparation. Only a rejection
+// before HEADERS is recoverable. Never reinterpret an I/O failure as bad input.
+template <typename result_type>
+task<tl::expected<result_type, http_response_head_error>> checked_submission(context& context_value, task<result_type> submit) {
+    try {
+        co_return co_await std::move(submit);
+    } catch (const std::invalid_argument&) {
+        if (detail::context_access::output_committed(context_value)) {
+            throw;
+        }
+        co_return tl::unexpected(http_response_head_error::invalid_message);
+    }
+}
+
+task<tl::expected<std::optional<response_stream_writer>, http_response_head_error>> commit_candidate(
+    context& context_value, detail::response_stream_channel& channel, http_response response, operation_options operation) {
+    auto stage = [&context_value, &response] {
+        detail::context_access::response_state(context_value).stage_prepared_head(std::move(response));
+    };
+    co_return co_await checked_submission(context_value, channel.commit<response_stream_writer>(std::move(operation), stage));
+}
+
+}  // namespace
+
+template <bool streaming, typename... body_type>
+tl::expected<prepared_response<streaming>, http_response_head_error> request_stream_response::prepare_impl(response_options options, body_type&&... body) const {
+    owner_->response_.require_unselected();
+    auto& exchange = owner_->exchange_context();
+    auto candidate = build_candidate(exchange, [&] {
+        return response::body(std::forward<body_type>(body)..., options);
+    });
+    if (!candidate || !detail::http_response_header_batch_access::prepare(*candidate, detail::context_access::request(exchange), streaming)) {
+        return tl::unexpected(http_response_head_error::invalid_message);
+    }
+    return prepared_response<streaming>(*owner_, std::move(*candidate));
+}
+
+tl::expected<prepared_response<false>, http_response_head_error> request_stream_response::prepare(response_options options) const {
+    return prepare_impl<false>(options);
+}
+
+tl::expected<prepared_response<false>, http_response_head_error> request_stream_response::prepare(outbound_bytes body, response_options options) const {
+    return prepare_impl<false>(options, std::move(body));
+}
+
+tl::expected<prepared_response<false>, http_response_head_error> request_stream_response::prepare(response_body_sequence&& body, response_options options) const {
+    return prepare_impl<false>(options, std::move(body));
+}
+
+tl::expected<prepared_response<true>, http_response_head_error> request_stream_response::prepare_stream(response_options options) const {
+    return prepare_impl<true>(options);
+}
+
+task<tl::expected<response_send_result, http_response_head_error>> request_stream_response::send(prepared_response<false>&& candidate, operation_options operation) const {
+    if (candidate.owner_ != owner_) {
+        throw std::logic_error("prepared response is consumed or belongs to a different request");
+    }
+    candidate.owner_ = nullptr;
+    auto send = owner_->response_.send(std::move(candidate.response_), std::move(operation), detail::response_stream_channel::policy_state::applied);
+    return owner_->operation_scope_.attach(checked_submission(owner_->exchange_context(), std::move(send)));
+}
+
+task<tl::expected<std::optional<response_stream_writer>, http_response_head_error>> request_stream_response::commit(prepared_response<true>&& candidate, operation_options operation) const {
+    if (candidate.owner_ != owner_) {
+        throw std::logic_error("prepared response is consumed or belongs to a different request");
+    }
+    candidate.owner_ = nullptr;
+    return owner_->operation_scope_.attach(commit_candidate(owner_->exchange_context(), owner_->response_, std::move(candidate.response_), std::move(operation)));
+}
+
 task<response_send_result> request_stream_response::send(http_response&& response_value, operation_options operation) const {
     return owner_->context_.response().send(std::move(response_value), std::move(operation));
 }
@@ -213,6 +299,31 @@ bool request_stream::websocket_requested() const noexcept {
         }
     }
     return offered_websocket;
+}
+
+task<tl::expected<http_tunnel_accept_result, http_response_head_error>> request_stream::try_accept_tunnel(response_options head, http_tunnel_route_config config) & {
+    const bool connect = request().known_method() == http_known_method::connect;
+    const auto status = head.status_.value_or(connect ? http_status::ok : http_status::switching_protocols);
+    if (!connect) {
+        head.status_.reset();  // The Upgrade planner, not a generic response, owns 101.
+    }
+    auto candidate = build_candidate(exchange_context(), [&head] {
+        return response::body(head);
+    });
+    return operation_scope_.attach(try_accept_tunnel_impl(status, config, std::move(candidate)));
+}
+
+task<tl::expected<http_tunnel_accept_result, http_response_head_error>> request_stream::try_accept_tunnel_impl(http_status_code status, http_tunnel_route_config config, tl::expected<http_response, http_response_head_error> head) {
+    auto lease = acquire_lane(detail::streaming_access::output_lane(response_), "response stream output operation is already in progress");
+    if (!accept_tunnel_) {
+        throw std::logic_error("a tunnel request is required");
+    }
+    response_.require_unselected();
+    if (!head || (request().known_method() == http_known_method::connect ? !status.is_successful() : status != http_status::switching_protocols)) {
+        co_return tl::unexpected(http_response_head_error::invalid_message);
+    }
+    detail::context_access::response_state(exchange_context()).stage_prepared_head(std::move(*head));
+    co_return co_await checked_submission(exchange_context(), (*accept_tunnel_)(status, config));
 }
 
 task<http_tunnel_accept_result> request_stream::accept_tunnel(http_status_code status, http_tunnel_route_config config) & {

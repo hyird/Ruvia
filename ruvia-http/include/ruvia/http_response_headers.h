@@ -59,6 +59,10 @@ public:
         return bytes_ == nullptr ? std::string_view{} : std::string_view(bytes_ + name_size_, value_size_);
     }
 
+    [[nodiscard]] bool forwarded() const noexcept {
+        return received_;
+    }
+
 private:
     friend class http_response;
     friend class http_response_headers;
@@ -201,7 +205,7 @@ private:
     void transfer_from_impl(const http_response_headers& source, http_response_header_transfer mode, http_response_headers* donor);
     struct batch_builder;
     [[nodiscard]] http_response_header* find_set_cookie_header(std::string_view name, std::string_view prefix = {}) noexcept;
-    void finish_cookie_replacement(http_response_header& retained, bool was_received) noexcept;
+    void finish_cookie_replacement(http_response_header& retained) noexcept;
     // Descriptor storage.
     [[nodiscard]] http_response_header* data() noexcept;
     [[nodiscard]] const http_response_header* data() const noexcept;
@@ -224,6 +228,9 @@ private:
     std::array<http_response_header, inline_capacity> inline_{};
     std::size_t size_{0};
     bool spilled_{false};
+    // Only the owning preparation boundary records a proof. Mutable descriptor
+    // access or insertion invalidates it; const serialization never writes.
+    std::uint16_t validated_status_{};
     std::uint32_t known_header_bits_{0};
     std::array<std::int16_t, known_header_count> known_header_indexes_{};
 };

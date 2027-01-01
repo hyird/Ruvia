@@ -290,8 +290,11 @@ private:
 // borrowed field set against max_http_header_fields/max_http_header_bytes
 // before touching output, returning http_response_head_error::invalid_message
 // for an unsendable head. No Server or Date field is injected. An explicit
-// Date caps a later Last-Modified regardless of field order.
+// Date caps a later generated Last-Modified regardless of field order.
 [[nodiscard]] std::variant<prepared_http1_interim_response, http1_interim_response_buffer_too_small, http_response_head_error> prepare_http1_interim_response_head(const http_interim_response_head& response, std::span<char> head_buffer RUVIA_LIFETIMEBOUND);
+
+// Grow the destination after validation without a second admission pass.
+[[nodiscard]] tl::expected<http1_interim_connection_disposition, http_response_head_error> append_http1_interim_response_head(const http_interim_response_head& response, http_response_head_buffer& head);
 
 class http1_response_stream_plan final {
 public:

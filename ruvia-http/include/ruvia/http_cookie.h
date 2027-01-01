@@ -8,7 +8,10 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
+
+#include <tl/expected.hpp>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
@@ -241,6 +244,28 @@ enum class http_set_cookie_attribute : std::uint8_t {
     path = 1U << 3,
 };
 
+// A disengaged member keeps the received semantics. For nullable attributes,
+// an engaged member containing an empty optional removes the attribute.
+struct set_cookie_patch final {
+    std::optional<borrowed_text> name_{};
+    std::optional<borrowed_text> value_{};
+    std::optional<borrowed_text> path_{};
+    std::optional<borrowed_text> domain_{};
+    std::optional<std::optional<cookie_same_site>> same_site_{};
+    std::optional<std::optional<std::chrono::system_clock::time_point>> expires_{};
+    std::optional<std::optional<std::chrono::seconds>> max_age_{};
+    std::optional<cookie_attribute_policy> http_only_{};
+    std::optional<cookie_attribute_policy> secure_{};
+    std::optional<cookie_attribute_policy> partitioned_{};
+};
+
+enum class set_cookie_rewrite_error : std::uint8_t {
+    unrepresentable_lifetime,
+    invalid_extension,
+    invalid_cookie,
+    too_large,
+};
+
 // Borrowed, allocation-free user-agent parsing (RFC 10025 §§5.6–5.7).
 // No '=' means a nameless value. Reject an empty name AND value, more than
 // 4096 name+value bytes, or any CTL except HTAB. Ignore attributes whose
@@ -268,11 +293,22 @@ public:
     }
 
     [[nodiscard]] constexpr std::optional<std::chrono::system_clock::time_point> expires() const noexcept {
-        return expires_;
+        if (!expires_) {
+            return std::nullopt;
+        }
+        // Clamp only for storage (§5.6.1), before scaling to finer ticks.
+        using clock_type = std::chrono::system_clock;
+        if (*expires_ < std::chrono::ceil<std::chrono::seconds>((clock_type::time_point::min)())) {
+            return (clock_type::time_point::min)();
+        }
+        if (*expires_ > std::chrono::floor<std::chrono::seconds>((clock_type::time_point::max)())) {
+            return (clock_type::time_point::max)();
+        }
+        return std::chrono::time_point_cast<clock_type::duration>(*expires_);
     }
 
     [[nodiscard]] constexpr std::optional<std::int64_t> max_age_seconds() const noexcept {
-        return max_age_seconds_;
+        return max_age_seconds_ > max_cookie_age_seconds ? std::optional(max_cookie_age_seconds) : max_age_seconds_;
     }
 
     [[nodiscard]] constexpr bool has(http_set_cookie_attribute attribute) const noexcept {
@@ -300,6 +336,10 @@ public:
         return same_site_;
     }
 
+    // Produces an owned, sender-valid field value, not a forwarded field.
+    // The input and patch must remain unchanged until the call returns.
+    [[nodiscard]] tl::expected<std::string, set_cookie_rewrite_error> rewrite(const set_cookie_patch& patch = {}) const;
+
 private:
     friend std::optional<http_set_cookie_view> parse_set_cookie(std::string_view value RUVIA_LIFETIMEBOUND) noexcept;
 
@@ -315,10 +355,13 @@ private:
     std::string_view value_;
     std::string_view path_;
     std::string_view domain_;
-    std::optional<std::chrono::system_clock::time_point> expires_;
+    std::string_view extension_tail_;
+    std::size_t extension_bytes_{0};
+    std::optional<std::chrono::sys_seconds> expires_;
     std::optional<std::int64_t> max_age_seconds_;
     std::optional<cookie_same_site> same_site_{};
     std::uint8_t attributes_{0};
+    bool max_age_overflow_{false};
 };
 
 [[nodiscard]] std::optional<http_set_cookie_view> parse_set_cookie(std::string_view value RUVIA_LIFETIMEBOUND) noexcept;

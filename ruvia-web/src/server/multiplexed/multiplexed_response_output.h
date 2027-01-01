@@ -106,6 +106,9 @@ template <typename io_type>
     }
     const auto head = io.codec().submit_response_head(io.stream_.id(), response, current_http_date_seconds());
     if (!head) {
+        if (state && head.error() == http_response_head_error::invalid_message) {
+            throw std::invalid_argument("invalid buffered response head");
+        }
         if (head.error() != http_response_head_error::closed) {
             // A promised push over the peer's concurrency limit is cancelled,
             // not a protocol failure of the parent request or connection.

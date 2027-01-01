@@ -1243,9 +1243,10 @@ http_response_trailer_section validate_http_response_trailers(std::span<const ht
         const auto name = trailer.name();
         const auto value = trailer.value();
         const auto& field = detail::classify_http_field_name(name);
+        const auto line_role = trailer.forwarded() ? http_field_list_role::recipient : role;
         if (!field.valid_name(name) || detail::forbidden_response_trailer(name, field) || !is_valid_http_header_value(value) ||
-            !detail::valid_response_field_value(field, value, role) || !metadata.accept(field.response_bit_, value, role) ||
-            (role == http_field_list_role::sender && !lists.accept(field.kind_, value)) || !section_size.add_field(name, value)) {
+            !detail::valid_response_field_value(field, value, line_role) || !metadata.accept(field.response_bit_, value, line_role) ||
+            !lists.accept(field.kind_, value, line_role) || !section_size.add_field(name, value)) {
             throw std::invalid_argument("invalid HTTP response trailer section");
         }
     }
@@ -1283,19 +1284,22 @@ http_request_trailer_status request_trailer_state::charge(std::string_view name,
     return http_request_trailer_status::accepted;
 }
 
-const http_field_classification* http_unframed_response_sender_validator::validate(std::string_view name, std::string_view value) noexcept {
+const http_field_classification* http_unframed_response_sender_validator::validate(const http_header_view& header) noexcept {
+    const auto name = header.name();
+    const auto value = header.value();
+    const auto role = header.forwarded() ? http_field_list_role::recipient : http_field_list_role::sender;
     const auto& field = classify_http_field_name(name);
-    if (!field.valid_name(name) || !is_valid_http_header_value(value)) {
+    if (!field.valid_name(name) || !is_valid_http_header_value(value) || (header.forwarded() && is_http_hop_by_hop_field_name(name))) {
         return nullptr;
     }
     const auto kind = field.kind_;
     if (kind == http_field_kind::content_length || kind == http_field_kind::transfer_encoding || kind == http_field_kind::trailer) {
         return nullptr;
     }
-    if (!valid_response_field_value(field, value) || !metadata_.accept(field.response_bit_, value)) {
+    if (!valid_response_field_value(field, value, role) || !metadata_.accept(field.response_bit_, value, role)) {
         return nullptr;
     }
-    if (field.response_bit_ == 0) {
+    if (field.response_bit_ == 0 && !header.forwarded()) {
         metadata_.observe_generated_extension(name);
     }
     if (kind == http_field_kind::content_location) {
@@ -1310,7 +1314,7 @@ const http_field_classification* http_unframed_response_sender_validator::valida
         }
         content_disposition_seen_ = true;
     }
-    if (!lists_.accept(kind, value)) {
+    if (!lists_.accept(kind, value, role)) {
         return nullptr;
     }
     if (kind == http_field_kind::date) {
@@ -1319,14 +1323,14 @@ const http_field_classification* http_unframed_response_sender_validator::valida
     return &field;
 }
 
-const http_field_classification* http_unframed_response_sender_validator::validate_interim(std::string_view name, std::string_view value) noexcept {
+const http_field_classification* http_unframed_response_sender_validator::validate_interim(const http_header_view& header) noexcept {
     // 101 goes through the dedicated upgrade path, never an interim head.
-    const auto* field = validate(name, value);
+    const auto* field = validate(header);
     return field && field->kind_ == http_field_kind::capsule_protocol ? nullptr : field;
 }
 
 std::string_view http_unframed_response_sender_validator::wire_value(const http_header_view& field, std::string_view generated_date) const noexcept {
-    return http_ascii_equals_ignore_case(field.name(), "Last-Modified") ? limit_http_last_modified(field.value(), date_.empty() ? generated_date : date_) : field.value();
+    return !field.forwarded() && http_ascii_equals_ignore_case(field.name(), "Last-Modified") ? limit_http_last_modified(field.value(), date_.empty() ? generated_date : date_) : field.value();
 }
 
 std::size_t http_scan_etag_prefix(std::string_view value) noexcept {

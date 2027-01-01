@@ -729,36 +729,21 @@ http1_interim_response_sink::http1_interim_response_sink(server_byte_stream& str
     scanner_entry_(scanner_entry),
     output_(this, write, worker) {}
 
-task<void> http1_interim_response_sink::write(void* raw, const http_interim_response_head& response) {
+task<http_interim_response_output::result_type> http1_interim_response_sink::write(void* raw, const http_interim_response_head& response) {
     auto& self = *static_cast<http1_interim_response_sink*>(raw);
-    // A typical interim head fits the head buffer's inline storage; a
-    // larger one is encoded again into heap storage of exactly its size.
     http_response_head_buffer head;
-    std::optional<decltype(prepare_http1_interim_response_head(response, std::span<char>{}))> encoded_storage;
-    encoded_storage.emplace(prepare_http1_interim_response_head(response, std::span<char>(head.stack_cursor(response_head_stack_bytes), response_head_stack_bytes)));
-    if (const auto* error = std::get_if<http_response_head_error>(&*encoded_storage)) {
-        throw make_http1_response_head_exception(*error);
+    const auto disposition = append_http1_interim_response_head(response, head);
+    if (!disposition) {
+        co_return tl::unexpected(disposition.error());
     }
-    if (const auto* too_small = std::get_if<http1_interim_response_buffer_too_small>(&*encoded_storage)) {
-        const auto head_bytes = too_small->required_head_bytes();
-        head.append_generated(head_bytes, [&](char* out) noexcept {
-            encoded_storage.emplace(prepare_http1_interim_response_head(response, std::span<char>(out, head_bytes)));
-        });
-        if (const auto* error = std::get_if<http_response_head_error>(&*encoded_storage)) {
-            throw make_http1_response_head_exception(*error);
-        }
-    }
-    // Validation returned http_response_head_error before any buffer was
-    // touched; an exactly sized buffer always holds the prepared head.
-    const auto* prepared = &std::get<prepared_http1_interim_response>(*encoded_storage);
-    if (prepared->connection_disposition() != http1_interim_connection_disposition::unchanged) {
-        throw std::invalid_argument("application interim response cannot close the exchange");
+    if (*disposition != http1_interim_connection_disposition::unchanged) {
+        co_return tl::unexpected(http_response_head_error::invalid_message);
     }
     if (self.request_.protocol_version() == http_protocol_version::http10) {
         // RFC 9110 §15.2: a server MUST NOT send a 1xx response to an
         // HTTP/1.0 client, which would take it as the final response.
         // Interim heads are advisory, so the exchange simply omits it.
-        co_return;
+        co_return http_interim_response_output::result_type{};
     }
     if (!self.pending_.empty()) {
         if (const auto error = co_await self.pending_.flush()) {
@@ -766,10 +751,11 @@ task<void> http1_interim_response_sink::write(void* raw, const http_interim_resp
         }
     }
     const connection_scanner::entry::write_scope write_stall_clock(self.scanner_entry_);
-    const auto completion = co_await self.stream_.write_all(asio::buffer(prepared->head()));
+    const auto completion = co_await self.stream_.write_all(asio::buffer(head.view()));
     if (completion.code()) {
         throw inbound_transport_error(completion.code(), "failed to write HTTP/1 interim response");
     }
+    co_return http_interim_response_output::result_type{};
 }
 
 response_stream_sink::response_stream_sink(http1_route_dispatch& dispatch, http_response_head_buffer& head, stream_body_reader& request_body, stop_source& request_stop, http1_request_connection_plan connection_plan, http1_request_body_consumption unread_consumption) noexcept :

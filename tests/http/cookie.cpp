@@ -397,6 +397,76 @@ TEST(Ruvia, set_cookie_parser_grammar_attributes_dates_and_fuzz) {
     }
 }
 
+TEST(RuviaHttpPublicApi, cookie_rewrite_normalizes_receiver_syntax_without_changing_scope_or_lifetime) {
+    const auto parsed = ruvia::parse_set_cookie(" sid = \"ab==\" ; Path=/old; Priority=High; Domain=.Shop.Example; Max-Age=0040000000; Secure; Expires=Sunday, 06-Nov-94 08:49:37 GMT; SameSite=none; X-Flag=a=b; HttpOnly; Partitioned");
+    ASSERT_TRUE(parsed);
+    EXPECT_EQ(parsed->max_age_seconds(), ruvia::max_cookie_age_seconds);
+    const auto wire = parsed->rewrite({.path_ = "/new"});
+    ASSERT_TRUE(wire);
+    EXPECT_EQ(*wire, "sid=\"ab==\"; Path=/new; Domain=Shop.Example; Max-Age=40000000; Expires=Sun, 06 Nov 1994 08:49:37 GMT; HttpOnly; Secure; SameSite=None; Partitioned; Priority=High; X-Flag=a=b");
+
+    const auto session = parsed->rewrite({.value_ = "fresh", .domain_ = "", .same_site_ = cookie_same_site::lax, .expires_ = std::optional<system_clock::time_point>{}, .max_age_ = std::optional<seconds>{}, .http_only_ = cookie_attribute_policy::omit});
+    ASSERT_TRUE(session);
+    EXPECT_EQ(*session, "sid=fresh; Path=/old; Secure; SameSite=Lax; Partitioned; Priority=High; X-Flag=a=b");
+
+    const auto fallback = ruvia::parse_set_cookie("sid=x; Path=/old; path=relative; SameSite=Strict; SameSite=unknown; Domain=shop.example; Domain=; Max-Age=7; Max-Age=invalid");
+    ASSERT_TRUE(fallback);
+    const auto normalized = fallback->rewrite();
+    ASSERT_TRUE(normalized);
+    EXPECT_EQ(*normalized, "sid=x; Max-Age=7");
+}
+
+TEST(RuviaHttpPublicApi, cookie_rewrite_deletes_instead_of_reviving_an_older_expires) {
+    for (const auto input : {"sid=; Max-Age=0; Expires=01 Jan 2069 00:00:00 GMT", "sid=; Max-Age=12; Max-Age=-999999999999999999999; Max-Age=bad", "sid=; Expires=01 Jan 1601 00:00:00 GMT; Max-Age=-0"}) {
+        const auto parsed = ruvia::parse_set_cookie(input);
+        ASSERT_TRUE(parsed);
+        const auto wire = parsed->rewrite({.secure_ = cookie_attribute_policy::emit});
+        ASSERT_TRUE(wire);
+        EXPECT_EQ(*wire, "sid=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Secure");
+        const auto now = sys_days{year{2024} / January / 1};
+        http_cookie_jar jar(http_scheme::https, "shop.example");
+        ASSERT_TRUE(jar.apply_set_cookie("/shop/cart", "sid=old; Secure", now));
+        ASSERT_TRUE(jar.apply_set_cookie("/shop/cart", *wire, now));
+        EXPECT_TRUE(jar.empty());
+    }
+}
+
+TEST(RuviaHttpPublicApi, cookie_rewrite_refuses_lossy_or_invalid_generation) {
+    using error = ruvia::set_cookie_rewrite_error;
+    for (const auto input : {"nameless", "bad name=x", "sid=bad value", "sid=x; Domain=bad_domain", "sid=x; Path=/a\tb", "__Host-id=x; Secure", "sid=x; SameSite=None", "sid=x; Partitioned"}) {
+        const auto parsed = ruvia::parse_set_cookie(input);
+        ASSERT_TRUE(parsed);
+        const auto wire = parsed->rewrite();
+        ASSERT_FALSE(wire) << input;
+        EXPECT_EQ(wire.error(), error::invalid_cookie);
+    }
+    for (const auto input : {"sid=x; X=A; Path=/; x=B", "sid=x; X=a\tb", "sid=x; Priority=High; Priority=Low"}) {
+        const auto parsed = ruvia::parse_set_cookie(input);
+        ASSERT_TRUE(parsed);
+        const auto wire = parsed->rewrite({.path_ = "/shop"});
+        ASSERT_FALSE(wire);
+        EXPECT_EQ(wire.error(), error::invalid_extension);
+    }
+    if constexpr (floor<seconds>((system_clock::time_point::max)()) < sys_days{year{9999} / January / 1}) {
+        const auto distant = ruvia::parse_set_cookie("sid=x; Expires=01 Jan 9999 00:00:00 GMT");
+        ASSERT_TRUE(distant);
+        EXPECT_EQ(distant->expires(), (system_clock::time_point::max)());
+        const auto wire = distant->rewrite();
+        ASSERT_FALSE(wire);
+        EXPECT_EQ(wire.error(), error::unrepresentable_lifetime);
+    }
+    const auto huge = ruvia::parse_set_cookie("sid=x; Max-Age=9223372036854775808; Max-Age=bad");
+    ASSERT_TRUE(huge);
+    const auto unchanged = huge->rewrite();
+    ASSERT_FALSE(unchanged);
+    EXPECT_EQ(unchanged.error(), error::unrepresentable_lifetime);
+    const auto corrected = huge->rewrite({.max_age_ = seconds{60}});
+    ASSERT_TRUE(corrected);
+    EXPECT_EQ(*corrected, "sid=x; Max-Age=60");
+    EXPECT_FALSE(huge->rewrite({.max_age_ = seconds{-1}}));
+    EXPECT_FALSE(huge->rewrite({.path_ = "/; Secure", .max_age_ = seconds{60}}));
+}
+
 TEST(RuviaHttpPublicApi, cookie_attributes_ignore_only_values_above_1024_trimmed_octets) {
     const auto now = system_clock::time_point{};
     const std::string limit(1024, 'x');

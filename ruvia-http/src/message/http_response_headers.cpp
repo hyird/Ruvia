@@ -12,7 +12,6 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
-#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -33,10 +32,12 @@
 #include "ruvia/detail/response_header_batch.h"
 #include "ruvia/http_cookie.h"
 #include "ruvia/http_cors.h"
+#include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_header_views.h"
 #include "ruvia/http_protocol.h"
+#include "ruvia/http_proxy_forwarding.h"
 #include "ruvia/http_representation.h"
 #include "ruvia/http_request.h"
 #include "ruvia/http_response.h"
@@ -214,10 +215,7 @@ template <typename headers_type>
             continue;
         }
         ++lines;
-        auto role = http_field_list_role::sender;
-        if constexpr (std::is_same_v<headers_type, http_response_headers>) {
-            role = http_response_header_access::field_role(header);
-        }
+        const auto role = header.forwarded() ? http_field_list_role::recipient : http_field_list_role::sender;
         if (!quoted && header.value().empty() && role == http_field_list_role::sender) {
             generated_empty = true;
             continue;
@@ -283,13 +281,12 @@ bool response_metadata_state::complete(const headers_type& headers, http_status_
     return !(proxy_authenticate_ || status == http_status::proxy_authentication_required) || valid_response_challenge_list(headers, "Proxy-Authenticate", true);
 }
 
-bool http_unframed_response_sender_validator::complete(std::span<const http_header_view> headers) const {
-    // Unlike an owning response, a handshake or interim head borrows the
-    // supplied lines and cannot replace a duplicate before emission.
+bool http_unframed_response_sender_validator::complete(const http_header_range_view& headers) const {
+    // Only locally generated cookies share the sender's uniqueness rule.
     if (metadata_.has_set_cookie() && headers.size() > 1) {
         http_header_descriptor_storage<std::string_view, 8> names;
         for (const auto& header : headers) {
-            if (http_ascii_equals_ignore_case(header.name(), "Set-Cookie")) {
+            if (!header.forwarded() && http_ascii_equals_ignore_case(header.name(), "Set-Cookie")) {
                 names.append(set_cookie_name(header.value()));
             }
         }
@@ -303,6 +300,9 @@ bool http_unframed_response_sender_validator::complete(std::span<const http_head
 }
 
 bool valid_http_response_metadata(const http_response_headers& headers, http_status_code status) {
+    if (http_response_header_state_access::validated(headers, status)) {
+        return true;
+    }
     // 206 and 416 have their own stricter Content-Range checks.
     const auto checked = response_header_allow | response_header_trailer | response_header_accept_ranges | response_header_etag | response_header_vary | response_header_cache_control |
         response_header_accept | response_header_accept_encoding | response_header_date | response_header_last_modified | response_header_expires | response_header_retry_after | response_header_age | response_header_server |
@@ -400,6 +400,7 @@ void http_response_headers::reserve(std::size_t count) {
 }
 
 http_response_header& http_response_headers::append_prepared_header(http_response_header header_value) noexcept {
+    validated_status_ = 0;
     if (!spilled_) {
         if (size_ == inline_capacity) {
             std::terminate();
@@ -415,6 +416,7 @@ http_response_header& http_response_headers::append_prepared_header(http_respons
 }
 
 http_response_header* http_response_headers::data() noexcept {
+    validated_status_ = 0;
     return spilled_ ? heap_.data() : inline_.data();
 }
 
@@ -435,6 +437,7 @@ void http_response_headers::clear() noexcept {
 }
 
 void http_response_headers::move_from(http_response_headers&& other) noexcept {
+    validated_status_ = std::exchange(other.validated_status_, 0);
     known_header_bits_ = std::exchange(other.known_header_bits_, 0U);
     if (known_header_bits_ != 0) {
         known_header_indexes_ = other.known_header_indexes_;
@@ -784,7 +787,6 @@ void http_response_headers::content_type(http_content_type type) {
 
 void http_response_headers::set_cookie(const set_cookie_plan& plan) {
     auto* retained = find_set_cookie_header(plan.name(), plan.wire_prefix());
-    const bool was_received = retained && retained->received_;
     if (retained == nullptr || detail::response_header_storage_overlaps(*retained, plan.name_) || detail::response_header_storage_overlaps(*retained, plan.value_) || detail::response_header_storage_overlaps(*retained, plan.path_) || detail::response_header_storage_overlaps(*retained, plan.domain_)) {
         auto prepared = make_uninitialized_header("Set-Cookie", plan.size(), detail::response_header_set_cookie);
         plan.write_fields(detail::http_response_header_access::value_begin(prepared));
@@ -798,7 +800,7 @@ void http_response_headers::set_cookie(const set_cookie_plan& plan) {
         assign_uninitialized_value(*retained, "Set-Cookie", plan.size(), detail::response_header_set_cookie);
         plan.write_fields(detail::http_response_header_access::value_begin(*retained));
     }
-    finish_cookie_replacement(*retained, was_received);
+    finish_cookie_replacement(*retained);
 }
 
 http_response_header* http_response_headers::find_set_cookie_header(std::string_view name, std::string_view prefix) noexcept {
@@ -817,16 +819,14 @@ http_response_header* http_response_headers::find_set_cookie_header(std::string_
     return nullptr;
 }
 
-void http_response_headers::finish_cookie_replacement(http_response_header& retained, bool was_received) noexcept {
+void http_response_headers::finish_cookie_replacement(http_response_header& retained) noexcept {
     retained.append_ = true;
-    if (was_received) {
-        // Forwarded fields may repeat a name. Read it from the new storage:
-        // the caller's plan or raw field may have borrowed an old line.
-        const auto name = detail::set_cookie_name(retained.value());
-        erase_headers_if(&retained + 1, [name](const http_response_header& field) noexcept {
-            return field.known_bit_ == detail::response_header_set_cookie && detail::set_cookie_name(field.value()) == name;
-        });
-    }
+    // An ordered batch can contain several paths for one name, irrespective
+    // of the role of the first line. A whole-cookie replacement removes all.
+    const auto name = detail::set_cookie_name(retained.value());
+    erase_headers_if(&retained + 1, [name](const http_response_header& field) noexcept {
+        return field.known_bit_ == detail::response_header_set_cookie && detail::set_cookie_name(field.value()) == name;
+    });
 }
 
 http_response_header& http_response_headers::replace_header(http_response_header& existing, http_response_header prepared) noexcept {
@@ -852,9 +852,8 @@ void http_response_headers::write_field(std::string_view key, std::string_view v
         if (known_bit == detail::response_header_set_cookie) {
             key = "Set-Cookie";
             if (auto* retained = find_set_cookie_header(detail::set_cookie_name(value))) {
-                const bool was_received = retained->received_;
                 assign(*retained, key, value, known_bit);
-                finish_cookie_replacement(*retained, was_received);
+                finish_cookie_replacement(*retained);
                 return;
             }
         }
@@ -1019,7 +1018,7 @@ struct http_response_headers::batch_builder final {
     }
 
     [[nodiscard]] static http_response_headers build(const http_response_headers* original, const detail::http_response_header_batch_access::field_update& update, mode batch_mode, std::size_t additional_fields = 0) {
-        const auto fields = update.fields_;
+        const auto& fields = update.fields_;
         const auto original_size = original != nullptr ? original->size() : std::size_t{0};
         http_response_headers incoming;
         const auto available = incoming.heap_.max_size() - original_size;
@@ -1029,7 +1028,12 @@ struct http_response_headers::batch_builder final {
         if (fields.size() > inline_capacity) {
             incoming.reserve(fields.size());
         }
-        for (const auto& field : fields) {
+        for (const auto field : fields) {
+            const bool received = batch_mode == mode::forward || field.forwarded();
+            if (batch_mode == mode::apply && received && is_http_hop_by_hop_field_name(field.name())) {
+                throw std::invalid_argument("forwarded response options require end-to-end fields");
+            }
+            const auto role = received ? http_field_list_role::recipient : http_field_list_role::sender;
             const auto& classification = detail::classify_response_header(field.name(), field.value());
             const auto bit = classification.response_bit_;
             const auto builtin = make_static_header(field.name(), field.value(), bit);
@@ -1037,31 +1041,24 @@ struct http_response_headers::batch_builder final {
                 if (batch_mode != mode::freshen) {
                     detail::validate_response_header_syntax(classification, field.name(), field.value());
                 }
-                detail::validate_response_header_value(classification, field.value(), batch_mode == mode::apply ? http_field_list_role::sender : http_field_list_role::recipient);
+                detail::validate_response_header_value(classification, field.value(), role);
             }
             const auto first = incoming.find_header_index(field.name(), bit);
             if (!first) {
                 auto prepared = builtin ? *builtin : incoming.make_owned_header(field.name(), field.value(), bit);
-                prepared.received_ = batch_mode != mode::apply;
+                prepared.received_ = received;
                 const auto pos = incoming.size();
                 (void)incoming.append_header(prepared);
                 incoming.record_known_header_index(bit, pos);
                 continue;
             }
-            detail::require_appendable_header(classification, incoming, field.value(), batch_mode == mode::apply ? http_field_list_role::sender : http_field_list_role::recipient);
+            detail::require_appendable_header(classification, incoming, field.value(), role);
             auto& retained = incoming.data()[*first];
             const auto name = bit == detail::response_header_set_cookie ? std::string_view("Set-Cookie") : field.name();
             auto prepared = builtin && builtin->name() == name ? *builtin : incoming.make_owned_header(name, field.value(), bit);
-            prepared.received_ = batch_mode != mode::apply;
+            prepared.received_ = received;
             prepared.append_ = true;
             retained.append_ = true;
-            if (bit == detail::response_header_set_cookie && batch_mode == mode::apply) {
-                if (auto* match = incoming.find_set_cookie_header(detail::set_cookie_name(field.value()))) {
-                    release_header(*match);
-                    *match = prepared;
-                    continue;
-                }
-            }
             (void)incoming.append_header(prepared);
         }
 
@@ -1208,18 +1205,20 @@ void http_response_headers::transfer_from_impl(const http_response_headers& sour
                     const auto name = detail::set_cookie_name(src.value());
                     if (const auto* match = find_set_cookie_header(name)) {
                         const auto index = static_cast<std::size_t>(match - original);
-                        // Keep incoming received lines in order. A locally
-                        // generated cookie occupies the first matching slot.
-                        if (!src.received_) {
+                        // A single setter replaces in place. A batch must keep
+                        // its own order even if matching slots are reversed.
+                        const bool replace = !src.received_ && source.find_header_index(src.name(), bit) == src_idx &&
+                            std::none_of(&src + 1, source.data() + source.size(), [bit](const auto& field) {
+                            return field.known_bit_ == bit;
+                        });
+                        if (replace) {
                             target_slot = index;
                         }
-                        if (src.received_ || match->received_) {
-                            const auto m = ensure_marks();
-                            for (auto i = index + (src.received_ ? 0U : 1U); i < original_size; ++i) {
-                                if (!m[i].remove_ && original[i].known_bit_ == bit && detail::set_cookie_name(original[i].value()) == name) {
-                                    m[i].remove_ = true;
-                                    ++removed;
-                                }
+                        const auto m = ensure_marks();
+                        for (auto i = index + (replace ? 1U : 0U); i < original_size; ++i) {
+                            if (!m[i].remove_ && original[i].known_bit_ == bit && detail::set_cookie_name(original[i].value()) == name) {
+                                m[i].remove_ = true;
+                                ++removed;
                             }
                         }
                     } else {
@@ -1371,11 +1370,66 @@ void detail::http_response_header_batch_access::apply_owned(http_response& respo
     }
 }
 
-void detail::http_response_header_batch_access::apply_fields(http_response& response, std::span<const http_header_view> fields, std::size_t additional_fields) {
+bool detail::http_response_header_batch_access::prepare(http_response& response, const http_request& request, bool streaming) {
+    const auto method = request.known_method();
+    const auto version = request.protocol_version();
+    const bool binary = version == http_protocol_version::http2 || version == http_protocol_version::http3;
+    if ((method == http_known_method::connect && response.status().is_successful()) ||
+        (binary ? !valid_http_binary_response_control(response) : !http1_final_response_control_plan(response))) {
+        return false;
+    }
+    const auto plan = plan_buffered_http_response_write(method, response);
+    const auto fields = streaming ? plan_framed_streaming_response_fields(plan.body_plan(), response)
+                                  : plan_framed_buffered_response_fields(plan.body_plan(), plan.content_length(), response);
+    if (!fields || !has_required_response_fields(response, fields->content_length(), method)) {
+        return false;
+    }
+    // Charge the fields the writer emits, including generated Date and framing.
+    // The codec still owns negotiated peer limits and connection persistence.
+    http_field_section_budget budget;
+    if (!budget.add(binary ? 32 + std::string_view(":status").size() + 3 : http1_status_line_size(http_reason_phrase(response.status())) + 2)) {
+        return false;
+    }
+    const auto charge = [&budget, binary](std::size_t name, std::size_t value) noexcept {
+        return budget.add_field(name, value) && (!binary || budget.add(32 - http_field_line_overhead));
+    };
+    const auto bits = response_known_header_bits(response);
+    const bool chunked = streaming && version == http_protocol_version::http11 && !plan.body_plan().body_suppressed() &&
+        (!(bits & response_header_content_length) || (bits & response_header_transfer_encoding));
+    for (const auto& field : response.headers_) {
+        const auto bit = http_response_header_access::known_bit(field);
+        if (bit == response_header_content_length || bit == response_header_transfer_encoding) {
+            continue;
+        }
+        if (bit == response_header_trailer && !binary && !chunked) {
+            if (!streaming && !http_trim_ows(field.value()).empty()) {
+                return false;
+            }
+            continue;
+        }
+        if (!charge(field.name().size(), field.value().size())) {
+            return false;
+        }
+    }
+    if (!(bits & response_header_date) && !charge(std::string_view("Date").size(), std::string_view("Thu, 01 Jan 1970 00:00:00 GMT").size())) {
+        return false;
+    }
+    if (chunked) {
+        if (!charge(std::string_view("Transfer-Encoding").size(), std::string_view("chunked").size())) {
+            return false;
+        }
+    } else if (const auto length = fields->content_length(); length && !charge(std::string_view("Content-Length").size(), decimal_size(*length))) {
+        return false;
+    }
+    response.headers_.validated_status_ = response.status().value();
+    return true;
+}
+
+void detail::http_response_header_batch_access::apply_fields(http_response& response, const http_header_range_view& fields, std::size_t additional_fields) {
     using builder = http_response_headers::batch_builder;
     auto& headers = response.headers_;
-    if (fields.size() == 1) {
-        headers.header(fields.front().name(), fields.front().value());
+    if (fields.size() == 1 && !fields[0].forwarded()) {
+        headers.header(fields[0].name(), fields[0].value());
         return;
     }
     auto staged = builder::build(headers.empty() ? nullptr : &headers, {fields}, builder::mode::apply, additional_fields);
@@ -1405,7 +1459,7 @@ void detail::http_response_header_batch_access::freshen(editable_http_headers ta
     std::vector<http_header> incoming;
     incoming.reserve(update.fields_.size());
     for (const auto& field : update.fields_) {
-        incoming.emplace_back(field.name(), field.value());
+        incoming.emplace_back(field);
     }
     const auto displaced = [&](const http_header& field) noexcept {
         const auto name = field.name();

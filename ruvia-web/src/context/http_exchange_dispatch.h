@@ -40,8 +40,8 @@ namespace ruvia::detail {
 //   5. Apply CORS response headers, then negotiate streaming compression.
 //   6. Run protocol head planning/activation/submission (`submit_head`).
 //   7. Seal interim responses and commit the plan on `state`.
-// Any exception before `state.committed()` aborts both compression and state
-// so no handler retry can manufacture a second head from half-prepared state.
+// A rejected candidate has not published HEADERS. Drop its encoder and ETag
+// before the caller tries another response. Transport failures remain terminal.
 template <typename check_live_type, typename submit_head_type>
 [[nodiscard]] task<void> commit_streaming_response_head(response_stream_state& state, http_streaming_response_compression& compression, check_live_type&& check_live, submit_head_type&& submit_head) {
     try {
@@ -72,6 +72,12 @@ template <typename check_live_type, typename submit_head_type>
         }
         state.mark_committed(commit_plan);
         state.begin_stream(length);
+    } catch (const std::invalid_argument&) {
+        if (!state.committed()) {
+            compression.reject_head();
+            state.reject_head();
+        }
+        throw;
     } catch (...) {
         if (!state.committed()) {
             compression.abort();

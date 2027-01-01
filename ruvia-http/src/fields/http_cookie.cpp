@@ -14,7 +14,8 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
+
+#include <tl/expected.hpp>
 
 #include "fields/http_date_parts.h"
 #include "fields/http_field_text.h"
@@ -421,6 +422,57 @@ namespace {
     return http_trim_ows(member.substr(0, member.find('=')));
 }
 
+enum class cookie_attribute_kind : std::uint8_t { path,
+    domain,
+    secure,
+    expires,
+    max_age,
+    http_only,
+    same_site,
+    partitioned,
+    extension };
+
+cookie_attribute_kind classify_cookie_attribute(std::string_view name) noexcept {
+    using enum cookie_attribute_kind;
+    switch (name.size()) {
+        case 4U:
+            if (http_ascii_equals_ignore_case(name, "Path")) {
+                return path;
+            }
+            break;
+        case 6U:
+            if (http_ascii_equals_ignore_case(name, "Domain")) {
+                return domain;
+            }
+            if (http_ascii_equals_ignore_case(name, "Secure")) {
+                return secure;
+            }
+            break;
+        case 7U:
+            if (http_ascii_equals_ignore_case(name, "Expires")) {
+                return expires;
+            }
+            if (http_ascii_equals_ignore_case(name, "Max-Age")) {
+                return max_age;
+            }
+            break;
+        case 8U:
+            if (http_ascii_equals_ignore_case(name, "HttpOnly")) {
+                return http_only;
+            }
+            if (http_ascii_equals_ignore_case(name, "SameSite")) {
+                return same_site;
+            }
+            break;
+        case 11U:
+            if (http_ascii_equals_ignore_case(name, "Partitioned")) {
+                return partitioned;
+            }
+            break;
+    }
+    return extension;
+}
+
 struct generated_cookie_attributes final {
     std::string_view path_;
     std::string_view domain_;
@@ -442,37 +494,34 @@ struct generated_cookie_attributes final {
     }
     const bool assigned = name.size() < member.size() && member[name.size()] == '=';
     const auto argument = assigned ? member.substr(name.size() + 1) : std::string_view{};
-    if (http_ascii_equals_ignore_case(name, "Path")) {
-        attributes.path_ = argument;
-        return assigned && !argument.starts_with(' ');
+    switch (classify_cookie_attribute(name)) {
+        case cookie_attribute_kind::path:
+            attributes.path_ = argument;
+            return assigned && !argument.starts_with(' ');
+        case cookie_attribute_kind::domain:
+            attributes.domain_ = argument;
+            return !argument.empty() && detail::is_valid_cookie_domain(argument);
+        case cookie_attribute_kind::expires:
+            return detail::valid_generated_http_date(argument);
+        case cookie_attribute_kind::max_age:
+            return !argument.starts_with('0') && parse_saturating_decimal(argument).has_value();
+        case cookie_attribute_kind::same_site: {
+            const auto same_site = parse_cookie_same_site(argument);
+            attributes.requires_secure_ |= same_site == cookie_same_site::none;
+            return same_site.has_value();
+        }
+        case cookie_attribute_kind::secure:
+            attributes.secure_ = true;
+            return name.size() == member.size();
+        case cookie_attribute_kind::partitioned:
+            attributes.requires_secure_ = true;
+            return name.size() == member.size();
+        case cookie_attribute_kind::http_only:
+            return name.size() == member.size();
+        case cookie_attribute_kind::extension:
+            return true;
     }
-    if (http_ascii_equals_ignore_case(name, "Domain")) {
-        attributes.domain_ = argument;
-        return !argument.empty() && detail::is_valid_cookie_domain(argument);
-    }
-    if (http_ascii_equals_ignore_case(name, "Expires")) {
-        return detail::valid_generated_http_date(argument);
-    }
-    if (http_ascii_equals_ignore_case(name, "Max-Age")) {
-        return !argument.starts_with('0') && parse_saturating_decimal(argument).has_value();
-    }
-    if (http_ascii_equals_ignore_case(name, "SameSite")) {
-        const auto same_site = parse_cookie_same_site(argument);
-        attributes.requires_secure_ |= same_site == cookie_same_site::none;
-        return same_site.has_value();
-    }
-    if (http_ascii_equals_ignore_case(name, "Secure")) {
-        attributes.secure_ = true;
-        return name.size() == member.size();
-    }
-    if (http_ascii_equals_ignore_case(name, "Partitioned")) {
-        attributes.requires_secure_ = true;
-        return name.size() == member.size();
-    }
-    if (http_ascii_equals_ignore_case(name, "HttpOnly")) {
-        return name.size() == member.size();
-    }
-    return true;  // extension-av
+    return false;
 }
 
 struct set_cookie_member final {
@@ -503,19 +552,22 @@ std::optional<set_cookie_member> scan_set_cookie_member(std::string_view& remain
     };
 }
 
-std::optional<std::int64_t> parse_max_age_seconds(std::string_view value) noexcept {
+std::optional<std::int64_t> parse_max_age_seconds(std::string_view value, bool& overflow) noexcept {
     const bool negative = value.starts_with('-');
     if (negative) {
         value.remove_prefix(1);
     }
     constexpr auto minimum = (std::numeric_limits<std::int64_t>::min)();
     constexpr auto negative_limit = static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)()) + 1;
-    const auto magnitude = parse_saturating_decimal(value, negative ? negative_limit : static_cast<std::uint64_t>(max_cookie_age_seconds));
+    const auto magnitude = parse_saturating_decimal(value, negative_limit);
     if (!magnitude) {
         return std::nullopt;
     }
+    // The storage cap is not a sender limit. Retain the original lifetime
+    // for rewriting and distinguish overflow from an exact INT64_MAX.
+    overflow = !negative && *magnitude == negative_limit;
     if (*magnitude == negative_limit) {
-        return minimum;
+        return negative ? minimum : (std::numeric_limits<std::int64_t>::max)();
     }
     const auto seconds = static_cast<std::int64_t>(*magnitude);
     return negative ? -seconds : seconds;
@@ -581,7 +633,7 @@ std::optional<int> parse_cookie_date_month(std::string_view value) noexcept {
     return std::nullopt;
 }
 
-std::optional<std::chrono::system_clock::time_point> parse_cookie_date(std::string_view value) noexcept {
+std::optional<std::chrono::sys_seconds> parse_cookie_date(std::string_view value) noexcept {
     std::optional<cookie_date_time> time;
     std::optional<int> day;
     std::optional<int> month;
@@ -638,17 +690,33 @@ std::optional<std::chrono::system_clock::time_point> parse_cookie_date(std::stri
     if (!parsed_time.has_value()) {
         return std::nullopt;
     }
-    // RFC 10025 §5.6.1: clamp valid dates outside the clock's range
-    // before scaling seconds to the clock's finer ticks.
-    using clock_type = std::chrono::system_clock;
-    const auto expiration = std::chrono::sys_seconds{std::chrono::seconds{*parsed_time}};
-    if (expiration < std::chrono::ceil<std::chrono::seconds>((clock_type::time_point::min)())) {
-        return (clock_type::time_point::min)();
+    return std::chrono::sys_seconds{std::chrono::seconds{*parsed_time}};
+}
+
+bool valid_generated_attributes(std::string_view attributes, generated_cookie_attributes& parsed) noexcept {
+    // Reject duplicate attribute names, including extensions. Rescan earlier
+    // names only on a hash hit, keeping single-field validation allocation-free.
+    auto remaining = attributes;
+    std::uint64_t seen = 0;
+    while (!remaining.empty()) {
+        const auto offset = attributes.size() - remaining.size();
+        const auto member = take_cookie_attribute(remaining);
+        const auto name = cookie_attribute_name(member);
+        if (!valid_generated_attribute(name, member, parsed)) {
+            return false;
+        }
+        const auto bit = std::uint64_t{1} << (detail::http_ascii_case_insensitive_hash(name) & 63U);
+        if ((seen & bit) != 0) {
+            auto earlier = attributes.substr(0, offset);
+            while (!earlier.empty()) {
+                if (http_ascii_equals_ignore_case(name, cookie_attribute_name(take_cookie_attribute(earlier)))) {
+                    return false;
+                }
+            }
+        }
+        seen |= bit;
     }
-    if (expiration > std::chrono::floor<std::chrono::seconds>((clock_type::time_point::max)())) {
-        return (clock_type::time_point::max)();
-    }
-    return std::chrono::time_point_cast<clock_type::duration>(expiration);
+    return true;
 }
 
 }  // namespace
@@ -660,29 +728,9 @@ bool detail::valid_generated_set_cookie(std::string_view value) noexcept {
         return false;
     }
 
-    // Reject duplicate attribute names, including extensions. Rescan earlier
-    // names only on a hash hit, keeping single-field validation allocation-free.
     generated_cookie_attributes parsed;
-    const auto attributes = value.substr(pair.size());
-    auto remaining = attributes;
-    std::uint64_t seen = 0;
-    while (!remaining.empty()) {
-        const auto offset = attributes.size() - remaining.size();
-        const auto member = take_cookie_attribute(remaining);
-        const auto name = cookie_attribute_name(member);
-        if (!valid_generated_attribute(name, member, parsed)) {
-            return false;
-        }
-        const auto bit = std::uint64_t{1} << (http_ascii_case_insensitive_hash(name) & 63U);
-        if ((seen & bit) != 0) {
-            auto earlier = attributes.substr(0, offset);
-            while (!earlier.empty()) {
-                if (http_ascii_equals_ignore_case(name, cookie_attribute_name(take_cookie_attribute(earlier)))) {
-                    return false;
-                }
-            }
-        }
-        seen |= bit;
+    if (!valid_generated_attributes(value.substr(pair.size()), parsed)) {
+        return false;
     }
     // RFC 10025 §§4.1.3, 5.7: attribute order does not affect storage.
     const auto prefix = cookie_name_prefix(pair.substr(0, equals));
@@ -703,60 +751,123 @@ std::optional<http_set_cookie_view> parse_set_cookie(std::string_view value) noe
 
     http_set_cookie_view result(name, content);
     while (!value.empty()) {
+        const auto tail = value;
         const auto member = scan_set_cookie_member(value);
         if (!member) {
             return std::nullopt;
         }
         const auto attribute = member->name_;
         const auto argument = member->value_.value_or(std::string_view{});
-        if (argument.size() > detail::max_cookie_attribute_value_bytes) {
+        const auto kind = classify_cookie_attribute(attribute);
+        if (kind != cookie_attribute_kind::extension && argument.size() > detail::max_cookie_attribute_value_bytes) {
             continue;
         }
-        switch (attribute.size()) {
-            case 4U:
-                if (http_ascii_equals_ignore_case(attribute, "Path")) {
-                    // A missing leading slash selects the default-path; last Path wins.
-                    result.set(http_set_cookie_attribute::path);
-                    result.path_ = argument.starts_with('/') ? argument : std::string_view{};
+        switch (kind) {
+            case cookie_attribute_kind::path:
+                // A missing leading slash selects the default-path; last Path wins.
+                result.set(http_set_cookie_attribute::path);
+                result.path_ = argument.starts_with('/') ? argument : std::string_view{};
+                break;
+            case cookie_attribute_kind::domain:
+                // Fold the borrowed spelling at comparison time. An empty
+                // final Domain selects host-only, overriding any earlier one.
+                result.domain_ = argument.starts_with('.') ? argument.substr(1) : argument;
+                break;
+            case cookie_attribute_kind::secure:
+                result.set(http_set_cookie_attribute::secure);
+                break;
+            case cookie_attribute_kind::expires:
+                if (const auto expires = parse_cookie_date(argument)) {
+                    result.expires_ = expires;
                 }
                 break;
-            case 6U:
-                if (http_ascii_equals_ignore_case(attribute, "Domain")) {
-                    // Fold the borrowed spelling at comparison time. An empty
-                    // final Domain selects host-only, overriding any earlier one.
-                    result.domain_ = argument.starts_with('.') ? argument.substr(1) : argument;
-                } else if (http_ascii_equals_ignore_case(attribute, "Secure")) {
-                    result.set(http_set_cookie_attribute::secure);
+            case cookie_attribute_kind::max_age:
+                if (const auto seconds = parse_max_age_seconds(argument, result.max_age_overflow_)) {
+                    result.max_age_seconds_ = seconds;
                 }
                 break;
-            case 7U:
-                if (http_ascii_equals_ignore_case(attribute, "Expires")) {
-                    if (const auto expires = parse_cookie_date(argument)) {
-                        result.expires_ = expires;
+            case cookie_attribute_kind::http_only:
+                result.set(http_set_cookie_attribute::http_only);
+                break;
+            case cookie_attribute_kind::same_site:
+                result.same_site_ = parse_cookie_same_site(argument);
+                break;
+            case cookie_attribute_kind::partitioned:
+                result.set(http_set_cookie_attribute::partitioned);
+                break;
+            case cookie_attribute_kind::extension: {
+                auto text = tail.substr(0, tail.size() - value.size());
+                if (text.ends_with(';')) {
+                    text.remove_suffix(1);
+                }
+                text = http_trim_ows(text);
+                if (!text.empty()) {
+                    if (result.extension_tail_.empty()) {
+                        result.extension_tail_ = tail;
                     }
-                } else if (http_ascii_equals_ignore_case(attribute, "Max-Age")) {
-                    if (const auto seconds = parse_max_age_seconds(argument)) {
-                        result.max_age_seconds_ = seconds;
-                    }
+                    result.extension_bytes_ = saturating_add(result.extension_bytes_, saturating_add(std::size_t{2}, text.size()));
                 }
                 break;
-            case 8U:
-                if (http_ascii_equals_ignore_case(attribute, "HttpOnly")) {
-                    result.set(http_set_cookie_attribute::http_only);
-                } else if (http_ascii_equals_ignore_case(attribute, "SameSite")) {
-                    result.same_site_ = parse_cookie_same_site(argument);
-                }
-                break;
-            case 11U:
-                if (http_ascii_equals_ignore_case(attribute, "Partitioned")) {
-                    result.set(http_set_cookie_attribute::partitioned);
-                }
-                break;
-            default:
-                break;
+            }
         }
     }
     return result;
+}
+
+tl::expected<std::string, set_cookie_rewrite_error> http_set_cookie_view::rewrite(const set_cookie_patch& patch) const {
+    using error = set_cookie_rewrite_error;
+    const auto policy = [](bool present) {
+        return present ? cookie_attribute_policy::emit : cookie_attribute_policy::omit;
+    };
+    cookie_options options{
+        .path_ = patch.path_.value_or(path_),
+        .domain_ = patch.domain_.value_or(domain_),
+        .same_site_ = patch.same_site_.value_or(same_site_),
+        .expires_ = patch.expires_.value_or(expires()),
+        .http_only_ = patch.http_only_.value_or(policy(http_only())),
+        .secure_ = patch.secure_.value_or(policy(secure())),
+        .partitioned_ = patch.partitioned_.value_or(policy(partitioned())),
+    };
+    if (patch.max_age_) {
+        options.max_age_ = *patch.max_age_;
+    } else if (max_age_overflow_) {
+        return tl::unexpected(error::unrepresentable_lifetime);
+    } else if (max_age_seconds_) {
+        // §5.6.2: zero and negative values both override Expires and delete.
+        options.max_age_ = std::chrono::seconds{(std::max)(std::int64_t{0}, *max_age_seconds_)};
+    }
+    if (options.max_age_ != std::chrono::seconds::zero() && !patch.expires_ && expires_ && std::chrono::floor<std::chrono::seconds>(*options.expires_) != *expires_) {
+        return tl::unexpected(error::unrepresentable_lifetime);
+    }
+
+    try {
+        const set_cookie_plan plan(patch.name_.value_or(name_), patch.value_.value_or(value_), options);
+        std::string wire;
+        wire.reserve(saturating_add(plan.size(), extension_bytes_));
+        wire.resize(plan.size());
+        (void)plan.write(wire);
+
+        // Unknown attributes (including Priority) are opaque. Copy them in
+        // order, without re-emitting any recognized attribute from the input.
+        auto tail = extension_tail_;
+        while (!tail.empty()) {
+            const auto member = tail.substr(0, tail.find(';'));
+            tail.remove_prefix(member.size() + (member.size() != tail.size()));
+            const auto text = http_trim_ows(member);
+            if (!text.empty() && classify_cookie_attribute(cookie_attribute_name(text)) == cookie_attribute_kind::extension) {
+                wire.append("; ").append(text);
+            }
+        }
+        generated_cookie_attributes parsed;
+        if (!valid_generated_attributes(std::string_view(wire).substr(plan.size()), parsed)) {
+            return tl::unexpected(error::invalid_extension);
+        }
+        return wire;
+    } catch (const std::invalid_argument&) {
+        return tl::unexpected(error::invalid_cookie);
+    } catch (const std::length_error&) {
+        return tl::unexpected(error::too_large);
+    }
 }
 
 }  // namespace ruvia

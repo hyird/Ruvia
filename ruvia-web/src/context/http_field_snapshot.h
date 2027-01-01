@@ -2,8 +2,8 @@
 
 #include <cstddef>
 #include <cstring>
-#include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -12,6 +12,7 @@
 #include "ruvia/http_field_section_budget.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_request.h"
 
 namespace ruvia::detail {
@@ -20,17 +21,16 @@ namespace ruvia::detail {
 // Neither the descriptors nor the packed text relocate when the owner moves.
 class http_field_snapshot final {
 public:
-    // Protocol-specific limits are checked by the driver when the task starts.
-    [[nodiscard]] static http_field_snapshot interim(std::span<const http_header_view> fields) {
-        std::size_t bytes = 0;
+    // Bound snapshot storage before allocation. The protocol driver applies
+    // its own framing, peer limits and field semantics when the task starts.
+    [[nodiscard]] static std::optional<http_field_snapshot> interim(const http_header_range_view& fields) {
+        http_field_section_budget budget;
         for (const auto& field : fields) {
-            const auto remaining = (std::numeric_limits<std::size_t>::max)() - bytes;
-            if (field.name().size() > remaining || field.value().size() > remaining - field.name().size()) {
-                throw std::length_error("interim response header storage overflows size_t");
+            if (!budget.add_field(field.name(), field.value())) {
+                return std::nullopt;
             }
-            bytes += field.name().size() + field.value().size();
         }
-        return http_field_snapshot(fields, bytes);
+        return http_field_snapshot(fields, budget.bytes() - fields.size() * http_field_line_overhead);
     }
 
     [[nodiscard]] static http_field_snapshot response_trailers(std::span<const http_header_view> fields, http_field_list_role role) {
@@ -78,7 +78,7 @@ public:
 private:
     // The admission pass measured the sum of the name and value lengths,
     // excluding any framing bytes. Empty slices need no backing storage.
-    http_field_snapshot(std::span<const http_header_view> fields, std::size_t text_bytes, http_field_list_role role = http_field_list_role::sender) :
+    http_field_snapshot(const http_header_range_view& fields, std::size_t text_bytes, http_field_list_role role = http_field_list_role::sender) :
         role_(role) {
         fields_.reserve(fields.size());
         if (text_bytes != 0) {
@@ -96,7 +96,8 @@ private:
         };
         for (const auto& field : fields) {
             const auto name = copy(field.name());
-            fields_.emplace_back(name, copy(field.value()));
+            const auto value = copy(field.value());
+            fields_.push_back(field.forwarded() ? http_header_view::forward(name, value) : http_header_view(name, value));
         }
     }
 

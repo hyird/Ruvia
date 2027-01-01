@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
+#include <type_traits>
 #include <utility>
 
 #include <asio/error.hpp>
@@ -114,37 +115,63 @@ task<void> http_interim_response_output::inform(const http_interim_response_head
     if (final_committed_) {
         throw std::logic_error("the final response has already started");
     }
-    return scope_.attach(write_owned(response.status(), http_field_snapshot::interim(response.headers()), std::move(operation), context_value));
+    return scope_.attach(write_owned<void>(response.status(), http_field_snapshot::interim(response.headers()), std::move(operation), context_value));
 }
-task<void> http_interim_response_output::write_owned(http_status_code status, http_field_snapshot fields, operation_options operation, context& context_value) {
+task<http_interim_response_output::result_type> http_interim_response_output::try_inform(const http_interim_response_head& response, operation_options operation, context& context_value) {
+    return scope_.attach(write_owned<result_type>(response.status(), http_field_snapshot::interim(response.headers()), std::move(operation), context_value));
+}
+void http_interim_response_output::require_accepted(result_type result) {
+    if (!result) {
+        throw std::invalid_argument("interim response rejected");
+    }
+}
+template <typename result>
+task<result> http_interim_response_output::write_owned(http_status_code status, std::optional<http_field_snapshot> fields, operation_options operation, context& context_value) {
     auto lease = acquire_lane(output_active_, "interim response output is already active");
     if (final_committed_) {
-        throw std::logic_error("the final response has already started");
+        if constexpr (std::is_void_v<result>) {
+            throw std::logic_error("the final response has already started");
+        } else {
+            co_return tl::unexpected(http_response_head_error::invalid_state);
+        }
     }
-    const http_interim_response_head head(status, fields.view());
+    if (!fields) {
+        if constexpr (std::is_void_v<result>) {
+            throw std::invalid_argument("interim response headers exceed their budget");
+        } else {
+            co_return tl::unexpected(http_response_head_error::invalid_message);
+        }
+    }
+    const http_interim_response_head head(status, fields->view());
     auto reset = [&context_value]() noexcept {
         context_access::reset_interrupted_request(context_value);
     };
     operation_abort_guard interrupt(context_value.worker(), operation, reset, "interim response write");
+    result_type submitted;
     if (write_sync_ != nullptr) {
         interrupt.throw_if_interrupted();
-        write_sync_(target_, head);
-        co_return;
-    }
-    try {
-        co_await write_(target_, head);
-    } catch (...) {
+        submitted = write_sync_(target_, head);
+    } else {
+        try {
+            submitted = co_await write_(target_, head);
+        } catch (...) {
+            interrupt.throw_if_interrupted();
+            throw;
+        }
         interrupt.throw_if_interrupted();
-        throw;
     }
-    interrupt.throw_if_interrupted();
+    if constexpr (std::is_void_v<result>) {
+        require_accepted(submitted);
+    } else {
+        co_return submitted;
+    }
 }
 task<void> http_interim_response_output::send_continue() {
     if (try_send_continue_sync() || final_committed_) {
         co_return;
     }
     auto lease = acquire_lane(output_active_, "interim response output is already active");
-    co_await write_(target_, http_interim_response_head(http_status::continue_));
+    require_accepted(co_await write_(target_, http_interim_response_head(http_status::continue_)));
 }
 
 // Adds the listener's Alt-Svc advertisement (RFC 7838 §3) to a final
@@ -179,3 +206,15 @@ void rethrow_if_inbound_request_cancellation(const std::exception_ptr& exception
 }
 
 }  // namespace ruvia::detail
+
+namespace ruvia {
+
+task<tl::expected<void, http_response_head_error>> http_context_transport::try_inform(const http_interim_response_head& response_head, operation_options operation) const {
+    auto* output = owner_->runtime_services().io().interim_output();
+    if (output == nullptr) {
+        throw std::logic_error("this dispatch has no transport response output");
+    }
+    return output->try_inform(response_head, std::move(operation), *owner_);
+}
+
+}  // namespace ruvia

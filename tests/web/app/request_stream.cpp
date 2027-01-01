@@ -173,6 +173,23 @@ ruvia::task<void> serve(ruvia::request_stream& stream) {
         check_client(co_await resp.pipe_to(stream));
         co_return;
     }
+    if (path == "/interim-forward") {
+        ruvia::response_headers fields;
+        fields.forward("set-cookie", "id=old; Max-Age=0");
+        fields.append("set-cookie", "id=local; Path=/");
+        fields.forward("set-cookie", "id=remote; Expires=Sunday, 06-Nov-94 08:49:37 GMT");
+        fields.append("expires", "@");
+        const ruvia::http_interim_response_head hints(ruvia::http_status::early_hints, fields);
+        const auto rejected = co_await stream.transport().try_inform(hints);
+        EXPECT_TRUE(!rejected && rejected.error() == ruvia::http_response_head_error::invalid_message);
+        fields.erase("expires");
+        fields.forward("expires", "@");
+        auto retry = stream.transport().try_inform(hints);
+        fields.clear();
+        EXPECT_TRUE(co_await std::move(retry));
+        stream.response().set(ruvia::response::text("final"));
+        co_return;
+    }
     if (path.starts_with("/state-")) {
         if (req.protocol_version() == ruvia::http_protocol_version::http11) {
             EXPECT_TRUE(!init_body.initial_end_stream_.has_value() && init_body.framing_ == (path == "/state-zero" ? ruvia::request_body_framing::known_length : (path == "/state-chunked" ? ruvia::request_body_framing::chunked : ruvia::request_body_framing::none)));
@@ -451,6 +468,16 @@ ruvia::task<void> exercise_target(ruvia::http_executor client, ruvia::http_proto
         payload[i] = static_cast<char>('a' + i % 26);
     }
     const std::string_view relayed(payload.data(), 32 * 1024);
+    {
+        auto resp = unwrap_client(co_await client.get("/interim-forward").send());
+        const auto interim = resp.informational_responses();
+        EXPECT_TRUE(interim.size() == 1 && interim.front().status() == ruvia::http_status::early_hints) << label;
+        if (!interim.empty()) {
+            const auto& fields = interim.front().headers();
+            EXPECT_TRUE(fields.size() == 4 && fields[0].value() == "id=old; Max-Age=0" && fields[1].value() == "id=local; Path=/" && fields[2].value() == "id=remote; Expires=Sunday, 06-Nov-94 08:49:37 GMT" && fields.find("expires") == "@") << label;
+        }
+        EXPECT_EQ(co_await read_response_text(resp), "final") << label;
+    }
     {
         auto early = unwrap_client(co_await client.get("/echo").set_header("Early-Data", "1").send());
         EXPECT_TRUE(early.status() == ruvia::http_status::ok && early.header("x-early-data") == "yes") << label;

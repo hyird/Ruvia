@@ -11,6 +11,8 @@
 #include <variant>
 #include <vector>
 
+#include <tl/expected.hpp>
+
 #include "ruvia/borrowed_text.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/context_response.h"
@@ -83,7 +85,9 @@ public:
     [[nodiscard]] bool aborted() const noexcept {
         return aborted_(target_);
     }
-    [[nodiscard]] task<response_send_result> send(value_or_task<http_response> source, operation_options operation);
+    enum class policy_state { pending,
+        applied };
+    [[nodiscard]] task<response_send_result> send(value_or_task<http_response> source, operation_options operation, policy_state policy = policy_state::pending);
     template <typename writer_type>
     [[nodiscard]] task<std::optional<writer_type>> commit(operation_options operation, function_ref<void()> prepare = {});
     [[nodiscard]] task<void> write(outbound_bytes&& chunk, operation_options operation);
@@ -216,8 +220,9 @@ private:
 // object; operations own their fields until completion.
 class http_interim_response_output final {
 public:
-    using write_type = task<void> (*)(void*, const http_interim_response_head&);
-    using sync_write_type = void (*)(void*, const http_interim_response_head&);
+    using result_type = tl::expected<void, http_response_head_error>;
+    using write_type = task<result_type> (*)(void*, const http_interim_response_head&);
+    using sync_write_type = result_type (*)(void*, const http_interim_response_head&);
     http_interim_response_output(void* target, write_type write, const worker_ref& worker_value) noexcept :
         target_(target),
         write_(write),
@@ -229,6 +234,7 @@ public:
 
     // An interrupted inform() resets the request of `context_value`.
     [[nodiscard]] task<void> inform(const http_interim_response_head& response, operation_options operation, context& context_value);
+    [[nodiscard]] task<result_type> try_inform(const http_interim_response_head& response, operation_options operation, context& context_value);
     // Answers a 100-continue expectation before the body is read, on the same
     // lane as inform() so the two heads never interleave. A final response
     // that has started already answered the expectation, and RFC 9110 §15.2
@@ -241,7 +247,7 @@ public:
             return true;
         }
         auto lease = acquire_lane(output_active_, "interim response output is already active");
-        write_sync_(target_, http_interim_response_head(http_status::continue_));
+        require_accepted(write_sync_(target_, http_interim_response_head(http_status::continue_)));
         return true;
     }
     task<void> send_continue();
@@ -251,9 +257,14 @@ public:
         }
         final_committed_ = true;
     }
+    void reject_final() noexcept {
+        final_committed_ = false;
+    }
 
 private:
-    [[nodiscard]] task<void> write_owned(http_status_code status, http_field_snapshot fields, operation_options operation, context& context_value);
+    static void require_accepted(result_type result);
+    template <typename result>
+    [[nodiscard]] task<result> write_owned(http_status_code status, std::optional<http_field_snapshot> fields, operation_options operation, context& context_value);
     void* target_;
     write_type write_{nullptr};
     sync_write_type write_sync_{nullptr};

@@ -108,7 +108,7 @@ public:
         http_unframed_response_sender_validator validator;
         binary_field_names names;
         for (const auto& field : headers) {
-            const auto* classification = validator.validate_interim(field.name(), field.value());
+            const auto* classification = validator.validate_interim(field);
             if (!classification || classification->forbidden_in_binary_response() || !section_size.add(field.name(), field.value())) {
                 return false;
             }
@@ -271,10 +271,10 @@ private:
         add(field.name_, value, static_cast<std::uint8_t>(no_copy_name_flag | indexing));
     }
 
-    void add_response_fields(std::span<const http_header_view> fields, const binary_field_names& names, const http_unframed_response_sender_validator& validator, std::string_view date = {}) {
+    void add_response_fields(const http_header_range_view& fields, const binary_field_names& names, const http_unframed_response_sender_validator& validator, std::string_view date = {}) {
         std::size_t index = 0;
         for (const auto& field : fields) {
-            add_field(field.name(), validator.wire_value(field, date), names.at(index++, field.name()));
+            add_field(field.name(), validator.wire_value(field, date), names.at(index++, field.name()), field.forwarded());
         }
     }
 

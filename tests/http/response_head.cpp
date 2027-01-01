@@ -1657,6 +1657,32 @@ TEST(Ruvia, http1_handoffs_cannot_acquire_http_content_after_preparation) {
     EXPECT_EQ(ruvia::prepare_http1_upgrade_response_head(with_body, incoming.state_.request()), tl::unexpected(http_response_head_error::invalid_message));
 }
 
+TEST(Ruvia, http1_interim_forwarding_preserves_received_dates_and_rejects_invalid_mixed_heads_atomically) {
+    ruvia::response_headers fields;
+    fields.forward("Expires", "@");
+    fields.forward("Last-Modified", "Sun Nov  6 08:49:37 1994");
+    fields.append("Date", "Thu, 01 Jan 1970 00:00:00 GMT");
+    fields.forward("Set-Cookie", "id=one; Max-Age=0");
+    fields.append("Set-Cookie", "id=two; Max-Age=0");
+    const http_interim_response_head hints(http_status::early_hints, fields);
+    ruvia::http_response_head_buffer output;
+    output.append("prefix");
+    EXPECT_EQ(ruvia::append_http1_interim_response_head(hints, output), tl::unexpected(http_response_head_error::invalid_message));
+    EXPECT_EQ(output.view(), "prefix");
+
+    fields.replace_at(4, "Set-Cookie", "id=two; Path=/");
+    fields.forward("Set-Cookie", "id=three; Expires=Sunday, 06-Nov-94 08:49:37 GMT");
+    const std::string padding(ruvia::response_head_stack_bytes, 'p');
+    fields.append("X-Pad", padding);
+    ASSERT_TRUE(ruvia::append_http1_interim_response_head(hints, output));
+    EXPECT_EQ(output.view(), "prefixHTTP/1.1 103 Early Hints\r\nExpires: @\r\nLast-Modified: Sun Nov  6 08:49:37 1994\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\nSet-Cookie: id=one; Max-Age=0\r\nSet-Cookie: id=two; Path=/\r\nSet-Cookie: id=three; Expires=Sunday, 06-Nov-94 08:49:37 GMT\r\nX-Pad: " + padding + "\r\n\r\n");
+
+    for (const auto& field : {http_header_view::forward("Content-Length", "1"), http_header_view::forward("Connection", "close"), http_header_view::forward("X-Bad", "a\r\nb"), http_header_view::forward("Bad Name", "value")}) {
+        const std::array bad{field};
+        EXPECT_TRUE(interim_rejects_untouched(bad, '#'));
+    }
+}
+
 TEST(Ruvia, http1_interim_response_writer_formatting_aliasing_and_transaction_safety) {
     std::array<char, 256> buf{};
     const auto c100 = ruvia::prepare_http1_interim_response_head(http_interim_response_head(http_status::continue_), buf);

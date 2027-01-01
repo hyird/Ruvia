@@ -16,6 +16,7 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_content_length.h"
 #include "ruvia/http_header.h"
+#include "ruvia/http_header_views.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_response_body.h"
 #include "ruvia/http_response_head_error.h"
@@ -169,19 +170,22 @@ private:
 // the synchronous sans-I/O submit call.
 class http_interim_response_head final {
 public:
-    explicit http_interim_response_head(http_status_code status_code, borrowed_http_headers headers = {});
+    explicit http_interim_response_head(http_status_code status_code, borrowed_response_headers headers = {});
 
     [[nodiscard]] constexpr http_status_code status() const noexcept {
         return status_code_;
     }
 
-    [[nodiscard]] constexpr std::span<const http_header_view> headers() const noexcept {
-        return headers_;
+    [[nodiscard]] http_header_range_view headers() const noexcept {
+        return headers_.view();
     }
+
+    // Includes both borrowed field text and any borrowed descriptor array.
+    [[nodiscard]] bool overlaps(std::string_view output) const noexcept;
 
 private:
     http_status_code status_code_;
-    std::span<const http_header_view> headers_;
+    borrowed_response_headers headers_;
 };
 
 class http1_upgrade_response_head;

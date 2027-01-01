@@ -692,6 +692,7 @@ bool merge_http_304_response_headers(editable_http_headers cached_headers, const
         if (!is_valid_http_header_name(name) || !is_valid_http_header_value(field.value()) || is_http_hop_by_hop_or_nominated_field(name, nominated) || is_http_304_cache_merge_excluded_header(name)) {
             continue;
         }
+        field = http_header_view::forward(name, field.value());
         if (http_ascii_equals_ignore_case(name, "Age")) {
             // RFC 9111 §5.1: an invalid first Age is not repaired by a later one.
             if (std::exchange(age_seen, true)) {

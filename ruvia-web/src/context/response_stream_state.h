@@ -68,6 +68,10 @@ public:
 
     // finish() can supply trailers either before or after head commitment.
     void record_etag();
+    void reject_head() noexcept {
+        etag_seen_ = false;
+        tracker_.finish(false);
+    }
 
     void begin_stream(std::optional<std::uint64_t> length) noexcept {
         remaining_ = ended() ? std::optional<std::uint64_t>(0) : length;
@@ -222,14 +226,15 @@ public:
         return std::holds_alternative<active_type>(state_);
     }
 
-    // A stream-head transaction may prepare representation metadata before the
-    // protocol layer accepts the head. If that later preparation fails, the
-    // sink is terminal before any body byte can be retried; keep the encoder
-    // lifecycle in the same terminal state instead of leaving pending/inactive
-    // behind for a second commit attempt.
+    // Transport failure is terminal; an unpublished, invalid head is not.
     void abort() noexcept {
         encoded_chunk_.clear();
         state_.emplace<failed_type>();
+    }
+
+    void reject_head() noexcept {
+        encoded_chunk_.clear();
+        state_.emplace<unprepared_type>();
     }
 
     // Encodes one application write in input_slice_bytes steps and hands every

@@ -409,6 +409,72 @@ void http_header_block::append(std::string_view name, std::string_view value) {
     entries_.push_back({name_end, storage_.size()});
 }
 
+void http_header_block::append(http_header_view field) {
+    append(field.name(), field.value());
+    entries_.back().forwarded_ = field.forwarded();
+}
+
+void http_header_block::forward(std::string_view name, std::string_view value) {
+    append(http_header_view::forward(name, value));
+}
+
+void http_header_block::replace_at(std::size_t index, std::string_view name, std::string_view value) {
+    auto& entry = entries_.at(index);
+    const auto start = index == 0 ? 0 : entries_[index - 1].value_end_;
+    const auto old_size = entry.value_end_ - start;
+    const auto remaining = storage_.max_size() - (storage_.size() - old_size);
+    if (name.size() > remaining || value.size() > remaining - name.size()) {
+        throw std::length_error("HTTP field block exceeds storage limit");
+    }
+    const auto new_size = name.size() + value.size();
+    if (detail::address_within_closed_range(name.data(), storage_.data(), storage_.size()) || detail::address_within_closed_range(value.data(), storage_.data(), storage_.size())) {
+        // Either input may straddle the replacement or borrow the shifted suffix.
+        std::string replacement;
+        replacement.reserve(new_size);
+        replacement.append(name).append(value);
+        storage_.replace(start, old_size, replacement);
+    } else {
+        if (new_size != old_size) {
+            storage_.replace(start, old_size, new_size, '\0');
+        }
+        name.copy(storage_.data() + start, name.size());
+        value.copy(storage_.data() + start + name.size(), value.size());
+    }
+    entry = {start + name.size(), start + new_size};
+    if (new_size != old_size) {
+        for (auto i = index + 1; i < size(); ++i) {
+            auto& next = entries_[i];
+            next.name_end_ = next.name_end_ - old_size + new_size;
+            next.value_end_ = next.value_end_ - old_size + new_size;
+        }
+    }
+}
+
+void http_header_block::set(std::string_view name, std::string_view value) {
+    for (std::size_t i = 0; i < size(); ++i) {
+        if (http_ascii_equals_ignore_case((*this)[i].name(), name)) {
+            replace_at(i, name, value);
+            // The retained name precedes every byte shifted by compaction.
+            erase_if_from(i + 1, [key = (*this)[i].name()](http_header_view field) noexcept {
+                return http_ascii_equals_ignore_case(field.name(), key);
+            });
+            return;
+        }
+    }
+    append(name, value);
+}
+
+void http_header_block::erase(std::string_view name) {
+    std::string owned;
+    if (detail::address_within_closed_range(name.data(), storage_.data(), storage_.size())) {
+        owned.assign(name);
+        name = owned;
+    }
+    erase_if([name](http_header_view field) noexcept {
+        return http_ascii_equals_ignore_case(field.name(), name);
+    });
+}
+
 void http_header_block::append_lowercase(std::string_view name, std::string_view value) {
     const auto start = storage_.size();
     const auto length = name.size();
