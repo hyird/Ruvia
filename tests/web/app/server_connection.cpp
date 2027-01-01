@@ -204,6 +204,7 @@ TEST(Ruvia, raw_connection_abort_cancels_outputs_without_reporting_faults) {
                 c.abort();
                 res->closed_reads_ += co_await throws_as<std::system_error>(c.read());
                 res->closed_writes_ += co_await throws_as<std::system_error>(c.write(bytes_of("closed")));
+                EXPECT_TRUE(co_await throws_as<std::system_error>(c.write(bytes_of(""))));
                 try {
                     co_await c.finish();
                 } catch (const std::system_error&) {

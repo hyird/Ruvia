@@ -78,7 +78,7 @@ public:
     mutable_json(const mutable_json&) = delete;
     mutable_json& operator=(const mutable_json&) = delete;
     mutable_json(mutable_json&& other) noexcept;
-    mutable_json& operator=(mutable_json&& other) noexcept;
+    mutable_json& operator=(mutable_json&& other);
     ~mutable_json() noexcept;
 
     [[nodiscard]] mutable_json clone() const;
@@ -101,8 +101,8 @@ public:
     }
 
     // Object mutation (throws std::logic_error if not an object, std::invalid_argument on invalid UTF-8 key).
-    mutable_json& set(std::string_view key, mutable_json value) & RUVIA_LIFETIMEBOUND;
-    mutable_json&& set(std::string_view key, mutable_json value) && RUVIA_LIFETIMEBOUND {
+    mutable_json& set(std::string_view key, mutable_json&& value) & RUVIA_LIFETIMEBOUND;
+    mutable_json&& set(std::string_view key, mutable_json&& value) && RUVIA_LIFETIMEBOUND {
         set(key, std::move(value));
         return std::move(*this);
     }
@@ -119,8 +119,8 @@ public:
     const object_type& as_object() const&& = delete;
 
     // Array mutation (throws std::logic_error if not an array).
-    mutable_json& push_back(mutable_json value) & RUVIA_LIFETIMEBOUND;
-    mutable_json&& push_back(mutable_json value) && RUVIA_LIFETIMEBOUND {
+    mutable_json& push_back(mutable_json&& value) & RUVIA_LIFETIMEBOUND;
+    mutable_json&& push_back(mutable_json&& value) && RUVIA_LIFETIMEBOUND {
         push_back(std::move(value));
         return std::move(*this);
     }

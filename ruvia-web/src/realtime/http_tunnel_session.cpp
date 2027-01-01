@@ -264,8 +264,9 @@ http_tunnel_session_core::http_tunnel_session_core(duplex_byte_transport transpo
 }
 
 void http_tunnel_session_core::abort(duplex_abort_mode mode) noexcept {
-    lane_.mark_aborted();
-    transport_.abort(mode);
+    if (lane_.mark_aborted()) {
+        transport_.abort(mode);
+    }
 }
 
 task<tl::expected<void, std::error_code>> http_tunnel_session_core::finish(operation_options operation) {
@@ -279,6 +280,7 @@ task<tl::expected<void, std::error_code>> http_tunnel_session_core::finish(opera
             const auto error = co_await transport_.write_bytes({}, http_stream_end::end_stream);
             interrupt.throw_if_interrupted();
             if (error) {
+                abort();
                 co_return tl::unexpected(error);
             }
             lane_.mark_send_ended();
@@ -392,19 +394,21 @@ task<tl::expected<std::optional<std::span<const std::byte>>, std::error_code>> h
             bytes_received_ += delivered_.size();
             co_return std::optional<std::span<const std::byte>>{as_bytes(std::string_view(delivered_))};
         }
-        while (!lane_.receive_ended()) {
-            interrupt.throw_if_interrupted();
-            read_buffer_.clear();
+        if (lane_.receive_ended()) {
+            co_return std::optional<std::span<const std::byte>>{std::nullopt};
+        }
+        if (read_buffer_.empty()) {
             const bool has_more = co_await transport_.read_more(read_buffer_, duplex_byte_lane::make_read_check(interrupt), lane_.read_cancellation_slot(), &read_reservation_);
             last_transfer_ms_ = steady_stamp_ms();
             if (!has_more) {
                 lane_.mark_receive_ended();
-            } else if (!read_buffer_.empty()) {
-                bytes_received_ += read_buffer_.bytes().size();
-                co_return std::optional<std::span<const std::byte>>{read_buffer_.bytes()};
+                co_return std::optional<std::span<const std::byte>>{std::nullopt};
             }
         }
-        co_return std::optional<std::span<const std::byte>>{std::nullopt};
+        const auto chunk = read_buffer_.bytes();
+        read_buffer_.consume(chunk.size());
+        bytes_received_ += chunk.size();
+        co_return std::optional<std::span<const std::byte>>{chunk};
     } catch (const std::system_error& error) {
         co_return tl::unexpected(error.code());
     }
@@ -422,6 +426,7 @@ task<tl::expected<void, std::error_code>> http_tunnel_session_core::write_chunk(
         const auto error = co_await transport_.write_bytes(bytes_value.text(), http_stream_end::keep_open);
         interrupt.throw_if_interrupted();
         if (error) {
+            abort();
             co_return tl::unexpected(error);
         }
         bytes_sent_ += bytes_value.size();

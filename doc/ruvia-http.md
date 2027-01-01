@@ -4649,6 +4649,8 @@ nghttp3 在帧层识别的格式错误（伪首部缺失或非法、连接专属
 | `set_max_client_streams_bidi(max_streams)` | 仅服务端：QUIC 授予的客户端双向流累计绝对上限（不是增量或并发流数），只增不减。独立编解码器以 `max_concurrent_streams_` 为初值；QUIC 驱动使用传输层的初始额度和后续 `MAX_STREAMS`。客户端调用无效果（RFC 9000 §§4.6、19.11）。 |
 | `close_stream(id, receive_error, send_error)` | QUIC 流最终退役时调用一次，分别报告接收、发送半边的应用错误码（如有）。正常 FIN+FIN 不发布关闭事件；已收齐但仍被 QPACK 阻塞的响应在解阻后交付。若此时首次报告接收重置，即使已收到 FIN 也取消未完成的字段节，之后解阻不再交付响应（[RFC 9204 §2.2.2.2](https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.2.2)）。异常退役通常发布 `http3_event::stream_closed_type`；客户端尚未收到任何响应头时，首次报告的 `H3_REQUEST_REJECTED` 改为发布 `http_stream_request_unprocessed_event`。 |
 
+同一请求流的两个方向独立终止。已中止的半边再次收到终止通知时不重复发布事件；退役时补报的接收错误也不会把已中止的接收半边重新判为未处理请求。
+
 `shutdown_stream_read()`、`shutdown_stream_write()`、`close_stream()` 的应用错误码须在 QUIC 62 位整数范围内，允许未知码。`close_stream()` 对本地发起的单向流只能报告发送错误，对对端发起的单向流只能报告接收错误。错误码越界或向不存在的半边报告错误时返回 `invalid_state`，不退役流。
 
 服务端编解码器按客户端双向请求流执行 [Rapid Reset 预算](#api-http-protocol-h)。对端首次 RESET_STREAM 或 STOP_SENDING 计一次，包括尚未解码请求头、仅在退役时报告接收方向复位的流。另一方向的中止及对本地取消的回显不重复计数。请求正常结束且 QUIC 通过 `commit_output()` 完整接受响应 FIN 后，才抵消一次已有复位；不以处理函数返回、提交响应头或收到 ACK 为准。超限的调用立即返回 `protocol_error`，`connection_error()` 为 `excessive_load`，QUIC 据此发送 CONNECTION_CLOSE。

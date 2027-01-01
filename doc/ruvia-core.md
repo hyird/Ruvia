@@ -216,7 +216,7 @@ flowchart LR
 
 [源码](../ruvia-core/include/ruvia/capability_scope.h)
 
-`capability_scope` 跟踪宿主签发的冷任务与借用能力，不负责调度子任务。绑定 Worker 上的 `attach` 拒绝空、已绑定或已启动任务（`std::logic_error`）。挂到已关闭域，或域封闭时任务仍冷，帧立即销毁，只留下可跨线程析构的失效句柄；等待它抛 `std::logic_error("capability operation scope has expired")`。
+`capability_scope` 跟踪宿主签发的冷任务与借用能力，不负责调度子任务。`attach(std::move(task))` 先校验 Worker 和任务状态；Worker 不匹配、任务为空、已绑定或已启动时抛 `std::logic_error`，不接管源任务。挂到已关闭域，或域封闭时任务仍冷，帧立即销毁，只留下可跨线程析构的失效句柄；等待它抛 `std::logic_error("capability operation scope has expired")`。
 
 - `close()` 要求没有运行中操作，可从冷帧清理重入。`seal()` 先关闭准入，连清理回调也不能再启动同域冷任务，已启动者和能力链接保留到结束。
 - `close_and_join()` 在等待时才检查线程、独占汇合权并 `seal()`；等操作和能力清理全部退役。首次 `await_resume()` 前重复启动汇合抛 `std::logic_error`，此后新建汇合幂等完成。

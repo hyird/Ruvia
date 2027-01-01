@@ -257,6 +257,15 @@ TEST(Ruvia, redis_batches_wire_encoding_and_rejected_multi) {
 }
 
 TEST(Ruvia, redis_batch_reply_slots_and_typed_exec_contracts) {
+    for (const auto* malformed : {"*0\r\n", "*-1\r\n"}) {
+        (void)with_scripted_redis({"+OK\r\n", "+QUEUED\r\n", malformed}, [](ruvia::redis_client& connected) -> ruvia::task<void> {
+            co_await expect_redis_error(connected.executor().multi().get("k").exec(), ruvia::backend_error_code::protocol_error);
+        });
+    }
+    (void)with_scripted_redis({"+OK\r\n", "+OK\r\n", "*1\r\n:1\r\n"}, [](ruvia::redis_client& connected) -> ruvia::task<void> {
+        co_await expect_redis_error(connected.executor().multi().incr("k").exec(), ruvia::backend_error_code::protocol_error);
+    });
+
     using namespace std::chrono_literals;
     std::array<std::string_view, 8> slots{"+OK\r\n", "-WRONGTYPE wrong kind\r\n", "$-1\r\n", "+OK\r\n", "$0\r\n\r\n", "*0\r\n", "*3\r\n$0\r\n\r\n$-1\r\n$5\r\nvalue\r\n", ":1\r\n"};
     std::vector<std::string> wire(slots.begin(), slots.end());

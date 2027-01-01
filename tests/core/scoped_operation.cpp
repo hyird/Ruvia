@@ -122,7 +122,7 @@ public:
         reg_.require_active();
     }
     template <typename t_type>
-    task<t_type> attach(task<t_type> op) const {
+    task<t_type> attach(task<t_type>&& op) const {
         return reg_.attach(std::move(op));
     }
 
@@ -715,6 +715,18 @@ TEST(Ruvia, scoped_operation_cold_frame_ownership_empty_and_completed_rejections
         }
         EXPECT_FALSE(unwind_scope.has_pending_operations());
 
+        // A composing awaiter may retain the awaiter after its first handoff.
+        // Neither a live completed frame nor a retired scoped frame can restart.
+        for (const bool scoped : {false, true}) {
+            auto operation = scoped ? unwind_scope.attach(complete_immediately()) : complete_immediately();
+            auto started = std::move(operation).operator co_await();
+            ASSERT_FALSE(started.await_ready());
+            started.await_suspend(std::noop_coroutine()).resume();
+            started.await_resume();
+            EXPECT_THROW((void)started.await_suspend(std::noop_coroutine()), std::logic_error);
+        }
+        EXPECT_FALSE(unwind_scope.has_pending_operations());
+
         auto retained = unwind_scope.attach(expired_task());
         auto awaiter = std::move(retained).operator co_await();
         ASSERT_FALSE(awaiter.await_ready());
@@ -819,6 +831,13 @@ TEST(Ruvia, scoped_operation_cross_worker_affinity_and_asio_bridge) {
         };
         {
             const ruvia::worker_runner_guard r(other.attachment_);
+            ruvia::capability_scope destination(other.worker_);
+            int expired = 0;
+            test_capability capability(destination, expired);
+            EXPECT_THROW((void)destination.attach(std::move(*op_submit)), std::logic_error);
+            EXPECT_THROW((void)capability.attach(std::move(*op_asio)), std::logic_error);
+            EXPECT_TRUE(op_submit->valid() && op_asio->valid());
+            EXPECT_FALSE(destination.has_pending_operations());
             EXPECT_THROW((void)owner.worker_.submit(std::move(*op_submit)), std::logic_error);
             EXPECT_THROW(ruvia::async_start(std::move(*op_asio), make_cb()), std::logic_error);
             EXPECT_THROW((void)ruvia::as_awaitable(std::move(*op_asio)), std::logic_error);

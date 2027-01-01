@@ -162,10 +162,12 @@ mutable_json::mutable_json(mutable_json&& other) noexcept :
     other.storage_.emplace<std::nullptr_t>(nullptr);
 }
 
-mutable_json& mutable_json::operator=(mutable_json&& other) noexcept {
+mutable_json& mutable_json::operator=(mutable_json&& other) {
     if (this != &other) {
-        storage_ = std::move(other.storage_);
-        other.storage_.emplace<std::nullptr_t>(nullptr);
+        detail::model_move_guard::reject_owned(other, this);
+        // Detach a descendant before replacing the tree that owns it.
+        mutable_json incoming(std::move(other));
+        storage_ = std::move(incoming.storage_);
     }
     return *this;
 }
@@ -313,7 +315,7 @@ const mutable_json::array_type& mutable_json::as_array() const& {
     return *items;
 }
 
-mutable_json& mutable_json::set(std::string_view key, mutable_json value) & {
+mutable_json& mutable_json::set(std::string_view key, mutable_json&& value) & {
     if (!is_valid_utf8(key)) {
         throw std::invalid_argument("mutable_json object key must be valid UTF-8");
     }
@@ -340,8 +342,9 @@ const mutable_json* mutable_json::find(std::string_view key) const& noexcept {
     return members != nullptr ? (*members)->find(key) : nullptr;
 }
 
-mutable_json& mutable_json::push_back(mutable_json value) & {
-    as_array().push_back(std::move(value));
+mutable_json& mutable_json::push_back(mutable_json&& value) & {
+    auto& items = as_array();
+    items.emplace_back(detail::prepare_model_element<mutable_json>(items, std::move(value)));
     return *this;
 }
 

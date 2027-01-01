@@ -101,14 +101,16 @@ public:
     // Ties a cold 8-byte task to this scope: close()/seal() discard its cold
     // frame before capability teardown while keeping the handle pointer-sized.
     template <typename t_type>
-    [[nodiscard]] task<t_type> attach(task<t_type> task_value) & RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] task<t_type> attach(task<t_type>&& source) & RUVIA_LIFETIMEBOUND {
+        // A rejected scoped task may only be retired on its original worker.
         check_worker();
-        if (task_value.raw_ == 0) [[unlikely]] {
+        if (source.raw_ == 0) [[unlikely]] {
             throw std::logic_error("cannot attach an empty ruvia::task");
         }
-        if (task_value.is_scoped() || task_value.control().started()) [[unlikely]] {
+        if (source.is_scoped() || source.control().started()) [[unlikely]] {
             throw std::logic_error("scoped operation registration is already bound");
         }
+        auto task_value = std::move(source);
         if (auto* node = attach_cold_frame(task_value.unscoped_coroutine_address())) {
             task_value.set_scoped_node(node);
         } else {
@@ -117,7 +119,7 @@ public:
         return task_value;
     }
     template <typename t_type>
-    task<t_type> attach(task<t_type>) && = delete;
+    task<t_type> attach(task<t_type>&&) && = delete;
 
 private:
     friend class detail::scoped_task_node;
@@ -210,11 +212,11 @@ public:
     capability_scope& scope() const&& = delete;
     // require_active(), then attaches the cold task to the scope.
     template <typename t_type>
-    [[nodiscard]] task<t_type> attach(task<t_type> task_value) const& RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] task<t_type> attach(task<t_type>&& task_value) const& RUVIA_LIFETIMEBOUND {
         return link_.scope().attach(std::move(task_value));
     }
     template <typename t_type>
-    task<t_type> attach(task<t_type>) const&& = delete;
+    task<t_type> attach(task<t_type>&&) const&& = delete;
 
 private:
     static void expire_owner(void* owner) noexcept {

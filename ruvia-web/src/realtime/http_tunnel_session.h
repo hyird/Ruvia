@@ -359,7 +359,8 @@ private:
     [[nodiscard]] task<tl::expected<bool, std::error_code>> write_datagram(std::string_view bytes, operation_options operation);
 
     duplex_byte_transport transport_;
-    // The chunk the last read returned, consumed when the next read starts.
+    // Only delivered bytes are consumed: read_more may commit socket input
+    // before reporting an interruption. consume() keeps the returned view valid.
     http_io_buffer read_buffer_;
     inbound_buffer_reservation read_reservation_;
     std::string pending_;

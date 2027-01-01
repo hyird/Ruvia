@@ -481,7 +481,7 @@ TEST(Ruvia, redis_pipeline_and_transaction_ownership_barriers_and_outcomes) {
                 EXPECT_TRUE(r.size() == 2U && r[0].string() == bval && r[1].string() == bkey);
                 co_await c.executor().ping();
             } else {
-                co_await expect_redis_error(std::move(cold), ruvia::backend_error_code::command_failed, outcome == 3 ? "queue failed" : (outcome == 1 ? "EXECABORT" : ""));
+                co_await expect_redis_error(std::move(cold), outcome == 2 ? ruvia::backend_error_code::protocol_error : ruvia::backend_error_code::command_failed, outcome == 3 ? "queue failed" : (outcome == 1 ? "EXECABORT" : ""));
             }
         });
         EXPECT_TRUE(cmds.size() >= 4U && cmds[0] == (std::vector<std::string>{"MULTI"}) && cmds[1] == (std::vector<std::string>{"SET", bkey, bval}) && cmds[2] == (std::vector<std::string>{"GET", bkey}) && cmds[3] == (std::vector<std::string>{"EXEC"}));

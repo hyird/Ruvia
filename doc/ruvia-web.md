@@ -2855,6 +2855,7 @@ co_return ruvia::response::json(*page);
 源码：[`json_builder.h`](../ruvia-web/include/ruvia/json_builder.h)
 
 - **仅移动构造与就地编辑**：`mutable_json` 为仅移动类型（显式 `.clone()` 深复制），其对象存储类型 `using object_type = model_map<mutable_json>`（O(1) 哈希查找、保留插入顺序并自动键去重），数组存储类型 `using array_type = std::vector<mutable_json>`。`mutable_json::object()` 和 `mutable_json::array()` 创建拥有数据的对象与数组；构造函数直接支持标量、`std::string` / `std::string_view` / `const char*`、动态 JSON 令牌/视图（`json_value`、`json_object`、`json_value_view`、`json_object_view`）以及任意 `json_object_model`（`RUVIA_MODEL` / `tagged_variant`），并将对象与数组节点物化为可直接就地编辑的容器（保留原始数值令牌的文本精度）。非有限浮点、空 C 字符串或非法 UTF-8 键/值在构造或修改时同步抛 `std::invalid_argument`。对象用 `set()`、`set_null()`、`erase()` 修改，`contains()`、`find()`、`as_object()` 访问；数组用 `push_back()`、`as_array()` 修改与访问。
+- **节点移动**：可以用后代节点移动赋值给祖先。反向移动会形成环，移动赋值、`set()` 和 `push_back()` 在接管前抛 `std::invalid_argument`，原树不变。移动赋值不再是 `noexcept`。直接操作 `as_array()` 返回的 `std::vector` 时，调用者须自行避免把数组或其祖先移入数组。
 - **输出**：`to_json_string()` 返回字符串，`append_to(output)` 追加到已有缓冲，也可以使用 `to_json()` 与 `append_json()`。`to_json_value()` 与 `to_json_object()`（无参）生成可读取的动态 JSON。
 - **合并补丁**：`json_merge_patch(target, patch, json_parse_options = {})` 接受同一根类别的一对令牌，拥有型与视图可混用，返回拥有型 `json_value` 或 `json_object`。对象递归合并，值为 `null` 的成员删除对应键，数组等非对象补丁整体替换目标（[RFC 7396 §2](https://www.rfc-editor.org/rfc/rfc7396.html#section-2)）。补丁键重复、目标中待修改的键不唯一或结果超出预算时抛 `std::runtime_error`。完整替换和空补丁也检查预算。宽松模式保留未修改的重复键，严格模式见 [`json_parse_options`](#api-validation-issue-h)。
 
@@ -3218,7 +3219,8 @@ int main() {
 #### 错误与操作寿命
 
 - 缺行、nil、正常 EOF 或 WATCH 冲突按入口返回空值或状态；后端错误抛 `db_error` / `redis_error`，转换失败抛 `conversion_error`。配置和调用错误见[错误模型](#web-errors)。
-- 命令在返回冷任务前校验、编译并取得参数所有权。宿主作用域关闭后再启动抛 `std::logic_error`。事务与独占连接的派生句柄、仓储和流水线不延长租约；`flush()` 接管批次。WATCH 回调和订阅各有子作用域，退出后不能再启动其任务。`abort()` 只中止订阅连接，宿主仍有效时未启动的读返回空，控制命令报订阅关闭。
+- 命令在返回冷任务前校验、编译并取得参数所有权。宿主作用域关闭后再启动抛 `std::logic_error`。事务与独占连接的派生句柄、仓储和流水线不延长租约；`flush()` 接管批次。
+- 每次 SQL 事务尝试和 Redis WATCH 回调有独立的操作作用域。SQL 提交或回滚、WATCH 开始执行 `exec()` 或 `discard()` 后，先前取得但尚未启动的命令失效，再启动抛 `std::logic_error`。订阅退出后也不能再启动其任务；`abort()` 只中止订阅连接，宿主仍有效时未启动的读返回空，控制命令报订阅关闭。
 - 同一事务、独占连接、结果流或 WATCH 会话只能有一个在途操作。订阅允许一读并行一个控制命令。冷任务可并存，重叠启动同类操作抛 `std::logic_error`，不打断前者。
 - 普通值移后不保证为空；`take_*` 只取指定字段，如取走扫描条目不清游标。执行无参数的 `redis_compiled_command` 抛 `std::invalid_argument`。有状态句柄移走或消费后不能再发起业务操作。
 

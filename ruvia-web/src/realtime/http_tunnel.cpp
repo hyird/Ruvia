@@ -314,18 +314,14 @@ public:
         exceptions_(std::uncaught_exceptions()),
         lane_(state_value.claim_lane(output)) {}
     ~running_capsule_operation() {
-        if (aborts_ && std::uncaught_exceptions() > exceptions_) {
+        if (std::uncaught_exceptions() > exceptions_) {
             state_.abort();
         }
-    }
-    void keep_stream() noexcept {
-        aborts_ = false;
     }
 
 private:
     http_capsule_stream_state& state_;
     int exceptions_;
-    bool aborts_{true};
     lane_lease lane_;
 };
 }  // namespace
@@ -497,9 +493,7 @@ task<tl::expected<std::optional<http_capsule>, std::error_code>> http_capsule_st
         if (state_value.offset_ == state_value.input_.size()) {
             const auto more = co_await state_value.read_input(false, steps);
             if (!more) {
-                if (detail::http_capsule_stream_state::step_interrupted(steps, more.error())) {
-                    running.keep_stream();
-                } else {
+                if (!detail::http_capsule_stream_state::step_interrupted(steps, more.error())) {
                     state_value.abort();
                 }
                 co_return tl::unexpected(more.error());
@@ -542,8 +536,10 @@ namespace {
         co_return tl::unexpected(std::make_error_code(std::errc::operation_canceled));
     }
     const ruvia::operation_steps steps(std::move(input.operation_));
-    detail::running_capsule_operation running(state_value, true);
+    // A cold write may start after finish(). Reject it before arming the
+    // failure guard: no frame has started, and the read lane is still usable.
     state_value.lane_.require_send_open("capsule sending direction is closed");
+    detail::running_capsule_operation running(state_value, true);
     if (input.datagram_) {
         const auto sent = co_await state_value.send_datagram(input.bytes_, steps);
         if (!sent) {
@@ -653,9 +649,7 @@ task<tl::expected<std::optional<http_datagram>, std::error_code>> http_datagram_
         if (state_value.offset_ == state_value.input_.size()) {
             const auto more = co_await state_value.read_input(true, steps);
             if (!more) {
-                if (detail::http_capsule_stream_state::step_interrupted(steps, more.error())) {
-                    running.keep_stream();
-                } else {
+                if (!detail::http_capsule_stream_state::step_interrupted(steps, more.error())) {
                     state_value.abort();
                 }
                 co_return tl::unexpected(more.error());

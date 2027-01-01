@@ -3,6 +3,7 @@
 
 #include <gtest/gtest.h>
 
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/http_client.h"
 #include "ruvia/router.h"
@@ -14,6 +15,11 @@
 TEST(Ruvia, http_client_operations_end_one_wait_or_abort_their_stream_over_http1_and_http2) {
     ruvia::test::standalone_server_runner server([](ruvia::router& routes) {
         ruvia::test::client_operations::register_routes(routes);
+        routes.routes([](ruvia::routes& r) {
+            r.connect("half-closed.test:443", [](ruvia::upgraded_context&, ruvia::http_tunnel& tunnel) -> ruvia::task<void> {
+                ruvia::http_client_test::check_client(co_await tunnel.finish());
+            });
+        });
     });
     const std::string url = ruvia::http_client_test::make_url(server.endpoint().port());
     std::vector<ruvia::http_client_versions> protocols({ruvia::http_client_versions{.http2_ = false}});
@@ -27,6 +33,15 @@ TEST(Ruvia, http_client_operations_end_one_wait_or_abort_their_stream_over_http1
                 loop, {.base_url_ = url, .versions_ = versions},
                 [](ruvia::http_client& owner, const ruvia::worker_ref& worker) -> ruvia::task<void> {
                 co_await ruvia::test::client_operations::exercise(owner.executor(), worker);
+                auto opened = ruvia::http_client_test::unwrap_client(co_await owner.executor().connect("half-closed.test:443").open({.idle_timeout_ = ruvia::test::client_operations::interruption}));
+                auto* tunnel = opened.tunnel();
+                EXPECT_NE(tunnel, nullptr);
+                if (tunnel != nullptr) {
+                    EXPECT_FALSE(ruvia::http_client_test::unwrap_client(co_await tunnel->stream().read()));
+                    EXPECT_TRUE(tunnel->stream().connected());
+                    (void)co_await ruvia::sleep_for(worker, ruvia::test::client_operations::server_stall);
+                    EXPECT_TRUE(tunnel->stream().aborted());
+                }
             });
         });
         server.finish();

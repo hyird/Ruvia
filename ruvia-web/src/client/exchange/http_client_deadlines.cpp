@@ -92,6 +92,11 @@ void client_exchange_deadline_tracker::on_final_head(bool accepted_tunnel, bool 
 }
 
 void client_exchange_deadline_tracker::on_receive_complete() noexcept {
+    // A tunnel FIN ends only the peer's direction. The remaining send lane
+    // still renews (and is bounded by) the shared idle deadline.
+    if (phase_ == client_exchange_deadline_phase::ordinary_tunnel) {
+        return;
+    }
     receive_complete_ = true;
     read_deadline_.reset();
 }

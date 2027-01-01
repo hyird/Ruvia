@@ -755,6 +755,38 @@ TEST(NewSqlCapabilities, LiveSessionInvalidatesCommittedButNotRejectedWrites) {
 }
 #endif
 
+TEST(NewSqlCapabilities, LiveTransactionRevokesColdOperationsOnCommitAndRollback) {
+    bool exercised = false;
+    for (const auto driver : test::database_drivers) {
+        const auto config = test::live_db_config(driver == db_driver::postgresql ? "QUERY_PG_PORT" : "QUERY_MARIA_PORT", driver, 1);
+        if (!config) {
+            continue;
+        }
+        exercised = true;
+        test::run_db_client(*config, {.queue_capacity_ = 8}, [](db_client& ready) -> task<void> {
+            const auto db = ready.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+            std::optional<task<db_rows>> query;
+            std::optional<task<void>> finish;
+            co_await db.in_transaction([&query](db_transaction& tx) -> task<void> {
+                query.emplace(tx.query("SELECT 1"));
+                co_return;
+            });
+            EXPECT_THROW((void)co_await std::move(query.value()), std::logic_error);
+            const auto fail = [&finish](db_transaction& tx) -> task<void> {
+                finish.emplace(tx.commit());
+                throw std::domain_error("transaction callback failed");
+            };
+            EXPECT_THROW(co_await db.in_transaction(fail), std::domain_error);
+            EXPECT_THROW(co_await std::move(finish.value()), std::logic_error);
+            const auto rows = co_await db.query("SELECT 42");
+            EXPECT_EQ(rows.front().at(0).as<std::int32_t>(), 42);
+        });
+    }
+    if (!exercised) {
+        GTEST_SKIP() << "Set QUERY_PG_PORT or QUERY_MARIA_PORT to run live transaction tests";
+    }
+}
+
 TEST(NewSqlCapabilities, LiveSessionTimeoutCoversIdleTimeAndPreventsLateWrites) {
     bool exercised = false;
     for (const auto driver : test::database_drivers) {

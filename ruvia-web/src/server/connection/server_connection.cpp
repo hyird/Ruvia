@@ -62,7 +62,9 @@ public:
         return lane_.aborted();
     }
     void abort() noexcept {
-        lane_.mark_aborted();
+        if (!lane_.mark_aborted()) {
+            return;
+        }
         if (lifecycle_ != nullptr) {
             lifecycle_->set_reason(connection_close_reason::aborted);
         }
@@ -99,8 +101,9 @@ private:
         if (lane_.receive_ended()) {
             co_return std::nullopt;
         }
-        read_buffer_.clear();
-        if (!(co_await transport_.read_more(read_buffer_, duplex_byte_lane::make_read_check(interrupt), lane_.read_cancellation_slot(), &read_reservation_))) {
+        // A cancellation can be observed after the socket committed bytes.
+        // Consume only on delivery; the view survives until the next prepare.
+        if (read_buffer_.empty() && !(co_await transport_.read_more(read_buffer_, duplex_byte_lane::make_read_check(interrupt), lane_.read_cancellation_slot(), &read_reservation_))) {
             lane_.mark_receive_ended();
             if (lifecycle_ != nullptr) {
                 lifecycle_->set_reason(connection_close_reason::peer_eof);
@@ -108,7 +111,9 @@ private:
             co_return std::nullopt;
         }
         entry_.touch();
-        co_return read_buffer_.bytes();
+        const auto chunk = read_buffer_.bytes();
+        read_buffer_.consume(chunk.size());
+        co_return chunk;
     }
 
     [[nodiscard]] task<void> write_chunk(outbound_bytes bytes, operation_options operation) {

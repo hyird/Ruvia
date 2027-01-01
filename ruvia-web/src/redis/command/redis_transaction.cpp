@@ -97,6 +97,8 @@ public:
         if (connection_tainted_) {
             throw redis_error(backend_error_code::io_error, "watched transaction connection was tainted by an earlier failure");
         }
+        // Previously prepared commands must not run once this attempt leaves WATCH.
+        scope_.seal();
         const auto queued_count = commands.size();
         redis_pool::transaction_reply reply{};
         connection_tainted_ = true;
@@ -120,11 +122,6 @@ public:
         if (reply.value_.is_error()) {
             throw redis_error(backend_error_code::command_failed, reply.value_.error());
         }
-        if (!reply.value_.is_array()) {
-            connection_tainted_ = true;
-            connection_.close();
-            throw redis_error(backend_error_code::protocol_error, "unexpected redis transaction EXEC reply");
-        }
         outcome_ = watched_tx_outcome::committed;
         co_return std::move(reply.value_).take_array();
     }
@@ -134,6 +131,7 @@ public:
         if (connection_tainted_) {
             throw redis_error(backend_error_code::io_error, "watched transaction connection was tainted by an earlier failure");
         }
+        scope_.seal();
         connection_tainted_ = true;
         try {
             slots_.throw_if_aborted(slot_);
@@ -225,13 +223,20 @@ task<redis_pool::transaction_reply> redis_pool::execute_transaction(std::size_t 
         }
         slots_.throw_if_aborted(slot);
         if (index > count) {
+            if (!reply->is_error() && !reply->is_null() && (!reply->is_array() || reply->array().size() != count)) {
+                throw redis_error(backend_error_code::protocol_error, "unexpected redis transaction EXEC reply");
+            }
             if (first_error) {
                 co_return std::move(*first_error);
             }
             co_return transaction_reply{index, std::move(*reply)};
         }
-        if (!first_error && reply->is_error()) {
-            first_error.emplace(transaction_reply{index, std::move(*reply)});
+        if (reply->is_error()) {
+            if (!first_error) {
+                first_error.emplace(transaction_reply{index, std::move(*reply)});
+            }
+        } else if (!reply->is_string() || !http_ascii_equals_ignore_case(reply->string(), "QUEUED")) {
+            throw redis_error(backend_error_code::protocol_error, "unexpected redis transaction queue reply");
         }
     }
 }
@@ -359,9 +364,6 @@ task<bool> redis_pool::execute_watched_transaction(
                             outcome = watched_tx_outcome::aborted_conflict;
                         } else if (reply.value_.is_error()) {
                             throw redis_error(backend_error_code::command_failed, reply.value_.error());
-                        } else if (!reply.value_.is_array()) {
-                            connection_tainted = true;
-                            throw redis_error(backend_error_code::protocol_error, "unexpected redis transaction EXEC reply");
                         } else {
                             const auto exec_items = reply.value_.array();
                             for (std::size_t idx = 0; idx < exec_items.size(); ++idx) {

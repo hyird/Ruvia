@@ -674,15 +674,15 @@ task<std::vector<redis_value>> redis_pool::execute_pipeline(redis_batch_wire com
             co_return result;
         }
         reply = co_await execute_transaction(slot, commands, deadline_value);
+        if (reply.value_.is_null()) {
+            throw redis_error(backend_error_code::protocol_error, "unexpected redis transaction conflict without WATCH");
+        }
     } catch (...) {
         cancellation.finish();
         connection.close();
         throw;
     }
     throw_if_redis_transaction_reply_error(reply.value_, reply.index_);
-    if (!reply.value_.is_array()) {
-        throw redis_error(backend_error_code::command_failed, "unexpected redis transaction reply");
-    }
     co_return std::move(reply.value_).take_array();
 }
 

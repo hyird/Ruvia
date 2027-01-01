@@ -562,6 +562,28 @@ TEST(Ruvia, redis_eval_wrong_type_and_direct_pair_decoding_against_live_redis) {
     });
 }
 
+TEST(Ruvia, redis_watched_cold_commands_cannot_write_after_exec_or_discard) {
+    using namespace ruvia;
+    with_live_redis_commands([](redis_client& connected) -> task<void> {
+        const auto redis = connected.executor();
+        const auto key = test::isolated_name("ruvia:watch:cold");
+        const auto committed = co_await redis.in_watched_transaction(key, [&key](redis_watch_session& tx) -> task<void> {
+            auto late = tx.set(key, "late");
+            tx.queue().set(key, "committed");
+            EXPECT_TRUE((co_await tx.exec()).has_value());
+            EXPECT_THROW((void)co_await std::move(late), std::logic_error);
+        });
+        EXPECT_TRUE(committed);
+        const auto discarded = co_await redis.in_watched_transaction(key, [&key](redis_watch_session& tx) -> task<void> {
+            auto late = tx.command<std::int64_t>("DEL", key);
+            co_await tx.discard();
+            EXPECT_THROW((void)co_await std::move(late), std::logic_error);
+        });
+        EXPECT_FALSE(discarded);
+        EXPECT_EQ(co_await redis.get_del(key), "committed");
+    });
+}
+
 TEST(Ruvia, redis_transaction_nested_replies_queue_drain_and_watch_reuse_against_live_redis) {
     using namespace std::string_view_literals;
     with_live_redis_commands([](ruvia::redis_client& connected, ruvia::redis_client& connected_peer) -> ruvia::task<void> {

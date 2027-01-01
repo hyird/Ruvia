@@ -1519,6 +1519,34 @@ TEST(Ruvia, http3_goaway_cannot_exclude_a_final_response_even_after_stream_retir
     }
 }
 
+TEST(Ruvia, http3_duplicate_shutdown_does_not_reclassify_a_cancelled_request) {
+    using code = ruvia::http3_error_code;
+    constexpr auto accepted = ruvia::http3_transport_status::accepted;
+    for (const bool reset_first : {true, false}) {
+        http3_peers peers;
+        http3_event_log server, client;
+        ASSERT_TRUE(peers.send_request(0, get_request_head, false, server));
+        auto& connection = peers.client_;
+        for (const bool reset : {reset_first, !reset_first}) {
+            const auto shutdown = [&](code error) {
+                return reset ? connection.shutdown_stream_read(0, error) : connection.shutdown_stream_write(0, error);
+            };
+            ASSERT_EQ(shutdown(code::request_cancelled), accepted);
+            ASSERT_EQ(shutdown(code::request_cancelled), accepted);
+            ASSERT_EQ(shutdown(code::request_rejected), accepted);
+            client.clear();
+            drain_events(connection, client);
+            ASSERT_EQ(client.sequence_, "T");
+            EXPECT_EQ(client.transport_actions_.front().action(), reset ? ruvia::http3_transport_action::reset_stream : ruvia::http3_transport_action::stop_sending);
+            EXPECT_EQ(client.transport_actions_.front().received_error(), code::request_cancelled);
+        }
+        ASSERT_EQ(connection.close_stream(0, code::request_rejected, code::request_cancelled), accepted);
+        client.clear();
+        drain_events(connection, client);
+        EXPECT_EQ(client.sequence_, "C");
+    }
+}
+
 TEST(Ruvia, http3_request_rejected_retryability_depends_on_response_head) {
     {
         http3_peers peers;

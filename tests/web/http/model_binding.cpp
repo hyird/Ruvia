@@ -12,6 +12,7 @@
 
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_error.h"
+#include "ruvia/json_builder.h"
 #include "ruvia/middleware.h"
 #include "ruvia/router.h"
 #include "ruvia/routes.h"
@@ -339,6 +340,24 @@ TEST(Ruvia, model_binding_json_patch_compressed_strict_media_types_and_grouped_r
     expect_err(app.dispatch(pi.body(R"({"title":"你"})", mp)), status::unprocessable_content, "validation_failed");
     expect_err(app.dispatch(pis.json(R"({"title":"ok","extra":1})")), status::unprocessable_content, "unknown_field");
     EXPECT_EQ(app.dispatch(pis.json("{not-json")).status(), status::bad_request);
+}
+
+TEST(Ruvia, mutable_json_promotes_descendants_and_rejects_ownership_cycles) {
+    auto root = ruvia::mutable_json::object();
+    root.set("items", ruvia::mutable_json::array().push_back(ruvia::mutable_json::object().set("id", 42)));
+    auto& items = root.as_object().at("items");
+    auto& child = items.as_array().at(0);
+    EXPECT_THROW(child = std::move(root), std::invalid_argument);
+    EXPECT_THROW(items.push_back(std::move(root)), std::invalid_argument);
+    EXPECT_THROW(items.push_back(std::move(items)), std::invalid_argument);
+    EXPECT_THROW(root.set("self", std::move(root)), std::invalid_argument);
+    EXPECT_THROW(child.set("parent", std::move(root)), std::invalid_argument);
+    EXPECT_EQ(root.to_json_string(), R"({"items":[{"id":42}]})");
+
+    root = std::move(child);
+    EXPECT_EQ(root.to_json_string(), R"({"id":42})");
+    root = std::move(root.as_object().at("id"));
+    EXPECT_EQ(root.to_json_string(), "42");
 }
 
 TEST(Ruvia, model_binding_dynamic_json_arrays_strict_sources_and_conditional_readers) {

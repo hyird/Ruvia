@@ -13,6 +13,7 @@
 #include <asio.hpp>
 #include <gtest/gtest.h>
 
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
 #include "ruvia/http_connect_udp.h"
@@ -64,26 +65,27 @@ public:
         sync([&] {
             return t.write("raw");
         });
-        auto cap_res = co_await stream->read();
-        if (cap_res) {
-            ret.capsule_ = std::move(*cap_res);
-        }
+        ret.capsule_ = ruvia::http_client_test::unwrap_client(co_await stream->read());
+        auto late = stream->write(42, "late");
         auto r = stream->read();
         auto w = stream->write(42, "unstarted");
         auto f = stream->finish();
-        (void)co_await stream->finish();
-        stream.reset();
+        ruvia::http_client_test::check_client(co_await stream->finish());
         const auto async_chk = [&](auto op) -> ruvia::task<void> {
             try {
-                (void)(co_await std::move(op));
+                ruvia::http_client_test::check_client(co_await std::move(op));
             } catch (const std::logic_error&) {
                 ++exp;
             }
         };
+        co_await async_chk(std::move(late));
+        const auto second = ruvia::http_client_test::unwrap_client(co_await stream->read());
+        EXPECT_TRUE(second && second->type() == 42 && second->text() == std::string(1024, 's'));
+        stream.reset();
         co_await async_chk(std::move(r));
         co_await async_chk(std::move(w));
         co_await async_chk(std::move(f));
-        ret.cold_expired_ = exp == 3 && rej == 5;
+        ret.cold_expired_ = exp == 4 && rej == 5;
     }
     ruvia::task<void> retain_datagram(ruvia::upgraded_context& c, ruvia::http_tunnel& raw) {
         auto t = raw.udp();

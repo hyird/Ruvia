@@ -303,10 +303,10 @@ public:
     const websocket_protocol& protocol() const&& = delete;
 
     void require_current_worker() const noexcept;
-    [[nodiscard]] task<tl::expected<void, std::error_code>> attach_session_close(task<tl::expected<void, std::error_code>> operation) {
+    [[nodiscard]] task<tl::expected<void, std::error_code>> attach_session_close(task<tl::expected<void, std::error_code>>&& operation) {
         return close_operations_.attach(std::move(operation));
     }
-    [[nodiscard]] task<void> attach_session_join(task<void> operation) {
+    [[nodiscard]] task<void> attach_session_join(task<void>&& operation) {
         return join_operations_.attach(std::move(operation));
     }
     // Seals a borrowed facade, stops the liveness timer, aborts the transport

@@ -400,7 +400,7 @@ int http3_connection::impl::stream_close_callback(nghttp3_conn*, std::uint32_t f
     const auto rx = static_cast<http3_error_code>(receive_error);
     const auto rejection = stream ? stream->rejection_error() : std::nullopt;
     const bool notify = !(stream && stream->unprocessed()) && (has_rx || has_tx || rejection);
-    const bool rejected = has_rx && self.peer_rejected_request(stream, rx);
+    const bool rejected = has_rx && self.peer_rejected_request(stream, rx) && !stream->message_.read_aborted();
     const auto source = stream && stream->abort_source_ ? *stream->abort_source_ : (has_rx ? http_stream_close_source::peer : http_stream_close_source::local);
     self.retire_stream(stream_id);
     if (!notify) {
@@ -433,6 +433,12 @@ http3_transport_status http3_connection::impl::shutdown_stream(std::int64_t stre
     const stream_halves halves{.read_ = action == http3_transport_action::reset_stream, .write_ = action == http3_transport_action::stop_sending};
     auto* stream = stream_for_shutdown(stream_id);
     if (stream) {
+        // RESET_STREAM and STOP_SENDING terminate independent halves. A
+        // duplicate must not cancel QPACK again or reclassify a cancellation
+        // as a retryable rejection (RFC 9000 §§3.2–3.5, RFC 9114 §4.1.1).
+        if (halves.read_ ? stream->message_.read_aborted() : stream->write_aborted()) {
+            return http3_transport_status::accepted;
+        }
         progress_.mark_stream(static_cast<http_stream_id>(stream_id));
         if (peer_error) {
             if (!accept_peer_abort(stream_id, stream)) {

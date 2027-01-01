@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
 #include <asio/cancellation_signal.hpp>
@@ -15,6 +16,7 @@
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
 #include "transport/duplex_byte_transport.h"
+#include "transport/tcp/transport_stream_end.h"
 
 // Shared single-reader / single-writer full-duplex operation lane controller
 // for server connections, HTTP tunnels, capsule adapters, and WebSockets.
@@ -60,11 +62,11 @@ public:
     capability_scope& scope() && = delete;
 
     template <typename value_type>
-    [[nodiscard]] task<value_type> attach(task<value_type> operation) & RUVIA_LIFETIMEBOUND {
+    [[nodiscard]] task<value_type> attach(task<value_type>&& operation) & RUVIA_LIFETIMEBOUND {
         return operations_.attach(std::move(operation));
     }
     template <typename value_type>
-    task<value_type> attach(task<value_type>) && = delete;
+    task<value_type> attach(task<value_type>&&) && = delete;
 
     [[nodiscard]] bool read_active() const noexcept {
         return read_active_;
@@ -108,8 +110,8 @@ public:
     [[nodiscard]] bool aborted() const noexcept {
         return aborted_;
     }
-    void mark_aborted() noexcept {
-        aborted_ = true;
+    [[nodiscard]] bool mark_aborted() noexcept {
+        return !std::exchange(aborted_, true);
     }
 
     [[nodiscard]] asio::cancellation_slot read_cancellation_slot() noexcept {
@@ -122,12 +124,14 @@ public:
     // Read timeouts and stop tokens emit only on the read cancellation slot,
     // preserving unread buffered bytes and leaving the session reusable.
     [[nodiscard]] operation_abort_guard arm_read_interrupt(const operation_options& options, const char* operation_name RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND {
+        require_live(operation_name);
         return operation_abort_guard(worker_, options, function_ref<void() noexcept>::from_member<&duplex_byte_lane::cancel_pending_read>(*this), operation_name);
     }
 
     // Output timeouts and stop tokens invoke `abort_target`, since partial
     // wire output cannot be withdrawn.
     [[nodiscard]] operation_abort_guard arm_write_interrupt(const operation_options& options, function_ref<void() noexcept> abort_target, const char* operation_name RUVIA_LIFETIMEBOUND) & RUVIA_LIFETIMEBOUND {
+        require_live(operation_name);
         return operation_abort_guard(worker_, options, abort_target, operation_name);
     }
 
@@ -150,6 +154,13 @@ public:
     }
 
 private:
+    // Buffered reads and empty writes need not touch the closed socket.
+    void require_live(const char* operation_name) const {
+        if (aborted_) {
+            throw inbound_transport_error(std::make_error_code(std::errc::operation_canceled), operation_name);
+        }
+    }
+
     static void throw_if_interrupted_thunk(void* raw) {
         static_cast<operation_abort_guard*>(raw)->throw_if_interrupted();
     }
