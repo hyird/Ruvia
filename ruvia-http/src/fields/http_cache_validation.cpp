@@ -586,25 +586,22 @@ std::optional<std::uint64_t> parse_http_age(std::string_view field_value) noexce
 }
 
 std::uint64_t compute_http_cache_age(const http_header_range_view& response_headers, std::time_t request_time, std::time_t response_time, std::time_t now) noexcept {
-    std::optional<detail::parsed_http_date> date;
-    std::optional<std::uint64_t> age_value;
-    bool age_seen = false;
+    http_cache_age_input input{.request_time_ = request_time, .response_time_ = response_time, .now_ = now};
     for (const auto field : response_headers) {
-        if (!date && http_ascii_equals_ignore_case(field.name(), "Date")) {
-            date = detail::parse_http_date_fields(field.value(), response_time, detail::http_date_case::ascii_insensitive);
-        } else if (!age_seen && http_ascii_equals_ignore_case(field.name(), "Age")) {
-            age_seen = true;
-            age_value = parse_http_age(field.value());
+        if (!input.date_value_ && http_ascii_equals_ignore_case(field.name(), "Date")) {
+            if (const auto date = detail::parse_http_date_fields(field.value(), response_time, detail::http_date_case::ascii_insensitive)) {
+                // Only apparent_age sees :60 as one second before its normalized midnight.
+                input.date_value_ = date->seconds_ - date->leap_second_;
+            }
+        } else if (!input.age_value_ && http_ascii_equals_ignore_case(field.name(), "Age")) {
+            // An invalid first Age counts as zero; later lines cannot replace it.
+            input.age_value_ = parse_http_age(field.value()).value_or(0);
+        }
+        if (input.date_value_ && input.age_value_) {
+            break;
         }
     }
-    if (date && date->leap_second_ && response_time >= date->seconds_) {
-        // An explicit :60 is one second before its normalized time_t.
-        // Apply that second only to the age inferred from Date (RFC 9111 §4.2.3).
-        const auto date_age = compute_http_cache_age(date->seconds_, std::nullopt, response_time, response_time, now);
-        const auto corrected_age = compute_http_cache_age(std::nullopt, age_value, request_time, response_time, now);
-        return (std::max)(saturating_add(date_age, std::uint64_t{1}), corrected_age);
-    }
-    return compute_http_cache_age(date ? std::optional(date->seconds_) : std::nullopt, age_value, request_time, response_time, now);
+    return compute_http_cache_age(input);
 }
 
 bool is_http_304_forbidden_header(std::string_view field_name) noexcept {
