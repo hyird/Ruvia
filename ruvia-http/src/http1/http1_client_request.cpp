@@ -172,24 +172,6 @@ void write_joined_cookie(detail::http_raw_wire_sink& sink, std::span<const http_
     return sink.position();
 }
 
-[[nodiscard]] bool is_valid_http1_close_policy(http1_close_policy policy) noexcept {
-    switch (policy) {
-        case http1_close_policy::allow_reuse:
-        case http1_close_policy::close_after_response:
-            return true;
-    }
-    return false;
-}
-
-[[nodiscard]] bool is_valid_http_client_request_expectation(http_client_request_expectation expectation) noexcept {
-    switch (expectation) {
-        case http_client_request_expectation::none:
-        case http_client_request_expectation::continue_:
-            return true;
-    }
-    return false;
-}
-
 [[nodiscard]] std::string own_offered_upgrade_protocols(std::span<const http_header_view> headers, const detail::http1_client_request_field_facts& facts) {
     if (facts.upgrade_field_count_ == 0) {
         return {};
@@ -214,34 +196,17 @@ void write_joined_cookie(detail::http_raw_wire_sink& sink, std::span<const http_
 // Every request line, CONNECT included, rejects these wire policies first.
 // CONNECT is always authority-form (RFC 9112 section 3.2.3).
 [[nodiscard]] std::optional<http1_client_request_prepare_error> validate_wire_policy(http1_client_request_wire_policy policy, http_client_request_expectation expectation, bool connect) noexcept {
-    if (!is_valid_http1_close_policy(policy.close_policy_)) {
+    if (policy.close_policy_ != http1_close_policy::allow_reuse && policy.close_policy_ != http1_close_policy::close_after_response) {
         return http1_client_request_prepare_error::invalid_close_policy;
     }
-    if (!is_valid_http_client_request_expectation(expectation)) {
+    if (expectation != http_client_request_expectation::none && expectation != http_client_request_expectation::continue_) {
         return http1_client_request_prepare_error::invalid_expectation;
     }
     if (!detail::is_valid_http_request_target_policy(policy.request_target_policy_)) {
         return http1_client_request_prepare_error::invalid_target;
     }
-    switch (policy.target_form_) {
-        case http1_request_target_form::origin:
-            return std::nullopt;
-        case http1_request_target_form::absolute:
-            if (!connect) {
-                return std::nullopt;
-            }
-            break;
-    }
-    return http1_client_request_prepare_error::invalid_target_form;
-}
-
-[[nodiscard]] std::optional<http1_client_request_prepare_error> validate_non_connect_request_line(std::string_view method, std::string_view target, http_known_method& known_method, http_request_target_policy target_policy = http_request_target_policy::strict_rfc3986) noexcept {
-    if (!is_valid_http_method_token(method)) {
-        return http1_client_request_prepare_error::invalid_method;
-    }
-    known_method = classify_http_method(method);
-    if (!detail::is_valid_origin_or_asterisk_form_target(known_method, target, target_policy)) {
-        return http1_client_request_prepare_error::invalid_target;
+    if (policy.target_form_ != http1_request_target_form::origin && (connect || policy.target_form_ != http1_request_target_form::absolute)) {
+        return http1_client_request_prepare_error::invalid_target_form;
     }
     return std::nullopt;
 }
@@ -475,8 +440,11 @@ struct measured_request_head final {
     return detail::http1_client_request_prepare_result_access::prepared(head, measured.content_, measured.expect_continue_, measured.header_facts_.fields_.seen(detail::http_field_kind::etag), std::move(exchange_state));
 }
 
-[[nodiscard]] http1_client_request_prepare_result prepare_request(const http_origin_view& origin, std::string_view method, http_known_method known_method, std::string_view target, std::span<const http_header_view> headers, const http_request_content_plan& requested_content, http_client_request_expectation expectation, http_request_field_source field_source, const detail::http1_client_head_output& destination, http1_client_request_wire_policy policy, bool connect_udp = false) {
-    const auto measured = plan_and_measure_request_head(origin, method, known_method, target, headers, requested_content, expectation, field_source, policy, connect_udp);
+[[nodiscard]] http1_client_request_prepare_result prepare_request(const http_origin_view& origin, const http_request_head_view& request, http_known_method known_method, const detail::http1_client_head_output& destination, http1_client_request_wire_policy policy) {
+    const auto method = request.method_.view();
+    const auto target = known_method == http_known_method::connect ? std::string_view{} : request.target_.view();
+    const auto headers = static_cast<std::span<const http_header_view>>(request.headers_);
+    const auto measured = plan_and_measure_request_head(origin, method, known_method, target, headers, request.content_, request.expectation_, request.field_source_, policy, request.protocol_.has_value());
     if (!measured) {
         return detail::http1_client_request_prepare_result_access::failure(measured.error());
     }
@@ -501,25 +469,7 @@ struct measured_request_head final {
     if (tunnel_origin.port() == 0) {
         return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::invalid_connect_authority);
     }
-    return prepare_request(tunnel_origin, "CONNECT", http_known_method::connect, {}, static_cast<std::span<const http_header_view>>(request.headers_), http_request_content_plan::none(), request.expectation_, request.field_source_, head_buffer, policy);
-}
-
-// RFC 9298 section 3.2: GET with Connection: Upgrade and Upgrade: connect-udp.
-// The writer owns both fields and Host.
-[[nodiscard]] http1_client_request_prepare_result prepare_connect_udp_request(const http_origin_view& origin, const http_request_head_view& request, const detail::http1_client_head_output& head_buffer, http1_client_request_wire_policy policy) {
-    // RFC 9298 §§3.2-3.3: CONNECT-UDP requires an Upgrade handshake. A
-    // closing exchange cannot accept the required 101 response.
-    if (policy.close_policy_ == http1_close_policy::close_after_response) {
-        return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::invalid_close_policy);
-    }
-    if (request.content_.without_content() == nullptr) {
-        return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::content_forbidden_for_method);
-    }
-    http_known_method known_method = http_known_method::unknown;
-    if (const auto error = validate_non_connect_request_line("GET", request.target_, known_method, policy.request_target_policy_)) {
-        return detail::http1_client_request_prepare_result_access::failure(*error);
-    }
-    return prepare_request(origin, "GET", known_method, request.target_, static_cast<std::span<const http_header_view>>(request.headers_), http_request_content_plan::none(), request.expectation_, request.field_source_, head_buffer, policy, true);
+    return prepare_request(tunnel_origin, request, http_known_method::connect, head_buffer, policy);
 }
 
 }  // namespace
@@ -581,28 +531,29 @@ http1_client_request_prepare_result detail::encode_http1_client_request(const ht
     if (const auto error = validate_wire_policy(policy, request.expectation_, kind == http_request_head_kind::connect)) {
         return detail::http1_client_request_prepare_result_access::failure(*error);
     }
-    if (!kind.has_value()) {
-        return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::unsupported_protocol);
+    if (kind == http_request_head_kind::connect) {
+        return prepare_connect_request(request, head_buffer, policy);
     }
-    switch (*kind) {
-        case http_request_head_kind::regular: {
-            http_known_method known_method = http_known_method::unknown;
-            if (const auto error = validate_non_connect_request_line(request.method_, request.target_, known_method, policy.request_target_policy_)) {
-                return detail::http1_client_request_prepare_result_access::failure(*error);
-            }
-            return prepare_request(origin, request.method_, known_method, request.target_, static_cast<std::span<const http_header_view>>(request.headers_), request.content_, request.expectation_, request.field_source_, head_buffer, policy);
+    if (kind == http_request_head_kind::protocol_upgrade && http_ascii_equals_ignore_case(*request.protocol_, "connect-udp")) {
+        // CONNECT-UDP requires a GET Upgrade handshake; a closing exchange
+        // cannot accept the required 101 response (RFC 9298 §§3.2-3.3).
+        if (policy.close_policy_ == http1_close_policy::close_after_response) {
+            return http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::invalid_close_policy);
         }
-        case http_request_head_kind::connect:
-            return prepare_connect_request(request, head_buffer, policy);
-        case http_request_head_kind::protocol_upgrade:
-            if (http_ascii_equals_ignore_case(*request.protocol_, "connect-udp")) {
-                return prepare_connect_udp_request(origin, request, head_buffer, policy);
-            }
-            break;
-        case http_request_head_kind::extended_connect:
-            break;
+        if (request.content_.without_content() == nullptr) {
+            return http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::content_forbidden_for_method);
+        }
+    } else if (kind != http_request_head_kind::regular) {
+        return http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::unsupported_protocol);
     }
-    return detail::http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::unsupported_protocol);
+    if (!is_valid_http_method_token(request.method_)) {
+        return http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::invalid_method);
+    }
+    const auto method = classify_http_method(request.method_);
+    if (!is_valid_origin_or_asterisk_form_target(method, request.target_, policy.request_target_policy_)) {
+        return http1_client_request_prepare_result_access::failure(http1_client_request_prepare_error::invalid_target);
+    }
+    return prepare_request(origin, request, method, head_buffer, policy);
 }
 
 }  // namespace ruvia

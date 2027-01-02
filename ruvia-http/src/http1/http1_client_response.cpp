@@ -115,15 +115,15 @@ struct http1_client_parsed_response_head final {
 };
 
 using http1_client_status_line_parse_result_type = tl::expected<http1_client_parsed_status_line, http1_client_response_parse_error>;
-using http1_client_response_planning_result_type = tl::expected<http1_client_response_plan, http1_client_response_parse_error>;
 
 // Parse a status line, excluding its CRLF.
 [[nodiscard]] http1_client_status_line_parse_result_type parse_http1_client_status_line(std::string_view status_line) noexcept;
 
-// Decide the response plan a parsed head implies for this request.
-[[nodiscard]] http1_client_response_planning_result_type plan_http1_client_response(const http1_client_exchange_state& exchange_state, const http1_client_parsed_response_head& response, http1_client_request_content_phase request_content_phase);
-
 }  // namespace
+
+struct http1_client_response_plan_access final {
+    [[nodiscard]] static tl::expected<http1_client_response_plan, http1_client_response_parse_error> make(const http1_client_exchange_state& exchange_state, const http1_client_parsed_response_head& response, http1_client_request_content_phase request_content_phase);
+};
 }  // namespace ruvia::detail
 
 namespace ruvia {
@@ -267,11 +267,10 @@ http1_client_response_parse_result http1_client_response_parser::parse(std::stri
         return fail(*error);
     }
 
-    auto planning = detail::plan_http1_client_response(exchange_state_, parsed_value, request_content_phase_);
-    if (!planning) {
-        return fail(planning.error());
+    auto plan = detail::http1_client_response_plan_access::make(exchange_state_, parsed_value, request_content_phase_);
+    if (!plan) {
+        return fail(plan.error());
     }
-    auto plan = std::move(*planning);
 
     // Allocate the owning head only after framing succeeds. An allocation
     // failure must not advance the exchange, even for an interim response.
@@ -279,7 +278,7 @@ http1_client_response_parse_result http1_client_response_parser::parse(std::stri
     detail::http_client_response_head_access::content_length(head, parsed_value.content_length_.value());
     parsed_value.copy_fields(field_section, detail::http_client_response_head_access::headers(head));
 
-    if (!plan.informational() || plan.close_policy() == http1_close_policy::close_after_response) {
+    if (!plan->informational() || plan->close_policy() == http1_close_policy::close_after_response) {
         state_ = codec_state::finished;
     } else {
         // RFC 9112 §9.3: receipt of any HTTP/1.0 response without keep-alive
@@ -291,7 +290,7 @@ http1_client_response_parse_result http1_client_response_parser::parse(std::stri
             request_content_phase_ = receive_continue(request_content_phase_);
         }
     }
-    return detail::http1_client_response_parse_result_access::parsed(std::move(head), std::move(plan), header_bytes);
+    return detail::http1_client_response_parse_result_access::parsed(std::move(head), std::move(*plan), header_bytes);
 }
 
 void http1_client_response_parser::release_request_content() noexcept {
@@ -555,17 +554,7 @@ namespace {
     return std::nullopt;
 }
 
-[[nodiscard]] http1_close_policy response_persistence(const http1_client_parsed_response_head& response) noexcept {
-    if (response.requires_close()) {
-        return http1_close_policy::close_after_response;
-    }
-    if (response.protocol_version_ == http_protocol_version::http11 || response.connection_options_.keep_alive()) {
-        return http1_close_policy::allow_reuse;
-    }
-    return http1_close_policy::close_after_response;
-}
-
-[[nodiscard]] http1_close_policy final_response_persistence(const http1_client_exchange_state& exchange_state, http1_close_policy peer_policy, http1_client_request_content_phase request_content_phase) noexcept {
+[[nodiscard]] http1_close_policy final_response_persistence(const http1_client_exchange_state& exchange_state, http1_client_request_content_phase request_content_phase) noexcept {
     // A final response while Expect still gates the content cancels content
     // whose framing the request head already committed. The server may keep
     // reading it (RFC 9110 section 10.1.1), so the next request on this
@@ -581,73 +570,14 @@ namespace {
     }) == http_field_list_parse_status::rejected) {
         return http1_close_policy::close_after_response;
     }
-    return peer_policy;
+    return http1_close_policy::allow_reuse;
 }
 
-}  // namespace
-
-struct http1_client_response_plan_access final {
-    using request_content_signal_type = std::optional<http_client_request_content_signal>;
-
-    [[nodiscard]] static http1_client_response_plan informational(http1_close_policy close_policy, request_content_signal_type request_content_signal) noexcept {
-        return http1_client_response_plan(http1_client_response_plan::informational_type{}, close_policy, request_content_signal);
+[[nodiscard]] tl::expected<http1_message_framing, http1_client_response_parse_error> response_framing(const http1_client_parsed_response_head& response) {
+    if (response.content_semantics_ == http_response_content_semantics::without_content) {
+        return http1_message_framing::no_content();
     }
-
-    [[nodiscard]] static http1_client_response_plan framed(http1_message_framing framing, http1_close_policy close_policy, request_content_signal_type request_content_signal, bool discards_content) noexcept {
-        return http1_client_response_plan(framing, close_policy, request_content_signal, discards_content);
-    }
-
-    [[nodiscard]] static http1_client_response_plan connect_tunnel() noexcept {
-        return http1_client_response_plan(http1_client_response_plan::connect_tunnel_type{}, http1_close_policy::close_after_response, std::nullopt);
-    }
-
-    [[nodiscard]] static http1_client_response_plan protocol_upgrade() noexcept {
-        return http1_client_response_plan(http1_client_response_plan::protocol_upgrade_type{}, http1_close_policy::close_after_response, std::nullopt);
-    }
-};
-
-namespace {
-
-http1_client_response_planning_result_type plan_http1_client_response(const http1_client_exchange_state& exchange_state, const http1_client_parsed_response_head& response, http1_client_request_content_phase request_content_phase) {
-    const auto content_semantics = response.content_semantics_;
-
-    if (content_semantics == http_response_content_semantics::protocol_switch) {
-        if (response.protocol_version_ != http_protocol_version::http11 || !request_allows_protocol_switch(exchange_state, response, request_content_phase)) {
-            return tl::unexpected(http1_client_response_parse_error::invalid_protocol_switch);
-        }
-        return http1_client_response_plan_access::protocol_upgrade();
-    }
-    if (content_semantics == http_response_content_semantics::informational) {
-        // RFC 9112 §9.6: a close sent in the request takes effect after the
-        // final response, but a received close takes effect after this message.
-        const bool close = response.requires_close();
-        return http1_client_response_plan_access::informational(close ? http1_close_policy::close_after_response : http1_close_policy::allow_reuse, resolve_request_content_signal(request_content_phase, response.status_code_, close));
-    }
-    if (content_semantics == http_response_content_semantics::connect_tunnel) {
-        // Framing fields never delimit a 2xx CONNECT (§6.3), but a mandatory
-        // shutdown at the end of this head precludes handing off the transport
-        // (RFC 9112 §§6.1, 9.6). A request-side close is distinct (RFC 9931 §8).
-        if (response.requires_close()) {
-            return tl::unexpected(response.connection_options_.close() ? http1_client_response_parse_error::invalid_connection : http1_client_response_parse_error::invalid_transfer_encoding);
-        }
-        return http1_client_response_plan_access::connect_tunnel();
-    }
-
-    // RFC 9110 section 15.3.6 forbids only generating 205 content. Its framing
-    // is still authoritative, so delimited content is consumed and discarded
-    // and the connection stays reusable.
-    const bool discards_content = response.status_code_ == http_status::reset_content && content_semantics == http_response_content_semantics::with_content;
     const auto content_length = response.content_length_.value();
-
-    // Our own no-reuse policy is not a peer instruction to stop an upload
-    // while reading a self-delimited response (RFC 9110 §7.5).
-    const auto peer_policy = response_persistence(response);
-    const auto persistence = final_response_persistence(exchange_state, peer_policy, request_content_phase);
-    const auto persistent_content_signal = resolve_request_content_signal(request_content_phase, response.status_code_, peer_policy == http1_close_policy::close_after_response);
-    if (content_semantics == http_response_content_semantics::without_content) {
-        return http1_client_response_plan_access::framed(http1_message_framing::no_content(), persistence, persistent_content_signal, false);
-    }
-
     // RFC 9112 §6.3: resolve conflicting framing before considering
     // whether the transfer codings can be decoded, as for requests.
     if (response.saw_transfer_encoding_) {
@@ -665,23 +595,57 @@ http1_client_response_planning_result_type plan_http1_client_response(const http
             return tl::unexpected(http1_client_response_parse_error::unsupported_transfer_encoding);
         }
         if (const auto* final_chunked = transfer_encoding->final_chunked()) {
-            return http1_client_response_plan_access::framed(http1_message_framing::chunked(final_chunked->transfer_codings()), persistence, persistent_content_signal, discards_content);
+            return http1_message_framing::chunked(final_chunked->transfer_codings());
         }
-        return http1_client_response_plan_access::framed(http1_message_framing::close_delimited(transfer_encoding->non_chunked()->transfer_codings()), http1_close_policy::close_after_response, resolve_request_content_signal(request_content_phase, response.status_code_, true), discards_content);
+        return http1_message_framing::close_delimited(transfer_encoding->non_chunked()->transfer_codings());
     }
 
     if (content_length.has_value()) {
         if (*content_length > (std::numeric_limits<std::size_t>::max)()) {
             return tl::unexpected(http1_client_response_parse_error::invalid_content_length);
         }
-        return http1_client_response_plan_access::framed(http1_message_framing::known_length(*content_length), persistence, persistent_content_signal, discards_content);
+        return http1_message_framing::known_length(*content_length);
     }
 
     // RFC 9112 section 6.3: a body-allowed response with no declared
     // length is delimited by server close and cannot return to a pool.
-    return http1_client_response_plan_access::framed(http1_message_framing::close_delimited(), http1_close_policy::close_after_response, resolve_request_content_signal(request_content_phase, response.status_code_, true), discards_content);
+    return http1_message_framing::close_delimited();
 }
 
 }  // namespace
+
+tl::expected<http1_client_response_plan, http1_client_response_parse_error> http1_client_response_plan_access::make(const http1_client_exchange_state& exchange_state, const http1_client_parsed_response_head& response, http1_client_request_content_phase request_content_phase) {
+    using plan = http1_client_response_plan;
+    const auto semantics = response.content_semantics_;
+    if (semantics == http_response_content_semantics::protocol_switch) {
+        if (response.protocol_version_ != http_protocol_version::http11 || !request_allows_protocol_switch(exchange_state, response, request_content_phase)) {
+            return tl::unexpected(http1_client_response_parse_error::invalid_protocol_switch);
+        }
+        return plan(plan::protocol_upgrade_type{}, http1_close_policy::close_after_response, std::nullopt);
+    }
+    if (semantics == http_response_content_semantics::informational) {
+        // A request-side close applies only after the final response.
+        const bool close = response.requires_close();
+        return plan(plan::informational_type{}, close ? http1_close_policy::close_after_response : http1_close_policy::allow_reuse, resolve_request_content_signal(request_content_phase, response.status_code_, close));
+    }
+    if (semantics == http_response_content_semantics::connect_tunnel) {
+        // Mandatory shutdown at the end of this head precludes handoff.
+        if (response.requires_close()) {
+            return tl::unexpected(response.connection_options_.close() ? http1_client_response_parse_error::invalid_connection : http1_client_response_parse_error::invalid_transfer_encoding);
+        }
+        return plan(plan::connect_tunnel_type{}, http1_close_policy::close_after_response, std::nullopt);
+    }
+
+    const auto framing = response_framing(response);
+    if (!framing) {
+        return tl::unexpected(framing.error());
+    }
+    // Our own no-reuse policy is not a peer instruction to stop an upload.
+    const bool close = framing->kind() == http1_framing_kind::close_delimited || response.requires_close() || (response.protocol_version_ != http_protocol_version::http11 && !response.connection_options_.keep_alive());
+    const auto persistence = close ? http1_close_policy::close_after_response : final_response_persistence(exchange_state, request_content_phase);
+    // Consume, but discard, framed 205 content (RFC 9110 §15.3.6).
+    const bool discard = response.status_code_ == http_status::reset_content && semantics == http_response_content_semantics::with_content;
+    return plan(*framing, persistence, resolve_request_content_signal(request_content_phase, response.status_code_, close), discard);
+}
 
 }  // namespace ruvia::detail
