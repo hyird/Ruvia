@@ -333,52 +333,58 @@ struct message_parameter final {
     return matches("present") || matches("absent");
 }
 
-// RFC 2046 §5.2.2: compare significant digits, not machine-sized integers.
-struct fragment_number final {
+// RFC 2046 §§5.2.2, 5.2.3.1: compare decoded counts without converting
+// to a machine integer. Length outranks the first unequal digit.
+struct decimal_count final {
     message_parameter::cursor significant_{};
     std::size_t digits_{0};
 
-    [[nodiscard]] bool parse(message_parameter::cursor input) noexcept {
-        for (;;) {
-            const auto start = input;
-            const int ch = input.next();
-            if (ch == -1) {
-                return digits_ != 0;
-            }
-            if (ch < '0' || ch > '9') {
-                return false;
-            }
-            if (digits_ == 0) {
-                if (ch == '0') {
-                    continue;
-                }
-                significant_ = start;
-            }
-            ++digits_;
+    [[nodiscard]] static std::optional<decimal_count> parse(message_parameter::cursor input, message_count kind) noexcept {
+        decimal_count result;
+        result.significant_ = input;
+        int ch = input.next();
+        if (ch == -1) {
+            return std::nullopt;
         }
+        while (ch == '0') {
+            result.significant_ = input;
+            ch = input.next();
+        }
+        if (ch == -1 && kind == message_count::positive) {
+            return std::nullopt;
+        }
+        for (; ch != -1; ch = input.next()) {
+            if (ch < '0' || ch > '9') {
+                return std::nullopt;
+            }
+            ++result.digits_;
+        }
+        return result;
     }
 
-    [[nodiscard]] bool exceeds(const fragment_number& total) const noexcept {
-        if (digits_ != total.digits_) {
-            return digits_ > total.digits_;
+    [[nodiscard]] int compare(const decimal_count& other) const noexcept {
+        if (digits_ != other.digits_) {
+            return digits_ < other.digits_ ? -1 : 1;
         }
         auto left = significant_;
-        auto right = total.significant_;
+        auto right = other.significant_;
         for (std::size_t i = 0; i < digits_; ++i) {
             const auto difference = left.next() - right.next();
             if (difference != 0) {
-                return difference > 0;
+                return difference;
             }
         }
-        return false;
+        return 0;
     }
 };
 
-// Only the final fragment must include total. A single part does not
-// establish whether another fragment will follow.
 [[nodiscard]] bool valid_fragment_numbers(message_parameter::cursor number, message_parameter::cursor total) noexcept {
-    fragment_number position, count;
-    return position.parse(number) && (total.rest_.empty() || (count.parse(total) && !position.exceeds(count)));
+    const auto position = decimal_count::parse(number, message_count::positive);
+    if (!position || total.rest_.empty()) {
+        return position.has_value();
+    }
+    const auto count = decimal_count::parse(total, message_count::positive);
+    return count && position->compare(*count) <= 0;
 }
 
 // A validated HTTP parameter has one section with quoted-pairs but no
@@ -390,21 +396,9 @@ struct fragment_number final {
     return {value.data(), value.size(), false};
 }
 
-// SIZE and the suffix of LOCALn need digits, not a machine-sized integer.
-[[nodiscard]] bool decimal_digits(message_parameter::cursor input) noexcept {
-    int ch = input.next();
-    do {
-        if (ch < '0' || ch > '9') {
-            return false;
-        }
-        ch = input.next();
-    } while (ch != -1);
-    return true;
-}
-
 [[nodiscard]] bool valid_ftp_mode(message_parameter::cursor mode) noexcept {
     return mode.equals_lowercase("ascii") || mode.equals_lowercase("ebcdic") || mode.equals_lowercase("image") ||
-        (mode.consume_lowercase("local") && decimal_digits(mode));
+        (mode.consume_lowercase("local") && decimal_count::parse(mode, message_count::nonnegative));
 }
 
 // RFC 2046 §§5.2.3.2–3: FTP and anonymous FTP share both SITE and MODE.
@@ -446,7 +440,7 @@ struct fragment_number final {
 
 // RFC 2046 §§5.2.3.1–5 and RFC 2017 §3. Only FTP and TFTP define MODE here.
 [[nodiscard]] std::optional<external_body_requirements> external_body_parameters(message_parameter::cursor access, message_parameter::cursor permission, message_parameter::cursor mode, message_parameter::cursor size) noexcept {
-    if (!size.rest_.empty() && !decimal_digits(size)) {
+    if (!size.rest_.empty() && !decimal_count::parse(size, message_count::nonnegative)) {
         return std::nullopt;
     }
     if (!permission.rest_.empty() && !permission.equals_lowercase("read") && !permission.equals_lowercase("read-write")) {
@@ -706,6 +700,19 @@ bool valid_http_atom_type(std::string_view value) noexcept {
 bool valid_http_csv_header(std::string_view value) noexcept {
     const auto section = http_parameter_section(value);
     return valid_csv_header({std::span(&section, 1)});
+}
+
+bool valid_http_message_count(std::string_view value, message_count kind) noexcept {
+    const auto section = http_parameter_section(value);
+    return decimal_count::parse({std::span(&section, 1)}, kind).has_value();
+}
+
+bool equal_http_message_counts(std::string_view left, std::string_view right, message_count kind) noexcept {
+    const auto a = http_parameter_section(left);
+    const auto b = http_parameter_section(right);
+    const auto lhs = decimal_count::parse({std::span(&a, 1)}, kind);
+    const auto rhs = decimal_count::parse({std::span(&b, 1)}, kind);
+    return lhs && rhs && lhs->compare(*rhs) == 0;
 }
 
 bool valid_http_fragment_numbers(std::string_view number, std::string_view total) noexcept {

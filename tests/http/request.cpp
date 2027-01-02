@@ -1237,6 +1237,30 @@ TEST(Ruvia, message_content_types_require_parameters_only_for_representations) {
     EXPECT_TRUE(is_valid_http_response_field("Accept-Patch", "message/partial, message/external-body"));
 }
 
+TEST(Ruvia, advertised_message_counts_are_optional_but_must_be_consistent) {
+    for (const auto value : {R"(message/partial;total="02")", R"(message/partial;number="1")", R"(message/external-body;size="0")", R"(application/example;number="0")"}) {
+        EXPECT_TRUE(is_valid_http_request_application_field("Accept", value)) << value;
+        EXPECT_TRUE(is_valid_http_response_field("Accept-Patch", value)) << value;
+        EXPECT_TRUE(is_valid_http_response_field("Accept-Query", value)) << value;
+    }
+    for (const auto value : {R"(message/partial;total="2";number="03")", R"(message/partial;number="0")", R"(message/partial;total="")", R"(message/external-body;size="-1")"}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("Accept", value)) << value;
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Patch", value)) << value;
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Query", value)) << value;
+    }
+}
+
+TEST(Ruvia, accept_message_counts_match_decoded_integers_without_overflow) {
+    constexpr auto fragment = R"(message/partial;id=02;number="0\2";total=18446744073709551617)";
+    EXPECT_EQ(media_quality({"*/*, message/*;number=2;q=0"}, fragment), 0);
+    EXPECT_EQ(media_quality({R"(message/partial;number=002;total="01844674407370955161\7";q=0.4)"}, fragment), 400);
+    EXPECT_EQ(media_quality({"message/partial;total=18446744073709551616"}, fragment), 0);
+    EXPECT_EQ(media_quality({"message/partial;id=2"}, fragment), 0);
+    EXPECT_EQ(media_quality({"message/*;size=000"}, "message/external-body;access-type=x-custom;size=0"), 1000);
+    EXPECT_EQ(media_quality({"message/*;size=0"}, "message/external-body;access-type=x-custom"), 0);
+    EXPECT_EQ(media_quality({"*/*;number=2"}, "application/example;number=02"), 0);
+}
+
 TEST(Ruvia, external_body_permission_and_transfer_mode_depend_on_access_type) {
     for (const auto parameters : {
              "ftp;mode=binary", "anon-ftp;mode=TENEX", "ftp;mode=local", "ftp;mode=local8x", "ftp;mode=octet",

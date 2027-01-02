@@ -30,6 +30,10 @@ struct multipart_requirements final {
 
 [[nodiscard]] std::optional<multipart_boundary> multipart_boundary_from_parameters(std::string_view suffix, std::string_view subtype) noexcept;
 [[nodiscard]] bool valid_http_fragment_numbers(std::string_view number, std::string_view total) noexcept;
+enum class message_count { positive,
+    nonnegative };
+[[nodiscard]] bool valid_http_message_count(std::string_view value, message_count kind) noexcept;
+[[nodiscard]] bool equal_http_message_counts(std::string_view left, std::string_view right, message_count kind) noexcept;
 [[nodiscard]] bool valid_http_external_url(std::string_view value, http_field_list_role role) noexcept;
 [[nodiscard]] bool valid_http_external_site(std::string_view value) noexcept;
 enum class external_transfer { other,
