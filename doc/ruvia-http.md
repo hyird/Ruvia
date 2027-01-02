@@ -1337,9 +1337,9 @@ HTTP/1、HTTP/2、HTTP/3 客户端共用的唯一出站请求内容契约 `http_
 | --- | --- |
 | `none()` | 无内容，请求头结束请求流。HTTP/1 客户端为自行生成的非 Upgrade `POST`、`PUT`、`PATCH`、`QUERY` 补 `Content-Length: 0`。 |
 | `known_length(length)` | 已知长度、内容在头之后由驱动提交；仅当长度为零时头才结束流。零表示无内容：不要求 OPTIONS `Content-Type`，不能使用 `Expect: 100-continue`；TRACE 省略零值 `Content-Length`。 |
-| `bytes(borrowed_text)` / `bytes(span<const std::byte>)` | 借用内容及其精确长度。`bytes("")` 与 `none()` 不同：它要求显式 `Content-Length: 0`。字节必须存活且不变直到发送完毕。 |
+| `bytes(borrowed_text)` / `bytes(span<const std::byte>)` | 借用内容及其精确长度。`bytes("")` 与 `none()` 不同：它要求显式 `Content-Length: 0`，但 `TRACE` 省略该字段。字节必须存活且不变直到发送完毕。 |
 | `bytes(range_type&&) = delete` / `bytes(std::initializer_list<element_type>) = delete` | 拒绝临时拥有型字节容器和字节初始化列表（包括具名列表）；`borrowed_text` 重载拒绝临时拥有型字符串。 |
-| `streaming(length = {})` | 流式内容，可选预期长度（有值时写出 `Content-Length`，HTTP/1 无值时为 `chunked`）。已知零长度会保持发送半流打开直至请求完成，不能发送内容，也不能等待 `100 Continue`。 |
+| `streaming(length = {})` | 流式内容，可选预期长度（有值时写出 `Content-Length`，`TRACE` 除外；HTTP/1 无值时为 `chunked`）。已知零长度会保持发送半流打开直至请求完成，不能发送内容，也不能等待 `100 Continue`。 |
 | `without_content()` / `known_length_content()` / `streaming_content()` | 当前备选项匹配时返回指向计划内部的指针，否则为 `nullptr`；指针借用计划对象，右值重载删除。 |
 | `http_known_length_request_content::length()` | 声明长度。 |
 | `http_known_length_request_content::text()` | 由 `bytes()` 工厂设置的借用内容；显式空内容也有值。`known_length(n)` 为 `std::nullopt`（驱动在头之后提交负载）。 |
@@ -3757,7 +3757,7 @@ HTTP/1.1 CONNECT-UDP 在暂存字段前先检查字段数量，为自动生成�
 - `Expect` 归写出器所有（`request.expectation_`），因此写出的字段与得到的内容门控不会不一致。
 - `Keep-Alive`、`Proxy-Connection` 必须在 `Connection` 中各自列出同名选项；`keep-alive` 不能代替 `Proxy-Connection`（RFC 9110 §7.6.1）。不建议生成 `Proxy-Connection`（RFC 9112 附录 C.2.2）。
 - 字段来源 `request.field_source_`（`generated` / `forwarded`）的值语义见 [`"ruvia/http_request_head_view.h"`](#api-http-request-head-view-h)；`forwarded` 时 `Upgrade` 按接收方规则容忍空列表成员，OPTIONS 内容不要求 `Content-Type`（该要求只针对新生成的请求），写出器也不补造该字段。
-- 内容计划（[`"ruvia/http_request_content_plan.h"`](#api-http-request-content-plan-h)）按 HTTP/1 线上形态规范化后由 `content()` 返回：自行生成的非 Upgrade `POST`、`PUT`、`PATCH`、`QUERY` 将 `none()` 规范化为显式空内容，其他方法及转发请求保留 `none()`，不补长度字段。带借用字节的已知长度写 `Content-Length`（显式空内容 `bytes("")` 写 `Content-Length: 0`，且不触发 TRACE 的内容禁止或 OPTIONS 的 `Content-Type` 要求）；不带字节的 `known_length(n)` 作为 `streaming(n)` 写 `Content-Length: n`。`known_length(0)` 通常规范化为显式空内容，但 TRACE 规范化为 `none()`，不合成长度字段（RFC 9110 §§8.6、9.3.8）。无长度的 `streaming()` 写 `Transfer-Encoding: chunked`。
+- 内容计划（[`"ruvia/http_request_content_plan.h"`](#api-http-request-content-plan-h)）按 HTTP/1 线上形态规范化后由 `content()` 返回：自行生成的非 Upgrade `POST`、`PUT`、`PATCH`、`QUERY` 将 `none()` 规范化为显式空内容，其他方法及转发请求保留 `none()`，不补长度字段。已知长度写 `Content-Length`，其中 `known_length(n)` 在 `n > 0` 时转为 `streaming(n)`，`known_length(0)` 通常转为 `bytes("")`。`TRACE` 不发送内容，也不生成长度字段：`known_length(0)` 转为 `none()`，`bytes("")` 和 `streaming(0)` 保留本地计划（RFC 9110 §§8.6、9.3.8）。无长度的 `streaming()` 写 `Transfer-Encoding: chunked`。
 - 别名：元数据文本与首部描述符数组可以与 `head_buffer` 重叠，成功的准备在覆盖输出前已消费它们。借用的内容不得与写出的头字节重叠；它可以位于 `head_buffer` 未使用的尾部，并须在运行时发送前保持不变。
 - 分配失败（仅 Upgrade 值的拥有存储）发生在修改输出之前，准备保持事务性。
 

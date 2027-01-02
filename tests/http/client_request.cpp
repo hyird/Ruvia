@@ -420,7 +420,9 @@ TEST(Ruvia, http_client_query_requires_media_type_even_without_content) {
         ASSERT_NE(prepared, nullptr);
         EXPECT_NE(prepared->head().find("\r\nContent-Type: application/sql\r\n"), std::string_view::npos);
 #if defined(RUVIA_ENABLE_HTTP2)
-        EXPECT_EQ(client.submit_request_head(request).value(), 1U);
+        const auto submitted = client.submit_request_head(request);
+        ASSERT_TRUE(submitted.has_value());
+        EXPECT_EQ(*submitted, 1U);
 #endif
     }
     const prepared_fixture extension(origin, {.method_ = "query"});
@@ -537,10 +539,17 @@ TEST(Ruvia, http1_client_request_preparation_expect_policy_and_method_content) {
     for (const std::string_view method : {"OPTIONS", "TRACE"}) {
         const prepared_fixture empty_bytes(http_origin_view(http_scheme::http, {.host_ = "example.test"}), {.method_ = method, .content_ = http_request_content_plan::bytes("")});
         const auto* b = std::get_if<prepared_http1_client_request>(&empty_bytes.result_);
-        ASSERT_TRUE(b != nullptr && b->head().find("Content-Length: 0\r\n") != std::string_view::npos && b->content().known_length_content() != nullptr && b->content().known_length_content()->text() == "");
+        ASSERT_TRUE(b != nullptr && b->content().known_length_content() != nullptr && b->content().known_length_content()->text() == "");
+        const auto expected_head = method == "TRACE" ? "TRACE / HTTP/1.1\r\nHost: example.test\r\n\r\n" : "OPTIONS / HTTP/1.1\r\nHost: example.test\r\nContent-Length: 0\r\n\r\n";
+        EXPECT_EQ(b->head(), expected_head);
         const prepared_fixture empty_stream(http_origin_view(http_scheme::http, {.host_ = "example.test"}), {.method_ = method, .content_ = http_request_content_plan::streaming(0)});
         const auto* s = std::get_if<prepared_http1_client_request>(&empty_stream.result_);
-        ASSERT_TRUE(s != nullptr && s->head().find("Content-Length: 0\r\n") != std::string_view::npos && s->content().streaming_content() != nullptr && s->content().streaming_content()->expected_length() == ruvia::http_content_length{0});
+        ASSERT_TRUE(s != nullptr && s->content().streaming_content() != nullptr && s->content().streaming_content()->expected_length() == ruvia::http_content_length{0});
+        EXPECT_EQ(s->head(), expected_head);
+        http1_request_content_writer writer(*s);
+        const auto finish = writer.plan_finish({});
+        ASSERT_TRUE(finish.has_value());
+        EXPECT_TRUE(finish->empty());
     }
 }
 
@@ -1039,14 +1048,18 @@ TEST(Ruvia, http1_request_etag_is_unique_across_head_and_trailers) {
     constexpr http_header_view tail[]{{"eTag", "W/\"tail\""}};
     std::array<char, 64> output;
     output.fill('z');
-    EXPECT_EQ(writer.plan_finish(output, tail).error(), http1_request_content_write_error::invalid_trailer);
+    EXPECT_EQ(writer.plan_finish(output, tail), tl::unexpected(http1_request_content_write_error::invalid_trailer));
     EXPECT_TRUE(all_eq(output, 'z'));
-    EXPECT_EQ(writer.plan_finish(output).value(), "0\r\n\r\n");
+    const auto finish = writer.plan_finish(output);
+    ASSERT_TRUE(finish.has_value());
+    EXPECT_EQ(*finish, "0\r\n\r\n");
 
     auto other = chunked_request_writer();
     constexpr http_header_view duplicate[]{{"ETag", "\"one\""}, tail[0]};
-    EXPECT_EQ(other.plan_finish(output, duplicate).error(), http1_request_content_write_error::invalid_trailer);
-    EXPECT_EQ(other.plan_finish(output, tail).value(), "0\r\neTag: W/\"tail\"\r\n\r\n");
+    EXPECT_EQ(other.plan_finish(output, duplicate), tl::unexpected(http1_request_content_write_error::invalid_trailer));
+    const auto with_tail = other.plan_finish(output, tail);
+    ASSERT_TRUE(with_tail.has_value());
+    EXPECT_EQ(*with_tail, "0\r\neTag: W/\"tail\"\r\n\r\n");
 }
 
 TEST(Ruvia, http1_request_combines_te_and_trailer_field_lines_before_sending) {
@@ -1136,9 +1149,10 @@ TEST(Ruvia, http1_streaming_request_finish_accepts_aliased_trailers) {
         const auto planned = writer.plan_finish(buf, trailers);
         ASSERT_TRUE(planned.has_value() && *planned == expected);
         EXPECT_EQ(std::string_view(buf.data() + expected.size(), buf.size() - expected.size()), std::string_view(original.data() + expected.size(), original.size() - expected.size()));
-        EXPECT_EQ(writer.plan_finish(buf, trailers).error(), write_err::write_pending);
+        EXPECT_EQ(writer.plan_finish(buf, trailers), tl::unexpected(write_err::write_pending));
         writer.commit_finish();
-        EXPECT_TRUE(writer.finished() && writer.plan_finish(buf).error() == write_err::stopped);
+        EXPECT_TRUE(writer.finished());
+        EXPECT_EQ(writer.plan_finish(buf), tl::unexpected(write_err::stopped));
     }
 
     // Aliased trailer section at max_http_header_bytes (+1 rejected without mutation), full-buffer alias, and descriptors in output.

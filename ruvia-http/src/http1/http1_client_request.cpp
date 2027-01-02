@@ -95,7 +95,7 @@ struct request_head_write_plan final {
     std::span<const http_header_view> headers_;
     std::string_view content_length_;
     bool connect_;
-    bool explicit_content_;
+    bool chunked_;
     bool expect_continue_;
     bool generate_connection_close_;
     bool join_cookies_;
@@ -153,9 +153,9 @@ void write_joined_cookie(detail::http_raw_wire_sink& sink, std::span<const http_
             detail::emit_http1_field_line(sink, field.name(), field.value());
         }
     }
-    if (plan.explicit_content_ && plan.content_length_.empty()) {
+    if (plan.chunked_) {
         sink.append(chunked_header);
-    } else if (plan.explicit_content_) {
+    } else if (!plan.content_length_.empty()) {
         sink.append(content_length_prefix);
         sink.append(plan.content_length_);
         sink.append(crlf);
@@ -285,7 +285,7 @@ struct measured_request_head final {
     bool connect_{false};
     detail::http1_upgrade_request_fields upgrade_fields_;
     bool connect_udp_{false};
-    bool explicit_content_{false};
+    bool chunked_{false};
     bool expect_continue_{false};
     bool generate_connection_close_{false};
 
@@ -333,18 +333,15 @@ struct measured_request_head final {
     }
     const bool generate_length = field_source == http_request_field_source::generated && !measured.header_facts_.upgrade_protocols_.has_protocol();
     measured.content_ = http1_wire_content(method, requested_content, generate_length);
-    measured.explicit_content_ = measured.content_.without_content() == nullptr;
     const auto declared = measured.content_.declared_length();
-    const bool has_declared_length = declared.has_value();
-    const std::uint64_t declared_bytes = has_declared_length ? declared->value() : 0;
-    const bool chunked = measured.explicit_content_ && !has_declared_length;
+    measured.chunked_ = !declared && measured.content_.streaming_content() != nullptr;
     // A sender that will generate trailer fields SHOULD declare them (RFC 9110
     // section 6.6.2); only chunked content has a trailer section.
-    if (!chunked && measured.header_facts_.fields_.declares_trailers()) {
+    if (!measured.chunked_ && measured.header_facts_.fields_.declares_trailers()) {
         return tl::unexpected(http1_client_request_prepare_error::trailer_requires_chunked_content);
     }
     measured.expect_continue_ = expectation == http_client_request_expectation::continue_;
-    measured.content_indication_ = measured.explicit_content_ && (!has_declared_length || declared_bytes != 0) ? http_request_content_indication::will_follow : http_request_content_indication::no_content;
+    measured.content_indication_ = measured.chunked_ || (declared && declared->value() != 0) ? http_request_content_indication::will_follow : http_request_content_indication::no_content;
     if (!is_valid_http_client_expectation(expectation, measured.content_indication_)) {
         return tl::unexpected(http1_client_request_prepare_error::expectation_without_content);
     }
@@ -365,8 +362,10 @@ struct measured_request_head final {
         measured.port_size_ = format_decimal(measured.port_buffer_, origin.port().value()).size();
     }
     const auto authority_bytes = origin.host().size() + (measured.port_size_ == 0 ? 0 : 1 + measured.port_size_);
-    if (measured.explicit_content_ && has_declared_length) {
-        measured.content_length_size_ = format_decimal(measured.content_length_buffer_, declared_bytes).size();
+    // RFC 9110 §§8.6, 9.3.8: even an explicit zero is only a local
+    // upload bound for TRACE, not a reason to generate a framing field.
+    if (declared && method != "TRACE") {
+        measured.content_length_size_ = format_decimal(measured.content_length_buffer_, declared->value()).size();
     }
     // absolute-form names the origin as the generated Host does, so the two
     // authorities agree (RFC 9112 section 3.2); OPTIONS * keeps only the
@@ -384,8 +383,8 @@ struct measured_request_head final {
     const bool request_line_fits = head_budget.add(method.size()) && head_budget.add(1) && head_budget.add(target_bytes) && head_budget.add(http11_request_line_suffix.size());
     if (!request_line_fits ||
         !detail::charge_http1_wire_field(head_budget, host_prefix.size() + authority_bytes + crlf.size()) ||
-        (chunked && !detail::charge_http1_wire_field(head_budget, chunked_header.size())) ||
-        (measured.explicit_content_ && !chunked && !detail::charge_http1_wire_field(head_budget, content_length_prefix.size() + measured.content_length_size_ + crlf.size())) ||
+        (measured.chunked_ && !detail::charge_http1_wire_field(head_budget, chunked_header.size())) ||
+        (measured.content_length_size_ != 0 && !detail::charge_http1_wire_field(head_budget, content_length_prefix.size() + measured.content_length_size_ + crlf.size())) ||
         (measured.expect_continue_ && !detail::charge_http1_wire_field(head_budget, expect_prefix.size() + detail::http_continue_expectation_token.size() + crlf.size())) ||
         (measured.generate_connection_close_ && !detail::charge_http1_wire_field(head_budget, connection_close.size())) ||
         !head_budget.add(crlf.size())) {
@@ -409,7 +408,7 @@ struct measured_request_head final {
         if (known_method != http_known_method::get) {
             return tl::unexpected(http1_client_request_prepare_error::invalid_upgrade);
         }
-        if (measured.explicit_content_) {
+        if (!measured.content_.without_content()) {
             return tl::unexpected(http1_client_request_prepare_error::content_forbidden_for_method);
         }
         if (measured.effective_close_policy_ == http1_close_policy::close_after_response) {
@@ -424,8 +423,7 @@ struct measured_request_head final {
     if (measured.header_facts_.offers_.custom_) {
         const auto bits = measured.header_facts_.known_bits_;
         measured.upgrade_fields_.indicates_capsules_ = (bits & detail::response_header_capsule_protocol) != 0 && detail::indicates_capsules(headers);
-        // The writer generates Content-Length (including zero) or Transfer-Encoding.
-        measured.upgrade_fields_.has_content_fields_ = measured.explicit_content_ || (bits & detail::response_header_content_type) != 0;
+        measured.upgrade_fields_.has_content_fields_ = measured.chunked_ || measured.content_length_size_ != 0 || (bits & detail::response_header_content_type) != 0;
         if (measured.upgrade_fields_.indicates_capsules_ && measured.upgrade_fields_.has_content_fields_) {
             return tl::unexpected(http1_client_request_prepare_error::invalid_header);
         }
@@ -448,7 +446,7 @@ struct measured_request_head final {
 
     const auto content_state = measured.expect_continue_ ? detail::http1_client_initial_content_state::awaiting_continue : (measured.content_indication_ == http_request_content_indication::will_follow ? detail::http1_client_initial_content_state::pending : detail::http1_client_initial_content_state::complete);
     auto exchange_state = detail::http1_client_request_prepare_result_access::exchange_state(known_method, measured.effective_close_policy_, content_state, std::move(offered_upgrade_protocols), measured.connect_udp_, measured.upgrade_fields_);
-    const request_head_write_plan write_plan{origin.host(), measured.port_view(), method, measured.absolute_scheme_, measured.emitted_target_, headers, measured.content_length_view(), measured.connect_, measured.explicit_content_, measured.expect_continue_, measured.generate_connection_close_, measured.header_facts_.join_cookies_, measured.connect_udp_};
+    const request_head_write_plan write_plan{origin.host(), measured.port_view(), method, measured.absolute_scheme_, measured.emitted_target_, headers, measured.content_length_view(), measured.connect_, measured.chunked_, measured.expect_continue_, measured.generate_connection_close_, measured.header_facts_.join_cookies_, measured.connect_udp_};
     std::string_view head;
     if (fixed != nullptr) {
         const auto output = fixed->first(head_bytes);
