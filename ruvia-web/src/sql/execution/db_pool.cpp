@@ -505,6 +505,18 @@ void db_connection_lease::finish(outcome result) noexcept {
 }
 
 template <typename driver_type>
+db_connection_lease db_pool<driver_type>::accept_grant(pool_lease grant, const operation_deadline& timeout, const stop_token& stop) {
+    // The scheduler bounds waiting only. A free slot can be granted immediately
+    // or the operation can expire between a grant and its worker resumption.
+    // Reject before touching the session, not at the first wait after sending.
+    leases_.require_active(stop.stop_requested());
+    if (timeout.expired()) {
+        throw timed_out();
+    }
+    return db_connection_lease(*this, std::move(grant));
+}
+
+template <typename driver_type>
 void db_pool<driver_type>::retire_slot(pool_lease grant, db_connection_lease::outcome result) noexcept {
     const auto index = grant.slot();
     auto& released = slot(index);
@@ -815,7 +827,7 @@ template <typename driver_type>
 task<std::vector<db_pipeline_result>> db_pool<driver_type>::execute_pipeline(db_pipeline_batch& batch, operation_options options, request_io_metrics* io_metrics) {
     scoped_request_io_timer timer(io_metrics, "db");
     const operation_deadline timeout(options.timeout_);
-    db_connection_lease connection(*this, co_await state_.acquire(timeout, options.stop_token_));
+    auto connection = accept_grant(co_await state_.acquire(timeout, options.stop_token_), timeout, options.stop_token_);
     const auto index = connection.slot();
     std::vector<db_pipeline_result> results;
     std::exception_ptr failure;
@@ -1089,7 +1101,7 @@ template <typename driver_type>
 task<std::shared_ptr<db_transaction_state>> db_pool<driver_type>::begin_lease(operation_options options, std::optional<db_transaction_options> transaction, db_query_cache_state* cache) {
     const auto plan = transaction ? make_db_transaction_start_plan(driver_type::driver, *transaction) : db_transaction_start_plan{};
     const operation_deadline timeout(options.timeout_);
-    db_connection_lease connection(*this, co_await state_.acquire(timeout, options.stop_token_));
+    auto connection = accept_grant(co_await state_.acquire(timeout, options.stop_token_), timeout, options.stop_token_);
     const auto index = connection.slot();
     {
         slot_pool::cancellation_guard cancellation(leases_, index, options.stop_token_);
@@ -1209,7 +1221,7 @@ void db_pool<driver_type>::schedule_transaction_rollback(db_connection_lease con
 template <typename driver_type>
 task<db_stream_result> db_pool<driver_type>::stream(std::string sql, std::vector<db_value> params, operation_options options, db_statement_commit& commit) {
     const operation_deadline timeout(options.timeout_);
-    db_connection_lease connection(*this, co_await state_.acquire(timeout, options.stop_token_));
+    auto connection = accept_grant(co_await state_.acquire(timeout, options.stop_token_), timeout, options.stop_token_);
     const auto index = connection.slot();
     db_stream_start start;
     try {

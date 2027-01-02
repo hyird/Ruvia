@@ -1250,6 +1250,21 @@ TEST(Ruvia, advertised_message_counts_are_optional_but_must_be_consistent) {
     }
 }
 
+TEST(Ruvia, advertised_message_parameters_validate_only_supplied_constraints_in_any_order) {
+    for (const auto value : {"message/external-body;permission=READ-WRITE", "message/external-body;mode=octet;access-type=TFTP", R"(message/external-body;access-type="FTP";site=example.org)", "message/external-body;mode=custom;access-type=x-custom", "message/partial;id=x", R"(application/example;id="")"}) {
+        EXPECT_TRUE(is_valid_http_request_application_field("Accept", value)) << value;
+        EXPECT_TRUE(is_valid_http_response_field("Accept-Patch", value)) << value;
+        EXPECT_TRUE(is_valid_http_response_field("Accept-Query", value)) << value;
+    }
+    for (const auto value : {R"(message/partial;id="")", R"(message/external-body;access-type="")", "message/external-body;permission=write", "message/external-body;mode=octet;access-type=ftp", R"(message/external-body;access-type="TFTP";mode=image)", "message/external-body;site=nickname;access-type=anon-ftp", R"(message/external-body;access-type=local-file;name="")", "message/external-body;url=relative;access-type=url"}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("Accept", value)) << value;
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Patch", value)) << value;
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Query", value)) << value;
+    }
+    EXPECT_TRUE(is_valid_http_response_field("Accept-Query", "message/external-body;access-type=ftp, message/external-body;mode=octet"));
+    EXPECT_FALSE(is_valid_http_response_field("Accept-Query", "message/external-body;q=low"));
+}
+
 TEST(Ruvia, accept_message_counts_match_decoded_integers_without_overflow) {
     constexpr auto fragment = R"(message/partial;id=02;number="0\2";total=18446744073709551617)";
     EXPECT_EQ(media_quality({"*/*, message/*;number=2;q=0"}, fragment), 0);

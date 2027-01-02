@@ -161,8 +161,13 @@ void worker_dispatcher::run_context(move_only_function<void()> startup_handler, 
     current_worker_guard current(*this);
     std::exception_ptr first_failure;
     const auto deliver_failure = [this, &first_failure, &failure_handler](std::exception_ptr failure) {
-        notify_stopping(begin_stopping(true));
-        abandon_queued();
+        // An external context can adopt a replacement before this run returns.
+        // Stop the worker whose work guard now keeps the failing context alive.
+        const auto worker = worker_ref::current();
+        auto* const active = of(worker);
+        auto& failed = active && &active->io_context_ == &io_context_ ? *active : *this;
+        failed.notify_stopping(failed.begin_stopping(true));
+        failed.abandon_queued();
         if (!first_failure) {
             first_failure = std::move(failure);
             if (failure_handler) {
@@ -172,7 +177,7 @@ void worker_dispatcher::run_context(move_only_function<void()> startup_handler, 
             // Only the first failure is delivered; later ones would vanish.
             report_unhandled_failure("additional worker failure", failure);
         }
-        timers_.stop();
+        failed.timers_.stop();
     };
 
     try {

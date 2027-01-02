@@ -2433,6 +2433,29 @@ TEST(Ruvia, http3_origin_checks_entry_length_against_frame_before_local_budget) 
     }
 }
 
+TEST(Ruvia, http3_origin_split_length_must_fit_even_with_a_zero_low_octet) {
+    for (const bool fits : {false, true}) {
+        auto client = ruvia::http3_connection::client({.receive_origin_advertisements_ = true});
+        std::uint64_t timestamp = 1;
+        http3_event_log log;
+        // The high octet alone requires 256 text bytes plus the two-byte length.
+        std::string control("\0\x04\0\x0c\x41", 5);
+        control.push_back(fits ? '\x02' : '\x01');
+        control.push_back('\x01');
+        const auto result = receive_http3_wire(client, 3, control, false, timestamp, log);
+        EXPECT_TRUE(log.origins_.empty());
+        if (!fits) {
+            EXPECT_EQ(result.error_code_, ruvia::http3_error_code::frame_error);
+            continue;
+        }
+        ASSERT_EQ(result.status_, ruvia::http3_transport_status::accepted);
+        const std::string label(61, 'a');
+        const auto origin = "https://" + label + "." + label + "." + label + "." + label + "b";
+        ASSERT_EQ(receive_http3_wire(client, 3, '\0' + origin, false, timestamp, log).status_, ruvia::http3_transport_status::accepted);
+        EXPECT_EQ(log.origins_, (std::vector<std::vector<std::string>>{{origin}}));
+    }
+}
+
 TEST(Ruvia, http3_origin_rejects_a_lone_length_octet_before_payload) {
     auto client = ruvia::http3_connection::client({.receive_origin_advertisements_ = true});
     std::uint64_t timestamp = 1;

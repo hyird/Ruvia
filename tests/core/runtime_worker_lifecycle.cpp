@@ -484,7 +484,10 @@ TEST(Ruvia, worker_queue_destructor_and_attachment_lifecycle) {
     }
 
     // 3. Reattach before previous run() returns; concurrent retirement + current() lookup + nested foreign runner guard rejection.
-    for (const bool pause : {false, true}) {
+    enum class exit_mode { stop,
+        pause,
+        failure };
+    for (const auto mode : {exit_mode::stop, exit_mode::pause, exit_mode::failure}) {
         asio::io_context io;
         ruvia::worker_attachment first(io, {.blocking_pool_ = nullptr});
         std::optional<ruvia::worker_attachment> repl;
@@ -503,8 +506,17 @@ TEST(Ruvia, worker_queue_destructor_and_attachment_lifecycle) {
             const auto rep_worker = repl->worker();
             nested.reset();
             ok_reattach = ruvia::worker_ref::current().id() == rep_worker.id();
-            if (pause) {
+            if (mode == exit_mode::pause) {
                 io.stop();
+            } else if (mode == exit_mode::failure) {
+                EXPECT_TRUE(rep_worker.post([] {
+                    ADD_FAILURE() << "replacement ran queued work after a native handler failed";
+                }).accepted());
+                asio::post(io, [&repl] {
+                    EXPECT_FALSE(repl->worker().accepting());
+                    repl->request_stop();  // Bound the run even if failure missed the replacement.
+                });
+                throw std::range_error("replacement handler failed");
             } else {
                 repl->request_stop();
             }
@@ -514,12 +526,16 @@ TEST(Ruvia, worker_queue_destructor_and_attachment_lifecycle) {
             first.request_stop();
             reattach(reattach);
         });
-        first.run();
+        if (mode == exit_mode::failure) {
+            EXPECT_THROW(first.run(), std::range_error);
+        } else {
+            first.run();
+        }
         EXPECT_TRUE(ok_reattach);
         ASSERT_TRUE(repl);
         EXPECT_FALSE(ruvia::worker_ref::current().valid());
         EXPECT_FALSE(repl->worker().is_current());
-        if (pause) {
+        if (mode == exit_mode::pause) {
             ASSERT_TRUE(repl->valid());
             io.restart();
             repl->request_stop();

@@ -400,6 +400,12 @@ void http3_raw_header_inspector::inspect_origin(std::span<const std::byte> bytes
             frame.length_ = (frame.length_ << 8) | std::to_integer<unsigned>(bytes.front());
             bytes = bytes.subspan(1);
             if (++frame.prefix_bytes_ < 2) {
+                // Even a zero low octet must itself fit before the origin
+                // text (RFC 9412 §2.1, RFC 9114 §7.1).
+                if (bytes.empty() && control_scanner_.remaining_payload() < 1 + (frame.length_ << 8)) {
+                    record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);
+                    return;
+                }
                 continue;
             }
             // RFC 9412 §2.1: the entry must fit, and any following entry

@@ -449,6 +449,7 @@ public:
 
 private:
     friend class db_connection_lease;
+    [[nodiscard]] db_connection_lease accept_grant(pool_lease grant, const operation_deadline& timeout, const stop_token& stop);
     void retire_dead_idle_connection(std::size_t index) noexcept;
     void retire_slot(pool_lease grant, db_connection_lease::outcome result) noexcept;
 

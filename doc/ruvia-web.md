@@ -3575,6 +3575,7 @@ ruvia::task<void> list_page(ruvia::db_executor db) {
 - **执行选项**：请求绑定的 `db_executor` 继承请求取消和业务截止时间。`with_options(operation_options)` 可收紧超时或设置用户取消源，规则见 [`operation_options.h`](ruvia-core.md#api-operation-options-h)；语句缓存策略经 `with_statement_policy(db_statement_policy)` 派生。
 - **唯一可复制命令面**：`db_executor`、`db_transaction` 与 `db_connection` 均为轻量可复制句柄，共用 `db_command_set<surface_type>` 上的同一套 `const` 成员方法（span、参数包、编译期 `fixed_string` 与 `db_query` 形式）。
 - **参数寿命**：每个入口在返回冷任务前校验 SQL 并把参数克隆进语句，实参临时量只需活过调用表达式，不必活到 `co_await`。
+- **独占槽位交接**：批处理、流、事务或独占会话在等待连接期间取消或到期，即使槽位已获批也不会发出 SQL。尚未使用的健康连接可交给下一位等待者；已开始 I/O 的操作仍按连接淘汰规则处理。
 - **专有入口**：`query_stream`、`in_transaction`（支持内置 Full-Jitter 退避重试）、`in_connection`、`query_result_cache` 仅 `db_executor`；提交、回滚、保存点仅 `db_transaction`。PostgreSQL 专属 `NOTIFY`、咨询锁与服务端游标以自由函数形式定义于 [`"ruvia/db_pg_query.h"`](#api-db-pg-h)（`pg_notify` / `pg_advisory_*` / `pg_*_cursor`）。
 - **raw 借用路线**：`db_field::raw_text()`、`raw_bytes()` 与 `as<std::string_view>()` / `try_as<std::string_view>()` 只在所属行存储存活期间有效；需要独立结果时用 `as<std::string>()` / `as<std::vector<std::byte>>()`。ORM 映射入口要求 `db_mapped_value`。
 - **按列名与按位置取值**：`row.find(name)` 不抛异常，返回 `db_field_lookup`（`unique_lookup<db_field>`）：缺列报告 `absent`，重名列报告 `repeated` 而不择一，仅 `found` 时 `value_` 按值持有所需的 `db_field`；便捷读取 `row.at(name)` 缺列抛 `std::out_of_range`、重名抛 `std::invalid_argument`；按位置取值用 `row[index]` 或 `row.at(index)`。

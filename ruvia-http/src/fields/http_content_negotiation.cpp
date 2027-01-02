@@ -107,9 +107,58 @@ enum class parameter_role : std::uint8_t { media_type,
     return valid_http_fragment_numbers(number, total);
 }
 
+// RFC 2046 §5.2.3: advertisements constrain only the supplied parameters.
+// Resolve access-type after collecting them: it can follow mode or site.
+[[nodiscard]] bool valid_external_body(const auto& lookup, http_media_type_use use) noexcept {
+    const bool representation = use == http_media_type_use::content_type || use == http_media_type_use::generated_content_type;
+    const auto access = lookup("access-type");
+    if ((representation && access.empty()) || access == "\"\"") {
+        return false;
+    }
+    const auto keys = http_external_body_requirements(access, lookup("permission"), lookup("mode"), lookup("size"));
+    if (!keys || keys->primary_.empty()) {
+        return keys.has_value();
+    }
+    const auto primary = lookup(keys->primary_);
+    if ((representation && primary.empty()) || primary == "\"\"") {
+        return false;
+    }
+    if (keys->primary_ == "url") {
+        return primary.empty() || valid_http_external_url(primary, use == http_media_type_use::content_type ? http_field_list_role::recipient : http_field_list_role::sender);
+    }
+    if (keys->secondary_.empty()) {
+        return true;
+    }
+    const auto site = lookup(keys->secondary_);
+    return site.empty() ? !representation : valid_http_external_site(site);
+}
+
+[[nodiscard]] bool valid_external_body_query(http_sf_parser& parser) noexcept {
+    // SF keys are lowercase and unique. Keep just the constraints used by
+    // the media type, without imposing the HTTP parameter count on SF.
+    struct constraint final {
+        std::string_view key_;
+        std::string_view value_{};
+    };
+    std::array<constraint, 8> fields{{{"access-type"}, {"permission"}, {"mode"}, {"size"}, {"name"}, {"site"}, {"server"}, {"url"}}};
+    const auto record = [&fields](std::string_view key, std::string_view argument) noexcept {
+        if (auto field = std::ranges::find(fields, key, &constraint::key_); field != fields.end()) {
+            field->value_ = argument;
+        }
+        return key != "q";
+    };
+    const auto lookup = [&fields](std::string_view key) noexcept {
+        return std::ranges::find(fields, key, &constraint::key_)->value_;
+    };
+    return parser.parameters(record) && valid_external_body(lookup, http_media_type_use::generated_accept);
+}
+
 // HTTP and Structured Fields supply the same token or quoted spelling.
 [[nodiscard]] bool valid_registered_parameter(const http_media_type_parts& parts, std::string_view name, std::string_view value, parameter_role role) noexcept {
     if (!http_ascii_equals_ignore_case(parts.type_, "text")) {
+        if (parts.equals("message", "partial") && http_ascii_equals_ignore_case(name, "id")) {
+            return value != "\"\"";
+        }
         // RFC 6533 §6.3 forbids even an explicit UTF-8 charset.
         if (parts.equals("message", "global-headers")) {
             return !http_ascii_equals_ignore_case(name, "charset");
@@ -1092,43 +1141,18 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
             return http_ascii_equals_ignore_case(parts.subtype_, "plain") && parameter_is(parameters.value_for("format"), "flowed");
         }
     }
-    if (!representation) {
-        if (parts.equals("message", "external-body")) {
-            const auto size = parameters.value_for("size");
-            return size.empty() || valid_http_message_count(size, message_count::nonnegative);
-        }
-        return !parts.equals("message", "partial") || valid_fragment_range(parameters.value_for("number"), parameters.value_for("total"));
+    if (parts.equals("message", "external-body")) {
+        return valid_external_body([&parameters](std::string_view key) noexcept {
+            return parameters.value_for(key);
+        }, use);
     }
-    const auto nonempty = [](std::string_view value) noexcept {
-        return !value.empty() && value != "\"\"";
-    };
+    if (parts.equals("message", "partial")) {
+        const auto number = parameters.value_for("number");
+        const auto total = parameters.value_for("total");
+        return representation ? !parameters.value_for("id").empty() && valid_http_fragment_numbers(number, total) : valid_fragment_range(number, total);
+    }
     // RFC 7763 §2: Markdown has no default charset.
-    if (parts.equals("text", "markdown")) {
-        return !parameters.value_for("charset").empty();
-    }
-    if (!http_ascii_equals_ignore_case(parts.type_, "message")) {
-        return true;
-    }
-    const bool partial = http_ascii_equals_ignore_case(parts.subtype_, "partial");
-    if (!partial && !http_ascii_equals_ignore_case(parts.subtype_, "external-body")) {
-        return true;
-    }
-    if (partial) {
-        return nonempty(parameters.value_for("id")) && valid_http_fragment_numbers(parameters.value_for("number"), parameters.value_for("total"));
-    }
-    const auto access = parameters.value_for("access-type");
-    if (!nonempty(access)) {
-        return false;
-    }
-    const auto keys = http_external_body_requirements(access, parameters.value_for("permission"), parameters.value_for("mode"), parameters.value_for("size"));
-    if (!keys || keys->primary_.empty()) {
-        return keys.has_value();
-    }
-    const auto primary = parameters.value_for(keys->primary_);
-    if (keys->primary_ == "url") {
-        return valid_http_external_url(primary, use == http_media_type_use::generated_content_type ? http_field_list_role::sender : http_field_list_role::recipient);
-    }
-    return nonempty(primary) && (keys->secondary_.empty() || valid_http_external_site(parameters.value_for(keys->secondary_)));
+    return !representation || !parts.equals("text", "markdown") || !parameters.value_for("charset").empty();
 }
 
 // RFC 10008 §3: the SF item contains only the media range; its
@@ -1140,6 +1164,12 @@ bool valid_generated_accept_query(std::string_view value) noexcept {
         http_media_type_parts range;
         if (!parser.item(item) || !http_parse_media_type_token(item.borrowed_, media_token_use::range, range)) {
             return false;
+        }
+        if (range.equals("message", "external-body")) {
+            if (!valid_external_body_query(parser) || !parser.finish_member()) {
+                return false;
+            }
+            continue;
         }
         std::optional<multipart_requirements> multipart;
         if (http_ascii_equals_ignore_case(range.type_, "multipart")) {
@@ -1157,8 +1187,6 @@ bool valid_generated_accept_query(std::string_view value) noexcept {
                 number = argument;
             } else if (key == "total") {
                 total = argument;
-            } else if (key == "size" && range.equals("message", "external-body")) {
-                return valid_http_message_count(argument, message_count::nonnegative);
             }
             return valid_registered_parameter(range, key, argument, parameter_role::generated_range);
         };

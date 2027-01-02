@@ -933,6 +933,78 @@ private:
 
 }  // namespace db_public_contract_test
 
+TEST(Ruvia, db_expired_exclusive_operations_leave_idle_connection_untouched) {
+    using peer_type = test::backend_startup_peer;
+    const auto exercise = [](const db_config& config) {
+        test::run_db_client(config, {}, [](db_client& client) -> task<void> {
+            const auto db = client.executor();
+            const auto expired = db.with_options({.timeout_ = operation_timeout(std::chrono::steady_clock::now())});
+            try {
+                (void)co_await expired.pipeline().execute("UPDATE items SET v = 1").flush();
+                ADD_FAILURE() << "expired batch executed";
+            } catch (const db_error& error) {
+                EXPECT_EQ(error.code(), backend_error_code::timeout);
+            }
+            try {
+                (void)co_await expired.query_stream("SELECT v FROM items");
+                ADD_FAILURE() << "expired stream opened";
+            } catch (const db_error& error) {
+                EXPECT_EQ(error.code(), backend_error_code::timeout);
+            }
+            const auto rows = co_await db.query("SELECT 'ready' AS v");
+            EXPECT_TRUE(rows.size() == 1U && rows.front().at("v").as<std::string_view>() == "ready");
+        });
+    };
+#ifdef RUVIA_ENABLE_POSTGRESQL
+    peer_type pg(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.rows_ = {"ready"}}});
+    exercise(pg.config(db_driver::postgresql));
+    EXPECT_EQ(pg.startups(), 1U);
+#endif
+#ifdef RUVIA_ENABLE_MARIADB
+    peer_type maria({{.rows_ = {"ready"}}}, peer_type::after_startup::idle);
+    exercise(maria.config(db_driver::mariadb));
+    EXPECT_EQ(maria.startups(), 1U);
+#endif
+}
+
+TEST(Ruvia, db_cancelled_exclusive_handoff_preserves_connection_for_next_waiter) {
+    using peer_type = test::backend_startup_peer;
+#ifdef RUVIA_ENABLE_POSTGRESQL
+    peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.rows_ = {"held"}}, {.rows_ = {"next"}}});
+#else
+    peer_type peer({{.rows_ = {"held"}}, {.rows_ = {"next"}}}, peer_type::after_startup::idle);
+#endif
+    auto config = retry_test_config(peer);
+    config.pool_size_per_worker_ = 1;
+    test::run_db_client(config, {}, [](db_client& client) -> task<void> {
+        const auto db = client.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+        auto stream = co_await db.query_stream("SELECT 'held' AS v");
+        EXPECT_TRUE((co_await stream.read()).has_value());
+        stop_source stop;
+        task_group group(client.worker());
+        const auto batch = [&db, &stop]() -> task<void> {
+            try {
+                (void)co_await db.with_options({.stop_token_ = stop.token()}).pipeline().execute("UPDATE items SET v = 1").flush();
+                ADD_FAILURE() << "cancelled batch executed";
+            } catch (const db_error& error) {
+                EXPECT_EQ(error.code(), backend_error_code::cancelled);
+            }
+        };
+        const auto next = [&db]() -> task<void> {
+            const auto rows = co_await db.query("SELECT 'next' AS v");
+            EXPECT_TRUE(rows.size() == 1U && rows.front().at("v").as<std::string_view>() == "next");
+        };
+        group.spawn(batch());
+        group.spawn(next());
+        // EOF grants the slot to the batch. Stop it before its queued
+        // continuation runs, while the next statement still needs the slot.
+        EXPECT_FALSE(co_await stream.read());
+        stop.request_stop();
+        co_await group.join();
+    });
+    EXPECT_EQ(peer.startups(), 1U);
+}
+
 TEST(Ruvia, db_stream_cannot_publish_a_lease_after_request_scope_seals) {
     using peer_type = test::backend_startup_peer;
 #ifdef RUVIA_ENABLE_POSTGRESQL
