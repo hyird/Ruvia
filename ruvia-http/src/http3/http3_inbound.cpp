@@ -426,7 +426,9 @@ int http3_connection::impl::stream_close_callback(nghttp3_conn*, std::uint32_t f
     const bool has_tx = (flags & NGHTTP3_STREAM_CLOSE_FLAG_TX_APP_ERROR_CODE_SET) != 0;
     const auto rx = static_cast<http3_error_code>(receive_error);
     const auto rejection = stream ? stream->rejection_error() : std::nullopt;
-    const bool notify = !(stream && stream->unprocessed()) && (has_rx || has_tx || rejection);
+    // An ignored unidirectional stream already ended at FIN or RESET_STREAM.
+    const bool ended_uni = (stream_id & 2) != 0 && self.raw_header_inspector_.unidirectional_finished(stream_id);
+    const bool notify = !ended_uni && !(stream && stream->unprocessed()) && (has_rx || has_tx || rejection);
     const bool rejected = has_rx && self.peer_rejected_request(stream, rx);
     const auto source = stream && stream->abort_source_ ? *stream->abort_source_ : (has_rx ? http_stream_close_source::peer : http_stream_close_source::local);
     self.retire_stream(stream_id);
@@ -483,11 +485,6 @@ http3_transport_status http3_connection::impl::shutdown_stream(std::int64_t stre
             stream->note_abort(http_stream_close_source::local);
         }
         abort_stream(*stream, halves);
-    } else {
-        if (halves.read_ && (stream_id & 2) == 0) {
-            raw_header_inspector_.abort_stream_read(stream_id);
-        }
-        (void)apply_shutdown(stream_id, halves);
     }
     if (connection_error_) {
         return http3_transport_status::protocol_error;
@@ -499,6 +496,11 @@ http3_transport_status http3_connection::impl::shutdown_stream(std::int64_t stre
         if (rejected) {
             report_unprocessed(*stream);
             return connection_error_ ? http3_transport_status::protocol_error : http3_transport_status::accepted;
+        }
+        if (halves.read_ && (stream_id & 2) != 0) {
+            // RESET_STREAM fixes the final size just like FIN. Keep that
+            // fact until close_stream(), even if the type never arrived.
+            (void)raw_header_inspector_.finish_before_stream_type(stream_id);
         }
         publish_action(stream_id, action, *peer_error, http3_transport_action_origin::peer);
     } catch (...) {

@@ -357,8 +357,8 @@ enum class http_cache_validator_match : std::uint8_t { none,
 // Last-Modified (Date at least 60 seconds later in both responses) identifies
 // the stored response, even if the other validator changes. Invalid or repeated
 // tags reject the update. A weak tag match cannot override a strong validator.
-// With no new ETag or strong date, a matching Last-Modified uses the
-// stored Date to determine strength (RFC 9110 section 8.8.2.2).
+// With no new ETag or strong date, a matching Last-Modified is weak:
+// only the most recent matching stored response is eligible for update.
 // An explicitly supplied Content-Encoding must match the stored coding stack;
 // its absence in a 304 preserves the stored coding.
 [[nodiscard]] http_cache_validator_match match_http_cache_validators(const http_header_range_view& cached_headers, const http_header_range_view& validating_headers, std::optional<std::time_t> rfc850_reference = std::nullopt) noexcept;

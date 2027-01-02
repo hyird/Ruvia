@@ -1437,7 +1437,10 @@ TEST(RuviaHttpPublicApi, cache_validators_etags_content_encoding_and_dates) {
     lm.header("Date", "Wed, 21 Oct 2015 07:29:00 GMT");
     EXPECT_TRUE(merge_304(lm, strong_date));
     EXPECT_EQ(lm.header("Cache-Control"), "max-age=120");
-    EXPECT_EQ(match_validators(lm, {{"Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT"}}), http_cache_validator_match::strong);
+    // A strong stored date cannot promote a weak 304 to a multi-entry update.
+    EXPECT_EQ(match_validators(lm, {{"Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT"}}), http_cache_validator_match::weak);
+    EXPECT_EQ(match_validators(lm, {{"Last-Modified", "Wed, 21 Oct 2015 07:28:00 GMT"}, {"Date", "Wed, 21 Oct 2015 07:28:59 GMT"}}), http_cache_validator_match::weak);
+    EXPECT_EQ(match_validators(lm, strong_date), http_cache_validator_match::strong);
     EXPECT_EQ(match_validators(lm, {{"Last-Modified", "Wed, 21 Oct 2015 07:27:59 GMT"}}), http_cache_validator_match::none);
     EXPECT_FALSE(merge_304(lm, {}));
     http_response unvalidated;
@@ -1498,7 +1501,7 @@ TEST(RuviaHttpPublicApi, cache_validators_etags_content_encoding_and_dates) {
         auto c = make_resp({{"Last-Modified", stored}, {"Date", "Sun, 01 Jan 2017 00:01:00 GMT"}, {"Cache-Control", "max-age=30"}});
         EXPECT_FALSE(merge_304(c, {{"Last-Modified", diff}, {"Cache-Control", "max-age=120"}}));
         EXPECT_TRUE(ruvia::parse_cache_control(c).max_age() == 30U && c.header("Last-Modified") == stored);
-        EXPECT_EQ(match_validators(c, {{"Last-Modified", same}, {"Cache-Control", "max-age=120"}}), http_cache_validator_match::strong);
+        EXPECT_EQ(match_validators(c, {{"Last-Modified", same}, {"Date", "Sun, 01 Jan 2017 00:01:00 GMT"}}), http_cache_validator_match::strong);
         ASSERT_TRUE(merge_304(c, {{"Last-Modified", same}, {"Cache-Control", "max-age=120"}}));
         EXPECT_EQ(ruvia::parse_cache_control(c).max_age(), 120U);
     }
@@ -1507,16 +1510,17 @@ TEST(RuviaHttpPublicApi, cache_validators_etags_content_encoding_and_dates) {
     auto crossing = make_resp({{"Last-Modified", before}, {"Date", leap}});
     EXPECT_EQ(match_validators(crossing, {{"Last-Modified", before}}), http_cache_validator_match::weak);
     crossing.header("Date", mid);
-    EXPECT_EQ(match_validators(crossing, {{"Last-Modified", before}}), http_cache_validator_match::strong);
+    EXPECT_EQ(match_validators(crossing, {{"Last-Modified", before}, {"Date", mid}}), http_cache_validator_match::strong);
     ASSERT_TRUE(merge_304(crossing, {{"Last-Modified", before}, {"Date", mid}, {"ETag", "\"after\""}}));
     EXPECT_EQ(crossing.header("ETag"), "\"after\"");
 
     auto ls = make_resp({{"Last-Modified", leap}, {"Date", "Sun, 01 Jan 2017 00:00:58 GMT"}});
     EXPECT_EQ(match_validators(ls, {{"Last-Modified", "Sat Dec 31 23:59:60 2016"}}), http_cache_validator_match::weak);
     ls.header("Date", "Sun, 01 Jan 2017 00:00:59 GMT");
-    EXPECT_TRUE(match_validators(ls, {{"Last-Modified", "Sat Dec 31 23:59:60 2016"}}) == http_cache_validator_match::strong && match_validators(ls, {{"Last-Modified", mid}}) == http_cache_validator_match::none);
+    EXPECT_EQ(match_validators(ls, {{"Last-Modified", "Sat Dec 31 23:59:60 2016"}, {"Date", "Sun, 01 Jan 2017 00:00:59 GMT"}}), http_cache_validator_match::strong);
+    EXPECT_EQ(match_validators(ls, {{"Last-Modified", mid}}), http_cache_validator_match::none);
     ls.header("Last-Modified", mid);
     EXPECT_EQ(match_validators(ls, {{"Last-Modified", mid}}), http_cache_validator_match::weak);
     ls.header("Date", "Sun, 01 Jan 2017 00:01:00 GMT");
-    EXPECT_EQ(match_validators(ls, {{"Last-Modified", mid}}), http_cache_validator_match::strong);
+    EXPECT_EQ(match_validators(ls, {{"Last-Modified", mid}, {"Date", "Sun, 01 Jan 2017 00:01:00 GMT"}}), http_cache_validator_match::strong);
 }

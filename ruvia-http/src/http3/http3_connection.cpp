@@ -1082,10 +1082,15 @@ http3_transport_status http3_connection::shutdown_stream_read(http_stream_id str
         return http3_transport_status::invalid_state;
     }
     if ((*native_id & 2) != 0) {
-        // Its receive half is the entire stream. Let nghttp3 distinguish
-        // recognized critical streams from ignored unidirectional streams.
-        if (const auto status = close_stream(stream_id, std::nullopt, std::nullopt); status != http3_transport_status::accepted) {
-            return status;
+        // STOP_SENDING is not retirement. Preserve the type so that crossing
+        // bytes on an ignored stream are discarded and credited, not parsed
+        // as another stream header (RFC 9114 §6.2, RFC 9000 §3.5).
+        auto& inspector = impl_->raw_header_inspector_;
+        if (const auto error = inspector.inspect_fin(*native_id); error < 0) {
+            return impl_->fail(error).status_;
+        }
+        if (!peer_error || inspector.unidirectional_finished(*native_id)) {
+            return http3_transport_status::accepted;
         }
     }
     return impl_->shutdown_stream(*native_id, peer_error, http3_transport_action::reset_stream);

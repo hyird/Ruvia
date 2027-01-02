@@ -831,12 +831,12 @@ namespace {
         if (!modified || !validated || *modified != *validated) {
             return http_cache_validator_match::none;
         }
-        if (is_strong_cache_last_modified(cached, *modified, rfc850_reference)) {
-            return http_cache_validator_match::strong;
+        // RFC 9111 §4.3.4 selects the update set by the new response.
+        // A weak date can identify only the most recent matching entry.
+        if (!strong_date) {
+            return http_cache_validator_match::weak;
         }
-        // A strong validator in the 304 cannot fall back to a weak stored
-        // match, even when neither response carries an ETag.
-        return strong_date ? http_cache_validator_match::none : http_cache_validator_match::weak;
+        return is_strong_cache_last_modified(cached, *modified, rfc850_reference) ? http_cache_validator_match::strong : http_cache_validator_match::none;
     }
     return !has_etag && cached.etag_.status_ == unique_lookup_status::absent && cached.modified_.status_ == unique_lookup_status::absent ? http_cache_validator_match::unvalidated : tag_match;
 }

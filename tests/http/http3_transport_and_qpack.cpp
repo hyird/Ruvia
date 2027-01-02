@@ -217,6 +217,33 @@ TEST(Ruvia, http3_fin_prevents_reopening_an_untyped_or_ignored_stream) {
     }
 }
 
+TEST(Ruvia, http3_stopping_an_ignored_stream_preserves_its_type_until_retirement) {
+    http3_peers peers;
+    ASSERT_TRUE(peers.exchange_settings());
+    auto& server = peers.server_;
+    http3_event_log log;
+    constexpr auto accepted = ruvia::http3_transport_status::accepted;
+    ASSERT_EQ(receive_http3_wire(server, 14, "\x21", false, peers.timestamp_, log).status_, accepted);
+    ASSERT_TRUE(has_local_action(log, 14, ruvia::http3_error_code::stream_creation_error, ruvia::http3_transport_action::stop_sending));
+    ASSERT_EQ(server.shutdown_stream_read(14), accepted);
+    log.clear();
+    // The payload looks like another control stream, not a new stream type.
+    const auto crossing = receive_http3_wire(server, 14, std::string_view("\0\x04\0", 3), false, peers.timestamp_, log);
+    ASSERT_EQ(crossing.status_, accepted);
+    EXPECT_EQ(crossing.credit_bytes_, 3U);
+    EXPECT_TRUE(log.transport_actions_.empty());
+
+    constexpr auto error = ruvia::http3_error_code::stream_creation_error;
+    ASSERT_EQ(server.shutdown_stream_read(14, error), accepted);
+    ASSERT_EQ(server.shutdown_stream_read(14, error), accepted);
+    drain_events(server, log);
+    ASSERT_EQ(log.transport_actions_.size(), 1U);
+    EXPECT_EQ(log.transport_actions_.front().origin(), ruvia::http3_transport_action_origin::peer);
+    EXPECT_EQ(receive_http3_wire(server, 14, "late", false, peers.timestamp_, log).status_, ruvia::http3_transport_status::invalid_state);
+    ASSERT_EQ(server.close_stream(14, error, std::nullopt), accepted);
+    EXPECT_FALSE(server.next_event());
+}
+
 TEST(Ruvia, http3_fin_does_not_mask_an_earlier_control_frame_error) {
     for (const bool fin : {false, true}) {
         auto client = ruvia::http3_connection::client();
