@@ -836,6 +836,20 @@ TEST(Ruvia, db_migrator_postgresql_history_lock_loss_order_dns_and_cancellation)
         check_unverifiable_history(peer, db_driver::postgresql, {});
     }
 
+    {
+        peer_type peer(std::vector<std::vector<peer_type::postgres_reply>>{{{.column_ = "", .command_ = "SET"}, {.column_ = "pg_advisory_lock", .rows_ = {""}, .null_rows_ = {true}}}});
+        auto cfg = peer.config();
+        cfg.username_ = "test";
+        cfg.command_timeout_ = 2s;
+        try {
+            (void)db_migrator::run(cfg, single);
+            FAIL() << "migration proceeded without a lock acknowledgement";
+        } catch (const db_error& error) {
+            EXPECT_EQ(error.code(), backend_error_code::protocol_error);
+        }
+        peer.wait_for_disconnects();
+    }
+
     // 2. Locked session lost after unwrapped BEGIN -> fails io_error without opening replacement session.
     {
         const std::array unwrapped{db_migration{{.id_ = "001", .sql_ = "BEGIN", .atomicity_ = db_migration_atomicity::unwrapped}}};
@@ -892,6 +906,20 @@ TEST(Ruvia, db_migrator_mariadb_history_and_lock_cancellation) {
     using namespace std::chrono_literals;
     using peer_type = test::backend_startup_peer;
     const std::array single{db_migration{{.id_ = "001", .sql_ = "CREATE TABLE t(id INT)"}}};
+    for (const bool null : {false, true}) {
+        peer_type peer(std::vector<peer_type::maria_reply>{{.column_ = ""}, {.rows_ = {"0"}, .null_rows_ = {null}}}, peer_type::after_startup::idle);
+        auto cfg = peer.config(db_driver::mariadb);
+        cfg.username_ = "test";
+        cfg.command_timeout_ = 2s;
+        try {
+            (void)db_migrator::run(cfg, single);
+            FAIL() << "migration proceeded without acquiring the lock";
+        } catch (const db_error& error) {
+            EXPECT_EQ(error.code(), backend_error_code::command_failed);
+            EXPECT_EQ(error.kind(), null ? db_error_kind::other : db_error_kind::lock_timeout);
+        }
+        peer.wait_for_disconnects();
+    }
     for (const bool null : {false, true}) {
         peer_type peer(std::vector<peer_type::maria_reply>{{.column_ = ""}, {.rows_ = {"1"}}, {.column_ = ""}, {.rows_ = {"1"}}, {.column_ = "checksum", .rows_ = {""}, .null_rows_ = {null}}, {.column_ = "", .affected_rows_ = 1}, {.column_ = ""}}, peer_type::after_startup::idle);
         check_unverifiable_history(peer, db_driver::mariadb, single);

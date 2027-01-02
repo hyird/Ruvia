@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <exception>
 #include <limits>
+#include <new>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -332,6 +333,7 @@ public:
         }
 
         std::exception_ptr failure;
+        bool allocation_failed = false;
         try {
             co_await runtime.connect();
             ::ruvia::capability_scope capability_scope(worker);
@@ -345,8 +347,14 @@ public:
             if (driver == db_driver::mariadb) {
                 (void)co_await executor.execute("DO RELEASE_LOCK(?)", lock_name);
             } else {
-                (void)co_await executor.query("SELECT pg_advisory_unlock(hashtextextended($1 || current_database()::text, 0))", lock_name);
+                const auto unlocked = co_await executor.query("SELECT pg_advisory_unlock(hashtextextended($1 || current_database()::text, 0))", lock_name);
+                if (db_result_access::single_field(unlocked).as<bool>() != true) {
+                    throw db_error(backend_error_code::command_failed, driver, "database migration lock was not held");
+                }
             }
+        } catch (const std::bad_alloc&) {
+            allocation_failed = true;
+            failure = std::current_exception();
         } catch (...) {
             failure = std::current_exception();
         }
@@ -354,12 +362,14 @@ public:
         runtime.close_now();
         try {
             co_await runtime.join_after_operations();
+        } catch (const std::bad_alloc&) {
+            throw;
         } catch (...) {
             if (failure == nullptr) {
                 failure = std::current_exception();
             }
         }
-        if (const auto cause = interrupt->cause()) {
+        if (const auto cause = interrupt->cause(); cause && !allocation_failed) {
             throw migration_interrupt_error(driver, *cause);
         }
         if (failure != nullptr) {
@@ -388,11 +398,14 @@ private:
             // division by 1000 keeps the SQL integer safely in range.
             const auto lock_seconds = std::chrono::ceil<std::chrono::seconds>(lock_timeout).count();
             std::array<db_value, 2> lock_params{db_value{lock_name}, db_value{lock_seconds}};
-            auto lock_result = co_await executor.query("SELECT GET_LOCK(?, ?)", std::span<const db_value>(lock_params));
-            // GET_LOCK answers 0 on timeout and NULL on error rather than
-            // failing the statement, so the wait has to be read out of the row.
-            if (lock_result.size() != 1 || lock_result[0].empty() || lock_result[0][0].as<bool>() != true) {
-                throw std::runtime_error("database migration lock could not be acquired");
+            const auto lock_result = co_await executor.query("SELECT GET_LOCK(?, ?)", std::span<const db_value>(lock_params));
+            // GET_LOCK reports contention and errors as distinct scalar results.
+            const auto acquired = db_result_access::single_field(lock_result).as<bool>();
+            if (!acquired) {
+                throw db_error(backend_error_code::command_failed, driver, "database migration lock could not be acquired");
+            }
+            if (!*acquired) {
+                throw db_error(backend_error_code::command_failed, driver, "database migration lock wait timed out", {.kind_ = db_error_kind::lock_timeout});
             }
             co_return;
         }
@@ -412,7 +425,10 @@ private:
         (void)co_await std::move(set_timeout);
         // Explicit and default libpq configurations for the same database
         // must take the same lock.
-        (void)co_await executor.query("SELECT pg_advisory_lock(hashtextextended($1 || current_database()::text, 0))", lock_name);
+        const auto lock_result = co_await executor.query("SELECT pg_advisory_lock(hashtextextended($1 || current_database()::text, 0))", lock_name);
+        if (db_result_access::single_field(lock_result).is_null()) {
+            throw db_error(backend_error_code::protocol_error, driver, "database migration lock returned NULL");
+        }
         (void)co_await executor.execute("RESET lock_timeout");
     }
 
@@ -446,7 +462,7 @@ private:
                 pending_digests.push_back(digest);
                 continue;
             }
-            const auto value = existing.front()[0].raw_text();
+            const auto value = db_result_access::single_field(existing).raw_text();
             if (!value || *value != encode_lower_hex(checksum_text, digest)) {
                 throw migration_drift(migration.id());
             }
@@ -464,7 +480,7 @@ private:
         // Looking up only the supplied ids cannot detect rows that the plan
         // omits, even if added migrations keep the plan's total length intact.
         const auto history_count = co_await executor.query(build_count_migrations_sql(options.table_, driver));
-        if (history_count.front()[0].as<std::uint64_t>() != report.skipped_.size()) {
+        if (db_result_access::single_field(history_count).as<std::uint64_t>() != report.skipped_.size()) {
             throw std::runtime_error("database migration plan omits already-applied migrations; migrations are append-only");
         }
         if (pending_digests.empty()) {
