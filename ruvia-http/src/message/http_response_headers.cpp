@@ -531,16 +531,8 @@ std::optional<http_response_header> http_response_headers::make_static_header(st
 }
 
 void http_response_headers::release_header(http_response_header& header_value) noexcept {
-    const char* const bytes = std::exchange(header_value.bytes_, nullptr);
-    const bool owned = std::exchange(header_value.owned_, false);
-    header_value.name_size_ = 0;
-    header_value.value_size_ = 0;
-    header_value.known_bit_ = 0;
-    header_value.append_ = false;
-    header_value.received_ = false;
-    if (owned && bytes != nullptr) {
-        const std::unique_ptr<const char[]> retired(bytes);
-    }
+    const std::unique_ptr<const char[]> retired(header_value.owned_ ? header_value.bytes_ : nullptr);
+    header_value = {};
 }
 
 void http_response_headers::truncate(iterator new_end) noexcept {
@@ -1095,9 +1087,7 @@ struct http_response_headers::batch_builder final {
         if (fields.size() > available || additional_fields > available - fields.size()) {
             throw std::length_error("HTTP response header table is too large");
         }
-        if (fields.size() > inline_capacity) {
-            incoming.reserve(fields.size());
-        }
+        incoming.reserve(fields.size());
         std::size_t generated_cookies = 0;
         for (const auto field : fields) {
             const bool received = batch_mode == mode::forward || field.forwarded();
@@ -1118,22 +1108,16 @@ struct http_response_headers::batch_builder final {
                 ++generated_cookies;
             }
             const auto first = incoming.find_header_index(field.name(), bit);
-            if (!first) {
-                auto prepared = builtin ? *builtin : incoming.make_owned_header(field.name(), field.value(), bit);
-                prepared.received_ = received;
-                const auto pos = incoming.size();
-                (void)incoming.append_header(prepared);
-                incoming.record_known_header_index(bit, pos);
-                continue;
+            if (first) {
+                detail::require_appendable_header(classification, incoming, field.value(), role);
+                incoming.data()[*first].append_ = true;
             }
-            detail::require_appendable_header(classification, incoming, field.value(), role);
-            auto& retained = incoming.data()[*first];
-            const auto name = bit == detail::response_header_set_cookie ? std::string_view("Set-Cookie") : field.name();
+            const auto name = first && bit == detail::response_header_set_cookie ? std::string_view("Set-Cookie") : field.name();
             auto prepared = builtin && builtin->name() == name ? *builtin : incoming.make_owned_header(name, field.value(), bit);
             prepared.received_ = received;
-            prepared.append_ = true;
-            retained.append_ = true;
-            (void)incoming.append_header(prepared);
+            prepared.append_ = first.has_value();
+            incoming.record_known_header_index(bit, incoming.size());
+            (void)incoming.append_prepared_header(prepared);
         }
 
         if (generated_cookies > 1 && !detail::unique_generated_cookie_names(fields)) {
@@ -1155,10 +1139,13 @@ struct http_response_headers::batch_builder final {
             }
         }
         http_response_headers staged;
-        const auto emit = [&](http_response_header field) noexcept {
-            const auto pos = staged.size();
+        auto trailing = incoming.size();
+        const auto transfer = [&](std::size_t index) noexcept {
+            // Keep the name searchable in incoming until all original lines are matched.
+            auto& field = incoming.data()[index];
+            staged.record_known_header_index(field.known_bit_, staged.size());
             (void)staged.append_prepared_header(field);
-            staged.record_known_header_index(field.known_bit_, pos);
+            field.owned_ = false;
         };
         for (std::size_t i = 0; i < original_size; ++i) {
             const auto& field = original->data()[i];
@@ -1168,11 +1155,9 @@ struct http_response_headers::batch_builder final {
             if (const auto first = incoming.find_header_index(field.name(), field.known_bit_)) {
                 if (batch_mode != mode::freshen && !placed.mutable_view()[*first]) {
                     staged.reserve(staged.size() + 1);
-                    auto& src = incoming.data()[*first];
-                    const auto transferred = src;
-                    src.owned_ = false;
+                    transfer(*first);
                     placed.mutable_view()[*first] = true;
-                    emit(transferred);
+                    --trailing;
                 }
                 continue;
             }
@@ -1181,21 +1166,12 @@ struct http_response_headers::batch_builder final {
             (void)staged.append_header(copy);
             staged.record_known_header_index(copy.known_bit_, pos);
         }
-        std::size_t trailing = 0;
-        for (std::size_t i = 0; i < incoming.size(); ++i) {
-            if (batch_mode == mode::freshen || !placed.view()[i]) {
-                ++trailing;
-            }
-        }
         if (const auto count = staged.size() + trailing; count > inline_capacity) {
             staged.reserve(count + additional_fields);
         }
         for (std::size_t i = 0; i < incoming.size(); ++i) {
             if (batch_mode == mode::freshen || !placed.view()[i]) {
-                auto& src = incoming.data()[i];
-                const auto transferred = src;
-                src.owned_ = false;
-                emit(transferred);
+                transfer(i);
             }
         }
         return staged;
@@ -1258,17 +1234,21 @@ void http_response_headers::transfer_from_impl(const http_response_headers& sour
         }
         return marks.mutable_view();
     };
-    if (mode == http_response_header_transfer::assign && (source.known_header_bits_ & detail::response_header_set_cookie) != 0 && (known_header_bits_ & detail::response_header_set_cookie) != 0) {
+    const auto* const original = data();
+    const auto mark_removals = [&](std::size_t first, auto matches) {
         const auto m = ensure_marks();
-        for (std::size_t i = 0; i < original_size; ++i) {
-            if (data()[i].known_bit_ == detail::response_header_set_cookie && !m[i].remove_) {
+        for (auto i = first; i < original_size; ++i) {
+            if (!m[i].remove_ && matches(original[i])) {
                 m[i].remove_ = true;
                 ++removed;
             }
         }
+    };
+    if (mode == http_response_header_transfer::assign && (source.known_header_bits_ & known_header_bits_ & detail::response_header_set_cookie) != 0) {
+        mark_removals(0, [](const auto& field) {
+            return field.known_bit_ == detail::response_header_set_cookie;
+        });
     }
-
-    const auto* const original = data();
     for (std::size_t src_idx = 0; src_idx < source.size(); ++src_idx) {
         const auto& src = source.data()[src_idx];
         const auto bit = src.known_bit_;
@@ -1291,13 +1271,9 @@ void http_response_headers::transfer_from_impl(const http_response_headers& sour
                         if (replace) {
                             target_slot = index;
                         }
-                        const auto m = ensure_marks();
-                        for (auto i = index + (replace ? 1U : 0U); i < original_size; ++i) {
-                            if (!m[i].remove_ && original[i].known_bit_ == bit && detail::set_cookie_name(original[i].value()) == name) {
-                                m[i].remove_ = true;
-                                ++removed;
-                            }
-                        }
+                        mark_removals(index + (replace ? 1U : 0U), [bit, name](const auto& field) {
+                            return field.known_bit_ == bit && detail::set_cookie_name(field.value()) == name;
+                        });
                     } else {
                         ensure_marks()[*first].plural_ = true;
                     }
@@ -1307,13 +1283,9 @@ void http_response_headers::transfer_from_impl(const http_response_headers& sour
                     continue;
                 }
                 if (original[*first].append_) {
-                    const auto m = ensure_marks();
-                    for (std::size_t i = *first + 1; i < original_size; ++i) {
-                        if (!m[i].remove_ && detail::response_header_matches(original[i], src.name(), bit)) {
-                            m[i].remove_ = true;
-                            ++removed;
-                        }
-                    }
+                    mark_removals(*first + 1, [&src, bit](const auto& field) {
+                        return detail::response_header_matches(field, src.name(), bit);
+                    });
                 }
                 target_slot = *first;
             } else {
