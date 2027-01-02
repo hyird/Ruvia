@@ -132,7 +132,7 @@ wait_bounds::wait_bounds(wait_bounds&& other) noexcept :
 
 void wait_bounds::start(const char* affinity_message) & {
     wait_.start();
-    if (!worker_.is_current()) {
+    if (!detail::worker_ref_access::can_resume_here(worker_)) {
         throw std::logic_error(affinity_message != nullptr ? affinity_message : "wait must run on its bound worker");
     }
     deadline_ = operation_deadline(timeout_);
@@ -251,8 +251,8 @@ void worker_timer_queue::grow_slots() {
 }
 
 bool worker_timer_queue::schedule(worker_dispatcher& dispatcher, worker_timer_registration& registration, std::chrono::steady_clock::time_point deadline_value, move_only_function<void(worker_timer_status) noexcept>&& completion, timer_kind kind) {
-    if (!dispatcher.is_current()) {
-        throw std::logic_error("worker timers must be scheduled on their worker");
+    if (!dispatcher.is_current() || !dispatcher.attached()) {
+        throw std::logic_error("worker timers must be scheduled on their attached worker");
     }
     if (registration.scheduling_) {
         throw std::logic_error("worker timer registration is already active");

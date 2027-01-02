@@ -22,8 +22,8 @@ void worker_cancellation_registration::arm(const worker_ref& worker, const stop_
     if (cancel_) {
         throw std::logic_error("worker cancellation registration is already armed");
     }
-    if (!worker.is_current()) {
-        throw std::logic_error("worker cancellation must be armed on its worker");
+    if (!detail::worker_ref_access::can_resume_here(worker)) {
+        throw std::logic_error("worker cancellation must be armed on its attached worker");
     }
     if (!cancel) {
         throw std::invalid_argument("worker cancellation requires a callback");
@@ -36,6 +36,11 @@ void worker_cancellation_registration::arm(const worker_ref& worker, const stop_
     auto notify = [this]() noexcept {
         auto& dispatcher = *detail::worker_dispatcher::of(worker_);
         if (dispatcher.is_current()) {
+            // The terminal shutdown hook retains affinity after detachment,
+            // but delivery has ended just as it has for foreign producers.
+            if (!dispatcher.attached()) {
+                return;
+            }
             // The callback may reset, rearm or destroy this registration.
             const auto callback = cancel_;
             callback();

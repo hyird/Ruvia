@@ -50,9 +50,14 @@ asio::io_context::executor_type asio_executor(const worker_ref& worker_value) {
     return dispatcher->executor();
 }
 
+bool detail::worker_ref_access::can_resume_here(const worker_ref& worker) noexcept {
+    const auto* dispatcher = worker_dispatcher::of(worker);
+    return dispatcher && dispatcher->is_current() && dispatcher->attached();
+}
+
 bool yield_operation::await_ready() {
     wait_.start();
-    if (!worker_.is_current()) {
+    if (!detail::worker_ref_access::can_resume_here(worker_)) {
         throw std::logic_error("yield operation must run on its bound worker");
     }
     return false;

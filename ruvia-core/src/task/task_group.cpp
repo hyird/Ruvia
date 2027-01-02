@@ -52,7 +52,7 @@ task_group::~task_group() {
 }
 
 void task_group::spawn(task<void>&& task_value) & {
-    if (!worker_.is_current()) {
+    if (!detail::worker_ref_access::can_resume_here(worker_)) {
         throw std::logic_error("task_group spawn must run on its bound worker");
     }
     if (!join_.open()) {

@@ -27,8 +27,11 @@
 
 #include "core/handoff_fixture.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/async_event.h"
 #include "ruvia/move_only_function.h"
+#include "ruvia/stop_token.h"
 #include "ruvia/task_combinators.h"
+#include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_pool.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
@@ -227,6 +230,50 @@ TEST(Ruvia, worker_runtime_reentrant_hook_control_and_cold_drain_contracts) {
         runtime.join();
         EXPECT_TRUE(shutdowns == 1 && comp_ok && shut_ok && self_join_err && lifetime.expired() && runtime.state() == state::stopped);
     }
+}
+
+TEST(Ruvia, worker_runtime_shutdown_ends_local_delivery_after_detach) {
+    ruvia::worker_runtime runtime;
+    const auto worker = runtime.worker();
+    ruvia::stop_source stop;
+    ruvia::worker_cancellation_registration registration;
+    unsigned calls = 0;
+    const auto cancel = [&calls]() noexcept {
+        ++calls;
+    };
+    runtime.configure({
+        .finalize_ = [&registration, &worker, &stop, &cancel]() noexcept {
+        registration.arm(worker, stop.token(), cancel);
+    },
+        .shutdown_ = [&registration, &worker, &stop, &cancel]() noexcept {
+        EXPECT_TRUE(worker.is_current());
+        EXPECT_FALSE(worker.valid());
+        stop.request_stop();
+        registration.reset();
+        EXPECT_THROW(registration.arm(worker, stop.token(), cancel), std::logic_error);
+        ruvia::worker_timer_registration timer;
+        EXPECT_THROW((void)timer.schedule(worker, std::chrono::steady_clock::now(), [](ruvia::worker_timer_status) noexcept {}), std::logic_error);
+    },
+    });
+    runtime.join();
+    EXPECT_TRUE(stop.stop_requested());
+    EXPECT_EQ(calls, 0U);
+}
+
+TEST(Ruvia, worker_runtime_shutdown_rejects_waits_without_a_resume_queue) {
+    ruvia::worker_runtime runtime;
+    const auto worker = runtime.worker();
+    ruvia::worker_signal signal(worker);
+    ruvia::async_event event;
+    bool shutdown = false;
+    runtime.configure({.shutdown_ = [&worker, &signal, &event, &shutdown]() noexcept {
+        shutdown = true;
+        EXPECT_THROW((void)ruvia::yield(worker).await_ready(), std::logic_error);
+        EXPECT_THROW((void)signal.wait().await_ready(), std::logic_error);
+        EXPECT_THROW((void)event.wait_for_cleanup(worker).await_ready(), std::logic_error);
+    }});
+    runtime.join();
+    EXPECT_TRUE(shutdown);
 }
 
 TEST(Ruvia, worker_runtime_shutdown_rejects_blocking_waits_after_detach) {

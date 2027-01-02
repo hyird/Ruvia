@@ -414,6 +414,8 @@ namespace detail {
 
 // What core's own inline headers need beyond the public worker_ref surface.
 struct worker_ref_access final {
+    // Terminal shutdown retains owner identity but has no resume queue.
+    [[nodiscard]] static bool can_resume_here(const worker_ref& worker) noexcept;
     static void defer_or_terminate(const worker_ref& worker, move_only_function<void()> task) noexcept;
     static void resume_later_or_inline(const worker_ref& worker, std::coroutine_handle<> continuation) noexcept;
     [[nodiscard]] static bool timers_stopping(const worker_ref& worker) noexcept;

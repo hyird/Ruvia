@@ -20,7 +20,9 @@ worker_signal::wait_operation::~wait_operation() {
 
 bool worker_signal::wait_operation::await_ready() {
     wait_.start();
-    signal_->require_current_worker();
+    if (!detail::worker_ref_access::can_resume_here(signal_->worker_)) {
+        throw std::logic_error("worker signal wait must run on its attached worker");
+    }
     return signal_->take_pending();
 }
 

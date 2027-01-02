@@ -475,7 +475,7 @@ public:
     }
 
     [[nodiscard]] static task<void> async_join(std::weak_ptr<impl_type> target, worker_ref caller) {
-        if (!caller.is_current()) {
+        if (!detail::worker_ref_access::can_resume_here(caller)) {
             throw std::logic_error("worker async join must run on its caller worker");
         }
         // Destruction joins before releasing the runtime's reference. A cold
