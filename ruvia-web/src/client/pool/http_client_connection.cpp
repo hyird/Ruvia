@@ -202,7 +202,9 @@ void http_client_connection::close() noexcept {
     connected_ = false;
     protocol_ = protocol_type::unknown;
 #ifdef RUVIA_ENABLE_HTTP2
-    if (http2_streams_.empty()) {
+    // The preface borrows session buffers before the reader and writer
+    // tasks exist. Its connect_attempt closes again after the I/O retires.
+    if (dialing_ == nullptr && http2_streams_.empty()) {
         http2_.reset();
     }
 #endif

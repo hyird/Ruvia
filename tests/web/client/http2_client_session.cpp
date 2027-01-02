@@ -1130,6 +1130,33 @@ TEST(Ruvia, http2_client_draining_session_bounds_acquire_and_yields_to_free_slot
     });
 }
 
+TEST(Ruvia, http2_client_removal_retires_preface_without_submitting_a_request) {
+    run_h2(
+        [](scripted_origin& origin) -> asio::awaitable<void> {
+        auto socket = co_await origin.acceptor().async_accept(asio::use_awaitable);
+        auto watched = origin.watch_scoped(socket.lowest_layer());
+        // Withhold SETTINGS so removal must interrupt the preface itself.
+        std::array<char, 64> bytes;
+        (void)co_await socket.async_read_some(asio::buffer(bytes), asio::use_awaitable);
+        origin.advance();
+        const auto error = co_await drain_until_error(socket);
+        EXPECT_TRUE(error == asio::error::eof || error == asio::error::connection_reset) << error.message();
+    },
+        [](ruvia::http_client_config&) {},
+        [](ruvia::http_client& client, scripted_origin& origin, ruvia::task_group& requests) -> ruvia::task<void> {
+        requests.spawn([](ruvia::http_client& owner, scripted_origin& peer) -> ruvia::task<void> {
+            co_await peer.reach(1);
+            EXPECT_TRUE(owner.remove("default"));
+        }(client, origin));
+        auto response = co_await client.executor().get("/preface").send();
+        EXPECT_FALSE(response);
+        if (!response) {
+            EXPECT_EQ(response.error().code(), ruvia::make_error_code(ruvia::http_client_errc::closing));
+            EXPECT_FALSE(response.error().request_written());
+        }
+    });
+}
+
 TEST(Ruvia, http2_client_preserves_protocol_failure_immediately_after_settings) {
     run_h2(
         [](scripted_origin& origin) -> asio::awaitable<void> {
