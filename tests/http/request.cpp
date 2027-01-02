@@ -1469,6 +1469,22 @@ TEST(Ruvia, csv_header_is_optional_and_uses_registered_values) {
     EXPECT_TRUE(is_valid_http_content_type_field_value("text/plain;header=yes"));
 }
 
+TEST(Ruvia, atom_document_type_is_optional_and_case_insensitive) {
+    for (const auto type : {"application/atom+xml", "Application/Atom+XML;type=ENTRY", R"(application/atom+xml;type="FeEd")", "application/example;type=other"}) {
+        EXPECT_TRUE(is_valid_http_content_type_field_value(type)) << type;
+        EXPECT_TRUE(is_valid_http_request_application_field("Accept", type)) << type;
+        EXPECT_TRUE(is_valid_http_response_field("Accept-Patch", type)) << type;
+        EXPECT_TRUE(is_valid_http_response_field("Accept-Query", type)) << type;
+    }
+    EXPECT_TRUE(is_valid_http_response_field("Content-Type", R"(application/atom+xml;TYPE="en\try")"));
+    for (const auto type : {"application/atom+xml;type=entries", R"(application/atom+xml;type="")", R"(application/atom+xml;type="feed ")"}) {
+        EXPECT_FALSE(is_valid_http_content_type_field_value(type)) << type;
+        EXPECT_FALSE(is_valid_http_request_application_field("Accept", type)) << type;
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Patch", type)) << type;
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Query", type)) << type;
+    }
+}
+
 TEST(Ruvia, vcard_content_and_advertisements_cannot_override_utf8) {
     for (const auto type : {"text/vcard", "text/vcard;version=4.0;charset=UTF-8", R"(Text/VCard;Charset="Ut\F-8")"}) {
         EXPECT_TRUE(is_valid_http_content_type_field_value(type)) << type;

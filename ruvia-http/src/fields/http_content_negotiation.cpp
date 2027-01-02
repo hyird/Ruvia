@@ -102,7 +102,7 @@ enum class parameter_role : std::uint8_t { media_type,
 // HTTP and Structured Fields supply the same token or quoted spelling.
 [[nodiscard]] bool valid_registered_parameter(const http_media_type_parts& parts, std::string_view name, std::string_view value, parameter_role role) noexcept {
     if (!http_ascii_equals_ignore_case(parts.type_, "text")) {
-        return true;
+        return !parts.equals("application", "atom+xml") || !http_ascii_equals_ignore_case(name, "type") || valid_http_atom_type(value);
     }
     // RFC 3676 §4 defines fallbacks for unknown values on receipt only.
     if (role != parameter_role::checked_media_type && http_ascii_equals_ignore_case(parts.subtype_, "plain")) {

@@ -107,7 +107,7 @@ public:
     void finish_remote_stream(http2_stream_state& stream, binary_trailer_decoder* trailers = nullptr);
     void on_rst_stream_frame(const nghttp2_frame& frame);
     void on_goaway_frame(const nghttp2_frame& frame);
-    [[nodiscard]] std::optional<http2_error_code> overwritten_setting_error(std::span<const http2_setting_entry> settings) noexcept;
+    [[nodiscard]] std::optional<http2_error_code> ordered_settings_error(std::span<const http2_setting_entry> settings) noexcept;
     void on_settings_frame(const nghttp2_frame& frame);
     void on_ping_frame(const nghttp2_frame& frame);
     void on_priority_update_frame(std::string_view payload);

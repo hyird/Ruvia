@@ -1,7 +1,6 @@
 // HTTP/2 wire observation and inbound/outbound frame callback dispatch.
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -326,59 +325,48 @@ int http2_engine::on_frame_recv(const nghttp2_frame& frame) {
     return 0;
 }
 
-// RFC 9113 §§6.5.2-3: nghttp2 validates the last occurrence of each
-// setting. Check only the values it replaces before applying the frame.
-std::optional<http2_error_code> http2_engine::overwritten_setting_error(std::span<const http2_setting_entry> settings) noexcept {
+// RFC 9113 §§6.5.2-3: nghttp2 coalesces repeated settings. Validate in
+// wire order, not the order in which a later entry overwrites an earlier one.
+std::optional<http2_error_code> http2_engine::ordered_settings_error(std::span<const http2_setting_entry> settings) noexcept {
     using id = http2_setting_id;
-    std::array<const http2_setting_entry*, static_cast<std::size_t>(id::no_rfc7540_priorities) + 1> previous{};
+    bool connect_enabled = peer_settings_ && peer_settings_->enable_connect_protocol_;
     std::uint32_t peak_window = 0;
-    for (const auto& entry : settings) {
-        const auto index = static_cast<std::size_t>(entry.id_);
-        if (index >= previous.size()) {
-            continue;
-        }
-        const auto* old = std::exchange(previous[index], &entry);
-        if (!old) {
-            continue;
-        }
-        const auto value = old->value_;
-        switch (entry.id_) {
+    std::uint32_t last_window = 0;
+    bool invalid = false;
+    for (const auto& [name, value] : settings) {
+        switch (name) {
             case id::initial_window_size:
                 if (value > NGHTTP2_MAX_WINDOW_SIZE) {
                     return http2_error_code::flow_control_error;
                 }
                 peak_window = (std::max)(peak_window, value);
+                last_window = value;
                 break;
             case id::max_frame_size:
-                if (value < http2_default_max_frame_size || value > http2_max_frame_size) {
-                    return http2_error_code::protocol_error;
-                }
+                invalid = value < http2_default_max_frame_size || value > http2_max_frame_size;
                 break;
             case id::enable_push:
-                if (value > 1 || (role_ == http_connection_role::client && value != 0)) {
-                    return http2_error_code::protocol_error;
-                }
+                invalid = value > 1 || (role_ == http_connection_role::client && value != 0);
                 break;
             case id::enable_connect_protocol:
-                // RFC 8441 §3: a server cannot withdraw a previous 1,
-                // including one advertised in an earlier SETTINGS frame.
-                if (value > 1 || (role_ == http_connection_role::client && ((value == 1 && entry.value_ == 0) || (value == 0 && peer_settings_ && peer_settings_->enable_connect_protocol_)))) {
-                    return http2_error_code::protocol_error;
-                }
+                // RFC 8441 §3: a server cannot withdraw a previous 1.
+                invalid = value > 1 || (role_ == http_connection_role::client && connect_enabled && value == 0);
+                connect_enabled = value == 1;
                 break;
             case id::no_rfc7540_priorities:
                 // RFC 9218 §2.1: the first SETTINGS frame fixes this value.
-                if (value > 1 || (peer_settings_ && value != static_cast<std::uint32_t>(peer_settings_->no_rfc7540_priorities_))) {
-                    return http2_error_code::protocol_error;
-                }
+                invalid = value > 1 || (peer_settings_ && value != static_cast<std::uint32_t>(peer_settings_->no_rfc7540_priorities_));
                 break;
             default:
                 break;
         }
+        if (invalid) {
+            break;
+        }
     }
-    // Only a transient peak above both endpoints of the change can hide
-    // an overflow of an active stream's window (RFC 9113 §6.9.2).
-    if (peak_window != 0 && peak_window > previous[static_cast<std::size_t>(id::initial_window_size)]->value_) {
+    // nghttp2 checks the final window unless we stop before handing it
+    // the frame. An earlier overflow takes precedence (RFC 9113 §6.9.2).
+    if (peak_window > last_window || (invalid && peak_window != 0)) {
         const auto initial = peer_setting(NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE);
         if (peak_window > initial) {
             const auto limit = NGHTTP2_MAX_WINDOW_SIZE - static_cast<std::int32_t>(peak_window - initial);
@@ -392,6 +380,9 @@ std::optional<http2_error_code> http2_engine::overwritten_setting_error(std::spa
                 return http2_error_code::flow_control_error;
             }
         }
+    }
+    if (invalid) {
+        return http2_error_code::protocol_error;
     }
     return std::nullopt;
 }

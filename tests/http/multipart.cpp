@@ -499,10 +499,10 @@ TEST(Ruvia, multipart_subtype_parameters_are_checked_after_decoding) {
     const auto wire = [](std::string_view type) {
         return "--outer\r\nContent-Disposition: form-data; name=file\r\nContent-Type: " + std::string(type) + "\r\n\r\ndata\r\n--outer--\r\n";
     };
-    for (const std::string_view type : {"text/csv", "Text/CSV; header*1=ent; HEADER*0*=us-ascii''pr%65s", R"(text/csv;header="abs\ent")"}) {
+    for (const std::string_view type : {"application/atom+xml", "Application/Atom+XML; TYPE*1=Ry; type*0*=us-ascii''En%54", "text/csv", "Text/CSV; header*1=ent; HEADER*0*=us-ascii''pr%65s", R"(text/csv;header="abs\ent")"}) {
         expect_both_parsers(wire(type), options, std::array{expected_part{"file", "data", std::nullopt, type}});
     }
-    for (const auto type : {"text/csv;header=yes", "text/csv;header*1=present", "text/csv;header*0=absent;header*1=x", R"(text/csv;header="")"}) {
+    for (const auto type : {"application/atom+xml;type=article", "application/atom+xml;type*1=feed", "text/csv;header=yes", "text/csv;header*1=present", "text/csv;header*0=absent;header*1=x", R"(text/csv;header="")"}) {
         expect_both_fail(wire(type), options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
     }
     constexpr std::string_view markdown = "text/markdown; charset*1=8; charset*0*=us-ascii''UTF%2D; variant*1=Mark; variant*0*=us-ascii''Comm%6Fn";

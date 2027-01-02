@@ -444,28 +444,30 @@ void http3_raw_header_inspector::inspect_origin(std::span<const std::byte> bytes
 void http3_raw_header_inspector::inspect_settings(std::span<const std::byte> payload, bool ended) noexcept {
     // Only the first frame supplies peer settings. nghttp3 rejects a second
     // frame, which may already be in this same input (RFC 9114 §7.2.4).
-    if (settings_phase_ == settings_phase::complete || settings_phase_ == settings_phase::invalid) {
+    if (settings_phase_ == settings_phase::complete) {
         return;
     }
     while (const auto number = control_integer_.take(payload)) {
         if (settings_phase_ != settings_phase::identifier) {
-            if (settings_phase_ == settings_phase::connect_value && *number > 1) {
-                settings_phase_ = settings_phase::invalid;
+            // Reject a complete pair before a later parameter can mask
+            // its error. A truncated value is still a frame error (§7.1).
+            if (settings_phase_ == settings_phase::rejected_value || (settings_phase_ == settings_phase::boolean_value && *number > 1)) {
+                record_protocol_error(NGHTTP3_ERR_H3_SETTINGS_ERROR);
                 return;
             }
             settings_phase_ = settings_phase::identifier;
             continue;
         }
         const auto bit = setting_bit(*number);
-        // RFC 9114 §§7.2.4.1, 11.2.2: nghttp3 rejects reserved IDs 2–5 but not 0.
-        if (*number == 0 || (setting_ids_ & bit) != 0) {
-            settings_phase_ = settings_phase::invalid;
-            return;
+        // RFC 9114 §§7.2.4.1, 11.2.2: reserved IDs are not extensions.
+        if (*number == 0 || (*number >= 2 && *number <= 5) || (setting_ids_ & bit) != 0) {
+            settings_phase_ = settings_phase::rejected_value;
+            continue;
         }
         setting_ids_ |= bit;
-        // nghttp3 ignores ENABLE_CONNECT_PROTOCOL on servers. Its value
-        // must still be Boolean (RFC 9220 §3, RFC 8441 §3).
-        settings_phase_ = role_ == http_connection_role::server && *number == 0x08 ? settings_phase::connect_value : settings_phase::value;
+        // ENABLE_CONNECT_PROTOCOL and H3_DATAGRAM are Boolean in both
+        // directions (RFC 9220 §3, RFC 8441 §3, RFC 9297 §2.1.1).
+        settings_phase_ = *number == 0x08 || *number == 0x33 ? settings_phase::boolean_value : settings_phase::value;
     }
     // RFC 9114 §§7.1, 7.2.4: a partial identifier still needs a value;
     // after a value there must be room for a whole pair or no bytes left.

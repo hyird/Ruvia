@@ -1457,6 +1457,21 @@ TEST(Ruvia, http3_settings_reject_reserved_ids_and_invalid_connect_values_in_bot
     }
 }
 
+TEST(Ruvia, http3_settings_fail_at_the_first_complete_invalid_pair) {
+    for (const auto& pair : {std::string("\0\0", 2), std::string("\x06\x01\x06\x02"), std::string("\x08\x02"), std::string("\x33\x02")}) {
+        auto server = ruvia::http3_connection::server();
+        std::uint64_t timestamp = 1;
+        http3_event_log log;
+        std::string control(1, '\0');
+        append_http3_wire_frame(control, 4, pair + "\x21\x01");
+        // Another parameter is still in flight, but cannot repair this pair.
+        const auto prefix = std::string_view(control).substr(0, control.size() - 2);
+        const auto result = receive_http3_wire(server, 2, prefix, false, timestamp, log);
+        EXPECT_EQ(result.error_code_, ruvia::http3_error_code::settings_error);
+        EXPECT_FALSE(server.peer_settings());
+    }
+}
+
 TEST(Ruvia, http3_settings_reject_repeated_known_ids_without_publishing_ambiguous_limits) {
     for (const char id : {'\x01', '\x06', '\x07', '\x08', '\x33'}) {
         auto client = ruvia::http3_connection::client();

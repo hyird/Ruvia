@@ -36,6 +36,7 @@ enum class external_transfer { other,
     ftp,
     tftp };
 [[nodiscard]] external_transfer http_external_transfer(std::string_view access) noexcept;
+[[nodiscard]] bool valid_http_atom_type(std::string_view value) noexcept;
 [[nodiscard]] bool valid_http_csv_header(std::string_view value) noexcept;
 [[nodiscard]] bool valid_http_markdown_variant(std::string_view value) noexcept;
 [[nodiscard]] bool valid_http_calendar_parameter(std::string_view name, std::string_view value) noexcept;

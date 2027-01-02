@@ -419,7 +419,7 @@ int http2_engine::receive_input(std::string_view input) {
                 payload_bytes = (std::min)(input.size() - header_bytes, inbound_payload_remaining_);
                 const auto settings = wire_observer_.on_frame_payload_chunk(input.substr(0, payload_bytes), payload_bytes == inbound_payload_remaining_);
                 if (!settings.empty()) {
-                    if (const auto error = overwritten_setting_error(settings)) {
+                    if (const auto error = ordered_settings_error(settings)) {
                         fail_connection(*error);
                         return 0;
                     }

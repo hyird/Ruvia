@@ -1008,6 +1008,19 @@ TEST(Ruvia, http2_settings_validate_overwritten_values_before_acknowledging) {
         EXPECT_FALSE(has_frame(frames, ruvia::http2_frame_type::settings, 0));
     }
 
+    // The first violation wins, even if its replacement comes last.
+    for (const bool window_first : {false, true}) {
+        auto client = client_without_preface();
+        const auto window = setting_payload(id::initial_window_size, 0x80000000U);
+        const auto frame = setting_payload(id::max_frame_size, 16383);
+        const auto repaired = setting_payload(id::max_frame_size, 16384) + setting_payload(id::initial_window_size, 65535);
+        const auto wire = settings_frame((window_first ? window + frame : frame + window) + repaired);
+        EXPECT_EQ(feed_wire(client, wire), status::protocol_failure);
+        EXPECT_EQ(client.connection_error(), window_first ? error::flow_control_error : error::protocol_error);
+        EXPECT_FALSE(client.peer_settings());
+        EXPECT_FALSE(has_frame(take_frames(client), ruvia::http2_frame_type::settings, 0));
+    }
+
     // The last entry restores the previous frame's value, but the
     // intermediate change is still processed (RFC 9113 §6.5.3).
     for (const auto name : {id::enable_connect_protocol, id::no_rfc7540_priorities}) {

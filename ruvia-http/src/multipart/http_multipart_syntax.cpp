@@ -314,6 +314,11 @@ struct message_parameter final {
     return true;
 }
 
+// RFC 5023 §12.1: the document kind is optional, not an open token.
+[[nodiscard]] bool valid_atom_type(message_parameter::cursor input) noexcept {
+    return input.equals_lowercase("entry") || input.equals_lowercase("feed");
+}
+
 // RFC 7111 §5.1: compare the decoded value, including MIME continuations.
 [[nodiscard]] bool valid_csv_header(message_parameter::cursor input) noexcept {
     const auto matches = [input](std::string_view value) noexcept {
@@ -693,6 +698,11 @@ bool valid_http_markdown_variant(std::string_view value) noexcept {
     return valid_markdown_variant({std::span(&section, 1)});
 }
 
+bool valid_http_atom_type(std::string_view value) noexcept {
+    const auto section = http_parameter_section(value);
+    return valid_atom_type({std::span(&section, 1)});
+}
+
 bool valid_http_csv_header(std::string_view value) noexcept {
     const auto section = http_parameter_section(value);
     return valid_csv_header({std::span(&section, 1)});
@@ -812,10 +822,16 @@ bool valid_mime_media_type(std::string_view value, const multipart_boundary& enc
         return encoding != mime_transfer_encoding::encoded && valid_nested_multipart(value, subtype, enclosing_boundary);
     }
     const bool text = http_ascii_equals_ignore_case(type, "text");
+    const auto optional_parameter = [value](std::string_view name, auto valid) noexcept {
+        message_parameter parameter;
+        return collect_mime_parameters(value, {{name, parameter}}) &&
+            (parameter.seen_ == 0 || (parameter.complete() && valid(parameter.begin_value())));
+    };
+    if (!opaque && is("atom+xml") && http_ascii_equals_ignore_case(type, "application")) {
+        return optional_parameter("type", valid_atom_type);
+    }
     if (!opaque && text && is("csv")) {
-        message_parameter header;
-        return collect_mime_parameters(value, {{"header", header}}) &&
-            (header.seen_ == 0 || (!header.has_gap() && valid_csv_header(header.begin_value())));
+        return optional_parameter("header", valid_csv_header);
     }
     if (!opaque && text && is("markdown")) {
         message_parameter charset, variant;
@@ -823,9 +839,9 @@ bool valid_mime_media_type(std::string_view value, const multipart_boundary& enc
             (variant.seen_ == 0 || (!variant.has_gap() && valid_markdown_variant(variant.begin_value())));
     }
     if (!opaque && text && is("vcard")) {
-        message_parameter charset;
-        return collect_mime_parameters(value, {{"charset", charset}}) &&
-            (charset.seen_ == 0 || (charset.complete() && charset.begin_value().equals_lowercase("utf-8")));
+        return optional_parameter("charset", [](message_parameter::cursor input) noexcept {
+            return input.equals_lowercase("utf-8");
+        });
     }
     const bool calendar = text && is("calendar");
     if (calendar && !opaque) {

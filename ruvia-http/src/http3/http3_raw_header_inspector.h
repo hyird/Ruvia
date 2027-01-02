@@ -190,9 +190,6 @@ public:
     [[nodiscard]] bool field_limit_present() const noexcept {
         return (setting_ids_ & setting_bit(0x06)) != 0;
     }
-    [[nodiscard]] bool invalid_settings() const noexcept {
-        return settings_phase_ == settings_phase::invalid;
-    }
 
     // Returns 0 or a negative nghttp3 error code from frame or QPACK inspection.
     [[nodiscard]] int inspect_stream(std::int64_t stream_id, std::span<const std::byte> bytes, const binary_stream_state* message, bool awaiting_response, stream_input& input);
@@ -303,9 +300,9 @@ private:
     enum class settings_phase : std::uint8_t {
         identifier,
         value,
-        connect_value,
+        boolean_value,
+        rejected_value,
         complete,
-        invalid,
     };
     void inspect_settings(std::span<const std::byte> payload, bool ended) noexcept;
     void inspect_origin(std::span<const std::byte> bytes, bool ended, stream_input& input);
