@@ -209,13 +209,7 @@ public:
                 auto& output = tunnel.output_;
                 const auto require_open = [&] {
                     if (response_.pool_ == nullptr || output.stopped_ || output.end_requested_ || output.ended_ || !tunnel.accepted_ || response_.flags_.abandoned_ || response_.failure_ || response_.flags_.pool_closed_) {
-                        if (response_.failure_) {
-                            std::rethrow_exception(response_.failure_);
-                        }
-                        if (response_.flags_.pool_closed_) {
-                            throw client_failure_exception(make_error_code(http_client_errc::closing), "HTTP client tunnel failed");
-                        }
-                        throw client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP client tunnel output stopped");
+                        response_.throw_output_stopped();
                     }
                 };
                 require_open();

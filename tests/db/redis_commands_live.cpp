@@ -16,6 +16,10 @@
 
 #include "db/redis_client_test_support.h"
 #include "redis_test_harness.h"
+#ifdef RUVIA_ENABLE_DATABASE
+#include "ruvia/db_query_cache_store.h"
+#include "ruvia/db_result.h"
+#endif
 #include "ruvia/redis_client.h"
 #include "ruvia/redis_executor.h"
 #include "ruvia/stop_token.h"
@@ -222,6 +226,37 @@ TEST(Ruvia, redis_shared_and_pipelined_binary_payloads_against_live_redis) {
         EXPECT_TRUE(res.size() == 4U && res[0].applied() && res[1].applied() && res[2].applied() && res[2].previous() == first && !res[3].applied() && res[3].previous() == second);
     });
 }
+
+#ifdef RUVIA_ENABLE_DATABASE
+TEST(Ruvia, redis_query_cache_generation_batch_rejects_partial_advances) {
+    using namespace ruvia;
+    with_live_redis_commands([](redis_client& connected) -> task<void> {
+        const auto redis = connected.executor();
+        const auto first = test::isolated_name("ruvia:gen:first");
+        const auto last = test::isolated_name("ruvia:gen:last");
+        const auto store = make_redis_query_cache_store(redis);
+        const std::vector<std::string> batch{first, last, last};
+        for (const auto invalid : {"not-a-number", "9223372036854775806"}) {
+            EXPECT_TRUE((co_await redis.set(last, invalid)).applied());
+            try {
+                co_await store->advance_generations(batch);
+                ADD_FAILURE() << "expected generation rejection";
+            } catch (const db_error& error) {
+                EXPECT_EQ(error.code(), backend_error_code::command_failed);
+            }
+            EXPECT_FALSE(co_await redis.get(first));
+            EXPECT_EQ(co_await redis.get(last), invalid);
+        }
+        EXPECT_TRUE((co_await redis.set(last, "9223372036854775805")).applied());
+        EXPECT_TRUE(co_await redis.expire(last, std::chrono::minutes(1)));
+        co_await store->advance_generations(batch);
+        EXPECT_EQ(co_await redis.get(first), "1");
+        EXPECT_EQ(co_await redis.get(last), "9223372036854775807");
+        EXPECT_EQ((co_await redis.ttl(last)).state(), redis_ttl_state::persistent);
+        (void)co_await redis.del(first, last);
+    });
+}
+#endif
 
 TEST(Ruvia, redis_expiration_persist_and_rename_against_live_redis) {
     using namespace std::chrono_literals;

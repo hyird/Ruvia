@@ -552,6 +552,12 @@ TEST(Ruvia, json_merge_patch_checks_replacement_and_combined_output_limits) {
     EXPECT_THROW((void)ruvia::json_merge_patch(target, duplicate, {.reject_duplicate_keys_ = true}), std::runtime_error);
     const auto replacement = ruvia::json_merge_patch(target, array, {.limits_ = {.max_array_elements_ = 2, .max_scanned_tokens_ = 3}});
     EXPECT_EQ(replacement.view(), "[1,2]");
+
+    const auto escaped = ruvia::json_value::parse(R"({"\u0000\"\\":{"x":1}})");
+    ASSERT_TRUE(escaped);
+    const auto merged = ruvia::json_merge_patch(target, *escaped);
+    EXPECT_EQ(merged.view(), R"({"a":[1],"\u0000\"\\":{"x":1}})");
+    EXPECT_THROW((void)ruvia::json_merge_patch(target, *escaped, {.limits_ = {.max_representation_bytes_ = 14}}), std::runtime_error);
 }
 
 TEST(Ruvia, json_builder_embeds_padded_tokens_without_guessing_their_kind) {

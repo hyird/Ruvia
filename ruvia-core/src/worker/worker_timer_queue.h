@@ -93,6 +93,10 @@ public:
     [[nodiscard]] bool stopping() const noexcept {
         return stopping_.load(std::memory_order_acquire);
     }
+    // Owner only. A retained I/O lease keeps only I/O deadlines admissible.
+    [[nodiscard]] bool admission_stopped(timer_kind kind) const noexcept {
+        return stopping() || (regular_stopping_ && (kind == timer_kind::regular || !has_retained_io()));
+    }
     void stop_admission() noexcept;
     void stop(timer_cancel_delivery delivery = timer_cancel_delivery::notify_cancelled) noexcept;
 

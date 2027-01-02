@@ -173,7 +173,8 @@ bool sleep_operation::await_ready() {
         return false;
     }
     // The immediate path must honor the same shutdown outcome as timer arming.
-    (void)completion_.complete(detail::worker_ref_access::timers_stopping(bounds_.worker()) ? sleep_status::worker_stopping : sleep_status::elapsed);
+    const auto& timers = detail::worker_dispatcher::of(bounds_.worker())->timers();
+    (void)completion_.complete(timers.admission_stopped(detail::timer_kind::regular) ? sleep_status::worker_stopping : sleep_status::elapsed);
     return true;
 }
 
@@ -263,17 +264,13 @@ bool worker_timer_queue::schedule(worker_dispatcher& dispatcher, worker_timer_re
         }
         registration.release();
     }
-    const auto stopped = [this, kind] {
-        return stopping_.load(std::memory_order_acquire) ||
-            (regular_stopping_ && (kind == timer_kind::regular || !has_retained_io()));
-    };
-    if (stopped()) {
+    if (admission_stopped(kind)) {
         return false;
     }
 
     if (slots_in_use_ == slot_capacity()) {
         grow_slots();
-        if (!guard.registration_ || stopped()) {
+        if (!guard.registration_ || admission_stopped(kind)) {
             return false;
         }
     }
@@ -300,7 +297,7 @@ bool worker_timer_queue::schedule(worker_dispatcher& dispatcher, worker_timer_re
     // unpublished until the move completes so stop() cannot retire it while
     // its callback is still being constructed.
     slot.completion_ = std::move(completion);
-    if (!guard.registration_ || stopped()) {
+    if (!guard.registration_ || admission_stopped(kind)) {
         return false;
     }
     // Allocation can cancel a peer or retire this registration. Grow separate
@@ -311,7 +308,7 @@ bool worker_timer_queue::schedule(worker_dispatcher& dispatcher, worker_timer_re
         }
         std::vector<timer_entry> grown;
         grown.reserve((std::min)(heap_.max_size(), (std::max)(baseline_capacity_, heap_.size() * 2)));
-        if (!guard.registration_ || stopped()) {
+        if (!guard.registration_ || admission_stopped(kind)) {
             return false;
         }
         if (heap_.size() == heap_.capacity() && heap_.size() < grown.capacity()) {

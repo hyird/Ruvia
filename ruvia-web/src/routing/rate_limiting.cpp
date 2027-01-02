@@ -174,6 +174,10 @@ struct wide_unsigned final {
     if (previous != 0) {
         const auto weighted = multiply_wide(previous, remaining_ms);
         if (weighted >= multiply_wide(limit - current, window_ms)) {
+            // A refusal alone cannot keep an empty current window alive.
+            if (current == 0) {
+                slot.stale_after_ms_ = window_ms;
+            }
             return refusal(rule, previous, current, window_ms, remaining_ms);
         }
         if (use == rate_limit_use::standalone) {

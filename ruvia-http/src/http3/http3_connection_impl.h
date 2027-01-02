@@ -446,7 +446,6 @@ public:
     const http3_settings local_settings_;
     const http3_observers observers_;
     bool enable_connect_protocol_;
-    bool receive_origin_advertisements_;
     bool own_data_events_;
     std::optional<http3_wire_settings> peer_settings_;
     std::optional<http3_wire_settings> remembered_settings_;

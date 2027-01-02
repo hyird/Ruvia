@@ -243,10 +243,10 @@ task<db_stream_result> db_executor::query_stream_owned(std::string_view sql, std
 
 task<db_stream_result> db_executor::start_stream(std::string&& sql, std::vector<db_value>&& params) const {
     auto& scope = registration_.scope();
-    return scope.attach(query_stream_prepared(client_, cache_, std::move(sql), std::move(params), statement_policy_, scope, io_metrics_, options_, request_stop_));
+    return scope.attach(query_stream_prepared(client_, cache_, std::move(sql), std::move(params), scope, io_metrics_, options_, request_stop_));
 }
 
-task<db_stream_result> db_executor::query_stream_prepared(detail::db_pool_ref_type client, detail::db_query_cache_state* cache, std::string sql, std::vector<db_value> params, db_statement_policy policy, ::ruvia::capability_scope& capability_scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop) {
+task<db_stream_result> db_executor::query_stream_prepared(detail::db_pool_ref_type client, detail::db_query_cache_state* cache, std::string sql, std::vector<db_value> params, ::ruvia::capability_scope& capability_scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop) {
     scoped_request_io_timer timer(io_metrics, "db");
     detail::db_write_set writes;
     if (cache != nullptr) {
@@ -255,10 +255,11 @@ task<db_stream_result> db_executor::query_stream_prepared(detail::db_pool_ref_ty
     // The stream outlives this call, so it owns the link its reads use.
     optional_operation_link request_link(options, request_stop);
     auto stream_options = request_link.options();
+    auto commit = detail::db_statement_commit::none;
     std::exception_ptr failure;
     try {
         auto stream = co_await detail::visit_db_pool(client, [&](auto& pool) {
-            return pool.stream(std::move(sql), std::move(params), std::move(stream_options), policy);
+            return pool.stream(std::move(sql), std::move(params), std::move(stream_options), commit);
         });
         // A seal lets this operation finish but cannot register a new lease.
         // Unwind the stream before invalidating any writes from the statement.
@@ -270,6 +271,9 @@ task<db_stream_result> db_executor::query_stream_prepared(detail::db_pool_ref_ty
         co_return stream;
     } catch (...) {
         failure = std::current_exception();
+    }
+    if (commit == detail::db_statement_commit::none) {
+        std::rethrow_exception(failure);
     }
     co_await detail::settle_db_writes(cache, writes, io_metrics, std::move(failure), "invalidating cache after failed streaming database statement");
     std::terminate();  // unreachable: settle_db_writes rethrows non-null failure

@@ -1,4 +1,6 @@
+#include <exception>
 #include <limits>
+#include <memory>
 #include <semaphore>
 #include <system_error>
 #include <vector>
@@ -15,6 +17,8 @@
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
 #include "ruvia/websocket.h"
+#include "ruvia/worker_capability.h"
+#include "ruvia/worker_signal.h"
 #ifdef RUVIA_ENABLE_DATABASE
 #include "ruvia/db_installer.h"
 #endif
@@ -392,6 +396,51 @@ TEST(Ruvia, app_connection_timeouts_honor_coarse_scan_clock) {
     std::string bytes;
     EXPECT_TRUE(read_to_end(silent, bytes, 5s) && bytes.empty());
     EXPECT_GE(std::chrono::steady_clock::now() - t0, header_timeout);
+}
+
+TEST(Ruvia, app_stop_during_capability_connect_preserves_independent_failure) {
+    struct failing_capability final {
+        explicit failing_capability(const ruvia::worker_ref& worker) :
+            closed_(worker) {}
+
+        ruvia::task<void> connect() {
+            ruvia::app().request_stop();
+            co_await closed_.wait();
+            throw std::system_error(std::make_error_code(std::errc::io_error));
+        }
+
+        void close_now() noexcept {
+            closed_.notify();
+        }
+
+        ruvia::worker_signal closed_;
+    };
+
+    install_hooks();
+    auto& app = ruvia::app();
+    asio::io_context io;
+    ruvia::test::tcp_port_reservation res(io);
+    app.set_workers({.worker_count_ = 1}).set_listeners({{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = res.endpoint().port()}}});
+    app.install([](ruvia::worker_capability_catalog& catalog) {
+        catalog.provide<failing_capability>([](const ruvia::worker_capability_context& context) {
+            return std::make_unique<failing_capability>(context.worker_);
+        });
+    });
+    std::exception_ptr failure;
+    try {
+        app.run();
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    app.install([](ruvia::worker_capability_catalog& catalog) {
+        catalog.erase<failing_capability>();
+    });
+    ASSERT_NE(failure, nullptr);
+    try {
+        std::rethrow_exception(failure);
+    } catch (const std::system_error& error) {
+        EXPECT_EQ(error.code(), std::errc::io_error);
+    }
 }
 
 #ifdef RUVIA_ENABLE_REDIS

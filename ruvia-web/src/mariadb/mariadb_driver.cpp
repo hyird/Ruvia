@@ -752,14 +752,15 @@ task<db_exec_result> mariadb_driver::execute(pool_type& pool, std::size_t index,
     return run_mysql_statement<db_exec_result>(pool, index, sql, params, deadline_value, policy, commit);
 }
 
-task<db_stream_start> mariadb_driver::start_stream(pool_type& pool, std::size_t index, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline_value, db_statement_policy) {
+task<db_stream_start> mariadb_driver::start_stream(pool_type& pool, std::size_t index, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline_value, db_statement_commit& commit) {
     validate_mariadb_sql_length(sql.size());
     validate_mariadb_parameters(params);
     const auto classification = classify_mariadb_statement(sql);
     auto& slot = pool.slot(index);
     auto& statements = slot.session_.statements_;
+    const bool may_commit_on_error = classification.calls_routine_ || classification.exclusive_;
     if (params.empty()) {
-        co_await run_mysql_text_statement(pool, index, sql, classification, deadline_value);
+        co_await run_mysql_text_statement(pool, index, sql, classification, deadline_value, &commit, may_commit_on_error);
         auto& connection = *slot.connection_;
         try {
             mysql_unbuffered_res_owner result(mysql_use_result(&connection));
@@ -835,11 +836,13 @@ task<db_stream_start> mariadb_driver::start_stream(pool_type& pool, std::size_t 
     if (classification.calls_routine_) {
         statements.routine_called();
     }
+    commit = db_statement_commit::possible;
     status = mysql_stmt_execute_start(&failed, raw_stmt);
     while (status != 0) {
         status = mysql_stmt_execute_cont(&failed, raw_stmt, co_await wait_for_mysql(pool, index, status, deadline_value));
     }
     if (failed != 0) {
+        reject_mariadb_statement(&commit, mysql_stmt_errno(raw_stmt), may_commit_on_error);
         throw mariadb_stmt_error(*raw_stmt, "mysql_stmt_execute");
     }
     const auto field_count = static_cast<std::size_t>(mysql_stmt_field_count(raw_stmt));

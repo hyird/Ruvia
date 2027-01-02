@@ -366,12 +366,17 @@ void root_task_completion::complete_failure(std::exception_ptr failure, bool rep
 std::exception_ptr root_task_completion::take_failure() {
     std::unique_lock lock(mutex_);
     if (!complete_) {
+        // Rejection can allocate and reenter this handle. Recheck the
+        // predicate under the lock in case completion won the gap.
+        lock.unlock();
         require_foreign_thread();
+        lock.lock();
         completed_.wait(lock, [this] {
             return complete_;
         });
     }
     if (!owner_alive_) {
+        lock.unlock();
         throw std::logic_error("root task result was already consumed");
     }
     owner_alive_ = false;

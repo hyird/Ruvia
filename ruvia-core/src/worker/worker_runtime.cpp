@@ -238,6 +238,7 @@ public:
     [[nodiscard]] bool wait_for(phase_type phase) {
         std::unique_lock lock(mutex_);
         if (state_locked() == worker_runtime_state::ready) {
+            lock.unlock();
             throw std::logic_error("worker runtime has not been launched");
         }
         const auto resolved = [&] {
@@ -493,8 +494,9 @@ public:
         if (detail::join_dependency<detail::worker_dispatcher>::contains(*dispatcher_)) {
             throw std::logic_error("cannot join a worker runtime from a thread it must wait for");
         }
-        const std::lock_guard lock(mutex_);
+        std::unique_lock lock(mutex_);
         if (stop_dispatch_thread_ == std::this_thread::get_id()) {
+            lock.unlock();
             throw std::logic_error("cannot join a worker runtime while dispatching its stop hooks");
         }
     }
@@ -607,8 +609,9 @@ worker_runtime::~worker_runtime() {
 void worker_runtime::configure(worker_runtime_hooks hooks) {
     const auto impl = impl_;
     {
-        const std::lock_guard lock(impl->mutex_);
+        std::unique_lock lock(impl->mutex_);
         if (impl->startup_.configured_ || impl->state_locked() != worker_runtime_state::ready) {
+            lock.unlock();
             throw std::logic_error("worker runtime hooks must be configured once before launch");
         }
         impl->startup_.configured_ = true;
@@ -645,6 +648,7 @@ bool worker_runtime::start() {
     const auto impl = impl_;
     std::unique_lock lock(impl->mutex_);
     if (impl->startup_.start_called_) {
+        lock.unlock();
         throw std::logic_error("worker runtime can only be started once");
     }
     impl->startup_.start_called_ = true;
@@ -677,12 +681,13 @@ bool worker_runtime::wait_until_ready() {
 void worker_runtime::request_serve() {
     const auto impl = impl_;
     {
-        const std::lock_guard lock(impl->mutex_);
+        std::unique_lock lock(impl->mutex_);
         const auto current = impl->state_locked();
         if (current == worker_runtime_state::stopping || current == worker_runtime_state::stopped) {
             return;
         }
         if (impl->startup_.phase_ == impl_type::phase_type::pending) {
+            lock.unlock();
             throw std::logic_error("worker runtime must be ready before it serves");
         }
         if (impl->startup_.phase_ != impl_type::phase_type::ready) {

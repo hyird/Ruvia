@@ -434,6 +434,11 @@ TEST(Ruvia, standalone_sliding_window_rate_limiter_keys_window_math_and_scopes) 
 
     const steady_clock::time_point epoch{}, start{1h};
     const ruvia::rate_limit_rule one_per_sec{.max_requests_ = 1, .window_ = 1s};
+    ruvia::sliding_window_rate_limiter local(8);
+    for (const auto& [address, equivalent] : {std::pair{"fe80::a%12", "fe80:0:0:0:0:0:0:a%12"}, std::pair{"fe80::b%12", "FE80::B%12"}, std::pair{"fe80::a%13", "FE80::A%13"}, std::pair{"192.0.2.10", "::ffff:192.0.2.10"}, std::pair{"::ffff:192.0.2.10%12", "::ffff:c000:20a%12"}}) {
+        EXPECT_TRUE(local.decide(ruvia::ip_address(address), one_per_sec, 1, epoch).allowed()) << address;
+        EXPECT_FALSE(local.decide(ruvia::ip_address(equivalent), one_per_sec, 1, epoch).allowed()) << equivalent;
+    }
     ruvia::sliding_window_rate_limiter key_lim(8);
     EXPECT_TRUE(key_lim.decide(ruvia::ip_address("fe80::1%4294967295"), one_per_sec, 1, epoch).allowed() && !key_lim.decide("v6s/fe800000000000000000000000000001/4294967295", one_per_sec, 1, epoch).allowed());
     std::string bin_key(64, '\0');

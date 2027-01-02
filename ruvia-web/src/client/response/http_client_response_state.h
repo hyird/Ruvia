@@ -45,6 +45,7 @@ namespace ruvia {
 #ifdef RUVIA_ENABLE_HTTP2
 struct http2_push_request;
 #endif
+enum class client_abort_reason : std::uint8_t;
 class http_io_buffer;
 class operation_deadline;
 }  // namespace ruvia
@@ -387,7 +388,7 @@ public:
 
     void acknowledge_chunk() noexcept;
     void finish() noexcept;
-    void stop() noexcept;
+    void stop(client_abort_reason reason = {}) noexcept;
     void retire() noexcept;
 
     worker_signal* stream_signal_{};
@@ -399,6 +400,7 @@ public:
     bool completion_pending_{};
     bool ended_{};
     bool stopped_{};
+    client_abort_reason abort_reason_{};
     bool operation_active_{};
 
 private:
@@ -737,6 +739,7 @@ public:
     void throw_if_read_interrupted() const;
     void throw_if_tunnel_aborted() const;
     void throw_if_output_interrupted() const;
+    [[noreturn]] void throw_output_stopped() const;
     [[nodiscard]] operation_options downstream_step(const operation_steps& steps) const;
     [[noreturn]] void rethrow_downstream_failure(const operation_steps& steps) const;
     void discard_response_body() noexcept;

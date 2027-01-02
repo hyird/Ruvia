@@ -54,7 +54,7 @@ public:
     // Every request-bound operation inherits the handler's absolute deadline
     // and request cancellation, even with a supplied token.
     [[nodiscard]] db_executor with_options(operation_options options) const;
-    // Select before with_cache(); streams and new transactions inherit it too.
+    // Select before with_cache(); transactions inherit it, streams are one-shot.
     [[nodiscard]] db_executor with_statement_policy(db_statement_policy policy) const;
     [[nodiscard]] db_statement_policy statement_policy() const noexcept {
         return statement_policy_;
@@ -171,7 +171,7 @@ private:
     // An unconfigured alias has no cache. io_metrics is null outside a request.
     db_executor(detail::db_pool_ref_type client, ::ruvia::capability_scope& capability_scope, request_io_metrics* io_metrics, detail::db_query_cache_state* cache, db_statement_policy statement_policy = db_statement_policy::cached) noexcept;
     [[nodiscard]] detail::db_query_backend query_backend() const;
-    static task<db_stream_result> query_stream_prepared(detail::db_pool_ref_type client, detail::db_query_cache_state* cache, std::string sql, std::vector<db_value> params, db_statement_policy policy, ::ruvia::capability_scope& capability_scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
+    static task<db_stream_result> query_stream_prepared(detail::db_pool_ref_type client, detail::db_query_cache_state* cache, std::string sql, std::vector<db_value> params, ::ruvia::capability_scope& capability_scope, request_io_metrics* io_metrics, operation_options options, stop_token request_stop);
 
     detail::db_query_cache_state* cache_{nullptr};
     detail::db_pool_ref_type client_;

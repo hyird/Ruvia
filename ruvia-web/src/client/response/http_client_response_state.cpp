@@ -127,10 +127,11 @@ void http_client_output_queue::finish() noexcept {
     space_.notify();
 }
 
-void http_client_output_queue::stop() noexcept {
+void http_client_output_queue::stop(client_abort_reason reason) noexcept {
     if (stopped_) {
         return;
     }
+    abort_reason_ = reason;
     stopped_ = true;
     notify_chunk();
     space_.notify();

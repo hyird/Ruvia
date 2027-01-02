@@ -179,7 +179,8 @@ void http_client_connection::abort_http1_response() noexcept {
     }
     http1_response_->request_informational_stop();
     if (auto* output = http1_response_->output()) {
-        output->stop();
+        // A gated writer can resume before the failed read has unwound.
+        output->stop(transport_.abort_reason());
     }
     http1_response_->notify_producer_space();
 }

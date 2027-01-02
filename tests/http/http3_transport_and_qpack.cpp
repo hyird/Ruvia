@@ -2086,21 +2086,36 @@ TEST(Ruvia, http3_origin_ignores_empty_entries_and_preserves_control_frame_order
 }
 
 TEST(Ruvia, http3_origin_checks_entry_length_against_frame_before_local_budget) {
-    for (const bool truncated : {false, true}) {
+    const auto check = [](std::size_t available, bool prefix_only) {
         auto client = ruvia::http3_connection::client({.settings_ = {.max_field_section_size_ = 8}, .receive_origin_advertisements_ = true});
         std::uint64_t timestamp = 1;
         http3_event_log log;
         // Stream type, empty SETTINGS, then ORIGIN with a split 16-bit Origin-Len.
         std::string control("\0\x04\0", 3);
         std::string entry("\0\x09", 2);
-        entry.append(truncated ? 8 : 9, 'x');
+        entry.append(available, 'x');
         append_http3_wire_frame(control, 0x0c, entry);
         const std::string_view wire(control);
         ASSERT_EQ(receive_http3_wire(client, 3, wire.substr(0, 6), false, timestamp, log).status_, ruvia::http3_transport_status::accepted);
-        const auto result = receive_http3_wire(client, 3, wire.substr(6), false, timestamp, log);
-        EXPECT_EQ(result.error_code_, truncated ? ruvia::http3_error_code::frame_error : ruvia::http3_error_code::excessive_load);
+        // Only nine bytes can fit the entry without truncating it or
+        // leaving a stray byte. No origin text is needed to decide.
+        const auto result = receive_http3_wire(client, 3, wire.substr(6, prefix_only ? 1 : std::string_view::npos), false, timestamp, log);
+        EXPECT_EQ(result.error_code_, available == 9 ? ruvia::http3_error_code::excessive_load : ruvia::http3_error_code::frame_error);
         EXPECT_TRUE(log.origins_.empty());
+    };
+    for (const auto available : {8U, 9U, 10U}) {
+        check(available, false);
+        check(available, true);
     }
+}
+
+TEST(Ruvia, http3_origin_rejects_a_lone_length_octet_before_payload) {
+    auto client = ruvia::http3_connection::client({.receive_origin_advertisements_ = true});
+    std::uint64_t timestamp = 1;
+    http3_event_log log;
+    const std::string_view control("\0\x04\0\x0c\x01", 5);
+    EXPECT_EQ(receive_http3_wire(client, 3, control, false, timestamp, log).error_code_, ruvia::http3_error_code::frame_error);
+    EXPECT_TRUE(log.origins_.empty());
 }
 
 TEST(Ruvia, http3_origin_frame_advertising_budget_offer_and_drain) {

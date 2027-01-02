@@ -2,6 +2,7 @@
 #include <exception>
 #include <span>
 #include <stdexcept>
+#include <system_error>
 #include <utility>
 
 #include "capability/worker_capability_slot.h"
@@ -95,7 +96,7 @@ task<void> worker_capability_runtime::start_on_worker() {
             if (slot.entry_.connect_) {
                 co_await slot.entry_.connect_(slot.registry_.get());
                 if (stop_token_.stop_requested()) {
-                    throw std::runtime_error("worker capability startup interrupted");
+                    throw std::system_error(std::make_error_code(std::errc::operation_canceled), "worker capability startup interrupted");
                 }
             }
         }

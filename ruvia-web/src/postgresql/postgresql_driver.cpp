@@ -68,7 +68,7 @@ namespace {
     return default_db_error_kind(error_code);
 }
 
-[[nodiscard]] bool send_stream_query(postgresql_pool& pool, std::size_t index, db_c_str_view sql, std::span<const db_value> params) {
+[[nodiscard]] bool send_stream_query(postgresql_pool& pool, std::size_t index, db_c_str_view sql, std::span<const db_value> params, db_statement_commit& commit) {
     auto* connection = pool.slot(index).connection_;
     const postgresql_params encoded(params);
     if (PQenterPipelineMode(connection) == 0) {
@@ -77,6 +77,7 @@ namespace {
     if (PQsendQueryParams(connection, sql.c_str(), encoded.count(), encoded.types(), encoded.values(), encoded.lengths(), encoded.formats(), 0) == 0) {
         throw postgresql_error(*connection, "PQsendQueryParams", backend_error_code::io_error);
     }
+    commit = db_statement_commit::possible;
     if (PQsetSingleRowMode(connection) == 0) {
         throw postgresql_error(*connection, "PQsetSingleRowMode", backend_error_code::io_error);
     }
@@ -591,8 +592,8 @@ task<db_exec_result> postgresql_driver::commit(pool_type& pool, std::size_t inde
     return run_single_statement<db_exec_result>(pool, index, "COMMIT", {}, deadline_value, pool.config().statement_policy_, nullptr, true);
 }
 
-task<db_stream_start> postgresql_driver::start_stream(pool_type& pool, std::size_t index, db_c_str_view sql, std::span<const db_value> params, const operation_deadline& deadline_value, db_statement_policy) {
-    if (send_stream_query(pool, index, sql, params)) {
+task<db_stream_start> postgresql_driver::start_stream(pool_type& pool, std::size_t index, db_c_str_view sql, std::span<const db_value> params, const operation_deadline& deadline_value, db_statement_commit& commit) {
+    if (send_stream_query(pool, index, sql, params, commit)) {
         co_await flush_output(pool, index, deadline_value);
     }
     auto* connection = pool.slot(index).connection_;
@@ -611,7 +612,14 @@ task<db_stream_start> postgresql_driver::start_stream(pool_type& pool, std::size
         result.result_ = first.release();
         co_return result;
     }
-    co_await finish_stream_query(pool, index, *first, deadline_value);
+    try {
+        co_await finish_stream_query(pool, index, *first, deadline_value);
+    } catch (const db_error& error) {
+        if (error.code() == backend_error_code::command_failed) {
+            commit = db_statement_commit::none;
+        }
+        throw;
+    }
     result.returns_rows_ = false;
     co_return result;
 }

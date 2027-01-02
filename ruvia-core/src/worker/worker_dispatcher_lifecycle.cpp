@@ -348,8 +348,9 @@ bool worker_dispatcher::attached() const noexcept {
 }
 
 asio::io_context::executor_type worker_dispatcher::executor() const {
-    const std::lock_guard lock(mutex_);
+    std::unique_lock lock(mutex_);
     if (!attached_locked()) {
+        lock.unlock();
         throw std::logic_error("worker execution context is detached");
     }
     return io_context_.get_executor();

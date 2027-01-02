@@ -207,34 +207,20 @@ task<bool> static_root_publisher_state::refresh_async(std::shared_ptr<static_roo
                     auto rebuilt = co_await ruvia::run_blocking(worker, [self, previous, stop] {
                         return rebuild_snapshot(self->root_, *previous, self->precompression_, self->resident_, stop);
                     }, {.stop_token_ = stop});
-                    if (!rebuilt.completed()) {
-                        if (rebuilt.failed()) {
-                            self->record_failure(rebuilt.error());
-                            lead.complete(refresh_flight_outcome::failed);
-                        } else if (rebuilt.status() == blocking_status::cancelled || rebuilt.status() == blocking_status::worker_stopping) {
-                            lead.complete(refresh_flight_outcome::cancelled);
-                        } else {
-                            try {
-                                (void)std::move(rebuilt).take_value();
-                            } catch (...) {
-                                self->record_failure(std::current_exception());
-                            }
-                            lead.complete(refresh_flight_outcome::failed);
-                        }
+                    if (rebuilt.status() == blocking_status::cancelled || rebuilt.status() == blocking_status::worker_stopping) {
                         co_return false;
                     }
-                    if (!is_running()) {
-                        lead.complete(refresh_flight_outcome::cancelled);
-                        co_return false;
-                    }
+                    // take_value propagates both rebuild failures and pool rejections.
                     auto next = std::move(rebuilt).take_value();
+                    if (!is_running()) {
+                        co_return false;
+                    }
                     const bool changed = next != nullptr;
                     if (self->try_publish(previous, std::move(next))) {
                         lead.complete(changed ? refresh_flight_outcome::changed : refresh_flight_outcome::unchanged);
                         co_return changed;
                     }
                 }
-                lead.complete(refresh_flight_outcome::cancelled);
                 co_return false;
             } catch (...) {
                 self->record_failure(std::current_exception());

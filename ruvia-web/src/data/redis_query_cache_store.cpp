@@ -141,17 +141,26 @@ public:
             "end; "
             "redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2]); "
             "return 1"),
+        // Redis scripts isolate commands but do not roll back a failed INCR.
+        // Validate the entire batch, including repeated keys, before writing.
+        // Compare the high digits as text: Lua numbers cannot hold INT64_MAX.
         advance_script_(
-            generation_ttl_ms_.has_value()
-                ? "for i = 1, #KEYS do "
-                  "redis.call('INCR', KEYS[i]); "
-                  "redis.call('PEXPIRE', KEYS[i], ARGV[1]); "
-                  "end; "
-                  "return #KEYS"
-                : "for i = 1, #KEYS do "
-                  "redis.call('INCR', KEYS[i]); "
-                  "end; "
-                  "return #KEYS") {}
+            "local counts = {}; "
+            "for _, k in ipairs(KEYS) do counts[k] = (counts[k] or 0) + 1 end; "
+            "local max = '9223372036854775807'; "
+            "for k, n in pairs(counts) do "
+            "local v = redis.call('GET', k); "
+            "if v and v ~= '0' then "
+            "if #v > #max or not v:match('^[1-9]%d*$') then return redis.error_reply('ERR invalid generation') end; "
+            "if #v == #max and (v > max or (v:sub(1,6) == max:sub(1,6) and tonumber(max:sub(7)) - tonumber(v:sub(7)) < n)) then "
+            "return redis.error_reply('ERR generation overflow') end; "
+            "end; "
+            "end; "
+            "for i = 1, #KEYS do "
+            "redis.call('INCR', KEYS[i]); "
+            "if ARGV[1] then redis.call('PEXPIRE', KEYS[i], ARGV[1]) else redis.call('PERSIST', KEYS[i]) end; "
+            "end; "
+            "return #KEYS") {}
 
     std::string_view backend_name() const noexcept override {
         return "redis";

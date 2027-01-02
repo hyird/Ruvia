@@ -1241,7 +1241,7 @@ void db_pool<driver_type>::schedule_transaction_rollback(db_connection_lease con
 }
 
 template <typename driver_type>
-task<db_stream_result> db_pool<driver_type>::stream(std::string sql, std::vector<db_value> params, operation_options options, std::optional<db_statement_policy> policy) {
+task<db_stream_result> db_pool<driver_type>::stream(std::string sql, std::vector<db_value> params, operation_options options, db_statement_commit& commit) {
     const operation_deadline timeout(options.timeout_);
     db_connection_lease connection(*this, co_await state_.acquire(timeout, options.stop_token_));
     const auto index = connection.slot();
@@ -1256,7 +1256,7 @@ task<db_stream_result> db_pool<driver_type>::stream(std::string sql, std::vector
         }
         const auto deadline = start_timeout.constrained_by(config_.command_timeout_);
         check_stream_deadline(*this, deadline);
-        start = co_await driver_type::start_stream(*this, index, sql, std::span<const db_value>(params), deadline, resolve_statement_policy(policy));
+        start = co_await driver_type::start_stream(*this, index, sql, std::span<const db_value>(params), deadline, commit);
         slot(index).stream_result_ = start.result_;
         check_stream_deadline(*this, deadline);
         if (!start.returns_rows_) {

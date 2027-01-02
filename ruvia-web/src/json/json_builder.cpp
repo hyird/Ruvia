@@ -28,26 +28,38 @@ template <typename token_type>
     return std::move(*parsed);
 }
 
-// Only descend into objects that actually change. All other subtrees are
-// copied straight from the index, including their number and string tokens.
-void append_merge_patch(std::string& output, indexed_json_cursor target, indexed_json_cursor patch, std::size_t max_bytes) {
-    const auto require_space = [&](std::size_t bytes) {
-        if (output.size() > max_bytes || bytes > max_bytes - output.size()) {
+// Charge the emitted bytes, including punctuation and expanded key escapes.
+struct merge_output final {
+    std::string& wire_;
+    std::size_t limit_;
+
+    void require_space(std::size_t bytes) const {
+        if (bytes > limit_ - wire_.size()) {
             throw std::runtime_error("JSON merge result exceeds representation limit");
         }
-    };
-    const auto append_token = [&](indexed_json_cursor value) {
-        const auto text = value.view();
+    }
+
+    void append(std::string_view text) {
         require_space(text.size());
-        output.append(text);
-    };
+        wire_.append(text);
+    }
+
+    void push_back(char ch) {
+        require_space(1);
+        wire_.push_back(ch);
+    }
+};
+
+// Only descend into objects that actually change. All other subtrees are
+// copied straight from the index, including their number and string tokens.
+void append_merge_patch(merge_output& output, indexed_json_cursor target, indexed_json_cursor patch) {
     if (patch.kind() != json_node_kind::object) {
-        append_token(patch);
+        output.append(patch.view());
         return;
     }
     const bool merge_existing = target.kind() == json_node_kind::object;
     if (patch.child_count() == 0) {
-        append_token(merge_existing ? target : patch);
+        output.append((merge_existing ? target : patch).view());
         return;
     }
     if (patch.has_duplicate_members()) {
@@ -57,7 +69,6 @@ void append_merge_patch(std::string& output, indexed_json_cursor target, indexed
     output.push_back('{');
     bool first = true;
     const auto append_key = [&](std::string_view key) {
-        require_space(key.size());
         if (!first) {
             output.push_back(',');
         }
@@ -70,12 +81,12 @@ void append_merge_patch(std::string& output, indexed_json_cursor target, indexed
             const auto change = patch.find_member(key);
             if (change.status_ == unique_lookup_status::absent) {
                 append_key(key);
-                append_token(value);
+                output.append(value.view());
             } else if (target.find_member(key).status_ == unique_lookup_status::repeated) {
                 throw std::runtime_error("ambiguous JSON merge target member");
             } else if (change.value_.kind() != json_node_kind::null) {
                 append_key(key);
-                append_merge_patch(output, value, change.value_, max_bytes);
+                append_merge_patch(output, value, change.value_);
             }
             return true;
         };
@@ -84,7 +95,7 @@ void append_merge_patch(std::string& output, indexed_json_cursor target, indexed
     const auto insert = [&](std::string_view key, indexed_json_cursor value) {
         if (value.kind() != json_node_kind::null && (!merge_existing || target.find_member(key).status_ == unique_lookup_status::absent)) {
             append_key(key);
-            append_merge_patch(output, {}, value, max_bytes);
+            append_merge_patch(output, {}, value);
         }
         return true;
     };
@@ -110,7 +121,8 @@ template <typename token_type>
         return std::move(*owned);
     }
     std::string output;
-    append_merge_patch(output, source, changes, options.limits_.max_representation_bytes_);
+    merge_output sink{output, options.limits_.max_representation_bytes_};
+    append_merge_patch(sink, source, changes);
     return parse_output<token_type>(std::move(output), options);
 }
 

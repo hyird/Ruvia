@@ -1442,7 +1442,7 @@ other_host.use<ruvia::cors_middleware>(
 - **键**：解析后的客户端地址（[`connection_info::client()`](#api-context-h)，受可信代理配置决定）：IPv4 与 IPv4-mapped IPv6 共用点分 IPv4 键；无 scope 的 IPv6 按 `/64` 前缀（`"v6/<16 hex>"`）；有 scope 的 IPv6 按完整 128 位地址加数值 scope（`"v6s/<32 hex>/<scope>"`）；等价 IPv6 拼写不产生额外配额。
 - **算法**：每个键的窗口从首个请求开始、首尾相接。请求在 `previous × 当前窗口未经过比例 + current < max_requests_` 时放行并计入 `current`；间隔两个及以上窗口时 `previous` 归零；被拒绝的请求不计数。上一窗口计数线性淡出，不能在边界两侧各用一份完整配额。
 - **拒绝**：`429`（code `too_many_requests`）经应用错误处理器应答，发送 `Cache-Control: no-store`（RFC 6585 §4），并附 `Retry-After`（估计值重新放行的最早整秒）与 `X-RateLimit-Limit` / `X-RateLimit-Remaining` / `X-RateLimit-Reset`（估计值降到零的时刻）。
-- **容量**：每 worker 预分配 `capacity_per_worker_` 个键槽（长度超过 64 字节的业务键通过每表独立 CSPRNG 密钥的 HMAC-SHA256 折叠为定长无碰撞摘要槽键，不因键长直接触发溢出策略）；键从其哈希位置探测一段有界槽位，该段全被其他键的存活条目占用时按规则的 `overflow_policy_` 处理（即使表的其他部分空闲）；条目在其键连续两个窗口无请求后失效。
+- **容量**：每 worker 预分配 `capacity_per_worker_` 个键槽。长度超过 64 字节的业务键使用每表独立随机密钥计算 HMAC-SHA256 摘要，不因键长直接触发溢出策略。每个键从哈希位置起只探测一段有界槽位；该段全被其他存活键占用时，即使表的其他部分空闲，也按 `overflow_policy_` 处理。最后一次放行所在窗口及其下一窗口结束后，计数归零，槽位可复用；被拒绝的请求不会延长占用。
 - **独立使用**：`sliding_window_rate_limiter` 与宿主级、路由级限流共用同一套滑动窗口判定，可搭配 `format_rate_limit_address_key`、`apply_rate_limit_headers` 用于 `request_stream`、`server_connection` 或自定义维度。
 - **跨 Worker 配额**：`keyed_sliding_window_rate_limiter` 可在多个 Worker 间共享同一张固定容量的计数表，按用户、租户等业务键限流。用 `rate_limit_config` 构造时可调用 `decide(key)`；只指定容量时用 `decide(key, rule, scope)` 显式传入规则。不同 `scope` 分开计数，`capacity()` 返回容量，`has_default_rule()` 判断是否有默认规则。
 
@@ -3418,7 +3418,8 @@ ruvia::task<void> handler(ruvia::db_executor db, std::int64_t id) {
 ```
 
 - **编译期 SQL**：`query<"...">(args...)` / `execute<"...">` / `query_stream<"...">` 在编译期检查占位符数等于实参数、SQL 不含 NUL；`driver` 缺省 `db_driver::unspecified` 时按占位符推断方言（`?` 为 MariaDB，`$n` 为 PostgreSQL，二者混用必须显式指定 `driver`），与连接驱动不符时运行期抛 `std::invalid_argument`。PostgreSQL 重复引用同一 `$n` 绑定同一值，占位符数取最大编号；PostgreSQL 下 `?` 是运算符。
-- **流式结果**：PostgreSQL 驱动在 `query_stream()` 阶段即拉取首个 `PGresult`，若 SQL 报错或为不返回结果集的纯 DML（`returns_rows_ == false`），直接在 `query_stream()` 调用上立即报告错误，而不是推迟到首次 `read()`。持续 `read()` 到返回 `std::nullopt` 才算消费完（空结果也需读一次），之后 `close()` 可重复调用。`read` / `close` 的 `operation` 只能收紧本次超时，提供的令牌替换继承令牌；非正超时在调用处抛 `std::invalid_argument`；已停止的令牌抛 `db_error(cancelled)` 且流仍可用；运行中超时或取消关闭连接（中途中断的池连接不复用）并以 `timeout` / `cancelled` 结束流。若流式语句含写入（如 `INSERT/UPDATE/DELETE ... RETURNING` 或写入 CTE），`db_executor::query_stream` 会将写表标签绑定至 `db_stream_result`，并在**释放或关闭数据库池槽位之后**（包括 `query_stream()` 失败、流读尽 EOF、`close()` 或析构时）统一完成写表查询缓存代际失效。
+- **流式结果**：PostgreSQL 驱动在 `query_stream()` 阶段即拉取首个 `PGresult`，若 SQL 报错或为不返回结果集的纯 DML（`returns_rows_ == false`），直接在 `query_stream()` 调用上立即报告错误，而不是推迟到首次 `read()`。持续 `read()` 到返回 `std::nullopt` 才算消费完（空结果也需读一次），之后 `close()` 可重复调用。`read` / `close` 的 `operation` 只能收紧本次超时，提供的令牌替换继承令牌；非正超时在调用处抛 `std::invalid_argument`；已停止的令牌抛 `db_error(cancelled)` 且流仍可用；运行中超时或取消关闭连接（中途中断的池连接不复用）并以 `timeout` / `cancelled` 结束流。
+- **流式写入与缓存**：`db_executor::query_stream` 将写表标签绑定至 `db_stream_result`。读尽、`close()` 或析构时，先释放或关闭数据库池槽位，再使写表缓存失效。若 `query_stream()` 失败，准入时已取消或服务端明确拒绝执行的写入不触发失效；可能已提交的写入仍按上述顺序失效。
 - **事务与可复制句柄**：`db_executor::in_transaction(...)` 为唯一公开事务入口，底层连接租约由 `in_transaction()` 独占并在回调退出时自动提交或回滚回收（异常连接直接关闭淘汰）；回调收到的 `db_transaction` 为轻量可复制句柄，`tx.with_options(options)` 与 `tx.with_statement_policy(policy)` 直接返回携带收紧选项/新策略的派生 `db_transaction` 副本，均弱引用同一事务租约并在事务结束后自动失效（抛 `std::logic_error`）。语句与完成操作都是惰性的；冷操作可在语句运行时准备，只有“启动重叠操作”抛 `std::logic_error`，且被拒绝的操作不中止已持有事务的语句。
 - **PostgreSQL 专属执行扩展**：`NOTIFY`、事务级/会话级咨询锁与服务端游标以自由函数形式定义于 [`"ruvia/db_pg_query.h"`](#api-db-pg-h)（`pg_notify`、`pg_advisory_xact_lock`、`pg_advisory_lock`、`pg_declare_cursor` 等），直接接受 `const db_executor&`、`const db_transaction&` 或 `const db_connection&`（MariaDB 连接上抛 `std::invalid_argument`）。
 - **查询结果缓存**：[`db_query_cache_registration`](#api-db-config-h) 可直接接入 [`make_memory_query_cache_store()`](#api-db-query-cache-store-h)、自定义存储或已注册的 Redis 别名（需 `RUVIA_ENABLE_REDIS`）。用 `db.with_cache(options).query(q)` 或 `db.with_cache(options).repository<E>()` 选择池化查询结果缓存，不改变 `db` 和 `q`。同一 Worker 上同键并发未命中只执行一次数据库查询；等待者使用各自的超时和停止令牌。条目超过存储上限时照常返回结果，不写入缓存。普通提交与隐式 DDL 提交均在**释放/关闭数据库连接池槽位之后**再执行缓存失效。读写标签与失效时机见下文 `db_query_result_cache`。
@@ -3860,7 +3861,7 @@ host.install(ruvia::use_db(ruvia::db_registration_config{
 - `clear_prefix`：删除所有以 `prefix` 开头的缓存条目
 - `accepts_entry_size`：判断存储能否安全写入并连同 `generation_count` 个代际读回 `size` 字节条目，返回 `false` 时跳过写入但不使查询失败
 - `compare_and_set`：唯一的缓存写入虚方法：仅当全部 `expected_generations` 与存储当前代际号一致时原子写入；失配返回 `false`
-- `make_redis_query_cache_store`：仅 `RUVIA_ENABLE_REDIS`：创建内置 Redis 查询缓存存储，借用所属 Worker 上的 `redis`。代际键默认持久存储（`std::nullopt`）以保证 CAS 单调性；仅在明确需要不活跃标签过期时才传入显式 `generation_ttl`
+- `make_redis_query_cache_store`：仅 `RUVIA_ENABLE_REDIS`：创建内置 Redis 查询缓存存储，借用所属 Worker 上的 `redis`。批量递增前先检查所有代际值及重复键的累计增量，避免遇到无效值或整数溢出时只更新部分标签。默认持久模式（`std::nullopt`）在递增时清除遗留 TTL，Redis ACL 需允许 `PERSIST`。仅在明确需要不活跃标签过期时才传入显式 `generation_ttl`。
 
 <a id="db-orm"></a>
 

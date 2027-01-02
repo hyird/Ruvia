@@ -284,8 +284,21 @@ TEST(Ruvia, db_query_result_cache_live_policy_is_bound_to_executor_not_sql) {
                 co_await tx.rollback();
             });
             expect_single_v(co_await cached.query(miss), "before");
-            co_await db.query_result_cache().remove(cache_id);
+            // Neither pre-admission cancellation nor a rejected statement
+            // can have changed the rows behind the cached id.
+            stop_source stopped;
+            stopped.request_stop();
+            const auto cancelled = db.with_options({.stop_token_ = stopped.token()});
+            EXPECT_THROW((void)co_await cancelled.query_stream("UPDATE records SET v = 'unused'"), db_error);
+            expect_single_v(co_await cached.query(miss), "before");
+            EXPECT_THROW((void)co_await db.query_stream("UPDATE records SET absent_column = 1"), db_error);
+            expect_single_v(co_await cached.query(miss), "before");
+            // A shape error after a successful UPDATE must invalidate.
+            EXPECT_THROW((void)co_await db.query_stream("UPDATE records SET v = 'after'"), std::invalid_argument);
             EXPECT_TRUE((co_await cached.query(miss)).empty());
+            EXPECT_TRUE((co_await cached.query(rows)).empty());
+            co_await db.query_result_cache().remove(cache_id);
+            expect_single_v(co_await cached.query(rows), "after");
             EXPECT_TRUE(co_await repo.find_first());
         });
     }

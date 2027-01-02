@@ -64,9 +64,8 @@ http3_connection::impl::impl(const detail::http3_engine_options& options, const 
     local_settings_(options.settings_),
     observers_(options.observers_),
     enable_connect_protocol_(options.enable_connect_protocol_),
-    receive_origin_advertisements_(options.receive_origin_advertisements_),
     own_data_events_(codec.own_data_events_),
-    raw_header_inspector_(role_, local_settings_, observers_, receive_origin_advertisements_, memory_, memory_table_) {
+    raw_header_inspector_(role_, local_settings_, observers_, options.receive_origin_advertisements_, memory_, memory_table_) {
     static const nghttp3_callbacks callbacks = [] {
         nghttp3_callbacks value{};
         value.acked_stream_data = acked_stream_data_callback;

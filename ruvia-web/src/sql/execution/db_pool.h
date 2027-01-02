@@ -203,7 +203,7 @@ struct mariadb_driver final {
     static task<db_rows> query(pool_type& pool, std::size_t slot, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline, db_statement_policy policy, db_statement_commit* commit = nullptr);
     static task<db_exec_result> execute(pool_type& pool, std::size_t slot, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline, db_statement_policy policy, db_statement_commit* commit = nullptr);
     static task<std::vector<db_pipeline_result>> execute_pipeline(pool_type& pool, std::size_t slot, db_pipeline_batch& batch, const operation_deadline& deadline);
-    static task<db_stream_start> start_stream(pool_type& pool, std::size_t slot, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline, db_statement_policy policy);
+    static task<db_stream_start> start_stream(pool_type& pool, std::size_t slot, std::string_view sql, std::span<const db_value> params, const operation_deadline& deadline, db_statement_commit& commit);
     static task<db_stream_step> read_stream_row(pool_type& pool, std::size_t slot, void*& result, db_rows_storage& row_storage, const operation_deadline& deadline);
     // Ends a stream before its rows ran out; on return the connection is idle.
     static task<void> close_stream(pool_type& pool, std::size_t slot, void*& result, const operation_deadline& deadline);
@@ -237,7 +237,7 @@ struct postgresql_driver final {
     static task<db_exec_result> execute(pool_type& pool, std::size_t slot, db_c_str_view sql, std::span<const db_value> params, const operation_deadline& deadline, db_statement_policy policy, db_statement_commit* commit = nullptr);
     static task<std::vector<db_pipeline_result>> execute_pipeline(pool_type& pool, std::size_t slot, db_pipeline_batch& batch, const operation_deadline& deadline);
     static task<db_exec_result> commit(pool_type& pool, std::size_t slot, const operation_deadline& deadline);
-    static task<db_stream_start> start_stream(pool_type& pool, std::size_t slot, db_c_str_view sql, std::span<const db_value> params, const operation_deadline& deadline, db_statement_policy policy);
+    static task<db_stream_start> start_stream(pool_type& pool, std::size_t slot, db_c_str_view sql, std::span<const db_value> params, const operation_deadline& deadline, db_statement_commit& commit);
     static task<db_stream_step> read_stream_row(pool_type& pool, std::size_t slot, void*& result, db_rows_storage& row_storage, const operation_deadline& deadline);
     // Ends a stream before its rows ran out; on return the connection is closed.
     static void close_stream(pool_type& pool, std::size_t slot, void*& result) noexcept;
@@ -342,7 +342,7 @@ public:
     task<db_rows> query(std::string sql, std::vector<db_value> params, operation_options options, std::optional<db_statement_policy> policy = std::nullopt, request_io_metrics* io_metrics = nullptr, db_statement_commit* commit = nullptr);
     task<db_exec_result> execute(std::string sql, std::vector<db_value> params, operation_options options, std::optional<db_statement_policy> policy = std::nullopt, request_io_metrics* io_metrics = nullptr, db_statement_commit* commit = nullptr);
     task<std::vector<db_pipeline_result>> execute_pipeline(db_pipeline_batch& batch, operation_options options, request_io_metrics* io_metrics = nullptr);
-    task<db_stream_result> stream(std::string sql, std::vector<db_value> params, operation_options options, std::optional<db_statement_policy> policy = std::nullopt);
+    task<db_stream_result> stream(std::string sql, std::vector<db_value> params, operation_options options, db_statement_commit& commit);
     task<std::optional<db_row>> read_stream_row(db_connection_lease& connection, db_rows_storage& row_storage, const operation_options& options);
     task<void> close_stream(db_connection_lease& connection, const operation_options& options);
     task<db_rows> query_on_transaction_slot(db_transaction_statement& transaction, prepared_db_statement statement, const operation_options& options, std::optional<db_statement_policy> policy = std::nullopt);

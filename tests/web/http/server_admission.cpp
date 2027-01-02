@@ -185,7 +185,7 @@ TEST(Ruvia, http1_admission_406_rate_limit_phase_timeouts_and_error_non_renegoti
 }
 
 TEST(Ruvia, http1_canonical_forwarded_rate_limits_and_unread_buffered_body_keepalive) {
-    // 1. Canonicalized forwarded IPv4/IPv6/scoped rate-limit identities.
+    // 1. Canonicalized forwarded IPv4/IPv6 and peer fallback for local zones.
     {
         auto srv = make_admission_server();
         const auto send = [&](std::string_view target, std::string_view addr) {
@@ -193,7 +193,7 @@ TEST(Ruvia, http1_canonical_forwarded_rate_limits_and_unread_buffered_body_keepa
             EXPECT_TRUE(o.has_value());
             return std::move(o).value_or(std::string{});
         };
-        for (const auto& [a, b] : {std::pair{"fe80::a%12", "fe80:0:0:0:0:0:0:a%12"}, std::pair{"fe80::b%12", "FE80::B%12"}, std::pair{"fe80::c%12", "FE80:0:0:0:0:0:0:C%12"}, std::pair{"2001:db8:10::1", "2001:db8:10::ffff"}, std::pair{"192.0.2.10", "::ffff:192.0.2.10"}, std::pair{"::ffff:192.0.2.11", "192.0.2.11"}}) {
+        for (const auto& [a, b] : {std::pair{"fe80::a%12", "127.0.0.1"}, std::pair{"2001:db8:10::1", "2001:db8:10::ffff"}, std::pair{"192.0.2.10", "::ffff:192.0.2.10"}, std::pair{"::ffff:192.0.2.11", "192.0.2.11"}}) {
             EXPECT_TRUE(send("/limited", a).starts_with("HTTP/1.1 200 "));
             const auto r_rej = send("/limited", b);
             EXPECT_TRUE(r_rej.starts_with("HTTP/1.1 429 ") && r_rej.find("X-RateLimit-Limit: 1\r\n") != std::string::npos);
@@ -203,7 +203,13 @@ TEST(Ruvia, http1_canonical_forwarded_rate_limits_and_unread_buffered_body_keepa
             const auto a_rej = send("/plain", b);
             EXPECT_TRUE(a_rej.starts_with("HTTP/1.1 429 ") && a_rej.find("X-RateLimit-Limit: 4\r\n") != std::string::npos);
         }
-        for (const auto* addr : {"fe80::a%13", "fe80::a%268", "fe80::d%12", "fe80::a", "2001:db8:11::1", "192.0.2.12", "c000:20a::1", "::ffff:192.0.2.10%12"}) {
+        // Zone IDs belong to the forwarding host, not to the server. None
+        // of these headers can create a new quota after the peer exhausted it.
+        for (const auto* addr : {"fe80:0:0:0:0:0:0:a%12", "fe80::b%12", "FE80::B%12", "fe80::c%12", "FE80:0:0:0:0:0:0:C%12", "fe80::a%13", "fe80::a%268", "fe80::d%12", "::ffff:192.0.2.10%12"}) {
+            const auto rejected = send("/limited", addr);
+            EXPECT_TRUE(rejected.starts_with("HTTP/1.1 429 ") && rejected.find("X-RateLimit-Limit: 4\r\n") != std::string::npos) << addr;
+        }
+        for (const auto* addr : {"fe80::a", "2001:db8:11::1", "192.0.2.12", "c000:20a::1"}) {
             EXPECT_TRUE(send("/limited", addr).starts_with("HTTP/1.1 200 ") && send("/limited", addr).starts_with("HTTP/1.1 429 "));
             for (std::size_t i = 2; i < admitted_requests; ++i) {
                 EXPECT_TRUE(send("/plain", addr).starts_with("HTTP/1.1 200 "));

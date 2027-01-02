@@ -744,6 +744,9 @@ TEST(Ruvia, rate_limit_table_overflow_sliding_window_headers_reclamation_and_rou
         ruvia::test_app app;
         app.routes(rl_routes).set_rate_limit({.rule_ = {.max_requests_ = 1, .window_ = milliseconds(1000)}, .capacity_per_worker_ = 1});
         EXPECT_EQ(req_at(app, held_addrs[0], microseconds(900)).status(), ruvia::http_status::ok);
+        const auto refused = req_at(app, held_addrs[0], milliseconds(1000) + microseconds(900));
+        EXPECT_EQ(refused.status(), ruvia::http_status::too_many_requests);
+        EXPECT_EQ(hdr_num(refused, "X-RateLimit-Reset"), 1U);
         EXPECT_EQ(req_at(app, held_addrs[1], milliseconds(2000)).status(), ruvia::http_status::too_many_requests);
         EXPECT_EQ(req_at(app, held_addrs[1], milliseconds(2000) + microseconds(900)).status(), ruvia::http_status::ok);
     }

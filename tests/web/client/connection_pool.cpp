@@ -331,6 +331,26 @@ TEST(Ruvia, http_client_finishes_upload_after_an_early_persistent_response_befor
     }
 }
 
+TEST(Ruvia, http1_client_continue_wait_preserves_read_timeout_for_pending_upload) {
+    run_scripted(
+        [](scripted_origin& origin) -> asio::awaitable<void> {
+        auto socket = co_await origin.acceptor().async_accept(asio::use_awaitable);
+        auto watched = origin.watch_scoped(socket.lowest_layer());
+        (void)co_await read_http_head(socket);
+        EXPECT_EQ(co_await drain_until_error(socket), asio::error::eof);
+    },
+        [](ruvia::http_client_config& cfg) {
+        cfg.versions_.http2_ = false;
+        cfg.read_timeout_ = 100ms;
+    },
+        [](ruvia::http_client& client) -> ruvia::task<void> {
+        auto exchange = unwrap_client(co_await client.executor().post("/continue").upload({.expectation_ = ruvia::http_client_request_expectation::continue_, .continue_timeout_ = 10s}));
+        const auto timeout = std::make_error_code(std::errc::timed_out);
+        EXPECT_EQ(co_await client_error_code(exchange.body().write("pending")), timeout);
+        EXPECT_EQ(co_await client_error_code(exchange.response()), timeout);
+    });
+}
+
 TEST(Ruvia, http1_client_reports_upload_length_failure_after_complete_early_response) {
     run_scripted(
         [](scripted_origin& origin) -> asio::awaitable<void> {

@@ -381,9 +381,10 @@ void http3_raw_header_inspector::inspect_origin(std::span<const std::byte> bytes
             if (++frame.prefix_bytes_ < 2) {
                 continue;
             }
-            // RFC 9114 §7.1: the nested length must fit this ORIGIN frame,
-            // including bytes still to arrive after the current slice.
-            if (frame.length_ > bytes.size() + control_scanner_.remaining_payload()) {
+            // RFC 9412 §2.1: the entry must fit, and any following entry
+            // needs at least its two-byte length, even across reads.
+            const auto remaining = bytes.size() + control_scanner_.remaining_payload();
+            if (frame.length_ > remaining || remaining - frame.length_ == 1) {
                 record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);
                 return;
             }
@@ -414,11 +415,7 @@ void http3_raw_header_inspector::inspect_origin(std::span<const std::byte> bytes
         frame.length_ = 0;
     }
     if (ended) {
-        if (frame.prefix_bytes_ != 0) {
-            record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);
-        } else {
-            input.origin_.emplace(std::move(frame.advertisement_));
-        }
+        input.origin_.emplace(std::move(frame.advertisement_));
         frame = {};
     }
 }
@@ -529,6 +526,8 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
                 } else if (cancel) {
                     input.deferred_bytes_ = 1;
                 }
+            } else if (type == static_cast<std::uint64_t>(http3_frame_type::origin) && receive_origin_advertisements_ && length == 1) {
+                record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);
             } else if (is_priority_update(type)) {
                 if (role_ == http_connection_role::client) {
                     record_protocol_error(NGHTTP3_ERR_H3_FRAME_UNEXPECTED);
@@ -577,7 +576,7 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
                 } else if (ended || control_integer_.remaining_bytes() > control_scanner_.remaining_payload()) {
                     record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);
                 }
-            } else if (type == static_cast<std::uint64_t>(http3_frame_type::origin) && role_ == http_connection_role::client && receive_origin_advertisements_) {
+            } else if (type == static_cast<std::uint64_t>(http3_frame_type::origin) && receive_origin_advertisements_) {
                 inspect_origin(payload, ended, input);
                 // Deliver each advertisement in order with native GOAWAY callbacks.
                 return !ended;

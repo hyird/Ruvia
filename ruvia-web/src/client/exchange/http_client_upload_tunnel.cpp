@@ -41,6 +41,22 @@
 #include "transport/tcp/transport_stream_end.h"
 
 namespace ruvia::detail {
+
+void http_client_response_state::throw_output_stopped() const {
+    if (const auto* sender = upload(); sender && sender->failure_) {
+        rethrow_stored_failure(sender->failure_);
+    }
+    rethrow_response_failure();
+    if (const auto reason = output()->abort_reason_; reason != client_abort_reason::none) {
+        const auto code = http_client_abort_error(reason);
+        throw make_response_error(code, http_client_error_message(code));
+    }
+    if (flags_.pool_closed_ && tunnel()) {
+        throw make_response_error(make_error_code(http_client_errc::closing), "HTTP client tunnel failed");
+    }
+    throw make_response_error(std::make_error_code(std::errc::operation_canceled), tunnel() ? "HTTP client tunnel output stopped" : "HTTP request upload stopped");
+}
+
 namespace {
 
 struct http_client_output_write_input final {
@@ -89,7 +105,7 @@ template <typename policy, typename error_type>
         // Retirement may stop the queue after its driver acknowledged this chunk
         // but before this waiter resumes. It cannot revoke the completed write.
         if (output.chunk_ready()) {
-            policy::throw_stopped(*state_value);
+            state_value->throw_output_stopped();
         }
         if constexpr (std::same_as<error_type, std::error_code>) {
             if (auto* tunnel = state_value->tunnel()) {
@@ -127,7 +143,7 @@ template <typename policy, typename input_type, typename error_type>
         in_flight.active_ = false;
         state_value->throw_if_output_interrupted();
         if (!output.ended_) {
-            policy::throw_stopped(*state_value);
+            state_value->throw_output_stopped();
         }
         co_return tl::expected<void, error_type>{};
     } catch (client_failure_exception& error) {
@@ -192,7 +208,7 @@ struct upload_output_policy final {
         if (queue.stopped_ && !queue.ended_) {
             // A cold write or finish can start after the driver has already
             // reported the failure that woke an earlier producer.
-            throw_stopped(state_value);
+            state_value.throw_output_stopped();
         }
         if (queue.ended_ || queue.end_requested_) {
             throw detail::client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP request upload is no longer writable");
@@ -202,13 +218,6 @@ struct upload_output_policy final {
         require_write(state_value);
         state_value.upload()->trailers_ = std::move(input.fields_);
         return true;
-    }
-    [[noreturn]] static void throw_stopped(detail::http_client_response_state& state_value) {
-        if (const auto& failure = state_value.upload()->failure_) {
-            state_value.rethrow_stored_failure(failure);
-        }
-        state_value.rethrow_response_failure();
-        throw detail::client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP request upload stopped");
     }
 };
 // One cold frame per distinct endpoint scope.
@@ -301,7 +310,7 @@ task<void> http_client_request_body_writer::relay_body(http_client_response pin,
     };
     for (;;) {
         if (output.stopped_) {
-            upload_output_policy::throw_stopped(state);
+            state.throw_output_stopped();
         }
         auto read_operation = next_step();
         read_operation.stop_token_ = read_stop.token();
@@ -312,12 +321,12 @@ task<void> http_client_request_body_writer::relay_body(http_client_response pin,
             // Only cancellation caused by the stopped output belongs to the
             // upload. A concurrent source failure still belongs to the reader.
             if (error.code() == std::errc::operation_canceled && downstream_stop.stop_requested() && !operation.stop_token_.stop_requested()) {
-                upload_output_policy::throw_stopped(state);
+                state.throw_output_stopped();
             }
             throw;
         }
         if (output.stopped_) {
-            upload_output_policy::throw_stopped(state);
+            state.throw_output_stopped();
         }
         if (!chunk) {
             co_return;
@@ -327,7 +336,7 @@ task<void> http_client_request_body_writer::relay_body(http_client_response pin,
             const auto count = (std::min)(bytes.size(), upload.config_.max_chunk_bytes_.value());
             const detail::http_client_operation_interruption interruption(state, detail::http_client_operation_lane::output, next_step());
             if (output.stopped_) {
-                upload_output_policy::throw_stopped(state);
+                state.throw_output_stopped();
             }
             const detail::http_client_output_queue::borrowed_chunk pending(output, bytes.substr(0, count));
             while (pending.pending()) {
@@ -335,7 +344,7 @@ task<void> http_client_request_body_writer::relay_body(http_client_response pin,
             }
             state.throw_if_output_interrupted();
             if (output.chunk_ready()) {
-                upload_output_policy::throw_stopped(state);
+                state.throw_output_stopped();
             }
             bytes.remove_prefix(count);
         }
@@ -568,25 +577,16 @@ struct tunnel_output_policy final {
     static void require_write(detail::http_client_response_state& state_value) {
         const auto& queue = state_value.tunnel()->output_;
         if (queue.stopped_ || queue.ended_ || queue.end_requested_ || state_value.flags_.abandoned_ || state_value.failure_) {
-            throw_stopped(state_value);
+            state_value.throw_output_stopped();
         }
     }
     static bool begin_finish(detail::http_client_response_state& state_value, http_client_response&) {
         const auto& queue = state_value.tunnel()->output_;
         // Normal retirement stops the queue but preserves a successful FIN.
         if (state_value.failure_ || state_value.flags_.abandoned_ || state_value.flags_.pool_closed_ || (queue.stopped_ && !(queue.ended_ && state_value.flags_.complete_))) {
-            throw_stopped(state_value);
+            state_value.throw_output_stopped();
         }
         return !queue.ended_;
-    }
-    [[noreturn]] static void throw_stopped(detail::http_client_response_state& state_value) {
-        if (state_value.failure_) {
-            std::rethrow_exception(state_value.failure_);
-        }
-        if (state_value.flags_.pool_closed_) {
-            throw detail::client_failure_exception(make_error_code(http_client_errc::closing), "HTTP client tunnel failed");
-        }
-        throw detail::client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP client tunnel output stopped");
     }
 };
 void abort_tunnel(detail::http_client_response_state* state, bool malformed) noexcept {
