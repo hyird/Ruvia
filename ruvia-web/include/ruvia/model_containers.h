@@ -361,8 +361,32 @@ private:
     }
 
     void grow_to(size_type count, t_type stable) {
-        const auto old_size = this->size();
         reserve(count);
+        append_fill(count, stable);
+    }
+
+    template <typename source_type>
+        requires std::same_as<t_type, std::optional<source_type>>
+    void grow_to(size_type count, detail::pending_element_move<t_type, source_type> fill) {
+        // An inner value can live in a slot that reserve relocates. Rebind it
+        // by index and consume it only after every allocating clone succeeds.
+        auto* source = std::addressof(fill.source_);
+        if (count > capacity() && detail::address_within_range(source, data(), this->size() * sizeof(t_type))) {
+            for (size_type i = 0; i < this->size(); ++i) {
+                if (items_[i] && std::addressof(*items_[i]) == source) {
+                    reserve(count);
+                    append_fill(count, *items_[i]);
+                    return;
+                }
+            }
+        }
+        reserve(count);
+        append_fill(count, *source);
+    }
+
+    template <typename fill_type>
+    void append_fill(size_type count, fill_type& stable) {
+        const auto old_size = this->size();
         try {
             while (this->size() < count - 1) {
                 items_.emplace_back(detail::clone_model_value(std::as_const(stable)));

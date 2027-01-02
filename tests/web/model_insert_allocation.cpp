@@ -161,6 +161,24 @@ TEST(Ruvia, model_array_failed_append_preserves_the_source_element_for_retry) {
     check.template operator()<ruvia::model_boxed_array<std::string>>();
 }
 
+TEST(Ruvia, model_nullable_array_failed_resize_preserves_aliased_fill_for_retry) {
+    const std::string text(96, 'x');
+    check_retry(
+        [&] {
+        ruvia::model_array<std::optional<std::string>> values;
+        values.emplace_back();
+        values.emplace_back(text);
+        return values;
+    },
+        [](auto& values) {
+        values.resize(4, std::move(*values.back()));
+    },
+        [&](const auto& values, bool inserted) {
+        return !values.front() && (inserted ? values[2] == text && values[3] == text : values.back() == text);
+    },
+        2);
+}
+
 TEST(Ruvia, model_map_failed_insert_preserves_the_source_and_lookup_for_retry) {
     const std::string text(96, 'x');
     check_retry(
