@@ -100,10 +100,6 @@ bool http3_client_connection::connecting() const noexcept {
     return race_->selecting_;
 }
 
-bool http3_client_connection::admits_connecting_request() const noexcept {
-    return race_->selecting_ && !race_->retired_ && users_ < pool_.config().http3_.max_concurrent_streams_.value();
-}
-
 bool http3_client_connection::idle() const noexcept {
     return !fresh_ && !race_->selecting_ && session_ && session_->usable() && session_->streams_.empty() && !session_->migrating_;
 }
@@ -157,7 +153,6 @@ std::uint64_t http3_client_connection::connection_id() const noexcept {
 void http3_client_connection::shutdown() noexcept {
     unlink_idle();
     race_->retired_ = true;
-    (void)race_->selection_.close();
     race_->cancel(make_error_code(http_client_errc::closing));
     if (session_) {
         session_->retired_ = true;
@@ -286,8 +281,7 @@ task<client_attempt_result> http3_client_connection::execute(client_request_exec
         }
         throw;
     }
-    // A reused session skipped DNS. Do not hold the selection lease while
-    // waiting, or stall unrelated HTTP streams on the same QUIC connection.
+    // A reused session skipped DNS. It may retire while the opening waits.
     if (auto* websocket = request.websocket(); websocket && !websocket->opening_.link_.linked()) {
         const auto id = connection_id();
         const auto& remote = session_->remote_;

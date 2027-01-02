@@ -120,8 +120,8 @@ public:
     [[nodiscard]] task<void> connect(operation_options options) {
         operation_deadline timeout(override_operation_options({.timeout_ = connect_timeout_}, options).timeout_);
         const auto cancellation = cancel_on_stop(options.stop_token_);
-        const linked_operation_options linked({.timeout_ = timeout.timeout(), .stop_token_ = options.stop_token_}, preparation_stop_.token());
         if (tls_config_.enabled()) {
+            const linked_operation_options linked({.timeout_ = timeout.timeout(), .stop_token_ = options.stop_token_}, preparation_stop_.token());
             auto prepared = co_await prepare_client_tls_config(worker_, tls_config_, linked.options());
             if (transport_.abort_reason() != client_abort_reason::none) {
                 throw_transport_error({.status_ = client_transport_status::aborted, .abort_ = transport_.abort_reason()});

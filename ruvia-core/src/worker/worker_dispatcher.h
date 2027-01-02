@@ -28,6 +28,7 @@
 #include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
+#include "task/join_dependency.h"
 #include "worker/worker_lanes.h"
 #include "worker/worker_shutdown_registry.h"
 #include "worker/worker_timer_queue.h"
@@ -148,6 +149,8 @@ private:
     // Step 2 of detached-safe cross-thread posting (takes mutex_ only).
     template <typename fn_type>
     void try_post_detached_safe(fn_type&& fn, std::string_view failure_context) noexcept;
+    template <typename fn_type>
+    void post_wakeup_unlocked(bool track_defer, fn_type&& fn, std::string_view failure_context) noexcept;
 
     [[nodiscard]] std::shared_ptr<worker_loop_gate> take_idle_loop_locked() noexcept;
     // Returns whether this call opened the (single) stopping batch.
@@ -269,14 +272,26 @@ inline void worker_dispatcher::try_post_detached_safe(fn_type&& fn, std::string_
         }
         ++defer_count_;
     }
+    post_wakeup_unlocked(true, std::forward<fn_type>(fn), failure_context);
+}
+
+template <typename fn_type>
+inline void worker_dispatcher::post_wakeup_unlocked(bool track_defer, fn_type&& fn, std::string_view failure_context) noexcept {
+    // A foreign post holds detachment open. An allocation hook inside Asio
+    // must not join this worker while the post still owns that claim.
+    std::optional<join_dependency<worker_dispatcher>> reservation;
+    if (track_defer) {
+        reservation.emplace(*this);
+    }
     try {
         asio::post(io_context_, std::forward<fn_type>(fn));
     } catch (...) {
         report_unhandled_failure(failure_context, std::current_exception());
-        finish_defer();
         std::terminate();
     }
-    finish_defer();
+    if (track_defer) {
+        finish_defer();
+    }
 }
 
 inline ruvia::blocking_pool* worker_dispatcher::blocking_pool() const noexcept {

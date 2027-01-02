@@ -402,6 +402,43 @@ struct fragment_number final {
         (mode.consume_lowercase("local") && decimal_digits(mode));
 }
 
+// RFC 2046 §§5.2.3.2–3: FTP and anonymous FTP share both SITE and MODE.
+[[nodiscard]] external_transfer classify_transfer(message_parameter::cursor access) noexcept {
+    if (access.equals_lowercase("tftp")) {
+        return external_transfer::tftp;
+    }
+    return access.equals_lowercase("ftp") || access.equals_lowercase("anon-ftp") ? external_transfer::ftp : external_transfer::other;
+}
+
+[[nodiscard]] bool valid_external_site(message_parameter::cursor site) noexcept {
+    // Accept the explicit root dot or the usual root-relative spelling,
+    // but not a bare nickname. Check the decoded name, not MIME sections.
+    const auto valid = [](std::string_view host) noexcept {
+        if (host.ends_with('.')) {
+            host.remove_suffix(1);
+        } else if (host.find('.') == std::string_view::npos) {
+            return false;
+        }
+        return is_dns_host_name(host);
+    };
+    if (site.rest_.size() == 1 && !site.rest_.front().encoded_) {
+        const auto& part = site.rest_.front();
+        const std::string_view text(part.data_, part.size_);
+        if (text.find('\\') == std::string_view::npos) {
+            return valid(text);
+        }
+    }
+    std::array<char, 254> decoded;
+    std::size_t size = 0;
+    for (int byte = site.next(); byte != -1; byte = site.next()) {
+        if (size == decoded.size()) {
+            return false;
+        }
+        decoded[size++] = static_cast<char>(byte);
+    }
+    return valid({decoded.data(), size});
+}
+
 // RFC 2046 §§5.2.3.1–5 and RFC 2017 §3. Only FTP and TFTP define MODE here.
 [[nodiscard]] std::optional<external_body_requirements> external_body_parameters(message_parameter::cursor access, message_parameter::cursor permission, message_parameter::cursor mode, message_parameter::cursor size) noexcept {
     if (!size.rest_.empty() && !decimal_digits(size)) {
@@ -410,10 +447,9 @@ struct fragment_number final {
     if (!permission.rest_.empty() && !permission.equals_lowercase("read") && !permission.equals_lowercase("read-write")) {
         return std::nullopt;
     }
-    const bool tftp = access.equals_lowercase("tftp");
-    if (tftp || access.equals_lowercase("ftp") || access.equals_lowercase("anon-ftp")) {
+    if (const auto transfer = classify_transfer(access); transfer != external_transfer::other) {
         if (!mode.rest_.empty()) {
-            const bool valid = tftp ? mode.equals_lowercase("netascii") || mode.equals_lowercase("octet") || mode.equals_lowercase("mail") : valid_ftp_mode(mode);
+            const bool valid = transfer == external_transfer::tftp ? mode.equals_lowercase("netascii") || mode.equals_lowercase("octet") || mode.equals_lowercase("mail") : valid_ftp_mode(mode);
             if (!valid) {
                 return std::nullopt;
             }
@@ -517,7 +553,7 @@ struct fragment_number final {
     if (keys->primary_ == "url") {
         return valid_external_url(first.begin_value(), http_field_list_role::recipient);
     }
-    return keys->secondary_.empty() || second.complete();
+    return keys->secondary_.empty() || (second.complete() && valid_external_site(second.begin_value()));
 }
 
 [[nodiscard]] bool valid_parameter_media_type(message_parameter::cursor input, std::string_view key) noexcept {
@@ -632,6 +668,16 @@ std::optional<external_body_requirements> http_external_body_requirements(std::s
 bool valid_http_external_url(std::string_view value, http_field_list_role role) noexcept {
     const auto section = http_parameter_section(value);
     return valid_external_url({std::span(&section, 1)}, role);
+}
+
+bool valid_http_external_site(std::string_view value) noexcept {
+    const auto section = http_parameter_section(value);
+    return valid_external_site({std::span(&section, 1)});
+}
+
+external_transfer http_external_transfer(std::string_view access) noexcept {
+    const auto section = http_parameter_section(access);
+    return classify_transfer({std::span(&section, 1)});
 }
 
 bool valid_http_calendar_parameter(std::string_view name, std::string_view value) noexcept {

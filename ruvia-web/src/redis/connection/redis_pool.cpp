@@ -675,12 +675,16 @@ task<void> redis_pool::execute_wire(redis_request_wire wire, redis_reply_target 
 
 task<std::vector<redis_value>> redis_pool::execute_pipeline(redis_batch_wire commands, operation_options options, request_io_metrics* io_metrics, redis_batch_mode mode) {
     const auto count = commands.size();
+    const operation_deadline operation_timeout_value(options.timeout_);
     if (mode == redis_batch_mode::pipeline && count == 0) {
+        slots_.require_active(options.stop_token_.stop_requested());
+        if (operation_timeout_value.expired()) {
+            throw redis_error(backend_error_code::timeout, "redis pipeline timed out");
+        }
         co_return std::vector<redis_value>{};
     }
 
     scoped_request_io_timer timer(io_metrics, "redis");
-    const operation_deadline operation_timeout_value(options.timeout_);
     exclusive_lease lease(*this, co_await admission_.acquire(operation_timeout_value, config_.acquire_timeout_, options.stop_token_), options.stop_token_);
     const auto slot = lease.grant_.slot();
     auto& connection = lease.connection_;

@@ -924,6 +924,22 @@ TEST(Ruvia, db_live_pooled_pipeline_records_one_outbound_operation_per_nonempty_
             const auto results = co_await batch.flush();
             EXPECT_EQ(results.size(), 2U);
             EXPECT_TRUE((co_await batch.flush()).empty());
+            stop_source stop;
+            auto cancelled = executor.with_options({.stop_token_ = stop.token()}).pipeline().flush();
+            stop.request_stop();
+            try {
+                (void)co_await std::move(cancelled);
+                ADD_FAILURE() << "empty pipeline ignored cancellation";
+            } catch (const db_error& error) {
+                EXPECT_EQ(error.code(), backend_error_code::cancelled);
+            }
+            const auto expired = operation_timeout(std::chrono::steady_clock::now());
+            try {
+                (void)co_await executor.with_options({.timeout_ = expired}).pipeline().flush();
+                ADD_FAILURE() << "empty pipeline ignored its deadline";
+            } catch (const db_error& error) {
+                EXPECT_EQ(error.code(), backend_error_code::timeout);
+            }
             const auto* metrics = c.worker_services().io_metrics();
             if (metrics == nullptr) {
                 throw std::logic_error("missing request I/O metrics");

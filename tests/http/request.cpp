@@ -1306,7 +1306,22 @@ TEST(Ruvia, external_body_requires_the_locator_for_its_access_type) {
     constexpr std::string_view offer = "message/external-body;access-type=ftp;site=example.org;name=File;permission=read;mode=image";
     EXPECT_EQ(media_quality({R"(message/*;access-type="F\TP";permission=READ;mode=IMAGE)"}, offer), 1000);
     EXPECT_EQ(media_quality({"message/external-body;name=file"}, offer), 0);
+    EXPECT_EQ(media_quality({R"(message/*;site="EXAMPLE\.ORG";q=0, */*)"}, offer), 0);
+    EXPECT_EQ(media_quality({"message/*;site=EXAMPLE.ORG"}, "message/external-body;access-type=x-custom;site=example.org"), 0);
     EXPECT_EQ(media_quality({"application/example;access-type=FTP"}, "application/example;access-type=ftp"), 0);
+}
+
+TEST(Ruvia, external_body_transfer_site_requires_a_dns_host) {
+    for (const auto site : {"nickname", "192.0.2.1", "bad..example", "example.org..", "-bad.example", R"("bad host.example")", R"("host.example:21")"}) {
+        const auto type = std::string("message/external-body;access-type=anon-ftp;name=x;site=") + site;
+        EXPECT_FALSE(is_valid_http_content_type_field_value(type)) << type;
+        EXPECT_FALSE(is_valid_http_response_field("Content-Type", type)) << type;
+    }
+    EXPECT_TRUE(is_valid_http_request_application_field("Content-Type", R"(message/external-body;site="EXAMPLE\.org.";name=x;access-type=tftp)"));
+    const std::string label(63, 'a');
+    const auto prefix = "message/external-body;access-type=ftp;name=x;site=\"" + label + "." + label + "." + label + "\\.";
+    EXPECT_TRUE(is_valid_http_content_type_field_value(prefix + label.substr(0, 61) + ".\""));
+    EXPECT_FALSE(is_valid_http_content_type_field_value(prefix + label.substr(0, 62) + ".\""));
 }
 
 TEST(Ruvia, multipart_content_types_require_a_boundary_but_capability_lists_do_not) {

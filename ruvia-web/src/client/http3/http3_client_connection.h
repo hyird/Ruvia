@@ -88,7 +88,6 @@ public:
     [[nodiscard]] std::optional<asio::ip::udp::endpoint> peer_endpoint() const noexcept;
     [[nodiscard]] bool serves(std::string_view host, std::uint16_t port, std::string_view server_name) const noexcept;
     [[nodiscard]] bool connecting() const noexcept;
-    [[nodiscard]] bool admits_connecting_request() const noexcept;
     [[nodiscard]] bool idle() const noexcept;
     void on_idle_if_unused() noexcept;
     void unlink_idle() noexcept;

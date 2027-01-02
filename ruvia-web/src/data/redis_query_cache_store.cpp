@@ -51,10 +51,15 @@ task<result_type> local_cache_result(operation_options options) {
     co_return result_type();
 }
 
-template <typename result_type>
-task<void> discard_redis_result(task<result_type> op) {
+void check_delete_count(std::int64_t removed, std::size_t requested) {
+    if (removed < 0 || std::cmp_greater(removed, requested)) {
+        throw db_error(backend_error_code::protocol_error, std::nullopt, "unexpected Redis query cache DEL count");
+    }
+}
+
+task<void> finish_delete(task<std::int64_t> op, std::size_t requested) {
     try {
-        (void)co_await std::move(op);
+        check_delete_count(co_await std::move(op), requested);
     } catch (const redis_error& error) {
         throw translate_redis_cache_error(error);
     }
@@ -92,9 +97,10 @@ task<void> clear_redis_pattern(redis_executor redis, std::string pattern, operat
             }
             cursor = result->next_cursor();
             if (!result->entries().empty()) {
+                const auto requested = result->entries().size();
                 auto deletion = start_redis_delete_batch(redis, result->entries(), remaining_cache_options(options, deadline_value));
                 result.reset();
-                (void)co_await std::move(deletion);
+                check_delete_count(co_await std::move(deletion), requested);
                 if (deadline_value.expired()) {
                     throw_db_cache_timeout();
                 }
@@ -181,16 +187,15 @@ public:
         }
         try {
             auto op = redis_.with_options(std::move(options)).mget(keys);
-            return finish_get(std::move(op), keys.size(), key.has_value());
+            return finish_get(std::move(op), key.has_value());
         } catch (const redis_error& error) {
             throw translate_redis_cache_error(error);
         }
     }
 
     task<void> remove(std::string key, operation_options options) override {
-        const std::string_view keys[]{key};
         try {
-            return discard_redis_result(redis_.with_options(std::move(options)).del(std::span<const std::string_view>(keys)));
+            return finish_delete(redis_.with_options(std::move(options)).del(key), 1);
         } catch (const redis_error& error) {
             throw translate_redis_cache_error(error);
         }
@@ -201,7 +206,7 @@ public:
             return local_cache_result<void>(std::move(options));
         }
         try {
-            return discard_redis_result(start_redis_delete_batch(redis_, keys, std::move(options)));
+            return finish_delete(start_redis_delete_batch(redis_, keys, std::move(options)), keys.size());
         } catch (const redis_error& error) {
             throw translate_redis_cache_error(error);
         }
@@ -313,15 +318,12 @@ private:
         return std::to_string(ttl_ms.count());
     }
 
-    static task<db_cache_snapshot> finish_get(task<std::vector<std::optional<std::string>>> op, std::size_t expected_size, bool has_key) {
+    static task<db_cache_snapshot> finish_get(task<std::vector<std::optional<std::string>>> op, bool has_key) {
         std::vector<std::optional<std::string>> values;
         try {
             values = co_await std::move(op);
         } catch (const redis_error& error) {
             throw translate_redis_cache_error(error);
-        }
-        if (values.size() != expected_size) {
-            throw db_error(backend_error_code::protocol_error, std::nullopt, "Redis MGET snapshot size mismatch");
         }
         db_cache_snapshot result;
         if (has_key && values.front()) {

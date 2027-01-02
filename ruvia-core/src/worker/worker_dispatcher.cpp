@@ -342,20 +342,9 @@ void worker_dispatcher::drain() {
 }
 
 void worker_dispatcher::post_completion_wakeup_unlocked(bool track_defer) noexcept {
-    try {
-        asio::post(io_context_, [self = shared_from_this()] {
-            self->drain_completions();
-        });
-    } catch (...) {
-        report_unhandled_failure("worker_dispatcher::post_completion_wakeup", std::current_exception());
-        if (track_defer) {
-            finish_defer();
-        }
-        std::terminate();
-    }
-    if (track_defer) {
-        finish_defer();
-    }
+    post_wakeup_unlocked(track_defer, [self = shared_from_this()] {
+        self->drain_completions();
+    }, "worker_dispatcher::post_completion_wakeup");
 }
 
 bool worker_dispatcher::enqueue_completion(worker_completion_node& node) noexcept {

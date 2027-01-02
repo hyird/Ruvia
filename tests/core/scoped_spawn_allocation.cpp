@@ -3,6 +3,7 @@
 #include <coroutine>
 #include <csignal>
 #include <cstddef>
+#include <cstdlib>
 #include <memory>
 #include <new>
 #include <semaphore>
@@ -30,6 +31,7 @@
 #include "ruvia/wait_result.h"
 #include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_channel.h"
+#include "ruvia/worker_completion_node.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_runtime.h"
 #include "ruvia/worker_timer.h"
@@ -490,6 +492,48 @@ TEST(Ruvia, attached_worker_allows_nested_stop_registration_during_growth) {
     owner.stop_and_run();
     EXPECT_EQ(calls, 2);
     EXPECT_FALSE(outer.registered() || nested.registered());
+}
+
+TEST(RuviaDeathTest, foreign_wakeup_rejects_worker_join_during_publication) {
+    const auto verify = [] {
+        ruvia::test::arm_death_watchdog();
+        struct completion final : ruvia::worker_completion_node {
+            bool ran_{false};
+        } node{{nullptr, [](ruvia::worker_completion_node* raw) {
+            static_cast<completion*>(raw)->ran_ = true;
+        }}};
+        ruvia::worker_timer_registration timer;
+        bool cancelled = false;
+        ruvia::worker_runtime runtime;
+        runtime.configure({.startup_ = [&runtime, &timer, &cancelled] {
+            EXPECT_TRUE(timer.schedule(runtime.worker(), ruvia::test::scoped_spawn_allocation_tests::pending_deadline, [&cancelled](ruvia::worker_timer_status status) noexcept {
+                cancelled = status == ruvia::worker_timer_status::cancelled;
+            }));
+            runtime.mark_ready();
+        }});
+        ASSERT_TRUE(runtime.start());
+        ASSERT_TRUE(runtime.wait_until_ready());
+        const auto cancellation = timer.cancellation();
+        int rejected = 0;
+        const auto join = [&runtime, &rejected] {
+            try {
+                runtime.join();
+            } catch (const std::logic_error&) {
+                ++rejected;
+            }
+        };
+        before_allocation = join;
+        runtime.worker().enqueue_completion_or_terminate(node);
+        before_allocation = join;
+        cancellation.cancel();
+        before_allocation = nullptr;
+        EXPECT_EQ(rejected, 2);
+        EXPECT_TRUE(runtime.worker().accepting());
+        runtime.join();
+        EXPECT_TRUE(node.ran_ && cancelled);
+        std::_Exit(::testing::Test::HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS);
+    };
+    ASSERT_EXIT(verify(), ::testing::ExitedWithCode(EXIT_SUCCESS), "");
 }
 
 TEST(Ruvia, worker_group_stop_during_membership_growth_rejects_uncommitted_member) {

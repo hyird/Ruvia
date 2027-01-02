@@ -817,16 +817,23 @@ http3_client_connection* http_client_pool::find_http3_connection(const http_clie
 
 http3_client_connection* http_client_pool::select_http3_connection(std::string_view host, std::uint16_t port, std::string_view server_name, std::optional<std::uint64_t> reuse_hash) {
     http3_client_connection* selected = nullptr;
+    bool negotiating = false;
     if (reuse_hash) {
         http3_connections_.for_each_route(*reuse_hash, [&](http3_client_connection& owner) noexcept {
-            if (owner.serves(host, port, server_name) && (owner.available() != 0 || owner.admits_connecting_request())) {
+            if (!owner.serves(host, port, server_name)) {
+                return true;
+            }
+            if (owner.available() != 0) {
                 selected = &owner;
                 return false;
             }
+            // Keep followers in the bounded, cancellable admission queue
+            // until selection publishes a session or retires the attempt.
+            negotiating = negotiating || (owner.connecting() && owner.users_ < config_.http3_.max_concurrent_streams_.value());
             return true;
         });
     }
-    if (selected == nullptr && admits_new_connection()) {
+    if (selected == nullptr && !negotiating && admits_new_connection()) {
         if (!http3_tls_) {
             http3_tls_ = std::make_unique<http3_client_tls>(*this);
         }

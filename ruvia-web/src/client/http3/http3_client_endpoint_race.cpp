@@ -47,7 +47,6 @@ http3_client_connection::address_race::address_race(http_client_pool& pool, http
     route_(route),
     index_(index),
     resolver_(pool.worker()),
-    selection_(1, pool.worker()),
     scheduler_(pool.worker()) {}
 
 void http3_client_connection::address_race::cancel(std::error_code reason) noexcept {
@@ -281,10 +280,6 @@ task<void> http3_client_connection::select_endpoint(bool allow_early, client_req
     auto& race = *race_;
     const std::string_view host = route_.host_;
     const auto port = route_.port_;
-    auto acquired = co_await race.selection_.acquire({.timeout_ = deadlines.active_deadline().timeout(), .stop_token_ = stop});
-    if (!acquired.has_value()) {
-        throw_http_client_wait_failure(acquired.status(), "HTTP/3 endpoint selection");
-    }
     if (race.retired_) {
         throw client_failure_exception(make_error_code(http_client_errc::closing), "HTTP/3 client is retired");
     }

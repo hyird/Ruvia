@@ -49,6 +49,7 @@
 #include "ruvia/worker_pool.h"
 #include "ruvia/worker_timer.h"
 #ifdef RUVIA_ENABLE_REDIS
+#include "db/redis_client_test_support.h"
 #include "db/redis_peer.h"
 #include "ruvia/redis_client.h"
 #include "ruvia/redis_executor.h"
@@ -60,7 +61,7 @@
 namespace query_cache_test {
 namespace {
 
-#ifdef RUVIA_ENABLE_POSTGRESQL
+#if defined(RUVIA_ENABLE_POSTGRESQL) || defined(RUVIA_ENABLE_REDIS)
 template <typename result_type>
 ruvia::task<void> expect_failure(ruvia::task<result_type> operation, ruvia::backend_error_code expected) {
     try {
@@ -420,6 +421,20 @@ TEST(Ruvia, db_query_result_cache_memory_cross_worker_atomic_snapshots) {
     EXPECT_TRUE(concurrent.get());
     EXPECT_EQ(store->get_shared(std::nullopt, key_views).value().generations_, (std::vector<std::uint64_t>{128, 128}));
 }
+
+#ifdef RUVIA_ENABLE_REDIS
+TEST(Ruvia, db_query_result_cache_redis_rejects_invalid_delete_counts) {
+    using namespace ruvia;
+    (void)redis_client_test::with_scripted_redis({":-1\r\n", ":3\r\n", "*2\r\n$1\r\n0\r\n*1\r\n$3\r\nkey\r\n", ":2\r\n", ":0\r\n"}, [](redis_client& ready) -> task<void> {
+        const auto store = make_redis_query_cache_store(ready.executor());
+        const std::vector<std::string> keys{"one", "two"};
+        co_await expect_failure(store->remove("one"), backend_error_code::protocol_error);
+        co_await expect_failure(store->remove_many(keys), backend_error_code::protocol_error);
+        co_await expect_failure(store->clear_prefix("k"), backend_error_code::protocol_error);
+        co_await store->remove("missing");
+    });
+}
+#endif
 
 #if defined(RUVIA_ENABLE_POSTGRESQL) && defined(RUVIA_ENABLE_REDIS)
 TEST(Ruvia, db_query_result_cache_redis_store_faults_fencing_and_affinity) {

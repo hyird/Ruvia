@@ -212,7 +212,6 @@ public:
     const http3_client_route& route_;
     std::size_t index_;
     dns_resolver resolver_;
-    pool_lease_scheduler selection_;
     std::array<candidate, 2> candidates_;
     session* retained_{};
     std::optional<std::error_code> reason_;

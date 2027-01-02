@@ -601,6 +601,29 @@ TEST(Ruvia, http3_cancelled_handshake_drains_and_releases_the_only_connection_fo
     });
 }
 
+TEST(Ruvia, http3_handshake_waiters_obey_the_queue_limit_and_release_it_on_abandonment) {
+    using namespace origin_routing_tests;
+    ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref&) -> ruvia::task<void> {
+        asio::ip::udp::socket sink(io, {asio::ip::address_v4::loopback(), 0});
+        const ruvia::http_client_config config{.base_url_ = make_url(sink.local_endpoint().port(), true), .dial_host_ = "127.0.0.1", .connection_limits_ = {.max_open_ = 2}, .max_buffered_requests_ = 1, .connect_timeout_ = 5s, .acquire_timeout_ = 2s, .versions_ = {.http1_ = false, .http2_ = false, .http3_ = true}, .tls_ = {.mode_ = ruvia::http_client_tls_mode::insecure_skip_verify}};
+        co_await with_http_client(loop, config, [](ruvia::http_client& client) -> ruvia::task<void> {
+            const auto ref = client.executor();
+            auto first = unwrap_client(co_await ref.post("/dial").upload());
+            auto waiting = unwrap_client(co_await ref.post("/wait").upload());
+            const auto stats = ref.stats();
+            EXPECT_EQ(stats.open_connections_, 1U);
+            EXPECT_EQ(stats.in_flight_requests_, 1U);
+            EXPECT_EQ(stats.buffered_requests_, 1U);
+            EXPECT_EQ(co_await client_error_code(ref.get("/overflow").configure({.timeouts_ = {.acquire_ = 75ms}}).send()), ruvia::make_error_code(ruvia::http_client_errc::queue_full));
+            EXPECT_EQ(co_await client_error_code(waiting.body().write("pending", {.timeout_ = 50ms})), std::make_error_code(std::errc::timed_out));
+            EXPECT_EQ(co_await client_error_code(waiting.response()), std::make_error_code(std::errc::operation_canceled));
+            EXPECT_EQ(ref.stats().buffered_requests_, 0U);
+            EXPECT_EQ(co_await client_error_code(ref.get("/next").configure({.timeouts_ = {.acquire_ = 75ms}}).send()), std::make_error_code(std::errc::timed_out));
+            EXPECT_TRUE(first.body().writable());
+        });
+    });
+}
+
 TEST(Ruvia, http3_direct_dial_excludes_admission_timeout_from_quic_handshake) {
     using namespace origin_routing_tests;
     ruvia::blocking_pool prep({.thread_count_ = 1});

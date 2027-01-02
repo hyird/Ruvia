@@ -295,20 +295,18 @@ struct http_media_type_parameters final {
             if (charset && parameter_value.empty()) {
                 parameter_value = "US-ASCII";  // RFC 6657 §4.
             }
-        } else if (parameter_value.empty() && parts.equals("message", "external-body")) {
-            // RFC 2046 §§5.2.3.1–3: permission applies to every access type.
-            if (http_ascii_equals_ignore_case(name, "permission")) {
+        } else if (parts.equals("message", "external-body")) {
+            // RFC 2046 §§5.2.3.1–3: only file transfers define SITE as a DNS name.
+            if (parameter_value.empty() && http_ascii_equals_ignore_case(name, "permission")) {
                 parameter_value = "read";
-            } else if (http_ascii_equals_ignore_case(name, "mode")) {
-                const auto access = value_for("access-type");
-                if (access.empty()) {
+            } else if (parameter_value.empty() && http_ascii_equals_ignore_case(name, "mode")) {
+                const auto transfer = http_external_transfer(value_for("access-type"));
+                if (transfer == external_transfer::other) {
                     return false;
                 }
-                if (http_media_parameter_value_equals(access, "tftp", true)) {
-                    parameter_value = "netascii";
-                } else if (http_media_parameter_value_equals(access, "ftp", true) || http_media_parameter_value_equals(access, "anon-ftp", true)) {
-                    parameter_value = "ascii";
-                }
+                parameter_value = transfer == external_transfer::tftp ? "netascii" : "ascii";
+            } else if (http_ascii_equals_ignore_case(name, "site") && http_external_transfer(value_for("access-type")) != external_transfer::other) {
+                return parameter_is(parameter_value, value);
             }
         } else if (charset && parameter_value.empty() && (parts.equals("text", "calendar") || parts.equals("text", "csv") || parts.equals("text", "vcard"))) {
             parameter_value = "UTF-8";  // RFC 5545 §3.1.4, RFC 7111 §5.1 and RFC 6350 §3.1.
@@ -1109,7 +1107,7 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
     if (keys->primary_ == "url") {
         return valid_http_external_url(primary, use == http_media_type_use::generated_content_type ? http_field_list_role::sender : http_field_list_role::recipient);
     }
-    return nonempty(primary) && (keys->secondary_.empty() || nonempty(parameters.value_for(keys->secondary_)));
+    return nonempty(primary) && (keys->secondary_.empty() || valid_http_external_site(parameters.value_for(keys->secondary_)));
 }
 
 // RFC 10008 §3: the SF item contains only the media range; its

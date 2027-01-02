@@ -123,6 +123,18 @@ task<std::vector<db_pipeline_result>> db_pipeline::flush() && {
 
 task<std::vector<db_pipeline_result>> db_pipeline::flush_pooled_task(detail::db_pool_ref_type client, detail::db_query_cache_state* cache, request_io_metrics* io_metrics, operation_options options, stop_token request_stop, std::vector<detail::db_pipeline_command> commands) {
     if (commands.empty()) {
+        // No lease acquisition will check the caller or request bounds.
+        detail::visit_db_pool(client, [&](const auto& pool) {
+            if (pool.closing()) {
+                throw pool.closing_error();
+            }
+            if (options.stop_token_.stop_requested() || request_stop.stop_requested()) {
+                throw db_error(backend_error_code::cancelled, pool.config().driver_, "database pipeline cancelled");
+            }
+            if (operation_deadline(options.timeout_).expired()) {
+                throw pool.timed_out();
+            }
+        });
         co_return std::vector<db_pipeline_result>{};
     }
     detail::db_pipeline_batch batch{.commands_ = commands, .track_cache_writes_ = cache != nullptr};

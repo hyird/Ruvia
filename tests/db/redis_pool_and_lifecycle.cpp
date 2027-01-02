@@ -614,6 +614,12 @@ TEST(Ruvia, redis_live_empty_pipeline_skips_outbound_io_but_empty_multi_executes
         if (metrics == nullptr) {
             throw std::logic_error("missing request I/O metrics");
         }
+        stop_source stop;
+        auto cancelled = executor.with_options({.stop_token_ = stop.token()}).pipeline().exec();
+        stop.request_stop();
+        co_await expect_redis_error(std::move(cancelled), backend_error_code::cancelled);
+        const auto expired = operation_timeout(std::chrono::steady_clock::now());
+        co_await expect_redis_error(executor.with_options({.timeout_ = expired}).pipeline().exec(), backend_error_code::timeout);
         EXPECT_TRUE((co_await executor.pipeline().exec()).empty());
         EXPECT_EQ(metrics->find("redis").count_, 0U);
         EXPECT_TRUE((co_await executor.multi().exec()).empty());
