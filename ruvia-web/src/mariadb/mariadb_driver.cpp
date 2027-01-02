@@ -257,7 +257,7 @@ task<result_type> run_mysql_statement(
 
     const auto deliver = [&](mariadb_statement_result& result, db_rows& rows) -> result_type {
         if (commit != nullptr && !result.command_failure_ && (*commit == db_statement_commit::none || classification.previous_commit_ == db_statement_commit::rolled_back)) {
-            *commit = classification.previous_commit_;
+            *commit = classification.previous_commit_ == db_statement_commit::none ? db_statement_commit::pending : classification.previous_commit_;
         }
         if (auto failure = take_mariadb_statement_failure(result, intent)) {
             std::rethrow_exception(failure);

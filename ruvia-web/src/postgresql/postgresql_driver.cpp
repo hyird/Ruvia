@@ -204,7 +204,7 @@ task<result_type> run_single_statement(
                         (results.boundary_ == db_statement_commit::rolled_back && postgresql_driver::classify_transaction_boundary(sql) != postgresql_single_boundary::none)) {
                         *commit = results.boundary_;
                     } else if (const auto open = postgresql_driver::transaction_open(*connection)) {
-                        *commit = *open ? db_statement_commit::none : db_statement_commit::confirmed;
+                        *commit = *open ? db_statement_commit::pending : db_statement_commit::confirmed;
                     }
                 }
             }

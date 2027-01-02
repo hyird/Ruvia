@@ -107,6 +107,8 @@ struct db_pipeline_outcome final {
 
 enum class db_statement_commit : std::uint8_t {
     none,
+    // Executed inside an open transaction, even if result delivery failed.
+    pending,
     possible,
     confirmed,
     rolled_back,

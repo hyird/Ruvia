@@ -474,7 +474,7 @@ task<std::vector<db_pipeline_result>> mariadb_driver::execute_pipeline(pool_type
 
     std::size_t pending_begin = 0;
     const auto record_boundary = [&](std::size_t pos, db_statement_commit progress, bool known_prefix) {
-        if (progress == db_statement_commit::none) {
+        if (progress == db_statement_commit::none || progress == db_statement_commit::pending) {
             return;
         }
         if (progress == db_statement_commit::rolled_back) {
@@ -527,7 +527,9 @@ task<std::vector<db_pipeline_result>> mariadb_driver::execute_pipeline(pool_type
                 }
             } catch (...) {
                 // A prepared command can complete before result delivery fails.
-                if (progress == db_statement_commit::confirmed || progress == db_statement_commit::rolled_back) {
+                if (progress == db_statement_commit::none) {
+                    batch.possibly_applied_ = i;
+                } else if (progress == db_statement_commit::confirmed || progress == db_statement_commit::rolled_back) {
                     record_boundary(i, progress, true);
                 }
                 throw;
@@ -584,7 +586,7 @@ task<std::vector<db_pipeline_result>> mariadb_driver::execute_pipeline(pool_type
         std::size_t drained_count = 0;
         try {
             for (std::size_t k = 0; k < sent_count; ++k) {
-                const auto& cmd = commands[i + k];
+                auto& cmd = commands[i + k];
                 my_bool failed = 0;
                 int status = mysql_read_query_result_start(&failed, &connection);
                 while (status != 0) {
@@ -594,6 +596,11 @@ task<std::vector<db_pipeline_result>> mariadb_driver::execute_pipeline(pool_type
                     auto err = mysql_error(connection, "mysql_read_query_result", backend_error_code::command_failed);
                     if (err.code() != backend_error_code::command_failed || mariadb_connection_failure(mysql_errno(&connection)) || mysql_more_results(&connection) != 0) {
                         throw err;
+                    }
+                    // Later COM_QUERYs have already been submitted. Exclude
+                    // only the rejected DML, not the rest of the batch.
+                    if (batch.track_cache_writes_ && !possible_maria_commit_on_error(cmd.statement_.sql_)) {
+                        cmd.statement_.precomputed_writes_.emplace();
                     }
                     if (first_failure == nullptr) {
                         first_failure = std::make_exception_ptr(std::move(err));

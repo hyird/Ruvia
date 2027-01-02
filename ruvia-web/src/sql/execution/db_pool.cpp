@@ -516,6 +516,9 @@ void db_pool<driver_type>::retire_slot(pool_lease grant, db_connection_lease::ou
     if (released.stream_result_ != nullptr || released.close_requested_ ||
         (released.connected_ && (result == db_connection_lease::outcome::discard || leases_.aborted(index) || lease_timeout.expired() || !driver_type::reusable_connection(*released.connection_)))) {
         close_slot(index);
+    } else {
+        // A drained protocol can still have a peer FIN waiting on the socket.
+        retire_dead_idle_connection(index);
     }
 }
 

@@ -325,6 +325,12 @@ TEST(Ruvia, db_query_result_cache_live_policy_is_bound_to_executor_not_sql) {
             expect_single_v(co_await cached.query(miss), "before");
             EXPECT_THROW((void)co_await db.query_stream("UPDATE records SET absent_column = 1"), db_error);
             expect_single_v(co_await cached.query(miss), "before");
+            EXPECT_THROW((void)co_await db.pipeline().execute("UPDATE records SET absent_column = 1").query("SELECT 1").flush(), db_error);
+            expect_single_v(co_await cached.query(miss), "before");
+            if (db.driver() == db_driver::mariadb) {
+                EXPECT_THROW((void)co_await db.pipeline().execute("UPDATE records SET absent_column = ?", 1).flush(), db_error);
+                expect_single_v(co_await cached.query(miss), "before");
+            }
             // A shape error after a successful UPDATE must invalidate.
             EXPECT_THROW((void)co_await db.query_stream("UPDATE records SET v = 'after'"), std::invalid_argument);
             EXPECT_TRUE((co_await cached.query(miss)).empty());
@@ -364,6 +370,13 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_single_write_delivery_failure_inv
             expect_single_v(co_await reads.query(cached), "text");
             EXPECT_THROW((void)co_await db.execute("REPLACE INTO " + table + " (id, v) VALUES (1, ?) RETURNING v", "prepared"), std::invalid_argument);
             expect_single_v(co_await reads.query(cached), "prepared");
+
+            co_await db.in_connection([&table](db_connection& session) -> task<void> {
+                (void)co_await session.execute("BEGIN");
+                EXPECT_THROW((void)co_await session.query("UPDATE " + table + " SET v = ?", "committed"), std::invalid_argument);
+                (void)co_await session.execute("COMMIT");
+            });
+            expect_single_v(co_await reads.query(cached), "committed");
 
             for (const bool prep : {false, true}) {
                 const std::string_view next = prep ? "exclusive prepared" : "exclusive text";

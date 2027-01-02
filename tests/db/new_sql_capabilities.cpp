@@ -735,7 +735,7 @@ TEST(NewSqlCapabilities, LiveSessionInvalidatesCommittedButNotRejectedWrites) {
 
                 co_await db.in_connection([&first](db_connection& session) -> task<void> {
                     (void)co_await session.execute("BEGIN");
-                    (void)co_await session.execute("UPDATE " + first + " SET v = 'chained'");
+                    EXPECT_THROW((void)co_await session.query("UPDATE " + first + " SET v = 'chained'"), std::invalid_argument);
                     EXPECT_THROW((void)co_await session.query("COMMIT AND CHAIN"), std::invalid_argument);
                     (void)co_await session.execute("ROLLBACK");
                 });
