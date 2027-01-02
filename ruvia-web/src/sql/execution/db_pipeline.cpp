@@ -38,11 +38,7 @@ db_pipeline::db_pipeline(const std::shared_ptr<detail::db_transaction_state>& tr
     options_(std::move(options)),
     driver_(transaction->query_driver()),
     statement_policy_(statement_policy),
-    registration_(transaction->registration_.scope(), *this) {
-    if (!transaction->operation_.active()) {
-        throw std::logic_error("database transaction is not active");
-    }
-}
+    registration_(transaction->registration_.scope(), *this) {}
 
 db_pipeline::db_pipeline(db_pipeline&& other) noexcept :
     commands_(std::move(other.commands_)),

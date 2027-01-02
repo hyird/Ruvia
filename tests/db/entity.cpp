@@ -1659,7 +1659,7 @@ TEST(Ruvia, db_postgresql_cold_tx_stream_stop_token_and_client_lifecycle_races) 
 
     // 1. Cold tx operations & concurrent await rejection; cold stream reads & stream read options.
     {
-        peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.column_ = "", .command_ = "BEGIN", .status_ = 'T'}, {.rows_ = {"first"}, .status_ = 'T', .deferred_ = true}, {.rows_ = {"raw"}, .status_ = 'T'}, {.rows_ = {"mapped"}, .status_ = 'T'}, {.column_ = "", .command_ = "UPDATE 2", .status_ = 'T'}, {.column_ = "", .command_ = "COMMIT"}});
+        peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.column_ = "", .command_ = "BEGIN", .status_ = 'T'}, {.rows_ = {"first"}, .status_ = 'T', .deferred_ = true}, {.rows_ = {"raw"}, .status_ = 'T'}, {.rows_ = {"mapped"}, .status_ = 'T'}, {.column_ = "", .command_ = "UPDATE 2", .status_ = 'T'}, {.rows_ = {"batch"}, .status_ = 'T'}, {.column_ = "", .command_ = "COMMIT"}});
         test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& c) -> task<void> {
             co_await c.executor().in_transaction([&](db_transaction& tx) -> task<void> {
                 bool first_done = false;
@@ -1672,14 +1672,19 @@ TEST(Ruvia, db_postgresql_cold_tx_stream_stop_token_and_client_lifecycle_races) 
                 auto qr = view.query("SELECT v FROM records");
                 auto qm = tx.repository<ent_text_rec>().find();
                 auto qe = view.execute("UPDATE records SET v = 'raw'");
+                std::optional<task<std::vector<db_pipeline_result>>> batch;
+                EXPECT_NO_THROW(batch.emplace(view.pipeline().query("SELECT v FROM records").flush()));
                 auto qc = tx.commit();
                 auto owner = std::move(tx);
                 EXPECT_THROW((void)co_await view.query("SELECT v FROM records"), std::logic_error);
+                EXPECT_THROW((void)co_await view.pipeline().flush(), std::logic_error);
                 peer.release_replies();
                 co_await g.join();
                 const auto rr = co_await std::move(qr);
                 const auto mr = co_await std::move(qm);
                 EXPECT_TRUE(first_done && owner.active() && rr.front().at("v").as<std::string_view>() == "raw" && (co_await std::move(qe)).affected_rows() == 2U && mr[0].get<"v">() == "mapped");
+                const auto results = co_await std::move(batch.value());
+                EXPECT_EQ(results.at(0).rows().front().at("v").as<std::string_view>(), "batch");
                 co_await std::move(qc);
                 EXPECT_FALSE(owner.active());
                 EXPECT_THROW((void)view.query("SELECT 1"), std::logic_error);
