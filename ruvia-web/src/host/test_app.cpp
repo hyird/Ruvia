@@ -507,7 +507,7 @@ void test_app::edit_configuration(function_ref<void(detail::app_configuration&)>
     edit(impl_->configuration_);
 }
 
-detail::route_collection test_app::stage_routes(route_configurator configure) {
+detail::route_collection test_app::stage_routes(detail::route_configurator configure) {
     impl_->require_configurable();
     struct registration_guard final {
         impl_type& host_;

@@ -23,6 +23,7 @@
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
+#include "controller_fixture.h"
 #include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/blocking_pool.h"
@@ -217,23 +218,26 @@ public:
 
 [[nodiscard]] ruvia::test::standalone_server_runner make_compression_server() {
     return ruvia::test::standalone_server_runner([](ruvia::router& router) {
-        router.routes([](ruvia::routes& r) {
-            r.get("/comp-body", &response_compression_routes::body);
-            r.get("/comp-policy", &response_compression_routes::policy);
-            r.get("/comp-file", &response_compression_routes::file);
-            r.get("/comp-static", &response_compression_routes::static_file);
-            r.get("/comp-coded-static", &response_compression_routes::coded_static);
-            r.get("/comp-head", &response_compression_routes::body);
-            r.head("/comp-head", &response_compression_routes::head_declared);
-            r.get("/comp-empty", &response_compression_routes::empty_get);
-            r.get("/comp-custom", &response_compression_routes::custom_coding);
-            r.post("/comp-echo-decoded", &response_compression_routes::echo_decoded);
+        struct comp_body_controller final {
+            static void routes(ruvia::routes& r) {
+                r.get("/comp-body", &response_compression_routes::body);
+                r.get("/comp-policy", &response_compression_routes::policy);
+                r.get("/comp-file", &response_compression_routes::file);
+                r.get("/comp-static", &response_compression_routes::static_file);
+                r.get("/comp-coded-static", &response_compression_routes::coded_static);
+                r.get("/comp-head", &response_compression_routes::body);
+                r.head("/comp-head", &response_compression_routes::head_declared);
+                r.get("/comp-empty", &response_compression_routes::empty_get);
+                r.get("/comp-custom", &response_compression_routes::custom_coding);
+                r.post("/comp-echo-decoded", &response_compression_routes::echo_decoded);
 #if defined(RUVIA_ENABLE_HTTP2)
-            r.post("/comp-overlap", &response_compression_routes::read_overlapping);
+                r.post("/comp-overlap", &response_compression_routes::read_overlapping);
 #endif
-            r.get("/comp-stream", &response_compression_routes::stream);
-            r.websocket("/comp-ws", &response_compression_routes::refused_ws);
-        });
+                r.get("/comp-stream", &response_compression_routes::stream);
+                r.websocket("/comp-ws", &response_compression_routes::refused_ws);
+            }
+        };
+        router.controller<comp_body_controller>();
     }, {.server_ = compressing_server()});
 }
 
@@ -342,12 +346,15 @@ TEST(Ruvia, http1_awaited_shared_response_counts_the_encoded_body) {
     std::optional<ruvia::response_send_result> sent;
     ruvia::test::standalone_server_runner server(
         [&sent](ruvia::router& router) {
-        router.routes([&sent](ruvia::routes& r) {
-            r.get("/cached", [&sent](ruvia::stream_context& c) -> ruvia::task<void> {
-                auto cache = std::make_shared<const std::string>(large_body + large_body);
-                sent = co_await c.response().send(ruvia::response::text(std::move(cache)));
+        {
+            const ruvia::test::controller_fixture fixture([&sent](ruvia::routes& r) {
+                r.get("/cached", [&sent](ruvia::stream_context& c) -> ruvia::task<void> {
+                    auto cache = std::make_shared<const std::string>(large_body + large_body);
+                    sent = co_await c.response().send(ruvia::response::text(std::move(cache)));
+                });
             });
-        });
+            router.controller<decltype(fixture)::controller>();
+        }
     },
         {.server_ = compressing_server(), .workers_ = {.worker_count_ = 1, .blocking_pool_ = &blocking}});
     const auto wire = fetch(server.endpoint(), req_str("GET", "/cached", "Accept-Encoding: gzip\r\n"));

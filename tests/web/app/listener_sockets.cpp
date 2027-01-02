@@ -86,6 +86,13 @@ struct running_app final {
 
 class listener_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.get("/hello", &listener_controller::hello);
+        r.get("/control", &listener_controller::control);
+        r.get("/listener-worker", &listener_controller::worker);
+    }
+
+private:
     ruvia::task<ruvia::http_response> hello(ruvia::buffered_context&) {
         co_return ruvia::response::text(std::string_view("hello"));
     }
@@ -108,14 +115,8 @@ public:
     }
 };
 
-void listener_routes(ruvia::routes& r) {
-    r.get("/hello", &listener_controller::hello);
-    r.get("/control", &listener_controller::control);
-    r.get("/listener-worker", &listener_controller::worker);
-}
-
 void arm_start_hook(ruvia::application& app) {
-    app.clear_routes().routes(listener_routes).clear_start_hooks().add_start_hook([] {
+    app.clear_routes().controller<listener_controller>().clear_start_hooks().add_start_hook([] {
         g_started.release();
     });
 }

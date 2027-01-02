@@ -101,6 +101,21 @@ void validate(const import_record& m, ruvia::validator& v) {
 
 class model_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        auto models = r.group("/models");
+        models.post("/register", &model_controller::register_user, ruvia::json_body<register_request>{});
+        models.patch("/profile", &model_controller::patch_profile, ruvia::json_body<profile_changes>{});
+        models.post("/contact", &model_controller::contact, ruvia::form_body<contact_form>{});
+        models.get("/search", &model_controller::search, ruvia::query_model<search_query>{});
+        models.get("/category", &model_controller::category_tree);
+        models.get("/category/:id", &model_controller::category_by_id, ruvia::path_model<category_params>{});
+        models.get("/config", &model_controller::config);
+        models.get("/headers", &model_controller::headers, ruvia::header_model<request_headers>{});
+        models.get("/cookies", &model_controller::cookies, ruvia::cookie_model<preferences_cookie>{});
+        models.post("/feedback", &model_controller::feedback);
+    }
+
+private:
     ruvia::http_response config(ruvia::buffered_context&) {
         model_config value;
         constexpr std::array<std::byte, 4> bytes_value{std::byte{0}, std::byte{1}, std::byte{2}, std::byte{255}};
@@ -174,20 +189,6 @@ public:
         return ruvia::response::text(p.get<"theme">());
     }
 };
-
-void model_routes(ruvia::routes& r) {
-    auto models = r.group("/models");
-    models.post("/register", &model_controller::register_user, ruvia::json_body<register_request>{});
-    models.patch("/profile", &model_controller::patch_profile, ruvia::json_body<profile_changes>{});
-    models.post("/contact", &model_controller::contact, ruvia::form_body<contact_form>{});
-    models.get("/search", &model_controller::search, ruvia::query_model<search_query>{});
-    models.get("/category", &model_controller::category_tree);
-    models.get("/category/:id", &model_controller::category_by_id, ruvia::path_model<category_params>{});
-    models.get("/config", &model_controller::config);
-    models.get("/headers", &model_controller::headers, ruvia::header_model<request_headers>{});
-    models.get("/cookies", &model_controller::cookies, ruvia::cookie_model<preferences_cookie>{});
-    models.post("/feedback", &model_controller::feedback);
-}
 
 void print_issues(const std::vector<ruvia::validation_issue>& issues) {
     for (const auto& issue : issues) {
@@ -270,7 +271,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--serve") {
             ruvia::app()
-                .routes(model_routes)
+                .controller<model_controller>()
                 .append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 8081}})
                 .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
                 .run();

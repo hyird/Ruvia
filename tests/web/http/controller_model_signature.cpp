@@ -11,6 +11,11 @@ RUVIA_MODEL(update_request, RUVIA_REQUIRED_FIELD(id, std::uint32_t));
 
 class items_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.post("/items", &items_controller::create, ruvia::json_body<create_request>{});
+    }
+
+private:
 #ifdef RUVIA_TEST_MISMATCHED_MODEL
     using input_type = update_request;
 #else
@@ -20,9 +25,5 @@ public:
         co_return ruvia::response::json(input);
     }
 };
-
-void register_items_routes(ruvia::routes& r) {
-    r.post("/items", &items_controller::create, ruvia::json_body<create_request>{});
-}
 
 }  // namespace controller_model_signature_test

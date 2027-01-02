@@ -73,7 +73,7 @@ private:
 
     router& bind_erased_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) &;
     detail::router_state& editable_state();
-    [[nodiscard]] detail::route_collection stage_routes(route_configurator configure);
+    [[nodiscard]] detail::route_collection stage_routes(detail::route_configurator configure);
     void edit_configuration(function_ref<void(detail::app_configuration&)> edit);
 
     std::shared_ptr<detail::router_state> state_;

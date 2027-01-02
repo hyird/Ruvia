@@ -91,6 +91,14 @@ namespace config_validation_retained_tests {
 
 class testing_memory_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        auto g = r.group("/testing-memory");
+        g.get("/owned", &testing_memory_controller::owned);
+        g.get("/throw", &testing_memory_controller::throwing);
+        g.get("/cancel", &testing_memory_controller::cancelled);
+    }
+
+private:
     ruvia::task<ruvia::http_response> owned(ruvia::buffered_context&) {
         ruvia::http_response r;
         r.body(std::string(256 * 1024, 'm'));
@@ -115,18 +123,11 @@ public:
     }
 };
 
-void testing_memory_routes(ruvia::routes& r) {
-    auto g = r.group("/testing-memory");
-    g.get("/owned", &testing_memory_controller::owned);
-    g.get("/throw", &testing_memory_controller::throwing);
-    g.get("/cancel", &testing_memory_controller::cancelled);
-}
-
 TEST(Ruvia, testing_facade_retains_owned_response_memory_across_app_lifetime) {
     std::optional<ruvia::dispatch_response> retained;
     {
         ruvia::test_app app;
-        app.routes(testing_memory_routes);
+        app.controller<testing_memory_controller>();
         retained.emplace(app.dispatch(ruvia::test_request::get("/testing-memory/owned")));
         const auto cancelled = app.dispatch(ruvia::test_request::get("/testing-memory/cancel")), repeated = app.dispatch(ruvia::test_request::get("/testing-memory/owned"));
         EXPECT_TRUE(cancelled.body() == std::string(256 * 1024, 'c') && repeated.body().size() == 256U * 1024U && app.dispatch(ruvia::test_request::get("/testing-memory/throw")).status() == ruvia::http_status::internal_server_error);
@@ -249,6 +250,27 @@ struct route_shapes_deny final {
 
 class route_shapes_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.get("/shapes/a/*", &route_shapes_controller::h<0>);
+        r.get("/shapes/:x/:y", &route_shapes_controller::h<1>);
+        r.get("/shapes/b/:z", &route_shapes_controller::h<2>);
+        r.get("/shapes/w/:id", &route_shapes_controller::h<3>);
+        r.get("/shapes/w/*", &route_shapes_controller::h<4>);
+        r.get("/:section/panel", &route_shapes_controller::h<5>);
+        r.get("/:section/panel/", &route_shapes_controller::h<6>);
+        r.get("/admin/settings", &route_shapes_controller::h<7>);
+        r.get("/assets/*", &route_shapes_controller::h<8>);
+        r.get("/", &route_shapes_controller::h<14>);
+        r.get("/slash/static", &route_shapes_controller::h<9>);
+        r.get("/slash/static/", &route_shapes_controller::h<10>);
+        r.get("/slash/:id", &route_shapes_controller::h<11>);
+        r.get("/slash/:id/", &route_shapes_controller::h<12>);
+        r.get("/only/:id", &route_shapes_controller::h<13>);
+        r.get("/only-static", &route_shapes_controller::h<14>);
+        r.get("/slash-links", &route_shapes_controller::slash_links);
+    }
+
+private:
     template <int id>
     ruvia::task<ruvia::http_response> h(ruvia::buffered_context& c) {
         constexpr std::array<std::array<std::string_view, 3>, 15> spec{{{"a-wild", "*", ""}, {"pair", "x", "y"}, {"b-param", "z", ""}, {"w-param", "id", ""}, {"w-wild", "*", ""}, {"panel", "section", ""}, {"panel-slash", "section", ""}, {"settings", "=admin", ""}, {"asset", "*", ""}, {"static", "=bare", ""}, {"static", "=slash", ""}, {"dyn", "id", ""}, {"dyn-slash", "id", ""}, {"only", "id", ""}, {"only", "=static", ""}}};
@@ -271,28 +293,39 @@ public:
     }
 };
 
-void route_shapes_routes(ruvia::routes& r) {
-    r.get("/shapes/a/*", &route_shapes_controller::h<0>);
-    r.get("/shapes/:x/:y", &route_shapes_controller::h<1>);
-    r.get("/shapes/b/:z", &route_shapes_controller::h<2>);
-    r.get("/shapes/w/:id", &route_shapes_controller::h<3>);
-    r.get("/shapes/w/*", &route_shapes_controller::h<4>);
-    r.get("/:section/panel", &route_shapes_controller::h<5>);
-    r.get("/:section/panel/", &route_shapes_controller::h<6>);
-    r.get("/admin/settings", &route_shapes_controller::h<7>);
-    r.get("/assets/*", &route_shapes_controller::h<8>);
-    r.get("/", &route_shapes_controller::h<14>);
-    r.get("/slash/static", &route_shapes_controller::h<9>);
-    r.get("/slash/static/", &route_shapes_controller::h<10>);
-    r.get("/slash/:id", &route_shapes_controller::h<11>);
-    r.get("/slash/:id/", &route_shapes_controller::h<12>);
-    r.get("/only/:id", &route_shapes_controller::h<13>);
-    r.get("/only-static", &route_shapes_controller::h<14>);
-    r.get("/slash-links", &route_shapes_controller::slash_links);
-}
-
 class route_shapes_equivalence_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.get("/equiv/users/admin", &route_shapes_equivalence_controller::guarded, route_shapes_deny{});
+        r.get("/equiv/users/:id", &route_shapes_equivalence_controller::user);
+        r.get("/equiv/users/admin/:tab", &route_shapes_equivalence_controller::guarded, route_shapes_deny{});
+        r.get("/equiv/users/:id/:tab", &route_shapes_equivalence_controller::user);
+        r.get("/equiv/files/caf%C3%A9", &route_shapes_equivalence_controller::guarded, route_shapes_deny{});
+        r.get("/equiv/files/:name", &route_shapes_equivalence_controller::file);
+        r.get("/equiv/stream", &route_shapes_equivalence_controller::stream);
+        r.get("/equiv/colon/%3Aid", &route_shapes_equivalence_controller::guarded, route_shapes_deny{});
+        r.get("/equiv/colon/:id", &route_shapes_equivalence_controller::user);
+        r.get("/equiv/star/%2A", &route_shapes_equivalence_controller::guarded, route_shapes_deny{});
+        r.get("/equiv/star/*", &route_shapes_equivalence_controller::user);
+        r.add("EXT-A", "/equiv/many", &route_shapes_equivalence_controller::user);
+        r.add("EXT-B", "/equiv/many", &route_shapes_equivalence_controller::user);
+        r.add("EXT-C", "/equiv/many", &route_shapes_equivalence_controller::user);
+        r.add("EXT-D", "/equiv/many", &route_shapes_equivalence_controller::user);
+        r.add("EXT-E", "/equiv/many", &route_shapes_equivalence_controller::user);
+        r.add("EXT-F", "/equiv/many", &route_shapes_equivalence_controller::user);
+        r.add("EXT-G", "/equiv/many", &route_shapes_equivalence_controller::user);
+        r.add("EXT-H", "/equiv/many", &route_shapes_equivalence_controller::user);
+        r.add("EXT-I", "/equiv/many", &route_shapes_equivalence_controller::user);
+        r.add("EXT-J", "/equiv/m%61ny", &route_shapes_equivalence_controller::user);
+        r.add("Z-INDEX", "/indexed/z", &route_shapes_equivalence_controller::guarded);
+        r.add("A-INDEX-TAIL", "/indexed/m", &route_shapes_equivalence_controller::file);
+        r.add("A-INDEX", "/indexed/a%2Fb", &route_shapes_equivalence_controller::user);
+        r.add("Z-INDEX", "/indexed/a/b", &route_shapes_equivalence_controller::file);
+        r.add("A-INDEX", "/indexed/%61", &route_shapes_equivalence_controller::guarded);
+        r.add("Z-INDEX", "/indexed/a%2fb", &route_shapes_equivalence_controller::guarded);
+    }
+
+private:
     ruvia::task<ruvia::http_response> guarded(ruvia::buffered_context&) {
         co_return ruvia::response::body("guarded");
     }
@@ -309,38 +342,27 @@ public:
     }
 };
 
-void route_shapes_equivalence_routes(ruvia::routes& r) {
-    r.get("/equiv/users/admin", &route_shapes_equivalence_controller::guarded, route_shapes_deny{});
-    r.get("/equiv/users/:id", &route_shapes_equivalence_controller::user);
-    r.get("/equiv/users/admin/:tab", &route_shapes_equivalence_controller::guarded, route_shapes_deny{});
-    r.get("/equiv/users/:id/:tab", &route_shapes_equivalence_controller::user);
-    r.get("/equiv/files/caf%C3%A9", &route_shapes_equivalence_controller::guarded, route_shapes_deny{});
-    r.get("/equiv/files/:name", &route_shapes_equivalence_controller::file);
-    r.get("/equiv/stream", &route_shapes_equivalence_controller::stream);
-    r.get("/equiv/colon/%3Aid", &route_shapes_equivalence_controller::guarded, route_shapes_deny{});
-    r.get("/equiv/colon/:id", &route_shapes_equivalence_controller::user);
-    r.get("/equiv/star/%2A", &route_shapes_equivalence_controller::guarded, route_shapes_deny{});
-    r.get("/equiv/star/*", &route_shapes_equivalence_controller::user);
-    r.add("EXT-A", "/equiv/many", &route_shapes_equivalence_controller::user);
-    r.add("EXT-B", "/equiv/many", &route_shapes_equivalence_controller::user);
-    r.add("EXT-C", "/equiv/many", &route_shapes_equivalence_controller::user);
-    r.add("EXT-D", "/equiv/many", &route_shapes_equivalence_controller::user);
-    r.add("EXT-E", "/equiv/many", &route_shapes_equivalence_controller::user);
-    r.add("EXT-F", "/equiv/many", &route_shapes_equivalence_controller::user);
-    r.add("EXT-G", "/equiv/many", &route_shapes_equivalence_controller::user);
-    r.add("EXT-H", "/equiv/many", &route_shapes_equivalence_controller::user);
-    r.add("EXT-I", "/equiv/many", &route_shapes_equivalence_controller::user);
-    r.add("EXT-J", "/equiv/m%61ny", &route_shapes_equivalence_controller::user);
-    r.add("Z-INDEX", "/indexed/z", &route_shapes_equivalence_controller::guarded);
-    r.add("A-INDEX-TAIL", "/indexed/m", &route_shapes_equivalence_controller::file);
-    r.add("A-INDEX", "/indexed/a%2Fb", &route_shapes_equivalence_controller::user);
-    r.add("Z-INDEX", "/indexed/a/b", &route_shapes_equivalence_controller::file);
-    r.add("A-INDEX", "/indexed/%61", &route_shapes_equivalence_controller::guarded);
-    r.add("Z-INDEX", "/indexed/a%2fb", &route_shapes_equivalence_controller::guarded);
-}
-
 class constrained_routes_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.get("/api/v1/user/order/detail", &constrained_routes_controller::ordinary);
+        auto admin_group = r.group("/api/v1/:admin/order", ruvia::where("admin", constrained_routes_controller::admin));
+        admin_group.post("/detail", &constrained_routes_controller::manage);
+        admin_group.get("/fetch", &constrained_routes_controller::manage);
+        admin_group.get("/items/:id", &constrained_routes_controller::manage, ruvia::where("id", constrained_routes_controller::item));
+        r.get("/guarded-shapes/:admin", &constrained_routes_controller::manage, ruvia::where("admin", constrained_routes_controller::admin));
+        r.get("/guarded-shapes/:other", &constrained_routes_controller::ordinary);
+        r.get("/guarded-shapes/console", &constrained_routes_controller::ordinary);
+        r.get("/guarded-tail/:admin/:id", &constrained_routes_controller::manage, ruvia::where("admin", constrained_routes_controller::admin), ruvia::where("id", constrained_routes_controller::item));
+        r.get("/guarded-tail/:admin/*", &constrained_routes_controller::tail, ruvia::where("*", constrained_routes_controller::public_tail));
+        r.get("/guarded-tail/*", &constrained_routes_controller::tail);
+        r.get("/guard-test/*", &constrained_routes_controller::tail, ruvia::where("*", constrained_routes_controller::public_tail));
+        r.get("/named-star/:*", &constrained_routes_controller::tail, ruvia::where("*", constrained_routes_controller::admin));
+        r.get("/guard-failure/:admin", &constrained_routes_controller::manage, ruvia::where("admin", constrained_routes_controller::unavailable));
+        r.get("/guard-failure/*", &constrained_routes_controller::tail);
+    }
+
+private:
     static bool admin(std::string_view value) {
         return value == "console" || value == "a/b+c";
     }
@@ -365,27 +387,9 @@ public:
     }
 };
 
-void constrained_routes(ruvia::routes& r) {
-    r.get("/api/v1/user/order/detail", &constrained_routes_controller::ordinary);
-    auto admin_group = r.group("/api/v1/:admin/order", ruvia::where("admin", constrained_routes_controller::admin));
-    admin_group.post("/detail", &constrained_routes_controller::manage);
-    admin_group.get("/fetch", &constrained_routes_controller::manage);
-    admin_group.get("/items/:id", &constrained_routes_controller::manage, ruvia::where("id", constrained_routes_controller::item));
-    r.get("/guarded-shapes/:admin", &constrained_routes_controller::manage, ruvia::where("admin", constrained_routes_controller::admin));
-    r.get("/guarded-shapes/:other", &constrained_routes_controller::ordinary);
-    r.get("/guarded-shapes/console", &constrained_routes_controller::ordinary);
-    r.get("/guarded-tail/:admin/:id", &constrained_routes_controller::manage, ruvia::where("admin", constrained_routes_controller::admin), ruvia::where("id", constrained_routes_controller::item));
-    r.get("/guarded-tail/:admin/*", &constrained_routes_controller::tail, ruvia::where("*", constrained_routes_controller::public_tail));
-    r.get("/guarded-tail/*", &constrained_routes_controller::tail);
-    r.get("/guard-test/*", &constrained_routes_controller::tail, ruvia::where("*", constrained_routes_controller::public_tail));
-    r.get("/named-star/:*", &constrained_routes_controller::tail, ruvia::where("*", constrained_routes_controller::admin));
-    r.get("/guard-failure/:admin", &constrained_routes_controller::manage, ruvia::where("admin", constrained_routes_controller::unavailable));
-    r.get("/guard-failure/*", &constrained_routes_controller::tail);
-}
-
 TEST(Ruvia, route_predicates_filter_the_candidate_set_before_method_and_options_resolution) {
     ruvia::test_app app;
-    app.routes(constrained_routes);
+    app.controller<constrained_routes_controller>();
     const auto denied = app.dispatch(ruvia::test_request::post("/api/v1/user/order/detail"));
     EXPECT_EQ(denied.status(), ruvia::http_status::method_not_allowed);
     EXPECT_EQ(denied.header("Allow"), "GET, HEAD, OPTIONS");
@@ -407,7 +411,7 @@ TEST(Ruvia, route_predicates_filter_the_candidate_set_before_method_and_options_
 
 TEST(Ruvia, route_predicates_preserve_precedence_restore_captures_and_fail_closed_on_exceptions) {
     ruvia::test_app app;
-    app.routes(constrained_routes);
+    app.controller<constrained_routes_controller>();
     for (const auto& [path, body] : {
              std::pair{"/guarded-shapes/console", "ordinary"},
              std::pair{"/guarded-shapes/a%2Fb+c", "a/b+c"},
@@ -455,7 +459,7 @@ ruvia::task<ruvia::http_response> api_miss(ruvia::context&) {
 
 TEST(Ruvia, route_shapes_precedence_trailing_slash_scopes_dot_segments_and_url_for) {
     ruvia::test_app app;
-    app.routes(route_shapes_routes).use<route_shapes_hdr>("X-Route-Trace", "on").use_at<route_shapes_hdr>({.prefix_ = "/admin"}, "X-Route-Scope", "admin").use_at<route_shapes_hdr>({.prefix_ = "/assets/public"}, "X-Route-Scope", "public").use_at<route_shapes_hdr>({.prefix_ = "/assets/private"}, "X-Route-Scope", "private");
+    app.controller<route_shapes_controller>().use<route_shapes_hdr>("X-Route-Trace", "on").use_at<route_shapes_hdr>({.prefix_ = "/admin"}, "X-Route-Scope", "admin").use_at<route_shapes_hdr>({.prefix_ = "/assets/public"}, "X-Route-Scope", "public").use_at<route_shapes_hdr>({.prefix_ = "/assets/private"}, "X-Route-Scope", "private");
 
     constexpr std::tuple<std::string_view, std::string_view, std::string_view> ok_cases[]{
         {"/shapes/a/b", "a-wild:b", ""}, {"/shapes/a/b/c", "a-wild:b/c", ""}, {"/shapes/a", "a-wild:", ""}, {"/shapes/b/q", "b-param:q", ""}, {"/shapes/c/d", "pair:c/d", ""}, {"/shapes/w/1", "w-param:1", ""}, {"/shapes/w", "w-wild:", ""}, {"/shapes/w/1/2", "w-wild:1/2", ""}, {"/admin/panel", "panel:admin", "admin"}, {"/admin/panel/", "panel-slash:admin", "admin"}, {"/other/panel", "panel:other", ""}, {"/administrator/panel", "panel:administrator", ""}, {"/%61dmin/panel", "panel:admin", "admin"}, {"/admin%2Fx/panel", "panel:admin/x", ""}, {"/admin/settings", "settings:admin", "admin"}, {"/%61dmin/s%65ttings", "settings:admin", "admin"}, {"/assets/public", "asset:public", "public"}, {"/assets/public/app.js", "asset:public/app.js", "public"}, {"/assets/private/key", "asset:private/key", "private"}, {"/assets/publicity", "asset:publicity", ""}, {"/assets", "asset:", ""}, {"/assets/..key/.env", "asset:..key/.env", ""}, {"/slash/static", "static:bare", ""}, {"/slash/static/", "static:slash", ""}, {"/slash/42", "dyn:42", ""}, {"/slash/42/", "dyn-slash:42", ""}, {"/only/1", "only:1", ""}, {"/only-static", "only:static", ""}, {"/slash-links", "/ /slash/static/ /slash/7/ /slash/7 rejected", ""}
@@ -480,7 +484,7 @@ TEST(Ruvia, route_shapes_precedence_trailing_slash_scopes_dot_segments_and_url_f
         return std::string(r.body());
     };
     ruvia::test_app double_app, unfin_app, fb_app;
-    double_app.routes(route_shapes_routes).use_at<route_shapes_double_next>({.prefix_ = "/admin"});
+    double_app.controller<route_shapes_controller>().use_at<route_shapes_double_next>({.prefix_ = "/admin"});
     unfin_app.use<route_shapes_unfinished>();
     fb_app.on_not_found_at({.prefix_ = "/api", .handler_ = &api_miss});
     EXPECT_THROW(fb_app.on_not_found_at({.prefix_ = "/%61pi/", .handler_ = &api_miss}), std::invalid_argument);
@@ -514,7 +518,7 @@ TEST(Ruvia, route_405_exposes_methods_and_respects_the_final_response) {
     ruvia::http_error_value saved;
     std::optional<std::string> unmatched_seen_allow;
     ruvia::test_app app;
-    app.routes(route_shapes_equivalence_routes)
+    app.controller<route_shapes_equivalence_controller>()
         .use<observe_unmatched_allow>(&unmatched_seen_allow)
         .on_error([&saved](ruvia::context& c, ruvia::http_error_view error) -> ruvia::task<ruvia::http_response> {
         saved = error.to_owned();
@@ -565,7 +569,7 @@ TEST(Ruvia, route_405_exposes_methods_and_respects_the_final_response) {
 
 TEST(Ruvia, route_shapes_percent_encoding_equivalence_extension_methods_and_allow_sets) {
     ruvia::test_app app;
-    app.routes(route_shapes_equivalence_routes);
+    app.controller<route_shapes_equivalence_controller>();
 
     for (const auto path : {"/equiv/users/admin", "/equiv/users/%61dmin", "/equiv/users/adm%69n", "/equiv/users/%61%64%6D%69%6E", "/equiv/users/admin/x", "/equiv/users/%61dmin/x", "/equiv/files/caf%C3%A9", "/equiv/files/caf%c3%a9", "/equiv/colon/%3Aid", "/equiv/colon/%3aid", "/equiv/star/%2A"}) {
         EXPECT_EQ(app.dispatch(ruvia::test_request::get(path)).status(), ruvia::http_status::forbidden) << path;
@@ -911,11 +915,14 @@ TEST(Ruvia, standalone_dispatch_proxy_rate_limit_and_cross_host_listener_validat
     rt.run([](ruvia::worker_ref loop, std::unique_ptr<ruvia::http_server>& target, std::uint16_t p) -> ruvia::task<void> {
         auto routes = std::make_shared<ruvia::router>(loop);
         routes->use(ruvia::rate_limit({.max_requests_ = 1, .window_ = std::chrono::minutes(1)}));
-        routes->routes([](ruvia::routes& r) {
-            r.add("GET", "/", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
-                co_return ruvia::response::text("allowed");
-            });
-        });
+        struct route_controller final {
+            static void routes(ruvia::routes& r) {
+                r.add("GET", "/", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
+                    co_return ruvia::response::text("allowed");
+                });
+            }
+        };
+        routes->controller<route_controller>();
         routes->freeze();
         target = std::make_unique<ruvia::http_server>(loop, ruvia::http_server_callbacks{.request_stream_ = [routes](ruvia::request_stream& s) {
             return routes->dispatch(s);

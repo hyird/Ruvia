@@ -6,6 +6,7 @@
 
 #include <gtest/gtest.h>
 
+#include "controller_fixture.h"
 #include "ruvia/context.h"
 #include "ruvia/http_tunnel.h"
 #include "ruvia/middleware.h"
@@ -59,7 +60,8 @@ template <typename configure_type>
 [[nodiscard]] std::string startup_error(configure_type&& configure, std::string_view target) {
     try {
         ruvia::test_app app;
-        app.routes(std::forward<configure_type>(configure));
+        const ruvia::test::controller_fixture fixture(std::forward<configure_type>(configure));
+        app.controller<typename decltype(fixture)::controller>();
         (void)app.dispatch(ruvia::test_request::get(target));
     } catch (const std::invalid_argument& error) {
         return error.what();
@@ -139,26 +141,32 @@ TEST(Ruvia, route_failed_declarations_and_reentrant_module_dispatch_leave_no_bin
     };
 
     ruvia::test_app app;
-    EXPECT_THROW(app.routes([&app](ruvia::routes& r) {
-        r.get("/partial", &route_valid_controller::valid);
-        (void)app.dispatch(ruvia::test_request::get("/partial"));
-    }),
-        std::logic_error);
+    {
+        const ruvia::test::controller_fixture fixture([&app](ruvia::routes& r) {
+            r.get("/partial", &route_valid_controller::valid);
+            (void)app.dispatch(ruvia::test_request::get("/partial"));
+        });
+        EXPECT_THROW(app.controller<decltype(fixture)::controller>(),
+            std::logic_error);
+    }
 
-    app.routes([](ruvia::routes& r) {
-        using method = ruvia::http_known_method;
-        const auto handler = &rejected_controller::handle;
-        EXPECT_THROW(r.add("not a token", "/ok", handler), std::invalid_argument);
-        EXPECT_THROW(r.add("CONNECT", "/ok", handler), std::invalid_argument);
-        EXPECT_THROW(r.on({}, "/ok", handler), std::invalid_argument);
-        for (const auto bad : {method::get, method::connect, method::unknown, static_cast<method>(255)}) {
-            EXPECT_THROW(r.on({method::get, method::post, bad}, "/ok", handler), std::invalid_argument);
+    struct ok_controller final {
+        static void routes(ruvia::routes& r) {
+            using method = ruvia::http_known_method;
+            const auto handler = &rejected_controller::handle;
+            EXPECT_THROW(r.add("not a token", "/ok", handler), std::invalid_argument);
+            EXPECT_THROW(r.add("CONNECT", "/ok", handler), std::invalid_argument);
+            EXPECT_THROW(r.on({}, "/ok", handler), std::invalid_argument);
+            for (const auto bad : {method::get, method::connect, method::unknown, static_cast<method>(255)}) {
+                EXPECT_THROW(r.on({method::get, method::post, bad}, "/ok", handler), std::invalid_argument);
+            }
+            auto group = r.group("/");
+            EXPECT_THROW((void)group.use(ruvia::body_limit{0}), std::invalid_argument);
+            EXPECT_THROW((void)group.use(ruvia::where("id", {})), std::invalid_argument);
+            group.post("/ok", &route_valid_controller::valid);
         }
-        auto group = r.group("/");
-        EXPECT_THROW((void)group.use(ruvia::body_limit{0}), std::invalid_argument);
-        EXPECT_THROW((void)group.use(ruvia::where("id", {})), std::invalid_argument);
-        group.post("/ok", &route_valid_controller::valid);
-    });
+    };
+    app.controller<ok_controller>();
     const auto response = app.dispatch(ruvia::test_request::post("/ok").body("accepted"));
     EXPECT_EQ(response.body(), "valid");
     EXPECT_EQ(app.dispatch(ruvia::test_request::get("/partial")).status(), ruvia::http_status::not_found);
@@ -191,11 +199,14 @@ TEST(Ruvia, route_method_batch_snapshots_borrowed_inputs_and_isolates_per_method
     };
 
     ruvia::test_app app;
-    app.routes([](ruvia::routes& r) {
-        auto group = r.group("/api");
-        counted_route route;
-        group.on(route.methods_, route.path_.data(), std::move(route), visit_header{});
-    });
+    struct api_controller final {
+        static void routes(ruvia::routes& r) {
+            auto group = r.group("/api");
+            counted_route route;
+            group.on(route.methods_, route.path_.data(), std::move(route), visit_header{});
+        }
+    };
+    app.controller<api_controller>();
     const auto first = app.dispatch(ruvia::test_request::get("/api/items"));
     const auto other = app.dispatch(ruvia::test_request::post("/api/items"));
     const auto again = app.dispatch(ruvia::test_request::get("/api/items"));
@@ -210,9 +221,12 @@ TEST(Ruvia, route_method_batch_snapshots_borrowed_inputs_and_isolates_per_method
 
 TEST(Ruvia, route_test_apps_serve_only_their_named_controllers) {
     ruvia::test_app named;
-    named.routes([](ruvia::routes& r) {
-        r.get("/valid", &route_valid_controller::valid);
-    });
+    struct valid_controller final {
+        static void routes(ruvia::routes& r) {
+            r.get("/valid", &route_valid_controller::valid);
+        }
+    };
+    named.controller<valid_controller>();
     ruvia::test_app unnamed;
     EXPECT_EQ(named.dispatch(ruvia::test_request::get("/valid")).status(), ruvia::http_status::ok);
     EXPECT_EQ(unnamed.dispatch(ruvia::test_request::get("/valid")).status(), ruvia::http_status::not_found);

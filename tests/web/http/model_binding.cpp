@@ -189,6 +189,34 @@ ruvia::task<request_binding_out> make_out(std::string_view id, std::string_view 
 
 class binding_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.put("/request-binding/:id", &binding_controller::update, ruvia::path_model<request_binding_params>{}, ruvia::json_body<request_binding_body>{});
+        r.patch("/request-binding-patch", &binding_controller::patch, ruvia::json_body<patch_binding_body>{});
+        r.post("/request-binding-echo", &binding_controller::echo, ruvia::json_body<request_binding_body>{});
+        r.post("/request-binding-dynamic", &binding_controller::dynamic, ruvia::json_body<dynamic_binding_body>{});
+        r.post("/request-binding-quota", &binding_controller::tags, ruvia::json_body<tags_binding_input, tight_quota_json>{});
+        r.post("/request-binding-strict", &binding_controller::echo, ruvia::json_body<request_binding_body, reject_unknown_json>{});
+        r.post("/request-binding-strict-nested", &binding_controller::strict_nested, ruvia::json_body<nested_model_envelope, reject_unknown_json>{});
+        r.post("/request-binding-form", &binding_controller::echo, ruvia::form_body<request_binding_body>{});
+        r.get("/request-binding-query-tags", &binding_controller::tags, ruvia::query_model<tags_binding_input>{});
+        r.get("/request-binding-header-tags", &binding_controller::tags, ruvia::header_model<tags_binding_input>{});
+        r.patch("/media-binding/items", &binding_controller::patch_item, unprocessable_patch_json{});
+        r.patch("/media-binding/items-strict", &binding_controller::patch_item, unprocessable_strict_patch_json{});
+        r.get("/cookies/permissive", &binding_controller::read_cookie, ruvia::cookie_model<cookie_prefs_input>{});
+        r.get("/cookies/strict", &binding_controller::read_cookie, ruvia::cookie_model<cookie_prefs_input, reject_unknown_limits, status::unprocessable_content>{});
+        r.get("/query/strict", &binding_controller::echo, ruvia::query_model<request_binding_body, reject_unknown_form>{});
+        r.get("/path/permissive/:id/:extra", &binding_controller::read_path, ruvia::path_model<request_binding_params>{});
+        r.get("/path/strict/:id/:extra", &binding_controller::read_path, ruvia::path_model<request_binding_params, reject_unknown_limits>{});
+        r.get("/headers/strict", &binding_controller::read_header, ruvia::header_model<header_only_input, reject_unknown_limits>{});
+        r.post("/form/strict", &binding_controller::echo, ruvia::form_body<request_binding_body, reject_unknown_form, status::unprocessable_content>{});
+        r.post("/conditional/either", &binding_controller::read_either);
+        r.post("/input", &binding_controller::strict_nested, ruvia::body_limit{128}, ruvia::request_input<nested_model_envelope, input_options, status::unprocessable_content>{});
+        r.post("/manual/input", &binding_controller::manual_input, ruvia::body_limit{128});
+        r.post("/manual/options", &binding_controller::invalid_options);
+        r.post("/query/input", &binding_controller::query_input, ruvia::query_model<nested_model_envelope, query_input_options, status::unprocessable_content>{}, ruvia::json_body<request_binding_body>{});
+    }
+
+private:
     ruvia::task<ruvia::http_response> tags(ruvia::buffered_context&, const tags_binding_input& in) {
         co_return (!in.is_present<"tags">() && !in.is_present<"numbers">()) ? ruvia::response::text("absent") : ruvia::response::json(in);
     }
@@ -253,51 +281,25 @@ public:
     }
 };
 
-void binding_routes(ruvia::routes& r) {
-    r.put("/request-binding/:id", &binding_controller::update, ruvia::path_model<request_binding_params>{}, ruvia::json_body<request_binding_body>{});
-    r.patch("/request-binding-patch", &binding_controller::patch, ruvia::json_body<patch_binding_body>{});
-    r.post("/request-binding-echo", &binding_controller::echo, ruvia::json_body<request_binding_body>{});
-    r.post("/request-binding-dynamic", &binding_controller::dynamic, ruvia::json_body<dynamic_binding_body>{});
-    r.post("/request-binding-quota", &binding_controller::tags, ruvia::json_body<tags_binding_input, tight_quota_json>{});
-    r.post("/request-binding-strict", &binding_controller::echo, ruvia::json_body<request_binding_body, reject_unknown_json>{});
-    r.post("/request-binding-strict-nested", &binding_controller::strict_nested, ruvia::json_body<nested_model_envelope, reject_unknown_json>{});
-    r.post("/request-binding-form", &binding_controller::echo, ruvia::form_body<request_binding_body>{});
-    r.get("/request-binding-query-tags", &binding_controller::tags, ruvia::query_model<tags_binding_input>{});
-    r.get("/request-binding-header-tags", &binding_controller::tags, ruvia::header_model<tags_binding_input>{});
-    r.patch("/media-binding/items", &binding_controller::patch_item, unprocessable_patch_json{});
-    r.patch("/media-binding/items-strict", &binding_controller::patch_item, unprocessable_strict_patch_json{});
-    r.get("/cookies/permissive", &binding_controller::read_cookie, ruvia::cookie_model<cookie_prefs_input>{});
-    r.get("/cookies/strict", &binding_controller::read_cookie, ruvia::cookie_model<cookie_prefs_input, reject_unknown_limits, status::unprocessable_content>{});
-    r.get("/query/strict", &binding_controller::echo, ruvia::query_model<request_binding_body, reject_unknown_form>{});
-    r.get("/path/permissive/:id/:extra", &binding_controller::read_path, ruvia::path_model<request_binding_params>{});
-    r.get("/path/strict/:id/:extra", &binding_controller::read_path, ruvia::path_model<request_binding_params, reject_unknown_limits>{});
-    r.get("/headers/strict", &binding_controller::read_header, ruvia::header_model<header_only_input, reject_unknown_limits>{});
-    r.post("/form/strict", &binding_controller::echo, ruvia::form_body<request_binding_body, reject_unknown_form, status::unprocessable_content>{});
-    r.post("/conditional/either", &binding_controller::read_either);
-    r.post("/input", &binding_controller::strict_nested, ruvia::body_limit{128}, ruvia::request_input<nested_model_envelope, input_options, status::unprocessable_content>{});
-    r.post("/manual/input", &binding_controller::manual_input, ruvia::body_limit{128});
-    r.post("/manual/options", &binding_controller::invalid_options);
-    r.post("/query/input", &binding_controller::query_input, ruvia::query_model<nested_model_envelope, query_input_options, status::unprocessable_content>{}, ruvia::json_body<request_binding_body>{});
-}
-
 class grouped_binding_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        auto grouped = r.group("/grouped-binding", ruvia::path_model<request_binding_params>{});
+        auto nested = grouped.group("/nested", ruvia::query_model<tags_binding_input>{});
+        auto items = nested.group("/items", ruvia::header_model<request_binding_out>{});
+        items.post("/:id", &grouped_binding_controller::combine, ruvia::json_body<request_binding_body>{});
+    }
+
+private:
     ruvia::task<ruvia::http_response> combine(ruvia::buffered_context&, const request_binding_params& path, const tags_binding_input& query, const request_binding_out& headers, const request_binding_body& body) const {
         const auto combined = co_await make_out(path.get<"id">(), body.get<"name">());
         co_return (!query.has_value<"tags">() || headers.get<"id">() != path.get<"id">()) ? ruvia::response::text("bad") : ruvia::response::json(combined);
     }
 };
 
-void grouped_binding_routes(ruvia::routes& r) {
-    auto grouped = r.group("/grouped-binding", ruvia::path_model<request_binding_params>{});
-    auto nested = grouped.group("/nested", ruvia::query_model<tags_binding_input>{});
-    auto items = nested.group("/items", ruvia::header_model<request_binding_out>{});
-    items.post("/:id", &grouped_binding_controller::combine, ruvia::json_body<request_binding_body>{});
-}
-
 TEST(Ruvia, model_binding_json_patch_compressed_strict_media_types_and_grouped_routes) {
     ruvia::test_app app;
-    app.routes(binding_routes).routes(grouped_binding_routes);
+    app.controller<binding_controller>().controller<grouped_binding_controller>();
 
     // Grouped outer-to-inner injection & path+body update.
     expect_ok(app.dispatch(test_request::post("/grouped-binding/nested/items/42?tags=active").set_header("id", "42").set_header("name", "hdr").json(R"({"name":"checked"})")), R"({"id":"42","name":"checked"})");
@@ -387,7 +389,7 @@ TEST(Ruvia, mutable_json_promotes_descendants_and_rejects_ownership_cycles) {
 
 TEST(Ruvia, model_binding_dynamic_json_arrays_strict_sources_and_conditional_readers) {
     ruvia::test_app app;
-    app.routes(binding_routes);
+    app.controller<binding_controller>();
 
     // Dynamic JSON syntax vs type errors & 40k-element wrong-type arrays.
     auto dyn = test_request::post("/request-binding-dynamic");
@@ -461,7 +463,7 @@ TEST(Ruvia, model_binding_dynamic_json_arrays_strict_sources_and_conditional_rea
 
 TEST(Ruvia, request_input_selects_one_source_and_shares_query_options) {
     ruvia::test_app app;
-    app.routes(binding_routes);
+    app.controller<binding_controller>();
 
     const std::string query = "primary%5Bid%5D=1&primary%5Blabel%5D=a%2Bb+c%26d%3De?&&items%5B0%5D%5Bid%5D=2";
     constexpr auto from_query = R"({"primary":{"id":1,"label":"a+b c&d=e?"},"items":[{"id":2}]})";
@@ -499,7 +501,7 @@ TEST(Ruvia, request_input_selects_one_source_and_shares_query_options) {
 
 TEST(Ruvia, request_input_never_retries_failed_bodies_as_query) {
     ruvia::test_app app;
-    app.routes(binding_routes);
+    app.controller<binding_controller>();
 
     const auto compressed = ruvia::encode_http_content(ruvia::http_content_coding::gzip, std::string(256, 'x'), {.max_encoded_bytes_ = 128});
     ASSERT_TRUE(compressed.has_value());
@@ -570,6 +572,14 @@ RUVIA_MODEL(body_model_payload, RUVIA_REQUIRED_FIELD(name, std::string));
 
 class body_model_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.post("/auto", &body_model_controller::auto_bind, ruvia::body_model<body_model_payload, reject_unknown_body, status::unprocessable_content>{});
+        r.post("/manual", &body_model_controller::manual_bind);
+        r.post("/manual-if", &body_model_controller::manual_if_bind);
+        r.post("/manual-fields/:id", &body_model_controller::manual_fields_bind);
+    }
+
+private:
     ruvia::task<ruvia::http_response> auto_bind(ruvia::buffered_context&, const body_model_payload& payload) {
         co_return ruvia::response::text(payload.get<"name">());
     }
@@ -612,16 +622,9 @@ public:
     }
 };
 
-void body_model_routes(ruvia::routes& r) {
-    r.post("/auto", &body_model_controller::auto_bind, ruvia::body_model<body_model_payload, reject_unknown_body, status::unprocessable_content>{});
-    r.post("/manual", &body_model_controller::manual_bind);
-    r.post("/manual-if", &body_model_controller::manual_if_bind);
-    r.post("/manual-fields/:id", &body_model_controller::manual_fields_bind);
-}
-
 TEST(Ruvia, body_model_and_read_body_model_dispatch_json_and_form_without_mixing_query) {
     ruvia::test_app app;
-    app.routes(body_model_routes);
+    app.controller<body_model_controller>();
 
     expect_ok(app.dispatch(test_request::post("/auto").json(R"({"name":"Alice"})")), "Alice");
     expect_ok(app.dispatch(test_request::post("/auto").form("name=Bob")), "Bob");

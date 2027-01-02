@@ -66,6 +66,20 @@ constexpr std::string_view pub_date = "Wed, 01 Jan 2020 00:00:00 GMT";
 
 class document_root_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.get("/private/*", &document_root_controller::guarded, document_root_guard{});
+        r.get("/admin/panel/*", &document_root_controller::guarded, document_root_guard{});
+        r.add("PROPFIND", "/dav", &document_root_controller::guarded);
+        r.post("/encoded/:slug", &document_root_controller::post_slug);
+        r.get("/a%20b.txt", &document_root_controller::get_space);
+        r.get("/validator-file", &document_root_controller::val_file);
+        r.head("/validator-file", &document_root_controller::val_file);
+        r.get("/validator-static-file", &document_root_controller::val_static);
+        r.head("/validator-static-file", &document_root_controller::val_static);
+        r.get("/gzip-file", &document_root_controller::gz_file);
+    }
+
+private:
     ruvia::task<ruvia::http_response> guarded(ruvia::buffered_context&) {
         co_return ruvia::response::text("guarded");
     }
@@ -88,19 +102,6 @@ public:
         return c.response().file({.path_ = root_files().gzip_path_, .content_type_ = "text/plain"}, {.headers_ = h});
     }
 };
-
-void document_root_routes(ruvia::routes& r) {
-    r.get("/private/*", &document_root_controller::guarded, document_root_guard{});
-    r.get("/admin/panel/*", &document_root_controller::guarded, document_root_guard{});
-    r.add("PROPFIND", "/dav", &document_root_controller::guarded);
-    r.post("/encoded/:slug", &document_root_controller::post_slug);
-    r.get("/a%20b.txt", &document_root_controller::get_space);
-    r.get("/validator-file", &document_root_controller::val_file);
-    r.head("/validator-file", &document_root_controller::val_file);
-    r.get("/validator-static-file", &document_root_controller::val_static);
-    r.head("/validator-static-file", &document_root_controller::val_static);
-    r.get("/gzip-file", &document_root_controller::gz_file);
-}
 
 document_root_files::document_root_files() :
     index_([this] {
@@ -131,7 +132,7 @@ document_root_files::document_root_files() :
 
 ruvia::test::standalone_server_runner doc_server() {
     return ruvia::test::standalone_server_runner([pub = root_files().publisher_](ruvia::router& r) mutable {
-        r.set_static_root(std::move(pub)).use<document_root_stamp>().routes(document_root_routes);
+        r.set_static_root(std::move(pub)).use<document_root_stamp>().controller<document_root_controller>();
     });
 }
 

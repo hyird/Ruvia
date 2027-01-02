@@ -342,7 +342,7 @@ detail::router_state& router::editable_state() {
     return *this;
 }
 
-detail::route_collection router::stage_routes(route_configurator configure) {
+detail::route_collection router::stage_routes(detail::route_configurator configure) {
     return state_->stage_routes(configure);
 }
 

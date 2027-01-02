@@ -66,6 +66,16 @@ const auto obs_ptr = std::make_shared<tunnel_obs>();
 
 class client_tunnel_routes final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.connect("client-target.test:443", &client_tunnel_routes::echo);
+        r.connect_protocol("test-protocol", "/tunnel", &client_tunnel_routes::echo);
+        const ruvia::http_tunnel_route_config capsule_route{.datagrams_ = true};
+        r.connect_protocol("test-capsules", "/capsules", &client_tunnel_routes::capsules, capsule_route);
+        r.connect_protocol("test-no-datagrams", "/no-datagrams", &client_tunnel_routes::no_datagrams);
+        r.get("/sibling", &client_tunnel_routes::sibling);
+    }
+
+private:
     ruvia::task<void> echo(ruvia::upgraded_context& c, ruvia::http_tunnel& tunnel) {
         auto& o = *c.worker_state<std::shared_ptr<tunnel_obs>>();
         {
@@ -144,14 +154,7 @@ public:
 };
 
 [[maybe_unused]] const bool client_tunnel_routes_reg = [] {
-    ruvia::app().routes([](ruvia::routes& r) {
-        r.connect("client-target.test:443", &client_tunnel_routes::echo);
-        r.connect_protocol("test-protocol", "/tunnel", &client_tunnel_routes::echo);
-        const ruvia::http_tunnel_route_config capsule_route{.datagrams_ = true};
-        r.connect_protocol("test-capsules", "/capsules", &client_tunnel_routes::capsules, capsule_route);
-        r.connect_protocol("test-no-datagrams", "/no-datagrams", &client_tunnel_routes::no_datagrams);
-        r.get("/sibling", &client_tunnel_routes::sibling);
-    });
+    ruvia::app().controller<client_tunnel_routes>();
     return true;
 }();
 

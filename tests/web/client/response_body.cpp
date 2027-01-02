@@ -167,6 +167,13 @@ const std::string& encoded_representation() {
 
 class encoded_revalidation_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.get("/client-encoded-revalidation", &encoded_revalidation_controller::retrieve);
+        r.head("/client-encoded-revalidation", &encoded_revalidation_controller::retrieve);
+        r.get("/client-empty-response-writes", &encoded_revalidation_controller::stream);
+    }
+
+private:
     ruvia::task<ruvia::http_response> retrieve(ruvia::buffered_context& c) {
         ruvia::http_response response;
         response.header("ETag", etag);
@@ -199,14 +206,8 @@ public:
     }
 };
 
-void encoded_revalidation_routes(ruvia::routes& r) {
-    r.get("/client-encoded-revalidation", &encoded_revalidation_controller::retrieve);
-    r.head("/client-encoded-revalidation", &encoded_revalidation_controller::retrieve);
-    r.get("/client-empty-response-writes", &encoded_revalidation_controller::stream);
-}
-
 [[maybe_unused]] const bool encoded_revalidation_registered = [] {
-    ruvia::app().routes(encoded_revalidation_routes);
+    ruvia::app().controller<encoded_revalidation_controller>();
     return true;
 }();
 }  // namespace encoded_revalidation_test

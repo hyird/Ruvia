@@ -51,19 +51,20 @@ ctest --test-dir build -C Release --output-on-failure
 
 class http_server_controller final {
 public:
-    ruvia::task<ruvia::http_response> hello(ruvia::buffered_context&) {
-        co_return ruvia::response::text(ruvia::static_text("hello from ruvia\n"));
+    static void routes(ruvia::routes& r) {
+        auto api = r.group("/api");
+        api.get("/hello", &http_server_controller::hello);
+    }
+
+private:
+    ruvia::http_response hello(ruvia::buffered_context&) {
+        return ruvia::response::text(ruvia::static_text("hello from ruvia\n"));
     }
 };
 
-void app_routes(ruvia::routes& r) {
-    auto api = r.group("/api");
-    api.get("/hello", &http_server_controller::hello);
-}
-
 int main() {
     ruvia::app()
-        .routes(app_routes)
+        .controller<http_server_controller>()
         .append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 8080}})
         .run();
 }

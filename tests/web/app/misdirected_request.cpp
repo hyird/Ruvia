@@ -125,11 +125,14 @@ TEST(Ruvia, requests_the_connection_cannot_carry_are_answered_421) {
         }
         ruvia::test::standalone_server_runner server(
             [](ruvia::router& routes) {
-            routes.routes([](ruvia::routes& r) {
-                r.get("/origin", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
-                    co_return ruvia::response::text(std::string_view("served"));
-                });
-            });
+            struct origin_controller final {
+                static void routes(ruvia::routes& r) {
+                    r.get("/origin", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
+                        co_return ruvia::response::text(std::string_view("served"));
+                    });
+                }
+            };
+            routes.controller<origin_controller>();
         },
             std::move(options));
 

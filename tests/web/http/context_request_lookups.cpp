@@ -632,14 +632,17 @@ TEST(Ruvia, context_error_overlay_distinguishes_omitted_and_empty_priority) {
     app.on_error([](ruvia::context&, ruvia::http_error_view error) -> ruvia::task<ruvia::http_response> {
         co_return ruvia::response::text("handled", {.status_ = error.status(), .priority_ = ruvia::http_priority_fields{.urgency_ = 1}});
     });
-    app.routes([](ruvia::routes& routes) {
-        routes.get("/keep", [](ruvia::buffered_context& c) {
-            return c.response().invoke_error(ruvia::http_status::conflict);
-        });
-        routes.get("/clear", [](ruvia::buffered_context& c) {
-            return c.response().invoke_error(ruvia::http_status::conflict, {.priority_ = ruvia::http_priority_fields{}});
-        });
-    });
+    struct keep_controller final {
+        static void routes(ruvia::routes& routes) {
+            routes.get("/keep", [](ruvia::buffered_context& c) {
+                return c.response().invoke_error(ruvia::http_status::conflict);
+            });
+            routes.get("/clear", [](ruvia::buffered_context& c) {
+                return c.response().invoke_error(ruvia::http_status::conflict, {.priority_ = ruvia::http_priority_fields{}});
+            });
+        }
+    };
+    app.controller<keep_controller>();
     const auto kept = app.dispatch(ruvia::test_request::get("/keep"));
     EXPECT_EQ(kept.header("Priority"), "u=1");
     const auto cleared = app.dispatch(ruvia::test_request::get("/clear"));
@@ -682,17 +685,18 @@ namespace final_response_commit_test {
 
 class invalid_final_response_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.get("/server-upgrade-required-without-upgrade", &invalid_final_response_controller::upgrade_required);
+    }
+
+private:
     ruvia::task<ruvia::http_response> upgrade_required(ruvia::buffered_context&) {
         co_return ruvia::response::text("upgrade", {.status_ = ruvia::http_status::upgrade_required});
     }
 };
 
-void invalid_final_response_routes(ruvia::routes& r) {
-    r.get("/server-upgrade-required-without-upgrade", &invalid_final_response_controller::upgrade_required);
-}
-
 [[maybe_unused]] const bool invalid_final_response_registered = [] {
-    ruvia::app().routes(invalid_final_response_routes);
+    ruvia::app().controller<invalid_final_response_controller>();
     return true;
 }();
 

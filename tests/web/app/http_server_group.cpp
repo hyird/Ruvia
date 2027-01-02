@@ -15,6 +15,7 @@
 
 #include <asio/ip/v6_only.hpp>
 
+#include "controller_fixture.h"
 #include "request_stream_fixture.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/connection_info.h"
@@ -298,19 +299,25 @@ TEST(Ruvia, independent_group_checks_worker_sharing_only_for_published_callables
     };
 
     ruvia::http_server_group rejected(rt.loops_);
-    rejected.append_listener(listener).routes([&](ruvia::routes& r) {
-        r.get("/single", single_worker());
-    });
+    {
+        const ruvia::test::controller_fixture fixture([&](ruvia::routes& r) {
+            r.get("/single", single_worker());
+        });
+        rejected.append_listener(listener).controller<decltype(fixture)::controller>();
+    }
     EXPECT_THROW(rt.call0(rejected.start(rt.w0())), std::invalid_argument);
     rt.call0(rejected.shutdown(rt.w0()));
 
     ruvia::http_server_group group(rt.loops_);
-    group.append_listener(listener).routes([&](ruvia::routes& r) {
-        EXPECT_THROW(r.add("invalid method", "/ok", single_worker()), std::invalid_argument);
-        r.get("/ok", [](ruvia::buffered_context&) {
-            return ruvia::response::text("published");
+    {
+        const ruvia::test::controller_fixture fixture([&](ruvia::routes& r) {
+            EXPECT_THROW(r.add("invalid method", "/ok", single_worker()), std::invalid_argument);
+            r.get("/ok", [](ruvia::buffered_context&) {
+                return ruvia::response::text("published");
+            });
         });
-    });
+        group.append_listener(listener).controller<decltype(fixture)::controller>();
+    }
     rt.call0(group.start(rt.w0()));
     EXPECT_TRUE(request(port.endpoint().port(), "/ok").ends_with("published"));
     rt.call0(group.shutdown(rt.w0()));
@@ -328,16 +335,18 @@ TEST(Ruvia, independent_group_resolves_staged_adoption_and_listener_dispatch_at_
         rt.call0(host.adopt(rt.w0(), worker, {.address_ = "127.0.0.1", .port_ = port}, acceptor.accept().release()));
         return request_on(peer, path);
     };
-    const auto routes = [](ruvia::routes& r) {
-        r.get("/proxy", [hits = 0](ruvia::buffered_context&) mutable -> ruvia::task<ruvia::http_response> {
-            co_return ruvia::response::text("route-" + std::to_string(++hits));
-        });
-        r.get(
-            "/limited",
-            [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
-            co_return ruvia::response::text("allowed");
-        },
-            ruvia::rate_limit({.max_requests_ = 1, .window_ = 60s}));
+    struct proxy_controller final {
+        static void routes(ruvia::routes& r) {
+            r.get("/proxy", [hits = 0](ruvia::buffered_context&) mutable -> ruvia::task<ruvia::http_response> {
+                co_return ruvia::response::text("route-" + std::to_string(++hits));
+            });
+            r.get(
+                "/limited",
+                [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
+                co_return ruvia::response::text("allowed");
+            },
+                ruvia::rate_limit({.max_requests_ = 1, .window_ = 60s}));
+        }
     };
 
     ruvia::test::tcp_port_reservation stream(io);
@@ -345,7 +354,7 @@ TEST(Ruvia, independent_group_resolves_staged_adoption_and_listener_dispatch_at_
     rt.call0(group.add_connection_service(rt.w0(), external));
     EXPECT_THROW(group.set_listeners({external}), std::invalid_argument);
     group.set_listeners({plain_cfg(stream.endpoint().port())}).clear_listeners();
-    group.append_listener(plain_cfg(stream.endpoint().port())).routes(routes);
+    group.append_listener(plain_cfg(stream.endpoint().port())).controller<proxy_controller>();
     rt.call0(group.start(rt.w0()));
     EXPECT_THROW(group.clear_routes(), std::logic_error);
     EXPECT_NE(request(stream.endpoint().port(), "/proxy").find("127.0.0.1:direct:http"), std::string::npos);
@@ -361,7 +370,7 @@ TEST(Ruvia, independent_group_resolves_staged_adoption_and_listener_dispatch_at_
     rt.call0(group.shutdown(rt.w0()));
 
     ruvia::http_server_group cleared(rt.loops_, &answer_callbacks);
-    cleared.routes(routes);
+    cleared.controller<proxy_controller>();
     rt.call0(cleared.add_connection_service(rt.w0(), external));
     cleared.on_not_found([](ruvia::context&) -> ruvia::task<ruvia::http_response> {
         co_return ruvia::response::text("route fallback");
@@ -469,11 +478,14 @@ TEST(Ruvia, independent_group_shares_worker_services_but_publishes_route_policie
         return request_on(peer, "/api/count");
     };
     const auto before = group.capabilities();
-    group.install(install_meter(retired)).use_worker_state<route_visits>().use_at<count_visits>({.prefix_ = "/api"}, &live).set_rate_limit({.rule_ = {.max_requests_ = 1, .window_ = 1min}, .capacity_per_worker_ = 8}).routes([](ruvia::routes& routes) {
-        routes.get("/api/count", [](ruvia::buffered_context& context) {
-            return metered_response(context.worker_services());
-        });
-    });
+    struct api_controller final {
+        static void routes(ruvia::routes& routes) {
+            routes.get("/api/count", [](ruvia::buffered_context& context) {
+                return metered_response(context.worker_services());
+            });
+        }
+    };
+    group.install(install_meter(retired)).use_worker_state<route_visits>().use_at<count_visits>({.prefix_ = "/api"}, &live).set_rate_limit({.rule_ = {.max_requests_ = 1, .window_ = 1min}, .capacity_per_worker_ = 8}).controller<api_controller>();
     EXPECT_FALSE(group.try_set_capabilities(before, {}));
     rt.call0(group.add_connection_service(rt.w0(), plain_cfg(streams.local_endpoint().port())));
     rt.call0(group.start(rt.w0()));
@@ -577,11 +589,14 @@ TEST(Ruvia, independent_group_first_routed_service_shares_tls_and_quic_dispatch)
     ruvia::test::udp_port_reservation udp(io);
     const ruvia::test::tls_identity id("routed-group", "DNS:localhost,IP:127.0.0.1");
     ruvia::http_server_group group(rt.loops_, &answer_callbacks);
-    group.append_listener(plain_cfg(raw.endpoint().port())).routes([](ruvia::routes& r) {
-        r.get("/proxy", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
-            co_return ruvia::response::text("native-route");
-        });
-    });
+    struct local_proxy_controller final {
+        static void routes(ruvia::routes& r) {
+            r.get("/proxy", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
+                co_return ruvia::response::text("native-route");
+            });
+        }
+    };
+    group.append_listener(plain_cfg(raw.endpoint().port())).controller<local_proxy_controller>();
     rt.call0(group.start(rt.w0()));
     ruvia::listen_config config{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = tls.endpoint().port(), .tls_ = tls_cfg(id), .transport_ = ruvia::http3_service{.port_ = udp.endpoint().port()}}};
     rt.call0(group.add_listener(rt.w0(), std::move(config)));
@@ -1220,11 +1235,14 @@ TEST(Ruvia, independent_group_factory_builds_per_worker_routers_and_rolls_back_o
         EXPECT_TRUE(w.is_current());
         built.push_back(w.id());
         auto routes = std::make_unique<ruvia::router>(w);
-        routes->routes([id = w.id()](ruvia::routes& r) {
-            r.add("GET", "/who", [id](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
-                co_return ruvia::response::text(std::to_string(id));
+        {
+            const ruvia::test::controller_fixture fixture([id = w.id()](ruvia::routes& r) {
+                r.add("GET", "/who", [id](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
+                    co_return ruvia::response::text(std::to_string(id));
+                });
             });
-        });
+            routes->controller<decltype(fixture)::controller>();
+        }
         routes->freeze();
         return ruvia::http_server_callbacks{.request_stream_ = [r = std::move(routes)](ruvia::request_stream& s) {
             return r->dispatch(s);

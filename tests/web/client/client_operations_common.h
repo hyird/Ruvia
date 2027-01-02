@@ -69,15 +69,15 @@ inline ruvia::task<void> handle_echo_tunnel(ruvia::upgraded_context&, ruvia::htt
     http_client_test::check_client(co_await tunnel.finish());
 }
 
-inline void register_routes(ruvia::router& target) {
-    target.routes([](ruvia::routes& r) {
+struct operation_controller final {
+    static void routes(ruvia::routes& r) {
         r.get("/operation/stalled-body", &handle_stalled_body)
             .post("/operation/held-upload", &handle_held_upload)
             .post("/operation/echo-upload", &handle_echo_upload)
             .post("/operation/late-head", &handle_late_head)
             .connect("operation.test:443", &handle_echo_tunnel);
-    });
-}
+    }
+};
 
 template <typename operation_type>
 [[nodiscard]] inline ruvia::task<std::optional<std::error_code>> failure_of(operation_type operation) {

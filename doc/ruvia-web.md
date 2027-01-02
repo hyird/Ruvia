@@ -40,7 +40,7 @@ find_package(ruvia REQUIRED COMPONENTS web)
 target_link_libraries(my_service PRIVATE ruvia::web)
 ```
 
-Web 依赖 OpenSSL 3.0+；HTTP/3 另需 `ngtcp2` 和 `ngtcp2_crypto_ossl`。路由由 `host.controller<T>()` 或 `host.routes(fn)` 显式装配，普通静态库无需特殊链接标志。
+Web 依赖 OpenSSL 3.0+；HTTP/3 另需 `ngtcp2` 和 `ngtcp2_crypto_ossl`。路由由 `host.controller<T>()` 显式装配，普通静态库无需特殊链接标志。
 
 <a id="web-headers"></a>
 
@@ -174,7 +174,7 @@ flowchart LR
 源码：[`app.h`](../ruvia-web/include/ruvia/app.h)
 
 - **单例**：`ruvia::app()` 返回进程唯一的 `application&`；类不可构造、复制，所有配置入口均为左值限定（`&`）。
-- **路由装配**：停机态通过 `app().controller<T>()` 注册控制器或用 `app().routes(fn)` 声明路由（可多次调用组合模块，`clear_routes()` 清空），不依赖全局静态初始化器；启用路由监听时才编译路由计划并按 `(host, worker, Controller)` 构造每 Worker 独立控制器实例。只服务连接或请求流时不构造控制器。首次动态加入路由监听与启动时使用相同的路由规则和每 Worker 实例隔离。
+- **路由装配**：停机态通过 `app().controller<T>()` 注册控制器（可多次调用组合模块，`clear_routes()` 清空），不依赖全局静态初始化器；启用路由监听时才编译路由计划并按 `(host, worker, Controller)` 构造每 Worker 独立控制器实例。只服务连接或请求流时不构造控制器。首次动态加入路由监听与启动时使用相同的路由规则和每 Worker 实例隔离。
 - **两类配置**：普通 setter 与继承自 `dispatch_configuration<application>` 的分发配置只接受停机态应用，运行中调用抛 `std::logic_error`；继承自 `listener_controls` 的运行期监听控制（[`"ruvia/http_server.h"`](#api-http-server-h)）只接受运行中的应用。
 - **`run()` = start + wait**：绑定并服务到 `request_stop()`，所有 worker 退役后返回；可在返回后再次 `run()`。首个准备/启动/worker 失败重抛给调用方（由调用方打印）；被它取代的后续失败写到 stderr，同类 worker 失败合并成一行并附计数。
 - **停止即断连**：`request_stop()` 任意线程可调；无排空阶段——停止准入（取消待决 accept 与 QUIC 接收）→ 立即关闭全部连接（HTTP/1、HTTP/2、WebSocket、隧道不发最终响应、`GOAWAY` 或关闭握手；HTTP/3 发送 `CONNECTION_CLOSE(H3_NO_ERROR)`）→ 处理器观察到 `context::stop_token()` → 停止 worker I/O 后 join 后台操作。停机态发出的请求锁存到下次 `run()`，该次直接返回不服务；启动期间请求立即回滚启动。
@@ -481,7 +481,7 @@ ruvia::app()
 | `connection_service` | `port_`、`std::optional<connection_tls> tls_`、`bool proxy_protocol_`（默认 `false`）。不解析 HTTP，每个连接以字节流 [`server_connection`](#api-server-connection-h) 交给 `http_server_callbacks::connection_`。无 `tls_` 时只服务明文；有则 `port_` 为 TLS 端口，握手完成后才交给回调。没有 HTTP 分派、重定向或 HTTP/3 选项 |
 
 - **HTTP 分派与迁移**：`dispatch_` 不再是可选值。原先传 `std::nullopt` 的位置应省略该字段或填入具体枚举值。要调用 `request_stream_`，须在相应服务上显式写 `.dispatch_ = ruvia::http_dispatch::request_stream`，只提供回调不会切换分派。原始连接使用 `connection_service`。加载服务时缺少所需的 `request_stream_` 或 `connection_`，抛 `std::invalid_argument`，不回退到其他分派。
-- **空路由表**：无论宿主类型、是否提供回调、是否调用过 `routes(fn)`，省略 `dispatch_` 与显式 `http_dispatch::routes` 等价。未登记路由或调用 `clear_routes()` 后仍走正常的未命中处理，可由静态根或 `on_not_found` / `on_not_found_at` 应答，默认返回 404。
+- **空路由表**：无论宿主类型、是否注册控制器，省略 `dispatch_` 与显式 `http_dispatch::routes` 等价。未登记路由或调用 `clear_routes()` 后仍走正常的未命中处理，可由静态根或 `on_not_found` / `on_not_found_at` 应答，默认返回 404。
 - **分派与 Worker 资源**：同一宿主可提供不同分派的服务。显式请求流和原始连接不执行宿主路由、中间件、路由分发的限流、静态根或回退处理器。`use_worker_state` 和目录安装的能力属于整个 Worker，即使没有路由服务也随 Worker 装配和退役；请求流可直接通过 `stream.worker_state<T>()` 等接口使用它们。
 - **`connection_tls`**：`config_` 是 `server_tls_config`；可选 `plaintext_port_` 同时启用明文，同号按首字节分流，异号各自绑定。仅这里提供 `std::vector<std::string> alpn_`：每项 1..255 字节，按服务器偏好排序，空列表默认 `h2`、`http/1.1`。客户端提供 ALPN 却无交集时以 `no_application_protocol` 失败；未提供则握手成功但不选择协议。
 - **`http3_service`**（仅 `RUVIA_ENABLE_HTTP3`）：`port_` 指定 QUIC UDP 端口，复用 HTTPS 身份，仅用 TLS 1.3 与 ALPN `h3`。`std::chrono::seconds alt_svc_max_age_` 默认 24 小时，须为正。`bool early_data_` 启用可重放的 0-RTT（不安全方法返回 425）；`bool retry_` 要求无状态 Retry 地址验证，两者均默认 `false`。HTTP/3 与 PROXY 不能同时配置。
@@ -566,7 +566,7 @@ co_await std::move(prepared).activate();
 
 #### 独立宿主的启动和停止
 
-`http_server` 与 `http_server_group` 直接公开继承此基类，取得启动前监听、可信代理配置和任意线程可调用的 `request_stop()`。两者还分别直接公开继承 [`dispatch_configuration<自身>`](#api-dispatch-configuration-h)，由它提供 `controller<T>()` / `routes(fn)` / `clear_routes()` 等分发配置。
+`http_server` 与 `http_server_group` 直接公开继承此基类，取得启动前监听、可信代理配置和任意线程可调用的 `request_stop()`。两者还分别直接公开继承 [`dispatch_configuration<自身>`](#api-dispatch-configuration-h)，由它提供 `controller<T>()` / `clear_routes()` 等分发配置。
 
 - **配置期限**：`http_server` 在所属循环上配置，`http_server_group` 可在任意线程配置。仅取得 `start()` / `start(caller)` 返回的冷任务不封存配置；任务实际执行并封存后或已请求停止后，配置、读取和条件发布能力目录均抛 `std::logic_error`。`shutdown` 不重新开放配置。
 - **环境隔离**：`set_env()` 设置本宿主的环境快照，默认空。各成员上的 `context::env()` 和 `request_stream::env()` 读取该快照；共用同一 Worker 的不同宿主仍各自独立。
@@ -850,9 +850,9 @@ listen_cfg.tls_.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ =
 
 示例：[`http_server.cpp`](../examples/http_server.cpp)
 
-- **普通 `final` 控制器，零宏零基类**：控制器是普通的 `final`、可默认构造类，不需要任何类内宏、静态注册器或框架基类。路由注册直接接受成员函数指针（如 `&users_controller::show`）或任意可调用对象/lambda。违反 `final` 或不可默认构造在编译期被 `route_binding` 约束拦截。
+- **普通 `final` 控制器，零宏零基类**：控制器是普通的 `final`、可默认构造类，不需要任何类内宏、静态注册器或框架基类。控制器只公开 `static void routes(ruvia::routes&)`，在其中绑定私有成员函数（如 `&users_controller::show`）。迁移时，将原先传给宿主的路由声明移入这个静态函数，再由宿主按类型装配。
 - **一次声明、每 `(host, worker, Controller)` 独立实例**：领域路由集中在 `controller::routes` 静态成员函数中声明，经 `host.controller<T>()` 装配到任意五大宿主（[`application`](#api-app-h)、[`http_server`](#api-http-server-h)、[`http_server_group`](#api-http-server-h)、[`test_app`](#api-test-app-h)、[`router`](#api-router-h)），可多次调用组合多个路由模块。路由计划在首次启用路由服务、`test_app` 首次 `dispatch()` 或 `router::freeze()` 时编译一次；每个 `(host, worker, Controller)` 独立默认构造一份控制器实例并在所属 worker 上退役销毁，处理器成员函数始终在所属 worker 上对该实例调用，可安全持有无锁成员状态。
-- **注册失败不留残项**：每次注册先保存方法、路径、协议和升级配置，再接管修饰符和处理器。`on()` / `all()` 一次登记整组方法，失败不会留下部分路由或待构造的处理器。`host.routes(fn)` 仅在 `fn` 正常返回后发布本批声明；回调内捕获单次注册的异常后可以继续声明其他路由。`test_app` 在注册回调中禁止重入配置或 `dispatch()`，`router` 禁止重入配置或 `freeze()`，违约抛 `std::logic_error`。
+- **注册失败不留残项**：每次注册先保存方法、路径、协议和升级配置，再接管修饰符和处理器。`on()` / `all()` 一次登记整组方法，失败不会留下部分路由或待构造的处理器。`host.controller<T>()` 仅在 `T::routes` 正常返回后发布本批声明；函数内捕获单次注册的异常后可以继续声明其他路由。`test_app` 在 `T::routes` 中禁止重入配置或 `dispatch()`，`router` 禁止重入配置或 `freeze()`，违约抛 `std::logic_error`。
 - **实例隔离**：`on()` / `all()` 只保存一份可拷贝处理器和路由修饰符原型。每个 Worker 为每个显式方法分别构造可调用对象与路由中间件；成员函数仍按控制器类型共享实例，隐式 `HEAD` 使用 `GET` 的实例。单方法可传仅移动处理器，但仅限单 Worker；多 Worker 编译路由计划时抛 `std::invalid_argument`。
 
 - **路径规范形式**：路由模式与请求路径按同一规范形式比较（`ruvia::uri_paths_equivalent`）：以字面 `/` 切段，段内按百分号解码后的字节比较；`"/users/%61dmin"` 命中 `"/users/admin"`，十六进制大小写无关，`%2F` 留在段内。前缀作用域中间件、前缀错误处理器与解码后的路径参数使用同一形式；仅拼写不同的两个模式属于重复注册。
@@ -880,32 +880,33 @@ public:
 
 class users_controller final {
 public:
-    ruvia::task<ruvia::http_response> show(ruvia::buffered_context& c) {
-        co_return ruvia::response::text(std::string(c.request().param("id").value()));
+    static void routes(ruvia::routes& r) {
+        r.group<auth_middleware>("/api", [](auto& api) {
+            api.get("/users/:id", &users_controller::show);
+            api.post("/users", &users_controller::create,
+                ruvia::body_limit(65536),
+                ruvia::rate_limit(ruvia::rate_limit_rule::per_second(10)));
+            api.on({ruvia::http_known_method::put, ruvia::http_known_method::delete_}, "/items/:id", &users_controller::item);
+            api.group("/admin", [](auto& admin) {
+                admin.get("/status", &users_controller::status);
+            });
+        });
     }
-    ruvia::task<ruvia::http_response> create(ruvia::buffered_context& c) {
-        co_return ruvia::response::body({.status_ = ruvia::http_status::created});
+
+private:
+    ruvia::http_response show(ruvia::buffered_context& c) {
+        return ruvia::response::text(std::string(c.request().param("id").value()));
     }
-    ruvia::task<ruvia::http_response> item(ruvia::buffered_context& c) {
-        co_return ruvia::response::body();
+    ruvia::http_response create(ruvia::buffered_context&) {
+        return ruvia::response::body({.status_ = ruvia::http_status::created});
     }
-    ruvia::task<ruvia::http_response> status(ruvia::buffered_context& c) const {
-        co_return ruvia::response::text(ruvia::static_text("ok"));
+    ruvia::http_response item(ruvia::buffered_context&) {
+        return ruvia::response::body();
+    }
+    ruvia::http_response status(ruvia::buffered_context&) const {
+        return ruvia::response::text(ruvia::static_text("ok"));
     }
 };
-
-inline void user_routes(ruvia::routes& r) {
-    r.group<auth_middleware>("/api", [](auto& api) {
-        api.get("/users/:id", &users_controller::show);
-        api.post("/users", &users_controller::create,
-            ruvia::body_limit(65536),
-            ruvia::rate_limit(ruvia::rate_limit_rule::per_second(10)));
-        api.on({ruvia::http_known_method::put, ruvia::http_known_method::delete_}, "/items/:id", &users_controller::item);
-        api.group("/admin", [](auto& admin) {
-            admin.get("/status", &users_controller::status);
-        });
-    });
-}
 ```
 
 - **中间件顺序**：宿主 `use<T>()` / 命中的 `use_at<T>()` → 顶层 `routes::use(...)` → 外层到内层 `group(...)` 修饰符与 `route_group::use(...)` → 路由自身模板与尾随修饰符 →（可选自动 `json_body<M>`）→ 处理器。
@@ -938,8 +939,8 @@ inline void user_routes(ruvia::routes& r) {
 - **生命周期守卫**：`application` 只在停机时接受配置；独立宿主只在 `start` 冷任务尚未封存配置且未请求停止时接受配置；`test_app` 须在首次 `dispatch()` 前配置，`router` 须在所属 Worker 上 `freeze()` 前配置。守卫拒绝时抛 `std::logic_error`。
 - **安装范围**：除 `router` 外，四种宿主可安装能力目录变更。`router` 不托管客户端，只能借入同 Worker 客户端；`test_app` 同时支持托管和借入。`bind_client` 不修改宿主目录，也不转移客户端的启动与收尾责任。
 - **清除与析构**：`clear_middlewares()`、`clear_worker_states()`、`clear_error_handler()` / `clear_error_handlers()`、`clear_not_found_handler()` / `clear_not_found_handlers()` 与 `clear_rate_limit()` 清除对应设置；被清除的处理器在宿主释放守卫后才销毁，其析构函数可重入宿主。
-- `controller<T>()` 要求 `T` 是可默认构造的 `final` 类，并公开 `static void routes(ruvia::routes&)`。注册时同步调用 `T::routes`，不提前构造实例。可链式注册多个控制器，也可混用 `routes(fn)`。
-- `routes(fn)` 同步调用，空回调抛 `std::invalid_argument`，正常返回才发布；`clear_routes` 不清中间件、回退、静态根或监听分发策略。
+- `template<class T> host_type& controller() &` 要求 `T` 是可默认构造的 `final` 类，并公开 `static void routes(ruvia::routes&)`。注册时同步调用 `T::routes`，不提前构造实例。返回宿主自身，可链式注册多个控制器。
+- `host_type& clear_routes() &` 清空已声明的路由，不清中间件、回退、静态根或监听分发策略。
 - `use_at` 按解码后的完整路径段匹配，忽略末尾斜杠；`/admin` 匹配 `/%61dmin/x` 而非 `/administrator`。`/` 不是有效作用域。`on_error_at` / `on_not_found_at` 取最深前缀，拒绝等价重复和空处理器。
 - `use_worker_state<T>` 每种类型只能注册一次，空工厂或重复注册抛 `std::invalid_argument`。同一工厂可能由多个 Worker 并发调用；各自在本线程按注册顺序构造，允许直接返回不可移动对象。启动失败逆序销毁。
 - `set_static_root` 可共享有效的[发布者](#api-static-root-h)，不重复刷新。除 `router` 外也可传配置，校验失败保留原值；`run()` / `start()` 时扫描，`test_app` 首次分发时扫描且不启动定时器。
@@ -950,7 +951,7 @@ inline void user_routes(ruvia::routes& r) {
 
 源码：[`router.h`](../ruvia-web/include/ruvia/router.h)
 
-- **独立路由引擎**：显式拥有、worker 本地，不依赖 `application`。公有继承 `dispatch_configuration<router>`，与其他四大宿主一致，**通过 `.controller<T>()` 或 `.routes(fn)` 装配路由并经 `.clear_routes()` 清空**，共享同一 `compiled_route_plan` 路由编译与分发引擎（参数、HEAD 回退、OPTIONS/405/501、single-shot 中间件、限流、错误处理、URL 生成、缓冲子请求）。
+- **独立路由引擎**：显式拥有、worker 本地，不依赖 `application`。公有继承 `dispatch_configuration<router>`，与其他四大宿主一致，**通过 `.controller<T>()` 装配路由并经 `.clear_routes()` 清空**，共享同一 `compiled_route_plan` 路由编译与分发引擎（参数、HEAD 回退、OPTIONS/405/501、single-shot 中间件、限流、错误处理、URL 生成、缓冲子请求）。
 - **线程模型**：在所属 worker 上配置并 `freeze()`，再在同一 worker 的 `request_stream` 回调中 `co_await dispatch(stream)`。处理器、控制器与中间件实例属于本 router，并发请求只在该 worker 上交错；每个 worker 一个 router，不跨 worker 共享可变处理器。
 - **寿命**：router 保留其 worker；配置、封存以及最后一个所有者的析构都在该 worker 上执行。处理器捕获的引用须覆盖全部分发。分发任务保留已封存状态，router 门面不必长于该任务，但请求必须长于它。
 - **正文上限**：`dispatch(stream)` 接管前已读取的原始字节和已解码字节分别计入对应上限。已超限时直接按 `413` 处理；后续读取沿用收紧后的上限，不重置计数。
@@ -963,21 +964,26 @@ inline void user_routes(ruvia::routes& r) {
 #include "ruvia/router.h"
 #include "ruvia/streaming.h"
 
-// 位于所属 worker 的服务协程内；server.shutdown() 完成前保持 rt 存活。
-ruvia::router rt(worker);
-rt.set_rate_limit({.rule_ = ruvia::rate_limit_rule::per_second(100)});
-rt.routes([](ruvia::routes& r) {
-    user_routes(r);
-    r.get("/items/:id", [](ruvia::buffered_context& c) {
+class items_controller final {
+public:
+    static void routes(ruvia::routes& r) {
+        r.get("/items/:id", &items_controller::show);
+        r.post("/items", &items_controller::create, ruvia::body_limit(4096));
+        r.get("/health", &items_controller::health);
+        r.websocket("/ws", &items_controller::echo);
+    }
+
+private:
+    ruvia::http_response show(ruvia::buffered_context& c) {
         return ruvia::response::text(std::string(c.request().param("id").value()));
-    });
-    r.post("/items", [](ruvia::buffered_context&) {
+    }
+    ruvia::http_response create(ruvia::buffered_context&) {
         return ruvia::response::body({.status_ = ruvia::http_status::created});
-    }, ruvia::body_limit(4096));
-    r.get("/health", [](ruvia::stream_context& c) -> ruvia::task<void> {
+    }
+    ruvia::task<void> health(ruvia::stream_context& c) {
         co_await c.response().stream().finish();
-    });
-    r.websocket("/ws", [](ruvia::upgraded_context&, ruvia::websocket& ws) -> ruvia::task<void> {
+    }
+    ruvia::task<void> echo(ruvia::upgraded_context&, ruvia::websocket& ws) {
         for (;;) {
             auto message = co_await ws.read();
             if (!message) {
@@ -990,8 +996,14 @@ rt.routes([](ruvia::routes& r) {
                 throw std::system_error(sent.error(), "websocket echo");
             }
         }
-    });
-});
+    }
+};
+
+// 复用 6.1 中的 users_controller。
+// 位于所属 worker 的服务协程内；server.shutdown() 完成前保持 rt 存活。
+ruvia::router rt(worker);
+rt.set_rate_limit({.rule_ = ruvia::rate_limit_rule::per_second(100)});
+rt.controller<users_controller>().controller<items_controller>();
 rt.freeze();
 ruvia::http_server server(worker,
     {.request_stream_ = [&](ruvia::request_stream& stream) { return rt.dispatch(stream); }});
@@ -1001,7 +1013,7 @@ server.append_listener({
 });
 ```
 
-- **注册与封存**：`controller<T>()`、`routes(fn)` 与 `clear_routes()` 仅限所属 Worker 在 `freeze()` 前执行，否则抛 `std::logic_error`。`freeze()` 成功后配置封存为只读。
+- **注册与封存**：`controller<T>()` 与 `clear_routes()` 仅限所属 Worker 在 `freeze()` 前执行，否则抛 `std::logic_error`。`freeze()` 成功后配置封存为只读。
 - **运行时路径约束**：`r.get("/:page", handler, ruvia::where("page", matches_page))` 与 `r.group("/:admin", ruvia::where("admin", matches_admin), ...)` 可用捕获配置的闭包。谓词被路由计划持有，须支持跨 Worker 并发只读调用，引用捕获必须覆盖分发寿命；不要在谓词中阻塞或保留传入的视图。
 - **升级路由**：WebSocket/隧道路由的中间件链终端经 `request_stream::accept_websocket()` / `accept_tunnel()` 握手（CONNECT 回 `200`，HTTP/1.1 Upgrade 回 `101`），再以已协商上下文与会话对象运行处理器；握手被拒绝或请求未提供升级时回答 `400`，不运行处理器。见 [`request_stream.h`](#api-request-stream-h)。
 - **借入客户端与状态**：`.install(ruvia::bind_client(client, alias))` 与 `bind_worker_state` 把调用方拥有的客户端/状态借给本 router 分发的请求，使 `ruvia::http(c, alias)`、`ruvia::db(c, alias)`、`ruvia::redis(c, alias)`、`c.worker_state<T>()` 以及 [`session_middleware`](#api-session-h) 等可用。同类客户端按别名、状态按类型优先选用 router 的显式绑定；未命中时回退到宿主注册。
@@ -1452,7 +1464,10 @@ other_host.use<ruvia::cors_middleware>(
 - **跨 Worker 配额**：`keyed_sliding_window_rate_limiter` 可在多个 Worker 间共享同一张固定容量的计数表，按用户、租户等业务键限流。用 `rate_limit_config` 构造时可调用 `decide(key)`；只指定容量时用 `decide(key, rule, scope)` 显式传入规则。不同 `scope` 分开计数，`capacity()` 返回容量，`has_default_rule()` 判断是否有默认规则。
 
 ```cpp
+// 在 health_controller::routes 中：
 r.get("/ready", &health_controller::ready, ruvia::rate_limit(ruvia::rate_limit_rule::per_second(10)));
+
+// 在 auth_controller::routes 中：
 r.post("/login", &auth_controller::login, ruvia::rate_limit({
     .max_requests_ = 5,
     .window_ = std::chrono::minutes(1),
@@ -1626,25 +1641,32 @@ if (prepared) {
 - **客户端断开**：流式响应路由中客户端离开会停止 `c.stop_token()`；`db()`、`redis()`、`run_blocking()` 与 `sleep()` 已自动绑定该令牌，自定义等待须显式传入。
 
 ```cpp
-// 路由注册：r.post("/upload", &stream_controller::upload_stream);
-ruvia::task<ruvia::http_response> upload_stream(ruvia::buffered_context& c) {
-    auto& reader = c.body().stream();
-    std::size_t total = 0;
-    while (auto chunk = co_await reader.read()) {
-        total += chunk->size();
+class stream_controller final {
+public:
+    static void routes(ruvia::routes& r) {
+        r.post("/upload", &stream_controller::upload_stream);
+        r.get("/events", &stream_controller::stream_events);
     }
-    co_return ruvia::response::text("done\n");
-}
 
-// 路由注册：r.get("/events", &stream_controller::stream_events);
-ruvia::task<void> stream_events(ruvia::stream_context& c) {
-    auto sse = co_await c.response().stream_sse().commit();
-    if (!sse) {
-        co_return;
+private:
+    ruvia::task<ruvia::http_response> upload_stream(ruvia::buffered_context& c) {
+        auto& reader = c.body().stream();
+        std::size_t total = 0;
+        while (auto chunk = co_await reader.read()) {
+            total += chunk->size();
+        }
+        co_return ruvia::response::text(std::to_string(total));
     }
-    co_await sse->write({.data_ = "hello", .event_ = "greeting", .id_ = "1"});
-    co_await std::move(*sse).finish();
-}
+
+    ruvia::task<void> stream_events(ruvia::stream_context& c) {
+        auto sse = co_await c.response().stream_sse().commit();
+        if (!sse) {
+            co_return;
+        }
+        co_await sse->write({.data_ = "hello", .event_ = "greeting", .id_ = "1"});
+        co_await std::move(*sse).finish();
+    }
+};
 ```
 
 - **读取中断**：`read()` 的超时或停止只结束本次等待并抛 `std::system_error`（`timed_out` / `operation_canceled`），不返回 EOF；已缓冲正文与读通道保留，可继续读取。
@@ -2954,19 +2976,20 @@ constexpr ruvia::body_parse_options input_options{
 
 class user_api_controller final {
 public:
-    ruvia::task<ruvia::http_response> create(ruvia::buffered_context&, const create_user_req& body) {
-        co_return ruvia::response::json(body, {.status_ = ruvia::http_status::created});
+    static void routes(ruvia::routes& r) {
+        r.post<ruvia::json_body<create_user_req, create_options, ruvia::http_status::unprocessable_content>>("/users", &user_api_controller::create);
+        r.get<ruvia::query_model<page_query, query_options, ruvia::http_status::unprocessable_content>>("/users", &user_api_controller::list);
+        r.post<ruvia::request_input<page_query, input_options, ruvia::http_status::unprocessable_content>>("/users/search", &user_api_controller::list);
     }
-    ruvia::task<ruvia::http_response> list(ruvia::buffered_context&, const page_query& q) {
-        co_return ruvia::response::json(q);
+
+private:
+    ruvia::http_response create(ruvia::buffered_context&, const create_user_req& body) {
+        return ruvia::response::json(body, {.status_ = ruvia::http_status::created});
+    }
+    ruvia::http_response list(ruvia::buffered_context&, const page_query& q) {
+        return ruvia::response::json(q);
     }
 };
-
-void register_user_api_routes(ruvia::routes& r) {
-    r.post<ruvia::json_body<create_user_req, create_options, ruvia::http_status::unprocessable_content>>("/users", &user_api_controller::create);
-    r.get<ruvia::query_model<page_query, query_options, ruvia::http_status::unprocessable_content>>("/users", &user_api_controller::list);
-    r.post<ruvia::request_input<page_query, input_options, ruvia::http_status::unprocessable_content>>("/users/search", &user_api_controller::list);
-}
 ```
 
 例如，空正文 `POST /users/search?limit=5&ids%5B%5D=7&ids%5B%5D=8` 绑定为 `{"limit":5,"ids":[7,8]}`。同一 URL 若携带 JSON 正文 `{"limit":"10"}`，则绑定为 `{"limit":10}`，不合并查询里的 `ids`；若正文为 `{"limit":101}`，则触发上限校验，返回 422。
@@ -3183,33 +3206,33 @@ if (const auto bearer = ruvia::extract_bearer_token(authorization)) {
 
 源码：[`test_app.h`](../ruvia-web/include/ruvia/test_app.h)
 
-- **真实链路**：只服务通过 `.controller<T>()` 或 `.routes(fn)` 显式装配的路由（默认为空），以与 `application::run()` 相同的路由计划编译并定型生产路由表；请求经过请求准入（正文上限、限流）、路由、组/路由/全局中间件、校验器、前缀与应用级 `not_found`/`on_error` 兜底、`url_for`、worker 状态与响应尾段（CORS、内容编码、错误恢复），行为与运行中服务器一致。私有 worker 由与服务器 worker 相同的能力链启动和退役。
+- **真实链路**：只服务通过 `.controller<T>()` 显式装配的路由（默认为空），以与 `application::run()` 相同的路由计划编译并定型生产路由表；请求经过请求准入（正文上限、限流）、路由、组/路由/全局中间件、校验器、前缀与应用级 `not_found`/`on_error` 兜底、`url_for`、worker 状态与响应尾段（CORS、内容编码、错误恢复），行为与运行中服务器一致。私有 worker 由与服务器 worker 相同的能力链启动和退役。
 - **默认服务器配置**：未调用 `set_server_config()` 时使用默认 [`server_config`](#api-http-server-h)。
 - **范围**：仅缓冲响应路由（含 404/405/501/`OPTIONS` 兜底）；流式/SSE/WebSocket 路由请改用真实回环服务器测试。测试需要访问出站 HTTP、数据库或 Redis 时，可在 `app.worker()` 上构造独立的 `http_client` / `db_client` / `redis_client` 并经 `.install(ruvia::bind_client(client, alias))`（或专用 `.install(ruvia::bind_http_client(...))` / `.install(ruvia::bind_db(...))` / `.install(ruvia::bind_redis(...))`）借入 `test_app`。
 - **隔离环境变量**：`test_app` 默认持空 `ruvia::env{}`，与宿主机环境变量隔离，按需经 `set_env(...)` 注入测试配置。
-- **配置时机**：首次 `dispatch()` 按 `(host, worker, Controller)` 实例化控制器并封存路由表，此前配置调用顺序任意；首次 `dispatch()` 后再配置抛 `std::logic_error`。`routes(fn)` 回调内只能通过传入的 `routes&` 声明路由；重入同一 `test_app` 的配置或 `dispatch()` 抛 `std::logic_error`。回调抛出时本批声明作废，宿主仍可配置。
+- **配置时机**：首次 `dispatch()` 按 `(host, worker, Controller)` 实例化控制器并封存路由表，此前配置调用顺序任意；首次 `dispatch()` 后再配置抛 `std::logic_error`。`T::routes` 内只能通过传入的 `routes&` 声明路由；重入同一 `test_app` 的配置或 `dispatch()` 抛 `std::logic_error`。`T::routes` 抛出时本批声明作废，宿主仍可配置。
 - **启动失败**：首次 `dispatch()` 启动失败时，先逆序销毁已构造的 Worker 状态、中间件和控制器实例，停止并等待自有 Worker 和阻塞池退出，再把异常交给调用方。借用的 Worker 不受影响。后续 `dispatch()` 重抛原异常，不重试启动。
 - **线程**：非线程安全；由一个非 Worker 线程驱动。`dispatch()` 需要同步等待，在 Worker 上调用会在封存配置或投递请求前抛 `std::logic_error`。
-- **隔离**：同一进程内各 `test_app` 的路由集合互不影响；重复注册冲突路由时首次 `dispatch()` 失败，消息为 `duplicate route registration`。`application` 也同样只服务自身 `.routes(...)` 显式装配的路由。
+- **隔离**：同一进程内各 `test_app` 的路由集合互不影响；重复注册冲突路由时首次 `dispatch()` 失败，消息为 `duplicate route registration`。`application` 也同样只服务自身 `.controller<T>()` 显式装配的路由。
 - **连接 ID**：`test_app` 请求没有传输连接，`c.transport().connection().connection_id()` 为 0，本端为空、端口为 0。
 
 ```cpp
 #include "ruvia/routes.h"
 #include "ruvia/test_app.h"
 
+// 复用 6.1 中的 users_controller。
 ruvia::test_app app;
-app.routes(register_user_routes).use<request_id_middleware>();
+app.controller<users_controller>();
 
 auto res = app.dispatch(
     ruvia::test_request::post("/api/users")
-        .set_header("X-Admin-Token", "secret")
+        .set_header("Authorization", "Bearer example")
         .json(R"({"username":"ada","email":"ada@example.com"})"));
-// res.status() == ruvia::http_status::ok
-// res.body()、res.header("X-Example")
+// res.status() == ruvia::http_status::created
 ```
 
 - **固定到达时刻**：`arrival(instant)` 让应用级与路由级限流按该时刻计算窗口，测试可精确落在窗口边界前后而无需 `sleep`；未固定时与服务器一样读 steady clock。同一客户端的时刻不得倒退。
-- **分发配置**：`routes` / `clear_routes`、中间件、Worker 状态、回退处理器、静态根、限流及 `install` 继承自 [`dispatch_configuration<test_app>`](#api-dispatch-configuration-h)，在首次 `dispatch()` 前接受。
+- **分发配置**：`controller<T>()` / `clear_routes`、中间件、Worker 状态、回退处理器、静态根、限流及 `install` 继承自 [`dispatch_configuration<test_app>`](#api-dispatch-configuration-h)，在首次 `dispatch()` 前接受。
 - 示例：[`testing.cpp`](../examples/testing.cpp)。
 
 `test_request` 拥有输入，副本可独立复用。默认远端为 `127.0.0.1:0`。`headers` 整体替换[请求首部](#api-request-headers-h)，`set_header` 替换首行并删除大小写无关的重复项，`append_header` 保留重复；连续调用 `cookie` 合并成一行，查询名和值分别百分号编码。`json` / `form` 同时替换 Content-Type。
@@ -3295,6 +3318,12 @@ flowchart TB
 
 class account_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        auto accounts = r.group("/accounts");
+        accounts.get("/:id", &account_controller::show);
+    }
+
+private:
     ruvia::task<ruvia::http_response> show(ruvia::buffered_context& c) {
         const auto db = ruvia::db(c);                    // 默认别名 "default"
         const auto cache = ruvia::redis(c, "cache");     // 命名别名 "cache"
@@ -3307,14 +3336,9 @@ public:
     }
 };
 
-void register_account_routes(ruvia::routes& r) {
-    auto accounts = r.group("/accounts");
-    accounts.get("/:id", &account_controller::show);
-}
-
 int main() {
     ruvia::app()
-        .routes(register_account_routes)
+        .controller<account_controller>()
         .install(ruvia::use_redis(ruvia::redis_registration_config{
             .alias_ = "cache",
             .config_ = {.host_ = "127.0.0.1", .port_ = ruvia::port_number{6379}},
@@ -4737,17 +4761,18 @@ auto reply = co_await redis.command(command);
 
 class session_controller final {
 public:
-    ruvia::task<ruvia::http_response> read(ruvia::buffered_context& c) {
-        co_return ruvia::response::text(ruvia::session(c).payload());
+    static void routes(ruvia::routes& r) {
+        r.get("/session", &session_controller::read);
+    }
+
+private:
+    ruvia::http_response read(ruvia::buffered_context& c) {
+        return ruvia::response::text(ruvia::session(c).payload());
     }
 };
 
-void register_session_routes(ruvia::routes& r) {
-    r.get("/session", &session_controller::read);
-}
-
 // 启动前挂载统一 session_middleware + Redis store 解析器：
-app.routes(register_session_routes)
+app.controller<session_controller>()
     .use_at<ruvia::session_middleware>(
         {.prefix_ = "/session"},
         ruvia::session_config{.secret_ = session_secret},

@@ -149,6 +149,23 @@ ruvia::task<std::string> get_text(ruvia::http_executor client, std::string_view 
 
 class http3_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        ruvia::test::client_operations::controller::routes(r);
+        r.get("/hello", &http3_controller::hello);
+        r.post("/echo", &http3_controller::echo);
+        r.get("/stream", &http3_controller::stream);
+        r.post("/upload-trailer", &http3_controller::upload_trailer);
+        r.get("/events", &http3_controller::events);
+        r.get("/push-and-origin", &http3_controller::push_and_origin);
+        r.get("/file", &http3_controller::file);
+        r.get("/worker", &http3_controller::worker);
+        r.get("/slow", &http3_controller::slow);
+        r.connect("echo.test:443", &http3_controller::tcp_tunnel);
+        r.connect_protocol("connect-udp", "/.well-known/masque/udp/echo.test/53/", &http3_controller::udp_tunnel);
+        r.websocket("/websocket", &http3_controller::websocket, ruvia::websocket_route_config{.deflate_ = {.enabled_ = true}});
+    }
+
+private:
     ruvia::task<ruvia::http_response> hello(ruvia::buffered_context&) {
         co_return ruvia::response::text("hello over http/3");
     }
@@ -243,22 +260,6 @@ public:
         }
     }
 };
-
-void http3_routes(ruvia::routes& r) {
-    ruvia::test::client_operations::app_routes(r);
-    r.get("/hello", &http3_controller::hello);
-    r.post("/echo", &http3_controller::echo);
-    r.get("/stream", &http3_controller::stream);
-    r.post("/upload-trailer", &http3_controller::upload_trailer);
-    r.get("/events", &http3_controller::events);
-    r.get("/push-and-origin", &http3_controller::push_and_origin);
-    r.get("/file", &http3_controller::file);
-    r.get("/worker", &http3_controller::worker);
-    r.get("/slow", &http3_controller::slow);
-    r.connect("echo.test:443", &http3_controller::tcp_tunnel);
-    r.connect_protocol("connect-udp", "/.well-known/masque/udp/echo.test/53/", &http3_controller::udp_tunnel);
-    r.websocket("/websocket", &http3_controller::websocket, ruvia::websocket_route_config{.deflate_ = {.enabled_ = true}});
-}
 
 // One loopback port number free for both TCP (HTTPS) and UDP (HTTP/3).
 class shared_port_reservation final {
@@ -577,7 +578,7 @@ TEST(Ruvia, a_multi_worker_app_serves_http3_and_closes_it_on_stop) {
     auto& app = ruvia::app();
     std::binary_semaphore started{0};
     app.clear_routes()
-        .routes(http3_routes)
+        .controller<http3_controller>()
         .use<refused_connect_hold>()
         .set_workers({.worker_count_ = 4})
         .set_server_config({.max_buffered_body_bytes_ = 4 * 1024 * 1024})

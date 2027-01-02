@@ -18,7 +18,6 @@
 #include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
 #include "ruvia/detail/route_registration.h"
-#include "ruvia/function_ref.h"
 #include "ruvia/http_message.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_tunnel.h"
@@ -32,7 +31,6 @@
 namespace ruvia {
 
 class routes;
-using route_configurator = function_ref<void(routes&)>;
 template <typename... group_models>
 class route_group;
 
@@ -439,12 +437,12 @@ private:
     }
 };
 
+using route_configurator = void (&)(routes&);
 [[nodiscard]] route_collection stage_routes(route_configurator configure);
 
 }  // namespace detail
 
-// Concrete route declaration surface passed to domain route functions:
-//     inline void routes(ruvia::routes& r) { ... }
+// Concrete route declaration surface passed to Controller::routes.
 // Shared by application, http_server, http_server_group, test_app, and router.
 class routes final : public detail::route_registration_api<routes, detail::route_model_arguments<false>> {
 public:
@@ -469,7 +467,7 @@ public:
     }
 
 private:
-    friend detail::route_collection detail::stage_routes(route_configurator configure);
+    friend detail::route_collection detail::stage_routes(detail::route_configurator configure);
     template <typename, typename>
     friend class detail::route_registration_api;
 
@@ -540,20 +538,5 @@ private:
     std::string prefix_;
     std::vector<detail::staged_route_modifier> descriptors_;
 };
-
-namespace detail {
-
-template <typename fn_type>
-concept route_configurator_callable = std::invocable<fn_type&, routes&> && std::same_as<std::invoke_result_t<fn_type&, routes&>, void>;
-
-template <typename fn_type>
-[[nodiscard]] inline route_configurator bind_route_configurator(fn_type& fn) {
-    if (is_null_callable(fn)) {
-        throw std::invalid_argument("route configurator must not be empty");
-    }
-    return route_configurator(fn);
-}
-
-}  // namespace detail
 
 }  // namespace ruvia

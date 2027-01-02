@@ -141,18 +141,21 @@ public:
 
 ruvia::test::standalone_server_runner make_inbound_server(ruvia::server_config cfg = inbound_cfg()) {
     return ruvia::test::standalone_server_runner([](ruvia::router& router) {
-        router.routes([](ruvia::routes& r) {
-            r.post("/inbound-buffered", &inbound_memory_routes::buffered_body);
-            r.post("/inbound-stream", &inbound_memory_routes::stream_body);
-            r.post("/inbound-held-view", &inbound_memory_routes::held_view_body);
-            r.connect("inbound-tunnel.test:443", &inbound_memory_routes::tunnel);
+        struct local_inbound_buffered_controller final {
+            static void routes(ruvia::routes& r) {
+                r.post("/inbound-buffered", &inbound_memory_routes::buffered_body);
+                r.post("/inbound-stream", &inbound_memory_routes::stream_body);
+                r.post("/inbound-held-view", &inbound_memory_routes::held_view_body);
+                r.connect("inbound-tunnel.test:443", &inbound_memory_routes::tunnel);
 #if defined(RUVIA_ENABLE_HTTP2)
-            r.connect("inbound-budget.test:443", &inbound_memory_routes::gated_echo_tunnel);
+                r.connect("inbound-budget.test:443", &inbound_memory_routes::gated_echo_tunnel);
 #endif
-            r.post("/inbound-bounded", &inbound_memory_routes::buffered_body, ruvia::body_limit{16});
-            r.get("/inbound-hold", &inbound_memory_routes::hold_head);
-            r.get("/inbound-stream-response", &inbound_memory_routes::stream_response);
-        });
+                r.post("/inbound-bounded", &inbound_memory_routes::buffered_body, ruvia::body_limit{16});
+                r.get("/inbound-hold", &inbound_memory_routes::hold_head);
+                r.get("/inbound-stream-response", &inbound_memory_routes::stream_response);
+            }
+        };
+        router.controller<local_inbound_buffered_controller>();
     }, {.server_ = std::move(cfg), .callbacks_ = {.access_ = [](const ruvia::access_log_record& rec) noexcept {
         if (rec.protocol_version() == ruvia::http_protocol_version::http11 && rec.status() == ruvia::http_status::service_unavailable) {
             overload_duration.store(rec.duration_micros());
@@ -348,11 +351,14 @@ TEST(Ruvia, http1_offloaded_decoding_and_proxy_adopted_prefix_budgets) {
     ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
         ruvia::test::tcp_port_reservation port(io);
         ruvia::router routes(worker);
-        routes.routes([](ruvia::routes& r) {
-            r.post("/inbound-buffered", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                co_return ruvia::response::text(std::to_string((co_await c.body().read_text()).size()));
-            });
-        });
+        struct inbound_buffered_controller final {
+            static void routes(ruvia::routes& r) {
+                r.post("/inbound-buffered", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+                    co_return ruvia::response::text(std::to_string((co_await c.body().read_text()).size()));
+                });
+            }
+        };
+        routes.controller<inbound_buffered_controller>();
         routes.freeze();
         ruvia::http_server server(loop, {.request_stream_ = [&routes](ruvia::request_stream& s) {
             return routes.dispatch(s);
@@ -380,11 +386,14 @@ TEST(Ruvia, http1_offloaded_decoding_and_proxy_adopted_prefix_budgets) {
     ruvia::test::tcp_port_reservation pport(io);
     const auto pep = pport.endpoint();
     ruvia::test::standalone_server_runner pserver([](ruvia::router& router) {
-        router.routes([](ruvia::routes& r) {
-            r.get("/", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
-                co_return ruvia::response::text("ok");
-            });
-        });
+        struct route_controller final {
+            static void routes(ruvia::routes& r) {
+                r.get("/", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
+                    co_return ruvia::response::text("ok");
+                });
+            }
+        };
+        router.controller<route_controller>();
     }, {.server_ = {.connection_scan_interval_ = scan_interval, .max_inbound_buffer_bytes_per_worker_ = 10240, .max_inbound_buffer_bytes_per_connection_ = 6144}, .listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = pep.port(), .proxy_protocol_ = true}}});
     const std::string hdr = "PROXY TCP4 203.0.113.10 127.0.0.1 4567 " + std::to_string(pep.port()) + "\r\n";
     {

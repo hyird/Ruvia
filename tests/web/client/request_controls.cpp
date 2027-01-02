@@ -16,6 +16,7 @@
 #include <asio/ssl/stream.hpp>
 #include <gtest/gtest.h>
 
+#include "controller_fixture.h"
 #include "http_client_fixture.h"
 #include "http_client_result.h"
 #include "http_server_fixture.h"
@@ -677,12 +678,15 @@ TEST(Ruvia, http1_client_empty_accept_encoding_requests_identity) {
         return [](asio::io_context& io_ref, ruvia::worker_ref loop_ref, ruvia::worker_ref worker_val, const std::string& rep, std::vector<std::optional<std::string>>& encs) -> ruvia::task<void> {
             ruvia::test::tcp_port_reservation port(io_ref);
             ruvia::router routes(worker_val);
-            routes.routes([&](ruvia::routes& r) {
-                r.add("GET", "/representation", [&](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                    encs.emplace_back(c.request().header("Accept-Encoding"));
-                    co_return ruvia::response::text(rep);
+            {
+                const ruvia::test::controller_fixture fixture([&](ruvia::routes& r) {
+                    r.add("GET", "/representation", [&](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+                        encs.emplace_back(c.request().header("Accept-Encoding"));
+                        co_return ruvia::response::text(rep);
+                    });
                 });
-            });
+                routes.controller<decltype(fixture)::controller>();
+            }
             routes.freeze();
             ruvia::http_server server(loop_ref, {.request_stream_ = [&](ruvia::request_stream& s) {
                 return routes.dispatch(s);

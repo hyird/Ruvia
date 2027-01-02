@@ -44,15 +44,10 @@ class dispatch_configuration {
 public:
     // Publish one complete route module or none. Clearing declarations never
     // changes how a listener dispatches or removes its host-wide policies.
-    template <detail::route_configurator_callable fn_type>
-    host_type& routes(fn_type&& configure) & RUVIA_LIFETIMEBOUND {
-        return apply_routes(detail::bind_route_configurator(configure));
-    }
-
     template <detail::route_controller controller_type>
         requires std::convertible_to<decltype(&controller_type::routes), void (*)(::ruvia::routes&)>
     host_type& controller() & RUVIA_LIFETIMEBOUND {
-        return routes(controller_type::routes);
+        return apply_routes(controller_type::routes);
     }
 
     host_type& clear_routes() & RUVIA_LIFETIMEBOUND;
@@ -189,7 +184,7 @@ private:
     dispatch_configuration() = default;
 
     void require_editable();
-    host_type& apply_routes(route_configurator configure);
+    host_type& apply_routes(detail::route_configurator configure);
     host_type& add_middleware(detail::host_middleware_registration registration);
     host_type& add_worker_state(detail::worker_state_definition definition);
     // Runs `change` under the host's lifecycle guard: the host's

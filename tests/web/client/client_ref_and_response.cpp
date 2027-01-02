@@ -446,6 +446,32 @@ struct redirect_destinations final {
 
 class fluent_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.get("/fluent/inspect", &fluent_controller::inspect);
+        r.post("/fluent/inspect", &fluent_controller::inspect);
+        r.put("/fluent/inspect", &fluent_controller::inspect);
+        r.patch("/fluent/inspect", &fluent_controller::inspect);
+        r.delete_("/fluent/inspect", &fluent_controller::inspect);
+        r.head("/fluent/inspect", &fluent_controller::inspect);
+        r.options("/fluent/inspect", &fluent_controller::inspect);
+        r.get("/fluent/redirect", &fluent_controller::redirect);
+        r.post("/fluent/redirect", &fluent_controller::redirect);
+        r.put("/fluent/redirect", &fluent_controller::redirect);
+        r.head("/fluent/redirect", &fluent_controller::redirect);
+        r.get("/fluent/redirect-fragment", &fluent_controller::redirect_fragment);
+        r.get("/fluent/registered", &fluent_controller::registered_redirect);
+        r.get("/fluent/stream-source", &fluent_controller::stream_source);
+        r.get("/fluent/framed-source", &fluent_controller::framed_source);
+        r.head("/fluent/framed-source", &fluent_controller::framed_source);
+        r.get("/fluent/pipe-fixed", &fluent_controller::pipe_fixed);
+        r.get("/fluent/host-cancel", &fluent_controller::host_cancel);
+        r.get("/fluent/hold", &fluent_controller::hold);
+        r.get("/fluent/pipe", &fluent_controller::pipe);
+        r.get("/fluent/pipe-bounded", &fluent_controller::pipe_bounded);
+        r.websocket("/fluent/websocket", &fluent_controller::websocket_echo, ruvia::websocket_route_config{.subprotocols_ = {"echo.v1"}, .require_subprotocol_ = true, .deflate_ = {.enabled_ = true}});
+    }
+
+private:
     ruvia::task<ruvia::http_response> inspect(ruvia::buffered_context& c) {
         const auto body = co_await c.body().read_bytes();
         fluent_client_observation obs;
@@ -629,31 +655,6 @@ public:
     }
 };
 
-void fluent_routes(ruvia::routes& r) {
-    r.get("/fluent/inspect", &fluent_controller::inspect);
-    r.post("/fluent/inspect", &fluent_controller::inspect);
-    r.put("/fluent/inspect", &fluent_controller::inspect);
-    r.patch("/fluent/inspect", &fluent_controller::inspect);
-    r.delete_("/fluent/inspect", &fluent_controller::inspect);
-    r.head("/fluent/inspect", &fluent_controller::inspect);
-    r.options("/fluent/inspect", &fluent_controller::inspect);
-    r.get("/fluent/redirect", &fluent_controller::redirect);
-    r.post("/fluent/redirect", &fluent_controller::redirect);
-    r.put("/fluent/redirect", &fluent_controller::redirect);
-    r.head("/fluent/redirect", &fluent_controller::redirect);
-    r.get("/fluent/redirect-fragment", &fluent_controller::redirect_fragment);
-    r.get("/fluent/registered", &fluent_controller::registered_redirect);
-    r.get("/fluent/stream-source", &fluent_controller::stream_source);
-    r.get("/fluent/framed-source", &fluent_controller::framed_source);
-    r.head("/fluent/framed-source", &fluent_controller::framed_source);
-    r.get("/fluent/pipe-fixed", &fluent_controller::pipe_fixed);
-    r.get("/fluent/host-cancel", &fluent_controller::host_cancel);
-    r.get("/fluent/hold", &fluent_controller::hold);
-    r.get("/fluent/pipe", &fluent_controller::pipe);
-    r.get("/fluent/pipe-bounded", &fluent_controller::pipe_bounded);
-    r.websocket("/fluent/websocket", &fluent_controller::websocket_echo, ruvia::websocket_route_config{.subprotocols_ = {"echo.v1"}, .require_subprotocol_ = true, .deflate_ = {.enabled_ = true}});
-}
-
 class server final {
 public:
     server() :
@@ -673,7 +674,7 @@ public:
         };
         auto& app = ruvia::app();
         app.clear_routes()
-            .routes(fluent_routes)
+            .controller<fluent_controller>()
             .set_workers({.worker_count_ = 1})
             .set_listeners(std::span<const ruvia::listen_config>(listeners))
             .install(ruvia::use_http_client({.alias_ = "source", .base_url_ = targets_->source_, .request_timeout_ = 3s, .versions_ = {.http2_ = false}, .cookies_ = {{"configured", "source-secret"}}}))

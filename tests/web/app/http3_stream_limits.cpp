@@ -15,6 +15,7 @@
 #include <asio/ip/udp.hpp>
 #include <gtest/gtest.h>
 
+#include "controller_fixture.h"
 #include "http3_test_client.h"
 #include "http_client_result.h"
 #include "http_server_fixture.h"
@@ -66,103 +67,106 @@ ruvia::task<void> await_release(const auto& ctx, const observation& state) {
 }
 
 void register_routes(ruvia::router& router_val, observation& state) {
-    router_val.routes([&state](ruvia::routes& routes) {
-        routes.post("/inbound-buffered", [&state](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-            const auto body = co_await c.body().read_text();
-            ++state.buffered_bodies_;
-            co_return ruvia::response::text(std::to_string(body.size()));
-        });
-        routes.post("/inbound-stream", [&state](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-            co_await await_release(c, state);
-            std::size_t n = 0;
-            while (const auto chunk = co_await c.body().stream().read()) {
-                n += chunk->size();
-            }
-            ++state.streamed_bodies_;
-            co_return ruvia::response::text(std::to_string(n));
-        });
-        routes.post("/inbound-held-view", [&state](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-            auto& reader = c.body().stream();
-            const auto first = co_await reader.read();
-            if (!first || first->empty()) {
-                throw std::runtime_error("empty held view");
-            }
-            const std::string_view view(reinterpret_cast<const char*>(first->data()), first->size());
-            const std::string copy(view);
-            state.held_view_bytes_ = view.size();
-            co_await await_release(c, state);
-            state.held_view_intact_ = view == copy;
-            (void)co_await reader.read();
-            co_return ruvia::response::text("unreachable");
-        });
-        routes.connect("held-tunnel.test:443", [&state](ruvia::upgraded_context& c, ruvia::http_tunnel&) -> ruvia::task<void> {
-            for (const auto deadline = std::chrono::steady_clock::now() + client_timeout; !state.release_held_.load() && std::chrono::steady_clock::now() < deadline;) {
-                if (co_await ruvia::sleep_for(c.worker(), 1ms) != ruvia::sleep_status::elapsed) {
-                    break;
+    {
+        const ruvia::test::controller_fixture fixture([&state](ruvia::routes& routes) {
+            routes.post("/inbound-buffered", [&state](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+                const auto body = co_await c.body().read_text();
+                ++state.buffered_bodies_;
+                co_return ruvia::response::text(std::to_string(body.size()));
+            });
+            routes.post("/inbound-stream", [&state](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+                co_await await_release(c, state);
+                std::size_t n = 0;
+                while (const auto chunk = co_await c.body().stream().read()) {
+                    n += chunk->size();
                 }
-            }
+                ++state.streamed_bodies_;
+                co_return ruvia::response::text(std::to_string(n));
+            });
+            routes.post("/inbound-held-view", [&state](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+                auto& reader = c.body().stream();
+                const auto first = co_await reader.read();
+                if (!first || first->empty()) {
+                    throw std::runtime_error("empty held view");
+                }
+                const std::string_view view(reinterpret_cast<const char*>(first->data()), first->size());
+                const std::string copy(view);
+                state.held_view_bytes_ = view.size();
+                co_await await_release(c, state);
+                state.held_view_intact_ = view == copy;
+                (void)co_await reader.read();
+                co_return ruvia::response::text("unreachable");
+            });
+            routes.connect("held-tunnel.test:443", [&state](ruvia::upgraded_context& c, ruvia::http_tunnel&) -> ruvia::task<void> {
+                for (const auto deadline = std::chrono::steady_clock::now() + client_timeout; !state.release_held_.load() && std::chrono::steady_clock::now() < deadline;) {
+                    if (co_await ruvia::sleep_for(c.worker(), 1ms) != ruvia::sleep_status::elapsed) {
+                        break;
+                    }
+                }
+            });
+            routes.connect_protocol("connect-udp", "/.well-known/masque/udp/held.test/53/", [&state](ruvia::upgraded_context& c, ruvia::http_tunnel& raw) -> ruvia::task<void> {
+                auto tunnel = raw.udp();
+                co_await await_release(c, state);
+                std::size_t pkts = 0, bytes = 0;
+                while (const auto p = ruvia::http_client_test::unwrap_client(co_await tunnel.read())) {
+                    ++pkts;
+                    bytes += p->text().size();
+                }
+                state.datagram_bytes_ = bytes;
+                state.datagrams_ = pkts;
+                ruvia::http_client_test::check_client(co_await tunnel.finish());
+            });
+            routes.post("/slow-upload", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+                (void)co_await ruvia::sleep_for(c.worker(), 200ms);
+                std::size_t n = 0;
+                while (const auto chunk = co_await c.body().stream().read()) {
+                    n += chunk->size();
+                }
+                co_return ruvia::response::text(std::to_string(n));
+            });
+            routes.connect("slow-tunnel.test:443", [](ruvia::upgraded_context& c, ruvia::http_tunnel& tunnel) -> ruvia::task<void> {
+                (void)co_await ruvia::sleep_for(c.worker(), 200ms);
+                std::size_t n = 0;
+                while (const auto chunk = ruvia::http_client_test::unwrap_client(co_await tunnel.read())) {
+                    n += chunk->size();
+                }
+                ruvia::http_client_test::check_client(co_await tunnel.write(std::to_string(n)));
+                ruvia::http_client_test::check_client(co_await tunnel.finish());
+            });
+            const auto upload = [&state](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+                state.uploaded_bytes_ = (co_await c.body().read_text()).size();
+                ++state.uploads_;
+                co_return ruvia::response::text("uploaded");
+            };
+            routes.post("/upload", upload);
+            routes.post("/bounded-upload", upload, ruvia::body_limit{16});
+            routes.get("/held", [&state](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+                state.handler_cancelled_ = co_await ruvia::sleep_for(c.worker(), 3s, c.stop_token()) == ruvia::sleep_status::cancelled;
+                co_return ruvia::response::text("held");
+            });
+            routes.get("/brief", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
+                co_return ruvia::response::text("brief");
+            });
+            routes.get("/await-fin", [&state](ruvia::stream_context& c) -> ruvia::task<void> {
+                // Fits the peer's receive window plus the codec budget, but the
+                // peer must consume DATA before the last packet can leave.
+                auto body = std::make_shared<const std::string>(slow_connection_window_bytes + 1, 's');
+                try {
+                    const auto sent = co_await c.response().send(ruvia::response::body(std::move(body)));
+                    EXPECT_EQ(sent.body_bytes_, slow_connection_window_bytes + 1);
+                    state.send_completed_ = true;
+                } catch (const std::system_error&) {
+                    const auto progress = c.response().send_progress();
+                    EXPECT_TRUE(progress.state_ == ruvia::response_send_state::failed && progress.first_body_micros_ && progress.body_bytes_ > 0 && progress.body_bytes_ < slow_connection_window_bytes + 1);
+                    state.send_failed_ = true;
+                }
+            });
+            routes.get("/large", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
+                co_return ruvia::response::text(std::string(large_response_bytes, 'x'));
+            });
         });
-        routes.connect_protocol("connect-udp", "/.well-known/masque/udp/held.test/53/", [&state](ruvia::upgraded_context& c, ruvia::http_tunnel& raw) -> ruvia::task<void> {
-            auto tunnel = raw.udp();
-            co_await await_release(c, state);
-            std::size_t pkts = 0, bytes = 0;
-            while (const auto p = ruvia::http_client_test::unwrap_client(co_await tunnel.read())) {
-                ++pkts;
-                bytes += p->text().size();
-            }
-            state.datagram_bytes_ = bytes;
-            state.datagrams_ = pkts;
-            ruvia::http_client_test::check_client(co_await tunnel.finish());
-        });
-        routes.post("/slow-upload", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-            (void)co_await ruvia::sleep_for(c.worker(), 200ms);
-            std::size_t n = 0;
-            while (const auto chunk = co_await c.body().stream().read()) {
-                n += chunk->size();
-            }
-            co_return ruvia::response::text(std::to_string(n));
-        });
-        routes.connect("slow-tunnel.test:443", [](ruvia::upgraded_context& c, ruvia::http_tunnel& tunnel) -> ruvia::task<void> {
-            (void)co_await ruvia::sleep_for(c.worker(), 200ms);
-            std::size_t n = 0;
-            while (const auto chunk = ruvia::http_client_test::unwrap_client(co_await tunnel.read())) {
-                n += chunk->size();
-            }
-            ruvia::http_client_test::check_client(co_await tunnel.write(std::to_string(n)));
-            ruvia::http_client_test::check_client(co_await tunnel.finish());
-        });
-        const auto upload = [&state](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-            state.uploaded_bytes_ = (co_await c.body().read_text()).size();
-            ++state.uploads_;
-            co_return ruvia::response::text("uploaded");
-        };
-        routes.post("/upload", upload);
-        routes.post("/bounded-upload", upload, ruvia::body_limit{16});
-        routes.get("/held", [&state](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-            state.handler_cancelled_ = co_await ruvia::sleep_for(c.worker(), 3s, c.stop_token()) == ruvia::sleep_status::cancelled;
-            co_return ruvia::response::text("held");
-        });
-        routes.get("/brief", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
-            co_return ruvia::response::text("brief");
-        });
-        routes.get("/await-fin", [&state](ruvia::stream_context& c) -> ruvia::task<void> {
-            // Fits the peer's receive window plus the codec budget, but the
-            // peer must consume DATA before the last packet can leave.
-            auto body = std::make_shared<const std::string>(slow_connection_window_bytes + 1, 's');
-            try {
-                const auto sent = co_await c.response().send(ruvia::response::body(std::move(body)));
-                EXPECT_EQ(sent.body_bytes_, slow_connection_window_bytes + 1);
-                state.send_completed_ = true;
-            } catch (const std::system_error&) {
-                const auto progress = c.response().send_progress();
-                EXPECT_TRUE(progress.state_ == ruvia::response_send_state::failed && progress.first_body_micros_ && progress.body_bytes_ > 0 && progress.body_bytes_ < slow_connection_window_bytes + 1);
-                state.send_failed_ = true;
-            }
-        });
-        routes.get("/large", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
-            co_return ruvia::response::text(std::string(large_response_bytes, 'x'));
-        });
-    });
+        router_val.controller<decltype(fixture)::controller>();
+    }
 }
 
 class served_case final {

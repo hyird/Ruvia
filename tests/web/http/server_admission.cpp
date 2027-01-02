@@ -40,6 +40,16 @@ ruvia::task<ruvia::http_response> counted_error(ruvia::context&, ruvia::http_err
 
 class admission_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.get("/plain", &admission_controller::plain);
+        r.post("/upload", &admission_controller::upload);
+        r.get("/events", &admission_controller::events);
+        r.get("/boom", &admission_controller::boom);
+        r.get("/limited", &admission_controller::plain, ruvia::rate_limit({.max_requests_ = 1, .window_ = std::chrono::minutes(10)}));
+        r.post("/ignore", &admission_controller::plain);
+        r.post("/stream-ignore", &admission_controller::events);
+    }
+
     ruvia::task<ruvia::http_response> plain(ruvia::buffered_context&) {
         co_return ruvia::response::text("plain");
     }
@@ -60,20 +70,10 @@ public:
     }
 };
 
-void admission_routes(ruvia::routes& r) {
-    r.get("/plain", &admission_controller::plain);
-    r.post("/upload", &admission_controller::upload);
-    r.get("/events", &admission_controller::events);
-    r.get("/boom", &admission_controller::boom);
-    r.get("/limited", &admission_controller::plain, ruvia::rate_limit({.max_requests_ = 1, .window_ = std::chrono::minutes(10)}));
-    r.post("/ignore", &admission_controller::plain);
-    r.post("/stream-ignore", &admission_controller::events);
-}
-
 [[nodiscard]] ruvia::test::standalone_server_runner make_admission_server() {
     return ruvia::test::standalone_server_runner(
         [](ruvia::router& r) {
-        r.set_rate_limit({.rule_ = {.max_requests_ = admitted_requests, .window_ = std::chrono::minutes(10)}}).on_error(&counted_error).routes(admission_routes);
+        r.set_rate_limit({.rule_ = {.max_requests_ = admitted_requests, .window_ = std::chrono::minutes(10)}}).on_error(&counted_error).controller<admission_controller>();
     },
         {.server_ = {.idle_timeout_ = phase_timeout, .connection_scan_interval_ = std::chrono::milliseconds(5), .request_header_timeout_ = phase_timeout, .request_body_timeout_ = phase_timeout}, .trusted_proxies_ = ruvia::trusted_proxy_config{.cidrs_ = {"127.0.0.1/32"}}});
 }
@@ -110,10 +110,13 @@ std::string status_codes(std::string_view out) {
 
 TEST(Ruvia, http1_admission_query_requires_media_type_before_continue_or_dispatch) {
     ruvia::test::standalone_server_runner server([](ruvia::router& router) {
-        router.routes([](ruvia::routes& routes) {
-            routes.add("QUERY", "/search", &admission_controller::upload);
-            routes.add("query", "/search", &admission_controller::plain);
-        });
+        struct search_controller final {
+            static void routes(ruvia::routes& routes) {
+                routes.add("QUERY", "/search", &admission_controller::upload);
+                routes.add("query", "/search", &admission_controller::plain);
+            }
+        };
+        router.controller<search_controller>();
     });
     decltype(auto) io = ruvia::test::new_test_io_context();
     const auto send = [&](std::string_view method, std::string_view fields_and_body) {

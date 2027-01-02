@@ -40,6 +40,15 @@ std::uint64_t slow_checksum(std::string_view input) {
 
 class worker_tools_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        auto workers = r.group("/workers");
+        workers.get("/stats", &worker_tools_controller::stats);
+        workers.get("/offload", &worker_tools_controller::offload);
+        workers.get("/offload-or-shed", &worker_tools_controller::offload_or_shed);
+        workers.get("/fanout", &worker_tools_controller::fanout);
+    }
+
+private:
     ruvia::http_response stats(ruvia::buffered_context& c) {
         auto& state_value = c.worker_state<worker_stats>();
         ++state_value.served_;
@@ -108,18 +117,10 @@ public:
     }
 };
 
-void worker_tools_routes(ruvia::routes& r) {
-    auto workers = r.group("/workers");
-    workers.get("/stats", &worker_tools_controller::stats);
-    workers.get("/offload", &worker_tools_controller::offload);
-    workers.get("/offload-or-shed", &worker_tools_controller::offload_or_shed);
-    workers.get("/fanout", &worker_tools_controller::fanout);
-}
-
 int main() {
     try {
         ruvia::app()
-            .routes(worker_tools_routes)
+            .controller<worker_tools_controller>()
             .append_listener({.address_ = "0.0.0.0", .service_ = ruvia::http_service{.port_ = 8090}})
             .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             // Each worker builds its own worker_stats before serving; the factory

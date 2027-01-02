@@ -41,6 +41,14 @@ public:
 
 class notes_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        auto notes = r.group("/notes");
+        notes.get("/:id", &notes_controller::note);
+        notes.post("/", &notes_controller::create);
+        notes.put("/:id", &notes_controller::replace_note);
+    }
+
+private:
     ruvia::task<ruvia::http_response> note(ruvia::buffered_context& context) {
         const auto id = context.request().param("id").value_or("?");
         std::string body = "note ";
@@ -65,13 +73,6 @@ public:
     }
 };
 
-void notes_routes(ruvia::routes& r) {
-    auto notes = r.group("/notes");
-    notes.get("/:id", &notes_controller::note);
-    notes.post("/", &notes_controller::create);
-    notes.put("/:id", &notes_controller::replace_note);
-}
-
 ruvia::task<ruvia::http_response> notes_missing(ruvia::context&) {
     co_return ruvia::response::text("no such note", {.status_ = ruvia::http_status::not_found});
 }
@@ -85,7 +86,7 @@ ruvia::task<ruvia::http_response> not_found(ruvia::context&) {
 int main() {
     ruvia::test_app app;
     app.on_not_found(&not_found);
-    app.routes(notes_routes);
+    app.controller<notes_controller>();
     app.use<audit_middleware>().on_not_found_at({.prefix_ = "/notes", .handler_ = &notes_missing});
 
     bool passed = true;

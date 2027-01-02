@@ -71,6 +71,14 @@ task<void> write_stream_error(stream_context& c, const http_client_failure& err)
 
 class gateway_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        auto api = r.group("/api");
+        api.post("/forward", &gateway_controller::forward);
+        api.get("/forward-stream", &gateway_controller::forward_stream);
+        api.post("/duplex", &gateway_controller::duplex);
+    }
+
+private:
     task<http_response> forward(buffered_context& c) {
         const auto incoming = co_await c.body().read_bytes();
         request_headers headers;
@@ -128,13 +136,6 @@ public:
         }
     }
 };
-
-void gateway_routes(routes& r) {
-    auto api = r.group("/api");
-    api.post("/forward", &gateway_controller::forward);
-    api.get("/forward-stream", &gateway_controller::forward_stream);
-    api.post("/duplex", &gateway_controller::duplex);
-}
 
 task<void> follow_redirect(const http_executor& origin) {
     std::string target("/api/redirect");
@@ -248,7 +249,7 @@ int main(int argc, char** argv) {
             if (auto ca = env.path("RUVIA_TLS_CA")) {
                 upstream.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = std::move(*ca)};
             }
-            app.routes(gateway_routes)
+            app.controller<gateway_controller>()
                 .append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 8099}})
                 .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
                 .install(ruvia::use_http_client(std::move(upstream)))

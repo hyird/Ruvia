@@ -12,11 +12,12 @@ namespace startup_test {
 // WHOLE_ARCHIVE or special CMake macros.
 class connection_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.get("/connection", &connection_controller::connection);
+    }
+
+private:
     ruvia::task<ruvia::http_response> connection(ruvia::buffered_context& context);
 };
-
-inline void connection_routes(ruvia::routes& r) {
-    r.get("/connection", &connection_controller::connection);
-}
 
 }  // namespace startup_test

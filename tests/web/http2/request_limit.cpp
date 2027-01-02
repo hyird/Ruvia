@@ -111,14 +111,17 @@ ruvia::task<void> await_disconnect(auto& stream) {
 TEST(Ruvia, http2_upgrade_on_the_request_that_reaches_the_connection_limit_is_served) {
     ruvia::test::standalone_server_runner server(
         [](ruvia::router& router) {
-        router.routes([](ruvia::routes& r) {
-            r.connect("target.test:443", [](ruvia::upgraded_context&, ruvia::http_tunnel& t) -> ruvia::task<void> {
-                return await_disconnect(t);
-            });
-            r.websocket("/socket", [](ruvia::upgraded_context&, ruvia::websocket& ws) -> ruvia::task<void> {
-                return await_disconnect(ws);
-            });
-        });
+        struct socket_controller final {
+            static void routes(ruvia::routes& r) {
+                r.connect("target.test:443", [](ruvia::upgraded_context&, ruvia::http_tunnel& t) -> ruvia::task<void> {
+                    return await_disconnect(t);
+                });
+                r.websocket("/socket", [](ruvia::upgraded_context&, ruvia::websocket& ws) -> ruvia::task<void> {
+                    return await_disconnect(ws);
+                });
+            }
+        };
+        router.controller<socket_controller>();
     },
         {.server_ = {.connection_scan_interval_ = 5ms, .max_requests_per_connection_ = 1}});
     const auto endpoint = server.endpoint();

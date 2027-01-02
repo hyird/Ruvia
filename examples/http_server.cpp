@@ -88,6 +88,32 @@ task<http_response> api_error(context& c, http_error_view error) {
 
 class http_server_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        auto api = r.group("/api", request_trace_middleware{});
+        api.get("/hello", &http_server_controller::hello);
+        api.get("/users/:id", &http_server_controller::user);
+        api.get("/files/*", &http_server_controller::inputs);
+        api.post("/echo", &http_server_controller::echo, body_limit{1024});
+        api.get("/cookies", &http_server_controller::cookies);
+        api.get("/redirect", &http_server_controller::redirect);
+        api.get("/label", &http_server_controller::label);
+        api.get("/dispatch", &http_server_controller::dispatch);
+        api.get("/csrf", &http_server_controller::csrf);
+        api.post("/csrf", &http_server_controller::csrf);
+        api.all("/any", &http_server_controller::on_item);
+        api.on({http_known_method::put, http_known_method::delete_}, "/items/:id", &http_server_controller::on_item);
+        api.on({http_known_method::put, http_known_method::delete_}, "/legacy/:id", &http_server_controller::on_item);
+        api.post("/upload/raw", &http_server_controller::upload_raw, body_limit{1024 * 1024});
+        api.post("/upload/multipart", &http_server_controller::upload_multipart);
+        api.get("/stream/chunks", &http_server_controller::stream_chunks);
+        api.get("/stream/events", &http_server_controller::stream_events);
+        api.get("/features/info", &http_server_controller::features_info);
+        api.get("/features/asset", &http_server_controller::features_asset);
+        auto admin = api.group("/admin", admin_auth_middleware{});
+        admin.get("/status", &http_server_controller::admin_status);
+    }
+
+private:
     http_response hello(buffered_context&) {
         return response::text(static_text("hello from ruvia\n"));
     }
@@ -239,31 +265,6 @@ public:
     }
 };
 
-void http_server_routes(routes& r) {
-    auto api = r.group("/api", request_trace_middleware{});
-    api.get("/hello", &http_server_controller::hello);
-    api.get("/users/:id", &http_server_controller::user);
-    api.get("/files/*", &http_server_controller::inputs);
-    api.post("/echo", &http_server_controller::echo, body_limit{1024});
-    api.get("/cookies", &http_server_controller::cookies);
-    api.get("/redirect", &http_server_controller::redirect);
-    api.get("/label", &http_server_controller::label);
-    api.get("/dispatch", &http_server_controller::dispatch);
-    api.get("/csrf", &http_server_controller::csrf);
-    api.post("/csrf", &http_server_controller::csrf);
-    api.all("/any", &http_server_controller::on_item);
-    api.on({http_known_method::put, http_known_method::delete_}, "/items/:id", &http_server_controller::on_item);
-    api.on({http_known_method::put, http_known_method::delete_}, "/legacy/:id", &http_server_controller::on_item);
-    api.post("/upload/raw", &http_server_controller::upload_raw, body_limit{1024 * 1024});
-    api.post("/upload/multipart", &http_server_controller::upload_multipart);
-    api.get("/stream/chunks", &http_server_controller::stream_chunks);
-    api.get("/stream/events", &http_server_controller::stream_events);
-    api.get("/features/info", &http_server_controller::features_info);
-    api.get("/features/asset", &http_server_controller::features_asset);
-    auto admin = api.group("/admin", admin_auth_middleware{});
-    admin.get("/status", &http_server_controller::admin_status);
-}
-
 }  // namespace ruvia::examples::http_server_example
 
 int main() {
@@ -282,7 +283,7 @@ int main() {
 #endif
             listener.service_ = ruvia::mixed_http_service{.http_port_ = port, .https_ = std::move(https)};
         }
-        app.routes(http_server_routes)
+        app.controller<http_server_controller>()
             .append_listener(std::move(listener))
             .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             .set_server_config({.max_buffered_body_bytes_ = 16 * 1024 * 1024, .max_stream_body_bytes_ = std::nullopt, .compression_ = ruvia::compression_config{.min_bytes_ = 16}})

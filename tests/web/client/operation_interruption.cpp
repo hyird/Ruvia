@@ -15,12 +15,15 @@
 
 TEST(Ruvia, http_client_operations_end_one_wait_or_abort_their_stream_over_http1_and_http2) {
     ruvia::test::standalone_server_runner server([](ruvia::router& routes) {
-        ruvia::test::client_operations::register_routes(routes);
-        routes.routes([](ruvia::routes& r) {
-            r.connect("half-closed.test:443", [](ruvia::upgraded_context&, ruvia::http_tunnel& tunnel) -> ruvia::task<void> {
-                ruvia::http_client_test::check_client(co_await tunnel.finish());
-            });
-        });
+        routes.controller<ruvia::test::client_operations::operation_controller>();
+        struct route_controller final {
+            static void routes(ruvia::routes& r) {
+                r.connect("half-closed.test:443", [](ruvia::upgraded_context&, ruvia::http_tunnel& tunnel) -> ruvia::task<void> {
+                    ruvia::http_client_test::check_client(co_await tunnel.finish());
+                });
+            }
+        };
+        routes.controller<route_controller>();
     });
     const std::string url = ruvia::http_client_test::make_url(server.endpoint().port());
     std::vector<ruvia::http_client_versions> protocols({ruvia::http_client_versions{.http2_ = false}});

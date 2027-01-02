@@ -1387,6 +1387,15 @@ TEST(Ruvia, db_query_result_cache_sql_lexer_invalidates_affected_tables) {
 
 class borrowed_fallback_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        auto group = r.group("/borrowed-fallback");
+        group.get("/borrowed", &borrowed_fallback_controller::query_borrowed);
+        group.get("/default", &borrowed_fallback_controller::query_default);
+        group.get("/analytics", &borrowed_fallback_controller::query_analytics);
+        group.get("/missing", &borrowed_fallback_controller::query_missing);
+    }
+
+private:
     ruvia::task<ruvia::http_response> query_borrowed(ruvia::buffered_context& c) {
         co_return ruvia::response::text(first_cell_str(co_await ruvia::db(c, "borrowed").query("SELECT v FROM records")));
     }
@@ -1405,14 +1414,6 @@ public:
         }
     }
 };
-
-void borrowed_fallback_routes(ruvia::routes& r) {
-    auto group = r.group("/borrowed-fallback");
-    group.get("/borrowed", &borrowed_fallback_controller::query_borrowed);
-    group.get("/default", &borrowed_fallback_controller::query_default);
-    group.get("/analytics", &borrowed_fallback_controller::query_analytics);
-    group.get("/missing", &borrowed_fallback_controller::query_missing);
-}
 
 TEST(Ruvia, borrowed_client_overlay_falls_back_to_host_db_capability) {
     using namespace ruvia;
@@ -1433,7 +1434,7 @@ TEST(Ruvia, borrowed_client_overlay_falls_back_to_host_db_capability) {
     loop.submit(borrowed.connect()).take_value().take_value();
     {
         test_app app(loop);
-        app.install(use_db(c1)).install(use_db(db_registration_config{.alias_ = "analytics", .config_ = c2})).install(bind_client(borrowed, "borrowed")).routes(borrowed_fallback_routes);
+        app.install(use_db(c1)).install(use_db(db_registration_config{.alias_ = "analytics", .config_ = c2})).install(bind_client(borrowed, "borrowed")).controller<borrowed_fallback_controller>();
         for (const auto& [path, exp] : {std::pair{"/borrowed-fallback/borrowed", "borrowed-custom"}, std::pair{"/borrowed-fallback/default", "host-default"}, std::pair{"/borrowed-fallback/analytics", "host-named"}, std::pair{"/borrowed-fallback/missing", "not_configured"}}) {
             const auto resp = app.dispatch(test_request::get(path));
             EXPECT_EQ(resp.body(), exp) << path;

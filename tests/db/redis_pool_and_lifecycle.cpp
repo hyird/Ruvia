@@ -26,6 +26,7 @@
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
+#include "controller_fixture.h"
 #include "db/backend_peer_result.h"
 #include "db/handler_deadline.h"
 #include "db/redis_client_test_support.h"
@@ -216,6 +217,13 @@ static_assert(ruvia::redis_direct_unpackable<std::unordered_map<std::string, std
 
 class contract_redis_install_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        auto group = r.group("/contract-redis-install");
+        group.get("/default", &contract_redis_install_controller::check_default);
+        group.get("/borrowed", &contract_redis_install_controller::ping_borrowed);
+    }
+
+private:
     ruvia::task<ruvia::http_response> check_default(ruvia::buffered_context& c) {
         try {
             (void)ruvia::redis(c);
@@ -231,12 +239,6 @@ public:
         co_return ruvia::response::text(co_await ruvia::redis(c, "borrowed").ping("bound-pong"));
     }
 };
-
-void contract_redis_install_routes(ruvia::routes& r) {
-    auto group = r.group("/contract-redis-install");
-    group.get("/default", &contract_redis_install_controller::check_default);
-    group.get("/borrowed", &contract_redis_install_controller::ping_borrowed);
-}
 
 }  // namespace
 
@@ -336,23 +338,26 @@ TEST(Ruvia, redis_request_cancellation_preserved_with_user_token) {
             bool waiting = false;
             std::optional<bool> by_request;
             ruvia::router routes(worker);
-            routes.install(ruvia::bind_client(client)).routes([&, pipeline](ruvia::routes& r) {
-                r.add("GET", "/wait", [&, pipeline](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                    waiting = true;
-                    try {
-                        const auto rx = ruvia::redis(c).with_options({.stop_token_ = user.token()});
-                        if (pipeline) {
-                            (void)co_await rx.pipeline().ping().exec();
-                        } else {
-                            const std::array<std::string_view, 1> keys{"queue"};
-                            (void)co_await rx.blpop(keys, ruvia::redis_block_wait::indefinitely());
+            {
+                const ruvia::test::controller_fixture fixture([&, pipeline](ruvia::routes& r) {
+                    r.add("GET", "/wait", [&, pipeline](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+                        waiting = true;
+                        try {
+                            const auto rx = ruvia::redis(c).with_options({.stop_token_ = user.token()});
+                            if (pipeline) {
+                                (void)co_await rx.pipeline().ping().exec();
+                            } else {
+                                const std::array<std::string_view, 1> keys{"queue"};
+                                (void)co_await rx.blpop(keys, ruvia::redis_block_wait::indefinitely());
+                            }
+                        } catch (const ruvia::redis_error& err) {
+                            by_request = err.code() == ruvia::backend_error_code::cancelled && !user.stop_requested();
                         }
-                    } catch (const ruvia::redis_error& err) {
-                        by_request = err.code() == ruvia::backend_error_code::cancelled && !user.stop_requested();
-                    }
-                    co_return ruvia::response::text("done");
+                        co_return ruvia::response::text("done");
+                    });
                 });
-            });
+                routes.install(ruvia::bind_client(client)).controller<decltype(fixture)::controller>();
+            }
             routes.freeze();
             ruvia::http_server server(worker, {.request_stream_ = [&routes](ruvia::request_stream& s) {
                 return routes.dispatch(s);
@@ -659,7 +664,7 @@ TEST(Ruvia, redis_host_install_bind_and_error_contracts) {
         co_return;
     });
     ruvia::test_app cleared;
-    cleared.install(ruvia::use_redis({.host_ = "127.0.0.1", .port_ = 6379, .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}})).install(ruvia::clear_redis()).routes(contract_redis_install_routes);
+    cleared.install(ruvia::use_redis({.host_ = "127.0.0.1", .port_ = 6379, .tls_ = {.mode_ = ruvia::client_tls_mode::disabled}})).install(ruvia::clear_redis()).controller<contract_redis_install_controller>();
     const auto r0 = cleared.dispatch(ruvia::test_request::get("/contract-redis-install/default"));
     EXPECT_TRUE(r0.status() == ruvia::http_status::ok && r0.body() == "not_configured");
     scripted_redis_peer peer({"$10\r\nbound-pong\r\n"});
@@ -670,7 +675,7 @@ TEST(Ruvia, redis_host_install_bind_and_error_contracts) {
     loop.submit(client.connect()).take_value().take_value();
     {
         ruvia::test_app app(loop);
-        app.install(ruvia::bind_client(client, "borrowed")).routes(contract_redis_install_routes);
+        app.install(ruvia::bind_client(client, "borrowed")).controller<contract_redis_install_controller>();
         const auto r1 = app.dispatch(ruvia::test_request::get("/contract-redis-install/borrowed"));
         EXPECT_TRUE(r1.status() == ruvia::http_status::ok && r1.body() == "bound-pong");
     }

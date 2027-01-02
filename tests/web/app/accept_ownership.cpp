@@ -132,25 +132,28 @@ TEST(Ruvia, multi_listener_tcp_tls_preserves_connection_worker_and_joins_pending
             routes->use_worker_state<worker_state>([observed] {
                 return worker_state(observed);
             });
-            routes->routes([](ruvia::routes& r) {
-                r.post("/accept-owner", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                    auto& owner = c.worker_state<worker_state>();
-                    owner.check(c);
-                    const auto worker_id = c.worker().id();
-                    std::string body;
-                    auto& reader = c.body().stream();
-                    while (const auto chunk = co_await reader.read_text()) {
+            struct accept_owner_controller final {
+                static void routes(ruvia::routes& r) {
+                    r.post("/accept-owner", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+                        auto& owner = c.worker_state<worker_state>();
                         owner.check(c);
-                        body.append(*chunk);
-                    }
-                    owner.check(c);
-                    (void)co_await ruvia::sleep_for(c.worker(), 1ms, c.stop_token());
-                    owner.check(c);
-                    const auto id_text = std::to_string(worker_id);
-                    const std::array headers{ruvia::http_header_view{"X-Connection-Worker", id_text}};
-                    co_return ruvia::response::text(std::move(body), {.headers_ = headers});
-                });
-            });
+                        const auto worker_id = c.worker().id();
+                        std::string body;
+                        auto& reader = c.body().stream();
+                        while (const auto chunk = co_await reader.read_text()) {
+                            owner.check(c);
+                            body.append(*chunk);
+                        }
+                        owner.check(c);
+                        (void)co_await ruvia::sleep_for(c.worker(), 1ms, c.stop_token());
+                        owner.check(c);
+                        const auto id_text = std::to_string(worker_id);
+                        const std::array headers{ruvia::http_header_view{"X-Connection-Worker", id_text}};
+                        co_return ruvia::response::text(std::move(body), {.headers_ = headers});
+                    });
+                }
+            };
+            routes->controller<accept_owner_controller>();
             routes->freeze();
             return ruvia::http_server_callbacks{.request_stream_ = [r = std::move(routes)](ruvia::request_stream& s) {
                 return r->dispatch(s);

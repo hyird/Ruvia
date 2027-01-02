@@ -11,6 +11,15 @@ namespace ruvia::test::client_operations {
 
 class controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.get("/operation/stalled-body", &controller::stalled_body);
+        r.post("/operation/held-upload", &controller::held_upload);
+        r.post("/operation/echo-upload", &controller::echo_upload);
+        r.post("/operation/late-head", &controller::late_head);
+        r.connect("operation.test:443", &controller::echo_tunnel);
+    }
+
+private:
     ruvia::task<void> stalled_body(ruvia::stream_context& context) {
         return handle_stalled_body(context);
     }
@@ -27,13 +36,5 @@ public:
         return handle_echo_tunnel(context, tunnel);
     }
 };
-
-inline void app_routes(ruvia::routes& r) {
-    r.get("/operation/stalled-body", &controller::stalled_body);
-    r.post("/operation/held-upload", &controller::held_upload);
-    r.post("/operation/echo-upload", &controller::echo_upload);
-    r.post("/operation/late-head", &controller::late_head);
-    r.connect("operation.test:443", &controller::echo_tunnel);
-}
 
 }  // namespace ruvia::test::client_operations

@@ -316,6 +316,19 @@ struct lifetime_middleware final {
 
 class configured_by_type_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        auto g = r.group("/route-config");
+        g.get("/one", &configured_by_type_controller::one, typed_header_mw<2>{});
+        g.get("/two", &configured_by_type_controller::one, typed_header_mw<10, 1000>{});
+        g.get("/limited", &configured_by_type_controller::one, ruvia::rate_limit({.max_requests_ = 10, .window_ = std::chrono::minutes(1)}));
+        g.post("/small", &configured_by_type_controller::echo_body, ruvia::body_limit{16});
+        g.post("/small-decoded", &configured_by_type_controller::echo_body, ruvia::body_limit{64});
+        g.post("/default", &configured_by_type_controller::echo_body);
+        g.get("/answered", &configured_by_type_controller::one, response_middleware{});
+        g.post("/mixed", &configured_by_type_controller::mixed, typed_header_mw<2>{}, typed_header_mw<0>{}, ruvia::body_limit{32}, ruvia::rate_limit(ruvia::rate_limit_rule::per_second(10)));
+    }
+
+private:
     ruvia::task<ruvia::http_response> one(ruvia::buffered_context&) {
         co_return ruvia::response::text("one");
     }
@@ -327,32 +340,21 @@ public:
     }
 };
 
-void configured_by_type_routes(ruvia::routes& r) {
-    auto g = r.group("/route-config");
-    g.get("/one", &configured_by_type_controller::one, typed_header_mw<2>{});
-    g.get("/two", &configured_by_type_controller::one, typed_header_mw<10, 1000>{});
-    g.get("/limited", &configured_by_type_controller::one, ruvia::rate_limit({.max_requests_ = 10, .window_ = std::chrono::minutes(1)}));
-    g.post("/small", &configured_by_type_controller::echo_body, ruvia::body_limit{16});
-    g.post("/small-decoded", &configured_by_type_controller::echo_body, ruvia::body_limit{64});
-    g.post("/default", &configured_by_type_controller::echo_body);
-    g.get("/answered", &configured_by_type_controller::one, response_middleware{});
-    g.post("/mixed", &configured_by_type_controller::mixed, typed_header_mw<2>{}, typed_header_mw<0>{}, ruvia::body_limit{32}, ruvia::rate_limit(ruvia::rate_limit_rule::per_second(10)));
-}
-
 class stacked_rate_limit_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        auto g = r.group("/stacked-limit", ruvia::rate_limit({.max_requests_ = 4, .window_ = std::chrono::minutes(1)}));
+        g.get("/same", &stacked_rate_limit_controller::limited, ruvia::rate_limit({.max_requests_ = 4, .window_ = std::chrono::minutes(1)}));
+        g.get("/looser", &stacked_rate_limit_controller::limited, ruvia::rate_limit({.max_requests_ = 6, .window_ = std::chrono::minutes(1)}));
+        g.get("/fast", &stacked_rate_limit_controller::limited, ruvia::rate_limit({.max_requests_ = 1, .window_ = std::chrono::seconds(2)}));
+        g.get("/slow", &stacked_rate_limit_controller::limited, ruvia::rate_limit({.max_requests_ = 2, .window_ = std::chrono::seconds(5)}));
+    }
+
+private:
     ruvia::task<ruvia::http_response> limited(ruvia::buffered_context&) {
         co_return ruvia::response::text("limited");
     }
 };
-
-void stacked_rate_limit_routes(ruvia::routes& r) {
-    auto g = r.group("/stacked-limit", ruvia::rate_limit({.max_requests_ = 4, .window_ = std::chrono::minutes(1)}));
-    g.get("/same", &stacked_rate_limit_controller::limited, ruvia::rate_limit({.max_requests_ = 4, .window_ = std::chrono::minutes(1)}));
-    g.get("/looser", &stacked_rate_limit_controller::limited, ruvia::rate_limit({.max_requests_ = 6, .window_ = std::chrono::minutes(1)}));
-    g.get("/fast", &stacked_rate_limit_controller::limited, ruvia::rate_limit({.max_requests_ = 1, .window_ = std::chrono::seconds(2)}));
-    g.get("/slow", &stacked_rate_limit_controller::limited, ruvia::rate_limit({.max_requests_ = 2, .window_ = std::chrono::seconds(5)}));
-}
 
 template <typename mw>
 concept can_host_use = requires(ruvia::test_app& app) { app.use<mw>(); };
@@ -363,7 +365,7 @@ TEST(Ruvia, route_middleware_type_config_body_limits_and_short_circuit_response)
     static_assert(!ruvia::middleware<ruvia::body_limit> && ruvia::route_policy<ruvia::body_limit>);
     static_assert(!can_host_use<ruvia::body_limit> && !can_host_use_at<ruvia::body_limit>);
     ruvia::test_app app;
-    app.routes(configured_by_type_routes);
+    app.controller<configured_by_type_controller>();
 
     const auto one = app.dispatch(ruvia::test_request::get("/route-config/one")), two = app.dispatch(ruvia::test_request::get("/route-config/two")), mixed = app.dispatch(ruvia::test_request::post("/route-config/mixed").body("x")), answered = app.dispatch(ruvia::test_request::get("/route-config/answered"));
     EXPECT_TRUE(one.header("X-Config") == "two" && two.header("X-Config-Pair") == "ok" && mixed.status() == ruvia::http_status::ok && mixed.body() == "mixed" && mixed.header("X-Plain") == "on" && mixed.header("X-Config") == "two" && answered.status() == ruvia::http_status::accepted && answered.body() == "returned by middleware");
@@ -380,7 +382,7 @@ TEST(Ruvia, route_rate_limits_error_handler_stacking_and_middleware_lifetime) {
     using namespace std::chrono_literals;
     {
         ruvia::test_app app;
-        app.routes(configured_by_type_routes);
+        app.controller<configured_by_type_controller>();
         int calls = 0;
         app.on_error([&calls](ruvia::context&, ruvia::http_error_view err) -> ruvia::task<ruvia::http_response> {
             ++calls;
@@ -396,7 +398,7 @@ TEST(Ruvia, route_rate_limits_error_handler_stacking_and_middleware_lifetime) {
     }
     {
         ruvia::test_app app;
-        app.routes(stacked_rate_limit_routes);
+        app.controller<stacked_rate_limit_controller>();
         for (const auto target : {"/stacked-limit/same", "/stacked-limit/looser"}) {
             for (int i = 0; i < 4; ++i) {
                 EXPECT_EQ(app.dispatch(ruvia::test_request::get(target)).status(), ruvia::http_status::ok);
@@ -408,7 +410,7 @@ TEST(Ruvia, route_rate_limits_error_handler_stacking_and_middleware_lifetime) {
     {
         const std::chrono::steady_clock::time_point t0{1h};
         ruvia::test_app app;
-        app.routes(stacked_rate_limit_routes);
+        app.controller<stacked_rate_limit_controller>();
         const auto go = [&](std::string_view p, std::chrono::milliseconds dt) {
             return app.dispatch(ruvia::test_request::get(p).arrival(t0 + dt));
         };
@@ -422,13 +424,13 @@ TEST(Ruvia, route_rate_limits_error_handler_stacking_and_middleware_lifetime) {
     const auto obs = std::make_shared<middleware_lifetime_observation>();
     {
         ruvia::test_app app;
-        app.routes(configured_by_type_routes).use<lifetime_middleware>(obs, false).use<lifetime_middleware>(obs, true);
+        app.controller<configured_by_type_controller>().use<lifetime_middleware>(obs, false).use<lifetime_middleware>(obs, true);
         EXPECT_THROW((void)app.dispatch(ruvia::test_request::get("/route-config/one")), std::runtime_error);
         EXPECT_TRUE(obs->constructed_ == 1U && obs->destroyed_ == 1U && obs->live_ == 0U);
     }
     {
         ruvia::test_app app;
-        app.routes(configured_by_type_routes).use<lifetime_middleware>(obs, false).use_at<lifetime_middleware>({.prefix_ = "/route-config"}, obs, false);
+        app.controller<configured_by_type_controller>().use<lifetime_middleware>(obs, false).use_at<lifetime_middleware>({.prefix_ = "/route-config"}, obs, false);
         EXPECT_TRUE(obs.use_count() == 3L && app.dispatch(ruvia::test_request::get("/route-config/one")).status() == ruvia::http_status::ok && obs->live_ == 2U);
         const auto running_count = obs.use_count();
         EXPECT_THROW(app.use<lifetime_middleware>(obs, false), std::logic_error);

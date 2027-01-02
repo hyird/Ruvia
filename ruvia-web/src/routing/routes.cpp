@@ -304,7 +304,7 @@ void dispatch_configuration<host_type>::require_editable() {
 }
 
 template <typename host_type>
-host_type& dispatch_configuration<host_type>::apply_routes(route_configurator configure) {
+host_type& dispatch_configuration<host_type>::apply_routes(detail::route_configurator configure) {
     auto batch = [&] {
         if constexpr (std::same_as<host_type, test_app> || std::same_as<host_type, router>) {
             // Single-owner hosts also guard against reentrant dispatch/freeze.

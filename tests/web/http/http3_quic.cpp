@@ -244,8 +244,8 @@ ruvia::http_response make_route_response(ruvia::buffered_context& c) {
     return resp;
 }
 
-void register_resumption_routes(ruvia::router& router_val) {
-    router_val.routes([](ruvia::routes& routes) {
+struct resumption_controller final {
+    static void routes(ruvia::routes& routes) {
         routes.get("/resumption/safe", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
             co_return ruvia::response::text(c.transport().early_data() ? "early" : "one-rtt");
         });
@@ -306,8 +306,8 @@ void register_resumption_routes(ruvia::router& router_val) {
             (void)co_await c.body().read_text();
             co_return make_route_response(c);
         });
-    });
-}
+    }
+};
 
 // Isolated 4-worker http_server_group with 3 independently keyed H3 listeners. Zero ruvia::app().
 class h3_group_server final {
@@ -329,7 +329,7 @@ public:
         }
         group_.emplace(loops, [](const ruvia::worker_ref& w) -> ruvia::http_server_callbacks {
             auto r = std::make_shared<ruvia::router>(w);
-            register_resumption_routes(*r);
+            r->controller<resumption_controller>();
             r->freeze();
             return {.request_stream_ = [r = std::move(r)](ruvia::request_stream& s) {
                 return r->dispatch(s);
@@ -1130,18 +1130,21 @@ TEST(Ruvia, http3_websocket_reselects_tcp_without_replaying_or_disabling_alt_svc
     ruvia::test::tcp_port_reservation tcp(ports);
     const ruvia::https_service service{.port_ = tcp.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}}}};
     ruvia::test::standalone_server_runner origin([](ruvia::router& router_val) {
-        router_val.routes([](ruvia::routes& routes) {
-            routes.get("/learn", [](ruvia::buffered_context& ctx) -> ruvia::task<ruvia::http_response> {
-                co_return make_route_response(ctx);
-            });
-            routes.websocket("/socket", [](ruvia::upgraded_context& ctx, ruvia::websocket& ws) -> ruvia::task<void> {
-                EXPECT_FALSE(ctx.request().header("alt-used"));
-                EXPECT_EQ(ctx.request().header("x-client"), "edge");
-                EXPECT_EQ(ctx.request().query("room"), "1");
-                const std::string_view protocol = ctx.request().protocol_version() == ruvia::http_protocol_version::http2 ? "h2" : "http/1.1";
-                ruvia::http_client_test::check_client(co_await ws.text(protocol));
-            }, {.subprotocols_ = {"chat"}, .require_subprotocol_ = true});
-        });
+        struct learn_controller final {
+            static void routes(ruvia::routes& routes) {
+                routes.get("/learn", [](ruvia::buffered_context& ctx) -> ruvia::task<ruvia::http_response> {
+                    co_return make_route_response(ctx);
+                });
+                routes.websocket("/socket", [](ruvia::upgraded_context& ctx, ruvia::websocket& ws) -> ruvia::task<void> {
+                    EXPECT_FALSE(ctx.request().header("alt-used"));
+                    EXPECT_EQ(ctx.request().header("x-client"), "edge");
+                    EXPECT_EQ(ctx.request().query("room"), "1");
+                    const std::string_view protocol = ctx.request().protocol_version() == ruvia::http_protocol_version::http2 ? "h2" : "http/1.1";
+                    ruvia::http_client_test::check_client(co_await ws.text(protocol));
+                }, {.subprotocols_ = {"chat"}, .require_subprotocol_ = true});
+            }
+        };
+        router_val.controller<learn_controller>();
     }, {.listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .service_ = service}});
 
     const auto url = "https://localhost:" + std::to_string(tcp.endpoint().port());

@@ -27,6 +27,7 @@
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
+#include "controller_fixture.h"
 #include "file/response_file.h"
 #include "http_server_fixture.h"
 #include "ruvia/blocking_pool.h"
@@ -68,6 +69,15 @@ std::unique_ptr<ruvia::static_root_snapshot> static_files;
 
 class file_failure_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.get("/file-failure/hold-pool", &file_failure_controller::hold_pool);
+        r.get("/file-failure/file", &file_failure_controller::file);
+        r.get("/file-failure/static", &file_failure_controller::static_file);
+        r.get("/file-failure/changed", &file_failure_controller::changed);
+        r.get("/file-failure/slice", &file_failure_controller::slice);
+    }
+
+private:
     ruvia::task<ruvia::http_response> hold_pool(ruvia::buffered_context& c) {
         auto held = co_await c.run_blocking([] {
             pool_held.store(true);
@@ -100,14 +110,6 @@ public:
     }
 };
 
-void file_failure_routes(ruvia::routes& r) {
-    r.get("/file-failure/hold-pool", &file_failure_controller::hold_pool);
-    r.get("/file-failure/file", &file_failure_controller::file);
-    r.get("/file-failure/static", &file_failure_controller::static_file);
-    r.get("/file-failure/changed", &file_failure_controller::changed);
-    r.get("/file-failure/slice", &file_failure_controller::slice);
-}
-
 void record_failure(const ruvia::connection_failure_record& rec) noexcept {
     reported_failures.fetch_add(1);
     try {
@@ -138,7 +140,7 @@ std::optional<std::string> get_to_close(const asio::ip::tcp::endpoint& ep, std::
 
 TEST(Ruvia, testing_facade_preserves_file_read_failure_after_framing) {
     ruvia::test_app app;
-    app.routes(file_failure_routes);
+    app.controller<file_failure_controller>();
     try {
         (void)app.dispatch(ruvia::test_request::get("/file-failure/changed"));
         FAIL() << "file changed after framing";
@@ -158,7 +160,7 @@ TEST(Ruvia, file_failures_before_the_head_get_an_error_response_and_stalled_open
     {
         ruvia::test::standalone_server_runner srv(
             [](ruvia::router& r) {
-            r.routes(file_failure_routes);
+            r.controller<file_failure_controller>();
         },
             {.server_ = {.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout}, .workers_ = {.worker_count_ = 1, .blocking_pool_ = ruvia::blocking_pool_options{.thread_count_ = 1, .queue_capacity_ = 4}}, .callbacks_ = {.connection_failure_ = &record_failure}});
         const auto ep = srv.endpoint();
@@ -213,7 +215,7 @@ TEST(Ruvia, file_failures_before_the_head_get_an_error_response_and_stalled_open
     {
         ruvia::test::standalone_server_runner srv(
             [](ruvia::router& r) {
-            r.routes(file_failure_routes);
+            r.controller<file_failure_controller>();
         },
             {.server_ = {.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout}, .workers_ = {.worker_count_ = 1, .blocking_pool_ = nullptr}, .callbacks_ = {.connection_failure_ = &record_failure}});
         for (const auto* target : {"/file-failure/file", "/file-failure/static"}) {
@@ -240,15 +242,18 @@ TEST(Ruvia, http1_static_and_streamed_file_ranges_keep_the_framed_offset_and_len
     const ruvia::static_root_snapshot root(dir.path(), {.resident_max_bytes_ = std::nullopt});
     ruvia::response_send_progress progress;
     ruvia::test::standalone_server_runner server([&root, &path, &progress](ruvia::router& router) {
-        router.routes([&root, &path, &progress](ruvia::routes& r) {
-            r.get("/static", [&root](ruvia::buffered_context& c) {
-                return c.response().static_file(root, {.relative_path_ = "asset.txt"});
+        {
+            const ruvia::test::controller_fixture fixture([&root, &path, &progress](ruvia::routes& r) {
+                r.get("/static", [&root](ruvia::buffered_context& c) {
+                    return c.response().static_file(root, {.relative_path_ = "asset.txt"});
+                });
+                r.get("/stream", [&path, &progress](ruvia::stream_context& c) -> ruvia::task<void> {
+                    (void)co_await c.response().send_file({.path_ = path});
+                    progress = c.response().send_progress();
+                });
             });
-            r.get("/stream", [&path, &progress](ruvia::stream_context& c) -> ruvia::task<void> {
-                (void)co_await c.response().send_file({.path_ = path});
-                progress = c.response().send_progress();
-            });
-        });
+            router.controller<decltype(fixture)::controller>();
+        }
     });
     asio::io_context io;
     const auto range = "bytes=" + std::to_string(slice_offset) + "-" + std::to_string(slice_offset + slice_length - 1);
@@ -278,17 +283,20 @@ TEST(Ruvia, http1_send_file_timeout_includes_socket_backpressure) {
     // A scan round alone would arrive too late to wake this wait.
     ruvia::test::standalone_server_runner server(
         [&path, &reason, &failed, &returned](ruvia::router& router) {
-        router.routes([&path, &reason, &failed, &returned](ruvia::routes& r) {
-            r.get("/large", [&path, &reason, &failed, &returned](ruvia::stream_context& c) -> ruvia::task<void> {
-                try {
-                    (void)co_await c.response().send_file({.path_ = path});
-                } catch (const std::system_error& error) {
-                    reason = error.code();
-                    failed = c.response().send_progress();
-                }
-                returned.release();
+        {
+            const ruvia::test::controller_fixture fixture([&path, &reason, &failed, &returned](ruvia::routes& r) {
+                r.get("/large", [&path, &reason, &failed, &returned](ruvia::stream_context& c) -> ruvia::task<void> {
+                    try {
+                        (void)co_await c.response().send_file({.path_ = path});
+                    } catch (const std::system_error& error) {
+                        reason = error.code();
+                        failed = c.response().send_progress();
+                    }
+                    returned.release();
+                });
             });
-        });
+            router.controller<decltype(fixture)::controller>();
+        }
     },
         {.server_ = {.connection_scan_interval_ = 5s, .write_timeout_ = write_timeout},
             .callbacks_ = {.access_ = [&logged](const ruvia::access_log_record& record) noexcept {
@@ -397,11 +405,14 @@ TEST(Ruvia, http1_native_file_write_bounds_the_queue_and_preserves_accepted_byte
         native_write_probe probe{.scenario_ = scenario, .fd_ = ::fileno(input.get())};
         ruvia::test::standalone_server_runner server(
             [&probe](ruvia::router& router) {
-            router.routes([&probe](ruvia::routes& r) {
-                r.post("/pending", [&probe](ruvia::stream_context& c) {
-                    return probe.run(c);
+            {
+                const ruvia::test::controller_fixture fixture([&probe](ruvia::routes& r) {
+                    r.post("/pending", [&probe](ruvia::stream_context& c) {
+                        return probe.run(c);
+                    });
                 });
-            });
+                router.controller<decltype(fixture)::controller>();
+            }
         },
             {.server_ = {
                  .connection_scan_interval_ = 5ms,

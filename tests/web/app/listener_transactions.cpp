@@ -13,6 +13,7 @@
 #include <sys/socket.h>
 #endif
 
+#include "controller_fixture.h"
 #include "request_stream_fixture.h"
 #include "ruvia/routes.h"
 #include "ruvia/server_connection.h"
@@ -38,6 +39,11 @@ std::binary_semaphore started{0};
 
 class transaction_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.get("/ready", &transaction_controller::ready);
+        r.get("/limited", &transaction_controller::ready, ruvia::rate_limit({.max_requests_ = 1, .window_ = std::chrono::milliseconds(600000)}));
+    }
+
     transaction_controller() {
         if (ctl_worker().is_current()) {
             throw std::logic_error("route preparation blocked the caller worker");
@@ -47,11 +53,6 @@ public:
         co_return ruvia::response::text("ready");
     }
 };
-
-void transaction_routes(ruvia::routes& r) {
-    r.get("/ready", &transaction_controller::ready);
-    r.get("/limited", &transaction_controller::ready, ruvia::rate_limit({.max_requests_ = 1, .window_ = std::chrono::milliseconds(600000)}));
-}
 
 ruvia::task<void> serve_connection(ruvia::server_connection& conn) {
     (void)co_await conn.read();
@@ -111,7 +112,7 @@ ruvia::native_socket inherited_socket(asio::io_context& io, const asio::ip::tcp:
 }
 
 void arm_raw(ruvia::application& app, std::size_t workers, std::initializer_list<ruvia::listen_config> ls, ruvia::http_server_callbacks cb = {.connection_ = &serve_connection}) {
-    app.clear_routes().routes(transaction_routes).set_workers({.worker_count_ = workers}).set_listeners(ls).clear_rate_limit().set_callbacks(std::move(cb)).clear_start_hooks().add_start_hook([] {
+    app.clear_routes().controller<transaction_controller>().set_workers({.worker_count_ = workers}).set_listeners(ls).clear_rate_limit().set_callbacks(std::move(cb)).clear_start_hooks().add_start_hook([] {
         started.release();
     });
 }
@@ -200,9 +201,12 @@ TEST(Ruvia, first_routed_listener_retires_partial_and_cancelled_bindings_before_
     const auto state = std::make_shared<binding_observation>();
     auto& app = ruvia::app();
     arm_raw(app, 2, {{.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = raw.endpoint().port()}}});
-    app.set_static_root(root).clear_routes().routes([&state](ruvia::routes& r) {
-        r.get("/ready", &transaction_controller::ready, fallible_binding(state));
-    });
+    {
+        const ruvia::test::controller_fixture fixture([&state](ruvia::routes& r) {
+            r.get("/ready", &transaction_controller::ready, fallible_binding(state));
+        });
+        app.set_static_root(root).clear_routes().controller<decltype(fixture)::controller>();
+    }
     const ruvia::listen_config added{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = routed.endpoint().port()}};
     {
         running_app run(app);

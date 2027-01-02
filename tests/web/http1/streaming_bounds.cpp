@@ -182,26 +182,29 @@ auto since(std::chrono::steady_clock::time_point t0) {
 TEST(Ruvia, tunnel_and_websocket_idle_completion_timeouts_and_reassembly_budget) {
     decltype(auto) io = ruvia::test::new_test_io_context();
     ruvia::test::standalone_server_runner server([](ruvia::router& router) {
-        router.routes([](ruvia::routes& r) {
-            const auto idle_tun = ruvia::http_tunnel_route_config{.idle_timeout_ = idle_timeout};
-            r.connect("idle-tunnel.test:443", &streaming_bounds_routes::echo_tunnel, idle_tun);
-            r.connect("empty-tunnel.test:443", [](ruvia::upgraded_context& c, ruvia::http_tunnel& tunnel) -> ruvia::task<void> {
-                for (int i = 0; i < 20; ++i) {
-                    if (const auto result = co_await tunnel.write(""); !result) {
-                        EXPECT_TRUE(tunnel.aborted() && result.error() == std::errc::operation_canceled);
-                        co_return;
+        struct idle_ws_controller final {
+            static void routes(ruvia::routes& r) {
+                const auto idle_tun = ruvia::http_tunnel_route_config{.idle_timeout_ = idle_timeout};
+                r.connect("idle-tunnel.test:443", &streaming_bounds_routes::echo_tunnel, idle_tun);
+                r.connect("empty-tunnel.test:443", [](ruvia::upgraded_context& c, ruvia::http_tunnel& tunnel) -> ruvia::task<void> {
+                    for (int i = 0; i < 20; ++i) {
+                        if (const auto result = co_await tunnel.write(""); !result) {
+                            EXPECT_TRUE(tunnel.aborted() && result.error() == std::errc::operation_canceled);
+                            co_return;
+                        }
+                        (void)co_await ruvia::sleep_for(c.worker(), 50ms);
                     }
-                    (void)co_await ruvia::sleep_for(c.worker(), 50ms);
-                }
-                ADD_FAILURE() << "Empty writes kept the idle tunnel alive";
-                tunnel.abort();
-            }, idle_tun);
-            const auto idle_ws = ruvia::websocket_route_config{.lifecycle_ = {.idle_timeout_ = idle_timeout}};
-            r.websocket("/idle-ws", &streaming_bounds_routes::echo_ws, idle_ws);
-            const auto slow_ws = ruvia::websocket_route_config{.lifecycle_ = {.heartbeat_ = {.ping_interval_ = 50ms, .pong_timeout_ = 2s}, .message_completion_timeout_ = msg_timeout}};
-            r.websocket("/slow-msg", &streaming_bounds_routes::echo_ws, slow_ws);
-            r.websocket("/budget-ws", &streaming_bounds_routes::echo_ws);
-        });
+                    ADD_FAILURE() << "Empty writes kept the idle tunnel alive";
+                    tunnel.abort();
+                }, idle_tun);
+                const auto idle_ws = ruvia::websocket_route_config{.lifecycle_ = {.idle_timeout_ = idle_timeout}};
+                r.websocket("/idle-ws", &streaming_bounds_routes::echo_ws, idle_ws);
+                const auto slow_ws = ruvia::websocket_route_config{.lifecycle_ = {.heartbeat_ = {.ping_interval_ = 50ms, .pong_timeout_ = 2s}, .message_completion_timeout_ = msg_timeout}};
+                r.websocket("/slow-msg", &streaming_bounds_routes::echo_ws, slow_ws);
+                r.websocket("/budget-ws", &streaming_bounds_routes::echo_ws);
+            }
+        };
+        router.controller<idle_ws_controller>();
     }, {.server_ = {.connection_scan_interval_ = 10ms, .max_inbound_buffer_bytes_per_worker_ = 4 * conn_budget, .max_inbound_buffer_bytes_per_connection_ = conn_budget}});
 
     {

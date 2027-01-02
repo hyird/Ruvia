@@ -87,6 +87,13 @@ public:
 
 class auth_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        auto auth = r.group("/auth");
+        auth.post("/token", &auth_controller::token);
+        auth.get("/me", &auth_controller::me, jwt_auth_middleware{});
+    }
+
+private:
     ruvia::http_response token(ruvia::buffered_context& c) {
         auto options = sign_options();
         options.subject_ = c.request().query("sub").value_or("example-user");
@@ -105,17 +112,11 @@ public:
     }
 };
 
-void auth_routes(ruvia::routes& r) {
-    auto auth = r.group("/auth");
-    auth.post("/token", &auth_controller::token);
-    auth.get("/me", &auth_controller::me, jwt_auth_middleware{});
-}
-
 int main() {
     try {
         (void)example::signing_key();
         ruvia::app()
-            .routes(auth_routes)
+            .controller<auth_controller>()
             .append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = 8085}})
             .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             .run();

@@ -224,6 +224,22 @@ const auto stream_lane_observed = std::make_shared<stream_lane_observation>();
 
 class stream_lane_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.get("/server-lazy-stream-output", &stream_lane_controller::output);
+        r.get("/server-endless-stream", &stream_lane_controller::endless);
+        r.get("/server-upstream-timeout-stream", &stream_lane_controller::upstream_timeout);
+        r.get("/server-stream-then-read-body", &stream_lane_controller::stream_then_read_body);
+        r.get("/server-uaf-head-stream", &stream_lane_controller::uaf_head_stream);
+        r.post("/server-stream-early-respond", &stream_lane_controller::never_stream, stream_early_respond_middleware{});
+        r.get("/server-stream-plain", &stream_lane_controller::plain);
+        r.get("/server-stream-length/:mode", &stream_lane_controller::length_stream);
+        r.get("/server-stream-head-atomic", &stream_lane_controller::atomic_head);
+        r.get("/server-stream-head-typed", &stream_lane_controller::typed_head);
+        r.get("/server-stream-head-sse", &stream_lane_controller::sse_head);
+        r.get("/server-stream-trailer-budget", &stream_lane_controller::trailer_budget);
+    }
+
+private:
     ruvia::task<void> output(ruvia::stream_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<stream_lane_observation>>();
         auto head = c.response().stream_text();
@@ -416,25 +432,10 @@ public:
     }
 };
 
-void stream_lane_routes(ruvia::routes& r) {
-    r.get("/server-lazy-stream-output", &stream_lane_controller::output);
-    r.get("/server-endless-stream", &stream_lane_controller::endless);
-    r.get("/server-upstream-timeout-stream", &stream_lane_controller::upstream_timeout);
-    r.get("/server-stream-then-read-body", &stream_lane_controller::stream_then_read_body);
-    r.get("/server-uaf-head-stream", &stream_lane_controller::uaf_head_stream);
-    r.post("/server-stream-early-respond", &stream_lane_controller::never_stream, stream_early_respond_middleware{});
-    r.get("/server-stream-plain", &stream_lane_controller::plain);
-    r.get("/server-stream-length/:mode", &stream_lane_controller::length_stream);
-    r.get("/server-stream-head-atomic", &stream_lane_controller::atomic_head);
-    r.get("/server-stream-head-typed", &stream_lane_controller::typed_head);
-    r.get("/server-stream-head-sse", &stream_lane_controller::sse_head);
-    r.get("/server-stream-trailer-budget", &stream_lane_controller::trailer_budget);
-}
-
 [[maybe_unused]] const bool stream_lane_registered = [] {
     ruvia::app().use_worker_state<std::shared_ptr<stream_lane_observation>>([] {
         return stream_lane_observed;
-    }).routes(stream_lane_routes);
+    }).controller<stream_lane_controller>();
     return true;
 }();
 
@@ -648,6 +649,14 @@ void open_indexed_root() {
 
 class file_transfer_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.get("/file-transfer/f/:name", &file_transfer_controller::direct_file);
+        r.get("/file-transfer/i/:name", &file_transfer_controller::indexed_file);
+        r.get("/file-transfer/text", &file_transfer_controller::text);
+        r.get("/file-transfer/held/:name", &file_transfer_controller::held);
+    }
+
+private:
     ruvia::task<ruvia::http_response> direct_file(ruvia::buffered_context& c) {
         const auto p = transfer_dir() / std::string(c.request().param("name").value_or(""));
         co_return co_await c.response().file({.path_ = p});
@@ -669,15 +678,8 @@ public:
     }
 };
 
-void file_transfer_routes(ruvia::routes& r) {
-    r.get("/file-transfer/f/:name", &file_transfer_controller::direct_file);
-    r.get("/file-transfer/i/:name", &file_transfer_controller::indexed_file);
-    r.get("/file-transfer/text", &file_transfer_controller::text);
-    r.get("/file-transfer/held/:name", &file_transfer_controller::held);
-}
-
 [[maybe_unused]] const bool file_transfer_registered = [] {
-    ruvia::app().routes(file_transfer_routes);
+    ruvia::app().controller<file_transfer_controller>();
     return true;
 }();
 
@@ -886,6 +888,22 @@ const auto body_lane_observed = std::make_shared<body_lane_observation>();
 
 class body_lane_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.post("/server-lazy-body-read", &body_lane_controller::read);
+        r.post("/server-lazy-multipart-read", &body_lane_controller::read_multipart);
+        r.post("/server-multipart-reader", &body_lane_controller::read_multipart_reader);
+        r.post("/server-multipart-interrupted", &body_lane_controller::read_interrupted_multipart);
+        r.post("/server-buffered-interrupted", &body_lane_controller::read_interrupted_buffered);
+        r.post("/server-truncated-body-reread", &body_lane_controller::reread_truncated);
+        r.post("/server-small-chunk-body", &body_lane_controller::read_small_chunks);
+        r.get("/server-small-chunk-next", &body_lane_controller::small_chunk_next);
+        r.post("/server-pipelined-echo", &body_lane_controller::pipelined_echo);
+        r.post("/server-bounded-chunked-body", &body_lane_controller::pipelined_echo, ruvia::body_limit{16});
+        r.post("/server-buffered-body/:operation", &body_lane_controller::consume_buffered);
+        r.post("/server-buffered-body-failure/:operation", &body_lane_controller::fail_buffered);
+    }
+
+private:
     ruvia::task<ruvia::http_response> read_multipart_reader(ruvia::buffered_context& c) {
         auto& obs = *c.worker_state<std::shared_ptr<body_lane_observation>>();
         auto reader = c.body().multipart_stream();
@@ -1040,25 +1058,10 @@ public:
     }
 };
 
-void body_lane_routes(ruvia::routes& r) {
-    r.post("/server-lazy-body-read", &body_lane_controller::read);
-    r.post("/server-lazy-multipart-read", &body_lane_controller::read_multipart);
-    r.post("/server-multipart-reader", &body_lane_controller::read_multipart_reader);
-    r.post("/server-multipart-interrupted", &body_lane_controller::read_interrupted_multipart);
-    r.post("/server-buffered-interrupted", &body_lane_controller::read_interrupted_buffered);
-    r.post("/server-truncated-body-reread", &body_lane_controller::reread_truncated);
-    r.post("/server-small-chunk-body", &body_lane_controller::read_small_chunks);
-    r.get("/server-small-chunk-next", &body_lane_controller::small_chunk_next);
-    r.post("/server-pipelined-echo", &body_lane_controller::pipelined_echo);
-    r.post("/server-bounded-chunked-body", &body_lane_controller::pipelined_echo, ruvia::body_limit{16});
-    r.post("/server-buffered-body/:operation", &body_lane_controller::consume_buffered);
-    r.post("/server-buffered-body-failure/:operation", &body_lane_controller::fail_buffered);
-}
-
 [[maybe_unused]] const bool body_lane_registered = [] {
     ruvia::app().use_worker_state<std::shared_ptr<body_lane_observation>>([] {
         return body_lane_observed;
-    }).routes(body_lane_routes);
+    }).controller<body_lane_controller>();
     return true;
 }();
 

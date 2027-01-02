@@ -41,6 +41,16 @@ struct retained_results final {
 
 class udp_tunnel_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.connect_protocol("connect-udp", "/.well-known/masque/udp/target.test/53/", &udp_tunnel_controller::echo);
+        r.connect_protocol("connect-udp", "/.well-known/masque/udp/retained-capsule.test/53/", &udp_tunnel_controller::retain_capsule);
+        r.connect_protocol("connect-udp", "/.well-known/masque/udp/retained-datagram.test/53/", &udp_tunnel_controller::retain_datagram);
+        r.get("/udp-tunnel-retained", &udp_tunnel_controller::take_retained);
+        r.connect_protocol("Connect-UDP", "/udp-tunnel/:host/:port", &udp_tunnel_controller::dynamic);
+        r.get("/udp-tunnel-sibling", &udp_tunnel_controller::sibling);
+    }
+
+private:
     ruvia::task<void> retain_capsule(ruvia::upgraded_context& c, ruvia::http_tunnel& t) {
         auto& ret = c.worker_state<retained_results>();
         {
@@ -175,15 +185,6 @@ public:
     }
 };
 
-void udp_tunnel_routes(ruvia::routes& r) {
-    r.connect_protocol("connect-udp", "/.well-known/masque/udp/target.test/53/", &udp_tunnel_controller::echo);
-    r.connect_protocol("connect-udp", "/.well-known/masque/udp/retained-capsule.test/53/", &udp_tunnel_controller::retain_capsule);
-    r.connect_protocol("connect-udp", "/.well-known/masque/udp/retained-datagram.test/53/", &udp_tunnel_controller::retain_datagram);
-    r.get("/udp-tunnel-retained", &udp_tunnel_controller::take_retained);
-    r.connect_protocol("Connect-UDP", "/udp-tunnel/:host/:port", &udp_tunnel_controller::dynamic);
-    r.get("/udp-tunnel-sibling", &udp_tunnel_controller::sibling);
-}
-
 struct upgraded_conn final {
     asio::ip::tcp::socket sock_;
     std::string head_{}, in_{};
@@ -267,7 +268,7 @@ TEST(Ruvia, http1_udp_tunnel_capsules_upgrade_rules_and_retained_lifetime) {
         router.use_worker_state<retained_results>([] {
             return retained_results{};
         });
-        router.routes(udp_tunnel_routes);
+        router.controller<udp_tunnel_controller>();
     });
     // 1. Echo, lane exclusivity, bound rejection, sibling HTTP request.
     {

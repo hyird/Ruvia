@@ -95,15 +95,18 @@ TEST(Ruvia, connection_listeners_serve_byte_streams_beside_routes) {
         2,
         [&mutex, &views](const ruvia::worker_ref& worker) {
         auto r = std::make_shared<ruvia::router>(worker);
-        r->routes([](ruvia::routes& rt) {
-            rt.get("/ping", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
-                co_return ruvia::response::text("pong");
-            });
-            rt.get("/tls", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                const auto* t = c.transport().connection().tls();
-                co_return ruvia::response::text(t == nullptr ? std::string("plain") : std::string(t->alpn()) + "|" + std::string(t->server_name()));
-            });
-        });
+        struct ping_controller final {
+            static void routes(ruvia::routes& rt) {
+                rt.get("/ping", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
+                    co_return ruvia::response::text("pong");
+                });
+                rt.get("/tls", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+                    const auto* t = c.transport().connection().tls();
+                    co_return ruvia::response::text(t == nullptr ? std::string("plain") : std::string(t->alpn()) + "|" + std::string(t->server_name()));
+                });
+            }
+        };
+        r->controller<ping_controller>();
         r->freeze();
         return ruvia::http_server_callbacks{
             .request_stream_ = [r = std::move(r)](ruvia::request_stream& s) {

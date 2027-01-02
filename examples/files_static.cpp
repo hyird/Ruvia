@@ -41,6 +41,13 @@ const std::filesystem::path& download_path() {
 
 class files_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        auto files = r.group("/files");
+        files.get("/download", &files_controller::download);
+        files.get("/assets/*", &files_controller::asset);
+    }
+
+private:
     // Unlike file(), send_file() returns only after the transport write.
     // The result counts response content, not bytes acknowledged by the peer.
     ruvia::task<void> download(ruvia::stream_context& stream) {
@@ -53,12 +60,6 @@ public:
         return c.response().static_file(*c.worker_state<asset_snapshot>(), {.relative_path_ = c.request().param("*").value_or("index.html")});
     }
 };
-
-void files_routes(ruvia::routes& r) {
-    auto files = r.group("/files");
-    files.get("/download", &files_controller::download);
-    files.get("/assets/*", &files_controller::asset);
-}
 
 int main() {
     try {
@@ -96,7 +97,7 @@ int main() {
             return assets;
         });
         ruvia::app()
-            .routes(files_routes)
+            .controller<files_controller>()
             .append_listener({.address_ = "0.0.0.0", .service_ = ruvia::http_service{.port_ = 8083}})
             .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             .set_server_config({.compression_ = ruvia::compression_config{}})

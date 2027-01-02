@@ -114,6 +114,15 @@ void print_offline_sql() {
 
 class database_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        auto group = r.group("/db");
+        group.get("/users/:id", &database_controller::find_user);
+        group.get("/users", &database_controller::stream_users);
+        group.post("/users", &database_controller::create_user);
+        group.post("/transfer", &database_controller::transfer);
+    }
+
+private:
     task<http_response> find_user(buffered_context& c) {
         const auto sql = db(c);
         auto result = co_await sql.query(sql.driver() == db_driver::postgresql ? "SELECT id, name FROM users WHERE id = $1" : "SELECT id, name FROM users WHERE id = ?", c.request().param("id").value_or(""));
@@ -170,14 +179,6 @@ public:
         co_return response::text("transfer committed\n");
     }
 };
-
-void database_routes(routes& r) {
-    auto group = r.group("/db");
-    group.get("/users/:id", &database_controller::find_user);
-    group.get("/users", &database_controller::stream_users);
-    group.post("/users", &database_controller::create_user);
-    group.post("/transfer", &database_controller::transfer);
-}
 
 struct loop_backends final {
     loop_backends(worker_ref owner, const db_config& sql
@@ -312,7 +313,7 @@ int main(int argc, char** argv) {
             }
         }
         app.install(ruvia::use_db(config))
-            .routes(database_routes)
+            .controller<database_controller>()
             .append_listener({.address_ = "0.0.0.0", .service_ = ruvia::http_service{.port_ = 8086}})
             .set_workers({.worker_count_ = 2, .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             .run();

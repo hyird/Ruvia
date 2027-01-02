@@ -20,7 +20,7 @@
 - **宿主、路由装配与声明式模型**
   - `application`（`ruvia::app()`）为唯一进程单例，除此外禁非 `const` 全局或跨 TU 可变静态状态。
   - 独立宿主（`http_server`/`http_server_group`/`test_app`/`router`）与 `application` 经 CRTP（`dispatch_configuration`）共用配置，共享 `compiled_route_plan` 与 `capability_host` 能力挂载。
-  - **路由显式装配**：全宿主经 `host.routes(fn)` 与 `ruvia::routes` / `route_group` 共用唯一主链。业务模块的控制器只公开 `static void routes(ruvia::routes&)`，在其中绑定私有处理函数；宿主通过 `.routes(模块::controller::routes)` 组合模块，不另设路由入口或 `routes.cpp`。控制器为普通 `final` 可默认构造类（不继承框架基类、不用路由宏、无 `main()` 前静态注册副作用、普通静态库链接即可），框架按 `(host, worker, Controller)` 唯一实例化。
+  - **路由显式装配**：全宿主只通过 `host.controller<T>()` 装配路由，控制器内部用 `ruvia::routes` / `route_group` 声明路由。业务模块的控制器只公开 `static void routes(ruvia::routes&)`，在其中绑定私有处理函数；宿主通过 `.controller<模块::controller>()` 组合模块，不另设路由入口或 `routes.cpp`。控制器为普通 `final` 可默认构造类（不继承框架基类、不用路由宏、无 `main()` 前静态注册副作用、普通静态库链接即可），框架按 `(host, worker, Controller)` 唯一实例化。
   - 模型、SQL 实体/投影与 Redis 实体统一经 `RUVIA_MODEL` 声明（叠加 `RUVIA_DB_TABLE`/`RUVIA_REDIS_PREFIX`/`RUVIA_REDIS_INDEX` 及列/关系选项），枚举经 `RUVIA_ENUM` 声明，禁废模型声明宏或平行实体体系。
 - **三阶段前移**
   - 编译期：静态校验与 Schema/SQL 生成。

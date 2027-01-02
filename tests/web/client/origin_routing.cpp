@@ -633,11 +633,14 @@ TEST(Ruvia, http3_direct_dial_excludes_admission_timeout_from_quic_handshake) {
     ruvia::test::udp_port_reservation udp(ports);
     const ruvia::https_service service{.port_ = tcp.endpoint().port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = identity.private_key_file()}}}}}, .transport_ = ruvia::http3_service{.port_ = udp.endpoint().port()}};
     ruvia::test::standalone_server_runner server([](ruvia::router& router) {
-        router.routes([](ruvia::routes& r) {
-            r.get("/direct", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
-                co_return ruvia::response::text("direct");
-            });
-        });
+        struct direct_controller final {
+            static void routes(ruvia::routes& r) {
+                r.get("/direct", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
+                    co_return ruvia::response::text("direct");
+                });
+            }
+        };
+        router.controller<direct_controller>();
     }, {.workers_ = {.worker_count_ = 1, .blocking_pool_ = &prep}, .listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .service_ = service}});
     const auto url = make_url(udp.endpoint().port(), true);
     ruvia::test::run_on_loop([&udp, &url](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {

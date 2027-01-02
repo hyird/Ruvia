@@ -60,31 +60,34 @@ ruvia::task<void> run_router_lending(asio::io_context& io, ruvia::worker_ref loo
         EXPECT_THROW(routes.install(ruvia::bind_client(client, "default")), std::invalid_argument);
         EXPECT_THROW(routes.bind_worker_state(visits), std::invalid_argument);
         routes.use(ruvia::session_middleware(ruvia::redis_session_store_resolver(), ruvia::session_config{.cookie_name_ = "sid"}));
-        routes.routes([](ruvia::routes& r) {
-            r.add("GET", "/set", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                ++c.worker_state<visit_counter>().visits_;
-                ruvia::session(c).set_raw_payload("private");
-                co_return ruvia::response::text("set");
-            });
-            r.add("GET", "/read", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                ++c.worker_state<visit_counter>().visits_;
-                const auto& v = ruvia::session(c);
-                co_return ruvia::response::text(v.payload().empty() ? "empty" : v.payload());
-            });
-            r.add("GET", "/rotate", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                ruvia::session(c).regenerate();
-                co_return ruvia::response::text("rotate");
-            });
-            r.add("GET", "/plain", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
-                co_return ruvia::response::text("plain");
-            });
-            r.add("GET", "/relay", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                auto up = ruvia::http_client_test::unwrap_client(co_await ruvia::http(c).get("/plain").send());
-                const auto body = ruvia::http_client_test::unwrap_client(co_await up.bytes());
-                const auto stored = co_await ruvia::redis(c).get("absent");
-                co_return ruvia::response::text(std::string(body.text()) + (stored ? ":stored" : ":absent"));
-            });
-        });
+        struct set_controller final {
+            static void routes(ruvia::routes& r) {
+                r.add("GET", "/set", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+                    ++c.worker_state<visit_counter>().visits_;
+                    ruvia::session(c).set_raw_payload("private");
+                    co_return ruvia::response::text("set");
+                });
+                r.add("GET", "/read", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+                    ++c.worker_state<visit_counter>().visits_;
+                    const auto& v = ruvia::session(c);
+                    co_return ruvia::response::text(v.payload().empty() ? "empty" : v.payload());
+                });
+                r.add("GET", "/rotate", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+                    ruvia::session(c).regenerate();
+                    co_return ruvia::response::text("rotate");
+                });
+                r.add("GET", "/plain", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
+                    co_return ruvia::response::text("plain");
+                });
+                r.add("GET", "/relay", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+                    auto up = ruvia::http_client_test::unwrap_client(co_await ruvia::http(c).get("/plain").send());
+                    const auto body = ruvia::http_client_test::unwrap_client(co_await up.bytes());
+                    const auto stored = co_await ruvia::redis(c).get("absent");
+                    co_return ruvia::response::text(std::string(body.text()) + (stored ? ":stored" : ":absent"));
+                });
+            }
+        };
+        routes.controller<set_controller>();
         routes.freeze();
         EXPECT_THROW(routes.install(ruvia::bind_client(redis, "other")), std::logic_error);
 

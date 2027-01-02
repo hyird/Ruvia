@@ -32,17 +32,18 @@ namespace {
 
 class json_builder_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        auto group = r.group("/json");
+        group.post("/annotate", &json_builder_controller::annotate, ruvia::json_body<ruvia::json_object>{});
+    }
+
+private:
     ruvia::http_response annotate(ruvia::buffered_context&, const ruvia::json_object& body) {
         auto result = ruvia::mutable_json(body);
         result.set("accepted", true);
         return ruvia::response::json(result);
     }
 };
-
-void json_builder_routes(ruvia::routes& r) {
-    auto group = r.group("/json");
-    group.post("/annotate", &json_builder_controller::annotate, ruvia::json_body<ruvia::json_object>{});
-}
 
 RUVIA_MODEL(accessor_surface_request, RUVIA_OPTIONAL_FIELD(message, std::string));
 RUVIA_MODEL(nested_model_item, RUVIA_REQUIRED_FIELD(id, std::uint32_t), RUVIA_OPTIONAL_FIELD(label, std::string));
@@ -1586,7 +1587,7 @@ TEST(Ruvia, zero_copy_take_self_aliasing_append_nested_validator_skip_and_single
 TEST(Ruvia, json_builder_serializes_request_and_response_payloads) {
     static_assert(ruvia::json_serializable<ruvia::mutable_json>);
     ruvia::test_app app;
-    app.routes(json_builder_routes);
+    app.controller<json_builder_controller>();
     const auto object = ruvia::json_object::parse(" \n {\"id\":9007199254740993.0} \t").value();
     const auto response = app.dispatch(ruvia::test_request::post("/json/annotate").json(ruvia::mutable_json(object)));
     EXPECT_EQ(response.header("Content-Type"), "application/json");

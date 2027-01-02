@@ -6,6 +6,7 @@
 
 #include <asio/ip/address.hpp>
 
+#include "controller_fixture.h"
 #include "request_stream_fixture.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/server_connection.h"
@@ -197,17 +198,20 @@ bool http3_serves(std::uint16_t port, const std::filesystem::path& ca_file, cons
 
 ruvia::http_server_callbacks make_hello_router_callbacks(const ruvia::worker_ref& worker, ruvia::http_server_group* replace_target = nullptr, std::uint16_t replace_port = 0, const ruvia::server_tls_config* replacement = nullptr) {
     auto r = std::make_shared<ruvia::router>(worker);
-    r->routes([replace_target, replace_port, replacement](ruvia::routes& rt) {
-        rt.get("/hello", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
-            co_return ruvia::response::text("hello");
-        });
-        if (replace_target != nullptr && replacement != nullptr) {
-            rt.get("/replace", [replace_target, replace_port, replacement](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                co_await replace_target->replace_tls_identities(c.worker(), {.address_ = "127.0.0.1", .port_ = replace_port}, *replacement);
-                co_return ruvia::response::text("none");
+    {
+        const ruvia::test::controller_fixture fixture([replace_target, replace_port, replacement](ruvia::routes& rt) {
+            rt.get("/hello", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
+                co_return ruvia::response::text("hello");
             });
-        }
-    });
+            if (replace_target != nullptr && replacement != nullptr) {
+                rt.get("/replace", [replace_target, replace_port, replacement](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+                    co_await replace_target->replace_tls_identities(c.worker(), {.address_ = "127.0.0.1", .port_ = replace_port}, *replacement);
+                    co_return ruvia::response::text("none");
+                });
+            }
+        });
+        r->controller<decltype(fixture)::controller>();
+    }
     r->freeze();
     return {.request_stream_ = [r = std::move(r)](ruvia::request_stream& s) {
         return r->dispatch(s);

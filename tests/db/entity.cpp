@@ -27,6 +27,7 @@
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
+#include "controller_fixture.h"
 #include "db_test_harness.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
@@ -198,6 +199,15 @@ static_assert(ruvia::redis_key_prefix<unified_profile_model>() == "unified:profi
 
 class account_view_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.get("/account-view", &account_view_controller::immediate);
+        r.get("/account-metadata", &account_view_controller::metadata);
+        r.get("/account-metadata-async", &account_view_controller::deferred_metadata);
+        r.get("/account-page", &account_view_controller::deferred);
+        r.get("/account-public", &account_view_controller::projected);
+    }
+
+private:
     ruvia::http_response immediate(ruvia::buffered_context&) {
         surface_account_entity account;
         account.set<"handle">("local").set<"metadata">(R"({"enabled":true})");
@@ -244,14 +254,6 @@ private:
         return page;
     }
 };
-
-void account_view_routes(ruvia::routes& r) {
-    r.get("/account-view", &account_view_controller::immediate);
-    r.get("/account-metadata", &account_view_controller::metadata);
-    r.get("/account-metadata-async", &account_view_controller::deferred_metadata);
-    r.get("/account-page", &account_view_controller::deferred);
-    r.get("/account-public", &account_view_controller::projected);
-}
 
 }  // namespace db_entity_interop_test
 
@@ -726,7 +728,7 @@ TEST(Ruvia, db_unified_model_combines_json_validation_sql_and_redis_end_to_end) 
 TEST(Ruvia, db_entity_http_views_survive_request_suspension_and_return_owned_responses) {
     using namespace db_entity_interop_test;
     test_app app;
-    app.routes(account_view_routes);
+    app.controller<account_view_controller>();
     const auto local = app.dispatch(test_request::get("/account-view"));
     EXPECT_EQ(local.body(), R"({"handle":"local","metadata":{"enabled":true}})");
     for (const auto* path : {"/account-metadata", "/account-metadata-async"}) {
@@ -1822,23 +1824,26 @@ TEST(Ruvia, db_postgresql_cold_tx_stream_stop_token_and_client_lifecycle_races) 
             co_await client.connect();
             worker_signal entered(worker);
             router routes(worker);
-            routes.install(bind_client(client, "main")).routes([&](ruvia::routes& r) {
-                r.get("/stream", [&](buffered_context& c) -> task<http_response> {
-                    stop_source uncancelled;
-                    auto stream = co_await db(c, "main").with_options({.stop_token_ = uncancelled.token()}).query_stream("SELECT v FROM records");
-                    auto moved = std::move(stream);
-                    if (const auto row = co_await moved.read()) {
-                        first_row = row->at("v").as<std::string_view>().value_or("");
-                    }
-                    entered.notify();
-                    try {
-                        (void)co_await moved.read();
-                    } catch (const db_error& e) {
-                        observed = e.code();
-                    }
-                    co_return response::text("done");
+            {
+                const ruvia::test::controller_fixture fixture([&](ruvia::routes& r) {
+                    r.get("/stream", [&](buffered_context& c) -> task<http_response> {
+                        stop_source uncancelled;
+                        auto stream = co_await db(c, "main").with_options({.stop_token_ = uncancelled.token()}).query_stream("SELECT v FROM records");
+                        auto moved = std::move(stream);
+                        if (const auto row = co_await moved.read()) {
+                            first_row = row->at("v").as<std::string_view>().value_or("");
+                        }
+                        entered.notify();
+                        try {
+                            (void)co_await moved.read();
+                        } catch (const db_error& e) {
+                            observed = e.code();
+                        }
+                        co_return response::text("done");
+                    });
                 });
-            });
+                routes.install(bind_client(client, "main")).controller<decltype(fixture)::controller>();
+            }
             routes.freeze();
             http_server server(worker, {.request_stream_ = [&](request_stream& rs) {
                 return routes.dispatch(rs);

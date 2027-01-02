@@ -34,6 +34,14 @@ public:
 
 class notes_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        auto notes = r.group("/notes");
+        notes.get("/:id", &notes_controller::note);
+        notes.post("/", &notes_controller::create, ruvia::json_body<note_request>{});
+        notes.get("/", &notes_controller::stats);
+    }
+
+private:
     ruvia::http_response note(ruvia::buffered_context& c) {
         // url_for builds links from registered patterns; the pattern is the
         // route's identity.
@@ -59,13 +67,6 @@ public:
     }
 };
 
-void notes_routes(ruvia::routes& r) {
-    auto notes = r.group("/notes");
-    notes.get("/:id", &notes_controller::note);
-    notes.post("/", &notes_controller::create, ruvia::json_body<note_request>{});
-    notes.get("/", &notes_controller::stats);
-}
-
 ruvia::task<ruvia::http_response> notes_missing(ruvia::context&) {
     co_return ruvia::response::text("no such note", {.status_ = ruvia::http_status::not_found});
 }
@@ -84,7 +85,7 @@ void expect(bool condition, const char* what) {
 int main() {
     using namespace ruvia::examples::testing_example;
     ruvia::test_app app;
-    app.routes(notes_routes);
+    app.controller<notes_controller>();
     app.use<audit_middleware>().on_not_found_at({.prefix_ = "/notes", .handler_ = &notes_missing});
     app.use_worker_state<note_counter>();
 

@@ -51,6 +51,17 @@ private:
 
 class runtime_ops_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.get("/runtime", &runtime_ops_controller::runtime);
+        auto admin = r.group("/admin", ruvia::security_headers_middleware{});
+        admin.get("/health", &runtime_ops_controller::health);
+        admin.get("/ready", &runtime_ops_controller::ready, ruvia::rate_limit(ruvia::rate_limit_rule::per_second(10)));
+        admin.get("/stats", &runtime_ops_controller::stats);
+        admin.get("/peer", &runtime_ops_controller::peer);
+        admin.get("/fail-after-head", &runtime_ops_controller::fail_after_head);
+    }
+
+private:
     ruvia::http_response runtime(ruvia::buffered_context&) {
         return ruvia::response::text("runtime configured\n");
     }
@@ -86,16 +97,6 @@ public:
         throw std::runtime_error("example streaming producer failed");
     }
 };
-
-void runtime_ops_routes(ruvia::routes& r) {
-    r.get("/runtime", &runtime_ops_controller::runtime);
-    auto admin = r.group("/admin", ruvia::security_headers_middleware{});
-    admin.get("/health", &runtime_ops_controller::health);
-    admin.get("/ready", &runtime_ops_controller::ready, ruvia::rate_limit(ruvia::rate_limit_rule::per_second(10)));
-    admin.get("/stats", &runtime_ops_controller::stats);
-    admin.get("/peer", &runtime_ops_controller::peer);
-    admin.get("/fail-after-head", &runtime_ops_controller::fail_after_head);
-}
 
 ruvia::listen_config build_listener(const example::environment& env, std::uint16_t http_port) {
     auto primary = env.identity("RUVIA_TLS_CERT", "RUVIA_TLS_KEY");
@@ -159,7 +160,7 @@ int main() {
         if (env.get<bool>("RUVIA_TRUST_LOCAL_PROXY").value_or(false)) {
             app.set_trusted_proxies({.cidrs_ = {"127.0.0.1", "::1"}, .trust_x_forwarded_proto_ = true});
         }
-        app.routes(runtime_ops_routes)
+        app.controller<runtime_ops_controller>()
             .set_workers({.worker_count_ = env.get<std::uint32_t>("RUVIA_WORKERS").value_or(2), .process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             .set_server_config({.handler_timeout_ = std::chrono::seconds(30), .max_connections_per_worker_ = 10000, .max_requests_per_connection_ = 1000, .max_buffered_body_bytes_ = 16 * 1024 * 1024, .compression_ = std::move(compression)})
             .set_rate_limit({.rule_ = ruvia::rate_limit_rule::per_second(100)})

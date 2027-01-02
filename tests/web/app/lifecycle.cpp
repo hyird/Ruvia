@@ -62,6 +62,16 @@ bool stopped_read(ruvia::upgraded_context& c, std::error_code error) {
 
 class lifecycle_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.get("/fast", &lifecycle_controller::fast);
+        r.get("/slow", &lifecycle_controller::slow);
+        r.get("/stuck", &lifecycle_controller::stuck);
+        r.websocket("/held-socket", &lifecycle_controller::held_socket, held_upgrade{});
+        r.websocket("/socket", &lifecycle_controller::open_socket);
+        r.connect("lifecycle-target.test:443", &lifecycle_controller::echo_tunnel);
+    }
+
+private:
     ruvia::task<ruvia::http_response> fast(ruvia::buffered_context&) {
         co_return ruvia::response::text(std::string_view("fast"));
     }
@@ -117,19 +127,10 @@ public:
     }
 };
 
-void lifecycle_routes(ruvia::routes& r) {
-    r.get("/fast", &lifecycle_controller::fast);
-    r.get("/slow", &lifecycle_controller::slow);
-    r.get("/stuck", &lifecycle_controller::stuck);
-    r.websocket("/held-socket", &lifecycle_controller::held_socket, held_upgrade{});
-    r.websocket("/socket", &lifecycle_controller::open_socket);
-    r.connect("lifecycle-target.test:443", &lifecycle_controller::echo_tunnel);
-}
-
 void install_hooks() {
     static std::once_flag once;
     std::call_once(once, [] {
-        ruvia::app().routes(lifecycle_routes).add_start_hook([] {
+        ruvia::app().controller<lifecycle_controller>().add_start_hook([] {
             state().started_.release();
         }).add_stop_hook([] {
             state().stop_hooks_.fetch_add(1);

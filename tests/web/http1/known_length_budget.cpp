@@ -21,15 +21,16 @@ namespace known_length_budget_test {
 
 class body_routes final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.post("/body", &body_routes::read_body);
+    }
+
+private:
     ruvia::task<ruvia::http_response> read_body(ruvia::buffered_context& context) {
         const auto body = co_await context.body().read_text();
         co_return ruvia::response::text(std::to_string(body.size()));
     }
 };
-
-void register_body_routes(ruvia::routes& r) {
-    r.post("/body", &body_routes::read_body);
-}
 
 template <typename context_type>
 ruvia::task<bool> cancelled_discard(context_type& request) {
@@ -40,29 +41,32 @@ ruvia::task<bool> cancelled_discard(context_type& request) {
 
 TEST(Ruvia, http1_failed_discard_forbids_reuse_even_with_a_preread_body) {
     ruvia::test::standalone_server_runner server([](ruvia::router& router) {
-        router.routes(register_body_routes);
-        router.routes([](ruvia::routes& r) {
-            r.post("/buffered", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                const auto drained = co_await cancelled_discard(c);
-                co_return ruvia::response::text(drained ? "unexpected" : "rejected");
-            });
-            r.post("/stream", [](ruvia::stream_context& c) -> ruvia::task<void> {
-                const auto drained = co_await cancelled_discard(c);
-                // A subsequent successful drain cannot restore permission to reuse.
-                co_await c.body().discard();
-                (void)co_await c.response().send(ruvia::response::text(drained ? "unexpected" : "rejected"));
-            });
-            r.post("/committed", [](ruvia::stream_context& c) -> ruvia::task<void> {
-                auto writer = co_await c.response().stream().commit();
-                const auto drained = co_await cancelled_discard(c);
-                co_await writer->write(drained ? "unexpected" : "rejected");
-                co_await std::move(*writer).finish();
-            });
-            r.post("/drain", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                const auto drained = co_await c.body().discard_or_close();
-                co_return ruvia::response::text(drained ? "drained" : "unexpected");
-            });
-        });
+        router.controller<body_routes>();
+        struct buffered_controller final {
+            static void routes(ruvia::routes& r) {
+                r.post("/buffered", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+                    const auto drained = co_await cancelled_discard(c);
+                    co_return ruvia::response::text(drained ? "unexpected" : "rejected");
+                });
+                r.post("/stream", [](ruvia::stream_context& c) -> ruvia::task<void> {
+                    const auto drained = co_await cancelled_discard(c);
+                    // A subsequent successful drain cannot restore permission to reuse.
+                    co_await c.body().discard();
+                    (void)co_await c.response().send(ruvia::response::text(drained ? "unexpected" : "rejected"));
+                });
+                r.post("/committed", [](ruvia::stream_context& c) -> ruvia::task<void> {
+                    auto writer = co_await c.response().stream().commit();
+                    const auto drained = co_await cancelled_discard(c);
+                    co_await writer->write(drained ? "unexpected" : "rejected");
+                    co_await std::move(*writer).finish();
+                });
+                r.post("/drain", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+                    const auto drained = co_await c.body().discard_or_close();
+                    co_return ruvia::response::text(drained ? "drained" : "unexpected");
+                });
+            }
+        };
+        router.controller<buffered_controller>();
     });
     decltype(auto) io = ruvia::test::new_test_io_context();
     const auto pipeline = [&io, &server](std::string path) {
@@ -89,7 +93,7 @@ TEST(Ruvia, http1_known_length_body_grows_to_its_declared_length_within_budget) 
     decltype(auto) io = ruvia::test::new_test_io_context();
     ruvia::test::standalone_server_runner server(
         [](ruvia::router& routes) {
-        routes.routes(register_body_routes);
+        routes.controller<body_routes>();
     },
         {.server_ = {
              .connection_scan_interval_ = std::chrono::milliseconds(10),

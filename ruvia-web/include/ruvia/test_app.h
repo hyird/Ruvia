@@ -41,7 +41,7 @@ struct capability_host_access;
 
 // In-memory testing facade for applications built on Ruvia -- the actix
 // test_request / Hono app.request() analog. test_app compiles the declarations
-// supplied through routes() with the same route plan application::run() uses,
+// supplied through controller<T>() with the same route plan application::run() uses,
 // finalizes the production route table, and dispatches TestRequests through
 // the real buffered request chain of a server with default options: request
 // admission (body ceilings, rate limits), routing,
@@ -248,7 +248,7 @@ private:
     friend struct detail::capability_host_access;
 
     test_app& bind_erased_client_extension(const void* kind_key, const worker_ref& client_worker, std::string_view alias, const void* client) &;
-    [[nodiscard]] detail::route_collection stage_routes(route_configurator configure);
+    [[nodiscard]] detail::route_collection stage_routes(detail::route_configurator configure);
     void edit_configuration(function_ref<void(detail::app_configuration&)> edit) const;
     void require_stopped(const char* running_message = "test_app must be configured before its first dispatch()") const;
 

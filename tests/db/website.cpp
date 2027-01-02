@@ -70,20 +70,23 @@ TEST(Ruvia, website_live_insert_and_primary_key_conflict) {
         ran = true;
         SCOPED_TRACE(static_cast<int>(driver));
         test_app app;
-        app.install(use_db(*config)).controller<website::controller>().routes([](routes& r) {
-            r.post("/setup", [](buffered_context& c) -> task<http_response> {
-                (void)co_await db(c).execute("CREATE TEMPORARY TABLE websites (name VARCHAR(128) PRIMARY KEY, port INTEGER NOT NULL, description VARCHAR(1024))");
-                co_return response::text("ready");
-            });
-            r.get("/stored/:name", [](buffered_context& c) -> task<http_response> {
-                auto repo = db(c).repository<website::site>();
-                auto record = co_await repo.find_by_id(c.request().param("name").value());
-                if (!record) {
-                    co_return response::error(http_status::not_found);
-                }
-                co_return response::json(*record);
-            });
-        });
+        struct setup_controller final {
+            static void routes(ruvia::routes& r) {
+                r.post("/setup", [](buffered_context& c) -> task<http_response> {
+                    (void)co_await db(c).execute("CREATE TEMPORARY TABLE websites (name VARCHAR(128) PRIMARY KEY, port INTEGER NOT NULL, description VARCHAR(1024))");
+                    co_return response::text("ready");
+                });
+                r.get("/stored/:name", [](buffered_context& c) -> task<http_response> {
+                    auto repo = db(c).repository<website::site>();
+                    auto record = co_await repo.find_by_id(c.request().param("name").value());
+                    if (!record) {
+                        co_return response::error(http_status::not_found);
+                    }
+                    co_return response::json(*record);
+                });
+            }
+        };
+        app.install(use_db(*config)).controller<website::controller>().controller<setup_controller>();
         ASSERT_EQ(app.dispatch(test_request::post("/setup")).status(), http_status::ok);
         auto request = test_request::post("/websites");
         request.set_header("X-Request-ID", "req-1");

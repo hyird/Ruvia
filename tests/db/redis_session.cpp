@@ -63,8 +63,8 @@ ruvia::task<http_reply> expect_ok(ruvia::http_client& client, std::string_view p
     co_return reply;
 }
 
-void add_session_routes(ruvia::router& routes) {
-    routes.routes([](ruvia::routes& r) {
+struct session_controller final {
+    static void routes(ruvia::routes& r) {
         r.add("GET", "/session-ids/:space/read", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
             const auto& v = ruvia::session(c);
             co_return ruvia::response::text(v.payload().empty() ? "empty" : v.payload());
@@ -100,8 +100,8 @@ void add_session_routes(ruvia::router& routes) {
             const auto v = co_await ruvia::redis(c).get("sess:" + std::string(c.request().query("id").value_or("")));
             co_return ruvia::response::text(v ? std::string_view(*v) : "empty");
         });
-    });
-}
+    }
+};
 
 template <typename cfg_fn, typename run_fn>
 ruvia::task<void> run_server(asio::io_context& io, ruvia::worker_ref loop, ruvia::worker_ref worker, std::uint16_t redis_port, cfg_fn configure, run_fn exercise) {
@@ -254,14 +254,17 @@ TEST(Ruvia, session_ids_isolate_prefixes_and_preserve_fixed_length_lifecycle) {
             r.use_at({.prefix_ = "/session-test"}, ruvia::session_middleware(ruvia::redis_session_store_resolver(), ruvia::session_config{.cookie_name_ = "ruvia_session"}))
                 .use_at({.prefix_ = "/session-ids/a"}, ruvia::session_middleware(ruvia::redis_session_store_resolver("default", {.key_prefix_ = "sess:"}), ruvia::session_config{.cookie_name_ = "sid_a"}))
                 .use_at({.prefix_ = "/session-ids/b"}, ruvia::session_middleware(ruvia::redis_session_store_resolver("default", {.key_prefix_ = "sess:a"}), ruvia::session_config{.cookie_name_ = "sid_b"}));
-            r.routes([](ruvia::routes& rt) {
-                rt.add("GET", "/session-test/same-name-cookie", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                    const std::array cookies{ruvia::set_cookie_options{.name_ = "ruvia_session", .value_ = "handler"}};
-                    ruvia::session(c).clear();
-                    co_return ruvia::response::text("ok", {.cookies_ = cookies});
-                });
-            });
-            redis_session_test::add_session_routes(r);
+            struct session_test_controller final {
+                static void routes(ruvia::routes& rt) {
+                    rt.add("GET", "/session-test/same-name-cookie", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+                        const std::array cookies{ruvia::set_cookie_options{.name_ = "ruvia_session", .value_ = "handler"}};
+                        ruvia::session(c).clear();
+                        co_return ruvia::response::text("ok", {.cookies_ = cookies});
+                    });
+                }
+            };
+            r.controller<session_test_controller>();
+            r.controller<redis_session_test::session_controller>();
         },
             &redis_session_test::exercise_prefix_and_same_name);
     });
@@ -312,7 +315,7 @@ TEST(Ruvia, redis_session_live_store_lua_rotation_ttl_and_middleware_roundtrip) 
             io, loop, worker, p,
             [prefix](ruvia::router& r) {
             r.use_at({.prefix_ = "/session-ids/live"}, ruvia::session_middleware(ruvia::redis_session_store_resolver("default", {.key_prefix_ = prefix + "mw:"}), ruvia::session_config{.cookie_name_ = "sid_live", .ttl_ = 30s}));
-            redis_session_test::add_session_routes(r);
+            r.controller<redis_session_test::session_controller>();
         },
             [prefix, worker](ruvia::http_client& client, ruvia::redis_client& redis) -> ruvia::task<void> {
             return [](ruvia::http_client& cli, ruvia::redis_client& rc, ruvia::worker_ref w, std::string pfx) -> ruvia::task<void> {

@@ -24,6 +24,7 @@
 #include <asio.hpp>
 #include <gtest/gtest.h>
 
+#include "controller_fixture.h"
 #include "db/cache_test_support.h"
 #include "db/handler_deadline.h"
 #include "db_pipeline_harness.h"
@@ -851,6 +852,13 @@ static_assert(!has_string_subscript<db_row> && !has_try_at<db_row>);
 
 class contract_db_install_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        auto group = r.group("/contract-db-install");
+        group.get("/default", &contract_db_install_controller::check_default);
+        group.get("/borrowed", &contract_db_install_controller::query_borrowed);
+    }
+
+private:
     task<http_response> check_default(buffered_context& c) {
         try {
             (void)db(c);
@@ -868,11 +876,6 @@ public:
     }
 };
 
-void contract_db_install_routes(ruvia::routes& r) {
-    auto group = r.group("/contract-db-install");
-    group.get("/default", &contract_db_install_controller::check_default);
-    group.get("/borrowed", &contract_db_install_controller::query_borrowed);
-}
 }  // namespace db_public_contract_test
 
 TEST(Ruvia, db_stream_cannot_publish_a_lease_after_request_scope_seals) {
@@ -883,27 +886,30 @@ TEST(Ruvia, db_stream_cannot_publish_a_lease_after_request_scope_seals) {
     peer_type peer({{.rows_ = {"row"}, .deferred_ = true}}, peer_type::after_startup::idle);
 #endif
     test_app app;
-    app.install(use_db(retry_test_config(peer))).routes([&peer](ruvia::routes& routes) {
-        routes.get("/stream", [&peer](buffered_context& c) -> task<http_response> {
-            const auto services = c.worker_services();
-            task_group group(services.worker());
-            const auto open = [&c]() -> task<void> {
-                (void)co_await db(c).query_stream("SELECT v FROM records");
-            };
-            group.spawn(open());
-            services.capability_scope().seal();
-            peer.release_replies();
-            try {
-                co_await group.join();
-            } catch (const db_error& error) {
-                if (error.code() == backend_error_code::closing) {
-                    co_return response::text("closed");
+    {
+        const ruvia::test::controller_fixture fixture([&peer](ruvia::routes& routes) {
+            routes.get("/stream", [&peer](buffered_context& c) -> task<http_response> {
+                const auto services = c.worker_services();
+                task_group group(services.worker());
+                const auto open = [&c]() -> task<void> {
+                    (void)co_await db(c).query_stream("SELECT v FROM records");
+                };
+                group.spawn(open());
+                services.capability_scope().seal();
+                peer.release_replies();
+                try {
+                    co_await group.join();
+                } catch (const db_error& error) {
+                    if (error.code() == backend_error_code::closing) {
+                        co_return response::text("closed");
+                    }
+                    throw;
                 }
-                throw;
-            }
-            co_return response::text("published");
+                co_return response::text("published");
+            });
         });
-    });
+        app.install(use_db(retry_test_config(peer))).controller<decltype(fixture)::controller>();
+    }
     const auto result = app.dispatch(test_request::get("/stream"));
     EXPECT_EQ(result.body(), "closed");
 }
@@ -1004,7 +1010,7 @@ TEST(Ruvia, db_host_install_bind_clear_multi_alias_and_owned_value_contracts) {
     EXPECT_TRUE(os.type() == db_value_type::string && os.text() == std::string(64, 'z') && ob.type() == db_value_type::bytes && ob.bytes().size() == 4U);
     {
         test_app app;
-        app.install(use_db({.driver_ = database_drivers.front(), .host_ = "127.0.0.1", .tls_ = {.mode_ = client_tls_mode::disabled}})).install(clear_db()).routes(db_public_contract_test::contract_db_install_routes);
+        app.install(use_db({.driver_ = database_drivers.front(), .host_ = "127.0.0.1", .tls_ = {.mode_ = client_tls_mode::disabled}})).install(clear_db()).controller<db_public_contract_test::contract_db_install_controller>();
         const auto resp = app.dispatch(test_request::get("/contract-db-install/default"));
         EXPECT_TRUE(resp.status() == http_status::ok && resp.body() == "not_configured");
     }
@@ -1023,7 +1029,7 @@ TEST(Ruvia, db_host_install_bind_clear_multi_alias_and_owned_value_contracts) {
         loop.submit(client.connect()).take_value().take_value();
         {
             test_app app(loop);
-            app.install(bind_client(client, "borrowed")).routes(db_public_contract_test::contract_db_install_routes);
+            app.install(bind_client(client, "borrowed")).controller<db_public_contract_test::contract_db_install_controller>();
             const auto resp = app.dispatch(test_request::get("/contract-db-install/borrowed"));
             EXPECT_TRUE(resp.status() == http_status::ok && resp.body() == "bound-ok");
         }
@@ -1056,7 +1062,7 @@ TEST(Ruvia, db_host_install_bind_clear_multi_alias_and_owned_value_contracts) {
                 peers.emplace_back(proto, false, peer_type::after_startup::idle);
                 app.install(use_db(db_registration_config{.alias_ = alias, .config_ = peers.back().config(driver)}));
             }
-            app.routes(db_public_contract_test::contract_db_install_routes);
+            app.controller<db_public_contract_test::contract_db_install_controller>();
             const auto resp = app.dispatch(test_request::get("/contract-db-install/default"));
             EXPECT_EQ(resp.body(), "configured");
             for (auto& p : peers) {
@@ -1071,7 +1077,7 @@ TEST(Ruvia, db_host_install_bind_clear_multi_alias_and_owned_value_contracts) {
                 return c;
             };
             test_app app;
-            app.install(use_db({.alias_ = "ok1", .config_ = mk(ok1, 5000ms)})).install(use_db({.alias_ = "ok2", .config_ = mk(ok2, 5000ms)})).install(use_db({.alias_ = "fail", .config_ = mk(fail, 150ms)})).install(use_db({.alias_ = "slow1", .config_ = mk(slow1, 10000ms)})).install(use_db({.alias_ = "slow2", .config_ = mk(slow2, 10000ms)})).routes(db_public_contract_test::contract_db_install_routes);
+            app.install(use_db({.alias_ = "ok1", .config_ = mk(ok1, 5000ms)})).install(use_db({.alias_ = "ok2", .config_ = mk(ok2, 5000ms)})).install(use_db({.alias_ = "fail", .config_ = mk(fail, 150ms)})).install(use_db({.alias_ = "slow1", .config_ = mk(slow1, 10000ms)})).install(use_db({.alias_ = "slow2", .config_ = mk(slow2, 10000ms)})).controller<db_public_contract_test::contract_db_install_controller>();
             const auto t0 = std::chrono::steady_clock::now();
             EXPECT_THROW((void)app.dispatch(test_request::get("/contract-db-install/default")), db_error);
             ok1.wait_for_disconnects();

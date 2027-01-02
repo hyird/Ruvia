@@ -35,6 +35,17 @@ const fs::path& pipelined_file() {
 
 class pipelining_routes final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.get("/pipelining/item/:id", &pipelining_routes::item);
+        r.get("/pipelining/large", &pipelining_routes::large);
+        r.get("/pipelining/hint", &pipelining_routes::hint);
+        r.get("/pipelining/too-many", &pipelining_routes::too_many);
+        r.get("/pipelining/file", &pipelining_routes::file);
+        r.post("/pipelining/echo", &pipelining_routes::echo);
+        r.get("/pipelining/stream", &pipelining_routes::stream);
+    }
+
+private:
     ruvia::task<ruvia::http_response> item(ruvia::buffered_context& c) {
         co_return ruvia::response::text("item-" + std::string(c.request().param("id").value_or("")));
     }
@@ -72,15 +83,7 @@ public:
 };
 
 [[maybe_unused]] const bool pipelining_routes_reg = [] {
-    ruvia::app().routes([](ruvia::routes& r) {
-        r.get("/pipelining/item/:id", &pipelining_routes::item);
-        r.get("/pipelining/large", &pipelining_routes::large);
-        r.get("/pipelining/hint", &pipelining_routes::hint);
-        r.get("/pipelining/too-many", &pipelining_routes::too_many);
-        r.get("/pipelining/file", &pipelining_routes::file);
-        r.post("/pipelining/echo", &pipelining_routes::echo);
-        r.get("/pipelining/stream", &pipelining_routes::stream);
-    });
+    ruvia::app().controller<pipelining_routes>();
     return true;
 }();
 
