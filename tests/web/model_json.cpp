@@ -1249,6 +1249,12 @@ TEST(Ruvia, validator_rules_numeric_precision_and_email) {
     r_ok(nan, i64_min, u64_max);
     EXPECT_TRUE(ok.ok());
 
+    validator prices;
+    prices.range(ruvia::decimal("1.20"), "exact", "1.2", std::string_view("1.200"));
+    prices.range(ruvia::decimal("1.199999999999999999999999999"), "low", "1.2", "2");
+    prices.range(ruvia::decimal("1.200000000000000000000000001"), "high", "1", "1.2");
+    expect_issue_codes(prices, {"too_small", "too_big"});
+
     r_bad(bounded_value{0}, value_bound{1}, value_bound{10});
     r_bad(bounded_value{11}, value_bound{1}, value_bound{10});
     r_bad(std::int64_t{-1}, 0U, 10U);

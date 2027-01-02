@@ -67,8 +67,10 @@ template <typename left_type, typename right_type>
         return left < decimal(right);
     } else if constexpr (detail::is_model_integer<l_t> && is_ruvia_decimal<r_t>) {
         return decimal(left) < right;
-    } else if constexpr (is_ruvia_decimal<l_t> && (std::same_as<r_t, std::string_view> || std::convertible_to<const r_t&, std::string_view>)) {
+    } else if constexpr (is_ruvia_decimal<l_t> && std::convertible_to<const r_t&, std::string_view>) {
         return left < decimal(std::string_view(right));
+    } else if constexpr (is_ruvia_decimal<r_t> && std::convertible_to<const l_t&, std::string_view>) {
+        return decimal(std::string_view(left)) < right;
     } else if constexpr (!is_validation_number<l_t> || !is_validation_number<r_t>) {
         return left < right;
     } else if constexpr (std::is_integral_v<l_t> && std::is_integral_v<r_t>) {
