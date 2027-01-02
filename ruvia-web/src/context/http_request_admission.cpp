@@ -191,8 +191,8 @@ void http_response_tail::bind_services(context_services& services) & noexcept {
     client_address_ = remote_address_;
 }
 
-context_services http_response_tail::bind_subrequest(const context_services& parent, const stop_token& stop, operation_deadline deadline) & {
-    context_services child(parent, stop);
+context_services http_response_tail::bind_subrequest(const context_services& parent, context_router_binding binding, const stop_token& stop, operation_deadline deadline) & {
+    context_services child(parent, binding, stop);
     bind_services(child);
     // Charge outbound work to the parent without exposing its response
     // negotiation or router recovery scope to the child, even transiently.

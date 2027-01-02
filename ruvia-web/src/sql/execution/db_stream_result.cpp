@@ -4,6 +4,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -47,7 +48,7 @@ struct db_stream_result::state_type final {
     }
 
     template <bool reading>
-    static task<std::conditional_t<reading, std::optional<db_row>, void>> run(request_io_metrics* io_metrics, state_type& state, operation_guard_type pending, operation_options overrides, stop_token request_stop);
+    static task<std::conditional_t<reading, std::optional<db_row>, void>> run(request_io_metrics* io_metrics, std::weak_ptr<state_type> pending, operation_options overrides, stop_token request_stop);
 
     void release_rows() noexcept {
         // Keep outstanding column_names() spans valid through EOF and close.
@@ -63,7 +64,7 @@ struct db_stream_result::state_type final {
 db_stream_result::db_stream_result() noexcept = default;
 
 db_stream_result::db_stream_result(detail::db_connection_lease connection, std::vector<std::string> column_names, operation_options options) :
-    state_(std::make_unique<state_type>(state_type::lease_type{std::move(connection), std::move(options)}, std::move(column_names))) {}
+    state_(std::make_shared<state_type>(state_type::lease_type{std::move(connection), std::move(options)}, std::move(column_names))) {}
 
 db_stream_result::db_stream_result(db_stream_result&& other) noexcept :
     request_link_(std::move(other.request_link_)),
@@ -103,23 +104,31 @@ void db_stream_result::expire_capability() noexcept {
 
 task<std::optional<db_row>> db_stream_result::read(operation_options operation) & {
     registration_.require_active();
-    return registration_.attach(state_type::run<true>(io_metrics_, *state_, state_type::operation_guard_type(state_->operation_), std::move(operation), request_stop_));
+    return registration_.attach(state_type::run<true>(io_metrics_, state_, std::move(operation), request_stop_));
 }
 
 task<void> db_stream_result::close(operation_options operation) & {
     registration_.require_active();
-    return registration_.attach(state_type::run<false>(io_metrics_, *state_, state_type::operation_guard_type(state_->operation_), std::move(operation), request_stop_));
+    return registration_.attach(state_type::run<false>(io_metrics_, state_, std::move(operation), request_stop_));
 }
 
 template <bool reading>
-task<std::conditional_t<reading, std::optional<db_row>, void>> db_stream_result::state_type::run(request_io_metrics* io_metrics, state_type& state, operation_guard_type pending, operation_options overrides, stop_token request_stop) {
-    operation_guard_type operation(std::move(pending));
+task<std::conditional_t<reading, std::optional<db_row>, void>> db_stream_result::state_type::run(request_io_metrics* io_metrics, std::weak_ptr<state_type> pending, operation_options overrides, stop_token request_stop) {
+    auto owner = pending.lock();
+    if (!owner) {
+        throw std::logic_error("database stream is no longer active");
+    }
+    auto& state = *owner;
+    operation_guard_type operation(state.operation_);
     if constexpr (!reading) {
         if (operation.finished()) {
             co_return;
         }
     }
     operation.start();
+    // From here the worker-local operation guard enforces the running borrow.
+    // The frame must not keep the lease alive past its stream owner.
+    owner.reset();
     auto& lease = operation.lease();
     const bool replaces_user_stop = overrides.stop_token_.has_state();
     auto effective = override_operation_options(lease.options_, std::move(overrides));

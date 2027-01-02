@@ -32,8 +32,8 @@ class db_stream_result final {
 public:
     db_stream_result(const db_stream_result&) = delete;
     db_stream_result& operator=(const db_stream_result&) = delete;
-    // Operations borrow the address-stable state owned by this object, so a
-    // move transfers the state without invalidating a cold or running frame.
+    // Moving preserves cold and running operations. Destruction revokes cold
+    // tasks; destroying the stream with a read or close in flight terminates.
     db_stream_result(db_stream_result&& other) noexcept;
     db_stream_result& operator=(db_stream_result&&) = delete;
     ~db_stream_result();
@@ -53,7 +53,7 @@ private:
     friend class detail::db_pool;
 
     struct state_type;
-    using state_owner_type = std::unique_ptr<state_type>;
+    using state_owner_type = std::shared_ptr<state_type>;
 
     db_stream_result() noexcept;
     db_stream_result(detail::db_connection_lease connection, std::vector<std::string> column_names, operation_options options);

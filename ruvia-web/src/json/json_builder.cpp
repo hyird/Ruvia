@@ -156,7 +156,9 @@ mutable_json::mutable_json(std::string_view value) :
 mutable_json::mutable_json(const char* value) :
     mutable_json(value != nullptr ? std::string_view(value) : throw std::invalid_argument("mutable_json string pointer must not be null")) {}
 
-mutable_json::mutable_json(object_type members) :
+// The source can be another member of the destination object. Allocate
+// before consuming it so a failed insertion can be retried.
+mutable_json::mutable_json(object_type&& members) :
     storage_(std::make_unique<object_type>(std::move(members))) {}
 
 mutable_json::mutable_json(mutable_json&& other) noexcept :

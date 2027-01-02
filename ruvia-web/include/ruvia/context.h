@@ -78,6 +78,7 @@ class context_response_state;
 class response_stream_channel;
 class http_field_snapshot;
 struct context_access;
+struct context_router_binding;
 class context_services;
 
 [[nodiscard]] inline context& exchange_context(context& context_value) noexcept {
@@ -414,7 +415,7 @@ private:
     [[nodiscard]] detail::response_stream_channel& stage_stream_head(const response_options& head);
     void set_response_checked(http_response&& response);
 
-    [[nodiscard]] task<dispatch_response> dispatch_task(std::string method, std::string target, outbound_bytes body, detail::http_field_snapshot headers, operation_options options);
+    [[nodiscard]] task<dispatch_response> dispatch_task(detail::context_router_binding binding, std::string method, std::string target, outbound_bytes body, detail::http_field_snapshot headers, operation_options options);
 
     [[nodiscard]] detail::context_services& runtime_services() noexcept;
     [[nodiscard]] const detail::context_services& runtime_services() const noexcept;

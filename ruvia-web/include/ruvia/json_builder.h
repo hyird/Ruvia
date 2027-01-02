@@ -65,7 +65,7 @@ public:
     mutable_json(const char* value);
     explicit mutable_json(array_type items) noexcept :
         storage_(std::move(items)) {}
-    explicit mutable_json(object_type members);
+    explicit mutable_json(object_type&& members);
 
     template <bool object_only, bool borrowed>
     explicit mutable_json(const basic_json_token<object_only, borrowed>& value) :

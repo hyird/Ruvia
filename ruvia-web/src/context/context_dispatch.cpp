@@ -77,10 +77,12 @@ task<dispatch_response> context::dispatch(dispatch_options options) & {
     auto headers = detail::http_field_snapshot::subrequest(options.headers_.view(), field_limit);
     std::string method(method_view);
     std::string target(target_view);
-    return operation_scope().attach(dispatch_task(std::move(method), std::move(target), std::move(options.body_), std::move(headers), {.timeout_ = options.timeout_, .stop_token_ = std::move(options.stop_token_)}));
+    // A request_stream callback can start this task after router::dispatch
+    // restores the listener binding. The request tail still owns the router.
+    return operation_scope().attach(dispatch_task(runtime_services().router(), std::move(method), std::move(target), std::move(options.body_), std::move(headers), {.timeout_ = options.timeout_, .stop_token_ = std::move(options.stop_token_)}));
 }
 
-task<dispatch_response> context::dispatch_task(std::string method, std::string target, outbound_bytes body, detail::http_field_snapshot headers, operation_options options) {
+task<dispatch_response> context::dispatch_task(detail::context_router_binding binding, std::string method, std::string target, outbound_bytes body, detail::http_field_snapshot headers, operation_options options) {
     const auto deadline = runtime_services().handler_deadline().constrained_by(options.timeout_);
     std::array<char, max_decimal_size> content_length_text;
     const auto parsed = [&] {
@@ -104,7 +106,7 @@ task<dispatch_response> context::dispatch_task(std::string method, std::string t
         throw std::invalid_argument("invalid subrequest");
     }
     const auto& request = *parsed;
-    const auto& routes = *runtime_services().routes();
+    const auto& routes = *binding.routes_;
     const stop_group stop_owner{runtime_services().stop_token(), std::move(options.stop_token_)};
     const auto stop = stop_owner.token();
     // Resolution runs application predicates. Skip them for an interrupted
@@ -126,7 +128,7 @@ task<dispatch_response> context::dispatch_task(std::string method, std::string t
         .verify_target_origin_ = detail::target_origin_check::inherited,
     };
     detail::http_response_tail tail(request, {});
-    auto services = tail.bind_subrequest(runtime_services(), stop, deadline);
+    auto services = tail.bind_subrequest(runtime_services(), binding, stop, deadline);
     http_response response;
     const detail::http_request_admission_input input{.resolution_ = resolution};
     co_await tail.dispatch_buffered(routes, input, policy, services, response);

@@ -9,6 +9,7 @@
 #include <gtest/gtest.h>
 
 #include "ruvia/context.h"
+#include "ruvia/json_builder.h"
 #include "ruvia/json_codec.h"
 #include "ruvia/model_containers.h"
 #include "ruvia/routes.h"
@@ -199,6 +200,21 @@ TEST(Ruvia, model_nullable_array_failed_resize_preserves_aliased_fill_for_retry)
         return !values.front() && (inserted ? values[2] == text && values[3] == text : values.back() == text);
     },
         2);
+}
+
+TEST(Ruvia, mutable_json_failed_insert_preserves_the_source_object_for_retry) {
+    check_retry(
+        [] {
+        ruvia::mutable_json::object_type members;
+        members.insert_or_assign("source", ruvia::mutable_json::object().set("id", 42));
+        return members;
+    },
+        [](auto& members) {
+        members.insert_or_assign("target", std::move(members.at("source").as_object()));
+    },
+        [](const auto& members, bool inserted) {
+        return members.contains("target") == inserted && members.at(inserted ? "target" : "source").to_json_string() == R"({"id":42})";
+    });
 }
 
 TEST(Ruvia, model_map_failed_insert_preserves_the_source_and_lookup_for_retry) {

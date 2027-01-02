@@ -443,9 +443,9 @@ private:
 
     // Only the tail can derive a child. Default construction of every local
     // member excludes parent body, transport, cancellation hooks and output.
-    context_services(const context_services& parent, const ::ruvia::stop_token& stop) noexcept :
+    context_services(const context_services& parent, context_router_binding binding, const ::ruvia::stop_token& stop) noexcept :
         origin_(parent.origin_),
-        routing_{parent.router()},
+        routing_{binding},
         io_(stop) {
         ++origin_.dispatch_depth_;
     }

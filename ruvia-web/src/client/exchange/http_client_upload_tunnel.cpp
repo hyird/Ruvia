@@ -718,15 +718,16 @@ task<tl::expected<void, std::error_code>> http_client_tunnel_state::finish(void*
 }
 void http_client_tunnel_state::abort(void* target, bool malformed) noexcept {
     auto& state = *static_cast<http_client_response_state*>(target);
-    if (!state.pool_) {
-        return;
-    }
     if (!state.memory_domain().worker().is_current()) {
         std::terminate();
     }
-    // Both wire halves can retire before the reader consumes buffered input.
-    // Abandon the response even then; only a live exchange has I/O to cancel.
-    state.pool_->abandon_response(state, malformed);
+    if (state.pool_) {
+        state.pool_->abandon_response(state, malformed);
+    } else {
+        // Shutdown joined the driver, but a completed tunnel can still have
+        // unread input and cold operations owned by the retained handle.
+        state.flags_.abandoned_ = true;
+    }
 }
 http_tunnel::status_snapshot http_client_tunnel_state::status(const void* target) noexcept {
     const auto& state = *static_cast<const http_client_response_state*>(target);

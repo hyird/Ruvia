@@ -1137,7 +1137,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 
 - **请求状态**：绑定对象与返回句柄都须留在中间件协程帧内跨越 `co_await next_value()`；绑定临时对象编译期拒绝；同一类型一个槽，内层再次绑定遮蔽外层直到内层句柄销毁。处理器的[模型参数](#api-model-binding-h)只接受路由校验器产生的值。
 - **子请求**：`dispatch()` 在当前 worker 重入不可变路由表，鉴权、校验与中间件在新 context 中运行；只接受 origin-form 目标与缓冲请求/响应正文，不查询宿主挂载的静态目录或 SPA 回退。输入在返回冷操作前复制。取消合并 `stop_token_` 与调用方 context 的 token；继承父请求的绝对截止时间，不会重新获得一整段 `handler_timeout_`。子请求自己的期限先到时返回 503 `handler_timeout`，不取消父请求。
-- **继承边界**：最多嵌套 8 层。子请求沿用当前路由表、Worker 资源及 router 覆盖、连接身份（包括已解析的可信代理信息）、`early_data()` 与出站 I/O 计量。每层独立匹配路由并应用自己的正文上限，不继承父请求的参数、字段缓存、状态绑定、已校验模型、正文流、trailer、响应策略或升级通道。`worker_stop_token()` 仍只观察 Worker 停机。
+- **继承边界**：最多嵌套 8 层。子请求沿用调用 `dispatch()` 时的路由表、Worker 资源及 router 覆盖，即使稍后才启动冷任务也不切换到外层路由。子请求继承连接身份（包括已解析的可信代理信息）、`early_data()` 与出站 I/O 计量。每层独立匹配路由并应用自己的正文上限，不继承父请求的参数、字段缓存、状态绑定、已校验模型、正文流、trailer、响应策略或升级通道。`worker_stop_token()` 仍只观察 Worker 停机。
 - **子请求的 `406` 回退**：`dispatch()` 等待应用错误处理器完成；若它返回文件正文，抛 `std::logic_error`，不将文件当作缓冲正文交付。
 
 <a id="api-context-dispatch-h"></a>
@@ -3088,6 +3088,7 @@ co_return ruvia::response::json(*page);
 
 - **仅移动构造与就地编辑**：`mutable_json` 为仅移动类型（显式 `.clone()` 深复制），其对象存储类型 `using object_type = model_map<mutable_json>`（O(1) 哈希查找、保留插入顺序并自动键去重），数组存储类型 `using array_type = std::vector<mutable_json>`。`mutable_json::object()` 和 `mutable_json::array()` 创建拥有数据的对象与数组；构造函数直接支持标量、`std::string` / `std::string_view` / `const char*`、动态 JSON 令牌/视图（`json_value`、`json_object`、`json_value_view`、`json_object_view`）以及任意 `json_object_model`（`RUVIA_MODEL` / `tagged_variant`），并将对象与数组节点物化为可直接就地编辑的容器（保留原始数值令牌的文本精度）。非有限浮点、空 C 字符串或非法 UTF-8 键/值在构造或修改时同步抛 `std::invalid_argument`。对象用 `set()`、`set_null()`、`erase()` 修改，`contains()`、`find()`、`as_object()` 访问；数组用 `push_back()`、`as_array()` 修改与访问。
 - **对象键**：`set()` 和 `as_object().insert_or_assign()` 都要求键是合法 UTF-8。非法键在接管值之前抛 `std::invalid_argument`，对象和传入值均不变。
+- **对象插入**：把对象容器移入 `mutable_json` 时，若分配对象节点失败，源容器仍可用于重试。
 - **节点移动**：可以用后代节点移动赋值给祖先。反向移动会形成环，移动赋值、`set()`、`push_back()` 和 `as_object().insert_or_assign()` 在接管前抛 `std::invalid_argument`，原树不变。向对象插入时，即使传入的是祖先的对象或数组容器，也遵守此规则。直接操作 `as_array()` 返回的 `std::vector` 时，调用者须自行避免把数组或其祖先移入数组。
 - **输出**：`to_json_string()` 返回字符串，`append_to(output)` 追加到已有缓冲，也可以使用 `to_json()` 与 `append_json()`。`to_json_value()` 与 `to_json_object()`（无参）生成可读取的动态 JSON。
 - **合并补丁**：`json_merge_patch(target, patch, json_parse_options = {})` 接受同一根类别的一对令牌，拥有型与视图可混用，返回拥有型 `json_value` 或 `json_object`。对象递归合并，值为 `null` 的成员删除对应键，数组等非对象补丁整体替换目标（[RFC 7396 §2](https://www.rfc-editor.org/rfc/rfc7396.html#section-2)）。补丁键重复、目标中待修改的键不唯一或结果超出预算时抛 `std::runtime_error`。完整替换和空补丁也检查预算。宽松模式保留未修改的重复键，严格模式见 [`json_parse_options`](#api-validation-issue-h)。
@@ -3635,6 +3636,7 @@ ruvia::task<void> handler(ruvia::db_executor db, std::int64_t id) {
 
 - **编译期 SQL**：`query<"...">(args...)` / `execute<"...">` / `query_stream<"...">` 在编译期检查占位符数等于实参数、SQL 不含 NUL；`driver` 缺省 `db_driver::unspecified` 时按占位符推断方言（`?` 为 MariaDB，`$n` 为 PostgreSQL，二者混用必须显式指定 `driver`），与连接驱动不符时运行期抛 `std::invalid_argument`。PostgreSQL 重复引用同一 `$n` 绑定同一值，占位符数取最大编号；PostgreSQL 下 `?` 是运算符。
 - **流式结果**：PostgreSQL 驱动在 `query_stream()` 阶段即拉取首个 `PGresult`，若 SQL 报错或为不返回结果集的纯 DML（`returns_rows_ == false`），直接在 `query_stream()` 调用上立即报告错误，而不是推迟到首次 `read()`。持续 `read()` 到返回 `std::nullopt` 才算消费完（空结果也需读一次），之后 `close()` 可重复调用。`read` / `close` 的 `operation` 只能收紧本次超时，提供的令牌替换继承令牌；非正超时在调用处抛 `std::invalid_argument`；已停止的令牌抛 `db_error(cancelled)` 且流仍可用；运行中超时或取消关闭连接（中途中断的池连接不复用）并以 `timeout` / `cancelled` 结束流。
+- **流的生命周期**：未启动的 `read()` 和 `close()` 不占用连接，也不延长流的生命周期。销毁流后再启动这些任务会抛 `std::logic_error`。已启动的操作须在销毁流之前结束。
 - **MariaDB 多结果集**：流式 `CALL` 只支持一个行结果集。若 `read()` 读到末尾或 `close()` 提前结束时发现额外结果集，排空后抛 `std::invalid_argument`，连接仍可复用。未排空、超时或取消的连接不复用。
 - **流式写入与缓存**：`db_executor::query_stream` 将写表标签绑定至 `db_stream_result`。读尽、`close()` 或析构时，先释放或关闭数据库池槽位，再使已提交或可能已提交的写入所涉及的缓存失效。准入时已取消或服务端明确拒绝的写入不触发失效。PostgreSQL 的 `RETURNING` 行不代表提交成功；继续 `read()` 才能获知延迟约束错误。提前 `close()` 会断开连接，提交结果未知，仍使缓存失效。
 - **事务启动**：若 `BEGIN` 或 `START TRANSACTION` 返回成功，但服务端状态未确认事务可用，`in_transaction()` 抛出 `db_error`（`backend_error_code::protocol_error`），淘汰连接且不调用业务回调。

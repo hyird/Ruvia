@@ -156,8 +156,8 @@ public:
     // Bind only a request-local view. Its borrows end before this host frame
     // releases the tail, including on parse failure and cancellation.
     void bind_services(context_services& services) & noexcept;
-    [[nodiscard]] context_services bind_subrequest(const context_services& parent, const stop_token& stop, operation_deadline deadline) &;
-    context_services bind_subrequest(const context_services&, stop_token&&, operation_deadline) & = delete;
+    [[nodiscard]] context_services bind_subrequest(const context_services& parent, context_router_binding binding, const stop_token& stop, operation_deadline deadline) &;
+    context_services bind_subrequest(const context_services&, context_router_binding, stop_token&&, operation_deadline) & = delete;
 
     [[nodiscard]] http_request_admission admit(const http_request_admission_input& input, const http_request_admission_policy& policy, context_services& services) &;
     void respond_too_early(http_response& response) &;

@@ -991,6 +991,32 @@ TEST(Ruvia, db_expired_exclusive_operations_leave_idle_connection_untouched) {
 #endif
 }
 
+TEST(Ruvia, db_dropped_stream_revokes_cold_tasks_and_releases_slot) {
+    using peer_type = test::backend_startup_peer;
+#ifdef RUVIA_ENABLE_POSTGRESQL
+    peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.rows_ = {"held"}}, {.rows_ = {"next"}}}, 2);
+#else
+    peer_type peer({{.rows_ = {"held"}}, {.rows_ = {"next"}}}, peer_type::after_startup::idle, 2);
+#endif
+    auto config = retry_test_config(peer);
+    config.pool_size_per_worker_ = 1;
+    test::run_db_client(config, {}, [](db_client& client) -> task<void> {
+        const auto db = client.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+        std::optional<task<std::optional<db_row>>> read;
+        std::optional<task<void>> close;
+        {
+            auto stream = co_await db.query_stream("SELECT 'held' AS v");
+            read.emplace(stream.read());
+            close.emplace(stream.close());
+        }
+        const auto rows = co_await db.query("SELECT 'next' AS v");
+        EXPECT_TRUE(rows.size() == 1U && rows.front().at("v").as<std::string_view>() == "next");
+        EXPECT_THROW((void)co_await std::move(read.value()), std::logic_error);
+        EXPECT_THROW(co_await std::move(close.value()), std::logic_error);
+    });
+    EXPECT_EQ(peer.startups(), 2U);
+}
+
 TEST(Ruvia, db_cancelled_exclusive_handoff_preserves_connection_for_next_waiter) {
     using peer_type = test::backend_startup_peer;
 #ifdef RUVIA_ENABLE_POSTGRESQL

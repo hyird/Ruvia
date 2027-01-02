@@ -357,6 +357,11 @@ public:
         if (failure_) {
             std::rethrow_exception(failure_);
         }
+        // A script draining until disconnect can return normally even when
+        // the watchdog, rather than the client, closed its socket.
+        if (aborted_) {
+            throw std::system_error(std::make_error_code(std::errc::operation_canceled), "scripted origin aborted");
+        }
     }
     void stop_accepting() {
         std::error_code ignored;

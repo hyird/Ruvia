@@ -15,9 +15,11 @@
 #include <vector>
 
 #include <asio/co_spawn.hpp>
+#include <asio/error.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/read_until.hpp>
 #include <asio/redirect_error.hpp>
+#include <asio/ssl/error.hpp>
 #include <asio/ssl/stream.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/this_coro.hpp>
@@ -114,24 +116,19 @@ public:
         return pings_received_;
     }
 
-    [[nodiscard]] asio::awaitable<bool> flush(std::optional<std::uint32_t> stream_limit = std::nullopt) {
+    [[nodiscard]] asio::awaitable<void> flush(std::optional<std::uint32_t> stream_limit = std::nullopt) {
         if (stream_limit && connection_.submit_max_concurrent_streams(*stream_limit) != ruvia::http_submit_status::accepted) {
             throw std::runtime_error("HTTP/2 scripted origin settings rejected");
         }
         ruvia::test::drain_output(connection_, output_);
-        if (output_.empty()) {
-            co_return true;
+        if (!output_.empty()) {
+            co_await write_bytes(stream_, output_);
         }
-        std::error_code error;
-        co_await asio::async_write(stream_, asio::buffer(output_), asio::redirect_error(asio::use_awaitable, error));
-        co_return !error;
     }
 
     [[nodiscard]] asio::awaitable<ruvia::http_stream_request_head_event> next_request(ruvia::function_ref<void(const ruvia::http2_event&)> receive = {}) {
         while (requests_.empty()) {
-            if (!co_await read(receive)) {
-                throw std::runtime_error("client ended HTTP/2 connection before request");
-            }
+            co_await read(receive);
         }
         auto request = std::move(requests_.front());
         requests_.pop_front();
@@ -150,23 +147,26 @@ public:
             }
         };
         while (!ended) {
-            if (!co_await read(receive)) {
-                throw std::runtime_error("client ended HTTP/2 connection before request EOF");
-            }
+            co_await read(receive);
         }
         co_return body;
     }
 
     [[nodiscard]] asio::awaitable<void> finish_drain() {
         while (!connection_.drain_final() || connection_.wants_write()) {
-            if (!co_await read()) {
-                throw std::runtime_error("client ended HTTP/2 connection during drain");
-            }
+            co_await read();
         }
     }
 
     [[nodiscard]] asio::awaitable<void> read_until_end(ruvia::function_ref<void(const ruvia::http2_event&)> receive = {}) {
-        while (co_await read(receive)) {
+        try {
+            for (;;) {
+                co_await read(receive);
+            }
+        } catch (const std::system_error& error) {
+            if (!is_disconnect(error.code())) {
+                throw;
+            }
         }
     }
 
@@ -203,15 +203,9 @@ public:
         stream_.lowest_layer().shutdown(asio::socket_base::shutdown_send, ignored);
     }
 
-    [[nodiscard]] asio::awaitable<bool> read(ruvia::function_ref<void(const ruvia::http2_event&)> receive = {}) {
-        if (!co_await flush()) {
-            co_return false;
-        }
-        std::error_code error;
-        const auto count = co_await stream_.async_read_some(asio::buffer(input_), asio::redirect_error(asio::use_awaitable, error));
-        if (error) {
-            co_return false;
-        }
+    [[nodiscard]] asio::awaitable<void> read(ruvia::function_ref<void(const ruvia::http2_event&)> receive = {}) {
+        co_await flush();
+        const auto count = co_await stream_.async_read_some(asio::buffer(input_), asio::use_awaitable);
         const std::string_view bytes(input_.data(), count);
         static constexpr std::string_view ping_header("\0\0\x08\x06\0", 5);
         for (auto at = bytes.find(ping_header); at != std::string_view::npos; at = bytes.find(ping_header, at + 1)) {
@@ -237,16 +231,21 @@ public:
                 break;
             }
         }
-        co_return co_await flush();
+        co_await flush();
     }
 
     [[nodiscard]] asio::awaitable<void> drain_silently() {
-        for (std::error_code ec; !ec;) {
-            (void)co_await stream_.async_read_some(asio::buffer(input_), asio::redirect_error(asio::use_awaitable, ec));
+        const auto error = co_await drain_until_error(stream_);
+        if (!is_disconnect(error)) {
+            throw std::system_error(error, "waiting for the HTTP/2 client to close");
         }
     }
 
 private:
+    [[nodiscard]] static bool is_disconnect(std::error_code error) noexcept {
+        return error == asio::error::eof || error == asio::ssl::error::stream_truncated || error == asio::error::connection_reset || error == asio::error::connection_aborted || error == asio::error::broken_pipe || error == asio::error::shut_down;
+    }
+
     stream_type stream_;
     scripted_origin::scoped_watch watched_;
     ruvia::http2_connection connection_;
@@ -311,15 +310,15 @@ TEST(Ruvia, http2_client_multiplexing_capacity_and_cold_start_waiter_cancel) {
     run_h2(
         [](scripted_origin& origin) -> asio::awaitable<void> {
         tcp_origin_connection c0(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
-        (void)co_await c0.flush(1U);
+        co_await c0.flush(1U);
         tcp_origin_connection c1(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
-        (void)co_await c1.flush(2U);
+        co_await c1.flush(2U);
         auto w0 = co_await c0.next_request();
         auto w1 = co_await c1.next_request();
         c1.respond(std::move(w1), "");
-        (void)co_await c1.flush();
+        co_await c1.flush();
         c0.respond(std::move(w0), "");
-        (void)co_await c0.flush();
+        co_await c0.flush();
         auto sat = co_await c0.next_request();
         auto avail = co_await c1.next_request();
         auto rerouted = co_await c1.next_request();
@@ -328,8 +327,8 @@ TEST(Ruvia, http2_client_multiplexing_capacity_and_cold_start_waiter_cancel) {
         c0.respond(std::move(sat), "");
         c1.respond(std::move(avail), "");
         c1.respond(std::move(rerouted), "");
-        (void)co_await c0.flush();
-        (void)co_await c1.flush();
+        co_await c0.flush();
+        co_await c1.flush();
         c0.close();
         c1.close();
     },
@@ -363,7 +362,7 @@ TEST(Ruvia, http2_client_multiplexing_capacity_and_cold_start_waiter_cancel) {
         tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
         cancel_second.request_stop();
         peer.respond(co_await peer.next_request(), "first-ok");
-        (void)co_await peer.flush();
+        co_await peer.flush();
         co_await peer.read_until_end();
     },
         [](ruvia::http_client_config&) {},
@@ -486,13 +485,13 @@ TEST(Ruvia, http2_websocket_selects_upgrade_only_before_extended_connect_submiss
                 auto head = co_await h2.next_request();
                 EXPECT_EQ(head.request_view().protocol_, "websocket");
                 h2.respond(std::move(head), "denied", ruvia::http_status::forbidden);
-                (void)co_await h2.flush();
+                co_await h2.flush();
             } else {
                 auto before = co_await h2.next_request();
                 EXPECT_EQ(before.stream_id(), 1U);
                 EXPECT_EQ(before.request_view().path_, "/before");
                 h2.respond(std::move(before), "first h2");
-                (void)co_await h2.flush();
+                co_await h2.flush();
                 co_await serve_upgrade(origin);
             }
             auto after = co_await h2.next_request();
@@ -558,9 +557,7 @@ TEST(Ruvia, http2_push_outlives_parent_and_releases_the_last_pool_slot) {
                 throw std::runtime_error("scripted push rejected");
             }
             peer.respond(std::move(parent), "parent");
-            if (!co_await peer.flush()) {
-                throw std::runtime_error("parent response failed");
-            }
+            co_await peer.flush();
             co_await origin.wait_for_release();
             peer.respond(std::move(*push), "asset");
             co_await peer.read_until_end();
@@ -609,9 +606,7 @@ TEST(Ruvia, http2_client_resets_foreign_push_with_protocol_error_only_on_promise
             }
         };
         while (!reset) {
-            if (!co_await peer.read(receive)) {
-                throw std::runtime_error("client disconnected before resetting foreign push");
-            }
+            co_await peer.read(receive);
         }
         peer.respond(std::move(parent), "parent");
         co_await peer.read_until_end();
@@ -631,7 +626,7 @@ TEST(Ruvia, http2_client_distinguishes_bodyless_requests_from_zero_length_and_st
     run_h2(
         [](scripted_origin& origin) -> asio::awaitable<void> {
         tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
-        (void)co_await peer.flush(1U);
+        co_await peer.flush(1U);
         const auto reply_204 = [&](const ruvia::http_stream_request_head_event& req) {
             ruvia::http_response resp;
             resp.status(ruvia::http_status::no_content);
@@ -704,7 +699,7 @@ TEST(Ruvia, http2_client_expect_continue_and_early_hints_isolation_across_stream
         run_h2(
             [&](scripted_origin& origin) -> asio::awaitable<void> {
             tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
-            (void)co_await peer.flush(1U);
+            co_await peer.flush(1U);
             auto upload = co_await peer.next_request(observe);
             const auto upload_req = upload.build_request();
             EXPECT_EQ(upload_req.header("expect"), "100-continue");
@@ -761,19 +756,20 @@ TEST(Ruvia, http2_client_expect_continue_and_early_hints_isolation_across_stream
         tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
         const auto hinted = co_await peer.next_request();
         auto& conn = peer.connection();
-        if (!conn.submit_interim_response_head(hinted.stream_id(), ruvia::http_interim_response_head(ruvia::http_status::early_hints, first_fields)) || !co_await peer.flush()) {
+        if (!conn.submit_interim_response_head(hinted.stream_id(), ruvia::http_interim_response_head(ruvia::http_status::early_hints, first_fields))) {
             throw std::runtime_error("first 103 rejected");
         }
+        co_await peer.flush();
         auto sibling = co_await peer.next_request();
         ruvia::http_response final;
         final.header("link", "</index>; rel=canonical");
         final.body("hinted response");
         if (!conn.submit_interim_response_head(hinted.stream_id(), ruvia::http_interim_response_head(ruvia::http_status::early_hints, second_fields)) ||
             !conn.submit_response_head(hinted.stream_id(), final) ||
-            conn.submit_data(hinted.stream_id(), final.body(), ruvia::http_stream_end::end_stream, final.body().size()).status_ != ruvia::http_data_submit_status::complete ||
-            !co_await peer.flush()) {
+            conn.submit_data(hinted.stream_id(), final.body(), ruvia::http_stream_end::end_stream, final.body().size()).status_ != ruvia::http_data_submit_status::complete) {
             throw std::runtime_error("remaining response rejected");
         }
+        co_await peer.flush();
         peer.respond(std::move(sibling), "sibling response");
         co_await peer.read_until_end();
     },
@@ -856,10 +852,10 @@ TEST(Ruvia, http2_client_drains_trailered_stream_after_dropping_sibling) {
         auto next = co_await peer.next_request(receive);
         constexpr std::array trailers{ruvia::http_header_view{"ETag", "\"finished\""}};
         if (conn.submit_data(slow.stream_id(), tail, ruvia::http_stream_end::keep_open, tail.size()).consumed_bytes_ != tail.size() ||
-            conn.finish_response(slow.stream_id(), ruvia::validate_http_response_trailers(trailers)) != ruvia::http_finish_status::accepted ||
-            !co_await peer.flush()) {
+            conn.finish_response(slow.stream_id(), ruvia::validate_http_response_trailers(trailers)) != ruvia::http_finish_status::accepted) {
             throw std::runtime_error("trailing response rejected");
         }
+        co_await peer.flush();
         peer.respond(std::move(next), "reused");
         co_await peer.read_until_end(receive);
     },
@@ -914,9 +910,7 @@ TEST(Ruvia, http2_client_upload_progress_renews_write_and_response_inactivity) {
         while (!ended) {
             delay.expires_after(30ms);
             co_await delay.async_wait(asio::use_awaitable);
-            if (!co_await peer.read(consume)) {
-                co_return;
-            }
+            co_await peer.read(consume);
         }
         EXPECT_EQ(received, payload);
         peer.respond(std::move(request), "received");
@@ -942,17 +936,17 @@ TEST(Ruvia, http2_client_stream_timeout_idle_goaway_and_ping_liveness) {
         {
             tcp_origin_connection silent(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
             ++connections;
-            (void)co_await silent.flush();
+            co_await silent.flush();
             silent.respond(co_await silent.next_request(), "prime");
-            (void)co_await silent.flush();
+            co_await silent.flush();
             [[maybe_unused]] const auto held = co_await silent.next_request();
             co_await silent.read_until_end();
         }
         tcp_origin_connection fresh(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
         ++connections;
-        (void)co_await fresh.flush();
+        co_await fresh.flush();
         fresh.respond(co_await fresh.next_request(), "fresh");
-        (void)co_await fresh.flush();
+        co_await fresh.flush();
         co_await fresh.read_until_end();
     },
         [](ruvia::http_client_config& cfg) {
@@ -971,13 +965,13 @@ TEST(Ruvia, http2_client_stream_timeout_idle_goaway_and_ping_liveness) {
     run_h2(
         [](scripted_origin& origin) -> asio::awaitable<void> {
         tcp_origin_connection only(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
-        (void)co_await only.flush();
+        co_await only.flush();
         [[maybe_unused]] const auto stalled = co_await only.next_request();
         origin.advance();
         only.respond(co_await only.next_request(), "answered");
-        (void)co_await only.flush();
+        co_await only.flush();
         only.respond(co_await only.next_request(), "after");
-        (void)co_await only.flush();
+        co_await only.flush();
         co_await only.read_until_end();
     },
         [](ruvia::http_client_config& cfg) {
@@ -1002,7 +996,7 @@ TEST(Ruvia, http2_client_stream_timeout_idle_goaway_and_ping_liveness) {
         [&saw_goaway](scripted_origin& origin) -> asio::awaitable<void> {
         tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
         peer.respond(co_await peer.next_request(), "ok");
-        (void)co_await peer.flush();
+        co_await peer.flush();
         co_await peer.read_until_end();
         saw_goaway = peer.goaway_received();
         origin.advance();
@@ -1027,12 +1021,10 @@ TEST(Ruvia, http2_client_stream_timeout_idle_goaway_and_ping_liveness) {
                 co_return;
             }
             while (peer.pings_received() < 2) {
-                if (!co_await peer.read()) {
-                    throw std::runtime_error("client closed before two liveness PINGs");
-                }
+                co_await peer.read();
             }
             peer.respond(std::move(pending), "ok");
-            (void)co_await peer.flush();
+            co_await peer.flush();
             co_await peer.read_until_end();
         },
             [](ruvia::http_client_config& cfg) {
@@ -1058,7 +1050,7 @@ TEST(Ruvia, http2_client_draining_session_bounds_acquire_and_yields_to_free_slot
     run_h2(
         [](scripted_origin& origin) -> asio::awaitable<void> {
         tcp_origin_connection first(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
-        (void)co_await first.flush();
+        co_await first.flush();
         [[maybe_unused]] const auto held = co_await first.next_request();
         EXPECT_EQ(first.connection().begin_drain(), ruvia::http_submit_status::accepted);
         co_await first.finish_drain();
@@ -1081,28 +1073,28 @@ TEST(Ruvia, http2_client_draining_session_bounds_acquire_and_yields_to_free_slot
     run_h2(
         [](scripted_origin& origin) -> asio::awaitable<void> {
         tcp_origin_connection draining(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
-        (void)co_await draining.flush();
+        co_await draining.flush();
         [[maybe_unused]] const auto held = co_await draining.next_request();
         origin.advance();
         auto c = co_await draining.next_request();
         origin.advance();
         tcp_origin_connection closing(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
-        (void)co_await closing.flush();
+        co_await closing.flush();
         auto b = co_await closing.next_request();
         origin.advance();
         closing.respond(std::move(b), "b");
-        (void)co_await closing.flush();
+        co_await closing.flush();
         closing.end_output();
         co_await origin.wait_for_release();
         draining.respond(std::move(c), "c");
-        (void)co_await draining.flush();
+        co_await draining.flush();
         EXPECT_EQ(draining.connection().begin_drain(), ruvia::http_submit_status::accepted);
         co_await draining.finish_drain();
         origin.advance();
         tcp_origin_connection fresh(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
-        (void)co_await fresh.flush();
+        co_await fresh.flush();
         fresh.respond(co_await fresh.next_request(), "next");
-        (void)co_await fresh.flush();
+        co_await fresh.flush();
         co_await closing.read_until_end();
         co_await fresh.read_until_end();
         co_await draining.read_until_end();
@@ -1310,7 +1302,7 @@ TEST(Ruvia, http2_client_http11_required_respects_each_request_and_delivered_hin
             EXPECT_EQ(request.request_view().path_, path);
             if (path == "/hints") {
                 EXPECT_TRUE(peer.connection().submit_interim_response_head(request.stream_id(), ruvia::http_interim_response_head(ruvia::http_status::early_hints)));
-                (void)co_await peer.flush();
+                co_await peer.flush();
             }
             peer.refuse(std::move(request), ruvia::http2_error_code::http11_required);
         }
@@ -1375,17 +1367,17 @@ TEST(Ruvia, http2_client_retries_idempotent_only_preserves_headers_and_handles_h
         {
             tcp_origin_connection first(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
             ++connections;
-            (void)co_await first.flush();
+            co_await first.flush();
             first.respond(co_await first.next_request(), "prime");
-            (void)co_await first.flush();
+            co_await first.flush();
             (void)co_await first.next_request();
             first.close();
         }
         tcp_origin_connection second(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
         ++connections;
-        (void)co_await second.flush();
+        co_await second.flush();
         second.respond(co_await second.next_request(), "retried");
-        (void)co_await second.flush();
+        co_await second.flush();
         (void)co_await second.next_request();
         second.close();
         std::error_code ec;
@@ -1417,13 +1409,11 @@ TEST(Ruvia, http2_client_retries_idempotent_only_preserves_headers_and_handles_h
             }
         };
         tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable), {.observers_ = {.frame_observer_ = observe, .context_ = &acks}});
-        (void)co_await peer.flush(0U);
+        co_await peer.flush(0U);
         while (acks < 2) {
-            if (!co_await peer.read()) {
-                throw std::runtime_error("client closed before SETTINGS ACK");
-            }
+            co_await peer.read();
         }
-        (void)co_await peer.flush(1U);
+        co_await peer.flush(1U);
         auto head = co_await peer.next_request();
         const auto received = head.build_request();
         EXPECT_TRUE(received.header("cookie") == caller + "; mode=b" && received.header("x-last") == "kept");
@@ -1449,14 +1439,14 @@ TEST(Ruvia, http2_client_retries_idempotent_only_preserves_headers_and_handles_h
     run_h2(
         [](scripted_origin& origin) -> asio::awaitable<void> {
         tcp_origin_connection only(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
-        (void)co_await only.flush(1U);
+        co_await only.flush(1U);
         auto held = co_await only.next_request();
         origin.advance();
         co_await origin.wait_for_release();
         only.respond(std::move(held), "held");
-        (void)co_await only.flush();
+        co_await only.flush();
         only.respond(co_await only.next_request(), "after");
-        (void)co_await only.flush();
+        co_await only.flush();
         co_await only.read_until_end();
     },
         [](ruvia::http_client_config& cfg) {
@@ -1487,15 +1477,15 @@ TEST(Ruvia, http2_client_retries_idempotent_only_preserves_headers_and_handles_h
             tls_stream stream(co_await origin.acceptor().async_accept(asio::use_awaitable), identity.context_);
             co_await stream.async_handshake(asio::ssl::stream_base::server, asio::use_awaitable);
             http2_origin_connection<tls_stream> refusing(origin, std::move(stream));
-            (void)co_await refusing.flush();
+            co_await refusing.flush();
             auto req = co_await refusing.next_request();
             const std::array hints{ruvia::http_header_view{"link", "</stale.css>; rel=preload"}};
             if (!refusing.connection().submit_interim_response_head(req.stream_id(), ruvia::http_interim_response_head(ruvia::http_status::early_hints, hints))) {
                 throw std::runtime_error("103 rejected");
             }
-            (void)co_await refusing.flush();
+            co_await refusing.flush();
             refusing.refuse(std::move(req), ruvia::http2_error_code::http11_required);
-            (void)co_await refusing.flush();
+            co_await refusing.flush();
             co_await refusing.read_until_end();
         }
         tls_stream stream(co_await origin.acceptor().async_accept(asio::use_awaitable), identity.context_);

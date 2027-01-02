@@ -617,6 +617,46 @@ ruvia::task<void> run_cold_dispatch_cancellation(asio::io_context& io, const ruv
     EXPECT_TRUE(probe.cancelled && state->live_ == 0U && state->destroyed_ == 1U);
 }
 
+ruvia::task<void> run_deferred_subrequest(asio::io_context& io, const ruvia::worker_ref& loop) {
+    struct state final {
+        std::optional<ruvia::task<ruvia::dispatch_response>> pending_;
+        std::string label_{"router-state"};
+    } probe;
+    class controller final {
+    public:
+        static void routes(ruvia::routes& r) {
+            r.get("/outer", &controller::outer);
+            r.get("/inner", &controller::inner);
+        }
+
+    private:
+        ruvia::task<ruvia::http_response> outer(ruvia::buffered_context& c) {
+            c.worker_state<state>().pending_.emplace(c.dispatch({.method_ = "GET", .target_ = "/inner"}));
+            co_return ruvia::response::text("outer");
+        }
+        ruvia::task<ruvia::http_response> inner(ruvia::buffered_context& c) {
+            co_return ruvia::response::text(c.worker_state<state>().label_);
+        }
+    };
+    ruvia::router routes(loop);
+    routes.bind_worker_state(probe).controller<controller>();
+    routes.freeze();
+    co_await with_h1_server(io, loop, {.request_stream_ = [&routes, &probe](ruvia::request_stream& s) -> ruvia::task<void> {
+        co_await routes.dispatch(s);
+        if (!probe.pending_) {
+            ADD_FAILURE() << "missing subrequest";
+            co_return;
+        }
+        const auto child = co_await std::move(*probe.pending_);
+        s.response().overrides().header("X-Child", child.body());
+    }},
+        {}, [](ruvia::http_client& client, asio::ip::tcp::endpoint, ruvia::http_server&) -> ruvia::task<void> {
+        auto response = unwrap_client(co_await client.executor().get("/outer").send());
+        EXPECT_EQ(response.header("X-Child"), "router-state");
+        EXPECT_EQ(co_await read_response_text(response), "outer");
+    });
+}
+
 ruvia::task<void> dispatch_deferred(ruvia::router& dr, ruvia::request_stream& rs) {
     co_await dr.dispatch(rs);
     rs.response().overrides().remove_header("X-Temporary-Policy");
@@ -1439,6 +1479,9 @@ TEST(Ruvia, public_router_freeze_rejects_ambiguity_and_rolls_back_lifetimes) {
 }
 TEST(Ruvia, public_router_retains_cold_dispatch_after_facade_destruction_and_joins_cancellation) {
     request_stream_test::run_io_loop<&public_router_test::run_cold_dispatch_cancellation>();
+}
+TEST(Ruvia, public_router_deferred_subrequest_keeps_its_routes_and_worker_state) {
+    request_stream_test::run_io_loop<&public_router_test::run_deferred_subrequest>();
 }
 TEST(Ruvia, public_router_applies_host_representation_policies_rate_limit_and_406_recovery) {
     request_stream_test::run_io_loop<&public_router_test::run_representation_policy_and_rate_limit>();
