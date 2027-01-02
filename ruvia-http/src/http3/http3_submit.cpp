@@ -251,6 +251,16 @@ void http3_connection::impl::request_id_history::commit(std::int64_t id, std::si
     }
 }
 
+bool http3_connection::impl::request_id_history::retire_before_submission(std::int64_t id) {
+    // QUIC can reset a stream in Ready, before any HEADERS (RFC 9000 §3.1).
+    const auto slot = prepare(id);
+    if (!slot) {
+        return false;
+    }
+    commit(id, *slot);
+    return true;
+}
+
 http_submit_status http3_connection::impl::submit_request_head(http_stream_id stream_id, const http_request_head_view& request, std::span<const http_header> offer) {
     if (connection_error_) {
         return http_submit_status::closed;

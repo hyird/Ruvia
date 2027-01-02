@@ -1130,6 +1130,27 @@ TEST(Ruvia, http2_client_draining_session_bounds_acquire_and_yields_to_free_slot
     });
 }
 
+TEST(Ruvia, http2_client_preserves_protocol_failure_immediately_after_settings) {
+    run_h2(
+        [](scripted_origin& origin) -> asio::awaitable<void> {
+        auto socket = co_await origin.acceptor().async_accept(asio::use_awaitable);
+        auto watched = origin.watch_scoped(socket.lowest_layer());
+        origin.stop_accepting();
+        // A full extension frame puts the invalid PING beyond the preface
+        // read, but both can already be queued when the session reader starts.
+        std::string wire;
+        ruvia::test::append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, {});
+        ruvia::test::append_frame(wire, static_cast<ruvia::http2_frame_type>(0xf0), 0, 0, std::string(ruvia::http2_default_max_frame_size, 'x'));
+        ruvia::test::append_frame(wire, ruvia::http2_frame_type::ping, 0, 1, "12345678");
+        co_await write_bytes(socket, wire);
+        (void)co_await drain_until_error(socket);
+    },
+        [](ruvia::http_client_config&) {},
+        [](ruvia::http_client& client) -> ruvia::task<void> {
+        EXPECT_EQ(co_await client_error_code(client.executor().get("/first").send()), ruvia::make_error_code(ruvia::http_client_errc::protocol_error));
+    });
+}
+
 TEST(Ruvia, http2_client_never_replays_incomplete_headers_on_a_reused_session) {
     run_h2(
         [](scripted_origin& origin) -> asio::awaitable<void> {

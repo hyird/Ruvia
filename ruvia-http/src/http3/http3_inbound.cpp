@@ -305,10 +305,16 @@ int http3_connection::impl::stop_sending_callback(nghttp3_conn*, std::int64_t st
         return 0;
     }
     return callback_guard(self, [&] {
-        auto* stream = self.find_stream(stream_id);
+        // Beyond GOAWAY nghttp3 rejects before begin_headers. Keep the local
+        // decision so a peer echo cannot become a new abort at retirement.
+        const bool rejected = error == NGHTTP3_H3_REQUEST_REJECTED;
+        auto* stream = rejected ? &self.ensure_stream(stream_id) : self.find_stream(stream_id);
         if (stream != nullptr) {
             if (stream->message_.read_aborted()) {
                 return;
+            }
+            if (rejected) {
+                stream->disposition_ = stream_disposition::rejected_request;
             }
             self.mark_stream_read_aborted(*stream);
             stream->note_abort(http_stream_close_source::local);
@@ -450,6 +456,9 @@ http3_transport_status http3_connection::impl::shutdown_stream(std::int64_t stre
     }
     const stream_halves halves{.read_ = action == http3_transport_action::reset_stream, .write_ = action == http3_transport_action::stop_sending};
     auto* stream = stream_for_shutdown(stream_id);
+    if (!stream && role_ == http_connection_role::client && (stream_id & 3) == 0) {
+        return http3_transport_status::accepted;
+    }
     // Evaluate before RESET_STREAM aborts the read half. A later STOP_SENDING
     // cannot turn an already cancelled response into a rejected request.
     const bool rejected = peer_error && peer_rejected_request(stream, *peer_error);

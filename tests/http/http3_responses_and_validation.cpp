@@ -1204,6 +1204,15 @@ TEST(Ruvia, http3_final_goaway_cancels_unanswered_upload_and_rejects_late_reques
     ASSERT_EQ(out.stream_id_, 11U);
     ASSERT_EQ(out.byte_size(), 1U);
     EXPECT_EQ(ruvia::as_chars(out.buffers_.front()), "\x44");
+
+    // A reset echo must not obscure the server's original GOAWAY rejection.
+    server_log.clear();
+    ASSERT_EQ(peers.server_.shutdown_stream_read(4, ruvia::http3_error_code::request_rejected), ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(peers.server_.close_stream(4, ruvia::http3_error_code::request_rejected, std::nullopt), ruvia::http3_transport_status::accepted);
+    drain_events(peers.server_, server_log);
+    ASSERT_EQ(server_log.sequence_, "C");
+    EXPECT_EQ(server_log.closes_.front().source(), ruvia::http_stream_close_source::local);
+    EXPECT_EQ(server_log.closes_.front().error(), ruvia::http3_error_code::request_rejected);
 }
 
 TEST(Ruvia, http3_connection_exposes_native_memory_budget_and_unified_data_end_stream) {

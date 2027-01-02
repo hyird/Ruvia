@@ -2953,7 +2953,7 @@ if (const auto cookie = ruvia::parse_set_cookie(value)) {
 - 未指定的成员保留接收语义；指定 `""` 可清空值、移除 `Path` 或 `Domain`，`omit` 移除标志。`same_site_`、`expires_`、`max_age_` 的外层空值表示不变，内层空值表示移除，例如 `.max_age_ = std::optional<std::chrono::seconds>{}`。借用的原文及补丁文本须保持不变直到调用结束。
 - 已知属性按接收算法取有效结果，不重复输出。缺失或回退到默认路径时不擅自加 `Path=/`；`Domain` 去掉一个前导点；保留引号、`HttpOnly`、`Secure`、`SameSite`、`Partitioned`。`Priority` 等扩展按原顺序保留在已知属性之后，不猜测其含义。
 - 历史 `Expires` 日期转为 IMF-fixdate。正 `Max-Age` 保留原秒数，不套用接收端 400 天上限。收到的非正 `Max-Age` 优先于 `Expires`，按删除语义生成 `Expires=Thu, 01 Jan 1970 00:00:00 GMT`；显式设置 `max_age_` 时与 `cookie_options` 相同，零表示删除、负值非法。
-- 无法保留的寿命（正秒数超出 `int64_t` 或日期被系统时钟钳制）返回 `unrepresentable_lifetime`；扩展重复或不符合生成语法返回 `invalid_extension`；不满足 `set_cookie_plan` 的规则（如无名、前缀限制、日期早于 1900 年）返回 `invalid_cookie`；长度不可表示返回 `too_large`。不返回部分结果，分配失败仍抛 `std::bad_alloc`。调用方可选择保留原行、调整补丁或拒绝响应。
+- 重写保留原始 `Expires` 的整秒日期（1900–9999 年），不受 `expires()` 为本机时钟所做的钳制影响。正 `Max-Age` 超出 `int64_t` 时返回 `unrepresentable_lifetime`；扩展重复或不符合生成语法返回 `invalid_extension`；不满足 `set_cookie_plan` 的规则（如无名、前缀限制、日期早于 1900 年）返回 `invalid_cookie`；长度不可表示返回 `too_large`。不返回部分结果，分配失败仍抛 `std::bad_alloc`。调用方可选择保留原行、调整补丁或拒绝响应。
 
 ### 9.5 [`"ruvia/http_cookie_jar.h"`](../ruvia-http/include/ruvia/http_cookie_jar.h)
 <a id="api-http-cookie-jar-h"></a>

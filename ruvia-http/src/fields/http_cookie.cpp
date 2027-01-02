@@ -96,7 +96,18 @@ inline constexpr std::size_t max_cookie_attribute_value_bytes = 1024;
 
 namespace ruvia {
 
+namespace {
+
+[[nodiscard]] std::optional<std::chrono::sys_seconds> cookie_wire_expiry(std::optional<std::chrono::system_clock::time_point> expires) noexcept {
+    return expires ? std::optional(std::chrono::floor<std::chrono::seconds>(*expires)) : std::nullopt;
+}
+
+}  // namespace
+
 set_cookie_plan::set_cookie_plan(borrowed_text name, borrowed_text value, const cookie_options& options) :
+    set_cookie_plan(name, value, options, cookie_wire_expiry(options.expires_)) {}
+
+set_cookie_plan::set_cookie_plan(borrowed_text name, borrowed_text value, const cookie_options& options, std::optional<std::chrono::sys_seconds> expires) :
     name_(name.view()),
     value_(value.view()),
     path_(options.path_),
@@ -109,10 +120,11 @@ set_cookie_plan::set_cookie_plan(borrowed_text name, borrowed_text value, const 
     partitioned_(detail::cookie_attribute_emitted(options.partitioned_)) {
     // max-age-av starts with a non-zero digit (RFC 10025 §4.1.1);
     // an immediate expiry is written as the past deletion Expires instead.
-    const bool expire_now = options.max_age_.has_value() && options.max_age_->count() == 0;
-    if (expire_now || options.expires_.has_value()) {
-        const auto expires = expire_now ? cookie_deletion_expires : *options.expires_;
-        const auto seconds = std::chrono::floor<std::chrono::seconds>(expires.time_since_epoch()).count();
+    if (options.max_age_ == std::chrono::seconds::zero()) {
+        expires = std::chrono::floor<std::chrono::seconds>(cookie_deletion_expires);
+    }
+    if (expires) {
+        const auto seconds = expires->time_since_epoch().count();
         if (!std::in_range<std::time_t>(seconds)) {
             throw std::invalid_argument("cookie Expires is not representable");
         }
@@ -811,7 +823,6 @@ tl::expected<std::string, set_cookie_rewrite_error> http_set_cookie_view::rewrit
         .path_ = patch.path_.value_or(path_),
         .domain_ = patch.domain_.value_or(domain_),
         .same_site_ = patch.same_site_.value_or(same_site_),
-        .expires_ = patch.expires_.value_or(expires()),
         .http_only_ = patch.http_only_.value_or(policy(http_only())),
         .secure_ = patch.secure_.value_or(policy(secure())),
         .partitioned_ = patch.partitioned_.value_or(policy(partitioned())),
@@ -824,12 +835,12 @@ tl::expected<std::string, set_cookie_rewrite_error> http_set_cookie_view::rewrit
         // §5.6.2: zero and negative values both override Expires and delete.
         options.max_age_ = std::chrono::seconds{(std::max)(std::int64_t{0}, *max_age_seconds_)};
     }
-    if (options.max_age_ != std::chrono::seconds::zero() && !patch.expires_ && expires_ && std::chrono::floor<std::chrono::seconds>(*options.expires_) != *expires_) {
-        return tl::unexpected(error::unrepresentable_lifetime);
-    }
+    // Only jar storage needs native clock ticks. Preserve the wire year even
+    // when the system clock cannot represent it at its native precision.
+    const auto expires = patch.expires_ ? cookie_wire_expiry(*patch.expires_) : expires_;
 
     try {
-        const set_cookie_plan plan(patch.name_.value_or(name_), patch.value_.value_or(value_), options);
+        const set_cookie_plan plan(patch.name_.value_or(name_), patch.value_.value_or(value_), options, expires);
         std::string wire;
         wire.reserve(saturating_add(plan.size(), extension_bytes_));
         wire.resize(plan.size());

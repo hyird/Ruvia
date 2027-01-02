@@ -809,12 +809,15 @@ ruvia::task<void> run_connect_protocol_validation_and_body_quota_accounting(asio
 
         r.post(
             "/capped",
-            [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+            [&](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
             EXPECT_TRUE(co_await fails_with_errc(c.body().read_text({.timeout_ = 20ms}), std::errc::timed_out));
+            c1_done = true;
+            chunk_read.notify();
             (void)co_await read_all_text(c.body().stream());
             co_return ruvia::response::text("unreachable");
         },
             ruvia::body_limit{100});
+        r.post("/resume-at-eof", &read_body_text_handler, ruvia::body_limit{4});
         r.post("/stream-then-buffer", [&](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
             std::string pfx((co_await c.body().stream().read_text()).value_or(""));
             c1_done = true;
@@ -846,19 +849,15 @@ ruvia::task<void> run_connect_protocol_validation_and_body_quota_accounting(asio
         EXPECT_EQ(ec, std::errc{});
         return std::string(hex.data(), end).append("\r\n").append(s).append("\r\n");
     };
-    const auto send_two_chunks = [&](asio::ip::tcp::endpoint ep, std::string_view path, std::string_view a, std::string_view b, bool sleep_gap, bool wait2) -> ruvia::task<std::string> {
+    const auto send_two_chunks = [&](asio::ip::tcp::endpoint ep, std::string_view path, std::string_view a, std::string_view b, bool wait2 = false) -> ruvia::task<std::string> {
         c1_done = c2_done = false;
         asio::ip::tcp::socket sock(io);
         co_await async_connect_raw(sock, ep);
         co_await async_write_raw(sock, "POST " + std::string(path) + " HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" + chunk_wire(a));
-        if (sleep_gap) {
-            (void)co_await ruvia::sleep_for(loop, 40ms);
-        } else {
-            while (!c1_done) {
-                co_await chunk_read.wait();
-            }
+        while (!c1_done) {
+            co_await chunk_read.wait();
         }
-        co_await async_write_raw(sock, chunk_wire(b) + (wait2 ? "" : "0\r\n\r\n"));
+        co_await async_write_raw(sock, chunk_wire(b) + (wait2 || b.empty() ? "" : "0\r\n\r\n"));
         if (wait2) {
             while (!c2_done) {
                 co_await chunk_read.wait();
@@ -870,11 +869,19 @@ ruvia::task<void> run_connect_protocol_validation_and_body_quota_accounting(asio
         sock.close(ec);
         co_return reply;
     };
-    co_await with_h1_server(io, loop, {.request_stream_ = [&](ruvia::request_stream& s) {
-        return routes.dispatch(s);
+    co_await with_h1_server(io, loop, {.request_stream_ = [&](ruvia::request_stream& s) -> ruvia::task<void> {
+        if (s.request().path() == "/resume-at-eof") {
+            EXPECT_TRUE(co_await fails_with_errc(s.body().read_text({.timeout_ = 20ms}), std::errc::timed_out));
+            c1_done = true;
+            chunk_read.notify();
+            (void)co_await s.body().read_text();
+        }
+        co_await routes.dispatch(s);
     }},
         {}, [&](ruvia::http_client&, asio::ip::tcp::endpoint ep, ruvia::http_server&) -> ruvia::task<void> {
-        EXPECT_TRUE((co_await send_two_chunks(ep, "/capped", std::string(60, 'a'), std::string(80, 'b'), true, false)).starts_with("HTTP/1.1 413 "));
+        const auto resumed = co_await send_two_chunks(ep, "/resume-at-eof", "abcd", "");
+        EXPECT_TRUE(resumed.starts_with("HTTP/1.1 200 ") && resumed.ends_with("\r\n\r\nabcd")) << resumed;
+        EXPECT_TRUE((co_await send_two_chunks(ep, "/capped", std::string(60, 'a'), std::string(80, 'b'))).starts_with("HTTP/1.1 413 "));
     });
     ruvia::server_config cfg{};
     cfg.max_buffered_body_bytes_ = 16;
@@ -883,10 +890,10 @@ ruvia::task<void> run_connect_protocol_validation_and_body_quota_accounting(asio
         return routes.dispatch(s);
     }},
         cfg, [&](ruvia::http_client&, asio::ip::tcp::endpoint ep, ruvia::http_server&) -> ruvia::task<void> {
-        const auto exact = co_await send_two_chunks(ep, "/stream-then-buffer", "0123456789", "abcdef", false, false);
+        const auto exact = co_await send_two_chunks(ep, "/stream-then-buffer", "0123456789", "abcdef");
         EXPECT_TRUE(exact.starts_with("HTTP/1.1 200 ") && exact.ends_with("\r\n\r\n0123456789|abcdef")) << exact;
-        EXPECT_TRUE((co_await send_two_chunks(ep, "/stream-then-buffer", "0123456789", "abcdefg", false, false)).starts_with("HTTP/1.1 413 "));
-        EXPECT_TRUE((co_await send_two_chunks(ep, "/stream-over-then-buffer", "0123456789", "abcdefghij", false, true)).starts_with("HTTP/1.1 413 "));
+        EXPECT_TRUE((co_await send_two_chunks(ep, "/stream-then-buffer", "0123456789", "abcdefg")).starts_with("HTTP/1.1 413 "));
+        EXPECT_TRUE((co_await send_two_chunks(ep, "/stream-over-then-buffer", "0123456789", "abcdefghij", true)).starts_with("HTTP/1.1 413 "));
     });
 }
 

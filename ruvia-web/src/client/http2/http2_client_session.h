@@ -149,6 +149,7 @@ private:
     std::chrono::steady_clock::time_point last_input_{};
     std::chrono::steady_clock::time_point ping_sent_at_{};
     client_transport_result close_result_{};
+    std::exception_ptr close_failure_;
     bool failed_{false};
     bool draining_{false};
     bool writing_{false};

@@ -245,6 +245,7 @@ public:
     public:
         [[nodiscard]] std::optional<std::size_t> prepare(std::int64_t id);
         void commit(std::int64_t id, std::size_t index) noexcept;
+        [[nodiscard]] bool retire_before_submission(std::int64_t id);
 
     private:
         struct gap final {

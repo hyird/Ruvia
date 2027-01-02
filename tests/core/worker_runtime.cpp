@@ -28,7 +28,9 @@
 #include "core/handoff_fixture.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/async_event.h"
+#include "ruvia/blocking_pool.h"
 #include "ruvia/move_only_function.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_combinators.h"
 #include "ruvia/worker_cancellation.h"
@@ -274,6 +276,7 @@ TEST(Ruvia, worker_runtime_shutdown_ends_local_delivery_after_detach) {
         stop.request_stop();
         registration.reset();
         EXPECT_THROW(registration.arm(worker, stop.token(), cancel), std::logic_error);
+        EXPECT_THROW((void)ruvia::operation_abort_guard(worker, {}, cancel, "detached"), std::logic_error);
         ruvia::worker_timer_registration timer;
         EXPECT_THROW((void)timer.schedule(worker, std::chrono::steady_clock::now(), [](ruvia::worker_timer_status) noexcept {}), std::logic_error);
     },
@@ -300,20 +303,23 @@ TEST(Ruvia, worker_runtime_shutdown_rejects_waits_without_a_resume_queue) {
 }
 
 TEST(Ruvia, worker_runtime_shutdown_rejects_blocking_waits_after_detach) {
+    ruvia::blocking_pool pool({.thread_count_ = 1});
     ruvia::worker_runtime peer;
     const auto answer = []() -> ruvia::task<int> {
         co_return 42;
     };
     auto root = peer.worker().submit(answer()).take_value();
-    ruvia::worker_runtime runtime;
+    ruvia::worker_runtime runtime({.blocking_pool_ = &pool});
     bool shutdown = false;
-    runtime.configure({.shutdown_ = [&shutdown, &root, &answer]() noexcept {
+    runtime.configure({.shutdown_ = [&shutdown, &root, &answer, &pool]() noexcept {
         shutdown = true;
+        EXPECT_THROW(pool.join(), std::logic_error);
         EXPECT_THROW((void)root.wait_for(std::chrono::milliseconds(1)), std::logic_error);
         EXPECT_THROW((void)ruvia::sync_wait(answer()), std::logic_error);
     }});
     runtime.join();
     EXPECT_TRUE(shutdown);
+    EXPECT_EQ(pool.post([] {}), ruvia::post_status::accepted);
     peer.join();
     EXPECT_EQ(std::move(root).take_value(), 42);
 }
@@ -1443,20 +1449,23 @@ TEST(RuviaDeathTest, worker_runtime_pool_and_group_reject_reentrant_join_without
             struct exit_probe final {
                 ruvia::worker_runtime& runtime_;
                 ruvia::worker_group& group_;
+                ruvia::blocking_pool& pool_;
                 bool& rejected_;
 
                 ~exit_probe() {
                     EXPECT_THROW(runtime_.join(), std::logic_error);
                     EXPECT_THROW((void)group_.join(), std::logic_error);
+                    EXPECT_THROW(pool_.join(), std::logic_error);
                     rejected_ = true;
                 }
             };
-            ruvia::worker_runtime runtime;
+            ruvia::blocking_pool pool({.thread_count_ = 1});
+            ruvia::worker_runtime runtime({.blocking_pool_ = &pool});
             ruvia::worker_group group;
             group.add(runtime);
             bool rejected = false;
-            ASSERT_TRUE(runtime.worker().post([&runtime, &group, &rejected] {
-                thread_local exit_probe probe{runtime, group, rejected};
+            ASSERT_TRUE(runtime.worker().post([&runtime, &group, &pool, &rejected] {
+                thread_local exit_probe probe{runtime, group, pool, rejected};
             }).accepted());
             if (launch) {
                 group.launch();

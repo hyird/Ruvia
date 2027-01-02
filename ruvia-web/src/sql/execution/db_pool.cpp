@@ -1053,6 +1053,11 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
     } catch (...) {
         failure = std::current_exception();
     }
+    // A local result-shape error or a lost reply does not undo DDL. Recheck
+    // cached statement metadata before this or another slot uses it again.
+    if (is_ddl_sql(sql, driver_type::driver)) {
+        increment_ddl_epoch();
+    }
     try {
         if ((!failure || commit != db_statement_commit::none) && !session_writes.empty()) {
             transaction.pending_->merge_from(std::move(session_writes));
@@ -1073,9 +1078,6 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
         std::rethrow_exception(failure);
     }
     if (!failure) {
-        if (is_ddl_sql(sql, driver_type::driver)) {
-            increment_ddl_epoch();
-        }
         operation.deliver();
         co_return std::move(*result);
     }
@@ -1267,6 +1269,11 @@ task<db_stream_result> db_pool<driver_type>::stream(std::string sql, std::vector
         }
         leave_lease_operation(index);
     } catch (...) {
+        // Non-row-producing DDL can have committed before stream admission
+        // rejects its shape, including when this connection remains reusable.
+        if (commit != db_statement_commit::none && is_ddl_sql(sql, driver_type::driver)) {
+            increment_ddl_epoch();
+        }
         if (db_slot_reusable_after(std::current_exception())) {
             connection.finish(db_connection_lease::outcome::drained);
         }

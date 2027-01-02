@@ -19,8 +19,8 @@ optional_operation_link::optional_operation_link(const operation_options& option
 
 operation_abort_guard::operation_abort_guard(const worker_ref& worker_value, const operation_options& options, function_ref<void() noexcept> interrupt, const char* operation_name) :
     operation_name_(operation_name) {
-    if (!worker_value.is_current()) {
-        throw std::logic_error("operation interrupt must be armed on its worker");
+    if (!detail::worker_ref_access::can_resume_here(worker_value)) {
+        throw std::logic_error("operation interrupt must be armed on its attached worker");
     }
     if (interrupt == nullptr || operation_name_ == nullptr) {
         throw std::invalid_argument("operation interrupt requires a callback and operation name");

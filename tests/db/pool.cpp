@@ -994,8 +994,13 @@ TEST(Ruvia, db_host_install_bind_clear_multi_alias_and_owned_value_contracts) {
 namespace {
 class pg_pre_sync_ddl_peer final {
 public:
-    explicit pg_pre_sync_ddl_peer(bool in_tx) :
-        in_tx_(in_tx),
+    enum class scenario {
+        pooled_batch,
+        transaction_batch,
+        stream,
+    };
+    explicit pg_pre_sync_ddl_peer(scenario mode) :
+        mode_(mode),
         acceptor_(io_) {
         const asio::ip::tcp::endpoint ep(asio::ip::make_address("127.0.0.1"), 0);
         acceptor_.open(ep.protocol());
@@ -1015,7 +1020,7 @@ public:
         }
     }
     db_config config() const {
-        return {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_, .username_ = "test", .password_ = "test", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "test", .pool_size_per_worker_ = 2, .statement_policy_ = db_statement_policy::cached};
+        return {.driver_ = db_driver::postgresql, .host_ = "127.0.0.1", .port_ = port_, .username_ = "test", .password_ = "test", .tls_ = {.mode_ = client_tls_mode::disabled}, .database_ = "test", .pool_size_per_worker_ = connection_count(), .statement_policy_ = db_statement_policy::cached};
     }
     void stop() noexcept {
         if (!stopping_.exchange(true, std::memory_order_acq_rel)) {
@@ -1027,6 +1032,9 @@ public:
     std::atomic<bool> saw_ddl_parse_{false}, saw_commit_parse_{false}, saw_sync_on_ddl_{false}, third_described_{false};
 
 private:
+    std::size_t connection_count() const noexcept {
+        return mode_ == scenario::stream ? 1U : 2U;
+    }
     struct pg_msg {
         char type_{'\0'};
         std::string body_{};
@@ -1096,7 +1104,7 @@ private:
         asio::write(s, asio::buffer(out), ec);
         return !ec;
     }
-    static bool serve_sync(asio::ip::tcp::socket& s, std::span<const std::string_view> cols, std::span<const std::string_view> row, std::string_view tag, char st, bool* saw_desc = nullptr, std::optional<pg_msg> init = std::nullopt) {
+    static bool serve_sync(asio::ip::tcp::socket& s, std::span<const std::string_view> cols, std::span<const std::string_view> row, std::string_view tag, char st, std::atomic<bool>* saw_desc = nullptr, std::optional<pg_msg> init = std::nullopt) {
         std::string out;
         for (;;) {
             const auto m = init ? std::exchange(init, std::nullopt) : read_msg(s);
@@ -1112,7 +1120,7 @@ private:
             } else if (m->type_ == 'D') {
                 if (!m->body_.empty() && m->body_[0] == 'S') {
                     if (saw_desc != nullptr) {
-                        *saw_desc = true;
+                        saw_desc->store(true, std::memory_order_release);
                     }
                     std::string pd;
                     put16(pd, 1);
@@ -1162,12 +1170,20 @@ private:
         if (!first || first->type_ == 'X') {
             return;
         }
-        if (first->type_ == 'P' && parse_sql(*first).starts_with("SELECT v FROM items")) {
+        if (first->type_ == 'P' && parse_sql(*first).starts_with("SELECT * FROM items")) {
             const std::array<std::string_view, 1> c1{"v"}, r1{"v1"}, r2{"v2"};
             const std::array<std::string_view, 2> c2{"v", "extra"}, r3{"v3", "added"};
-            bool desc = false;
-            if (serve_sync(s, c1, r1, "SELECT 1", 'I', nullptr, std::move(*first)) && serve_sync(s, c1, r2, "SELECT 1", 'I') && serve_sync(s, {}, {}, "BEGIN", 'T') && serve_sync(s, {}, {}, "ROLLBACK", 'I') && serve_sync(s, c2, r3, "SELECT 1", 'I', &desc)) {
-                third_described_.store(desc, std::memory_order_release);
+            if (!serve_sync(s, c1, r1, "SELECT 1", 'I', nullptr, std::move(*first)) || !serve_sync(s, c1, r2, "SELECT 1", 'I')) {
+                return;
+            }
+            if (mode_ == scenario::stream) {
+                if (!serve_sync(s, {}, {}, "ALTER TABLE", 'I')) {
+                    return;
+                }
+            } else if (!serve_sync(s, {}, {}, "BEGIN", 'T') || !serve_sync(s, {}, {}, "ROLLBACK", 'I')) {
+                return;
+            }
+            if (serve_sync(s, c2, r3, "SELECT 1", 'I', &third_described_)) {
                 while (const auto m = read_msg(s)) {
                     if (m->type_ == 'X') {
                         break;
@@ -1177,10 +1193,11 @@ private:
             return;
         }
         std::optional<pg_msg> pend(std::move(*first));
-        if (in_tx_ && !serve_sync(s, {}, {}, "BEGIN", 'T', nullptr, std::exchange(pend, std::nullopt))) {
+        const bool in_tx = mode_ == scenario::transaction_batch;
+        if (in_tx && !serve_sync(s, {}, {}, "BEGIN", 'T', nullptr, std::exchange(pend, std::nullopt))) {
             return;
         }
-        for (std::size_t execs = 0; execs < (in_tx_ ? 1U : 2U);) {
+        for (std::size_t execs = 0; execs < (in_tx ? 1U : 2U);) {
             const auto m = pend ? std::exchange(pend, std::nullopt) : read_msg(s);
             if (!m || m->type_ == 'X') {
                 return;
@@ -1203,7 +1220,7 @@ private:
     }
     void run() {
         std::vector<std::thread> ts;
-        for (std::size_t i = 0; i < 2U; ++i) {
+        for (std::size_t i = 0; i < connection_count(); ++i) {
             asio::ip::tcp::socket s(io_);
             std::error_code ec;
             if (acceptor_.accept(s, ec); ec || stopping_.load(std::memory_order_acquire)) {
@@ -1219,7 +1236,7 @@ private:
             }
         }
     }
-    bool in_tx_;
+    scenario mode_;
     asio::io_context io_;
     asio::ip::tcp::acceptor acceptor_;
     std::uint16_t port_{0};
@@ -1229,12 +1246,26 @@ private:
 };
 }  // namespace
 
+TEST(Ruvia, db_postgresql_stream_rejected_ddl_refreshes_prepared_shape) {
+    pg_pre_sync_ddl_peer peer(pg_pre_sync_ddl_peer::scenario::stream);
+    test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [](db_client& c) -> task<void> {
+        const auto db = c.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+        constexpr std::string_view sql = "SELECT * FROM items WHERE id = $1";
+        (void)co_await db.query(sql, std::int64_t{1});
+        (void)co_await db.query(sql, std::int64_t{1});
+        EXPECT_THROW((void)co_await db.query_stream("ALTER TABLE items ADD COLUMN extra TEXT"), std::invalid_argument);
+        const auto after = co_await db.query(sql, std::int64_t{1});
+        EXPECT_EQ(after.front().at("extra").as<std::string_view>(), "added");
+    });
+    EXPECT_TRUE(peer.third_described_.load());
+}
+
 TEST(Ruvia, db_postgresql_pipeline_flushed_ddl_timeout_before_sync_increments_ddl_epoch) {
     using namespace std::chrono_literals;
-    constexpr std::string_view cached_sql = "SELECT v FROM items WHERE id = $1";
+    constexpr std::string_view cached_sql = "SELECT * FROM items WHERE id = $1";
     const std::string big(256U * 1024U, 'x');
     for (const bool in_tx : {false, true}) {
-        pg_pre_sync_ddl_peer peer(in_tx);
+        pg_pre_sync_ddl_peer peer(in_tx ? pg_pre_sync_ddl_peer::scenario::transaction_batch : pg_pre_sync_ddl_peer::scenario::pooled_batch);
         test::run_db_client(peer.config(), {.queue_capacity_ = 8}, [&](db_client& c) -> task<void> {
             const auto db = c.executor().with_options({.timeout_ = 5s});
             const auto r1 = co_await db.query(cached_sql, std::int64_t{1}), r2 = co_await db.query(cached_sql, std::int64_t{1});

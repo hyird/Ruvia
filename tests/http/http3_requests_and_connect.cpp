@@ -767,6 +767,31 @@ TEST(Ruvia, http3_retired_request_ids_stay_used_without_blocking_out_of_order_re
     EXPECT_TRUE(server.headers_.empty());
 }
 
+TEST(Ruvia, http3_transport_termination_before_submission_consumes_only_that_request_id) {
+    http3_peers peers;
+    ASSERT_TRUE(peers.exchange_settings());
+    auto& client = peers.client_;
+    constexpr auto cancelled = ruvia::http3_error_code::request_cancelled;
+    constexpr auto accepted = ruvia::http3_transport_status::accepted;
+    ASSERT_EQ(client.close_stream(8, std::nullopt, cancelled), accepted);
+    ASSERT_EQ(client.shutdown_stream_write(4, cancelled), accepted);
+    ASSERT_EQ(client.shutdown_stream_write(4, cancelled), accepted);
+    http3_event_log events;
+    drain_events(client, events);
+    ASSERT_EQ(events.sequence_, "T");
+    EXPECT_EQ(events.transport_actions_.front().action(), ruvia::http3_transport_action::stop_sending);
+    EXPECT_EQ(client.submit_request_head(4, get_request_head), ruvia::http_submit_status::invalid_state);
+    ASSERT_EQ(client.close_stream(4, std::nullopt, cancelled), accepted);
+    ASSERT_EQ(client.shutdown_stream_write(4, cancelled), accepted);
+    EXPECT_FALSE(client.next_event());
+    for (const auto id : {4U, 8U}) {
+        EXPECT_EQ(client.submit_request_head(id, get_request_head), ruvia::http_submit_status::invalid_state);
+    }
+    http3_event_log server;
+    ASSERT_TRUE(peers.send_request(0, get_request_head, true, server));
+    EXPECT_TRUE(server.ended(0));
+}
+
 TEST(Ruvia, http3_duplicate_request_preserves_live_upload_after_another_stream_retires) {
     http3_peers peers;
     constexpr ruvia::http_stream_id upload_id = 32;

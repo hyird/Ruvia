@@ -366,7 +366,7 @@ const char* detail::blocking_pool_access::join_rejection(const blocking_pool& po
     if (blocking_pool::impl_type::reserved_post_scope::contains(*pool.impl_)) {
         return "cannot join a blocking pool while posting to it";
     }
-    if (worker_ref::current().blocking_pool() == &pool) {
+    if (join_dependency<blocking_pool>::contains(pool) || worker_ref::current().blocking_pool() == &pool) {
         return "cannot join a blocking pool from a worker bound to it";
     }
     return nullptr;

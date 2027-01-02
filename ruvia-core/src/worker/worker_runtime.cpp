@@ -8,6 +8,7 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <utility>
@@ -352,6 +353,11 @@ public:
         // drops the worker identity. Register first so this dependency retires
         // last, without extending worker affinity past detachment.
         thread_local const detail::join_dependency native_join(*owner.dispatcher_);
+        // The borrowed pool outlives the runtime. Keep its join exclusion
+        // through shutdown and TLS teardown without restoring worker affinity.
+        if (const auto* pool = owner.dispatcher_->blocking_pool()) {
+            thread_local const detail::join_dependency bound_pool(*pool);
+        }
         owner.run(launch_startup);
         return nullptr;
     }
@@ -558,6 +564,10 @@ public:
                 // Thread creation failure does not waive accepted work or
                 // owner-affine cleanup. Establish owner identity synchronously.
                 (void)record_failure(std::current_exception(), failure_delivery::unobserved);
+                std::optional<detail::join_dependency<blocking_pool>> bound_pool;
+                if (const auto* pool = dispatcher_->blocking_pool()) {
+                    bound_pool.emplace(*pool);
+                }
                 run(false);
             }
         }

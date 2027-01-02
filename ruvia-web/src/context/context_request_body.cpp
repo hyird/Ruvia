@@ -194,6 +194,13 @@ struct partial_wire_read_guard final {
     std::size_t& consumed_;
     bool committed_{false};
 
+    void commit(std::string_view body) noexcept {
+        // read_all returns the entire body, including any prefix charged on
+        // interruption. A retry may consume only the end marker.
+        consumed_ += body.size() - before_;
+        committed_ = true;
+    }
+
     ~partial_wire_read_guard() {
         if (!committed_ && buffer_.size() > before_) {
             consumed_ += buffer_.size() - before_;
@@ -438,8 +445,7 @@ task<std::string_view> decoded_request_body_stream::read_all_uncompressed_fresh(
         decoded_body_reservation_,
         read_limit,
         next_step_or_timeout(steps, "request body read"));
-    guard.committed_ = true;
-    wire_bytes_consumed_ += decoded_body_.size() > before ? decoded_body_.size() - before : body_view.size();
+    guard.commit(body_view);
     if (body_view.size() > effective_limit) {
         throw make_http_protocol_error(http_request_body_failure::too_large);
     }
@@ -479,8 +485,7 @@ task<std::string_view> decoded_request_body_stream::read_all_encoded_raw(const o
             raw_encoded_reservation_,
             max_wire_bytes,
             next_step_or_timeout(steps, "request body read"));
-        guard.committed_ = true;
-        wire_bytes_consumed_ += raw_encoded_.size() > before ? raw_encoded_.size() - before : view.size();
+        guard.commit(view);
         raw_encoded_eof_ = true;
         co_return view;
     }
@@ -497,8 +502,7 @@ task<std::string_view> decoded_request_body_stream::read_all_encoded_raw(const o
 }
 
 task<std::string_view> decoded_request_body_stream::decode_all_offloaded(const operation_steps& steps, std::size_t effective_limit, std::string_view raw_encoded_view) {
-    const auto& codings = *content_coding_;
-    const auto coding_span = codings.codings();
+    const auto coding_span = content_coding_->codings();
     auto* const account = services_.inbound_buffers();
     if (!offload_needed_ && raw_encoded_view.size() <= inline_request_decode_bytes) {
         auto inline_decoded = decode_accounted_http_content(coding_span, raw_encoded_view, inline_request_decode_bytes, account);
@@ -525,70 +529,46 @@ task<std::string_view> decoded_request_body_stream::decode_all_offloaded(const o
     if (offload_deadline.expired()) {
         operation_abort_guard::throw_cause(operation_abort_cause::timed_out, "request body read");
     }
-    std::string offload_encoded;
-    inbound_buffer_reservation offload_copy_reservation(account);
-    const bool moved_raw_encoded = !step_options.timeout_.has_value() && !step_options.stop_token_.has_state();
-    if (moved_raw_encoded) {
-        offload_encoded = std::move(raw_encoded_);
-    } else if (!raw_encoded_.empty()) {
-        inbound_append(offload_encoded, offload_copy_reservation, raw_encoded_);
-    }
     std::size_t offload_budget_bytes = 0;
     inbound_buffer_reservation offload_work_reservation(account);
     if (account != nullptr) {
         offload_budget_bytes = (std::min)(estimate_offload_decode_budget(coding_span, effective_limit), account->available());
         if (offload_budget_bytes == 0) {
-            if (moved_raw_encoded) {
-                raw_encoded_ = std::move(offload_encoded);
-            }
             throw inbound_buffer_limit_error();
         }
         offload_work_reservation.resize_to(offload_budget_bytes);
     }
-    struct offload_decode_outcome final {
-        std::string encoded_;
-        tl::expected<std::string, http_content_decode_error> decoded_;
-    };
+    // The read lane protects both views until the joined job retires, even
+    // on cancellation. Keep the encoded bytes in place for a retry.
     auto result = co_await run_blocking_joined(
         services_.worker(),
-        [codings, encoded = std::move(offload_encoded), effective_limit, offload_budget_bytes]() mutable {
-        const auto span = codings.codings();
+        [coding_span, encoded = std::string_view(raw_encoded_), effective_limit, offload_budget_bytes] {
         if (offload_budget_bytes == 0) {
-            auto decoded = decode_accounted_http_content(span, encoded, effective_limit, nullptr);
-            return offload_decode_outcome{std::move(encoded), std::move(decoded)};
+            return decode_accounted_http_content(coding_span, encoded, effective_limit, nullptr);
         }
         inbound_buffer_budget local_budget(offload_budget_bytes);
         inbound_buffer_account local_account(local_budget, offload_budget_bytes);
-        auto decoded = decode_accounted_http_content(span, encoded, effective_limit, &local_account);
-        return offload_decode_outcome{std::move(encoded), std::move(decoded)};
+        return decode_accounted_http_content(coding_span, encoded, effective_limit, &local_account);
     },
         offload_options.options());
     offload_work_reservation.clear();
-    offload_copy_reservation.clear();
-    if (moved_raw_encoded && !result.completed()) {
-        inbound_discard(raw_encoded_, raw_encoded_reservation_);
-    }
     if (result.status() == blocking_status::timed_out) {
         operation_abort_guard::throw_cause(operation_abort_cause::timed_out, "request body read");
     }
     if (result.status() == blocking_status::cancelled) {
         operation_abort_guard::throw_cause(operation_abort_cause::cancelled, "request body read");
     }
-    auto outcome = std::move(result).take_value();
-    if (moved_raw_encoded) {
-        // Restore retry input before observing cancellation or timeout.
-        raw_encoded_ = std::move(outcome.encoded_);
-    }
+    auto decoded = std::move(result).take_value();
     if (offload_options.options().stop_token_.stop_requested()) {
         operation_abort_guard::throw_cause(operation_abort_cause::cancelled, "request body read");
     }
     if (offload_deadline.expired()) {
         operation_abort_guard::throw_cause(operation_abort_cause::timed_out, "request body read");
     }
-    if (!outcome.decoded_.has_value()) {
-        throw make_http_protocol_error(outcome.decoded_.error(), http_coding_field::content_encoding);
+    if (!decoded.has_value()) {
+        throw make_http_protocol_error(decoded.error(), http_coding_field::content_encoding);
     }
-    commit_decoded_body(std::move(*outcome.decoded_));
+    commit_decoded_body(std::move(*decoded));
     co_return std::string_view(decoded_body_);
 }
 

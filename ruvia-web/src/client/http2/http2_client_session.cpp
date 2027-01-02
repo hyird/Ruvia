@@ -94,20 +94,27 @@ task<http2_client_session_start_result> http2_client_session::start(http2_client
         }
     }
     const auto generation = generation_;
-    try {
+    const auto spawn = [this](task<void> operation) {
         ++session_tasks_;
         try {
-            tasks_.spawn(run_reader(generation));
+            tasks_.spawn(std::move(operation));
         } catch (...) {
             --session_tasks_;
             throw;
         }
-        ++session_tasks_;
-        try {
-            tasks_.spawn(run_writer(generation));
-        } catch (...) {
-            --session_tasks_;
-            throw;
+    };
+    try {
+        // spawn() runs inline. A buffered frame can fail the reader before
+        // the first request has a stream to receive the session failure.
+        spawn(run_reader(generation));
+        if (!failed_) {
+            spawn(run_writer(generation));
+        }
+        if (failed_) {
+            if (close_failure_) {
+                std::rethrow_exception(close_failure_);
+            }
+            co_return http2_client_session_start_result{.status_ = http2_client_session_start_status::transport_failed, .transport_ = close_result_};
         }
         if (ping_interval_) {
             last_input_ = std::chrono::steady_clock::now();
@@ -345,6 +352,7 @@ task<http2_client_data_status> http2_client_session::finish_request(const http2_
 void http2_client_session::reset() noexcept {
     if (session_tasks_ == 0) {
         connection_.reset();
+        close_failure_ = nullptr;
         read_buffer_.clear();
         std::string().swap(write_buffer_);
     }
@@ -525,10 +533,12 @@ void http2_client_session::fail(std::uint64_t generation, const client_transport
     }
     failed_ = true;
     draining_ = true;
+    close_result_ = transport;
+    close_failure_ = std::move(failure);
     ping_timer_.cancel();
     close_timer_.cancel();
     transport_.close();
-    handler_.on_http2_failure(transport, std::move(failure));
+    handler_.on_http2_failure(close_result_, close_failure_);
     write_signal_.notify();
     state_signal_.notify();
     capacity_signal_.notify();

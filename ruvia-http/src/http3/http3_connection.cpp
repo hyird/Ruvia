@@ -256,6 +256,10 @@ void http3_connection::impl::abort_stream(stream_state& stream, stream_halves ha
     if (halves.write_) {
         mark_stream_write_aborted(stream);
     }
+    if (role_ == http_connection_role::client && !stream.message_.head_submitted()) {
+        // No native stream or QPACK references exist before submission.
+        return;
+    }
     // Neither native shutdown operation may re-enter nghttp3 from a callback.
     if (input_.id_ >= 0) {
         deferred_shutdowns_.push_back({stream.id_, halves});
@@ -877,6 +881,10 @@ http3_transport_status http3_connection::close_stream(http_stream_id stream_id, 
     impl_->rethrow_callback_error();
     impl_->throw_if_no_memory(result);
     if (result == NGHTTP3_ERR_STREAM_NOT_FOUND) {
+        // QUIC may retire the ID before submission, or repeat a previous close.
+        if (impl_->role_ == http_connection_role::client && (*native_id & 3) == 0) {
+            (void)impl_->submitted_requests_.retire_before_submission(*native_id);
+        }
         impl_->retire_stream(*native_id);
         return http3_transport_status::accepted;
     }
@@ -1002,12 +1010,15 @@ http3_connection::impl::stream_state* http3_connection::impl::stream_for_shutdow
     if (auto* stream = find_stream(stream_id)) {
         return stream;
     }
-    if (role_ != http_connection_role::server || (stream_id & 3) != 0) {
+    if ((stream_id & 3) != 0) {
         return nullptr;
     }
-    // Transport termination can arrive before nghttp3 starts decoding the
-    // request. Keep it with the stream until close_stream() retires it.
+    // Either endpoint can learn of termination before the request head.
+    // Retain both directions until retirement, but never reopen a retired ID.
     try {
+        if (role_ == http_connection_role::client && !submitted_requests_.retire_before_submission(stream_id)) {
+            return nullptr;
+        }
         return &ensure_stream(stream_id);
     } catch (const std::bad_alloc&) {
         (void)fail(http3_error_code::internal_error);
