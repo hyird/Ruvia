@@ -532,6 +532,12 @@ TEST(Ruvia, model_defaults_evaluation_lifecycle_nullability_and_exception_unwind
     EXPECT_TRUE(evaluations == 1U && retained.get<"value">() == std::string(128, 'd') && !retained.is_present<"value">());
 }
 
+TEST(Ruvia, model_projection_emits_required_nullable_fields_for_missing_source_values) {
+    const optional_value unset;
+    EXPECT_EQ(ruvia::to_json(ruvia::project_fields<required_nullable_value>(unset)), R"({"value":null})");
+    EXPECT_EQ(ruvia::to_json(ruvia::project_as<required_nullable_value>(json_bag_request{})), R"({"value":null})");
+}
+
 TEST(Ruvia, model_presence_nullability_patch_form_and_256_state_emission) {
     check_presence_matrix<required_value>(true, false);
     check_presence_matrix<optional_value>(false, false);

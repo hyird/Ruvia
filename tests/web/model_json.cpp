@@ -165,6 +165,8 @@ RUVIA_MODEL(view_tree,
 using view_variant = ruvia::tagged_variant<"kind", ruvia::tagged_case<"plain", codec_empty>, ruvia::tagged_case<"tree", view_tree>>;
 
 RUVIA_MODEL(span_form, RUVIA_REQUIRED_FIELD(tags, std::span<const std::string_view>));
+RUVIA_MODEL(owned_span_fields, RUVIA_REQUIRED_FIELD(items, ruvia::model_array<nested_model_item>), RUVIA_REQUIRED_FIELD(tags, ruvia::model_array<std::string>));
+RUVIA_MODEL(borrowed_span_fields, RUVIA_REQUIRED_FIELD(items, std::span<const nested_model_item>), RUVIA_REQUIRED_FIELD(tags, std::span<const std::string_view>));
 RUVIA_MODEL(span_response,
     RUVIA_REQUIRED_FIELD(items, std::span<const nested_model_item>),
     RUVIA_REQUIRED_FIELD(names, std::span<const std::string>),
@@ -197,6 +199,11 @@ static_assert(ruvia::json_serializable<ruvia::model_string_view> && !accepts_inp
 static_assert(ruvia::json_serializable<view_endpoint> && !accepts_input<view_endpoint>);
 static_assert(ruvia::json_serializable<view_variant> && !accepts_input<view_variant>);
 static_assert(!ruvia::valid_http_handler_return<view_variant> && !ruvia::valid_http_handler_return<ruvia::task<span_variant>>);
+using projected_views = ruvia::model_projection<view_endpoint, ruvia::model_array<view_endpoint>>;
+static_assert(ruvia::json_serializable<projected_views> && !ruvia::valid_http_handler_return<ruvia::task<projected_views>>);
+static_assert(!ruvia::valid_http_handler_return<ruvia::model_projection<view_endpoint, view_endpoint>>);
+using projected_span = ruvia::model_projection_view<nested_model_item, std::span<const nested_model_item>>;
+static_assert(std::same_as<decltype(std::declval<projected_span>().source()), std::span<const nested_model_item>>);
 static_assert(ruvia::valid_http_handler_return<codec_dynamic> && ruvia::valid_http_handler_return<ruvia::task<ruvia::json_object>>);
 static_assert(!ruvia::valid_http_handler_return<const codec_dynamic&> && !ruvia::valid_http_handler_return<codec_dynamic&&>);
 static_assert(!ruvia::valid_http_handler_return<ruvia::json_value&> && !ruvia::valid_http_handler_return<const ruvia::json_object&>);
@@ -442,6 +449,31 @@ TEST(Ruvia, model_string_view_borrows_sources_until_json_encoding) {
     aliases.emplace_back(owned);
     EXPECT_EQ(aliases[0].data(), owned.data());
     EXPECT_EQ(ruvia::to_json(aliases), "[\"" + server + "\"]");
+}
+
+TEST(Ruvia, model_projection_materializes_borrowed_rows_text_and_json_before_return) {
+    std::array<nested_model_item, 1> rows;
+    rows.front().set<"id">(7);
+    std::string text = "before";
+    const std::array<std::string_view, 1> tags{text};
+    borrowed_span_fields source;
+    source.set<"items">(rows).set<"tags">(tags);
+    const auto owned = ruvia::project_fields<owned_span_fields>(std::move(source));
+    rows.front().set<"id">(9);
+    text.front() = 'x';
+    EXPECT_EQ(ruvia::to_json(owned), R"({"items":[{"id":7}],"tags":["before"]})");
+
+    std::string wire = R"({"id":1})";
+    auto object = ruvia::json_object_view::parse(wire);
+    auto value = ruvia::json_value_view::parse(wire);
+    ASSERT_TRUE(object);
+    ASSERT_TRUE(value);
+    dynamic_output tokens;
+    tokens.set<"object">(*object).set<"value">(*value);
+    const auto snapshot = ruvia::project_fields<codec_dynamic>(tokens);
+    EXPECT_NE(snapshot.get<"value">().view().data(), wire.data());
+    EXPECT_NE(snapshot.get<"object">().view().data(), wire.data());
+    EXPECT_EQ(ruvia::to_json(snapshot), R"({"value":{"id":1},"object":{"id":1}})");
 }
 
 TEST(Ruvia, model_span_outputs_borrow_models_text_and_json_until_encoding) {

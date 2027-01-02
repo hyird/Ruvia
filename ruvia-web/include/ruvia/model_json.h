@@ -825,7 +825,7 @@ template <typename target_field_type, typename input_type>
             target_field_type result;
             result.reserve(value.size());
             for (auto&& item : value) {
-                if constexpr (moving) {
+                if constexpr (moving && !is_model_span<source_type>) {
                     model_value_factory::emplace_parsed(result, convert_projected_value<element_type>(std::move(item)));
                 } else {
                     model_value_factory::emplace_parsed(result, convert_projected_value<element_type>(item));
@@ -836,6 +836,12 @@ template <typename target_field_type, typename input_type>
     } else if constexpr (is_ruvia_json_value<target_field_type> || is_ruvia_json_object<target_field_type>) {
         if constexpr (std::same_as<source_type, target_field_type>) {
             return clone_model_value(std::forward<input_type>(value));
+        } else if constexpr (!is_model_output_view<target_field_type> && (is_ruvia_json_value<source_type> || is_ruvia_json_object<source_type>)) {
+            auto owned = value.template get<target_field_type>();
+            if (!owned) {
+                throw std::invalid_argument("source JSON field cannot be extracted as the target token");
+            }
+            return std::move(*owned);
         } else {
             auto parsed = [&] {
                 if constexpr (!moving) {
@@ -852,6 +858,8 @@ template <typename target_field_type, typename input_type>
     } else if constexpr (std::same_as<target_field_type, model_string_view>) {
         static_assert(!moving);
         return model_string_view(value);
+    } else if constexpr (std::same_as<target_field_type, std::string> && is_model_output_text<source_type> && !is_ruvia_string<source_type>) {
+        return std::string(std::string_view(value));
     } else if constexpr (std::same_as<target_field_type, std::string> && (is_ruvia_json_value<source_type> || is_ruvia_json_object<source_type>)) {
         if constexpr (moving && !is_model_output_view<source_type>) {
             return std::move(value).take_string();
@@ -876,16 +884,26 @@ template <ruvia_model target_type, typename source_type>
     visit_model_fields(result, [&](const auto& descriptor, auto& slot) {
         constexpr auto name = std::remove_cvref_t<decltype(descriptor)>::source_name;
         using slot_type = std::remove_cvref_t<decltype(slot)>;
+        const auto apply_missing = [&slot] {
+            if constexpr (slot_type::required && slot_type::nullable) {
+                // Preserve an initial value, but never leave a required output unset.
+                if (!slot.has_value() && !slot.is_null()) {
+                    slot.set_null();
+                }
+            } else {
+                slot.apply_default();
+            }
+        };
         if constexpr (!model_has_field_or_extension<src_model, name>()) {
             static_assert(!slot_type::required || slot_type::nullable, "required projection field is missing from the source model");
-            slot.apply_default();
+            apply_missing();
         } else {
             using field_type = typename slot_type::value_type;
             if (!source.template has_value<name>() && !source.template is_null<name>()) {
                 if constexpr (slot_type::required && !slot_type::nullable) {
                     throw std::invalid_argument("missing source value for required model field");
                 }
-                slot.apply_default();
+                apply_missing();
                 return;
             }
             if (source.template is_null<name>()) {
@@ -1067,7 +1085,8 @@ public:
 
     [[nodiscard]] decltype(auto) source() const noexcept {
         if constexpr (span_source) {
-            return (source_);
+            // The descriptor belongs to this view, not to the borrowed rows.
+            return source_;
         } else {
             return *source_;
         }
@@ -1169,6 +1188,11 @@ namespace detail {
 
 template <ruvia_model target_type, borrowable_projectable_source source_type>
 inline constexpr bool is_model_output_view<model_projection_view<target_type, source_type>> = true;
+
+// Owning the source model does not extend the lifetime of its borrowed fields.
+template <ruvia_model target_type, projectable_model_source source_type, typename... ancestors>
+inline constexpr bool contains_model_property<model_property::output_view, model_projection<target_type, source_type>, ancestors...> =
+    contains_model_property<model_property::output_view, std::remove_cvref_t<source_type>, ancestors...>;
 
 template <ruvia_model target_type>
 struct projected_model_output : std::true_type {
