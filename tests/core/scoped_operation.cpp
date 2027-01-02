@@ -395,7 +395,7 @@ TEST(Ruvia, scoped_operation_direct_spawn_and_suspended_retirement_contracts) {
                 ruvia::worker_signal gate(worker);
                 auto payload = std::make_shared<int>(42);
                 o.payload_ = payload;
-                ruvia::capability_registration<&obs::expire> cap(ops, o);
+                const ruvia::capability_registration<&obs::expire> cap(ops, o);
                 children.spawn(ops.attach(child(std::move(payload), gate, children.token(), k, o)));
                 observers.spawn([](ruvia::capability_scope& s, obs& ob) -> ruvia::task<void> {
                     co_await s.close_and_join();
@@ -411,6 +411,7 @@ TEST(Ruvia, scoped_operation_direct_spawn_and_suspended_retirement_contracts) {
                     o.failure_ = std::current_exception();
                 }
                 co_await observers.join();
+                EXPECT_THROW(cap.require_active(), std::logic_error);
             }())
                 .take_value()
                 .take_value();

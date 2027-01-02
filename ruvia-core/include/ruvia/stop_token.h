@@ -231,14 +231,16 @@ private:
     void clear_callback() noexcept;
     void invoke_claimed() noexcept;
 
-    std::atomic<registration_phase_type> phase_{registration_phase_type::idle};
+    // A const RAII registration still participates in list updates and
+    // transfers its callback to the winning requester.
+    mutable std::atomic<registration_phase_type> phase_{registration_phase_type::idle};
     // Retains the first state used to construct a node until destruction.
     // Published before leaving idle; the state's mutex guards invocation_owner_.
     std::atomic<detail::stop_state_header*> invocation_state_{nullptr};
-    std::uint64_t invocation_owner_{0};
+    mutable std::uint64_t invocation_owner_{0};
     detail::stop_state_ref state_;
-    detail::stop_callback_node node_{*this};
-    callback_type callback_;
+    mutable detail::stop_callback_node node_{*this};
+    mutable callback_type callback_;
 };
 
 static_assert(alignof(stop_registration) >= 2);
@@ -364,7 +366,7 @@ private:
         ~parent_link();
 
         detail::stop_state_ref state_;
-        detail::stop_callback_node node_;
+        mutable detail::stop_callback_node node_;
     };
 
     stop_source source_;

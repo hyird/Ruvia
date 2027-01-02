@@ -542,15 +542,15 @@ TEST(Ruvia, stop_group_concurrency_and_reentrant_teardown) {
         ruvia::stop_source first;
         ruvia::stop_source second;
         ruvia::stop_source third;
-        ruvia::stop_group inner{first.token(), second.token()};
-        ruvia::stop_group outer{first.token(), inner.token(), third.token()};
+        const ruvia::stop_group inner{first.token(), second.token()};
+        const ruvia::stop_group outer{first.token(), inner.token(), third.token()};
         const auto token = outer.token();
         std::atomic_int calls{0};
         int removed_calls = 0;
         auto removed = token.register_callback([&]() noexcept {
             ++removed_calls;
         });
-        auto kept = token.register_callback([&]() noexcept {
+        const auto kept = token.register_callback([&]() noexcept {
             ++calls;
         });
         removed.reset();

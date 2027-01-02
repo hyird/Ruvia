@@ -76,7 +76,7 @@ void operation_abort_guard::throw_cause(operation_abort_cause cause, const char*
     throw std::system_error(std::make_error_code(cause == operation_abort_cause::timed_out ? std::errc::timed_out : std::errc::operation_canceled), operation_name != nullptr ? operation_name : "operation interrupted");
 }
 
-void operation_abort_guard::fire(operation_abort_cause cause) noexcept {
+void operation_abort_guard::fire(operation_abort_cause cause) const noexcept {
     if (cause_.has_value()) {
         return;
     }

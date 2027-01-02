@@ -171,12 +171,13 @@ private:
     void replace_in_list(capability_link* replacement) noexcept;
     void expire() noexcept;
 
-    capability_scope* scope_{nullptr};
-    capability_link* previous_{nullptr};
-    capability_link* next_{nullptr};
+    // Scope expiry and neighbouring links can update a const registration.
+    mutable capability_scope* scope_{nullptr};
+    mutable capability_link* previous_{nullptr};
+    mutable capability_link* next_{nullptr};
     void* target_{nullptr};
     void (*cleanup_)(void*) noexcept {nullptr};
-    bool active_{false};
+    mutable bool active_{false};
 };
 
 // Allocation-free link of one owner into an capability_scope: the scope's

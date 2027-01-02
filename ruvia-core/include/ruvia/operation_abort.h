@@ -112,14 +112,14 @@ public:
     [[noreturn]] static void throw_cause(operation_abort_cause cause, const char* operation_name);
 
 private:
-    void cancel() noexcept {
+    void cancel() const noexcept {
         fire(operation_abort_cause::cancelled);
     }
-    void fire(operation_abort_cause cause) noexcept;
+    void fire(operation_abort_cause cause) const noexcept;
 
     function_ref<void() noexcept> interrupt_;
     const char* operation_name_;
-    std::optional<operation_abort_cause> cause_;
+    mutable std::optional<operation_abort_cause> cause_;
     worker_timer_registration timer_;
     // Withdraw pending stops before retiring the timer and its target.
     worker_cancellation_registration cancellation_;
