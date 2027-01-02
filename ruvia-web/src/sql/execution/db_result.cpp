@@ -377,22 +377,10 @@ tl::expected<std::optional<bool>, conversion_error> db_field_decoder::to_bool(co
     switch (slot->kind_) {
         case db_cell_kind::boolean:
             return decode_result<bool>(tl::in_place, std::in_place, slot->primary_ != 0);
-        case db_cell_kind::signed_int: {
-            const auto v = static_cast<std::int64_t>(slot->primary_);
-            if (v == 1) {
-                return decode_result<bool>(tl::in_place, std::in_place, true);
-            }
-            if (v == 0) {
-                return decode_result<bool>(tl::in_place, std::in_place, false);
-            }
-            return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "text is not a boolean"));
-        }
+        case db_cell_kind::signed_int:
         case db_cell_kind::unsigned_int:
-            if (slot->primary_ == 1) {
-                return decode_result<bool>(tl::in_place, std::in_place, true);
-            }
-            if (slot->primary_ == 0) {
-                return decode_result<bool>(tl::in_place, std::in_place, false);
+            if (slot->primary_ <= 1) {
+                return decode_result<bool>(tl::in_place, std::in_place, slot->primary_ != 0);
             }
             return tl::unexpected(conversion_error(conversion_error::code_type::invalid_format, "text is not a boolean"));
         case db_cell_kind::wire_text:

@@ -52,6 +52,16 @@ bool http_media_type_parts::folds_parameter(std::string_view name) const noexcep
     return equals("application", "atom+xml") && http_ascii_equals_ignore_case(name, "type");
 }
 
+std::optional<message_count> http_media_type_parts::count_parameter(std::string_view name) const noexcept {
+    if (equals("message", "partial") && (http_ascii_equals_ignore_case(name, "number") || http_ascii_equals_ignore_case(name, "total"))) {
+        return message_count::positive;
+    }
+    if (equals("message", "external-body") && http_ascii_equals_ignore_case(name, "size")) {
+        return message_count::nonnegative;
+    }
+    return std::nullopt;
+}
+
 namespace {
 
 struct charset_match final {
@@ -113,7 +123,7 @@ enum class parameter_role : std::uint8_t { media_type,
 // An advertisement may constrain either fragment count independently.
 [[nodiscard]] bool valid_fragment_range(std::string_view number, std::string_view total) noexcept {
     if (number.empty()) {
-        return total.empty() || valid_http_message_count(total, message_count::positive);
+        return total.empty() || http_message_count_start(total, message_count::positive).has_value();
     }
     return valid_http_fragment_numbers(number, total);
 }
@@ -374,12 +384,9 @@ struct http_media_type_parameters final {
             if (charset && parameter_value.empty()) {
                 parameter_value = "US-ASCII";  // RFC 6657 §4.
             }
-        } else if (parts.equals("message", "partial") && (http_ascii_equals_ignore_case(name, "number") || http_ascii_equals_ignore_case(name, "total"))) {
-            return equal_http_message_counts(parameter_value, value, message_count::positive);
+        } else if (const auto count = parts.count_parameter(name)) {
+            return equal_http_message_counts(parameter_value, value, *count);
         } else if (parts.equals("message", "external-body")) {
-            if (http_ascii_equals_ignore_case(name, "size")) {
-                return equal_http_message_counts(parameter_value, value, message_count::nonnegative);
-            }
             // RFC 2046 §§5.2.3.1–3: only file transfers define SITE as a DNS name.
             if (parameter_value.empty() && http_ascii_equals_ignore_case(name, "permission")) {
                 parameter_value = "read";

@@ -370,6 +370,22 @@ void throw_if_redis_transaction_reply_error(const redis_value& value, std::size_
 
 // Reply decoders. Those taking only (redis_value&&) are mappers for
 // map_redis_command; results own their storage.
+template <redis_value::kind_type... allowed>
+void require_redis_string_kind(const redis_value& value) {
+    const auto kind = value.kind();
+    if (kind == redis_value::kind_type::error_reply) {
+        throw redis_server_error(value.error());
+    }
+    if (!((kind == allowed) || ...)) {
+        throw redis_error(backend_error_code::protocol_error, "unexpected redis string reply kind");
+    }
+}
+
+template <redis_value::kind_type... allowed>
+[[nodiscard]] std::string decode_redis_string(redis_value&& value) {
+    require_redis_string_kind<allowed...>(value);
+    return std::move(value).take_string();
+}
 [[nodiscard]] std::optional<std::string> decode_redis_optional_string(redis_value&& value);
 [[nodiscard]] std::int64_t decode_redis_integer(redis_value&& value);
 [[nodiscard]] std::int64_t decode_redis_counter_text(redis_value&& value);

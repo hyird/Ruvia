@@ -18,6 +18,7 @@
 #include <utility>
 #include <vector>
 
+#include <asio/error.hpp>
 #include <gtest/gtest.h>
 
 #include "http_server_fixture.h"
@@ -987,8 +988,22 @@ TEST(Ruvia, testing_facade_handler_timeout_covers_middleware_and_rejects_late_su
 TEST(Ruvia, testing_facade_subrequest_deadline_can_only_tighten_and_never_cancels_parent) {
     using namespace std::chrono_literals;
     ruvia::test_app app;
+    class interrupted_controller final {
+    public:
+        static void routes(ruvia::routes& r) {
+            r.get("/interrupted/:id", &interrupted_controller::show, ruvia::where("id", [](std::string_view) {
+                ADD_FAILURE() << "interrupted subrequest evaluated a route predicate";
+                return true;
+            }));
+        }
+
+    private:
+        ruvia::http_response show(ruvia::buffered_context&) {
+            return ruvia::response::text("unexpected child");
+        }
+    };
     std::optional<std::chrono::steady_clock::time_point> parent;
-    app.set_server_config({.handler_timeout_ = 2s}).on_not_found([&parent](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
+    app.controller<interrupted_controller>().set_server_config({.handler_timeout_ = 2s}).on_not_found([&parent](ruvia::context& c) -> ruvia::task<ruvia::http_response> {
         const auto deadline = c.worker_services().handler_deadline().deadline();
         if (c.is_subrequest()) {
             if (c.request().path() == "/short") {
@@ -1004,8 +1019,18 @@ TEST(Ruvia, testing_facade_subrequest_deadline_can_only_tighten_and_never_cancel
         const auto shorter = co_await c.dispatch({.method_ = "GET", .target_ = "/short", .timeout_ = 20ms});
         EXPECT_EQ(shorter.status(), ruvia::http_status::service_unavailable);
         EXPECT_NE(shorter.body().find("handler_timeout"), std::string_view::npos);
-        const auto expired = co_await c.dispatch({.method_ = "GET", .target_ = "/must-not-run", .timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now())});
+        const auto expired = co_await c.dispatch({.method_ = "GET", .target_ = "/interrupted/expired", .timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::now())});
         EXPECT_EQ(expired.status(), ruvia::http_status::service_unavailable);
+        EXPECT_NE(expired.body().find("handler_timeout"), std::string_view::npos);
+        ruvia::stop_source stop;
+        auto pending = c.dispatch({.method_ = "GET", .target_ = "/interrupted/cancelled", .stop_token_ = stop.token()});
+        stop.request_stop();
+        try {
+            (void)co_await std::move(pending);
+            ADD_FAILURE() << "cancelled subrequest returned a response";
+        } catch (const std::system_error& error) {
+            EXPECT_EQ(error.code(), asio::error::operation_aborted);
+        }
         EXPECT_FALSE(c.stop_token().stop_requested());
         const auto inherited = co_await c.dispatch({.method_ = "GET", .target_ = "/inherited"});
         const auto wider = co_await c.dispatch({.method_ = "GET", .target_ = "/inherited", .timeout_ = 30s});

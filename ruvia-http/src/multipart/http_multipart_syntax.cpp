@@ -702,9 +702,14 @@ bool valid_http_csv_header(std::string_view value) noexcept {
     return valid_csv_header({std::span(&section, 1)});
 }
 
-bool valid_http_message_count(std::string_view value, message_count kind) noexcept {
+std::optional<std::size_t> http_message_count_start(std::string_view value, message_count kind) noexcept {
     const auto section = http_parameter_section(value);
-    return decimal_count::parse({std::span(&section, 1)}, kind).has_value();
+    const auto count = decimal_count::parse({std::span(&section, 1)}, kind);
+    if (!count) {
+        return std::nullopt;
+    }
+    const auto start = count->digits_ == 0 ? section.size_ - 1 : count->significant_.offset_;
+    return start + value.starts_with('"');
 }
 
 bool equal_http_message_counts(std::string_view left, std::string_view right, message_count kind) noexcept {

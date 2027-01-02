@@ -13,6 +13,8 @@ namespace ruvia::detail {
 inline constexpr std::size_t offer_batch_size = 8;
 inline constexpr std::size_t max_media_parameters = 64;
 
+enum class message_count;
+
 struct http_media_type_parts final {
     std::string_view type_;
     std::string_view subtype_;
@@ -22,6 +24,7 @@ struct http_media_type_parts final {
     }
 
     [[nodiscard]] bool folds_parameter(std::string_view name) const noexcept;
+    [[nodiscard]] std::optional<message_count> count_parameter(std::string_view name) const noexcept;
 };
 
 enum class http_media_type_use { syntax,

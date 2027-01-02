@@ -1144,7 +1144,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 
 源码：[ruvia/context_dispatch.h](../ruvia-web/include/ruvia/context_dispatch.h)
 
-子请求的相对超时从任务启动起算，与父期限取早者。结果保留重复首部顺序，右值 `take_body()` 移出正文而不改状态与首部。
+子请求的相对超时从任务启动起算，与父期限取早者。路由匹配前已取消或已超时的子请求不执行 `where` 谓词；已取消时抛 `std::system_error`（`asio::error::operation_aborted`），仅超时时返回 `503 handler_timeout`。结果保留重复首部顺序，右值 `take_body()` 移出正文而不改状态与首部。
 
 <a id="api-request-state-h"></a>
 
@@ -2196,6 +2196,7 @@ ruvia::app().install(ruvia::use_http_client({
 - **期限分层**：`acquire_timeout_` 只限制连接或流的准入等待，不截断新连接的 DNS、TCP/QUIC 拨号与 TLS 握手。建连用 `connect_timeout_`，写出用 `write_timeout_`，读取无活动用 `read_timeout_`；各阶段都受 `request_timeout_` 整体约束。`http_client_phase_timeouts` 逐请求收紧相应上限，`operation_options::timeout_` 收紧整体期限；不改变宿主取消。禁用配置上限须在 origin 配置中显式设为 `nullopt`。
 - **多路复用准入**：HTTP/2、HTTP/3 等待对端开放流槽时，准入超时只结束等待中的请求，不关闭同一连接上已在工作的流。HTTP/3 上传在等待流槽时超时，排队中的写入和响应等待均返回 `timed_out`。
 - **慢速上传**：最终响应头到达前，请求内容的写出进展同样重启读无活动预算。HTTP/2、HTTP/3 按当前流的写入进展续期，其他流的收发不能延长本流的写入期限。
+- **流式上传重定向**：跨源跟随后，首个源站的连接池退役仍会取消尚未完成的重定向。已经交付的响应不受这次取消影响，目标源站的连接池也不会随之退役。
 - **隧道空闲**：已接受的 CONNECT / Upgrade 隧道不再受 `read_timeout_` 约束，改用 `http_client_tunnel_config::idle_timeout_`。
 - **SSRF 策略**：`address_validator_` 校验每个实际数值候选（含替代服务端点），被拒的候选不会拨号；与重定向 origin 策略分开配置。
 - **DNS 刷新**：`dns_refresh_interval_` 每周期只重新解析仍有存活连接的拨号域名（IP 字面量不查询），地址集合变化时退役不再包含的地址上的连接。
@@ -4361,6 +4362,7 @@ co_await ruvia::redis(c).with_options({.timeout_ = std::chrono::seconds(2)}).pin
 - **取句柄**：`ruvia::redis(host)` / `ruvia::redis(host, alias)` 接受任意 [`worker_services_access`](#api-worker-services-h) 宿主（`context`、`upgraded_context`、`request_stream`、`web_worker_context`、`worker_capability_runtime`）；别名未注册抛 `redis_error(not_configured)`。
 - **请求绑定**：每个操作都继承请求取消和业务截止时间，包括阻塞池命令。`with_options()` 的超时只能收紧，空令牌继承，提供的令牌只替换用户取消源；累积多个来源用 [`linked_operation_options`](ruvia-core.md#api-operation-options-h)。
 - **复用句柄**：每次 `redis()` 调用登记一个能力；一串命令应复用同一句柄。
+- **回复类型**：`PING message`、`SCRIPT LOAD` 只接受批量字符串，`TYPE` 只接受简单字符串；`INFO` 也支持 RESP3 的逐字字符串。命令返回错误与回复类型不符分别按 `command_failed` 和 `protocol_error` 处理。
 
 **有界等待规则**
 

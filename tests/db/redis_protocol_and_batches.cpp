@@ -338,6 +338,19 @@ TEST(Ruvia, redis_nullable_values_distinguish_bulk_data_from_status) {
     });
 }
 
+TEST(Ruvia, redis_typed_string_replies_preserve_command_specific_kinds) {
+    (void)with_scripted_redis({"%1\r\n+proto\r\n:3\r\n", "+PONG\r\n", "$4\r\nnone\r\n", "+OK\r\n", "+OK\r\n", "-ERR refused\r\n", "+none\r\n", "=8\r\ntxt:data\r\n"}, [](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.executor();
+        co_await expect_redis_error(redis.ping("PONG"), ruvia::backend_error_code::protocol_error);
+        co_await expect_redis_error(redis.pipeline().type("missing").exec_as<std::string>(), ruvia::backend_error_code::protocol_error);
+        co_await expect_redis_error(redis.script_load("return 1"), ruvia::backend_error_code::protocol_error);
+        co_await expect_redis_error(redis.info(), ruvia::backend_error_code::protocol_error);
+        co_await expect_redis_error(redis.type("k"), ruvia::backend_error_code::command_failed);
+        EXPECT_EQ(co_await redis.type("missing"), "none");
+        EXPECT_EQ(co_await redis.info(), "data");
+    }, ruvia::redis_protocol_version::resp3);
+}
+
 TEST(Ruvia, redis_typed_status_distinguishes_rejection_from_malformed_reply) {
     (void)with_scripted_redis({"$-1\r\n", "$-1\r\n", "+OK\r\n", "$2\r\nOK\r\n", "+WRONG\r\n", "-ERR refused\r\n"}, [](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.executor();

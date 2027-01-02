@@ -105,17 +105,19 @@ task<dispatch_response> context::dispatch_task(std::string method, std::string t
     }
     const auto& request = *parsed;
     const auto& routes = *runtime_services().routes();
-    const auto resolution = routes.resolve(request);
+    const stop_group stop_owner{runtime_services().stop_token(), std::move(options.stop_token_)};
+    const auto stop = stop_owner.token();
+    // Resolution runs application predicates. Skip them for an interrupted
+    // child, keeping the normal timeout response path for expired requests.
+    const auto resolution = stop.stop_requested() || deadline.expired() ? detail::route_resolution{} : routes.resolve(request);
+    if (stop.stop_requested()) {
+        throw std::system_error(asio::error::operation_aborted);
+    }
     if (const auto* resolved = resolution.resolved()) {
         const auto& endpoint = resolved->route().endpoint();
         if (endpoint.buffered() == nullptr) {
             throw std::logic_error("dispatch requires a buffered route");
         }
-    }
-    const stop_group stop_owner{runtime_services().stop_token(), std::move(options.stop_token_)};
-    const auto stop = stop_owner.token();
-    if (stop.stop_requested()) {
-        throw std::system_error(asio::error::operation_aborted);
     }
     // The parent request already passed the application rate limit and the
     // target-origin check of its connection.

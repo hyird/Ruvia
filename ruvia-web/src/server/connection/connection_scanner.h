@@ -39,17 +39,6 @@ class connection_lifecycle;
     return std::chrono::ceil<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
-// `now` plus a non-negative `delay`, saturating so an unbounded configured
-// timeout never wraps into the past.
-[[nodiscard]] inline std::int64_t steady_deadline_ms(std::int64_t now, std::chrono::milliseconds delay) noexcept {
-    const auto maximum = (std::numeric_limits<std::int64_t>::max)();
-    return now > maximum - delay.count() ? maximum : now + delay.count();
-}
-
-[[nodiscard]] inline std::int64_t steady_deadline_ms(std::int64_t now, std::chrono::steady_clock::duration delay) noexcept {
-    return steady_deadline_ms(now, ceil_milliseconds(delay));
-}
-
 // Worker-owned connection activity tracking options, copied from the server
 // configuration after validate_server_limits has checked every duration.
 struct connection_scanner_options final {

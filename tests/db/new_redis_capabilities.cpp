@@ -107,10 +107,10 @@ TEST(NewRedisCapabilities, LiveIncrWithExpirePreservesInt64AndExistingExpiry) {
 }
 
 TEST(NewRedisCapabilities, IncrWithExpireRejectsMalformedCounterReplies) {
-    with_scripted_redis({"$2\r\n1x\r\n", "$19\r\n9223372036854775808\r\n", "$-1\r\n"}, [](redis_client& ready) -> task<void> {
+    with_scripted_redis({"$2\r\n1x\r\n", "$19\r\n9223372036854775808\r\n", "$-1\r\n", "+1\r\n"}, [](redis_client& ready) -> task<void> {
         const auto redis = ready.executor();
         const auto key = test::isolated_name("ruvia:test:malformed_counter");
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < 4; ++i) {
             co_await expect_redis_error(redis_incr_with_expire(redis, key, 30s), backend_error_code::protocol_error);
         }
     });

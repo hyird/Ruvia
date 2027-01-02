@@ -32,7 +32,9 @@ struct multipart_requirements final {
 [[nodiscard]] bool valid_http_fragment_numbers(std::string_view number, std::string_view total) noexcept;
 enum class message_count { positive,
     nonnegative };
-[[nodiscard]] bool valid_http_message_count(std::string_view value, message_count kind) noexcept;
+// Wire offset of the first significant digit (last zero for a zero count).
+// Input is a complete token or quoted-string, including any quoted-pairs.
+[[nodiscard]] std::optional<std::size_t> http_message_count_start(std::string_view value, message_count kind) noexcept;
 [[nodiscard]] bool equal_http_message_counts(std::string_view left, std::string_view right, message_count kind) noexcept;
 [[nodiscard]] bool valid_http_external_url(std::string_view value, http_field_list_role role) noexcept;
 [[nodiscard]] bool valid_http_external_site(std::string_view value) noexcept;

@@ -16,6 +16,7 @@
 #include "fields/http_negotiation_common.h"
 #include "message/http_message_access.h"
 #include "message/http_message_framing_fields.h"
+#include "multipart/http_multipart_syntax.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/detail/http_digest_fields.h"
 #include "ruvia/detail/parsed_http_date.h"
@@ -149,14 +150,21 @@ public:
                     ++size;
                 }
                 const auto value = line_.substr(size + 1);
-                if (parameter_ == parameter_kind::charset) {
+                if (parameter_ == parameter_kind::count || parameter_ == parameter_kind::charset) {
                     auto rest = value;
-                    const auto label = detail::consume_http_parameter_value(rest);
-                    if (!label.empty() && parameter_ends_here(rest)) {
-                        pending_charset_ = detail::registered_charset_token(label);
-                        if (!pending_charset_.empty()) {
-                            const auto prefix = line_.substr(0, size + 1);
-                            line_ = rest;
+                    const auto spelling = detail::consume_http_parameter_value(rest);
+                    if (!spelling.empty() && parameter_ends_here(rest)) {
+                        const auto prefix = line_.substr(0, size + 1);
+                        if (parameter_ == parameter_kind::charset) {
+                            pending_charset_ = detail::registered_charset_token(spelling);
+                            if (!pending_charset_.empty()) {
+                                line_ = rest;
+                                return prefix;
+                            }
+                        } else if (const auto start = detail::http_message_count_start(spelling, count_kind_)) {
+                            // Leave significant quoted-pairs to the normal token cursor.
+                            line_.remove_prefix(prefix.size() + *start);
+                            quote_ = spelling.starts_with('"') ? quote_mode::token : quote_mode::none;
                             return prefix;
                         }
                     }
@@ -236,8 +244,13 @@ public:
             } else if (weight_budget_ > 0) {
                 --weight_budget_;
             }
-            if (field_name_ == "accept" && media_.folds_parameter(name)) {
-                parameter_ = http_ascii_equals_ignore_case(name, "charset") ? parameter_kind::charset : parameter_kind::folded;
+            if (field_name_ == "accept") {
+                if (media_.folds_parameter(name)) {
+                    parameter_ = http_ascii_equals_ignore_case(name, "charset") ? parameter_kind::charset : parameter_kind::folded;
+                } else if (const auto count = media_.count_parameter(name)) {
+                    parameter_ = parameter_kind::count;
+                    count_kind_ = *count;
+                }
             }
             return "; ";
         }
@@ -291,6 +304,7 @@ private:
     enum class parameter_kind { other,
         folded,
         charset,
+        count,
         weight };
 
     [[nodiscard]] bool folds_value() const noexcept {
@@ -445,6 +459,7 @@ private:
     int weight_budget_{};
     quote_mode quote_{quote_mode::none};
     parameter_kind parameter_{parameter_kind::other};
+    detail::message_count count_kind_{};
     char folded_{};
 };
 

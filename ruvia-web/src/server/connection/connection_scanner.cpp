@@ -21,6 +21,7 @@
 #include "ruvia/worker_runtime.h"
 #include "ruvia/worker_timer.h"
 #include "server/connection/connection_lifecycle.h"
+#include "steady_deadline.h"
 #include "transport/asio_ip_endpoint.h"
 
 namespace ruvia::detail {

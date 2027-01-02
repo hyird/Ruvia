@@ -172,10 +172,16 @@ task<void> http_client_response_handoff::run_redirect(http_client_response pin) 
     auto& upload = *state.upload();
     auto& result = upload.redirect_->result_;
     try {
-        auto request = std::move(upload.redirect_request_);
+        // The first pool joins this task even after the chain switches origins.
+        // Stop its pending hop on retirement, but not a handed-off response.
+        auto retirement = state.pool_->pool_stop_token().register_callback([&stop = upload.redirect_->stop_]() noexcept {
+            stop.request_stop();
+        });
         http_client_response initial(&state);
         initial.consumer_ = true;
-        auto response = co_await http_client_request::follow_redirects(std::move(*request), std::move(initial), upload.redirect_deadline_);
+        auto chain = http_client_request::follow_redirects(std::move(*upload.redirect_request_), std::move(initial), upload.redirect_deadline_);
+        upload.redirect_request_.reset();
+        auto response = co_await std::move(chain);
         if (!response) {
             result.emplace<http_client_failure>(std::move(response.error()));
         } else if (response->state_ == &state) {

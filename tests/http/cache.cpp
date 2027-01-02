@@ -745,6 +745,27 @@ TEST(RuviaHttpPublicApi, vary_accept_matches_equivalent_media_type_parameters) {
     }
 }
 
+TEST(RuviaHttpPublicApi, vary_accept_compares_message_counts_without_narrowing) {
+    const auto vary = ruvia::parse_http_vary("Accept");
+    const std::array split{http_header_view{"Accept", R"(Message/Partial;Number="\0\2";total=0018446744073709551617)"}, http_header_view{"Accept", R"(message/external-body;size="00\0")"}};
+    const std::array joined{http_header_view{"Accept", "message/partial;number=2;total=18446744073709551617, message/external-body;size=0"}};
+    EXPECT_TRUE(ruvia::http_vary_requests_match(vary, split, joined));
+    const auto key = ruvia::format_http_vary_cache_key(vary, split);
+    EXPECT_EQ(key, "accept:1:message/partial; number=2; total=18446744073709551617, message/external-body; size=0\n");
+    EXPECT_EQ(key, ruvia::format_http_vary_cache_key(vary, joined));
+    const std::array different{http_header_view{"Accept", "message/partial;number=2;total=18446744073709551616, message/external-body;size=0"}};
+    EXPECT_FALSE(ruvia::http_vary_requests_match(vary, split, different));
+
+    for (const auto prefix : {"message/partial;id=", "message/*;number=", "message/partial;number=", "application/example;size="}) {
+        const auto padded = std::string(prefix) + "00";
+        const auto plain = std::string(prefix) + "0";
+        const std::array first{http_header_view{"Accept", padded}};
+        const std::array second{http_header_view{"Accept", plain}};
+        EXPECT_FALSE(ruvia::http_vary_requests_match(vary, first, second)) << prefix;
+        EXPECT_NE(ruvia::format_http_vary_cache_key(vary, first), ruvia::format_http_vary_cache_key(vary, second)) << prefix;
+    }
+}
+
 TEST(RuviaHttpPublicApi, vary_accept_ignores_empty_parameter_slots_only_outside_quoted_values) {
     const auto vary = ruvia::parse_http_vary("Accept");
     const std::array split{http_header_view{"Accept", R"(text/html; ;profile="a;;b";;)"}, http_header_view{"Accept", "text/plain; , image/*;;q=0.5"}};

@@ -1008,6 +1008,36 @@ TEST(Ruvia, http_client_upload_redirect_cannot_start_after_pool_shutdown) {
     });
 }
 
+TEST(Ruvia, http_client_upload_redirect_stops_at_later_origin_when_owner_retires) {
+    using namespace origin_routing_tests;
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    auto att = ruvia::worker_attachment(io);
+    routing_peer source(io, nullptr), destination(io, nullptr);
+    const auto first = make_url(source.port()), second = make_url(destination.port());
+    source.redirect_location_ = second + "/redirect";
+    destination.redirect_location_ = "/landing";
+    const std::array configs{ruvia::http_client_config{.alias_ = "source", .base_url_ = first}, ruvia::http_client_config{.alias_ = "destination", .base_url_ = second}};
+    run_clients(att, {&source, &destination}, configs, {}, [](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
+        auto upload = unwrap_client(co_await client.executor("source").post("/drain-redirect").on_redirect([&client](const ruvia::http_client_redirect_hop& hop, ruvia::stop_token policy) -> ruvia::task<bool> {
+            if (hop.hop_index() == 0) {
+                co_return true;
+            }
+            EXPECT_TRUE(client.remove("source"));
+            EXPECT_TRUE(policy.stop_requested());
+            co_return false;
+        }).upload());
+        check_client(co_await upload.body().finish());
+        const auto result = co_await upload.response();
+        EXPECT_FALSE(result);
+        if (!result) {
+            EXPECT_EQ(result.error().code(), std::make_error_code(std::errc::operation_canceled));
+            EXPECT_EQ(result.error().redirect_hops(), 1U);
+        }
+        auto next = unwrap_client(co_await client.executor("destination").get("/next").send());
+        EXPECT_EQ(response_text(unwrap_client(co_await next.bytes())), "/next");
+    });
+}
+
 TEST(Ruvia, http_client_upload_redirect_survives_interrupted_response_waits) {
     using namespace origin_routing_tests;
     decltype(auto) io = ruvia::test::new_test_io_context();

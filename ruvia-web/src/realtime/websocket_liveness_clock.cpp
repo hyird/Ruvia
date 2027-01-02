@@ -5,25 +5,16 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <variant>
 
 #include "ruvia/timeout_duration.h"
+#include "steady_deadline.h"
 
 namespace ruvia::detail {
 namespace {
-
-[[nodiscard]] std::int64_t saturating_deadline_ms(std::int64_t now_ms, std::chrono::milliseconds delay) noexcept {
-    const auto maximum = (std::numeric_limits<std::int64_t>::max)();
-    return now_ms > maximum - delay.count() ? maximum : now_ms + delay.count();
-}
-
-[[nodiscard]] std::int64_t saturating_deadline_ms(std::int64_t now_ms, std::chrono::steady_clock::duration delay) noexcept {
-    return saturating_deadline_ms(now_ms, ceil_milliseconds(delay));
-}
 
 // Half of the shortest configured timeout, at most one second: a session
 // without a scanner ticks this often, and not at all without a timeout.
@@ -112,13 +103,13 @@ void websocket_liveness_clock::track_message_completion(bool message_pending, st
     if (!message_pending) {
         message_deadline_ms_.reset();
     } else if (!message_deadline_ms_.has_value()) {
-        message_deadline_ms_ = saturating_deadline_ms(stamp_ms, timeout->value());
+        message_deadline_ms_ = steady_deadline_ms(stamp_ms, timeout->value());
     }
 }
 
 void websocket_liveness_clock::resume_message_clock(std::int64_t stamp_ms) noexcept {
     if (message_remaining_ms_.has_value()) {
-        message_deadline_ms_ = saturating_deadline_ms(stamp_ms, std::chrono::milliseconds(*message_remaining_ms_));
+        message_deadline_ms_ = steady_deadline_ms(stamp_ms, std::chrono::milliseconds(*message_remaining_ms_));
         message_remaining_ms_.reset();
     }
 }

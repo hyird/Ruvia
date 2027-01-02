@@ -655,11 +655,7 @@ std::optional<std::string> decode_redis_optional_string(redis_value&& value) {
     if (value.is_null()) {
         return std::nullopt;
     }
-    throw_if_redis_error(value);
-    if (!value.is_bulk_string()) {
-        throw redis_error(backend_error_code::protocol_error, "expected redis bulk string or null");
-    }
-    return std::move(value).take_string();
+    return decode_redis_string<redis_value::kind_type::bulk_string>(std::move(value));
 }
 
 std::int64_t decode_redis_integer(redis_value&& value) {
@@ -667,7 +663,8 @@ std::int64_t decode_redis_integer(redis_value&& value) {
 }
 
 std::int64_t decode_redis_counter_text(redis_value&& value) {
-    const auto counter = parse_integer<std::int64_t>(redis_value_string(value));
+    require_redis_string_kind<redis_value::kind_type::bulk_string>(value);
+    const auto counter = parse_integer<std::int64_t>(value.string());
     if (!counter) {
         throw redis_error(backend_error_code::protocol_error, "invalid redis counter value");
     }
