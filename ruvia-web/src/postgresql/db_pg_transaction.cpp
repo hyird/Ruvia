@@ -1,5 +1,5 @@
-#include <array>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -23,112 +23,79 @@ namespace ruvia {
 
 namespace detail {
 
-struct pg_transaction_access final {
-    [[nodiscard]] static std::shared_ptr<db_transaction_state> require_pg_state(const db_transaction& tx, const char* op_name) {
-        auto state = tx.lock_state();
+struct pg_operation final {
+    std::shared_ptr<db_transaction_state> state;
+    const operation_options& options;
+    db_statement_policy policy;
+
+    pg_operation(std::shared_ptr<db_transaction_state> locked, const operation_options& opts, db_statement_policy statement_policy, const char* name) :
+        state(std::move(locked)),
+        options(opts),
+        policy(statement_policy) {
         if (state->query_driver() != db_driver::postgresql) {
-            throw std::invalid_argument(std::string(op_name).append(" requires PostgreSQL"));
+            throw std::invalid_argument(std::string(name).append(" requires PostgreSQL"));
         }
-        return state;
     }
-    [[nodiscard]] static const operation_options& options(const db_transaction& tx) noexcept {
-        return tx.options_;
+
+    template <typename result_type>
+    task<result_type> run(prepared_db_statement statement) const {
+        return state->registration_.attach(state->run_statement<result_type, false>(std::move(statement), policy, options));
     }
-    [[nodiscard]] static db_statement_policy policy(const db_transaction& tx) noexcept {
-        return tx.statement_policy_;
+
+    template <typename result_type>
+    task<result_type> advisory(const char* sql, std::initializer_list<db_value> params) const {
+        return run<result_type>({sql, clone_db_values(params)});
+    }
+};
+
+struct pg_transaction_access final {
+    static pg_operation require(const db_transaction& tx, const char* name) {
+        return {tx.lock_state(), tx.options_, tx.statement_policy(), name};
     }
 };
 
 struct pg_connection_access final {
-    [[nodiscard]] static std::shared_ptr<db_transaction_state> require_pg_state(const db_connection& conn, const char* op_name) {
-        auto state = conn.lock_state();
-        if (state->query_driver() != db_driver::postgresql) {
-            throw std::invalid_argument(std::string(op_name).append(" requires PostgreSQL"));
-        }
-        return state;
-    }
-    [[nodiscard]] static const operation_options& options(const db_connection& conn) noexcept {
-        return conn.options_;
-    }
-    [[nodiscard]] static db_statement_policy policy(const db_connection& conn) noexcept {
-        return conn.statement_policy_;
+    static pg_operation require(const db_connection& conn, const char* name) {
+        return {conn.lock_state(), conn.options_, conn.statement_policy(), name};
     }
 };
 
 }  // namespace detail
 
 task<void> pg_notify(const db_transaction& tx, std::string_view channel, std::string_view payload) {
-    const auto state = detail::pg_transaction_access::require_pg_state(tx, "pg_notify");
-    return state->registration_.attach(state->run_statement<void, false>(
-        detail::prepare_db_notify(channel, payload),
-        detail::pg_transaction_access::policy(tx),
-        detail::pg_transaction_access::options(tx)));
+    return detail::pg_transaction_access::require(tx, __func__).run<void>(detail::prepare_db_notify(channel, payload));
 }
 
 task<void> pg_notify(const db_connection& conn, std::string_view channel, std::string_view payload) {
-    const auto state = detail::pg_connection_access::require_pg_state(conn, "pg_notify");
-    return state->registration_.attach(state->run_statement<void, false>(
-        detail::prepare_db_notify(channel, payload),
-        detail::pg_connection_access::policy(conn),
-        detail::pg_connection_access::options(conn)));
+    return detail::pg_connection_access::require(conn, __func__).run<void>(detail::prepare_db_notify(channel, payload));
 }
 
 task<void> pg_advisory_xact_lock(const db_transaction& tx, std::int64_t key) {
-    const auto state = detail::pg_transaction_access::require_pg_state(tx, "pg_advisory_xact_lock");
-    const std::array<db_value, 1> params{db_value(key)};
-    return state->registration_.attach(state->run_statement<void, false>(
-        {"SELECT \"pg_advisory_xact_lock\"($1::bigint)", detail::clone_db_values(params)},
-        detail::pg_transaction_access::policy(tx),
-        detail::pg_transaction_access::options(tx)));
+    return detail::pg_transaction_access::require(tx, __func__).advisory<void>("SELECT \"pg_advisory_xact_lock\"($1::bigint)", {key});
 }
 
 task<void> pg_advisory_xact_lock(const db_transaction& tx, std::int32_t class_id, std::int32_t object_id) {
-    const auto state = detail::pg_transaction_access::require_pg_state(tx, "pg_advisory_xact_lock");
-    const std::array<db_value, 2> params{db_value(class_id), db_value(object_id)};
-    return state->registration_.attach(state->run_statement<void, false>(
-        {"SELECT \"pg_advisory_xact_lock\"($1::integer, $2::integer)", detail::clone_db_values(params)},
-        detail::pg_transaction_access::policy(tx),
-        detail::pg_transaction_access::options(tx)));
+    return detail::pg_transaction_access::require(tx, __func__).advisory<void>("SELECT \"pg_advisory_xact_lock\"($1::integer, $2::integer)", {class_id, object_id});
 }
 
 task<void> pg_advisory_xact_lock(const db_transaction& tx, std::string_view key, std::int64_t seed) {
-    const auto state = detail::pg_transaction_access::require_pg_state(tx, "pg_advisory_xact_lock");
-    const std::array<db_value, 2> params{db_value(key), db_value(seed)};
-    return state->registration_.attach(state->run_statement<void, false>(
-        {"SELECT \"pg_advisory_xact_lock\"(\"hashtextextended\"($1::text, $2::bigint))", detail::clone_db_values(params)},
-        detail::pg_transaction_access::policy(tx),
-        detail::pg_transaction_access::options(tx)));
+    return detail::pg_transaction_access::require(tx, __func__).advisory<void>("SELECT \"pg_advisory_xact_lock\"(\"hashtextextended\"($1::text, $2::bigint))", {key, seed});
 }
 
 task<bool> pg_try_advisory_xact_lock(const db_transaction& tx, std::int64_t key) {
-    const auto state = detail::pg_transaction_access::require_pg_state(tx, "pg_try_advisory_xact_lock");
-    const std::array<db_value, 1> params{db_value(key)};
-    return state->registration_.attach(state->run_statement<bool, false>(
-        {"SELECT \"pg_try_advisory_xact_lock\"($1::bigint)", detail::clone_db_values(params)},
-        detail::pg_transaction_access::policy(tx),
-        detail::pg_transaction_access::options(tx)));
+    return detail::pg_transaction_access::require(tx, __func__).advisory<bool>("SELECT \"pg_try_advisory_xact_lock\"($1::bigint)", {key});
 }
 
 task<bool> pg_try_advisory_xact_lock(const db_transaction& tx, std::int32_t class_id, std::int32_t object_id) {
-    const auto state = detail::pg_transaction_access::require_pg_state(tx, "pg_try_advisory_xact_lock");
-    const std::array<db_value, 2> params{db_value(class_id), db_value(object_id)};
-    return state->registration_.attach(state->run_statement<bool, false>(
-        {"SELECT \"pg_try_advisory_xact_lock\"($1::integer, $2::integer)", detail::clone_db_values(params)},
-        detail::pg_transaction_access::policy(tx),
-        detail::pg_transaction_access::options(tx)));
+    return detail::pg_transaction_access::require(tx, __func__).advisory<bool>("SELECT \"pg_try_advisory_xact_lock\"($1::integer, $2::integer)", {class_id, object_id});
 }
 
 task<bool> pg_try_advisory_xact_lock(const db_transaction& tx, std::string_view key, std::int64_t seed) {
-    const auto state = detail::pg_transaction_access::require_pg_state(tx, "pg_try_advisory_xact_lock");
-    const std::array<db_value, 2> params{db_value(key), db_value(seed)};
-    return state->registration_.attach(state->run_statement<bool, false>(
-        {"SELECT \"pg_try_advisory_xact_lock\"(\"hashtextextended\"($1::text, $2::bigint))", detail::clone_db_values(params)},
-        detail::pg_transaction_access::policy(tx),
-        detail::pg_transaction_access::options(tx)));
+    return detail::pg_transaction_access::require(tx, __func__).advisory<bool>("SELECT \"pg_try_advisory_xact_lock\"(\"hashtextextended\"($1::text, $2::bigint))", {key, seed});
 }
 
 task<void> pg_declare_cursor(const db_transaction& tx, std::string_view name, std::string_view sql, std::span<const db_value> params, pg_cursor_scroll scroll) {
-    const auto state = detail::pg_transaction_access::require_pg_state(tx, "pg_declare_cursor");
+    const auto op = detail::pg_transaction_access::require(tx, __func__);
     if (scroll != pg_cursor_scroll::no_scroll && scroll != pg_cursor_scroll::scroll) {
         throw std::invalid_argument("unknown PostgreSQL cursor scroll mode");
     }
@@ -143,10 +110,10 @@ task<void> pg_declare_cursor(const db_transaction& tx, std::string_view name, st
     command.append(mode);
     command.append(sql);
     auto owned_params = detail::clone_db_values(params);
-    return state->registration_.attach(state->run_statement<void, true>(
+    return op.state->registration_.attach(op.state->run_statement<void, true>(
         {std::move(command), std::move(owned_params)},
         db_statement_policy::unnamed_one_shot,
-        detail::pg_transaction_access::options(tx)));
+        op.options));
 }
 
 task<void> pg_declare_cursor(const db_transaction& tx, std::string_view name, const db_query& query, pg_cursor_scroll scroll) {
@@ -158,7 +125,7 @@ task<void> pg_declare_cursor(const db_transaction& tx, std::string_view name, co
 }
 
 task<db_rows> pg_fetch_cursor(const db_transaction& tx, std::string_view name, pg_cursor_count count) {
-    const auto state = detail::pg_transaction_access::require_pg_state(tx, "pg_fetch_cursor");
+    const auto op = detail::pg_transaction_access::require(tx, __func__);
     constexpr const auto& policy = detail::postgresql_dialect_policy;
     detail::validate_db_identifier(name, policy);
     std::string sql;
@@ -167,104 +134,55 @@ task<db_rows> pg_fetch_cursor(const db_transaction& tx, std::string_view name, p
     detail::append_db_number(sql, static_cast<std::uint64_t>(count.value()));
     sql.append(" FROM ");
     detail::append_db_quoted_identifier(sql, name, policy);
-    return state->registration_.attach(state->run_statement<db_rows, false>(
+    return op.state->registration_.attach(op.state->run_statement<db_rows, false>(
         {std::move(sql), {}},
         db_statement_policy::unnamed_one_shot,
-        detail::pg_transaction_access::options(tx)));
+        op.options));
 }
 
 task<void> pg_close_cursor(const db_transaction& tx, std::string_view name) {
-    const auto state = detail::pg_transaction_access::require_pg_state(tx, "pg_close_cursor");
-    return state->registration_.attach(state->run_identifier_command("CLOSE ", name, detail::pg_transaction_access::options(tx)));
+    const auto op = detail::pg_transaction_access::require(tx, __func__);
+    return op.state->registration_.attach(op.state->run_identifier_command("CLOSE ", name, op.options));
 }
 
 task<void> pg_advisory_lock(const db_connection& conn, std::int64_t key) {
-    const auto state = detail::pg_connection_access::require_pg_state(conn, "pg_advisory_lock");
-    const std::array<db_value, 1> params{db_value(key)};
-    return state->registration_.attach(state->run_statement<void, false>(
-        {"SELECT \"pg_advisory_lock\"($1::bigint)", detail::clone_db_values(params)},
-        detail::pg_connection_access::policy(conn),
-        detail::pg_connection_access::options(conn)));
+    return detail::pg_connection_access::require(conn, __func__).advisory<void>("SELECT \"pg_advisory_lock\"($1::bigint)", {key});
 }
 
 task<void> pg_advisory_lock(const db_connection& conn, std::int32_t class_id, std::int32_t object_id) {
-    const auto state = detail::pg_connection_access::require_pg_state(conn, "pg_advisory_lock");
-    const std::array<db_value, 2> params{db_value(class_id), db_value(object_id)};
-    return state->registration_.attach(state->run_statement<void, false>(
-        {"SELECT \"pg_advisory_lock\"($1::integer, $2::integer)", detail::clone_db_values(params)},
-        detail::pg_connection_access::policy(conn),
-        detail::pg_connection_access::options(conn)));
+    return detail::pg_connection_access::require(conn, __func__).advisory<void>("SELECT \"pg_advisory_lock\"($1::integer, $2::integer)", {class_id, object_id});
 }
 
 task<void> pg_advisory_lock(const db_connection& conn, std::string_view key, std::int64_t seed) {
-    const auto state = detail::pg_connection_access::require_pg_state(conn, "pg_advisory_lock");
-    const std::array<db_value, 2> params{db_value(key), db_value(seed)};
-    return state->registration_.attach(state->run_statement<void, false>(
-        {"SELECT \"pg_advisory_lock\"(\"hashtextextended\"($1::text, $2::bigint))", detail::clone_db_values(params)},
-        detail::pg_connection_access::policy(conn),
-        detail::pg_connection_access::options(conn)));
+    return detail::pg_connection_access::require(conn, __func__).advisory<void>("SELECT \"pg_advisory_lock\"(\"hashtextextended\"($1::text, $2::bigint))", {key, seed});
 }
 
 task<bool> pg_try_advisory_lock(const db_connection& conn, std::int64_t key) {
-    const auto state = detail::pg_connection_access::require_pg_state(conn, "pg_try_advisory_lock");
-    const std::array<db_value, 1> params{db_value(key)};
-    return state->registration_.attach(state->run_statement<bool, false>(
-        {"SELECT \"pg_try_advisory_lock\"($1::bigint)", detail::clone_db_values(params)},
-        detail::pg_connection_access::policy(conn),
-        detail::pg_connection_access::options(conn)));
+    return detail::pg_connection_access::require(conn, __func__).advisory<bool>("SELECT \"pg_try_advisory_lock\"($1::bigint)", {key});
 }
 
 task<bool> pg_try_advisory_lock(const db_connection& conn, std::int32_t class_id, std::int32_t object_id) {
-    const auto state = detail::pg_connection_access::require_pg_state(conn, "pg_try_advisory_lock");
-    const std::array<db_value, 2> params{db_value(class_id), db_value(object_id)};
-    return state->registration_.attach(state->run_statement<bool, false>(
-        {"SELECT \"pg_try_advisory_lock\"($1::integer, $2::integer)", detail::clone_db_values(params)},
-        detail::pg_connection_access::policy(conn),
-        detail::pg_connection_access::options(conn)));
+    return detail::pg_connection_access::require(conn, __func__).advisory<bool>("SELECT \"pg_try_advisory_lock\"($1::integer, $2::integer)", {class_id, object_id});
 }
 
 task<bool> pg_try_advisory_lock(const db_connection& conn, std::string_view key, std::int64_t seed) {
-    const auto state = detail::pg_connection_access::require_pg_state(conn, "pg_try_advisory_lock");
-    const std::array<db_value, 2> params{db_value(key), db_value(seed)};
-    return state->registration_.attach(state->run_statement<bool, false>(
-        {"SELECT \"pg_try_advisory_lock\"(\"hashtextextended\"($1::text, $2::bigint))", detail::clone_db_values(params)},
-        detail::pg_connection_access::policy(conn),
-        detail::pg_connection_access::options(conn)));
+    return detail::pg_connection_access::require(conn, __func__).advisory<bool>("SELECT \"pg_try_advisory_lock\"(\"hashtextextended\"($1::text, $2::bigint))", {key, seed});
 }
 
 task<bool> pg_advisory_unlock(const db_connection& conn, std::int64_t key) {
-    const auto state = detail::pg_connection_access::require_pg_state(conn, "pg_advisory_unlock");
-    const std::array<db_value, 1> params{db_value(key)};
-    return state->registration_.attach(state->run_statement<bool, false>(
-        {"SELECT \"pg_advisory_unlock\"($1::bigint)", detail::clone_db_values(params)},
-        detail::pg_connection_access::policy(conn),
-        detail::pg_connection_access::options(conn)));
+    return detail::pg_connection_access::require(conn, __func__).advisory<bool>("SELECT \"pg_advisory_unlock\"($1::bigint)", {key});
 }
 
 task<bool> pg_advisory_unlock(const db_connection& conn, std::int32_t class_id, std::int32_t object_id) {
-    const auto state = detail::pg_connection_access::require_pg_state(conn, "pg_advisory_unlock");
-    const std::array<db_value, 2> params{db_value(class_id), db_value(object_id)};
-    return state->registration_.attach(state->run_statement<bool, false>(
-        {"SELECT \"pg_advisory_unlock\"($1::integer, $2::integer)", detail::clone_db_values(params)},
-        detail::pg_connection_access::policy(conn),
-        detail::pg_connection_access::options(conn)));
+    return detail::pg_connection_access::require(conn, __func__).advisory<bool>("SELECT \"pg_advisory_unlock\"($1::integer, $2::integer)", {class_id, object_id});
 }
 
 task<bool> pg_advisory_unlock(const db_connection& conn, std::string_view key, std::int64_t seed) {
-    const auto state = detail::pg_connection_access::require_pg_state(conn, "pg_advisory_unlock");
-    const std::array<db_value, 2> params{db_value(key), db_value(seed)};
-    return state->registration_.attach(state->run_statement<bool, false>(
-        {"SELECT \"pg_advisory_unlock\"(\"hashtextextended\"($1::text, $2::bigint))", detail::clone_db_values(params)},
-        detail::pg_connection_access::policy(conn),
-        detail::pg_connection_access::options(conn)));
+    return detail::pg_connection_access::require(conn, __func__).advisory<bool>("SELECT \"pg_advisory_unlock\"(\"hashtextextended\"($1::text, $2::bigint))", {key, seed});
 }
 
 task<void> pg_advisory_unlock_all(const db_connection& conn) {
-    const auto state = detail::pg_connection_access::require_pg_state(conn, "pg_advisory_unlock_all");
-    return state->registration_.attach(state->run_statement<void, false>(
-        {"SELECT \"pg_advisory_unlock_all\"()", {}},
-        detail::pg_connection_access::policy(conn),
-        detail::pg_connection_access::options(conn)));
+    return detail::pg_connection_access::require(conn, __func__).advisory<void>("SELECT \"pg_advisory_unlock_all\"()", {});
 }
 
 }  // namespace ruvia
