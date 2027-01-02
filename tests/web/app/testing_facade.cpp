@@ -645,6 +645,9 @@ TEST(Ruvia, testing_facade_routing_params_head_reverse_urls_captures_and_typed_i
         EXPECT_EQ(body_of(app, ruvia::test_request::get(path)), expected) << path;
     }
     EXPECT_TRUE(body_of(app, ruvia::test_request::put("/t/counted-on")) == "hello" && all_path_evals > all_before && (all_path_evals - all_before) == (on_path_evals - on_before));
+    auto cookies = ruvia::test_request::get("/t/greet").cookie("sid", "first").append_header("cOoKiE", "sid=second").cookie("sid", "third");
+    EXPECT_EQ(body_of(app, cookies), "nobody/first");
+    EXPECT_EQ(body_of(app, cookies.set_header("Cookie", "sid=replaced")), "nobody/replaced");
     EXPECT_TRUE(body_of(app, ruvia::test_request::get("/t/greet?name=ada").cookie("sid", "s-1")) == "ada/s-1" && body_of(app, ruvia::test_request::get("http://example.test/t/hello").set_header("Host", "stale.example")) == "hello" && app.dispatch(ruvia::test_request::options("http://example.test").set_header("Host", "stale.example")).status() == ruvia::http_status::no_content && body_of(app, ruvia::test_request::method("PROPFIND", "/t/files")) == "PROPFIND" && body_of(app, ruvia::test_request::method("PURGE", "/t/files")) == "PURGE" && body_of(app, ruvia::test_request::get("/t/whoami").set_header("X-User", "ada")) == "ada/2" && body_of(app, ruvia::test_request::get("/t/whoami-unbound").set_header("X-User", "ada")) == "unbound");
 
     const auto rep = app.dispatch(ruvia::test_request::get("/t/report"));

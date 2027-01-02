@@ -1,5 +1,6 @@
 #include "ruvia/test_app.h"
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -84,7 +85,15 @@ test_request& test_request::set_header(std::string_view name, std::string_view v
 }
 
 test_request& test_request::append_header(std::string_view name, std::string_view value) & {
-    headers_.append(name, value);
+    if (!cookies_.empty() && http_ascii_equals_ignore_case(name, "Cookie")) {
+        // Dispatch emits pending pairs last. Flush them before an explicit
+        // Cookie line so first-occurrence lookups keep the builder's order.
+        const std::array fields{http_header_view{"Cookie", cookies_}, http_header_view{name, value}};
+        headers_.append(fields);
+        cookies_.clear();
+    } else {
+        headers_.append(name, value);
+    }
     return *this;
 }
 
