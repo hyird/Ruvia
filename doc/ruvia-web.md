@@ -4310,6 +4310,7 @@ if (replies[1].integer() < 1) {
 - **exec 语义**：`exec() &&` 同步消费 builder 后返回 lazy 任务，任务独立拥有全部命令；结果按入队顺序为原始 `redis_value`，每个元素与执行器上同名命令解码前的回复一致。
 - **pipeline 驱动**：仅在链接两个不同且可停止的取消源时保留包装协程；其他情况直接进入连接池任务。
 - **pipeline 错误**：整批共用普通池一次租约与同一连接；命令级错误回复保留在对应 `redis_value`（`kind_type::error_reply`），其余回复照常读取。
+- **回复边界**：共享流水线已收齐当前批次的回复后，若缓冲区仍有不属于任何在途命令的输入，立即淘汰连接，不把它交给下一批命令。`WATCH` 成功回复后若发现多余输入，也会淘汰连接，不调用事务回调。
 - **transaction 错误**：`MULTI` / 排队 / `EXEC` 阶段的错误回复抛 `redis_error(command_failed)`。普通事务与 WATCH 事务的排队错误都按用户命令从 0 编号，不计 `MULTI`。`EXEC` 返回数组时，执行期错误仍以 `kind_type::error_reply` 元素出现。
 - **屏障范围**：`WAIT` / `WAITAOF` 只保护同一 pipeline 中位于其前的写入，不保护此前独立调用的写入；`WAITAOF` 写作 `.command("WAITAOF", "1", "1", "1000")`，检查返回数组的本地与副本 fsync 计数。
 - **屏障超时**：整批继承 `operation_options` 的总超时与取消；普通池 `command_timeout_` 仍约束整批写出与全部回复，不因屏障停用或逐条重启；Redis 参数里的 `0` 只表示服务端无限等待，不绕过客户端限制。

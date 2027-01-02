@@ -461,6 +461,11 @@ task<void> redis_pool::flush_shared_writes(std::size_t slot, shared_write_start 
                 auto& write_buffer = connection.write_buffer();
                 const redis_connection::request_buffer_guard release(write_buffer, redis_request_content::ordinary);
                 write_buffer.clear();
+                // The reader can drain the previous wave before a scheduled
+                // writer runs. No remaining input can belong to these commands.
+                if (group.sent_ == 0) {
+                    connection.require_idle();
+                }
                 // Keep each wire with its caller until the writer's turn. Stop
                 // callbacks and timers can still be queued behind this writer.
                 while (group.sent_ != group.pending_) {

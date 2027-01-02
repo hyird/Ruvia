@@ -542,6 +542,38 @@ TEST(Ruvia, redis_pool_shared_pipeline_drains_cancelled_head_and_middle_reply) {
     }
 }
 
+ruvia::task<void> expect_wave_reply(ruvia::task<std::optional<std::string>> request, std::string_view expected) {
+    EXPECT_EQ(co_await std::move(request), expected);
+}
+
+TEST(Ruvia, redis_shared_pipeline_rejects_unsolicited_reply_before_next_wave) {
+    using namespace ruvia;
+    using namespace std::chrono_literals;
+    decltype(auto) io = test::new_test_io_context();
+    worker_attachment worker(io);
+    batch_wave_redis_peer peer(3);
+    redis_client client(worker.worker(), test::redis_peer_config(peer.port()));
+    test::drive_backend_client(worker, client, [&peer](redis_client& connected) -> task<void> {
+        const auto redis = connected.executor().with_options({.timeout_ = 5s});
+        stop_source cancel;
+        task_group first(connected.worker()), head(connected.worker()), live(connected.worker());
+        first.spawn(expect_wave_reply(redis.get("k0"), "v0"));
+        head.spawn(expect_redis_error(redis.with_options({.stop_token_ = cancel.token()}).get("k1"), backend_error_code::cancelled));
+        live.spawn(expect_wave_reply(redis.get("k2"), "v2"));
+        co_await first.join();
+        cancel.request_stop();
+        co_await head.join();
+        // The abandoned head stalls admission until its reply is drained.
+        // v3 arrives alongside v2, before the next wave can write k3.
+        live.spawn(expect_redis_error(redis.get("k3"), backend_error_code::protocol_error));
+        peer.release_wave(4);
+        co_await live.join();
+        EXPECT_EQ(co_await redis.get("k_after"), "after");
+    });
+    peer.stop();
+    EXPECT_EQ(peer.accepts_.load(), 2U);
+}
+
 TEST(Ruvia, redis_pool_releases_slot_when_only_cancelled_tail_remains) {
     using namespace ruvia;
     using namespace std::chrono_literals;
@@ -555,11 +587,8 @@ TEST(Ruvia, redis_pool_releases_slot_when_only_cancelled_tail_remains) {
         const auto redis = connected.executor().with_options({.timeout_ = 5s});
         stop_source cancel;
         task_group first(connected.worker()), live(connected.worker()), tail(connected.worker());
-        auto read = [](task<std::optional<std::string>> request, std::string_view expected) -> task<void> {
-            EXPECT_EQ(co_await std::move(request), expected);
-        };
-        first.spawn(read(redis.get("k0"), "v0"));
-        live.spawn(read(redis.get("k1"), "v1"));
+        first.spawn(expect_wave_reply(redis.get("k0"), "v0"));
+        live.spawn(expect_wave_reply(redis.get("k1"), "v1"));
         tail.spawn(expect_redis_error(redis.with_options({.stop_token_ = cancel.token()}).get("k2"), backend_error_code::cancelled));
         co_await first.join();
         cancel.request_stop();
@@ -679,6 +708,7 @@ TEST(Ruvia, redis_unsolicited_transaction_replies_retire_before_followup_writes)
             const auto redis = connected.executor();
             if (watched) {
                 auto transaction = redis.in_watched_transaction("k", [](redis_watch_session& tx) -> task<void> {
+                    ADD_FAILURE() << "unsolicited WATCH input must reject the session before invoking user code";
                     co_await tx.discard();
                 });
                 co_await expect_redis_error(std::move(transaction), backend_error_code::protocol_error);

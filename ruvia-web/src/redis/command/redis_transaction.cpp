@@ -313,6 +313,9 @@ task<bool> redis_pool::execute_watched_transaction(
                         throw redis_server_error(watch_reply->error());
                     }
                     decode_redis_ok(std::move(*watch_reply));
+                    // The callback may have side effects before its first command.
+                    // Admit it only on a clean, still-connected WATCH session.
+                    connection.require_idle();
                     connection_tainted = false;
                     watch_active = true;
                 }
