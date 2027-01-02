@@ -127,6 +127,7 @@ struct db_transaction_statement final {
     db_write_set* const pending_;
     db_write_set& committed_;
     bool* const retry_allowed_;
+    bool ended_transaction_{false};
     bool retain_on_failure_{true};
 };
 
@@ -163,6 +164,8 @@ struct db_pipeline_batch final {
     // opaque MariaDB statements that may commit and reopen a transaction.
     std::size_t committed_prefix_{0};
     bool track_cache_writes_{false};
+    bool ended_transaction_{false};
+    bool discard_inherited_writes_{false};
     std::optional<db_postgresql_batch> postgresql_{};
     [[nodiscard]] std::span<db_pipeline_command> affected() const noexcept {
         return commands_.first(possibly_applied_);

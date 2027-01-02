@@ -297,8 +297,13 @@ bool consume_flight_result(postgresql_pool& pool, std::size_t index, const postg
         throw postgresql_protocol_failure("PostgreSQL statement returned an unsupported result status");
     }
     if (status != PGRES_TUPLES_OK) {
-        results.committed_ = std::string_view(PQcmdStatus(result_value.get())) == "COMMIT";
-        if (require_commit && !results.committed_) {
+        const std::string_view tag = PQcmdStatus(result_value.get());
+        if (tag == "COMMIT") {
+            results.boundary_ = db_statement_commit::confirmed;
+        } else if (tag == "ROLLBACK") {
+            results.boundary_ = db_statement_commit::rolled_back;
+        }
+        if (require_commit && results.boundary_ != db_statement_commit::confirmed) {
             results.failure_.emplace(backend_error_code::command_failed, db_driver::postgresql, "PostgreSQL transaction was not committed");
             return false;
         }
@@ -544,6 +549,7 @@ task<std::vector<db_pipeline_result>> postgresql_driver::execute_pipeline(pool_t
         progress.pending_commit_ = end > progress.pending_begin_ ? db_statement_commit::possible : db_statement_commit::none;
     };
     const auto confirm_boundary = [&](std::size_t end, db_postgresql_batch::boundary boundary, bool chains) {
+        batch.ended_transaction_ = true;
         if (boundary == db_postgresql_batch::boundary::committed) {
             if (batch.track_cache_writes_) {
                 if (!progress.committed_.empty() && progress.committed_.back().end_ == progress.pending_begin_) {

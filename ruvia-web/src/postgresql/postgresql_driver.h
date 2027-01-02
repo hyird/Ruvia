@@ -63,7 +63,7 @@ struct postgresql_flight_results final {
     bool stale_{false};
     bool stale_before_execution_{false};
     bool returned_rows_{false};
-    bool committed_{false};
+    db_statement_commit boundary_{db_statement_commit::none};
     bool parsed_{false};
     bool column_drift_{false};
     bool awaiting_sync_error_boundary_{false};

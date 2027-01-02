@@ -472,6 +472,27 @@ task<std::vector<db_pipeline_result>> mariadb_driver::execute_pipeline(pool_type
         classifications.push_back(classify_mariadb_statement(cmd.statement_.sql_));
     }
 
+    std::size_t pending_begin = 0;
+    const auto record_boundary = [&](std::size_t pos, db_statement_commit progress, bool known_prefix) {
+        if (progress == db_statement_commit::none) {
+            return;
+        }
+        if (progress == db_statement_commit::rolled_back) {
+            // An earlier ERR can hide an implicit commit. Only remove writes
+            // known to belong to the transaction that was rolled back.
+            if (known_prefix && batch.track_cache_writes_) {
+                batch.discard_inherited_writes_ |= pending_begin == 0;
+                for (auto& cmd : commands.subspan(pending_begin, pos + 1 - pending_begin)) {
+                    cmd.statement_.precomputed_writes_.emplace();
+                }
+            }
+        } else {
+            batch.committed_prefix_ = pos + 1;
+        }
+        pending_begin = pos + 1;
+        batch.ended_transaction_ |= progress != db_statement_commit::possible;
+    };
+
     auto can_batch_com_query = [&](std::size_t cmd_index) {
         const auto& cmd = commands[cmd_index];
         if (!cmd.statement_.params_.empty()) {
@@ -497,14 +518,21 @@ task<std::vector<db_pipeline_result>> mariadb_driver::execute_pipeline(pool_type
             non_batchable_index.reset();
             const auto& cmd = commands[i];
             batch.possibly_applied_ = i + 1;
-            if (cmd.returns_rows_) {
-                out.emplace_back(co_await mariadb_driver::query(pool, index, cmd.statement_.sql_, cmd.statement_.params_, deadline_value, cmd.policy_));
-            } else {
-                out.emplace_back(co_await mariadb_driver::execute(pool, index, cmd.statement_.sql_, cmd.statement_.params_, deadline_value, cmd.policy_));
+            auto progress = db_statement_commit::none;
+            try {
+                if (cmd.returns_rows_) {
+                    out.emplace_back(co_await mariadb_driver::query(pool, index, cmd.statement_.sql_, cmd.statement_.params_, deadline_value, cmd.policy_, &progress));
+                } else {
+                    out.emplace_back(co_await mariadb_driver::execute(pool, index, cmd.statement_.sql_, cmd.statement_.params_, deadline_value, cmd.policy_, &progress));
+                }
+            } catch (...) {
+                // A prepared command can complete before result delivery fails.
+                if (progress == db_statement_commit::confirmed || progress == db_statement_commit::rolled_back) {
+                    record_boundary(i, progress, true);
+                }
+                throw;
             }
-            if (!transaction_open(connection) || classifications[i].previous_commit_ != db_statement_commit::none) {
-                batch.committed_prefix_ = i + 1;
-            }
+            record_boundary(i, progress, true);
             ++i;
             continue;
         }
@@ -614,9 +642,9 @@ task<std::vector<db_pipeline_result>> mariadb_driver::execute_pipeline(pool_type
                 if (stream_command_failed) {
                     continue;
                 }
-                if (!transaction_open(connection) || classifications[i + k].previous_commit_ != db_statement_commit::none) {
-                    batch.committed_prefix_ = i + k + 1;
-                }
+                const auto previous = classifications[i + k].previous_commit_;
+                const auto progress = transaction_open(connection) || previous == db_statement_commit::rolled_back ? previous : db_statement_commit::confirmed;
+                record_boundary(i + k, progress, first_failure == nullptr);
 
                 const auto intent = cmd.returns_rows_ ? mariadb_statement_intent::query : mariadb_statement_intent::execute;
                 if (auto failure = take_mariadb_statement_failure(result, intent)) {

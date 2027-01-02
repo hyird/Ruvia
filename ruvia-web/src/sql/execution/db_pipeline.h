@@ -109,6 +109,7 @@ enum class db_statement_commit : std::uint8_t {
     none,
     possible,
     confirmed,
+    rolled_back,
 };
 
 // Non-owning view of a guaranteed NUL-terminated SQL string (a caller-owned

@@ -797,6 +797,49 @@ TEST(NewSqlCapabilities, LiveTransactionRevokesColdOperationsOnCommitAndRollback
     }
 }
 
+TEST(NewSqlCapabilities, LiveChainedTransactionCannotRecoverAtAnEarlierSavepoint) {
+    bool exercised = false;
+    for (const auto driver : test::database_drivers) {
+        const auto config = test::live_db_config(driver == db_driver::postgresql ? "QUERY_PG_PORT" : "QUERY_MARIA_PORT", driver, 1);
+        if (!config) {
+            continue;
+        }
+        exercised = true;
+        test::run_db_client(*config, {.queue_capacity_ = 8}, [](db_client& ready) -> task<void> {
+            const auto db = ready.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+            for (const auto boundary : {"COMMIT AND CHAIN", "ROLLBACK WORK AND CHAIN"}) {
+                for (const bool batch : {false, true}) {
+                    for (const bool wrong_shape : {false, true}) {
+                        co_await db.in_transaction([boundary, batch, wrong_shape](db_transaction& tx) -> task<void> {
+                            co_await tx.savepoint("old_scope");
+                            if (wrong_shape) {
+                                if (batch) {
+                                    EXPECT_THROW((void)co_await tx.pipeline().query(boundary).flush(), std::invalid_argument);
+                                } else {
+                                    EXPECT_THROW((void)co_await tx.query(boundary), std::invalid_argument);
+                                }
+                            } else {
+                                if (batch) {
+                                    (void)co_await tx.pipeline().execute(boundary).flush();
+                                } else {
+                                    (void)co_await tx.execute(boundary);
+                                }
+                                EXPECT_THROW((void)co_await tx.query("SELECT * FROM"), db_error);
+                            }
+                            EXPECT_FALSE(tx.active());
+                        });
+                    }
+                }
+            }
+            const auto rows = co_await db.query("SELECT 42");
+            EXPECT_EQ(rows.front().at(0).as<std::int32_t>(), 42);
+        });
+    }
+    if (!exercised) {
+        GTEST_SKIP() << "Set QUERY_PG_PORT or QUERY_MARIA_PORT to run live transaction tests";
+    }
+}
+
 TEST(NewSqlCapabilities, LiveIdleTransactionCancellationDiscardsConnection) {
     bool exercised = false;
     for (const auto driver : test::database_drivers) {

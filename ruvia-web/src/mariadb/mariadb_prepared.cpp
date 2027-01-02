@@ -324,6 +324,22 @@ mariadb_statement_classification classify_mariadb_statement(std::string_view sql
             result.calls_routine_ = sql_ascii_iequals(word, "call");
             if (sql_ascii_iequals(word, "commit")) {
                 result.previous_commit_ = db_statement_commit::confirmed;
+            } else if (sql_ascii_iequals(word, "rollback")) {
+                const auto next_word = [&sql, &pos] {
+                    const auto token = leading_sql_keyword(sql.substr(pos), db_driver::mariadb);
+                    pos = static_cast<std::size_t>(token.data() - sql.data()) + token.size();
+                    return token;
+                };
+                auto next = next_word();
+                if (sql_ascii_iequals(next, "work")) {
+                    next = next_word();
+                }
+                // Do not mistake ROLLBACK TO or an executable comment for
+                // the end of the transaction, even with AND CHAIN.
+                if (sql_ascii_iequals(next, "and") || sql_ascii_iequals(next, "release") || sql_ascii_iequals(next, "no") ||
+                    (next.empty() && (pos == sql.size() || sql[pos] == ';'))) {
+                    result.previous_commit_ = db_statement_commit::rolled_back;
+                }
             } else if (sql_ascii_iequals(word, "start")) {
                 const auto next = leading_sql_keyword(sql.substr(pos), db_driver::mariadb);
                 result.previous_commit_ = sql_ascii_iequals(next, "transaction") ? db_statement_commit::confirmed : db_statement_commit::possible;

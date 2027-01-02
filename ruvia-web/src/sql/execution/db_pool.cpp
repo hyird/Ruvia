@@ -196,6 +196,7 @@ void db_transaction_statement::record_boundary(bool certain) {
 }
 
 void db_transaction_statement::settle_batch(const db_pipeline_batch& batch, db_driver driver, bool started_outside_transaction, bool failed) {
+    ended_transaction_ = batch.ended_transaction_;
     if (pending_ == nullptr && retry_allowed_ == nullptr) {
         return;
     }
@@ -226,6 +227,9 @@ void db_transaction_statement::settle_batch(const db_pipeline_batch& batch, db_d
         }
         collect_pending_range(pg->pending_commit_end_, (std::max)(pg->pending_commit_end_, batch.possibly_applied_));
         return;
+    }
+    if (batch.discard_inherited_writes_) {
+        discard_pending();
     }
     const auto affected = batch.affected();
     const auto remaining = affected.subspan(batch.committed_prefix_);
@@ -868,7 +872,7 @@ public:
         if (statement_.recovery_ == db_transaction_recovery::discard_lease || !slot.connected_ || !db_slot_reusable_after(failure) || pool_.leases_.closing() || slot.close_requested_) {
             co_return;
         }
-        if (statement_.recovery_ == db_transaction_recovery::retire_lease) {
+        if (statement_.recovery_ == db_transaction_recovery::retire_lease || (statement_.recovery_ == db_transaction_recovery::recover_at_savepoint && statement_.ended_transaction_)) {
             try {
                 pool_.leases_.throw_if_aborted(index);
                 (void)co_await driver_type::execute(pool_, index, "ROLLBACK", {}, timeout_.constrained_by(pool_.config_.command_timeout_), pool_.config_.statement_policy_);
@@ -956,17 +960,18 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
     std::optional<result_type> result;
     try {
         db_statement_commit* progress = nullptr;
-        if (transaction.tracks_writes() || transaction.retry_allowed_ != nullptr) {
+        const bool has_savepoints = transaction.recovery_ == db_transaction_recovery::recover_at_savepoint;
+        if (transaction.tracks_writes() || transaction.retry_allowed_ != nullptr || has_savepoints) {
             if constexpr (driver_type::driver == db_driver::postgresql) {
                 pg_boundary = driver_type::classify_transaction_boundary(sql);
                 // A raw COMMIT or ROLLBACK can leave this lease in autocommit
                 // mode. Later writes survive rollback even without retries.
-                if (pg_boundary == postgresql_single_boundary::commit || !driver_type::transaction_open(*slot(index).connection_).value_or(false)) {
+                if (pg_boundary != postgresql_single_boundary::none || !driver_type::transaction_open(*slot(index).connection_).value_or(false)) {
                     progress = &commit;
                 }
             } else {
                 started_outside_transaction = !driver_type::transaction_open(*slot(index).connection_);
-                if (transaction.retry_allowed_ != nullptr) {
+                if (transaction.retry_allowed_ != nullptr || has_savepoints) {
                     progress = &commit;
                 }
             }
@@ -987,6 +992,9 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
     } catch (...) {
         failure = std::current_exception();
     }
+    // AND CHAIN leaves an open transaction, but none of the previous
+    // transaction's savepoints survive into that new transaction.
+    transaction.ended_transaction_ = commit == db_statement_commit::confirmed || commit == db_statement_commit::rolled_back;
     // A local result-shape error or a lost reply does not undo DDL. Recheck
     // cached statement metadata before this or another slot uses it again.
     if (is_ddl_sql(sql, driver_type::driver)) {
@@ -996,7 +1004,7 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
         if ((!failure || commit != db_statement_commit::none) && !session_writes.empty()) {
             transaction.pending_->merge_from(std::move(session_writes));
         }
-        if (pg_boundary == postgresql_single_boundary::rollback && (!failure || commit == db_statement_commit::confirmed)) {
+        if (commit == db_statement_commit::rolled_back) {
             transaction.discard_pending();
         } else if (commit == db_statement_commit::confirmed || (!failure && pg_boundary == postgresql_single_boundary::commit)) {
             transaction.record_boundary();
@@ -1004,7 +1012,7 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
             if (commit == db_statement_commit::possible && (started_outside_transaction || possible_maria_commit_on_error(sql))) {
                 transaction.record_boundary(false);
             }
-        } else if (commit == db_statement_commit::possible) {
+        } else if (commit == db_statement_commit::possible && pg_boundary != postgresql_single_boundary::rollback) {
             transaction.record_boundary(false);
         }
     } catch (...) {

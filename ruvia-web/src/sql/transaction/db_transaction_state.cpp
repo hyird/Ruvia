@@ -178,6 +178,9 @@ value_or_task<void> retire_transaction(auto& operation, request_io_metrics* io_m
 }
 
 value_or_task<void> settle_transaction_statement(auto& operation, const detail::db_transaction_statement& transaction, detail::db_transaction_state& state, std::exception_ptr failure) {
+    if (transaction.ended_transaction_) {
+        operation.lease().savepoints_.clear();
+    }
     if (state.savepoint_exit_failure_ || (failure && !transaction.retain_on_failure_)) {
         return retire_transaction(operation, state.io_metrics_, failure ? std::move(failure) : std::move(state.savepoint_exit_failure_));
     }
