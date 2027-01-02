@@ -345,24 +345,15 @@ bool worker_timer_queue::schedule(worker_dispatcher& dispatcher, worker_timer_re
         .slot_ = slot_index,
     });
     sift_up(heap_index, heap_.back());
-    reservation_guard.slot_index_ = no_timer_slot;
-    {
-        const std::lock_guard lock(timer_mutex_);
-        slot.generation_ = generation;
-    }
-    // The armed wait already covers every deadline at or after it.
-    if (!dispatching_ && (!armed_ || deadline_value < armed_deadline_)) {
-        // Native initiation can reenter the queue and recycle this slot.
-        const auto withdraw = [&]() noexcept {
-            if (has_occupied_timer_on_worker(slot_index, generation)) {
-                release_slot(slot_index, std::nullopt);
-            }
-        };
+    // Keep the generation unpublished through native initiation. A nested
+    // shutdown may clear the heap, but must not deliver an unbound callback.
+    if (!dispatching_ && !arming_ && (!armed_ || deadline_value < armed_deadline_)) {
         try {
             arm(dispatcher);
         } catch (...) {
             // Restore the previous deadlines before propagating the failure.
-            withdraw();
+            reservation_guard.slot_index_ = no_timer_slot;
+            release_slot(slot_index, std::nullopt);
             try {
                 arm(dispatcher);
             } catch (...) {
@@ -370,11 +361,14 @@ bool worker_timer_queue::schedule(worker_dispatcher& dispatcher, worker_timer_re
             }
             throw;
         }
-        // No cancellation can request delivery until bind publishes the timer.
-        if (guard.withdrawn()) {
-            withdraw();
+        if (guard.withdrawn() || admission_stopped(kind)) {
             return false;
         }
+    }
+    reservation_guard.slot_index_ = no_timer_slot;
+    {
+        const std::lock_guard lock(timer_mutex_);
+        slot.generation_ = generation;
     }
     registration.bind(dispatcher, slot_index, generation);
     return true;
@@ -589,9 +583,11 @@ void worker_timer_queue::stop(timer_cancel_delivery delivery) noexcept {
     }
     ++arm_generation_;
     armed_ = false;
-    // Destruction cancels the native wait. The endpoint may outlive the
-    // io_context, so retire the timer while its service is still alive.
-    timer_.reset();
+    // An allocation inside async_wait can run a nested stop turn. Leave
+    // destruction to the initiating stack while Asio still borrows the timer.
+    if (!arming_) {
+        timer_.reset();
+    }
 
     // Invalidate every heap index before moving or invoking a completion:
     // either operation can cancel a different timer on this worker.
@@ -610,7 +606,6 @@ void worker_timer_queue::stop(timer_cancel_delivery delivery) noexcept {
 
 void worker_timer_queue::arm(worker_dispatcher& dispatcher) {
     ++arm_generation_;
-    const auto generation = arm_generation_;
     if (!timer_) {
         return;
     }
@@ -622,23 +617,39 @@ void worker_timer_queue::arm(worker_dispatcher& dispatcher) {
         release_drained_heap();
         return;
     }
+    struct initiation_guard final {
+        worker_timer_queue& queue_;
+        ~initiation_guard() {
+            queue_.arming_ = false;
+            if (queue_.stopping()) {
+                queue_.timer_.reset();
+            }
+        }
+    } guard{*this};
+    arming_ = true;
     armed_ = false;
-    armed_deadline_ = heap_.front().deadline_;
-    timer_->expires_at(armed_deadline_);
-    timer_->async_wait([self = dispatcher.shared_from_this(), generation](const std::error_code& error) {
-        self->timers().on_wait_complete(*self, generation, error);
-    });
-    if (generation != arm_generation_) {
-        return;  // A nested arm or shutdown owns the native wait now.
-    }
-    // The last registration can retire during initiation, when armed_ is
-    // still false and erase_heap_entry cannot cancel the new native wait.
-    if (heap_.empty()) {
+    // Nested schedules update the heap, never the native timer currently in
+    // use. Only a new earlier deadline needs a replacement wait.
+    for (;;) {
+        armed_deadline_ = heap_.front().deadline_;
+        timer_->expires_at(armed_deadline_);
+        timer_->async_wait([self = dispatcher.shared_from_this(), generation = arm_generation_](const std::error_code& error) {
+            self->timers().on_wait_complete(*self, generation, error);
+        });
+        if (stopping()) {
+            return;
+        }
+        if (heap_.empty()) {
+            ++arm_generation_;
+            timer_->cancel();
+            return;
+        }
+        if (armed_deadline_ <= heap_.front().deadline_) {
+            armed_ = true;
+            return;
+        }
         ++arm_generation_;
-        timer_->cancel();
-        return;
     }
-    armed_ = true;
 }
 
 void worker_timer_queue::fire(worker_dispatcher& dispatcher) {

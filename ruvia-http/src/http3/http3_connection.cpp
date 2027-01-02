@@ -443,7 +443,9 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
     }
     // A FIN can coincide with the last byte of a critical stream type or
     // cut short a frame type. nghttp3 misses the former and generalizes the latter.
-    if (fin && (result >= 0 || result == NGHTTP3_ERR_H3_GENERAL_PROTOCOL_ERROR)) {
+    // A wire error already detected before FIN must not be replaced by
+    // truncation or critical-stream closure just because FIN shared the read.
+    if (fin && inspector_error == 0 && (result >= 0 || result == NGHTTP3_ERR_H3_GENERAL_PROTOCOL_ERROR)) {
         if (const auto error = impl_->raw_header_inspector_.inspect_fin(*native_id); error < 0) {
             return impl_->fail(error);
         }

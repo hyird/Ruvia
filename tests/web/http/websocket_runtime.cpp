@@ -19,6 +19,7 @@
 
 #include "http_client_result.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/http_client_types.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -151,6 +152,26 @@ TEST(Ruvia, websocket_expired_operations_preserve_buffered_input_and_do_not_send
     };
     ruvia::test::run_worker_tasks(att, run(client));
     EXPECT_EQ(peer.available(), 0U);
+}
+
+TEST(Ruvia, websocket_native_client_reports_eof_before_peer_close) {
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::worker_attachment att(io);
+    auto [client, peer] = make_socket_pair(io);
+    peer.shutdown(asio::ip::tcp::socket::shutdown_send);
+    auto run = [](asio::ip::tcp::socket& socket) -> ruvia::task<void> {
+        ruvia::native_duplex_byte_transport<asio::ip::tcp::socket> transport(socket);
+        ruvia::websocket_runtime session(transport.transport(), ruvia::worker_ref::current(), {.protocol_ = {.role_ = ruvia::websocket_protocol_role::client}});
+        auto ws = session.open();
+        const auto expected = ruvia::make_error_code(ruvia::http_client_errc::websocket_eof_before_close);
+        const auto read = co_await ws.read({.timeout_ = std::chrono::seconds(1)});
+        EXPECT_TRUE(!read && read.error() == expected);
+        EXPECT_EQ(ws.termination(), ruvia::websocket_termination::eof);
+        const auto close = co_await ws.close();
+        EXPECT_TRUE(!close && close.error() == expected);
+        co_await session.join();
+    };
+    ruvia::test::run_worker_tasks(att, run(client));
 }
 
 TEST(Ruvia, websocket_cancelled_read_leaves_queued_eof_for_the_next_read) {

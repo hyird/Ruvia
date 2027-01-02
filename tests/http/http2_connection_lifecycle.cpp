@@ -986,6 +986,27 @@ TEST(Ruvia, http2_connection_native_memory_budget_and_escaped_credit_safety) {
     escaped.reset();
 }
 
+TEST(Ruvia, http2_missing_field_block_prefix_fails_at_the_last_frame_header_byte) {
+    using type = ruvia::http2_frame_type;
+    const std::array cases{
+        make_frame(type::headers, flag_padded, 1),
+        make_frame(type::headers, 0x20, 1, u32_bytes(0)),
+        make_frame(type::headers, 0x28, 1, std::string(5, '\0')),
+        make_frame(type::push_promise, 0, 1, std::string(3, '\0')),
+        make_frame(type::push_promise, flag_padded, 1, u32_bytes(0)),
+    };
+    for (const auto& wire : cases) {
+        auto client = client_without_preface({.enable_push_ = true});
+        ASSERT_TRUE(client.submit_request_head({.authority_ = "example.test"}));
+        ASSERT_EQ(feed_wire(client, settings_frame()), ruvia::http2_feed_status::accepted);
+        const auto header = std::string_view(wire).substr(0, ruvia::http2_frame_header_bytes);
+        ASSERT_EQ(client.feed(header.substr(0, header.size() - 1)), ruvia::http2_feed_status::accepted);
+        EXPECT_EQ(client.feed(header.substr(header.size() - 1)), ruvia::http2_feed_status::protocol_failure);
+        EXPECT_EQ(client.connection_error(), ruvia::http2_error_code::frame_size_error);
+        EXPECT_FALSE(client.header_block_in_progress());
+    }
+}
+
 TEST(Ruvia, http2_header_fragment_budget_yields_to_frame_size_and_frame_sequence_errors) {
     const auto first = make_frame(ruvia::http2_frame_type::headers, flag_end_headers, 1, std::string(5000, '\0'));
     auto client = client_without_preface({.settings_ = {.max_header_list_size_ = 1024}});

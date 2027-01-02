@@ -239,9 +239,6 @@ public:
             co_return transport_error(error.code());
         }
     }
-    [[nodiscard]] std::error_code on_eof_before_close() const noexcept {
-        return make_error_code(http_client_errc::websocket_eof_before_close);
-    }
     void abort() noexcept {
         response_.tunnel()->stream_.abort();
         response_.body_signal_.notify();

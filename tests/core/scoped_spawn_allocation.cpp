@@ -769,6 +769,56 @@ TEST(Ruvia, timer_withdrawal_before_publication_preserves_peer_deadlines) {
     }
 }
 
+TEST(Ruvia, timer_shutdown_during_native_rearm_rejects_unpublished_callback) {
+    using namespace ruvia::test::scoped_spawn_allocation_tests;
+    ruvia::test::run_on_io_loop([](asio::io_context& io, ruvia::worker_attachment& attachment, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        ruvia::worker_timer_registration peer, timer;
+        bool cancelled = false;
+        EXPECT_TRUE(peer.schedule(worker, pending_deadline, [&cancelled](ruvia::worker_timer_status status) noexcept {
+            cancelled = status == ruvia::worker_timer_status::cancelled;
+        }));
+        // The root keeps the endpoint attached while the nested turn stops
+        // timers during allocation of the earlier Asio wait.
+        const auto stop = [&attachment, &io] {
+            attachment.request_stop();
+            io.poll();
+        };
+        before_allocation = stop;
+        const bool scheduled = timer.schedule(worker, pending_deadline - std::chrono::seconds(1), [](ruvia::worker_timer_status) noexcept {
+            ADD_FAILURE() << "unpublished timer received a completion";
+        });
+        before_allocation = nullptr;
+        EXPECT_FALSE(scheduled);
+        EXPECT_FALSE(timer.registered());
+        EXPECT_TRUE(cancelled);
+        co_return;
+    }, 2);
+}
+
+TEST(Ruvia, timer_native_rearm_honors_earlier_nested_deadline) {
+    using namespace ruvia::test::scoped_spawn_allocation_tests;
+    ruvia::test::handoff_worker owner(3);
+    ruvia::worker_timer_registration peer, timer, nested;
+    bool expired = false;
+    {
+        const ruvia::worker_runner_guard runner(owner.attachment_);
+        ASSERT_TRUE(peer.schedule(owner.worker_, pending_deadline, [](ruvia::worker_timer_status) noexcept {}));
+        const auto insert = [&owner, &nested, &expired] {
+            EXPECT_TRUE(nested.schedule(owner.worker_, std::chrono::steady_clock::time_point::min(), [&expired](ruvia::worker_timer_status status) noexcept {
+                expired = status == ruvia::worker_timer_status::expired;
+            }));
+        };
+        before_allocation = insert;
+        const bool scheduled = timer.schedule(owner.worker_, pending_deadline - std::chrono::seconds(1), [](ruvia::worker_timer_status) noexcept {});
+        before_allocation = nullptr;
+        EXPECT_TRUE(scheduled);
+        owner.io_.poll();
+        EXPECT_TRUE(expired);
+        EXPECT_TRUE(timer.registered() && peer.registered());
+    }
+    owner.stop_and_run();
+}
+
 TEST(Ruvia, timer_growth_allows_reentrant_peer_cancellation) {
     using namespace ruvia::test::scoped_spawn_allocation_tests;
     ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {

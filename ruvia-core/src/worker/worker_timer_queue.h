@@ -139,6 +139,7 @@ private:
     // entry is due no earlier, so later schedules need not re-arm.
     std::chrono::steady_clock::time_point armed_deadline_{};
     bool armed_{false};
+    bool arming_{false};
     bool dispatching_{false};
     std::chrono::steady_clock::time_point round_deadline_{};
     std::uint64_t round_sequence_limit_{0};

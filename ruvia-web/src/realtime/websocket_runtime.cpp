@@ -22,6 +22,7 @@
 #include "host/worker_io_completion.h"
 #include "ruvia/crypto.h"
 #include "ruvia/function_ref.h"
+#include "ruvia/http_client_types.h"
 #include "ruvia/lane_lease.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/task.h"
@@ -271,6 +272,7 @@ websocket_runtime_core::websocket_runtime_core(duplex_byte_transport transport, 
     subprotocol_(std::move(options.subprotocol_)),
     write_lane_(worker_),
     reader_done_signal_(worker_),
+    role_(options.protocol_.role_),
     background_tasks_(worker_),
     close_operations_(worker_),
     join_operations_(worker_) {
@@ -647,10 +649,8 @@ task<tl::expected<std::optional<websocket_message>, std::error_code>> websocket_
         reader_failure_ = *io_error;
         co_return tl::unexpected(*io_error);
     }
-    if (protocol_.termination() == websocket_termination::eof) {
-        if (const auto eof_error = transport_.on_eof_before_close()) {
-            co_return tl::unexpected(eof_error);
-        }
+    if (role_ == websocket_protocol_role::client && protocol_.termination() == websocket_termination::eof) {
+        co_return tl::unexpected(make_error_code(http_client_errc::websocket_eof_before_close));
     }
     co_return std::optional<websocket_message>{std::nullopt};
 }
@@ -874,10 +874,8 @@ task<tl::expected<void, std::error_code>> websocket_runtime_core::close(websocke
         // The peer never answered: an inbound connection end, not a handler fault.
         co_return tl::unexpected(std::make_error_code(std::errc::timed_out));
     }
-    if (protocol_.termination() == websocket_termination::eof) {
-        if (const auto eof_error = transport_.on_eof_before_close()) {
-            co_return tl::unexpected(eof_error);
-        }
+    if (role_ == websocket_protocol_role::client && protocol_.termination() == websocket_termination::eof) {
+        co_return tl::unexpected(make_error_code(http_client_errc::websocket_eof_before_close));
     }
     co_return tl::expected<void, std::error_code>{};
 }

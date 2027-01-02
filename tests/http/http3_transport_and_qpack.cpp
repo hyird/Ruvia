@@ -199,6 +199,19 @@ TEST(Ruvia, http3_fin_distinguishes_incomplete_stream_types_from_critical_stream
     }
 }
 
+TEST(Ruvia, http3_fin_does_not_mask_an_earlier_control_frame_error) {
+    for (const bool fin : {false, true}) {
+        auto client = ruvia::http3_connection::client();
+        std::uint64_t timestamp = 1;
+        http3_event_log log;
+        // Reserved SETTINGS identifier followed by its value, before FIN.
+        const std::string_view control("\0\x04\x02\x02\0", 5);
+        const auto result = receive_http3_wire(client, 3, control, fin, timestamp, log);
+        EXPECT_EQ(result.error_code_, ruvia::http3_error_code::settings_error);
+        EXPECT_FALSE(client.peer_settings());
+    }
+}
+
 TEST(Ruvia, http3_fin_before_request_headers_resets_only_the_response) {
     std::string padding;
     append_http3_wire_frame(padding, 0x21, "ignored");

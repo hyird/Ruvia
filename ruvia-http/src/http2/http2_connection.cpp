@@ -402,11 +402,11 @@ int http2_engine::receive_input(std::string_view input) {
                 }
                 if (const auto header = parse_http2_frame_header(as_bytes(header_view))) {
                     inbound_frame_header_size_ = 0;
-                    if (!account_inbound_header_fragment(*header)) {
+                    if (const auto error = account_inbound_header_fragment(*header)) {
                         // Preserve any earlier connection error nghttp2 already
                         // queued, but has not yet reported through on_frame_send.
                         flush_session();
-                        fail_connection(http2_error_code::compression_error);
+                        fail_connection(*error);
                         return 0;
                     }
                     inbound_payload_remaining_ = header->length_;
@@ -447,22 +447,28 @@ int http2_engine::receive_input(std::string_view input) {
     return 0;
 }
 
-bool http2_engine::account_inbound_header_fragment(const http2_frame_header& header) noexcept {
+std::optional<http2_error_code> http2_engine::account_inbound_header_fragment(const http2_frame_header& header) noexcept {
     // Let nghttp2 reject a missing initial SETTINGS (RFC 9113 §3.4)
     // before applying the encoded field-block budget to any HEADERS.
     if (!peer_settings_ || header.length_ > local_settings_.max_frame_size_) {
-        return true;
+        return std::nullopt;
     }
     if (inbound_header_block_bytes_.has_value()) {
         if (header.type_ != NGHTTP2_CONTINUATION || header.stream_id_ != inbound_header_block_stream_id_) {
-            return true;
+            return std::nullopt;
         }
     } else {
         if (header.type_ != NGHTTP2_HEADERS && header.type_ != NGHTTP2_PUSH_PROMISE) {
-            return true;
+            return std::nullopt;
         }
         if (header.stream_id_ == 0 || (header.type_ == NGHTTP2_PUSH_PROMISE && role_ == http_connection_role::server)) {
-            return true;
+            return std::nullopt;
+        }
+        // RFC 9113 §§4.2, 6.2, 6.6: the flags alone fix the minimum
+        // prefix. Missing mandatory bytes are not an invalid padding value.
+        const auto prefix = header.type_ == NGHTTP2_PUSH_PROMISE ? 4U : ((header.flags_ & NGHTTP2_FLAG_PRIORITY) != 0 ? 5U : 0U);
+        if (header.length_ < prefix + static_cast<unsigned>((header.flags_ & NGHTTP2_FLAG_PADDED) != 0)) {
+            return http2_error_code::frame_size_error;
         }
         inbound_header_block_bytes_ = 0;
         inbound_header_block_stream_id_ = header.stream_id_;
@@ -473,11 +479,11 @@ bool http2_engine::account_inbound_header_fragment(const http2_frame_header& hea
     if (header.length_ > limit - used) {
         // Even when fields are discarded, skipping part of their
         // encoded block would desynchronize HPACK (RFC 9113 §4.3).
-        return false;
+        return http2_error_code::compression_error;
     }
     inbound_header_block_bytes_ = used + header.length_;
     end_header_block_on_payload_end_ = (header.flags_ & NGHTTP2_FLAG_END_HEADERS) != 0;
-    return true;
+    return std::nullopt;
 }
 
 http_multiplex_progress_view http_multiplex_progress_access::peek(const http2_connection& connection) noexcept {

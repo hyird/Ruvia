@@ -1324,8 +1324,10 @@ TEST(Ruvia, db_query_result_cache_sql_lexer_invalidates_affected_tables) {
     using peer_type = test::backend_startup_peer;
 #ifdef RUVIA_ENABLE_POSTGRESQL
     {
-        const std::array<std::string_view, 7> non_inv{
+        const std::array<std::string_view, 9> non_inv{
             "UPDATE app.public.other SET v = 'unrelated'",
+            "INSERT INTO public.other (v) VALUES ('unrelated')",
+            "CREATE TABLE unrelated (v TEXT)",
             "SELECT v FROM other WHERE v = 'INTO'",
             "SELECT /* INTO records */ v FROM other",
             R"(SELECT "into" FROM other)",
@@ -1333,7 +1335,8 @@ TEST(Ruvia, db_query_result_cache_sql_lexer_invalidates_affected_tables) {
             "SELECT * INTO unrelated_archive FROM other",
             "DELETE FROM other USING records WHERE other.id = records.id",
         };
-        const std::array<std::string_view, 11> pg_writes{
+        const std::array<std::string_view, 12> pg_writes{
+            "INSERT INTO public.records (v) VALUES ('added')",
             R"(UPDATE app.public."records" SET v = 'qualified')",
             "/* /* */ SELECT */ UPDATE records SET v = 'v1'",
             "SELECT '\\'; UPDATE records SET v = 'v2'",

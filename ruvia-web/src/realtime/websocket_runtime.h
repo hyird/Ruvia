@@ -401,6 +401,7 @@ private:
     websocket_write_lane write_lane_;
     worker_signal reader_done_signal_;
     std::error_code reader_failure_;
+    const websocket_protocol_role role_;
     bool stream_closed_{false};
     bool write_active_{false};
     bool reading_{false};

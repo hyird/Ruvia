@@ -141,12 +141,18 @@ void skip_optional_only(std::string_view& sql, db_driver dialect, bool* saw_ambi
     });
 }
 
+enum class table_context {
+    factor,
+    target,
+};
+
 [[nodiscard]] bool read_table_reference(
     std::string_view& sql,
     std::vector<std::string>& out_tags,
     db_driver dialect,
-    std::span<const cte_binding> cte_names = {},
-    bool* saw_ambiguous = nullptr) {
+    table_context context,
+    std::span<const cte_binding> cte_names,
+    bool* saw_ambiguous) {
     std::string_view remaining = sql;
     skip_optional_only(remaining, dialect, saw_ambiguous);
     // PostgreSQL also accepts current_database.schema.table. The database
@@ -162,7 +168,9 @@ void skip_optional_only(std::string_view& sql, db_driver dialect, bool* saw_ambi
         const auto peek = next_sql_token(probe, dialect, saw_ambiguous);
         if (!peek.is_punct(".")) {
             sql = remaining;
-            if (peek.is_punct("(")) {
+            // FROM fn(...) has unknown dependencies. On an INSERT or CREATE
+            // target the same parenthesis introduces a column list.
+            if (context == table_context::factor && peek.is_punct("(")) {
                 return false;
             }
             break;
@@ -213,7 +221,7 @@ template <typename stop_pred_type>
                 table_groups.push_back(depth);
                 continue;
             }
-            if (read_table_reference(cursor, out_tags, dialect, {}, &out_wildcard)) {
+            if (read_table_reference(cursor, out_tags, dialect, table_context::factor, {}, &out_wildcard)) {
                 found_any = true;
             } else {
                 out_wildcard = true;
@@ -285,7 +293,7 @@ bool extract_sql_read_tags(std::string_view cursor, std::vector<std::string>& ou
                 }
                 continue;
             }
-            if (!read_table_reference(cursor, out_tags, dialect, cte_names, &ambiguous)) {
+            if (!read_table_reference(cursor, out_tags, dialect, table_context::factor, cte_names, &ambiguous)) {
                 ambiguous = true;
             }
             return;
@@ -382,7 +390,7 @@ void extract_sql_write_tags(std::string_view cursor, std::vector<std::string>& o
         return true;
     };
     const auto read_target = [&] {
-        if (read_table_reference(cursor, out_tags, dialect, {}, &out_wildcard)) {
+        if (read_table_reference(cursor, out_tags, dialect, table_context::target, {}, &out_wildcard)) {
             return true;
         }
         out_wildcard = true;
@@ -530,6 +538,10 @@ void extract_sql_write_tags(std::string_view cursor, std::vector<std::string>& o
                                 // MariaDB permits ALTER TABLE old RENAME new.
                                 read_target();
                             }
+                        } else if (dialect == db_driver::mariadb && tail.is_word("TABLE")) {
+                            // EXCHANGE PARTITION ... WITH TABLE and CONVERT
+                            // TABLE ... TO PARTITION also change the other table.
+                            read_target();
                         } else if (tail.is_word("SET") && next_sql_token(probe, dialect, &out_wildcard).is_word("SCHEMA")) {
                             out_wildcard = true;
                         }

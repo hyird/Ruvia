@@ -91,8 +91,7 @@ concept asio_duplex_stream = requires(stream_type& stream, std::error_code& erro
 // A coroutine byte transport: read_more() and write_bytes() follow the
 // duplex_byte_transport coroutine boundary (read_more() may omit the
 // reservation parameter) and abort() is noexcept. Optional members:
-// abort(duplex_abort_mode), read_datagram() / write_datagram(),
-// on_eof_before_close() const, and a static constexpr
+// abort(duplex_abort_mode), read_datagram() / write_datagram(), and a static constexpr
 // duplex_write_borrow_policy write_borrow_policy (default always).
 template <typename transport_type>
 concept task_duplex_transport = std::move_constructible<transport_type> && requires(transport_type& transport, http_io_buffer& buffer, duplex_read_check check, asio::cancellation_slot slot, inbound_buffer_reservation* reservation, std::string_view bytes, http_stream_end end) {
@@ -121,7 +120,6 @@ struct duplex_task_ops final {
     task<std::optional<http_tunnel_input>> (*read_datagram_)(void*, duplex_read_check, asio::cancellation_slot);
     task<bool> (*write_datagram_)(void*, std::string_view);
     void (*abort_)(void*, duplex_abort_mode) noexcept;
-    std::error_code (*on_eof_before_close_)(const void*) noexcept;
 };
 
 struct duplex_native_transport_ref final {
@@ -214,17 +212,6 @@ public:
             ref.ops_->abort_(ref.state_, mode);
         },
             backend_);
-    }
-
-    // Called once input ended before the peer's WebSocket Close; may return a
-    // transport-specific error instead of ending the read with nullopt.
-    [[nodiscard]] std::error_code on_eof_before_close() const noexcept {
-        if (const auto* task_ref = std::get_if<detail::duplex_task_transport_ref>(&backend_)) {
-            if (task_ref->ops_->on_eof_before_close_ != nullptr) {
-                return task_ref->ops_->on_eof_before_close_(task_ref->state_);
-            }
-        }
-        return {};
     }
 
 private:
@@ -377,13 +364,6 @@ public:
         abort_thunk(std::addressof(transport_), mode);
     }
 
-    [[nodiscard]] std::error_code on_eof_before_close() const noexcept {
-        if constexpr (requires(const transport_type& value) { value.on_eof_before_close(); }) {
-            return transport_.on_eof_before_close();
-        }
-        return {};
-    }
-
     [[nodiscard]] duplex_byte_transport transport() & noexcept RUVIA_LIFETIMEBOUND {
         return duplex_byte_transport(detail::duplex_task_transport_ref{std::addressof(transport_), &ops_}, make_traits());
     }
@@ -427,17 +407,9 @@ private:
         }
     }
 
-    static std::error_code on_eof_before_close_thunk(const void* raw) noexcept {
-        return static_cast<const transport_type*>(raw)->on_eof_before_close();
-    }
-
     static constexpr bool has_datagrams = requires(transport_type& value, std::string_view bytes, duplex_read_check check, asio::cancellation_slot slot) {
         value.read_datagram(check, slot);
         value.write_datagram(bytes);
-    };
-
-    static constexpr bool has_eof_before_close = requires(const transport_type& value) {
-        value.on_eof_before_close();
     };
 
     static constexpr detail::duplex_task_ops make_ops() noexcept {
@@ -447,14 +419,10 @@ private:
             .read_datagram_ = nullptr,
             .write_datagram_ = nullptr,
             .abort_ = &abort_thunk,
-            .on_eof_before_close_ = nullptr,
         };
         if constexpr (has_datagrams) {
             ops.read_datagram_ = &read_datagram_thunk;
             ops.write_datagram_ = &write_datagram_thunk;
-        }
-        if constexpr (has_eof_before_close) {
-            ops.on_eof_before_close_ = &on_eof_before_close_thunk;
         }
         return ops;
     }

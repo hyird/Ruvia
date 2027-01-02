@@ -1486,7 +1486,7 @@ if (const auto decision = limiter.decide(c.transport().connection().client().add
 `max_requests_` 与窗口须为正，非法溢出策略抛 `std::invalid_argument`；未配置默认规则却调用默认决策、使用移后对象均抛 `std::logic_error`。
 
 - 每 Worker 默认 8192 个键槽。探测段满时按 `deny` / `allow` 拒绝或放行。`per_route` 按路由计数，`shared` 共享同一声明的桶。
-- `format_rate_limit_address_key` 借用 48 字节缓冲，地址解析失败则借用输入。`retry_after` 和 `reset_after` 换算秒向上取整。拒绝写 `Retry-After`，429 另追加 `Cache-Control: no-store`。
+- `format_rate_limit_address_key` 借用 48 字节缓冲，地址解析失败则借用输入。`retry_after` 和 `reset_after` 换算秒向上取整。`apply_rate_limit_headers` 仅在本次判定拒绝时写 `Retry-After`；只要当前响应状态为 `429`，即使由其他策略拒绝，也将 `Cache-Control` 设为 `no-store`。
 
 - **更新规则**：同一 `scope` 和键沿用已有计数，按本次传入的规则计算放行、重试时间与槽位回收期限；需要独立预算时使用不同的 `scope`。
 - **时钟**：显式传入的 `now` 使用 `steady_clock`。窗口按完整的时刻差计算，跨时钟纪元也不会提前重置计数或延长拒绝时间。
@@ -3648,7 +3648,7 @@ auto page = co_await cached.repository<user>().find_and_count({.limit_ = 20});
 - 若事务租约在 `COMMIT` 发出前已过期，尚未提交的写入不触发缓存失效；提交结果未知时仍保守失效。
 - PostgreSQL 自动提交或回滚时，命令结果须与连接返回的事务状态一致。若二者矛盾，框架报告协议错误并淘汰连接，不把未结束的事务归还池中。
 - PostgreSQL 事务回调内若直接执行 SQL `COMMIT` 或 `ROLLBACK` 提前结束事务，之后自动提交的写入仍会使对应表的缓存失效，外层 `rollback()` 不会撤销这些写入。
-- **写表范围**：可确定写表的结构化 `db_query` 在普通执行、事务和流水线中使用相同的失效范围。例如 PostgreSQL `DELETE FROM target USING source` 只写入 `target`，不会因读取 `source` 而使它的缓存失效。原始 SQL 或含不透明 SQL 片段的查询按 SQL 文本保守判定。
+- **写表范围**：可确定写表的结构化 `db_query` 在普通执行、事务和流水线中使用相同的失效范围。例如 PostgreSQL `DELETE FROM target USING source` 只写入 `target`，不会因读取 `source` 而使它的缓存失效。原始 SQL 或含不透明 SQL 片段的查询按 SQL 文本保守判定。MariaDB `ALTER TABLE … EXCHANGE PARTITION … WITH TABLE …` 会使分区表和交换表的缓存同时失效。
 - **显式失效**：`remove()`、`invalidate_tags()` 和 `clear()` 的任务在执行时才生效。存储错误不是代际失配，且显式失效始终上报存储错误（不受 `ignore_errors_` 吞没）。
 
 #### `db_client`（`RUVIA_ENABLE_DATABASE`）

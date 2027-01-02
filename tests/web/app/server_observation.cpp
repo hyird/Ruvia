@@ -435,6 +435,15 @@ TEST(Ruvia, standalone_sliding_window_rate_limiter_keys_window_math_and_scopes) 
     ruvia::apply_rate_limit_headers(resp, d3);
     EXPECT_TRUE(resp.header("Retry-After").has_value() && resp.header("X-RateLimit-Limit") == "2" && resp.header("X-RateLimit-Remaining") == "0");
 
+    // A second policy may have rejected a request admitted by this limiter.
+    ruvia::http_response rejected;
+    rejected.status(ruvia::http_status::too_many_requests);
+    rejected.header("Cache-Control", "public, max-age=60");
+    rejected.header("Retry-After", "17");
+    ruvia::apply_rate_limit_headers(rejected, d1);
+    EXPECT_EQ(rejected.header("Cache-Control"), "no-store");
+    EXPECT_EQ(rejected.header("Retry-After"), "17");
+
     const steady_clock::time_point epoch{}, start{1h};
     const ruvia::rate_limit_rule one_per_sec{.max_requests_ = 1, .window_ = 1s};
     ruvia::sliding_window_rate_limiter local(8);

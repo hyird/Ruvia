@@ -1154,7 +1154,7 @@ TEST(Ruvia, http2_receive_frame_metadata_settings_priority_fragments_and_rejecti
         {make_frame(ruvia::http2_frame_type::priority, 0, 0, priority_payload(0, 16, false)), ruvia::http2_error_code::protocol_error},
         {make_frame(ruvia::http2_frame_type::priority, 0, 1, u32_bytes(0)), ruvia::http2_error_code::frame_size_error},
         {make_frame(ruvia::http2_frame_type::headers, 0x2d, 1, bad_pad), ruvia::http2_error_code::protocol_error},
-        {make_frame(ruvia::http2_frame_type::headers, 0x2d, 1, short_prio), ruvia::http2_error_code::protocol_error},
+        {make_frame(ruvia::http2_frame_type::headers, 0x2d, 1, short_prio), ruvia::http2_error_code::frame_size_error},
         {window_update_frame(0, 0x7fffffffU), ruvia::http2_error_code::flow_control_error},
     }};
     for (const auto& [tail, err] : bad_cases) {

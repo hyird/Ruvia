@@ -119,7 +119,7 @@ struct wide_unsigned final {
 // Moves the key to the window containing now. After one full window the
 // current count becomes the previous one; after two or more neither count is
 // inside the trailing window any more, so the key restarts as a new one.
-[[nodiscard]] std::uint64_t roll_window(rate_limit_window& slot, const rate_limit_rule& rule, std::uint64_t window_ms, std::chrono::steady_clock::time_point now) noexcept {
+[[nodiscard]] std::uint64_t roll_window(rate_limit_window& slot, std::uint64_t window_ms, std::chrono::steady_clock::time_point now) noexcept {
     const auto elapsed = elapsed_ms(slot.window_start_, now);
     if (elapsed < window_ms) {
         return elapsed;
@@ -128,7 +128,7 @@ struct wide_unsigned final {
         slot.previous_count_ = slot.current_count_;
         slot.current_count_ = 0;
         // The elapsed check guarantees this advance fits before now.
-        slot.window_start_ = deadline_after(slot.window_start_, ceil_milliseconds(rule.window_.value()));
+        slot.window_start_ = deadline_after(slot.window_start_, std::chrono::milliseconds{static_cast<std::chrono::milliseconds::rep>(window_ms)});
         // Quantize relative to the new origin, which deadline_after rounds up.
         return elapsed_ms(slot.window_start_, now);
     }
@@ -298,7 +298,7 @@ rate_limit_decision rate_limit_table<use>::decide(rate_limit_bucket_key scope, s
             break;
         }
         if (entry.key_hash_ == hash && entry.scope_ == scope && entry.key_size_ == stored_key_size && std::string_view(entry.key_.data(), stored_key.size()) == stored_key) {
-            const auto elapsed = roll_window(entry.window_, rule, window_ms, now);
+            const auto elapsed = roll_window(entry.window_, window_ms, now);
             return consume_decision(entry.window_, rule, window_ms, window_ms - elapsed, use);
         }
         if (available == nullptr && elapsed_ms(entry.window_.window_start_, now) >= entry.window_.stale_after_ms_) {
@@ -422,7 +422,10 @@ std::string_view format_rate_limit_address_key(borrowed_text address, std::span<
 
 namespace {
 
-void write_rate_limit_headers(http_response& response, const rate_limit_decision& decision, bool forbid_storage) {
+void write_rate_limit_headers(http_response& response, const rate_limit_decision& decision, std::optional<http_status_code> status) {
+    // RFC 6585 §4: the final 429 forbids storage even if this particular
+    // limiter admitted the request and a different policy rejected it.
+    const bool forbid_storage = status && *status == http_status::too_many_requests;
     response.reserve_headers(response.headers().size() + (decision.allowed() ? 3U : 4U) + (forbid_storage ? 1U : 0U));
     if (forbid_storage) {
         response.header("Cache-Control", "no-store");
@@ -441,24 +444,17 @@ void write_rate_limit_headers(http_response& response, const rate_limit_decision
 // room. Retry-After names when the estimate admits the next request; Reset
 // names when it has drained to zero and the whole limit is available again.
 void apply_rate_limit_headers(http_response& response, const rate_limit_decision& decision) {
-    // RFC 6585 section 4 forbids storage of 429 responses. Do not let
-    // freshness directives from a custom error handler opt into storage.
-    const bool forbid_storage = !decision.allowed() && response.status() == http_status::too_many_requests;
-    write_rate_limit_headers(response, decision, forbid_storage);
+    write_rate_limit_headers(response, decision, response.status());
 }
 
 void apply_rate_limit_headers(context_response_editor& response, const rate_limit_decision& decision) {
     auto& target = detail::context_access::editor_target(response);
-    const auto effective_status = detail::context_access::editor_effective_status(response);
-    const bool forbid_storage = !decision.allowed() && effective_status.has_value() && *effective_status == http_status::too_many_requests;
-    write_rate_limit_headers(target, decision, forbid_storage);
+    write_rate_limit_headers(target, decision, detail::context_access::editor_effective_status(response));
 }
 
 void apply_rate_limit_headers(context_response_overrides& response, const rate_limit_decision& decision) {
     auto& target = detail::context_access::editor_target(response);
-    const auto effective_status = detail::context_access::editor_effective_status(response);
-    const bool forbid_storage = !decision.allowed() && effective_status.has_value() && *effective_status == http_status::too_many_requests;
-    write_rate_limit_headers(target, decision, forbid_storage);
+    write_rate_limit_headers(target, decision, detail::context_access::editor_effective_status(response));
 }
 
 struct sliding_window_rate_limiter::state final {

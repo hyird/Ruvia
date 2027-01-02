@@ -346,6 +346,42 @@ TEST(Ruvia, db_query_result_cache_live_policy_is_bound_to_executor_not_sql) {
 }
 
 #ifdef RUVIA_ENABLE_MARIADB
+TEST(Ruvia, db_query_result_cache_mariadb_live_exchange_partition_invalidates_both_tables) {
+    using namespace ruvia;
+    const auto config = test::live_db_config("RUVIA_MARIA_PREPARED_PORT", db_driver::mariadb);
+    if (!config) {
+        GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance";
+    }
+    run_cached_client(*config, [](db_client& connected) -> task<void> {
+        const auto db = connected.executor().with_statement_policy(db_statement_policy::unnamed_one_shot).with_options({.timeout_ = std::chrono::seconds(5)});
+        const auto table = test::isolated_name("ruvia_exchange");
+        const auto staging = table + "_staging";
+        const std::string columns = " (id INT NOT NULL, v VARCHAR(32)) ENGINE=InnoDB";
+        (void)co_await db.execute("CREATE TABLE " + table + columns + " PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10))");
+        std::exception_ptr failure;
+        try {
+            (void)co_await db.execute("CREATE TABLE " + staging + columns);
+            (void)co_await db.execute("INSERT INTO " + table + " (id, v) VALUES (1, 'old')");
+            (void)co_await db.execute("INSERT INTO " + staging + " (id, v) VALUES (2, 'new')");
+            db_query current, incoming;
+            current.select(db_selection::star()).from(table);
+            incoming.select(db_selection::star()).from(staging);
+            const auto reads = db.with_cache({.duration_ = cache_lifetime});
+            expect_single_v(co_await reads.query(current), "old");
+            expect_single_v(co_await reads.query(incoming), "new");
+            (void)co_await db.execute("ALTER TABLE " + table + " EXCHANGE PARTITION p0 WITH TABLE ruvia." + staging);
+            expect_single_v(co_await reads.query(current), "new");
+            expect_single_v(co_await reads.query(incoming), "old");
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        (void)co_await db.execute("DROP TABLE IF EXISTS " + staging + ", " + table);
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+    });
+}
+
 TEST(Ruvia, db_query_result_cache_mariadb_live_single_write_delivery_failure_invalidates_committed_write) {
     using namespace ruvia;
     const auto config = test::live_db_config("RUVIA_MARIA_PREPARED_PORT", db_driver::mariadb);
