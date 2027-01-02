@@ -695,20 +695,22 @@ TEST(Ruvia, http3_forbidden_request_stream_frames_do_not_wait_for_qpack) {
 
 TEST(Ruvia, http3_headers_require_a_qpack_prefix_even_for_empty_trailers) {
     for (const bool blocked : {false, true}) {
-        http3_peers peers;
-        http3_event_log request, response;
-        ASSERT_TRUE(peers.send_request(0, get_request_head, true, request));
-        std::string wire;
-        if (blocked) {
-            // Required Insert Count 1; the next frame's prefix is independent.
-            append_http3_wire_frame(wire, 1, std::string_view("\x02\0\xd9\x80", 4));
-        } else {
-            wire = wire_headers({{":status", "200"}});
+        for (const auto prefix : {std::string_view{}, std::string_view("\0", 1)}) {
+            http3_peers peers;
+            http3_event_log request, response;
+            ASSERT_TRUE(peers.send_request(0, get_request_head, true, request));
+            std::string wire;
+            if (blocked) {
+                // Required Insert Count 1; the next frame's prefix is independent.
+                append_http3_wire_frame(wire, 1, std::string_view("\x02\0\xd9\x80", 4));
+            } else {
+                wire = wire_headers({{":status", "200"}});
+            }
+            append_http3_wire_frame(wire, 1, prefix);
+            const auto result = receive_http3_wire_response(peers, 0, wire, true, response);
+            EXPECT_EQ(result.error_code_, ruvia::http3_error_code::qpack_decompression_failed);
+            EXPECT_FALSE(response.ended(0));
         }
-        append_http3_wire_frame(wire, 1, {});
-        const auto result = receive_http3_wire_response(peers, 0, wire, true, response);
-        EXPECT_EQ(result.error_code_, ruvia::http3_error_code::qpack_decompression_failed);
-        EXPECT_FALSE(response.ended(0));
     }
 
     http3_peers peers;

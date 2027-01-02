@@ -249,13 +249,6 @@ void http3_raw_header_inspector::inspect_qpack_headers(bidi_stream_state& stream
     if (stream.read_aborted_) {
         return;
     }
-    // The scanner emits an empty slice only for a zero-length frame.
-    // Even empty trailers need a QPACK prefix (RFC 9204 §4.5.1); a
-    // previous blocked section cannot supply it.
-    if (bytes.empty()) {
-        record_protocol_error(NGHTTP3_ERR_QPACK_DECOMPRESSION_FAILED);
-        return;
-    }
 
     const auto max_blocked_bytes = (std::max)(settings_.max_field_section_size_, std::uint64_t{65536}) * 2;
     if (stream.blocked_) {
@@ -645,11 +638,18 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
         clear_blocked(*stream);
     }
     const bool accepts_promise = !stream->read_aborted_ && role_ == http_connection_role::client;
-    const auto frame_callback = [this, stream, accepts_promise, &input](std::uint64_t type, std::uint64_t length) noexcept {
+    const auto frame_callback = [this, stream, &input](std::uint64_t type, std::uint64_t length) noexcept {
         observe_frame(stream->id_, type, length);
-        if (!stream->read_aborted_ && forbidden_on_request_stream(type, role_)) {
+        if (stream->read_aborted_) {
+            return;
+        }
+        if (forbidden_on_request_stream(type, role_)) {
             record_protocol_error(NGHTTP3_ERR_H3_FRAME_UNEXPECTED);
-        } else if (accepts_promise && type == static_cast<std::uint64_t>(http3_frame_type::push_promise)) {
+        } else if (type == static_cast<std::uint64_t>(http3_frame_type::headers) && length < 2) {
+            // Every section needs both Required Insert Count and Delta Base
+            // (RFC 9204 §4.5.1), even behind a blocked section.
+            record_protocol_error(NGHTTP3_ERR_QPACK_DECOMPRESSION_FAILED);
+        } else if (type == static_cast<std::uint64_t>(http3_frame_type::push_promise)) {
             if (length == 0) {
                 record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);
             } else {
@@ -658,6 +658,9 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
         }
     };
     input.trailing_bytes_ = stream->frame_scanner_.scan(bytes, frame_callback, [this, stream, accepts_promise, &input](std::uint64_t type, std::span<const std::byte> payload, bool frame_ended) {
+        if (protocol_error_ < 0) {
+            return false;
+        }
         if (type == static_cast<std::uint64_t>(http3_frame_type::headers)) {
             inspect_qpack_headers(*stream, payload, frame_ended);
         } else if (type == static_cast<std::uint64_t>(http3_frame_type::data) && !stream->blocked_) {

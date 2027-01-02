@@ -479,8 +479,16 @@ void http_cookie_jar::apply_response_cookies(std::string_view request_target, co
     const auto is_set_cookie = [](http_header_view field) noexcept {
         return http_ascii_equals_ignore_case(field.name(), "set-cookie");
     };
-    auto first = std::ranges::find_if(headers, is_set_cookie);
+    const auto first = std::ranges::find_if(headers, is_set_cookie);
     const auto end = headers.end();
+    auto rest = first;
+    if (first != end) {
+        rest = std::ranges::find_if(++rest, end, is_set_cookie);
+        if (rest == end) {
+            (void)apply_set_cookie(request_target, (*first).value(), now);
+            return;
+        }
+    }
     const bool expires = next_expiry_check_ && now >= *next_expiry_check_;
     if (first == end || !resolve_request_target(request_target)) {
         if (expires) {
@@ -489,11 +497,6 @@ void http_cookie_jar::apply_response_cookies(std::string_view request_target, co
         return;
     }
     auto first_value = (*first).value();
-    auto rest = std::ranges::find_if(++first, end, is_set_cookie);
-    if (rest == end) {
-        (void)apply_set_cookie(request_target, first_value, now);
-        return;
-    }
 
     // An earlier update may invalidate later field names as well as values.
     // Reject disjoint address ranges before looking for individual aliases.
