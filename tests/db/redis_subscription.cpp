@@ -50,8 +50,11 @@ using ruvia::test::redis_bulk_reply;
     return "*3\r\n" + redis_bulk_reply(kind) + redis_bulk_reply(name) + ":" + std::to_string(count) + "\r\n";
 }
 
-enum class ping_policy : bool { answer,
-    ignore };
+enum class ping_policy : std::uint8_t {
+    answer,
+    ignore,
+    malformed,
+};
 
 class pubsub_peer final {
 public:
@@ -211,7 +214,11 @@ private:
                     if (ping_ == ping_policy::ignore) {
                         continue;
                     }
-                    reply = (cur->channels_.empty() && cur->patterns_.empty()) ? "+PONG\r\n" : ("*2\r\n" + redis_bulk_reply("pong") + redis_bulk_reply(""));
+                    if (ping_ == ping_policy::malformed) {
+                        reply = redis_bulk_reply("PONG") + push("subscribe", "quiet", 1);
+                    } else {
+                        reply = (cur->channels_.empty() && cur->patterns_.empty()) ? "+PONG\r\n" : ("*2\r\n" + redis_bulk_reply("pong") + redis_bulk_reply(""));
+                    }
                 } else {
                     reply = "-ERR unknown command\r\n";
                 }
@@ -579,6 +586,15 @@ TEST(Ruvia, redis_subscription_idle_probes) {
     using enum ruvia::redis_pubsub_confirmation_kind;
     static constexpr auto interval = 100ms;
     static constexpr auto bound = 5s;
+    run_pubsub(
+        [](ruvia::redis_client& c, pubsub_peer&) -> ruvia::task<void> {
+        auto sub = c.executor().with_options({.timeout_ = bound}).subscription();
+        co_await sub.subscribe("quiet");
+        co_await expect_conf(sub, subscribed, "quiet", 1);
+        co_await expect_redis_error(sub.read(), ruvia::backend_error_code::protocol_error);
+        EXPECT_FALSE((co_await sub.read()).has_value());
+    },
+        ping_policy::malformed, interval);
     for (const bool ignored : {true, false}) {
         run_pubsub(
             [ignored](ruvia::redis_client& c, pubsub_peer& p) -> ruvia::task<void> {

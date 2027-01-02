@@ -43,6 +43,7 @@ struct blocking_pool_access;
 }  // namespace detail
 
 struct blocking_pool_stats final {
+    // Occupied queue capacity, including posts still preparing their callable.
     std::size_t queued_{0};
     std::size_t running_{0};
     std::uint64_t completed_{0};
@@ -316,7 +317,9 @@ struct blocking_state final : worker_reply {
     void run() noexcept {
         auto result = invoke(std::get<fn_type>(payload_));
         retire();
-        if (expired()) {
+        // Commit an observed interruption now: its notification may still be
+        // waiting behind another shutdown observer or an undispatched timer.
+        if (!joined_ && !try_claim(false)) {
             return;
         }
         // Moving the result can itself throw or reenter cancellation.

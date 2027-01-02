@@ -753,15 +753,18 @@ TEST(Ruvia, blocking_pool_timeout_full_worker_stop_nulls_and_ownership) {
             ruvia::function_ref<void()> on_transfer;
             auto throwing = ruvia::run_blocking(worker, ruvia::test::rejected_offload(on_transfer));
             auto full = ruvia::run_blocking(worker, ruvia::test::rejected_offload(on_transfer));
-            const auto fail = [] {
+            const auto fail = [&fix] {
+                EXPECT_EQ(fix.pool_.stats().queued_, fix.pool_.queue_capacity());
+                EXPECT_EQ(fix.pool_.post([] {}), ruvia::post_status::queue_full);
                 throw std::logic_error("moving offload failed");
             };
             on_transfer = fail;
             EXPECT_THROW((void)co_await std::move(throwing), std::logic_error);
+            EXPECT_EQ(fix.pool_.stats().queued_, 0U);
             EXPECT_EQ(fix.pool_.post([] {}), ruvia::post_status::accepted);
             EXPECT_EQ((co_await std::move(full)).status(), ruvia::blocking_status::queue_full);
             fix.release_pool();
-            EXPECT_EQ(fix.pool_.stats().rejected_, 1U);
+            EXPECT_EQ(fix.pool_.stats().rejected_, 2U);
             EXPECT_EQ(fix.pool_.stats().discarded_, 0U);
         }(fix.worker_));
     }
@@ -906,6 +909,43 @@ TEST(Ruvia, blocking_pool_timeout_full_worker_stop_nulls_and_ownership) {
         EXPECT_TRUE(ran.try_acquire_for(offload_wait));
         borrowed.join();
     }
+}
+
+TEST(Ruvia, blocking_pool_finishing_during_shutdown_commits_before_later_cancellation) {
+    using namespace ruvia::test::blocking_pool_tests;
+    struct observer final {
+        ruvia::worker_shutdown_registration registration_;
+        ruvia::stop_source stop_;
+        std::binary_semaphore finished_{0};
+        blocking_worker_fixture fixture_;
+
+        void worker_stopping() noexcept {
+            // Admission is closed, but the offload's own shutdown observer
+            // cannot run until this earlier observer returns.
+            fixture_.release_pool();
+            EXPECT_TRUE(finished_.try_acquire_for(offload_wait));
+            stop_.request_stop();
+        }
+    };
+    auto owner = std::make_shared<observer>();
+    auto& fix = owner->fixture_;
+    ASSERT_TRUE(fix.worker_.register_shutdown(owner, &observer::registration_));
+    auto root = fix.worker_.submit(ruvia::run_blocking(fix.worker_, [&fix] {
+        EXPECT_TRUE(fix.hold_pool_thread());
+        return 42;
+    }, {.stop_token_ = owner->stop_.token()}))
+                    .take_value();
+    fix.poll();
+    ASSERT_TRUE(fix.gate_.started_.try_acquire_for(offload_wait));
+    ASSERT_EQ(fix.pool_.post([&done = owner->finished_] {
+        done.release();
+    }),
+        ruvia::post_status::accepted);
+    fix.attachment_.request_stop();
+    ASSERT_TRUE(fix.drive_until([&root] {
+        return root.ready();
+    }));
+    EXPECT_EQ(std::move(root).take_value().status(), ruvia::blocking_status::worker_stopping);
 }
 
 TEST(Ruvia, blocking_pool_stop_during_preparation_retires_work_before_resume) {

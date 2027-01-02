@@ -428,6 +428,12 @@ TEST(Ruvia, multipart_message_transfer_encoding_depends_on_subtype) {
     }
     check("message/global-delivery-status", "8bit", "7bit");
     check("message/global-disposition-notification", "quoted-printable", "binary");
+    expect_both_parsers(wire("message/global-headers", "8bit"), options, std::array{expected_part{"message", "data", std::nullopt, "message/global-headers"}});
+    for (const auto type : {"Message/Global-Headers; CHARSET=UTF-8", "message/global-headers; charset*=us-ascii''utf-8", "message/global-headers; charset*1=8; charset*0=utf-"}) {
+        SCOPED_TRACE(type);
+        expect_both_fail(wire(type, "8bit"), options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
+        expect_both_parsers(wire(type, "x-custom"), options, std::array{expected_part{"message", "data", std::nullopt, "application/octet-stream"}});
+    }
     expect_both_parsers(wire("application/http", "base64"), options, std::array{expected_part{"message", "data", std::nullopt, "application/http"}});
     expect_both_parsers(wire("message/http", "x-custom"), options, std::array{expected_part{"message", "data", std::nullopt, "application/octet-stream"}});
 }

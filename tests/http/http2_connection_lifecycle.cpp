@@ -986,9 +986,11 @@ TEST(Ruvia, http2_connection_native_memory_budget_and_escaped_credit_safety) {
     escaped.reset();
 }
 
-TEST(Ruvia, http2_missing_field_block_prefix_fails_at_the_last_frame_header_byte) {
+TEST(Ruvia, http2_missing_frame_prefix_fails_at_the_last_frame_header_byte) {
     using type = ruvia::http2_frame_type;
     const std::array cases{
+        make_frame(type::data, flag_padded, 1),
+        make_frame(type::data, flag_padded | flag_end_stream, 1),
         make_frame(type::headers, flag_padded, 1),
         make_frame(type::headers, 0x20, 1, u32_bytes(0)),
         make_frame(type::headers, 0x28, 1, std::string(5, '\0')),
@@ -998,7 +1000,11 @@ TEST(Ruvia, http2_missing_field_block_prefix_fails_at_the_last_frame_header_byte
     for (const auto& wire : cases) {
         auto client = client_without_preface({.enable_push_ = true});
         ASSERT_TRUE(client.submit_request_head({.authority_ = "example.test"}));
-        ASSERT_EQ(feed_wire(client, settings_frame()), ruvia::http2_feed_status::accepted);
+        auto prelude = settings_frame();
+        append_header_section(prelude, 1, status_block("200"), false, false);
+        const auto received = feed_and_log(client, prelude);
+        ASSERT_EQ(received.status_, ruvia::http2_feed_status::accepted);
+        ASSERT_EQ(received.log_.sequence_, "H");
         const auto header = std::string_view(wire).substr(0, ruvia::http2_frame_header_bytes);
         ASSERT_EQ(client.feed(header.substr(0, header.size() - 1)), ruvia::http2_feed_status::accepted);
         EXPECT_EQ(client.feed(header.substr(header.size() - 1)), ruvia::http2_feed_status::protocol_failure);

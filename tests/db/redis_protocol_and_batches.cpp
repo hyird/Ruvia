@@ -325,6 +325,16 @@ TEST(Ruvia, redis_positional_replies_require_one_slot_per_argument) {
     });
 }
 
+TEST(Ruvia, redis_nullable_values_distinguish_bulk_data_from_status) {
+    (void)with_scripted_redis({"+OK\r\n", "*2\r\n$-1\r\n+OK\r\n", "-WRONGTYPE not a string\r\n", "$2\r\nOK\r\n"}, [](ruvia::redis_client& connected) -> ruvia::task<void> {
+        const auto redis = connected.executor();
+        co_await expect_redis_error(redis.get("key"), ruvia::backend_error_code::protocol_error);
+        co_await expect_redis_error(redis.mget("missing", "key"), ruvia::backend_error_code::protocol_error);
+        co_await expect_redis_error(redis.get("key"), ruvia::backend_error_code::command_failed);
+        EXPECT_EQ(co_await redis.get("key"), "OK");
+    });
+}
+
 TEST(Ruvia, redis_typed_status_distinguishes_rejection_from_malformed_reply) {
     (void)with_scripted_redis({"$-1\r\n", "$-1\r\n", "+OK\r\n", "$2\r\nOK\r\n", "+WRONG\r\n", "-ERR refused\r\n"}, [](ruvia::redis_client& connected) -> ruvia::task<void> {
         const auto redis = connected.executor();

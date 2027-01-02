@@ -32,6 +32,7 @@
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/http_content_negotiation.h"
+#include "ruvia/http_response_body.h"
 #include "ruvia/router.h"
 #include "ruvia/routes.h"
 #include "ruvia/streaming.h"
@@ -128,11 +129,16 @@ private:
     }
     ruvia::task<ruvia::http_response> custom_coding(ruvia::buffered_context& c) {
         auto r = ruvia::response::text("custom-encoded-payload");
-        ruvia::http_accepted_encoding_quality q;
-        q.update(c.request().header("Accept-Encoding").value_or(""), "x-custom");
-        if (q.accepts(false)) {
-            r.header("Content-Encoding", "x-custom");
+        const auto storage = c.request().query("storage");
+        if (storage == "fixed") {
+            r.fixed_representation_body(std::string("custom-encoded-payload"));
+        } else if (storage == "sequence") {
+            ruvia::response_body_sequence sequence;
+            sequence.append("custom-");
+            sequence.append("encoded-payload");
+            r.body(std::move(sequence));
         }
+        r.header("Content-Encoding", "x-custom");
         co_return r;
     }
     ruvia::task<ruvia::http_response> echo_decoded(ruvia::buffered_context& c) {
@@ -427,6 +433,29 @@ TEST(Ruvia, http1_streaming_compression_codec_reuse_and_request_decoding_offload
     EXPECT_EQ(server.stats().connection_failures_, fails0);
 }
 
+TEST(Ruvia, http1_preencoded_responses_vary_even_without_an_encoder) {
+    for (const bool compress : {false, true}) {
+        auto config = compressing_server();
+        if (!compress) {
+            config.compression_.reset();
+        }
+        ruvia::test::standalone_server_runner server([](ruvia::router& router) {
+            router.controller<response_compression_routes>();
+        }, {.server_ = config});
+        for (const auto path : {"/comp-custom", "/comp-custom?storage=fixed", "/comp-custom?storage=sequence"}) {
+            SCOPED_TRACE(path);
+            const auto wire = fetch(server.endpoint(), req_str("GET", path, "Accept-Encoding: x-custom, identity;q=0\r\n"));
+            const auto fields = head_fields(wire);
+            EXPECT_TRUE(wire.starts_with("HTTP/1.1 200 "));
+            EXPECT_TRUE(has_field(fields, "content-encoding: x-custom"));
+            EXPECT_TRUE(has_field(fields, "vary: accept-encoding"));
+            EXPECT_EQ(response_body(wire), "custom-encoded-payload");
+            EXPECT_TRUE(fetch(server.endpoint(), req_str("GET", path, "Accept-Encoding: gzip\r\n")).starts_with("HTTP/1.1 406 "));
+        }
+        server.finish();
+    }
+}
+
 TEST(Ruvia, http1_compression_policy_files_precompressed_ranges_and_head) {
     namespace fs = std::filesystem;
     std::error_code ignored;
@@ -464,10 +493,8 @@ TEST(Ruvia, http1_compression_policy_files_precompressed_ranges_and_head) {
     EXPECT_TRUE(has_field(vh, "content-encoding: gzip") && has_field(vh, "etag: w/\"v1\"") && !has_field(vh, "accept-ranges:"));
     EXPECT_TRUE(has_field(head_fields(fetch(server.endpoint(), req_str("GET", "/comp-policy?k=json", "Accept-Encoding: gzip\r\n"))), "content-encoding: gzip"));
     EXPECT_FALSE(has_field(head_fields(fetch(server.endpoint(), req_str("GET", "/comp-policy?k=font", "Accept-Encoding: gzip\r\n"))), "content-encoding:"));
-    for (const std::string_view p : {"/comp-custom", "/comp-stream?m=custom"}) {
-        const auto h = head_fields(fetch(server.endpoint(), req_str("GET", p, "Accept-Encoding: x-custom, identity;q=0\r\n")));
-        EXPECT_TRUE(has_field(h, "content-encoding: x-custom") && has_field(h, "vary: accept-encoding"));
-    }
+    const auto custom = head_fields(fetch(server.endpoint(), req_str("GET", "/comp-stream?m=custom", "Accept-Encoding: x-custom, identity;q=0\r\n")));
+    EXPECT_TRUE(has_field(custom, "content-encoding: x-custom") && has_field(custom, "vary: accept-encoding"));
     EXPECT_TRUE(fetch(server.endpoint(), req_str("GET", "/comp-stream?m=custom", "Accept-Encoding: gzip\r\n")).starts_with("HTTP/1.1 406 "));
 
     // 2. Files, static_file, precompressed sidecar ranges (200/206/416/identity multipart), and explicit HEAD.

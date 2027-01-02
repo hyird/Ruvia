@@ -166,20 +166,18 @@ namespace {
 }  // namespace
 
 http_response_compression_decision prepare_response_compression(const http_response_coding_selection& selection, http_known_method request_method, http_response& response, http_response_compression_source source_value, http_response_coding_availability availability) {
-    // A file's bytes are served as the representation their validators and
-    // HEAD response describe, whether the transport reads the file or the
-    // context already carries them in memory.
-    if (source_value == http_response_compression_source::buffered && (response.has_fixed_representation() || response.has_sequence_body())) {
-        return http_response_compression_decision::fixed_representation;
-    }
     if (!plan_http_response_body(request_method, response.status()).status_allows_body()) {
         return http_response_compression_decision::fixed_representation;
     }
     // An application-encoded body is kept, but whether it is sent (200) or
     // refused (406) still depends on Accept-Encoding, so caches must key on it
-    // (RFC 9110 §12.5.5; Pingora depends_on_accept_encoding).
+    // (RFC 9110 §12.5.5), regardless of storage or encoder availability.
     if (response.header("Content-Encoding").has_value()) {
         response.add_vary_token("Accept-Encoding");
+        return http_response_compression_decision::fixed_representation;
+    }
+    // Never transform a fixed representation or flatten a sequence.
+    if (source_value == http_response_compression_source::buffered && (response.has_fixed_representation() || response.has_sequence_body())) {
         return http_response_compression_decision::fixed_representation;
     }
     // Integrity fields describe the content or the selected representation,
@@ -201,17 +199,14 @@ http_buffered_compression_step apply_response_compression(const http_response_co
     constexpr http_buffered_compression_step not_applicable{http_response_compression_status::not_applicable, false};
     const auto body = response.body();
 
-    const auto decision = prepare_response_compression(selection, request_method, response, http_response_compression_source::buffered, http_response_coding_availability::identity_and_compression);
-    // Negotiation errors above still propagate; only encoding and publication
-    // failures become a typed compression result.
     try {
-        if (decision == http_response_compression_decision::encode && request_method == http_known_method::head && body.empty() && (response.has_head_metadata_only() || response.header("Content-Length").has_value())) {
+        if (request_method == http_known_method::head && body.empty() && (response.has_head_metadata_only() || response.header("Content-Length").has_value())) {
             const auto declared = declared_content_length(response);
             if (declared != std::uint64_t{0}) {
                 return apply_head_content_encoding(selection, response, options, declared);
             }
         }
-        if (decision != http_response_compression_decision::encode || !declared_length_permits_encoding(selection, options, body.size())) {
+        if (!declared_length_permits_encoding(selection, options, body.size())) {
             return not_applicable;
         }
         // sync_bytes_ is the inline ceiling. Larger bodies encode on the blocking

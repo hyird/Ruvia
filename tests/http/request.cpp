@@ -1455,6 +1455,17 @@ TEST(Ruvia, generated_text_delsp_requires_flowed_plain_text) {
     EXPECT_TRUE(is_valid_http_response_field("Content-Type", "application/example;delsp=yes"));
 }
 
+TEST(Ruvia, global_headers_forbids_explicit_charset_even_for_utf8) {
+    EXPECT_TRUE(is_valid_http_content_type_field_value("message/global-headers"));
+    EXPECT_TRUE(is_valid_http_request_application_field("Accept", "message/*;charset=utf-8"));
+    for (const auto type : {"message/global-headers;charset=UTF-8", R"(Message/Global-Headers;CharSet="us-ascii")"}) {
+        EXPECT_FALSE(is_valid_http_content_type_field_value(type));
+        EXPECT_FALSE(is_valid_http_request_application_field("Accept", type));
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Patch", type));
+    }
+    EXPECT_FALSE(is_valid_http_response_field("Accept-Query", R"("Message/Global-Headers";charset="UTF-8")"));
+}
+
 TEST(Ruvia, csv_header_is_optional_and_uses_registered_values) {
     for (const auto type : {"text/csv", "text/csv;header=present", R"(Text/CSV;HEADER="ab\sent")"}) {
         EXPECT_TRUE(is_valid_http_content_type_field_value(type)) << type;

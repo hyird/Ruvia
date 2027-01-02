@@ -542,6 +542,31 @@ TEST(Ruvia, http_client_upload_abandonment_timeout_and_transport_reset_during_re
     });
 }
 
+TEST(Ruvia, http_client_tunnel_abort_discards_unread_input_after_wire_retirement) {
+    run_with_head_peer(
+        {"HTTP/1.1 200 Connection Established\r\n\r\nunread", http_ok("next", true)},
+        [](ruvia::http_client_config& cfg) {
+        cfg.connection_limits_.max_open_ = 1;
+    },
+        [](ruvia::http_client& client) -> ruvia::task<void> {
+        auto result = unwrap_client(co_await client.executor().connect("target.test:443").open());
+        if (!result.tunnel()) {
+            throw std::runtime_error("CONNECT rejected");
+        }
+        auto& tunnel = result.tunnel()->stream();
+        check_client(co_await tunnel.finish());
+        // Reusing the only slot requires the tunnel driver to have retired.
+        auto next = unwrap_client(co_await client.executor().get("/next").send());
+        auto pending = tunnel.read();
+        tunnel.abort();
+        tunnel.abort();
+        EXPECT_TRUE(tunnel.aborted());
+        const auto read = co_await std::move(pending);
+        EXPECT_TRUE(!read && read.error() == std::errc::operation_canceled);
+        EXPECT_EQ(response_text(unwrap_client(co_await next.bytes())), "next");
+    });
+}
+
 TEST(Ruvia, http_capsule_tunnel_abort_overrides_cached_peer_eof) {
     run_with_head_peer({"HTTP/1.1 200 Connection Established\r\n\r\n"}, [](ruvia::http_client& client) -> ruvia::task<void> {
         auto result = unwrap_client(co_await client.executor().connect("target.test:443").open());
@@ -555,6 +580,8 @@ TEST(Ruvia, http_capsule_tunnel_abort_overrides_cached_peer_eof) {
         tunnel.abort();
         const auto read = co_await std::move(pending);
         EXPECT_TRUE(!read && read.error() == std::errc::operation_canceled);
+        const auto repeated = co_await capsules.read();
+        EXPECT_TRUE(!repeated && repeated.error() == std::errc::operation_canceled);
     });
 }
 

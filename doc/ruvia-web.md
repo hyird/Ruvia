@@ -403,6 +403,7 @@ ruvia::app()
 ```
 
 - **压缩**：`compression_` 只编码文本类媒体类型（`text/*`、JSON、XML 及 `+json`/`+xml` 后缀、JavaScript、WebAssembly、SVG、图标、未压缩字体）；缺失或其他 `Content-Type`、类型名含 zip 容器的保持 identity。文件响应（`c.response().file()`、`c.response().static_file()`）请求时从不编码，GET 与 HEAD 描述同一表示；静态文件使用文档根自己的预压缩阈值并优先已有的预压缩旁路文件。声明了 `Content-Length` 的流式响应遵循与缓冲体相同的 `min_bytes_`/`max_bytes_` 规则。
+- **已编码响应**：应用设置 `Content-Encoding` 后，框架保留原编码，按请求的 `Accept-Encoding` 判断是否可接受，并为可携带正文的响应补充 `Vary: Accept-Encoding`。固定表示、分段正文和关闭自动压缩时也适用。
 - **CORS**：全框架唯一的 CORS 机制是 [`cors_middleware`](#web-cors-middleware)（`ruvia_runs_on_unmatched_requests = true`，通过 `host.use<cors_middleware>(...)` 或 `host.use_at<cors_middleware>(...)` 挂载，同时覆盖命中路由、404/405/501、自动 `OPTIONS` 与静态文件响应）；字段契约见 [`"ruvia/http_cors.h"`](ruvia-http.md#api-http-cors-h)。
 - **共享端口**：`mixed_http_service::http_port_` 与 `https_.port_` 同号时共享一个物理 TCP 监听：首字节 `0x16` 选 TLS，其余选明文（连接分发亦然）；探测共用 TLS 握手期限，TLS 失败不回退明文。开启 `auto_https_redirect_` 时只有明文连接重定向。
 - **HTTP/3**：需要 `RUVIA_ENABLE_HTTP3` 构建；UDP 端口可与 HTTPS 端口同号（UDP 与 TCP 端口独立）。HTTPS 监听的每个 HTTP/1.1、HTTP/2 响应自动带 `Alt-Svc: h3=":<port>"; ma=<alt_svc_max_age_>`，除非应用自设 `Alt-Svc`。
@@ -1953,7 +1954,7 @@ ruvia::task<void> tunnel_controller::handle_udp(ruvia::upgraded_context&, ruvia:
 ```
 
 - **通道**：一个读取与一个输出操作可并发；操作在启动时占用通道，未启动冷任务可共存。
-- **读取中断**：`operation` 超时/停止只结束本次读取并返回 `std::errc::timed_out` / `operation_canceled`，不丢输入，半个 Capsule 留给下一次读取。客户端显式 `abort()` 则终止隧道，后续字节流读取返回错误，不再交付缓冲数据或正常 EOF。
+- **读取中断**：`operation` 超时/停止只结束本次读取并返回 `std::errc::timed_out` / `operation_canceled`，不丢输入，半个 Capsule 留给下一次读取。客户端显式 `abort()` 则终止隧道，即使双方已发送 FIN，后续字节流、Capsule 和 Datagram 读取也返回中止错误，不再交付缓冲数据或正常 EOF。
 - **输出中断**：`write()` / `finish()` 中的超时或停止中止隧道（部分写出无法撤回）并返回错误码；启动前已停止则不发送任何内容。
 - **半关闭**：`finish()` 只关闭发送方向，读取继续到对端 EOF；成功后幂等。此时客户端仍可用 `abort()` 中止隧道并唤醒挂起的读取。HTTP/1 客户端仅收到对端 FIN 不会延长空闲期限。发送方向仍未结束时，若隧道因空闲超时中止，后续 `read()`、`write()` 和 `finish()` 均返回 `std::errc::timed_out`。
 - **原生数据报**：HTTP/3 在协商 `SETTINGS_H3_DATAGRAM` 与 QUIC DATAGRAM 且在路径上限内时使用原生数据报，否则使用可靠 DATAGRAM Capsule。正常 `finish()` 不会让 FIN 在本地越过该流已排队的数据报；原生数据报不重传，成功 `write()` 或 `finish()` 均不代表对端已收到。
@@ -4499,7 +4500,7 @@ co_await client.shutdown();
 
 - **batch 回复**：batch 上不解码；`exec()` 结果中对应元素是该命令的原始 `redis_value`。
 - **结果为 `void`**：执行器与乐观锁事务返回 `task<void>`，`OK` / `PONG` 以外的状态回复抛 `redis_error(command_failed)`。
-- **类型化解码失败**：错误回复抛 `redis_error(command_failed)`；种类或形状不符、字符串数组中出现 nil、布尔回复不是 `0`/`1` 抛 `redis_error(protocol_error)`。允许缺失值的命令以 `std::optional` 表示 nil。
+- **类型化解码失败**：错误回复抛 `redis_error(command_failed)`；种类或形状不符、字符串数组中出现 nil、布尔回复不是 `0`/`1` 抛 `redis_error(protocol_error)`。可空字符串只接受 bulk string 或 nil，后者用空 `std::optional` 表示；状态回复不作为字符串数据返回。
 
 - 多键、多成员和字段列表不能为空，传可变参数或具名容器转 `span`，不接受 `mget({...})` 等花括号列表。临时字符串在返回前复制。`mset` / `hset` 奇数个配对参数编译失败；`MGET`、`HMGET` 保持输入位置，缺项为空。`MGET`、`HMGET` 和 `SCRIPT EXISTS` 的类型化解码要求每个参数（含重复项）各对应一个有序回复元素，数量不符抛 `redis_error(protocol_error)`。
 - `expire` / `pexpire` 要求正时长，分别向上取整至秒 / 毫秒，`expire_at` 用毫秒绝对时间。`redis_incr_with_expire` 仅在无有效过期时间时设 TTL，返回精确有符号 64 位整数。`ZADD` 拒绝 NaN，无穷编码为 `+inf` / `-inf`，`ZCOUNT` 用闭区间。

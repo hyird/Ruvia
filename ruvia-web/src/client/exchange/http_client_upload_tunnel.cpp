@@ -624,21 +624,6 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_exchan
     state_value->require_owner_worker("HTTP exchange must run on its owner worker");
     return state_value->upload()->response_.receive(http_client_response(state_value), "HTTP request failed before response head", std::move(operation));
 }
-namespace {
-void abort_tunnel(detail::http_client_response_state* state, bool malformed) noexcept {
-    if (state == nullptr || state->pool_ == nullptr) {
-        return;
-    }
-    if (!state->memory_domain().worker().is_current()) {
-        std::terminate();
-    }
-    // A peer can stop just the send half. Local abort must still cancel a
-    // blocked reader; abandon_response stops the output queue idempotently.
-    if (!state->flags_.complete_ || malformed) {
-        state->pool_->abandon_response(*state, malformed);
-    }
-}
-}  // namespace
 http_client_tunnel::http_client_tunnel(http_client_response response) noexcept :
     response_(std::move(response)) {}
 http_client_tunnel::http_client_tunnel(http_client_tunnel&& other) noexcept :
@@ -726,7 +711,16 @@ task<tl::expected<void, std::error_code>> http_client_tunnel_state::finish(void*
     return tunnel.output_.output_scope_.attach(finish_client_output<http_client_tunnel_state, http_client_response, std::error_code>(&state_value, http_client_response(&state_value), std::move(operation)));
 }
 void http_client_tunnel_state::abort(void* target, bool malformed) noexcept {
-    abort_tunnel(static_cast<http_client_response_state*>(target), malformed);
+    auto& state = *static_cast<http_client_response_state*>(target);
+    if (!state.pool_) {
+        return;
+    }
+    if (!state.memory_domain().worker().is_current()) {
+        std::terminate();
+    }
+    // Both wire halves can retire before the reader consumes buffered input.
+    // Abandon the response even then; only a live exchange has I/O to cancel.
+    state.pool_->abandon_response(state, malformed);
 }
 http_tunnel::status_snapshot http_client_tunnel_state::status(const void* target) noexcept {
     const auto& state = *static_cast<const http_client_response_state*>(target);

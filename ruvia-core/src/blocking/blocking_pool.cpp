@@ -189,6 +189,10 @@ struct blocking_pool::impl_type final {
         });
     }
 
+    [[nodiscard]] std::size_t occupied_locked() const noexcept {
+        return queued_ + reserved_;
+    }
+
     template <typename prepare_type, typename settle_type>
     auto post(prepare_type prepare, settle_type settle);
 
@@ -266,7 +270,7 @@ std::size_t blocking_pool::queue_capacity() const noexcept {
 blocking_pool_stats blocking_pool::stats() const noexcept {
     std::lock_guard lock(impl_->mutex_);
     return blocking_pool_stats{
-        .queued_ = impl_->queued_,
+        .queued_ = impl_->occupied_locked(),
         .running_ = impl_->running_,
         .completed_ = impl_->completed_,
         .rejected_ = impl_->rejected_,
@@ -283,7 +287,7 @@ auto blocking_pool::impl_type::post(prepare_type prepare, settle_type settle) {
         if (stopping_) {
             ++discarded_;
             refused = post_status::stopping;
-        } else if (queued_ + reserved_ >= queue_capacity_) {
+        } else if (occupied_locked() >= queue_capacity_) {
             ++rejected_;
             refused = post_status::queue_full;
         } else {

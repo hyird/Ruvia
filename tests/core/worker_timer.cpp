@@ -14,11 +14,13 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
+#include <asio/error.hpp>
 #include <asio/io_context.hpp>
 #include <asio/post.hpp>
 #include <gtest/gtest.h>
@@ -1230,6 +1232,31 @@ TEST(Ruvia, linked_operation_owns_starter_and_options_until_child_finishes) {
             EXPECT_EQ(result, with_host ? -42 : 42);
             EXPECT_TRUE(lifetime.expired());
         }
+    });
+}
+
+TEST(Ruvia, operation_steps_require_a_matching_cancellation_or_deadline) {
+    const std::system_error aborted(asio::error::operation_aborted);
+    const std::system_error timeout(std::make_error_code(std::errc::timed_out));
+    const std::system_error disconnected(asio::error::connection_reset);
+    ruvia::stop_source stop;
+    const ruvia::operation_steps steps({.stop_token_ = stop.token()});
+    EXPECT_FALSE(steps.interrupted(aborted));
+    stop.request_stop();
+    EXPECT_TRUE(steps.interrupted(aborted));
+    EXPECT_FALSE(steps.interrupted(timeout));
+    EXPECT_FALSE(steps.interrupted(disconnected));
+
+    const ruvia::operation_steps expired({.timeout_ = ruvia::operation_timeout((std::chrono::steady_clock::time_point::min)())});
+    EXPECT_TRUE(expired.interrupted(timeout));
+    EXPECT_FALSE(expired.interrupted(aborted));
+
+    ruvia::test::post_on_io_loop([&aborted, &disconnected](ruvia::worker_attachment& attachment, const ruvia::worker_ref&) {
+        const ruvia::operation_steps active({});
+        EXPECT_FALSE(active.interrupted(aborted));
+        attachment.request_stop();
+        EXPECT_TRUE(active.interrupted(aborted));
+        EXPECT_FALSE(active.interrupted(disconnected));
     });
 }
 

@@ -62,11 +62,13 @@ public:
             throw std::logic_error("capsule stream requires its owner worker");
         }
     }
-    [[nodiscard]] std::error_code read_error() {
+    [[nodiscard]] bool tunnel_aborted() const noexcept {
+        return memory_pin_ ? memory_pin_->state_->flags_.abandoned_ : tunnel_->aborted();
+    }
+    [[nodiscard]] std::error_code read_error() const {
         // Local abort discards queued input. Otherwise let the transport
         // deliver queued bytes before its error, just like a raw read.
-        if (memory_pin_ ? memory_pin_->state_->flags_.abandoned_ : tunnel_->aborted()) {
-            abort();
+        if (tunnel_aborted()) {
             return std::make_error_code(std::errc::operation_canceled);
         }
         // Peer FIN only ends input. Once the decoder caches EOF it no
@@ -520,7 +522,7 @@ task<tl::expected<std::optional<http_capsule>, std::error_code>> http_capsule_st
         if (state_value.offset_ == state_value.input_.size()) {
             const auto more = co_await state_value.read_input(false, steps);
             if (!more) {
-                if (!detail::http_capsule_stream_state::step_interrupted(steps, more.error())) {
+                if (!state_value.tunnel_aborted() && !detail::http_capsule_stream_state::step_interrupted(steps, more.error())) {
                     state_value.abort();
                 }
                 co_return tl::unexpected(more.error());
@@ -679,7 +681,7 @@ task<tl::expected<std::optional<http_datagram>, std::error_code>> http_datagram_
         if (state_value.offset_ == state_value.input_.size()) {
             const auto more = co_await state_value.read_input(true, steps);
             if (!more) {
-                if (!detail::http_capsule_stream_state::step_interrupted(steps, more.error())) {
+                if (!state_value.tunnel_aborted() && !detail::http_capsule_stream_state::step_interrupted(steps, more.error())) {
                     state_value.abort();
                 }
                 co_return tl::unexpected(more.error());

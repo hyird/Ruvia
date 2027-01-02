@@ -4,6 +4,8 @@
 #include <optional>
 #include <stdexcept>
 
+#include "ruvia/failure_report.h"
+
 namespace ruvia {
 
 optional_operation_link::optional_operation_link(const operation_options& options, const stop_token& host_stop) {
@@ -107,7 +109,7 @@ bool operation_steps::interrupted_by(operation_abort_cause cause) const noexcept
 
 bool operation_steps::interrupted(const std::system_error& error) const noexcept {
     return (error.code() == std::errc::timed_out && interrupted_by(operation_abort_cause::timed_out)) ||
-        (error.code() == std::errc::operation_canceled && (interrupted_by(operation_abort_cause::cancelled) || interrupted_by(operation_abort_cause::worker_stopping)));
+        (is_cancellation_error(error.code()) && (interrupted_by(operation_abort_cause::cancelled) || interrupted_by(operation_abort_cause::worker_stopping)));
 }
 
 }  // namespace ruvia

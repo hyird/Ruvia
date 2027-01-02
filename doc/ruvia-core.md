@@ -695,7 +695,7 @@ ruvia::task<ruvia::wait_result<std::uintmax_t>> limited_file_size(
 
 **直接投递与停机**
 
-- `post` 拒绝空目标（`std::invalid_argument`），先占槽再移动，计数含移动中的投递。`queue_full` 或 `stopping`（含移动中停止）退回原目标。移动与析构可重入 `stats()`、`post()` 或 `request_stop()`。回调抛出只[上报](#25-错误模型)。
+- `post` 拒绝空目标（`std::invalid_argument`），先占槽再移动。`stats().queued_` 统计已占用的队列槽，包括正在移动目标的投递，不包括已出队任务。`queue_full` 或 `stopping`（含移动中停止）退回原目标。移动与析构可重入 `stats()`、`post()` 或 `request_stop()`。回调抛出只[上报](#25-错误模型)。
 - `completed_` 包含已出队但跳过或抛出的任务。`rejected_` 单计过载，`discarded_` 计停机丢弃及停机后投递。
 - `request_stop()` 幂等，停止接收，在锁外销毁未启动任务，唤醒线程，不中断已运行调用。`join()` 和析构还等全部线程、在途投递及排队任务析构完成；非池排空线程重入不等自身析构。
 - 禁止在 Worker 阻塞汇合。从本池线程、持有投递预留的调用栈或绑定本池的 Worker 汇合，修改状态前抛 `std::logic_error`；这些位置析构池会 `std::terminate()`。底层线程汇合异常以 `"blocking pool join"` 上报后终止。

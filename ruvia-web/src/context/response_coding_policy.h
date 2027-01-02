@@ -190,8 +190,8 @@ struct http_buffered_compression_step final {
     bool offload_;
 };
 
-// Applies the buffered compression policy without suspending: eligibility,
-// size bounds, and encoding up to sync_bytes_. sync_bytes_ is the inline
+// After prepare_response_compression selects encode, apply the buffered
+// size bounds and encode without suspending. sync_bytes_ is the inline
 // ceiling: a larger body is flagged for offload when `offload_available`, and
 // otherwise stays identity (not_applicable). Only an offload result requires
 // compress_response_offloaded(), so identity and ineligible responses never

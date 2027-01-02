@@ -653,7 +653,11 @@ std::optional<std::string> decode_redis_optional_string(redis_value&& value) {
     if (value.is_null()) {
         return std::nullopt;
     }
-    return take_redis_string(std::move(value));
+    throw_if_redis_error(value);
+    if (!value.is_bulk_string()) {
+        throw redis_error(backend_error_code::protocol_error, "expected redis bulk string or null");
+    }
+    return std::move(value).take_string();
 }
 
 std::int64_t decode_redis_integer(redis_value&& value) {
@@ -720,14 +724,9 @@ redis_set_result decode_redis_set_reply(redis_value&& value, const redis_set_opt
         decode_redis_ok(std::move(value));
         return redis_types_access::set_result(true);
     }
-    if (value.is_null()) {
-        return redis_types_access::set_result(options.condition_ != redis_set_condition::if_present);
-    }
-    throw_if_redis_error(value);
-    if (!value.is_bulk_string()) {
-        throw redis_error(backend_error_code::protocol_error, "unexpected redis SET GET reply");
-    }
-    return redis_types_access::set_result(options.condition_ != redis_set_condition::if_absent, std::move(value).take_string());
+    auto previous = decode_redis_optional_string(std::move(value));
+    const bool applied = options.condition_ != (previous ? redis_set_condition::if_absent : redis_set_condition::if_present);
+    return redis_types_access::set_result(applied, std::move(previous));
 }
 
 redis_ttl decode_redis_ttl(redis_value&& value, bool seconds_precision) {
@@ -991,14 +990,14 @@ redis_pubsub_event decode_redis_pubsub_event(const redis_value& value) {
 // back in normal mode and answers +PONG, which is also the RESP3 reply (though
 // RESP3 servers in pubsub push mode may also send >2 ["pong", ""]).
 bool is_redis_subscription_pong(const redis_value& value) {
-    if (value.is_string()) {
-        return http_ascii_equals_ignore_case(value.string(), "PONG");
+    if (value.is_simple_string()) {
+        return value.string() == "PONG";
     }
     if (!value.is_array() && !value.is_pushed()) {
         return false;
     }
     const auto items = value.is_pushed() ? value.pushed() : value.array();
-    return items.size() == 2 && items[0].is_string() && http_ascii_equals_ignore_case(items[0].string(), "pong") && items[1].is_string() && items[1].string().empty();
+    return items.size() == 2 && items[0].is_bulk_string() && items[0].string() == "pong" && items[1].is_bulk_string() && items[1].string().empty();
 }
 
 }  // namespace ruvia::detail

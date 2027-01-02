@@ -847,8 +847,11 @@ bool valid_mime_media_type(std::string_view value, const multipart_boundary& enc
     if (calendar && !opaque) {
         return valid_calendar_parameters(value);
     }
-    const bool valid = http_visit_mime_parameters(value, [](const mime_parameter&) noexcept {
-        return true;
+    // RFC 6533 §6.3 forbids even an explicit UTF-8 charset on global-headers.
+    // The attribute excludes RFC 2231 encoding and continuation suffixes.
+    const bool global_headers = message && is("global-headers");
+    const bool valid = http_visit_mime_parameters(value, [global_headers](const mime_parameter& parameter) noexcept {
+        return !global_headers || !http_ascii_equals_ignore_case(parameter.attribute_, "charset");
     }, calendar);
     if (!valid) {
         return false;

@@ -73,8 +73,10 @@ namespace {
 [[nodiscard]] http_buffered_compression_step prepare_representation(const http_request& request, const http_response_coding_policy& policy, std::string_view alternative_service, const context_cors_policy& cors, http_response& response, const http_server_options& options, const worker_ref& worker) {
     cors.apply(response);
     apply_alternative_service(response, alternative_service);
-    if (const auto* compression = options.compression()) {
-        if (const auto* selection = policy.selection()) {
+    if (const auto* selection = policy.selection()) {
+        const auto* compression = options.compression();
+        const auto availability = compression ? http_response_coding_availability::identity_and_compression : http_response_coding_availability::identity_only;
+        if (prepare_response_compression(*selection, request.known_method(), response, http_response_compression_source::buffered, availability) == http_response_compression_decision::encode) {
             return apply_response_compression(*selection, request.known_method(), response, *compression, *options.codecs_, worker.blocking_pool() != nullptr);
         }
     }

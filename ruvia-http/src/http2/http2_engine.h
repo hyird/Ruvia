@@ -82,7 +82,7 @@ public:
     void fail_connection(http2_error_code error);
     void discard_inbound_header_block() noexcept;
     int receive_input(std::string_view input);
-    [[nodiscard]] std::optional<http2_error_code> account_inbound_header_fragment(const http2_frame_header& header) noexcept;
+    [[nodiscard]] std::optional<http2_error_code> inspect_inbound_frame_header(const http2_frame_header& header) noexcept;
     int append_data_frame(const nghttp2_frame& frame, std::string_view header, std::size_t payload_bytes, const nghttp2_data_source& source);
     static nghttp2_ssize read_outbound_data(nghttp2_session* session, std::int32_t stream_id, std::uint8_t* buffer, std::size_t length, std::uint32_t* data_flags, nghttp2_data_source* source, void* user_data) noexcept;
 
