@@ -61,19 +61,20 @@ Web 依赖 OpenSSL 3.0+；HTTP/3 另需 `ngtcp2` 和 `ngtcp2_crypto_ossl`。路�
 
 class hello_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.get("/hello/:name", &hello_controller::hello);
+    }
+
+private:
     ruvia::task<ruvia::http_response> hello(ruvia::buffered_context& c) {
         co_return ruvia::response::text(c.request().param("name").value_or("world"));
     }
 };
 
-inline void register_routes(ruvia::routes& r) {
-    r.get("/hello/:name", &hello_controller::hello);
-}
-
 int main() {
     try {
         ruvia::app()
-            .routes(register_routes)
+            .routes(hello_controller::routes)
             .append_listener({.address_ = "0.0.0.0", .service_ = ruvia::http_service{.port_ = 8080}})
             .set_workers({.process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             .run();
@@ -84,7 +85,7 @@ int main() {
 }
 ```
 
-- **路由与控制器**：控制器是普通的 `final` 可默认构造类，不需要任何类内宏或基类；通过 `void(ruvia::routes&)` 路由声明函数（如 `register_routes`）显式绑定成员函数指针或可调用对象，并经 `host.routes(register_routes)` 装配到任意宿主（`application`、`http_server`、`http_server_group`、`test_app`、`router`），见 [6.1](#api-routes-h)。
+- **路由与控制器**：业务模块用 `final` 可默认构造的控制器，只公开 `static void routes(ruvia::routes&)`，在其中绑定私有处理函数。通过 `host.routes(hello_controller::routes)` 显式装配到任意宿主（`application`、`http_server`、`http_server_group`、`test_app`、`router`），见 [6.1](#api-routes-h)。
 - **配置**：`ruvia::app()` 的 setter 只接受左值宿主并在停止态生效，`run()` 阻塞到 `request_stop()` 后全部 Worker 退役（[4.1](#api-app-h)）。
 - **监听**：`listen_config` 的字段与 TLS / HTTP/3 监听见 [5.1](#api-http-server-h)。
 - **完整示例**：[http_server.cpp](../examples/http_server.cpp)（路由组、中间件、错误处理器、请求上下文与流式响应）、[runtime_ops.cpp](../examples/runtime_ops.cpp)（`.env`、压缩、CORS、TLS、运维探针与回调）、[testing.cpp](../examples/testing.cpp)（内存测试）；全部示例索引见 [README.md](README.md)。
@@ -850,7 +851,7 @@ listen_cfg.tls_.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ =
 示例：[`http_server.cpp`](../examples/http_server.cpp)
 
 - **普通 `final` 控制器，零宏零基类**：控制器是普通的 `final`、可默认构造类，不需要任何类内宏、静态注册器或框架基类。路由注册直接接受成员函数指针（如 `&users_controller::show`）或任意可调用对象/lambda。违反 `final` 或不可默认构造在编译期被 `route_binding` 约束拦截。
-- **一次声明、每 `(host, worker, Controller)` 独立实例**：领域路由集中在普通函数 `void(ruvia::routes&)` 中声明，经 `host.routes(fn)` 装配到任意五大宿主（[`application`](#api-app-h)、[`http_server`](#api-http-server-h)、[`http_server_group`](#api-http-server-h)、[`test_app`](#api-test-app-h)、[`router`](#api-router-h)），可多次调用组合多个路由模块。路由计划在首次启用路由服务、`test_app` 首次 `dispatch()` 或 `router::freeze()` 时编译一次；每个 `(host, worker, Controller)` 独立默认构造一份控制器实例并在所属 worker 上退役销毁，处理器成员函数始终在所属 worker 上对该实例调用，可安全持有无锁成员状态。
+- **一次声明、每 `(host, worker, Controller)` 独立实例**：领域路由集中在 `controller::routes` 静态成员函数中声明，经 `host.routes(fn)` 装配到任意五大宿主（[`application`](#api-app-h)、[`http_server`](#api-http-server-h)、[`http_server_group`](#api-http-server-h)、[`test_app`](#api-test-app-h)、[`router`](#api-router-h)），可多次调用组合多个路由模块。路由计划在首次启用路由服务、`test_app` 首次 `dispatch()` 或 `router::freeze()` 时编译一次；每个 `(host, worker, Controller)` 独立默认构造一份控制器实例并在所属 worker 上退役销毁，处理器成员函数始终在所属 worker 上对该实例调用，可安全持有无锁成员状态。
 - **注册失败不留残项**：每次注册先保存方法、路径、协议和升级配置，再接管修饰符和处理器。`on()` / `all()` 一次登记整组方法，失败不会留下部分路由或待构造的处理器。`host.routes(fn)` 仅在 `fn` 正常返回后发布本批声明；回调内捕获单次注册的异常后可以继续声明其他路由。`test_app` 在注册回调中禁止重入配置或 `dispatch()`，`router` 禁止重入配置或 `freeze()`，违约抛 `std::logic_error`。
 - **实例隔离**：`on()` / `all()` 只保存一份可拷贝处理器和路由修饰符原型。每个 Worker 为每个显式方法分别构造可调用对象与路由中间件；成员函数仍按控制器类型共享实例，隐式 `HEAD` 使用 `GET` 的实例。单方法可传仅移动处理器，但仅限单 Worker；多 Worker 编译路由计划时抛 `std::invalid_argument`。
 
@@ -2745,9 +2746,9 @@ void validate(const create_input&, ruvia::validator&);
 // validation.cpp 包含 model.h
 namespace website {
 void validate(const create_input& m, ruvia::validator& v) {
-    v.field<"name">(m).not_empty().max_chars(128);
-    v.field<"port">(m).between(1, 65535);
-    v.field<"description">(m).max_chars(1024);
+    v.field<"name">(m).not_empty("网站名称不能为空").max_chars(128, "网站名称不能超过128个字符");
+    v.field<"port">(m).between(1, 65535, "端口必须在1至65535之间");
+    v.field<"description">(m).max_chars(1024, "描述不能超过1024个字符");
 }
 }
 ```
@@ -2770,7 +2771,7 @@ void validate(const create_input& m, ruvia::validator& v) {
 
 #### 业务模块：创建网站
 
-按业务归档七个文件。调用方只引入 `website/controller.h`，在已安装默认数据库的宿主上调用 `host.routes(website::routes)`。将三个 `.cpp` 一起编译链接；不需要服务基类、注册表、仓储包装或独立的路由文件。
+按业务归档七个文件。调用方只引入 `website/controller.h`，在已安装默认数据库的宿主上调用 `host.routes(website::controller::routes)`。将三个 `.cpp` 一起编译链接；不需要服务基类、注册表、仓储包装或独立的路由文件。
 
 | 文件 | 职责 |
 |---|---|
@@ -2779,11 +2780,11 @@ void validate(const create_input& m, ruvia::validator& v) {
 | [validation.cpp](../examples/website/validation.cpp) | 只做同步输入校验；不查库、不做权限判断 |
 | [service.h](../examples/website/service.h) | 声明 `service::create(db_executor, const create_input&)` |
 | [service.cpp](../examples/website/service.cpp) | 构造实体，缺少描述时写 SQL NULL，用 `db.repository<site>().insert` 写入，投影为响应 |
-| [controller.h](../examples/website/controller.h) | 模块唯一公开入口 `void routes(ruvia::routes&)` |
-| [controller.cpp](../examples/website/controller.cpp) | 匿名命名空间中的控制器及路由装配；调用服务，映射 HTTP 状态 |
+| [controller.h](../examples/website/controller.h) | `controller` 只公开静态装配函数 `routes`，处理函数 `create` 为私有成员 |
+| [controller.cpp](../examples/website/controller.cpp) | 路由装配、请求参数接收、调用服务、映射 HTTP 状态 |
 
 ```cpp
-void website::routes(ruvia::routes& r) {
+void website::controller::routes(ruvia::routes& r) {
     r.post("/websites", &controller::create,
         ruvia::header_model<request_headers>{},
         ruvia::json_body<create_input>{});
@@ -2793,6 +2794,27 @@ void website::routes(ruvia::routes& r) {
 先绑定必填请求头 `X-Request-ID`，再解析 JSON、检查结构、填默认值并执行 `validate`。失败时框架直接返回校验错误（默认 400），控制器不运行。成功时控制器借用两个强类型参数，直接 `co_await service::create(ruvia::db(c), body)`，返回 201 和仅含 `name`、`port` 的 JSON。服务借用请求模型，不可把冷任务留到请求结束后执行。
 
 唯一性由数据库主键保证，不先查询再插入。此表只有一个唯一约束，因此控制器将 `db_error_kind::unique_violation` 映射到 409，其他数据库错误继续抛出。若表有多个唯一约束，需区分冲突来源。见 [MariaDB / PostgreSQL 运行用例](../tests/db/website.cpp)。
+
+应用显式组合模块，无需创建控制器或注册服务、校验器：
+
+```cpp
+ruvia::app()
+    .routes(website::controller::routes)
+    .routes(user::controller::routes)
+    .routes(account::controller::routes);
+```
+
+```http
+POST /websites HTTP/1.1
+Host: example.com
+Content-Type: application/json
+Content-Length: 57
+X-Request-ID: req-001
+
+{"name":"Ruvia","port":8080,"description":"官方网站"}
+```
+
+成功返回 `201 Created` 和 `{"name":"Ruvia","port":8080}`。`description` 缺省时跳过长度检查，入库为 SQL NULL。缺少请求头、缺少必填字段或违反同步规则均返回 400；名称重复返回 409 和“网站名称已存在”。
 
 非路由场景，例如从本地配置构造输入：
 

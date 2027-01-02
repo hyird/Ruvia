@@ -18,7 +18,7 @@ using namespace ruvia;
 
 TEST(Ruvia, website_header_and_json_binding_validate_before_controller) {
     test_app app;
-    app.routes(website::routes);
+    app.routes(website::controller::routes);
     auto request = test_request::post("/websites");
     const auto missing = app.dispatch(request.json(R"({"name":"","port":0})"));
     ASSERT_EQ(missing.status(), http_status::bad_request);
@@ -26,19 +26,31 @@ TEST(Ruvia, website_header_and_json_binding_validate_before_controller) {
     EXPECT_EQ(missing.body().find("too_small"), std::string_view::npos);
 
     request.set_header("x-request-id", "req-1");
+    const auto incomplete = app.dispatch(request.json(R"({"name":"Ruvia"})"));
+    ASSERT_EQ(incomplete.status(), http_status::bad_request);
+    EXPECT_NE(incomplete.body().find("port"), std::string_view::npos);
+    EXPECT_NE(incomplete.body().find("required"), std::string_view::npos);
     const auto rejected = app.dispatch(request.json(R"({"name":"","port":0})"));
     ASSERT_EQ(rejected.status(), http_status::bad_request);
     EXPECT_NE(rejected.body().find("empty"), std::string_view::npos);
     EXPECT_NE(rejected.body().find("too_small"), std::string_view::npos);
+    EXPECT_NE(rejected.body().find("网站名称不能为空"), std::string_view::npos);
+    EXPECT_NE(rejected.body().find("端口必须在1至65535之间"), std::string_view::npos);
 
     website::create_input m;
     m.set<"name">("Ruvia").set<"port">(8080);
     EXPECT_TRUE(validate_model(m).ok());
+    m.set<"name">(std::string(129, 'a'));
+    const auto too_long = validate_model(m);
+    ASSERT_EQ(too_long.issues().size(), 1U);
+    EXPECT_EQ(too_long.issues().front().message(), "网站名称不能超过128个字符");
+    m.set<"name">("Ruvia");
     m.set<"description">(std::string(1025, 'x')).set<"port">(65536);
     const auto result = validate_model(m);
     ASSERT_EQ(result.issues().size(), 2U);
     EXPECT_EQ(result.issues()[0].field(), "port");
     EXPECT_EQ(result.issues()[1].field(), "description");
+    EXPECT_EQ(result.issues()[1].message(), "描述不能超过1024个字符");
     const auto invalid = app.dispatch(request.json(to_json(m)));
     EXPECT_EQ(invalid.status(), http_status::bad_request);
     for (const auto& issue : result.issues()) {
@@ -58,7 +70,7 @@ TEST(Ruvia, website_live_insert_and_primary_key_conflict) {
         ran = true;
         SCOPED_TRACE(static_cast<int>(driver));
         test_app app;
-        app.install(use_db(*config)).routes(website::routes).routes([](routes& r) {
+        app.install(use_db(*config)).routes(website::controller::routes).routes([](routes& r) {
             r.post("/setup", [](buffered_context& c) -> task<http_response> {
                 (void)co_await db(c).execute("CREATE TEMPORARY TABLE websites (name VARCHAR(128) PRIMARY KEY, port INTEGER NOT NULL, description VARCHAR(1024))");
                 co_return response::text("ready");
@@ -80,12 +92,14 @@ TEST(Ruvia, website_live_insert_and_primary_key_conflict) {
         const auto created = app.dispatch(request.json(R"({"name":"Ruvia","port":8080})"));
         ASSERT_EQ(created.status(), http_status::created) << created.body();
         EXPECT_EQ(created.body(), R"({"name":"Ruvia","port":8080})");
-        EXPECT_EQ(app.dispatch(request.json(R"({"name":"Ruvia","port":1})")).status(), http_status::conflict);
+        const auto duplicate = app.dispatch(request.json(R"({"name":"Ruvia","port":1})"));
+        EXPECT_EQ(duplicate.status(), http_status::conflict);
+        EXPECT_NE(duplicate.body().find("网站名称已存在"), std::string_view::npos);
         const auto stored = app.dispatch(test_request::get("/stored/Ruvia"));
         EXPECT_EQ(stored.body(), R"({"name":"Ruvia","port":8080,"description":null})");
-        EXPECT_EQ(app.dispatch(request.json(R"({"name":"docs","port":65535,"description":"guide"})")).status(), http_status::created);
+        EXPECT_EQ(app.dispatch(request.json(R"({"name":"docs","port":65535,"description":"官方网站"})")).status(), http_status::created);
         const auto docs = app.dispatch(test_request::get("/stored/docs"));
-        EXPECT_EQ(docs.body(), R"({"name":"docs","port":65535,"description":"guide"})");
+        EXPECT_EQ(docs.body(), R"({"name":"docs","port":65535,"description":"官方网站"})");
     }
     if (!ran) {
         GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT or RUVIA_MARIA_PREPARED_PORT";
