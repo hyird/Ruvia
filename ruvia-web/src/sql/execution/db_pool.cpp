@@ -1133,7 +1133,10 @@ template <typename driver_type>
 task<void> db_pool<driver_type>::finish_transaction(db_connection_lease& connection, const operation_options& options, db_statement_commit* commit) {
     const auto index = connection.slot();
     db_write_set unused_committed;
-    db_transaction_statement statement(connection, db_transaction_recovery::retire_lease, nullptr, unused_committed);
+    // A rejected COMMIT can still need a rollback. A rejected ROLLBACK
+    // already failed that cleanup: discard the session instead of retrying.
+    const auto recovery = commit == nullptr ? db_transaction_recovery::discard_lease : db_transaction_recovery::retire_lease;
+    db_transaction_statement statement(connection, recovery, nullptr, unused_committed);
     transaction_operation operation(*this, statement);
     std::exception_ptr failure;
     try {

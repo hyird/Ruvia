@@ -245,6 +245,36 @@ TEST(Ruvia, db_transaction_requires_active_server_state_before_callback) {
 #endif
 }
 
+TEST(Ruvia, db_rejected_rollback_discards_lease_without_resubmission) {
+    using peer_type = test::backend_startup_peer;
+    const auto check = [](peer_type& peer, db_driver driver) {
+        test::run_db_client(peer.config(driver), {}, [](db_client& client) -> task<void> {
+            const auto db = client.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+            try {
+                co_await db.in_transaction([](db_transaction& tx) -> task<void> {
+                    co_await tx.rollback();
+                });
+                ADD_FAILURE() << "Expected ROLLBACK rejection";
+            } catch (const db_error& error) {
+                EXPECT_EQ(error.code(), backend_error_code::command_failed);
+                EXPECT_EQ(error.sqlstate(), "42000");
+            }
+            const auto rows = co_await db.query("SELECT v FROM records");
+            EXPECT_TRUE(rows.size() == 1U && rows.front().at("v").as<std::string_view>() == "fresh");
+        });
+        EXPECT_EQ(peer.startups(), 2U);
+    };
+#ifdef RUVIA_ENABLE_POSTGRESQL
+    peer_type pg(peer_type::protocol::postgresql, false, peer_type::after_startup::reaccept,
+        {{.column_ = "", .command_ = "BEGIN", .status_ = 'T'}, {.status_ = 'E', .error_ = "rollback rejected", .sql_state_ = "42000"}, {.rows_ = {"fresh"}}});
+    check(pg, db_driver::postgresql);
+#endif
+#ifdef RUVIA_ENABLE_MARIADB
+    peer_type maria({{.column_ = "", .status_ = 3}, {.error_ = "rollback rejected", .code_ = 1064, .sql_state_ = "42000"}, {.rows_ = {"fresh"}}}, peer_type::after_startup::reaccept);
+    check(maria, db_driver::mariadb);
+#endif
+}
+
 TEST(Ruvia, db_retry_observes_client_shutdown_with_an_override_token) {
     using namespace std::chrono_literals;
     using peer_type = test::backend_startup_peer;

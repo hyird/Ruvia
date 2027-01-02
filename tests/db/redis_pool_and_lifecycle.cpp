@@ -801,6 +801,29 @@ TEST(Ruvia, redis_watched_transaction_joins_inflight_discard_before_classifying_
     });
 }
 
+TEST(Ruvia, redis_expired_watch_cleanup_preserves_callback_failure_and_retires_slot) {
+    using namespace ruvia;
+    using namespace std::chrono_literals;
+    two_pool_redis_peer peer({"+OK\r\n", "+OK\r\n", "+PONG\r\n"}, {"+PONG\r\n"});
+    decltype(auto) io = test::new_test_io_context();
+    worker_attachment worker(io);
+    auto config = test::redis_peer_config(peer.port());
+    config.command_timeout_ = 250ms;
+    redis_client client(worker.worker(), config);
+    test::drive_backend_client(worker, client, [](redis_client& connected) -> task<void> {
+        const auto redis = connected.executor().with_options({.timeout_ = 5s});
+        auto transaction = redis.in_watched_transaction("k", [&connected](redis_watch_session&) -> task<void> {
+            EXPECT_EQ(co_await sleep_for(connected.worker(), 250ms), sleep_status::elapsed);
+            throw std::domain_error("callback failed");
+        });
+        EXPECT_THROW((void)co_await std::move(transaction), std::domain_error);
+        co_await redis.ping();
+    });
+    peer.stop();
+    EXPECT_EQ(peer.scripts_[0].commands_, (std::vector<std::vector<std::string>>{{"WATCH", "k"}}));
+    EXPECT_EQ(peer.scripts_[1].commands_, (std::vector<std::vector<std::string>>{{"PING"}}));
+}
+
 TEST(Ruvia, redis_watch_foreign_stop_prevents_followup_writes_before_worker_dispatch) {
     using namespace ruvia;
     for (const bool queued : {false, true}) {

@@ -286,6 +286,7 @@ task<bool> redis_pool::execute_watched_transaction(
             auto& connection = lease.connection_;
 
             std::exception_ptr failure;
+            operation_deadline deadline_value;
             bool watch_active = false;
             bool connection_tainted = false;
             try {
@@ -294,7 +295,7 @@ task<bool> redis_pool::execute_watched_transaction(
                     co_await connection.connect(&operation_timeout_value, command_timeout_);
                 }
                 slots_.require_active(options.stop_token_.stop_requested());
-                const auto deadline_value = operation_timeout_value.constrained_by(command_timeout_);
+                deadline_value = operation_timeout_value.constrained_by(command_timeout_);
 
                 {
                     connection_tainted = true;
@@ -362,10 +363,10 @@ task<bool> redis_pool::execute_watched_transaction(
             }
 
             if (failure != nullptr) {
-                if (watch_active && !connection_tainted && connection.reusable_idle()) {
+                // UNWATCH belongs to this attempt, not a new command budget.
+                if (watch_active && !connection_tainted && !deadline_value.expired() && connection.reusable_idle()) {
                     try {
-                        const auto cleanup_deadline = operation_timeout_value.constrained_by(command_timeout_);
-                        co_await unwatch(connection, slots_, slot, cleanup_deadline, options.stop_token_);
+                        co_await unwatch(connection, slots_, slot, deadline_value, options.stop_token_);
                         watch_active = false;
                     } catch (const std::bad_alloc&) {
                         report_unhandled_failure("cleaning up failed Redis WATCH", std::current_exception());
