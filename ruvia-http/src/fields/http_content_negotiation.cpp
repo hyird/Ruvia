@@ -1102,7 +1102,14 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
         return false;
     }
     const auto keys = http_external_body_requirements(access, parameters.value_for("permission"), parameters.value_for("mode"), parameters.value_for("size"));
-    return keys && (keys->primary_.empty() || nonempty(parameters.value_for(keys->primary_))) && (keys->secondary_.empty() || nonempty(parameters.value_for(keys->secondary_)));
+    if (!keys || keys->primary_.empty()) {
+        return keys.has_value();
+    }
+    const auto primary = parameters.value_for(keys->primary_);
+    if (keys->primary_ == "url") {
+        return valid_http_external_url(primary, use == http_media_type_use::generated_content_type ? http_field_list_role::sender : http_field_list_role::recipient);
+    }
+    return nonempty(primary) && (keys->secondary_.empty() || nonempty(parameters.value_for(keys->secondary_)));
 }
 
 // RFC 10008 §3: the SF item contains only the media range; its

@@ -561,8 +561,7 @@ bool is_valid_uri_scheme(std::string_view value) noexcept {
         return false;
     }
     for (const auto c : value.substr(1)) {
-        const auto byte = static_cast<unsigned char>(c);
-        if (!is_uri_alpha(byte) && !is_decimal_digit(c) && byte != '+' && byte != '-' && byte != '.') {
+        if (!is_uri_scheme_tail(c)) {
             return false;
         }
     }

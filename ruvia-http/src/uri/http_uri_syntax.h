@@ -92,6 +92,10 @@ inline constexpr std::size_t ipv6_hex_capacity = 8 * 4 + 7;
 [[nodiscard]] bool is_valid_reg_name(std::string_view value) noexcept;
 
 // RFC 3986 scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
+[[nodiscard]] inline bool is_uri_scheme_tail(char c) noexcept {
+    return is_uri_alpha(static_cast<unsigned char>(c)) || is_decimal_digit(c) || c == '+' || c == '-' || c == '.';
+}
+
 [[nodiscard]] bool is_valid_uri_scheme(std::string_view value) noexcept;
 
 [[nodiscard]] constexpr bool is_http_request_scheme(std::string_view scheme) noexcept {

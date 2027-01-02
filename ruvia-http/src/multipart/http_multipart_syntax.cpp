@@ -19,6 +19,7 @@
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_multipart.h"
 #include "ruvia/url_encoding.h"
+#include "uri/http_uri_syntax.h"
 
 namespace ruvia::detail {
 
@@ -442,6 +443,55 @@ struct fragment_number final {
     });
 }
 
+// RFC 2017 §§2–3.1: whitespace separates URL words, not URI octets.
+// RFC 2231 §3 also permits long received URLs split into MIME sections.
+[[nodiscard]] bool valid_external_url(message_parameter::cursor input, http_field_list_role role) noexcept {
+    constexpr std::string_view mailto = "mailto";
+    std::size_t scheme_size = 0;
+    bool matches_mailto = true;
+    bool in_scheme = true;
+    std::size_t word = 0;
+    unsigned hex_left = 0;
+    for (auto byte = input.next(); byte != -1; byte = input.next()) {
+        const auto ch = static_cast<char>(byte);
+        if (is_http_ows_char(ch)) {
+            if (scheme_size == 0) {
+                return false;
+            }
+            word = 0;
+            continue;
+        }
+        if (++word > 40 && role == http_field_list_role::sender) {
+            return false;
+        }
+        if (in_scheme) {
+            if (ch == ':') {
+                if (scheme_size == 0 || (matches_mailto && scheme_size == mailto.size())) {
+                    return false;
+                }
+                in_scheme = false;
+                continue;
+            }
+            const auto octet = static_cast<unsigned char>(byte);
+            if (scheme_size == 0 ? !is_uri_alpha(octet) : !is_uri_scheme_tail(ch)) {
+                return false;
+            }
+            matches_mailto = matches_mailto && scheme_size < mailto.size() && http_ascii_to_lower(octet) == mailto[scheme_size];
+            ++scheme_size;
+        } else if (hex_left != 0) {
+            if (decode_hex_nibble(ch) < 0) {
+                return false;
+            }
+            --hex_left;
+        } else if (ch == '%') {
+            hex_left = 2;
+        } else if (!(uri_component_mask_table[byte] & uri_mask_reg_name) && std::string_view(":/?#[]@").find(ch) == std::string_view::npos) {
+            return false;
+        }
+    }
+    return !in_scheme && word != 0 && hex_left == 0;
+}
+
 [[nodiscard]] bool valid_message_parameters(std::string_view input, bool partial) noexcept {
     if (partial) {
         message_parameter id, number, total;
@@ -461,7 +511,13 @@ struct fragment_number final {
         return keys.has_value();
     }
     message_parameter first, second;
-    return collect_mime_parameters(input, {{keys->primary_, first}, {keys->secondary_, second}}) && first.complete() && (keys->secondary_.empty() || second.complete());
+    if (!collect_mime_parameters(input, {{keys->primary_, first}, {keys->secondary_, second}}) || !first.complete()) {
+        return false;
+    }
+    if (keys->primary_ == "url") {
+        return valid_external_url(first.begin_value(), http_field_list_role::recipient);
+    }
+    return keys->secondary_.empty() || second.complete();
 }
 
 [[nodiscard]] bool valid_parameter_media_type(message_parameter::cursor input, std::string_view key) noexcept {
@@ -571,6 +627,11 @@ std::optional<external_body_requirements> http_external_body_requirements(std::s
     const auto octets = http_parameter_section(size);
     return external_body_parameters({std::span(&access, 1)}, {std::span(&rights, permission.empty() ? 0U : 1U)},
         {std::span(&transfer, mode.empty() ? 0U : 1U)}, {std::span(&octets, size.empty() ? 0U : 1U)});
+}
+
+bool valid_http_external_url(std::string_view value, http_field_list_role role) noexcept {
+    const auto section = http_parameter_section(value);
+    return valid_external_url({std::span(&section, 1)}, role);
 }
 
 bool valid_http_calendar_parameter(std::string_view name, std::string_view value) noexcept {
