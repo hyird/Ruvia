@@ -27,6 +27,7 @@
 #include "ruvia/http_date.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_request.h"
+#include "ruvia/http_uri.h"
 #include "uri/http_uri_syntax.h"
 
 namespace ruvia::detail {
@@ -48,14 +49,6 @@ inline constexpr std::size_t max_cookie_attribute_value_bytes = 1024;
         }
     }
     return true;
-}
-
-[[nodiscard]] inline bool is_valid_cookie_domain(std::string_view value) noexcept {
-    // RFC 10025 domain-value is an RFC 1034 subdomain as relaxed by RFC 1123:
-    // ASCII LDH labels, each at most 63 octets, with a letter or digit at both
-    // ends. The root separators consume the remaining two octets of DNS's
-    // 255-octet wire limit, so an unqualified textual name is at most 253.
-    return value.empty() || is_valid_dns_domain_name(value);
 }
 
 [[nodiscard]] inline std::string_view cookie_priority_token(cookie_priority priority) noexcept {
@@ -181,7 +174,7 @@ set_cookie_plan::set_cookie_plan(borrowed_text name, borrowed_text value, const 
     if (!detail::is_valid_cookie_attribute(path_) || path_.size() > detail::max_cookie_attribute_value_bytes || http_trim_ows(path_).size() != path_.size()) {
         throw std::invalid_argument("invalid cookie attribute");
     }
-    if (!detail::is_valid_cookie_domain(domain_)) {
+    if (!domain_.empty() && !is_valid_dns_domain_name(domain_)) {
         throw std::invalid_argument("invalid cookie domain");
     }
     if (options.priority_ && priority_text_.empty()) {
@@ -395,9 +388,7 @@ namespace {
 // after that delimiter is allowed on generation (RFC 9110 §5.6.3).
 [[nodiscard]] std::string_view take_cookie_attribute(std::string_view& remaining) noexcept {
     remaining.remove_prefix(1);
-    while (!remaining.empty() && is_http_ows_char(remaining.front())) {
-        remaining.remove_prefix(1);
-    }
+    detail::skip_http_ows(remaining);
     const auto member = remaining.substr(0, remaining.find(';'));
     remaining.remove_prefix(member.size());
     return member;
@@ -420,42 +411,28 @@ enum class cookie_attribute_kind : std::uint8_t { path,
 cookie_attribute_kind classify_cookie_attribute(std::string_view name) noexcept {
     using enum cookie_attribute_kind;
     switch (name.size()) {
-        case 4U:
-            if (http_ascii_equals_ignore_case(name, "Path")) {
-                return path;
-            }
-            break;
-        case 6U:
+        case 4:
+            return http_ascii_equals_ignore_case(name, "Path") ? path : extension;
+        case 6:
             if (http_ascii_equals_ignore_case(name, "Domain")) {
                 return domain;
             }
-            if (http_ascii_equals_ignore_case(name, "Secure")) {
-                return secure;
-            }
-            break;
-        case 7U:
+            return http_ascii_equals_ignore_case(name, "Secure") ? secure : extension;
+        case 7:
             if (http_ascii_equals_ignore_case(name, "Expires")) {
                 return expires;
             }
-            if (http_ascii_equals_ignore_case(name, "Max-Age")) {
-                return max_age;
-            }
-            break;
-        case 8U:
+            return http_ascii_equals_ignore_case(name, "Max-Age") ? max_age : extension;
+        case 8:
             if (http_ascii_equals_ignore_case(name, "HttpOnly")) {
                 return http_only;
             }
-            if (http_ascii_equals_ignore_case(name, "SameSite")) {
-                return same_site;
-            }
-            break;
-        case 11U:
-            if (http_ascii_equals_ignore_case(name, "Partitioned")) {
-                return partitioned;
-            }
-            break;
+            return http_ascii_equals_ignore_case(name, "SameSite") ? same_site : extension;
+        case 11:
+            return http_ascii_equals_ignore_case(name, "Partitioned") ? partitioned : extension;
+        default:
+            return extension;
     }
-    return extension;
 }
 
 struct generated_cookie_attributes final {
@@ -485,7 +462,7 @@ struct generated_cookie_attributes final {
             return assigned && !argument.starts_with(' ');
         case cookie_attribute_kind::domain:
             attributes.domain_ = argument;
-            return !argument.empty() && detail::is_valid_cookie_domain(argument);
+            return is_valid_dns_domain_name(argument);
         case cookie_attribute_kind::expires:
             // RFC 10025 §5.1.1: even a real leap second makes the UA ignore Expires.
             return detail::valid_generated_http_date(argument) && !argument.ends_with(":60 GMT");
@@ -574,7 +551,7 @@ bool is_cookie_date_delimiter(unsigned char byte) noexcept {
 std::optional<int> consume_cookie_date_digits(std::string_view& value, std::size_t minimum_digits, std::size_t maximum_digits) noexcept {
     std::size_t digits = 0;
     int result_value = 0;
-    while (digits < value.size() && value[digits] >= '0' && value[digits] <= '9') {
+    while (digits < value.size() && detail::is_decimal_digit(value[digits])) {
         if (digits == maximum_digits) {
             return std::nullopt;
         }
@@ -595,17 +572,16 @@ struct cookie_date_time final {
 };
 
 std::optional<cookie_date_time> parse_cookie_date_time(std::string_view value) noexcept {
+    const auto next_part = [&value]() noexcept -> std::optional<int> {
+        if (!value.starts_with(':')) {
+            return std::nullopt;
+        }
+        value.remove_prefix(1);
+        return consume_cookie_date_digits(value, 1, 2);
+    };
     const auto hour = consume_cookie_date_digits(value, 1, 2);
-    if (!hour || value.empty() || value.front() != ':') {
-        return std::nullopt;
-    }
-    value.remove_prefix(1);
-    const auto minute = consume_cookie_date_digits(value, 1, 2);
-    if (!minute || value.empty() || value.front() != ':') {
-        return std::nullopt;
-    }
-    value.remove_prefix(1);
-    const auto second = consume_cookie_date_digits(value, 1, 2);
+    const auto minute = hour ? next_part() : std::nullopt;
+    const auto second = minute ? next_part() : std::nullopt;
     if (!second) {
         return std::nullopt;
     }
@@ -618,36 +594,25 @@ std::optional<std::chrono::sys_seconds> parse_cookie_date(std::string_view value
     int month = 0;
     std::optional<int> year;
 
-    std::size_t cursor_value = 0;
-    while (cursor_value < value.size() && (!time || !day || !month || !year)) {
-        while (cursor_value < value.size() && is_cookie_date_delimiter(static_cast<unsigned char>(value[cursor_value]))) {
-            ++cursor_value;
+    while (!time || !day || !month || !year) {
+        const auto begin = std::ranges::find_if_not(value, is_cookie_date_delimiter);
+        if (begin == value.end()) {
+            break;
         }
-        const auto begin = cursor_value;
-        while (cursor_value < value.size() && !is_cookie_date_delimiter(static_cast<unsigned char>(value[cursor_value]))) {
-            ++cursor_value;
-        }
-        if (begin == cursor_value) {
-            continue;
-        }
-        auto token = value.substr(begin, cursor_value - begin);
-        if (token.front() < '0' || token.front() > '9') {
+        const auto end = std::ranges::find_if(begin, value.end(), is_cookie_date_delimiter);
+        std::string_view token(begin, end);
+        value = std::string_view(end, value.end());
+        if (!detail::is_decimal_digit(token.front())) {
             if (!month) {
                 month = detail::http_month_number(token.substr(0, 3), true);
             }
             continue;
         }
-        if (!time) {
-            time = parse_cookie_date_time(token);
-            if (time) {
-                continue;
-            }
+        if (!time && (time = parse_cookie_date_time(token))) {
+            continue;
         }
-        if (!day) {
-            day = consume_cookie_date_digits(token, 1, 2);
-            if (day) {
-                continue;
-            }
+        if (!day && (day = consume_cookie_date_digits(token, 1, 2))) {
+            continue;
         }
         if (!year) {
             year = consume_cookie_date_digits(token, 2, 4);
