@@ -526,100 +526,84 @@ void request_session::regenerate() {
     state_->regenerate();
 }
 
+namespace {
+
+request_session* bound_session(const request_state& state) noexcept {
+    const auto* binding = state.try_get<detail::session_state_binding>();
+    return binding ? binding->session_ : nullptr;
+}
+
+auto& require_session(auto* found) {
+    if (!found) {
+        throw std::logic_error("session capability is not bound for this request");
+    }
+    return *found;
+}
+
+}  // namespace
+
 request_session* try_session(context& c) noexcept {
-    const auto* binding = c.state().try_get<detail::session_state_binding>();
-    return binding != nullptr ? binding->session_ : nullptr;
+    return bound_session(c.state());
 }
 
 const request_session* try_session(const context& c) noexcept {
-    const auto* binding = c.state().try_get<detail::session_state_binding>();
-    return binding != nullptr ? binding->session_ : nullptr;
+    return bound_session(c.state());
 }
 
 request_session* try_session(buffered_context& c) noexcept {
-    const auto* binding = c.state().try_get<detail::session_state_binding>();
-    return binding != nullptr ? binding->session_ : nullptr;
+    return bound_session(c.state());
 }
 
 const request_session* try_session(const buffered_context& c) noexcept {
-    const auto* binding = c.state().try_get<detail::session_state_binding>();
-    return binding != nullptr ? binding->session_ : nullptr;
+    return bound_session(c.state());
 }
 
 request_session* try_session(stream_context& c) noexcept {
-    const auto* binding = c.state().try_get<detail::session_state_binding>();
-    return binding != nullptr ? binding->session_ : nullptr;
+    return bound_session(c.state());
 }
 
 const request_session* try_session(const stream_context& c) noexcept {
-    const auto* binding = c.state().try_get<detail::session_state_binding>();
-    return binding != nullptr ? binding->session_ : nullptr;
+    return bound_session(c.state());
 }
 
 request_session* try_session(upgraded_context& c) noexcept {
-    const auto* binding = c.state().try_get<detail::session_state_binding>();
-    return binding != nullptr ? binding->session_ : nullptr;
+    return bound_session(c.state());
 }
 
 const request_session* try_session(const upgraded_context& c) noexcept {
-    const auto* binding = c.state().try_get<detail::session_state_binding>();
-    return binding != nullptr ? binding->session_ : nullptr;
+    return bound_session(c.state());
 }
 
 request_session& session(context& c) {
-    if (auto* const found = try_session(c)) {
-        return *found;
-    }
-    throw std::logic_error("session capability is not bound for this request");
+    return require_session(try_session(c));
 }
 
 const request_session& session(const context& c) {
-    if (const auto* const found = try_session(c)) {
-        return *found;
-    }
-    throw std::logic_error("session capability is not bound for this request");
+    return require_session(try_session(c));
 }
 
 request_session& session(buffered_context& c) {
-    if (auto* const found = try_session(c)) {
-        return *found;
-    }
-    throw std::logic_error("session capability is not bound for this request");
+    return require_session(try_session(c));
 }
 
 const request_session& session(const buffered_context& c) {
-    if (const auto* const found = try_session(c)) {
-        return *found;
-    }
-    throw std::logic_error("session capability is not bound for this request");
+    return require_session(try_session(c));
 }
 
 request_session& session(stream_context& c) {
-    if (auto* const found = try_session(c)) {
-        return *found;
-    }
-    throw std::logic_error("session capability is not bound for this request");
+    return require_session(try_session(c));
 }
 
 const request_session& session(const stream_context& c) {
-    if (const auto* const found = try_session(c)) {
-        return *found;
-    }
-    throw std::logic_error("session capability is not bound for this request");
+    return require_session(try_session(c));
 }
 
 request_session& session(upgraded_context& c) {
-    if (auto* const found = try_session(c)) {
-        return *found;
-    }
-    throw std::logic_error("session capability is not bound for this request");
+    return require_session(try_session(c));
 }
 
 const request_session& session(const upgraded_context& c) {
-    if (const auto* const found = try_session(c)) {
-        return *found;
-    }
-    throw std::logic_error("session capability is not bound for this request");
+    return require_session(try_session(c));
 }
 
 namespace {

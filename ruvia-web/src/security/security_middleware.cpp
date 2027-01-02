@@ -465,32 +465,31 @@ task<void> csrf_middleware::state::apply(std::shared_ptr<const state> state_ref,
     co_await next_value();
 }
 
-std::optional<std::string_view> try_csrf_token(const context& c) noexcept {
-    if (const auto* binding = c.state().try_get<csrf_token_binding>()) {
+namespace {
+
+std::optional<std::string_view> bound_csrf_token(const request_state& state) noexcept {
+    if (const auto* binding = state.try_get<csrf_token_binding>()) {
         return binding->token_;
     }
     return std::nullopt;
+}
+
+}  // namespace
+
+std::optional<std::string_view> try_csrf_token(const context& c) noexcept {
+    return bound_csrf_token(c.state());
 }
 
 std::optional<std::string_view> try_csrf_token(const buffered_context& c) noexcept {
-    if (const auto* binding = c.state().try_get<csrf_token_binding>()) {
-        return binding->token_;
-    }
-    return std::nullopt;
+    return bound_csrf_token(c.state());
 }
 
 std::optional<std::string_view> try_csrf_token(const stream_context& c) noexcept {
-    if (const auto* binding = c.state().try_get<csrf_token_binding>()) {
-        return binding->token_;
-    }
-    return std::nullopt;
+    return bound_csrf_token(c.state());
 }
 
 std::optional<std::string_view> try_csrf_token(const upgraded_context& c) noexcept {
-    if (const auto* binding = c.state().try_get<csrf_token_binding>()) {
-        return binding->token_;
-    }
-    return std::nullopt;
+    return bound_csrf_token(c.state());
 }
 
 namespace {
