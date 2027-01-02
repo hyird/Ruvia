@@ -424,6 +424,20 @@ TEST(Ruvia, redis_subscription_host_shutdown_joins_pending_read_and_preserves_ev
     });
 }
 
+TEST(Ruvia, redis_subscription_read_rechecks_stoppable_token_before_consuming_reply) {
+    run_pubsub([](ruvia::redis_client& client, pubsub_peer&) -> ruvia::task<void> {
+        std::optional<ruvia::stop_source> source(std::in_place);
+        auto sub = client.executor().with_options({.stop_token_ = source->token()}).subscription();
+        co_await sub.subscribe("silent");
+        auto read = sub.read();
+        source.reset();
+        EXPECT_THROW((void)co_await std::move(read), std::invalid_argument);
+        const auto event = co_await sub.read({.timeout_ = std::chrono::seconds(2)});
+        const auto* confirmation = event ? event->confirmation() : nullptr;
+        EXPECT_TRUE(confirmation && confirmation->name() == "silent");
+    });
+}
+
 TEST(Ruvia, redis_subscription_bound_stop_also_cancelling_read_ends_stream) {
     run_pubsub([](ruvia::redis_client& client, pubsub_peer&) -> ruvia::task<void> {
         ruvia::stop_source stop;

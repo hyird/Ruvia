@@ -438,6 +438,30 @@ TEST(Ruvia, redis_pool_reconnect_slow_blocking_connect_and_expire_at) {
     EXPECT_EQ(cmds, (std::vector<std::vector<std::string>>{{"PEXPIREAT", "session", "2000000000002"}}));
 }
 
+TEST(Ruvia, redis_cold_blocking_commands_recheck_stoppable_token) {
+    redis_peer peer(redis_peer::mode_type::slow_blocking_connect);
+    run_redis_on_pool(peer.config(), [](ruvia::redis_client& client) -> ruvia::task<void> {
+        co_await client.connect();
+        std::optional<ruvia::stop_source> source(std::in_place);
+        const auto redis = client.executor().with_options({.stop_token_ = source->token()});
+        auto pop = redis.blpop("filled", ruvia::redis_block_wait::indefinitely());
+        auto raw = redis.command("BLPOP", "filled", "0");
+        auto barrier = redis.pipeline().command("WAIT", "1", "0").exec();
+        auto cleared = redis.pipeline();
+        cleared.command("WAITAOF", "1", "1", "0");
+        cleared.clear();
+        source.reset();
+        EXPECT_THROW((void)co_await std::move(pop), std::invalid_argument);
+        EXPECT_THROW((void)co_await std::move(raw), std::invalid_argument);
+        EXPECT_THROW((void)co_await std::move(barrier), std::invalid_argument);
+        const auto replies = co_await std::move(cleared).ping().exec();
+        EXPECT_TRUE(replies.size() == 1 && replies.front().string() == "PONG");
+        const auto finite = co_await redis.blpop("filled", ruvia::redis_block_wait::for_duration(std::chrono::seconds(1)));
+        EXPECT_TRUE(finite && finite->key() == "filled");
+        co_await client.shutdown();
+    });
+}
+
 TEST(Ruvia, redis_pipeline_retires_unsolicited_input_before_next_acquire) {
     redis_client_test::scripted_redis_peer peer({"+PONG\r\n+unsolicited\r\n"});
     pool_client run(ruvia::test::redis_peer_config(peer.port()));

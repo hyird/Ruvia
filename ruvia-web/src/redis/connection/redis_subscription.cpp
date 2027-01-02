@@ -171,6 +171,11 @@ task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(redi
     if (!subscription_written_) {
         throw std::logic_error("redis subscription must finish writing a subscribe command before reading");
     }
+    // Recheck at read admission: the subscription may have outlived the
+    // source, but a per-read timeout or token still bounds this operation.
+    if (!operation.timeout_) {
+        require_bounded_redis_wait(options_, operation.stop_token_, "redis subscription read requires a stop_token or finite operation timeout");
+    }
     std::optional<operation_abort_guard> read_stop;
     try {
         read_stop.emplace(owner_.worker_, operation_options{.stop_token_ = operation.stop_token_}, function_ref<void() noexcept>::from_member<&redis_subscription_connection::cancel>(*this), "redis subscription read");

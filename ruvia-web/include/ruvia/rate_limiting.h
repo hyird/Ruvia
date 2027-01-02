@@ -171,8 +171,11 @@ public:
     [[nodiscard]] bool has_default_rule() const noexcept;
     [[nodiscard]] std::size_t capacity() const noexcept;
 
-    [[nodiscard]] rate_limit_decision decide(std::string_view key, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
-    [[nodiscard]] rate_limit_decision decide(std::string_view key, const rate_limit_rule& rule, std::uintptr_t scope = 1, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+    // Sample the default clock in decision order, not before waiting for the lock.
+    [[nodiscard]] rate_limit_decision decide(std::string_view key);
+    [[nodiscard]] rate_limit_decision decide(std::string_view key, std::chrono::steady_clock::time_point now);
+    [[nodiscard]] rate_limit_decision decide(std::string_view key, const rate_limit_rule& rule, std::uintptr_t scope = 1);
+    [[nodiscard]] rate_limit_decision decide(std::string_view key, const rate_limit_rule& rule, std::uintptr_t scope, std::chrono::steady_clock::time_point now);
 
 private:
     std::mutex mutex_;

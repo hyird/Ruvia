@@ -811,7 +811,11 @@ redis_batch<mode>& redis_batch<mode>::command(argument_list<std::string_view> ar
     if (admission == detail::redis_command_admission::pipeline_barrier) {
         detail::require_bounded_redis_wait(options_, request_stop_, "redis barrier pipeline requires a stop_token or finite operation timeout");
     }
-    return append_owned(detail::make_owned_redis_command(span), {.result_type_key_ = type_key<redis_value>()});
+    append_owned(detail::make_owned_redis_command(span), {.result_type_key_ = type_key<redis_value>()});
+    if (admission == detail::redis_command_admission::pipeline_barrier) {
+        wire_.mark_barrier();
+    }
+    return *this;
 }
 
 template <redis_batch_mode mode>

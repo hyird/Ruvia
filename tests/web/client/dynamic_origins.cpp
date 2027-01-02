@@ -730,6 +730,37 @@ TEST(Ruvia, tcp_client_exchanges_bytes_dns_tls_alpn_and_validation) {
     }
 }
 
+TEST(Ruvia, tcp_client_continuous_plain_reads_allow_worker_progress) {
+    constexpr std::size_t payload_bytes = 1024 * 1024;
+    run_with_head_peer({std::string(payload_bytes, 'x')}, [](http_client&, scripted_head_peer& peer, const worker_ref& worker) -> task<void> {
+        tcp_client client(worker, {.host_ = "127.0.0.1", .port_ = peer.port(), .tls_ = {.mode_ = client_tls_mode::disabled}, .read_timeout_ = 2s});
+        check_client(co_await client.connect());
+        check_client(co_await client.write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+        // Queue control work only after input is flowing, not while the
+        // client is still waiting for the peer to begin its write.
+        const auto first = unwrap_client(co_await client.read());
+        if (!first) {
+            throw std::runtime_error("TCP peer ended before sending data");
+        }
+        auto received = first->size();
+        auto control_ran = std::make_shared<bool>(false);
+        if (!worker.defer_completion([control_ran] {
+            *control_ran = true;
+        })) {
+            throw std::runtime_error("cannot defer TCP control completion");
+        }
+        while (received < payload_bytes) {
+            const auto chunk = unwrap_client(co_await client.read());
+            if (!chunk) {
+                throw std::runtime_error("TCP peer ended during transfer");
+            }
+            received += chunk->size();
+        }
+        EXPECT_TRUE(*control_ran);
+        co_await client.shutdown();
+    });
+}
+
 TEST(Ruvia, tcp_client_writev_owns_segments_and_respects_half_close) {
     const std::string expected = std::string("header:ab\0cd", 12) + "abcdefghijklmnopqrstuvwxyz0123456789:tail";
     tls_identity server("server.example");

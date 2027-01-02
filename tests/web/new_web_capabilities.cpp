@@ -391,7 +391,7 @@ TEST(Ruvia, KeyedSlidingWindowRateLimiterThreadSafe) {
     for (int t = 0; t < 4; ++t) {
         threads.emplace_back([&] {
             for (int i = 0; i < 4; ++i) {
-                if (limiter.decide("user:alice", now).allowed()) {
+                if (limiter.decide("user:alice").allowed()) {
                     ++allowed;
                 } else {
                     ++denied;
@@ -415,6 +415,9 @@ TEST(Ruvia, KeyedSlidingWindowRateLimiterThreadSafe) {
     EXPECT_TRUE(limiter.decide(long_key_a, allow_overflow_rule, 7, now).allowed());
     EXPECT_FALSE(limiter.decide(long_key_a, allow_overflow_rule, 7, now).allowed());
     EXPECT_TRUE(limiter.decide(long_key_b, allow_overflow_rule, 7, now).allowed());
+    EXPECT_TRUE(limiter.decide(long_key_a, allow_overflow_rule, 8).allowed());
+    EXPECT_TRUE(limiter.decide(long_key_a, allow_overflow_rule, 8).allowed());
+    EXPECT_FALSE(limiter.decide(long_key_a, allow_overflow_rule, 8).allowed());
 }
 
 TEST(Ruvia, LoggerLevelFilterCategoryAndSink) {

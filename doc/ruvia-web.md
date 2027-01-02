@@ -1479,7 +1479,7 @@ other_host.use<ruvia::cors_middleware>(
 - **拒绝**：`429`（code `too_many_requests`）经应用错误处理器应答，发送 `Cache-Control: no-store`（RFC 6585 §4），并附 `Retry-After`（估计值重新放行的最早整秒）与 `X-RateLimit-Limit` / `X-RateLimit-Remaining` / `X-RateLimit-Reset`（估计值降到零的时刻）。
 - **容量**：每 worker 预分配 `capacity_per_worker_` 个键槽。长度超过 64 字节的业务键使用每表独立随机密钥计算 HMAC-SHA256 摘要，不因键长直接触发溢出策略。每个键从哈希位置起只探测一段有界槽位；该段全被其他存活键占用时，即使表的其他部分空闲，也按 `overflow_policy_` 处理。最后一次放行所在窗口及其下一窗口结束后，计数归零，槽位可复用；被拒绝的请求不会延长占用。
 - **独立使用**：`sliding_window_rate_limiter` 与宿主级、路由级限流共用同一套滑动窗口判定，可搭配 `format_rate_limit_address_key`、`apply_rate_limit_headers` 用于 `request_stream`、`server_connection` 或自定义维度。
-- **跨 Worker 配额**：`keyed_sliding_window_rate_limiter` 可在多个 Worker 间共享同一张固定容量的计数表，按用户、租户等业务键限流。用 `rate_limit_config` 构造时可调用 `decide(key)`；只指定容量时用 `decide(key, rule, scope)` 显式传入规则。不同 `scope` 分开计数，`capacity()` 返回容量，`has_default_rule()` 判断是否有默认规则。
+- **跨 Worker 配额**：`keyed_sliding_window_rate_limiter` 可在多个 Worker 间共享同一张固定容量的计数表，按用户、租户等业务键限流。用 `rate_limit_config` 构造时可调用 `decide(key)`；只指定容量时用 `decide(key, rule, scope)` 显式传入规则。默认按取得锁的顺序读取 steady clock；显式传入 `now` 时，调用方应保证同一键和作用域的判定时刻不倒退。不同 `scope` 分开计数，`capacity()` 返回容量，`has_default_rule()` 判断是否有默认规则。
 
 ```cpp
 // 在 health_controller::routes 中：
@@ -4381,6 +4381,8 @@ co_await ruvia::redis(c).with_options({.timeout_ = std::chrono::seconds(2)}).pin
 | `subscription()` | 同上 | 同上 |
 | pipeline 中的 `WAIT` / `WAITAOF` | 继承的选项有 `timeout_` 或可停止令牌 | 同上 |
 | 有限阻塞等待 | 回复期限 = Redis 等待时长 + 1 秒宽限，自命令写出时起算；取池槽（`acquire_timeout_`）与懒建连（`connect_timeout_`）不消耗该窗口；阻塞池不继承 `command_timeout_` | — |
+
+阻塞命令、含屏障的流水线和订阅读取在冷任务启动时也检查等待边界。若等待只依赖取消令牌，须保持取消源存活到操作结束；若启动前最后一个取消源已销毁且未请求取消，等待又没有独立期限，`co_await` 抛 `std::invalid_argument`。
 
 **原始命令的拒绝规则**
 

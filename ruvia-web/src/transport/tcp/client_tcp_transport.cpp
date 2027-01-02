@@ -17,7 +17,6 @@
 
 #include <asio/append.hpp>
 #include <asio/associator.hpp>
-#include <asio/bind_immediate_executor.hpp>
 #include <asio/buffer.hpp>
 #include <asio/error.hpp>
 #include <asio/handler_continuation_hook.hpp>
@@ -785,10 +784,10 @@ task<client_transport_result> client_tcp_transport::read_bytes(std::span<char> b
 #endif
     })
         : co_await async_asio<std::size_t>([this, buffer](auto handler) mutable {
-        auto& socket = stream_->socket();
-        // await_suspend consumes an immediate completion without resuming a
-        // coroutine that has not suspended yet. TLS composed reads stay deferred.
-        socket.async_read_some(buffer, asio::bind_immediate_executor(socket.get_executor(), std::move(handler)));
+        // The synchronous fast path may have exhausted the inline budget.
+        // Even a readable socket must return through the worker queue before
+        // we replenish it, so timers and cancellation can make progress.
+        stream_->socket().async_read_some(buffer, std::move(handler));
     });
     remaining_inline_io_ = max_inline_io;
     // After a TLS failure the engine owes the peer no further records.

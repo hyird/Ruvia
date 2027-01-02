@@ -700,10 +700,18 @@ task<void> redis_pool::execute_wire(redis_request_wire wire, redis_reply_target 
     if (allow_sharing_ && !reply_timeout.has_value()) {
         return execute_shared_wire(std::move(wire), target, deadline, std::move(stop), retained_io);
     }
+    // A cold task can outlive the last source of its cancellation token.
+    // Finite blocking commands already carry their own reply budget.
+    if (!reply_timeout && !deadline.deadline() && !stop.stoppable()) {
+        throw std::invalid_argument("blocking redis command requires a stop_token or finite operation timeout");
+    }
     return execute_exclusive_wire(std::move(wire), target, deadline, reply_timeout, std::move(stop));
 }
 
 task<std::vector<redis_value>> redis_pool::execute_pipeline(redis_batch_wire commands, operation_options options, request_io_metrics* io_metrics, redis_batch_mode mode) {
+    if (commands.has_barrier()) {
+        require_bounded_redis_wait(options, {}, "redis barrier pipeline requires a stop_token or finite operation timeout");
+    }
     const auto count = commands.size();
     const operation_deadline operation_timeout_value(options.timeout_);
     if (mode == redis_batch_mode::pipeline && count == 0) {

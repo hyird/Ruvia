@@ -532,9 +532,19 @@ std::size_t keyed_sliding_window_rate_limiter::capacity() const noexcept {
     return limiter_.capacity();
 }
 
+rate_limit_decision keyed_sliding_window_rate_limiter::decide(std::string_view key) {
+    std::lock_guard lock(mutex_);
+    return limiter_.decide(key);
+}
+
 rate_limit_decision keyed_sliding_window_rate_limiter::decide(std::string_view key, std::chrono::steady_clock::time_point now) {
     std::lock_guard lock(mutex_);
     return limiter_.decide(key, now);
+}
+
+rate_limit_decision keyed_sliding_window_rate_limiter::decide(std::string_view key, const rate_limit_rule& rule, std::uintptr_t scope) {
+    std::lock_guard lock(mutex_);
+    return limiter_.decide(key, rule, scope);
 }
 
 rate_limit_decision keyed_sliding_window_rate_limiter::decide(std::string_view key, const rate_limit_rule& rule, std::uintptr_t scope, std::chrono::steady_clock::time_point now) {

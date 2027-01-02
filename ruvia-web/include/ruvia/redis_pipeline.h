@@ -166,6 +166,14 @@ public:
         prefix_.clear();
         count_ = 0;
         heap_tail_ = false;
+        has_barrier_ = false;
+    }
+
+    void mark_barrier() noexcept {
+        has_barrier_ = true;
+    }
+    [[nodiscard]] bool has_barrier() const noexcept {
+        return has_barrier_;
     }
 
     [[nodiscard]] std::size_t size() const noexcept {
@@ -177,6 +185,7 @@ private:
     std::vector<std::string> prefix_;
     std::size_t count_{0};
     bool heap_tail_{false};
+    bool has_barrier_{false};
 };
 
 struct redis_direct_container final {
