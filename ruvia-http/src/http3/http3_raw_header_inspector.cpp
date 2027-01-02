@@ -449,7 +449,14 @@ void http3_raw_header_inspector::inspect_settings(std::span<const std::byte> pay
         // must still be Boolean (RFC 9220 §3, RFC 8441 §3).
         settings_phase_ = role_ == http_connection_role::server && *number == 0x08 ? settings_phase::connect_value : settings_phase::value;
     }
-    if (ended) {
+    // RFC 9114 §§7.1, 7.2.4: a partial identifier still needs a value;
+    // after a value there must be room for a whole pair or no bytes left.
+    const auto remaining = control_scanner_.remaining_payload();
+    const auto missing = control_integer_.remaining_bytes();
+    const bool needs_value = control_integer_.partial() ? settings_phase_ == settings_phase::identifier : settings_phase_ != settings_phase::identifier;
+    if (remaining < missing || remaining - missing == (needs_value ? 0U : 1U)) {
+        record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);
+    } else if (ended) {
         settings_phase_ = settings_phase::complete;
     }
 }
@@ -507,6 +514,9 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
             // Let nghttp3 check the first frame before deferring any push ID
             // or interpreting an extension payload (RFC 9114 §6.2.1).
             if (settings_phase_ != settings_phase::complete) {
+                if (type == static_cast<std::uint64_t>(http3_frame_type::settings) && length == 1) {
+                    record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);
+                }
                 return;
             }
             const bool cancel = type == static_cast<std::uint64_t>(http3_frame_type::cancel_push);

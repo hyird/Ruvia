@@ -199,16 +199,19 @@ http1_chunk_framing_core::pull_step http1_chunk_framing_core::pull(std::string_v
     for (;;) {
         switch (phase) {
             case progress::size_line: {
-                // Every LF must end a CRLF (RFC 9112 section 7.1), so a bare LF is
-                // rejected as soon as it arrives instead of waiting for a CRLF.
+                // Neither CR nor LF can occur inside a size or extension
+                // (RFC 9112 §7.1). Only a trailing CR may await another read.
                 const auto line = available.substr(cursor, max_http_header_bytes);
                 const auto line_feed = line.find('\n', size_line_search_offset_);
                 if (line_feed == std::string_view::npos) {
-                    const auto line_bytes = line.size();
-                    if (line_bytes >= max_http_header_bytes) {
+                    const auto prefix = line.size() - static_cast<std::size_t>(line.ends_with('\r'));
+                    if (line.substr(0, prefix).find('\r', size_line_search_offset_) != std::string_view::npos) {
+                        return fail(http1_chunk_decode_error::invalid_framing);
+                    }
+                    if (prefix > max_http_header_bytes - 2) {
                         return fail(http1_chunk_decode_error::framing_limit_exceeded);
                     }
-                    size_line_search_offset_ = line_bytes;
+                    size_line_search_offset_ = prefix;
                     state_ = progress::size_line;
                     return decode_need_input{};
                 }

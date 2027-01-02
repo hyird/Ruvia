@@ -767,6 +767,8 @@ TEST(Ruvia, http3_quic_retirement_preserves_a_complete_qpack_blocked_response) {
     wire += wire_data("body");
     ASSERT_EQ(receive_http3_wire_response(peers, 0, wire, true, response).status_, ruvia::http3_transport_status::accepted);
     ASSERT_TRUE(response.headers_.empty());
+    // A transport cannot extend the final size while the response is blocked.
+    EXPECT_EQ(receive_http3_wire_response(peers, 0, wire_data("late"), false, response).status_, ruvia::http3_transport_status::invalid_state);
     // RFC 9297 §2.1: FIN closes the receive side even before QPACK unblocks.
     // A late datagram on this GET must not cause a stream error.
     constexpr std::array<std::byte, 1> datagram{};
@@ -1237,6 +1239,20 @@ TEST(Ruvia, http3_max_push_id_allows_equal_values_but_not_decreasing_credit) {
     const std::string_view bytes(wire);
     ASSERT_EQ(receive_http3_wire(peers.server_, 2, bytes.substr(0, bytes.size() - 1), false, peers.timestamp_, log).status_, ruvia::http3_transport_status::accepted);
     EXPECT_EQ(receive_http3_wire(peers.server_, 2, bytes.substr(bytes.size() - 1), false, peers.timestamp_, log).error_code_, ruvia::http3_error_code::id_error);
+}
+
+TEST(Ruvia, http3_settings_reject_impossible_varint_pairs_before_waiting_for_more_bytes) {
+    // A one-byte section, an identifier leaving no value, an oversized
+    // value, and a value that would leave a single byte for the next pair.
+    for (const auto prefix : {"\x01", "\x02\x40", "\x03\x06\x80", "\x04\x06\x40"}) {
+        auto client = ruvia::http3_connection::client();
+        http3_event_log log;
+        std::uint64_t timestamp = 1;
+        const std::string control = std::string("\0\x04", 2) + prefix;
+        const auto result = receive_http3_wire(client, 3, control, false, timestamp, log);
+        EXPECT_EQ(result.error_code_, ruvia::http3_error_code::frame_error);
+        EXPECT_FALSE(client.peer_settings());
+    }
 }
 
 TEST(Ruvia, http3_settings_reject_reserved_ids_and_invalid_connect_values_in_both_directions) {

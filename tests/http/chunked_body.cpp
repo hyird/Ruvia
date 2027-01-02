@@ -137,6 +137,10 @@ TEST(Ruvia, chunked_body_decoder_failures_bare_lf_quota_reset_and_replay) {
     EXPECT_TRUE(p.holds<decode_need_input>() && p.consumed_bytes() == 0U);
     expect_failure(frag_ext.decode("5;a=b\nhello\r\n"), http1_chunk_decode_error::invalid_framing);
 
+    http1_chunked_body_decoder frag_cr;
+    ASSERT_TRUE(frag_cr.decode("1;x=y\r").holds<decode_need_input>());
+    expect_failure(frag_cr.decode("1;x=y\rZ"), http1_chunk_decode_error::invalid_framing);
+    expect_failure(frag_cr.decode("1;x=y\r\nx\r\n"), http1_chunk_decode_error::invalid_framing);
     http1_chunked_body_decoder frag_lf;
     const auto c1 = frag_lf.decode("1\r\nx");
     ASSERT_TRUE(c1.holds<decode_output>() && c1.consumed_bytes() == 4U);
@@ -300,6 +304,13 @@ TEST(Ruvia, chunked_body_decoder_budgets_unbounded_chunks_and_exact_framing_limi
         const auto r5 = d5.decode(w5);
         EXPECT_TRUE(ex == 0 ? (r5.holds<http1_chunk_decode_complete>() && r5.get_if<http1_chunk_decode_complete>()->trailers().front().value().size() == vlen) : (r5.holds<http1_chunk_decode_failure>() && r5.get_if<http1_chunk_decode_failure>()->error() == http1_chunk_decode_error::framing_limit_exceeded));
     }
+
+    // A pending CRLF must still fit inside the line budget.
+    std::string prefix(ruvia::max_http_header_bytes - 2, '0');
+    http1_chunked_body_decoder pending;
+    ASSERT_TRUE(pending.decode(prefix).holds<decode_need_input>());
+    prefix.push_back('0');
+    expect_failure(pending.decode(prefix), http1_chunk_decode_error::framing_limit_exceeded);
 
     // Unterminated oversized line & byte cap prioritized before later bare-LF framing error.
     for (const std::string& wire : {"1;x=" + std::string(ruvia::max_http_header_bytes, 'a'), "1;x=" + std::string(ruvia::max_http_header_bytes, 'a') + "\n\r\n\r\n", "0\r\nX-Trace: " + std::string(ruvia::max_http_header_bytes, 'a') + "\n\r\n\r\n"}) {

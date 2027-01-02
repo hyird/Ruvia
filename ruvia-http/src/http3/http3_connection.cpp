@@ -362,6 +362,11 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
         do {
             detail::http3_raw_header_inspector::stream_input input;
             auto* existing = (*native_id & 3) == 0 ? impl_->find_stream(*native_id) : nullptr;
+            // QUIC delivers contiguous bytes once. A FIN fixes the final size
+            // even while QPACK still owes us the head (RFC 9000 §4.5).
+            if (existing && existing->received_fin_) {
+                return {.status_ = bytes.empty() ? http3_transport_status::accepted : http3_transport_status::invalid_state};
+            }
             const bool track_bidi = impl_->role_ == http_connection_role::server || existing != nullptr;
             const bool read_aborted = existing != nullptr && existing->message_.read_aborted();
             inspector_error = impl_->raw_header_inspector_.inspect_stream(*native_id, bytes, track_bidi, read_aborted, input);
