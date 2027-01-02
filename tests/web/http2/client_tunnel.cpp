@@ -32,6 +32,7 @@
 #include "ruvia/http_client.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_server.h"
+#include "ruvia/operation_options.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/routes.h"
 #include "ruvia/streaming.h"
@@ -330,6 +331,7 @@ TEST(Ruvia, http2_client_tunnel_and_capsule_lifecycle) {
                     const auto kept = unwrap_client(co_await stream.read());
                     auto cr = stream.read();
                     auto cw = stream.write(8, "late");
+                    auto expired_finish = stream.finish({.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::time_point{})});
                     opened.reset();
                     EXPECT_TRUE(kept && kept->text() == "kept");
                     EXPECT_THROW((void)stream.read(), std::logic_error);
@@ -343,7 +345,9 @@ TEST(Ruvia, http2_client_tunnel_and_capsule_lifecycle) {
                             co_return true;
                         }
                     };
-                    EXPECT_TRUE(co_await fails(std::move(cr)) && co_await fails(std::move(cw)));
+                    EXPECT_TRUE(co_await fails(std::move(cr)));
+                    EXPECT_TRUE(co_await fails(std::move(cw)));
+                    EXPECT_TRUE(co_await fails(std::move(expired_finish)));
                     stream.abort();
                     EXPECT_EQ(co_await get_text(origin, "/sibling"), "sibling");
                 }

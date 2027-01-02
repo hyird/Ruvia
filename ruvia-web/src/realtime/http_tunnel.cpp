@@ -61,7 +61,6 @@ public:
         }
     }
     [[nodiscard]] lane_lease claim_lane(bool output) {
-        require();
         constexpr const char* message = "capsule stream operation is already active";
         return output ? lane_.claim_write(message) : lane_.claim_read(message);
     }
@@ -292,7 +291,10 @@ public:
             state_->release();
         }
     }
-    [[nodiscard]] http_capsule_stream_state& state() const noexcept {
+    [[nodiscard]] http_capsule_stream_state& state() const {
+        // A pin keeps storage alive, not the tunnel. Check the owner when
+        // the cold operation starts, before even a cancelled or expired call.
+        state_->require();
         return *state_;
     }
 
