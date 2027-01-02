@@ -244,6 +244,18 @@ private:
             co_return tl::unexpected(error.code());
         }
     }
+    // Cached EOF and FIN bypass the transport's operation admission checks.
+    [[nodiscard]] std::error_code cached_end_error(const operation_deadline& timeout) noexcept {
+        auto reason = backend_.transport_.abort_reason();
+        if (reason == client_abort_reason::none) {
+            if (!timeout.expired()) {
+                return {};
+            }
+            reason = client_abort_reason::timeout;
+        }
+        request_stop();
+        return transport_error_code({.status_ = client_transport_status::aborted, .abort_ = reason});
+    }
     [[nodiscard]] static task<tl::expected<std::optional<std::span<const std::byte>>, std::error_code>> read_owned(std::shared_ptr<tcp_client_state> state, operation_options options) {
         state->lifecycle_->require_ready();
         // Lane admission errors are caller errors, not transport failures.
@@ -252,16 +264,9 @@ private:
         operation_deadline timeout(override_operation_options({.timeout_ = backend.read_timeout_}, options).timeout_);
         try {
             const auto cancellation = backend.cancel_on_stop(options.stop_token_);
-            if (backend.transport_.abort_reason() != client_abort_reason::none) {
-                const auto ec = transport_error_code({.status_ = client_transport_status::aborted, .abort_ = backend.transport_.abort_reason()});
-                state->request_stop();
-                co_return tl::unexpected(ec);
-            }
             if (backend.eof_) {
-                // Cached EOF bypasses the transport's deadline check.
-                if (timeout.expired()) {
-                    state->request_stop();
-                    co_return tl::unexpected(std::make_error_code(std::errc::timed_out));
+                if (const auto ec = state->cached_end_error(timeout)) {
+                    co_return tl::unexpected(ec);
                 }
                 co_return std::optional<std::span<const std::byte>>{std::nullopt};
             }
@@ -337,12 +342,15 @@ private:
         state->lifecycle_->require_ready();
         auto& backend = state->backend_;
         auto lease = acquire_lane(backend.write_active_, "TCP client write already in progress");
-        if (backend.send_ended_) {
-            co_return tl::expected<void, std::error_code>{};
-        }
         operation_deadline timeout(override_operation_options({.timeout_ = backend.write_timeout_}, options).timeout_);
         try {
             const auto cancellation = backend.cancel_on_stop(options.stop_token_);
+            if (backend.send_ended_) {
+                if (const auto ec = state->cached_end_error(timeout)) {
+                    co_return tl::unexpected(ec);
+                }
+                co_return tl::expected<void, std::error_code>{};
+            }
             const auto result = co_await backend.transport_.finish_send(timeout);
             if (!result.ok()) {
                 const auto ec = transport_error_code(result);

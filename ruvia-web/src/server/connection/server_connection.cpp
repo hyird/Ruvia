@@ -78,16 +78,19 @@ public:
     [[nodiscard]] bool send_ended() const noexcept {
         return lane_.send_ended();
     }
-    void mark_send_ended() noexcept {
-        lane_.mark_send_ended();
-    }
     [[nodiscard]] task<void> end_send(operation_options operation) {
+        auto lease = lane_.claim_write(lane_in_progress);
+        require_open();
         auto interrupt = lane_.arm_write_interrupt(operation, abort_callback(), "server connection finish");
+        if (lane_.send_ended()) {
+            co_return;
+        }
         const auto error = co_await transport_.write_bytes({}, http_stream_end::end_stream);
         interrupt.throw_if_interrupted();
         if (error) {
             fail_transport(error, "server connection finish");
         }
+        lane_.mark_send_ended();
     }
 
 private:
@@ -158,16 +161,6 @@ private:
         }
     }
 
-    [[nodiscard]] task<void> finish_output(operation_options operation) {
-        auto lease = lane_.claim_write(lane_in_progress);
-        // A cached FIN cannot mask a subsequent abort or worker shutdown.
-        require_open();
-        if (!lane_.send_ended()) {
-            co_await end_send(std::move(operation));
-            lane_.mark_send_ended();
-        }
-    }
-
     static task<std::optional<std::span<const std::byte>>> read_thunk(void* raw, operation_options operation) {
         auto& owner = *static_cast<server_connection_session*>(raw);
         owner.lane_.require_active(expired_message);
@@ -182,7 +175,7 @@ private:
     static task<void> finish_thunk(void* raw, operation_options operation) {
         auto& owner = *static_cast<server_connection_session*>(raw);
         owner.lane_.require_active(expired_message);
-        return owner.lane_.attach(owner.finish_output(std::move(operation)));
+        return owner.lane_.attach(owner.end_send(std::move(operation)));
     }
     [[nodiscard]] function_ref<void() noexcept> abort_callback() & noexcept {
         return function_ref<void() noexcept>::from_member<&server_connection_session::abort>(*this);
@@ -284,7 +277,6 @@ task<void> worker_connections::serve_connection(stream_type& stream, tcp_socket_
         // A worker stop keeps the immediate close.
         if (failure == nullptr && !session.aborted() && !stop_token_.stop_requested() && !session.send_ended()) {
             try {
-                session.mark_send_ended();
                 co_await session.end_send({});
             } catch (...) {
                 failure = std::current_exception();

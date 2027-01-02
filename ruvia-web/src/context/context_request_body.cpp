@@ -689,12 +689,12 @@ task<tl::expected<std::string_view, request_bind_error>> try_read_unscoped_reque
     } catch (const unsupported_request_content_coding& error) {
         co_return tl::unexpected(request_bind_error(http_status::unsupported_media_type, request_bind_error_code::unsupported_content_coding, "unsupported_content_coding", error.what(), {}, {}, std::string(error.accepted_codings())));
     } catch (const http_protocol_error& error) {
+        // Invalid encoded bytes arrive here. Native codec failures must reach
+        // the exception handler, not become client errors with internal text.
         const auto error_code = error.status() == http_status::content_too_large ? request_bind_error_code::payload_too_large : request_bind_error_code::invalid_format;
         co_return tl::unexpected(request_bind_error(error.status(), error_code, std::string(error.code()), std::string(error.what())));
     } catch (const inbound_buffer_limit_error& error) {
         co_return tl::unexpected(request_bind_error(http_status::service_unavailable, request_bind_error_code::buffer_limit_exceeded, "buffer_limit_exceeded", error.what()));
-    } catch (const http_content_codec_error& error) {
-        co_return tl::unexpected(request_bind_error(http_status::bad_request, request_bind_error_code::read_failed, "content_decoding_failed", error.what()));
     }
 }
 

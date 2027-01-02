@@ -118,7 +118,11 @@ document_root_files::document_root_files() :
         std::ofstream(d / "a%20b.txt") << "literal-percent";
         using namespace std::chrono;
         fs::last_write_time(public_path_, fs::file_time_type::clock::now() + (sys_days{year{2022} / 1 / 1} - floor<seconds>(system_clock::now())));
-        gzip_ = ruvia::encode_http_content(ruvia::http_content_coding::gzip, "public", {.max_encoded_bytes_ = 64}).value();
+        auto encoded = ruvia::encode_http_content(ruvia::http_content_coding::gzip, "public", {.max_encoded_bytes_ = 64});
+        if (!encoded) {
+            throw std::runtime_error("document root gzip fixture exceeded its encoding limit");
+        }
+        gzip_ = std::move(*encoded);
         std::ofstream(gzip_path_, std::ios::binary) << gzip_;
         return d;
     }()),

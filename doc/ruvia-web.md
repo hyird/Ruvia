@@ -706,7 +706,7 @@ ruvia::app()
 - `read`：下一段至多 4 KiB 输入；对端结束发送方向（TCP FIN、TLS `close_notify`，或 TCP 关闭而无 `close_notify`）后为 `std::nullopt`；视图有效到下次读开始。超出入站预算抛 `std::bad_alloc`。`operation` 超时/停止只结束本次读并抛 `std::system_error`（`timed_out`/`operation_canceled`），不丢输入，可继续读；非正超时抛 `std::invalid_argument`
 - `read_text`：同一读通道，以字符视图返回，不做字符集转换或 UTF-8 校验
 - `write`：返回前拥有 `bytes`（[`outbound_bytes`](ruvia-http.md#api-outbound-bytes-h)；精确 `std::string` / `std::vector<std::byte>` 右值移动不复制），等待时发送。`operation` 超时/停止中止连接（部分写无法撤回）并抛 `std::system_error`；操作开始前已停止则不发送；`write_timeout_` 仍生效
-- `finish`：结束发送方向（TCP 关闭发送侧，TLS 发 `close_notify`），仍可读到对端结束；之后写抛 `std::logic_error`，重复 finish 无操作；超时/停止语义同 `write`
+- `finish`：结束发送方向（TCP 关闭发送侧，TLS 发 `close_notify`），仍可读到对端结束；之后写抛 `std::logic_error`。重复调用不再发送关闭信号，但仍检查本次操作的取消令牌和截止时间。
 - `abort`：立即关闭，使运行中的操作失败
 - 连接因空闲超时或停机关闭后，空写也不能成功。传输失败后，即使处理器捕获异常并正常返回，宿主也不会再隐式调用 `finish()`。
 
@@ -2681,7 +2681,7 @@ if (!result) {
 - `write`：返回冷任务前拥有输入（精确 `std::string` / `std::vector<std::byte>` 右值不复制），全部写完后完成；失败可能已发出前缀并总会退役流
 - `write`：借用切片在返回冷任务前逐段复制，再按序写出；无需调用方维持输入寿命
 - `writev`：Scatter/gather 发送：移入拥有型分段或 `shared_bytes` 切片，不将正文拼成连续缓冲。忽略空段，整批占用一次写通道、共用一个期限。明文 TCP 与 Linux kTLS 发送可分批聚集写，用户态 TLS 按记录加密；不保证单次系统调用或失败原子性
-- `finish`：结束发送方向（TCP FIN 或 TLS 出站 `close_notify`），同时保持 `read()` 可继续读取直至对端 EOF；完成后幂等，后续 `write()` / `writev()` 抛 `std::logic_error`
+- `finish`：结束发送方向（TCP FIN 或 TLS 出站 `close_notify`），仍可 `read()` 直至对端 EOF；后续 `write()` / `writev()` 抛 `std::logic_error`。重复调用不再发送关闭信号，但仍检查本次操作的取消令牌和截止时间。
 - `request_stop`：立即拆除整条连接（不是发送半关闭）；TLS 先尽力有界发送 `close_notify`
 - `shutdown`：中止并等待操作与套接字退役；不是 TLS 优雅关闭或半关闭；须在 `worker()` 上运行
 

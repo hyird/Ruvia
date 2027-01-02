@@ -138,12 +138,14 @@ static_assert(!header_binder<case_sensitive_names> && !header_reader<case_sensit
 static_assert(!header_binder<case_sensitive_alias> && !header_reader<case_sensitive_alias>);
 
 TEST(Ruvia, model_header_name_collisions_do_not_restrict_exact_sources) {
-    const auto body = ruvia::parse_json<case_sensitive_names>(R"({"id":1,"ID":2})").value();
-    EXPECT_EQ(body.get<"id">(), 1);
-    EXPECT_EQ(body.get<"ID">(), 2);
-    const auto form = ruvia::parse_form<case_sensitive_alias>("ID=2&id=1").value();
-    EXPECT_EQ(form.get<"id">(), 1);
-    EXPECT_EQ(form.get<"other">(), 2);
+    const auto body = ruvia::parse_json<case_sensitive_names>(R"({"id":1,"ID":2})");
+    ASSERT_TRUE(body) << body.error().message();
+    EXPECT_EQ(body->get<"id">(), 1);
+    EXPECT_EQ(body->get<"ID">(), 2);
+    const auto form = ruvia::parse_form<case_sensitive_alias>("ID=2&id=1");
+    ASSERT_TRUE(form) << form.error().message();
+    EXPECT_EQ(form->get<"id">(), 1);
+    EXPECT_EQ(form->get<"other">(), 2);
 }
 
 template <typename cb, typename... mods>
@@ -521,7 +523,7 @@ TEST(Ruvia, request_input_never_retries_failed_bodies_as_query) {
         expect_err(app.dispatch(test_request::post(target).body("raw")), status::unsupported_media_type, "unsupported_media_type");
         expect_err(app.dispatch(test_request::post(target).body("{}", "application/json; charset=latin1")), status::unsupported_media_type, "unsupported_media_type");
         expect_err(app.dispatch(test_request::post(target).set_header("Content-Encoding", "unknown")), status::unsupported_media_type, "unsupported_content_coding");
-        EXPECT_EQ(app.dispatch(test_request::post(target).set_header("Content-Encoding", "gzip").json("broken")).status(), status::bad_request);
+        expect_err(app.dispatch(test_request::post(target).set_header("Content-Encoding", "gzip").json("broken")), status::bad_request, "invalid_content_coding");
         EXPECT_EQ(app.dispatch(test_request::post(target).set_header("Content-Encoding", "gzip").json(*compressed)).status(), status::content_too_large);
 
         // Bracket syntax and parser quota failures are not field validation errors.

@@ -805,6 +805,24 @@ TEST(Ruvia, tcp_client_writev_owns_segments_and_respects_half_close) {
     }
 }
 
+TEST(Ruvia, tcp_client_repeated_finish_observes_cancellation_and_deadline) {
+    for (const bool cancel : {false, true}) {
+        byte_peer peer;
+        run_on_pool([cancel, config = peer.config()](worker_ref loop) -> task<void> {
+            tcp_client client(loop, config);
+            check_client(co_await client.connect());
+            check_client(co_await client.finish());
+            check_client(co_await client.finish());
+            stop_source stop;
+            auto pending = client.finish(cancel ? operation_options{.stop_token_ = stop.token()} : operation_options{.timeout_ = operation_timeout(operation_timeout::clock_type::time_point{})});
+            stop.request_stop();
+            EXPECT_EQ(co_await system_error_code(std::move(pending)), std::make_error_code(cancel ? std::errc::operation_canceled : std::errc::timed_out));
+            EXPECT_THROW((void)client.read(), std::logic_error);
+            co_await client.shutdown();
+        });
+    }
+}
+
 TEST(Ruvia, tcp_client_writev_honors_cancellation_and_backpressure_timeout) {
     for (const bool cancel : {false, true}) {
         byte_peer peer;

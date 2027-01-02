@@ -1277,16 +1277,16 @@ TEST(Ruvia, request_stream_services_run_blocking_binds_request_operation_scope) 
     };
     asio::io_context io;
     ruvia::test::tcp_port_reservation port(io);
-    std::unique_ptr<ruvia::task<ruvia::blocking_result<int>>> escaped;
-    int ran_val = 0;
+    using pending_operation = std::optional<ruvia::task<ruvia::blocking_result<int>>>;
+    pending_operation escaped;
     std::unique_ptr<ruvia::http_server> srv;
-    run([](ruvia::worker_ref l, std::unique_ptr<ruvia::http_server>& s, std::uint16_t p, int* rv, std::unique_ptr<ruvia::task<ruvia::blocking_result<int>>>* out) -> ruvia::task<void> {
-        s = std::make_unique<ruvia::http_server>(l, ruvia::http_server_callbacks{.request_stream_ = [rv, out](ruvia::request_stream& st) -> ruvia::task<void> {
-            const auto executed = co_await st.run_blocking([] {
+    run([](ruvia::worker_ref l, std::unique_ptr<ruvia::http_server>& s, std::uint16_t p, pending_operation& out) -> ruvia::task<void> {
+        s = std::make_unique<ruvia::http_server>(l, ruvia::http_server_callbacks{.request_stream_ = [&out](ruvia::request_stream& st) -> ruvia::task<void> {
+            auto executed = co_await st.run_blocking([] {
                 return 7;
             });
-            *rv = executed.value();
-            *out = std::make_unique<ruvia::task<ruvia::blocking_result<int>>>(st.run_blocking([] {
+            EXPECT_EQ(std::move(executed).take_value(), 7);
+            out.emplace(st.run_blocking([] {
                 return 9;
             }));
             if (auto w = co_await st.response().stream_text().commit()) {
@@ -1296,11 +1296,11 @@ TEST(Ruvia, request_stream_services_run_blocking_binds_request_operation_scope) 
         }});
         s->append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = p, .dispatch_ = ruvia::http_dispatch::request_stream}});
         co_await s->start();
-    }(loop, srv, port.endpoint().port(), &ran_val, &escaped));
+    }(loop, srv, port.endpoint().port(), escaped));
     const auto reply = read_until_close(port.endpoint(), "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    ASSERT_TRUE(reply && reply->starts_with("HTTP/1.1 200") && ran_val == 7 && escaped != nullptr);
-    EXPECT_TRUE(run(co_throws<std::logic_error>(std::move(*escaped))));
-    run([](std::unique_ptr<ruvia::http_server>& s, std::unique_ptr<ruvia::task<ruvia::blocking_result<int>>>& op) -> ruvia::task<void> {
+    EXPECT_TRUE(reply && reply->starts_with("HTTP/1.1 200"));
+    run([](std::unique_ptr<ruvia::http_server>& s, pending_operation& op) -> ruvia::task<void> {
+        EXPECT_TRUE(op && co_await co_throws<std::logic_error>(std::move(*op)));
         co_await s->shutdown();
         op.reset();
         s.reset();

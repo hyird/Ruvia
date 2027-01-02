@@ -1,5 +1,6 @@
 #include "ruvia/server_connection.h"
 
+#include <chrono>
 #include <semaphore>
 
 #include <openssl/bio.h>
@@ -489,6 +490,9 @@ TEST(Ruvia, raw_connection_operation_options_bound_each_wait) {
                 res->prestopped_ += co_await fails_with_errc(c.write(bytes_of("must-not-be-sent"), {.stop_token_ = stop.token()}), std::errc::operation_canceled);
                 res->prestopped_ += co_await fails_with_errc(c.finish({.stop_token_ = stop.token()}), std::errc::operation_canceled);
                 co_await c.write(bytes_of("3"));
+                co_await c.finish();
+                EXPECT_TRUE(co_await fails_with_errc(c.finish({.stop_token_ = stop.token()}), std::errc::operation_canceled));
+                EXPECT_TRUE(co_await fails_with_errc(c.finish({.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::time_point{})}), std::errc::timed_out));
                 co_await c.finish();
                 ++res->handled_;
                 co_return;
