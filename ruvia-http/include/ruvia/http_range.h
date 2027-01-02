@@ -56,7 +56,7 @@ public:
 
     http_byte_range_set() noexcept = default;
     http_byte_range_set(const http_byte_range_set&) = default;
-    http_byte_range_set& operator=(const http_byte_range_set&) = default;
+    http_byte_range_set& operator=(const http_byte_range_set& other);
     // Moving leaves the source ignored and empty. Self-move is a no-op.
     http_byte_range_set(http_byte_range_set&& other) noexcept;
     http_byte_range_set& operator=(http_byte_range_set&& other) noexcept;

@@ -2569,7 +2569,7 @@ RFC 9111 / RFC 9213 缓存相关字段的解析与改写原语：`Cache-Control`
 
 | 符号 | 语义 |
 | --- | --- |
-| `http_vary_spec` | 多行 `Vary` 的规范化规格（RFC 9111 §4.1）：字段名转为 ASCII 小写、去重，并按固定 ASCII 顺序排序 |
+| `http_vary_spec` | 多行 `Vary` 的规范化规格（RFC 9111 §4.1）：字段名转为 ASCII 小写、去重，并按固定 ASCII 顺序排序。复制赋值分配失败时保留目标原有的完整规格 |
 | `update(field_value)` | 吸收一行 `Vary` 值；忽略空成员，按 ASCII 大小写不敏感查重，仅新增名称才小写化并拥有存储。遇到 `*`、非法字段名或分配失败时清空名单并进入通配状态，直到 `reset()` 或移出名单。分配失败仍向调用方抛出异常；重试时须重新提供全部 `Vary` 行 |
 | `update_headers(headers)` | 对块中每个 `Vary` 行调用 `update` |
 | `is_wildcard()` | 是否因 `*` 或无法确定完整的选择字段而禁止未经再验证的缓存复用；不会改写线上字段 |
@@ -2739,7 +2739,7 @@ RFC 9111 / RFC 9213 缓存相关字段的解析与改写原语：`Cache-Control`
 | `coalesce` | 重叠或相邻的区间合并进其中最早出现的那个位置，其余区间保持请求顺序（结果不保证升序） |
 | `strict_ascending_disjoint` | 保留每个请求区间（不合并）；任一区间的起点小于前一区间的末尾之后一字节（即回退或交叠；紧邻相接允许）时忽略整个 `Range` 字段 |
 
-`http_byte_range_set`：有界结果。至多 16 个区间使用内联存储，不分配；`max_ranges_` 配置更大时溢出到堆。可拷贝与 `noexcept` 移动；移动构造与移动赋值使被移动源对象重置为空且忽略态（`ignored() == true`、`size() == 0`），自移动安全无操作。
+`http_byte_range_set`：有界结果。至多 16 个区间使用内联存储，不分配；`max_ranges_` 配置更大时溢出到堆。复制赋值分配失败时保留目标原有区间。移动构造与移动赋值均为 `noexcept`，使被移动源对象重置为空且忽略态（`ignored() == true`、`size() == 0`），自移动安全无操作。
 
 | 成员 | 语义 |
 | --- | --- |
@@ -2975,6 +2975,7 @@ if (const auto cookie = ruvia::parse_set_cookie(value)) {
 | --- | --- |
 | 构造函数 | 固定源站的方案与主机；IPv6 主机按地址值比较。匹配绝对目标和 Cookie 域时，URI 主机中的非保留字符与其百分号编码等价（[RFC 3986 §2.3](https://www.rfc-editor.org/rfc/rfc3986.html#section-2.3)），不解码 `Domain` 属性或路径。方案不是 `http` / `https`、主机非法、或 `options.max_cookies_ == 0` / `options.max_cookie_bytes_ == 0` 时抛出 `std::invalid_argument`。`http_origin_view` 重载取其 `scheme()` 与 `host()` |
 | `set_cookie(name, value)` | 追加或同名覆盖一个应用配置的 Cookie：固定路径 `"/"`、空域（host-only）、非 `Secure`、永不过期。校验条件为 `is_valid_http_header_name(name) && is_valid_cookie_value(value)`（不受 `parse_set_cookie` 单条 4096 字节上限约束），每条计入 `max_cookie_bytes_` 的精确存储字节数为 **`name.size() + value.size() + 1`**（含固定 `path_ = "/"`，覆盖已有同名配置项时先扣减旧条目的字节与计数）；名称/值非法，或仅配置 Cookie 自身即超出 `max_cookies_`（默认 256）/ `max_cookie_bytes_`（默认 32768）时抛出 `std::invalid_argument` 且容器保持原状（对比 `apply_set_cookie` 超限时返回 `false` 不修改容器）；若配置项与已有接收项合计超出配额，则优先淘汰最久未访问的接收 Cookie 直至满足预算。配置 Cookie 不会被接收的同名 Cookie 替换，且总会发送（与 `include_received` 无关） |
+| 复制赋值 | 同时替换源站、Cookie、过期时间和配额；分配失败时目标容器保持原状 |
 | `apply_set_cookie(target, value, now)` | 吸收一个 `Set-Cookie` 值。先淘汰已过期条目；再以 `parse_set_cookie()` 解析；以下情形拒绝并返回 `false`：解析失败、非 `https` 源站收到 `Secure`、`Domain` 与主机不域匹配、`SameSite=None` 或 `Partitioned` 缺少 `Secure`、名称前缀约束不满足、新增或替换后超出容量。返回 `true` 表示已存储、已替换或已按删除处理 |
 | `apply_response_cookies(target, headers, now)` | 对首部块中每个 `Set-Cookie` 行（大小写不敏感）执行与 `apply_set_cookie` 相同的处理，被拒绝的行静默忽略；即使没有 `Set-Cookie` 也清除已过期的 Cookie |
 | `format_cookie_header(target, include_received, now)` | 生成出站 `Cookie` 字段值（以 `"; "` 连接，无名项仅写值）；没有匹配时返回空字符串 |
@@ -4336,7 +4337,7 @@ HTTP/2 帧层词汇：连接前言、帧头常量与编解码、帧类型/错误
 - `available_request_streams(local_limit)`：当前可打开的客户端请求流数，不预留。除 `local_limit` 和对端 SETTINGS 外，也受剩余客户端流号和本地流槽位约束；流虽已关闭但额度仍未归还时，仍占用槽位。服务端、不可用或正在排空的客户端连接返回 0（RFC 9113 §6.8）。
 - `submit_request_head(request)`：打开请求流，由 HTTP/2 分配并返回流号。`request.kind()`（见 [`"ruvia/http_request_head_view.h"`](#api-http-request-head-view-h)）选择请求形态（RFC 9113 §8.3、§8.5，RFC 8441）：常规请求需要 `scheme_` 与 `target_`（`authority_` 可缺省）；CONNECT 只需 `authority_`；Extended CONNECT 需要 `protocol_`、`scheme_`、`authority_`、`target_`；`content_` 与 `expectation_` 只属于常规请求。字段在返回前编码并复制，调用方可随即释放输入。成功的提交租给所有者直到其终结事件或 `submit_reset()`。失败分支从不是 `accepted`：服务端为 `invalid_state`；连接不再接纳新请求为 `closed`；无空位为 `peer_stream_limit_reached` / `local_stream_capacity_reached`；对端 SETTINGS 未启用 Extended CONNECT 为 `peer_capability_unavailable`；HTTP/2 无法承载的首部为 `invalid_message`。
   - HTTP/2 和 HTTP/3 收发常规请求时，非空路径须以 `/` 开头，可跟查询；无 authority 的 URI 路径不得以 `//` 开头。非 HTTP(S) URI 还允许 `:path` 为空或仅含 `?查询`；HTTP(S) 不允许空路径。`OPTIONS *` 单独处理（RFC 3986 §3.3、RFC 9113 §8.3.1、RFC 9114 §4.3.1 [勘误 7014](https://www.rfc-editor.org/errata/eid7014)）。
-  - 普通 `ws` / `wss` URI 与 HTTP(S) 一样要求非空主机，禁止用户信息。FTP 也要求非空主机，带用户信息的 `:authority` 不会被合成为 `Host`。HTTP/2 直接生成普通 URI 请求时，即使方案允许省略 authority，也不得只用非空 `Host` 传达 authority，须使用 `:authority`；`OPTIONS *` 不属于此情形（RFC 9113 §8.3.1）。没有 `:authority` 也没有 `Host` 时，若目标允许缺少 authority，写入空 `Host` 并计入字段节上限（RFC 9110 §7.2）；HTTP/3 无 authority 的目标不补此字段。
+  - 普通 `ws` / `wss` URI 与 HTTP(S) 一样要求非空主机，禁止用户信息。FTP 也要求非空主机，带用户信息的 `:authority` 不会被合成为 `Host`。HTTP/2 直接生成或转发普通 URI 请求时，即使方案允许省略 authority，也不得只用非空 `Host` 传达 authority；转发时须根据原请求控制数据填写 `:authority`，不能从 `Host` 猜测。`OPTIONS *` 不属于此情形（RFC 9113 §8.3.1）。没有 `:authority` 也没有 `Host` 时，若目标允许缺少 authority，写入空 `Host` 并计入字段节上限（RFC 9110 §7.2）；HTTP/3 无 authority 的目标不补此字段。
 - `submit_websocket_request_head(negotiation, scheme, authority, target, headers, source)`：RFC 8441 `:protocol websocket` 的 Extended CONNECT。`Sec-WebSocket-*` 请求字段由 `negotiation` 生成，应用首部 `headers` 不得另行提供。返回值规则同 `submit_request_head()`。最终响应头用 `validate_extended_connect_websocket_client_response()`（[`"ruvia/websocket_client_handshake.h"`](#api-websocket-client-handshake-h)）校验。
 - `finish_request(stream_id, trailers)`：仅客户端角色可用（服务端调用抛 `std::logic_error`），所有源字节都已被消费后调用；`trailers` 采用单次同步消费参数容器 [`argument_list<http_header_view>`](#api-borrowed-text-h)（接受 `{...}` 与临时容器），Trailer 字段在返回前编码。无 Trailer 时以空 DATA 帧承载 END_STREAM，窗口规则同 `submit_data()`，窗口不足返回 `backpressured` 且不改变状态。内容短于声明的 `Content-Length`，或 Trailer 字段非法、不允许出现在请求 Trailer（RFC 9110 §6.5.1）或超出首部列表上限时返回 `invalid_message`，不改变状态；CONNECT 隧道流或请求内容未打开的流抛 `std::logic_error`（结束隧道请用 `finish_stream()`）。
 - `release_request_content(stream_id)`：在未收到 `100 (Continue)` 时放行以 `Expect: 100-continue` 暂扣的请求内容，返回 `http_request_content_release_status`（见 [`"ruvia/http_request_expectation.h"`](#api-http-request-expectation-h)）。流式客户端请求中，响应 END_STREAM 只关闭接收半边；即使已收到 `message_end`，也必须结束或显式复位请求发送半边。

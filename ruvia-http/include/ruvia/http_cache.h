@@ -267,6 +267,10 @@ void rewrite_http_response_cache_max_age(editable_http_headers response_headers,
 class http_vary_spec final {
 public:
     http_vary_spec() noexcept = default;
+    http_vary_spec(const http_vary_spec&) = default;
+    http_vary_spec(http_vary_spec&&) = default;
+    http_vary_spec& operator=(const http_vary_spec& other);
+    http_vary_spec& operator=(http_vary_spec&&) noexcept = default;
 
     void update(std::string_view field_value);
     void update_headers(const http_header_range_view& headers);

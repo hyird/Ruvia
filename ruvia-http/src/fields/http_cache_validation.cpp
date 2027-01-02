@@ -565,6 +565,14 @@ private:
 
 }  // namespace
 
+http_vary_spec& http_vary_spec::operator=(const http_vary_spec& other) {
+    // In-place vector assignment can leave a mixture of two selector sets.
+    if (this != &other) {
+        *this = http_vary_spec(other);
+    }
+    return *this;
+}
+
 void http_vary_spec::update(std::string_view field_value) {
     if (wildcard_) {
         return;

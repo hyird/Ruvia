@@ -43,6 +43,11 @@ public:
         normalize_host();
     }
 
+    http_cookie_jar(const http_cookie_jar&) = default;
+    http_cookie_jar(http_cookie_jar&&) = default;
+    http_cookie_jar& operator=(const http_cookie_jar& other);
+    http_cookie_jar& operator=(http_cookie_jar&&) noexcept = default;
+
     void set_cookie(std::string_view name, std::string_view value);
     template <std::same_as<std::string> name_type>
     void set_cookie(name_type&& name, std::string_view value) {

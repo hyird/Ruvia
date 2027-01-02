@@ -411,6 +411,21 @@ TEST(Ruvia, aliased_chunk_cookie_and_uri_encoders_preserve_input_on_bad_alloc) {
     }
 }
 
+TEST(Ruvia, vary_assignment_preserves_all_selectors_on_allocation_failure) {
+    auto vary = parse_http_vary("Origin, User-Agent");
+    const auto replacement = parse_http_vary("Accept, X-Long-Representation-Selector");
+    const std::array first{http_header_view{"Origin", "https://first.test"}};
+    const std::array second{http_header_view{"Origin", "https://second.test"}};
+    retry_each_bad_alloc([&] {
+        vary = replacement;
+    }, [&] {
+        EXPECT_FALSE(http_vary_requests_match(vary, first, second));
+        EXPECT_EQ(format_http_vary_cache_key(vary, first), "origin:1:https://first.test\nuser-agent:0\n");
+    });
+    EXPECT_TRUE(http_vary_requests_match(vary, first, second));
+    EXPECT_EQ(format_http_vary_cache_key(vary, first), "accept:0\nx-long-representation-selector:0\n");
+}
+
 TEST(Ruvia, incomplete_vary_cannot_select_a_cached_response_after_allocation_failure) {
     const std::array fields{http_header_view{"Vary", "Origin"}, http_header_view{"Vary", "Accept, X-Long-Representation-Selector"}};
     const std::array request{http_header_view{"Origin", "https://example.org"}};
@@ -619,6 +634,18 @@ TEST(Ruvia, response_header_transfer_and_growth_failure_allow_retry) {
     }
 }
 
+TEST(Ruvia, range_assignment_preserves_inline_intervals_on_failed_spill) {
+    auto selected = resolve_http_byte_range_set("bytes=7-9", 40);
+    const auto many = resolve_http_byte_range_set("bytes=0-0,2-2,4-4,6-6,8-8,10-10,12-12,14-14,16-16,18-18,20-20,22-22,24-24,26-26,28-28,30-30,32-32", 40, {.max_ranges_ = 17});
+    ASSERT_BAD_ALLOC(0, selected = many);
+    ASSERT_EQ(selected.size(), 1U);
+    EXPECT_EQ(selected[0].offset(), 7U);
+    EXPECT_EQ(selected[0].length(), 3U);
+    selected = many;
+    ASSERT_EQ(selected.size(), 17U);
+    EXPECT_EQ(selected[16].offset(), 32U);
+}
+
 TEST(Ruvia, range_slicer_write_and_copy_assignment_recover_from_allocation_failure) {
     const auto ranges = resolve_http_byte_range_set("bytes=0-1,4-5", 6);
     http_byte_range_slicer slicer(ranges, 6, "text/plain", "parts");
@@ -641,6 +668,29 @@ TEST(Ruvia, range_slicer_write_and_copy_assignment_recover_from_allocation_failu
     EXPECT_BAD_ALLOC(0, dest = src);
     dest.write("cd", slice_out);
     EXPECT_TRUE(slice_out == "bc" && dest.complete());
+}
+
+TEST(Ruvia, cookie_jar_assignment_keeps_cookies_bound_to_their_origin_on_allocation_failure) {
+    const auto now = std::chrono::system_clock::time_point{};
+    http_cookie_jar jar(http_scheme::https, "old.test", {.max_cookies_ = 1});
+    ASSERT_TRUE(jar.apply_set_cookie("/", "old=1; Secure; Max-Age=1", now));
+    const auto bytes = jar.storage_bytes();
+
+    http_cookie_jar source(http_scheme::http, "new.test");
+    const auto field = "new=" + std::string(256, 'x');
+    ASSERT_TRUE(source.apply_set_cookie("/", field, now));
+    retry_each_bad_alloc([&] {
+        jar = source;
+    }, [&] {
+        EXPECT_EQ(jar.format_cookie_header("https://old.test/", true, now), "old=1");
+        EXPECT_TRUE(jar.format_cookie_header("http://new.test/", true, now).empty());
+        EXPECT_EQ(jar.storage_bytes(), bytes);
+        EXPECT_FALSE(jar.apply_set_cookie("/", "extra=2", now));
+    });
+    EXPECT_TRUE(jar.format_cookie_header("https://old.test/", true, now).empty());
+    EXPECT_EQ(jar.format_cookie_header("http://new.test/", true, now + std::chrono::seconds{1}), field);
+    EXPECT_EQ(jar.storage_bytes(), source.storage_bytes());
+    EXPECT_TRUE(jar.apply_set_cookie("/", "extra=2", now));
 }
 
 TEST(Ruvia, sse_multipart_and_cookie_jar_recover_from_allocation_failure) {

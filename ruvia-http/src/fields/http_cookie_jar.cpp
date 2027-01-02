@@ -103,6 +103,14 @@ http_cookie_jar::http_cookie_jar(http_scheme scheme, std::string_view host, http
     normalize_host();
 }
 
+http_cookie_jar& http_cookie_jar::operator=(const http_cookie_jar& other) {
+    // Publish the origin, cookies and accounting together, even on allocation failure.
+    if (this != &other) {
+        *this = http_cookie_jar(other);
+    }
+    return *this;
+}
+
 void http_cookie_jar::normalize_host() {
     if (max_cookies_ == 0 || max_cookie_bytes_ == 0) {
         throw std::invalid_argument("HTTP cookie jar budgets must be positive");

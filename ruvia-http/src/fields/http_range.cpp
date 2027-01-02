@@ -303,6 +303,24 @@ struct byte_range_bounds final {
 
 }  // namespace
 
+http_byte_range_set& http_byte_range_set::operator=(const http_byte_range_set& other) {
+    if (this != &other) {
+        // Commit only the active storage. A failed spill must not overwrite
+        // the destination's inline ranges while leaving its old count live.
+        if (other.overflow_.empty()) {
+            overflow_.clear();
+            std::copy_n(other.ranges_.begin(), other.count_, ranges_.begin());
+        } else if (other.count_ > overflow_.capacity()) {
+            overflow_ = std::vector<range>(other.overflow_);
+        } else {
+            overflow_ = other.overflow_;
+        }
+        count_ = other.count_;
+        ignored_ = other.ignored_;
+    }
+    return *this;
+}
+
 http_byte_range_set::http_byte_range_set(http_byte_range_set&& other) noexcept {
     *this = std::move(other);
 }

@@ -223,10 +223,10 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
             return false;
         }
         if (kind == http_field_kind::host) {
-            // RFC 9113 §8.3.1: even for schemes with optional authority,
-            // a direct request cannot convey it solely in Host. OPTIONS *
-            // has a method-specific target with no authority component.
-            if (version_ == http_protocol_version::http2 && source == http_request_field_source::generated && !authority_ && !value.empty() && request_.target_ != "*") {
+            // RFC 9113 §8.3.1: direct and forwarded requests convey authority
+            // in :authority. Never infer it from a retained Host field.
+            // OPTIONS * has a method-specific target without an authority.
+            if (version_ == http_protocol_version::http2 && !authority_ && !value.empty() && request_.target_ != "*") {
                 return false;
             }
             if (!valid_binary_host(version_, scheme, authority_, value)) {

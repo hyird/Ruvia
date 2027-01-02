@@ -872,17 +872,20 @@ TEST(Ruvia, http2_ftp_requires_a_host_but_preserves_userinfo_outside_host_fields
     EXPECT_EQ(ruvia::test::drain_output(peers.server_), rst_stream_frame(3, ruvia::http2_error_code::protocol_error));
 }
 
-TEST(Ruvia, http2_generated_optional_authority_cannot_be_conveyed_by_host_alone) {
+TEST(Ruvia, http2_optional_authority_cannot_be_conveyed_by_host_alone) {
     http2_pair peers;
     constexpr std::array fields{ruvia::http_header_view{"host", "example.test"}};
-    const auto missing = peers.client_.submit_request_head({.scheme_ = "custom", .target_ = "/item", .headers_ = fields});
-    ASSERT_FALSE(missing);
-    EXPECT_EQ(missing.error(), ruvia::http_submit_status::invalid_message);
+    for (const auto source : {ruvia::http_request_field_source::generated, ruvia::http_request_field_source::forwarded}) {
+        ruvia::http_request_head_view request{.scheme_ = "custom", .target_ = "/item", .headers_ = fields, .field_source_ = source};
+        EXPECT_TRUE(rejected_with(peers.client_.submit_request_head(request), ruvia::http_submit_status::invalid_message));
 
-    (void)peers.send_request({.scheme_ = "custom", .authority_ = "example.test", .target_ = "/item", .headers_ = fields});
-    const auto head = take_request_head(peers.server_);
-    ASSERT_TRUE(head);
-    EXPECT_EQ(request_header(*head, "host"), "example.test");
+        request.authority_ = "example.test";
+        (void)peers.send_request(request);
+        const auto head = take_request_head(peers.server_);
+        ASSERT_TRUE(head);
+        EXPECT_EQ(head->authority(), "example.test");
+        EXPECT_EQ(request_header(*head, "host"), "example.test");
+    }
 }
 
 TEST(Ruvia, http2_request_te_list_round_trips_with_exact_wire_budget) {
