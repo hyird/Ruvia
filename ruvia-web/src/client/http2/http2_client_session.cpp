@@ -17,6 +17,7 @@
 #include "client/pool/http_client_connection.h"
 #include "client/response/http_client_response_state.h"
 #include "context/inline_storage.h"
+#include "ruvia/detail/http_multiplexed_stream_access.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http2_frame.h"
 #include "ruvia/http_header.h"
@@ -252,8 +253,14 @@ http_finish_status http2_client_session::submit_request_finish(http_stream_id st
     return connection_->finish_request(stream_id, views.view());
 }
 
-bool http2_client_session::output_flushed() const noexcept {
-    return !writing_ && connection_.has_value() && !connection_->wants_write();
+std::size_t http2_client_session::output_end_offset() const noexcept {
+    return written_bytes_ + write_buffer_.size() + http_multiplex_progress_access::pending_output_bytes(*connection_);
+}
+
+bool http2_client_session::output_flushed(std::size_t end_offset) const noexcept {
+    // The live output queue spans less than half the counter range, so
+    // unsigned distance also orders a batch crossing counter wrap.
+    return written_bytes_ - end_offset <= (std::numeric_limits<std::size_t>::max)() / 2;
 }
 
 task<void> http2_client_session::wait_output_flushed(const http2_client_stream& stream, const http_client_output_queue* output) {
@@ -261,7 +268,10 @@ task<void> http2_client_session::wait_output_flushed(const http2_client_stream& 
 }
 
 task<void> http2_client_session::wait_output_flushed(std::uint64_t generation, const http2_client_stream& stream, const http_client_output_queue* output) {
-    while (!ended(generation) && (connection_->wants_write() || writing_) && !http2_stream_write_stopped(stream, output)) {
+    // Capture this submission's place in the FIFO. Later frames from
+    // siblings must not extend a completed write's inactivity deadline.
+    const auto end_offset = output_end_offset();
+    while (!ended(generation) && !output_flushed(end_offset) && !http2_stream_write_stopped(stream, output)) {
         co_await state_signal_.wait();
     }
 }
@@ -274,7 +284,7 @@ bool http2_client_session::should_wait_for_send_window(std::uint64_t generation,
     return window && window->available_ == 0 && !connection_->stream_aborted(*stream.id_);
 }
 
-task<http2_client_data_status> http2_client_session::send_data(http2_client_stream& stream, std::string_view bytes, http_stream_end end_stream, std::size_t chunk_bytes, const http_client_output_queue* output, bool* end_submitted) {
+task<http2_client_data_status> http2_client_session::send_data(http2_client_stream& stream, std::string_view bytes, http_stream_end end_stream, std::size_t chunk_bytes, const http_client_output_queue* output) {
     const auto generation = generation_;
     const auto stream_id = *stream.id_;
     bool end_pending = http_stream_ends(end_stream);
@@ -293,8 +303,8 @@ task<http2_client_data_status> http2_client_session::send_data(http2_client_stre
         }
         bytes.remove_prefix(submitted.consumed_bytes_);
         if (submitted.status_ == http_data_submit_status::complete) {
-            if (end_pending && end_submitted != nullptr) {
-                *end_submitted = true;
+            if (end_pending && stream.response_.accepted_tunnel()) {
+                stream.tunnel_end_offset_ = output_end_offset();
             }
             end_pending = false;
         }
@@ -495,6 +505,9 @@ task<void> http2_client_session::run_writer(std::uint64_t generation) {
                 writing_ = true;
                 const auto written = co_await transport_.write(write_buffer_, operation_deadline(handler_.http2_write_timeout()));
                 writing_ = false;
+                if (written.ok()) {
+                    written_bytes_ += write_buffer_.size();
+                }
                 http_clear_string_retaining_small(write_buffer_, write_batch_bytes);
                 if (!written.ok()) {
                     fail(generation, written, {});

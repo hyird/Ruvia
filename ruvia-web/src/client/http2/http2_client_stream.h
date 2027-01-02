@@ -2,6 +2,7 @@
 
 #ifdef RUVIA_ENABLE_HTTP2
 
+#include <cstddef>
 #include <exception>
 #include <optional>
 #include <string_view>
@@ -42,7 +43,7 @@ struct http2_client_stream final : multiplexed_client_stream {
     http_client_connection& connection_;
     intrusive_list_link<http2_client_stream> unassigned_link_{};
     bool request_body_pending_{};
-    bool tunnel_end_submitted_{};
+    std::optional<std::size_t> tunnel_end_offset_;
     bool reset_requested_{};
 };
 

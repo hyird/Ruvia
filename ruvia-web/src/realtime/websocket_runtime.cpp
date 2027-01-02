@@ -619,6 +619,10 @@ task<tl::expected<std::optional<websocket_message>, std::error_code>> websocket_
                 }
                 throw std::logic_error("unexpected WebSocket protocol event");
             }
+            // A terminal event can suspend to flush its reply without a
+            // subsequent poll. Preserve the handshake but report a stop
+            // delivered during that flush to the interrupted reader.
+            throw_if_read_interrupted();
         } catch (const websocket_interruption& error) {
             if (!read_interrupt_.has_value()) {
                 abort_transport(websocket_termination::aborted, transport_abort_mode::force);

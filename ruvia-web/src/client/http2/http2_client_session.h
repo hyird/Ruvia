@@ -97,9 +97,9 @@ public:
     bool begin_close(const client_transport_result& transport) noexcept;
     void submit_reset(http_stream_id stream_id, http2_error_code error = http2_error_code::cancel) noexcept;
 
-    [[nodiscard]] task<http2_client_data_status> send_data(http2_client_stream& stream, std::string_view bytes, http_stream_end end_stream, std::size_t chunk_bytes, const http_client_output_queue* output = nullptr, bool* end_submitted = nullptr);
+    [[nodiscard]] task<http2_client_data_status> send_data(http2_client_stream& stream, std::string_view bytes, http_stream_end end_stream, std::size_t chunk_bytes, const http_client_output_queue* output = nullptr);
     [[nodiscard]] task<http2_client_data_status> finish_request(const http2_client_stream& stream, const http_header_block& trailers, const http_client_output_queue* output = nullptr);
-    [[nodiscard]] bool output_flushed() const noexcept;
+    [[nodiscard]] bool output_flushed(std::size_t end_offset) const noexcept;
     [[nodiscard]] task<void> wait_output_flushed(const http2_client_stream& stream, const http_client_output_queue* output = nullptr);
 
     void reset() noexcept;
@@ -109,6 +109,7 @@ private:
     static constexpr std::size_t write_batch_bytes = 4 * http2_default_max_frame_size + 4096;
 
     [[nodiscard]] bool ended(std::uint64_t generation) const noexcept;
+    [[nodiscard]] std::size_t output_end_offset() const noexcept;
     [[nodiscard]] http_finish_status submit_request_finish(http_stream_id stream_id, const http_header_block& trailers);
     [[nodiscard]] task<void> wait_output_flushed(std::uint64_t generation, const http2_client_stream& stream, const http_client_output_queue* output);
     [[nodiscard]] bool should_wait_for_send_window(std::uint64_t generation, const http2_client_stream& stream, const http_client_output_queue* output) const noexcept;
@@ -146,6 +147,7 @@ private:
     std::size_t session_tasks_{0};
     std::uint64_t input_reads_{0};
     std::size_t request_capacity_{0};
+    std::size_t written_bytes_{};
     std::chrono::steady_clock::time_point last_input_{};
     std::chrono::steady_clock::time_point ping_sent_at_{};
     client_transport_result close_result_{};

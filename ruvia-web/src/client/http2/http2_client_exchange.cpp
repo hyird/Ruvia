@@ -230,7 +230,7 @@ void http_client_connection::on_http2_failure(const client_transport_result& tra
     }
     http2_streams_.for_each([this, &transport, &failure, stream_error](http2_client_stream& stream) noexcept {
         stream.response_.request_informational_stop();
-        if (transport.status_ == client_transport_status::eof && failure == nullptr && !stream.failed() && !stream.retry_ && stream.tunnel_end_submitted_ && http2_.output_flushed() && stream.response_.tunnel_receive_ended()) {
+        if (transport.status_ == client_transport_status::eof && failure == nullptr && !stream.failed() && !stream.retry_ && stream.tunnel_end_offset_ && http2_.output_flushed(*stream.tunnel_end_offset_) && stream.response_.tunnel_receive_ended()) {
             stream.response_.tunnel()->output_.finish();
             stream.done_ = true;
         }
@@ -416,7 +416,7 @@ task<bool> http2_client_stream::finish_upload() {
     if (const auto* upload = response_.upload()) {
         finished = co_await connection_.http2_.finish_request(*this, upload->trailers_, output);
     } else {
-        finished = co_await connection_.http2_.send_data(*this, {}, http_stream_end::end_stream, 0, output, &tunnel_end_submitted_);
+        finished = co_await connection_.http2_.send_data(*this, {}, http_stream_end::end_stream, 0, output);
     }
     end_write();
     if (finished == http2_client_data_status::rejected) {

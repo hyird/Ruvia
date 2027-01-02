@@ -455,6 +455,9 @@ void stream_body_reader::throw_if_read_interrupted() const {
 task<void> stream_body_reader::send_continue() {
     co_await interim_output_.send_continue();
     continue_pending_ = false;
+    // The read can be cancelled while its interim write is in flight.
+    // Keep the completed 100, but leave preread bytes for the next read.
+    throw_if_read_interrupted();
 }
 
 void stream_body_reader::require_not_failed() const {
