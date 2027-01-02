@@ -19,8 +19,15 @@ public:
     }
 
     [[nodiscard]] static bool contains(const owner_type& owner) noexcept {
+        return any([&owner](const owner_type& pending) noexcept {
+            return &pending == &owner;
+        });
+    }
+
+    template <typename predicate_type>
+    [[nodiscard]] static bool any(predicate_type matches) noexcept {
         for (auto* scope = current_; scope != nullptr; scope = scope->previous_) {
-            if (&scope->owner_ == &owner) {
+            if (matches(scope->owner_)) {
                 return true;
             }
         }

@@ -90,6 +90,7 @@ public:
     // stop phases; false once the worker stops accepting.
     [[nodiscard]] bool register_shutdown(worker_shutdown_registration& registration, std::weak_ptr<void> owner, const worker_shutdown_operations_type& operations);
     [[nodiscard]] bool notifying_shutdown_on_current_thread() const noexcept;
+    [[nodiscard]] bool join_depends_on_current_thread() const noexcept;
     // Once per shutdown, after timer cancellation. The last lane to drain
     // seals the loop outside the dispatcher lock.
     void seal_when_idle() noexcept;

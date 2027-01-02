@@ -507,7 +507,7 @@ public:
         if (dispatcher_->notifying_shutdown_on_current_thread()) {
             throw std::logic_error("cannot join a worker runtime while notifying its shutdown observers");
         }
-        if (detail::join_dependency<detail::worker_dispatcher>::contains(*dispatcher_)) {
+        if (dispatcher_->join_depends_on_current_thread()) {
             throw std::logic_error("cannot join a worker runtime from a thread it must wait for");
         }
         std::unique_lock lock(mutex_);

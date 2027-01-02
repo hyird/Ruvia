@@ -7,11 +7,14 @@
 #include <utility>
 #include <variant>
 
+#include "ruvia/function_ref.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/wait_result.h"
 #include "ruvia/worker_completion_node.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
+#include "task/join_dependency.h"
+#include "worker/worker_dispatcher.h"
 
 namespace ruvia::detail {
 
@@ -25,10 +28,41 @@ void bounded_wait_node::wake() noexcept {
     worker.enqueue_completion_or_terminate(*this);
 }
 
+namespace {
+using pending_wakes = function_ref<bool(const worker_dispatcher&) noexcept>;
+}  // namespace
+
+bool worker_dispatcher::join_depends_on_current_thread() const noexcept {
+    return join_dependency<worker_dispatcher>::contains(*this) || join_dependency<pending_wakes>::any([this](pending_wakes pending) noexcept {
+        return pending(*this);
+    });
+}
+
 bounded_wait_node::wake_batch::~wake_batch() {
-    while (auto* node = ready_.try_pop_front()) {
-        static_cast<bounded_wait_node*>(node)->wake();
+    auto* node = ready_.try_pop_front();
+    if (!node) {
+        return;
     }
+    if (ready_.empty()) {
+        static_cast<bounded_wait_node*>(node)->wake();
+        return;
+    }
+    // Posting one wake can reenter join() before the rest are published.
+    // Those waiters are already committed: shutdown cannot wake them again.
+    const auto contains = [this](const worker_dispatcher& dispatcher) noexcept {
+        for (auto* pending = ready_.front(); pending; pending = pending->next_) {
+            if (worker_dispatcher::of(static_cast<bounded_wait_node*>(pending)->bounds().worker()) == &dispatcher) {
+                return true;
+            }
+        }
+        return false;
+    };
+    const pending_wakes pending(contains);
+    const join_dependency publishing(pending);
+    do {
+        static_cast<bounded_wait_node*>(node)->wake();
+        node = ready_.try_pop_front();
+    } while (node);
 }
 
 void bounded_wait_node::wake_batch::complete(bounded_wait_node& node, wait_status status) noexcept {

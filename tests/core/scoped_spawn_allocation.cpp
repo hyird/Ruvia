@@ -20,6 +20,7 @@
 
 #include "handoff_fixture.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/async_event.h"
 #include "ruvia/async_semaphore.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/capability_scope.h"
@@ -705,6 +706,57 @@ TEST(RuviaDeathTest, foreign_wakeup_rejects_worker_join_during_publication) {
         EXPECT_TRUE(runtime.worker().accepting());
         runtime.join();
         EXPECT_TRUE(node.ran_ && cancelled);
+        std::_Exit(::testing::Test::HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS);
+    };
+    ASSERT_EXIT(verify(), ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+}
+
+TEST(RuviaDeathTest, event_publication_rejects_join_of_a_later_waiting_worker) {
+    const auto verify = [] {
+        ruvia::test::arm_death_watchdog();
+        ruvia::async_event event;
+        ruvia::test::handoff_worker first;
+        ruvia::worker_runtime second;
+        ruvia::worker_group group;
+        group.add(second);
+        group.launch();
+        const auto wait = [&event](ruvia::worker_ref worker) -> ruvia::task<void> {
+            EXPECT_EQ(co_await event.wait(worker), ruvia::wait_status::value);
+            EXPECT_TRUE(worker.is_current());
+        };
+        auto first_result = first.worker_.submit(wait(first.worker_)).take_value();
+        first.poll_as_runner();
+        auto second_result = second.worker().submit(wait(second.worker())).take_value();
+        // A later turn proves the second root is already waiting.
+        std::binary_semaphore queued(0);
+        const auto marker = second.worker().post([&queued] {
+            queued.release();
+        });
+        ASSERT_TRUE(marker.ok());
+        queued.acquire();
+
+        int rejected = 0;
+        const auto join = [&second, &group, &rejected] {
+            try {
+                second.join();
+            } catch (const std::logic_error&) {
+                ++rejected;
+            }
+            try {
+                (void)group.join();
+            } catch (const std::logic_error&) {
+                ++rejected;
+            }
+        };
+        before_allocation = join;
+        event.set();
+        before_allocation = nullptr;
+        EXPECT_EQ(rejected, 2);
+        EXPECT_TRUE(second.worker().accepting());
+        first.stop_and_run();
+        EXPECT_EQ(group.join(), nullptr);
+        std::move(first_result).take_value();
+        std::move(second_result).take_value();
         std::_Exit(::testing::Test::HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS);
     };
     ASSERT_EXIT(verify(), ::testing::ExitedWithCode(EXIT_SUCCESS), "");

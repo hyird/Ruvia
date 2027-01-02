@@ -316,7 +316,7 @@ const char* worker_group::join_rejection() const noexcept {
         if (detail::join_dependency<worker_runtime::impl_type>::contains(*member->impl_)) {
             return "cannot join a worker group from a member failure hook";
         }
-        if (detail::join_dependency<detail::worker_dispatcher>::contains(*dispatcher)) {
+        if (dispatcher->join_depends_on_current_thread()) {
             return "cannot join a worker group from a thread one of its members must wait for";
         }
     }
