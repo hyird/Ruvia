@@ -630,6 +630,32 @@ TEST(Ruvia, timer_growth_does_not_publish_a_retired_registration) {
     }, 1);
 }
 
+TEST(Ruvia, timer_growth_honors_cancellation_before_publication) {
+    using namespace ruvia::test::scoped_spawn_allocation_tests;
+    ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {
+        for (const bool notify : {false, true}) {
+            ruvia::worker_timer_registration pending, timer;
+            ASSERT_TRUE(pending.schedule(worker, pending_deadline, [](ruvia::worker_timer_status) noexcept {}));
+            const auto cancel = [&timer, notify] {
+                if (notify) {
+                    timer.cancel_and_notify();
+                } else {
+                    timer.cancel();
+                }
+            };
+            before_allocation = cancel;
+            const bool scheduled = timer.schedule(worker, pending_deadline, [](ruvia::worker_timer_status) noexcept {
+                ADD_FAILURE() << "unpublished timer received a completion";
+            });
+            before_allocation = nullptr;
+            EXPECT_FALSE(scheduled);
+            ASSERT_FALSE(timer.registered());
+            EXPECT_TRUE(pending.registered());
+            EXPECT_TRUE(timer.schedule(worker, pending_deadline, [](ruvia::worker_timer_status) noexcept {}));
+        }
+    }, 1);
+}
+
 TEST(Ruvia, timer_growth_allows_reentrant_peer_cancellation) {
     using namespace ruvia::test::scoped_spawn_allocation_tests;
     ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {

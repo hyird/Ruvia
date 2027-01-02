@@ -59,7 +59,12 @@ struct worker_timer_registration::scheduling_guard final {
         }
     }
 
+    [[nodiscard]] bool withdrawn() const noexcept {
+        return !registration_ || cancelled_;
+    }
+
     worker_timer_registration* registration_;
+    bool cancelled_{false};
 };
 
 worker_timer_registration::~worker_timer_registration() {
@@ -78,6 +83,12 @@ void worker_timer_registration::cancel_and_notify() noexcept {
 }
 
 void worker_timer_registration::unregister(bool notify) noexcept {
+    // A callback move or queue allocation may cancel before bind(). There
+    // is no published generation to notify, but it must not appear later.
+    if (scheduling_ && generation_ == 0) {
+        scheduling_->cancelled_ = true;
+        return;
+    }
     auto dispatcher = std::exchange(dispatcher_, {}).lock();
     const auto slot = std::exchange(slot_, 0);
     const auto generation = std::exchange(generation_, 0);
@@ -270,7 +281,7 @@ bool worker_timer_queue::schedule(worker_dispatcher& dispatcher, worker_timer_re
 
     if (slots_in_use_ == slot_capacity()) {
         grow_slots();
-        if (!guard.registration_ || admission_stopped(kind)) {
+        if (guard.withdrawn() || admission_stopped(kind)) {
             return false;
         }
     }
@@ -297,7 +308,7 @@ bool worker_timer_queue::schedule(worker_dispatcher& dispatcher, worker_timer_re
     // unpublished until the move completes so stop() cannot retire it while
     // its callback is still being constructed.
     slot.completion_ = std::move(completion);
-    if (!guard.registration_ || admission_stopped(kind)) {
+    if (guard.withdrawn() || admission_stopped(kind)) {
         return false;
     }
     // Allocation can cancel a peer or retire this registration. Grow separate
@@ -308,7 +319,7 @@ bool worker_timer_queue::schedule(worker_dispatcher& dispatcher, worker_timer_re
         }
         std::vector<timer_entry> grown;
         grown.reserve((std::min)(heap_.max_size(), (std::max)(baseline_capacity_, heap_.size() * 2)));
-        if (!guard.registration_ || admission_stopped(kind)) {
+        if (guard.withdrawn() || admission_stopped(kind)) {
             return false;
         }
         if (heap_.size() == heap_.capacity() && heap_.size() < grown.capacity()) {
