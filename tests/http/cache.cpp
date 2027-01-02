@@ -597,6 +597,15 @@ TEST(RuviaHttpPublicApi, vary_parsing_normalization_key_formatting_and_matching)
     EXPECT_TRUE(taken.data() == ptr && taken.size() == 2U && movable.empty());
 }
 
+TEST(RuviaHttpPublicApi, vary_batch_reads_borrowed_names_and_values_before_moving_selectors) {
+    auto vary = ruvia::parse_http_vary("Vary, X-Origin, Z");
+    const auto names = vary.field_names();
+    const std::array fields{http_header_view{"Vary", "Accept"}, http_header_view{names[0], "User-Agent"}, http_header_view{"Vary", std::string_view(names[1]).substr(2)}};
+    vary.update_headers(fields);
+    const std::array request{http_header_view{"Origin", "example"}, http_header_view{"User-Agent", "client"}};
+    EXPECT_EQ(ruvia::format_http_vary_cache_key(vary, request), "accept:0\norigin:1:example\nuser-agent:1:client\nvary:0\nx-origin:0\nz:0\n");
+}
+
 TEST(RuviaHttpPublicApi, vary_never_reuses_a_partial_set_of_selecting_fields) {
     const std::array request{http_header_view{"Origin", "https://example.org"}};
     for (const auto member : {"*", "Bad Name", "\"Accept\"", "X-Mode: value"}) {

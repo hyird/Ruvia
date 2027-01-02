@@ -602,12 +602,45 @@ void http_vary_spec::update(std::string_view field_value) {
 }
 
 void http_vary_spec::update_headers(const http_header_range_view& headers) {
-    for (const auto field : headers) {
-        if (http_ascii_equals_ignore_case(field.name(), "Vary")) {
+    if (wildcard_) {
+        return;
+    }
+    const auto selects = [](http_header_view field) noexcept {
+        return http_ascii_equals_ignore_case(field.name(), "Vary");
+    };
+    auto first = std::ranges::find_if(headers, selects);
+    const auto end = headers.end();
+    if (first == end) {
+        return;
+    }
+    const auto value = (*first).value();
+    ++first;
+    // Inserting a selector can move inline strings borrowed by later lines.
+    // Keep the original storage alive only when a later read depends on it.
+    const auto aliases = [this, selects](http_header_view field) noexcept {
+        if (field.name().size() != std::string_view("Vary").size()) {
+            return false;
+        }
+        const auto selected_value = selects(field) ? field.value() : std::string_view{};
+        return std::ranges::any_of(field_names_, [&](const std::string& name) noexcept {
+            return detail::http_text_aliases_string(field.name(), name) || detail::http_text_aliases_string(selected_value, name);
+        });
+    };
+    http_vary_spec original;
+    if (!field_names_.empty() && std::ranges::any_of(first, end, aliases)) {
+        original = std::move(*this);
+        try {
+            *this = original;
+        } catch (...) {
+            wildcard_ = true;
+            throw;
+        }
+    }
+    update(value);
+    for (; !wildcard_ && first != end; ++first) {
+        const auto field = *first;
+        if (selects(field)) {
             update(field.value());
-            if (wildcard_) {
-                break;
-            }
         }
     }
 }

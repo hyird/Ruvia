@@ -426,6 +426,25 @@ TEST(Ruvia, vary_assignment_preserves_all_selectors_on_allocation_failure) {
     EXPECT_EQ(format_http_vary_cache_key(vary, first), "accept:0\nx-long-representation-selector:0\n");
 }
 
+TEST(Ruvia, borrowed_vary_batch_fails_closed_on_allocation_failure) {
+    const std::array request{http_header_view{"Origin", "example"}};
+    for (std::size_t failure = 0;; ++failure) {
+        auto vary = parse_http_vary("X-Origin");
+        const std::array fields{http_header_view{"Vary", "X-Long-Representation-Selector"}, http_header_view{"Vary", std::string_view(vary.field_names().front()).substr(2)}};
+        try {
+            const allocation_scope scope(failure);
+            vary.update_headers(fields);
+        } catch (const std::bad_alloc&) {
+            EXPECT_TRUE(vary.is_wildcard());
+            EXPECT_TRUE(vary.field_names().empty());
+            EXPECT_FALSE(format_http_vary_cache_key(vary, request));
+            continue;
+        }
+        EXPECT_EQ(format_http_vary_cache_key(vary, request), "origin:1:example\nx-long-representation-selector:0\nx-origin:0\n");
+        break;
+    }
+}
+
 TEST(Ruvia, incomplete_vary_cannot_select_a_cached_response_after_allocation_failure) {
     const std::array fields{http_header_view{"Vary", "Origin"}, http_header_view{"Vary", "Accept, X-Long-Representation-Selector"}};
     const std::array request{http_header_view{"Origin", "https://example.org"}};

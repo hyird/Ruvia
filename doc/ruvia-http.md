@@ -2571,7 +2571,7 @@ RFC 9111 / RFC 9213 缓存相关字段的解析与改写原语：`Cache-Control`
 | --- | --- |
 | `http_vary_spec` | 多行 `Vary` 的规范化规格（RFC 9111 §4.1）：字段名转为 ASCII 小写、去重，并按固定 ASCII 顺序排序。复制赋值分配失败时保留目标原有的完整规格 |
 | `update(field_value)` | 吸收一行 `Vary` 值；忽略空成员，按 ASCII 大小写不敏感查重，仅新增名称才小写化并拥有存储。遇到 `*`、非法字段名或分配失败时清空名单并进入通配状态，直到 `reset()` 或移出名单。分配失败仍向调用方抛出异常；重试时须重新提供全部 `Vary` 行 |
-| `update_headers(headers)` | 对块中每个 `Vary` 行调用 `update` |
+| `update_headers(headers)` | 按顺序吸收块中每个 `Vary` 行。输入字段名和值可借用调用前的 `field_names()`，包括其中的子串；分配失败时与 `update` 一样进入通配状态并抛出异常 |
 | `is_wildcard()` | 是否因 `*` 或无法确定完整的选择字段而禁止未经再验证的缓存复用；不会改写线上字段 |
 | `empty()` | 既非通配也没有字段名 |
 | `field_names()` / `take_field_names() &&` | 排序后的小写字段名；`field_names()` 借用 `*this` 至下一次 `update` / `update_headers` / `reset` 或对象销毁，右值重载 `= delete`；`take_field_names() &&` 移出列表并清空通配标记 |
