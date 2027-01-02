@@ -15,6 +15,7 @@
 #include "ruvia/failure_report.h"
 #include "ruvia/task.h"
 #include "server/http_server_internal.h"
+#include "teardown_failure.h"
 
 namespace ruvia::detail {
 
@@ -245,12 +246,7 @@ task<void> http_server_state::cleanup([[maybe_unused]] http_server_group_state& 
     try {
         co_await capabilities_.stop();
     } catch (...) {
-        auto teardown = std::current_exception();
-        if (!failure) {
-            failure = std::move(teardown);
-        } else if (!equivalent_failures(failure, teardown)) {
-            report_unhandled_failure("HTTP server capability teardown", std::move(teardown));
-        }
+        record_teardown_failure(failure, std::current_exception(), "HTTP server capability teardown");
     }
     capabilities_.release_retained_io();
     connections_.retire_tls();

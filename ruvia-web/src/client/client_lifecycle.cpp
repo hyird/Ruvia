@@ -18,6 +18,7 @@
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
+#include "teardown_failure.h"
 
 namespace ruvia::detail {
 
@@ -359,24 +360,14 @@ task<void> client_lifecycle_core::close_on_worker() {
     try {
         co_await operations_.close_and_join();
     } catch (...) {
-        auto second = std::current_exception();
-        if (failure == nullptr) {
-            failure = std::move(second);
-        } else if (!equivalent_failures(second, failure)) {
-            report_unhandled_failure("client operation scope close", std::move(second));
-        }
+        record_teardown_failure(failure, std::current_exception(), "client operation scope close");
     }
     // Some backends drain maintenance produced by retiring idle capabilities.
     if (ops_->join_after_operations_ != nullptr) {
         try {
             co_await ops_->join_after_operations_(owner_);
         } catch (...) {
-            auto second = std::current_exception();
-            if (failure == nullptr) {
-                failure = std::move(second);
-            } else if (!equivalent_failures(second, failure)) {
-                report_unhandled_failure("client backend close", std::move(second));
-            }
+            record_teardown_failure(failure, std::current_exception(), "client backend close");
         }
     }
     if (failure != nullptr) {

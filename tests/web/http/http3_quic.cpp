@@ -1501,6 +1501,9 @@ TEST(Ruvia, http3_outbound_migration_cid_replenishment_and_cancellation) {
             auto mcfg = cfg;
             mcfg.base_url_ = relay_url;
             mcfg.connect_timeout_ = mode == 1 ? 80ms : 2s;
+            mcfg.connection_limits_.max_open_ = 2;
+            mcfg.connection_limits_.max_idle_multiplexed_ = 2;
+            mcfg.acquire_timeout_ = 1s;
             std::exception_ptr err;
             try {
                 co_await with_client(loop, mcfg, [&](ruvia::http_client& owner) -> ruvia::task<void> {
@@ -1509,6 +1512,16 @@ TEST(Ruvia, http3_outbound_migration_cid_replenishment_and_cancellation) {
                     wo.dial_host_.emplace("127.0.0.1");
                     auto warm = unwrap_client(co_await c.get("/resumption/safe").configure(std::move(wo)).send());
                     (void)co_await read_text(warm);
+                    const auto direct = [&server] {
+                        ruvia::http_client_request_options options;
+                        options.dial_host_.emplace("127.0.0.1");
+                        options.dial_port_ = ruvia::port_number(server.enabled_endpoint().port());
+                        return options;
+                    };
+                    if (mode == 0) {
+                        auto sibling = unwrap_client(co_await c.get("/resumption/safe").configure(direct()).send());
+                        EXPECT_EQ(co_await read_text(sibling), "one-rtt");
+                    }
                     relay.block();
                     ruvia::stop_source stop;
                     std::optional<std::error_code> outcome;
@@ -1518,13 +1531,27 @@ TEST(Ruvia, http3_outbound_migration_cid_replenishment_and_cancellation) {
                             out = res.error().code();
                         }
                     }(c, {.timeout_ = mode == 1 ? 20ms : 5s, .stop_token_ = stop.token()}, outcome));
-                    (void)co_await ruvia::sleep_for(worker, 5ms);
+                    std::exception_ptr request_failure;
                     if (mode == 0) {
+                        // The relay holds path validation open. A third dial
+                        // must evict the direct sibling, not await migration.
+                        try {
+                            auto options = direct();
+                            options.fresh_connection_ = true;
+                            auto fresh = unwrap_client(co_await c.get("/resumption/safe").configure(std::move(options)).send());
+                            EXPECT_EQ(co_await read_text(fresh), "one-rtt");
+                            EXPECT_FALSE(outcome.has_value());
+                        } catch (...) {
+                            request_failure = std::current_exception();
+                        }
                         stop.request_stop();
                     } else if (mode == 2) {
                         owner.request_stop();
                     }
                     co_await tasks.join();
+                    if (request_failure) {
+                        std::rethrow_exception(request_failure);
+                    }
                     EXPECT_EQ(outcome, std::optional(mode == 0 ? std::make_error_code(std::errc::operation_canceled) : (mode == 2 ? ruvia::make_error_code(ruvia::http_client_errc::closing) : std::make_error_code(std::errc::timed_out))));
                 });
             } catch (...) {

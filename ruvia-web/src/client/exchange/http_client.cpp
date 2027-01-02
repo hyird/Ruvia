@@ -26,7 +26,6 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/capability_scope.h"
 #include "ruvia/detail/fnv1a.h"
-#include "ruvia/failure_report.h"
 #include "ruvia/http_authority.h"
 #include "ruvia/http_client_redirect.h"
 #include "ruvia/http_client_types.h"
@@ -36,6 +35,7 @@
 #include "ruvia/task.h"
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_ref.h"
+#include "teardown_failure.h"
 #include "transport/tls/client_tls.h"
 #include "transport/tls/tls.h"
 
@@ -280,12 +280,7 @@ task<void> http_client_registry::join() {
         try {
             co_await binding.pool_->join();
         } catch (...) {
-            auto teardown = std::current_exception();
-            if (!failure) {
-                failure = std::move(teardown);
-            } else if (!equivalent_failures(failure, teardown)) {
-                report_unhandled_failure("HTTP client pool teardown", std::move(teardown));
-            }
+            record_teardown_failure(failure, std::current_exception(), "HTTP client pool teardown");
         }
     }
     if (failure != nullptr) {

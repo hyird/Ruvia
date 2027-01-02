@@ -638,7 +638,7 @@ bool http_client_pool::admits_new_connection() noexcept {
         return true;
     }
     const bool reclaiming = any_connection([](const auto& owner) noexcept {
-        return owner.users_ == 0 && !owner.idle();
+        return owner.retiring();
     });
     if (reclaiming) {
         return false;

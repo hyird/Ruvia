@@ -68,7 +68,7 @@ public:
         return alias_route_;
     }
     [[nodiscard]] bool serves(std::string_view dial_host, std::uint16_t dial_port, std::string_view server_name, client_alpn alpn) const noexcept;
-    [[nodiscard]] bool idle() const noexcept;
+    [[nodiscard]] bool retiring() const noexcept;
     [[nodiscard]] bool reclaimable() const noexcept;
     [[nodiscard]] std::uint64_t idle_order() const noexcept {
         return idle_node_.order_;

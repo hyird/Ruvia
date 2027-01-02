@@ -393,6 +393,7 @@ private:
     void destroy_registries() noexcept;
 
     worker_ref worker_;
+    const worker_capability_context context_{worker_};
     worker_capability_plan plan_;
     std::vector<detail::worker_capability_slot> slots_;
     stop_source stop_source_;

@@ -1300,9 +1300,9 @@ enum class ext_kind { request,
 
 template <ext_kind kind>
 struct extension final {
-    extension(ext_events& events, const ruvia::worker_ref& worker, std::string suffix, bool fail = false) :
+    extension(ext_events& events, const ruvia::worker_capability_context& context, std::string suffix, bool fail = false) :
         events_(events),
-        worker_(worker),
+        context_(context),
         suffix_(std::move(suffix)),
         fail_(fail) {
         events_.log_.push_back("create" + suffix_);
@@ -1325,18 +1325,19 @@ struct extension final {
     }
 
     ruvia::task<void> join() {
-        ruvia::worker_signal next_turn(worker_);
-        if (!worker_.defer_cleanup([&next_turn] {
+        ruvia::worker_signal next_turn(context_.worker_);
+        if (!context_.worker_.defer_cleanup([&next_turn] {
             next_turn.notify();
         })) {
             throw std::runtime_error("worker did not accept capability cleanup");
         }
         co_await next_turn.wait();
+        EXPECT_TRUE(context_.worker_.is_current());
         events_.log_.push_back("join" + suffix_);
     }
 
     ext_events& events_;
-    const ruvia::worker_ref& worker_;
+    const ruvia::worker_capability_context& context_;
     std::string suffix_;
     bool fail_;
 };
@@ -1347,13 +1348,13 @@ using consumer = extension<ext_kind::consumer>;
 
 void register_dependent(ruvia::worker_capability_catalog& catalog, bool fail) {
     catalog.provide<consumer, provider>([fail](const ruvia::worker_capability_context& context, provider& upstream) {
-        return std::make_unique<consumer>(upstream.events_, context.worker_, "-2", fail);
+        return std::make_unique<consumer>(upstream.events_, context, "-2", fail);
     });
 }
 
 void register_provider(ruvia::worker_capability_catalog& catalog, ext_events& events) {
     catalog.provide<provider>([&events](const ruvia::worker_capability_context& context) {
-        return std::make_unique<provider>(events, context.worker_, "-1");
+        return std::make_unique<provider>(events, context, "-1");
     });
 }
 
@@ -1363,16 +1364,16 @@ TEST(Ruvia, worker_capability_plan_rejects_missing_and_cyclic_dependencies_and_p
     register_dependent(catalog, false);
     EXPECT_THROW((void)catalog.compile(), std::invalid_argument);
     catalog.provide<provider, consumer>([&events](const ruvia::worker_capability_context& context, consumer&) {
-        return std::make_unique<provider>(events, context.worker_, "-cycle");
+        return std::make_unique<provider>(events, context, "-cycle");
     });
     EXPECT_THROW((void)catalog.compile(), std::invalid_argument);
     register_provider(catalog, events);
     // The argument list deliberately reverses provider creation order.
     catalog.provide<consumer, ext_instance, provider>([](const ruvia::worker_capability_context& context, ext_instance& request, provider& upstream) {
-        return std::make_unique<consumer>(upstream.events_, context.worker_, request.suffix_ + upstream.suffix_);
+        return std::make_unique<consumer>(upstream.events_, context, request.suffix_ + upstream.suffix_);
     });
     catalog.provide<ext_instance>([&events](const ruvia::worker_capability_context& context) {
-        return std::make_unique<ext_instance>(events, context.worker_, "-2");
+        return std::make_unique<ext_instance>(events, context, "-2");
     });
     const auto plan = catalog.compile();
     catalog.erase<provider>();
@@ -1494,7 +1495,7 @@ TEST(Ruvia, testing_facade_extensions_rollback_nested_groups_headers_and_outboun
             host.template controller<extension_and_contract_controller>();
         }).install([&ev1](ruvia::worker_capability_catalog& catalog) {
             catalog.provide<ext_instance>([&ev1](const ruvia::worker_capability_context& context) {
-                return std::make_unique<ext_instance>(ev1, context.worker_, "");
+                return std::make_unique<ext_instance>(ev1, context, "");
             });
         });
         EXPECT_FALSE(app.try_set_capabilities(stale, {}));

@@ -18,9 +18,9 @@
 #include "host/locked_vector_ops.h"
 #include "routing/route_table.h"
 #include "ruvia/asio_bridge.h"
-#include "ruvia/failure_report.h"
 #include "ruvia/function_ref.h"
 #include "server/http_server_internal.h"
+#include "teardown_failure.h"
 
 namespace ruvia::detail {
 
@@ -622,13 +622,8 @@ std::exception_ptr http_server_group_state::observe_failure() noexcept {
             }
             worker->failure_observed_ = true;
         }
-        if (!unobserved) {
-            continue;
-        }
-        if (!failure) {
-            failure = std::move(unobserved);
-        } else if (!equivalent_failures(unobserved, failure)) {
-            report_unhandled_failure("HTTP server", std::move(unobserved));
+        if (unobserved) {
+            record_teardown_failure(failure, std::move(unobserved), "HTTP server");
         }
     }
     return failure;

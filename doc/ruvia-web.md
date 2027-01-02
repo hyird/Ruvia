@@ -329,7 +329,7 @@ ruvia::task<void> run_on_worker(ruvia::worker_ref worker, std::size_t& result) {
 }
 ```
 
-- **工厂与寿命**：目录拥有工厂，工厂应可作为 `const` 调用，返回非空 `std::unique_ptr<T>`。`worker_capability_context` 仅含 `const worker_ref& worker_`，在实例析构前有效。工厂可借用上游 `Providers&...` 至自身汇合完成。构造阶段只建立实例，不启动异步工作；构造失败时按逆序析构已建实例。
+- **工厂与寿命**：目录拥有工厂，工厂应可作为 `const` 调用，返回非空 `std::unique_ptr<T>`。工厂收到的 `const worker_capability_context&` 及其 `worker_` 引用均可由实例借用至析构结束。实例可借用上游 `Providers&...` 至自身汇合完成。构造阶段只建立实例，不启动异步工作；构造失败时按逆序析构已建实例。
 - **启动与停机**：`T` 提供 `void close_now() noexcept`，可选 `task<void> connect()`、`task<void> join()`（需先退休操作域时用 `join_after_operations()`）。在所属 Worker 上 `co_await runtime.start()`，按依赖顺序建连；失败或启动中调用 `close_now()` 时立即关闭所有能力，逆序汇合后传播启动错误。正常 `close_now()` 立即中断没有依赖方的能力；`co_await runtime.stop()` 等本运行时的操作域退休，逆序关闭并汇合，上游直到所有依赖方汇合后才关闭。`start()` 和 `stop()` 不可重叠；成功启动后必须在析构前完成 `stop()`，业务异常出口也一样。多次完成后的 `stop()` 不重复汇合。
 - **组合后端**：目录与宿主共用 `.install(ruvia::use_http_client(...))`、`.install(ruvia::use_http_client_worker(...))`、`.install(ruvia::use_db(...))`、`.install(ruvia::use_redis(...))`，同类别名替换保留注册位置。SQL 查询缓存引用的 Redis 别名必须在 `compile()` 时存在，注册先后不限。移除或替换最后一个 Redis 缓存配置后不再依赖 Redis。独立运行时启动后用 `ruvia::http(runtime[, alias])`、`ruvia::db(runtime)`、`ruvia::redis(runtime)`，与请求共用执行器及操作域契约。
 - **原子发布**：把一组变更写在 `host.install([](ruvia::worker_capability_catalog& next) { ... })` 中。上述四种宿主在快照副本上调用目录安装器，成功才发布；独立 `catalog.install(...)` 也在异常时保留原目录。连续两次 `install` 分两次发布。写入冲突时会在新快照上重放，所以目录安装器须可作为 `const` 调用且没有外部副作用。不可重放时用 `auto old = host.capabilities(); auto next = old;`，修改 `next` 后检查 `host.try_set_capabilities(old, std::move(next))`。快照已被替换时返回 `false`，不覆盖新配置；超出[宿主配置期](#api-dispatch-configuration-h)读取或发布均抛 `std::logic_error`。见[成组注册示例](../examples/redis_core.cpp)。
@@ -2320,7 +2320,7 @@ ruvia::app().install(ruvia::use_http_client({
 
 `http_client_connection_limits`：
 
-- `max_open_`：全部路由与协议的物理连接（含拨号中与空闲）；到达上限时关闭最久未用的空闲连接，否则在 `acquire_timeout_` 内等待；显式 `std::nullopt` 专表无上限
+- `max_open_`：全部路由与协议的物理连接（含拨号中与空闲）；到达上限时关闭最久未用的空闲连接，否则在 `acquire_timeout_` 内等待。HTTP/3 路径迁移中的连接仍占槽位，但不阻止新拨号淘汰其他空闲连接。显式 `std::nullopt` 表示无上限。
 - `max_idle_http1_`：跨路由保留的空闲 HTTP/1 连接，超出立即关闭最久未用者
 
 #### `http_client_config`（全拥有型配置）

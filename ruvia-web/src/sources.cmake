@@ -75,6 +75,8 @@ ruvia_feature(WEB
         src/security/jwt.cpp
         src/security/jwt_numeric_date.cpp
         src/security/security_middleware.cpp
+
+        src/teardown_failure.cpp
     PUBLIC_HEADERS
         include/ruvia/app.h
         include/ruvia/client_transport_config.h

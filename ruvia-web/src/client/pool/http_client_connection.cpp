@@ -96,16 +96,8 @@ bool http_client_connection::serves(std::string_view dial_host, std::uint16_t di
     return http_ascii_equals_ignore_case(dial_host_, dial_host) && http_ascii_equals_ignore_case(server_name_, server_name);
 }
 
-bool http_client_connection::idle() const noexcept {
-    if (!connected_ || retired_ || fresh_) {
-        return false;
-    }
-#ifdef RUVIA_ENABLE_HTTP2
-    if (protocol_ == protocol_type::http2) {
-        return http2_.usable() && http2_streams_.empty();
-    }
-#endif
-    return protocol_ == protocol_type::http1 && users_ == 0 && idle_watch_wanted_;
+bool http_client_connection::retiring() const noexcept {
+    return users_ == 0 && !idle_node_.pool_link_.linked();
 }
 
 bool http_client_connection::reclaimable() const noexcept {

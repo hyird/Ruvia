@@ -100,12 +100,14 @@ bool http3_client_connection::connecting() const noexcept {
     return race_->selecting_;
 }
 
-bool http3_client_connection::idle() const noexcept {
-    return !fresh_ && !race_->selecting_ && session_ && session_->usable() && session_->streams_.empty() && !session_->migrating_;
+bool http3_client_connection::retiring() const noexcept {
+    // Path validation unlinks an otherwise idle connection but does not
+    // release its pool slot. Other routes can still evict an idle sibling.
+    return users_ == 0 && (!session_ || !session_->open_);
 }
 
 void http3_client_connection::on_idle_if_unused() noexcept {
-    if (users_ == 0 && idle()) {
+    if (users_ == 0 && !fresh_ && !race_->selecting_ && session_ && session_->usable() && session_->streams_.empty() && !session_->migrating_) {
         pool_.link_idle(idle_node_, http_client_idle_kind::multiplexed);
     }
 }

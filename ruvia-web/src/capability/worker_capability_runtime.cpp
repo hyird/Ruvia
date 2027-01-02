@@ -6,8 +6,8 @@
 #include <utility>
 
 #include "capability/worker_capability_slot.h"
-#include "ruvia/failure_report.h"
 #include "ruvia/worker_capability.h"
+#include "teardown_failure.h"
 
 namespace ruvia {
 
@@ -24,13 +24,12 @@ worker_capability_runtime::worker_capability_runtime(worker_ref worker, worker_c
         return;
     }
     const auto& program = *plan_.program_;
-    const worker_capability_context context{worker_};
     slots_.reserve(program.order_.size());
     try {
         for (const auto& step : program.order_) {
             const auto& entry = *step.entry_;
             const auto providers = std::span(program.providers_).subspan(step.provider_offset_, entry.dependencies_.size());
-            auto instance = entry.create_(entry.factory_.get(), context, {slots_.data(), providers});
+            auto instance = entry.create_(entry.factory_.get(), context_, {slots_.data(), providers});
             if (!instance) {
                 throw std::invalid_argument("worker capability factory returned null");
             }
@@ -108,7 +107,7 @@ task<void> worker_capability_runtime::start_on_worker() {
         try {
             co_await stop_on_worker();
         } catch (...) {
-            report_unhandled_failure("worker capability teardown", std::current_exception());
+            detail::record_teardown_failure(failure, std::current_exception(), "worker capability teardown");
         }
         std::rethrow_exception(failure);
     }
@@ -157,12 +156,7 @@ task<void> worker_capability_runtime::stop_on_worker() {
             try {
                 co_await it->entry_.join_(it->registry_.get());
             } catch (...) {
-                auto teardown = std::current_exception();
-                if (!failure) {
-                    failure = std::move(teardown);
-                } else if (!equivalent_failures(failure, teardown)) {
-                    report_unhandled_failure("worker capability teardown", std::move(teardown));
-                }
+                detail::record_teardown_failure(failure, std::current_exception(), "worker capability teardown");
             }
         }
     }
