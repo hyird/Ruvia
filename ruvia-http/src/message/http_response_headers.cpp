@@ -596,48 +596,31 @@ void http_response_headers::assign(http_response_header& header_value, std::stri
 
 namespace {
 
-inline constexpr std::size_t allow_header_method_slots = static_cast<std::size_t>(http_known_method::unknown);
-
-[[nodiscard]] std::size_t allow_header_value_size(std::uint32_t method_mask, std::span<const std::string_view> extension_methods) {
-    std::size_t size = 0;
-    std::size_t count = 0;
-    const auto add_method = [&](std::size_t token_size) {
-        const auto sep = count == 0 ? std::size_t{0} : std::size_t{2};
-        detail::validate_response_header_storage_size(std::string_view("Allow").size() + size, sep);
-        size += sep;
-        detail::validate_response_header_storage_size(std::string_view("Allow").size() + size, token_size);
-        size += token_size;
-        ++count;
-    };
-    for (std::size_t i = 0; i < allow_header_method_slots; ++i) {
-        if ((method_mask & (1U << i)) != 0) {
-            add_method(known_http_method_token(static_cast<http_known_method>(i)).size());
-        }
-    }
-    for (const auto token : extension_methods) {
-        add_method(token.size());
-    }
-    return size;
-}
-
-void write_allow_header_value(http_response_header& header_value, std::uint32_t method_mask, std::span<const std::string_view> extension_methods) {
-    detail::http_raw_wire_sink sink(detail::http_response_header_access::value_begin(header_value));
+void emit_allow_header_value(http_methods_view methods, const auto& append) {
     bool first = true;
-    const auto append = [&](std::string_view token) {
+    const auto emit = [&](std::string_view token) {
         if (!first) {
-            sink.append(", ");
+            append(", ");
         }
         first = false;
-        sink.append(token);
+        append(token);
     };
-    for (std::size_t i = 0; i < allow_header_method_slots; ++i) {
-        if ((method_mask & (1U << i)) != 0) {
-            append(known_http_method_token(static_cast<http_known_method>(i)));
+    for (std::size_t i = 0; i < static_cast<std::size_t>(http_known_method::unknown); ++i) {
+        const auto method = static_cast<http_known_method>(i);
+        if (methods.contains(method)) {
+            emit(known_http_method_token(method));
         }
     }
-    for (const auto token : extension_methods) {
-        append(token);
+    for (const auto token : methods.extensions()) {
+        emit(token);
     }
+}
+
+void write_allow_header_value(http_response_header& header_value, http_methods_view methods) {
+    detail::http_raw_wire_sink sink(detail::http_response_header_access::value_begin(header_value));
+    emit_allow_header_value(methods, [&sink](std::string_view part) {
+        sink.append(part);
+    });
     if (sink.position() != detail::http_response_header_access::value_end(header_value)) {
         throw std::logic_error("failed to format HTTP Allow header");
     }
@@ -729,9 +712,12 @@ void http_methods::add(std::string_view token) {
 }
 
 void http_response_headers::allow_methods(http_methods_view methods) {
-    const auto method_mask = methods.known_mask();
+    std::size_t value_size = 0;
+    emit_allow_header_value(methods, [&value_size](std::string_view part) {
+        detail::validate_response_header_storage_size(std::string_view("Allow").size() + value_size, part.size());
+        value_size += part.size();
+    });
     const auto extension_methods = methods.extensions();
-    const auto value_size = allow_header_value_size(method_mask, extension_methods);
     for (const auto token : extension_methods) {
         if (!is_valid_http_method_token(token)) {
             throw std::invalid_argument("invalid HTTP Allow method");
@@ -751,7 +737,7 @@ void http_response_headers::allow_methods(http_methods_view methods) {
             if (borrows) {
                 auto prepared = make_uninitialized_header("Allow", value_size, detail::response_header_allow);
                 try {
-                    write_allow_header_value(prepared, method_mask, extension_methods);
+                    write_allow_header_value(prepared, methods);
                 } catch (...) {
                     release_header(prepared);
                     throw;
@@ -762,7 +748,7 @@ void http_response_headers::allow_methods(http_methods_view methods) {
         }
     }
     auto& header_value = prepare_header_value_storage("Allow", value_size, detail::response_header_allow);
-    write_allow_header_value(header_value, method_mask, extension_methods);
+    write_allow_header_value(header_value, methods);
 }
 
 void http_response_headers::content_range(http_content_range_spec spec) {
@@ -1701,60 +1687,8 @@ bool http_connection_option_conflicts_with_managed_field(std::string_view option
         case http_field_kind::proxy_authorization:
         case http_field_kind::proxy_authentication_info:
             return false;
-        case http_field_kind::via:
-        case http_field_kind::alt_svc:
-        case http_field_kind::alt_used:
-        case http_field_kind::early_data:
-        case http_field_kind::etag:
-        case http_field_kind::from:
-        case http_field_kind::last_modified:
-        case http_field_kind::link:
-        case http_field_kind::authentication_info:
-        case http_field_kind::forwarded:
-        case http_field_kind::x_forwarded_for:
-        case http_field_kind::x_forwarded_proto:
-        case http_field_kind::accept:
-        case http_field_kind::accept_charset:
-        case http_field_kind::accept_encoding:
-        case http_field_kind::accept_language:
-        case http_field_kind::accept_patch:
-        case http_field_kind::accept_query:
-        case http_field_kind::cache_control:
-        case http_field_kind::cdn_cache_control:
-        case http_field_kind::content_digest:
-        case http_field_kind::priority:
-        case http_field_kind::repr_digest:
-        case http_field_kind::want_content_digest:
-        case http_field_kind::want_repr_digest:
-        case http_field_kind::date:
-        case http_field_kind::max_forwards:
-        case http_field_kind::access_control_request_headers:
-        case http_field_kind::access_control_request_method:
-        case http_field_kind::authorization:
-        case http_field_kind::capsule_protocol:
-        case http_field_kind::content_language:
-        case http_field_kind::content_location:
-        case http_field_kind::content_range:
-        case http_field_kind::referer:
-        case http_field_kind::content_encoding:
-        case http_field_kind::content_length:
-        case http_field_kind::content_type:
-        case http_field_kind::transfer_encoding:
-        case http_field_kind::cookie:
-        case http_field_kind::expect:
-        case http_field_kind::host:
-        case http_field_kind::if_match:
-        case http_field_kind::if_modified_since:
-        case http_field_kind::if_none_match:
-        case http_field_kind::if_range:
-        case http_field_kind::if_unmodified_since:
-        case http_field_kind::origin:
-        case http_field_kind::range:
-        case http_field_kind::sec_websocket_key:
-        case http_field_kind::sec_websocket_protocol:
-        case http_field_kind::sec_websocket_version:
-        case http_field_kind::user_agent:
-        case http_field_kind::trailer:
+        default:
+            // All other classified fields are protected from hop-by-hop removal.
             return true;
     }
     const auto known_bit = field.response_bit_;
