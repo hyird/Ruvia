@@ -27,6 +27,15 @@ public:
     explicit websocket_receive_storage(websocket_receive_storage_budget budget) noexcept :
         budget_(budget) {}
 
+    ~websocket_receive_storage() {
+        if (charged_ != 0) {
+            settle(0);
+        }
+    }
+
+    websocket_receive_storage(const websocket_receive_storage&) = delete;
+    websocket_receive_storage& operator=(const websocket_receive_storage&) = delete;
+
     // Grows `target` geometrically to hold `needed` bytes, keeping its
     // contents. false: the budget refused the growth, or the allocator's
     // rounding exceeded the budget and the grown storage was discarded.

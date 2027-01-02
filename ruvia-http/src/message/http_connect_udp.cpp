@@ -259,12 +259,8 @@ tl::expected<void, http_connect_udp_error> validate_request(http_protocol_versio
         if (*authority != *found.host_) {
             return tl::unexpected(http_connect_udp_error::invalid_request);
         }
-    } else if (found.host_) {
-        const auto port = detail::http_uri_scheme_default_port(request.scheme_);
-        const auto default_port = port == 0 ? std::nullopt : std::optional<port_number>(port);
-        if (!detail::parsed_http_authorities_equal(*authority, *found.host_, default_port)) {
-            return tl::unexpected(http_connect_udp_error::invalid_request);
-        }
+    } else if (found.host_ && !detail::parsed_http_authorities_equal(*authority, *found.host_, detail::known_scheme_default_port(request.scheme_))) {
+        return tl::unexpected(http_connect_udp_error::invalid_request);
     }
     if (version != http_protocol_version::http11) {
         if (request.method_.view() != "CONNECT" || !request.protocol_.has_value() || !http_ascii_equals_ignore_case(request.protocol_->view(), protocol) || !detail::is_http_request_scheme(request.scheme_)) {

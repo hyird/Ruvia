@@ -446,7 +446,7 @@ inline constexpr digit_table base64_mixed_digits(base64_alphabet, base64_url_alp
     if (decoded_size > output.size()) {
         return std::nullopt;
     }
-    if (detail::starts_inside_encoded_text(data, output.data())) {
+    if (detail::starts_inside_encoded_text(input, output.data())) {
         return std::nullopt;
     }
     const auto& value_of = charset == base64_decode_charset::both ? detail::base64_mixed_digits

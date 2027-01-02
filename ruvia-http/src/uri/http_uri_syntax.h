@@ -126,7 +126,8 @@ inline constexpr std::size_t ipv6_hex_capacity = 8 * 4 + 7;
     return scheme == http_scheme::https ? std::uint16_t{443} : std::uint16_t{80};
 }
 
-[[nodiscard]] std::uint16_t http_uri_scheme_default_port(std::string_view scheme) noexcept;
+// An unknown or absent scheme never makes an explicit port equivalent to omission.
+[[nodiscard]] std::optional<std::uint16_t> known_scheme_default_port(std::string_view scheme) noexcept;
 // RFC 3986 §3.2: host [ ":" port ] syntax, independent of a transport's
 // numeric port range. The scheme determines whether a host is required.
 [[nodiscard]] bool is_valid_uri_host_port(std::string_view value, bool require_host) noexcept;

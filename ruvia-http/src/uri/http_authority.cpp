@@ -130,20 +130,6 @@ using detail::parse_ipv4_address;
     return parse_integer<std::uint16_t>(value);
 }
 
-// Unlike serialized origins, request schemes can have mixed case (RFC 3986 §3.1).
-[[nodiscard]] std::optional<std::uint16_t> known_scheme_default_port(std::string_view scheme) noexcept {
-    if (http_ascii_equals_ignore_case(scheme, "http") || http_ascii_equals_ignore_case(scheme, "ws")) {
-        return 80;
-    }
-    if (http_ascii_equals_ignore_case(scheme, "https") || http_ascii_equals_ignore_case(scheme, "wss")) {
-        return 443;
-    }
-    if (http_ascii_equals_ignore_case(scheme, "ftp")) {
-        return 21;
-    }
-    return std::nullopt;
-}
-
 }  // namespace
 
 std::optional<std::uint16_t> detail::http_serialized_origin::effective_port() const noexcept {

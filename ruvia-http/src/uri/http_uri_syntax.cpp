@@ -568,11 +568,17 @@ bool is_valid_uri_scheme(std::string_view value) noexcept {
     return true;
 }
 
-std::uint16_t http_uri_scheme_default_port(std::string_view scheme) noexcept {
-    if (http_ascii_equals_ignore_case(scheme, "https")) {
+std::optional<std::uint16_t> known_scheme_default_port(std::string_view scheme) noexcept {
+    if (http_ascii_equals_ignore_case(scheme, "http") || http_ascii_equals_ignore_case(scheme, "ws")) {
+        return http_scheme_default_port(http_scheme::http);
+    }
+    if (http_ascii_equals_ignore_case(scheme, "https") || http_ascii_equals_ignore_case(scheme, "wss")) {
         return http_scheme_default_port(http_scheme::https);
     }
-    return http_ascii_equals_ignore_case(scheme, "http") ? http_scheme_default_port(http_scheme::http) : 0;
+    if (http_ascii_equals_ignore_case(scheme, "ftp")) {
+        return 21;
+    }
+    return std::nullopt;
 }
 
 }  // namespace ruvia::detail
@@ -631,7 +637,6 @@ std::optional<std::string> normalize_http_url(std::string_view value, http_url_n
         return std::nullopt;
     }
     const auto scheme = http_ascii_lowercase(parsed->scheme());
-    const std::uint16_t default_port = (scheme == "https" || scheme == "wss") ? 443U : 80U;
 
     std::string result;
     result.reserve(value.size() + 2U);
@@ -649,7 +654,7 @@ std::optional<std::string> normalize_http_url(std::string_view value, http_url_n
             result.pop_back();
         }
     }
-    if (const auto port = parsed->authority().port(); port.has_value() && (!options.strip_default_port_ || port->value() != default_port)) {
+    if (const auto port = parsed->authority().port(); port && (!options.strip_default_port_ || port->value() != detail::known_scheme_default_port(scheme))) {
         result.push_back(':');
         append_decimal(result, port->value());
     }

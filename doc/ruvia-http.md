@@ -5114,7 +5114,7 @@ Extended CONNECT 请求头由连接成员 `submit_websocket_request_head` 发起
 
 - `websocket_frame_options::final_`（默认 `true`）：`false` 发送文本或二进制消息的非最终分片。`compress_`（默认 `true`）：在已协商 `permessage-deflate` 时为消息首帧选择压缩；首帧决定整条消息是否压缩。
 - `websocket_receive_storage_budget`：只为输入缓冲之外的接收存储计费。一次 `next_event()` 能连续读完的分片复用输入缓冲，不另占重组预算；需要等更多输入或先交付 Ping / Pong 时，未完成的消息前缀才需要独立保存。重组存储与 `permessage-deflate` 解压输出合并计费，各自受接收消息上限约束。
-  `resize_(context, bytes)` 收到该存储的总字节数：在增长之前调用，返回 `false` 拒绝增长；在增长或释放之后再次以实际容量调用，增长后返回 `false` 会丢弃新增存储。被拒绝的增长使该消息按超限失败（Close `1009`，`termination()` 为 `message_too_large`）。回调不得抛异常，只在 `next_event()` 内调用。`resize_` 为空表示不计费。
+  `resize_(context, bytes)` 收到该存储的总字节数：在增长之前调用，返回 `false` 拒绝增长；在增长或释放之后再次以实际容量调用，增长后返回 `false` 会丢弃新增存储。被拒绝的增长使该消息按超限失败（Close `1009`，`termination()` 为 `message_too_large`）。除 `next_event()` 外，协议析构时若仍占用额度，也会以 `0` 归还。回调不得抛异常，`context` 须存活至协议析构完成。`resize_` 为空表示不计费。
   分片中已收到合法 Ping 时，即使保存消息前缀超出预算，也先应答同负载 Pong，再发 Close `1009`。读 EOF 后，插入的 Ping / Pong 不再迫使消息前缀移出输入缓冲；继续处理已缓冲的后续分片和 Close，未收到对端 Close 时按异常 EOF 结束（[RFC 6455 §§5.4–5.5、7.1.5](https://www.rfc-editor.org/rfc/rfc6455.html#section-5.4)）。
 
 #### 13.3.6 `struct websocket_protocol_options` 与 `class websocket_protocol`
@@ -5156,7 +5156,7 @@ Extended CONNECT 请求头由连接成员 `submit_websocket_request_head` 发起
 | `message_pending()` | 有消息输入未完成：分片消息尚未结束，或缓冲中有 `next_event()` 尚未返回的帧字节；驱动以此为单条消息计完成时限 |
 | `bytes_received()` / `bytes_sent()` | RFC 6455 整帧线上字节（帧头、掩码键与负载，`permessage-deflate` 下为压缩后负载，数据帧与控制帧均计）。接收计 `next_event()` 解析的每一帧（被拒绝的帧不计），发送计 `consume_output()` 确认的输出；均饱和于 `std::uint64_t`，不含升级握手与下层分帧开销 |
 | `submit_frame(opcode, payload, options)` | 提交一个文本 / 二进制消息帧或 Ping / Pong（支持 `std::string_view` 或 `byte_view` 负载），返回前把负载复制进连接输出 |
-| `submit_borrowed_frame(opcode, payload, options)` | 同一提交，但直接接受 `borrowed_text` 或 `borrowed_bytes`（编译期拒绝右值拥有型容器），按引用排队未压缩、未掩码的负载：`output_plan()` 在帧头之后以 `borrowed_payload_bytes()` 暴露它；其字节须保持存活不变，直到 `consume_output()` 确认、`abort()` 或析构。掩码（客户端）帧、压缩帧或与待发输出重叠的负载仍被复制 |
+| `submit_borrowed_frame(opcode, payload, options)` | 直接接受 `borrowed_text` 或 `borrowed_bytes`（编译期拒绝右值拥有型容器），按引用排队未压缩、未掩码的外部负载：`output_plan()` 在帧头之后以 `borrowed_payload_bytes()` 暴露它；其字节须保持存活不变，直到 `consume_output()` 确认、`abort()` 或析构。掩码帧、压缩帧、借自本连接接收缓冲或与待发输出重叠的负载会复制，后续接收不会改写待发字节 |
 | `submit_close(code, reason)` | 排队 Close 帧并进入关闭阶段，返回 [`websocket_close_submit_status`](#api-websocket-protocol-h)；`code` 已由 `websocket_close_code` 保证在受支持集合内 |
 
 `submit_frame` 的分片规则（RFC 6455 §5.4）：数据帧是其消息的一个分片；不延续任何未结束消息的最终帧是整条消息。`final_ = false` 时首帧以 `opcode` 开启消息（`compress_` 选择压缩时带 RSV1），之后同 opcode 的帧作为续帧（opcode 0）发送，最终帧结束消息。Ping、Pong、Close 可插在分片之间；另一 opcode 的数据帧在最终分片前返回 `message_in_progress`，非最终控制帧返回 `invalid_opcode`。整条消息在 deflate 不能缩小时保持不压缩；压缩的分片消息是一条跨分片的 DEFLATE 流，每个分片以 sync flush 结束（RFC 7692 §7.2.1）。文本跨分片边界校验 UTF-8，消息上限覆盖整条消息。被拒绝的帧使已开启消息保持开启。失败的提交保留已排队输出，并丢弃尚未发送的压缩历史；可以重试，除非重置编解码器也失败，此时 `liveness_mode()` 报告 `inactive`。分配失败与掩码键生成失败以异常传播，已排队输出保留。

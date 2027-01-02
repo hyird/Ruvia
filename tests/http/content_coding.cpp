@@ -213,6 +213,8 @@ TEST(RuviaHttpPublicApi, content_stack_commits_empty_eof_and_checks_the_full_int
         EXPECT_THROW((void)ruvia::decode_content_layers(invalid, wire, {.memory_ = &exhausted}, sink), std::invalid_argument);
     }
     EXPECT_THROW((void)ruvia::decode_content_layers(stack, wire, {}, {}), std::invalid_argument);
+    EXPECT_FALSE(ruvia::decode_content_layers(stack, {}, {.memory_ = &exhausted}, sink));
+    EXPECT_EQ(ruvia::decode_content_layers(stack, gzip_compress(""), {}, sink), http_content_decode_error::invalid_content);
     EXPECT_TRUE(decoded.empty());
     std::array<char, 64> scratch;
     for (const bool initialized : {false, true}) {
@@ -1183,6 +1185,14 @@ TEST(Ruvia, hex_utf8_ascii_number_and_base64_primitives) {
     }
     constexpr auto std_cs = ruvia::base64_decode_charset::standard, both = ruvia::base64_decode_charset::both;
     constexpr auto req = ruvia::base64_decode_padding::required, opt = ruvia::base64_decode_padding::optional;
+    for (const auto padding : {req, opt}) {
+        std::array<char, 4> padded{'Z', 'g', '=', '='};
+        const std::string_view encoded(padded.data(), padded.size());
+        for (const auto offset : {2U, 3U}) {
+            EXPECT_FALSE(ruvia::base64_decode(encoded, ruvia::as_mutable_bytes(std::span(padded).subspan(offset)), std_cs, padding));
+            EXPECT_EQ(encoded, "Zg==");
+        }
+    }
     std::array<char, 16> sh{'Q', 'U', 'J', 'D', 'R', 'E', 'V', 'G'}, ip{'Q', 'U', 'J', 'D', 'R', 'E', 'V', 'G'}, af{'Q', 'U', 'J', 'D', 'R', 'E', 'V', 'G'};
     EXPECT_TRUE(ruvia::base64_decode_char('=') == -1 && ruvia::base64_decode_char('-') == -1 && ruvia::base64_url_decode_char('+') == -1 && ruvia::base64_url_decode_char('/') == -1 && ruvia::base64_url_decode_char('=') == -1 && !ruvia::base64_decode(std::string_view(sh.data(), 8), ruvia::as_mutable_bytes(std::span(sh).subspan(4, 6)), std_cs, req) && std::string_view(sh.data(), 8) == "QUJDREVG" && ruvia::base64_decode(std::string_view(ip.data(), 8), ruvia::as_mutable_bytes(std::span(ip).first(8)), std_cs, req) == 6U && std::string_view(ip.data(), 6) == "ABCDEF" && ruvia::base64_decode(std::string_view(af.data(), 8), ruvia::as_mutable_bytes(std::span(af).subspan(8, 8)), std_cs, req) == 6U && std::string_view(af.data() + 8, 6) == "ABCDEF");
 

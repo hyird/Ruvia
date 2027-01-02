@@ -1291,6 +1291,39 @@ TEST(Ruvia, ws_client_masks_queued_slices_after_partial_writes) {
     }
 }
 
+TEST(Ruvia, ws_borrowed_event_payload_survives_the_next_receive) {
+    const std::string first(64, 'a'), second(64, 'b');
+    for (const bool compressed : {false, true}) {
+        for (const bool fragmented : {false, true}) {
+            peer_pair peers({.enabled_ = compressed});
+            if (fragmented) {
+                send_relay(peers.cli_, peers.srv_, websocket_opcode::binary, std::string_view(first).substr(0, 32), {.final_ = false});
+                ASSERT_FALSE(peers.srv_.next_event());
+            }
+            send_relay(peers.cli_, peers.srv_, websocket_opcode::binary, std::string_view(first).substr(fragmented ? 32 : 0));
+            const auto event = peers.srv_.next_event();
+            ASSERT_TRUE(event && event->message());
+            ASSERT_EQ(peers.srv_.submit_borrowed_frame(websocket_opcode::binary, event->message()->text().substr(1), {.compress_ = false}), websocket_frame_submit_status::accepted);
+            ASSERT_TRUE(peers.srv_.output_plan().borrowed_payload_text().empty());
+            send_relay(peers.cli_, peers.srv_, websocket_opcode::binary, second);
+            expect_message(peers.srv_, second, websocket_opcode::binary);
+            relay(peers.srv_, peers.cli_);
+            expect_message(peers.cli_, std::string_view(first).substr(1), websocket_opcode::binary);
+        }
+    }
+}
+
+TEST(Ruvia, ws_destruction_releases_pending_fragment_budget) {
+    receive_budget budget{.limit_ = 1024};
+    {
+        websocket_protocol receiver({.receive_storage_ = budget.view()});
+        feed_ok(receiver, masked_frame(0x02, std::string(64, 'x')));
+        ASSERT_FALSE(receiver.next_event());
+        ASSERT_GE(budget.held_, 64U);
+    }
+    EXPECT_EQ(budget.held_, 0U);
+}
+
 TEST(Ruvia, ws_borrowed_output_slicing_and_partial_writes) {
     const auto probe = window_probe_prefix(512);
     for (const auto ack : {16U, 384U}) {

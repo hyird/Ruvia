@@ -537,6 +537,9 @@ std::optional<http_content_decode_error> decode_content_layers(std::span<const h
     if (sink.append_ == nullptr) {
         throw std::invalid_argument("content decoding requires an output sink");
     }
+    if (input.empty()) {
+        return std::nullopt;
+    }
     detail::http_decode_chain<detail::decode_input::complete> chain(codings, options);
     std::array<char, 16384> scratch;
     for (;;) {

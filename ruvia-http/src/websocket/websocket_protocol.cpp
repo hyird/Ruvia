@@ -255,9 +255,11 @@ public:
         if (masked && !mask_key_generator_(mask_key_context_, mask)) {
             throw std::runtime_error("failed to generate WebSocket client mask key");
         }
-        // Neither segment of the previous output plan may become a new
-        // borrow: the owner can release it once that write is acknowledged.
-        const bool borrow = !masked && storage == websocket_payload_storage::borrow && offset == std::string_view::npos && !detail::http_text_overlaps(payload_value, borrowed_output_);
+        // A previous output plan can retire on acknowledgement; event views
+        // can retire even earlier, on the next feed() or next_event().
+        const bool borrow = !masked && storage == websocket_payload_storage::borrow && offset == std::string_view::npos &&
+            !detail::http_text_overlaps(payload_value, borrowed_output_) && !detail::http_text_overlaps(payload_value, input_.view()) &&
+            !detail::http_text_overlaps(payload_value, reassembly_) && !detail::http_text_overlaps(payload_value, inbound_inflated_);
         const bool continuation = position == websocket_fragment_position::middle || position == websocket_fragment_position::last;
         const websocket_frame_header_options options{
             .final_ = position == websocket_fragment_position::whole || position == websocket_fragment_position::last,
@@ -491,8 +493,8 @@ public:
     http_io_buffer out_buffer_;
     std::size_t required_output_bytes_{0};
     std::string_view borrowed_output_;
-    std::string reassembly_;
     detail::websocket_receive_storage receive_storage_;
+    std::string reassembly_;
     std::optional<detail::websocket_deflate> deflate_;
     std::string inbound_inflated_;
     std::string outbound_deflated_;

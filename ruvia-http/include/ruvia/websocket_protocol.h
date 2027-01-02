@@ -395,7 +395,8 @@ struct websocket_frame_options final {
     bool compress_{true};
 };
 
-// Budget callback charging reassembly + inflate storage inside next_event() (noexcept).
+// Tracks reassembly and inflate storage. The context must outlive the
+// protocol; destruction releases any remaining charge through resize_(..., 0).
 struct websocket_receive_storage_budget final {
     bool (*resize_)(void* context, std::size_t bytes) noexcept {nullptr};
     void* context_{nullptr};
@@ -460,6 +461,7 @@ public:
         return submit_frame(opcode, as_chars(byte_view(std::forward<bytes_type>(payload))), options);
     }
     // Borrows unmasked/uncompressed payload until consume_output(), abort(), or destruction.
+    // Views into this protocol's input, event or output buffers are copied.
     [[nodiscard]] websocket_frame_submit_status submit_borrowed_frame(websocket_opcode opcode, borrowed_text payload RUVIA_LIFETIMEBOUND, websocket_frame_options options = {});
     template <typename bytes_type>
         requires(!std::convertible_to<bytes_type&&, borrowed_text> && std::convertible_to<bytes_type&&, borrowed_bytes>)
