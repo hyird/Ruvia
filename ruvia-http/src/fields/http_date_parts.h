@@ -29,9 +29,10 @@ inline constexpr std::array<std::string_view, 12> http_month_names{"Jan", "Feb",
 
 [[nodiscard]] bool valid_generated_http_date(std::string_view value) noexcept;
 
-// RFC 9110 §8.8.2.1. Both generated fields use IMF-fixdate, so capping
-// Last-Modified cannot change a field section's measured wire size.
-[[nodiscard]] std::string_view limit_http_last_modified(std::string_view modified, std::string_view date) noexcept;
+// A forwarded Date need not be IMF-fixdate. Keep the generated validator
+// in writer-owned storage at its measured wire width (RFC 9110 §8.8.2.1).
+using http_date_buffer = std::array<char, http_imf_fixdate_size>;
+[[nodiscard]] std::string_view limit_http_last_modified(std::string_view modified, std::string_view date, http_date_buffer& storage) noexcept;
 
 // Wire width of a generated "Date: <IMF-fixdate>\r\n" header field line.
 inline constexpr std::size_t http_date_header_line_size = 6 + http_imf_fixdate_size + 2;

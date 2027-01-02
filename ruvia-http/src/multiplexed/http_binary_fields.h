@@ -172,7 +172,7 @@ public:
                 continue;
             }
             const auto& field = bit == 0 ? classify_http_field_name(header.name()) : response_known_header(bit);
-            const auto value = bit == response_header_last_modified ? response_last_modified_value(headers, header, date) : header.value();
+            const auto value = bit == response_header_last_modified ? response_last_modified_value(headers, header, date, modified_) : header.value();
             add_field(header.name(), value, field, http_response_header_access::field_role(header) == http_field_list_role::recipient);
         }
         if (!date.empty()) {
@@ -275,7 +275,7 @@ private:
     void add_response_fields(const http_header_range_view& fields, const binary_field_names& names, const http_unframed_response_sender_validator& validator, std::string_view date = {}) {
         std::size_t index = 0;
         for (const auto& field : fields) {
-            add_field(field.name(), validator.wire_value(field, date), names.at(index++, field.name()), field.forwarded());
+            add_field(field.name(), validator.wire_value(field, modified_, date), names.at(index++, field.name()), field.forwarded());
         }
     }
 
@@ -299,7 +299,8 @@ private:
 
     http_status_code_token_type status_;
     std::array<char, max_decimal_size> content_length_;
-    std::optional<std::array<char, http_imf_fixdate_size>> date_;
+    std::optional<http_date_buffer> date_;
+    http_date_buffer modified_;
     http_header_descriptor_storage<nv_type> fields_;
 };
 

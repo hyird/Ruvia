@@ -17,6 +17,7 @@
 #include "ruvia/byte_view.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_cache.h"
+#include "ruvia/http_content_negotiation.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_header_views.h"
@@ -176,10 +177,10 @@ namespace {
 
 // RFC 9113 §8.4 requires a safe, cacheable request with explicit
 // :authority. A request's no-store precludes storage (RFC 9111 §5.2.1.5).
-[[nodiscard]] bool can_promise_request(std::string_view method, std::string_view authority, const http_header_range_view& headers) noexcept {
-    // RFC 10008 §§2, 2.7: QUERY is safe and cacheable. Even an empty
-    // query requires its media type; a promise cannot carry content.
-    const bool query = method == "QUERY" && !find_first_http_header(headers, "content-type").value_or("").empty();
+[[nodiscard]] bool can_promise_request(std::string_view method, std::string_view authority, const http_header_range_view& headers, http_field_list_role application_role) noexcept {
+    // RFC 9113 §8.4.1, RFC 10008 §§2, 2.7: even an empty QUERY needs a
+    // valid media type. Only generated requests proved this in prepare_fields.
+    const bool query = method == "QUERY" && (application_role == http_field_list_role::sender || is_valid_http_content_type_field_value(find_first_http_header(headers, "content-type").value_or("")));
     return !authority.empty() && (method == "GET" || method == "HEAD" || query) && !parse_cache_control(headers).no_store();
 }
 
@@ -188,7 +189,7 @@ namespace {
 bool binary_request_plan::prepare_push(std::uint64_t limit, http_request_target_policy target_policy) noexcept {
     return authority_ && !request_.protocol_ && request_.content_.without_content() &&
         prepare(limit, target_policy, http_submit_status::accepted) == http_submit_status::accepted &&
-        can_promise_request(request_.method_.view(), *authority_, request_.headers_);
+        can_promise_request(request_.method_.view(), *authority_, request_.headers_, request_.field_source_ == http_request_field_source::generated ? http_field_list_role::sender : http_field_list_role::recipient);
 }
 
 bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http_request_content_indication content) noexcept {
@@ -523,7 +524,7 @@ bool binary_request_head_decoder::finalize(completion_options options) {
 bool binary_request_head_decoder::finalize_push() {
     // 100-continue indicates forthcoming content (RFC 9110 §10.1.1),
     // which a promised request cannot signal (RFC 9113 §8.4).
-    return !event_.expectations_.has_continue() && can_promise_request(event_.method_, event_.authority_, event_.headers_) && finalize({.stream_ended_ = true, .enable_connect_protocol_ = false});
+    return !event_.expectations_.has_continue() && can_promise_request(event_.method_, event_.authority_, event_.headers_, request_fields_.application_role()) && finalize({.stream_ended_ = true, .enable_connect_protocol_ = false});
 }
 
 }  // namespace detail

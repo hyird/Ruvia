@@ -235,8 +235,9 @@ void write_clock(std::span<char, 8> output, unsigned hour, unsigned minute, unsi
 
 // An out-of-range date leaves the output untouched. Use fixed English names
 // independently of the process locale (RFC 9110 §5.6.7).
-[[nodiscard]] bool write_utc_wire_date(std::span<char, http_imf_fixdate_size> output, std::time_t value) noexcept {
-    const auto utc = detail::http_utc_tm(value, http_date_first_second, detail::utc_year_start(10000));
+[[nodiscard]] bool write_utc_wire_date(std::span<char, http_imf_fixdate_size> output, detail::parsed_http_date value) noexcept {
+    // POSIX folds :60 into the following midnight. Retain the wire day.
+    const auto utc = detail::http_utc_tm(value.seconds_ - value.leap_second_, http_date_first_second, detail::utc_year_start(10000));
     if (!utc) {
         return false;
     }
@@ -248,7 +249,7 @@ void write_clock(std::span<char, 8> output, unsigned hour, unsigned minute, unsi
     output[11] = ' ';
     detail::write_padded_decimal(output.subspan<12, 4>(), static_cast<unsigned>(utc->tm_year + 1900));
     output[16] = ' ';
-    write_clock(output.subspan<17, 8>(), static_cast<unsigned>(utc->tm_hour), static_cast<unsigned>(utc->tm_min), static_cast<unsigned>(utc->tm_sec));
+    write_clock(output.subspan<17, 8>(), static_cast<unsigned>(utc->tm_hour), static_cast<unsigned>(utc->tm_min), value.leap_second_ ? 60U : static_cast<unsigned>(utc->tm_sec));
     std::memcpy(output.data() + 25, " GMT", 4);
     return true;
 }
@@ -287,7 +288,7 @@ bool detail::valid_generated_http_date(std::string_view value) noexcept {
 
 std::optional<std::array<char, http_imf_fixdate_size>> format_http_date(std::time_t value) noexcept {
     std::optional<std::array<char, http_imf_fixdate_size>> output(std::in_place);
-    if (!write_utc_wire_date(*output, value)) {
+    if (!write_utc_wire_date(*output, {value})) {
         return std::nullopt;
     }
     return output;
@@ -297,7 +298,7 @@ std::string_view detail::format_http_date_header_line(std::array<char, http_date
     constexpr std::string_view prefix = "Date: ";
     constexpr std::string_view suffix = "\r\n";
     const auto date_bytes = std::span(storage).subspan<prefix.size(), http_imf_fixdate_size>();
-    if (!generated_date || !write_utc_wire_date(date_bytes, *generated_date)) {
+    if (!generated_date || !write_utc_wire_date(date_bytes, {*generated_date})) {
         return {};
     }
     std::memcpy(storage.data(), prefix.data(), prefix.size());
@@ -359,16 +360,19 @@ std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::stri
     return parse_zoned_date(name, http_trim_ows(body.substr(0, body.size() - width - 1)), body.substr(body.size() - width), ignore_case, rfc850_reference);
 }
 
-std::string_view detail::limit_http_last_modified(std::string_view modified, std::string_view date) noexcept {
-    if (date.size() != http_imf_fixdate_size || date == modified) {
+std::string_view detail::limit_http_last_modified(std::string_view modified, std::string_view date, http_date_buffer& storage) noexcept {
+    if (date.empty() || date == modified) {
         return modified;
     }
     const auto origin = parse_http_date_fields(date, std::nullopt);
-    const auto last = parse_http_date_fields(modified, std::nullopt);
-    if (origin && last && *last > *origin) {
-        return date;
+    if (!origin) {
+        return modified;
     }
-    return modified;
+    const auto last = parse_http_date_fields(modified, std::nullopt);
+    if (!last || *last <= *origin || !write_utc_wire_date(storage, *origin)) {
+        return modified;
+    }
+    return {storage.data(), storage.size()};
 }
 
 std::optional<std::time_t> parse_http_date(std::string_view value, std::optional<std::time_t> rfc850_reference) noexcept {

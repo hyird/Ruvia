@@ -1393,8 +1393,8 @@ const http_field_classification* http_unframed_response_sender_validator::valida
     return field && field->kind_ == http_field_kind::capsule_protocol ? nullptr : field;
 }
 
-std::string_view http_unframed_response_sender_validator::wire_value(const http_header_view& field, std::string_view generated_date) const noexcept {
-    return !field.forwarded() && http_ascii_equals_ignore_case(field.name(), "Last-Modified") ? limit_http_last_modified(field.value(), date_.empty() ? generated_date : date_) : field.value();
+std::string_view http_unframed_response_sender_validator::wire_value(const http_header_view& field, http_date_buffer& storage, std::string_view generated_date) const noexcept {
+    return !field.forwarded() && http_ascii_equals_ignore_case(field.name(), "Last-Modified") ? limit_http_last_modified(field.value(), date_.empty() ? generated_date : date_, storage) : field.value();
 }
 
 std::size_t http_scan_etag_prefix(std::string_view value) noexcept {

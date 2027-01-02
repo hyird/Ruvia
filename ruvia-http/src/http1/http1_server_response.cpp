@@ -96,6 +96,7 @@ private:
 
 void emit_response_head(const http_response_headers& headers, http_raw_wire_sink& sink_value, http_status_code response_status, std::string_view reason_phrase, std::string_view date_header, std::string_view persistence_option, bool emit_chunked_transfer_encoding, std::string_view content_length_value) noexcept {
     emit_http1_status_line(sink_value, response_status, reason_phrase);
+    http_date_buffer modified;
 
     for (const auto& header : headers) {
         const auto known_bit = http_response_header_access::known_bit(header);
@@ -108,7 +109,7 @@ void emit_response_head(const http_response_headers& headers, http_raw_wire_sink
         auto value = header.value();
         if (known_bit == response_header_last_modified) {
             const auto generated = date_header.empty() ? std::string_view{} : date_header.substr(std::string_view("Date: ").size(), http_imf_fixdate_size);
-            value = response_last_modified_value(headers, header, generated);
+            value = response_last_modified_value(headers, header, generated, modified);
         }
         emit_http1_field_line(sink_value, header.name(), value);
     }
@@ -688,8 +689,9 @@ struct http1_interim_header_facts final {
 [[nodiscard]] char* write_interim_response_head(char* output, const http_interim_response_head& response, const http1_interim_header_facts& facts) noexcept {
     detail::http_raw_wire_sink sink(output);
     detail::emit_http1_status_line(sink, response.status(), facts.reason_phrase_);
+    detail::http_date_buffer modified;
     for (const auto& header : response.headers()) {
-        detail::emit_http1_field_line(sink, header.name(), facts.validator_.wire_value(header));
+        detail::emit_http1_field_line(sink, header.name(), facts.validator_.wire_value(header, modified));
     }
     sink.append(crlf);
     return sink.position();

@@ -5,6 +5,7 @@
 #include <span>
 #include <string_view>
 
+#include "fields/http_date_parts.h"
 #include "fields/http_field_kind.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_field_section_budget.h"
@@ -159,7 +160,7 @@ public:
     [[nodiscard]] const http_field_classification* validate(const http_header_view& header) noexcept;
     [[nodiscard]] const http_field_classification* validate_interim(const http_header_view& header) noexcept;
     [[nodiscard]] bool complete(const http_header_range_view& headers) const;
-    [[nodiscard]] std::string_view wire_value(const http_header_view& field, std::string_view generated_date = {}) const noexcept;
+    [[nodiscard]] std::string_view wire_value(const http_header_view& field, http_date_buffer& storage, std::string_view generated_date = {}) const noexcept;
     [[nodiscard]] bool has_date() const noexcept {
         return !date_.empty();
     }

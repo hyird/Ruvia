@@ -149,8 +149,9 @@ namespace {
     }
     http_header_block result;
     result.reserve(headers.size(), storage_bytes);
+    http_date_buffer modified;
     for (const auto& header : headers) {
-        result.append_lowercase(header.name(), validator.wire_value(header));
+        result.append_lowercase(header.name(), validator.wire_value(header, modified));
     }
     return result;
 }

@@ -122,6 +122,23 @@ TEST(Ruvia, http2_push_allows_bodyless_query_with_its_media_type) {
     EXPECT_EQ(request.headers_[0].value(), "text/plain");
 }
 
+TEST(Ruvia, http2_push_rejects_malformed_query_media_type_in_both_directions) {
+    http2_pair peers({.enable_push_ = true});
+    const auto parent = peers.send_request();
+    drain_events(peers.server_);
+    constexpr std::array fields{ruvia::http_header_view{"Content-Type", "text/plain; charset="}};
+    const ruvia::http_request_head_view query{.method_ = "QUERY", .authority_ = "example.test", .headers_ = fields, .field_source_ = ruvia::http_request_field_source::forwarded};
+    EXPECT_TRUE(rejected_with(peers.server_.submit_push_request(parent, query), ruvia::http_submit_status::invalid_message));
+    EXPECT_TRUE(ruvia::test::drain_output(peers.server_).empty());
+
+    const auto block = request_block("QUERY", "/lookup", {{"content-type", fields.front().value()}});
+    ASSERT_EQ(feed_wire(peers.client_, push_promise_frame(parent, 2, block)), ruvia::http2_feed_status::accepted);
+    EXPECT_FALSE(peers.client_.next_event());
+    EXPECT_EQ(ruvia::test::drain_output(peers.client_), rst_stream_frame(2, ruvia::http2_error_code::protocol_error));
+    const auto response = make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, parent, status_block("200"));
+    EXPECT_EQ(feed_and_log(peers.client_, response).log_.sequence_, "HE");
+}
+
 TEST(Ruvia, http2_push_requires_explicit_authority_and_resets_only_the_promise) {
     http2_pair peers({.enable_push_ = true});
     const auto parent = peers.send_request();

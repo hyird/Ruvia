@@ -440,6 +440,28 @@ TEST(Ruvia, generated_last_modified_is_capped_only_on_the_wire) {
     EXPECT_NE(emit_buffered(cached).find("Last-Modified: Sat, 31 Dec 2016 23:59:60 GMT\r\n"), std::string::npos);
 }
 
+TEST(Ruvia, forwarded_date_caps_local_validators_in_imf_fixdate_only) {
+    constexpr auto modified = "Sun, 01 Jan 2017 00:00:00 GMT";
+    for (const auto& [date, expected] : {std::pair{"Sun Nov  6 08:49:37 1994", "Sun, 06 Nov 1994 08:49:37 GMT"}, {"Sun, 06 Nov 1994 08:49:37 UTC", "Sun, 06 Nov 1994 08:49:37 GMT"}, {"Sat Dec 31 23:59:60 2016", "Sat, 31 Dec 2016 23:59:60 GMT"}, {"invalid", modified}}) {
+        SCOPED_TRACE(date);
+        const std::array fields{http_header_view{"Last-Modified", modified}, http_header_view::forward("Date", date)};
+        std::array<char, 256> buffer{};
+        const auto result = ruvia::prepare_http1_interim_response_head(http_interim_response_head(http_status::early_hints, fields), buffer);
+        const auto* interim = std::get_if<ruvia::prepared_http1_interim_response>(&result);
+        ASSERT_NE(interim, nullptr);
+        const auto suffix = std::string("Last-Modified: ") + expected + "\r\nDate: " + date + "\r\n";
+        EXPECT_TRUE(interim->head().ends_with(suffix + "\r\n"));
+
+        http_response response;
+        ASSERT_TRUE(ruvia::merge_http_304_response_headers(response, std::span(fields).last(1)));
+        response.header("Last-Modified", modified);
+        const auto head = emit_buffered(response);
+        EXPECT_NE(head.find(std::string("Date: ") + date + "\r\n"), std::string::npos);
+        EXPECT_NE(head.find(std::string("Last-Modified: ") + expected + "\r\n"), std::string::npos);
+        EXPECT_EQ(response.header("Last-Modified"), modified);
+    }
+}
+
 TEST(Ruvia, capsule_indications_fail_before_non_success_response_commit) {
     for (const auto indication : {"?1;future=1", "?0"}) {
         const std::array fields{http_header_view{"Capsule-Protocol", indication}};

@@ -41,12 +41,12 @@ namespace ruvia::detail {
 
 // The response remains reusable with a different origination date. Only
 // local Last-Modified fields are generated here, not forwarded validators.
-[[nodiscard]] inline std::string_view response_last_modified_value(const http_response_headers& headers, const http_response_header& modified, std::string_view generated_date) noexcept {
+[[nodiscard]] inline std::string_view response_last_modified_value(const http_response_headers& headers, const http_response_header& modified, std::string_view generated_date, http_date_buffer& storage) noexcept {
     if (http_response_header_access::field_role(modified) == http_field_list_role::recipient) {
         return modified.value();
     }
     const auto date = http_response_header_state_access::known_header(headers, response_header_date);
-    return limit_http_last_modified(modified.value(), date ? date->value() : generated_date);
+    return limit_http_last_modified(modified.value(), date ? date->value() : generated_date, storage);
 }
 
 [[nodiscard]] bool valid_http_response_metadata(const http_response_headers& headers, http_status_code status = http_status::ok);
