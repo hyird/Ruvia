@@ -502,7 +502,7 @@ task<std::vector<db_pipeline_result>> mariadb_driver::execute_pipeline(pool_type
             } else {
                 out.emplace_back(co_await mariadb_driver::execute(pool, index, cmd.statement_.sql_, cmd.statement_.params_, deadline_value, cmd.policy_));
             }
-            if (!transaction_open(connection)) {
+            if (!transaction_open(connection) || classifications[i].commits_previous_) {
                 batch.committed_prefix_ = i + 1;
             }
             ++i;
@@ -614,7 +614,7 @@ task<std::vector<db_pipeline_result>> mariadb_driver::execute_pipeline(pool_type
                 if (stream_command_failed) {
                     continue;
                 }
-                if (!transaction_open(connection)) {
+                if (!transaction_open(connection) || classifications[i + k].commits_previous_) {
                     batch.committed_prefix_ = i + k + 1;
                 }
 

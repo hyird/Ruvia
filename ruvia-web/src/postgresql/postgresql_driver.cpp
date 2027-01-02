@@ -198,7 +198,10 @@ task<result_type> run_single_statement(
                     *commit = db_statement_commit::none;
                 } else if (synced) {
                     // Local shape and decoding errors do not undo a server commit.
-                    if (const auto open = postgresql_driver::transaction_open(*connection)) {
+                    // COMMIT AND CHAIN starts the next transaction before Sync.
+                    if (results.committed_) {
+                        *commit = db_statement_commit::confirmed;
+                    } else if (const auto open = postgresql_driver::transaction_open(*connection)) {
                         *commit = *open ? db_statement_commit::none : db_statement_commit::confirmed;
                     }
                 }

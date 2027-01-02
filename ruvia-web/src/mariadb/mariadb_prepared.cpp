@@ -321,6 +321,11 @@ mariadb_statement_classification classify_mariadb_statement(std::string_view sql
             const auto word = sql.substr(start, pos - start);
             result.exclusive_ = sql_ascii_iequals(word, "load");
             result.calls_routine_ = sql_ascii_iequals(word, "call");
+            // COMMIT AND CHAIN and a fresh START TRANSACTION / BEGIN
+            // leave IN_TRANS set even though the preceding writes are durable.
+            result.commits_previous_ = sql_ascii_iequals(word, "commit") ||
+                (sql_ascii_iequals(word, "start") && sql_ascii_iequals(leading_sql_keyword(sql.substr(pos), db_driver::mariadb), "transaction")) ||
+                (sql_ascii_iequals(word, "begin") && !sql_ascii_iequals(leading_sql_keyword(sql.substr(pos), db_driver::mariadb), "not"));
             if (result.exclusive_ || result.calls_routine_ || sql_ascii_iequals(word, "set") || sql_ascii_iequals(word, "use")) {
                 result.preparable_ = false;
             }

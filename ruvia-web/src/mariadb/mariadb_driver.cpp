@@ -255,6 +255,19 @@ task<result_type> run_mysql_statement(
         statements.untrack();
     }
 
+    const auto deliver = [&](mariadb_statement_result& result, db_rows& rows) -> result_type {
+        if (commit != nullptr && classification.commits_previous_ && !result.command_failure_) {
+            *commit = db_statement_commit::confirmed;
+        }
+        if (auto failure = take_mariadb_statement_failure(result, intent)) {
+            std::rethrow_exception(failure);
+        }
+        if constexpr (returns_rows) {
+            return std::move(rows);
+        } else {
+            return make_mysql_exec_result(result.execution_);
+        }
+    };
     const bool use_cache = (policy == db_statement_policy::cached);
     for (bool may_retry = true;; may_retry = false) {
         std::optional<mariadb_statement_cache::entry_ref> found;
@@ -286,14 +299,7 @@ task<result_type> run_mysql_statement(
         if (run.stale_ && may_retry && (connection.server_status & SERVER_STATUS_IN_TRANS) == 0) {
             continue;
         }
-        if (auto failure = take_mariadb_statement_failure(run.result_, intent)) {
-            std::rethrow_exception(failure);
-        }
-        if constexpr (returns_rows) {
-            co_return output;
-        } else {
-            co_return make_mysql_exec_result(run.result_.execution_);
-        }
+        co_return deliver(run.result_, output);
     }
 
     co_await run_mysql_text_statement(pool, index, sql, classification, deadline_value, commit, may_commit_on_error);
@@ -309,14 +315,7 @@ task<result_type> run_mysql_statement(
         }
     }
     finish_mariadb_statement(connection, commit);
-    if (auto failure = take_mariadb_statement_failure(result, intent)) {
-        std::rethrow_exception(failure);
-    }
-    if constexpr (returns_rows) {
-        co_return output;
-    } else {
-        co_return make_mysql_exec_result(result.execution_);
-    }
+    co_return deliver(result, output);
 }
 
 [[nodiscard]] bool session_ended(unsigned int native_code) noexcept {

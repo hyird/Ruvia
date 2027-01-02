@@ -733,6 +733,14 @@ TEST(NewSqlCapabilities, LiveSessionInvalidatesCommittedButNotRejectedWrites) {
                 EXPECT_EQ(query_cache_test::first_cell_str(co_await cached.query(untouched)), "cached");
                 EXPECT_EQ(query_cache_test::first_cell_str(co_await db.query(untouched)), "outside");
 
+                co_await db.in_connection([&first](db_connection& session) -> task<void> {
+                    (void)co_await session.execute("BEGIN");
+                    (void)co_await session.execute("UPDATE " + first + " SET v = 'chained'");
+                    EXPECT_THROW((void)co_await session.query("COMMIT AND CHAIN"), std::invalid_argument);
+                    (void)co_await session.execute("ROLLBACK");
+                });
+                EXPECT_EQ(query_cache_test::first_cell_str(co_await cached.query(changed)), "chained");
+
                 stop_source stop;
                 try {
                     co_await db.in_connection([&first, &stop](db_connection& session) -> task<void> {
@@ -838,16 +846,27 @@ TEST(NewSqlCapabilities, LiveTransactionDoesNotReplayCommittedWrites) {
             try {
                 enum class boundary { explicit_commit,
                     statement,
-                    pipeline };
-                for (const auto mode : {boundary::explicit_commit, boundary::statement, boundary::pipeline}) {
+                    pipeline,
+                    chained_statement,
+                    chained_pipeline,
+                    restart };
+                for (const auto mode : {boundary::explicit_commit, boundary::statement, boundary::pipeline, boundary::chained_statement, boundary::chained_pipeline, boundary::restart}) {
+                    if (mode == boundary::restart && driver != db_driver::mariadb) {
+                        continue;
+                    }
+                    SCOPED_TRACE(static_cast<int>(mode));
                     const auto write = [driver, mode, &table](db_transaction& tx) -> task<void> {
                         (void)co_await tx.execute("INSERT INTO " + table + " VALUES (1)");
                         if (mode == boundary::explicit_commit) {
                             co_await tx.commit();
                         } else if (mode == boundary::statement) {
                             (void)co_await tx.execute(driver == db_driver::mariadb ? "ALTER TABLE " + table + " COMMENT = 'committed'" : "COMMIT");
+                        } else if (mode == boundary::chained_statement) {
+                            (void)co_await tx.execute("COMMIT AND CHAIN");
+                        } else if (mode == boundary::restart) {
+                            (void)co_await tx.execute("START /* restart */ TRANSACTION");
                         } else {
-                            (void)co_await tx.pipeline().execute("COMMIT").flush();
+                            (void)co_await tx.pipeline().execute(mode == boundary::pipeline ? "COMMIT" : "COMMIT AND CHAIN").flush();
                         }
                         throw db_error(backend_error_code::command_failed, driver, "late conflict", {.kind_ = db_error_kind::serialization_failure});
                     };

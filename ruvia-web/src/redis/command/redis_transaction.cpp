@@ -58,10 +58,7 @@ public:
     }
 
     [[nodiscard]] task<redis_value> execute_raw(redis_owned_command command) {
-        auto lane = acquire_lane(command_active_, "redis watched transaction already has a command in flight");
-        if (connection_tainted_) {
-            throw redis_error(backend_error_code::io_error, "watched transaction connection was tainted by an earlier failure");
-        }
+        auto lane = acquire_command();
         try {
             slots_.require_active(stop_.stop_requested());
             redis_pool::prepare_write_buffer(connection_.write_buffer(), command);
@@ -82,10 +79,7 @@ public:
     }
 
     [[nodiscard]] task<void> execute_direct(redis_owned_command command, redis_direct_sink& sink) {
-        auto lane = acquire_lane(command_active_, "redis watched transaction already has a command in flight");
-        if (connection_tainted_) {
-            throw redis_error(backend_error_code::io_error, "watched transaction connection was tainted by an earlier failure");
-        }
+        auto lane = acquire_command();
         std::exception_ptr sink_failure;
         try {
             slots_.require_active(stop_.stop_requested());
@@ -106,10 +100,7 @@ public:
     }
 
     [[nodiscard]] task<std::optional<std::vector<redis_value>>> execute_exec(redis_batch_wire commands) {
-        auto lane = acquire_lane(command_active_, "redis watched transaction already has a command in flight");
-        if (connection_tainted_) {
-            throw redis_error(backend_error_code::io_error, "watched transaction connection was tainted by an earlier failure");
-        }
+        auto lane = acquire_command();
         // Previously prepared commands must not run once this attempt leaves WATCH.
         scope_.seal();
         const auto queued_count = commands.size();
@@ -140,10 +131,7 @@ public:
     }
 
     [[nodiscard]] task<void> execute_discard() {
-        auto lane = acquire_lane(command_active_, "redis watched transaction already has a command in flight");
-        if (connection_tainted_) {
-            throw redis_error(backend_error_code::io_error, "watched transaction connection was tainted by an earlier failure");
-        }
+        auto lane = acquire_command();
         scope_.seal();
         connection_tainted_ = true;
         try {
@@ -161,6 +149,14 @@ public:
     watched_tx_outcome outcome_{watched_tx_outcome::pending};
 
 private:
+    [[nodiscard]] lane_lease acquire_command() {
+        auto lane = acquire_lane(command_active_, "redis watched transaction already has a command in flight");
+        if (connection_tainted_) {
+            throw redis_error(backend_error_code::io_error, "watched transaction connection was tainted by an earlier failure");
+        }
+        return lane;
+    }
+
     redis_pool& pool_;
     std::size_t slot_;
     redis_connection& connection_;

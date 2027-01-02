@@ -43,6 +43,7 @@ void validate_mariadb_parameters(std::span<const db_value> params);
 struct mariadb_statement_classification final {
     bool exclusive_{false};
     bool calls_routine_{false};
+    bool commits_previous_{false};
     bool names_session_tracking_{false};
     bool preparable_{true};
 };

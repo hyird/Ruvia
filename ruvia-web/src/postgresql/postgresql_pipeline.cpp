@@ -297,7 +297,8 @@ bool consume_flight_result(postgresql_pool& pool, std::size_t index, const postg
         throw postgresql_protocol_failure("PostgreSQL statement returned an unsupported result status");
     }
     if (status != PGRES_TUPLES_OK) {
-        if (require_commit && std::string_view(PQcmdStatus(result_value.get())) != "COMMIT") {
+        results.committed_ = std::string_view(PQcmdStatus(result_value.get())) == "COMMIT";
+        if (require_commit && !results.committed_) {
             results.failure_.emplace(backend_error_code::command_failed, db_driver::postgresql, "PostgreSQL transaction was not committed");
             return false;
         }

@@ -1027,7 +1027,7 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
                 pg_boundary = driver_type::classify_transaction_boundary(sql);
                 // A raw COMMIT or ROLLBACK can leave this lease in autocommit
                 // mode. Later writes survive rollback even without retries.
-                if (!driver_type::transaction_open(*slot(index).connection_).value_or(false)) {
+                if (pg_boundary == postgresql_single_boundary::commit || !driver_type::transaction_open(*slot(index).connection_).value_or(false)) {
                     progress = &commit;
                 }
             } else {
@@ -1065,7 +1065,7 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
             if (commit == db_statement_commit::possible && (started_outside_transaction || possible_maria_commit_on_error(sql))) {
                 transaction.record_boundary(false);
             }
-        } else if (commit == db_statement_commit::possible || (!session && failure && pg_boundary == postgresql_single_boundary::commit && is_ambiguous_db_commit_failure(failure))) {
+        } else if (commit == db_statement_commit::possible) {
             transaction.record_boundary(false);
         }
     } catch (...) {
