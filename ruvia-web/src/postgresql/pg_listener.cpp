@@ -262,11 +262,7 @@ public:
 
     static task<std::optional<pg_notification>> receive(std::shared_ptr<pg_listener_state> self, operation_options options) {
         operation_guard guard(*self);
-        if (self->closed()) {
-            co_return std::nullopt;
-        }
-        if (self->bound_options_.stop_token_.stop_requested()) {
-            self->close(false);
+        if (self->receive_ended()) {
             co_return std::nullopt;
         }
         auto& session = self->require_session();
@@ -283,43 +279,30 @@ public:
         worker_cancellation_registration cancellation;
         try {
             session.start(cancellation, deadline, linked.stop_token_, function_ref<void() noexcept>::from_member<&pg_listener_session::cancel_receive>(session));
-        } catch (const db_error&) {
-            if (self->bound_options_.stop_token_.stop_requested() && !options.stop_token_.stop_requested()) {
-                self->close(false);
-                co_return std::nullopt;
+            auto& connection = *session.pool_.slot(0).connection_;
+            // libpq may already have queued notifications during a command.
+            if (auto queued = take_notification(connection)) {
+                co_return queued;
             }
-            throw;
-        }
-        auto& connection = *session.pool_.slot(0).connection_;
-        // libpq already owns a FIFO, including notifications read during a
-        // command. Check cancellation before taking any entry from that FIFO.
-        if (auto queued = take_notification(connection)) {
-            co_return queued;
-        }
-        try {
             for (;;) {
                 // Drain bytes already available to libpq (including decrypted
                 // TLS data) before asking the OS for another readiness event.
                 (void)exchange_postgresql_io(connection, false);
+                if (self->receive_ended()) {
+                    co_return std::nullopt;
+                }
+                check_bounds(deadline, options.stop_token_);
                 if (auto next = take_notification(connection)) {
                     co_return next;
                 }
                 co_await wait_for_postgresql(session.pool_, 0, db_socket_readiness::read, deadline);
-                if (self->closed()) {
-                    co_return std::nullopt;
-                }
-                if (self->bound_options_.stop_token_.stop_requested() && !options.stop_token_.stop_requested()) {
-                    self->close(false);
+                if (self->receive_ended()) {
                     co_return std::nullopt;
                 }
                 check_bounds(deadline, options.stop_token_);
             }
         } catch (const db_error& error) {
-            if (self->closed() || error.code() == backend_error_code::closing) {
-                co_return std::nullopt;
-            }
-            if (self->bound_options_.stop_token_.stop_requested() && !options.stop_token_.stop_requested()) {
-                self->close(false);
+            if (self->receive_ended() || error.code() == backend_error_code::closing) {
                 co_return std::nullopt;
             }
             if (error.code() != backend_error_code::cancelled && error.code() != backend_error_code::timeout) {
@@ -373,6 +356,15 @@ private:
     [[nodiscard]] bool closed() const noexcept {
         const auto current = phase_.load(std::memory_order_acquire);
         return current == phase::closed || current == phase::retired || !worker().accepting();
+    }
+
+    // A bound stop ends the subscription even if the same cancellation
+    // also reached the per-call token while receive() was suspended.
+    [[nodiscard]] bool receive_ended() noexcept {
+        if (bound_options_.stop_token_.stop_requested()) {
+            close(false);
+        }
+        return closed();
     }
 
     [[nodiscard]] pg_listener_session& require_session() {

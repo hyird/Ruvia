@@ -157,7 +157,7 @@ bool db_slot_socket::same_underlying_socket(native_socket_type driver_socket) no
 #endif
 }
 
-std::error_code db_slot_socket::attach(native_socket_type driver_socket, bool verify_identity) noexcept {
+std::error_code db_slot_socket::attach(native_socket_type driver_socket, bool verify_identity) {
     if (driver_socket == invalid_socket) {
         return std::make_error_code(std::errc::bad_file_descriptor);
     }
@@ -192,22 +192,35 @@ std::error_code db_slot_socket::attach(native_socket_type driver_socket, bool ve
     if (duplicate == INVALID_SOCKET) {
         return std::error_code(::WSAGetLastError(), std::system_category());
     }
-    socket_.assign(protocol_info.iAddressFamily == AF_INET ? asio::ip::tcp::v4() : asio::ip::tcp::v6(), duplicate, ec);
-    if (ec) {
-        (void)::closesocket(duplicate);
-        return ec;
-    }
 #else
     const int duplicate = ::fcntl(driver_socket, F_DUPFD_CLOEXEC, 0);
     if (duplicate < 0) {
         return std::error_code(errno, std::system_category());
     }
+#endif
+    // Even the error_code overload can throw while allocating reactor state.
+    // Asio owns the duplicate only after assign succeeds.
+    struct pending_duplicate final {
+        native_socket_type handle_;
+        ~pending_duplicate() {
+            if (handle_ != invalid_socket) {
+#if defined(_WIN32)
+                (void)::closesocket(handle_);
+#else
+                (void)::close(handle_);
+#endif
+            }
+        }
+    } pending{duplicate};
+#if defined(_WIN32)
+    socket_.assign(protocol_info.iAddressFamily == AF_INET ? asio::ip::tcp::v4() : asio::ip::tcp::v6(), duplicate, ec);
+#else
     descriptor_.assign(duplicate, ec);
+#endif
     if (ec) {
-        (void)::close(duplicate);
         return ec;
     }
-#endif
+    pending.handle_ = invalid_socket;
     source_ = driver_socket;
     return {};
 }

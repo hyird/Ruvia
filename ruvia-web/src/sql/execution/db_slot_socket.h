@@ -132,7 +132,7 @@ struct db_slot_socket final {
     // connection startup, when the driver may replace its socket on multi-host
     // failover with one that reuses the same handle value), the underlying
     // kernel socket object is also verified before reusing the duplicate.
-    [[nodiscard]] std::error_code attach(native_socket_type driver_socket, bool verify_identity = false) noexcept;
+    [[nodiscard]] std::error_code attach(native_socket_type driver_socket, bool verify_identity = false);
     [[nodiscard]] readiness_awaiter wait(db_socket_readiness wanted) & noexcept {
         return readiness_awaiter(*this, wanted);
     }

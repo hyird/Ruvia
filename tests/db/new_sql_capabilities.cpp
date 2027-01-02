@@ -1072,7 +1072,7 @@ TEST(NewSqlCapabilities, LivePostgreSqlStreamStartErrorAndWriteInvalidation) {
 }
 
 TEST(NewSqlCapabilities, PgListenBindsExecutorConfigScopeAndBoundsReceive) {
-    test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::reaccept, {}, 4);
+    test::backend_startup_peer peer(test::backend_startup_peer::protocol::postgresql, false, test::backend_startup_peer::after_startup::reaccept, {}, 5);
     auto config = peer.config();
     config.read_timeout_ = std::nullopt;
     test::run_on_loop([&config](const worker_ref& loop, const worker_ref& worker) -> task<void> {
@@ -1096,15 +1096,15 @@ TEST(NewSqlCapabilities, PgListenBindsExecutorConfigScopeAndBoundsReceive) {
             standalone.close();
         }
 
-        // Bound stop_token ends receive() cleanly with std::nullopt (matching redis_subscription::read()).
-        {
+        // A bound stop ends the stream even when it also cancels the current read.
+        for (const bool same_token : {false, true}) {
             stop_source bound_stop;
             auto listener = pg_listen(db, {.stop_token_ = bound_stop.token()});
             co_await listener.connect();
             task_group group(worker);
             bool ended_cleanly = false;
-            const auto wait_receive = [&listener, &ended_cleanly]() -> task<void> {
-                const auto msg = co_await listener.receive();
+            const auto wait_receive = [&listener, &ended_cleanly, &bound_stop, same_token]() -> task<void> {
+                const auto msg = co_await listener.receive({.stop_token_ = same_token ? bound_stop.token() : stop_token{}});
                 ended_cleanly = !msg.has_value();
             };
             group.spawn(wait_receive());

@@ -3676,8 +3676,8 @@ auto report = ruvia::db_migrator::run(config, migrations);
 - `"ruvia/db_pg_types.h"`：纯同步叶子头（`pg_*` 枚举、`pg_cursor_count`、查询/游标/冲突选项结构）；
 - `"ruvia/db_pg_query.h"`：`pg_expr`、`pg_field_reference`（继承 `db_field_reference`） / `pg_column`、`pg_query`、PostgreSQL 执行自由函数（`pg_notify`、`pg_advisory_xact_lock`、`pg_try_advisory_xact_lock`、`pg_advisory_lock`、`pg_try_advisory_lock`、`pg_advisory_unlock`、`pg_advisory_unlock_all`、`pg_declare_cursor`、`pg_fetch_cursor`、`pg_close_cursor`）与 `pg_unnest_batch` / `pg_unnest_insert_options`；批量列须等长，追加失败不留下半列。日期按 PostgreSQL 标量规则编码，支持 BC 和扩展年份，非法日期抛 `std::invalid_argument`；
 - `"ruvia/db_pg_listener.h"`：`pg_listener(worker, config)` 与自由函数 `pg_listen(const db_executor& db, operation_options = {})` 持有池外专用连接。按顺序等待 `connect()`、`listen(channel)`、`receive()`，退订用 `unlisten(channel)` / `unlisten_all()`。任务必须在所属 Worker 上启动，同一时刻只能有一个在途操作；
-  - `receive()` 返回的 `pg_notification` 包含 `channel_`、`payload_` 和 `backend_pid_`。任意线程调用 `close()` 或 Worker 停止时，接收返回 `std::nullopt`。
-  - 等待通知时取消或超时抛 `db_error`，保留订阅且不消费已排队的通知。传输失败或中断已发送但尚未收完结果的订阅命令会断开连接，须重新连接并订阅。
+  - `receive()` 返回的 `pg_notification` 包含 `channel_`、`payload_` 和 `backend_pid_`。任意线程调用 `close()`、Worker 停止、能力作用域失效或订阅绑定的令牌取消时，接收返回 `std::nullopt`。订阅与单次接收共用令牌时，取消也按订阅结束处理。
+  - 仅取消单次接收或等待通知超时时抛 `db_error`，保留订阅且不消费已排队的通知。传输失败或中断已发送但尚未收完结果的订阅命令会断开连接，须重新连接并订阅。
 - `"ruvia/db_pg_schema.h"`：DDL/过程/TimescaleDB 选项结构、`pg_procedure`、`pg_timescale`、`pg_schema`（零 `db_pg_query.h` / `db_executor.h` 依赖）；
 - `"ruvia/db_pg_repository.h"`：`pg_query_builder<E>`、`pg_write_query_builder<E>`。
 
