@@ -111,7 +111,13 @@ public:
         state_(state_value) {}
 
     void run() {
-        begin_run();
+        if (!begin_run()) {
+            // A stop latched while idle consumes this run, not the pending
+            // listener credentials and sockets for the next real startup.
+            invoke_stop_hooks(state_);
+            complete_unpublished_run();
+            return;
+        }
 
         try {
             build_and_publish_runtime();
@@ -191,12 +197,13 @@ public:
     }
 
 private:
-    void begin_run() {
+    [[nodiscard]] bool begin_run() {
         std::lock_guard lock(state_.mutex_);
         detail::ensure_app_not_running(state_.lifecycle_.active(), "app is already running");
         if (!state_.lifecycle_.begin_run()) {
             std::terminate();
         }
+        return !state_.lifecycle_.stop_requested();
     }
 
     void build_and_publish_runtime() {

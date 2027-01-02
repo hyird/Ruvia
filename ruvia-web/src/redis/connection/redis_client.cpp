@@ -24,6 +24,21 @@
 #include "transport/tls/client_tls.h"
 
 namespace ruvia::detail {
+namespace {
+
+void check_redis_startup(bool closing, const stop_token& stop, const operation_deadline& deadline) {
+    if (closing) {
+        throw redis_error(backend_error_code::closing, "redis client is closing");
+    }
+    if (stop.stop_requested()) {
+        throw redis_error(backend_error_code::cancelled, "redis connection cancelled");
+    }
+    if (deadline.expired()) {
+        throw redis_error(backend_error_code::timeout, "redis connection timed out");
+    }
+}
+
+}  // namespace
 
 redis_config_storage::redis_config_storage(const redis_config& config) :
     port_(config.port_),
@@ -68,15 +83,7 @@ task<void> redis_registry::connect(operation_options options) {
         return runtimes_[index]->connect({.timeout_ = deadline.timeout(), .stop_token_ = stop});
     },
         [this](const stop_token& stop, const operation_deadline& deadline) {
-        if (closing_) {
-            throw redis_error(backend_error_code::closing, "redis client is closing");
-        }
-        if (stop.stop_requested()) {
-            throw redis_error(backend_error_code::cancelled, "redis connection cancelled");
-        }
-        if (deadline.expired()) {
-            throw redis_error(backend_error_code::timeout, "redis connection timed out");
-        }
+        check_redis_startup(closing_, stop, deadline);
     },
         [this]() noexcept {
         for (auto& entry : runtimes_) {
@@ -130,39 +137,21 @@ redis_client_runtime::~redis_client_runtime() = default;
 
 task<void> redis_client_runtime::connect(operation_options options) {
     const auto timeout = operation_deadline(options.timeout_).constrained_by(config_.connect_timeout_);
-    const linked_operation_options linked({.timeout_ = timeout.timeout(), .stop_token_ = options.stop_token_}, preparation_stop_.token());
     if (config_.tls_.enabled()) {
-        std::optional<client_tls_config_storage> prepared;
-        std::exception_ptr failure;
+        const linked_operation_options linked({.timeout_ = timeout.timeout(), .stop_token_ = options.stop_token_}, preparation_stop_.token());
         try {
-            prepared.emplace(co_await prepare_client_tls_config(worker_, config_.tls_, linked.options()));
-        } catch (const std::bad_alloc&) {
-            throw;
-        } catch (...) {
-            failure = std::current_exception();
-        }
-        if (preparation_stop_.stop_requested()) {
-            throw redis_error(backend_error_code::closing, "redis client is closing");
-        }
-        if (options.stop_token_.stop_requested()) {
-            throw redis_error(backend_error_code::cancelled, "redis connection cancelled");
-        }
-        if (timeout.expired()) {
-            throw redis_error(backend_error_code::timeout, "redis connection timed out");
-        }
-        try {
-            if (failure) {
-                std::rethrow_exception(failure);
-            }
-            configure_client_tls_context(*tls_context_.native_handle(), *prepared);
+            auto prepared = co_await prepare_client_tls_config(worker_, config_.tls_, linked.options());
+            check_redis_startup(preparation_stop_.stop_requested(), options.stop_token_, timeout);
+            configure_client_tls_context(*tls_context_.native_handle(), prepared);
+            config_.tls_ = std::move(prepared);
         } catch (const redis_error&) {
             throw;
         } catch (const std::bad_alloc&) {
             throw;
         } catch (const std::exception& error) {
+            check_redis_startup(preparation_stop_.stop_requested(), options.stop_token_, timeout);
             throw redis_error(backend_error_code::connect_failed, error.what());
         }
-        config_.tls_ = std::move(*prepared);
     }
     // Every pool slot uses the same absolute startup budget.
     co_await general_.connect({.timeout_ = timeout.timeout(), .stop_token_ = options.stop_token_});

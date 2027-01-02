@@ -415,20 +415,31 @@ db_error db_pool<driver_type>::closing_error() const {
 
 template <typename driver_type>
 task<void> db_pool<driver_type>::connect(operation_options options) {
-    const operation_deadline timeout(options.timeout_);
+    const auto timeout = operation_deadline(options.timeout_).constrained_by(config_.connect_timeout_);
     leases_.require_active(options.stop_token_.stop_requested());
     if (!tls_prepared_) {
-        slot_pool::cancellation_guard cancellation(leases_, 0, options.stop_token_);
-        if (timeout.expired()) {
-            throw timed_out();
-        }
-        slots_[0].startup_stop_.emplace();
+        // Prepare once before admitting any slot. Reconnects reuse the same
+        // snapshot; no physical slot owns this pool-wide operation.
+        const linked_operation_options linked({.timeout_ = timeout.timeout(), .stop_token_ = options.stop_token_}, shutdown_stop_.token());
+        const auto check_startup = [&] {
+            leases_.require_active(options.stop_token_.stop_requested());
+            if (timeout.expired()) {
+                throw timed_out();
+            }
+        };
         try {
-            co_await ensure_tls_prepared(0, timeout.constrained_by(config_.connect_timeout_));
-        } catch (...) {
-            close_slot(0);
-            leases_.reset_abort(0);
+            auto prepared = co_await prepare_client_tls_config(worker(), config_.tls_, linked.options());
+            check_startup();
+            tls_storage_ = std::move(prepared);
+            tls_prepared_ = true;
+        } catch (const db_error&) {
             throw;
+        } catch (const std::bad_alloc&) {
+            throw;
+        } catch (const std::exception& error) {
+            check_startup();
+            throw db_error(backend_error_code::connect_failed, driver_type::driver, error.what(),
+                db_error_info{.kind_ = db_error_kind::connection_lost});
         }
     }
     co_await connect_slots_concurrently(
@@ -475,73 +486,6 @@ task<void> db_pool<driver_type>::join() & {
     }
     joined_ = true;
     co_await maintenance_scope_.join();
-}
-
-template <typename driver_type>
-void db_pool<driver_type>::wake_tls_waiters() noexcept {
-    for (std::size_t index = 0; index < slots_.size(); ++index) {
-        auto& s = slots_[index];
-        if (std::exchange(s.tls_waiting_, false)) {
-            if (auto continuation = std::exchange(s.deadline_continuation_, {})) {
-                (void)worker().defer_resume(continuation);
-            }
-        }
-    }
-}
-
-template <typename driver_type>
-task<void> db_pool<driver_type>::ensure_tls_prepared(std::size_t index, const operation_deadline& deadline) {
-    while (!tls_prepared_) {
-        require_connecting(index, deadline);
-        if (!config_.tls_.enabled()) {
-            tls_prepared_ = true;
-            co_return;
-        }
-        if (tls_preparing_) {
-            slot(index).tls_waiting_ = true;
-            try {
-                (void)co_await sleep(index, deadline.deadline(), deadline);
-            } catch (...) {
-                slot(index).tls_waiting_ = false;
-                throw;
-            }
-            slot(index).tls_waiting_ = false;
-            require_connecting(index, deadline);
-            continue;
-        }
-
-        tls_preparing_ = true;
-        try {
-            operation_options tls_options;
-            tls_options.timeout_ = deadline.timeout();
-            tls_options.stop_token_ = slot(index).startup_stop_ ? slot(index).startup_stop_->token() : shutdown_stop_.token();
-            auto prepared = co_await prepare_client_tls_config(worker(), config_.tls_, tls_options);
-            tls_storage_ = std::move(prepared);
-            tls_prepared_ = true;
-            tls_preparing_ = false;
-            wake_tls_waiters();
-            require_connecting(index, deadline);
-            co_return;
-        } catch (const db_error&) {
-            tls_preparing_ = false;
-            wake_tls_waiters();
-            throw;
-        } catch (const std::bad_alloc&) {
-            tls_preparing_ = false;
-            wake_tls_waiters();
-            throw;
-        } catch (const std::exception& error) {
-            tls_preparing_ = false;
-            wake_tls_waiters();
-            require_connecting(index, deadline);
-            throw db_error(backend_error_code::connect_failed, driver_type::driver, error.what(),
-                db_error_info{.kind_ = db_error_kind::connection_lost});
-        } catch (...) {
-            tls_preparing_ = false;
-            wake_tls_waiters();
-            throw;
-        }
-    }
 }
 
 db_connection_lease::~db_connection_lease() {
@@ -652,10 +596,6 @@ void db_pool<driver_type>::close_slot(std::size_t index) noexcept {
     auto& slot_ref = slots_[index];
     slot_ref.close_requested_ = true;
     state_.sync_slot_connectivity(index);
-    slot_ref.tls_waiting_ = false;
-    if (slot_ref.startup_stop_) {
-        slot_ref.startup_stop_->request_stop();
-    }
     slot_ref.resolver_.cancel();
     if (slot_ref.wait_active_) {
         if (auto continuation = std::exchange(slot_ref.deadline_continuation_, {})) {
@@ -704,17 +644,11 @@ task<void> db_pool<driver_type>::open_slot(std::size_t index, const operation_de
     if (slot_ref.connected_) {
         co_return;
     }
-    leases_.throw_if_aborted(index);
     const operation_deadline deadline_value = timeout.constrained_by(config_.connect_timeout_);
-    slot_ref.startup_stop_.emplace();
     try {
-        co_await ensure_tls_prepared(index, deadline_value);
         require_connecting(index, deadline_value);
         co_await driver_type::connect(*this, index, deadline_value);
-        leases_.throw_if_aborted(index);
-        if (deadline_value.expired()) {
-            throw timed_out();
-        }
+        require_connecting(index, deadline_value);
         slot_ref.connected_ = true;
         state_.sync_slot_connectivity(index);
     } catch (...) {

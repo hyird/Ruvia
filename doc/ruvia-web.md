@@ -177,7 +177,7 @@ flowchart LR
 - **两类配置**：普通 setter 与继承自 `dispatch_configuration<application>` 的分发配置只接受停机态应用，运行中调用抛 `std::logic_error`；继承自 `listener_controls` 的运行期监听控制（[`"ruvia/http_server.h"`](#api-http-server-h)）只接受运行中的应用。
 - **`run()` = start + wait**：绑定并服务到 `request_stop()`，所有 worker 退役后返回；可在返回后再次 `run()`。首个准备/启动/worker 失败重抛给调用方（由调用方打印）；被它取代的后续失败写到 stderr，同类 worker 失败合并成一行并附计数。
 - **停止即断连**：`request_stop()` 任意线程可调；无排空阶段——停止准入（取消待决 accept 与 QUIC 接收）→ 立即关闭全部连接（HTTP/1、HTTP/2、WebSocket、隧道不发最终响应、`GOAWAY` 或关闭握手；HTTP/3 发送 `CONNECTION_CLOSE(H3_NO_ERROR)`）→ 处理器观察到 `context::stop_token()` → 停止 worker I/O 后 join 后台操作。停机态发出的请求锁存到下次 `run()`，该次直接返回不服务；启动期间请求立即回滚启动。
-- **TLS 凭据加载时机**：`append_listener()` / `set_listeners()` 只拥有配置不读文件；`run()` 在启动 worker 前加载并校验 TLS 凭据，失败从 `run()` 传播。替换已暂存的监听配置会清除其秘密并关闭任何未被消费的继承 socket。
+- **TLS 凭据加载时机**：`append_listener()` / `set_listeners()` 只拥有配置不读文件；`run()` 在启动 worker 前加载并校验 TLS 凭据，失败从 `run()` 传播。若已在停机态请求停止，本次 `run()` 只执行停止钩子，暂存凭据和继承 socket 留到下次启动。替换已暂存的监听配置会清除其秘密并关闭任何未被消费的继承 socket。
 - **失败与重试**：加载暂存监听失败时，不保留该批的部分结果，之前已加载且未被替换的监听仍有效。凭据材料和继承句柄不能重复消费，修正加载失败的配置后须重新提交。整批加载成功后，即使后续启动失败，也可以用已加载定义再次运行。
 
 ```cpp
@@ -3785,7 +3785,7 @@ PostgreSQL 15 起，`regexp_replace` 的起始位置和匹配序号可直接绑�
 - `port_`：缺省取驱动标准端口 3306 / 5432；显式值先检查再窄化且必须非零。无 `tcp_` 策略（驱动库自行建 socket）。`port_number` 见 [`ip_address.h`](ruvia-http.md#api-ip-address-h)
 - `tls_`：出站 TLS 配置，见 [`client_transport_config.h`](#api-client-transport-config-h)；PostgreSQL 与 MariaDB 支持内存 PEM、加密私钥及 `server_name_` / 主机名校验，拒绝 `insecure_skip_verify`
 - `pool_size_per_worker_`：启动时打开；强类型保证 `>= 1`（传入 `0` 抛 `std::invalid_argument`）
-- `connect_timeout_`：建连期限；`std::nullopt` 关闭。整数 chrono 输入向上取整为毫秒并在窄化前饱和（以下各超时同）。`timeout_duration` 见 [`timeout_duration.h`](ruvia-core.md#api-timeout-duration-h)
+- `connect_timeout_`：启动时 TLS 凭据准备与全部池连接共用一个建连期限，后续单槽重连单独计时；`std::nullopt` 关闭。整数 chrono 输入向上取整为毫秒并在窄化前饱和（以下各超时同）。`timeout_duration` 见 [`timeout_duration.h`](ruvia-core.md#api-timeout-duration-h)
 - `read_timeout_`：单次 socket 可读等待上限（毫秒精度，含独占事务与流），两种驱动均适用
 - `write_timeout_`：单次 socket 可写等待上限
 - `command_timeout_`：单条语句期限

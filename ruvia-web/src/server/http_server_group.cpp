@@ -197,33 +197,18 @@ const ruvia::env& http_server_group_state::env() const noexcept {
 }
 
 void http_server_group_state::clear_trusted_proxies() {
-    {
-        std::lock_guard lock(config_mutex_);
-        require_open();
-        if (startup_requested_) {
-            throw std::logic_error("cannot change trusted proxies after HTTP server group startup");
-        }
-    }
-    std::vector<http_client_ip_extractor> candidates(workers_.size());
+    // Workers keep their default extractors until start consumes this override.
     std::optional<std::vector<http_client_ip_extractor>> retired;
-    {
-        std::lock_guard lock(config_mutex_);
-        require_open();
-        if (startup_requested_) {
-            throw std::logic_error("cannot change trusted proxies after HTTP server group startup");
-        }
-        retired = std::exchange(staged_trusted_proxies_, std::move(candidates));
+    std::lock_guard lock(config_mutex_);
+    require_open();
+    if (startup_requested_) {
+        throw std::logic_error("cannot change trusted proxies after HTTP server group startup");
     }
+    retired.swap(staged_trusted_proxies_);
 }
 
 void http_server_group_state::trusted_proxies(trusted_proxy_config config) {
-    {
-        std::lock_guard lock(config_mutex_);
-        require_open();
-        if (startup_requested_) {
-            throw std::logic_error("cannot change trusted proxies after HTTP server group startup");
-        }
-    }
+    require_stopped("cannot change trusted proxies after HTTP server group startup");
     http_server_options validated;
     validated.set_trusted_proxies(config);
     std::vector<http_client_ip_extractor> candidates;

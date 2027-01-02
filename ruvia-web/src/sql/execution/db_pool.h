@@ -284,8 +284,6 @@ struct db_slot final {
     // it immediately would leave the queued Asio handler dangling.
     bool wait_active_{false};
     bool close_requested_{false};
-    bool tls_waiting_{false};
-    std::optional<stop_source> startup_stop_;
     // An operation of the transaction or stream holding this slot is running.
     // Its deadline already ends no later than lease_timeout_, so the lease
     // timer leaves it to that deadline.
@@ -486,8 +484,6 @@ private:
     [[nodiscard]] db_statement_policy resolve_statement_policy(std::optional<db_statement_policy> policy) const noexcept {
         return policy.value_or(config_.statement_policy_);
     }
-    task<void> ensure_tls_prepared(std::size_t index, const operation_deadline& deadline);
-    void wake_tls_waiters() noexcept;
     task<void> rollback_cleanup_task(db_connection_lease connection, db_query_cache_state* cache, db_write_set& pending_invalidation);
 
     class transaction_operation;
@@ -509,7 +505,6 @@ private:
     stop_source shutdown_stop_{};
     bool joined_{false};
     bool tls_prepared_{false};
-    bool tls_preparing_{false};
     slot_pool leases_;
     // Resolvers borrow the scheduler's worker; groups hold its leases.
     contiguous_slots slots_;

@@ -615,6 +615,9 @@ TEST(Ruvia, failed_credential_batch_keeps_existing_listeners_without_publishing_
     app.clear_start_hooks().add_start_hook([&app] {
         app.request_stop();
     });
+    // A latched stop must leave even an invalid batch intact for the next startup.
+    app.request_stop();
+    app.run();
     EXPECT_THROW(app.run(), std::system_error);
 
     arm_start_hook(app);
