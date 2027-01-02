@@ -18,7 +18,7 @@ using namespace ruvia;
 
 TEST(Ruvia, website_header_and_json_binding_validate_before_controller) {
     test_app app;
-    app.routes(website::controller::routes);
+    app.controller<website::controller>();
     auto request = test_request::post("/websites");
     const auto missing = app.dispatch(request.json(R"({"name":"","port":0})"));
     ASSERT_EQ(missing.status(), http_status::bad_request);
@@ -70,7 +70,7 @@ TEST(Ruvia, website_live_insert_and_primary_key_conflict) {
         ran = true;
         SCOPED_TRACE(static_cast<int>(driver));
         test_app app;
-        app.install(use_db(*config)).routes(website::controller::routes).routes([](routes& r) {
+        app.install(use_db(*config)).controller<website::controller>().routes([](routes& r) {
             r.post("/setup", [](buffered_context& c) -> task<http_response> {
                 (void)co_await db(c).execute("CREATE TEMPORARY TABLE websites (name VARCHAR(128) PRIMARY KEY, port INTEGER NOT NULL, description VARCHAR(1024))");
                 co_return response::text("ready");

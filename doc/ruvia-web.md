@@ -40,7 +40,7 @@ find_package(ruvia REQUIRED COMPONENTS web)
 target_link_libraries(my_service PRIVATE ruvia::web)
 ```
 
-Web 依赖 OpenSSL 3.0+；HTTP/3 另需 `ngtcp2` 和 `ngtcp2_crypto_ossl`。路由由 `host.routes(fn)` 显式装配，普通静态库无需特殊链接标志。
+Web 依赖 OpenSSL 3.0+；HTTP/3 另需 `ngtcp2` 和 `ngtcp2_crypto_ossl`。路由由 `host.controller<T>()` 或 `host.routes(fn)` 显式装配，普通静态库无需特殊链接标志。
 
 <a id="web-headers"></a>
 
@@ -74,7 +74,7 @@ private:
 int main() {
     try {
         ruvia::app()
-            .routes(hello_controller::routes)
+            .controller<hello_controller>()
             .append_listener({.address_ = "0.0.0.0", .service_ = ruvia::http_service{.port_ = 8080}})
             .set_workers({.process_signal_handlers_ = ruvia::process_signal_handler_policy::install})
             .run();
@@ -85,7 +85,7 @@ int main() {
 }
 ```
 
-- **路由与控制器**：业务模块用 `final` 可默认构造的控制器，只公开 `static void routes(ruvia::routes&)`，在其中绑定私有处理函数。通过 `host.routes(hello_controller::routes)` 显式装配到任意宿主（`application`、`http_server`、`http_server_group`、`test_app`、`router`），见 [6.1](#api-routes-h)。
+- **路由与控制器**：业务模块用 `final` 可默认构造的控制器，只公开 `static void routes(ruvia::routes&)`，在其中绑定私有处理函数。通过 `host.controller<hello_controller>()` 显式装配到任意宿主（`application`、`http_server`、`http_server_group`、`test_app`、`router`），见 [6.1](#api-routes-h)。
 - **配置**：`ruvia::app()` 的 setter 只接受左值宿主并在停止态生效，`run()` 阻塞到 `request_stop()` 后全部 Worker 退役（[4.1](#api-app-h)）。
 - **监听**：`listen_config` 的字段与 TLS / HTTP/3 监听见 [5.1](#api-http-server-h)。
 - **完整示例**：[http_server.cpp](../examples/http_server.cpp)（路由组、中间件、错误处理器、请求上下文与流式响应）、[runtime_ops.cpp](../examples/runtime_ops.cpp)（`.env`、压缩、CORS、TLS、运维探针与回调）、[testing.cpp](../examples/testing.cpp)（内存测试）；全部示例索引见 [README.md](README.md)。
@@ -174,7 +174,7 @@ flowchart LR
 源码：[`app.h`](../ruvia-web/include/ruvia/app.h)
 
 - **单例**：`ruvia::app()` 返回进程唯一的 `application&`；类不可构造、复制，所有配置入口均为左值限定（`&`）。
-- **路由装配**：停机态通过 `app().routes(fn)` 显式装配领域路由声明函数（可多次调用组合模块，`clear_routes()` 清空），不依赖全局静态初始化器；启用路由监听时才编译路由计划并按 `(host, worker, Controller)` 构造每 Worker 独立控制器实例。只服务连接或请求流时不构造控制器。首次动态加入路由监听与启动时使用相同的路由规则和每 Worker 实例隔离。
+- **路由装配**：停机态通过 `app().controller<T>()` 注册控制器或用 `app().routes(fn)` 声明路由（可多次调用组合模块，`clear_routes()` 清空），不依赖全局静态初始化器；启用路由监听时才编译路由计划并按 `(host, worker, Controller)` 构造每 Worker 独立控制器实例。只服务连接或请求流时不构造控制器。首次动态加入路由监听与启动时使用相同的路由规则和每 Worker 实例隔离。
 - **两类配置**：普通 setter 与继承自 `dispatch_configuration<application>` 的分发配置只接受停机态应用，运行中调用抛 `std::logic_error`；继承自 `listener_controls` 的运行期监听控制（[`"ruvia/http_server.h"`](#api-http-server-h)）只接受运行中的应用。
 - **`run()` = start + wait**：绑定并服务到 `request_stop()`，所有 worker 退役后返回；可在返回后再次 `run()`。首个准备/启动/worker 失败重抛给调用方（由调用方打印）；被它取代的后续失败写到 stderr，同类 worker 失败合并成一行并附计数。
 - **停止即断连**：`request_stop()` 任意线程可调；无排空阶段——停止准入（取消待决 accept 与 QUIC 接收）→ 立即关闭全部连接（HTTP/1、HTTP/2、WebSocket、隧道不发最终响应、`GOAWAY` 或关闭握手；HTTP/3 发送 `CONNECTION_CLOSE(H3_NO_ERROR)`）→ 处理器观察到 `context::stop_token()` → 停止 worker I/O 后 join 后台操作。停机态发出的请求锁存到下次 `run()`，该次直接返回不服务；启动期间请求立即回滚启动。
@@ -566,7 +566,7 @@ co_await std::move(prepared).activate();
 
 #### 独立宿主的启动和停止
 
-`http_server` 与 `http_server_group` 直接公开继承此基类，取得启动前监听、可信代理配置和任意线程可调用的 `request_stop()`。两者还分别直接公开继承 [`dispatch_configuration<自身>`](#api-dispatch-configuration-h)，由它提供 `routes(fn)` / `clear_routes()` 等分发配置。
+`http_server` 与 `http_server_group` 直接公开继承此基类，取得启动前监听、可信代理配置和任意线程可调用的 `request_stop()`。两者还分别直接公开继承 [`dispatch_configuration<自身>`](#api-dispatch-configuration-h)，由它提供 `controller<T>()` / `routes(fn)` / `clear_routes()` 等分发配置。
 
 - **配置期限**：`http_server` 在所属循环上配置，`http_server_group` 可在任意线程配置。仅取得 `start()` / `start(caller)` 返回的冷任务不封存配置；任务实际执行并封存后或已请求停止后，配置、读取和条件发布能力目录均抛 `std::logic_error`。`shutdown` 不重新开放配置。
 - **环境隔离**：`set_env()` 设置本宿主的环境快照，默认空。各成员上的 `context::env()` 和 `request_stream::env()` 读取该快照；共用同一 Worker 的不同宿主仍各自独立。
@@ -851,7 +851,7 @@ listen_cfg.tls_.identities_ = ruvia::tls_stored_identity{.store_ = store, .id_ =
 示例：[`http_server.cpp`](../examples/http_server.cpp)
 
 - **普通 `final` 控制器，零宏零基类**：控制器是普通的 `final`、可默认构造类，不需要任何类内宏、静态注册器或框架基类。路由注册直接接受成员函数指针（如 `&users_controller::show`）或任意可调用对象/lambda。违反 `final` 或不可默认构造在编译期被 `route_binding` 约束拦截。
-- **一次声明、每 `(host, worker, Controller)` 独立实例**：领域路由集中在 `controller::routes` 静态成员函数中声明，经 `host.routes(fn)` 装配到任意五大宿主（[`application`](#api-app-h)、[`http_server`](#api-http-server-h)、[`http_server_group`](#api-http-server-h)、[`test_app`](#api-test-app-h)、[`router`](#api-router-h)），可多次调用组合多个路由模块。路由计划在首次启用路由服务、`test_app` 首次 `dispatch()` 或 `router::freeze()` 时编译一次；每个 `(host, worker, Controller)` 独立默认构造一份控制器实例并在所属 worker 上退役销毁，处理器成员函数始终在所属 worker 上对该实例调用，可安全持有无锁成员状态。
+- **一次声明、每 `(host, worker, Controller)` 独立实例**：领域路由集中在 `controller::routes` 静态成员函数中声明，经 `host.controller<T>()` 装配到任意五大宿主（[`application`](#api-app-h)、[`http_server`](#api-http-server-h)、[`http_server_group`](#api-http-server-h)、[`test_app`](#api-test-app-h)、[`router`](#api-router-h)），可多次调用组合多个路由模块。路由计划在首次启用路由服务、`test_app` 首次 `dispatch()` 或 `router::freeze()` 时编译一次；每个 `(host, worker, Controller)` 独立默认构造一份控制器实例并在所属 worker 上退役销毁，处理器成员函数始终在所属 worker 上对该实例调用，可安全持有无锁成员状态。
 - **注册失败不留残项**：每次注册先保存方法、路径、协议和升级配置，再接管修饰符和处理器。`on()` / `all()` 一次登记整组方法，失败不会留下部分路由或待构造的处理器。`host.routes(fn)` 仅在 `fn` 正常返回后发布本批声明；回调内捕获单次注册的异常后可以继续声明其他路由。`test_app` 在注册回调中禁止重入配置或 `dispatch()`，`router` 禁止重入配置或 `freeze()`，违约抛 `std::logic_error`。
 - **实例隔离**：`on()` / `all()` 只保存一份可拷贝处理器和路由修饰符原型。每个 Worker 为每个显式方法分别构造可调用对象与路由中间件；成员函数仍按控制器类型共享实例，隐式 `HEAD` 使用 `GET` 的实例。单方法可传仅移动处理器，但仅限单 Worker；多 Worker 编译路由计划时抛 `std::invalid_argument`。
 
@@ -938,6 +938,7 @@ inline void user_routes(ruvia::routes& r) {
 - **生命周期守卫**：`application` 只在停机时接受配置；独立宿主只在 `start` 冷任务尚未封存配置且未请求停止时接受配置；`test_app` 须在首次 `dispatch()` 前配置，`router` 须在所属 Worker 上 `freeze()` 前配置。守卫拒绝时抛 `std::logic_error`。
 - **安装范围**：除 `router` 外，四种宿主可安装能力目录变更。`router` 不托管客户端，只能借入同 Worker 客户端；`test_app` 同时支持托管和借入。`bind_client` 不修改宿主目录，也不转移客户端的启动与收尾责任。
 - **清除与析构**：`clear_middlewares()`、`clear_worker_states()`、`clear_error_handler()` / `clear_error_handlers()`、`clear_not_found_handler()` / `clear_not_found_handlers()` 与 `clear_rate_limit()` 清除对应设置；被清除的处理器在宿主释放守卫后才销毁，其析构函数可重入宿主。
+- `controller<T>()` 要求 `T` 是可默认构造的 `final` 类，并公开 `static void routes(ruvia::routes&)`。注册时同步调用 `T::routes`，不提前构造实例。可链式注册多个控制器，也可混用 `routes(fn)`。
 - `routes(fn)` 同步调用，空回调抛 `std::invalid_argument`，正常返回才发布；`clear_routes` 不清中间件、回退、静态根或监听分发策略。
 - `use_at` 按解码后的完整路径段匹配，忽略末尾斜杠；`/admin` 匹配 `/%61dmin/x` 而非 `/administrator`。`/` 不是有效作用域。`on_error_at` / `on_not_found_at` 取最深前缀，拒绝等价重复和空处理器。
 - `use_worker_state<T>` 每种类型只能注册一次，空工厂或重复注册抛 `std::invalid_argument`。同一工厂可能由多个 Worker 并发调用；各自在本线程按注册顺序构造，允许直接返回不可移动对象。启动失败逆序销毁。
@@ -949,7 +950,7 @@ inline void user_routes(ruvia::routes& r) {
 
 源码：[`router.h`](../ruvia-web/include/ruvia/router.h)
 
-- **独立路由引擎**：显式拥有、worker 本地，不依赖 `application`。公有继承 `dispatch_configuration<router>`，与其他四大宿主一致，**唯一经 `.routes(fn)` 装配路由并经 `.clear_routes()` 清空**，共享同一 `compiled_route_plan` 路由编译与分发引擎（参数、HEAD 回退、OPTIONS/405/501、single-shot 中间件、限流、错误处理、URL 生成、缓冲子请求）。
+- **独立路由引擎**：显式拥有、worker 本地，不依赖 `application`。公有继承 `dispatch_configuration<router>`，与其他四大宿主一致，**通过 `.controller<T>()` 或 `.routes(fn)` 装配路由并经 `.clear_routes()` 清空**，共享同一 `compiled_route_plan` 路由编译与分发引擎（参数、HEAD 回退、OPTIONS/405/501、single-shot 中间件、限流、错误处理、URL 生成、缓冲子请求）。
 - **线程模型**：在所属 worker 上配置并 `freeze()`，再在同一 worker 的 `request_stream` 回调中 `co_await dispatch(stream)`。处理器、控制器与中间件实例属于本 router，并发请求只在该 worker 上交错；每个 worker 一个 router，不跨 worker 共享可变处理器。
 - **寿命**：router 保留其 worker；配置、封存以及最后一个所有者的析构都在该 worker 上执行。处理器捕获的引用须覆盖全部分发。分发任务保留已封存状态，router 门面不必长于该任务，但请求必须长于它。
 - **正文上限**：`dispatch(stream)` 接管前已读取的原始字节和已解码字节分别计入对应上限。已超限时直接按 `413` 处理；后续读取沿用收紧后的上限，不重置计数。
@@ -1000,7 +1001,7 @@ server.append_listener({
 });
 ```
 
-- **注册与封存**：`routes(fn)` 与 `clear_routes()` 仅限所属 Worker 在 `freeze()` 前执行，否则抛 `std::logic_error`。`freeze()` 成功后配置封存为只读。
+- **注册与封存**：`controller<T>()`、`routes(fn)` 与 `clear_routes()` 仅限所属 Worker 在 `freeze()` 前执行，否则抛 `std::logic_error`。`freeze()` 成功后配置封存为只读。
 - **运行时路径约束**：`r.get("/:page", handler, ruvia::where("page", matches_page))` 与 `r.group("/:admin", ruvia::where("admin", matches_admin), ...)` 可用捕获配置的闭包。谓词被路由计划持有，须支持跨 Worker 并发只读调用，引用捕获必须覆盖分发寿命；不要在谓词中阻塞或保留传入的视图。
 - **升级路由**：WebSocket/隧道路由的中间件链终端经 `request_stream::accept_websocket()` / `accept_tunnel()` 握手（CONNECT 回 `200`，HTTP/1.1 Upgrade 回 `101`），再以已协商上下文与会话对象运行处理器；握手被拒绝或请求未提供升级时回答 `400`，不运行处理器。见 [`request_stream.h`](#api-request-stream-h)。
 - **借入客户端与状态**：`.install(ruvia::bind_client(client, alias))` 与 `bind_worker_state` 把调用方拥有的客户端/状态借给本 router 分发的请求，使 `ruvia::http(c, alias)`、`ruvia::db(c, alias)`、`ruvia::redis(c, alias)`、`c.worker_state<T>()` 以及 [`session_middleware`](#api-session-h) 等可用。同类客户端按别名、状态按类型优先选用 router 的显式绑定；未命中时回退到宿主注册。
@@ -2771,7 +2772,7 @@ void validate(const create_input& m, ruvia::validator& v) {
 
 #### 业务模块：创建网站
 
-按业务归档七个文件。调用方只引入 `website/controller.h`，在已安装默认数据库的宿主上调用 `host.routes(website::controller::routes)`。将三个 `.cpp` 一起编译链接；不需要服务基类、注册表、仓储包装或独立的路由文件。
+按业务归档七个文件。调用方只引入 `website/controller.h`，在已安装默认数据库的宿主上调用 `host.controller<website::controller>()`。将三个 `.cpp` 一起编译链接；不需要服务基类、注册表、仓储包装或独立的路由文件。
 
 | 文件 | 职责 |
 |---|---|
@@ -2799,9 +2800,9 @@ void website::controller::routes(ruvia::routes& r) {
 
 ```cpp
 ruvia::app()
-    .routes(website::controller::routes)
-    .routes(user::controller::routes)
-    .routes(account::controller::routes);
+    .controller<website::controller>()
+    .controller<user::controller>()
+    .controller<account::controller>();
 ```
 
 ```http
@@ -3182,7 +3183,7 @@ if (const auto bearer = ruvia::extract_bearer_token(authorization)) {
 
 源码：[`test_app.h`](../ruvia-web/include/ruvia/test_app.h)
 
-- **真实链路**：只服务通过 `.routes(fn)` 显式装配的路由（默认为空），以与 `application::run()` 相同的路由计划编译并定型生产路由表；请求经过请求准入（正文上限、限流）、路由、组/路由/全局中间件、校验器、前缀与应用级 `not_found`/`on_error` 兜底、`url_for`、worker 状态与响应尾段（CORS、内容编码、错误恢复），行为与运行中服务器一致。私有 worker 由与服务器 worker 相同的能力链启动和退役。
+- **真实链路**：只服务通过 `.controller<T>()` 或 `.routes(fn)` 显式装配的路由（默认为空），以与 `application::run()` 相同的路由计划编译并定型生产路由表；请求经过请求准入（正文上限、限流）、路由、组/路由/全局中间件、校验器、前缀与应用级 `not_found`/`on_error` 兜底、`url_for`、worker 状态与响应尾段（CORS、内容编码、错误恢复），行为与运行中服务器一致。私有 worker 由与服务器 worker 相同的能力链启动和退役。
 - **默认服务器配置**：未调用 `set_server_config()` 时使用默认 [`server_config`](#api-http-server-h)。
 - **范围**：仅缓冲响应路由（含 404/405/501/`OPTIONS` 兜底）；流式/SSE/WebSocket 路由请改用真实回环服务器测试。测试需要访问出站 HTTP、数据库或 Redis 时，可在 `app.worker()` 上构造独立的 `http_client` / `db_client` / `redis_client` 并经 `.install(ruvia::bind_client(client, alias))`（或专用 `.install(ruvia::bind_http_client(...))` / `.install(ruvia::bind_db(...))` / `.install(ruvia::bind_redis(...))`）借入 `test_app`。
 - **隔离环境变量**：`test_app` 默认持空 `ruvia::env{}`，与宿主机环境变量隔离，按需经 `set_env(...)` 注入测试配置。

@@ -48,6 +48,13 @@ public:
     host_type& routes(fn_type&& configure) & RUVIA_LIFETIMEBOUND {
         return apply_routes(detail::bind_route_configurator(configure));
     }
+
+    template <detail::route_controller controller_type>
+        requires std::convertible_to<decltype(&controller_type::routes), void (*)(::ruvia::routes&)>
+    host_type& controller() & RUVIA_LIFETIMEBOUND {
+        return routes(controller_type::routes);
+    }
+
     host_type& clear_routes() & RUVIA_LIFETIMEBOUND;
 
     // Routers borrow the dispatching worker's capabilities; only worker

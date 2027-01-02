@@ -282,6 +282,9 @@ struct parse_route_params<session_type, return_type, route_type_list<first_arg, 
     using requested_models = typename models_check::models;
 };
 
+template <typename controller_type>
+concept route_controller = std::is_final_v<controller_type> && std::is_default_constructible_v<controller_type>;
+
 template <typename raw_handler_type, typename explicit_models_type, typename session_type, bool allow_auto_json_body>
 struct route_binding final {
 private:
@@ -292,8 +295,7 @@ private:
         if constexpr (!sig::valid || !sig::is_member) {
             return true;
         } else {
-            using ctrl = typename sig::controller_type;
-            return std::is_final_v<ctrl> && std::is_default_constructible_v<ctrl>;
+            return route_controller<typename sig::controller_type>;
         }
     }
 

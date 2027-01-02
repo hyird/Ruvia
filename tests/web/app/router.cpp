@@ -1284,6 +1284,13 @@ std::atomic<int> g_destroy_thread_mismatches{0};
 
 class tracked_controller final {
 public:
+    static void routes(ruvia::routes& r) {
+        auto g1 = r.group("/g1");
+        g1.get("/a", &tracked_controller::ping_a);
+        auto g2 = r.group("/g2");
+        g2.get("/b", &tracked_controller::ping_b);
+    }
+
     tracked_controller() :
         owner_thread_(std::this_thread::get_id()) {
         g_constructed.fetch_add(1, std::memory_order_relaxed);
@@ -1308,13 +1315,6 @@ private:
     std::thread::id owner_thread_;
     int hits_{0};
 };
-
-inline void tracked_routes(ruvia::routes& r) {
-    auto g1 = r.group("/g1");
-    g1.get("/a", &tracked_controller::ping_a);
-    auto g2 = r.group("/g2");
-    g2.get("/b", &tracked_controller::ping_b);
-}
 }  // namespace controller_lifecycle_test
 
 TEST(Ruvia, controller_instances_are_shared_within_host_worker_and_isolated_across_hosts_and_workers) {
@@ -1326,10 +1326,10 @@ TEST(Ruvia, controller_instances_are_shared_within_host_worker_and_isolated_acro
     {
         ruvia::test_app host_a;
         ruvia::test_app host_b;
-        host_a.routes(tracked_routes).routes([](ruvia::routes& r) {
+        host_a.controller<tracked_controller>().routes([](ruvia::routes& r) {
             r.on({ruvia::http_known_method::get, ruvia::http_known_method::post}, "/module", &tracked_controller::ping_b);
         });
-        host_b.routes(tracked_routes);
+        host_b.controller<tracked_controller>();
         const auto a1 = host_a.dispatch(ruvia::test_request::get("/g1/a"));
         const auto a2 = host_a.dispatch(ruvia::test_request::get("/g2/b"));
         const auto a3 = host_a.dispatch(ruvia::test_request::post("/module"));
@@ -1362,7 +1362,7 @@ TEST(Ruvia, controller_instances_are_shared_within_host_worker_and_isolated_acro
         ruvia::test_app failing;
         const auto lifetime = std::make_shared<public_router_test::lifetime>();
         lifetime->fail_ = true;
-        failing.routes(tracked_routes).use<public_router_test::counted_middleware>(lifetime);
+        failing.controller<tracked_controller>().use<public_router_test::counted_middleware>(lifetime);
         EXPECT_THROW((void)failing.dispatch(ruvia::test_request::get("/g1/a")), std::runtime_error);
         EXPECT_EQ(g_constructed.load(), 3);
         EXPECT_EQ(g_destroyed.load(), 3);
@@ -1381,7 +1381,7 @@ TEST(Ruvia, controller_instances_are_shared_within_host_worker_and_isolated_acro
         const auto loop0 = pool.worker(0);
         std::array loops{loop0, pool.worker(1)};
         ruvia::http_server_group group(loops);
-        group.routes(tracked_routes);
+        group.controller<tracked_controller>();
         group.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port()}});
         loop0.submit(group.start(loop0)).take_value().take_value();
         const auto raw = ruvia::test::exchange(probe_io, port.endpoint(), "GET /g1/a HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
@@ -1400,14 +1400,14 @@ TEST(Ruvia, controller_instances_are_shared_within_host_worker_and_isolated_acro
         asio::io_context probe_io;
         ruvia::test::tcp_port_reservation routes_port(probe_io), stream_port(probe_io);
         ruvia::http_server bad_server(loop);
-        bad_server.routes(tracked_routes).append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = stream_port.endpoint().port(), .dispatch_ = ruvia::http_dispatch::request_stream}});
+        bad_server.controller<tracked_controller>().append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = stream_port.endpoint().port(), .dispatch_ = ruvia::http_dispatch::request_stream}});
         EXPECT_THROW(co_await bad_server.start(), std::invalid_argument);
 
         ruvia::http_server server(loop, {.request_stream_ = [](ruvia::request_stream& s) -> ruvia::task<void> {
             s.response().set(ruvia::response::text("raw-stream:" + std::string(s.request().path())));
             co_return;
         }});
-        server.routes(tracked_routes);
+        server.controller<tracked_controller>();
         server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = routes_port.endpoint().port(), .dispatch_ = ruvia::http_dispatch::routes}});
         server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = stream_port.endpoint().port(), .dispatch_ = ruvia::http_dispatch::request_stream}});
         co_await server.start();

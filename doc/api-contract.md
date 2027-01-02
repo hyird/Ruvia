@@ -96,7 +96,7 @@ Worker 共享配置和不可变快照，不共享事件循环、连接、控制�
 
 - 配置用 `add_*` / `append_*` 追加、`set_*` 覆盖、`clear_*` / `disable_*` 清空或禁用。不要借用临时宿主。
 - `application`、`http_server`、`http_server_group` 用 `append_listener`、`set_listeners`、`clear_listeners` 管理监听。HTTP 和 HTTPS 默认按路由分发，混合服务共用 `https_.dispatch_`。未命中默认 `404`。请求流须选 `http_dispatch::request_stream`，原始连接选 `connection_service`；缺少回调抛 `std::invalid_argument`，不自动切换。
-- 上述宿主与 `test_app`、`router` 共享 [路由配置](ruvia-web.md#api-dispatch-configuration-h)。用 `routes(fn)` / `clear_routes()` 装配或清空路由。控制器须为可默认构造的 `final` 类，每个 `(host, worker, Controller)` 一个实例。按值注册的中间件须满足 `std::copy_constructible`。请求流和原始连接绕过路由、中间件、限流与回退，不影响 Worker 状态和已安装能力。
+- 上述宿主与 `test_app`、`router` 共享 [路由配置](ruvia-web.md#api-dispatch-configuration-h)。用 `controller<T>()` 自动调用 `T::routes`，用 `routes(fn)` 注册普通回调，`clear_routes()` 清空两者声明的路由。控制器须为可默认构造的 `final` 类，每个 `(host, worker, Controller)` 一个实例。按值注册的中间件须满足 `std::copy_constructible`。请求流和原始连接绕过路由、中间件、限流与回退，不影响 Worker 状态和已安装能力。
 - 除 `router` 外均支持静态根、`install(...)` 与[能力快照](ruvia-web.md#api-worker-capability-h)读写。只有 `router` 和 `test_app` 可用 `bind_client` 借用同 Worker 客户端。独立宿主在 `start` 开始执行并封存配置后或请求停止后拒绝修改。`shutdown` 等待会话、托管能力和静态根刷新任务退出，不停止调用方循环。外部发布者由调用方刷新。
 - `RUVIA_MODEL(...);` 和 `RUVIA_ENUM(...);` 的分号由调用方书写。SQL 实体、投影和 Redis 实体都用 `RUVIA_MODEL` 声明。
 
