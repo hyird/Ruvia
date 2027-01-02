@@ -547,6 +547,9 @@ TEST(Ruvia, multipart_subtype_parameters_are_checked_after_decoding) {
     for (const auto type : {"application/atom+xml;type=article", "application/atom+xml;type*1=feed", "text/csv;header=yes", "text/csv;header*1=present", "text/csv;header*0=absent;header*1=x", R"(text/csv;header="")"}) {
         expect_both_fail(wire(type), options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
     }
+    constexpr std::string_view sip = "message/sipfrag; version*1=10; VERSION*0*=us-ascii''2%2E";
+    expect_both_parsers(wire(sip), options, std::array{expected_part{"file", "data", std::nullopt, sip}});
+    expect_both_fail(wire("message/sip; version*0=2.; version*1=x"), options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
     constexpr std::string_view markdown = "text/markdown; charset*1=8; charset*0*=us-ascii''UTF%2D; variant*1=Mark; variant*0*=us-ascii''Comm%6Fn";
     expect_both_parsers(wire(markdown), options, std::array{expected_part{"file", "data", std::nullopt, markdown}});
     for (const auto type : {"text/markdown;charset=utf-8;variant*=utf-8''a%C3%A9", "text/markdown;charset=utf-8;variant*1=Mark", R"(text/markdown;charset=utf-8;variant="")"}) {

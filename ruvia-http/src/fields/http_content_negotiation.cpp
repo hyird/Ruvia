@@ -191,6 +191,9 @@ enum class parameter_role : std::uint8_t { media_type,
         if (http_ascii_equals_ignore_case(parts.subtype_, "http") && (http_ascii_equals_ignore_case(parts.type_, "message") || http_ascii_equals_ignore_case(parts.type_, "application"))) {
             return valid_encapsulated_http_parameter(name, value);
         }
+        if (http_ascii_equals_ignore_case(name, "version") && is_sip_message(parts.type_, parts.subtype_)) {
+            return valid_http_sip_version(value);
+        }
         if (parts.equals("message", "partial") && http_ascii_equals_ignore_case(name, "id")) {
             return value != "\"\"";
         }
@@ -410,6 +413,8 @@ struct http_media_type_parameters final {
             }
         } else if (charset && parameter_value.empty() && (parts.equals("text", "calendar") || parts.equals("text", "csv") || parts.equals("text", "vcard"))) {
             parameter_value = "UTF-8";  // RFC 5545 §3.1.4, RFC 7111 §5.1 and RFC 6350 §3.1.
+        } else if (parameter_value.empty() && http_ascii_equals_ignore_case(name, "version") && is_sip_message(parts.type_, parts.subtype_)) {
+            parameter_value = "2.0";  // RFC 3261 §27.5 and RFC 3420 §5.
         }
         if (parameter_value.empty()) {
             return false;
@@ -1033,7 +1038,8 @@ bool media_offer::constrain(std::string_view name, std::string_view value, bool 
             : http_ascii_equals_ignore_case(name, "format")             ? implicit_format
             : http_ascii_equals_ignore_case(name, "delsp")              ? 4U
             : http_ascii_equals_ignore_case(name, "permission")         ? 8U
-                                                                        : 16U;
+            : http_ascii_equals_ignore_case(name, "mode")               ? 16U
+                                                                        : 32U;
         if ((state.defaults_ & bit) != 0) {
             return false;
         }

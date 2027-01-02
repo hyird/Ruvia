@@ -145,6 +145,11 @@ TEST(Ruvia, chunked_body_decoder_failures_bare_lf_quota_reset_and_replay) {
     ASSERT_TRUE(frag_cr.decode("1;x=y\r").holds<decode_need_input>());
     expect_failure(frag_cr.decode("1;x=y\rZ"), http1_chunk_decode_error::invalid_framing);
     expect_failure(frag_cr.decode("1;x=y\r\nx\r\n"), http1_chunk_decode_error::invalid_framing);
+    http1_chunked_body_decoder trailer;
+    const auto pending = trailer.decode("0\r\nX: y\r");
+    ASSERT_TRUE(pending.holds<decode_need_input>());
+    ASSERT_EQ(pending.consumed_bytes(), 3U);
+    expect_failure(trailer.decode("X: y\rZ"), http1_chunk_decode_error::invalid_framing);
     http1_chunked_body_decoder frag_lf;
     const auto c1 = frag_lf.decode("1\r\nx");
     ASSERT_TRUE(c1.holds<decode_output>() && c1.consumed_bytes() == 4U);

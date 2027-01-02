@@ -119,10 +119,21 @@ struct http1_field_slice final {
     return prefix.ends_with("\r\n\r") || (remaining >= 2 && prefix.ends_with("\r\n")) || (remaining == 3 && prefix.ends_with('\r'));
 }
 
+// RFC 9112 §2.2: a trailing CR can still become CRLF. On the next
+// read reconsider that byte, but never rescan the rest of the old prefix.
+[[nodiscard]] inline bool http1_has_bare_cr(std::string_view prefix, std::size_t offset) noexcept {
+    for (auto cr = prefix.find('\r', offset == 0 ? 0 : offset - 1); cr != std::string_view::npos && cr + 1 < prefix.size(); cr = prefix.find('\r', cr + 2)) {
+        if (prefix[cr + 1] != '\n') {
+            return true;
+        }
+    }
+    return false;
+}
+
 struct http1_field_section_scan final {
     std::size_t head_bytes_{std::string_view::npos};
     std::size_t lines_{0};
-    bool bare_lf_{false};
+    bool invalid_line_ending_{false};
 };
 
 // Scans newly observed field lines until the empty CRLF line, even when the
@@ -133,13 +144,17 @@ struct http1_field_section_scan final {
     http1_field_section_scan scan;
     for (auto lf = buffer.find('\n', offset); lf != std::string_view::npos; lf = buffer.find('\n', lf + 1)) {
         if (lf == 0 || buffer[lf - 1] != '\r') {
-            scan.bare_lf_ = true;
+            scan.invalid_line_ending_ = true;
         } else if (lf >= 3 && buffer[lf - 2] == '\n' && buffer[lf - 3] == '\r') {
             scan.head_bytes_ = lf + 1;
             break;
         } else {
             ++scan.lines_;
         }
+    }
+    // Complete sections already validate every field while parsing it.
+    if (scan.head_bytes_ == std::string_view::npos && !scan.invalid_line_ending_) {
+        scan.invalid_line_ending_ = http1_has_bare_cr(buffer, offset);
     }
     return scan;
 }

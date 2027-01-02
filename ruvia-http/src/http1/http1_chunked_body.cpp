@@ -273,7 +273,7 @@ http1_chunk_framing_core::pull_step http1_chunk_framing_core::pull(std::string_v
                     return &trailers_;
                 }
                 const auto scan = scan_http1_field_section(trailer_window, trailer_search_offset_);
-                if (scan.bare_lf_) {
+                if (scan.invalid_line_ending_) {
                     return fail(http1_chunk_decode_error::invalid_framing);
                 }
                 if (scan.head_bytes_ == std::string_view::npos) {

@@ -198,7 +198,7 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
     const auto scan = request_line_end_ != 0 ? detail::scan_http1_field_section(prefix, (std::max)(request_line_end_, scanned_bytes_)) : detail::http1_field_section_scan{};
     const auto header_bytes = scan.head_bytes_;
     if (header_bytes == std::string_view::npos) {
-        if (scan.bare_lf_) {
+        if (scan.invalid_line_ending_) {
             return fail(http_parse_error::invalid_header);
         }
         // Keep the method/target distinction until the request line is known.
@@ -383,7 +383,8 @@ std::optional<http_parse_error> parse_header_fields(std::string_view section, ht
 std::optional<http_parse_error> scan_request_line(std::string_view prefix, std::size_t& leading_bytes, std::size_t scanned_bytes, std::size_t& request_line_end, std::uint16_t& method_bytes, http_protocol_version& line_version) noexcept {
     leading_bytes = http_request_leading_empty_line_bytes(prefix, leading_bytes);
     const auto start = prefix.substr(leading_bytes);
-    const auto lf = prefix.find('\n', (std::max)(leading_bytes, scanned_bytes));
+    const auto offset = (std::max)(leading_bytes, scanned_bytes);
+    const auto lf = prefix.find('\n', offset);
     if (lf != std::string_view::npos) {
         const auto line = parse_request_line(start.substr(0, lf + 1 - leading_bytes));
         if (!line) {
@@ -392,7 +393,7 @@ std::optional<http_parse_error> scan_request_line(std::string_view prefix, std::
         request_line_end = lf + 1;
         method_bytes = line->method_bytes_;
         line_version = line->protocol_version_;
-    } else if (!start.empty() && start != "\r" && !is_http_token_char(static_cast<unsigned char>(start.front()))) {
+    } else if (http1_has_bare_cr(prefix, offset) || (!start.empty() && start != "\r" && !is_http_token_char(static_cast<unsigned char>(start.front())))) {
         // A lone CR may still complete another leading empty line.
         return http_parse_error::invalid_request_line;
     }

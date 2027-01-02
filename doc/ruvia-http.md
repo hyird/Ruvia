@@ -3103,6 +3103,7 @@ Fail-Closed 默认语义：
 - `Accept-Query` 不要求列出 multipart 参数，但会校验显式提供的 `boundary` 及对应子类型的 `type`、`protocol`、`micalg`、`report-type`。例如 `multipart/related;type=text/html` 和 `multipart/related;type="text/html"` 等价（[RFC 10008 §3](https://www.rfc-editor.org/rfc/rfc10008.html#section-3)）。
 - `text/vcard` 固定使用 UTF-8。生成 `Content-Type`、`Accept`、`Accept-Patch`、`Accept-Query` 或解析 multipart 分段时，可省略 `charset`；若明确指定 `text/vcard` 并提供 `charset`，解码后的值必须是 `UTF-8`（忽略 ASCII 大小写），不得为空或指定其他字符集。此限制不适用于 `text/*`（[RFC 6350 §3.1](https://www.rfc-editor.org/rfc/rfc6350.html#section-3.1)）。
 - `message/http` 和 `application/http` 的 `version`、`msgtype` 均可省略。若提供，`version` 为一位数字、句点、一位数字（如 `1.1`），`msgtype` 为 `request` 或 `response`。`Content-Type`、生成的 `Accept`、`Accept-Patch`、`Accept-Query` 和 multipart 分段均按解码后的值校验（[RFC 9112 §§10.1–10.2](https://www.rfc-editor.org/rfc/rfc9112.html#section-10.1)、[RFC 9110 §2.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-2.5)）。
+- `message/sip` 和 `message/sipfrag` 的 `version` 只写版本号，不带 `SIP/`，句点两侧各至少一位十进制数字。`Accept` 匹配时，候选表示省略 `version` 等同于 `2.0`，按字面比较，`02.0` 不等于 `2.0`（[RFC 3261 §§7.1、25.1、27.5](https://www.rfc-editor.org/rfc/rfc3261.html#section-27.5)、[RFC 3420 §5](https://www.rfc-editor.org/rfc/rfc3420.html#section-5)）。
 - `message/global-headers` 禁止显式 `charset`，即使值为 `UTF-8`。此规则适用于 `Content-Type`、生成的 `Accept`、`Accept-Patch`、`Accept-Query` 及 multipart 分段中的该媒体类型（[RFC 6533 §6.3](https://www.rfc-editor.org/rfc/rfc6533.html#section-6.3)）。
 - `message/partial` 的 `Content-Type` 须有非空 `id` 和从 1 开始的十进制 `number`。若提供 `total`，不得小于 `number`；发送最后一片时须由调用方提供 `total`。`message/external-body` 须有非空 `access-type`，可用 `size` 指定非负字节数（[RFC 2046 §§5.2.2–5.2.3](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.2.2)）。
 - 生成 `Accept`、`Accept-Patch`、`Accept-Query` 时可省略上述参数；显式指定的 `id`、`access-type` 不得为空，分片编号、总数、字节数和 `permission` 仍按各自规则校验。指定 `access-type` 后，按该访问方式校验同一成员中给出的 `mode` 和定位参数，不受参数顺序影响。例如可只声明 `access-type=ftp`，但不能声明 `mode=octet;access-type=ftp`。`Accept` 协商按十进制数值匹配计数参数，例如 `number=02` 匹配 `number=2`，但 `id=02` 不匹配 `id=2`。
@@ -3341,7 +3342,7 @@ HTTP/1 分帧值与请求侧连接复用计划：请求解析、客户端响应�
 线上规则（RFC 9112）：
 
 - 前导空行：请求行之前的 CRLF 空行被忽略，计入 `max_http_header_bytes`；裸 LF 报告 `invalid_request_line`（§2.2）。
-- 提前拒绝：请求行在其换行到达时即被分类，首字节不能开始方法 token 时立即报告 `invalid_request_line`；请求行之后任一以裸 LF 结尾的字段行立即报告 `invalid_header`（§2.2），不等待空行、64 KiB 上限或读超时。
+- 提前拒绝：首字节不能开始方法 token 时立即报告 `invalid_request_line`。裸 LF 或 CR 后紧跟非 LF 字节时，请求行立即报告 `invalid_request_line`，字段行立即报告 `invalid_header`（§2.2）。分包处只有 CR 时继续等待下一字节。
 - 请求头和响应头都计入结尾空行。若剩余预算已不足以补齐 `CRLF CRLF`，解析器立即报告超限，不再请求更多输入；已收到的终止符前缀不重复计费。
 - 首部上限：字节上限 `max_http_header_bytes`（64 KiB）与行数上限 `max_http_header_fields`（256）同时生效（见 [`"ruvia/http_field_section_budget.h"`](#api-http-field-section-budget-h)）。到达字节上限时，若合法方法 token 过长以致无法容纳最短请求行，报告 `method_too_long`（`501`）；方法中出现非法字节仍为 `invalid_request_line`（`400`）。目标过长以致无法容纳请求行末尾的空格、版本和 CRLF，报告 `uri_too_long`（`414`，[RFC 9112 §3](https://www.rfc-editor.org/rfc/rfc9112.html#section-3)）。其他首部超限或第 257 个字段行报告 `header_too_large`（`431`）。
 - 版本：`HTTP/1.0` 为 `http10`；`HTTP/1.x`（x 为 1–9）按 HTTP/1.1 处理（RFC 9110 §6.2）；主版本不为 1 报告 `unsupported_http_version`；格式不符报告 `invalid_request_line`。
@@ -3526,7 +3527,7 @@ if (const auto* done = result.get_if<ruvia::http1_chunk_decode_complete>()) {
 - RFC 9112 不限制 chunk 数量；零长度 chunk 结束正文，因此空 chunk 不会重复出现。
 - 每个 chunk-size 行（含扩展）与编码后的 Trailer 区段（含最终空行）各自独立受 `max_http_header_bytes`（64 KiB）约束。预算不足以补齐终止符时即报告 `framing_limit_exceeded`，不检查上限之后的字节。chunk-size 首字节不是十六进制数字时立即报告格式错误，不等换行。
 - 同一消息所有 chunk-size 行中超出最短十六进制长度的字节（前导零与 chunk-ext）累计共享一份 `max_http_header_bytes` 预算（RFC 9112 §7.1.1），超出报告 `framing_limit_exceeded`（请求映射为 `413 chunked_framing_too_large`）。允许前缀内的格式错误仍报告 `invalid_framing`。
-- **CRLF 分帧**：chunk-size 行和 chunk 数据分隔符中的裸 LF 到达即被拒绝（RFC 9112 §7.1）；数据后只有 CR 时，保留它并等待 LF。
+- **CRLF 分帧**：chunk-size 行、chunk 数据分隔符和尾部字段行出现裸 LF 或 CR 后紧跟非 LF 字节时立即拒绝（RFC 9112 §§2.2、7.1）；分包处只有 CR 时，保留它并等待 LF。
 - Trailer 区段还须满足 `http_field_section_budget` 字节规则（每字段 `name.size() + value.size() + 4`，结束空行加 2；见 [`"ruvia/http_field_section_budget.h"`](#api-http-field-section-budget-h) 的 `http_trailer_section_budget()`）。obs-fold 按 `obs_fold_` 处理，禁止字段按 `trailer_message_` 丢弃。
 - 完成结果按接收顺序发布剩余字段：字段名小写、值去掉首尾 OWS。字段归解码器所有，仅当区段保留了字段时才分配存储；借用在 `extract_trailers()`、下一次 `decode()`、`reset()` 或解码器被移动、被赋值、析构时失效。
 - **缓冲回收**：下一次 `decode()` 或 `reset()` 使 Trailer 借用失效时，若字段目录和字节存储的总堆容量超过 4 KiB，则一并释放；校验失败或分配异常时同样回收。
@@ -3895,11 +3896,11 @@ writer.commit_finish();
 | 成员 | 值 | 含义 |
 |---|---|---|
 | `header_too_large` | 0 | 响应头超出 `max_http_header_bytes`（64 KiB）或 `max_http_header_fields`（256）。 |
-| `invalid_status_line` | 1 | 版本不符合区分大小写的 `HTTP/数字.数字`，版本后缺少 SP，或状态行以裸 LF 结尾。接收端允许版本前有空格、版本和状态码之间有多个 SP，不接受制表符代替 SP；发送端不写前导空格，版本后只写一个 SP。 |
+| `invalid_status_line` | 1 | 版本不符合区分大小写的 `HTTP/数字.数字`，版本后缺少 SP，或状态行含裸 CR、裸 LF。接收端允许版本前有空格、版本和状态码之间有多个 SP，不接受制表符代替 SP；发送端不写前导空格，版本后只写一个 SP。 |
 | `unsupported_http_version` | 2 | 版本格式正确但主版本不为 1；`HTTP/1.1` 至 `HTTP/1.9` 均按 HTTP/1.1 处理。 |
 | `invalid_status_code` | 3 | 状态码不是恰好三位 ASCII 数字，或后续文本未以 SP 分隔。仅当三位数字后立即结束该行时，客户端兼容省略末尾 SP 的响应；发送端始终保留 SP。 |
 | `invalid_reason_phrase` | 4 | 原因短语含非法字节（原因短语可以以 SP/HTAB 开头或结尾，不做 OWS 修剪）。 |
-| `invalid_header` | 5 | 字段行语法错误，或状态行之后任一字段行以裸 LF 结尾。 |
+| `invalid_header` | 5 | 字段行语法错误，包括裸 CR、裸 LF。 |
 | `invalid_connection` | 6 | `Connection` 列表畸形，或成功的 CONNECT 响应要求关闭连接。 |
 | `invalid_upgrade` | 7 | `Upgrade` 列表畸形。 |
 | `invalid_content_length` | 8 | 适用分帧的 `Content-Length` 非法，或超出 `std::size_t`。 |
@@ -3942,7 +3943,7 @@ writer.commit_finish();
 
 解析规则：
 
-- 提前拒绝：状态行在其换行到达时即校验，以裸 LF 结尾报告 `invalid_status_line`，其余错误与完整响应头相同；之后任一以裸 LF 结尾的字段行立即报告 `invalid_header`（RFC 9112 §2.2），不等待空行、64 KiB 上限或读超时，与服务端请求头的提前拒绝一致。非 HTTP 上游（如 SSH banner）因此在首行即失败。
+- 提前拒绝：状态行收到换行即校验，不等待整个响应头。出现裸 LF 或 CR 后紧跟非 LF 字节时，状态行立即报告 `invalid_status_line`，字段行立即报告 `invalid_header`（RFC 9112 §2.2）。分包处只有 CR 时继续等待下一字节。
 - 状态码：`000..099` 与 `600..999` 按 `5xx` 处理（RFC 9110 §15）：`status()` 为 `500`，`received_status()` 保留原值（见 [`"ruvia/http_status.h"`](#api-http-status-h) 的 `http_received_status` 与 [`"ruvia/http_client_response_head.h"`](#api-http-client-response-head-h)）。
 - 上限：任意数量的临时响应头可以先于最终响应，每个响应头各自受 `max_http_header_bytes` 与 `max_http_header_fields` 约束。临时字段描述符使用有界内联存储，需要时溢出到堆。首部校验是事务性的：只有协议校验成功后才分配拥有型响应头。
 - obs-fold：响应字段区段中的 obs-fold 在字段校验前被替换为空格（状态行之后的空白不会折入原因短语）。正文 Trailer 的 obs-fold 由正文解码器以 `obs_fold_ = accept` 处理。

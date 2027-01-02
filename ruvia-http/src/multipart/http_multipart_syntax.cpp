@@ -350,6 +350,22 @@ struct message_parameter final {
     return minor >= '0' && minor <= '9' && input.next() == -1;
 }
 
+// RFC 3261 §§25.1, 27.5 and RFC 3420 §5: only the number, with
+// one or more digits on either side. SIP versions compare literally.
+[[nodiscard]] bool valid_sip_version(message_parameter::cursor input) noexcept {
+    const auto digits_until = [&input](int separator) noexcept {
+        auto ch = input.next();
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        do {
+            ch = input.next();
+        } while (ch >= '0' && ch <= '9');
+        return ch == separator;
+    };
+    return digits_until('.') && digits_until(-1);
+}
+
 [[nodiscard]] bool valid_encapsulated_kind(message_parameter::cursor input) noexcept {
     return input.equals("request") || input.equals("response");
 }
@@ -415,6 +431,12 @@ struct decimal_count final {
         value = value.substr(1, value.size() - 2);
     }
     return {value.data(), value.size(), false};
+}
+
+// Keep the borrowed section alive for the entire predicate call.
+[[nodiscard]] bool valid_http_parameter(std::string_view value, bool (*valid)(message_parameter::cursor) noexcept) noexcept {
+    const auto section = http_parameter_section(value);
+    return valid({std::span(&section, 1)});
 }
 
 [[nodiscard]] bool valid_ftp_mode(message_parameter::cursor mode) noexcept {
@@ -690,8 +712,7 @@ bool valid_http_external_url(std::string_view value, http_field_list_role role) 
 }
 
 bool valid_http_external_site(std::string_view value) noexcept {
-    const auto section = http_parameter_section(value);
-    return valid_external_site({std::span(&section, 1)});
+    return valid_http_parameter(value, valid_external_site);
 }
 
 external_transfer http_external_transfer(std::string_view access) noexcept {
@@ -703,32 +724,30 @@ bool valid_http_calendar_parameter(std::string_view name, std::string_view value
     if (!http_ascii_equals_ignore_case(name, "method") && !repeatable_calendar_parameter(name)) {
         return true;
     }
-    const auto section = http_parameter_section(value);
-    return valid_calendar_token({std::span(&section, 1)});
+    return valid_http_parameter(value, valid_calendar_token);
 }
 
 bool valid_http_markdown_variant(std::string_view value) noexcept {
-    const auto section = http_parameter_section(value);
-    return valid_markdown_variant({std::span(&section, 1)});
+    return valid_http_parameter(value, valid_markdown_variant);
 }
 
 bool valid_encapsulated_http_parameter(std::string_view name, std::string_view value) noexcept {
-    const auto section = http_parameter_section(value);
-    const message_parameter::cursor input{std::span(&section, 1)};
     if (http_ascii_equals_ignore_case(name, "version")) {
-        return valid_encapsulated_version(input);
+        return valid_http_parameter(value, valid_encapsulated_version);
     }
-    return !http_ascii_equals_ignore_case(name, "msgtype") || valid_encapsulated_kind(input);
+    return !http_ascii_equals_ignore_case(name, "msgtype") || valid_http_parameter(value, valid_encapsulated_kind);
+}
+
+bool valid_http_sip_version(std::string_view value) noexcept {
+    return valid_http_parameter(value, valid_sip_version);
 }
 
 bool valid_http_atom_type(std::string_view value) noexcept {
-    const auto section = http_parameter_section(value);
-    return valid_atom_type({std::span(&section, 1)});
+    return valid_http_parameter(value, valid_atom_type);
 }
 
 bool valid_http_csv_header(std::string_view value) noexcept {
-    const auto section = http_parameter_section(value);
-    return valid_csv_header({std::span(&section, 1)});
+    return valid_http_parameter(value, valid_csv_header);
 }
 
 std::optional<std::size_t> http_message_count_start(std::string_view value, message_count kind) noexcept {
@@ -889,6 +908,9 @@ bool valid_mime_media_type(std::string_view value, const multipart_boundary& enc
     }
     if (text && is("calendar")) {
         return valid_calendar_parameters(value);
+    }
+    if (is_sip_message(type, subtype)) {
+        return optional_parameter("version", valid_sip_version);
     }
     if (is("http") && (message || http_ascii_equals_ignore_case(type, "application"))) {
         if (message && encoding == mime_transfer_encoding::encoded) {

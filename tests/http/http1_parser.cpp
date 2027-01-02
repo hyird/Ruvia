@@ -1135,6 +1135,12 @@ TEST(Ruvia, http1_parse_leading_empty_lines_and_incremental_framing) {
         EXPECT_TRUE(parser.state() == ruvia::codec_state::finished && consumed == segmented.size() && parser.request().path() == "/seg");
     }
 
+    for (const auto& [wire, error] : {std::pair<std::string_view, http_parse_error>{"GET / HTTP/1.1\rX", http_parse_error::invalid_request_line}, {"GET / HTTP/1.1\r\nHost: x\rX", http_parse_error::invalid_header}}) {
+        http1_server_request_parser parser;
+        ASSERT_TRUE(parser.parse(wire.substr(0, wire.size() - 1)).holds<ruvia::decode_need_input>());
+        EXPECT_TRUE(is_failure(parser.parse(wire), error));
+    }
+
     // Bare LF before request-line and inside field section fail immediately on the LF byte.
     for (const auto& [wire, fail_len, err] : {std::tuple<std::string_view, std::size_t, http_parse_error>{"\nGET / HTTP/1.1\r\nHost: x\r\n\r\n", 1, http_parse_error::invalid_request_line}, {"\r\n\r\n\nGET / HTTP/1.1\r\nHost: x\r\n\r\n", 5, http_parse_error::invalid_request_line}, {"GET / HTTP/1.1\r\nHost: a\n\r\n", 24, http_parse_error::invalid_header}, {"GET / HTTP/1.1\r\nHost: a\r\nX: b\n", 30, http_parse_error::invalid_header}}) {
         http1_server_request_parser whole;

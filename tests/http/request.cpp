@@ -1537,6 +1537,25 @@ TEST(Ruvia, encapsulated_http_parameters_describe_version_and_message_kind) {
     }
 }
 
+TEST(Ruvia, sip_media_versions_default_to_literal_two_dot_zero) {
+    for (const auto type : {"message/sip", "Message/SipFrag;VERSION=12.34", R"(message/sip;version="2\.0")", "application/example;version=v1"}) {
+        EXPECT_TRUE(is_valid_http_content_type_field_value(type)) << type;
+    }
+    for (const auto type : {"message/sip;version=.0", "message/sipfrag;version=2.", "message/sip;version=2.0.1", R"(Message/SIPFrag;version="SIP/2.0")"}) {
+        SCOPED_TRACE(type);
+        EXPECT_FALSE(is_valid_http_content_type_field_value(type));
+        EXPECT_FALSE(is_valid_http_request_application_field("Accept", type));
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Patch", type));
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Query", type));
+    }
+    EXPECT_TRUE(is_valid_http_response_field("Accept-Query", R"(message/sip;version="2.0")"));
+    constexpr auto range = R"(message/*;version="2.0";q=0, */*)";
+    EXPECT_EQ(media_quality({range}, "Message/SIP"), 0);
+    EXPECT_EQ(media_quality({range}, "message/sipfrag"), 0);
+    EXPECT_EQ(media_quality({range}, "message/sip;version=02.0"), 1000);
+    EXPECT_EQ(media_quality({range}, "message/http"), 1000);
+}
+
 TEST(Ruvia, global_headers_forbids_explicit_charset_even_for_utf8) {
     EXPECT_TRUE(is_valid_http_content_type_field_value("message/global-headers"));
     EXPECT_TRUE(is_valid_http_request_application_field("Accept", "message/*;charset=utf-8"));

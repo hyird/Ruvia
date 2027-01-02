@@ -493,6 +493,11 @@ TEST(Ruvia, http1_response_body_decoder_drains_buffered_transfer_output_and_rang
 }
 
 TEST(Ruvia, http1_client_status_line_version_syntax_and_support) {
+    for (const auto& [wire, error] : {std::pair<std::string_view, http1_client_response_parse_error>{"HTTP/1.1 200 OK\rX", http1_client_response_parse_error::invalid_reason_phrase}, {"HTTP/1.1 200 OK\r\nX: y\rX", http1_client_response_parse_error::invalid_header}}) {
+        auto parser = https_parser({.method_ = "GET"});
+        ASSERT_TRUE(parser.parse(wire.substr(0, wire.size() - 1)).holds<ruvia::decode_need_input>());
+        expect_parse_err(parser.parse(wire), error);
+    }
     // Reject a malformed version at the first CRLF, not as a version
     // negotiation failure. An unsupported major still has valid syntax.
     for (const std::string_view line : {"http/1.1 200 OK\r\n", "HTTP/1.10 200 OK\r\n", "HTTP/1.x 200 OK\r\n", "HTTP/1.1\t200 OK\r\n"}) {

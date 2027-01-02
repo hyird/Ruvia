@@ -221,21 +221,22 @@ http1_client_response_parse_result http1_client_response_parser::parse(std::stri
         return http1_client_response_parse_result(0, http1_client_response_parse_failure(error));
     };
 
-    // The status line is validated once its line feed arrives, so a non-HTTP
-    // peer or a bare LF fails without waiting for the whole head. Bytes before
-    // header_scan_offset_ held no line feed in an earlier call.
+    // Validate a broken line ending without waiting for the rest of the
+    // head. A bare CR remains in the line for the usual error classification.
     if (!status_line_) {
-        const auto line_feed = buffer.substr(0, max_http_header_bytes).find('\n', header_scan_offset_);
-        if (line_feed != std::string_view::npos) {
-            if (line_feed == 0 || buffer[line_feed - 1] != '\r') {
-                return fail(http1_client_response_parse_error::invalid_status_line);
-            }
-            const auto status_line = detail::parse_http1_client_status_line(buffer.substr(0, line_feed - 1));
+        const auto prefix = buffer.substr(0, max_http_header_bytes);
+        const auto line_feed = prefix.find('\n', header_scan_offset_);
+        if (line_feed != std::string_view::npos && (line_feed == 0 || buffer[line_feed - 1] != '\r')) {
+            return fail(http1_client_response_parse_error::invalid_status_line);
+        }
+        if (line_feed != std::string_view::npos || detail::http1_has_bare_cr(prefix, header_scan_offset_)) {
+            const auto line = line_feed == std::string_view::npos ? prefix : prefix.substr(0, line_feed - 1);
+            const auto status_line = detail::parse_http1_client_status_line(line);
             if (!status_line) {
                 return fail(status_line.error());
             }
             status_line_ = *status_line;
-            status_line_end_ = line_feed - 1;
+            status_line_end_ = line.size();
         }
     }
 
@@ -243,7 +244,7 @@ http1_client_response_parse_result http1_client_response_parser::parse(std::stri
     const auto scan = status_line_ ? detail::scan_http1_field_section(buffer, (std::max)(fields_begin, header_scan_offset_)) : detail::http1_field_section_scan{};
     const auto header_bytes = scan.head_bytes_;
     if (header_bytes == std::string_view::npos) {
-        if (scan.bare_lf_) {
+        if (scan.invalid_line_ending_) {
             return fail(http1_client_response_parse_error::invalid_header);
         }
         if (!detail::http1_section_can_finish(buffer)) {
