@@ -40,14 +40,14 @@ void apply_response_options(http_response& response, const response_options& opt
 
 constexpr std::string_view sse_media_type = "text/event-stream";
 
-[[nodiscard]] http_response make_owned_json_response(outbound_bytes&& body, const response_options& options) {
-    auto response = detail::make_response(options, http_content_type::application_json);
+[[nodiscard]] http_response make_body_response(outbound_bytes&& body, const response_options& options, std::optional<http_content_type> type = std::nullopt) {
+    auto response = detail::make_response(options, type);
     response.body(std::move(body));
     return response;
 }
 
-[[nodiscard]] http_response make_static_json_response(static_text body, const response_options& options) {
-    auto response = detail::make_response(options, http_content_type::application_json);
+[[nodiscard]] http_response make_body_response(static_text body, const response_options& options, std::optional<http_content_type> type = std::nullopt) {
+    auto response = detail::make_response(options, type);
     response.static_body(body);
     return response;
 }
@@ -248,51 +248,39 @@ http_response response::body(response_options options) {
 }
 
 http_response response::body(outbound_bytes content, response_options options) {
-    auto result = detail::make_response(options);
-    result.body(std::move(content));
-    return result;
+    return make_body_response(std::move(content), options);
 }
 
 http_response response::body(static_text content, response_options options) {
-    auto result = detail::make_response(options);
-    result.static_body(content);
-    return result;
+    return make_body_response(content, options);
 }
 
 http_response response::text(outbound_bytes content, response_options options) {
-    auto result = detail::make_response(options, http_content_type::text_plain_utf8);
-    result.body(std::move(content));
-    return result;
+    return make_body_response(std::move(content), options, http_content_type::text_plain_utf8);
 }
 
 http_response response::text(static_text content, response_options options) {
-    auto result = detail::make_response(options, http_content_type::text_plain_utf8);
-    result.static_body(content);
-    return result;
+    return make_body_response(content, options, http_content_type::text_plain_utf8);
 }
 
 http_response response::json_serialized(std::string&& body_text, const response_options& options) {
-    return make_owned_json_response(std::move(body_text), options);
+    return make_body_response(std::move(body_text), options, http_content_type::application_json);
 }
 
 http_response response::json_raw(outbound_bytes content, response_options options) {
-    return make_owned_json_response(std::move(content), options);
+    return make_body_response(std::move(content), options, http_content_type::application_json);
 }
 
 http_response response::json_raw(static_text content, response_options options) {
-    return make_static_json_response(content, options);
+    return make_body_response(content, options, http_content_type::application_json);
 }
 
 http_response response::html(outbound_bytes content, response_options options) {
-    auto result = detail::make_response(options, http_content_type::text_html_utf8);
-    result.body(std::move(content));
-    return result;
+    return make_body_response(std::move(content), options, http_content_type::text_html_utf8);
 }
 
 http_response response::html(static_text content, response_options options) {
-    auto result = detail::make_response(options, http_content_type::text_html_utf8);
-    result.static_body(content);
-    return result;
+    return make_body_response(content, options, http_content_type::text_html_utf8);
 }
 
 http_response response::error(http_error_view info, response_options extra) {
@@ -649,14 +637,14 @@ void require_probe_status(const response_options& extra) {
 
 http_response response::health(response_options extra) {
     require_probe_status(extra);
-    return make_static_json_response(static_text{R"({"status":"ok"})"}, extra);
+    return json_raw(static_text{R"({"status":"ok"})"}, std::move(extra));
 }
 
 http_response response::readiness(readiness_response_options options, response_options extra) {
     require_probe_status(extra);
     switch (options.state_) {
         case readiness_state::ready:
-            return make_static_json_response(static_text{R"({"status":"ready"})"}, extra);
+            return json_raw(static_text{R"({"status":"ready"})"}, std::move(extra));
         case readiness_state::unavailable:
             break;
         default:
@@ -665,7 +653,7 @@ http_response response::readiness(readiness_response_options options, response_o
 
     const auto reason = options.unavailable_reason_.view();
     if (reason.empty()) {
-        auto result = make_static_json_response(static_text{R"({"status":"not_ready"})"}, extra);
+        auto result = json_raw(static_text{R"({"status":"not_ready"})"}, std::move(extra));
         result.status(http_status::service_unavailable);
         return result;
     }
@@ -676,7 +664,7 @@ http_response response::readiness(readiness_response_options options, response_o
     body_text.append(prefix);
     append_json_string(body_text, reason);
     body_text.push_back('}');
-    auto result = make_owned_json_response(std::move(body_text), extra);
+    auto result = json_serialized(std::move(body_text), extra);
     result.status(http_status::service_unavailable);
     return result;
 }

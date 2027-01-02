@@ -1,75 +1,29 @@
 #include "ruvia/http_message.h"
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
 #include <string_view>
 
 #include "ruvia/http_field_syntax.h"
 
 namespace ruvia {
 
+namespace {
+
+constexpr auto method_tokens = std::to_array<std::string_view>({"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS", "CONNECT"});
+static_assert(method_tokens.size() == static_cast<std::size_t>(http_known_method::unknown));
+
+}  // namespace
+
 http_known_method classify_http_method(std::string_view method) noexcept {
-    switch (method.size()) {
-        case 3:
-            if (method == "GET") {
-                return http_known_method::get;
-            }
-            if (method == "PUT") {
-                return http_known_method::put;
-            }
-            break;
-        case 4:
-            if (method == "POST") {
-                return http_known_method::post;
-            }
-            if (method == "HEAD") {
-                return http_known_method::head;
-            }
-            break;
-        case 5:
-            if (method == "PATCH") {
-                return http_known_method::patch;
-            }
-            break;
-        case 6:
-            if (method == "DELETE") {
-                return http_known_method::delete_;
-            }
-            break;
-        case 7:
-            if (method == "OPTIONS") {
-                return http_known_method::options;
-            }
-            if (method == "CONNECT") {
-                return http_known_method::connect;
-            }
-            break;
-        default:
-            break;
-    }
-    return http_known_method::unknown;
+    const auto match = std::ranges::find(method_tokens, method);
+    return static_cast<http_known_method>(match - method_tokens.begin());
 }
 
 std::string_view known_http_method_token(http_known_method method) noexcept {
-    switch (method) {
-        case http_known_method::get:
-            return "GET";
-        case http_known_method::post:
-            return "POST";
-        case http_known_method::put:
-            return "PUT";
-        case http_known_method::delete_:
-            return "DELETE";
-        case http_known_method::patch:
-            return "PATCH";
-        case http_known_method::head:
-            return "HEAD";
-        case http_known_method::options:
-            return "OPTIONS";
-        case http_known_method::connect:
-            return "CONNECT";
-        case http_known_method::unknown:
-        default:
-            return {};
-    }
+    const auto index = static_cast<std::size_t>(method);
+    return index < method_tokens.size() ? method_tokens[index] : std::string_view{};
 }
 
 bool is_valid_http_method_token(std::string_view method) noexcept {
