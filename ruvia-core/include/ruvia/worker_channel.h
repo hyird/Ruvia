@@ -311,7 +311,8 @@ public:
         if (capacity == 0) {
             throw std::invalid_argument("worker_channel capacity must be nonzero");
         }
-        state_ = make_worker_wait_state<detail::worker_channel_state<t_type>>(worker_value, capacity);
+        // Allocation may reenter the caller and replace the borrowed endpoint.
+        state_ = make_worker_wait_state<detail::worker_channel_state<t_type>>(worker_ref(worker_value), capacity);
     }
 
     worker_channel(const worker_channel&) = delete;
@@ -539,7 +540,7 @@ template <worker_oneshot_value t_type>
     if (!worker_value.valid()) {
         throw std::invalid_argument("make_worker_oneshot requires a valid worker");
     }
-    auto state = make_worker_wait_state<detail::worker_reply_slot<t_type>>(worker_value);
+    auto state = make_worker_wait_state<detail::worker_reply_slot<t_type>>(worker_ref(worker_value));
     worker_oneshot_sender<t_type> sender(state);
     return {worker_oneshot<t_type>(std::move(state)), std::move(sender)};
 }

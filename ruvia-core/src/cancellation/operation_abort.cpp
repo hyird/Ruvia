@@ -53,9 +53,13 @@ operation_abort_guard::operation_abort_guard(const worker_ref& worker_value, con
             throw_cause(operation_abort_cause::worker_stopping, operation_name_);
         }
     }
-    // A foreign request may have queued its delivery without firing yet.
+    // A foreign stop or a deadline crossed during timer setup can still
+    // be awaiting delivery. Reject before starting the operation in either case.
     if (stop.stop_requested()) {
         throw_cause(operation_abort_cause::cancelled, operation_name_);
+    }
+    if (deadline && *deadline <= std::chrono::steady_clock::now()) {
+        throw_cause(operation_abort_cause::timed_out, operation_name_);
     }
     interrupt_ = interrupt;
 }

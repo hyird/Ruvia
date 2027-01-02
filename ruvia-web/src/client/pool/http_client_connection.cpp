@@ -440,8 +440,9 @@ task<bool> http_client_connection::ensure_connected(client_request_execution& ex
 #else
     protocol_ = protocol_type::http1;
 #endif
+    // A DNS replacement during connect retires this owner even if the
+    // in-flight dial succeeds. Only its current request may use the socket.
     connected_ = true;
-    address_retired_ = false;
 #ifdef RUVIA_ENABLE_HTTP2
     if (protocol_ == protocol_type::http2) {
         const auto started = co_await http2_.start({.settings_ = {.request_target_policy_ = config.request_target_policy_}, .enable_push_ = config.push_.enabled_, .receive_origin_advertisements_ = config.advertisements_.receive_origins_}, timeout);

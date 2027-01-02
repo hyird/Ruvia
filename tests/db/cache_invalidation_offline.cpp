@@ -59,6 +59,18 @@
 namespace query_cache_test {
 namespace {
 
+#ifdef RUVIA_ENABLE_POSTGRESQL
+template <typename result_type>
+ruvia::task<void> expect_failure(ruvia::task<result_type> operation, ruvia::backend_error_code expected) {
+    try {
+        (void)co_await std::move(operation);
+        ADD_FAILURE() << "expected the cache operation to honor its bounds";
+    } catch (const ruvia::db_error& error) {
+        EXPECT_EQ(error.code(), expected);
+    }
+}
+#endif
+
 #if defined(RUVIA_ENABLE_POSTGRESQL) && defined(RUVIA_ENABLE_REDIS)
 class redis_store_peer final {
 public:
@@ -442,6 +454,17 @@ TEST(Ruvia, db_query_result_cache_redis_store_faults_fencing_and_affinity) {
             const std::string u = R"(tenantA[*]\:item)";
             EXPECT_TRUE(co_await store->compare_and_set(m, "m", cache_lifetime, {}, {}) && co_await store->compare_and_set(u, "u", cache_lifetime, {}, {}));
             EXPECT_FALSE(co_await store->compare_and_set(u, large, cache_lifetime, {}));
+            stop_source stopped;
+            const operation_options cancelled{.stop_token_ = stopped.token()};
+            auto oversized = store->compare_and_set(u, large, cache_lifetime, {}, cancelled);
+            stopped.request_stop();
+            co_await expect_failure(std::move(oversized), backend_error_code::cancelled);
+            co_await expect_failure(store->get(std::nullopt, {}, cancelled), backend_error_code::cancelled);
+            const operation_options expired{.timeout_ = operation_timeout(std::chrono::steady_clock::now())};
+            co_await expect_failure(store->advance_generations({}, expired), backend_error_code::timeout);
+            co_await expect_failure(store->remove_many({}, expired), backend_error_code::timeout);
+            const std::vector<std::string> expired_keys{u};
+            co_await expect_failure(store->remove_many(expired_keys, expired), backend_error_code::timeout);
             co_await store->clear_prefix(std::string(pfx), {});
             EXPECT_FALSE(store->get_shared(u));
             const std::vector<std::string> counters{"records", "other"};
@@ -868,14 +891,6 @@ TEST(Ruvia, db_query_result_cache_store_tags_cte_drain_and_decimal_roundtrip) {
             read_outcome cancel;
             co_await read_many_into(db.with_options({.stop_token_ = stopped.token()}), cancel);
             EXPECT_EQ(cancel.error_, backend_error_code::cancelled);
-            const auto expect_failure = [](task<void> operation, backend_error_code expected) -> task<void> {
-                try {
-                    co_await std::move(operation);
-                    ADD_FAILURE() << "expected the cache operation to honor its bounds";
-                } catch (const db_error& error) {
-                    EXPECT_EQ(error.code(), expected);
-                }
-            };
             constexpr std::span<const std::string_view> empty;
             const auto cancelled = db.with_options({.stop_token_ = stopped.token()}).query_result_cache();
             const auto expired = db.with_options({.timeout_ = operation_timeout(std::chrono::steady_clock::now())}).query_result_cache();

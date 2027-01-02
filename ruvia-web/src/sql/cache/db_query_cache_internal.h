@@ -52,10 +52,17 @@ inline void dedup_sorted_tags(std::vector<std::string>& tags) {
     throw db_error(backend_error_code::timeout, std::nullopt, "database query cache operation timed out");
 }
 
-[[nodiscard]] inline operation_options remaining_cache_options(const operation_options& base, const operation_deadline& timeout) {
-    if (timeout.expired()) {
+inline void check_cache_operation(const operation_options& options, const operation_deadline& deadline) {
+    if (options.stop_token_.stop_requested()) {
+        throw db_error(backend_error_code::cancelled, std::nullopt, "database query cache operation cancelled");
+    }
+    if (deadline.expired()) {
         throw_db_cache_timeout();
     }
+}
+
+[[nodiscard]] inline operation_options remaining_cache_options(const operation_options& base, const operation_deadline& timeout) {
+    check_cache_operation(base, timeout);
     return db_remaining_options(base, timeout);
 }
 

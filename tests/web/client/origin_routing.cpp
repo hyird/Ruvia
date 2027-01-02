@@ -939,6 +939,32 @@ TEST(Ruvia, http_client_redirect_hop_observation_and_streaming_upload_redirect_d
     });
 }
 
+TEST(Ruvia, http_client_dns_replacement_during_connect_prevents_stale_reuse) {
+    using namespace origin_routing_tests;
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    auto att = ruvia::worker_attachment(io);
+    routing_peer original(io, nullptr), replacement(io, nullptr);
+    const auto url = make_url(original.port());
+    run_client(att, {&original, &replacement}, {.base_url_ = url, .request_timeout_ = 3s, .versions_ = {.http2_ = false}}, [&](ruvia::http_client& client, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        const auto origin = client.executor();
+        const auto first = [&origin, &original]() -> ruvia::task<void> {
+            auto response = unwrap_client(co_await origin.get("/first").send());
+            EXPECT_EQ(response.connection_info().remote_.port(), original.port());
+            EXPECT_EQ(response_text(unwrap_client(co_await response.bytes())), "/first");
+        };
+        // The numeric endpoint is selected inline. The same worker cannot
+        // deliver the async connect completion until we suspend at join().
+        ruvia::task_group requests(worker);
+        requests.spawn(first());
+        origin.update_dns({ruvia::ip_endpoint(ruvia::ip_address("127.0.0.1"), replacement.port())});
+        co_await requests.join();
+
+        auto response = unwrap_client(co_await origin.get("/second").send());
+        EXPECT_EQ(response.connection_info().remote_.port(), replacement.port());
+        EXPECT_EQ(response_text(unwrap_client(co_await response.bytes())), "/second");
+    });
+}
+
 TEST(Ruvia, http_client_dns_snapshot_refresh_concurrency_resolve_and_off_worker_rejection) {
     using namespace origin_routing_tests;
     // 1. Dial-host capitalization preserves DNS snapshot.

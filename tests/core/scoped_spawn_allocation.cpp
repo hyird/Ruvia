@@ -6,6 +6,7 @@
 #include <semaphore>
 #include <stdexcept>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 #include <asio/io_context.hpp>
@@ -25,6 +26,7 @@
 #include "ruvia/task_group.h"
 #include "ruvia/wait_result.h"
 #include "ruvia/worker_cancellation.h"
+#include "ruvia/worker_channel.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 
@@ -361,6 +363,28 @@ TEST(Ruvia, pool_lease_does_not_publish_before_timer_registration_succeeds) {
     ruvia::test::scoped_spawn_allocation_tests::run_registration_failure_test(ruvia::test::scoped_spawn_allocation_tests::verify_lease_registration_failure);
 }
 
+TEST(Ruvia, channel_receivers_keep_their_original_worker_during_allocation) {
+    ruvia::test::handoff_worker owner, other;
+    auto endpoint = owner.worker_;
+    const auto replace = [&endpoint, &other] {
+        endpoint = other.worker_;
+    };
+    before_allocation = replace;
+    const ruvia::worker_channel<int> channel(endpoint, 1);
+    before_allocation = nullptr;
+    EXPECT_EQ(endpoint.id(), other.worker_.id());
+    EXPECT_EQ(channel.worker().id(), owner.worker_.id());
+
+    endpoint = owner.worker_;
+    before_allocation = replace;
+    const auto reply = ruvia::make_worker_oneshot<void>(endpoint);
+    before_allocation = nullptr;
+    EXPECT_EQ(endpoint.id(), other.worker_.id());
+    EXPECT_EQ(reply.first.worker().id(), owner.worker_.id());
+    owner.stop_and_run();
+    other.stop_and_run();
+}
+
 TEST(Ruvia, linked_options_keep_original_parents_and_deadline_during_allocation) {
     const auto check = []<typename link_type>() {
         ruvia::stop_source user, host, replacement;
@@ -412,6 +436,31 @@ TEST(Ruvia, operation_abort_guard_keeps_original_stop_during_timer_growth) {
         before_allocation = nullptr;
         EXPECT_EQ(rejection, std::errc::operation_canceled);
         EXPECT_EQ(calls, 0U);
+    }, 1);
+}
+
+TEST(Ruvia, operation_abort_guard_rejects_deadline_crossed_during_timer_growth) {
+    using namespace ruvia::test::scoped_spawn_allocation_tests;
+    ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {
+        ruvia::worker_timer_registration pending;
+        ASSERT_TRUE(pending.schedule(worker, pending_deadline, [](ruvia::worker_timer_status) noexcept {}));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
+        const auto delay = [deadline] {
+            std::this_thread::sleep_until(deadline);
+        };
+        const auto interrupt = []() noexcept {
+            ADD_FAILURE() << "operation was never admitted";
+        };
+        before_allocation = delay;
+        std::error_code rejection;
+        try {
+            const ruvia::operation_abort_guard guard(worker, {.timeout_ = ruvia::operation_timeout(deadline)}, interrupt, "timer growth");
+        } catch (const std::system_error& error) {
+            rejection = error.code();
+        }
+        before_allocation = nullptr;
+        EXPECT_EQ(rejection, std::errc::timed_out);
+        EXPECT_TRUE(pending.registered());
     }, 1);
 }
 

@@ -44,8 +44,11 @@ namespace {
     return db_error(mapped, std::nullopt, error.what());
 }
 
-task<void> completed_void_task() {
-    co_return;
+// Local results bypass Redis admission but still observe cancellation at task start.
+template <typename result_type>
+task<result_type> local_cache_result(operation_options options) {
+    check_cache_operation(options, operation_deadline(options.timeout_));
+    co_return result_type();
 }
 
 template <typename result_type>
@@ -60,22 +63,21 @@ task<void> discard_redis_result(task<result_type> op) {
 [[nodiscard]] task<std::int64_t> start_redis_delete_batch(
     const redis_executor& redis,
     std::span<const std::string> keys,
-    const operation_options& options,
-    const operation_deadline& deadline_value) {
+    operation_options options) {
     static constexpr std::size_t inline_capacity = 64;
     if (keys.size() <= inline_capacity) {
         std::array<std::string_view, inline_capacity> inline_views;
         for (std::size_t i = 0; i < keys.size(); ++i) {
             inline_views[i] = keys[i];
         }
-        return redis.with_options(remaining_cache_options(options, deadline_value)).del(std::span<const std::string_view>(inline_views.data(), keys.size()));
+        return redis.with_options(std::move(options)).del(std::span<const std::string_view>(inline_views.data(), keys.size()));
     }
     std::vector<std::string_view> heap_views;
     heap_views.reserve(keys.size());
     for (const auto& key : keys) {
         heap_views.emplace_back(key);
     }
-    return redis.with_options(remaining_cache_options(options, deadline_value)).del(heap_views);
+    return redis.with_options(std::move(options)).del(heap_views);
 }
 
 task<void> clear_redis_pattern(redis_executor redis, std::string pattern, operation_options options) {
@@ -90,7 +92,7 @@ task<void> clear_redis_pattern(redis_executor redis, std::string pattern, operat
             }
             cursor = result->next_cursor();
             if (!result->entries().empty()) {
-                auto deletion = start_redis_delete_batch(redis, result->entries(), options, deadline_value);
+                auto deletion = start_redis_delete_batch(redis, result->entries(), remaining_cache_options(options, deadline_value));
                 result.reset();
                 (void)co_await std::move(deletion);
                 if (deadline_value.expired()) {
@@ -157,7 +159,7 @@ public:
 
     task<db_cache_snapshot> get(std::optional<std::string> key, std::vector<std::string> generation_keys, operation_options options) override {
         if (!key && generation_keys.empty()) {
-            return empty_snapshot();
+            return local_cache_result<db_cache_snapshot>(std::move(options));
         }
         // MGET snapshots the payload and its fences in one Redis operation.
         std::vector<std::string_view> keys;
@@ -187,11 +189,10 @@ public:
 
     task<void> remove_many(std::vector<std::string> keys, operation_options options) override {
         if (keys.empty()) {
-            return completed_void_task();
+            return local_cache_result<void>(std::move(options));
         }
-        const operation_deadline deadline_value(options.timeout_);
         try {
-            return discard_redis_result(start_redis_delete_batch(redis_, keys, options, deadline_value));
+            return discard_redis_result(start_redis_delete_batch(redis_, keys, std::move(options)));
         } catch (const redis_error& error) {
             throw translate_redis_cache_error(error);
         }
@@ -227,7 +228,7 @@ public:
             throw std::invalid_argument("database query cache TTL must be positive");
         }
         if (!accepts_entry_size(value.size(), expected_generations.size())) {
-            return oversized_entry();
+            return local_cache_result<bool>(std::move(options));
         }
         std::vector<std::string_view> keys;
         keys.reserve(1 + expected_generations.size());
@@ -271,7 +272,7 @@ public:
 private:
     task<void> advance(std::span<const std::string> generation_keys, operation_options options, retained_io_token retained_io) {
         if (generation_keys.empty()) {
-            return completed_void_task();
+            return local_cache_result<void>(std::move(options));
         }
         std::vector<std::string_view> key_views;
         key_views.reserve(generation_keys.size());
@@ -301,14 +302,6 @@ private:
             throw std::invalid_argument("Redis query cache generation TTL must be positive");
         }
         return std::to_string(ttl_ms.count());
-    }
-
-    static task<bool> oversized_entry() {
-        co_return false;
-    }
-
-    static task<db_cache_snapshot> empty_snapshot() {
-        co_return db_cache_snapshot{};
     }
 
     static task<db_cache_snapshot> finish_get(task<std::vector<std::optional<std::string>>> op, std::size_t expected_size, bool has_key) {

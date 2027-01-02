@@ -20,8 +20,8 @@
 #include <vector>
 
 #include "ruvia/db_query_cache_store.h"
-#include "ruvia/db_result.h"
 #include "ruvia/timeout_duration.h"
+#include "sql/cache/db_query_cache_internal.h"
 
 namespace ruvia {
 namespace {
@@ -207,12 +207,7 @@ private:
 // backing state alive until the task starts, even if its handle was dropped.
 template <typename action_type>
 task<std::invoke_result_t<action_type, memory_cache&>> run(std::shared_ptr<memory_cache> cache, operation_options options, action_type action) {
-    if (options.stop_token_.stop_requested()) {
-        throw db_error(backend_error_code::cancelled, std::nullopt, "database query cache operation cancelled");
-    }
-    if (operation_deadline(options.timeout_).expired()) {
-        throw db_error(backend_error_code::timeout, std::nullopt, "database query cache operation timed out");
-    }
+    detail::check_cache_operation(options, operation_deadline(options.timeout_));
     co_return action(*cache);
 }
 
