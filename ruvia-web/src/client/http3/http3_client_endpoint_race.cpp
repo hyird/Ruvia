@@ -51,9 +51,10 @@ http3_client_connection::address_race::address_race(http_client_pool& pool, http
     scheduler_(pool.worker()) {}
 
 void http3_client_connection::address_race::cancel(std::error_code reason) noexcept {
-    if (!reason_) {
-        reason_ = reason;
+    if (reason_) {
+        return;
     }
+    reason_ = reason;
     resolver_.cancel();
     if (retained_) {
         retained_->close(reason);

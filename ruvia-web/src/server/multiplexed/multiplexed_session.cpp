@@ -189,9 +189,10 @@ void multiplexed_stream_signal::wake() noexcept {
 }
 
 void multiplexed_stream_signal::stop() noexcept {
-    stopped_ = true;
-    stop_source_.request_stop();
-    wake();
+    if (!std::exchange(stopped_, true)) {
+        stop_source_.request_stop();
+        wake();
+    }
 }
 
 const stop_token& multiplexed_stream_signal::combined_stop_token(const stop_token& base_token) noexcept {

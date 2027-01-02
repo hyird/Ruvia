@@ -111,7 +111,7 @@ struct happy_eyeballs_race_state final {
     }
 
     // Bypass the normal stagger after a fast failure. The race loop still
-    // enforces any configured minimum spacing between launches.
+    // enforces the minimum spacing between launches on every transport.
     void advance_on_failure() noexcept {
         if (!cancelled_ && !winner_) {
             delay_.cancel();
@@ -143,8 +143,9 @@ struct happy_eyeballs_race_state final {
     //   external_cancelled() const noexcept -> bool
     //   on_external_cancel() noexcept
     template <typename adapter_type>
-    [[nodiscard]] task<void> run(adapter_type& adapter, std::chrono::milliseconds minimum_delay = {}) & {
+    [[nodiscard]] task<void> run(adapter_type& adapter) & {
         using clock = std::chrono::steady_clock;
+        constexpr std::chrono::milliseconds minimum_delay{10};  // RFC 8305 §5.
         std::optional<clock::time_point> earliest_launch;
         const auto on_cancel = [&adapter]() noexcept {
             adapter.on_external_cancel();
@@ -164,9 +165,7 @@ struct happy_eyeballs_race_state final {
                         const auto status = adapter.launch_next();
                         if (status == happy_eyeballs_launch_status::launched_more) {
                             const auto launched_at = clock::now();
-                            if (minimum_delay.count() != 0) {
-                                earliest_launch = deadline_after(launched_at, minimum_delay);
-                            }
+                            earliest_launch = deadline_after(launched_at, minimum_delay);
                             schedule_launch(deadline_after(launched_at, happy_eyeballs_attempt_delay), on_cancel);
                         } else if (status == happy_eyeballs_launch_status::slots_full) {
                             launch_ready_ = true;
@@ -192,7 +191,10 @@ struct happy_eyeballs_race_state final {
         delay_.cancel();
         // Closing a QUIC candidate notifies changed_ itself. Only issue closes
         // on entry and when a retained winner is revoked, never on every wake.
-        adapter.close_losers(winner_);
+        if (!cancelled_) {
+            // An explicit cancellation already closed every candidate.
+            adapter.close_losers(winner_);
+        }
         while (winner_ && !cancelled_ && !failure_ && !adapter.external_cancelled()) {
             if (!adapter.has_pending(winner_)) {
                 co_return;
@@ -209,7 +211,7 @@ struct happy_eyeballs_race_state final {
     }
 
     template <typename adapter_type>
-    task<void> run(adapter_type&, std::chrono::milliseconds = {}) && = delete;
+    task<void> run(adapter_type&) && = delete;
 };
 
 // Owning Happy Eyeballs race scheduler for transports (such as HTTP/3) that
