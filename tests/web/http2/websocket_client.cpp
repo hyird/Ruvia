@@ -149,8 +149,11 @@ void exercise_client(bool reset_peer, bool secure = false) {
                     const auto built = h->build_request();
                     EXPECT_EQ(built.header("x-client"), "unified");
                     saw_ext = h->request_view().method_ == "CONNECT" && h->request_view().protocol_ == "websocket";
-                    const auto sub = conn.submit_websocket_handshake(h->stream_id(), built, conn.validate_websocket_handshake(h->stream_id(), built), {.deflate_ = {.enabled_ = true}}).value();
-                    ws.emplace(ws_in, ruvia::websocket_protocol_options{.compression_ = sub.compression()});
+                    const auto sub = conn.submit_websocket_handshake(h->stream_id(), built, conn.validate_websocket_handshake(h->stream_id(), built), {.deflate_ = {.enabled_ = true}});
+                    if (!sub) {
+                        throw std::runtime_error("HTTP/2 peer failed to accept WebSocket handshake");
+                    }
+                    ws.emplace(ws_in, ruvia::websocket_protocol_options{.compression_ = sub->compression()});
                     if (reset_peer) {
                         EXPECT_EQ(conn.submit_reset(1, ruvia::http2_error_code::cancel), ruvia::http_submit_status::accepted);
                     }
@@ -197,7 +200,8 @@ void exercise_client(bool reset_peer, bool secure = false) {
         const std::array<ruvia::http_header_view, 1> hdr{{{"X-Client", "unified"}}};
         auto ws = unwrap_client(co_await client.executor().websocket("/").headers(hdr).deflate({.compression_ = {.enabled_ = true}}).connect());
         if (reset_peer) {
-            reset_obs = !(co_await ws.read()).has_value();
+            const auto read = co_await ws.read();
+            reset_obs = !read && read.error() == std::errc::io_error;
         } else {
             for (const bool comp : {false, true}) {
                 check_client(co_await ws.binary(std::as_bytes(std::span(std::string_view(large))), {.compress_ = comp}));
@@ -237,7 +241,9 @@ TEST(Ruvia, http2_websocket_close_handshake_reset_and_handshake_end_modes) {
                 feed_all(conn, {in.data(), n}, [&](ruvia::http2_event& ev) {
                     if (auto* h = ev.request_head()) {
                         const auto b = h->build_request();
-                        EXPECT_TRUE(conn.submit_websocket_handshake(h->stream_id(), b, conn.validate_websocket_handshake(h->stream_id(), b)).has_value());
+                        if (!conn.submit_websocket_handshake(h->stream_id(), b, conn.validate_websocket_handshake(h->stream_id(), b))) {
+                            throw std::runtime_error("HTTP/2 peer failed to accept WebSocket handshake");
+                        }
                         req.emplace(std::move(*h));
                         ws.emplace(ws_in);
                     } else if (auto* d = ev.data(); d && d->kind() == ruvia::http_stream_data_kind::tunnel) {
@@ -314,9 +320,12 @@ TEST(Ruvia, http2_websocket_close_handshake_reset_and_handshake_end_modes) {
                 }
                 std::error_code ec;
                 const auto n = co_await sock.async_read_some(asio::buffer(in), asio::redirect_error(asio::use_awaitable, ec));
-                if (ec || n == 0) {
+                if (ec == asio::error::eof || ec == asio::error::connection_reset) {
                     eof = true;
                     co_return;
+                }
+                if (ec) {
+                    throw std::system_error(ec, "reading HTTP/2 peer shutdown");
                 }
                 if (req) {
                     continue;
@@ -334,7 +343,9 @@ TEST(Ruvia, http2_websocket_close_handshake_reset_and_handshake_end_modes) {
                         ruvia::test::append_frame(end_headers, ruvia::http2_frame_type::headers, 0x5, h->stream_id(), blk);
                     } else {
                         const auto b = h->build_request();
-                        EXPECT_TRUE(conn.submit_websocket_handshake(h->stream_id(), b, conn.validate_websocket_handshake(h->stream_id(), b)).has_value());
+                        if (!conn.submit_websocket_handshake(h->stream_id(), b, conn.validate_websocket_handshake(h->stream_id(), b))) {
+                            throw std::runtime_error("HTTP/2 peer failed to accept WebSocket handshake");
+                        }
                         ruvia::http_io_buffer ws_in;
                         ruvia::websocket_protocol ws(ws_in);
                         (void)ws.submit_close(ruvia::websocket_close_status::normal_closure, "bye");
@@ -410,10 +421,16 @@ TEST(Ruvia, http2_websocket_negotiation_and_orderly_close_preserve_sibling_strea
                         return;
                     }
                     const auto i = static_cast<std::size_t>(std::ranges::find(paths, req.path()) - paths.begin());
+                    if (i == paths.size()) {
+                        throw std::runtime_error("unexpected WebSocket request path");
+                    }
                     const auto sup = std::span(protos).subspan(i, 1);
-                    const auto sub = conn.submit_websocket_handshake(id, req, conn.validate_websocket_handshake(id, req, {.supported_subprotocols_ = sup, .require_subprotocol_ = true}), {.supported_subprotocols_ = sup, .deflate_ = {.enabled_ = i == 0}}).value();
+                    const auto sub = conn.submit_websocket_handshake(id, req, conn.validate_websocket_handshake(id, req, {.supported_subprotocols_ = sup, .require_subprotocol_ = true}), {.supported_subprotocols_ = sup, .deflate_ = {.enabled_ = i == 0}});
+                    if (!sub) {
+                        throw std::runtime_error("HTTP/2 peer failed to negotiate WebSocket subprotocol");
+                    }
                     streams[i].req_.emplace(std::move(*h));
-                    auto& ws = streams[i].ws_.emplace(ruvia::websocket_protocol_options{.compression_ = sub.compression()});
+                    auto& ws = streams[i].ws_.emplace(ruvia::websocket_protocol_options{.compression_ = sub->compression()});
                     (void)ws.submit_frame(ruvia::websocket_opcode::text, greetings[i]);
                     send_ws(id, ws, ruvia::http_stream_end::keep_open);
                 } else if (auto* d = ev.data(); d && d->kind() == ruvia::http_stream_data_kind::tunnel) {
@@ -463,9 +480,10 @@ TEST(Ruvia, http2_websocket_negotiation_and_orderly_close_preserve_sibling_strea
         EXPECT_TRUE(comp.termination() == ruvia::websocket_termination::local_close && comp.peer_close_reason() == reasons[0]);
 
         check_client(co_await plain.text(message));
-        const auto plain_rx = co_await plain.read();
-        const auto plain_end = co_await plain.read();
-        EXPECT_TRUE(plain.bytes_sent() > message.size() && plain_rx && *plain_rx && (*plain_rx)->text() == "received" && plain_end && !plain_end->has_value() && plain.termination() == ruvia::websocket_termination::peer_close && plain.peer_close_reason() == reasons[1]);
+        const auto plain_rx = unwrap_client(co_await plain.read());
+        EXPECT_TRUE(plain.bytes_sent() > message.size() && plain_rx && plain_rx->text() == "received");
+        const auto plain_end = unwrap_client(co_await plain.read());
+        EXPECT_TRUE(!plain_end && plain.termination() == ruvia::websocket_termination::peer_close && plain.peer_close_reason() == reasons[1]);
 
         auto resp = unwrap_client(co_await client.executor().get("/after").send());
         const auto body = unwrap_client(co_await resp.bytes());

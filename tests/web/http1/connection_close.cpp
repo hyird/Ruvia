@@ -42,7 +42,9 @@ public:
         co_return;
     }
     ruvia::task<void> ws_read(ruvia::upgraded_context&, ruvia::websocket& ws) {
-        (void)co_await ws.read();
+        const auto result = co_await ws.read();
+        EXPECT_TRUE(result && !*result);
+        EXPECT_EQ(ws.termination(), ruvia::websocket_termination::eof);
     }
 };
 

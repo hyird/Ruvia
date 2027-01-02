@@ -21,6 +21,7 @@
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/context.h"
 #include "ruvia/http_server.h"
@@ -189,7 +190,7 @@ public:
         co_return;
     }
     ruvia::task<void> tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& t) {
-        (void)co_await t.finish();
+        ruvia::http_client_test::check_client(co_await t.finish());
     }
 };
 

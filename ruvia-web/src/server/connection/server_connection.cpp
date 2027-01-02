@@ -131,6 +131,8 @@ private:
                 if (lifecycle_ != nullptr) {
                     lifecycle_->set_reason(connection_close_reason::peer_eof);
                 }
+                // Preserve a queued FIN for the next read if cancellation won.
+                interrupt.throw_if_interrupted();
                 co_return std::nullopt;
             }
         } catch (const inbound_transport_error& error) {

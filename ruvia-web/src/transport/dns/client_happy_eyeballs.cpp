@@ -98,6 +98,8 @@ void happy_eyeballs_dialer::close_active() noexcept {
     for (auto& current : attempts_) {
         if (current.active_ && current.socket_) {
             close_socket(*current.socket_);
+            // The completion still retires active_, but no longer owns a socket.
+            current.socket_.reset();
         }
     }
 }
@@ -125,7 +127,7 @@ void happy_eyeballs_dialer::on_connect(std::size_t index, const std::error_code&
     --active_;
     auto race = detail::happy_eyeballs_race_state{worker_, changed_, delay_, winner_, failure_, launch_ready_, cancelled_};
     if (!error && race.try_win(index)) {
-        close_active();
+        // The race owner closes and drains all losing attempts.
         return;
     }
     if (error && error != asio::error::operation_aborted) {

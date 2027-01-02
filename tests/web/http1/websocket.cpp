@@ -35,6 +35,8 @@
 
 namespace http1_websocket_test {
 using namespace std::chrono_literals;
+using ruvia::http_client_test::check_client;
+using ruvia::http_client_test::unwrap_client;
 
 struct ws_obs final {
     std::atomic<bool> first_msg_{}, eof_{}, read_ov_{}, write_ov_{}, failed_{};
@@ -56,41 +58,33 @@ constexpr std::size_t fair_handoff_messages = 33;
 class http1_websocket_routes final {
 public:
     ruvia::task<void> echo_all(ruvia::upgraded_context&, ruvia::websocket& ws) {
-        while (auto m = co_await ws.read()) {
-            if (!*m) {
-                break;
-            }
-            if (!(co_await ws.send_borrowed(**m))) {
-                co_return;
-            }
+        while (auto message = unwrap_client(co_await ws.read())) {
+            check_client(co_await ws.send_borrowed(*message));
         }
     }
     ruvia::task<void> accept_only(ruvia::upgraded_context&, ruvia::websocket&) {
         co_return;
     }
     ruvia::task<void> fail_on_reset(ruvia::upgraded_context&, ruvia::websocket& ws) {
-        if (const auto m = co_await ws.read(); m && *m) {
+        if (unwrap_client(co_await ws.read())) {
             throw std::system_error(asio::error::make_error_code(asio::error::connection_reset), "upstream");
         }
     }
     ruvia::task<void> write_with_pending_read(ruvia::upgraded_context& c, ruvia::websocket& ws) {
         ruvia::task_group writes(c.worker());
         writes.spawn([](ruvia::websocket& w) -> ruvia::task<void> {
-            if (!(co_await w.binary(std::string(stalled_payload_size, 'w')))) {
-                co_return;
-            }
+            check_client(co_await w.binary(std::string(stalled_payload_size, 'w')));
             for (std::size_t i = 1; i != fair_handoff_messages; ++i) {
-                if (!(co_await w.text("tick"))) {
+                const auto sent = co_await w.text("tick");
+                if (!sent && sent.error() == std::errc::not_connected && w.termination() == ruvia::websocket_termination::peer_close) {
                     co_return;
                 }
+                check_client(sent);
             }
         }(ws));
         std::exception_ptr err;
         try {
-            while (const auto m = co_await ws.read()) {
-                if (!*m) {
-                    break;
-                }
+            while (unwrap_client(co_await ws.read())) {
             }
         } catch (...) {
             err = std::current_exception();
@@ -106,24 +100,21 @@ public:
             co_return;
         }
         for (int i = 0; i < 10; ++i) {
-            if (!(co_await ws.text("tick"))) {
-                co_return;
-            }
+            check_client(co_await ws.text("tick"));
             if (co_await ruvia::sleep_for(c.worker(), 10ms) != ruvia::sleep_status::elapsed) {
                 co_return;
             }
         }
-        (void)co_await ws.close();
+        check_client(co_await ws.close());
     }
     ruvia::task<void> echo_send(ruvia::upgraded_context& c, ruvia::websocket& ws) {
         auto& o = *c.worker_state<std::shared_ptr<ws_obs>>();
         try {
-            auto first = co_await ws.read();
-            if (!first || !*first) {
-                o.failed_ = true;
-                co_return;
+            auto first = unwrap_client(co_await ws.read());
+            if (!first) {
+                throw std::runtime_error("expected first WebSocket message");
             }
-            auto echo = ws.send_borrowed(std::move(**first));
+            auto echo = ws.send_borrowed(std::move(*first));
             try {
                 (void)co_await ws.read();
             } catch (const std::logic_error&) {
@@ -134,17 +125,12 @@ public:
             } catch (const std::logic_error&) {
                 o.send_close_rej_ = true;
             }
-            if (!(co_await std::move(echo))) {
-                o.failed_ = true;
-                co_return;
-            }
+            check_client(co_await std::move(echo));
             (void)ws.send_borrowed(ruvia::websocket_message::borrow(ruvia::websocket_opcode::text, "dropped"));
             std::optional<ruvia::websocket_message> second;
             ruvia::task_group reads(c.worker());
             reads.spawn([](ruvia::websocket& w, std::optional<ruvia::websocket_message>& out) -> ruvia::task<void> {
-                if (auto res = co_await w.read()) {
-                    out = std::move(*res);
-                }
+                out = unwrap_client(co_await w.read());
             }(ws, second));
             try {
                 (void)ws.send_borrowed(ruvia::websocket_message::borrow(ruvia::websocket_opcode::text, "overlap"));
@@ -152,21 +138,21 @@ public:
                 o.send_during_read_rej_ = true;
             }
             co_await reads.join();
-            if (!second || !(co_await ws.send_borrowed(std::move(*second)))) {
-                o.failed_ = true;
-                co_return;
+            if (!second) {
+                throw std::runtime_error("expected second WebSocket message");
             }
-            const auto eof = co_await ws.read();
-            o.send_done_ = eof.has_value() && !eof->has_value();
+            check_client(co_await ws.send_borrowed(std::move(*second)));
+            o.send_done_ = !unwrap_client(co_await ws.read());
         } catch (...) {
             o.failed_ = true;
+            throw;
         }
     }
     ruvia::task<void> close_exclusively(ruvia::upgraded_context& c, ruvia::websocket& ws) {
         auto& o = *c.worker_state<std::shared_ptr<ws_obs>>();
         ruvia::task_group closing(c.worker());
         closing.spawn([](ruvia::websocket& w) -> ruvia::task<void> {
-            (void)co_await w.close();
+            check_client(co_await w.close());
         }(ws));
         unsigned rej = 0;
         const auto check = [&](auto op) -> ruvia::task<void> {
@@ -194,31 +180,30 @@ public:
             auto w1 = ws.text(payload), w2 = ws.text("ack");
             payload.assign("changed");
             (void)ws.text("discarded");
-            ruvia::task_group reads(c.worker()), writes(c.worker());
-            reads.spawn([](ruvia::task<tl::expected<std::optional<ruvia::websocket_message>, std::error_code>> r, ws_obs& ob) -> ruvia::task<void> {
-                const auto f = co_await std::move(r);
-                ob.first_msg_ = f && *f && (*f)->text() == "hi";
+            ruvia::task_group operations(c.worker());
+            operations.spawn([](ruvia::task<tl::expected<std::optional<ruvia::websocket_message>, std::error_code>> r, ws_obs& ob) -> ruvia::task<void> {
+                const auto f = unwrap_client(co_await std::move(r));
+                ob.first_msg_ = f && f->text() == "hi";
             }(std::move(r1), o));
             try {
                 (void)co_await ws.read();
             } catch (const std::logic_error&) {
                 o.read_ov_ = true;
             }
-            writes.spawn([](ruvia::task<tl::expected<void, std::error_code>> w) -> ruvia::task<void> {
-                (void)co_await std::move(w);
+            operations.spawn([](ruvia::task<tl::expected<void, std::error_code>> w) -> ruvia::task<void> {
+                check_client(co_await std::move(w));
             }(std::move(w1)));
             try {
                 (void)co_await ws.ping("ov");
             } catch (const std::logic_error&) {
                 o.write_ov_ = true;
             }
-            co_await writes.join();
-            co_await reads.join();
-            (void)co_await std::move(w2);
-            const auto eof = co_await std::move(r2);
-            o.eof_ = eof.has_value() && !eof->has_value();
+            co_await operations.join();
+            check_client(co_await std::move(w2));
+            o.eof_ = !unwrap_client(co_await std::move(r2));
         } catch (...) {
             o.failed_ = true;
+            throw;
         }
     }
 };
@@ -313,9 +298,16 @@ ruvia::task<std::string> read_head_async(asio::ip::tcp::socket& s) {
 
 ruvia::task<void> drain_to_eof(asio::ip::tcp::socket& s) {
     std::array<char, 256> buf{};
-    while (!(co_await ruvia::async_asio<std::size_t>([&](auto h) {
-        s.async_read_some(asio::buffer(buf), std::move(h));
-    })).code()) {
+    for (;;) {
+        const auto read = co_await ruvia::async_asio<std::size_t>([&](auto h) {
+            s.async_read_some(asio::buffer(buf), std::move(h));
+        });
+        if (read.code() == asio::error::eof) {
+            co_return;
+        }
+        if (read.code()) {
+            throw std::system_error(read.code(), "draining WebSocket to EOF");
+        }
     }
 }
 
@@ -571,6 +563,10 @@ TEST(Ruvia, http1_websocket_lanes_subprotocols_limits_stats_and_deflate) {
         const auto rep = sample_message(2000, 5);
         const auto w1 = echo(rep), w2 = echo(rep);
         EXPECT_TRUE(takeover ? w2 < w1 : w2 == w1);
+        c.shutdown(asio::ip::tcp::socket::shutdown_send);
+        std::error_code end;
+        EXPECT_TRUE(ruvia::test::read_to_end(c, end).empty());
+        EXPECT_EQ(end, asio::error::eof);
     }
     server.finish();
     EXPECT_TRUE(obs_ptr->close_done_ && ruvia::app().stats().connection_failures_ == fails0 + 1);

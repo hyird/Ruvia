@@ -1775,6 +1775,7 @@ ruvia::task<void> echo(ruvia::upgraded_context&, ruvia::websocket& ws) {
 
 - **通道与 `send_borrowed(websocket_message)` 同步锁读车道**：同一时刻最多一个读取与一个输出操作，同方向重叠启动同步抛 `std::logic_error`；读者可与写者重叠并在消息边界轮询控制帧。注意：普通 `text()` / `binary()` 未启动的冷任务不占用通道，但 **`send_borrowed(message)` 因零拷贝借用底层读缓冲，在构造冷 `task` 返回前即同步锁定读车道**——在该冷任务 `co_await` 完成或销毁前发起 `read()` 或 `close()`（或在已有挂起读取时调用 `send_borrowed`）会立即同步抛 `std::logic_error`。
 - **结束信号**：服务端会话（路由参数 `websocket&`、`accept_websocket()`）的 `read()` 返回含 `std::nullopt` 的成功 `tl::expected` 是正常结束：双方关闭握手完成、传输 EOF（未收到 Close 帧，`termination()` 为 `eof`）、拒收帧、`abort()`、心跳或关闭超时；原因由 `termination()` 区分，首个原因胜出。
+- **读取取消与 EOF**：服务端 WebSocket、原始连接和隧道在交付 EOF 前若已收到本次读取的停止或超时信号，先报告读取中断。下一次读取仍能观察到 EOF。
 - **客户端 EOF**：`http_client_websocket_request::connect()` 返回的会话在对端未发送 Close 帧即结束传输（`termination()` 为 `eof`）时，观察到该结束的 `read()` 与 `close()` 返回 `tl::unexpected(make_error_code(http_client_errc::websocket_eof_before_close))`（[客户端错误](#api-http-client-types-h)）。
 - **关闭期间的传输错误**：若挂起的 `read()` 在关闭握手期间因传输错误终止会话，并发的 `close()` 返回相同的错误码。例如 HTTP/2 客户端在收到对端 Close 前遇到 `RST_STREAM(CANCEL)`，两者均返回 `std::errc::io_error`。单次读取的本地取消或超时不传给 `close()`。
 - **优雅关闭**：`close()` 只占写通道，可与挂起的 `read()` 并发——对端应答后该读取返回 `std::nullopt`（`local_close`），关闭握手超时则返回 `std::nullopt`（`timeout`）且 `close()` 返回 `tl::unexpected(std::make_error_code(std::errc::timed_out))`；无挂起读取时 `close()` 自己读到对端 Close，期间启动的 `read()` 抛 `std::logic_error`。

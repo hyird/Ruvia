@@ -404,6 +404,7 @@ task<tl::expected<std::optional<std::span<const std::byte>>, std::error_code>> h
             last_transfer_ms_ = steady_stamp_ms();
             if (!has_more) {
                 lane_.mark_receive_ended();
+                interrupt.throw_if_interrupted();
                 co_return std::optional<std::span<const std::byte>>{std::nullopt};
             }
         }

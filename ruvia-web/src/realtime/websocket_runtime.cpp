@@ -574,6 +574,8 @@ task<tl::expected<std::optional<websocket_message>, std::error_code>> websocket_
                 }
                 if (!event.has_value()) {
                     if (!(co_await read_more())) {
+                        // A queued EOF can outlive cancellation of this read.
+                        throw_if_read_interrupted();
                         // EOF is an abnormal websocket close when no peer Close was
                         // received. The core discards unsent WS output and plans the
                         // transport end.
