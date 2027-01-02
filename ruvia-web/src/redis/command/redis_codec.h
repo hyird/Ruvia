@@ -97,7 +97,7 @@ public:
     // a protocol error or the exception a node construction threw.
     // Returns when the failure was the reader's own protocol error.
     void throw_if_rejected();
-    // Deliver a decoder failure only after the whole reply has been drained.
+    // Drain recoverable decoder errors; allocation failures reject the reader.
     [[nodiscard]] std::exception_ptr take_direct_failure() noexcept;
     void clear() noexcept;
     // Takes ownership of a complete reply returned by redisReaderGetReply.

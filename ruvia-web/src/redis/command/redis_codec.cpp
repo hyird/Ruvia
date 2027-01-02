@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <exception>
 #include <limits>
+#include <new>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -328,12 +329,7 @@ std::exception_ptr redis_reply_builder::take_direct_failure() noexcept {
 
 void redis_reply_builder::clear() noexcept {
     root_.reset();
-    direct_sink_ = nullptr;
-    direct_discarding_ = false;
-    direct_failure_ = nullptr;
-    remaining_elements_ = maximum_elements_;
-    rejection_ = rejection_type::none;
-    failure_ = nullptr;
+    begin();
 }
 
 redis_value redis_reply_builder::take(void* reply) noexcept {
@@ -386,6 +382,12 @@ void* redis_reply_builder::dispatch_direct(const redisReadTask* task_value, cons
             }
             const auto index = task_value->parent == nullptr ? std::size_t{0} : static_cast<std::size_t>(task_value->idx);
             (*direct_sink_)(token, hiredis_task_depth(task_value), index);
+        } catch (const std::bad_alloc&) {
+            // Abort parsing as for an owned reply. A later drain failure or
+            // timeout must not replace the allocation failure at the C boundary.
+            rejection_ = rejection_type::failed;
+            failure_ = std::current_exception();
+            return nullptr;
         } catch (...) {
             direct_failure_ = std::current_exception();
             detach_direct_sink();

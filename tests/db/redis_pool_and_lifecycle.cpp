@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <exception>
 #include <limits>
+#include <new>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -34,6 +35,7 @@
 #include "redis_test_harness.h"
 #include "route_test_state.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/async_event.h"
 #include "ruvia/context.h"
 #include "ruvia/http_server.h"
 #include "ruvia/redis_client.h"
@@ -331,7 +333,7 @@ TEST(Ruvia, redis_request_cancellation_preserved_with_user_token) {
     struct cancellation_probe final {
         bool pipeline_;
         ruvia::stop_source user_{};
-        bool waiting_{};
+        ruvia::async_event waiting_{};
         std::optional<bool> by_request_{};
     };
     class cancellation_controller final {
@@ -343,7 +345,7 @@ TEST(Ruvia, redis_request_cancellation_preserved_with_user_token) {
     private:
         ruvia::task<ruvia::http_response> wait(ruvia::buffered_context& c) {
             auto& probe = *c.state().get<cancellation_probe*>();
-            probe.waiting_ = true;
+            probe.waiting_.set();
             try {
                 const auto rx = ruvia::redis(c).with_options({.stop_token_ = probe.user_.token()});
                 if (probe.pipeline_) {
@@ -375,17 +377,22 @@ TEST(Ruvia, redis_request_cancellation_preserved_with_user_token) {
             server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port(), .dispatch_ = ruvia::http_dispatch::request_stream}});
             co_await server.start();
             asio::ip::tcp::socket peer(io);
-            EXPECT_TRUE((co_await ruvia::async_asio([&](auto h) {
+            const auto connected = co_await ruvia::async_asio([&](auto h) {
                 peer.async_connect(port.endpoint(), std::move(h));
-            })).ok());
-            constexpr std::string_view req = "GET /wait HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
-            EXPECT_TRUE((co_await ruvia::async_asio<std::size_t>([&](auto h) {
-                asio::async_write(peer, asio::buffer(req), std::move(h));
-            })).ok());
-            for (int i = 0; i < 2000 && !probe.waiting_; ++i) {
-                (void)co_await ruvia::sleep_for(worker, 1ms);
+            });
+            if (connected.failed()) {
+                co_await server.shutdown();
+                throw std::system_error(connected.code(), "connecting Redis cancellation probe");
             }
-            EXPECT_TRUE(probe.waiting_);
+            constexpr std::string_view req = "GET /wait HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+            const auto written = co_await ruvia::async_asio<std::size_t>([&](auto h) {
+                asio::async_write(peer, asio::buffer(req), std::move(h));
+            });
+            if (written.failed()) {
+                co_await server.shutdown();
+                throw std::system_error(written.code(), "writing Redis cancellation probe");
+            }
+            EXPECT_EQ(co_await probe.waiting_.wait(worker, {.timeout_ = 2s}), ruvia::wait_status::value);
             ruvia::task_group safety(worker);
             safety.spawn([](const ruvia::worker_ref& w, ruvia::stop_source& u, ruvia::stop_token d) -> ruvia::task<void> {
                 if (co_await ruvia::sleep_for(w, 5s, std::move(d)) == ruvia::sleep_status::elapsed) {
@@ -692,6 +699,28 @@ TEST(Ruvia, redis_host_install_bind_and_error_contracts) {
     loop.submit(client.shutdown()).take_value().take_value();
     pool.join();
     peer.join();
+}
+
+TEST(Ruvia, redis_direct_allocation_failure_precedes_malformed_tail_and_retires_connection) {
+    using namespace ruvia;
+    struct failing_hash final {
+        std::size_t operator()(int) const {
+            throw std::bad_alloc();
+        }
+    };
+    using result_type = std::unordered_map<int, int, failing_hash>;
+    // Insertion of the first pair fails before the malformed second pair.
+    two_pool_redis_peer peer({"*4\r\n:1\r\n:2\r\n?\r\n"}, {"+PONG\r\n"});
+    decltype(auto) io = test::new_test_io_context();
+    worker_attachment worker(io);
+    redis_client client(worker.worker(), test::redis_peer_config(peer.port()));
+    test::drive_backend_client(worker, client, [](redis_client& connected) -> task<void> {
+        const auto redis = connected.executor();
+        EXPECT_THROW((void)co_await redis.command<result_type>("HGETALL", "k"), std::bad_alloc);
+        co_await redis.ping();
+    });
+    peer.stop();
+    EXPECT_EQ(peer.scripts_[1].commands_, (std::vector<std::vector<std::string>>{{"PING"}}));
 }
 
 TEST(Ruvia, redis_transaction_queue_error_identifies_command_and_drains_execabort) {
