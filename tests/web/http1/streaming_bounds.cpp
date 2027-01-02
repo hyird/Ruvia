@@ -185,6 +185,17 @@ TEST(Ruvia, tunnel_and_websocket_idle_completion_timeouts_and_reassembly_budget)
         router.routes([](ruvia::routes& r) {
             const auto idle_tun = ruvia::http_tunnel_route_config{.idle_timeout_ = idle_timeout};
             r.connect("idle-tunnel.test:443", &streaming_bounds_routes::echo_tunnel, idle_tun);
+            r.connect("empty-tunnel.test:443", [](ruvia::upgraded_context& c, ruvia::http_tunnel& tunnel) -> ruvia::task<void> {
+                for (int i = 0; i < 20; ++i) {
+                    if (const auto result = co_await tunnel.write(""); !result) {
+                        EXPECT_TRUE(tunnel.aborted() && result.error() == std::errc::operation_canceled);
+                        co_return;
+                    }
+                    (void)co_await ruvia::sleep_for(c.worker(), 50ms);
+                }
+                ADD_FAILURE() << "Empty writes kept the idle tunnel alive";
+                tunnel.abort();
+            }, idle_tun);
             const auto idle_ws = ruvia::websocket_route_config{.lifecycle_ = {.idle_timeout_ = idle_timeout}};
             r.websocket("/idle-ws", &streaming_bounds_routes::echo_ws, idle_ws);
             const auto slow_ws = ruvia::websocket_route_config{.lifecycle_ = {.heartbeat_ = {.ping_interval_ = 50ms, .pong_timeout_ = 2s}, .message_completion_timeout_ = msg_timeout}};
@@ -206,6 +217,13 @@ TEST(Ruvia, tunnel_and_websocket_idle_completion_timeouts_and_reassembly_budget)
             std::this_thread::sleep_for(50ms);
         }
         EXPECT_TRUE(!c.read_exact(1, 5s) && c.closed() && since(last) >= idle_timeout - 1ms);
+    }
+    {
+        raw_client c(io, server.endpoint());
+        ASSERT_TRUE(c.send("CONNECT empty-tunnel.test:443 HTTP/1.1\r\nHost: empty-tunnel.test:443\r\n\r\n"));
+        const auto h = c.read_head();
+        ASSERT_TRUE(h && h->starts_with("HTTP/1.1 200 "));
+        EXPECT_TRUE(!c.read_exact(1, 5s) && c.closed());
     }
     {
         raw_client c(io, server.endpoint());

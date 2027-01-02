@@ -229,8 +229,8 @@ task_group::join_operation tls_tunnel_output::join() {
     return tasks_.join();
 }
 
-// A write in flight is not idle: the transport's write timeouts bound it.
-// Its end renews the idle clock.
+// A write in flight is bounded by the transport's write timeouts.
+// Only a transfer renews the idle clock, not an empty write or FIN.
 class http_tunnel_session_core::write_activity final {
 public:
     explicit write_activity(http_tunnel_session_core& owner) noexcept :
@@ -239,7 +239,6 @@ public:
     }
     ~write_activity() {
         --owner_.writes_in_flight_;
-        owner_.last_transfer_ms_ = steady_stamp_ms();
     }
     write_activity(const write_activity&) = delete;
     write_activity& operator=(const write_activity&) = delete;
@@ -379,7 +378,9 @@ task<bool> http_tunnel_session_core::read_some() {
     }
     read_buffer_.clear();
     const bool more = co_await transport_.read_more(read_buffer_, duplex_read_check{}, asio::cancellation_slot{}, &read_reservation_);
-    last_transfer_ms_ = steady_stamp_ms();
+    if (more) {
+        last_transfer_ms_ = steady_stamp_ms();
+    }
     co_return more;
 }
 
@@ -401,12 +402,12 @@ task<tl::expected<std::optional<std::span<const std::byte>>, std::error_code>> h
         }
         if (read_buffer_.empty()) {
             const bool has_more = co_await transport_.read_more(read_buffer_, duplex_byte_lane::make_read_check(interrupt), lane_.read_cancellation_slot(), &read_reservation_);
-            last_transfer_ms_ = steady_stamp_ms();
             if (!has_more) {
                 lane_.mark_receive_ended();
                 interrupt.throw_if_interrupted();
                 co_return std::optional<std::span<const std::byte>>{std::nullopt};
             }
+            last_transfer_ms_ = steady_stamp_ms();
         }
         const auto chunk = read_buffer_.bytes();
         read_buffer_.consume(chunk.size());
@@ -437,7 +438,10 @@ task<tl::expected<void, std::error_code>> http_tunnel_session_core::write_chunk(
             abort();
             co_return tl::unexpected(error);
         }
-        bytes_sent_ += bytes_value.size();
+        if (!bytes_value.empty()) {
+            last_transfer_ms_ = steady_stamp_ms();
+            bytes_sent_ += bytes_value.size();
+        }
         co_return tl::expected<void, std::error_code>{};
     } catch (const std::system_error& error) {
         co_return tl::unexpected(error.code());
@@ -464,10 +468,10 @@ task<tl::expected<std::optional<http_tunnel_input>, std::error_code>> http_tunne
             co_return std::optional<http_tunnel_input>{std::nullopt};
         }
         auto input = co_await transport_.read_datagram(duplex_byte_lane::make_read_check(interrupt), lane_.read_cancellation_slot());
-        last_transfer_ms_ = steady_stamp_ms();
         if (!input) {
             lane_.mark_receive_ended();
         } else {
+            last_transfer_ms_ = steady_stamp_ms();
             bytes_received_ += input->bytes_.size();
         }
         co_return input;
@@ -492,6 +496,7 @@ task<tl::expected<bool, std::error_code>> http_tunnel_session_core::write_datagr
             const bool sent = co_await transport_.write_datagram(bytes);
             interrupt.throw_if_interrupted();
             if (sent) {
+                last_transfer_ms_ = steady_stamp_ms();
                 bytes_sent_ += bytes.size();
             }
             co_return sent;

@@ -60,11 +60,23 @@ public:
             throw std::logic_error("capsule stream requires its owner worker");
         }
     }
-    // A local tunnel abort takes precedence over decoder input and cached
-    // EOF. A remote failure still belongs to the transport read, which
-    // preserves its original error code after any queued input.
-    [[nodiscard]] bool locally_aborted() const noexcept {
-        return memory_pin_ ? memory_pin_->state_->flags_.abandoned_ : tunnel_->aborted();
+    [[nodiscard]] std::error_code read_error() {
+        // Local abort discards queued input. Otherwise let the transport
+        // deliver queued bytes before its error, just like a raw read.
+        if (memory_pin_ ? memory_pin_->state_->flags_.abandoned_ : tunnel_->aborted()) {
+            abort();
+            return std::make_error_code(std::errc::operation_canceled);
+        }
+        // Peer FIN only ends input. Once the decoder caches EOF it no
+        // longer reads the transport, but the open send half can still fail.
+        if (lane_.receive_ended() && memory_pin_ && memory_pin_->state_->failure_) {
+            try {
+                std::rethrow_exception(memory_pin_->state_->failure_);
+            } catch (const client_failure_exception& error) {
+                return error.code();
+            }
+        }
+        return {};
     }
     [[nodiscard]] lane_lease claim_lane(bool output) {
         constexpr const char* message = "capsule stream operation is already active";
@@ -513,9 +525,8 @@ task<tl::expected<std::optional<http_capsule>, std::error_code>> http_capsule_st
     }
     const ruvia::operation_steps steps(std::move(operation));
     detail::running_capsule_operation running(state_value, false);
-    if (state_value.locally_aborted()) {
-        state_value.abort();
-        co_return tl::unexpected(std::make_error_code(std::errc::operation_canceled));
+    if (const auto error = state_value.read_error()) {
+        co_return tl::unexpected(error);
     }
     if (state_value.lane_.receive_ended()) {
         co_return std::optional<http_capsule>{std::nullopt};
@@ -673,9 +684,8 @@ task<tl::expected<std::optional<http_datagram>, std::error_code>> http_datagram_
     }
     const ruvia::operation_steps steps(std::move(operation));
     detail::running_capsule_operation running(state_value, false);
-    if (state_value.locally_aborted()) {
-        state_value.abort();
-        co_return tl::unexpected(std::make_error_code(std::errc::operation_canceled));
+    if (const auto error = state_value.read_error()) {
+        co_return tl::unexpected(error);
     }
     for (;;) {
         if (state_value.lane_.receive_ended()) {

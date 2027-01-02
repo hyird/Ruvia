@@ -558,6 +558,36 @@ TEST(Ruvia, http_capsule_tunnel_abort_overrides_cached_peer_eof) {
     });
 }
 
+TEST(Ruvia, http_capsule_and_datagram_reads_report_tunnel_timeout_after_peer_fin) {
+    for (const bool datagrams : {false, true}) {
+        run_with_head_peer(
+            {"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: connect-udp\r\nCapsule-Protocol: ?1\r\n\r\n", http_ok("next", true)},
+            [](ruvia::http_client_config& cfg) {
+            cfg.connection_limits_.max_open_ = 1;
+        },
+            [datagrams](ruvia::http_client& client) -> ruvia::task<void> {
+            auto opened = unwrap_client(co_await client.executor().connect_udp("/.well-known/masque/udp/target.test/53/").open({.idle_timeout_ = 100ms}));
+            if (!opened.tunnel()) {
+                throw std::runtime_error("CONNECT-UDP rejected");
+            }
+            auto& tunnel = opened.tunnel()->stream();
+            const auto exercise = [&client](auto stream) -> ruvia::task<void> {
+                EXPECT_FALSE(unwrap_client(co_await stream.read()));
+                auto pending = stream.read();
+                // The next request needs the only slot, held until the tunnel times out.
+                auto next = unwrap_client(co_await client.executor().get("/next").send());
+                EXPECT_EQ(response_text(unwrap_client(co_await next.bytes())), "next");
+                EXPECT_EQ(co_await system_error_code(std::move(pending)), std::make_error_code(std::errc::timed_out));
+            };
+            if (datagrams) {
+                co_await exercise(tunnel.udp());
+            } else {
+                co_await exercise(tunnel.capsules());
+            }
+        });
+    }
+}
+
 TEST(Ruvia, http_capsule_client_retains_payloads_across_reads_and_rejects_truncated_frames) {
     for (const bool truncated : {false, true}) {
         std::string first_payload(128 * 1024 + 17, 'a');
