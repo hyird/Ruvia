@@ -612,7 +612,11 @@ task<http1_buffered_response_write_result> http1_file_response_body::finish(serv
             co_return classify_http1_buffered_response_write(response_plan, response_head_bytes, written.error_, prefix.empty() ? response_head_bytes : written.bytes_);
         }
         prefix = {};
-        progress.begin_next_write();
+        // Splitting an in-memory response at the gather limit does not
+        // start a new write. Only file slices get a fresh completion clock.
+        if (has_file_) {
+            progress.begin_next_write();
+        }
         auto slice_left = response_file_read_ahead_bytes;
 #if defined(__linux__)
         if (std::exchange(transmit_, false)) {

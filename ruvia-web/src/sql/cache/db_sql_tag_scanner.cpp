@@ -266,6 +266,7 @@ bool extract_sql_read_tags(std::string_view cursor, std::vector<std::string>& ou
     std::vector<std::size_t> from_depths;
     std::size_t paren_depth = 0;
     bool at_query_start = true;
+    bool after_dot = false;
 
     auto consume_table_factor = [&]() {
         for (;;) {
@@ -337,7 +338,7 @@ bool extract_sql_read_tags(std::string_view cursor, std::vector<std::string>& ou
             } else {
                 at_query_start = false;
             }
-        } else if (token.kind_ == sql_token::kind_type::word) {
+        } else if (token.kind_ == sql_token::kind_type::word && !after_dot) {
             const bool query_start = std::exchange(at_query_start, false);
             // A raw subquery can acquire locks independently of the outer
             // builder. A cache hit must never skip that operation.
@@ -349,13 +350,14 @@ bool extract_sql_read_tags(std::string_view cursor, std::vector<std::string>& ou
                     (mode.is_word("NO") && next_sql_token(probe, dialect).is_word("KEY") && next_sql_token(probe, dialect).is_word("UPDATE"))) {
                     return false;
                 }
-            } else if (token.is_word("LOCK") && dialect == db_driver::mariadb) {
+                // MariaDB FOR SYSTEM_TIME belongs to the table factor;
+                // a following comma can still introduce another dependency.
+            } else if (token.is_word("LOCK")) {
                 auto probe = cursor;
-                if (next_sql_token(probe, dialect).is_word("IN") && next_sql_token(probe, dialect).is_word("SHARE") && next_sql_token(probe, dialect).is_word("MODE")) {
+                if (dialect == db_driver::mariadb && next_sql_token(probe, dialect).is_word("IN") && next_sql_token(probe, dialect).is_word("SHARE") && next_sql_token(probe, dialect).is_word("MODE")) {
                     return false;
                 }
-            }
-            if (sql_ascii_iequals(token.text_, "WITH")) {
+            } else if (sql_ascii_iequals(token.text_, "WITH")) {
                 auto probe = cursor;
                 const auto modifier = next_sql_token(probe, dialect);
                 const bool recursive = modifier.is_word("RECURSIVE");
@@ -389,6 +391,9 @@ bool extract_sql_read_tags(std::string_view cursor, std::vector<std::string>& ou
         } else {
             at_query_start = false;
         }
+        // A qualified column such as a.order in a JOIN condition is not
+        // a clause boundary, even when its name is an unquoted keyword.
+        after_dot = token.is_punct(".");
         token = next_sql_token(cursor, dialect, &ambiguous);
     }
     dedup_sorted_tags(out_tags);

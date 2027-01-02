@@ -432,7 +432,7 @@ ruvia::app()
 | `header_completion_timeout_` | `timeout_duration` | `std::chrono::seconds(30)` | 绝对阶段期限，进度不续期；覆盖 PROXY 头、TLS/QUIC 握手、请求头与 HTTP/2 前言，始终生效，无“未设置” |
 | `body_completion_timeout_` | `std::optional<timeout_duration>` | `std::chrono::seconds(120)` | 请求体绝对完成期限，收到正文也不续期。HTTP/2、HTTP/3 从各流收到请求头时起算，超时处理同 `request_body_timeout_` |
 | `write_timeout_` | `std::optional<timeout_duration>` | `std::chrono::seconds(30)` | 写入不活动：缓冲响应、流式单次写、WebSocket/CONNECT 隧道写、HTTP/2 帧输出；TCP/TLS 仅按原生传输的实际写进度续期，不等待整个 `SSL_write` 完成，与读侧状态和心跳无关，对端不读即关闭。多路复用流等待流控超时重置该流。文件单次读取（含原生异步读与阻塞池回退）同受此限；等待文件打开超时按 503 `file_read_unavailable` 处理；已提交后中断连接或流 |
-| `write_completion_timeout_` | `std::optional<timeout_duration>` | `std::chrono::minutes(5)` | 单次写操作的绝对期限：一个缓冲响应（头与内存正文）、一次流式或升级写、一片文件正文（头后至多 64 KiB）、一次 HTTP/2/HTTP/3 传输写，或一次跨流控等待的 HTTP/2/HTTP/3 流写（以 `CANCEL`/`H3_REQUEST_CANCELLED` 重置该流）。默认值约合单次 64 MiB 写 220 KiB/s |
+| `write_completion_timeout_` | `std::optional<timeout_duration>` | `std::chrono::minutes(5)` | 单次写操作的绝对期限：一个缓冲响应（头与全部内存正文，分段或分批写出不重置期限）、一次流式或升级写、一片文件正文（头后至多 64 KiB）、一次 HTTP/2/HTTP/3 传输写，或一次跨流控等待的 HTTP/2/HTTP/3 流写（以 `CANCEL`/`H3_REQUEST_CANCELLED` 重置该流）。默认值约合单次 64 MiB 写 220 KiB/s |
 | `handler_timeout_` | `std::optional<timeout_duration>` | `{}` | 从进入业务链起算，含中间件前后段、处理器和普通流式回调，不随 I/O 进度续期。到期触发请求取消：HTTP/1 断连，HTTP/2、HTTP/3 仅重置当前流（`CANCEL` / `H3_REQUEST_CANCELLED`），`test_app` 返回 503 `handler_timeout`。成功提交 SSE、建立 WebSocket 或隧道后解除，原连接取消、写超时和会话活性策略仍生效 |
 | `max_connections_per_worker_` | `std::optional<std::size_t>` | `1024` | 每 worker 连接上限；满时新连接接替空闲最久的连接（等待下一请求的 HTTP/1 keep-alive 或无流的 HTTP/2），其 socket 立即关闭，`active_connections_` 可因此暂时超限；无空闲连接时新 socket 在 TLS/协议探测前关闭并计入 `connections_refused_` |
 | `max_requests_per_connection_` | `std::optional<std::size_t>` | `1000` | 每连接累计请求上限；HTTP/2 优雅排空，最终 `GOAWAY` 前已发出的流仍被服务（最多超出 128）；HTTP/3 同样先发 shutdown-notice 再发最终 `GOAWAY` |
@@ -3456,7 +3456,7 @@ int main() {
 
 - **准入顺序**：同一 Worker 的同一连接池中，共享命令和独占租约按等待顺序获得连接。归还连接时跳过已取消或已到期的请求，不必等待取消或定时回调。已有流水线腾出容量时，只接纳排在首个有效独占请求之前的共享命令。
 - **独占槽位交接**：获得槽位后、开始使用连接前再次检查取消和总截止时间。此时已取消或到期的操作不发送命令，也不淘汰尚未使用的健康连接。
-- **共享自动流水线**：事务外的 `db_executor::query/execute` 与 `redis_executor` 非阻塞单命令走 Worker 本地有界共享自动流水线。流水线组处于 `stalled` 时不再接纳新成员；全组成员均取消或超时则直接断连。MariaDB 发送后续命令前重检取消状态，不等 Worker 执行取消回调。Redis 组装写入批次时跳过已取消或已超时的命令并释放名额。已发出的命令不能撤回，后继读者按序吸收孤儿回复；交付最后一个有效回复后若只剩已取消的尾部请求，则断连而不等待这些回复。
+- **共享自动流水线**：事务外的 `db_executor::query/execute` 与 `redis_executor` 非阻塞单命令走 Worker 本地有界共享自动流水线。流水线组处于 `stalled` 时不再接纳新成员；全组成员均取消或超时则直接断连。SQL 交付已缓冲的结果前仍检查取消和截止期，不必等 Worker 执行取消回调。MariaDB 发送后续命令前也重检取消状态。Redis 组装写入批次时跳过已取消或已超时的命令并释放名额。已发出的命令不能撤回，后继读者按序吸收孤儿回复；交付最后一个有效回复后若只剩已取消的尾部请求，则断连而不等待这些回复。
 - **独占槽位与专用连接**：`in_transaction()`、`in_connection()`、`db_stream_result`、池化 `db_pipeline::flush()`、`redis_pipeline`、`redis_transaction`、`in_watched_transaction` 独占常规池槽位；Redis 阻塞命令走独立懒连接 `blocking_pool_size_per_worker_` 池（不受 `command_timeout_` 截断）；`redis_subscription` 使用池外专用连接。
 - **超时/取消/异常立即断连淘汰**：除服务端已完整排空响应、连接回到干净空闲态的应用层命令拒绝（SQL `backend_error_code::command_failed` / 调用方结果形状 `std::invalid_argument`，或 Redis 普通错误回复）外，**任何超时（含 `db_config::transaction_timeout_` 空闲超时）、取消、I/O 错误、协议错误或半途退出，均在归还池槽位前立即关闭并淘汰该物理连接**。`in_transaction()` 回调异常或未提交退出时，仅在连接干净空闲时执行 `ROLLBACK` 回收，否则直接断连淘汰；`in_connection()` 退出时始终关闭该物理连接再归还槽位。
 

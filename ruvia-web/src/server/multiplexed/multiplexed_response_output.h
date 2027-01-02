@@ -206,9 +206,14 @@ template <typename io_type>
     co_return std::nullopt;
 }
 
+struct multiplexed_segments final {
+    const http_response& response_;
+    bool send_body_;
+};
+
 // The stream itself records commitment and END_STREAM. Only the unsubmitted
 // suffix or a segmented source needs to survive a suspension.
-using multiplexed_response_write = std::variant<std::monostate, multiplexed_data, task<std::optional<response_file_failure>>>;
+using multiplexed_response_write = std::variant<std::monostate, multiplexed_data, multiplexed_segments>;
 
 template <typename io_type>
 [[nodiscard]] multiplexed_response_write start_multiplexed_response(io_type& io, http_response& response, const http_buffered_response_write_plan& plan, response_stream_state* state) {
@@ -216,7 +221,7 @@ template <typename io_type>
         return {};
     }
     if (!plan.body_plan().body_suppressed() && response.has_segmented_body()) {
-        return write_multiplexed_segments(io, response, plan.send_body(), state);
+        return multiplexed_segments{response, plan.send_body()};
     }
     if (submit_multiplexed_buffered_head(io, response, state) == 0) {
         return {};
@@ -246,8 +251,13 @@ template <typename io_type>
     std::exception_ptr failure;
     try {
         std::optional<multiplexed_stream_signal::output_operation_guard> operation;
-        if (auto* source = std::get_if<task<std::optional<response_file_failure>>>(&write)) {
-            file_failure = co_await std::move(*source);
+        if (const auto* source = std::get_if<multiplexed_segments>(&write)) {
+            // All memory segments and their final handoff share one deadline.
+            // File responses keep their independent per-slice budgets.
+            if (!source->response_.has_external_body()) {
+                operation.emplace(*io.stream_.signal());
+            }
+            file_failure = co_await write_multiplexed_segments(io, source->response_, source->send_body_, state);
         } else if (const auto* data = std::get_if<multiplexed_data>(&write)) {
             // The unsent suffix and its final handoff are one buffered
             // response write, not two independent completion budgets.

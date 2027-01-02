@@ -38,13 +38,6 @@
 namespace ruvia::detail {
 namespace {
 
-// A buffered row, EOF or close can complete without a socket wait.
-void check_stream_deadline(const auto& pool, const operation_deadline& deadline) {
-    if (deadline.expired()) {
-        throw pool.timed_out();
-    }
-}
-
 void observe_batch_ddl(auto& pool, const db_pipeline_batch& batch) noexcept {
     const auto driver = pool.config().driver_;
     if (std::ranges::any_of(batch.ddl_affected(), [driver](const auto& cmd) {
@@ -505,14 +498,18 @@ void db_connection_lease::finish(outcome result) noexcept {
 }
 
 template <typename driver_type>
-db_connection_lease db_pool<driver_type>::accept_grant(pool_lease grant, const operation_deadline& timeout, const stop_token& stop) {
-    // The scheduler bounds waiting only. A free slot can be granted immediately
-    // or the operation can expire between a grant and its worker resumption.
-    // Reject before touching the session, not at the first wait after sending.
+void db_pool<driver_type>::check_operation(const operation_deadline& timeout, const stop_token& stop) const {
+    // Grants and buffered results need not wait on a socket. A foreign stop
+    // can already be visible before its worker-bound cancellation runs.
     leases_.require_active(stop.stop_requested());
     if (timeout.expired()) {
         throw timed_out();
     }
+}
+
+template <typename driver_type>
+db_connection_lease db_pool<driver_type>::accept_grant(pool_lease grant, const operation_deadline& timeout, const stop_token& stop) {
+    check_operation(timeout, stop);
     return db_connection_lease(*this, std::move(grant));
 }
 
@@ -838,7 +835,9 @@ task<std::vector<db_pipeline_result>> db_pool<driver_type>::execute_pipeline(db_
             co_await connect_slot(index, timeout);
         }
         const auto command_timeout = timeout.constrained_by(config_.command_timeout_);
+        check_operation(command_timeout, options.stop_token_);
         results = co_await driver_type::execute_pipeline(*this, index, batch, command_timeout);
+        check_operation(command_timeout, options.stop_token_);
     } catch (...) {
         failure = std::current_exception();
     }
@@ -871,10 +870,12 @@ public:
         cancellation_.emplace(pool_.leases_, index, options.stop_token_);
         pool_.enter_transaction_operation(index);
         command_timeout_ = timeout_.constrained_by(pool_.config_.command_timeout_);
+        pool_.check_operation(command_timeout_, options.stop_token_);
         return command_timeout_;
     }
 
-    void deliver() {
+    void deliver(const stop_token& stop) {
+        pool_.check_operation(command_timeout_, stop);
         pool_.leave_lease_operation(statement_.connection_.slot());
     }
 
@@ -1040,7 +1041,7 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
         std::rethrow_exception(failure);
     }
     if (!failure) {
-        operation.deliver();
+        operation.deliver(options.stop_token_);
         co_return std::move(*result);
     }
     std::string().swap(sql);
@@ -1066,7 +1067,7 @@ task<std::vector<db_pipeline_result>> db_pool<driver_type>::execute_pipeline_on_
     const auto& command_timeout = operation.start(options);
     // Even an empty flush must observe an expired or disconnected lease.
     if (batch.commands_.empty()) {
-        operation.deliver();
+        operation.deliver(options.stop_token_);
         co_return std::vector<db_pipeline_result>{};
     }
     std::exception_ptr failure;
@@ -1089,7 +1090,7 @@ task<std::vector<db_pipeline_result>> db_pool<driver_type>::execute_pipeline_on_
         std::rethrow_exception(failure);
     }
     if (!failure) {
-        operation.deliver();
+        operation.deliver(options.stop_token_);
         co_return results;
     }
     co_await operation.recover(failure);
@@ -1112,10 +1113,13 @@ task<std::shared_ptr<db_transaction_state>> db_pool<driver_type>::begin_lease(op
         }
         if (transaction) {
             const auto command_timeout = start_timeout.constrained_by(config_.command_timeout_);
+            check_operation(command_timeout, options.stop_token_);
             if (!plan.configure_.empty()) {
                 (void)co_await driver_type::execute(*this, index, plan.configure_, {}, command_timeout, config_.statement_policy_);
+                check_operation(command_timeout, options.stop_token_);
             }
             (void)co_await driver_type::execute(*this, index, plan.begin_, {}, command_timeout, config_.statement_policy_);
+            check_operation(command_timeout, options.stop_token_);
             // A command acknowledgement alone must not admit the callback
             // onto an autocommit connection.
             const auto started = [](auto& session) {
@@ -1161,6 +1165,7 @@ task<void> db_pool<driver_type>::finish_transaction(db_connection_lease& connect
     try {
         const auto& command_timeout = operation.start(options);
         (void)co_await operation.finish(command_timeout, commit);
+        check_operation(command_timeout, options.stop_token_);
     } catch (...) {
         failure = std::current_exception();
     }
@@ -1232,10 +1237,10 @@ task<db_stream_result> db_pool<driver_type>::stream(std::string sql, std::vector
             co_await connect_slot(index, start_timeout);
         }
         const auto deadline = start_timeout.constrained_by(config_.command_timeout_);
-        check_stream_deadline(*this, deadline);
+        check_operation(deadline, options.stop_token_);
         start = co_await driver_type::start_stream(*this, index, sql, std::span<const db_value>(params), deadline, commit);
         slot(index).stream_result_ = start.result_;
-        check_stream_deadline(*this, deadline);
+        check_operation(deadline, options.stop_token_);
         if (!start.returns_rows_) {
             throw std::invalid_argument("query_stream() requires row-producing SQL");
         }
@@ -1262,9 +1267,9 @@ task<std::optional<db_row>> db_pool<driver_type>::read_stream_row(db_connection_
     try {
         slot_pool::cancellation_guard cancellation(leases_, index, options.stop_token_);
         enter_lease_operation(index);
-        check_stream_deadline(*this, deadline);
+        check_operation(deadline, options.stop_token_);
         step = co_await driver_type::read_stream_row(*this, index, slot(index).stream_result_, row_storage, deadline);
-        check_stream_deadline(*this, deadline);
+        check_operation(deadline, options.stop_token_);
         if (step == db_stream_step::row) {
             leave_lease_operation(index);
             co_return db_result_access::stream_row(row_storage);
@@ -1289,13 +1294,13 @@ task<void> db_pool<driver_type>::close_stream(db_connection_lease& connection, c
     {
         slot_pool::cancellation_guard cancellation(leases_, index, options.stop_token_);
         enter_lease_operation(index);
-        check_stream_deadline(*this, deadline);
+        check_operation(deadline, options.stop_token_);
         if constexpr (driver_type::driver == db_driver::postgresql) {
             driver_type::close_stream(*this, index, slot(index).stream_result_);
         } else {
             co_await driver_type::close_stream(*this, index, slot(index).stream_result_, deadline);
         }
-        check_stream_deadline(*this, deadline);
+        check_operation(deadline, options.stop_token_);
     }
     connection.finish(db_connection_lease::outcome::drained);
     co_return;

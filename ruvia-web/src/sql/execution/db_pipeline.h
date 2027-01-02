@@ -542,9 +542,18 @@ void db_pipeline_state<io_type>::complete_head(std::size_t slot, member_type& re
         event = db_pipeline_event::retry;
     } else {
         member->phase_ = db_pipeline_phase::settled;
-        member->affected_rows_ = outcome.affected_rows_;
-        member->insert_id_ = outcome.insert_id_;
-        member->failure_ = std::move(outcome.failure_);
+        // Draining buffered rows can outlast a member's deadline or a
+        // foreign stop. The driver has already recorded any durable write.
+        if (outcome.failure_ != nullptr) {
+            member->failure_ = std::move(outcome.failure_);
+        } else if (member->stopped()) {
+            event = db_pipeline_event::cancelled;
+        } else if (member->deadline_ && *member->deadline_ <= std::chrono::steady_clock::now()) {
+            event = db_pipeline_event::timed_out;
+        } else {
+            member->affected_rows_ = outcome.affected_rows_;
+            member->insert_id_ = outcome.insert_id_;
+        }
     }
     sync_group_bucket(slot);
     if (member == &reader) {

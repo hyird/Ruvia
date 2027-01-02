@@ -188,6 +188,36 @@ static_assert(!has_both_or_opt<ruvia::base64_charset> && !has_both_or_opt<ruvia:
 
 }  // namespace
 
+TEST(RuviaHttpPublicApi, content_stack_commits_empty_eof_and_checks_the_full_intermediate_window) {
+    struct reservation final {
+        void resize_to(std::size_t bytes) {
+            retained_ = bytes;
+        }
+        std::size_t retained_{0};
+    } budget;
+    constexpr std::array stack{http_content_coding::gzip, http_content_coding::gzip};
+    auto wire = gzip_compress(gzip_compress("body"));
+    std::array<char, 64> scratch;
+    for (const bool initialized : {false, true}) {
+        ruvia::http_content_coding_stack_decoder decoder(stack, {}, budget);
+        if (initialized) {
+            ASSERT_TRUE(decoder.decode({}, scratch, scratch.size()).holds<ruvia::decode_need_input>());
+        }
+        ASSERT_FALSE(decoder.finish_input());
+        const auto late = decoder.decode(wire, scratch, scratch.size());
+        EXPECT_EQ(late.consumed_bytes(), 0U);
+        ASSERT_TRUE(late.holds<ruvia::http_content_decode_failure>());
+        EXPECT_EQ(late.get_if<ruvia::http_content_decode_failure>()->error(), http_content_decode_error::invalid_content);
+    }
+    for (const auto limit : {std::size_t{0}, scratch.size() + 1}) {
+        ruvia::http_content_coding_stack_decoder decoder(stack, {}, budget);
+        EXPECT_THROW((void)decoder.decode(wire, scratch, limit), std::invalid_argument);
+    }
+    ruvia::http_content_coding_stack_decoder decoder(stack, {}, budget);
+    EXPECT_THROW((void)decoder.decode(std::string_view(wire).substr(1), std::span<char>(wire), 1), std::invalid_argument);
+    EXPECT_EQ(budget.retained_, 0U);
+}
+
 TEST(RuviaHttpPublicApi, content_decoder_all_codings_streaming_limits_truncation_trailing_and_bombs) {
     // Identity borrows input without touching scratch; buffer errors stay failed until reset; unknown coding checked before allocation.
     const std::string id_in = "identity";

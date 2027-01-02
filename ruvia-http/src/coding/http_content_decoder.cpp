@@ -478,6 +478,20 @@ bool http_content_coding_stack_decoder::exceeds_ratio(std::size_t decoded) const
 }
 
 http_content_decode_result http_content_coding_stack_decoder::decode(std::string_view wire, std::span<char> scratch, std::size_t output_limit) {
+    if (count_ == 0) {
+        if (!wire.empty()) {
+            return {0, http_content_decode_failure(http_content_decode_error::invalid_content)};
+        }
+        return {0, decode_complete{}};
+    }
+    if (output_limit == 0 || output_limit > scratch.size()) {
+        throw std::invalid_argument("invalid content decoding output window");
+    }
+    // Intermediate stages can use the entire scratch buffer.
+    const auto writable = count_ == 1 ? output_limit : scratch.size();
+    if (detail::http_text_overlaps(wire, std::string_view(scratch.data(), writable))) {
+        throw std::invalid_argument("compressed content input overlaps output");
+    }
     if (!chain_) {
         chain_ = std::make_unique<detail::http_decode_chain<detail::decode_input::streamed>>(std::span(codings_).first(count_), options_);
     }
@@ -491,6 +505,8 @@ std::optional<http_content_decode_error> http_content_coding_stack_decoder::fini
             return failure->error();
         }
     }
+    // Commit EOF even for an empty representation with no lazy chain.
+    count_ = 0;
     return std::nullopt;
 }
 

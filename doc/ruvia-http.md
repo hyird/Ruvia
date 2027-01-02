@@ -1875,8 +1875,8 @@ HTTP/1.1 客户端在 `TE` 中只声明 `trailers` 或可解码的 `gzip`、`def
 | `chunk_bytes` | `16 * 1024`（16 KiB）：单次流式解包推荐块尺寸。 |
 | `max_ratio` / `ratio_exceeded()` | 可选解压膨胀比上限（`0` 关闭；非零时在累计解码超过 1 MiB 宽限后检查 `decoded > max(1, wire_bytes) * max_ratio`）。触发后以 `decoded_size_exceeded` 失败且 `ratio_exceeded()` 返回 `true`。 |
 | `has_pending_work()` | 上一次 `decode()` 后级联解码器中是否仍有待排空的中间/输出数据；调用方应在喂入下一段线面分片前继续排空。 |
-| `decode(wire, scratch, output_limit)` | 解码一段线面字节，最终输出切片借用 `scratch`（单步不超过 `output_limit`）。仅 `finish_input()` 提交分帧 EOF；任意失败或异常后原生 codec 可能已推进，须直接丢弃本解码器（无 `reset()`）。 |
-| `finish_input() noexcept` | 提交输入 EOF，校验各层编码边界；截断或非法时返回 `http_content_decode_error`，干净结束返回 `std::nullopt`。 |
+| `decode(wire, scratch, output_limit)` | 最终输出借用 `scratch`，单步不超过 `output_limit`。要求 `1 <= output_limit <= scratch.size()`，且 `wire` 不得与解码所用的写入区重叠（多层解码可能使用整个 `scratch`），否则抛 `std::invalid_argument`。失败或异常后丢弃解码器（无 `reset()`）。 |
+| `finish_input() noexcept` | 提交输入 EOF，校验各层编码边界；截断或非法时返回 `http_content_decode_error`，干净结束返回 `std::nullopt`。即使此前没有输入，EOF 也生效；之后再提交非空输入返回 `invalid_content`，不消费字节。 |
 | `http_content_coding_stack_decoder::window` | 层间或跨读保留单个解码块的按需增长窗口：`prepare(scratch)` 在已分配容量足够时返回自有存储切片，否则借用 `scratch`；`retain(chunk, limit, stream)` 在需要跨调用保留时按 2 的幂（上限 `limit`）调整容量并同步经 `stream` 的 `reservation` 计费，返回视图有效至下一次 `prepare()` 或窗口析构。 |
 
 ### 7.3 [`"ruvia/http_transfer_coding.h"`](../ruvia-http/include/ruvia/http_transfer_coding.h)

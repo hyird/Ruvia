@@ -151,7 +151,7 @@ TEST(Ruvia, a_handler_after_its_interim_head_is_timed_as_a_handler_not_a_write) 
     server.shutdown();
 }
 
-TEST(Ruvia, a_trickling_reader_cannot_hold_a_write_past_write_completion_timeout) {
+void trickle_response(bool segmented) {
     static constexpr int sock_buf = 16 * 1024;
     static constexpr std::size_t body_bytes = std::size_t{16} * 1024 * 1024;
     static constexpr auto patient_timeout = 20s;
@@ -176,7 +176,18 @@ TEST(Ruvia, a_trickling_reader_cannot_hold_a_write_past_write_completion_timeout
     auto server = loop.submit([](ruvia::worker_ref l, asio::ip::tcp::socket sock, std::uint16_t port, ruvia::server_tls_config cfg, std::optional<ruvia::connection_close_reason>& reason) -> ruvia::task<void> {
         ruvia::http_server srv(l, {.request_stream_ = [](ruvia::request_stream& s) -> ruvia::task<void> {
             ruvia::http_response r;
-            r.body(std::string(body_bytes, 'w'));
+            if (s.request().path() == "/segments") {
+                // Each gather can drain within the deadline, but the entire
+                // in-memory response cannot while the peer trickles credit.
+                auto block = std::make_shared<const std::string>(1024, 'w');
+                ruvia::response_body_sequence body;
+                for (std::size_t i = 0; i < body_bytes; i += block->size()) {
+                    body.append_shared(block, 0, block->size());
+                }
+                r.body(std::move(body));
+            } else {
+                r.body(std::string(body_bytes, 'w'));
+            }
             s.response().set(std::move(r));
             co_return;
         }, .connection_close_ = [&reason](const ruvia::connection_event&, const std::shared_ptr<void>&, const ruvia::connection_close_info& info) noexcept {
@@ -199,7 +210,8 @@ TEST(Ruvia, a_trickling_reader_cannot_hold_a_write_past_write_completion_timeout
     EXPECT_FALSE(ec);
     const auto t0 = std::chrono::steady_clock::now();
     if (!ec) {
-        asio::write(client, asio::buffer(std::string_view("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")), ec);
+        const std::string_view request = segmented ? "GET /segments HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n" : "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        asio::write(client, asio::buffer(request), ec);
     }
     while (!ec) {
         resp.append(buf.data(), client.read_some(asio::buffer(buf), ec));
@@ -217,6 +229,11 @@ TEST(Ruvia, a_trickling_reader_cannot_hold_a_write_past_write_completion_timeout
     ASSERT_TRUE(resp.starts_with("HTTP/1.1 200 ") && he != std::string::npos);
     const auto n = resp.size() - (he + 4);
     EXPECT_TRUE(n > 0U && n < body_bytes && elapsed < patient_timeout);
+}
+
+TEST(Ruvia, a_trickling_reader_cannot_hold_a_write_past_write_completion_timeout) {
+    trickle_response(false);
+    trickle_response(true);
 }
 
 }  // namespace interim_phase_timeout_test

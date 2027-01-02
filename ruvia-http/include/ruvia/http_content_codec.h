@@ -238,9 +238,11 @@ public:
         return ratio_exceeded_;
     }
 
-    // Only the final output borrows scratch past this call. Drain before the
-    // next wire fragment; only finish_input() commits the framing EOF. Discard
-    // the stream on failure or exception: a codec may already have advanced.
+    // output_limit must be in [1, scratch.size()]. Wire must not overlap
+    // that prefix, or any of scratch for a multi-layer stack. Only the final
+    // output borrows scratch past this call. Drain before the next fragment.
+    // finish_input() commits EOF, even for empty input; later nonempty wire
+    // is invalid. Discard the stream on failure or exception.
     [[nodiscard]] http_content_decode_result decode(std::string_view wire, std::span<char> scratch, std::size_t output_limit);
     [[nodiscard]] std::optional<http_content_decode_error> finish_input() noexcept;
 

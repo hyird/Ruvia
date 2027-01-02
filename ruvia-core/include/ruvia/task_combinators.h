@@ -27,25 +27,6 @@
 
 namespace ruvia {
 
-namespace detail {
-
-// An unbound awaitable can complete a child on a foreign thread. Return to
-// the owner before touching worker-local state or resuming the caller.
-struct return_to_owner_worker final {
-    const worker_ref& worker_;
-
-    [[nodiscard]] bool await_ready() const noexcept {
-        return worker_.is_current();
-    }
-    void await_suspend(std::coroutine_handle<> continuation) const noexcept {
-        const auto worker = worker_;
-        worker.defer_resume(continuation);
-    }
-    void await_resume() const noexcept {}
-};
-
-}  // namespace detail
-
 // Runs `body(group)` inside a local task_group. If `body` throws, invokes
 // `on_error()`, requests group stop and joins all spawned children before
 // rethrowing the original failure. Secondary failures go to the failure sink.
@@ -61,11 +42,13 @@ template <typename body_type, typename on_error_type>
     task_group group(worker_value);
     std::exception_ptr failure;
     try {
-        co_await std::invoke(body, group);
+        auto awaiter = std::invoke(body, group).operator co_await();
+        co_await detail::child_completion{awaiter};
+        co_await detail::return_to_owner_worker{worker_value};
+        awaiter.await_resume();
     } catch (...) {
         failure = std::current_exception();
     }
-    co_await detail::return_to_owner_worker{worker_value};
     if (failure) {
         try {
             std::invoke(on_error);
@@ -99,12 +82,15 @@ template <typename t_type>
 using combinator_slot_t = std::conditional_t<std::is_void_v<t_type>, std::monostate, t_type>;
 
 template <typename t_type>
-[[nodiscard]] task<void> capture_task_result(task<t_type> child, std::optional<combinator_slot_t<t_type>>& slot) {
+[[nodiscard]] task<void> capture_task_result(const worker_ref& worker, task<t_type> child, std::optional<combinator_slot_t<t_type>>& slot) {
+    auto awaiter = std::move(child).operator co_await();
+    co_await child_completion{awaiter};
+    co_await return_to_owner_worker{worker};
     if constexpr (std::is_void_v<t_type>) {
-        co_await std::move(child);
+        awaiter.await_resume();
         slot.emplace();
     } else {
-        slot.emplace(co_await std::move(child));
+        slot.emplace(awaiter.await_resume());
     }
 }
 
@@ -114,50 +100,51 @@ struct race_result final {
     std::optional<variant_type> winner_{};
     std::exception_ptr failure_{};
     bool claimed_{false};
-
-    template <std::size_t index, typename... args_type>
-    void publish(task_group& group, args_type&&... args) noexcept {
-        // Moving the result can synchronously resume another child. Claim
-        // before entering user code, but publish stop only after construction.
-        if (std::exchange(claimed_, true)) {
-            return;
-        }
-        try {
-            winner_.emplace(std::in_place_index<index>, std::forward<args_type>(args)...);
-        } catch (...) {
-            failure_ = std::current_exception();
-        }
-        group.request_stop();
-    }
 };
+
+// Factories may return a task or an awaiter such as value_or_task directly.
+template <typename child_type>
+decltype(auto) race_awaiter(child_type& child) {
+    if constexpr (requires { std::move(child).operator co_await(); }) {
+        return std::move(child).operator co_await();
+    } else if constexpr (requires { operator co_await(std::move(child)); }) {
+        return operator co_await(std::move(child));
+    } else {
+        return (child);
+    }
+}
 
 template <std::size_t index, typename variant_type, typename factory_type>
 [[nodiscard]] task<void> race_child_task(factory_type& factory, task_group& group, race_result<variant_type>& result) {
-    std::exception_ptr child_failure;
+    bool winner = false;
     try {
         auto token = group.token();
         auto child = std::invoke(factory, std::move(token));
+        auto&& awaiter = race_awaiter(child);
+        co_await child_completion{awaiter};
+        co_await return_to_owner_worker{result.worker_};
+        // Both result extraction and frame retirement can resume a sibling.
+        winner = !std::exchange(result.claimed_, true);
+        if (!winner) {
+            (void)awaiter.await_resume();
+            co_return;
+        }
         if constexpr (std::is_void_v<typename decltype(child)::value_type>) {
-            co_await std::move(child);
-            co_await return_to_owner_worker{result.worker_};
-            result.template publish<index>(group);
+            awaiter.await_resume();
+            result.winner_.emplace(std::in_place_index<index>);
         } else {
-            auto value = co_await std::move(child);
-            co_await return_to_owner_worker{result.worker_};
-            result.template publish<index>(group, std::move(value));
+            result.winner_.emplace(std::in_place_index<index>, awaiter.await_resume());
         }
-        co_return;
     } catch (...) {
-        child_failure = std::current_exception();
-    }
-    co_await return_to_owner_worker{result.worker_};
-    if (std::exchange(result.claimed_, true)) {
-        if (!is_cancellation_error(child_failure) && (!result.failure_ || !equivalent_failures(child_failure, result.failure_))) {
-            report_unhandled_failure("when_any cancelled child", std::move(child_failure));
+        auto failure = std::current_exception();
+        if (!winner && std::exchange(result.claimed_, true)) {
+            if (!is_cancellation_error(failure) && (!result.failure_ || !equivalent_failures(failure, result.failure_))) {
+                report_unhandled_failure("when_any cancelled child", std::move(failure));
+            }
+            co_return;
         }
-        co_return;
+        result.failure_ = std::move(failure);
     }
-    result.failure_ = std::move(child_failure);
     group.request_stop();
 }
 
@@ -185,22 +172,10 @@ template <typename result_type, typename fn_type>
     bounds.start(worker_call_affinity);
     require_active_call(bounds);
     if constexpr (remote_task_traits<std::invoke_result_t<fn_type&>>::is_task) {
-        std::exception_ptr failure;
-        try {
-            if constexpr (std::is_void_v<result_type>) {
-                co_await std::invoke(fn);
-                co_await return_to_owner_worker{bounds.worker()};
-                co_return;
-            } else {
-                auto value = co_await std::invoke(fn);
-                co_await return_to_owner_worker{bounds.worker()};
-                co_return value;
-            }
-        } catch (...) {
-            failure = std::current_exception();
-        }
+        auto awaiter = std::invoke(fn).operator co_await();
+        co_await child_completion{awaiter};
         co_await return_to_owner_worker{bounds.worker()};
-        std::rethrow_exception(failure);
+        co_return awaiter.await_resume();
     } else {
         co_return std::invoke(fn);
     }
@@ -218,7 +193,7 @@ template <typename... value_types>
     std::exception_ptr spawn_failure;
     try {
         [&]<std::size_t... indices>(std::index_sequence<indices...>) {
-            (group.spawn(detail::capture_task_result(std::move(tasks), std::get<indices>(slots))), ...);
+            (group.spawn(detail::capture_task_result(worker_value, std::move(tasks), std::get<indices>(slots))), ...);
         }(std::index_sequence_for<value_types...>{});
     } catch (...) {
         spawn_failure = std::current_exception();

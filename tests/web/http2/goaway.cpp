@@ -21,6 +21,7 @@
 #include "http_server_fixture.h"
 #include "ruvia/context.h"
 #include "ruvia/http2_connection.h"
+#include "ruvia/http_response.h"
 #include "ruvia/outbound_bytes.h"
 #include "ruvia/router.h"
 #include "ruvia/streaming.h"
@@ -43,6 +44,7 @@ public:
         r.get("/held", &goaway_routes::held);
         r.get("/brief", &goaway_routes::brief);
         r.get("/large", &goaway_routes::large);
+        r.get("/segments", &goaway_routes::segments);
         r.get("/batch", &goaway_routes::batch);
         r.post("/upload", &goaway_routes::upload);
         r.get("/stalled", &goaway_routes::stalled);
@@ -60,6 +62,13 @@ private:
     }
     ruvia::task<ruvia::http_response> large(ruvia::buffered_context&) {
         co_return ruvia::response::text(std::string(64 * 1024, 'x'));
+    }
+    ruvia::task<ruvia::http_response> segments(ruvia::buffered_context&) {
+        ruvia::response_body_sequence body;
+        for (int i = 0; i < 128; ++i) {
+            body.append("x");
+        }
+        co_return ruvia::response::body(std::move(body));
     }
     ruvia::task<void> batch(ruvia::stream_context& c) {
         auto writer = co_await c.response().stream_text().commit();
@@ -408,9 +417,9 @@ TEST(Ruvia, http2_body_completion_deadline_bounds_a_continuous_upload) {
 }
 
 TEST(Ruvia, http2_write_timeouts_reset_only_the_stalled_stream) {
-    // One byte of credit per step completes a whole element of writev,
-    // but must not restart the batch's absolute completion deadline.
-    for (const std::string_view path : {"/brief", "/large", "/batch"}) {
+    // One byte of credit completes a whole memory segment or writev element,
+    // but must not restart the write's absolute completion deadline.
+    for (const std::string_view path : {"/brief", "/large", "/batch", "/segments"}) {
         const bool trickle = path != "/brief";
         ruvia::server_config cfg{.connection_scan_interval_ = 5ms, .write_timeout_ = 300ms};
         if (trickle) {

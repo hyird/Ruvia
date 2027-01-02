@@ -21,6 +21,7 @@
 #include "ruvia/async_event.h"
 #include "ruvia/async_semaphore.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
@@ -1163,8 +1164,11 @@ TEST(RuviaCoreCombinatorsTest, SameWorkerCallReturnsToCallerAfterForeignCompleti
                 }
                 co_return 42;
             };
+            ruvia::capability_scope scope(owner.worker_);
             try {
-                const auto value = co_await ruvia::call_on(owner.worker_, owner.worker_, target);
+                const auto value = co_await ruvia::call_on(owner.worker_, owner.worker_, [&scope, &target] {
+                    return scope.attach(target());
+                });
                 co_return !fail && value == 42 && owner.worker_.is_current();
             } catch (const std::domain_error&) {
                 co_return fail&& owner.worker_.is_current();
@@ -1188,7 +1192,10 @@ TEST(RuviaCoreCombinatorsTest, ForeignBodyCompletionReturnsToOwnerBeforeCleanupA
         co_await suspend_until_released{suspended};
         throw std::domain_error("body");
     };
-    auto result = owner.worker_.submit(ruvia::run_task_group(owner.worker_, body, [&owner, &cleaned] {
+    ruvia::capability_scope scope(owner.worker_);
+    auto result = owner.worker_.submit(ruvia::run_task_group(owner.worker_, [&scope, &body](ruvia::task_group& group) {
+        return scope.attach(body(group));
+    }, [&owner, &cleaned] {
         cleaned = owner.worker_.is_current();
     })).take_value();
     owner.poll_as_runner();
@@ -1197,6 +1204,27 @@ TEST(RuviaCoreCombinatorsTest, ForeignBodyCompletionReturnsToOwnerBeforeCleanupA
     owner.poll_as_runner();
     EXPECT_TRUE(cleaned);
     EXPECT_THROW(std::move(result).take_value(), std::domain_error);
+    owner.stop_and_run();
+}
+
+TEST(RuviaCoreCombinatorsTest, WhenAllRetiresForeignCompletionOnOwner) {
+    ruvia::test::handoff_worker owner;
+    std::coroutine_handle<> suspended;
+    const auto child = [&suspended]() -> ruvia::task<int> {
+        co_await suspend_until_released{suspended};
+        co_return 42;
+    };
+    const auto caller = [&owner, &child]() -> ruvia::task<int> {
+        ruvia::capability_scope scope(owner.worker_);
+        auto [value] = co_await ruvia::when_all(owner.worker_, scope.attach(child()));
+        co_return value;
+    };
+    auto result = owner.worker_.submit(caller()).take_value();
+    owner.poll_as_runner();
+    ASSERT_TRUE(suspended);
+    suspended.resume();
+    owner.poll_as_runner();
+    EXPECT_EQ(std::move(result).take_value(), 42);
     owner.stop_and_run();
 }
 
@@ -1216,11 +1244,16 @@ TEST(RuviaCoreCombinatorsTest, ForeignRaceCompletionRequestsStopOnOwner) {
             }
             co_return 42;
         };
-        auto result = owner.worker_.submit(ruvia::when_any(owner.worker_, child)).take_value();
+        ruvia::capability_scope scope(owner.worker_);
+        auto result = owner.worker_.submit(ruvia::when_any(owner.worker_, [&scope, &child](ruvia::stop_token stop) {
+            return scope.attach(child(std::move(stop)));
+        })).take_value();
         owner.poll_as_runner();
         ASSERT_TRUE(suspended);
         suspended.resume();
+        EXPECT_TRUE(scope.has_pending_operations());
         owner.poll_as_runner();
+        EXPECT_FALSE(scope.has_pending_operations());
         EXPECT_TRUE(stopped_on_owner);
         if (fail) {
             EXPECT_THROW((void)std::move(result).take_value(), std::domain_error);
@@ -1232,18 +1265,18 @@ TEST(RuviaCoreCombinatorsTest, ForeignRaceCompletionRequestsStopOnOwner) {
 }
 
 struct reentrant_winner final {
-    explicit reentrant_winner(std::coroutine_handle<> sibling) noexcept :
-        sibling_(sibling) {}
+    explicit reentrant_winner(std::pair<std::coroutine_handle<>, bool> trigger) noexcept :
+        sibling_(trigger.first),
+        defer_(trigger.second) {}
     reentrant_winner(reentrant_winner&& other) noexcept :
-        sibling_(std::exchange(other.sibling_, {})),
-        extracted_(true) {
-        if (other.extracted_ && sibling_) {
+        sibling_(std::exchange(other.sibling_, {})) {
+        if (!other.defer_ && sibling_) {
             std::exchange(sibling_, {}).resume();
         }
     }
 
     std::coroutine_handle<> sibling_;
-    bool extracted_{false};
+    bool defer_{false};
 };
 
 TEST(RuviaCoreCombinatorsTest, WinnerMoveCannotBeDisplacedByReentrantSiblingFailure) {
@@ -1253,11 +1286,14 @@ TEST(RuviaCoreCombinatorsTest, WinnerMoveCannotBeDisplacedByReentrantSiblingFail
             co_await suspend_until_released{suspended};
             throw std::system_error(std::make_error_code(std::errc::operation_canceled));
         };
-        const auto first = [&suspended](ruvia::stop_token) -> ruvia::task<reentrant_winner> {
-            co_return suspended;
-        };
-        auto result = co_await ruvia::when_any(worker, sibling, first);
-        EXPECT_EQ(result.index(), 1U);
+        // Reenter on extraction from the promise or on insertion into the variant.
+        for (const bool defer : {false, true}) {
+            const auto first = [&suspended, defer](ruvia::stop_token) -> ruvia::task<reentrant_winner> {
+                co_return std::pair{suspended, defer};
+            };
+            auto result = co_await ruvia::when_any(worker, sibling, first);
+            EXPECT_EQ(result.index(), 1U);
+        }
     });
 }
 
@@ -1268,9 +1304,13 @@ TEST(RuviaCoreCombinatorsTest, CancelledCallerCannotRetireSuspendedTarget) {
         std::coroutine_handle<> suspended;
         int retired = 0;
         bool finished = false;
-        auto call = ruvia::call_on(caller.worker_, target.worker_, [&suspended, &finished, owner = ruvia::test::destroyed_probe(retired)]() -> ruvia::task<void> {
+        ruvia::capability_scope scope(target.worker_);
+        const auto child = [&suspended, &finished]() -> ruvia::task<void> {
             co_await suspend_until_released{suspended};
             finished = true;
+        };
+        auto call = ruvia::call_on(caller.worker_, target.worker_, [&scope, child, owner = ruvia::test::destroyed_probe(retired)] {
+            return scope.attach(child());
         }, {.stop_token_ = stop.token()});
         auto result = caller.worker_.submit(std::move(call)).take_value();
         caller.poll_as_runner();

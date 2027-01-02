@@ -206,6 +206,12 @@ TEST(Ruvia, db_query_result_cache_memory_live_shared_rows_and_invalidation) {
             rows.select(db_selection::star()).from("records");
             count.select(db_expr::count().as("count")).from("records");
             const auto cached = db.with_cache({});
+            db_query joined;
+            const auto join_sql = driver == db_driver::postgresql
+                ? R"((SELECT v FROM (SELECT 1 AS "order") AS a JOIN (SELECT 1 AS n) AS b ON a.order = b.n, records))"
+                : "(SELECT v FROM (SELECT 1 AS `order`) AS a JOIN (SELECT 1 AS n) AS b ON a.order = b.n, records)";
+            joined.select(db_expr::raw_sql(join_sql).as("v"));
+            expect_single_v(co_await cached.query(joined), "before");
             db_query nested;
             if (driver == db_driver::postgresql) {
                 // Only the nested TABLE reads records; the outer relation stays unchanged.
@@ -236,6 +242,7 @@ TEST(Ruvia, db_query_result_cache_memory_live_shared_rows_and_invalidation) {
                 (void)co_await tx.execute("UPDATE records SET v = 'after'");
             });
             expect_single_v(co_await std::move(pending), "after");
+            expect_single_v(co_await cached.query(joined), "after");
             if (driver == db_driver::postgresql) {
                 expect_single_v(co_await cached.query(nested), "after");
             }
