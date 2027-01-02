@@ -19,77 +19,49 @@ namespace {
 // Keeps every offset and size representable as a pointer difference.
 constexpr std::size_t max_io_buffer_bytes = static_cast<std::size_t>((std::numeric_limits<std::ptrdiff_t>::max)());
 
+[[nodiscard]] detail::http_io_buffer_growth_plan retained_storage(std::size_t capacity) noexcept {
+    return {.old_capacity_ = capacity, .final_capacity_ = capacity, .peak_bytes_ = capacity};
+}
+
+// A same-size snapshot still overlaps the old storage. Releasing to zero
+// is the only replacement that needs no allocation.
+[[nodiscard]] detail::http_io_buffer_growth_plan replaced_storage(std::size_t old_capacity, std::size_t capacity) noexcept {
+    return {.old_capacity_ = old_capacity, .final_capacity_ = capacity, .peak_bytes_ = old_capacity + capacity, .reallocating_ = capacity != 0};
+}
+
 }  // namespace
 
 namespace detail {
 
 http_io_buffer_growth_plan http_io_buffer_growth_plan::for_prepare(const http_io_buffer& buffer, std::size_t bytes) {
-    const auto old_capacity = buffer.capacity_;
-    const auto final_capacity = buffer.capacity_after_write(bytes);
-    const bool reallocating = final_capacity > old_capacity;
-    return {
-        .old_capacity_ = old_capacity,
-        .final_capacity_ = final_capacity,
-        .peak_bytes_ = reallocating ? old_capacity + final_capacity : final_capacity,
-        .reallocating_ = reallocating,
-    };
+    const auto capacity = buffer.capacity_after_write(bytes);
+    return capacity == buffer.capacity_ ? retained_storage(capacity) : replaced_storage(buffer.capacity_, capacity);
 }
 
 http_io_buffer_growth_plan http_io_buffer_growth_plan::for_append(const http_io_buffer& buffer, std::string_view bytes) {
     const auto old_capacity = buffer.capacity_;
-    if (bytes.empty() || bytes.size() <= old_capacity - buffer.end_) {
-        return {
-            .old_capacity_ = old_capacity,
-            .final_capacity_ = old_capacity,
-            .peak_bytes_ = old_capacity,
-            .reallocating_ = false,
-        };
+    if (bytes.size() <= old_capacity - buffer.end_) {
+        return retained_storage(old_capacity);
     }
     const auto final_capacity = buffer.capacity_after_write(bytes.size());
     // Compaction writes only the relocated window. An alias overlapping that
     // destination forces a same-capacity reallocation snapshot instead.
-    const bool reallocating = final_capacity > old_capacity || http_text_overlaps(bytes, std::string_view(buffer.storage_, buffer.size()));
-    return {
-        .old_capacity_ = old_capacity,
-        .final_capacity_ = final_capacity,
-        .peak_bytes_ = reallocating ? old_capacity + final_capacity : final_capacity,
-        .reallocating_ = reallocating,
-    };
+    if (final_capacity > old_capacity || http_text_overlaps(bytes, std::string_view(buffer.storage_, buffer.size()))) {
+        return replaced_storage(old_capacity, final_capacity);
+    }
+    return retained_storage(old_capacity);
 }
 
 http_io_buffer_growth_plan http_io_buffer_growth_plan::for_reserve(const http_io_buffer& buffer, std::size_t capacity) {
     if (capacity > max_io_buffer_bytes) {
         throw std::length_error("http_io_buffer size exceeds the addressable range");
     }
-    const auto old_capacity = buffer.capacity_;
-    const bool reallocating = capacity > old_capacity;
-    const auto final_capacity = reallocating ? capacity : old_capacity;
-    return {
-        .old_capacity_ = old_capacity,
-        .final_capacity_ = final_capacity,
-        .peak_bytes_ = reallocating ? old_capacity + final_capacity : final_capacity,
-        .reallocating_ = reallocating,
-    };
+    return capacity <= buffer.capacity_ ? retained_storage(buffer.capacity_) : replaced_storage(buffer.capacity_, capacity);
 }
 
 http_io_buffer_growth_plan http_io_buffer_growth_plan::for_shrink_to(const http_io_buffer& buffer, std::size_t bytes) noexcept {
-    const auto old_capacity = buffer.capacity_;
     const auto target = (std::max)(buffer.size(), bytes);
-    if (old_capacity <= target) {
-        return {
-            .old_capacity_ = old_capacity,
-            .final_capacity_ = old_capacity,
-            .peak_bytes_ = old_capacity,
-            .reallocating_ = false,
-        };
-    }
-    const bool allocates_replacement = target != 0;
-    return {
-        .old_capacity_ = old_capacity,
-        .final_capacity_ = target,
-        .peak_bytes_ = allocates_replacement ? old_capacity + target : old_capacity,
-        .reallocating_ = allocates_replacement,
-    };
+    return target >= buffer.capacity_ ? retained_storage(buffer.capacity_) : replaced_storage(buffer.capacity_, target);
 }
 
 }  // namespace detail

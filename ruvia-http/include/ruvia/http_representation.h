@@ -117,7 +117,7 @@ struct http_etag_preconditions final {
 // must match EXACTLY, unlike If-Modified-Since.
 [[nodiscard]] bool http_if_range_allows(std::string_view header_value, std::string_view etag, std::optional<std::time_t> modified_seconds, bool date_validator_strong, std::optional<std::time_t> rfc850_reference = std::nullopt) noexcept;
 
-// Single-value RFC 9110 §8.8.2 entity-tag validation, comparison, and weakening.
+// Single-value RFC 9110 §8.8.3 entity-tag validation, comparison, and weakening.
 [[nodiscard]] bool is_valid_http_entity_tag(std::string_view value) noexcept;
 [[nodiscard]] bool is_weak_http_entity_tag(std::string_view value) noexcept;
 [[nodiscard]] bool is_strong_http_entity_tag(std::string_view value) noexcept;

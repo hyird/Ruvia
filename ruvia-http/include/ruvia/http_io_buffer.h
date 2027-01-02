@@ -36,8 +36,8 @@ namespace detail {
 // mutation before it runs. When reallocating_ is true, both the existing
 // storage (old_capacity_) and the replacement (final_capacity_) are live
 // until the readable window (and any aliased append slice) has been copied, so
-// peak_bytes_ equals old_capacity_ + final_capacity_; otherwise no second
-// buffer is allocated and peak_bytes_ equals final_capacity_.
+// peak_bytes_ equals old_capacity_ + final_capacity_; otherwise the peak
+// is old_capacity_, including when shrink_to(0) releases empty storage.
 struct http_io_buffer_growth_plan final {
     std::size_t old_capacity_{0};
     std::size_t final_capacity_{0};
