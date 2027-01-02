@@ -139,6 +139,7 @@ private:
     // First error or the EXEC result. Wire positions: MULTI = 0,
     // queued commands = 1..N, EXEC = N + 1.
     struct transaction_reply final {
+        void throw_if_error(std::size_t command_count) const;
         std::size_t index_;
         redis_value value_;
     };

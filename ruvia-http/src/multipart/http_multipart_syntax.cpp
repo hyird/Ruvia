@@ -259,6 +259,20 @@ struct message_parameter final {
     }
 };
 
+// RFC 7111 §5.1: compare the decoded value, including MIME continuations.
+[[nodiscard]] bool valid_csv_header(message_parameter::cursor input) noexcept {
+    const auto matches = [input](std::string_view value) noexcept {
+        auto cursor = input;
+        for (const char ch : value) {
+            if (cursor.next() != ch) {
+                return false;
+            }
+        }
+        return cursor.next() == -1;
+    };
+    return matches("present") || matches("absent");
+}
+
 // RFC 2046 §5.2.2: compare significant digits, not machine-sized integers.
 struct fragment_number final {
     message_parameter::cursor significant_{};
@@ -503,6 +517,11 @@ std::optional<external_body_requirements> http_external_body_requirements(std::s
         {std::span(&transfer, mode.empty() ? 0U : 1U)}, {std::span(&octets, size.empty() ? 0U : 1U)});
 }
 
+bool valid_http_csv_header(std::string_view value) noexcept {
+    const auto section = http_parameter_section(value);
+    return valid_csv_header({std::span(&section, 1)});
+}
+
 bool valid_http_fragment_numbers(std::string_view number, std::string_view total) noexcept {
     const auto position = http_parameter_section(number);
     const auto count = http_parameter_section(total);
@@ -615,6 +634,11 @@ bool valid_mime_media_type(std::string_view value, const multipart_boundary& enc
         return encoding != mime_transfer_encoding::encoded && valid_nested_multipart(value, subtype, enclosing_boundary);
     }
     const bool text = http_ascii_equals_ignore_case(type, "text");
+    if (!opaque && text && is("csv")) {
+        message_parameter header;
+        return collect_mime_parameters(value, {{"header", header}}) &&
+            (header.seen_ == 0 || (!header.has_gap() && valid_csv_header(header.begin_value())));
+    }
     if (!opaque && text && (is("markdown") || is("vcard"))) {
         message_parameter charset;
         if (!collect_mime_parameters(value, {{"charset", charset}})) {

@@ -238,7 +238,7 @@ struct postgresql_driver final {
     static task<db_rows> query(pool_type& pool, std::size_t slot, db_c_str_view sql, std::span<const db_value> params, const operation_deadline& deadline, db_statement_policy policy, db_statement_commit* commit = nullptr);
     static task<db_exec_result> execute(pool_type& pool, std::size_t slot, db_c_str_view sql, std::span<const db_value> params, const operation_deadline& deadline, db_statement_policy policy, db_statement_commit* commit = nullptr);
     static task<std::vector<db_pipeline_result>> execute_pipeline(pool_type& pool, std::size_t slot, db_pipeline_batch& batch, const operation_deadline& deadline);
-    static task<db_exec_result> commit(pool_type& pool, std::size_t slot, const operation_deadline& deadline);
+    static task<db_exec_result> commit(pool_type& pool, std::size_t slot, const operation_deadline& deadline, db_statement_commit& progress);
     static task<db_stream_start> start_stream(pool_type& pool, std::size_t slot, db_c_str_view sql, std::span<const db_value> params, const operation_deadline& deadline, db_statement_commit& commit);
     static task<db_stream_step> read_stream_row(pool_type& pool, std::size_t slot, void*& result, db_rows_storage& row_storage, const operation_deadline& deadline);
     // Ends a stream before its rows ran out; on return the connection is closed.
@@ -353,8 +353,8 @@ public:
     // A missing transaction plan pins the same exclusive slot without BEGIN.
     task<std::shared_ptr<db_transaction_state>> begin_lease(operation_options options, std::optional<db_transaction_options> transaction, db_query_cache_state* cache);
     [[nodiscard]] operation_abort_guard watch_session_stop(db_transaction_state& state);
-    template <bool commit>
-    task<void> finish_transaction(db_connection_lease& connection, const operation_options& options);
+    // A rollback has no commit progress to report.
+    task<void> finish_transaction(db_connection_lease& connection, const operation_options& options, db_statement_commit* commit);
     void schedule_transaction_rollback(db_connection_lease connection, db_query_cache_state* cache, db_write_set committed_writes) noexcept;
 
     // Services for driver hooks.

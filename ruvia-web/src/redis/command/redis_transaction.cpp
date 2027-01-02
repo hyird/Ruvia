@@ -41,6 +41,15 @@ task<void> unwatch(redis_connection& connection, slot_pool& slots, std::size_t s
 
 }  // namespace
 
+void redis_pool::transaction_reply::throw_if_error(std::size_t command_count) const {
+    // Only queued commands have a zero-based position in the user's batch.
+    if (index_ != 0 && index_ <= command_count) {
+        throw_if_redis_transaction_reply_error(value_, index_ - 1);
+    } else if (value_.is_error()) {
+        throw redis_server_error(value_.error());
+    }
+}
+
 class redis_watched_session final {
 public:
     redis_watched_session(redis_pool& pool, std::size_t slot, redis_connection& connection, const operation_deadline& deadline, const stop_token& stop, bool& watch_active) :
@@ -116,15 +125,10 @@ public:
         // A rejected MULTI leaves WATCH active. Otherwise EXEC has settled
         // the transaction or execute_transaction has closed the socket.
         watch_active_ = reply.index_ == 0;
-        if (!watch_active_ && reply.index_ <= queued_count) {
-            throw_if_redis_transaction_reply_error(reply.value_, reply.index_ - 1);
-        }
+        reply.throw_if_error(queued_count);
         if (reply.value_.is_null()) {
             outcome_ = watched_tx_outcome::aborted_conflict;
             co_return std::nullopt;
-        }
-        if (reply.value_.is_error()) {
-            throw redis_server_error(reply.value_.error());
         }
         outcome_ = watched_tx_outcome::committed;
         co_return std::move(reply.value_).take_array();

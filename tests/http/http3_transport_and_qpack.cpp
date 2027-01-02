@@ -2264,6 +2264,23 @@ TEST(Ruvia, http3_origin_rejects_a_lone_length_octet_before_payload) {
     EXPECT_TRUE(log.origins_.empty());
 }
 
+TEST(Ruvia, http3_origin_distinguishes_oversized_frames_from_pending_acknowledgements) {
+    using status = ruvia::http_submit_status;
+    http3_peers peers({.settings_ = {.max_stream_output_bytes_ = 66}}, {.receive_origin_advertisements_ = true});
+    ASSERT_TRUE(peers.exchange_settings());
+    // A 64-byte payload needs a two-byte length, so the frame costs 67.
+    const auto origin = "https://" + std::string(54, 'a');
+    const auto shorter = std::string_view(origin).substr(0, origin.size() - 1);
+    EXPECT_EQ(peers.server_.submit_origin_advertisement({origin}), status::invalid_message);
+    ASSERT_EQ(peers.server_.submit_origin_advertisement({shorter}), status::accepted);
+    EXPECT_EQ(peers.server_.submit_origin_advertisement({origin}), status::invalid_message);
+    EXPECT_EQ(peers.server_.submit_origin_advertisement({}), status::backpressured);
+    http3_event_log client;
+    ASSERT_TRUE(peers.to_client(client));
+    ASSERT_EQ(client.origins_, (std::vector<std::vector<std::string>>{{std::string(shorter)}}));
+    EXPECT_EQ(peers.server_.submit_origin_advertisement({}), status::accepted);
+}
+
 TEST(Ruvia, http3_origin_frame_advertising_budget_offer_and_drain) {
     // 1. Initial, dynamic, empty, role-checked, and invalid ORIGIN (and client opt-in gating).
     {

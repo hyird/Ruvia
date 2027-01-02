@@ -429,10 +429,10 @@ task<void> http_client_pool::execute_into(http_client_request_storage request, o
         }
         std::optional<linked_operation_options> linked;
         if (request.informational_) {
-            linked.emplace(options, request.host_stop(), dns_stop_.token());
+            linked.emplace(options, request.host_stop(), request.options_.redirect_stop_, dns_stop_.token());
             ex.informational_stop_ = linked->options().stop_token_;
         } else {
-            linked.emplace(options, request.host_stop());
+            linked.emplace(options, request.host_stop(), request.options_.redirect_stop_);
         }
         const stop_token& cancellation = linked->options().stop_token_;
         request_admission admission{*this};

@@ -3086,6 +3086,7 @@ Fail-Closed 默认语义：
 - `http_media_type_only(value)`：返回第一个 `;` 之前、去除 OWS 的媒体类型部分（不做小写化）。视图借用输入；参数为 `borrowed_text`，因此拥有型字符串临时量无法传入。
 - `is_valid_http_content_type_field_value(value)`：校验单个 `Content-Type` 值（RFC 9110 §8.3）：`type/subtype` 均为 token（不允许通配）；允许空分号参数槽；非空参数必须是 `name=value`，`=` 两侧无空白，值为 token 或 quoted-string，最多 64 个。参数名不得重复，`text/calendar` 的 `component` 和 `optinfo` 除外（RFC 5545 §8.1）。
 - `text/markdown` 没有默认字符集。生成 `Content-Type` 或解析 multipart 分段时须提供非空 `charset`，例如 `text/markdown; charset=utf-8`。`Accept` 和 `Accept-Patch` 可省略它；协商时 `variant` 忽略 ASCII 大小写（[RFC 7763 §2](https://www.rfc-editor.org/rfc/rfc7763.html#section-2)）。
+- `text/csv` 的 `header` 可省略。生成 `Content-Type`、`Accept`、`Accept-Patch` 或解析 multipart 分段时，若提供该参数，解码后的值只能是 `present` 或 `absent`（[RFC 7111 §5.1](https://www.rfc-editor.org/rfc/rfc7111.html#section-5.1)）。
 - `text/vcard` 固定使用 UTF-8。生成 `Content-Type` 或解析 multipart 分段时，可省略 `charset`；若提供，解码后的值必须是 `UTF-8`（忽略 ASCII 大小写），不得为空或指定其他字符集（[RFC 6350 §3.1](https://www.rfc-editor.org/rfc/rfc6350.html#section-3.1)）。
 - `message/partial` 的 `Content-Type` 须有非空 `id` 和从 1 开始的十进制 `number`。若提供 `total`，不得小于 `number`；发送最后一片时须由调用方提供 `total`。`message/external-body` 须有非空 `access-type`。`Accept` 和 `Accept-Patch` 可省略这些参数（[RFC 2046 §§5.2.2–5.2.3](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.2.2)）。
 - 所有 `multipart` 子类型的 `Content-Type` 必须带一个合法的 `boundary`。去引号并解转义后长度为 1–70 字节，字符集按 [RFC 2046 §5.1.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.1.1)，不能以空格结尾。响应头写入时即检查，不限于 `206`；`Accept` 中的媒体范围不受此要求约束（[RFC 9110 §8.3.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.3.3)）。
@@ -4722,7 +4723,7 @@ nghttp3 在帧层识别的格式错误（伪首部缺失或非法、连接专属
 | `peer_settings()` | 对端 SETTINGS 到达前为 `std::nullopt`。 |
 | `header_block_in_progress()` | 是否有接收字段节已开始 QPACK 解码（`begin`）而尚未完成或被放弃；实现为活动接收字段节计数非零。 |
 | `received_stream_progress()` | 单调递增的入站应用流进展计数（完成接收一个合法字段节或交付非空流载荷时递增），供驱动判定连接是否有真实应用进展。 |
-| `submit_origin_advertisement(origins)` | 仅服务端：在已绑定的控制流上排队一个 RFC 9412 ORIGIN 帧（`origins` 为单次调用内同步消费的 `argument_list<std::string_view>`）。 |
+| `submit_origin_advertisement(origins)` | 仅服务端：在已绑定的控制流上排队一个 [ORIGIN 帧](https://www.rfc-editor.org/rfc/rfc9412.html#section-2.1)（`origins` 为单次调用内同步消费的 `argument_list<std::string_view>`）。含帧头在内的单帧超过总预算时返回 `invalid_message`；仅因未确认数据占用额度时返回 `backpressured`，待 ACK 释放额度后可重试。 |
 | `submit_priority_update(stream_id, fields)` | 仅客户端：为开启中的客户端双向请求流在控制流上排队 RFC 9218 PRIORITY_UPDATE 帧；`http_priority_fields` 见 [`"ruvia/http_priority.h"`](#api-http-priority-h)。若流仍在跟踪中但响应方向已收到 FIN 或停止接收，即使上传尚未结束也返回 `closed`。服务端的响应优先级通过响应 `Priority` 字段表达。 |
 | `stream_priority(stream_id)` | 仅服务端：开启中请求流当前的 RFC 9218 优先级（综合请求 `Priority` 字段与 PRIORITY_UPDATE）。 |
 

@@ -23,6 +23,11 @@ http_submit_status http3_control_extension_output::queue(std::span<const std::st
     const auto length = *payload_size;
     const auto length_varint_bytes = quic_varint_size(length);
     const auto total_bytes = 1 + length_varint_bytes + length;
+    // ORIGIN is submitted atomically. ACKs can free pending bytes, but
+    // cannot make a single frame larger than the entire budget fit.
+    if (total_bytes > limit) {
+        return http_submit_status::invalid_message;
+    }
     if (total_bytes > limit - pending_bytes_) {
         return http_submit_status::backpressured;
     }

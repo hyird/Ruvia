@@ -787,6 +787,36 @@ TEST(Ruvia, db_query_result_cache_postgresql_single_write_respects_server_commit
     }
 }
 
+TEST(Ruvia, db_query_result_cache_postgresql_idle_expiry_before_commit_preserves_cache) {
+    using namespace ruvia;
+    using namespace std::chrono_literals;
+    using peer_type = test::backend_startup_peer;
+    peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::reaccept, {
+                                                                                                   {.rows_ = {"cached"}},
+                                                                                                   {.column_ = "", .command_ = "BEGIN", .status_ = 'T'},
+                                                                                                   {.column_ = "", .command_ = "UPDATE 1", .status_ = 'T'},
+                                                                                                   {.rows_ = {"uncached"}},
+                                                                                               });
+    run_cached_client(peer.config(), [](db_client& c) -> task<void> {
+        const auto db = c.executor().with_options({.timeout_ = 5s});
+        EXPECT_EQ(co_await read_one(db), "cached");
+        const auto deadline = std::chrono::steady_clock::now() + 500ms;
+        bool updated = false;
+        try {
+            co_await db.with_options({.timeout_ = operation_timeout(deadline)}).in_transaction([deadline, &updated](db_transaction& tx) -> task<void> {
+                (void)co_await tx.execute("UPDATE records SET v = 'pending'");
+                updated = true;
+                EXPECT_EQ(co_await sleep_until(tx.worker(), deadline), sleep_status::elapsed);
+            });
+            ADD_FAILURE() << "expired transaction committed";
+        } catch (const db_error& error) {
+            EXPECT_TRUE(updated);
+            EXPECT_EQ(error.code(), backend_error_code::timeout);
+        }
+        EXPECT_EQ(co_await read_one(db), "cached");
+    });
+}
+
 TEST(Ruvia, db_query_result_cache_postgresql_cancelled_or_timed_out_write_invalidates) {
     using namespace ruvia;
     using peer_type = test::backend_startup_peer;

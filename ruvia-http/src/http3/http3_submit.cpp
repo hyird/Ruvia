@@ -89,8 +89,9 @@ int http3_connection::impl::acked_stream_data_callback(nghttp3_conn*, std::int64
         if (stream_ptr == nullptr || bytes == 0) {
             return;
         }
+        // acknowledge_output marks progress once for the whole QUIC ACK,
+        // which can release several DATA buffers in separate callbacks.
         stream_ptr->body_.acknowledge(bytes);
-        self.progress_.mark_stream(static_cast<http_stream_id>(stream_id));
     });
 }
 

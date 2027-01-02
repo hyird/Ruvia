@@ -1647,6 +1647,7 @@ ruvia::task<void> stream_events(ruvia::stream_context& c) {
 - **读取中断**：`read()` 的超时或停止只结束本次等待并抛 `std::system_error`（`timed_out` / `operation_canceled`），不返回 EOF；已缓冲正文与读通道保留，可继续读取。
 - **输出中断**：输出操作的超时或停止中止本请求流（HTTP/2、HTTP/3 重置流，HTTP/1 关闭连接，已写出部分无法撤回）并抛 `std::system_error`；启动前令牌已停止则不发出任何字节。
 - **HTTP/1 分帧**：响应带合法 `Content-Length` 且无 `Transfer-Encoding` 时定长写出，非空定长头随首次正文写出；超长写入抛 `std::length_error` 且不发送超额字节，`finish()` 时不足抛 `std::invalid_argument`；未知长度时 HTTP/1.1 用 `chunked`，HTTP/1.0 以关闭连接界定；框架压缩生效时移除 `Content-Length` 并退回分块。
+- **HTTP/2、HTTP/3 定长写入**：若一次 `write()` 超过剩余 `Content-Length`，在等待流控额度或发送该块的任何字节之前拒绝本次写入。
 - **写入块所有权**：`write()` 返回冷任务前完成输入拥有化，统一输出操作持有正文直到写出结束；丢弃未启动操作释放该块且不占用输出通道。
 - **流式压缩**：HTTP/1–3 共用分片编码与交付驱动；编码或写出失败由该驱动统一中止响应。
 - **明文写出**：HTTP/1 缓冲、流式响应与 HTTP/2 复用非阻塞 gather 写原语，不额外拼接分帧和正文。
@@ -2331,7 +2332,7 @@ co_return ruvia::response::text(std::move(*body).take_text());
 | --- | --- |
 | 正文 `read()` / `read_text()`、`bytes()` / `json<T>()` | 只结束本次等待，返回 `http_client_failure`（`timed_out` / `operation_canceled`）；已缓冲正文与读通道保留 |
 | 隧道 `read()` / `read_text()` | 只结束本次等待，返回 `tl::unexpected(std::error_code)`（`timed_out` / `operation_canceled`） |
-| `http_client_exchange::response()`、`http_client_push::response()` | 只结束本次等待响应头，之后可再次调用 |
+| `http_client_exchange::response()`、`http_client_push::response()` | 只结束本次等待响应头，之后可再次调用。上传交换已启动的重定向仍按请求总期限继续，重试等待不会重放请求或回调；回调捕获的对象须保持有效至回调结束 |
 | 上传 `write()` / `finish()`（返回 `http_client_failure`），隧道 `write()` / `finish()`（返回 `std::error_code`） | 中止该交换或隧道（已写出部分无法撤回）；启动前已停止则不排队任何内容 |
 | `body().pipe_to(*writer)`、`pipe_to(c)` / `pipe_to(stream)` | 约束整次转发，返回 `http_client_failure`。全文转发已提交头后中止下游；仅转发正文时，若只是本次等待上游被中断且上游仍可读，可续传，若下游写入被中断则中止下游 |
 
@@ -3503,6 +3504,7 @@ auto page = co_await cached.repository<user>().find_and_count({.limit_ = 20});
 
 - **读依赖**：回填前以 `compare_and_set` 校验全局代际和所有依赖标签。依赖包括 `FROM` / `JOIN` 读取的表（含 CTE 定义中的实际表，不含 CTE 别名）和 `db_cache_options::tags_`。
 - **写入与失效（先释槽位再失效）**：所有自动缓存代际失效一律在**释放或关闭数据库池槽位之后**，使用 `db_cache_config::invalidation_timeout_`（默认 `5s`，不因调用方 `stop_token_` 取消而跳过）独立预算执行。单条池化写、池化 `db_pipeline::flush()` 即使因结果形状或转换错误不能交付，也会失效已提交的写入；确定未执行的语句不失效，断连等导致提交结果不明时保守失效，不替换原错误。`clear()` 和无法精确定位写表的失效都会推进全局代际。普通事务在 `commit()` 后（以及 `COMMIT` 遭遇结果未知的 I/O/超时/取消失败时）先释/关槽位再失效，纯回滚不失效；MariaDB 事务内发生隐式 DDL 提交后，即使后续失败或显式 `rollback()`，也在释放/关闭槽位后推进已隐式提交表的代际。
+- 若事务租约在 `COMMIT` 发出前已过期，尚未提交的写入不触发缓存失效；提交结果未知时仍保守失效。
 - PostgreSQL 事务回调内若直接执行 SQL `COMMIT` 或 `ROLLBACK` 提前结束事务，之后自动提交的写入仍会使对应表的缓存失效，外层 `rollback()` 不会撤销这些写入。
 - **写表范围**：可确定写表的结构化 `db_query` 在普通执行、事务和流水线中使用相同的失效范围。例如 PostgreSQL `DELETE FROM target USING source` 只写入 `target`，不会因读取 `source` 而使它的缓存失效。原始 SQL 或含不透明 SQL 片段的查询按 SQL 文本保守判定。
 - **显式失效**：`remove()`、`invalidate_tags()` 和 `clear()` 的任务在执行时才生效。存储错误不是代际失配，且显式失效始终上报存储错误（不受 `ignore_errors_` 吞没）。
@@ -4192,7 +4194,7 @@ if (replies[1].integer() < 1) {
 - **exec 语义**：`exec() &&` 同步消费 builder 后返回 lazy 任务，任务独立拥有全部命令；结果按入队顺序为原始 `redis_value`，每个元素与执行器上同名命令解码前的回复一致。
 - **pipeline 驱动**：仅在链接两个不同且可停止的取消源时保留包装协程；其他情况直接进入连接池任务。
 - **pipeline 错误**：整批共用普通池一次租约与同一连接；命令级错误回复保留在对应 `redis_value`（`kind_type::error_reply`），其余回复照常读取。
-- **transaction 错误**：`MULTI` / 排队 / `EXEC` 阶段任一错误回复抛 `redis_error(command_failed)`（消息含回复序号）；返回 `EXEC` 数组的元素，执行期错误仍以 `kind_type::error_reply` 元素出现。
+- **transaction 错误**：`MULTI` / 排队 / `EXEC` 阶段的错误回复抛 `redis_error(command_failed)`。普通事务与 WATCH 事务的排队错误都按用户命令从 0 编号，不计 `MULTI`。`EXEC` 返回数组时，执行期错误仍以 `kind_type::error_reply` 元素出现。
 - **屏障范围**：`WAIT` / `WAITAOF` 只保护同一 pipeline 中位于其前的写入，不保护此前独立调用的写入；`WAITAOF` 写作 `.command("WAITAOF", "1", "1", "1000")`，检查返回数组的本地与副本 fsync 计数。
 - **屏障超时**：整批继承 `operation_options` 的总超时与取消；普通池 `command_timeout_` 仍约束整批写出与全部回复，不因屏障停用或逐条重启；Redis 参数里的 `0` 只表示服务端无限等待，不绕过客户端限制。
 - **屏障结果**：服务端超时仍返回计数（可能小于目标），不抛超时；先检查写入回复，再检查计数。

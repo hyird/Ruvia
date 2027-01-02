@@ -224,6 +224,11 @@ public:
             co_return;
         }
         try {
+            // Admission can wait for HTTP/2 credit or split a shared HTTP/3
+            // chunk. Reject the whole write before either can hide an overrun.
+            if (const auto remaining = state_.remaining(); remaining && chunk.size() > *remaining) {
+                throw std::length_error("response DATA does not match Content-Length");
+            }
             multiplexed_data data{chunk, shared};
             const auto status = submit_multiplexed_data(io_, data);
             if (status == http_data_submit_status::closed || (status == http_data_submit_status::backpressured && !(co_await resume_multiplexed_data(io_, data)))) {

@@ -645,10 +645,19 @@ namespace {
     return stored;
 }
 
-[[nodiscard]] task<bool> evaluate_async_redirect_policy(http_client_async_redirect_observer& observer, const http_client_redirect_hop& hop_event, const http_client_response& response, std::size_t redirects, const operation_deadline& total, const detail::http_client_pool& pool, stop_token request_stop, stop_token host_stop) {
+void require_live_redirect_policy(const http_client_response& response, std::size_t redirects, const operation_deadline& total, bool stopped) {
+    if (total.expired()) {
+        throw detail::client_failure_exception(std::make_error_code(std::errc::timed_out), "HTTP redirect policy deadline expired", std::nullopt, &response.connection_info(), true, redirects);
+    }
+    if (stopped) {
+        throw detail::client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP redirect policy cancelled", std::nullopt, &response.connection_info(), true, redirects);
+    }
+}
+
+[[nodiscard]] task<bool> evaluate_async_redirect_policy(http_client_async_redirect_observer& observer, const http_client_redirect_hop& hop_event, const http_client_response& response, std::size_t redirects, const operation_deadline& total, const detail::http_client_pool& pool, stop_token request_stop, stop_token host_stop, stop_token redirect_stop) {
     stop_source deadline_stop;
     // The hop's transport may already have retired when its alias is removed.
-    stop_group cancellation{request_stop, host_stop, pool.pool_stop_token(), deadline_stop.token()};
+    stop_group cancellation{request_stop, host_stop, redirect_stop, pool.pool_stop_token(), deadline_stop.token()};
     worker_timer_registration timer;
     if (const auto deadline_value = total.deadline()) {
         if (!timer.schedule(pool.worker(), *deadline_value, [&deadline_stop](worker_timer_status) noexcept {
@@ -657,17 +666,9 @@ namespace {
             deadline_stop.request_stop();
         }
     }
-    const auto require_live_observer = [&]() {
-        if (total.expired()) {
-            throw detail::client_failure_exception(std::make_error_code(std::errc::timed_out), "HTTP redirect policy deadline expired", std::nullopt, &response.connection_info(), true, redirects);
-        }
-        if (cancellation.token().stop_requested()) {
-            throw detail::client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP redirect policy cancelled", std::nullopt, &response.connection_info(), true, redirects);
-        }
-    };
-    require_live_observer();
+    require_live_redirect_policy(response, redirects, total, cancellation.token().stop_requested());
     const auto accepted = co_await observer(hop_event, cancellation.token());
-    require_live_observer();
+    require_live_redirect_policy(response, redirects, total, cancellation.token().stop_requested());
     co_return accepted;
 }
 
@@ -698,6 +699,10 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
     bool source_empty_path = request.target_ == "*";
     try {
         detail::http_client_stored_request_options stored_options(std::move(request.request_options_));
+        if (upload_initial_hop) {
+            request.client_.registration_.require_active();
+            stored_options.redirect_stop_ = initial_response->state_->upload()->redirect_->stop_.token();
+        }
         for (std::size_t redirects = 0;; ++redirects) {
             std::optional<http_client_response> hop_response;
             if (redirects == 0 && initial_response.has_value()) {
@@ -783,13 +788,20 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
                 const auto target_url = format_origin_target_url(target_origin, target_path_and_query, location_fragment_suffix.empty() ? std::string_view(fragment_suffix) : location_fragment_suffix);
                 const http_client_redirect_hop hop_event(redirects, current_origin, source_target, source_url, response.connection_info(), status, location, target_origin, target, target_url, cross_origin);
                 if (request.redirect_observer_) {
-                    if (!request.redirect_observer_(hop_event)) {
+                    const auto pool_stop = request.client_.pool_->pool_stop_token();
+                    const auto check = [&] {
+                        require_live_redirect_policy(response, redirects, total, request.client_.options_.stop_token_.stop_requested() || request.client_.host_stop_token_.stop_requested() || stored_options.redirect_stop_.stop_requested() || pool_stop.stop_requested());
+                    };
+                    check();
+                    const bool accepted = request.redirect_observer_(hop_event);
+                    check();
+                    if (!accepted) {
                         co_return response;
                     }
                     request.client_.registration_.require_active();
                 }
                 if (request.async_redirect_observer_) {
-                    if (!co_await evaluate_async_redirect_policy(request.async_redirect_observer_, hop_event, response, redirects, total, *request.client_.pool_, request.client_.options_.stop_token_, request.client_.host_stop_token_)) {
+                    if (!co_await evaluate_async_redirect_policy(request.async_redirect_observer_, hop_event, response, redirects, total, *request.client_.pool_, request.client_.options_.stop_token_, request.client_.host_stop_token_, stored_options.redirect_stop_)) {
                         co_return response;
                     }
                     request.client_.registration_.require_active();
@@ -815,11 +827,6 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
                 }
             }
 
-            if (upload_initial_hop && redirects == 0) {
-                auto& upload = *response.state_->upload();
-                upload.abandoned_ = true;
-                upload.output_.stop();
-            }
             if (action == http_client_redirect_request_action::get_without_content) {
                 request.method_ = "GET";
             }

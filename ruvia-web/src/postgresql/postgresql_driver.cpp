@@ -591,8 +591,8 @@ task<db_exec_result> postgresql_driver::execute(pool_type& pool, std::size_t ind
     return run_single_statement<db_exec_result>(pool, index, sql, params, deadline_value, policy, commit);
 }
 
-task<db_exec_result> postgresql_driver::commit(pool_type& pool, std::size_t index, const operation_deadline& deadline_value) {
-    return run_single_statement<db_exec_result>(pool, index, "COMMIT", {}, deadline_value, pool.config().statement_policy_, nullptr, true);
+task<db_exec_result> postgresql_driver::commit(pool_type& pool, std::size_t index, const operation_deadline& deadline_value, db_statement_commit& progress) {
+    return run_single_statement<db_exec_result>(pool, index, "COMMIT", {}, deadline_value, pool.config().statement_policy_, &progress, true);
 }
 
 task<db_stream_start> postgresql_driver::start_stream(pool_type& pool, std::size_t index, db_c_str_view sql, std::span<const db_value> params, const operation_deadline& deadline_value, db_statement_commit& commit) {

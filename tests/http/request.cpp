@@ -1372,6 +1372,20 @@ TEST(Ruvia, http_field_name_list_and_content_type_syntax) {
     EXPECT_FALSE(is_valid_http_content_type_field_value("text/calendar;method=REQUEST;Method=REPLY") || is_valid_http_content_type_field_value("text/plain;component=VEVENT;Component=VTODO"));
 }
 
+TEST(Ruvia, csv_header_is_optional_and_uses_registered_values) {
+    for (const auto type : {"text/csv", "text/csv;header=present", R"(Text/CSV;HEADER="ab\sent")"}) {
+        EXPECT_TRUE(is_valid_http_content_type_field_value(type)) << type;
+        EXPECT_TRUE(is_valid_http_request_application_field("Accept", type)) << type;
+    }
+    for (const auto type : {"text/csv;header=yes", R"(text/csv;header="")", "text/csv;header=presently", "text/csv;header=absen"}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("Content-Type", type)) << type;
+        EXPECT_FALSE(is_valid_http_response_field("Content-Type", type)) << type;
+        EXPECT_FALSE(is_valid_http_request_application_field("Accept", type)) << type;
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Patch", type)) << type;
+    }
+    EXPECT_TRUE(is_valid_http_content_type_field_value("text/plain;header=yes"));
+}
+
 TEST(Ruvia, vcard_content_type_cannot_override_utf8) {
     for (const auto type : {"text/vcard", "text/vcard;version=4.0;charset=UTF-8", R"(Text/VCard;Charset="Ut\F-8")"}) {
         EXPECT_TRUE(is_valid_http_content_type_field_value(type)) << type;

@@ -660,7 +660,8 @@ task<void> redis_pool::execute_wire(redis_request_wire wire, redis_reply_target 
 
 task<std::vector<redis_value>> redis_pool::execute_pipeline(redis_batch_wire commands, operation_options options, request_io_metrics* io_metrics, redis_batch_mode mode) {
     scoped_request_io_timer timer(io_metrics, "redis");
-    if (mode == redis_batch_mode::pipeline && commands.size() == 0) {
+    const auto count = commands.size();
+    if (mode == redis_batch_mode::pipeline && count == 0) {
         co_return std::vector<redis_value>{};
     }
 
@@ -680,7 +681,6 @@ task<std::vector<redis_value>> redis_pool::execute_pipeline(redis_batch_wire com
         const auto deadline_value = operation_timeout_value.constrained_by(command_timeout_);
         if (mode == redis_batch_mode::pipeline) {
             std::vector<redis_value> result;
-            const auto count = commands.size();
             result.reserve(count);
             commands.drain_to(connection.write_buffer());
             co_await connection.write_request(deadline_value);
@@ -703,7 +703,7 @@ task<std::vector<redis_value>> redis_pool::execute_pipeline(redis_batch_wire com
         connection.close();
         throw;
     }
-    throw_if_redis_transaction_reply_error(reply.value_, reply.index_);
+    reply.throw_if_error(count);
     co_return std::move(reply.value_).take_array();
 }
 

@@ -436,6 +436,7 @@ public:
 
 private:
     [[nodiscard]] task<tl::expected<http_client_response, http_client_failure>> receive_owned(http_client_response pin, std::string_view head_message, operation_options operation);
+    static task<void> run_redirect(http_client_response pin);
 
     capability_scope scope_;
     bool taken_{false};
@@ -477,6 +478,13 @@ private:
 #endif
 };
 
+// One upload redirect chain may outlive an interrupted response() wait.
+// nullptr denotes the original response, which must not own a pin to itself.
+struct http_client_upload_redirect final {
+    stop_source stop_;
+    std::variant<std::monostate, std::nullptr_t, http_client_response, http_client_failure, std::exception_ptr> result_;
+};
+
 // Optional heavy mode for streaming request-body uploads.
 class http_client_upload_state final {
 public:
@@ -493,6 +501,7 @@ public:
     http_client_response_handoff response_;
     operation_deadline redirect_deadline_;
     std::unique_ptr<http_client_request> redirect_request_;
+    http_client_charged_box<http_client_upload_redirect> redirect_;
 };
 
 // A response borrows exactly one live driver. HTTP/1 waits on the exchange's

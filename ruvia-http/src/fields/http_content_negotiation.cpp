@@ -1024,6 +1024,10 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
     if (!parameters.parse(suffix, parts, role)) {
         return false;
     }
+    if (use != http_media_type_use::syntax && parts.equals("text", "csv")) {
+        const auto header = parameters.value_for("header");
+        return header.empty() || valid_http_csv_header(header);
+    }
     if (use != http_media_type_use::content_type) {
         return true;
     }

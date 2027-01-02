@@ -8,6 +8,7 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <variant>
 
 #include <tl/expected.hpp>
 
@@ -166,27 +167,72 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_respon
     return scope_.attach(receive_owned(std::move(pin), head_message, std::move(operation)));
 }
 
+task<void> http_client_response_handoff::run_redirect(http_client_response pin) {
+    auto& state = *pin.state_;
+    auto& upload = *state.upload();
+    auto& result = upload.redirect_->result_;
+    try {
+        auto request = std::move(upload.redirect_request_);
+        http_client_response initial(&state);
+        initial.consumer_ = true;
+        auto response = co_await http_client_request::follow_redirects(std::move(*request), std::move(initial), upload.redirect_deadline_);
+        if (!response) {
+            result.emplace<http_client_failure>(std::move(response.error()));
+        } else if (response->state_ == &state) {
+            response->consumer_ = false;
+            result.emplace<std::nullptr_t>(nullptr);
+        } else {
+            result.emplace<http_client_response>(std::move(*response));
+        }
+    } catch (...) {
+        result.emplace<std::exception_ptr>(std::current_exception());
+    }
+    state.head_signal_.notify();
+}
+
 task<tl::expected<http_client_response, http_client_failure>> http_client_response_handoff::receive_owned(http_client_response pin, std::string_view head_message, operation_options operation) {
     // `pin` keeps the response state, and with it this handoff, alive.
     auto activity = acquire_lane(active_, "HTTP response receive is already active");
     if (taken_) {
         throw std::logic_error("HTTP response has already been transferred");
     }
-    const operation_deadline receive_deadline(operation.timeout_);
-    operation.timeout_ = receive_deadline.timeout();
+    auto& state = *pin.state_;
     try {
-        {
-            const http_client_operation_interruption interruption(*pin.state_, http_client_operation_lane::read, operation);
-            co_await pin.state_->await_head(head_message);
+        const http_client_operation_interruption interruption(state, http_client_operation_lane::read, operation);
+        co_await state.await_head(head_message);
+        auto* upload = state.upload();
+        if (upload && upload->redirect_request_ && !upload->redirect_) {
+            if (state.pool_->pool_stop_token().stop_requested()) {
+                throw state.make_response_error(make_error_code(http_client_errc::closing), head_message);
+            }
+            upload->redirect_ = http_client_charged_box<http_client_upload_redirect>(state.memory_domain());
+            try {
+                state.pool_->tasks().spawn(run_redirect(http_client_response(&state)));
+            } catch (...) {
+                upload->redirect_.reset();
+                throw;
+            }
         }
-        taken_ = true;
+        if (upload && upload->redirect_) {
+            auto& result = upload->redirect_->result_;
+            while (std::holds_alternative<std::monostate>(result)) {
+                co_await state.head_signal_.wait();
+                state.throw_if_read_interrupted();
+            }
+            taken_ = true;
+            if (auto* failure = std::get_if<std::exception_ptr>(&result)) {
+                std::rethrow_exception(*failure);
+            }
+            if (auto* error = std::get_if<http_client_failure>(&result)) {
+                co_return tl::unexpected(std::move(*error));
+            }
+            if (auto* redirected = std::get_if<http_client_response>(&result)) {
+                co_return std::move(*redirected);
+            }
+        } else {
+            taken_ = true;
+        }
         pin.consumer_ = true;
-        if (auto* upload = pin.state_->upload(); upload && upload->redirect_request_) {
-            auto redirect_request = std::move(*upload->redirect_request_);
-            upload->redirect_request_.reset();
-            const auto redirect_deadline = upload->redirect_deadline_.constrained_by(receive_deadline.timeout());
-            co_return co_await http_client_request::follow_redirects(std::move(redirect_request), std::move(pin), redirect_deadline);
-        }
         co_return std::move(pin);
     } catch (client_failure_exception& error) {
         co_return tl::unexpected(std::move(error).take_failure());
@@ -506,6 +552,9 @@ void http_client_exchange::release() noexcept {
     const bool abandon_upload = !upload.output_.ended_ && !upload.output_.stopped_;
     upload.output_.output_scope_.close();
     upload.response_.release(response_);
+    if (!upload.response_.taken() && upload.redirect_) {
+        upload.redirect_->stop_.request_stop();
+    }
     if (abandon_upload && upload.response_.taken() && !state_value->flags_.complete_ && state_value->pool_ != nullptr) {
         // Keep the retained consumer's read scope open to observe cancellation.
         state_value->pool_->abandon_response(*state_value);

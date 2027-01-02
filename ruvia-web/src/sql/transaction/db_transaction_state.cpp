@@ -367,17 +367,17 @@ task<void> detail::db_transaction_state::finish_task(db_transaction_state& state
     auto linked = admit_transaction_operation(state.active_savepoint_scope_, operation, std::move(options));
     auto& lease_value = operation.lease();
     std::exception_ptr failure;
-    bool finish_started = false;
+    auto progress = db_statement_commit::none;
     try {
-        auto finish = detail::visit_db_pool(lease_value.connection_.pool(), [&](auto& client) {
-            return client.template finish_transaction<commit_lease>(lease_value.connection_, linked.options());
+        co_await detail::visit_db_pool(lease_value.connection_.pool(), [&](auto& client) {
+            return client.finish_transaction(lease_value.connection_, linked.options(), commit_lease ? &progress : nullptr);
         });
-        finish_started = true;
-        co_await std::move(finish);
     } catch (...) {
         failure = std::current_exception();
     }
-    const bool include_pending = commit_lease && finish_started && (!failure || is_ambiguous_db_commit_failure(failure));
+    // An expired idle lease fails before COMMIT reaches the driver. Only
+    // invalidate pending writes if submission actually became possible.
+    const bool include_pending = commit_lease && (!failure || (progress != db_statement_commit::none && is_ambiguous_db_commit_failure(failure)));
     if (include_pending) {
         state.retry_allowed_ = false;
     }

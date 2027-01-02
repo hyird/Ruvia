@@ -677,7 +677,7 @@ TEST(Ruvia, redis_transaction_nested_replies_queue_drain_and_watch_reuse_against
             EXPECT_THROW((void)replies[9].as<std::uint16_t>(), ruvia::conversion_error);
         }();
 
-        co_await expect_redis_error(redis.multi().set(key, "uncommitted").command("GET").command("SET").get(key).exec(), ruvia::backend_error_code::command_failed, "reply 2:");
+        co_await expect_redis_error(redis.multi().set(key, "uncommitted").command("GET").command("SET").get(key).exec(), ruvia::backend_error_code::command_failed, "reply 1:");
         const auto committed = co_await redis.in_watched_transaction(key, [&key](ruvia::redis_watch_session& tx) -> ruvia::task<void> {
             EXPECT_EQ(co_await tx.get(key), std::nullopt);
             auto& q = tx.queue();

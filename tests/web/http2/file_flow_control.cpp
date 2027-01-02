@@ -27,6 +27,7 @@
 #include "ruvia/context.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http_client.h"
+#include "ruvia/http_header.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response.h"
@@ -153,8 +154,11 @@ ruvia::task<received_frame> read_frame_or_ack(asio::ip::tcp::socket& s) {
             r.code()) {
             throw std::system_error(r.code());
         }
-        const auto hdr = ruvia::parse_http2_frame_header(std::as_bytes(std::span(hb))).value();
-        received_frame f{hdr, std::string(hdr.length_, '\0')};
+        const auto hdr = ruvia::parse_http2_frame_header(std::as_bytes(std::span(hb)));
+        if (!hdr) {
+            throw std::runtime_error("invalid HTTP/2 frame header");
+        }
+        received_frame f{*hdr, std::string(hdr->length_, '\0')};
         if (!f.payload_.empty()) {
             if (const auto r = co_await ruvia::async_asio<std::size_t>([&](auto h) {
                 asio::async_read(s, asio::buffer(f.payload_), std::move(h));
@@ -265,6 +269,36 @@ template <typename fn_type>
 void run_h2_wire(fn_type&& scenario, std::chrono::seconds timeout = 5s) {
     ruvia::test::http_server_fixture server;
     run_h2_wire_on(server, std::forward<fn_type>(scenario), timeout);
+}
+
+TEST(Ruvia, http2_stream_rejects_length_overrun_without_waiting_for_credit) {
+    std::atomic<bool> rejected{};
+    ruvia::test::standalone_server_runner server([&](ruvia::router& router) {
+        router.routes([&](ruvia::routes& r) {
+            r.get("/overrun", [&rejected](ruvia::stream_context& c) -> ruvia::task<void> {
+                constexpr std::array headers{ruvia::http_header_view{"Content-Length", "1"}};
+                auto writer = co_await c.response().stream({.headers_ = headers}).commit();
+                try {
+                    co_await writer->write("ab", {.timeout_ = 1s});
+                } catch (const std::length_error&) {
+                    rejected = writer->aborted();
+                }
+            });
+        });
+    });
+    run_h2_wire_on(server, [](asio::ip::tcp::socket& s) -> ruvia::task<void> {
+        std::string wire(ruvia::http2_client_preface);
+        append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, std::string_view("\0\4\0\0\0\0", 6));
+        wire.append(get_headers_frame(1, "/overrun"));
+        co_await send_bytes(s, wire);
+        ruvia::test::hpack_decoder dec;
+        const auto noop = [](const received_frame&, stream_result&) -> ruvia::task<void> {
+            co_return;
+        };
+        const auto result = co_await collect_stream(s, dec, 1, noop, noop);
+        EXPECT_TRUE(result.reset_ && result.body_.empty());
+    });
+    EXPECT_TRUE(rejected);
 }
 
 TEST(Ruvia, http2_awaited_file_waits_for_end_stream_and_fails_on_cancel_or_mutation) {

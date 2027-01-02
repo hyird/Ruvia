@@ -492,6 +492,12 @@ TEST(Ruvia, multipart_subtype_parameters_are_checked_after_decoding) {
     const auto wire = [](std::string_view type) {
         return "--outer\r\nContent-Disposition: form-data; name=file\r\nContent-Type: " + std::string(type) + "\r\n\r\ndata\r\n--outer--\r\n";
     };
+    for (const std::string_view type : {"text/csv", "Text/CSV; header*1=ent; HEADER*0*=us-ascii''pr%65s", R"(text/csv;header="abs\ent")"}) {
+        expect_both_parsers(wire(type), options, std::array{expected_part{"file", "data", std::nullopt, type}});
+    }
+    for (const auto type : {"text/csv;header=yes", "text/csv;header*1=present", "text/csv;header*0=absent;header*1=x", R"(text/csv;header="")"}) {
+        expect_both_fail(wire(type), options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
+    }
     constexpr std::string_view markdown = "text/markdown; charset*1=8; charset*0*=us-ascii''UTF%2D";
     expect_both_parsers(wire(markdown), options, std::array{expected_part{"file", "data", std::nullopt, markdown}});
     for (const std::string_view type : {"text/vcard", "Text/VCard; charset*1=8; CHARSET*0*=us-ascii''UtF%2D"}) {

@@ -178,11 +178,11 @@ bool sleep_operation::await_ready() {
     return true;
 }
 
-// A stopped timer queue resolves immediately with the outcome stop_timers()
-// would have delivered to a pending sleep.
 bool sleep_operation::await_suspend(std::coroutine_handle<> continuation) {
-    if (!bounds_.arm_deadline<sleep_operation, &sleep_operation::on_end>(*this)) {
-        (void)completion_.complete(sleep_status::worker_stopping);
+    // Cancellation can race the ready probe or timer setup. Apply the same
+    // precedence as a pending sleep even if shutdown refuses the timer.
+    if (bounds_.stop_requested() || !bounds_.arm_deadline<sleep_operation, &sleep_operation::on_end>(*this)) {
+        on_end(wait_status::worker_stopping);
         return false;
     }
     if (bounds_.token().stoppable()) {

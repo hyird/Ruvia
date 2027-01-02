@@ -1175,8 +1175,7 @@ operation_abort_guard db_pool<driver_type>::watch_session_stop(db_transaction_st
 }
 
 template <typename driver_type>
-template <bool commit>
-task<void> db_pool<driver_type>::finish_transaction(db_connection_lease& connection, const operation_options& options) {
+task<void> db_pool<driver_type>::finish_transaction(db_connection_lease& connection, const operation_options& options, db_statement_commit* commit) {
     const auto index = connection.slot();
     db_write_set unused_committed;
     db_transaction_statement statement(connection, db_transaction_recovery::retire_lease, nullptr, unused_committed);
@@ -1184,10 +1183,12 @@ task<void> db_pool<driver_type>::finish_transaction(db_connection_lease& connect
     std::exception_ptr failure;
     try {
         const auto& command_timeout = operation.start(options);
-        if constexpr (commit && driver_type::driver == db_driver::postgresql) {
-            (void)co_await driver_type::commit(*this, index, command_timeout);
+        if (commit == nullptr) {
+            (void)co_await driver_type::execute(*this, index, "ROLLBACK", {}, command_timeout, config_.statement_policy_);
+        } else if constexpr (driver_type::driver == db_driver::postgresql) {
+            (void)co_await driver_type::commit(*this, index, command_timeout, *commit);
         } else {
-            (void)co_await driver_type::execute(*this, index, commit ? "COMMIT" : "ROLLBACK", {}, command_timeout, config_.statement_policy_);
+            (void)co_await driver_type::execute(*this, index, "COMMIT", {}, command_timeout, config_.statement_policy_, commit);
         }
     } catch (...) {
         failure = std::current_exception();
@@ -1207,7 +1208,7 @@ task<void> db_pool<driver_type>::rollback_cleanup_task(db_connection_lease conne
         if (!leases_.closing() && !shutdown_stop_.stop_requested() && !maintenance_scope_.stop_requested() && slot(index).connected_ && !slot(index).close_requested_) {
             operation_options cleanup_options;
             cleanup_options.stop_token_ = shutdown_stop_.token();
-            co_await finish_transaction<false>(connection, cleanup_options);
+            co_await finish_transaction(connection, cleanup_options, nullptr);
         }
     } catch (const std::bad_alloc&) {
         report_unhandled_failure("rolling back dropped database transaction", std::current_exception());
@@ -1331,13 +1332,9 @@ task<void> db_pool<driver_type>::close_stream(db_connection_lease& connection, c
 
 #ifdef RUVIA_ENABLE_MARIADB
 template class db_pool<mariadb_driver>;
-template task<void> db_pool<mariadb_driver>::finish_transaction<true>(db_connection_lease&, const operation_options&);
-template task<void> db_pool<mariadb_driver>::finish_transaction<false>(db_connection_lease&, const operation_options&);
 #endif
 #ifdef RUVIA_ENABLE_POSTGRESQL
 template class db_pool<postgresql_driver>;
-template task<void> db_pool<postgresql_driver>::finish_transaction<true>(db_connection_lease&, const operation_options&);
-template task<void> db_pool<postgresql_driver>::finish_transaction<false>(db_connection_lease&, const operation_options&);
 #endif
 
 }  // namespace ruvia::detail

@@ -194,7 +194,8 @@ private:
                 co_await gate_.async_wait(asio::redirect_error(asio::use_awaitable, ignored));
             }
             if (target == "/drain-redirect") {
-                input.erase(0, co_await asio::async_read_until(stream, asio::dynamic_buffer(input), "\r\n0\r\n\r\n", asio::use_awaitable));
+                // read_http_head already consumed the CRLF before an empty upload's last chunk.
+                input.erase(0, co_await asio::async_read_until(stream, asio::dynamic_buffer(input), "0\r\n\r\n", asio::use_awaitable));
             }
             if (target == "/redirect" || target == "/drain-redirect") {
                 co_await write_bytes(stream, "HTTP/1.1 302 Found\r\nLocation: " + redirect_location_ + "\r\nContent-Length: 0\r\n\r\n");
@@ -936,6 +937,44 @@ TEST(Ruvia, http_client_redirect_hop_observation_and_streaming_upload_redirect_d
             return true;
         }).send();
         EXPECT_TRUE(!failed && failed.error().followed_redirect() && failed.error().redirect_hops() == 1U);
+    });
+}
+
+TEST(Ruvia, http_client_upload_redirect_survives_interrupted_response_waits) {
+    using namespace origin_routing_tests;
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    auto att = ruvia::worker_attachment(io);
+    routing_peer peer(io, nullptr);
+    peer.redirect_location_ = "/landing";
+    run_client(att, {&peer}, {.base_url_ = make_url(peer.port()), .request_timeout_ = 5s}, [](ruvia::http_client& client, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        ruvia::stop_source waiter;
+        ruvia::stop_source resume;
+        int calls = 0;
+        auto up = unwrap_client(co_await client.executor().post("/drain-redirect").on_redirect([&calls, &waiter, &worker, &resume](const ruvia::http_client_redirect_hop&, ruvia::stop_token policy) -> ruvia::task<bool> {
+            ++calls;
+            waiter.request_stop();
+            EXPECT_EQ(co_await ruvia::sleep_for(worker, 2s, resume.token()), ruvia::sleep_status::cancelled);
+            EXPECT_FALSE(policy.stop_requested());
+            co_return true;
+        }).upload());
+        check_client(co_await up.body().finish());
+        EXPECT_EQ(co_await client_error_code(up.response({.stop_token_ = waiter.token()})), std::make_error_code(std::errc::operation_canceled));
+        EXPECT_EQ(co_await client_error_code(up.response({.timeout_ = 5ms})), std::make_error_code(std::errc::timed_out));
+        resume.request_stop();
+        auto response = unwrap_client(co_await up.response());
+        EXPECT_EQ(response_text(unwrap_client(co_await response.bytes())), "/landing");
+        EXPECT_EQ(calls, 1);
+
+        ruvia::stop_source request;
+        auto cancelled = co_await client.executor().with_options({.stop_token_ = request.token()}).get("/redirect").on_redirect([&request](const ruvia::http_client_redirect_hop&) {
+            request.request_stop();
+            return false;
+        }).send();
+        EXPECT_FALSE(cancelled);
+        if (!cancelled) {
+            EXPECT_EQ(cancelled.error().code(), std::make_error_code(std::errc::operation_canceled));
+            EXPECT_NE(cancelled.error().connection_info(), nullptr);
+        }
     });
 }
 

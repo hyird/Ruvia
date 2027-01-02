@@ -595,6 +595,30 @@ TEST(Ruvia, redis_host_install_bind_and_error_contracts) {
     peer.join();
 }
 
+TEST(Ruvia, redis_transaction_queue_error_identifies_command_and_drains_execabort) {
+    using namespace ruvia;
+    for (const bool watched : {false, true}) {
+        std::vector<std::string> replies{"+OK\r\n", "+QUEUED\r\n", "-ERR unknown command\r\n", "-EXECABORT discarded\r\n", "+PONG\r\n"};
+        if (watched) {
+            replies.insert(replies.begin(), "+OK\r\n");
+        }
+        (void)with_scripted_redis(std::move(replies), [watched](redis_client& client) -> task<void> {
+            const auto redis = client.executor();
+            constexpr std::string_view diagnostic = "redis transaction reply 1: ERR unknown command";
+            if (watched) {
+                auto transaction = redis.in_watched_transaction("k", [](redis_watch_session& tx) -> task<void> {
+                    tx.queue().get("k").command("UNKNOWN");
+                    co_return;
+                });
+                co_await expect_redis_error(std::move(transaction), backend_error_code::command_failed, diagnostic);
+            } else {
+                co_await expect_redis_error(redis.multi().get("k").command("UNKNOWN").exec(), backend_error_code::command_failed, diagnostic);
+            }
+            co_await redis.ping();
+        });
+    }
+}
+
 TEST(Ruvia, redis_rejected_exec_retires_the_transaction_connection) {
     using namespace ruvia;
     for (const bool watched : {false, true}) {

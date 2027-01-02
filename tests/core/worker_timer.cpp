@@ -1134,6 +1134,8 @@ TEST(Ruvia, timer_sleep_stoppable_submillisecond_and_shutdown_contracts) {
     ruvia::test::run_on_io_loop([](ruvia::worker_attachment& att, const ruvia::worker_ref& worker) -> ruvia::task<void> {
         EXPECT_EQ(co_await ruvia::sleep_for(worker, milliseconds::zero()), ruvia::sleep_status::elapsed);
         ruvia::stop_source stop, idle;
+        auto interrupted = ruvia::sleep_for(worker, hours(1), stop.token());
+        EXPECT_FALSE(interrupted.await_ready());
         std::optional<ruvia::sleep_status> can_s, stop_s;
         {
             ruvia::task_group scope(worker);
@@ -1150,6 +1152,8 @@ TEST(Ruvia, timer_sleep_stoppable_submillisecond_and_shutdown_contracts) {
         }
         EXPECT_EQ(can_s, ruvia::sleep_status::cancelled);
         EXPECT_EQ(stop_s, ruvia::sleep_status::worker_stopping);
+        EXPECT_FALSE(interrupted.await_suspend(std::noop_coroutine()));
+        EXPECT_EQ(interrupted.await_resume(), ruvia::sleep_status::cancelled);
         EXPECT_EQ(co_await ruvia::sleep_for(worker, hours(1)), ruvia::sleep_status::worker_stopping);
         EXPECT_EQ(co_await ruvia::sleep_for(worker, hours(1), idle.token()), ruvia::sleep_status::worker_stopping);
         EXPECT_EQ(co_await ruvia::sleep_for(worker, milliseconds::zero()), ruvia::sleep_status::worker_stopping);

@@ -5,6 +5,7 @@
 #include <exception>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -47,8 +48,7 @@ namespace {
 
 // Publishes an encoder result as the response representation. The commit
 // stages every affected header before publishing the owned body, so a
-// request-resource failure leaves the identity response usable for the typed
-// 500 path instead of exposing a mixed body/metadata state.
+// failure cannot expose a mixed body/metadata state.
 [[nodiscard]] http_response_compression_status commit_compressed_body(http_response& response, http_content_coding coding, tl::expected<std::string, http_content_encode_error>&& encoding) {
     if (!encoding.has_value()) {
         return http_response_compression_status::not_applicable;
@@ -225,6 +225,8 @@ http_buffered_compression_step apply_response_compression(const http_response_co
         auto lease = codecs.acquire_encoder(coding);
         auto encoding = lease.encoder().encode(body, compressed_body_options(body, selection.identity_accepted()));
         return {commit_compressed_body(response, coding, std::move(encoding)), false};
+    } catch (const std::bad_alloc&) {
+        throw;
     } catch (...) {
         ruvia::report_unhandled_failure("response compression", std::current_exception());
         return {http_response_compression_status::failed, false};
@@ -242,17 +244,16 @@ task<http_response_compression_status> compress_response_offloaded(http_response
         auto result_value = co_await run_blocking(worker_value, [coding, identity_accepted, plain = std::move(plain)]() {
             return encode_http_content(coding, plain.text(), compressed_body_options(plain.text(), identity_accepted));
         }, {.stop_token_ = stop_token_value});
-        if (result_value.failed()) {
-            ruvia::report_unhandled_failure("response compression", result_value.error());
-            co_return http_response_compression_status::failed;
-        }
-        if (!result_value.completed()) {
+        // take_value() rethrows encoder failures, including allocation errors.
+        if (!result_value.completed() && !result_value.failed()) {
             // Queue saturation and shutdown are overload/lifecycle outcomes,
             // not broken encoders. Preserve the identity representation when
             // identity is acceptable; otherwise report 503 Service Unavailable.
             co_return http_response_compression_status::unavailable;
         }
         co_return commit_compressed_body(response, coding, std::move(result_value).take_value());
+    } catch (const std::bad_alloc&) {
+        throw;
     } catch (...) {
         ruvia::report_unhandled_failure("response compression", std::current_exception());
         // Input ownership, encoder execution and representation publication
