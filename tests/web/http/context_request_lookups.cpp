@@ -596,7 +596,7 @@ TEST(Ruvia, context_response_builders_headers_overrides_and_owned_fields) {
     // 3. Health/readiness responses, interleaved field ownership & repeated singleton rejection.
     auto owned_resp = [] {
         const std::string nm = "X-Custom", val = "borrowed application value";
-        const std::array h{http_header_view{nm, val}, http_header_view{"Set-Cookie", "sid=old; Path=/"}, http_header_view{"Cache-Control", "no-store"}, http_header_view{"Vary", "Origin"}, http_header_view{"X-Empty", ""}, http_header_view{"set-cookie", "sid=other; Path=/other"}, http_header_view{"x-CUSTOM", "second"}, http_header_view{"SET-COOKIE", "sid=new; Path=/"}, http_header_view{"vary", "X-Region"}, http_header_view{"X-Last", val}};
+        const std::array h{http_header_view{nm, val}, http_header_view::forward("Set-Cookie", "sid=old; Path=/"), http_header_view{"Cache-Control", "no-store"}, http_header_view{"Vary", "Origin"}, http_header_view{"X-Empty", ""}, http_header_view{"set-cookie", "Sid=other; Path=/other"}, http_header_view{"x-CUSTOM", "second"}, http_header_view{"SET-COOKIE", "sid=new; Path=/"}, http_header_view{"vary", "X-Region"}, http_header_view{"X-Last", val}};
         return ruvia::response::health({.headers_ = h});
     }();
     std::vector<std::string_view> cookies;
@@ -605,7 +605,9 @@ TEST(Ruvia, context_response_builders_headers_overrides_and_owned_fields) {
             cookies.push_back(field.value());
         }
     }
-    EXPECT_EQ(cookies, (std::vector<std::string_view>{"sid=old; Path=/", "sid=other; Path=/other", "sid=new; Path=/"}));
+    EXPECT_EQ(cookies, (std::vector<std::string_view>{"sid=old; Path=/", "Sid=other; Path=/other", "sid=new; Path=/"}));
+    const std::array duplicate_cookies{http_header_view{"Set-Cookie", "sid=one; Path=/"}, http_header_view::forward("Set-Cookie", "other=upstream"), http_header_view{"set-cookie", "sid=two; Path=/other"}};
+    EXPECT_THROW((void)ruvia::response::health({.headers_ = duplicate_cookies}), std::invalid_argument);
     owned_resp.header("X-CUSTOM", "updated");
     owned_resp.header("Vary", "Accept");
     EXPECT_TRUE(owned_resp.header("x-custom") == "updated" && owned_resp.header("vary") == "Accept" && owned_resp.header("X-Last") == "borrowed application value");

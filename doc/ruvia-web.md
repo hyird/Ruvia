@@ -1164,7 +1164,7 @@ auto sub = co_await c.dispatch({.method_ = "GET", .target_ = "/api/internal/prof
 - **重定向**：保留 `%HH` 与首个 `#`，后续 `#` 编为 `%23`。拒绝 CR/LF 和 authority 中的反斜杠；HTTP(S) 与 `//` 引用须有主机且无用户信息。不能另传 `Location`。错误响应不能另传 `Content-Type`。重定向、错误和探针都拒绝 `extra.status_`；就绪探针按状态回 200 或 503。
 - **文件**：静态根下传已解码相对路径，不二次解码；可覆盖预压缩协商。单文件路径含 NUL、文本路径非 UTF-8 或文件不可用回 404；阻塞池拒绝回 503。
 
-- **转发与改写**：共用 `headers_`。先过滤源站 `Connection` 指名的字段，再按原顺序 `forward`。只改一行时用 `replace_at`，不要把整个集合重新标成生成或转发。多个 `Set-Cookie` 不按 Cookie 名合并；另传 `cookies_` 则按 Cookie 名整体覆盖。
+- **转发与改写**：共用 `headers_`。先过滤源站 `Connection` 指名的字段，再按原顺序 `forward`。只改一行时用 `replace_at`，不要把整个集合重新标成生成或转发。转发的 `Set-Cookie` 保留同名行；`headers_` 中本地生成的 Cookie 名称区分大小写，重名即抛 `std::invalid_argument`，即使路径不同（[RFC 10025 §4.1.1](https://www.rfc-editor.org/rfc/rfc10025.html#section-4.1.1)）。另传 `cookies_` 则按 Cookie 名整体覆盖。
 
 - **文件路径**：文本路径和原生路径都要有具名所有者，调用时复制原生形式（Windows 文本转 UTF-16）。
 

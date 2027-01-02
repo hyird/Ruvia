@@ -166,6 +166,20 @@ void validate_response_header_value(const http_field_classification& field, std:
     return end != std::string_view::npos && value[end] == '=' ? http_trim_ows(value.substr(0, end)) : std::string_view{};
 }
 
+// RFC 10025 §4.1.1: compare complete, case-sensitive names, not paths.
+// Forwarded lines retain their original order and do not count as generated.
+[[nodiscard]] bool unique_generated_cookie_names(const http_header_range_view& headers) {
+    http_header_descriptor_storage<std::string_view, 8> names;
+    for (const auto& header : headers) {
+        if (!header.forwarded() && http_ascii_equals_ignore_case(header.name(), "Set-Cookie")) {
+            names.append(set_cookie_name(header.value()));
+        }
+    }
+    auto sorted = names.mutable_view();
+    std::ranges::sort(sorted);
+    return std::ranges::adjacent_find(sorted) == sorted.end();
+}
+
 void require_appendable_header(const http_field_classification& field, const http_response_headers& headers, std::string_view value, http_field_list_role role) {
     if (field.response_singleton_bit() != 0) {
         throw std::invalid_argument("HTTP response header cannot be appended");
@@ -288,19 +302,8 @@ bool response_metadata_state::complete(const headers_type& headers, http_status_
 }
 
 bool http_unframed_response_sender_validator::complete(const http_header_range_view& headers) const {
-    // Only locally generated cookies share the sender's uniqueness rule.
-    if (metadata_.has_set_cookie() && headers.size() > 1) {
-        http_header_descriptor_storage<std::string_view, 8> names;
-        for (const auto& header : headers) {
-            if (!header.forwarded() && http_ascii_equals_ignore_case(header.name(), "Set-Cookie")) {
-                names.append(set_cookie_name(header.value()));
-            }
-        }
-        auto sorted = names.mutable_view();
-        std::ranges::sort(sorted);
-        if (std::ranges::adjacent_find(sorted) != sorted.end()) {
-            return false;
-        }
+    if (metadata_.has_set_cookie() && headers.size() > 1 && !unique_generated_cookie_names(headers)) {
+        return false;
     }
     return lists_.complete(headers) && metadata_.complete(headers, http_status::ok);
 }
@@ -1109,6 +1112,7 @@ struct http_response_headers::batch_builder final {
         if (fields.size() > inline_capacity) {
             incoming.reserve(fields.size());
         }
+        std::size_t generated_cookies = 0;
         for (const auto field : fields) {
             const bool received = batch_mode == mode::forward || field.forwarded();
             if (batch_mode == mode::apply && received && is_http_hop_by_hop_field_name(field.name())) {
@@ -1123,6 +1127,9 @@ struct http_response_headers::batch_builder final {
                     detail::validate_response_header_syntax(classification, field.name(), field.value());
                 }
                 detail::validate_response_header_value(classification, field.value(), role);
+            }
+            if (batch_mode == mode::apply && !received && bit == detail::response_header_set_cookie) {
+                ++generated_cookies;
             }
             const auto first = incoming.find_header_index(field.name(), bit);
             if (!first) {
@@ -1143,6 +1150,9 @@ struct http_response_headers::batch_builder final {
             (void)incoming.append_header(prepared);
         }
 
+        if (generated_cookies > 1 && !detail::unique_generated_cookie_names(fields)) {
+            throw std::invalid_argument("repeated generated Set-Cookie name");
+        }
         if (original_size == 0) {
             if (incoming.size() > inline_capacity && additional_fields != 0) {
                 incoming.reserve(incoming.size() + additional_fields);
