@@ -547,8 +547,11 @@ multiplexed_file_read_limiter::slot::~slot() noexcept {
 }
 
 multiplexed_file_read_limiter::waiter::~waiter() {
+    const bool was_front = owner_.waiters_.front() == this;
     (void)owner_.waiters_.remove(*this);
-    owner_.wake_next();
+    if (was_front) {
+        owner_.wake_next();
+    }
 }
 
 void multiplexed_file_read_limiter::wake_next() noexcept {
@@ -558,8 +561,10 @@ void multiplexed_file_read_limiter::wake_next() noexcept {
 }
 
 task<std::optional<multiplexed_file_read_limiter::slot>> multiplexed_file_read_limiter::acquire(multiplexed_stream_signal& signal) {
+    // Keep the front linked until its slot is counted. Only spare capacity
+    // or cancellation of the front can then unblock the next waiter.
+    waiter waiting{*this, signal};
     if (active_ >= max_slots_ || !waiters_.empty()) {
-        waiter waiting{*this, signal};
         waiters_.push_back(waiting);
         while (!signal.stopped() && (active_ >= max_slots_ || waiters_.front() != &waiting)) {
             co_await signal.wait();
