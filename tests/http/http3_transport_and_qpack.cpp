@@ -716,6 +716,25 @@ TEST(Ruvia, http3_forbidden_request_stream_frames_do_not_wait_for_qpack) {
     }
 }
 
+TEST(Ruvia, http3_premature_data_precedes_later_qpack_field_limit_errors) {
+    for (const bool interim : {false, true}) {
+        http3_peers peers({}, {.settings_ = {.max_field_section_size_ = 256}});
+        http3_event_log request, response;
+        ASSERT_TRUE(peers.send_request(0, get_request_head, true, request));
+        std::string wire;
+        if (interim) {
+            wire = wire_headers({{":status", "103"}});
+        }
+        // An empty DATA frame is still invalid. A later field section in
+        // the same read must not replace the frame error with EXCESSIVE_LOAD.
+        wire += wire_data("");
+        wire += wire_headers({{":status", "200"}, {"x-large", std::string(256, 'x')}});
+        const auto result = receive_http3_wire_response(peers, 0, wire, false, response);
+        EXPECT_EQ(result.error_code_, ruvia::http3_error_code::frame_unexpected);
+        EXPECT_FALSE(response.ended(0));
+    }
+}
+
 TEST(Ruvia, http3_data_and_headers_after_trailers_do_not_wait_for_qpack) {
     for (const bool client : {false, true}) {
         for (const bool data : {false, true}) {

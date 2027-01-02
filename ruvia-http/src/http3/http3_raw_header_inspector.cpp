@@ -671,7 +671,10 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
         }
         const bool headers = type == static_cast<std::uint64_t>(http3_frame_type::headers);
         const bool data = type == static_cast<std::uint64_t>(http3_frame_type::data);
-        if (forbidden_on_request_stream(type, role_) || ((headers || data) && stream->wire_phase_ == wire_phase::trailers)) {
+        // RFC 9114 §4.1: DATA needs a final head. Only a pending QPACK
+        // section can still supply one before this DATA frame.
+        const bool premature_data = data && stream->wire_phase_ == wire_phase::heads && stream->unresolved_response_heads_ == 0;
+        if (premature_data || forbidden_on_request_stream(type, role_) || ((headers || data) && stream->wire_phase_ == wire_phase::trailers)) {
             record_protocol_error(NGHTTP3_ERR_H3_FRAME_UNEXPECTED);
         } else if (headers && length < 2) {
             // Every section needs both Required Insert Count and Delta Base
