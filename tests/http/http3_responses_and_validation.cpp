@@ -314,6 +314,19 @@ TEST(Ruvia, http3_rejects_impossible_data_lengths_before_committing_either_head)
     EXPECT_EQ(head->field("content-length"), std::to_string(max_stream_size));
 }
 
+TEST(Ruvia, http3_data_length_budget_uses_the_best_representable_frame_size) {
+    http3_peers peers({}, {.settings_ = {.max_stream_output_bytes_ = 64}});
+    constexpr auto max_stream_size = (std::uint64_t{1} << 62) - 1;
+    const auto submit = [&](std::uint64_t length) {
+        return peers.client_.submit_request_head(0, {.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::known_length(length)});
+    };
+    // 64-byte DATA requires three framing bytes. Even the best alternative
+    // (63 bytes plus two framing bytes) has to leave room for HEADERS.
+    constexpr auto full_frames = max_stream_size / 65;
+    EXPECT_EQ(submit(full_frames * 63 + 32), ruvia::http_submit_status::invalid_message);
+    EXPECT_EQ(submit((full_frames - 4) * 63), ruvia::http_submit_status::accepted);
+}
+
 TEST(Ruvia, http3_streaming_response_trailers_and_interleaved_content_digest) {
     http3_peers peers;
     constexpr std::array te{ruvia::http_header_view{"TE", "trailers"}};

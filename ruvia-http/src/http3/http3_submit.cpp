@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <span>
@@ -156,18 +157,40 @@ bool http3_connection::impl::data_length_fits(std::optional<std::uint64_t> lengt
     // RFC 9000 §19.8 limits the whole stream. Even a fully indexed section
     // needs a HEADERS type and length, two QPACK prefix bytes and a byte
     // per field (RFC 9114 §7.1, RFC 9204 §4.5).
-    const auto available = quic_varint_max - 4 - field_count;
+    const auto minimum_section = 2 + field_count;
+    const auto available = quic_varint_max - 1 - quic_varint_size(minimum_section) - minimum_section;
     if (!length || *length <= available / 3) {
         return true;  // Even one DATA frame per byte fits this lower bound.
     }
-    // A frame cannot span acknowledgements: its payload must already be
-    // queued when nghttp3 writes its length. Each frame costs at least two
-    // bytes; even a single frame at this scale needs a 1 + 8 byte header.
     if (*length > available - 9) {
         return false;
     }
-    const auto frames = 1 + (*length - 1) / local_settings_.max_stream_output_bytes_;
-    return frames <= (available - *length) / 2;
+    // A DATA payload must already be queued when nghttp3 writes its length.
+    // No mix of frames can beat the best payload/header ratio across QUIC
+    // varint widths (RFC 9000 §16). At a 64-byte queue limit, for example,
+    // 63-byte frames are more efficient than full ones.
+    const auto budget = available - *length;
+    const auto limit = (std::min<std::uint64_t>)(*length, local_settings_.max_stream_output_bytes_);
+    for (const auto width : {1U, 2U, 4U, 8U}) {
+        const auto payload = (std::min)(limit, (std::uint64_t{1} << (8 * width - 2)) - 1);
+        const auto header = 1 + width;
+        // Compare length / payload <= budget / header without multiplying
+        // two potentially 62-bit operands.
+        const auto frames = *length / payload;
+        if (frames < budget / header) {
+            return true;
+        }
+        if (frames == budget / header) {
+            const auto spare = budget % header;
+            if (*length % payload <= payload / header * spare + (payload % header) * spare / header) {
+                return true;
+            }
+        }
+        if (payload == limit) {
+            break;
+        }
+    }
+    return false;
 }
 
 std::uint64_t http3_connection::impl::outbound_field_limit() const noexcept {
