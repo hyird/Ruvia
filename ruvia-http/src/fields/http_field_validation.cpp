@@ -683,10 +683,39 @@ enum class cache_argument { flag,
     }) == http_field_list_parse_status::ok;
 }
 
-// Host is a once-only field (RFC 9112 section 3.2) without a cached singleton
-// bit; use the same slot mapping as cached singleton fields.
-[[nodiscard]] constexpr std::uint64_t once_only_bit(http_field_kind kind) noexcept {
-    return kind == http_field_kind::host ? http_field_kind_known_bit(kind) : singleton_request_header_bit(kind);
+[[nodiscard]] constexpr std::uint64_t once_only_bit(http_field_kind kind, http_field_list_role role) noexcept {
+    switch (kind) {
+        case http_field_kind::access_control_request_method:
+        case http_field_kind::authorization:
+        case http_field_kind::proxy_authorization:
+        case http_field_kind::content_type:
+        case http_field_kind::host:
+        case http_field_kind::if_range:
+        case http_field_kind::origin:
+        case http_field_kind::range:
+        case http_field_kind::sec_websocket_key:
+        case http_field_kind::sec_websocket_version:
+            return http_field_kind_known_bit(kind);
+        // Recipients leave repeated metadata to its consumer. Repeated date
+        // conditions are ignored and repeated Capsule-Protocol means absence.
+        case http_field_kind::alt_used:
+        case http_field_kind::capsule_protocol:
+        case http_field_kind::content_location:
+        case http_field_kind::content_range:
+        case http_field_kind::date:
+        case http_field_kind::early_data:
+        case http_field_kind::etag:
+        case http_field_kind::from:
+        case http_field_kind::if_modified_since:
+        case http_field_kind::if_unmodified_since:
+        case http_field_kind::last_modified:
+        case http_field_kind::max_forwards:
+        case http_field_kind::referer:
+        case http_field_kind::user_agent:
+            return role == http_field_list_role::recipient ? 0 : http_field_kind_known_bit(kind);
+        default:
+            return 0;
+    }
 }
 
 [[nodiscard]] bool http_expectation_item(std::string_view item, bool continued) noexcept {
@@ -956,37 +985,11 @@ request_field_status request_field_state::validate_known(http_field_kind kind, s
         seen_ |= bit;
         return request_field_status::ok;
     }
-    // Invalid date conditions, including repeated field lines, are ignored
-    // rather than rejecting the request (RFC 9110 sections 13.1.3 and 13.1.4).
-    // Received metadata is interpreted by its consumer. Repeated
-    // Capsule-Protocol is equivalent to absence (RFC 9297 §3.4).
-    if (role_ == http_field_list_role::recipient) {
-        switch (kind) {
-            case http_field_kind::alt_used:
-            case http_field_kind::early_data:
-            case http_field_kind::if_modified_since:
-            case http_field_kind::if_unmodified_since:
-            case http_field_kind::date:
-            case http_field_kind::etag:
-            case http_field_kind::from:
-            case http_field_kind::last_modified:
-            case http_field_kind::user_agent:
-            case http_field_kind::max_forwards:
-            case http_field_kind::referer:
-            case http_field_kind::content_location:
-            case http_field_kind::content_range:
-            case http_field_kind::capsule_protocol:
-                return request_field_status::ok;
-            default:
-                break;
-        }
+    const auto bit = once_only_bit(kind, role_);
+    if ((seen_ & bit) != 0) {
+        return request_field_status::invalid;
     }
-    if (const auto bit = once_only_bit(kind); bit != 0) {
-        if ((seen_ & bit) != 0) {
-            return request_field_status::invalid;
-        }
-        seen_ |= bit;
-    }
+    seen_ |= bit;
     return request_field_status::ok;
 }
 
