@@ -583,6 +583,31 @@ TEST(Ruvia, attached_worker_allows_nested_stop_registration_during_growth) {
     EXPECT_FALSE(outer.registered() || nested.registered());
 }
 
+TEST(RuviaDeathTest, attached_worker_allows_nested_stop_registration_during_listener_retirement) {
+    const auto verify = [] {
+        ruvia::test::arm_death_watchdog();
+        ruvia::test::handoff_worker owner;
+        ruvia::worker_stop_registration nested;
+        int calls = 0;
+        const auto cleanup = [&calls]() -> ruvia::task<void> {
+            ++calls;
+            co_return;
+        };
+        owner.worker_.on_stop(cleanup).reset();
+        const auto register_nested = [&owner, &nested, &cleanup] {
+            nested = owner.worker_.on_stop(cleanup);
+        };
+        before_deallocation = register_nested;
+        auto outer = owner.worker_.on_stop(cleanup);
+        before_deallocation = nullptr;
+        EXPECT_TRUE(outer.registered() && nested.registered());
+        owner.stop_and_run();
+        EXPECT_EQ(calls, 2);
+        std::_Exit(::testing::Test::HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS);
+    };
+    ASSERT_EXIT(verify(), ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+}
+
 TEST(RuviaDeathTest, foreign_wakeup_rejects_worker_join_during_publication) {
     const auto verify = [] {
         ruvia::test::arm_death_watchdog();
@@ -894,6 +919,35 @@ TEST(Ruvia, timer_native_rearm_honors_earlier_nested_deadline) {
         EXPECT_TRUE(timer.registered() && peer.registered());
     }
     owner.stop_and_run();
+}
+
+TEST(Ruvia, timer_growth_preserves_deadlines_added_during_storage_release) {
+    using namespace ruvia::test::scoped_spawn_allocation_tests;
+    ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {
+        std::array<ruvia::worker_timer_registration, 64> timers, peers;
+        const auto quiet = [](ruvia::worker_timer_status) noexcept {
+            ADD_FAILURE() << "quietly cancelled timer fired";
+        };
+        ASSERT_TRUE(timers.front().schedule(worker, pending_deadline, quiet));
+        const auto fill = [&worker, &peers, &quiet] {
+            for (auto& peer : peers) {
+                ASSERT_TRUE(peer.schedule(worker, pending_deadline, quiet));
+            }
+        };
+        // Keep the native deadline unchanged while a nested burst consumes
+        // newly available storage before the interrupted schedule returns.
+        before_deallocation = fill;
+        for (std::size_t i = 1; i < timers.size(); ++i) {
+            EXPECT_TRUE(timers[i].schedule(worker, pending_deadline, quiet));
+        }
+        before_deallocation = nullptr;
+        for (const auto& timer : timers) {
+            EXPECT_TRUE(timer.registered());
+        }
+        for (const auto& peer : peers) {
+            EXPECT_TRUE(peer.registered());
+        }
+    }, 128);
 }
 
 TEST(Ruvia, timer_growth_allows_reentrant_peer_cancellation) {

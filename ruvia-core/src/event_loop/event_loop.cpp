@@ -191,13 +191,16 @@ void worker_loop_gate::track_stop_listener(const std::shared_ptr<worker_stop_lis
     // storage unlocked and only install it if the registry still needs it.
     auto& listeners = attached->stop_listeners_;
     decltype(attached->stop_listeners_) grown;
+    std::weak_ptr<worker_stop_listener> incoming(listener);
     std::unique_lock lock(attached->stop_listeners_mutex_);
     while (listeners.size() == listeners.capacity()) {
-        std::erase_if(listeners, [](const auto& entry) noexcept {
-            return entry.expired();
-        });
-        if (listeners.size() < listeners.capacity()) {
-            break;
+        // Dropping the last weak reference can also reenter on_stop() via
+        // deallocation. Reuse its slot and retire it after unlocking.
+        for (auto& entry : listeners) {
+            if (entry.expired()) {
+                entry.swap(incoming);
+                return;
+            }
         }
         if (grown.capacity() > listeners.size()) {
             for (auto& entry : listeners) {
@@ -211,7 +214,7 @@ void worker_loop_gate::track_stop_listener(const std::shared_ptr<worker_stop_lis
         grown.reserve(capacity);
         lock.lock();
     }
-    listeners.emplace_back(listener);
+    listeners.push_back(std::move(incoming));
 }
 
 void worker_loop_gate::cancel_unstarted_stop_listeners(attached_context& attached) noexcept {

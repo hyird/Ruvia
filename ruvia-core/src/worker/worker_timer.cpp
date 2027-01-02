@@ -286,7 +286,9 @@ bool worker_timer_queue::schedule(worker_dispatcher& dispatcher, worker_timer_re
         return false;
     }
 
-    if (slots_in_use_ == slot_capacity()) {
+    // Releasing the old block directory can schedule peers that consume
+    // every new slot before grow_slots() returns.
+    while (slots_in_use_ == slot_capacity()) {
         grow_slots();
         if (guard.withdrawn() || admission_stopped(kind)) {
             return false;
