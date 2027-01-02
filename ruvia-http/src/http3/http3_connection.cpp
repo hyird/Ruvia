@@ -372,7 +372,7 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
             }
             const bool track_bidi = impl_->role_ == http_connection_role::server || existing != nullptr;
             const bool read_aborted = existing != nullptr && existing->message_.read_aborted();
-            inspector_error = impl_->raw_header_inspector_.inspect_stream(*native_id, bytes, track_bidi, read_aborted, input);
+            inspector_error = impl_->raw_header_inspector_.inspect_stream(*native_id, bytes, existing ? &existing->message_ : nullptr, input);
             // A complete HEADERS type identifies a response even if its length
             // is split across reads, before nghttp3 can begin the section.
             // Keep that evidence across reset and retirement (RFC 9114 §§4.1.1, 5.2).
@@ -402,11 +402,6 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
             if (input.resume_) {
                 chunk = {&*input.resume_, 1};
             } else if (input.deferred_bytes_ != 0) {
-                // On an established tunnel PUSH_PROMISE itself is forbidden,
-                // regardless of the ID (RFC 9114 §4.4).
-                if (existing && existing->message_.tunnel_established()) {
-                    return impl_->fail(http3_error_code::frame_unexpected);
-                }
                 chunk = chunk.first(chunk.size() - input.deferred_bytes_);
                 credit += input.deferred_bytes_;
             }

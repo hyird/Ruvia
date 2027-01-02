@@ -273,12 +273,6 @@ int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t str
                 self.reject_received_message(*stream);
                 return;
             }
-            // The promise header can arrive with the response or while its
-            // status is still blocked on QPACK. The tunnel starts at the 2xx.
-            if (raw.deferred_promise_ && stream->message_.tunnel_established()) {
-                (void)self.fail(http3_error_code::frame_unexpected);
-                return;
-            }
             if (result == detail::binary_response_result::cancel_request) {
                 ++self.received_stream_progress_;
                 self.reject_received_message(*stream, http3_error_code::request_cancelled, fin != 0);

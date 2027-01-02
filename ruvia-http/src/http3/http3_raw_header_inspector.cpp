@@ -16,8 +16,10 @@
 
 #include "fields/http_advertisement_payload.h"
 #include "fields/http_field_kind.h"
+#include "multiplexed/http_binary_stream.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http_field_syntax.h"
+#include "ruvia/http_status.h"
 
 namespace ruvia::detail {
 
@@ -155,8 +157,13 @@ void http3_raw_header_inspector::check_raw_qpack_field(bidi_stream_state& stream
         return;
     }
     if (stream.phase_ == section_phase::head) {
-        if (role_ == http_connection_role::client && name == ":status" && value.size() == 3 && value.front() == '1') {
-            stream.phase_ = section_phase::head_1xx;
+        if (role_ == http_connection_role::client && name == ":status") {
+            const auto status = http_received_status::try_parse(value);
+            if (status && status->status().is_informational()) {
+                stream.phase_ = section_phase::head_1xx;
+            } else if (stream.connect_ == connect_phase::awaiting_response && status && status->status().is_successful()) {
+                stream.connect_ = connect_phase::tunnel;
+            }
         } else if (role_ == http_connection_role::client && name == "content-length") {
             // nghttp3 removes this field from a 2xx CONNECT. Only its presence
             // matters for Capsule Protocol, not the value (RFC 9297 §3.2).
@@ -244,6 +251,10 @@ bool http3_raw_header_inspector::decode_qpack_span(bidi_stream_state& stream, st
                     if (stream.unresolved_response_heads_ == 0 && stream.wire_phase_ != wire_phase::heads) {
                         record_protocol_error(NGHTTP3_ERR_H3_FRAME_UNEXPECTED);
                     }
+                } else if (stream.connect_ == connect_phase::tunnel && (stream.unresolved_response_heads_ != 0 || stream.wire_phase_ == wire_phase::trailers || stream.frame_scanner_.deferred_push_length_)) {
+                    // QPACK just identified a 2xx CONNECT. Any subsequent
+                    // HEADERS or PUSH_PROMISE already on the wire is forbidden (§4.4).
+                    record_protocol_error(NGHTTP3_ERR_H3_FRAME_UNEXPECTED);
                 } else if (stream.unresolved_response_heads_ != 0) {
                     if (stream.unresolved_response_heads_ > 1 || stream.wire_phase_ != wire_phase::heads) {
                         record_protocol_error(NGHTTP3_ERR_H3_FRAME_UNEXPECTED);
@@ -636,7 +647,7 @@ int http3_raw_header_inspector::inspect_fin(std::int64_t stream_id) const noexce
     return 0;
 }
 
-int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span<const std::byte> bytes, bool track_bidi_stream, bool read_aborted, stream_input& input) {
+int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span<const std::byte> bytes, const binary_stream_state* message, stream_input& input) {
     if (bytes.empty()) {
         return protocol_error_;
     }
@@ -645,9 +656,10 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
         inspect_unidirectional(stream_id, bytes, input);
         return protocol_error_;
     }
-    if ((stream_id & 0x3) != 0 || !track_bidi_stream) {
+    if ((stream_id & 0x3) != 0 || (role_ == http_connection_role::client && !message)) {
         return protocol_error_;
     }
+    const bool read_aborted = message && message->read_aborted();
     auto* stream = bidi_streams_.find(stream_id);
     if (observers_.frame_observer_ == nullptr && (read_aborted || (stream != nullptr && stream->read_aborted_))) {
         if (stream != nullptr) {
@@ -658,6 +670,12 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
     }
     if (stream == nullptr) {
         stream = bidi_streams_.try_emplace(stream_id, stream_id, settings_.max_field_section_size_).first;
+        if (role_ == http_connection_role::client && message->is_connect()) {
+            stream->connect_ = connect_phase::awaiting_response;
+        }
+    }
+    if (message && message->tunnel_established()) {
+        stream->connect_ = connect_phase::tunnel;
     }
     if (read_aborted) {
         stream->read_aborted_ = true;
@@ -674,7 +692,11 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
         // RFC 9114 §4.1: DATA needs a final head. Only a pending QPACK
         // section can still supply one before this DATA frame.
         const bool premature_data = data && stream->wire_phase_ == wire_phase::heads && stream->unresolved_response_heads_ == 0;
-        if (premature_data || forbidden_on_request_stream(type, role_) || ((headers || data) && stream->wire_phase_ == wire_phase::trailers)) {
+        // RFC 9114 §4.4: reject the frame before decoding fields or waiting
+        // for a push ID, even when the 2xx and the next frame share a read.
+        const bool promise = type == static_cast<std::uint64_t>(http3_frame_type::push_promise);
+        const bool forbidden_on_tunnel = (headers || promise) && stream->connect_ == connect_phase::tunnel;
+        if (premature_data || forbidden_on_request_stream(type, role_) || forbidden_on_tunnel || ((headers || data) && stream->wire_phase_ == wire_phase::trailers)) {
             record_protocol_error(NGHTTP3_ERR_H3_FRAME_UNEXPECTED);
         } else if (headers && length < 2) {
             // Every section needs both Required Insert Count and Delta Base
@@ -688,7 +710,7 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
             stream->wire_phase_ = wire_phase::content;
         } else if (headers) {
             ++stream->unresolved_response_heads_;
-        } else if (type == static_cast<std::uint64_t>(http3_frame_type::push_promise)) {
+        } else if (promise) {
             if (length == 0) {
                 record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);
             } else {
@@ -765,7 +787,7 @@ http3_raw_header_inspector::section_report http3_raw_header_inspector::take_sect
     if (stream->accepted_sections_ != 0) {
         --stream->accepted_sections_;
     }
-    return {.rejected_ = rejected, .final_response_has_length_ = stream->final_response_has_length_, .deferred_promise_ = stream->frame_scanner_.deferred_push_length_.has_value(), .connect_length_ = std::move(stream->connect_length_), .trailer_budget_ = stream->trailer_budget_};
+    return {.rejected_ = rejected, .final_response_has_length_ = stream->final_response_has_length_, .connect_length_ = std::move(stream->connect_length_), .trailer_budget_ = stream->trailer_budget_};
 }
 
 }  // namespace ruvia::detail

@@ -1019,6 +1019,24 @@ TEST(Ruvia, http3_connect_fin_is_directional_and_rejection_finishes_a_stalled_wr
     }
 }
 
+TEST(Ruvia, http3_connected_stream_rejects_headers_before_charging_their_fields) {
+    const auto forbidden = wire_headers({{"x-large", std::string(256, 'x')}});
+    for (const bool client : {false, true}) {
+        http3_peers peers({.settings_ = {.max_field_section_size_ = 256}}, {.settings_ = {.max_field_section_size_ = 256}});
+        ASSERT_TRUE(peers.exchange_settings());
+        ASSERT_TRUE(peers.deliver_request_head(0, {.method_ = "CONNECT", .authority_ = "proxy.test:443"}));
+        http3_event_log log;
+        if (client) {
+            const auto wire = wire_headers({{":status", "103"}}) + wire_headers({{":status", "200"}}) + forbidden;
+            EXPECT_EQ(receive_http3_wire_response(peers, 0, wire, false, log).error_code_, ruvia::http3_error_code::frame_unexpected);
+        } else {
+            ruvia::http_response response;
+            ASSERT_TRUE(peers.server_.submit_connect_response_head(0, response));
+            EXPECT_EQ(receive_http3_wire(peers.server_, 0, forbidden, false, peers.timestamp_, log).error_code_, ruvia::http3_error_code::frame_unexpected);
+        }
+    }
+}
+
 TEST(Ruvia, http3_connected_stream_rejects_push_promise_without_waiting_for_its_id) {
     for (const bool split : {false, true}) {
         http3_peers peers;
@@ -1035,22 +1053,26 @@ TEST(Ruvia, http3_connected_stream_rejects_push_promise_without_waiting_for_its_
         EXPECT_EQ(result.status_, ruvia::http3_transport_status::protocol_error);
         EXPECT_EQ(peers.client_.connection_error(), ruvia::http3_error_code::frame_unexpected);
     }
+}
 
-    http3_peers peers;
-    ASSERT_TRUE(peers.exchange_settings());
-    ASSERT_TRUE(peers.deliver_request_head(0, {.method_ = "CONNECT", .authority_ = "proxy.test:443"}));
-    http3_event_log client;
-    // Required Insert Count 1, Base 1, static :status 200 and dynamic index 0.
-    std::string blocked;
-    append_http3_wire_frame(blocked, 1, std::string_view("\x02\0\xd9\x80", 4));
-    blocked.append("\x05\x08");
-    ASSERT_EQ(receive_http3_wire_response(peers, 0, blocked, false, client).status_, ruvia::http3_transport_status::accepted);
-    ASSERT_TRUE(client.headers_.empty());
-    std::string encoder;
-    append_qpack_integer(encoder, 4096, 5, 0x20);
-    encoder.append("\x41x\x01y");
-    const auto result = receive_http3_wire(peers.client_, 7, encoder, false, peers.timestamp_, client);
-    EXPECT_EQ(result.error_code_, ruvia::http3_error_code::frame_unexpected);
+TEST(Ruvia, http3_unblocking_connect_rejects_queued_headers_and_push_promises) {
+    for (const bool promise : {false, true}) {
+        http3_peers peers({}, {.settings_ = {.max_field_section_size_ = 256}});
+        ASSERT_TRUE(peers.exchange_settings());
+        ASSERT_TRUE(peers.deliver_request_head(0, {.method_ = "CONNECT", .authority_ = "proxy.test:443"}));
+        http3_event_log client;
+        // Required Insert Count 1, Base 1, static :status 200 and dynamic index 0.
+        std::string blocked;
+        append_http3_wire_frame(blocked, 1, std::string_view("\x02\0\xd9\x80", 4));
+        blocked += promise ? "\x05\x08" : wire_headers({{"x-large", std::string(256, 'x')}});
+        ASSERT_EQ(receive_http3_wire_response(peers, 0, blocked, false, client).status_, ruvia::http3_transport_status::accepted);
+        ASSERT_TRUE(client.headers_.empty());
+        std::string encoder;
+        append_qpack_integer(encoder, 4096, 5, 0x20);
+        encoder.append("\x41x\x01y");
+        const auto result = receive_http3_wire(peers.client_, 7, encoder, false, peers.timestamp_, client);
+        EXPECT_EQ(result.error_code_, ruvia::http3_error_code::frame_unexpected);
+    }
 }
 
 TEST(Ruvia, http3_rejected_connect_trailers_and_data_handling) {

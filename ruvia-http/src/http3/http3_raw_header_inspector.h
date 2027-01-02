@@ -23,6 +23,8 @@
 
 namespace ruvia::detail {
 
+class binary_stream_state;
+
 // The stream type and both frame header integers can each span several reads.
 class http3_varint_reader final {
 public:
@@ -157,7 +159,6 @@ public:
     struct section_report final {
         bool rejected_{false};
         bool final_response_has_length_{false};
-        bool deferred_promise_{false};
         rcbuf_owner connect_length_;
         http_field_section_budget trailer_budget_{http_trailer_section_budget()};
     };
@@ -193,7 +194,7 @@ public:
     }
 
     // Returns 0 or a negative nghttp3 error code from frame or QPACK inspection.
-    [[nodiscard]] int inspect_stream(std::int64_t stream_id, std::span<const std::byte> bytes, bool track_bidi_stream, bool read_aborted, stream_input& input);
+    [[nodiscard]] int inspect_stream(std::int64_t stream_id, std::span<const std::byte> bytes, const binary_stream_state* message, stream_input& input);
     [[nodiscard]] bool incomplete_stream_type(std::int64_t stream_id) const noexcept;
     [[nodiscard]] bool fin_before_final_headers(std::int64_t stream_id) const noexcept;
     [[nodiscard]] int inspect_fin(std::int64_t stream_id) const noexcept;
@@ -236,6 +237,12 @@ private:
         trailers,
     };
 
+    enum class connect_phase : std::uint8_t {
+        none,
+        awaiting_response,
+        tunnel,
+    };
+
     struct bidi_stream_state final {
         bidi_stream_state(std::int64_t id, std::uint64_t field_limit) noexcept :
             id_(id),
@@ -256,6 +263,7 @@ private:
         rcbuf_owner connect_length_;
         section_phase phase_{section_phase::head};
         wire_phase wire_phase_{wire_phase::heads};
+        connect_phase connect_{connect_phase::none};
         bool rejected_{false};
         bool final_response_has_length_{false};
         bool blocked_{false};

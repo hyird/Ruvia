@@ -4650,7 +4650,8 @@ nghttp3 在帧层识别的格式错误（伪首部缺失或非法、连接专属
 - 同一 SETTINGS 帧内重复已知标识符触发 `H3_SETTINGS_ERROR`，即使两次的整数编码长度不同。两端收到保留标识符 `0x00`、`0x02..0x05` 或非 `0` / `1` 的 `ENABLE_CONNECT_PROTOCOL` 也报 `H3_SETTINGS_ERROR`（[RFC 9114 §11.2.2](https://www.rfc-editor.org/rfc/rfc9114.html#section-11.2.2)、[RFC 9220 §3](https://www.rfc-editor.org/rfc/rfc9220.html#section-3)）。未知设置及 `0x1f * N + 0x21` 探测设置忽略；第二个 SETTINGS 帧触发 `H3_FRAME_UNEXPECTED`，不改变首帧已公布的限制（RFC 9114 §§7.2.4、9）。
 - 客户端收到服务端发起的双向流即报 `stream_creation_error`，即使先到达的是 `RESET_STREAM` 或 `STOP_SENDING` 而非数据（RFC 9114 §6.1、RFC 9000 §3.2）。
 - 控制流的首帧不是 `SETTINGS` 时先报 `missing_settings`。`GOAWAY`、`MAX_PUSH_ID`、`CANCEL_PUSH` 的载荷必须恰为一个完整变长整数。若 ID 首字节指示的编码宽度与载荷长度不符，立即报 `frame_error`；校验完整载荷后才执行操作。`MAX_PUSH_ID` 可重复相同值，减小则报 `id_error`（RFC 9114 §§6.2.1、7.1、7.2）。
-- 推送流、`PUSH_PROMISE`、`CANCEL_PUSH` 或推送型 `PRIORITY_UPDATE` 引用未获准的推送 ID 时触发 `id_error`。允许推送的位置上，`PUSH_PROMISE` 的推送 ID 可跨多次输入；收齐变长整数才检查 ID，超出帧载荷或在整数中途收到 FIN 则报 `frame_error`。已建立的 CONNECT 隧道禁止该帧，识别帧头即报连接错误 `H3_FRAME_UNEXPECTED`，不等推送 ID；若此前的响应头等待 QPACK 解阻，则在确认隧道已建立后判定（RFC 9114 §§4.4、4.6、6.2.2、7.1、7.2.5，RFC 9204 §2.2.1）。
+- 推送流、`PUSH_PROMISE`、`CANCEL_PUSH` 或推送型 `PRIORITY_UPDATE` 引用未获准的推送 ID 时触发 `id_error`。允许推送的位置上，`PUSH_PROMISE` 的推送 ID 可跨多次输入；收齐变长整数才检查 ID，超出帧载荷或在整数中途收到 FIN 则报 `frame_error`（RFC 9114 §§4.6、6.2.2、7.1、7.2.5）。
+- CONNECT 隧道建立后，收到 `HEADERS` 或 `PUSH_PROMISE` 即报连接错误 `H3_FRAME_UNEXPECTED`，不先检查字段预算或等待推送 ID。若此前的响应头等待 QPACK 解阻，则在确认隧道已建立后判定。单向半关闭不改变此规则（[RFC 9114 §4.4](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.4)、RFC 9204 §2.2.1）。
 - 请求型 `PRIORITY_UPDATE` 必须指向累计额度内的客户端双向请求流，否则报 `id_error`，即使优先级字段过长而被忽略。流方向非法为 `stream_creation_error`，帧方向或位置非法为 `frame_unexpected`；两种 `PRIORITY_UPDATE` 均只允许出现在客户端控制流上（RFC 9218 §7.2）。导致连接错误的更新之后，同批输入中的 `GOAWAY` 不再生效。
 
 输出与流控反馈（供 QUIC 传输驱动调用）：单向流只有发起方能发送、对端能接收。向不存在的半边报告读写终止或流控反馈返回 `invalid_state`，不发布流事件。
