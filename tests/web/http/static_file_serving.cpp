@@ -403,11 +403,14 @@ TEST(Ruvia, file_digests_follow_the_selected_representation_and_actual_content) 
     write_file(sidecar, *coded_bytes);
     fs::last_write_time(sidecar, fs::last_write_time(path) + std::chrono::hours(1));
     const ruvia::static_root_snapshot root(dir.path(), {.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}});
-    constexpr std::array fields{ruvia::http_header_view{"Content-Digest", "custom=:YWJj:"}, ruvia::http_header_view{"cONTENT-md5", "YWJj"}, ruvia::http_header_view{"Repr-Digest", "custom=:YWJj:"}, ruvia::http_header_view{"Digest", "SHA-256=YWJj"}, ruvia::http_header_view{"X-Trace", "kept"}};
+    constexpr std::array fields{ruvia::http_header_view{"Content-Digest", "custom=:YWJj:"}, ruvia::http_header_view{"cONTENT-md5", "YWJj"}, ruvia::http_header_view{"Repr-Digest", "custom=:YWJj:"}, ruvia::http_header_view{"Digest", "SHA-256=YWJj"}, ruvia::http_header_view{"X-Trace", "kept"}, ruvia::http_header_view{"content-length", "10"}};
     const ruvia::response_options head{.headers_ = fields};
     const auto check = [](const ruvia::http_response& response, ruvia::http_status_code status, bool content, bool representation) {
         EXPECT_EQ(response.status(), status);
         EXPECT_EQ(response.header("X-Trace"), "kept");
+        if (!content && status != ruvia::http_status::ok) {
+            EXPECT_FALSE(response.header("Content-Length"));
+        }
         EXPECT_EQ(response.header("Content-Digest").has_value(), content);
         EXPECT_EQ(response.header("Content-MD5").has_value(), content);
         EXPECT_EQ(response.header("Repr-Digest").has_value(), representation);
@@ -429,14 +432,16 @@ TEST(Ruvia, file_digests_follow_the_selected_representation_and_actual_content) 
     }
     const auto coded = serve_static(root, {.relative_path_ = "item.txt", .negotiate_precompressed_ = true}, make_req("GET", "/", {{"Accept-Encoding", "gzip, identity;q=0"}}), head);
     ASSERT_EQ(coded.header("Content-Encoding"), "gzip");
+    EXPECT_FALSE(coded.header("Content-Length"));
     check(coded, ruvia::http_status::ok, false, false);
 
     // The 416 error body is empty, not a gzip stream of the selected file.
-    constexpr std::array file_fields{ruvia::http_header_view{"Content-Encoding", "gzip"}, ruvia::http_header_view{"Content-Type", "text/plain"}, ruvia::http_header_view{"Content-Language", "en"}};
+    constexpr std::array file_fields{ruvia::http_header_view{"Content-Encoding", "gzip"}, ruvia::http_header_view{"Content-Type", "text/plain"}, ruvia::http_header_view{"Content-Language", "en"}, ruvia::http_header_view{"Content-Location", "/item.txt.gz"}, ruvia::http_header_view{"Content-Disposition", "attachment"}};
     const auto unsatisfied = serve_direct({.path_ = sidecar}, make_req("GET", "/", {{"Accept-Encoding", "gzip"}, {"Range", "bytes=999-"}}), {.headers_ = file_fields});
     ASSERT_EQ(unsatisfied.status(), ruvia::http_status::range_not_satisfiable);
     EXPECT_EQ(unsatisfied.header("Content-Range"), "bytes */" + std::to_string(coded_bytes->size()));
     EXPECT_FALSE(unsatisfied.header("Content-Encoding") || unsatisfied.header("Content-Type") || unsatisfied.header("Content-Language"));
+    EXPECT_FALSE(unsatisfied.header("Content-Location") || unsatisfied.header("Content-Disposition"));
 }
 
 TEST(Ruvia, static_file_preconditions_use_the_selected_coded_bytes) {

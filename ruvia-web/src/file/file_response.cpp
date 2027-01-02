@@ -21,6 +21,7 @@
 #include "file/response_file.h"
 #include "file/static_root_index.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
 #include "ruvia/crypto.h"
 #include "ruvia/detail/http_digest_fields.h"
@@ -485,12 +486,45 @@ void apply_file_response_state(http_response&& head, const file_response_source&
     };
     body.set_multipart_body(response, source_value.size_, input);
 
-    // The outer representation is the multipart body, which is not
-    // content-coded; coded representations never reach this path.
-    response.remove_header("Content-Range");
-    response.remove_header("Content-Encoding");
-    response.remove_header("Content-Length");
     return response;
+}
+
+// Filter the original file's metadata before applying caller fields. Length
+// follows the message bytes (except HEAD); representation digests survive
+// slicing, but not substitution of a different representation.
+void filter_file_headers(http_response& head, const file_response_source& source, const file_response_plan& planned) {
+    const auto& plan = planned.representation();
+    const bool unsatisfied = plan.range_unsatisfiable();
+    const bool if_range = plan.authorized_by_if_range();
+    const bool multipart = plan.multipart_ranges() != nullptr;
+    const auto* range = plan.partial();
+    const bool replaced = unsatisfied || source.content_coding_ != http_content_coding::identity;
+    const bool resized = replaced || multipart || (range && range->length_ != source.size_);
+    const bool omit_content_digest = resized || planned.delivery() == file_delivery::head;
+    if (!omit_content_digest && !if_range) {
+        return;
+    }
+    editable_http_headers(head).remove_if([=](std::string_view name) noexcept {
+        const auto is = [name](std::string_view field) noexcept {
+            return http_ascii_equals_ignore_case(name, field);
+        };
+        if (resized && is("Content-Length")) {
+            return true;
+        }
+        if ((unsatisfied || if_range) && (is("Content-Language") || (!multipart && is("Content-Type")))) {
+            return true;
+        }
+        // A 416 describes an empty error, not a download of the file (§8.7).
+        // A 206 must keep Content-Location even after If-Range (§15.3.7).
+        if (unsatisfied && (is("Content-Location") || is("Content-Disposition"))) {
+            return true;
+        }
+        if (((unsatisfied || multipart) && is("Content-Encoding")) || (multipart && is("Content-Range")) || (if_range && is("Last-Modified"))) {
+            return true;
+        }
+        const auto scope = detail::http_digest_field(name);
+        return (omit_content_digest && scope == detail::http_digest_scope::content) || (replaced && scope == detail::http_digest_scope::representation);
+    });
 }
 
 // Builds the response `planned` selected. An indexed file behind a response
@@ -505,26 +539,8 @@ void apply_file_response_state(http_response&& head, const file_response_source&
         sanitize_http_304_response_headers(head);
         return make_not_modified_response(std::move(head), source_value, validators, plan.status());
     }
-    // Caller digests describe the full file. HEAD and byte ranges retain
-    // the selected representation, unlike a negotiated sidecar or a 416.
     if (!head.headers().empty()) {
-        // Apply the same metadata policy to caller fields as to generated
-        // fields. Multipart still needs the supplied type for each part.
-        if (plan.range_unsatisfiable() || plan.authorized_by_if_range()) {
-            if (!plan.multipart_ranges()) {
-                head.remove_header("Content-Type");
-            }
-            head.remove_header("Content-Language");
-            head.remove_header(plan.range_unsatisfiable() ? "Content-Encoding" : "Last-Modified");
-        }
-        const bool replace_representation = source_value.content_coding_ != http_content_coding::identity || plan.range_unsatisfiable();
-        const auto* range = plan.partial();
-        if (replace_representation || planned.delivery() == file_delivery::head || plan.multipart_ranges() || (range && range->length_ != source_value.size_)) {
-            editable_http_headers(head).remove_if([replace_representation](std::string_view name) noexcept {
-                const auto scope = detail::http_digest_field(name);
-                return scope == detail::http_digest_scope::content || (replace_representation && scope == detail::http_digest_scope::representation);
-            });
-        }
+        filter_file_headers(head, source_value, planned);
     }
     if (plan.range_unsatisfiable()) {
         http_response response;
@@ -551,10 +567,7 @@ void apply_file_response_state(http_response&& head, const file_response_source&
     return {.status_ = ruvia::http_status::not_found, .code_ = "not_found", .message_ = "file not found"};
 }
 
-// context::file once its inputs are owned: `native_path` in the process
-// resource, since it travels to the pool thread, and `content_type` in the
-// request pool. An empty `content_type` selects the type guessed from the
-// path. `head` carries the caller's response_options.
+// The cold task owns the path and any explicit content type.
 [[nodiscard]] task<http_response> serve_file(detail::response_builder builder, http_native_path_string native_path, std::string content_type, http_response head) {
     auto& context_value = builder.context_;
     const auto content_type_value = content_type.empty() ? detail::guess_static_file_content_type_from_path_view(http_native_path_view(native_path)) : std::string_view(content_type);

@@ -1202,7 +1202,8 @@ ruvia::task<void> bundle(ruvia::stream_context& stream, ruvia::shared_bytes titl
 - **静态文件变体**：自动选中预压缩表示后，`static_file()` 用变体自己的 `ETag` 处理条件请求和续传，不沿用原文件的强标签；关闭自动验证器时不生成替代标签。显式弱标签可跨表示保留，但不能授权 `If-Range`（RFC 9110 §§8.8.3.3、13.1.5）。若 `head.headers_` 已指定 `Content-Encoding`，它描述原文件本身，不再选择额外的压缩变体。启用协商时，客户端不接受该编码则返回 `406`。
 - **文件范围**：显式 `Content-Encoding` 和自动选择的预压缩表示共用分段规则。自动生成的单段 `206` 与 `416` 的 `Content-Range` 以选定表示为准，不由 `head.headers_` 覆盖；未编码的多范围响应仅在各段携带 `Content-Range`。已编码表示的多范围返回完整表示。
   - `If-Range` 命中后的 `206` 省略 `Last-Modified` 和 `Content-Language`；单段省略 `Content-Type`，保留实际编码；多段仍有外层 `multipart/byteranges` 和各段的媒体类型。`ETag`、`Content-Location` 等必需字段不受影响（RFC 9110 §15.3.7）。
-  - 空正文 `416` 不沿用文件的 `Content-Type`、`Content-Encoding` 或 `Content-Language`，`Content-Range` 仍使用所选表示的总长度。
+  - 截取部分字节、生成多段响应、自动选择预压缩变体或返回 `416` 时，不沿用原文件的 `Content-Length`，由发送端按实际正文定长。
+  - 空正文 `416` 不沿用文件的 `Content-Type`、`Content-Encoding`、`Content-Language`、`Content-Location` 或 `Content-Disposition`，`Content-Range` 仍使用所选表示的总长度。
 - **文件摘要**：`head.headers_` 的摘要描述原文件。发送完整文件（含覆盖全部字节的单段范围）时保留；HEAD、截取部分字节或生成多段响应时移除 `Content-Digest` 和 `Content-MD5`，保留选定表示的 `Repr-Digest` 和 `Digest`（RFC 9530 §§2–3）。自动选择预压缩变体、生成 `304` 或 `416` 时不沿用这四个摘要。
 
 #### 正文状态与传输控制
