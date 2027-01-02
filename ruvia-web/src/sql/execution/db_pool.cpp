@@ -388,7 +388,17 @@ db_pool<driver_type>::db_pool(asio::io_context& io_context, worker_ref worker_va
 
 template <typename driver_type>
 db_pool<driver_type>::~db_pool() {
-    close_now();
+    if (!leases_.closing()) {
+        close_now();
+        return;
+    }
+    // An unleased listener can retire after close_now() cancelled its
+    // socket wait. No lease destructor will finish that deferred close.
+    for (std::size_t index = 0; index < slots_.size(); ++index) {
+        if (slots_[index].close_requested_) {
+            close_slot(index);
+        }
+    }
 }
 
 template <typename driver_type>
@@ -446,13 +456,14 @@ void db_pool<driver_type>::disconnect_all() noexcept {
 
 template <typename driver_type>
 void db_pool<driver_type>::close_now() noexcept {
-    (void)leases_.close();
+    if (!leases_.close()) {
+        return;
+    }
     (void)shutdown_stop_.request_stop();
     maintenance_scope_.request_stop();
     for (std::size_t index = 0; index < slots_.size(); ++index) {
         close_slot(index);
     }
-    wake_tls_waiters();
 }
 
 template <typename driver_type>

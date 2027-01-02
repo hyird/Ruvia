@@ -466,9 +466,11 @@ TEST(NewSqlCapabilities, PgListenerTlsPreparationHonorsCancellationAndDeadline) 
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
             worker_timer_registration timer;
             if (!cancel) {
-                EXPECT_TRUE(timer.schedule(worker, deadline, [&release](worker_timer_status) noexcept {
+                if (!timer.schedule(worker, deadline, [&release](worker_timer_status) noexcept {
                     release.set_value();
-                }));
+                })) {
+                    throw std::logic_error("worker stopped before scheduling TLS preparation gate release");
+                }
             }
             task_group group(worker);
             operation_options options{.stop_token_ = group.token()};

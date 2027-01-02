@@ -361,11 +361,12 @@ TEST(Ruvia, db_pool_config_startup_sizing_partial_failure_and_cancellation) {
             std::promise<void> rel, ent;
             auto rf = rel.get_future().share();
             auto ef = ent.get_future();
-            (void)lookups.post([&ent, rf] {
+            ASSERT_EQ(lookups.post([&ent, rf] {
                 ent.set_value();
                 rf.wait();
-            });
-            ef.wait();
+            }),
+                post_status::accepted);
+            ef.get();
             worker_pool loops({.worker_count_ = 1, .blocking_pool_ = &lookups});
             db_client client(loops.worker(0), {.driver_ = driver, .host_ = "localhost", .port_ = 9, .tls_ = {.mode_ = client_tls_mode::disabled}});
             stop_source stop;
@@ -377,7 +378,12 @@ TEST(Ruvia, db_pool_config_startup_sizing_partial_failure_and_cancellation) {
             if (cancel) {
                 stop.request_stop();
             }
-            fut.wait();
+            // A cancellation must not wait for the queued lookup to run.
+            const bool retired_while_queued = fut.wait_for(5s);
+            if (!retired_while_queued) {
+                rel.set_value();
+                ADD_FAILURE() << "connect did not retire while DNS was queued";
+            }
             std::optional<std::error_code> code;
             try {
                 std::move(fut).take_value();
@@ -386,7 +392,9 @@ TEST(Ruvia, db_pool_config_startup_sizing_partial_failure_and_cancellation) {
             }
             loops.worker(0).submit(client.shutdown()).take_value().take_value();
             loops.join();
-            rel.set_value();
+            if (retired_while_queued) {
+                rel.set_value();
+            }
             lookups.join();
             EXPECT_TRUE(code == (cancel ? backend_error_code::cancelled : backend_error_code::timeout));
         }
@@ -407,7 +415,11 @@ TEST(Ruvia, db_pool_config_startup_sizing_partial_failure_and_cancellation) {
             held.value();
         }(loop, ent, rel))
                         .take_value();
-        ASSERT_TRUE(ent.try_acquire_for(5s));
+        if (!ent.try_acquire_for(5s)) {
+            rel.release();
+            std::move(hold).take_value();
+            FAIL() << "blocking thread did not enter the TLS preparation gate";
+        }
         db_client client(loop, {.driver_ = database_drivers.front(), .host_ = "127.0.0.1", .port_ = 1, .tls_ = {.options_ = {.trust_ = ruvia::tls_ca_file{.path_ = "absent-tls.pem"}}}, .pool_size_per_worker_ = 2, .connect_timeout_ = std::nullopt});
         stop_source stop;
         auto conn = loop.submit([](db_client& c, stop_token tok) -> task<void> {

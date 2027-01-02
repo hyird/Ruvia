@@ -369,7 +369,6 @@ struct test_app::impl_type final {
         auto& parsed_value = *parsed;
 
         const auto& routes_value = table_;
-        const auto resolution = routes_value.resolve(parsed_value);
         detail::http_response_tail tail(parsed_value, request_start);
         // A test request has no transport connection, hence connection id zero.
         auto connection_services = capabilities_->make_connection_context_services(stop_token_).with_plain_transport(0, request.remote_address_, request.remote_port_ ? request.remote_port_->value() : std::uint16_t{0}, request.scheme_);
@@ -392,6 +391,7 @@ struct test_app::impl_type final {
             const auto expectation = expectations.server_plan(http_request_content_indication::no_content, http_unsupported_expectation_policy::reject);
             // These borrowed arguments must remain in the coroutine frame across
             // suspension. MSVC cannot tail-transfer this call with braced temporaries.
+            const auto resolution = routes_value.resolve(parsed_value);
             const detail::http_request_admission_input input{
                 .resolution_ = resolution,
                 .expectation_ = &expectation,

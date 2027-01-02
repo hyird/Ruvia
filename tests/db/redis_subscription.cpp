@@ -377,8 +377,9 @@ TEST(Ruvia, redis_subscription_cancellation_abort_and_shutdown_lifecycle) {
         ruvia::redis_client client(pool.worker(0), peer.config());
         ruvia::stop_source stop;
         std::promise<void> ready;
+        auto started = ready.get_future();
         pool.start();
-        auto op = pool.worker(0).submit([](ruvia::redis_client& c, bool cs, ruvia::stop_token tok, std::promise<void>& r) -> ruvia::task<void> {
+        auto op = pool.worker(0).submit([](ruvia::redis_client& c, bool cs, ruvia::stop_token tok, std::promise<void> r) -> ruvia::task<void> {
             co_await c.connect();
             auto sub = (cs ? c.executor() : c.executor().with_options({.stop_token_ = std::move(tok)})).subscription();
             co_await sub.subscribe("silent");
@@ -389,9 +390,9 @@ TEST(Ruvia, redis_subscription_cancellation_abort_and_shutdown_lifecycle) {
                 co_await expect_redis_error(sub.subscribe("silent"), ruvia::backend_error_code::cancelled);
             }
             co_await c.shutdown();
-        }(client, client_stop, stop.token(), ready))
+        }(client, client_stop, stop.token(), std::move(ready)))
                       .take_value();
-        ready.get_future().get();
+        started.wait();
         client_stop ? (void)client.request_stop() : (void)stop.request_stop();
         std::move(op).take_value();
         pool.request_stop();

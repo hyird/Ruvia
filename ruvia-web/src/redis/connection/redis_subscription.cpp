@@ -245,6 +245,11 @@ task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(oper
                 throw;
             }
         }
+        // Even after a reply arrived, joining a PING can suspend this read
+        // long enough for the owner to end the subscription.
+        if (closed_reason_ == client_abort_reason::closing || closed_reason_ == client_abort_reason::cancelled) {
+            co_return std::nullopt;
+        }
     }
     // A rejected command (for example a denied channel) leaves the stream in
     // step: nothing was subscribed, and later pushes still parse.
@@ -362,8 +367,8 @@ task<void> redis_subscription_connection::write_ping(operation_deadline timeout)
         // the pending read reports it. A stalled write is the probe timing out.
         if (error.code() == backend_error_code::timeout) {
             abort(client_abort_reason::timeout);
-        } else {
-            fail();
+        } else if (!closed_) {
+            fail_idle_probe();
         }
     } catch (...) {
         fail_idle_probe();
@@ -394,7 +399,9 @@ redis_subscription_set::connection_owner_type redis_subscription_set::open(opera
 }
 
 void redis_subscription_set::close_now() noexcept {
-    closing_ = true;
+    if (std::exchange(closing_, true)) {
+        return;
+    }
     for (auto* connection = head_; connection != nullptr; connection = connection->next_) {
         connection->scope_.seal();
         connection->abort(client_abort_reason::closing);
