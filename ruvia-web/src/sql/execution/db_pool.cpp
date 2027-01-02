@@ -1016,9 +1016,10 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
     } catch (...) {
         failure = std::current_exception();
     }
-    // AND CHAIN leaves an open transaction, but none of the previous
-    // transaction's savepoints survive into that new transaction.
-    transaction.ended_transaction_ = commit == db_statement_commit::confirmed || commit == db_statement_commit::rolled_back;
+    // An open transaction can be a new one after AND CHAIN, even when
+    // MariaDB hid the boundary inside a routine or executable comment.
+    transaction.ended_transaction_ = commit == db_statement_commit::confirmed || commit == db_statement_commit::rolled_back ||
+        (driver_type::driver == db_driver::mariadb && commit == db_statement_commit::possible);
     // A local result-shape error or a lost reply does not undo DDL. Recheck
     // cached statement metadata before this or another slot uses it again.
     if (is_ddl_sql(sql, driver_type::driver)) {

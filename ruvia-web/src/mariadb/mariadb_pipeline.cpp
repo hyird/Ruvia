@@ -487,7 +487,8 @@ task<std::vector<db_pipeline_result>> mariadb_driver::execute_pipeline(pool_type
             batch.committed_prefix_ = pos + 1;
         }
         pending_begin = pos + 1;
-        batch.ended_transaction_ |= progress != db_statement_commit::possible;
+        // Even a possible boundary makes earlier savepoints unsafe to use.
+        batch.ended_transaction_ = true;
     };
 
     auto can_batch_com_query = [&](std::size_t cmd_index) {
@@ -526,7 +527,9 @@ task<std::vector<db_pipeline_result>> mariadb_driver::execute_pipeline(pool_type
                 // A prepared command can complete before result delivery fails.
                 if (progress == db_statement_commit::none) {
                     batch.possibly_applied_ = i;
-                } else if (progress == db_statement_commit::confirmed || progress == db_statement_commit::rolled_back) {
+                } else if (progress == db_statement_commit::possible) {
+                    batch.ended_transaction_ = true;
+                } else {
                     record_boundary(i, progress, true);
                 }
                 throw;
@@ -563,6 +566,8 @@ task<std::vector<db_pipeline_result>> mariadb_driver::execute_pipeline(pool_type
             // COM_QUERYs commit independently. A later ERR does not undo an
             // earlier write or prevent a following command already on the wire.
             batch.possibly_applied_ = k + 1;
+            // An opaque command can reopen a transaction even before an ERR.
+            batch.ended_transaction_ |= classifications[k].previous_commit_ == db_statement_commit::possible;
             int status = mysql_send_query_start(&sent, &connection, cmd.statement_.sql_.data(), static_cast<unsigned long>(cmd.statement_.sql_.size()));
             while (status != 0) {
                 status = mysql_send_query_cont(&sent, &connection, co_await wait_for_mysql(pool, index, status, deadline_value));

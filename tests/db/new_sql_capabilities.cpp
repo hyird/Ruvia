@@ -828,10 +828,7 @@ TEST(NewSqlCapabilities, LiveChainedTransactionCannotRecoverAtAnEarlierSavepoint
         exercised = true;
         test::run_db_client(*config, {.queue_capacity_ = 8}, [driver](db_client& ready) -> task<void> {
             const auto db = ready.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-            for (const auto boundary : {"COMMIT AND CHAIN", "ROLLBACK WORK AND CHAIN", "SET STATEMENT max_statement_time=5 FOR COMMIT AND CHAIN"}) {
-                if (driver != db_driver::mariadb && std::string_view(boundary).starts_with("SET")) {
-                    continue;
-                }
+            const auto check_boundary = [&db](const char* boundary) -> task<void> {
                 for (const bool batch : {false, true}) {
                     for (const bool wrong_shape : {false, true}) {
                         co_await db.in_transaction([boundary, batch, wrong_shape](db_transaction& tx) -> task<void> {
@@ -854,6 +851,13 @@ TEST(NewSqlCapabilities, LiveChainedTransactionCannotRecoverAtAnEarlierSavepoint
                         });
                     }
                 }
+            };
+            co_await check_boundary("COMMIT AND CHAIN");
+            co_await check_boundary("ROLLBACK WORK AND CHAIN");
+            if (driver == db_driver::mariadb) {
+                co_await check_boundary("SET STATEMENT max_statement_time=5 FOR COMMIT AND CHAIN");
+                co_await check_boundary("/*M! COMMIT AND CHAIN */");
+                co_await check_boundary("EXECUTE IMMEDIATE 'COMMIT AND CHAIN'");
             }
             const auto rows = co_await db.query("SELECT 42");
             EXPECT_EQ(rows.front().at(0).as<std::int32_t>(), 42);

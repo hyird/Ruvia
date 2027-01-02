@@ -42,6 +42,7 @@
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_server.h"
+#include "ruvia/operation_options.h"
 #include "ruvia/router.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
@@ -1475,13 +1476,20 @@ TEST(Ruvia, http3_outbound_migration_cid_replenishment_and_cancellation) {
     run_on_pool(1, [&](ruvia::worker_ref loop) -> ruvia::task<void> {
         co_await with_client(loop, cfg, [](ruvia::http_client& owner) -> ruvia::task<void> {
             auto c = owner.executor();
-            const auto worker = co_await get_text(c, "/resumption/worker");
+            auto first = unwrap_client(co_await c.get("/resumption/worker").send());
+            const auto worker = co_await read_text(first);
             ruvia::stop_source stop;
             stop.request_stop();
             const auto cancelled = co_await c.with_options({.timeout_ = 1ms, .stop_token_ = stop.token()}).migrate(ruvia::ip_address("127.0.0.1"));
             EXPECT_TRUE(!cancelled && cancelled.error().code() == std::make_error_code(std::errc::operation_canceled));
+            const auto expired = co_await c.with_options({.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::time_point{})}).migrate(ruvia::ip_address("127.0.0.1"));
+            EXPECT_TRUE(!expired && expired.error().code() == std::errc::timed_out);
+            auto reused = unwrap_client(co_await c.get("/resumption/worker").send());
+            EXPECT_EQ(reused.connection_info().id_, first.connection_info().id_);
+            EXPECT_EQ(co_await read_text(reused), worker);
             for (int i = 0; i < 5; ++i) {
-                EXPECT_TRUE((co_await c.migrate(ruvia::ip_address("127.0.0.1"))).has_value() && co_await get_text(c, "/resumption/worker") == worker);
+                ruvia::http_client_test::check_client(co_await c.migrate(ruvia::ip_address("127.0.0.1")));
+                EXPECT_EQ(co_await get_text(c, "/resumption/worker"), worker);
             }
         });
     });

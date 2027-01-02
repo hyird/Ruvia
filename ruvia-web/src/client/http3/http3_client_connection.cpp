@@ -342,6 +342,11 @@ task<void> http3_client_connection::migrate(ip_address local_address, std::uint1
     if (stop.stop_requested()) {
         throw client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP/3 migration cancelled");
     }
+    // The shared deadline may have elapsed while migrating an earlier
+    // session. This one has not started migration and must remain usable.
+    if (timeout.expired()) {
+        throw client_failure_exception(std::make_error_code(std::errc::timed_out), "HTTP/3 migration timed out");
+    }
     if (!session_) {
         throw client_failure_exception(make_error_code(http_client_errc::protocol_unavailable), "HTTP/3 endpoint selection is in progress");
     }

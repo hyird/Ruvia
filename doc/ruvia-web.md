@@ -2478,7 +2478,7 @@ co_return ruvia::response::text(std::move(*body).take_text());
 - 执行器不可跨请求留存；作用域失效、跨 Worker 或未配置固定拨号主机却调用无参 DNS 操作抛 `std::logic_error`。`configure()` 拒绝非法 authority、拨号主机、SNI 或非正期限。无固定源且缺 `authority_`、明文路由设 SNI 或只开 H3，在任务启动选路时抛 `std::invalid_argument`。普通请求方法、目标或首部语法错误则返回 `invalid_request`，池关闭返回 `closing`。
 
 - `with_options`：派生句柄：提供的令牌替换用户取消，超时只能收紧；累积用 `linked_operation_options`；请求宿主取消独立且不可替换
-- `migrate`：只迁移已认证的 HTTP/3 会话，不重连、不重放；取消与操作/建连期限中更紧者覆盖握手确认、CID 可用与路径验证
+- `migrate`：只迁移已认证的 HTTP/3 会话，不重连、不重放；取消与操作/建连期限中更紧者覆盖握手确认、CID 可用与路径验证。若轮到某个会话时期限已过，返回超时，不关闭尚未开始迁移的会话。
 - `dns_snapshot`、`update_dns`、`refresh_dns`：分别读取快照、同步校验并发布外部快照、主动解析并淘汰地址已变的连接。快照按拨号主机与端口匹配，任一由请求决定时同步抛 `std::logic_error`。
 - `resolve_dns`：非破坏性解析 alias 的固定拨号主机，无需固定端口；返回排序去重的地址，不退役现有连接或 WebSocket
 - `resolve_dns`：同上，解析指定主机（空/非法主机名同步抛 `std::invalid_argument`）
@@ -3710,6 +3710,7 @@ auto page = co_await cached.repository<user>().find_and_count({.limit_ = 20});
 - 嵌套 `in_savepoint` 必须从内到外退出。外层回调返回前须等待子命令和子保存点结束；乱序退出会中止事务并淘汰连接，不能继续使用外层事务。
 - 保存点恢复成功后，未执行或被数据库拒绝的写入不会触发查询缓存失效。此前已执行的写入仍保留失效记录。
 - `COMMIT AND CHAIN` 和 `ROLLBACK AND CHAIN` 都会结束当前事务，新事务不继承旧保存点。即使连接仍处于事务中，也不能用旧保存点恢复。MariaDB 完整回滚会丢弃本事务未提交写入的缓存失效记录，不撤销先前已提交写入的失效。
+- MariaDB 的存储过程、动态 SQL 和可执行注释可能在内部结束并重开事务。单条语句和流水线遇到这类无法确认事务连续性的操作后，不再依赖此前的保存点恢复。
 - `pipeline()` 创建时继承选项，`flush()` 按入队顺序给结果；空批返回空数组。语句是否返回行须与 `query` / `execute` 匹配。作用域回收时丢弃未提交的命令和参数；过期的流水线即使为空也不能再 `flush()`，不会回退到池。
 - 移动 `db_rows` 后，源结果集不再含有行，`empty()` 为 `true`。移动前取得的行和字段视图不能继续使用。
 
