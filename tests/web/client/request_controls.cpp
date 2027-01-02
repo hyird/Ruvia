@@ -453,6 +453,36 @@ TEST(Ruvia, http_client_http2_informational_backpressure_and_callback_failure) {
     informational_backpressure(false);
     informational_backpressure(true);
 }
+
+TEST(Ruvia, http2_client_cancellation_awaits_informational_callback_before_returning) {
+    bool callback_finished = false;
+    run_scripted(
+        [](scripted_origin& origin) -> asio::awaitable<void> {
+        auto socket = co_await origin.acceptor().async_accept(asio::use_awaitable);
+        auto watched = origin.watch_scoped(socket.lowest_layer());
+        const auto stream = co_await accept_h2_preface_and_first_request(socket);
+        std::string fields;
+        std::string wire;
+        ruvia::test::hpack_encoder::encode_header(fields, ":status", "103");
+        ruvia::test::append_frame(wire, ruvia::http2_frame_type::headers, 4, stream, fields);
+        co_await write_bytes(socket, wire);
+        (void)co_await drain_until_error(socket);
+    },
+        [](ruvia::http_client_config& cfg) {
+        cfg.versions_ = {.http1_ = false};
+    },
+        [&callback_finished](ruvia::http_client& client, scripted_origin&, asio::io_context& io, const ruvia::worker_ref&) -> ruvia::task<void> {
+        ruvia::stop_source cancel;
+        auto request = client.executor().with_options({.stop_token_ = cancel.token()}).get("/hints");
+        request.configure({.informational_ = [&cancel, &io, &callback_finished](ruvia::http_status_code, const ruvia::http_header_block&, ruvia::stop_token stop) -> ruvia::task<void> {
+            cancel.request_stop();
+            co_await yield_turns(io);
+            callback_finished = stop.stop_requested();
+        }});
+        EXPECT_EQ(co_await client_error_code(std::move(request).send()), std::make_error_code(std::errc::operation_canceled));
+        EXPECT_TRUE(callback_finished);
+    });
+}
 #endif
 
 TEST(Ruvia, http_client_ipv6_dial_target_preserves_logical_authority) {

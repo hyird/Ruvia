@@ -909,12 +909,12 @@ task<void> detail::http_client_response_state::dispatch_informational(const oper
 }
 
 task<void> detail::http_client_response_state::await_head(std::string_view head_message) {
-    while ((!flags_.head_ready_ || informational_active()) && !failure_ && !flags_.pool_closed_) {
+    while (informational_active() || ((!flags_.head_ready_ || flags_.informational_failed_) && !failure_ && !flags_.pool_closed_)) {
         co_await head_signal_.wait();
         // The head can arrive after interruption but before this waiter runs.
         throw_if_read_interrupted();
     }
-    if (!flags_.head_ready_ || informational_active() || flags_.informational_failed_) {
+    if (!flags_.head_ready_ || flags_.informational_failed_) {
         rethrow_response_failure();
     }
     if (flags_.pool_closed_) {

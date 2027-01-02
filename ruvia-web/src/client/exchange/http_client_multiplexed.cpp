@@ -31,16 +31,14 @@ struct response_pin_deleter final {
 // A failed exchange may already have retired. A live informational callback
 // precludes retry, so the response can only be bound to its original stream.
 void settle_informational(http_client_response_state& response, std::exception_ptr failure) noexcept {
-    if (!response.informational_active()) {
-        return;
-    }
+    response.flags_.informational_active_ = false;
     response.visit_stream([&response, &failure](auto& stream) noexcept {
         // On transport failure the driver publishes the error at retirement.
         // Keep the final head gated until that error is visible.
         if (stream.failed()) {
+            response.flags_.informational_failed_ = true;
             return;
         }
-        response.attempt().informational_active_ = false;
         if (!failure && !stream.retry_) {
             try {
                 stream.read_progress();
@@ -54,18 +52,20 @@ void settle_informational(http_client_response_state& response, std::exception_p
             stream.fail(std::move(failure), client_stream_failure::operation);
         }
         stream.signal_.notify();
-        response.head_signal_.notify();
         response.body_signal_.notify();
     });
+    // The driver may already have released the pool slot. The caller still
+    // owns anything borrowed by the callback until this delivery returns.
+    response.head_signal_.notify();
 }
 
 // Pin the response and callback fields, never the connection or a stream
 // address across application code. The pool's task group joins this delivery.
 [[nodiscard]] task<void> deliver_informational(std::unique_ptr<http_client_response_state, response_pin_deleter> pin, operation_deadline timeout) {
     auto response = std::move(pin);
-    co_await yield(response->memory_domain().worker());
     std::exception_ptr failure;
     try {
+        co_await yield(response->memory_domain().worker());
         co_await response->dispatch_informational(timeout);
     } catch (...) {
         failure = std::current_exception();
@@ -211,7 +211,7 @@ void multiplexed_client_stream::receive(http_stream_informational_head_event& ev
     const auto content_signal = event.request_content_signal();
     response_.retain_informational(std::move(event).take_head(), content_signal);
     if (response_.has_informational_callback() && !response_.informational_active()) {
-        response_.attempt().informational_active_ = true;
+        response_.flags_.informational_active_ = true;
         response_.retain_reference();
         try {
             response_.pool_->tasks().spawn(deliver_informational(std::unique_ptr<http_client_response_state, response_pin_deleter>(&response_), deadlines_.active_deadline()));

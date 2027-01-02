@@ -194,8 +194,10 @@ void http_client_connection::on_http2_event(http2_event& event) {
     } else if (const auto* service = event.alternative_service_advertisement()) {
         pool_.advertisements().retain(index_, *service);
         if (service->stream_id_ != 0) {
-            if (auto* stream = http2_streams_.active_.find(service->stream_id_); stream && stream->origin_target_) {
-                if (const auto* request = stream->response_.exchange_control()->request_) {
+            // RFC 7838 §4 associates the frame with this request's origin,
+            // not necessarily the alias that owns the connection's cookie jar.
+            if (auto* stream = http2_streams_.active_.find(service->stream_id_)) {
+                if (const auto* request = stream->response_.exchange_control()->request_; request && !request->is_connect()) {
                     const http_header_view field("alt-svc", service->field_value_);
                     pool_.observe_alt_svc(request->route(), std::span<const http_header_view>(&field, 1));
                 }

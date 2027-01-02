@@ -539,7 +539,6 @@ struct http_client_attempt final {
     std::optional<std::time_t> alt_svc_request_time_{};
     bool suppress_http3_data_{false};
 #endif
-    bool informational_active_{false};
     bool body_write_complete_{false};
     bool response_started_{false};
 };
@@ -687,6 +686,8 @@ struct response_body_buffer final {
 struct response_lifecycle_flags final {
     bool abandoned_{false};
     bool body_operation_active_{false};
+    // A multiplexed callback can still be unwinding after its stream detaches.
+    bool informational_active_{false};
     bool request_written_ : 1 {false};
     bool pool_closed_ : 1 {false};
     bool head_ready_ : 1 {false};
@@ -811,7 +812,7 @@ public:
 
     [[nodiscard]] bool has_informational_callback() const noexcept;
     [[nodiscard]] bool informational_active() const noexcept {
-        return exchange_ && exchange_->attempt_ && exchange_->attempt_->informational_active_;
+        return flags_.informational_active_;
     }
     void request_informational_stop() noexcept;
 

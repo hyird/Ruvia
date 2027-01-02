@@ -242,6 +242,9 @@ private:
                     if (auto* req = ev->request_head()) {
                         const auto built = req->build_request();
                         obs.authorities_.emplace_back(built.authority());
+                        if (!alt_svc_.empty() && conn.submit_alternative_service_advertisement(req->stream_id(), {}, alt_svc_) != ruvia::http_submit_status::accepted) {
+                            throw std::runtime_error("HTTP/2 alternative service rejected");
+                        }
                         ruvia::http_response resp;
                         if (!conn.submit_response_head(req->stream_id(), resp)) {
                             throw std::runtime_error("HTTP/2 response rejected");
@@ -550,6 +553,40 @@ TEST(Ruvia, http_client_h2_upgrade_version_override_abandoned_upload_and_cross_o
 #endif
 
 #if defined(RUVIA_ENABLE_HTTP3)
+#if defined(RUVIA_ENABLE_HTTP2)
+TEST(Ruvia, http2_stream_alt_svc_follows_overridden_origin_on_shared_connection) {
+    using namespace origin_routing_tests;
+    ruvia::test::tls_identity identity("origin.example");
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    auto att = ruvia::worker_attachment(io);
+    routing_peer peer(io, &identity.context_);
+    peer.alt_svc_ = R"(h3="127.0.0.2:9443")";
+    unsigned attempts = 0;
+    ruvia::http_client_config cfg{.base_url_ = "https://origin.example", .dial_host_ = "127.0.0.1", .dial_port_ = peer.port(), .versions_ = {.http1_ = false, .http2_ = true, .http3_ = true}};
+    cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
+    cfg.address_validator_ = std::make_shared<const ruvia::http_client_address_validator>([&attempts](const ruvia::ip_address& address, ruvia::port_number) {
+        if (address.to_string() == "127.0.0.2") {
+            ++attempts;
+            return false;
+        }
+        return true;
+    });
+    run_client(att, {&peer}, cfg, [&](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
+        auto learned = unwrap_client(co_await client.executor().get("/learn").configure(route("origin.example:8443")).send());
+        (void)unwrap_client(co_await learned.bytes());
+        peer.alt_svc_.clear();
+        auto alias = unwrap_client(co_await client.executor().get("/alias").send());
+        (void)unwrap_client(co_await alias.bytes());
+        EXPECT_EQ(alias.connection_info().id_, learned.connection_info().id_);
+        EXPECT_EQ(attempts, 0U);
+        auto fallback = unwrap_client(co_await client.executor().get("/follow").configure(route("origin.example:8443")).send());
+        (void)unwrap_client(co_await fallback.bytes());
+        EXPECT_EQ(attempts, 1U);
+        EXPECT_EQ(fallback.connection_info().id_, learned.connection_info().id_);
+    });
+}
+#endif
+
 TEST(Ruvia, http_client_unauthenticated_https_never_dials_alt_svc) {
     using namespace origin_routing_tests;
     ruvia::test::tls_identity identity("untrusted.example");

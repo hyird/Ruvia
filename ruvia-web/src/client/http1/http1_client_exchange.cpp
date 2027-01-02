@@ -41,6 +41,7 @@
 #include "ruvia/http_message.h"
 #include "ruvia/http_protocol.h"
 #include "ruvia/http_request.h"
+#include "ruvia/lane_lease.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
@@ -340,9 +341,8 @@ task<http1_parsed_client_response_head> http1_client_exchange::receive_response_
                 deadlines_.suspend_read_inactivity();
                 inactivity_timer_.cancel();
             }
-            state_value.attempt().informational_active_ = true;
+            auto delivery = acquire_lane(state_value.flags_.informational_active_, "HTTP informational callback is already active");
             co_await state_value.dispatch_informational(deadlines_.active_deadline());
-            state_value.attempt().informational_active_ = false;
             if (shared_inactivity_armed_) {
                 deadlines_.on_read_progress(false);
                 restart_inactivity();
