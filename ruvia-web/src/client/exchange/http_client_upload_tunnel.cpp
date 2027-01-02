@@ -211,7 +211,7 @@ struct upload_output_policy final {
             state_value.throw_output_stopped();
         }
         if (queue.ended_ || queue.end_requested_) {
-            throw detail::client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP request upload is no longer writable");
+            throw state_value.make_response_error(std::make_error_code(std::errc::operation_canceled), "HTTP request upload is no longer writable");
         }
     }
     static bool begin_finish(detail::http_client_response_state& state_value, detail::http_client_upload_end_input& input) {
@@ -558,6 +558,9 @@ void http_client_request_body_writer::abandon() & noexcept {
     auto& upload = *state_->upload();
     if (!upload.output_.ended_ && !upload.output_.stopped_) {
         upload.abandoned_ = true;
+        // An HTTP/1 final chunk already in the socket can still complete.
+        // Its driver owns the wire bytes; the caller need not wait for it.
+        upload.output_.completion_pending_ = false;
         upload.output_.stop();
     }
 }

@@ -150,6 +150,11 @@ public:
         const auto result = co_await async_asio<std::size_t>([&](auto completion) {
             stream_.async_read_some(asio::buffer(writable.data(), writable.size()), asio::bind_cancellation_slot(slot, std::move(completion)));
         });
+        // A prefix replay or socket completion may already be queued when
+        // abort() closes the socket. Neither bytes nor EOF survive that close.
+        if ((!result.code() || is_stream_read_end(result.code())) && !is_open()) {
+            throw inbound_transport_error(std::make_error_code(std::errc::operation_canceled), "TCP stream read");
+        }
         bytes.commit(result.value());
         if (is_stream_read_end(result.code())) {
             if constexpr (requires { stream_.next_layer(); }) {
@@ -246,6 +251,11 @@ public:
             }
 #endif
         }
+        // A successful completion queued before close cannot authorize a
+        // subsequent half-close or report the pending write as successful.
+        if (!stream.lowest_layer().is_open()) {
+            co_return std::make_error_code(std::errc::operation_canceled);
+        }
         if (end == http_stream_end::end_stream) {
             if constexpr (requires { stream.next_layer(); }) {
                 if (omit_tls_close_notify) {
@@ -272,6 +282,9 @@ public:
                 const auto shutdown_result = co_await async_asio([&](auto handler) {
                     stream.async_shutdown(std::move(handler));
                 });
+                if (!shutdown_result.code() && !stream.lowest_layer().is_open()) {
+                    co_return std::make_error_code(std::errc::operation_canceled);
+                }
                 co_return shutdown_result.code();
 #endif
             } else {

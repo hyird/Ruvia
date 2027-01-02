@@ -131,6 +131,9 @@ public:
         socket_ = std::move(socket);
         reset();
     }
+    [[nodiscard]] bool is_open() const noexcept {
+        return !cancelled_ && socket_.is_open();
+    }
     [[nodiscard]] bool records_whole() const noexcept {
         return writes_ == 0 && !write_failed_;
     }

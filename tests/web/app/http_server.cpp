@@ -9,12 +9,14 @@
 #include "file/response_file.h"
 #include "request_stream_fixture.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/byte_view.h"
 #include "ruvia/connection_info.h"
 #include "ruvia/env.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/server_connection.h"
 #include "ruvia/streaming.h"
+#include "ruvia/task_group.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #ifndef _WIN32
@@ -518,6 +520,36 @@ TEST(Ruvia, independent_server_adopts_connected_sockets_for_raw_and_http_service
 }
 TEST(Ruvia, independent_server_staging_runtime_addition_and_trusted_proxies) {
     run_with_prep<&run_staging_runtime_addition_and_trusted_proxies>();
+}
+TEST(Ruvia, raw_connection_abort_rejects_an_already_queued_prefix_read) {
+    ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        asio::ip::tcp::acceptor acceptor(io, {asio::ip::address_v4::loopback(), 0});
+        asio::ip::tcp::socket peer(io);
+        peer.connect(acceptor.local_endpoint());
+        auto accepted = acceptor.accept();
+        const auto port = acceptor.local_endpoint().port();
+        ruvia::worker_signal done(worker);
+        std::error_code result;
+        ruvia::http_server server(loop, {.connection_ = [&done, &result](ruvia::server_connection& connection) -> ruvia::task<void> {
+            ruvia::task_group reads(connection.worker());
+            reads.spawn([](ruvia::server_connection& stream, std::error_code& error) -> ruvia::task<void> {
+                try {
+                    (void)co_await stream.read();
+                } catch (const std::system_error& failure) {
+                    error = failure.code();
+                }
+            }(connection, result));
+            connection.abort();
+            co_await reads.join();
+            done.notify();
+        }});
+        co_await server.add_connection_service(raw_cfg(port));
+        co_await server.start();
+        co_await server.adopt({.address_ = "127.0.0.1", .port_ = port}, accepted.release(), {.prefix_ = ruvia::as_bytes(std::string_view("queued"))});
+        co_await done.wait();
+        co_await server.shutdown();
+        EXPECT_EQ(result, std::errc::operation_canceled);
+    });
 }
 TEST(Ruvia, independent_server_shutdown_releases_callbacks_and_cold_shutdown_joins_after_destroy) {
     run_io_worker<&run_shutdown_unstarted_and_cold_destroy>();

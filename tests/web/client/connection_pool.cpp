@@ -321,6 +321,15 @@ TEST(Ruvia, http_client_finishes_upload_after_an_early_persistent_response_befor
                 check_client(co_await exchange.body().write(timeout_release ? "bc" : "abc"));
                 const std::array trailers{ruvia::http_header_view{"X-End", "retained"}};
                 check_client(co_await exchange.body().finish(known_length ? std::span<const ruvia::http_header_view>{} : std::span<const ruvia::http_header_view>(trailers)));
+                const auto late = co_await exchange.body().write("late");
+                EXPECT_FALSE(late);
+                if (!late) {
+                    const auto& failure = late.error();
+                    EXPECT_EQ(failure.code(), std::errc::operation_canceled);
+                    EXPECT_TRUE(failure.request_written());
+                    const auto* info = failure.connection_info();
+                    EXPECT_TRUE(info && info->id_ == response.connection_info().id_);
+                }
                 auto next = unwrap_client(co_await client.executor().get("/next").send());
                 EXPECT_EQ(response_text(unwrap_client(co_await next.bytes())), "next");
             });

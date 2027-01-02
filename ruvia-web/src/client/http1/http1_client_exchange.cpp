@@ -740,6 +740,10 @@ task<void> http1_client_exchange::write_upload(http_client_response_state& state
                 std::array<asio::const_buffer, 3> parts;
                 const auto write_parts = prepare_upload_chunk(connection_, *chunk, parts);
                 co_await write(write_parts);
+                if (upload.abandoned_) {
+                    writer.abort();
+                    co_return;
+                }
                 if (shared_inactivity_armed_) {
                     deadlines_.on_send_progress(state_value.informational_active());
                     restart_inactivity();
@@ -771,6 +775,12 @@ task<void> http1_client_exchange::write_upload(http_client_response_state& state
             if (const auto bytes = *ending; !bytes.empty()) {
                 co_await write(single_part(bytes));
                 connection_.write_buffer_.clear_retaining_small();
+            }
+            // abandon() can win while the final chunk is in flight. Do not
+            // resurrect the upload or authorize reuse on a late completion.
+            if (upload.abandoned_) {
+                writer.abort();
+                co_return;
             }
             writer.commit_finish();
             const auto completed = parser.complete_request_content();
