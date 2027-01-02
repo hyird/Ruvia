@@ -250,7 +250,7 @@ std::optional<std::string_view> websocket_deflate::compress(std::string_view inp
     const bool final = whole || position == websocket_fragment_position::last;
     const auto window = options_.send_.window_bits_;
     const auto level = options_.deflater_.compression_level_;
-    const bool shared = !options_.send_.context_takeover_ && options_.shared_.acquire_encoder_ != nullptr && options_.shared_.release_encoder_ != nullptr;
+    const bool shared = shares_encoder();
     const websocket_deflate_message_options encoder_options{
         .compression_level_ = level,
         .window_bits_ = window,
@@ -331,7 +331,7 @@ bool websocket_deflate::reset_deflater(byte_view history) noexcept {
         return true;
     }
     if (!options_.send_.context_takeover_) {
-        if (options_.shared_.release_encoder_ != nullptr) {
+        if (shares_encoder()) {
             if (deflater_->reset()) {
                 options_.shared_.release_encoder_(options_.shared_.context_, std::move(deflater_));
             } else {

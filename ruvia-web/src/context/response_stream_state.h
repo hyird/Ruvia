@@ -191,8 +191,8 @@ public:
             throw std::logic_error("streaming response compression is already prepared");
         }
         const auto request_method = request.known_method();
-        const auto decision = prepare_response_compression(selection_, request_method, response, http_response_compression_source::stream, compression_ != nullptr ? http_response_coding_availability::identity_and_compression : http_response_coding_availability::identity_only);
-        if (decision != http_response_compression_decision::encode || !stream_length_allows_encoding(response)) {
+        const auto availability = compression_ != nullptr ? http_response_coding_availability::identity_and_compression : http_response_coding_availability::identity_only;
+        if (!prepare_response_compression(selection_, request_method, response, http_response_compression_source::stream, availability) || !stream_length_allows_encoding(response)) {
             if (http_response_coding_fallback_forbidden(selection_, request_method, response, &request)) {
                 throw http_protocol_error(http_status::not_acceptable, static_text{"not_acceptable"}, "no acceptable response content coding");
             }

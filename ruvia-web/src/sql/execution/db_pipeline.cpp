@@ -68,6 +68,8 @@ void db_pipeline::clear() noexcept {
 }
 
 void db_pipeline::expire_capability() noexcept {
+    // An escaped builder can no longer flush its SQL or bound values.
+    commands_ = decltype(commands_){};
     target_ = detail::db_pool_ref_type{};
     cache_ = nullptr;
     io_metrics_ = nullptr;

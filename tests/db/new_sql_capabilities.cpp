@@ -294,7 +294,13 @@ TEST(NewSqlCapabilities, LivePostgresRowTryGetPageUnnestSessionAndListener) {
         const auto db = ready.executor();
 
         // 1. db_row::try_get / get_or
-        const auto row_res = co_await db.query("SELECT 42::bigint AS num, NULL::text AS empty_txt, 1 AS dup, 2 AS dup");
+        auto row_res = co_await db.query("SELECT 42::bigint AS num, NULL::text AS empty_txt, 1 AS dup, 2 AS dup");
+        auto transferred = std::move(row_res);
+        EXPECT_TRUE(row_res.empty());
+        EXPECT_THROW((void)row_res.front(), std::out_of_range);
+        row_res = std::move(transferred);
+        EXPECT_TRUE(transferred.empty());
+        EXPECT_EQ(transferred.begin(), transferred.end());
         EXPECT_EQ(row_res.size(), 1U);
         if (row_res.size() == 1U) {
             const auto row = row_res[0];
@@ -689,6 +695,7 @@ TEST(NewSqlCapabilities, LiveSessionExceptionRevokesBorrowersAndReleasesLock) {
         };
         EXPECT_THROW(co_await db.in_connection(fail), std::domain_error);
         EXPECT_THROW((void)pg_advisory_unlock(escaped_conn.value(), key), std::logic_error);
+        EXPECT_TRUE(batch.value().empty());
         EXPECT_THROW((void)batch.value().flush(), std::logic_error);
         EXPECT_THROW((void)co_await std::move(cold.value()), std::logic_error);
         const auto rows = co_await db.query(session_lock_probe, key);

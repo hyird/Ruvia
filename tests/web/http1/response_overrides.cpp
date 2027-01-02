@@ -332,7 +332,8 @@ TEST(Ruvia, http1_response_policy_cors_trailers_head_304_connect_and_access_log)
     EXPECT_TRUE(hloop && hloop->starts_with("HTTP/1.1 200 ") && hloop->ends_with("\r\n\r\nplain") && head_loop_ok);
     head_loop_ok = false;
     const auto nm = exchange_http(ep, "GET /policy-head-loop?not-modified HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    EXPECT_TRUE(nm && nm->starts_with("HTTP/1.1 304 ") && nm->ends_with("\r\n\r\n") && head_loop_ok);
+    ASSERT_TRUE(nm && nm->starts_with("HTTP/1.1 304 ") && nm->ends_with("\r\n\r\n") && head_loop_ok);
+    EXPECT_NE(lower_head(*nm).find("accept-encoding"), std::string::npos);
     const auto conv = exchange_http(ep, "HEAD /policy-head-convert HTTP/1.1\r\nHost: localhost\r\n\r\nGET /policy-plain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     EXPECT_TRUE(conv && conv->starts_with("HTTP/1.1 200 ") && conv->find("HTTP/1.1 500 ") == std::string::npos && conv->ends_with("\r\n\r\nplain"));
     const auto fail_after = exchange_http(ep, "GET /policy-stream-fail-after-commit HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");

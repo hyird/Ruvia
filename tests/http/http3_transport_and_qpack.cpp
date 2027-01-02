@@ -2235,6 +2235,33 @@ TEST(Ruvia, http3_datagram_sender_must_also_enable_datagrams) {
     EXPECT_FALSE(peers.server_.next_event());
 }
 
+TEST(Ruvia, http3_datagram_overtaking_settings_still_requires_sender_opt_in) {
+    const auto request = wire_headers({{":method", "CONNECT"}, {":protocol", "connect-udp"}, {":scheme", "https"}, {":authority", "proxy.test"}, {":path", "/udp"}});
+    for (const auto settings : {std::string_view{}, std::string_view("\x33\0", 2), std::string_view("\x33\x01", 2)}) {
+        http3_peers peers({.settings_ = {.enable_h3_datagram_ = true}, .enable_connect_protocol_ = true});
+        http3_event_log log;
+        ASSERT_TRUE(peers.to_client(log));
+        ASSERT_EQ(receive_http3_wire(peers.server_, 0, request, false, peers.timestamp_, log).status_, ruvia::http3_transport_status::accepted);
+        ASSERT_FALSE(peers.server_.peer_settings());
+        constexpr std::array<std::byte, 1> datagram{};
+        ASSERT_EQ(peers.server_.read_datagram(datagram).status_, ruvia::http3_transport_status::accepted);
+        drain_events(peers.server_, log);
+        ASSERT_EQ(log.datagrams_.size(), 1U);
+
+        std::string control(1, '\0');
+        append_http3_wire_frame(control, 4, settings);
+        const auto result = receive_http3_wire(peers.server_, 2, control, false, peers.timestamp_, log);
+        if (settings == "\x33\x01") {
+            EXPECT_EQ(result.status_, ruvia::http3_transport_status::accepted);
+            ASSERT_TRUE(peers.server_.peer_settings());
+            EXPECT_TRUE(peers.server_.peer_settings()->h3_datagram_);
+        } else {
+            EXPECT_EQ(result.error_code_, ruvia::http3_error_code::datagram_error);
+            EXPECT_FALSE(peers.server_.peer_settings());
+        }
+    }
+}
+
 TEST(Ruvia, http3_datagrams_distinguish_unopened_from_unavailable_request_streams) {
     auto server = ruvia::http3_connection::server({.settings_ = {.max_concurrent_streams_ = 2, .enable_h3_datagram_ = true}});
     EXPECT_EQ(server.read_datagram(ruvia::as_bytes("\x01")).status_, ruvia::http3_transport_status::accepted);

@@ -763,7 +763,7 @@ redis_batch<mode>::redis_batch(redis_batch&& other) noexcept :
     pool_(std::exchange(other.pool_, nullptr)),
     options_(std::move(other.options_)),
     request_stop_(std::move(other.request_stop_)),
-    wire_(std::move(other.wire_)),
+    wire_(std::exchange(other.wire_, {})),
     decoders_(std::move(other.decoders_)),
     io_metrics_(other.io_metrics_),
     registration_(std::move(other.registration_), *this) {}
@@ -780,7 +780,7 @@ template <redis_batch_mode mode>
 task<std::vector<redis_value>> redis_batch<mode>::consume() {
     const auto options = std::move(options_);
     const auto request_stop = std::move(request_stop_);
-    return start_linked_operation(options, request_stop, [pool = std::exchange(pool_, nullptr), batch = std::move(wire_), io_metrics = io_metrics_](const operation_options& linked) mutable {
+    return start_linked_operation(options, request_stop, [pool = std::exchange(pool_, nullptr), batch = std::exchange(wire_, {}), io_metrics = io_metrics_](const operation_options& linked) mutable {
         return pool->execute_pipeline(std::move(batch), linked, io_metrics, mode);
     });
 }

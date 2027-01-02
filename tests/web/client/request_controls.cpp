@@ -828,6 +828,38 @@ TEST(Ruvia, http1_client_response_failure_reaches_upload_waiting_for_continue) {
     EXPECT_TRUE(observed.payload_.empty());
 }
 
+TEST(Ruvia, http1_client_response_failure_survives_blocked_upload_retirement) {
+    run_scripted(
+        [](scripted_origin& origin) -> asio::awaitable<void> {
+        auto socket = co_await origin.acceptor().async_accept(asio::use_awaitable);
+        auto watched = origin.watch_scoped(socket.lowest_layer());
+        socket.set_option(asio::socket_base::receive_buffer_size(64 * 1024));
+        std::string payload;
+        (void)co_await read_http_head(socket, payload);
+        if (payload.empty()) {
+            co_await asio::async_read(socket, asio::dynamic_buffer(payload), asio::transfer_exactly(1), asio::use_awaitable);
+        }
+        // Leave the write blocked until the client closes its own socket.
+        co_await write_bytes(socket, "HTTP/1.1 200 OK\r\nContent-Length: invalid\r\n\r\n");
+        co_await origin.wait_for_release();
+    },
+        [](ruvia::http_client_config& cfg) {
+        cfg.request_timeout_ = 5s;
+        cfg.versions_ = {.http2_ = false};
+    },
+        [](ruvia::http_client& client, scripted_origin& origin) -> ruvia::task<void> {
+        release_on_exit unblock{origin};
+        constexpr std::size_t bytes = 16 * 1024 * 1024;
+        auto exchange = unwrap_client(co_await client.executor().post("/blocked").upload({.content_length_ = bytes, .max_chunk_bytes_ = bytes}));
+        const auto protocol_error = ruvia::make_error_code(ruvia::http_client_errc::protocol_error);
+        auto finish = exchange.body().finish();
+        EXPECT_EQ(co_await client_error_code(exchange.body().write(std::string(bytes, 'b'))), protocol_error);
+        EXPECT_EQ(co_await client_error_code(exchange.response()), protocol_error);
+        EXPECT_EQ(co_await client_error_code(std::move(finish)), protocol_error);
+        EXPECT_EQ(co_await client_error_code(exchange.body().write("late")), protocol_error);
+    });
+}
+
 TEST(Ruvia, http1_client_closing_informational_head_stops_upload_before_callback_returns) {
     for (const auto interim : {"HTTP/1.1 103 Early Hints\r\nConnection: close\r\n\r\n", "HTTP/1.0 103 Early Hints\r\nTransfer-Encoding: chunked\r\n\r\n"}) {
         run_exchange(interim + http_ok("unexpected"), [](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {

@@ -404,6 +404,7 @@ ruvia::app()
 
 - **压缩**：`compression_` 只编码文本类媒体类型（`text/*`、JSON、XML 及 `+json`/`+xml` 后缀、JavaScript、WebAssembly、SVG、图标、未压缩字体）；缺失或其他 `Content-Type`、类型名含 zip 容器的保持 identity。文件响应（`c.response().file()`、`c.response().static_file()`）请求时从不编码，GET 与 HEAD 描述同一表示；静态文件使用文档根自己的预压缩阈值并优先已有的预压缩旁路文件。声明了 `Content-Length` 的流式响应遵循与缓冲体相同的 `min_bytes_`/`max_bytes_` 规则。
 - **已编码响应**：应用设置 `Content-Encoding` 后，框架保留原编码，按请求的 `Accept-Encoding` 判断是否可接受，并为可携带正文的响应补充 `Vary: Accept-Encoding`。固定表示、分段正文和关闭自动压缩时也适用。
+- **范围与缓存验证**：`206` 和 `304` 不做动态压缩。即使省略完整表示的媒体类型或编码，框架仍将 `Accept-Encoding` 合并到 `Vary`，保留应用设置的其他选择字段（[RFC 9110 §15.3.7](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.7)、[§15.4.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.4.5)）。
 - **CORS**：全框架唯一的 CORS 机制是 [`cors_middleware`](#web-cors-middleware)（`ruvia_runs_on_unmatched_requests = true`，通过 `host.use<cors_middleware>(...)` 或 `host.use_at<cors_middleware>(...)` 挂载，同时覆盖命中路由、404/405/501、自动 `OPTIONS` 与静态文件响应）；字段契约见 [`"ruvia/http_cors.h"`](ruvia-http.md#api-http-cors-h)。
 - **共享端口**：`mixed_http_service::http_port_` 与 `https_.port_` 同号时共享一个物理 TCP 监听：首字节 `0x16` 选 TLS，其余选明文（连接分发亦然）；探测共用 TLS 握手期限，TLS 失败不回退明文。开启 `auto_https_redirect_` 时只有明文连接重定向。
 - **HTTP/3**：需要 `RUVIA_ENABLE_HTTP3` 构建；UDP 端口可与 HTTPS 端口同号（UDP 与 TCP 端口独立）。HTTPS 监听的每个 HTTP/1.1、HTTP/2 响应自动带 `Alt-Svc: h3=":<port>"; ma=<alt_svc_max_age_>`，除非应用自设 `Alt-Svc`。
@@ -3702,7 +3703,8 @@ auto page = co_await cached.repository<user>().find_and_count({.limit_ = 20});
 - 嵌套 `in_savepoint` 必须从内到外退出。外层回调返回前须等待子命令和子保存点结束；乱序退出会中止事务并淘汰连接，不能继续使用外层事务。
 - 保存点恢复成功后，未执行或被数据库拒绝的写入不会触发查询缓存失效。此前已执行的写入仍保留失效记录。
 - `COMMIT AND CHAIN` 和 `ROLLBACK AND CHAIN` 都会结束当前事务，新事务不继承旧保存点。即使连接仍处于事务中，也不能用旧保存点恢复。MariaDB 完整回滚会丢弃本事务未提交写入的缓存失效记录，不撤销先前已提交写入的失效。
-- `pipeline()` 创建时继承选项，`flush()` 按入队顺序给结果；空批返回空数组。语句是否返回行须与 `query` / `execute` 匹配，租约过期不会回退到池。
+- `pipeline()` 创建时继承选项，`flush()` 按入队顺序给结果；空批返回空数组。语句是否返回行须与 `query` / `execute` 匹配。作用域回收时丢弃未提交的命令和参数；过期的流水线即使为空也不能再 `flush()`，不会回退到池。
+- 移动 `db_rows` 后，源结果集不再含有行，`empty()` 为 `true`。移动前取得的行和字段视图不能继续使用。
 
 #### 缓存失效
 
@@ -4398,7 +4400,7 @@ if (replies[1].integer() < 1) {
 ```
 
 - **链式与具名**：临时 batch 可直接 `co_await redis.pipeline().set("k", "v").get("k").exec()`；具名 batch 用 `co_await std::move(batch).exec()`。
-- **exec 语义**：`exec() &&` 同步消费 builder 后返回 lazy 任务，任务独立拥有全部命令；结果按入队顺序为原始 `redis_value`，每个元素与执行器上同名命令解码前的回复一致。
+- **exec 语义**：`exec() &&` 同步消费 builder 后返回冷任务，任务独立拥有全部命令。移动或消费后，源批次的 `size()` 为零，`empty()` 为 `true`。结果按入队顺序为原始 `redis_value`，每个元素与执行器上同名命令解码前的回复一致。
 - **pipeline 驱动**：仅在链接两个不同且可停止的取消源时保留包装协程；其他情况直接进入连接池任务。
 - **pipeline 错误**：整批共用普通池一次租约与同一连接；命令级错误回复保留在对应 `redis_value`（`kind_type::error_reply`），其余回复照常读取。
 - **回复边界**：共享流水线已收齐当前批次的回复后，若缓冲区仍有不属于任何在途命令的输入，立即淘汰连接，不把它交给下一批命令。`WATCH` 成功回复后若发现多余输入，也会淘汰连接，不调用事务回调。

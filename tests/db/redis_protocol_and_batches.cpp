@@ -174,8 +174,11 @@ TEST(Ruvia, redis_batch_builders_ownership_reuse_and_command_guards) {
         const auto check_reuse = [](auto batch) {
             batch.set(std::string(128, 'k'), std::string(128, 'v'));
             std::optional moved(std::move(batch));
+            EXPECT_TRUE(batch.empty());
+            EXPECT_EQ(moved->size(), 1U);
             EXPECT_THROW(batch.get("moved"), std::logic_error);
             auto cold = std::move(*moved).exec();
+            EXPECT_TRUE(moved->empty());
             (void)cold;
             EXPECT_THROW(moved->incr_by("used", 1), std::logic_error);
             EXPECT_THROW((void)std::move(*moved).exec(), std::logic_error);

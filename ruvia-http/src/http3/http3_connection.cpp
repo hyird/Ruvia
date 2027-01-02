@@ -799,7 +799,9 @@ http3_transport_result http3_connection::read_datagram(std::span<const std::byte
     }
     // A datagram can overtake the control stream, but once SETTINGS
     // arrives the sender must also have opted in (RFC 9297 §2.1.1).
-    if (impl_->peer_settings_ && !impl_->peer_settings_->h3_datagram_) {
+    if (!impl_->peer_settings_) {
+        impl_->datagram_before_settings_ = true;
+    } else if (!impl_->peer_settings_->h3_datagram_) {
         return impl_->fail(http3_error_code::datagram_error);
     }
     // The server can indicate Capsule Protocol in its response alone. A

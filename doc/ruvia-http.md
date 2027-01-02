@@ -4425,7 +4425,7 @@ DATA 提交（双角色）：
 - **压缩内存**：表容量按 RFC 7541 §4.1 的条目大小计算，不含库元数据；压缩状态不跨连接共享。
 - **请求字段顺序**：HTTP/2 和 HTTP/3 本地生成的请求若带 `Host`，它排在所有伪字段之后、其余普通字段之前（RFC 9110 §7.2）。转发字段保留原顺序。
 - **普通 CONNECT**：转发时可保留解析器根据 `:authority` 补出的 `Host`。HTTP/2 按规范化后的主机和端口比较，HTTP/3 要求逐字节相同。本地构造普通 CONNECT 请求时仍由目标决定 authority，不另加 `Host`。
-- **索引策略**：HPACK 和 QPACK 对 `authorization`、`proxy-authorization`、`cookie`、`set-cookie` 使用 never-indexed。转发的请求字段、重发的接收响应字段和无法区分来源的尾字段也按 never-indexed 发送，以保留上一跳可能设置的 N 位语义。本地请求混入单独标记为转发的字段时，逐行保留这一限制，包括提前写出的 `Host`。
+- **索引策略**：HPACK 和 QPACK 对 `authorization`、`proxy-authorization`、`cookie`、`set-cookie` 使用 never-indexed。转发的请求字段、重发的接收响应字段和无法区分来源的尾字段也按 never-indexed 发送，以保留上一跳可能设置的 N 位语义。重新格式化转发响应的 `Content-Length` 时保留这一限制。本地请求混入单独标记为转发的字段时，逐行保留这一限制，包括提前写出的 `Host`。
 - **入站同步**：字段被判定非法时以流错误复位该流，继续解码剩余字段块以保持动态表同步。每个字段块的帧载荷（含填充等附加字段）合计不得超过 `max_header_list_size_` 的 4 倍，即使解码字段被丢弃也计入；超限或 HPACK 解码失败是 `COMPRESSION_ERROR` 连接错误。
 - 接收字段文本增长时先为整个名/值对预留空间再复制；请求字段容量包含合成的 `Host` 与合并的 `Cookie`。无法放入公开请求视图的首部在发布前复位其流。
 - 1xx 信息头不结束接收半边，没有固定数量上限，每个字段节受解码上限约束；收到的 1xx 字段作为有序元数据保留，`Content-Length` 与 `Trailer` 不为临时或最终响应分帧；1xx 上的 END_STREAM 为畸形。
@@ -4626,7 +4626,7 @@ nghttp3 在帧层识别的格式错误（伪首部缺失或非法、连接专属
 | `max_stream_output_bytes_` | `settings_` | `256 * 1024` | 每条流从 `submit_data()` 到对端确认之间持有的 DATA 载荷上限；`submit_data()` 只接受放得下的前缀，停滞的对端不能使输出无界排队。为 0 时抛 `std::invalid_argument` |
 | `enable_connect_protocol_` | `http3_server_options` | `true` | 服务端通告 SETTINGS_ENABLE_CONNECT_PROTOCOL（RFC 9220 §3）；关闭时带 `:protocol` 的请求是畸形请求 |
 | `receive_origin_advertisements_` | `http3_client_options` | `false` | 客户端发布 ORIGIN 帧事件（仅应在已认证的 h3 源站连接上开启，RFC 9412） |
-| `enable_h3_datagram_` | `settings_` | `false` | 通告 SETTINGS_H3_DATAGRAM（RFC 9297 §2.1.1）。双方均须启用；若已收到对端 SETTINGS 且对端未启用，`read_datagram()` 收到活动请求的数据报时报告 `H3_DATAGRAM_ERROR` 连接错误。QUIC 拥有者还须通告非零 `max_datagram_frame_size` 传输参数 |
+| `enable_h3_datagram_` | `settings_` | `false` | 通告 SETTINGS_H3_DATAGRAM（RFC 9297 §2.1.1）。双方均须启用；对端未启用却发送活动请求的数据报时，报告 `H3_DATAGRAM_ERROR` 连接错误。若数据报先于对端 SETTINGS 到达，收到 SETTINGS 时补验；违反 0-RTT 设置承诺时优先报告 `H3_SETTINGS_ERROR`。QUIC 拥有者还须通告非零 `max_datagram_frame_size` 传输参数 |
 | `own_data_events_` | `http3_codec_options` | `false` | 把 DATA 与 Datagram 复制进事件自有存储（当底层 QUIC 解密缓冲在回调返回前即失效时开启） |
 | `origins_` | `http3_server_options` | 空 | 服务端序列化 origin（RFC 9412 §2），在控制流 SETTINGS 之后立即以 ORIGIN 帧发送。借用至构造完成；内容不合法（载荷超 16384 字节等）时构造抛 `std::invalid_argument` |
 | `received_data_credit_sink_` / `received_data_credit_context_` | `http3_codec_options` | `nullptr` | 归还 DATA 额度的去向及上下文；为空时归还被丢弃 |

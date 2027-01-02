@@ -127,6 +127,12 @@ int http3_connection::impl::recv_settings_callback(nghttp3_conn*, const nghttp3_
             return NGHTTP3_ERR_CALLBACK_FAILURE;
         }
     }
+    // RFC 9297 §2.1.1: validate the sender's opt-in even when its
+    // DATAGRAM overtook the control stream. A 0-RTT downgrade takes precedence.
+    if (self.datagram_before_settings_ && !settings->h3_datagram) {
+        (void)self.fail(http3_error_code::datagram_error);
+        return NGHTTP3_ERR_CALLBACK_FAILURE;
+    }
     self.peer_settings_ = http3_wire_settings{settings->enable_connect_protocol != 0, settings->h3_datagram != 0, field_limit, settings->qpack_max_dtable_capacity, settings->qpack_blocked_streams};
     return 0;
 }

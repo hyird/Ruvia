@@ -148,6 +148,10 @@ public:
     [[nodiscard]] bool reset_deflater(byte_view history) noexcept;
 
 private:
+    [[nodiscard]] bool shares_encoder() const noexcept {
+        return !options_.send_.context_takeover_ && options_.shared_.acquire_encoder_ != nullptr && options_.shared_.release_encoder_ != nullptr;
+    }
+
     options options_;
     std::unique_ptr<websocket_deflate_encoder> deflater_;
     std::unique_ptr<websocket_deflate_decoder> inflater_;

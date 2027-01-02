@@ -793,7 +793,9 @@ task<void> http1_client_exchange::write_upload(http_client_response_state& state
         const bool preserve_response = !state_value.flags_.abandoned_ && connection_.transport_.abort_reason() == client_abort_reason::none && http_client_failure_code(upload_failure) == make_error_code(http_client_errc::io_error);
         // A complete early response stays readable, but the outstanding
         // write/finish still needs its own failure, not a generic cancellation.
-        if (preserve_response || (state_value.flags_.complete_ && !upload.output_.stopped_)) {
+        // If the reader closed the socket, its failure already woke the
+        // producer. The cancelled write must not replace that cause on retry.
+        if (!upload.failure_ && (preserve_response || (state_value.flags_.complete_ && !upload.output_.stopped_))) {
             upload.failure_ = upload_failure;
         }
         if (!upload.output_.stopped_) {

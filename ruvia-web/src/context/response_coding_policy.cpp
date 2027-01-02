@@ -165,34 +165,38 @@ namespace {
 
 }  // namespace
 
-http_response_compression_decision prepare_response_compression(const http_response_coding_selection& selection, http_known_method request_method, http_response& response, http_response_compression_source source_value, http_response_coding_availability availability) {
+bool prepare_response_compression(const http_response_coding_selection& selection, http_known_method request_method, http_response& response, http_response_compression_source source_value, http_response_coding_availability availability) {
+    // RFC 9110 §§15.3.7, 15.4.5: retain the 200 selection dimension even
+    // when the full representation's coding and media type are omitted.
+    // Neither a byte range nor a validation response can be re-encoded.
+    if (response.status() == http_status::not_modified || response.status() == http_status::partial_content) {
+        response.add_vary_token("Accept-Encoding");
+        return false;
+    }
     if (!plan_http_response_body(request_method, response.status()).status_allows_body()) {
-        return http_response_compression_decision::fixed_representation;
+        return false;
     }
     // An application-encoded body is kept, but whether it is sent (200) or
     // refused (406) still depends on Accept-Encoding, so caches must key on it
     // (RFC 9110 §12.5.5), regardless of storage or encoder availability.
     if (response.header("Content-Encoding").has_value()) {
         response.add_vary_token("Accept-Encoding");
-        return http_response_compression_decision::fixed_representation;
+        return false;
     }
     // Never transform a fixed representation or flatten a sequence.
     if (source_value == http_response_compression_source::buffered && (response.has_fixed_representation() || response.has_sequence_body())) {
-        return http_response_compression_decision::fixed_representation;
+        return false;
     }
     // Integrity fields describe the content or the selected representation,
     // both of which include the content coding (RFC 9530 §1, §2, §3; legacy
     // Content-MD5 likewise covered the sent content). Encoding here would
     // leave them describing bytes that are not sent.
-    if (availability == http_response_coding_availability::identity_only || response.status() == http_status::partial_content || response_headers_skip_compression(response)) {
-        return http_response_compression_decision::fixed_representation;
+    if (availability == http_response_coding_availability::identity_only || response_headers_skip_compression(response)) {
+        return false;
     }
 
     response.add_vary_token("Accept-Encoding");
-    if (selection.coding() == http_content_coding::identity) {
-        return http_response_compression_decision::negotiated_identity;
-    }
-    return http_response_compression_decision::encode;
+    return selection.coding() != http_content_coding::identity;
 }
 
 http_buffered_compression_step apply_response_compression(const http_response_coding_selection& selection, http_known_method request_method, http_response& response, const compression_config& options, worker_codecs& codecs, bool offload_available) {
@@ -273,13 +277,7 @@ bool http_response_coding_fallback_forbidden(const http_response_coding_selectio
         case http_response_content_coding_status::absent:
             break;
     }
-    if (!selection.acceptable()) {
-        return true;
-    }
-    if (selection.coding() == http_content_coding::identity || selection.identity_accepted()) {
-        return false;
-    }
-    return true;
+    return !selection.acceptable() || !selection.identity_accepted();
 }
 
 bool http_response_needs_not_acceptable(const http_response_coding_policy& policy, const http_request& request, const http_response& response) {

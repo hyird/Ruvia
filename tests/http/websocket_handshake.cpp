@@ -837,6 +837,30 @@ TEST(Ruvia, ws_rfc7692_negotiated_windows_and_interleaved_senders) {
     expect_message(fresh.protocol_, independent);
 }
 
+TEST(Ruvia, ws_incomplete_provider_keeps_private_encoder_on_compression_fallback) {
+    test_deflate_pool pool;
+    auto provider = pool.provider();
+    provider.acquire_encoder_ = nullptr;
+    constexpr websocket_compression compression{.enabled_ = true, .server_no_context_takeover_ = true};
+    websocket_protocol sender({.compression_ = compression, .shared_deflate_ = provider});
+    client_endpoint peer(compression);
+
+    // A trial that cannot shrink the message rolls back before sending it plain.
+    ASSERT_EQ(sender.submit_frame(websocket_opcode::binary, "hello"), websocket_frame_submit_status::accepted);
+    const auto wire = drain(sender);
+    EXPECT_EQ(wire, "\x82\x05hello"sv);
+    peer.input_.append(wire);
+    expect_message(peer.protocol_, "hello", websocket_opcode::binary);
+    for (const auto& slot : pool.encoders_) {
+        EXPECT_EQ(slot, nullptr);
+    }
+
+    const std::string text(256, 'a');
+    ASSERT_EQ(sender.submit_frame(websocket_opcode::text, text), websocket_frame_submit_status::accepted);
+    peer.input_.append(drain(sender));
+    expect_message(peer.protocol_, text, websocket_opcode::text);
+}
+
 TEST(Ruvia, ws_rfc7692_minimum_send_windows_and_directional_takeover) {
     test_deflate_pool shared;
     for (const bool no_takeover : {false, true}) {

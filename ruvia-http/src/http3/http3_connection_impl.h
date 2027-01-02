@@ -457,6 +457,7 @@ public:
     const http3_observers observers_;
     bool enable_connect_protocol_;
     bool own_data_events_;
+    bool datagram_before_settings_{false};
     std::optional<http3_wire_settings> peer_settings_;
     std::optional<http3_wire_settings> remembered_settings_;
     // nghttp3 copies the vector descriptor but borrows the bytes until deletion.

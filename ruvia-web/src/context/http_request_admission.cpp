@@ -76,7 +76,7 @@ namespace {
     if (const auto* selection = policy.selection()) {
         const auto* compression = options.compression();
         const auto availability = compression ? http_response_coding_availability::identity_and_compression : http_response_coding_availability::identity_only;
-        if (prepare_response_compression(*selection, request.known_method(), response, http_response_compression_source::buffered, availability) == http_response_compression_decision::encode) {
+        if (prepare_response_compression(*selection, request.known_method(), response, http_response_compression_source::buffered, availability)) {
             return apply_response_compression(*selection, request.known_method(), response, *compression, *options.codecs_, worker.blocking_pool() != nullptr);
         }
     }

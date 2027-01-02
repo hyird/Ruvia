@@ -286,8 +286,18 @@ std::span<const std::string> db_row::column_names() const noexcept {
 }
 
 db_rows::db_rows() noexcept = default;
-db_rows::db_rows(db_rows&& other) noexcept = default;
-db_rows& db_rows::operator=(db_rows&& other) noexcept = default;
+db_rows::db_rows(db_rows&& other) noexcept :
+    storage_(std::move(other.storage_)) {
+    other.storage_.row_count_ = 0;
+}
+
+db_rows& db_rows::operator=(db_rows&& other) noexcept {
+    if (this != &other) {
+        storage_ = std::move(other.storage_);
+        other.storage_.row_count_ = 0;
+    }
+    return *this;
+}
 db_rows::~db_rows() = default;
 
 bool db_rows::empty() const noexcept {

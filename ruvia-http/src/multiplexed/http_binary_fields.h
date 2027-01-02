@@ -136,8 +136,15 @@ public:
         constexpr auto writer_framed_bits = response_header_content_length | response_header_transfer_encoding;
         const auto& headers = response.headers();
         std::size_t field_count = 0;
+        bool forwarded_length = false;
         for (const auto& header : headers) {
-            if ((http_response_header_access::known_bit(header) & writer_framed_bits) != 0) {
+            const auto bit = http_response_header_access::known_bit(header);
+            if ((bit & writer_framed_bits) != 0) {
+                // Canonicalizing the decimal value must not drop the forwarding
+                // policy of a retained Content-Length (RFC 9204 §7.1.3).
+                if (bit == response_header_content_length) {
+                    forwarded_length = header.forwarded();
+                }
                 continue;
             }
             if (!section_size.add(header.name(), header.value())) {
@@ -173,13 +180,13 @@ public:
             }
             const auto& field = bit == 0 ? classify_http_field_name(header.name()) : response_known_header(bit);
             const auto value = bit == response_header_last_modified ? response_last_modified_value(headers, header, date, modified_) : header.value();
-            add_field(header.name(), value, field, http_response_header_access::field_role(header) == http_field_list_role::recipient);
+            add_field(header.name(), value, field, header.forwarded());
         }
         if (!date.empty()) {
             add("date", date, no_copy_name_flag);
         }
         if (!length.empty()) {
-            add("content-length", length, no_copy_name_flag);
+            add_field("content-length", length, response_known_header(response_header_content_length), forwarded_length);
         }
         return true;
     }

@@ -102,7 +102,18 @@ private:
     ruvia::task<ruvia::http_response> policy(ruvia::buffered_context& c) {
         auto r = ruvia::response::text(std::string_view(small_body));
         const auto kind = c.request().query("k").value_or("");
-        if (kind == "digest") {
+        if (kind == "conditional") {
+            r.header("Vary", "Accept-Language");
+            r.header("ETag", "W/\"v1\"");
+            if (c.request().header("If-None-Match") == "W/\"v1\"") {
+                r.status(ruvia::http_status::not_modified);
+                r.body("");
+            } else if (c.request().header("Range") == "bytes=0-2") {
+                r.status(ruvia::http_status::partial_content);
+                r.header("Content-Range", "bytes 0-2/" + std::to_string(small_body.size()));
+                r.body(small_body.substr(0, 3));
+            }
+        } else if (kind == "digest") {
             r.header("Content-Digest", "custom=:AAAA:");
         } else if (kind == "legacy") {
             r.header("dIGEST", "SHA-256=AAAA");
@@ -454,6 +465,25 @@ TEST(Ruvia, http1_preencoded_responses_vary_even_without_an_encoder) {
         }
         server.finish();
     }
+}
+
+TEST(Ruvia, http1_conditional_responses_preserve_coding_vary_without_encoding) {
+    auto server = make_compression_server();
+    const auto get = [&](std::string_view extra) {
+        return fetch(server.endpoint(), req_str("GET", "/comp-policy?k=conditional", "Accept-Encoding: gzip\r\n" + std::string(extra)));
+    };
+    const auto full = get("");
+    const auto partial = get("Range: bytes=0-2\r\n");
+    const auto unchanged = get("If-None-Match: W/\"v1\"\r\n");
+    EXPECT_TRUE(full.starts_with("HTTP/1.1 200 ") && has_field(head_fields(full), "content-encoding: gzip"));
+    EXPECT_TRUE(partial.starts_with("HTTP/1.1 206 ") && response_body(partial) == small_body.substr(0, 3));
+    EXPECT_TRUE(unchanged.starts_with("HTTP/1.1 304 ") && response_body(unchanged).empty());
+    for (const auto* wire : {&full, &partial, &unchanged}) {
+        const auto fields = head_fields(*wire);
+        EXPECT_TRUE(has_field(fields, "vary: accept-language, accept-encoding"));
+        EXPECT_EQ(has_field(fields, "content-encoding:"), wire == &full);
+    }
+    server.finish();
 }
 
 TEST(Ruvia, http1_compression_policy_files_precompressed_ranges_and_head) {

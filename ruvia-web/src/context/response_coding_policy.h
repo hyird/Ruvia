@@ -150,12 +150,6 @@ enum class http_response_compression_source : std::uint8_t {
     stream,
 };
 
-enum class http_response_compression_decision : std::uint8_t {
-    fixed_representation,
-    negotiated_identity,
-    encode,
-};
-
 // Compression policy and encoder execution are separate outcomes. A response
 // may intentionally remain identity (body too small while identity is
 // acceptable, no-transform, integrity digest fields, an incompressible media
@@ -216,11 +210,9 @@ struct http_buffered_compression_step final {
 // always stays identity.
 [[nodiscard]] bool declared_length_permits_encoding(const http_response_coding_selection& selection, const compression_config& options, std::uint64_t declared) noexcept;
 
-// Response compression policy. Fixed representations do not vary by coding,
-// except an application-encoded body, whose 200-or-406 outcome does; eligible
-// representations are annotated before deciding between identity and an
-// encoder. Encoder availability never changes Accept-Encoding parsing.
-[[nodiscard]] http_response_compression_decision prepare_response_compression(const http_response_coding_selection& selection, http_known_method request_method, http_response& response, http_response_compression_source source_value, http_response_coding_availability availability);
+// Merge the cache selection fields before commitment. True requests encoding;
+// false leaves acceptability checks to the shared fallback policy.
+[[nodiscard]] bool prepare_response_compression(const http_response_coding_selection& selection, http_known_method request_method, http_response& response, http_response_compression_source source_value, http_response_coding_availability availability);
 
 class http_response_coding_policy_disabled final {};
 
