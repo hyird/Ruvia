@@ -44,54 +44,13 @@ public:
     template <typename u_type = t_type>
         requires(!std::is_void_v<u_type> && std::same_as<u_type, t_type>)
     [[nodiscard]] bool complete(u_type&& value) noexcept(std::is_nothrow_move_constructible_v<u_type>) {
-        if constexpr (std::is_nothrow_move_constructible_v<u_type>) {
-            if (std::holds_alternative<pending_type>(state_)) {
-                state_.template emplace<ready_before_suspend_type>(std::move(value));
-                return false;
-            }
-            if (auto* suspended = std::get_if<suspended_type>(&state_)) {
-                const auto continuation = suspended->continuation_;
-                state_.template emplace<ready_after_suspend_type>(continuation, std::move(value));
-                return true;
-            }
-            std::terminate();
-        } else {
-            if (std::holds_alternative<pending_type>(state_)) {
-                try {
-                    state_.template emplace<ready_before_suspend_type>(std::move(value));
-                } catch (...) {
-                    state_.template emplace<pending_type>();
-                    throw;
-                }
-                return false;
-            }
-            if (auto* suspended = std::get_if<suspended_type>(&state_)) {
-                const auto continuation = suspended->continuation_;
-                try {
-                    state_.template emplace<ready_after_suspend_type>(continuation, std::move(value));
-                } catch (...) {
-                    state_.template emplace<suspended_type>(continuation);
-                    throw;
-                }
-                return true;
-            }
-            std::terminate();
-        }
+        return complete_impl(std::move(value));
     }
 
     [[nodiscard]] bool complete() noexcept
         requires std::is_void_v<t_type>
     {
-        if (std::holds_alternative<pending_type>(state_)) {
-            state_.template emplace<ready_before_suspend_type>();
-            return false;
-        }
-        if (auto* suspended = std::get_if<suspended_type>(&state_)) {
-            const auto continuation = suspended->continuation_;
-            state_.template emplace<ready_after_suspend_type>(continuation);
-            return true;
-        }
-        std::terminate();
+        return complete_impl();
     }
 
     [[nodiscard]] std::coroutine_handle<> continuation() const noexcept {
@@ -176,6 +135,35 @@ private:
     using ready_after_suspend_type = std::conditional_t<std::is_void_v<t_type>, ready_after_suspend_void, ready_after_suspend_storage<t_type>>;
 
     using state_type = std::variant<pending_type, suspended_type, ready_before_suspend_type, ready_after_suspend_type, consumed_type>;
+
+    template <typename... args_type>
+    bool complete_impl(args_type&&... args) noexcept(std::is_void_v<t_type> || std::is_nothrow_move_constructible_v<t_type>) {
+        if (std::holds_alternative<pending_type>(state_)) {
+            commit<ready_before_suspend_type>(pending_type{}, std::forward<args_type>(args)...);
+            return false;
+        }
+        if (const auto* suspended = std::get_if<suspended_type>(&state_)) {
+            // Snapshot the continuation before emplace destroys the suspended state.
+            const auto previous = *suspended;
+            commit<ready_after_suspend_type>(previous, previous.continuation_, std::forward<args_type>(args)...);
+            return true;
+        }
+        std::terminate();
+    }
+
+    template <typename ready_type, typename previous_type, typename... args_type>
+    void commit(previous_type previous, args_type&&... args) noexcept(std::is_nothrow_constructible_v<ready_type, args_type&&...>) {
+        if constexpr (std::is_nothrow_constructible_v<ready_type, args_type&&...>) {
+            state_.template emplace<ready_type>(std::forward<args_type>(args)...);
+        } else {
+            try {
+                state_.template emplace<ready_type>(std::forward<args_type>(args)...);
+            } catch (...) {
+                state_.template emplace<previous_type>(previous);
+                throw;
+            }
+        }
+    }
 
     t_type take_value_impl() noexcept(std::is_void_v<t_type> || std::is_nothrow_move_constructible_v<t_type>) {
         if constexpr (std::is_void_v<t_type>) {

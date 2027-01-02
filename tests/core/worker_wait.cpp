@@ -282,6 +282,32 @@ TEST(Ruvia, worker_wait_result_and_suspend_race_contracts) {
     EXPECT_TRUE(race.take_ready_before_suspend());
 }
 
+TEST(Ruvia, worker_wait_failed_completion_preserves_handoff_and_continuation) {
+    using namespace ruvia::test::worker_wait_tests;
+    for (const bool suspended : {false, true}) {
+        delivery_payload_state state;
+        ruvia::suspend_race_state<delivery_payload> result;
+        const std::coroutine_handle<> continuation = std::noop_coroutine();
+        if (suspended) {
+            EXPECT_TRUE(result.suspend(continuation));
+        }
+        state.throw_on_move_ = true;
+        EXPECT_THROW((void)result.complete(delivery_payload(state)), std::runtime_error);
+        EXPECT_EQ(state.live_, 0);
+        state.throw_on_move_ = false;
+        EXPECT_EQ(result.complete(delivery_payload(state)), suspended);
+        if (suspended) {
+            EXPECT_EQ(result.continuation(), continuation);
+        } else {
+            EXPECT_FALSE(result.suspend(continuation));
+        }
+        const auto payload = result.take_value();
+        ASSERT_NE(payload.value_, nullptr);
+        EXPECT_EQ(*payload.value_, 42);
+        EXPECT_EQ(state.live_, 1);
+    }
+}
+
 TEST(RuviaDeathTest, worker_wait_inline_completion_rejects_second_suspension_attempt) {
     ASSERT_EXIT(
         {

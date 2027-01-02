@@ -595,7 +595,7 @@ ruvia::worker_cancellation_registration registration(worker, stop, cancel);
 | `complete` 在先 | 缓存结果并返回 `false`，随后 `suspend` 也返回 `false`，不要唤醒。`take_ready_before_suspend()` 只尝试消费这种结果。 |
 | `suspend` 在先 | 登记续体并返回 `true`。随后 `complete` 返回 `true`，由调用方取 `continuation()` 唤醒，必须在析构前 `take_value()`。 |
 
-提交非 `void` 结果时移动抛出会回滚。重复挂起、完成或提取，消费后再挂起、未就绪就提取、错路径取续体，或挂起后未消费即析构，都将 `std::terminate()`。
+提交非 `void` 结果时若移动抛出，等待状态回滚，可重新调用 `complete`。已挂起时仍保留原续体，不能再次调用 `suspend`。重复挂起、完成或提取，消费后再挂起、未就绪就提取、错路径取续体，或挂起后未消费即析构，都将 `std::terminate()`。
 
 <a id="api-worker-channel-h"></a>
 ### 7.6 `worker_channel.h`
@@ -624,7 +624,7 @@ ruvia::worker_cancellation_registration registration(worker, stop, cancel);
 
 多个 Worker 共享固定配额，不分槽位、不占用阻塞线程等待。零容量抛 `std::invalid_argument`。可用量快照不预留，关闭后为零；`try_acquire()` 不插队，已满或关闭时返回空。
 
-- `acquire` 冷任务持有共享状态，不借用信号量。关闭或析构不等持有者，排队者及随后启动的冷任务得到 `closed`。`permit` 可比信号量活得久，单一持有者可在任意线程归还，重复无效；析构自动归还，移动赋值先归还旧许可。
+- `acquire` 冷任务持有共享状态，不借用信号量。关闭或析构不等持有者，排队者及随后启动的冷任务得到 `closed`。`permit` 可比信号量活得久，单一持有者可在任意线程归还，重复无效；析构自动归还，移动赋值先接管新许可再归还旧许可。
 - `acquire_for_cleanup` 只用于已准入工作的必要收尾，与普通请求共用 FIFO。即使 Worker 不再接收仍可获取或等待，只有信号量关闭才拒绝，须驱动循环到收尾完成。
 - **交接**：取消、超时或调用方 Worker 停机分别以 `cancelled`、`timed_out`、`worker_stopping` 结束普通 `acquire()`，不影响清理请求或其他 Worker。归还时跳过已失效的等待者，直接把许可留给最早的有效等待者；已提交的交接不会被之后的取消、超时或关闭撤销。挂起者通过原 Worker 的完成通道恢复，归还线程不内联执行它。FIFO 保证准入顺序，不保证不同 Worker 的执行顺序。
 - **持有**：成功的 `wait_result<permit>` 本身就占用一份许可，直到结果销毁或将许可移出。需要限制实际阻塞调用时，把许可移入工作闭包。只在等待协程中持有许可会在 `run_blocking` 提前返回时过早放行后继；若选择 `run_blocking_joined`，也可在等待协程中持有到调用结束。
