@@ -151,8 +151,10 @@ std::uint64_t http3_client_connection::connection_id() const noexcept {
 }
 
 void http3_client_connection::shutdown() noexcept {
+    if (std::exchange(race_->retired_, true)) {
+        return;
+    }
     unlink_idle();
-    race_->retired_ = true;
     race_->cancel(make_error_code(http_client_errc::closing));
     if (session_) {
         session_->retired_ = true;

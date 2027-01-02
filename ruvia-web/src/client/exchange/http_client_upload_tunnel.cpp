@@ -629,15 +629,12 @@ void abort_tunnel(detail::http_client_response_state* state, bool malformed) noe
     if (state == nullptr || state->pool_ == nullptr) {
         return;
     }
-    auto& output = state->tunnel()->output_;
-    if (output.stopped_ && !malformed) {
-        return;
-    }
     if (!state->memory_domain().worker().is_current()) {
         std::terminate();
     }
-    output.stop();
-    if ((!state->flags_.complete_ || malformed) && !state->flags_.abandoned_) {
+    // A peer can stop just the send half. Local abort must still cancel a
+    // blocked reader; abandon_response stops the output queue idempotently.
+    if (!state->flags_.complete_ || malformed) {
         state->pool_->abandon_response(*state, malformed);
     }
 }

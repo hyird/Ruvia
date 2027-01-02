@@ -817,6 +817,40 @@ TEST(Ruvia, db_query_result_cache_postgresql_single_write_respects_server_commit
     }
 }
 
+TEST(Ruvia, db_query_result_cache_postgresql_inconsistent_transaction_completion) {
+    using namespace ruvia;
+    using peer_type = test::backend_startup_peer;
+    for (const bool commit : {false, true}) {
+        for (const bool wrong_tag : {false, true}) {
+            std::vector<peer_type::postgres_reply> replies{
+                {.rows_ = {"cached"}},
+                {.column_ = "", .command_ = "BEGIN", .status_ = 'T'},
+                {.column_ = "", .command_ = "UPDATE 1", .status_ = 'T'},
+                {.column_ = "", .command_ = wrong_tag ? "UPDATE 1" : (commit ? "COMMIT" : "ROLLBACK"), .status_ = wrong_tag ? 'I' : 'T'},
+                {.rows_ = {"fresh"}},
+            };
+            peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::reaccept, std::move(replies));
+            run_cached_client(peer.config(), [commit](db_client& c) -> task<void> {
+                const auto db = c.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+                EXPECT_EQ(co_await read_one(db), "cached");
+                co_await expect_failure(db.in_transaction([commit](db_transaction& tx) -> task<void> {
+                    (void)co_await tx.execute("UPDATE records SET v = 'fresh'");
+                    if (!commit) {
+                        co_await tx.rollback();
+                    }
+                }),
+                    backend_error_code::protocol_error);
+                EXPECT_EQ(co_await read_one(db), commit ? "fresh" : "cached");
+                if (!commit) {
+                    const auto rows = co_await db.query("SELECT v FROM records");
+                    EXPECT_TRUE(rows.size() == 1U && rows.front().at("v").raw_text() == "fresh");
+                }
+            });
+            EXPECT_EQ(peer.startups(), 2U);
+        }
+    }
+}
+
 TEST(Ruvia, db_query_result_cache_postgresql_idle_expiry_before_commit_preserves_cache) {
     using namespace ruvia;
     using namespace std::chrono_literals;

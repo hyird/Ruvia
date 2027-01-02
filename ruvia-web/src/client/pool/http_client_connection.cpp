@@ -335,7 +335,9 @@ void http_client_connection::retain_idle_buffers() noexcept {
 }
 
 void http_client_connection::shutdown() noexcept {
-    retired_ = true;
+    if (std::exchange(retired_, true)) {
+        return;
+    }
     end_idle();
     idle_watch_signal_.notify();
 #ifdef RUVIA_ENABLE_HTTP2

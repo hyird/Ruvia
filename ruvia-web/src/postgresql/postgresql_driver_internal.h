@@ -104,8 +104,7 @@ task<bool> verify_described_shape(postgresql_pool& pool, std::size_t index, post
     postgresql_flight_results& results,
     PGresult* next_result,
     postgresql_result_shape shape,
-    db_rows* output,
-    bool require_commit = false);
+    db_rows* output);
 [[nodiscard]] postgresql_flight_end finish_flight(
     postgresql_statement_cache& statements,
     const postgresql_flight& flight,

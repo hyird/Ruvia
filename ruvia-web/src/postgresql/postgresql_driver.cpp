@@ -150,7 +150,7 @@ task<result_type> run_single_statement(
     const operation_deadline& deadline_value,
     db_statement_policy policy,
     db_statement_commit* commit,
-    bool require_commit = false) {
+    postgresql_single_boundary required = postgresql_single_boundary::none) {
     constexpr auto shape = std::is_same_v<result_type, db_rows> ? postgresql_result_shape::rows : postgresql_result_shape::command;
     const postgresql_params encoded(params);
     auto* connection = pool.slot(index).connection_;
@@ -192,7 +192,7 @@ task<result_type> run_single_statement(
                 co_await wait_for_postgresql(pool, index, db_socket_readiness::read, deadline_value);
                 (void)exchange_postgresql_io(*connection, false);
             }
-            const bool synced = consume_flight_result(pool, index, flight, results, PQgetResult(connection), shape, shape == postgresql_result_shape::rows ? &output : nullptr, require_commit);
+            const bool synced = consume_flight_result(pool, index, flight, results, PQgetResult(connection), shape, shape == postgresql_result_shape::rows ? &output : nullptr);
             if (commit != nullptr) {
                 if (results.failure_) {
                     *commit = db_statement_commit::none;
@@ -217,6 +217,19 @@ task<result_type> run_single_statement(
             throw postgresql_error(*connection, "PQexitPipelineMode", backend_error_code::protocol_error);
         }
 
+        // Only the framework's plain COMMIT/ROLLBACK must leave the session
+        // idle. A contradictory acknowledgement cannot rule out a commit.
+        if (required != postgresql_single_boundary::none && !results.failure_) {
+            const bool committed = results.boundary_ == db_statement_commit::confirmed;
+            const bool rolled_back = results.boundary_ == db_statement_commit::rolled_back;
+            const bool valid_tag = rolled_back || (committed && required == postgresql_single_boundary::commit);
+            if (!valid_tag || results.returned_rows_ || PQtransactionStatus(connection) != PQTRANS_IDLE) {
+                throw postgresql_protocol_failure("PostgreSQL transaction completion did not match the requested boundary");
+            }
+            if (required == postgresql_single_boundary::commit && rolled_back) {
+                results.failure_.emplace(backend_error_code::command_failed, db_driver::postgresql, "PostgreSQL transaction was not committed");
+            }
+        }
         const auto retry = may_retry && PQtransactionStatus(connection) == PQTRANS_IDLE
             ? postgresql_flight_retry::stale_before_execution
             : postgresql_flight_retry::forbidden;
@@ -594,8 +607,9 @@ task<db_exec_result> postgresql_driver::execute(pool_type& pool, std::size_t ind
     return run_single_statement<db_exec_result>(pool, index, sql, params, deadline_value, policy, commit);
 }
 
-task<db_exec_result> postgresql_driver::commit(pool_type& pool, std::size_t index, const operation_deadline& deadline_value, db_statement_commit& progress) {
-    return run_single_statement<db_exec_result>(pool, index, "COMMIT", {}, deadline_value, pool.config().statement_policy_, &progress, true);
+task<db_exec_result> postgresql_driver::finish_transaction(pool_type& pool, std::size_t index, const operation_deadline& deadline_value, db_statement_commit* commit) {
+    const auto required = commit ? postgresql_single_boundary::commit : postgresql_single_boundary::rollback;
+    return run_single_statement<db_exec_result>(pool, index, commit ? "COMMIT" : "ROLLBACK", {}, deadline_value, pool.config().statement_policy_, commit, required);
 }
 
 task<db_stream_start> postgresql_driver::start_stream(pool_type& pool, std::size_t index, db_c_str_view sql, std::span<const db_value> params, const operation_deadline& deadline_value, db_statement_commit& commit) {

@@ -242,7 +242,7 @@ struct postgresql_driver final {
     static task<db_rows> query(pool_type& pool, std::size_t slot, db_c_str_view sql, std::span<const db_value> params, const operation_deadline& deadline, db_statement_policy policy, db_statement_commit* commit = nullptr);
     static task<db_exec_result> execute(pool_type& pool, std::size_t slot, db_c_str_view sql, std::span<const db_value> params, const operation_deadline& deadline, db_statement_policy policy, db_statement_commit* commit = nullptr);
     static task<std::vector<db_pipeline_result>> execute_pipeline(pool_type& pool, std::size_t slot, db_pipeline_batch& batch, const operation_deadline& deadline);
-    static task<db_exec_result> commit(pool_type& pool, std::size_t slot, const operation_deadline& deadline, db_statement_commit& progress);
+    static task<db_exec_result> finish_transaction(pool_type& pool, std::size_t slot, const operation_deadline& deadline, db_statement_commit* commit);
     static task<db_stream_start> start_stream(pool_type& pool, std::size_t slot, db_c_str_view sql, std::span<const db_value> params, const operation_deadline& deadline, db_statement_commit& commit);
     static task<db_stream_step> read_stream_row(pool_type& pool, std::size_t slot, void*& result, db_rows_storage& row_storage, const operation_deadline& deadline);
     // Ends a stream before its rows ran out; on return the connection is closed.

@@ -836,7 +836,7 @@ TEST(Ruvia, http3_client_udp_tunnel_shutdown_and_reused_connection_retry) {
     ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
         shared_port_reservation res(io);
         std::size_t retry_attempts = 0, reset_attempts = 0, post_attempts = 0;
-        ruvia::async_event release_handler, tunnel_cancelled;
+        ruvia::async_event release_handler, tunnel_cancelled, disconnect_after_response;
         ruvia::stop_token upload_stop;
         ruvia::http_server server(
             loop,
@@ -872,6 +872,11 @@ TEST(Ruvia, http3_client_udp_tunnel_shutdown_and_reused_connection_retry) {
                 const auto sent = co_await s.response().send(ruvia::response::text("early"));
                 EXPECT_EQ(sent.body_bytes_, 5U);
                 (void)co_await release_handler.wait(s.worker(), {.stop_token_ = upload_stop});
+            } else if (path == "/early-disconnect") {
+                const auto sent = co_await s.response().send(ruvia::response::text("received"));
+                EXPECT_EQ(sent.body_bytes_, 8U);
+                EXPECT_EQ(co_await disconnect_after_response.wait(s.worker(), {.timeout_ = client_timeout, .stop_token_ = s.stop_token()}), ruvia::wait_status::value);
+                s.transport().abort();
             } else if (path == "/retry-once") {
                 ++retry_attempts == 1 ? s.transport().abort() : s.response().set(ruvia::response::text("retried-ok"));
             } else if (path == "/single-reset") {
@@ -969,6 +974,15 @@ TEST(Ruvia, http3_client_udp_tunnel_shutdown_and_reused_connection_retry) {
                     (void)co_await read_text(same);
                     EXPECT_FALSE((co_await rc.executor().post("/no-retry").body("payload").send()).has_value());
                     EXPECT_EQ(post_attempts, 1U);
+                    // Leave the request larger than the unread stream window
+                    // and the client's output budget. The only slot must be
+                    // released on peer close, not by the later write timeout.
+                    auto partial = unwrap_client(co_await rc.executor().post("/early-disconnect").body(std::string(2 * 1024 * 1024, 'x')).send());
+                    EXPECT_EQ(co_await read_text(partial), "received");
+                    disconnect_after_response.set();
+                    auto next = unwrap_client(co_await rc.executor().with_options({.timeout_ = 2s}).get("/hello").configure({.fresh_connection_ = true}).send());
+                    EXPECT_NE(next.connection_info().id_, partial.connection_info().id_);
+                    EXPECT_EQ(co_await read_text(next), "hello");
                 } catch (...) {
                     rerr = std::current_exception();
                 }

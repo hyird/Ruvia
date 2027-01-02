@@ -866,6 +866,15 @@ public:
         pool_.leave_lease_operation(statement_.connection_.slot());
     }
 
+    task<db_exec_result> finish(const operation_deadline& deadline, db_statement_commit* commit) {
+        const auto index = statement_.connection_.slot();
+        if constexpr (driver_type::driver == db_driver::postgresql) {
+            return driver_type::finish_transaction(pool_, index, deadline, commit);
+        } else {
+            return driver_type::execute(pool_, index, commit ? "COMMIT" : "ROLLBACK", {}, deadline, pool_.config_.statement_policy_, commit);
+        }
+    }
+
     task<void> recover(std::exception_ptr& failure) {
         const auto index = statement_.connection_.slot();
         auto& slot = pool_.slot(index);
@@ -875,7 +884,7 @@ public:
         if (statement_.recovery_ == db_transaction_recovery::retire_lease || (statement_.recovery_ == db_transaction_recovery::recover_at_savepoint && statement_.ended_transaction_)) {
             try {
                 pool_.leases_.throw_if_aborted(index);
-                (void)co_await driver_type::execute(pool_, index, "ROLLBACK", {}, timeout_.constrained_by(pool_.config_.command_timeout_), pool_.config_.statement_policy_);
+                (void)co_await finish(timeout_.constrained_by(pool_.config_.command_timeout_), nullptr);
             } catch (const std::bad_alloc&) {
                 throw;
             } catch (...) {
@@ -1131,7 +1140,6 @@ operation_abort_guard db_pool<driver_type>::watch_session_stop(db_transaction_st
 
 template <typename driver_type>
 task<void> db_pool<driver_type>::finish_transaction(db_connection_lease& connection, const operation_options& options, db_statement_commit* commit) {
-    const auto index = connection.slot();
     db_write_set unused_committed;
     // A rejected COMMIT can still need a rollback. A rejected ROLLBACK
     // already failed that cleanup: discard the session instead of retrying.
@@ -1141,13 +1149,7 @@ task<void> db_pool<driver_type>::finish_transaction(db_connection_lease& connect
     std::exception_ptr failure;
     try {
         const auto& command_timeout = operation.start(options);
-        if (commit == nullptr) {
-            (void)co_await driver_type::execute(*this, index, "ROLLBACK", {}, command_timeout, config_.statement_policy_);
-        } else if constexpr (driver_type::driver == db_driver::postgresql) {
-            (void)co_await driver_type::commit(*this, index, command_timeout, *commit);
-        } else {
-            (void)co_await driver_type::execute(*this, index, "COMMIT", {}, command_timeout, config_.statement_policy_, commit);
-        }
+        (void)co_await operation.finish(command_timeout, commit);
     } catch (...) {
         failure = std::current_exception();
     }

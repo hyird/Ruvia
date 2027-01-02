@@ -82,9 +82,8 @@ const env& application::env() const& noexcept {
 }
 
 application& application::set_env(ruvia::env environment) & {
-    ruvia::env retired = std::move(environment);
-    return detail::mutate_stopped_app(*this, *state_, "cannot change env while app is running", [&retired](detail::application_config& configuration) {
-        std::swap(configuration.env_, retired);
+    return detail::mutate_stopped_app(*this, *state_, "cannot change env while app is running", [&environment](detail::application_config& configuration) {
+        std::swap(configuration.env_, environment);
     });
 }
 
@@ -161,10 +160,6 @@ void application::request_stop() & noexcept {
     --state_value.runtime_controls_;
     state_value.lifecycle_changed_.notify_one();
 }
-
-}  // namespace ruvia
-
-namespace ruvia {
 
 namespace {
 

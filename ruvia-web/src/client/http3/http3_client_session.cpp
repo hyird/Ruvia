@@ -209,6 +209,11 @@ void http3_client_connection::session::wake() noexcept {
 }
 
 void http3_client_connection::session::close(std::error_code code) noexcept {
+    // A failed dial can own a socket before open_ is published. Shutdown
+    // must also reach unassigned streams waiting for a previous dial to retire.
+    if (!open_ && !connecting_ && (!socket_ || !socket_->is_open()) && code != http_client_errc::closing) {
+        return;
+    }
     unlink_owner_idle();
     open_ = false;
     if (connecting_ && !connect_error_) {
@@ -1031,7 +1036,9 @@ bool http3_client_stream::release_content() noexcept {
 task<bool> http3_client_stream::send_body(std::string_view bytes) {
     const auto* output = response_.output();
     const auto stopped = [this, output]() noexcept {
-        return retry_ || stop_sending_error_ || (output && output->stopped_);
+        // A completed early response survives peer disconnect. Its buffered
+        // request body must not wait for credit from the retired I/O loops.
+        return !owner_.open_ || retry_ || stop_sending_error_ || (output && output->stopped_);
     };
     begin_write();
     auto& quic = *owner_.quic_;

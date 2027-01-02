@@ -250,7 +250,7 @@ postgresql_flight queue_statement(
     return flight;
 }
 
-bool consume_flight_result(postgresql_pool& pool, std::size_t index, const postgresql_flight& flight, postgresql_flight_results& results, PGresult* next_result, postgresql_result_shape shape, db_rows* output, bool require_commit) {
+bool consume_flight_result(postgresql_pool& pool, std::size_t index, const postgresql_flight& flight, postgresql_flight_results& results, PGresult* next_result, postgresql_result_shape shape, db_rows* output) {
     auto& connection = *pool.slot(index).connection_;
     auto& statements = pool.slot(index).session_.statements_;
     const std::string_view operation = shape == postgresql_result_shape::rows ? "PostgreSQL query" : "PostgreSQL execute";
@@ -302,10 +302,6 @@ bool consume_flight_result(postgresql_pool& pool, std::size_t index, const postg
             results.boundary_ = db_statement_commit::confirmed;
         } else if (tag == "ROLLBACK") {
             results.boundary_ = db_statement_commit::rolled_back;
-        }
-        if (require_commit && results.boundary_ != db_statement_commit::confirmed) {
-            results.failure_.emplace(backend_error_code::command_failed, db_driver::postgresql, "PostgreSQL transaction was not committed");
-            return false;
         }
         results.affected_rows_ = postgresql_affected_rows(*result_value);
         return false;
