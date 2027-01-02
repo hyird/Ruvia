@@ -538,6 +538,32 @@ TEST(Ruvia, linked_options_keep_original_parents_and_deadline_during_allocation)
     check.operator()<ruvia::optional_operation_link>();
 }
 
+TEST(Ruvia, sleep_cancelled_during_timer_growth_completes_before_handoff) {
+    using namespace ruvia::test::scoped_spawn_allocation_tests;
+    ruvia::test::handoff_worker owner(1);
+    {
+        const ruvia::worker_runner_guard runner(owner.attachment_);
+        ruvia::worker_timer_registration pending;
+        ASSERT_TRUE(pending.schedule(owner.worker_, pending_deadline, [](ruvia::worker_timer_status) noexcept {}));
+        ruvia::stop_source source;
+        auto sleep = ruvia::sleep_until(owner.worker_, pending_deadline, source.token());
+        ASSERT_FALSE(sleep.await_ready());
+        const auto cancel = [&source] {
+            source.request_stop();
+        };
+        before_allocation = cancel;
+        const bool suspended = sleep.await_suspend(std::noop_coroutine());
+        before_allocation = nullptr;
+        EXPECT_FALSE(suspended);
+        if (suspended) {
+            owner.io_.poll();
+        }
+        EXPECT_EQ(sleep.await_resume(), ruvia::sleep_status::cancelled);
+        EXPECT_TRUE(pending.registered());
+    }
+    owner.stop_and_run();
+}
+
 TEST(Ruvia, operation_abort_guard_keeps_original_stop_during_timer_growth) {
     using namespace ruvia::test::scoped_spawn_allocation_tests;
     ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {

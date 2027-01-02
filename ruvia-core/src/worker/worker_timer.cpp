@@ -196,6 +196,13 @@ bool sleep_operation::await_suspend(std::coroutine_handle<> continuation) {
         on_end(wait_status::worker_stopping);
         return false;
     }
+    // Growing the timer queue can run user code. Do not hand off a sleep
+    // that already ended during setup or leave a timer borrowing its frame.
+    if (const auto ended = bounds_.ended()) {
+        bounds_.cancel_deadline();
+        on_end(*ended);
+        return false;
+    }
     if (bounds_.token().stoppable()) {
         cancellation_ = bounds_.deadline_cancellation();
         auto cancel_timer = [this]() noexcept {
