@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <exception>
 #include <future>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <semaphore>
@@ -1479,6 +1480,53 @@ TEST(RuviaDeathTest, worker_runtime_pool_and_group_reject_reentrant_join_without
 }
 
 #ifndef _WIN32
+template <typename source_type>
+void request_stop_on_bounded_stack(source_type& source) {
+    pthread_attr_t attr;
+    if (::pthread_attr_init(&attr) != 0) {
+        std::_Exit(EXIT_FAILURE);
+    }
+    pthread_t thread;
+    const auto stop_fn = [](void* target) -> void* {
+        static_cast<source_type*>(target)->request_stop();
+        return nullptr;
+    };
+    if (::pthread_attr_setstacksize(&attr, 64 * 1024) != 0 || ::pthread_create(&thread, &attr, stop_fn, &source) != 0) {
+        std::_Exit(EXIT_FAILURE);
+    }
+    ::pthread_attr_destroy(&attr);
+    if (::pthread_join(thread, nullptr) != 0) {
+        std::_Exit(EXIT_FAILURE);
+    }
+}
+
+TEST(RuviaDeathTest, nested_stop_groups_propagate_on_a_bounded_stack) {
+    const auto verify = [] {
+        ruvia::stop_source source;
+        ruvia::stop_source alternate;
+        auto token = source.token();
+        int calls = 0;
+        auto root = token.register_callback([&calls]() noexcept {
+            ++calls;
+        });
+        std::vector<std::unique_ptr<ruvia::stop_group>> chain;
+        for (int i = 0; i != 2048; ++i) {
+            chain.push_back(std::make_unique<ruvia::stop_group>(std::initializer_list<ruvia::stop_token>{token, alternate.token()}));
+            token = chain.back()->token();
+        }
+        auto leaf = token.register_callback([&chain, &calls]() noexcept {
+            ++calls;
+            chain.clear();
+        });
+        request_stop_on_bounded_stack(source);
+        EXPECT_TRUE(token.stop_requested());
+        EXPECT_TRUE(chain.empty());
+        EXPECT_EQ(calls, 2);
+        std::_Exit(::testing::Test::HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS);
+    };
+    ASSERT_EXIT(verify(), ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+}
+
 TEST(RuviaDeathTest, worker_group_stops_many_members_on_a_bounded_stack) {
     const auto verify = [] {
         std::vector<std::unique_ptr<ruvia::worker_runtime>> members;
@@ -1487,22 +1535,7 @@ TEST(RuviaDeathTest, worker_group_stops_many_members_on_a_bounded_stack) {
             members.push_back(std::make_unique<ruvia::worker_runtime>(ruvia::worker_runtime_options{.queue_capacity_ = 2}));
             group.add(*members.back());
         }
-        pthread_attr_t attr;
-        if (::pthread_attr_init(&attr) != 0) {
-            std::_Exit(EXIT_FAILURE);
-        }
-        pthread_t thread;
-        const auto stop_fn = [](void* target) -> void* {
-            static_cast<ruvia::worker_group*>(target)->request_stop();
-            return nullptr;
-        };
-        if (::pthread_attr_setstacksize(&attr, 64 * 1024) != 0 || ::pthread_create(&thread, &attr, stop_fn, &group) != 0) {
-            std::_Exit(EXIT_FAILURE);
-        }
-        ::pthread_attr_destroy(&attr);
-        if (::pthread_join(thread, nullptr) != 0) {
-            std::_Exit(EXIT_FAILURE);
-        }
+        request_stop_on_bounded_stack(group);
         for (const auto& m : members) {
             EXPECT_FALSE(m->worker().accepting());
         }

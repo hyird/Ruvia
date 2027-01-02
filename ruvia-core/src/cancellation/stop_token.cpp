@@ -62,6 +62,8 @@ private:
         stop_state_header(initially_stopped, initial_references) {}
     ~stop_state() = default;
 
+    [[nodiscard]] bool begin_stop_locked() noexcept;
+    [[nodiscard]] stop_state* drain_until_group(std::unique_lock<std::mutex>& lock) noexcept;
     // Requires mutex_ and a node still in the list.
     void detach_linked(stop_callback_node& node) noexcept;
     // Waits for a change to running_ or invocations_ with mutex_ held.
@@ -74,6 +76,9 @@ private:
     // thread running it.
     stop_callback_node* running_{nullptr};
     std::thread::id requester_;
+    // Only the winning requester walks this chain. Each suspended parent
+    // keeps its running_ claim until the downstream state finishes.
+    stop_state* upstream_{nullptr};
     // Requester stack records for registrations anchored to this state.
     // The same mutex guards this list, its sequence, and the wait epoch.
     stop_callback_invocation* invocations_{nullptr};
@@ -158,13 +163,52 @@ private:
     stop_callback_invocation* next_;
 };
 
-bool stop_state::request_stop() noexcept {
-    std::unique_lock lock(mutex_);
+bool stop_state::begin_stop_locked() noexcept {
     if ((flags_.load(std::memory_order_relaxed) & requested_flag) != 0) {
         return false;
     }
     flags_.fetch_or(requested_flag, std::memory_order_release);
     requester_ = std::this_thread::get_id();
+    return true;
+}
+
+bool stop_state::request_stop() noexcept {
+    std::unique_lock lock(mutex_);
+    if (!begin_stop_locked()) {
+        return false;
+    }
+
+    // Walk nested groups depth first without growing the requester stack or
+    // allocating during cancellation. The caller pins the root; each group
+    // edge pins its destination even if a callback destroys the whole chain.
+    auto* current = this;
+    for (;;) {
+        if (auto* downstream = current->drain_until_group(lock)) {
+            lock = std::unique_lock(downstream->mutex_);
+            if (downstream->begin_stop_locked()) {
+                downstream->upstream_ = current;
+                current = downstream;
+                continue;
+            }
+            lock.unlock();
+            downstream->release();
+        } else {
+            if (current == this) {
+                return true;
+            }
+            auto* parent = std::exchange(current->upstream_, nullptr);
+            lock.unlock();
+            current->release();
+            current = parent;
+        }
+        lock = std::unique_lock(current->mutex_);
+        current->running_ = nullptr;
+        current->notify_run_change();
+    }
+}
+
+// Returns a pinned child with the parent unlocked, or null with the lock held.
+stop_state* stop_state::drain_until_group(std::unique_lock<std::mutex>& lock) noexcept {
     const auto head_anchor = [this]() noexcept -> stop_state* {
         const auto* registration = head_->registration_target();
         return registration != nullptr ? as_stop_state(registration->invocation_state_.load(std::memory_order_acquire)) : nullptr;
@@ -194,8 +238,7 @@ bool stop_state::request_stop() noexcept {
             auto* const downstream = as_stop_state(node.state_target());
             downstream->retain();
             lock.unlock();
-            const stop_state_ref held(downstream);
-            (void)downstream->request_stop();
+            return downstream;
         } else {
             auto& registration = *node.registration_target();
             // Record the claim before reset can observe this slot as reusable.
@@ -227,7 +270,7 @@ bool stop_state::request_stop() noexcept {
         running_ = nullptr;
         notify_run_change();
     }
-    return true;
+    return nullptr;
 }
 
 bool stop_state::link(stop_callback_node& node) noexcept {
