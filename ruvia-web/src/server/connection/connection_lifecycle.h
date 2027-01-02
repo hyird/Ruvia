@@ -26,6 +26,7 @@
 #include "ruvia/connection_transport.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/detail/indexed_stream_table.h"
+#include "ruvia/detail/process_id.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_error.h"
 #include "ruvia/http_protocol.h"
@@ -211,27 +212,26 @@ inline void append_listener_stats(http_server_stats& total, const http_server_st
     }
 }
 
-// Process-wide monotonically increasing IDs cannot alias across workers,
-// hosts, or restarts. Exhaustion terminates rather than recycling a stale ID.
+// Several hosts can share a worker. Each host-worker pair consumes its own
+// process-unique ranges, keeping admission local between reservations.
 class connection_id_sequence final {
 public:
-    explicit connection_id_sequence(worker_id owner_worker_id = 0) noexcept :
-        prefix_(static_cast<std::uint64_t>(owner_worker_id) << 40U) {}
-
+    connection_id_sequence() = default;
     connection_id_sequence(const connection_id_sequence&) = delete;
     connection_id_sequence& operator=(const connection_id_sequence&) = delete;
 
     [[nodiscard]] std::uint64_t next() noexcept {
-        const auto seq = ++local_seq_;
-        if ((seq >> 40U) != 0) {
-            std::terminate();
+        if (next_ == end_) {
+            constexpr std::uint64_t count = 65536;
+            next_ = reserve_process_ids(count);
+            end_ = next_ + count;
         }
-        return prefix_ | seq;
+        return next_++;
     }
 
 private:
-    std::uint64_t prefix_{0};
-    std::uint64_t local_seq_{0};
+    std::uint64_t next_{0};
+    std::uint64_t end_{0};
 };
 
 enum class accept_error_action : std::uint8_t { retry,

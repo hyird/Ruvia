@@ -110,7 +110,7 @@ void http_server_state::require_open() const {
 
 void http_server_state::require_running() const {
     require_open();
-    if (!started_ || starting_) {
+    if (!started_) {
         throw std::logic_error("HTTP server is not started");
     }
 }
@@ -141,39 +141,23 @@ bool http_server_state::record_failure(const std::exception_ptr& error) noexcept
 
 task<void> http_server_state::prepare_start_owned(std::shared_ptr<http_server_state> self, const http_server_group_state& group, worker_capability_definitions capabilities, http_server_listener_sessions prepared) {
     self->require_current();
-    (void)self->mark_worker_touched();
     self->require_open();
-    if (self->started_ || self->starting_) {
-        throw std::logic_error("HTTP server can only start once");
-    }
-    self->starting_ = true;
-    activity active(*self);
     self->phase_ = http_server_worker_state::running;
-    std::exception_ptr failure;
-    try {
-        self->connections_.prepare(group.route_plan_.get());
-        self->require_open();
-        self->connections_.prepare_listeners(group.listeners_.entries(), std::move(prepared)
+    self->connections_.prepare(group.route_plan_.get());
+    self->require_open();
+    self->connections_.prepare_listeners(group.listeners_.entries(), std::move(prepared)
 #if defined(RUVIA_ENABLE_HTTP3)
-                                                                             ,
-            self->directory_.get()
+                                                                         ,
+        self->directory_.get()
 #endif
-        );
-        co_await self->capabilities_.start(std::move(capabilities));
-        if (!self->token_.stop_requested()) {
-            self->capabilities_.activate_retained_io();
-        }
-        self->require_open();
-        if (self.get() == &group.member() && group.configuration_->schedules_static_root_refresh()) {
-            self->tasks_.spawn(static_root_publisher_state::run_periodic(group.static_root_, self->worker_, self->token_));
-        }
-    } catch (...) {
-        failure = std::current_exception();
+    );
+    co_await self->capabilities_.start(std::move(capabilities));
+    if (!self->token_.stop_requested()) {
+        self->capabilities_.activate_retained_io();
     }
-    self->starting_ = false;
-    self->changed_.notify();
-    if (failure) {
-        std::rethrow_exception(failure);
+    self->require_open();
+    if (self.get() == &group.member() && group.configuration_->schedules_static_root_refresh()) {
+        self->tasks_.spawn(static_root_publisher_state::run_periodic(group.static_root_, self->worker_, self->token_));
     }
 }
 
@@ -249,7 +233,7 @@ void http_server_state::begin_close(std::shared_ptr<http_server_group_state> gro
 }
 
 task<void> http_server_state::cleanup([[maybe_unused]] http_server_group_state& group) {
-    while (starting_ || controls_) {
+    while (controls_ != 0) {
         co_await changed_.wait();
     }
     std::exception_ptr failure;

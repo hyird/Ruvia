@@ -106,8 +106,7 @@ class http_server_state final : public std::enable_shared_from_this<http_server_
             ++self_.controls_;
         }
         ~activity() {
-            --self_.controls_;
-            self_.changed_.notify();
+            self_.finish_control();
         }
     };
 
@@ -144,6 +143,11 @@ private:
     [[nodiscard]] bool closing() const noexcept {
         return close_gate_.load(std::memory_order_acquire) == close_gate::closing;
     }
+    void finish_control() noexcept {
+        if (--controls_ == 0 && closing()) {
+            changed_.notify();
+        }
+    }
     void begin_close(std::shared_ptr<http_server_group_state> group) noexcept;
     [[nodiscard]] task<void> cleanup(http_server_group_state& group);
 
@@ -173,7 +177,6 @@ private:
         closing,
     };
 
-    bool starting_{};
     bool started_{};
     std::atomic<close_gate> close_gate_{close_gate::untouched};
     std::mutex closed_mutex_;

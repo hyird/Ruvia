@@ -2,7 +2,9 @@
 #include <atomic>
 #include <coroutine>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -14,6 +16,7 @@
 #include <asio/post.hpp>
 
 #include "event_loop/worker_loop_gate.h"
+#include "ruvia/detail/process_id.h"
 #include "ruvia/detail/worker_capacity.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
@@ -23,9 +26,20 @@
 
 namespace ruvia::detail {
 
+std::uint64_t reserve_process_ids(std::uint64_t count) noexcept {
+    // Only uniqueness is shared; reserving IDs publishes no owner state.
+    static std::atomic<std::uint64_t> next{1};
+    auto first = next.load(std::memory_order_relaxed);
+    do {
+        if (first > (std::numeric_limits<std::uint64_t>::max)() - count) {
+            std::terminate();
+        }
+    } while (!next.compare_exchange_weak(first, first + count, std::memory_order_relaxed));
+    return first;
+}
+
 namespace {
 
-std::atomic<worker_id> g_next_worker_id{1};
 thread_local const worker_dispatcher* g_current_worker = nullptr;
 
 class io_context_run_guard final {
@@ -109,7 +123,7 @@ void worker_dispatcher::leave_worker(const worker_dispatcher* previous) const no
 worker_dispatcher::worker_dispatcher(asio::io_context& io_context, worker_queue_capacity capacity, ruvia::blocking_pool* pool) :
     io_context_(io_context),
     blocking_pool_(pool),
-    worker_id_(g_next_worker_id.fetch_add(1, std::memory_order_relaxed)),
+    worker_id_(reserve_process_ids(1)),
     task_queue_(capacity),
     completions_((std::clamp)(capacity.value(), std::size_t{16}, initial_resume_capacity_cap)),
     timers_(io_context, (std::min)(capacity.value(), initial_timer_capacity_cap)) {}

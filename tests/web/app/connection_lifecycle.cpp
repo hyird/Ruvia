@@ -191,6 +191,38 @@ TEST(Ruvia, connection_callbacks_can_stop_the_host_before_session_start) {
     }
 }
 
+TEST(Ruvia, retired_connection_id_cannot_close_a_new_host_on_the_same_worker) {
+    worker_pool_fixture rt(1);
+    asio::io_context io;
+    asio::ip::tcp::acceptor acceptor(io, {asio::ip::address_v4::loopback(), 0});
+    const auto endpoint = acceptor.local_endpoint();
+    std::uint64_t retired{};
+    for (unsigned run = 0; run != 2; ++run) {
+        asio::ip::tcp::socket peer(io);
+        peer.connect(endpoint);
+        std::uint64_t id{};
+        std::binary_semaphore entered{0};
+        ruvia::http_server server(rt.primary(), {.connection_ = [&id, &entered](ruvia::server_connection& connection) -> ruvia::task<void> {
+            id = connection.connection_id();
+            entered.release();
+            (void)co_await connection.read();
+        }});
+        rt.call0(server.add_connection_service(raw_cfg(endpoint.port())));
+        rt.call0(server.start());
+        rt.call0(server.adopt({.address_ = "127.0.0.1", .port_ = endpoint.port()}, acceptor.accept().release()));
+        ASSERT_TRUE(entered.try_acquire_for(5s));
+        EXPECT_NE(id, 0U);
+        if (run != 0) {
+            EXPECT_NE(id, retired);
+            EXPECT_FALSE(rt.call0(server.close_connection(retired)));
+        }
+        EXPECT_TRUE(rt.call0(server.close_connection(id)));
+        EXPECT_TRUE(peer_closed(peer));
+        rt.call0(server.shutdown());
+        retired = id;
+    }
+}
+
 TEST(Ruvia, connection_registry_closes_adopted_and_accepted_ids_and_retains_owned_state) {
     worker_pool_fixture rt;
     asio::io_context io;

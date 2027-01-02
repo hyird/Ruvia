@@ -348,17 +348,17 @@ task<void> http_server_group_state::prepare_worker(worker_ref caller, std::share
                 worker->options_.trusted_proxies_ = std::move(*proxies);
             }
             auto finish = receipt;
+            // One control covers startup through delivery of its completion,
+            // including a shutdown requested from inside a capability hook.
             ++worker->controls_;
             try {
                 auto operation = http_server_state::prepare_start_owned(worker, *this, capabilities, std::move(sessions));
                 ruvia::async_start(std::move(operation), asio::bind_executor(asio_executor(worker->worker_), std::move(finish).bind([worker](const auto& done, std::exception_ptr failure) {
-                    --worker->controls_;
-                    worker->changed_.notify();
+                    worker->finish_control();
                     done.complete(failure);
                 })));
             } catch (...) {
-                --worker->controls_;
-                worker->changed_.notify();
+                worker->finish_control();
                 throw;
             }
         } catch (...) {
