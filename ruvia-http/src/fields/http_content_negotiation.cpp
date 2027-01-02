@@ -1003,6 +1003,19 @@ bool media_offer::match_fragment(std::string_view& input) noexcept {
 }
 
 bool media_offer::constrain(std::string_view name, std::string_view value, bool open) noexcept {
+    // RFC 3676 §4: only flowed text/plain can satisfy a DelSp constraint.
+    // Neither DelSp nor Format on text/plain can match a quoted value
+    // continued across lines, since it necessarily contains a comma.
+    if (http_ascii_equals_ignore_case(parts_.type_, "text")) {
+        const bool plain = http_ascii_equals_ignore_case(parts_.subtype_, "plain");
+        const bool delsp = http_ascii_equals_ignore_case(name, "delsp");
+        if (delsp && !plain) {
+            return false;
+        }
+        if (open && plain && (delsp || http_ascii_equals_ignore_case(name, "format"))) {
+            return false;
+        }
+    }
     auto& state = partial_;
     const auto slots = parameters_.matching_slots(name);
     if (slots == 0) {
@@ -1027,9 +1040,6 @@ bool media_offer::constrain(std::string_view name, std::string_view value, bool 
     state.seen_ |= slots;
     if (!open) {
         return parameters_.contains(name, value, parts_, slots);
-    }
-    if (parts_.equals("text", "plain") && (http_ascii_equals_ignore_case(name, "format") || http_ascii_equals_ignore_case(name, "delsp"))) {
-        return false;
     }
     state.values_ = slots;
     state.position_ = std::has_single_bit(slots) ? 1 : 0;

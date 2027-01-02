@@ -1099,6 +1099,12 @@ TEST(Ruvia, accept_weights_are_generated_last_but_received_in_any_position) {
     EXPECT_EQ(other.quality(), 100);
 }
 
+TEST(Ruvia, delsp_cannot_select_unrelated_text_representations) {
+    EXPECT_EQ(media_quality({"text/*;delsp=yes;q=0, */*;q=0.4"}, "Text/CSV;DelSp=yes"), 400);
+    EXPECT_EQ(media_quality({R"(text/html;delsp="a)", R"(b";q=0.9, text/*;q=0.2)"}, R"(text/html;delsp="a, b")"), 200);
+    EXPECT_EQ(media_quality({"*/*;delsp=yes"}, "application/example;delsp=yes"), 1000);
+}
+
 TEST(Ruvia, accept_distinguishes_explicit_format_from_the_plain_text_default) {
     // RFC 9110 §12.5.1, Table 5 (verified erratum 7138).
     constexpr std::string_view field = "text/*;q=0.3, text/plain;q=0.7, text/plain;format=flowed, text/plain;format=fixed;q=0.4, */*;q=0.5";

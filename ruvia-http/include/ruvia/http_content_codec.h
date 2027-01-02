@@ -197,8 +197,9 @@ struct http_decoded_content_sink final {
     void (*append_)(void*, std::string_view);
 };
 
-// Decodes a validated, nonempty stack of non-identity codings (in application
-// order) into `sink`.
+// Decodes a nonempty stack of at most max_content_codings supported,
+// non-identity codings (in application order) into `sink`. An invalid stack,
+// zero memory budget or missing append callback throws std::invalid_argument.
 [[nodiscard]] std::optional<http_content_decode_error> decode_content_layers(std::span<const http_content_coding> codings, std::string_view input, http_content_decode_options options, http_decoded_content_sink sink);
 
 namespace detail {
@@ -214,9 +215,9 @@ class http_decode_chain;
 
 }  // namespace detail
 
-// A framed multi-layer Content-Encoding stream decoder. The caller supplies a
-// nonempty, validated stack without identity and owns the reservation until
-// destruction. Window growth charges it synchronously on the decoding thread.
+// A framed multi-layer Content-Encoding stream decoder. Stack and memory
+// requirements match decode_content_layers(). The caller owns the reservation
+// until destruction. Window growth charges it synchronously on the decoding thread.
 class http_content_coding_stack_decoder final {
 public:
     static constexpr std::size_t chunk_bytes = 16 * 1024;
@@ -248,7 +249,8 @@ public:
 
     // One retained chunk, between codecs or across a request read. Until
     // a full window is warranted, charge only the produced prefix. The
-    // returned view lasts until the next prepare() or window destruction.
+    // returned view lasts until the next prepare(), retain() or destruction.
+    // A chunk larger than limit throws std::invalid_argument before resizing.
     class window final {
     public:
         [[nodiscard]] std::span<char> prepare(std::span<char> scratch) const noexcept;

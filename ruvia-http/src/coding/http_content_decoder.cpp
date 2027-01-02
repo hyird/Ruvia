@@ -26,6 +26,20 @@ namespace {
 
 constexpr auto invalid_native_content = std::optional{http_content_decode_error::invalid_content};
 
+void validate_content_layers(std::span<const http_content_coding> codings, const http_content_decode_options& options) {
+    if (codings.empty() || codings.size() > max_content_codings) {
+        throw std::invalid_argument("invalid content-coding stack length");
+    }
+    for (const auto coding : codings) {
+        if (coding == http_content_coding::identity || http_content_coding_token(coding).empty()) {
+            throw std::invalid_argument("unsupported content-coding layer");
+        }
+    }
+    if (options.max_memory_bytes_ == 0) {
+        throw std::invalid_argument("HTTP content decoder memory budget must be positive");
+    }
+}
+
 struct native_decode_step final {
     std::size_t consumed_;
     std::size_t produced_;
@@ -423,6 +437,7 @@ http_content_coding_stack_decoder::http_content_coding_stack_decoder(std::span<c
     reservation_(context),
     resize_(resize),
     count_(static_cast<std::uint8_t>(codings.size())) {
+    validate_content_layers(codings, options);
     // With a shared budget, charge native state before the caller sizes
     // its output window against the remaining allowance.
     if (options.memory_ != nullptr) {
@@ -439,6 +454,12 @@ std::span<char> http_content_coding_stack_decoder::window::prepare(std::span<cha
 }
 
 std::string_view http_content_coding_stack_decoder::window::retain(std::string_view chunk, std::size_t limit, http_content_coding_stack_decoder& stream) {
+    if (chunk.size() > limit) {
+        throw std::invalid_argument("content decoding chunk exceeds window limit");
+    }
+    if (chunk.empty()) {
+        return {};
+    }
     if (chunk.data() == bytes_.get()) {
         return chunk;
     }
@@ -464,7 +485,8 @@ std::string_view http_content_coding_stack_decoder::window::retain(std::string_v
         capacity_ = capacity;
         stream.retained_bytes_ = total;
     }
-    std::memcpy(bytes_.get(), chunk.data(), chunk.size());
+    // A caller may retain a subview of a previously prepared window.
+    std::memmove(bytes_.get(), chunk.data(), chunk.size());
     return {bytes_.get(), chunk.size()};
 }
 
@@ -511,6 +533,10 @@ std::optional<http_content_decode_error> http_content_coding_stack_decoder::fini
 }
 
 std::optional<http_content_decode_error> decode_content_layers(std::span<const http_content_coding> codings, std::string_view input, http_content_decode_options options, http_decoded_content_sink sink) {
+    validate_content_layers(codings, options);
+    if (sink.append_ == nullptr) {
+        throw std::invalid_argument("content decoding requires an output sink");
+    }
     detail::http_decode_chain<detail::decode_input::complete> chain(codings, options);
     std::array<char, 16384> scratch;
     for (;;) {

@@ -1866,6 +1866,8 @@ HTTP/1.1 客户端在 `TE` 中只声明 `trailers` 或可解码的 `gzip`、`def
 
 #### 7.2.4 多层内容解码：`decode_content_layers` 与 `class http_content_coding_stack_decoder`
 
+两个入口均要求 `1..max_content_codings` 层，每层须是支持的非 `identity` 编码，且 `max_memory_bytes_` 必须大于零。`decode_content_layers` 还要求 `sink.append_` 非空。违反这些前置条件或向 `window::retain` 传入大于 `limit` 的块时抛 `std::invalid_argument`。
+
 | 符号 | 契约 |
 | --- | --- |
 | `http_content_decode_edge_bytes` | `4096`：`decode_content_layers()` 中相邻两层活动 coding 之间的固定中间窗口字节数。 |
@@ -3132,7 +3134,7 @@ Fail-Closed 默认语义：
 
 - 更具体的匹配覆盖较不具体的匹配，包括 `q=0` 排除；同等具体度取最高质量，与字段顺序无关。
 - `update_media_type(field, offered)`：`offered` 必须是合法媒体类型（不含通配），否则不更新。具体度依次为 `*/*` < `type/*` < `type/subtype`；同级时匹配的非 `q` 参数越多越具体。空参数槽不影响具体度与质量，非空参数即使位于 `q` 之后也约束候选类型。参数名大小写不敏感；`charset` 按 IANA 注册别名或 ASCII 大小写不敏感比较（支持合法的带引号别名）。其他参数值区分大小写，带引号值按解码后的字节比较。任一方的非空参数（含 `q`）超过 64 个时不匹配；非法 `q` 视为 `0`。
-- **`text/plain`**：候选表示未声明 `charset` 时按 `US-ASCII` 匹配（[RFC 6657 §4](https://www.rfc-editor.org/rfc/rfc6657.html#section-4)）。`format` 和 `delsp` 忽略 ASCII 大小写；缺省或未知 `format` 按 `fixed`，`delsp` 仅在 `format=flowed` 时生效，缺省或未知值按 `no`（[RFC 3676 §4](https://www.rfc-editor.org/rfc/rfc3676.html#section-4)）。未声明 `format` 时，`format=fixed` 只作回退，不计入匹配参数数目；同级同数时优先采用直接匹配的权重。例如 `Accept: text/plain;q=0.7, text/plain;format=fixed;q=0.4` 对 `text/plain` 和 `text/plain;format=fixed` 分别给出 `0.7` 和 `0.4`。
+- **`text/plain`**：候选表示未声明 `charset` 时按 `US-ASCII` 匹配（[RFC 6657 §4](https://www.rfc-editor.org/rfc/rfc6657.html#section-4)）。`format` 和 `delsp` 忽略 ASCII 大小写；缺省或未知 `format` 按 `fixed`。在 `text/*` 候选中，仅 `text/plain;format=flowed` 能满足 `delsp` 约束，此时缺省或未知值按 `no`（[RFC 3676 §4](https://www.rfc-editor.org/rfc/rfc3676.html#section-4)）。未声明 `format` 时，`format=fixed` 只作回退，不计入匹配参数数目；同级同数时优先采用直接匹配的权重。例如 `Accept: text/plain;q=0.7, text/plain;format=fixed;q=0.4` 对 `text/plain` 和 `text/plain;format=fixed` 分别给出 `0.7` 和 `0.4`。
 - **`message/external-body`**：`Accept` 匹配 `access-type`、`permission` 和 `mode` 时忽略 ASCII 大小写，文件名 `name` 仍区分大小写。实际 `Content-Type`（含 multipart 部件）须提供非空 `access-type` 和对应的非空定位参数：`ftp`、`anon-ftp`、`tftp` 要求 `name` 和 `site`，`local-file` 要求 `name`，`mail-server` 要求 `server`，`url` 要求 `url`。前三种访问方式的 `site` 须为完整 DNS 主机名，可带末尾根点，不接受裸简称或 IP 地址；`Accept` 匹配该主机名时忽略 ASCII 大小写。`Accept` 和 `Accept-Patch` 可只指定访问方式（[RFC 2046 §5.2.3](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.2.3)、[RFC 2017 §3](https://www.rfc-editor.org/rfc/rfc2017.html#section-3)）。
   - `Content-Type` 中可选的 `permission` 只接受 `read` 或 `read-write`。`ftp` 和 `anon-ftp` 的可选 `mode` 只接受 `ASCII`、`EBCDIC`、`IMAGE` 或 `LOCAL` 后接一位以上十进制数字；`tftp` 则只接受 `NETASCII`、`OCTET` 或 `MAIL`。这些值均忽略 ASCII 大小写，其他访问方式不套用 FTP 的 `mode` 规则。
   - `access-type=URL` 时，`url` 须带方案名和冒号，不接受相对路径、`mailto:`、非法 URI 字节或不完整的百分号编码。生成时用空格将长地址拆为每段不超过 40 字符的 URL-word；接收时允许更长的段，按 MIME 续段顺序还原。`Accept` 匹配时忽略双方 URL-word 间的空格和制表符，保留逗号及 `%20` 等编码字节。调用方仍须确认方案可用于取回指定类型的内容（[RFC 2017 §§2–3.1](https://www.rfc-editor.org/rfc/rfc2017.html#section-3.1)）。

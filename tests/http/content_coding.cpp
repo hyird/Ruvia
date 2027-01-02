@@ -197,6 +197,23 @@ TEST(RuviaHttpPublicApi, content_stack_commits_empty_eof_and_checks_the_full_int
     } budget;
     constexpr std::array stack{http_content_coding::gzip, http_content_coding::gzip};
     auto wire = gzip_compress(gzip_compress("body"));
+    std::array<http_content_coding, ruvia::max_content_codings + 1> deep;
+    deep.fill(http_content_coding::gzip);
+    constexpr std::array identity{http_content_coding::identity};
+    constexpr std::array unknown{static_cast<http_content_coding>(255)};
+    std::string decoded;
+    const ruvia::http_decoded_content_sink sink{&decoded, [](void* context, std::string_view chunk) {
+        static_cast<std::string*>(context)->append(chunk);
+    }};
+    using layers = std::span<const http_content_coding>;
+    ruvia::http_codec_memory exhausted(0);
+    for (const auto invalid : {layers{}, layers(deep), layers(identity), layers(unknown)}) {
+        EXPECT_THROW((void)ruvia::http_content_coding_stack_decoder(invalid, {}, budget), std::invalid_argument);
+        EXPECT_THROW((void)ruvia::http_content_coding_stack_decoder(invalid, {.memory_ = &exhausted}, budget), std::invalid_argument);
+        EXPECT_THROW((void)ruvia::decode_content_layers(invalid, wire, {.memory_ = &exhausted}, sink), std::invalid_argument);
+    }
+    EXPECT_THROW((void)ruvia::decode_content_layers(stack, wire, {}, {}), std::invalid_argument);
+    EXPECT_TRUE(decoded.empty());
     std::array<char, 64> scratch;
     for (const bool initialized : {false, true}) {
         ruvia::http_content_coding_stack_decoder decoder(stack, {}, budget);
@@ -216,6 +233,13 @@ TEST(RuviaHttpPublicApi, content_stack_commits_empty_eof_and_checks_the_full_int
     ruvia::http_content_coding_stack_decoder decoder(stack, {}, budget);
     EXPECT_THROW((void)decoder.decode(std::string_view(wire).substr(1), std::span<char>(wire), 1), std::invalid_argument);
     EXPECT_EQ(budget.retained_, 0U);
+
+    ruvia::http_content_coding_stack_decoder::window window;
+    EXPECT_THROW((void)window.retain("abc", 2, decoder), std::invalid_argument);
+    EXPECT_EQ(budget.retained_, 0U);
+    const auto first = window.retain("abcd", 4, decoder);
+    EXPECT_EQ(window.retain(first.substr(1), 4, decoder), "bcd");
+    EXPECT_EQ(budget.retained_, 4U);
 }
 
 TEST(RuviaHttpPublicApi, content_decoder_all_codings_streaming_limits_truncation_trailing_and_bombs) {
