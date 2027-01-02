@@ -2,7 +2,9 @@
 
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <csignal>
+#include <cstddef>
 #include <exception>
 #include <memory>
 #include <optional>
@@ -10,6 +12,7 @@
 #include <system_error>
 #include <utility>
 
+#include <asio/error.hpp>
 #include <asio/signal_set.hpp>
 
 #include "ruvia/asio_bridge.h"
@@ -21,15 +24,30 @@ namespace {
 
 constexpr std::array<int, 2> default_process_signals{SIGINT, SIGTERM};
 
-void validate_signal_list(std::span<const int> signals) {
+// Match the signal number domain used by Asio, including its fallback on
+// platforms without NSIG. Repeated entries are one subscription.
+#if defined(NSIG) && NSIG > 0
+constexpr int signal_limit = NSIG;
+#else
+constexpr int signal_limit = 128;
+#endif
+using signal_selection = std::bitset<signal_limit>;
+
+[[nodiscard]] signal_selection select_signals(std::span<const int> signals) {
     if (signals.empty()) {
         throw std::invalid_argument("process_signal_watcher requires at least one signal");
     }
+    signal_selection selected;
     for (const int signal_number : signals) {
         if (signal_number <= 0) {
             throw std::invalid_argument("process_signal_watcher requires positive signal numbers");
         }
+        if (signal_number >= signal_limit) {
+            throw std::system_error(asio::error::invalid_argument, "add");
+        }
+        selected.set(static_cast<std::size_t>(signal_number));
     }
+    return selected;
 }
 
 }  // namespace
@@ -45,9 +63,11 @@ struct process_signal_watcher::impl_type final : std::enable_shared_from_this<im
         if (!callback) {
             throw std::invalid_argument("process_signal_watcher requires a non-empty callback");
         }
-        validate_signal_list(signals);
+        // Both state allocation and signal registration can reenter the caller
+        // and retire the borrowed list. Snapshot it before either operation.
+        const auto selected = select_signals(signals);
         auto state = std::make_shared<impl_type>(std::move(worker));
-        state->start(signals, std::move(callback));
+        state->start(selected, std::move(callback));
         return state;
     }
 
@@ -60,16 +80,17 @@ struct process_signal_watcher::impl_type final : std::enable_shared_from_this<im
         }
     }
 
-    void start(std::span<const int> signals, callback_type&& callback) {
+    void start(const signal_selection& selected, callback_type&& callback) {
         if (!worker_.is_current()) {
             throw std::logic_error("process_signal_watcher must be constructed on its bound worker");
         }
         signals_.emplace(asio_context(worker_));
         try {
-            for (const int signal_number : signals) {
-                signals_->add(signal_number);
+            for (int signal_number = 1; signal_number < signal_limit; ++signal_number) {
+                if (selected.test(static_cast<std::size_t>(signal_number))) {
+                    signals_->add(signal_number);
+                }
             }
-            // A callback move can retire the caller's worker and signal list.
             callback_ = std::move(callback);
             if (!worker_.register_shutdown(shared_from_this(), &impl_type::shutdown_registration_)) {
                 throw std::runtime_error("cannot start process_signal_watcher on a stopping worker");

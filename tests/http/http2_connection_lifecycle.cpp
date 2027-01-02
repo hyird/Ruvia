@@ -713,17 +713,43 @@ TEST(Ruvia, http2_public_fatal_receive_errors_end_in_goaway) {
     }
     {
         // CVE-2024-27316: unbounded CONTINUATION flood ends with ENHANCE_YOUR_CALM.
-        auto server = started_server();
-        auto wire = make_frame(ruvia::http2_frame_type::headers, 0, 1);
+        auto server = started_server({.settings_ = {.max_non_progress_frames_ = 4000}});
+        auto wire = ping_frame() + make_frame(ruvia::http2_frame_type::headers, 0, 1);
         for (int i = 0; i != 1025; ++i) {
             append_frame(wire, ruvia::http2_frame_type::continuation, 0, 1);
         }
         EXPECT_EQ(server.feed(wire), ruvia::http2_feed_status::protocol_failure);
         EXPECT_EQ(server.connection_error(), ruvia::http2_error_code::enhance_your_calm);
-        const auto g = goaway_frames(ruvia::test::drain_output(server));
-        ASSERT_EQ(g.size(), 1U);
-        EXPECT_EQ(g[0].error_code_, static_cast<std::uint32_t>(ruvia::http2_error_code::enhance_your_calm));
+        // The incomplete request was admitted, but queued control work
+        // must not resume after a fatal receive error.
+        EXPECT_EQ(ruvia::test::drain_output(server), goaway_frame_wire(1, ruvia::http2_error_code::enhance_your_calm));
+        server.terminate(ruvia::http2_error_code::internal_error);
+        EXPECT_FALSE(server.wants_write());
     }
+}
+
+TEST(Ruvia, http2_termination_preserves_native_allocation_exception_and_stays_terminal) {
+    struct allocation_failure {};
+    bool fail = false;
+    ruvia::http_codec_memory memory(SIZE_MAX, {
+                                                  &fail,
+                                                  [](std::size_t bytes, std::size_t alignment, void* context) -> void* {
+        if (*static_cast<bool*>(context)) {
+            throw allocation_failure{};
+        }
+        return ::operator new(bytes, std::align_val_t{alignment});
+    },
+                                                  [](void* pointer, std::size_t, std::size_t alignment, void*) noexcept {
+        ::operator delete(pointer, std::align_val_t{alignment});
+    },
+                                              });
+    auto server = started_server({.memory_ = {.budget_ = &memory}});
+    fail = true;
+    EXPECT_THROW(server.terminate(ruvia::http2_error_code::cancel), allocation_failure);
+    fail = false;
+    EXPECT_EQ(server.connection_error(), ruvia::http2_error_code::cancel);
+    server.terminate(ruvia::http2_error_code::internal_error);
+    EXPECT_FALSE(server.wants_write());
 }
 
 TEST(Ruvia, http2_public_data_credit_merge_contracts) {

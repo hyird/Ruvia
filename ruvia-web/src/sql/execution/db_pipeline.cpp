@@ -14,7 +14,6 @@
 #include "ruvia/db_query.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
-#include "ruvia/server_observation.h"
 #include "sql/cache/db_query_cache.h"
 #include "sql/execution/db_pool.h"
 #include "sql/query/db_compiled_plan.h"
@@ -123,7 +122,6 @@ task<std::vector<db_pipeline_result>> db_pipeline::flush() && {
 }
 
 task<std::vector<db_pipeline_result>> db_pipeline::flush_pooled_task(detail::db_pool_ref_type client, detail::db_query_cache_state* cache, request_io_metrics* io_metrics, operation_options options, stop_token request_stop, std::vector<detail::db_pipeline_command> commands) {
-    scoped_request_io_timer timer(io_metrics, "db");
     if (commands.empty()) {
         co_return std::vector<db_pipeline_result>{};
     }

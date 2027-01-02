@@ -61,10 +61,21 @@ public:
     class receipt final {
     public:
         void complete(std::exception_ptr failure = {}) const noexcept {
-            std::lock_guard lock(state_->mutex_);
-            ++state_->completed_;
-            if (!state_->failure_) {
-                state_->failure_ = std::move(failure);
+            std::exception_ptr first;
+            {
+                std::lock_guard lock(state_->mutex_);
+                ++state_->completed_;
+                if (!failure) {
+                    return;
+                }
+                if (!state_->failure_) {
+                    state_->failure_ = failure;
+                    return;
+                }
+                first = state_->failure_;
+            }
+            if (!equivalent_failures(first, failure)) {
+                report_unhandled_failure("runtime control", std::move(failure));
             }
         }
         template <typename function_type>

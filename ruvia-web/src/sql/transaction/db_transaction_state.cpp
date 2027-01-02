@@ -396,8 +396,6 @@ task<std::vector<db_pipeline_result>> db_pipeline::flush_transaction_task(std::w
     }
     detail::db_transaction_state::operation_guard_type operation(state->operation_);
     operation.start();
-    auto* io_metrics = state->io_metrics_;
-    scoped_request_io_timer timer(io_metrics, "db");
     auto linked = admit_transaction_operation(state->active_savepoint_scope_, operation, std::move(options));
     auto& lease_value = operation.lease();
     auto transaction = transaction_statement(*state, lease_value);
@@ -405,6 +403,7 @@ task<std::vector<db_pipeline_result>> db_pipeline::flush_transaction_task(std::w
     std::vector<db_pipeline_result> results;
     std::exception_ptr failure;
     try {
+        scoped_request_io_timer timer(commands.empty() ? nullptr : state->io_metrics_, "db");
         results = co_await detail::visit_db_pool(lease_value.connection_.pool(), [&](auto& client) {
             return client.execute_pipeline_on_transaction_slot(transaction, batch, linked.options());
         });

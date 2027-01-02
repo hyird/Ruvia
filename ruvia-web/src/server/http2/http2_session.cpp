@@ -160,6 +160,9 @@ task<http_connection_close> http2_sans_io_session_engine::run(stream_type& strea
         if (!reader_failure) {
             throw;
         }
+        if (const auto writer_failure = std::current_exception(); writer_failure != reader_failure) {
+            engine.session_.options_.connection_failure_.invoke(engine.base_services_.remote_address(), writer_failure);
+        }
     }
     if (reader_failure) {
         std::rethrow_exception(reader_failure);

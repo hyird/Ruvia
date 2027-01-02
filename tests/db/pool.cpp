@@ -42,6 +42,7 @@
 #endif
 #include "ruvia/router.h"
 #include "ruvia/routes.h"
+#include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_group.h"
 #include "ruvia/test_app.h"
@@ -872,6 +873,47 @@ TEST(Ruvia, db_stream_cannot_publish_a_lease_after_request_scope_seals) {
     });
     const auto result = app.dispatch(test_request::get("/stream"));
     EXPECT_EQ(result.body(), "closed");
+}
+
+TEST(Ruvia, db_live_pooled_pipeline_records_one_outbound_operation_per_nonempty_flush) {
+    bool ran = false;
+    for (const auto driver : database_drivers) {
+        const auto config = test::live_db_config(driver == db_driver::postgresql ? "RUVIA_PG_PREPARED_PORT" : "RUVIA_MARIA_PREPARED_PORT", driver);
+        if (!config) {
+            continue;
+        }
+        ran = true;
+        test_app app;
+        app.install(use_db(*config)).on_not_found([](context& c) -> task<http_response> {
+            const auto executor = db(c);
+            auto batch = executor.pipeline();
+            batch.query("SELECT 1").query("SELECT 2");
+            const auto results = co_await batch.flush();
+            EXPECT_EQ(results.size(), 2U);
+            EXPECT_TRUE((co_await batch.flush()).empty());
+            const auto* metrics = c.worker_services().io_metrics();
+            if (metrics == nullptr) {
+                throw std::logic_error("missing request I/O metrics");
+            }
+            EXPECT_EQ(metrics->find("db").count_, 1U);
+            co_await executor.in_transaction([metrics](db_transaction& tx) -> task<void> {
+                const auto before = metrics->find("db").count_;
+                EXPECT_TRUE((co_await tx.pipeline().flush()).empty());
+                EXPECT_EQ(metrics->find("db").count_, before);
+            });
+            auto stream = co_await executor.query_stream("SELECT 1");
+            co_await stream.close();
+            const auto closed = metrics->find("db").count_;
+            co_await stream.close();
+            EXPECT_EQ(metrics->find("db").count_, closed);
+            co_return response::text("ok");
+        });
+        const auto result = app.dispatch(test_request::get("/batch"));
+        EXPECT_EQ(result.body(), "ok");
+    }
+    if (!ran) {
+        GTEST_SKIP() << "Set RUVIA_PG_PREPARED_PORT or RUVIA_MARIA_PREPARED_PORT";
+    }
 }
 
 TEST(Ruvia, db_live_handler_deadline_bounds_registered_and_borrowed_queries) {

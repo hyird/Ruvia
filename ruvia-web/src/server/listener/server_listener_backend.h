@@ -93,6 +93,9 @@ template <typename function_type>
 
 [[nodiscard]] inline std::exception_ptr listener_control_round_failure(const runtime_control_completion& completion, bool posted, std::size_t targets, const char* message, std::exception_ptr posting_failure = {}) noexcept {
     if (auto failure = completion.failure()) {
+        if (posting_failure && !equivalent_failures(failure, posting_failure)) {
+            report_unhandled_failure("listener control dispatch", std::move(posting_failure));
+        }
         return failure;
     }
     if (posting_failure) {

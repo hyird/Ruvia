@@ -113,7 +113,6 @@ task<void> db_stream_result::close(operation_options operation) & {
 
 template <bool reading>
 task<std::conditional_t<reading, std::optional<db_row>, void>> db_stream_result::state_type::run(request_io_metrics* io_metrics, state_type& state, operation_guard_type pending, operation_options overrides, stop_token request_stop) {
-    scoped_request_io_timer timer(io_metrics, "db");
     operation_guard_type operation(std::move(pending));
     if constexpr (!reading) {
         if (operation.finished()) {
@@ -132,6 +131,7 @@ task<std::conditional_t<reading, std::optional<db_row>, void>> db_stream_result:
     }
     std::exception_ptr failure;
     try {
+        scoped_request_io_timer timer(io_metrics, "db");
         // The inherited token already includes request cancellation.
         linked_operation_options linked(effective, replaces_user_stop ? request_stop : stop_token{});
         auto& connection = lease.connection_;

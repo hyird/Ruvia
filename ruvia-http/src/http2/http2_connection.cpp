@@ -32,6 +32,7 @@
 #include "multiplexed/http_c_library_memory.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/detail/http2_wire.h"
 #include "ruvia/http2_frame.h"
 #include "ruvia/http_multiplexed_stream.h"
 #include "ruvia/http_protocol.h"
@@ -303,8 +304,7 @@ void http2_engine::fail_connection(http2_error_code error) {
         return;
     }
     // Queues GOAWAY(error) and makes nghttp2 ignore every later inbound frame.
-    // An allocation failure here only loses the GOAWAY; the state is already terminal.
-    (void)nghttp2_session_terminate_session(session_.get(), static_cast<std::uint32_t>(error));
+    memory_.throw_if_nomem(nghttp2_session_terminate_session(session_.get(), static_cast<std::uint32_t>(error)), NGHTTP2_ERR_NOMEM);
 }
 
 void http2_engine::fail_on_nghttp2_error(int error) {
@@ -322,18 +322,33 @@ void http2_engine::fail_on_nghttp2_error(int error) {
         default:
             break;
     }
-    fail_connection(code);
+    if (!nghttp2_is_fatal(error)) {
+        fail_connection(code);
+        return;
+    }
+    // NGHTTP2_ERR_FATAL permits only session_del from here on. In
+    // particular, neither terminate_session nor mem_send2 is legal.
+    const bool first = record_failure(code);
     if (failure) {
         std::rethrow_exception(failure);
     }
     memory_.throw_if_nomem(error, NGHTTP2_ERR_NOMEM);
+    if (first) {
+        // RFC 9113 §6.8: emit the terminal GOAWAY from our own admission
+        // boundary, without flushing any pending work in the failed codec.
+        std::array<std::byte, http2_frame_header_bytes + 8> frame;
+        write_http2_wire_frame_header(frame, 8, NGHTTP2_GOAWAY, 0, 0);
+        write_http2_stream_id(std::span(frame).subspan(http2_frame_header_bytes), last_peer_stream_id_);
+        write_http2_stream_id(std::span(frame).last(4), static_cast<std::uint32_t>(code));
+        output_.append_segment(as_chars(frame), {});
+    }
 }
 
 void http2_engine::check_nghttp2(int result) {
     if (result >= 0) {
         return;
     }
-    if (result == NGHTTP2_ERR_NOMEM || nghttp2_is_fatal(result)) {
+    if (nghttp2_is_fatal(result)) {
         fail_on_nghttp2_error(result);
         throw std::runtime_error(nghttp2_strerror(result));
     }
@@ -545,15 +560,9 @@ http2_feed_status http2_connection::feed(borrowed_text input) & {
     }
     const auto error = engine.receive_input(input.view());
     if (error < 0) {
-        try {
-            engine.fail_on_nghttp2_error(error);
-        } catch (...) {
-            try {
-                engine.flush_session();
-                // NOLINTNEXTLINE(bugprone-empty-catch): the original failure wins.
-            } catch (...) {
-            }
-            throw;
+        engine.fail_on_nghttp2_error(error);
+        if (nghttp2_is_fatal(error)) {
+            return http2_feed_status::protocol_failure;
         }
     }
     engine.flush_session();

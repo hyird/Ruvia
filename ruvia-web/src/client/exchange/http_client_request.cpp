@@ -1028,6 +1028,12 @@ namespace {
             }
         }
     }
+    if (validator) {
+        // The validator can cancel this operation or close the client.
+        if (auto failure = lease.failure(result, stop, timeout)) {
+            co_return tl::unexpected(std::move(*failure));
+        }
+    }
     std::ranges::sort(addresses);
     const auto unique_range = std::ranges::unique(addresses);
     addresses.erase(unique_range.begin(), unique_range.end());

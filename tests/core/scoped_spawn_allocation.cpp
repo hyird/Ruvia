@@ -1,6 +1,7 @@
 #include <array>
 #include <chrono>
 #include <coroutine>
+#include <csignal>
 #include <cstddef>
 #include <memory>
 #include <new>
@@ -417,20 +418,23 @@ TEST(Ruvia, channel_receivers_keep_their_original_worker_during_allocation) {
     other.stop_and_run();
 }
 
-TEST(Ruvia, process_signal_watcher_keeps_original_worker_during_allocation) {
+TEST(Ruvia, process_signal_watcher_keeps_original_worker_and_signals_during_allocation) {
     ruvia::test::handoff_worker owner;
     auto endpoint = owner.worker_;
     auto capture = std::make_shared<int>();
     const std::weak_ptr<int> lifetime = capture;
     {
         const ruvia::worker_runner_guard runner(owner.attachment_);
-        const auto release = [&endpoint] {
+        std::array signals{SIGINT, SIGTERM};
+        const auto release = [&endpoint, &signals] {
             endpoint = {};
+            signals.fill(-1);
         };
         before_allocation = release;
-        ruvia::process_signal_watcher watcher(endpoint, [held = std::move(capture)](int) {});
+        ruvia::process_signal_watcher watcher(endpoint, signals, [held = std::move(capture)](int) {});
         before_allocation = nullptr;
         EXPECT_FALSE(endpoint.valid());
+        EXPECT_EQ(signals.front(), -1);
         EXPECT_FALSE(lifetime.expired());
         watcher.cancel();
         EXPECT_TRUE(lifetime.expired());

@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include "request_fixture.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_cors.h"
@@ -34,7 +35,7 @@ using ruvia::http_header_view;
 using header_expect = std::pair<std::string_view, std::optional<std::string_view>>;
 
 auto make_req(std::string_view method, std::string_view target, std::initializer_list<http_header_view> headers) {
-    return ruvia::make_http_request(method, target, std::span<const http_header_view>(headers.begin(), headers.size()), {}).value();
+    return ruvia::test::unwrap_request(ruvia::make_http_request(method, target, std::span(headers)));
 }
 
 void expect_headers(const ruvia::http_header_range_view& headers, std::initializer_list<header_expect> expected) {

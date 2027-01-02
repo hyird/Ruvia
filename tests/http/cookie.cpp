@@ -262,8 +262,9 @@ TEST(RuviaHttpPublicApi, cookie_wire_round_trips_quotes_paths_and_expiry_precede
     const auto hdr = jar1.format_cookie_header("/account/receipt", true, jan1);
     EXPECT_EQ(hdr, R"(ID="=Ab%2F=="; empty=; id="")");
     const std::array req_h{http_header_view{"Cookie", hdr}};
-    const auto req = ruvia::make_http_request("GET", "/account/receipt", req_h, {}).value();
-    EXPECT_TRUE(req.cookie("ID") == R"("=Ab%2F==")" && req.cookie("empty") == std::string_view{} && req.cookie("id") == R"("")" && !req.cookie("Id"));
+    const auto req = ruvia::make_http_request("GET", "/account/receipt", req_h);
+    ASSERT_TRUE(req);
+    EXPECT_TRUE(req->cookie("ID") == R"("=Ab%2F==")" && req->cookie("empty") == std::string_view{} && req->cookie("id") == R"("")" && !req->cookie("Id"));
 
     // HTTP/1 wire round-trip preserving empty/quoted values across nested paths.
     ruvia::http_response r2;

@@ -1033,6 +1033,31 @@ TEST(Ruvia, http_client_dns_replacement_during_connect_prevents_stale_reuse) {
     });
 }
 
+TEST(Ruvia, http_client_dns_validation_observes_cancellation_before_publication) {
+    using namespace origin_routing_tests;
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    auto att = ruvia::worker_attachment(io);
+    ruvia::stop_source refresh_stop;
+    ruvia::stop_source resolve_stop;
+    auto validator = std::make_shared<const ruvia::http_client_address_validator>([&refresh_stop, &resolve_stop](const ruvia::ip_address& address, ruvia::port_number) {
+        if (address == ruvia::ip_address("127.0.0.1")) {
+            refresh_stop.request_stop();
+        } else {
+            resolve_stop.request_stop();
+        }
+        return true;
+    });
+    run_client(att, {}, {.base_url_ = "http://127.0.0.1", .address_validator_ = std::move(validator)}, [&refresh_stop, &resolve_stop](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
+        const auto executor = client.executor();
+        const auto before = executor.dns_snapshot();
+        const auto refreshed = co_await executor.with_options({.stop_token_ = refresh_stop.token()}).refresh_dns();
+        EXPECT_TRUE(!refreshed && refreshed.error().code() == std::errc::operation_canceled);
+        EXPECT_EQ(executor.dns_snapshot(), before);
+        const auto resolved = co_await executor.resolve_dns("127.0.0.2", {.stop_token_ = resolve_stop.token()});
+        EXPECT_TRUE(!resolved && resolved.error().code() == std::errc::operation_canceled);
+    });
+}
+
 TEST(Ruvia, http_client_dns_snapshot_refresh_concurrency_resolve_and_off_worker_rejection) {
     using namespace origin_routing_tests;
     // 1. Dial-host capitalization preserves DNS snapshot.

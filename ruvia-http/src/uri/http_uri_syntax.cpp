@@ -641,9 +641,13 @@ std::optional<std::string> normalize_http_url(std::string_view value, http_url_n
     const auto host_begin = result.size();
     detail::append_normalized_uri_host(parsed->authority().host(), result);
     if (options.strip_trailing_host_dot_ && result.back() == '.') {
-        result.pop_back();
-        if (result.size() == host_begin) {
+        const auto name = std::string_view(result).substr(host_begin, result.size() - host_begin - 1);
+        if (name.empty()) {
             return std::nullopt;
+        }
+        // A dot in a non-DNS reg-name is data, not a root label.
+        if (detail::is_dns_host_name(name)) {
+            result.pop_back();
         }
     }
     if (const auto port = parsed->authority().port(); port.has_value() && (!options.strip_default_port_ || port->value() != default_port)) {

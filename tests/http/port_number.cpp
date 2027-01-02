@@ -134,6 +134,11 @@ TEST(RuviaHttp, host_port_split_and_authority_syntax) {
 TEST(RuviaHttp, url_normalization_folds_unreserved_host_escapes_before_removing_root_dot) {
     EXPECT_EQ(ruvia::normalize_http_url("HTTPS://%45XAMPLE%2etest%2E:00443/P%41th?q=%2f#%61"), "https://example.test/P%41th?q=%2f#%61");
     EXPECT_EQ(ruvia::normalize_http_url("http://A%2fb%21%2E", {.strip_trailing_host_dot_ = false}), "http://a%2Fb%21./");
+    EXPECT_EQ(ruvia::normalize_http_url("http://A%2fb%21%2E"), "http://a%2Fb%21./");
+    EXPECT_EQ(ruvia::normalize_http_url("https://127.0.0.1%2e:443"), "https://127.0.0.1./");
+    EXPECT_EQ(ruvia::normalize_http_url("https://Example.test%2e./"), "https://example.test../");
+    EXPECT_EQ(ruvia::normalize_http_url("https://Example.test./", {.strip_trailing_host_dot_ = false}), "https://example.test./");
+    EXPECT_FALSE(ruvia::normalize_http_url("https://%2e/"));
 }
 
 TEST(RuviaHttp, generated_origins_normalize_hosts_without_changing_authority_spelling) {

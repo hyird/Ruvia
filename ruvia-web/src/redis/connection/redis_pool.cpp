@@ -659,12 +659,12 @@ task<void> redis_pool::execute_wire(redis_request_wire wire, redis_reply_target 
 }
 
 task<std::vector<redis_value>> redis_pool::execute_pipeline(redis_batch_wire commands, operation_options options, request_io_metrics* io_metrics, redis_batch_mode mode) {
-    scoped_request_io_timer timer(io_metrics, "redis");
     const auto count = commands.size();
     if (mode == redis_batch_mode::pipeline && count == 0) {
         co_return std::vector<redis_value>{};
     }
 
+    scoped_request_io_timer timer(io_metrics, "redis");
     const operation_deadline operation_timeout_value(options.timeout_);
     const auto lease = co_await admission_.acquire(operation_timeout_value, config_.acquire_timeout_, options.stop_token_);
     const auto slot = lease.slot();

@@ -168,7 +168,12 @@ void http3_connection::impl::schedule_response(stream_state& stream, const std::
 http3_connection::impl::stream_state* http3_connection::impl::find_outbound_stream(http_stream_id stream_id) noexcept {
     const auto native_id = transport_stream_id(stream_id, {.write_ = true});
     auto* stream = native_id ? find_stream(*native_id) : nullptr;
-    return stream != nullptr && !stream->write_aborted() ? stream : nullptr;
+    // QUIC may already have consumed the request ID before submission.
+    // Its shutdown record has no native request writer (RFC 9114 §4.1).
+    if (!stream || stream->write_aborted() || (role_ == http_connection_role::client && !stream->message_.head_submitted())) {
+        return nullptr;
+    }
+    return stream;
 }
 
 int http3_connection::impl::resume_body_stream(stream_state& stream) noexcept {
@@ -439,8 +444,13 @@ http_submit_status http3_connection::submit_priority_update(http_stream_id strea
     if (impl_->role_ != http_connection_role::client || !impl_->control_streams_bound() || !native_id || (*native_id & 3) != 0) {
         return http_submit_status::invalid_state;
     }
+    const auto* stream = impl_->find_stream(*native_id);
+    if (!stream) {
+        // A retired request remains closed, unlike a never-submitted ID.
+        return impl_->request_ids_.available_slot(*native_id) ? http_submit_status::invalid_state : http_submit_status::closed;
+    }
     // QUIC FIN ends scheduling even when QPACK still blocks the response.
-    if (const auto* stream = impl_->find_stream(*native_id); stream && !stream->read_open_on_transport()) {
+    if (!stream->message_.head_submitted() || !stream->read_open_on_transport()) {
         return http_submit_status::closed;
     }
     const auto encoded = detail::http_priority_text(fields);

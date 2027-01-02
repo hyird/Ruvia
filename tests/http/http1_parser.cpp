@@ -1251,6 +1251,7 @@ TEST(Ruvia, http1_request_parser_honors_proxy_preserve_utf8_target_policy) {
         EXPECT_TRUE(is_failure(proxy_parser.parse(wire), http_parse_error::invalid_request_target)) << bad_target;
     }
 
-    const auto built = ruvia::make_http_request({.method_ = "GET", .target_ = utf8_target, .request_target_policy_ = proxy_policy}).value();
-    EXPECT_TRUE(built.path() == "/\xE6\x96\x87\xE6\xA1\xA3/[v1]" && built.raw_query() == "k=\xE5\x80\xBC|2");
+    const auto built = ruvia::make_http_request({.method_ = "GET", .target_ = utf8_target, .request_target_policy_ = proxy_policy});
+    ASSERT_TRUE(built);
+    EXPECT_TRUE(built->path() == "/\xE6\x96\x87\xE6\xA1\xA3/[v1]" && built->raw_query() == "k=\xE5\x80\xBC|2");
 }

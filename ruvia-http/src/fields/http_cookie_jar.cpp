@@ -147,7 +147,7 @@ bool http_cookie_jar::cookie_domain_matches(std::string_view host, std::string_v
         host.remove_suffix(1);
         domain.remove_suffix(1);
     }
-    return is_valid_dns_domain_name(host) && !detail::parse_ipv4_address(host) && is_dns_subdomain_of(host, domain);
+    return detail::is_dns_host_name(host) && is_dns_subdomain_of(host, domain);
 }
 
 bool http_cookie_jar::cookie_path_matches(std::string_view request_path, std::string_view cookie_path) noexcept {

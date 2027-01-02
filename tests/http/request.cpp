@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include "content_decoding_fixture.h"
+#include "request_fixture.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http1_chunked_body.h"
 #include "ruvia/http_authority.h"
@@ -97,7 +98,7 @@ struct target_origin_snapshot final {
 
 target_origin_snapshot decide_origin(std::string_view method, std::string_view target, std::string_view host, http_target_origin_connection connection) {
     const std::array headers{http_header_view("Host", host)};
-    const auto request = make_http_request(method, target, headers, {}).value();
+    const auto request = ruvia::test::unwrap_request(make_http_request(method, target, headers));
     const auto origin = plan_http_target_origin(request, connection);
     const auto addr = origin.address();
     return {origin.action(), origin.host_kind(), std::string(origin.host()), std::vector<std::uint8_t>(addr.begin(), addr.end())};
@@ -494,10 +495,13 @@ TEST(Ruvia, request_lifecycle_parsing_and_recipient_field_rules) {
     EXPECT_EQ(retained.state_.request().path(), "/saved");
 
     const http_header_view host_hdr[]{{"Host", "example.test"}};
-    auto request = make_http_request("GET", "https://example.test/path?key=value", host_hdr, {}).value();
+    const auto request = make_http_request("GET", "https://example.test/path?key=value", host_hdr);
+    ASSERT_TRUE(request);
+    EXPECT_EQ(request->raw_query(), "key=value");
     const http_header_view conflicting_host[]{{"Host", "conflicting.example"}};
-    const auto rebound = make_http_request("GET", "https://example.test/path", conflicting_host, {}).value();
-    EXPECT_EQ(rebound.header("Host").value_or(""), "example.test");
+    const auto rebound = make_http_request("GET", "https://example.test/path", conflicting_host);
+    ASSERT_TRUE(rebound);
+    EXPECT_EQ(rebound->header("Host"), "example.test");
     http_request_options options{.method_ = "GET", .target_ = "/", .protocol_version_ = http_protocol_version::http2, .scheme_ = "https", .authority_ = "example.test:443", .headers_ = host_hdr};
     const auto normalized = make_http_request(options);
     ASSERT_TRUE(normalized);
@@ -515,8 +519,9 @@ TEST(Ruvia, request_lifecycle_parsing_and_recipient_field_rules) {
         EXPECT_TRUE(!is_valid_http_origin_form_target(target) && !rejected && make_http_protocol_error(rejected.error()).status() == http_status::bad_request) << target;
     }
     const auto abs_nul = make_http_request("GET", "http://example.com/a%00b", {}, {});
-    const auto encoded_ok = make_http_request("GET", "/a%41b", {}, {}).value();
-    EXPECT_TRUE(!abs_nul && make_http_protocol_error(abs_nul.error()).status() == http_status::bad_request && encoded_ok.path() == "/a%41b");
+    const auto encoded_ok = make_http_request("GET", "/a%41b");
+    ASSERT_TRUE(encoded_ok);
+    EXPECT_TRUE(!abs_nul && make_http_protocol_error(abs_nul.error()).status() == http_status::bad_request && encoded_ok->path() == "/a%41b");
 
     // RFC 9110 §5.3: duplicate singleton fields (Range, If-Range, Host) fail closed; list fields combine.
     const http_header_view dup_range[]{{"Range", "bytes=0-0"}, {"Range", "bytes=5-5"}};
@@ -527,14 +532,18 @@ TEST(Ruvia, request_lifecycle_parsing_and_recipient_field_rules) {
         EXPECT_TRUE(!rejected && make_http_protocol_error(rejected.error()).status() == http_status::bad_request);
     }
     const http_header_view repeated[]{{"Accept", "text/plain"}, {"Accept", "text/html"}, {"User-Agent", "first/1"}, {"User-Agent", "second/2"}};
-    const auto repeated_req = make_http_request("GET", "/", repeated, {}).value();
-    EXPECT_EQ(repeated_req.headers().size(), 4U);
+    const auto repeated_req = make_http_request("GET", "/", repeated);
+    ASSERT_TRUE(repeated_req);
+    EXPECT_EQ(repeated_req->headers().size(), 4U);
     const http_header_view markers[]{{"Early-Data", ""}, {"early-data", "0"}};
-    const auto marked = make_http_request("GET", "/", markers, {}).value();
-    EXPECT_EQ(marked.header("early-data"), "");
-    EXPECT_EQ(marked.unique_header("Early-Data").status_, unique_lookup_status::repeated);
+    const auto marked = make_http_request("GET", "/", markers);
+    ASSERT_TRUE(marked);
+    EXPECT_EQ(marked->header("early-data"), "");
+    EXPECT_EQ(marked->unique_header("Early-Data").status_, unique_lookup_status::repeated);
     const http_header_view ce_headers[]{{"Content-Encoding", ","}, {"Content-Encoding", "gzip"}};
-    const auto coding = parse_http_request_content_coding(make_http_request("POST", "/", ce_headers, {}).value());
+    const auto coded = make_http_request("POST", "/", ce_headers);
+    ASSERT_TRUE(coded);
+    const auto coding = parse_http_request_content_coding(*coded);
     EXPECT_TRUE(coding.invalid() == nullptr && coding.unsupported() == nullptr && coding.codings().size() == 1U && coding.codings().front() == http_content_coding::gzip);
 }
 
@@ -618,7 +627,7 @@ TEST(Ruvia, request_raw_query_borrows_the_undecoded_target_suffix) {
 TEST(Ruvia, request_lookups_body_status_and_protocol_errors) {
     const http_header_view headers[]{{"User-Agent", "first/1"}, {"Accept", "text/plain"}, {"X-Custom", "one"}, {"Accept", "text/html"}, {"User-Agent", "second/2"}, {"x-custom", "two"}, {"X-Empty", ""}, {"Host", ""}, {"Content-Type", "text/plain"}};
     const std::array<std::byte, 4> payload{std::byte{'d'}, std::byte{'a'}, std::byte{'t'}, std::byte{'a'}};
-    const auto request = make_http_request("POST", "/?a=first&b=2&a=second+value&encoded%20key=raw%2Fvalue", headers, payload).value();
+    const auto request = ruvia::test::unwrap_request(make_http_request("POST", "/?a=first&b=2&a=second+value&encoded%20key=raw%2Fvalue", headers, payload));
 
     EXPECT_TRUE(!request.header("X-Missing").has_value() && request.header("x-empty") == "" && request.header("HOST") == "");
     EXPECT_TRUE(request.unique_header("user-agent").status_ == unique_lookup_status::repeated && request.unique_header("User-Agent").value_.empty());
@@ -632,11 +641,11 @@ TEST(Ruvia, request_lookups_body_status_and_protocol_errors) {
 
     // Cookies across repeated fields and distinct fields sharing backing storage.
     const http_header_view multi_cookie[]{{"Cookie", "a=1"}, {"Cookie", "b=2"}};
-    const auto cookie_req = make_http_request("GET", "/", multi_cookie, {}).value();
+    const auto cookie_req = ruvia::test::unwrap_request(make_http_request("GET", "/", multi_cookie));
     EXPECT_TRUE(cookie_req.cookie("a") == "1" && cookie_req.cookie("b") == "2");
     constexpr std::string_view shared = "sid=old; sid=new; token=present";
     const http_header_view shared_cookie[]{{"Cookie", shared}, {"Cookie", shared.substr(0, 7)}};
-    const auto shared_req = make_http_request("GET", "/", shared_cookie, {}).value();
+    const auto shared_req = ruvia::test::unwrap_request(make_http_request("GET", "/", shared_cookie));
     EXPECT_TRUE(shared_req.headers().size() == 2U && shared_req.header("Cookie") == shared && shared_req.cookie("sid") == "old" && shared_req.cookie("token") == "present" && !shared_req.cookie("absent"));
 
     // http_received_status & http_protocol_error contracts.
@@ -703,7 +712,7 @@ TEST(Ruvia, target_origin_scheme_transport_host_classification_and_rejection) {
     for (const auto& [method, target, host, conn, action] : std::array<std::tuple<std::string_view, std::string_view, std::string_view, http_target_origin_connection, http_target_origin_action>, 8>{{{"GET", "https://a.example/x", "x", cleartext, http_target_origin_action::misdirected}, {"GET", "HTTPS://a.example/x", "x", cleartext, http_target_origin_action::misdirected}, {"GET", "https://a.example/x", "x", gateway, http_target_origin_action::accept}, {"GET", "http://a.example/x", "x", cleartext, http_target_origin_action::accept}, {"GET", "/x", "a.example", cleartext, http_target_origin_action::accept}, {"GET", "http://a.example/x", "x", secured, http_target_origin_action::accept}, {"CONNECT", "a.example:443", "a.example:443", secured, http_target_origin_action::accept}, {"GET", "/x", "", secured, http_target_origin_action::accept}}}) {
         EXPECT_EQ(decide_origin(method, target, host, conn).action_, action) << target << " " << host;
     }
-    const auto ftp_req = make_http_request({.method_ = "GET", .target_ = "/x", .protocol_version_ = http_protocol_version::http2, .scheme_ = "ftp", .authority_ = "a.example"}).value();
+    const auto ftp_req = ruvia::test::unwrap_request(make_http_request({.method_ = "GET", .target_ = "/x", .protocol_version_ = http_protocol_version::http2, .scheme_ = "ftp", .authority_ = "a.example"}));
     EXPECT_TRUE(plan_http_target_origin(ftp_req, cleartext).action() == http_target_origin_action::misdirected && plan_http_target_origin(ftp_req, secured).action() == http_target_origin_action::misdirected && plan_http_target_origin(ftp_req, gateway).action() == http_target_origin_action::accept);
 
     // DNS reference names (including absolute-form precedence, OPTIONS *, and RFC 3986 percent-decoding).

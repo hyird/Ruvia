@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include "request_fixture.h"
 #include "ruvia/http_date.h"
 #include "ruvia/http_header.h"
 #include "ruvia/http_representation.h"
@@ -37,7 +38,7 @@ static_assert(conditional_headers_accepts_request<const std::vector<ruvia::http_
 static_assert(!conditional_headers_accepts_request<std::vector<ruvia::http_header>>);
 
 auto make_req(std::string_view method, std::initializer_list<http_header_view> headers) {
-    return ruvia::make_http_request(method, "/", std::span<const http_header_view>(headers.begin(), headers.size()), {}).value();
+    return ruvia::test::unwrap_request(ruvia::make_http_request(method, "/", std::span(headers)));
 }
 
 auto plan_for(std::string_view method, std::initializer_list<http_header_view> headers, const http_selected_representation_metadata& rep, http_representation_response_options opts = {}) {

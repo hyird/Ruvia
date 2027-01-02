@@ -610,7 +610,7 @@ ruvia::worker_cancellation_registration registration(worker, stop, cancel);
 
 [源码](../ruvia-core/include/ruvia/process_signal.h)
 
-`process_signal_watcher` 默认监听 `SIGINT`、`SIGTERM`。无效 Worker、空回调、空列表或非正编号抛 `std::invalid_argument`；错线程构造抛 `std::logic_error`，已停止接收抛 `std::runtime_error`。每次收到信号在 Worker 调用回调，异常以 `"process_signal_watcher callback"` 上报。
+`process_signal_watcher` 默认监听 `SIGINT`、`SIGTERM`。构造时先保存信号集合，再分配监听状态并注册；重复编号只订阅一次。无效 Worker、空回调、空列表或非正编号抛 `std::invalid_argument`；错线程构造抛 `std::logic_error`，已停止接收抛 `std::runtime_error`。每次收到信号在 Worker 调用回调，异常以 `"process_signal_watcher callback"` 上报。
 
 `cancel()` 可由多个线程并发调用，析构可在任意线程执行。在绑定 Worker 直接释放 `asio::signal_set`，其他线程标记取消后经完成通道回收。停机自动取消。移动赋值先接管新监听，再取消原监听；原回调捕获析构时重入赋值的监听最终生效。
 

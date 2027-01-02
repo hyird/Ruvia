@@ -78,6 +78,11 @@ void append_normalized_uri_path(std::string& output, std::string_view directory,
 // Address octets/groups in wire order; no allocation or platform IP parser.
 // IPv6 and IPvFuture literals are supplied without surrounding brackets.
 [[nodiscard]] std::optional<std::array<std::uint8_t, 4>> parse_ipv4_address(std::string_view value) noexcept;
+// RFC 3986 §3.2.2: an IPv4 spelling takes precedence over reg-name.
+// The caller has removed any candidate DNS root dot.
+[[nodiscard]] inline bool is_dns_host_name(std::string_view name) noexcept {
+    return is_valid_dns_domain_name(name) && !parse_ipv4_address(name);
+}
 [[nodiscard]] std::optional<std::array<std::uint16_t, 8>> parse_ipv6_address(std::string_view literal) noexcept;
 inline constexpr std::size_t ipv6_hex_capacity = 8 * 4 + 7;
 [[nodiscard]] std::size_t format_ipv6_hex(const std::array<std::uint16_t, 8>& groups, std::span<char, ipv6_hex_capacity> output) noexcept;

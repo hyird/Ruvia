@@ -119,8 +119,9 @@ void http_client_pool::validate_addresses(const dns_resolve_result& result) cons
     }
 }
 
+// Validation invokes application code. Finish it and recheck any outstanding
+// operation and snapshot revision before publishing the validated answer.
 void http_client_pool::install_addresses(dns_resolve_result result, dns_update_policy policy) {
-    validate_addresses(result);
     if (result.error_ || (!result.literal_ && result.addresses_.empty())) {
         throw client_failure_exception(make_error_code(http_client_errc::resolve_failed), "HTTP DNS resolution failed");
     }
@@ -185,39 +186,39 @@ void http_client_pool::update_dns(std::span<const ip_endpoint> addresses) {
     } else {
         result.addresses_ = asio::ip::tcp::resolver::results_type::create(endpoints.begin(), endpoints.end(), "", "");
     }
+    validate_addresses(result);
     install_addresses(std::move(result));
 }
 
 task<dns_resolve_result> http_client_pool::resolve_addresses(std::string_view host, port_number port, dns_resolver& resolver, const operation_deadline& timeout, const client_request_execution& execution) {
     const bool primary = is_primary_dial(config_, host, port.value());
     dns_resolve_result result;
-    if (primary && (dns_addresses_.literal_ || !dns_addresses_.addresses_.empty())) {
-        validate_addresses(dns_addresses_);
-        result = dns_addresses_;
-    } else {
-        const auto revision = dns_revision_;
+    const auto revision = dns_revision_;
+    const bool cached = primary && (dns_addresses_.literal_ || !dns_addresses_.addresses_.empty());
+    if (!cached) {
         result = co_await resolver.resolve(host, port, timeout, dns_stop_.token());
-        if (primary && revision != dns_revision_) {
-            validate_addresses(dns_addresses_);
-            result = dns_addresses_;
-        } else if (result.error_) {
-            co_return result;
-        } else if (primary) {
-            install_addresses(result);
-        } else {
-            validate_addresses(result);
-        }
+    }
+    // A validator can replace the snapshot synchronously. Iterate a stable
+    // answer and never overwrite an update made during lookup or validation.
+    if (cached || (primary && revision != dns_revision_)) {
+        result = dns_addresses_;
+    } else if (result.error_) {
+        co_return result;
+    }
+    validate_addresses(result);
+    if (primary && !cached && revision == dns_revision_ && !closing_) {
+        install_addresses(result);
     }
     if (auto* websocket = execution.request_.websocket()) {
         for (;;) {
-            const auto revision = dns_revision_;
+            const auto opening_revision = dns_revision_;
             co_await acquire_websocket_opening(websocket->opening_, result, execution);
-            if (!primary || revision == dns_revision_) {
+            if (!primary || opening_revision == dns_revision_) {
                 break;
             }
             release_websocket_opening(websocket->opening_);
-            validate_addresses(dns_addresses_);
             result = dns_addresses_;
+            validate_addresses(result);
         }
     }
     co_return result;
@@ -268,6 +269,12 @@ task<tl::expected<void, http_client_failure>> http_client_pool::refresh_dns(std:
         auto result = co_await resolver.resolve(self->config_.dial_host_, port_number(self->config_.dial_port_), timeout, {.mode_ = dns_resolve_mode::refresh}, cancellation);
         if (auto failure = lease.failure(result, cancellation, timeout)) {
             co_return tl::unexpected(std::move(*failure));
+        }
+        if (revision == self->dns_revision_ && self->config_.address_validator_) {
+            self->validate_addresses(result);
+            if (auto failure = lease.failure(result, cancellation, timeout)) {
+                co_return tl::unexpected(std::move(*failure));
+            }
         }
         if (revision == self->dns_revision_) {
             self->install_addresses(std::move(result));
@@ -345,7 +352,10 @@ task<void> http_client_pool::background_refresh_dns() {
             if (is_primary_dial(config_, host, port)) {
                 if (revision == dns_revision_) {
                     try {
-                        install_addresses(std::move(result), dns_update_policy::retire_missing);
+                        validate_addresses(result);
+                        if (!closing_ && revision == dns_revision_) {
+                            install_addresses(std::move(result), dns_update_policy::retire_missing);
+                        }
                     } catch (const client_failure_exception&) {
                     }
                 }

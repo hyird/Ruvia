@@ -42,6 +42,7 @@
 #include "ruvia/request_stream.h"
 #include "ruvia/router.h"
 #include "ruvia/routes.h"
+#include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_group.h"
 #include "ruvia/test_app.h"
@@ -544,6 +545,29 @@ TEST(Ruvia, redis_pool_releases_slot_when_only_cancelled_tail_remains) {
     });
     peer.stop();
     EXPECT_EQ(peer.accepts_.load(), 2U);
+}
+
+TEST(Ruvia, redis_live_empty_pipeline_skips_outbound_io_but_empty_multi_executes) {
+    using namespace ruvia;
+    const auto port = test::backend_port("RUVIA_REDIS_COMMANDS_PORT");
+    if (!port) {
+        GTEST_SKIP() << "Set RUVIA_REDIS_COMMANDS_PORT";
+    }
+    test_app app;
+    app.install(use_redis(redis_config{.port_ = *port, .tls_ = {.mode_ = client_tls_mode::disabled}})).on_not_found([](context& c) -> task<http_response> {
+        const auto executor = redis(c);
+        const auto* metrics = c.worker_services().io_metrics();
+        if (metrics == nullptr) {
+            throw std::logic_error("missing request I/O metrics");
+        }
+        EXPECT_TRUE((co_await executor.pipeline().exec()).empty());
+        EXPECT_EQ(metrics->find("redis").count_, 0U);
+        EXPECT_TRUE((co_await executor.multi().exec()).empty());
+        EXPECT_EQ(metrics->find("redis").count_, 1U);
+        co_return response::text("ok");
+    });
+    const auto result = app.dispatch(test_request::get("/batch"));
+    EXPECT_EQ(result.body(), "ok");
 }
 
 TEST(Ruvia, redis_live_handler_deadline_bounds_registered_and_borrowed_commands) {

@@ -16,16 +16,14 @@ namespace ruvia {
 namespace {
 
 [[nodiscard]] http_target_origin classify_reg_name(std::string_view host) noexcept {
+    if (host.ends_with('.')) {
+        host.remove_suffix(1);
+        return detail::is_dns_host_name(host) ? http_target_origin::dns_name(host) : http_target_origin::misdirected();
+    }
     if (const auto address = detail::parse_ipv4_address(host)) {
         return http_target_origin::from_ip_address(http_target_host_kind::ipv4, *address);
     }
-    // An absolute domain name names the same host as its relative spelling.
-    const bool trailing_dot = host.size() > 1 && host.back() == '.';
-    const auto name = trailing_dot ? host.substr(0, host.size() - 1) : host;
-    if (!is_valid_dns_domain_name(name) || (trailing_dot && detail::parse_ipv4_address(name).has_value())) {
-        return http_target_origin::misdirected();
-    }
-    return http_target_origin::dns_name(name);
+    return is_valid_dns_domain_name(host) ? http_target_origin::dns_name(host) : http_target_origin::misdirected();
 }
 
 [[nodiscard]] http_target_origin certificate_check(std::string_view authority) noexcept {

@@ -810,9 +810,6 @@ task<db_exec_result> db_pool<driver_type>::execute(std::string sql, std::vector<
 
 template <typename driver_type>
 task<std::vector<db_pipeline_result>> db_pool<driver_type>::execute_pipeline(db_pipeline_batch& batch, operation_options options, request_io_metrics* io_metrics) {
-    if (batch.commands_.empty()) {
-        co_return std::vector<db_pipeline_result>{};
-    }
     scoped_request_io_timer timer(io_metrics, "db");
     const operation_deadline timeout(options.timeout_);
     db_connection_lease connection(*this, co_await state_.acquire(timeout, options.stop_token_));

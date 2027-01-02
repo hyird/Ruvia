@@ -90,12 +90,16 @@ void http2_engine::return_received_data(std::uint32_t stream_id, std::uint32_t b
     if (stream->window_debt() == 0 && stream->closed() && !stream->owner_reset_pending()) {
         streams_.remove(stream_id);
     }
+    if (connection_error_) {
+        return;
+    }
     try {
         consume_received(stream_id, bytes);
+        flush_session();
     } catch (...) {
-        fail_connection(http2_error_code::internal_error);
+        // Credit destruction cannot throw or re-enter a failed session.
+        record_failure(http2_error_code::internal_error);
     }
-    flush_output();
 }
 
 void http2_engine::flush_output() noexcept {
@@ -372,8 +376,10 @@ http_submit_status http2_connection::finish_drain() {
 }
 
 void http2_connection::terminate(http2_error_code error) {
-    impl_->fail_connection(error);
-    impl_->flush_session();
+    if (!impl_->connection_error_) {
+        impl_->fail_connection(error);
+        impl_->flush_session();
+    }
 }
 
 bool http2_connection::local_draining() const noexcept {

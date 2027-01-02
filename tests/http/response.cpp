@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include "content_decoding_fixture.h"
+#include "request_fixture.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/http1_server_response.h"
 #include "ruvia/http_connect_udp.h"
@@ -47,7 +48,7 @@ constexpr std::string_view kDate = "Sun, 06 Nov 1994 08:49:37 GMT";
 constexpr ruvia::http_representation_response_options kRangeOpts{.range_policy_ = ruvia::http_range_request_policy::honor_byte_ranges};
 
 http_request make_req(std::string_view method, std::initializer_list<http_header_view> fields = {}) {
-    return ruvia::make_http_request(method, method == "CONNECT" ? "example.test:443" : "/", std::span<const http_header_view>(fields.begin(), fields.size()), {}).value();
+    return ruvia::test::unwrap_request(ruvia::make_http_request(method, method == "CONNECT" ? "example.test:443" : "/", std::span(fields)));
 }
 
 auto plan_for(std::string_view method, std::initializer_list<http_header_view> fields, const ruvia::http_selected_representation_metadata& rep = kRep, ruvia::http_representation_response_options opts = {}) {

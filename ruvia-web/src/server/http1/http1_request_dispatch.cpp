@@ -236,8 +236,11 @@ template <typename concrete_stream_type>
         try {
             co_await refusal_sink.join_peer_monitor();
         } catch (...) {
+            const auto monitor_failure = std::current_exception();
             if (!failure) {
-                failure = std::current_exception();
+                failure = monitor_failure;
+            } else if (monitor_failure != failure) {
+                d.options_.connection_failure_.invoke(d.base_route_services_.remote_address(), monitor_failure);
             }
         }
     }

@@ -503,8 +503,9 @@ TEST(Ruvia, cors_assignment_and_preflight_preserve_grants_on_allocation_failure)
 
     const http_cors_policy policy({.allowed_origins_ = ruvia::cors_origins{}.exact("https://client.example"), .allowed_headers_ = ruvia::cors_request_headers::reflect(), .allow_credentials_ = true, .max_age_ = std::chrono::seconds{600}});
     const std::array fields{http_header_view{"Origin", "https://client.example"}, http_header_view{"Access-Control-Request-Method", "POST"}, http_header_view{"Access-Control-Request-Headers", "X-Token, X-Region"}};
-    const auto request = make_http_request("OPTIONS", "/", fields, {}).value();
-    const http_cors_response_plan plan(request, policy);
+    const auto request = make_http_request("OPTIONS", "/", fields);
+    ASSERT_TRUE(request);
+    const http_cors_response_plan plan(*request, policy);
     for (const bool cloned : {false, true}) {
         http_response response;
         response.header("Vary", "*");

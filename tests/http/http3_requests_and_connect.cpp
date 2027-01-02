@@ -761,6 +761,7 @@ TEST(Ruvia, http3_retired_request_ids_stay_used_without_blocking_out_of_order_re
         ASSERT_EQ(peers.client_.close_stream(id, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
         ASSERT_EQ(peers.server_.close_stream(id, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
         EXPECT_EQ(peers.client_.submit_request_head(id, get_request_head), ruvia::http_submit_status::invalid_state);
+        EXPECT_EQ(peers.client_.submit_priority_update(id, {}), ruvia::http_submit_status::closed);
         for (auto* endpoint : {&peers.client_, &peers.server_}) {
             constexpr auto cancelled = ruvia::http3_error_code::request_cancelled;
             constexpr auto accepted = ruvia::http3_transport_status::accepted;
@@ -790,12 +791,22 @@ TEST(Ruvia, http3_transport_termination_before_submission_consumes_only_that_req
     ASSERT_EQ(events.sequence_, "T");
     EXPECT_EQ(events.transport_actions_.front().action(), ruvia::http3_transport_action::stop_sending);
     EXPECT_EQ(client.submit_request_head(4, get_request_head), ruvia::http_submit_status::invalid_state);
+    EXPECT_EQ(client.submit_priority_update(4, {}), ruvia::http_submit_status::closed);
     ASSERT_EQ(client.close_stream(4, std::nullopt, cancelled), accepted);
     ASSERT_EQ(client.shutdown_stream_write(4, cancelled), accepted);
     EXPECT_FALSE(client.next_event());
-    for (const auto id : {4U, 8U}) {
+    // A reset before request submission consumes the ID even if the
+    // transport has not yet reported the other direction as closed.
+    ASSERT_EQ(client.shutdown_stream_read(12, cancelled), accepted);
+    EXPECT_EQ(client.submit_data(12, "late").status_, ruvia::http_data_submit_status::closed);
+    EXPECT_EQ(client.finish_request(12), ruvia::http_finish_status::closed);
+    ASSERT_EQ(client.close_stream(12, cancelled, std::nullopt), accepted);
+    drain_events(client, events);
+    for (const auto id : {4U, 8U, 12U}) {
         EXPECT_EQ(client.submit_request_head(id, get_request_head), ruvia::http_submit_status::invalid_state);
+        EXPECT_EQ(client.submit_priority_update(id, {}), ruvia::http_submit_status::closed);
     }
+    EXPECT_EQ(client.submit_priority_update(0, {}), ruvia::http_submit_status::invalid_state);
     http3_event_log server;
     ASSERT_TRUE(peers.send_request(0, get_request_head, true, server));
     EXPECT_TRUE(server.ended(0));

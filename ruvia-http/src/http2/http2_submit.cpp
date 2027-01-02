@@ -232,9 +232,12 @@ tl::expected<http_stream_request_head_event, http_submit_status> http2_connectio
     auto& engine = *impl_;
     const auto native_id = detail::try_http2_stream_id(associated_stream_id);
     auto* parent_value = native_id ? engine.streams_.find(*native_id) : nullptr;
-    const auto promised_id = static_cast<std::uint32_t>(nghttp2_session_get_next_stream_id(engine.session_.get()));
     // RFC 9113 §§8.4.1, 8.5: only a successful CONNECT switches the parent to a tunnel.
-    if (!native_id || engine.role_ != http_connection_role::server || !engine.peer_settings_.has_value() || engine.connection_error_ || engine.drain_.draining() || !parent_value || parent_value->is_aborted() || (*native_id & 1U) == 0 || !parent_value->message_.received_head() || parent_value->message_.tunnel_established() || parent_value->message_.send_ended() || promised_id > detail::http2_max_stream_id) {
+    if (!native_id || engine.role_ != http_connection_role::server || !engine.peer_settings_.has_value() || engine.connection_error_ || engine.drain_.draining() || !parent_value || parent_value->is_aborted() || (*native_id & 1U) == 0 || !parent_value->message_.received_head() || parent_value->message_.tunnel_established() || parent_value->message_.send_ended()) {
+        return tl::unexpected(http_submit_status::invalid_state);
+    }
+    const auto promised_id = nghttp2_session_get_next_stream_id(engine.session_.get());
+    if (promised_id > detail::http2_max_stream_id) {
         return tl::unexpected(http_submit_status::invalid_state);
     }
     if (engine.peer_setting(NGHTTP2_SETTINGS_ENABLE_PUSH) == 0) {
@@ -323,6 +326,9 @@ http_submit_status http2_connection::submit_reset(http_stream_id stream_id, http
     }
     auto* stream = engine.streams_.find(*native_id);
     if (stream == nullptr) {
+        if (engine.connection_error_) {
+            return http_submit_status::closed;
+        }
         const bool local_id = ((*native_id & 1U) != 0) == (engine.role_ == http_connection_role::client);
         const bool used = local_id ? *native_id < nghttp2_session_get_next_stream_id(engine.session_.get()) : *native_id <= engine.highest_peer_stream_id_;
         return used ? http_submit_status::closed : http_submit_status::invalid_state;
@@ -352,7 +358,7 @@ http_submit_status http2_connection::submit_reset(http_stream_id stream_id, http
         if (auto* current = engine.streams_.find(*native_id); current != nullptr && current->take_owner_reset_pending() && current->closed() && current->window_debt() == 0) {
             engine.streams_.remove(*native_id);
         }
-        engine.fail_connection(http2_error_code::internal_error);
+        engine.record_failure(http2_error_code::internal_error);
         throw;
     }
     if (auto* current = engine.streams_.find(*native_id); current != nullptr && current->take_owner_reset_pending() && current->closed() && current->window_debt() == 0) {
