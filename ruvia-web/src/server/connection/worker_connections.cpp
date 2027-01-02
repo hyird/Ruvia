@@ -1017,8 +1017,7 @@ void worker_connections::admit_socket(std::size_t listener_index, tcp_socket_typ
         }
         const auto connection_id = connection_ids_.next();
         connection_event event(connection_id, {to_ip_address(local.address()), port_number(local.port())}, {to_ip_address(remote->address()), port_number(remote->port())}, connection_carrier::tcp);
-        if (options_.connection_admission_ && !options_.connection_admission_(event)) {
-            refused_.fetch_add(1, std::memory_order_relaxed);
+        if (!pass_connection_admission(options_.connection_admission_, event, state_, refused_)) {
             return;
         }
         const auto& max_connections = options_.server_.max_connections_per_worker_;
@@ -1033,6 +1032,10 @@ void worker_connections::admit_socket(std::size_t listener_index, tcp_socket_typ
         }
         lifecycle.note_read(bytes_read);
         accepted_connection_lease connection(std::move(socket), gauges_[listener_index]->count_, std::move(lifecycle), std::move(prefix));
+        if (!http_server_worker_running(state_)) {
+            connection.lifecycle().set_reason(connection_close_reason::cancelled);
+            return;
+        }
         // The session borrows its listener, whose scope joins it before the
         // listener retires.
         auto& configured = *listeners_[listener_index];

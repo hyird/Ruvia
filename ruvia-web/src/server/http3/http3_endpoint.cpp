@@ -327,8 +327,7 @@ void http3_endpoint::receive(std::span<const std::byte> bytes, const asio::ip::u
         if (bytes.size() >= min_initial_datagram_bytes && endpoint->admitting_) {
             if (const auto admission = services_.options_.connection_admission_) {
                 const connection_event event(services_.connection_ids_.next(), {to_ip_address(local.address()), port_number(local.port())}, {to_ip_address(remote.address()), port_number(remote.port())}, connection_carrier::quic);
-                if (!admission(event)) {
-                    services_.refused_.fetch_add(1, std::memory_order_relaxed);
+                if (!pass_connection_admission(admission, event, services_.state_, services_.refused_)) {
                     return;
                 }
             }
@@ -351,8 +350,7 @@ void http3_endpoint::accept(std::span<const std::byte> bytes, const asio::ip::ud
     }
     const auto connection_id = services_.connection_ids_.next();
     connection_event event(connection_id, {to_ip_address(local.address()), port_number(local.port())}, {to_ip_address(remote.address()), port_number(remote.port())}, connection_carrier::quic);
-    if (services_.options_.connection_admission_ && !services_.options_.connection_admission_(event)) {
-        services_.refused_.fetch_add(1, std::memory_order_relaxed);
+    if (!pass_connection_admission(services_.options_.connection_admission_, event, services_.state_, services_.refused_)) {
         return;
     }
     ngtcp2_cid original_dcid = header.dcid;
@@ -393,6 +391,10 @@ void http3_endpoint::accept(std::span<const std::byte> bytes, const asio::ip::ud
     }
     try {
         connection_lifecycle lifecycle(services_.registry_, &session_, std::move(event), services_.options_.connection_open_, services_.options_.connection_close_, interface_index, connection_transport{}, services_.options_.inbound_budget_, services_.options_.server_.max_inbound_buffer_bytes_per_connection_);
+        if (!http_server_worker_running(services_.state_)) {
+            lifecycle.set_reason(connection_close_reason::cancelled);
+            return;
+        }
         auto session = std::make_unique<http3_session>(*this, connection_slot(listener_connections_), header, remote, original_dcid, retry_scid, retry_token, std::move(lifecycle));
         session->receive(bytes, remote, local, interface_index);
         tasks_.spawn(serve(std::move(session)));

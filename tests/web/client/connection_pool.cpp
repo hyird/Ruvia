@@ -558,6 +558,31 @@ TEST(Ruvia, http_capsule_tunnel_abort_overrides_cached_peer_eof) {
     });
 }
 
+TEST(Ruvia, http1_client_explicit_close_retires_half_closed_tunnel) {
+    run_with_head_peer(
+        {"HTTP/1.1 200 Connection Established\r\n\r\n", http_ok("next", true)},
+        [](ruvia::http_client_config& cfg) {
+        cfg.connection_limits_.max_open_ = 1;
+    },
+        [](ruvia::http_client& client) -> ruvia::task<void> {
+        const auto executor = client.executor();
+        auto result = unwrap_client(co_await executor.connect("target.test:443").open());
+        if (!result.tunnel()) {
+            throw std::runtime_error("CONNECT rejected");
+        }
+        auto& tunnel = result.tunnel()->stream();
+        EXPECT_FALSE(unwrap_client(co_await tunnel.read()));
+        const auto id = result.tunnel()->connection_info().id_;
+        EXPECT_TRUE(executor.close_connection(id));
+        EXPECT_FALSE(executor.close_connection(id));
+        EXPECT_EQ(co_await system_error_code(tunnel.finish()), ruvia::make_error_code(ruvia::http_client_errc::closing));
+        auto next = unwrap_client(co_await executor.get("/next").send());
+        EXPECT_EQ(response_text(unwrap_client(co_await next.bytes())), "next");
+        EXPECT_EQ(co_await system_error_code(tunnel.read()), ruvia::make_error_code(ruvia::http_client_errc::closing));
+        EXPECT_EQ(executor.stats().failed_requests_, 1U);
+    });
+}
+
 TEST(Ruvia, http_capsule_and_datagram_reads_report_tunnel_timeout_after_peer_fin) {
     for (const bool datagrams : {false, true}) {
         run_with_head_peer(

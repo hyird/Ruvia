@@ -144,6 +144,53 @@ TEST(Ruvia, connection_admission_rejects_before_tcp_tls_or_quic_handshake) {
     EXPECT_TRUE(admissions.load() >= 2u && opens.load() + closes.load() + hellos.load() + handlers.load() == 0u);
 }
 
+TEST(Ruvia, connection_callbacks_can_stop_the_host_before_session_start) {
+    worker_pool_fixture rt(1);
+    asio::io_context io;
+    asio::ip::tcp::acceptor acceptor(io, {asio::ip::address_v4::loopback(), 0});
+    const auto endpoint = acceptor.local_endpoint();
+    for (const bool stop_at_open : {false, true}) {
+        unsigned admissions{}, opens{}, closes{};
+        std::atomic<unsigned> handlers{};
+        ruvia::http_server_callbacks callbacks;
+        ruvia::http_server* owner{};
+        callbacks.connection_ = [&handlers](ruvia::server_connection&) {
+            return count_unexpected(handlers);
+        };
+        callbacks.connection_admission_ = [&owner, &admissions, stop_at_open](const ruvia::connection_event&) noexcept {
+            ++admissions;
+            if (!stop_at_open) {
+                owner->request_stop();
+            }
+            return true;
+        };
+        callbacks.connection_open_ = [&owner, &opens, stop_at_open](const ruvia::connection_event&) -> std::shared_ptr<void> {
+            ++opens;
+            if (stop_at_open) {
+                owner->request_stop();
+            }
+            return {};
+        };
+        callbacks.connection_close_ = [&closes](const ruvia::connection_event&, const std::shared_ptr<void>&, const ruvia::connection_close_info& info) noexcept {
+            ++closes;
+            EXPECT_EQ(info.reason_, ruvia::connection_close_reason::cancelled);
+        };
+        ruvia::http_server server(rt.primary(), std::move(callbacks));
+        owner = &server;
+        rt.call0(server.add_connection_service(raw_cfg(endpoint.port())));
+        rt.call0(server.start());
+        asio::ip::tcp::socket peer(io);
+        peer.connect(endpoint);
+        rt.call0(server.adopt({.address_ = "127.0.0.1", .port_ = endpoint.port()}, acceptor.accept().release()));
+        rt.call0(server.shutdown());
+        EXPECT_TRUE(peer_closed(peer));
+        EXPECT_EQ(admissions, 1U);
+        EXPECT_EQ(opens, stop_at_open ? 1U : 0U);
+        EXPECT_EQ(closes, opens);
+        EXPECT_EQ(handlers.load(), 0U);
+    }
+}
+
 TEST(Ruvia, connection_registry_closes_adopted_and_accepted_ids_and_retains_owned_state) {
     worker_pool_fixture rt;
     asio::io_context io;

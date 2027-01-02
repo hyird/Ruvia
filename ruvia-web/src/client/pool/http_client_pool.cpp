@@ -17,7 +17,6 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -265,18 +264,13 @@ bool http_client_pool::close_connection(std::uint64_t id) noexcept {
         return false;
     }
     return any_connection([id](auto& connection) noexcept {
-        if constexpr (std::is_same_v<std::decay_t<decltype(connection)>, http_client_connection>) {
-            if (connection.connection_id() == id && connection.connected_) {
-                connection.close();
-                return true;
-            }
-        } else {
-            if (connection.connection_id() == id) {
-                connection.close();
-                return true;
-            }
+        if (connection.connection_id() != id) {
+            return false;
         }
-        return false;
+        // Local retirement must not look like a retryable peer disconnect.
+        // A half-closed tunnel may have no socket read left to report it.
+        connection.shutdown();
+        return true;
     });
 }
 

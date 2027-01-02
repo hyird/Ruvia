@@ -1151,6 +1151,33 @@ TEST(Ruvia, http2_client_preserves_protocol_failure_immediately_after_settings) 
     });
 }
 
+TEST(Ruvia, http2_client_explicit_close_does_not_replay_a_reused_request) {
+    run_h2(
+        [](scripted_origin& origin) -> asio::awaitable<void> {
+        tcp_origin_connection peer(origin, co_await origin.acceptor().async_accept(asio::use_awaitable));
+        peer.respond(co_await peer.next_request(), "warm");
+        [[maybe_unused]] const auto held = co_await peer.next_request();
+        origin.stop_accepting();
+        origin.advance();
+        co_await peer.read_until_end();
+    },
+        [](ruvia::http_client_config&) {},
+        [](ruvia::http_client& client, scripted_origin& origin, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        const auto executor = client.executor();
+        auto prime = unwrap_client(co_await executor.get("/prime").send());
+        EXPECT_EQ(response_text(unwrap_client(co_await prime.bytes())), "warm");
+        const auto close = [&origin, &executor, id = prime.connection_info().id_]() -> ruvia::task<void> {
+            co_await origin.reach(1);
+            EXPECT_TRUE(executor.close_connection(id));
+            EXPECT_FALSE(executor.close_connection(id));
+        };
+        const auto request = [&executor]() -> ruvia::task<void> {
+            EXPECT_EQ(co_await client_error_code(executor.get("/held").send()), ruvia::make_error_code(ruvia::http_client_errc::closing));
+        };
+        co_await ruvia::when_all(worker, request(), close());
+    });
+}
+
 TEST(Ruvia, http2_client_never_replays_incomplete_headers_on_a_reused_session) {
     run_h2(
         [](scripted_origin& origin) -> asio::awaitable<void> {

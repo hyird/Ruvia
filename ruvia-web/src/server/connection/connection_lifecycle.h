@@ -84,6 +84,16 @@ enum class http_server_worker_state : std::uint8_t {
     return state_value == http_server_worker_state::running;
 }
 
+// Admission can synchronously stop its own host. A positive decision in that
+// case must not open a session after the worker has already closed its peers.
+[[nodiscard]] inline bool pass_connection_admission(connection_admission_callback_ref admission, const connection_event& event, const http_server_worker_state& state, std::atomic<std::size_t>& refused) noexcept {
+    if (admission && !admission(event)) {
+        refused.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    return http_server_worker_running(state);
+}
+
 // One worker's admitted-connection gauge. Only the owning worker counts; any
 // thread reads it relaxed (stats(), and the Windows acceptor choosing the
 // least-loaded worker).

@@ -52,7 +52,7 @@ public:
     void capture_connection_info(http_client_response_state& response, bool reused) const;
     void retire_addresses() noexcept;
     [[nodiscard]] std::uint64_t connection_id() const noexcept {
-        return connection_id_;
+        return connected_ && !retired_ ? connection_id_ : 0;
     }
     ~http_client_connection();
     http_client_connection(const http_client_connection&) = delete;
