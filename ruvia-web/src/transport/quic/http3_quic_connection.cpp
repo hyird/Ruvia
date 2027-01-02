@@ -1235,12 +1235,8 @@ http_submit_status http3_quic_connection::submit_websocket_request_head(http_str
     return impl_->http3_.submit_websocket_request_head(stream_id, negotiation, scheme, authority, target, headers, source);
 }
 
-http_data_submit_result http3_quic_connection::submit_data(http_stream_id stream_id, std::string_view bytes, http_stream_end end_stream) {
-    return impl_->http3_.submit_data(stream_id, bytes, end_stream);
-}
-
-http_data_submit_result http3_quic_connection::submit_data_owned(http_stream_id stream_id, outbound_bytes&& bytes, http_stream_end end_stream) {
-    return impl_->http3_.submit_data(stream_id, std::move(bytes), end_stream);
+http3_connection& http3_quic_connection::data_codec() noexcept {
+    return impl_->http3_;
 }
 
 http_request_content_release_status http3_quic_connection::release_request_content(http_stream_id stream_id) noexcept {

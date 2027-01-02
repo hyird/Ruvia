@@ -2583,6 +2583,8 @@ RFC 9111 / RFC 9213 缓存相关字段的解析与改写原语：`Cache-Control`
 
 四个协商字段在生成缓存键和匹配时均忽略引号外的空列表成员，包括同名字段中的空行；字段存在但列表为空仍不同于字段缺失（[RFC 9110 §5.6.1.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.1.2)、[RFC 9111 §4.1](https://www.rfc-editor.org/rfc/rfc9111.html#section-4.1)）。
 
+`Accept-Charset` 的 token 和 `Accept` 的 `charset` 参数按 [IANA 注册字符集](https://www.iana.org/assignments/character-sets/) 合并同一字符集的别名，例如 `csUTF8` 与 `UTF-8`。仅本地协商支持的扩展拼写（如 `CP65001`）不与注册名共用缓存键。权重和成员顺序仍参与匹配。升级后使用别名的旧缓存键可能不再命中。
+
 `Vary: Accept` 比较和生成缓存键时，只有明确写出 `text/plain` 的成员才对 `format`、`delsp` 的值忽略 ASCII 大小写（[RFC 3676 §4](https://www.rfc-editor.org/rfc/rfc3676.html#section-4)）。例如 `text/plain;format="Flowed"` 与 `text/plain;format=flowed` 等价，通配范围和其他媒体类型保留这两个参数值的大小写。
 
 `Vary: Accept` 也按明确指定的媒体类型忽略以下参数值的 ASCII 大小写：`text/calendar` 的 `method`、`component`，`text/markdown` 的 `variant`，`application/atom+xml` 的 `type`，`message/external-body` 的 `access-type`、`permission`、`mode`，以及 `multipart/related` 的 `type`、`multipart/signed` 和 `multipart/encrypted` 的 `protocol`、`multipart/report` 的 `report-type`。`boundary` 仍区分大小写。升级后，包含这些参数的旧缓存键可能无法命中。
@@ -4707,7 +4709,7 @@ nghttp3 在帧层识别的格式错误（伪首部缺失或非法、连接专属
 
 | 成员 | 说明 |
 | --- | --- |
-| `submit_data(stream_id, bytes, end_stream = http_stream_end::keep_open)` | 接管放得进该流输出预算的前缀（右值 `std::string&&`、`std::vector<std::byte>&&`、`outbound_bytes&&` 重载可零复制接管完整缓冲区，其他 `byte_view` 视图按前缀复制）；空输入在 `keep_open` 下视为完成且无效果，`end_stream` 在输入全部消费后结束发送半边。若头部声明了内容长度，超出部分（或不足时终结）返回 `invalid_message` 且不消费任何字节。流内容未开启（无头、头已结束流、内容已结束）时抛 `std::logic_error`。 |
+| `submit_data(stream_id, bytes, end_stream = http_stream_end::keep_open)` | 只接收放得进该流输出预算的前缀。完整接收时可零复制接管右值 `std::string`、`std::vector<std::byte>` 或 `outbound_bytes`；部分接收、背压或拒绝时保留原缓冲区，重试时跳过已接收前缀。其他 `byte_view` 视图按前缀复制。空输入在 `keep_open` 下视为完成且无效果，`end_stream` 在输入全部消费后结束发送半边。若头部声明了内容长度，超出部分（或不足时终结）返回 `invalid_message` 且不消费任何字节。流内容未开启（无头、头已结束流、内容已结束）时抛 `std::logic_error`。 |
 | `unacknowledged_data_bytes(stream_id)` | 已被 `submit_data()` 接受、尚未经 `acknowledge_output()` 确认的 DATA 载荷字节；无论 QUIC 是否已发送，均计入 `max_stream_output_bytes_`。 |
 | `output_flushed(stream_id)` | 当前排队的 HEADERS、DATA、trailer 和 FIN 是否已全部交给 QUIC；不表示对端已确认，也不禁止继续提交正文。已移除的流返回 `true`。 |
 | `available_output_bytes(stream_id)` | 剩余 DATA 容量，是该值的唯一权威；不可用或已结束的流返回 0。 |

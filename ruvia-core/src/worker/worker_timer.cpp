@@ -83,16 +83,19 @@ void worker_timer_registration::cancel_and_notify() noexcept {
 }
 
 void worker_timer_registration::unregister(bool notify) noexcept {
-    // A callback move or queue allocation may cancel before bind(). There
-    // is no published generation to notify, but it must not appear later.
-    if (scheduling_ && generation_ == 0) {
+    // Withdraw any in-progress schedule, including while it is checking a
+    // previous generation. Only an already published generation can notify.
+    if (scheduling_) {
         scheduling_->cancelled_ = true;
+    }
+    if (generation_ == 0) {
         return;
     }
-    auto dispatcher = std::exchange(dispatcher_, {}).lock();
-    const auto slot = std::exchange(slot_, 0);
-    const auto generation = std::exchange(generation_, 0);
-    if (dispatcher && generation != 0) {
+    const auto dispatcher = dispatcher_.lock();
+    const auto slot = slot_;
+    const auto generation = generation_;
+    release();
+    if (dispatcher) {
         using delivery = detail::timer_cancel_delivery;
         dispatcher->request_timer_cancellation(slot, generation, notify ? delivery::notify_cancelled : delivery::discard);
     }
@@ -116,9 +119,11 @@ void worker_timer_registration::bind(detail::worker_dispatcher& dispatcher, std:
 }
 
 void worker_timer_registration::release() noexcept {
-    dispatcher_.reset();
     slot_ = 0;
     generation_ = 0;
+    // Freeing a retired worker's last weak reference may reenter cancel(),
+    // replace this registration or destroy it. Leave no fields to clear.
+    dispatcher_.reset();
 }
 
 bool worker_timer_registration::pending() const noexcept {
@@ -276,13 +281,17 @@ bool worker_timer_queue::schedule(worker_dispatcher& dispatcher, worker_timer_re
         throw std::logic_error("worker timer registration is already active");
     }
     worker_timer_registration::scheduling_guard guard(registration);
-    if (registration.generation_ != 0 || !registration.dispatcher_.expired()) {
+    if (registration.generation_ != 0) {
         if (registration.pending()) {
             throw std::logic_error("worker timer registration is already active");
         }
+        // The pending check may have dropped the old dispatcher's last owner.
+        if (guard.withdrawn()) {
+            return false;
+        }
         registration.release();
     }
-    if (admission_stopped(kind)) {
+    if (guard.withdrawn() || admission_stopped(kind)) {
         return false;
     }
 

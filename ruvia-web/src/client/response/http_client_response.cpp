@@ -33,6 +33,7 @@
 #include "ruvia/function_ref.h"
 #include "ruvia/http_cache.h"
 #include "ruvia/http_client.h"
+#include "ruvia/http_client_redirect.h"
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/http_connect_udp.h"
@@ -527,15 +528,13 @@ void publish_http_client_final_head(http_client_response_state& state_value, cli
         request->retire_headers();
     }
     if (auto* upload = state_value.upload()) {
-        const bool rewrite_upload_redirect = upload->redirect_request_ != nullptr && (status == http_status::see_other || ((status == http_status::moved_permanently || status == http_status::found) && state_value.head_.request_method_ == http_known_method::post));
-        // A streaming body cannot be replayed. Without a Location field even
-        // a rewrite status is final: response() needs no live redirect driver.
-        // An empty field is still a reference; leave duplicate checks to it.
-        if (!rewrite_upload_redirect || !find_first_http_header(state_value.head_.headers_, "Location")) {
+        // Without a Location field there is no redirect to follow or reason
+        // to stop an already released upload. An empty field is a reference.
+        if (upload->redirect_request_ && (plan_http_client_redirect_request(request->method(), status) == http_client_redirect_request_action::preserve || !find_first_http_header(state_value.head_.headers_, "Location"))) {
             upload->redirect_request_.reset();
         }
-        if (!upload->output_.ended_ && (head.request_content_signal_ == http_client_request_content_signal::exchange_complete || rewrite_upload_redirect)) {
-            if (rewrite_upload_redirect) {
+        if (!upload->output_.ended_ && (head.request_content_signal_ == http_client_request_content_signal::exchange_complete || upload->redirect_request_)) {
+            if (upload->redirect_request_) {
                 upload->abandoned_ = true;
             }
             upload->output_.stop();

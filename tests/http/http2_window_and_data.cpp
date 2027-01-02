@@ -178,6 +178,7 @@ TEST(Ruvia, http2_public_data_validates_terminal_length_before_partial_consumpti
         (void)ruvia::test::drain_output(client);
         const auto before = client.send_window_state(id);
         EXPECT_THROW((void)client.submit_data(id, "abcd", static_cast<ruvia::http_stream_end>(2), allowance), std::invalid_argument);
+        EXPECT_THROW((void)client.submit_data(id + 2, "abcd", static_cast<ruvia::http_stream_end>(2), allowance), std::invalid_argument);
         for (const std::string_view invalid : {"abc", "abcde"}) {
             const auto rejected = client.submit_data(id, invalid, ruvia::http_stream_end::end_stream, allowance);
             EXPECT_EQ(rejected.status_, ruvia::http_data_submit_status::invalid_message);

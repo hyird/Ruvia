@@ -268,10 +268,12 @@ TEST(Ruvia, http1_client_local_close_keeps_upload_writable_while_receiving_an_ea
 TEST(Ruvia, http_client_finishes_upload_after_an_early_persistent_response_before_reusing_connection) {
     enum class release_mode : std::uint8_t { immediate,
         continued,
-        timed_out };
-    for (const auto mode : {release_mode::immediate, release_mode::continued, release_mode::timed_out}) {
-        const bool expect_continue = mode != release_mode::immediate;
+        timed_out,
+        redirect_without_location };
+    for (const auto mode : {release_mode::immediate, release_mode::continued, release_mode::timed_out, release_mode::redirect_without_location}) {
         const bool timeout_release = mode == release_mode::timed_out;
+        const bool expect_continue = mode == release_mode::continued || timeout_release;
+        const bool missing_location = mode == release_mode::redirect_without_location;
         for (const bool known_length : {false, true}) {
             std::string request_body;
             ruvia::http_request_trailers request_trailers;
@@ -286,7 +288,7 @@ TEST(Ruvia, http_client_finishes_upload_after_an_early_persistent_response_befor
                     co_await asio::async_read(socket, asio::dynamic_buffer(buf), asio::transfer_at_least(1), asio::use_awaitable);
                 }
                 std::string reply = (expect_continue && !timeout_release) ? "HTTP/1.1 100 Continue\r\n\r\n" : "";
-                reply += http_ok("ok");
+                reply += missing_location ? "HTTP/1.1 303 See Other\r\nContent-Length: 2\r\n\r\nok" : http_ok("ok");
                 co_await write_bytes(socket, reply);
                 if (known_length) {
                     if (buf.size() < 3) {
@@ -316,7 +318,9 @@ TEST(Ruvia, http_client_finishes_upload_after_an_early_persistent_response_befor
                     check_client(co_await exchange.body().write(""));
                 }
                 auto response = unwrap_client(co_await exchange.response());
-                EXPECT_TRUE(response.status().value() == 200U && response_text(unwrap_client(co_await response.bytes())) == "ok" && unwrap_client(response.body().verify_complete()));
+                EXPECT_EQ(response.status().value(), missing_location ? 303U : 200U);
+                EXPECT_EQ(response_text(unwrap_client(co_await response.bytes())), "ok");
+                EXPECT_TRUE(unwrap_client(response.body().verify_complete()));
                 EXPECT_TRUE(!exchange.body().complete() && client.executor().stats().in_flight_requests_ == 1U);
                 check_client(co_await exchange.body().write(timeout_release ? "bc" : "abc"));
                 const std::array trailers{ruvia::http_header_view{"X-End", "retained"}};

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <compare>
 #include <concepts>
 #include <cstddef>
@@ -669,7 +670,7 @@ template <typename target_type, typename source_type>
 // optional<T>) can narrow a number or overflow a duration conversion.
 template <typename target_type, typename source_type>
 concept checked_model_conversion = !std::same_as<target_type, std::remove_cvref_t<source_type>> &&
-    ((is_model_integer<target_type> && is_model_integer<source_type>) ||
+    ((is_model_integer<target_type> && (is_model_integer<source_type> || std::floating_point<std::remove_cvref_t<source_type>>)) ||
         (is_model_floating<target_type> && std::floating_point<std::remove_cvref_t<source_type>>) ||
         (is_chrono_timestamp<target_type> && is_chrono_timestamp<source_type> && std::convertible_to<source_type, target_type>));
 
@@ -690,6 +691,15 @@ template <typename value_type, typename... argument_types>
              std::same_as<std::remove_cvref_t<argument_types>, std::vector<bool>::const_reference>) &&
             ...)) {
         return (static_cast<bool>(arguments), ...);
+    } else if constexpr (sizeof...(argument_types) == 1 && is_model_integer<value_type> && (std::floating_point<std::remove_cvref_t<argument_types>> && ...)) {
+        const auto input = (arguments, ...);
+        // The exclusive upper bound is exact even when converting INT64_MAX
+        // or UINT64_MAX to the source precision would round it up.
+        const auto limit = std::ldexp(1.0, std::numeric_limits<value_type>::digits);
+        if (!(input >= (std::is_signed_v<value_type> ? -limit : 0) && input < limit) || std::trunc(input) != input) {
+            throw std::out_of_range("model integer value is out of range");
+        }
+        return static_cast<value_type>(input);
     } else if constexpr (sizeof...(argument_types) == 1 && is_model_scalar<value_type>) {
         return checked_model_scalar<value_type>(std::forward<argument_types>(arguments)...);
     } else if constexpr (sizeof...(argument_types) == 1 && is_chrono_timestamp<value_type> && (is_chrono_timestamp<argument_types> && ...)) {

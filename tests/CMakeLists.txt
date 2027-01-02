@@ -207,7 +207,8 @@ if(RUVIA_BUILD_CORE)
         ruvia_add_test(ruvia_core_scoped_spawn_allocation_tests ruvia::core TIMEOUT 30 SOURCES
             core/scoped_spawn_allocation.cpp)
         target_link_options(ruvia_core_scoped_spawn_allocation_tests PRIVATE
-            "LINKER:--wrap=_Znwm,--wrap=aligned_alloc,--wrap=_ZdlPv,--wrap=_ZdlPvm")
+            "LINKER:--wrap=_Znwm,--wrap=aligned_alloc,--wrap=_ZdlPv,--wrap=_ZdlPvm"
+            "LINKER:--wrap=_ZdlPvSt11align_val_t,--wrap=_ZdlPvmSt11align_val_t")
     endif()
 endif()
 

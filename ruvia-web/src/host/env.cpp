@@ -182,7 +182,6 @@ struct env_access final {
     }
 
     [[nodiscard]] static env_snapshot build_merged_snapshot(const env_snapshot& current, const auto& incoming, dotenv_existing_variable_policy policy) {
-        validate_existing_policy(policy);
         if (incoming.empty()) {
             return current;
         }
@@ -256,7 +255,10 @@ env& env::set(std::string_view name, std::string_view value, dotenv_existing_var
     if (value.find('\0') != std::string_view::npos || !::ruvia::is_valid_utf8(value)) {
         throw std::invalid_argument("env variable value is invalid");
     }
-    const detail::env_variable single{std::string(name), std::string(value)};
+    if (const auto existing = get(name); existing && (policy == dotenv_existing_variable_policy::preserve || *existing == value)) {
+        return *this;
+    }
+    const std::pair single{std::string(name), value};
     state.variables_ = detail::env_access::build_merged_snapshot(state.variables_, std::span(&single, 1), policy);
     state.loaded_ = true;
     return *this;

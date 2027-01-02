@@ -733,6 +733,16 @@ TEST(NewSqlCapabilities, LiveSessionInvalidatesCommittedButNotRejectedWrites) {
                 EXPECT_EQ(query_cache_test::first_cell_str(co_await cached.query(untouched)), "cached");
                 EXPECT_EQ(query_cache_test::first_cell_str(co_await db.query(untouched)), "outside");
 
+                co_await db.in_transaction([&first, &second](db_transaction& tx) -> task<void> {
+                    (void)co_await tx.execute("UPDATE " + first + " SET v = 'committed'");
+                    co_await tx.savepoint("recover");
+                    EXPECT_THROW((void)co_await tx.execute("UPDATE " + second + " SET v = $1", std::string_view("x\0y", 3)), std::invalid_argument);
+                    EXPECT_THROW((void)co_await tx.execute("UPDATE " + second + " SET v = (1 / 0)::text"), db_error);
+                    co_await tx.rollback_to_savepoint("recover");
+                });
+                EXPECT_EQ(query_cache_test::first_cell_str(co_await cached.query(changed)), "committed");
+                EXPECT_EQ(query_cache_test::first_cell_str(co_await cached.query(untouched)), "cached");
+
                 co_await db.in_connection([&first](db_connection& session) -> task<void> {
                     (void)co_await session.execute("BEGIN");
                     EXPECT_THROW((void)co_await session.query("UPDATE " + first + " SET v = 'chained'"), std::invalid_argument);

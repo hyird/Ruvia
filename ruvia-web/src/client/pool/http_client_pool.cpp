@@ -259,7 +259,7 @@ task<void> http_client_pool::prepare_tls(const operation_deadline& timeout, stop
 }
 
 std::uint64_t http_client_pool::next_connection_id() noexcept {
-    const auto id = worker_limits_ != nullptr ? worker_limits_->next_connection_id() : ++next_connection_id_;
+    const auto id = worker_limits_->next_connection_id();
     if (id == 0) {
         std::terminate();
     }

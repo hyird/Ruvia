@@ -79,6 +79,19 @@ public:
     // RFC 9111 §4.1: borrow up to the next edit. Only Accept-family
     // fields fold OWS and token case. The view lasts until the next call.
     [[nodiscard]] std::string_view next_part() noexcept {
+        if (std::exchange(charset_member_, false)) {
+            auto rest = line_;
+            const auto label = detail::take_http_token(rest);
+            if (!label.empty() && parameter_ends_here(rest)) {
+                if (const auto canonical = detail::registered_charset_token(label); !canonical.empty()) {
+                    line_ = rest;
+                    return canonical;
+                }
+            }
+        }
+        if (!pending_charset_.empty()) {
+            return std::exchange(pending_charset_, {});
+        }
         if (quote_ == quote_mode::token && line_.starts_with('"')) {
             line_.remove_prefix(1);
             quote_ = quote_mode::none;
@@ -111,16 +124,15 @@ public:
                 if (size + 1 < line_.size()) {
                     ++size;
                 }
-            } else if (quote_ != quote_mode::none && (parameter_ != parameter_kind::folded || ch < 'A' || ch > 'Z')) {
+            } else if (quote_ != quote_mode::none && (!folds_value() || ch < 'A' || ch > 'Z')) {
                 continue;
             } else if (folds_separator(ch)) {
                 if (ch == ';' || line_.size() - size < 3 || line_[size + 1] != ' ' || line_[size + 2] == ',' || is_http_ows_char(line_[size + 2])) {
                     break;
                 }
-                // A canonical separator can stay in the borrowed run unless
-                // the next coding needs its legacy prefix removed.
+                // Route charset names and legacy codings through begin_member().
                 const auto member = line_.substr(size + 2);
-                if (is_legacy_coding(member)) {
+                if (field_name_ == "accept-charset" || is_legacy_coding(member)) {
                     break;
                 }
                 reset_weight_budget(member);
@@ -137,13 +149,25 @@ public:
                     ++size;
                 }
                 const auto value = line_.substr(size + 1);
+                if (parameter_ == parameter_kind::charset) {
+                    auto rest = value;
+                    const auto label = detail::consume_http_parameter_value(rest);
+                    if (!label.empty() && parameter_ends_here(rest)) {
+                        pending_charset_ = detail::registered_charset_token(label);
+                        if (!pending_charset_.empty()) {
+                            const auto prefix = line_.substr(0, size + 1);
+                            line_ = rest;
+                            return prefix;
+                        }
+                    }
+                }
                 if (value.starts_with('"') && field_name_ == "accept" && parameter_ != parameter_kind::weight && quoted_parameter_is_token(value)) {
                     const auto prefix = line_.substr(0, size + 1);
                     line_.remove_prefix(size + 2);
                     quote_ = quote_mode::token;
                     return prefix;
                 }
-                if (parameter_ != parameter_kind::folded) {
+                if (!folds_value()) {
                     const auto length = http_token_prefix_size(value);
                     auto token = value.substr(0, length);
                     // RFC 9111 §4.1, RFC 9110 §12.4.2: explicit weights
@@ -213,7 +237,7 @@ public:
                 --weight_budget_;
             }
             if (field_name_ == "accept" && media_.folds_parameter(name)) {
-                parameter_ = parameter_kind::folded;
+                parameter_ = http_ascii_equals_ignore_case(name, "charset") ? parameter_kind::charset : parameter_kind::folded;
             }
             return "; ";
         }
@@ -266,7 +290,12 @@ private:
         token };
     enum class parameter_kind { other,
         folded,
+        charset,
         weight };
+
+    [[nodiscard]] bool folds_value() const noexcept {
+        return parameter_ == parameter_kind::folded || parameter_ == parameter_kind::charset;
+    }
 
     [[nodiscard]] static bool folds_separator(char ch) noexcept {
         return ch == ',' || ch == ';';
@@ -396,6 +425,7 @@ private:
             line_.remove_prefix(2);
         }
         reset_weight_budget(line_);
+        charset_member_ = field_name_ == "accept-charset";
     }
 
     [[nodiscard]] std::string_view next_member() noexcept {
@@ -408,6 +438,8 @@ private:
     std::string_view field_name_;
     std::string_view line_;
     bool fold_separators_;
+    bool charset_member_{false};
+    std::string_view pending_charset_;
     bool valid_{true};
     detail::http_media_type_parts media_{};
     int weight_budget_{};

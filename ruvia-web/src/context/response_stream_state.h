@@ -241,8 +241,11 @@ public:
     // non-empty encoded slice to the sink's framed write. Only the last slice
     // flushes, keeping SSE events prompt without flushing every slice. Encoding
     // and delivery failures abort the response before reaching its handler.
-    template <typename deliver_type>
-    task<void> write(std::string_view chunk, response_stream_state& response_state, deliver_type deliver) {
+    template <typename begin_type, typename deliver_type>
+    task<void> write(std::string_view chunk, response_stream_state& response_state, begin_type begin_write, deliver_type deliver) {
+        // Encoder slices belong to one application write, not independent
+        // operations with a fresh completion deadline on each delivery.
+        const auto operation = begin_write();
         try {
             std::size_t offset = 0;
             while (offset < chunk.size()) {

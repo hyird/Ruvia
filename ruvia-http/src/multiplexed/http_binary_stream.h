@@ -126,7 +126,7 @@ public:
 
     // Check the whole offer before flow control chooses a prefix. A FIN is
     // committed only with the last byte, never with a backpressured prefix.
-    [[nodiscard]] http_data_submit_status check_data(std::size_t bytes, http_stream_end end) const;
+    [[nodiscard]] http_data_submit_status check_data(std::size_t bytes, bool fin) const;
     [[nodiscard]] http_finish_status check_finish(bool with_trailers) const;
     void commit_data(std::size_t bytes, http_stream_end end) noexcept {
         remaining_ -= bytes;

@@ -158,16 +158,8 @@ bool http2_client_session::draining() const noexcept {
     return draining_;
 }
 
-bool http2_client_session::writing() const noexcept {
-    return writing_;
-}
-
 bool http2_client_session::closing() const noexcept {
     return closing_ && !failed_;
-}
-
-std::uint64_t http2_client_session::generation() const noexcept {
-    return generation_;
 }
 
 std::uint64_t http2_client_session::input_reads() const noexcept {

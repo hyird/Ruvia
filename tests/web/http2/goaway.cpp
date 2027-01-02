@@ -21,6 +21,7 @@
 #include "http_server_fixture.h"
 #include "ruvia/context.h"
 #include "ruvia/http2_connection.h"
+#include "ruvia/outbound_bytes.h"
 #include "ruvia/router.h"
 #include "ruvia/streaming.h"
 #include "support/http2_hpack_fixture.h"
@@ -42,6 +43,7 @@ public:
         r.get("/held", &goaway_routes::held);
         r.get("/brief", &goaway_routes::brief);
         r.get("/large", &goaway_routes::large);
+        r.get("/batch", &goaway_routes::batch);
         r.post("/upload", &goaway_routes::upload);
         r.get("/stalled", &goaway_routes::stalled);
     }
@@ -58,6 +60,17 @@ private:
     }
     ruvia::task<ruvia::http_response> large(ruvia::buffered_context&) {
         co_return ruvia::response::text(std::string(64 * 1024, 'x'));
+    }
+    ruvia::task<void> batch(ruvia::stream_context& c) {
+        auto writer = co_await c.response().stream_text().commit();
+        if (writer) {
+            std::vector<ruvia::outbound_bytes> chunks;
+            chunks.reserve(128);
+            for (int i = 0; i < 128; ++i) {
+                chunks.emplace_back("x");
+            }
+            co_await writer->writev(std::move(chunks));
+        }
     }
     ruvia::task<ruvia::http_response> upload(ruvia::buffered_context& c) {
         auto& state = c.worker_state<obs>();
@@ -395,12 +408,15 @@ TEST(Ruvia, http2_body_completion_deadline_bounds_a_continuous_upload) {
 }
 
 TEST(Ruvia, http2_write_timeouts_reset_only_the_stalled_stream) {
-    for (const bool trickle : {false, true}) {
+    // One byte of credit per step completes a whole element of writev,
+    // but must not restart the batch's absolute completion deadline.
+    for (const std::string_view path : {"/brief", "/large", "/batch"}) {
+        const bool trickle = path != "/brief";
         ruvia::server_config cfg{.connection_scan_interval_ = 5ms, .write_timeout_ = 300ms};
         if (trickle) {
             cfg.write_completion_timeout_ = 600ms;
         }
-        silent_peer_run run(cfg, request(1, trickle ? "/large" : "/brief"), std::string_view("\x00\x04\x00\x00\x00\x00", 6));
+        silent_peer_run run(cfg, request(1, path), std::string_view("\x00\x04\x00\x00\x00\x00", 6));
         std::string grant;
         if (trickle) {
             append_frame(grant, ruvia::http2_frame_type::window_update, 0, 1, std::string_view("\x00\x00\x00\x01", 4));

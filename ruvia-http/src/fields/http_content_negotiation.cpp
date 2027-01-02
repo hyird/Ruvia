@@ -54,7 +54,12 @@ bool http_media_type_parts::folds_parameter(std::string_view name) const noexcep
 
 namespace {
 
-[[nodiscard]] std::uint16_t http_media_charset_mib(std::string_view value) noexcept;
+struct charset_match final {
+    std::uint16_t mib_{};
+    std::uint16_t token_{};
+};
+
+[[nodiscard]] charset_match find_media_charset(std::string_view value) noexcept;
 
 // A standalone media range may cover text/calendar via either wildcard.
 [[nodiscard]] inline bool http_media_parameter_can_repeat(std::string_view name, const http_media_type_parts& parts) noexcept {
@@ -401,8 +406,8 @@ struct http_media_type_parameters final {
             return true;
         }
         if (charset) {
-            const auto mib = http_media_charset_mib(value);
-            return mib != 0 && mib == http_media_charset_mib(parameter_value);
+            const auto mib = find_media_charset(value).mib_;
+            return mib != 0 && mib == find_media_charset(parameter_value).mib_;
         }
         while (slots != 0) {
             if (http_media_parameter_value_equals(take_value(), value, comparison)) {
@@ -448,15 +453,15 @@ template <http_temporary_owning_char_string value_type>
 bool http_parse_media_type(value_type&&, http_media_type_parts&, http_media_type_parameters&) = delete;
 
 // https://www.iana.org/assignments/character-sets/character-sets-1.csv
-// One group per MIBenum. Also accept ASCII, SJIS, Shift-JIS, compact UTF
-// labels, CP65001 and CP1250..CP1258. Do not infer aliases from spelling.
+// One group per MIBenum. Names after a comma are local negotiation
+// extensions, not registered aliases for use in shared cache keys.
 struct charset_group final {
     std::uint16_t mib_;
     const char* labels_;
 };
 
 constexpr charset_group charset_groups[]{
-    {3, "us-ascii iso-ir-6 ansi_x3.4-1968 ansi_x3.4-1986 iso_646.irv:1991 iso646-us us ibm367 cp367 csascii ascii"},
+    {3, "us-ascii iso-ir-6 ansi_x3.4-1968 ansi_x3.4-1986 iso_646.irv:1991 iso646-us us ibm367 cp367 csascii,ascii"},
     {4, "iso_8859-1:1987 iso-8859-1 iso-ir-100 iso_8859-1 latin1 l1 ibm819 cp819 csisolatin1"},
     {5, "iso_8859-2:1987 iso-8859-2 iso-ir-101 iso_8859-2 latin2 l2 csisolatin2"},
     {6, "iso_8859-3:1988 iso-8859-3 iso-ir-109 iso_8859-3 latin3 l3 csisolatin3"},
@@ -470,7 +475,7 @@ constexpr charset_group charset_groups[]{
     {14, "iso_6937-2-add iso-ir-142 csisotextcomm"},
     {15, "jis_x0201 x0201 cshalfwidthkatakana"},
     {16, "jis_encoding csjisencoding"},
-    {17, "shift_jis ms_kanji csshiftjis shift-jis sjis"},
+    {17, "shift_jis ms_kanji csshiftjis,shift-jis sjis"},
     {18, "extended_unix_code_packed_format_for_japanese euc-jp cseucpkdfmtjapanese"},
     {19, "extended_unix_code_fixed_width_for_japanese cseucfixwidjapanese"},
     {20, "bs_4730 iso-ir-4 iso646-gb gb uk csiso4unitedkingdom"},
@@ -559,7 +564,7 @@ constexpr charset_group charset_groups[]{
     {103, "unicode-1-1-utf-7 csunicode11utf7"},
     {104, "iso-2022-cn csiso2022cn"},
     {105, "iso-2022-cn-ext csiso2022cnext"},
-    {106, "utf-8 csutf8 utf8 cp65001"},
+    {106, "utf-8 csutf8,utf8 cp65001"},
     {109, "iso-8859-13 csiso885913"},
     {110, "iso-8859-14 iso-ir-199 iso_8859-14:1998 iso_8859-14 latin8 iso-celtic l8 csiso885914"},
     {111, "iso-8859-15 iso_8859-15 latin-9 csiso885915"},
@@ -584,13 +589,13 @@ constexpr charset_group charset_groups[]{
     {1010, "unicode-1-1 csunicode11"},
     {1011, "scsu csscsu"},
     {1012, "utf-7 csutf7"},
-    {1013, "utf-16be csutf16be utf16be"},
-    {1014, "utf-16le csutf16le utf16le"},
-    {1015, "utf-16 csutf16 utf16"},
+    {1013, "utf-16be csutf16be,utf16be"},
+    {1014, "utf-16le csutf16le,utf16le"},
+    {1015, "utf-16 csutf16,utf16"},
     {1016, "cesu-8 cscesu8 cscesu-8"},
-    {1017, "utf-32 csutf32 utf32"},
-    {1018, "utf-32be csutf32be utf32be"},
-    {1019, "utf-32le csutf32le utf32le"},
+    {1017, "utf-32 csutf32,utf32"},
+    {1018, "utf-32be csutf32be,utf32be"},
+    {1019, "utf-32le csutf32le,utf32le"},
     {1020, "bocu-1 csbocu1 csbocu-1"},
     {1021, "utf-7-imap csutf7imap"},
     {2000, "iso-8859-1-windows-3.0-latin-1 cswindows30latin1"},
@@ -703,15 +708,15 @@ constexpr charset_group charset_groups[]{
     {2107, "tscii cstscii"},
     {2108, "cp51932 cscp51932"},
     {2109, "windows-874 cswindows874"},
-    {2250, "windows-1250 cswindows1250 cp1250"},
-    {2251, "windows-1251 cswindows1251 cp1251"},
-    {2252, "windows-1252 cswindows1252 cp1252"},
-    {2253, "windows-1253 cswindows1253 cp1253"},
-    {2254, "windows-1254 cswindows1254 cp1254"},
-    {2255, "windows-1255 cswindows1255 cp1255"},
-    {2256, "windows-1256 cswindows1256 cp1256"},
-    {2257, "windows-1257 cswindows1257 cp1257"},
-    {2258, "windows-1258 cswindows1258 cp1258"},
+    {2250, "windows-1250 cswindows1250,cp1250"},
+    {2251, "windows-1251 cswindows1251,cp1251"},
+    {2252, "windows-1252 cswindows1252,cp1252"},
+    {2253, "windows-1253 cswindows1253,cp1253"},
+    {2254, "windows-1254 cswindows1254,cp1254"},
+    {2255, "windows-1255 cswindows1255,cp1255"},
+    {2256, "windows-1256 cswindows1256,cp1256"},
+    {2257, "windows-1257 cswindows1257,cp1257"},
+    {2258, "windows-1258 cswindows1258,cp1258"},
     {2259, "tis-620 cstis620 iso-8859-11"},
     {2260, "cp50220 cscp50220"},
 };
@@ -721,7 +726,7 @@ constexpr auto charset_alias_count = [] {
     for (const auto& group : charset_groups) {
         ++count;
         for (auto p = group.labels_; *p; ++p) {
-            count += *p == ' ';
+            count += *p == ' ' || *p == ',';
         }
     }
     return count;
@@ -744,19 +749,22 @@ constexpr auto charset_index = [] {
         std::uint8_t offset_;
         std::uint8_t size_;
         bool parameter_only_;
+        bool registered_;
     };
     struct index final {
         std::uint16_t heads_[charset_bucket_count]{};
         entry entries_[charset_alias_count]{};
+        std::uint16_t tokens_[std::size(charset_groups)]{};
         std::size_t max_size_{};
     } result;
     std::uint16_t count = 0;
     std::uint16_t group_id = 0;
     for (const auto& group : charset_groups) {
         std::size_t start = 0;
+        bool registered = true;
         for (std::size_t i = 0;; ++i) {
             const char c = group.labels_[i];
-            if (c != ' ' && c != '\0') {
+            if (c != ' ' && c != ',' && c != '\0') {
                 continue;
             }
             if (i == start || i > UINT8_MAX) {
@@ -764,8 +772,15 @@ constexpr auto charset_index = [] {
             }
             const std::string_view label(group.labels_ + start, i - start);
             auto& head = result.heads_[charset_bucket(label)];
-            result.entries_[count] = {group_id, head, static_cast<std::uint8_t>(start), static_cast<std::uint8_t>(label.size()), http_token_prefix_size(label) != label.size()};
+            const bool token = http_token_prefix_size(label) == label.size();
+            result.entries_[count] = {group_id, head, static_cast<std::uint8_t>(start), static_cast<std::uint8_t>(label.size()), !token, registered};
             head = ++count;
+            if (registered && token && !result.tokens_[group_id]) {
+                result.tokens_[group_id] = head;
+            }
+            if (c == ',') {
+                registered = false;
+            }
             result.max_size_ = (std::max)(result.max_size_, label.size());
             if (c == '\0') {
                 break;
@@ -777,34 +792,34 @@ constexpr auto charset_index = [] {
     return result;
 }();
 
-[[nodiscard]] std::uint16_t http_charset_mib(std::string_view label, bool quoted = false) noexcept {
+[[nodiscard]] charset_match find_charset(std::string_view label, bool quoted = false) noexcept {
     if (label.empty() || label.size() > charset_index.max_size_) {
-        return 0;
+        return {};
     }
     auto link = charset_index.heads_[charset_bucket(label)];
     while (link != 0) {
         const auto& entry = charset_index.entries_[link - 1U];
         const auto& group = charset_groups[entry.group_];
         if ((quoted || !entry.parameter_only_) && http_ascii_equals_ignore_case({group.labels_ + entry.offset_, entry.size_}, label)) {
-            return group.mib_;
+            return {group.mib_, entry.registered_ ? charset_index.tokens_[entry.group_] : std::uint16_t{}};
         }
         link = entry.next_;
     }
-    return 0;
+    return {};
 }
 
 // The media parameter has already passed syntax validation. Borrow as much as
 // possible; only quoted-pair escapes require decoding into temporary storage.
-[[nodiscard]] std::uint16_t http_media_charset_mib(std::string_view value) noexcept {
+[[nodiscard]] charset_match find_media_charset(std::string_view value) noexcept {
     if (value.front() != '"') {
-        return http_charset_mib(value);
+        return find_charset(value);
     }
     const auto label = value.substr(1, value.size() - 2);
     if (label.size() > 2 * charset_index.max_size_) {
-        return 0;
+        return {};
     }
     if (label.find('\\') == std::string_view::npos) {
-        return http_charset_mib(label, true);
+        return find_charset(label, true);
     }
     std::array<char, charset_index.max_size_> decoded;
     std::size_t size = 0;
@@ -812,11 +827,11 @@ constexpr auto charset_index = [] {
     unsigned char byte = 0;
     while (cursor.next(byte)) {
         if (size == decoded.size()) {
-            return 0;
+            return {};
         }
         decoded[size++] = static_cast<char>(byte);
     }
-    return http_charset_mib(std::string_view(decoded.data(), size), true);
+    return find_charset(std::string_view(decoded.data(), size), true);
 }
 
 // RFC 4647 section 3.3.1 basic filtering: a language range matches a tag that
@@ -836,13 +851,13 @@ constexpr auto charset_index = [] {
     // An unknown range can only match literally. Resolve it once per
     // batch before looking up any of the offered aliases.
     if (!range_charset) {
-        range_charset = http_charset_mib(range);
+        range_charset = find_charset(range).mib_;
     }
     if (*range_charset == 0) {
         return false;
     }
     if (!offered_charset) {
-        offered_charset = http_charset_mib(offered);
+        offered_charset = find_charset(offered).mib_;
     }
     return *offered_charset == *range_charset;
 }
@@ -1115,6 +1130,15 @@ void http_accumulate_media_type_acceptance(std::string_view accept, std::span<me
 }
 
 }  // namespace
+
+std::string_view registered_charset_token(std::string_view value) noexcept {
+    const auto token = find_media_charset(value).token_;
+    if (!token) {
+        return {};
+    }
+    const auto& entry = charset_index.entries_[token - 1U];
+    return {charset_groups[entry.group_].labels_ + entry.offset_, entry.size_};
+}
 
 bool valid_http_media_type(std::string_view value, http_media_type_use use, std::string_view enclosing_boundary) noexcept {
     const auto [token, suffix] = split_http_field_parameters(value);

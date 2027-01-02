@@ -2589,6 +2589,7 @@ auto result = co_await ruvia::http(c).get("/users").headers(std::move(headers)).
 
 - `write`：写一块；超时/停止中止交换并报告 `http_client_failure`。HTTP/1 已收完最终响应时，取消仍会打断阻塞的上传写入；已确定的上传长度错误不会改报取消。上传失败导致断连时，即使提前到达的响应正文已填满队列，也无需先读完正文才能释放连接槽。
 - `writable`：`write()` / `finish()` 是否仍可启动：内容已结束或 `finish()` 已开始、`abandon()` 之后、交换自行停止上传（提前收到完成交换的最终响应或失败）时为 `false`；`false` 从不让之后的响应变为失败
+- HTTP/1 持久连接上，提前收到未带 `Location` 的 303 不会因重定向而停止上传。继续写完并 `finish()`，读完响应后连接才可复用。
 - `abandon`：停止发送而不使交换失败：HTTP/1 响应后关闭连接，HTTP/2、HTTP/3 只结束发送方向（RFC 9113 §8.1、RFC 9114 §4.1）；运行中的 `write()` / `finish()` 以 `operation_canceled` 完成；幂等，`complete()` 后无操作
 
 #### 隧道：`http_client_tunnel` 与 `http_client_tunnel_result`
@@ -2737,7 +2738,7 @@ const auto body = ruvia::to_json(response);  // {"data":["Ada","Lin"]}
 
 把已有元素移到数组末尾或 `model_map` 的新键时，容器先为新元素和索引分配空间，再移走源值。分配失败时不追加元素，原值仍可用于重试。
 
-模型容器写入数值时按目标元素类型检查范围，不先窄化再检查。`utc_seconds`、`utc_milliseconds` 提升到更高精度时也先检查目标计数范围。越界时抛 `std::out_of_range`，不会写入截断或回绕的值。
+模型容器写入数值时按目标元素类型检查范围，不先窄化再检查。浮点数写入整数元素时必须有限、无小数部分且在目标范围内，否则抛 `std::out_of_range`，不会截断写入。`utc_seconds`、`utc_milliseconds` 提升到更高精度时也先检查目标计数范围，越界时抛 `std::out_of_range`。
 
 <a id="api-json-codec-h"></a>
 
@@ -3699,6 +3700,7 @@ auto page = co_await cached.repository<user>().find_and_count({.limit_ = 20});
 - 事务流水线即使没有待发送命令，刷新时也会检查租约和截止期；过期连接不会回到可复用池。
 - 保存点入口同步检查事务和名称；空名、NUL、超长或非法字符抛 `std::invalid_argument`。`in_savepoint` 从建立到释放共用截止期，内部查询、流水线和嵌套保存点继承各层截止期与取消令牌。局部失败但外层仍活跃时，按外层预算回滚至保存点并释放；成功可继续外层事务，恢复失败则报告恢复异常、淘汰连接并中止租约。两者都重抛原异常。
 - 嵌套 `in_savepoint` 必须从内到外退出。外层回调返回前须等待子命令和子保存点结束；乱序退出会中止事务并淘汰连接，不能继续使用外层事务。
+- 保存点恢复成功后，未执行或被数据库拒绝的写入不会触发查询缓存失效。此前已执行的写入仍保留失效记录。
 - `COMMIT AND CHAIN` 和 `ROLLBACK AND CHAIN` 都会结束当前事务，新事务不继承旧保存点。即使连接仍处于事务中，也不能用旧保存点恢复。MariaDB 完整回滚会丢弃本事务未提交写入的缓存失效记录，不撤销先前已提交写入的失效。
 - `pipeline()` 创建时继承选项，`flush()` 按入队顺序给结果；空批返回空数组。语句是否返回行须与 `query` / `execute` 匹配，租约过期不会回退到池。
 

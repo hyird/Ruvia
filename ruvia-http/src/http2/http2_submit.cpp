@@ -13,6 +13,7 @@
 
 #include "http2/http2_engine.h"
 #include "http2/http2_stream_state.h"
+#include "message/http_stream_end.h"
 #include "multiplexed/http_binary_fields.h"
 #include "multiplexed/http_binary_message.h"
 #include "multiplexed/http_binary_submission.h"
@@ -202,17 +203,18 @@ tl::expected<http_stream_id, http_submit_status> http2_connection::submit_websoc
 }
 
 http_data_submit_result http2_connection::submit_data(http_stream_id stream_id, std::string_view chunk, http_stream_end end_stream, std::size_t max_payload_bytes) {
+    const bool fin = detail::checked_stream_ends(end_stream);
     auto& engine = *impl_;
     auto* stream = engine.find_outbound_stream(stream_id);
     if (stream == nullptr) {
         return {0, http_data_submit_status::closed};
     }
-    const auto status = stream->message_.check_data(chunk.size(), end_stream);
+    const auto status = stream->message_.check_data(chunk.size(), fin);
     if (status != http_data_submit_status::complete) {
         return {0, status};
     }
     if (chunk.empty()) {
-        if (!http_stream_ends(end_stream)) {
+        if (!fin) {
             return {0, http_data_submit_status::complete};
         }
     } else if (max_payload_bytes == 0) {

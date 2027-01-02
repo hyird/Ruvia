@@ -799,6 +799,8 @@ TEST(Ruvia, model_collection_conversions_reject_narrowing_before_mutation) {
     bytes.push_back(255);
     EXPECT_THROW(bytes.push_back(-1), std::out_of_range);
     EXPECT_THROW(bytes.resize(2, 256), std::out_of_range);
+    EXPECT_THROW(bytes.push_back(1.5), std::out_of_range);
+    EXPECT_THROW(bytes.resize(2, -1.0), std::out_of_range);
     EXPECT_EQ(ruvia::to_json(bytes), "[255]");
 
     ruvia::model_array<std::optional<std::uint8_t>> values;
@@ -807,7 +809,20 @@ TEST(Ruvia, model_collection_conversions_reject_narrowing_before_mutation) {
     EXPECT_THROW(values.emplace_back(std::in_place, 256), std::out_of_range);
     EXPECT_THROW(values.push_back(std::optional<int>{-1}), std::out_of_range);
     EXPECT_THROW(values.resize(3, 256), std::out_of_range);
+    EXPECT_THROW(values.push_back(std::optional<double>{256.0}), std::out_of_range);
+    EXPECT_THROW(values.emplace_back(std::in_place, std::numeric_limits<double>::quiet_NaN()), std::out_of_range);
     EXPECT_EQ(ruvia::to_json(values), "[null,7]");
+
+    ruvia::model_boxed_array<std::int64_t> counts;
+    counts.push_back(-0x1p63);
+    EXPECT_THROW(counts.push_back(0x1p63), std::out_of_range);
+    ASSERT_EQ(counts.size(), 1U);
+    EXPECT_EQ(counts.front(), (std::numeric_limits<std::int64_t>::min)());
+
+    ruvia::model_map<std::uint64_t> totals;
+    totals.insert_or_assign("value", 42.0);
+    EXPECT_THROW(totals.insert_or_assign("value", 0x1p64), std::out_of_range);
+    EXPECT_EQ(totals.at("value"), 42U);
 
     ruvia::model_boxed_array<float> ratios;
     EXPECT_THROW(ratios.push_back((std::numeric_limits<double>::max)()), std::out_of_range);

@@ -470,10 +470,6 @@ template class db_pipeline_state<postgresql_pipeline_io>;
 
 task<std::vector<db_pipeline_result>> postgresql_driver::execute_pipeline(pool_type& pool, std::size_t index, db_pipeline_batch& batch, const operation_deadline& deadline_value) {
     const auto commands = batch.commands_;
-    if (commands.empty()) {
-        co_return std::vector<db_pipeline_result>{};
-    }
-
     auto* connection = pool.slot(index).connection_;
     auto& statements = pool.slot(index).session_.statements_;
     postgresql_params encoder;

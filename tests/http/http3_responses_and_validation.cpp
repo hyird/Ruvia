@@ -481,6 +481,34 @@ TEST(Ruvia, http3_submit_data_is_bounded_by_unacknowledged_output) {
     EXPECT_EQ(peers.server_.unacknowledged_data_bytes(0), 0U);
 }
 
+TEST(Ruvia, http3_owned_data_preserves_unconsumed_input_for_retry) {
+    http3_peers peers({.settings_ = {.max_stream_output_bytes_ = 16}});
+    http3_event_log request, client;
+    ASSERT_TRUE(peers.send_request(0, get_request_head, true, request));
+    ASSERT_TRUE(peers.server_.submit_streaming_response_head(0, ruvia::http_response{}).has_value());
+
+    constexpr std::string_view payload = "0123456789abcdefghijklmnopqrstuv";
+    std::string text(payload);
+    EXPECT_THROW((void)peers.server_.submit_data(4, std::move(text), static_cast<ruvia::http_stream_end>(2)), std::invalid_argument);
+    ASSERT_EQ(text, payload);
+    const auto first = peers.server_.submit_data(0, std::move(text), ruvia::http_stream_end::end_stream);
+    ASSERT_EQ(first.status_, ruvia::http_data_submit_status::backpressured);
+    ASSERT_EQ(first.consumed_bytes_, 16U);
+    ASSERT_EQ(text, payload);
+
+    const auto suffix = ruvia::as_bytes(std::string_view(text).substr(first.consumed_bytes_));
+    std::vector<std::byte> tail(suffix.begin(), suffix.end());
+    const auto stalled = peers.server_.submit_data(0, std::move(tail), ruvia::http_stream_end::end_stream);
+    ASSERT_EQ(stalled.status_, ruvia::http_data_submit_status::backpressured);
+    ASSERT_EQ(stalled.consumed_bytes_, 0U);
+    ASSERT_EQ(ruvia::as_chars(tail), payload.substr(first.consumed_bytes_));
+    ASSERT_TRUE(peers.to_client(client));
+    ASSERT_EQ(peers.server_.submit_data(0, std::move(tail), ruvia::http_stream_end::end_stream).status_, ruvia::http_data_submit_status::complete);
+    ASSERT_TRUE(peers.to_client(client));
+    EXPECT_EQ(client.data(0), payload);
+    EXPECT_TRUE(client.ended(0));
+}
+
 TEST(Ruvia, http3_shared_response_slices_stay_pinned_until_ack_not_just_fin) {
     http3_peers peers({.settings_ = {.max_stream_output_bytes_ = 128}}, {.settings_ = {.qpack_max_dtable_capacity_ = 0}});
     http3_event_log request, client;

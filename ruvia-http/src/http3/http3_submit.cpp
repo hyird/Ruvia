@@ -15,6 +15,7 @@
 
 #include "fields/http_field_text.h"
 #include "http3/http3_connection_impl.h"
+#include "message/http_stream_end.h"
 #include "multiplexed/http_binary_fields.h"
 #include "multiplexed/http_binary_message.h"
 #include "multiplexed/http_binary_submission.h"
@@ -371,16 +372,17 @@ http_submit_status http3_connection::submit_websocket_request_head(http_stream_i
 }
 
 http_data_submit_result http3_connection::submit_data_impl(http_stream_id stream_id, byte_view bytes, outbound_bytes* owned_bytes, http_stream_end end_stream) {
+    const bool fin = detail::checked_stream_ends(end_stream);
     auto* stream = impl_->find_outbound_stream(stream_id);
     if (stream == nullptr) {
         return {.status_ = http_data_submit_status::closed};
     }
-    const auto status = stream->message_.check_data(bytes.size(), end_stream);
+    const auto status = stream->message_.check_data(bytes.size(), fin);
     if (status != http_data_submit_status::complete) {
         return {.status_ = status};
     }
     if (bytes.empty()) {
-        if (!http_stream_ends(end_stream)) {
+        if (!fin) {
             return {};
         }
         return {.status_ = impl_->end_body_stream(*stream) == http_finish_status::accepted ? http_data_submit_status::complete : http_data_submit_status::closed};

@@ -14,6 +14,7 @@
 #include <string_view>
 #include <utility>
 
+#include "fields/http_field_text.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/decimal_text.h"
 #include "ruvia/http_io_buffer.h"
@@ -260,7 +261,9 @@ public:
         if (masked && !mask_key_generator_(mask_key_context_, mask)) {
             throw std::runtime_error("failed to generate WebSocket client mask key");
         }
-        const bool borrow = !masked && storage == websocket_payload_storage::borrow && offset == std::string_view::npos;
+        // Neither segment of the previous output plan may become a new
+        // borrow: the owner can release it once that write is acknowledged.
+        const bool borrow = !masked && storage == websocket_payload_storage::borrow && offset == std::string_view::npos && !detail::http_text_overlaps(payload_value, borrowed_output_);
         const bool continuation = position == websocket_fragment_position::middle || position == websocket_fragment_position::last;
         const websocket_frame_header_options options{
             .final_ = position == websocket_fragment_position::whole || position == websocket_fragment_position::last,

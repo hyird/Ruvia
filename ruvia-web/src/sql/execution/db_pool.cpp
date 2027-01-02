@@ -974,10 +974,9 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
     auto commit = db_statement_commit::none;
     bool started_outside_transaction = false;
     auto pg_boundary = postgresql_single_boundary::none;
-    const bool session = transaction.recovery_ == db_transaction_recovery::session_keep_alive;
-    // Keep the current autocommit separate until the driver reports progress:
-    // a locally rejected command must not pollute this or a later boundary.
-    db_write_set session_writes;
+    // A rejected statement can leave the lease usable, e.g. after savepoint
+    // recovery. Do not include its tags in a later successful COMMIT.
+    db_write_set statement_writes;
     std::optional<result_type> result;
     try {
         db_statement_commit* progress = nullptr;
@@ -998,8 +997,8 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
             }
         }
         if (transaction.tracks_writes()) {
-            statement.collect_writes(session ? session_writes : *transaction.pending_, driver_type::driver);
-            if ((session || driver_type::driver == db_driver::mariadb) && (!session_writes.empty() || !transaction.pending_->empty())) {
+            statement.collect_writes(statement_writes, driver_type::driver);
+            if (!statement_writes.empty() || (driver_type::driver == db_driver::mariadb && !transaction.pending_->empty())) {
                 progress = &commit;
             }
         }
@@ -1022,8 +1021,8 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
         increment_ddl_epoch();
     }
     try {
-        if ((!failure || commit != db_statement_commit::none) && !session_writes.empty()) {
-            transaction.pending_->merge_from(std::move(session_writes));
+        if ((!failure || commit != db_statement_commit::none) && !statement_writes.empty()) {
+            transaction.pending_->merge_from(std::move(statement_writes));
         }
         if (commit == db_statement_commit::rolled_back) {
             transaction.discard_pending();

@@ -13,6 +13,7 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/byte_view.h"
@@ -198,23 +199,14 @@ public:
     // cannot be bypassed.
     [[nodiscard]] http_submit_status submit_request_head(http_stream_id stream_id, const http_request_head_view& request);
     [[nodiscard]] http_submit_status submit_websocket_request_head(http_stream_id stream_id, const websocket_client_negotiation& negotiation, std::string_view scheme, std::string_view authority, std::string_view target, borrowed_http_headers headers = {}, http_request_field_source source = http_request_field_source::generated);
-    [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, std::string_view bytes, http_stream_end end_stream = http_stream_end::keep_open);
-    template <std::same_as<std::string> string_type>
-    [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, string_type&& bytes, http_stream_end end_stream = http_stream_end::keep_open) {
-        return submit_data_owned(stream_id, outbound_bytes(std::move(bytes)), end_stream);
-    }
-    template <std::same_as<std::vector<std::byte>> bytes_vector_type>
-    [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, bytes_vector_type&& bytes, http_stream_end end_stream = http_stream_end::keep_open) {
-        return submit_data_owned(stream_id, outbound_bytes(std::move(bytes)), end_stream);
-    }
-    template <std::same_as<outbound_bytes> owned_bytes_type>
-    [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, owned_bytes_type&& bytes, http_stream_end end_stream = http_stream_end::keep_open) {
-        return submit_data_owned(stream_id, std::move(bytes), end_stream);
-    }
-    template <typename bytes_type>
-        requires(!std::convertible_to<bytes_type&&, std::string_view> && !std::same_as<std::remove_cvref_t<bytes_type>, std::vector<std::byte>> && !std::same_as<std::remove_cvref_t<bytes_type>, outbound_bytes> && std::convertible_to<bytes_type&&, byte_view>)
+    // Let the codec decide when it can adopt the input. Wrapping an rvalue
+    // before admission would discard the caller's unconsumed suffix.
+    template <typename bytes_type = std::string_view>
+        requires requires(http3_connection& codec, http_stream_id id, bytes_type&& input) {
+            codec.submit_data(id, std::forward<bytes_type>(input));
+        }
     [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, bytes_type&& bytes, http_stream_end end_stream = http_stream_end::keep_open) {
-        return submit_data(stream_id, as_chars(byte_view(std::forward<bytes_type>(bytes))), end_stream);
+        return data_codec().submit_data(stream_id, std::forward<bytes_type>(bytes), end_stream);
     }
     [[nodiscard]] http_request_content_release_status release_request_content(http_stream_id stream_id) noexcept;
     [[nodiscard]] http_finish_status finish_stream(http_stream_id stream_id);
@@ -240,7 +232,7 @@ public:
 
 private:
     friend struct detail::http3_quic_output_access;
-    [[nodiscard]] http_data_submit_result submit_data_owned(http_stream_id stream_id, outbound_bytes&& bytes, http_stream_end end_stream);
+    [[nodiscard]] http3_connection& data_codec() noexcept;
     class impl;
     explicit http3_quic_connection(std::unique_ptr<impl> connection) noexcept;
     std::unique_ptr<impl> impl_;

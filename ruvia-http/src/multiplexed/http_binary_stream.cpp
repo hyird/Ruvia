@@ -13,7 +13,6 @@
 #include "fields/http_capsule_fields.h"
 #include "fields/http_field_validation.h"
 #include "message/http_response_framing.h"
-#include "message/http_stream_end.h"
 #include "multiplexed/http_binary_message.h"
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_header_views.h"
@@ -188,8 +187,7 @@ http_request_content_release_status binary_stream_state::release_request_content
     return http_request_content_release_status::released;
 }
 
-http_data_submit_status binary_stream_state::check_data(std::size_t bytes, http_stream_end end) const {
-    const bool fin = checked_stream_ends(end);
+http_data_submit_status binary_stream_state::check_data(std::size_t bytes, bool fin) const {
     if (send_ == send_phase::awaiting_continue) {
         return http_data_submit_status::expectation_pending;
     }
@@ -206,7 +204,7 @@ http_data_submit_status binary_stream_state::check_data(std::size_t bytes, http_
 }
 
 http_finish_status binary_stream_state::check_finish(bool with_trailers) const {
-    const auto status = check_data(0, http_stream_end::end_stream);
+    const auto status = check_data(0, true);
     if (status == http_data_submit_status::expectation_pending) {
         return http_finish_status::expectation_pending;
     }

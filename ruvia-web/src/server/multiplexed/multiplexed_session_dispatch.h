@@ -191,6 +191,7 @@ public:
     task<void> writev(std::span<const outbound_bytes> chunks) {
         require_live_output();
         state_.validate_batch(chunks);
+        const multiplexed_stream_signal::output_operation_guard operation(signal_);
         for (const auto& chunk : chunks) {
             if (!chunk.empty()) {
                 co_await write(chunk.text(), chunk.shared());
@@ -211,7 +212,10 @@ public:
         if (chunk.empty() || !compression_.active()) {
             return write_encoded(chunk, shared);
         }
-        return compression_.write(chunk, state_, [this](std::string_view encoded) {
+        const auto begin_write = [this] {
+            return multiplexed_stream_signal::output_operation_guard(signal_);
+        };
+        return compression_.write(chunk, state_, begin_write, [this](std::string_view encoded) {
             return write_encoded(encoded);
         });
     }
@@ -266,6 +270,7 @@ public:
                 co_return;
             }
         }
+        const multiplexed_stream_signal::output_operation_guard operation(signal_);
         if (compression_.active()) {
             co_await finish_streaming_response_compression(compression_, state_, [this](std::string_view encoded) {
                 return write_encoded(encoded);

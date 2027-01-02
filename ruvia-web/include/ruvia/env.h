@@ -11,7 +11,6 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
-#include <variant>
 
 #include "ruvia/borrowed_text.h"
 #include "ruvia/decimal_text.h"
@@ -115,9 +114,6 @@ private:
     [[nodiscard]] static std::optional<bool> parse_bool_value(std::string_view value) noexcept;
 
     template <typename t_type>
-    [[nodiscard]] std::optional<std::remove_cvref_t<t_type>> get_parsed(std::string_view name) const&;
-
-    template <typename t_type>
     [[nodiscard]] static std::optional<std::remove_cvref_t<t_type>> parse_typed_value(std::string_view value) noexcept;
 
     template <typename>
@@ -141,11 +137,6 @@ std::optional<std::remove_cvref_t<t_type>> env::get(std::string_view name) const
 template <typename t_type>
     requires(!std::same_as<std::remove_cvref_t<t_type>, std::string_view>)
 std::optional<std::remove_cvref_t<t_type>> env::get(std::string_view name) const& {
-    return get_parsed<t_type>(name);
-}
-
-template <typename t_type>
-std::optional<std::remove_cvref_t<t_type>> env::get_parsed(std::string_view name) const& {
     const auto value = get(name);
     if (!value.has_value()) {
         return std::nullopt;
@@ -161,9 +152,7 @@ template <typename t_type>
 std::optional<std::remove_cvref_t<t_type>> env::parse_typed_value(std::string_view value) noexcept {
     using value_type = std::remove_cvref_t<t_type>;
 
-    if constexpr (std::is_same_v<value_type, std::string_view>) {
-        return value;
-    } else if constexpr (std::is_same_v<value_type, bool>) {
+    if constexpr (std::is_same_v<value_type, bool>) {
         return parse_bool_value(value);
     } else if constexpr (detail::parsed_integer<value_type>) {
         return parse_integer<value_type>(value);

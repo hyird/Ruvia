@@ -76,6 +76,18 @@ extern "C" void __wrap__ZdlPvm(void* ptr, std::size_t bytes) noexcept {
     __real__ZdlPvm(ptr, bytes);
 }
 
+extern "C" void __real__ZdlPvSt11align_val_t(void*, std::align_val_t) noexcept;
+extern "C" void __wrap__ZdlPvSt11align_val_t(void* ptr, std::align_val_t alignment) noexcept {
+    run_once(before_deallocation);
+    __real__ZdlPvSt11align_val_t(ptr, alignment);
+}
+
+extern "C" void __real__ZdlPvmSt11align_val_t(void*, std::size_t, std::align_val_t) noexcept;
+extern "C" void __wrap__ZdlPvmSt11align_val_t(void* ptr, std::size_t bytes, std::align_val_t alignment) noexcept {
+    run_once(before_deallocation);
+    __real__ZdlPvmSt11align_val_t(ptr, bytes, alignment);
+}
+
 extern "C" void* __real_aligned_alloc(std::size_t alignment, std::size_t bytes) noexcept;
 extern "C" void* __wrap_aligned_alloc(std::size_t alignment, std::size_t bytes) noexcept {
     // An armed failure still targets the next scalar operator new.
@@ -828,6 +840,47 @@ TEST(Ruvia, operation_abort_guard_rejects_deadline_crossed_during_timer_growth) 
         EXPECT_EQ(rejection, std::errc::timed_out);
         EXPECT_TRUE(pending.registered());
     }, 1);
+}
+
+TEST(Ruvia, timer_reuse_survives_reentry_during_retired_worker_release) {
+    using namespace ruvia::test::scoped_spawn_allocation_tests;
+    for (const bool replacing : {false, true}) {
+        ruvia::worker_timer_registration timer;
+        {
+            ruvia::test::handoff_worker old;
+            {
+                const ruvia::worker_runner_guard runner(old.attachment_);
+                ASSERT_TRUE(timer.schedule(old.worker_, pending_deadline, [](ruvia::worker_timer_status) noexcept {}));
+            }
+            old.stop_and_run();
+        }
+        ruvia::test::handoff_worker owner;
+        {
+            const ruvia::worker_runner_guard runner(owner.attachment_);
+            const auto schedule = [&timer, &owner] {
+                return timer.schedule(owner.worker_, pending_deadline, [](ruvia::worker_timer_status) noexcept {
+                    ADD_FAILURE() << "withdrawn timer delivered";
+                });
+            };
+            const auto reenter = [&timer, &schedule, replacing] {
+                if (replacing) {
+                    timer.cancel();
+                } else {
+                    EXPECT_TRUE(schedule());
+                }
+            };
+            before_deallocation = reenter;
+            if (replacing) {
+                EXPECT_FALSE(schedule());
+            } else {
+                timer.cancel();
+            }
+            before_deallocation = nullptr;
+            EXPECT_EQ(timer.registered(), !replacing);
+            timer.cancel();
+        }
+        owner.stop_and_run();
+    }
 }
 
 TEST(Ruvia, timer_withdrawal_before_publication_preserves_peer_deadlines) {

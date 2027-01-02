@@ -33,6 +33,8 @@ enum class http_media_type_use { syntax,
 [[nodiscard]] bool valid_http_media_type(std::string_view value, http_media_type_use use, std::string_view enclosing_boundary = {}) noexcept;
 [[nodiscard]] bool valid_generated_accept_query(std::string_view value) noexcept;
 [[nodiscard]] bool valid_basic_language_range(std::string_view range) noexcept;
+// A stable token for a registered charset; local negotiation aliases are not cache equivalences.
+[[nodiscard]] std::string_view registered_charset_token(std::string_view value) noexcept;
 
 struct offer_selection final {
     std::optional<std::string_view> best_;

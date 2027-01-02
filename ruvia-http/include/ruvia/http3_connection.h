@@ -334,13 +334,25 @@ public:
     [[nodiscard]] http_submit_status submit_websocket_request_head(http_stream_id stream_id, const websocket_client_negotiation& negotiation, std::string_view scheme, std::string_view authority, std::string_view target, borrowed_http_headers headers = {}, http_request_field_source source = http_request_field_source::generated);
     // Throws std::logic_error if content is not open.
     [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, std::string_view bytes, http_stream_end end_stream = http_stream_end::keep_open);
-    template <std::same_as<std::string> string_type>
-    [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, string_type&& bytes, http_stream_end end_stream = http_stream_end::keep_open) {
-        return submit_data_owned(stream_id, outbound_bytes(std::move(bytes)), end_stream);
-    }
-    template <std::same_as<std::vector<std::byte>> bytes_vector_type>
-    [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, bytes_vector_type&& bytes, http_stream_end end_stream = http_stream_end::keep_open) {
-        return submit_data_owned(stream_id, outbound_bytes(std::move(bytes)), end_stream);
+    template <detail::outbound_shared_container container_type>
+    [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, container_type&& bytes, http_stream_end end_stream = http_stream_end::keep_open) {
+        // Only adoption of the entire buffer empties the owner. On a prefix
+        // copy or rejection the caller needs the original range for retry.
+        struct restore_unadopted final {
+            container_type& source_;
+            outbound_bytes owner_;
+            ~restore_unadopted() {
+                if (owner_.empty()) {
+                    return;
+                }
+                if constexpr (std::same_as<container_type, std::string>) {
+                    source_ = std::move(owner_).take_text();
+                } else {
+                    source_ = std::move(owner_).take_bytes();
+                }
+            }
+        } payload{bytes, outbound_bytes(std::move(bytes))};
+        return submit_data_owned(stream_id, std::move(payload.owner_), end_stream);
     }
     template <std::same_as<outbound_bytes> owned_bytes_type>
     [[nodiscard]] http_data_submit_result submit_data(http_stream_id stream_id, owned_bytes_type&& bytes, http_stream_end end_stream = http_stream_end::keep_open) {

@@ -350,7 +350,6 @@ private:
     std::size_t open_connections_{0};
     std::size_t dns_refreshes_{0};
     std::uint64_t next_connection_serial_{0};
-    std::uint64_t next_connection_id_{0};
     bool closing_{false};
     bool reclaimer_started_{false};
     std::size_t requests_buffered_{0};

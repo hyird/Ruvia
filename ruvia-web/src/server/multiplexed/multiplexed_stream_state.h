@@ -253,10 +253,9 @@ public:
         response_send_tracker::interval elapsed_;
     };
 
-    // Spans one write operation (one DATA or datagram submission call) across
-    // all of its output waits: write_completion_timeout_ bounds the call from
-    // its start, and progress between waits renews only the per-wait
-    // write_timeout_ clock. Operations do not nest.
+    // A batch or compressed write can submit many DATA slices. Only its
+    // outermost guard starts the completion clock; progress between waits
+    // renews only the per-wait inactivity clock.
     class output_operation_guard final {
     public:
         explicit output_operation_guard(multiplexed_stream_signal& signal) noexcept;
@@ -265,7 +264,7 @@ public:
         output_operation_guard& operator=(const output_operation_guard&) = delete;
 
     private:
-        multiplexed_stream_signal& signal_;
+        multiplexed_stream_signal* owner_{};
     };
 
     multiplexed_stream_signal(const worker_ref& worker_value, multiplexed_session& session);

@@ -84,9 +84,7 @@ public:
     [[nodiscard]] bool running() const noexcept;
     [[nodiscard]] bool failed() const noexcept;
     [[nodiscard]] bool draining() const noexcept;
-    [[nodiscard]] bool writing() const noexcept;
     [[nodiscard]] bool closing() const noexcept;
-    [[nodiscard]] std::uint64_t generation() const noexcept;
     [[nodiscard]] std::uint64_t input_reads() const noexcept;
     void mark_draining() noexcept;
     void wake_writer() noexcept;

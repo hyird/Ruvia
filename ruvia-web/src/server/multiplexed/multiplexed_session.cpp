@@ -171,13 +171,17 @@ multiplexed_stream_signal::output_wait_guard::~output_wait_guard() noexcept {
     signal_.set_waiting_output(false);
 }
 
-multiplexed_stream_signal::output_operation_guard::output_operation_guard(multiplexed_stream_signal& signal) noexcept :
-    signal_(signal) {
-    signal_.output_operation_started_ms_ = steady_stamp_ms();
+multiplexed_stream_signal::output_operation_guard::output_operation_guard(multiplexed_stream_signal& signal) noexcept {
+    if (!signal.output_operation_started_ms_) {
+        owner_ = &signal;
+        signal.output_operation_started_ms_ = steady_stamp_ms();
+    }
 }
 
 multiplexed_stream_signal::output_operation_guard::~output_operation_guard() noexcept {
-    signal_.output_operation_started_ms_.reset();
+    if (owner_) {
+        owner_->output_operation_started_ms_.reset();
+    }
 }
 
 multiplexed_stream_signal::multiplexed_stream_signal(const worker_ref& worker_value, multiplexed_session& session) :

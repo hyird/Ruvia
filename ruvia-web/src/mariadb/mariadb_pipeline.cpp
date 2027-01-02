@@ -451,9 +451,6 @@ template class db_pipeline_state<mariadb_pipeline_io>;
 
 task<std::vector<db_pipeline_result>> mariadb_driver::execute_pipeline(pool_type& pool, std::size_t index, db_pipeline_batch& batch, const operation_deadline& deadline_value) {
     const auto commands = batch.commands_;
-    if (commands.empty()) {
-        co_return std::vector<db_pipeline_result>{};
-    }
     for (const auto& cmd : commands) {
         validate_mariadb_sql_length(cmd.statement_.sql_.size());
         validate_mariadb_parameters(cmd.statement_.params_);

@@ -893,6 +893,21 @@ TEST(RuviaHttpPublicApi, vary_preserves_escapes_in_quoted_negotiation_weights) {
     EXPECT_EQ(ruvia::format_http_vary_cache_key(vary, split), ruvia::format_http_vary_cache_key(vary, joined));
 }
 
+TEST(RuviaHttpPublicApi, vary_matches_registered_charset_aliases_but_not_local_extensions) {
+    const auto vary = ruvia::parse_http_vary("Accept, Accept-Charset");
+    const std::array baseline{http_header_view{"Accept", "text/plain;charset=iso-8859-1;q=0.5, text/csv;charset=utf-8"}, http_header_view{"Accept-Charset", "utf-8, latin1;q=0"}};
+    const auto key = ruvia::format_http_vary_cache_key(vary, baseline);
+    ASSERT_TRUE(key);
+    std::array aliases{http_header_view{"Accept", R"(text/plain;charset="ISO_8859-1\:1987";q=0.50)"}, http_header_view{"Accept", R"(text/csv;Charset="csUT\F8")"}, http_header_view{"Accept-Charset", "csUTF8, CP819;q=0"}};
+    EXPECT_TRUE(ruvia::http_vary_requests_match(vary, baseline, aliases));
+    EXPECT_EQ(ruvia::format_http_vary_cache_key(vary, aliases), key);
+    for (const auto value : {"cp65001, latin1;q=0", "utf-8, windows-1252;q=0", "utf-8, latin1;q=1", "utf-8, iso_8859-1:1987;q=0"}) {
+        aliases.back() = {"Accept-Charset", value};
+        EXPECT_FALSE(ruvia::http_vary_requests_match(vary, baseline, aliases)) << value;
+        EXPECT_NE(ruvia::format_http_vary_cache_key(vary, aliases), key) << value;
+    }
+}
+
 TEST(RuviaHttpPublicApi, vary_accept_distinguishes_quoted_weights_and_folds_quoted_charsets) {
     const auto vary = ruvia::parse_http_vary("Accept");
     const std::array split{http_header_view{"Accept", R"(text/plain;CHARSET="ISO_8859-1:1987";Q=1)"}, http_header_view{"Accept", R"(text/html;profile="Blue")"}};

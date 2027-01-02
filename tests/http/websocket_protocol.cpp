@@ -1272,6 +1272,15 @@ TEST(Ruvia, ws_borrowed_output_slicing_and_partial_writes) {
         EXPECT_TRUE(sender.output_plan().borrowed_payload_text().empty() && sender.output_plan().frame_text() == expected);
     }
 
+    for (const auto slice : {std::string_view(probe).substr(100, 64), std::string_view(probe).substr(80, 64)}) {
+        websocket_protocol sender;
+        ASSERT_EQ(sender.submit_borrowed_frame(websocket_opcode::binary, probe), websocket_frame_submit_status::accepted);
+        ASSERT_EQ(sender.consume_output(104), websocket_output_consume_status::pending);
+        ASSERT_EQ(sender.submit_borrowed_frame(websocket_opcode::binary, slice), websocket_frame_submit_status::accepted);
+        ASSERT_EQ(sender.consume_output(probe.size() - 100), websocket_output_consume_status::pending);
+        EXPECT_TRUE(sender.output_plan().borrowed_payload_text().empty());
+        EXPECT_EQ(sender.output_plan().frame_text(), "\x82\x40" + std::string(slice));
+    }
     http_io_buffer input, peer_in;
     websocket_protocol proto(input, {.receive_message_limit_ = protocol_byte_limit::unlimited(), .send_message_limit_ = protocol_byte_limit::unlimited()});
     const std::string payload(300, 'b');
