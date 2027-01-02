@@ -1,5 +1,6 @@
 #include "ruvia/http_tunnel.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -15,6 +16,7 @@
 
 #include "client/pool/http_client_pool.h"
 #include "ruvia/byte_view.h"
+#include "ruvia/decimal_text.h"
 #include "ruvia/http_client.h"
 #include "ruvia/http_connect_udp.h"
 #include "ruvia/lane_lease.h"
@@ -98,36 +100,22 @@ public:
         auto pin = std::move(memory_pin_);
         delete this;
     }
-    [[nodiscard]] std::size_t adopt_capsule_bytes(const std::string& payload_value, bool from_input_reservation) {
+    [[nodiscard]] std::size_t adopt_capsule_bytes(const std::string& payload_value, inbound_buffer_reservation& source) {
         const auto bytes = inbound_string_heap_bytes(payload_value);
+        const auto next = saturating_add(held_capsule_bytes_, bytes);
         if (memory_pin_) {
-            const auto next = held_capsule_bytes_ > (std::numeric_limits<std::size_t>::max)() - bytes ? (std::numeric_limits<std::size_t>::max)() : held_capsule_bytes_ + bytes;
             client_held_capsules_reservation_.resize_to(next);
-            held_capsule_bytes_ = next;
-            if (from_input_reservation) {
-                input_reservation_.clear();
-            } else {
-                payload_reservation_.clear();
-            }
-            return bytes;
-        }
-        if (inbound_ != nullptr && !server_budget_detached_) {
-            if (from_input_reservation) {
-                input_reservation_.clear();
-            } else {
-                payload_reservation_.clear();
-            }
-            const auto next = held_capsule_bytes_ > (std::numeric_limits<std::size_t>::max)() - bytes ? (std::numeric_limits<std::size_t>::max)() : held_capsule_bytes_ + bytes;
-            held_capsules_reservation_.resize_to(next);
-            held_capsule_bytes_ = next;
-            return bytes;
-        }
-        if (from_input_reservation) {
-            input_reservation_.clear();
+            source.clear();
         } else {
-            payload_reservation_.clear();
+            // Transfer on the same worker without charging the payload twice.
+            source.clear();
+            if (!inbound_) {
+                return 0;
+            }
+            held_capsules_reservation_.resize_to(next);
         }
-        return 0;
+        held_capsule_bytes_ = next;
+        return bytes;
     }
     void release_capsule_bytes(std::size_t bytes) noexcept {
         if (bytes == 0) {
@@ -136,7 +124,7 @@ public:
         held_capsule_bytes_ = bytes >= held_capsule_bytes_ ? 0 : held_capsule_bytes_ - bytes;
         if (memory_pin_) {
             client_held_capsules_reservation_.shrink_to(held_capsule_bytes_);
-        } else if (!server_budget_detached_) {
+        } else if (inbound_) {
             held_capsules_reservation_.shrink_to(held_capsule_bytes_);
         }
     }
@@ -162,10 +150,7 @@ public:
     }
     void clear_input() noexcept {
         input_ = {};
-        if (owned_input_) {
-            std::string{}.swap(*owned_input_);
-            owned_input_.reset();
-        }
+        owned_input_.reset();
         input_reservation_.clear();
         offset_ = 0;
         native_input_ = false;
@@ -182,7 +167,6 @@ public:
         clear_input();
         input_reservation_.release();
         held_capsules_reservation_.release();
-        server_budget_detached_ = true;
         inbound_ = nullptr;
         tunnel_ = nullptr;
     }
@@ -289,7 +273,6 @@ public:
     inbound_buffer_reservation held_capsules_reservation_{};
     http_client_in_flight_reservation client_held_capsules_reservation_{};
     std::size_t held_capsule_bytes_{0};
-    bool server_budget_detached_{false};
     std::uint64_t type_{};
     bool closed_{};
     std::size_t references_{1};
@@ -380,6 +363,7 @@ task<tl::expected<void, std::error_code>> http_tunnel::write(outbound_bytes byte
     return write_(target_, std::move(bytes_value), std::move(operation));
 }
 task<tl::expected<void, std::error_code>> http_tunnel::finish(operation_options operation) & {
+    require_unadapted();
     return finish_(target_, std::move(operation));
 }
 void http_tunnel::abort() & noexcept {
@@ -550,7 +534,7 @@ task<tl::expected<std::optional<http_capsule>, std::error_code>> http_capsule_st
         if (*polled) {
             auto payload_value = std::move(state_value.payload_);
             state_value.payload_ = std::string{};
-            const auto reserved = state_value.adopt_capsule_bytes(payload_value, false);
+            const auto reserved = state_value.adopt_capsule_bytes(payload_value, state_value.payload_reservation_);
             co_return std::optional<http_capsule>{http_capsule(state_value, state_value.type_, std::move(payload_value), reserved)};
         }
         if (state_value.lane_.receive_ended()) {
@@ -739,7 +723,7 @@ task<tl::expected<std::optional<http_datagram>, std::error_code>> http_datagram_
             co_return tl::unexpected(std::make_error_code(std::errc::message_size));
         }
         auto result_value = std::move(owned);
-        const auto reserved = state_value.adopt_capsule_bytes(result_value, native);
+        const auto reserved = state_value.adopt_capsule_bytes(result_value, native ? state_value.input_reservation_ : state_value.payload_reservation_);
         if (native) {
             state_value.clear_input();
         } else {

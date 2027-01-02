@@ -134,8 +134,11 @@ int tls_tunnel_output::write_bio(BIO* bio, const char* bytes_value, std::size_t 
     const auto first = (std::min)(count, output.bytes_.size() - tail);
     std::memcpy(output.bytes_.data() + tail, bytes_value, first);
     std::memcpy(output.bytes_.data(), bytes_value + first, count - first);
+    const bool was_empty = output.size_ == 0;
     output.size_ += count;
-    output.available_.notify();
+    if (was_empty) {
+        output.available_.notify();
+    }
     *written = size;
     return 1;
 }
@@ -167,7 +170,6 @@ task<void> tls_tunnel_output::run_writer() {
                 co_return;
             }
             if (size_ == 0) {
-                flushed_.notify();
                 if (stopping_) {
                     co_return;
                 }
@@ -187,7 +189,9 @@ task<void> tls_tunnel_output::run_writer() {
             }
             head_ = (head_ + result_value.value()) % bytes_.size();
             size_ -= result_value.value();
-            flushed_.notify();
+            if (size_ == 0) {
+                flushed_.notify();
+            }
         }
     } catch (...) {
         fail(std::make_error_code(std::errc::io_error));
@@ -229,24 +233,6 @@ task_group::join_operation tls_tunnel_output::join() {
     return tasks_.join();
 }
 
-// A write in flight is bounded by the transport's write timeouts.
-// Only a transfer renews the idle clock, not an empty write or FIN.
-class http_tunnel_session_core::write_activity final {
-public:
-    explicit write_activity(http_tunnel_session_core& owner) noexcept :
-        owner_(owner) {
-        ++owner_.writes_in_flight_;
-    }
-    ~write_activity() {
-        --owner_.writes_in_flight_;
-    }
-    write_activity(const write_activity&) = delete;
-    write_activity& operator=(const write_activity&) = delete;
-
-private:
-    http_tunnel_session_core& owner_;
-};
-
 http_tunnel_session_core::http_tunnel_session_core(duplex_byte_transport transport, const worker_ref& worker_value, inbound_buffer_account* inbound, std::string_view pending) :
     transport_(transport),
     read_reservation_(inbound),
@@ -270,13 +256,13 @@ void http_tunnel_session_core::abort(duplex_abort_mode mode) noexcept {
 }
 
 task<tl::expected<void, std::error_code>> http_tunnel_session_core::finish(operation_options operation) {
+    auto lease = lane_.claim_write(tunnel_lane_in_progress);
     if (!lane_.send_ended()) {
         try {
             auto abort_output = [this]() noexcept {
                 abort();
             };
             auto interrupt = lane_.arm_write_interrupt(operation, abort_output, "HTTP tunnel finish");
-            const write_activity activity(*this);
             const auto error = co_await transport_.write_bytes({}, http_stream_end::end_stream);
             interrupt.throw_if_interrupted();
             if (error) {
@@ -316,7 +302,8 @@ capability_scope::join_operation http_tunnel_session_core::join() {
 
 void http_tunnel_session_core::idle_tick(void* raw, std::int64_t now) noexcept {
     auto& self = *static_cast<http_tunnel_session_core*>(raw);
-    if (!self.lane_.aborted() && self.writes_in_flight_ == 0 && now - self.last_transfer_ms_ >= self.idle_timeout_ms_) {
+    // The transport's write timeout bounds the active output lane, including FIN.
+    if (!self.lane_.aborted() && !self.lane_.write_active() && now - self.last_transfer_ms_ >= self.idle_timeout_ms_) {
         self.abort();
     }
 }
@@ -337,7 +324,7 @@ task<tl::expected<void, std::error_code>> http_tunnel_session_core::write_thunk(
 task<tl::expected<void, std::error_code>> http_tunnel_session_core::finish_thunk(void* raw, operation_options operation) {
     auto& owner_value = *static_cast<http_tunnel_session_core*>(raw);
     owner_value.lane_.require_active(tunnel_expired_message);
-    return owner_value.lane_.attach(owner_value.finish_output(std::move(operation)));
+    return owner_value.lane_.attach(owner_value.finish(std::move(operation)));
 }
 
 void http_tunnel_session_core::abort_thunk(void* raw, bool malformed) noexcept {
@@ -431,7 +418,6 @@ task<tl::expected<void, std::error_code>> http_tunnel_session_core::write_chunk(
             abort();
         };
         auto interrupt = lane_.arm_write_interrupt(operation, abort_output, "HTTP tunnel write");
-        const write_activity activity(*this);
         const auto error = co_await transport_.write_bytes(bytes_value.text(), http_stream_end::keep_open);
         interrupt.throw_if_interrupted();
         if (error) {
@@ -446,11 +432,6 @@ task<tl::expected<void, std::error_code>> http_tunnel_session_core::write_chunk(
     } catch (const std::system_error& error) {
         co_return tl::unexpected(error.code());
     }
-}
-
-task<tl::expected<void, std::error_code>> http_tunnel_session_core::finish_output(operation_options operation) {
-    auto lease = lane_.claim_write(tunnel_lane_in_progress);
-    co_return co_await finish(std::move(operation));
 }
 
 task<tl::expected<std::optional<http_tunnel_input>, std::error_code>> http_tunnel_session_core::read_datagram(operation_options operation) {
@@ -491,7 +472,6 @@ task<tl::expected<bool, std::error_code>> http_tunnel_session_core::write_datagr
             abort();
         };
         auto interrupt = lane_.arm_write_interrupt(operation, abort_output, "HTTP tunnel write");
-        const write_activity activity(*this);
         try {
             const bool sent = co_await transport_.write_datagram(bytes);
             interrupt.throw_if_interrupted();

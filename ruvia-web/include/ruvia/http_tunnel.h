@@ -266,8 +266,9 @@ public:
     const worker_ref& worker() const&& = delete;
     // Borrow the established tunnel for the Capsule Protocol or HTTP Datagrams,
     // exclusively: complete or discard pending raw operations before adapting
-    // or adaptation throws std::logic_error. Afterwards read() and write()
-    // throw std::logic_error. The tunnel's protocol owns negotiation, and without it these throw
+    // or adaptation throws std::logic_error. Afterwards raw read(), write()
+    // and finish() throw std::logic_error; half-close through the adapter.
+    // The tunnel's protocol owns negotiation, and without it these throw
     // std::logic_error and leave the tunnel usable. A server route negotiates
     // all three by declaring http_tunnel_route_config::datagrams_. On a client
     // every accepted tunnel may carry capsules(), while datagrams() and udp()

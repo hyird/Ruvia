@@ -355,8 +355,6 @@ private:
     template <typename>
     friend class http_tunnel_session;
 
-    class write_activity;
-
     static void idle_tick(void* raw, std::int64_t now) noexcept;
 
     [[nodiscard]] static task<tl::expected<std::optional<std::span<const std::byte>>, std::error_code>> read_thunk(void* raw, operation_options operation);
@@ -370,7 +368,6 @@ private:
     [[nodiscard]] task<bool> read_some();
     [[nodiscard]] task<tl::expected<std::optional<std::span<const std::byte>>, std::error_code>> read_chunk(operation_options operation);
     [[nodiscard]] task<tl::expected<void, std::error_code>> write_chunk(outbound_bytes bytes_value, operation_options operation);
-    [[nodiscard]] task<tl::expected<void, std::error_code>> finish_output(operation_options operation);
     [[nodiscard]] task<tl::expected<std::optional<http_tunnel_input>, std::error_code>> read_datagram(operation_options operation);
     [[nodiscard]] task<tl::expected<bool, std::error_code>> write_datagram(std::string_view bytes, operation_options operation);
 
@@ -386,8 +383,6 @@ private:
     inbound_buffer_reservation delivered_reservation_;
     std::uint64_t bytes_received_{0};
     std::uint64_t bytes_sent_{0};
-    // Writes started and not yet finished; idleness counts none of them.
-    std::uint32_t writes_in_flight_{0};
     std::int64_t last_transfer_ms_{steady_stamp_ms()};
     std::int64_t idle_timeout_ms_{0};
     duplex_byte_lane lane_;

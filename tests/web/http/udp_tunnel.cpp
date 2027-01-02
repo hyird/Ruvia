@@ -58,35 +58,20 @@ private:
             EXPECT_THROW((void)t.capsules(), std::logic_error);
         }
         std::optional stream(t.capsules());
-        unsigned rej = 0, exp = 0;
-        const auto sync = [&](auto fn) {
-            try {
-                (void)fn();
-            } catch (const std::logic_error&) {
-                ++rej;
-            }
-        };
-        sync([&] {
-            return t.capsules();
-        });
-        sync([&] {
-            return t.datagrams();
-        });
-        sync([&] {
-            return t.udp();
-        });
-        sync([&] {
-            return t.read();
-        });
-        sync([&] {
-            return t.write("raw");
-        });
+        EXPECT_THROW((void)t.capsules(), std::logic_error);
+        EXPECT_THROW((void)t.datagrams(), std::logic_error);
+        EXPECT_THROW((void)t.udp(), std::logic_error);
+        EXPECT_THROW((void)t.read(), std::logic_error);
+        EXPECT_THROW((void)t.read_text(), std::logic_error);
+        EXPECT_THROW((void)t.write("raw"), std::logic_error);
+        EXPECT_THROW((void)t.finish(), std::logic_error);
         ret.capsule_ = unwrap_client(co_await stream->read());
         auto late = stream->write(42, "late");
         auto r = stream->read();
         auto w = stream->write(42, "unstarted");
         auto f = stream->finish();
         check_client(co_await stream->finish());
+        unsigned exp = 0;
         const auto async_chk = [&](auto op) -> ruvia::task<void> {
             try {
                 check_client(co_await std::move(op));
@@ -101,7 +86,7 @@ private:
         co_await async_chk(std::move(r));
         co_await async_chk(std::move(w));
         co_await async_chk(std::move(f));
-        ret.cold_expired_ = exp == 4 && rej == 5;
+        ret.cold_expired_ = exp == 4;
     }
     ruvia::task<void> retain_datagram(ruvia::upgraded_context& c, ruvia::http_tunnel& raw) {
         auto t = raw.udp();
