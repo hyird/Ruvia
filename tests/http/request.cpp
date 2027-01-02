@@ -1697,6 +1697,18 @@ TEST(Ruvia, negotiation_has_no_match_without_offers) {
     }
 }
 
+TEST(Ruvia, negotiation_skips_invalid_media_offers_with_or_without_accept) {
+    const auto over = media_type_with_parameters(65);
+    const std::array<std::string_view, 7> offers{"", "*/*", "text/*", "text/plain;bad", over, "text/html", "application/json"};
+    for (const std::string_view wire : {"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n", "GET / HTTP/1.1\r\nHost: example.test\r\nAccept: */*\r\n\r\n"}) {
+        const auto parsed = parse_http1_request_message(wire);
+        ASSERT_TRUE(parsed.complete());
+        const auto& request = parsed.state_.request();
+        EXPECT_FALSE(negotiate_request_media_type(request, std::span(offers).first(5)));
+        EXPECT_EQ(negotiate_request_media_type(request, offers), "text/html");
+    }
+}
+
 TEST(Ruvia, negotiation_tolerates_spacing_around_received_parameter_equals) {
     EXPECT_EQ(media_quality({"text/plain; q = 0, */*"}, "text/plain"), 0);
     EXPECT_EQ(media_quality({"text/plain;Q\t= .5;format=flowed"}, "text/plain;format=flowed"), 500);

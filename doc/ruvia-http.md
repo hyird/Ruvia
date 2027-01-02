@@ -3195,7 +3195,7 @@ Fail-Closed 默认语义：
 
 | 函数 | 语义 |
 | --- | --- |
-| `negotiate_request_media_type(request, offers)` | 合并请求的全部 `Accept` 行并在 `offers` 中选择质量最高（同分按候选顺序优先）的媒体类型；无 `Accept` 字段时直接返回 `offers.front()`。 |
+| `negotiate_request_media_type(request, offers)` | 合并全部 `Accept` 行，选择质量最高的媒体类型，同分按候选顺序优先。无 `Accept` 时选择首个符合媒体类型语法的具体候选，不再直接返回首项。两种情况下均跳过通配范围、语法错误或超过 64 个参数的候选；无匹配返回 `std::nullopt`。 |
 | `negotiate_request_encoding(request, offers)` | 合并请求的全部 `Accept-Encoding` 行并在 `offers` 中选择可接受且质量最高的编码（同分按候选顺序优先）。 |
 | `negotiate_request_token(request, offers, mode)` | 按 `mode` 读取 `Accept-Language`（`language_prefix`）或 `Accept-Charset`（其余模式）并选择最佳候选；字段缺失时返回 `offers.front()`。 |
 
@@ -4663,7 +4663,7 @@ nghttp3 在帧层识别的格式错误（伪首部缺失或非法、连接专属
 | `read_stream(..., std::initializer_list<std::byte>, ...) = delete` | 拒绝 `initializer_list` 临时数组，理由同上。 |
 | `next_event()` | 取出下一个事件；无事件时返回 `std::nullopt`。传输动作事件以 `origin()` 区分须执行的本地命令与已应用的对端通知。 |
 
-- 在收全单向流类型之前收到 FIN 不报错。控制流或 QPACK 流一经识别，关闭即为 `closed_critical_stream`；HTTP 帧在类型、长度或载荷未收全时正常结束则为 `frame_error`（RFC 9114 §§6.2、7.1；RFC 9204 §4.2）。
+- 在收全单向流类型之前收到 FIN 不报错。控制流或 QPACK 流一经识别，关闭即为 `closed_critical_stream`；若同批字节已触发协议错误，先报告该错误，结果与分开交付 FIN 一致。普通 HTTP 帧在类型、长度或载荷未收全时正常结束则为 `frame_error`（RFC 9114 §§6.2、7.1；RFC 9204 §4.2）。
 - 请求流上收到仅限控制流的帧（如 `GOAWAY`）、保留的 HTTP/2 帧类型或客户端发送的 `PUSH_PROMISE`，识别帧头即报连接错误 `H3_FRAME_UNEXPECTED`，不等待之前的字段节从 QPACK 解阻。未知扩展帧仍可跳过（[RFC 9114 §7.2](https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2)、[勘误 7780](https://www.rfc-editor.org/errata/eid7780)）。
 - 在完整帧边界收到 FIN 时，服务端若未收到请求 `HEADERS`，以 `request_incomplete`（`H3_REQUEST_INCOMPLETE`）复位响应方向；客户端若未收到最终响应头（包括流为空或只有 `1xx`），以 `H3_MESSAGE_ERROR` 复位请求方向。两者都只报告该流的 `RESET_STREAM`，不再要求对端停止发送，其他流可继续。截断帧和非法帧顺序仍属连接错误；完整 `HEADERS` 等待 QPACK 解阻不算缺失头（[RFC 9114 §4.1](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1)、[§4.3.2](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3.2)、[§7.2.8](https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.8)）。
 - 同一 SETTINGS 帧内重复已知标识符触发 `H3_SETTINGS_ERROR`，即使两次的整数编码长度不同。两端收到保留标识符 `0x00`、`0x02..0x05` 或非 `0` / `1` 的 `ENABLE_CONNECT_PROTOCOL` 也报 `H3_SETTINGS_ERROR`（[RFC 9114 §11.2.2](https://www.rfc-editor.org/rfc/rfc9114.html#section-11.2.2)、[RFC 9220 §3](https://www.rfc-editor.org/rfc/rfc9220.html#section-3)）。未知设置及 `0x1f * N + 0x21` 探测设置忽略；第二个 SETTINGS 帧触发 `H3_FRAME_UNEXPECTED`，不改变首帧已公布的限制（RFC 9114 §§7.2.4、9）。

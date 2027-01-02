@@ -1259,9 +1259,7 @@ bool valid_generated_accept_query(std::string_view value) noexcept {
 namespace ruvia {
 
 std::optional<std::string_view> negotiate_request_media_type(const http_request& request, std::span<const std::string_view> offers) noexcept {
-    if (!offers.empty() && !detail::http_request_access::has_known_header(request, detail::http_field_kind::accept)) {
-        return offers.front();
-    }
+    const bool has_accept = !offers.empty() && detail::http_request_access::has_known_header(request, detail::http_field_kind::accept);
     detail::offer_selection selection;
     detail::http_media_type_parameters::storage_type storage;
     while (!offers.empty() && selection.quality_ < 1000) {
@@ -1281,7 +1279,16 @@ std::optional<std::string_view> negotiate_request_media_type(const http_request&
                 offer.parts_ = {};
                 continue;
             }
+            // RFC 9110 §12.4.1: no preference among concrete media types.
+            if (!has_accept) {
+                return offers[count];
+            }
             used += offer.parameters_.size_;
+        }
+        const auto current = offers.first(count);
+        offers = offers.subspan(count);
+        if (!has_accept) {
+            continue;  // No valid offer in this batch.
         }
         const auto candidates = std::span(batch).first(count);
         bool quoted = false;
@@ -1289,10 +1296,9 @@ std::optional<std::string_view> negotiate_request_media_type(const http_request&
             detail::http_accumulate_media_type_acceptance(value, candidates, quoted);
             return true;
         });
-        for (std::size_t i = 0; i < count; ++i) {
-            selection.consider(offers[i], batch[i].quality_);
+        for (std::size_t i = 0; i < count && selection.quality_ < 1000; ++i) {
+            selection.consider(current[i], batch[i].quality_);
         }
-        offers = offers.subspan(count);
     }
     return selection.best_;
 }

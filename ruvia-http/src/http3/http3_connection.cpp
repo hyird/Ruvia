@@ -422,8 +422,12 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
             const bool at_fin = fin && bytes.empty() && inspector_error == 0;
             const bool missing_head = at_fin && track_bidi && impl_->raw_header_inspector_.fin_before_final_headers(*native_id);
             auto* incomplete = missing_head ? (existing ? existing : &impl_->ensure_stream(*native_id)) : nullptr;
+            // nghttp3 checks critical-stream FIN before parsing the payload.
+            // Process those bytes first, then report closure via inspect_fin
+            // below, just as if QUIC had delivered FIN separately (§6.2.1).
+            const bool defer_fin = at_fin && !chunk.empty() && (*native_id & 2) != 0 && impl_->raw_header_inspector_.inspect_fin(*native_id) < 0;
             const detail::scoped_value_guard input_scope(impl_->input_, impl::stream_input{*native_id, fin});
-            result = nghttp3_conn_read_stream2(impl_->connection_.get(), *native_id, reinterpret_cast<const std::uint8_t*>(chunk.data()), chunk.size(), at_fin && !incomplete ? 1 : 0, ts_nanoseconds);
+            result = nghttp3_conn_read_stream2(impl_->connection_.get(), *native_id, reinterpret_cast<const std::uint8_t*>(chunk.data()), chunk.size(), at_fin && !incomplete && !defer_fin ? 1 : 0, ts_nanoseconds);
             impl_->rethrow_callback_error();
             if (result < 0 || inspector_error < 0) {
                 break;

@@ -209,6 +209,20 @@ TEST(Ruvia, http3_fin_does_not_mask_an_earlier_control_frame_error) {
         const auto result = receive_http3_wire(client, 3, control, fin, timestamp, log);
         EXPECT_EQ(result.error_code_, ruvia::http3_error_code::settings_error);
         EXPECT_FALSE(client.peer_settings());
+
+        // DATA before SETTINGS and DATA after SETTINGS are distinct errors
+        // even when the transport delivers FIN with the frame.
+        for (const bool settings : {false, true}) {
+            auto server = ruvia::http3_connection::server();
+            std::string wire(1, '\0');
+            if (settings) {
+                append_http3_wire_frame(wire, 4, {});
+            }
+            append_http3_wire_frame(wire, 0, {});
+            const auto received = receive_http3_wire(server, 2, wire, fin, timestamp, log);
+            EXPECT_EQ(received.error_code_, settings ? ruvia::http3_error_code::frame_unexpected : ruvia::http3_error_code::missing_settings);
+            EXPECT_EQ(server.peer_settings().has_value(), settings);
+        }
     }
 }
 
