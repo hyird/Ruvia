@@ -520,6 +520,9 @@ void db_pool<driver_type>::retire_slot(pool_lease grant, db_connection_lease::ou
     released.lease_timer_.cancel();
     const auto lease_timeout = std::exchange(released.lease_timeout_, operation_deadline{});
     released.lease_busy_ = false;
+    if (std::exchange(released.discard_on_release_, false)) {
+        result = db_connection_lease::outcome::discard;
+    }
     // close_slot now owns any unconsumed stream result. Destruction of grant
     // can admit the next owner only after all driver state has been retired.
     if (released.stream_result_ != nullptr || released.close_requested_ ||

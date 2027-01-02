@@ -384,6 +384,11 @@ task<void> detail::db_transaction_state::finish_task(db_transaction_state& state
     if (include_pending) {
         state.retry_allowed_ = false;
     }
+    // A confirmed COMMIT remains durable even if its enclosing savepoint
+    // exited out of order while the acknowledgement was outstanding.
+    if (!failure) {
+        failure = std::move(state.savepoint_exit_failure_);
+    }
     co_await retire_transaction(operation, io_metrics, std::move(failure), "invalidating cache after failed transaction finish", include_pending);
 }
 
@@ -427,6 +432,16 @@ task<db_exec_result> detail::db_transaction_state::start_execute(detail::prepare
 template <bool commit_lease>
 task<void> detail::db_transaction_state::start_finish(operation_options options) {
     return finish_task<commit_lease>(*this, operation_guard_type(operation_), std::move(options));
+}
+
+void detail::db_transaction_state::fail_overlapping_savepoint(std::exception_ptr failure) noexcept {
+    savepoint_exit_failure_ = std::move(failure);
+    // COMMIT, ROLLBACK and error recovery can release the grant inside the
+    // driver, before the outer operation gets to inspect the scope failure.
+    const auto& connection = operation_.preparation_payload().connection_;
+    visit_db_pool(connection.pool(), [&connection](auto& pool) noexcept {
+        pool.slot(connection.slot()).discard_on_release_ = true;
+    });
 }
 
 void detail::db_transaction_state::cancel_idle_session() noexcept {

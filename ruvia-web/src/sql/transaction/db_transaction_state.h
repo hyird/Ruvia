@@ -80,6 +80,7 @@ public:
     template <bool commit_lease>
     [[nodiscard]] task<void> start_finish(operation_options options);
     void cancel_idle_session() noexcept;
+    void fail_overlapping_savepoint(std::exception_ptr failure) noexcept;
     [[nodiscard]] value_or_task<void> finish_session(std::exception_ptr failure);
     template <typename result_type, bool exec_statement>
     [[nodiscard]] task<result_type> run_statement(prepared_db_statement statement, db_statement_policy policy, operation_options options = {}, savepoint_op sp_op = savepoint_op::none, std::string savepoint_name = {}, statement_context context = statement_context::direct);

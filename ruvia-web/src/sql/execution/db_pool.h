@@ -291,6 +291,8 @@ struct db_slot final {
     // Its deadline already ends no later than lease_timeout_, so the lease
     // timer leaves it to that deadline.
     bool lease_busy_{false};
+    // A savepoint owner exited while the driver still held the connection.
+    bool discard_on_release_{false};
     // Fires at lease_timeout_ to close the connection of a lease its holder
     // keeps idle. Declared last so it is unregistered before anything it
     // reaches is destroyed.

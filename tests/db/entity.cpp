@@ -1435,6 +1435,48 @@ TEST(Ruvia, db_savepoint_out_of_order_exit_retires_the_transaction) {
     }
 }
 
+TEST(Ruvia, db_savepoint_exit_during_transaction_finish_discards_connection) {
+    using peer_type = test::backend_startup_peer;
+    for (const bool commit : {false, true}) {
+#ifdef RUVIA_ENABLE_POSTGRESQL
+        peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.column_ = "", .command_ = "BEGIN", .status_ = 'T'}, {.column_ = "", .command_ = "SAVEPOINT", .status_ = 'T'}, {.column_ = "", .command_ = commit ? "COMMIT" : "ROLLBACK", .deferred_ = true}});
+        const auto cfg = peer.config();
+#else
+        const peer_type::maria_reply open{.column_ = "", .status_ = 3};
+        peer_type peer({open, open, {.column_ = "", .deferred_ = true}}, peer_type::after_startup::idle);
+        const auto cfg = peer.config(db_driver::mariadb);
+#endif
+        blocking_pool waits({.thread_count_ = 1});
+        try {
+            test::run_db_client(cfg, {.queue_capacity_ = 8, .blocking_pool_ = &waits}, [&peer, commit](db_client& c) -> task<void> {
+                co_await c.executor().in_transaction([&peer, commit](db_transaction& tx) -> task<void> {
+                    task_group group(tx.worker());
+                    const auto finish = [&tx, commit]() -> task<void> {
+                        auto operation = commit ? tx.commit() : tx.rollback();
+                        EXPECT_THROW(co_await std::move(operation), std::logic_error);
+                    };
+                    EXPECT_THROW(co_await tx.in_savepoint("parent", [&group, &finish]() -> task<void> {
+                        group.spawn(finish());
+                        co_return;
+                    }),
+                        std::logic_error);
+                    peer.release_replies();
+                    co_await group.join();
+                    EXPECT_FALSE(tx.active());
+                });
+                const auto disconnected = co_await run_blocking(c.worker(), [&peer] {
+                    peer.wait_for_disconnects();
+                });
+                disconnected.value();
+            });
+        } catch (...) {
+            waits.join();
+            throw;
+        }
+        waits.join();
+    }
+}
+
 TEST(Ruvia, db_transaction_options_savepoint_cancel_and_deadlines) {
     using namespace std::chrono_literals;
     using peer_type = test::backend_startup_peer;

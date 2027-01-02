@@ -160,7 +160,7 @@ task<void> db_transaction::execute_in_savepoint(
         if (state.operation_.active()) {
             co_await state.retire_after_savepoint_failure(borrow, failure);
         } else if (!state.operation_.finished()) {
-            state.savepoint_exit_failure_ = failure;
+            state.fail_overlapping_savepoint(failure);
         }
     } else if (state.operation_.active()) {
         bool recovered = false;
