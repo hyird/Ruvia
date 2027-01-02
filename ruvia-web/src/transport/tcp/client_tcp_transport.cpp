@@ -41,6 +41,7 @@
 #include "ruvia/connection_transport.h"
 #include "ruvia/detail/worker_io_timer.h"
 #include "ruvia/failure_report.h"
+#include "ruvia/lane_lease.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
@@ -815,6 +816,9 @@ task<client_transport_result> client_tcp_transport::write_buffers(buffers_type b
     if (!stream_) {
         co_return client_transport_result{.status_ = client_transport_status::io_failed, .error_ = std::make_error_code(std::errc::not_connected)};
     }
+    // Own the lane before a synchronous prefix or timer can affect an
+    // in-flight write. Abort must close rather than cancel a composed write.
+    auto guard = acquire_lane(writing_, "TCP transport write already in progress");
     std::size_t sync_written = 0;
     std::array<asio::const_buffer, 8> remaining_buffers{};
     std::size_t remaining_count = 0;
@@ -897,16 +901,6 @@ task<client_transport_result> client_tcp_transport::write_buffers(buffers_type b
         tls_close_ready_ = false;
         co_return aborted(sync_written);
     }
-    struct write_guard final {
-        bool& writing_;
-        explicit write_guard(bool& writing) noexcept :
-            writing_(writing) {
-            writing_ = true;
-        }
-        ~write_guard() noexcept {
-            writing_ = false;
-        }
-    } guard(writing_);
     const auto tail = std::span<const asio::const_buffer>(remaining_buffers.data(), sync_written != 0 ? remaining_count : 0);
     const auto completion = co_await async_asio<std::size_t>([this, &buffers, tail](auto handler) {
         if (secure()) {
@@ -962,6 +956,7 @@ task<client_transport_result> client_tcp_transport::finish_send_owned(operation_
     if (!stream_) {
         co_return client_transport_result{.status_ = client_transport_status::io_failed, .error_ = std::make_error_code(std::errc::not_connected)};
     }
+    auto guard = acquire_lane(writing_, "TCP transport write already in progress");
     if (!secure()) {
         std::error_code error;
         stream_->socket().shutdown(asio::ip::tcp::socket::shutdown_send, error);
@@ -985,16 +980,6 @@ task<client_transport_result> client_tcp_transport::finish_send_owned(operation_
     if (!arm(write_, timeout)) {
         co_return aborted();
     }
-    struct posix_write_guard final {
-        bool& writing_;
-        explicit posix_write_guard(bool& writing) noexcept :
-            writing_(writing) {
-            writing_ = true;
-        }
-        ~posix_write_guard() noexcept {
-            writing_ = false;
-        }
-    } posix_guard(writing_);
     const auto shutdown_completion = co_await async_asio([this](auto handler) mutable {
         detail::posix_tls_shutdown_op<std::decay_t<decltype(handler)>>{&stream_->tls_engine_, std::move(handler)}.start();
     });
@@ -1078,16 +1063,6 @@ task<client_transport_result> client_tcp_transport::finish_send_owned(operation_
     if (!arm(write_, timeout)) {
         co_return aborted();
     }
-    struct write_guard final {
-        bool& writing_;
-        explicit write_guard(bool& writing) noexcept :
-            writing_(writing) {
-            writing_ = true;
-        }
-        ~write_guard() noexcept {
-            writing_ = false;
-        }
-    } guard(writing_);
     const auto buf = heap_alert.empty() ? asio::buffer(inline_alert.data(), alert_size) : asio::buffer(heap_alert.data(), heap_alert.size());
     const auto completion = co_await async_asio<std::size_t>([this, buf](auto handler) mutable {
         asio::async_write(stream_->tls_stream_.next_layer(), buf, std::move(handler));

@@ -4104,7 +4104,7 @@ if (auto* parsed = step.get_if<ruvia::http1_parsed_client_response_head>()) {
 | `http_stream_message_end_event` | 对端正常结束普通请求或响应消息的发送半边（不含 CONNECT 隧道，隧道结束由 `http_stream_tunnel_end_event` 独立发布）。`trailers()` 返回 `const http_header_block&` 形式的结束前 Trailer 节，无则为空，字段名小写（RFC 9113 §8.2.2、RFC 9114 §4.2）。客户端收到的是已校验字段，且 RFC 9110 §6.5.1 禁止出现在响应 Trailer 中的字段已被丢弃；服务端可通过 `take_validated_trailers() &&` 移出预校验且已计费的 [`http_validated_request_trailers`](#api-http-request-h) 交 `http_request_trailers::adopt_validated()`，或经 `take_trailers() &&` 移出原始字段块交 `http_request_trailers::append_received()`。引用借用事件，事件移动、销毁或移出后失效。`content_semantics()` 见下表 |
 | `http_stream_tunnel_end_event` | 对端以 `END_STREAM` / `FIN` 正常结束已建立隧道的发送半边。若 FIN 先于服务端决定到达，仅在接受后、所有先到的隧道 DATA 之后发布一次；拒绝或中断不产生此事件。`stream_id()` 返回流号 |
 | `http_stream_closed_event<error_type>` | **仅在流异常中止时发布**（复位、停止发送、对端 GOAWAY 排除）。`error_type` 由连接确定为 `http2_error_code` 或 `http3_error_code`；`received_error()` 保留原始值，`error()` 给出有效值，`source()` 指明中止发起端。错误码可为 `NO_ERROR` / `H3_NO_ERROR`，不代表流以 FIN 正常完成。正常 FIN / END_STREAM 完成或已报告为 request-unprocessed 的流不发布此事件。此后不再有事件指名该流 |
-| `http_stream_request_unprocessed_event` | 仅客户端：对端报告本端打开的请求未被处理，可以重试（RFC 9113 §8.7，RFC 9114 §4.1.1 与 §5.2）。排除该流的 GOAWAY 事件之后或收到流级拒绝（`RST_STREAM(REFUSED_STREAM)`、`H3_REQUEST_REJECTED`）时才可能发布。HTTP/2 已收到响应头或关联推送承诺、HTTP/3 已开始接收响应 HEADERS 时均不发布，含 `1xx`。流级拒绝本身不关闭连接；发布此事件后不再有该流的消息事件或关闭事件。 |
+| `http_stream_request_unprocessed_event` | 仅客户端：对端报告本端打开的请求未被处理，可以重试（RFC 9113 §8.7，RFC 9114 §4.1.1 与 §5.2）。排除该流的 GOAWAY 事件之后或收到流级拒绝（`RST_STREAM(REFUSED_STREAM)`、`H3_REQUEST_REJECTED`）时才可能发布。开始接收响应 HEADERS（含 `1xx`）、收到 HTTP/2 关联推送承诺或有效流级 ALTSVC、收到 HTTP/3 有效关联 Datagram 后均不发布。流级拒绝本身不关闭连接；发布此事件后不再有该流的消息事件或关闭事件。 |
 
 | 枚举值 | 含义 |
 | --- | --- |
@@ -4274,7 +4274,7 @@ HTTP/2 帧层词汇：连接前言、帧头常量与编解码、帧类型/错误
 
 - `request_head()`（[`http_stream_request_head_event`](#api-http-multiplexed-stream-h)）：已验证的 HTTP/2 服务端请求头（RFC 9113 §8.3）。`next_event()` 取出时刷新 `content()` / `snapshot().content_` 以反映同一批次输入中已收齐内容的 `no_content` 态；`pseudo_header_order()` / `request_view().pseudo_header_order_` 保留线上伪首部解码顺序（本地合成推送请求为空）；`snapshot().priority_update_` 含流打开前针对空闲流收到的合法 `PRIORITY_UPDATE`。
 - `tunnel_end()`（[`http_stream_tunnel_end_event`](#api-http-multiplexed-stream-h)）：服务端已建立隧道的接收方向结束（对端 `END_STREAM`）；在 2xx 接受之后、所有先到达的 `kind() == tunnel` 的 `data` 事件之后发布。
-- `http2_goaway_event`：对端 GOAWAY（RFC 9113 §6.8）：`last_stream_id()` 为其已处理或可能仍处理的最后流号。`received_error()` 保留帧中的原始码，`error()` 将未知码解释为 `internal_error`。编号更高且尚未收到任何响应头或关联推送承诺的请求流随后以 request-unprocessed 事件报告。若截止流号低于已有响应 HEADERS 或关联推送承诺的请求流号，客户端按连接级 `PROTOCOL_ERROR` 处理，不据此通知重试。已退役请求以及本端取消后才到达的在途响应 HEADERS 也计入判断。
+- `http2_goaway_event`：对端 GOAWAY（RFC 9113 §6.8）：`last_stream_id()` 为其已处理或可能仍处理的最后流号。`received_error()` 保留帧中的原始码，`error()` 将未知码解释为 `internal_error`。编号更高且没有处理迹象的请求流随后以 request-unprocessed 事件报告。若截止流号排除了已有响应 HEADERS、关联推送承诺或有效流级 ALTSVC 的请求，客户端按连接级 `PROTOCOL_ERROR` 处理，不据此通知重试。已退役请求以及本端取消后才到达的在途响应 HEADERS 也计入判断。
 - `http2_event`：`next_event()` 产出的单一事件，只可移动构造。每个访问器在事件为该种类时返回指向内部值的指针，否则返回 `nullptr`；指针借用事件对象。部分访问器有非 const `&` 重载以便移出对象或取凭证（如 `std::move(*ev->data()).take_credit()`、`std::move(*ev->response_head()).take_head()`、`std::move(*ev->request_head())`）。`const&&` 重载均被删除。
 
 | 访问器 | 事件 |
@@ -4382,7 +4382,7 @@ DATA 提交（双角色）：
 - `submit_priority_update(stream_id, fields)`：仅客户端。Ruvia 等到首个服务端 SETTINGS 确认 `SETTINGS_NO_RFC7540_PRIORITIES=1` 才发送更新；未收到、缺项或值为零时返回 `peer_capability_unavailable`，不占用空闲流额度。响应已结束、流已复位或流号已跳过时返回 `closed`。可以更新空闲请求流或已预约的推送流，但不能指定空闲推送流。
   - 已指定优先级的空闲请求流与活跃请求流合计不得超过对端并发上限。重复更新同一空闲流不重复计数，但上限降低后若合计已超限，也不能更新。额度已满时，新请求可跳过较低的空闲流号，打开已指定优先级的流。超额更新不发帧并返回 `peer_stream_limit_reached`；服务端收到超额更新、目标为零或指向空闲推送流的更新，报 `PROTOCOL_ERROR` 连接错误（RFC 9218 §§2.1、7.1）。
 - `submit_reset(stream_id, error)`：复位流。不归还连接发送额度，也不重新打开其他流的发送窗口；复位关联请求会取消其上仍在进行的 PUSH_PROMISE 字段块（承诺流以 CANCEL 复位，不发布事件）。`nghttp2` 已不再跟踪的流（不保留已关闭流历史，RFC 9113 §5.1）返回 `closed`。双方 END_STREAM 已关闭流后，只接受针对畸形消息的 `PROTOCOL_ERROR`，仅在本地退役该流、不发送帧。
-- 服务端仅在能保证请求未交给应用处理时才可用 `REFUSED_STREAM`（RFC 9113 §8.7）。提交过响应头（含 `1xx`）或关联推送承诺后，对该请求提交 `REFUSED_STREAM` 返回 `invalid_state`。
+- 服务端仅在能保证请求未交给应用处理时才可用 `REFUSED_STREAM`（RFC 9113 §8.7）。提交过响应头（含 `1xx`）、关联推送承诺或流级 ALTSVC 后，对该请求提交 `REFUSED_STREAM` 返回 `invalid_state`。
 - `submit_ping()`：排队一个非 ACK PING，载荷不同于优雅排空的 PING。存活证据是收到的任何帧（含其 ACK）；ACK 不产生事件。一个探测未确认期间再次调用返回 `accepted` 但不再排队新帧。连接错误后返回 `closed`。
 - `submit_max_concurrent_streams(limit)`：经协议会话排队 `SETTINGS_MAX_CONCURRENT_STREAMS`，使确认与接纳上限保持同步；可收紧或恢复固定的本地容量（128），更大值返回 `invalid_message`，连接失败返回 `closed`。
 - `stream_aborted(stream_id)`：流已被放弃时为真；不存在的流视为已放弃，因此在拆除期间查询也安全。
@@ -4446,7 +4446,7 @@ DATA 提交（双角色）：
 
 客户端特有：
 
-- 客户端在收到任何响应头（含 1xx）或关联推送承诺之前收到 `RST_STREAM(REFUSED_STREAM)` 时发布 `request_unprocessed()` 而非 `stream_closed()`（RFC 9113 §8.7，可安全重试），连接保持可用。收到 `PUSH_PROMISE` 帧头即表明父请求已被处理；即使在禁推送设置获确认前取消承诺，后续的 `REFUSED_STREAM` 或 `GOAWAY` 也不再把父请求标为未处理。
+- 客户端在收到任何响应头（含 `1xx`）、关联推送承诺或有效流级 ALTSVC 之前收到 `RST_STREAM(REFUSED_STREAM)` 时发布 `request_unprocessed()` 而非 `stream_closed()`（RFC 9113 §8.7，可安全重试），连接保持可用。连接级 ALTSVC 不影响重试。收到 `PUSH_PROMISE` 帧头即表明父请求已被处理；即使在禁推送设置获确认前取消承诺，后续的 `REFUSED_STREAM` 或 `GOAWAY` 也不再把父请求标为未处理。
 - 客户端在承诺的推送响应超出本端已确认的并发上限时按连接错误处理；在 PUSH_PROMISE 字段块结束前复位其关联流会一并取消该承诺。后续分片仍参与 HPACK 解码，完成时不会再次发送 `RST_STREAM(CANCEL)`（[RFC 9113 §5.4.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-5.4.2)）。
 
 `ruvia-web` 如何基于本连接调度正文队列、DATA 写入与信用记账属于 Web 层行为，见 [ruvia-web](ruvia-web.md)。
@@ -4569,7 +4569,7 @@ nghttp3 在帧层识别的格式错误（伪首部缺失或非法、连接专属
   - `http_stream_message_end_event`：普通请求或响应的对端发送半边正常结束时发布（CONNECT 隧道接收方向结束改发 `http_stream_tunnel_end_event`）。`trailers()` 借用事件自身存储；无 Trailer 时为空。客户端收到的 Trailer 已验证并丢弃仅违反发送方 trailer 限制的字段；服务端收到解码后的普通 trailer 字段（nghttp3 拒绝 trailer 中的伪首部，RFC 9114 §4.3），可经 `take_validated_trailers() &&` 交 `http_request_trailers::adopt_validated()` 或经 `take_trailers() &&` 交 `http_request_trailers::append_received()` 吸收。
   - `http_stream_tunnel_end_event`（经 `tunnel_end()` 取得）：对端正常结束已建立隧道的发送半边。服务端接受 CONNECT 时也可能有先前收到的 FIN 等待交付，提交成功后应继续排空事件，见[共享流事件](#api-http-multiplexed-stream-h)。
   - `http3_event::stream_closed_type`（`http_stream_closed_event<http3_error_code>`）：HTTP/3 流异常退役时发布一次，正常 FIN+FIN 或已报告 `http_stream_request_unprocessed_event` 的流不发布。`source()` 记录首次中止的发起端，不因另一方向的回显而改变。两个方向均带码时，优先使用已知且非 `no_error` 的错误，同等时接收方向优先；两者均无错误语义时，先保留未知原始码，再退到 `no_error`。退役后不得再用该流 ID 提交。
-  - `http_stream_request_unprocessed_event`（客户端）：只为尚未开始接收响应 HEADERS 且未放弃接收响应的流发布。即使字段节只收到一部分、仍被 QPACK 阻塞或仅收到 `1xx`，也不再报告未处理。GOAWAY 排除的流在 `http3_goaway_event` 之后按流号升序报告；也报告以 `H3_REQUEST_REJECTED` 拒绝的流（RFC 9114 §4.1.1、§5.2）。发布未处理事件后，编解码器只为该流仍开启的方向排队本地 `H3_REQUEST_CANCELLED` 传输动作；之后不再发布该流的消息或关闭事件。
+  - `http_stream_request_unprocessed_event`（客户端）：只为尚未开始接收响应 HEADERS、未收到有效关联 Datagram 且未放弃接收响应的流发布。即使字段节只收到一部分、仍被 QPACK 阻塞或仅收到 `1xx`，也不再报告未处理。GOAWAY 排除的流在 `http3_goaway_event` 之后按流号升序报告；也报告以 `H3_REQUEST_REJECTED` 拒绝的流（RFC 9114 §4.1.1、§5.2）。发布未处理事件后，编解码器只为该流仍开启的方向排队本地 `H3_REQUEST_CANCELLED` 传输动作；之后不再发布该流的消息或关闭事件。
 - `http3_transport_action` / `http3_transport_action_origin` / `http3_transport_action_event`：
 
   | 枚举值 | 含义 |
@@ -4581,7 +4581,7 @@ nghttp3 在帧层识别的格式错误（伪首部缺失或非法、连接专属
 
   `stream_id()`、`action()`、`received_error()`、`error()`、`origin()` 为只读访问器。执行本地动作时发送 `received_error()` 原始值；判断错误时使用 `error()`，未知码按 `no_error` 处理。畸形消息（RFC 9114 §4.1.2）通常触发本地 STOP_SENDING 与 RESET_STREAM（`H3_MESSAGE_ERROR`）；接收方向已收齐至 FIN 时只复位发送方向，包括 QPACK 解阻后才发现的消息错误。此后没有消息事件提及该流。
 - `http3_deferred_consume_event`：`read_stream()` 返回后 nghttp3 自行消费的流字节——被阻塞字段节解码后释放的分帧与 QPACK 输入，以及编解码器丢弃的 DATA（nghttp3 deferred_consume 语义）。无人持有，QUIC 拥有者应像 `credit_bytes_` 一样立即归还，不转为凭证。
-- `http3_goaway_event`：对端发送 GOAWAY（[RFC 9114 §5.2](https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2)）。客户端收到时 `id()` 是服务端不会处理的首个请求流 ID；服务端收到时是客户端不再接受的首个推送 ID。仅对应角色的最大标识用 `std::nullopt` 表示排空预告（服务端发送 2^62−4，客户端发送 2^62−1）；即使是预告，标识本身仍在截断范围内。若被排除的请求已开始接收响应 HEADERS，即使流已退役，Ruvia 客户端也按 `H3_ID_ERROR` 关闭连接，不据此发布排空或重试事件。已收齐 FIN 的方向不再请求 `STOP_SENDING`（[RFC 9000 §19.5](https://www.rfc-editor.org/rfc/rfc9000.html#section-19.5)）。
+- `http3_goaway_event`：对端发送 GOAWAY（[RFC 9114 §5.2](https://www.rfc-editor.org/rfc/rfc9114.html#section-5.2)）。客户端收到时 `id()` 是服务端不会处理的首个请求流 ID；服务端收到时是客户端不再接受的首个推送 ID。仅对应角色的最大标识用 `std::nullopt` 表示排空预告（服务端发送 2^62−4，客户端发送 2^62−1）；即使是预告，标识本身仍在截断范围内。若被排除的请求已开始接收响应 HEADERS 或收到有效关联 Datagram，即使流已退役，Ruvia 客户端也按 `H3_ID_ERROR` 关闭连接，不据此发布排空或重试事件。已收齐 FIN 的方向不再请求 `STOP_SENDING`（[RFC 9000 §19.5](https://www.rfc-editor.org/rfc/rfc9000.html#section-19.5)）。
 - `http3_datagram_event`：本编解码器已解码请求头的请求流上的 HTTP/3 Datagram（RFC 9297 §2.1）。`bytes()` / `text()` 为 Quarter Stream ID 之后的载荷（`const&&` 删除）：**`own_data_events_ == false`（默认）时借用传入 `read_datagram(payload)` 的外部输入缓冲**，调用方必须保持 `payload` 底层存储存活且不变，直到 `next_event()` 取出的该事件视图被消费或经 `take_*()` 提取；开启 `own_data_events_ == true`（由 `ruvia-web` 的 QUIC 传输驱动开启）时拥有字节副本。`take_bytes() &&` / `take_text() &&` 分别提取为 `std::vector<std::byte>` 或 `std::string`（跨表示或从借用视图复制时非 `noexcept`，分配失败抛 `std::bad_alloc`；成功后原事件载荷置为空视图）。仅可移动构造，不可赋值。
 - `origin_advertisement()`：对端 ORIGIN 帧（RFC 9412），类型 `http_origin_advertisement` 见 [`"ruvia/http_connection_advertisement.h"`](#api-http-connection-advertisement-h)。空的 Origin-Entry 与其他无法解析的 origin 一样单独忽略，后续有效条目仍可交付；条目长度超出帧内剩余字节时优先报告 `H3_FRAME_ERROR`，而非本地预算超限。
 
@@ -4666,7 +4666,7 @@ nghttp3 在帧层识别的格式错误（伪首部缺失或非法、连接专属
 | `commit_output(stream_id, bytes)` | 报告 QUIC 从最近一次成功 `peek_output()` 实际接受的前缀；纯 FIN 被接受时报告 `0`。流号或字节数不匹配返回 `invalid_state`，不推进偏移。 |
 | `acknowledge_output(stream_id, bytes)` | 报告对端已确认的字节数，释放对应借用存储与 `max_stream_output_bytes_` 预算。确认超出已提交的字节返回 `invalid_state`，不推进偏移。 |
 | `block_stream(id)` / `unblock_stream(id)` | QUIC 流信用耗尽时暂停该流本地发送半边的调度，获得信用后恢复；两者都不改变信用、不提交字节、不恢复应用正文源。连接错误后返回 `closed`。 |
-| `shutdown_stream_read(id, peer_error)` | 报告本地接收半边终止。带对端错误码时发布 `peer` 来源的 RESET_STREAM 通知；客户端尚未开始接收响应 HEADERS 且未放弃接收时，`H3_REQUEST_REJECTED` 改为发布 `http_stream_request_unprocessed_event`。`std::nullopt` 应用本地终止且不发布通知。终止关键流（控制/QPACK 流）返回 `protocol_error`，码见 `connection_error()`。 |
+| `shutdown_stream_read(id, peer_error)` | 报告本地接收半边终止。带对端错误码时发布 `peer` 来源的 RESET_STREAM 通知；客户端符合上述未处理判定时，`H3_REQUEST_REJECTED` 改为发布 `http_stream_request_unprocessed_event`。`std::nullopt` 应用本地终止且不发布通知。终止关键流（控制/QPACK 流）返回 `protocol_error`，码见 `connection_error()`。 |
 | `shutdown_stream_write(id, peer_error)` | 报告本地发送半边终止，带码时发布 `peer` 来源的 STOP_SENDING 通知；其余规则同上。两个 `shutdown_stream_*` 都不发送 QUIC 帧，也不关闭相反半边；最终退役仍须调用 `close_stream()`。连接错误后返回 `closed`。 |
 | `set_max_client_streams_bidi(max_streams)` | 仅服务端：QUIC 授予的客户端双向流累计绝对上限（不是增量或并发流数），只增不减。独立编解码器以 `max_concurrent_streams_` 为初值；QUIC 驱动使用传输层的初始额度和后续 `MAX_STREAMS`。客户端调用无效果（RFC 9000 §§4.6、19.11）。 |
 | `close_stream(id, receive_error, send_error)` | QUIC 流最终退役时调用一次，分别报告接收、发送半边的应用错误码（如有）。正常 FIN+FIN 不发布关闭事件；已收齐但仍被 QPACK 阻塞的响应在解阻后交付。若此时首次报告接收重置，即使已收到 FIN 也取消未完成的字段节，之后解阻不再交付响应（[RFC 9204 §2.2.2.2](https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.2.2)）。异常退役通常发布 `http3_event::stream_closed_type`；首次报告的 `H3_REQUEST_REJECTED` 与 `shutdown_stream_read()` 使用相同的未处理判定。 |

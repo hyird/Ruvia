@@ -303,13 +303,16 @@ http_submit_status http2_connection::submit_alternative_service_advertisement(ht
     }
     // RFC 9113 §5.1: an upload can outlive the response, but the server
     // cannot send stream-scoped ALTSVC after its END_STREAM.
-    const auto* stream = *native_id != 0 ? engine.find_outbound_stream(*native_id) : nullptr;
+    auto* stream = *native_id != 0 ? engine.find_outbound_stream(*native_id) : nullptr;
     if (!engine.peer_settings_.has_value() || (*native_id != 0 && (stream == nullptr || stream->message_.send_ended() || stream->push_reservation() == detail::http2_push_reservation::local || !stream->message_.received_head() || stream->message_.is_connect()))) {
         return http_submit_status::invalid_state;
     }
     const auto payload_size = http2_alternative_service_payload_size(*native_id, origin, field_value, detail::extension_payload_limit(engine.peer_setting(NGHTTP2_SETTINGS_MAX_FRAME_SIZE)));
     if (!payload_size) {
         return http_submit_status::invalid_message;
+    }
+    if (stream != nullptr && (*native_id & 1U) != 0) {
+        stream->mark_request_processed();
     }
     detail::http2_extension_payload payload{.size_ = *payload_size, .origin_ = origin, .field_value_ = field_value};
     return engine.submit_extension_frame(http2_frame_type::alternative_service, *native_id, payload);
@@ -342,8 +345,7 @@ http_submit_status http2_connection::submit_reset(http_stream_id stream_id, http
     if ((engine.role_ == http_connection_role::server && !stream->message_.received_head()) || (stream->closed() && error != http2_error_code::protocol_error)) {
         return http_submit_status::invalid_state;
     }
-    // RFC 9113 §8.7: an interim or final response or an associated push
-    // already demonstrates processing. A refusal would invite a replay.
+    // RFC 9113 §8.7: a refusal after processing would invite a replay.
     if (error == http2_error_code::refused_stream && stream->request_processed()) {
         return http_submit_status::invalid_state;
     }

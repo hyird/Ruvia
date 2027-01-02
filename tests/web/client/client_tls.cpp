@@ -1067,13 +1067,16 @@ TEST(Ruvia, asio_endpoint_conversions_dns_primitives_and_in_memory_mtls_tcp_clie
                 co_await stream.async_handshake(asio::ssl::stream_base::server, asio::use_awaitable);
                 std::string received;
                 std::array<char, 64> buf{};
-                for (std::error_code ec; !ec;) {
+                std::error_code ec;
+                while (!ec) {
                     const auto n = co_await stream.async_read_some(asio::buffer(buf), asio::redirect_error(asio::use_awaitable, ec));
                     received.append(buf.data(), n);
                 }
+                if (ec != asio::error::eof) {
+                    throw std::system_error(ec, "expected client TLS close_notify");
+                }
                 co_await write_bytes(stream, "ack:" + received);
-                std::error_code ignored;
-                co_await stream.async_shutdown(asio::redirect_error(asio::use_awaitable, ignored));
+                co_await stream.async_shutdown(asio::use_awaitable);
             }(tls_peer, srv_id.context_));
 
             ruvia::tcp_client_config cfg{.host_ = "127.0.0.1", .port_ = tls_peer.port()};

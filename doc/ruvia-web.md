@@ -1921,7 +1921,7 @@ ruvia::task<void> handle_udp(ruvia::upgraded_context&, ruvia::http_tunnel& tunne
 
 RFC 9297 可靠 Capsule Protocol。只能经 `http_tunnel::capsules()` 创建；远端中断与失败以 `std::error_code` 值返回。
 
-- `read`：读取下一个 Capsule；`nullopt` 为 EOF；未知类型也交付，由协议使用方忽略不理解的类型
+- `read`：读取下一个 Capsule；`nullopt` 为 EOF；未知类型也交付，由协议使用方忽略不理解的类型。底层隧道已在本地中止时，Capsule 和 Datagram 读取返回 `operation_canceled`，不再交付缓存数据或旧 EOF。
 - 发送前接管已拥有的负载，容量允许时直接前插帧头。
 
 - **写入存储**：整帧直接移交传输；客户端超限帧由同一拥有型任务分片，每片独立持有发送存储。
@@ -2117,7 +2117,7 @@ ruvia::app().install(ruvia::use_http_client({
 - **重试次数与判断**：每次请求（重定向逐跳）最多自动重试一次，HTTP/1.1、HTTP/2 和 HTTP/3 共用这一次机会。重试重新获取连接或流，不延长原请求截止期；取消、放弃或超时后不再重试。提交请求头前因 Alt-Svc 建连失败或 WebSocket 扩展 CONNECT 不可用而改选协议，不算重发。`http_client_failure::request_written() == false` 保证尚未向传输提交本请求字节；没有协议保证时非幂等请求不得自动重试。
 - **重放条件**：已提交的流式上传、隧道和已向回调交付 1xx 的请求不重放。其余请求须允许 `allow_replay_`，且满足以下条件之一：
   - 复用连接发生 I/O 故障，尚未收到响应，且方法幂等。只收到部分 HTTP/1.1 响应头或正在解码本流的 HTTP/2、HTTP/3 `HEADERS` 时也不重发；单流重置不算连接故障。
-  - HTTP/2 `REFUSED_STREAM`、HTTP/3 `H3_REQUEST_REJECTED` 或 `GOAWAY` 明确排除本请求，保证未处理，此时非幂等请求也可重发。HTTP/3 一旦开始接收响应 HEADERS，即使字段节还不完整或被 QPACK 阻塞，也不再视为未处理。
+  - HTTP/2 `REFUSED_STREAM`、HTTP/3 `H3_REQUEST_REJECTED` 或 `GOAWAY` 明确排除本请求且没有处理迹象时，非幂等请求也可重发。HTTP/2 有效流级 ALTSVC、关联推送承诺或 HTTP/3 有效关联 Datagram 即使先于响应头到达，也会阻止这类重发。HTTP/3 一旦开始接收响应 HEADERS，即使字段节还不完整或被 QPACK 阻塞，也不再视为未处理。
   - HTTP/2 `HTTP_1_1_REQUIRED` 要求改用 HTTP/1.1，且本请求允许该版本。单独的流重置不保证未处理，只有幂等请求可据此重发；不改变其他请求的协议选择。
   - 本次 HTTP/3 请求实际使用 0-RTT，早期数据被拒或收到 `425` 时，握手后重发，不再使用早期数据。带有上游 `Early-Data` 标记的请求收到 `425` 时直接交付，不代为重发（RFC 8470 §5.2）。
 
@@ -3430,6 +3430,7 @@ ruvia::task<void> handler(ruvia::db_executor db, std::int64_t id) {
 - **编译期 SQL**：`query<"...">(args...)` / `execute<"...">` / `query_stream<"...">` 在编译期检查占位符数等于实参数、SQL 不含 NUL；`driver` 缺省 `db_driver::unspecified` 时按占位符推断方言（`?` 为 MariaDB，`$n` 为 PostgreSQL，二者混用必须显式指定 `driver`），与连接驱动不符时运行期抛 `std::invalid_argument`。PostgreSQL 重复引用同一 `$n` 绑定同一值，占位符数取最大编号；PostgreSQL 下 `?` 是运算符。
 - **流式结果**：PostgreSQL 驱动在 `query_stream()` 阶段即拉取首个 `PGresult`，若 SQL 报错或为不返回结果集的纯 DML（`returns_rows_ == false`），直接在 `query_stream()` 调用上立即报告错误，而不是推迟到首次 `read()`。持续 `read()` 到返回 `std::nullopt` 才算消费完（空结果也需读一次），之后 `close()` 可重复调用。`read` / `close` 的 `operation` 只能收紧本次超时，提供的令牌替换继承令牌；非正超时在调用处抛 `std::invalid_argument`；已停止的令牌抛 `db_error(cancelled)` 且流仍可用；运行中超时或取消关闭连接（中途中断的池连接不复用）并以 `timeout` / `cancelled` 结束流。
 - **流式写入与缓存**：`db_executor::query_stream` 将写表标签绑定至 `db_stream_result`。读尽、`close()` 或析构时，先释放或关闭数据库池槽位，再使写表缓存失效。若 `query_stream()` 失败，准入时已取消或服务端明确拒绝执行的写入不触发失效；可能已提交的写入仍按上述顺序失效。
+- **事务启动**：若 `BEGIN` 或 `START TRANSACTION` 返回成功，但服务端状态未确认事务可用，`in_transaction()` 抛出 `db_error`（`backend_error_code::protocol_error`），淘汰连接且不调用业务回调。
 - **事务与可复制句柄**：`db_executor::in_transaction(...)` 为唯一公开事务入口，底层连接租约由 `in_transaction()` 独占并在回调退出时自动提交或回滚回收（异常连接直接关闭淘汰）；回调收到的 `db_transaction` 为轻量可复制句柄，`tx.with_options(options)` 与 `tx.with_statement_policy(policy)` 直接返回携带收紧选项/新策略的派生 `db_transaction` 副本，均弱引用同一事务租约并在事务结束后自动失效（抛 `std::logic_error`）。语句与完成操作都是惰性的；冷操作可在语句运行时准备，只有“启动重叠操作”抛 `std::logic_error`，且被拒绝的操作不中止已持有事务的语句。
 - **PostgreSQL 专属执行扩展**：`NOTIFY`、事务级/会话级咨询锁与服务端游标以自由函数形式定义于 [`"ruvia/db_pg_query.h"`](#api-db-pg-h)（`pg_notify`、`pg_advisory_xact_lock`、`pg_advisory_lock`、`pg_declare_cursor` 等），直接接受 `const db_executor&`、`const db_transaction&` 或 `const db_connection&`（MariaDB 连接上抛 `std::invalid_argument`）。
 - **查询结果缓存**：[`db_query_cache_registration`](#api-db-config-h) 可直接接入 [`make_memory_query_cache_store()`](#api-db-query-cache-store-h)、自定义存储或已注册的 Redis 别名（需 `RUVIA_ENABLE_REDIS`）。用 `db.with_cache(options).query(q)` 或 `db.with_cache(options).repository<E>()` 选择池化查询结果缓存，不改变 `db` 和 `q`。同一 Worker 上同键并发未命中只执行一次数据库查询；等待者使用各自的超时和停止令牌。条目超过存储上限时照常返回结果，不写入缓存。普通提交与隐式 DDL 提交均在**释放/关闭数据库连接池槽位之后**再执行缓存失效。读写标签与失效时机见下文 `db_query_result_cache`。

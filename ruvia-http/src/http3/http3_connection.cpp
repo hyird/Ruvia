@@ -376,8 +376,8 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
             // A complete HEADERS type identifies a response even if its length
             // is split across reads, before nghttp3 can begin the section.
             // Keep that evidence across reset and retirement (RFC 9114 §§4.1.1, 5.2).
-            if (existing && impl_->role_ == http_connection_role::client && existing->awaiting_response_head() && impl_->raw_header_inspector_.receiving_headers(*native_id)) {
-                impl_->highest_response_id_ = (std::max)(impl_->highest_response_id_, *native_id);
+            if (existing && impl_->role_ == http_connection_role::client && existing->can_report_unprocessed() && impl_->raw_header_inspector_.receiving_headers(*native_id)) {
+                impl_->note_response(*existing);
             }
             // RFC 9114 §6.2 permits FIN before a complete stream type.
             if (fin && (*native_id & 2) != 0 && impl_->raw_header_inspector_.incomplete_stream_type(*native_id)) {
@@ -802,6 +802,11 @@ http3_transport_result http3_connection::read_datagram(std::span<const std::byte
     // Protocol tunnel. Discard in-flight datagrams just like optimistic DATA.
     if (stream->message_.connect_rejected()) {
         return {};
+    }
+    // A server Datagram can overtake the CONNECT response HEADERS. Its
+    // request association already demonstrates processing (RFC 9297 §2.1).
+    if (impl_->role_ == http_connection_role::client) {
+        impl_->note_response(*stream);
     }
     const auto content = payload.subspan(parsed->encoded_bytes_);
     impl_->events_.push(http3_event(http3_datagram_event(id, content, impl_->own_data_events_)));

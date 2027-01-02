@@ -1096,6 +1096,19 @@ task<std::shared_ptr<db_transaction_state>> db_pool<driver_type>::begin_lease(op
                 (void)co_await driver_type::execute(*this, index, plan.configure_, {}, command_timeout, config_.statement_policy_);
             }
             (void)co_await driver_type::execute(*this, index, plan.begin_, {}, command_timeout, config_.statement_policy_);
+            // A command acknowledgement alone must not admit the callback
+            // onto an autocommit connection.
+            const auto started = [](auto& session) {
+                if constexpr (driver_type::driver == db_driver::postgresql) {
+                    return driver_type::transaction_started(session);
+                } else {
+                    return driver_type::transaction_open(session);
+                }
+            };
+            if (!started(*slot(index).connection_)) {
+                throw db_error(backend_error_code::protocol_error, driver_type::driver, "database did not enter a transaction",
+                    db_error_info{.kind_ = db_error_kind::protocol_mismatch});
+            }
         } else {
             options.timeout_ = start_timeout.timeout();
         }

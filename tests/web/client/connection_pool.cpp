@@ -542,6 +542,22 @@ TEST(Ruvia, http_client_upload_abandonment_timeout_and_transport_reset_during_re
     });
 }
 
+TEST(Ruvia, http_capsule_tunnel_abort_overrides_cached_peer_eof) {
+    run_with_head_peer({"HTTP/1.1 200 Connection Established\r\n\r\n"}, [](ruvia::http_client& client) -> ruvia::task<void> {
+        auto result = unwrap_client(co_await client.executor().connect("target.test:443").open());
+        if (!result.tunnel()) {
+            throw std::runtime_error("CONNECT rejected");
+        }
+        auto& tunnel = result.tunnel()->stream();
+        auto capsules = tunnel.capsules();
+        EXPECT_FALSE(unwrap_client(co_await capsules.read()));
+        auto pending = capsules.read();
+        tunnel.abort();
+        const auto read = co_await std::move(pending);
+        EXPECT_TRUE(!read && read.error() == std::errc::operation_canceled);
+    });
+}
+
 TEST(Ruvia, http_capsule_client_retains_payloads_across_reads_and_rejects_truncated_frames) {
     for (const bool truncated : {false, true}) {
         std::string first_payload(128 * 1024 + 17, 'a');

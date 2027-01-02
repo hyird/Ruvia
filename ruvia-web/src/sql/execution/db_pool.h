@@ -234,6 +234,7 @@ struct postgresql_driver final {
     static void close_connection(connection_type& connection) noexcept;
     [[nodiscard]] static bool reusable_connection(connection_type& connection) noexcept;
     [[nodiscard]] static bool can_rollback_on_drop(connection_type& connection) noexcept;
+    [[nodiscard]] static bool transaction_started(connection_type& connection) noexcept;
     // nullopt if libpq cannot attest to the session's transaction state.
     [[nodiscard]] static std::optional<bool> transaction_open(connection_type& connection) noexcept;
     [[nodiscard]] static bool idle_connection_alive(connection_type& connection) noexcept;

@@ -105,6 +105,7 @@ RUVIA_MODEL(coerced_item,
     RUVIA_OPTIONAL_FIELD(enabled, bool, RUVIA_NULLABLE, RUVIA_EMIT_NULL),
     RUVIA_OPTIONAL_FIELD(label, std::string, RUVIA_OMIT_EMPTY));
 RUVIA_MODEL(codec_node, RUVIA_REQUIRED_FIELD(name, std::string), RUVIA_OPTIONAL_FIELD(children, ruvia::model_boxed_array<codec_node>));
+RUVIA_MODEL(nullable_node, RUVIA_OPTIONAL_FIELD(children, ruvia::model_boxed_array<nullable_node>, RUVIA_NULLABLE));
 RUVIA_MODEL(codec_envelope, RUVIA_REQUIRED_FIELD(single, codec_leaf), RUVIA_REQUIRED_FIELD(array, ruvia::model_array<codec_leaf>), RUVIA_REQUIRED_FIELD(boxed, ruvia::model_boxed_array<codec_leaf>), RUVIA_REQUIRED_FIELD(tree, codec_node));
 RUVIA_MODEL(codec_presence, RUVIA_REQUIRED_FIELD(required, std::string), RUVIA_OPTIONAL_FIELD(nullable, std::string, RUVIA_NULLABLE), RUVIA_OPTIONAL_FIELD(defaulted, std::int32_t, RUVIA_DEFAULT_FN(counted_default<7>)), RUVIA_OPTIONAL_FIELD(emitted, std::string, RUVIA_NULLABLE, RUVIA_EMIT_NULL), RUVIA_OPTIONAL_FIELD(empty, std::string, RUVIA_OMIT_EMPTY));
 RUVIA_MODEL(codec_rules, RUVIA_REQUIRED_FIELD(value, std::string, RUVIA_CUSTOM(counted_predicate, "not valid")));
@@ -753,6 +754,17 @@ TEST(Ruvia, model_defaults_and_predicates_wait_for_complete_input_across_decoder
     EXPECT_TRUE(explicit_null.get<"child">().is_null<"limit">());
     EXPECT_EQ(default_evaluations, 4U);
     EXPECT_EQ(predicate_evaluations, 5U);
+}
+
+TEST(Ruvia, model_null_fields_obey_json_depth_limits) {
+    std::string tree = R"({"children":null})";
+    for (std::size_t depth = 1; depth + 2 <= ruvia::max_json_depth; depth += 2) {
+        tree = R"({"children":[)" + tree + "]}";
+    }
+    const auto at_limit = ruvia::parse_json<ruvia::model_array<nullable_node>>("[" + tree + "]");
+    ASSERT_TRUE(at_limit.has_value());
+    EXPECT_EQ(ruvia::to_json(*at_limit), "[" + tree + "]");
+    expect_format_error_without_issues(ruvia::parse_json<nullable_node>(R"({"children":[)" + tree + "]}"));
 }
 
 TEST(Ruvia, model_nullable_array_elements_preserve_indices_rules_and_single_token_charges) {

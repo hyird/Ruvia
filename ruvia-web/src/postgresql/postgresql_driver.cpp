@@ -531,11 +531,12 @@ bool postgresql_driver::reusable_connection(connection_type& connection) noexcep
 }
 
 bool postgresql_driver::can_rollback_on_drop(connection_type& connection) noexcept {
-    if (PQstatus(&connection) != CONNECTION_OK || PQpipelineStatus(&connection) != PQ_PIPELINE_OFF || PQisBusy(&connection) != 0) {
-        return false;
-    }
-    const auto tx_status = PQtransactionStatus(&connection);
-    return tx_status == PQTRANS_INTRANS || tx_status == PQTRANS_INERROR;
+    return transaction_open(connection) == true && PQpipelineStatus(&connection) == PQ_PIPELINE_OFF && PQisBusy(&connection) == 0;
+}
+
+bool postgresql_driver::transaction_started(connection_type& connection) noexcept {
+    // An aborted transaction can be rolled back, but cannot accept new work.
+    return PQstatus(&connection) == CONNECTION_OK && PQtransactionStatus(&connection) == PQTRANS_INTRANS;
 }
 
 std::optional<bool> postgresql_driver::transaction_open(connection_type& connection) noexcept {

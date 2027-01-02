@@ -1923,6 +1923,29 @@ TEST(Ruvia, http3_abandoned_response_cannot_become_retryable_on_the_other_half_o
     }
 }
 
+TEST(Ruvia, http3_datagram_before_response_headers_precludes_request_replay) {
+    using code = ruvia::http3_error_code;
+    constexpr auto accepted = ruvia::http3_transport_status::accepted;
+    http3_peers peers({.settings_ = {.enable_h3_datagram_ = true}, .enable_connect_protocol_ = true}, {.settings_ = {.enable_h3_datagram_ = true}});
+    ASSERT_TRUE(peers.exchange_settings());
+    constexpr std::array headers{ruvia::http_header_view{"capsule-protocol", "?1"}};
+    ASSERT_TRUE(peers.deliver_request_head(0, {.method_ = "CONNECT", .protocol_ = "example", .authority_ = "example.test", .headers_ = headers}));
+    constexpr std::array<std::byte, 1> datagram{};
+    ASSERT_EQ(peers.client_.read_datagram(datagram).status_, accepted);
+    auto event = peers.client_.next_event();
+    ASSERT_TRUE(event && event->datagram());
+
+    http3_event_log client;
+    ASSERT_EQ(peers.client_.shutdown_stream_read(0, code::request_rejected), accepted);
+    drain_events(peers.client_, client);
+    EXPECT_EQ(client.sequence_, "T");
+    ASSERT_EQ(peers.client_.close_stream(0, code::request_rejected, std::nullopt), accepted);
+    drain_events(peers.client_, client);
+    EXPECT_EQ(client.sequence_, "TC");
+    EXPECT_EQ(receive_http3_wire(peers.client_, 3, wire_goaway(0), false, peers.timestamp_, client).error_code_, code::id_error);
+    EXPECT_TRUE(client.goaways_.empty() && client.unprocessed_.empty());
+}
+
 TEST(Ruvia, http3_request_rejected_retryability_depends_on_response_head) {
     {
         http3_peers peers;

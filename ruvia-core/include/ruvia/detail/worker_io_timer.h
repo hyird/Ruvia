@@ -52,11 +52,9 @@ public:
         dispatcher_(std::exchange(other.dispatcher_, nullptr)) {}
 
     retained_io_lease& operator=(retained_io_lease&& other) noexcept {
-        if (this != &other) {
-            auto incoming = std::exchange(other.dispatcher_, nullptr);
-            reset();
-            dispatcher_ = std::move(incoming);
-        }
+        // Releasing the last lease can synchronously invoke timer callbacks.
+        retained_io_lease incoming(std::move(other));
+        dispatcher_.swap(incoming.dispatcher_);
         return *this;
     }
 

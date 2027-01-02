@@ -450,8 +450,7 @@ void http2_engine::on_goaway_frame(const nghttp2_frame& frame) {
     // yet remain open and must be closed here.
     http_header_descriptor_storage<std::uint32_t, 512> candidates;
     if (role_ == http_connection_role::client) {
-        // A response head or PUSH_PROMISE contradicts a lower GOAWAY
-        // boundary even after its request has been retired (RFC 9113 §8.7).
+        // Retain evidence of processing across request retirement (RFC 9113 §8.7).
         if (highest_processed_request_id_ > goaway.last_stream_id()) {
             fail_connection(http2_error_code::protocol_error);
             return;
@@ -503,7 +502,7 @@ void http2_engine::on_goaway_frame(const nghttp2_frame& frame) {
 }
 
 void http2_engine::on_alternative_service_frame(std::uint32_t stream_id, byte_view payload) {
-    const auto* stream = stream_id == 0 ? nullptr : streams_.find(stream_id);
+    auto* stream = stream_id == 0 ? nullptr : streams_.find(stream_id);
     if (stream_id != 0 && (stream == nullptr || stream->closed() || stream->push_reservation() != http2_push_reservation::none)) {
         return;
     }
@@ -521,6 +520,12 @@ void http2_engine::on_alternative_service_frame(std::uint32_t stream_id, byte_vi
             reset_stream_for_peer_error(stream_id, http2_error_code::protocol_error);
         }
         return;
+    }
+    // RFC 7838 §4: a stream-scoped ALTSVC is equivalent to an Alt-Svc
+    // response field. A connection advertisement says nothing about a request.
+    if (stream != nullptr && (stream_id & 1U) != 0) {
+        stream->mark_request_processed();
+        highest_processed_request_id_ = (std::max)(highest_processed_request_id_, stream_id);
     }
     events_.push(http2_event(std::move(*advertisement)));
 }
@@ -571,7 +576,7 @@ void http2_engine::on_rst_stream_frame(const nghttp2_frame& frame) {
     auto* stream = streams_.find(stream_id);
     // RFC 9113 §8.7: REFUSED_STREAM on a stream this client opened means the
     // server did no processing; the owner may replay the request. A refusal
-    // after a response head or PUSH_PROMISE contradicts that and stays a reset.
+    // after evidence of processing contradicts that and stays a reset.
     const bool refused_request = role_ == http_connection_role::client && error == http2_error_code::refused_stream && (stream_id & 1U) != 0 && stream != nullptr && !stream->peer_processed_request();
     if (stream != nullptr && !stream->closed()) {
         if (refused_request) {

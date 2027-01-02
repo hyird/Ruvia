@@ -1249,23 +1249,7 @@ template <typename parse_type>
 template <typename field_type, bytes_encoding bin_encoding, bool allow_stringified_int64, typename input_type>
 [[nodiscard]] std::optional<field_type> decode_json_token(input_type& input, std::size_t depth, json_parse_budget& budget, bool* element_had_issue) {
     constexpr bool text = std::same_as<input_type, std::string_view>;
-    if constexpr (is_optional_v<field_type>) {
-        using inner_type = typename is_optional_type<field_type>::value_type;
-        if constexpr (text) {
-            if (consume_json_literal(input, "null")) {
-                return field_type{std::nullopt};
-            }
-        } else if (input.kind() == json_node_kind::null) {
-            return field_type{std::nullopt};
-        }
-        auto parsed = decode_json_token<inner_type, bin_encoding, allow_stringified_int64>(input, depth, budget, element_had_issue);
-        if (!parsed) {
-            return std::nullopt;
-        }
-        return field_type{std::move(*parsed)};
-    } else if constexpr (is_ruvia_json_value<field_type> || is_ruvia_json_object<field_type>) {
-        return parse_dynamic_json_token<field_type>(input, depth, budget);
-    } else if constexpr (is_ruvia_string<field_type> || is_ruvia_bytes<field_type>) {
+    if constexpr (is_ruvia_string<field_type> || is_ruvia_bytes<field_type>) {
         // Scratch is needed only for escaped strings. Transfer it to string fields.
         std::optional<std::string> decoded;
         std::string_view raw;

@@ -1032,6 +1032,35 @@ TEST(Ruvia, http2_server_refusal_requires_an_unprocessed_request) {
     EXPECT_TRUE(result.unprocessed_.empty());
 }
 
+TEST(Ruvia, http2_only_stream_scoped_alt_svc_precludes_request_replay) {
+    constexpr auto refused = ruvia::http2_error_code::refused_stream;
+    for (const bool goaway : {false, true}) {
+        http2_pair peers;
+        const auto id = peers.send_request({.method_ = "POST", .authority_ = "example.test"});
+        ASSERT_TRUE(take_request_head(peers.server_));
+        ASSERT_EQ(peers.server_.submit_alternative_service_advertisement(id, {}, "clear"), ruvia::http_submit_status::accepted);
+        EXPECT_EQ(peers.server_.submit_reset(id, refused), ruvia::http_submit_status::invalid_state);
+        peers.to_client();
+        ASSERT_EQ(drain_log(peers.client_).altsvc_.size(), 1U);
+        const auto result = feed_and_log(peers.client_, goaway ? goaway_frame_wire(0) : rst_stream_frame(id, refused));
+        EXPECT_TRUE(result.log_.unprocessed_.empty());
+        if (goaway) {
+            EXPECT_EQ(peers.client_.connection_error(), ruvia::http2_error_code::protocol_error);
+        } else {
+            ASSERT_EQ(result.log_.closes_.size(), 1U);
+            EXPECT_EQ(result.log_.closes_.front().error(), refused);
+        }
+    }
+
+    http2_pair peers;
+    const auto id = peers.send_request();
+    ASSERT_TRUE(take_request_head(peers.server_));
+    ASSERT_EQ(peers.server_.submit_alternative_service_advertisement(0, "https://example.test", "clear"), ruvia::http_submit_status::accepted);
+    ASSERT_EQ(peers.server_.submit_reset(id, refused), ruvia::http_submit_status::accepted);
+    peers.to_client();
+    EXPECT_EQ(drain_log(peers.client_).unprocessed_, (std::vector<ruvia::http_stream_id>{id}));
+}
+
 TEST(Ruvia, http2_client_push_promise_precludes_replay_of_parent_request) {
     for (const bool goaway : {false, true}) {
         http2_pair peers({.enable_push_ = true});

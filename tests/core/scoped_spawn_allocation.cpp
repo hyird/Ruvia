@@ -363,6 +363,32 @@ TEST(Ruvia, queued_admission_survives_allocation_pressure_and_rolls_back_failed_
     ruvia::test::scoped_spawn_allocation_tests::run_registration_failure_test(ruvia::test::scoped_spawn_allocation_tests::verify_fifo_registration_failure);
 }
 
+TEST(Ruvia, semaphore_handoff_preserves_reentrant_permit_replacement) {
+    ruvia::test::run_on_io_loop([](const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        ruvia::async_semaphore first(1), second(1), third(1);
+        auto held = first.try_acquire().value();
+        auto replacement = second.try_acquire().value();
+        auto nested = third.try_acquire().value();
+        ruvia::task_group queued(worker);
+        queued.spawn(ruvia::test::scoped_spawn_allocation_tests::require_permit(first.acquire(worker)));
+
+        // Posting the waiting task's completion can run an allocation hook.
+        const auto replace = [&held, &nested] {
+            held = std::move(nested);
+        };
+        before_allocation = replace;
+        held = std::move(replacement);
+        before_allocation = nullptr;
+        EXPECT_FALSE(nested.valid());
+        EXPECT_EQ(second.available(), 1U);
+        EXPECT_EQ(third.available(), 0U);
+        held.release();
+        co_await queued.join();
+        EXPECT_EQ(first.available(), 1U);
+        EXPECT_EQ(third.available(), 1U);
+    });
+}
+
 TEST(Ruvia, pool_lease_does_not_publish_before_timer_registration_succeeds) {
     ruvia::test::scoped_spawn_allocation_tests::run_registration_failure_test(ruvia::test::scoped_spawn_allocation_tests::verify_lease_registration_failure);
 }

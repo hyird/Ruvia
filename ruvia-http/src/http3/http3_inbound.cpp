@@ -77,6 +77,15 @@ void http3_connection::impl::reject_received_message(stream_state& stream, http3
     }
 }
 
+// RFC 9114 §§4.1.1, 5.2: retain evidence per request for rejection and
+// across stream retirement for the connection-wide GOAWAY cutoff.
+void http3_connection::impl::note_response(stream_state& stream) noexcept {
+    if (!stream.response_started_) {
+        stream.response_started_ = true;
+        highest_response_id_ = (std::max)(highest_response_id_, stream.id_);
+    }
+}
+
 void http3_connection::impl::report_unprocessed(stream_state& stream) {
     stream.disposition_ = stream_disposition::unprocessed;
     const auto public_id = static_cast<http_stream_id>(stream.id_);
@@ -184,10 +193,7 @@ int http3_connection::impl::begin_section(std::int64_t stream_id, stream_state* 
             if (role_ == http_connection_role::server) {
                 decoder.emplace<detail::binary_request_head_decoder>(static_cast<http_stream_id>(stream_id), http_protocol_version::http3, static_cast<bool>(stream->early_data_));
             } else {
-                // Even a partial or QPACK-blocked response contradicts a GOAWAY
-                // claiming the request was not processed (RFC 9114 §§4.1.1, 5.2).
-                // Retain that evidence after a reset or decoding failure.
-                highest_response_id_ = (std::max)(highest_response_id_, stream_id);
+                note_response(*stream);
                 decoder.emplace<detail::binary_response_head_decoder>(http_protocol_version::http3, stream->message_.request_method());
             }
         }
@@ -371,7 +377,7 @@ void http3_connection::impl::report_goaway_unprocessed(std::int64_t goaway_id) {
     streams_.for_each([&](stream_state& stream) {
         // A response abandoned by the owner or rejected by either decoder
         // must not be reclassified as retryable (RFC 9114 §§4.1.1–2, 5.2).
-        if ((stream.id_ & 3) == 0 && stream.id_ >= goaway_id && stream.awaiting_response_head()) {
+        if ((stream.id_ & 3) == 0 && stream.id_ >= goaway_id && stream.can_report_unprocessed()) {
             candidates.append(&stream);
             // One unprocessed event, plus a cancellation for each open half.
             signals += 1U + static_cast<std::size_t>(stream.read_open_on_transport()) + static_cast<std::size_t>(stream.write_open_on_transport());

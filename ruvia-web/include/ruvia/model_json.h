@@ -92,7 +92,8 @@ template <typename slot_type, typename model_type, typename input_type>
     }
     if constexpr (!raw || slot_type::nullable) {
         if (consume_json_null(input)) {
-            if (!budget.consume_scanned_token()) {
+            // The null fast path bypasses parse_json_value's depth check.
+            if (depth > max_json_depth || !budget.consume_scanned_token()) {
                 return false;
             }
             if constexpr (slot_type::nullable) {

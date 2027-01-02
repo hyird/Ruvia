@@ -60,6 +60,12 @@ public:
             throw std::logic_error("capsule stream requires its owner worker");
         }
     }
+    // A local tunnel abort takes precedence over decoder input and cached
+    // EOF. A remote failure still belongs to the transport read, which
+    // preserves its original error code after any queued input.
+    [[nodiscard]] bool locally_aborted() const noexcept {
+        return memory_pin_ ? memory_pin_->state_->flags_.abandoned_ : tunnel_->aborted();
+    }
     [[nodiscard]] lane_lease claim_lane(bool output) {
         constexpr const char* message = "capsule stream operation is already active";
         return output ? lane_.claim_write(message) : lane_.claim_read(message);
@@ -507,6 +513,10 @@ task<tl::expected<std::optional<http_capsule>, std::error_code>> http_capsule_st
     }
     const ruvia::operation_steps steps(std::move(operation));
     detail::running_capsule_operation running(state_value, false);
+    if (state_value.locally_aborted()) {
+        state_value.abort();
+        co_return tl::unexpected(std::make_error_code(std::errc::operation_canceled));
+    }
     if (state_value.lane_.receive_ended()) {
         co_return std::optional<http_capsule>{std::nullopt};
     }
@@ -663,6 +673,10 @@ task<tl::expected<std::optional<http_datagram>, std::error_code>> http_datagram_
     }
     const ruvia::operation_steps steps(std::move(operation));
     detail::running_capsule_operation running(state_value, false);
+    if (state_value.locally_aborted()) {
+        state_value.abort();
+        co_return tl::unexpected(std::make_error_code(std::errc::operation_canceled));
+    }
     for (;;) {
         if (state_value.lane_.receive_ended()) {
             co_return std::optional<http_datagram>{std::nullopt};

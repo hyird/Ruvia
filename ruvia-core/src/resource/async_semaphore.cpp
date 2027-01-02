@@ -59,10 +59,9 @@ async_semaphore::permit::permit(std::shared_ptr<state> owner) noexcept :
     owner_(std::move(owner)) {}
 
 async_semaphore::permit& async_semaphore::permit::operator=(permit&& other) noexcept {
-    if (this != &other) {
-        release();
-        owner_ = std::move(other.owner_);
-    }
+    // Posting the old permit's handoff can reenter this handle.
+    permit incoming(std::move(other));
+    owner_.swap(incoming.owner_);
     return *this;
 }
 
