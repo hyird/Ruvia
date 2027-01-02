@@ -962,6 +962,20 @@ TEST(Ruvia, redis_watch_foreign_stop_after_discard_retires_lease_before_handoff)
     EXPECT_EQ(peer.scripts_[1].commands_, (std::vector<std::vector<std::string>>{{"PING"}}));
 }
 
+TEST(Ruvia, redis_watch_after_discard_observes_client_shutdown_with_an_override_token) {
+    using namespace ruvia;
+    (void)with_scripted_redis({"+OK\r\n", "+OK\r\n"}, [](redis_client& client) -> task<void> {
+        stop_source user;
+        const auto redis = client.executor().with_options({.stop_token_ = user.token()});
+        auto transaction = redis.in_watched_transaction("k", [&client](redis_watch_session& tx) -> task<void> {
+            co_await tx.discard();
+            client.request_stop();
+        });
+        co_await expect_redis_error(std::move(transaction), backend_error_code::cancelled);
+        EXPECT_FALSE(user.stop_requested());
+    });
+}
+
 TEST(Ruvia, redis_watch_retry_observes_client_shutdown_with_an_override_token) {
     using namespace ruvia;
     using namespace std::chrono_literals;

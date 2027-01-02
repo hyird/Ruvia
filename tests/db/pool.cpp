@@ -276,6 +276,29 @@ TEST(Ruvia, db_rejected_rollback_discards_lease_without_resubmission) {
 #endif
 }
 
+TEST(Ruvia, db_idle_session_observes_client_shutdown_with_an_override_token) {
+    using peer_type = test::backend_startup_peer;
+    for (const auto driver : database_drivers) {
+        const auto proto = driver == db_driver::postgresql ? peer_type::protocol::postgresql : peer_type::protocol::mariadb;
+        peer_type peer(proto, false, peer_type::after_startup::idle, {}, 1);
+        test::run_db_client(peer.config(driver), {}, [](db_client& client) -> task<void> {
+            stop_source user;
+            const auto db = client.executor().with_options({.stop_token_ = user.token()});
+            try {
+                co_await db.in_connection([&client](db_connection&) -> task<void> {
+                    client.request_stop();
+                    co_return;
+                });
+                ADD_FAILURE() << "Closed session reported success";
+            } catch (const db_error& error) {
+                EXPECT_EQ(error.code(), backend_error_code::closing);
+            }
+            EXPECT_FALSE(user.stop_requested());
+        });
+        peer.wait_for_disconnects();
+    }
+}
+
 TEST(Ruvia, db_retry_observes_client_shutdown_with_an_override_token) {
     using namespace std::chrono_literals;
     using peer_type = test::backend_startup_peer;

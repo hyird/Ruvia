@@ -322,6 +322,13 @@ task<void> db_executor::execute_in_connection(
         if (state->request_link_.options().stop_token_.stop_requested()) {
             throw db_error(backend_error_code::cancelled, driver, "database connection cancelled");
         }
+        // A replacement user token does not observe shutdown. An idle
+        // callback can return after the pool has closed its connection.
+        detail::visit_db_pool(executor.client_, [](const auto& pool) {
+            if (pool.closing()) {
+                throw pool.closing_error();
+            }
+        });
         if (deadline.expired()) {
             throw db_error(backend_error_code::timeout, driver, "database connection timed out");
         }

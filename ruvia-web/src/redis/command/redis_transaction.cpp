@@ -335,6 +335,12 @@ task<bool> redis_pool::execute_watched_transaction(
                 if (callback_failure) {
                     std::rethrow_exception(callback_failure);
                 }
+                // With an override token, shutdown closes the pool without
+                // stopping the caller. A settled attempt has no more I/O
+                // through which it could observe that shutdown.
+                if (io_tasks_.stop_requested()) {
+                    throw redis_error(backend_error_code::cancelled, "redis watched transaction cancelled");
+                }
                 if (connection_tainted) {
                     check_operation(deadline_value, options.stop_token_);
                     throw redis_error(backend_error_code::io_error, "watched transaction connection was tainted by an earlier failure");
