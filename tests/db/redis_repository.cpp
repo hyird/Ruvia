@@ -386,6 +386,26 @@ TEST(Ruvia, redis_repository_insert_paging_expired_docs_and_wildcards) {
     EXPECT_EQ(upd_cmds[1][0], "EVALSHA");
 }
 
+TEST(Ruvia, redis_repository_resp3_rejects_ambiguous_counts_and_documents) {
+    const std::string expired = "%2\r\n+id\r\n+users:1\r\n+extra_attributes\r\n_\r\n";
+    std::vector<std::string> replies{
+        "%1\r\n+proto\r\n:3\r\n",
+        "%2\r\n+total_results\r\n:0\r\n+total_results\r\n:1\r\n",
+        "%2\r\n+total_results\r\n:0\r\n+results\r\n*1\r\n" + expired,
+        "%2\r\n+total_results\r\n:1\r\n+results\r\n*1\r\n%3\r\n+id\r\n+users:1\r\n+id\r\n+users:2\r\n+extra_attributes\r\n_\r\n",
+        "%2\r\n+total_results\r\n:1\r\n+results\r\n*1\r\n" + expired,
+    };
+    (void)with_scripted_redis(std::move(replies), [](ruvia::redis_client& c) -> ruvia::task<void> {
+        const auto repo = c.executor().repository<test_redis_user>();
+        co_await expect_redis_error(repo.count(), ruvia::backend_error_code::protocol_error);
+        co_await expect_redis_error(repo.find(), ruvia::backend_error_code::protocol_error);
+        co_await expect_redis_error(repo.find(), ruvia::backend_error_code::protocol_error);
+        const auto [rows, count] = co_await repo.find_and_count();
+        EXPECT_TRUE(rows.empty());
+        EXPECT_EQ(count, 1U);
+    }, ruvia::redis_protocol_version::resp3);
+}
+
 TEST(Ruvia, redis_repository_cancellation_contracts) {
     {
         decltype(auto) io = ruvia::test::new_test_io_context();

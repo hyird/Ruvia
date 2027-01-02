@@ -103,6 +103,26 @@ http_cookie_jar::http_cookie_jar(http_scheme scheme, std::string_view host, http
     normalize_host();
 }
 
+http_cookie_jar::http_cookie_jar(http_cookie_jar&& other) noexcept {
+    *this = std::move(other);
+}
+
+http_cookie_jar& http_cookie_jar::operator=(http_cookie_jar&& other) noexcept {
+    if (this != &other) {
+        host_ = std::move(other.host_);
+        scheme_ = other.scheme_;
+        ipv6_host_ = other.ipv6_host_;
+        max_cookies_ = other.max_cookies_;
+        max_cookie_bytes_ = other.max_cookie_bytes_;
+        cookies_ = std::move(other.cookies_);
+        next_receipt_ = other.next_receipt_;
+        next_expiry_check_ = other.next_expiry_check_;
+        cookie_bytes_ = other.cookie_bytes_;
+        other.clear();
+    }
+    return *this;
+}
+
 http_cookie_jar& http_cookie_jar::operator=(const http_cookie_jar& other) {
     // Publish the origin, cookies and accounting together, even on allocation failure.
     if (this != &other) {
@@ -539,10 +559,11 @@ void http_cookie_jar::apply_response_cookies(std::string_view request_target, co
         std::size_t index = 0;
         for (auto it = rest; it != end; ++it, ++index) {
             const auto header = *it;
-            if (borrowed(header.value()) && is_set_cookie(header)) {
+            const bool selected = is_set_cookie(header);
+            if (selected && borrowed(header.value())) {
                 saved.push_back({index, {}, std::string(header.value())});
             } else if (borrowed(header.name())) {
-                saved.push_back({index, is_set_cookie(header) ? header.value() : std::string_view{}, {}});
+                saved.push_back({index, selected ? header.value() : std::string_view{}, {}});
             }
         }
     }

@@ -143,7 +143,6 @@ public:
 
     // --- outbound submission helpers (http2_submit.cpp) ------------------------
     using outbound_fields = http_binary_field_section<nghttp2_nv, NGHTTP2_NV_FLAG_NO_INDEX, NGHTTP2_NV_FLAG_NO_COPY_NAME>;
-    static constexpr std::uint64_t max_data_length = UINT64_MAX;
     [[nodiscard]] std::uint64_t outbound_field_limit() const noexcept;
     [[nodiscard]] tl::expected<http2_stream_state*, http_response_head_error> response_submission_stream(http_stream_id stream_id) noexcept;
     [[nodiscard]] tl::expected<void, http_response_head_error> submit_interim_fields(http2_stream_state& stream, std::span<const nghttp2_nv> fields);

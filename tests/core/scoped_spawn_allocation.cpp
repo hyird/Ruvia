@@ -40,9 +40,10 @@ namespace {
 thread_local std::size_t new_allocation_count{};
 thread_local bool fail_allocation{};
 thread_local ruvia::function_ref<void()> before_allocation;
+thread_local ruvia::function_ref<void()> before_deallocation;
 
-void run_before_allocation() {
-    if (const auto callback = std::exchange(before_allocation, nullptr)) {
+void run_once(ruvia::function_ref<void()>& hook) {
+    if (const auto callback = std::exchange(hook, nullptr)) {
         callback();
     }
 }
@@ -53,18 +54,30 @@ extern "C" void* __real__Znwm(std::size_t);
 extern "C" void* __wrap__Znwm(std::size_t bytes) {
     ++new_allocation_count;
     const bool fail = std::exchange(fail_allocation, false);
-    run_before_allocation();
+    run_once(before_allocation);
     if (fail) {
         throw std::bad_alloc();
     }
     return __real__Znwm(bytes);
 }
 
+extern "C" void __real__ZdlPv(void*) noexcept;
+extern "C" void __wrap__ZdlPv(void* ptr) noexcept {
+    run_once(before_deallocation);
+    __real__ZdlPv(ptr);
+}
+
+extern "C" void __real__ZdlPvm(void*, std::size_t) noexcept;
+extern "C" void __wrap__ZdlPvm(void* ptr, std::size_t bytes) noexcept {
+    run_once(before_deallocation);
+    __real__ZdlPvm(ptr, bytes);
+}
+
 extern "C" void* __real_aligned_alloc(std::size_t alignment, std::size_t bytes) noexcept;
 extern "C" void* __wrap_aligned_alloc(std::size_t alignment, std::size_t bytes) noexcept {
     // An armed failure still targets the next scalar operator new.
     if (!fail_allocation) {
-        run_before_allocation();
+        run_once(before_allocation);
     }
     return __real_aligned_alloc(alignment, bytes);
 }
@@ -767,6 +780,29 @@ TEST(Ruvia, timer_withdrawal_before_publication_preserves_peer_deadlines) {
             }
         }, native_rearm ? 2 : 1);
     }
+}
+
+TEST(Ruvia, timer_withdrawal_during_old_heap_release_prevents_publication) {
+    using namespace ruvia::test::scoped_spawn_allocation_tests;
+    ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {
+        ruvia::worker_timer_registration peer, timer;
+        const auto quiet = [](ruvia::worker_timer_status) noexcept {
+            ADD_FAILURE() << "quietly retired timer fired";
+        };
+        ASSERT_TRUE(peer.schedule(worker, pending_deadline, quiet));
+        // Same deadline: growing the heap retires its old buffer without
+        // replacing the native wait.
+        const auto withdraw = [&timer]() noexcept {
+            timer.cancel();
+        };
+        before_deallocation = withdraw;
+        const bool scheduled = timer.schedule(worker, pending_deadline, quiet);
+        before_deallocation = nullptr;
+        EXPECT_FALSE(scheduled);
+        EXPECT_FALSE(timer.registered());
+        EXPECT_TRUE(peer.registered());
+        EXPECT_TRUE(timer.schedule(worker, pending_deadline, quiet));
+    }, 1);
 }
 
 TEST(Ruvia, timer_shutdown_during_native_rearm_rejects_unpublished_callback) {

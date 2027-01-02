@@ -206,7 +206,8 @@ if(RUVIA_BUILD_CORE)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
         ruvia_add_test(ruvia_core_scoped_spawn_allocation_tests ruvia::core TIMEOUT 30 SOURCES
             core/scoped_spawn_allocation.cpp)
-        target_link_options(ruvia_core_scoped_spawn_allocation_tests PRIVATE "LINKER:--wrap=_Znwm,--wrap=aligned_alloc")
+        target_link_options(ruvia_core_scoped_spawn_allocation_tests PRIVATE
+            "LINKER:--wrap=_Znwm,--wrap=aligned_alloc,--wrap=_ZdlPv,--wrap=_ZdlPvm")
     endif()
 endif()
 

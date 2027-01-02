@@ -131,14 +131,45 @@ std::uint64_t redis_orm_count(const redis_value& reply) {
     return static_cast<std::uint64_t>(count);
 }
 
+namespace {
+
+struct search_map final {
+    std::uint64_t total_;
+    redis_value* results_;
+};
+
+[[nodiscard]] search_map read_search_map(redis_value& reply) {
+    std::optional<std::uint64_t> total;
+    redis_value* results = nullptr;
+    for (auto& entry : redis_types_access::map_entries(reply)) {
+        const auto key = redis_value_string(entry.key_);
+        if (key == "total_results") {
+            if (total) {
+                throw redis_error(backend_error_code::protocol_error, "duplicate RESP3 search count");
+            }
+            total = redis_orm_count(entry.value_);
+        } else if (key == "results") {
+            if (results != nullptr) {
+                throw redis_error(backend_error_code::protocol_error, "duplicate RESP3 search results");
+            }
+            results = &entry.value_;
+        }
+    }
+    if (!total) {
+        throw redis_error(backend_error_code::protocol_error, "missing RESP3 search count");
+    }
+    return {*total, results};
+}
+
+}  // namespace
+
 std::uint64_t redis_orm_count_result(redis_value&& reply) {
     if (reply.is_map()) {
-        for (const auto& entry : reply.map()) {
-            if (redis_value_string(entry.key_) == "total_results") {
-                return redis_orm_count(entry.value_);
-            }
+        const auto [total, results] = read_search_map(reply);
+        if (results != nullptr && !redis_value_array(*results).empty()) {
+            throw redis_error(backend_error_code::protocol_error, "unexpected documents in entity count reply");
         }
-        throw redis_error(backend_error_code::protocol_error, "invalid entity count map reply");
+        return total;
     }
     const auto values = redis_value_array(reply);
     if (values.size() != 1) {
@@ -153,33 +184,31 @@ bool redis_orm_exists_result(redis_value&& reply) {
 
 std::uint64_t walk_redis_search_reply(redis_value& reply, redis_search_document_visitor on_document) {
     if (reply.is_map()) {
-        std::optional<std::uint64_t> total;
-        redis_value* results_node = nullptr;
-        auto entries = std::move(reply).take_map();
-        for (auto& entry : entries) {
-            const auto key = redis_value_string(entry.key_);
-            if (key == "total_results") {
-                total = redis_orm_count(entry.value_);
-            } else if (key == "results") {
-                results_node = &entry.value_;
-            }
+        const auto [total, results] = read_search_map(reply);
+        if (results == nullptr) {
+            throw redis_error(backend_error_code::protocol_error, "missing RESP3 search results");
         }
-        if (!total.has_value() || results_node == nullptr) {
-            throw redis_error(backend_error_code::protocol_error, "invalid RESP3 entity search reply");
+        const auto doc_values = redis_value_array(*results);
+        if (total < doc_values.size()) {
+            throw redis_error(backend_error_code::protocol_error, "invalid entity search count");
         }
-        const auto doc_values = redis_value_array(*results_node);
         for (auto& doc_node : doc_values) {
             if (!doc_node.is_map()) {
                 throw redis_error(backend_error_code::protocol_error, "invalid RESP3 search document entry");
             }
             std::optional<std::string_view> doc_key;
             redis_value* extra_attrs = nullptr;
-            auto doc_entries = std::move(doc_node).take_map();
-            for (auto& kv : doc_entries) {
+            for (auto& kv : redis_types_access::map_entries(doc_node)) {
                 const auto attr_name = redis_value_string(kv.key_);
                 if (attr_name == "id") {
+                    if (doc_key) {
+                        throw redis_error(backend_error_code::protocol_error, "duplicate document key in RESP3 search reply");
+                    }
                     doc_key = redis_value_string(kv.value_);
                 } else if (attr_name == "extra_attributes") {
+                    if (extra_attrs != nullptr) {
+                        throw redis_error(backend_error_code::protocol_error, "duplicate document attributes in RESP3 search reply");
+                    }
                     extra_attrs = &kv.value_;
                 }
             }
@@ -191,7 +220,7 @@ std::uint64_t walk_redis_search_reply(redis_value& reply, redis_search_document_
             }
             on_document(*doc_key, extra_attrs, doc_values.size());
         }
-        return *total;
+        return total;
     }
     auto values = take_redis_value_array(std::move(reply));
     if (values.empty() || values.size() % 2 != 1) {

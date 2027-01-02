@@ -1769,7 +1769,9 @@ TEST(Ruvia, form_bracket_notation_parses_nested_structures_and_enforces_budgets)
     }
 
     // Flat repeated keys remain compatible when bracket_notation_ is enabled.
-    const auto flat_arr = ruvia::parse_form<bracket_form_model>("group_id=3&group_id=4", bracket_opts);
+    constexpr ruvia::form_parse_options two_items{.limits_ = {.max_array_elements_ = 2, .reject_unknown_fields_ = true}, .bracket_notation_ = true};
+    expect_format_error_without_issues(ruvia::parse_form<bracket_form_model>("group_id=bad&group_id=3&group_id=4", two_items));
+    const auto flat_arr = ruvia::parse_form<bracket_form_model>("group_id=3&group_id=4", two_items);
     ASSERT_TRUE(flat_arr.has_value());
     ASSERT_EQ(flat_arr->get<"group_id">().size(), 2U);
     EXPECT_EQ(flat_arr->get<"group_id">()[0], 3);

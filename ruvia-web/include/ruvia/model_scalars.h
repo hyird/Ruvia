@@ -180,10 +180,14 @@ template <typename target_type, std::floating_point input_type>
 #if defined(_MSC_VER) && !defined(__clang__)
         // Prevent MSVC from folding the narrowing cast for rejected constants (C4756).
         const volatile input_type checked_input = input;
-        return static_cast<target_type>(checked_input);
+        const auto narrowed = static_cast<target_type>(checked_input);
 #else
-        return static_cast<target_type>(input);
+        const auto narrowed = static_cast<target_type>(input);
 #endif
+        if (narrowed == 0 && input != 0) {
+            throw std::out_of_range("model floating value is out of range");
+        }
+        return narrowed;
     } else {
         return static_cast<target_type>(input);
     }

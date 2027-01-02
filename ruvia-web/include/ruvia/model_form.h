@@ -247,6 +247,13 @@ private:
     template <typename value_type, bool fold_case = false>
     [[nodiscard]] bool stage(form_bracket_node& node, std::span<const std::string_view> parts, std::string_view raw, const model_path& path) {
         if (parts.empty()) {
+            // Count repeated keys during staging, like explicit indices. A bad
+            // first value can stop binding before later occurrences are read.
+            if constexpr (form_scalar_sequence<value_type>) {
+                if (!budget_.consume_element()) {
+                    return false;
+                }
+            }
             return node.append(raw, budget_);
         }
         const auto key = parts.front();
@@ -332,7 +339,7 @@ private:
             }
             if constexpr (is_form_scalar_or_text<element>) {
                 for (const auto raw : *node.as_scalars()) {
-                    if (!budget_.consume_element() || !budget_.consume_bytes(model_collection_item_bytes<value_type>)) {
+                    if (!budget_.consume_bytes(model_collection_item_bytes<value_type>)) {
                         return std::nullopt;
                     }
                     auto parsed = parse_scalar<element, encoding>(raw, model_path(path, result.size()));

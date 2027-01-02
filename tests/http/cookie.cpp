@@ -525,6 +525,28 @@ TEST(RuviaHttpPublicApi, cookie_jar_nameless_values_and_explicit_default_paths) 
     EXPECT_EQ(borrowed_value(jar, now, ""), maximum);
 }
 
+TEST(RuviaHttpPublicApi, cookie_jar_moves_origin_quota_and_expiry_with_entries) {
+    const auto now = system_clock::time_point{};
+    http_cookie_jar source(http_scheme::https, "::1", {.max_cookies_ = 1, .max_cookie_bytes_ = 4});
+    ASSERT_TRUE(source.apply_set_cookie("/", "id=x; Secure; Max-Age=1", now));
+    http_cookie_jar intermediate(std::move(source));
+    EXPECT_TRUE(source.empty());
+    EXPECT_EQ(source.storage_bytes(), 0U);
+
+    http_cookie_jar destination(http_scheme::http, "old.example");
+    destination.set_cookie("previous", "value");
+    destination = std::move(intermediate);
+    EXPECT_TRUE(intermediate.empty());
+    EXPECT_EQ(intermediate.storage_bytes(), 0U);
+    auto& self = destination;
+    destination = std::move(self);
+    EXPECT_EQ(destination.storage_bytes(), 4U);
+    EXPECT_EQ(destination.format_cookie_header("https://[0:0:0:0:0:0:0:1]/", true, now), "id=x");
+    EXPECT_FALSE(destination.apply_set_cookie("/", "id=xx", now));
+    EXPECT_TRUE(destination.format_cookie_header("/", true, now + seconds{1}).empty());
+    EXPECT_EQ(destination.storage_bytes(), 0U);
+}
+
 TEST(RuviaHttpPublicApi, cookie_jar_absolute_targets_respect_fixed_scheme_and_host) {
     const auto now = system_clock::time_point{};
     http_cookie_jar jar(http_scheme::https, "shop.example.test");

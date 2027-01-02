@@ -10,6 +10,7 @@
 #include <exception>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -230,6 +231,8 @@ task<void> http_client_pool::prepare_tls(const operation_deadline& timeout, stop
     std::exception_ptr failure;
     try {
         prepared.emplace(co_await prepare_client_tls_config(worker_, config_.tls_, linked.options()));
+    } catch (const std::bad_alloc&) {
+        throw;
     } catch (...) {
         failure = std::current_exception();
     }

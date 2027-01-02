@@ -2976,6 +2976,7 @@ if (const auto cookie = ruvia::parse_set_cookie(value)) {
 | 构造函数 | 固定源站的方案与主机；IPv6 主机按地址值比较。匹配绝对目标和 Cookie 域时，URI 主机中的非保留字符与其百分号编码等价（[RFC 3986 §2.3](https://www.rfc-editor.org/rfc/rfc3986.html#section-2.3)），不解码 `Domain` 属性或路径。方案不是 `http` / `https`、主机非法、或 `options.max_cookies_ == 0` / `options.max_cookie_bytes_ == 0` 时抛出 `std::invalid_argument`。`http_origin_view` 重载取其 `scheme()` 与 `host()` |
 | `set_cookie(name, value)` | 追加或同名覆盖一个应用配置的 Cookie：固定路径 `"/"`、空域（host-only）、非 `Secure`、永不过期。校验条件为 `is_valid_http_header_name(name) && is_valid_cookie_value(value)`（不受 `parse_set_cookie` 单条 4096 字节上限约束），每条计入 `max_cookie_bytes_` 的精确存储字节数为 **`name.size() + value.size() + 1`**（含固定 `path_ = "/"`，覆盖已有同名配置项时先扣减旧条目的字节与计数）；名称/值非法，或仅配置 Cookie 自身即超出 `max_cookies_`（默认 256）/ `max_cookie_bytes_`（默认 32768）时抛出 `std::invalid_argument` 且容器保持原状（对比 `apply_set_cookie` 超限时返回 `false` 不修改容器）；若配置项与已有接收项合计超出配额，则优先淘汰最久未访问的接收 Cookie 直至满足预算。配置 Cookie 不会被接收的同名 Cookie 替换，且总会发送（与 `include_received` 无关） |
 | 复制赋值 | 同时替换源站、Cookie、过期时间和配额；分配失败时目标容器保持原状 |
+| 移动构造与移动赋值 | 源站、条目、配额和过期调度一起转移。移出后原容器为空，`storage_bytes()` 为零；重新赋值后再用于收发 Cookie。自移动赋值保持原状 |
 | `apply_set_cookie(target, value, now)` | 吸收一个 `Set-Cookie` 值。先淘汰已过期条目；再以 `parse_set_cookie()` 解析；以下情形拒绝并返回 `false`：解析失败、非 `https` 源站收到 `Secure`、`Domain` 与主机不域匹配、`SameSite=None` 或 `Partitioned` 缺少 `Secure`、名称前缀约束不满足、新增或替换后超出容量。返回 `true` 表示已存储、已替换或已按删除处理 |
 | `apply_response_cookies(target, headers, now)` | 对首部块中每个 `Set-Cookie` 行（大小写不敏感）执行与 `apply_set_cookie` 相同的处理，被拒绝的行静默忽略；即使没有 `Set-Cookie` 也清除已过期的 Cookie |
 | `format_cookie_header(target, include_received, now)` | 生成出站 `Cookie` 字段值（以 `"; "` 连接，无名项仅写值）；没有匹配时返回空字符串 |
@@ -4689,6 +4690,8 @@ nghttp3 在帧层识别的格式错误（伪首部缺失或非法、连接专属
 请求提交（客户端）：
 
 普通请求的 `:path` 与 [HTTP/2](#api-http2-connection-h) 规则一致：即使方案允许空路径，也须发送 `:path` 字段，且不能用相对路径。`ws` / `wss` 与 HTTP(S) 一样要求非空主机；WebSocket Extended CONNECT 则只使用 `http` / `https`。
+
+提交请求头或响应头时，若声明的正文加上 HEADERS、QPACK 前缀和输出预算所需的 DATA 分帧开销下界已超过 [QUIC 单流上限](https://www.rfc-editor.org/rfc/rfc9000.html#section-19.8) `2^62−1`，则在提交前拒绝。通过检查不保证后续任意分帧都能容纳。HEAD 响应的 `Content-Length` 描述对应 GET 的长度，不占用正文额度。
 
 | 成员 | 说明 |
 | --- | --- |

@@ -288,9 +288,13 @@ TEST(Ruvia, model_numeric_boundaries_syntax_overflow_and_nonfinite_emission) {
     };
     reject_flt.template operator()<"single">((std::numeric_limits<double>::max)());
     reject_flt.template operator()<"single">(-(std::numeric_limits<double>::max)());
+    reject_flt.template operator()<"single">((std::numeric_limits<double>::min)());
+    reject_flt.template operator()<"single">(-(std::numeric_limits<double>::min)());
     if constexpr ((std::numeric_limits<long double>::max)() > (std::numeric_limits<double>::max)()) {
         reject_flt.template operator()<"real">((std::numeric_limits<long double>::max)());
     }
+    flt.set<"single">(static_cast<double>(std::numeric_limits<float>::denorm_min()));
+    EXPECT_EQ(flt.get<"single">(), std::numeric_limits<float>::denorm_min());
 
     // JSON/form numeric parsing, RFC8259 strictness, nonfinite serialization, wrapped scalars.
     const auto json = ruvia::parse_json<narrow_values>(R"({"i8":-128,"u8":255,"i16":-32768,"u16":65535,"real":1.5})").value();

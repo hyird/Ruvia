@@ -152,6 +152,24 @@ tl::expected<void, http_response_head_error> http3_connection::impl::submit_resp
     return response_head_result(nghttp3_conn_submit_response(connection_.get(), stream.id_, fields.data(), fields.size(), http_stream_ends(end_stream) ? nullptr : &reader));
 }
 
+bool http3_connection::impl::data_length_fits(std::optional<std::uint64_t> length, std::size_t field_count) const noexcept {
+    // RFC 9000 §19.8 limits the whole stream. Even a fully indexed section
+    // needs a HEADERS type and length, two QPACK prefix bytes and a byte
+    // per field (RFC 9114 §7.1, RFC 9204 §4.5).
+    const auto available = quic_varint_max - 4 - field_count;
+    if (!length || *length <= available / 3) {
+        return true;  // Even one DATA frame per byte fits this lower bound.
+    }
+    // A frame cannot span acknowledgements: its payload must already be
+    // queued when nghttp3 writes its length. Each frame costs at least two
+    // bytes; even a single frame at this scale needs a 1 + 8 byte header.
+    if (*length > available - 9) {
+        return false;
+    }
+    const auto frames = 1 + (*length - 1) / local_settings_.max_stream_output_bytes_;
+    return frames <= (available - *length) / 2;
+}
+
 std::uint64_t http3_connection::impl::outbound_field_limit() const noexcept {
     const auto peer_limit = peer_settings_ ? peer_settings_->max_field_section_size_ : (remembered_settings_ ? remembered_settings_->max_field_section_size_ : (std::numeric_limits<std::uint64_t>::max)());
     return (std::min<std::uint64_t>)(max_http_header_bytes, peer_limit);
@@ -292,15 +310,15 @@ http_submit_status http3_connection::impl::submit_request_head(http_stream_id st
     if (const auto status = plan.prepare(outbound_field_limit(), local_settings_.request_target_policy_, extended_connect); status != http_submit_status::accepted) {
         return status;
     }
-    if (plan.declared_length_ > max_data_length) {
-        return http_submit_status::invalid_message;
-    }
     const auto slot = request_ids_.prepare(*native_id);
     if (!slot) {
         return http_submit_status::invalid_state;
     }
     outbound_fields fields;
     fields.prepare_request(plan);
+    if (!data_length_fits(plan.declared_length_, fields.nv().size())) {
+        return http_submit_status::invalid_message;
+    }
     const auto [stream, inserted] = streams_.try_emplace(*native_id, *native_id);
     if (!inserted) {
         return http_submit_status::invalid_state;

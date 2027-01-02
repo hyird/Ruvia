@@ -10,6 +10,7 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -38,9 +39,8 @@
 namespace ruvia::detail {
 
 // The credentials every copy of one storage shares, on every worker. Idle
-// until a caller starts the one parse in flight; a parse that runs settles the
-// material for good, with credentials or with the configuration's failure,
-// while a flight that ends without running leaves it idle for the next caller.
+// until a caller starts the one parse in flight. Cache credentials or a
+// configuration failure, but not admission or allocation failures.
 struct client_tls_material final {
     ~client_tls_material() {
         erase_secrets();
@@ -74,7 +74,7 @@ struct client_tls_material final {
 
     // The one credential parse, on the pool thread of the flight's callable:
     // the flight alone reads secrets and writes credentials until settled_ is published.
-    void parse(const client_tls_config_storage& config) noexcept {
+    void parse(const client_tls_config_storage& config) {
         try {
             std::optional<tls_trust_store> trust;
             if (config.verifies_peer()) {
@@ -90,6 +90,9 @@ struct client_tls_material final {
             }
             trust_store_ = std::move(trust);
             certificate_ = std::move(certificate);
+        } catch (const std::bad_alloc&) {
+            // Keep the inputs intact for another flight.
+            throw;
         } catch (...) {
             failure_ = std::current_exception();
         }
@@ -133,9 +136,8 @@ namespace {
 using detail::client_tls_material;
 
 // The one hold on a started flight, owned by its blocking callable so the
-// flight ends exactly once wherever that callable retires: its parse settles
-// the material; a callable dropped without running (a full queue, a stopped
-// pool, a worker without one) leaves it idle. Either end wakes the followers.
+// flight ends exactly once. A completed parse settles the material; rejection
+// or allocation failure leaves it idle. Either end wakes the followers.
 class client_tls_flight_lead final {
 public:
     explicit client_tls_flight_lead(std::shared_ptr<client_tls_material> material) noexcept :
@@ -150,10 +152,9 @@ public:
         }
     }
 
-    void parse(const client_tls_config_storage& config) noexcept {
-        const auto material = std::move(material_);
-        material->parse(config);
-        material->end_flight(true);
+    void parse(const client_tls_config_storage& config) {
+        material_->parse(config);
+        std::exchange(material_, nullptr)->end_flight(true);
     }
 
 private:
@@ -418,12 +419,14 @@ task<client_tls_config_storage> prepare_client_tls_config(worker_ref worker, cli
         // OpenSSL parsing never stalls the Worker event loop. Do not cancel
         // the blocking wait: OpenSSL cannot interrupt a file read, and
         // retiring the owner must join that read before reporting completion.
-        // The read settles the material for every follower even if this caller
-        // stopped meanwhile.
+        // Publish a completed parse even if this caller stopped meanwhile.
         auto result = co_await run_blocking_joined(std::move(worker), [config = std::move(config), lead = client_tls_flight_lead(material)]() mutable {
             lead.parse(config);
             return std::move(config);
         });
+        if (result.failed()) {
+            std::rethrow_exception(result.error());
+        }
         check();
         config = std::move(result).take_value();
     }

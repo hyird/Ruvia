@@ -7,6 +7,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -150,6 +151,8 @@ task<void> http_client_registry::prepare_origin(preparation_owner_type input, op
         std::exception_ptr failure;
         try {
             input->config_.tls_ = co_await prepare_client_tls_config(worker_, std::move(input->config_.tls_), {.timeout_ = timeout.timeout(), .stop_token_ = stop});
+        } catch (const std::bad_alloc&) {
+            throw;
         } catch (...) {
             failure = std::current_exception();
         }

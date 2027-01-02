@@ -314,12 +314,15 @@ bool worker_timer_queue::schedule(worker_dispatcher& dispatcher, worker_timer_re
     // unpublished until the move completes so stop() cannot retire it while
     // its callback is still being constructed.
     slot.completion_ = std::move(completion);
-    if (guard.withdrawn() || admission_stopped(kind)) {
-        return false;
-    }
-    // Allocation can cancel a peer or retire this registration. Grow separate
-    // storage so a reentrant removal never mutates a vector being reallocated.
-    while (heap_.size() == heap_.capacity()) {
+    // Both allocating the new heap and releasing the old storage can reenter
+    // cancellation or shutdown. Recheck after each growth before publication.
+    for (;;) {
+        if (guard.withdrawn() || admission_stopped(kind)) {
+            return false;
+        }
+        if (heap_.size() < heap_.capacity()) {
+            break;
+        }
         if (heap_.size() == heap_.max_size()) {
             throw std::length_error("worker timer capacity exhausted");
         }
