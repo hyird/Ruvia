@@ -41,6 +41,9 @@ namespace ruvia::detail {
 
 class worker_loop_gate;
 
+// A single publisher can owe resumptions to several different workers.
+using pending_wakes = function_ref<bool(const worker_dispatcher&) noexcept>;
+
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable : 4324)

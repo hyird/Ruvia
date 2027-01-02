@@ -90,8 +90,6 @@ public:
         bool joining_{false};
         bool joined_{false};
         async_join_awaiter* async_waiters_{nullptr};
-        bool async_running_{false};
-        std::exception_ptr async_failure_;
     };
 
     // Membership and in-flight notification count are guarded by `mutex_`.
@@ -357,6 +355,10 @@ public:
         // drops the worker identity. Register first so this dependency retires
         // last, without extending worker affinity past detachment.
         thread_local const detail::join_dependency native_join(*owner.dispatcher_);
+        // Shutdown hooks and TLS destructors must not join a caller whose
+        // root is waiting for this native thread to exit.
+        thread_local const auto callers = detail::pending_wakes::from_member<&impl_type::has_async_caller>(owner);
+        thread_local const detail::join_dependency pending(callers);
         // The borrowed pool outlives the runtime. Keep its join exclusion
         // through shutdown and TLS teardown without restoring worker affinity.
         if (const auto* pool = owner.dispatcher_->blocking_pool()) {
@@ -400,52 +402,31 @@ public:
         }
 
         [[nodiscard]] bool await_suspend(std::coroutine_handle<> continuation) {
-            // Pin impl_type across mutex unlock and unlocked thread launch so
-            // a fast joiner cannot destroy owner_->mutex_ while unlock() runs.
+            // Publish even the first caller before launching: the joiner can
+            // immediately run synchronous stop observers on its own stack.
             const auto owner = owner_;
-            std::unique_lock lock(owner->mutex_);
-            bool launched = false;
-            for (;;) {
+            {
+                const std::lock_guard lock(owner->mutex_);
                 if (owner->async_join_settled_locked()) {
                     return false;
                 }
-                if (owner->join_.async_running_) {
-                    suspended_ = true;
-                    continuation_ = continuation;
-                    next_ = std::exchange(owner->join_.async_waiters_, this);
+                suspended_ = true;
+                continuation_ = continuation;
+                next_ = std::exchange(owner->join_.async_waiters_, this);
+                if (next_) {
                     return true;
                 }
-                if (launched) {
-                    if (auto failure = owner->join_.async_failure_) {
-                        lock.unlock();
-                        std::rethrow_exception(std::move(failure));
-                    }
-                }
-                // Claim launch ownership before releasing mutex_ so concurrent
-                // callers queue on the single joiner thread rather than spawning
-                // duplicates, and never hold mutex_ across thread creation.
-                owner->join_.async_running_ = true;
-                auto previous_failure = std::exchange(owner->join_.async_failure_, nullptr);
-                lock.unlock();
-                previous_failure = nullptr;
-
-                try {
-                    detail::runtime_thread([pinned = owner]() mutable noexcept {
-                        join_on_thread(std::move(pinned));
-                    }).detach();
-                } catch (...) {
-                    const auto failure = std::current_exception();
-                    lock.lock();
-                    auto* const orphaned = std::exchange(owner->join_.async_waiters_, nullptr);
-                    owner->join_.async_running_ = false;
-                    lock.unlock();
-                    resume_async_join_waiters(orphaned, failure);
-                    throw;
-                }
-
-                launched = true;
-                lock.lock();
             }
+            // The first waiter owns launch. After publication only touch
+            // pinned state, even if the joiner finishes before detach().
+            try {
+                detail::runtime_thread([pinned = owner]() mutable noexcept {
+                    join_on_thread(std::move(pinned));
+                }).detach();
+            } catch (...) {
+                complete_async_join(owner, std::current_exception());
+            }
+            return true;
         }
 
         void await_resume() {
@@ -456,14 +437,41 @@ public:
         }
     };
 
-    static void resume_async_join_waiters(async_join_awaiter* waiters, const std::exception_ptr& failure) noexcept {
-        while (waiters != nullptr) {
+    [[nodiscard]] static bool contains_caller(const async_join_awaiter* waiters, const detail::worker_dispatcher& worker) noexcept {
+        for (auto* waiter = waiters; waiter; waiter = waiter->next_) {
+            if (detail::worker_dispatcher::of(waiter->caller_) == &worker) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool has_async_caller(const detail::worker_dispatcher& worker) const noexcept {
+        const std::lock_guard lock(mutex_);
+        return contains_caller(join_.async_waiters_, worker);
+    }
+
+    static void complete_async_join(std::shared_ptr<impl_type> owner, const std::exception_ptr& failure) noexcept {
+        async_join_awaiter* waiters;
+        {
+            const std::lock_guard lock(owner->mutex_);
+            waiters = std::exchange(owner->join_.async_waiters_, nullptr);
+        }
+        // After detaching, an allocation during publication can still
+        // reenter join() on a later caller. Only this thread owns the tail.
+        const auto contains = [&waiters](const detail::worker_dispatcher& worker) noexcept {
+            return contains_caller(waiters, worker);
+        };
+        const detail::pending_wakes callers(contains);
+        const detail::join_dependency pending(callers);
+        owner.reset();
+        while (waiters) {
             auto* const waiter = waiters;
-            waiters = waiter->next_;
             waiter->failure_ = failure;
+            waiter->owner_.reset();
             const auto caller = std::move(waiter->caller_);
             const auto continuation = waiter->continuation_;
-            waiter->owner_.reset();
+            waiters = waiter->next_;
             caller.defer_resume(continuation);
         }
     }
@@ -475,17 +483,7 @@ public:
         } catch (...) {
             failure = std::current_exception();
         }
-        async_join_awaiter* waiters = nullptr;
-        {
-            const std::lock_guard lock(owner->mutex_);
-            waiters = std::exchange(owner->join_.async_waiters_, nullptr);
-            owner->join_.async_running_ = false;
-            owner->join_.async_failure_ = failure;
-        }
-        // Release the joiner's ownership before publishing any continuation,
-        // which may immediately destroy its frame and the runtime.
-        owner.reset();
-        resume_async_join_waiters(waiters, failure);
+        complete_async_join(std::move(owner), failure);
     }
 
     [[nodiscard]] static task<void> async_join(std::weak_ptr<impl_type> target, worker_ref caller) {
@@ -519,6 +517,8 @@ public:
 
     void join() {
         check_join_dependencies();
+        const auto callers = detail::pending_wakes::from_member<&impl_type::has_async_caller>(*this);
+        const detail::join_dependency pending(callers);
         request_stop();
         detail::runtime_thread joining_thread;
         bool drain_unstarted = false;

@@ -732,6 +732,26 @@ TEST(RuviaDeathTest, rebound_stop_callback_can_request_stop_during_state_retirem
     ASSERT_EXIT(verify(), ::testing::ExitedWithCode(EXIT_SUCCESS), "");
 }
 
+TEST(Ruvia, async_join_launch_failure_releases_waiters_for_retry) {
+    ruvia::worker_runtime target;
+    ruvia::test::run_on_io_loop([&target](const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        auto joining = target.async_join(worker);
+        bool failed = false;
+        fail_allocation = true;
+        try {
+            co_await std::move(joining);
+        } catch (const std::bad_alloc&) {
+            failed = true;
+        }
+        fail_allocation = false;
+        EXPECT_TRUE(failed);
+        EXPECT_TRUE(worker.is_current() && target.worker().accepting());
+        co_await target.async_join(worker);
+        EXPECT_TRUE(worker.is_current());
+        EXPECT_EQ(target.state(), ruvia::worker_runtime_state::stopped);
+    });
+}
+
 TEST(RuviaDeathTest, foreign_wakeup_rejects_worker_join_during_publication) {
     const auto verify = [] {
         ruvia::test::arm_death_watchdog();

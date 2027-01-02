@@ -7,7 +7,6 @@
 #include <utility>
 #include <variant>
 
-#include "ruvia/function_ref.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/wait_result.h"
 #include "ruvia/worker_completion_node.h"
@@ -26,16 +25,6 @@ void bounded_wait_node::wake() noexcept {
     // The receiving worker may destroy the node as soon as it is enqueued.
     const auto worker = bounds_.worker();
     worker.enqueue_completion_or_terminate(*this);
-}
-
-namespace {
-using pending_wakes = function_ref<bool(const worker_dispatcher&) noexcept>;
-}  // namespace
-
-bool worker_dispatcher::join_depends_on_current_thread() const noexcept {
-    return join_dependency<worker_dispatcher>::contains(*this) || join_dependency<pending_wakes>::any([this](pending_wakes pending) noexcept {
-        return pending(*this);
-    });
 }
 
 bounded_wait_node::wake_batch::~wake_batch() {

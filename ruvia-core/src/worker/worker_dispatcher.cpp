@@ -22,6 +22,12 @@
 
 namespace ruvia::detail {
 
+bool worker_dispatcher::join_depends_on_current_thread() const noexcept {
+    return join_dependency<worker_dispatcher>::contains(*this) || join_dependency<pending_wakes>::any([this](pending_wakes pending) noexcept {
+        return pending(*this);
+    });
+}
+
 bool worker_dispatcher::track_defer_for_wakeup_locked() noexcept {
     const bool track_defer = !running_on_worker();
     if (track_defer) {

@@ -1337,6 +1337,27 @@ TEST(RuviaDeathTest, worker_runtime_pool_and_group_reject_reentrant_join_without
             EXPECT_TRUE(notified);
             EXPECT_EQ(group.join(), nullptr);
         }
+        // Both the synchronous stop observer and the native shutdown hook
+        // must return before the caller's async_join root can retire.
+        {
+            ruvia::worker_runtime caller, target;
+            ruvia::worker_group group;
+            group.add(caller);
+            group.launch();
+            int calls = 0;
+            const auto check = [&caller, &group, &calls]() noexcept {
+                EXPECT_THROW(caller.join(), std::logic_error);
+                EXPECT_THROW((void)group.join(), std::logic_error);
+                ++calls;
+            };
+            target.configure({.shutdown_ = check});
+            const auto observer = ruvia::make_worker_wait_state<callback_stop_observer>(target.worker(), check);
+            auto result = caller.worker().submit(target.async_join(caller.worker())).take_value();
+            std::move(result).take_value();
+            EXPECT_EQ(calls, 2);
+            EXPECT_TRUE(caller.worker().accepting());
+            EXPECT_EQ(group.join(), nullptr);
+        }
         // 2. Concurrent shutdown notification rejects join() on member.
         {
             ruvia::worker_runtime first, second;
