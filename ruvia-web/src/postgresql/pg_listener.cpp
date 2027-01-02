@@ -306,7 +306,11 @@ public:
             if (self->receive_ended() || error.code() == backend_error_code::closing) {
                 co_return std::nullopt;
             }
-            if (error.code() != backend_error_code::cancelled && error.code() != backend_error_code::timeout) {
+            if (error.code() == backend_error_code::timeout) {
+                // Socket cancellation only wakes the wait. Its deadline may
+                // have elapsed before the worker resumed this receiver.
+                check_bounds({}, options.stop_token_);
+            } else if (error.code() != backend_error_code::cancelled) {
                 self->disconnect();
             }
             throw;

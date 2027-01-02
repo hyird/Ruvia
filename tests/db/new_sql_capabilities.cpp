@@ -508,11 +508,15 @@ TEST(NewSqlCapabilities, PgListenerReceiveCancellationAndConfiguredReadDeadline)
         pg_listener listener(loop, config);
         co_await listener.connect();
         task_group group(worker);
-        const auto wait = [&listener, &group]() -> task<void> {
-            (void)co_await listener.receive({.stop_token_ = group.token()});
+        constexpr auto timeout = std::chrono::milliseconds(50);
+        const auto wait = [&listener, &group, timeout]() -> task<void> {
+            (void)co_await listener.receive({.timeout_ = timeout, .stop_token_ = group.token()});
         };
         group.spawn(wait());
         group.request_stop();
+        // Keep the cancelled socket completion queued until the operation
+        // deadline also expires. Cancellation must still win on resume.
+        std::this_thread::sleep_for(timeout);
         try {
             co_await group.join();
             ADD_FAILURE() << "receive ignored cancellation";
