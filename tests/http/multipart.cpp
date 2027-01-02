@@ -478,6 +478,11 @@ TEST(Ruvia, multipart_subtype_parameters_are_checked_after_decoding) {
     const auto wire = [](std::string_view type) {
         return "--outer\r\nContent-Disposition: form-data; name=file\r\nContent-Type: " + std::string(type) + "\r\n\r\ndata\r\n--outer--\r\n";
     };
+    constexpr std::string_view markdown = "text/markdown; charset*1=8; charset*0*=us-ascii''UTF%2D";
+    expect_both_parsers(wire(markdown), options, std::array{expected_part{"file", "data", std::nullopt, markdown}});
+    for (const auto type : {"text/markdown", R"(text/markdown; charset="")", "text/markdown; charset*1=utf-8"}) {
+        expect_both_fail(wire(type), options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
+    }
     constexpr std::string_view escaped = R"(multipart/signed; boundary=b; protocol="application\/example"; micalg="a\, b")";
     EXPECT_TRUE(is_valid_http_content_type_field_value(escaped));
     EXPECT_FALSE(is_valid_http_content_type_field_value(R"(multipart/signed; boundary=b; protocol="a/b"; micalg="a\,\,b")"));

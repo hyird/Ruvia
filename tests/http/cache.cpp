@@ -683,7 +683,12 @@ TEST(RuviaHttpPublicApi, vary_accept_folds_registered_parameters_only_for_their_
     EXPECT_TRUE(ruvia::http_vary_requests_match(vary, split, joined));
     EXPECT_EQ(ruvia::format_http_vary_cache_key(vary, split), ruvia::format_http_vary_cache_key(vary, joined));
 
-    for (const auto prefix : {"text/calendar;method=request, text/*;method=", "application/*;type=", "multipart/related;boundary=", "multipart/mixed;type=", "message/external-body;name="}) {
+    const std::array markdown{http_header_view{"Accept", R"(Text/Markdown;Variant="CommonMark")"}};
+    const std::array normalized{http_header_view{"Accept", "text/markdown;variant=commonmark"}};
+    EXPECT_TRUE(ruvia::http_vary_requests_match(vary, markdown, normalized));
+    EXPECT_EQ(ruvia::format_http_vary_cache_key(vary, markdown), ruvia::format_http_vary_cache_key(vary, normalized));
+
+    for (const auto prefix : {"text/calendar;method=request, text/*;method=", "text/*;variant=", "application/*;type=", "multipart/related;boundary=", "multipart/mixed;type=", "message/external-body;name="}) {
         const auto upper = std::string(prefix) + "Blue";
         const auto lower = std::string(prefix) + "blue";
         const std::array first{http_header_view{"Accept", upper}};

@@ -12,6 +12,7 @@
 #include <string_view>
 #include <vector>
 
+#include "fields/http_capsule_fields.h"
 #include "fields/http_field_kind.h"
 #include "fields/http_field_text.h"
 #include "fields/http_field_validation.h"
@@ -291,7 +292,16 @@ const http_field_classification& validate_websocket_response_header(const http_h
     return *field;
 }
 
+// RFC 9297 §3.4: a single true Item announces Capsule framing, not
+// WebSocket frames. Repeated indications do not form a Boolean Item.
+[[nodiscard]] static bool requests_capsule_framing(const http_request& request) noexcept {
+    return http_request_access::has_known_header(request, http_field_kind::capsule_protocol) && indicates_capsules(request.headers());
+}
+
 websocket_handshake_validation_result validate_extended_connect_websocket_headers(const http_request& request, websocket_handshake_validation_options options) noexcept {
+    if (requests_capsule_framing(request)) {
+        return tl::unexpected(websocket_handshake_error::invalid_request);
+    }
     websocket_request_header_validator validator(http_field_list_role::recipient);
     const auto headers = request.headers();
     for (std::size_t index = 0; index < headers.size(); ++index) {
@@ -372,7 +382,7 @@ websocket_handshake_validation_result validate_http1_websocket_handshake(const h
         // Content-Length: 0 carries no content, while a positive length or
         // chunked coding still has bytes that must be consumed before the
         // connection can change protocols.
-        body_plan.framing().requires_consumption()) {
+        body_plan.framing().requires_consumption() || detail::requests_capsule_framing(request)) {
         return tl::unexpected(websocket_handshake_error::invalid_request);
     }
 

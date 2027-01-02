@@ -40,6 +40,9 @@ bool http_media_type_parts::folds_parameter(std::string_view name) const noexcep
     if (equals("text", "plain")) {
         return http_ascii_equals_ignore_case(name, "format") || http_ascii_equals_ignore_case(name, "delsp");
     }
+    if (equals("text", "markdown")) {
+        return http_ascii_equals_ignore_case(name, "variant");
+    }
     if (equals("text", "calendar")) {
         return http_ascii_equals_ignore_case(name, "method") || http_ascii_equals_ignore_case(name, "component");
     }
@@ -1021,16 +1024,23 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
     if (!parameters.parse(suffix, parts, role)) {
         return false;
     }
-    if (use != http_media_type_use::content_type || !http_ascii_equals_ignore_case(parts.type_, "message")) {
+    if (use != http_media_type_use::content_type) {
+        return true;
+    }
+    const auto nonempty = [](std::string_view value) noexcept {
+        return !value.empty() && value != "\"\"";
+    };
+    // RFC 7763 §2: Markdown has no default charset.
+    if (parts.equals("text", "markdown")) {
+        return nonempty(parameters.value_for("charset"));
+    }
+    if (!http_ascii_equals_ignore_case(parts.type_, "message")) {
         return true;
     }
     const bool partial = http_ascii_equals_ignore_case(parts.subtype_, "partial");
     if (!partial && !http_ascii_equals_ignore_case(parts.subtype_, "external-body")) {
         return true;
     }
-    const auto nonempty = [](std::string_view value) noexcept {
-        return !value.empty() && value != "\"\"";
-    };
     if (partial) {
         return nonempty(parameters.value_for("id")) && valid_http_fragment_numbers(parameters.value_for("number"), parameters.value_for("total"));
     }

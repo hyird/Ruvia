@@ -2583,7 +2583,7 @@ RFC 9111 / RFC 9213 缓存相关字段的解析与改写原语：`Cache-Control`
 
 `Vary: Accept` 比较和生成缓存键时，只有明确写出 `text/plain` 的成员才对 `format`、`delsp` 的值忽略 ASCII 大小写（[RFC 3676 §4](https://www.rfc-editor.org/rfc/rfc3676.html#section-4)）。例如 `text/plain;format="Flowed"` 与 `text/plain;format=flowed` 等价，通配范围和其他媒体类型保留这两个参数值的大小写。
 
-`Vary: Accept` 也按明确指定的媒体类型忽略以下参数值的 ASCII 大小写：`text/calendar` 的 `method`、`component`，`application/atom+xml` 的 `type`，`message/external-body` 的 `access-type`、`permission`、`mode`，以及 `multipart/related` 的 `type`、`multipart/signed` 和 `multipart/encrypted` 的 `protocol`、`multipart/report` 的 `report-type`。`boundary` 仍区分大小写。升级后，包含这些参数的旧缓存键可能无法命中。
+`Vary: Accept` 也按明确指定的媒体类型忽略以下参数值的 ASCII 大小写：`text/calendar` 的 `method`、`component`，`text/markdown` 的 `variant`，`application/atom+xml` 的 `type`，`message/external-body` 的 `access-type`、`permission`、`mode`，以及 `multipart/related` 的 `type`、`multipart/signed` 和 `multipart/encrypted` 的 `protocol`、`multipart/report` 的 `report-type`。`boundary` 仍区分大小写。升级后，包含这些参数的旧缓存键可能无法命中。
 
 `Vary: Accept` 忽略引号外的空参数槽。单个 `q=1` 后还有媒体参数时，若能完整解析该成员且未超出参数上限，也省略默认权重。带引号的参数值跨越同名字段行时，连接行的 `, ` 属于参数值，仍须检查闭引号后的参数。例如 `text/plain;q=1;;profile=Blue` 与 `text/plain;profile=Blue` 共用缓存键；`text/plain;q=0.5;;profile=Blue` 则保留权重和 `profile` 约束（[RFC 9110 §5.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.2)、[§12.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1)）。
 
@@ -3082,6 +3082,7 @@ Fail-Closed 默认语义：
 
 - `http_media_type_only(value)`：返回第一个 `;` 之前、去除 OWS 的媒体类型部分（不做小写化）。视图借用输入；参数为 `borrowed_text`，因此拥有型字符串临时量无法传入。
 - `is_valid_http_content_type_field_value(value)`：校验单个 `Content-Type` 值（RFC 9110 §8.3）：`type/subtype` 均为 token（不允许通配）；允许空分号参数槽；非空参数必须是 `name=value`，`=` 两侧无空白，值为 token 或 quoted-string，最多 64 个。参数名不得重复，`text/calendar` 的 `component` 和 `optinfo` 除外（RFC 5545 §8.1）。
+- `text/markdown` 没有默认字符集。生成 `Content-Type` 或解析 multipart 分段时须提供非空 `charset`，例如 `text/markdown; charset=utf-8`。`Accept` 和 `Accept-Patch` 可省略它；协商时 `variant` 忽略 ASCII 大小写（[RFC 7763 §2](https://www.rfc-editor.org/rfc/rfc7763.html#section-2)）。
 - `message/partial` 的 `Content-Type` 须有非空 `id` 和从 1 开始的十进制 `number`。若提供 `total`，不得小于 `number`；发送最后一片时须由调用方提供 `total`。`message/external-body` 须有非空 `access-type`。`Accept` 和 `Accept-Patch` 可省略这些参数（[RFC 2046 §§5.2.2–5.2.3](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.2.2)）。
 - 所有 `multipart` 子类型的 `Content-Type` 必须带一个合法的 `boundary`。去引号并解转义后长度为 1–70 字节，字符集按 [RFC 2046 §5.1.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.1.1)，不能以空格结尾。响应头写入时即检查，不限于 `206`；`Accept` 中的媒体范围不受此要求约束（[RFC 9110 §8.3.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.3.3)）。
 - 生成 `multipart/signed` 和 `multipart/encrypted` 的 `Content-Type` 时还须提供 `protocol="类型/子类型"`；前者另须 `micalg`，多个算法写成带引号的逗号列表。`Accept` 不要求列出这些参数；匹配这两种媒体类型时，`protocol` 忽略 ASCII 大小写，`boundary` 仍区分大小写（[RFC 1847 §2](https://www.rfc-editor.org/rfc/rfc1847.html#section-2)）。
@@ -5326,7 +5327,7 @@ Close 状态码的高字节若已排除全部合法取值，立即返回 `protoc
 
 ### 13.7 [`"ruvia/websocket_handshake_common.h"`](../ruvia-http/include/ruvia/websocket_handshake_common.h)
 
-WebSocket 使用自己的帧格式。类型化客户端和服务端握手，以及通过 `submit_request_head` 构造的 HTTP/2、HTTP/3 WebSocket 扩展 CONNECT 请求，均拒绝在本地生成 `Capsule-Protocol: ?1`，包括附带参数的真值；`?0` 不表示启用 Capsule，仍可使用。转发请求可保留对端的指示，接收端不因此切换帧格式。
+WebSocket 使用自己的帧格式。类型化客户端和服务端握手均拒绝生成或接受 `Capsule-Protocol: ?1`，包括附带参数的真值；通过 `submit_request_head` 在本地构造 HTTP/2、HTTP/3 WebSocket 扩展 CONNECT 请求时也不能声明该真值。`?0` 不表示启用 Capsule，仍可使用。接收端将重复行或非布尔值视为未声明（[RFC 9297 §3.4](https://www.rfc-editor.org/rfc/rfc9297.html#section-3.4)）。通用 HTTP 转发仍可保留对端的指示。
 <a id="api-websocket-handshake-common-h"></a>
 
 HTTP/1.1 Upgrade 与 RFC 8441 / RFC 9220 Extended CONNECT 共用的 WebSocket 服务端握手选项、错误枚举、错误映射/首部辅助与 Extended CONNECT 协商结果。`http_response` 仅前置声明。[`"ruvia/websocket_handshake.h"`](#api-websocket-handshake-h)、[`"ruvia/http2_connection.h"`](#api-http2-connection-h) 与 [`"ruvia/http3_connection.h"`](#api-http3-connection-h) 均公开包含本头。

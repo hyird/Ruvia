@@ -360,26 +360,27 @@ struct fragment_number final {
     return external_body_requirements{};
 }
 
-[[nodiscard]] bool valid_message_parameters(std::string_view input, bool partial) noexcept {
-    const auto collect = [input](std::initializer_list<std::pair<std::string_view, message_parameter&>> fields) noexcept {
-        return http_visit_mime_parameters(input, [fields](const mime_parameter& parameter) noexcept {
-            for (const auto& [field, value] : fields) {
-                if (http_ascii_equals_ignore_case(parameter.attribute_, field)) {
-                    return value.consume(parameter);
-                }
+[[nodiscard]] bool collect_mime_parameters(std::string_view input, std::initializer_list<std::pair<std::string_view, message_parameter&>> fields) noexcept {
+    return http_visit_mime_parameters(input, [fields](const mime_parameter& parameter) noexcept {
+        for (const auto& [field, value] : fields) {
+            if (http_ascii_equals_ignore_case(parameter.attribute_, field)) {
+                return value.consume(parameter);
             }
-            return true;
-        });
-    };
+        }
+        return true;
+    });
+}
+
+[[nodiscard]] bool valid_message_parameters(std::string_view input, bool partial) noexcept {
     if (partial) {
         message_parameter id, number, total;
-        return collect({{"id", id}, {"number", number}, {"total", total}}) && id.complete() && !number.has_gap() && !total.has_gap() && valid_fragment_numbers(number.begin_value(), total.begin_value());
+        return collect_mime_parameters(input, {{"id", id}, {"number", number}, {"total", total}}) && id.complete() && !number.has_gap() && !total.has_gap() && valid_fragment_numbers(number.begin_value(), total.begin_value());
     }
     // Access-Type can follow its dependent parameters or span MIME sections.
     std::optional<external_body_requirements> keys;
     {
         message_parameter access, permission, mode, size;
-        if (!collect({{"access-type", access}, {"permission", permission}, {"mode", mode}, {"size", size}}) ||
+        if (!collect_mime_parameters(input, {{"access-type", access}, {"permission", permission}, {"mode", mode}, {"size", size}}) ||
             !access.complete() || permission.has_gap() || mode.has_gap() || size.has_gap()) {
             return false;
         }
@@ -389,7 +390,7 @@ struct fragment_number final {
         return keys.has_value();
     }
     message_parameter first, second;
-    return collect({{keys->primary_, first}, {keys->secondary_, second}}) && first.complete() && (keys->secondary_.empty() || second.complete());
+    return collect_mime_parameters(input, {{keys->primary_, first}, {keys->secondary_, second}}) && first.complete() && (keys->secondary_.empty() || second.complete());
 }
 
 [[nodiscard]] bool valid_parameter_media_type(message_parameter::cursor input, std::string_view key) noexcept {
@@ -610,7 +611,12 @@ bool valid_mime_media_type(std::string_view value, const multipart_boundary& enc
     if (multipart) {
         return encoding != mime_transfer_encoding::encoded && valid_nested_multipart(value, subtype, enclosing_boundary);
     }
-    const bool calendar = http_ascii_equals_ignore_case(type, "text") && is("calendar");
+    const bool text = http_ascii_equals_ignore_case(type, "text");
+    if (!opaque && text && is("markdown")) {
+        message_parameter charset;
+        return collect_mime_parameters(value, {{"charset", charset}}) && charset.complete();
+    }
+    const bool calendar = text && is("calendar");
     const bool valid = http_visit_mime_parameters(value, [](const mime_parameter&) noexcept {
         return true;
     }, calendar);

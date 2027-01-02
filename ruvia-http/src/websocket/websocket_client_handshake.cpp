@@ -11,6 +11,7 @@
 #include <utility>
 #include <variant>
 
+#include "fields/http_capsule_fields.h"
 #include "fields/http_field_kind.h"
 #include "fields/http_field_text.h"
 #include "fields/http_field_validation.h"
@@ -272,6 +273,9 @@ tl::expected<websocket_client_negotiation_result_view, error_type> validate_exte
     if (fin) {
         return tl::unexpected(error_type::stream_closed);
     }
+    if (detail::indicates_capsules(head.headers())) {
+        return tl::unexpected(error_type::forbidden_field);
+    }
     return detail::validate_websocket_client_selection(negotiation, head.headers(), true);
 }
 
@@ -379,6 +383,9 @@ tl::expected<websocket_client_negotiation_result_view, websocket_client_handshak
         return tl::unexpected(websocket_client_handshake_error::connection);
     }
 
+    if (detail::indicates_capsules(response.head().headers())) {
+        return tl::unexpected(error_type::forbidden_field);
+    }
     return detail::validate_websocket_client_selection(negotiation, response.head().headers(), false);
 }
 }  // namespace ruvia

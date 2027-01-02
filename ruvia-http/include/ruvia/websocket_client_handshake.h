@@ -43,8 +43,8 @@ enum class websocket_client_handshake_error : std::uint8_t {
     connection,
     subprotocol,
     extensions,
-    // Extended CONNECT: a connection-specific response field (RFC 9113
-    // section 8.2.2, RFC 9114 section 4.2).
+    // Capsule framing (RFC 9297 section 3.4), or a connection-specific
+    // field on Extended CONNECT (RFC 9113 section 8.2.2, RFC 9114 section 4.2).
     forbidden_field,
 };
 struct websocket_client_negotiation_result_view final {

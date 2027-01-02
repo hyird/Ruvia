@@ -579,6 +579,21 @@ TEST(Ruvia, ws_handshake_does_not_advertise_capsule_framing) {
     EXPECT_NE(serialize_handshake(plan).find("capsule-protocol: ?0;ext\r\n"), std::string::npos);
 }
 
+TEST(Ruvia, ws_handshake_rejects_only_an_active_capsule_indication) {
+    const client_handshake client;
+    const websocket_client_negotiation negotiation({});
+    constexpr auto active = "Capsule-Protocol: ?1;ext=1\r\n"sv;
+    EXPECT_EQ(validate_request(with_fields(active)), tl::unexpected(websocket_handshake_error::invalid_request));
+    EXPECT_EQ(client.validate(client.parse(valid_response(active))), tl::unexpected(websocket_client_handshake_error::forbidden_field));
+    const auto response = client.parse("HTTP/1.1 200 OK\r\nCapsule-Protocol: ?1;ext=1\r\n\r\n");
+    EXPECT_EQ(validate_extended_connect_websocket_client_response(negotiation, response.head(), http_stream_end::keep_open), tl::unexpected(websocket_client_handshake_error::forbidden_field));
+
+    for (const auto fields : {"Capsule-Protocol: ?0\r\n", "Capsule-Protocol: 1\r\n", "Capsule-Protocol: ?1\r\nCapsule-Protocol: ?1\r\n"}) {
+        EXPECT_TRUE(validate_request(with_fields(fields)).has_value()) << fields;
+        EXPECT_TRUE(client.validate(client.parse(valid_response(fields))).has_value()) << fields;
+    }
+}
+
 TEST(Ruvia, ws_client_request_rejects_noncanonical_nonce_and_extra_offers) {
     const http_origin_view origin(http_scheme::https, {.host_ = "example.test"});
     const websocket_client_negotiation neg({});
@@ -617,6 +632,16 @@ TEST(Ruvia, ws_extended_connect_sender_validates_offer_members) {
     }
     EXPECT_TRUE(submit({"sec-websocket-protocol", "chat, superchat"}).has_value());
     EXPECT_TRUE(submit({"sec-websocket-extensions", "permessage-deflate; client_max_window_bits; server_max_window_bits=\"8\", permessage-deflate"}).has_value());
+}
+
+TEST(Ruvia, ws_extended_connect_rejects_capsule_framing_before_accepting_stream) {
+    namespace h2 = ruvia::test::http2;
+    auto server = h2::server_without_preface();
+    const auto block = h2::connect_block("example.test", "websocket", "/ws", {{"sec-websocket-version", "13"}, {"capsule-protocol", "?1"}});
+    const auto fed = h2::feed_and_log(server, h2::opening_wire(1, block, false));
+    ASSERT_EQ(fed.log_.requests_.size(), 1U);
+    const auto request = fed.log_.requests_.front().build_request();
+    EXPECT_EQ(server.validate_websocket_handshake(1, request), tl::unexpected(websocket_handshake_error::invalid_request));
 }
 
 TEST(Ruvia, ws_extended_connect_rejects_duplicate_response_date_before_accepting_stream) {

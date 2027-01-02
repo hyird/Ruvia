@@ -1370,6 +1370,16 @@ TEST(Ruvia, http_field_name_list_and_content_type_syntax) {
     EXPECT_FALSE(is_valid_http_content_type_field_value("text/calendar;method=REQUEST;Method=REPLY") || is_valid_http_content_type_field_value("text/plain;component=VEVENT;Component=VTODO"));
 }
 
+TEST(Ruvia, markdown_requires_charset_only_for_content_and_matches_variant_without_case) {
+    constexpr std::string_view offered = "Text/Markdown;Charset=UTF-8;variant=CommonMark";
+    EXPECT_TRUE(is_valid_http_content_type_field_value(offered));
+    EXPECT_FALSE(is_valid_http_content_type_field_value("text/markdown;variant=CommonMark"));
+    EXPECT_FALSE(is_valid_http_content_type_field_value(R"(text/markdown;charset="")"));
+    EXPECT_TRUE(is_valid_http_request_application_field("Accept", "text/markdown;variant=commonmark"));
+    EXPECT_EQ(media_quality({R"(text/*;variant="common\mark";q=0, */*)"}, offered), 0);
+    EXPECT_EQ(media_quality({"text/markdown;variant=Original, text/*;q=0.2"}, offered), 200);
+}
+
 TEST(Ruvia, http_methods_and_expectations) {
     for (const auto& [m, sem] : std::array<std::pair<std::string_view, http_request_content_semantics>, 4>{{{"CONNECT", http_request_content_semantics::forbidden}, {"TRACE", http_request_content_semantics::forbidden}, {"OPTIONS", http_request_content_semantics::content_type_required}, {"POST", http_request_content_semantics::no_additional_requirements}}}) {
         EXPECT_EQ(classify_http_request_content_semantics(m), sem);
