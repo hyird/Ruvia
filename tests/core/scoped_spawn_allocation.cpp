@@ -710,6 +710,43 @@ TEST(Ruvia, worker_group_stop_during_membership_growth_rejects_uncommitted_membe
     EXPECT_EQ(other.join(), nullptr);
 }
 
+TEST(Ruvia, stop_source_first_token_preserves_stop_during_allocation) {
+    ruvia::stop_source source;
+    const auto stop = [&source] {
+        source.request_stop();
+    };
+    before_allocation = stop;
+    const auto token = source.token();
+    before_allocation = nullptr;
+    EXPECT_TRUE(token.stop_requested());
+    EXPECT_EQ(token, source.token());
+    EXPECT_FALSE(source.request_stop());
+}
+
+TEST(Ruvia, stop_source_first_token_survives_reentrant_source_retirement) {
+    std::optional<ruvia::stop_source> source(std::in_place);
+    const auto retire = [&source] {
+        source.reset();
+    };
+    const auto publish = [&source, &retire] {
+        (void)source->token();
+        source->request_stop();
+        before_deallocation = retire;
+    };
+    before_allocation = publish;
+    const auto token = source->token();
+    before_allocation = nullptr;
+    before_deallocation = nullptr;
+    EXPECT_FALSE(source);
+    EXPECT_TRUE(token.stop_requested());
+    int calls = 0;
+    auto registration = token.register_callback([&calls]() noexcept {
+        ++calls;
+    });
+    EXPECT_EQ(calls, 1);
+    EXPECT_FALSE(registration.registered());
+}
+
 TEST(Ruvia, stop_group_keeps_selected_parents_during_allocation) {
     const auto check = []<std::size_t count>() {
         std::array<ruvia::stop_source, count> sources;

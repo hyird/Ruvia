@@ -1957,7 +1957,7 @@ ruvia::task<void> tunnel_controller::handle_udp(ruvia::upgraded_context&, ruvia:
 - **通道**：一个读取与一个输出操作可并发；操作在启动时占用通道，未启动冷任务可共存。
 - **读取中断**：`operation` 超时/停止只结束本次读取并返回 `std::errc::timed_out` / `operation_canceled`，不丢输入，半个 Capsule 留给下一次读取。客户端显式 `abort()` 则终止隧道，即使双方已发送 FIN，后续字节流、Capsule 和 Datagram 读取也返回中止错误，不再交付缓冲数据或正常 EOF。
 - **输出中断**：`write()` / `finish()` 中的超时或停止中止隧道（部分写出无法撤回）并返回错误码；启动前已停止则不发送任何内容。
-- **半关闭**：`finish()` 只关闭发送方向，读取继续到对端 EOF；成功后幂等。此时客户端仍可用 `abort()` 中止隧道并唤醒挂起的读取。HTTP/1 客户端仅收到对端 FIN 不会延长空闲期限。发送方向仍未结束时，若隧道因空闲超时中止，后续 `read()`、`write()` 和 `finish()` 均返回 `std::errc::timed_out`。
+- **半关闭**：`finish()` 只关闭发送方向，读取继续到对端 EOF。隧道未中止时重复 `finish()` 仍成功。半关闭后调用 `abort()` 会唤醒挂起的读取，后续 `finish()` 返回中止错误，包括通过 Capsule 适配器调用时。HTTP/1 客户端仅收到对端 FIN 不会延长空闲期限。发送方向仍未结束时，若隧道因空闲超时中止，后续 `read()`、`write()` 和 `finish()` 均返回 `std::errc::timed_out`。
 - **原生数据报**：HTTP/3 在协商 `SETTINGS_H3_DATAGRAM` 与 QUIC DATAGRAM 且在路径上限内时使用原生数据报，否则使用可靠 DATAGRAM Capsule。正常 `finish()` 不会让 FIN 在本地越过该流已排队的数据报；原生数据报不重传，成功 `write()` 或 `finish()` 均不代表对端已收到。
 - **畸形输入**：读取方不使用的 Capsule 类型被静默跳过；保留的 Capsule 超过上限、流在 Capsule 中途结束或 DATAGRAM 格式错误按畸形消息处理（RFC 9297 §3.3），只终止本隧道。
 - **借用顺序**：适配器借用 `http_tunnel`，须先于路由处理器返回或客户端 `http_client_tunnel` 销毁而销毁；客户端适配器晚于拥有者存活即视为已关闭（操作抛 `std::logic_error`，`abort()` 无操作），已返回的 `http_capsule` / `http_datagram` 仍有效。`abort()` 唤醒挂起 I/O，销毁前须收束已启动操作。示例见 [`realtime_tunnels.cpp`](../examples/realtime_tunnels.cpp)。
@@ -1976,7 +1976,7 @@ ruvia::task<void> tunnel_controller::handle_udp(ruvia::upgraded_context&, ruvia:
 
 - `read`：读取下一块；视图借用本隧道直到下一次读取启动；`nullopt` 为 EOF，从不返回空块；非正超时抛 `std::invalid_argument`
 - `read_text`：同一读通道，以字符视图返回，不解码、不校验字符集，多字节字符可能跨块
-- `finish`：半关闭发送方向；成功后幂等
+- `finish`：半关闭发送方向；隧道未中止时幂等
 - `capsules`：独占借用为 Capsule 流
 - `datagrams`：独占借用为原始 HTTP Datagram 通道
 - `udp`：独占借用为 CONNECT-UDP 数据包通道
@@ -4592,7 +4592,7 @@ while (auto event = co_await sub.read()) {
 - **错误回复**：顶层命令错误由 `read()` 报告 `command_failed`；推送数组内的错误值不是命令回复，报告 `protocol_error` 并关闭订阅。
 - **借用边界**：事件中的频道、模式、名称与正文借用订阅句柄持有的当前回复，下一次 `read()` 开始或订阅销毁后失效；宿主停机本身不使已交付的视图失效。需长期保留时复制。
 - **空闲探活**：`redis_config::subscription_ping_interval_` 在 `read()` 等待期间计时（起点为本次 `read()` 开始，收到任何字节都重置）；一个间隔无输入且没有在途用户命令时发送 `PING`，有在途命令则以其回复作存活证明；再满一个间隔仍无输入则关闭订阅，等待中的 `read()` 抛 `redis_error(timeout)`。`PING` 回复在内部消费，从不作为事件返回；启用 ACL 时订阅用户须允许 `PING`，否则其错误回复以 `redis_error(command_failed)` 出现在 `read()`，此时应关闭探活。
-- **整次截止期**：探活与 `operation_options::timeout_` 相互独立；需要整次读取截止期时仍设置超时。
+- **整次截止期**：探活与 `operation_options::timeout_` 相互独立；需要整次读取截止期时仍设置超时。即使回复已在缓冲区，交付事件前仍检查订阅取消与本次读取的截止期。
 - **Worker 亲和与独立作用域**：`redis_subscription` 内置自身专属的 `capability_scope`（与父级句柄作用域联动）。须在所属 worker 上使用与销毁，并早于父级句柄作用域结束；带在途操作销毁会调用 `std::terminate()` 终止进程，而未启动的残留冷任务在订阅销毁后再 `co_await` 确定性抛 `std::logic_error`。
 
 #### Pub/Sub 事件类型与 `redis_subscription`
@@ -4772,7 +4772,7 @@ RESP3 搜索响应中的重复结果字段、与返回文档数矛盾的总数�
 
 - 未投影列保持 unset，排序列必须声明 `RUVIA_REDIS_SORTABLE`。`offset_`、`limit_` 使用 [`query_row_count`](#api-data-common-h)；rows 模式默认 100，first 封顶 1，count 校验选项但忽略分页。`page` 从 1 起，页码或页大小为零、偏移溢出均非法。
 - `ttl_` 向上取整到毫秒，必须为正且不超过 $2^{53}-1$，不可与 `persist_` 同用。`expire_by_id` 按秒向上取整，键不存在返回 `false`。
-- `compile_redis_find`、`compile_redis_create_index` 等无需连接即可生成命令；仓储的 `compile_*` 使用当前索引名。建索引遇已存在等服务端错误抛 `redis_error(command_failed)`；删索引保留文档。
+- `compile_redis_find`、`compile_redis_create_index` 等无需连接即可生成命令；仓储的 `compile_*` 使用当前索引名。建、删索引仅接受简单字符串 `OK` 作为成功回复，同内容的批量字符串会触发 `redis_error(protocol_error)`。建索引遇已存在等服务端错误抛 `redis_error(command_failed)`；删索引保留文档。
 
 <a id="api-redis-config-h"></a>
 

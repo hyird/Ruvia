@@ -258,6 +258,9 @@ void http_tunnel_session_core::abort(duplex_abort_mode mode) noexcept {
 
 task<tl::expected<void, std::error_code>> http_tunnel_session_core::finish(operation_options operation) {
     auto lease = lane_.claim_write(tunnel_lane_in_progress);
+    if (lane_.aborted()) {
+        co_return tl::unexpected(std::make_error_code(std::errc::operation_canceled));
+    }
     if (!lane_.send_ended()) {
         try {
             auto abort_output = [this]() noexcept {

@@ -3,6 +3,7 @@
 // consumer groups, Pub/Sub SSE fanout, and Redis-backed CSRF sessions.
 // Requires RUVIA_ENABLE_REDIS=ON. Run ruvia_example_redis_core on port 8090.
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -95,12 +96,21 @@ private:
         auto pipe = r.pipeline();
         pipe.set("ruvia:example:p", "1").incr("ruvia:example:p").get("ruvia:example:p");
         const auto pres = co_await std::move(pipe).exec();
+        if (std::ranges::any_of(pres, &redis_value::is_error)) {
+            co_return response::error({.status_ = http_status::bad_gateway, .message_ = "Redis pipeline command failed"});
+        }
         auto tx = r.multi();
         tx.set("ruvia:example:tx", "1").incr("ruvia:example:tx");
         const auto tres = co_await std::move(tx).exec();
+        if (std::ranges::any_of(tres, &redis_value::is_error)) {
+            co_return response::error({.status_ = http_status::bad_gateway, .message_ = "Redis transaction command failed"});
+        }
         const std::array<std::string_view, 1> args{"hello"};
         const auto sha = co_await r.script_load("return ARGV[1]");
         const auto sres = co_await r.eval_sha(sha, {}, args);
+        if (sres.is_error()) {
+            co_return response::error({.status_ = http_status::bad_gateway, .message_ = "Redis script failed"});
+        }
         redis_scan_options scan_opts;
         scan_opts.match_ = "ruvia:example:*";
         scan_opts.count_ = 16;
@@ -140,8 +150,7 @@ private:
     }
 
     task<http_response> publish(buffered_context& c) {
-        auto id = co_await redis(c).command("XADD", stream_key, "*", "body", co_await c.body().read_text());
-        co_return response::text(id.string());
+        co_return response::text(co_await redis(c).command<std::string>("XADD", stream_key, "*", "body", co_await c.body().read_text()));
     }
 
     task<http_response> consume(buffered_context& c) {
@@ -158,8 +167,8 @@ private:
                 for (const auto& field : entry.fields()) {
                     output.append(field.key()).append("=").append(field.value()).push_back('\n');
                 }
-                const auto ack = co_await r.command("XACK", stream.stream(), group_name, entry.id());
-                output.append("ack=").append(std::to_string(ack.integer())).push_back('\n');
+                const auto ack = co_await r.command<std::int64_t>("XACK", stream.stream(), group_name, entry.id());
+                output.append("ack=").append(std::to_string(ack)).push_back('\n');
             }
         }
         co_return response::text(std::move(output));

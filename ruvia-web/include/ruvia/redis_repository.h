@@ -83,7 +83,7 @@ private:
 [[nodiscard]] redis_encoded_script_call make_redis_orm_delete_call(std::string_view storage_prefix, std::string_view id);
 [[nodiscard]] redis_write_result redis_orm_exec_result(redis_value&& reply);
 [[nodiscard]] redis_write_result redis_orm_delete_result(redis_value&& reply);
-void redis_orm_status_result(redis_value&& reply);
+void decode_redis_ok(redis_value&& value);
 [[nodiscard]] std::uint64_t redis_orm_count(const redis_value& reply);
 [[nodiscard]] std::uint64_t redis_orm_count_result(redis_value&& reply);
 [[nodiscard]] bool redis_orm_exists_result(redis_value&& reply);
@@ -502,11 +502,11 @@ public:
     // Explicit schema management. Repository acquisition never creates an
     // index, and an existing index is reported by Redis.
     [[nodiscard]] task<void> create_index() const {
-        return executor_.template command_mapped<void>(compile_create_index().take_arguments(), detail::redis_orm_status_result);
+        return executor_.template command_mapped<void>(compile_create_index().take_arguments(), detail::decode_redis_ok);
     }
 
     [[nodiscard]] task<void> drop_index() const {
-        return executor_.template command_mapped<void>(compile_drop_index().take_arguments(), detail::redis_orm_status_result);
+        return executor_.template command_mapped<void>(compile_drop_index().take_arguments(), detail::decode_redis_ok);
     }
 
 private:

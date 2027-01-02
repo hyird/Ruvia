@@ -117,12 +117,6 @@ redis_write_result redis_orm_delete_result(redis_value&& reply) {
     throw redis_error(backend_error_code::protocol_error, "invalid entity delete affected-row reply");
 }
 
-void redis_orm_status_result(redis_value&& reply) {
-    if (redis_value_string(reply) != "OK") {
-        throw redis_error(backend_error_code::protocol_error, "invalid entity index status reply");
-    }
-}
-
 std::uint64_t redis_orm_count(const redis_value& reply) {
     const auto count = redis_value_integer(reply);
     if (count < 0) {

@@ -639,6 +639,29 @@ TEST(Ruvia, http3_qpack_deferred_data_is_owned_when_direct_data_is_borrowed) {
     EXPECT_TRUE(server.ended(0));
 }
 
+TEST(Ruvia, http3_qpack_blocked_stream_limit_precedes_the_buffered_section_budget) {
+    for (const bool fragmented : {false, true}) {
+        http3_peers peers({}, {.settings_ = {.qpack_max_dtable_capacity_ = 4096, .qpack_blocked_streams_ = 1}});
+        http3_event_log requests, responses;
+        ASSERT_TRUE(peers.send_request(0, get_request_head, true, requests));
+        ASSERT_TRUE(peers.send_request(4, get_request_head, true, requests));
+
+        // Both responses need insertion 1. The second prefix already exceeds
+        // the negotiated limit, regardless of how much follows in this read.
+        std::string section("\x02\0\xd9\x80", 4);
+        std::string wire;
+        append_http3_wire_frame(wire, 1, section);
+        ASSERT_EQ(receive_http3_wire_response(peers, 0, wire, true, responses).status_, ruvia::http3_transport_status::accepted);
+        wire.clear();
+        section.append(128 * 1024, static_cast<char>(0x80));
+        append_http3_wire_frame(wire, 1, section);
+        const auto size = fragmented ? wire.size() - section.size() + 2 : wire.size();
+        const auto result = receive_http3_wire_response(peers, 4, std::string_view(wire).substr(0, size), !fragmented, responses);
+        EXPECT_EQ(result.error_code_, ruvia::http3_error_code::qpack_decompression_failed);
+        EXPECT_FALSE(responses.names_message(0) || responses.names_message(4));
+    }
+}
+
 TEST(Ruvia, http3_qpack_blocked_section_budget_fails_before_waiting_for_the_encoder) {
     constexpr std::size_t field_limit = 64 * 1024;
     // Required Insert Count 1, Base 1, static :status 200 and dynamic references.

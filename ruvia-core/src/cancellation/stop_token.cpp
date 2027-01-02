@@ -40,8 +40,8 @@ public:
         delete this;
     }
 
-    void sync_requested_unshared(bool stopped) noexcept {
-        flags_.store(static_cast<std::uint8_t>(source_flag | (stopped ? requested_flag : 0)), std::memory_order_relaxed);
+    void mark_stopped_unshared() noexcept {
+        flags_.store(source_flag | requested_flag, std::memory_order_relaxed);
     }
 
     void retire_source() noexcept {
@@ -666,16 +666,20 @@ stop_token stop_source::token() const& {
     }
     auto* candidate = detail::stop_state::create_for_source(raw == detail::stop_source_unallocated_stopped);
     detail::stop_state_header* const candidate_header = candidate;
-    while (raw <= detail::stop_source_unallocated_stopped) {
-        candidate->sync_requested_unshared(raw == detail::stop_source_unallocated_stopped);
-        if (state_.compare_exchange_weak(raw, reinterpret_cast<std::uintptr_t>(candidate_header), std::memory_order_acq_rel, std::memory_order_acquire)) {
-            return stop_token(detail::stop_state_ref(candidate_header));
+    while (!state_.compare_exchange_strong(raw, reinterpret_cast<std::uintptr_t>(candidate_header), std::memory_order_acq_rel, std::memory_order_acquire)) {
+        if (raw == detail::stop_source_unallocated_stopped) {
+            // request_stop() won before publication. This is the only
+            // transition between unallocated states, so retry at most once.
+            candidate->mark_stopped_unshared();
+            continue;
         }
+        // Deleting the losing candidate can reenter and retire the source.
+        auto* const winner = reinterpret_cast<detail::stop_state_header*>(raw);
+        winner->retain();
+        candidate->destroy_unshared();
+        return stop_token(detail::stop_state_ref(winner));
     }
-    candidate->destroy_unshared();
-    auto* const winner = reinterpret_cast<detail::stop_state_header*>(raw);
-    winner->retain();
-    return stop_token(detail::stop_state_ref(winner));
+    return stop_token(detail::stop_state_ref(candidate_header));
 }
 
 namespace {

@@ -145,6 +145,7 @@ task<void> redis_subscription_connection::send(redis_owned_command command, bool
         // coroutine resumes and must still count as newer than the request.
         last_request_ = clock_type::now();
         co_await connection_.write_request(operation_timeout_value.constrained_by(owner_.config_.command_timeout_));
+        throw_if_closed();
         subscription_written_ |= subscribes;
     } catch (...) {
         fail();
@@ -256,11 +257,19 @@ task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(redi
                 throw;
             }
         }
-        // Even after a reply arrived, joining a PING can suspend this read
-        // long enough for the owner to end the subscription.
-        if (closed_reason_ == client_abort_reason::closing || closed_reason_ == client_abort_reason::cancelled) {
-            co_return std::nullopt;
-        }
+    }
+    // Decoding a buffered push or joining a PING can outlast the deadline
+    // or a foreign stop whose callback is still queued on this worker.
+    if (observe_closed() && (closed_reason_ == client_abort_reason::closing || closed_reason_ == client_abort_reason::cancelled)) {
+        co_return std::nullopt;
+    }
+    if (operation.stop_token_.stop_requested()) {
+        cancel();
+        throw redis_error(backend_error_code::cancelled, "redis subscription read cancelled");
+    }
+    if (timeout_value.expired()) {
+        fail();
+        throw redis_error(backend_error_code::timeout, "redis subscription read timed out");
     }
     // A rejected command (for example a denied channel) leaves the stream in
     // step: nothing was subscribed, and later pushes still parse.

@@ -86,9 +86,7 @@ client_lifecycle_core::~client_lifecycle_core() {
 }
 
 worker_ref client_lifecycle_core::require_worker(worker_ref worker, std::string_view client_name) {
-    if (!worker.valid()) {
-        throw std::invalid_argument(format_client_message(client_name, " requires a valid event loop"));
-    }
+    (void)require_valid_worker(worker, client_name);
     return worker;
 }
 
@@ -324,7 +322,7 @@ void client_lifecycle_core::start_close() noexcept {
     bool claimed = false;
     (void)begin_close(lifecycle_state::closing, claimed);
     // A foreign close of an unexposed fresh scope never needs the worker.
-    // It publishes closed before unregistering from the event loop.
+    // It publishes closed after unregistering from the event loop.
     const auto phase = phase_.load(std::memory_order_acquire);
     if (phase == lifecycle_state::closing_unpublished) {
         phase_.wait(lifecycle_state::closing_unpublished, std::memory_order_acquire);

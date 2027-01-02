@@ -277,19 +277,41 @@ TEST(Ruvia, http2_public_server_streaming_response_commit_plan_and_finish_are_pu
     EXPECT_EQ(server.finish_response(1, trailers), ruvia::http_finish_status::closed);
 }
 
+TEST(Ruvia, http2_discarded_field_block_still_reports_hpack_decoding_errors) {
+    for (const bool fragmented : {false, true}) {
+        auto server = server_without_preface();
+        // The duplicate :method rejects just this request. Index zero in
+        // the discarded suffix is a connection error (RFC 7541 §6.1).
+        auto wire = opening_wire() + make_frame(ruvia::http2_frame_type::headers, flag_end_stream, 1, "\x82\x82");
+        if (fragmented) {
+            const auto rejected = feed_and_log(server, wire);
+            ASSERT_EQ(rejected.status_, ruvia::http2_feed_status::accepted);
+            EXPECT_TRUE(rejected.log_.requests_.empty());
+            wire.clear();
+        }
+        append_frame(wire, ruvia::http2_frame_type::continuation, flag_end_headers, 1, "\x80");
+        const auto failed = feed_and_log(server, wire);
+        EXPECT_EQ(failed.status_, ruvia::http2_feed_status::protocol_failure);
+        EXPECT_EQ(server.connection_error(), ruvia::http2_error_code::compression_error);
+        EXPECT_TRUE(failed.log_.requests_.empty());
+    }
+}
+
 TEST(Ruvia, http2_public_hpack_table_sync_across_reset_and_table_size_changes) {
     // 1. Resetting a queued request preserves HPACK dynamic table for following request.
     {
         http2_pair peers;
         const std::array fields{ruvia::http_header_view{"x-repeated", "shared across request streams"}};
         const ruvia::http_request_head_view req{.authority_ = "example.test", .target_ = "/repeated", .headers_ = fields};
-        const auto first = peers.client_.submit_request_head(req).value();
-        ASSERT_EQ(peers.client_.submit_reset(first, ruvia::http2_error_code::cancel), ruvia::http_submit_status::accepted);
-        const auto second = peers.client_.submit_request_head(req).value();
+        const auto first = peers.client_.submit_request_head(req);
+        ASSERT_TRUE(first);
+        ASSERT_EQ(peers.client_.submit_reset(*first, ruvia::http2_error_code::cancel), ruvia::http_submit_status::accepted);
+        const auto second = peers.client_.submit_request_head(req);
+        ASSERT_TRUE(second);
         peers.to_server();
         const auto log = drain_log(peers.server_);
         const auto found = std::ranges::find_if(log.requests_, [&](const auto& r) {
-            return r.stream_id() == second;
+            return r.stream_id() == *second;
         });
         ASSERT_NE(found, log.requests_.end());
         EXPECT_EQ(request_header(*found, "x-repeated"), "shared across request streams");
@@ -943,7 +965,8 @@ TEST(Ruvia, http2_public_encoded_header_budget_and_undrained_control_limits) {
     for (const bool fragmented : {false, true}) {
         for (const std::size_t excess : {0U, 1U}) {
             auto client = ruvia::http2_connection::client({.settings_ = {.max_header_list_size_ = limit}});
-            const auto s1 = client.submit_request_head({.authority_ = "example.test"}).value();
+            const auto s1 = client.submit_request_head({.authority_ = "example.test"});
+            ASSERT_TRUE(s1);
             const auto pad = encoded_limit + excess - block.size() - 1;
             const auto first_len = fragmented ? block.size() - 1 : block.size();
             std::string pay(1, static_cast<char>(pad));
@@ -957,29 +980,32 @@ TEST(Ruvia, http2_public_encoded_header_budget_and_undrained_control_limits) {
                     append_frame(wire, ruvia::http2_frame_type::continuation, flag_end_headers, id, std::string_view(block).substr(first_len));
                 }
             };
-            add(s1);
+            add(*s1);
             if (excess != 0) {
                 EXPECT_EQ(client.feed(wire), ruvia::http2_feed_status::protocol_failure);
                 EXPECT_EQ(client.connection_error(), ruvia::http2_error_code::compression_error);
             } else {
-                add(client.submit_request_head({.authority_ = "example.test"}).value());
+                const auto s2 = client.submit_request_head({.authority_ = "example.test"});
+                ASSERT_TRUE(s2);
+                add(*s2);
                 ASSERT_EQ(client.feed(std::string_view(wire).substr(0, off + ruvia::http2_frame_header_bytes)), ruvia::http2_feed_status::accepted);
                 EXPECT_TRUE(client.header_block_in_progress());
                 const auto fed = feed_and_log(client, std::string_view(wire).substr(off + ruvia::http2_frame_header_bytes));
-                EXPECT_EQ(fed.log_.sequence_, "HEHE");
+                ASSERT_EQ(fed.log_.sequence_, "HEHE");
                 EXPECT_EQ(fed.log_.responses_[0].head_.status().value(), 299U);
             }
         }
     }
     {
         auto client = ruvia::http2_connection::client({.settings_ = {.max_header_list_size_ = limit}, .enable_push_ = true});
-        const auto parent = client.submit_request_head({.authority_ = "example.test"}).value();
+        const auto parent = client.submit_request_head({.authority_ = "example.test"});
+        ASSERT_TRUE(parent);
         std::string pay("\0\0\0\0\2", 5);
         append_request_fields(pay, "GET", "/");
         const auto pad = encoded_limit + 1 - pay.size();
         pay.front() = static_cast<char>(pad);
         pay.append(pad, '\0');
-        EXPECT_EQ(feed_wire(client, settings_frame() + make_frame(ruvia::http2_frame_type::push_promise, flag_padded | flag_end_headers, parent, pay)), ruvia::http2_feed_status::protocol_failure);
+        EXPECT_EQ(feed_wire(client, settings_frame() + make_frame(ruvia::http2_frame_type::push_promise, flag_padded | flag_end_headers, *parent, pay)), ruvia::http2_feed_status::protocol_failure);
         EXPECT_EQ(client.connection_error(), ruvia::http2_error_code::compression_error);
     }
 

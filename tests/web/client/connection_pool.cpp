@@ -618,6 +618,24 @@ TEST(Ruvia, http_capsule_tunnel_abort_overrides_cached_peer_eof) {
     });
 }
 
+TEST(Ruvia, http_capsule_tunnel_abort_overrides_cached_finish) {
+    run_with_head_peer({"HTTP/1.1 200 Connection Established\r\n\r\n"}, [](ruvia::http_client& client) -> ruvia::task<void> {
+        auto result = unwrap_client(co_await client.executor().connect("target.test:443").open());
+        if (!result.tunnel()) {
+            throw std::runtime_error("CONNECT rejected");
+        }
+        auto& tunnel = result.tunnel()->stream();
+        auto capsules = tunnel.capsules();
+        check_client(co_await capsules.finish());
+        EXPECT_FALSE(unwrap_client(co_await capsules.read()));
+        check_client(co_await capsules.finish());
+        auto late_finish = capsules.finish();
+        tunnel.abort();
+        const auto finished = co_await std::move(late_finish);
+        EXPECT_TRUE(!finished && finished.error() == std::errc::operation_canceled);
+    });
+}
+
 TEST(Ruvia, http1_client_explicit_close_retires_half_closed_tunnel) {
     run_with_head_peer(
         {"HTTP/1.1 200 Connection Established\r\n\r\n", http_ok("next", true)},

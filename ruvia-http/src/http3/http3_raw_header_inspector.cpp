@@ -286,6 +286,12 @@ void http3_raw_header_inspector::inspect_qpack_headers(bidi_stream_state& stream
         if (!decode_qpack_span(stream, bytes, frame_ended, consumed)) {
             return;
         }
+        // RFC 9204 §2.1.2: the prefix alone can exceed the blocked-stream
+        // limit. Do not buffer the suffix or let its size mask that error.
+        if (blocked_streams_.size() >= settings_.qpack_blocked_streams_) {
+            record_protocol_error(NGHTTP3_ERR_QPACK_DECOMPRESSION_FAILED);
+            return;
+        }
         bytes = bytes.subspan(consumed);
     }
 

@@ -4766,7 +4766,7 @@ GOAWAY 的截止流号本身也在拒绝范围内。若服务端已将最后一�
 
 入站字段节按 QPACK 解码顺序通知 `field_observer_` 并计量。每个字段（含伪首部和被 HTTP 层过滤的字段）按名称字节数、值字节数再加 32 字节计入 `max_field_section_size_`。每个 1xx、最终头和 Trailer 独立计量；即使某字段已使消息无效，同节继续解码出的字段仍计入限额。超限时 `read_stream()` 返回 `protocol_error`，以 `H3_EXCESSIVE_LOAD` 终止连接。
 
-等待 QPACK 动态表更新时，未解码的字段节另受缓冲预算约束。无论整块还是分片输入，`read_stream()` 在超出缓冲预算时立即报告 `H3_EXCESSIVE_LOAD`，不再等待编码器流。
+等待 QPACK 动态表更新时，若新增受阻流会超过 `SETTINGS_QPACK_BLOCKED_STREAMS`，`read_stream()` 以 `QPACK_DECOMPRESSION_FAILED` 终止连接（[RFC 9204 §2.1.2](https://www.rfc-editor.org/rfc/rfc9204.html#section-2.1.2)）。受阻流数量未超限时，未解码的字段节另受缓冲预算约束，超出即报告 `H3_EXCESSIVE_LOAD`，不再等待编码器流。整块和分片输入的错误优先级相同。
 
 QPACK 动态表插入计数达到字段节要求后，受阻流才继续解码；单独更新容量不增加插入计数。即使是空的 Trailer 字段节也必须带两个前缀整数。`HEADERS` 声明的载荷不足 2 字节时立即报 `QPACK_DECOMPRESSION_FAILED`，不等待前一字段节解阻（[RFC 9204 §4.5.1](https://www.rfc-editor.org/rfc/rfc9204.html#section-4.5.1)）。服务端在最终 `GOAWAY` 后拒绝新请求时，按 QPACK 规则发送 `Stream Cancellation`，释放该流的动态表引用（RFC 9204 §§2.2.1、2.2.2.2、4.4.2）。
 

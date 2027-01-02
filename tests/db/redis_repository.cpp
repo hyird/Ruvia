@@ -386,6 +386,15 @@ TEST(Ruvia, redis_repository_insert_paging_expired_docs_and_wildcards) {
     EXPECT_EQ(upd_cmds[1][0], "EVALSHA");
 }
 
+TEST(Ruvia, redis_repository_index_requires_simple_ok) {
+    (void)with_scripted_redis({"$2\r\nOK\r\n", "$2\r\nOK\r\n", "-ERR no such index\r\n"}, [](ruvia::redis_client& client) -> ruvia::task<void> {
+        const auto repo = client.executor().repository<test_redis_user>();
+        co_await expect_redis_error(repo.create_index(), ruvia::backend_error_code::protocol_error);
+        co_await expect_redis_error(repo.drop_index(), ruvia::backend_error_code::protocol_error);
+        co_await expect_redis_error(repo.drop_index(), ruvia::backend_error_code::command_failed);
+    });
+}
+
 TEST(Ruvia, redis_repository_resp3_rejects_ambiguous_counts_and_documents) {
     const std::string expired = "%2\r\n+id\r\n+users:1\r\n+extra_attributes\r\n_\r\n";
     std::vector<std::string> replies{

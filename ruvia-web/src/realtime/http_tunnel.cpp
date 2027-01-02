@@ -613,14 +613,16 @@ namespace {
         co_return tl::unexpected(error);
     }
     detail::running_capsule_operation running(state_value, true);
-    if (!state_value.lane_.send_ended()) {
-        const auto finished = co_await state_value.finish_output(std::move(finish_operation));
-        if (!finished) {
-            state_value.abort();
-            co_return tl::unexpected(finished.error());
-        }
-        state_value.lane_.mark_send_ended();
+    // A cached FIN must not hide a later abort or transport failure.
+    if (state_value.lane_.send_ended() && !state_value.tunnel_->aborted()) {
+        co_return tl::expected<void, std::error_code>{};
     }
+    const auto finished = co_await state_value.finish_output(std::move(finish_operation));
+    if (!finished) {
+        state_value.abort();
+        co_return tl::unexpected(finished.error());
+    }
+    state_value.lane_.mark_send_ended();
     co_return tl::expected<void, std::error_code>{};
 }
 

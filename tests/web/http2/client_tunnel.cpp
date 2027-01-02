@@ -85,6 +85,8 @@ private:
                 // The client aborts one stream after receiving our FIN.
                 EXPECT_TRUE(o.finish_first_ && chunk.error() == std::errc::connection_reset) << chunk.error();
                 o.reset_seen_ = tunnel.aborted() && !tunnel.connected();
+                const auto finished = co_await tunnel.finish();
+                EXPECT_TRUE(!finished && finished.error() == std::errc::operation_canceled);
                 co_return;
             }
             if (!*chunk) {
