@@ -2496,7 +2496,7 @@ auto result = co_await ruvia::http(c).get("/users").headers(std::move(headers)).
 
 `http_client_exchange`：在一个 worker 上拥有流式请求及其最终响应；移动保留操作（状态地址稳定）；析构放弃未完成上传；客户端停机唤醒并 join 其生产者。
 
-- `response`：等待最终响应头；超时/停止只结束本次等待，之后可重试，上传通道不受影响
+- `response`：等待最终响应头；超时/停止只结束本次等待，之后可重试，上传通道不受影响。若首跳已完成但仍需启动重定向，客户端停机后返回 `http_client_errc::closing`，不再发起下一跳。
 
 `http_client_request_body_writer`：嵌入交换的上传通道（析构私有）。每个块/Trailer 在返回前拥有化；`write()` 完成表示本地传输已接受整块，不表示对端已经读取。HTTP/3 的上传和隧道写入均以本流对应报文完成本地 UDP 发送为准，不等待对端 ACK；QUIC 为重传保留的数据仍计入流输出预算，预算耗尽时后续写入须等待额度。相同通道同一时刻只能运行一个 `write` / `finish`，冷操作可共存；块大小受 `max_chunk_bytes_` 约束。HTTP/1 传输写失败不丢弃对端已到达的完整最终响应，`response()` 仍可消费，失败上传独立报告且连接不复用。
 

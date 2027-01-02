@@ -940,6 +940,23 @@ TEST(Ruvia, http_client_redirect_hop_observation_and_streaming_upload_redirect_d
     });
 }
 
+TEST(Ruvia, http_client_upload_redirect_cannot_start_after_pool_shutdown) {
+    using namespace origin_routing_tests;
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    auto att = ruvia::worker_attachment(io);
+    routing_peer peer(io, nullptr);
+    peer.redirect_location_ = "/landing";
+    run_client(att, {&peer}, {.base_url_ = make_url(peer.port()), .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = 5s}, [](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
+        auto up = unwrap_client(co_await client.executor().post("/drain-redirect").upload());
+        check_client(co_await up.body().finish());
+        // Reuse of the only connection proves the first hop completed without
+        // starting response(), which would also launch the redirect.
+        (void)co_await get(client, "/barrier", {}, true);
+        co_await client.shutdown();
+        EXPECT_EQ(co_await client_error_code(up.response()), ruvia::make_error_code(ruvia::http_client_errc::closing));
+    });
+}
+
 TEST(Ruvia, http_client_upload_redirect_survives_interrupted_response_waits) {
     using namespace origin_routing_tests;
     decltype(auto) io = ruvia::test::new_test_io_context();

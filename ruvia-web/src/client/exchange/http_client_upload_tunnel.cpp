@@ -202,7 +202,9 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_respon
         co_await state.await_head(head_message);
         auto* upload = state.upload();
         if (upload && upload->redirect_request_ && !upload->redirect_) {
-            if (state.pool_->pool_stop_token().stop_requested()) {
+            // A completed first hop survives pool teardown, but starting a
+            // redirect still needs the pool's task group.
+            if (state.pool_ == nullptr || state.pool_->pool_stop_token().stop_requested()) {
                 throw state.make_response_error(make_error_code(http_client_errc::closing), head_message);
             }
             upload->redirect_ = http_client_charged_box<http_client_upload_redirect>(state.memory_domain());

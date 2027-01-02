@@ -60,6 +60,7 @@
 #include "transport/inbound_buffer.h"
 #include "transport/tcp/client_tcp_transport.h"
 #include "transport/tcp/server_socket_stream.h"
+#include "transport/tcp/transport_stream_end.h"
 #include "transport/tls/tls.h"
 #include "transport/tls/tls_server.h"
 #if defined(RUVIA_ENABLE_HTTP3)
@@ -963,14 +964,22 @@ task<void> worker_connections::prepare_connection(std::size_t index, pending_pre
                 socket.async_read_some(asio::buffer(buffer), std::move(handler));
             });
             interrupt.throw_if_interrupted();
-            if (completion.code() || completion.value() == 0) {
+            if (const auto error = completion.code()) {
+                if (!is_inbound_connection_end(error)) {
+                    throw inbound_transport_error(error, "failed to read PROXY protocol header");
+                }
+                co_return;
+            }
+            if (completion.value() == 0) {
                 co_return;
             }
             bytes_read += completion.value();
             input = std::span<const std::byte>(buffer.data(), completion.value());
         }
-    } catch (const std::system_error&) {
-        // EOF, timeout and shutdown close only this pending connection.
+    } catch (const std::system_error& error) {
+        if (error.code() != std::errc::timed_out && error.code() != std::errc::operation_canceled) {
+            report_session_failure(socket, {}, std::current_exception());
+        }
     } catch (...) {
         report_session_failure(socket, {}, std::current_exception());
     }
