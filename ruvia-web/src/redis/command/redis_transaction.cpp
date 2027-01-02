@@ -241,7 +241,7 @@ task<redis_pool::transaction_reply> redis_pool::execute_transaction(std::size_t 
                 if (error != "EXECABORT" && !error.starts_with("EXECABORT ")) {
                     connection.close();
                 }
-            } else if (!reply->is_null() && (!reply->is_array() || reply->array().size() != count)) {
+            } else if (first_error || (!reply->is_null() && (!reply->is_array() || reply->array().size() != count))) {
                 throw redis_error(backend_error_code::protocol_error, "unexpected redis transaction EXEC reply");
             }
             if (first_error) {

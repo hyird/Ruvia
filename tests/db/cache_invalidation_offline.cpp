@@ -65,7 +65,7 @@ template <typename result_type>
 ruvia::task<void> expect_failure(ruvia::task<result_type> operation, ruvia::backend_error_code expected) {
     try {
         (void)co_await std::move(operation);
-        ADD_FAILURE() << "expected the cache operation to honor its bounds";
+        ADD_FAILURE() << "expected the cache operation to fail";
     } catch (const ruvia::db_error& error) {
         EXPECT_EQ(error.code(), expected);
     }
@@ -495,6 +495,22 @@ TEST(Ruvia, db_query_result_cache_redis_store_faults_fencing_and_affinity) {
             } catch (const db_error& e) {
                 EXPECT_EQ(e.code(), code);
             }
+        });
+    }
+
+    {
+        redis_store_peer rp;
+        peer_type dp(peer_type::protocol::postgresql, false);
+        run_with_redis_cache(rp, dp.config(), [&rp](db_client&, redis_executor& r) -> task<void> {
+            const auto store = make_redis_query_cache_store(r);
+            const std::vector<std::string> keys{"generation"};
+            for (const auto* invalid : {"00", "01", "9223372036854775808"}) {
+                rp.poison_reads(invalid);
+                co_await expect_failure(store->get(std::nullopt, keys), backend_error_code::protocol_error);
+            }
+            rp.poison_reads("9223372036854775807");
+            const auto snapshot = co_await store->get(std::nullopt, keys);
+            EXPECT_EQ(snapshot.generations_, (std::vector<std::uint64_t>{9223372036854775807ULL}));
         });
     }
 

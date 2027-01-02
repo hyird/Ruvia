@@ -222,7 +222,7 @@ public:
         // A counter can grow before the next read, even for a stale entry.
         const auto remaining = *max_entry_reply_bytes_ - *payload;
         const auto header = resp_header_serialized_size(1 + generation_count);
-        const auto counter = resp_bulk_serialized_size(std::numeric_limits<std::uint64_t>::digits10 + 1);
+        const auto counter = resp_bulk_serialized_size(std::numeric_limits<std::int64_t>::digits10 + 1);
         return header <= remaining && generation_count <= (remaining - header) / counter;
     }
 
@@ -335,8 +335,10 @@ private:
                 result.generations_.push_back(0);
                 continue;
             }
+            // CAS compares decimal text and INCR requires a canonical signed
+            // 64-bit integer. Do not alias a malformed fence to a valid one.
             const auto parsed = parse_integer<std::uint64_t>(*item);
-            if (!parsed) {
+            if (!parsed || !std::in_range<std::int64_t>(*parsed) || (item->size() > 1 && item->front() == '0')) {
                 throw db_error(backend_error_code::protocol_error, std::nullopt, "Redis query cache generation value is invalid");
             }
             result.generations_.push_back(*parsed);

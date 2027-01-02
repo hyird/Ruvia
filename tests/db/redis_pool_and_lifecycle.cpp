@@ -726,8 +726,21 @@ TEST(Ruvia, redis_unsolicited_transaction_replies_retire_before_followup_writes)
 
 TEST(Ruvia, redis_rejected_exec_retires_the_transaction_connection) {
     using namespace ruvia;
-    for (const bool watched : {false, true}) {
-        std::vector<std::string> replies{"+OK\r\n", "+QUEUED\r\n", "-ERR unknown command 'EXEC'\r\n"};
+    struct scenario final {
+        bool watched;
+        const char* queued;
+        const char* exec;
+        backend_error_code expected;
+    };
+    constexpr scenario cases[]{
+        {false, "+QUEUED\r\n", "-ERR unknown command 'EXEC'\r\n", backend_error_code::command_failed},
+        {true, "+QUEUED\r\n", "-ERR unknown command 'EXEC'\r\n", backend_error_code::command_failed},
+        // A queue rejection rules out both successful execution and a WATCH conflict.
+        {false, "-ERR cannot queue command\r\n", "*1\r\n+OK\r\n", backend_error_code::protocol_error},
+        {true, "-ERR cannot queue command\r\n", "*-1\r\n", backend_error_code::protocol_error},
+    };
+    for (const auto& [watched, queued, exec, expected] : cases) {
+        std::vector<std::string> replies{"+OK\r\n", queued, exec};
         if (watched) {
             replies.insert(replies.begin(), "+OK\r\n");
         }
@@ -735,16 +748,17 @@ TEST(Ruvia, redis_rejected_exec_retires_the_transaction_connection) {
         decltype(auto) io = test::new_test_io_context();
         worker_attachment worker(io);
         redis_client client(worker.worker(), test::redis_peer_config(peer.port()));
-        test::drive_backend_client(worker, client, [watched](redis_client& connected) -> task<void> {
+        test::drive_backend_client(worker, client, [watched, expected](redis_client& connected) -> task<void> {
             const auto redis = connected.executor();
+            const auto diagnostic = expected == backend_error_code::command_failed ? "unknown command" : "";
             if (watched) {
                 auto transaction = redis.in_watched_transaction("k", [](redis_watch_session& tx) -> task<void> {
                     tx.queue().set("k", "v");
                     co_return;
                 });
-                co_await expect_redis_error(std::move(transaction), backend_error_code::command_failed, "unknown command");
+                co_await expect_redis_error(std::move(transaction), expected, diagnostic);
             } else {
-                co_await expect_redis_error(redis.multi().set("k", "v").exec(), backend_error_code::command_failed, "unknown command");
+                co_await expect_redis_error(redis.multi().set("k", "v").exec(), expected, diagnostic);
             }
             co_await redis.ping();
         });
