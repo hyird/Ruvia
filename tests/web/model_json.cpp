@@ -1083,6 +1083,9 @@ TEST(Ruvia, json_element_representation_and_discriminator_budgets) {
         expect_format_error_without_issues(ruvia::parse_json<tagged>(wire));
     }
     expect_parse_issue(ruvia::parse_json<tagged>(R"({"type":"empty","type":"empty"})"), parse_code::invalid_format, "type", "duplicate");
+    constexpr std::string_view unknown_tag = R"({"type":"other"})";
+    expect_format_error_without_issues(ruvia::parse_json<tagged>(unknown_tag, {.limits_ = {.max_scanned_tokens_ = 2}}));
+    expect_parse_issue(ruvia::parse_json<tagged>(unknown_tag, {.limits_ = {.max_scanned_tokens_ = 3}}), parse_code::invalid_format, "type", "one_of");
 
     const std::string plain("\"" + std::string(4096, 'x') + "\""), prefix(4094, 'x'), late_esc = "\"" + prefix + "é\\u0000\\n\"";
     constexpr std::size_t one_copy = 4096 + 1024;

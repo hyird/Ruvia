@@ -608,6 +608,10 @@ struct variant_discriminator<tagged_variant<discriminator, case_types...>> final
                 if (matched) {
                     return parsed;
                 }
+                // Only a matched case visits the leading tag as a field value.
+                if (depth >= max_json_depth || !budget.consume_scanned_token()) {
+                    return std::nullopt;
+                }
             } else if (budget.exhausted() || !budget.skip_value(input, depth + 1)) {
                 return std::nullopt;
             }
