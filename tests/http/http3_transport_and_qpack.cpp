@@ -1698,18 +1698,39 @@ TEST(Ruvia, http3_client_reports_requests_beyond_goaway_and_decreasing_cutoffs_a
 }
 
 TEST(Ruvia, http3_goaway_cannot_retry_a_partial_or_qpack_blocked_response) {
-    for (const bool complete : {false, true}) {
+    constexpr std::string_view wire("\x01\x04\x02\0\xd9\x80", 6);
+    for (const auto count : {1U, 2U, 3U, 6U}) {
         http3_peers peers;
         ASSERT_TRUE(peers.exchange_settings());
         http3_event_log request, response;
         ASSERT_TRUE(peers.send_request(0, get_request_head, true, request));
-        const std::string_view wire("\x01\x04\x02\0\xd9\x80", 6);
-        ASSERT_EQ(receive_http3_wire_response(peers, 0, complete ? wire : wire.substr(0, 3), complete, response).status_, ruvia::http3_transport_status::accepted);
+        ASSERT_EQ(receive_http3_wire_response(peers, 0, wire.substr(0, count), count == wire.size(), response).status_, ruvia::http3_transport_status::accepted);
         ASSERT_TRUE(response.headers_.empty());
         const auto result = receive_http3_wire(peers.client_, 3, wire_goaway(0), false, peers.timestamp_, response);
         EXPECT_EQ(result.error_code_, ruvia::http3_error_code::id_error);
         EXPECT_TRUE(response.goaways_.empty() && response.unprocessed_.empty());
     }
+}
+
+TEST(Ruvia, http3_split_response_frame_type_prevents_retry_after_rejection_and_retirement) {
+    using code = ruvia::http3_error_code;
+    constexpr auto accepted = ruvia::http3_transport_status::accepted;
+    http3_peers peers;
+    ASSERT_TRUE(peers.exchange_settings());
+    http3_event_log request, response;
+    ASSERT_TRUE(peers.send_request(0, get_request_head, true, request));
+    // Two-byte HEADERS type followed by the first octet of a two-byte length.
+    ASSERT_EQ(receive_http3_wire_response(peers, 0, "\x40", false, response).status_, accepted);
+    ASSERT_EQ(receive_http3_wire_response(peers, 0, "\x01\x40", false, response).status_, accepted);
+    ASSERT_EQ(peers.client_.shutdown_stream_read(0, code::request_rejected), accepted);
+    drain_events(peers.client_, response);
+    ASSERT_EQ(response.sequence_, "T");
+    EXPECT_EQ(response.transport_actions_.front().origin(), ruvia::http3_transport_action_origin::peer);
+    ASSERT_EQ(peers.client_.close_stream(0, code::request_rejected, std::nullopt), accepted);
+    drain_events(peers.client_, response);
+    EXPECT_EQ(response.sequence_, "TC");
+    EXPECT_EQ(receive_http3_wire(peers.client_, 3, wire_goaway(0), false, peers.timestamp_, response).error_code_, code::id_error);
+    EXPECT_TRUE(response.goaways_.empty() && response.unprocessed_.empty());
 }
 
 TEST(Ruvia, http3_goaway_cannot_exclude_an_interim_response) {

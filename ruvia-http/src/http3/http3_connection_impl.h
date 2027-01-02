@@ -403,7 +403,7 @@ public:
     // --- inbound decoding & callbacks (http3_inbound.cpp) ---------------------
     void reject_received_message(stream_state& stream, http3_error_code error = http3_error_code::message_error, bool fin = false);
     [[nodiscard]] bool peer_rejected_request(const stream_state* stream, http3_error_code error) const noexcept {
-        return role_ == http_connection_role::client && stream && error == http3_error_code::request_rejected && stream->awaiting_response_head();
+        return role_ == http_connection_role::client && stream && error == http3_error_code::request_rejected && stream->awaiting_response_head() && !raw_header_inspector_.receiving_headers(stream->id_);
     }
     void report_unprocessed(stream_state& stream);
     void report_goaway_unprocessed(std::int64_t goaway_id);

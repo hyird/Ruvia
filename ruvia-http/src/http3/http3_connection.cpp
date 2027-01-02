@@ -369,6 +369,12 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
             const bool track_bidi = impl_->role_ == http_connection_role::server || existing != nullptr;
             const bool read_aborted = existing != nullptr && existing->message_.read_aborted();
             inspector_error = impl_->raw_header_inspector_.inspect_stream(*native_id, bytes, track_bidi, read_aborted, input);
+            // A complete HEADERS type identifies a response even if its length
+            // is split across reads, before nghttp3 can begin the section.
+            // Keep that evidence across reset and retirement (RFC 9114 §§4.1.1, 5.2).
+            if (existing && impl_->role_ == http_connection_role::client && existing->awaiting_response_head() && impl_->raw_header_inspector_.receiving_headers(*native_id)) {
+                impl_->highest_response_id_ = (std::max)(impl_->highest_response_id_, *native_id);
+            }
             // RFC 9114 §6.2 permits FIN before a complete stream type.
             if (fin && (*native_id & 2) != 0 && impl_->raw_header_inspector_.incomplete_stream_type(*native_id)) {
                 return {.credit_bytes_ = bytes.size()};
