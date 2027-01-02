@@ -82,11 +82,7 @@ struct process_signal_watcher::impl_type final : std::enable_shared_from_this<im
     }
 
     void worker_stopping() noexcept {
-        if (worker_.is_current()) {
-            cancel_on_worker();
-            return;
-        }
-        defer_cancel();
+        cancel();
     }
 
     // Initiating async_wait may allocate and synchronously reenter shutdown.
@@ -142,8 +138,16 @@ struct process_signal_watcher::impl_type final : std::enable_shared_from_this<im
         }
     }
 
-    void defer_cancel() noexcept {
-        cancelled_.store(true, std::memory_order_release);
+    void cancel() noexcept {
+        // The owner may finish a pending foreign cancellation synchronously.
+        // Foreign callers, including shutdown, only post on the first request.
+        if (worker_.is_current()) {
+            cancel_on_worker();
+            return;
+        }
+        if (cancelled_.exchange(true, std::memory_order_acq_rel) || !worker_.valid()) {
+            return;
+        }
         try {
             (void)worker_.defer_completion([self = shared_from_this()]() noexcept {
                 self->cancel_on_worker();
@@ -153,23 +157,6 @@ struct process_signal_watcher::impl_type final : std::enable_shared_from_this<im
             // signal is guaranteed to release it after a failed handoff.
             report_unhandled_failure("process_signal_watcher::cancel", std::current_exception());
             std::terminate();
-        }
-    }
-
-    void cancel() noexcept {
-        if (cancelled_.exchange(true, std::memory_order_acq_rel)) {
-            if (worker_.is_current()) {
-                cancel_on_worker();
-            }
-            return;
-        }
-        if (!worker_.valid()) {
-            return;
-        }
-        if (worker_.is_current()) {
-            cancel_on_worker();
-        } else {
-            defer_cancel();
         }
     }
 

@@ -93,6 +93,29 @@ struct callback_stop_observer final {
     ruvia::worker_shutdown_registration shutdown_registration_{};
 };
 
+TEST(Ruvia, worker_runtime_reentrant_join_cannot_run_partially_configured_hooks) {
+    ruvia::worker_runtime runtime;
+    struct join_on_move final {
+        explicit join_on_move(ruvia::worker_runtime& runtime) noexcept :
+            runtime_(runtime) {}
+        join_on_move(const join_on_move&) = default;
+        join_on_move(join_on_move&& other) noexcept :
+            runtime_(other.runtime_) {
+            runtime_.join();
+        }
+        void operator()() noexcept {}
+        ruvia::worker_runtime& runtime_;
+    };
+    const join_on_move shutdown(runtime);
+    bool finalized = false;
+    const auto finalize = [&finalized]() noexcept {
+        finalized = true;
+    };
+    EXPECT_THROW(runtime.configure({.finalize_ = finalize, .shutdown_ = shutdown}), std::logic_error);
+    EXPECT_EQ(runtime.state(), state::stopped);
+    EXPECT_FALSE(finalized);
+}
+
 TEST(Ruvia, worker_runtime_reentrant_hook_control_and_cold_drain_contracts) {
     // 1. Canonical reentrant hook move/dtor: query observe_failure() during configure() and reenter finalize().
     {

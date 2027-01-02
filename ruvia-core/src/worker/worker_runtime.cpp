@@ -64,7 +64,7 @@ public:
     struct startup_state final {
         std::condition_variable phase_changed_;
         phase_type phase_{phase_type::pending};
-        bool configured_{false};
+        bool configuration_claimed_{false};
         bool start_called_{false};
     };
 
@@ -127,7 +127,7 @@ public:
             }
             // Only the winner reads the hook; it can then move the target unlocked.
             failure_.hook_claimed_ = delivery == failure_delivery::notify_hook;
-            failure_.observed_ = delivery == failure_delivery::rethrown || (failure_.hook_claimed_ && hooks_.failure_);
+            failure_.observed_ = delivery == failure_delivery::rethrown || (failure_.hook_claimed_ && hooks_ready_ && hooks_.failure_);
             failure_.error_ = failure;
             if (failure_.hook_claimed_) {
                 failure_.hook_thread_ = std::this_thread::get_id();
@@ -190,7 +190,7 @@ public:
         // The caller pins the implementation through reentrant owner destruction.
         // A group join must drain this hook, including its move and destruction.
         const detail::join_dependency reporting(*this);
-        if (auto hook = std::move(hooks_.failure_)) {
+        if (auto hook = take_hook(&worker_runtime_hooks::failure_)) {
             hook(std::move(failure));
         }
         return result;
@@ -206,6 +206,9 @@ public:
             });
             retire_failure_hook = !failure_.hook_claimed_;
             unobserved_failure = failure_.observed_ ? nullptr : std::exchange(failure_.error_, nullptr);
+        }
+        if (!hooks_ready_) {
+            return unobserved_failure;
         }
         hooks_.startup_ = nullptr;
         hooks_.serve_ = nullptr;
@@ -266,7 +269,7 @@ public:
             return;
         }
         try {
-            if (auto hook = std::move(hooks_.serve_)) {
+            if (auto hook = take_hook(&worker_runtime_hooks::serve_)) {
                 hook();
             }
         } catch (...) {
@@ -322,12 +325,12 @@ public:
         try {
             dispatcher_->run_context([this, launch_startup] {
                 if (launch_startup) {
-                    if (auto hook = std::move(hooks_.startup_)) {
+                    if (auto hook = take_hook(&worker_runtime_hooks::startup_)) {
                         hook();
                     }
                 }
             }, report_failure, [this]() noexcept {
-                if (auto hook = std::move(hooks_.shutdown_)) {
+                if (auto hook = take_hook(&worker_runtime_hooks::shutdown_)) {
                     hook();
                 }
             });
@@ -586,7 +589,15 @@ public:
     std::thread::id stop_dispatch_thread_{};
     join_coordination join_;
     group_binding group_;
+    // Publication is serialized with launch, stop and first failure. Once any
+    // wins, hooks_ready_ is immutable and the owning thread can move its hook.
+    bool hooks_ready_{false};
     worker_runtime_hooks hooks_;
+
+    template <typename hook_type>
+    [[nodiscard]] hook_type take_hook(hook_type worker_runtime_hooks::* member) noexcept {
+        return hooks_ready_ ? std::move(hooks_.*member) : hook_type{};
+    }
 };
 
 worker_runtime::worker_runtime(worker_runtime_options options) :
@@ -612,14 +623,24 @@ void worker_runtime::configure(worker_runtime_hooks hooks) {
     const auto impl = impl_;
     {
         std::unique_lock lock(impl->mutex_);
-        if (impl->startup_.configured_ || impl->state_locked() != worker_runtime_state::ready) {
+        if (impl->startup_.configuration_claimed_ || impl->state_locked() != worker_runtime_state::ready || impl->failure_.error_) {
             lock.unlock();
             throw std::logic_error("worker runtime hooks must be configured once before launch");
         }
-        impl->startup_.configured_ = true;
+        impl->startup_.configuration_claimed_ = true;
     }
-    // Configuration precedes publication and launch; callable moves run unlocked.
+    // A target move can reenter start(), fail() or even join(). Never expose
+    // a prefix of the hook set to that lifecycle.
     impl->hooks_ = std::move(hooks);
+    {
+        const std::lock_guard lock(impl->mutex_);
+        if (impl->state_locked() == worker_runtime_state::ready && !impl->failure_.error_) {
+            impl->hooks_ready_ = true;
+            return;
+        }
+    }
+    impl->hooks_ = {};
+    throw std::logic_error("worker runtime left the ready state during hook configuration");
 }
 
 bool worker_runtime::bind_group(worker_group& group) noexcept {
@@ -804,7 +825,7 @@ void detail::borrowed_runtime::report_failure(std::exception_ptr failure) const 
 
 bool detail::borrowed_runtime::run_stop_admission() const noexcept {
     const auto impl = impl_.lock();
-    if (auto hook = std::move(impl->hooks_.stop_admission_)) {
+    if (auto hook = impl->take_hook(&worker_runtime_hooks::stop_admission_)) {
         hook();
         return true;
     }
@@ -813,7 +834,7 @@ bool detail::borrowed_runtime::run_stop_admission() const noexcept {
 
 void detail::borrowed_runtime::run_finalize() const noexcept {
     const auto impl = impl_.lock();
-    if (auto hook = std::move(impl->hooks_.finalize_)) {
+    if (auto hook = impl->take_hook(&worker_runtime_hooks::finalize_)) {
         hook();
     }
 }
