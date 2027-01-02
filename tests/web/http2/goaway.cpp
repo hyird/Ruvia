@@ -18,7 +18,6 @@
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
-#include "controller_fixture.h"
 #include "http_server_fixture.h"
 #include "ruvia/context.h"
 #include "ruvia/http2_connection.h"
@@ -37,42 +36,50 @@ struct obs final {
     std::atomic<std::size_t> uploaded_bytes_{};
 };
 
-void register_routes(ruvia::router& router, obs& state) {
-    {
-        const ruvia::test::controller_fixture fixture([&state](ruvia::routes& routes) {
-            routes.get("/held", [&state](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                state.entered_ = true;
-                state.cancelled_ = co_await ruvia::sleep_for(c.worker(), 3s, c.stop_token()) == ruvia::sleep_status::cancelled;
-                co_return ruvia::response::text("held");
-            });
-            routes.get("/brief", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
-                co_return ruvia::response::text("brief");
-            });
-            routes.get("/large", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
-                co_return ruvia::response::text(std::string(64 * 1024, 'x'));
-            });
-            routes.post("/upload", [&state](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                state.uploaded_bytes_ = (co_await c.body().read_text()).size();
-                ++state.uploads_;
-                co_return ruvia::response::text("uploaded");
-            });
-            routes.get("/stalled", [&state](ruvia::stream_context& c) -> ruvia::task<void> {
-                auto w = co_await c.response().stream_text().commit();
-                if (!w) {
-                    co_return;
-                }
-                co_await w->write("ready");
-                try {
-                    (void)co_await w->sleep(30s);
-                } catch (...) {
-                    state.cancelled_ = true;
-                    throw;
-                }
-            });
-        });
-        router.controller<decltype(fixture)::controller>();
+class goaway_routes final {
+public:
+    static void routes(ruvia::routes& r) {
+        r.get("/held", &goaway_routes::held);
+        r.get("/brief", &goaway_routes::brief);
+        r.get("/large", &goaway_routes::large);
+        r.post("/upload", &goaway_routes::upload);
+        r.get("/stalled", &goaway_routes::stalled);
     }
-}
+
+private:
+    ruvia::task<ruvia::http_response> held(ruvia::buffered_context& c) {
+        auto& state = c.worker_state<obs>();
+        state.entered_ = true;
+        state.cancelled_ = co_await ruvia::sleep_for(c.worker(), 3s, c.stop_token()) == ruvia::sleep_status::cancelled;
+        co_return ruvia::response::text("held");
+    }
+    ruvia::task<ruvia::http_response> brief(ruvia::buffered_context&) {
+        co_return ruvia::response::text("brief");
+    }
+    ruvia::task<ruvia::http_response> large(ruvia::buffered_context&) {
+        co_return ruvia::response::text(std::string(64 * 1024, 'x'));
+    }
+    ruvia::task<ruvia::http_response> upload(ruvia::buffered_context& c) {
+        auto& state = c.worker_state<obs>();
+        state.uploaded_bytes_ = (co_await c.body().read_text()).size();
+        ++state.uploads_;
+        co_return ruvia::response::text("uploaded");
+    }
+    ruvia::task<void> stalled(ruvia::stream_context& c) {
+        auto& state = c.worker_state<obs>();
+        auto w = co_await c.response().stream_text().commit();
+        if (!w) {
+            co_return;
+        }
+        co_await w->write("ready");
+        try {
+            (void)co_await w->sleep(30s);
+        } catch (...) {
+            state.cancelled_ = true;
+            throw;
+        }
+    }
+};
 
 [[nodiscard]] std::string request(std::uint32_t sid, std::string_view path, std::string_view method = "GET") {
     std::string b, w;
@@ -107,7 +114,8 @@ class silent_peer_run final {
 public:
     silent_peer_run(ruvia::server_config cfg, std::string_view reqs, std::optional<std::string_view> settings = std::string_view{}) :
         server_([this](ruvia::router& r) {
-            register_routes(r, state_);
+            r.bind_worker_state(state_);
+            r.controller<goaway_routes>();
         }, {.server_ = std::move(cfg)}),
         socket_(io_) {
         socket_.connect(server_.endpoint());

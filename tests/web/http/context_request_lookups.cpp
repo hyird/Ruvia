@@ -21,7 +21,6 @@
 #include <gtest/gtest.h>
 
 #include "http_server_fixture.h"
-#include "ruvia/app.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/context.h"
 #include "ruvia/http_error.h"
@@ -634,12 +633,16 @@ TEST(Ruvia, context_error_overlay_distinguishes_omitted_and_empty_priority) {
     });
     struct keep_controller final {
         static void routes(ruvia::routes& routes) {
-            routes.get("/keep", [](ruvia::buffered_context& c) {
-                return c.response().invoke_error(ruvia::http_status::conflict);
-            });
-            routes.get("/clear", [](ruvia::buffered_context& c) {
-                return c.response().invoke_error(ruvia::http_status::conflict, {.priority_ = ruvia::http_priority_fields{}});
-            });
+            routes.get("/keep", &keep_controller::keep);
+            routes.get("/clear", &keep_controller::clear);
+        }
+
+    private:
+        ruvia::task<ruvia::http_response> keep(ruvia::buffered_context& c) {
+            return c.response().invoke_error(ruvia::http_status::conflict);
+        }
+        ruvia::task<ruvia::http_response> clear(ruvia::buffered_context& c) {
+            return c.response().invoke_error(ruvia::http_status::conflict, {.priority_ = ruvia::http_priority_fields{}});
         }
     };
     app.controller<keep_controller>();
@@ -695,17 +698,14 @@ private:
     }
 };
 
-[[maybe_unused]] const bool invalid_final_response_registered = [] {
-    ruvia::app().controller<invalid_final_response_controller>();
-    return true;
-}();
-
 }  // namespace final_response_commit_test
 
 namespace context_request_lookups_tests {
 
 TEST(Ruvia, server_answers_an_uncommittable_route_response_with_a_closing_error) {
-    ruvia::test::http_server_fixture server;
+    ruvia::test::standalone_server_runner server([](ruvia::router& router) {
+        router.controller<final_response_commit_test::invalid_final_response_controller>();
+    });
     asio::io_context io;
     asio::ip::tcp::socket client(io);
     client.connect(server.endpoint());

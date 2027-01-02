@@ -32,6 +32,14 @@ constexpr std::size_t large_response_bytes = std::size_t{4} * 1024 * 1024;
 
 class connection_close_routes final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.get("/close/item", &connection_close_routes::item);
+        r.post("/close/large", &connection_close_routes::large);
+        r.websocket("/close/ws", &connection_close_routes::ws_close);
+        r.websocket("/close/ws-read", &connection_close_routes::ws_read);
+    }
+
+private:
     ruvia::task<ruvia::http_response> item(ruvia::buffered_context&) {
         co_return ruvia::response::text("item");
     }
@@ -69,15 +77,7 @@ TEST(Ruvia, server_closes_connections_gracefully) {
 
     ruvia::test::standalone_server_runner server(
         [](ruvia::router& routes) {
-        struct close_controller final {
-            static void routes(ruvia::routes& r) {
-                r.get("/close/item", &connection_close_routes::item);
-                r.post("/close/large", &connection_close_routes::large);
-                r.websocket("/close/ws", &connection_close_routes::ws_close);
-                r.websocket("/close/ws-read", &connection_close_routes::ws_read);
-            }
-        };
-        routes.controller<close_controller>();
+        routes.controller<connection_close_routes>();
     },
         {.server_ = {.idle_timeout_ = idle_timeout, .connection_scan_interval_ = 5ms}, .listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .service_ = ruvia::mixed_http_service{.http_port_ = plain_ep.port(), .https_ = {.port_ = tls_ep.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}}}}}}}});
 

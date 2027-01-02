@@ -150,7 +150,6 @@ ruvia::task<std::string> get_text(ruvia::http_executor client, std::string_view 
 class http3_controller final {
 public:
     static void routes(ruvia::routes& r) {
-        ruvia::test::client_operations::controller::routes(r);
         r.get("/hello", &http3_controller::hello);
         r.post("/echo", &http3_controller::echo);
         r.get("/stream", &http3_controller::stream);
@@ -578,6 +577,7 @@ TEST(Ruvia, a_multi_worker_app_serves_http3_and_closes_it_on_stop) {
     auto& app = ruvia::app();
     std::binary_semaphore started{0};
     app.clear_routes()
+        .controller<ruvia::test::client_operations::controller>()
         .controller<http3_controller>()
         .use<refused_connect_hold>()
         .set_workers({.worker_count_ = 4})

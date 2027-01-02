@@ -53,7 +53,6 @@ struct worker_state final {
 class startup_controller final {
 public:
     static void routes(ruvia::routes& r) {
-        connection_controller::routes(r);
         r.get("/ready", &startup_controller::ready);
         r.post("/limited", &startup_controller::limited, ruvia::body_limit{16});
         r.websocket("/socket", &startup_controller::read_websocket);
@@ -296,7 +295,7 @@ TEST(Ruvia, app_startup_barrier_orders_hooks_and_rolls_back) {
     ruvia::test::tls_identity id("localhost");
     auto state = std::make_shared<startup_state>();
     auto& app = ruvia::app();
-    app.clear_routes().controller<startup_controller>().set_workers({.worker_count_ = 2, .worker_queue_capacity_ = 16}).set_server_config({.max_connections_per_worker_ = 4}).set_trusted_proxies({.cidrs_ = {"::ffff:127.0.0.0/104"}, .trust_x_forwarded_proto_ = true}).disable_blocking_pool().use_worker_state<worker_state>([state] {
+    app.clear_routes().controller<connection_controller>().controller<startup_controller>().set_workers({.worker_count_ = 2, .worker_queue_capacity_ = 16}).set_server_config({.max_connections_per_worker_ = 4}).set_trusted_proxies({.cidrs_ = {"::ffff:127.0.0.0/104"}, .trust_x_forwarded_proto_ = true}).disable_blocking_pool().use_worker_state<worker_state>([state] {
         if (state->outcome_ == startup_outcome::stop_during_worker_startup && !state->worker_startup_blocked_.exchange(true)) {
             state->hook_entered_.release();
             state->release_hook_.acquire();

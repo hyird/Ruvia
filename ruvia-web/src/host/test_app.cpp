@@ -306,7 +306,7 @@ struct test_app::impl_type final {
 
         try {
             auto definitions = configuration_.compile_capabilities();
-            plan_ = detail::compile_route_plan(configuration_, configuration_.prepare_static_root(options_.server_.compression_.has_value()), /*multi_worker=*/false);
+            plan_ = detail::compile_route_plan(configuration_, configuration_.prepare_static_root(options_.server_.compression_.has_value()));
             if (owned_runtime_.has_value()) {
                 owned_runtime_->worker_pool_.start();
             }

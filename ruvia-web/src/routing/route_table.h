@@ -461,8 +461,6 @@ private:
         const inline_member_action* member_;
     };
 
-    using target_binding = std::variant<controller_binding, const callable_descriptor*>;
-
     struct dynamic_node_type;
 
     struct dynamic_static_child_type final {
@@ -490,8 +488,7 @@ private:
     // Cold worker construction data. Prototypes, actions, middleware, predicates
     // and route text borrow the host's sealed declarations, never a worker.
     std::vector<controller_action::factory_type> controllers_;
-    std::vector<target_binding> targets_;
-    std::size_t callable_instance_count_{};
+    std::vector<controller_binding> targets_;
     std::vector<route_entry> routes_;
     // Host instances come first and are shared across routes. Every route
     // method gets its own contiguous block of local instances.
@@ -813,7 +810,7 @@ private:
     // Counts belong to this worker's published routes, never to a stream
     // callback or another router borrowing the same connection.
     mutable std::optional<rate_limiter> limiter_;
-    // Construction order: controllers, copied callables, then middleware.
+    // Construction order: controllers, then middleware.
     std::vector<worker_instance> instances_;
     std::vector<bound_route_target> route_targets_;
     std::vector<route_middleware> middleware_;
@@ -916,7 +913,7 @@ private:
 
 // The sealed configuration must outlive the plan. No worker or controller
 // instances are created while validating declarations.
-[[nodiscard]] compiled_route_plan_ptr_type compile_route_plan(const app_configuration& configuration, std::shared_ptr<static_root_publisher_state> static_root, bool multi_worker);
+[[nodiscard]] compiled_route_plan_ptr_type compile_route_plan(const app_configuration& configuration, std::shared_ptr<static_root_publisher_state> static_root);
 
 // Pin configured callables before entering the application lock: publication
 // only swaps owning pointers, and router views borrow an address-stable owner.

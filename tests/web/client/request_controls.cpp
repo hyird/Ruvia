@@ -16,7 +16,6 @@
 #include <asio/ssl/stream.hpp>
 #include <gtest/gtest.h>
 
-#include "controller_fixture.h"
 #include "http_client_fixture.h"
 #include "http_client_result.h"
 #include "http_server_fixture.h"
@@ -677,16 +676,24 @@ TEST(Ruvia, http1_client_empty_accept_encoding_requests_identity) {
     ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
         return [](asio::io_context& io_ref, ruvia::worker_ref loop_ref, ruvia::worker_ref worker_val, const std::string& rep, std::vector<std::optional<std::string>>& encs) -> ruvia::task<void> {
             ruvia::test::tcp_port_reservation port(io_ref);
+            struct representation_state final {
+                const std::string& body;
+                std::vector<std::optional<std::string>>& encodings;
+            } state{rep, encs};
+            struct representation_controller final {
+                static void routes(ruvia::routes& r) {
+                    r.add("GET", "/representation", &representation_controller::inspect);
+                }
+
+            private:
+                ruvia::task<ruvia::http_response> inspect(ruvia::buffered_context& c) {
+                    auto& request = c.worker_state<representation_state>();
+                    request.encodings.emplace_back(c.request().header("Accept-Encoding"));
+                    co_return ruvia::response::text(request.body);
+                }
+            };
             ruvia::router routes(worker_val);
-            {
-                const ruvia::test::controller_fixture fixture([&](ruvia::routes& r) {
-                    r.add("GET", "/representation", [&](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                        encs.emplace_back(c.request().header("Accept-Encoding"));
-                        co_return ruvia::response::text(rep);
-                    });
-                });
-                routes.controller<decltype(fixture)::controller>();
-            }
+            routes.bind_worker_state(state).controller<representation_controller>();
             routes.freeze();
             ruvia::http_server server(loop_ref, {.request_stream_ = [&](ruvia::request_stream& s) {
                 return routes.dispatch(s);

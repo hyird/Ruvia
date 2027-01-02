@@ -268,7 +268,7 @@ listener_resources prepare_listener_resources(std::span<listener_entry> entries,
     listener_resources resources;
     const auto count = run.validation_.worker_count_;
     if (!run.active_plan_ && std::ranges::any_of(entries, listener_uses_routes, &listener_entry::definition_)) {
-        resources.plan_ = compile_route_plan(run.configuration_, run.static_root_, count > 1);
+        resources.plan_ = compile_route_plan(run.configuration_, run.static_root_);
     }
     resources.sessions_ = prepare_listener_sessions(entries, count, run.observe_client_hello_);
     return resources;

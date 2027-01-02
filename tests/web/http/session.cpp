@@ -15,7 +15,6 @@
 #include <gtest/gtest.h>
 
 #include "http_server_fixture.h"
-#include "ruvia/app.h"
 #include "ruvia/context.h"
 #include "ruvia/crypto.h"
 #include "ruvia/middleware.h"
@@ -143,11 +142,6 @@ private:
         co_return;
     }
 };
-
-[[maybe_unused]] const bool session_commit_registered = [] {
-    ruvia::app().controller<session_commit_controller>();
-    return true;
-}();
 
 class memory_session_controller final {
 public:
@@ -354,7 +348,9 @@ TEST(Ruvia, session_middleware_lifecycle_csrf_buffered_conflict_and_factory) {
 
 TEST(Ruvia, session_rotation_conflict_blocks_stream_head_and_websocket_handshake) {
     asio::io_context io;
-    ruvia::test::http_server_fixture server;
+    ruvia::test::standalone_server_runner server([](ruvia::router& router) {
+        router.controller<session_commit_controller>();
+    });
     const auto stream_wire = ruvia::test::exchange(io, server.endpoint(), "GET /mem-session/stream HTTP/1.1\r\nHost: localhost\r\nCookie: sid=" + ruvia::session_cookie_policy::generate_id() + "\r\nConnection: close\r\n\r\n");
     EXPECT_TRUE(stream_wire.starts_with("HTTP/1.1 409 ") && stream_wire.find("session_conflict") != std::string::npos && stream_wire.find("stream opened") == std::string::npos && stream_wire.find("Set-Cookie:") == std::string::npos);
 

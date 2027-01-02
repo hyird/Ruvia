@@ -24,11 +24,11 @@
 #include <asio.hpp>
 #include <gtest/gtest.h>
 
-#include "controller_fixture.h"
 #include "db/cache_test_support.h"
 #include "db/handler_deadline.h"
 #include "db_pipeline_harness.h"
 #include "http_server_fixture.h"
+#include "route_test_state.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/db_client.h"
@@ -940,31 +940,36 @@ TEST(Ruvia, db_stream_cannot_publish_a_lease_after_request_scope_seals) {
 #else
     peer_type peer({{.rows_ = {"row"}, .deferred_ = true}}, peer_type::after_startup::idle);
 #endif
-    test_app app;
-    {
-        const ruvia::test::controller_fixture fixture([&peer](ruvia::routes& routes) {
-            routes.get("/stream", [&peer](buffered_context& c) -> task<http_response> {
-                const auto services = c.worker_services();
-                task_group group(services.worker());
-                const auto open = [&c]() -> task<void> {
-                    (void)co_await db(c).query_stream("SELECT v FROM records");
-                };
-                group.spawn(open());
-                services.capability_scope().seal();
-                peer.release_replies();
-                try {
-                    co_await group.join();
-                } catch (const db_error& error) {
-                    if (error.code() == backend_error_code::closing) {
-                        co_return response::text("closed");
-                    }
-                    throw;
+    class sealed_scope_controller final {
+    public:
+        static void routes(ruvia::routes& r) {
+            r.get("/stream", &sealed_scope_controller::stream);
+        }
+
+    private:
+        task<http_response> stream(buffered_context& c) {
+            auto& backend = *c.state().get<peer_type*>();
+            const auto services = c.worker_services();
+            task_group group(services.worker());
+            const auto open = [&c]() -> task<void> {
+                (void)co_await db(c).query_stream("SELECT v FROM records");
+            };
+            group.spawn(open());
+            services.capability_scope().seal();
+            backend.release_replies();
+            try {
+                co_await group.join();
+            } catch (const db_error& error) {
+                if (error.code() == backend_error_code::closing) {
+                    co_return response::text("closed");
                 }
-                co_return response::text("published");
-            });
-        });
-        app.install(use_db(retry_test_config(peer))).controller<decltype(fixture)::controller>();
-    }
+                throw;
+            }
+            co_return response::text("published");
+        }
+    };
+    test_app app;
+    app.install(use_db(retry_test_config(peer))).use(ruvia::test::provide_state{&peer}).controller<sealed_scope_controller>();
     const auto result = app.dispatch(test_request::get("/stream"));
     EXPECT_EQ(result.body(), "closed");
 }

@@ -128,11 +128,15 @@ group_host make_observer_group(const ruvia::listen_config& listener, observed_re
         2,
         [sink, typed_h2](const ruvia::worker_ref& worker) {
         auto routes = std::make_shared<ruvia::router>(worker);
-        struct id_controller final {
+        class id_controller final {
+        public:
             static void routes(ruvia::routes& r) {
-                r.get("/id", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                    co_return ruvia::response::text(std::to_string(c.transport().connection().connection_id()));
-                });
+                r.get("/id", &id_controller::id);
+            }
+
+        private:
+            ruvia::task<ruvia::http_response> id(ruvia::buffered_context& c) {
+                co_return ruvia::response::text(std::to_string(c.transport().connection().connection_id()));
             }
         };
         routes->controller<id_controller>();
@@ -501,24 +505,29 @@ TEST(Ruvia, access_log_record_exposes_observability_fields_and_outbound_io_metri
     std::vector<captured_access> logs;
     ruvia::test::standalone_server_runner server(
         [](ruvia::router& router) {
-        struct users_controller final {
+        class users_controller final {
+        public:
             static void routes(ruvia::routes& r) {
-                r.get("/users/:id", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                    co_return ruvia::response::text("user-" + std::string(c.request().param("id").value_or("")));
-                });
-                r.get("/metrics", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                    auto* const m = c.worker_services().io_metrics();
-                    {
-                        const ruvia::scoped_request_io_timer t1(m, "search");
-                    }
-                    {
-                        const ruvia::scoped_request_io_timer t2(m, "search");
-                    }
-                    {
-                        const ruvia::scoped_request_io_timer t3(m, "db");
-                    }
-                    co_return ruvia::response::text("ok");
-                });
+                r.get("/users/:id", &users_controller::user);
+                r.get("/metrics", &users_controller::metrics);
+            }
+
+        private:
+            ruvia::task<ruvia::http_response> user(ruvia::buffered_context& c) {
+                co_return ruvia::response::text("user-" + std::string(c.request().param("id").value_or("")));
+            }
+            ruvia::task<ruvia::http_response> metrics(ruvia::buffered_context& c) {
+                auto* const m = c.worker_services().io_metrics();
+                {
+                    const ruvia::scoped_request_io_timer t1(m, "search");
+                }
+                {
+                    const ruvia::scoped_request_io_timer t2(m, "search");
+                }
+                {
+                    const ruvia::scoped_request_io_timer t3(m, "db");
+                }
+                co_return ruvia::response::text("ok");
             }
         };
         router.controller<users_controller>();

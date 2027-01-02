@@ -635,9 +635,12 @@ TEST(Ruvia, http3_direct_dial_excludes_admission_timeout_from_quic_handshake) {
     ruvia::test::standalone_server_runner server([](ruvia::router& router) {
         struct direct_controller final {
             static void routes(ruvia::routes& r) {
-                r.get("/direct", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
-                    co_return ruvia::response::text("direct");
-                });
+                r.get("/direct", &direct_controller::direct);
+            }
+
+        private:
+            ruvia::task<ruvia::http_response> direct(ruvia::buffered_context&) {
+                co_return ruvia::response::text("direct");
             }
         };
         router.controller<direct_controller>();

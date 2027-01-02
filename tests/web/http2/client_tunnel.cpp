@@ -25,7 +25,6 @@
 #include "content_decoding_fixture.h"
 #include "http_client_result.h"
 #include "http_server_fixture.h"
-#include "ruvia/app.h"
 #include "ruvia/connection_info.h"
 #include "ruvia/context.h"
 #include "ruvia/http2_connection.h"
@@ -34,6 +33,7 @@
 #include "ruvia/http_server.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/request_stream.h"
+#include "ruvia/router.h"
 #include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
@@ -56,14 +56,6 @@ struct tunnel_obs final {
     }
 };
 
-const auto obs_ptr = std::make_shared<tunnel_obs>();
-[[maybe_unused]] const bool obs_reg = [] {
-    ruvia::app().use_worker_state<std::shared_ptr<tunnel_obs>>([] {
-        return obs_ptr;
-    });
-    return true;
-}();
-
 class client_tunnel_routes final {
 public:
     static void routes(ruvia::routes& r) {
@@ -77,7 +69,7 @@ public:
 
 private:
     ruvia::task<void> echo(ruvia::upgraded_context& c, ruvia::http_tunnel& tunnel) {
-        auto& o = *c.worker_state<std::shared_ptr<tunnel_obs>>();
+        auto& o = c.worker_state<tunnel_obs>();
         {
             std::lock_guard lock(o.mutex_);
             o.bytes_.clear();
@@ -153,11 +145,6 @@ private:
     }
 };
 
-[[maybe_unused]] const bool client_tunnel_routes_reg = [] {
-    ruvia::app().controller<client_tunnel_routes>();
-    return true;
-}();
-
 [[nodiscard]] ruvia::http_client_config h2_cfg(std::string_view url) {
     return {.base_url_ = std::string(url), .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = 5s, .max_response_bytes_ = 16384, .versions_ = {.http1_ = false}};
 }
@@ -216,8 +203,11 @@ asio::awaitable<void> serve_h2_connect_peer(asio::ip::tcp::socket socket, const 
 }
 
 TEST(Ruvia, http2_client_tunnel_and_capsule_lifecycle) {
-    ruvia::test::http_server_fixture server;
-    obs_ptr->reset_seen_ = false;
+    tunnel_obs obs;
+    ruvia::test::standalone_server_runner server([&](ruvia::router& router) {
+        router.bind_worker_state(obs);
+        router.controller<client_tunnel_routes>();
+    });
     ruvia::test::run_on_loop([&](const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
         std::optional<ruvia::http_client_tunnel> retained_tunnel;
         std::optional<ruvia::http_capsule> retained_capsule;
@@ -230,7 +220,7 @@ TEST(Ruvia, http2_client_tunnel_and_capsule_lifecycle) {
             try {
                 // 1. CONNECT & extended CONNECT: cold input ownership, duplex, half-close, abort, sibling survival.
                 for (unsigned round = 0; round != 4; ++round) {
-                    obs_ptr->finish_first_ = round >= 2;
+                    obs.finish_first_ = round >= 2;
                     std::string auth(round == 1 ? "proxy.test" : "client-target.test:443");
                     auto cold = origin.connect(auth).protocol(round == 1 ? "test-protocol" : "").target(round == 1 ? "/tunnel" : "").open();
                     auth.assign("mutated");
@@ -247,7 +237,7 @@ TEST(Ruvia, http2_client_tunnel_and_capsule_lifecycle) {
                             out.append(reinterpret_cast<const char*>(b->data()), b->size());
                         }
                     };
-                    if (obs_ptr->finish_first_) {
+                    if (obs.finish_first_) {
                         co_await read_all(tunnel, echoed);
                         EXPECT_EQ(echoed, "greeting");
                     }
@@ -264,7 +254,7 @@ TEST(Ruvia, http2_client_tunnel_and_capsule_lifecycle) {
                     }
                     const std::string payload(100003, 't');
                     ruvia::task_group readers(worker);
-                    if (!obs_ptr->finish_first_) {
+                    if (!obs.finish_first_) {
                         readers.spawn(read_all(tunnel, echoed));
                     }
                     std::exception_ptr write_failure;
@@ -285,12 +275,12 @@ TEST(Ruvia, http2_client_tunnel_and_capsule_lifecycle) {
                     if (write_failure) {
                         std::rethrow_exception(write_failure);
                     }
-                    if (!obs_ptr->finish_first_) {
+                    if (!obs.finish_first_) {
                         EXPECT_EQ(echoed, payload);
                         EXPECT_EQ(tunnel.stream().bytes_sent(), payload.size());
                         EXPECT_EQ(tunnel.stream().bytes_received(), payload.size());
                     }
-                    EXPECT_TRUE(co_await get_text(origin, "/sibling") == "sibling" && obs_ptr->received() == payload && obs_ptr->eof_);
+                    EXPECT_TRUE(co_await get_text(origin, "/sibling") == "sibling" && obs.received() == payload && obs.eof_);
                 }
                 // 2. Capsule stream binary/empty/cold-copy + non-datagram route rejection + owner destruction.
                 {
@@ -375,7 +365,7 @@ TEST(Ruvia, http2_client_tunnel_and_capsule_lifecycle) {
         }
     });
     server.finish();
-    EXPECT_TRUE(obs_ptr->reset_seen_);
+    EXPECT_TRUE(obs.reset_seen_);
 }
 
 TEST(Ruvia, http2_client_udp_tunnel_malformed_capsules_and_stale_session) {

@@ -2,19 +2,15 @@
 
 #include <concepts>
 #include <cstddef>
-#include <functional>
 #include <memory>
 #include <stdexcept>
-#include <tuple>
 #include <type_traits>
-#include <utility>
 
 #include "ruvia/context.h"
 #include "ruvia/detail/route_registration.h"
 #include "ruvia/http_response.h"
 #include "ruvia/middleware.h"
 #include "ruvia/model_binding.h"
-#include "ruvia/move_only_function.h"
 #include "ruvia/task.h"
 #include "ruvia/validation_issue.h"
 #include "ruvia/worker_services.h"
@@ -151,8 +147,7 @@ constexpr auto route_models() noexcept {
     return (route_model_arguments<false>{} + ... + modifier_models<modifier_types>());
 }
 
-// Extract exact return type and parameter list from member pointers, function
-// pointers, move_only_function, and non-overloaded callables/lambdas.
+// Only methods invocable on a worker-local controller lvalue are eligible.
 template <typename t_type>
 struct member_function_traits final {
     static constexpr bool valid = false;
@@ -177,62 +172,6 @@ RUVIA_DETAIL_MEMBER_TRAITS(& noexcept)
 RUVIA_DETAIL_MEMBER_TRAITS(const& noexcept)
 
 #undef RUVIA_DETAIL_MEMBER_TRAITS
-
-template <typename t_type>
-struct handler_signature final {
-    static constexpr bool valid = false;
-    static constexpr bool is_member = false;
-};
-
-template <typename method_type>
-    requires member_function_traits<method_type>::valid
-struct handler_signature<method_type> final {
-    using method = member_function_traits<method_type>;
-    static constexpr bool valid = true;
-    static constexpr bool is_member = true;
-    using controller_type = typename method::owner_type;
-    using return_type = typename method::return_type;
-    using args_list = typename method::args_list;
-};
-
-template <bool nonthrowing, typename result_type, typename... args_types>
-struct handler_signature<result_type (*)(args_types...) noexcept(nonthrowing)> final {
-    static constexpr bool valid = true;
-    static constexpr bool is_member = false;
-    using return_type = result_type;
-    using args_list = route_type_list<args_types...>;
-};
-
-template <typename sig_type>
-struct plain_function_decomp final {
-    static constexpr bool valid = false;
-};
-
-template <typename result_type, typename... args_types>
-struct plain_function_decomp<result_type(args_types...)> final {
-    static constexpr bool valid = true;
-    using return_type = result_type;
-    using args_list = route_type_list<args_types...>;
-};
-
-template <typename stored_signature>
-struct handler_signature<move_only_function<stored_signature>> final {
-    using decomp = plain_function_decomp<typename function_signature<stored_signature>::plain_type>;
-    static constexpr bool valid = decomp::valid;
-    static constexpr bool is_member = false;
-    using return_type = typename decomp::return_type;
-    using args_list = typename decomp::args_list;
-};
-
-template <typename functor_type>
-    requires(std::is_class_v<functor_type> && !is_move_only_function_v<functor_type> && requires { &functor_type::operator(); } && member_function_traits<decltype(&functor_type::operator())>::valid)
-struct handler_signature<functor_type> final {
-    using op = member_function_traits<decltype(&functor_type::operator())>;
-    static constexpr bool valid = true;
-    static constexpr bool is_member = false;
-    using return_type = typename op::return_type;
-    using args_list = typename op::args_list;
-};
 
 template <typename param_type>
 inline constexpr bool is_const_model_ref = std::is_lvalue_reference_v<param_type> && std::is_const_v<std::remove_reference_t<param_type>> && !std::is_volatile_v<std::remove_reference_t<param_type>>;
@@ -289,25 +228,9 @@ template <typename raw_handler_type, typename explicit_models_type, typename ses
 struct route_binding final {
 private:
     using handler_type = std::decay_t<raw_handler_type>;
-    using sig = handler_signature<handler_type>;
-
-    static consteval bool check_controller() {
-        if constexpr (!sig::valid || !sig::is_member) {
-            return true;
-        } else {
-            return route_controller<typename sig::controller_type>;
-        }
-    }
-
-    static consteval auto parse_params() {
-        if constexpr (!sig::valid) {
-            return parse_route_params<session_type, void, route_type_list<>>{};
-        } else {
-            return parse_route_params<session_type, typename sig::return_type, typename sig::args_list>{};
-        }
-    }
-
-    using parsed = decltype(parse_params());
+    using sig = member_function_traits<handler_type>;
+    using controller = typename sig::owner_type;
+    using parsed = parse_route_params<session_type, typename sig::return_type, typename sig::args_list>;
     using explicit_list = typename explicit_models_type::models_list;
     using requested_list = typename parsed::requested_models;
     using unbound_list = typename route_type_list_difference<requested_list, explicit_list>::type;
@@ -328,7 +251,6 @@ private:
     static constexpr bool upgraded = !std::is_void_v<session_type>;
 
 public:
-    static constexpr bool is_member = sig::is_member;
     static constexpr bool buffered = parsed::buffered;
     using context_type = std::conditional_t<buffered, buffered_context, stream_context>;
     using task_type = std::conditional_t<buffered, task<http_response>, task<void>>;
@@ -339,62 +261,48 @@ public:
     using invoke_fn_type = std::conditional_t<buffered, route_handler::invoke_type, route_stream_handler::invoke_type>;
 
     static consteval bool valid() {
-        return sig::valid && check_controller() && check_models();
+        return route_controller<controller> && check_models();
     }
 
-    template <typename fn_type>
-    [[nodiscard]] static staged_route_target bind_target(fn_type&& handler)
+    [[nodiscard]] static controller_action bind_target(handler_type handler)
         requires(valid())
     {
-        if (is_null_callable(handler)) {
+        if (handler == nullptr) {
             throw std::invalid_argument("route handler must not be empty");
         }
-        if constexpr (is_member) {
-            using controller = typename sig::controller_type;
-            return controller_action{
-                .type_key_ = type_key<controller>(),
-                .create_ = [] {
-                return erase_worker_instance(std::make_unique<controller>());
-            },
-                .member_ = inline_member_action::make(handler),
-            };
-        } else {
-            return callable_descriptor::make(std::forward<fn_type>(handler));
-        }
+        return {
+            .type_key_ = type_key<controller>(),
+            .create_ = [] {
+            return erase_worker_instance(std::make_unique<controller>());
+        },
+            .member_ = inline_member_action::make(handler),
+        };
     }
 
 private:
-    template <typename invoke_callable, typename... model_types>
-    static decltype(auto) invoke_with_models(invoke_callable&& fn, context_type& c, route_type_list<model_types...>) {
+    template <typename... model_types>
+    static decltype(auto) invoke_with_models(const bound_route_target& bound, context_type& c, route_type_list<model_types...>) {
+        auto& instance = *static_cast<controller*>(bound.instance_);
+        const auto member = bound.action_->template as<handler_type>();
         if constexpr (upgraded) {
             auto [upgraded_context_value, session] = require_route_upgrade<session_type>(c);
-            return fn(upgraded_context_value, session, validated_model<model_types>(c)...);
+            return (instance.*member)(upgraded_context_value, session, validated_model<model_types>(c)...);
         } else {
-            return fn(c, validated_model<model_types>(c)...);
+            return (instance.*member)(c, validated_model<model_types>(c)...);
         }
     }
 
-    template <typename invoke_callable>
-    static task_type adapt_result(invoke_callable fn, context_type& c) {
+    static task_type adapt_result(const bound_route_target& bound, context_type& c) {
         using result = typename sig::return_type;
         if constexpr (std::same_as<result, void>) {
-            invoke_with_models(fn, c, requested_list{});
+            invoke_with_models(bound, c, requested_list{});
             co_return;
         } else if constexpr (std::same_as<result, http_response>) {
-            co_return invoke_with_models(fn, c, requested_list{});
+            co_return invoke_with_models(bound, c, requested_list{});
         } else if constexpr (unwrapped_task<result>::is_task) {
-            co_return response::json(co_await invoke_with_models(fn, c, requested_list{}));
+            co_return response::json(co_await invoke_with_models(bound, c, requested_list{}));
         } else {
-            co_return response::json(invoke_with_models(fn, c, requested_list{}));
-        }
-    }
-
-    template <typename invoke_callable>
-    static task_type dispatch_callable(invoke_callable&& fn, context_type& c) {
-        if constexpr (std::same_as<typename sig::return_type, task_type>) {
-            return invoke_with_models(fn, c, requested_list{});
-        } else {
-            return adapt_result(std::forward<invoke_callable>(fn), c);
+            co_return response::json(invoke_with_models(bound, c, requested_list{}));
         }
     }
 
@@ -402,29 +310,14 @@ public:
     [[nodiscard]] static invoke_fn_type thunk() noexcept
         requires(valid())
     {
-        if constexpr (is_member) {
-            using ctrl = typename sig::controller_type;
-            return +[](void* raw_target, context_type& c) -> task_type {
-                const auto& bound = *static_cast<const bound_route_target*>(raw_target);
-                auto& instance = *static_cast<ctrl*>(bound.instance_);
-                const auto member = bound.action_->template as<handler_type>();
-                return dispatch_callable(
-                    [&instance, member](auto&... args) -> decltype(auto) {
-                    return (instance.*member)(args...);
-                },
-                    c);
-            };
-        } else {
-            return +[](void* raw_target, context_type& c) -> task_type {
-                const auto& bound = *static_cast<const bound_route_target*>(raw_target);
-                auto& callable = *static_cast<handler_type*>(bound.instance_);
-                return dispatch_callable(
-                    [&callable](auto&... args) -> decltype(auto) {
-                    return std::invoke(callable, args...);
-                },
-                    c);
-            };
-        }
+        return +[](void* raw_target, context_type& c) -> task_type {
+            const auto& bound = *static_cast<const bound_route_target*>(raw_target);
+            if constexpr (std::same_as<typename sig::return_type, task_type>) {
+                return invoke_with_models(bound, c, requested_list{});
+            } else {
+                return adapt_result(bound, c);
+            }
+        };
     }
 };
 

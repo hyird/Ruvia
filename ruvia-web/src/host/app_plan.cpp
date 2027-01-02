@@ -47,7 +47,7 @@ struct application_plan final {
         throw std::invalid_argument("document root refresh cannot run while the blocking pool is disabled");
     }
     auto root = config.configuration_.prepare_static_root(prepared_options.server_.compression_.has_value());
-    auto routes = routed ? compile_route_plan(config.configuration_, root, config.options_.worker_count_ > 1) : nullptr;
+    auto routes = routed ? compile_route_plan(config.configuration_, root) : nullptr;
     return {
         .static_root_ = std::move(root),
         .server_ = validate_http_server_configuration(config.listeners_, std::move(prepared_options)),

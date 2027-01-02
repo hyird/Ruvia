@@ -13,8 +13,8 @@
 #include <sys/socket.h>
 #endif
 
-#include "controller_fixture.h"
 #include "request_stream_fixture.h"
+#include "route_test_state.h"
 #include "ruvia/routes.h"
 #include "ruvia/server_connection.h"
 #include "ruvia/static_root.h"
@@ -44,11 +44,14 @@ public:
         r.get("/limited", &transaction_controller::ready, ruvia::rate_limit({.max_requests_ = 1, .window_ = std::chrono::milliseconds(600000)}));
     }
 
-    transaction_controller() {
-        if (ctl_worker().is_current()) {
-            throw std::logic_error("route preparation blocked the caller worker");
+private:
+    struct preparation_guard final {
+        preparation_guard() {
+            if (ctl_worker().is_current()) {
+                throw std::logic_error("route preparation blocked the caller worker");
+            }
         }
-    }
+    } guard_;
     ruvia::task<ruvia::http_response> ready(ruvia::buffered_context&) {
         co_return ruvia::response::text("ready");
     }
@@ -198,14 +201,24 @@ TEST(Ruvia, first_routed_listener_retires_partial_and_cancelled_bindings_before_
     ruvia::static_root_publisher root({.root_ = dir.path(), .refresh_interval_ = std::nullopt});
     asio::io_context io;
     ruvia::test::tcp_port_reservation raw(io), routed(io);
-    const auto state = std::make_shared<binding_observation>();
+    auto state = std::make_shared<binding_observation>();
     auto& app = ruvia::app();
     arm_raw(app, 2, {{.address_ = "127.0.0.1", .service_ = ruvia::connection_service{.port_ = raw.endpoint().port()}}});
     {
-        const ruvia::test::controller_fixture fixture([&state](ruvia::routes& r) {
-            r.get("/ready", &transaction_controller::ready, fallible_binding(state));
-        });
-        app.set_static_root(root).clear_routes().controller<decltype(fixture)::controller>();
+        class fallible_controller final {
+        public:
+            static void routes(ruvia::routes& r) {
+                auto& state = ruvia::test::registration_state<std::shared_ptr<binding_observation>>::get();
+                r.get("/ready", &fallible_controller::ready, fallible_binding(state));
+            }
+
+        private:
+            ruvia::task<ruvia::http_response> ready(ruvia::buffered_context&) {
+                co_return ruvia::response::text("ready");
+            }
+        };
+        const ruvia::test::registration_state scope(state);
+        app.set_static_root(root).clear_routes().controller<fallible_controller>();
     }
     const ruvia::listen_config added{.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = routed.endpoint().port()}};
     {

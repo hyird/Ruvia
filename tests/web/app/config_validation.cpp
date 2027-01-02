@@ -915,11 +915,15 @@ TEST(Ruvia, standalone_dispatch_proxy_rate_limit_and_cross_host_listener_validat
     rt.run([](ruvia::worker_ref loop, std::unique_ptr<ruvia::http_server>& target, std::uint16_t p) -> ruvia::task<void> {
         auto routes = std::make_shared<ruvia::router>(loop);
         routes->use(ruvia::rate_limit({.max_requests_ = 1, .window_ = std::chrono::minutes(1)}));
-        struct route_controller final {
+        class route_controller final {
+        public:
             static void routes(ruvia::routes& r) {
-                r.add("GET", "/", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
-                    co_return ruvia::response::text("allowed");
-                });
+                r.add("GET", "/", &route_controller::allowed);
+            }
+
+        private:
+            ruvia::task<ruvia::http_response> allowed(ruvia::buffered_context&) {
+                co_return ruvia::response::text("allowed");
             }
         };
         routes->controller<route_controller>();

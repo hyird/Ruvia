@@ -6,7 +6,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -21,11 +20,12 @@
 
 #include "http_client_result.h"
 #include "http_server_fixture.h"
-#include "ruvia/app.h"
+#include "route_test_state.h"
 #include "ruvia/context.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http_client.h"
 #include "ruvia/model_json.h"
+#include "ruvia/router.h"
 #include "ruvia/routes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/worker_ref.h"
@@ -44,14 +44,6 @@ struct stream_obs final {
     std::atomic<int> late_upload_result_{};
 };
 
-const auto obs_ptr = std::make_shared<stream_obs>();
-[[maybe_unused]] const bool obs_registered = [] {
-    ruvia::app().use_worker_state<std::shared_ptr<stream_obs>>([] {
-        return obs_ptr;
-    });
-    return true;
-}();
-
 class sleeping_stream_routes final {
 public:
     static void routes(ruvia::routes& r) {
@@ -69,7 +61,7 @@ public:
 
 private:
     ruvia::task<void> head_sse(ruvia::stream_context& c) {
-        auto& obs = *c.worker_state<std::shared_ptr<stream_obs>>();
+        auto& obs = *c.state().get<stream_obs*>();
         const ruvia::http_header_view th[] = {{"Trailer", "X-Complete"}};
         const auto status = c.request().query("not-modified").has_value() ? std::optional(ruvia::http_status::not_modified) : std::nullopt;
         auto w = co_await c.response().stream_sse({.status_ = status, .headers_ = th}).commit();
@@ -96,7 +88,7 @@ private:
         while (auto chunk = co_await reader.read()) {
             body.append(ruvia::as_chars(*chunk));
         }
-        c.worker_state<std::shared_ptr<stream_obs>>()->late_upload_result_ = body == "late upload" ? 1 : -1;
+        c.state().get<stream_obs*>()->late_upload_result_ = body == "late upload" ? 1 : -1;
     }
     ruvia::task<void> post_sse(ruvia::stream_context& c) {
         const auto received = co_await c.body().read_text();
@@ -122,7 +114,7 @@ private:
         co_return ruvia::response::text(std::to_string(n));
     }
     ruvia::task<void> quiet_sse(ruvia::stream_context& c) {
-        auto& obs = *c.worker_state<std::shared_ptr<stream_obs>>();
+        auto& obs = *c.state().get<stream_obs*>();
         auto w = co_await c.response().stream_sse().commit();
         if (!w) {
             co_return;
@@ -147,7 +139,7 @@ private:
         obs.sse_finished_ = true;
     }
     ruvia::task<void> sleeping(ruvia::stream_context& c) {
-        auto& obs = *c.worker_state<std::shared_ptr<stream_obs>>();
+        auto& obs = *c.state().get<stream_obs*>();
         auto w = co_await c.response().stream_text().commit();
         if (!w) {
             co_return;
@@ -174,11 +166,6 @@ private:
         co_await w->write("second\n");
     }
 };
-
-[[maybe_unused]] const bool stream_routes_reg = [] {
-    ruvia::app().controller<sleeping_stream_routes>();
-    return true;
-}();
 
 std::string header_block(std::string_view method, std::string_view path, std::optional<std::size_t> cl = std::nullopt, bool expect_continue = false) {
     std::string b;
@@ -304,10 +291,13 @@ void wait_until(pred_type&& pred) {
 
 TEST(Ruvia, http2_stream_disconnect_reset_and_sibling_preservation) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server;
-    const auto stats_before = ruvia::app().stats();
+    stream_obs obs;
+    ruvia::test::standalone_server_runner server([&obs](ruvia::http_server& host) {
+        host.use(ruvia::test::provide_state{&obs}).controller<sleeping_stream_routes>();
+    });
+    const auto stats_before = server.stats();
     for (int mode = 0; mode != 3; ++mode) {
-        obs_ptr->sleep_failed_ = obs_ptr->sleep_elapsed_ = false;
+        obs.sleep_failed_ = obs.sleep_elapsed_ = false;
         const bool reset_mode = mode == 2;
         auto client = connect_and_send(io, server.endpoint(), request_wire("GET", reset_mode ? "/http2-quiet-sse?writer=1" : "/http2-sleeping-stream"));
         EXPECT_EQ(read_first_data(client), reset_mode ? "data: ready\n\n" : "first\n");
@@ -323,25 +313,25 @@ TEST(Ruvia, http2_stream_disconnect_reset_and_sibling_preservation) {
         if (!reset_mode) {
             client.close();
         }
-        wait_until([] {
-            return obs_ptr->sleep_failed_.load();
+        wait_until([&obs] {
+            return obs.sleep_failed_.load();
         });
-        EXPECT_TRUE(obs_ptr->sleep_failed_ && !obs_ptr->sleep_elapsed_);
+        EXPECT_TRUE(obs.sleep_failed_ && !obs.sleep_elapsed_);
     }
 
     {
-        obs_ptr->reset_write_failed_ = false;
+        obs.reset_write_failed_ = false;
         auto client = connect_and_send(io, server.endpoint(), request_wire("GET", "/http2-sleeping-stream?batch=1"));
         EXPECT_EQ(read_first_data(client), "first\n");
         std::string rst;
         append_frame(rst, ruvia::http2_frame_type::rst_stream, 0, 1, std::string_view("\0\0\0\x08", 4));
         asio::write(client, asio::buffer(rst));
-        wait_until([] {
-            return obs_ptr->reset_write_failed_.load();
+        wait_until([&obs] {
+            return obs.reset_write_failed_.load();
         });
-        EXPECT_TRUE(obs_ptr->reset_write_failed_);
+        EXPECT_TRUE(obs.reset_write_failed_);
     }
-    obs_ptr->sse_cancelled_ = obs_ptr->sse_failed_ = obs_ptr->sse_finished_ = false;
+    obs.sse_cancelled_ = obs.sse_failed_ = obs.sse_finished_ = false;
     ruvia::test::hpack_decoder dec;
     auto client = connect_and_send(io, server.endpoint(), request_wire("GET", "/http2-quiet-sse"));
     EXPECT_EQ(read_first_data(client, &dec), "data: ready\n\n");
@@ -349,10 +339,10 @@ TEST(Ruvia, http2_stream_disconnect_reset_and_sibling_preservation) {
     append_frame(wire, ruvia::http2_frame_type::headers, 0x4, 3, header_block("POST", "/http2-count-upload", 1));
     append_frame(wire, ruvia::http2_frame_type::rst_stream, 0, 1, std::string_view("\0\0\0\x08", 4));
     asio::write(client, asio::buffer(wire));
-    wait_until([] {
-        return obs_ptr->sse_finished_.load();
+    wait_until([&obs] {
+        return obs.sse_finished_.load();
     });
-    EXPECT_TRUE(obs_ptr->sse_finished_ && obs_ptr->sse_cancelled_ && !obs_ptr->sse_failed_);
+    EXPECT_TRUE(obs.sse_finished_ && obs.sse_cancelled_ && !obs.sse_failed_);
     std::string sib;
     append_frame(sib, ruvia::http2_frame_type::data, 0x1, 3, "x");
     asio::write(client, asio::buffer(sib));
@@ -360,12 +350,17 @@ TEST(Ruvia, http2_stream_disconnect_reset_and_sibling_preservation) {
     EXPECT_TRUE(reply.status_ == "200" && reply.body_ == "1");
     client.close();
     server.finish();
-    EXPECT_TRUE(ruvia::app().stats().connection_failures_ == stats_before.connection_failures_ && ruvia::app().stats().worker_failures_ == stats_before.worker_failures_);
+    const auto stats_after = server.stats();
+    EXPECT_EQ(stats_after.connection_failures_, stats_before.connection_failures_);
+    EXPECT_EQ(stats_after.worker_failures_, stats_before.worker_failures_);
 }
 
 TEST(Ruvia, http2_streaming_uploads_expect_continue_head_304_and_413) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server;
+    stream_obs obs;
+    ruvia::test::standalone_server_runner server([&obs](ruvia::http_server& host) {
+        host.use(ruvia::test::provide_state{&obs}).controller<sleeping_stream_routes>();
+    });
     {
         auto c = connect_and_send(io, server.endpoint(), request_wire("POST", "/http2-post-sse", "{\"id\":\"1\"}"));
         EXPECT_EQ(read_first_data(c), "data: {\"id\":\"1\"}\n\n");
@@ -375,7 +370,7 @@ TEST(Ruvia, http2_streaming_uploads_expect_continue_head_304_and_413) {
         EXPECT_EQ(read_first_data(c), "5000");
     }
     {
-        obs_ptr->late_upload_result_ = 0;
+        obs.late_upload_result_ = 0;
         ruvia::test::hpack_decoder dec;
         auto c = connect_and_send(io, server.endpoint(), request_wire("POST", "/http2-late-upload", {}, false, false));
         (void)read_stream_reply(c, dec);
@@ -384,10 +379,10 @@ TEST(Ruvia, http2_streaming_uploads_expect_continue_head_304_and_413) {
         append_frame(tail, ruvia::http2_frame_type::data, 0x1, 1, "upload");
         c.non_blocking(false);
         asio::write(c, asio::buffer(tail));
-        wait_until([] {
-            return obs_ptr->late_upload_result_.load() != 0;
+        wait_until([&obs] {
+            return obs.late_upload_result_.load() != 0;
         });
-        EXPECT_EQ(obs_ptr->late_upload_result_.load(), 1);
+        EXPECT_EQ(obs.late_upload_result_.load(), 1);
     }
     {
         ruvia::test::hpack_decoder dec;
@@ -405,23 +400,25 @@ TEST(Ruvia, http2_streaming_uploads_expect_continue_head_304_and_413) {
         EXPECT_EQ(read_first_status(c, dec), "404");
     }
     for (const bool not_mod : {false, true}) {
-        obs_ptr->head_done_ = obs_ptr->head_rejected_ = false;
+        obs.head_done_ = obs.head_rejected_ = false;
         ruvia::test::hpack_decoder dec;
         auto c = connect_and_send(io, server.endpoint(), request_wire(not_mod ? "GET" : "HEAD", not_mod ? "/http2-head-sse?not-modified" : "/http2-head-sse"));
         const auto r = read_stream_reply(c, dec);
-        wait_until([] {
-            return obs_ptr->head_done_.load();
+        wait_until([&obs] {
+            return obs.head_done_.load();
         });
-        EXPECT_TRUE(r.header_frames_ == 1U && !r.saw_trailer_ && r.body_.empty() && obs_ptr->head_done_ && obs_ptr->head_rejected_);
+        EXPECT_TRUE(r.header_frames_ == 1U && !r.saw_trailer_ && r.body_.empty() && obs.head_done_ && obs.head_rejected_);
     }
     const std::string oversized(64, 'x');
     const auto check_413 = [&](std::string_view wire) {
         ruvia::test::hpack_decoder dec;
         auto c = connect_and_send(io, server.endpoint(), wire);
         const auto r = read_stream_reply(c, dec);
-        const auto err = ruvia::json_object::parse(r.body_).value();
-        const auto code = err.get<std::string>("code").take_value();
-        EXPECT_TRUE(r.status_ == "413" && r.header_frames_ == 1U && code && *code == "request_body_too_large");
+        ASSERT_EQ(r.status_, "413");
+        const auto err = ruvia::json_object::parse(r.body_);
+        ASSERT_TRUE(err) << r.body_;
+        const auto code = err->get<std::string>("code").take_value();
+        EXPECT_TRUE(r.header_frames_ == 1U && code && *code == "request_body_too_large");
     };
     for (const std::string_view p : {"/http2-bounded-buffered", "/http2-bounded-stream"}) {
         check_413(request_wire("POST", p, oversized, true));
@@ -440,7 +437,12 @@ TEST(Ruvia, http2_streaming_uploads_expect_continue_head_304_and_413) {
 
 TEST(Ruvia, http2_sse_response_is_not_killed_by_request_body_completion_timeout) {
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server(ruvia::server_config{.idle_timeout_ = 2000ms, .connection_scan_interval_ = 10ms, .request_header_timeout_ = 500ms, .request_body_timeout_ = 60ms, .body_completion_timeout_ = 80ms});
+    stream_obs obs;
+    ruvia::test::standalone_server_runner server(
+        [&obs](ruvia::http_server& host) {
+        host.use(ruvia::test::provide_state{&obs}).controller<sleeping_stream_routes>();
+    },
+        {.server_ = {.idle_timeout_ = 2000ms, .connection_scan_interval_ = 10ms, .request_header_timeout_ = 500ms, .request_body_timeout_ = 60ms, .body_completion_timeout_ = 80ms}});
     ruvia::test::hpack_decoder dec;
     auto c = connect_and_send(io, server.endpoint(), request_wire("GET", "/http2-paced-sse"));
     const auto r = read_stream_reply(c, dec);
@@ -463,14 +465,6 @@ struct push_obs final {
     std::atomic<unsigned> promised_{}, refused_{}, streamed_{};
 };
 
-const auto obs = std::make_shared<push_obs>();
-[[maybe_unused]] const bool obs_reg = [] {
-    ruvia::app().use_worker_state<std::shared_ptr<push_obs>>([] {
-        return obs;
-    });
-    return true;
-}();
-
 class push_routes final {
 public:
     static void routes(ruvia::routes& r) {
@@ -482,7 +476,7 @@ public:
 
 private:
     ruvia::task<ruvia::http_response> parent(ruvia::buffered_context& c) {
-        auto& o = *c.worker_state<std::shared_ptr<push_obs>>();
+        auto& o = c.worker_state<push_obs>();
         const auto kind = c.request().query("k").value_or("asset");
         const unsigned count = kind == "two" ? 2U : 1U;
         const std::string_view target = kind == "large" ? "/large-asset" : (kind == "delayed" ? "/delayed-asset" : "/asset");
@@ -504,7 +498,7 @@ private:
         co_return ruvia::response::text("late-asset");
     }
     ruvia::task<void> large(ruvia::stream_context& c) {
-        auto& o = *c.worker_state<std::shared_ptr<push_obs>>();
+        auto& o = c.worker_state<push_obs>();
         const std::string chunk(16384, 'p');
         auto writer = co_await c.response().stream().commit();
         if (!writer) {
@@ -518,15 +512,13 @@ private:
     }
 };
 
-[[maybe_unused]] const bool push_routes_reg = [] {
-    ruvia::app().controller<push_routes>();
-    return true;
-}();
-
 TEST(Ruvia, http2_push_routes_and_client_preserve_owners_flow_control_and_wait_controls) {
-    ruvia::test::http_server_fixture server;
+    push_obs obs;
+    ruvia::test::standalone_server_runner server([&](ruvia::router& router) {
+        router.bind_worker_state(obs);
+        router.controller<push_routes>();
+    });
     ruvia::test::run_on_loop([&](const ruvia::worker_ref& loop) -> ruvia::task<void> {
-        obs->promised_ = obs->refused_ = obs->streamed_ = 0;
         std::optional<ruvia::http_client_push> retained;
         std::optional<ruvia::http_client_response> retained_resp;
         const std::string url = "http://127.0.0.1:" + std::to_string(server.endpoint().port());
@@ -565,7 +557,7 @@ TEST(Ruvia, http2_push_routes_and_client_preserve_owners_flow_control_and_wait_c
                     EXPECT_EQ(chunk->find_first_not_of('p'), std::string_view::npos);
                     n += chunk->size();
                 }
-                EXPECT_TRUE(n == 40U * 16384U && obs->streamed_ == 1U);
+                EXPECT_TRUE(n == 40U * 16384U && obs.streamed_ == 1U);
 
                 auto cp = ruvia::http_client_test::unwrap_client(co_await origin.get("/parent?k=large").send());
                 (void)co_await collect_text(cp);
@@ -600,7 +592,7 @@ TEST(Ruvia, http2_push_routes_and_client_preserve_owners_flow_control_and_wait_c
         retained.reset();
 
         for (const bool enabled : {false, true}) {
-            obs->promised_ = obs->refused_ = 0;
+            obs.promised_ = obs.refused_ = 0;
             ruvia::http_client client(loop, {.base_url_ = url, .versions_ = {.http1_ = false}, .push_ = {.enabled_ = enabled, .max_queued_pushes_ = 1}});
             auto origin = client.executor();
             auto p = ruvia::http_client_test::unwrap_client(co_await origin.get("/parent?k=two").send());
@@ -611,7 +603,7 @@ TEST(Ruvia, http2_push_routes_and_client_preserve_owners_flow_control_and_wait_c
                 auto r = ruvia::http_client_test::unwrap_client(co_await push->response());
                 EXPECT_EQ(co_await collect_text(r), "pushed-body");
             }
-            EXPECT_TRUE(origin.stats().received_pushes_ == (enabled ? 1U : 0U) && origin.stats().rejected_pushes_ == (enabled ? 1U : 0U) && obs->refused_.load() == (enabled ? 0U : 2U));
+            EXPECT_TRUE(origin.stats().received_pushes_ == (enabled ? 1U : 0U) && origin.stats().rejected_pushes_ == (enabled ? 1U : 0U) && obs.refused_.load() == (enabled ? 0U : 2U));
             co_await client.shutdown();
         }
         server.finish();

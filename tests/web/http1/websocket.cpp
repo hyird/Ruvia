@@ -21,10 +21,11 @@
 
 #include "http_client_result.h"
 #include "http_server_fixture.h"
-#include "ruvia/app.h"
+#include "route_test_state.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/context.h"
 #include "ruvia/http_response.h"
+#include "ruvia/router.h"
 #include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
@@ -43,14 +44,6 @@ struct ws_obs final {
     std::atomic<bool> send_read_rej_{}, send_close_rej_{}, send_during_read_rej_{}, send_done_{}, close_done_{};
     std::promise<unsigned> close_rej_;
 };
-
-const auto obs_ptr = std::make_shared<ws_obs>();
-[[maybe_unused]] const bool obs_reg = [] {
-    ruvia::app().use_worker_state<std::shared_ptr<ws_obs>>([] {
-        return obs_ptr;
-    });
-    return true;
-}();
 
 constexpr std::size_t stalled_payload_size = std::size_t{16} << 20;
 constexpr std::size_t fair_handoff_messages = 33;
@@ -127,7 +120,7 @@ private:
         check_client(co_await ws.close());
     }
     ruvia::task<void> echo_send(ruvia::upgraded_context& c, ruvia::websocket& ws) {
-        auto& o = *c.worker_state<std::shared_ptr<ws_obs>>();
+        auto& o = *c.state().get<ws_obs*>();
         try {
             auto first = unwrap_client(co_await ws.read());
             if (!first) {
@@ -168,7 +161,7 @@ private:
         }
     }
     ruvia::task<void> close_exclusively(ruvia::upgraded_context& c, ruvia::websocket& ws) {
-        auto& o = *c.worker_state<std::shared_ptr<ws_obs>>();
+        auto& o = *c.state().get<ws_obs*>();
         ruvia::task_group closing(c.worker());
         closing.spawn([](ruvia::websocket& w) -> ruvia::task<void> {
             check_client(co_await w.close());
@@ -189,7 +182,7 @@ private:
         o.close_done_ = true;
     }
     ruvia::task<void> read_until_eof(ruvia::upgraded_context& c, ruvia::websocket& ws) {
-        auto& o = *c.worker_state<std::shared_ptr<ws_obs>>();
+        auto& o = *c.state().get<ws_obs*>();
         static_assert([]<typename ctx>(ctx*) {
             return !requires(ctx& u) { u.transport().inform(ruvia::http_interim_response_head(ruvia::http_status::early_hints)); };
         }(static_cast<ruvia::upgraded_context*>(nullptr)));
@@ -226,11 +219,6 @@ private:
         }
     }
 };
-
-[[maybe_unused]] const bool ws_routes_reg = [] {
-    ruvia::app().controller<http1_websocket_routes>();
-    return true;
-}();
 
 bool zero_mask(void*, ruvia::websocket_mask_key& k) noexcept {
     k = {};
@@ -315,8 +303,7 @@ ruvia::task<void> drain_to_eof(asio::ip::tcp::socket& s) {
 }
 
 template <typename fn_type>
-void run_socket(fn_type&& fn, std::chrono::seconds timeout = 5s) {
-    ruvia::test::http_server_fixture server;
+void run_socket(ruvia::test::standalone_server_runner& server, fn_type&& fn, std::chrono::seconds timeout = 5s) {
     ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::worker_ref&, const ruvia::worker_ref&) -> ruvia::task<void> {
         asio::ip::tcp::socket cli(io);
         cli.connect(server.endpoint());
@@ -342,10 +329,14 @@ void run_socket(fn_type&& fn, std::chrono::seconds timeout = 5s) {
 }
 
 TEST(Ruvia, http1_websocket_fair_handoff_and_heartbeats) {
+    ws_obs obs;
+    ruvia::test::standalone_server_runner server([&obs](ruvia::http_server& host) {
+        host.use(ruvia::test::provide_state{&obs}).controller<http1_websocket_routes>();
+    });
     for (const bool peer_close : {false, true}) {
         std::size_t msgs = 0;
         std::optional<std::size_t> pong_at, close_at;
-        run_socket([&](asio::io_context&, asio::ip::tcp::socket& c) -> ruvia::task<void> {
+        run_socket(server, [&](asio::io_context&, asio::ip::tcp::socket& c) -> ruvia::task<void> {
             constexpr std::array<char, 10> ping{'\x89', '\x84', 0, 0, 0, 0, 'f', 'a', 'i', 'r'};
             constexpr std::array<char, 8> close{'\x88', '\x82', 0, 0, 0, 0, '\x03', '\xe8'};
             std::string req = ws_upgrade("/http1-ws-fair");
@@ -403,7 +394,6 @@ TEST(Ruvia, http1_websocket_fair_handoff_and_heartbeats) {
 
     // Write-only heartbeat emits pings and closes cleanly.
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server;
     asio::ip::tcp::socket c(io);
     c.connect(server.endpoint());
     asio::write(c, asio::buffer(ws_upgrade("/http1-ws-write-hb")));
@@ -442,8 +432,11 @@ TEST(Ruvia, http1_websocket_fair_handoff_and_heartbeats) {
 }
 
 TEST(Ruvia, http1_websocket_lanes_subprotocols_limits_stats_and_deflate) {
-    obs_ptr->first_msg_ = obs_ptr->eof_ = obs_ptr->read_ov_ = obs_ptr->write_ov_ = obs_ptr->failed_ = false;
-    run_socket([](asio::io_context&, asio::ip::tcp::socket& c) -> ruvia::task<void> {
+    ws_obs obs;
+    ruvia::test::standalone_server_runner server([&obs](ruvia::http_server& host) {
+        host.use(ruvia::test::provide_state{&obs}).controller<http1_websocket_routes>();
+    });
+    run_socket(server, [](asio::io_context&, asio::ip::tcp::socket& c) -> ruvia::task<void> {
         co_await send_all(c, ws_upgrade("/http1-ws-eof"));
         EXPECT_TRUE((co_await read_head_async(c)).starts_with("HTTP/1.1 101 "));
         std::array<char, 7> ready{};
@@ -453,10 +446,10 @@ TEST(Ruvia, http1_websocket_lanes_subprotocols_limits_stats_and_deflate) {
         c.shutdown(asio::ip::tcp::socket::shutdown_send);
         co_await drain_to_eof(c);
     });
-    EXPECT_TRUE(obs_ptr->first_msg_ && obs_ptr->eof_ && obs_ptr->read_ov_ && obs_ptr->write_ov_ && !obs_ptr->failed_);
+    EXPECT_TRUE(obs.first_msg_ && obs.eof_ && obs.read_ov_ && obs.write_ov_ && !obs.failed_);
 
-    obs_ptr->send_read_rej_ = obs_ptr->send_close_rej_ = obs_ptr->send_during_read_rej_ = obs_ptr->send_done_ = obs_ptr->failed_ = false;
-    run_socket([](asio::io_context&, asio::ip::tcp::socket& c) -> ruvia::task<void> {
+    obs.send_read_rej_ = obs.send_close_rej_ = obs.send_during_read_rej_ = obs.send_done_ = obs.failed_ = false;
+    run_socket(server, [](asio::io_context&, asio::ip::tcp::socket& c) -> ruvia::task<void> {
         co_await send_all(c, ws_upgrade("/http1-ws-echo-send"));
         EXPECT_TRUE((co_await read_head_async(c)).starts_with("HTTP/1.1 101 "));
         co_await send_all(c, std::string_view("\x81\x82\0\0\0\0hi", 8));
@@ -472,15 +465,14 @@ TEST(Ruvia, http1_websocket_lanes_subprotocols_limits_stats_and_deflate) {
         c.shutdown(asio::ip::tcp::socket::shutdown_send);
         co_await drain_to_eof(c);
     });
-    EXPECT_TRUE(obs_ptr->send_read_rej_ && obs_ptr->send_close_rej_ && obs_ptr->send_during_read_rej_ && obs_ptr->send_done_ && !obs_ptr->failed_);
+    EXPECT_TRUE(obs.send_read_rej_ && obs.send_close_rej_ && obs.send_during_read_rej_ && obs.send_done_ && !obs.failed_);
 
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server;
     // Close exclusivity.
     {
-        obs_ptr->close_rej_ = std::promise<unsigned>();
-        auto fut = obs_ptr->close_rej_.get_future();
-        obs_ptr->close_done_ = false;
+        obs.close_rej_ = std::promise<unsigned>();
+        auto fut = obs.close_rej_.get_future();
+        obs.close_done_ = false;
         asio::ip::tcp::socket c(io);
         c.connect(server.endpoint());
         asio::write(c, asio::buffer(ws_upgrade("/http1-ws-close-lanes")));
@@ -519,7 +511,8 @@ TEST(Ruvia, http1_websocket_lanes_subprotocols_limits_stats_and_deflate) {
         asio::read(c, asio::buffer(cl));
         EXPECT_TRUE(cl[0] == 0x88 && cl[1] == 2 && ((static_cast<unsigned>(cl[2]) << 8) | cl[3]) == 1009U);
     }
-    const auto fails0 = ruvia::app().stats().connection_failures_;
+    server.finish();
+    const auto fails0 = server.stats().connection_failures_;
     {
         asio::ip::tcp::socket c(io);
         c.connect(server.endpoint());
@@ -572,7 +565,8 @@ TEST(Ruvia, http1_websocket_lanes_subprotocols_limits_stats_and_deflate) {
         EXPECT_EQ(end, asio::error::eof);
     }
     server.finish();
-    EXPECT_TRUE(obs_ptr->close_done_ && ruvia::app().stats().connection_failures_ == fails0 + 1);
+    EXPECT_TRUE(obs.close_done_);
+    EXPECT_EQ(server.stats().connection_failures_, fails0 + 1);
 }
 
 }  // namespace http1_websocket_test
@@ -588,14 +582,6 @@ struct tunnel_obs final {
     std::atomic<bool> finish_first_{}, ended_{}, stable_{true};
 };
 
-const auto tobs = std::make_shared<tunnel_obs>();
-[[maybe_unused]] const bool tobs_reg = [] {
-    ruvia::app().use_worker_state<std::shared_ptr<tunnel_obs>>([] {
-        return tobs;
-    });
-    return true;
-}();
-
 class http1_tunnel_routes final {
 public:
     static void routes(ruvia::routes& r) {
@@ -606,7 +592,7 @@ public:
 
 private:
     ruvia::task<void> tunnel(ruvia::upgraded_context& c, ruvia::http_tunnel& t) {
-        auto& o = *c.worker_state<std::shared_ptr<tunnel_obs>>();
+        auto& o = *c.state().get<tunnel_obs*>();
         if (o.finish_first_) {
             ruvia::http_client_test::check_client(co_await t.finish());
         }
@@ -672,22 +658,22 @@ private:
     }
 };
 
-[[maybe_unused]] const bool tunnel_routes_reg = [] {
-    ruvia::app().controller<http1_tunnel_routes>();
-    return true;
-}();
-
 TEST(Ruvia, http1_connect_duplex_and_interim_responses) {
+    tunnel_obs obs;
+    ruvia::test::standalone_server_runner server([&obs](ruvia::router& router) {
+        router.use(ruvia::test::provide_state{&obs});
+        router.controller<http1_tunnel_routes>();
+    });
     const std::string initial(5007, 't'), additional(100003, 't');
     for (const bool finish_first : {false, true}) {
         {
-            std::lock_guard lock(tobs->mutex_);
-            tobs->bytes_.clear();
+            std::lock_guard lock(obs.mutex_);
+            obs.bytes_.clear();
         }
-        tobs->finish_first_ = finish_first;
-        tobs->ended_ = false;
-        tobs->stable_ = true;
-        run_socket([&](asio::io_context&, asio::ip::tcp::socket& c) -> ruvia::task<void> {
+        obs.finish_first_ = finish_first;
+        obs.ended_ = false;
+        obs.stable_ = true;
+        run_socket(server, [&](asio::io_context&, asio::ip::tcp::socket& c) -> ruvia::task<void> {
             co_await send_all(c, "CONNECT HTTP1-TARGET.TEST:0443 HTTP/1.1\r\nHost: HTTP1-TARGET.TEST:0443\r\n\r\n" + initial);
             const auto head = co_await read_head_async(c);
             EXPECT_TRUE(head.starts_with("HTTP/1.1 200 ") && head.find("Content-Length:") == std::string::npos && head.find("Transfer-Encoding:") == std::string::npos);
@@ -715,12 +701,11 @@ TEST(Ruvia, http1_connect_duplex_and_interim_responses) {
                 c.shutdown(asio::ip::tcp::socket::shutdown_send);
             }
         });
-        std::lock_guard lock(tobs->mutex_);
-        EXPECT_TRUE(tobs->ended_ && tobs->stable_ && tobs->bytes_ == initial + additional);
+        std::lock_guard lock(obs.mutex_);
+        EXPECT_TRUE(obs.ended_ && obs.stable_ && obs.bytes_ == initial + additional);
     }
 
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server;
     const auto h11 = ruvia::test::exchange(io, server.endpoint(), "GET /http1-early-hints HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     EXPECT_TRUE(h11.starts_with("HTTP/1.1 103 ") && h11.find("link: </asset>; rel=preload\r\n") != std::string::npos && h11.find("\r\n\r\nHTTP/1.1 102 ") != std::string::npos && h11.find("\r\n\r\nHTTP/1.1 200 ") != std::string::npos && h11.ends_with("final"));
     const auto h10 = ruvia::test::exchange(io, server.endpoint(), "GET /http1-early-hints HTTP/1.0\r\nHost: localhost\r\n\r\n");

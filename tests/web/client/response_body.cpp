@@ -24,7 +24,6 @@
 #include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "response_body_fixture.h"
-#include "ruvia/app.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
 #endif
@@ -206,15 +205,13 @@ private:
     }
 };
 
-[[maybe_unused]] const bool encoded_revalidation_registered = [] {
-    ruvia::app().controller<encoded_revalidation_controller>();
-    return true;
-}();
 }  // namespace encoded_revalidation_test
 
 TEST(Ruvia, http2_client_keeps_encoded_304_head_and_empty_stream_writes_on_reused_connection) {
     using namespace encoded_revalidation_test;
-    ruvia::test::http_server_fixture server;
+    ruvia::test::standalone_server_runner server([](ruvia::router& router) {
+        router.controller<encoded_revalidation_controller>();
+    });
     const auto url = make_url(server.endpoint().port());
     ruvia::test::run_on_loop([&](const ruvia::worker_ref& loop) {
         return with_http_client(

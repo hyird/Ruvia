@@ -6,9 +6,9 @@
 
 #include <asio/ip/v6_only.hpp>
 
-#include "controller_fixture.h"
 #include "file/response_file.h"
 #include "request_stream_fixture.h"
+#include "route_test_state.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/connection_info.h"
@@ -413,44 +413,58 @@ ruvia::task<void> run_worker_only_blocking_cancellation(asio::io_context& io, co
     std::atomic<bool> worker_clear{false}, shut_saw_stop{false};
 
     ruvia::router routes(worker);
-    {
-        const ruvia::test::controller_fixture fixture([&](ruvia::routes& r) {
-            r.get("/ctx-disconnect", [&](ruvia::stream_context& c) -> ruvia::task<void> {
-                EXPECT_THROW((void)c.run_blocking([] {
-                    return 1;
-                }, static_cast<ruvia::blocking_cancellation>(99)),
-                    std::invalid_argument);
-                ruvia::stop_source user;
-                auto pending = c.run_blocking_joined([] {}, {.stop_token_ = user.token()});
-                user.request_stop();
-                EXPECT_EQ((co_await std::move(pending)).status(), ruvia::blocking_status::cancelled);
-                EXPECT_FALSE(c.stop_token().stop_requested());
-                (void)co_await c.response().stream().commit();
-                const auto cb = c.stop_token().register_callback([&]() noexcept {
-                    if (worker.is_current()) {
-                        req_cancelled.notify();
-                    } else {
-                        (void)worker.post([&] {
-                            req_cancelled.notify();
-                        });
-                    }
-                });
-                auto res = co_await c.run_blocking_joined([&] {
-                    (void)worker.post([&] {
-                        entered.notify();
+    struct disconnect_probe final {
+        const ruvia::worker_ref& worker_;
+        ruvia::worker_signal& entered_;
+        ruvia::worker_signal& cancelled_;
+        ruvia::worker_signal& finished_;
+        std::binary_semaphore& release_;
+        std::atomic<int>& result_;
+        std::atomic<bool>& worker_clear_;
+    };
+    class disconnect_controller final {
+    public:
+        static void routes(ruvia::routes& r) {
+            r.get("/ctx-disconnect", &disconnect_controller::disconnect);
+        }
+
+    private:
+        ruvia::task<void> disconnect(ruvia::stream_context& c) {
+            const auto& probe = c.state().get<disconnect_probe>();
+            EXPECT_THROW((void)c.run_blocking([] {
+                return 1;
+            }, static_cast<ruvia::blocking_cancellation>(99)),
+                std::invalid_argument);
+            ruvia::stop_source user;
+            auto pending = c.run_blocking_joined([] {}, {.stop_token_ = user.token()});
+            user.request_stop();
+            EXPECT_EQ((co_await std::move(pending)).status(), ruvia::blocking_status::cancelled);
+            EXPECT_FALSE(c.stop_token().stop_requested());
+            (void)co_await c.response().stream().commit();
+            const auto cb = c.stop_token().register_callback([&]() noexcept {
+                if (probe.worker_.is_current()) {
+                    probe.cancelled_.notify();
+                } else {
+                    (void)probe.worker_.post([&cancelled = probe.cancelled_] {
+                        cancelled.notify();
                     });
-                    rel_disc.acquire();
-                    return 77;
-                }, ruvia::blocking_cancellation::worker_only);
-                worker_clear.store(!c.worker_stop_token().stop_requested(), std::memory_order_release);
-                if (res.status() == ruvia::blocking_status::completed) {
-                    disc_result.store(std::move(res).take_value(), std::memory_order_release);
                 }
-                finished.notify();
             });
-        });
-        routes.controller<decltype(fixture)::controller>();
-    }
+            auto res = co_await c.run_blocking_joined([&] {
+                (void)probe.worker_.post([&entry = probe.entered_] {
+                    entry.notify();
+                });
+                probe.release_.acquire();
+                return 77;
+            }, ruvia::blocking_cancellation::worker_only);
+            probe.worker_clear_.store(!c.worker_stop_token().stop_requested(), std::memory_order_release);
+            if (res.status() == ruvia::blocking_status::completed) {
+                probe.result_.store(std::move(res).take_value(), std::memory_order_release);
+            }
+            probe.finished_.notify();
+        }
+    };
+    routes.use(ruvia::test::provide_state{disconnect_probe{worker, entered, req_cancelled, finished, rel_disc, disc_result, worker_clear}}).controller<disconnect_controller>();
     routes.freeze();
 
     ruvia::http_server server(loop, {.request_stream_ = [&](ruvia::request_stream& s) -> ruvia::task<void> {

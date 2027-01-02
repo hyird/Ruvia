@@ -20,7 +20,8 @@
 - **宿主、路由装配与声明式模型**
   - `application`（`ruvia::app()`）为唯一进程单例，除此外禁非 `const` 全局或跨 TU 可变静态状态。
   - 独立宿主（`http_server`/`http_server_group`/`test_app`/`router`）与 `application` 经 CRTP（`dispatch_configuration`）共用配置，共享 `compiled_route_plan` 与 `capability_host` 能力挂载。
-  - **路由显式装配**：全宿主只通过 `host.controller<T>()` 装配路由，控制器内部用 `ruvia::routes` / `route_group` 声明路由。业务模块的控制器只公开 `static void routes(ruvia::routes&)`，在其中绑定私有处理函数；宿主通过 `.controller<模块::controller>()` 组合模块，不另设路由入口或 `routes.cpp`。控制器为普通 `final` 可默认构造类（不继承框架基类、不用路由宏、无 `main()` 前静态注册副作用、普通静态库链接即可），框架按 `(host, worker, Controller)` 唯一实例化。
+  - **路由显式装配**：所有宿主只通过 `host.controller<T>()` 逐个组合模块，禁转调其他控制器的 `routes`、另设入口或 `routes.cpp`、路由宏及 `main()` 前静态注册。`T` 为可默认构造的普通 `final` 类，不继承框架基类，只公开 `static void routes(ruvia::routes&)`。框架按 `(host, worker, T)` 管理实例，普通静态库链接即可。
+  - **路由处理器**：`ruvia::routes` / `route_group` 上的 HTTP、流式响应、WebSocket 与隧道只绑定 `&T::私有非静态成员`，测试也不得用回调适配器绕过。非成员函数指针形式的绑定在编译期拒绝，其他类的成员在注册时抛 `std::invalid_argument`；私有性与不转调由代码审查保证。模型校验、中间件、`where` 谓词、组配置、错误与未命中回退、`request_stream` 回调不属于路由处理器。
   - 模型、SQL 实体/投影与 Redis 实体统一经 `RUVIA_MODEL` 声明（叠加 `RUVIA_DB_TABLE`/`RUVIA_REDIS_PREFIX`/`RUVIA_REDIS_INDEX` 及列/关系选项），枚举经 `RUVIA_ENUM` 声明，禁废模型声明宏或平行实体体系。
 - **三阶段前移**
   - 编译期：静态校验与 Schema/SQL 生成。

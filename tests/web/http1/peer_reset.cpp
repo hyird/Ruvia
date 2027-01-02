@@ -39,6 +39,15 @@ ruvia::task<void> wait_for_peer_close(context_type& c) {
 
 class peer_reset_routes final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.get("/peer-reset/inform", &peer_reset_routes::inform);
+        r.post("/peer-reset/body", &peer_reset_routes::body);
+        r.get("/peer-reset/idle-stream", &peer_reset_routes::idle_stream);
+        r.get("/peer-reset/head-only", &peer_reset_routes::head_only);
+        r.connect("throwing.test:443", &peer_reset_routes::throwing_tunnel);
+    }
+
+private:
     ruvia::task<ruvia::http_response> inform(ruvia::buffered_context& c) {
         co_await wait_for_peer_close(c);
         for (int i = 0; i < 4; ++i) {
@@ -100,16 +109,7 @@ TEST(Ruvia, a_peer_reset_during_a_handlers_transport_write_is_a_normal_connectio
             error_handler_calls.fetch_add(1);
             co_return ruvia::response::text("error", {.status_ = err.status()});
         });
-        struct peer_reset_controller final {
-            static void routes(ruvia::routes& r) {
-                r.get("/peer-reset/inform", &peer_reset_routes::inform);
-                r.post("/peer-reset/body", &peer_reset_routes::body);
-                r.get("/peer-reset/idle-stream", &peer_reset_routes::idle_stream);
-                r.get("/peer-reset/head-only", &peer_reset_routes::head_only);
-                r.connect("throwing.test:443", &peer_reset_routes::throwing_tunnel);
-            }
-        };
-        routes.controller<peer_reset_controller>();
+        routes.controller<peer_reset_routes>();
     },
         {.server_ = {.idle_timeout_ = idle_timeout, .connection_scan_interval_ = 5ms}, .callbacks_ = {.connection_failure_ = [](const ruvia::connection_failure_record&) noexcept {
         tunnel_failures.fetch_add(1);

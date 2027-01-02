@@ -108,19 +108,25 @@ ruvia::task<void> await_disconnect(auto& stream) {
     }
 }
 
+class socket_controller final {
+public:
+    static void routes(ruvia::routes& r) {
+        r.connect("target.test:443", &socket_controller::tunnel);
+        r.websocket("/socket", &socket_controller::socket);
+    }
+
+private:
+    ruvia::task<void> tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& t) {
+        return await_disconnect(t);
+    }
+    ruvia::task<void> socket(ruvia::upgraded_context&, ruvia::websocket& ws) {
+        return await_disconnect(ws);
+    }
+};
+
 TEST(Ruvia, http2_upgrade_on_the_request_that_reaches_the_connection_limit_is_served) {
     ruvia::test::standalone_server_runner server(
         [](ruvia::router& router) {
-        struct socket_controller final {
-            static void routes(ruvia::routes& r) {
-                r.connect("target.test:443", [](ruvia::upgraded_context&, ruvia::http_tunnel& t) -> ruvia::task<void> {
-                    return await_disconnect(t);
-                });
-                r.websocket("/socket", [](ruvia::upgraded_context&, ruvia::websocket& ws) -> ruvia::task<void> {
-                    return await_disconnect(ws);
-                });
-            }
-        };
         router.controller<socket_controller>();
     },
         {.server_ = {.connection_scan_interval_ = 5ms, .max_requests_per_connection_ = 1}});

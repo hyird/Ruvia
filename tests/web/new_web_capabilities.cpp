@@ -16,9 +16,9 @@
 
 #include <gtest/gtest.h>
 
-#include "controller_fixture.h"
 #include "http_client_result.h"
 #include "http_server_fixture.h"
+#include "route_test_state.h"
 #include "ruvia/app.h"
 #include "ruvia/context.h"
 #include "ruvia/env.h"
@@ -108,11 +108,15 @@ ruvia::task<void> run_spa_fallback_test(const std::filesystem::path& root_dir, c
 
     ruvia::router routes(worker);
     routes.set_static_root(publisher);
-    struct api_controller final {
+    class api_controller final {
+    public:
         static void routes(ruvia::routes& r) {
-            r.get("/api/ping", [](ruvia::buffered_context&) -> ruvia::http_response {
-                return ruvia::response::text("pong");
-            });
+            r.get("/api/ping", &api_controller::ping);
+        }
+
+    private:
+        ruvia::http_response ping(ruvia::buffered_context&) {
+            return ruvia::response::text("pong");
         }
     };
     routes.controller<api_controller>();
@@ -161,12 +165,16 @@ ruvia::task<void> run_insecure_tls_client_test(const ruvia::test::tls_identity& 
     const auto port = ephemeral.port();
 
     ruvia::router routes(worker);
-    struct check_controller final {
+    class check_controller final {
+    public:
         static void routes(ruvia::routes& r) {
-            r.get("/check", [](ruvia::buffered_context& c) -> ruvia::http_response {
-                const auto auth = c.request().header("Authorization").value_or("");
-                return ruvia::response::text(std::string(auth));
-            });
+            r.get("/check", &check_controller::check);
+        }
+
+    private:
+        ruvia::http_response check(ruvia::buffered_context& c) {
+            const auto auth = c.request().header("Authorization").value_or("");
+            return ruvia::response::text(std::string(auth));
         }
     };
     routes.controller<check_controller>();
@@ -577,20 +585,24 @@ TEST(Ruvia, JwtAuthQueryBearerDefaultsOnlySuccessfulResponsesToPrivate) {
     config.keys_.push_back(ruvia::jwt_verification_key::hs256(secret));
     config.allow_query_token_ = true;
     ruvia::test_app app;
-    struct explicit_controller final {
+    class explicit_controller final {
+    public:
         static void routes(ruvia::routes& r) {
-            jwt_test_controller::routes(r);
-            r.get("/explicit", [](ruvia::buffered_context&) {
-                auto response = ruvia::response::text("explicit");
-                response.header("Cache-Control", "no-store");
-                return response;
-            });
-            r.get("/denied", [](ruvia::buffered_context&) {
-                return ruvia::response::text("denied", {.status_ = ruvia::http_status::forbidden});
-            });
+            r.get("/explicit", &explicit_controller::explicit_cache);
+            r.get("/denied", &explicit_controller::denied);
+        }
+
+    private:
+        ruvia::http_response explicit_cache(ruvia::buffered_context&) {
+            auto response = ruvia::response::text("explicit");
+            response.header("Cache-Control", "no-store");
+            return response;
+        }
+        ruvia::http_response denied(ruvia::buffered_context&) {
+            return ruvia::response::text("denied", {.status_ = ruvia::http_status::forbidden});
         }
     };
-    app.controller<explicit_controller>();
+    app.controller<jwt_test_controller>().controller<explicit_controller>();
     app.use(ruvia::jwt_auth_middleware<>(std::move(config)));
 
     const auto query = app.dispatch(ruvia::test_request::get("/subject?access_token=" + token));
@@ -879,33 +891,40 @@ TEST(Ruvia, AccessLogRoutePatternAttributesSendStaticFileAndPublisherWorkerGuard
         const auto port = ephemeral.port();
 
         ruvia::router routes(worker);
-        {
-            const ruvia::test::controller_fixture fixture([snap](ruvia::routes& r) {
-                r.get("/users/:id", [](ruvia::buffered_context& c) -> ruvia::http_response {
-                    const auto query_res = ruvia::read_query<wave5a_query_model>(c.request());
-                    c.set_log_attribute("trace_id", "initial");
-                    c.set_log_attribute("trace_id", "tr-99");
-                    c.set_log_attribute("user_id", c.request().param("id").value_or(""));
-                    c.set_log_attribute("", "ignored-empty-key");
-                    if (query_res) {
-                        c.set_log_attribute("q", query_res->get<"q">());
-                    }
-                    for (int i = 0; i < 24; ++i) {
-                        c.set_log_attribute("extra_" + std::to_string(i), "v");
-                    }
-                    return ruvia::response::text("user:" + std::string(c.request().param("id").value_or("")));
-                });
-                r.get("/static-stream", [snap](ruvia::stream_context& c) -> ruvia::task<void> {
-                    c.set_log_attribute("mode", "send_static_file");
-                    const auto sent = co_await c.response().send_static_file(*snap, {.relative_path_ = "doc.txt"});
-                    EXPECT_EQ(sent.status_, ruvia::http_status::ok);
-                    EXPECT_EQ(sent.body_bytes_, 2048U);
-                    const auto progress = c.response().send_progress();
-                    EXPECT_EQ(progress.body_bytes_, 2048U);
-                });
-            });
-            routes.controller<decltype(fixture)::controller>();
-        }
+        using snapshot = std::remove_cv_t<decltype(snap)>;
+        class log_controller final {
+        public:
+            static void routes(ruvia::routes& r) {
+                r.get("/users/:id", &log_controller::user);
+                r.get("/static-stream", &log_controller::stream);
+            }
+
+        private:
+            ruvia::http_response user(ruvia::buffered_context& c) {
+                const auto query_res = ruvia::read_query<wave5a_query_model>(c.request());
+                c.set_log_attribute("trace_id", "initial");
+                c.set_log_attribute("trace_id", "tr-99");
+                c.set_log_attribute("user_id", c.request().param("id").value_or(""));
+                c.set_log_attribute("", "ignored-empty-key");
+                if (query_res) {
+                    c.set_log_attribute("q", query_res->get<"q">());
+                }
+                for (int i = 0; i < 24; ++i) {
+                    c.set_log_attribute("extra_" + std::to_string(i), "v");
+                }
+                return ruvia::response::text("user:" + std::string(c.request().param("id").value_or("")));
+            }
+            ruvia::task<void> stream(ruvia::stream_context& c) {
+                const auto& snap = c.state().get<snapshot>();
+                c.set_log_attribute("mode", "send_static_file");
+                const auto sent = co_await c.response().send_static_file(*snap, {.relative_path_ = "doc.txt"});
+                EXPECT_EQ(sent.status_, ruvia::http_status::ok);
+                EXPECT_EQ(sent.body_bytes_, 2048U);
+                const auto progress = c.response().send_progress();
+                EXPECT_EQ(progress.body_bytes_, 2048U);
+            }
+        };
+        routes.use(ruvia::test::provide_state{snap}).controller<log_controller>();
         routes.freeze();
 
         bool saw_ws_false_on_http = false;
@@ -1028,18 +1047,26 @@ TEST(Ruvia, Wave5BUnifiedHostsEnvPureHttpClientAndRoutingPolicies) {
             srv_env.set("WAVE5B_SRV_ENV", "standalone-ok");
             server.set_env(std::move(srv_env));
             EXPECT_EQ(server.env().get("WAVE5B_SRV_ENV"), "standalone-ok");
-            struct stale_controller final {
+            class stale_controller final {
+            public:
                 static void routes(ruvia::routes& r) {
-                    r.get("/stale", [](ruvia::buffered_context&) {
-                        return ruvia::response::text("stale");
-                    });
+                    r.get("/stale", &stale_controller::stale);
+                }
+
+            private:
+                ruvia::http_response stale(ruvia::buffered_context&) {
+                    return ruvia::response::text("stale");
                 }
             };
-            struct ping_controller final {
+            class ping_controller final {
+            public:
                 static void routes(ruvia::routes& r) {
-                    r.get("/ping", [](ruvia::buffered_context& c) {
-                        return ruvia::response::text(c.worker_state<wave5b_worker_tag>().label_);
-                    });
+                    r.get("/ping", &ping_controller::ping);
+                }
+
+            private:
+                ruvia::http_response ping(ruvia::buffered_context& c) {
+                    return ruvia::response::text(c.worker_state<wave5b_worker_tag>().label_);
                 }
             };
             server.use(wave5b_module_header_mw{"standalone-mw"})
@@ -1068,59 +1095,46 @@ TEST(Ruvia, Wave5BUnifiedHostsEnvPureHttpClientAndRoutingPolicies) {
         });
     }
 
-    // 3. routes::use, delete_, on({post,put}) auto JSON binding, move-only callable deduplication in on()/all(),
-    //    HEAD auto-fallback on all(), eager add("CONNECT") rejection, and runtime body_limit/where/rate_limit.
+    // 3. Route middleware, method batches, automatic JSON binding, HEAD fallback and runtime limits.
     {
-        std::atomic<int> move_only_constructions{0};
-        struct move_only_handler final {
-            std::atomic<int>* counter_;
-            std::unique_ptr<std::string> payload_;
-            move_only_handler(std::atomic<int>* counter, std::string payload) :
-                counter_(counter),
-                payload_(std::make_unique<std::string>(std::move(payload))) {
-                counter_->fetch_add(1, std::memory_order_relaxed);
-            }
-            move_only_handler(const move_only_handler&) = delete;
-            move_only_handler(move_only_handler&&) noexcept = default;
-            ruvia::http_response operator()(ruvia::buffered_context& c) const {
-                return ruvia::response::text(std::string(c.request().method()) + ":" + *payload_);
-            }
-        };
-
         ruvia::test_app app;
         ruvia::env route_env;
         route_env.set("LIMIT_BYTES", "10");
         app.set_env(std::move(route_env));
-        const auto runtime_limit = app.env().get<std::size_t>("LIMIT_BYTES").value_or(0);
-        {
-            const ruvia::test::controller_fixture fixture([&](ruvia::routes& r) {
+        auto runtime_limit = app.env().get<std::size_t>("LIMIT_BYTES").value_or(0);
+        class item_controller final {
+        public:
+            static void routes(ruvia::routes& r) {
                 r.use(wave5b_module_header_mw{"from-routes-use"});
-                r.delete_("/items/:id", [](ruvia::buffered_context& c) {
-                    return ruvia::response::text("deleted:" + std::string(c.request().param("id").value_or("")));
-                }, ruvia::where("id", [](std::string_view v) {
+                r.delete_("/items/:id", &item_controller::remove, ruvia::where("id", [](std::string_view v) {
                     return v == "42";
                 }));
-                r.on({ruvia::http_known_method::post, ruvia::http_known_method::put}, "/upsert", [](ruvia::buffered_context& c, const wave5b_item_input& item) {
-                    return ruvia::response::text(std::string(c.request().method()) + ":" + item.get<"name">());
-                });
-                r.all("/multi", move_only_handler(&move_only_constructions, "once"));
-                r.post("/capped", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                    co_return ruvia::response::text(co_await c.body().read_text());
-                }, ruvia::body_limit{runtime_limit});
-                EXPECT_THROW(r.add("CONNECT", "/nope", [](ruvia::buffered_context&) {
-                    return ruvia::response::text("no");
-                }),
-                    std::invalid_argument);
-                EXPECT_THROW(r.on({ruvia::http_known_method::get, ruvia::http_known_method::post}, "/bad-auto", [](ruvia::buffered_context&, const wave5b_item_input& item) {
-                    return ruvia::response::text(item.get<"name">());
-                }),
-                    std::invalid_argument);
-                EXPECT_THROW(r.add("GET", "/bad-add-auto", [](ruvia::buffered_context&, const wave5b_item_input& item) {
-                    return ruvia::response::text(item.get<"name">());
-                }),
-                    std::invalid_argument);
-            });
-            app.controller<decltype(fixture)::controller>();
+                using method = ruvia::http_known_method;
+                r.on({method::post, method::put}, "/upsert", &item_controller::upsert);
+                r.all("/multi", &item_controller::multi);
+                r.post("/capped", &item_controller::capped, ruvia::body_limit{ruvia::test::registration_state<std::size_t>::get()});
+                EXPECT_THROW(r.add("CONNECT", "/nope", &item_controller::multi), std::invalid_argument);
+                EXPECT_THROW(r.on({method::get, method::post}, "/bad-auto", &item_controller::upsert), std::invalid_argument);
+                EXPECT_THROW(r.add("GET", "/bad-add-auto", &item_controller::upsert), std::invalid_argument);
+            }
+
+        private:
+            ruvia::http_response remove(ruvia::buffered_context& c) {
+                return ruvia::response::text("deleted:" + std::string(c.request().param("id").value_or("")));
+            }
+            ruvia::http_response upsert(ruvia::buffered_context& c, const wave5b_item_input& item) {
+                return ruvia::response::text(std::string(c.request().method()) + ":" + item.get<"name">());
+            }
+            ruvia::http_response multi(ruvia::buffered_context& c) const {
+                return ruvia::response::text(std::string(c.request().method()));
+            }
+            ruvia::task<ruvia::http_response> capped(ruvia::buffered_context& c) {
+                co_return ruvia::response::text(co_await c.body().read_text());
+            }
+        };
+        {
+            const ruvia::test::registration_state scope(runtime_limit);
+            app.controller<item_controller>();
         }
 
         const auto del_ok = app.dispatch(ruvia::test_request::delete_("/items/42"));
@@ -1136,17 +1150,16 @@ TEST(Ruvia, Wave5BUnifiedHostsEnvPureHttpClientAndRoutingPolicies) {
             EXPECT_EQ(res.header("X-Module"), "from-routes-use");
         }
 
-        // Move-only callable in all() was constructed once and serves GET, HEAD (auto-fallback), POST, DELETE.
-        EXPECT_EQ(move_only_constructions.load(), 1);
+        // The same member accepts GET, HEAD (auto-fallback), POST and DELETE.
         const auto get_multi = app.dispatch(ruvia::test_request::get("/multi"));
-        EXPECT_EQ(get_multi.body(), "GET:once");
+        EXPECT_EQ(get_multi.body(), "GET");
         const auto head_res = app.dispatch(ruvia::test_request::head("/multi"));
         EXPECT_EQ(head_res.status(), ruvia::http_status::ok);
         EXPECT_TRUE(head_res.body().empty());
         const auto post_multi = app.dispatch(ruvia::test_request::post("/multi"));
-        EXPECT_EQ(post_multi.body(), "POST:once");
+        EXPECT_EQ(post_multi.body(), "POST");
         const auto del_multi = app.dispatch(ruvia::test_request::delete_("/multi"));
-        EXPECT_EQ(del_multi.body(), "DELETE:once");
+        EXPECT_EQ(del_multi.body(), "DELETE");
 
         EXPECT_EQ(app.dispatch(ruvia::test_request::post("/capped").body("0123456789")).status(), ruvia::http_status::ok);
         EXPECT_EQ(app.dispatch(ruvia::test_request::post("/capped").body("01234567890")).status(), ruvia::http_status::content_too_large);
@@ -1182,15 +1195,22 @@ TEST(Ruvia, Wave5BUnifiedHostsEnvPureHttpClientAndRoutingPolicies) {
         group.install(ruvia::use_http_client_worker({.max_idle_http1_ = 4}));
         group.install(ruvia::use_http_client({.base_url_ = stream_base}));
         {
-            const ruvia::test::controller_fixture fixture([&route_registrations](ruvia::routes& r) {
-                route_registrations.fetch_add(1, std::memory_order_relaxed);
-                r.get("/relay", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+            class relay_controller final {
+            public:
+                static void routes(ruvia::routes& r) {
+                    ruvia::test::registration_state<std::atomic<int>>::get().fetch_add(1, std::memory_order_relaxed);
+                    r.get("/relay", &relay_controller::relay);
+                }
+
+            private:
+                ruvia::task<ruvia::http_response> relay(ruvia::buffered_context& c) {
                     auto resp = unwrap_client(co_await ruvia::http(c).get("/backend").send());
                     const auto body = unwrap_client(co_await resp.bytes());
                     co_return ruvia::response::text(c.worker_state<wave5b_worker_tag>().label_ + "|" + std::string(body.text()));
-                });
-            });
-            group.controller<decltype(fixture)::controller>();
+                }
+            };
+            const ruvia::test::registration_state scope(route_registrations);
+            group.controller<relay_controller>();
         }
         group.append_listener({
             .address_ = "127.0.0.1",

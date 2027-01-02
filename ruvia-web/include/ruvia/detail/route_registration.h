@@ -1,7 +1,6 @@
 #pragma once
 
 #include <array>
-#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -57,9 +56,7 @@ struct inline_member_action final {
     }
 };
 
-// One worker's bound dispatch target for a route: its worker-local controller
-// or callable instance plus the immutable member-pointer storage (null for
-// standalone callables).
+// Worker-local controller and the immutable member pointer owned by the host.
 struct bound_route_target final {
     void* instance_{nullptr};
     const inline_member_action* action_{nullptr};
@@ -73,26 +70,6 @@ struct controller_action final {
     factory_type create_;
     inline_member_action member_;
 };
-
-struct callable_descriptor final {
-    worker_instance prototype_;
-    // A move-only handler is itself the single worker's target.
-    worker_instance (*clone_)(const void*){nullptr};
-
-    template <typename callable_type>
-    [[nodiscard]] static callable_descriptor make(callable_type&& callable) {
-        using stored_type = std::decay_t<callable_type>;
-        callable_descriptor result{erase_worker_instance(std::make_unique<stored_type>(std::forward<callable_type>(callable)))};
-        if constexpr (std::copy_constructible<stored_type>) {
-            result.clone_ = [](const void* prototype) {
-                return erase_worker_instance(std::make_unique<stored_type>(*static_cast<const stored_type*>(prototype)));
-            };
-        }
-        return result;
-    }
-};
-
-using staged_route_target = std::variant<controller_action, callable_descriptor>;
 
 // One declaration may bind several distinct built-in methods in caller order,
 // or one case-sensitive extension token. No borrowed input survives the call.
@@ -175,7 +152,7 @@ struct staged_route final {
     std::string path_;
     staged_endpoint endpoint_;
     std::vector<staged_route_modifier> modifiers_;
-    staged_route_target target_;
+    controller_action target_;
 };
 
 // The one staged route declaration catalog shared by routes, route_group,

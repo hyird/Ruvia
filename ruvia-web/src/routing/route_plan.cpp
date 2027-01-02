@@ -62,10 +62,9 @@ public:
     explicit route_plan_compiler(compiled_route_plan& plan) noexcept :
         plan_(plan) {}
 
-    void compile(const app_configuration& configuration, std::shared_ptr<static_root_publisher_state> static_root, bool multi_worker);
+    void compile(const app_configuration& configuration, std::shared_ptr<static_root_publisher_state> static_root);
 
 private:
-    [[nodiscard]] compiled_route_plan::target_binding bind_target(const staged_route& route, bool multi_worker);
     [[nodiscard]] static bool validate_target(const staged_route& route);
     [[nodiscard]] static bool is_dynamic_path(std::string_view path) noexcept;
     void append_run(middleware_chain& chain, middleware_run run);
@@ -98,23 +97,6 @@ namespace {
 
 }  // namespace
 
-compiled_route_plan::target_binding route_plan_compiler::bind_target(const staged_route& route, bool multi_worker) {
-    if (const auto* action = std::get_if<controller_action>(&route.target_)) {
-        const auto [slot, inserted] = controller_slots_.try_emplace(action->type_key_, plan_.controllers_.size());
-        if (inserted) {
-            plan_.controllers_.push_back(action->create_);
-        }
-        return compiled_route_plan::controller_binding{slot->second, &action->member_};
-    }
-    const auto& callable = std::get<callable_descriptor>(route.target_);
-    if (callable.clone_) {
-        plan_.callable_instance_count_ += route.methods_.values().size();
-    } else if (multi_worker) {
-        throw std::invalid_argument("move-only route callables cannot be shared across multiple workers; use a final controller or a copyable callable");
-    }
-    return &callable;
-}
-
 bool route_plan_compiler::validate_target(const staged_route& route) {
     const std::string_view path = route.path_;
     const auto* tunnel = std::get_if<staged_tunnel_upgrade>(&route.endpoint_);
@@ -137,7 +119,7 @@ bool route_plan_compiler::validate_target(const staged_route& route) {
     return dynamic;
 }
 
-void route_plan_compiler::compile(const app_configuration& configuration, std::shared_ptr<static_root_publisher_state> static_root, bool multi_worker) {
+void route_plan_compiler::compile(const app_configuration& configuration, std::shared_ptr<static_root_publisher_state> static_root) {
     auto& plan = plan_;
     plan.rate_limit_ = configuration.rate_limit_;
     const auto routes = configuration.routes_.routes();
@@ -168,7 +150,11 @@ void route_plan_compiler::compile(const app_configuration& configuration, std::s
 
     for (const auto& declaration : routes) {
         const bool dynamic = validate_target(declaration);
-        const auto binding = bind_target(declaration, multi_worker);
+        const auto& action = declaration.target_;
+        const auto [slot, inserted] = controller_slots_.try_emplace(action.type_key_, plan.controllers_.size());
+        if (inserted) {
+            plan.controllers_.push_back(action.create_);
+        }
         for (const auto method : declaration.methods_.values()) {
             auto& route = plan.routes_.emplace_back(route_entry::init_type{
                 .index_ = plan.routes_.size(),
@@ -178,7 +164,7 @@ void route_plan_compiler::compile(const app_configuration& configuration, std::s
                 .endpoint_ = compile_endpoint(declaration.endpoint_),
                 .dynamic_ = dynamic,
             });
-            plan.targets_.push_back(binding);
+            plan.targets_.push_back({slot->second, &action.member_});
             append_route_middlewares(route, declaration.modifiers_);
         }
     }
@@ -197,9 +183,9 @@ void route_plan_compiler::compile(const app_configuration& configuration, std::s
     build_url_patterns();
 }
 
-compiled_route_plan_ptr_type compile_route_plan(const app_configuration& configuration, std::shared_ptr<static_root_publisher_state> static_root, bool multi_worker) {
+compiled_route_plan_ptr_type compile_route_plan(const app_configuration& configuration, std::shared_ptr<static_root_publisher_state> static_root) {
     auto plan = std::make_unique<compiled_route_plan>();
-    route_plan_compiler(*plan).compile(configuration, std::move(static_root), multi_worker);
+    route_plan_compiler(*plan).compile(configuration, std::move(static_root));
     return plan;
 }
 

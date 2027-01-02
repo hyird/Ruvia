@@ -6,8 +6,8 @@
 
 #include <asio/ip/address.hpp>
 
-#include "controller_fixture.h"
 #include "request_stream_fixture.h"
+#include "route_test_state.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/server_connection.h"
 #include "ruvia/streaming.h"
@@ -198,19 +198,38 @@ bool http3_serves(std::uint16_t port, const std::filesystem::path& ca_file, cons
 
 ruvia::http_server_callbacks make_hello_router_callbacks(const ruvia::worker_ref& worker, ruvia::http_server_group* replace_target = nullptr, std::uint16_t replace_port = 0, const ruvia::server_tls_config* replacement = nullptr) {
     auto r = std::make_shared<ruvia::router>(worker);
-    {
-        const ruvia::test::controller_fixture fixture([replace_target, replace_port, replacement](ruvia::routes& rt) {
-            rt.get("/hello", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
-                co_return ruvia::response::text("hello");
-            });
-            if (replace_target != nullptr && replacement != nullptr) {
-                rt.get("/replace", [replace_target, replace_port, replacement](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                    co_await replace_target->replace_tls_identities(c.worker(), {.address_ = "127.0.0.1", .port_ = replace_port}, *replacement);
-                    co_return ruvia::response::text("none");
-                });
+    class hello_controller final {
+    public:
+        static void routes(ruvia::routes& r) {
+            r.get("/hello", &hello_controller::hello);
+        }
+
+    private:
+        ruvia::task<ruvia::http_response> hello(ruvia::buffered_context&) {
+            co_return ruvia::response::text("hello");
+        }
+    };
+    r->controller<hello_controller>();
+    if (replace_target != nullptr && replacement != nullptr) {
+        struct replacement_config final {
+            ruvia::http_server_group* target_;
+            std::uint16_t port_;
+            const ruvia::server_tls_config* replacement_;
+        };
+        class replace_controller final {
+        public:
+            static void routes(ruvia::routes& r) {
+                r.get("/replace", &replace_controller::replace);
             }
-        });
-        r->controller<decltype(fixture)::controller>();
+
+        private:
+            ruvia::task<ruvia::http_response> replace(ruvia::buffered_context& c) {
+                const auto& [replace_target, replace_port, replacement] = c.state().get<replacement_config>();
+                co_await replace_target->replace_tls_identities(c.worker(), {.address_ = "127.0.0.1", .port_ = replace_port}, *replacement);
+                co_return ruvia::response::text("none");
+            }
+        };
+        r->use(ruvia::test::provide_state{replacement_config{replace_target, replace_port, replacement}}).controller<replace_controller>();
     }
     r->freeze();
     return {.request_stream_ = [r = std::move(r)](ruvia::request_stream& s) {

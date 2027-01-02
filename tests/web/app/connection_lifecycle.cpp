@@ -684,20 +684,26 @@ TEST(Ruvia, routed_hooks_connection_id_control_context_abort_and_virtual_local_a
     std::atomic<std::uint64_t> id{};
     ruvia::http_server_group server(rt.loops_, [&](const ruvia::worker_ref& worker) {
         auto r = std::make_shared<ruvia::router>(worker);
-        struct lifecycle_controller final {
-            static void routes(ruvia::routes& rt) {
-                rt.get("/lifecycle/info", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                    const auto st = std::static_pointer_cast<int>(c.transport().connection_state());
-                    co_return ruvia::response::text(c.transport().connection().local().address().to_string() + ":" + std::to_string(c.transport().connection().local().port().value()) + ":" + std::to_string(st ? *st : 0));
-                });
-                rt.get("/lifecycle/virtual", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                    auto resp = co_await c.dispatch({.method_ = "GET", .target_ = "/lifecycle/info"});
-                    co_return ruvia::response::text(std::move(resp).take_body());
-                });
-                rt.get("/lifecycle/abort", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                    c.transport().abort();
-                    co_return ruvia::response::text("must not reach the peer");
-                });
+        class lifecycle_controller final {
+        public:
+            static void routes(ruvia::routes& r) {
+                r.get("/lifecycle/info", &lifecycle_controller::info);
+                r.get("/lifecycle/virtual", &lifecycle_controller::virtual_info);
+                r.get("/lifecycle/abort", &lifecycle_controller::abort);
+            }
+
+        private:
+            ruvia::task<ruvia::http_response> info(ruvia::buffered_context& c) {
+                const auto st = std::static_pointer_cast<int>(c.transport().connection_state());
+                co_return ruvia::response::text(c.transport().connection().local().address().to_string() + ":" + std::to_string(c.transport().connection().local().port().value()) + ":" + std::to_string(st ? *st : 0));
+            }
+            ruvia::task<ruvia::http_response> virtual_info(ruvia::buffered_context& c) {
+                auto resp = co_await c.dispatch({.method_ = "GET", .target_ = "/lifecycle/info"});
+                co_return ruvia::response::text(std::move(resp).take_body());
+            }
+            ruvia::task<ruvia::http_response> abort(ruvia::buffered_context& c) {
+                c.transport().abort();
+                co_return ruvia::response::text("must not reach the peer");
             }
         };
         r->controller<lifecycle_controller>();

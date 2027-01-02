@@ -95,15 +95,20 @@ TEST(Ruvia, connection_listeners_serve_byte_streams_beside_routes) {
         2,
         [&mutex, &views](const ruvia::worker_ref& worker) {
         auto r = std::make_shared<ruvia::router>(worker);
-        struct ping_controller final {
-            static void routes(ruvia::routes& rt) {
-                rt.get("/ping", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
-                    co_return ruvia::response::text("pong");
-                });
-                rt.get("/tls", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                    const auto* t = c.transport().connection().tls();
-                    co_return ruvia::response::text(t == nullptr ? std::string("plain") : std::string(t->alpn()) + "|" + std::string(t->server_name()));
-                });
+        class ping_controller final {
+        public:
+            static void routes(ruvia::routes& r) {
+                r.get("/ping", &ping_controller::ping);
+                r.get("/tls", &ping_controller::tls);
+            }
+
+        private:
+            ruvia::task<ruvia::http_response> ping(ruvia::buffered_context&) {
+                co_return ruvia::response::text("pong");
+            }
+            ruvia::task<ruvia::http_response> tls(ruvia::buffered_context& c) {
+                const auto* t = c.transport().connection().tls();
+                co_return ruvia::response::text(t == nullptr ? std::string("plain") : std::string(t->alpn()) + "|" + std::string(t->server_name()));
             }
         };
         r->controller<ping_controller>();

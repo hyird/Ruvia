@@ -42,6 +42,15 @@ std::atomic<std::chrono::milliseconds::rep> bulk_write_duration_ms{0};
 
 class interim_phase_routes final {
 public:
+    static void routes(ruvia::routes& r) {
+        r.get("/interim-phase/item", &interim_phase_routes::item);
+        r.get("/interim-phase/hinted", &interim_phase_routes::hinted);
+        r.get("/interim-phase/stream", &interim_phase_routes::stream);
+        r.get("/interim-phase/bulk", &interim_phase_routes::bulk);
+        r.get("/interim-phase/bulk-fixed", &interim_phase_routes::bulk);
+    }
+
+private:
     ruvia::task<ruvia::http_response> item(ruvia::buffered_context&) {
         co_return ruvia::response::text("item");
     }
@@ -110,16 +119,7 @@ TEST(Ruvia, a_handler_after_its_interim_head_is_timed_as_a_handler_not_a_write) 
             (void)co_await ruvia::sleep_for(c.worker(), handler_pause);
             co_return ruvia::response::text("refused", {.status_ = err.status()});
         });
-        struct interim_phase_controller final {
-            static void routes(ruvia::routes& r) {
-                r.get("/interim-phase/item", &interim_phase_routes::item);
-                r.get("/interim-phase/hinted", &interim_phase_routes::hinted);
-                r.get("/interim-phase/stream", &interim_phase_routes::stream);
-                r.get("/interim-phase/bulk", &interim_phase_routes::bulk);
-                r.get("/interim-phase/bulk-fixed", &interim_phase_routes::bulk);
-            }
-        };
-        routes.controller<interim_phase_controller>();
+        routes.controller<interim_phase_routes>();
     },
         {.server_ = {.connection_scan_interval_ = 5ms, .write_timeout_ = write_timeout}, .listener_ = ruvia::listen_config{.address_ = "127.0.0.1", .service_ = ruvia::https_service{.port_ = ep.port(), .tls_ = {.identities_ = ruvia::tls_fixed_identities{.primary_ = {.identity_ = {.source_ = ruvia::tls_identity_files{.certificate_chain_file_ = identity.ca_file_, .private_key_file_ = private_key}}}}}}}});
 

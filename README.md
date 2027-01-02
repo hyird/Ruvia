@@ -70,6 +70,8 @@ int main() {
 }
 ```
 
+所有宿主都只用 `host.controller<T>()` 装配路由。`T` 是可默认构造的 `final` 类，只公开 `static void routes(ruvia::routes&)`。HTTP、流式响应、WebSocket 和隧道路由都用 `&T::方法名` 绑定本类的私有非静态成员。多个控制器在宿主上逐个注册，见[路由与控制器](doc/ruvia-web.md#api-routes-h)。
+
 ## 选择响应方式
 
 - **返回完整响应**：处理器接收 `buffered_context&`，返回 `http_response` 或 `task<http_response>`。正文由多块内存或外部正文组成时，可用 [`response_body_sequence`](doc/ruvia-http.md#api-response-body-sequence) 混合追加拥有缓冲、共享切片与外部正文段（`http_external_body`），不必先拼成一个字符串。

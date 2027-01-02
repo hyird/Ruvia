@@ -106,7 +106,7 @@ public:
         require_editable();
         phase_ = phase::freezing;
         try {
-            auto plan = compile_route_plan(configuration_, configuration_.prepare_static_root(/*precompress=*/true), /*multi_worker=*/false);
+            auto plan = compile_route_plan(configuration_, configuration_.prepare_static_root(/*precompress=*/true));
             route_table table(*plan);
             if (!configuration_.worker_states().empty()) {
                 worker_states_.emplace(configuration_.worker_states());

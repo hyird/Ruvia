@@ -27,8 +27,8 @@
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
-#include "controller_fixture.h"
 #include "db_test_harness.h"
+#include "route_test_state.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/db_client.h"
@@ -1812,8 +1812,35 @@ TEST(Ruvia, db_postgresql_cold_tx_stream_stop_token_and_client_lifecycle_races) 
         worker_attachment att(io, {.queue_capacity_ = 16, .blocking_pool_ = &pool});
         const auto worker = att.worker();
         db_client client(worker, peer.config());
-        std::string first_row;
-        std::optional<std::error_code> observed;
+        struct stream_probe final {
+            worker_signal entered_;
+            std::string first_row_;
+            std::optional<std::error_code> observed_;
+        } probe{worker_signal(worker), {}, {}};
+        class stream_controller final {
+        public:
+            static void routes(ruvia::routes& r) {
+                r.get("/stream", &stream_controller::read);
+            }
+
+        private:
+            task<http_response> read(buffered_context& c) {
+                auto& state = *c.state().get<stream_probe*>();
+                stop_source uncancelled;
+                auto stream = co_await db(c, "main").with_options({.stop_token_ = uncancelled.token()}).query_stream("SELECT v FROM records");
+                auto moved = std::move(stream);
+                if (const auto row = co_await moved.read()) {
+                    state.first_row_ = row->at("v").as<std::string_view>().value_or("");
+                }
+                state.entered_.notify();
+                try {
+                    (void)co_await moved.read();
+                } catch (const db_error& e) {
+                    state.observed_ = e.code();
+                }
+                co_return response::text("done");
+            }
+        };
         asio::ip::tcp::acceptor acc(io, {asio::ip::address_v4::loopback(), 0});
         const auto port = acc.local_endpoint().port();
         asio::ip::tcp::socket psock(io);
@@ -1822,28 +1849,8 @@ TEST(Ruvia, db_postgresql_cold_tx_stream_stop_token_and_client_lifecycle_races) 
         asio::write(psock, asio::buffer(std::string_view("GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n")));
         auto run = [&]() -> task<void> {
             co_await client.connect();
-            worker_signal entered(worker);
             router routes(worker);
-            {
-                const ruvia::test::controller_fixture fixture([&](ruvia::routes& r) {
-                    r.get("/stream", [&](buffered_context& c) -> task<http_response> {
-                        stop_source uncancelled;
-                        auto stream = co_await db(c, "main").with_options({.stop_token_ = uncancelled.token()}).query_stream("SELECT v FROM records");
-                        auto moved = std::move(stream);
-                        if (const auto row = co_await moved.read()) {
-                            first_row = row->at("v").as<std::string_view>().value_or("");
-                        }
-                        entered.notify();
-                        try {
-                            (void)co_await moved.read();
-                        } catch (const db_error& e) {
-                            observed = e.code();
-                        }
-                        co_return response::text("done");
-                    });
-                });
-                routes.install(bind_client(client, "main")).controller<decltype(fixture)::controller>();
-            }
+            routes.install(bind_client(client, "main")).use(ruvia::test::provide_state{&probe}).controller<stream_controller>();
             routes.freeze();
             http_server server(worker, {.request_stream_ = [&](request_stream& rs) {
                 return routes.dispatch(rs);
@@ -1851,7 +1858,7 @@ TEST(Ruvia, db_postgresql_cold_tx_stream_stop_token_and_client_lifecycle_races) 
             co_await server.add_connection_service({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port, .dispatch_ = http_dispatch::request_stream}});
             co_await server.start();
             co_await server.adopt({.address_ = "127.0.0.1", .port_ = port}, accepted.release());
-            co_await entered.wait();
+            co_await probe.entered_.wait();
             co_await server.shutdown();
             peer.release_replies();
             co_await client.shutdown();
@@ -1860,7 +1867,7 @@ TEST(Ruvia, db_postgresql_cold_tx_stream_stop_token_and_client_lifecycle_races) 
         auto root = worker.submit(run()).take_value();
         att.run();
         std::move(root).take_value();
-        EXPECT_TRUE(first_row == "first" && observed == std::optional<std::error_code>(backend_error_code::cancelled));
+        EXPECT_TRUE(probe.first_row_ == "first" && probe.observed_ == std::optional<std::error_code>(backend_error_code::cancelled));
     }
 
     // 4. Duplicate connect, concurrent request_stop/pool-stop, discarded cold connect, and shutdown waiters.

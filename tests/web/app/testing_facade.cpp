@@ -20,8 +20,8 @@
 
 #include <gtest/gtest.h>
 
-#include "controller_fixture.h"
 #include "http_server_fixture.h"
+#include "route_test_state.h"
 #include "ruvia/app.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
@@ -526,12 +526,16 @@ static_assert(!ruvia::route_modifier<zero_limit>);
 
 TEST(Ruvia, testing_facade_executable_body_limit_tightens_group_admission) {
     ruvia::test_app app;
-    struct limited_controller final {
+    class limited_controller final {
+    public:
         static void routes(ruvia::routes& r) {
             auto group = r.group("/limited", ruvia::body_limit{32});
-            group.post<limited_mw>("/body", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                co_return ruvia::response::body(co_await c.body().read_text());
-            });
+            group.post<limited_mw>("/body", &limited_controller::body);
+        }
+
+    private:
+        ruvia::task<ruvia::http_response> body(ruvia::buffered_context& c) {
+            co_return ruvia::response::body(co_await c.body().read_text());
         }
     };
     app.controller<limited_controller>();
@@ -565,26 +569,27 @@ TEST(Ruvia, testing_facade_scoped_middleware_unwinds_only_entered_layers) {
     std::string trace;
     ruvia::test_app app;
     {
-        const ruvia::test::controller_fixture fixture([&trace](ruvia::routes& r) {
-            auto group = r.group("/:area", trace_mw{trace, 'F'});
-            group.use(trace_mw{trace, 'G'});
-            group.get("/item", [&trace](ruvia::buffered_context& c) {
+        class trace_controller final {
+        public:
+            static void routes(ruvia::routes& r) {
+                auto& trace = ruvia::test::registration_state<std::string>::get();
+                auto group = r.group("/:area", trace_mw{trace, 'F'});
+                group.use(trace_mw{trace, 'G'});
+                group.get("/item", &trace_controller::item, trace_mw{trace, 'H'}, trace_mw{trace, 'I'}, trace_mw{trace, 'J'});
+            }
+
+        private:
+            ruvia::http_response item(ruvia::buffered_context& c) {
+                auto& trace = *c.state().get<std::string*>();
                 trace.push_back('T');
                 if (c.request().query("fail") == "1") {
                     throw ruvia::http_protocol_error(ruvia::http_status::conflict, ruvia::static_text{"conflict"}, "conflict");
                 }
                 return ruvia::response::text("done");
-            }, trace_mw{trace, 'H'}, trace_mw{trace, 'I'}, trace_mw{trace, 'J'});
-        });
-        app.use(trace_mw{trace, 'A'})
-            .use_at({.prefix_ = "/admin"}, trace_mw{trace, 'B'})
-            .use_at({.prefix_ = "/admin"}, trace_mw{trace, 'C'})
-            .use<stamp_mw>()
-            .use(trace_mw{trace, 'D'})
-            .use_at({.prefix_ = "/unused"}, trace_mw{trace, 'X'})
-            .use(trace_mw{trace, 'E'})
-            .on_error(&facade_error)
-            .controller<decltype(fixture)::controller>();
+            }
+        };
+        const ruvia::test::registration_state scope(trace);
+        app.use(ruvia::test::provide_state{&trace}).use(trace_mw{trace, 'A'}).use_at({.prefix_ = "/admin"}, trace_mw{trace, 'B'}).use_at({.prefix_ = "/admin"}, trace_mw{trace, 'C'}).use<stamp_mw>().use(trace_mw{trace, 'D'}).use_at({.prefix_ = "/unused"}, trace_mw{trace, 'X'}).use(trace_mw{trace, 'E'}).on_error(&facade_error).controller<trace_controller>();
     }
     const auto check = [&app, &trace](std::string_view path, ruvia::http_status_code status, std::string_view expected) {
         trace.clear();
@@ -629,13 +634,22 @@ TEST(Ruvia, testing_facade_next_expires_on_return_and_rejects_second_await) {
     int calls = 0;
     ruvia::test_app app;
     {
-        const ruvia::test::controller_fixture fixture([&saved, &calls](ruvia::routes& r) {
-            r.get("/next", [&calls](ruvia::buffered_context&) {
+        class next_controller final {
+        public:
+            static void routes(ruvia::routes& r) {
+                auto& saved = ruvia::test::registration_state<borrowed_next>::get();
+                r.get("/next", &next_controller::once, inner{saved});
+            }
+
+        private:
+            ruvia::http_response once(ruvia::buffered_context& c) {
+                auto& calls = *c.state().get<int*>();
                 ++calls;
                 return ruvia::response::text("once");
-            }, inner{saved});
-        });
-        app.use(outer{saved}).controller<decltype(fixture)::controller>();
+            }
+        };
+        const ruvia::test::registration_state scope(saved);
+        app.use(ruvia::test::provide_state{&calls}).use(outer{saved}).controller<next_controller>();
     }
     EXPECT_EQ(body_of(app, ruvia::test_request::get("/next")), "once");
     const auto repeated = app.dispatch(ruvia::test_request::get("/next?repeat=1"));

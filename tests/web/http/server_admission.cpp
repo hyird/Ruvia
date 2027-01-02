@@ -48,8 +48,11 @@ public:
         r.get("/limited", &admission_controller::plain, ruvia::rate_limit({.max_requests_ = 1, .window_ = std::chrono::minutes(10)}));
         r.post("/ignore", &admission_controller::plain);
         r.post("/stream-ignore", &admission_controller::events);
+        r.add("QUERY", "/search", &admission_controller::upload);
+        r.add("query", "/search", &admission_controller::plain);
     }
 
+private:
     ruvia::task<ruvia::http_response> plain(ruvia::buffered_context&) {
         co_return ruvia::response::text("plain");
     }
@@ -110,13 +113,7 @@ std::string status_codes(std::string_view out) {
 
 TEST(Ruvia, http1_admission_query_requires_media_type_before_continue_or_dispatch) {
     ruvia::test::standalone_server_runner server([](ruvia::router& router) {
-        struct search_controller final {
-            static void routes(ruvia::routes& routes) {
-                routes.add("QUERY", "/search", &admission_controller::upload);
-                routes.add("query", "/search", &admission_controller::plain);
-            }
-        };
-        router.controller<search_controller>();
+        router.controller<admission_controller>();
     });
     decltype(auto) io = ruvia::test::new_test_io_context();
     const auto send = [&](std::string_view method, std::string_view fields_and_body) {

@@ -17,8 +17,8 @@
 #include <gtest/gtest.h>
 
 #include "http_server_fixture.h"
-#include "ruvia/app.h"
 #include "ruvia/context.h"
+#include "ruvia/router.h"
 #include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "worker_task_fixture.h"
@@ -82,11 +82,6 @@ private:
     }
 };
 
-[[maybe_unused]] const bool pipelining_routes_reg = [] {
-    ruvia::app().controller<pipelining_routes>();
-    return true;
-}();
-
 std::string get(std::string_view target, std::string_view extra = {}) {
     return "GET " + std::string(target) + " HTTP/1.1\r\nHost: localhost\r\n" + std::string(extra) + "\r\n";
 }
@@ -114,7 +109,9 @@ std::size_t count_str(std::string_view out, std::string_view m) {
 TEST(Ruvia, http1_pipelining_order_burst_interim_error_partial_head_and_isolation) {
     std::ofstream(pipelined_file(), std::ios::binary | std::ios::trunc) << "file-body";
     decltype(auto) io = ruvia::test::new_test_io_context();
-    ruvia::test::http_server_fixture server;
+    ruvia::test::standalone_server_runner server([](ruvia::router& router) {
+        router.controller<pipelining_routes>();
+    });
     const auto ep = server.endpoint();
 
     // 1. Mixed response kinds in strict order.
@@ -151,11 +148,11 @@ TEST(Ruvia, http1_pipelining_order_burst_interim_error_partial_head_and_isolatio
     }
     // 3. Unserializable 500 flushes prior response and aborts subsequent pipelined request cleanly.
     {
-        const auto f0 = ruvia::app().stats().connection_failures_;
+        const auto f0 = server.stats().connection_failures_;
         const auto r = ruvia::test::exchange(io, ep, get("/pipelining/item/before") + get("/pipelining/too-many") + get("/pipelining/item/after"));
         EXPECT_TRUE(in_order(r, {"HTTP/1.1 200 ", "item-before", "HTTP/1.1 500 "}) && count_str(r, "HTTP/1.1 ") == 2U && r.find("item-after") == std::string::npos);
         server.finish();
-        EXPECT_EQ(ruvia::app().stats().connection_failures_, f0);
+        EXPECT_EQ(server.stats().connection_failures_, f0);
     }
     // 4. Partial trailing head flushes prior responses immediately; stalled reader does not block sibling.
     {

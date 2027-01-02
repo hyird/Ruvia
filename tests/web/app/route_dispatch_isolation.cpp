@@ -27,12 +27,13 @@ public:
         r.get("/conflict/:name", &conflicting_controller::second);
     }
 
-    conflicting_controller() {
-        ++controller_constructions;
-        throw std::runtime_error("controller constructed before route validation");
-    }
-
 private:
+    struct construction_guard final {
+        construction_guard() {
+            ++controller_constructions;
+            throw std::runtime_error("controller constructed before route validation");
+        }
+    } guard_;
     ruvia::task<ruvia::http_response> first(ruvia::buffered_context&) {
         co_return ruvia::response::text("first");
     }

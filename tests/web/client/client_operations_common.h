@@ -12,13 +12,9 @@
 #include <gtest/gtest.h>
 
 #include "http_client_result.h"
-#include "ruvia/context.h"
 #include "ruvia/http_client.h"
-#include "ruvia/http_response.h"
 #include "ruvia/http_tunnel.h"
-#include "ruvia/router.h"
 #include "ruvia/stop_token.h"
-#include "ruvia/streaming.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
 
@@ -28,56 +24,6 @@ namespace ruvia::test::client_operations {
 
 inline constexpr auto server_stall = std::chrono::milliseconds(300);
 inline constexpr auto interruption = std::chrono::milliseconds(30);
-
-inline ruvia::task<void> handle_stalled_body(ruvia::stream_context& context) {
-    auto writer = co_await context.response().stream_text().commit();
-    if (!writer) {
-        co_return;
-    }
-    co_await writer->write("first-");
-    (void)co_await writer->sleep(server_stall);
-    co_await writer->write("second");
-    co_await std::move(*writer).finish();
-}
-
-inline ruvia::task<ruvia::http_response> handle_held_upload(ruvia::buffered_context& context) {
-    (void)co_await ruvia::sleep_for(context.worker(), std::chrono::seconds(1), context.stop_token());
-    co_return ruvia::response::text("held");
-}
-
-inline ruvia::task<ruvia::http_response> handle_echo_upload(ruvia::buffered_context& context) {
-    std::string echoed("echo:");
-    auto& reader = context.body().stream();
-    while (auto chunk = co_await reader.read_text()) {
-        echoed.append(*chunk);
-    }
-    co_return ruvia::response::text(echoed);
-}
-
-inline ruvia::task<ruvia::http_response> handle_late_head(ruvia::buffered_context& context) {
-    auto& reader = context.body().stream();
-    while (co_await reader.read()) {
-    }
-    (void)co_await ruvia::sleep_for(context.worker(), server_stall, context.stop_token());
-    co_return ruvia::response::text("late");
-}
-
-inline ruvia::task<void> handle_echo_tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& tunnel) {
-    while (auto chunk = http_client_test::unwrap_client(co_await tunnel.read())) {
-        http_client_test::check_client(co_await tunnel.write(*chunk));
-    }
-    http_client_test::check_client(co_await tunnel.finish());
-}
-
-struct operation_controller final {
-    static void routes(ruvia::routes& r) {
-        r.get("/operation/stalled-body", &handle_stalled_body)
-            .post("/operation/held-upload", &handle_held_upload)
-            .post("/operation/echo-upload", &handle_echo_upload)
-            .post("/operation/late-head", &handle_late_head)
-            .connect("operation.test:443", &handle_echo_tunnel);
-    }
-};
 
 template <typename operation_type>
 [[nodiscard]] inline ruvia::task<std::optional<std::error_code>> failure_of(operation_type operation) {

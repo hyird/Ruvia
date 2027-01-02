@@ -97,7 +97,7 @@ add_executable(my_web_service src/main.cpp)
 target_link_libraries(my_web_service PRIVATE business)
 ```
 
-`find_package` 只需指定 `core`、`http` 或 `web`。`web` 自动引入前两者。分组件安装还须安装 `Development` 和传递依赖。宿主通过 `host.controller<T>()` 显式装配路由，业务静态库无需 `WHOLE_ARCHIVE`。
+`find_package` 只需指定 `core`、`http` 或 `web`。`web` 自动引入前两者。分组件安装还须安装 `Development` 和传递依赖。进入 `main()` 后，在宿主上逐个调用 [`host.controller<T>()`](ruvia-web.md#api-routes-h) 装配控制器，业务静态库无需 `WHOLE_ARCHIVE`。
 
 下游（含 `add_subdirectory` 宿主）提供匹配的依赖清单和工具链。Windows 使用普通 mimalloc 和静态 CRT，不需要 overlay、对象导出或 EXE 后处理，不替换宿主标准分配接口。独立 HTTP 不依赖 mimalloc。
 

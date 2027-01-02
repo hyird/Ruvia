@@ -47,7 +47,7 @@ public:
     template <detail::route_controller controller_type>
         requires std::convertible_to<decltype(&controller_type::routes), void (*)(::ruvia::routes&)>
     host_type& controller() & RUVIA_LIFETIMEBOUND {
-        return apply_routes(controller_type::routes);
+        return apply_routes({type_key<controller_type>(), controller_type::routes});
     }
 
     host_type& clear_routes() & RUVIA_LIFETIMEBOUND;

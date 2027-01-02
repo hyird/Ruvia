@@ -7,7 +7,6 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
-#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -18,11 +17,9 @@
 #include <asio.hpp>
 #include <gtest/gtest.h>
 
-#include "controller_fixture.h"
 #include "file/response_file.h"
 #include "http_client_result.h"
 #include "http_server_fixture.h"
-#include "ruvia/app.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
@@ -34,6 +31,7 @@
 #include "ruvia/http_response.h"
 #include "ruvia/router.h"
 #include "ruvia/routes.h"
+#include "ruvia/static_root.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
@@ -61,19 +59,18 @@ const std::string buffered_body = [] {
     return out;
 }();
 
-std::filesystem::path& file_path() {
-    static std::filesystem::path path;
-    return path;
-}
-[[nodiscard]] std::filesystem::path mutated_file_path(std::string_view name) {
-    return file_path().parent_path() / ("mutated-" + std::string(name) + ".bin");
-}
-[[nodiscard]] const std::filesystem::path& empty_directory() {
-    static const ruvia::test::scoped_temp_directory dir("ruvia-http2-empty-file");
-    return dir.path();
-}
+struct test_file final {
+    ruvia::test::scoped_temp_directory dir_{"ruvia-http2-file"};
+    const std::filesystem::path path_ = dir_.path() / "body.bin";
 
-std::unique_ptr<ruvia::static_root_snapshot> empty_root;
+    test_file() {
+        std::ofstream(path_, std::ios::binary | std::ios::trunc) << std::string(file_size, 'f');
+    }
+
+    [[nodiscard]] std::filesystem::path mutated_file_path(std::string_view name) const {
+        return dir_.path() / ("mutated-" + std::string(name) + ".bin");
+    }
+};
 
 class file_routes final {
 public:
@@ -83,39 +80,28 @@ public:
         r.get("/http2-file-mutated/:name", &file_routes::mutated_file);
         r.get("/http2-file-ok", &file_routes::ok_text);
         r.get("/http2-buffered-credit", &file_routes::buffered);
-        r.get("/http2-indexed-empty", &file_routes::indexed_empty);
-        r.get("/http2-empty-mutated", &file_routes::mutated_empty);
     }
 
 private:
     ruvia::task<ruvia::http_response> file(ruvia::buffered_context& c) {
-        auto r = co_await c.response().file({.path_ = file_path()});
+        auto r = co_await c.response().file({.path_ = c.worker_state<test_file>().path_});
         r.header("x-file-backed", r.has_external_body() ? "yes" : "no");
         co_return r;
     }
     ruvia::task<ruvia::http_response> file_tail(ruvia::buffered_context& c) {
+        const auto& source = c.worker_state<test_file>();
         ruvia::response_body_sequence body;
         const auto unchecked = ruvia::http_response_file_identity::unchecked();
-        body.append_external(ruvia::detail::make_response_file_external_body(file_path().native(), {file_size, 7, 5}, unchecked));
-        body.append_external(ruvia::detail::make_response_file_external_body(file_path().native(), {file_size, file_size, 0}, unchecked));
+        body.append_external(ruvia::detail::make_response_file_external_body(source.path_.native(), {file_size, 7, 5}, unchecked));
+        body.append_external(ruvia::detail::make_response_file_external_body(source.path_.native(), {file_size, file_size, 0}, unchecked));
         if (c.request().param("name") == "missing") {
-            body.append_external(ruvia::detail::make_response_file_external_body(mutated_file_path("absent").native(), {}, unchecked));
+            body.append_external(ruvia::detail::make_response_file_external_body(source.mutated_file_path("absent").native(), {}, unchecked));
         }
         co_return ruvia::response::body(std::move(body));
     }
     ruvia::task<ruvia::http_response> mutated_file(ruvia::buffered_context& c) {
-        const auto p = mutated_file_path(c.request().param("name").value_or(""));
+        const auto p = c.worker_state<test_file>().mutated_file_path(c.request().param("name").value_or(""));
         co_return co_await c.response().file({.path_ = p});
-    }
-    ruvia::task<ruvia::http_response> mutated_empty(ruvia::buffered_context& c) {
-        const auto path = empty_directory() / "body.bin";
-        std::ofstream(path, std::ios::binary | std::ios::trunc);
-        auto r = co_await c.response().file({.path_ = path});
-        std::ofstream(path, std::ios::binary | std::ios::trunc) << "changed";
-        co_return r;
-    }
-    ruvia::task<ruvia::http_response> indexed_empty(ruvia::buffered_context& c) {
-        co_return co_await c.response().static_file(*empty_root, {.relative_path_ = "body.bin"});
     }
     ruvia::task<ruvia::http_response> ok_text(ruvia::buffered_context&) {
         co_return ruvia::response::text("alive");
@@ -125,19 +111,24 @@ private:
     }
 };
 
-[[maybe_unused]] const bool file_routes_reg = [] {
-    ruvia::app().controller<file_routes>();
-    return true;
-}();
-
-struct test_file final {
-    test_file() {
-        file_path() = dir_.path() / "body.bin";
-        std::ofstream(file_path(), std::ios::binary | std::ios::trunc) << std::string(file_size, 'f');
+class empty_file_routes final {
+public:
+    static void routes(ruvia::routes& r) {
+        r.get("/http2-indexed-empty", &empty_file_routes::indexed_empty);
+        r.get("/http2-empty-mutated", &empty_file_routes::mutated_empty);
     }
 
 private:
-    ruvia::test::scoped_temp_directory dir_{"ruvia-http2-file"};
+    ruvia::task<ruvia::http_response> mutated_empty(ruvia::buffered_context& c) {
+        const auto& path = c.worker_state<std::filesystem::path>();
+        std::ofstream(path, std::ios::binary | std::ios::trunc);
+        auto r = co_await c.response().file({.path_ = path});
+        std::ofstream(path, std::ios::binary | std::ios::trunc) << "changed";
+        co_return r;
+    }
+    ruvia::task<ruvia::http_response> indexed_empty(ruvia::buffered_context& c) {
+        co_return co_await c.response().static_file(c.worker_state<ruvia::static_root_snapshot>(), {.relative_path_ = "body.bin"});
+    }
 };
 
 ruvia::task<void> send_bytes(asio::ip::tcp::socket& s, std::string_view b) {
@@ -269,29 +260,30 @@ void run_h2_wire_on(server_type& server, fn_type&& scenario, std::chrono::second
     EXPECT_FALSE(expired);
 }
 
-template <typename fn_type>
-void run_h2_wire(fn_type&& scenario, std::chrono::seconds timeout = 5s) {
-    ruvia::test::http_server_fixture server;
-    run_h2_wire_on(server, std::forward<fn_type>(scenario), timeout);
-}
+class overrun_routes final {
+public:
+    static void routes(ruvia::routes& r) {
+        r.get("/overrun", &overrun_routes::overrun);
+    }
+
+private:
+    ruvia::task<void> overrun(ruvia::stream_context& c) {
+        auto& rejected = c.worker_state<std::atomic<bool>>();
+        constexpr std::array headers{ruvia::http_header_view{"Content-Length", "1"}};
+        auto writer = co_await c.response().stream({.headers_ = headers}).commit();
+        try {
+            co_await writer->write("ab", {.timeout_ = 1s});
+        } catch (const std::length_error&) {
+            rejected = writer->aborted();
+        }
+    }
+};
 
 TEST(Ruvia, http2_stream_rejects_length_overrun_without_waiting_for_credit) {
     std::atomic<bool> rejected{};
     ruvia::test::standalone_server_runner server([&](ruvia::router& router) {
-        {
-            const ruvia::test::controller_fixture fixture([&](ruvia::routes& r) {
-                r.get("/overrun", [&rejected](ruvia::stream_context& c) -> ruvia::task<void> {
-                    constexpr std::array headers{ruvia::http_header_view{"Content-Length", "1"}};
-                    auto writer = co_await c.response().stream({.headers_ = headers}).commit();
-                    try {
-                        co_await writer->write("ab", {.timeout_ = 1s});
-                    } catch (const std::length_error&) {
-                        rejected = writer->aborted();
-                    }
-                });
-            });
-            router.controller<decltype(fixture)::controller>();
-        }
+        router.bind_worker_state(rejected);
+        router.controller<overrun_routes>();
     });
     run_h2_wire_on(server, [](asio::ip::tcp::socket& s) -> ruvia::task<void> {
         std::string wire(ruvia::http2_client_preface);
@@ -308,46 +300,57 @@ TEST(Ruvia, http2_stream_rejects_length_overrun_without_waiting_for_credit) {
     EXPECT_TRUE(rejected);
 }
 
+struct send_state final {
+    test_file file_;
+    ruvia::stop_source cancel_;
+    std::atomic<bool> sent_{}, cancelled_{}, changed_{};
+};
+
+class send_routes final {
+public:
+    static void routes(ruvia::routes& r) {
+        r.get("/send/:case", &send_routes::send);
+    }
+
+private:
+    ruvia::task<void> send(ruvia::stream_context& c) {
+        auto& state = c.worker_state<send_state>();
+        const auto mode = c.request().param("case").value_or("");
+        if (mode == "credit") {
+            auto writer = co_await c.response().stream().commit();
+            EXPECT_EQ(co_await writer->wait_writable(), 3U);
+            co_await writer->write("abc");
+            EXPECT_EQ(co_await writer->wait_writable(), 1U);
+            const auto progress = c.response().send_progress();
+            EXPECT_TRUE(progress.state_ == ruvia::response_send_state::sending && progress.body_bytes_ == 3 && progress.first_body_micros_);
+            co_await std::move(*writer).finish();
+            co_return;
+        }
+        try {
+            const auto result = co_await c.response().send_file({.path_ = state.file_.path_}, {}, {.stop_token_ = mode == "stop" ? state.cancel_.token() : ruvia::stop_token{}});
+            EXPECT_TRUE(mode == "ok" && result.status_ == ruvia::http_status::ok && result.body_bytes_ == file_size);
+            state.sent_ = true;
+        } catch (const std::system_error& e) {
+            EXPECT_TRUE(mode == "stop" && e.code() == std::errc::operation_canceled);
+            const auto progress = c.response().send_progress();
+            EXPECT_TRUE(progress.state_ == ruvia::response_send_state::failed && progress.expected_body_bytes_ == file_size && progress.body_bytes_ == 0 && !progress.first_body_micros_);
+            state.cancelled_ = true;
+        } catch (const ruvia::http_protocol_error& e) {
+            EXPECT_TRUE(mode == "change" && e.code() == "file_read_failed");
+            const auto progress = c.response().send_progress();
+            EXPECT_TRUE(progress.state_ == ruvia::response_send_state::failed && progress.expected_body_bytes_ == file_size && progress.body_bytes_ == 7 && progress.first_body_micros_);
+            state.changed_ = true;
+        }
+    }
+};
+
 TEST(Ruvia, http2_awaited_file_waits_for_end_stream_and_fails_on_cancel_or_mutation) {
-    const test_file file;
+    send_state state;
     ruvia::blocking_pool blocking({.thread_count_ = 1});
-    ruvia::stop_source cancel;
-    std::atomic<bool> sent{}, cancelled{}, changed{};
     ruvia::test::standalone_server_runner server(
         [&](ruvia::router& router) {
-        {
-            const ruvia::test::controller_fixture fixture([&](ruvia::routes& r) {
-                r.get("/send/:case", [&cancel, &sent, &cancelled, &changed](ruvia::stream_context& c) -> ruvia::task<void> {
-                    const auto mode = c.request().param("case").value_or("");
-                    if (mode == "credit") {
-                        auto writer = co_await c.response().stream().commit();
-                        EXPECT_EQ(co_await writer->wait_writable(), 3U);
-                        co_await writer->write("abc");
-                        EXPECT_EQ(co_await writer->wait_writable(), 1U);
-                        const auto progress = c.response().send_progress();
-                        EXPECT_TRUE(progress.state_ == ruvia::response_send_state::sending && progress.body_bytes_ == 3 && progress.first_body_micros_);
-                        co_await std::move(*writer).finish();
-                        co_return;
-                    }
-                    try {
-                        const auto result = co_await c.response().send_file({.path_ = file_path()}, {}, {.stop_token_ = mode == "stop" ? cancel.token() : ruvia::stop_token{}});
-                        EXPECT_TRUE(mode == "ok" && result.status_ == ruvia::http_status::ok && result.body_bytes_ == file_size);
-                        sent = true;
-                    } catch (const std::system_error& e) {
-                        EXPECT_TRUE(mode == "stop" && e.code() == std::errc::operation_canceled);
-                        const auto progress = c.response().send_progress();
-                        EXPECT_TRUE(progress.state_ == ruvia::response_send_state::failed && progress.expected_body_bytes_ == file_size && progress.body_bytes_ == 0 && !progress.first_body_micros_);
-                        cancelled = true;
-                    } catch (const ruvia::http_protocol_error& e) {
-                        EXPECT_TRUE(mode == "change" && e.code() == "file_read_failed");
-                        const auto progress = c.response().send_progress();
-                        EXPECT_TRUE(progress.state_ == ruvia::response_send_state::failed && progress.expected_body_bytes_ == file_size && progress.body_bytes_ == 7 && progress.first_body_micros_);
-                        changed = true;
-                    }
-                });
-            });
-            router.controller<decltype(fixture)::controller>();
-        }
+        router.bind_worker_state(state);
+        router.controller<send_routes>();
     },
         {.workers_ = {.worker_count_ = 1, .blocking_pool_ = &blocking}});
     run_h2_wire_on(server, [&](asio::ip::tcp::socket& s) -> ruvia::task<void> {
@@ -360,14 +363,14 @@ TEST(Ruvia, http2_awaited_file_waits_for_end_stream_and_fails_on_cancel_or_mutat
             co_return;
         };
         const auto stopped = co_await collect_stream(s, dec, 1, [&](const received_frame&, stream_result&) -> ruvia::task<void> {
-            EXPECT_FALSE(sent || cancelled);
-            cancel.request_stop();
+            EXPECT_FALSE(state.sent_ || state.cancelled_);
+            state.cancel_.request_stop();
             co_return;
         }, noop);
         EXPECT_TRUE(stopped.status_ == "200" && stopped.reset_ && stopped.body_.empty());
         co_await send_bytes(s, get_headers_frame(3, "/send/ok"));
         const auto ok = co_await collect_stream(s, dec, 3, [&](const received_frame&, stream_result&) -> ruvia::task<void> {
-            EXPECT_FALSE(sent);
+            EXPECT_FALSE(state.sent_);
             co_await send_window_update(s, 3, std::string_view("\0\0\xff\xff", 4));
         }, noop);
         EXPECT_TRUE(ok.ended_ && !ok.reset_ && ok.body_ == std::string(file_size, 'f'));
@@ -377,7 +380,7 @@ TEST(Ruvia, http2_awaited_file_waits_for_end_stream_and_fails_on_cancel_or_mutat
             co_await send_window_update(s, 5, std::string_view("\0\0\0\7", 4));
         }, [&](const received_frame&, stream_result& result) -> ruvia::task<void> {
             if (result.body_.size() == 7) {
-                std::filesystem::resize_file(file_path(), 1);
+                std::filesystem::resize_file(state.file_.path_, 1);
                 co_await send_window_update(s, 5, std::string_view("\0\0\xff\xff", 4));
             }
         });
@@ -392,12 +395,26 @@ TEST(Ruvia, http2_awaited_file_waits_for_end_stream_and_fails_on_cancel_or_mutat
         });
         EXPECT_TRUE(credit.ended_ && !credit.reset_ && credit.body_ == "abc");
     });
-    EXPECT_TRUE(cancelled && sent && changed);
+    EXPECT_TRUE(state.cancelled_ && state.sent_ && state.changed_);
     EXPECT_EQ(server.stats().connection_failures_, 0U);
 }
 
 TEST(Ruvia, http2_file_and_buffered_flow_control_mutation_and_empty_validation) {
-    const test_file file;
+    test_file file;
+    const ruvia::test::scoped_temp_directory empty_dir("ruvia-http2-empty-file");
+    auto path = empty_dir.path() / "body.bin";
+    std::ofstream(path, std::ios::binary | std::ios::trunc);
+    ruvia::static_root_snapshot empty_root(empty_dir.path(), ruvia::static_root_options{.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}, .resident_max_bytes_ = std::nullopt});
+    ruvia::blocking_pool blocking({.thread_count_ = 1});
+    ruvia::test::standalone_server_runner server(
+        [&](ruvia::router& router) {
+        router.bind_worker_state(file);
+        router.bind_worker_state(path);
+        router.bind_worker_state(empty_root);
+        router.controller<file_routes>();
+        router.controller<empty_file_routes>();
+    },
+        {.workers_ = {.worker_count_ = 1, .blocking_pool_ = &blocking}});
     const auto noop = [](const received_frame&, stream_result&) -> ruvia::task<void> {
         co_return;
     };
@@ -405,7 +422,7 @@ TEST(Ruvia, http2_file_and_buffered_flow_control_mutation_and_empty_validation) 
     // more credit just to learn that the response has ended.
     for (const bool exhaust_conn : {true, false}) {
         stream_result res;
-        run_h2_wire([&](asio::ip::tcp::socket& s) -> ruvia::task<void> {
+        run_h2_wire_on(server, [&](asio::ip::tcp::socket& s) -> ruvia::task<void> {
             std::string wire(ruvia::http2_client_preface);
             append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, exhaust_conn ? std::string_view("\0\4\0\1\xff\xfe", 6) : std::string_view("\0\4\0\0\xff\xff", 6));
             if (!exhaust_conn) {
@@ -420,7 +437,7 @@ TEST(Ruvia, http2_file_and_buffered_flow_control_mutation_and_empty_validation) 
     }
     // A trailing empty range still names a file. A missing one prevents
     // success after HEADERS; its sibling can finish on the exact window.
-    run_h2_wire([&](asio::ip::tcp::socket& s) -> ruvia::task<void> {
+    run_h2_wire_on(server, [&](asio::ip::tcp::socket& s) -> ruvia::task<void> {
         std::string wire(ruvia::http2_client_preface);
         append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, std::string_view("\0\4\0\0\0\5", 6));
         wire.append(get_headers_frame(1, "/http2-file-tail/missing"));
@@ -436,7 +453,7 @@ TEST(Ruvia, http2_file_and_buffered_flow_control_mutation_and_empty_validation) 
     {
         bool credited = false;
         stream_result res;
-        run_h2_wire([&](asio::ip::tcp::socket& s) -> ruvia::task<void> {
+        run_h2_wire_on(server, [&](asio::ip::tcp::socket& s) -> ruvia::task<void> {
             std::string wire(ruvia::http2_client_preface);
             append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, std::string_view("\0\4\0\0\0\1", 6));
             wire.append(get_headers_frame(1, "/http2-file-ok"));
@@ -454,14 +471,14 @@ TEST(Ruvia, http2_file_and_buffered_flow_control_mutation_and_empty_validation) 
     }
     {
         stream_result res;
-        run_h2_wire([&](asio::ip::tcp::socket& s) -> ruvia::task<void> {
+        run_h2_wire_on(server, [&](asio::ip::tcp::socket& s) -> ruvia::task<void> {
             std::string wire(ruvia::http2_client_preface);
             append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, std::string_view("\0\4\0\0\0\0", 6));
             wire.append(get_headers_frame(1, "/http2-file-flow-control"));
             co_await send_bytes(s, wire);
             ruvia::test::hpack_decoder dec;
             res = co_await collect_stream(s, dec, 1, [&](const received_frame&, stream_result&) -> ruvia::task<void> {
-                std::ofstream(file_path(), std::ios::binary | std::ios::trunc) << "x";
+                std::ofstream(file.path_, std::ios::binary | std::ios::trunc) << "x";
                 co_await send_window_update(s, 1, std::string_view("\0\0\xff\xff", 4));
             }, noop);
         });
@@ -469,19 +486,19 @@ TEST(Ruvia, http2_file_and_buffered_flow_control_mutation_and_empty_validation) 
     }
     // 3. Mutated file writes release output budget slots; empty file validation precedes END_STREAM headers.
     for (std::uint32_t sid = 1; sid <= 9; sid += 2) {
-        std::ofstream(mutated_file_path(std::to_string(sid)), std::ios::binary) << std::string(mutated_file_size, 'f');
+        std::ofstream(file.mutated_file_path(std::to_string(sid)), std::ios::binary) << std::string(mutated_file_size, 'f');
     }
     std::size_t resets = 0;
     stream_result tail;
-    run_h2_wire([&](asio::ip::tcp::socket& s) -> ruvia::task<void> {
+    run_h2_wire_on(server, [&](asio::ip::tcp::socket& s) -> ruvia::task<void> {
         std::string wire(ruvia::http2_client_preface);
         append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, std::string_view("\0\4\0\0\0\x0a", 6));
         co_await send_bytes(s, wire);
         ruvia::test::hpack_decoder dec;
         for (std::uint32_t sid = 1; sid <= 9; sid += 2) {
             co_await send_bytes(s, get_headers_frame(sid, "/http2-file-mutated/" + std::to_string(sid), "bytes=0-3, 10-13"));
-            const auto r = co_await collect_stream(s, dec, sid, [sid](const received_frame&, stream_result&) -> ruvia::task<void> {
-                std::filesystem::resize_file(mutated_file_path(std::to_string(sid)), mutated_file_size + 1);
+            const auto r = co_await collect_stream(s, dec, sid, [sid, &file](const received_frame&, stream_result&) -> ruvia::task<void> {
+                std::filesystem::resize_file(file.mutated_file_path(std::to_string(sid)), mutated_file_size + 1);
                 co_return;
             }, [&](const received_frame&, stream_result&) -> ruvia::task<void> {
                 co_await send_window_update(s, sid, std::string_view("\0\0\x10\0", 4));
@@ -493,11 +510,7 @@ TEST(Ruvia, http2_file_and_buffered_flow_control_mutation_and_empty_validation) 
     }, 15s);
     EXPECT_TRUE(resets == 5U && tail.status_ == "200" && tail.body_ == "alive");
 
-    const auto& dir = empty_directory();
-    const auto path = dir / "body.bin";
-    std::ofstream(path, std::ios::binary | std::ios::trunc);
-    empty_root = std::make_unique<ruvia::static_root_snapshot>(dir, ruvia::static_root_options{.file_types_ = {.kind_ = ruvia::static_file_type_policy::kind::all}, .resident_max_bytes_ = std::nullopt});
-    run_h2_wire([&](asio::ip::tcp::socket& s) -> ruvia::task<void> {
+    run_h2_wire_on(server, [&](asio::ip::tcp::socket& s) -> ruvia::task<void> {
         ruvia::test::hpack_decoder dec;
         std::string pre(ruvia::http2_client_preface);
         append_frame(pre, ruvia::http2_frame_type::settings, 0, 0, {});
@@ -511,14 +524,19 @@ TEST(Ruvia, http2_file_and_buffered_flow_control_mutation_and_empty_validation) 
             EXPECT_TRUE(r.ended_ && !r.reset_ && r.status_ == (sid == 3 || sid == 5 ? "500" : "200"));
         }
     });
-    empty_root.reset();
 }
 
 TEST(Ruvia, http2_concurrent_credit_waiters_survive_stream_abandonment) {
-    const test_file file;
+    test_file file;
+    ruvia::blocking_pool blocking({.thread_count_ = 1});
+    ruvia::test::standalone_server_runner server(
+        [&](ruvia::router& router) {
+        router.bind_worker_state(file);
+        router.controller<file_routes>();
+    },
+        {.workers_ = {.worker_count_ = 1, .blocking_pool_ = &blocking}});
     const std::string exp_file(file_size, 'f');
     for (const auto& [target, expected] : std::array<std::pair<std::string_view, std::string_view>, 2>{{{"/http2-file-flow-control", exp_file}, {"/http2-buffered-credit", buffered_body}}}) {
-        ruvia::test::http_server_fixture server;
         ruvia::test::run_on_loop([&](const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) -> ruvia::task<void> {
             const std::string url = "http://127.0.0.1:" + std::to_string(server.endpoint().port());
             ruvia::http_client client(loop, {.base_url_ = url, .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = 5s, .versions_ = {.http1_ = false}});

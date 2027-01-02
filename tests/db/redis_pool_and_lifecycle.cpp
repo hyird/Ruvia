@@ -26,13 +26,13 @@
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
-#include "controller_fixture.h"
 #include "db/backend_peer_result.h"
 #include "db/handler_deadline.h"
 #include "db/redis_client_test_support.h"
 #include "db/redis_peer.h"
 #include "http_server_fixture.h"
 #include "redis_test_harness.h"
+#include "route_test_state.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/context.h"
 #include "ruvia/http_server.h"
@@ -328,36 +328,46 @@ TEST(Ruvia, redis_blocking_timeout_cancellation_and_command_grammar) {
 
 TEST(Ruvia, redis_request_cancellation_preserved_with_user_token) {
     using namespace std::chrono_literals;
+    struct cancellation_probe final {
+        bool pipeline_;
+        ruvia::stop_source user_{};
+        bool waiting_{};
+        std::optional<bool> by_request_{};
+    };
+    class cancellation_controller final {
+    public:
+        static void routes(ruvia::routes& r) {
+            r.add("GET", "/wait", &cancellation_controller::wait);
+        }
+
+    private:
+        ruvia::task<ruvia::http_response> wait(ruvia::buffered_context& c) {
+            auto& probe = *c.state().get<cancellation_probe*>();
+            probe.waiting_ = true;
+            try {
+                const auto rx = ruvia::redis(c).with_options({.stop_token_ = probe.user_.token()});
+                if (probe.pipeline_) {
+                    (void)co_await rx.pipeline().ping().exec();
+                } else {
+                    const std::array<std::string_view, 1> keys{"queue"};
+                    (void)co_await rx.blpop(keys, ruvia::redis_block_wait::indefinitely());
+                }
+            } catch (const ruvia::redis_error& err) {
+                probe.by_request_ = err.code() == ruvia::backend_error_code::cancelled && !probe.user_.stop_requested();
+            }
+            co_return ruvia::response::text("done");
+        }
+    };
     for (const bool pipeline : {false, true}) {
         decltype(auto) io = ruvia::test::new_test_io_context();
         ruvia::worker_attachment attachment(io);
         ruvia::test::tcp_port_reservation port(io);
         ruvia::test::with_connected_redis_client(attachment, {}, [&](ruvia::redis_client& client) -> ruvia::task<void> {
             const auto worker = attachment.worker();
-            ruvia::stop_source user, done;
-            bool waiting = false;
-            std::optional<bool> by_request;
+            ruvia::stop_source done;
+            cancellation_probe probe{pipeline};
             ruvia::router routes(worker);
-            {
-                const ruvia::test::controller_fixture fixture([&, pipeline](ruvia::routes& r) {
-                    r.add("GET", "/wait", [&, pipeline](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                        waiting = true;
-                        try {
-                            const auto rx = ruvia::redis(c).with_options({.stop_token_ = user.token()});
-                            if (pipeline) {
-                                (void)co_await rx.pipeline().ping().exec();
-                            } else {
-                                const std::array<std::string_view, 1> keys{"queue"};
-                                (void)co_await rx.blpop(keys, ruvia::redis_block_wait::indefinitely());
-                            }
-                        } catch (const ruvia::redis_error& err) {
-                            by_request = err.code() == ruvia::backend_error_code::cancelled && !user.stop_requested();
-                        }
-                        co_return ruvia::response::text("done");
-                    });
-                });
-                routes.install(ruvia::bind_client(client)).controller<decltype(fixture)::controller>();
-            }
+            routes.install(ruvia::bind_client(client)).use(ruvia::test::provide_state{&probe}).controller<cancellation_controller>();
             routes.freeze();
             ruvia::http_server server(worker, {.request_stream_ = [&routes](ruvia::request_stream& s) {
                 return routes.dispatch(s);
@@ -372,21 +382,21 @@ TEST(Ruvia, redis_request_cancellation_preserved_with_user_token) {
             EXPECT_TRUE((co_await ruvia::async_asio<std::size_t>([&](auto h) {
                 asio::async_write(peer, asio::buffer(req), std::move(h));
             })).ok());
-            for (int i = 0; i < 2000 && !waiting; ++i) {
+            for (int i = 0; i < 2000 && !probe.waiting_; ++i) {
                 (void)co_await ruvia::sleep_for(worker, 1ms);
             }
-            EXPECT_TRUE(waiting);
+            EXPECT_TRUE(probe.waiting_);
             ruvia::task_group safety(worker);
             safety.spawn([](const ruvia::worker_ref& w, ruvia::stop_source& u, ruvia::stop_token d) -> ruvia::task<void> {
                 if (co_await ruvia::sleep_for(w, 5s, std::move(d)) == ruvia::sleep_status::elapsed) {
                     u.request_stop();
                 }
-            }(worker, user, done.token()));
+            }(worker, probe.user_, done.token()));
             co_await server.shutdown();
             done.request_stop();
             co_await safety.join();
             ruvia::test::close_socket(peer);
-            EXPECT_EQ(by_request, std::optional<bool>(true));
+            EXPECT_EQ(probe.by_request_, std::optional<bool>(true));
         });
     }
 }

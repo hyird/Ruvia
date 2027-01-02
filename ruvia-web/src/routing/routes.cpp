@@ -149,8 +149,8 @@ route_methods::route_methods(std::span<const http_known_method> methods) :
 
 route_collection stage_routes(route_configurator configure) {
     route_collection batch;
-    routes builder(batch);
-    configure(builder);
+    routes builder({batch, configure.controller_});
+    configure.configure_(builder);
     return batch;
 }
 

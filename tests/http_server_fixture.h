@@ -17,6 +17,7 @@
 #include <system_error>
 #include <thread>
 #include <type_traits>
+#include <variant>
 
 #include <asio/buffer.hpp>
 #include <asio/error.hpp>
@@ -180,36 +181,24 @@ inline void wait_until(predicate_type predicate, std::chrono::duration<represent
     }
 }
 
-class http_server_fixture final {
-public:
-    explicit http_server_fixture(server_config config = {.connection_scan_interval_ = std::chrono::milliseconds(5)}, application_worker_config workers = {.worker_count_ = 1});
-
-    [[nodiscard]] const asio::ip::tcp::endpoint& endpoint() const noexcept;
-    void finish();
-
-private:
-    class server_runtime;
-    static server_runtime& shared_runtime(const server_config& config, const application_worker_config& workers);
-
-    server_runtime& runtime_;
-};
-
 struct standalone_server_options final {
     server_config server_{.connection_scan_interval_ = std::chrono::milliseconds(5)};
     worker_pool_options workers_{.worker_count_ = 1};
     http_server_callbacks callbacks_{};
     std::optional<trusted_proxy_config> trusted_proxies_{};
-    // Defaults to loopback HTTP on the runner's reserved port. The runner
-    // dispatches every HTTP service to its local router via request_stream_.
+    // Defaults to loopback HTTP on the runner's reserved port.
     std::optional<listen_config> listener_{};
 };
 
-// Runs an isolated single-worker http_server + router without touching ruvia::app().
+// Configure the listener host for native admission/error handling, or a
+// worker-local router to exercise explicit request-stream dispatch.
 class standalone_server_runner final {
 public:
     using router_setup = move_only_function<void(router&)>;
+    using server_setup = move_only_function<void(http_server&)>;
+    using setup_type = std::variant<router_setup, server_setup>;
 
-    explicit standalone_server_runner(router_setup setup_router, standalone_server_options options = {});
+    explicit standalone_server_runner(setup_type setup, standalone_server_options options = {});
     standalone_server_runner(const standalone_server_runner&) = delete;
     standalone_server_runner& operator=(const standalone_server_runner&) = delete;
     ~standalone_server_runner();

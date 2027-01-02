@@ -344,9 +344,12 @@ TEST(Ruvia, document_root_publisher_mounts_independently_onto_standalone_router_
         EXPECT_THROW(r.set_static_root(moved_src), std::invalid_argument);
         struct api_controller final {
             static void routes(ruvia::routes& routes) {
-                routes.get("/api/ping", [](ruvia::buffered_context&) -> ruvia::task<ruvia::http_response> {
-                    co_return ruvia::response::text("pong");
-                });
+                routes.get("/api/ping", &api_controller::ping);
+            }
+
+        private:
+            ruvia::task<ruvia::http_response> ping(ruvia::buffered_context&) {
+                co_return ruvia::response::text("pong");
             }
         };
         r.controller<api_controller>();

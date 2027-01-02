@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -20,7 +19,7 @@
 
 #include "http_client_result.h"
 #include "http_server_fixture.h"
-#include "ruvia/app.h"
+#include "route_test_state.h"
 #include "ruvia/asio_bridge.h"
 #include "ruvia/context.h"
 #include "ruvia/http2_connection.h"
@@ -28,6 +27,7 @@
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response.h"
 #include "ruvia/middleware.h"
+#include "ruvia/router.h"
 #include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "ruvia/worker_ref.h"
@@ -47,14 +47,6 @@ struct connect_obs final {
     std::atomic<int> seen_urgency_{-1};
 };
 
-const auto obs = std::make_shared<connect_obs>();
-[[maybe_unused]] const bool obs_reg = [] {
-    ruvia::app().use_worker_state<std::shared_ptr<connect_obs>>([] {
-        return obs;
-    });
-    return true;
-}();
-
 class hold_off_mw final {
 public:
     ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) {
@@ -68,11 +60,6 @@ ruvia::task<ruvia::http_response> answer_rejected_expectation(ruvia::context& c,
     const auto body = co_await c.body().read_text();
     co_return ruvia::response::text("body=" + std::to_string(body.size()), {.status_ = error.status()});
 }
-
-[[maybe_unused]] const bool expect_reg = [] {
-    ruvia::app().on_error_at({.prefix_ = "/expect-rejected", .handler_ = &answer_rejected_expectation});
-    return true;
-}();
 
 class connect_routes final {
 public:
@@ -95,7 +82,7 @@ public:
 
 private:
     ruvia::task<void> echo(ruvia::upgraded_context& c, ruvia::http_tunnel& t) {
-        auto& o = *c.worker_state<std::shared_ptr<connect_obs>>();
+        auto& o = *c.state().get<connect_obs*>();
         if (o.return_early_) {
             co_return;
         }
@@ -128,7 +115,7 @@ private:
     }
     ruvia::task<void> capsules(ruvia::upgraded_context& c, ruvia::http_tunnel& t) {
         auto stream = t.capsules();
-        if (c.worker_state<std::shared_ptr<connect_obs>>()->halfclose_capsules_) {
+        if (c.state().get<connect_obs*>()->halfclose_capsules_) {
             check_client(co_await stream.finish());
         }
         const auto cap = co_await stream.read();
@@ -155,7 +142,7 @@ private:
         co_return;
     }
     ruvia::task<ruvia::http_response> prio_idle(ruvia::buffered_context& c) {
-        c.worker_state<std::shared_ptr<connect_obs>>()->seen_urgency_ = static_cast<int>(c.request().priority().urgency_.value());
+        c.state().get<connect_obs*>()->seen_urgency_ = static_cast<int>(c.request().priority().urgency_.value());
         co_return ruvia::response::text("ok");
     }
     ruvia::task<ruvia::http_response> push_parent_cancel(ruvia::buffered_context& c) {
@@ -164,7 +151,7 @@ private:
         co_return ruvia::response::text("parent");
     }
     ruvia::task<ruvia::http_response> pushed_buffered_cancel(ruvia::buffered_context& c) {
-        auto& o = *c.worker_state<std::shared_ptr<connect_obs>>();
+        auto& o = *c.state().get<connect_obs*>();
         while (o.hold_push_ && !c.stop_token().stop_requested()) {
             (void)co_await ruvia::sleep_for(c.worker(), 1ms, c.stop_token());
         }
@@ -180,11 +167,6 @@ private:
     }
 };
 
-[[maybe_unused]] const bool connect_routes_reg = [] {
-    ruvia::app().controller<connect_routes>();
-    return true;
-}();
-
 void check_io(std::error_code ec) {
     if (ec) {
         throw std::system_error(ec);
@@ -192,8 +174,12 @@ void check_io(std::error_code ec) {
 }
 
 template <typename fn_type>
-void run_connected(fn_type&& scenario) {
-    ruvia::test::http_server_fixture server;
+void run_connected(connect_obs& obs, fn_type&& scenario) {
+    ruvia::test::standalone_server_runner server([&obs](ruvia::http_server& host) {
+        host.use(ruvia::test::provide_state{&obs});
+        host.on_error_at({.prefix_ = "/expect-rejected", .handler_ = &answer_rejected_expectation});
+        host.controller<connect_routes>();
+    });
     ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::worker_ref&, const ruvia::worker_ref& worker) -> ruvia::task<void> {
         asio::ip::tcp::socket sock(io);
         bool expired = false;
@@ -359,24 +345,25 @@ struct client_peer final {
     }
 };
 
-void check_echo(std::string_view payload) {
-    EXPECT_TRUE(obs->saw_eof_ && obs->stable_);
+void check_echo(connect_obs& obs, std::string_view payload) {
+    EXPECT_TRUE(obs.saw_eof_ && obs.stable_);
     {
-        std::lock_guard lock(obs->mutex_);
-        EXPECT_EQ(obs->received_, payload);
-        obs->received_.clear();
+        std::lock_guard lock(obs.mutex_);
+        EXPECT_EQ(obs.received_, payload);
+        obs.received_.clear();
     }
-    obs->saw_eof_ = false;
+    obs.saw_eof_ = false;
 }
 
 TEST(Ruvia, http2_connect_duplex_early_data_slow_consumers_and_early_return) {
-    run_connected([](asio::ip::tcp::socket& sock, const ruvia::worker_ref&) -> ruvia::task<void> {
+    connect_obs obs;
+    run_connected(obs, [&obs](asio::ip::tcp::socket& sock, const ruvia::worker_ref&) -> ruvia::task<void> {
         std::string wire_log;
         client_peer cli{sock, &wire_log};
         co_await cli.negotiate();
         // 1. Authority CONNECT, extended CONNECT, and early handler return (FIN + RST).
         for (unsigned round = 0; round != 3; ++round) {
-            obs->return_early_ = round == 2;
+            obs.return_early_ = round == 2;
             const auto req = round != 1 ? ruvia::http_request_head_view{.method_ = "CONNECT", .authority_ = "TARGET.TEST:443"} : ruvia::http_request_head_view{.method_ = "CONNECT", .protocol_ = "test-tunnel", .scheme_ = "http", .authority_ = "proxy.test", .target_ = "/udp/target.test/443"};
             const auto id = cli.submit(req);
             co_await cli.flush();
@@ -399,7 +386,7 @@ TEST(Ruvia, http2_connect_duplex_early_data_slow_consumers_and_early_return) {
             }
             const std::string payload(100003, 't');
             EXPECT_EQ(co_await cli.exchange(id, payload, ruvia::http_stream_data_kind::tunnel), payload);
-            check_echo(payload);
+            check_echo(obs, payload);
         }
         // 3. Slow tunnel & slow upload (>3 MiB) return receive window without extra peer frames + sibling GET.
         const std::string large(std::size_t{3} * 1024 * 1024 + 7, 'w');
@@ -415,10 +402,10 @@ TEST(Ruvia, http2_connect_duplex_early_data_slow_consumers_and_early_return) {
     });
 
     // 2. Optimistic DATA sent raw before 200 response head (separate connection so raw frame does not desync flow window).
-    run_connected([](asio::ip::tcp::socket& sock, const ruvia::worker_ref&) -> ruvia::task<void> {
+    run_connected(obs, [&obs](asio::ip::tcp::socket& sock, const ruvia::worker_ref&) -> ruvia::task<void> {
         client_peer cli{sock};
         co_await cli.negotiate();
-        obs->return_early_ = false;
+        obs.return_early_ = false;
         const auto eid = cli.submit({.method_ = "CONNECT", .authority_ = "target.test:443"});
         co_await cli.flush();
         const std::string early(64, 't');
@@ -443,7 +430,7 @@ TEST(Ruvia, http2_connect_duplex_early_data_slow_consumers_and_early_return) {
             co_await cli.flush();
         }
         EXPECT_EQ(echoed, early);
-        check_echo(early);
+        check_echo(obs, early);
     });
 }
 
@@ -452,8 +439,8 @@ TEST(Ruvia, http2_half_closed_ws_rejected_expectation_and_truncated_capsules) {
     std::optional<ruvia::http2_error_code> cap_rst;
     const ruvia::http_request_head_view cap_req{.method_ = "CONNECT", .protocol_ = "capsule-tunnel", .scheme_ = "http", .authority_ = "proxy.test", .target_ = "/capsules"};
     constexpr std::string_view truncated("\x00\x0a\x61\x62", 4);
-    obs->halfclose_capsules_ = false;
-    run_connected([&](asio::ip::tcp::socket& sock, const ruvia::worker_ref&) -> ruvia::task<void> {
+    connect_obs obs;
+    run_connected(obs, [&](asio::ip::tcp::socket& sock, const ruvia::worker_ref&) -> ruvia::task<void> {
         client_peer cli{sock};
         co_await cli.negotiate();
         const std::array headers{ruvia::http_header_view("sec-websocket-version", "13")};
@@ -491,8 +478,8 @@ TEST(Ruvia, http2_half_closed_ws_rejected_expectation_and_truncated_capsules) {
         }
         return false;
     };
-    obs->halfclose_capsules_ = true;
-    run_connected([&](asio::ip::tcp::socket& sock, const ruvia::worker_ref& w) -> ruvia::task<void> {
+    obs.halfclose_capsules_ = true;
+    run_connected(obs, [&](asio::ip::tcp::socket& sock, const ruvia::worker_ref& w) -> ruvia::task<void> {
         client_peer cli{sock, &raw_log};
         co_await cli.negotiate();
         const auto cid = cli.submit(cap_req);
@@ -514,7 +501,7 @@ TEST(Ruvia, http2_half_closed_ws_rejected_expectation_and_truncated_capsules) {
             co_await cli.pump();
         }
     });
-    obs->halfclose_capsules_ = false;
+    obs.halfclose_capsules_ = false;
     EXPECT_TRUE(ping_acked());
     for (std::string_view in(raw_log); const auto f = next_frame(in);) {
         EXPECT_TRUE(f->header_.type_ != static_cast<std::uint8_t>(ruvia::http2_frame_type::rst_stream) && f->header_.type_ != static_cast<std::uint8_t>(ruvia::http2_frame_type::goaway));
@@ -522,7 +509,7 @@ TEST(Ruvia, http2_half_closed_ws_rejected_expectation_and_truncated_capsules) {
 
     // 3. Rejected Expect discards optimistic request DATA during error handler.
     std::string body;
-    run_connected([&body](asio::ip::tcp::socket& sock, const ruvia::worker_ref&) -> ruvia::task<void> {
+    run_connected(obs, [&body](asio::ip::tcp::socket& sock, const ruvia::worker_ref&) -> ruvia::task<void> {
         auto blk = request_block("POST", "/expect-rejected");
         ruvia::test::hpack_encoder::encode_header(blk, "expect", "x-unknown");
         std::string wire(ruvia::http2_client_preface);
@@ -559,10 +546,9 @@ TEST(Ruvia, http2_half_closed_ws_rejected_expectation_and_truncated_capsules) {
 }
 
 TEST(Ruvia, http2_web_idle_priority_update_and_push_limit_before_first_response_head) {
-    obs->seen_urgency_ = -1;
-    obs->hold_push_ = true;
-    obs->interim_reset_ = false;
-    run_connected([](asio::ip::tcp::socket& sock, const ruvia::worker_ref&) -> ruvia::task<void> {
+    connect_obs obs;
+    obs.hold_push_ = true;
+    run_connected(obs, [&obs](asio::ip::tcp::socket& sock, const ruvia::worker_ref&) -> ruvia::task<void> {
         std::string wire(ruvia::http2_client_preface);
         ruvia::test::append_frame(wire, ruvia::http2_frame_type::settings, 0, 0, std::string_view("\x00\x02\x00\x00\x00\x01\x00\x03\x00\x00\x00\x02", 12));
         std::array<std::byte, 32> prio{};
@@ -596,7 +582,7 @@ TEST(Ruvia, http2_web_idle_priority_update_and_push_limit_before_first_response_
                     ++promises;
                 } else if (type == ruvia::http2_frame_type::settings && (f->header_.flags_ & 1) != 0) {
                     if (++acknowledgements == 2) {
-                        obs->hold_push_ = false;
+                        obs.hold_push_ = false;
                     }
                 } else if (type == ruvia::http2_frame_type::data && id == 3) {
                     parent.append(f->payload_);
@@ -617,8 +603,8 @@ TEST(Ruvia, http2_web_idle_priority_update_and_push_limit_before_first_response_
         }
         EXPECT_EQ(parent, "parent");
     });
-    EXPECT_EQ(obs->seen_urgency_.load(), 1);
-    EXPECT_TRUE(obs->interim_reset_);
+    EXPECT_EQ(obs.seen_urgency_.load(), 1);
+    EXPECT_TRUE(obs.interim_reset_);
 }
 
 }  // namespace http2_connect_tests

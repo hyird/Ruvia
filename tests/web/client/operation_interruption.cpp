@@ -9,18 +9,21 @@
 #include "ruvia/http_client.h"
 #include "ruvia/router.h"
 #include "ruvia/task.h"
-#include "web/client/client_operations_common.h"
+#include "web/client/client_operations_fixture.h"
 #include "web/client/http_client_fixture.h"
 #include "worker_task_fixture.h"
 
 TEST(Ruvia, http_client_operations_end_one_wait_or_abort_their_stream_over_http1_and_http2) {
     ruvia::test::standalone_server_runner server([](ruvia::router& routes) {
-        routes.controller<ruvia::test::client_operations::operation_controller>();
+        routes.controller<ruvia::test::client_operations::controller>();
         struct route_controller final {
             static void routes(ruvia::routes& r) {
-                r.connect("half-closed.test:443", [](ruvia::upgraded_context&, ruvia::http_tunnel& tunnel) -> ruvia::task<void> {
-                    ruvia::http_client_test::check_client(co_await tunnel.finish());
-                });
+                r.connect("half-closed.test:443", &route_controller::half_close);
+            }
+
+        private:
+            ruvia::task<void> half_close(ruvia::upgraded_context&, ruvia::http_tunnel& tunnel) {
+                ruvia::http_client_test::check_client(co_await tunnel.finish());
             }
         };
         routes.controller<route_controller>();

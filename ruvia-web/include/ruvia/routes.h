@@ -44,8 +44,15 @@ struct route_body_bound_tag final {};
 
 class route_registration_sink final {
 public:
-    explicit route_registration_sink(route_collection& collection) noexcept :
-        collection_(collection) {}
+    route_registration_sink(route_collection& collection, const void* controller) noexcept :
+        collection_(collection),
+        controller_(controller) {}
+
+    void require_controller(const void* owner) const {
+        if (owner != controller_) {
+            throw std::invalid_argument("route handler must belong to the registering controller");
+        }
+    }
 
     void publish(staged_route&& route) const {
         collection_.routes_.push_back(std::move(route));
@@ -53,6 +60,7 @@ public:
 
 private:
     route_collection& collection_;
+    const void* controller_;
 };
 
 template <typename modifier_type>
@@ -170,12 +178,10 @@ struct route_call_binding final {
     }
 
     static consteval bool valid() {
-        if constexpr (!valid_trailing() || !default_route_modifiers<template_modifiers...>) {
+        if constexpr (!member_function_traits<std::decay_t<fn_type>>::valid || !valid_trailing() || !default_route_modifiers<template_modifiers...>) {
             return false;
         } else {
-            return !route_modifier<std::remove_cvref_t<fn_type>> &&
-                std::constructible_from<std::decay_t<fn_type>, fn_type> &&
-                decltype(binding())::valid();
+            return decltype(binding())::valid();
         }
     }
 };
@@ -245,8 +251,9 @@ protected:
         using binding = decltype(call::binding());
         using config = typename call::config_type;
 
-        // Every borrowed input may alias the handler or a modifier. Finish
-        // reading them before invoking any user copy/move constructor.
+        // Capture the member and all borrowed inputs before moving modifiers.
+        auto action = binding::bind_target(handler);
+        sink.require_controller(action.type_key_);
         route_methods methods(method);
         if constexpr (!std::is_void_v<typename binding::auto_body_model_type>) {
             for (const auto m : methods.values()) {
@@ -274,7 +281,7 @@ protected:
             .path_ = std::move(target),
             .endpoint_ = std::move(endpoint),
             .modifiers_ = build_trailing_descriptors<config, typename binding::auto_body_model_type, modifiers...>(derived.registration_descriptors(), args, call::trailing_indices),
-            .target_ = binding::bind_target(std::forward<fn_type>(handler)),
+            .target_ = action,
         });
         return derived;
     }
@@ -437,7 +444,10 @@ private:
     }
 };
 
-using route_configurator = void (&)(routes&);
+struct route_configurator final {
+    const void* controller_;
+    void (&configure_)(routes&);
+};
 [[nodiscard]] route_collection stage_routes(route_configurator configure);
 
 }  // namespace detail
@@ -471,11 +481,11 @@ private:
     template <typename, typename>
     friend class detail::route_registration_api;
 
-    explicit routes(detail::route_collection& collection_value) noexcept :
-        collection_(collection_value) {}
+    explicit routes(detail::route_registration_sink sink) noexcept :
+        sink_(sink) {}
 
-    [[nodiscard]] detail::route_registration_sink registration_sink() noexcept {
-        return detail::route_registration_sink(collection_);
+    [[nodiscard]] detail::route_registration_sink registration_sink() const noexcept {
+        return sink_;
     }
     [[nodiscard]] std::span<const detail::staged_route_modifier> registration_descriptors() const noexcept {
         return descriptors_;
@@ -490,7 +500,7 @@ private:
         return std::string(path);
     }
 
-    detail::route_collection& collection_;
+    detail::route_registration_sink sink_;
     std::vector<detail::staged_route_modifier> descriptors_;
 };
 

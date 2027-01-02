@@ -162,23 +162,14 @@ detail::route_table::route_table(const compiled_route_plan& plan) :
     if (plan.static_root_) {
         static_root_ = std::make_unique<static_root_mount>(*plan.static_root_);
     }
-    instances_.reserve(plan.controllers_.size() + plan.callable_instance_count_ + plan.middleware_instances_.size());
+    instances_.reserve(plan.controllers_.size() + plan.middleware_instances_.size());
     route_targets_.reserve(plan.targets_.size());
     middleware_.reserve(plan.middleware_instances_.size());
     for (const auto create : plan.controllers_) {
         instances_.push_back(create());
     }
     for (const auto& binding : plan.targets_) {
-        if (const auto* controller = std::get_if<compiled_route_plan::controller_binding>(&binding)) {
-            route_targets_.push_back({instances_[controller->slot_].get(), controller->member_});
-        } else {
-            const auto* callable = std::get<const callable_descriptor*>(binding);
-            auto* target = callable->prototype_.get();
-            if (callable->clone_) {
-                target = instances_.emplace_back(callable->clone_(target)).get();
-            }
-            route_targets_.push_back({target, nullptr});
-        }
+        route_targets_.push_back({instances_[binding.slot_].get(), binding.member_});
     }
     for (const auto* definition : plan.middleware_instances_) {
         auto& instance = instances_.emplace_back(definition->create());
