@@ -577,20 +577,4 @@ db_migration_report db_migrator::run(const db_config& config, std::span<const db
     return std::move(root).take_value();
 }
 
-[[nodiscard]] sha256_digest migration_digest(const db_migration& migration) noexcept {
-    const auto stmts = migration.statements();
-    if (stmts.size() == 1U) {
-        return sha256_of(stmts[0]);
-    }
-    sha256 hasher;
-    hasher.update_u64_le(stmts.size());
-    for (const auto& stmt : stmts) {
-        hasher.update_u64_le(stmt.size());
-        hasher.update(stmt);
-        const char sep = '\0';
-        hasher.update(std::string_view(&sep, 1));
-    }
-    return hasher.finish();
-}
-
 }  // namespace ruvia
