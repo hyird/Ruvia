@@ -1495,7 +1495,19 @@ TEST(Ruvia, generated_text_delsp_requires_flowed_plain_text) {
     }
     EXPECT_TRUE(is_valid_http_response_field("Content-Type", R"(Text/Plain;DelSp=Yes;FORMAT="Flowed")"));
     EXPECT_TRUE(is_valid_http_request_application_field("Content-Type", "text/plain;format=flowed;delsp=no"));
-    EXPECT_TRUE(is_valid_http_request_application_field("Accept", "text/plain;delsp=yes"));
+    for (const auto type : {"text/plain;delsp=yes", "text/*;delsp=no", R"(text/plain;delsp=Yes;format="Flowed")", "application/example;delsp=custom"}) {
+        EXPECT_TRUE(is_valid_http_request_application_field("Accept", type)) << type;
+        EXPECT_TRUE(is_valid_http_response_field("Accept-Query", type)) << type;
+    }
+    for (const auto type : {"text/plain;delsp=no;format=fixed", R"(text/plain;format="FiXeD";delsp=Yes)", "text/csv;delsp=yes"}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("Accept", type)) << type;
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Patch", type)) << type;
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Query", type)) << type;
+    }
+    for (const auto type : {"text/*;delsp=maybe", "text/*;format=fixed;delsp=yes"}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("Accept", type)) << type;
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Query", type)) << type;
+    }
     for (const auto type : {"text/plain;format=unknown", R"(text/plain;format="")", "text/plain;delsp=maybe"}) {
         EXPECT_TRUE(is_valid_http_content_type_field_value(type)) << type;
         EXPECT_FALSE(is_valid_http_request_application_field("Content-Type", type)) << type;

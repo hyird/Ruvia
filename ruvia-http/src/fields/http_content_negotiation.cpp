@@ -174,6 +174,17 @@ enum class parameter_role : std::uint8_t { media_type,
     return parser.parameters(record) && valid_external_body(lookup, http_media_type_use::generated_accept);
 }
 
+// RFC 3676 §4: only flowed plain text can satisfy DelSp. An
+// advertisement may leave Format implicit, unlike a representation.
+[[nodiscard]] bool valid_generated_delsp(const http_media_type_parts& parts, std::string_view format, std::string_view delsp, http_media_type_use use) noexcept {
+    if (delsp.empty() || !http_ascii_equals_ignore_case(parts.type_, "text")) {
+        return true;
+    }
+    return (parts.subtype_ == "*" || http_ascii_equals_ignore_case(parts.subtype_, "plain")) &&
+        (parameter_is(delsp, "yes") || parameter_is(delsp, "no")) &&
+        (format.empty() ? use != http_media_type_use::generated_content_type : parameter_is(format, "flowed"));
+}
+
 // HTTP and Structured Fields supply the same token or quoted spelling.
 [[nodiscard]] bool valid_registered_parameter(const http_media_type_parts& parts, std::string_view name, std::string_view value, parameter_role role) noexcept {
     if (!http_ascii_equals_ignore_case(parts.type_, "text")) {
@@ -190,13 +201,8 @@ enum class parameter_role : std::uint8_t { media_type,
         return !parts.equals("application", "atom+xml") || !http_ascii_equals_ignore_case(name, "type") || valid_http_atom_type(value);
     }
     // RFC 3676 §4 defines fallbacks for unknown values on receipt only.
-    if (role != parameter_role::checked_media_type && http_ascii_equals_ignore_case(parts.subtype_, "plain")) {
-        if (http_ascii_equals_ignore_case(name, "format")) {
-            return parameter_is(value, "fixed") || parameter_is(value, "flowed");
-        }
-        if (http_ascii_equals_ignore_case(name, "delsp")) {
-            return parameter_is(value, "yes") || parameter_is(value, "no");
-        }
+    if (role != parameter_role::checked_media_type && http_ascii_equals_ignore_case(parts.subtype_, "plain") && http_ascii_equals_ignore_case(name, "format")) {
+        return parameter_is(value, "fixed") || parameter_is(value, "flowed");
     }
     if (http_ascii_equals_ignore_case(parts.subtype_, "markdown")) {
         if (http_ascii_equals_ignore_case(name, "variant")) {
@@ -1190,12 +1196,10 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
     if (!parameters.parse(suffix, parts, role)) {
         return false;
     }
-    // RFC 3676 §4: DelSp is defined only for flowed plain text. Keep
-    // receipt tolerant and allow advertisements to constrain DelSp alone.
-    if (use == http_media_type_use::generated_content_type && http_ascii_equals_ignore_case(parts.type_, "text")) {
+    if (use != http_media_type_use::content_type && http_ascii_equals_ignore_case(parts.type_, "text")) {
         const auto delsp = parameters.value_for("delsp");
         if (!delsp.empty()) {
-            return http_ascii_equals_ignore_case(parts.subtype_, "plain") && parameter_is(parameters.value_for("format"), "flowed");
+            return valid_generated_delsp(parts, parameters.value_for("format"), delsp, use);
         }
     }
     if (parts.equals("message", "external-body")) {
@@ -1232,7 +1236,7 @@ bool valid_generated_accept_query(std::string_view value) noexcept {
         if (http_ascii_equals_ignore_case(range.type_, "multipart")) {
             multipart.emplace(range.subtype_);
         }
-        std::string_view number, total;
+        std::string_view number, total, format, delsp;
         const auto valid_parameter = [&](std::string_view key, std::string_view argument) noexcept {
             if (key == "q") {
                 return false;
@@ -1244,10 +1248,15 @@ bool valid_generated_accept_query(std::string_view value) noexcept {
                 number = argument;
             } else if (key == "total") {
                 total = argument;
+            } else if (key == "format") {
+                format = argument;
+            } else if (key == "delsp") {
+                delsp = argument;
             }
             return valid_registered_parameter(range, key, argument, parameter_role::generated_range);
         };
-        if (!parser.parameters(valid_parameter) || (range.equals("message", "partial") && !valid_fragment_range(number, total)) || !parser.finish_member()) {
+        if (!parser.parameters(valid_parameter) || !valid_generated_delsp(range, format, delsp, http_media_type_use::generated_accept) ||
+            (range.equals("message", "partial") && !valid_fragment_range(number, total)) || !parser.finish_member()) {
             return false;
         }
     } while (!parser.empty());

@@ -670,9 +670,10 @@ struct variant_discriminator<tagged_variant<discriminator, case_types...>> final
         if (!tag) {
             return reject(budget, element_had_issue, "invalid_type", "must be a string");
         }
-        budget.restore_elements(checkpoint);
         bool matched = false;
         auto parsed = parse_case(json_string_text(*tag, decoded), depth, budget, matched, [&](const auto& visit) {
+            // Only a matched case replays and recharges the staged values.
+            budget.restore_elements(checkpoint);
             for (const auto& member : members) {
                 auto child = member.raw_value_;
                 if (!visit(member.key_view(), child)) {

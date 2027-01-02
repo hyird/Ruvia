@@ -2,6 +2,8 @@
 
 #include <semaphore>
 
+#include <openssl/bio.h>
+
 #include "request_stream_fixture.h"
 #include "ruvia/connection_info.h"
 
@@ -525,9 +527,32 @@ TEST(Ruvia, raw_connection_operation_options_bound_each_wait) {
     unsigned handled = 0;
     for (const bool tls : {false, true}) {
         open_stream(io, tls, plain_res.endpoint(), tls_res.endpoint(), [&](auto& s) {
-            asio::write(s, asio::buffer(std::string_view("r")));
-            EXPECT_EQ(read_n(s, 1), "1");
-            asio::write(s, asio::buffer(std::string_view("abc")));
+            if constexpr (requires { s.next_layer(); }) {
+                // Withhold the last byte of the next record until the read
+                // times out. Retrying must recover exactly its plaintext.
+                auto* ssl = s.native_handle();
+                auto* previous = SSL_get_wbio(ssl);
+                const std::unique_ptr<BIO, decltype(&BIO_free)> wire(BIO_new(BIO_s_mem()), &BIO_free);
+                ASSERT_NE(wire, nullptr);
+                ASSERT_EQ(BIO_up_ref(previous), 1);
+                ASSERT_EQ(BIO_up_ref(wire.get()), 1);
+                SSL_set0_wbio(ssl, wire.get());
+                const int command = SSL_write(ssl, "r", 1);
+                const int payload = SSL_write(ssl, "abc", 3);
+                SSL_set0_wbio(ssl, previous);
+                ASSERT_EQ(command, 1);
+                ASSERT_EQ(payload, 3);
+                char* data = nullptr;
+                const auto size = BIO_get_mem_data(wire.get(), &data);
+                ASSERT_GT(size, 1);
+                asio::write(s.next_layer(), asio::buffer(data, static_cast<std::size_t>(size - 1)));
+                EXPECT_EQ(read_n(s, 1), "1");
+                asio::write(s.next_layer(), asio::buffer(data + size - 1, 1));
+            } else {
+                asio::write(s, asio::buffer(std::string_view("r")));
+                EXPECT_EQ(read_n(s, 1), "1");
+                asio::write(s, asio::buffer(std::string_view("abc")));
+            }
             EXPECT_EQ(read_n(s, 1), "2");
             asio::write(s, asio::buffer(std::string_view("def")));
             EXPECT_EQ(drain_stream(s), "3");

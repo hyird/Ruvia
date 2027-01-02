@@ -1099,7 +1099,14 @@ std::uint64_t db_count_value(const db_rows& rows) {
     if (rows.size() != 1) {
         throw conversion_error(conversion_error::code_type::unexpected_row_count, "database count did not return exactly one row");
     }
-    const auto count = rows.front().at("count").as<std::uint64_t>();
+    const auto column = rows.front().find("count");
+    if (column.status_ == unique_lookup_status::absent) {
+        throw conversion_error(conversion_error::code_type::missing_column, "database count result has no count column");
+    }
+    if (column.status_ == unique_lookup_status::repeated) {
+        throw conversion_error(conversion_error::code_type::invalid_format, "database count column is ambiguous");
+    }
+    const auto count = column.value_.as<std::uint64_t>();
     if (!count) {
         throw conversion_error(conversion_error::code_type::unexpected_null, "database count column is NULL");
     }

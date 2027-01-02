@@ -121,6 +121,25 @@ TEST_P(query_live_test, aggregates_case_coalesce_null_ordering_and_paging) {
     });
 }
 
+TEST_P(query_live_test, query_and_count_reports_missing_and_ambiguous_count_columns) {
+    exercise([](db_executor& db) -> task<void> {
+        db_query page, missing, ambiguous;
+        page.select(db_expr::column("id")).from("query_live_rows").limit(1);
+        missing.select(db_expr::count().as("total")).from("query_live_rows");
+        ambiguous.select({db_expr::count().as("count"), db_expr::count(db_expr::column("score")).as("count")}).from("query_live_rows");
+        const auto expect_error = [&](const db_query& count, conversion_error::code_type code) -> task<void> {
+            try {
+                (void)co_await db.query_and_count(page, count);
+                ADD_FAILURE() << "expected count conversion error";
+            } catch (const conversion_error& error) {
+                EXPECT_EQ(error.code(), code);
+            }
+        };
+        co_await expect_error(missing, conversion_error::code_type::missing_column);
+        co_await expect_error(ambiguous, conversion_error::code_type::invalid_format);
+    });
+}
+
 TEST_P(query_live_test, union_all_duplicates_branch_pages_and_set_precedence) {
     exercise([](db_executor& db) -> task<void> {
         const auto id = db_expr::column("id"), row_id = db_expr::column("row_id");

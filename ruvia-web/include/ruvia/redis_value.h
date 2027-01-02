@@ -540,8 +540,14 @@ template <text_scalar t_type, typename number_type>
             if (std::isfinite(value) && (value < std::numeric_limits<float>::lowest() || value > (std::numeric_limits<float>::max)())) {
                 return tl::unexpected(conversion_error(out_of_range, "redis double is out of float range"));
             }
+            const auto narrowed = static_cast<float>(value);
+            if (narrowed == 0.0F && value != 0.0) {
+                return tl::unexpected(conversion_error(out_of_range, "redis double is out of float range"));
+            }
+            return narrowed;
+        } else {
+            return static_cast<t_type>(value);
         }
-        return static_cast<t_type>(value);
     } else {
         return tl::unexpected(conversion_error(invalid_format, "redis double cannot convert to non-floating scalar"));
     }

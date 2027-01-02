@@ -2960,7 +2960,7 @@ void validate(const signup& m, ruvia::validator& v) {
 
 源码：[`model_json.h`](../ruvia-web/include/ruvia/model_json.h)
 
-- `tagged_variant` 默认构造首分支，按内嵌鉴别器选择模型，编码时自动注入鉴别器。自包含移动或模型同名字段与当前分支标记不符抛 `std::invalid_argument`。
+- `tagged_variant` 默认构造首分支，按内嵌鉴别器选择模型，编码时自动注入鉴别器。鉴别器之前的数组元素也计入解析配额；匹配分支后重新解析这些字段不会重复计费，未知标签也不会退还已用配额。自包含移动或模型同名字段与当前分支标记不符抛 `std::invalid_argument`。
 - `to_json`、`append_json`：序列化任意 `model_field_type`（模型、`tagged_variant`、标量、富值类型、`model_array`、`model_boxed_array`、只读 `span`、`model_map`、动态 JSON 令牌及视图）以及下文 `project_as` 返回的投影包装；未赋值必填字段抛 `std::logic_error`，未映射 `RUVIA_ENUM`、越界年份 `civil_date` / `utc_*` 或 `model_map` 键含非法 UTF-8 时抛 `std::invalid_argument`。构造动态 JSON 令牌同样拒绝非法键，避免替换字符使不同键变成同名。
 - `parse_json`：拥有型解析：本地 `options.limits_` 含 `0` 配额同步抛 `std::invalid_argument`；否则返回 `tl::expected<T, model_parse_error>`（未知字段拒绝模式收集对象内**全部**未知字段路径；遇到 JSON 语法错误或耗尽解析预算时返回 `invalid_format` 且不返回中途结构诊断）
 - `from_json`：从 `json_value`、`json_object` 或其视图解析任意满足 `model_input_field<T>` 的拥有型值（标量、容器、`RUVIA_MODEL`、`tagged_variant` 等）。单参重载完整继承令牌的剩余解析预算与 `coerce_scalars_` 等解析选项；双参重载同步校验 `options.limits_`（`0` 配额抛 `std::invalid_argument`）并与剩余预算按**只紧不松（`min` / `||`）**合并
@@ -3680,7 +3680,7 @@ PostgreSQL 的 ISO `DATE` 在 `civil_date` 可表示的年份内返回原生日�
 
 #### SQL 校验与缓存读
 
-`query_and_count` 要求两条语句均返回行，并在同一截止期内依次执行；池中分别取连接，独占租约共用连接。计数结果须恰好一行，`count` 非空且能转为 `std::uint64_t`。
+`query_and_count` 要求两条语句均返回行，并在同一截止期内依次执行；池中分别取连接，独占租约共用连接。计数结果须恰好一行，唯一的 `count` 列非空且能转为 `std::uint64_t`。缺列或重名时抛 `conversion_error`，错误码分别为 `missing_column`、`invalid_format`。
 
 编译期校验的诊断：SQL 含 NUL、`?` 与 `$n` 混用而 `driver` 为 `unspecified`、`$0` / 溢出等非法编号、占位符数与实参数不符，均为 `static_assert` 失败；方言与连接驱动不符在运行期抛 `std::invalid_argument`。校验只检查绑定契约，不检查语法或 schema。
 
@@ -4559,7 +4559,7 @@ for (;;) {
 
 `redis_value` 拥有字符串和嵌套值，视图借用它。按种类直接取值，类型不符抛 `std::logic_error`；`as` 转换失败抛 [`conversion_error`](#api-data-common-h)，`try_as` 用结果表示：
 
-- nil 返回空；布尔只能转 `bool`，整数可转受检整数、浮点或 `bool`（仅 0/1）。双精度只能转浮点，保留非有限值，转 `float` 时检查有限值范围。
+- nil 返回空；布尔只能转 `bool`，整数可转受检整数、浮点或 `bool`（仅 0/1）。双精度只能转浮点，保留非有限值；转 `float` 时，有限值超出范围或非零值舍入为零均报告 `out_of_range`。
 - 大数和字符串按共享文本语法转换，或借用原始字节。类型或格式错误为 `invalid_format`，溢出为 `out_of_range`。
 
 `redis_script` 拥有源码并计算 SHA-1，摘要失败抛 `std::runtime_error`。复制共享存储，移后读取源码、摘要或执行抛 `std::logic_error`。`eval_script` 在返回前共享脚本并复制键与实参。

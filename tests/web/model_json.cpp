@@ -1147,6 +1147,13 @@ TEST(Ruvia, json_element_representation_and_discriminator_budgets) {
     expect_format_error_without_issues(ruvia::parse_json<tagged>(unknown_tag, {.limits_ = {.max_scanned_tokens_ = 2}}));
     expect_parse_issue(ruvia::parse_json<tagged>(unknown_tag, {.limits_ = {.max_scanned_tokens_ = 3}}), parse_code::invalid_format, "type", "one_of");
 
+    using choices = ruvia::model_array<tagged>;
+    for (const auto wire : {R"([{"type":"other","ignored":[0]},{"type":"empty"}])", R"([{"ignored":[0],"type":"other"},{"type":"empty"}])"}) {
+        expect_format_error_without_issues(ruvia::parse_json<choices>(wire, {.limits_ = {.max_array_elements_ = 2}}));
+        expect_parse_issue(ruvia::parse_json<choices>(wire, {.limits_ = {.max_array_elements_ = 3}}), parse_code::invalid_format, "[0].type", "one_of");
+    }
+    expect_elem_limit<choices>(R"([{"ignored":[0],"type":"empty"},{"type":"empty"}])", 3);
+
     const std::string plain("\"" + std::string(4096, 'x') + "\""), prefix(4094, 'x'), late_esc = "\"" + prefix + "é\\u0000\\n\"";
     constexpr std::size_t one_copy = 4096 + 1024;
     EXPECT_TRUE(!ruvia::parse_json<std::int32_t>("1", {.limits_ = {.max_representation_bytes_ = 1}}).has_value() && !ruvia::parse_json<std::string>(plain, {.limits_ = {.max_representation_bytes_ = 1024}}).has_value() && ruvia::parse_json<std::string>(plain, {.limits_ = {.max_representation_bytes_ = one_copy}}).has_value() && !ruvia::parse_json<std::string>("\"\\n" + std::string(4094, 'x') + "\"", {.limits_ = {.max_representation_bytes_ = one_copy}}).has_value() && !ruvia::parse_json<std::string>(late_esc, {.limits_ = {.max_representation_bytes_ = one_copy}}).has_value());

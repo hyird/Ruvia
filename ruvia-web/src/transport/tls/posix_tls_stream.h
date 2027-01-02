@@ -16,6 +16,7 @@
 #include <asio/bind_cancellation_slot.hpp>
 #include <asio/buffer.hpp>
 #include <asio/cancellation_signal.hpp>
+#include <asio/cancellation_state.hpp>
 #include <asio/error.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/post.hpp>
@@ -287,6 +288,7 @@ struct posix_tls_read_op final {
     posix_tls_engine* engine_;
     std::span<char> buffer_;
     handler_type handler_;
+    asio::cancellation_state cancellation_{};
 
     void start() {
         if (engine_->cancelled()) {
@@ -301,6 +303,10 @@ struct posix_tls_read_op final {
         std::size_t transferred = 0;
         const auto step = engine_->try_read_some(buffer_, transferred, ec);
         if (step == posix_tls_step::want_read || step == posix_tls_step::want_write) {
+            // A readiness completion may already be queued when the reader
+            // cancels. Keep cancellation latched across partial TLS records
+            // instead of installing a fresh, uncancelled wait on each retry.
+            cancellation_ = asio::cancellation_state(asio::get_associated_cancellation_slot(handler_));
             wait(step == posix_tls_step::want_write ? asio::socket_base::wait_write : asio::socket_base::wait_read);
             return;
         }
@@ -308,13 +314,12 @@ struct posix_tls_read_op final {
     }
 
     void wait(asio::socket_base::wait_type direction) {
-        auto slot = asio::get_associated_cancellation_slot(handler_);
-        engine_->socket().async_wait(direction, asio::bind_cancellation_slot(slot, std::move(*this)));
+        engine_->socket().async_wait(direction, asio::bind_cancellation_slot(cancellation_.slot(), std::move(*this)));
     }
 
     void operator()(std::error_code wait_ec) {
         engine_->refill_inline_writes_from_reactor();
-        if (engine_->cancelled()) {
+        if (engine_->cancelled() || (!wait_ec && cancellation_.cancelled() != asio::cancellation_type::none)) {
             std::move(handler_)(asio::error::operation_aborted, std::size_t{0});
             return;
         }

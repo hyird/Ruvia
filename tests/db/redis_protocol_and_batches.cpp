@@ -546,6 +546,14 @@ TEST(Ruvia, redis_hello_selects_reply_format_against_live_redis) {
             } else {
                 EXPECT_TRUE(reply.is_array() && reply.array().empty());
             }
+            const auto redis = connected.executor();
+            EXPECT_EQ(co_await redis.zadd(key, 1e-100, "tiny"), 1);
+            const auto score = co_await redis.command("ZSCORE", key, "tiny");
+            EXPECT_EQ(score.as<double>(), 1e-100);
+            const auto narrowed = score.try_as<float>();
+            EXPECT_TRUE(!narrowed && narrowed.error().code() == ruvia::conversion_error::code_type::out_of_range);
+            co_await expect_conversion_error(redis.command<float>("ZSCORE", key, "tiny"), ruvia::conversion_error::code_type::out_of_range);
+            EXPECT_EQ(co_await redis.del(key), 1);
         });
     }
 }
