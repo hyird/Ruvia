@@ -667,11 +667,13 @@ void worker_timer_queue::release_slot(std::size_t slot_index, std::optional<work
     slot.next_free_ = free_slot_;
     free_slot_ = slot_index;
     --slots_in_use_;
-    release_drained_heap();
     // Either side can withdraw delivery. Otherwise a remote stop beats expiry.
+    // Reclamation can allocate and reenter owner teardown. Once the generation
+    // is cleared, the owner can no longer withdraw a callback borrowing it.
     if (outcome && request != timer_cancel_delivery::discard) {
         completion(request ? worker_timer_status::cancelled : *outcome);
     }
+    release_drained_heap();
 }
 
 void worker_dispatcher::request_timer_cancellation(std::size_t slot, std::uint64_t generation, timer_cancel_delivery delivery) noexcept {

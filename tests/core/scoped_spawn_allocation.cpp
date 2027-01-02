@@ -658,6 +658,32 @@ TEST(Ruvia, timer_growth_allows_reentrant_peer_cancellation) {
     }, 64);
 }
 
+TEST(Ruvia, timer_cancellation_does_not_call_a_retired_owner_during_heap_reclamation) {
+    using namespace ruvia::test::scoped_spawn_allocation_tests;
+    ruvia::test::handoff_worker owner(1);
+    auto timer = std::make_unique<ruvia::worker_timer_registration>();
+    bool called_after_retirement = false;
+    {
+        const ruvia::worker_runner_guard runner(owner.attachment_);
+        ruvia::worker_timer_registration extra;
+        ASSERT_TRUE(extra.schedule(owner.worker_, pending_deadline, [](ruvia::worker_timer_status) noexcept {}));
+        ASSERT_TRUE(timer->schedule(owner.worker_, pending_deadline, [&timer, &called_after_retirement](ruvia::worker_timer_status) noexcept {
+            called_after_retirement = !timer;
+        }));
+        extra.cancel();
+        timer->cancellation().cancel();
+        const auto retire = [&timer] {
+            timer.reset();
+        };
+        before_allocation = retire;
+        owner.io_.poll();
+        before_allocation = nullptr;
+    }
+    owner.stop_and_run();
+    EXPECT_FALSE(timer);
+    EXPECT_FALSE(called_after_retirement);
+}
+
 TEST(Ruvia, timer_heap_reclamation_preserves_reentrant_deadline) {
     using namespace ruvia::test::scoped_spawn_allocation_tests;
     ruvia::test::handoff_worker owner(1);
