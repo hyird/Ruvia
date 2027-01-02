@@ -43,12 +43,20 @@ cors_middleware::cors_middleware(const http_cors_policy_options& config) :
 cors_middleware::cors_middleware(const http_cors_policy_options& config, std::function<bool(std::string_view)> allow_origin) :
     policy_(std::make_shared<const http_cors_policy>(config, std::move(allow_origin))) {}
 
+namespace {
+
+[[nodiscard]] task<void> apply_cors(std::shared_ptr<const http_cors_policy> policy, context& c, next& next_value) {
+    detail::context_access::services(c).cors().bind(policy);
+    co_await next_value();
+}
+
+}  // namespace
+
 task<void> cors_middleware::invoke(context& c, next& next_value) const {
     if (!policy_) {
         throw std::logic_error("moved-from cors_middleware cannot be invoked");
     }
-    detail::context_access::services(c).cors().bind(policy_);
-    co_await next_value();
+    return detail::context_access::capability_scope(c).attach(apply_cors(policy_, c, next_value));
 }
 
 namespace {
@@ -306,6 +314,8 @@ struct csrf_middleware::state final {
     state(const state&) = delete;
     state& operator=(const state&) = delete;
 
+    [[nodiscard]] static task<void> apply(std::shared_ptr<const state> state_ref, context& c, next& next_value);
+
     std::string cookie_name_;
     std::string https_wire_cookie_name_;
     std::string header_name_;
@@ -328,7 +338,10 @@ task<void> csrf_middleware::invoke(context& c, next& next_value) const {
     if (!state_) {
         throw std::logic_error("moved-from csrf_middleware cannot be invoked");
     }
-    const auto state_ref = state_;
+    return detail::context_access::capability_scope(c).attach(state::apply(state_, c, next_value));
+}
+
+task<void> csrf_middleware::state::apply(std::shared_ptr<const state> state_ref, context& c, next& next_value) {
     const auto method = c.request().known_method();
     const bool safe = method == http_known_method::get || method == http_known_method::head || method == http_known_method::options;
     const auto connection = c.transport().connection();
@@ -565,6 +578,8 @@ struct security_headers_middleware::state final {
     state(const state&) = delete;
     state& operator=(const state&) = delete;
 
+    [[nodiscard]] static task<void> apply(std::shared_ptr<const state> state_ref, context& context_value, next& next_value);
+
     bool replace_existing_;
     std::shared_ptr<const http_response> secure_;
     std::shared_ptr<const http_response> plain_;
@@ -580,14 +595,18 @@ task<void> security_headers_middleware::invoke(context& context_value, next& nex
     if (!state_) {
         throw std::logic_error("moved-from security_headers_middleware cannot be invoked");
     }
+    return detail::context_access::capability_scope(context_value).attach(state::apply(state_, context_value, next_value));
+}
+
+task<void> security_headers_middleware::state::apply(std::shared_ptr<const state> state_ref, context& context_value, next& next_value) {
     auto& response = detail::context_access::response_state(context_value);
     const bool secure = context_value.transport().connection().scheme() == http_scheme::https;
     if (!secure) {
         // The selected response or a later middleware may supply STS too.
         response.omit_strict_transport_security();
     }
-    auto& layer = state_->replace_existing_ ? response.policy() : response.defaults();
-    layer.overlay(secure ? state_->secure_ : state_->plain_);
+    auto& layer = state_ref->replace_existing_ ? response.policy() : response.defaults();
+    layer.overlay(secure ? state_ref->secure_ : state_ref->plain_);
     co_await next_value();
 }
 

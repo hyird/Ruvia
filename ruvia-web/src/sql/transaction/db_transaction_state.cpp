@@ -199,7 +199,9 @@ detail::db_transaction_statement transaction_statement(detail::db_transaction_st
 
 void detail::db_transaction_state::reset() noexcept {
     if (auto active = operation_.release_active()) {
-        if (active->session_mode_) {
+        // A foreign stop may still be queued when scope teardown disarms
+        // the idle guard. Never recycle that connection via ROLLBACK.
+        if (active->session_mode_ || active->options_.stop_token_.stop_requested()) {
             active->connection_.finish(db_connection_lease::outcome::discard);
             if (active->cache_ != nullptr && !active->committed_writes_.empty()) {
                 active->cache_->schedule_invalidate_writes(std::move(active->committed_writes_));

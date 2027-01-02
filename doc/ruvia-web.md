@@ -1292,6 +1292,7 @@ app.on_error_at({.prefix_ = "/api", .handler_ = &api_error});
 - **中间件**：任何 `final` 类，带公开成员 `task<void> invoke(context&, next&)`（可为 `const`），不继承任何基类。框架通过每类型入口组合它，并从静态成员读取路由属性。
 - **单一响应路径**：自行产生响应的中间件在返回前调用 `c.response().set(...)`；否则必须 `co_await next_value()`。两者都没做时，分发以 `std::logic_error`（“context is not finalized”）失败。
 - **实例与作用域**：每次 `use` / `use_at` 注册在每个 Worker 上各有一个实例，所有适用的请求共用它。组和路由中间件则按 Worker、路由和方法分别实例化；同一次 `on` 或 `all` 注册的不同方法也不共享实例。重复注册同一类型不会合并实例。
+- **冷任务**：CORS、CSRF、安全响应头、限流、JWT 认证和模型绑定中间件的 `invoke()` 任务绑定当前请求。调用后移动中间件不改变已取得任务的策略；请求结束时，尚未启动的任务失效。仍须在当前中间件帧内等待 `next`。
 - **按类型注册**：`use<T>(args...)` / `use_at<T>(opts, args...)` 在注册时保存衰减后的实参，Worker 装配路由时以这些值的 `const&` 构造 `T`。不能从这些常量引用构造 `T` 时编译失败。无参注册与路由模板修饰符要求类型可默认构造。
 - **按值注册**：`use(mw)`、`use_at(opts, mw)` 和组、路由的值修饰符要求 `std::copy_constructible<M>`。注册时保存不可变原型，Worker 装配路由时拷贝构造各实例（安全/会话中间件底层以 `std::shared_ptr<const state>` 共享不可变状态，且含密钥状态在析构时自动以 `OPENSSL_cleanse` 清零）。即使类型没有数据成员，也不会改调用户定义的默认构造函数。用工厂构造后按值注册的 `session_middleware` 每次拷贝都会重新调用工厂，保持 `session_store` 隔离。
 - **包含要求**：本头只前向声明 `context`（在中间件实现中操作 `context` 成员时按需包含 [`"ruvia/context.h"`](#api-context-h)）。调用 `use<T>()` / `use_at<T>()` 只需包含对应宿主头（`app.h`、`http_server.h`、`router.h` 或 `test_app.h`，均已包含 [`"ruvia/dispatch_configuration.h"`](#api-dispatch-configuration-h)）；内置中间件头已带齐。
@@ -2496,7 +2497,7 @@ auto result = co_await ruvia::http(c).get("/users").headers(std::move(headers)).
 
 `http_client_request_body_writer`：嵌入交换的上传通道（析构私有）。每个块/Trailer 在返回前拥有化；`write()` 完成表示本地传输已接受整块，不表示对端已经读取。HTTP/3 的上传和隧道写入均以本流对应报文完成本地 UDP 发送为准，不等待对端 ACK；QUIC 为重传保留的数据仍计入流输出预算，预算耗尽时后续写入须等待额度。相同通道同一时刻只能运行一个 `write` / `finish`，冷操作可共存；块大小受 `max_chunk_bytes_` 约束。HTTP/1 传输写失败不丢弃对端已到达的完整最终响应，`response()` 仍可消费，失败上传独立报告且连接不复用。
 
-- `write`：写一块；超时/停止中止交换并报告 `http_client_failure`。HTTP/1 已收完最终响应时，取消仍会打断阻塞的上传写入；已确定的上传长度错误不会改报取消。
+- `write`：写一块；超时/停止中止交换并报告 `http_client_failure`。HTTP/1 已收完最终响应时，取消仍会打断阻塞的上传写入；已确定的上传长度错误不会改报取消。上传失败导致断连时，即使提前到达的响应正文已填满队列，也无需先读完正文才能释放连接槽。
 - `writable`：`write()` / `finish()` 是否仍可启动：内容已结束或 `finish()` 已开始、`abandon()` 之后、交换自行停止上传（提前收到完成交换的最终响应或失败）时为 `false`；`false` 从不让之后的响应变为失败
 - `abandon`：停止发送而不使交换失败：HTTP/1 响应后关闭连接，HTTP/2、HTTP/3 只结束发送方向（RFC 9113 §8.1、RFC 9114 §4.1）；运行中的 `write()` / `finish()` 以 `operation_canceled` 完成；幂等，`complete()` 后无操作
 
@@ -3483,7 +3484,7 @@ auto page = co_await cached.repository<user>().find_and_count({.limit_ = 20});
 
 #### 独占租约与保存点
 
-事务的总期限包含命令之间的空闲时间。局部命令的取消令牌与事务的取消令牌同时生效，不能替代外层取消。
+事务的总期限包含命令之间的空闲时间。局部命令的取消令牌与事务的取消令牌同时生效，不能替代外层取消。命令之间收到外层取消时，Worker 关闭物理连接以释放服务端锁，不等待回调返回，也不复用该连接。
 
 - [`db_transaction`](../ruvia-web/include/ruvia/db_transaction.h) 与 [`db_connection`](../ruvia-web/include/ruvia/db_connection.h) 的所有副本都只弱引用租约，回调退出或事务结束后操作抛 `std::logic_error`。`in_connection` 不开启事务，可用临时表、会话锁与 `SET`；退出时一律关闭物理连接再还槽。
 - 事务流水线即使没有待发送命令，刷新时也会检查租约和截止期；过期连接不会回到可复用池。

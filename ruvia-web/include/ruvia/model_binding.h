@@ -276,7 +276,8 @@ public:
     static constexpr bool ruvia_reads_request_body = detail::reads_request_body<target>;
 
     [[nodiscard]] task<void> invoke(context& c, next& next_value) {
-        return detail::request_model_reader<body_type>::template bind<target>(c, next_value, {.parse_ = options, .validation_error_status_ = error_status.status()});
+        auto binding = detail::request_model_reader<body_type>::template bind<target>(c, next_value, {.parse_ = options, .validation_error_status_ = error_status.status()});
+        return detail::context_operation_scope(c).attach(std::move(binding));
     }
 };
 

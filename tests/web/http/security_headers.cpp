@@ -341,6 +341,31 @@ struct accepted_mw final {
     }
 };
 
+template <typename policy>
+struct deferred_policy final {
+    policy source_;
+
+    ruvia::task<void> invoke(ruvia::context& c, ruvia::next& n) const {
+        auto local = source_;
+        auto pending = local.invoke(c, n);
+        [[maybe_unused]] auto moved = std::move(local);
+        co_await std::move(pending);
+    }
+};
+
+TEST(Ruvia, security_middleware_cold_tasks_keep_policy_after_move) {
+    ruvia::test_app app;
+    app.routes(cors_routes)
+        .use(deferred_policy{ruvia::cors_middleware({.allowed_origins_ = ruvia::cors_origins{}.exact("https://app.test"), .allowed_methods_ = {"GET"}})})
+        .use(deferred_policy{ruvia::security_headers_middleware({.referrer_policy_ = "no-referrer"})})
+        .use(deferred_policy{ruvia::csrf_middleware({.secret_ = ruvia::csrf_config::generate_secret()})});
+    const auto result = app.dispatch(ruvia::test_request::get("/cors/data").set_header("Origin", "https://app.test"));
+    EXPECT_EQ(result.body(), "data");
+    EXPECT_EQ(result.header("Access-Control-Allow-Origin"), "https://app.test");
+    EXPECT_EQ(result.header("Referrer-Policy"), "no-referrer");
+    EXPECT_TRUE(result.header("Set-Cookie"));
+}
+
 struct csrf_outcome final {
     bool accepted_{false}, reseeded_{false};
     std::uint16_t status_{0};
@@ -619,6 +644,13 @@ std::optional<std::uint64_t> hdr_num(const ruvia::dispatch_response& r, std::str
     }
     const auto [e, ec] = std::from_chars(t->data(), t->data() + t->size(), v);
     return ec == std::errc{} && e == t->data() + t->size() ? std::optional{v} : std::nullopt;
+}
+
+TEST(Ruvia, rate_limit_cold_task_keeps_shared_declaration_after_move) {
+    ruvia::test_app app;
+    app.routes(rl_routes).use(security_header_test::deferred_policy{ruvia::rate_limit(ruvia::rate_limit_rule::per_second(1), ruvia::rate_limit_scope::shared)});
+    EXPECT_EQ(req_at(app, held_addrs[0]).status(), ruvia::http_status::ok);
+    EXPECT_EQ(req_at(app, held_addrs[0], {}, "/rate-limit-table/route-limited").status(), ruvia::http_status::too_many_requests);
 }
 
 TEST(Ruvia, rate_limit_table_overflow_sliding_window_headers_reclamation_and_route_limit) {

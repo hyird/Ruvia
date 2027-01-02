@@ -5,8 +5,8 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <span>
+#include <stdexcept>
 #include <string_view>
 
 #include "ruvia/borrowed_text.h"
@@ -188,12 +188,6 @@ namespace detail {
 [[nodiscard]] constexpr bool valid_rate_limit_scope(rate_limit_scope scope) noexcept {
     return scope == rate_limit_scope::per_route || scope == rate_limit_scope::shared;
 }
-// `declaration` identifies the rule's declaration: stacked rules on one route
-// each count in their own window. When `shared_scope` is true, every route
-// inheriting the same rule shares a single counter bucket per worker and client
-// address instead of isolating per route. Returns the refusal decision when rejected.
-[[nodiscard]] std::optional<rate_limit_decision> check_route_rate_limit(context& context_value, const void* declaration, const rate_limit_rule& rule, bool shared_scope = false) noexcept;
-[[nodiscard]] task<void> respond_rate_limit_rejected(context& context_value, rate_limit_decision decision);
 
 }  // namespace detail
 
@@ -219,14 +213,7 @@ public:
         }
     }
 
-    [[nodiscard]] task<void> invoke(context& context_value, next& next_value) {
-        const void* const declaration = shared_scope_ ? static_cast<const void*>(shared_scope_.get()) : static_cast<const void*>(this);
-        if (const auto rejection = detail::check_route_rate_limit(context_value, declaration, rule_, shared_scope_ != nullptr)) {
-            co_await detail::respond_rate_limit_rejected(context_value, *rejection);
-            co_return;
-        }
-        co_await next_value();
-    }
+    [[nodiscard]] task<void> invoke(context& context_value, next& next_value);
 
 private:
     rate_limit_rule rule_;

@@ -1334,7 +1334,7 @@ task<void> jwt_auth_middleware<void>::invoke(context& c, next& next_value) const
     if (!state_) {
         throw std::logic_error("moved-from jwt_auth_middleware cannot be invoked");
     }
-    return detail::authenticate_jwt_payload(state_, c, next_value);
+    return detail::context_operation_scope(c).attach(detail::authenticate_jwt_payload(state_, c, next_value));
 }
 
 const jwt_payload* try_jwt_payload(const context& c) noexcept {

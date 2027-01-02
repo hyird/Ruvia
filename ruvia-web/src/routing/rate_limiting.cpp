@@ -334,7 +334,9 @@ std::optional<rate_limit_decision> rate_limiter::admit(rate_limit_bucket_key sco
     return decision;
 }
 
-std::optional<rate_limit_decision> check_route_rate_limit(context& context_value, const void* declaration, const rate_limit_rule& rule, bool shared_scope) noexcept {
+namespace {
+
+std::optional<rate_limit_decision> check_route_rate_limit(context& context_value, std::uintptr_t declaration, const rate_limit_rule& rule, bool shared_scope) noexcept {
     auto* limiter = context_access::services(context_value).routes()->limiter();
     if (limiter == nullptr) {
         return std::nullopt;
@@ -346,11 +348,9 @@ std::optional<rate_limit_decision> check_route_rate_limit(context& context_value
         const auto id = context_access::route_rate_limit_scope(context_value);
         return id == 0 ? fallback_route_scope : id;
     }();
-    const rate_limit_bucket_key scope{.route_ = route, .rule_ = reinterpret_cast<std::uintptr_t>(declaration)};
+    const rate_limit_bucket_key scope{.route_ = route, .rule_ = declaration};
     return limiter->admit(scope, context_value.transport().connection().client().address(), rule, rate_limit_instant(context_access::rate_limit_arrival(context_value)));
 }
-
-namespace {
 
 void set_unsigned_header(http_response& response, std::string_view name, std::uint64_t value) {
     std::array<char, max_decimal_size> buffer;
@@ -363,17 +363,32 @@ http_error_view rate_limit_rejection_error() noexcept {
     return http_error_view{.status_ = ruvia::http_status::too_many_requests, .code_ = rate_limit_error_code.view(), .message_ = "rate limit exceeded"};
 }
 
-task<void> respond_rate_limit_rejected(context& context_value, rate_limit_decision decision) {
+namespace {
+
+task<void> apply_route_rate_limit(context& context_value, next& next_value, rate_limit_rule rule, std::uintptr_t declaration, std::shared_ptr<const std::uint8_t> shared_scope) {
+    const auto rejection = check_route_rate_limit(context_value, declaration, rule, shared_scope != nullptr);
+    if (!rejection) {
+        co_await next_value();
+        co_return;
+    }
     auto outcome = co_await invoke_error_handler_outcome(context_value, rate_limit_rejection_error(), response_builder(context_value).error_handler());
     if (!outcome.handler_failed_) {
-        apply_rate_limit_headers(outcome.response_, decision);
+        apply_rate_limit_headers(outcome.response_, *rejection);
     }
     context_value.response().set(std::move(outcome.response_));
 }
 
+}  // namespace
+
 }  // namespace ruvia::detail
 
 namespace ruvia {
+
+task<void> rate_limit::invoke(context& context_value, next& next_value) {
+    // Snapshot the rule without changing the identity of stacked declarations.
+    const auto declaration = shared_scope_ ? reinterpret_cast<std::uintptr_t>(shared_scope_.get()) : reinterpret_cast<std::uintptr_t>(this);
+    return detail::context_access::capability_scope(context_value).attach(detail::apply_route_rate_limit(context_value, next_value, rule_, declaration, shared_scope_));
+}
 
 std::string_view format_rate_limit_address_key(const ip_address& address, std::span<char, rate_limit_key_buffer_bytes> buffer) noexcept {
     const auto bytes = detail::address_key_bytes(address);

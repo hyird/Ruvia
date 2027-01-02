@@ -460,6 +460,33 @@ TEST(Ruvia, LoggerNestedCategoriesAndSinkErrors) {
     EXPECT_EQ(seen, (std::vector<std::string>{"root", "child"}));
 }
 
+TEST(Ruvia, UnstartedMiddlewareTasksExpireWithRequest) {
+    struct retain_operations final {
+        std::vector<ruvia::task<void>>* pending_;
+
+        ruvia::task<void> invoke(ruvia::context& c, ruvia::next& next) const {
+            ruvia::jwt_auth_config config;
+            config.keys_.push_back(ruvia::jwt_verification_key::hs256(std::string(32, 's')));
+            pending_->push_back(ruvia::jwt_auth_middleware<>(config).invoke(c, next));
+            pending_->push_back(ruvia::jwt_auth_middleware<auth_claims>(std::move(config)).invoke(c, next));
+            pending_->push_back(ruvia::json_body<user_payload>{}.invoke(c, next));
+            for (const auto& operation : *pending_) {
+                EXPECT_TRUE(operation.valid());
+            }
+            co_await next();
+        }
+    };
+
+    std::vector<ruvia::task<void>> pending;
+    ruvia::test_app app;
+    app.routes(jwt_test_routes).use(retain_operations{&pending});
+    EXPECT_EQ(app.dispatch(ruvia::test_request::get("/subject")).status(), ruvia::http_status::ok);
+    ASSERT_EQ(pending.size(), 3U);
+    for (const auto& operation : pending) {
+        EXPECT_FALSE(operation.valid());
+    }
+}
+
 TEST(Ruvia, JwtAuthMiddlewareTypedClaimsAndRejection) {
     const std::string secret(32, 's');
     ruvia::jwt_auth_config auth_cfg;

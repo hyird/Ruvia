@@ -633,8 +633,9 @@ void http1_peer_eof_monitor::write_failed(const std::error_code& error) noexcept
 void http1_peer_eof_monitor::cancel() noexcept {
     // Set before emitting: an already-queued successful completion must
     // retain its bytes but must not schedule another read after teardown.
-    closing_ = true;
-    cancellation_.emit(asio::cancellation_type::terminal);
+    if (!std::exchange(closing_, true)) {
+        cancellation_.emit(asio::cancellation_type::terminal);
+    }
 }
 
 task<void> http1_peer_eof_monitor::join() {

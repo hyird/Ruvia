@@ -129,7 +129,7 @@ public:
         if (!state_) {
             throw std::logic_error("moved-from jwt_auth_middleware cannot be invoked");
         }
-        return authenticate(state_, c, next_value);
+        return detail::context_operation_scope(c).attach(authenticate(state_, c, next_value));
     }
 
 private:

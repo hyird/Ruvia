@@ -352,6 +352,37 @@ TEST(Ruvia, http1_client_reports_upload_length_failure_after_complete_early_resp
     });
 }
 
+TEST(Ruvia, http1_client_short_upload_releases_slot_with_unread_early_response) {
+    run_scripted(
+        [](scripted_origin& origin) -> asio::awaitable<void> {
+        auto socket = co_await origin.acceptor().async_accept(asio::use_awaitable);
+        auto watched = origin.watch_scoped(socket.lowest_layer());
+        (void)co_await read_http_head(socket);
+        co_await write_bytes(socket, "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n01234567890123456789");
+        const auto ec = co_await drain_until_error(socket);
+        EXPECT_TRUE(ec == asio::error::eof || ec == asio::error::connection_reset) << ec.message();
+        auto next = co_await origin.acceptor().async_accept(asio::use_awaitable);
+        auto next_watch = origin.watch_scoped(next.lowest_layer());
+        (void)co_await read_http_head(next);
+        co_await write_bytes(next, http_ok("next", true));
+    },
+        [](ruvia::http_client_config& cfg) {
+        cfg.versions_.http2_ = false;
+        cfg.max_response_bytes_ = 16;
+        cfg.connection_limits_.max_open_ = 1;
+        cfg.request_timeout_ = 5s;
+    },
+        [](ruvia::http_client& client) -> ruvia::task<void> {
+        auto exchange = unwrap_client(co_await client.executor().post("/short").upload({.content_length_ = 3}));
+        auto response = unwrap_client(co_await exchange.response());
+        EXPECT_EQ(response.status(), ruvia::http_status::ok);
+        const auto invalid = ruvia::make_error_code(ruvia::http_client_errc::invalid_request);
+        EXPECT_EQ(co_await client_error_code(exchange.body().finish()), invalid);
+        auto next = unwrap_client(co_await client.executor().with_options({.timeout_ = 1s}).get("/next").send());
+        EXPECT_EQ(response_text(unwrap_client(co_await next.bytes())), "next");
+    });
+}
+
 TEST(Ruvia, http1_client_cancelled_upload_releases_blocked_socket_after_complete_response) {
     ruvia::stop_source stop;
     run_scripted(

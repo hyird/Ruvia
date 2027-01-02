@@ -33,7 +33,9 @@
 #include "ruvia/db_query.h"
 #include "ruvia/db_query_cache_store.h"
 #include "ruvia/db_repository.h"
+#include "ruvia/root_task.h"
 #include "ruvia/task.h"
+#include "ruvia/worker_signal.h"
 #ifdef RUVIA_ENABLE_REDIS
 #include "ruvia/redis_executor.h"
 #include "ruvia/redis_installer.h"
@@ -48,7 +50,6 @@
 #include "transport/dns/dns_resolver.h"
 #endif
 #include "db/cache_test_support.h"
-#include "worker_task_fixture.h"
 
 namespace query_cache_test {
 namespace {
@@ -560,18 +561,19 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_implicit_commit_and_shutdown_drai
         GTEST_SKIP() << "Set RUVIA_MARIA_PREPARED_PORT to an isolated MariaDB instance (database, user and password: ruvia)";
     }
     base_cfg->statement_policy_ = db_statement_policy::unnamed_one_shot;
-    enum class mode { bg_rollback,
+    enum class mode { rollback,
+        cancelled,
         shutdown_tx,
         sp_recovery,
         shutdown_inflight,
         shutdown_idle_tx };
-    for (const auto m : {mode::bg_rollback, mode::shutdown_tx, mode::sp_recovery, mode::shutdown_inflight, mode::shutdown_idle_tx}) {
+    for (const auto m : {mode::rollback, mode::cancelled, mode::shutdown_tx, mode::sp_recovery, mode::shutdown_inflight, mode::shutdown_idle_tx}) {
         SCOPED_TRACE(static_cast<int>(m));
         decltype(auto) io = test::new_test_io_context();
         worker_attachment att(io);
         auto cfg = *base_cfg;
         std::optional<cache_backend_relay> relay;
-        if (m == mode::bg_rollback || m == mode::shutdown_tx || m == mode::shutdown_inflight) {
+        if (m == mode::rollback || m == mode::cancelled || m == mode::shutdown_tx || m == mode::shutdown_inflight) {
             relay.emplace(io, *cfg.port_);
             cfg.port_ = port_number(relay->port());
         }
@@ -607,22 +609,30 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_implicit_commit_and_shutdown_drai
                     }
                     EXPECT_TRUE(got->stop_requested());
                 } else if (m == mode::shutdown_idle_tx) {
-                    bool entered = false;
+                    worker_signal entered(connected.worker()), resume(connected.worker());
                     task_group g(connected.worker());
-                    g.spawn([&]() -> task<void> {
+                    const auto idle = [&db, &table, &boundary, &entered, &resume]() -> task<void> {
                         try {
-                            co_await db.in_transaction([&](db_transaction& owned) -> task<void> {
+                            co_await db.in_transaction([&table, &boundary, &entered, &resume](db_transaction& owned) -> task<void> {
                                 co_await reopen_mariadb_transaction(owned, table, boundary);
-                                entered = true;
-                                (void)co_await sleep_for(connected.worker(), 30s);
+                                entered.notify();
+                                co_await resume.wait();
                             });
-                        } catch (const db_error&) {
+                            ADD_FAILURE() << "Idle transaction committed during shutdown";
+                        } catch (const db_error& error) {
+                            entered.notify();
+                            // The next command observes the client's stop token
+                            // before it can enter the closing pool.
+                            EXPECT_EQ(error.code(), backend_error_code::cancelled);
+                        } catch (...) {
+                            entered.notify();
+                            throw;
                         }
-                    }());
-                    co_await wait_until(connected.worker(), [&] {
-                        return entered;
-                    });
-                    co_await connected.shutdown();
+                    };
+                    g.spawn(idle());
+                    co_await entered.wait();
+                    connected.request_stop();
+                    resume.notify();
                     co_await g.join();
                 } else {
                     stop_source stop;
@@ -633,7 +643,9 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_implicit_commit_and_shutdown_drai
                             adv_after_rb = relay && relay->reply_chunks() > before;
                             EXPECT_FALSE(opts.stop_token_.stop_requested());
                         };
-                        stop.request_stop();
+                        if (m != mode::rollback) {
+                            stop.request_stop();
+                        }
                         throw std::logic_error("abandon");
                     };
                     EXPECT_THROW(
@@ -653,12 +665,12 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_implicit_commit_and_shutdown_drai
                     }),
                         std::logic_error);
                     if (m == mode::shutdown_tx) {
-                        EXPECT_FALSE(adv_after_rb.has_value());
                         co_await connected.shutdown();
                         EXPECT_EQ(adv_after_rb, false);
                     } else {
                         expect_single_v(co_await db.query("SELECT v FROM " + table), "committed");
-                        EXPECT_EQ(adv_after_rb, m == mode::bg_rollback);
+                        // Only a live lease can wait for a ROLLBACK reply.
+                        EXPECT_EQ(adv_after_rb, m == mode::rollback);
                         expect_single_v(co_await reads.query(cached), "committed");
                     }
                 }
@@ -678,9 +690,7 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_implicit_commit_and_shutdown_drai
                     if (!failure) {
                         try {
                             expect_single_v(co_await ex.query("SELECT v FROM " + table), "committed");
-                            if (m != mode::shutdown_tx) {
-                                expect_single_v(co_await ex.with_cache({.id_ = table, .duration_ = cache_lifetime}).query(cached), "committed");
-                            }
+                            expect_single_v(co_await ex.with_cache({.id_ = table, .duration_ = cache_lifetime}).query(cached), "committed");
                         } catch (...) {
                             rf = std::current_exception();
                         }
@@ -787,16 +797,25 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_host_shutdown_reconnects_redis_by
                 throw std::runtime_error("host did not admit connection");
             }
         }
+        std::array<std::optional<root_task<void>>, tables.size()> pending;
         for (std::size_t i = 0; i < tables.size(); ++i) {
             auto sub = host.worker_for(std::uint64_t{0}).submit([&job, i](web_worker_context& w) {
                 return job(w, i);
             });
-            if (!sub.accepted() || !sub.value().wait_for(10s)) {
-                throw std::runtime_error("job timed out");
+            if (!sub.accepted()) {
+                throw std::runtime_error("job rejected");
             }
-            std::move(sub).take_value().take_value();
-            if (retiring && !relay.wait_for_held_reply(5s)) {
-                throw std::runtime_error("MariaDB did not answer background rollback");
+            auto result = std::move(sub).take_value();
+            if (retiring) {
+                if (!relay.wait_for_held_reply(5s)) {
+                    throw std::runtime_error("MariaDB did not answer rollback");
+                }
+                pending[i].emplace(std::move(result));
+            } else {
+                if (!result.wait_for(10s)) {
+                    throw std::runtime_error("job timed out");
+                }
+                std::move(result).take_value();
             }
         }
         if (retiring) {
@@ -824,6 +843,11 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_host_shutdown_reconnects_redis_by
             host.request_stop();
         }
         running.join();
+        if (retiring) {
+            for (auto& result : pending) {
+                std::move(*result).take_value();
+            }
+        }
     };
 
     std::exception_ptr wf, rf;
@@ -850,12 +874,11 @@ TEST(Ruvia, db_query_result_cache_mariadb_live_host_shutdown_reconnects_redis_by
                 dns_resolver(w.worker()).invalidate_cache("localhost", rport);
             }
             struct abandon_tx {};
-            stop_source stop;
             EXPECT_THROW(
-                co_await sql.with_options({.timeout_ = 5s, .stop_token_ = stop.token()}).in_transaction([&](db_transaction& tx) -> task<void> {
+                co_await sql.in_transaction([&](db_transaction& tx) -> task<void> {
                 co_await reopen_mariadb_transaction(tx, table, boundary);
+                // Keep rollback in flight until host shutdown cancels the job.
                 relay.hold_next_reply();
-                stop.request_stop();
                 throw abandon_tx{};
             }),
                 abandon_tx);

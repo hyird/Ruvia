@@ -289,6 +289,14 @@ task<std::shared_ptr<detail::db_transaction_state>> begin_db_lease(detail::db_qu
     co_return state;
 }
 
+// Commands arm their own cancellation guards. Between commands the lease
+// must still release server locks if the callback remains suspended.
+[[nodiscard]] operation_abort_guard watch_idle_lease(detail::db_transaction_state& state) {
+    return detail::visit_db_pool(state.operation_.preparation_payload().connection_.pool(), [&state](auto& pool) {
+        return pool.watch_session_stop(state);
+    });
+}
+
 }  // namespace
 
 task<void> db_executor::execute_in_connection(
@@ -314,9 +322,7 @@ task<void> db_executor::execute_in_connection(
     };
     std::exception_ptr failure;
     try {
-        auto idle_stop = detail::visit_db_pool(executor.client_, [&](auto& pool) {
-            return pool.watch_session_stop(*state);
-        });
+        auto idle_stop = watch_idle_lease(*state);
         require_live();
         db_connection connection(state, {}, executor.statement_policy_);
         co_await callback(connection);
@@ -411,6 +417,7 @@ task<void> db_executor::execute_in_transaction(
             state = co_await begin_db_lease(executor.query_backend(), scope, std::move(options), executor.request_stop_, tx_options);
             state->retry_allowed_ = attempt < tx_options.max_retries_;
             try {
+                auto idle_stop = watch_idle_lease(*state);
                 db_transaction tx(state, {}, executor.statement_policy_);
                 co_await callback(tx);
                 if (state->operation_.active()) {

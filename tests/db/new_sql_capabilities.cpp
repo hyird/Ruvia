@@ -789,6 +789,39 @@ TEST(NewSqlCapabilities, LiveTransactionRevokesColdOperationsOnCommitAndRollback
     }
 }
 
+TEST(NewSqlCapabilities, LiveIdleTransactionCancellationDiscardsConnection) {
+    bool exercised = false;
+    for (const auto driver : test::database_drivers) {
+        const auto config = test::live_db_config(driver == db_driver::postgresql ? "QUERY_PG_PORT" : "QUERY_MARIA_PORT", driver, 1);
+        if (!config) {
+            continue;
+        }
+        exercised = true;
+        test::run_db_client(*config, {.queue_capacity_ = 8}, [driver](db_client& ready) -> task<void> {
+            const auto db = ready.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+            const std::string_view sql = driver == db_driver::postgresql ? "SELECT pg_backend_pid()" : "SELECT CONNECTION_ID()";
+            stop_source stop;
+            std::optional<std::uint64_t> previous;
+            try {
+                co_await db.with_options({.stop_token_ = stop.token()}).in_transaction([sql, &previous, &stop](db_transaction& tx) -> task<void> {
+                    const auto rows = co_await tx.query(sql);
+                    previous = rows.front().at(0).as<std::uint64_t>();
+                    stop.request_stop();
+                });
+                ADD_FAILURE() << "Cancelled transaction committed";
+            } catch (const db_error& error) {
+                EXPECT_EQ(error.code(), backend_error_code::cancelled);
+            }
+            const auto rows = co_await db.query(sql);
+            const auto current = rows.front().at(0).as<std::uint64_t>();
+            EXPECT_TRUE(previous && current && *previous != *current);
+        });
+    }
+    if (!exercised) {
+        GTEST_SKIP() << "Set QUERY_PG_PORT or QUERY_MARIA_PORT to run live transaction tests";
+    }
+}
+
 TEST(NewSqlCapabilities, LiveTransactionDoesNotReplayCommittedWrites) {
     bool exercised = false;
     for (const auto driver : test::database_drivers) {

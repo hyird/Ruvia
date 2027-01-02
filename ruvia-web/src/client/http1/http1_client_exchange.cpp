@@ -506,25 +506,28 @@ task<void> http1_client_exchange::receive(const http_client_request_storage& req
 task<void> http1_client_exchange::wait_for_body_space(http_client_response_state& state_value) {
     deadlines_.suspend_read_inactivity();
     const auto& timeout = deadlines_.active_deadline();
-    while (state_value.awaiting_body_space()) {
+    for (;;) {
         connection_.throw_if_aborted();
-        const auto deadline = timeout.deadline();
-        if (deadline && *deadline <= std::chrono::steady_clock::now()) {
-            throw_body_timeout();
+        // A concurrent writer can close without a transport abort (e.g.
+        // a short upload). Do not wait for the consumer to drain a failed
+        // exchange: run() joins the writer and propagates its original error.
+        if (!connection_.connected_) {
+            throw client_failure_exception(make_error_code(http_client_errc::io_error), "upstream closed the HTTP connection");
         }
-        worker_timer_registration timer;
-        if (deadline) {
-            arm_abort_timer(timer, *deadline);
-        }
-        co_await state_value.attempt().space_signal().wait();
-        timer.cancel();
-        connection_.throw_if_aborted();
         if (timeout.expired()) {
             throw_body_timeout();
         }
         if (state_value.flags_.abandoned_) {
             throw client_failure_exception(std::make_error_code(std::errc::operation_canceled), "HTTP response body was abandoned");
         }
+        if (!state_value.awaiting_body_space()) {
+            co_return;
+        }
+        worker_timer_registration timer;
+        if (const auto deadline = timeout.deadline()) {
+            arm_abort_timer(timer, *deadline);
+        }
+        co_await state_value.attempt().space_signal().wait();
     }
 }
 
