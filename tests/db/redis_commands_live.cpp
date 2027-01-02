@@ -607,6 +607,13 @@ TEST(Ruvia, redis_eval_wrong_type_and_direct_pair_decoding_against_live_redis) {
         check_err(t_err, "NOSCRIPT ");
         EXPECT_EQ(t_ok, "tx");
 
+        const ruvia::redis_script nested_error("redis.call('INCR', KEYS[1]); return {redis.error_reply('NOSCRIPT script result')}");
+        const auto first = co_await redis.eval_script(nested_error, keys);
+        EXPECT_TRUE(first.is_array() && first.array().size() == 1U && first.array()[0].is_error());
+        co_await expect_redis_error(redis.eval_script<std::vector<std::string>>(nested_error, keys), ruvia::backend_error_code::command_failed, "NOSCRIPT");
+        EXPECT_EQ(co_await redis.get(key), "2");
+        EXPECT_EQ(co_await redis.del(key), 1);
+
         using pairs = std::vector<std::pair<std::string, std::optional<bool>>>;
         const pairs expected{{"missing", std::nullopt}, {"off", false}, {"on", true}};
         EXPECT_EQ((co_await redis.command<pairs>("EVAL", "return {'missing',false,'off',0,'on',1}", "0")), expected);

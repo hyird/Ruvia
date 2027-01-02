@@ -126,11 +126,18 @@ task<redis_value> execute_redis_script(redis_pool& pool, redis_script script, re
 task<void> execute_redis_script_direct(redis_pool& pool, redis_script script, redis_encoded_script_call call, redis_direct_sink& sink, request_io_metrics* io_metrics, operation_options options) {
     scoped_request_io_timer timer(io_metrics, "redis");
     const operation_deadline deadline(options.timeout_);
+    // A nested NOSCRIPT is part of a script result, not a cache miss.
+    // Replaying after the root token was delivered could duplicate writes.
+    bool reply_started = false;
+    auto decode = [&sink, &reply_started](const redis_direct_token& token, std::size_t depth, std::size_t index) {
+        reply_started = true;
+        sink(token, depth, index);
+    };
     try {
-        co_await pool.execute_wire(borrowed_text(call.evalsha_wire_), sink, deadline, options.stop_token_);
+        co_await pool.execute_wire(borrowed_text(call.evalsha_wire_), redis_direct_sink(decode), deadline, options.stop_token_);
         co_return;
     } catch (const redis_error& err) {
-        if (err.code() != backend_error_code::command_failed || err.kind() != redis_error_kind::no_script) {
+        if (reply_started || err.code() != backend_error_code::command_failed || err.kind() != redis_error_kind::no_script) {
             throw;
         }
     }

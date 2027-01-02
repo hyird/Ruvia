@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <exception>
 #include <memory>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -10,6 +11,7 @@
 #include <utility>
 
 #include "ruvia/db_pipeline.h"
+#include "ruvia/failure_report.h"
 #include "ruvia/operation_options.h"
 #include "sql/query/db_sql_dialect.h"
 #include "sql/transaction/db_transaction_state.h"
@@ -166,6 +168,8 @@ task<void> db_transaction::execute_in_savepoint(
         try {
             co_await state.recover_savepoint(name);
             recovered = true;
+        } catch (const std::bad_alloc&) {
+            report_unhandled_failure("recovering database savepoint", std::current_exception());
         } catch (...) {
             // Preserve the callback or RELEASE failure, not the recovery error.
         }

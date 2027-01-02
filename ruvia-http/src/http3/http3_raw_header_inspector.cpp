@@ -253,36 +253,31 @@ void http3_raw_header_inspector::inspect_qpack_headers(bidi_stream_state& stream
         return;
     }
 
-    const auto max_blocked_bytes = (std::max)(settings_.max_field_section_size_, std::uint64_t{65536}) * 2;
-    if (stream.blocked_) {
-        const auto available = max_blocked_bytes - stream.blocked_headers_.size() - stream.blocked_boundaries_.size() * sizeof(std::size_t);
-        const auto boundary_bytes = stream.blocked_fin_ ? sizeof(std::size_t) : 0;
-        if (boundary_bytes > available || bytes.size() > available - boundary_bytes) {
-            stream.rejected_ = true;
-            clear_blocked(stream);
+    if (!stream.blocked_) {
+        std::size_t consumed = 0;
+        if (!decode_qpack_span(stream, bytes, frame_ended, consumed)) {
             return;
         }
-        if (stream.blocked_fin_) {
-            stream.blocked_boundaries_.push_back(stream.blocked_headers_.size());
-        }
-        stream.blocked_headers_.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-        stream.blocked_fin_ = frame_ended;
-        return;
+        bytes = bytes.subspan(consumed);
     }
 
-    std::size_t consumed = 0;
-    const bool blocked = decode_qpack_span(stream, bytes, frame_ended, consumed);
-    if (blocked) {
-        const auto suffix = bytes.subspan(consumed);
-        if (suffix.size() > max_blocked_bytes) {
-            stream.rejected_ = true;
-            return;
-        }
-        stream.blocked_headers_.assign(reinterpret_cast<const char*>(suffix.data()), suffix.size());
+    const auto max_blocked_bytes = (std::max)(settings_.max_field_section_size_, std::uint64_t{65536}) * 2;
+    const auto available = max_blocked_bytes - stream.blocked_headers_.size() - stream.blocked_boundaries_.size() * sizeof(std::size_t);
+    const auto boundary_bytes = stream.blocked_fin_ ? sizeof(std::size_t) : 0;
+    if (boundary_bytes > available || bytes.size() > available - boundary_bytes) {
+        // Dropping a suffix would leave nghttp3 blocked on a section the
+        // inspector can no longer resume. Stop before buffering it (§10.5).
+        record_protocol_error(NGHTTP3_ERR_H3_EXCESSIVE_LOAD);
+        return;
+    }
+    if (!stream.blocked_) {
         blocked_streams_.push_back(static_cast<http_stream_id>(stream.id_));
         stream.blocked_ = true;
-        stream.blocked_fin_ = frame_ended;
+    } else if (stream.blocked_fin_) {
+        stream.blocked_boundaries_.push_back(stream.blocked_headers_.size());
     }
+    stream.blocked_headers_.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    stream.blocked_fin_ = frame_ended;
 }
 
 void http3_raw_header_inspector::drain_blocked_streams() {

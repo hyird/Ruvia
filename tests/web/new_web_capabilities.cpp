@@ -16,6 +16,7 @@
 
 #include <gtest/gtest.h>
 
+#include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "ruvia/app.h"
 #include "ruvia/context.h"
@@ -44,6 +45,8 @@
 #include "worker_task_fixture.h"
 
 namespace new_web_capabilities_test {
+using ruvia::http_client_test::check_client;
+using ruvia::http_client_test::unwrap_client;
 
 template <typename data_type>
 RUVIA_TEMPLATE_MODEL(api_envelope, api_envelope<data_type>,
@@ -69,7 +72,9 @@ public:
 
     ruvia::http_response handle_protected(ruvia::buffered_context& c) {
         const auto* verified = ruvia::try_jwt_claims<auth_claims>(c);
-        EXPECT_NE(verified, nullptr);
+        if (!verified) {
+            throw std::logic_error("missing verified JWT claims");
+        }
         return ruvia::response::text(verified->claims().get<"role">() + ":" + std::to_string(verified->claims().get<"tenant">()));
     }
 };
@@ -122,18 +127,11 @@ ruvia::task<void> run_spa_fallback_test(const std::filesystem::path& root_dir, c
     ruvia::http_client client(loop, ruvia::http_client_config{.base_url_ = base});
 
     const auto fetch = [&](std::string_view path) -> ruvia::task<std::pair<ruvia::http_status_code, std::string>> {
-        auto res = co_await client.executor().get(path).send();
-        EXPECT_TRUE(res.has_value());
-        if (!res) {
-            co_return std::pair<ruvia::http_status_code, std::string>{ruvia::http_status::internal_server_error, {}};
-        }
-        const auto status = res->status();
+        auto res = unwrap_client(co_await client.executor().get(path).send());
         if (path == "/app.js") {
-            EXPECT_EQ(res->header("Cache-Control"), "no-cache");
+            EXPECT_EQ(res.header("Cache-Control"), "no-cache");
         }
-        auto body = co_await res->bytes();
-        EXPECT_TRUE(body.has_value());
-        co_return std::pair<ruvia::http_status_code, std::string>{status, body ? std::string(body->text()) : std::string{}};
+        co_return std::pair{res.status(), unwrap_client(co_await res.bytes()).take_text()};
     };
 
     EXPECT_EQ((co_await fetch("/app.js")).second, "console.log(1);");
@@ -144,8 +142,8 @@ ruvia::task<void> run_spa_fallback_test(const std::filesystem::path& root_dir, c
     EXPECT_EQ((co_await fetch("/api/unknown")).first, ruvia::http_status::not_found);
     EXPECT_EQ((co_await fetch("/%61pi/unknown")).first, ruvia::http_status::not_found);
     EXPECT_EQ((co_await fetch("/%61piary")).second, "<html>SPA</html>");
-    const auto excluded = co_await client.executor().head("/%77s/stream").send();
-    EXPECT_TRUE(excluded && excluded->status() == ruvia::http_status::not_found);
+    const auto excluded = unwrap_client(co_await client.executor().head("/%77s/stream").send());
+    EXPECT_EQ(excluded.status(), ruvia::http_status::not_found);
     EXPECT_EQ((co_await fetch("/ws/stream")).first, ruvia::http_status::not_found);
     EXPECT_EQ((co_await fetch("/api/ping")).second, "pong");
 
@@ -205,29 +203,17 @@ ruvia::task<void> run_insecure_tls_client_test(const ruvia::test::tls_identity& 
         EXPECT_THROW(basic.basic_auth(bad, "ok"), std::invalid_argument);
         EXPECT_THROW(basic.basic_auth("ok", bad), std::invalid_argument);
     }
-    auto r1 = co_await std::move(basic).configure({.allow_replay_ = false}).send();
-    EXPECT_TRUE(r1.has_value());
-    if (r1) {
-        auto body = co_await r1->bytes();
-        EXPECT_TRUE(body.has_value());
-        if (body) {
-            EXPECT_EQ(body->text(), "Basic YWxpY2U6cDpx");
-        }
-    }
+    auto r1 = unwrap_client(co_await std::move(basic).configure({.allow_replay_ = false}).send());
+    const auto basic_body = unwrap_client(co_await r1.bytes());
+    EXPECT_EQ(basic_body.text(), "Basic YWxpY2U6cDpx");
     auto bearer = client.executor("selfsigned").get("/check");
     bearer.bearer_auth("aZ09-._~+/==");
     for (const auto bad : {"", " ab", "a b", "a\tb", "a=b", "==", "a,b", "a\x80"}) {
         EXPECT_THROW(bearer.bearer_auth(bad), std::invalid_argument);
     }
-    auto r2 = co_await std::move(bearer).send();
-    EXPECT_TRUE(r2.has_value());
-    if (r2) {
-        auto body = co_await r2->bytes();
-        EXPECT_TRUE(body.has_value());
-        if (body) {
-            EXPECT_EQ(body->text(), "Bearer aZ09-._~+/==");
-        }
-    }
+    auto r2 = unwrap_client(co_await std::move(bearer).send());
+    const auto bearer_body = unwrap_client(co_await r2.bytes());
+    EXPECT_EQ(bearer_body.text(), "Bearer aZ09-._~+/==");
     co_await client.shutdown();
     co_await server.shutdown();
 }
@@ -926,35 +912,23 @@ TEST(Ruvia, AccessLogRoutePatternAttributesSendStaticFileAndPublisherWorkerGuard
         const std::string base = "http://127.0.0.1:" + std::to_string(port.value());
         ruvia::http_client client(loop, ruvia::http_client_config{.base_url_ = base});
 
-        auto r1 = co_await client.executor().get("/users/42?q=hi").send();
-        EXPECT_TRUE(r1.has_value());
-        if (r1) {
-            EXPECT_EQ(r1->status(), ruvia::http_status::ok);
-            const auto b1 = co_await r1->bytes();
-            EXPECT_TRUE(b1 && b1->text() == "user:42");
-        }
+        auto r1 = unwrap_client(co_await client.executor().get("/users/42?q=hi").send());
+        EXPECT_EQ(r1.status(), ruvia::http_status::ok);
+        const auto user_body = unwrap_client(co_await r1.bytes());
+        EXPECT_EQ(user_body.text(), "user:42");
 
-        auto r2 = co_await client.executor().get("/static-stream").send();
-        EXPECT_TRUE(r2.has_value());
-        if (r2) {
-            EXPECT_EQ(r2->status(), ruvia::http_status::ok);
-            const auto b2 = co_await r2->bytes();
-            EXPECT_TRUE(b2 && b2->text() == asset_payload);
-        }
+        auto r2 = unwrap_client(co_await client.executor().get("/static-stream").send());
+        EXPECT_EQ(r2.status(), ruvia::http_status::ok);
+        const auto static_body = unwrap_client(co_await r2.bytes());
+        EXPECT_EQ(static_body.text(), asset_payload);
 
-        auto r3 = co_await client.executor().get("/no-such-route").send();
-        EXPECT_TRUE(r3.has_value());
-        if (r3) {
-            EXPECT_EQ(r3->status(), ruvia::http_status::not_found);
-            (void)co_await r3->bytes();
-        }
+        auto r3 = unwrap_client(co_await client.executor().get("/no-such-route").send());
+        EXPECT_EQ(r3.status(), ruvia::http_status::not_found);
+        check_client(co_await r3.bytes());
 
-        auto r4 = co_await client.executor().get("/ws-check").send();
-        EXPECT_TRUE(r4.has_value());
-        if (r4) {
-            EXPECT_EQ(r4->status(), ruvia::http_status::ok);
-            (void)co_await r4->bytes();
-        }
+        auto r4 = unwrap_client(co_await client.executor().get("/ws-check").send());
+        EXPECT_EQ(r4.status(), ruvia::http_status::ok);
+        check_client(co_await r4.bytes());
 
         co_await client.shutdown();
         co_await server.shutdown();
@@ -1045,17 +1019,14 @@ TEST(Ruvia, Wave5BUnifiedHostsEnvPureHttpClientAndRoutingPolicies) {
             co_await server.start();
             const std::string base = "http://127.0.0.1:" + std::to_string(port.value());
             ruvia::http_client client(loop, {.base_url_ = base, .versions_ = {.http2_ = false}});
-            auto stale = co_await client.executor().get("/stale").send();
-            EXPECT_TRUE(stale && stale->status() == ruvia::http_status::not_found);
-            if (stale) {
-                (void)co_await stale->bytes();
-            }
-            auto ok = co_await client.executor().get("/ping").send();
-            EXPECT_TRUE(ok && ok->status() == ruvia::http_status::ok && ok->header("X-Module") == "standalone-mw");
-            if (ok) {
-                auto body = co_await ok->bytes();
-                EXPECT_TRUE(body && body->text() == "worker-state-ok");
-            }
+            auto stale = unwrap_client(co_await client.executor().get("/stale").send());
+            EXPECT_EQ(stale.status(), ruvia::http_status::not_found);
+            check_client(co_await stale.bytes());
+            auto ok = unwrap_client(co_await client.executor().get("/ping").send());
+            EXPECT_EQ(ok.status(), ruvia::http_status::ok);
+            EXPECT_EQ(ok.header("X-Module"), "standalone-mw");
+            const auto body = unwrap_client(co_await ok.bytes());
+            EXPECT_EQ(body.text(), "worker-state-ok");
             co_await client.shutdown();
             co_await server.shutdown();
         });
@@ -1174,12 +1145,9 @@ TEST(Ruvia, Wave5BUnifiedHostsEnvPureHttpClientAndRoutingPolicies) {
         group.routes([&route_registrations](ruvia::routes& r) {
             route_registrations.fetch_add(1, std::memory_order_relaxed);
             r.get("/relay", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
-                auto resp = co_await ruvia::http(c).get("/backend").send();
-                if (!resp) {
-                    co_return ruvia::response::text("err", {.status_ = ruvia::http_status::bad_gateway});
-                }
-                auto body = co_await resp->bytes();
-                co_return ruvia::response::text(c.worker_state<wave5b_worker_tag>().label_ + "|" + std::string(body ? body->text() : std::string_view("bad")));
+                auto resp = unwrap_client(co_await ruvia::http(c).get("/backend").send());
+                const auto body = unwrap_client(co_await resp.bytes());
+                co_return ruvia::response::text(c.worker_state<wave5b_worker_tag>().label_ + "|" + std::string(body.text()));
             });
         });
         group.append_listener({
@@ -1201,14 +1169,11 @@ TEST(Ruvia, Wave5BUnifiedHostsEnvPureHttpClientAndRoutingPolicies) {
         const std::string routes_base = "http://127.0.0.1:" + std::to_string(routes_port.value());
         loop0.submit([&]() -> ruvia::task<void> {
             ruvia::http_client client(loop0, {.base_url_ = routes_base, .versions_ = {.http2_ = false}});
-            auto res = co_await client.executor().get("/relay").send();
-            EXPECT_TRUE(res.has_value());
-            if (res) {
-                EXPECT_EQ(res->status(), ruvia::http_status::ok);
-                EXPECT_EQ(res->header("X-Module"), "group-mw");
-                auto body = co_await res->bytes();
-                EXPECT_TRUE(body && body->text() == "worker-state-ok|upstream:/backend");
-            }
+            auto res = unwrap_client(co_await client.executor().get("/relay").send());
+            EXPECT_EQ(res.status(), ruvia::http_status::ok);
+            EXPECT_EQ(res.header("X-Module"), "group-mw");
+            const auto body = unwrap_client(co_await res.bytes());
+            EXPECT_EQ(body.text(), "worker-state-ok|upstream:/backend");
             co_await client.shutdown();
         }())
             .take_value()

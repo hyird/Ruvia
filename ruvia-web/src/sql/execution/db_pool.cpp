@@ -23,6 +23,7 @@
 #include "ruvia/db_stream_result.h"
 #include "ruvia/db_transaction.h"
 #include "ruvia/decimal_text.h"
+#include "ruvia/failure_report.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/stop_token.h"
@@ -1206,6 +1207,8 @@ task<void> db_pool<driver_type>::rollback_cleanup_task(db_connection_lease conne
             cleanup_options.stop_token_ = shutdown_stop_.token();
             co_await finish_transaction<false>(connection, cleanup_options);
         }
+    } catch (const std::bad_alloc&) {
+        report_unhandled_failure("rolling back dropped database transaction", std::current_exception());
     } catch (...) {
         // Best-effort rollback. A grant not returned by finish_transaction
         // must be discarded before scheduling remote cache invalidation.
@@ -1231,7 +1234,7 @@ void db_pool<driver_type>::schedule_transaction_rollback(db_connection_lease con
             maintenance_scope_.spawn(rollback_cleanup_task(std::move(connection), cache, committed_writes));
             return;
         } catch (...) {
-            // Close the connection instead if no cleanup coroutine took it.
+            report_unhandled_failure("scheduling dropped database transaction rollback", std::current_exception());
         }
     }
     connection.finish(db_connection_lease::outcome::discard);

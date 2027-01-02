@@ -626,6 +626,29 @@ TEST(Ruvia, http3_qpack_deferred_data_is_owned_when_direct_data_is_borrowed) {
     EXPECT_TRUE(server.ended(0));
 }
 
+TEST(Ruvia, http3_qpack_blocked_section_budget_fails_before_waiting_for_the_encoder) {
+    constexpr std::size_t field_limit = 64 * 1024;
+    // Required Insert Count 1, Base 1, static :status 200 and dynamic references.
+    std::string section("\x02\0\xd9", 3);
+    section.append(2 * field_limit, static_cast<char>(0x80));
+    std::string wire;
+    append_http3_wire_frame(wire, 1, section);
+    for (const bool fragmented : {false, true}) {
+        http3_peers peers({}, {.settings_ = {.max_field_section_size_ = field_limit, .qpack_max_dtable_capacity_ = 4096, .qpack_blocked_streams_ = 1}});
+        http3_event_log request, response;
+        ASSERT_TRUE(peers.send_request(0, get_request_head, true, request));
+        std::string_view input(wire);
+        if (fragmented) {
+            ASSERT_EQ(receive_http3_wire_response(peers, 0, input.substr(0, 32), false, response).status_, ruvia::http3_transport_status::accepted);
+            input.remove_prefix(32);
+        }
+        const auto result = receive_http3_wire_response(peers, 0, input, true, response);
+        EXPECT_EQ(result.error_code_, ruvia::http3_error_code::excessive_load);
+        EXPECT_EQ(peers.client_.connection_error(), ruvia::http3_error_code::excessive_load);
+        EXPECT_FALSE(response.names_message(0));
+    }
+}
+
 TEST(Ruvia, http3_qpack_literal_limits_report_the_failing_instruction_or_field_section) {
     // The name exceeds the QPACK decoder's literal limit but fits both
     // the advertised field section size and the dynamic table.

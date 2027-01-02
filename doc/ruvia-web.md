@@ -3490,7 +3490,7 @@ auto page = co_await cached.repository<user>().find_and_count({.limit_ = 20});
 
 - [`db_transaction`](../ruvia-web/include/ruvia/db_transaction.h) 与 [`db_connection`](../ruvia-web/include/ruvia/db_connection.h) 的所有副本都只弱引用租约，回调退出或事务结束后操作抛 `std::logic_error`。`in_connection` 不开启事务，可用临时表、会话锁与 `SET`；退出时一律关闭物理连接再还槽。
 - 事务流水线即使没有待发送命令，刷新时也会检查租约和截止期；过期连接不会回到可复用池。
-- 保存点入口同步检查事务和名称；空名、NUL、超长或非法字符抛 `std::invalid_argument`。`in_savepoint` 从建立到释放共用截止期，内部查询、流水线和嵌套保存点继承各层截止期与取消令牌。局部失败但外层仍活跃时，按外层预算回滚至保存点并释放；成功可继续外层事务，恢复失败淘汰连接并中止租约。两者都重抛原异常。
+- 保存点入口同步检查事务和名称；空名、NUL、超长或非法字符抛 `std::invalid_argument`。`in_savepoint` 从建立到释放共用截止期，内部查询、流水线和嵌套保存点继承各层截止期与取消令牌。局部失败但外层仍活跃时，按外层预算回滚至保存点并释放；成功可继续外层事务，恢复失败则报告恢复异常、淘汰连接并中止租约。两者都重抛原异常。
 - 嵌套 `in_savepoint` 必须从内到外退出。外层回调返回前须等待子命令和子保存点结束；乱序退出会中止事务并淘汰连接，不能继续使用外层事务。
 - `pipeline()` 创建时继承选项，`flush()` 按入队顺序给结果；空批返回空数组。语句是否返回行须与 `query` / `execute` 匹配，租约过期不会回退到池。
 
@@ -4339,6 +4339,8 @@ for (;;) {
 - 大数和字符串按共享文本语法转换，或借用原始字节。类型或格式错误为 `invalid_format`，溢出为 `out_of_range`。
 
 `redis_script` 拥有源码并计算 SHA-1，摘要失败抛 `std::runtime_error`。复制共享存储，移后读取源码、摘要或执行抛 `std::logic_error`。`eval_script` 在返回前共享脚本并复制键与实参。
+
+`eval_script<T>()` 仅在 `EVALSHA` 的顶层错误为 `NOSCRIPT` 时改发 `EVAL`。数组内的 `NOSCRIPT` 是脚本执行结果，不触发重试，以免重复写入。
 
 <a id="api-redis-subscription-h"></a>
 

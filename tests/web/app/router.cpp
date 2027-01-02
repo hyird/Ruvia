@@ -975,14 +975,28 @@ ruvia::task<void> run_rejections_and_ignored_upgrade(asio::io_context& io, const
         const client_target h2_t{"http://127.0.0.1:" + std::to_string(ep.port()), {.http1_ = false}, ruvia::http_protocol_version::http2, "h2c"};
         co_await with_client_for_target(loop, h2_t, {}, 10s, [&](ruvia::http_client& h2, const client_target&) -> ruvia::task<void> {
             auto up = unwrap_client(co_await h2.executor().post("/ignore-oversized").set_header("Accept-Encoding", "identity;q=0").upload({}));
-            (void)co_await up.body().write(std::string(64, 'x'));
-            (void)co_await up.body().finish();
-            (void)co_await ruvia::sleep_for(loop, 20ms);
-            h2_body_ready = true;
-            h2_body_sent.notify();
+            {
+                struct notify_handler final {
+                    bool& ready_;
+                    ruvia::worker_signal& sent_;
+                    ~notify_handler() {
+                        ready_ = true;
+                        sent_.notify();
+                    }
+                } notify{h2_body_ready, h2_body_sent};
+                auto sent = co_await up.body().write(std::string(64, 'x'));
+                if (sent) {
+                    sent = co_await up.body().finish();
+                }
+                // An early 413 can cancel the upload before its final frame.
+                if (!sent && sent.error().code() != std::errc::operation_canceled) {
+                    check_client(sent);
+                }
+                (void)co_await ruvia::sleep_for(loop, 20ms);
+            }
             auto r = unwrap_client(co_await up.response());
             EXPECT_TRUE(r.status() == ruvia::http_status::content_too_large && r.header("X-All-Routes") == "present" && r.header("X-Custom-Error") == "router" && !r.header("Content-Encoding").has_value());
-            (void)co_await r.bytes();
+            check_client(co_await r.bytes());
         });
 #endif
     });

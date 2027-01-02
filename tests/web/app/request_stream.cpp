@@ -263,7 +263,11 @@ ruvia::task<void> serve(ruvia::request_stream& stream) {
         if (req.target() == "abort-deny.test:443") {
             auto up = unwrap_client(co_await ruvia::http(stream).get("/abort-refusal-source").set_header("accept-encoding", "identity").send());
             if (auto writer = co_await stream.response().stream({.status_ = up.status()}).commit()) {
-                (void)co_await up.body().pipe_to(*writer);
+                const auto result = co_await up.body().pipe_to(*writer);
+                EXPECT_FALSE(result.has_value());
+                if (!result && !is_truncation(result.error())) {
+                    check_client(result);
+                }
             }
             refusal_returned = true;
             co_return;
