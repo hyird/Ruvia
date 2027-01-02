@@ -716,15 +716,23 @@ TEST(Ruvia, scoped_operation_cold_frame_ownership_empty_and_completed_rejections
         }
         EXPECT_FALSE(unwind_scope.has_pending_operations());
 
-        // A composing awaiter may retain the awaiter after its first handoff.
-        // Neither a live completed frame nor a retired scoped frame can restart.
+        // Retaining a composing awaiter must not retain frame-owned resources.
         for (const bool scoped : {false, true}) {
-            auto operation = scoped ? unwind_scope.attach(complete_immediately()) : complete_immediately();
-            auto started = std::move(operation).operator co_await();
-            ASSERT_FALSE(started.await_ready());
-            started.await_suspend(std::noop_coroutine()).resume();
-            started.await_resume();
-            EXPECT_THROW((void)started.await_suspend(std::noop_coroutine()), std::logic_error);
+            for (const bool fail : {false, true}) {
+                payload_counter payload;
+                auto child = cold_with_payload(tracked_payload(fail ? 0 : 32, 'p', &payload));
+                auto operation = scoped ? unwind_scope.attach(std::move(child)) : std::move(child);
+                auto started = std::move(operation).operator co_await();
+                ASSERT_FALSE(started.await_ready());
+                started.await_suspend(std::noop_coroutine()).resume();
+                if (fail) {
+                    EXPECT_THROW(started.await_resume(), std::runtime_error);
+                } else {
+                    started.await_resume();
+                }
+                EXPECT_EQ(payload.allocs_, 0U);
+                EXPECT_THROW((void)started.await_suspend(std::noop_coroutine()), std::logic_error);
+            }
         }
         EXPECT_FALSE(unwind_scope.has_pending_operations());
 

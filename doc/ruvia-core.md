@@ -168,7 +168,7 @@ flowchart LR
 
 `task<T>` 是单指针大小的唯一所有者，`T` 可为 `void`，不能是引用。移后源可再移动、析构，但等待、派生、挂接或以 Asio 发起空任务均抛 `std::logic_error`。作用域清理冷帧时，从参数析构中重入移动该任务会 `std::terminate()`。
 
-`task_awaiter` 在交接前复核 Worker 和作用域，过期或重复等待抛 `std::logic_error`。`co_return` 直接在 promise 内构造结果，构造失败记为任务失败；提取时的移动异常直接传播。等待表达式结束回收帧。支持过对齐结果；GCC 13/14 可能错位帧内过对齐局部量，应为它们单独分配存储。
+`task_awaiter` 在交接前复核 Worker 和作用域，过期或重复等待抛 `std::logic_error`。`co_return` 直接在 promise 内构造结果，构造失败记为任务失败；提取时的移动异常直接传播。`await_resume()` 返回结果或传播异常时即回收已完成的帧，不等具名等待物析构。支持过对齐结果；GCC 13/14 可能错位帧内过对齐局部量，应为它们单独分配存储。
 
 <a id="api-task-group-h"></a>
 ### 3.2 `task_group.h`

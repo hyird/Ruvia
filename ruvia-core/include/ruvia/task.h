@@ -633,25 +633,16 @@ private:
     friend class task<t_type>;
 
     t_type resume_impl() {
-        if (task_.is_scoped()) [[unlikely]] {
-            return await_resume_scoped();
-        }
-        return task_.coroutine().promise().result();
-    }
-
-    RUVIA_DETAIL_NOINLINE t_type await_resume_scoped() {
+        // A composing awaiter can outlive the await expression. Detach before
+        // extracting the result and retire the frame even if extraction throws.
         task_.prepare_direct_completion();
         struct complete_guard final {
-            explicit complete_guard(task_awaiter& awaiter) noexcept :
-                awaiter_(awaiter) {}
-            complete_guard(const complete_guard&) = delete;
-            complete_guard& operator=(const complete_guard&) = delete;
+            task<t_type> completed_;
             ~complete_guard() {
-                awaiter_.task_.finish_direct_completion();
+                completed_.finish_direct_completion();
             }
-            task_awaiter& awaiter_;
-        } complete_value{*this};
-        return task_.coroutine().promise().result();
+        } guard{task<t_type>(task_.release_raw())};
+        return guard.completed_.coroutine().promise().result();
     }
 
     explicit task_awaiter(task<t_type>&& task_value) :

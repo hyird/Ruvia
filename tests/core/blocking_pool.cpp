@@ -1076,6 +1076,23 @@ TEST(Ruvia, blocking_pool_queued_cancellation_timeout_and_cold_handoff_lifetime)
     }
 }
 
+TEST(Ruvia, blocking_pool_joined_releases_pre_cancelled_capture_before_return) {
+    ruvia::test::blocking_pool_tests::blocking_worker_fixture fix;
+    ruvia::stop_source stop;
+    stop.request_stop();
+    auto owned = std::make_shared<int>(42);
+    const std::weak_ptr resource = owned;
+    auto operation = ruvia::run_blocking_joined(fix.worker_, [value = std::move(owned)] {
+        return *value;
+    }, {.stop_token_ = stop.token()});
+    const ruvia::worker_runner_guard runner(fix.attachment_);
+    auto waiter = std::move(operation).operator co_await();
+    ASSERT_FALSE(waiter.await_ready());
+    waiter.await_suspend(std::noop_coroutine()).resume();
+    EXPECT_EQ(waiter.await_resume().status(), ruvia::blocking_status::cancelled);
+    EXPECT_TRUE(resource.expired());
+}
+
 TEST(Ruvia, blocking_pool_joined_retires_unclaimed_captures_without_a_free_thread) {
     using namespace ruvia::test::blocking_pool_tests;
     using status = ruvia::blocking_status;
