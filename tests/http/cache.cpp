@@ -1041,8 +1041,12 @@ TEST(RuviaHttpPublicApi, browser_ttl_max_age_rewriting_removal_and_304_sanitizat
     EXPECT_EQ(ruvia::compute_http_cache_age(stale_ml, kOriginTime + 5, kOriginTime + 7, kOriginTime + 10), 22U);
 
     // In-place response & cloned header-block rewrites + 304 forbidden-header sanitization.
-    EXPECT_TRUE(ruvia::is_http_304_forbidden_header("Content-Length") && ruvia::is_http_304_forbidden_header("Content-Type"));
-    EXPECT_FALSE(ruvia::is_http_304_forbidden_header("ETag") || ruvia::is_http_304_forbidden_header("Cache-Control"));
+    for (const auto name : {"Content-Length", "Content-Type", "content-MD5", "Digest", "CONTENT-DIGEST", "Repr-Digest", "Content-Disposition"}) {
+        EXPECT_TRUE(ruvia::is_http_304_forbidden_header(name)) << name;
+    }
+    for (const auto name : {"ETag", "Cache-Control", "Want-Content-Digest", "Want-Repr-Digest", "X-Digest"}) {
+        EXPECT_FALSE(ruvia::is_http_304_forbidden_header(name)) << name;
+    }
     auto resp = make_resp({{"Cache-Control", "public, s-maxage=300, max-age=120"}, {"Expires", wed}, {"Content-Type", "text/plain"}, {"Content-Encoding", "gzip"}, {"X-User-Secret", "top-secret"}, {"ETag", "\"v2\""}, {"content-encoding", "br"}, {"Content-Language", "fr"}});
     ruvia::rewrite_http_response_cache_max_age(resp, 45);
     EXPECT_TRUE(resp.header("Cache-Control") == "public, s-maxage=300, max-age=45" && !resp.header("Expires"));

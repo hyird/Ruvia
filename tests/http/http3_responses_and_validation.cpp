@@ -282,6 +282,31 @@ TEST(Ruvia, http3_response_head_rejects_connection_specific_fields_and_content_l
     EXPECT_FALSE(peers.client_.connection_error());
 }
 
+TEST(Ruvia, http3_rejects_impossible_data_lengths_before_committing_either_head) {
+    http3_peers peers;
+    constexpr auto max_stream_size = (std::uint64_t{1} << 62) - 1;
+    const auto content = ruvia::http_request_content_plan::known_length(max_stream_size);
+    EXPECT_EQ(peers.client_.submit_request_head(0, {.method_ = "POST", .authority_ = "example.test", .content_ = content}), ruvia::http_submit_status::invalid_message);
+
+    http3_event_log server, client;
+    ASSERT_TRUE(peers.send_request(0, get_request_head, true, server));
+    ASSERT_TRUE(peers.send_request(4, head_request_head, true, server));
+    ruvia::http_response response;
+    response.header("Content-Length", std::to_string(max_stream_size));
+    EXPECT_TRUE(rejected_with(peers.server_.submit_streaming_response_head(0, std::move(response)), ruvia::http_response_head_error::invalid_message));
+    ASSERT_TRUE(submit_no_content_response(peers.server_, 0));
+
+    // A HEAD response advertises representation metadata without DATA.
+    ruvia::http_response metadata;
+    metadata.header("Content-Length", std::to_string(max_stream_size));
+    ASSERT_TRUE(peers.server_.submit_streaming_response_head(4, std::move(metadata)));
+    ASSERT_TRUE(peers.to_client(client));
+    EXPECT_TRUE(client.ended(0) && client.ended(4));
+    const auto* head = client.header(4);
+    ASSERT_NE(head, nullptr);
+    EXPECT_EQ(head->field("content-length"), std::to_string(max_stream_size));
+}
+
 TEST(Ruvia, http3_streaming_response_trailers_and_interleaved_content_digest) {
     http3_peers peers;
     constexpr std::array te{ruvia::http_header_view{"TE", "trailers"}};

@@ -37,6 +37,7 @@
 #include "ruvia/http_response_head_error.h"
 #include "ruvia/http_status.h"
 #include "ruvia/outbound_bytes.h"
+#include "ruvia/quic_varint.h"
 
 namespace ruvia::detail {
 
@@ -429,6 +430,12 @@ public:
     static nghttp3_ssize read_body_callback(nghttp3_conn*, std::int64_t, nghttp3_vec* vectors, std::size_t vector_count, std::uint32_t* flags, void*, void* stream_user_data) noexcept;
 
     using outbound_fields = detail::http_binary_field_section<nghttp3_nv, NGHTTP3_NV_FLAG_NEVER_INDEX, NGHTTP3_NV_FLAG_NO_COPY_NAME>;
+
+    // RFC 9000 §19.8 limits the whole stream, not just DATA. Even with
+    // a single DATA frame at this scale, its type and length cost 1 + 8
+    // bytes. HEADERS needs at least a type, length, two QPACK prefix bytes
+    // and one byte each for a mandatory pseudo-field and Content-Length.
+    static constexpr std::uint64_t max_data_length = quic_varint_max - (1 + 8) - (2 + 2 + 2);
     [[nodiscard]] std::uint64_t outbound_field_limit() const noexcept;
     [[nodiscard]] http_submit_status submit_request_head(http_stream_id stream_id, const http_request_head_view& request, std::span<const http_header> offer = {});
     [[nodiscard]] tl::expected<stream_state*, http_response_head_error> response_submission_stream(http_stream_id stream_id) noexcept;

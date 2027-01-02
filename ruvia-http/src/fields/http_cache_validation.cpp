@@ -425,29 +425,24 @@ struct http_age_field final {
     return std::nullopt;
 }
 
-[[nodiscard]] bool is_http_304_cache_merge_excluded_header(std::string_view field_name) noexcept {
-    switch (field_name.size()) {
-        case 7U:
-            return http_ascii_equals_ignore_case(field_name, "Trailer");
-        case 9U:
-            return http_ascii_equals_ignore_case(field_name, "Forwarded");
-        case 10U:
-            return http_ascii_equals_ignore_case(field_name, "Early-Data");
-        case 12U:
-            return http_ascii_equals_ignore_case(field_name, "Content-Type");
-        case 13U:
-            return http_ascii_equals_ignore_case(field_name, "Content-Range");
-        case 14U:
-            if (http_ascii_equals_ignore_case(field_name, "Content-Length")) {
-                return true;
-            }
-            break;
-        case 16U:
-            return http_ascii_equals_ignore_case(field_name, "Content-Encoding");
-        case 17U:
-            return http_ascii_equals_ignore_case(field_name, "Transfer-Encoding");
+[[nodiscard]] bool is_http_304_cache_merge_excluded_header(const detail::http_field_classification& field, std::string_view name) noexcept {
+    using enum detail::http_field_kind;
+    switch (field.kind_) {
+        case trailer:
+        case forwarded:
+        case early_data:
+        case content_type:
+        case content_range:
+        case content_length:
+        case content_encoding:
+        case transfer_encoding:
+            return true;
+        case other:
+            // Legacy Digest and Content-MD5 have no registry slot.
+            return detail::http_digest_field(name) != detail::http_digest_scope::none;
+        default:
+            return detail::is_integrity_field(field.kind_);
     }
-    return detail::http_digest_field(field_name) != detail::http_digest_scope::none;
 }
 
 // Collect validators on the same forward pass that compares coding stacks.
@@ -703,7 +698,8 @@ std::uint64_t compute_http_cache_age(const http_header_range_view& response_head
 }
 
 bool is_http_304_forbidden_header(std::string_view field_name) noexcept {
-    return is_http_304_cache_merge_excluded_header(field_name) || http_ascii_equals_ignore_case(field_name, "Content-Language") || http_ascii_equals_ignore_case(field_name, "Content-Disposition");
+    const auto& field = detail::classify_http_field_name(field_name);
+    return is_http_304_cache_merge_excluded_header(field, field_name) || field.kind_ == detail::http_field_kind::content_language || field.name_ == "content-disposition";
 }
 
 void sanitize_http_304_response_headers(editable_http_headers headers) noexcept {
@@ -804,7 +800,7 @@ bool merge_http_304_response_headers(editable_http_headers cached_headers, const
         if (!classification.valid_name(name) || !is_valid_http_field_value_bytes(value)) {
             return false;
         }
-        if (is_http_hop_by_hop_or_nominated_field(name, nominated) || is_http_304_cache_merge_excluded_header(name)) {
+        if (is_http_hop_by_hop_or_nominated_field(name, nominated) || is_http_304_cache_merge_excluded_header(classification, name)) {
             continue;
         }
         const auto singleton = classification.response_singleton_bit();

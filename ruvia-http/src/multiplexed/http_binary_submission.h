@@ -63,7 +63,7 @@ tl::expected<void, http_response_head_error> http_stream_submission<connection_t
 template <typename engine_type, typename stream_type>
 [[nodiscard]] tl::expected<void, http_response_head_error> submit_binary_response(engine_type& engine, stream_type& stream, const http_response& response, const http_binary_response_head_plan& plan, std::optional<std::time_t> generated_date) {
     typename engine_type::outbound_fields fields;
-    if (!fields.prepare_response(response, plan.fields_, engine.outbound_field_limit(), generated_date)) {
+    if (plan.data_length() > engine_type::max_data_length || !fields.prepare_response(response, plan.fields_, engine.outbound_field_limit(), generated_date)) {
         return tl::unexpected(http_response_head_error::invalid_message);
     }
     auto submitted = engine.submit_response_fields(stream, fields.nv(), plan.end_stream_);

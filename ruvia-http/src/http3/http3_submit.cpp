@@ -286,6 +286,9 @@ http_submit_status http3_connection::impl::submit_request_head(http_stream_id st
     if (const auto status = plan.prepare(outbound_field_limit(), local_settings_.request_target_policy_, extended_connect); status != http_submit_status::accepted) {
         return status;
     }
+    if (plan.declared_length_ > max_data_length) {
+        return http_submit_status::invalid_message;
+    }
     const auto slot = submitted_requests_.prepare(*native_id);
     if (!slot) {
         return http_submit_status::invalid_state;
