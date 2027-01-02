@@ -293,17 +293,16 @@ bool worker_timer_queue::schedule(worker_dispatcher& dispatcher, worker_timer_re
     }
     slot.kind_ = kind;
     ++slots_in_use_;
-    bool committed = false;
     struct slot_reservation_guard final {
         worker_timer_queue& queue_;
         std::size_t slot_index_;
-        bool& committed_;
+
         ~slot_reservation_guard() {
-            if (!committed_) {
+            if (slot_index_ != no_timer_slot) {
                 queue_.release_slot(slot_index_, std::nullopt);
             }
         }
-    } reservation_guard{*this, slot_index, committed};
+    } reservation_guard{*this, slot_index};
     // The target's move may stop timers reentrantly. Keep this reserved slot
     // unpublished until the move completes so stop() cannot retire it while
     // its callback is still being constructed.
@@ -339,28 +338,24 @@ bool worker_timer_queue::schedule(worker_dispatcher& dispatcher, worker_timer_re
         .slot_ = slot_index,
     });
     sift_up(heap_index, heap_.back());
-    committed = true;
+    reservation_guard.slot_index_ = no_timer_slot;
     {
         const std::lock_guard lock(timer_mutex_);
         slot.generation_ = generation;
     }
-    registration.bind(dispatcher, slot_index, generation);
     // The armed wait already covers every deadline at or after it.
     if (!dispatching_ && (!armed_ || deadline_value < armed_deadline_)) {
-        try {
-            arm(dispatcher);
-        } catch (...) {
-            // Arming cancelled the previous wait before failing. Withdraw the
-            // new entry so the caller sees a clean failure, then re-arm for the
-            // entries that were pending before this call.
-            // Initiation can allocate and reenter cancellation, even
-            // destroying the registration and recycling this slot.
-            if (guard.registration_) {
-                registration.release();
-            }
+        // Native initiation can reenter the queue and recycle this slot.
+        const auto withdraw = [&]() noexcept {
             if (has_occupied_timer_on_worker(slot_index, generation)) {
                 release_slot(slot_index, std::nullopt);
             }
+        };
+        try {
+            arm(dispatcher);
+        } catch (...) {
+            // Restore the previous deadlines before propagating the failure.
+            withdraw();
             try {
                 arm(dispatcher);
             } catch (...) {
@@ -368,10 +363,13 @@ bool worker_timer_queue::schedule(worker_dispatcher& dispatcher, worker_timer_re
             }
             throw;
         }
-        if (!guard.registration_) {
+        // No cancellation can request delivery until bind publishes the timer.
+        if (guard.withdrawn()) {
+            withdraw();
             return false;
         }
     }
+    registration.bind(dispatcher, slot_index, generation);
     return true;
 }
 

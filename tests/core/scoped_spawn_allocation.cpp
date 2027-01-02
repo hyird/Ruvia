@@ -589,71 +589,47 @@ TEST(Ruvia, operation_abort_guard_rejects_deadline_crossed_during_timer_growth) 
     }, 1);
 }
 
-TEST(Ruvia, timer_native_rearm_does_not_publish_a_retired_registration) {
+TEST(Ruvia, timer_withdrawal_before_publication_preserves_peer_deadlines) {
     using namespace ruvia::test::scoped_spawn_allocation_tests;
-    ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {
-        ruvia::worker_timer_registration pending;
-        ASSERT_TRUE(pending.schedule(worker, pending_deadline, [](ruvia::worker_timer_status) noexcept {}));
-        auto timer = std::make_unique<ruvia::worker_timer_registration>();
-        const auto retire = [&timer] {
-            timer.reset();
-        };
-        // Heap capacity is already available. The earlier deadline forces
-        // native wait initiation before the registration can be returned.
-        before_allocation = retire;
-        const bool scheduled = timer->schedule(worker, (std::chrono::steady_clock::time_point::min)(), [](ruvia::worker_timer_status) noexcept {
-            ADD_FAILURE() << "retired timer fired";
-        });
-        before_allocation = nullptr;
-        EXPECT_FALSE(timer);
-        EXPECT_FALSE(scheduled);
-        EXPECT_TRUE(pending.registered());
-    });
-}
-
-TEST(Ruvia, timer_growth_does_not_publish_a_retired_registration) {
-    using namespace ruvia::test::scoped_spawn_allocation_tests;
-    ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {
-        ruvia::worker_timer_registration pending;
-        ASSERT_TRUE(pending.schedule(worker, pending_deadline, [](ruvia::worker_timer_status) noexcept {}));
-        auto timer = std::make_unique<ruvia::worker_timer_registration>();
-        const auto retire = [&timer] {
-            timer.reset();
-        };
-        before_allocation = retire;
-        const bool scheduled = timer->schedule(worker, pending_deadline, [](ruvia::worker_timer_status) noexcept {
-            ADD_FAILURE() << "retired timer received a completion";
-        });
-        before_allocation = nullptr;
-        EXPECT_FALSE(scheduled);
-        EXPECT_TRUE(pending.registered());
-    }, 1);
-}
-
-TEST(Ruvia, timer_growth_honors_cancellation_before_publication) {
-    using namespace ruvia::test::scoped_spawn_allocation_tests;
-    ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {
-        for (const bool notify : {false, true}) {
-            ruvia::worker_timer_registration pending, timer;
-            ASSERT_TRUE(pending.schedule(worker, pending_deadline, [](ruvia::worker_timer_status) noexcept {}));
-            const auto cancel = [&timer, notify] {
-                if (notify) {
-                    timer.cancel_and_notify();
-                } else {
-                    timer.cancel();
+    for (const bool native_rearm : {false, true}) {
+        ruvia::test::post_on_io_loop([native_rearm](const ruvia::worker_ref& worker) {
+            enum class withdrawal { destroy,
+                cancel,
+                notify };
+            for (const auto action : {withdrawal::destroy, withdrawal::cancel, withdrawal::notify}) {
+                ruvia::worker_timer_registration pending;
+                ASSERT_TRUE(pending.schedule(worker, pending_deadline, [](ruvia::worker_timer_status) noexcept {}));
+                auto timer = std::make_unique<ruvia::worker_timer_registration>();
+                const auto cancel = [&timer, action] {
+                    switch (action) {
+                        case withdrawal::destroy:
+                            timer.reset();
+                            break;
+                        case withdrawal::cancel:
+                            timer->cancel();
+                            break;
+                        case withdrawal::notify:
+                            timer->cancel_and_notify();
+                            break;
+                    }
+                };
+                // With a spare heap entry only the earlier native wait allocates.
+                const auto deadline = native_rearm ? (std::chrono::steady_clock::time_point::min)() : pending_deadline;
+                before_allocation = cancel;
+                const bool scheduled = timer->schedule(worker, deadline, [](ruvia::worker_timer_status) noexcept {
+                    ADD_FAILURE() << "unpublished timer received a completion";
+                });
+                before_allocation = nullptr;
+                EXPECT_FALSE(scheduled);
+                EXPECT_TRUE(pending.registered());
+                ASSERT_EQ(timer == nullptr, action == withdrawal::destroy);
+                if (timer) {
+                    ASSERT_FALSE(timer->registered());
+                    EXPECT_TRUE(timer->schedule(worker, pending_deadline, [](ruvia::worker_timer_status) noexcept {}));
                 }
-            };
-            before_allocation = cancel;
-            const bool scheduled = timer.schedule(worker, pending_deadline, [](ruvia::worker_timer_status) noexcept {
-                ADD_FAILURE() << "unpublished timer received a completion";
-            });
-            before_allocation = nullptr;
-            EXPECT_FALSE(scheduled);
-            ASSERT_FALSE(timer.registered());
-            EXPECT_TRUE(pending.registered());
-            EXPECT_TRUE(timer.schedule(worker, pending_deadline, [](ruvia::worker_timer_status) noexcept {}));
-        }
-    }, 1);
+            }
+        }, native_rearm ? 2 : 1);
+    }
 }
 
 TEST(Ruvia, timer_growth_allows_reentrant_peer_cancellation) {
