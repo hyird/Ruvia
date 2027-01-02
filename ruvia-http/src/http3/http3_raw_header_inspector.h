@@ -228,6 +228,13 @@ private:
         trailers,
     };
 
+    // Frame ordering can advance even while QPACK is blocked on an earlier section.
+    enum class wire_phase : std::uint8_t {
+        heads,
+        content,
+        trailers,
+    };
+
     struct bidi_stream_state final {
         bidi_stream_state(std::int64_t id, std::uint64_t field_limit) noexcept :
             id_(id),
@@ -245,6 +252,7 @@ private:
         std::size_t accepted_sections_{0};
         rcbuf_owner connect_length_;
         section_phase phase_{section_phase::head};
+        wire_phase wire_phase_{wire_phase::heads};
         bool rejected_{false};
         bool final_response_has_length_{false};
         bool blocked_{false};

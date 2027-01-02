@@ -236,6 +236,9 @@ bool http3_raw_header_inspector::decode_qpack_span(bidi_stream_state& stream, st
             // never hit NGHTTP3_ERR_QPACK_FATAL on dbuf overflow.
             discard_decoder_stream();
             stream.phase_ = stream.phase_ == section_phase::head_1xx ? section_phase::head : section_phase::trailers;
+            if (stream.phase_ == section_phase::trailers && stream.wire_phase_ == wire_phase::heads) {
+                stream.wire_phase_ = wire_phase::content;
+            }
             return false;
         }
         if (nread == 0) {
@@ -327,6 +330,11 @@ void http3_raw_header_inspector::drain_blocked_streams() {
                 break;
             }
             offset = end;
+            if (stream->phase_ == section_phase::trailers) {
+                // The next queued section is now known to be trailers, even
+                // if its own Required Insert Count blocks decoding again.
+                stream->wire_phase_ = wire_phase::trailers;
+            }
         }
     }
     blocked_streams_.resize(write_index);
@@ -643,12 +651,20 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
         if (stream->read_aborted_) {
             return;
         }
-        if (forbidden_on_request_stream(type, role_)) {
+        const bool headers = type == static_cast<std::uint64_t>(http3_frame_type::headers);
+        const bool data = type == static_cast<std::uint64_t>(http3_frame_type::data);
+        if (forbidden_on_request_stream(type, role_) || ((headers || data) && stream->wire_phase_ == wire_phase::trailers)) {
             record_protocol_error(NGHTTP3_ERR_H3_FRAME_UNEXPECTED);
-        } else if (type == static_cast<std::uint64_t>(http3_frame_type::headers) && length < 2) {
+        } else if (headers && length < 2) {
             // Every section needs both Required Insert Count and Delta Base
             // (RFC 9204 §4.5.1), even behind a blocked section.
             record_protocol_error(NGHTTP3_ERR_QPACK_DECOMPRESSION_FAILED);
+        } else if (headers && stream->wire_phase_ == wire_phase::content) {
+            stream->wire_phase_ = wire_phase::trailers;
+        } else if (data || (headers && role_ == http_connection_role::server)) {
+            // RFC 9114 §4.1: requests have no interim heads. For responses,
+            // DATA also rules out further interim or final heads.
+            stream->wire_phase_ = wire_phase::content;
         } else if (type == static_cast<std::uint64_t>(http3_frame_type::push_promise)) {
             if (length == 0) {
                 record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);

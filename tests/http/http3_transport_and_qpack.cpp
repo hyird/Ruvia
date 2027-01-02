@@ -693,6 +693,37 @@ TEST(Ruvia, http3_forbidden_request_stream_frames_do_not_wait_for_qpack) {
     }
 }
 
+TEST(Ruvia, http3_data_and_headers_after_trailers_do_not_wait_for_qpack) {
+    for (const bool client : {false, true}) {
+        for (const bool data : {false, true}) {
+            http3_peers peers;
+            ASSERT_TRUE(peers.exchange_settings());
+            http3_event_log log;
+            auto& receiver = client ? peers.client_ : peers.server_;
+            std::string wire;
+            if (client) {
+                http3_event_log request;
+                ASSERT_TRUE(peers.send_request(0, get_request_head, true, request));
+                wire = wire_headers({{":status", "103"}}) + wire_headers({{":status", "200"}});
+                // The trailer section itself waits for the first insertion.
+                append_http3_wire_frame(wire, 1, std::string_view("\x02\0\x80", 3));
+            } else {
+                // Even with a blocked initial request, the second HEADERS
+                // can only be trailers.
+                append_http3_wire_frame(wire, 1, std::string_view("\x02\0\x80", 3));
+                wire += wire_headers({});
+            }
+            append_http3_wire_frame(wire, 0x21, "padding");
+            ASSERT_EQ(receive_http3_wire(receiver, 0, wire, false, peers.timestamp_, log).status_, ruvia::http3_transport_status::accepted);
+            ASSERT_TRUE(receiver.header_block_in_progress());
+            const auto invalid = data ? wire_data("") : wire_headers({});
+            const auto result = receive_http3_wire(receiver, 0, invalid, false, peers.timestamp_, log);
+            EXPECT_EQ(result.error_code_, ruvia::http3_error_code::frame_unexpected);
+            EXPECT_FALSE(log.ended(0));
+        }
+    }
+}
+
 TEST(Ruvia, http3_headers_require_a_qpack_prefix_even_for_empty_trailers) {
     for (const bool blocked : {false, true}) {
         for (const auto prefix : {std::string_view{}, std::string_view("\0", 1)}) {
