@@ -273,8 +273,18 @@ redis_pool::exclusive_lease::~exclusive_lease() {
     }
 }
 
+redis_pool::exclusive_lease redis_pool::accept_grant(pool_lease grant, const operation_deadline& deadline, const stop_token& stop) {
+    // A free slot bypasses the wait deadline. A queued grant can also outlive
+    // its caller's budget. Reject both before arming a connection-level abort.
+    slots_.require_active(stop.stop_requested());
+    if (deadline.expired()) {
+        throw redis_error(backend_error_code::timeout, "redis operation timed out");
+    }
+    return exclusive_lease(*this, std::move(grant), stop);
+}
+
 task<void> redis_pool::execute_exclusive_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, std::optional<timeout_duration> reply_timeout, stop_token stop_token_value) {
-    exclusive_lease lease(*this, co_await admission_.acquire(operation_timeout_value, config_.acquire_timeout_, stop_token_value), stop_token_value);
+    auto lease = accept_grant(co_await admission_.acquire(operation_timeout_value, config_.acquire_timeout_, stop_token_value), operation_timeout_value, stop_token_value);
     const auto slot = lease.grant_.slot();
     auto& connection = lease.connection_;
     std::exception_ptr sink_failure;
@@ -685,7 +695,7 @@ task<std::vector<redis_value>> redis_pool::execute_pipeline(redis_batch_wire com
     }
 
     scoped_request_io_timer timer(io_metrics, "redis");
-    exclusive_lease lease(*this, co_await admission_.acquire(operation_timeout_value, config_.acquire_timeout_, options.stop_token_), options.stop_token_);
+    auto lease = accept_grant(co_await admission_.acquire(operation_timeout_value, config_.acquire_timeout_, options.stop_token_), operation_timeout_value, options.stop_token_);
     const auto slot = lease.grant_.slot();
     auto& connection = lease.connection_;
     transaction_reply reply{};

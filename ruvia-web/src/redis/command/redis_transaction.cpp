@@ -281,7 +281,7 @@ task<bool> redis_pool::execute_watched_transaction(
 
         watched_tx_outcome outcome = watched_tx_outcome::pending;
         {
-            exclusive_lease lease(*this, co_await admission_.acquire(operation_timeout_value, config_.acquire_timeout_, options.stop_token_), options.stop_token_);
+            auto lease = accept_grant(co_await admission_.acquire(operation_timeout_value, config_.acquire_timeout_, options.stop_token_), operation_timeout_value, options.stop_token_);
             const auto slot = lease.grant_.slot();
             auto& connection = lease.connection_;
 

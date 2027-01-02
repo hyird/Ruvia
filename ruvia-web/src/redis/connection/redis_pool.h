@@ -122,6 +122,8 @@ private:
         slot_pool::cancellation_guard cancellation_;
     };
 
+    [[nodiscard]] exclusive_lease accept_grant(pool_lease grant, const operation_deadline& deadline, const stop_token& stop);
+
     struct shared_slot_group;
     struct shared_member;
     using admission_type = pipeline_admission<shared_member, shared_event, pipeline_depth>;
