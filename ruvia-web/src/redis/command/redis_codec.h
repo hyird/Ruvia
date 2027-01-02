@@ -100,6 +100,11 @@ public:
     // Drain recoverable decoder errors; allocation failures reject the reader.
     [[nodiscard]] std::exception_ptr take_direct_failure() noexcept;
     void clear() noexcept;
+    // redis_value normalizes all nil encodings, but only an aggregate null
+    // (RESP2) or a protocol null (RESP3) can signal a WATCH conflict.
+    [[nodiscard]] bool is_null_array(bool resp3) const noexcept {
+        return root_nil_type_ == (resp3 ? REDIS_REPLY_NIL : REDIS_REPLY_ARRAY);
+    }
     // Takes ownership of a complete reply returned by redisReaderGetReply.
     [[nodiscard]] static redis_value take(void* reply) noexcept;
 
@@ -138,6 +143,7 @@ private:
     redisReader* reader_{nullptr};
     redis_direct_sink* direct_sink_{nullptr};
     bool direct_discarding_{false};
+    int root_nil_type_{0};
     std::exception_ptr direct_failure_;
     std::optional<std::size_t> max_reply_bytes_;
     std::size_t maximum_elements_;

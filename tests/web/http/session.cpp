@@ -33,11 +33,15 @@ concept session_allows_lvalue_set_raw_owned = requires(t& s, std::string p) { s.
 template <typename t>
 concept session_allows_lvalue_set_entry_owned = requires(t& s, std::string v) { s.set("k", std::move(v)); };
 template <typename p>
+concept session_allows_rvalue_attributes = requires(p policy) { std::move(policy).cookie_attributes(ruvia::http_scheme::https); } ||
+    requires(p policy) { std::move(policy).deletion_cookie_attributes(ruvia::http_scheme::https); };
+template <typename p>
 concept run_session_accepts_store_policy = requires(p&& pol, ruvia::session_store& st, ruvia::context& c, ruvia::next& n) { ruvia::run_session(std::forward<p>(pol), st, c, n); };
 template <typename p>
 concept run_session_accepts_resolver_policy = requires(p&& pol, ruvia::session_store_resolver res, ruvia::context& c, ruvia::next& n) { ruvia::run_session(std::forward<p>(pol), std::move(res), c, n); };
 
 static_assert(!session_allows_rvalue_payload<ruvia::request_session> && session_allows_lvalue_set_raw_owned<ruvia::request_session> && session_allows_lvalue_set_entry_owned<ruvia::request_session>);
+static_assert(!session_allows_rvalue_attributes<ruvia::session_cookie_policy>);
 static_assert(run_session_accepts_store_policy<const ruvia::session_cookie_policy&> && run_session_accepts_store_policy<ruvia::session_cookie_policy> && std::is_copy_constructible_v<ruvia::session_middleware> && std::is_nothrow_move_constructible_v<ruvia::session_middleware>);
 static_assert(run_session_accepts_resolver_policy<const ruvia::session_cookie_policy&> && run_session_accepts_resolver_policy<ruvia::session_cookie_policy>);
 
@@ -237,6 +241,22 @@ TEST(Ruvia, csrf_rejects_repeated_token_cookie_or_header) {
     EXPECT_EQ(dispatch(csrf, ruvia::test_request::post("/").cookie("XSRF-TOKEN", *tok).cookie("XSRF-TOKEN", *tok).set_header("X-XSRF-TOKEN", *tok)).status(), ruvia::http_status::forbidden);
     EXPECT_EQ(dispatch(csrf, ruvia::test_request::post("/").append_header("Cookie", "XSRF-TOKEN=" + *tok).cookie("XSRF-TOKEN", *tok).set_header("X-XSRF-TOKEN", *tok)).status(), ruvia::http_status::forbidden);
     EXPECT_EQ(dispatch(csrf, ruvia::test_request::post("/").cookie("XSRF-TOKEN", *tok).append_header("X-XSRF-TOKEN", *tok).append_header("X-XSRF-TOKEN", *tok)).status(), ruvia::http_status::forbidden);
+}
+
+TEST(Ruvia, session_cookie_policy_move_transfers_the_attribute_snapshot) {
+    ruvia::session_cookie_policy source({.cookie_name_ = "app", .path_ = "/account", .domain_ = "example.com"});
+    const auto policy = std::move(source);
+    const auto attrs = policy.cookie_attributes(ruvia::http_scheme::https);
+    EXPECT_EQ(attrs.path_.view(), "/account");
+    EXPECT_EQ(attrs.domain_.view(), "example.com");
+    EXPECT_EQ(policy.cookie_name(), "app");
+    EXPECT_TRUE(source.cookie_name().empty());
+    EXPECT_EQ(source.ttl(), std::chrono::seconds::zero());
+    const std::string id(48, 'a');
+    EXPECT_THROW((void)source.verify_cookie_id(id), std::invalid_argument);
+    EXPECT_THROW((void)source.format_cookie_value(id), std::invalid_argument);
+    EXPECT_THROW((void)source.cookie_attributes(ruvia::http_scheme::http), std::invalid_argument);
+    EXPECT_THROW((void)source.deletion_cookie_attributes(ruvia::http_scheme::http), std::invalid_argument);
 }
 
 TEST(Ruvia, run_session_rejects_empty_policy_before_returning_a_cold_task) {

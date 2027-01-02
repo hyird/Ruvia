@@ -905,7 +905,7 @@ task<void> response_stream_sink::send_response(http_response& response, http_buf
     arm_peer_monitor();
     state_.mark_committed(plan_http_response_stream_commit(head_plan.framing().kind(), stream_plan_value.request_method(), response.status(), http_response_trailer_intent::none));
     try {
-        const connection_scanner::entry::phase_scope write_phase(scanner_entry_, connection_scanner::phase::writing);
+        const connection_scanner::entry::write_scope write_phase(scanner_entry_);
         if (file) {
             const auto written = co_await file->finish(stream_, head_, head_plan, start, scanner_entry_);
             if (const auto* failure = file->failure()) {
@@ -962,7 +962,7 @@ task<void> response_stream_sink::commit_head(http_response_trailer_intent traile
     }
     std::error_code ec;
     {
-        const connection_scanner::entry::phase_scope write_phase(scanner_entry_, connection_scanner::phase::writing);
+        const connection_scanner::entry::write_scope write_phase(scanner_entry_);
         const auto write_result = co_await write_to_stream(std::array<asio::const_buffer, 1>{asio::buffer(head_.view())});
         ec = write_result.error_;
     }
@@ -987,7 +987,7 @@ task<void> response_stream_sink::write(std::string_view chunk, const shared_byte
         return write_encoded(chunk, shared == nullptr);
     }
     const auto begin_write = [this] {
-        return connection_scanner::entry::phase_scope(scanner_entry_, connection_scanner::phase::writing);
+        return connection_scanner::entry::write_scope(scanner_entry_);
     };
     return compression_.write(chunk, state_, begin_write, [this](std::string_view encoded) {
         return write_encoded(encoded);
@@ -1006,7 +1006,7 @@ task<std::size_t> response_stream_sink::write_file_some([[maybe_unused]] int fd,
         state_.mark_aborted();
         throw std::length_error("HTTP/1 response exceeds Content-Length");
     }
-    const connection_scanner::entry::phase_scope write_phase(scanner_entry_, connection_scanner::phase::writing);
+    const connection_scanner::entry::write_scope write_phase(scanner_entry_);
     const auto stop = request_stop_.token();
     SSL* const ktls_ssl = stream_.ktls_send() ? stream_.tls().native_handle() : nullptr;
     native_file_writer sender{socket, worker_, stop, scanner_entry_, state_.tracker(), ktls_ssl};
@@ -1029,7 +1029,7 @@ task<std::size_t> response_stream_sink::wait_writable() {
     if (remaining == 0) {
         co_return std::size_t{0};
     }
-    const connection_scanner::entry::phase_scope write_phase(scanner_entry_, connection_scanner::phase::writing);
+    const connection_scanner::entry::write_scope write_phase(scanner_entry_);
     const auto waiting = state_.tracker().backpressure();
     const auto completion = co_await wait_for_http1_output(stream_.raw_socket());
     if (completion.code()) {
@@ -1044,7 +1044,7 @@ task<void> response_stream_sink::writev(std::span<const outbound_bytes> chunks) 
     ensure_peer_writable();
     state_.validate_batch(chunks);
     // All gather windows and encoder slices share the batch's start time.
-    const connection_scanner::entry::phase_scope write_phase(scanner_entry_, connection_scanner::phase::writing);
+    const connection_scanner::entry::write_scope write_phase(scanner_entry_);
     if (compression_.active()) {
         for (const auto& chunk : chunks) {
             if (!chunk.empty()) {
@@ -1105,7 +1105,7 @@ task<void> response_stream_sink::write_frame(std::array<asio::const_buffer, buff
             }
         }
     }
-    const connection_scanner::entry::phase_scope write_phase(scanner_entry_, connection_scanner::phase::writing);
+    const connection_scanner::entry::write_scope write_phase(scanner_entry_);
     const auto result = co_await write_to_stream(buffers, prefix, size);
     if (result.error_) {
         fail_write(result.error_, "failed to write HTTP response stream body");
@@ -1140,7 +1140,7 @@ task<void> response_stream_sink::end(http_field_snapshot trailers) {
             co_return;
         }
     }
-    const connection_scanner::entry::phase_scope write_phase(scanner_entry_, connection_scanner::phase::writing);
+    const connection_scanner::entry::write_scope write_phase(scanner_entry_);
     if (compression_.active()) {
         co_await finish_streaming_response_compression(compression_, state_, [this](std::string_view encoded) {
             return write_encoded(encoded);

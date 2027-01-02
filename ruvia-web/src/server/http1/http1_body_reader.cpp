@@ -303,9 +303,7 @@ task<std::optional<std::span<const std::byte>>> stream_body_reader::read(operati
         }
         co_return ::ruvia::as_bytes(chunk);
     } catch (...) {
-        if (interrupt.interrupted()) {
-            scanner_entry_.set_phase(connection_scanner::phase::idle);
-        } else {
+        if (!interrupt.interrupted()) {
             state_ = state_type::failed;
         }
         throw;
@@ -426,9 +424,7 @@ task<std::string_view> stream_body_reader::read_all(std::string& body, inbound_b
         mark_finished();
         co_return std::string_view(body);
     } catch (...) {
-        if (interrupt.interrupted()) {
-            scanner_entry_.set_phase(connection_scanner::phase::idle);
-        } else {
+        if (!interrupt.interrupted()) {
             state_ = state_type::failed;
         }
         throw;

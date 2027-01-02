@@ -23,6 +23,7 @@
 #include "ruvia/websocket_frame.h"
 #include "websocket/websocket_close.h"
 #include "websocket/websocket_deflate.h"
+#include "websocket/websocket_utf8.h"
 
 namespace ruvia::detail {
 namespace {
@@ -43,62 +44,6 @@ enum class websocket_payload_storage : std::uint8_t {
     }
     return websocket_termination::protocol_error;
 }
-
-class websocket_utf8_fragments final {
-public:
-    [[nodiscard]] bool append(std::string_view fragment) noexcept {
-        std::size_t index = 0;
-        if (pending_size_ != 0) {
-            const auto length = pending_size_ + missing_bytes();
-            while (pending_size_ < length && index < fragment.size()) {
-                pending_[pending_size_++] = fragment[index++];
-            }
-            const auto sequence = scan_utf8_sequence(std::string_view(pending_.data(), pending_size_), 0);
-            if (pending_size_ < length) {
-                return sequence.length_ == pending_size_;
-            }
-            if (!sequence.well_formed_) {
-                return false;
-            }
-            pending_size_ = 0;
-        }
-        while (index < fragment.size()) {
-            index = advance_ascii_utf8(fragment, index, fragment.size());
-            if (index == fragment.size()) {
-                break;
-            }
-            const auto lead = static_cast<unsigned char>(fragment[index]);
-            if (lead < 0x80) {
-                ++index;
-                continue;
-            }
-            const auto sequence = scan_utf8_sequence(fragment, index);
-            if (sequence.well_formed_) {
-                index += sequence.length_;
-                continue;
-            }
-            if (index + sequence.length_ != fragment.size() || lead < 0xC2 || lead > 0xF4) {
-                return false;
-            }
-            for (; index < fragment.size(); ++index) {
-                pending_[pending_size_++] = fragment[index];
-            }
-        }
-        return true;
-    }
-
-    [[nodiscard]] std::size_t missing_bytes() const noexcept {
-        if (pending_size_ == 0) {
-            return 0;
-        }
-        const auto lead = static_cast<unsigned char>(pending_[0]);
-        return (lead >= 0xF0 ? 4U : (lead >= 0xE0 ? 3U : 2U)) - pending_size_;
-    }
-
-private:
-    std::array<char, 4> pending_{};
-    std::uint8_t pending_size_{0};
-};
 
 struct websocket_fragments final {
     websocket_opcode opcode_;

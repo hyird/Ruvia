@@ -1309,95 +1309,35 @@ void json_indexing_wire_sink::end_array() {
     (void)publish_array(block_->doc_, node, state.children_, nullptr);
 }
 
-void json_indexing_wire_sink::append_compiled_member_key(std::string_view encoded_member_key, std::string_view unescaped_name) {
-    auto& doc = block_->doc_;
-    auto& state = *block_->builder_;
-    const bool leading_comma = !encoded_member_key.empty() && encoded_member_key.front() == ',';
-    const std::size_t quote_delta = leading_comma ? 2U : 1U;
-    const std::size_t punctuation_width = leading_comma ? 4U : 3U;
-    const std::size_t key_raw_offset = wire_.size() + quote_delta;
-    const std::size_t encoded_key_len = encoded_member_key.size() - punctuation_width;
-    wire_.append(encoded_member_key);
-    const bool escaped = encoded_key_len != unescaped_name.size();
+namespace {
+
+void record_member_key(json_document_build_block& block, std::size_t offset, std::size_t encoded_length, std::string_view name) {
+    auto& decoded = block.doc_.decoded_keys_;
+    const bool escaped = encoded_length != name.size();
+    block.builder_->pending_member_ = {
+        .key_offset_ = require_u32_index(escaped ? decoded.size() : offset),
+        .key_length_ = require_u32_index(name.size()),
+        .key_escaped_ = escaped,
+        .active_ = true,
+    };
     if (escaped) {
-        const std::uint32_t decoded_offset = require_u32_index(doc.decoded_keys_.size());
-        const std::uint32_t decoded_len = require_u32_index(unescaped_name.size());
-        doc.decoded_keys_.append(unescaped_name);
-        state.pending_member_ = {.key_offset_ = decoded_offset, .key_length_ = decoded_len, .key_escaped_ = true, .active_ = true};
-    } else {
-        state.pending_member_ = {
-            .key_offset_ = require_u32_index(key_raw_offset),
-            .key_length_ = require_u32_index(unescaped_name.size()),
-            .key_escaped_ = false,
-            .active_ = true,
-        };
+        decoded.append(name);
     }
 }
 
+}  // namespace
+
+void json_indexing_wire_sink::append_compiled_member_key(std::string_view encoded_member_key, std::string_view unescaped_name) {
+    const bool comma = encoded_member_key.starts_with(',');
+    const auto offset = wire_.size() + (comma ? 2U : 1U);
+    wire_.append(encoded_member_key);
+    record_member_key(*block_, offset, wire_.size() - offset - 2, unescaped_name);
+}
+
 void json_indexing_wire_sink::append_dynamic_member_key(bool comma, std::string_view name) {
-    auto& doc = block_->doc_;
-    auto& state = *block_->builder_;
-    if (comma) {
-        wire_.push_back(',');
-    }
-    wire_.push_back('"');
-    const std::size_t key_raw_offset = wire_.size();
-    std::size_t chunk_begin = 0;
-    bool saw_escape = false;
-    bool saw_malformed = false;
-    const auto append_unchanged = [&](std::size_t i) {
-        if (i > chunk_begin) {
-            wire_.append(name.data() + chunk_begin, i - chunk_begin);
-        }
-    };
-    (void)visit_json_string_escapes(name, [&](std::size_t i, unsigned char byte) {
-        saw_escape = true;
-        append_unchanged(i);
-        append_json_escape(wire_, byte);
-        chunk_begin = i + 1;
-    }, [&](std::size_t i, std::size_t width) {
-        saw_malformed = true;
-        append_unchanged(i);
-        wire_.append(std::string_view("\xEF\xBF\xBD"));
-        chunk_begin = i + width;
-        return true;
-    });
-    append_unchanged(name.size());
-    const std::size_t wire_key_len = wire_.size() - key_raw_offset;
-    wire_.append(std::string_view("\":"));
-    if (!saw_escape) {
-        state.pending_member_ = {
-            .key_offset_ = require_u32_index(key_raw_offset),
-            .key_length_ = require_u32_index(wire_key_len),
-            .key_escaped_ = false,
-            .active_ = true,
-        };
-        return;
-    }
-    const std::uint32_t decoded_offset = require_u32_index(doc.decoded_keys_.size());
-    if (!saw_malformed) {
-        doc.decoded_keys_.append(name);
-    } else {
-        std::size_t dec_begin = 0;
-        (void)visit_json_string_escapes(name, [](std::size_t, unsigned char) noexcept {}, [&](std::size_t i, std::size_t width) {
-            if (i > dec_begin) {
-                doc.decoded_keys_.append(name.data() + dec_begin, i - dec_begin);
-            }
-            doc.decoded_keys_.append(std::string_view("\xEF\xBF\xBD"));
-            dec_begin = i + width;
-            return true;
-        });
-        if (name.size() > dec_begin) {
-            doc.decoded_keys_.append(name.data() + dec_begin, name.size() - dec_begin);
-        }
-    }
-    const std::uint32_t decoded_len = require_u32_index(doc.decoded_keys_.size() - decoded_offset);
-    state.pending_member_ = {
-        .key_offset_ = decoded_offset,
-        .key_length_ = decoded_len,
-        .key_escaped_ = true,
-        .active_ = true,
-    };
+    const auto offset = wire_.size() + (comma ? 2U : 1U);
+    append_json_map_key(wire_, comma, name);
+    record_member_key(*block_, offset, wire_.size() - offset - 2, name);
 }
 
 void json_indexing_wire_sink::append_null() {

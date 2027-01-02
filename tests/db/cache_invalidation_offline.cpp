@@ -1409,7 +1409,9 @@ TEST(Ruvia, db_query_result_cache_sql_lexer_invalidates_affected_tables) {
 #endif
 #ifdef RUVIA_ENABLE_MARIADB
     {
-        const std::array<std::string_view, 11> maria_writes{
+        const std::array<std::string_view, 13> maria_writes{
+            "SET STATEMENT max_statement_time=1 FOR UPDATE records SET v = 'wrapped'",
+            "SET STATEMENT optimizer_switch='mrr=on' /* FOR */ FOR DELETE FROM records",
             "# leading comment\nUPDATE records SET v = 'm1'",
             "/*!100000 UPDATE records SET v = 'm2' */",
             "/*M!100000 UPDATE records SET v = 'm3' */",

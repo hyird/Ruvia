@@ -124,8 +124,10 @@ task<void> http1_client_exchange::write(std::span<const asio::const_buffer> part
     if (!written.ok()) {
         throw_http_client_transport_error(written, "upstream closed while receiving the HTTP request");
     }
-    // The origin can wait for the terminating chunk and trailers before
-    // answering. Count that write just like an immediate body or data chunk.
+    note_send_progress();
+}
+
+void http1_client_exchange::note_send_progress() {
     if (shared_inactivity_armed_) {
         deadlines_.on_send_progress(response_->informational_active());
         restart_inactivity();
@@ -342,7 +344,16 @@ task<http1_parsed_client_response_head> http1_client_exchange::receive_response_
                 inactivity_timer_.cancel();
             }
             auto delivery = acquire_lane(state_value.flags_.informational_active_, "HTTP informational callback is already active");
-            co_await state_value.dispatch_informational(deadlines_.active_deadline());
+            try {
+                co_await state_value.dispatch_informational(deadlines_.active_deadline());
+            } catch (const client_failure_exception& error) {
+                // Closing the connection also stops the callback. Keep the
+                // transport cause instead of reporting a caller cancellation.
+                if (error.code() == std::errc::operation_canceled) {
+                    connection_.throw_if_aborted();
+                }
+                throw;
+            }
             if (shared_inactivity_armed_) {
                 deadlines_.on_read_progress(false);
                 restart_inactivity();
@@ -773,6 +784,9 @@ task<void> http1_client_exchange::write_upload(http_client_response_state& state
             if (const auto bytes = *ending; !bytes.empty()) {
                 co_await write(single_part(bytes));
                 connection_.write_buffer_.clear_retaining_small();
+            } else {
+                // A fixed-length upload completes without a final wire chunk.
+                note_send_progress();
             }
             // abandon() can win while the final chunk is in flight. Do not
             // resurrect the upload or authorize reuse on a late completion.

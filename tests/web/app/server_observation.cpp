@@ -518,6 +518,10 @@ TEST(Ruvia, access_log_record_exposes_observability_fields_and_outbound_io_metri
 
         private:
             ruvia::task<ruvia::http_response> user(ruvia::buffered_context& c) {
+                c.set_log_attribute("user", c.request().param("id").value_or(""));
+                c.set_log_attribute("detail", "initial");
+                c.set_log_attribute("detail", std::string(80, 'x'));
+                c.set_log_attribute("scope", "users");
                 co_return ruvia::response::text("user-" + std::string(c.request().param("id").value_or("")));
             }
             ruvia::task<ruvia::http_response> metrics(ruvia::buffered_context& c) {
@@ -560,10 +564,9 @@ TEST(Ruvia, access_log_record_exposes_observability_fields_and_outbound_io_metri
     const auto& sent = logs[0].progress_;
     EXPECT_TRUE(sent.state_ == ruvia::response_send_state::completed && sent.expected_body_bytes_ == 7 && sent.body_bytes_ == 7 && sent.first_body_micros_ && *sent.first_body_micros_ <= sent.prepare_micros_ + sent.send_micros_);
     EXPECT_EQ(logs[1].progress_.body_bytes_, 2U);
-    for (const auto& [k, v] : logs[0].attributes_) {
-        EXPECT_FALSE(k.empty());
-        (void)v;
-    }
+    const std::vector<std::pair<std::string, std::string>> expected_attributes{{"user", "42"}, {"detail", std::string(80, 'x')}, {"scope", "users"}};
+    EXPECT_EQ(logs[0].attributes_, expected_attributes);
+    EXPECT_TRUE(logs[1].attributes_.empty());
     EXPECT_TRUE(logs[1].io_entries_ == 2U && logs[1].search_count_ == 2U && logs[1].db_count_ == 1U && logs[1].missing_count_ == 0U);
 }
 

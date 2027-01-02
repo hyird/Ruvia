@@ -833,6 +833,8 @@ TEST(Ruvia, redis_rejected_exec_retires_the_transaction_connection) {
     constexpr scenario cases[]{
         {false, "+QUEUED\r\n", "-ERR unknown command 'EXEC'\r\n", backend_error_code::command_failed},
         {true, "+QUEUED\r\n", "-ERR unknown command 'EXEC'\r\n", backend_error_code::command_failed},
+        // A null bulk string is not a WATCH conflict and must not trigger a retry.
+        {true, "+QUEUED\r\n", "$-1\r\n", backend_error_code::protocol_error},
         // A queue rejection rules out both successful execution and a WATCH conflict.
         {false, "-ERR cannot queue command\r\n", "*1\r\n+OK\r\n", backend_error_code::protocol_error},
         {true, "-ERR cannot queue command\r\n", "*-1\r\n", backend_error_code::protocol_error},

@@ -164,6 +164,7 @@ public:
             failure->throw_error();
         }
         if (!state_.committed()) {
+            throw_if_body_failed();
             throw_multiplexed_reset(signal_);
         }
     }
@@ -910,14 +911,14 @@ template <typename adapter_type>
                 tail.send_tracker().begin();
                 observed.emplace(tail.send_tracker());
             }
-            if (!retried_file_failure && body_failure && !body_failure_handled) {
+            if (body_failure && !body_failure_handled) {
                 body_failure_handled = true;
                 response = co_await respond_http_request_body_failure(tail.effective_routes(routes), request, *body_failure, tail.effective_services(request_services), tail);
             }
             const auto first = tail.prepare(response, options, request_services.worker());
             const auto* ready = first.ready();
             const auto preparation = ready ? *ready : co_await tail.finish_prepare(first, response, options, routes, request_services);
-            if (!retried_file_failure && body_failure && !body_failure_handled) {
+            if (body_failure && !body_failure_handled) {
                 continue;
             }
             if (request_services.stop_token().stop_requested()) {
@@ -954,6 +955,9 @@ template <typename adapter_type>
                     response = co_await tail.effective_routes(routes).respond_error(request, failure->response_error(), tail.effective_services(request_services));
                     continue;
                 }
+            }
+            if (!stream.response_committed() && body_failure && !body_failure_handled) {
+                continue;
             }
             if (state && state->committed()) {
                 tail.record_access(options.access_log_, committed_response_stream_status(*state));

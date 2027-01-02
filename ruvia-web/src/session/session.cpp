@@ -750,14 +750,15 @@ session_cookie_policy::session_cookie_policy(const session_config& config) :
     state_(std::make_shared<const state>(config)) {}
 
 std::string_view session_cookie_policy::cookie_name() const& noexcept {
-    return state_->cookie_name_;
+    return state_ ? std::string_view(state_->cookie_name_) : std::string_view{};
 }
 
 std::chrono::seconds session_cookie_policy::ttl() const noexcept {
-    return state_->ttl_;
+    return state_ ? state_->ttl_ : std::chrono::seconds::zero();
 }
 
 std::optional<std::string_view> session_cookie_policy::verify_cookie_id(borrowed_text cookie_value_input) const {
+    detail::session_access::require_policy(*this);
     const std::string_view cookie_value = cookie_value_input.view();
     if (state_->secret_.empty()) {
         return is_valid_id(cookie_value) ? std::optional<std::string_view>(cookie_value) : std::nullopt;
@@ -771,6 +772,7 @@ std::optional<std::string_view> session_cookie_policy::verify_cookie_id(borrowed
 }
 
 std::string session_cookie_policy::format_cookie_value(std::string_view session_id) const {
+    detail::session_access::require_policy(*this);
     if (!is_valid_id(session_id)) {
         throw std::invalid_argument("session ID must be 48 lowercase hexadecimal characters");
     }
@@ -780,7 +782,8 @@ std::string session_cookie_policy::format_cookie_value(std::string_view session_
     return sign_cookie_value(state_->secret_, state_->cookie_name_, session_id);
 }
 
-cookie_options session_cookie_policy::cookie_attributes(http_scheme scheme) const {
+cookie_options session_cookie_policy::cookie_attributes(http_scheme scheme) const& {
+    detail::session_access::require_policy(*this);
     const bool connection_secure = is_secure_scheme(scheme);
     return cookie_options{
         .path_ = state_->path_,
@@ -792,7 +795,7 @@ cookie_options session_cookie_policy::cookie_attributes(http_scheme scheme) cons
     };
 }
 
-cookie_options session_cookie_policy::deletion_cookie_attributes(http_scheme scheme) const {
+cookie_options session_cookie_policy::deletion_cookie_attributes(http_scheme scheme) const& {
     auto attrs = cookie_attributes(scheme);
     attrs.expires_ = cookie_deletion_expires;
     return attrs;

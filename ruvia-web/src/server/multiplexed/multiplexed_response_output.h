@@ -131,12 +131,19 @@ template <typename io_type>
     auto& reads = signal.file_reads();
     auto source = reads.source(response, signal);
     if (response.has_external_body()) {
+        const bool had_body_failure = io.stream_.body_failure().has_value();
         const bool opened = co_await reads.open_file_body(source, send_body, signal);
         if (io.stream_aborted()) {
             co_return std::nullopt;
         }
         if (!opened) {
             co_return *source.failure();
+        }
+        // Request DATA can arrive while waiting for a read slot or opening
+        // the file. Leave HEADERS uncommitted so dispatch can reject the
+        // upload. A file serving the rejection itself is still allowed.
+        if (!had_body_failure && io.stream_.body_failure()) {
+            co_return std::nullopt;
         }
     }
     auto remaining = submit_multiplexed_buffered_head(io, response, state);

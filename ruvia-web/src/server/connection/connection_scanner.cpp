@@ -91,8 +91,11 @@ void connection_scanner::entry::touch() noexcept {
 }
 void connection_scanner::entry::note_write_progress() noexcept {
     if (scanner_ != nullptr) {
-        last_active_ms_ = steady_stamp_ms();
-        write_progress_ms_ = last_active_ms_;
+        write_progress_ms_ = steady_stamp_ms();
+        // A duplex response cannot keep a stalled HTTP/1 upload alive.
+        if (phase_ != phase::reading_payload) {
+            last_active_ms_ = write_progress_ms_;
+        }
     }
 }
 void connection_scanner::entry::note_transport_write() noexcept {
@@ -146,6 +149,11 @@ void connection_scanner::entry::close_transport() noexcept {
 }
 void connection_scanner::entry::set_phase(phase next_phase) noexcept {
     if (scanner_ == nullptr) {
+        return;
+    }
+    // A retried body read is not progress. Actual input calls touch();
+    // neither inactivity nor completion restarts on per-operation cancellation.
+    if (next_phase == phase::reading_payload && phase_ == next_phase) {
         return;
     }
     const bool write_started = next_phase == phase::writing && !write_pending();
@@ -203,7 +211,9 @@ connection_scanner::entry::write_scope::write_scope(entry& entry_value) noexcept
 }
 connection_scanner::entry::write_scope::~write_scope() {
     --entry_.write_scopes_;
-    entry_.touch();
+    if (entry_.phase_ != phase::reading_payload) {
+        entry_.touch();
+    }
 }
 void connection_scanner::entry::enter_long_lived() noexcept {
     set_phase(phase::long_lived);
@@ -626,7 +636,9 @@ bool connection_scanner::impl_type::is_timed_out(const entry& entry_value, std::
             return timeout_expired(options_.idle_timeout_, phase_elapsed_ms);
         case phase::idle:
         default:
-            return timeout_expired(options_.idle_timeout_, inactive_ms);
+            // The idle deadline bounds the gap between writes, not a
+            // pending write with its own stall and completion clocks.
+            return !entry_value.write_pending() && timeout_expired(options_.idle_timeout_, inactive_ms);
     }
 }
 bool connection_scanner::impl_type::write_overdue(const entry& entry_value, std::int64_t now) const noexcept {

@@ -114,6 +114,9 @@ public:
     // Consumes one already-buffered complete reply without suspending, or
     // returns std::nullopt when more socket bytes are needed.
     [[nodiscard]] std::optional<redis_value> try_read_buffered_reply();
+    [[nodiscard]] bool is_null_array() const noexcept {
+        return reply_builder_->is_null_array(config_.protocol_version_ == redis_protocol_version::resp3);
+    }
     // Reads one complete reply directly into `sink` without allocating a
     // redis_value tree. Returns true when a full reply was consumed; captures
     // per-reply sink/command errors into `sink_failure` while leaving the wire synced.

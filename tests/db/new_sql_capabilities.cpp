@@ -826,9 +826,12 @@ TEST(NewSqlCapabilities, LiveChainedTransactionCannotRecoverAtAnEarlierSavepoint
             continue;
         }
         exercised = true;
-        test::run_db_client(*config, {.queue_capacity_ = 8}, [](db_client& ready) -> task<void> {
+        test::run_db_client(*config, {.queue_capacity_ = 8}, [driver](db_client& ready) -> task<void> {
             const auto db = ready.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-            for (const auto boundary : {"COMMIT AND CHAIN", "ROLLBACK WORK AND CHAIN"}) {
+            for (const auto boundary : {"COMMIT AND CHAIN", "ROLLBACK WORK AND CHAIN", "SET STATEMENT max_statement_time=5 FOR COMMIT AND CHAIN"}) {
+                if (driver != db_driver::mariadb && std::string_view(boundary).starts_with("SET")) {
+                    continue;
+                }
                 for (const bool batch : {false, true}) {
                     for (const bool wrong_shape : {false, true}) {
                         co_await db.in_transaction([boundary, batch, wrong_shape](db_transaction& tx) -> task<void> {

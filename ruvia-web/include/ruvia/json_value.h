@@ -1004,6 +1004,14 @@ void append_json_sequence(output_type& output, const sequence_type& value, const
     }
 }
 
+// Replacing malformed bytes with U+FFFD can collapse distinct map keys.
+template <typename output_type>
+void append_json_map_key(output_type& output, bool comma, std::string_view name) {
+    if (!append_quoted_json_string<json_string_role::member_key>(output, name, comma)) {
+        throw std::invalid_argument("JSON map key must be valid UTF-8");
+    }
+}
+
 template <typename map_type, typename output_type>
 void append_json_map(output_type& output, const map_type& value) {
     if constexpr (std::same_as<output_type, json_indexing_wire_sink>) {
@@ -1019,12 +1027,8 @@ void append_json_map(output_type& output, const map_type& value) {
         output.push_back('{');
         bool first = true;
         for (const auto& entry : value) {
-            if (!first) {
-                output.push_back(',');
-            }
+            append_json_map_key(output, !first, entry.key_.view());
             first = false;
-            append_json_string(output, entry.key_.view());
-            output.push_back(':');
             append_json_value(output, entry.value_);
         }
         output.push_back('}');

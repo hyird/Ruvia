@@ -300,10 +300,11 @@ void validate_mariadb_parameters(std::span<const db_value> params) {
 mariadb_statement_classification classify_mariadb_statement(std::string_view sql) noexcept {
     mariadb_statement_classification result{};
     std::size_t pos = 0;
+    bool ambiguous = false;
     for (;;) {
         const auto trivia = skip_sql_trivia(sql, pos, db_driver::mariadb, true);
         pos = trivia.pos_;
-        if (trivia.executable_comment_) {
+        if (ambiguous || trivia.executable_comment_) {
             result.exclusive_ = true;
             result.calls_routine_ = true;
             result.previous_commit_ = db_statement_commit::possible;
@@ -320,6 +321,14 @@ mariadb_statement_classification classify_mariadb_statement(std::string_view sql
                 ++pos;
             }
             const auto word = sql.substr(start, pos - start);
+            if (sql_ascii_iequals(word, "set")) {
+                result.preparable_ = false;
+                auto tail = sql.substr(pos);
+                if (consume_mariadb_statement_options(tail, ambiguous) || ambiguous) {
+                    pos = sql.size() - tail.size();
+                    continue;
+                }
+            }
             result.exclusive_ = sql_ascii_iequals(word, "load");
             result.calls_routine_ = sql_ascii_iequals(word, "call");
             if (sql_ascii_iequals(word, "commit")) {
@@ -350,7 +359,7 @@ mariadb_statement_classification classify_mariadb_statement(std::string_view sql
                 // The body may commit and reopen a transaction before returning.
                 result.previous_commit_ = db_statement_commit::possible;
             }
-            if (result.exclusive_ || result.calls_routine_ || sql_ascii_iequals(word, "set") || sql_ascii_iequals(word, "use")) {
+            if (result.exclusive_ || result.calls_routine_ || sql_ascii_iequals(word, "use")) {
                 result.preparable_ = false;
             }
         }

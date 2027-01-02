@@ -2,7 +2,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <span>
@@ -167,28 +166,40 @@ bool http3_connection::impl::data_length_fits(std::optional<std::uint64_t> lengt
         return false;
     }
     // A DATA payload must already be queued when nghttp3 writes its length.
-    // No mix of frames can beat the best payload/header ratio across QUIC
-    // varint widths (RFC 9000 §16). At a 64-byte queue limit, for example,
-    // 63-byte frames are more efficient than full ones.
+    // Count whole headers, including the last partial frame (RFC 9000 §16).
     const auto budget = available - *length;
     const auto limit = (std::min<std::uint64_t>)(*length, local_settings_.max_stream_output_bytes_);
-    for (const auto width : {1U, 2U, 4U, 8U}) {
-        const auto payload = (std::min)(limit, (std::uint64_t{1} << (8 * width - 2)) - 1);
-        const auto header = 1 + width;
-        // Compare length / payload <= budget / header without multiplying
-        // two potentially 62-bit operands.
-        const auto frames = *length / payload;
-        if (frames < budget / header) {
+    const auto width = quic_varint_size(limit);
+    if (width == 1) {
+        return (*length - 1) / limit < budget / 2;
+    }
+    const auto capacity = [](std::size_t bytes) {
+        return (std::uint64_t{1} << (8 * bytes - 2)) - 1;
+    };
+    const auto header = 1 + width;
+    const auto smaller = 1 + width / 2;
+    // Only the widest class is capped by the queue. Trading `smaller`
+    // wide frames for `header` of the next class costs exactly the same
+    // framing bytes. For each residue, only the more efficient end wins.
+    const bool prefer_wide = limit > capacity(width / 2) * header / smaller;
+    const auto max_wide = budget / header;
+    for (std::size_t i = 0; i < smaller && i <= max_wide; ++i) {
+        const auto wide = prefer_wide ? max_wide - i : i;
+        if (wide > (*length - 1) / limit) {
             return true;
         }
-        if (frames == budget / header) {
-            const auto spare = budget % header;
-            if (*length % payload <= payload / header * spare + (payload % header) * spare / header) {
+        auto remaining = *length - wide * limit;
+        auto spare = budget - wide * header;
+        // Uncapped classes are greedy: one wider frame carries more than
+        // any smaller frames that fit in its header cost (5, 3 or 2 bytes).
+        for (auto bytes = width / 2; bytes != 0; bytes /= 2) {
+            const auto frames = spare / (1 + bytes);
+            const auto payload = capacity(bytes);
+            if (frames > (remaining - 1) / payload) {
                 return true;
             }
-        }
-        if (payload == limit) {
-            break;
+            remaining -= frames * payload;
+            spare %= 1 + bytes;
         }
     }
     return false;

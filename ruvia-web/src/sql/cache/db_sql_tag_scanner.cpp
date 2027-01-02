@@ -420,6 +420,11 @@ void extract_sql_write_tags(std::string_view cursor, std::vector<std::string>& o
             }
         } else if (token.kind_ == sql_token::kind_type::word) {
             const bool stmt_start = std::exchange(at_statement_start, false);
+            if (stmt_start && dialect == db_driver::mariadb && token.is_word("SET") && consume_mariadb_statement_options(cursor, out_wildcard)) {
+                at_statement_start = true;
+                prev_token = {};
+                continue;
+            }
             const bool after_dml_modifier = prev_token.kind_ == sql_token::kind_type::word &&
                 (sql_ascii_iequals(prev_token.text_, "FOR") || sql_ascii_iequals(prev_token.text_, "KEY") ||
                     sql_ascii_iequals(prev_token.text_, "DO") || sql_ascii_iequals(prev_token.text_, "ON") ||

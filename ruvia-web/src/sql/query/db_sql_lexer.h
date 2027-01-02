@@ -374,22 +374,55 @@ struct sql_token final {
     return sql.substr(start, pos - start);
 }
 
-// Identifies statements likely to alter server catalog / prepared statement
-// result shapes so cached prepared statements re-verify metadata via Describe.
-[[nodiscard]] constexpr bool is_ddl_sql(std::string_view sql, db_driver dialect) noexcept {
-    const auto trivia = skip_sql_trivia(sql, 0, dialect, true);
-    if (trivia.executable_comment_) {
-        return true;
-    }
-    if (trivia.pos_ >= sql.size() || !is_sql_ident_start(sql[trivia.pos_])) {
+// After MariaDB SET, skip STATEMENT var=value [, ...] FOR. The enclosed
+// statement determines table dependencies, transaction boundaries and DDL.
+[[nodiscard]] inline bool consume_mariadb_statement_options(std::string_view& tail, bool& ambiguous) noexcept {
+    auto probe = tail;
+    if (!next_sql_token(probe, db_driver::mariadb, &ambiguous).is_word("STATEMENT")) {
         return false;
     }
-    std::size_t pos = trivia.pos_;
-    while (pos < sql.size() && is_sql_ident_char(sql[pos])) {
-        ++pos;
+    // An option expression can itself contain FOR, e.g. SUBSTRING(... FOR ...).
+    std::size_t depth = 0;
+    for (;;) {
+        const auto token = next_sql_token(probe, db_driver::mariadb, &ambiguous);
+        if (token.ends_statement() || (depth == 0 && token.is_punct(")"))) {
+            ambiguous = true;
+            return false;
+        }
+        if (token.is_punct("(")) {
+            ++depth;
+        } else if (token.is_punct(")")) {
+            --depth;
+        } else if (depth == 0 && token.is_word("FOR")) {
+            tail = probe;
+            return true;
+        }
     }
-    const auto keyword = sql.substr(trivia.pos_, pos - trivia.pos_);
-    return sql_ascii_iequals(keyword, "CREATE") || sql_ascii_iequals(keyword, "ALTER") ||
+}
+
+[[nodiscard]] inline std::string_view effective_sql_keyword(std::string_view sql, db_driver dialect, bool& ambiguous) noexcept {
+    for (;;) {
+        const auto word = leading_sql_keyword(sql, dialect);
+        if (word.empty()) {
+            ambiguous |= skip_sql_trivia(sql, 0, dialect, true).executable_comment_;
+            return word;
+        }
+        if (dialect != db_driver::mariadb || !sql_ascii_iequals(word, "SET")) {
+            return word;
+        }
+        sql.remove_prefix(static_cast<std::size_t>(word.data() - sql.data()) + word.size());
+        if (!consume_mariadb_statement_options(sql, ambiguous)) {
+            return word;
+        }
+    }
+}
+
+// Identifies statements likely to alter server catalog / prepared statement
+// result shapes so cached prepared statements re-verify metadata via Describe.
+[[nodiscard]] inline bool is_ddl_sql(std::string_view sql, db_driver dialect) noexcept {
+    bool ambiguous = false;
+    const auto keyword = effective_sql_keyword(sql, dialect, ambiguous);
+    return ambiguous || sql_ascii_iequals(keyword, "CREATE") || sql_ascii_iequals(keyword, "ALTER") ||
         sql_ascii_iequals(keyword, "DROP") || sql_ascii_iequals(keyword, "TRUNCATE") ||
         sql_ascii_iequals(keyword, "RENAME") || sql_ascii_iequals(keyword, "COMMENT") ||
         sql_ascii_iequals(keyword, "GRANT") || sql_ascii_iequals(keyword, "REVOKE");

@@ -393,6 +393,39 @@ TEST(Ruvia, http1_client_final_chunk_restarts_response_inactivity_after_continue
     });
 }
 
+TEST(Ruvia, http1_client_fixed_length_finish_restarts_response_inactivity_without_a_final_chunk) {
+    run_scripted(
+        [](scripted_origin& origin) -> asio::awaitable<void> {
+        auto socket = co_await origin.acceptor().async_accept(asio::use_awaitable);
+        auto watched = origin.watch_scoped(socket.lowest_layer());
+        std::string buffered;
+        (void)co_await read_http_head(socket, buffered);
+        if (buffered.empty()) {
+            co_await asio::async_read(socket, asio::dynamic_buffer(buffered), asio::transfer_exactly(1), asio::use_awaitable);
+        }
+        EXPECT_EQ(buffered, "x");
+        origin.advance();
+        co_await origin.wait_for_release();
+        asio::steady_timer delay(socket.get_executor(), 300ms);
+        co_await delay.async_wait(asio::use_awaitable);
+        co_await write_bytes(socket, http_ok("received", true));
+    },
+        [](ruvia::http_client_config& cfg) {
+        cfg.versions_.http2_ = false;
+        cfg.read_timeout_ = 500ms;
+    },
+        [](ruvia::http_client& client, scripted_origin& origin, const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        auto exchange = unwrap_client(co_await client.executor().post("/fixed").upload({.content_length_ = 1}));
+        check_client(co_await exchange.body().write("x"));
+        co_await origin.reach(1);
+        (void)co_await ruvia::sleep_for(worker, 300ms);
+        check_client(co_await exchange.body().finish());
+        origin.release();
+        auto response = unwrap_client(co_await exchange.response());
+        EXPECT_EQ(response_text(unwrap_client(co_await response.bytes())), "received");
+    });
+}
+
 TEST(Ruvia, http1_client_reports_upload_length_failure_after_complete_early_response) {
     run_scripted(
         [](scripted_origin& origin) -> asio::awaitable<void> {
@@ -633,6 +666,43 @@ TEST(Ruvia, http_capsule_tunnel_abort_overrides_cached_finish) {
         tunnel.abort();
         const auto finished = co_await std::move(late_finish);
         EXPECT_TRUE(!finished && finished.error() == std::errc::operation_canceled);
+    });
+}
+
+TEST(Ruvia, http1_client_explicit_close_during_informational_delivery_preserves_close_reason) {
+    run_scripted(
+        [](scripted_origin& origin) -> asio::awaitable<void> {
+        auto socket = co_await origin.acceptor().async_accept(asio::use_awaitable);
+        auto watched = origin.watch_scoped(socket.lowest_layer());
+        (void)co_await read_http_head(socket);
+        co_await write_bytes(socket, http_ok("first"));
+        (void)co_await read_http_head(socket);
+        co_await write_bytes(socket, "HTTP/1.1 103 Early Hints\r\n\r\n");
+        EXPECT_EQ(co_await drain_until_error(socket), asio::error::eof);
+        auto next = co_await origin.acceptor().async_accept(asio::use_awaitable);
+        auto next_watch = origin.watch_scoped(next.lowest_layer());
+        (void)co_await read_http_head(next);
+        co_await write_bytes(next, http_ok("next", true));
+    },
+        [](ruvia::http_client_config& cfg) {
+        cfg.versions_.http2_ = false;
+        cfg.connection_limits_.max_open_ = 1;
+    },
+        [](ruvia::http_client& client) -> ruvia::task<void> {
+        const auto executor = client.executor();
+        auto first = unwrap_client(co_await executor.get("/first").send());
+        EXPECT_EQ(response_text(unwrap_client(co_await first.bytes())), "first");
+        const auto id = first.connection_info().id_;
+        auto request = executor.get("/hints");
+        request.configure({.informational_ = [&executor, id](ruvia::http_status_code, const ruvia::http_header_block&, ruvia::stop_token stop) -> ruvia::task<void> {
+            EXPECT_TRUE(executor.close_connection(id));
+            EXPECT_TRUE(stop.stop_requested());
+            co_return;
+        }});
+        EXPECT_EQ(co_await client_error_code(std::move(request).send()), ruvia::make_error_code(ruvia::http_client_errc::closing));
+        auto next = unwrap_client(co_await executor.get("/next").send());
+        EXPECT_NE(next.connection_info().id_, id);
+        EXPECT_EQ(response_text(unwrap_client(co_await next.bytes())), "next");
     });
 }
 

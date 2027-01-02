@@ -475,7 +475,7 @@ int first_value() {
 | `cancel_and_notify()` | 解绑并交付 `cancelled`，本线程也不重入。随后销毁、取消或复用注册均不撤回通知。 |
 | `cancellation().cancel()` | 弱句柄仅取消对应代际。即使同轮正在处理其他定时器，也优先于到期；重复请求只交付一次。未激活时取句柄抛 `std::logic_error`。 |
 
-认领后取消不等回调退出，借用捕获须活到回调结束。正常到期为 `expired`，停机为 `cancelled`。`registered()` 只反映是否仍在队列。
+认领后取消不等回调退出，借用捕获须活到回调结束。正常到期为 `expired`，停机为 `cancelled`。`registered()` 只反映是否仍在队列。若当前底层等待异常结束，Worker 停止定时器队列，向仍待通知的注册交付 `cancelled`，并通过事件循环传播 `std::system_error`。已撤销或被替换的旧等待不影响新登记。
 
 - **重入**：`schedule` 进入函数后先确定目标 Worker 并预留槽位，再移入完成对象。移动期间清空或改绑调用方的 `worker_ref` 不改变定时器归属。预留槽位、移入完成对象、扩容或启动底层等待期间，销毁注册对象或对它调用 `cancel()` / `cancel_and_notify()` 都会撤回尚未发布的登记，`schedule` 返回 `false`。此时尚无可通知的代际，不调用完成对象，也不影响在原址重建的注册。退役时先撤销旧定时器的活动代际，再移出完成对象；移出期间可复用同一注册或取消同一 Worker 上的其他定时器，原槽位在移出完成前不复用。
 - **跨 Worker 复用**：到期或取消后可登记到另一个 Worker；该 Worker 以 acquire/release 次序观察释放，经完成得知到期的调用方即可复用。

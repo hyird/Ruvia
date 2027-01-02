@@ -223,10 +223,6 @@ public:
                 phase_started_ms_(entry_value.phase_started_ms_),
                 phase_(entry_value.phase_),
                 reading_request_head_(entry_value.reading_request_head_) {}
-            phase_scope(entry& entry_value, phase next_phase) noexcept :
-                phase_scope(entry_value) {
-                entry_.set_phase(next_phase);
-            }
             ~phase_scope();
             phase_scope(const phase_scope&) = delete;
             phase_scope& operator=(const phase_scope&) = delete;

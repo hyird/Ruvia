@@ -1034,8 +1034,9 @@ bool mariadb_connection_failure(unsigned int native_code) noexcept {
 // ERR packets carry no transaction status. Ordinary DML doesn't implicitly
 // commit, but DDL/control SQL and routines can commit before returning an ERR.
 bool possible_maria_commit_on_error(std::string_view sql) noexcept {
-    const auto keyword = leading_sql_keyword(sql, db_driver::mariadb);
-    return sql.find("/*!") != sql.npos || sql.find("/*M!") != sql.npos ||
+    bool ambiguous = false;
+    const auto keyword = effective_sql_keyword(sql, db_driver::mariadb, ambiguous);
+    return ambiguous || sql.find("/*!") != sql.npos || sql.find("/*M!") != sql.npos ||
         !(sql_ascii_iequals(keyword, "SELECT") || sql_ascii_iequals(keyword, "INSERT") ||
             sql_ascii_iequals(keyword, "UPDATE") || sql_ascii_iequals(keyword, "DELETE") ||
             sql_ascii_iequals(keyword, "REPLACE") || sql_ascii_iequals(keyword, "WITH"));

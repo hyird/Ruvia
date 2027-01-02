@@ -6,7 +6,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <optional>
+#include <semaphore>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -21,6 +24,7 @@
 #include "http_client_result.h"
 #include "http_server_fixture.h"
 #include "route_test_state.h"
+#include "ruvia/blocking_pool.h"
 #include "ruvia/context.h"
 #include "ruvia/http2_connection.h"
 #include "ruvia/http_client.h"
@@ -431,6 +435,80 @@ TEST(Ruvia, http2_streaming_uploads_expect_continue_head_304_and_413) {
         std::string delayed = request_wire("POST", read_after ? "/http2-bounded-delayed?read=1" : "/http2-bounded-delayed", {}, read_after, false);
         append_frame(delayed, ruvia::http2_frame_type::data, 0x1, 1, oversized);
         check_413(delayed);
+    }
+    server.finish();
+}
+
+struct upload_gate final {
+    std::filesystem::path path_;
+    std::binary_semaphore opened_{0};
+    std::binary_semaphore resume_{0};
+};
+
+class upload_file_routes final {
+public:
+    static void routes(ruvia::routes& r) {
+        r.post("/file", &upload_file_routes::file, ruvia::body_limit{16});
+        r.post("/send", &upload_file_routes::send, ruvia::body_limit{16});
+        r.get("/barrier", &upload_file_routes::barrier);
+    }
+
+private:
+    ruvia::task<ruvia::http_response> file(ruvia::buffered_context& c) {
+        return prepare_file(c);
+    }
+
+    ruvia::task<void> send(ruvia::stream_context& c) {
+        auto response = co_await prepare_file(c);
+        (void)co_await c.response().send(std::move(response));
+    }
+
+    template <typename context_type>
+    static ruvia::task<ruvia::http_response> prepare_file(context_type& c) {
+        auto& gate = *c.state().template get<upload_gate*>();
+        auto response = co_await c.response().file({.path_ = gate.path_});
+        EXPECT_TRUE(response.has_external_body());
+        // Hold the only blocking thread after framing but before the
+        // transport validates the file and commits its response.
+        EXPECT_EQ(c.worker().blocking_pool()->post([&gate] {
+            gate.opened_.release();
+            EXPECT_TRUE(gate.resume_.try_acquire_for(5s));
+        }),
+            ruvia::post_status::accepted);
+        co_return response;
+    }
+
+    ruvia::task<ruvia::http_response> barrier(ruvia::buffered_context&) {
+        co_return ruvia::response::text("ready");
+    }
+};
+
+TEST(Ruvia, http2_oversized_upload_during_file_preflight_replaces_uncommitted_response) {
+    ruvia::test::scoped_temp_directory dir("ruvia-http2-upload");
+    upload_gate gate{.path_ = dir.path() / "body.bin"};
+    std::ofstream(gate.path_, std::ios::binary) << "not sent";
+    ruvia::blocking_pool pool({.thread_count_ = 1});
+    ruvia::test::standalone_server_runner server(
+        [&gate](ruvia::http_server& host) {
+        host.use(ruvia::test::provide_state{&gate}).controller<upload_file_routes>();
+    },
+        {.workers_ = {.worker_count_ = 1, .blocking_pool_ = &pool}});
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    for (const std::string_view path : {"/file", "/send"}) {
+        auto client = connect_and_send(io, server.endpoint(), request_wire("POST", path, {}, false, false));
+        ASSERT_TRUE(gate.opened_.try_acquire_for(3s));
+        std::string wire;
+        append_frame(wire, ruvia::http2_frame_type::data, 0x1, 1, "0123456789abcdefg");
+        append_frame(wire, ruvia::http2_frame_type::headers, 0x5, 3, header_block("GET", "/barrier"));
+        asio::write(client, asio::buffer(wire));
+        ruvia::test::hpack_decoder decoder;
+        // The sibling completes only after the same connection processed DATA.
+        EXPECT_EQ(read_stream_reply(client, decoder, 3).body_, "ready");
+        gate.resume_.release();
+        const auto reply = read_stream_reply(client, decoder);
+        EXPECT_EQ(reply.status_, "413");
+        EXPECT_EQ(reply.header_frames_, 1U);
+        client.close();
     }
     server.finish();
 }

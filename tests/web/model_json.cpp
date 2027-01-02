@@ -562,6 +562,18 @@ TEST(Ruvia, model_parse_expected_separates_owned_values_structure_rules_and_allo
     EXPECT_THROW((void)ruvia::parse_form<codec_throwing_rules>("value=input"), std::bad_alloc);
 }
 
+TEST(Ruvia, model_json_rejects_map_keys_that_would_collapse_after_utf8_replacement) {
+    ruvia::model_map<int> map;
+    map.insert_or_assign("a\"\xEF\xBF\xBD", 1);
+    map.insert_or_assign("a\"\xFF", 2);
+    EXPECT_THROW((void)ruvia::to_json(map), std::invalid_argument);
+    EXPECT_THROW((void)ruvia::json_value::from(map), std::invalid_argument);
+    ASSERT_TRUE(map.erase("a\"\xFF"));
+    const auto token = ruvia::json_value::from(map);
+    EXPECT_EQ(token.view(), R"({"a\"�":1})");
+    EXPECT_EQ(token.get<int>("a\"\xEF\xBF\xBD").take_value(), 1);
+}
+
 TEST(Ruvia, model_json_codec_roots_utf8_escaping_nested_graphs_and_depth_limits) {
     const auto esc_s = ruvia::parse_json<std::string>(R"("escaped\\\"text")").value();
     EXPECT_EQ(esc_s, "escaped\\\"text");

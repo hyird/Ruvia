@@ -281,6 +281,7 @@ void redis_reply_builder::begin() noexcept {
     direct_sink_ = nullptr;
     direct_discarding_ = false;
     direct_failure_ = nullptr;
+    root_nil_type_ = 0;
     remaining_elements_ = maximum_elements_;
     rejection_ = rejection_type::none;
     failure_ = nullptr;
@@ -496,6 +497,9 @@ void* redis_reply_builder::create_double(const redisReadTask* task_value, double
 
 void* redis_reply_builder::create_nil(const redisReadTask* task_value) noexcept {
     auto& builder = builder_of(task_value);
+    if (task_value->parent == nullptr) {
+        builder.root_nil_type_ = task_value->type;
+    }
     if (builder.direct_sink_ != nullptr || builder.direct_discarding_) {
         return builder.dispatch_direct(task_value, std::monostate{});
     }

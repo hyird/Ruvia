@@ -194,9 +194,11 @@ enum class json_string_role : bool {
 
 // Caller provides independent input and can discard partial output on failure.
 template <json_string_role role, typename output_type>
-constexpr bool append_quoted_json_string(output_type& output, std::string_view value) {
+constexpr bool append_quoted_json_string(output_type& output, std::string_view value, bool leading_comma = true) {
     if constexpr (role == json_string_role::member_key) {
-        output.push_back(',');
+        if (leading_comma) {
+            output.push_back(',');
+        }
     }
     output.push_back('"');
     std::size_t chunk_begin = 0;

@@ -13,6 +13,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <asio/bind_cancellation_slot.hpp>
@@ -31,6 +32,7 @@
 #include "ruvia/router.h"
 #include "ruvia/routes.h"
 #include "ruvia/streaming.h"
+#include "ruvia/task_group.h"
 #include "ruvia/worker_pool.h"
 #if defined(RUVIA_ENABLE_HTTP2)
 #include "ruvia/http2_connection.h"
@@ -59,6 +61,7 @@ public:
         r.get("/disconnect/body", &disconnect_controller::body);
         r.post("/disconnect/post-sse", &disconnect_controller::post_sse);
         r.post("/disconnect/echo", &disconnect_controller::echo);
+        r.post("/disconnect/duplex", &disconnect_controller::duplex);
         r.get("/disconnect/health", &disconnect_controller::health);
         r.get("/disconnect/slow", &disconnect_controller::slow);
         r.get("/disconnect/segments", &disconnect_controller::segments);
@@ -147,6 +150,25 @@ private:
         const auto rx = co_await c.body().read_text();
         if (auto w = co_await c.response().stream_sse().commit()) {
             co_await w->write({.data_ = rx});
+        }
+    }
+    ruvia::task<void> duplex(ruvia::stream_context& c) {
+        auto writer = co_await c.response().stream().commit();
+        if (!writer) {
+            co_return;
+        }
+        auto read = c.body().stream().read();
+        ruvia::task_group writes(c.worker());
+        writes.spawn(writer->write(std::string(stalled_upgrade_bytes, 'd')));
+        std::exception_ptr failure;
+        try {
+            (void)co_await std::move(read);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+        co_await writes.join();
+        if (failure) {
+            std::rethrow_exception(failure);
         }
     }
     ruvia::task<ruvia::http_response> echo(ruvia::buffered_context& c) {
@@ -365,6 +387,51 @@ std::size_t fd_count() {
 #endif
 
 }  // namespace
+
+TEST(Ruvia, http1_retried_body_reads_do_not_extend_connection_deadlines) {
+    class retry_controller final {
+    public:
+        static void routes(ruvia::routes& r) {
+            r.post("/retry", &retry_controller::retry);
+        }
+
+    private:
+        ruvia::task<ruvia::http_response> retry(ruvia::buffered_context& c) {
+            const bool buffered = c.request().query("buffered").has_value();
+            for (int i = 0; i < 100; ++i) {
+                try {
+                    if (buffered) {
+                        (void)co_await c.body().read_text({.timeout_ = 30ms});
+                    } else {
+                        (void)co_await c.body().stream().read({.timeout_ = 30ms});
+                    }
+                    break;
+                } catch (const std::system_error& error) {
+                    if (error.code() != std::errc::timed_out) {
+                        throw;
+                    }
+                }
+            }
+            co_return ruvia::response::text("unexpected");
+        }
+    };
+    asio::io_context io;
+    for (const bool buffered : {false, true}) {
+        ruvia::test::standalone_server_runner server(
+            [](ruvia::router& router) {
+            router.controller<retry_controller>();
+        },
+            {.server_ = {.connection_scan_interval_ = 5ms, .request_body_timeout_ = buffered ? 10s : 150ms, .body_completion_timeout_ = buffered ? 150ms : 10s}});
+        peer client(io, server.endpoint(), false);
+        client.send(buffered ? "POST /retry?buffered=1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n" : "POST /retry HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n");
+        ASSERT_TRUE(client.read_until("\r\n\r\n").starts_with("HTTP/1.1 100 "));
+        ruvia::test::wait_until([&server] {
+            return server.stats().active_connections_ == 0;
+        }, 1500ms);
+        EXPECT_TRUE(client.read_until({}).empty());
+        server.finish();
+    }
+}
 
 TEST(Ruvia, http1_handler_timeout_closes_buffered_and_truncates_committed_streams) {
     std::atomic<int> cancelled{};
@@ -608,6 +675,14 @@ TEST(Ruvia, http1_stream_peer_close_stops_request_and_recycles_connections) {
                 EXPECT_EQ(ctrs->released_snapshots.load(), released + 1);
             }
             // Write timeout on stream, WebSocket, and CONNECT.
+            {
+                // The handler starts reading the missing request byte while
+                // its response write is stalled. Only the write expires here.
+                peer duplex(io, ep, tls);
+                duplex.send("POST /disconnect/duplex HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n");
+                EXPECT_NE(duplex.read_until("dddd").find("dddd"), std::string::npos);
+                wait_idle();
+            }
             for (const std::string_view mode : {"write", "timeout"}) {
                 peer r(io, ep, tls);
                 const auto wb = ctrs->write_entered.load();

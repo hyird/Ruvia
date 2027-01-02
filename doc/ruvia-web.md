@@ -1557,7 +1557,7 @@ app.controller<login_controller>();
 - 自定义 `session_store`：过期视为不存在。`save` 只新增，`update` 只更新仍存在的记录并续期，`rotate` 原子要求旧 ID 存在且新 ID 空闲；条件失败返回 `false`，防止复活已撤销会话。`destroy` 只在实际删除时返回 `true`。
 - `run_session` 返回前接管策略和存储或惰性解析器（如 [Redis](#api-redis-session-h)），空对象抛 `std::invalid_argument`；同一请求重复挂载抛 `std::logic_error`。
 
-`session_cookie_policy` 也可单独用于 WebSocket 握手或 `request_stream`，与任意 `session_store` 组合。
+`session_cookie_policy` 也可单独用于 WebSocket 握手或 `request_stream`，与任意 `session_store` 组合。`cookie_attributes()` 和 `deletion_cookie_attributes()` 返回的 Path 和 Domain 借用策略，不能从临时策略获取。请先声明 `const ruvia::session_cookie_policy policy(config);`，再调用 `policy.cookie_attributes(scheme)`，保留 `policy` 至 Cookie 序列化完成。移走后的源策略名称为空、TTL 为零，验证、格式化或获取属性均抛 `std::invalid_argument`。
 
 <a id="web-streaming"></a>
 
@@ -2961,7 +2961,7 @@ void validate(const signup& m, ruvia::validator& v) {
 源码：[`model_json.h`](../ruvia-web/include/ruvia/model_json.h)
 
 - `tagged_variant` 默认构造首分支，按内嵌鉴别器选择模型，编码时自动注入鉴别器。自包含移动或模型同名字段与当前分支标记不符抛 `std::invalid_argument`。
-- `to_json`、`append_json`：序列化任意 `model_field_type`（模型、`tagged_variant`、标量、富值类型、`model_array`、`model_boxed_array`、只读 `span`、`model_map`、动态 JSON 令牌及视图）以及下文 `project_as` 返回的投影包装；未赋值必填字段抛 `std::logic_error`，未映射 `RUVIA_ENUM` 或越界年份 `civil_date` / `utc_*` 抛 `std::invalid_argument`
+- `to_json`、`append_json`：序列化任意 `model_field_type`（模型、`tagged_variant`、标量、富值类型、`model_array`、`model_boxed_array`、只读 `span`、`model_map`、动态 JSON 令牌及视图）以及下文 `project_as` 返回的投影包装；未赋值必填字段抛 `std::logic_error`，未映射 `RUVIA_ENUM`、越界年份 `civil_date` / `utc_*` 或 `model_map` 键含非法 UTF-8 时抛 `std::invalid_argument`。构造动态 JSON 令牌同样拒绝非法键，避免替换字符使不同键变成同名。
 - `parse_json`：拥有型解析：本地 `options.limits_` 含 `0` 配额同步抛 `std::invalid_argument`；否则返回 `tl::expected<T, model_parse_error>`（未知字段拒绝模式收集对象内**全部**未知字段路径；遇到 JSON 语法错误或耗尽解析预算时返回 `invalid_format` 且不返回中途结构诊断）
 - `from_json`：从 `json_value`、`json_object` 或其视图解析任意满足 `model_input_field<T>` 的拥有型值（标量、容器、`RUVIA_MODEL`、`tagged_variant` 等）。单参重载完整继承令牌的剩余解析预算与 `coerce_scalars_` 等解析选项；双参重载同步校验 `options.limits_`（`0` 配额抛 `std::invalid_argument`）并与剩余预算按**只紧不松（`min` / `||`）**合并
 - `project_fields`：按同名字段将源 `RUVIA_MODEL`（含 SQL/Redis 实体）拷贝或移动投影为目标 `RUVIA_MODEL`。从只读 `span` 投影到拥有型数组时复制元素，即使源模型为右值也不移走借用的元素。源模型未声明的字段保留目标初始值；未初始化的必填可空字段补为 `null`。目标非可空必填字段在源端未声明、未赋值或为 `null` 时，按编译期或运行期契约拒绝。
@@ -4412,6 +4412,7 @@ if (replies[1].integer() < 1) {
 - **pipeline 错误**：整批共用普通池一次租约与同一连接；命令级错误回复保留在对应 `redis_value`（`kind_type::error_reply`），其余回复照常读取。
 - **回复边界**：共享流水线已收齐当前批次的回复后，若缓冲区仍有不属于任何在途命令的输入，立即淘汰连接，不把它交给下一批命令。`WATCH` 成功回复后若发现多余输入，也会淘汰连接，不调用事务回调。
 - **transaction 错误**：`MULTI` / 排队 / `EXEC` 阶段的错误回复抛 `redis_error(command_failed)`。普通事务与 WATCH 事务的排队错误都按用户命令从 0 编号，不计 `MULTI`。`EXEC` 返回数组时，执行期错误仍以 `kind_type::error_reply` 元素出现。
+- **冲突与协议错误**：只有符合协商协议的 `EXEC` 空回复才表示 `WATCH` 冲突。比如 RESP2 用空值数组 `*-1` 表示冲突；空值字符串 `$-1` 是协议错误，客户端淘汰连接，不重试事务回调。
 - **屏障范围**：`WAIT` / `WAITAOF` 只保护同一 pipeline 中位于其前的写入，不保护此前独立调用的写入；`WAITAOF` 写作 `.command("WAITAOF", "1", "1", "1000")`，检查返回数组的本地与副本 fsync 计数。
 - **屏障超时**：整批继承 `operation_options` 的总超时与取消；普通池 `command_timeout_` 仍约束整批写出与全部回复，不因屏障停用或逐条重启；Redis 参数里的 `0` 只表示服务端无限等待，不绕过客户端限制。
 - **屏障结果**：服务端超时仍返回计数（可能小于目标），不抛超时；先检查写入回复，再检查计数。

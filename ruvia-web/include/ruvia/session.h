@@ -179,18 +179,23 @@ public:
     session_cookie_policy& operator=(const session_cookie_policy&) = default;
     session_cookie_policy& operator=(session_cookie_policy&&) noexcept = default;
 
+    // A moved-from policy reports an empty name and zero TTL. Operations
+    // requiring a configured policy reject it with std::invalid_argument.
     [[nodiscard]] std::string_view cookie_name() const& noexcept RUVIA_LIFETIMEBOUND;
     std::string_view cookie_name() const&& = delete;
     [[nodiscard]] std::chrono::seconds ttl() const noexcept;
 
     // Extracts and (when secret_ is configured) verifies the 48-hex session ID
     // from a raw cookie value; returns nullopt if invalid or tampered. Throws
-    // only when the HMAC itself cannot be computed (allocation, OpenSSL).
+    // on an empty policy or if HMAC computation fails (allocation, OpenSSL).
     [[nodiscard]] std::optional<std::string_view> verify_cookie_id(borrowed_text cookie_value RUVIA_LIFETIMEBOUND) const;
     // Formats the raw or HMAC-signed cookie value for `session_id`.
     [[nodiscard]] std::string format_cookie_value(std::string_view session_id) const;
-    [[nodiscard]] cookie_options cookie_attributes(http_scheme scheme) const;
-    [[nodiscard]] cookie_options deletion_cookie_attributes(http_scheme scheme) const;
+    // Path and Domain borrow this policy until cookie serialization.
+    [[nodiscard]] cookie_options cookie_attributes(http_scheme scheme) const& RUVIA_LIFETIMEBOUND;
+    cookie_options cookie_attributes(http_scheme) const&& = delete;
+    [[nodiscard]] cookie_options deletion_cookie_attributes(http_scheme scheme) const& RUVIA_LIFETIMEBOUND;
+    cookie_options deletion_cookie_attributes(http_scheme) const&& = delete;
 
     // Generates a cryptographically random 48-character lowercase hex session ID.
     [[nodiscard]] static std::string generate_id();

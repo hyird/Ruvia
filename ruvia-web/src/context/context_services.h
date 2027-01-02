@@ -121,7 +121,7 @@ public:
                 }
                 owned_[i].second.assign(value);
                 total_bytes_ = base_bytes + value.size();
-                rebuild_views();
+                views_[i].value_ = owned_[i].second;
                 return;
             }
         }
@@ -131,9 +131,20 @@ public:
         if (key.size() > max_total_bytes || value.size() > max_total_bytes - key.size() || total_bytes_ > max_total_bytes - (key.size() + value.size())) {
             return;
         }
-        owned_.emplace_back(std::string(key), std::string(value));
+        // Reserve before relocating any SSO strings. A failed allocation
+        // must leave all previously published attributes intact.
+        if (views_.size() == views_.capacity()) {
+            views_.reserve(views_.empty() ? 1 : views_.size() * 2);
+        }
+        const bool relocating = owned_.size() == owned_.capacity();
+        owned_.emplace_back(key, value);
         total_bytes_ += key.size() + value.size();
-        rebuild_views();
+        if (relocating) {
+            views_.clear();
+        }
+        for (std::size_t i = views_.size(); i < owned_.size(); ++i) {
+            views_.push_back({.key_ = owned_[i].first, .value_ = owned_[i].second});
+        }
     }
 
     [[nodiscard]] std::span<const access_log_attribute> entries() const noexcept {
@@ -141,14 +152,6 @@ public:
     }
 
 private:
-    void rebuild_views() {
-        views_.clear();
-        views_.reserve(owned_.size());
-        for (const auto& [key, value] : owned_) {
-            views_.push_back(access_log_attribute{.key_ = key, .value_ = value});
-        }
-    }
-
     std::vector<std::pair<std::string, std::string>> owned_{};
     std::vector<access_log_attribute> views_{};
     std::size_t total_bytes_{0};

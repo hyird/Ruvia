@@ -441,10 +441,16 @@ void worker_timer_queue::complete_cancellation(std::size_t slot, std::uint64_t g
 }
 
 void worker_timer_queue::on_wait_complete(worker_dispatcher& dispatcher, std::uint64_t generation, const std::error_code& error) {
-    if (error || generation != arm_generation_) {
+    // Cancellation and rearming invalidate the old generation first. An
+    // error on the current wait leaves the heap without a progress source.
+    if (generation != arm_generation_) {
         return;
     }
     armed_ = false;
+    if (error) {
+        stop();
+        throw std::system_error(error, "worker timer wait");
+    }
     fire(dispatcher);
 }
 

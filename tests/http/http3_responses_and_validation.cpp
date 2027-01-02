@@ -327,6 +327,22 @@ TEST(Ruvia, http3_data_length_budget_uses_the_best_representable_frame_size) {
     EXPECT_EQ(submit((full_frames - 4) * 63), ruvia::http_submit_status::accepted);
 }
 
+TEST(Ruvia, http3_data_length_budget_requires_a_whole_final_frame_header) {
+    // Four pseudo-fields and Content-Length cost at least nine bytes with
+    // the QPACK prefix and HEADERS framing.
+    constexpr auto available = (std::uint64_t{1} << 62) - 1 - 9;
+    const auto reject = [](std::size_t limit, std::uint64_t length) {
+        http3_peers peers({}, {.settings_ = {.max_stream_output_bytes_ = limit}});
+        EXPECT_EQ(peers.client_.submit_request_head(0, {.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::known_length(length)}), ruvia::http_submit_status::invalid_message);
+        EXPECT_EQ(peers.client_.submit_request_head(0, get_request_head), ruvia::http_submit_status::accepted);
+    };
+    // Only one framing byte remains after the full two-byte DATA frames.
+    reject(2, (available / 4) * 2 + 1);
+    // Two framing bytes can carry at most 63 more bytes. Spending them to
+    // widen an earlier frame to 16384 gains just one payload byte instead.
+    reject(16384, available - (available / 16386) * 3 - 2);
+}
+
 TEST(Ruvia, http3_streaming_response_trailers_and_interleaved_content_digest) {
     http3_peers peers;
     constexpr std::array te{ruvia::http_header_view{"TE", "trailers"}};

@@ -17,6 +17,7 @@
 #include "ruvia/byte_view.h"
 #include "ruvia/utf8.h"
 #include "websocket/websocket_close.h"
+#include "websocket/websocket_utf8.h"
 #include "websocket_mask.h"
 
 #ifdef RUVIA_AVX2_DISPATCH
@@ -51,22 +52,11 @@ namespace {
     if (payload.size() <= 2) {
         return std::nullopt;
     }
-    const auto reason = as_chars(payload.subspan(2));
-    const auto prefix = utf8_prefix(reason, reason.size()).size();
-    if (prefix == reason.size()) {
-        return std::nullopt;
+    detail::websocket_utf8_fragments reason;
+    if (!reason.append(as_chars(payload.subspan(2))) || reason.missing_bytes() > missing) {
+        return websocket_protocol_failure::invalid_payload_data;
     }
-    // RFC 6455 §§5.5.1, 8.1: a split scalar is possible only if its
-    // entire prefix is legal and the declared Close has room to finish it.
-    if (missing != 0) {
-        const auto lead = static_cast<unsigned char>(reason[prefix]);
-        const std::size_t width = lead >= 0xF0 ? 4 : (lead >= 0xE0 ? 3 : 2);
-        const auto tail = reason.size() - prefix;
-        if (lead >= 0xC2 && lead <= 0xF4 && tail + missing >= width && scan_utf8_sequence(reason, prefix).length_ == tail) {
-            return std::nullopt;
-        }
-    }
-    return websocket_protocol_failure::invalid_payload_data;
+    return std::nullopt;
 }
 
 }  // namespace
