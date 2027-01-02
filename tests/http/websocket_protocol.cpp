@@ -1076,6 +1076,26 @@ TEST(Ruvia, ws_read_eof_discards_unfinishable_fragments_without_a_size_error) {
     }
 }
 
+TEST(Ruvia, ws_retained_prefix_does_not_hide_a_terminal_control_frame) {
+    for (const bool ping : {false, true}) {
+        receive_budget budget{.limit_ = 0};
+        websocket_protocol receiver({.receive_storage_ = budget.view()});
+        feed_ok(receiver, masked_frame(0x02, "a"));
+        ASSERT_FALSE(receiver.next_event());
+        feed_ok(receiver, masked_frame(0x00, std::string(64, 'b')) + (ping ? masked_frame(0x89, "p") : masked_frame(0x88, "\x03\xe8")));
+        receiver.notify_transport_eof();
+        if (ping) {
+            expect_ping(receiver, "p");
+            expect_transport_end(receiver, websocket_termination::eof);
+            EXPECT_EQ(drain(receiver), "\x8a\x01p"sv);
+        } else {
+            expect_close(receiver, websocket_close_status::normal_closure);
+            expect_transport_end(receiver, websocket_termination::peer_close);
+            EXPECT_EQ(drain(receiver), "\x88\x02\x03\xe8"sv);
+        }
+    }
+}
+
 TEST(Ruvia, ws_small_message_limit_allows_interleaved_full_size_ping) {
     const std::string payload(125, 'p');
     for (const bool client_sends : {false, true}) {

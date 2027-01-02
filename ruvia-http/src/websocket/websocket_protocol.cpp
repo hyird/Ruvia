@@ -338,7 +338,10 @@ public:
 
     [[nodiscard]] bool collect_fragment(const websocket_frame_view& frame, std::span<char>& batch) {
         const auto bytes = frame.text();
-        if (!reassembly_.empty() || (!frame.final() && pending_consume_ == input_.size())) {
+        // Keep intermediate fragments in this input batch even when an earlier
+        // read supplied a prefix. A following Close or EOF can discard them;
+        // a Ping must be answered before charging for retention across polls.
+        if (frame.final() ? !reassembly_.empty() : pending_consume_ == input_.size()) {
             return retain_fragments(batch, bytes);
         }
         if (batch.empty()) {
