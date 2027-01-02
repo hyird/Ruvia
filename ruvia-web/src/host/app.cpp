@@ -194,6 +194,15 @@ application& append_app_hook_stopped(application& app, detail::app_state& state_
     return app;
 }
 
+template <typename callback_type>
+application& clear_app_hooks_stopped(application& app, detail::app_state& state, app_hook_vector_member<callback_type> member, const char* running_message) {
+    // Hook destructors may reenter the app. Retire the entire vector after unlocking.
+    std::vector<detail::callback_registration<callback_type>> retired;
+    return detail::mutate_stopped_app(app, state, running_message, [member, &retired](detail::application_config& configuration) {
+        retired.swap(configuration.*member);
+    });
+}
+
 }  // namespace
 
 // Every dispatch_configuration member funnels through this guard.
@@ -255,10 +264,7 @@ application& application::add_start_hook(app_hook hook) & {
 }
 
 application& application::clear_start_hooks() & {
-    return detail::mutate_stopped_app(*this, *state_, "cannot register on_start hook while app is running", [retired = std::vector<detail::callback_registration<app_hook>>{}](detail::application_config& configuration) mutable {
-        // The cleared targets retire with this lambda, after the app lock.
-        retired.swap(configuration.on_start_hooks_);
-    });
+    return clear_app_hooks_stopped(*this, *state_, &detail::application_config::on_start_hooks_, "cannot register on_start hook while app is running");
 }
 
 application& application::add_stop_hook(app_hook hook) & {
@@ -266,9 +272,7 @@ application& application::add_stop_hook(app_hook hook) & {
 }
 
 application& application::clear_stop_hooks() & {
-    return detail::mutate_stopped_app(*this, *state_, "cannot register on_stop hook while app is running", [retired = std::vector<detail::callback_registration<app_hook>>{}](detail::application_config& configuration) mutable {
-        retired.swap(configuration.on_stop_hooks_);
-    });
+    return clear_app_hooks_stopped(*this, *state_, &detail::application_config::on_stop_hooks_, "cannot register on_stop hook while app is running");
 }
 
 application& application::add_background_task(app_background_task task_value) & {
@@ -276,9 +280,7 @@ application& application::add_background_task(app_background_task task_value) & 
 }
 
 application& application::clear_background_tasks() & {
-    return detail::mutate_stopped_app(*this, *state_, "cannot register background task while app is running", [retired = std::vector<detail::callback_registration<app_background_task>>{}](detail::application_config& configuration) mutable {
-        retired.swap(configuration.background_tasks_);
-    });
+    return clear_app_hooks_stopped(*this, *state_, &detail::application_config::background_tasks_, "cannot register background task while app is running");
 }
 
 application& application::set_trusted_proxies(trusted_proxy_config config) & {
