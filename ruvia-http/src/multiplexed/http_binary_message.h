@@ -38,23 +38,12 @@
 #include "ruvia/http_request_head_view.h"
 #include "ruvia/http_response.h"
 #include "ruvia/http_status.h"
-#include "uri/http_uri_syntax.h"
 #include "websocket/websocket_negotiation.h"
 
 // Message semantics shared by HTTP/2 and HTTP/3: binary field-section sizing,
 // request materialization from decoded fields, outbound request validation
 // and content accounting. Only the submitters need native field descriptors.
 namespace ruvia::detail {
-
-// RFC 9114 §4.3.1 requires an authority or Host even for OPTIONS *.
-// Without an authority, a URI path cannot start with "//" (RFC 3986 §3.3).
-[[nodiscard]] inline bool binary_request_has_required_authority(http_protocol_version version, std::string_view scheme, std::string_view path, bool has_authority_or_host) noexcept {
-    return has_authority_or_host || (version == http_protocol_version::http2 && path == "*") || (!requires_host_authority(scheme) && !path.starts_with("//"));
-}
-
-[[nodiscard]] inline bool binary_authority_can_supply_host(std::string_view scheme, std::string_view authority) noexcept {
-    return requires_http_authority(scheme) || is_valid_host_header(authority);
-}
 
 // RFC 9113 §6.5.2 / RFC 9114 §4.2.2: decoded fields, including
 // pseudo-fields, cost their name and value lengths plus 32 bytes.
@@ -105,16 +94,6 @@ struct binary_trailer_decoder final {
         return true;
     }
 };
-
-// RFC 9113 §8.3.1 and RFC 9114 §4.3.1 (EID 7014): a nonempty
-// path component uses absolute-path, including for non-HTTP schemes.
-// An empty component can still be followed by a query.
-[[nodiscard]] inline bool http_binary_request_path_matches_method_and_scheme(http_known_method method, std::string_view scheme, std::string_view path) noexcept {
-    if (path == "*") {
-        return method == http_known_method::options;
-    }
-    return path.starts_with('/') || ((path.empty() || path.starts_with('?')) && !is_http_request_scheme(scheme));
-}
 
 // Keep preflight allocation-free even for rejected sections. Cookie crumbs
 // can outnumber the materialized field limit; only look up the overflow again.
@@ -301,7 +280,6 @@ private:
     binary_connect_protocol connect_protocol_{binary_connect_protocol::none};
     request_field_state request_fields_{request_field_framing::binary, http_field_list_role::recipient};
     http_content_length_state content_length_;
-    bool authority_is_host_{false};
     // Non-HTTP schemes can carry a present but empty :path.
     bool has_path_{false};
     bool regular_seen_{false};

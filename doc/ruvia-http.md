@@ -2579,7 +2579,7 @@ RFC 9111 / RFC 9213 缓存相关字段的解析与改写原语：`Cache-Control`
 | `format_http_vary_cache_key(vary, request_headers)` | 通配时返回 `std::nullopt`；否则按 `field_names()` 顺序生成 `name:1:value`（存在）或 `name:0`（缺失），每行以 `\n` 结尾。去除值首尾 OWS，多行 `Cookie` 以 `"; "` 连接（RFC 9113 §8.2.3、RFC 9114 §4.2.1），其他多行字段以 `", "` 连接。`Accept`、`Accept-Charset`、`Accept-Encoding`、`Accept-Language` 把媒体类型、字符集、内容编码、语言范围和参数名按 ASCII 转为小写，并在引号外将逗号、分号统一为分隔符后一个空格。`Accept` 的 `charset` 值即使带引号也不区分大小写；媒体参数按解转义后的值匹配，可写成 token 的值不区分有无引号。`Accept-Encoding` 中 `x-gzip`、`x-compress` 分别等同 `gzip`、`compress`。四种协商字段按数值匹配合法权重，如 `q=0.50` 与 `q=0.5`；单个末尾 `q=1` 等同省略权重，但若它使 `Accept` 媒体范围超过 64 个非空参数，则保留该权重。重复权重、`q="1"`、`q=1.0000` 不按默认权重处理。保留其他参数值的大小写、引号内空白、分隔符和列表顺序。其余字段保留值内部的字节，不推断空白是否有语义（[RFC 9111 §4.1](https://www.rfc-editor.org/rfc/rfc9111.html#section-4.1)、[RFC 9110 §§8.4.1、12.4.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.4.2)） |
 | `http_vary_requests_match(vary, a, b)` | 两个请求的缓存键均存在且相等时返回 `true`；通配时恒为 `false` |
 
-若 `Vary` 选中的任一请求字段值含非法控制字符，则不生成缓存键（`std::nullopt`），即使与自身比较也返回 `false`。这同样适用于直接传入的字段视图，不要求先经线路解析。
+若 `Vary` 选中的任一请求字段值含非法控制字符，或下述四个协商字段合并所有同名行后仍有未闭合的引号，则不生成缓存键（`std::nullopt`），即使与自身比较也返回 `false`。这同样适用于直接传入的字段视图，不要求先经线路解析。
 
 四个协商字段在生成缓存键和匹配时均忽略引号外的空列表成员，包括同名字段中的空行；字段存在但列表为空仍不同于字段缺失（[RFC 9110 §5.6.1.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.1.2)、[RFC 9111 §4.1](https://www.rfc-editor.org/rfc/rfc9111.html#section-4.1)）。
 
@@ -4343,7 +4343,8 @@ HTTP/2 帧层词汇：连接前言、帧头常量与编解码、帧类型/错误
 
 - `available_request_streams(local_limit)`：当前可打开的客户端请求流数，不预留。除 `local_limit` 和对端 SETTINGS 外，也受剩余客户端流号和本地流槽位约束；流虽已关闭但额度仍未归还时，仍占用槽位。服务端、不可用或正在排空的客户端连接返回 0（RFC 9113 §6.8）。
 - `submit_request_head(request)`：打开请求流，由 HTTP/2 分配并返回流号。`request.kind()`（见 [`"ruvia/http_request_head_view.h"`](#api-http-request-head-view-h)）选择请求形态（RFC 9113 §8.3、§8.5，RFC 8441）：常规请求需要 `scheme_` 与 `target_`（`authority_` 可缺省）；CONNECT 只需 `authority_`；Extended CONNECT 需要 `protocol_`、`scheme_`、`authority_`、`target_`；`content_` 与 `expectation_` 只属于常规请求。字段在返回前编码并复制，调用方可随即释放输入。成功的提交租给所有者直到其终结事件或 `submit_reset()`。失败分支从不是 `accepted`：服务端为 `invalid_state`；连接不再接纳新请求为 `closed`；无空位为 `peer_stream_limit_reached` / `local_stream_capacity_reached`；对端 SETTINGS 未启用 Extended CONNECT 为 `peer_capability_unavailable`；HTTP/2 无法承载的首部为 `invalid_message`。
-  - HTTP/2 和 HTTP/3 收发常规请求时，非空路径须以 `/` 开头，可跟查询；无 authority 的 URI 路径不得以 `//` 开头。非 HTTP(S) URI 还允许 `:path` 为空或仅含 `?查询`；HTTP(S) 不允许空路径。`OPTIONS *` 单独处理（RFC 3986 §3.3、RFC 9113 §8.3.1、RFC 9114 §4.3.1 [勘误 7014](https://www.rfc-editor.org/errata/eid7014)）。
+  - HTTP/2 和 HTTP/3 收发常规请求时，非空路径须以 `/` 开头，可跟查询；无 authority 的 URI 路径不得以 `//` 开头。仅当方案允许时，`:path` 才能为空或仅含 `?查询`；HTTP(S) 不允许空路径。`OPTIONS *` 单独处理（RFC 3986 §3.3、RFC 9113 §8.3.1、RFC 9114 §4.3.1 [勘误 7014](https://www.rfc-editor.org/errata/eid7014)）。
+  - `file` 目标要求绝对路径，不能以 `//` 开头或带查询串。authority 可省略或为空，非空时只能是主机，不能带端口或用户信息（[RFC 8089 §2](https://www.rfc-editor.org/rfc/rfc8089.html#section-2)）。
   - 普通 `ws` / `wss` URI 与 HTTP(S) 一样要求非空主机，禁止用户信息。FTP 也要求非空主机，带用户信息的 `:authority` 不会被合成为 `Host`。HTTP/2 直接生成或转发普通 URI 请求时，即使方案允许省略 authority，也不得只用非空 `Host` 传达 authority；转发时须根据原请求控制数据填写 `:authority`，不能从 `Host` 猜测。`OPTIONS *` 不属于此情形（RFC 9113 §8.3.1）。没有 `:authority` 也没有 `Host` 时，若目标允许缺少 authority，写入空 `Host` 并计入字段节上限（RFC 9110 §7.2）；HTTP/3 无 authority 的目标不补此字段。
 - `submit_websocket_request_head(negotiation, scheme, authority, target, headers, source)`：RFC 8441 `:protocol websocket` 的 Extended CONNECT。`Sec-WebSocket-*` 请求字段由 `negotiation` 生成，应用首部 `headers` 不得另行提供。返回值规则同 `submit_request_head()`。最终响应头用 `validate_extended_connect_websocket_client_response()`（[`"ruvia/websocket_client_handshake.h"`](#api-websocket-client-handshake-h)）校验。
 - `finish_request(stream_id, trailers)`：仅客户端角色可用（服务端调用抛 `std::logic_error`），所有源字节都已被消费后调用；`trailers` 采用单次同步消费参数容器 [`argument_list<http_header_view>`](#api-borrowed-text-h)（接受 `{...}` 与临时容器），Trailer 字段在返回前编码。无 Trailer 时以空 DATA 帧承载 END_STREAM，窗口规则同 `submit_data()`，窗口不足返回 `backpressured` 且不改变状态。内容短于声明的 `Content-Length`，或 Trailer 字段非法、不允许出现在请求 Trailer（RFC 9110 §6.5.1）或超出首部列表上限时返回 `invalid_message`，不改变状态；CONNECT 隧道流或请求内容未打开的流抛 `std::logic_error`（结束隧道请用 `finish_stream()`）。
@@ -4682,7 +4683,7 @@ nghttp3 在帧层识别的格式错误（伪首部缺失或非法、连接专属
 
 请求提交（客户端）：
 
-普通请求的 `:path` 与 [HTTP/2](#api-http2-connection-h) 规则一致：只有带 authority 的目标允许 `//` 开头的路径；非 HTTP(S) 方案可省略路径部分，但仍须发送 `:path` 字段，且不能用相对路径。`ws` / `wss` 与 HTTP(S) 一样要求非空主机；WebSocket Extended CONNECT 则只使用 `http` / `https`。
+普通请求的 `:path` 与 [HTTP/2](#api-http2-connection-h) 规则一致：即使方案允许空路径，也须发送 `:path` 字段，且不能用相对路径。`ws` / `wss` 与 HTTP(S) 一样要求非空主机；WebSocket Extended CONNECT 则只使用 `http` / `https`。
 
 | 成员 | 说明 |
 | --- | --- |

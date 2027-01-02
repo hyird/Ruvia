@@ -67,6 +67,11 @@ public:
                 return true;
             }
         }
+        // A field boundary can supply an escaped comma, but the end of
+        // the combined value cannot complete a quoted-pair or quoted-string.
+        if (quote_ != quote_mode::none) {
+            valid_ = false;
+        }
         return first && present;
     }
 

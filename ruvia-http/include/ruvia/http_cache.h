@@ -303,7 +303,8 @@ private:
 [[nodiscard]] http_vary_spec parse_http_vary(const http_header_range_view& headers);
 
 // Normalizes the request header values nominated by `vary` in canonical field
-// order for cache-key generation. Returns std::nullopt when vary.is_wildcard().
+// order. Wildcards, invalid field bytes and unterminated quoted strings
+// in negotiation fields prevent key generation and matching.
 [[nodiscard]] std::optional<std::string> format_http_vary_cache_key(const http_vary_spec& vary, const http_header_range_view& request_headers);
 
 [[nodiscard]] bool http_vary_requests_match(const http_vary_spec& vary, const http_header_range_view& first_request, const http_header_range_view& second_request) noexcept;

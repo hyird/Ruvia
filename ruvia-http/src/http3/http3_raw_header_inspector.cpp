@@ -20,6 +20,7 @@
 #include "ruvia/byte_view.h"
 #include "ruvia/http_field_syntax.h"
 #include "ruvia/http_status.h"
+#include "uri/http_uri_syntax.h"
 
 namespace ruvia::detail {
 

@@ -510,6 +510,19 @@ TEST(Ruvia, http3_mandatory_websocket_uri_authority_is_not_generic_userinfo) {
     EXPECT_EQ(head->path(), "//nested");
 }
 
+TEST(Ruvia, http3_file_target_validates_host_fallback_before_opening_stream) {
+    http3_peers peers;
+    constexpr std::array port{ruvia::http_header_view{"host", "example.test:80"}};
+    EXPECT_EQ(peers.client_.submit_request_head(0, {.scheme_ = "file", .target_ = "/item", .headers_ = port}), ruvia::http_submit_status::invalid_message);
+    const auto bad = std::to_array<http3_wire_field>({{":method", "GET"}, {":scheme", "file"}, {":path", "/item"}, {"host", "example.test:80"}});
+    EXPECT_FALSE(parses(bad));
+    constexpr std::array host{ruvia::http_header_view{"host", "example.test"}};
+    const auto head = peers.deliver_request_head(0, {.scheme_ = "file", .target_ = "/Item%3F", .headers_ = host});
+    ASSERT_TRUE(head);
+    EXPECT_EQ(head->authority(), "example.test");
+    EXPECT_EQ(head->path(), "/Item%3F");
+}
+
 TEST(Ruvia, http3_ftp_requires_a_host_in_authority_or_host) {
     http3_peers peers;
     EXPECT_EQ(peers.client_.submit_request_head(0, {.scheme_ = "FtP"}), ruvia::http_submit_status::invalid_message);

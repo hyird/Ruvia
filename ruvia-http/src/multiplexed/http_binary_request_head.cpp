@@ -111,6 +111,33 @@ http_request http_stream_request_head_event::build_request(borrowed_text body) c
 }
 
 namespace detail {
+namespace {
+
+// RFC 9113 §8.3.1 and RFC 9114 §4.3.1 (EID 7014). Validate the effective
+// authority after Host fallback, regardless of pseudo-field order.
+[[nodiscard]] bool valid_binary_target(http_protocol_version version, http_known_method method, std::string_view scheme, std::string_view path, std::optional<std::string_view> authority) noexcept {
+    if (version == http_protocol_version::http3 && authority && authority->empty()) {
+        return false;
+    }
+    if (path == "*") {
+        return method == http_known_method::options && (authority ? is_valid_uri_authority_for_scheme(scheme, *authority) : version == http_protocol_version::http2 || !requires_host_authority(scheme));
+    }
+    if (!path.starts_with('/') && (is_http_request_scheme(scheme) || (!path.empty() && !path.starts_with('?')))) {
+        return false;
+    }
+    // RFC 8089 §2 restricts both file-auth and path-absolute and has no query.
+    if (http_ascii_equals_ignore_case(scheme, "file")) {
+        const auto component = path.substr(0, path.find('?'));
+        return is_valid_uri_reference_for_scheme({scheme, authority, {component, path.substr(component.size())}, false});
+    }
+    return authority ? is_valid_uri_authority_for_scheme(scheme, *authority) : !requires_host_authority(scheme) && !path.starts_with("//");
+}
+
+[[nodiscard]] bool binary_authority_can_supply_host(std::string_view scheme, std::string_view authority) noexcept {
+    return requires_http_authority(scheme) || is_valid_host_header(authority);
+}
+
+}  // namespace
 
 http_submit_status binary_request_plan::prepare(std::uint64_t limit, http_request_target_policy target_policy, http_submit_status extended_connect) noexcept {
     constexpr auto invalid = http_submit_status::invalid_message;
@@ -159,12 +186,7 @@ http_submit_status binary_request_plan::prepare(std::uint64_t limit, http_reques
         }
     }
 
-    // RFC 9114 §4.3.1: :authority may be omitted, but never sent empty.
-    if (version_ == http_protocol_version::http3 && authority_ && authority_->empty()) {
-        return invalid;
-    }
-    if (!is_valid_uri_scheme(scheme) || (authority_ && !is_valid_uri_authority_for_scheme(scheme, *authority_)) ||
-        !http_binary_request_path_matches_method_and_scheme(method_, scheme, path) || (!path.empty() && path != "*" && !is_valid_binary_request_path_components(path, target_policy))) {
+    if (!is_valid_uri_scheme(scheme) || (!path.empty() && path != "*" && !is_valid_binary_request_path_components(path, target_policy))) {
         return invalid;
     }
     if (!budget.add(":method", method) || !budget.add(":scheme", scheme) || (authority_ && !budget.add(":authority", *authority_)) || !budget.add(":path", path)) {
@@ -211,6 +233,7 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
     request_field_state fields{request_field_framing::binary, http_field_list_role::sender, source, request_.method_.view()};
     std::size_t materialized = static_cast<std::size_t>(request_.expectation_ == http_client_request_expectation::continue_) + static_cast<std::size_t>(length_size_ != 0);
     bool has_cookie = false;
+    auto authority = authority_;
     const auto accept = [&](const auto& line) noexcept {
         const auto name = line.name();
         const auto value = line.value();
@@ -231,6 +254,9 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
             }
             if (!valid_binary_host(version_, scheme, authority_, value)) {
                 return false;
+            }
+            if (!authority && !value.empty()) {
+                authority = value;
             }
             if (source == http_request_field_source::generated) {
                 generated_host_ = value;
@@ -267,11 +293,10 @@ bool binary_request_plan::prepare_fields(binary_field_section_size& budget, http
         return false;
     }
     has_etag_ = fields.seen(http_field_kind::etag);
-    // Direct HTTP/2 requests use :authority; HTTP/3 also allows Host alone.
-    const bool has_host = fields.seen(http_field_kind::host);
-    if (!binary_request_has_required_authority(version_, scheme, request_.target_, authority_.has_value() || (version_ == http_protocol_version::http3 && has_host))) {
+    if (!scheme.empty() && !valid_binary_target(version_, method_, scheme, request_.target_, authority)) {
         return false;
     }
+    const bool has_host = fields.seen(http_field_kind::host);
     // RFC 9110 §7.2: a user agent still sends Host when no :authority
     // carries it. HTTP/3 explicitly omits both for authority-less URIs.
     emit_empty_host_ = version_ == http_protocol_version::http2 && source == http_request_field_source::generated && !authority_ && !has_host;
@@ -411,9 +436,6 @@ bool binary_request_head_decoder::accept_header(std::string_view name, std::stri
             if (event_.has_authority_) {
                 return false;
             }
-            // :scheme can follow :authority. Check scheme-specific forms
-            // (e.g. FTP userinfo) once all pseudo-fields have arrived.
-            authority_is_host_ = is_valid_host_header(value);
             event_.authority_ = value;
             event_.has_authority_ = true;
             record_pseudo(http_request_pseudo_header::authority);
@@ -485,16 +507,11 @@ bool binary_request_head_decoder::finalize(completion_options options) {
             return false;
         }
     } else {
-        if (scheme_value.empty() || !has_path_ ||
-            (event_.has_authority_ && (authority_value.empty() || !authority_is_host_) && !is_valid_uri_authority_for_scheme(scheme_value, authority_value)) ||
-            !http_binary_request_path_matches_method_and_scheme(event_.known_method_, scheme_value, path_value)) {
+        const auto authority = event_.has_authority_ || !event_.host_value().empty() ? std::optional(event_.authority()) : std::nullopt;
+        if (scheme_value.empty() || !has_path_ || !valid_binary_target(event_.protocol_version_, event_.known_method_, scheme_value, path_value, authority)) {
             return false;
         }
-        if (extended) {
-            if (!options.enable_connect_protocol_ || !connect_method || !event_.has_authority_ || !is_valid_extended_connect_scheme(event_.protocol_, scheme_value)) {
-                return false;
-            }
-        } else if (!binary_request_has_required_authority(event_.protocol_version_, scheme_value, path_value, event_.has_authority_ || !event_.host_value().empty())) {
+        if (extended && (!options.enable_connect_protocol_ || !connect_method || !event_.has_authority_ || !is_valid_extended_connect_scheme(event_.protocol_, scheme_value))) {
             return false;
         }
     }
@@ -509,7 +526,7 @@ bool binary_request_head_decoder::finalize(completion_options options) {
             return false;
         }
     }
-    event_.synthesize_host_ = !event_.has_host() && authority_is_host_;
+    event_.synthesize_host_ = !event_.has_host() && event_.has_authority_ && binary_authority_can_supply_host(scheme_value, authority_value);
     if (event_.headers_.size() + static_cast<std::size_t>(event_.synthesize_host_) + static_cast<std::size_t>(!event_.cookie_.empty()) > max_http_header_fields) {
         return false;
     }

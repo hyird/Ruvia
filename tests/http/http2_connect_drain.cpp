@@ -930,6 +930,19 @@ TEST(Ruvia, http2_request_te_list_round_trips_with_exact_wire_budget) {
     EXPECT_EQ(request_header(*head, "te"), "trailers");
 }
 
+TEST(Ruvia, http2_file_target_rejects_non_host_authority_and_non_absolute_path) {
+    http2_pair peers;
+    std::uint32_t id = 1;
+    for (const auto& [authority, path] : std::to_array<std::pair<std::string_view, std::string_view>>({{"host:80", "/item"}, {"user@host", "/item"}, {"host", ""}, {"host", "//item"}, {"host", "/item?"}})) {
+        EXPECT_TRUE(rejected_with(peers.client_.submit_request_head({.scheme_ = "FiLe", .authority_ = authority, .target_ = path}), ruvia::http_submit_status::invalid_message));
+        const auto block = encode_headers({{":method", "GET"}, {":authority", authority}, {":path", path}, {":scheme", "FiLe"}});
+        ASSERT_EQ(feed_wire(peers.server_, make_frame(ruvia::http2_frame_type::headers, flag_end_headers | flag_end_stream, id, block)), ruvia::http2_feed_status::accepted);
+        EXPECT_FALSE(take_request_head(peers.server_));
+        EXPECT_EQ(ruvia::test::drain_output(peers.server_), rst_stream_frame(id, ruvia::http2_error_code::protocol_error));
+        id += 2;
+    }
+}
+
 TEST(Ruvia, http2_empty_file_authority_round_trips_with_materialized_host) {
     http2_pair peers;
     (void)peers.send_request({.scheme_ = "file", .authority_ = "", .target_ = "/item"});
