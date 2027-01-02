@@ -29,6 +29,7 @@
 #include "server/connection/inbound_buffer_ops.h"
 #include "server/connection/worker_connections.h"
 #include "server/server_options.h"
+#include "teardown_failure.h"
 #include "transport/asio_ip_endpoint.h"
 #include "transport/inbound_buffer.h"
 #include "transport/tcp/duplex_byte_lane.h"
@@ -290,7 +291,11 @@ task<void> worker_connections::serve_connection(stream_type& stream, tcp_socket_
         if (failure != nullptr) {
             tls_output->abort();
         }
-        co_await tls_output->join();
+        try {
+            co_await tls_output->join();
+        } catch (...) {
+            record_teardown_failure(failure, std::current_exception(), "server connection TLS writer");
+        }
     }
     if (failure != nullptr) {
         std::rethrow_exception(failure);

@@ -145,12 +145,8 @@ public:
         (void)socket_.cancel(error);
     }
     void close(std::error_code& error) noexcept {
-        cancelled_ = true;
-        if (writes_ != 0) {
-            write_failed_ = true;
-        }
         std::error_code ignored;
-        (void)socket_.cancel(ignored);
+        cancel(ignored);
         (void)socket_.close(error);
     }
     void reset() noexcept {
@@ -295,7 +291,6 @@ struct client_tcp_transport::stream_state final {
         tls_stream_.lowest_layer().cancel(error);
     }
     void close(std::error_code& error) noexcept {
-        tls_stream_.lowest_layer().cancel(error);
         tls_stream_.lowest_layer().close(error);
     }
 
@@ -331,9 +326,8 @@ struct client_tcp_transport::stream_state final {
         (void)socket_.cancel(error);
     }
     void close(std::error_code& error) noexcept {
-        tls_engine_.mark_cancelled();
         std::error_code ignored;
-        (void)socket_.cancel(ignored);
+        cancel(ignored);
         (void)socket_.close(error);
     }
 

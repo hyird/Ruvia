@@ -707,6 +707,32 @@ TEST(Ruvia, stop_registration_rebind_during_displaced_source_release_takes_prece
     EXPECT_EQ(calls, 1);
 }
 
+TEST(Ruvia, stop_registration_destruction_rejects_rebind_during_anchor_release) {
+    ruvia::stop_source replacement;
+    std::optional<ruvia::stop_registration> registration(std::in_place);
+    {
+        ruvia::stop_source original;
+        original.token().register_callback(*registration, []() noexcept {});
+        registration->reset();
+    }
+
+    bool reentered = false;
+    bool linked = false;
+    const auto rebind = [&slot = *registration, token = replacement.token(), &reentered, &linked] {
+        reentered = true;
+        slot.reset();
+        token.register_callback(slot, []() noexcept {
+            ADD_FAILURE() << "retiring registration accepted a replacement";
+        });
+        linked = slot.registered();
+    };
+    before_deallocation = rebind;
+    registration.reset();
+    before_deallocation = nullptr;
+    EXPECT_TRUE(reentered);
+    EXPECT_FALSE(linked);
+}
+
 TEST(RuviaDeathTest, rebound_stop_callback_can_request_stop_during_state_retirement) {
     const auto verify = [] {
         ruvia::test::arm_death_watchdog();

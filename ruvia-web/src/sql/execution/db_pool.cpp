@@ -891,16 +891,21 @@ public:
         }
     }
 
-    task<void> recover(std::exception_ptr& failure) {
+    task<void> recover(std::exception_ptr& failure, const stop_token& stop) {
         const auto index = statement_.connection_.slot();
         auto& slot = pool_.slot(index);
-        if (statement_.recovery_ == db_transaction_recovery::discard_lease || !slot.connected_ || !db_slot_reusable_after(failure) || pool_.leases_.closing() || slot.close_requested_) {
+        // A buffered rejection can beat the worker's queued cancellation.
+        // Keep the original error, but never start recovery or retain a lease
+        // after its caller stopped or the operation budget expired.
+        if (statement_.recovery_ == db_transaction_recovery::discard_lease || !slot.connected_ || !db_slot_reusable_after(failure) || pool_.leases_.closing() || slot.close_requested_ || stop.stop_requested() || command_timeout_.expired()) {
             co_return;
         }
         if (statement_.recovery_ == db_transaction_recovery::retire_lease || (statement_.recovery_ == db_transaction_recovery::recover_at_savepoint && statement_.ended_transaction_)) {
             try {
                 pool_.leases_.throw_if_aborted(index);
-                (void)co_await finish(timeout_.constrained_by(pool_.config_.command_timeout_), nullptr);
+                const auto rollback_timeout = timeout_.constrained_by(pool_.config_.command_timeout_);
+                (void)co_await finish(rollback_timeout, nullptr);
+                pool_.check_operation(rollback_timeout, stop);
             } catch (const std::bad_alloc&) {
                 throw;
             } catch (...) {
@@ -925,11 +930,10 @@ public:
             if constexpr (driver_type::driver == db_driver::mariadb) {
                 // A failed command's status flags are stale. Do not give the
                 // probe a fresh command budget.
-                if (!command_timeout_.expired()) {
-                    pool_.leases_.throw_if_aborted(index);
-                    const auto rows = co_await driver_type::query(pool_, index, "SELECT @@in_transaction", {}, command_timeout_, db_statement_policy::unnamed_one_shot);
-                    open = db_result_access::single_field(rows).template as<bool>();
-                }
+                pool_.leases_.throw_if_aborted(index);
+                const auto rows = co_await driver_type::query(pool_, index, "SELECT @@in_transaction", {}, command_timeout_, db_statement_policy::unnamed_one_shot);
+                pool_.check_operation(command_timeout_, stop);
+                open = db_result_access::single_field(rows).template as<bool>();
             } else {
                 open = driver_type::transaction_open(*slot.connection_);
             }
@@ -1050,7 +1054,7 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
     }
     std::string().swap(sql);
     std::vector<db_value>().swap(params);
-    co_await operation.recover(failure);
+    co_await operation.recover(failure, options.stop_token_);
     std::rethrow_exception(failure);
 }
 
@@ -1097,7 +1101,7 @@ task<std::vector<db_pipeline_result>> db_pool<driver_type>::execute_pipeline_on_
         operation.deliver(options.stop_token_);
         co_return results;
     }
-    co_await operation.recover(failure);
+    co_await operation.recover(failure, options.stop_token_);
     std::rethrow_exception(failure);
 }
 
@@ -1174,7 +1178,7 @@ task<void> db_pool<driver_type>::finish_transaction(db_connection_lease& connect
         failure = std::current_exception();
     }
     if (failure != nullptr) {
-        co_await operation.recover(failure);
+        co_await operation.recover(failure, options.stop_token_);
         std::rethrow_exception(failure);
     }
     operation.release();

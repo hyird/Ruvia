@@ -63,6 +63,21 @@ struct redis_pool::shared_slot_group final {
         return lease_ && !connecting_ && !closing_ && !stalled() && pending_ < redis_pool::pipeline_depth;
     }
 
+    void settle_pending(const std::exception_ptr& failure = {}) noexcept {
+        closing_ = true;
+        for (std::size_t offset = 0; offset < pending_; ++offset) {
+            const auto idx = (head_ + offset) % pipeline_depth;
+            if (auto* member = std::exchange(records_[idx], nullptr)) {
+                member->timer_.cancel();
+                member->phase_ = shared_phase::settled;
+                member->failure_ = failure;
+                member->settle(failure ? shared_event::failed : shared_event::closing);
+            }
+        }
+        live_members_ = 0;
+        state_changed_.notify();
+    }
+
     std::array<shared_member*, redis_pool::pipeline_depth> records_{};
     std::size_t head_{0};
     std::size_t pending_{0};
@@ -202,18 +217,8 @@ void redis_pool::close_now() noexcept {
         if (allow_sharing_) {
             admission_.load_.remove(slot);
             auto& group = *shared_groups_[slot];
-            if (group.lease_) {
-                group.closing_ = true;
-                for (std::size_t offset = 0; offset < group.pending_; ++offset) {
-                    const auto idx = (group.head_ + offset) % pipeline_depth;
-                    if (auto* member = std::exchange(group.records_[idx], nullptr)) {
-                        member->timer_.cancel();
-                        member->phase_ = shared_phase::settled;
-                        member->settle(shared_event::closing);
-                    }
-                }
-                group.live_members_ = 0;
-                group.state_changed_.notify();
+            if (group.lease_ && !group.closing_) {
+                group.settle_pending();
             }
         }
     }
@@ -457,20 +462,8 @@ void redis_pool::abandon_shared_member(shared_member& member, client_abort_reaso
 
 void redis_pool::fail_shared_group(std::size_t slot, const std::exception_ptr& failure) noexcept {
     admission_.load_.remove(slot);
-    auto& group = *shared_groups_[slot];
-    group.closing_ = true;
     connections_[slot]->close();
-    for (std::size_t offset = 0; offset < group.pending_; ++offset) {
-        const auto idx = (group.head_ + offset) % pipeline_depth;
-        if (auto* member = std::exchange(group.records_[idx], nullptr)) {
-            member->timer_.cancel();
-            member->phase_ = shared_phase::settled;
-            member->failure_ = failure;
-            member->settle(shared_event::failed);
-        }
-    }
-    group.live_members_ = 0;
-    group.state_changed_.notify();
+    shared_groups_[slot]->settle_pending(failure);
 }
 
 task<void> redis_pool::flush_shared_writes(std::size_t slot, shared_write_start start) {

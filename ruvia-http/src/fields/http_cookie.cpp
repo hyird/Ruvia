@@ -699,31 +699,26 @@ std::optional<std::chrono::sys_seconds> parse_cookie_date(std::string_view value
     return std::chrono::sys_seconds{std::chrono::seconds{*parsed_time}};
 }
 
-bool valid_generated_attributes(std::string_view attributes, generated_cookie_attributes& parsed) noexcept {
-    // Reject duplicate attribute names, including extensions. Rescan earlier
-    // names only on a hash hit, keeping single-field validation allocation-free.
-    auto remaining = attributes;
-    std::uint64_t seen = 0;
-    while (!remaining.empty()) {
-        const auto offset = attributes.size() - remaining.size();
-        const auto member = take_cookie_attribute(remaining);
-        const auto name = cookie_attribute_name(member);
-        if (!valid_generated_attribute(name, member, parsed)) {
-            return false;
-        }
+// RFC 10025 §4.1.1: extension names must also be unique. Only a hash
+// hit requires scanning the attributes already accepted for this field.
+class cookie_attribute_names final {
+public:
+    [[nodiscard]] bool accept(std::string_view name, std::string_view earlier) noexcept {
         const auto bit = std::uint64_t{1} << (detail::http_ascii_case_insensitive_hash(name) & 63U);
-        if ((seen & bit) != 0) {
-            auto earlier = attributes.substr(0, offset);
+        if ((seen_ & bit) != 0) {
             while (!earlier.empty()) {
                 if (http_ascii_equals_ignore_case(name, cookie_attribute_name(take_cookie_attribute(earlier)))) {
                     return false;
                 }
             }
         }
-        seen |= bit;
+        seen_ |= bit;
+        return true;
     }
-    return true;
-}
+
+private:
+    std::uint64_t seen_{};
+};
 
 }  // namespace
 
@@ -735,8 +730,16 @@ bool detail::valid_generated_set_cookie(std::string_view value) noexcept {
     }
 
     generated_cookie_attributes parsed;
-    if (!valid_generated_attributes(value.substr(pair.size()), parsed)) {
-        return false;
+    cookie_attribute_names names;
+    const auto attributes = value.substr(pair.size());
+    auto remaining = attributes;
+    while (!remaining.empty()) {
+        const auto earlier = attributes.substr(0, attributes.size() - remaining.size());
+        const auto member = take_cookie_attribute(remaining);
+        const auto name = cookie_attribute_name(member);
+        if (!valid_generated_attribute(name, member, parsed) || !names.accept(name, earlier)) {
+            return false;
+        }
     }
     // RFC 10025 §§4.1.3, 5.7: attribute order does not affect storage.
     const auto prefix = cookie_name_prefix(pair.substr(0, equals));
@@ -848,17 +851,18 @@ tl::expected<std::string, set_cookie_rewrite_error> http_set_cookie_view::rewrit
 
         // Unknown attributes (including Priority) are opaque. Copy them in
         // order, without re-emitting any recognized attribute from the input.
+        cookie_attribute_names names;
         auto tail = extension_tail_;
         while (!tail.empty()) {
             const auto member = *scan_set_cookie_member(tail);
             const auto text = http_trim_ows(member.raw_);
-            if (!text.empty() && !member.oversized_attribute() && classify_cookie_attribute(member.name_) == cookie_attribute_kind::extension) {
-                wire.append("; ").append(text);
+            if (text.empty() || member.oversized_attribute() || classify_cookie_attribute(member.name_) != cookie_attribute_kind::extension) {
+                continue;
             }
-        }
-        generated_cookie_attributes parsed;
-        if (!valid_generated_attributes(std::string_view(wire).substr(plan.size()), parsed)) {
-            return tl::unexpected(error::invalid_extension);
+            if (!detail::is_valid_cookie_attribute(text) || !names.accept(member.name_, std::string_view(wire).substr(plan.size()))) {
+                return tl::unexpected(error::invalid_extension);
+            }
+            wire.append("; ").append(text);
         }
         return wire;
     } catch (const std::invalid_argument&) {

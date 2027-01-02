@@ -65,22 +65,23 @@ public:
             throw std::logic_error("capsule stream is closed");
         }
     }
-    [[nodiscard]] bool tunnel_aborted() const noexcept {
-        return memory_pin_ ? memory_pin_->state_->flags_.abandoned_ : tunnel_->aborted();
-    }
     [[nodiscard]] std::error_code read_error() const {
         // Abort discards queued input, but cleanup after a failed operation
         // must not replace the transport error with cancellation. Cached EOF
         // also bypasses the transport while the send half can still fail.
-        const bool aborted = tunnel_aborted();
-        if ((aborted || lane_.receive_ended()) && memory_pin_ && memory_pin_->state_->failure_) {
-            try {
-                std::rethrow_exception(memory_pin_->state_->failure_);
-            } catch (const client_failure_exception& error) {
-                return error.code();
-            }
+        if (!memory_pin_) {
+            return tunnel_->aborted() ? std::make_error_code(std::errc::operation_canceled) : std::error_code{};
         }
-        return aborted ? std::make_error_code(std::errc::operation_canceled) : std::error_code{};
+        try {
+            const auto& state = *memory_pin_->state_;
+            state.throw_if_tunnel_aborted();
+            if (lane_.receive_ended()) {
+                state.rethrow_response_failure();
+            }
+        } catch (const client_failure_exception& error) {
+            return error.code();
+        }
+        return {};
     }
     [[nodiscard]] lane_lease claim_lane(bool output) {
         constexpr const char* message = "capsule stream operation is already active";
@@ -144,9 +145,7 @@ public:
         }
         // Abort ends I/O, not the adapter's lifetime. Cold operations must
         // observe the same cancellation as an abort on the underlying tunnel.
-        if (!tunnel_aborted()) {
-            tunnel_->abort_(tunnel_->target_, malformed);
-        }
+        tunnel_->abort_(tunnel_->target_, malformed);
     }
     void clear_input() noexcept {
         input_ = {};

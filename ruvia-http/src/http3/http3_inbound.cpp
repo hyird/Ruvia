@@ -473,7 +473,10 @@ http3_transport_status http3_connection::impl::shutdown_stream(std::int64_t stre
         // RESET_STREAM and STOP_SENDING terminate independent halves. A
         // duplicate must not cancel QPACK again or reclassify a cancellation
         // as a retryable rejection (RFC 9000 §§3.2–3.5, RFC 9114 §4.1.1).
-        if (halves.read_ ? stream->message_.read_aborted() : stream->write_aborted()) {
+        // Data Read is terminal (RFC 9000 §3.2). A transport FIN alone
+        // is not enough: blocked QPACK sections can still need cancellation
+        // (RFC 9204 §2.2.2.2).
+        if (halves.read_ ? !stream->message_.read_open() : stream->write_aborted()) {
             return http3_transport_status::accepted;
         }
         progress_.mark_stream(static_cast<http_stream_id>(stream_id));

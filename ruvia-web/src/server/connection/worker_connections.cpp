@@ -459,10 +459,20 @@ void worker_connections::close_listener_sockets(listener& configured) noexcept {
 task<void> worker_connections::retire_listener(std::size_t index) {
     auto& configured = *listeners_[index];
     co_await configured.retired_.wait();
-    co_await configured.tasks_.join();
+    std::exception_ptr failure;
+    try {
+        co_await configured.tasks_.join();
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    // A child failure is reported after retirement. Release the rollback
+    // receipt and slot before propagating it to the worker's task group.
     listeners_[index].reset();
     while (!listeners_.empty() && listeners_.back() == nullptr) {
         listeners_.pop_back();
+    }
+    if (failure) {
+        std::rethrow_exception(failure);
     }
 }
 void worker_connections::stop() noexcept {

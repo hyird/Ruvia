@@ -937,11 +937,12 @@ void detail::http_client_response_state::throw_if_read_interrupted() const {
 }
 
 void detail::http_client_response_state::throw_if_tunnel_aborted() const {
-    // A local abort wins over queued data and peer FIN, even before the
-    // exchange publishes its terminal failure.
-    if (flags_.abandoned_ && accepted_tunnel()) {
-        rethrow_response_failure();
-        throw make_response_error(std::make_error_code(std::errc::operation_canceled), "HTTP client tunnel aborted");
+    // Closing a half-open HTTP/1 tunnel stops its writer synchronously.
+    // Don't deliver queued data or a cached FIN while the exchange is
+    // still joining that writer and hasn't published its failure yet.
+    const auto* value = accepted_tunnel();
+    if (value && (flags_.abandoned_ || value->output_.abort_reason_ != client_abort_reason::none)) {
+        throw_output_stopped();
     }
 }
 

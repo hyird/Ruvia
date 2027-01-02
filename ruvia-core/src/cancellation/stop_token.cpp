@@ -423,6 +423,12 @@ stop_registration::~stop_registration() {
     // Adopt the registration's reference before a callback target retires.
     const detail::stop_state_ref anchor(invocation_state_.load(std::memory_order_acquire));
     unlink_and_join(retirement::destroy);
+    if (anchor) {
+        // Even an idle registration can own its first source's last reference.
+        // Its deallocator may reenter reset or try to link this dying node.
+        phase_.store(registration_phase_type::resetting, std::memory_order_release);
+        invocation_state_.store(nullptr, std::memory_order_release);
+    }
 }
 
 void stop_registration::reset() noexcept {
@@ -437,12 +443,13 @@ detail::stop_state_ref stop_registration::unlink_and_join(retirement mode) noexc
     }
 
     auto* anchor_header = invocation_state_.load(std::memory_order_acquire);
-    if (anchor_header == nullptr) {
-        if (phase_.load(std::memory_order_acquire) == registration_phase_type::idle) {
-            return {};
-        }
-        // Entering a non-idle phase publishes the anchor first.
+    if (anchor_header == nullptr && phase_.load(std::memory_order_acquire) != registration_phase_type::idle) {
+        // A racing registration publishes its anchor before leaving idle.
+        // Destruction clears it permanently before the last release.
         anchor_header = invocation_state_.load(std::memory_order_acquire);
+    }
+    if (anchor_header == nullptr) {
+        return {};
     }
 
     auto* const anchor = detail::as_stop_state(anchor_header);

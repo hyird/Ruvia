@@ -39,6 +39,7 @@
 #include "server/multiplexed/multiplexed_session_dispatch.h"
 #include "server/multiplexed/multiplexed_stream_state.h"
 #include "server/server_options.h"
+#include "teardown_failure.h"
 #include "transport/quic/http3_quic_connection.h"
 #include "transport/tls/tls.h"
 #include "transport/tls/tls_server.h"
@@ -546,7 +547,11 @@ task<void> http3_session::run() {
     terminate(std::make_error_code(std::errc::connection_aborted));
     drain_timer_.cancel();
     timer_.cancel();
-    co_await session_.tasks_.join();
+    try {
+        co_await session_.tasks_.join();
+    } catch (...) {
+        record_teardown_failure(failure, std::current_exception(), "HTTP/3 session teardown");
+    }
     if (failure != nullptr) {
         std::rethrow_exception(failure);
     }

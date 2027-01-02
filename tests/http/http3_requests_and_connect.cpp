@@ -1017,6 +1017,29 @@ TEST(Ruvia, http3_connect_defers_optimistic_fin_until_the_server_decides) {
     }
 }
 
+TEST(Ruvia, http3_read_shutdown_preserves_a_completed_connect_half) {
+    for (const bool peer_reset : {false, true}) {
+        http3_peers peers;
+        ASSERT_TRUE(peers.exchange_settings());
+        ASSERT_TRUE(peers.deliver_request_head(0, {.method_ = "CONNECT", .authority_ = "example.test:443"}));
+        ASSERT_EQ(peers.client_.finish_stream(0), ruvia::http_finish_status::accepted);
+        http3_event_log server;
+        ASSERT_TRUE(peers.to_server(server));
+        ASSERT_FALSE(server.tunnel_ended(0));
+
+        // The request has finished decoding. Its FIN is waiting only for
+        // the CONNECT decision, not for another read or QPACK instruction.
+        const auto error = peer_reset ? std::optional{ruvia::http3_error_code::request_cancelled} : std::nullopt;
+        ASSERT_EQ(peers.server_.shutdown_stream_read(0, error), ruvia::http3_transport_status::accepted);
+        EXPECT_FALSE(peers.server_.next_event());
+        ruvia::http_response response;
+        ASSERT_TRUE(peers.server_.submit_connect_response_head(0, response));
+        drain_events(peers.server_, server);
+        EXPECT_EQ(server.sequence_, "E");
+        EXPECT_TRUE(server.tunnel_ended(0));
+    }
+}
+
 TEST(Ruvia, http3_connect_fin_is_directional_and_rejection_finishes_a_stalled_writer) {
     for (const bool accept : {false, true}) {
         http3_peers peers;
