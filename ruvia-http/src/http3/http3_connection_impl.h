@@ -214,7 +214,7 @@ public:
             return !write_aborted() && write_phase_ != write_phase::fin_committed;
         }
         [[nodiscard]] bool awaiting_response_head() const noexcept {
-            return message_.head_submitted() && message_.read_open() && !message_.received_any_response_head();
+            return message_.head_submitted() && message_.read_open() && !decoding_section_ && !message_.received_any_response_head();
         }
         [[nodiscard]] bool unprocessed() const noexcept {
             return disposition_ == stream_disposition::unprocessed;

@@ -19,6 +19,12 @@ enum class route_segment_kind : std::uint8_t { literal,
     return !segment.empty() && segment.front() == ':' ? route_segment_kind::param : route_segment_kind::literal;
 }
 
+// Only a final wildcard captures a path. A named parameter such as ":*"
+// still captures a single segment, regardless of its lookup name.
+[[nodiscard]] constexpr url_decode_mode route_capture_mode(std::string_view pattern, std::size_t index, std::size_t count) noexcept {
+    return index + 1 == count && pattern.ends_with("/*") ? url_decode_mode::path : url_decode_mode::percent;
+}
+
 [[nodiscard]] inline bool is_dot_segment(std::string_view segment) noexcept {
     // The longest spelling is "%2E%2E"; the size check keeps ordinary segments cheap.
     return !segment.empty() && segment.size() <= 6 && (uri_paths_equivalent(segment, ".") || uri_paths_equivalent(segment, ".."));

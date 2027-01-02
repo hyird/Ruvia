@@ -375,7 +375,6 @@ void http3_client_connection::session::cancel(http3_client_stream& item, std::er
     reset_stream(item, reset_code);
     item.response_.request_informational_stop();
     changed_.notify();
-    writer_.notify();
     item.signal_.notify();
 }
 
@@ -1056,7 +1055,9 @@ task<bool> http3_client_stream::send_body(std::string_view bytes) {
         bytes.remove_prefix(sent.consumed_bytes_);
         owner_.pool_.wire_counters().sent_ += sent.consumed_bytes_;
         if (!bytes.empty()) {
-            owner_.writer_.notify();
+            if (sent.consumed_bytes_ != 0) {
+                owner_.writer_.notify();
+            }
             co_await signal_.wait();
         }
     }

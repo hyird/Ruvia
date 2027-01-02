@@ -286,6 +286,32 @@ TEST(Ruvia, worker_queue_fairness_factory_admission_and_asio_interop) {
     }
 }
 
+TEST(Ruvia, nested_completion_failure_retires_unstarted_batch_tail) {
+    std::exception_ptr failure;
+    ruvia::test::handoff_worker owner({.blocking_pool_ = nullptr, .failure_ = [&failure](std::exception_ptr error) noexcept {
+        failure = std::move(error);
+    }});
+    bool ran = false;
+    auto payload = std::make_shared<int>(1);
+    const std::weak_ptr lifetime = payload;
+    ASSERT_TRUE(owner.worker_.post([&owner, &failure] {
+        owner.io_.poll();
+        EXPECT_NE(failure, nullptr);
+    }).accepted());
+    ASSERT_TRUE(owner.worker_.post([&ran, held = std::move(payload)] {
+        (void)held;
+        ran = true;
+    }).accepted());
+    ASSERT_TRUE(owner.worker_.defer_completion([] {
+        throw std::range_error("nested completion failed");
+    }));
+    owner.attachment_.run();
+    ASSERT_NE(failure, nullptr);
+    EXPECT_THROW(std::rethrow_exception(failure), std::range_error);
+    EXPECT_FALSE(ran);
+    EXPECT_TRUE(lifetime.expired());
+}
+
 TEST(Ruvia, worker_completion_lane_resume_and_failure_drain) {
     using namespace ruvia::test::worker_queue_tests;
 
@@ -717,6 +743,14 @@ TEST(Ruvia, move_only_function_and_function_ref_contracts) {
     };
     const ruvia::function_ref<int(move_counted) noexcept> view(consume);
     EXPECT_EQ(view(move_counted(4)), 41);
+    static_assert(!supports_from_function<ruvia::function_ref<int(int)>, static_cast<decltype(&double_value)>(nullptr)>);
+    struct mutable_target final {
+        int calls_{0};
+        void operator()() {
+            ++calls_;
+        }
+    };
+    static_assert(!supports_from_function<plain_ref, mutable_target{}>);
     constexpr auto fn_view = ruvia::function_ref<int(int) noexcept>::from_function<&double_value>();
     constexpr ruvia::function_ref<int(int)> relaxed_fn = fn_view;
     static_assert(static_cast<bool>(relaxed_fn));

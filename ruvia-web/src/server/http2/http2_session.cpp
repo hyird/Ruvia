@@ -313,9 +313,10 @@ void http2_sans_io_session_engine::finish_drain_if_ready() noexcept {
     // final one (after the round trip or its time bound) lets the connection close.
     // A write in flight still owns the socket; its completion re-checks.
     const auto on_clean = [this]() noexcept {
+        // A successful read can already be queued when cancel() runs. Publish
+        // termination first so that completion cannot start another read.
         drain_finished_ = true;
-        std::error_code error;
-        socket_.cancel(error);
+        terminate(std::make_error_code(std::errc::operation_canceled));
     };
     const auto on_timeout = [this]() noexcept {
         // A connection timeout's drain reached its bound with the write side

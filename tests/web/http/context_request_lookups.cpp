@@ -627,6 +627,27 @@ TEST(Ruvia, context_response_builders_headers_overrides_and_owned_fields) {
     EXPECT_THROW((void)ruvia::response::readiness({.state_ = static_cast<ruvia::readiness_state>(std::uint8_t{0xFF})}), std::invalid_argument);
 }
 
+TEST(Ruvia, context_error_overlay_distinguishes_omitted_and_empty_priority) {
+    ruvia::test_app app;
+    app.on_error([](ruvia::context&, ruvia::http_error_view error) -> ruvia::task<ruvia::http_response> {
+        co_return ruvia::response::text("handled", {.status_ = error.status(), .priority_ = ruvia::http_priority_fields{.urgency_ = 1}});
+    });
+    app.routes([](ruvia::routes& routes) {
+        routes.get("/keep", [](ruvia::buffered_context& c) {
+            return c.response().invoke_error(ruvia::http_status::conflict);
+        });
+        routes.get("/clear", [](ruvia::buffered_context& c) {
+            return c.response().invoke_error(ruvia::http_status::conflict, {.priority_ = ruvia::http_priority_fields{}});
+        });
+    });
+    const auto kept = app.dispatch(ruvia::test_request::get("/keep"));
+    EXPECT_EQ(kept.header("Priority"), "u=1");
+    const auto cleared = app.dispatch(ruvia::test_request::get("/clear"));
+    EXPECT_EQ(cleared.status(), ruvia::http_status::conflict);
+    EXPECT_EQ(cleared.body(), "handled");
+    EXPECT_FALSE(cleared.header("Priority"));
+}
+
 TEST(Ruvia, web_error_codes_exception_text_and_large_validation_issue_lists) {
     EXPECT_EQ(default_error_code(ruvia::http_status::bad_request), "bad_request");
     EXPECT_EQ(default_error_code(ruvia::http_status::not_found), "not_found");

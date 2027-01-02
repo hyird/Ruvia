@@ -811,6 +811,7 @@ TEST(Ruvia, generated_fields_respect_request_and_response_roles) {
 }
 
 TEST(Ruvia, generated_from_contains_one_rfc5322_mailbox) {
+    EXPECT_TRUE(is_valid_http_request_application_field("From", R"(a@b (east\, west))"));
     for (const auto value : {"spider-admin@example.org", "a.b+c/=?{}@sub.example", "<robot@example.org>", "Web Robot <bot@[IPv6:2001:db8::1]>", R"("Last, First" <"a@b\"c"@example.org>)", R"((owner) a (b(c\))) @ [127.0.0.1] (team))", "\"\"@example", "Bot\t(comment) <user@host>"}) {
         EXPECT_TRUE(is_valid_http_request_application_field("fRoM", value)) << value;
     }
@@ -846,7 +847,7 @@ TEST(Ruvia, generated_products_require_a_first_product_and_separated_comments) {
         EXPECT_TRUE(is_valid_http_request_application_field("User-Agent", value));
         EXPECT_TRUE(is_valid_http_response_field("Server", value));
     }
-    for (const auto value : {"", "(comment)", "tool/", "tool/1/2", "tool(v1)", "tool (v1)lib", "tool (a)(b)", "tool (nested (b)", "tool (a\\)", "tool (a\\", "tool () )", "tool, lib"}) {
+    for (const auto value : {"", "(comment)", "tool/", "tool/1/2", "tool(v1)", "tool (v1)lib", "tool (a)(b)", "tool (nested (b)", "tool (a\\)", "tool (a\\", "tool () )", "tool, lib", R"(tool (outer (a\,b)))", R"(tool (\"note\"))"}) {
         SCOPED_TRACE(value);
         EXPECT_FALSE(is_valid_http_request_application_field("user-agent", value));
         EXPECT_FALSE(is_valid_http_response_field("sErVeR", value));
@@ -859,7 +860,7 @@ TEST(Ruvia, generated_via_parses_protocol_received_by_and_nested_comments) {
         EXPECT_TRUE(is_valid_http_request_application_field("vIa", value));
         EXPECT_TRUE(is_valid_http_response_field("Via", value));
     }
-    for (const auto value : {",", "1.1", "/1.1 gw", "HTTP/ gw", "a/b/c gw", "1.1 :80", "1.1 gw:abc", "1.1 [bad]", "1.1 [2001:db8::7]:8080", "1.1 gw:80:90", "1.1 gw(extra)", "1.1 gw () ()", "1.1 gw (a,b", ",1.1 gw", "1.1 gw,", "1.1 gw,, 2 second"}) {
+    for (const auto value : {",", "1.1", "/1.1 gw", "HTTP/ gw", "a/b/c gw", "1.1 :80", "1.1 gw:abc", "1.1 [bad]", "1.1 [2001:db8::7]:8080", "1.1 gw:80:90", "1.1 gw(extra)", "1.1 gw () ()", "1.1 gw (a,b", R"(1.1 gw (a\,b))", ",1.1 gw", "1.1 gw,", "1.1 gw,, 2 second"}) {
         SCOPED_TRACE(value);
         EXPECT_FALSE(is_valid_http_request_application_field("Via", value));
         EXPECT_FALSE(is_valid_http_response_field("via", value));

@@ -281,8 +281,7 @@ json_node_kind mutable_json::kind() const noexcept {
     if (std::holds_alternative<std::unique_ptr<object_type>>(storage_)) {
         return json_node_kind::object;
     }
-    const auto& raw = std::get<raw_token>(storage_);
-    return raw.text_.empty() ? json_node_kind::null : raw.kind_;
+    return std::get<raw_token>(storage_).kind_;
 }
 
 mutable_json::object_type& mutable_json::as_object() & {
@@ -373,7 +372,7 @@ void mutable_json::append_to(std::string& output) const {
         return;
     }
     if (const auto* raw = std::get_if<raw_token>(&storage_)) {
-        output.append(raw->text_.empty() ? std::string_view("null") : std::string_view(raw->text_));
+        output.append(raw->text_);
         return;
     }
     if (const auto* items = std::get_if<array_type>(&storage_)) {
@@ -428,16 +427,11 @@ void mutable_json::append_to_sink(detail::json_indexing_wire_sink& sink) const {
         return;
     }
     if (const auto* raw = std::get_if<raw_token>(&storage_)) {
-        if (raw->text_.empty() || raw->kind_ == json_node_kind::null) {
-            sink.append_null();
-        } else if (raw->kind_ == json_node_kind::number) {
+        // Only numbers and strings retain their original token spelling.
+        if (raw->kind_ == json_node_kind::number) {
             sink.append_literal_number_token(raw->text_, raw->payload_ != 0);
-        } else if (raw->kind_ == json_node_kind::string) {
-            sink.append_raw_string_token(raw->text_, raw->payload_);
-        } else if (raw->kind_ == json_node_kind::boolean) {
-            sink.append_boolean(raw->text_ == "true");
         } else {
-            sink.append_null();
+            sink.append_raw_string_token(raw->text_, raw->payload_);
         }
         return;
     }

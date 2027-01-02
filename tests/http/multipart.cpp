@@ -329,6 +329,20 @@ TEST(Ruvia, multipart_disposition_reassembles_numbered_mime_parameters) {
     }
 }
 
+TEST(Ruvia, multipart_extended_parameters_check_charset_before_decoding) {
+    const auto options = make_options("b");
+    constexpr std::string_view wire =
+        "--b\r\nContent-Disposition: form-data; name*=ANSI_X3.4-1968''a%2Bb; filename*0*=''a; filename*1*=%7Cb\r\n\r\nx\r\n--b--\r\n";
+    expect_both_parsers(wire, options, std::array{expected_part{"a+b", "x", "a|b"}});
+
+    for (const auto charset : {"*", "utf|8", "utf{8", "utf}8"}) {
+        SCOPED_TRACE(charset);
+        const auto suffix = std::string(charset) + "''file\r\n\r\nx\r\n--b--\r\n";
+        expect_both_fail("--b\r\nContent-Disposition: form-data; name*=" + suffix, options, http_status::bad_request, {}, "multipart_invalid_content_disposition", true);
+        expect_both_fail("--b\r\nContent-Disposition: form-data; name=file\r\nContent-Type: text/plain; title*0*=" + suffix, options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
+    }
+}
+
 TEST(Ruvia, multipart_ignored_parameters_allow_empty_encoded_continuations) {
     constexpr std::string_view wire =
         "--b\r\nContent-Disposition: form-data; x*1*=; name=file; x*0=a\r\n"

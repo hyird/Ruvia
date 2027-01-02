@@ -620,7 +620,7 @@ bool detail::route_entry::accepts(std::span<const std::string_view> values) cons
     std::string decoded;
     for (const auto& binding : predicates_) {
         const auto& rule = *binding.rule_;
-        const auto mode = rule.name_ == "*" ? url_decode_mode::path : url_decode_mode::percent;
+        const auto mode = route_capture_mode(path_, binding.capture_, values.size());
         const auto value = decode_url_component(values[binding.capture_], decoded, mode);
         if (!value || !rule.test_(*value)) {
             return false;

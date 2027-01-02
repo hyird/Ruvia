@@ -287,7 +287,11 @@ void worker_dispatcher::drain() {
         auto& node = task_queue_.node_at(index);
         const auto next = node.next_;
         try {
-            node.task_();
+            // A nested context turn can fail while an earlier target runs
+            // or retires. Its shutdown cannot reach this spliced suffix.
+            if (!task_queue_.abandoning()) {
+                node.task_();
+            }
         } catch (...) {
             // Close admission before the failed target's destructor can
             // post more work. Keep its slot active through that reentry.

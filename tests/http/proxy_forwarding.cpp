@@ -238,9 +238,9 @@ TEST(RuviaHttpPublicApi, proxy_via_forwarding_and_list_field_combination) {
 
     // A forwarded Via can retain a legacy IP literal; newly generated
     // response fields use the current token grammar.
-    const std::array legacy{http_header_view{"Via", "1.1 [2001:db8::7]:8080 (build, 7)"}};
+    const std::array legacy{http_header_view{"Via", "1.1 [2001:db8::7]:8080 (build\\, 7)"}};
     origin.reset();
-    forward_h1(peer, {.headers_ = legacy}, origin_buf, origin, "\r\nVia: 1.1 [2001:db8::7]:8080 (build, 7)\r\n");
+    forward_h1(peer, {.headers_ = legacy}, origin_buf, origin, "\r\nVia: 1.1 [2001:db8::7]:8080 (build\\, 7)\r\n");
     auto upstream = make_client_response_parser(peer), client = make_client_response_parser(peer);
     const auto res_in = upstream.parse("HTTP/1.0 204 No Content\r\nVia: 1.1 edge:8080 (build, 7)\r\nvia: 1.0 ingress.test\r\n\r\n");
     const auto* parsed = res_in.get_if<http1_parsed_client_response_head>();

@@ -141,11 +141,13 @@ public:
     }
 
     void advance(counters& increments) {
+        std::optional<counters> retired;
         const std::unique_lock guard(generation_mutex_);
         std::size_t new_keys = 0;
-        std::uint64_t peak = floor_epoch_;
-        for (const auto& [name, count] : increments) {
-            const auto current = generation(name);
+        auto peak = peak_epoch_;
+        for (auto& [name, count] : increments) {
+            const auto it = generations_.find(name);
+            const auto current = it == generations_.end() ? floor_epoch_ : it->second;
             if (current > (std::numeric_limits<std::uint64_t>::max)() - count) {
                 throw std::overflow_error("database query cache generation overflow");
             }
@@ -153,37 +155,31 @@ public:
             if (next > peak) {
                 peak = next;
             }
-            if (generations_.find(name) == generations_.end()) {
+            if (it == generations_.end()) {
+                // New nodes transfer directly; existing nodes retain their delta.
+                count = next;
                 ++new_keys;
             }
         }
         // Bound generation counter cardinality: rolling floor_epoch_ strictly
         // above every existing generation immediately invalidates all prior
         // cached frames and in-flight CAS expectations without losing monotonicity.
-        if (generations_.size() + new_keys > max_generation_keys_) {
-            for (const auto& [existing_name, existing_gen] : generations_) {
-                (void)existing_name;
-                if (existing_gen > peak) {
-                    peak = existing_gen;
-                }
-            }
+        if (new_keys > max_generation_keys_ - generations_.size()) {
             if (peak == (std::numeric_limits<std::uint64_t>::max)()) {
                 throw std::overflow_error("database query cache generation overflow");
             }
+            // Retire the entire map in constant time; free its nodes after unlock.
+            generations_.swap(retired.emplace());
             floor_epoch_ = peak + 1;
-            generations_.clear();
+            peak_epoch_ = floor_epoch_;
             return;
         }
         // New nodes are already allocated. No partial advance on allocation failure.
-        for (auto& [name, count] : increments) {
-            if (generations_.find(name) == generations_.end()) {
-                count += floor_epoch_;
-            }
-        }
         generations_.merge(increments);
         for (const auto& [name, count] : increments) {
             generations_.find(name)->second += count;
         }
+        peak_epoch_ = peak;
     }
 
 private:
@@ -200,6 +196,8 @@ private:
     std::shared_mutex generation_mutex_;
     counters generations_;
     std::uint64_t floor_epoch_{0};
+    // Generations only increase between rollovers, so no rescan is needed.
+    std::uint64_t peak_epoch_{0};
     std::size_t max_generation_keys_{65536};
 };
 

@@ -266,10 +266,14 @@ void http3_session::wake_writer() noexcept {
 }
 
 void http3_session::reset_stream(http_stream_id stream_id, http3_error_code error) noexcept {
+    auto* stream = find_stream(stream_id);
+    if (stream && !stream->request_reset()) {
+        return;
+    }
     if (lifecycle_ == lifecycle_type::open) {
         connection_->reset_stream(stream_id, error);
     }
-    if (auto* stream = find_stream(stream_id)) {
+    if (stream) {
         if (!stream->signal()) {
             remove_stream(stream_id);
             return;
@@ -489,7 +493,9 @@ void http3_session::remove_stream(http_stream_id stream_id) noexcept {
 void http3_session::finish_stream_handler(http3_stream& stream) noexcept {
     if (lifecycle_ == lifecycle_type::open) {
         if (stream.aborted()) {
-            connection_->reset_stream(stream.id(), http3_error_code::request_cancelled);
+            if (stream.request_reset()) {
+                connection_->reset_stream(stream.id(), http3_error_code::request_cancelled);
+            }
         } else if (!stream.request_ended()) {
             // RFC 9114 §4.1.2: a completed response may decline further DATA.
             connection_->stop_receiving(stream.id(), http3_error_code::no_error);

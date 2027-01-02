@@ -133,6 +133,9 @@ public:
     [[nodiscard]] bool has_reservations_locked() const noexcept {
         return pending_count_ != 0;
     }
+    [[nodiscard]] bool abandoning() const noexcept {
+        return abandon_drain_.load(std::memory_order_relaxed);
+    }
 
     [[nodiscard]] post_status reserve_locked(std::size_t& index) noexcept;
     [[nodiscard]] bool publish_locked(std::size_t index, bool& need_post_drain) noexcept;
@@ -161,7 +164,8 @@ private:
     std::size_t pending_count_{0};
     std::size_t active_count_{0};
     bool drain_scheduled_{false};
-    bool abandon_drain_{false};
+    // A spliced batch checks this flag without the queue lock between calls.
+    std::atomic_bool abandon_drain_{false};
 };
 
 // Completion & coroutine-resume lane embedded in worker_dispatcher.

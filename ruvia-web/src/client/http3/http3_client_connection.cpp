@@ -370,7 +370,9 @@ task<void> http3_client_connection::migrate(ip_address local_address, std::uint1
     self.migration_cancelled_ = false;
     const auto cancel_migration = [&self]() noexcept {
         self.migration_cancelled_ = true;
-        self.close(std::make_error_code(std::errc::operation_canceled));
+        if (self.open_) {
+            self.close(std::make_error_code(std::errc::operation_canceled));
+        }
     };
     worker_cancellation_registration cancellation(self.pool_.worker(), stop, cancel_migration);
     bool worker_stopping = false;
@@ -383,7 +385,9 @@ task<void> http3_client_connection::migrate(ip_address local_address, std::uint1
                 : timeout.expired()
                 ? std::make_error_code(std::errc::timed_out)
                 : make_error_code(http_client_errc::io_error);
-            self.close(code);
+            if (self.open_) {
+                self.close(code);
+            }
             throw client_failure_exception(code, "HTTP/3 migration stopped");
         }
     };
@@ -469,7 +473,7 @@ task<void> http3_client_connection::migrate(ip_address local_address, std::uint1
         failure = std::current_exception();
     }
     std::error_code ignored;
-    if (self.old_socket_) {
+    if (self.old_socket_->is_open()) {
         self.old_socket_->close(ignored);
     }
     while (self.io_tasks_ > (self.open_ ? std::size_t{2} : std::size_t{0})) {

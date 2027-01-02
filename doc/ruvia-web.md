@@ -2112,7 +2112,7 @@ ruvia::app().install(ruvia::use_http_client({
 - **重试次数与判断**：每次请求（重定向逐跳）最多自动重试一次，HTTP/1.1、HTTP/2 和 HTTP/3 共用这一次机会。重试重新获取连接或流，不延长原请求截止期；取消、放弃或超时后不再重试。提交请求头前因 Alt-Svc 建连失败或 WebSocket 扩展 CONNECT 不可用而改选协议，不算重发。`http_client_failure::request_written() == false` 保证尚未向传输提交本请求字节；没有协议保证时非幂等请求不得自动重试。
 - **重放条件**：已提交的流式上传、隧道和已向回调交付 1xx 的请求不重放。其余请求须允许 `allow_replay_`，且满足以下条件之一：
   - 复用连接发生 I/O 故障，尚未收到响应，且方法幂等。只收到部分 HTTP/1.1 响应头或正在解码本流的 HTTP/2、HTTP/3 `HEADERS` 时也不重发；单流重置不算连接故障。
-  - HTTP/2 `REFUSED_STREAM`、HTTP/3 `H3_REQUEST_REJECTED` 或 `GOAWAY` 明确排除本请求，保证未处理，此时非幂等请求也可重发。
+  - HTTP/2 `REFUSED_STREAM`、HTTP/3 `H3_REQUEST_REJECTED` 或 `GOAWAY` 明确排除本请求，保证未处理，此时非幂等请求也可重发。HTTP/3 一旦开始接收响应 HEADERS，即使字段节还不完整或被 QPACK 阻塞，也不再视为未处理。
   - HTTP/2 `HTTP_1_1_REQUIRED` 要求改用 HTTP/1.1，且本请求允许该版本。单独的流重置不保证未处理，只有幂等请求可据此重发；不改变其他请求的协议选择。
   - 本次 HTTP/3 请求实际使用 0-RTT，早期数据被拒或收到 `425` 时，握手后重发，不再使用早期数据。带有上游 `Early-Data` 标记的请求收到 `425` 时直接交付，不代为重发（RFC 8470 §5.2）。
 

@@ -135,7 +135,8 @@ template <typename signature_type, auto function_value>
 concept function_ref_nontype_target =
     detail::supported_function_signature<signature_type> &&
     (!std::is_member_pointer_v<decltype(function_value)>) &&
-    detail::function_signature<signature_type>::template accepts<decltype(function_value)>;
+    (!detail::is_function_pointer_v<decltype(function_value)> || function_value != nullptr) &&
+    detail::function_signature<signature_type>::template accepts<const decltype(function_value)&>;
 
 // Non-owning, allocation-free callable view. Borrows an lvalue callable object,
 // free function reference/pointer, or move_only_function wrapper without

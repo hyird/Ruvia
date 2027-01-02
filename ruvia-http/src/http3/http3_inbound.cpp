@@ -184,6 +184,10 @@ int http3_connection::impl::begin_section(std::int64_t stream_id, stream_state* 
             if (role_ == http_connection_role::server) {
                 decoder.emplace<detail::binary_request_head_decoder>(static_cast<http_stream_id>(stream_id), http_protocol_version::http3, static_cast<bool>(stream->early_data_));
             } else {
+                // Even a partial or QPACK-blocked response contradicts a GOAWAY
+                // claiming the request was not processed (RFC 9114 §§4.1.1, 5.2).
+                // Retain that evidence after a reset or decoding failure.
+                highest_response_id_ = (std::max)(highest_response_id_, stream_id);
                 decoder.emplace<detail::binary_response_head_decoder>(http_protocol_version::http3, stream->message_.request_method());
             }
         }
@@ -269,9 +273,6 @@ int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t str
                 self.reject_received_message(*stream);
                 return;
             }
-            // As with H3_REQUEST_REJECTED, even a 1xx ends eligibility
-            // for replay. Keep that evidence after stream retirement.
-            self.highest_response_id_ = (std::max)(self.highest_response_id_, stream_id);
             // The promise header can arrive with the response or while its
             // status is still blocked on QPACK. The tunnel starts at the 2xx.
             if (raw.deferred_promise_ && stream->message_.tunnel_established()) {

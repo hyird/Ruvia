@@ -61,7 +61,30 @@ void validate_error_response_options(const response_options& extra) {
     }
 }
 
-[[nodiscard]] task<http_response> render_error(detail::response_builder builder, http_error_value info, http_response_headers extra) {
+// An empty Priority dictionary is a deletion, not an omitted option. Keep
+// that instruction when freezing an overlay before its destination exists.
+class response_field_overlay final {
+public:
+    response_field_overlay() = default;
+    explicit response_field_overlay(const response_options& options) :
+        fields_(detail::make_response(options).take_headers()),
+        clear_priority_(options.priority_ && !options.priority_->urgency_ && !options.priority_->incremental_) {}
+
+    void apply(http_response& response) && {
+        if (!fields_.empty()) {
+            detail::http_response_header_batch_access::apply_owned(response, std::move(fields_));
+        }
+        if (clear_priority_) {
+            response.remove_header("Priority");
+        }
+    }
+
+private:
+    http_response_headers fields_;
+    bool clear_priority_{false};
+};
+
+[[nodiscard]] task<http_response> render_error(detail::response_builder builder, http_error_value info, response_field_overlay extra) {
     detail::error_handler_outcome outcome;
     if (const auto handler = builder.error_handler()) {
         outcome = co_await detail::invoke_error_handler_outcome(builder.context_, info.view(), handler);
@@ -69,8 +92,8 @@ void validate_error_response_options(const response_options& extra) {
         outcome.response_ = detail::make_default_error_response(info.view());
     }
     // A nested handler failure owns its representation and all its metadata.
-    if (!outcome.handler_failed_ && !extra.empty()) {
-        detail::http_response_header_batch_access::apply_owned(outcome.response_, std::move(extra));
+    if (!outcome.handler_failed_) {
+        std::move(extra).apply(outcome.response_);
     }
     co_return std::move(outcome.response_);
 }
@@ -300,7 +323,7 @@ task<http_response> detail::response_builder::error(http_error_view info, respon
         return render_error(*this, info.to_owned(), {});
     }
     validate_error_response_options(extra);
-    return render_error(*this, info.to_owned(), detail::make_response(extra).take_headers());
+    return render_error(*this, info.to_owned(), response_field_overlay(extra));
 }
 
 void detail::validate_response_stream_status(const http_request& request, http_status_code status) {
@@ -458,11 +481,9 @@ detail::response_stream_channel& context::stage_stream_head(const response_optio
     }
     channel->require_unselected();
     if (!detail::is_default_response_options(head)) {
-        auto candidate = detail::make_response(head);
+        response_field_overlay candidate(head);
         auto& staged = response_state().stream_head();
-        if (!candidate.headers().empty()) {
-            detail::http_response_header_batch_access::apply_owned(staged, std::move(candidate).take_headers());
-        }
+        std::move(candidate).apply(staged);
         if (head.status_) {
             staged.status(*head.status_);
         }

@@ -90,7 +90,9 @@ public:
     // A reset releases unread credit immediately, but must not invalidate
     // a chunk still borrowed by the handler.
     void mark_aborted() noexcept {
-        aborted_ = true;
+        if (std::exchange(aborted_, true)) {
+            return;
+        }
         discard_unread_body();
         datagrams_.clear();
         if (auto* stream_signal = signal()) {
@@ -99,6 +101,10 @@ public:
     }
     [[nodiscard]] bool aborted() const noexcept {
         return aborted_;
+    }
+    // A peer abort can leave one half open. Only a local reset retires both.
+    [[nodiscard]] bool request_reset() noexcept {
+        return !std::exchange(reset_requested_, true);
     }
 
     // Track buffered and streaming responses from head submission, not just
@@ -122,6 +128,7 @@ public:
 private:
     http3_datagram_queue<inbound_buffer_reservation> datagrams_;
     bool aborted_{false};
+    bool reset_requested_{false};
     bool response_write_pending_{false};
 };
 

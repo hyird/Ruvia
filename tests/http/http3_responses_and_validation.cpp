@@ -1155,25 +1155,41 @@ static_assert([]<typename T = ruvia::http3_codec_options> {
 
 TEST(Ruvia, http3_stop_sending_and_reset_callbacks_abort_partial_header_block_and_writes) {
     http3_peers peers;
+    http3_event_log client_log;
+    ASSERT_TRUE(peers.exchange_settings());
+    ASSERT_EQ(peers.client_.submit_request_head(0, {.method_ = "POST", .authority_ = "example.test", .target_ = "/upload", .content_ = ruvia::http_request_content_plan::streaming(16)}), ruvia::http_submit_status::accepted);
+    const auto wire = wire_headers({{":status", "200"}, {"x-partial", "header-section"}});
+    const auto split = wire.size() / 2;
+    ASSERT_EQ(receive_http3_wire_response(peers, 0, std::string_view(wire).substr(0, split), false, client_log).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_TRUE(peers.client_.header_block_in_progress());
+    ASSERT_EQ(peers.client_.shutdown_stream_read(0, ruvia::http3_error_code::request_cancelled), ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(peers.client_.shutdown_stream_write(0, ruvia::http3_error_code::request_cancelled), ruvia::http3_transport_status::accepted);
+    drain_events(peers.client_, client_log);
+    ASSERT_EQ(client_log.transport_actions_.size(), 2U);
+    EXPECT_FALSE(peers.client_.header_block_in_progress());
+    ASSERT_EQ(receive_http3_wire_response(peers, 0, std::string_view(wire).substr(split), true, client_log).status_, ruvia::http3_transport_status::accepted);
+    EXPECT_TRUE(client_log.headers_.empty());
+    EXPECT_TRUE(client_log.unprocessed_.empty());
+    EXPECT_EQ(peers.client_.submit_data(0, "after-reset").status_, ruvia::http_data_submit_status::closed);
+}
+
+TEST(Ruvia, http3_final_goaway_cancels_unanswered_upload_and_rejects_late_request) {
+    http3_peers peers;
     http3_event_log server_log, client_log;
     ASSERT_TRUE(peers.send_request(0, get_request_head, true, server_log));
     ASSERT_TRUE(submit_no_content_response(peers.server_, 0).has_value());
     ASSERT_TRUE(peers.to_client(client_log));
 
     ASSERT_EQ(peers.client_.submit_request_head(4, {.method_ = "POST", .authority_ = "example.test", .target_ = "/upload", .content_ = ruvia::http_request_content_plan::streaming(16)}), ruvia::http_submit_status::accepted);
-    const auto response_wire = wire_headers({{":status", "200"}, {"x-partial", "header-section"}});
-    const auto split = response_wire.size() / 2;
-    ASSERT_EQ(peers.client_.read_stream(4, std::as_bytes(std::span(response_wire.data(), split)), ruvia::http_stream_end::keep_open, peers.timestamp_++).status_, ruvia::http3_transport_status::accepted);
-    ASSERT_TRUE(peers.client_.header_block_in_progress());
 
     ASSERT_EQ(peers.server_.finish_drain(), ruvia::http_submit_status::accepted);
     client_log.clear();
     ASSERT_TRUE(peers.to_client(client_log));
     EXPECT_TRUE(has_local_reset_pair(client_log, 4, ruvia::http3_error_code::request_cancelled));
-    EXPECT_FALSE(peers.client_.header_block_in_progress());
+    EXPECT_EQ(client_log.unprocessed_, (std::vector<ruvia::http_stream_id>{4}));
 
     client_log.clear();
-    ASSERT_EQ(receive_http3_wire_response(peers, 4, std::string_view(response_wire).substr(split), true, client_log).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(receive_http3_wire_response(peers, 4, wire_headers({{":status", "200"}}), true, client_log).status_, ruvia::http3_transport_status::accepted);
     EXPECT_TRUE(client_log.headers_.empty());
     EXPECT_EQ(peers.client_.submit_data(4, "after-reset").status_, ruvia::http_data_submit_status::closed);
 

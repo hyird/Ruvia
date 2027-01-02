@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "context/context_request_storage.h"
+#include "routing/route_path_segment.h"
 #include "routing/route_table.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
@@ -521,7 +522,9 @@ namespace {
 
 // Validate all captures together, including a wildcard not selected by the
 // caller. Only multiple escaped values need descriptors to delimit their bytes.
-[[nodiscard]] bool decode_route_params(std::span<const std::string_view> names, std::span<const std::string_view> values, detail::context_dispatch_state& storage) {
+[[nodiscard]] bool decode_route_params(detail::context_dispatch_state& storage) {
+    const auto& match = storage.match_;
+    const auto values = match.values_;
     auto& cache = storage.route_params_;
     std::bitset<detail::max_route_params> encoded;
     std::size_t capacity = 0;
@@ -550,7 +553,7 @@ namespace {
         auto value = values[i];
         if (encoded[i]) {
             const auto out = std::span<char>(bytes).subspan(cursor);
-            const auto size = decode_url_bytes(value, out, names[i] == "*" ? url_decode_mode::path : url_decode_mode::percent);
+            const auto size = decode_url_bytes(value, out, detail::route_capture_mode(match.path_, i, values.size()));
             if (!size) {
                 bytes.clear();
                 cache.emplace<detail::route_param_status>(detail::route_param_status::invalid);
@@ -560,7 +563,7 @@ namespace {
             cursor += *size;
         }
         if (multiple) {
-            detail::request_name_value_list_access::push_back(fields, http_header_view{names[i], value});
+            detail::request_name_value_list_access::push_back(fields, http_header_view{match.names_[i], value});
         }
     }
     if (multiple) {
@@ -572,28 +575,25 @@ namespace {
     return true;
 }
 
-// The route binding supplies two parallel spans. Keep the current binding
-// separate from the request-owned bytes that survive materialization.
 struct route_param_view final {
-    std::span<const std::string_view> names_;
-    std::span<const std::string_view> values_;
     detail::context_dispatch_state& storage_;
 
     [[nodiscard]] bool prepare() const {
         const auto* status = std::get_if<detail::route_param_status>(&storage_.route_params_);
-        return !status || (*status == detail::route_param_status::unread && decode_route_params(names_, values_, storage_));
+        return !status || (*status == detail::route_param_status::unread && decode_route_params(storage_));
     }
 
     [[nodiscard]] std::string_view value_at(std::size_t index) const noexcept {
         if (const auto* decoded = std::get_if<std::size_t>(&storage_.route_params_)) {
-            return index == *decoded ? std::string_view(storage_.decoded_route_params_) : values_[index];
+            return index == *decoded ? std::string_view(storage_.decoded_route_params_) : storage_.match_.values_[index];
         }
         return std::get<request_name_value_list>(storage_.route_params_)[index].value();
     }
 
     [[nodiscard]] std::optional<std::string_view> get(std::string_view name) const noexcept {
-        for (std::size_t i = 0; i < names_.size(); ++i) {
-            if (names_[i] == name) {
+        const auto names = storage_.match_.names_;
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            if (names[i] == name) {
                 return value_at(i);
             }
         }
@@ -792,19 +792,20 @@ const request_name_value_list& context_request::param_fields() const {
     if (dispatch.match_.values_.empty()) {
         return empty_request_fields();
     }
-    const route_param_view params{dispatch.match_.names_, dispatch.match_.values_, dispatch};
+    const route_param_view params{dispatch};
     if (!params.prepare()) {
         throw http_protocol_error(http_status::bad_request, static_text{"invalid_param"}, "invalid route parameter");
     }
-    if (const auto* fields = std::get_if<request_name_value_list>(&params.storage_.route_params_)) {
+    if (const auto* fields = std::get_if<request_name_value_list>(&dispatch.route_params_)) {
         return *fields;
     }
+    const auto names = dispatch.match_.names_;
     auto fields = detail::request_name_value_list_access::make();
-    detail::request_name_value_list_access::reserve(fields, params.values_.size());
-    for (std::size_t i = 0; i < params.values_.size(); ++i) {
-        detail::request_name_value_list_access::push_back(fields, http_header_view{params.names_[i], params.value_at(i)});
+    detail::request_name_value_list_access::reserve(fields, names.size());
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        detail::request_name_value_list_access::push_back(fields, http_header_view{names[i], params.value_at(i)});
     }
-    return params.storage_.route_params_.emplace<request_name_value_list>(std::move(fields));
+    return dispatch.route_params_.emplace<request_name_value_list>(std::move(fields));
 }
 
 std::optional<std::string_view> context_request::param(std::string_view name) const {
@@ -812,7 +813,7 @@ std::optional<std::string_view> context_request::param(std::string_view name) co
     if (dispatch.match_.values_.empty()) {
         return std::nullopt;
     }
-    const route_param_view params{dispatch.match_.names_, dispatch.match_.values_, dispatch};
+    const route_param_view params{dispatch};
     if (!params.prepare()) {
         throw http_protocol_error(http_status::bad_request, static_text{"invalid_param"}, "invalid route parameter");
     }
@@ -894,7 +895,7 @@ tl::expected<std::optional<std::string_view>, request_param_error> try_request_p
     if (dispatch.match_.values_.empty()) {
         return std::optional<std::string_view>{};
     }
-    const route_param_view params{dispatch.match_.names_, dispatch.match_.values_, dispatch};
+    const route_param_view params{dispatch};
     if (!params.prepare()) {
         return tl::unexpected(make_request_param_error(request_param_error_code::invalid_value, name, request_param_source::param));
     }

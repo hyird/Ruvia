@@ -888,7 +888,8 @@ TEST(Ruvia, http3_quic_retirement_preserves_a_complete_qpack_blocked_response) {
 }
 
 TEST(Ruvia, http3_cancel_after_fin_abandons_blocked_qpack_without_stopping_the_closed_half) {
-    for (const bool goaway : {false, true}) {
+    using code = ruvia::http3_error_code;
+    for (const auto error : {code::request_cancelled, code::request_rejected}) {
         http3_peers peers;
         ASSERT_TRUE(peers.exchange_settings());
         http3_event_log request, response;
@@ -897,14 +898,10 @@ TEST(Ruvia, http3_cancel_after_fin_abandons_blocked_qpack_without_stopping_the_c
         append_http3_wire_frame(wire, 1, std::string_view("\x02\0\xd9\x80", 4));
         ASSERT_EQ(receive_http3_wire_response(peers, 0, wire, true, response).status_, ruvia::http3_transport_status::accepted);
         ASSERT_TRUE(peers.client_.header_block_in_progress());
-        if (goaway) {
-            ASSERT_EQ(receive_http3_wire(peers.client_, 3, wire_goaway(0), false, peers.timestamp_, response).status_, ruvia::http3_transport_status::accepted);
-            ASSERT_EQ(peers.client_.close_stream(0, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
-        } else {
-            ASSERT_EQ(peers.client_.close_stream(0, ruvia::http3_error_code::request_cancelled, std::nullopt), ruvia::http3_transport_status::accepted);
-        }
+        ASSERT_EQ(peers.client_.close_stream(0, error, std::nullopt), ruvia::http3_transport_status::accepted);
         drain_events(peers.client_, response);
-        EXPECT_EQ(response.sequence_, goaway ? "GU" : "C");
+        ASSERT_EQ(response.sequence_, "C");
+        EXPECT_EQ(response.closes_.front().error(), error);
         EXPECT_FALSE(peers.client_.header_block_in_progress());
 
         // A late insertion cannot revive the abandoned response.
@@ -1700,6 +1697,21 @@ TEST(Ruvia, http3_client_reports_requests_beyond_goaway_and_decreasing_cutoffs_a
     }
 }
 
+TEST(Ruvia, http3_goaway_cannot_retry_a_partial_or_qpack_blocked_response) {
+    for (const bool complete : {false, true}) {
+        http3_peers peers;
+        ASSERT_TRUE(peers.exchange_settings());
+        http3_event_log request, response;
+        ASSERT_TRUE(peers.send_request(0, get_request_head, true, request));
+        const std::string_view wire("\x01\x04\x02\0\xd9\x80", 6);
+        ASSERT_EQ(receive_http3_wire_response(peers, 0, complete ? wire : wire.substr(0, 3), complete, response).status_, ruvia::http3_transport_status::accepted);
+        ASSERT_TRUE(response.headers_.empty());
+        const auto result = receive_http3_wire(peers.client_, 3, wire_goaway(0), false, peers.timestamp_, response);
+        EXPECT_EQ(result.error_code_, ruvia::http3_error_code::id_error);
+        EXPECT_TRUE(response.goaways_.empty() && response.unprocessed_.empty());
+    }
+}
+
 TEST(Ruvia, http3_goaway_cannot_exclude_an_interim_response) {
     http3_peers peers;
     http3_event_log server, client;
@@ -1750,7 +1762,7 @@ TEST(Ruvia, http3_goaway_and_transport_retirement_preserve_a_malformed_response_
         ASSERT_EQ(receive_http3_wire_response(peers, 0, malformed, true, client).status_, accepted);
         ASSERT_TRUE(has_local_message_error(client, 0, true));
         client.clear();
-        ASSERT_EQ(receive_http3_wire(peers.client_, 3, wire_goaway(0), false, peers.timestamp_, client).status_, accepted);
+        ASSERT_EQ(receive_http3_wire(peers.client_, 3, wire_goaway(4), false, peers.timestamp_, client).status_, accepted);
         EXPECT_EQ(client.unprocessed_, (std::vector<ruvia::http_stream_id>{4}));
         ASSERT_EQ(peers.client_.close_stream(0, std::nullopt, error), accepted);
         drain_events(peers.client_, client);
@@ -1758,6 +1770,9 @@ TEST(Ruvia, http3_goaway_and_transport_retirement_preserve_a_malformed_response_
         EXPECT_EQ(client.closes_.front().stream_id(), 0U);
         EXPECT_EQ(client.closes_.front().source(), ruvia::http_stream_close_source::local);
         EXPECT_EQ(client.closes_.front().error(), code::message_error);
+        client.clear();
+        EXPECT_EQ(receive_http3_wire(peers.client_, 3, wire_goaway(0), false, peers.timestamp_, client).error_code_, code::id_error);
+        EXPECT_TRUE(client.goaways_.empty() && client.unprocessed_.empty());
     }
 }
 

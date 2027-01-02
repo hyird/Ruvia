@@ -85,7 +85,7 @@ post_status bounded_task_queue::reserve_locked(std::size_t& index) noexcept {
 }
 
 bool bounded_task_queue::publish_locked(std::size_t index, bool& need_post_drain) noexcept {
-    if (abandon_drain_) {
+    if (abandoning()) {
         return false;
     }
     push_ready_locked(index);
@@ -101,12 +101,12 @@ void bounded_task_queue::rollback_drain_post_locked(std::size_t rollback_index, 
     if (rollback_index != no_dispatcher_node) {
         removed = remove_ready_node_locked(rollback_index);
     }
-    has_orphaned_ready = ready_count_ != 0 && !abandon_drain_;
+    has_orphaned_ready = ready_count_ != 0 && !abandoning();
 }
 
 void bounded_task_queue::begin_abandon_locked() noexcept {
     drain_scheduled_ = false;
-    abandon_drain_ = true;
+    abandon_drain_.store(true, std::memory_order_relaxed);
 }
 
 bool bounded_task_queue::release_abandoned_node_locked(std::size_t index, bool detached_and_closed, std::vector<dispatcher_node>& retired_nodes) noexcept {
@@ -123,7 +123,7 @@ std::size_t bounded_task_queue::take_all_ready_locked() noexcept {
 }
 
 void bounded_task_queue::take_drain_batch_locked(std::size_t max_batch, node_chain& batch, std::size_t& batch_count, bool& abandon) noexcept {
-    if (abandon_drain_) {
+    if (abandoning()) {
         drain_scheduled_ = false;
         abandon = true;
         return;
@@ -151,7 +151,7 @@ void bounded_task_queue::fail_drain_batch_locked(node_chain batch, std::size_t f
 void bounded_task_queue::finish_drain_batch_locked(node_chain batch, std::size_t batch_count, bool attached, bool accepting, bool& post_next_drain, bool& abandon, std::vector<dispatcher_node>& retired_nodes) noexcept {
     prepend_free_nodes_locked(batch);
     active_count_ -= batch_count;
-    abandon = abandon_drain_;
+    abandon = abandoning();
     if (!abandon && attached && ready_count_ != 0) {
         post_next_drain = true;
     } else {

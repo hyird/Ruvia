@@ -1399,6 +1399,16 @@ TEST(Ruvia, db_query_result_cache_memory_bounds_generation_keys_monotonically) {
         // Stale CAS using pre-rollover generation fails; fresh CAS at floor_epoch=2 succeeds.
         EXPECT_FALSE(co_await store->compare_and_set("k2", "stale", cache_lifetime, {{"g1", 1}}));
         EXPECT_TRUE(co_await store->compare_and_set("k2", "fresh", cache_lifetime, {{"g1", 2}, {"g3", 2}}));
+
+        // Mix existing and new keys above a nonzero floor. The next rollover
+        // must exceed even a peak that isn't part of the triggering batch.
+        co_await store->advance_generations({"g1"});
+        co_await store->advance_generations({"g1", "g2", "g1"});
+        const auto mixed = co_await store->get("k2", {"g1", "g2", "g3"});
+        EXPECT_EQ(mixed.generations_, (std::vector<std::uint64_t>{5, 3, 2}));
+        co_await store->advance_generations({"g3"});
+        EXPECT_FALSE(co_await store->compare_and_set("k2", "stale", cache_lifetime, {{"g1", 5}}));
+        EXPECT_EQ((co_await store->get("k2", {"g1", "g2", "g3"})).generations_, (std::vector<std::uint64_t>{6, 6, 6}));
     });
 }
 

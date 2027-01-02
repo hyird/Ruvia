@@ -321,16 +321,20 @@ namespace {
     return !take_http_token(value).empty();
 }
 
-// RFC 9110 §5.6.5. The field-byte check already excludes illegal controls.
+enum class comment_syntax { generated_http,
+    mime };
+
 // Count nested comments without recursion; a quoted-pair never changes depth.
-[[nodiscard]] bool consume_comment(std::string_view& value) noexcept {
+[[nodiscard]] bool consume_comment(std::string_view& value, comment_syntax syntax) noexcept {
     value.remove_prefix(1);
     std::size_t depth = 1;
     while (!value.empty()) {
         const auto ch = value.front();
         value.remove_prefix(1);
         if (ch == '\\') {
-            if (value.empty()) {
+            // RFC 9110 §5.6.4 recommends escaping only these three bytes
+            // when generating HTTP comments. MIME has its own grammar.
+            if (value.empty() || (syntax == comment_syntax::generated_http && value.front() != '(' && value.front() != ')' && value.front() != '\\')) {
                 return false;
             }
             value.remove_prefix(1);
@@ -441,7 +445,7 @@ namespace {
         if (!value.empty() && is_http_ows_char(value.front())) {
             skip_http_ows(value);
             if (value.starts_with('(')) {
-                if (!consume_comment(value)) {
+                if (!consume_comment(value, comment_syntax::generated_http)) {
                     return false;
                 }
                 skip_http_ows(value);
@@ -493,7 +497,7 @@ namespace {
             return false;
         }
         skip_http_ows(value);
-        if (!(value.starts_with('(') ? consume_comment(value) : consume_product(value))) {
+        if (!(value.starts_with('(') ? consume_comment(value, comment_syntax::generated_http) : consume_product(value))) {
             return false;
         }
     }
@@ -796,7 +800,7 @@ bool http_consume_mime_spacing(std::string_view& input) noexcept {
             input.remove_prefix(1);
         } else if (input.front() != '(') {
             break;
-        } else if (!consume_comment(input)) {
+        } else if (!consume_comment(input, comment_syntax::mime)) {
             return false;
         }
     }

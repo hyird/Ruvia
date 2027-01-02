@@ -378,6 +378,7 @@ void constrained_routes(ruvia::routes& r) {
     r.get("/guarded-tail/:admin/*", &constrained_routes_controller::tail, ruvia::where("*", constrained_routes_controller::public_tail));
     r.get("/guarded-tail/*", &constrained_routes_controller::tail);
     r.get("/guard-test/*", &constrained_routes_controller::tail, ruvia::where("*", constrained_routes_controller::public_tail));
+    r.get("/named-star/:*", &constrained_routes_controller::tail, ruvia::where("*", constrained_routes_controller::admin));
     r.get("/guard-failure/:admin", &constrained_routes_controller::manage, ruvia::where("admin", constrained_routes_controller::unavailable));
     r.get("/guard-failure/*", &constrained_routes_controller::tail);
 }
@@ -416,6 +417,7 @@ TEST(Ruvia, route_predicates_preserve_precedence_restore_captures_and_fail_close
              std::pair{"/guarded-tail/tenant/%70ublic/file", "tenant:public/file"},
              std::pair{"/guarded-tail/tenant", "tenant:"},
              std::pair{"/guard-test", "-:"},
+             std::pair{"/named-star/a%2Fb+c", "-:a/b+c"},
          }) {
         const auto response = app.dispatch(ruvia::test_request::get(path));
         EXPECT_EQ(response.body(), body) << path;

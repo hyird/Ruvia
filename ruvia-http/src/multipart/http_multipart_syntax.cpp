@@ -104,8 +104,11 @@ struct mime_parameter final {
     if (suffix.empty() || suffix == "0") {
         // The initial section requires both separators, even if charset
         // and language are empty. Later encoded sections may be empty.
-        const auto charset_end = text.find('\'');
-        if (charset_end == std::string_view::npos) {
+        // RFC 2978 §2.3 (errata 357, 5433): a MIME token is broader
+        // than a charset name. Retain dots in registered legacy aliases
+        // such as ANSI_X3.4-1968; the next apostrophe ends the charset.
+        const auto charset_end = text.find_first_of("'*|{}");
+        if (charset_end == std::string_view::npos || text[charset_end] != '\'') {
             return std::nullopt;
         }
         text.remove_prefix(charset_end + 1);
