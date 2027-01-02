@@ -701,6 +701,44 @@ TEST(Ruvia, redis_host_install_bind_and_error_contracts) {
     peer.join();
 }
 
+TEST(Ruvia, redis_direct_decoder_can_cancel_its_own_connection) {
+    using namespace ruvia;
+    for (const bool watched : {false, true}) {
+        std::vector<std::string> replies{"*4\r\n:1\r\n:2\r\n:3\r\n:4\r\n"};
+        if (watched) {
+            replies.insert(replies.begin(), "+OK\r\n");
+        }
+        two_pool_redis_peer peer(std::move(replies), {"+PONG\r\n"});
+        decltype(auto) io = test::new_test_io_context();
+        worker_attachment worker(io);
+        redis_client client(worker.worker(), test::redis_peer_config(peer.port()));
+        test::drive_backend_client(worker, client, [watched](redis_client& connected) -> task<void> {
+            // The decoder default-constructs the hash on this worker.
+            static thread_local std::optional<stop_source> stop;
+            struct cancelling_hash final {
+                std::size_t operator()(int key) const {
+                    stop->request_stop();
+                    return static_cast<std::size_t>(key);
+                }
+            };
+            using result_type = std::unordered_map<int, int, cancelling_hash>;
+            const auto redis = connected.executor().with_options({.stop_token_ = stop.emplace().token()});
+            if (watched) {
+                auto transaction = redis.in_watched_transaction("k", [](redis_watch_session& tx) -> task<void> {
+                    (void)co_await tx.command<result_type>("HGETALL", "k");
+                });
+                co_await expect_redis_error(std::move(transaction), backend_error_code::cancelled);
+            } else {
+                co_await expect_redis_error(redis.command<result_type>("HGETALL", "k"), backend_error_code::cancelled);
+            }
+            stop.reset();
+            co_await connected.executor().ping();
+        });
+        peer.stop();
+        EXPECT_EQ(peer.scripts_[1].commands_, (std::vector<std::vector<std::string>>{{"PING"}}));
+    }
+}
+
 TEST(Ruvia, redis_direct_allocation_failure_precedes_malformed_tail_and_retires_connection) {
     using namespace ruvia;
     struct failing_hash final {

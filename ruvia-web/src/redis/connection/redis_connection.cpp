@@ -157,6 +157,16 @@ void redis_connection::require_idle() {
 void redis_connection::close() noexcept {
     transport_.close();
     connected_ = false;
+    if (parsing_reply_) {
+        // A user container's insertion can synchronously cancel this command.
+        // Stop delivering tokens, but hiredis still borrows the reader and builder.
+        detach_direct_sink();
+        return;
+    }
+    reset_reader();
+}
+
+void redis_connection::reset_reader() noexcept {
     reader_.reset();
     if (reply_builder_.has_value()) {
         reply_builder_->clear();
@@ -226,7 +236,15 @@ bool redis_connection::step_buffered_reply(redis_direct_sink* sink, std::optiona
     }
     const auto unread_before = reader_->len - reader_->pos;
     void* raw_reply = nullptr;
-    if (redisReaderGetReply(reader_.get(), &raw_reply) != REDIS_OK) {
+    parsing_reply_ = true;
+    const auto status = redisReaderGetReply(reader_.get(), &raw_reply);
+    parsing_reply_ = false;
+    if (!connected_) {
+        reset_reader();
+        throw_if_aborted();
+        throw redis_error(backend_error_code::io_error, "redis connection is closed");
+    }
+    if (status != REDIS_OK) {
         reply_in_progress_ = false;
         reply_builder_->throw_if_rejected();
         if (reader_->err == REDIS_ERR_OOM) {

@@ -141,6 +141,7 @@ private:
     [[nodiscard]] client_idle_transport_status idle_status() noexcept;
     [[nodiscard]] std::array<char, redis_read_buffer_bytes>& ensure_read_buffer();
     void ensure_reader();
+    void reset_reader() noexcept;
     [[nodiscard]] bool step_buffered_reply(redis_direct_sink* sink, std::optional<redis_value>* value_out, std::exception_ptr* sink_failure);
     task<void> finish_reply(const operation_deadline& timeout, std::chrono::steady_clock::time_point* input_time, std::optional<redis_value>* value_out, std::exception_ptr* sink_failure);
     // AUTH and SELECT require OK; HELLO requires a map or array matching the requested version.
@@ -155,6 +156,7 @@ private:
     std::unique_ptr<redisReader, redis_reader_deleter> reader_;
     std::size_t reply_bytes_{0};
     bool reply_in_progress_{false};
+    bool parsing_reply_{false};
     bool connected_{false};
 };
 
