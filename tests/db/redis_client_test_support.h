@@ -4,6 +4,7 @@
 #include <concepts>
 #include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -16,7 +17,6 @@
 
 #include <asio/buffer.hpp>
 #include <asio/co_spawn.hpp>
-#include <asio/detached.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/post.hpp>
 #include <asio/steady_timer.hpp>
@@ -24,6 +24,7 @@
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
+#include "db/backend_peer_result.h"
 #include "db/redis_peer.h"
 #include "redis_test_harness.h"
 #include "ruvia/redis_client.h"
@@ -61,7 +62,7 @@ inline void stop_redis_peer(std::thread& thread, asio::ip::tcp::acceptor& accept
     if (!thread.joinable()) {
         return;
     }
-    asio::post(acceptor.get_executor(), [&] {
+    asio::post(acceptor.get_executor(), [&acceptor, &sockets...] {
         std::error_code ignored;
         acceptor.close(ignored);
         (sockets.close(ignored), ...);
@@ -86,7 +87,16 @@ public:
     explicit scripted_redis_peer(std::vector<std::string> replies, std::chrono::milliseconds reply_delay = {}) :
         script_{std::move(replies)},
         reply_delay_(reply_delay) {
-        asio::co_spawn(io_, serve(), asio::detached);
+        asio::co_spawn(io_, serve(), [this](std::exception_ptr failure) {
+            ruvia::test::check_backend_peer("scripted Redis peer", failure, !acceptor_.is_open());
+            std::error_code ignored;
+            socket_.close(ignored);
+            {
+                std::scoped_lock lock(mutex_);
+                stopped_ = true;
+            }
+            cv_.notify_all();
+        });
         thread_ = std::thread([this] {
             io_.run();
         });
@@ -120,6 +130,14 @@ public:
             throw std::runtime_error("scripted_redis_peer did not receive expected command");
         }
     }
+    void wait_for_disconnect() {
+        std::unique_lock lock(mutex_);
+        if (!cv_.wait_for(lock, std::chrono::seconds(5), [this] {
+            return stopped_;
+        })) {
+            throw std::runtime_error("scripted Redis connection was not retired");
+        }
+    }
     void join() {
         if (thread_.joinable()) {
             thread_.join();
@@ -146,37 +164,31 @@ public:
 
 private:
     asio::awaitable<void> serve() {
-        try {
-            co_await acceptor_.async_accept(socket_, asio::use_awaitable);
-            std::error_code ignored;
-            socket_.set_option(asio::ip::tcp::no_delay(true), ignored);
-            for (;;) {
-                auto cmd = co_await script_.reader_.read(socket_);
-                {
-                    std::unique_lock lock(mutex_);
-                    ++received_;
-                    cv_.notify_all();
-                    cv_.wait(lock, [this] {
-                        return !hold_next_ || stopped_;
-                    });
-                    if (stopped_) {
-                        break;
-                    }
-                }
-                const auto reply = script_.next_reply(std::move(cmd));
-                if (reply_delay_.count() > 0) {
-                    delay_timer_.expires_after(reply_delay_);
-                    co_await delay_timer_.async_wait(asio::use_awaitable);
-                }
-                if (reply.empty()) {
+        co_await acceptor_.async_accept(socket_, asio::use_awaitable);
+        socket_.set_option(asio::ip::tcp::no_delay(true));
+        for (;;) {
+            auto cmd = co_await script_.reader_.read(socket_);
+            {
+                std::unique_lock lock(mutex_);
+                ++received_;
+                cv_.notify_all();
+                cv_.wait(lock, [this] {
+                    return !hold_next_ || stopped_;
+                });
+                if (stopped_) {
                     break;
                 }
-                co_await asio::async_write(socket_, asio::buffer(reply), asio::use_awaitable);
             }
-        } catch (const std::system_error&) {
+            const auto reply = script_.next_reply(std::move(cmd));
+            if (reply_delay_.count() > 0) {
+                delay_timer_.expires_after(reply_delay_);
+                co_await delay_timer_.async_wait(asio::use_awaitable);
+            }
+            if (reply.empty()) {
+                break;
+            }
+            co_await asio::async_write(socket_, asio::buffer(reply), asio::use_awaitable);
         }
-        std::error_code ignored;
-        socket_.close(ignored);
     }
 
     redis_reply_script script_;

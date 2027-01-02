@@ -261,11 +261,22 @@ redis_request_wire redis_pool::wire_for_send(std::vector<std::string>& source) {
     return out;
 }
 
+redis_pool::exclusive_lease::exclusive_lease(redis_pool& pool, pool_lease grant, const stop_token& stop) :
+    grant_(std::move(grant)),
+    connection_(*pool.connections_[grant_.slot()]),
+    cancellation_(pool.slots_, grant_.slot(), stop) {}
+
+redis_pool::exclusive_lease::~exclusive_lease() {
+    cancellation_.finish();
+    if (connection_.connected() && !connection_.reusable_idle()) {
+        connection_.close();
+    }
+}
+
 task<void> redis_pool::execute_exclusive_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, std::optional<timeout_duration> reply_timeout, stop_token stop_token_value) {
-    const auto lease = co_await admission_.acquire(operation_timeout_value, config_.acquire_timeout_, stop_token_value);
-    const auto slot = lease.slot();
-    slot_pool::cancellation_guard cancellation(slots_, slot, stop_token_value);
-    auto& connection = *connections_[slot];
+    exclusive_lease lease(*this, co_await admission_.acquire(operation_timeout_value, config_.acquire_timeout_, stop_token_value), stop_token_value);
+    const auto slot = lease.grant_.slot();
+    auto& connection = lease.connection_;
     std::exception_ptr sink_failure;
     try {
         slots_.throw_if_aborted(slot);
@@ -302,7 +313,6 @@ task<void> redis_pool::execute_exclusive_wire(redis_request_wire wire, redis_rep
         }
         slots_.throw_if_aborted(slot);
     } catch (...) {
-        cancellation.finish();
         connection.close();
         throw;
     }
@@ -666,10 +676,9 @@ task<std::vector<redis_value>> redis_pool::execute_pipeline(redis_batch_wire com
 
     scoped_request_io_timer timer(io_metrics, "redis");
     const operation_deadline operation_timeout_value(options.timeout_);
-    const auto lease = co_await admission_.acquire(operation_timeout_value, config_.acquire_timeout_, options.stop_token_);
-    const auto slot = lease.slot();
-    slot_pool::cancellation_guard cancellation(slots_, slot, options.stop_token_);
-    auto& connection = *connections_[slot];
+    exclusive_lease lease(*this, co_await admission_.acquire(operation_timeout_value, config_.acquire_timeout_, options.stop_token_), options.stop_token_);
+    const auto slot = lease.grant_.slot();
+    auto& connection = lease.connection_;
     transaction_reply reply{};
     try {
         slots_.throw_if_aborted(slot);
@@ -699,7 +708,6 @@ task<std::vector<redis_value>> redis_pool::execute_pipeline(redis_batch_wire com
             throw redis_error(backend_error_code::protocol_error, "unexpected redis transaction conflict without WATCH");
         }
     } catch (...) {
-        cancellation.finish();
         connection.close();
         throw;
     }

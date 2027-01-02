@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <future>
 #include <memory>
 #include <optional>
@@ -16,17 +17,17 @@
 #include <vector>
 
 #include <asio/co_spawn.hpp>
-#include <asio/detached.hpp>
+#include <asio/error.hpp>
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/post.hpp>
 #include <asio/redirect_error.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/use_awaitable.hpp>
-#include <asio/use_future.hpp>
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
+#include "db/backend_peer_result.h"
 #include "db/redis_client_test_support.h"
 #include "db/redis_peer.h"
 #include "redis_test_harness.h"
@@ -55,7 +56,14 @@ enum class ping_policy : bool { answer,
 class pubsub_peer final {
 public:
     explicit pubsub_peer(ping_policy ping = ping_policy::answer) :
-        ping_(ping) {}
+        ping_(ping) {
+        asio::co_spawn(io_, accept_loop(), [this](std::exception_ptr failure) {
+            ruvia::test::check_backend_peer("Redis subscription accept", failure, !acceptor_.is_open());
+        });
+        thread_ = std::thread([this] {
+            io_.run();
+        });
+    }
 
     ~pubsub_peer() {
         asio::post(io_, [this] {
@@ -68,10 +76,6 @@ public:
             work_.reset();
         });
         thread_.join();
-        try {
-            done_.get();
-        } catch (const std::system_error&) {
-        }
     }
 
     [[nodiscard]] ruvia::redis_config config(std::optional<std::chrono::milliseconds> ping_interval = std::nullopt) const {
@@ -109,7 +113,11 @@ private:
             auto s = std::make_shared<session>(io_);
             co_await acceptor_.async_accept(s->socket_, asio::use_awaitable);
             sessions_.push_back(s);
-            asio::co_spawn(io_, serve(s), asio::detached);
+            asio::co_spawn(io_, serve(s), [this, s](std::exception_ptr failure) {
+                ruvia::test::check_backend_peer("Redis subscription session", failure, !acceptor_.is_open());
+                std::error_code ignored;
+                s->socket_.close(ignored);
+            });
         }
     }
 
@@ -120,17 +128,20 @@ private:
             if (!t->socket_.is_open()) {
                 continue;
             }
+            // Unsubscribe may erase a pattern while the write is suspended.
+            std::string frames;
             if (t->channels_.contains(std::string(ch))) {
-                const auto f = "*3\r\n" + redis_bulk_reply("message") + redis_bulk_reply(ch) + redis_bulk_reply(payload);
-                co_await asio::async_write(t->socket_, asio::buffer(f), asio::use_awaitable);
+                frames = "*3\r\n" + redis_bulk_reply("message") + redis_bulk_reply(ch) + redis_bulk_reply(payload);
                 ++receivers;
             }
             for (const auto& pat : t->patterns_) {
                 if ((!pat.empty() && pat.back() == '*') ? ch.starts_with(std::string_view(pat).substr(0, pat.size() - 1)) : pat == ch) {
-                    const auto f = "*4\r\n" + redis_bulk_reply("pmessage") + redis_bulk_reply(pat) + redis_bulk_reply(ch) + redis_bulk_reply(payload);
-                    co_await asio::async_write(t->socket_, asio::buffer(f), asio::use_awaitable);
+                    frames += "*4\r\n" + redis_bulk_reply("pmessage") + redis_bulk_reply(pat) + redis_bulk_reply(ch) + redis_bulk_reply(payload);
                     ++receivers;
                 }
+            }
+            if (!frames.empty()) {
+                co_await asio::async_write(t->socket_, asio::buffer(frames), asio::use_awaitable);
             }
         }
         co_return receivers;
@@ -139,7 +150,7 @@ private:
     asio::awaitable<void> serve(std::shared_ptr<session> cur) {
         ruvia::test::redis_command_reader reader;
         try {
-            for (;;) {
+            while (cur->socket_.is_open()) {
                 const auto args = co_await reader.read(cur->socket_);
                 const auto& cmd = args.front();
                 std::string reply;
@@ -205,15 +216,19 @@ private:
                     unsubscribe_read_gate_.expires_at((asio::steady_timer::time_point::max)());
                     std::error_code ec;
                     co_await unsubscribe_read_gate_.async_wait(asio::redirect_error(asio::use_awaitable, ec));
+                    if (ec && ec != asio::error::operation_aborted) {
+                        throw std::system_error(ec, "waiting for Redis unsubscribe gate");
+                    }
                 }
                 if (close_after) {
                     break;
                 }
             }
-        } catch (const std::system_error&) {
+        } catch (const std::system_error& error) {
+            if (!ruvia::test::backend_peer_disconnected(error.code(), !acceptor_.is_open())) {
+                throw;
+            }
         }
-        std::error_code ignored;
-        cur->socket_.close(ignored);
     }
 
     const ping_policy ping_;
@@ -225,10 +240,7 @@ private:
     std::uint16_t port_{acceptor_.local_endpoint().port()};
     std::vector<std::shared_ptr<session>> sessions_{};
     asio::executor_work_guard<asio::io_context::executor_type> work_{asio::make_work_guard(io_)};
-    std::future<void> done_{asio::co_spawn(io_, accept_loop(), asio::use_future)};
-    std::thread thread_{[this] {
-        io_.run();
-    }};
+    std::thread thread_;
 };
 
 ruvia::task<void> expect_conf(ruvia::redis_subscription& sub, ruvia::redis_pubsub_confirmation_kind kind, std::optional<std::string_view> name, std::int64_t count) {

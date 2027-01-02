@@ -22,6 +22,7 @@
 #ifdef RUVIA_ENABLE_REDIS
 #include "ruvia/redis_executor.h"
 #endif
+#include "db/backend_peer_result.h"
 #include "db/redis_peer.h"
 
 namespace ruvia::test {
@@ -50,10 +51,11 @@ struct redis_session_store_peer::impl final {
             work_.reset();
         });
         thread_.join();
+        check_backend_peer("Redis session store", failure_, false);
     }
 
     void fail(std::exception_ptr failure) {
-        if (!failure) {
+        if (!failure || failure_) {
             return;
         }
         failure_ = failure;
@@ -61,10 +63,6 @@ struct redis_session_store_peer::impl final {
         for (const auto& s : sockets_) {
             s->close(ignored);
         }
-    }
-
-    [[nodiscard]] bool closed(const std::error_code& ec) const noexcept {
-        return ec == asio::error::eof || ec == asio::error::connection_reset || ec == asio::error::connection_aborted || (closing_ && (ec == asio::error::operation_aborted || ec == asio::error::bad_descriptor));
     }
 
     asio::awaitable<void> accept() {
@@ -78,7 +76,7 @@ struct redis_session_store_peer::impl final {
                 });
             }
         } catch (const std::system_error& err) {
-            if (!closed(err.code())) {
+            if (!backend_peer_disconnected(err.code(), closing_)) {
                 throw;
             }
         }
@@ -148,7 +146,7 @@ struct redis_session_store_peer::impl final {
                 co_await asio::async_write(*socket, asio::buffer(reply), asio::use_awaitable);
             }
         } catch (const std::system_error& err) {
-            if (!closed(err.code())) {
+            if (!backend_peer_disconnected(err.code(), closing_)) {
                 throw;
             }
         }

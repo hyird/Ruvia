@@ -33,6 +33,8 @@
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
+#include "db/backend_peer_result.h"
+
 namespace ruvia::test {
 
 struct backend_startup_peer::impl final {
@@ -137,8 +139,11 @@ struct backend_startup_peer::impl final {
         return (r.deferred_ && !replies_released_) || hold_active(r.hold_);
     }
     asio::awaitable<void> wait_gate() {
-        std::error_code ignored;
-        co_await gate_.async_wait(asio::redirect_error(asio::use_awaitable, ignored));
+        std::error_code ec;
+        co_await gate_.async_wait(asio::redirect_error(asio::use_awaitable, ec));
+        if (ec && ec != asio::error::operation_aborted) {
+            throw std::system_error(ec, "waiting for backend reply gate");
+        }
     }
     asio::awaitable<void> wait_for_authentication() {
         if (++startup_count_ == 1) {
@@ -949,8 +954,7 @@ struct backend_startup_peer::impl final {
             try {
                 co_await serve_connection(selected, socket);
             } catch (const std::system_error& e) {
-                const auto c = e.code();
-                if (c != asio::error::eof && c != asio::error::connection_reset && c != asio::error::connection_aborted && c != asio::error::broken_pipe && !(closing_ && (c == asio::error::operation_aborted || c == asio::error::bad_descriptor))) {
+                if (!backend_peer_disconnected(e.code(), closing_)) {
                     throw;
                 }
             }

@@ -17,7 +17,6 @@
 #include <vector>
 
 #include <asio/co_spawn.hpp>
-#include <asio/detached.hpp>
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/post.hpp>
@@ -27,6 +26,7 @@
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
+#include "db/backend_peer_result.h"
 #include "db/handler_deadline.h"
 #include "db/redis_client_test_support.h"
 #include "db/redis_peer.h"
@@ -60,8 +60,13 @@ struct peer_base {
     [[nodiscard]] std::uint16_t port() const {
         return acceptor_.local_endpoint().port();
     }
+    void spawn(asio::awaitable<void> task) {
+        asio::co_spawn(io_, std::move(task), [this](std::exception_ptr failure) {
+            ruvia::test::check_backend_peer("Redis pool peer", failure, !acceptor_.is_open());
+        });
+    }
     void start(asio::awaitable<void> task) {
-        asio::co_spawn(io_, std::move(task), asio::detached);
+        spawn(std::move(task));
         thread_ = std::thread([this] {
             io_.run();
         });
@@ -99,7 +104,9 @@ struct delayed_connect_redis_peer final : peer_base {
             co_await acceptor_.async_accept(socket_, asio::use_awaitable);
             co_await reply("+OK\r\n", 180ms);
             co_await reply("$11\r\nreconnected\r\n", 180ms);
-        } catch (const std::system_error&) {
+        } catch (...) {
+            socket_.close(ignored);
+            throw;
         }
         socket_.close(ignored);
     }
@@ -118,24 +125,18 @@ struct two_pool_redis_peer final : peer_base {
         stop_redis_peer(thread_, acceptor_, sockets_[0], sockets_[1]);
     }
     asio::awaitable<void> accept_both() {
-        try {
-            for (std::size_t i = 0; i < 2; ++i) {
-                co_await acceptor_.async_accept(sockets_[i], asio::use_awaitable);
-                asio::co_spawn(io_, serve(i), asio::detached);
-            }
-        } catch (const std::system_error&) {
+        for (std::size_t i = 0; i < 2; ++i) {
+            co_await acceptor_.async_accept(sockets_[i], asio::use_awaitable);
+            spawn(serve(i));
         }
     }
     asio::awaitable<void> serve(std::size_t i) {
-        try {
-            for (;;) {
-                const auto rep = scripts_[i].next_reply(co_await scripts_[i].reader_.read(sockets_[i]));
-                if (rep.empty()) {
-                    co_return;
-                }
-                co_await asio::async_write(sockets_[i], asio::buffer(rep), asio::use_awaitable);
+        for (;;) {
+            const auto rep = scripts_[i].next_reply(co_await scripts_[i].reader_.read(sockets_[i]));
+            if (rep.empty()) {
+                co_return;
             }
-        } catch (const std::system_error&) {
+            co_await asio::async_write(sockets_[i], asio::buffer(rep), asio::use_awaitable);
         }
     }
     std::array<asio::ip::tcp::socket, 2> sockets_{asio::ip::tcp::socket(io_), asio::ip::tcp::socket(io_)};
@@ -159,6 +160,9 @@ struct batch_wave_redis_peer final : peer_base {
             }
             std::error_code ec;
             asio::write(socket_, asio::buffer(wire), ec);
+            if (ec && !ruvia::test::backend_peer_disconnected(ec, !acceptor_.is_open())) {
+                ADD_FAILURE() << "writing Redis reply wave: " << ec;
+            }
         });
     }
     void stop() {
@@ -166,24 +170,21 @@ struct batch_wave_redis_peer final : peer_base {
     }
     asio::awaitable<void> serve() {
         std::error_code ec;
-        co_await acceptor_.async_accept(socket_, asio::redirect_error(asio::use_awaitable, ec));
-        if (ec) {
-            co_return;
-        }
+        co_await acceptor_.async_accept(socket_, asio::use_awaitable);
         ++accepts_;
         std::array<char, 4096> buf{};
         ruvia::test::redis_command_reader reader;
         for (;;) {
             const auto n = co_await socket_.async_read_some(asio::buffer(buf), asio::redirect_error(asio::use_awaitable, ec));
             if (ec) {
+                if (!ruvia::test::backend_peer_disconnected(ec, !acceptor_.is_open())) {
+                    throw std::system_error(ec, "reading Redis reply wave");
+                }
                 if (!replied_wave_ || !acceptor_.is_open()) {
                     co_return;
                 }
                 socket_.close(ec);
-                co_await acceptor_.async_accept(socket_, asio::redirect_error(asio::use_awaitable, ec));
-                if (ec) {
-                    co_return;
-                }
+                co_await acceptor_.async_accept(socket_, asio::use_awaitable);
                 ++accepts_;
                 reader = {};
                 continue;
@@ -192,9 +193,9 @@ struct batch_wave_redis_peer final : peer_base {
             while (reader.take_command()) {
                 ++received_;
                 if (replied_wave_) {
-                    asio::write(socket_, asio::buffer(std::string_view("$5\r\nafter\r\n")), ec);
+                    asio::write(socket_, asio::buffer(std::string_view("$5\r\nafter\r\n")));
                 } else if (received_ == wave_size_) {
-                    asio::write(socket_, asio::buffer(std::string_view("$2\r\nv0\r\n$2\r\n")), ec);
+                    asio::write(socket_, asio::buffer(std::string_view("$2\r\nv0\r\n$2\r\n")));
                 }
             }
         }

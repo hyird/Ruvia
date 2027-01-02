@@ -1037,24 +1037,49 @@ TEST(Ruvia, http_client_dns_validation_observes_cancellation_before_publication)
     using namespace origin_routing_tests;
     decltype(auto) io = ruvia::test::new_test_io_context();
     auto att = ruvia::worker_attachment(io);
-    ruvia::stop_source refresh_stop;
-    ruvia::stop_source resolve_stop;
-    auto validator = std::make_shared<const ruvia::http_client_address_validator>([&refresh_stop, &resolve_stop](const ruvia::ip_address& address, ruvia::port_number) {
-        if (address == ruvia::ip_address("127.0.0.1")) {
-            refresh_stop.request_stop();
-        } else {
-            resolve_stop.request_stop();
+    std::optional<ruvia::stop_source> stop;
+    auto validator = std::make_shared<const ruvia::http_client_address_validator>([&stop](const ruvia::ip_address&, ruvia::port_number) {
+        stop->request_stop();
+        return true;
+    });
+    run_client(att, {}, {.base_url_ = "http://127.0.0.1", .address_validator_ = std::move(validator)}, [&stop](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
+        const auto executor = client.executor();
+        const auto before = executor.dns_snapshot();
+        const auto refreshed = co_await executor.with_options({.stop_token_ = stop.emplace().token()}).refresh_dns();
+        EXPECT_TRUE(!refreshed && refreshed.error().code() == std::errc::operation_canceled);
+        EXPECT_EQ(executor.dns_snapshot(), before);
+        const auto resolved = co_await executor.resolve_dns("127.0.0.2", {.stop_token_ = stop.emplace().token()});
+        EXPECT_TRUE(!resolved && resolved.error().code() == std::errc::operation_canceled);
+        const auto request = co_await executor.with_options({.stop_token_ = stop.emplace().token()}).get("/cancel").send();
+        EXPECT_TRUE(!request && request.error().code() == std::errc::operation_canceled);
+        EXPECT_EQ(executor.dns_snapshot(), before);
+    });
+}
+
+TEST(Ruvia, http_client_dials_snapshot_replaced_during_address_validation) {
+    using namespace origin_routing_tests;
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    auto att = ruvia::worker_attachment(io);
+    routing_peer original(io, nullptr), replacement(io, nullptr);
+    std::optional<ruvia::http_executor> executor;
+    auto validator = std::make_shared<const ruvia::http_client_address_validator>([&executor, &original, &replacement](const ruvia::ip_address& address, ruvia::port_number port) {
+        if (port.value() == original.port()) {
+            const std::array endpoints{ruvia::ip_endpoint(address, replacement.port())};
+            executor->update_dns(endpoints);
         }
         return true;
     });
-    run_client(att, {}, {.base_url_ = "http://127.0.0.1", .address_validator_ = std::move(validator)}, [&refresh_stop, &resolve_stop](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
-        const auto executor = client.executor();
-        const auto before = executor.dns_snapshot();
-        const auto refreshed = co_await executor.with_options({.stop_token_ = refresh_stop.token()}).refresh_dns();
-        EXPECT_TRUE(!refreshed && refreshed.error().code() == std::errc::operation_canceled);
-        EXPECT_EQ(executor.dns_snapshot(), before);
-        const auto resolved = co_await executor.resolve_dns("127.0.0.2", {.stop_token_ = resolve_stop.token()});
-        EXPECT_TRUE(!resolved && resolved.error().code() == std::errc::operation_canceled);
+    run_client(att, {&original, &replacement}, {.base_url_ = make_url(original.port()), .address_validator_ = std::move(validator), .request_timeout_ = 3s}, [&executor, &original, &replacement](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
+        executor.emplace(client.executor());
+        auto response = unwrap_client(co_await executor->get("/updated").send());
+        EXPECT_EQ(response.connection_info().remote_.port(), replacement.port());
+        EXPECT_EQ(response_text(unwrap_client(co_await response.bytes())), "/updated");
+
+        // A nested update also wins over an explicit outer update.
+        executor->update_dns({ruvia::ip_endpoint(ruvia::ip_address("127.0.0.1"), original.port())});
+        const auto snapshot = executor->dns_snapshot();
+        EXPECT_TRUE(snapshot.size() == 1U && snapshot.front().port().value() == replacement.port());
+        executor.reset();
     });
 }
 

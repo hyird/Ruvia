@@ -53,6 +53,7 @@
 #include "ruvia/redis_client.h"
 #include "ruvia/redis_executor.h"
 #endif
+#include "db/backend_peer_result.h"
 #include "db/cache_test_support.h"
 #include "worker_task_fixture.h"
 
@@ -98,6 +99,7 @@ public:
             work_.reset();
         });
         thread_.join();
+        ruvia::test::check_backend_peer("Redis cache store", failure_, false);
     }
     [[nodiscard]] std::uint16_t port() const {
         return acceptor_.local_endpoint().port();
@@ -138,9 +140,6 @@ private:
             }
         });
         fut.get();
-    }
-    [[nodiscard]] bool closed(const std::error_code& e) const noexcept {
-        return e == asio::error::eof || e == asio::error::connection_reset || e == asio::error::connection_aborted || (closing_ && (e == asio::error::operation_aborted || e == asio::error::bad_descriptor));
     }
     static bool scan_matches(std::string_view key, std::string_view pat) {
         while (!pat.empty()) {
@@ -258,7 +257,7 @@ private:
                 });
             }
         } catch (const std::system_error& e) {
-            if (!closed(e.code())) {
+            if (!ruvia::test::backend_peer_disconnected(e.code(), closing_)) {
                 throw;
             }
         }
@@ -276,7 +275,7 @@ private:
                 co_await asio::async_write(*s, asio::buffer(rep), asio::use_awaitable);
             }
         } catch (const std::system_error& e) {
-            if (!closed(e.code())) {
+            if (!ruvia::test::backend_peer_disconnected(e.code(), closing_)) {
                 throw;
             }
         }

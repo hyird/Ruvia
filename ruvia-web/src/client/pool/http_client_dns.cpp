@@ -21,12 +21,14 @@
 #include "client/http3/http3_client_connection.h"
 #include "client/pool/http_client_connection.h"
 #include "client/pool/http_client_pool.h"
+#include "client/response/http_client_response_state.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/http_client_types.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
+#include "ruvia/wait_result.h"
 #include "ruvia/worker_timer.h"
 #include "transport/asio_ip_endpoint.h"
 #include "transport/dns/dns_resolver.h"
@@ -150,11 +152,14 @@ void http_client_pool::install_addresses(dns_resolve_result result, dns_update_p
 }
 
 void http_client_pool::update_dns(std::span<const ip_endpoint> addresses) {
-    require_accepting();
+    const auto require_writable = [this] {
+        require_accepting();
+        if (closing_) {
+            throw std::system_error(make_error_code(http_client_errc::closing), "HTTP client pool is closed");
+        }
+    };
+    require_writable();
     require_fixed_dial();
-    if (closing_) {
-        throw std::system_error(make_error_code(http_client_errc::closing), "HTTP client pool is closed");
-    }
     if (addresses.empty()) {
         throw std::invalid_argument("HTTP DNS snapshot must not be empty");
     }
@@ -186,7 +191,14 @@ void http_client_pool::update_dns(std::span<const ip_endpoint> addresses) {
     } else {
         result.addresses_ = asio::ip::tcp::resolver::results_type::create(endpoints.begin(), endpoints.end(), "", "");
     }
-    validate_addresses(result);
+    if (config_.address_validator_) {
+        const auto revision = dns_revision_;
+        validate_addresses(result);
+        require_writable();
+        if (revision != dns_revision_) {
+            return;
+        }
+    }
     install_addresses(std::move(result));
 }
 
@@ -205,8 +217,24 @@ task<dns_resolve_result> http_client_pool::resolve_addresses(std::string_view ho
     } else if (result.error_) {
         co_return result;
     }
-    validate_addresses(result);
-    if (primary && !cached && revision == dns_revision_ && !closing_) {
+    const auto validate_dial = [&] {
+        const auto validating = dns_revision_;
+        validate_addresses(result);
+        require_open();
+        if (execution.stop_.stop_requested() || execution.response_.flags_.abandoned_) {
+            throw_http_client_wait_failure(wait_status::cancelled, "HTTP DNS resolution");
+        }
+        if (timeout.expired()) {
+            throw_http_client_wait_failure(wait_status::timed_out, "HTTP DNS resolution");
+        }
+        // A synchronous update_dns() already validated the replacement.
+        // Use it for this dial too, without re-entering the validator.
+        if (primary && validating != dns_revision_) {
+            result = dns_addresses_;
+        }
+    };
+    validate_dial();
+    if (primary && !cached && revision == dns_revision_) {
         install_addresses(result);
     }
     if (auto* websocket = execution.request_.websocket()) {
@@ -218,7 +246,7 @@ task<dns_resolve_result> http_client_pool::resolve_addresses(std::string_view ho
             }
             release_websocket_opening(websocket->opening_);
             result = dns_addresses_;
-            validate_addresses(result);
+            validate_dial();
         }
     }
     co_return result;
@@ -346,14 +374,14 @@ task<void> http_client_pool::background_refresh_dns() {
             const operation_deadline timeout(config_.connect_timeout_);
             const auto revision = dns_revision_;
             auto result = co_await resolver.resolve(host, port, timeout, {.mode_ = dns_resolve_mode::refresh}, dns_stop_.token());
-            if (closing_ || result.error_ || (!result.literal_ && result.addresses_.empty())) {
+            if (closing_ || timeout.expired() || result.error_ || (!result.literal_ && result.addresses_.empty())) {
                 continue;
             }
             if (is_primary_dial(config_, host, port)) {
                 if (revision == dns_revision_) {
                     try {
                         validate_addresses(result);
-                        if (!closing_ && revision == dns_revision_) {
+                        if (!closing_ && !timeout.expired() && revision == dns_revision_) {
                             install_addresses(std::move(result), dns_update_policy::retire_missing);
                         }
                     } catch (const client_failure_exception&) {

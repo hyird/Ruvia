@@ -49,6 +49,7 @@
 #include "ruvia/worker_timer.h"
 #include "transport/dns/dns_resolver.h"
 #endif
+#include "db/backend_peer_result.h"
 #include "db/cache_test_support.h"
 
 namespace query_cache_test {
@@ -71,7 +72,8 @@ public:
     cache_backend_relay(asio::io_context& io, ruvia::port_number backend_port) :
         listener_(io, {asio::ip::address_v4::loopback(), 0}),
         backend_(asio::ip::address_v4::loopback(), backend_port.value()) {
-        asio::co_spawn(io, serve(), [this](std::exception_ptr) {
+        asio::co_spawn(io, serve(), [this](std::exception_ptr failure) {
+            ruvia::test::check_backend_peer("cache relay accept", failure, !listener_.is_open());
             close();
         });
     }
@@ -144,7 +146,8 @@ private:
     }
     asio::awaitable<void> proxy(std::shared_ptr<session> s) {
         co_await s->database_.async_connect(backend_, asio::use_awaitable);
-        asio::co_spawn(listener_.get_executor(), forward(s->client_, s->database_, false), [s](std::exception_ptr) {
+        asio::co_spawn(listener_.get_executor(), forward(s->client_, s->database_, false), [s](std::exception_ptr failure) {
+            ruvia::test::check_backend_peer("cache relay request", failure, !s->client_.is_open());
             s->close();
         });
         co_await forward(s->database_, s->client_, true);
@@ -154,7 +157,8 @@ private:
             auto s = std::make_shared<session>(listener_.get_executor());
             co_await listener_.async_accept(s->client_, asio::use_awaitable);
             sessions_.push_back(s);
-            asio::co_spawn(listener_.get_executor(), proxy(s), [s](std::exception_ptr) {
+            asio::co_spawn(listener_.get_executor(), proxy(s), [s](std::exception_ptr failure) {
+                ruvia::test::check_backend_peer("cache relay response", failure, !s->database_.is_open());
                 s->close();
             });
         }

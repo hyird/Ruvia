@@ -2183,7 +2183,7 @@ ruvia::app().install(ruvia::use_http_client({
 
 #### 扩展与预算配置
 
-`dns_snapshot()` 与 `update_dns()` 直接使用 `ruvia-http` 的值类型 [`ip_endpoint`](ruvia-http.md#api-ip-address-h)。
+`dns_snapshot()` 与 `update_dns()` 直接使用 `ruvia-http` 的值类型 [`ip_endpoint`](ruvia-http.md#api-ip-address-h)。若 `address_validator_` 在校验期间调用 `update_dns()` 成功替换快照，外层更新不会覆盖新快照；尚未开始的拨号使用新地址。
 
 `http_client_advertisement_config`：连接通告只是可选观察，不改变注册的 origin、连接合并、TLS 身份或缓存策略。
 
@@ -4223,6 +4223,7 @@ auto updated = co_await ruvia::redis(c).in_watched_transaction("wallet:42",
 ```
 
 - **直通流式解码**：`command<T>(...)` 与 `eval_script<T>(...)` 在显式指定 `T != redis_value`（满足公开概念 `redis_direct_unpackable<T>`：`void`、拥有型 `text_scalar`、`std::pair`、`redis_key_value`、`redis_scored_value`、`std::vector`、关联映射及顶层 `std::optional`）时，直接从 RESP 线流逐 token 解码到目标类型，不分配中间 `redis_value` 树；遇到服务端错误回复抛 `redis_error(command_failed)`，回复形状不符（或非 `std::optional` 遇到 `nil`）抛 `redis_error(protocol_error)`，**标量文本格式非法、整数/浮点溢出目标类型范围或布尔整数非 `0`/`1` 抛 `conversion_error`（`invalid_format` / `out_of_range`）**；浮点直通解包（`command<float/double>()` 及其容器元素）支持 `"inf"`、`"+inf"`、`"-inf"`、`"nan"`。
+- **独占连接归还**：单命令、流水线、`MULTI` 和 `WATCH` 在释放独占槽位前检查连接。若已检测到对端半关闭或仍有未消费的输入，立即断连，不等下一次借用。
 - **乐观锁事务**：`in_watched_transaction(keys, fn, options = {})` 在返回冷任务前同步拒绝空 `keys` 和负的 `retry_delay_`（`std::invalid_argument`）。会话命令不得包含连接状态控制命令、阻塞命令或 `WAIT`/`WAITAOF`，违例抛 `std::invalid_argument`。
   - 每次尝试独占一条常规池连接，建立独立子 `capability_scope`，先发 `WATCH <keys...>`，再运行 `fn(tx)`。`tx.get(...)` / `tx.command<T>(...)` 在该连接上即时执行，同会话并发启动多条在途命令抛 `std::logic_error`。回调退出时先 `tx.invalidate()` 再 `co_await scope.close_and_join()`；之后启动逃逸的冷任务会抛 `std::logic_error`。
   - `co_await tx.exec()` / `exec_as<...>()` / `exec_each<T>()` 以 `MULTI ... EXEC` 提交并取得各条回复（冲突返回 `std::nullopt`）。`co_await tx.discard()` 清空队列并发送 `UNWATCH`，放弃提交且不重试，返回 `false`/`std::nullopt`。若回调正常返回且未调用 `exec*()` 或 `discard()`，则自动提交 `tx.queue()`；空队列只发 `UNWATCH`。成功时无返回值版返回 `true`，有返回值版返回 `std::optional<R>`。

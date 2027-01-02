@@ -280,10 +280,9 @@ task<bool> redis_pool::execute_watched_transaction(
 
         watched_tx_outcome outcome = watched_tx_outcome::pending;
         {
-            const auto lease = co_await admission_.acquire(operation_timeout_value, config_.acquire_timeout_, options.stop_token_);
-            const auto slot = lease.slot();
-            slot_pool::cancellation_guard cancellation(slots_, slot, options.stop_token_);
-            auto& connection = *connections_[slot];
+            exclusive_lease lease(*this, co_await admission_.acquire(operation_timeout_value, config_.acquire_timeout_, options.stop_token_), options.stop_token_);
+            const auto slot = lease.grant_.slot();
+            auto& connection = lease.connection_;
 
             std::exception_ptr failure;
             bool watch_active = false;
@@ -370,8 +369,7 @@ task<bool> redis_pool::execute_watched_transaction(
                         // WATCH is still active: discard the connection below.
                     }
                 }
-                if (watch_active || connection_tainted || !connection.reusable_idle()) {
-                    cancellation.finish();
+                if (watch_active || connection_tainted) {
                     connection.close();
                 }
                 std::rethrow_exception(failure);

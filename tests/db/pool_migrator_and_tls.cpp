@@ -22,6 +22,7 @@
 #include <asio/ssl.hpp>
 #include <gtest/gtest.h>
 
+#include "db/backend_peer_result.h"
 #include "db_test_harness.h"
 #include "http_server_fixture.h"
 #include "ruvia/blocking_pool.h"
@@ -674,12 +675,18 @@ private:
         }
         std::error_code ec;
         co_await stream_.async_handshake(asio::ssl::stream_base::server, asio::redirect_error(asio::use_awaitable, ec));
-        if (ec) {
-            co_return;
+        if (!ec) {
+            // Even a partial startup header is application data. Do not wait
+            // for a complete header and turn a subsequent disconnect into zero.
+            std::array<char, 4> len{};
+            const auto n = co_await stream_.async_read_some(asio::buffer(len), asio::redirect_error(asio::use_awaitable, ec));
+            received_ = n != 0;
         }
-        std::array<char, 4> len{};
-        const auto n = co_await asio::async_read(stream_, asio::buffer(len), asio::redirect_error(asio::use_awaitable, ec));
-        received_ = !ec && n == len.size();
+        // Negative cases intentionally reject the TLS handshake or close
+        // before startup. A fixture deadline or unrelated I/O error must fail.
+        if (ec && !ruvia::test::backend_peer_disconnected(ec, false) && ec != asio::ssl::error::stream_truncated && ec.category() != asio::error::get_ssl_category()) {
+            throw std::system_error(ec, "receiving database TLS startup");
+        }
     }
     asio::io_context io_;
     asio::ip::tcp::acceptor acceptor_;

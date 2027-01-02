@@ -17,7 +17,6 @@
 #include <vector>
 
 #include <asio/co_spawn.hpp>
-#include <asio/detached.hpp>
 #include <asio/error.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/ssl/context.hpp>
@@ -25,10 +24,10 @@
 #include <asio/ssl/stream.hpp>
 #include <asio/steady_timer.hpp>
 #include <asio/use_awaitable.hpp>
-#include <asio/use_future.hpp>
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
+#include "db/backend_peer_result.h"
 #include "db/redis_client_test_support.h"
 #include "db/redis_repository_support.h"
 #include "http_server_fixture.h"
@@ -65,11 +64,19 @@ public:
         barrier_malformed,
         slow_blocking_connect,
         stall_select,
+        reject_identity,
         close_after_reply };
 
     explicit redis_peer(mode_type mode = mode_type::normal, asio::ssl::context* tls = nullptr) :
         mode_(mode),
-        tls_(tls) {}
+        tls_(tls) {
+        asio::co_spawn(io_, serve(), [this](std::exception_ptr failure) {
+            ruvia::test::check_backend_peer("Redis runtime peer", failure, !acceptor_.is_open());
+        });
+        thread_ = std::thread([this] {
+            io_.run();
+        });
+    }
 
     ~redis_peer() {
         asio::post(io_, [this] {
@@ -80,10 +87,6 @@ public:
             work_.reset();
         });
         thread_.join();
-        try {
-            done_.get();
-        } catch (const std::system_error&) {
-        }
     }
 
     [[nodiscard]] ruvia::redis_config config() const {
@@ -111,7 +114,9 @@ private:
     asio::awaitable<void> serve() {
         co_await acceptor_.async_accept(socket_, asio::use_awaitable);
         if (mode_ == mode_type::slow_blocking_connect) {
-            asio::co_spawn(io_, serve_connection(socket_, false), asio::detached);
+            asio::co_spawn(io_, serve_connection(socket_, false), [this](std::exception_ptr failure) {
+                ruvia::test::check_backend_peer("Redis regular connection", failure, !acceptor_.is_open());
+            });
             co_await acceptor_.async_accept(blocking_socket_, asio::use_awaitable);
             co_await serve_connection(blocking_socket_, true);
             co_return;
@@ -126,11 +131,12 @@ private:
                     co_await serve_connection(socket_, false);
                 }
             } catch (const std::system_error& err) {
+                const bool rejected = mode_ == mode_type::reject_identity && err.code().category() == asio::error::get_ssl_category();
+                if (!rejected && err.code() != asio::ssl::error::stream_truncated && !ruvia::test::backend_peer_disconnected(err.code(), !acceptor_.is_open())) {
+                    throw;
+                }
                 if (!acceptor_.is_open()) {
                     co_return;
-                }
-                if (err.code() != asio::error::eof && err.code() != asio::error::connection_reset && err.code() != asio::ssl::error::stream_truncated) {
-                    throw;
                 }
             }
             std::error_code ignored;
@@ -223,10 +229,7 @@ private:
     std::vector<std::string> authentication_{};
     std::promise<std::vector<std::vector<std::string>>> batch_commands_;
     asio::executor_work_guard<asio::io_context::executor_type> work_{asio::make_work_guard(io_)};
-    std::future<void> done_{asio::co_spawn(io_, serve(), asio::use_future)};
-    std::thread thread_{[this] {
-        io_.run();
-    }};
+    std::thread thread_;
 };
 
 struct pool_client final {
@@ -433,6 +436,19 @@ TEST(Ruvia, redis_pool_reconnect_slow_blocking_connect_and_expire_at) {
         EXPECT_TRUE(co_await c.executor().expire_at("session", std::chrono::system_clock::time_point{std::chrono::seconds(2'000'000'000)} + 1001us));
     });
     EXPECT_EQ(cmds, (std::vector<std::vector<std::string>>{{"PEXPIREAT", "session", "2000000000002"}}));
+}
+
+TEST(Ruvia, redis_pipeline_retires_unsolicited_input_before_next_acquire) {
+    redis_client_test::scripted_redis_peer peer({"+PONG\r\n+unsolicited\r\n"});
+    pool_client run(ruvia::test::redis_peer_config(peer.port()));
+    run.submit([](ruvia::redis_client& client) -> ruvia::task<void> {
+        co_await client.connect();
+        const auto replies = co_await client.executor().pipeline().command("PING").exec();
+        EXPECT_TRUE(replies.size() == 1U && replies.front().string() == "PONG");
+    }(run.client_))
+        .take_value();
+    EXPECT_NO_THROW(peer.wait_for_disconnect());
+    run.submit(run.client_.shutdown()).take_value();
 }
 
 TEST(Ruvia, redis_pipeline_and_transaction_ownership_barriers_and_outcomes) {
@@ -757,7 +773,7 @@ TEST(Ruvia, redis_tls_identity_verification_and_shutdown) {
         run_redis_on_pool(cfg, &check_commands);
     }
     for (const bool trust_ca : {false, true}) {
-        redis_peer peer(redis_peer::mode_type::normal, &id.context_);
+        redis_peer peer(redis_peer::mode_type::reject_identity, &id.context_);
         auto cfg = peer.config();
         cfg.password_ = "must-not-send";
         cfg.tls_ = {.options_ = {.trust_ = trust_ca ? ruvia::tls_trust_source(ruvia::tls_ca_file{.path_ = id.ca_file_}) : ruvia::tls_trust_source(ruvia::tls_system_trust{}), .server_name_ = trust_ca ? "wrong.test" : "redis.test"}};

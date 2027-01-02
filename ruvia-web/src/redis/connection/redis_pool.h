@@ -107,6 +107,19 @@ private:
     };
     using connection_owner_type = std::unique_ptr<redis_connection>;
 
+    // A complete reply can still leave unsolicited input or a half-closed
+    // transport. Retire it before releasing the grant, also on server errors.
+    struct exclusive_lease final {
+        exclusive_lease(redis_pool& pool, pool_lease grant, const stop_token& stop);
+        ~exclusive_lease();
+        exclusive_lease(const exclusive_lease&) = delete;
+        exclusive_lease& operator=(const exclusive_lease&) = delete;
+
+        pool_lease grant_;
+        redis_connection& connection_;
+        slot_pool::cancellation_guard cancellation_;
+    };
+
     struct shared_slot_group;
     struct shared_member;
     using admission_type = pipeline_admission<shared_member, shared_event, pipeline_depth>;
