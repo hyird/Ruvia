@@ -1281,6 +1281,30 @@ TEST(Ruvia, http3_missing_settings_precedes_push_id_and_extension_payload_checks
     }
 }
 
+TEST(Ruvia, http3_control_errors_follow_wire_order_across_coalesced_frames) {
+    using code = ruvia::http3_error_code;
+    for (const bool invalid_id : {false, true}) {
+        http3_peers peers;
+        ASSERT_TRUE(peers.exchange_settings());
+        http3_event_log log;
+        std::string wire;
+        if (invalid_id) {
+            // A server GOAWAY must identify a request stream, even when
+            // followed by another GOAWAY with an impossible payload width.
+            wire = wire_goaway(1);
+            append_http3_wire_frame(wire, 0x07, "abc");
+        } else {
+            // DATA is forbidden on the control stream. The following
+            // CANCEL_PUSH would independently reference an ungranted ID.
+            append_http3_wire_frame(wire, 0x00, {});
+            append_http3_wire_frame(wire, 0x03, std::string_view("\0", 1));
+        }
+        const auto result = receive_http3_wire(peers.client_, 3, wire, false, peers.timestamp_, log);
+        EXPECT_EQ(result.error_code_, invalid_id ? code::id_error : code::frame_unexpected);
+        EXPECT_TRUE(log.goaways_.empty());
+    }
+}
+
 TEST(Ruvia, http3_control_ids_reject_impossible_width_before_payload) {
     for (const bool client : {false, true}) {
         for (const char type : {'\x03', '\x07', '\x0d'}) {

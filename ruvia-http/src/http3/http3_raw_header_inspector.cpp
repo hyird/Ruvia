@@ -598,8 +598,6 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
                 }
             } else if (type == static_cast<std::uint64_t>(http3_frame_type::origin) && receive_origin_advertisements_) {
                 inspect_origin(payload, ended, input);
-                // Deliver each advertisement in order with native GOAWAY callbacks.
-                return !ended;
             } else if (!payload.empty() && (input.deferred_bytes_ != 0 || control_scanner_.deferred_push_length_)) {
                 inspect_push_id(control_scanner_, payload, input);
             }
@@ -609,7 +607,10 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
                 rejected_bytes = size;
                 return false;
             }
-            return true;
+            // Let nghttp3 validate and dispatch this frame before inspecting
+            // the next. A later ID or size error must not mask an earlier
+            // control-stream violation merely because both shared a read.
+            return !ended;
         });
         input.trailing_bytes_ += rejected_bytes;
         if (input.deferred_bytes_ != 0 && !control_scanner_.deferred_push_length_) {
