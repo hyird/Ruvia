@@ -137,7 +137,7 @@ task<void> redis_subscription_connection::send(redis_owned_command command, bool
         // A subscribed connection receives pushes at any time, so the pool's
         // idle probe cannot judge it: connect only while still closed.
         if (!connection_.connected()) {
-            co_await connection_.connect(&operation_timeout_value, owner_.config_.command_timeout_);
+            co_await connection_.connect(operation_timeout_value, owner_.config_.command_timeout_);
             throw_if_closed();
         }
         redis_pool::prepare_write_buffer(connection_.write_buffer(), command);

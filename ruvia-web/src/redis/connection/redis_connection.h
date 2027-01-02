@@ -98,11 +98,9 @@ public:
         client_transport_retained_io_access::enable_during_shutdown(transport_);
     }
 
-    // Connects when closed. A connected connection whose peer closed it or
-    // sent unsolicited bytes would desynchronize the next reply, so it is
-    // replaced. The optional operation deadline bounds establishment together
-    // with connect_timeout; AUTH, HELLO and SELECT replies also honor command_timeout.
-    task<void> connect(const operation_deadline* operation_timeout_value, std::optional<timeout_duration> command_timeout);
+    // Opens a fresh transport after the caller has ruled out idle reuse.
+    // AUTH, HELLO and SELECT also honor command_timeout.
+    task<void> connect(operation_deadline operation_timeout_value, std::optional<timeout_duration> command_timeout);
     // Serialized request storage: append RESP commands, then write_request().
     [[nodiscard]] std::string& write_buffer() noexcept {
         return write_buffer_;

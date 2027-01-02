@@ -933,6 +933,9 @@ task<result_type> run_pipelined(typename db_pipeline_state<io_type>::pool_type& 
     member_type member(pipeline, returns_rows ? &output : nullptr, std::move(options.stop_token_), commit);
 
     if (auto lease = co_await member.admit(timeout.constrained_by(pool.config().acquire_timeout_))) {
+        if (timeout.expired()) {
+            throw pool.timed_out();
+        }
         pipeline.start_group(member, std::move(*lease));
         if (member.connecting_) {
             std::exception_ptr failure;

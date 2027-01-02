@@ -94,7 +94,7 @@ enum class text_scalar_parse_error : std::uint8_t {
     out_of_range,
 };
 
-[[nodiscard]] std::optional<civil_date> try_parse_db_calendar_date(std::string_view text, std::size_t year_size, bool before_common_era) noexcept;
+[[nodiscard]] std::optional<civil_date> try_parse_db_date(std::string_view text) noexcept;
 [[nodiscard]] std::optional<utc_microseconds> try_parse_db_timestamp_utc(std::string_view text) noexcept;
 
 template <typename duration_type>
@@ -181,11 +181,7 @@ template <text_scalar t_type>
         }
         return tl::unexpected(out_of_range ? text_scalar_parse_error::out_of_range : text_scalar_parse_error::invalid_format);
     } else if constexpr (is_civil_date<t_type>) {
-        // PostgreSQL's ISO DATE spells the first supported civil year as 0001 BC.
-        const auto parsed = text.size() == 13 && text.starts_with("0001-") && text.ends_with(" BC")
-            ? try_parse_db_calendar_date(text, 4, true)
-            : try_parse_civil_date(text);
-        if (parsed) {
+        if (const auto parsed = try_parse_db_date(text)) {
             return result_type(tl::in_place, *parsed);
         }
         return tl::unexpected(text_scalar_parse_error::invalid_format);

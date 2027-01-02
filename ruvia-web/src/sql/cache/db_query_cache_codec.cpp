@@ -209,6 +209,9 @@ void digest_bytes(sha256& digest, byte_view value) {
                 return false;
             }
             const auto year = static_cast<int>(static_cast<std::int32_t>(static_cast<std::uint32_t>(primary)));
+            if (year < static_cast<int>((std::chrono::year::min)()) || year > static_cast<int>((std::chrono::year::max)())) {
+                return false;
+            }
             const auto month = static_cast<unsigned>((secondary >> 8U) & 0xFFU);
             const auto day = static_cast<unsigned>(secondary & 0xFFU);
             return civil_date{std::chrono::year{year}, std::chrono::month{month}, std::chrono::day{day}}.ok();

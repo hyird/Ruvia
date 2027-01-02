@@ -288,9 +288,8 @@ task<bool> redis_pool::execute_watched_transaction(
             bool watch_active = false;
             bool connection_tainted = false;
             try {
-                slots_.throw_if_aborted(slot);
                 if (!connection.reusable_idle()) {
-                    co_await connection.connect(&operation_timeout_value, command_timeout_);
+                    co_await connection.connect(operation_timeout_value, command_timeout_);
                 }
                 slots_.require_active(options.stop_token_.stop_requested());
                 deadline_value = operation_timeout_value.constrained_by(command_timeout_);

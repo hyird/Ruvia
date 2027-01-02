@@ -169,7 +169,7 @@ task<void> redis_pool::connect(operation_options options) {
         operation_deadline(options.timeout_),
         std::move(options.stop_token_),
         [this](std::size_t slot, const operation_deadline& connect_deadline) {
-        return connections_[slot]->connect(&connect_deadline, command_timeout_);
+        return connections_[slot]->connect(connect_deadline, command_timeout_);
     },
         [this]() noexcept {
         disconnect_all();
@@ -277,7 +277,10 @@ redis_request_wire redis_pool::wire_for_send(std::vector<std::string>& source) {
 redis_pool::exclusive_lease::exclusive_lease(redis_pool& pool, pool_lease grant, const stop_token& stop) :
     grant_(std::move(grant)),
     connection_(*pool.connections_[grant_.slot()]),
-    cancellation_(pool.slots_, grant_.slot(), stop) {}
+    cancellation_(pool.slots_, grant_.slot(), stop) {
+    // Arming the cancellation guard can synchronously abort the slot.
+    pool.slots_.throw_if_aborted(grant_.slot());
+}
 
 redis_pool::exclusive_lease::~exclusive_lease() {
     cancellation_.finish();
@@ -302,13 +305,11 @@ redis_pool::exclusive_lease redis_pool::accept_grant(pool_lease grant, const ope
 
 task<void> redis_pool::execute_exclusive_wire(redis_request_wire wire, redis_reply_target target, operation_deadline operation_timeout_value, std::optional<timeout_duration> reply_timeout, stop_token stop_token_value) {
     auto lease = accept_grant(co_await admission_.acquire(operation_timeout_value, config_.acquire_timeout_, stop_token_value), operation_timeout_value, stop_token_value);
-    const auto slot = lease.grant_.slot();
     auto& connection = lease.connection_;
     std::exception_ptr sink_failure;
     try {
-        slots_.throw_if_aborted(slot);
         if (!connection.reusable_idle()) {
-            co_await connection.connect(&operation_timeout_value, command_timeout_);
+            co_await connection.connect(operation_timeout_value, command_timeout_);
         }
         slots_.require_active(stop_token_value.stop_requested());
 
@@ -536,9 +537,7 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
         if (group.connecting_ && !group.closing_ && !slots_.closing()) {
             // No other command can join until setup is complete. The
             // transport owns this deadline through DNS, TLS, AUTH and SELECT.
-            const auto connect_deadline = group.records_[group.head_]->operation_timeout_;
-            connection.close();
-            co_await connection.connect(&connect_deadline, command_timeout_);
+            co_await connection.connect(group.records_[group.head_]->operation_timeout_, command_timeout_);
             group.connecting_ = false;
             sync_shared_slot_load(slot);
             if (!group.closing_ && !slots_.closing()) {
@@ -656,6 +655,11 @@ task<void> redis_pool::run_shared_slot(std::size_t slot) {
 task<void> redis_pool::execute_shared_wire(redis_request_wire wire, redis_reply_target target, operation_deadline& operation_timeout_value, stop_token stop_token_value, retained_io_token retained_io) {
     shared_member member(*this, std::move(wire), target, operation_timeout_value, std::move(stop_token_value));
     if (auto lease = co_await member.admit(operation_timeout_value.constrained_by(config_.acquire_timeout_), retained_io)) {
+        // A queued grant may have outlived the operation. Return it before
+        // starting a writer or arming a timer that would abort an idle slot.
+        if (operation_timeout_value.expired()) {
+            throw redis_error(backend_error_code::timeout, "redis operation timed out");
+        }
         join_shared_slot(member, std::move(lease));
         admission_.dispatch();
     }
@@ -716,9 +720,8 @@ task<std::vector<redis_value>> redis_pool::execute_pipeline(redis_batch_wire com
     auto& connection = lease.connection_;
     transaction_reply reply{};
     try {
-        slots_.throw_if_aborted(slot);
         if (!connection.reusable_idle()) {
-            co_await connection.connect(&operation_timeout_value, command_timeout_);
+            co_await connection.connect(operation_timeout_value, command_timeout_);
         }
         slots_.require_active(options.stop_token_.stop_requested());
 

@@ -776,6 +776,10 @@ void db_result_access::reserve_result(db_rows_storage& storage, std::size_t row_
 }
 
 void db_result_access::finish_row(db_rows_storage& storage) {
+    // db_row and the end iterator both store a 32-bit row index.
+    if (storage.row_count_ == (std::numeric_limits<std::uint32_t>::max)()) {
+        throw std::length_error("database result exceeds the supported row count");
+    }
     ++storage.row_count_;
 }
 

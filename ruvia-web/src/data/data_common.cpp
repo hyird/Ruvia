@@ -72,6 +72,8 @@ timeout_duration::duration_type transaction_retry_jitter(timeout_duration::durat
     return duration(static_cast<duration::rep>(seed % (cap + 1)));
 }
 
+namespace {
+
 std::optional<civil_date> try_parse_db_calendar_date(std::string_view text, std::size_t year_size, bool before_common_era) noexcept {
     if (text.size() < year_size + 6 || text[year_size] != '-' || text[year_size + 3] != '-') {
         return std::nullopt;
@@ -80,7 +82,8 @@ std::optional<civil_date> try_parse_db_calendar_date(std::string_view text, std:
     int month = 0;
     int day = 0;
     if (!parse_fixed_digits(text, 0, year_size, year) || !parse_fixed_digits(text, year_size + 1, 2, month) ||
-        !parse_fixed_digits(text, year_size + 4, 2, day) || (before_common_era && (year == 0 || year_size != 4))) {
+        !parse_fixed_digits(text, year_size + 4, 2, day) || (before_common_era && (year == 0 || year_size != 4)) ||
+        (year_size == 5 && (year < 10000 || year > static_cast<int>((std::chrono::year::max)())))) {
         return std::nullopt;
     }
     const civil_date date{std::chrono::year{before_common_era ? 1 - year : year}, std::chrono::month{static_cast<unsigned>(month)}, std::chrono::day{static_cast<unsigned>(day)}};
@@ -88,6 +91,20 @@ std::optional<civil_date> try_parse_db_calendar_date(std::string_view text, std:
         return std::nullopt;
     }
     return date;
+}
+
+}  // namespace
+
+std::optional<civil_date> try_parse_db_date(std::string_view text) noexcept {
+    // PostgreSQL ISO DATE uses BC eras and unpadded years above 9999.
+    const bool bc = text.ends_with(" BC");
+    if (bc) {
+        text.remove_suffix(3);
+    }
+    if (text.size() != 10 && text.size() != 11) {
+        return std::nullopt;
+    }
+    return try_parse_db_calendar_date(text, text.size() - 6, bc);
 }
 
 std::optional<utc_microseconds> try_parse_db_timestamp_utc(std::string_view text) noexcept {
@@ -183,12 +200,11 @@ std::optional<utc_microseconds> try_parse_db_timestamp_utc(std::string_view text
     const auto day_micros = std::chrono::time_point_cast<std::chrono::microseconds>(std::chrono::sys_days{*date});
     const auto offset_seconds = static_cast<std::int64_t>(hh) * 3600 + static_cast<std::int64_t>(mm) * 60 + static_cast<std::int64_t>(ss - tz_offset_seconds);
     const auto total_micros = day_micros + std::chrono::microseconds{offset_seconds * 1'000'000 + subsecond_micros};
-    if (postgresql_era) {
-        constexpr auto utc_begin = std::chrono::sys_days{std::chrono::year{0} / 1 / 1};
-        constexpr auto utc_end = std::chrono::sys_days{std::chrono::year{10000} / 1 / 1};
-        if (total_micros < utc_begin || total_micros >= utc_end) {
-            return std::nullopt;
-        }
+    // Even a four-digit local year can cross a UTC boundary after applying the offset.
+    constexpr auto utc_begin = std::chrono::sys_days{std::chrono::year{0} / 1 / 1};
+    constexpr auto utc_end = std::chrono::sys_days{std::chrono::year{10000} / 1 / 1};
+    if (total_micros < utc_begin || total_micros >= utc_end) {
+        return std::nullopt;
     }
     return total_micros;
 }

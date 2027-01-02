@@ -395,18 +395,6 @@ void append_pg_binary_numeric_field(db_rows_storage& storage, const std::byte* d
     }
 }
 
-[[nodiscard]] std::optional<civil_date> parse_pg_date(std::string_view text) noexcept {
-    const bool bc = text.ends_with(" BC");
-    if (bc) {
-        text.remove_suffix(3);
-    }
-    // 五位 AD 年份在构造 chrono::year 之前检查，避免窄化后绕回四位年份。
-    if (text.size() != 10 && (text.size() != 11 || text.substr(0, 5) > "32767")) {
-        return std::nullopt;
-    }
-    return try_parse_db_calendar_date(text, text.size() - 6, bc);
-}
-
 [[nodiscard]] std::string_view format_pg_wide_date_text(pg_temporal_buffer slot, std::chrono::days since_unix) {
     const civil_date representative{std::chrono::sys_days{since_unix % pg_calendar_cycle}};
     format_model_civil_date(representative, slot.first<civil_date_wire_size>());
@@ -597,17 +585,15 @@ void append_pg_field(db_rows_storage& storage, const PGresult& result_value, int
             }
             break;
         case pg_field_codec::text_date:
-            if (const auto parsed = parse_pg_date(raw)) {
+            if (const auto parsed = try_parse_db_date(raw)) {
                 db_result_access::append_date(storage, *parsed);
                 return;
             }
             break;
         case pg_field_codec::text_timestamp:
-            if (const auto parsed = parse_text_scalar<utc_microseconds>(raw)) {
-                if (try_rfc3339_microseconds(*parsed).has_value()) {
-                    db_result_access::append_timestamp(storage, *parsed);
-                    return;
-                }
+            if (const auto parsed = try_parse_db_timestamp_utc(raw)) {
+                db_result_access::append_timestamp(storage, *parsed);
+                return;
             }
             break;
         case pg_field_codec::text_numeric:

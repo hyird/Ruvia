@@ -69,11 +69,12 @@ TEST(Ruvia, db_postgresql_live_unnest_temporal_eras) {
     pipeline_test::run_prepared(db_driver::postgresql, {}, [&](const db_executor db) -> task<void> {
         (void)co_await db.execute("SET TIME ZONE 'Asia/Kolkata'");
         // Compare extended timestamps on the server: the mapped timestamp domain is four-digit.
-        const auto sql = "SELECT d, plain = d + TIME '12:00:00.123456' AS local_ok, zoned AT TIME ZONE 'UTC' = plain AS utc_ok FROM " + batch.unnest_sql() + " ORDER BY d";
+        const auto sql = "SELECT d, ARRAY[d] AS dates, plain = d + TIME '12:00:00.123456' AS local_ok, zoned AT TIME ZONE 'UTC' = plain AS utc_ok FROM " + batch.unnest_sql() + " ORDER BY d";
         const auto rows = co_await db.query(sql, batch.params());
         EXPECT_EQ(rows.size(), dates.size());
         for (std::size_t i = 0; i < (std::min)(dates.size(), rows.size()); ++i) {
             EXPECT_EQ(rows[i].at("d").as<civil_date>(), dates[i]);
+            EXPECT_EQ(decode_db_field<std::vector<civil_date>>(rows[i].at("dates")), std::vector{dates[i]});
             EXPECT_EQ(rows[i].at("local_ok").as<bool>(), true);
             EXPECT_EQ(rows[i].at("utc_ok").as<bool>(), true);
         }
@@ -152,6 +153,13 @@ TEST(Ruvia, db_postgresql_live_prepared_temporal_intervals_and_infinities) {
         }
         const auto out_d = co_await db.query("SELECT DATE '0002-12-31 BC' AS past, DATE '10000-01-01' AS fut, DATE '65537-01-02' AS beyond");
         EXPECT_TRUE(out_d.front().at("past").as<civil_date>() == (year{-1} / 12 / 31) && out_d.front().at("fut").as<civil_date>() == (year{10000} / 1 / 1) && out_d.front().at("beyond").raw_text() == "65537-01-02");
+        const auto bounds = co_await db.query(
+            "SELECT ARRAY[DATE '32767-12-31'] AS last_day, ARRAY[DATE '65537-01-02'] AS beyond, "
+            "'9999-12-31 23:59:59-00:00:01'::text AS overflow, '0000-01-01 00:00:00+00:00:01'::text AS underflow");
+        EXPECT_EQ(decode_db_field<std::vector<civil_date>>(bounds.front().at("last_day")), std::vector{year{32767} / 12 / 31});
+        EXPECT_THROW((void)decode_db_field<std::vector<civil_date>>(bounds.front().at("beyond")), conversion_error);
+        EXPECT_THROW((void)bounds.front().at("overflow").as<utc_microseconds>(), conversion_error);
+        EXPECT_THROW((void)bounds.front().at("underflow").as<utc_microseconds>(), conversion_error);
         const auto past_text = out_d.front().at("past").try_as<std::string>();
         EXPECT_TRUE(!past_text && past_text.error().code() == conversion_error::code_type::out_of_range);
 

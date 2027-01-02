@@ -343,16 +343,11 @@ task<void> redis_connection::finish_direct_reply(const operation_deadline& timeo
     return finish_reply(timeout, nullptr, nullptr, &sink_failure);
 }
 
-task<void> redis_connection::connect(const operation_deadline* operation_timeout_value, std::optional<timeout_duration> command_timeout) {
+task<void> redis_connection::connect(operation_deadline operation_timeout_value, std::optional<timeout_duration> command_timeout) {
     if (connected_) {
-        // A peer that closed the idle connection or sent unsolicited bytes
-        // would desynchronize the next reply; reconnect instead.
-        if (reusable_idle()) {
-            co_return;
-        }
         close();
     }
-    const auto deadline_value = operation_timeout_value != nullptr ? operation_timeout_value->constrained_by(config_.connect_timeout_) : operation_deadline(config_.connect_timeout_);
+    const auto deadline_value = operation_timeout_value.constrained_by(config_.connect_timeout_);
     try {
         // An expired deadline of the retired connection must not abort this one.
         transport_.reset_abort();
