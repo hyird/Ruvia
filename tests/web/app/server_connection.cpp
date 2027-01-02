@@ -208,6 +208,14 @@ TEST(Ruvia, raw_connection_abort_cancels_outputs_without_reporting_faults) {
                 throw std::runtime_error("missing abort command");
             }
             const auto cmd = std::to_integer<char>((*input)[0]);
+            if (cmd == 'h') {
+                co_await c.finish();
+                co_await c.finish();
+                auto pending = c.finish();
+                c.abort();
+                EXPECT_TRUE(co_await fails_with_errc(std::move(pending), std::errc::operation_canceled));
+                co_return;
+            }
             if (cmd == 'f') {
                 c.abort();
                 res->closed_reads_ += co_await throws_as<std::system_error>(c.read());
@@ -253,7 +261,7 @@ TEST(Ruvia, raw_connection_abort_cancels_outputs_without_reporting_faults) {
 
     unsigned expected_faults = 0;
     for (const bool tls : {false, true}) {
-        for (const char cmd : std::string_view("fwnac")) {
+        for (const char cmd : std::string_view("fhwnac")) {
             if (!tls && cmd == 'n') {
                 continue;
             }

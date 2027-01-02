@@ -550,8 +550,13 @@ bool connection_scanner::impl_type::scan(std::int64_t interval_start) noexcept {
             scan_current_->periodic_scan_next_ = registration->next_;
             registration->tick_(registration->target_, now);
         }
-        if (scan_current_ != nullptr && scan_current_->transport_.valid() && is_timed_out(*scan_current_, now)) {
-            expire(*scan_current_);
+        if (scan_current_ != nullptr && scan_current_->transport_.valid()) {
+            // Drain grace bounds the close, but cannot extend a stalled write.
+            if (write_overdue(*scan_current_, now)) {
+                scan_current_->expire_write();
+            } else if (is_timed_out(*scan_current_, now)) {
+                expire(*scan_current_);
+            }
         }
         scan_current_ = nullptr;
     }
@@ -566,10 +571,6 @@ bool connection_scanner::impl_type::active_since(const entry& entry_value, std::
     return entry_value.last_active_ms_ >= interval_start || entry_value.write_pending() || (!entry_value.reading_request_head_ && entry_value.phase_ != phase::long_lived && entry_value.phase_ != phase::awaiting_stream);
 }
 void connection_scanner::impl_type::expire(entry& entry_value) noexcept {
-    if (write_overdue(entry_value, cached_now_ms_)) {
-        entry_value.expire_write();
-        return;
-    }
     if (entry_value.record_ != nullptr) {
         entry_value.record_->set_reason(connection_close_reason::timeout);
     }
@@ -609,9 +610,6 @@ bool connection_scanner::impl_type::is_timed_out(const entry& entry_value, std::
     // activity (the GOAWAY or alert write it asked for) does not extend.
     if (entry_value.close_requested_) {
         return now >= entry_value.close_deadline_ms_;
-    }
-    if (write_overdue(entry_value, now)) {
-        return true;
     }
     // 活动时间独立采样，不能把配置的扫描间隔当成调度延迟的上界。
     const auto inactive_ms = now - entry_value.last_active_ms_;

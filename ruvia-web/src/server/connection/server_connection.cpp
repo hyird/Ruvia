@@ -82,7 +82,6 @@ public:
         lane_.mark_send_ended();
     }
     [[nodiscard]] task<void> end_send(operation_options operation) {
-        require_open();
         auto interrupt = lane_.arm_write_interrupt(operation, abort_callback(), "server connection finish");
         const auto error = co_await transport_.write_bytes({}, http_stream_end::end_stream);
         interrupt.throw_if_interrupted();
@@ -161,6 +160,8 @@ private:
 
     [[nodiscard]] task<void> finish_output(operation_options operation) {
         auto lease = lane_.claim_write(lane_in_progress);
+        // A cached FIN cannot mask a subsequent abort or worker shutdown.
+        require_open();
         if (!lane_.send_ended()) {
             co_await end_send(std::move(operation));
             lane_.mark_send_ended();
