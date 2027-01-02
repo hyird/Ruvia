@@ -1959,7 +1959,7 @@ ruvia::task<void> tunnel_controller::handle_udp(ruvia::upgraded_context&, ruvia:
 - **通道**：一个读取与一个输出操作可并发；操作在启动时占用通道，未启动冷任务可共存。
 - **读取中断**：`operation` 超时/停止只结束本次读取并返回 `std::errc::timed_out` / `operation_canceled`，不丢输入，半个 Capsule 留给下一次读取。客户端显式 `abort()` 则终止隧道，即使双方已发送 FIN，后续字节流、Capsule 和 Datagram 读取也返回中止错误，不再交付缓冲数据或正常 EOF。
 - **输出中断**：`write()` / `finish()` 中的超时或停止中止隧道（部分写出无法撤回）并返回错误码；启动前已停止则不发送任何内容。
-- **半关闭**：`finish()` 只关闭发送方向，读取继续到对端 EOF。隧道未中止时重复 `finish()` 仍成功。半关闭后调用 `abort()` 会唤醒挂起的读取，后续 `finish()` 返回中止错误，包括通过 Capsule 适配器调用时。HTTP/1 客户端仅收到对端 FIN 不会延长空闲期限。发送方向仍未结束时，若隧道因空闲超时中止，后续 `read()`、`write()` 和 `finish()` 均返回 `std::errc::timed_out`。
+- **半关闭**：`finish()` 只关闭发送方向，读取继续到对端 EOF。隧道未中止时重复 `finish()` 仍成功。半关闭后调用 `abort()` 会唤醒挂起的读取，后续 `finish()` 返回中止错误，包括通过 Capsule 适配器调用时。HTTP/1 客户端仅收到对端 FIN 不会延长空闲期限。发送方向仍未结束时，若隧道因空闲超时中止，后续 `read()`、`write()` 和 `finish()` 均返回 `std::errc::timed_out`。此时即使 Capsule 或 Datagram 适配器的 `finish()` 已失败，再次读取仍返回该超时错误，而不是取消或 EOF。
 - **原生数据报**：HTTP/3 在协商 `SETTINGS_H3_DATAGRAM` 与 QUIC DATAGRAM 且在路径上限内时使用原生数据报，否则使用可靠 DATAGRAM Capsule。正常 `finish()` 不会让 FIN 在本地越过该流已排队的数据报；原生数据报不重传，成功 `write()` 或 `finish()` 均不代表对端已收到。
 - **畸形输入**：读取方不使用的 Capsule 类型被静默跳过；保留的 Capsule 超过上限、流在 Capsule 中途结束或 DATAGRAM 格式错误按畸形消息处理（RFC 9297 §3.3），只终止本隧道。
 - **借用顺序**：适配器借用 `http_tunnel`，须先于路由处理器返回或客户端 `http_client_tunnel` 销毁而销毁；客户端适配器晚于拥有者存活即视为已关闭（操作抛 `std::logic_error`，`abort()` 无操作），已返回的 `http_capsule` / `http_datagram` 仍有效。`abort()` 唤醒挂起 I/O，销毁前须收束已启动操作。示例见 [`realtime_tunnels.cpp`](../examples/realtime_tunnels.cpp)。

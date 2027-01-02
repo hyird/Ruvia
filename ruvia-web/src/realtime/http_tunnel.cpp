@@ -69,21 +69,18 @@ public:
         return memory_pin_ ? memory_pin_->state_->flags_.abandoned_ : tunnel_->aborted();
     }
     [[nodiscard]] std::error_code read_error() const {
-        // Local abort discards queued input. Otherwise let the transport
-        // deliver queued bytes before its error, just like a raw read.
-        if (tunnel_aborted()) {
-            return std::make_error_code(std::errc::operation_canceled);
-        }
-        // Peer FIN only ends input. Once the decoder caches EOF it no
-        // longer reads the transport, but the open send half can still fail.
-        if (lane_.receive_ended() && memory_pin_ && memory_pin_->state_->failure_) {
+        // Abort discards queued input, but cleanup after a failed operation
+        // must not replace the transport error with cancellation. Cached EOF
+        // also bypasses the transport while the send half can still fail.
+        const bool aborted = tunnel_aborted();
+        if ((aborted || lane_.receive_ended()) && memory_pin_ && memory_pin_->state_->failure_) {
             try {
                 std::rethrow_exception(memory_pin_->state_->failure_);
             } catch (const client_failure_exception& error) {
                 return error.code();
             }
         }
-        return {};
+        return aborted ? std::make_error_code(std::errc::operation_canceled) : std::error_code{};
     }
     [[nodiscard]] lane_lease claim_lane(bool output) {
         constexpr const char* message = "capsule stream operation is already active";
@@ -202,14 +199,14 @@ public:
         abort();
         return tl::unexpected(error.code());
     }
-    [[nodiscard]] static bool step_interrupted(const operation_steps& steps, std::error_code code) noexcept {
-        if (code == std::errc::timed_out) {
-            return steps.interrupted_by(operation_abort_cause::timed_out);
+    [[nodiscard]] auto read_failure(const operation_steps& steps, std::error_code code) noexcept {
+        // Only interruption of this read leaves the partial capsule resumable.
+        const bool interrupted = (code == std::errc::timed_out && steps.interrupted_by(operation_abort_cause::timed_out)) ||
+            (code == std::errc::operation_canceled && steps.interrupted_by(operation_abort_cause::cancelled));
+        if (!interrupted) {
+            abort();
         }
-        if (code == std::errc::operation_canceled) {
-            return steps.interrupted_by(operation_abort_cause::cancelled);
-        }
-        return false;
+        return tl::unexpected(code);
     }
     [[nodiscard]] task<tl::expected<bool, std::error_code>> read_input(bool datagrams, const operation_steps& steps) {
         clear_input();
@@ -536,10 +533,7 @@ task<tl::expected<std::optional<http_capsule>, std::error_code>> http_capsule_st
         if (state_value.offset_ == state_value.input_.size()) {
             const auto more = co_await state_value.read_input(false, steps);
             if (!more) {
-                if (!state_value.tunnel_aborted() && !detail::http_capsule_stream_state::step_interrupted(steps, more.error())) {
-                    state_value.abort();
-                }
-                co_return tl::unexpected(more.error());
+                co_return state_value.read_failure(steps, more.error());
             }
             fin = !*more;
         }
@@ -697,10 +691,7 @@ task<tl::expected<std::optional<http_datagram>, std::error_code>> http_datagram_
         if (state_value.offset_ == state_value.input_.size()) {
             const auto more = co_await state_value.read_input(true, steps);
             if (!more) {
-                if (!state_value.tunnel_aborted() && !detail::http_capsule_stream_state::step_interrupted(steps, more.error())) {
-                    state_value.abort();
-                }
-                co_return tl::unexpected(more.error());
+                co_return state_value.read_failure(steps, more.error());
             }
             fin = !*more;
         }

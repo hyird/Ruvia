@@ -750,7 +750,11 @@ TEST(Ruvia, http_capsule_and_datagram_reads_report_tunnel_timeout_after_peer_fin
                 // The next request needs the only slot, held until the tunnel times out.
                 auto next = unwrap_client(co_await client.executor().get("/next").send());
                 EXPECT_EQ(response_text(unwrap_client(co_await next.bytes())), "next");
-                EXPECT_EQ(co_await system_error_code(std::move(pending)), std::make_error_code(std::errc::timed_out));
+                const auto timeout = std::make_error_code(std::errc::timed_out);
+                EXPECT_EQ(co_await system_error_code(std::move(pending)), timeout);
+                // Failed output aborts the adapter, not the original timeout.
+                EXPECT_EQ(co_await system_error_code(stream.finish()), timeout);
+                EXPECT_EQ(co_await system_error_code(stream.read()), timeout);
             };
             if (datagrams) {
                 co_await exercise(tunnel.udp());
