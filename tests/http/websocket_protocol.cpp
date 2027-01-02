@@ -516,6 +516,37 @@ TEST(Ruvia, ws_local_and_peer_close_drop_in_flight_fragments) {
     }
 }
 
+TEST(Ruvia, ws_local_close_validates_discarded_fragments_without_retaining_them) {
+    for (const bool drain_close : {false, true}) {
+        receive_budget budget{.limit_ = 1024};
+        websocket_protocol receiver({.receive_storage_ = budget.view()});
+        feed_ok(receiver, masked_frame(0x01, std::string(64, 'a')));
+        ASSERT_FALSE(receiver.next_event());
+        close_ok(receiver, websocket_close_status::normal_closure);
+        EXPECT_EQ(budget.held_, 0U);
+        budget.limit_ = 0;
+        if (drain_close) {
+            EXPECT_EQ(drain(receiver), "\x88\x02\x03\xe8"sv);
+        }
+        feed_ok(receiver, masked_frame(0x00, std::string(64, 'b') + "\xc3"));
+        ASSERT_FALSE(receiver.next_event());
+        feed_ok(receiver, masked_frame(0x89, "p") + masked_frame(0x80, "\xa9") + masked_frame(0x88, "\x03\xe8"));
+        expect_ping(receiver, "p");
+        expect_close(receiver, websocket_close_status::normal_closure);
+        EXPECT_EQ(drain(receiver), drain_close ? "\x8a\x01p"sv : "\x88\x02\x03\xe8\x8a\x01p"sv);
+        expect_transport_end(receiver, websocket_termination::local_close);
+    }
+
+    for (const bool oversized : {false, true}) {
+        websocket_protocol receiver({.receive_message_limit_ = protocol_byte_limit::limited(3)});
+        close_ok(receiver, websocket_close_status::normal_closure);
+        feed_ok(receiver, masked_frame(0x01, "a\xc3"));
+        ASSERT_FALSE(receiver.next_event());
+        feed_ok(receiver, masked_frame(0x80, oversized ? "\xa9z" : "x"));
+        expect_error(receiver, oversized ? 1009 : 1007);
+    }
+}
+
 TEST(Ruvia, ws_fragmentation_utf8_and_interleaved_controls) {
     peer_pair base;
     send_ok(base.srv_, websocket_opcode::text, "ab", {.final_ = false});

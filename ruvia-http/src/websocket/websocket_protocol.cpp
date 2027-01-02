@@ -100,17 +100,11 @@ private:
     std::uint8_t pending_size_{0};
 };
 
-struct websocket_inbound_fragments final {
+struct websocket_fragments final {
     websocket_opcode opcode_;
     bool compressed_;
     websocket_utf8_fragments utf8_{};
-};
-
-struct websocket_outbound_fragments final {
-    websocket_opcode opcode_;
-    bool compressed_;
-    websocket_utf8_fragments utf8_;
-    std::size_t size_;
+    std::size_t size_{0};
 };
 
 }  // namespace
@@ -416,7 +410,7 @@ public:
     [[nodiscard]] websocket_frame_submit_status submit_frame(websocket_opcode opcode, std::string_view payload_value, websocket_frame_options options, detail::websocket_payload_storage storage) {
         using detail::websocket_deflate;
         using detail::websocket_fragment_position;
-        using detail::websocket_outbound_fragments;
+        using detail::websocket_fragments;
         using detail::websocket_utf8_fragments;
         if (close_phase_ != close_phase_type::open || eof_received_) {
             return websocket_frame_submit_status::not_open;
@@ -477,7 +471,7 @@ public:
         if (final) {
             outbound_fragments_.reset();
         } else if (first) {
-            outbound_fragments_.emplace(websocket_outbound_fragments{.opcode_ = opcode, .compressed_ = compressed, .utf8_ = utf8, .size_ = uncompressed_size});
+            outbound_fragments_.emplace(websocket_fragments{.opcode_ = opcode, .compressed_ = compressed, .utf8_ = utf8, .size_ = uncompressed_size});
         } else {
             outbound_fragments_->size_ = sent + uncompressed_size;
             outbound_fragments_->utf8_ = utf8;
@@ -502,10 +496,10 @@ public:
     std::optional<detail::websocket_deflate> deflate_;
     std::string inbound_inflated_;
     std::string outbound_deflated_;
-    std::optional<detail::websocket_outbound_fragments> outbound_fragments_;
+    std::optional<detail::websocket_fragments> outbound_fragments_;
     websocket_mask_key_generator mask_key_generator_{nullptr};
     void* mask_key_context_{nullptr};
-    std::optional<detail::websocket_inbound_fragments> inbound_fragments_;
+    std::optional<detail::websocket_fragments> inbound_fragments_;
     const websocket_protocol_role role_;
     close_phase_type close_phase_{close_phase_type::open};
     bool eof_received_{false};
@@ -577,7 +571,7 @@ std::optional<websocket_event> websocket_protocol::next_event() & {
                 .permessage_deflate_ = impl_->deflate_.has_value(),
                 .masking_ = impl_->role_ == websocket_protocol_role::server ? websocket_frame_masking::masked : websocket_frame_masking::unmasked,
                 .next_data_frame_ = impl_->inbound_fragments_ ? websocket_next_data_frame::continuation : websocket_next_data_frame::first,
-                .prior_payload_bytes_ = impl_->reassembly_.size() + batch.size(),
+                .prior_payload_bytes_ = impl_->inbound_fragments_ ? impl_->inbound_fragments_->size_ : 0,
                 .pending_utf8_bytes_ = impl_->inbound_fragments_ ? impl_->inbound_fragments_->utf8_.missing_bytes() : 0,
                 .max_frame_bytes_ = &impl_->input_ == &impl_->owned_input_ ? impl_->max_buffered_input_bytes_ : (std::numeric_limits<std::size_t>::max)(),
             };
@@ -614,10 +608,11 @@ std::optional<websocket_event> websocket_protocol::next_event() & {
                 return event;
             }
             const bool continuation = frame.kind() == websocket_frame_kind::continuation;
-            auto message = continuation ? *impl_->inbound_fragments_ : detail::websocket_inbound_fragments{static_cast<websocket_opcode>(frame.kind()), frame.compressed()};
+            auto message = continuation ? *impl_->inbound_fragments_ : detail::websocket_fragments{static_cast<websocket_opcode>(frame.kind()), frame.compressed()};
             auto payload = frame.text();
             const bool fragmented = continuation || !frame.final();
             if (fragmented) {
+                message.size_ += payload.size();
                 // A partial UTF-8 sequence may span fragments, but an invalid
                 // prefix must fail before any intervening control frame
                 // (RFC 6455 §§5.6, 7.1.7, 8.1). Compressed text is checked after inflate.
@@ -631,7 +626,7 @@ std::optional<websocket_event> websocket_protocol::next_event() & {
                         if (frame.final()) {
                             return impl_->fail(websocket_protocol_failure::invalid_payload_data);
                         }
-                        if (impl_->receive_message_limit_.addition_exceeds(frame_options.prior_payload_bytes_ + payload.size(), needed)) {
+                        if (impl_->receive_message_limit_.addition_exceeds(message.size_, needed)) {
                             return impl_->fail(websocket_protocol_failure::message_too_large);
                         }
                     }
@@ -641,16 +636,23 @@ std::optional<websocket_event> websocket_protocol::next_event() & {
                 if (!frame.final() && at_eof) {
                     break;
                 }
-                if (!impl_->collect_fragment(frame, batch)) {
+                // After local Close, uncompressed data needs only the length
+                // and UTF-8 state. Retaining a discarded message could exhaust
+                // the budget before the peer's Ping or Close (RFC 6455 §5.5).
+                const bool collect = impl_->close_phase_ == close_phase_type::open || message.compressed_;
+                if (collect && !impl_->collect_fragment(frame, batch)) {
                     return impl_->fail(websocket_protocol_failure::message_too_large);
                 }
                 if (!frame.final()) {
                     impl_->inbound_fragments_ = message;
                     continue;
                 }
+                impl_->inbound_fragments_.reset();
+                if (!collect) {
+                    continue;
+                }
                 payload = batch.empty() ? std::string_view(impl_->reassembly_) : std::string_view(batch.data(), batch.size());
                 batch = {};
-                impl_->inbound_fragments_.reset();
             }
             if (message.compressed_) {
                 const auto inflate_result = impl_->deflate_->decompress(payload, impl_->inbound_inflated_, impl_->receive_message_limit_, impl_->receive_storage_);
@@ -834,6 +836,9 @@ websocket_close_submit_status websocket_protocol::submit_close(websocket_close_c
     }
     impl_->append_required_control(websocket_opcode::close, payload_value->text());
     impl_->close_phase_ = close_phase_type::local_close_queued;
+    if (impl_->inbound_fragments_ && !impl_->inbound_fragments_->compressed_) {
+        impl_->receive_storage_.clear(impl_->reassembly_, 0);
+    }
     return websocket_close_submit_status::accepted;
 }
 
