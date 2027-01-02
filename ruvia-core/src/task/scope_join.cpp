@@ -28,9 +28,17 @@ bool scope_join::suspend(cold_wait& wait, bool pending, std::coroutine_handle<> 
 
 void scope_join::notify(const worker_ref& worker) noexcept {
     if (continuation_) {
-        // Inline resumption may destroy the scope.
-        worker_ref_access::resume_later_or_inline(worker, std::exchange(continuation_, {}));
+        // A full resume ring must not turn retirement into a recursive join.
+        // The scope stays pinned until await_resume(), so use its own node.
+        run_ = &resume;
+        if (!worker.enqueue_completion(*this)) {
+            resume(this);  // Detached: there is no later turn.
+        }
     }
+}
+
+void scope_join::resume(worker_completion_node* node) {
+    std::exchange(static_cast<scope_join*>(node)->continuation_, {}).resume();
 }
 
 void scope_join::finish(cold_wait& wait) noexcept {

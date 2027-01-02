@@ -7,14 +7,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <span>
 #include <thread>
 #include <type_traits>
 #include <utility>
-#include <vector>
+
+#include "task/task_allocator.h"
 
 namespace ruvia {
 
@@ -669,6 +672,27 @@ stop_token stop_source::token() const& {
 
 namespace {
 
+// Until every parent is pinned the input span is borrowed. A replaceable
+// operator new can reenter and invalidate even the unread suffix, so grow the
+// scratch table directly through Core's storage backend, like a task frame.
+struct parent_table final {
+    explicit parent_table(std::size_t size) {
+        if (size > (std::numeric_limits<std::size_t>::max)() / sizeof(stop_token)) {
+            throw std::bad_array_new_length();
+        }
+        auto* storage = detail::allocate_task_storage(size * sizeof(stop_token), alignof(stop_token));
+        entries_ = std::span(::new (storage) stop_token[size], size);
+    }
+    parent_table(const parent_table&) = delete;
+    parent_table& operator=(const parent_table&) = delete;
+    ~parent_table() {
+        std::destroy_n(entries_.data(), entries_.size());
+        detail::free_task_storage(entries_.data());
+    }
+
+    std::span<stop_token> entries_;
+};
+
 [[nodiscard]] std::size_t hash_stop_state(const detail::stop_state_header* state) noexcept {
     auto value = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(state));
     value ^= value >> 33U;
@@ -726,32 +750,29 @@ stop_group::stop_group(std::span<const stop_token> parents) {
         table[slot] = std::forward<decltype(parent)>(parent);
         return true;
     };
-    // Retain the distinct parent that triggered growth before allocating.
-    auto overflow = parents[index++];
     constexpr std::size_t max_initial_parents = 128;
-    std::vector<stop_token> table(2 * std::bit_ceil((std::min)(parents.size(), max_initial_parents)));
+    parent_table storage(2 * std::bit_ceil((std::min)(parents.size(), max_initial_parents)));
+    auto& table = storage.entries_;
     for (auto& parent : local) {
         (void)insert(table, std::move(parent));
     }
-    (void)insert(table, std::move(overflow));
-    ++count;
     for (; index < parents.size(); ++index) {
         const auto& parent = parents[index];
         if (!parent.stoppable() || !insert(table, parent)) {
             continue;
         }
         if (++count > table.size() / 2) {
-            std::vector<stop_token> larger(2 * table.size());
+            parent_table larger(2 * table.size());
             for (auto& entry : table) {
                 if (entry.has_state()) {
-                    (void)insert(larger, std::move(entry));
+                    (void)insert(larger.entries_, std::move(entry));
                 }
             }
-            table.swap(larger);
+            std::swap(table, larger.entries_);
         }
     }
-    std::erase(table, stop_token{});
-    attach(table);
+    const auto end = std::remove(table.begin(), table.end(), stop_token{});
+    attach(table.first(static_cast<std::size_t>(end - table.begin())));
 }
 
 void stop_group::attach(std::span<stop_token> distinct) {

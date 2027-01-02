@@ -143,13 +143,6 @@ void detail::worker_ref_access::defer_or_terminate(const worker_ref& worker_valu
     dispatcher->defer_or_terminate(std::move(task_value));
 }
 
-void detail::worker_ref_access::resume_later_or_inline(const worker_ref& worker_value, std::coroutine_handle<> continuation) noexcept {
-    auto* const dispatcher = detail::worker_dispatcher::of(worker_value);
-    if (dispatcher == nullptr || !dispatcher->enqueue_resume(continuation)) {
-        continuation.resume();
-    }
-}
-
 bool detail::worker_ref_access::timers_stopping(const worker_ref& worker_value) noexcept {
     const auto* const dispatcher = detail::worker_dispatcher::of(worker_value);
     return dispatcher == nullptr || dispatcher->timers().stopping();

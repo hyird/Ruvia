@@ -338,6 +338,41 @@ TEST(Ruvia, task_scope_rolls_back_spawn_before_starting_child) {
     ruvia::test::run_worker_tasks(attachment, ruvia::test::scoped_spawn_allocation_tests::verify_zero_alloc_spawn_and_stop_source(worker));
 }
 
+TEST(Ruvia, task_scope_join_never_reenters_retirement_on_resume_queue_pressure) {
+    ruvia::test::handoff_worker owner;
+    {
+        const ruvia::worker_runner_guard runner(owner.attachment_);
+        ruvia::task_group children(owner.worker_), observer(owner.worker_);
+        bool joined = false;
+        const auto observe = [&children, &joined]() -> ruvia::task<void> {
+            co_await children.join();
+            joined = true;
+        };
+        // Bracket the child's retirement with two completion nodes. Exhaust
+        // resume storage and reject growth only during that retirement.
+        ruvia::worker_completion_node arm{nullptr, [](auto*) {
+            fail_allocation = true;
+        }};
+        ruvia::worker_completion_node disarm{nullptr, [](auto*) {
+            fail_allocation = false;
+        }};
+        owner.worker_.enqueue_completion_or_terminate(arm);
+        int runs = 0;
+        children.spawn(ruvia::test::scoped_spawn_allocation_tests::count_run({}, runs));
+        observer.spawn(observe());
+        owner.worker_.enqueue_completion_or_terminate(disarm);
+        for (int i = 0; i < 64; ++i) {
+            owner.worker_.defer_resume(std::noop_coroutine());
+        }
+        owner.io_.poll_one();
+        EXPECT_TRUE(children.empty());
+        EXPECT_FALSE(joined);
+        owner.io_.poll();
+        EXPECT_TRUE(joined);
+    }
+    owner.stop_and_run();
+}
+
 TEST(Ruvia, worker_cancellation_arms_and_delivers_locally_without_allocating) {
     ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {
         ruvia::stop_source first, second;
@@ -582,6 +617,8 @@ TEST(Ruvia, stop_group_keeps_selected_parents_during_allocation) {
     };
     check.operator()<2>();
     check.operator()<9>();
+    check.operator()<10>();
+    check.operator()<160>();
 }
 
 TEST(Ruvia, linked_options_keep_original_parents_and_deadline_during_allocation) {
