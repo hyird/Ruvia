@@ -177,6 +177,9 @@ enum class parameter_role : std::uint8_t { media_type,
 // HTTP and Structured Fields supply the same token or quoted spelling.
 [[nodiscard]] bool valid_registered_parameter(const http_media_type_parts& parts, std::string_view name, std::string_view value, parameter_role role) noexcept {
     if (!http_ascii_equals_ignore_case(parts.type_, "text")) {
+        if (http_ascii_equals_ignore_case(parts.subtype_, "http") && (http_ascii_equals_ignore_case(parts.type_, "message") || http_ascii_equals_ignore_case(parts.type_, "application"))) {
+            return valid_encapsulated_http_parameter(name, value);
+        }
         if (parts.equals("message", "partial") && http_ascii_equals_ignore_case(name, "id")) {
             return value != "\"\"";
         }

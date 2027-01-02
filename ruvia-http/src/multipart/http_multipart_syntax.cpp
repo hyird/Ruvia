@@ -225,6 +225,16 @@ struct message_parameter final {
             return -1;
         }
 
+        [[nodiscard]] bool equals(std::string_view value) const noexcept {
+            auto input = *this;
+            for (const char ch : value) {
+                if (input.next() != ch) {
+                    return false;
+                }
+            }
+            return input.next() == -1;
+        }
+
         [[nodiscard]] bool consume_lowercase(std::string_view prefix) noexcept {
             for (const char ch : prefix) {
                 const auto byte = next();
@@ -321,16 +331,22 @@ struct message_parameter final {
 
 // RFC 7111 §5.1: compare the decoded value, including MIME continuations.
 [[nodiscard]] bool valid_csv_header(message_parameter::cursor input) noexcept {
-    const auto matches = [input](std::string_view value) noexcept {
-        auto cursor = input;
-        for (const char ch : value) {
-            if (cursor.next() != ch) {
-                return false;
-            }
-        }
-        return cursor.next() == -1;
-    };
-    return matches("present") || matches("absent");
+    return input.equals("present") || input.equals("absent");
+}
+
+// RFC 9112 §§10.1–10.2 and RFC 9110 §2.5: the parameter carries the
+// version number alone, not the HTTP/ prefix or a supported-version list.
+[[nodiscard]] bool valid_encapsulated_version(message_parameter::cursor input) noexcept {
+    const auto major = input.next();
+    if (major < '0' || major > '9' || input.next() != '.') {
+        return false;
+    }
+    const auto minor = input.next();
+    return minor >= '0' && minor <= '9' && input.next() == -1;
+}
+
+[[nodiscard]] bool valid_encapsulated_kind(message_parameter::cursor input) noexcept {
+    return input.equals("request") || input.equals("response");
 }
 
 // RFC 2046 §§5.2.2, 5.2.3.1: compare decoded counts without converting
@@ -692,6 +708,15 @@ bool valid_http_markdown_variant(std::string_view value) noexcept {
     return valid_markdown_variant({std::span(&section, 1)});
 }
 
+bool valid_encapsulated_http_parameter(std::string_view name, std::string_view value) noexcept {
+    const auto section = http_parameter_section(value);
+    const message_parameter::cursor input{std::span(&section, 1)};
+    if (http_ascii_equals_ignore_case(name, "version")) {
+        return valid_encapsulated_version(input);
+    }
+    return !http_ascii_equals_ignore_case(name, "msgtype") || valid_encapsulated_kind(input);
+}
+
 bool valid_http_atom_type(std::string_view value) noexcept {
     const auto section = http_parameter_section(value);
     return valid_atom_type({std::span(&section, 1)});
@@ -859,6 +884,15 @@ bool valid_mime_media_type(std::string_view value, const multipart_boundary& enc
     if (calendar && !opaque) {
         return valid_calendar_parameters(value);
     }
+    if (!opaque && is("http") && (message || http_ascii_equals_ignore_case(type, "application"))) {
+        if (message && encoding == mime_transfer_encoding::encoded) {
+            return false;
+        }
+        message_parameter version, kind;
+        return collect_mime_parameters(value, {{"version", version}, {"msgtype", kind}}) &&
+            (version.seen_ == 0 || (version.complete() && valid_encapsulated_version(version.begin_value()))) &&
+            (kind.seen_ == 0 || (kind.complete() && valid_encapsulated_kind(kind.begin_value())));
+    }
     // RFC 6533 §6.3 forbids even an explicit UTF-8 charset on global-headers.
     // The attribute excludes RFC 2231 encoding and continuation suffixes.
     const bool global_headers = message && is("global-headers");
@@ -873,9 +907,9 @@ bool valid_mime_media_type(std::string_view value, const multipart_boundary& enc
         return true;
     }
     using mechanism = mime_transfer_encoding;
-    // RFC 2046 §§5.1–5.2, RFC 9112 §10.1 and RFC 9292 §7.
+    // RFC 2046 §5.2.1 and RFC 9292 §7.
     const bool eight_bit_or_binary = *encoding == mechanism::eight_bit || *encoding == mechanism::binary;
-    if (is("rfc822") || is("http")) {
+    if (is("rfc822")) {
         return *encoding == mechanism::seven_bit || eight_bit_or_binary;
     }
     if (is("bhttp")) {

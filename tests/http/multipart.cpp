@@ -421,6 +421,12 @@ TEST(Ruvia, multipart_message_transfer_encoding_depends_on_subtype) {
         expect_both_fail(wire(type, forbidden), options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
     };
     check("Message (request) / HTTP; version=1.1", "7bit", "base64");
+    check("message/http; version*1=1; version*0=1.; msgtype*=us-ascii''re%71uest", "binary", "base64");
+    for (const auto type : {"message/http; version*=us-ascii''1%2E10", "application/http; msgtype*0=re; msgtype*2=quest", "application/http; msgtype=reply"}) {
+        SCOPED_TRACE(type);
+        expect_both_fail(wire(type, "binary"), options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
+        expect_both_parsers(wire(type, "x-custom"), options, std::array{expected_part{"message", "data", std::nullopt, "application/octet-stream"}});
+    }
     check("message/bhttp", "8bit", "7bit");
     check("message/bhttp", "binary", "quoted-printable");
     for (const auto type : {"message/delivery-status", "message/tracking-status", "message/feedback-report", "message/disposition-notification"}) {

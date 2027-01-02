@@ -1503,6 +1503,22 @@ TEST(Ruvia, generated_text_delsp_requires_flowed_plain_text) {
     EXPECT_TRUE(is_valid_http_response_field("Content-Type", "application/example;delsp=yes"));
 }
 
+TEST(Ruvia, encapsulated_http_parameters_describe_version_and_message_kind) {
+    for (const auto type : {"message/http", R"(Application/HTTP;version="1.1";msgtype=request)", R"(message/http;msgtype="response";version="9.0")", "application/example;msgtype=other"}) {
+        EXPECT_TRUE(is_valid_http_content_type_field_value(type)) << type;
+        EXPECT_TRUE(is_valid_http_response_field("Accept-Query", type)) << type;
+    }
+    EXPECT_TRUE(is_valid_http_response_field("Content-Type", R"(message/http;VERSION="1\.0";MsgType="re\quest")"));
+    for (const auto type : {"message/http;msgtype=reply", R"(application/http;msgtype="")", "message/http;version=1.10", R"(application/http;version="HTTP/1.1")", R"(message/http;version="1.a")"}) {
+        SCOPED_TRACE(type);
+        EXPECT_FALSE(is_valid_http_content_type_field_value(type));
+        EXPECT_FALSE(is_valid_http_response_field("Content-Type", type));
+        EXPECT_FALSE(is_valid_http_request_application_field("Accept", type));
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Patch", type));
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Query", type));
+    }
+}
+
 TEST(Ruvia, global_headers_forbids_explicit_charset_even_for_utf8) {
     EXPECT_TRUE(is_valid_http_content_type_field_value("message/global-headers"));
     EXPECT_TRUE(is_valid_http_request_application_field("Accept", "message/*;charset=utf-8"));
