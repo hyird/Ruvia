@@ -227,8 +227,13 @@ stop_state* stop_state::drain_until_group(std::unique_lock<std::mutex>& lock) no
             lock.unlock();
             std::lock(lock, anchor_lock);
             // Reset may have removed the head while we acquired both locks.
-            // Only the state was retained, not the original node.
+            // Only the state was retained, not the original node. Its last
+            // release can reenter either source through operator delete.
             if (head_ == nullptr || head_anchor() != anchor) {
+                anchor_lock.unlock();
+                lock.unlock();
+                held_anchor = {};
+                lock.lock();
                 continue;
             }
         }
@@ -265,6 +270,9 @@ stop_state* stop_state::drain_until_group(std::unique_lock<std::mutex>& lock) no
             if (anchor != this) {
                 anchor->notify_run_change();
                 anchor_lock.unlock();
+                // The callback may have destroyed its own registration.
+                // Drop the anchor before reacquiring the requesting state.
+                held_anchor = {};
             }
         }
         if (!lock.owns_lock()) {

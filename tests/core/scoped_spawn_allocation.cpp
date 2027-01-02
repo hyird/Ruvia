@@ -608,6 +608,31 @@ TEST(RuviaDeathTest, attached_worker_allows_nested_stop_registration_during_list
     ASSERT_EXIT(verify(), ::testing::ExitedWithCode(EXIT_SUCCESS), "");
 }
 
+TEST(RuviaDeathTest, rebound_stop_callback_can_request_stop_during_state_retirement) {
+    const auto verify = [] {
+        ruvia::test::arm_death_watchdog();
+        std::optional<ruvia::stop_registration> registration(std::in_place);
+        {
+            ruvia::stop_source original;
+            original.token().register_callback(*registration, []() noexcept {});
+        }
+        ruvia::stop_source current;
+        bool repeated = false;
+        const auto request_again = [&current, &repeated] {
+            repeated = !current.request_stop();
+        };
+        current.token().register_callback(*registration, [&registration, &request_again]() noexcept {
+            registration.reset();
+            before_deallocation = request_again;
+        });
+        const bool stopped = current.request_stop();
+        before_deallocation = nullptr;
+        EXPECT_TRUE(stopped && repeated && !registration);
+        std::_Exit(::testing::Test::HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS);
+    };
+    ASSERT_EXIT(verify(), ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+}
+
 TEST(RuviaDeathTest, foreign_wakeup_rejects_worker_join_during_publication) {
     const auto verify = [] {
         ruvia::test::arm_death_watchdog();
