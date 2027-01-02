@@ -429,17 +429,17 @@ void stop_registration::reset() noexcept {
     unlink_and_join(retirement::reuse);
 }
 
-void stop_registration::unlink_and_join(retirement mode) noexcept {
+detail::stop_state_ref stop_registration::unlink_and_join(retirement mode) noexcept {
     auto* const actions = callback_actions::reenter(*this);
     if (actions != nullptr && actions->pending_ != nullptr) {
         actions->stage({}, {});
-        return;
+        return {};
     }
 
     auto* anchor_header = invocation_state_.load(std::memory_order_acquire);
     if (anchor_header == nullptr) {
         if (phase_.load(std::memory_order_acquire) == registration_phase_type::idle) {
-            return;
+            return {};
         }
         // Entering a non-idle phase publishes the anchor first.
         anchor_header = invocation_state_.load(std::memory_order_acquire);
@@ -463,14 +463,22 @@ void stop_registration::unlink_and_join(retirement mode) noexcept {
         held_anchor = detail::stop_state_ref(anchor);
     }
     lock.unlock();
+    detail::stop_state_ref retired;
     if (claim == reset_claim::retire) {
-        (void)retire_callback(mode, already_unlinked);
+        if (!already_unlinked) {
+            detail::as_stop_state(state_.operator->())->unlink(node_);
+        }
+        // The caller may still need to withdraw a queued worker delivery
+        // before releasing the last reference can run a deallocation hook.
+        retired = std::move(state_);
+        (void)retire_callback(mode);
     }
     // Retirement can run user code that destroys or rebinds the registration.
     // Join only the invocations claimed at this reset's phase decision.
     if (held_anchor) {
         detail::stop_callback_invocation::wait(*anchor, owner, through, caller);
     }
+    return retired;
 }
 
 stop_registration::reset_claim stop_registration::claim_reset() noexcept {
@@ -494,11 +502,7 @@ stop_registration::reset_claim stop_registration::claim_reset() noexcept {
     }
 }
 
-bool stop_registration::retire_callback(retirement mode, bool already_unlinked) noexcept {
-    // Unlink (and join a foreign invocation) before touching the target.
-    if (!already_unlinked) {
-        detail::as_stop_state(state_.operator->())->unlink(node_);
-    }
+bool stop_registration::retire_callback(retirement mode) noexcept {
     if (mode == retirement::destroy) {
         // Keep the resetting phase through target destruction. Publishing
         // idle here would let a capture link this dying node into another list.
@@ -538,6 +542,7 @@ void stop_registration::replace_callback(const detail::stop_state_ref& state, ca
     }
     switch (claim_reset()) {
         case reset_claim::retire:
+            detail::as_stop_state(state_.operator->())->unlink(node_);
             if (retire_callback(retirement::reuse)) {
                 break;
             }

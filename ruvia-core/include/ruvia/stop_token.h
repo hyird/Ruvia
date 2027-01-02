@@ -199,6 +199,7 @@ public:
 
 private:
     friend class stop_token;
+    friend class worker_cancellation_registration;
     friend class detail::stop_state;
     friend class detail::stop_callback_invocation;
 
@@ -223,9 +224,9 @@ private:
 
     void replace_callback(const detail::stop_state_ref& state, callback_type&& callback_value) noexcept;
     void register_callback(const detail::stop_state_ref& state, callback_type&& callback_value) noexcept;
-    void unlink_and_join(retirement mode) noexcept;
+    detail::stop_state_ref unlink_and_join(retirement mode) noexcept;
     [[nodiscard]] reset_claim claim_reset() noexcept;
-    [[nodiscard]] bool retire_callback(retirement mode, bool already_unlinked = false) noexcept;
+    [[nodiscard]] bool retire_callback(retirement mode) noexcept;
     [[nodiscard]] callback_type take_callback(pending_callback& pending) noexcept;
     void clear_callback() noexcept;
     void invoke_claimed() noexcept;

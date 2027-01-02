@@ -463,6 +463,40 @@ TEST(Ruvia, worker_cancellation_arms_and_delivers_locally_without_allocating) {
     });
 }
 
+TEST(Ruvia, worker_cancellation_withdraws_queued_delivery_before_retiring_source) {
+    ruvia::test::handoff_worker owner;
+    ruvia::stop_source first;
+    std::optional<ruvia::stop_source> second(std::in_place);
+    unsigned calls = 0;
+    const auto cancel = [&calls]() noexcept {
+        ++calls;
+    };
+    ruvia::worker_cancellation_registration registration;
+    {
+        const ruvia::worker_runner_guard runner(owner.attachment_);
+        registration.arm(owner.worker_, first.token(), cancel);
+        registration.reset();
+        registration.arm(owner.worker_, second->token(), cancel);
+    }
+    // The second state now has a queued delivery and only the registration
+    // keeps it alive. Releasing it can drive the worker before reset returns.
+    second->request_stop();
+    second.reset();
+    {
+        const ruvia::worker_runner_guard runner(owner.attachment_);
+        bool polled = false;
+        const auto poll = [&owner, &polled] {
+            polled = owner.io_.poll() != 0;
+        };
+        before_deallocation = poll;
+        registration.reset();
+        before_deallocation = nullptr;
+        EXPECT_TRUE(polled);
+    }
+    owner.stop_and_run();
+    EXPECT_EQ(calls, 0U);
+}
+
 TEST(Ruvia, queued_admission_survives_allocation_pressure_and_rolls_back_failed_registration) {
     ruvia::test::scoped_spawn_allocation_tests::run_registration_failure_test(ruvia::test::scoped_spawn_allocation_tests::verify_fifo_registration_failure);
 }

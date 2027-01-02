@@ -53,19 +53,20 @@ void worker_cancellation_registration::arm(const worker_ref& worker, const stop_
 }
 
 void worker_cancellation_registration::reset() noexcept {
+    detail::stop_state_ref retired;
     if (auto* const dispatcher = detail::worker_dispatcher::of(worker_)) {
         if (dispatcher->attached() && !dispatcher->is_current()) {
             std::terminate();
         }
         // Join the only foreign writer of our membership. Other producers
         // can still change our neighbours, so unlink under the queue lock.
-        registration_.reset();
+        retired = registration_.unlink_and_join(stop_registration::retirement::reuse);
         if (link_.linked()) {
             dispatcher->withdraw_cancellation(*this);
         }
-        worker_ = {};
     }
     cancel_ = nullptr;
+    worker_ = {};
 }
 
 namespace detail {
