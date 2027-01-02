@@ -21,6 +21,7 @@
 
 #include <tl/expected.hpp>
 
+#include "client/exchange/http_client_deadlines.h"
 #include "client/exchange/http_client_request_storage.h"
 #include "client/http2/http2_client_stream.h"
 #include "client/http3/http3_client_stream.h"
@@ -53,7 +54,6 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
-#include "ruvia/worker_timer.h"
 
 namespace ruvia::detail {
 
@@ -880,24 +880,19 @@ task<void> detail::http_client_response_state::dispatch_informational(const oper
         }
         const auto index = attempt().informational_delivered_++;
         auto callback = exchange_->request_->informational_;
-        stop_source deadline_stop;
-        stop_group cancellation{exchange_->informational_stop_, attempt().informational_abort_.token(), deadline_stop.token()};
-        worker_timer_registration timer;
-        if (const auto deadline = timeout.deadline()) {
-            if (!timer.schedule(memory_domain_.worker(), *deadline, [&deadline_stop](worker_timer_status) noexcept {
-                deadline_stop.request_stop();
-            })) {
-                deadline_stop.request_stop();
+        client_callback_deadline deadline;
+        stop_group cancellation{exchange_->informational_stop_, attempt().informational_abort_.token(), deadline.arm(memory_domain_.worker(), timeout)};
+        const auto require_live = [this, &timeout, &cancellation] {
+            if (timeout.expired()) {
+                flags_.informational_failed_ = true;
+                throw client_failure_exception(std::make_error_code(std::errc::timed_out), "informational callback deadline expired");
             }
-        }
-        if (timeout.expired()) {
-            flags_.informational_failed_ = true;
-            throw client_failure_exception(std::make_error_code(std::errc::timed_out), "informational callback deadline expired");
-        }
-        if (cancellation.token().stop_requested()) {
-            flags_.informational_failed_ = true;
-            throw client_failure_exception(std::make_error_code(std::errc::operation_canceled), "informational callback cancelled");
-        }
+            if (cancellation.token().stop_requested()) {
+                flags_.informational_failed_ = true;
+                throw client_failure_exception(std::make_error_code(std::errc::operation_canceled), "informational callback cancelled");
+            }
+        };
+        require_live();
         // Later interim heads may relocate informational_ while the callback is
         // suspended. Borrow from the coroutine frame until delivery completes.
         auto fields = std::move(head_.informational_[index].headers_);
@@ -909,14 +904,7 @@ task<void> detail::http_client_response_state::dispatch_informational(const oper
             throw;
         }
         head_.informational_[index].headers_ = std::move(fields);
-        if (timeout.expired()) {
-            flags_.informational_failed_ = true;
-            throw client_failure_exception(std::make_error_code(std::errc::timed_out), "informational callback deadline expired");
-        }
-        if (cancellation.token().stop_requested()) {
-            flags_.informational_failed_ = true;
-            throw client_failure_exception(std::make_error_code(std::errc::operation_canceled), "informational callback cancelled");
-        }
+        require_live();
     }
 }
 

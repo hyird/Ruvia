@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <compare>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -9,6 +10,7 @@
 #include <memory>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -466,6 +468,78 @@ namespace detail {
 template <typename t_type>
 inline constexpr bool adopts_model_argument<model_array<t_type>, std::vector<t_type>> = true;
 
+// Boxed arrays and ordered maps expose different references, but both
+// traverse a vector of storage slots. Keep arithmetic on those slots.
+template <typename derived_type>
+class model_iterator_operations {
+public:
+    using difference_type = std::ptrdiff_t;
+    using iterator_category = std::random_access_iterator_tag;
+
+    decltype(auto) operator[](difference_type n) const noexcept {
+        return *(derived() + n);
+    }
+    derived_type& operator++() noexcept {
+        ++derived().current_;
+        return derived();
+    }
+    derived_type& operator--() noexcept {
+        --derived().current_;
+        return derived();
+    }
+    derived_type operator++(int) noexcept {
+        auto old = derived();
+        ++*this;
+        return old;
+    }
+    derived_type operator--(int) noexcept {
+        auto old = derived();
+        --*this;
+        return old;
+    }
+    derived_type& operator+=(difference_type n) noexcept {
+        derived().current_ += n;
+        return derived();
+    }
+    derived_type& operator-=(difference_type n) noexcept {
+        derived().current_ -= n;
+        return derived();
+    }
+    friend derived_type operator+(derived_type it, difference_type n) noexcept {
+        return it += n;
+    }
+    friend derived_type operator+(difference_type n, derived_type it) noexcept {
+        return it += n;
+    }
+    friend derived_type operator-(derived_type it, difference_type n) noexcept {
+        return it -= n;
+    }
+    friend difference_type operator-(const derived_type& a, const derived_type& b) noexcept {
+        return a.position() - b.position();
+    }
+    friend bool operator==(const derived_type& a, const derived_type& b) noexcept {
+        return a.position() == b.position();
+    }
+    friend auto operator<=>(const derived_type& a, const derived_type& b) noexcept {
+        return a.position() <=> b.position();
+    }
+
+protected:
+    model_iterator_operations() noexcept = default;
+    ~model_iterator_operations() = default;
+
+private:
+    derived_type& derived() noexcept {
+        return static_cast<derived_type&>(*this);
+    }
+    const derived_type& derived() const noexcept {
+        return static_cast<const derived_type&>(*this);
+    }
+    const auto& position() const noexcept {
+        return derived().current_;
+    }
+};
+
 }  // namespace detail
 
 template <typename t_type>
@@ -473,19 +547,26 @@ class model_boxed_array final : public detail::model_sequence_mixin<model_boxed_
     static constexpr bool nothrow_move_assign = detail::nothrow_model_move_leaf<t_type>;
 
     template <bool const_value>
-    class iterator_type final {
+    class iterator_type final : public detail::model_iterator_operations<iterator_type<const_value>> {
+        friend class detail::model_iterator_operations<iterator_type<const_value>>;
+        template <bool>
+        friend class iterator_type;
+
     public:
         using inner_iterator_type = std::conditional_t<const_value, typename std::vector<std::unique_ptr<t_type>>::const_iterator, typename std::vector<std::unique_ptr<t_type>>::iterator>;
-        using difference_type = typename inner_iterator_type::difference_type;
         using value_type = t_type;
         using reference = std::conditional_t<const_value, const t_type&, t_type&>;
         using pointer = std::conditional_t<const_value, const t_type*, t_type*>;
-        using iterator_category = std::forward_iterator_tag;
 
         iterator_type() noexcept = default;
 
         explicit iterator_type(inner_iterator_type current) noexcept :
             current_(current) {}
+
+        template <bool other_const>
+            requires(const_value && !other_const)
+        iterator_type(iterator_type<other_const> other) noexcept :
+            current_(other.current_) {}
 
         reference operator*() const noexcept {
             return **current_;
@@ -493,21 +574,6 @@ class model_boxed_array final : public detail::model_sequence_mixin<model_boxed_
 
         pointer operator->() const noexcept {
             return current_->get();
-        }
-
-        iterator_type& operator++() noexcept {
-            ++current_;
-            return *this;
-        }
-
-        iterator_type operator++(int) noexcept {
-            auto copy = *this;
-            ++current_;
-            return copy;
-        }
-
-        friend bool operator==(const iterator_type& left, const iterator_type& right) noexcept {
-            return left.current_ == right.current_;
         }
 
     private:
@@ -693,7 +759,8 @@ private:
     };
 
     template <bool is_const>
-    class entry_iterator final {
+    class entry_iterator final : public detail::model_iterator_operations<entry_iterator<is_const>> {
+        friend class detail::model_iterator_operations<entry_iterator<is_const>>;
         using inner_iterator = std::conditional_t<is_const, typename std::vector<stored_entry>::const_iterator, typename std::vector<stored_entry>::iterator>;
         inner_iterator current_{};
         friend class model_map;
@@ -703,11 +770,9 @@ private:
             current_(current) {}
 
     public:
-        using difference_type = std::ptrdiff_t;
         using value_type = entry_type;
         using pointer = std::conditional_t<is_const, const entry_type*, entry_type*>;
         using reference = std::conditional_t<is_const, const entry_type&, entry_type&>;
-        using iterator_category = std::random_access_iterator_tag;
 
         entry_iterator() noexcept = default;
         template <bool other_const>
@@ -721,48 +786,6 @@ private:
         pointer operator->() const noexcept {
             return std::addressof(**this);
         }
-        reference operator[](difference_type n) const noexcept {
-            return current_[n];
-        }
-        entry_iterator& operator++() noexcept {
-            ++current_;
-            return *this;
-        }
-        entry_iterator& operator--() noexcept {
-            --current_;
-            return *this;
-        }
-        entry_iterator operator++(int) noexcept {
-            auto old = *this;
-            ++*this;
-            return old;
-        }
-        entry_iterator operator--(int) noexcept {
-            auto old = *this;
-            --*this;
-            return old;
-        }
-        entry_iterator& operator+=(difference_type n) noexcept {
-            current_ += n;
-            return *this;
-        }
-        entry_iterator& operator-=(difference_type n) noexcept {
-            current_ -= n;
-            return *this;
-        }
-        friend entry_iterator operator+(entry_iterator it, difference_type n) noexcept {
-            return it += n;
-        }
-        friend entry_iterator operator+(difference_type n, entry_iterator it) noexcept {
-            return it += n;
-        }
-        friend entry_iterator operator-(entry_iterator it, difference_type n) noexcept {
-            return it -= n;
-        }
-        friend difference_type operator-(entry_iterator a, entry_iterator b) noexcept {
-            return a.current_ - b.current_;
-        }
-        friend auto operator<=>(const entry_iterator&, const entry_iterator&) = default;
     };
 
     static constexpr bool nothrow_move_assign = detail::nothrow_model_move_leaf<v_type>;

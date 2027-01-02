@@ -4,6 +4,19 @@
 
 namespace ruvia::detail {
 
+stop_token client_callback_deadline::arm(const worker_ref& worker, const operation_deadline& timeout) & {
+    const auto deadline = timeout.deadline();
+    if (!deadline) {
+        return {};
+    }
+    if (!timer_.schedule(worker, *deadline, [this](worker_timer_status) noexcept {
+        stop_.request_stop();
+    })) {
+        stop_.request_stop();
+    }
+    return stop_.token();
+}
+
 client_exchange_deadline_tracker::client_exchange_deadline_tracker(operation_deadline total_deadline, client_exchange_timeouts timeouts) noexcept :
     total_deadline_(total_deadline),
     phase_deadline_(total_deadline.constrained_by(timeouts.acquire_)),

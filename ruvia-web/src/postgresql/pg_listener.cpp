@@ -182,8 +182,7 @@ public:
 
     static task<void> connect(std::shared_ptr<pg_listener_state> self, operation_options options) {
         operation_guard guard(*self);
-        const auto effective_timeout = override_operation_options(self->bound_options_, {.timeout_ = options.timeout_}).timeout_;
-        optional_operation_link stop_link(operation_options{.timeout_ = effective_timeout, .stop_token_ = std::move(options.stop_token_)}, self->bound_options_.stop_token_);
+        const auto stop_link = self->link_operation(options);
         auto linked = stop_link.options();
         const auto deadline = operation_deadline(linked.timeout_).constrained_by(self->config_.connect_timeout_);
         auto previous = self->phase_.load(std::memory_order_acquire);
@@ -233,9 +232,8 @@ public:
             throw listener_closed();
         }
         auto& session = self->require_session();
-        const auto effective_timeout = override_operation_options(self->bound_options_, {.timeout_ = options.timeout_}).timeout_;
-        optional_operation_link stop_link(operation_options{.timeout_ = effective_timeout, .stop_token_ = std::move(options.stop_token_)}, self->bound_options_.stop_token_);
-        const auto linked = stop_link.options();
+        const auto stop_link = self->link_operation(options);
+        const auto& linked = stop_link.options();
         const auto deadline = operation_deadline(linked.timeout_).constrained_by(self->config_.command_timeout_);
         worker_cancellation_registration cancellation;
         session.start(cancellation, deadline, linked.stop_token_, function_ref<void() noexcept>::from_member<&pg_listener_session::cancel_command>(session));
@@ -243,6 +241,11 @@ public:
             // The dedicated driver operation leaves pipeline mode only after
             // Sync. Only a fully drained server rejection can preserve LISTENs.
             (void)co_await postgresql_driver::execute(session.pool_, 0, sql, {}, deadline, db_statement_policy::unnamed_one_shot);
+            // Buffered completion can precede a queued foreign close or stop.
+            if (self->closed()) {
+                throw listener_closed();
+            }
+            check_bounds(deadline, linked.stop_token_);
         } catch (const db_error& error) {
             if (error.code() != backend_error_code::command_failed || !postgresql_driver::reusable_connection(*session.pool_.slot(0).connection_)) {
                 self->disconnect();
@@ -266,16 +269,14 @@ public:
             co_return std::nullopt;
         }
         auto& session = self->require_session();
-        const auto effective_timeout = override_operation_options(self->bound_options_, {.timeout_ = options.timeout_}).timeout_;
-        if (!self->bound_options_.stop_token_.stoppable() &&
-            !options.stop_token_.stoppable() &&
-            !effective_timeout.has_value() &&
+        const auto stop_link = self->link_operation(options);
+        const auto& linked = stop_link.options();
+        if (!linked.stop_token_.stoppable() &&
+            !linked.timeout_.has_value() &&
             !self->config_.read_timeout_.has_value()) {
             throw std::invalid_argument("PostgreSQL listener receive requires a stop_token, finite operation timeout, or db_config::read_timeout_");
         }
-        const operation_deadline deadline(effective_timeout);
-        optional_operation_link stop_link(operation_options{.timeout_ = effective_timeout, .stop_token_ = options.stop_token_}, self->bound_options_.stop_token_);
-        const auto linked = stop_link.options();
+        const operation_deadline deadline(linked.timeout_);
         worker_cancellation_registration cancellation;
         try {
             session.start(cancellation, deadline, linked.stop_token_, function_ref<void() noexcept>::from_member<&pg_listener_session::cancel_receive>(session));
@@ -313,6 +314,10 @@ public:
     }
 
 private:
+    [[nodiscard]] linked_operation_options link_operation(const operation_options& options) const {
+        return linked_operation_options(override_operation_options(options, {.timeout_ = bound_options_.timeout_}), bound_options_.stop_token_);
+    }
+
     struct operation_guard final {
         explicit operation_guard(pg_listener_state& state) :
             state_(state) {

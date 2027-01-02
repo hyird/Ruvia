@@ -230,10 +230,14 @@ template <typename stop_pred_type>
         }
     };
     read_factor();
+    bool after_dot = false;
     for (;;) {
         auto probe = cursor;
         const auto tok = next_sql_token(probe, dialect, &out_wildcard);
-        const bool stop = depth == 0 && tok.kind_ == sql_token::kind_type::word && is_stop_word(tok.text_);
+        // MariaDB permits unquoted keywords after a qualifier. An ON
+        // expression such as a.set = b.id cannot end the target list.
+        const bool qualified = std::exchange(after_dot, tok.is_punct("."));
+        const bool stop = !qualified && depth == 0 && tok.kind_ == sql_token::kind_type::word && is_stop_word(tok.text_);
         if (stop || tok.ends_statement() || (depth == 0 && tok.is_punct(")"))) {
             // Leave statement and enclosing expression delimiters to the outer scan.
             if (stop || tok.kind_ == sql_token::kind_type::eof) {
@@ -252,7 +256,7 @@ template <typename stop_pred_type>
                 table_groups.pop_back();
             }
             --depth;
-        } else if ((tok.is_punct(",") && (depth == 0 || (!table_groups.empty() && table_groups.back() == depth))) || tok.is_word("JOIN") || tok.is_word("STRAIGHT_JOIN")) {
+        } else if ((tok.is_punct(",") && (depth == 0 || (!table_groups.empty() && table_groups.back() == depth))) || (!qualified && (tok.is_word("JOIN") || tok.is_word("STRAIGHT_JOIN")))) {
             read_factor();
         }
     }
@@ -559,6 +563,10 @@ void extract_sql_write_tags(std::string_view cursor, std::vector<std::string>& o
                                 // MariaDB permits ALTER TABLE old RENAME new.
                                 read_target();
                             }
+                        } else if (dialect == db_driver::postgresql && tail.is_word("INHERIT")) {
+                            // Both INHERIT and NO INHERIT change the rows
+                            // visible through reads of the parent.
+                            read_target();
                         } else if (dialect == db_driver::mariadb && tail.is_word("TABLE")) {
                             // EXCHANGE PARTITION ... WITH TABLE and CONVERT
                             // TABLE ... TO PARTITION also change the other table.

@@ -1,4 +1,5 @@
 #include <cstddef>
+#include <memory>
 #include <new>
 #include <optional>
 #include <string>
@@ -7,8 +8,14 @@
 
 #include <gtest/gtest.h>
 
+#include "ruvia/context.h"
 #include "ruvia/json_codec.h"
 #include "ruvia/model_containers.h"
+#include "ruvia/routes.h"
+#include "ruvia/session.h"
+#include "ruvia/static_root.h"
+#include "ruvia/test_app.h"
+#include "worker_task_fixture.h"
 
 namespace {
 thread_local std::optional<std::size_t> fail_after;
@@ -27,6 +34,60 @@ extern "C" void* __wrap__Znwm(std::size_t bytes) {
 }
 
 namespace {
+
+class session_allocation_controller final {
+public:
+    static void routes(ruvia::routes& r) {
+        r.get("/session", &session_allocation_controller::write);
+    }
+
+private:
+    ruvia::task<ruvia::http_response> write(ruvia::buffered_context& c) {
+        auto& session = ruvia::session(c);
+        std::string payload(64, 'x');
+        fail_after = 0;
+        try {
+            session.set_raw_payload(std::move(payload));
+        } catch (const std::bad_alloc&) {
+            EXPECT_TRUE(session.id().empty());
+            EXPECT_TRUE(session.empty());
+            EXPECT_TRUE(session.payload().empty());
+            co_return ruvia::response::text("rolled back");
+        }
+        fail_after.reset();
+        co_return ruvia::response::text("unexpected write");
+    }
+};
+
+TEST(Ruvia, session_failed_first_write_keeps_anonymous_payload_empty) {
+    ruvia::test_app app;
+    app.controller<session_allocation_controller>().use(ruvia::session_middleware(ruvia::session_store_resolver([](ruvia::context&) -> std::shared_ptr<ruvia::session_store> {
+        ADD_FAILURE() << "a failed write must not access the store";
+        return {};
+    })));
+    const auto response = app.dispatch(ruvia::test_request::get("/session"));
+    EXPECT_EQ(response.body(), "rolled back");
+    EXPECT_FALSE(response.header("Set-Cookie"));
+}
+
+TEST(Ruvia, document_root_refresh_propagates_allocation_failure_and_retains_snapshot) {
+    const ruvia::test::scoped_temp_directory dir("ruvia-root-allocation");
+    ruvia::static_root_publisher publisher({.root_ = dir.path()});
+    const auto original = publisher.snapshot();
+    bool failed = false;
+    fail_after = 0;
+    try {
+        (void)publisher.refresh_now();
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    fail_after.reset();
+    EXPECT_TRUE(failed);
+    EXPECT_EQ(publisher.refresh_failures(), 1U);
+    EXPECT_EQ(publisher.snapshot(), original);
+    EXPECT_FALSE(publisher.refresh_now());
+    EXPECT_EQ(publisher.refresh_failures(), 1U);
+}
 
 // Recreate the container for each failure: a failed insert may have grown its index.
 template <typename create_type, typename append_type, typename verify_type>

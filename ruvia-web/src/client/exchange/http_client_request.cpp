@@ -19,6 +19,7 @@
 #include <asio/ip/tcp.hpp>
 #include <tl/expected.hpp>
 
+#include "client/exchange/http_client_deadlines.h"
 #include "client/exchange/http_client_request_storage.h"
 #include "client/pool/http_client_config_storage.h"
 #include "client/pool/http_client_pool.h"
@@ -48,7 +49,6 @@
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/worker_ref.h"
-#include "ruvia/worker_timer.h"
 #include "transport/asio_ip_endpoint.h"
 #include "transport/dns/dns_resolver.h"
 
@@ -632,17 +632,9 @@ void require_live_redirect_policy(const http_client_response& response, std::siz
 }
 
 [[nodiscard]] task<bool> evaluate_async_redirect_policy(http_client_async_redirect_observer& observer, const http_client_redirect_hop& hop_event, const http_client_response& response, std::size_t redirects, const operation_deadline& total, const detail::http_client_pool& pool, stop_token request_stop, stop_token host_stop, stop_token redirect_stop) {
-    stop_source deadline_stop;
     // The hop's transport may already have retired when its alias is removed.
-    stop_group cancellation{request_stop, host_stop, redirect_stop, pool.pool_stop_token(), deadline_stop.token()};
-    worker_timer_registration timer;
-    if (const auto deadline_value = total.deadline()) {
-        if (!timer.schedule(pool.worker(), *deadline_value, [&deadline_stop](worker_timer_status) noexcept {
-            deadline_stop.request_stop();
-        })) {
-            deadline_stop.request_stop();
-        }
-    }
+    detail::client_callback_deadline deadline;
+    stop_group cancellation{request_stop, host_stop, redirect_stop, pool.pool_stop_token(), deadline.arm(pool.worker(), total)};
     require_live_redirect_policy(response, redirects, total, cancellation.token().stop_requested());
     const auto accepted = co_await observer(hop_event, cancellation.token());
     require_live_redirect_policy(response, redirects, total, cancellation.token().stop_requested());

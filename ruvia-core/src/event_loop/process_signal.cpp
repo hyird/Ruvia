@@ -17,6 +17,9 @@
 
 #include "ruvia/asio_bridge.h"
 #include "ruvia/failure_report.h"
+#include "ruvia/move_only_function.h"
+#include "ruvia/root_task.h"
+#include "worker/worker_dispatcher.h"
 
 namespace ruvia {
 
@@ -69,15 +72,6 @@ struct process_signal_watcher::impl_type final : std::enable_shared_from_this<im
         auto state = std::make_shared<impl_type>(std::move(worker));
         state->start(selected, std::move(callback));
         return state;
-    }
-
-    ~impl_type() {
-        if (signals_.has_value()) {
-            std::error_code ignored;
-            signals_->cancel(ignored);
-            signals_->clear(ignored);
-            signals_.reset();
-        }
     }
 
     void start(const signal_selection& selected, callback_type&& callback) {
@@ -147,16 +141,15 @@ struct process_signal_watcher::impl_type final : std::enable_shared_from_this<im
 
     void cancel_on_worker() noexcept {
         cancelled_.store(true, std::memory_order_release);
-        if (busy_) {
+        if (busy_ || !signals_) {
             return;
         }
-        callback_ = nullptr;
-        if (signals_.has_value()) {
-            std::error_code ignored;
-            signals_->cancel(ignored);
-            signals_->clear(ignored);
-            signals_.reset();
-        }
+        // Destroying the set cancels its wait and unregisters its signals.
+        // Neither native teardown nor capture destruction may reenter it.
+        busy_ = true;
+        signals_.reset();
+        detail::function_access::retire(callback_);
+        busy_ = false;
     }
 
     void cancel() noexcept {
@@ -166,7 +159,13 @@ struct process_signal_watcher::impl_type final : std::enable_shared_from_this<im
             cancel_on_worker();
             return;
         }
-        if (cancelled_.exchange(true, std::memory_order_acq_rel) || !worker_.valid()) {
+        if (cancelled_.load(std::memory_order_acquire)) {
+            return;
+        }
+        // A concurrent shutdown observer can see cancelled_ and skip its
+        // own post. Hold retirement open until the completion lane takes over.
+        const detail::root_task_retirement handoff(detail::worker_dispatcher::of(worker_)->loop_gate());
+        if (!handoff || cancelled_.exchange(true, std::memory_order_acq_rel)) {
             return;
         }
         try {

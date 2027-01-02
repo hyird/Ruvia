@@ -571,6 +571,29 @@ TEST(Ruvia, process_signal_watcher_keeps_original_worker_and_signals_during_allo
     owner.stop_and_run();
 }
 
+TEST(RuviaDeathTest, process_signal_cancellation_can_reenter_during_native_teardown) {
+    const auto verify = [] {
+        ruvia::test::arm_death_watchdog();
+        ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {
+            auto capture = std::make_shared<int>();
+            const std::weak_ptr<int> lifetime = capture;
+            ruvia::process_signal_watcher watcher(worker, [held = std::move(capture)](int) {});
+            bool reentered = false;
+            const auto cancel_again = [&watcher, &reentered]() noexcept {
+                reentered = true;
+                watcher.cancel();
+            };
+            before_deallocation = cancel_again;
+            watcher.cancel();
+            before_deallocation = nullptr;
+            EXPECT_TRUE(reentered);
+            EXPECT_TRUE(lifetime.expired());
+        });
+        std::_Exit(::testing::Test::HasFailure() ? EXIT_FAILURE : EXIT_SUCCESS);
+    };
+    ASSERT_EXIT(verify(), ::testing::ExitedWithCode(EXIT_SUCCESS), "");
+}
+
 TEST(Ruvia, attached_worker_allows_nested_stop_registration_during_growth) {
     ruvia::test::handoff_worker owner;
     ruvia::worker_stop_registration nested;

@@ -252,6 +252,13 @@ TEST(Ruvia, redis_query_cache_generation_batch_rejects_partial_advances) {
         const auto last = test::isolated_name("ruvia:gen:last");
         const auto store = make_redis_query_cache_store(redis);
         const std::vector<std::string> batch{first, last, last};
+        EXPECT_EQ(co_await redis.hset(last, "field", "not a counter"), 1);
+        try {
+            (void)co_await store->get(std::nullopt, batch);
+            ADD_FAILURE() << "non-string generation read as a missing counter";
+        } catch (const db_error& error) {
+            EXPECT_EQ(error.code(), backend_error_code::command_failed);
+        }
         for (const auto invalid : {"not-a-number", "9223372036854775806"}) {
             EXPECT_TRUE((co_await redis.set(last, invalid)).applied());
             try {
@@ -265,6 +272,8 @@ TEST(Ruvia, redis_query_cache_generation_batch_rejects_partial_advances) {
         }
         EXPECT_TRUE((co_await redis.set(last, "9223372036854775805")).applied());
         EXPECT_TRUE(co_await redis.expire(last, std::chrono::minutes(1)));
+        const auto snapshot = co_await store->get(std::nullopt, batch);
+        EXPECT_EQ(snapshot.generations_, (std::vector<std::uint64_t>{0, 9223372036854775805ULL, 9223372036854775805ULL}));
         co_await store->advance_generations(batch);
         EXPECT_EQ(co_await redis.get(first), "1");
         EXPECT_EQ(co_await redis.get(last), "9223372036854775807");

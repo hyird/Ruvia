@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <utility>
 
@@ -96,6 +97,7 @@ struct static_root_publisher_state::refresh_flight final {
     async_event done_;
     // Written once by the leader, read only after observing publication.
     refresh_flight_outcome outcome_{};
+    std::exception_ptr allocation_failure_;
 };
 
 class static_root_publisher_state::flight_lead final {
@@ -111,7 +113,7 @@ public:
     flight_lead(const flight_lead&) = delete;
     flight_lead& operator=(const flight_lead&) = delete;
 
-    void complete(refresh_flight_outcome outcome) noexcept {
+    void complete(refresh_flight_outcome outcome, std::exception_ptr allocation_failure = {}) noexcept {
         if (auto finished = std::move(flight_)) {
             {
                 const std::lock_guard lock(owner_.flight_mutex_);
@@ -120,6 +122,7 @@ public:
                 }
             }
             finished->outcome_ = outcome;
+            finished->allocation_failure_ = std::move(allocation_failure);
             finished->done_.set();
         }
     }
@@ -177,6 +180,9 @@ bool static_root_publisher_state::refresh_sync() {
                 return changed;
             }
         }
+    } catch (const std::bad_alloc&) {
+        record_failure(std::current_exception());
+        throw;
     } catch (...) {
         record_failure(std::current_exception());
         return false;
@@ -187,12 +193,19 @@ task<bool> static_root_publisher_state::refresh_async(std::shared_ptr<static_roo
     const auto is_running = [&]() noexcept {
         return !stop.stop_requested() && worker.accepting();
     };
+    // Count a failed rebuild once, but propagate allocation failures to
+    // every caller sharing that rebuild, outside the local failure handler.
+    std::exception_ptr allocation_failure;
     try {
         while (is_running()) {
             auto [flight, leading] = self->claim_or_join_async_flight();
             if (!leading) {
                 if (co_await flight->done_.wait(worker, {.stop_token_ = stop}) != wait_status::value) {
                     co_return false;
+                }
+                if (flight->allocation_failure_) {
+                    allocation_failure = flight->allocation_failure_;
+                    break;
                 }
                 const auto outcome = flight->outcome_;
                 if (outcome == refresh_flight_outcome::cancelled) {
@@ -222,14 +235,25 @@ task<bool> static_root_publisher_state::refresh_async(std::shared_ptr<static_roo
                     }
                 }
                 co_return false;
+            } catch (const std::bad_alloc&) {
+                allocation_failure = std::current_exception();
+                self->record_failure(allocation_failure);
+                lead.complete(refresh_flight_outcome::failed, allocation_failure);
+                break;
             } catch (...) {
                 self->record_failure(std::current_exception());
                 lead.complete(refresh_flight_outcome::failed);
                 co_return false;
             }
         }
+    } catch (const std::bad_alloc&) {
+        self->record_failure(std::current_exception());
+        throw;
     } catch (...) {
         self->record_failure(std::current_exception());
+    }
+    if (allocation_failure) {
+        std::rethrow_exception(allocation_failure);
     }
     co_return false;
 }

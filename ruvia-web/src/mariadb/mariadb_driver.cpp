@@ -199,7 +199,14 @@ task<void> close_retired_mysql_statements(mariadb_pool& pool, std::size_t index,
     }
 }
 
-task<bool> finish_mysql_stmt_results(mariadb_pool& pool, std::size_t index, MYSQL_STMT& stmt, const operation_deadline& deadline_value) {
+[[nodiscard]] std::exception_ptr mariadb_extra_row_set_failure() {
+    return std::make_exception_ptr(std::invalid_argument("SQL must not return more than one result set"));
+}
+
+// The guard or stream still owns the statement if draining is interrupted.
+// Close it exactly once before reporting a fully drained shape error.
+task<void> finish_mysql_stmt_results(mariadb_pool& pool, std::size_t index, MYSQL_STMT*& owner, const operation_deadline& deadline_value) {
+    auto& stmt = *owner;
     bool extra_row_set = false;
     while (mysql_stmt_more_results(&stmt) != 0) {
         int next_result = 0;
@@ -225,11 +232,10 @@ task<bool> finish_mysql_stmt_results(mariadb_pool& pool, std::size_t index, MYSQ
             }
         }
     }
-    co_return extra_row_set;
-}
-
-[[nodiscard]] std::exception_ptr mariadb_extra_row_set_failure() {
-    return std::make_exception_ptr(std::invalid_argument("SQL must not return more than one result set"));
+    co_await close_mysql_stmt_async(pool, index, owner, deadline_value);
+    if (extra_row_set) {
+        std::rethrow_exception(mariadb_extra_row_set_failure());
+    }
 }
 
 template <typename result_type>
@@ -846,11 +852,7 @@ task<db_stream_start> mariadb_driver::start_stream(pool_type& pool, std::size_t 
     }
     const auto field_count = static_cast<std::size_t>(mysql_stmt_field_count(raw_stmt));
     if (field_count == 0) {
-        const bool extra_row_set = co_await finish_mysql_stmt_results(pool, index, *raw_stmt, deadline_value);
-        co_await close_mysql_stmt_async(pool, index, guard.stmt_, deadline_value);
-        if (extra_row_set) {
-            std::rethrow_exception(mariadb_extra_row_set_failure());
-        }
+        co_await finish_mysql_stmt_results(pool, index, guard.stmt_, deadline_value);
         db_stream_start empty;
         empty.returns_rows_ = false;
         co_return empty;
@@ -909,12 +911,8 @@ task<void> mariadb_driver::close_stream(pool_type& pool, std::size_t index, void
             co_return;
         }
         statements.release_wide_column_buffers();
-        const bool extra_row_set = co_await finish_mysql_stmt_results(pool, index, *stmt, deadline_value);
-        co_await close_mysql_stmt_async(pool, index, stream->stmt_, deadline_value);
+        co_await finish_mysql_stmt_results(pool, index, stream->stmt_, deadline_value);
         result_value = nullptr;
-        if (extra_row_set) {
-            std::rethrow_exception(mariadb_extra_row_set_failure());
-        }
         co_return;
     }
 
@@ -963,12 +961,8 @@ task<db_stream_step> mariadb_driver::read_stream_row(pool_type& pool, std::size_
         }
         if (fetched == MYSQL_NO_DATA) {
             statements.release_wide_column_buffers();
-            const bool extra_row_set = co_await finish_mysql_stmt_results(pool, index, *stmt, deadline_value);
-            co_await close_mysql_stmt_async(pool, index, stream->stmt_, deadline_value);
+            co_await finish_mysql_stmt_results(pool, index, stream->stmt_, deadline_value);
             result_value = nullptr;
-            if (extra_row_set) {
-                std::rethrow_exception(mariadb_extra_row_set_failure());
-            }
             co_return db_stream_step::exhausted;
         }
         if (fetched != 0 && fetched != MYSQL_DATA_TRUNCATED) {

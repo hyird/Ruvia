@@ -128,7 +128,8 @@ private:
     void require_mutable() const;
     void ensure_entries_parsed() const;
     void clear_payload() noexcept;
-    void prepare_write_identity();
+    [[nodiscard]] std::string new_write_id() const;
+    void mark_written(std::string&& new_id) noexcept;
 
     const session_cookie_policy& policy_;
     session_store_resolver resolve_store_;
@@ -289,9 +290,18 @@ void context_session_state::clear_payload() noexcept {
     change_ = change::clear;
 }
 
-void context_session_state::prepare_write_identity() {
+// Generate before touching the payload, but only publish the ID once the
+// write succeeds. Either step can fail independently.
+std::string context_session_state::new_write_id() const {
     if (pending_id_.empty() && (loaded_id_.empty() || change_ == change::clear)) {
-        pending_id_ = session_cookie_policy::generate_id();
+        return session_cookie_policy::generate_id();
+    }
+    return {};
+}
+
+void context_session_state::mark_written(std::string&& new_id) noexcept {
+    if (!new_id.empty()) {
+        pending_id_ = std::move(new_id);
     }
     change_ = change::write;
 }
@@ -303,12 +313,13 @@ void context_session_state::set(text_type&& payload) {
         clear_payload();
         return;
     }
+    auto new_id = new_write_id();
     // The input can be a slice of raw_, an edited value, or serialized_.
     raw_.assign(std::forward<text_type>(payload));
     entries_.clear();
     serialized_.clear();
     form_ = payload_form::raw;
-    prepare_write_identity();
+    mark_written(std::move(new_id));
 }
 
 template <typename text_type>
@@ -321,6 +332,7 @@ void context_session_state::set_entry(std::string_view key, text_type&& value) {
         throw std::invalid_argument("session value must be valid UTF-8");
     }
     ensure_entries_parsed();
+    auto new_id = new_write_id();
     const auto it = std::ranges::lower_bound(entries_, key, {}, &entry::key_);
     if (it == entries_.end() || it->key_ != key) {
         entry item;
@@ -339,7 +351,7 @@ void context_session_state::set_entry(std::string_view key, text_type&& value) {
         it->value_ = it->owned_->value_;
     }
     // Even an equal-value write refreshes the session and requests serialization.
-    prepare_write_identity();
+    mark_written(std::move(new_id));
     form_ = payload_form::dirty;
 }
 
@@ -357,7 +369,7 @@ bool context_session_state::remove_entry(std::string_view key) {
         clear_payload();
     } else {
         entries_.erase(it);
-        prepare_write_identity();
+        change_ = change::write;
         form_ = payload_form::dirty;
     }
     return true;

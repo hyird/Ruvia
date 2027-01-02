@@ -2112,8 +2112,10 @@ ruvia::app().use_worker_state<asset_snapshot>([assets = std::move(assets)] { ret
 - `refresh_failures`：累计刷新失败次数
 - `generation`：单调快照代际（从 1 开始）；仅在重建发布变更后的新快照时递增
 - `snapshot`：获取当前已发布的不可变快照；任意线程安全
-- `refresh_now`：在非 Worker 线程同步重建索引，若目录树有变化则原子发布新快照；发布新快照返回 `true`，无变化或重建失败返回 `false`。在活跃 Worker 线程上调用抛 `std::logic_error`（不计入刷新失败，改用异步重载）
-- `refresh_now`：将重建卸载到 `worker` 的阻塞池执行，并在目录树变化时原子发布新快照
+- `refresh_now()`：在非 Worker 线程同步重建索引。在活跃 Worker 线程上调用抛 `std::logic_error`（不计入刷新失败，改用异步重载）
+- `refresh_now(worker)`：将重建卸载到 `worker` 的阻塞池执行
+
+两种刷新方式均在目录树变化时原子发布新快照并返回 `true`；无变化或普通扫描失败返回 `false`。重建时分配失败保留旧快照并抛出 `std::bad_alloc`。多个调用合并为一次重建时，共享结果或异常，失败只计一次。
 
 自管运行时用 `run_periodic_refresh` 驱动；禁用周期刷新时立即返回，不设定时器。
 
@@ -4067,7 +4069,7 @@ host.install(ruvia::use_db(ruvia::db_registration_config{
 
 `class db_query_cache_store`：数据库查询结果缓存的可插拔存储抽象基类（不可拷贝、不可移动）。同步 `get_shared` 以 `std::string_view` / `std::span` 零拷贝借用查询参数；所有异步虚方法统一按值接收拥有型 `std::string` 与 `std::vector`，自定义存储可直接实现为惰性 `co_await` 协程而不会产生悬垂视图。所有缓存写入统一经 `compare_and_set` 完成（不提供无条件覆写的 `set(...)` 入口，根除竞态脏写）。取消、关闭和分配失败始终传播；查询时其他存储错误遵循 `db_cache_config::ignore_errors_`。
 
-同步 `get_shared` 和异步 `get` 使用同一个 `db_cache_snapshot` 契约。两者均可传 `key = std::nullopt` 只读取代际。查询仅在 `get_shared` 返回 `std::nullopt`（不支持同步读取）时调用 `get`，未命中或条目过期不会触发二次读取。回填时用本次快照的代际执行 CAS；拿不到有效代际时不回填。内置 Redis 存储用一次 `MGET` 读取条目和所有代际，写入前按包含代际的完整回复估算 `max_reply_bytes_`。
+同步 `get_shared` 和异步 `get` 使用同一个 `db_cache_snapshot` 契约。两者均可传 `key = std::nullopt` 只读取代际。查询仅在 `get_shared` 返回 `std::nullopt`（不支持同步读取）时调用 `get`，未命中或条目过期不会触发二次读取。回填时用本次快照的代际执行 CAS；拿不到有效代际时不回填。内置 Redis 存储在一次原子脚本中逐键 `GET` 条目和所有代际，非字符串类型报错，不视为键缺失。写入前按包含代际的完整回复估算 `max_reply_bytes_`。
 
 - `backend_name`：标识后端类型（`"memory"`、`"redis"` 或默认 `"custom"`）
 - `get_shared`：同步快照，不进行远程 I/O；默认返回 `std::nullopt`。支持的存储在未命中时仍返回包含代际的快照

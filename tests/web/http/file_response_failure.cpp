@@ -369,6 +369,11 @@ private:
         auto& probe = c.worker_state<native_write_probe>();
         constexpr std::array headers{ruvia::http_header_view{"Content-Length", "3"}};
         auto writer = co_await c.response().stream({.headers_ = headers}).commit();
+        if (!writer) {
+            ADD_FAILURE() << "native write probe did not commit a body writer";
+            probe.finished_.release();
+            co_return;
+        }
         co_await writer->write("p");
         const bool fallback = probe.scenario_ == native_write_case::fallback;
         if (fallback) {

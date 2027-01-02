@@ -5,9 +5,22 @@
 #include <optional>
 
 #include "ruvia/operation_options.h"
+#include "ruvia/stop_token.h"
 #include "ruvia/timeout_duration.h"
+#include "ruvia/worker_timer.h"
 
 namespace ruvia::detail {
+
+// The callback may outlive its exchange. Keep both the timer and its
+// cancellation source in the awaiting frame, not in the connection.
+class client_callback_deadline final {
+public:
+    [[nodiscard]] stop_token arm(const worker_ref& worker, const operation_deadline& timeout) &;
+
+private:
+    stop_source stop_;
+    worker_timer_registration timer_;
+};
 
 // Unified value-semantic deadline state machine shared by HTTP/1, HTTP/2 and HTTP/3
 // client exchanges: admission/acquisition, connect, total request_timeout_,

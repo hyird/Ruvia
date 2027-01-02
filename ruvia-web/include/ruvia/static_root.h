@@ -200,7 +200,8 @@ struct static_root_publisher_config final {
 // disables residency and 0 throws std::invalid_argument. When refresh_interval_
 // is std::nullopt, no background full-tree scan runs and snapshots change only
 // on explicit refresh_now() calls. Failed refreshes keep the previous complete
-// snapshot active and increment refresh_failures().
+// snapshot active and increment refresh_failures(). Allocation failures
+// propagate to every caller sharing the failed rebuild.
 class static_root_publisher final {
 public:
     // Synchronous directory scan, resident preloading, and precompression.
@@ -232,7 +233,7 @@ public:
 
     // Rebuilds the root synchronously on the calling thread and atomically
     // publishes the new snapshot if the tree changed. Returns true when a new
-    // snapshot was published, false when unchanged or when the rebuild failed.
+    // snapshot was published, false when unchanged or on a scan error.
     // Throws std::logic_error on an active worker; use refresh_now(worker, stop).
     [[nodiscard]] bool refresh_now();
 

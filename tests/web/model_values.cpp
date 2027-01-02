@@ -402,10 +402,15 @@ TEST(Ruvia, model_containers_lifecycle_ranges_bool_span_and_zero_copy_contracts)
 
     {
         ruvia::model_boxed_array<tracked_value> src, dst;
+        static_assert(std::ranges::random_access_range<decltype(src)> && std::ranges::random_access_range<const decltype(src)>);
         EXPECT_EQ(std::ranges::distance(src), 0);
         for (int i : {1, 2, 3}) {
             src.emplace_back(i);
         }
+        auto middle = src.end() - 2;
+        EXPECT_EQ(std::as_const(src).end() - middle, 2);
+        EXPECT_EQ(&middle[-1], &src.front());
+        EXPECT_EQ(&*(1 + middle), &src.back());
         EXPECT_TRUE(tracked_value::alive_ == 3U && &*std::ranges::find(src, 2, &tracked_value::value_) == &src[1] && std::ranges::count_if(std::as_const(src), [](const auto& v) {
             return v.value_ % 2 != 0;
         }) == 2);
@@ -432,8 +437,9 @@ TEST(Ruvia, model_containers_lifecycle_ranges_bool_span_and_zero_copy_contracts)
     EXPECT_TRUE(bools.empty() && std::as_const(bool_assigned).items().data() == bool_storage);
     bool_assigned.resize(20, true);
     bool_assigned.assign(std::vector<bool>{true, false, true});
-    auto parsed_bools = ruvia::parse_json<ruvia::model_array<bool>>("[true,false]").value();
-    EXPECT_TRUE(ruvia::to_json(bool_assigned) == "[true,false,true]" && std::move(parsed_bools).take_items() == (std::vector<bool>{true, false}) && parsed_bools.empty());
+    auto parsed_bools = ruvia::parse_json<ruvia::model_array<bool>>("[true,false]");
+    ASSERT_TRUE(parsed_bools);
+    EXPECT_TRUE(ruvia::to_json(bool_assigned) == "[true,false,true]" && std::move(*parsed_bools).take_items() == (std::vector<bool>{true, false}) && parsed_bools->empty());
 
     auto boxed = ruvia::parse_json<ruvia::model_boxed_array<bool>>("[true,false]");
     ASSERT_TRUE(boxed);

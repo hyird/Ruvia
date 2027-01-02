@@ -139,6 +139,12 @@ public:
         max_entry_reply_bytes_(redis_client_runtime::executor_config(redis).max_reply_bytes_),
         redis_(redis.with_options({})),
         generation_ttl_ms_(format_optional_generation_ttl(generation_ttl)),
+        // MGET returns nil for a non-string key, indistinguishable from a
+        // missing generation. GET must reject that fence, not revive epoch 0.
+        snapshot_script_(
+            "local values = {}; "
+            "for i, k in ipairs(KEYS) do values[i] = redis.call('GET', k) end; "
+            "return values"),
         cas_script_(
             "for i = 2, #KEYS do "
             "local cur = redis.call('GET', KEYS[i]); "
@@ -176,7 +182,7 @@ public:
         if (!key && generation_keys.empty()) {
             return local_cache_result<db_cache_snapshot>(std::move(options));
         }
-        // MGET snapshots the payload and its fences in one Redis operation.
+        // Snapshot the payload and its fences in one atomic operation.
         std::vector<std::string_view> keys;
         keys.reserve((key ? 1U : 0U) + generation_keys.size());
         if (key) {
@@ -186,8 +192,8 @@ public:
             keys.emplace_back(gen_key);
         }
         try {
-            auto op = redis_.with_options(std::move(options)).mget(keys);
-            return finish_get(std::move(op), key.has_value());
+            auto op = redis_.with_options(std::move(options)).eval_script(snapshot_script_, keys);
+            return finish_get(std::move(op), key.has_value(), keys.size());
         } catch (const redis_error& error) {
             throw translate_redis_cache_error(error);
         }
@@ -318,34 +324,40 @@ private:
         return std::to_string(ttl_ms.count());
     }
 
-    static task<db_cache_snapshot> finish_get(task<std::vector<std::optional<std::string>>> op, bool has_key) {
-        std::vector<std::optional<std::string>> values;
+    static task<db_cache_snapshot> finish_get(task<redis_value> op, bool has_key, std::size_t count) {
         try {
-            values = co_await std::move(op);
+            auto reply = co_await std::move(op);
+            auto values = redis_value_array(reply);
+            if (values.size() != count) {
+                throw db_error(backend_error_code::protocol_error, std::nullopt, "Redis query cache snapshot count mismatch");
+            }
+            db_cache_snapshot result;
+            if (has_key) {
+                if (auto value = decode_redis_optional_string(std::move(values.front()))) {
+                    result.value_ = std::make_shared<const std::string>(std::move(*value));
+                }
+                values = values.subspan(1);
+            }
+            result.generations_.reserve(values.size());
+            for (const auto& item : values) {
+                if (item.is_null()) {
+                    result.generations_.push_back(0);
+                    continue;
+                }
+                // CAS compares decimal text and INCR requires a canonical signed
+                // 64-bit integer. Do not alias a malformed fence to a valid one.
+                require_redis_string_kind<redis_value::kind_type::bulk_string>(item);
+                const auto text = item.string();
+                const auto parsed = parse_integer<std::uint64_t>(text);
+                if (!parsed || !std::in_range<std::int64_t>(*parsed) || (text.size() > 1 && text.front() == '0')) {
+                    throw db_error(backend_error_code::protocol_error, std::nullopt, "Redis query cache generation value is invalid");
+                }
+                result.generations_.push_back(*parsed);
+            }
+            co_return result;
         } catch (const redis_error& error) {
             throw translate_redis_cache_error(error);
         }
-        db_cache_snapshot result;
-        if (has_key && values.front()) {
-            result.value_ = std::make_shared<const std::string>(std::move(*values.front()));
-        }
-        const std::size_t first = has_key ? 1U : 0U;
-        result.generations_.reserve(values.size() - first);
-        for (std::size_t index = first; index < values.size(); ++index) {
-            const auto& item = values[index];
-            if (!item) {
-                result.generations_.push_back(0);
-                continue;
-            }
-            // CAS compares decimal text and INCR requires a canonical signed
-            // 64-bit integer. Do not alias a malformed fence to a valid one.
-            const auto parsed = parse_integer<std::uint64_t>(*item);
-            if (!parsed || !std::in_range<std::int64_t>(*parsed) || (item->size() > 1 && item->front() == '0')) {
-                throw db_error(backend_error_code::protocol_error, std::nullopt, "Redis query cache generation value is invalid");
-            }
-            result.generations_.push_back(*parsed);
-        }
-        co_return result;
     }
 
     static task<bool> finish_cas(task<redis_value> op) {
@@ -376,6 +388,7 @@ private:
     std::optional<std::size_t> max_entry_reply_bytes_;
     redis_executor redis_;
     std::optional<std::string> generation_ttl_ms_;
+    const redis_script snapshot_script_;
     const redis_script cas_script_;
     const redis_script advance_script_;
 };

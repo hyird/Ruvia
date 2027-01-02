@@ -164,6 +164,10 @@ private:
         }
         return key.empty();
     }
+    static bool is_snapshot(const std::vector<std::string>& a) {
+        return a.size() >= 4 && a[0] == "EVAL" && a[1].find("GET") != std::string::npos &&
+            a[1].find("SET") == std::string::npos && a[1].find("INCR") == std::string::npos;
+    }
     std::string execute(std::vector<std::string>& a) {
         if (a.empty()) {
             return "-ERR empty\r\n";
@@ -201,10 +205,10 @@ private:
             }
             return "*2\r\n$1\r\n0\r\n*" + std::to_string(k) + "\r\n" + body;
         }
-        if (n == "MGET" && a.size() >= 2) {
-            std::string r = "*" + std::to_string(a.size() - 1) + "\r\n";
-            for (std::size_t i = 1; i < a.size(); ++i) {
-                if (poison_ && i == 1) {
+        if (is_snapshot(a)) {
+            std::string r = "*" + std::to_string(a.size() - 3) + "\r\n";
+            for (std::size_t i = 3; i < a.size(); ++i) {
+                if (poison_ && i == 3) {
                     r.append(ruvia::test::redis_bulk_reply(*poison_));
                     continue;
                 }
@@ -268,7 +272,7 @@ private:
         try {
             for (;;) {
                 auto a = co_await reader.read(*s);
-                if (!a.empty() && a[0] == "MGET" && on_read_) {
+                if (on_read_ && is_snapshot(a)) {
                     std::exchange(on_read_, {})();
                     continue;
                 }
@@ -1335,12 +1339,14 @@ TEST(Ruvia, db_query_result_cache_sql_lexer_invalidates_affected_tables) {
             "SELECT * INTO unrelated_archive FROM other",
             "DELETE FROM other USING records WHERE other.id = records.id",
         };
-        const std::array<std::string_view, 12> pg_writes{
+        const std::array<std::string_view, 14> pg_writes{
             "INSERT INTO public.records (v) VALUES ('added')",
             R"(UPDATE app.public."records" SET v = 'qualified')",
             "/* /* */ SELECT */ UPDATE records SET v = 'v1'",
             "SELECT '\\'; UPDATE records SET v = 'v2'",
             "ALTER TABLE ONLY other RENAME TO records",
+            "ALTER TABLE other INHERIT public.records",
+            "ALTER TABLE other NO INHERIT records",
             "DROP TABLE IF EXISTS other, records",
             "COPY records FROM STDIN",
             R"(UPDATE U&"\0072ecords" SET v = 'pg_unicode')",
@@ -1391,13 +1397,15 @@ TEST(Ruvia, db_query_result_cache_sql_lexer_invalidates_affected_tables) {
 #endif
 #ifdef RUVIA_ENABLE_MARIADB
     {
-        const std::array<std::string_view, 9> maria_writes{
+        const std::array<std::string_view, 11> maria_writes{
             "# leading comment\nUPDATE records SET v = 'm1'",
             "/*!100000 UPDATE records SET v = 'm2' */",
             "/*M!100000 UPDATE records SET v = 'm3' */",
             "RENAME TABLE records TO records_archive",
             "ALTER TABLE records_archive RENAME records",
             "UPDATE other o JOIN records r ON o.id = r.id SET r.v = 'm5'",
+            "UPDATE other o JOIN seed s ON o.set = s.id JOIN records r ON o.id = r.id SET r.v = 'm6'",
+            "DELETE r FROM other o JOIN seed s ON o.order = s.id JOIN records r ON o.id = r.id",
             "UPDATE other o JOIN (seed s, records r) ON o.id = r.id AND s.id = r.id SET r.v = 'nested'",
             "DELETE r FROM other o JOIN records r ON o.id = r.id",
             "DELETE FROM other USING other JOIN records ON other.id = records.id",
