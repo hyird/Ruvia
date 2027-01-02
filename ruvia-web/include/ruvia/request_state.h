@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <stdexcept>
 #include <type_traits>
 
@@ -152,7 +153,7 @@ private:
 template <typename t_type>
 request_state_binding<t_type>::request_state_binding(detail::request_bindings& bindings, const t_type& value, detail::request_binding_kind kind) noexcept :
     bindings_(&bindings),
-    node_{type_key<t_type>(), &value, nullptr, kind} {
+    node_{type_key<t_type>(), std::addressof(value), nullptr, kind} {
     bindings_->push(node_);
 }
 

@@ -42,6 +42,7 @@
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/rate_limiting.h"
+#include "ruvia/request_state.h"
 #include "ruvia/request_stream.h"
 #include "ruvia/routes.h"
 #include "ruvia/security_middleware.h"
@@ -524,6 +525,22 @@ struct zero_limit final {
     static constexpr std::size_t ruvia_request_body_limit_bytes = 0;
 };
 static_assert(!ruvia::route_modifier<zero_limit>);
+
+TEST(Ruvia, request_state_binds_object_identity_despite_overloaded_address_of) {
+    struct state_value final {
+        const state_value* operator&() const noexcept {
+            return nullptr;
+        }
+    };
+    ruvia::request_state state;
+    const state_value outer{}, inner{};
+    const auto outer_binding = state.bind(outer);
+    {
+        const auto inner_binding = state.bind(inner);
+        EXPECT_EQ(state.try_get<state_value>(), std::addressof(inner));
+    }
+    EXPECT_EQ(state.try_get<state_value>(), std::addressof(outer));
+}
 
 TEST(Ruvia, testing_facade_executable_body_limit_tightens_group_admission) {
     ruvia::test_app app;

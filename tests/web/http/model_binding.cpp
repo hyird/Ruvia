@@ -379,6 +379,10 @@ TEST(Ruvia, mutable_json_promotes_descendants_and_rejects_ownership_cycles) {
     EXPECT_THROW(items.push_back(std::move(items)), std::invalid_argument);
     EXPECT_THROW(root.set("self", std::move(root)), std::invalid_argument);
     EXPECT_THROW(child.set("parent", std::move(root)), std::invalid_argument);
+    auto& members = child.as_object();
+    ASSERT_THROW(members.insert_or_assign("parent", std::move(root.as_object())), std::invalid_argument);
+    ASSERT_THROW(members.insert_or_assign("id", std::move(items.as_array())), std::invalid_argument);
+    ASSERT_THROW(members.insert_or_assign("self", std::move(members)), std::invalid_argument);
     EXPECT_EQ(root.to_json_string(), R"({"items":[{"id":42}]})");
 
     root = std::move(child);

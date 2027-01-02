@@ -170,6 +170,12 @@ template <std::same_as<mutable_json> value_type>
 
 namespace detail {
 
+// In-place insertion can adopt a whole subtree without a mutable_json wrapper.
+template <>
+inline constexpr bool adopts_model_argument<mutable_json, mutable_json::object_type> = true;
+template <>
+inline constexpr bool adopts_model_argument<mutable_json, mutable_json::array_type> = true;
+
 template <typename token_type>
 [[nodiscard]] token_type merge_json_documents(indexed_json_cursor target, indexed_json_cursor patch, json_parse_options options);
 
