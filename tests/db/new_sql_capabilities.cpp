@@ -857,6 +857,7 @@ TEST(NewSqlCapabilities, LiveChainedTransactionCannotRecoverAtAnEarlierSavepoint
             if (driver == db_driver::mariadb) {
                 co_await check_boundary("SET STATEMENT max_statement_time=5 FOR COMMIT AND CHAIN");
                 co_await check_boundary("/*M! COMMIT AND CHAIN */");
+                co_await check_boundary("ROLLBACK WORK /*M! AND CHAIN */");
                 co_await check_boundary("EXECUTE IMMEDIATE 'COMMIT AND CHAIN'");
             }
             const auto rows = co_await db.query("SELECT 42");

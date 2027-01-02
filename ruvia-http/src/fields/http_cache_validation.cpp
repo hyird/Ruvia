@@ -606,7 +606,7 @@ private:
     if (fields.date_.status_ != unique_lookup_status::found) {
         return false;
     }
-    const auto date = detail::parse_http_date_fields(fields.date_.value_, rfc850_reference, detail::http_date_case::ascii_insensitive);
+    const auto date = detail::parse_http_date_fields(fields.date_.value_, rfc850_reference, detail::http_date_context::cache);
     return date && detail::http_date_minute_elapsed(modified, *date);
 }
 
@@ -780,7 +780,7 @@ std::uint64_t compute_http_cache_age(const http_header_range_view& response_head
         }
     }
     if (date_field) {
-        if (const auto date = detail::parse_http_date_fields(*date_field, response_time, detail::http_date_case::ascii_insensitive)) {
+        if (const auto date = detail::parse_http_date_fields(*date_field, response_time, detail::http_date_context::cache)) {
             // Only apparent_age sees :60 as one second before its normalized midnight.
             input.date_value_ = date->seconds_ - date->leap_second_;
         }
@@ -820,14 +820,14 @@ namespace {
     // A changed tag does not veto an independent strong date match
     // (RFC 9111 §4.3.4). A strong tag can change with metadata alone.
     if (validating.modified_.status_ == unique_lookup_status::found) {
-        const auto validated = detail::parse_http_date_fields(validating.modified_.value_, rfc850_reference, detail::http_date_case::ascii_insensitive);
+        const auto validated = detail::parse_http_date_fields(validating.modified_.value_, rfc850_reference, detail::http_date_context::cache);
         // RFC 9111 §4.3.4: use a weak tag match only in the absence of
         // a strong validator. A shared strong date can also introduce a tag.
         const bool strong_date = validated && is_strong_cache_last_modified(validating, *validated, rfc850_reference);
         if (has_etag && !strong_date) {
             return tag_match;
         }
-        const auto modified = detail::parse_http_date_fields(cached.modified_.value_, rfc850_reference, detail::http_date_case::ascii_insensitive);
+        const auto modified = detail::parse_http_date_fields(cached.modified_.value_, rfc850_reference, detail::http_date_context::cache);
         if (!modified || !validated || *modified != *validated) {
             return http_cache_validator_match::none;
         }

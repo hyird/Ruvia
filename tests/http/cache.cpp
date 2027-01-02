@@ -95,6 +95,11 @@ TEST(RuviaHttpPublicApi, cache_age_parsing_and_rfc9111_freshness_calculation) {
         EXPECT_EQ(age_of({{"Date", date}, {"Age", "5"}}, kOriginTime + 14, kOriginTime + 15, kOriginTime + 19), expected) << date;
     }
 
+    for (const auto date : {"Sun, 06 Nov 1994 08:49:37 UTC", "Sun, 06 Nov 1994 08:49:37ut", "Sun, 06 Nov 1994 08:49:37 UtC"}) {
+        EXPECT_EQ(age_of({{"Date", date}, {"Age", "5"}}, kOriginTime + 14, kOriginTime + 15, kOriginTime + 19), 10U) << date;
+    }
+    EXPECT_EQ(age_of({{"Date", "Sun, 06 Nov 1994 08:49:37 +0000"}}, kOriginTime + 15, kOriginTime + 15, kOriginTime + 19), 19U);
+
     // A later Date must not be hidden by an intervening Age or an invalid first Date.
     for (const auto first : {kOriginDate, std::string_view{"Wed, 31 Dec 1969 23:59:52 GMT"}, std::string_view{"invalid"}, std::string_view{}}) {
         EXPECT_EQ(age_of({{"Date", first}, {"Age", "5"}, {"dAtE", kOriginDate}}, kOriginTime, kOriginTime, kOriginTime), kMaxU64);
@@ -1159,6 +1164,17 @@ TEST(RuviaHttpPublicApi, cache_304_rejects_connection_specific_validation_metada
     ASSERT_TRUE(merge_304(cached, {{"ETag", R"("v1")"}, {"X-Hop", "local"}, {"Connection", "close, X-Hop"}, {"Cache-Control", "max-age=60"}}));
     EXPECT_FALSE(cached.header("X-Hop"));
     EXPECT_EQ(cached.header("Cache-Control"), "max-age=60");
+}
+
+TEST(RuviaHttpPublicApi, cache_304_non_gmt_abbreviations_cannot_establish_a_strong_date) {
+    auto cached = make_resp({{"Last-Modified", kOriginDate}, {"Date", "Sun, 06 Nov 1994 08:50:37 GMT"}, {"Age", "40"}});
+    for (const auto field : {"Sun, 06 Nov 1994 08:50:37 UTC", "Sun, 06 Nov 1994 08:50:37 ut"}) {
+        EXPECT_FALSE(merge_304(cached, {{"Last-Modified", kOriginDate}, {"Date", field}, {"ETag", R"("new")"}}));
+        EXPECT_EQ(cached.header("Age"), "40");
+        EXPECT_FALSE(cached.header("ETag"));
+    }
+    EXPECT_EQ(match_validators(cached, {{"Last-Modified", "Sun, 06 Nov 1994 08:49:37 UT"}}), http_cache_validator_match::none);
+    EXPECT_EQ(match_validators(cached, {{"Last-Modified", kOriginDate}, {"Date", "Sun, 06 Nov 1994 08:50:37 gMt"}}), http_cache_validator_match::strong);
 }
 
 TEST(RuviaHttpPublicApi, cache_304_rejects_ambiguous_metadata_even_with_a_matching_strong_tag) {

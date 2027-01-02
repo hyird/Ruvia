@@ -293,8 +293,9 @@ std::string_view detail::format_http_date_header_line(std::array<char, http_date
     return {storage.data(), storage.size()};
 }
 
-std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::string_view value, std::optional<std::time_t> rfc850_reference, http_date_case casing) noexcept {
-    const bool ignore_case = casing == http_date_case::ascii_insensitive;
+std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::string_view value, std::optional<std::time_t> rfc850_reference, http_date_context context) noexcept {
+    // RFC 9111 §4.2: caches fold case but accept only GMT as a named zone.
+    const bool ignore_case = context == http_date_context::cache;
     value = http_trim_ows(value);
     constexpr std::string_view shortest = "6 Nov 1994 08:49UT";
     if (value.size() < shortest.size()) {
@@ -322,9 +323,9 @@ std::optional<detail::parsed_http_date> detail::parse_http_date_fields(std::stri
     }
     // RFC 5322 §4.3 and erratum 6639: only named zones may abut the clock.
     const auto zone = value.substr(value.size() - 3);
-    if (http_date_text_equals(zone, "GMT", ignore_case) || http_date_text_equals(zone, "UTC", ignore_case)) {
+    if (http_date_text_equals(zone, "GMT", ignore_case) || (context == http_date_context::message && zone == "UTC")) {
         value.remove_suffix(3);
-    } else if (http_date_text_equals(zone.substr(1), "UT", ignore_case)) {
+    } else if (context == http_date_context::message && zone.ends_with("UT")) {
         value.remove_suffix(2);
     } else {
         // Also accept RFC 3339-style zero offsets on receipt, never local time.

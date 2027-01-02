@@ -22,12 +22,11 @@ struct parsed_http_date final {
     }
 };
 
-enum class http_date_case : bool {
-    exact,
-    ascii_insensitive,
+enum class http_date_context : bool {
+    message,
+    cache,
 };
 
-// Cache freshness accepts ASCII case variations (RFC 9111 section 4.2).
-[[nodiscard]] std::optional<parsed_http_date> parse_http_date_fields(std::string_view value, std::optional<std::time_t> rfc850_reference, http_date_case casing = http_date_case::exact) noexcept;
+[[nodiscard]] std::optional<parsed_http_date> parse_http_date_fields(std::string_view value, std::optional<std::time_t> rfc850_reference, http_date_context context = http_date_context::message) noexcept;
 
 }  // namespace ruvia::detail

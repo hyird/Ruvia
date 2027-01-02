@@ -18,6 +18,7 @@
 
 #include "capability/worker_capabilities.h"
 #include "context/context_access.h"
+#include "context/context_transport.h"
 #include "context/http_request_admission.h"
 #include "routing/rate_limit.h"
 #include "routing/route_table.h"
@@ -130,6 +131,11 @@ public:
         auto& base_context = context_access::middleware(context_value);
         if (stream.routed_) {
             throw std::logic_error("request routing has already begun");
+        }
+        // A pending send can own the output lane before it commits a head
+        // (for example, while opening a file). Do not rebind its context.
+        if (streaming_access::output_lane(stream.response_)) {
+            throw std::logic_error("response stream output operation is already in progress");
         }
         stream.response_.require_unselected();
         stream.routed_ = true;

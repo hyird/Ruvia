@@ -15,6 +15,7 @@
 #include "ruvia/env.h"
 #include "ruvia/http_io_buffer.h"
 #include "ruvia/request_stream.h"
+#include "ruvia/router.h"
 #include "ruvia/server_connection.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
@@ -849,7 +850,20 @@ ruvia::task<void> run_awaited_sends(asio::io_context& io, const ruvia::worker_re
             auto sending = stream.response().send_file({.path_ = source, .content_type_ = type}, {.headers_ = metadata_headers});
             source.clear();
             type.clear();
-            sent = co_await std::move(sending);
+            if (target == "/missing") {
+                ruvia::router routes(stream.worker());
+                routes.freeze();
+                auto send = [&sent, &sending]() -> ruvia::task<void> {
+                    sent = co_await std::move(sending);
+                };
+                ruvia::task_group writes(stream.worker());
+                writes.spawn(send());
+                EXPECT_EQ(stream.response().send_progress().state_, ruvia::response_send_state::preparing);
+                EXPECT_TRUE(co_await throws_as<std::logic_error>(routes.dispatch(stream)));
+                co_await writes.join();
+            } else {
+                sent = co_await std::move(sending);
+            }
         }
         const auto progress = stream.response().send_progress();
         EXPECT_EQ(progress.state_, ruvia::response_send_state::completed);

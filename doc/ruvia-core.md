@@ -519,7 +519,9 @@ ruvia::worker_cancellation_registration registration(worker, stop, cancel);
 
 [源码](../ruvia-core/include/ruvia/operation_abort.h)
 
-`start_linked_operation` 合并用户与宿主停止源，不让用户令牌覆盖宿主停机。空启动器同步抛 `std::invalid_argument`。无论停止源数量，返回的冷任务都按值持有启动器和选项，启动时才调用启动器；子任务可借用启动器及传入的选项至完成。需要同步校验的输入应在调用 `start_linked_operation` 前检查。跨调用的流、事务用 `optional_operation_link`，只在双独立可停止源时堆分配，其余内联，`options()` 返回借用。
+`start_linked_operation` 合并用户与宿主停止源，不让用户令牌覆盖宿主停机。空启动器同步抛 `std::invalid_argument`。返回的冷任务按值持有启动器和选项，启动时才调用启动器；子任务可借用两者至完成。在 Worker 上启动时，即使子任务在其他线程完成，也会回到启动 Worker 提取结果、回收子任务。需要同步校验的输入应在调用 `start_linked_operation` 前检查。
+
+跨调用的流、事务用 `optional_operation_link`，只在双独立可停止源时堆分配，其余内联，`options()` 返回借用。
 
 `operation_abort_guard` 借用操作名与具名 `noexcept` 目标（或 [`from_member`](#api-function-ref-h) 绑定的对象），在所属 Worker 记录首个中断原因并同步调用一次。析构在该 Worker 撤回通知并静默取消定时器。
 

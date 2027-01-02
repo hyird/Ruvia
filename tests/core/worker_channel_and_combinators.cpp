@@ -24,6 +24,7 @@
 #include "ruvia/capability_scope.h"
 #include "ruvia/failure_report.h"
 #include "ruvia/move_only_function.h"
+#include "ruvia/operation_abort.h"
 #include "ruvia/operation_options.h"
 #include "ruvia/process_signal.h"
 #include "ruvia/stop_token.h"
@@ -1151,6 +1152,30 @@ struct suspend_until_released final {
     }
     void await_resume() const noexcept {}
 };
+
+TEST(RuviaCoreCombinatorsTest, LinkedOperationRetiresForeignCompletionOnOwner) {
+    ruvia::test::handoff_worker owner;
+    ruvia::capability_scope scope(owner.worker_);
+    ruvia::stop_source host;
+    std::coroutine_handle<> suspended;
+    const auto child = [&suspended](const ruvia::operation_options& options) -> ruvia::task<bool> {
+        co_await suspend_until_released{suspended};
+        co_return options.stop_token_.stop_requested();
+    };
+    auto operation = ruvia::start_linked_operation({}, host.token(), [&scope, &child](const ruvia::operation_options& options) {
+        return scope.attach(child(options));
+    });
+    auto result = owner.worker_.submit(std::move(operation)).take_value();
+    owner.poll_as_runner();
+    ASSERT_TRUE(suspended);
+    host.request_stop();
+    suspended.resume();
+    EXPECT_TRUE(scope.has_pending_operations());
+    owner.poll_as_runner();
+    EXPECT_FALSE(scope.has_pending_operations());
+    EXPECT_TRUE(std::move(result).take_value());
+    owner.stop_and_run();
+}
 
 TEST(RuviaCoreCombinatorsTest, SameWorkerCallReturnsToCallerAfterForeignCompletion) {
     for (const bool fail : {false, true}) {

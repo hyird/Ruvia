@@ -343,11 +343,13 @@ mariadb_statement_classification classify_mariadb_statement(std::string_view sql
                 if (sql_ascii_iequals(next, "work")) {
                     next = next_word();
                 }
-                // Do not mistake ROLLBACK TO or an executable comment for
-                // the end of the transaction, even with AND CHAIN.
                 if (sql_ascii_iequals(next, "and") || sql_ascii_iequals(next, "release") || sql_ascii_iequals(next, "no") ||
                     (next.empty() && (pos == sql.size() || sql[pos] == ';'))) {
                     result.previous_commit_ = db_statement_commit::rolled_back;
+                } else if (next.empty() && skip_sql_trivia(sql, pos, db_driver::mariadb, true).executable_comment_) {
+                    // An executable suffix can hide either TO or AND CHAIN.
+                    // IN_TRANS alone cannot establish that savepoints survived.
+                    result.previous_commit_ = db_statement_commit::possible;
                 }
             } else if (sql_ascii_iequals(word, "start")) {
                 const auto next = leading_sql_keyword(sql.substr(pos), db_driver::mariadb);

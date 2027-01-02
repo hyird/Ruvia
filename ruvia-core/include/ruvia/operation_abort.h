@@ -9,6 +9,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "ruvia/detail/worker_call.h"
 #include "ruvia/function_ref.h"
 #include "ruvia/lifetimebound.h"
 #include "ruvia/move_only_function.h"
@@ -34,7 +35,15 @@ inline constexpr bool is_linked_operation_task_v<task<value_type>> = true;
 template <typename result_type, typename start_type>
 [[nodiscard]] task<result_type> run_linked_operation(operation_options options, stop_token host_stop, start_type start) {
     const linked_operation_options linked(options, host_stop);
-    co_return co_await start(linked.options());
+    const auto worker = worker_ref::current();
+    auto awaiter = start(linked.options()).operator co_await();
+    co_await child_completion{awaiter};
+    // An unbound completion may arrive on another thread. Retire the child
+    // and its borrowed options on the initiating worker, if there was one.
+    if (worker.valid()) {
+        co_await return_to_owner_worker{worker};
+    }
+    co_return awaiter.await_resume();
 }
 
 }  // namespace detail

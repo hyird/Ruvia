@@ -2603,6 +2603,7 @@ RFC 9111 / RFC 9213 缓存相关字段的解析与改写原语：`Cache-Control`
 
 - `http_cache_age_input`：RFC 9111 §4.2.3 的输入。`date_value_` 为响应 `Date`，`age_value_` 为响应 `Age`，`request_time_` / `response_time_` 为本地发出请求与收到响应的时刻，`now_` 为当前时刻（均为 Unix 秒）。
 - **`parse_http_age`**：按 RFC 9111 §5.1 只解析首个逗号分隔成员。去除首尾 OWS 后，空值、引号形式或非数字返回 `std::nullopt`；溢出饱和为 `std::uint64_t` 最大值。
+- **缓存日期**：计算年龄和比较 `304` 日期校验器时，日期不区分 ASCII 大小写，时区缩写只认 `GMT`（[RFC 9111 §4.2](https://www.rfc-editor.org/rfc/rfc9111.html#section-4.2)）。普通 `parse_http_date` 仍接受 `UT` 和 `UTC`。
 - **`compute_http_cache_age`**：按 RFC 9111 §4.2.3 计算 `current_age`：`apparent_age = max(0, response_time - date_value)`（无 `Date` 时为 0），`corrected_age_value = age_value + (response_time - request_time)`，`corrected_initial_age = max(apparent_age, corrected_age_value)`，再加上 `resident_time = now - response_time`。负差值取 0，加法饱和。首部块重载遇到多行 `Date` 时直接返回 `UINT64_MAX`，按已过期处理；单行日期无效时按接收时间计算，带 `:60` 的日期比紧接着的 Unix 秒早一秒。只检查第一行 `Age`，即使该行的首个成员无效也不回退到后续行。
 
 #### 9.1.9 `304 Not Modified` 首部
