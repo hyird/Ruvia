@@ -1597,6 +1597,17 @@ TEST(Ruvia, atom_document_type_is_optional_and_case_insensitive) {
     }
 }
 
+TEST(Ruvia, text_charset_requires_a_name_when_present) {
+    for (const auto type : {R"(text/plain;charset="")", R"(text/csv;CHARSET="utf 8")", R"(text/calendar;charset="utf\ 8")", R"(text/markdown;charset=" ")"}) {
+        EXPECT_FALSE(is_valid_http_content_type_field_value(type)) << type;
+        EXPECT_FALSE(is_valid_http_request_application_field("Accept", type)) << type;
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Patch", type)) << type;
+    }
+    EXPECT_FALSE(is_valid_http_response_field("Accept-Query", R"(text/plain;charset="")"));
+    EXPECT_TRUE(is_valid_http_content_type_field_value(R"(text/plain;charset="ISO_8859-1\:1987")"));
+    EXPECT_TRUE(is_valid_http_request_application_field("Accept", "text/*;charset=x-private"));
+}
+
 TEST(Ruvia, vcard_content_and_advertisements_cannot_override_utf8) {
     for (const auto type : {"text/vcard", "text/vcard;version=4.0;charset=UTF-8", R"(Text/VCard;Charset="Ut\F-8")"}) {
         EXPECT_TRUE(is_valid_http_content_type_field_value(type)) << type;

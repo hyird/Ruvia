@@ -805,9 +805,13 @@ TEST(Ruvia, http3_transport_termination_before_submission_consumes_only_that_req
     EXPECT_EQ(events.transport_actions_.front().action(), ruvia::http3_transport_action::stop_sending);
     EXPECT_EQ(client.submit_request_head(4, get_request_head), ruvia::http_submit_status::invalid_state);
     EXPECT_EQ(client.submit_priority_update(4, {}), ruvia::http_submit_status::closed);
-    ASSERT_EQ(client.close_stream(4, std::nullopt, cancelled), accepted);
+    // A RESET_STREAM first reported at retirement must not emit a QPACK
+    // cancellation for a request that never reached the HTTP/3 encoder.
+    ASSERT_EQ(client.close_stream(4, cancelled, cancelled), accepted);
     ASSERT_EQ(client.shutdown_stream_write(4, cancelled), accepted);
     EXPECT_FALSE(client.next_event());
+    ruvia::http3_stream_output output;
+    EXPECT_EQ(client.peek_output(64, output).status_, ruvia::http3_transport_status::would_block);
     // A reset before request submission consumes the ID even if the
     // transport has not yet reported the other direction as closed.
     ASSERT_EQ(client.shutdown_stream_read(12, cancelled), accepted);

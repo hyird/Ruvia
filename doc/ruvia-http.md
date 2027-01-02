@@ -3095,6 +3095,7 @@ Fail-Closed 默认语义：
 
 - `http_media_type_only(value)`：返回第一个 `;` 之前、去除 OWS 的媒体类型部分（不做小写化）。视图借用输入；参数为 `borrowed_text`，因此拥有型字符串临时量无法传入。
 - `is_valid_http_content_type_field_value(value)`：校验单个 `Content-Type` 值（RFC 9110 §8.3）：`type/subtype` 均为 token（不允许通配）；允许空分号参数槽；非空参数必须是 `name=value`，`=` 两侧无空白，值为 token 或 quoted-string，最多 64 个。参数名不得重复，`text/calendar` 的 `component` 和 `optinfo` 除外（RFC 5545 §8.1）。
+- 文本类型显式指定 `charset` 时，解码后的名称不能为空，也不能含空白、控制字符或非 ASCII 字节。该规则适用于 `Content-Type`、生成的 `Accept`、`Accept-Patch`、`Accept-Query` 及 multipart 分段；分段参数按编号拼接后判断。省略参数时仍按各子类型的规则处理（[RFC 6657 §3](https://www.rfc-editor.org/rfc/rfc6657.html#section-3)）。
 - `text/calendar` 的 `method`、`component`、`optinfo` 去除引号并解析转义后，必须是非空的 ASCII 字母、数字或 `-` 序列。同样适用于本地生成的 `Accept`、`Accept-Patch` 和 `Accept-Query` 中明确指定的 `text/calendar`，不限制其他类型的同名参数。
 - 本地生成 `text/plain` 的 `Content-Type`、`Accept`、`Accept-Patch` 或 `Accept-Query` 时，`Format` 只接受 `Fixed` 或 `Flowed`，`DelSp` 只接受 `Yes` 或 `No`，忽略 ASCII 大小写（[RFC 3676 §4](https://www.rfc-editor.org/rfc/rfc3676.html#section-4)）。生成文本类型的 `Content-Type`（含字节范围分段）时，仅 `text/plain; format=flowed` 可以带 `DelSp`。协商字段可在 `text/plain` 或允许通配的 `text/*` 上单独约束 `DelSp`，若同时指定 `Format` 则必须为 `Flowed`。接收与原样转发不受发送限制。
 - `text/markdown` 没有默认字符集。生成 `Content-Type` 或解析 multipart 分段时须提供非空 `charset`，例如 `text/markdown; charset=utf-8`。`Accept`、`Accept-Patch` 和 `Accept-Query` 可省略它。可选的 `variant` 解码后须为非空可打印 ASCII 文本，协商时忽略 ASCII 大小写（[RFC 7763 §2](https://www.rfc-editor.org/rfc/rfc7763.html#section-2)）。
@@ -4693,6 +4694,8 @@ nghttp3 在帧层识别的格式错误（伪首部缺失或非法、连接专属
 | `close_stream(id, receive_error, send_error)` | QUIC 流最终退役时调用一次，分别报告接收、发送半边的应用错误码（如有）。正常 FIN+FIN 不发布关闭事件；已收齐但仍被 QPACK 阻塞的响应在解阻后交付。若此时首次报告接收重置，即使已收到 FIN 也取消未完成的字段节，之后解阻不再交付响应（[RFC 9204 §2.2.2.2](https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.2.2)）。异常退役通常发布 `http3_event::stream_closed_type`；首次报告的 `H3_REQUEST_REJECTED` 与 `shutdown_stream_read()` 使用相同的未处理判定。 |
 
 同一请求流的两个方向独立终止。已中止的半边再次收到终止通知时不重复发布事件；退役时补报的接收错误也不会把已中止的接收半边重新判为未处理请求。请求流退役后，重复的关闭或半关闭通知不再产生事件、计入复位预算或取消待解阻的完整响应；`read_stream()` 再交付非空数据返回 `invalid_state`。
+
+客户端提交请求前，若传输层已报告该流的发送方向终止，最终退役时补报的接收重置不为这个未提交的请求生成 QPACK 取消指令。
 
 `shutdown_stream_read()`、`shutdown_stream_write()`、`close_stream()` 的应用错误码须在 QUIC 62 位整数范围内，允许未知码。`close_stream()` 对本地发起的单向流只能报告发送错误，对对端发起的单向流只能报告接收错误。错误码越界或向不存在的半边报告错误时返回 `invalid_state`，不退役流。
 

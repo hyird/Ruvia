@@ -911,8 +911,11 @@ http3_transport_status http3_connection::close_stream(http_stream_id stream_id, 
         // close_stream2 normally cancels a blocked section, but defers a
         // response after FIN so it can be decoded later. An explicit reset
         // must abandon even that pending response (RFC 9204 §2.2.2.2).
-        const bool read_open = stream ? stream->message_.read_open() : impl_->role_ == http_connection_role::server;
-        const bool response_fin = impl_->role_ == http_connection_role::client && stream && stream->received_fin_;
+        // STOP_SENDING can create client bookkeeping before submission.
+        // Like abort_stream(), do not cancel QPACK for an unsent request.
+        const bool client = impl_->role_ == http_connection_role::client;
+        const bool read_open = stream ? stream->message_.read_open() && (!client || stream->message_.head_submitted()) : !client;
+        const bool response_fin = client && stream && stream->received_fin_;
         if ((*native_id & 3) == 0 && read_open && (response_fin || !impl_->raw_header_inspector_.qpack_blocked(*native_id))) {
             const auto shutdown = impl_->apply_shutdown(*native_id, {.read_ = true});
             if (shutdown.status_ != http3_transport_status::accepted) {

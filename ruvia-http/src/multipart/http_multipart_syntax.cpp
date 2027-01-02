@@ -286,10 +286,27 @@ struct message_parameter final {
     return true;
 }
 
+// RFC 2046 §4.1.2: an explicit charset names a character set. Check
+// decoded bytes, retaining legacy labels such as ISO_8859-1:1987.
+[[nodiscard]] bool valid_text_charset(message_parameter::cursor input) noexcept {
+    auto byte = input.next();
+    do {
+        if (byte < 0x21 || byte > 0x7e) {
+            return false;
+        }
+        byte = input.next();
+    } while (byte != -1);
+    return true;
+}
+
 [[nodiscard]] bool valid_calendar_parameters(std::string_view input) noexcept {
-    message_parameter method, component, optinfo;
+    message_parameter method, component, optinfo, charset;
     const bool valid = http_visit_mime_parameters(input, [&](const mime_parameter& parameter) noexcept {
         const auto name = parameter.attribute_;
+        if (http_ascii_equals_ignore_case(name, "charset")) {
+            charset.consume(parameter);
+            return true;
+        }
         if (http_ascii_equals_ignore_case(name, "method")) {
             method.consume(parameter);
             return true;
@@ -305,7 +322,7 @@ struct message_parameter final {
         (http_ascii_equals_ignore_case(name, "component") ? component : optinfo).consume(parameter);
         return true;
     }, mime_context::calendar);
-    if (!valid) {
+    if (!valid || (charset.count_ != 0 && !valid_text_charset(charset.begin_value()))) {
         return false;
     }
     for (const auto* field : {&method, &component, &optinfo}) {
@@ -750,6 +767,10 @@ bool valid_http_csv_header(std::string_view value) noexcept {
     return valid_http_parameter(value, valid_csv_header);
 }
 
+bool valid_http_text_charset(std::string_view value) noexcept {
+    return valid_http_parameter(value, valid_text_charset);
+}
+
 std::optional<std::size_t> http_message_count_start(std::string_view value, message_count kind) noexcept {
     const auto section = http_parameter_section(value);
     const auto count = decimal_count::parse({std::span(&section, 1)}, kind);
@@ -894,11 +915,14 @@ bool valid_mime_media_type(std::string_view value, const multipart_boundary& enc
         return optional_parameter("type", valid_atom_type);
     }
     if (text && is("csv")) {
-        return optional_parameter("header", valid_csv_header);
+        message_parameter charset, header;
+        return collect_mime_parameters(value, {{"charset", charset}, {"header", header}}) &&
+            (charset.count_ == 0 || valid_text_charset(charset.begin_value())) &&
+            (header.count_ == 0 || valid_csv_header(header.begin_value()));
     }
     if (text && is("markdown")) {
         message_parameter charset, variant;
-        return collect_mime_parameters(value, {{"charset", charset}, {"variant", variant}}) && charset.complete() &&
+        return collect_mime_parameters(value, {{"charset", charset}, {"variant", variant}}) && valid_text_charset(charset.begin_value()) &&
             (variant.count_ == 0 || valid_markdown_variant(variant.begin_value()));
     }
     if (text && is("vcard")) {
@@ -908,6 +932,9 @@ bool valid_mime_media_type(std::string_view value, const multipart_boundary& enc
     }
     if (text && is("calendar")) {
         return valid_calendar_parameters(value);
+    }
+    if (text) {
+        return optional_parameter("charset", valid_text_charset);
     }
     if (is_sip_message(type, subtype)) {
         return optional_parameter("version", valid_sip_version);

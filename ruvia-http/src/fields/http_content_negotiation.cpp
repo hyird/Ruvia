@@ -203,24 +203,21 @@ enum class parameter_role : std::uint8_t { media_type,
         }
         return !parts.equals("application", "atom+xml") || !http_ascii_equals_ignore_case(name, "type") || valid_http_atom_type(value);
     }
+    if (http_ascii_equals_ignore_case(name, "charset")) {
+        // RFC 6350 §§3.1, 10.1: a vCard charset cannot override UTF-8.
+        return http_ascii_equals_ignore_case(parts.subtype_, "vcard") ? parameter_is(value, "utf-8") : valid_http_text_charset(value);
+    }
     // RFC 3676 §4 defines fallbacks for unknown values on receipt only.
     if (role != parameter_role::checked_media_type && http_ascii_equals_ignore_case(parts.subtype_, "plain") && http_ascii_equals_ignore_case(name, "format")) {
         return parameter_is(value, "fixed") || parameter_is(value, "flowed");
     }
     if (http_ascii_equals_ignore_case(parts.subtype_, "markdown")) {
-        if (http_ascii_equals_ignore_case(name, "variant")) {
-            return valid_http_markdown_variant(value);
-        }
-        return !http_ascii_equals_ignore_case(name, "charset") || value != "\"\"";
+        return !http_ascii_equals_ignore_case(name, "variant") || valid_http_markdown_variant(value);
     }
     if (http_ascii_equals_ignore_case(parts.subtype_, "calendar")) {
         return valid_http_calendar_parameter(name, value);
     }
-    if (http_ascii_equals_ignore_case(parts.subtype_, "csv") && http_ascii_equals_ignore_case(name, "header")) {
-        return valid_http_csv_header(value);
-    }
-    // RFC 6350 §§3.1, 10.1: a vCard charset cannot override UTF-8.
-    return !http_ascii_equals_ignore_case(parts.subtype_, "vcard") || !http_ascii_equals_ignore_case(name, "charset") || parameter_is(value, "utf-8");
+    return !http_ascii_equals_ignore_case(parts.subtype_, "csv") || !http_ascii_equals_ignore_case(name, "header") || valid_http_csv_header(value);
 }
 
 struct media_offer;
