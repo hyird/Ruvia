@@ -63,9 +63,9 @@ struct mime_parameter final {
     bool encoded_;
 };
 
-// RFC 2231 §§3, 7 (errata 477, 7326): opaque parts only need the wire
-// syntax. All other sections must fit a sequence within the field limit.
-[[nodiscard]] std::optional<mime_parameter> consume_mime_parameter(std::string_view key, std::string_view& input, bool opaque) noexcept {
+// RFC 2231 §§3, 7 (errata 477, 7326): every section must fit a
+// contiguous sequence within the field limit, even for opaque parts.
+[[nodiscard]] std::optional<mime_parameter> consume_mime_parameter(std::string_view key, std::string_view& input) noexcept {
     const auto attribute = key.substr(0, key.find_first_of("*'%"));
     auto suffix = key.substr(attribute.size());
     if (attribute.empty() || (!suffix.empty() && !suffix.starts_with('*'))) {
@@ -81,15 +81,9 @@ struct mime_parameter final {
         if (suffix.empty() || (suffix.size() > 1 && suffix.starts_with('0'))) {
             return std::nullopt;
         }
-        if (opaque) {
-            if (suffix.find_first_not_of("0123456789") != std::string_view::npos) {
-                return std::nullopt;
-            }
-        } else {
-            index = parse_integer<std::size_t>(suffix);
-            if (!index || *index >= max_mime_parameters) {
-                return std::nullopt;
-            }
+        index = parse_integer<std::size_t>(suffix);
+        if (!index || *index >= max_mime_parameters) {
+            return std::nullopt;
         }
     }
     if (!encoded && input.starts_with('"')) {
@@ -151,7 +145,6 @@ enum class mime_context { ordinary,
 
 template <typename visitor_type>
 [[nodiscard]] bool http_visit_mime_parameters(std::string_view input, visitor_type&& visit, mime_context context = mime_context::ordinary) noexcept {
-    constexpr bool opaque = std::is_same_v<visitor_type, std::nullptr_t>;
     http_mime_parameter_names parameter_names;
     while (http_consume_mime_spacing(input)) {
         if (input.empty()) {
@@ -164,21 +157,24 @@ template <typename visitor_type>
         if (name.empty() || !http_consume_mime_spacing(input) || !http_consume_mime_separator(input, '=')) {
             return false;
         }
-        const auto parameter = consume_mime_parameter(name, input, opaque);
+        const auto parameter = consume_mime_parameter(name, input);
         if (!parameter) {
             return false;
         }
         // RFC 7578 §§4.2, 5.1.3: an ignored standalone filename* does
         // not participate in the filename sequence.
-        if (opaque || (context == mime_context::disposition && http_ascii_equals_ignore_case(name, "filename*"))) {
-            if (!parameter_names.record(name, {}, context == mime_context::calendar && repeatable_calendar_parameter(name))) {
+        if (context == mime_context::disposition && http_ascii_equals_ignore_case(name, "filename*")) {
+            if (!parameter_names.record(name)) {
                 return false;
             }
             continue;
         }
-        if constexpr (!opaque) {
-            const auto attribute = parameter->attribute_;
-            if (!parameter_names.record(attribute, parameter->index_, context == mime_context::calendar && repeatable_calendar_parameter(attribute)) || !visit(*parameter)) {
+        const auto attribute = parameter->attribute_;
+        if (!parameter_names.record(attribute, parameter->index_, context == mime_context::calendar && repeatable_calendar_parameter(attribute))) {
+            return false;
+        }
+        if constexpr (!std::is_same_v<visitor_type, std::nullptr_t>) {
+            if (!visit(*parameter)) {
                 return false;
             }
         }

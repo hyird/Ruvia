@@ -408,6 +408,19 @@ TEST(Ruvia, multipart_unknown_transfer_encoding_ignores_nested_boundary_semantic
     expect_both_fail("--outer\r\nContent-Disposition: form-data; name=file\r\nContent-Transfer-Encoding: x-pack\r\nContent-Type: multipart/mixed; boundary=\r\n\r\nbytes\r\n--outer--\r\n", options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
 }
 
+TEST(Ruvia, multipart_opaque_parts_still_require_complete_parameter_sequences) {
+    const auto options = make_options("b");
+    const auto wire = [](std::string_view parameters) {
+        return "--b\r\nContent-Disposition: form-data; name=file\r\nContent-Transfer-Encoding: x-pack\r\nContent-Type: message/partial; " + std::string(parameters) + "\r\n\r\nraw\r\n--b--\r\n";
+    };
+    // Validate numbering, not the numeric meaning of message/partial's number.
+    expect_both_parsers(wire("number*1=bc; NUMBER*0*=utf-8''a"), options, std::array{expected_part{"file", "raw", std::nullopt, "application/octet-stream"}});
+    for (const auto parameters : {"x*1=b", "x*0=a; X*0*=''b", "x=a; x*0=b", "x*64=a"}) {
+        SCOPED_TRACE(parameters);
+        expect_both_fail(wire(parameters), options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
+    }
+}
+
 TEST(Ruvia, multipart_composite_media_types_constrain_transfer_encoding) {
     const auto options = make_options("outer");
     for (const std::string_view headers : {"Content-Transfer-Encoding: base64\r\nContent-Type: MultiPart (files) /\r\n mixed; boundary=inner", "Content-Type: message/rfc822\r\nContent-Transfer-Encoding: quoted-printable", "Content-Type: message/partial; id=x; number=1; total=2\r\nContent-Transfer-Encoding: binary", "Content-Type: message/external-body; access-type=local-file; name=x\r\nContent-Transfer-Encoding: 8bit"}) {
@@ -436,7 +449,10 @@ TEST(Ruvia, multipart_message_transfer_encoding_depends_on_subtype) {
     };
     check("Message (request) / HTTP; version=1.1", "7bit", "base64");
     check("message/http; version*1=1; version*0=1.; msgtype*=us-ascii''re%71uest", "binary", "base64");
-    for (const auto type : {"message/http; version*=us-ascii''1%2E10", "application/http; msgtype*0=re; msgtype*2=quest", "application/http; msgtype=reply"}) {
+    for (const auto encoding : {"binary", "x-custom"}) {
+        expect_both_fail(wire("application/http; msgtype*0=re; msgtype*2=quest", encoding), options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
+    }
+    for (const auto type : {"message/http; version*=us-ascii''1%2E10", "application/http; msgtype=reply"}) {
         SCOPED_TRACE(type);
         expect_both_fail(wire(type, "binary"), options, http_status::bad_request, {}, "multipart_invalid_part_headers", true);
         expect_both_parsers(wire(type, "x-custom"), options, std::array{expected_part{"message", "data", std::nullopt, "application/octet-stream"}});
