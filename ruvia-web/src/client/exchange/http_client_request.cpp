@@ -645,12 +645,13 @@ namespace {
     return stored;
 }
 
-[[nodiscard]] task<bool> evaluate_async_redirect_policy(http_client_async_redirect_observer& observer, const http_client_redirect_hop& hop_event, const http_client_response& response, std::size_t redirects, const operation_deadline& total, const worker_ref& worker, stop_token request_stop, stop_token host_stop) {
+[[nodiscard]] task<bool> evaluate_async_redirect_policy(http_client_async_redirect_observer& observer, const http_client_redirect_hop& hop_event, const http_client_response& response, std::size_t redirects, const operation_deadline& total, const detail::http_client_pool& pool, stop_token request_stop, stop_token host_stop) {
     stop_source deadline_stop;
-    stop_group cancellation{request_stop, host_stop, deadline_stop.token()};
+    // The hop's transport may already have retired when its alias is removed.
+    stop_group cancellation{request_stop, host_stop, pool.pool_stop_token(), deadline_stop.token()};
     worker_timer_registration timer;
     if (const auto deadline_value = total.deadline()) {
-        if (!timer.schedule(worker, *deadline_value, [&deadline_stop](worker_timer_status) noexcept {
+        if (!timer.schedule(pool.worker(), *deadline_value, [&deadline_stop](worker_timer_status) noexcept {
             deadline_stop.request_stop();
         })) {
             deadline_stop.request_stop();
@@ -788,7 +789,7 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_reques
                     request.client_.registration_.require_active();
                 }
                 if (request.async_redirect_observer_) {
-                    if (!co_await evaluate_async_redirect_policy(request.async_redirect_observer_, hop_event, response, redirects, total, request.client_.pool_->worker(), request.client_.options_.stop_token_, request.client_.host_stop_token_)) {
+                    if (!co_await evaluate_async_redirect_policy(request.async_redirect_observer_, hop_event, response, redirects, total, *request.client_.pool_, request.client_.options_.stop_token_, request.client_.host_stop_token_)) {
                         co_return response;
                     }
                     request.client_.registration_.require_active();

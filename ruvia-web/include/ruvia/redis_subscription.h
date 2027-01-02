@@ -223,6 +223,8 @@ private:
     // The user/request cancellation link the connection observes; declared
     // first so it outlives the connection's registration on its token.
     linked_operation_options cancellation_;
+    // Event views survive scope expiry, which retires the connection.
+    redis_value current_reply_;
     std::unique_ptr<detail::redis_subscription_connection> connection_;
     // Declared after the connection so it unlinks before the connection closes.
     ::ruvia::capability_registration<&redis_subscription::expire_capability> registration_;

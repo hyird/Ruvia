@@ -33,7 +33,6 @@ redis_subscription_connection::redis_subscription_connection(redis_subscription_
     owner_(owner),
     options_(std::move(options)),
     connection_(owner.io_context_, owner.tls_context_, owner.worker_, owner.config_, owner.wire_counters_),
-    current_reply_(redis_types_access::null_value()),
     ping_written_(owner.worker_),
     scope_(owner.worker_) {
     if (!owner_.worker_.is_current()) {
@@ -143,16 +142,16 @@ task<void> redis_subscription_connection::send(redis_owned_command command, bool
     }
 }
 
-bool redis_subscription_connection::accept_reply(redis_value&& reply) {
+bool redis_subscription_connection::accept_reply(redis_value& current_reply, redis_value&& reply) {
     if (pending_pings_ != 0 && is_redis_subscription_pong(reply)) {
         --pending_pings_;
         return false;
     }
-    current_reply_ = std::move(reply);
+    current_reply = std::move(reply);
     return true;
 }
 
-task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(operation_options operation) {
+task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(redis_value& current_reply, operation_options operation) {
     redis_subscription_set::active_operation active(owner_);
     auto lease = acquire_lane(read_active_, "redis subscription read is already in progress");
     if (closed_) {
@@ -178,7 +177,7 @@ task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(oper
     const operation_deadline timeout_value(override_operation_options(options_, {.timeout_ = operation.timeout_}).timeout_);
     // Release the previous event's storage before checking the deadline or
     // attempting to receive another reply.
-    current_reply_ = redis_types_access::null_value();
+    current_reply = redis_types_access::null_value();
     bool buffered_reply = false;
     try {
         for (;;) {
@@ -189,7 +188,7 @@ task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(oper
             if (!buffered) {
                 break;
             }
-            if (accept_reply(std::move(*buffered))) {
+            if (accept_reply(current_reply, std::move(*buffered))) {
                 buffered_reply = true;
                 break;
             }
@@ -204,7 +203,7 @@ task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(oper
         begin_idle_probe(ping_writes, timeout_value);
         try {
             for (;;) {
-                if (accept_reply(co_await connection_.read_reply(timeout_value, &last_input_))) {
+                if (accept_reply(current_reply, co_await connection_.read_reply(timeout_value, &last_input_))) {
                     break;
                 }
             }
@@ -253,11 +252,11 @@ task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(oper
     }
     // A rejected command (for example a denied channel) leaves the stream in
     // step: nothing was subscribed, and later pushes still parse.
-    if (current_reply_.is_error()) {
-        throw redis_server_error(current_reply_.error());
+    if (current_reply.is_error()) {
+        throw redis_server_error(current_reply.error());
     }
     try {
-        co_return decode_redis_pubsub_event(current_reply_);
+        co_return decode_redis_pubsub_event(current_reply);
     } catch (...) {
         fail();
         throw;
@@ -439,6 +438,17 @@ void redis_subscription_set::unlink(redis_subscription_connection& connection) n
 }  // namespace ruvia::detail
 
 namespace ruvia {
+namespace {
+
+// Each frame can belong to only one scope. The inner scope retires cold
+// operations on handle destruction; the outer scope keeps host teardown
+// from expiring the handle while its connection is still doing I/O.
+template <typename result_type>
+task<result_type> join_subscription_operation(task<result_type> operation) {
+    co_return co_await std::move(operation);
+}
+
+}  // namespace
 
 redis_subscription::redis_subscription(detail::redis_subscription_set& subscriptions, ::ruvia::capability_scope& scope, const operation_options& options, const stop_token& request_stop) :
     cancellation_(options, request_stop),
@@ -465,7 +475,8 @@ task<void> redis_subscription::send(std::string_view command, std::span<const st
     if (subscribes && names.empty()) {
         throw std::invalid_argument("redis subscription requires at least one channel or pattern");
     }
-    return connection_->scope().attach(connection_->send(detail::make_owned_redis_command(command, names), subscribes));
+    auto command_task = connection_->scope().attach(connection_->send(detail::make_owned_redis_command(command, names), subscribes));
+    return registration_.attach(join_subscription_operation(std::move(command_task)));
 }
 
 task<void> redis_subscription::subscribe(std::span<const std::string_view> channels) & {
@@ -489,7 +500,8 @@ task<std::optional<redis_pubsub_event>> redis_subscription::read(operation_optio
     if (!connection_) {
         throw std::logic_error("redis subscription has expired");
     }
-    return connection_->scope().attach(connection_->read(std::move(operation)));
+    auto read_task = connection_->scope().attach(connection_->read(current_reply_, std::move(operation)));
+    return registration_.attach(join_subscription_operation(std::move(read_task)));
 }
 
 void redis_subscription::abort() noexcept {

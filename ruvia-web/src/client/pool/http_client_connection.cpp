@@ -156,8 +156,12 @@ void http_client_connection::retire_addresses() noexcept {
         return;
     }
 #endif
-    if (users_ == 0 || (http1_response_ != nullptr && http1_response_->tunnel())) {
+    if (users_ == 0) {
         close();
+    } else if (connected_ && http1_response_ != nullptr && http1_response_->tunnel()) {
+        // After peer FIN only the output queue may still be waiting. Record
+        // retirement before waking it so the exchange cannot report success.
+        shutdown();
     }
 }
 

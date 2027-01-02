@@ -32,8 +32,10 @@
 #include "redis_test_harness.h"
 #include "ruvia/redis_client.h"
 #include "ruvia/redis_executor.h"
+#include "ruvia/redis_installer.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task_group.h"
+#include "ruvia/worker_capability.h"
 #include "ruvia/worker_pool.h"
 #include "worker_task_fixture.h"
 
@@ -365,6 +367,37 @@ TEST(Ruvia, redis_subscription_terminal_faults_and_read_options) {
             co_await stopper.join();
             EXPECT_FALSE((co_await sub.read()).has_value());
         }
+    });
+}
+
+TEST(Ruvia, redis_subscription_host_shutdown_joins_pending_read_and_preserves_event_views) {
+    pubsub_peer peer;
+    ruvia::worker_capability_catalog catalog;
+    catalog.install(ruvia::use_redis(peer.config()));
+    ruvia::test::run_on_loop([&catalog](const ruvia::worker_ref& worker) -> ruvia::task<void> {
+        ruvia::worker_capability_runtime runtime(worker, catalog.compile());
+        co_await runtime.start();
+        auto sub = ruvia::redis(runtime).subscription();
+        co_await sub.subscribe("silent");
+        co_await expect_conf(sub, ruvia::redis_pubsub_confirmation_kind::subscribed, "silent", 1);
+
+        auto retained = ruvia::redis(runtime).subscription();
+        constexpr std::string_view channel = "retained-confirmation-across-shutdown";
+        co_await retained.subscribe(channel);
+        const auto event = co_await retained.read();
+
+        ruvia::task_group readers(worker);
+        bool ended = false;
+        readers.spawn([](ruvia::redis_subscription& subscription, bool& eof) -> ruvia::task<void> {
+            eof = !(co_await subscription.read()).has_value();
+        }(sub, ended));
+        runtime.close_now();
+        co_await runtime.stop();
+        co_await readers.join();
+        EXPECT_TRUE(ended);
+        EXPECT_THROW((void)sub.read(), std::logic_error);
+        const auto* confirmation = event ? event->confirmation() : nullptr;
+        EXPECT_TRUE(confirmation != nullptr && confirmation->name() == channel);
     });
 }
 

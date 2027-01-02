@@ -74,7 +74,8 @@ struct observed_configuration final {
 
 enum class cancellation_case : std::uint8_t { timeout,
     caller_stop,
-    owner_close };
+    owner_close,
+    origin_removed };
 
 asio::awaitable<std::string> read_to_eof(asio::ip::tcp::socket& socket, std::string initial = {}) {
     std::array<char, 4096> buf{};
@@ -181,6 +182,8 @@ void exercise_redirect_policy_cancellation(cancellation_case mode) {
             stop.request_stop();
         } else if (entered && mode == cancellation_case::owner_close) {
             client.request_stop();
+        } else if (entered && mode == cancellation_case::origin_removed) {
+            EXPECT_TRUE(client.remove("default"));
         }
         co_await requests.join();
         EXPECT_TRUE(entered && exited);
@@ -431,6 +434,11 @@ TEST(Ruvia, http_client_redirect_policy_can_register_an_origin_and_remains_fail_
             }
         }(io, loop, worker);
     });
+}
+
+TEST(Ruvia, http_client_removing_origin_cancels_pending_redirect_policy) {
+    using namespace ruvia::test::dynamic_origin_tests;
+    exercise_redirect_policy_cancellation(cancellation_case::origin_removed);
 }
 
 TEST(Ruvia, http_client_tls_upsert_preparation_and_cancellation) {
@@ -1205,6 +1213,50 @@ TEST(Ruvia, host_lookup_blocking_pool_requirement_and_early_retirement) {
         const auto expected = kind == stop_kind::timeout ? std::make_error_code(std::errc::timed_out) : (kind == stop_kind::cancellation ? std::make_error_code(std::errc::operation_canceled) : ruvia::make_error_code(ruvia::http_client_errc::closing));
         EXPECT_EQ(code, expected);
     }
+}
+
+TEST(Ruvia, http1_client_dns_retirement_aborts_half_closed_tunnel_and_releases_slot) {
+    using namespace ruvia::test::dynamic_origin_tests;
+    run_scripted(
+        [](scripted_origin& origin) -> asio::awaitable<void> {
+        auto sock = co_await origin.acceptor().async_accept(asio::use_awaitable);
+        auto watched = origin.watch_scoped(sock.lowest_layer());
+        (void)co_await read_http_head(sock);
+        co_await write_bytes(sock, "HTTP/1.1 200 Connection Established\r\n\r\n");
+        sock.shutdown(asio::ip::tcp::socket::shutdown_send);
+        EXPECT_TRUE((co_await read_to_eof(sock)).empty());
+        auto next = co_await origin.acceptor().async_accept(asio::use_awaitable);
+        auto next_watch = origin.watch_scoped(next.lowest_layer());
+        (void)co_await read_http_head(next);
+        co_await write_bytes(next, http_ok("next", true));
+    },
+        [](ruvia::http_client_config& cfg) {
+        cfg.versions_.http2_ = false;
+        cfg.connection_limits_.max_open_ = 1;
+        cfg.request_timeout_ = 2s;
+    },
+        [](ruvia::http_client& client) -> ruvia::task<void> {
+        auto executor = client.executor();
+        auto result = unwrap_client(co_await executor.connect("target.test:443").open());
+        if (!result.tunnel()) {
+            ADD_FAILURE() << "CONNECT did not establish a tunnel";
+            co_return;
+        }
+        auto& stream = result.tunnel()->stream();
+        EXPECT_FALSE(unwrap_client(co_await stream.read()));
+        EXPECT_TRUE(stream.connected());
+        auto pending = stream.write("not sent");
+        const auto original = executor.dns_snapshot();
+        executor.update_dns({ruvia::ip_endpoint(ruvia::ip_address("127.0.0.2"), executor.port())});
+        EXPECT_TRUE(stream.aborted());
+        const auto closing = ruvia::make_error_code(ruvia::http_client_errc::closing);
+        EXPECT_EQ(co_await system_error_code(std::move(pending)), closing);
+        executor.update_dns(original);
+        auto next = unwrap_client(co_await executor.get("/next").send());
+        EXPECT_EQ(response_text(unwrap_client(co_await next.bytes())), "next");
+        EXPECT_EQ(executor.stats().failed_requests_, 1U);
+        EXPECT_EQ(co_await system_error_code(stream.finish()), closing);
+    });
 }
 
 TEST(Ruvia, http1_client_tunnel_half_close_and_rejected_keep_alive_connect_retirement) {

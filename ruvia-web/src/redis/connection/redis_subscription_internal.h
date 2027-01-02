@@ -50,10 +50,10 @@ public:
     // for a PING write of the idle probe that holds the transport's write lane.
     task<void> send(redis_owned_command command, bool subscribes);
     // Reads the next pushed reply, consuming PING replies. Views of the
-    // returned event borrow current_reply_ until the next read() releases it.
+    // returned event borrow the handle's reply until the next read releases it.
     // `operation` tightens the read deadline; its stop request closes the
     // connection and fails this read with cancelled.
-    task<std::optional<redis_pubsub_event>> read(operation_options operation);
+    task<std::optional<redis_pubsub_event>> read(redis_value& current_reply, operation_options operation);
     void abort(client_abort_reason reason) noexcept;
 
     [[nodiscard]] const worker_ref& worker() const noexcept;
@@ -71,7 +71,7 @@ private:
 
     void throw_if_closed() const;
     void fail() noexcept;
-    [[nodiscard]] bool accept_reply(redis_value&& reply);
+    [[nodiscard]] bool accept_reply(redis_value& current_reply, redis_value&& reply);
     // Idle probe of one read(); `ping_writes` is that read's scope and
     // `read_timeout` its overall deadline, both borrowed until
     // end_idle_probe().
@@ -88,7 +88,6 @@ private:
     redis_subscription_set& owner_;
     operation_options options_;
     redis_connection connection_;
-    redis_value current_reply_;
     redis_subscription_connection* previous_{nullptr};
     redis_subscription_connection* next_{nullptr};
     bool read_active_{false};

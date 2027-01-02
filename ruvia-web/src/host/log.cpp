@@ -63,12 +63,11 @@ struct logger::shared_state final {
 };
 
 logger::logger(logger_options options) :
-    state_(std::make_shared<shared_state>(options.min_level_, std::move(options.sink_))),
-    category_(std::move(options.category_)) {}
+    logger(std::make_shared<shared_state>(options.min_level_, std::move(options.sink_)), std::move(options.category_)) {}
 
-logger::logger(std::shared_ptr<shared_state> state, std::string category) noexcept :
+logger::logger(std::shared_ptr<shared_state> state, std::string category) :
     state_(std::move(state)),
-    category_(std::move(category)) {}
+    category_(category.empty() ? nullptr : std::make_shared<const std::string>(std::move(category))) {}
 
 logger logger::with_category(std::string category) const {
     return logger(state_, std::move(category));
@@ -95,12 +94,14 @@ void logger::log(log_level level, std::string_view message, argument_list<log_fi
     const log_record record{
         .level_ = level,
         .timestamp_ = std::chrono::system_clock::now(),
-        .category_ = category_,
+        .category_ = category(),
         .message_ = message,
         .fields_ = fields.span(),
     };
     if (state_->sink_) {
-        state_->sink_(record);
+        // A reentrant sink may replace the last handle while reading the record.
+        const auto pinned = *this;
+        pinned.state_->sink_(record);
     } else {
         default_stderr_sink(record);
     }

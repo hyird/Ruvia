@@ -77,7 +77,7 @@ public:
     [[nodiscard]] log_level level() const noexcept;
     [[nodiscard]] bool enabled(log_level level) const noexcept;
     [[nodiscard]] std::string_view category() const& noexcept RUVIA_LIFETIMEBOUND {
-        return category_;
+        return category_ ? std::string_view(*category_) : std::string_view{};
     }
     std::string_view category() const&& = delete;
 
@@ -100,10 +100,10 @@ public:
 
 private:
     struct shared_state;
-    logger(std::shared_ptr<shared_state> state, std::string category) noexcept;
+    logger(std::shared_ptr<shared_state> state, std::string category);
 
     std::shared_ptr<shared_state> state_;
-    std::string category_;
+    std::shared_ptr<const std::string> category_;
 };
 
 }  // namespace ruvia

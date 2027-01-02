@@ -433,6 +433,21 @@ TEST(Ruvia, LoggerLevelFilterCategoryAndSink) {
     EXPECT_EQ(captured[1], "DEBUG:http:visible");
 }
 
+TEST(Ruvia, LoggerSinkCanReplaceItsLastHandleDuringDelivery) {
+    std::optional<ruvia::logger> active;
+    std::weak_ptr<int> lifetime;
+    auto owner = std::make_shared<int>(1);
+    lifetime = owner;
+    active.emplace(ruvia::logger_options{.category_ = "original", .sink_ = [&active, &lifetime, keep = std::move(owner)](const ruvia::log_record& record) {
+        active.emplace();
+        ASSERT_FALSE(lifetime.expired());
+        EXPECT_EQ(record.category_, "original");
+        EXPECT_EQ(*keep, 1);
+    }});
+    active->info("replace");
+    EXPECT_TRUE(lifetime.expired());
+}
+
 TEST(Ruvia, LoggerNestedCategoriesAndSinkErrors) {
     std::optional<ruvia::logger> child;
     std::vector<std::string> seen;

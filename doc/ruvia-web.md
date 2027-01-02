@@ -346,7 +346,7 @@ ruvia::task<void> run_on_worker(ruvia::worker_ref worker, std::size_t& result) {
 `logger` 是可复制的线程安全句柄。`logger_options` 指定 `min_level_`（默认 `info`）、`category_` 和 `sink_`。副本和 `with_category()` 创建的子记录器共享输出回调与级别过滤器。
 
 - `set_level()` 修改过滤级别，`level()` 与 `enabled(level)` 查询当前设置。`log(level, message, fields)` 和 `trace`、`debug`、`info`、`warn`、`error` 接受 `log_field` 键值对；`off` 禁用输出。
-- 未设置 `sink_` 时向标准错误写入带 UTC 时间的整行记录。自定义 `log_sink` 同步调用，可重入；多个线程可同时进入，须自行同步可变数据。`log_record` 的分类、消息和字段视图仅在回调期间有效。分配和回调异常传回调用方。
+- 未设置 `sink_` 时向标准错误写入带 UTC 时间的整行记录。自定义 `log_sink` 同步调用，可重入；多个线程可同时进入，须自行同步可变数据。即使回调内替换最后一个记录器句柄，当前回调及其分类仍存活至返回。消息和字段由调用方保证在回调期间有效。分配和回调异常传回调用方。
 
 <a id="web-server"></a>
 
@@ -4372,7 +4372,7 @@ while (auto event = co_await sub.read()) {
 - **独占连接**：每个 `redis_subscription` 拥有一条专用连接，首次在控制命令启动时打开。关闭后不重连；Redis Pub/Sub 至多一次投递，关闭期间的消息不会回放。
 - **写读分离**：订阅命令只写出；确认按线上顺序与消息交错经 `read()` 返回；同一时刻最多一个命令与一个读取在途（第二个抛 `std::logic_error`），未启动的操作可并存。
 - **先订阅后读取**：未完成任何 `subscribe` / `psubscribe` 就 `read()` 抛 `std::logic_error`。
-- **借用边界**：事件中的频道、模式、名称与正文借用当前回复，下一次 `read()` 开始或订阅销毁后失效；需保留时复制。
+- **借用边界**：事件中的频道、模式、名称与正文借用订阅句柄持有的当前回复，下一次 `read()` 开始或订阅销毁后失效；宿主停机本身不使已交付的视图失效。需长期保留时复制。
 - **空闲探活**：`redis_config::subscription_ping_interval_` 在 `read()` 等待期间计时（起点为本次 `read()` 开始，收到任何字节都重置）；一个间隔无输入且没有在途用户命令时发送 `PING`，有在途命令则以其回复作存活证明；再满一个间隔仍无输入则关闭订阅，等待中的 `read()` 抛 `redis_error(timeout)`。`PING` 回复在内部消费，从不作为事件返回；启用 ACL 时订阅用户须允许 `PING`，否则其错误回复以 `redis_error(command_failed)` 出现在 `read()`，此时应关闭探活。
 - **整次截止期**：探活与 `operation_options::timeout_` 相互独立；需要整次读取截止期时仍设置超时。
 - **Worker 亲和与独立作用域**：`redis_subscription` 内置自身专属的 `capability_scope`（与父级句柄作用域联动）。须在所属 worker 上使用与销毁，并早于父级句柄作用域结束；带在途操作销毁会调用 `std::terminate()` 终止进程，而未启动的残留冷任务在订阅销毁后再 `co_await` 确定性抛 `std::logic_error`。
