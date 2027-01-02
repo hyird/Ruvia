@@ -193,9 +193,13 @@ private:
                 std::error_code ignored;
                 co_await gate_.async_wait(asio::redirect_error(asio::use_awaitable, ignored));
             }
-            if (target == "/drain-redirect") {
+            if (target == "/drain-redirect" || target == "/drain-no-location") {
                 // read_http_head already consumed the CRLF before an empty upload's last chunk.
                 input.erase(0, co_await asio::async_read_until(stream, asio::dynamic_buffer(input), "0\r\n\r\n", asio::use_awaitable));
+                if (target == "/drain-no-location") {
+                    co_await write_bytes(stream, "HTTP/1.1 302 Found\r\nContent-Length: 5\r\n\r\nfinal");
+                    continue;
+                }
             }
             if (target == "/redirect" || target == "/drain-redirect") {
                 co_await write_bytes(stream, "HTTP/1.1 302 Found\r\nLocation: " + redirect_location_ + "\r\nContent-Length: 0\r\n\r\n");
@@ -988,13 +992,19 @@ TEST(Ruvia, http_client_upload_redirect_cannot_start_after_pool_shutdown) {
     routing_peer peer(io, nullptr);
     peer.redirect_location_ = "/landing";
     run_client(att, {&peer}, {.base_url_ = make_url(peer.port()), .connection_limits_ = {.max_open_ = 1}, .request_timeout_ = 5s}, [](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
+        auto final = unwrap_client(co_await client.executor().post("/drain-no-location").upload());
+        check_client(co_await final.body().finish());
         auto up = unwrap_client(co_await client.executor().post("/drain-redirect").upload());
         check_client(co_await up.body().finish());
-        // Reuse of the only connection proves the first hop completed without
+        // Reuse of the only connection proves both first hops completed without
         // starting response(), which would also launch the redirect.
         (void)co_await get(client, "/barrier", {}, true);
         co_await client.shutdown();
         EXPECT_EQ(co_await client_error_code(up.response()), ruvia::make_error_code(ruvia::http_client_errc::closing));
+        auto response = unwrap_client(co_await final.response());
+        EXPECT_EQ(response.status(), ruvia::http_status::found);
+        EXPECT_FALSE(response.header("Location"));
+        EXPECT_EQ(response_text(unwrap_client(co_await response.bytes())), "final");
     });
 }
 
