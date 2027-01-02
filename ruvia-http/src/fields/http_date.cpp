@@ -28,28 +28,23 @@ namespace {
     return duration_cast<seconds>(sys_days{std::chrono::year{year} / January / 1}.time_since_epoch()).count();
 }
 
+struct utc_parts final {
+    std::chrono::sys_days date;
+    std::chrono::hh_mm_ss<std::chrono::seconds> clock;
+};
+
 // Civil conversion is independent of the C runtime's date range and locale;
 // in particular, Windows gmtime_s cannot represent pre-1970 UTC timestamps.
 // Check the range before calendar conversion so huge time_t values cannot
 // overflow it.
-[[nodiscard]] std::optional<std::tm> http_utc_tm(std::time_t time, std::chrono::seconds::rep first, std::chrono::seconds::rep end) noexcept {
+[[nodiscard]] std::optional<utc_parts> split_utc(std::time_t time, std::chrono::seconds::rep first, std::chrono::seconds::rep end) noexcept {
     using namespace std::chrono;
     if (std::cmp_less(time, first) || std::cmp_greater_equal(time, end)) {
         return std::nullopt;
     }
     const sys_seconds instant{seconds{static_cast<seconds::rep>(time)}};
     const auto date = floor<days>(instant);
-    const year_month_day calendar{date};
-    const hh_mm_ss clock{instant - date};
-    std::tm utc{};
-    utc.tm_year = static_cast<int>(calendar.year()) - 1900;
-    utc.tm_mon = static_cast<int>(static_cast<unsigned>(calendar.month())) - 1;
-    utc.tm_mday = static_cast<int>(static_cast<unsigned>(calendar.day()));
-    utc.tm_wday = static_cast<int>(weekday{date}.c_encoding());
-    utc.tm_hour = static_cast<int>(clock.hours().count());
-    utc.tm_min = static_cast<int>(clock.minutes().count());
-    utc.tm_sec = static_cast<int>(clock.seconds().count());
-    return utc;
+    return utc_parts{date, hh_mm_ss{instant - date}};
 }
 
 }  // namespace
@@ -111,16 +106,48 @@ namespace {
     return std::ranges::binary_search(boundaries, utc);
 }
 
-// IMF-fixdate day names (RFC 9110 section 5.6.7), indexed by tm_wday.
+// IMF-fixdate day names, indexed by weekday::c_encoding().
 constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
 
 [[nodiscard]] bool http_date_text_equals(std::string_view left, std::string_view right, bool ignore_case) noexcept {
     return ignore_case ? http_ascii_equals_ignore_case(left, right) : left == right;
 }
 
-[[nodiscard]] std::optional<detail::parsed_http_date> make_parsed_http_date(int year, int month, int day, int hour, int minute, int second, std::string_view day_name, bool ignore_case) noexcept {
-    static constexpr std::array<std::string_view, 7> long_names{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
-    const auto& weekdays = day_name.size() == 3 ? http_weekday_names : long_names;
+[[nodiscard]] bool parse_clock(std::string_view clock, int& hour, int& minute, int& second) noexcept {
+    return clock[2] == ':' && detail::parse_fixed_digits(clock, 0, 2, hour) && detail::parse_fixed_digits(clock, 3, 2, minute) && (clock.size() == 5 || (clock[5] == ':' && detail::parse_fixed_digits(clock, 6, 2, second)));
+}
+
+[[nodiscard]] std::optional<detail::parsed_http_date> parse_date_parts(std::string_view name, std::string_view day_text, std::string_view month_text, std::string_view year_text, std::string_view clock, bool ignore_case, std::optional<std::time_t> rfc850_reference) noexcept {
+    using namespace std::chrono;
+    const auto month = detail::http_month_number(month_text, ignore_case);
+    int day = 0;
+    int year = 0;
+    int hour = 0;
+    int minute = 0;
+    int second = 0;
+    if (!month || !detail::parse_fixed_digits(day_text, 0, day_text.size(), day) || !detail::parse_fixed_digits(year_text, 0, year_text.size(), year) || !parse_clock(clock, hour, minute, second)) {
+        return std::nullopt;
+    }
+    if (year_text.size() == 2) {
+        if (!rfc850_reference) {
+            return std::nullopt;
+        }
+        // The reference need not fit a four-digit year.
+        constexpr auto calendar_end = duration_cast<seconds>((sys_days{(std::chrono::year::max)() / December / 31} + days{1}).time_since_epoch()).count();
+        const auto utc = detail::split_utc(*rfc850_reference, detail::utc_year_start(0), calendar_end);
+        if (!utc) {
+            return std::nullopt;
+        }
+        const year_month_day reference{utc->date};
+        const int upper_year = static_cast<int>(reference.year()) + 50;
+        year += upper_year - upper_year % 100;
+        // The rolling 50-year pivot compares the full timestamp, including :60.
+        const std::array fields{month, day, hour, minute, second};
+        const std::array<int, 5> pivot{int(unsigned(reference.month())), int(unsigned(reference.day())), int(utc->clock.hours().count()), int(utc->clock.minutes().count()), int(utc->clock.seconds().count())};
+        if (year > upper_year || (year == upper_year && fields > pivot)) {
+            year -= 100;
+        }
+    }
     // RFC 9110 §5.6.7 imports the calendar semantics of RFC 5322 §3.3.
     if (year < 1900) {
         return std::nullopt;
@@ -130,22 +157,19 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
         return std::nullopt;
     }
     // Check the wire date, not the following midnight that :60 maps to.
-    using namespace std::chrono;
     const sys_seconds instant{seconds{static_cast<seconds::rep>(*time)}};
     if (second == 60 && !follows_positive_leap_second(instant)) {
         return std::nullopt;
     }
-    if (!day_name.empty()) {
+    if (!name.empty()) {
+        static constexpr std::array<std::string_view, 7> long_names{"Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"};
+        const auto& weekdays = name.size() == 3 ? http_weekday_names : long_names;
         const auto index = weekday{floor<days>(instant - seconds{second})}.c_encoding();
-        if (!http_date_text_equals(day_name, weekdays[index], ignore_case)) {
+        if (!http_date_text_equals(name, weekdays[index], ignore_case)) {
             return std::nullopt;
         }
     }
     return detail::parsed_http_date{.seconds_ = *time, .leap_second_ = second == 60};
-}
-
-[[nodiscard]] bool parse_clock(std::string_view clock, int& hour, int& minute, int& second) noexcept {
-    return clock[2] == ':' && detail::parse_fixed_digits(clock, 0, 2, hour) && detail::parse_fixed_digits(clock, 3, 2, minute) && (clock.size() == 5 || (clock[5] == ':' && detail::parse_fixed_digits(clock, 6, 2, second)));
 }
 
 [[nodiscard]] std::optional<detail::parsed_http_date> parse_asctime_date(std::string_view name, std::string_view rest, bool ignore_case) noexcept {
@@ -155,71 +179,33 @@ constexpr std::array<std::string_view, 7> http_weekday_names{"Sun", "Mon", "Tue"
         detail::skip_http_ows(rest);
         return token;
     };
-    const auto month = detail::http_month_number(next(), ignore_case);
-    const auto day_text = next();
+    const auto month = next();
+    const auto day = next();
     const auto clock = next();
-    int day = 0;
-    int hour = 0;
-    int minute = 0;
-    int second = 0;
-    int year = 0;
-    if (month == 0 || day_text.empty() || day_text.size() > 2 || clock.size() != 8 || rest.size() != 4 || !detail::parse_fixed_digits(day_text, 0, day_text.size(), day) || !parse_clock(clock, hour, minute, second) || !detail::parse_fixed_digits(rest, 0, 4, year)) {
+    if (day.empty() || day.size() > 2 || clock.size() != 8 || rest.size() != 4) {
         return std::nullopt;
     }
-    return make_parsed_http_date(year, month, day, hour, minute, second, name, ignore_case);
+    return parse_date_parts(name, day, month, rest, clock, ignore_case, std::nullopt);
 }
 
-// The year width, not the weekday spelling, determines whether a rolling reference is needed.
 [[nodiscard]] std::optional<detail::parsed_http_date> parse_zoned_date(std::string_view name, std::string_view date, std::string_view clock, bool ignore_case, std::optional<std::time_t> rfc850_reference) noexcept {
     if (date.size() < 8) {
         return std::nullopt;
     }
     const auto day_digits = date[1] == '-' || is_http_ows_char(date[1]) ? 1U : 2U;
-    const bool short_year_form = date.size() == day_digits + 7;
-    const auto year_digits = short_year_form ? 2U : 4U;
+    const auto year_digits = date.size() == day_digits + 7 ? 2U : 4U;
     if (date.size() < day_digits + 5 + year_digits) {
         return std::nullopt;
     }
-    auto month_text = date.substr(day_digits, date.size() - day_digits - year_digits);
-    if (!short_year_form && is_http_ows_char(month_text.front()) && is_http_ows_char(month_text.back())) {
-        month_text = month_text.size() == 5 ? month_text.substr(1, 3) : http_trim_ows(month_text);
-    } else if (clock.size() == 8 && !name.empty() && month_text.front() == '-' && month_text.back() == '-') {
-        month_text = month_text.substr(1, month_text.size() - 2);
+    auto month = date.substr(day_digits, date.size() - day_digits - year_digits);
+    if (year_digits == 4 && is_http_ows_char(month.front()) && is_http_ows_char(month.back())) {
+        month = http_trim_ows(month);
+    } else if (clock.size() == 8 && !name.empty() && month.front() == '-' && month.back() == '-') {
+        month = month.substr(1, month.size() - 2);
     } else {
         return std::nullopt;
     }
-    int day = 0;
-    int wire_year = 0;
-    int hour = 0;
-    int minute = 0;
-    int second = 0;
-    const auto month = detail::http_month_number(month_text, ignore_case);
-    if (month == 0 || !detail::parse_fixed_digits(date, 0, day_digits, day) || !detail::parse_fixed_digits(date, date.size() - year_digits, year_digits, wire_year) || !parse_clock(clock, hour, minute, second)) {
-        return std::nullopt;
-    }
-    if (!short_year_form) {
-        return make_parsed_http_date(wire_year, month, day, hour, minute, second, name, ignore_case);
-    }
-    if (!rfc850_reference) {
-        return std::nullopt;
-    }
-    using namespace std::chrono;
-    // The clock reference is not an IMF-fixdate and need not fit its four-digit year.
-    constexpr auto calendar_end = duration_cast<seconds>((sys_days{(year::max)() / December / 31} + days{1}).time_since_epoch()).count();
-    const auto current_utc = detail::http_utc_tm(*rfc850_reference, detail::utc_year_start(0), calendar_end);
-    if (!current_utc) {
-        return std::nullopt;
-    }
-    const int upper_year = current_utc->tm_year + 1900 + 50;
-    auto year = upper_year - upper_year % 100 + wire_year;
-    // RFC 9110 section 5.6.7 applies the rolling 50-year pivot to the full
-    // timestamp. Equal years alone do not establish that a date is in range.
-    const std::array date_fields{month, day, hour, minute, second};
-    const std::array reference_fields{current_utc->tm_mon + 1, current_utc->tm_mday, current_utc->tm_hour, current_utc->tm_min, current_utc->tm_sec};
-    if (year > upper_year || (year == upper_year && date_fields > reference_fields)) {
-        year -= 100;
-    }
-    return make_parsed_http_date(year, month, day, hour, minute, second, name, ignore_case);
+    return parse_date_parts(name, date.substr(0, day_digits), month, date.substr(date.size() - year_digits), clock, ignore_case, rfc850_reference);
 }
 
 // RFC 9110 §5.6.7 imports RFC 5322's minimum year for HTTP dates.
@@ -237,19 +223,20 @@ void write_clock(std::span<char, 8> output, unsigned hour, unsigned minute, unsi
 // independently of the process locale (RFC 9110 §5.6.7).
 [[nodiscard]] bool write_utc_wire_date(std::span<char, http_imf_fixdate_size> output, detail::parsed_http_date value) noexcept {
     // POSIX folds :60 into the following midnight. Retain the wire day.
-    const auto utc = detail::http_utc_tm(value.seconds_ - value.leap_second_, http_date_first_second, detail::utc_year_start(10000));
+    const auto utc = detail::split_utc(value.seconds_ - value.leap_second_, http_date_first_second, detail::utc_year_start(10000));
     if (!utc) {
         return false;
     }
-    std::memcpy(output.data(), http_weekday_names[static_cast<std::size_t>(utc->tm_wday)].data(), 3);
+    const std::chrono::year_month_day date{utc->date};
+    std::memcpy(output.data(), http_weekday_names[std::chrono::weekday{utc->date}.c_encoding()].data(), 3);
     std::memcpy(output.data() + 3, ", ", 2);
-    detail::write_padded_decimal(output.subspan<5, 2>(), static_cast<unsigned>(utc->tm_mday));
+    detail::write_padded_decimal(output.subspan<5, 2>(), static_cast<unsigned>(date.day()));
     output[7] = ' ';
-    std::memcpy(output.data() + 8, detail::http_month_names[static_cast<std::size_t>(utc->tm_mon)].data(), 3);
+    std::memcpy(output.data() + 8, detail::http_month_names[static_cast<unsigned>(date.month()) - 1].data(), 3);
     output[11] = ' ';
-    detail::write_padded_decimal(output.subspan<12, 4>(), static_cast<unsigned>(utc->tm_year + 1900));
+    detail::write_padded_decimal(output.subspan<12, 4>(), static_cast<unsigned>(static_cast<int>(date.year())));
     output[16] = ' ';
-    write_clock(output.subspan<17, 8>(), static_cast<unsigned>(utc->tm_hour), static_cast<unsigned>(utc->tm_min), value.leap_second_ ? 60U : static_cast<unsigned>(utc->tm_sec));
+    write_clock(output.subspan<17, 8>(), static_cast<unsigned>(utc->clock.hours().count()), static_cast<unsigned>(utc->clock.minutes().count()), value.leap_second_ ? 60U : static_cast<unsigned>(utc->clock.seconds().count()));
     std::memcpy(output.data() + 25, " GMT", 4);
     return true;
 }
