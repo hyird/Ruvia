@@ -224,7 +224,29 @@ worker_timer_queue::worker_timer_queue(asio::io_context& io_context, std::size_t
     timer_(std::in_place, io_context),
     baseline_capacity_(baseline_capacity) {
     heap_.reserve(baseline_capacity_);
-    // Timer slots are address-stable (deque); they grow on demand.
+}
+
+// A slot must not move while its completion is being constructed or retired.
+// Allocate both the block and any larger directory outside the leaf lock:
+// an allocation hook can cancel a peer or even schedule another timer.
+void worker_timer_queue::grow_slots() {
+    auto block = std::make_unique<slot_block>();
+    decltype(blocks_) grown;
+    while (slots_in_use_ == slot_capacity()) {
+        if (blocks_.size() == blocks_.capacity() && grown.capacity() <= blocks_.size()) {
+            grown.reserve(blocks_.size() * 2 + 1);
+            continue;
+        }
+        const std::lock_guard lock(timer_mutex_);
+        if (blocks_.size() == blocks_.capacity()) {
+            for (auto& existing : blocks_) {
+                grown.push_back(std::move(existing));
+            }
+            blocks_.swap(grown);
+        }
+        blocks_.push_back(std::move(block));
+        return;
+    }
 }
 
 bool worker_timer_queue::schedule(worker_dispatcher& dispatcher, worker_timer_registration& registration, std::chrono::steady_clock::time_point deadline_value, move_only_function<void(worker_timer_status) noexcept>&& completion, timer_kind kind) {
@@ -249,19 +271,18 @@ bool worker_timer_queue::schedule(worker_dispatcher& dispatcher, worker_timer_re
         return false;
     }
 
-    auto slot_index = free_slot_;
-    if (slot_index == no_timer_slot) {
-        // With no recycled holes, occupied slots (including reservations)
-        // form a prefix followed by any unused storage retained after a burst.
-        slot_index = slots_in_use_;
-        if (slot_index == slots_.size()) {
-            const std::lock_guard lock(timer_mutex_);
-            slots_.emplace_back();
+    if (slots_in_use_ == slot_capacity()) {
+        grow_slots();
+        if (!guard.registration_ || stopped()) {
+            return false;
         }
-    } else {
-        free_slot_ = slots_[slot_index].next_free_;
     }
-    auto& slot = slots_[slot_index];
+    // Recheck the free list after any reentrant allocation.
+    const auto slot_index = free_slot_ == no_timer_slot ? slots_in_use_ : free_slot_;
+    auto& slot = slot_at(slot_index);
+    if (free_slot_ != no_timer_slot) {
+        free_slot_ = slot.next_free_;
+    }
     slot.kind_ = kind;
     ++slots_in_use_;
     bool committed = false;
@@ -347,7 +368,7 @@ bool worker_timer_queue::schedule(worker_dispatcher& dispatcher, worker_timer_re
 }
 
 bool worker_timer_queue::has_occupied_timer_locked(std::size_t slot, std::uint64_t generation) const noexcept {
-    return generation != 0 && slot < slots_.size() && slots_[slot].generation_ == generation;
+    return generation != 0 && slot < slot_capacity() && slot_at(slot).generation_ == generation;
 }
 
 bool worker_timer_queue::has_occupied_timer_on_worker(std::size_t slot, std::uint64_t generation) const noexcept {
@@ -364,7 +385,7 @@ bool worker_timer_queue::record_remote_cancel(std::size_t slot, std::uint64_t ge
     if (!has_occupied_timer_locked(slot, generation)) {
         return false;
     }
-    auto& request = slots_[slot].remote_cancel_;
+    auto& request = slot_at(slot).remote_cancel_;
     // One wakeup per generation. Quiet owner teardown also withdraws a token
     // notification already in the queue.
     if (request) {
@@ -385,7 +406,7 @@ bool worker_timer_queue::prepare_local_cancel(std::size_t slot, std::uint64_t ge
         release_slot(slot, std::nullopt);
         return false;
     }
-    if (slots_[slot].heap_index_ == no_timer_slot) {
+    if (slot_at(slot).heap_index_ == no_timer_slot) {
         return false;
     }
     erase_heap_entry(slot);
@@ -435,7 +456,7 @@ void worker_timer_queue::release_retained_io(const worker_dispatcher& dispatcher
 
 void worker_timer_queue::place_entry(std::size_t index, const timer_entry& entry) noexcept {
     heap_[index] = entry;
-    slots_[entry.slot_].heap_index_ = index;
+    slot_at(entry.slot_).heap_index_ = index;
 }
 
 void worker_timer_queue::sift_up(std::size_t index, timer_entry entry_value) noexcept {
@@ -469,7 +490,7 @@ void worker_timer_queue::sift_down(std::size_t index, timer_entry entry_value) n
 }
 
 void worker_timer_queue::erase_heap_entry(std::size_t slot_index) noexcept {
-    const auto index = std::exchange(slots_[slot_index].heap_index_, no_timer_slot);
+    const auto index = std::exchange(slot_at(slot_index).heap_index_, no_timer_slot);
     if (index == no_timer_slot) {
         return;
     }
@@ -511,18 +532,26 @@ void worker_timer_queue::release_drained_heap() noexcept {
         }
         heap_.swap(baseline);
     }
-    if (slots_.size() <= baseline_capacity_ || slots_in_use_ != 0) {
+    const auto keep = (baseline_capacity_ + slot_block_size - 1) / slot_block_size;
+    if (blocks_.size() <= keep || slots_in_use_ != 0) {
         return;
     }
-    {
-        const std::lock_guard lock(timer_mutex_);
-        slots_.resize(baseline_capacity_);
-        try {
-            slots_.shrink_to_fit();
-        } catch (...) {
+    decltype(blocks_) baseline;
+    try {
+        baseline.reserve(keep);
+    } catch (const std::bad_alloc&) {
+        // Drop all blocks if even the baseline directory cannot be restored.
+    }
+    if (blocks_.size() <= keep || slots_in_use_ != 0) {
+        return;
+    }
+    const std::lock_guard lock(timer_mutex_);
+    if (baseline.capacity() >= keep) {
+        for (std::size_t i = 0; i < keep; ++i) {
+            baseline.push_back(std::move(blocks_[i]));
         }
     }
-    // The entire retained deque is now unused; no holes need linking.
+    blocks_.swap(baseline);
     free_slot_ = no_timer_slot;
 }
 
@@ -532,8 +561,8 @@ void worker_timer_queue::stop_admission() noexcept {
         return;
     }
     regular_stopping_ = true;
-    for (std::size_t index = 0; index < slots_.size(); ++index) {
-        const auto& slot = slots_[index];
+    for (std::size_t index = 0; index < slot_capacity(); ++index) {
+        const auto& slot = slot_at(index);
         if (slot.generation_ != 0 && slot.kind_ == timer_kind::regular) {
             release_slot(index, worker_timer_status::cancelled);
         }
@@ -554,12 +583,12 @@ void worker_timer_queue::stop(timer_cancel_delivery delivery) noexcept {
     // Invalidate every heap index before moving or invoking a completion:
     // either operation can cancel a different timer on this worker.
     for (const auto& entry : heap_) {
-        slots_[entry.slot_].heap_index_ = no_timer_slot;
+        slot_at(entry.slot_).heap_index_ = no_timer_slot;
     }
     std::vector<timer_entry>().swap(heap_);
     const std::optional<worker_timer_status> outcome = notify ? std::optional{worker_timer_status::cancelled} : std::nullopt;
-    for (std::size_t index = 0; index < slots_.size(); ++index) {
-        if (slots_[index].generation_ != 0) {
+    for (std::size_t index = 0; index < slot_capacity(); ++index) {
+        if (slot_at(index).generation_ != 0) {
             release_slot(index, outcome);
         }
     }
@@ -628,7 +657,7 @@ void worker_timer_queue::fail(std::string_view context_value, std::exception_ptr
 
 void worker_timer_queue::release_slot(std::size_t slot_index, std::optional<worker_timer_status> outcome) noexcept {
     erase_heap_entry(slot_index);
-    auto& slot = slots_[slot_index];
+    auto& slot = slot_at(slot_index);
     std::optional<timer_cancel_delivery> request;
     {
         const std::lock_guard lock(timer_mutex_);

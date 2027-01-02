@@ -1,3 +1,4 @@
+#include <array>
 #include <chrono>
 #include <coroutine>
 #include <cstddef>
@@ -503,6 +504,34 @@ TEST(Ruvia, timer_growth_does_not_publish_a_retired_registration) {
         EXPECT_FALSE(scheduled);
         EXPECT_TRUE(pending.registered());
     }, 1);
+}
+
+TEST(Ruvia, timer_growth_allows_reentrant_peer_cancellation) {
+    using namespace ruvia::test::scoped_spawn_allocation_tests;
+    ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {
+        std::array<ruvia::worker_timer_registration, 128> timers;
+        const auto quiet = [](ruvia::worker_timer_status) noexcept {
+            ADD_FAILURE() << "quietly cancelled timer fired";
+        };
+        ASSERT_TRUE(timers.front().schedule(worker, pending_deadline, quiet));
+        bool cancelled = false;
+        const auto cancel = [&timers, &cancelled] {
+            timers.front().cancel();
+            cancelled = true;
+        };
+        for (std::size_t i = 1; i < timers.size(); ++i) {
+            before_allocation = cancel;
+            const bool scheduled = timers[i].schedule(worker, pending_deadline, quiet);
+            before_allocation = nullptr;
+            ASSERT_TRUE(scheduled);
+            ASSERT_TRUE(timers[i].registered());
+        }
+        EXPECT_TRUE(cancelled);
+        EXPECT_FALSE(timers.front().registered());
+        for (std::size_t i = 1; i < timers.size(); ++i) {
+            EXPECT_TRUE(timers[i].registered());
+        }
+    }, 64);
 }
 
 TEST(Ruvia, timer_heap_reclamation_preserves_reentrant_deadline) {

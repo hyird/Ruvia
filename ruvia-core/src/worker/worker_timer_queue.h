@@ -1,11 +1,12 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -99,6 +100,15 @@ private:
     [[nodiscard]] bool has_occupied_timer_locked(std::size_t slot, std::uint64_t generation) const noexcept;
     [[nodiscard]] bool due_this_round(const timer_entry& entry) const noexcept;
     [[nodiscard]] bool entry_earlier(const timer_entry& left, const timer_entry& right) const noexcept;
+    static constexpr std::size_t slot_block_size = 16;
+    using slot_block = std::array<timer_slot, slot_block_size>;
+    [[nodiscard]] std::size_t slot_capacity() const noexcept {
+        return blocks_.size() * slot_block_size;
+    }
+    [[nodiscard]] timer_slot& slot_at(std::size_t index) const noexcept {
+        return (*blocks_[index / slot_block_size])[index % slot_block_size];
+    }
+    void grow_slots();
     void place_entry(std::size_t index, const timer_entry& entry) noexcept;
     void sift_up(std::size_t index, timer_entry entry_value) noexcept;
     void sift_down(std::size_t index, timer_entry entry_value) noexcept;
@@ -109,13 +119,13 @@ private:
     void fire(worker_dispatcher& dispatcher);
     void fail(std::string_view context_value, std::exception_ptr failure) noexcept;
 
-    // Dedicated leaf mutex for slots_ growth/shrink and shared slot fields
+    // Dedicated leaf mutex for block publication and shared slot fields
     // (generation_, remote_cancel_). Never nested with worker_dispatcher::mutex_.
     mutable std::mutex timer_mutex_;
     std::optional<asio::steady_timer> timer_;
     const std::size_t baseline_capacity_;
     std::vector<timer_entry> heap_;
-    std::deque<timer_slot> slots_;
+    std::vector<std::unique_ptr<slot_block>> blocks_;
     std::size_t free_slot_{no_timer_slot};
     // Includes reservations and callbacks being moved out, until slot reuse is safe.
     std::size_t slots_in_use_{0};
