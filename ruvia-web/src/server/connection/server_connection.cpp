@@ -308,25 +308,6 @@ task<void> worker_connections::serve_connection(stream_type& stream, tcp_socket_
 template task<void> worker_connections::serve_connection<inbound_socket_stream>(inbound_socket_stream&, tcp_socket_type&, server_connection_fields);
 template task<void> worker_connections::serve_connection<server_tls_stream>(server_tls_stream&, tcp_socket_type&, server_connection_fields);
 
-void inbound_append(std::string& target, inbound_buffer_reservation& reservation, std::string_view bytes) {
-    if (bytes.empty()) {
-        return;
-    }
-    if (bytes.size() > target.max_size() - target.size()) {
-        throw std::length_error("inbound buffer length overflow");
-    }
-    const auto needed = target.size() + bytes.size();
-    if (needed > target.capacity()) {
-        const auto heap = inbound_string_heap_bytes(target);
-        const auto doubled = heap > target.max_size() / 2 ? target.max_size() : heap * 2;
-        grow_inbound_string(target, reservation, (std::max)(needed, doubled), [bytes](std::string& replacement) {
-            replacement.append(bytes);
-        });
-    } else {
-        target.append(bytes);
-    }
-}
-
 void inbound_append_bytes(std::vector<std::byte>& target, inbound_buffer_reservation& reservation, byte_view bytes) {
     if (bytes.empty()) {
         return;

@@ -691,6 +691,35 @@ TEST(Ruvia, http_capsule_and_datagram_reads_report_tunnel_timeout_after_peer_fin
     }
 }
 
+TEST(Ruvia, http_capsule_client_charges_partial_payload_before_frame_completion) {
+    std::string wire{"HTTP/1.1 200 Connection Established\r\n\r\n"};
+    std::array<std::byte, 16> header;
+    const auto encoded = ruvia::encode_http_capsule_header(header, 17, 65536);
+    ASSERT_TRUE(encoded);
+    wire.append(ruvia::as_chars(std::span<const std::byte>(header)).data(), *encoded);
+    wire.append(49152, 'x');
+    run_with_head_peer(
+        {wire, http_ok("next", true)},
+        [](ruvia::http_client_config& cfg) {
+        cfg.max_response_bytes_ = 4096;
+        cfg.connection_limits_.max_open_ = 1;
+    },
+        [](ruvia::http_client& client) -> ruvia::task<void> {
+        auto result = unwrap_client(co_await client.executor().connect("target.test:443").open());
+        if (!result.tunnel()) {
+            throw std::runtime_error("CONNECT rejected");
+        }
+        {
+            auto stream = result.tunnel()->stream().capsules();
+            const auto read = co_await stream.read();
+            EXPECT_TRUE(!read && read.error() == ruvia::http_client_errc::result_budget_exceeded);
+        }
+        auto next = unwrap_client(co_await client.executor().get("/next").send());
+        EXPECT_EQ(response_text(unwrap_client(co_await next.bytes())), "next");
+    },
+        {.result_budget_ = {.max_in_flight_bytes_ = 32768}});
+}
+
 TEST(Ruvia, http_capsule_client_retains_payloads_across_reads_and_rejects_truncated_frames) {
     for (const bool truncated : {false, true}) {
         std::string first_payload(128 * 1024 + 17, 'a');

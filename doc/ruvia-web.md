@@ -1921,7 +1921,7 @@ ruvia::task<void> chat_controller::echo(ruvia::upgraded_context&, ruvia::websock
 - **适配器**：`capsules()` 返回 RFC 9297 可靠 Capsule 流；`datagrams()` 交换原始 HTTP Datagram 负载（保留协议自己的 Context ID）；`udp()` 交换 CONNECT-UDP 的 UDP 包（自动加/去 Context ID 0、静默丢弃未知 Context ID）。适配后原始隧道的 `read()` / `read_text()` / `write()` / `finish()` 均抛 `std::logic_error`，半关闭请改用适配器的 `finish()`。`http_capsule_options`、`http_datagram_mode` 见 [`"ruvia/http_capsule.h"`](ruvia-http.md#api-http-capsule-h)。
 - **协商**：协议负责协商；未协商时三者抛 `std::logic_error` 且隧道保持可用。服务端路由声明 `http_tunnel_route_config::datagrams_` 即协商三者；客户端每个已接受隧道都可 `capsules()`，`datagrams()` 与 `udp()` 需要已接受的 CONNECT-UDP 隧道。Capsule Protocol 负载上限同时作用于原生数据报与可靠 DATAGRAM Capsule。
 - **UDP 长度**：`udp()` 收到 Context ID 0 的 UDP 负载超过 65527 字节时中止对应流（RFC 9298 §5）。可靠 DATAGRAM Capsule 读完 ID 即可判定，无须先缓存整个负载；未知 ID 仍静默丢弃。
-- **预算**：服务端隧道的入站队列与保留读缓冲分别计入连接级与 worker 级入站缓冲预算（`server_config::max_inbound_buffer_bytes_per_connection_` / `_per_worker_`），超出时读取抛 `std::bad_alloc`；客户端隧道每次写入受 `http_client_tunnel_config::max_chunk_bytes_` 约束（`std::length_error`），传输失败、中断与已关闭隧道上的操作返回 `std::error_code`（`http_client_errc` 或 `std::errc`）。
+- **预算**：服务端隧道的入站队列与保留读缓冲计入连接级与 worker 级入站缓冲预算（`server_config::max_inbound_buffer_bytes_per_connection_` / `_per_worker_`），超出时读取抛 `std::bad_alloc`。客户端接收 Capsule 时，尚未收齐的负载、扩容时同时存活的新旧缓冲及交付后保留的负载均受 `http_client_result_budget_config::max_in_flight_bytes_` 约束。每次写入受 `http_client_tunnel_config::max_chunk_bytes_` 约束（`std::length_error`），传输失败、中断与已关闭隧道上的操作返回 `std::error_code`（`http_client_errc` 或 `std::errc`）。
 
 以下使用 [实时会话示例](../examples/realtime_tunnels.cpp) 的 `require_io`：失败时保留错误码抛出 `std::system_error`，只有正常 EOF 才结束循环并调用 `finish()`。
 
@@ -2962,10 +2962,10 @@ void validate(const signup& m, ruvia::validator& v) {
 - `to_json`、`append_json`：序列化任意 `model_field_type`（模型、`tagged_variant`、标量、富值类型、`model_array`、`model_boxed_array`、只读 `span`、`model_map`、动态 JSON 令牌及视图）以及下文 `project_as` 返回的投影包装；未赋值必填字段抛 `std::logic_error`，未映射 `RUVIA_ENUM` 或越界年份 `civil_date` / `utc_*` 抛 `std::invalid_argument`
 - `parse_json`：拥有型解析：本地 `options.limits_` 含 `0` 配额同步抛 `std::invalid_argument`；否则返回 `tl::expected<T, model_parse_error>`（未知字段拒绝模式收集对象内**全部**未知字段路径；遇到 JSON 语法错误或耗尽解析预算时返回 `invalid_format` 且不返回中途结构诊断）
 - `from_json`：从 `json_value`、`json_object` 或其视图解析任意满足 `model_input_field<T>` 的拥有型值（标量、容器、`RUVIA_MODEL`、`tagged_variant` 等）。单参重载完整继承令牌的剩余解析预算与 `coerce_scalars_` 等解析选项；双参重载同步校验 `options.limits_`（`0` 配额抛 `std::invalid_argument`）并与剩余预算按**只紧不松（`min` / `||`）**合并
-- `project_fields`：按同名字段将源 `RUVIA_MODEL`（含 SQL/Redis 实体）拷贝或移动投影为目标 `RUVIA_MODEL`。源模型未声明的可选字段使用目标默认值。目标非可空必填字段在源端未声明、未赋值或为 `null` 时，按编译期或运行期契约拒绝。
+- `project_fields`：按同名字段将源 `RUVIA_MODEL`（含 SQL/Redis 实体）拷贝或移动投影为目标 `RUVIA_MODEL`。从只读 `span` 投影到拥有型数组时复制元素，即使源模型为右值也不移走借用的元素。源模型未声明的字段保留目标初始值；未初始化的必填可空字段补为 `null`。目标非可空必填字段在源端未声明、未赋值或为 `null` 时，按编译期或运行期契约拒绝。
 - `project_fields_view`：从左值模型投影。只读 `span` 字段可借用源数组或源 `span` 的元素，底层存储须在使用期间保持有效。目标为固定长度且元素数不符时抛 `std::out_of_range`。
 - `apply_patch`：只应用 `patch` 中 `is_present<"f">() == true` 的同名字段，跳过 `RUVIA_READ_ONLY` 和生成列，不用缺席字段的默认值覆盖 `target`。更新的字段标脏，可用于 ORM 局部 `UPDATE`。即使传入右值，若补丁是目标自身或其子对象，也先按只读方式暂存，转换失败不改变目标。反过来，若移动的补丁拥有目标，则抛 `std::invalid_argument`。
-- `project_as`：返回 `model_projection_view<Target, Source>`（左值或 `span`，零拷贝借用）或 `model_projection<Target, Source>`（右值，拥有源数据，支持单个模型或 `model_array<M>`），两者均满足 `json_serializable`，可直接传入 `ruvia::response::json(ruvia::project_as<user_out>(rows))` 实现按视图模型白名单筛选字段的 JSON 输出（删除 `const Source&&` 重载）
+- `project_as`：左值或 `span` 返回借用的 `model_projection_view<Target, Source>`，非 `const` 右值模型或 `model_array<M>` 返回持有源对象的 `model_projection<Target, Source>`。移动源对象不会延长其内部视图所借数据的寿命。源类型含借用字段时，不能直接把投影作为路由返回值交给框架延迟编码；请用 `project_fields<Out>` 转成拥有型模型，或在数据仍有效时同步调用 `ruvia::response::json(ruvia::project_as<Out>(rows))`。
 - `json_model_codec<T>`（`model_field_type<T>`）：支持序列化；仅 `model_input_field<T>` 支持解析。仅供输出的视图（如 `model_string_view`、只读 `span`、动态 JSON 视图与 `model_projection_view`）以及递归含有它们的模型、容器或 `tagged_variant` 不能作为 `parse_json`、`from_json`、`get<T>` / `get_coerced<T>`、表单解析或请求绑定的目标。
 
 `RUVIA_RAW_JSON` 的 `std::string` 保存一个完整 JSON 值的原文，不含外围空白。字符串值保留引号和转义；非可空字段把 JSON `null` 保存为四个字符，可空字段则进入显式空状态。片段受输入配额和 `reject_duplicate_keys_` 约束。文本、动态 JSON、`mutable_json` 和类型化 JWT 声明按 JSON 值嵌入片段，非法片段抛 `std::invalid_argument`。
@@ -3793,7 +3793,7 @@ auto report = ruvia::db_migrator::run(config, migrations);
 - **标识符**：`FROM` / `JOIN` 别名、写入目标别名、CTE 名、锁目标都是不含 `.` 的单个标识符（表名本身可带 schema 限定）。
 - **原始 SQL**：`db_expr::raw_sql` 片段是可信语法，值必须经 `value()` 参数传入；`parts.size() == args.size() + 1`。PostgreSQL 绑定模式下片段不得包含 `$1` 式位置参数（抛 `std::invalid_argument`）。
 - **PostgreSQL 绑定类型**：绑定值在上下文能定型处（另一操作数、目标列、函数 / 运算符重载、布尔上下文、显式 `cast()`）不带类型；无法定型处（`json_build_object`、`concat`、`array_agg` 等多态参数，两个值的算术运算〔含与 `NULL` 运算〕，一元 `-` / `~`，`IS [NOT] NULL`，只含绑定值的 `GREATEST` 等）按 C++ 类别标注：有符号 `$n::int8`、无符号 `$n::numeric`、`double` `::float8`、`bool` `::bool`、文本 `::text`；整数位运算及 `bit_and`、`bit_or`、`bit_xor` 的裸整数参数缺少定型上下文时使用 `bigint`；仅接受 int4 的内置参数（`left()`、`round(x, n)`、`jsonb -> n`）渲染为 `$n::int4`。`SUM`、`AVG`、`MIN` 和 `MAX` 的数值绑定按 C++ 类别选定重载，SQL 列及显式转换不受影响。
-- **上限**：PostgreSQL 绑定模式每个参数节点只编号一次，单语句超过 65535 个参数时 `compile()` 抛 `std::length_error`；表达式与子查询嵌套上限 256 层，同一运算符的 `AND` / `OR` 链只算一层。
+- **上限**：PostgreSQL 绑定模式每个参数节点只编号一次，单语句超过 65535 个参数时 `compile()` 抛 `std::length_error`。直接执行原始 SQL 也受该上限约束，流水线在发送前逐条预检。表达式与子查询嵌套上限 256 层，同一运算符的 `AND` / `OR` 链只算一层。
 - **NULL 比较**：`expr == nullptr` / `expr != nullptr` 绑定 `NULL` 值；判空请用 `is_null()` / `is_not_null()`。
 - **LIKE 字面量**：`std::string escape_like_pattern(std::string_view input)` 按默认反斜杠规则转义输入中的 `\`、`%`、`_`，不加 SQL 引号或通配符。子串搜索可用 `column.like("%" + escape_like_pattern(keyword) + "%")`，PostgreSQL 不区分大小写匹配可用 `pg_expr::ilike(...)`（[`"ruvia/db_pg_query.h"`](#api-db-pg-h)）。结果仍须作为参数绑定，不拼入 SQL 语句。
 - **编译期方言隔离**：`db_expr` 与 `db_query` 仅暴露 PostgreSQL 与 MariaDB 共同支持的可移植子集；PostgreSQL 专有表达式（`ilike` / `regex` / JSONB / 数组 / 具名参数 / `FILTER` / `WITHIN GROUP` / `AT TIME ZONE`）与专有子句（`DISTINCT ON` / `from_function` / `join_function` / `update_from` / `delete_using`）均定义于 [`"ruvia/db_pg_query.h"`](#api-db-pg-h)（`pg_expr` / `pg_query`）。

@@ -325,7 +325,8 @@ TEST(Ruvia, http_client_dynamic_origins_preserve_cookies_refresh_idle_limit_and_
                 cfg.base_url_ = sel_url;
                 co_await client.upsert(cfg);
                 const auto sel_id = co_await get_origin(client.executor(), "/selected", "selected", false);
-                EXPECT_EQ(client.executor().stats().idle_connections_, 1U);
+                const auto retired = client.executor();
+                EXPECT_EQ(retired.stats().idle_connections_, 1U);
                 cfg.connection_limits_.max_idle_http1_ = 0;
                 co_await client.upsert(cfg);
                 const auto ref_id = co_await get_origin(client.executor(), "/refreshed", "selected", false);
@@ -334,6 +335,7 @@ TEST(Ruvia, http_client_dynamic_origins_preserve_cookies_refresh_idle_limit_and_
                 EXPECT_NE(co_await get_origin(client.executor(), "/no-reuse", "selected", false), ref_id);
                 EXPECT_TRUE(client.remove("default"));
                 EXPECT_EQ(co_await get_origin(client.executor(), "/revisited", "fallback", true), fb_id);
+                EXPECT_EQ(retired.stats().open_connections_, 0U);
             });
             fallback.stop_accepting();
             selected.stop_accepting();

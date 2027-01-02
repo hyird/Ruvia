@@ -45,7 +45,10 @@ public:
         lane_(worker_) {
         if (tunnel.client_ != nullptr) {
             memory_pin_.emplace(http_client_response(tunnel.client_));
-            client_held_capsules_reservation_ = http_client_in_flight_reservation(&memory_pin_->state_->memory_domain());
+            auto* domain = &memory_pin_->state_->memory_domain();
+            client_input_reservation_ = http_client_in_flight_reservation(domain);
+            client_payload_reservation_ = http_client_in_flight_reservation(domain);
+            client_held_capsules_reservation_ = http_client_in_flight_reservation(domain);
         }
     }
     // A client tunnel whose owner was destroyed (which closes its output
@@ -102,15 +105,16 @@ public:
         auto pin = std::move(memory_pin_);
         delete this;
     }
-    [[nodiscard]] std::size_t adopt_capsule_bytes(const std::string& payload_value, inbound_buffer_reservation& source) {
+    [[nodiscard]] std::size_t adopt_capsule_bytes(const std::string& payload_value) {
         const auto bytes = inbound_string_heap_bytes(payload_value);
         const auto next = saturating_add(held_capsule_bytes_, bytes);
         if (memory_pin_) {
+            // Transfer the already charged storage, including any spare capacity.
+            (native_input_ ? client_input_reservation_ : client_payload_reservation_).clear();
             client_held_capsules_reservation_.resize_to(next);
-            source.clear();
         } else {
             // Transfer on the same worker without charging the payload twice.
-            source.clear();
+            (native_input_ ? input_reservation_ : payload_reservation_).clear();
             if (!inbound_) {
                 return 0;
             }
@@ -154,6 +158,7 @@ public:
         input_ = {};
         owned_input_.reset();
         input_reservation_.clear();
+        client_input_reservation_.clear();
         offset_ = 0;
         native_input_ = false;
     }
@@ -165,6 +170,7 @@ public:
         closed_ = true;
         lane_.scope().close();
         inbound_discard(payload_, payload_reservation_);
+        client_payload_reservation_.clear();
         payload_reservation_.release();
         clear_input();
         input_reservation_.release();
@@ -172,12 +178,16 @@ public:
         inbound_ = nullptr;
         tunnel_ = nullptr;
     }
-    [[nodiscard]] tl::expected<bool, std::error_code> poll_capsule(bool fin, http_capsule_retention retention) {
+    [[nodiscard]] tl::expected<bool, std::error_code> poll_capsule(bool fin, http_capsule_retention retention) try {
         const auto collect = [](void* raw, http_capsule_event event) {
             auto& state = *static_cast<http_capsule_stream_state*>(raw);
             state.type_ = event.type_;
             if (!event.payload_.empty()) {
-                inbound_append(state.payload_, state.payload_reservation_, as_chars(event.payload_));
+                if (state.memory_pin_) {
+                    inbound_append(state.payload_, state.client_payload_reservation_, as_chars(event.payload_));
+                } else {
+                    inbound_append(state.payload_, state.payload_reservation_, as_chars(event.payload_));
+                }
             }
         };
         const auto bytes_value = as_bytes(input_.substr(offset_));
@@ -192,6 +202,9 @@ public:
             lane_.mark_receive_ended();
         }
         return result_value.holds<http_capsule_boundary>();
+    } catch (const client_failure_exception& error) {
+        abort();
+        return tl::unexpected(error.code());
     }
     [[nodiscard]] static bool step_interrupted(const operation_steps& steps, std::error_code code) noexcept {
         if (code == std::errc::timed_out) {
@@ -218,7 +231,11 @@ public:
             }
             // The HTTP/3 read completed on this worker without yielding
             // after dequeuing; its capacity is now charged here.
-            input_reservation_.resize_to(inbound_string_heap_bytes((*chunk)->bytes_));
+            const auto bytes = inbound_string_heap_bytes((*chunk)->bytes_);
+            if (!client_input_reservation_.try_resize_to(bytes)) {
+                co_return tl::unexpected(make_error_code(http_client_errc::result_budget_exceeded));
+            }
+            input_reservation_.resize_to(bytes);
             native_input_ = (*chunk)->datagram_;
             owned_input_.emplace(std::move((*chunk)->bytes_));
             input_ = *owned_input_;
@@ -273,6 +290,8 @@ public:
     std::string payload_;
     inbound_buffer_reservation payload_reservation_{};
     inbound_buffer_reservation held_capsules_reservation_{};
+    http_client_in_flight_reservation client_input_reservation_{};
+    http_client_in_flight_reservation client_payload_reservation_{};
     http_client_in_flight_reservation client_held_capsules_reservation_{};
     std::size_t held_capsule_bytes_{0};
     std::uint64_t type_{};
@@ -536,7 +555,7 @@ task<tl::expected<std::optional<http_capsule>, std::error_code>> http_capsule_st
         if (*polled) {
             auto payload_value = std::move(state_value.payload_);
             state_value.payload_ = std::string{};
-            const auto reserved = state_value.adopt_capsule_bytes(payload_value, state_value.payload_reservation_);
+            const auto reserved = state_value.adopt_capsule_bytes(payload_value);
             co_return std::optional<http_capsule>{http_capsule(state_value, state_value.type_, std::move(payload_value), reserved)};
         }
         if (state_value.lane_.receive_ended()) {
@@ -718,6 +737,7 @@ task<tl::expected<std::optional<http_datagram>, std::error_code>> http_datagram_
         if (!*decoded) {
             if (!native) {
                 detail::inbound_clear_retaining_small(state_value.payload_, state_value.payload_reservation_);
+                state_value.client_payload_reservation_.shrink_to(detail::inbound_string_heap_bytes(state_value.payload_));
             }
             continue;
         }
@@ -727,7 +747,7 @@ task<tl::expected<std::optional<http_datagram>, std::error_code>> http_datagram_
             co_return tl::unexpected(std::make_error_code(std::errc::message_size));
         }
         auto result_value = std::move(owned);
-        const auto reserved = state_value.adopt_capsule_bytes(result_value, native ? state_value.input_reservation_ : state_value.payload_reservation_);
+        const auto reserved = state_value.adopt_capsule_bytes(result_value);
         if (native) {
             state_value.clear_input();
         } else {

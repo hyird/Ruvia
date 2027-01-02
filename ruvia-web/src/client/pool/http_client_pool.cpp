@@ -338,6 +338,7 @@ task<void> http_client_pool::join() {
 #ifdef RUVIA_ENABLE_HTTP3
     http3_connections_.clear();
 #endif
+    open_connections_ = 0;
     dns_addresses_ = {};
     if (failure != nullptr) {
         std::rethrow_exception(failure);

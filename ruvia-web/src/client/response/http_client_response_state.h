@@ -269,6 +269,9 @@ public:
         return *this;
     }
 
+    [[nodiscard]] std::size_t bytes() const noexcept {
+        return charge_.bytes();
+    }
     [[nodiscard]] bool try_resize_to(std::size_t target_bytes) noexcept {
         return domain_ == nullptr || charge_.try_resize_to(*domain_, target_bytes);
     }

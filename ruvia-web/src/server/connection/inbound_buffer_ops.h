@@ -24,7 +24,7 @@ namespace ruvia::detail {
 
 template <typename write_type, typename retire_type>
     requires std::is_nothrow_invocable_v<retire_type&, bool>
-inline void grow_inbound_string_retiring(std::string& target, inbound_buffer_reservation& reservation, std::size_t capacity, write_type write, inbound_buffer_reservation* source_reservation, retire_type retire_source) {
+inline void grow_inbound_string_retiring(std::string& target, auto& reservation, std::size_t capacity, write_type write, bool same_account, retire_type retire_source) {
     // Charge the true peak capacity while both the old string and replacement
     // coexist in memory, then shrink to final_capacity once the old buffer and
     // source storage have been freed.
@@ -39,12 +39,11 @@ inline void grow_inbound_string_retiring(std::string& target, inbound_buffer_res
         replacement.append(target);
         write(replacement);
         const auto final_capacity = inbound_string_heap_bytes(replacement);
-        if (final_capacity > reservation.bytes()) {
-            reservation.resize_to(final_capacity);
+        if (final_capacity > capacity) {
+            reservation.resize_to(previous + final_capacity);
         }
         target.swap(replacement);
         std::string{}.swap(replacement);
-        const bool same_account = source_reservation != nullptr && reservation.account() == source_reservation->account();
         retire_source(same_account);
         if (final_capacity < reservation.bytes()) {
             reservation.shrink_to(final_capacity);
@@ -57,7 +56,7 @@ inline void grow_inbound_string_retiring(std::string& target, inbound_buffer_res
 
 template <typename write_type>
 inline void grow_inbound_string(std::string& target, inbound_buffer_reservation& reservation, std::size_t capacity, write_type write) {
-    grow_inbound_string_retiring(target, reservation, capacity, write, nullptr, [](bool) noexcept {});
+    grow_inbound_string_retiring(target, reservation, capacity, write, false, [](bool) noexcept {});
 }
 
 inline void inbound_reserve(std::string& target, inbound_buffer_reservation& reservation, std::size_t capacity) {
@@ -78,7 +77,7 @@ inline void inbound_resize(std::string& target, inbound_buffer_reservation& rese
 
 template <typename retire_type>
     requires std::is_nothrow_invocable_v<retire_type&, bool>
-inline void inbound_append_retiring(std::string& target, inbound_buffer_reservation& reservation, std::string_view bytes, inbound_buffer_reservation& source_reservation, retire_type retire_source) {
+inline void append_accounted_string(std::string& target, auto& reservation, std::string_view bytes, bool same_account, retire_type retire_source) {
     if (bytes.empty()) {
         retire_source(false);
         return;
@@ -92,14 +91,22 @@ inline void inbound_append_retiring(std::string& target, inbound_buffer_reservat
         const auto doubled = heap > target.max_size() / 2 ? target.max_size() : heap * 2;
         grow_inbound_string_retiring(target, reservation, (std::max)(needed, doubled), [bytes](std::string& replacement) {
             replacement.append(bytes);
-        }, &source_reservation, retire_source);
+        }, same_account, retire_source);
     } else {
         target.append(bytes);
         retire_source(false);
     }
 }
 
-void inbound_append(std::string& target, inbound_buffer_reservation& reservation, std::string_view bytes);
+template <typename retire_type>
+    requires std::is_nothrow_invocable_v<retire_type&, bool>
+inline void inbound_append_retiring(std::string& target, inbound_buffer_reservation& reservation, std::string_view bytes, inbound_buffer_reservation& source_reservation, retire_type retire_source) {
+    append_accounted_string(target, reservation, bytes, reservation.account() == source_reservation.account(), retire_source);
+}
+
+inline void inbound_append(std::string& target, auto& reservation, std::string_view bytes) {
+    append_accounted_string(target, reservation, bytes, false, [](bool) noexcept {});
+}
 
 inline void inbound_clear_retaining_small(std::string& target, inbound_buffer_reservation& reservation, std::size_t retained_bytes = http_retained_string_bytes) noexcept {
     http_clear_string_retaining_small(target, retained_bytes);
