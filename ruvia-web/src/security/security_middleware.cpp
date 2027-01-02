@@ -107,20 +107,14 @@ struct csrf_token_binding final {
     // Domain-separated message binds the token version, issue timestamp, and nonce.
     constexpr std::string_view prefix = "ruvia-csrf-v1|a|";
     const std::size_t message_size = prefix.size() + timestamp_text.size() + 1U + nonce_hex.size();
-    std::array<char, 128> stack_message{};
-    std::string heap_message;
-    char* target = stack_message.data();
-    if (message_size > stack_message.size()) {
-        heap_message.resize(message_size);
-        target = heap_message.data();
-    }
-    char* cursor = std::copy_n(prefix.data(), prefix.size(), target);
+    std::array<char, prefix.size() + max_decimal_size + 1 + csrf_nonce_hex_size> message;
+    char* cursor = std::copy_n(prefix.data(), prefix.size(), message.data());
     cursor = std::copy_n(timestamp_text.data(), timestamp_text.size(), cursor);
     *cursor++ = '|';
     std::copy_n(nonce_hex.data(), nonce_hex.size(), cursor);
 
     std::array<std::byte, hmac_digest_size(hmac_digest::sha256)> mac{};
-    if (!compute_hmac(hmac_digest::sha256, key, as_bytes(std::string_view(target, message_size)), mac)) {
+    if (!compute_hmac(hmac_digest::sha256, key, as_bytes(std::string_view(message.data(), message_size)), mac)) {
         throw std::runtime_error("CSRF HMAC computation failed");
     }
     return base64_encode(out, mac, base64_charset::url_safe, base64_padding::forbidden);

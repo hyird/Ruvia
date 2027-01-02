@@ -87,21 +87,21 @@ public:
 
 class auth_controller final {
 public:
-    ruvia::task<ruvia::http_response> token(ruvia::buffered_context& c) {
+    ruvia::http_response token(ruvia::buffered_context& c) {
         auto options = sign_options();
         options.subject_ = c.request().query("sub").value_or("example-user");
-        co_return ruvia::response::text(ruvia::sign_jwt(options));
+        return ruvia::response::text(ruvia::sign_jwt(options));
     }
 
     // The middleware published the verified identity as request state; the
     // handler reads it back by type, with no out-of-band channel.
-    ruvia::task<ruvia::http_response> me(ruvia::buffered_context& c) {
+    ruvia::http_response me(ruvia::buffered_context& c) {
         const auto& user_value = c.state().get<authenticated_user>();
         std::string reply;
         reply.append("authenticated as ");
         reply.append(user_value.subject_);
         reply.push_back('\n');
-        co_return ruvia::response::text(std::move(reply));
+        return ruvia::response::text(std::move(reply));
     }
 };
 

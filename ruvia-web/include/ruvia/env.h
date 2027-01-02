@@ -124,6 +124,10 @@ private:
     static constexpr bool unsupported_typed_env_value = false;
 
     friend struct detail::env_access;
+    friend class const_worker_services;
+
+    // The immutable fallback for hosts without an environment needs no state.
+    explicit env(std::nullopt_t) noexcept;
 
     std::unique_ptr<detail::env_state> state_;
 };

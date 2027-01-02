@@ -141,6 +141,7 @@ RUVIA_MODEL(view_tree,
     RUVIA_REQUIRED_FIELD(endpoints, ruvia::model_map<ruvia::model_array<view_endpoint>>));
 using view_variant = ruvia::tagged_variant<"kind", ruvia::tagged_case<"plain", codec_empty>, ruvia::tagged_case<"tree", view_tree>>;
 
+RUVIA_MODEL(span_form, RUVIA_REQUIRED_FIELD(tags, std::span<const std::string_view>));
 RUVIA_MODEL(span_response,
     RUVIA_REQUIRED_FIELD(items, std::span<const nested_model_item>),
     RUVIA_REQUIRED_FIELD(names, std::span<const std::string>),
@@ -1721,6 +1722,15 @@ TEST(Ruvia, model_array_optional_elements_json_roundtrip_and_mutable_json_unific
     EXPECT_EQ(mj_val.view(), ruvia::to_json(rich));
     EXPECT_EQ(mj.find("branch")->find("kind")->to_json_string(), R"("leaf")");
     EXPECT_EQ(mj.find("payload")->to_json_string(), R"({"raw":[1,true]})");
+}
+
+TEST(Ruvia, form_serializes_borrowed_text_spans_as_repeated_keys) {
+    std::array<std::string_view, 3> tags{"a b", "", "+&"};
+    span_form request;
+    request.set<"tags">(tags);
+    EXPECT_EQ(ruvia::to_form(request), "tags=a+b&tags=&tags=%2B%26");
+    tags.back() = std::string_view("a\0b", 3);
+    EXPECT_THROW((void)ruvia::to_form(request), std::invalid_argument);
 }
 
 TEST(Ruvia, form_serialization_uses_the_web_percent_encode_set_and_utf8) {

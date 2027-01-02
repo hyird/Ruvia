@@ -47,24 +47,24 @@ RUVIA_MODEL(import_record, RUVIA_REQUIRED_FIELD(name, std::string), RUVIA_REQUIR
 
 class model_controller final {
 public:
-    ruvia::task<ruvia::http_response> config(ruvia::buffered_context&) {
+    ruvia::http_response config(ruvia::buffered_context&) {
         model_config value;
         constexpr std::array<std::byte, 4> bytes_value{std::byte{0}, std::byte{1}, std::byte{2}, std::byte{255}};
         value.set<"payload">(ruvia::byte_view(bytes_value));
-        co_return ruvia::response::json(value);
+        return ruvia::response::json(value);
     }
 
-    ruvia::task<ruvia::http_response> patch_profile(ruvia::buffered_context&, const profile_changes& patch) {
-        co_return ruvia::response::json(patch);
+    ruvia::http_response patch_profile(ruvia::buffered_context&, const profile_changes& patch) {
+        return ruvia::response::json(patch);
     }
 
-    ruvia::task<ruvia::http_response> register_user(ruvia::buffered_context&, const register_request& request) {
+    ruvia::http_response register_user(ruvia::buffered_context&, const register_request& request) {
         register_response response;
         response.set<"username">(request.get<"username">());
         response.set<"role_count">(static_cast<std::uint32_t>(request.get<"roles">().size()));
         response.ensure<"tags">().emplace_back("created");
         response.ensure<"tags">().emplace_back("validated");
-        co_return ruvia::response::json(response, {.status_ = ruvia::http_status::created});
+        return ruvia::response::json(response, {.status_ = ruvia::http_status::created});
     }
 
     ruvia::task<ruvia::http_response> feedback(ruvia::buffered_context& c) {
@@ -87,12 +87,12 @@ public:
         co_return ruvia::response::text("no feedback body\n");
     }
 
-    ruvia::task<ruvia::http_response> contact(ruvia::buffered_context&, const contact_form& f) {
+    ruvia::http_response contact(ruvia::buffered_context&, const contact_form& f) {
         const auto* name = f.try_get<"name">();
-        co_return ruvia::response::text(name ? std::string_view(*name) : "anonymous");
+        return ruvia::response::text(name ? std::string_view(*name) : "anonymous");
     }
 
-    ruvia::task<ruvia::http_response> search(ruvia::buffered_context&, const search_query& q) {
+    ruvia::http_response search(ruvia::buffered_context&, const search_query& q) {
         std::string body("search=");
         body.append(q.get<"q">());
         if (const auto* page = q.try_get<"page">()) {
@@ -100,24 +100,24 @@ public:
             ruvia::append_decimal(body, *page);
         }
         body.push_back('\n');
-        co_return ruvia::response::text(std::move(body));
+        return ruvia::response::text(std::move(body));
     }
 
-    ruvia::task<ruvia::http_response> category_tree(ruvia::buffered_context&) {
+    ruvia::http_response category_tree(ruvia::buffered_context&) {
         category root;
         root.set<"name">("root");
         root.ensure<"children">().emplace_back().set<"name">("leaf");
-        co_return ruvia::response::json(root);
+        return ruvia::response::json(root);
     }
 
-    ruvia::task<ruvia::http_response> category_by_id(ruvia::buffered_context&, const category_params& p) {
-        co_return ruvia::response::text(p.get<"id">());
+    ruvia::http_response category_by_id(ruvia::buffered_context&, const category_params& p) {
+        return ruvia::response::text(p.get<"id">());
     }
-    ruvia::task<ruvia::http_response> headers(ruvia::buffered_context&, const request_headers& h) {
-        co_return ruvia::response::text(h.get<"request_id">());
+    ruvia::http_response headers(ruvia::buffered_context&, const request_headers& h) {
+        return ruvia::response::text(h.get<"request_id">());
     }
-    ruvia::task<ruvia::http_response> cookies(ruvia::buffered_context&, const preferences_cookie& p) {
-        co_return ruvia::response::text(p.get<"theme">());
+    ruvia::http_response cookies(ruvia::buffered_context&, const preferences_cookie& p) {
+        return ruvia::response::text(p.get<"theme">());
     }
 };
 

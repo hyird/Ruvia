@@ -246,8 +246,11 @@ void* const_worker_services::worker_state_instance(const void* type_key) const {
 }
 
 const ruvia::env& const_worker_services::env() const noexcept {
-    static const ruvia::env empty;
-    return env_ != nullptr ? *env_ : empty;
+    if (env_) {
+        return *env_;
+    }
+    static const ruvia::env empty(std::nullopt);
+    return empty;
 }
 
 }  // namespace ruvia

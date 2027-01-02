@@ -632,7 +632,7 @@ void append_json_scalar(output_type& output, const value_type& value) {
         } else {
             append_json_string(output, require_enum_name(value));
         }
-    } else if constexpr (is_model_text<t_type> || std::same_as<t_type, std::string> || std::same_as<t_type, std::string_view>) {
+    } else if constexpr (is_model_output_text<t_type>) {
         if constexpr (indexing) {
             output.append_string_value(std::string_view(value));
         } else {
@@ -1385,10 +1385,7 @@ template <typename field_type, bytes_encoding bin_encoding, bool allow_stringifi
                 if constexpr (is_ruvia_decimal<field_type>) {
                     return parse_json_string_as(input, budget, json_text_charge::once, decimal::try_parse);
                 } else if constexpr (is_model_floating<field_type>) {
-                    return parse_json_string_as(input, budget, json_text_charge::once, [](std::string_view text_value) noexcept -> std::optional<field_type> {
-                        const auto parsed = parse_decimal_number<field_type>(text_value);
-                        return parsed && std::isfinite(*parsed) ? parsed : std::nullopt;
-                    });
+                    return parse_json_string_as(input, budget, json_text_charge::once, parse_decimal_number<field_type>);
                 } else {
                     return parse_json_string_as(input, budget, json_text_charge::once, parse_integer<field_type>);
                 }

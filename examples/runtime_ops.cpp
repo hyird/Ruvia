@@ -51,30 +51,30 @@ private:
 
 class runtime_ops_controller final {
 public:
-    ruvia::task<ruvia::http_response> runtime(ruvia::buffered_context&) {
-        co_return ruvia::response::text("runtime configured\n");
+    ruvia::http_response runtime(ruvia::buffered_context&) {
+        return ruvia::response::text("runtime configured\n");
     }
 
-    ruvia::task<ruvia::http_response> health(ruvia::buffered_context&) {
-        co_return ruvia::response::health();
+    ruvia::http_response health(ruvia::buffered_context&) {
+        return ruvia::response::health();
     }
 
-    ruvia::task<ruvia::http_response> ready(ruvia::buffered_context& c) {
+    ruvia::http_response ready(ruvia::buffered_context& c) {
         const bool database_ready = c.request().query("db").value_or("up") != "down";
-        co_return ruvia::response::readiness({
+        return ruvia::response::readiness({
             .state_ = database_ready ? ruvia::readiness_state::ready : ruvia::readiness_state::unavailable,
             .unavailable_reason_ = "database is not ready",
         });
     }
 
-    ruvia::task<ruvia::http_response> stats(ruvia::buffered_context&) {
+    ruvia::http_response stats(ruvia::buffered_context&) {
         const auto s = ruvia::app().stats();
-        co_return ruvia::response::text("connections=" + std::to_string(s.active_connections_) + " refused=" + std::to_string(s.connections_refused_) + " failures=" + std::to_string(s.connection_failures_) + '\n');
+        return ruvia::response::text("connections=" + std::to_string(s.active_connections_) + " refused=" + std::to_string(s.connections_refused_) + " failures=" + std::to_string(s.connection_failures_) + '\n');
     }
 
-    ruvia::task<ruvia::http_response> peer(ruvia::buffered_context& c) {
+    ruvia::http_response peer(ruvia::buffered_context& c) {
         const auto conn = c.transport().connection();
-        co_return ruvia::response::text(std::string("proxy=") + (conn.via_trusted_proxy() ? "trusted" : "none") + " scheme=" + (conn.scheme() == ruvia::http_scheme::https ? "https" : "http") + " local_tls=" + (conn.tls() ? "yes\n" : "no\n"));
+        return ruvia::response::text(std::string("proxy=") + (conn.via_trusted_proxy() ? "trusted" : "none") + " scheme=" + (conn.scheme() == ruvia::http_scheme::https ? "https" : "http") + " local_tls=" + (conn.tls() ? "yes\n" : "no\n"));
     }
 
     ruvia::task<void> fail_after_head(ruvia::stream_context& c) {

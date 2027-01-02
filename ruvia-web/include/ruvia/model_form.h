@@ -39,7 +39,7 @@ template <typename t_type>
 inline constexpr bool is_form_scalar_or_text = is_ruvia_string<t_type> || is_model_scalar<t_type> || is_ruvia_bytes<t_type> || is_ruvia_enum<t_type> || is_ruvia_uuid<t_type> || is_ruvia_decimal<t_type> || is_chrono_timestamp<t_type> || is_civil_date<t_type>;
 
 template <typename t_type>
-inline constexpr bool is_form_output_scalar = is_form_scalar_or_text<t_type> || std::same_as<t_type, model_string_view>;
+inline constexpr bool is_form_output_scalar = is_form_scalar_or_text<t_type> || is_model_output_text<t_type>;
 
 // Both directions represent scalar sequences as repeated keys. Input models
 // already exclude borrowed spans and string views.
@@ -141,11 +141,7 @@ template <typename field_type, bytes_encoding bin_encoding = bytes_encoding::bas
     } else if constexpr (is_model_integer<field_type>) {
         return parse_integer<field_type>(input);
     } else if constexpr (is_model_floating<field_type>) {
-        const auto value = parse_decimal_number<field_type>(input);
-        if (!value || !std::isfinite(*value)) {
-            return std::nullopt;
-        }
-        return value;
+        return parse_decimal_number<field_type>(input);
     } else if constexpr (is_ruvia_enum<field_type>) {
         return try_parse_enum<field_type>(input);
     } else if constexpr (is_ruvia_uuid<field_type>) {
@@ -436,7 +432,7 @@ void append_url_encoded_form_pair(std::string& out, std::string_view key, std::s
 
 template <typename field_type, bytes_encoding bin_encoding>
 void append_form_scalar_pair(std::string& out, std::string_view key, const field_type& value, std::string& value_scratch) {
-    if constexpr (is_model_text<field_type>) {
+    if constexpr (is_model_output_text<field_type>) {
         const std::string_view text(value);
         if (text.find('\0') != std::string_view::npos || !is_valid_utf8(text)) {
             throw std::invalid_argument("form text field must be valid UTF-8 without NUL");

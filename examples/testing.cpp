@@ -34,7 +34,7 @@ public:
 
 class notes_controller final {
 public:
-    ruvia::task<ruvia::http_response> note(ruvia::buffered_context& c) {
+    ruvia::http_response note(ruvia::buffered_context& c) {
         // url_for builds links from registered patterns; the pattern is the
         // route's identity.
         std::string body;
@@ -42,20 +42,20 @@ public:
         body.append(c.request().param("id").value_or("?"));
         body.append(" self=");
         body.append(c.url_for("/notes/:id", {c.request().param("id").value_or("0")}));
-        co_return ruvia::response::text(std::move(body));
+        return ruvia::response::text(std::move(body));
     }
 
-    ruvia::task<ruvia::http_response> create(ruvia::buffered_context& c, const note_request& note) {
+    ruvia::http_response create(ruvia::buffered_context& c, const note_request& note) {
         ++c.worker_state<note_counter>().stored_;
         const auto* text = note.try_get<"text">();
-        co_return ruvia::response::body(text ? std::string_view(*text) : "empty", {.status_ = ruvia::http_status::created});
+        return ruvia::response::body(text ? std::string_view(*text) : "empty", {.status_ = ruvia::http_status::created});
     }
 
-    ruvia::task<ruvia::http_response> stats(ruvia::buffered_context& c) {
+    ruvia::http_response stats(ruvia::buffered_context& c) {
         std::string body;
         body.append("stored=");
         body.append(std::to_string(c.worker_state<note_counter>().stored_));
-        co_return ruvia::response::text(std::move(body));
+        return ruvia::response::text(std::move(body));
     }
 };
 

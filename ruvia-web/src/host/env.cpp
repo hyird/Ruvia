@@ -214,6 +214,8 @@ namespace ruvia {
 env::env() :
     state_(std::make_unique<detail::env_state>()) {}
 
+env::env(std::nullopt_t) noexcept {}
+
 env::env(env&&) noexcept = default;
 env& env::operator=(env&&) noexcept = default;
 env::~env() = default;

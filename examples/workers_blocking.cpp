@@ -40,7 +40,7 @@ std::uint64_t slow_checksum(std::string_view input) {
 
 class worker_tools_controller final {
 public:
-    ruvia::task<ruvia::http_response> stats(ruvia::buffered_context& c) {
+    ruvia::http_response stats(ruvia::buffered_context& c) {
         auto& state_value = c.worker_state<worker_stats>();
         ++state_value.served_;
         std::string body;
@@ -49,7 +49,7 @@ public:
         body.append(" dispatched=");
         body.append(std::to_string(state_value.dispatched_));
         body.push_back('\n');
-        co_return ruvia::response::text(std::move(body));
+        return ruvia::response::text(std::move(body));
     }
 
     // Blocking escape hatch. The callable runs on a pool thread, so it must own
@@ -89,7 +89,7 @@ public:
 
     // Post once to every worker. Each job sees the same worker-local state
     // as HTTP requests on that worker. Count accepted jobs, not completions.
-    ruvia::task<ruvia::http_response> fanout(ruvia::buffered_context&) {
+    ruvia::http_response fanout(ruvia::buffered_context&) {
         std::size_t accepted = 0;
         for (const auto& worker : ruvia::app().worker_refs()) {
             const auto posted = worker.post([](ruvia::web_worker_context& ctx) -> ruvia::task<void> {
@@ -104,7 +104,7 @@ public:
         body.append("posted=");
         body.append(std::to_string(accepted));
         body.push_back('\n');
-        co_return ruvia::response::text(std::move(body));
+        return ruvia::response::text(std::move(body));
     }
 };
 

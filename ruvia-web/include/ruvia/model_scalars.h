@@ -689,6 +689,10 @@ inline constexpr bool is_ruvia_string = std::is_same_v<std::remove_cvref_t<t_typ
 template <typename t_type>
 inline constexpr bool is_model_text = is_ruvia_string<t_type> || std::same_as<std::remove_cvref_t<t_type>, model_string_view>;
 
+// A read-only span can also expose string_view elements, not standalone fields.
+template <typename t_type>
+inline constexpr bool is_model_output_text = is_model_text<t_type> || std::same_as<std::remove_cvref_t<t_type>, std::string_view>;
+
 template <typename t_type>
 inline constexpr bool is_ruvia_bytes = std::is_same_v<std::remove_cvref_t<t_type>, std::vector<std::byte>>;
 

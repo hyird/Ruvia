@@ -88,27 +88,27 @@ task<http_response> api_error(context& c, http_error_view error) {
 
 class http_server_controller final {
 public:
-    task<http_response> hello(buffered_context&) {
-        co_return response::text(static_text("hello from ruvia\n"));
+    http_response hello(buffered_context&) {
+        return response::text(static_text("hello from ruvia\n"));
     }
 
-    task<http_response> user(buffered_context& c) {
+    http_response user(buffered_context& c) {
         user_response resp;
         resp.set<"id">(c.request().param("id").value_or("unknown")).set<"name">("example-user").set<"active">(true);
-        co_return response::json(resp);
+        return response::json(resp);
     }
 
-    task<http_response> inputs(buffered_context& c) {
+    http_response inputs(buffered_context& c) {
         const auto& req = c.request();
         const auto page = req.query<std::uint32_t>("page");
         if (!page) {
-            co_return response::error(page.error());
+            return response::error(page.error());
         }
         std::string body("remote=");
         body.append(c.transport().connection().remote().address().to_string()).append("\nwildcard=").append(req.param("*").value_or("")).append("\nlink=").append(c.url_for("/api/users/:id", {"42"})).append("\npage=");
         append_decimal(body, (std::max)(std::uint32_t{1}, page->value_or(1)));
         body.append("\njson=").append(req.negotiate(context_request::negotiable_field::media_type, {"application/json"}) ? "true\n" : "false\n");
-        co_return response::text(std::move(body));
+        return response::text(std::move(body));
     }
 
     task<http_response> echo(buffered_context& c) {
@@ -116,33 +116,33 @@ public:
         co_return response::text(co_await c.body().read_string(), {.status_ = http_status::created, .headers_ = headers});
     }
 
-    task<http_response> cookies(buffered_context& c) {
+    http_response cookies(buffered_context& c) {
         const auto secret = example::signing_key();
         const std::array outgoing{
             set_cookie_options{.name_ = "session", .value_ = "example", .attributes_ = {.same_site_ = cookie_same_site::lax, .max_age_ = std::chrono::seconds(3600), .http_only_ = cookie_attribute_policy::emit}},
             set_cookie_options{.name_ = "signed", .value_ = "verified", .secret_ = secret},
         };
-        co_return response::text(c.request().signed_cookie({.name_ = "signed", .secret_ = secret}).value_or("missing"), {.cookies_ = outgoing});
+        return response::text(c.request().signed_cookie({.name_ = "signed", .secret_ = secret}).value_or("missing"), {.cookies_ = outgoing});
     }
 
-    task<http_response> redirect(buffered_context&) {
-        co_return response::redirect({.location_ = "/api/hello", .status_ = http_status::see_other});
+    http_response redirect(buffered_context&) {
+        return response::redirect({.location_ = "/api/hello", .status_ = http_status::see_other});
     }
-    task<http_response> csrf(buffered_context&) {
-        co_return response::text("CSRF check passed\n");
+    http_response csrf(buffered_context&) {
+        return response::text("CSRF check passed\n");
     }
-    task<http_response> admin_status(buffered_context&) {
-        co_return response::text("admin ok\n");
+    http_response admin_status(buffered_context&) {
+        return response::text("admin ok\n");
     }
-    task<http_response> features_asset(buffered_context&) {
+    http_response features_asset(buffered_context&) {
         const std::array headers{http_header_view{"content-type", "text/css"}};
-        co_return response::body(static_text("body { color: #234; }\n"), {.headers_ = headers});
+        return response::body(static_text("body { color: #234; }\n"), {.headers_ = headers});
     }
 
-    task<http_response> label(buffered_context& c) {
+    http_response label(buffered_context& c) {
         std::string text(c.state().get<request_label>().name_);
         text.append(c.is_subrequest() ? " (subrequest)\n" : " (network request)\n");
-        co_return response::text(std::move(text));
+        return response::text(std::move(text));
     }
 
     task<http_response> dispatch(buffered_context& c) {
@@ -151,10 +151,10 @@ public:
         co_return response::text(std::move(resp).take_body(), {.status_ = resp.status()});
     }
 
-    task<http_response> on_item(buffered_context& c) {
+    http_response on_item(buffered_context& c) {
         std::string body(c.request().method());
         body.append(" id=").append(c.request().param("id").value_or("")).push_back('\n');
-        co_return response::text(std::move(body));
+        return response::text(std::move(body));
     }
 
     task<http_response> upload_raw(buffered_context& c) {

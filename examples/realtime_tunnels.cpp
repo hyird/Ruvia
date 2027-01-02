@@ -41,8 +41,8 @@ value_type require_io(tl::expected<value_type, std::error_code>&& result, const 
 
 class realtime_controller final {
 public:
-    ruvia::task<ruvia::http_response> health(ruvia::buffered_context&) {
-        co_return ruvia::response::text("ready\n");
+    ruvia::http_response health(ruvia::buffered_context&) {
+        return ruvia::response::text("ready\n");
     }
 
     ruvia::task<void> ws_echo(ruvia::upgraded_context&, ruvia::websocket& ws) {
