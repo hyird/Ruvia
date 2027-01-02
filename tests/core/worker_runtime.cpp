@@ -9,6 +9,7 @@
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <semaphore>
 #include <stdexcept>
 #include <string>
@@ -30,6 +31,7 @@
 #include "ruvia/asio_bridge.h"
 #include "ruvia/async_event.h"
 #include "ruvia/blocking_pool.h"
+#include "ruvia/capability_scope.h"
 #include "ruvia/move_only_function.h"
 #include "ruvia/operation_abort.h"
 #include "ruvia/stop_token.h"
@@ -301,6 +303,31 @@ TEST(Ruvia, worker_runtime_shutdown_rejects_waits_without_a_resume_queue) {
     }});
     runtime.join();
     EXPECT_TRUE(shutdown);
+}
+
+TEST(Ruvia, worker_runtime_shutdown_can_retire_but_not_start_scoped_tasks) {
+    ruvia::worker_runtime runtime;
+    ruvia::capability_scope scope(runtime.worker());
+    std::optional<ruvia::task<void>> pending;
+    auto lifetime = std::make_shared<int>(0);
+    runtime.configure({
+        .finalize_ = [&scope, &pending, &lifetime]() noexcept {
+        pending.emplace(scope.attach([](std::shared_ptr<int> owned) -> ruvia::task<void> {
+            ++*owned;
+            co_return;
+        }(lifetime)));
+    },
+        .shutdown_ = [&scope, &pending, &lifetime]() noexcept {
+        EXPECT_THROW((void)std::move(*pending).operator co_await(), std::logic_error);
+        EXPECT_TRUE(pending->valid());
+        EXPECT_EQ(lifetime.use_count(), 2);
+        scope.close();
+        EXPECT_FALSE(pending->valid());
+        EXPECT_EQ(lifetime.use_count(), 1);
+    },
+    });
+    runtime.join();
+    EXPECT_EQ(*lifetime, 0);
 }
 
 TEST(Ruvia, worker_runtime_shutdown_rejects_blocking_waits_after_detach) {

@@ -78,6 +78,9 @@ public:
         if (protocol == binary_connect_protocol::invalid) {
             return binary_response_result::invalid_message;
         }
+        if (stream.datagram_check_pending() && protocol != binary_connect_protocol::datagrams) {
+            return binary_response_result::invalid_datagram;
+        }
         push_payload(http_stream_event_access::make<http_stream_response_head_event>(id, std::move(response->head_), signal, ended));
         progress.mark_stream(id);
         return stream.receive_final_response(response->content_, protocol);

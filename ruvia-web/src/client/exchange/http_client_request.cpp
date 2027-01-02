@@ -25,6 +25,7 @@
 #include "client/pool/http_client_registry.h"
 #include "client/response/http_client_response_state.h"
 #include "context/inline_storage.h"
+#include "context/request_query.h"
 #include "ruvia/binary_text_encoding.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/capability_scope.h"
@@ -46,7 +47,6 @@
 #include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/url_encoding.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_timer.h"
 #include "transport/asio_ip_endpoint.h"
@@ -474,16 +474,6 @@ void client_request_policy::retain_response_cookies(std::string_view request_tar
 }  // namespace detail
 
 namespace {
-void append_query_component(std::string& output, std::string_view value) {
-    for (const unsigned char byte : value) {
-        if (is_uri_unreserved_byte(byte)) {
-            output.push_back(static_cast<char>(byte));
-        } else {
-            append_percent_byte(output, byte);
-        }
-    }
-}
-
 void validate_tunnel_policy(const http_client_tunnel_config& config, const char* message) {
     if (config.max_chunk_bytes_.value() > default_max_buffered_body_bytes || (config.idle_timeout_ && config.idle_timeout_->value().count() <= 0)) {
         throw std::invalid_argument(message);
@@ -540,20 +530,7 @@ http_client_request http_executor::options(std::string_view path) const {
 }
 
 http_client_request& http_client_request::query(std::string_view name, std::string_view value) & {
-    if (target_ == "*") {
-        throw std::invalid_argument("asterisk target cannot contain query parameters");
-    }
-    const auto old_size = target_.size();
-    const char separator = target_.find('?') == std::string_view::npos ? '?' : '&';
-    try {
-        target_.push_back(separator);
-        append_query_component(target_, name);
-        target_.push_back('=');
-        append_query_component(target_, value);
-    } catch (...) {
-        target_.resize(old_size);
-        throw;
-    }
+    detail::append_request_query(target_, name, value);
     return *this;
 }
 http_client_request& http_client_request::body(outbound_bytes value) & {

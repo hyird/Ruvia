@@ -121,7 +121,7 @@ task<dispatch_response> context::dispatch_task(std::string method, std::string t
     // target-origin check of its connection.
     const detail::http_request_admission_policy policy{
         .apply_rate_limit_ = false,
-        .verify_target_origin_ = false,
+        .verify_target_origin_ = detail::target_origin_check::inherited,
     };
     detail::http_response_tail tail(request, {});
     auto services = tail.bind_subrequest(runtime_services(), stop, deadline);

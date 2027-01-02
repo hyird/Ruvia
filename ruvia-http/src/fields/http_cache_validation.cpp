@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -718,18 +719,24 @@ std::optional<std::uint64_t> parse_http_age(std::string_view field_value) noexce
 
 std::uint64_t compute_http_cache_age(const http_header_range_view& response_headers, std::time_t request_time, std::time_t response_time, std::time_t now) noexcept {
     http_cache_age_input input{.request_time_ = request_time, .response_time_ = response_time, .now_ = now};
+    std::optional<std::string_view> date_field;
     for (const auto field : response_headers) {
-        if (!input.date_value_ && http_ascii_equals_ignore_case(field.name(), "Date")) {
-            if (const auto date = detail::parse_http_date_fields(field.value(), response_time, detail::http_date_case::ascii_insensitive)) {
-                // Only apparent_age sees :60 as one second before its normalized midnight.
-                input.date_value_ = date->seconds_ - date->leap_second_;
+        if (http_ascii_equals_ignore_case(field.name(), "Date")) {
+            // Date is a singleton, unlike Age with its first-member recovery.
+            // Never extend freshness by choosing between conflicting clocks.
+            if (date_field) {
+                return (std::numeric_limits<std::uint64_t>::max)();
             }
+            date_field = field.value();
         } else if (!input.age_value_ && http_ascii_equals_ignore_case(field.name(), "Age")) {
             // An invalid first Age counts as zero; later lines cannot replace it.
             input.age_value_ = parse_http_age(field.value()).value_or(0);
         }
-        if (input.date_value_ && input.age_value_) {
-            break;
+    }
+    if (date_field) {
+        if (const auto date = detail::parse_http_date_fields(*date_field, response_time, detail::http_date_case::ascii_insensitive)) {
+            // Only apparent_age sees :60 as one second before its normalized midnight.
+            input.date_value_ = date->seconds_ - date->leap_second_;
         }
     }
     return compute_http_cache_age(input);

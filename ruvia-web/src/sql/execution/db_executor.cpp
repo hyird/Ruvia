@@ -414,9 +414,10 @@ task<void> db_executor::execute_in_transaction(
             // the lease, including on unwind and before any retry backoff.
             std::shared_ptr<detail::db_transaction_state> state;
             capability_scope scope(executor.worker());
-            state = co_await begin_db_lease(executor.query_backend(), scope, std::move(options), executor.request_stop_, tx_options);
-            state->retry_allowed_ = attempt < tx_options.max_retries_;
+            const bool can_retry = attempt < tx_options.max_retries_;
             try {
+                state = co_await begin_db_lease(executor.query_backend(), scope, std::move(options), executor.request_stop_, tx_options);
+                state->retry_allowed_ = can_retry;
                 auto idle_stop = watch_idle_lease(*state);
                 db_transaction tx(state, {}, executor.statement_policy_);
                 co_await callback(tx);
@@ -425,13 +426,15 @@ task<void> db_executor::execute_in_transaction(
                 }
                 co_return;
             } catch (const db_error& error) {
-                retryable_failure = state->retry_allowed_ && is_retryable_db_error(error);
+                // A rejected BEGIN has already discarded its lease and cannot
+                // have committed any callback work.
+                retryable_failure = (state ? state->retry_allowed_ : can_retry) && is_retryable_db_error(error);
                 failure = std::current_exception();
             } catch (...) {
                 failure = std::current_exception();
             }
 
-            if (state->operation_.active()) {
+            if (state && state->operation_.active()) {
                 try {
                     co_await state->start_finish<false>({});
                 } catch (const std::bad_alloc&) {

@@ -448,7 +448,9 @@ int http2_engine::receive_input(std::string_view input) {
 }
 
 bool http2_engine::account_inbound_header_fragment(const http2_frame_header& header) noexcept {
-    if (header.length_ > local_settings_.max_frame_size_) {
+    // Let nghttp2 reject a missing initial SETTINGS (RFC 9113 §3.4)
+    // before applying the encoded field-block budget to any HEADERS.
+    if (!peer_settings_ || header.length_ > local_settings_.max_frame_size_) {
         return true;
     }
     if (inbound_header_block_bytes_.has_value()) {

@@ -131,6 +131,7 @@ void binary_stream_state::send_response_head(const http_binary_response_head_pla
 
 void binary_stream_state::accept_connect(binary_connect_protocol protocol) noexcept {
     protocol_ = protocol;
+    datagram_check_pending_ = false;
     receive_ = receive_phase::tunnel;
     // The client may have already sent FIN while waiting for the 2xx.
     if (!send_ended()) {

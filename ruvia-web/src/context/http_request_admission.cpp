@@ -47,14 +47,19 @@ namespace {
 
 // RFC 9110 §7.4 against the transport connection's facts. A secured
 // connection without a recorded certificate cannot vouch for any host.
-[[nodiscard]] bool connection_carries_target(const http_request& request, const context_services& services) noexcept {
-    const auto origin = plan_http_target_origin(request, {.secured_ = services.get_connection_info().tls() != nullptr, .trusted_gateway_ = services.peer_trusted()});
+[[nodiscard]] bool connection_carries_target(const http_request& request, const context_services& services, target_origin_check check) noexcept {
+    if (check == target_origin_check::inherited) {
+        return true;
+    }
+    // test_app models a certificate for any eligible host, not a trusted gateway.
+    const bool simulated = check == target_origin_check::simulated_https;
+    const auto origin = plan_http_target_origin(request, {.secured_ = simulated || services.get_connection_info().tls() != nullptr, .trusted_gateway_ = services.peer_trusted()});
     switch (origin.action()) {
         case http_target_origin_action::accept:
             return true;
         case http_target_origin_action::verify_certificate: {
             auto* certificate = services.served_certificate();
-            return certificate != nullptr && certificate->covers(origin);
+            return simulated || (certificate != nullptr && certificate->covers(origin));
         }
         case http_target_origin_action::misdirected:
             break;
@@ -117,8 +122,6 @@ void context_cors_policy::apply(http_response& response) const {
 http_request_admission_policy http_request_admission_policy::server(const http_server_options& options) noexcept {
     return {
         .max_stream_body_bytes_ = options.server_.max_stream_body_bytes_,
-        .apply_rate_limit_ = true,
-        .verify_target_origin_ = true,
     };
 }
 
@@ -245,7 +248,7 @@ http_request_admission http_response_tail::admit(const http_request_admission_in
 
     // Before any expectation, limit or endpoint decision: a request this
     // connection cannot carry is not this server's to evaluate.
-    if (policy.verify_target_origin_ && !connection_carries_target(request, services)) {
+    if (!connection_carries_target(request, services, policy.verify_target_origin_)) {
         mark_rejected(http_request_rejection::error(http_status::misdirected_request, {}, "misdirected request"));
         return admission;
     }

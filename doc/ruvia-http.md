@@ -2595,7 +2595,7 @@ RFC 9111 / RFC 9213 缓存相关字段的解析与改写原语：`Cache-Control`
 
 - `http_cache_age_input`：RFC 9111 §4.2.3 的输入。`date_value_` 为响应 `Date`，`age_value_` 为响应 `Age`，`request_time_` / `response_time_` 为本地发出请求与收到响应的时刻，`now_` 为当前时刻（均为 Unix 秒）。
 - **`parse_http_age`**：按 RFC 9111 §5.1 只解析首个逗号分隔成员。去除首尾 OWS 后，空值、引号形式或非数字返回 `std::nullopt`；溢出饱和为 `std::uint64_t` 最大值。
-- **`compute_http_cache_age`**：按 RFC 9111 §4.2.3 计算 `current_age`：`apparent_age = max(0, response_time - date_value)`（无 `Date` 时为 0），`corrected_age_value = age_value + (response_time - request_time)`，`corrected_initial_age = max(apparent_age, corrected_age_value)`，再加上 `resident_time = now - response_time`。负差值取 0，加法饱和。首部块重载取第一个可解析的 `Date` 行，带 `:60` 的日期比紧接着的 Unix 秒早一秒；只检查第一行 `Age`，即使该行的首个成员无效也不回退到后续行。
+- **`compute_http_cache_age`**：按 RFC 9111 §4.2.3 计算 `current_age`：`apparent_age = max(0, response_time - date_value)`（无 `Date` 时为 0），`corrected_age_value = age_value + (response_time - request_time)`，`corrected_initial_age = max(apparent_age, corrected_age_value)`，再加上 `resident_time = now - response_time`。负差值取 0，加法饱和。首部块重载遇到多行 `Date` 时直接返回 `UINT64_MAX`，按已过期处理；单行日期无效时按接收时间计算，带 `:60` 的日期比紧接着的 Unix 秒早一秒。只检查第一行 `Age`，即使该行的首个成员无效也不回退到后续行。
 
 #### 9.1.9 `304 Not Modified` 首部
 
@@ -4055,6 +4055,8 @@ if (auto* parsed = step.get_if<ruvia::http1_parsed_client_response_head>()) {
 两个连接的响应头提交均返回 `tl::expected<T, http_response_head_error>`（[错误枚举](#api-http-response-head-error-h)）。临时响应和接受 CONNECT 的成功值为 `void`；缓冲、流式响应和 WebSocket 握手分别返回实际提交的写入计划、流式提交计划和协商结果。缓冲和流式响应都从流中取得请求方法，调用方不传计划。例如，HEAD 的缓冲写入计划可以有非零 `content_length()`，但 `send_body()` 为 `false`，不能再提交 DATA。
 
 扩展 CONNECT 的 `connect-udp` 和 `connect-ip` 自带 HTTP Datagram 语义，要求非空 `:authority`，且 `:path` 须以 `/` 开头。即使使用自定义方案，也不能只给查询串（RFC 9298 §§2、3.4，RFC 9484 §§3、4.4）。其他扩展可在请求或成功响应中以单个 `Capsule-Protocol: ?1` 声明；重复、非布尔或 `?0` 视为未声明。普通 CONNECT 与 WebSocket 不因该字段启用数据报。使用 Capsule Protocol 的请求和成功响应均禁止 `Content-Length`（包括零）、`Content-Type`、`Transfer-Encoding`，成功响应不得为 `204`、`205` 或 `206`（RFC 9297 §§3.2、3.4）。
+
+HTTP/3 客户端发送未声明 Capsule 的自定义扩展 CONNECT 后，若数据报先于最终响应到达，客户端丢弃该载荷，但不再把请求视为可重试的未处理请求。`1xx` 不结束协商；若最终响应未确认支持数据报，仅以 `H3_DATAGRAM_ERROR` 终止该流。
 
 请求头、推送承诺、响应头（含 1xx、CONNECT 与 WebSocket）和两方向的非空 Trailer 均按提交时的有效字段节上限校验。每个字段计未压缩的名称和值的字节数另加 32，包括伪首部和实际生成的字段。恰好达到上限可提交；超限返回 `invalid_message`，不占用新流号、不提交字段节、不关闭发送半边，可缩减字段后重试。
 

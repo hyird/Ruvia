@@ -16,6 +16,7 @@
 #include "context/context_access.h"
 #include "context/http_request_admission.h"
 #include "context/inline_storage.h"
+#include "context/request_query.h"
 #include "file/response_file.h"
 #include "routing/route_table.h"
 #include "ruvia/asio_bridge.h"
@@ -32,7 +33,6 @@
 #include "ruvia/routes.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
-#include "ruvia/url_encoding.h"
 #include "ruvia/worker_capability.h"
 #include "ruvia/worker_pool.h"
 #include "ruvia/worker_ref.h"
@@ -104,21 +104,7 @@ test_request& test_request::headers(request_headers fields) & {
 }
 
 test_request& test_request::query(std::string_view name, std::string_view value) & {
-    if (target_ == "*") {
-        throw std::invalid_argument("asterisk target cannot contain query parameters");
-    }
-    const auto old_size = target_.size();
-    const char separator = target_.find('?') == std::string_view::npos ? '?' : '&';
-    try {
-        std::string scratch;
-        target_.push_back(separator);
-        target_.append(percent_encode_url_component(name, scratch));
-        target_.push_back('=');
-        target_.append(percent_encode_url_component(value, scratch));
-    } catch (...) {
-        target_.resize(old_size);
-        throw;
-    }
+    detail::append_request_query(target_, name, value);
     return *this;
 }
 
@@ -364,7 +350,11 @@ struct test_app::impl_type final {
         std::optional<http_protocol_error> parse_error;
         if (!parsed) {
             parse_error = make_http_protocol_error(parsed.error());
-            parsed = make_http_request("GET", "/");
+            // Match HTTP/1 parser recovery: even a rejected HEAD has no content.
+            parsed = request.method_ == "HEAD" ? make_http_request("HEAD", "/") : make_http_request("GET", "/");
+            if (!parsed) {
+                throw std::logic_error("invalid test_app error request");
+            }
         }
         auto& parsed_value = *parsed;
 
@@ -399,7 +389,7 @@ struct test_app::impl_type final {
             };
             auto policy = detail::http_request_admission_policy::server(options_);
             if (request.scheme_ == http_scheme::https) {
-                policy.verify_target_origin_ = false;
+                policy.verify_target_origin_ = detail::target_origin_check::simulated_https;
             }
             co_await tail.dispatch_buffered(routes_value, input, policy, services, response);
         }

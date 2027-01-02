@@ -57,8 +57,10 @@ void scoped_task_node::check_start_worker_impl(const worker_ref* destination) co
         return;
     }
     const auto dispatcher = dispatcher_.lock();
-    if (dispatcher == nullptr || !dispatcher->is_current() || (destination != nullptr && worker_dispatcher::of(*destination) != dispatcher.get())) {
-        throw std::logic_error("capability_scope operation must run on its bound worker");
+    // Terminal shutdown keeps affinity for cold-frame retirement, but there
+    // is no longer a completion queue to return a started operation to.
+    if (dispatcher == nullptr || !dispatcher->is_current() || !dispatcher->attached() || (destination != nullptr && worker_dispatcher::of(*destination) != dispatcher.get())) {
+        throw std::logic_error("capability_scope operation must run on its attached worker");
     }
 }
 

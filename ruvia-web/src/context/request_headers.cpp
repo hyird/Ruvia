@@ -3,9 +3,39 @@
 #include <algorithm>
 #include <iterator>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
 
+#include "context/request_query.h"
+#include "ruvia/url_encoding.h"
+
 namespace ruvia {
+
+void detail::append_request_query(std::string& target, std::string_view name, std::string_view value) {
+    if (target == "*") {
+        throw std::invalid_argument("asterisk target cannot contain query parameters");
+    }
+    const auto append_component = [&target](std::string_view text) {
+        for (const unsigned char byte : text) {
+            if (is_uri_unreserved_byte(byte)) {
+                target.push_back(static_cast<char>(byte));
+            } else {
+                append_percent_byte(target, byte);
+            }
+        }
+    };
+    const auto old_size = target.size();
+    try {
+        target.push_back(target.find('?') == std::string_view::npos ? '?' : '&');
+        append_component(name);
+        target.push_back('=');
+        append_component(value);
+    } catch (...) {
+        target.resize(old_size);
+        throw;
+    }
+}
 
 request_headers::request_headers(std::initializer_list<http_header_view> fields) {
     append(fields);

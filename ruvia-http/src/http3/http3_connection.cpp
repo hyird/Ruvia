@@ -787,7 +787,16 @@ http3_transport_result http3_connection::read_datagram(std::span<const std::byte
     if (!stream || !stream->read_open_on_transport() || !(impl_->role_ == http_connection_role::client ? stream->message_.head_submitted() : stream->message_.received_head())) {
         return {};
     }
+    // The server can indicate Capsule Protocol in its response alone. A
+    // Datagram can overtake those HEADERS, including while QPACK is blocked.
+    // Its association already rules out replay (RFC 9297 §§2.1, 3.4).
+    if (impl_->role_ == http_connection_role::client) {
+        impl_->note_response(*stream);
+    }
     if (!stream->message_.supports_datagrams()) {
+        if (stream->message_.defer_datagram_check()) {
+            return {};
+        }
         try {
             impl_->reject_received_message(*stream, http3_error_code::datagram_error);
         } catch (...) {
@@ -803,11 +812,6 @@ http3_transport_result http3_connection::read_datagram(std::span<const std::byte
     // Protocol tunnel. Discard in-flight datagrams just like optimistic DATA.
     if (stream->message_.connect_rejected()) {
         return {};
-    }
-    // A server Datagram can overtake the CONNECT response HEADERS. Its
-    // request association already demonstrates processing (RFC 9297 §2.1).
-    if (impl_->role_ == http_connection_role::client) {
-        impl_->note_response(*stream);
     }
     const auto content = payload.subspan(parsed->encoded_bytes_);
     impl_->events_.push(http3_event(http3_datagram_event(id, content, impl_->own_data_events_)));

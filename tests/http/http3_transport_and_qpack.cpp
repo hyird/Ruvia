@@ -2259,6 +2259,35 @@ TEST(Ruvia, http3_rejected_connect_discards_datagrams_without_canceling_the_erro
     EXPECT_TRUE(client.ended(0));
 }
 
+TEST(Ruvia, http3_datagram_overtaking_response_only_capsule_negotiation_waits_for_final_head) {
+    http3_peers peers({.settings_ = {.enable_h3_datagram_ = true}, .enable_connect_protocol_ = true}, {.settings_ = {.enable_h3_datagram_ = true}});
+    ASSERT_TRUE(peers.exchange_settings());
+    for (const auto id : {0U, 4U}) {
+        ASSERT_TRUE(peers.deliver_request_head(id, {.method_ = "CONNECT", .protocol_ = "example", .authority_ = "example.test"}));
+        const std::array datagram{static_cast<std::byte>(id / 4)};
+        ASSERT_EQ(peers.client_.read_datagram(datagram).status_, ruvia::http3_transport_status::accepted);
+        EXPECT_FALSE(peers.client_.next_event());
+        http3_event_log client;
+        const auto hints = wire_headers({{":status", "103"}});
+        ASSERT_EQ(receive_http3_wire_response(peers, id, hints, false, client).status_, ruvia::http3_transport_status::accepted);
+        ASSERT_EQ(client.headers_.size(), 1U);
+        EXPECT_FALSE(peers.client_.datagram_prefix(id));
+
+        const auto final = wire_headers({{":status", "200"}, {"capsule-protocol", id == 0 ? "?0" : "?1"}});
+        ASSERT_EQ(receive_http3_wire_response(peers, id, final, false, client).status_, ruvia::http3_transport_status::accepted);
+        if (id == 0) {
+            EXPECT_TRUE(has_local_reset_pair(client, id, ruvia::http3_error_code::datagram_error));
+            EXPECT_EQ(client.headers_.size(), 1U);
+        } else {
+            EXPECT_TRUE(client.transport_actions_.empty());
+            ASSERT_TRUE(peers.client_.datagram_prefix(id));
+            ASSERT_EQ(peers.client_.read_datagram(datagram).status_, ruvia::http3_transport_status::accepted);
+            auto event = peers.client_.next_event();
+            EXPECT_TRUE(event && event->datagram());
+        }
+    }
+}
+
 TEST(Ruvia, http3_datagrams_follow_capsule_negotiation_and_each_stream_half) {
     http3_peers peers({.settings_ = {.enable_h3_datagram_ = true}, .enable_connect_protocol_ = true}, {.settings_ = {.enable_h3_datagram_ = true}});
     ASSERT_TRUE(peers.exchange_settings());

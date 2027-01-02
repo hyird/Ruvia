@@ -20,6 +20,7 @@ struct http_binary_response_head_plan;
 
 enum class binary_response_result : std::uint8_t {
     invalid_message,
+    invalid_datagram,
     accepted,
     submit_empty_fin,
     cancel_request,
@@ -90,6 +91,18 @@ public:
     [[nodiscard]] binary_connect_protocol connect_response_protocol(http_status_code status, const http_header_range_view& headers, bool wire_content_length = false) const noexcept;
     [[nodiscard]] bool supports_datagrams() const noexcept {
         return protocol_ == binary_connect_protocol::datagrams || protocol_ == binary_connect_protocol::masque;
+    }
+    // A custom protocol can first indicate Capsule Protocol in its 2xx.
+    // Remember the obligation, not the unreliable payload, across interim heads.
+    [[nodiscard]] bool defer_datagram_check() noexcept {
+        if (protocol_ != binary_connect_protocol::extension || received_head()) {
+            return false;
+        }
+        datagram_check_pending_ = true;
+        return true;
+    }
+    [[nodiscard]] bool datagram_check_pending() const noexcept {
+        return datagram_check_pending_;
     }
     [[nodiscard]] bool can_send_datagram() const noexcept {
         return supports_datagrams() && (send_ == send_phase::connect_pending || send_ == send_phase::tunnel);
@@ -171,6 +184,7 @@ private:
     bool exact_ : 1 {false};  // UINT64_MAX is a valid declared length.
     binary_connect_protocol protocol_ : 3 {binary_connect_protocol::none};
     bool saw_tunnel_data_ : 1 {false};
+    bool datagram_check_pending_ : 1 {false};
     bool sent_etag_ : 1 {false};
 };
 

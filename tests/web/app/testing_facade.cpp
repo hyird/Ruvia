@@ -696,6 +696,12 @@ TEST(Ruvia, testing_facade_request_validation_headers_expect_and_media_type_spli
     app.controller<facade_controller>();
     EXPECT_TRUE(app.dispatch(ruvia::test_request::get("/bad path")).status() == ruvia::http_status::bad_request && app.dispatch(ruvia::test_request::method("BAD(METHOD", "/")).status() == ruvia::http_status::bad_request && app.dispatch(ruvia::test_request::get("/t/hello").set_header("Bad Header", "x")).status() == ruvia::http_status::bad_request && app.dispatch(ruvia::test_request::get("/t/hello").set_header("X-Big", std::string(ruvia::max_http_header_bytes, 'x'))).status() == ruvia::http_status::request_header_fields_too_large);
 
+    const auto rejected_head = app.dispatch(ruvia::test_request::head("/t/hello").set_header("Bad Header", "x"));
+    EXPECT_EQ(rejected_head.status(), ruvia::http_status::bad_request);
+    EXPECT_TRUE(rejected_head.body().empty());
+    EXPECT_EQ(app.dispatch(ruvia::test_request::get("/t/hello").https().set_header("Host", ".example.test")).status(), ruvia::http_status::misdirected_request);
+    EXPECT_EQ(body_of(app, ruvia::test_request::get("/t/greet?x=1").https().set_header("Host", "example.test").query("name", "A+B & C")), "A+B & C/no-sid");
+
     const auto ind = app.dispatch(ruvia::test_request::post("/t/echo").json(R"({"value":"body"})").append_header("Content-Length", "5").append_header("Content-Length", "6").append_header("Transfer-Encoding", "chunked").set_header("X-Test-Independent", "header"));
     auto many = ruvia::test_request::get("/t/hello");
     for (int i = 0; i < 80; ++i) {

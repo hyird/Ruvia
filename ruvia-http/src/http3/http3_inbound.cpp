@@ -278,6 +278,10 @@ int http3_connection::impl::end_headers_callback(nghttp3_conn*, std::int64_t str
                 self.reject_received_message(*stream);
                 return;
             }
+            if (result == detail::binary_response_result::invalid_datagram) {
+                self.reject_received_message(*stream, http3_error_code::datagram_error, fin != 0);
+                return;
+            }
             if (result == detail::binary_response_result::cancel_request) {
                 ++self.received_stream_progress_;
                 self.reject_received_message(*stream, http3_error_code::request_cancelled, fin != 0);

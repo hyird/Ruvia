@@ -987,6 +987,12 @@ TEST(Ruvia, http2_connection_native_memory_budget_and_escaped_credit_safety) {
 }
 
 TEST(Ruvia, http2_header_fragment_budget_yields_to_frame_size_and_frame_sequence_errors) {
+    const auto first = make_frame(ruvia::http2_frame_type::headers, flag_end_headers, 1, std::string(5000, '\0'));
+    auto client = client_without_preface({.settings_ = {.max_header_list_size_ = 1024}});
+    ASSERT_TRUE(client.submit_request_head({.authority_ = "example.test"}));
+    EXPECT_EQ(client.feed(first), ruvia::http2_feed_status::protocol_failure);
+    EXPECT_EQ(client.connection_error(), ruvia::http2_error_code::protocol_error);
+
     struct err_case {
         std::string tail_;
         ruvia::http2_error_code error_;

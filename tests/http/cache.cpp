@@ -95,6 +95,12 @@ TEST(RuviaHttpPublicApi, cache_age_parsing_and_rfc9111_freshness_calculation) {
         EXPECT_EQ(age_of({{"Date", date}, {"Age", "5"}}, kOriginTime + 14, kOriginTime + 15, kOriginTime + 19), expected) << date;
     }
 
+    // A later Date must not be hidden by an intervening Age or an invalid first Date.
+    for (const auto first : {kOriginDate, std::string_view{"Wed, 31 Dec 1969 23:59:52 GMT"}, std::string_view{"invalid"}, std::string_view{}}) {
+        EXPECT_EQ(age_of({{"Date", first}, {"Age", "5"}, {"dAtE", kOriginDate}}, kOriginTime, kOriginTime, kOriginTime), kMaxU64);
+        EXPECT_EQ(age_of({{"Age", "5"}, {"Date", kOriginDate}, {"Date", first}}, kOriginTime, kOriginTime, kOriginTime), kMaxU64);
+    }
+
     // Leap-second dates stay distinct from midnight (IMF-fixdate & asctime).
     constexpr std::time_t midnight{1'483'228'800};
     for (const auto date : {"Sat, 31 Dec 2016 23:59:60 GMT", "Sat Dec 31 23:59:60 2016"}) {

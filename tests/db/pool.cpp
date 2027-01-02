@@ -187,6 +187,31 @@ TEST(Ruvia, db_retry_classification_move_only_result_permanent_errors_and_cancel
     });
 }
 
+TEST(Ruvia, db_transaction_retries_startup_conflict_before_entering_callback) {
+    using namespace std::chrono_literals;
+    using peer_type = test::backend_startup_peer;
+    const auto check = [](peer_type& peer, db_driver driver) {
+        test::run_db_client(peer.config(driver), {}, [](db_client& client) -> task<void> {
+            int callbacks = 0;
+            co_await client.executor().with_options({.timeout_ = 5s}).in_transaction([&callbacks](db_transaction&) -> task<void> {
+                ++callbacks;
+                co_return;
+            }, {.max_retries_ = 1, .retry_base_delay_ = 1ms, .retry_max_delay_ = 1ms});
+            EXPECT_EQ(callbacks, 1);
+        });
+        EXPECT_EQ(peer.startups(), 2U);
+    };
+#ifdef RUVIA_ENABLE_POSTGRESQL
+    peer_type pg(peer_type::protocol::postgresql, false, peer_type::after_startup::reaccept,
+        {{.column_ = "", .error_ = "serialization failure", .sql_state_ = "40001"}, {.column_ = "", .command_ = "BEGIN", .status_ = 'T'}, {.column_ = "", .command_ = "COMMIT"}});
+    check(pg, db_driver::postgresql);
+#endif
+#ifdef RUVIA_ENABLE_MARIADB
+    peer_type maria({{.column_ = "", .error_ = "deadlock", .code_ = 1213, .sql_state_ = "40001"}, {.column_ = "", .status_ = 3}, {.column_ = ""}}, peer_type::after_startup::reaccept);
+    check(maria, db_driver::mariadb);
+#endif
+}
+
 TEST(Ruvia, db_transaction_requires_active_server_state_before_callback) {
     using peer_type = test::backend_startup_peer;
     const auto check = [](peer_type& peer, db_driver driver) {
