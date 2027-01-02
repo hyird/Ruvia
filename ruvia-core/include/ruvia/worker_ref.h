@@ -292,7 +292,9 @@ public:
         std::shared_ptr<detail::root_task_state<t_type>> completion;
         auto launch_root = [&]() -> move_only_function<void()> {
             detail::task_start_access::check_worker(task_value, &bound_worker);
-            completion = std::make_shared<detail::root_task_state<t_type>>(bound_worker.dispatcher_, weak_gate, std::move(task_value), std::move(retirement_lease));
+            // Allocation can reenter the caller and replace the checked task.
+            auto admitted = std::move(task_value);
+            completion = std::make_shared<detail::root_task_state<t_type>>(bound_worker.dispatcher_, weak_gate, std::move(admitted), std::move(retirement_lease));
             return [launch = detail::root_task_launch_guard<t_type>(completion)]() mutable {
                 auto state_value = launch.take();
                 auto* raw_state = state_value.get();

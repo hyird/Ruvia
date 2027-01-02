@@ -400,11 +400,13 @@ public:
     static task_completion_state* create(task<t_type>&& task_value, handler_type&& handler_value) {
         // A deferred token may initiate after a scoped cold task's scope closes.
         task_value.prepare_direct_start();
+        // An associated allocator can retire the initiating operation itself.
+        auto admitted = std::move(task_value);
         handler_allocator_type handler_allocator(asio::get_associated_allocator(handler_value));
         state_allocator_type state_allocator(handler_allocator);
         auto* state_value = state_allocator_traits_type::allocate(state_allocator, 1);
         try {
-            state_allocator_traits_type::construct(state_allocator, state_value, std::move(task_value), std::forward<handler_type>(handler_value), std::move(handler_allocator));
+            state_allocator_traits_type::construct(state_allocator, state_value, std::move(admitted), std::forward<handler_type>(handler_value), std::move(handler_allocator));
         } catch (...) {
             state_allocator_traits_type::deallocate(state_allocator, state_value, 1);
             throw;
@@ -568,7 +570,7 @@ auto async_start(task<t_type>&& task_value, completion_token_type&& token) {
         using handler_type = std::decay_t<decltype(handler)>;
         auto* state_value = detail::task_completion_state<t_type, handler_type>::create(std::move(started_task), std::forward<decltype(handler)>(handler));
         state_value->start();
-    }, token, std::move(task_value));
+    }, token, task<t_type>(std::move(task_value)));
 }
 
 // Adapts a lazy task for an Asio coroutine owner such as co_spawn. A failed

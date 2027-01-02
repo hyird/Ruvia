@@ -353,18 +353,17 @@ template <typename fn_type>
     });
 }
 
-// Runs one coroutine on a temporary single-worker worker_pool and blocks the
-// calling thread until completion, then cleanly joins the pool.
-template <typename fn_type>
-    requires std::invocable<fn_type&, worker_ref>
-[[nodiscard]] auto sync_wait(fn_type&& fn, worker_pool_options options = {}) -> typename std::invoke_result_t<fn_type&, worker_ref>::value_type {
-    using result_type = typename std::invoke_result_t<fn_type&, worker_ref>::value_type;
-    if (detail::current_worker_dispatcher()) {
+namespace detail {
+
+inline void require_sync_wait_thread() {
+    if (current_worker_dispatcher()) {
         throw std::logic_error("sync_wait cannot block a worker thread");
     }
-    if (detail::is_null_callable(fn)) {
-        throw std::invalid_argument("sync_wait requires a callable factory");
-    }
+}
+
+template <typename fn_type>
+[[nodiscard]] auto run_sync_wait(fn_type& fn, worker_pool_options options) -> typename std::invoke_result_t<fn_type&, worker_ref>::value_type {
+    using result_type = typename std::invoke_result_t<fn_type&, worker_ref>::value_type;
     if (options.worker_count_ == 0) {
         options.worker_count_ = 1;
     }
@@ -406,14 +405,30 @@ template <typename fn_type>
     }
 }
 
+}  // namespace detail
+
+// Runs one coroutine on a temporary single-worker worker_pool and blocks the
+// calling thread until completion, then cleanly joins the pool.
+template <typename fn_type>
+    requires std::invocable<fn_type&, worker_ref>
+[[nodiscard]] auto sync_wait(fn_type&& fn, worker_pool_options options = {}) -> typename std::invoke_result_t<fn_type&, worker_ref>::value_type {
+    detail::require_sync_wait_thread();
+    if (detail::is_null_callable(fn)) {
+        throw std::invalid_argument("sync_wait requires a callable factory");
+    }
+    return detail::run_sync_wait(fn, std::move(options));
+}
+
 template <typename t_type>
 [[nodiscard]] t_type sync_wait(task<t_type>&& task_value, worker_pool_options options = {}) {
     // Reject a live scoped frame before transferring ownership off its worker.
+    detail::require_sync_wait_thread();
     detail::task_start_access::check_worker(task_value);
-    auto take = [&task_value](worker_ref) {
-        return std::move(task_value);
+    // Pool startup can reenter the caller before the factory is invoked.
+    auto take = [owned = std::move(task_value)](worker_ref) mutable {
+        return std::move(owned);
     };
-    return sync_wait(take, std::move(options));
+    return detail::run_sync_wait(take, std::move(options));
 }
 
 }  // namespace ruvia

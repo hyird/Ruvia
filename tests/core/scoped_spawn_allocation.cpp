@@ -6,12 +6,15 @@
 #include <cstdlib>
 #include <memory>
 #include <new>
+#include <optional>
 #include <semaphore>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
 #include <utility>
+#include <variant>
 
+#include <asio/bind_executor.hpp>
 #include <asio/io_context.hpp>
 #include <gtest/gtest.h>
 
@@ -343,6 +346,44 @@ void run_registration_failure_test(task<void> (*exercise)(const worker_ref&)) {
 }
 
 }  // namespace ruvia::test::scoped_spawn_allocation_tests
+
+TEST(Ruvia, task_launch_keeps_original_frame_across_reentrant_allocation) {
+    ruvia::test::handoff_worker owner;
+    const auto answer = [](int value) -> ruvia::task<int> {
+        co_return value;
+    };
+    std::optional pending(answer(1));
+    const auto replace = [&pending, &answer] {
+        pending.emplace(answer(2));
+    };
+
+    before_allocation = replace;
+    auto root = owner.worker_.submit(std::move(*pending)).take_value();
+    before_allocation = nullptr;
+    owner.poll_as_runner();
+    EXPECT_EQ(std::move(root).take_value(), 1);
+    EXPECT_TRUE(pending->valid());
+
+    pending.emplace(answer(3));
+    int delivered = 0;
+    auto handler = asio::bind_executor(owner.io_.get_executor(), [&delivered](ruvia::task_completion_result<int>&& result) {
+        delivered = std::get<0>(result);
+    });
+    before_allocation = replace;
+    ruvia::async_start(std::move(*pending), std::move(handler));
+    before_allocation = nullptr;
+    owner.poll_as_runner();
+    EXPECT_EQ(delivered, 3);
+    EXPECT_TRUE(pending->valid());
+    owner.stop_and_run();
+
+    pending.emplace(answer(4));
+    before_allocation = replace;
+    const auto result = ruvia::sync_wait(std::move(*pending));
+    before_allocation = nullptr;
+    EXPECT_EQ(result, 4);
+    EXPECT_TRUE(pending->valid());
+}
 
 TEST(Ruvia, task_scope_rolls_back_spawn_before_starting_child) {
     asio::io_context io;
