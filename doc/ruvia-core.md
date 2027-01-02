@@ -192,10 +192,10 @@ flowchart LR
 
 [源码](../ruvia-core/include/ruvia/asio_bridge.h)
 
-**从 Ruvia 等待 Asio**。`async_asio` 向发起函数交付仅移动的单次处理器，接收 `(std::error_code[, result])`，返回 [`asio_completion`](#api-asio-completion-h)。`await_suspend()` 校验失败（含执行器失效）不发起，抛 `std::logic_error`；同步完成不挂起。发起中销毁等待物也会 `std::terminate()`。
+**从 Ruvia 等待 Asio**。`async_asio` 向发起函数交付仅移动的单次处理器，接收 `(std::error_code[, result])`，返回 [`asio_completion`](#api-asio-completion-h)。`await_suspend()` 首次启动时遇空发起函数抛 `std::invalid_argument`，重复启动、亲和检查失败或执行器失效抛 `std::logic_error`，均不发起；同步完成不挂起。发起中销毁等待物也会 `std::terminate()`。
 
 - 未绑定时，挂起后在处理器调用线程内联恢复。绑定时，处理器关联 `asio_executor(worker)`，由 `defer_resume` 回到该 Worker；届时上下文已分离会 `std::terminate()`。
-- 处理器未经调用即销毁，等待方抛 `asio_abandoned_completion`；构造结果失败原样重抛。调用已移走或用过的处理器会 `std::terminate()`。发起函数若抛出，处理器必须在展开中未经调用而销毁；已调用或仍被队列持有都会 `std::terminate()`。
+- 处理器未经调用即销毁，等待方抛 `asio_abandoned_completion`；构造结果失败原样重抛。结果构造期间可销毁处理器并复用其存储，不改变本次等待的恢复目标。调用已移走或用过的处理器会 `std::terminate()`。发起函数若抛出，处理器必须在展开中未经调用而销毁；已调用或仍被队列持有都会 `std::terminate()`。
 
 **从 Asio 启动任务**。`async_start` 在实际发起线程内联启动，`deferred` 构造时不启动。绑定操作域的任务须在所属 Worker 创建并发起；接管前亲和失败不移走任务。空或失效任务抛 `std::logic_error`，不调用处理器。
 

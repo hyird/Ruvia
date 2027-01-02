@@ -564,6 +564,10 @@ TEST(Ruvia, http_client_response_obs_fold_and_wire_limit) {
     const std::string tail = "\r\nX-Next:\r\n " + long_piece + "\r\n\td\r\nX-Empty:\t\r\n \r\nContent-Length: 2,\r\n 2\r\n\r\n";
     const auto padding = ruvia::max_http_header_bytes - limit_wire.size() - tail.size();
     limit_wire.append(padding, 'p').append(tail).append("okNEXT");
+    auto split = https_parser({.method_ = "GET"});
+    const auto prefix = std::string_view(limit_wire).substr(0, ruvia::max_http_header_bytes - 4);
+    ASSERT_TRUE(split.parse(prefix).holds<ruvia::decode_need_input>());
+    expect_parse_err(split.parse(std::string(prefix) + '0'), http1_client_response_parse_error::header_too_large);
     const auto res = parse_wire("GET", limit_wire);
     const auto* parsed = res.get_if<http1_parsed_client_response_head>();
     ASSERT_TRUE(parsed != nullptr && std::string_view(limit_wire).substr(res.consumed_bytes()) == "okNEXT" && require_known_length(parsed->plan()).content_length() == 2U);

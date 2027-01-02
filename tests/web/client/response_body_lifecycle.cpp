@@ -46,9 +46,11 @@ namespace response_body_lifecycle_test {
 using namespace ruvia::http_client_test;
 using namespace ruvia::http_client_test::http_client_pool_test;
 using namespace std::chrono_literals;
-using response_body_test::http1_chunked_response_peer;
+using response_body_test::chunked_gzip_response;
 using response_body_test::large_gzip_response_body;
 using response_body_test::loopback_response_server;
+using response_body_test::response_end;
+using response_body_test::run_response_peer;
 
 class upload_peer final {
 public:
@@ -215,7 +217,11 @@ TEST(Ruvia, http_client_timeout_bounds_tightening_and_stop_composition) {
                 server.stop_accepting();
                 try {
                     co_await server.wait();
-                } catch (const std::system_error&) {
+                } catch (const std::system_error& error) {
+                    const auto code = error.code();
+                    if (code != asio::error::operation_aborted && code != asio::error::connection_reset && code != asio::error::broken_pipe && code != asio::error::connection_aborted && code != asio::error::eof) {
+                        throw;
+                    }
                 }
             }(io, att, loop, worker, request_timeout, fn);
         });
@@ -259,23 +265,11 @@ TEST(Ruvia, http1_full_response_queue_cancel_deadline_and_loop_stop_join_without
         loop_stop };
     for (const bool is_gzip : {false, true}) {
         for (const auto mode : {stop_mode::cancel, stop_mode::deadline, stop_mode::loop_stop}) {
-            bool observed_close = false;
             ruvia::test::run_on_loop([&](asio::io_context& io, ruvia::worker_attachment& att, const ruvia::worker_ref& loop, const ruvia::worker_ref& worker) {
-                return [](asio::io_context& io_ref, ruvia::worker_attachment& att_ref, ruvia::worker_ref loop_ref, ruvia::worker_ref worker_val, const std::string& enc, bool gzip, stop_mode m, bool& close_out) -> ruvia::task<void> {
-                    std::optional<loopback_response_server> plain;
-                    std::optional<http1_chunked_response_peer> gzip_peer;
-                    std::uint16_t port = 0;
-                    if (gzip) {
-                        gzip_peer.emplace(io_ref, enc, http1_chunked_response_peer::end_mode_type::wait_for_client_close);
-                        port = gzip_peer->port();
-                        gzip_peer->start();
-                    } else {
-                        plain.emplace(io_ref, worker_val, std::initializer_list<std::string_view>{std::string(65536, 'q')});
-                        port = plain->port();
-                        plain->start();
-                    }
-                    const auto url = make_url(port);
-                    co_await with_http_client(loop_ref, {.base_url_ = url, .max_response_bytes_ = 1024}, [&](ruvia::http_client& client) -> ruvia::task<void> {
+                return [](asio::io_context& io_ref, ruvia::worker_attachment& att_ref, ruvia::worker_ref loop_ref, ruvia::worker_ref worker_val, const std::string& enc, bool gzip, stop_mode m) -> ruvia::task<void> {
+                    scripted_origin peer(io_ref, worker_val);
+                    const auto url = peer.url();
+                    auto exercise = with_http_client(loop_ref, {.base_url_ = url, .max_response_bytes_ = 1024}, [&](ruvia::http_client& client) -> ruvia::task<void> {
                         ruvia::stop_source stop;
                         auto ref = client.executor().with_options({.timeout_ = m == stop_mode::deadline ? std::optional(gzip ? 200ms : 40ms) : std::nullopt, .stop_token_ = stop.token()});
                         auto response = unwrap_client(co_await ref.get("/backpressure").send());
@@ -297,19 +291,10 @@ TEST(Ruvia, http1_full_response_queue_cancel_deadline_and_loop_stop_join_without
                         EXPECT_EQ(client.executor().stats().failed_requests_, 1U);
                         EXPECT_EQ(client.executor().stats().in_flight_requests_, 0U);
                     });
-                    if (gzip_peer) {
-                        gzip_peer->wait();
-                        close_out = gzip_peer->observed_client_close();
-                    } else {
-                        try {
-                            co_await plain->wait();
-                        } catch (const std::system_error&) {
-                        }
-                        close_out = true;
-                    }
-                }(io, att, loop, worker, encoded, is_gzip, mode, observed_close);
+                    auto wire = gzip ? chunked_gzip_response(enc) : http_ok(std::string(65536, 'q'), true);
+                    co_await run_response_peer(peer, std::move(wire), response_end::wait_for_client_close, std::move(exercise));
+                }(io, att, loop, worker, encoded, is_gzip, mode);
             });
-            EXPECT_TRUE(observed_close);
         }
     }
 }
@@ -321,16 +306,18 @@ TEST(Ruvia, http1_transfer_gzip_chunked_streams_before_terminal_chunk_and_bounds
     std::size_t decoded_bytes = 0;
     ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref&) {
         return [](asio::io_context& io_ref, ruvia::worker_ref loop_ref, const std::string& enc, std::size_t& decoded_out) -> ruvia::task<void> {
-            http1_chunked_response_peer peer(io_ref, enc);
-            peer.start();
-            const auto url = make_url(peer.port());
-            co_await with_http_client(loop_ref, {.base_url_ = url, .max_response_bytes_ = 1024}, [&](ruvia::http_client& client) -> ruvia::task<void> {
+            scripted_origin peer(io_ref, loop_ref);
+            const auto url = peer.url();
+            auto exercise = with_http_client(loop_ref, {.base_url_ = url, .max_response_bytes_ = 1024}, [&](ruvia::http_client& client) -> ruvia::task<void> {
                 auto response = unwrap_client(co_await client.executor().get("/transfer-gzip").send());
                 const auto first = unwrap_client(co_await response.body().read());
-                EXPECT_TRUE(first && first->size() <= 1024U);
+                if (!first) {
+                    throw std::runtime_error("HTTP/1 transfer ended before the first decoded chunk");
+                }
+                EXPECT_LE(first->size(), 1024U);
                 EXPECT_FALSE(unwrap_client(response.body().verify_complete()));
                 decoded_out += first->size();
-                peer.release_terminal_chunk();
+                peer.release();
                 while (const auto chunk = unwrap_client(co_await response.body().read())) {
                     EXPECT_LE(chunk->size(), 1024U);
                     decoded_out += chunk->size();
@@ -338,7 +325,7 @@ TEST(Ruvia, http1_transfer_gzip_chunked_streams_before_terminal_chunk_and_bounds
                 EXPECT_TRUE(unwrap_client(response.body().verify_complete()));
                 EXPECT_EQ(response.trailer("x-end"), std::optional<std::string_view>("retained"));
             });
-            peer.wait();
+            co_await run_response_peer(peer, chunked_gzip_response(enc), response_end::terminal_gate, std::move(exercise));
         }(io, loop, *encoded, decoded_bytes);
     });
     EXPECT_EQ(decoded_bytes, expected.size());
@@ -350,21 +337,21 @@ TEST(Ruvia, http1_response_storage_and_cold_collectors_survive_client_and_expire
     const std::string long_header(32 * 1024, 'h');
     ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref&) {
         return [](asio::io_context& io_ref, ruvia::worker_ref loop_ref, const std::string& exp, const std::string& enc, const std::string& lhdr) -> ruvia::task<void> {
-            http1_chunked_response_peer peer(io_ref, enc, http1_chunked_response_peer::end_mode_type::terminal_gate, lhdr);
-            peer.start();
+            scripted_origin peer(io_ref, loop_ref);
             std::optional<ruvia::http_client_response> response;
             std::optional<ruvia::http_client_response_bytes> retained_body;
             std::string collected;
             {
-                const auto url = make_url(peer.port());
-                co_await with_http_client(loop_ref, {.base_url_ = url}, [&](ruvia::http_client& client) -> ruvia::task<void> {
+                const auto url = peer.url();
+                auto exercise = with_http_client(loop_ref, {.base_url_ = url}, [&](ruvia::http_client& client) -> ruvia::task<void> {
                     response.emplace(unwrap_client(co_await client.executor().get("/retained").send()));
                     if (const auto first = unwrap_client(co_await response->body().read())) {
                         collected.append(reinterpret_cast<const char*>(first->data()), first->size());
                     }
-                    peer.release_terminal_chunk();
+                    peer.release();
                     retained_body.emplace(unwrap_client(co_await response->bytes()));
                 });
+                co_await run_response_peer(peer, chunked_gzip_response(enc, lhdr), response_end::terminal_gate, std::move(exercise));
             }
             const auto* hdr_ptr = response->headers().storage_view().data();
             auto headers = std::move(*response).take_headers();
@@ -377,7 +364,6 @@ TEST(Ruvia, http1_response_storage_and_cold_collectors_survive_client_and_expire
             response.reset();
             EXPECT_TRUE(co_await throws_on_await<std::logic_error>(std::move(expired)));
             EXPECT_EQ(headers.find("x-long"), std::optional<std::string_view>(lhdr));
-            peer.wait();
         }(io, loop, expected, encoded, long_header);
     });
 
@@ -456,31 +442,31 @@ TEST(Ruvia, http_client_heads_utf8_connect_error_and_incomplete_shutdown_error) 
         }(io, loop, message);
     });
     EXPECT_FALSE(message.empty());
-    const auto parsed_msg = std::move(ruvia::parse_json<std::string>('"' + message + '"')).value();
-    EXPECT_EQ(parsed_msg, message);
+    const auto parsed_msg = ruvia::parse_json<std::string>('"' + message + '"');
+    ASSERT_TRUE(parsed_msg);
+    EXPECT_EQ(*parsed_msg, message);
 
     // 3. Shutdown keeps incomplete response error observable.
     const auto encoded = large_gzip_response_body();
-    bool observed_close = false;
     ruvia::test::run_on_loop([&](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref&) {
-        return [](asio::io_context& io_ref, ruvia::worker_ref loop_ref, const std::string& enc, bool& close_out) -> ruvia::task<void> {
-            http1_chunked_response_peer peer(io_ref, enc, http1_chunked_response_peer::end_mode_type::wait_for_client_close);
-            peer.start();
-            const auto url = make_url(peer.port());
+        return [](asio::io_context& io_ref, ruvia::worker_ref loop_ref, const std::string& enc) -> ruvia::task<void> {
+            scripted_origin peer(io_ref, loop_ref);
+            const auto url = peer.url();
             const auto is_close = [](const std::optional<std::error_code>& c) {
                 return c == ruvia::make_error_code(ruvia::http_client_errc::closing) || c == std::make_error_code(std::errc::operation_canceled) || c == ruvia::make_error_code(ruvia::http_client_errc::io_error);
             };
             std::optional<ruvia::http_client_response> response;
-            co_await with_http_client(loop_ref, {.base_url_ = url}, [&](ruvia::http_client& client) -> ruvia::task<void> {
+            auto exercise = with_http_client(loop_ref, {.base_url_ = url}, [&](ruvia::http_client& client) -> ruvia::task<void> {
                 response.emplace(unwrap_client(co_await client.executor().get("/incomplete").send()));
-                asio::steady_timer t(io_ref, 50ms);
-                t.async_wait([&client](const std::error_code& e) {
-                    if (!e) {
-                        client.request_stop();
-                    }
-                });
-                EXPECT_TRUE(is_close(co_await client_error_code(response->bytes())));
+                ruvia::task_group reads(loop_ref);
+                auto collect = [&response, &is_close]() -> ruvia::task<void> {
+                    EXPECT_TRUE(is_close(co_await client_error_code(response->bytes())));
+                };
+                reads.spawn(collect());
+                client.request_stop();
+                co_await reads.join();
             });
+            co_await run_response_peer(peer, chunked_gzip_response(enc), response_end::wait_for_client_close, std::move(exercise));
             EXPECT_TRUE(is_close(co_await client_error_code(response->bytes())));
             std::optional<std::error_code> read_error;
             for (;;) {
@@ -500,11 +486,8 @@ TEST(Ruvia, http_client_heads_utf8_connect_error_and_incomplete_shutdown_error) 
                 EXPECT_EQ(completion.error().code(), read_error);
             }
             response.reset();
-            peer.wait();
-            close_out = peer.observed_client_close();
-        }(io, loop, encoded, observed_close);
+        }(io, loop, encoded);
     });
-    EXPECT_TRUE(observed_close);
 }
 
 TEST(Ruvia, client_result_budget_tracks_bytes_json_moves_and_teardown) {

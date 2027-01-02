@@ -1381,6 +1381,18 @@ TEST(Ruvia, http_field_name_list_and_content_type_syntax) {
     EXPECT_FALSE(is_valid_http_content_type_field_value("text/calendar;method=REQUEST;Method=REPLY") || is_valid_http_content_type_field_value("text/plain;component=VEVENT;Component=VTODO"));
 }
 
+TEST(Ruvia, generated_text_delsp_requires_flowed_plain_text) {
+    for (const auto type : {"text/plain;delsp=yes", "text/plain;format=fixed;delsp=no", "text/plain;format=flowed;delsp=maybe", "text/csv;format=flowed;DelSp=yes"}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("Content-Type", type)) << type;
+        EXPECT_FALSE(is_valid_http_response_field("Content-Type", type)) << type;
+        EXPECT_TRUE(is_valid_http_content_type_field_value(type)) << type;
+    }
+    EXPECT_TRUE(is_valid_http_response_field("Content-Type", R"(Text/Plain;DelSp=Yes;FORMAT="Flowed")"));
+    EXPECT_TRUE(is_valid_http_request_application_field("Content-Type", "text/plain;format=flowed;delsp=no"));
+    EXPECT_TRUE(is_valid_http_request_application_field("Accept", "text/plain;delsp=yes"));
+    EXPECT_TRUE(is_valid_http_response_field("Content-Type", "application/example;delsp=yes"));
+}
+
 TEST(Ruvia, csv_header_is_optional_and_uses_registered_values) {
     for (const auto type : {"text/csv", "text/csv;header=present", R"(Text/CSV;HEADER="ab\sent")"}) {
         EXPECT_TRUE(is_valid_http_content_type_field_value(type)) << type;

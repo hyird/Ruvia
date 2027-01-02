@@ -220,20 +220,22 @@ tl::expected<prepared_response<true>, http_response_head_error> request_stream_r
     return prepare_impl<true>(options);
 }
 
-task<tl::expected<response_send_result, http_response_head_error>> request_stream_response::send(prepared_response<false>&& candidate, operation_options operation) const {
-    if (candidate.owner_ != owner_) {
+template <bool streaming>
+void prepared_response<streaming>::claim(request_stream& owner) {
+    if (owner_ != &owner) {
         throw std::logic_error("prepared response is consumed or belongs to a different request");
     }
-    candidate.owner_ = nullptr;
+    expire();
+}
+
+task<tl::expected<response_send_result, http_response_head_error>> request_stream_response::send(prepared_response<false>&& candidate, operation_options operation) const {
+    candidate.claim(*owner_);
     auto send = owner_->response_.send(std::move(candidate.response_), std::move(operation), detail::response_stream_channel::policy_state::applied);
     return owner_->operation_scope_.attach(checked_submission(owner_->exchange_context(), std::move(send)));
 }
 
 task<tl::expected<std::optional<response_stream_writer>, http_response_head_error>> request_stream_response::commit(prepared_response<true>&& candidate, operation_options operation) const {
-    if (candidate.owner_ != owner_) {
-        throw std::logic_error("prepared response is consumed or belongs to a different request");
-    }
-    candidate.owner_ = nullptr;
+    candidate.claim(*owner_);
     return owner_->operation_scope_.attach(commit_candidate(owner_->exchange_context(), owner_->response_, std::move(candidate.response_), std::move(operation)));
 }
 

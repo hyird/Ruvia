@@ -175,14 +175,16 @@ task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(redi
         read_stop.emplace(owner_.worker_, operation_options{.stop_token_ = operation.stop_token_}, function_ref<void() noexcept>::from_member<&redis_subscription_connection::cancel>(*this), "redis subscription read");
     } catch (const std::system_error& error) {
         if (error.code() == std::errc::operation_canceled) {
-            // An already-stopped token: nothing was read, the subscription stays open.
+            if (observe_closed()) {
+                co_return std::nullopt;
+            }
+            // Only the read token stopped: nothing was read, the subscription stays open.
             throw redis_error(backend_error_code::cancelled, "redis subscription read cancelled");
         }
         throw;
     }
-    // Arming can deliver a stop inline if it races the initial token check.
-    if (read_stop->interrupted()) {
-        throw redis_error(backend_error_code::cancelled, "redis subscription read cancelled");
+    if (observe_closed()) {
+        co_return std::nullopt;
     }
     const operation_deadline timeout_value(override_operation_options(options_, {.timeout_ = operation.timeout_}).timeout_);
     // Release the previous event's storage before checking the deadline or
@@ -238,9 +240,9 @@ task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(redi
         if (closed_ && closed_reason_ == client_abort_reason::timeout) {
             throw redis_error(backend_error_code::timeout, "redis subscription idle probe timed out");
         }
-        // This read's own stop request closed the connection: unlike the
-        // subscription's token, it is a failed read, not the end of the stream.
-        if (read_stop->interrupted() && closed_reason_ == client_abort_reason::cancelled) {
+        // A subscription stop ends the stream even if the same token also
+        // interrupted this read. Only a read-specific stop is a failed read.
+        if (read_stop->interrupted() && closed_reason_ == client_abort_reason::cancelled && !options_.stop_token_.stop_requested()) {
             throw redis_error(backend_error_code::cancelled, "redis subscription read cancelled");
         }
         if (failure != nullptr) {

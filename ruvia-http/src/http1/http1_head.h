@@ -106,6 +106,19 @@ struct http1_field_slice final {
     return length;
 }
 
+// Message heads and nonempty trailers end with CRLF CRLF (RFC 9112
+// §§2.1, 7.1). Only ask for more bytes if that suffix can still fit.
+[[nodiscard]] inline bool http1_section_can_finish(std::string_view prefix) noexcept {
+    if (prefix.size() <= max_http_header_bytes - 4) {
+        return true;
+    }
+    if (prefix.size() >= max_http_header_bytes) {
+        return false;
+    }
+    const auto remaining = max_http_header_bytes - prefix.size();
+    return prefix.ends_with("\r\n\r") || (remaining >= 2 && prefix.ends_with("\r\n")) || (remaining == 3 && prefix.ends_with('\r'));
+}
+
 struct http1_field_section_scan final {
     std::size_t head_bytes_{std::string_view::npos};
     std::size_t lines_{0};

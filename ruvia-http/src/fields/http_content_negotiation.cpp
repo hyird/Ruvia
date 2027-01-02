@@ -89,6 +89,10 @@ namespace {
     return read_quoted_text(right, rhs, rhs_char) != quoted_text_step::byte;
 }
 
+[[nodiscard]] bool parameter_is(std::string_view actual, std::string_view expected) noexcept {
+    return !actual.empty() && http_media_parameter_value_equals(actual, expected, true);
+}
+
 // RFC 6350 §§3.1, 10.1: a vCard charset constraint cannot override UTF-8.
 // An absent parameter is distinct from an explicitly empty quoted value.
 [[nodiscard]] bool valid_vcard_charset(std::string_view value) noexcept {
@@ -252,15 +256,12 @@ struct http_media_type_parameters final {
         if (parts.equals("text", "plain")) {
             // RFC 3676 §4: only Flowed opts out of Fixed, and only Yes
             // opts out of DelSp=No on flowed text.
-            const auto is_value = [](std::string_view actual, std::string_view expected) noexcept {
-                return !actual.empty() && http_media_parameter_value_equals(actual, expected, true);
-            };
             if (http_ascii_equals_ignore_case(name, "format")) {
-                return http_media_parameter_value_equals(is_value(parameter_value, "flowed") ? "flowed" : "fixed", value, true);
+                return parameter_is(value, parameter_is(parameter_value, "flowed") ? "flowed" : "fixed");
             }
             if (http_ascii_equals_ignore_case(name, "delsp")) {
-                return is_value(value_for("format"), "flowed") &&
-                    http_media_parameter_value_equals(is_value(parameter_value, "yes") ? "yes" : "no", value, true);
+                return parameter_is(value_for("format"), "flowed") &&
+                    parameter_is(value, parameter_is(parameter_value, "yes") ? "yes" : "no");
             }
             if (charset && parameter_value.empty()) {
                 parameter_value = "US-ASCII";  // RFC 6657 §4.
@@ -1018,7 +1019,8 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
     }
     // RFC 9110 §8.3.3: the boundary identifies the parts of an actual
     // representation, not a media type advertised in Accept-Patch.
-    if (use == http_media_type_use::content_type && http_ascii_equals_ignore_case(parts.type_, "multipart")) {
+    const bool representation = use == http_media_type_use::content_type || use == http_media_type_use::generated_content_type;
+    if (representation && http_ascii_equals_ignore_case(parts.type_, "multipart")) {
         const auto boundary = multipart_boundary_from_parameters(suffix, parts.subtype_);
         return boundary && (enclosing_boundary.empty() || !boundary->value().starts_with(enclosing_boundary));
     }
@@ -1036,6 +1038,15 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
     if (use == http_media_type_use::syntax) {
         return true;
     }
+    // RFC 3676 §4: DelSp is defined only for flowed plain text. Keep
+    // receipt tolerant and allow advertisements to constrain DelSp alone.
+    if (use == http_media_type_use::generated_content_type && http_ascii_equals_ignore_case(parts.type_, "text")) {
+        const auto delsp = parameters.value_for("delsp");
+        if (!delsp.empty()) {
+            return http_ascii_equals_ignore_case(parts.subtype_, "plain") && parameter_is(parameters.value_for("format"), "flowed") &&
+                (parameter_is(delsp, "yes") || parameter_is(delsp, "no"));
+        }
+    }
     if (parts.equals("text", "csv")) {
         const auto header = parameters.value_for("header");
         return header.empty() || valid_http_csv_header(header);
@@ -1043,7 +1054,7 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
     if (parts.equals("text", "vcard")) {
         return valid_vcard_charset(parameters.value_for("charset"));
     }
-    if (use != http_media_type_use::content_type) {
+    if (!representation) {
         return true;
     }
     const auto nonempty = [](std::string_view value) noexcept {

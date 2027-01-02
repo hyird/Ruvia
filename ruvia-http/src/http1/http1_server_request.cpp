@@ -201,7 +201,8 @@ http1_server_request_parse_result http1_server_request_parser::parse(borrowed_te
         if (scan.bare_lf_) {
             return fail(http_parse_error::invalid_header);
         }
-        if (buffer.size() >= max_http_header_bytes) {
+        // Keep the method/target distinction until the request line is known.
+        if (request_line_end_ == 0 ? buffer.size() >= max_http_header_bytes : !detail::http1_section_can_finish(prefix)) {
             return fail(classify_head_cap(prefix, leading_bytes_, request_line_end_));
         }
         // Even a one-byte line per LF fits below the head byte cap.

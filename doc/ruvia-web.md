@@ -1573,7 +1573,7 @@ ruvia::task<void> proxy(ruvia::request_stream& stream) {
 
 #### `request_stream`（及分面 `request_stream_response`）
 
-需要选择错误策略时，用 `response().prepare(options)`、`prepare(body, options)` 或 `prepare_stream(options)`。同步返回 `tl::expected`，失败不选中响应、不写网络。成功结果拥有只读响应，绑定本次请求，只能消费一次。正文可以是 `outbound_bytes` 或移动的 `response_body_sequence`。
+需要选择错误策略时，用 `response().prepare(options)`、`prepare(body, options)` 或 `prepare_stream(options)`。同步返回 `tl::expected`，失败不选中响应、不写网络。成功结果拥有只读响应，绑定本次请求，只能消费一次。请求结束后即使保留或移动了结果，也不能在后续请求中提交；重复或跨请求调用 `send()` / `commit()` 同步抛 `std::logic_error`，不选中响应。正文可以是 `outbound_bytes` 或移动的 `response_body_sequence`。
 
 ```cpp
 ruvia::response_headers fields;
@@ -1738,7 +1738,7 @@ if (auto writer = co_await c.response().stream().commit()) {
 源码：[`websocket.h`](../ruvia-web/include/ruvia/websocket.h)
 
 - **两种角色一个类型**：服务端路由处理器参数 `(upgraded_context&, websocket&)`、`request_stream::accept_websocket()` 与客户端 `http_client_websocket_request::connect()`（返回 `tl::expected<websocket, http_client_failure>`，见 [`"ruvia/http_client.h"`](#api-http-client-h)）都交付 `websocket`；服务端会话借用请求寿命，客户端返回拥有型句柄。
-- **统一值错误**：所有异步 I/O 方法（`read` / `read_owned` / `text` / `binary` / `ping` / `pong` / `send_borrowed` / `close` 以及 `websocket_message_writer::write` / `finish`）统一返回 `task<tl::expected<..., std::error_code>>`，将远端 I/O、超时、取消、客户端未经 Close 的 EOF（`http_client_errc::websocket_eof_before_close`）等远端运行时失败以 `std::error_code` 值返回；本地前置违约（移后空态、单车道并发、非正超时、跨 Worker 等）同步抛异常。
+- **统一值错误**：所有异步 I/O 方法（`read` / `read_owned` / `text` / `binary` / `ping` / `pong` / `send_borrowed` / `close` 以及 `websocket_message_writer::write` / `finish`）统一返回 `task<tl::expected<..., std::error_code>>`，将远端 I/O、超时、取消、客户端未经 Close 的 EOF（`http_client_errc::websocket_eof_before_close`）等远端运行时失败以 `std::error_code` 值返回。移后空态等在调用时检查；通道冲突在占用通道时抛 `std::logic_error`，具体时机见下文。
 - **协议承载**：服务端支持 HTTP/1.1 `Upgrade: websocket`、HTTP/2 扩展 CONNECT（RFC 8441）与 HTTP/3 扩展 CONNECT（RFC 9220），路由代码统一。
 - **升级寿命**：服务端 WebSocket / CONNECT 的提交回调与会话由同一升级协程持有；异常上抛前先完成已建立会话的关闭与回收。
 - **握手写出**：HTTP/1.1 直接散写协议计划的稳定首部切片，不额外拼接完整首部；需要 `100 Continue` 时先于 `101` 写出。
@@ -1773,7 +1773,7 @@ ruvia::task<void> echo(ruvia::upgraded_context&, ruvia::websocket& ws) {
 }
 ```
 
-- **通道与 `send_borrowed(websocket_message)` 同步锁读车道**：同一时刻最多一个读取与一个输出操作，同方向重叠启动同步抛 `std::logic_error`；读者可与写者重叠并在消息边界轮询控制帧。注意：普通 `text()` / `binary()` 未启动的冷任务不占用通道，但 **`send_borrowed(message)` 因零拷贝借用底层读缓冲，在构造冷 `task` 返回前即同步锁定读车道**——在该冷任务 `co_await` 完成或销毁前发起 `read()` 或 `close()`（或在已有挂起读取时调用 `send_borrowed`）会立即同步抛 `std::logic_error`。
+- **通道与 `send_borrowed(websocket_message)` 同步锁读车道**：同一时刻最多一个读取与一个输出操作，同方向重叠启动抛 `std::logic_error`；读者可与写者重叠并在消息边界轮询控制帧。普通 `text()` / `binary()` 未启动的冷任务不占用通道，但 **`send_borrowed(message)` 因零拷贝借用底层读缓冲，在构造冷 `task` 返回前即同步锁定读车道**。直到该任务完成或销毁，启动 `read()` 或 `close()` 任务会抛 `std::logic_error`；已有挂起读取时调用 `send_borrowed()` 则在返回任务前同步抛出。
 - **结束信号**：服务端会话（路由参数 `websocket&`、`accept_websocket()`）的 `read()` 返回含 `std::nullopt` 的成功 `tl::expected` 是正常结束：双方关闭握手完成、传输 EOF（未收到 Close 帧，`termination()` 为 `eof`）、拒收帧、`abort()`、心跳或关闭超时；原因由 `termination()` 区分，首个原因胜出。
 - **读取取消与 EOF**：服务端 WebSocket、原始连接和隧道在交付 EOF 前若已收到本次读取的停止或超时信号，先报告读取中断。下一次读取仍能观察到 EOF。
 - **客户端 EOF**：`http_client_websocket_request::connect()` 返回的会话在对端未发送 Close 帧即结束传输（`termination()` 为 `eof`）时，观察到该结束的 `read()` 与 `close()` 返回 `tl::unexpected(make_error_code(http_client_errc::websocket_eof_before_close))`（[客户端错误](#api-http-client-types-h)）。
@@ -4407,7 +4407,7 @@ while (auto event = co_await sub.read()) {
 | 情形 | 结果 |
 | --- | --- |
 | 收到确认或消息 | 返回事件 |
-| 订阅被 `abort()`、自身令牌或 worker 关闭结束 | `std::nullopt` |
+| 订阅被 `abort()`、自身令牌或 worker 关闭结束 | `std::nullopt`，包括在途读取与订阅令牌同时取消 |
 | 尚未完成任何订阅 | 抛 `std::logic_error` |
 | 服务端关闭连接 | 抛 `redis_error(io_error)` |
 | 错误回复（如频道被拒） | 抛 `redis_error(command_failed)`，连接保持打开 |
@@ -4415,7 +4415,7 @@ while (auto event = co_await sub.read()) {
 | 空闲探活无应答 | 关闭连接，抛 `redis_error(timeout)` |
 | `operation.timeout_` 非正 | 调用处抛 `std::invalid_argument` |
 | `operation.stop_token_` 启动前已停止 | 抛 `redis_error(cancelled)`，订阅保持打开 |
-| 启动后 `operation` 或订阅超时 / 取消 | 关闭连接（中途中断的 Redis 连接不复用），抛 `redis_error(timeout)` / `redis_error(cancelled)` |
+| 启动后读取超时或仅本次读取令牌取消 | 关闭连接（中途中断的 Redis 连接不复用），抛 `redis_error(timeout)` / `redis_error(cancelled)` |
 
 - **逐次选项**：`operation` 只约束本次读取，超时只能收紧订阅自身超时；其令牌只取消本次读取，订阅自身令牌仍以 `std::nullopt` 结束事件流。
 - **关闭后**：订阅关闭后 `read()` 返回 `std::nullopt`，订阅命令抛 `redis_error(closing)`。

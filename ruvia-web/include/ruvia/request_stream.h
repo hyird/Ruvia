@@ -52,7 +52,8 @@ class prepared_response final {
 public:
     prepared_response(prepared_response&& other) noexcept :
         owner_(std::exchange(other.owner_, nullptr)),
-        response_(std::move(other.response_)) {}
+        response_(std::move(other.response_)),
+        registration_(std::move(other.registration_), *this) {}
 
     [[nodiscard]] const http_response& response() const& noexcept RUVIA_LIFETIMEBOUND {
         return response_;
@@ -61,12 +62,22 @@ public:
 
 private:
     friend class request_stream_response;
-    prepared_response(request_stream& owner, http_response&& response) noexcept :
+    prepared_response(request_stream& owner, http_response&& response) :
         owner_(&owner),
-        response_(std::move(response)) {}
+        response_(std::move(response)),
+        registration_(detail::context_operation_scope(owner), *this) {
+        registration_.require_active();
+    }
+
+    void claim(request_stream& owner);
+    void expire() noexcept {
+        owner_ = nullptr;
+    }
 
     request_stream* owner_;
     http_response response_;
+    // A later request may reuse the same coroutine frame address.
+    capability_registration<&prepared_response::expire> registration_;
 };
 
 // Response selection, streaming, and file facet returned by

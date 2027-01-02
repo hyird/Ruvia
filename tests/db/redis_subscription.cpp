@@ -401,6 +401,23 @@ TEST(Ruvia, redis_subscription_host_shutdown_joins_pending_read_and_preserves_ev
     });
 }
 
+TEST(Ruvia, redis_subscription_bound_stop_also_cancelling_read_ends_stream) {
+    run_pubsub([](ruvia::redis_client& client, pubsub_peer&) -> ruvia::task<void> {
+        ruvia::stop_source stop;
+        auto sub = client.executor().with_options({.stop_token_ = stop.token()}).subscription();
+        co_await sub.subscribe("silent");
+        co_await expect_conf(sub, ruvia::redis_pubsub_confirmation_kind::subscribed, "silent", 1);
+        ruvia::task_group readers(client.worker());
+        const auto read = [&sub, &stop]() -> ruvia::task<void> {
+            EXPECT_FALSE((co_await sub.read({.stop_token_ = stop.token()})).has_value());
+        };
+        readers.spawn(read());
+        stop.request_stop();
+        co_await readers.join();
+        co_await expect_redis_error(sub.unsubscribe(), ruvia::backend_error_code::cancelled);
+    });
+}
+
 TEST(Ruvia, redis_subscription_foreign_stop_ends_stream_before_worker_dispatch) {
     run_pubsub([](ruvia::redis_client& client, pubsub_peer&) -> ruvia::task<void> {
         ruvia::stop_source stop;

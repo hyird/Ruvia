@@ -108,6 +108,9 @@ public:
             throw std::logic_error("Asio completion cannot be awaited twice");
         }
         try {
+            if (detail::is_null_callable(initiate_)) {
+                throw std::invalid_argument("async_asio requires a callable initiation");
+            }
             if constexpr (worker_bound) {
                 if (!worker_.is_current()) {
                     throw std::logic_error("worker-bound async_asio must be awaited on its bound worker");
@@ -219,12 +222,15 @@ private:
             if (owner == nullptr) {
                 std::terminate();
             }
+            // Constructing the result can retire this handler and reuse its
+            // storage for another operation, even when construction throws.
+            const auto continuation = continuation_;
             try {
                 owner->outcome_.template emplace<1>(ec, std::forward<value_type>(value));
             } catch (...) {
                 owner->outcome_.template emplace<0>(std::current_exception());
             }
-            owner->publish(continuation_);
+            owner->publish(continuation);
         }
 
         asio_completion_awaiter* owner_;

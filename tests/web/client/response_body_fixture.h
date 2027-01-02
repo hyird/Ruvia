@@ -6,7 +6,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <future>
 #include <initializer_list>
 #include <stdexcept>
 #include <string>
@@ -24,6 +23,7 @@
 #include <asio/use_awaitable.hpp>
 #include <asio/write.hpp>
 
+#include "http_client_fixture.h"
 #include "ruvia/http_content_codec.h"
 #include "ruvia/http_content_coding.h"
 #include "ruvia/move_only_function.h"
@@ -125,100 +125,66 @@ private:
     return std::string(result_value->data(), result_value->size());
 }
 
-class http1_chunked_response_peer final {
-public:
-    enum class end_mode_type : unsigned char { terminal_gate,
-        wait_for_client_close };
+using ruvia::http_client_test::http_client_pool_test::scripted_origin;
 
-    explicit http1_chunked_response_peer(asio::io_context& io, std::string_view encoded, end_mode_type end_mode = end_mode_type::terminal_gate, std::string_view long_header = {}) :
-        io_(io),
-        acceptor_(io, {asio::ip::make_address("127.0.0.1"), 0}),
-        gate_(io),
-        encoded_(encoded),
-        long_header_(long_header),
-        end_mode_(end_mode),
-        done_(done_promise_.get_future()) {}
-
-    void start() {
-        asio::co_spawn(io_, serve(), [this](std::exception_ptr failure) {
-            failure_ = failure;
-            done_promise_.set_value();
-        });
+[[nodiscard]] inline std::string chunked_gzip_response(std::string_view encoded, std::string_view long_header = {}) {
+    std::array<char, 2 * sizeof(std::size_t)> chunk_size{};
+    const auto [chunk_end, chunk_error] = std::to_chars(chunk_size.data(), chunk_size.data() + chunk_size.size(), encoded.size(), 16);
+    if (chunk_error != std::errc{}) {
+        throw std::runtime_error("HTTP/1 peer could not format chunk size");
     }
-
-    [[nodiscard]] std::uint16_t port() const {
-        return acceptor_.local_endpoint().port();
+    std::string response{"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\nTrailer: X-End\r\nConnection: close\r\n"};
+    if (!long_header.empty()) {
+        response.append("X-Long: ").append(long_header).append("\r\n");
     }
+    response.append("\r\n").append(chunk_size.data(), chunk_end).append("\r\n").append(encoded).append("\r\n");
+    return response;
+}
 
-    void release_terminal_chunk() {
-        release_requested_ = true;
-        gate_.cancel();
-    }
+enum class response_end : std::uint8_t { terminal_gate,
+    wait_for_client_close };
 
-    [[nodiscard]] bool observed_client_close() const noexcept {
-        return observed_client_close_;
-    }
-
-    void wait() {
-        if (done_.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-            throw std::runtime_error("HTTP/1 peer did not finish");
-        }
-        done_.get();
-        if (failure_ != nullptr) {
-            std::rethrow_exception(failure_);
-        }
-    }
-
-private:
-    asio::awaitable<void> serve() {
-        auto socket = co_await acceptor_.async_accept(asio::use_awaitable);
-        asio::streambuf request;
-        co_await asio::async_read_until(socket, request, "\r\n\r\n", asio::use_awaitable);
-        std::array<char, 2 * sizeof(std::size_t)> chunk_size{};
-        const auto [chunk_end, chunk_error] = std::to_chars(chunk_size.data(), chunk_size.data() + chunk_size.size(), encoded_.size(), 16);
-        if (chunk_error != std::errc{}) {
-            throw std::runtime_error("HTTP/1 peer could not format chunk size");
-        }
-        std::string response{"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\nTrailer: X-End\r\nConnection: close\r\n"};
-        if (!long_header_.empty()) {
-            response.append("X-Long: ").append(long_header_).append("\r\n");
-        }
-        response.append("\r\n").append(chunk_size.data(), chunk_end).append("\r\n").append(encoded_).append("\r\n");
-        co_await asio::async_write(socket, asio::buffer(response), asio::use_awaitable);
-
-        if (end_mode_ == end_mode_type::wait_for_client_close) {
-            std::array<char, 1024> input{};
-            std::error_code error;
-            while (co_await socket.async_read_some(asio::buffer(input), asio::redirect_error(asio::use_awaitable, error))) {
-            }
-            observed_client_close_ = error == asio::error::eof || error == asio::error::connection_reset || error == asio::error::operation_aborted;
-            co_return;
-        }
-        if (!release_requested_) {
-            gate_.expires_after(std::chrono::seconds(5));
-            std::error_code gate_error;
-            co_await gate_.async_wait(asio::redirect_error(asio::use_awaitable, gate_error));
-            if (gate_error != asio::error::operation_aborted) {
-                throw std::runtime_error("HTTP/1 terminal-chunk gate expired");
-            }
-        }
+inline asio::awaitable<void> serve_response(scripted_origin& peer, std::string response, response_end end) {
+    auto socket = co_await peer.acceptor().async_accept(asio::use_awaitable);
+    auto watched = peer.watch_scoped(socket.lowest_layer());
+    (void)co_await ruvia::http_client_test::read_http_head(socket);
+    if (end == response_end::terminal_gate) {
+        co_await ruvia::http_client_test::write_bytes(socket, response);
+        co_await peer.wait_for_release();
         constexpr std::string_view terminal = "0\r\nX-End: retained\r\n\r\n";
-        co_await asio::async_write(socket, asio::buffer(terminal), asio::use_awaitable);
-        std::error_code ignored;
-        socket.shutdown(asio::ip::tcp::socket::shutdown_send, ignored);
+        co_await ruvia::http_client_test::write_bytes(socket, terminal);
+        co_return;
     }
+    // Closing a backpressured connection may interrupt the write itself.
+    std::error_code error;
+    co_await asio::async_write(socket, asio::buffer(response), asio::redirect_error(asio::use_awaitable, error));
+    if (!error) {
+        error = co_await ruvia::http_client_test::drain_until_error(socket);
+    }
+    if (error != asio::error::eof && error != asio::error::connection_reset && error != asio::error::broken_pipe && error != asio::error::connection_aborted) {
+        throw std::system_error(error, "waiting for the HTTP client to close");
+    }
+}
 
-    asio::io_context& io_;
-    asio::ip::tcp::acceptor acceptor_;
-    asio::steady_timer gate_;
-    std::string encoded_{};
-    std::string long_header_{};
-    end_mode_type end_mode_;
-    std::promise<void> done_promise_;
-    std::future<void> done_;
-    std::exception_ptr failure_;
-    bool release_requested_{false};
-    bool observed_client_close_{false};
-};
+inline ruvia::task<void> run_response_peer(scripted_origin& peer, std::string response, response_end end, ruvia::task<void> exercise) {
+    peer.start(serve_response(peer, std::move(response), end));
+    std::exception_ptr failure;
+    try {
+        co_await std::move(exercise);
+    } catch (...) {
+        failure = std::current_exception();
+        peer.close_all();
+    }
+    try {
+        co_await peer.join();
+    } catch (...) {
+        if (!failure) {
+            throw;
+        }
+    }
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+}
 
 }  // namespace response_body_test

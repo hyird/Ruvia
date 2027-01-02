@@ -890,6 +890,14 @@ TEST(RuviaDeathTest, function_ref_borrowed_owner_terminates_when_reset) {
         ::testing::ExitedWithCode(EXIT_SUCCESS), "");
 }
 
+TEST(Ruvia, asio_completion_rejects_empty_initiation_and_spends_attempt) {
+    using handler = ruvia::move_only_function<void(std::error_code)>;
+    void (*initiate)(handler) = nullptr;
+    auto operation = ruvia::async_asio(initiate);
+    EXPECT_THROW((void)operation.await_suspend(std::noop_coroutine()), std::invalid_argument);
+    EXPECT_THROW((void)operation.await_suspend(std::noop_coroutine()), std::logic_error);
+}
+
 TEST(Ruvia, asio_completion_binds_worker_before_moving_initiation) {
     struct release_endpoint final {
         explicit release_endpoint(ruvia::worker_ref& endpoint) noexcept :
@@ -912,6 +920,46 @@ TEST(Ruvia, asio_completion_binds_worker_before_moving_initiation) {
         const auto result = operation.await_resume();
         ASSERT_TRUE(result.ok());
         EXPECT_EQ(result.value(), 42);
+    });
+}
+
+TEST(Ruvia, asio_completion_preserves_continuation_when_result_reuses_handler_slot) {
+    struct result final {
+        explicit result(ruvia::function_ref<void()> replace) {
+            replace();
+        }
+    };
+
+    ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {
+        // Both operations use one driver slot. Constructing the first result
+        // starts the next read before the first handler returns.
+        std::shared_ptr<void> storage;
+        ruvia::move_only_function<void(ruvia::function_ref<void()>)> complete;
+        const auto initiate = [&storage, &complete](auto handler) {
+            using slot = std::optional<decltype(handler)>;
+            if (!storage) {
+                auto pending = std::make_shared<slot>();
+                storage = pending;
+                complete = [pending](ruvia::function_ref<void()> replace) {
+                    (**pending)(std::error_code{}, replace);
+                };
+            }
+            std::static_pointer_cast<slot>(storage)->emplace(std::move(handler));
+        };
+        auto first = ruvia::async_asio<result>(initiate);
+        auto second = ruvia::async_asio<result>(initiate);
+        bool resumed = false;
+        auto continuation = ruvia::test::worker_queue_tests::record_resume(resumed, worker);
+        ASSERT_TRUE(first.await_suspend(continuation.handle_));
+        auto replace = [&second] {
+            EXPECT_TRUE(second.await_suspend(std::noop_coroutine()));
+        };
+        complete(replace);
+        EXPECT_TRUE(resumed);
+        EXPECT_TRUE(first.await_resume().ok());
+        auto finish = [] {};
+        complete(finish);
+        EXPECT_TRUE(second.await_resume().ok());
     });
 }
 

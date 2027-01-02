@@ -938,7 +938,7 @@ bool request_field_state::valid_value(http_field_kind kind, std::string_view val
             return application_role_ == http_field_list_role::recipient || valid_token_list(value, application_role_);
         case http_field_kind::content_type:
             // Recipients interpret media types at the application boundary.
-            return application_role_ == http_field_list_role::recipient || is_valid_http_content_type_field_value(value);
+            return application_role_ == http_field_list_role::recipient || valid_http_media_type(value, http_media_type_use::generated_content_type);
         case http_field_kind::content_encoding:
             // Admission leaves received metadata to the decoder. Forwarding
             // validates the recipient list grammar, not arbitrary nonempty text.
@@ -1273,7 +1273,7 @@ bool valid_response_field_value(const http_field_classification& field, std::str
             // RFC 9110 §§11.6.3, 11.7.3: only auth-param, no scheme or token68.
             return role == http_field_list_role::recipient || valid_generated_auth_params(value);
         case http_field_kind::content_type:
-            return role == http_field_list_role::sender ? is_valid_http_content_type_field_value(value) : valid_http_media_type(value, http_media_type_use::syntax);
+            return valid_http_media_type(value, role == http_field_list_role::sender ? http_media_type_use::generated_content_type : http_media_type_use::syntax);
         case http_field_kind::content_encoding:
             return is_valid_http_content_encoding_field_value(value, role);
         case http_field_kind::trailer:

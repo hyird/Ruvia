@@ -363,7 +363,7 @@ TEST(RuviaHttpPublicApi, multipart_range_plans_ordering_cloning_spilling_and_ext
     mt.assign(mt.size(), 'x');
     bd.assign(bd.size(), 'x');
     EXPECT_TRUE(owned.content_type() == "multipart/byteranges; boundary=\"range boundary\"" && materialize_multipart(owned, "0123456789") == "--range boundary\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Range: bytes 8-9/10\r\n\r\n89\r\n--range boundary\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Range: bytes 0-1/10\r\n\r\n01\r\n--range boundary--\r\n");
-    for (const auto invalid : {"text/plain\r\nX-Evil: yes", " text/plain", "text/plain; charset=utf-8\t"}) {
+    for (const auto invalid : {"text/plain\r\nX-Evil: yes", " text/plain", "text/plain; charset=utf-8\t", "text/plain;delsp=yes"}) {
         EXPECT_THROW((void)ruvia::make_http_multipart_byte_range_plan(two, 10, invalid, "parts"), std::invalid_argument);
         EXPECT_FALSE(ruvia::compute_http_byte_range_content_length(two, 10, invalid, "parts"));
         EXPECT_THROW((void)ruvia::http_byte_range_slicer(ruvia::resolve_http_byte_range_set("bytes=0-1", 10), 10, invalid), std::invalid_argument);

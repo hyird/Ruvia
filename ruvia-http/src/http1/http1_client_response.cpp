@@ -246,7 +246,7 @@ http1_client_response_parse_result http1_client_response_parser::parse(std::stri
         if (scan.bare_lf_) {
             return fail(http1_client_response_parse_error::invalid_header);
         }
-        if (buffer.size() >= max_http_header_bytes) {
+        if (!detail::http1_section_can_finish(buffer)) {
             return fail(http1_client_response_parse_error::header_too_large);
         }
         header_scan_offset_ = buffer.size();

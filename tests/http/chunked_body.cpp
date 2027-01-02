@@ -132,6 +132,10 @@ TEST(Ruvia, chunked_body_decoder_failures_bare_lf_quota_reset_and_replay) {
     EXPECT_TRUE(ruvia::make_http_protocol_error(http1_chunk_decode_error::invalid_framing).status() == ruvia::http_status::bad_request && ruvia::make_http_protocol_error(http1_chunk_decode_error::body_limit_exceeded).status() == ruvia::http_status::content_too_large && ruvia::make_http_protocol_error(http1_chunk_decode_error::framing_limit_exceeded).status() == ruvia::http_status::content_too_large);
 
     // Fragmented bare LF in partial size line & after chunk data; incomplete CRLF leaves CR unconsumed.
+    for (const std::string_view prefix : {"x", "\r", " 1"}) {
+        http1_chunked_body_decoder invalid_size;
+        expect_failure(invalid_size.decode(prefix), http1_chunk_decode_error::invalid_framing);
+    }
     http1_chunked_body_decoder frag_ext;
     const auto p = frag_ext.decode("5;a=");
     EXPECT_TRUE(p.holds<decode_need_input>() && p.consumed_bytes() == 0U);
@@ -311,6 +315,14 @@ TEST(Ruvia, chunked_body_decoder_budgets_unbounded_chunks_and_exact_framing_limi
     ASSERT_TRUE(pending.decode(prefix).holds<decode_need_input>());
     prefix.push_back('0');
     expect_failure(pending.decode(prefix), http1_chunk_decode_error::framing_limit_exceeded);
+
+    std::string trailer = "0\r\nX:";
+    trailer.append(ruvia::max_http_header_bytes - 6, ' ');
+    http1_chunked_body_decoder incomplete;
+    const auto first = incomplete.decode(trailer);
+    ASSERT_TRUE(first.holds<decode_need_input>() && first.consumed_bytes() == 3U);
+    trailer.push_back('x');
+    expect_failure(incomplete.decode(std::string_view(trailer).substr(3)), http1_chunk_decode_error::framing_limit_exceeded);
 
     // Unterminated oversized line & byte cap prioritized before later bare-LF framing error.
     for (const std::string& wire : {"1;x=" + std::string(ruvia::max_http_header_bytes, 'a'), "1;x=" + std::string(ruvia::max_http_header_bytes, 'a') + "\n\r\n\r\n", "0\r\nX-Trace: " + std::string(ruvia::max_http_header_bytes, 'a') + "\n\r\n\r\n"}) {

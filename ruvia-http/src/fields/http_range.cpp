@@ -63,7 +63,7 @@ using range_type_buffer = std::array<char, range_type_prefix.size() + detail::ma
 
 [[nodiscard]] bool valid_range_media_type(std::string_view media_type, std::string_view boundary = {}) noexcept {
     // Part headers copy this value verbatim, without a field-line normalizer.
-    return media_type.empty() || (!is_http_ows_char(media_type.front()) && !is_http_ows_char(media_type.back()) && detail::valid_http_media_type(media_type, detail::http_media_type_use::content_type, boundary));
+    return media_type.empty() || (!is_http_ows_char(media_type.front()) && !is_http_ows_char(media_type.back()) && detail::valid_http_media_type(media_type, detail::http_media_type_use::generated_content_type, boundary));
 }
 
 [[nodiscard]] bool valid_multipart_range_fields(std::string_view media_type, std::string_view boundary) noexcept {

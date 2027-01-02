@@ -3085,6 +3085,7 @@ Fail-Closed 默认语义：
 
 - `http_media_type_only(value)`：返回第一个 `;` 之前、去除 OWS 的媒体类型部分（不做小写化）。视图借用输入；参数为 `borrowed_text`，因此拥有型字符串临时量无法传入。
 - `is_valid_http_content_type_field_value(value)`：校验单个 `Content-Type` 值（RFC 9110 §8.3）：`type/subtype` 均为 token（不允许通配）；允许空分号参数槽；非空参数必须是 `name=value`，`=` 两侧无空白，值为 token 或 quoted-string，最多 64 个。参数名不得重复，`text/calendar` 的 `component` 和 `optinfo` 除外（RFC 5545 §8.1）。
+- 本地生成 `text/*` 的 `Content-Type` 时，仅 `text/plain; format=flowed` 可以带 `DelSp`，值为 `Yes` 或 `No`，忽略 ASCII 大小写（[RFC 3676 §4](https://www.rfc-editor.org/rfc/rfc3676.html#section-4)）。这条发送限制也适用于字节范围分段，不用于接收、原样转发或 `Accept` 中的独立参数约束。
 - `text/markdown` 没有默认字符集。生成 `Content-Type` 或解析 multipart 分段时须提供非空 `charset`，例如 `text/markdown; charset=utf-8`。`Accept` 和 `Accept-Patch` 可省略它；协商时 `variant` 忽略 ASCII 大小写（[RFC 7763 §2](https://www.rfc-editor.org/rfc/rfc7763.html#section-2)）。
 - `text/csv` 的 `header` 可省略。生成 `Content-Type`、`Accept`、`Accept-Patch`、`Accept-Query` 或解析 multipart 分段时，若提供该参数，解码后的值只能是 `present` 或 `absent`（[RFC 7111 §5.1](https://www.rfc-editor.org/rfc/rfc7111.html#section-5.1)）。
 - `Accept-Query` 不要求列出 multipart 参数，但会校验显式提供的 `boundary` 及对应子类型的 `type`、`protocol`、`micalg`、`report-type`。例如 `multipart/related;type=text/html` 和 `multipart/related;type="text/html"` 等价（[RFC 10008 §3](https://www.rfc-editor.org/rfc/rfc10008.html#section-3)）。
@@ -3325,6 +3326,7 @@ HTTP/1 分帧值与请求侧连接复用计划：请求解析、客户端响应�
 
 - 前导空行：请求行之前的 CRLF 空行被忽略，计入 `max_http_header_bytes`；裸 LF 报告 `invalid_request_line`（§2.2）。
 - 提前拒绝：请求行在其换行到达时即被分类，首字节不能开始方法 token 时立即报告 `invalid_request_line`；请求行之后任一以裸 LF 结尾的字段行立即报告 `invalid_header`（§2.2），不等待空行、64 KiB 上限或读超时。
+- 请求头和响应头都计入结尾空行。若剩余预算已不足以补齐 `CRLF CRLF`，解析器立即报告超限，不再请求更多输入；已收到的终止符前缀不重复计费。
 - 首部上限：字节上限 `max_http_header_bytes`（64 KiB）与行数上限 `max_http_header_fields`（256）同时生效（见 [`"ruvia/http_field_section_budget.h"`](#api-http-field-section-budget-h)）。到达字节上限时，若合法方法 token 过长以致无法容纳最短请求行，报告 `method_too_long`（`501`）；方法中出现非法字节仍为 `invalid_request_line`（`400`）。目标过长以致无法容纳请求行末尾的空格、版本和 CRLF，报告 `uri_too_long`（`414`，[RFC 9112 §3](https://www.rfc-editor.org/rfc/rfc9112.html#section-3)）。其他首部超限或第 257 个字段行报告 `header_too_large`（`431`）。
 - 版本：`HTTP/1.0` 为 `http10`；`HTTP/1.x`（x 为 1–9）按 HTTP/1.1 处理（RFC 9110 §6.2）；主版本不为 1 报告 `unsupported_http_version`；格式不符报告 `invalid_request_line`。
 - `Host`：HTTP/1.1 缺少 `Host` 报告 `missing_host`；absolute-form 与 authority-form 请求中，`Host` 字段值绑定为请求目标的 authority（§3.2.2、§3.3），应用不会观察到第二个路由事实。
@@ -3506,7 +3508,7 @@ if (const auto* done = result.get_if<ruvia::http1_chunk_decode_complete>()) {
 分帧与上限契约：
 
 - RFC 9112 不限制 chunk 数量；零长度 chunk 结束正文，因此空 chunk 不会重复出现。
-- 每个 chunk-size 行（含扩展）与编码后的 Trailer 区段（含最终空行）各自独立受 `max_http_header_bytes`（64 KiB）约束。搜索在上限处停止，到达上限仍无终止符时报告 `framing_limit_exceeded`，不检查之后的字节。
+- 每个 chunk-size 行（含扩展）与编码后的 Trailer 区段（含最终空行）各自独立受 `max_http_header_bytes`（64 KiB）约束。预算不足以补齐终止符时即报告 `framing_limit_exceeded`，不检查上限之后的字节。chunk-size 首字节不是十六进制数字时立即报告格式错误，不等换行。
 - 同一消息所有 chunk-size 行中超出最短十六进制长度的字节（前导零与 chunk-ext）累计共享一份 `max_http_header_bytes` 预算（RFC 9112 §7.1.1），超出报告 `framing_limit_exceeded`（请求映射为 `413 chunked_framing_too_large`）。允许前缀内的格式错误仍报告 `invalid_framing`。
 - **CRLF 分帧**：chunk-size 行和 chunk 数据分隔符中的裸 LF 到达即被拒绝（RFC 9112 §7.1）；数据后只有 CR 时，保留它并等待 LF。
 - Trailer 区段还须满足 `http_field_section_budget` 字节规则（每字段 `name.size() + value.size() + 4`，结束空行加 2；见 [`"ruvia/http_field_section_budget.h"`](#api-http-field-section-budget-h) 的 `http_trailer_section_budget()`）。obs-fold 按 `obs_fold_` 处理，禁止字段按 `trailer_message_` 丢弃。

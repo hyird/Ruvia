@@ -1075,6 +1075,14 @@ TEST(Ruvia, http1_parse_head_byte_and_field_count_limits) {
         }
     }
 
+    std::string partial = "GET / HTTP/1.1\r\nHost: x\r\nX-Pad: ";
+    partial.resize(ruvia::max_http_header_bytes - 4, 'p');
+    for (const std::string_view suffix : {"p", "p\r", "p\r\n"}) {
+        http1_server_request_parser incomplete;
+        const auto wire = partial + std::string(suffix);
+        EXPECT_TRUE(is_failure(incomplete.parse(wire), http_parse_error::header_too_large));
+    }
+
     std::string at_limit = "GET http://origin.test/path HTTP/1.1\r\nX-Pad: ";
     constexpr std::string_view tail = "\r\nHost: proxy.test\r\nX-End: yes\r\n\r\n";
     const auto padding = ruvia::max_http_header_bytes - at_limit.size() - tail.size();

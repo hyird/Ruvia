@@ -204,6 +204,9 @@ http1_chunk_framing_core::pull_step http1_chunk_framing_core::pull(std::string_v
                 const auto line = available.substr(cursor, max_http_header_bytes);
                 const auto line_feed = line.find('\n', size_line_search_offset_);
                 if (line_feed == std::string_view::npos) {
+                    if (!line.empty() && decode_hex_nibble(line.front()) < 0) {
+                        return fail(http1_chunk_decode_error::invalid_framing);
+                    }
                     const auto prefix = line.size() - static_cast<std::size_t>(line.ends_with('\r'));
                     if (line.substr(0, prefix).find('\r', size_line_search_offset_) != std::string_view::npos) {
                         return fail(http1_chunk_decode_error::invalid_framing);
@@ -274,7 +277,7 @@ http1_chunk_framing_core::pull_step http1_chunk_framing_core::pull(std::string_v
                     return fail(http1_chunk_decode_error::invalid_framing);
                 }
                 if (scan.head_bytes_ == std::string_view::npos) {
-                    if (trailer_window.size() >= max_http_header_bytes) {
+                    if (!http1_section_can_finish(trailer_window)) {
                         return fail(http1_chunk_decode_error::framing_limit_exceeded);
                     }
                     trailer_search_offset_ = trailer_window.size();

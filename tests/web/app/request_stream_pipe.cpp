@@ -1,5 +1,6 @@
 #include <array>
 #include <ctime>
+#include <optional>
 #include <semaphore>
 #include <stdexcept>
 #include <utility>
@@ -1038,6 +1039,40 @@ TEST(Ruvia, response_pipe_strips_request_only_fields_and_preserves_received_prod
         for (const auto& request : peer.requests_) {
             EXPECT_EQ(request.find("Via:"), std::string::npos);
         }
+    });
+}
+
+TEST(Ruvia, prepared_responses_cannot_be_submitted_by_a_later_request) {
+    ruvia::test::run_on_loop([](asio::io_context& io, const ruvia::worker_ref& loop, const ruvia::worker_ref&) -> ruvia::task<void> {
+        std::optional<ruvia::prepared_response<false>> buffered;
+        std::optional<ruvia::prepared_response<true>> streamed;
+        (void)co_await with_multi_proto_server(io, loop, {.request_stream_ = [&buffered, &streamed](ruvia::request_stream& req) -> ruvia::task<void> {
+            auto output = req.response();
+            if (req.request().path() == "/prepare") {
+                auto body = output.prepare("previous");
+                auto head = output.prepare_stream();
+                if (!body || !head) {
+                    throw std::runtime_error("valid response preparation failed");
+                }
+                buffered.emplace(std::move(*body));
+                streamed.emplace(std::move(*head));
+                output.set(ruvia::response::text("prepared"));
+                co_return;
+            }
+            if (!buffered || !streamed) {
+                throw std::logic_error("missing previous request candidates");
+            }
+            EXPECT_THROW((void)output.send(std::move(*buffered)), std::logic_error);
+            EXPECT_THROW((void)output.commit(std::move(*streamed)), std::logic_error);
+            output.set(ruvia::response::text("current"));
+        }},
+            false, 3s, [](ruvia::http_server&, auto, ruvia::http_client& client, const client_target& target) -> ruvia::task<void> {
+            SCOPED_TRACE(target.label_);
+            auto first = unwrap_client(co_await client.executor().get("/prepare").send());
+            EXPECT_EQ(co_await read_response_text(first), "prepared");
+            auto second = unwrap_client(co_await client.executor().get("/submit").send());
+            EXPECT_EQ(co_await read_response_text(second), "current");
+        });
     });
 }
 
