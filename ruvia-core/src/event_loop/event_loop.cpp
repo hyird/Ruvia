@@ -78,12 +78,14 @@ public:
             phase_ = phase::cancelled;
             active_gate.swap(active_gate_);
         }
-        // Once cancelled, neither the stop notification nor a deferred
-        // start can touch the callback while its target moves or retires.
-        auto abandoned = std::move(callback_);
-        abandoned = nullptr;
+        // No deferred start can touch the cancelled target. A queued listener
+        // still holds a retirement lease, so its captures must not join it.
         if (active_gate) {
+            const join_dependency reservation(active_gate->dispatcher());
+            function_access::retire(callback_);
             active_gate->finish_work();
+        } else {
+            function_access::retire(callback_);
         }
     }
 

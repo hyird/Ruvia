@@ -1270,6 +1270,28 @@ TEST(RuviaDeathTest, worker_runtime_pool_and_group_reject_reentrant_join_without
             EXPECT_THROW(std::rethrow_exception(failure), std::logic_error);
             EXPECT_TRUE(group.join() == nullptr && first.state() == state::stopped && second.state() == state::stopped);
         }
+        // Resetting a queued stop listener retires its captures before
+        // releasing the lease that both member and group joins must drain.
+        {
+            ruvia::worker_runtime member;
+            ruvia::worker_group group;
+            group.add(member);
+            bool retired = false;
+            const auto retire = [&member, &group, &retired](int*) noexcept {
+                EXPECT_THROW(member.join(), std::logic_error);
+                EXPECT_THROW((void)group.join(), std::logic_error);
+                retired = true;
+            };
+            int marker = 0;
+            auto listener = member.worker().on_stop([capture = std::unique_ptr<int, decltype(retire)>(&marker, retire)]() -> ruvia::task<void> {
+                ADD_FAILURE() << "cancelled stop listener started";
+                co_return;
+            });
+            group.request_stop();
+            listener.reset();
+            EXPECT_TRUE(retired);
+            EXPECT_EQ(group.join(), nullptr);
+        }
         // 5. Reentrant group.join() inside failure what() during join(primary) is rejected.
         {
             struct reentrant_failure final : std::exception {

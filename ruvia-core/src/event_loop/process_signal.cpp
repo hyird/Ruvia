@@ -126,7 +126,10 @@ struct process_signal_watcher::impl_type final : std::enable_shared_from_this<im
                 self->cancel_on_worker();
             });
         } catch (...) {
+            // The outstanding signal wait keeps the context alive. No later
+            // signal is guaranteed to release it after a failed handoff.
             report_unhandled_failure("process_signal_watcher::cancel", std::current_exception());
+            std::terminate();
         }
     }
 

@@ -27,22 +27,42 @@ namespace {
 
 std::atomic<worker_id> g_next_worker_id{1};
 thread_local const worker_dispatcher* g_current_worker = nullptr;
-thread_local asio::io_context* g_running_io_context = nullptr;
 
 class io_context_run_guard final {
 public:
     explicit io_context_run_guard(asio::io_context& context) noexcept :
-        previous_(std::exchange(g_running_io_context, &context)) {}
+        context_(context),
+        previous_(current_) {
+        // A nested run on the same context shares the outer identity.
+        if (!previous_ || &previous_->context_ != &context) {
+            current_ = this;
+        }
+    }
 
     ~io_context_run_guard() {
-        g_running_io_context = previous_;
+        // The original worker may already have retired. A replacement
+        // installed by this run must not outlive it if the host stops Asio.
+        if (replacement_ && g_current_worker == replacement_) {
+            g_current_worker = nullptr;
+        }
+        current_ = previous_;
+    }
+
+    static void adopt_replacement(asio::io_context& context, const worker_dispatcher& worker) noexcept {
+        if (!g_current_worker && current_ && &current_->context_ == &context) {
+            current_->replacement_ = &worker;
+            g_current_worker = &worker;
+        }
     }
 
     io_context_run_guard(const io_context_run_guard&) = delete;
     io_context_run_guard& operator=(const io_context_run_guard&) = delete;
 
 private:
-    asio::io_context* previous_;
+    static inline thread_local io_context_run_guard* current_{nullptr};
+    asio::io_context& context_;
+    io_context_run_guard* previous_;
+    const worker_dispatcher* replacement_{nullptr};
 };
 
 class current_worker_guard final {
@@ -98,9 +118,7 @@ void worker_dispatcher::bind_loop(std::weak_ptr<worker_loop_gate> gate, bool ext
     loop_gate_ = std::move(gate);
     if (external) {
         external_runner_.store(true, std::memory_order_release);
-        if (g_current_worker == nullptr && g_running_io_context == &io_context_) {
-            g_current_worker = this;
-        }
+        io_context_run_guard::adopt_replacement(io_context_, *this);
     }
 }
 

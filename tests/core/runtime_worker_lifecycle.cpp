@@ -484,7 +484,7 @@ TEST(Ruvia, worker_queue_destructor_and_attachment_lifecycle) {
     }
 
     // 3. Reattach before previous run() returns; concurrent retirement + current() lookup + nested foreign runner guard rejection.
-    {
+    for (const bool pause : {false, true}) {
         asio::io_context io;
         ruvia::worker_attachment first(io, {.blocking_pool_ = nullptr});
         std::optional<ruvia::worker_attachment> repl;
@@ -503,7 +503,11 @@ TEST(Ruvia, worker_queue_destructor_and_attachment_lifecycle) {
             const auto rep_worker = repl->worker();
             nested.reset();
             ok_reattach = ruvia::worker_ref::current().id() == rep_worker.id();
-            repl->request_stop();
+            if (pause) {
+                io.stop();
+            } else {
+                repl->request_stop();
+            }
         };
         asio::post(io, [&] {
             nested.emplace(first);
@@ -512,6 +516,16 @@ TEST(Ruvia, worker_queue_destructor_and_attachment_lifecycle) {
         });
         first.run();
         EXPECT_TRUE(ok_reattach);
+        ASSERT_TRUE(repl);
+        EXPECT_FALSE(ruvia::worker_ref::current().valid());
+        EXPECT_FALSE(repl->worker().is_current());
+        if (pause) {
+            ASSERT_TRUE(repl->valid());
+            io.restart();
+            repl->request_stop();
+            repl->run();
+        }
+        EXPECT_FALSE(repl->valid());
     }
     {
         ruvia::test::handoff_worker reader, nested(4);
