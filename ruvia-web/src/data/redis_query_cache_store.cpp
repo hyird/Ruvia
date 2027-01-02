@@ -226,6 +226,9 @@ public:
         if (ttl_ms <= std::chrono::milliseconds::zero()) {
             throw std::invalid_argument("database query cache TTL must be positive");
         }
+        if (!accepts_entry_size(value.size(), expected_generations.size())) {
+            return oversized_entry();
+        }
         std::vector<std::string_view> keys;
         keys.reserve(1 + expected_generations.size());
         keys.emplace_back(key);
@@ -298,6 +301,10 @@ private:
             throw std::invalid_argument("Redis query cache generation TTL must be positive");
         }
         return std::to_string(ttl_ms.count());
+    }
+
+    static task<bool> oversized_entry() {
+        co_return false;
     }
 
     static task<db_cache_snapshot> empty_snapshot() {

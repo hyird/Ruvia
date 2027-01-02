@@ -103,59 +103,68 @@ public:
         if (payload.empty()) {
             throw std::invalid_argument("session payload must not be empty");
         }
-        validate_redis_session_ttl(ttl);
-        auto set_task = [&] {
-            const session_key key(key_prefix_, session_id);
-            redis_set_options set_opts;
-            set_opts.condition_ = redis_set_condition::if_absent;
-            set_opts.expiration_ = redis_set_expiration::expires_after(ttl);
-            if (has_operation_overrides(options)) {
-                return redis_.with_options(std::move(options)).set(key.view(), payload, std::move(set_opts));
-            }
-            return redis_.set(key.view(), payload, std::move(set_opts));
-        }();
-        const auto result_value = co_await std::move(set_task);
-        co_return result_value.applied();
+        return write(session_id, payload, ttl, redis_set_condition::if_absent, std::move(options));
     }
 
     task<bool> update(std::string session_id, std::string payload, std::chrono::seconds ttl, operation_options options) override {
         if (!session_cookie_policy::is_valid_id(session_id) || payload.empty()) {
-            co_return false;
+            return rejected();
         }
-        validate_redis_session_ttl(ttl);
-        auto set_task = [&] {
-            const session_key key(key_prefix_, session_id);
-            redis_set_options set_opts;
-            set_opts.condition_ = redis_set_condition::if_present;
-            set_opts.expiration_ = redis_set_expiration::expires_after(ttl);
-            if (has_operation_overrides(options)) {
-                return redis_.with_options(std::move(options)).set(key.view(), payload, std::move(set_opts));
-            }
-            return redis_.set(key.view(), payload, std::move(set_opts));
-        }();
-        const auto result_value = co_await std::move(set_task);
-        co_return result_value.applied();
+        return write(session_id, payload, ttl, redis_set_condition::if_present, std::move(options));
     }
 
     task<bool> rotate(std::string old_session_id, std::string new_session_id, std::string payload, std::chrono::seconds ttl, operation_options options) override {
         if (!session_cookie_policy::is_valid_id(old_session_id) || !session_cookie_policy::is_valid_id(new_session_id) || payload.empty()) {
-            co_return false;
+            return rejected();
         }
         validate_redis_session_ttl(ttl);
         static const redis_script rotation_script(session_rotation_script);
-        auto eval_task = [&] {
-            const session_key old_key(key_prefix_, old_session_id);
-            const session_key new_key(key_prefix_, new_session_id);
-            std::array<char, max_decimal_size> ttl_buffer;
-            const auto ttl_text = format_decimal(ttl_buffer, static_cast<std::uint64_t>(ttl.count()));
-            const std::array<std::string_view, 2> keys{old_key.view(), new_key.view()};
-            const std::array<std::string_view, 2> args{payload, ttl_text};
-            if (has_operation_overrides(options)) {
-                return redis_.with_options(std::move(options)).eval_script(rotation_script, keys, args);
-            }
-            return redis_.eval_script(rotation_script, keys, args);
-        }();
-        const auto result_value = co_await std::move(eval_task);
+        const session_key old_key(key_prefix_, old_session_id);
+        const session_key new_key(key_prefix_, new_session_id);
+        std::array<char, max_decimal_size> ttl_buffer;
+        const auto ttl_text = format_decimal(ttl_buffer, static_cast<std::uint64_t>(ttl.count()));
+        const std::array<std::string_view, 2> keys{old_key.view(), new_key.view()};
+        const std::array<std::string_view, 2> args{payload, ttl_text};
+        if (has_operation_overrides(options)) {
+            return finish_rotation(redis_.with_options(std::move(options)).eval_script(rotation_script, keys, args));
+        }
+        return finish_rotation(redis_.eval_script(rotation_script, keys, args));
+    }
+
+    task<bool> destroy(std::string session_id, operation_options options) override {
+        if (!session_cookie_policy::is_valid_id(session_id)) {
+            return rejected();
+        }
+        const session_key key(key_prefix_, session_id);
+        if (has_operation_overrides(options)) {
+            return finish_delete(redis_.with_options(std::move(options)).del(key.view()));
+        }
+        return finish_delete(redis_.del(key.view()));
+    }
+
+private:
+    // Encode while the store is alive. Only the scope-bound Redis task
+    // crosses into the cold coroutine, never this or the key views.
+    task<bool> write(std::string_view id, std::string_view payload, std::chrono::seconds ttl, redis_set_condition condition, operation_options options) {
+        validate_redis_session_ttl(ttl);
+        const session_key key(key_prefix_, id);
+        redis_set_options set_opts{.condition_ = condition, .expiration_ = redis_set_expiration::expires_after(ttl)};
+        if (has_operation_overrides(options)) {
+            return finish_write(redis_.with_options(std::move(options)).set(key.view(), payload, std::move(set_opts)));
+        }
+        return finish_write(redis_.set(key.view(), payload, std::move(set_opts)));
+    }
+
+    static task<bool> rejected() {
+        co_return false;
+    }
+
+    static task<bool> finish_write(task<redis_set_result> command) {
+        co_return (co_await std::move(command)).applied();
+    }
+
+    static task<bool> finish_rotation(task<redis_value> command) {
+        const auto result_value = co_await std::move(command);
         if (result_value.is_error()) {
             throw redis_error(backend_error_code::command_failed, result_value.error());
         }
@@ -165,21 +174,10 @@ public:
         co_return result_value.integer() == 1;
     }
 
-    task<bool> destroy(std::string session_id, operation_options options) override {
-        if (!session_cookie_policy::is_valid_id(session_id)) {
-            co_return false;
-        }
-        auto del_task = [&] {
-            const session_key key(key_prefix_, session_id);
-            if (has_operation_overrides(options)) {
-                return redis_.with_options(std::move(options)).del(key.view());
-            }
-            return redis_.del(key.view());
-        }();
-        co_return (co_await std::move(del_task)) > 0;
+    static task<bool> finish_delete(task<std::int64_t> command) {
+        co_return (co_await std::move(command)) > 0;
     }
 
-private:
     redis_executor redis_;
     std::string key_prefix_;
 };

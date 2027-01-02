@@ -869,11 +869,9 @@ task<db_stream_start> mariadb_driver::start_stream(pool_type& pool, std::size_t 
         start.result_ = &slot.session_.stream_;
         co_return start;
     } catch (...) {
-        if (auto* stmt = std::exchange(guard.stmt_, nullptr)) {
-            stmt->mysql = nullptr;
-            (void)mysql_stmt_close(stmt);
-            statements.release_wide_column_buffers();
-        }
+        // The connector still links this handle from MYSQL. Let close_slot
+        // detach statements before the cache frees their storage.
+        statements.retire(std::exchange(guard.stmt_, nullptr));
         pool.close_slot(index);
         throw;
     }

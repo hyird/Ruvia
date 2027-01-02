@@ -441,6 +441,7 @@ TEST(Ruvia, db_query_result_cache_redis_store_faults_fencing_and_affinity) {
             const std::string m = std::string(pfx) + "item";
             const std::string u = R"(tenantA[*]\:item)";
             EXPECT_TRUE(co_await store->compare_and_set(m, "m", cache_lifetime, {}, {}) && co_await store->compare_and_set(u, "u", cache_lifetime, {}, {}));
+            EXPECT_FALSE(co_await store->compare_and_set(u, large, cache_lifetime, {}));
             co_await store->clear_prefix(std::string(pfx), {});
             EXPECT_FALSE(store->get_shared(u));
             const std::vector<std::string> counters{"records", "other"};

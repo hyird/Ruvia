@@ -279,6 +279,18 @@ TEST(Ruvia, make_redis_session_store_enforces_prefix_expiration_and_rotation_con
             auto store = ruvia::make_redis_session_store(redis, "custom:");
             co_await redis_session_test::check_store_contracts(store);
             const std::string a(48, 'a'), c(48, 'c');
+            auto transient = ruvia::make_redis_session_store(redis, std::string(160, 'p'));
+            auto save = transient->save(a, "first", 60s);
+            auto update = transient->update(a, "updated", 60s);
+            auto load = transient->load(a);
+            auto rotate = transient->rotate(a, c, "rotated", 60s);
+            auto destroy = transient->destroy(c);
+            transient.reset();
+            EXPECT_TRUE(co_await std::move(save));
+            EXPECT_TRUE(co_await std::move(update));
+            EXPECT_EQ(co_await std::move(load), "updated");
+            EXPECT_TRUE(co_await std::move(rotate));
+            EXPECT_TRUE(co_await std::move(destroy));
             co_await client.shutdown();
             EXPECT_THROW((void)co_await store->load(c), std::logic_error);
             EXPECT_THROW((void)co_await store->save(a, "x", 60s), std::logic_error);
