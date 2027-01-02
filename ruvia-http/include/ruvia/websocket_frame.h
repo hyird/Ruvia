@@ -294,7 +294,9 @@ using websocket_frame_read_failure = decode_failure<websocket_protocol_failure>;
 // one typed protocol failure.
 using websocket_frame_read_result = decode_step<websocket_frame_need_input, websocket_frame_view, websocket_frame_read_failure>;
 
-[[nodiscard]] websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer RUVIA_LIFETIMEBOUND, std::size_t& pending_consume, protocol_byte_limit message_limit, websocket_frame_read_options options) noexcept;
+namespace detail {
+[[nodiscard]] websocket_frame_read_result read_websocket_frame(std::span<char> input, protocol_byte_limit message_limit, websocket_frame_read_options options) noexcept;
+}  // namespace detail
 
 // One borrowed frame published by the wire reader, which owns masking, length,
 // opcode/compression combinations, and Close payload validation. Payload
@@ -322,7 +324,7 @@ public:
     }
 
 private:
-    friend websocket_frame_read_result websocket_try_read_frame(http_io_buffer&, std::size_t&, protocol_byte_limit, websocket_frame_read_options) noexcept;
+    friend websocket_frame_read_result detail::read_websocket_frame(std::span<char>, protocol_byte_limit, websocket_frame_read_options) noexcept;
 
     constexpr websocket_frame_view(const websocket_frame_start& start, std::string_view payload_value) noexcept :
         kind_(start.kind()),
@@ -360,7 +362,7 @@ public:
     }
 
 private:
-    friend websocket_frame_read_result websocket_try_read_frame(http_io_buffer&, std::size_t&, protocol_byte_limit, websocket_frame_read_options) noexcept;
+    friend websocket_frame_read_result detail::read_websocket_frame(std::span<char>, protocol_byte_limit, websocket_frame_read_options) noexcept;
 
     explicit constexpr websocket_frame_need_input(std::size_t missing_bytes = 0) noexcept :
         missing_bytes_(missing_bytes) {}

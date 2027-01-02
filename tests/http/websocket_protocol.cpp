@@ -1076,6 +1076,31 @@ TEST(Ruvia, ws_read_eof_discards_unfinishable_fragments_without_a_size_error) {
     }
 }
 
+TEST(Ruvia, ws_eof_keeps_buffered_fragments_across_interleaved_controls) {
+    const std::string prefix(64, 'a');
+    for (const bool complete : {false, true}) {
+        receive_budget budget{.limit_ = 0};
+        http_io_buffer input;
+        websocket_protocol receiver(input, {.receive_storage_ = budget.view()});
+        input.append(masked_frame(0x02, prefix) + masked_frame(0x89, "p") + masked_frame(0x8a, "q"));
+        if (complete) {
+            input.append(masked_frame(0x80, "tail"));
+        }
+        input.append(masked_frame(0x88, "\x03\xe8"));
+        const auto wire_bytes = input.size();
+        receiver.notify_transport_eof();
+        expect_ping(receiver, "p");
+        expect_pong(receiver, "q");
+        if (complete) {
+            expect_message(receiver, prefix + "tail", websocket_opcode::binary);
+        }
+        expect_close(receiver, websocket_close_status::normal_closure);
+        expect_transport_end(receiver, websocket_termination::peer_close);
+        EXPECT_EQ(receiver.bytes_received(), wire_bytes);
+        EXPECT_EQ(drain(receiver), "\x8a\x01p\x88\x02\x03\xe8"sv);
+    }
+}
+
 TEST(Ruvia, ws_retained_prefix_does_not_hide_a_terminal_control_frame) {
     for (const bool ping : {false, true}) {
         receive_budget budget{.limit_ = 0};

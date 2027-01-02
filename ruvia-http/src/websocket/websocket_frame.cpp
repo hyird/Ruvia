@@ -128,7 +128,13 @@ void mask_websocket_payload_to(std::byte* dst, const std::byte* src, std::size_t
 
 websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer, std::size_t& pending_consume, protocol_byte_limit message_limit, websocket_frame_read_options options) noexcept {
     consume_websocket_read_frame(buffer, pending_consume);
-    const auto raw = buffer.mutable_bytes();
+    const auto read = detail::read_websocket_frame({buffer.data(), buffer.size()}, message_limit, options);
+    pending_consume = read.consumed_bytes();
+    return read;
+}
+
+websocket_frame_read_result detail::read_websocket_frame(std::span<char> input, protocol_byte_limit message_limit, websocket_frame_read_options options) noexcept {
+    const auto raw = std::as_writable_bytes(input);
     const auto available = raw.size();
     const bool masked = options.masking_ == websocket_frame_masking::masked;
     const auto mask_bytes = masked ? std::size_t{4} : std::size_t{0};
@@ -228,8 +234,7 @@ websocket_frame_read_result websocket_try_read_frame(http_io_buffer& buffer, std
             return {0, websocket_frame_need_input(missing)};
         }
     }
-    pending_consume = total_frame_bytes;
-    return {total_frame_bytes, websocket_frame_view(*frame_start, std::string_view(buffer.data() + payload_offset, payload_size))};
+    return {total_frame_bytes, websocket_frame_view(*frame_start, std::string_view(input.data() + payload_offset, payload_size))};
 }
 
 }  // namespace ruvia

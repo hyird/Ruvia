@@ -488,6 +488,7 @@ public:
     protocol_byte_limit message_limit_;
     protocol_byte_limit receive_message_limit_;
     std::size_t pending_consume_{0};
+    std::size_t eof_batch_size_{0};
     std::size_t needed_input_bytes_{0};
     std::size_t stalled_input_size_{0};
     http_io_buffer out_buffer_;
@@ -563,7 +564,10 @@ std::optional<websocket_event> websocket_protocol::next_event() & {
         if (!impl_->inbound_fragments_) {
             impl_->release_completed_message();
         }
-        std::span<char> batch;
+        if (impl_->eof_batch_size_ == 0) {
+            consume_websocket_read_frame(impl_->input_, impl_->pending_consume_);
+        }
+        auto batch = std::span(impl_->input_.data(), std::exchange(impl_->eof_batch_size_, 0));
         std::size_t missing = 0;
         do {
             const websocket_frame_read_options frame_options{
@@ -574,7 +578,8 @@ std::optional<websocket_event> websocket_protocol::next_event() & {
                 .pending_utf8_bytes_ = impl_->inbound_fragments_ ? impl_->inbound_fragments_->utf8_.missing_bytes() : 0,
                 .max_frame_bytes_ = &impl_->input_ == &impl_->owned_input_ ? impl_->max_buffered_input_bytes_ : (std::numeric_limits<std::size_t>::max)(),
             };
-            const auto read = websocket_try_read_frame(impl_->input_, impl_->pending_consume_, impl_->receive_message_limit_, frame_options);
+            const auto input = std::span(impl_->input_.data(), impl_->input_.size()).subspan(impl_->pending_consume_);
+            const auto read = detail::read_websocket_frame(input, impl_->receive_message_limit_, frame_options);
             if (const auto* need_input = read.get_if<websocket_frame_need_input>()) {
                 missing = need_input->missing_bytes();
                 break;
@@ -582,15 +587,26 @@ std::optional<websocket_event> websocket_protocol::next_event() & {
             if (const auto* failure = read.get_if<websocket_frame_read_failure>()) {
                 return impl_->fail(failure->error());
             }
-            impl_->bytes_received_ = saturating_add<std::uint64_t>(impl_->bytes_received_, impl_->pending_consume_);
+            impl_->pending_consume_ += read.consumed_bytes();
+            impl_->bytes_received_ = saturating_add<std::uint64_t>(impl_->bytes_received_, read.consumed_bytes());
             const auto& frame = *read.get_if<websocket_frame_view>();
             const bool at_eof = impl_->eof_received_ && impl_->pending_input_bytes() == 0;
             if (is_websocket_control_frame_kind(frame.kind())) {
                 // A received Ping already requires a Pong, even if saving the
                 // interrupted message then fails (RFC 6455 §§5.4, 5.5.2).
                 auto event = impl_->receive_control(frame);
-                if (!batch.empty() && !at_eof && frame.kind() != websocket_frame_kind::close && !impl_->retain_fragments(batch)) {
-                    return impl_->fail(websocket_protocol_failure::message_too_large);
+                if (!batch.empty() && !at_eof && frame.kind() != websocket_frame_kind::close) {
+                    if (impl_->eof_received_) {
+                        // No more input can arrive. Keep the fragments in the
+                        // readable prefix across control events, without charging
+                        // reassembly for a message that may end in Close or EOF.
+                        const auto prefix = static_cast<std::size_t>(batch.data() - impl_->input_.data());
+                        impl_->input_.consume(prefix);
+                        impl_->pending_consume_ -= prefix;
+                        impl_->eof_batch_size_ = batch.size();
+                    } else if (!impl_->retain_fragments(batch)) {
+                        return impl_->fail(websocket_protocol_failure::message_too_large);
+                    }
                 }
                 return event;
             }
