@@ -325,7 +325,9 @@ bool parsed_http_authorities_equal(const http_authority_view& left, const http_a
 // value; only RFC 9113 §8.3.1 compares normalized authorities.
 bool valid_binary_host(http_protocol_version version, std::string_view scheme, std::optional<std::string_view> authority, std::string_view host) noexcept {
     if (host.empty()) {
-        return version == http_protocol_version::http2 && !authority;
+        // An explicit empty authority (e.g. file:///path) can also
+        // materialize an empty Host. Scheme validation still applies.
+        return version == http_protocol_version::http2 && authority.value_or("").empty();
     }
     if (!authority || *authority == host) {
         return true;

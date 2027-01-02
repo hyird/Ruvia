@@ -742,7 +742,8 @@ websocket_output_plan websocket_protocol::output_plan() const& noexcept {
 
 websocket_output_consume_status websocket_protocol::consume_output(std::size_t bytes_value) noexcept {
     using close_phase_type = impl_type::close_phase_type;
-    if (bytes_value == 0 && (impl_->close_phase_ == close_phase_type::transport_end_ready || impl_->close_phase_ == close_phase_type::closed)) {
+    const bool terminal = impl_->close_phase_ == close_phase_type::transport_end_ready || impl_->close_phase_ == close_phase_type::closed;
+    if (bytes_value == 0 && terminal) {
         return websocket_output_consume_status::drained;
     }
     const auto owned = impl_->out_buffer_.size();
@@ -751,17 +752,18 @@ websocket_output_consume_status websocket_protocol::consume_output(std::size_t b
     }
     impl_->bytes_sent_ = saturating_add<std::uint64_t>(impl_->bytes_sent_, bytes_value);
     impl_->required_output_bytes_ -= (std::min)(bytes_value, impl_->required_output_bytes_);
-    const bool final_output = impl_->close_phase_ == close_phase_type::final_output_queued;
-    if (final_output && impl_->required_output_bytes_ == 0) {
-        // Keep storage intact until the write is acknowledged: it may have
-        // started before EOF, when the plan still included later frames.
+    if (impl_->close_phase_ == close_phase_type::final_output_queued && impl_->required_output_bytes_ == 0) {
         impl_->close_phase_ = close_phase_type::transport_end_ready;
-    } else if (bytes_value < owned) {
+    }
+    // An in-flight write can acknowledge part of a plan withdrawn by EOF
+    // or abort. Its unwritten suffix is no longer pending.
+    const bool discard = terminal || impl_->close_phase_ == close_phase_type::transport_end_ready;
+    if (!discard && bytes_value < owned) {
         impl_->out_buffer_.consume(bytes_value);
         return websocket_output_consume_status::pending;
     }
     impl_->out_buffer_.clear_retaining_small(websocket_retained_buffer_bytes);
-    if (!final_output && bytes_value - owned < impl_->borrowed_output_.size()) {
+    if (!discard && bytes_value - owned < impl_->borrowed_output_.size()) {
         impl_->borrowed_output_.remove_prefix(bytes_value - owned);
         return websocket_output_consume_status::pending;
     }

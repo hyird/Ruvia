@@ -747,6 +747,28 @@ TEST(Ruvia, http3_data_and_headers_after_trailers_do_not_wait_for_qpack) {
     }
 }
 
+TEST(Ruvia, http3_unblocking_final_response_rechecks_frames_after_still_blocked_trailers) {
+    for (const bool data : {false, true}) {
+        http3_peers peers;
+        ASSERT_TRUE(peers.exchange_settings());
+        http3_event_log request, response;
+        ASSERT_TRUE(peers.send_request(0, get_request_head, true, request));
+        std::string wire;
+        // Until insertion 1, the first section could be interim. Insertion 2
+        // is not needed to recognize a frame following the trailer section.
+        append_http3_wire_frame(wire, 1, std::string_view("\x02\0\xd9\x80", 4));
+        append_http3_wire_frame(wire, 1, std::string_view("\x03\0\x80", 3));
+        wire += data ? wire_data("late") : wire_headers({});
+        ASSERT_EQ(receive_http3_wire_response(peers, 0, wire, false, response).status_, ruvia::http3_transport_status::accepted);
+        std::string encoder;
+        append_qpack_integer(encoder, 4096, 5, 0x20);
+        encoder.append("\x41x\x01y");
+        const auto result = receive_http3_wire(peers.client_, 7, encoder, false, peers.timestamp_, response);
+        EXPECT_EQ(result.error_code_, ruvia::http3_error_code::frame_unexpected);
+        EXPECT_FALSE(response.ended(0));
+    }
+}
+
 TEST(Ruvia, http3_headers_require_a_qpack_prefix_even_for_empty_trailers) {
     for (const bool blocked : {false, true}) {
         for (const auto prefix : {std::string_view{}, std::string_view("\0", 1)}) {
@@ -777,6 +799,31 @@ TEST(Ruvia, http3_headers_require_a_qpack_prefix_even_for_empty_trailers) {
     ASSERT_EQ(receive_http3_wire_response(peers, 4, "\x01", false, response).status_, ruvia::http3_transport_status::accepted);
     EXPECT_EQ(receive_http3_wire_response(peers, 4, std::string_view("\0", 1), true, response).error_code_, ruvia::http3_error_code::qpack_decompression_failed);
     EXPECT_FALSE(response.ended(4));
+}
+
+TEST(Ruvia, http3_unblocking_interim_response_preserves_final_head_data_and_trailers) {
+    http3_peers peers;
+    ASSERT_TRUE(peers.exchange_settings());
+    http3_event_log request, response;
+    ASSERT_TRUE(peers.send_request(0, get_request_head, true, request));
+    std::string wire;
+    append_http3_wire_frame(wire, 1, std::string_view("\x02\0\xd8\x80", 4));
+    append_http3_wire_frame(wire, 1, std::string_view("\x03\0\xd9\x80", 4));
+    wire += wire_data("body") + wire_headers({{"etag", "\"v1\""}});
+    ASSERT_EQ(receive_http3_wire_response(peers, 0, wire, true, response).status_, ruvia::http3_transport_status::accepted);
+
+    std::string encoder;
+    append_qpack_integer(encoder, 4096, 5, 0x20);
+    encoder.append("\x41x\x01y");
+    ASSERT_EQ(receive_http3_wire(peers.client_, 7, encoder, false, peers.timestamp_, response).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(response.headers_.size(), 1U);
+    EXPECT_EQ(response.headers_.front().status_, ruvia::http_received_status{103});
+    ASSERT_EQ(receive_http3_wire(peers.client_, 7, "\x41x\x01z", false, peers.timestamp_, response).status_, ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(response.headers_.size(), 2U);
+    EXPECT_EQ(response.headers_.back().field("x"), "z");
+    EXPECT_EQ(response.data(0), "body");
+    ASSERT_NE(response.end(0), nullptr);
+    EXPECT_EQ(response.end(0)->field("etag"), "\"v1\"");
 }
 
 TEST(Ruvia, http3_qpack_resumption_isolates_fin_after_interim_response) {

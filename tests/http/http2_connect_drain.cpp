@@ -900,6 +900,26 @@ TEST(Ruvia, http2_request_te_list_round_trips_with_exact_wire_budget) {
     EXPECT_EQ(request_header(*head, "te"), "trailers");
 }
 
+TEST(Ruvia, http2_empty_file_authority_round_trips_with_materialized_host) {
+    http2_pair peers;
+    (void)peers.send_request({.scheme_ = "file", .authority_ = "", .target_ = "/item"});
+    const auto head = take_request_head(peers.server_);
+    ASSERT_TRUE(head);
+    const auto request = head->build_request();
+    ASSERT_EQ(request.header("host"), "");
+
+    for (const std::string_view scheme : {"https", "wss", "ftp"}) {
+        EXPECT_TRUE(rejected_with(peers.client_.submit_request_head({.scheme_ = scheme, .authority_ = "", .headers_ = request.headers()}), ruvia::http_submit_status::invalid_message));
+    }
+    EXPECT_TRUE(rejected_with(peers.client_.submit_request_head({.scheme_ = "file", .authority_ = "example.test", .headers_ = request.headers()}), ruvia::http_submit_status::invalid_message));
+    (void)peers.send_request({.scheme_ = "file", .authority_ = request.authority(), .target_ = request.path(), .headers_ = request.headers(), .field_source_ = ruvia::http_request_field_source::forwarded});
+    const auto forwarded = take_request_head(peers.server_);
+    ASSERT_TRUE(forwarded);
+    EXPECT_EQ(forwarded->path(), "/item");
+    EXPECT_EQ(forwarded->pseudo_header_order().size(), 4U);
+    EXPECT_EQ(request_header(*forwarded, "host"), "");
+}
+
 TEST(Ruvia, http2_generated_request_without_authority_budgets_and_sends_empty_host) {
     http2_pair peers;
     const ruvia::http_request_head_view request{.method_ = "OPTIONS", .target_ = "*"};

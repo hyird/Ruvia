@@ -471,6 +471,8 @@ TEST(Ruvia, http3_http_targets_require_authority_or_nonempty_host_even_for_aster
     constexpr std::array empty_host{ruvia::http_header_view{"Host", ""}};
     constexpr std::array host{ruvia::http_header_view{"Host", "example.test"}};
     EXPECT_EQ(peers.client_.submit_request_head(0, {.scheme_ = "custom", .authority_ = ""}), ruvia::http_submit_status::invalid_message);
+    EXPECT_EQ(peers.client_.submit_request_head(0, {.scheme_ = "file", .authority_ = "", .headers_ = empty_host}), ruvia::http_submit_status::invalid_message);
+    EXPECT_EQ(peers.client_.submit_request_head(0, {.scheme_ = "file", .headers_ = empty_host}), ruvia::http_submit_status::invalid_message);
     EXPECT_EQ(peers.client_.submit_request_head(0, {.method_ = "CONNECT", .protocol_ = "example", .scheme_ = "custom"}), ruvia::http_submit_status::invalid_message);
     ruvia::http_request_head_view options{.method_ = "OPTIONS", .target_ = "*"};
     EXPECT_EQ(peers.client_.submit_request_head(0, options), ruvia::http_submit_status::invalid_message);

@@ -251,6 +251,8 @@ private:
         http_field_section_budget trailer_budget_{http_trailer_section_budget()};
         std::size_t field_count_{0};
         std::size_t accepted_sections_{0};
+        // Before DATA, a blocked response HEADERS might be interim, final or trailers.
+        std::size_t unresolved_response_heads_{0};
         rcbuf_owner connect_length_;
         section_phase phase_{section_phase::head};
         wire_phase wire_phase_{wire_phase::heads};

@@ -235,10 +235,26 @@ bool http3_raw_header_inspector::decode_qpack_span(bidi_stream_state& stream, st
             // internal Section Ack buffer so long-lived dynamic-table connections
             // never hit NGHTTP3_ERR_QPACK_FATAL on dbuf overflow.
             discard_decoder_stream();
-            stream.phase_ = stream.phase_ == section_phase::head_1xx ? section_phase::head : section_phase::trailers;
-            if (stream.phase_ == section_phase::trailers && stream.wire_phase_ == wire_phase::heads) {
-                stream.wire_phase_ = wire_phase::content;
+            if (stream.unresolved_response_heads_ != 0) {
+                --stream.unresolved_response_heads_;
+                // RFC 9114 §4.1: once the status is known to be final, at
+                // most one further HEADERS can precede DATA, and if there
+                // is one it is trailers, so no DATA can follow it.
+                if (stream.phase_ == section_phase::head_1xx) {
+                    if (stream.unresolved_response_heads_ == 0 && stream.wire_phase_ != wire_phase::heads) {
+                        record_protocol_error(NGHTTP3_ERR_H3_FRAME_UNEXPECTED);
+                    }
+                } else if (stream.unresolved_response_heads_ != 0) {
+                    if (stream.unresolved_response_heads_ > 1 || stream.wire_phase_ != wire_phase::heads) {
+                        record_protocol_error(NGHTTP3_ERR_H3_FRAME_UNEXPECTED);
+                    }
+                    stream.wire_phase_ = wire_phase::trailers;
+                    stream.unresolved_response_heads_ = 0;
+                } else if (stream.wire_phase_ == wire_phase::heads) {
+                    stream.wire_phase_ = wire_phase::content;
+                }
             }
+            stream.phase_ = stream.phase_ == section_phase::head_1xx ? section_phase::head : section_phase::trailers;
             return false;
         }
         if (nread == 0) {
@@ -328,11 +344,6 @@ void http3_raw_header_inspector::drain_blocked_streams(stream_input& input) {
                 break;
             }
             offset = end;
-            if (stream->phase_ == section_phase::trailers) {
-                // The next queued section is now known to be trailers, even
-                // if its own Required Insert Count blocks decoding again.
-                stream->wire_phase_ = wire_phase::trailers;
-            }
         }
     }
     blocked_streams_.resize(write_index);
@@ -672,6 +683,8 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
             // RFC 9114 §4.1: requests have no interim heads. For responses,
             // DATA also rules out further interim or final heads.
             stream->wire_phase_ = wire_phase::content;
+        } else if (headers) {
+            ++stream->unresolved_response_heads_;
         } else if (type == static_cast<std::uint64_t>(http3_frame_type::push_promise)) {
             if (length == 0) {
                 record_protocol_error(NGHTTP3_ERR_H3_FRAME_ERROR);

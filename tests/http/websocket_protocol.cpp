@@ -278,6 +278,28 @@ TEST(Ruvia, ws_read_eof_preserves_required_pong_but_not_later_application_frames
     }
 }
 
+TEST(Ruvia, ws_partial_write_acknowledgement_after_output_was_withdrawn) {
+    for (const bool aborted : {false, true}) {
+        for (const std::size_t written : {1U, 3U}) {
+            websocket_protocol sender;
+            ASSERT_EQ(sender.submit_borrowed_frame(websocket_opcode::binary, "pending"), websocket_frame_submit_status::accepted);
+            const auto size = sender.output_plan().size();
+            ASSERT_GT(size, written);
+            if (aborted) {
+                ASSERT_EQ(sender.abort(), websocket_abort_disposition::abort_transport);
+            } else {
+                sender.notify_transport_eof();
+            }
+            EXPECT_EQ(sender.consume_output(size + 1), websocket_output_consume_status::out_of_range);
+            EXPECT_EQ(sender.consume_output(written), websocket_output_consume_status::drained);
+            EXPECT_EQ(sender.bytes_sent(), written);
+            EXPECT_EQ(sender.output_plan().size(), 0U);
+            EXPECT_EQ(sender.consume_output(1), websocket_output_consume_status::out_of_range);
+            EXPECT_EQ(sender.output_plan().disposition(), aborted ? websocket_transport_disposition::keep_open : websocket_transport_disposition::end_transport);
+        }
+    }
+}
+
 TEST(Ruvia, ws_read_eof_finishes_partially_written_local_close) {
     peer_pair p;
     close_ok(p.cli_, websocket_close_status::normal_closure, "done");
