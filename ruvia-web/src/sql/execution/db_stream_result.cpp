@@ -135,18 +135,14 @@ task<std::conditional_t<reading, std::optional<db_row>, void>> db_stream_result:
         // The inherited token already includes request cancellation.
         linked_operation_options linked(effective, replaces_user_stop ? request_stop : stop_token{});
         auto& connection = lease.connection_;
+        auto row = co_await detail::visit_db_pool(connection.pool(), [&](auto& client) {
+            return client.advance_stream(connection, reading ? &state.row_storage_ : nullptr, linked.options());
+        });
         if constexpr (reading) {
-            auto row = co_await detail::visit_db_pool(connection.pool(), [&](auto& client) {
-                return client.read_stream_row(connection, state.row_storage_, linked.options());
-            });
             if (row) {
                 operation.finish_active();
                 co_return row;
             }
-        } else {
-            co_await detail::visit_db_pool(connection.pool(), [&](auto& client) {
-                return client.close_stream(connection, linked.options());
-            });
         }
     } catch (...) {
         failure = std::current_exception();

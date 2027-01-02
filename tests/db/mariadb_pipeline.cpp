@@ -260,6 +260,23 @@ TEST(Ruvia, db_mariadb_live_prepared_pipeline_procedures_streams_and_sql_prepare
             EXPECT_TRUE(std::ranges::equal(out.column_names(), std::array<std::string_view, 1>{"doubled"}));
             EXPECT_TRUE(out.size() == 1U && out.front().at("doubled").as<int>() == -6);
 
+            // A shape error after draining CALL must not discard a clean session.
+            for (const bool prepared : {false, true}) {
+                for (const bool close_early : {false, true}) {
+                    auto stream = prepared ? co_await db.query_stream("CALL " + proc_out + "(?, @doubled)", 2) : co_await db.query_stream("CALL " + proc_out + "(2, @doubled)");
+                    if (close_early) {
+                        EXPECT_THROW(co_await stream.close(), std::invalid_argument);
+                    } else {
+                        EXPECT_TRUE((co_await stream.read()).has_value());
+                        EXPECT_THROW((void)co_await stream.read(), std::invalid_argument);
+                    }
+                    EXPECT_FALSE(stream.active());
+                    co_await stream.close();
+                    const auto after_error = co_await db.query("SELECT CONNECTION_ID() AS session_id");
+                    EXPECT_EQ(after_error.front().at("session_id").as<std::uint64_t>(), session_id);
+                }
+            }
+
             // 3. Prepared stream preserves columns across EOF/early close and unblocks waiting query.
             (void)co_await db.execute("CREATE TEMPORARY TABLE cursor_items (id INT PRIMARY KEY, item_value INT NOT NULL)");
             (void)co_await db.execute("INSERT INTO cursor_items VALUES (1, 42)");

@@ -205,7 +205,7 @@ task<void> close_retired_mysql_statements(mariadb_pool& pool, std::size_t index,
 
 // The guard or stream still owns the statement if draining is interrupted.
 // Close it exactly once before reporting a fully drained shape error.
-task<void> finish_mysql_stmt_results(mariadb_pool& pool, std::size_t index, MYSQL_STMT*& owner, const operation_deadline& deadline_value) {
+task<bool> finish_mysql_stmt_results(mariadb_pool& pool, std::size_t index, MYSQL_STMT*& owner, const operation_deadline& deadline_value) {
     auto& stmt = *owner;
     bool extra_row_set = false;
     while (mysql_stmt_more_results(&stmt) != 0) {
@@ -233,9 +233,7 @@ task<void> finish_mysql_stmt_results(mariadb_pool& pool, std::size_t index, MYSQ
         }
     }
     co_await close_mysql_stmt_async(pool, index, owner, deadline_value);
-    if (extra_row_set) {
-        std::rethrow_exception(mariadb_extra_row_set_failure());
-    }
+    co_return extra_row_set;
 }
 
 template <typename result_type>
@@ -852,7 +850,9 @@ task<db_stream_start> mariadb_driver::start_stream(pool_type& pool, std::size_t 
     }
     const auto field_count = static_cast<std::size_t>(mysql_stmt_field_count(raw_stmt));
     if (field_count == 0) {
-        co_await finish_mysql_stmt_results(pool, index, guard.stmt_, deadline_value);
+        if (co_await finish_mysql_stmt_results(pool, index, guard.stmt_, deadline_value)) {
+            std::rethrow_exception(mariadb_extra_row_set_failure());
+        }
         db_stream_start empty;
         empty.returns_rows_ = false;
         co_return empty;
@@ -881,131 +881,75 @@ task<db_stream_start> mariadb_driver::start_stream(pool_type& pool, std::size_t 
     }
 }
 
-task<void> mariadb_driver::close_stream(pool_type& pool, std::size_t index, void*& result_value, const operation_deadline& deadline_value) {
-    // Cap how many unread rows close_stream() drains to keep the connection
-    // reusable. Large unconsumed streams evict the slot instead of blocking.
+task<db_stream_step> mariadb_driver::advance_stream(pool_type& pool, std::size_t index, void*& result_value, db_rows_storage* output, const operation_deadline& deadline_value) {
+    // Closing may drain at most 64 rows. Probe once more to distinguish EOF
+    // or a server error from an oversized result that requires disconnection.
     constexpr std::size_t max_close_drain_rows = 64;
     auto* stream = static_cast<mariadb_stream_state*>(result_value);
-    if (stream->stmt_ != nullptr) {
-        auto* stmt = stream->stmt_;
-        auto& statements = *stream->cache_;
-        bool drained = false;
-        for (std::size_t count = 0; count <= max_close_drain_rows; ++count) {
+    for (std::size_t count = 0; count <= max_close_drain_rows; ++count) {
+        if (auto* stmt = stream->stmt_) {
+            auto& statements = *stream->cache_;
             int fetched = 0;
             int status = mysql_stmt_fetch_start(&fetched, stmt);
             while (status != 0) {
                 status = mysql_stmt_fetch_cont(&fetched, stmt, co_await wait_for_mysql(pool, index, status, deadline_value));
             }
             if (fetched == MYSQL_NO_DATA) {
-                drained = true;
-                break;
+                statements.release_wide_column_buffers();
+                const bool extra = co_await finish_mysql_stmt_results(pool, index, stream->stmt_, deadline_value);
+                result_value = nullptr;
+                co_return extra ? db_stream_step::extra_row_set : db_stream_step::exhausted;
             }
             if (fetched != 0 && fetched != MYSQL_DATA_TRUNCATED) {
-                statements.release_wide_column_buffers();
                 throw mariadb_stmt_error(*stmt, "mysql_stmt_fetch");
             }
+            if (output == nullptr) {
+                continue;
+            }
+            const auto field_count = static_cast<std::size_t>(stmt->field_count);
+            if (output->column_names_.size() != field_count) {
+                throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB stream row does not match its column metadata",
+                    db_error_info{.kind_ = db_error_kind::protocol_mismatch});
+            }
+            db_result_access::clear_stream_row(*output);
+            append_mariadb_stmt_row(statements, *output, *stmt);
+            co_return db_stream_step::row;
         }
-        if (!drained) {
-            discard_stream(std::exchange(result_value, nullptr));
-            pool.close_slot(index);
-            co_return;
-        }
-        statements.release_wide_column_buffers();
-        co_await finish_mysql_stmt_results(pool, index, stream->stmt_, deadline_value);
-        result_value = nullptr;
-        co_return;
-    }
 
-    auto* raw_result = stream->text_result_;
-    std::size_t drained_rows = 0;
-    while (!raw_result->eof) {
+        auto* raw_result = stream->text_result_;
         MYSQL_ROW row = nullptr;
         int status = mysql_fetch_row_start(&row, raw_result);
         while (status != 0) {
             status = mysql_fetch_row_cont(&row, raw_result, co_await wait_for_mysql(pool, index, status, deadline_value));
         }
         if (row == nullptr) {
-            break;
-        }
-        // As for prepared results, the packet after the last allowed row
-        // can still be EOF or a server error.
-        if (++drained_rows > max_close_drain_rows) {
-            discard_stream(std::exchange(result_value, nullptr));
-            pool.close_slot(index);
-            co_return;
-        }
-    }
-    auto& connection = *pool.slot(index).connection_;
-    if (mysql_errno(&connection) != 0) {
-        throw mysql_error(connection, "mysql_fetch_row", backend_error_code::command_failed);
-    }
-    mysql_free_result(raw_result);
-    stream->text_result_ = nullptr;
-    result_value = nullptr;
-    if (mysql_more_results(&connection) != 0) {
-        if (co_await finish_mysql_results(pool, index, deadline_value)) {
-            std::rethrow_exception(mariadb_extra_row_set_failure());
-        }
-    }
-}
-
-task<db_stream_step> mariadb_driver::read_stream_row(pool_type& pool, std::size_t index, void*& result_value, db_rows_storage& row_storage, const operation_deadline& deadline_value) {
-    auto* stream = static_cast<mariadb_stream_state*>(result_value);
-    if (stream->stmt_ != nullptr) {
-        auto* stmt = stream->stmt_;
-        auto& statements = *stream->cache_;
-        int fetched = 0;
-        int status = mysql_stmt_fetch_start(&fetched, stmt);
-        while (status != 0) {
-            status = mysql_stmt_fetch_cont(&fetched, stmt, co_await wait_for_mysql(pool, index, status, deadline_value));
-        }
-        if (fetched == MYSQL_NO_DATA) {
-            statements.release_wide_column_buffers();
-            co_await finish_mysql_stmt_results(pool, index, stream->stmt_, deadline_value);
+            auto& connection = *pool.slot(index).connection_;
+            if (mysql_errno(&connection) != 0) {
+                throw mysql_error(connection, "mysql_fetch_row", backend_error_code::command_failed);
+            }
+            mysql_free_result(raw_result);
+            stream->text_result_ = nullptr;
             result_value = nullptr;
+            if (mysql_more_results(&connection) != 0 && co_await finish_mysql_results(pool, index, deadline_value)) {
+                co_return db_stream_step::extra_row_set;
+            }
             co_return db_stream_step::exhausted;
         }
-        if (fetched != 0 && fetched != MYSQL_DATA_TRUNCATED) {
-            statements.release_wide_column_buffers();
-            throw mariadb_stmt_error(*stmt, "mysql_stmt_fetch");
+        if (output == nullptr) {
+            continue;
         }
-        const auto field_count = static_cast<std::size_t>(stmt->field_count);
-        if (row_storage.column_names_.size() != field_count) {
-            throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB stream row does not match its column metadata",
+        const auto field_count = static_cast<std::size_t>(mysql_num_fields(raw_result));
+        if (output->column_names_.size() != field_count) {
+            throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB row is missing field metadata or lengths",
                 db_error_info{.kind_ = db_error_kind::protocol_mismatch});
         }
-        db_result_access::clear_stream_row(row_storage);
-        append_mariadb_stmt_row(statements, row_storage, *stmt);
+        db_result_access::clear_stream_row(*output);
+        append_mysql_text_row(*output, mysql_fetch_fields(raw_result), field_count, row, mysql_fetch_lengths(raw_result));
         co_return db_stream_step::row;
     }
-
-    auto* raw_result = stream->text_result_;
-    MYSQL_ROW row = nullptr;
-    int status = mysql_fetch_row_start(&row, raw_result);
-    while (status != 0) {
-        status = mysql_fetch_row_cont(&row, raw_result, co_await wait_for_mysql(pool, index, status, deadline_value));
-    }
-    if (row == nullptr) {
-        auto& connection = *pool.slot(index).connection_;
-        if (mysql_errno(&connection) != 0) {
-            throw mysql_error(connection, "mysql_fetch_row", backend_error_code::command_failed);
-        }
-        mysql_free_result(raw_result);
-        stream->text_result_ = nullptr;
-        result_value = nullptr;
-        if (mysql_more_results(&connection) != 0 && co_await finish_mysql_results(pool, index, deadline_value)) {
-            std::rethrow_exception(mariadb_extra_row_set_failure());
-        }
-        co_return db_stream_step::exhausted;
-    }
-    const auto field_count = static_cast<std::size_t>(mysql_num_fields(raw_result));
-    if (row_storage.column_names_.size() != field_count) {
-        throw db_error(backend_error_code::protocol_error, db_driver::mariadb, "MariaDB row is missing field metadata or lengths",
-            db_error_info{.kind_ = db_error_kind::protocol_mismatch});
-    }
-    db_result_access::clear_stream_row(row_storage);
-    append_mysql_text_row(row_storage, mysql_fetch_fields(raw_result), field_count, row, mysql_fetch_lengths(raw_result));
-    co_return db_stream_step::row;
+    discard_stream(std::exchange(result_value, nullptr));
+    pool.close_slot(index);
+    co_return db_stream_step::exhausted;
 }
 
 void mariadb_driver::discard_stream(void* result) noexcept {

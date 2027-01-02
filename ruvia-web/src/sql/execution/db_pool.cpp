@@ -1260,7 +1260,7 @@ task<db_stream_result> db_pool<driver_type>::stream(std::string sql, std::vector
 }
 
 template <typename driver_type>
-task<std::optional<db_row>> db_pool<driver_type>::read_stream_row(db_connection_lease& connection, db_rows_storage& row_storage, const operation_options& options) {
+task<std::optional<db_row>> db_pool<driver_type>::advance_stream(db_connection_lease& connection, db_rows_storage* output, const operation_options& options) {
     const auto index = connection.slot();
     const auto deadline = lease_operation_timeout(index, operation_deadline(options.timeout_)).constrained_by(config_.command_timeout_);
     db_stream_step step;
@@ -1268,11 +1268,21 @@ task<std::optional<db_row>> db_pool<driver_type>::read_stream_row(db_connection_
         slot_pool::cancellation_guard cancellation(leases_, index, options.stop_token_);
         enter_lease_operation(index);
         check_operation(deadline, options.stop_token_);
-        step = co_await driver_type::read_stream_row(*this, index, slot(index).stream_result_, row_storage, deadline);
+        auto& result = slot(index).stream_result_;
+        if constexpr (driver_type::driver == db_driver::postgresql) {
+            if (output != nullptr) {
+                step = co_await driver_type::read_stream_row(*this, index, result, *output, deadline);
+            } else {
+                driver_type::close_stream(*this, index, result);
+                step = db_stream_step::exhausted;
+            }
+        } else {
+            step = co_await driver_type::advance_stream(*this, index, result, output, deadline);
+        }
         check_operation(deadline, options.stop_token_);
         if (step == db_stream_step::row) {
             leave_lease_operation(index);
-            co_return db_result_access::stream_row(row_storage);
+            co_return db_result_access::stream_row(*output);
         }
     } catch (const db_error& error) {
         if (driver_type::driver == db_driver::postgresql && error.code() == backend_error_code::command_failed) {
@@ -1284,26 +1294,10 @@ task<std::optional<db_row>> db_pool<driver_type>::read_stream_row(db_connection_
     if (step == db_stream_step::no_row_set) {
         throw std::invalid_argument("query_stream() requires row-producing SQL");
     }
-    co_return std::nullopt;
-}
-
-template <typename driver_type>
-task<void> db_pool<driver_type>::close_stream(db_connection_lease& connection, const operation_options& options) {
-    const auto index = connection.slot();
-    const auto deadline = lease_operation_timeout(index, operation_deadline(options.timeout_)).constrained_by(config_.command_timeout_);
-    {
-        slot_pool::cancellation_guard cancellation(leases_, index, options.stop_token_);
-        enter_lease_operation(index);
-        check_operation(deadline, options.stop_token_);
-        if constexpr (driver_type::driver == db_driver::postgresql) {
-            driver_type::close_stream(*this, index, slot(index).stream_result_);
-        } else {
-            co_await driver_type::close_stream(*this, index, slot(index).stream_result_, deadline);
-        }
-        check_operation(deadline, options.stop_token_);
+    if (step == db_stream_step::extra_row_set) {
+        throw std::invalid_argument("SQL must not return more than one result set");
     }
-    connection.finish(db_connection_lease::outcome::drained);
-    co_return;
+    co_return std::nullopt;
 }
 
 #ifdef RUVIA_ENABLE_MARIADB
