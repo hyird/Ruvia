@@ -1623,6 +1623,7 @@ TEST(Ruvia, content_disposition_sender_grammar_and_received_metadata) {
         EXPECT_FALSE(ruvia::is_valid_http_response_field("cOnTeNt-DiSpOsItIoN", bad)) << bad;
         EXPECT_THROW(response.header("content-disposition", bad), std::invalid_argument) << bad;
     }
+    EXPECT_THROW(response.header("Content-Disposition", R"(inline; filename="a\;b")"), std::invalid_argument);
     EXPECT_THROW(response.header("Connection", "Content-Disposition"), std::invalid_argument);
     EXPECT_THROW(response.header("content-disposition", "inline", http_response_header_mode::append), std::invalid_argument);
     EXPECT_EQ(response.header("Content-Disposition"), valid);
@@ -1636,9 +1637,9 @@ TEST(Ruvia, content_disposition_sender_grammar_and_received_metadata) {
     }
     EXPECT_TRUE(ruvia::is_valid_http_response_field("Content-Disposition", parameters));
     EXPECT_FALSE(ruvia::is_valid_http_response_field("Content-Disposition", parameters + "; next=v"));
-    constexpr std::array received{http_header_view{"Content-Disposition", "attachment; filename*=ISO-8859-1''caf%E9"}};
+    constexpr std::array received{http_header_view{"Content-Disposition", R"(attachment; filename="a\;b"; filename*=ISO-8859-1''caf%E9)"}};
     ASSERT_TRUE(ruvia::merge_http_304_response_headers(response, received));
-    EXPECT_NE(emit_buffered(response).find("Content-Disposition: attachment; filename*=ISO-8859-1''caf%E9\r\n"), std::string::npos);
+    EXPECT_NE(emit_buffered(response).find("Content-Disposition: attachment; filename=\"a\\;b\"; filename*=ISO-8859-1''caf%E9\r\n"), std::string::npos);
 }
 
 TEST(Ruvia, generated_set_cookie_checks_storage_constraints_independent_of_attribute_order) {

@@ -297,7 +297,9 @@ std::shared_ptr<websocket_state> websocket_runtime_core::open() {
     }
     auto state = std::make_shared<websocket_state>(worker_, *this);
     facade_ = state;
-    arm_liveness_timer();
+    if (protocol_.liveness_mode() == websocket_liveness_mode::open) {
+        arm_liveness_timer();
+    }
     return state;
 }
 
@@ -785,6 +787,7 @@ task<tl::expected<void, std::error_code>> websocket_runtime_core::close(websocke
                 co_await write_lane_.wait_for_idle(false, duplex_read_check{this, &throw_if_write_interrupted_thunk});
             }
             bool flush_output = false;
+            bool awaiting_peer_close = false;
             {
                 write_guard_type write_guard(*this, write_boundary::writer);
                 switch (protocol_.submit_close(code, reason)) {
@@ -792,6 +795,10 @@ task<tl::expected<void, std::error_code>> websocket_runtime_core::close(websocke
                         // The deadline covers the Close write too: a peer that stops
                         // reading must not hold the flush below open past the timeout.
                         liveness_clock_.enter_awaiting_peer_close(steady_stamp_ms());
+                        // The transport owner may close without opening a facade.
+                        if (!facade_) {
+                            arm_liveness_timer();
+                        }
                         flush_output = true;
                         break;
                     case websocket_close_submit_status::already_closing:
@@ -807,6 +814,9 @@ task<tl::expected<void, std::error_code>> websocket_runtime_core::close(websocke
                         throw std::invalid_argument("websocket close reason is too large");
                 }
                 if (flush_output) {
+                    // A timeout may win even if the write completion already
+                    // queued by the transport reports success.
+                    awaiting_peer_close = protocol_.liveness_mode() == websocket_liveness_mode::awaiting_peer_close;
                     co_await flush_protocol_output_now();
                 }
             }
@@ -817,7 +827,6 @@ task<tl::expected<void, std::error_code>> websocket_runtime_core::close(websocke
             // returns nullopt; without one, close() reads itself. The core
             // suppresses application messages in this phase while still
             // validating frames and handling control traffic.
-            const bool awaiting_peer_close = protocol_.liveness_mode() == websocket_liveness_mode::awaiting_peer_close;
             while (protocol_.liveness_mode() == websocket_liveness_mode::awaiting_peer_close || protocol_.liveness_mode() == websocket_liveness_mode::awaiting_peer_eof) {
                 if (reading_) {
                     co_await reader_done_signal_.wait();

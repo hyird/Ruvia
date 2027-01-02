@@ -199,10 +199,6 @@ void http2_engine::finish_header_block() {
             reject_header_block(stream.id(), false);
             return;
         }
-        if (result == binary_response_result::informational) {
-            ++received_stream_progress_;
-            return;
-        }
         if (result == binary_response_result::cancel_request) {
             ++received_stream_progress_;
             abuse_budgets_.refund_non_progress_frames();

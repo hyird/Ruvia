@@ -19,6 +19,7 @@
 
 #include <tl/expected.hpp>
 
+#include "ruvia/byte_view.h"
 #include "ruvia/detail/model_wire_dispatch.h"
 #include "ruvia/fixed_string.h"
 #include "ruvia/json_codec.h"
@@ -806,7 +807,11 @@ template <typename target_field_type, typename input_type>
                 throw std::out_of_range("source array length does not match target span");
             }
         }
-        return target_field_type(value.items());
+        if constexpr (is_model_span<source_type>) {
+            return target_field_type(value.data(), value.size());
+        } else {
+            return target_field_type(value.items());
+        }
     } else if constexpr (is_ruvia_array<target_field_type> || is_ruvia_boxed_array<target_field_type>) {
         using element_type = typename target_field_type::value_type;
         if constexpr (moving && std::same_as<source_type, target_field_type>) {
@@ -1021,6 +1026,19 @@ template <ruvia_model target_type, typename patch_type>
         ruvia_model<std::remove_cvref_t<patch_type>> &&
         model_input_field<std::remove_cvref_t<patch_type>>)
 void apply_patch(target_type& target, patch_type&& patch) {
+    // Detaching an ancestor into staging would also detach the destination.
+    detail::model_move_guard::reject_owned(patch, std::addressof(target));
+    if constexpr (sizeof(patch) > sizeof(target)) {
+        if (detail::address_within_range(std::addressof(target), std::addressof(patch), sizeof(patch))) {
+            detail::throw_model_move_source_owns_destination();
+        }
+    }
+    // Staging must not mutate the target if a later conversion fails, even
+    // when the caller passes the target itself or one of its children.
+    if (detail::address_within_range(std::addressof(patch), std::addressof(target), sizeof(target)) || detail::model_move_guard::owns(target, std::addressof(patch))) {
+        detail::apply_patch_impl(target, std::as_const(patch));
+        return;
+    }
     detail::apply_patch_impl(target, std::move(patch));
 }
 

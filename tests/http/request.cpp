@@ -304,7 +304,7 @@ TEST(Ruvia, generated_links_validate_each_target_and_its_own_relation_and_attrib
              "", "<>; rel=self", "</a,b;c?p=1,2#x>; REL=next; flag; ext=one; ext=two",
              R"(</terms>; rel="copyright"; anchor="#foo"; hreflang=en; HREFLANG="fr-CA", </b>; rel=next; anchor="")",
              R"(</>; rel="start  https://example.net/relation/other;a,b"; rev=prev; type="application/ld+json")",
-             R"(</a>; rel="n\ext"; title="one\", two; three"; title*=UTF-8'de'n%c3%a4chstes, </b>; rel=prev; title=two)",
+             R"(</a>; rel="next"; title="one\", two; three\\"; title*=UTF-8'de'n%c3%a4chstes, </b>; rel=prev; title=two)",
              R"(</style.css> ; rel=preload; as=style; media="screen, print"; crossorigin)"
          }) {
         SCOPED_TRACE(value);
@@ -319,6 +319,7 @@ TEST(Ruvia, generated_links_validate_each_target_and_its_own_relation_and_attrib
              R"(</a>; anchor=""; rel=next; ANCHOR="#other")", "</a>; rel=next; anchor=one; anchor=one",
              "</a>; rel=next; hreflang=*", "</a>; rel=next; title*=UTF-8''%FF", "</a>; rel=next; type=\"text/*\"",
              "</a>; rel=next; title=x; TITLE=y", "</a>; rel=next; media=print; media=screen", "</a>; rel=next; type=\"a/b\"; type=\"c/d\"",
+             R"(</a>; rel="n\ext")", R"(</a>; rel=next; title="one\, two")", R"(</a>; rel=next; ext="\\\a")",
              "</a>; rel=next; ext=", "</a>; rel=next; ext=\"open", "</a>; rel=next;; flag"
          }) {
         SCOPED_TRACE(value);

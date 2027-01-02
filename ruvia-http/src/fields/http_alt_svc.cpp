@@ -164,12 +164,8 @@ bool detail::is_valid_generated_alt_svc(std::string_view value) noexcept {
     if (value == "clear") {
         return true;
     }
-    // RFC 9110 §5.6.4: only DQUOTE and backslash need quoting. Outside
-    // quoted strings the member grammar already excludes backslashes.
-    for (auto i = value.find('\\'); i != value.npos; i = value.find('\\', i + 2)) {
-        if (i + 1 == value.size() || (value[i + 1] != '"' && value[i + 1] != '\\')) {
-            return false;
-        }
+    if (!canonical_quoted_pairs(value)) {
+        return false;
     }
     return http_visit_list_members(value, http_field_list_role::sender, [](std::string_view member) noexcept {
         return parse_alt_svc_member(member, http_field_list_role::sender) ? http_field_list_parse_status::ok : http_field_list_parse_status::malformed;

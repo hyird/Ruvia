@@ -277,7 +277,9 @@ template <typename result_type = void, typename initiate_type>
 // resumes the awaiting coroutine through worker's completion lane.
 template <typename result_type = void, typename initiate_type>
 [[nodiscard]] asio_completion_awaiter<result_type, std::decay_t<initiate_type>, true> async_asio(const worker_ref& worker, initiate_type&& initiate) {
-    return asio_completion_awaiter<result_type, std::decay_t<initiate_type>, true>(worker, std::forward<initiate_type>(initiate));
+    // List initialization snapshots the worker before moving the initiation,
+    // whose captures may release or replace the caller's endpoint.
+    return asio_completion_awaiter<result_type, std::decay_t<initiate_type>, true>{worker, std::forward<initiate_type>(initiate)};
 }
 
 // The worker's underlying io_context and executor for native Asio interop.

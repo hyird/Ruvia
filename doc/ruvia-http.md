@@ -1545,6 +1545,8 @@ HTTP/1、HTTP/2、HTTP/3 写出本地生成的 `Last-Modified` 时，如果它�
 
 新生成的 `Content-Disposition` 是响应单值字段，不允许 `append` 或被 `Connection` 提名。处置类型为 token；本库最多接受 64 个参数，参数名不区分大小写、不得重复，等号两侧可有空白。`filename` 和 `filename*` 可并存，如 `attachment; filename="EURO rates"; filename*=UTF-8''%E2%82%AC%20rates`。`filename*` 须使用 UTF-8 和合法的百分号编码，可在两个单引号间指定语言标签，不得用双引号包裹。转发或从 `304` 刷新的值不按新生成语法重写；multipart 的 part 首部另有规则（[RFC 6266 §§3–4](https://www.rfc-editor.org/rfc/rfc6266.html#section-4.1)、[RFC 8187 §3.2.1](https://www.rfc-editor.org/rfc/rfc8187.html#section-3.2.1)）。
 
+生成 `Content-Disposition`、`Link` 和 `Alt-Svc` 时，引号内只允许转义双引号和反斜杠。例如写 `title="a,b"`，不要写 `title="a\,b"`。此限制不用于原样转发（[RFC 9110 §5.6.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.4)）。
+
 `http_content_type` 的字段行是库常量：设置时共享静态描述符，不分配也不重新做语法校验；非法枚举值抛 `std::invalid_argument`。
 
 `http_response_header` 是首部块中一行的只读描述符（可平凡复制，不超过 24 字节），只能从 `http_response_headers` 迭代获得，不能由用户构造。`name()` / `value()` 借用首部块存储，有效至该块下一次变更、移动或销毁。

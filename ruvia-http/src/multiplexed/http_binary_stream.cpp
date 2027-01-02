@@ -176,7 +176,7 @@ binary_response_result binary_stream_state::receive_final_response(const http_re
             send_ = send_phase::canceled;
         }
     }
-    return binary_response_result::final_head;
+    return binary_response_result::accepted;
 }
 
 http_request_content_release_status binary_stream_state::release_request_content() noexcept {

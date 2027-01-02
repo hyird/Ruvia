@@ -849,9 +849,12 @@ TEST(NewSqlCapabilities, LiveTransactionDoesNotReplayCommittedWrites) {
                     pipeline,
                     chained_statement,
                     chained_pipeline,
-                    restart };
-                for (const auto mode : {boundary::explicit_commit, boundary::statement, boundary::pipeline, boundary::chained_statement, boundary::chained_pipeline, boundary::restart}) {
-                    if (mode == boundary::restart && driver != db_driver::mariadb) {
+                    restart,
+                    opaque_statement,
+                    opaque_pipeline,
+                    dynamic_statement };
+                for (const auto mode : {boundary::explicit_commit, boundary::statement, boundary::pipeline, boundary::chained_statement, boundary::chained_pipeline, boundary::restart, boundary::opaque_statement, boundary::opaque_pipeline, boundary::dynamic_statement}) {
+                    if (driver != db_driver::mariadb && (mode == boundary::restart || mode == boundary::opaque_statement || mode == boundary::opaque_pipeline || mode == boundary::dynamic_statement)) {
                         continue;
                     }
                     SCOPED_TRACE(static_cast<int>(mode));
@@ -865,6 +868,12 @@ TEST(NewSqlCapabilities, LiveTransactionDoesNotReplayCommittedWrites) {
                             (void)co_await tx.execute("COMMIT AND CHAIN");
                         } else if (mode == boundary::restart) {
                             (void)co_await tx.execute("START /* restart */ TRANSACTION");
+                        } else if (mode == boundary::opaque_statement) {
+                            (void)co_await tx.execute("/*M! COMMIT AND CHAIN */");
+                        } else if (mode == boundary::opaque_pipeline) {
+                            (void)co_await tx.pipeline().execute("/*! COMMIT AND CHAIN */").flush();
+                        } else if (mode == boundary::dynamic_statement) {
+                            (void)co_await tx.execute("EXECUTE IMMEDIATE 'COMMIT AND CHAIN'");
                         } else {
                             (void)co_await tx.pipeline().execute(mode == boundary::pipeline ? "COMMIT" : "COMMIT AND CHAIN").flush();
                         }

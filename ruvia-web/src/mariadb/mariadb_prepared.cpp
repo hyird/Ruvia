@@ -306,6 +306,7 @@ mariadb_statement_classification classify_mariadb_statement(std::string_view sql
         if (trivia.executable_comment_) {
             result.exclusive_ = true;
             result.calls_routine_ = true;
+            result.previous_commit_ = db_statement_commit::possible;
             result.preparable_ = false;
             break;
         }
@@ -321,11 +322,18 @@ mariadb_statement_classification classify_mariadb_statement(std::string_view sql
             const auto word = sql.substr(start, pos - start);
             result.exclusive_ = sql_ascii_iequals(word, "load");
             result.calls_routine_ = sql_ascii_iequals(word, "call");
-            // COMMIT AND CHAIN and a fresh START TRANSACTION / BEGIN
-            // leave IN_TRANS set even though the preceding writes are durable.
-            result.commits_previous_ = sql_ascii_iequals(word, "commit") ||
-                (sql_ascii_iequals(word, "start") && sql_ascii_iequals(leading_sql_keyword(sql.substr(pos), db_driver::mariadb), "transaction")) ||
-                (sql_ascii_iequals(word, "begin") && !sql_ascii_iequals(leading_sql_keyword(sql.substr(pos), db_driver::mariadb), "not"));
+            if (sql_ascii_iequals(word, "commit")) {
+                result.previous_commit_ = db_statement_commit::confirmed;
+            } else if (sql_ascii_iequals(word, "start")) {
+                const auto next = leading_sql_keyword(sql.substr(pos), db_driver::mariadb);
+                result.previous_commit_ = sql_ascii_iequals(next, "transaction") ? db_statement_commit::confirmed : db_statement_commit::possible;
+            } else if (sql_ascii_iequals(word, "begin")) {
+                const auto next = leading_sql_keyword(sql.substr(pos), db_driver::mariadb);
+                result.previous_commit_ = sql_ascii_iequals(next, "not") ? db_statement_commit::possible : db_statement_commit::confirmed;
+            } else if (result.calls_routine_ || sql_ascii_iequals(word, "execute")) {
+                // The body may commit and reopen a transaction before returning.
+                result.previous_commit_ = db_statement_commit::possible;
+            }
             if (result.exclusive_ || result.calls_routine_ || sql_ascii_iequals(word, "set") || sql_ascii_iequals(word, "use")) {
                 result.preparable_ = false;
             }

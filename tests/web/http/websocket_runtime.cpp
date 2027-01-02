@@ -13,6 +13,7 @@
 #include <asio/error.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/read.hpp>
+#include <asio/steady_timer.hpp>
 #include <asio/write.hpp>
 #include <gtest/gtest.h>
 
@@ -201,6 +202,31 @@ TEST(Ruvia, websocket_session_closes_native_transport_after_protocol_failure) {
     asio::read(cli_sock, asio::dynamic_buffer(response), ec);
     EXPECT_EQ(ec, asio::error::eof);
     EXPECT_EQ(response, "\x88\x02\x03\xea");
+}
+
+TEST(Ruvia, websocket_close_without_open_bounds_the_peer_handshake) {
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::worker_attachment att(io);
+    auto [server, peer] = make_socket_pair(io);
+    // A silent peer must not hold close() open. EOF from the watchdog is
+    // distinguishable from the configured handshake timeout.
+    asio::steady_timer watchdog(io, std::chrono::seconds(2));
+    watchdog.async_wait([&peer](std::error_code error) {
+        if (!error) {
+            std::error_code ignored;
+            peer.close(ignored);
+        }
+    });
+    auto serve = [](asio::ip::tcp::socket& socket, asio::steady_timer& timer) -> ruvia::task<void> {
+        ruvia::native_duplex_byte_transport<asio::ip::tcp::socket> transport(socket);
+        ruvia::websocket_runtime session(transport.transport(), ruvia::worker_ref::current(), {.lifecycle_ = {.close_handshake_timeout_ = std::chrono::milliseconds(20)}});
+        const auto result = co_await session.close();
+        timer.cancel();
+        EXPECT_TRUE(!result && result.error() == std::errc::timed_out);
+        EXPECT_FALSE(socket.is_open());
+        co_await session.join();
+    };
+    ruvia::test::run_worker_tasks(att, serve(server, watchdog));
 }
 
 TEST(Ruvia, websocket_session_retires_unawaited_close_and_join_cold_tasks_on_teardown) {

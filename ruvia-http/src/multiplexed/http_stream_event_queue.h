@@ -67,7 +67,7 @@ public:
             if (signal) {
                 progress.mark_stream(id);
             }
-            return binary_response_result::informational;
+            return binary_response_result::accepted;
         }
         auto response = decoder.finalize_final(ended);
         if (!response) {

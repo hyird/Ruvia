@@ -20,8 +20,7 @@ struct http_binary_response_head_plan;
 
 enum class binary_response_result : std::uint8_t {
     invalid_message,
-    informational,
-    final_head,
+    accepted,
     submit_empty_fin,
     cancel_request,
 };

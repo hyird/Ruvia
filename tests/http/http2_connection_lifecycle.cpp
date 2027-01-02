@@ -424,6 +424,20 @@ TEST(Ruvia, http2_public_failed_connection_cleanup_and_tunnel_retirement) {
     }
 }
 
+TEST(Ruvia, http2_interim_headers_refund_non_progress_budget_without_ending_the_response) {
+    auto client = client_without_preface({.settings_ = {.max_non_progress_frames_ = 1}});
+    ASSERT_TRUE(client.submit_request_head({.authority_ = "example.test"}));
+    auto wire = settings_frame() + ping_frame();
+    append_header_section(wire, 1, status_block("103"), false, false);
+    wire += ping_frame();
+    append_response(wire, 1, "200", "done");
+
+    auto [status, log] = feed_and_log(client, wire);
+    ASSERT_EQ(status, ruvia::http2_feed_status::accepted);
+    EXPECT_EQ(log.sequence_, "IHDE");
+    EXPECT_EQ(log.text(1), "done");
+}
+
 TEST(Ruvia, http2_public_client_informational_response_contracts) {
     // 1. Long 103 sequence (300) precedes final 200.
     {

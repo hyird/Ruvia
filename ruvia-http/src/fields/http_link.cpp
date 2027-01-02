@@ -64,20 +64,21 @@ struct link_parameters final {
     bool type_{false};
 
     [[nodiscard]] bool accept(std::string_view name, std::string_view value) noexcept {
+        // Neither DQUOTE nor backslash is legal in the structured values
+        // below, so stripping the outer quotes suffices after the escape check.
+        const auto text = http_trim_quoted_field_value(value);
         if (http_ascii_equals_ignore_case(name, "rel")) {
-            return !std::exchange(rel_, true) && visit_http_parameter_value(value, valid_link_relations);
+            return !std::exchange(rel_, true) && valid_link_relations(text);
         }
         if (http_ascii_equals_ignore_case(name, "rev")) {
-            return visit_http_parameter_value(value, valid_link_relations);
+            return valid_link_relations(text);
         }
         if (http_ascii_equals_ignore_case(name, "anchor")) {
             // A link has one context (§3.2); don't make recipients choose an override.
-            return !std::exchange(anchor_, true) && !value.empty() && visit_http_parameter_value(value, [](std::string_view anchor) noexcept {
-                return valid_link_reference(anchor, false);
-            });
+            return !std::exchange(anchor_, true) && !value.empty() && valid_link_reference(text, false);
         }
         if (http_ascii_equals_ignore_case(name, "hreflang")) {
-            return visit_http_parameter_value(value, valid_language_tag);
+            return valid_language_tag(text);
         }
         if (http_ascii_equals_ignore_case(name, "media")) {
             return !value.empty() && !std::exchange(media_, true);
@@ -86,13 +87,11 @@ struct link_parameters final {
             return !value.empty() && !std::exchange(title_, true);
         }
         if (http_ascii_equals_ignore_case(name, "title*")) {
-            return !std::exchange(extended_title_, true) && visit_http_parameter_value(value, valid_extended_parameter);
+            return !std::exchange(extended_title_, true) && valid_extended_parameter(text);
         }
         if (http_ascii_equals_ignore_case(name, "type")) {
-            return !std::exchange(type_, true) && visit_http_parameter_value(value, [](std::string_view type) noexcept {
-                const auto slash = type.find('/');
-                return slash != std::string_view::npos && valid_link_media_name(type.substr(0, slash)) && valid_link_media_name(type.substr(slash + 1));
-            });
+            const auto slash = text.find('/');
+            return !std::exchange(type_, true) && slash != std::string_view::npos && valid_link_media_name(text.substr(0, slash)) && valid_link_media_name(text.substr(slash + 1));
         }
         return true;  // Extensions can be bare flags and need not be unique.
     }
@@ -105,6 +104,9 @@ bool valid_generated_link(std::string_view value) noexcept {
     // interpreting parameter and list delimiters (RFC 8288 §3).
     if (value.empty()) {
         return true;
+    }
+    if (!canonical_quoted_pairs(value)) {
+        return false;
     }
     for (;;) {
         if (!value.starts_with('<')) {

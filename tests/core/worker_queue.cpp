@@ -856,6 +856,31 @@ TEST(RuviaDeathTest, function_ref_borrowed_owner_terminates_when_reset) {
         ::testing::ExitedWithCode(EXIT_SUCCESS), "");
 }
 
+TEST(Ruvia, asio_completion_binds_worker_before_moving_initiation) {
+    struct release_endpoint final {
+        explicit release_endpoint(ruvia::worker_ref& endpoint) noexcept :
+            endpoint_(endpoint) {}
+        release_endpoint(release_endpoint&& other) noexcept :
+            endpoint_(other.endpoint_) {
+            endpoint_ = {};
+        }
+        ruvia::worker_ref& endpoint_;
+    };
+
+    ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {
+        auto endpoint = worker;
+        auto operation = ruvia::async_asio<int>(endpoint, [release = release_endpoint(endpoint)](auto handler) {
+            static_cast<void>(release);
+            handler(std::error_code{}, 42);
+        });
+        EXPECT_FALSE(endpoint.valid());
+        ASSERT_FALSE(operation.await_suspend(std::noop_coroutine()));
+        const auto result = operation.await_resume();
+        ASSERT_TRUE(result.ok());
+        EXPECT_EQ(result.value(), 42);
+    });
+}
+
 TEST(Ruvia, asio_completion_as_awaitable_and_abandonment_contracts) {
     using namespace ruvia::test::worker_queue_tests;
     // 1. as_awaitable reports throwing result moves inside coroutine.

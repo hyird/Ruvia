@@ -287,7 +287,7 @@ namespace {
 }
 
 [[nodiscard]] bool valid_generated_content_disposition(std::string_view value) noexcept {
-    if (take_http_token(value).empty()) {
+    if (take_http_token(value).empty() || !canonical_quoted_pairs(value)) {
         return false;
     }
     // RFC 6266 §4.1 allows whitespace around '=' but no empty parameters.

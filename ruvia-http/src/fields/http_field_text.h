@@ -534,6 +534,17 @@ private:
     return cursor.closed() && cursor.consumed() == value.size() ? std::optional(age) : std::nullopt;
 }
 
+// RFC 9110 §5.6.4. For sender grammars where backslashes occur only
+// inside quoted strings. Recipients must still decode all quoted-pairs.
+[[nodiscard]] inline bool canonical_quoted_pairs(std::string_view value) noexcept {
+    for (auto i = value.find('\\'); i != value.npos; i = value.find('\\', i + 2)) {
+        if (i + 1 == value.size() || (value[i + 1] != '"' && value[i + 1] != '\\')) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // RFC 9110 §5.6.6. A quoted value includes both quotes, so an empty view
 // unambiguously reports a missing or malformed value.
 [[nodiscard]] inline std::string_view consume_http_parameter_value(std::string_view& input) noexcept {

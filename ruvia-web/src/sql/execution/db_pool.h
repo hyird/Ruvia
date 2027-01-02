@@ -159,7 +159,8 @@ struct db_pipeline_batch final {
     std::span<db_pipeline_command> commands_;
     std::size_t possibly_applied_{0};
 
-    // Latest acknowledged commit, independent of how the remaining commands end.
+    // Prefix to protect from replay even if later commands fail. This includes
+    // opaque MariaDB statements that may commit and reopen a transaction.
     std::size_t committed_prefix_{0};
     bool track_cache_writes_{false};
     std::optional<db_postgresql_batch> postgresql_{};

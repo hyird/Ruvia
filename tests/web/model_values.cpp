@@ -134,6 +134,8 @@ RUVIA_MODEL(form_unrepresentable_values, RUVIA_OPTIONAL_FIELD(tags, ruvia::model
 RUVIA_MODEL(resource_child, RUVIA_REQUIRED_FIELD(name, std::string), RUVIA_OPTIONAL_FIELD(tags, ruvia::model_array<std::string>));
 RUVIA_MODEL(resource_parent, RUVIA_REQUIRED_FIELD(title, std::string), RUVIA_OPTIONAL_FIELD(child, resource_child), RUVIA_OPTIONAL_FIELD(children, ruvia::model_array<resource_child>), RUVIA_OPTIONAL_FIELD(boxed, ruvia::model_boxed_array<resource_child>));
 RUVIA_MODEL(resource_node, RUVIA_REQUIRED_FIELD(name, std::string), RUVIA_OPTIONAL_FIELD(children, ruvia::model_boxed_array<resource_node>));
+RUVIA_MODEL(nested_patch, RUVIA_OPTIONAL_FIELD(name, std::string), RUVIA_OPTIONAL_FIELD(count, int));
+RUVIA_MODEL(patch_target, RUVIA_OPTIONAL_FIELD(name, std::string), RUVIA_OPTIONAL_FIELD(count, std::uint8_t), RUVIA_OPTIONAL_FIELD(input, nested_patch));
 RUVIA_MODEL(resource_dense_node, RUVIA_REQUIRED_FIELD(name, std::string), RUVIA_OPTIONAL_FIELD(children, ruvia::model_array<resource_dense_node>));
 RUVIA_MODEL(nullable_node, RUVIA_OPTIONAL_FIELD(children, ruvia::model_array<std::optional<nullable_node>>));
 RUVIA_MODEL(resource_map_node, RUVIA_REQUIRED_FIELD(name, std::string), RUVIA_OPTIONAL_FIELD(children, ruvia::model_map<resource_map_node>));
@@ -340,10 +342,14 @@ TEST(Ruvia, model_span_fields_preserve_presence_and_borrowed_elements_across_cop
     EXPECT_EQ(checks.issues()[0].field(), "data");
     EXPECT_EQ(checks.issues()[1].field(), "data[0]");
 
+    const auto projected = ruvia::project_fields_view<number_views>(source);
+    EXPECT_EQ(projected.get<"pair">().data(), pair.data());
+    EXPECT_EQ(projected.get<"data">().data(), numbers.data());
     auto copy = source.clone();
     copy.set<"pair">(other);
     EXPECT_EQ(copy, source);
     pair[1] = 7;
+    EXPECT_EQ(ruvia::to_json(projected), R"({"pair":[3,7],"data":[-1]})");
     EXPECT_NE(copy, source);
     const auto taken = std::move(source).take<"pair">();
     EXPECT_EQ(taken.data(), pair.data());
@@ -770,6 +776,23 @@ TEST(Ruvia, model_nullable_array_resize_preserves_unused_aliased_fill) {
     fill.push_back(9);
     rows.resize(3, std::move(fill));
     EXPECT_EQ(ruvia::to_json(rows), "[[7],[9],[9]]");
+}
+
+TEST(Ruvia, model_patch_preserves_aliased_targets_during_staging) {
+    resource_node root;
+    auto& child = root.set<"name">("parent").ensure<"children">().emplace_back().set<"name">("child");
+    const auto original = root.clone();
+    EXPECT_THROW(ruvia::apply_patch(child, std::move(root)), std::invalid_argument);
+    ASSERT_EQ(root, original);
+    ruvia::apply_patch(root, std::move(child));
+    EXPECT_EQ(ruvia::to_json(root), R"({"name":"child","children":[{"name":"child"}]})");
+
+    patch_target target;
+    auto& input = target.set<"name">("old").ensure<"input">();
+    input.set<"name">("new").set<"count">(256);
+    const auto before = target.clone();
+    EXPECT_THROW(ruvia::apply_patch(target, std::move(input)), std::out_of_range);
+    EXPECT_EQ(target, before);
 }
 
 TEST(Ruvia, model_recursive_moves_promote_children_and_reject_owned_ancestors) {
