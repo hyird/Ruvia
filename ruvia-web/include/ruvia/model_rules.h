@@ -63,7 +63,17 @@ template <typename left_type, typename right_type>
 [[nodiscard]] bool validation_less(const left_type& left, const right_type& right) {
     using l_t = std::remove_cvref_t<left_type>;
     using r_t = std::remove_cvref_t<right_type>;
-    if constexpr (is_ruvia_decimal<l_t> && is_ruvia_decimal<r_t>) {
+    if constexpr (is_chrono_timestamp<l_t> && is_chrono_timestamp<r_t>) {
+        // chrono compares in the finer precision. A coarser value outside
+        // that range already orders strictly before or after every finer one.
+        if (!timestamp_fits<r_t>(left)) {
+            return left.time_since_epoch().count() < 0;
+        }
+        if (!timestamp_fits<l_t>(right)) {
+            return right.time_since_epoch().count() > 0;
+        }
+        return left < right;
+    } else if constexpr (is_ruvia_decimal<l_t> && is_ruvia_decimal<r_t>) {
         return left < right;
     } else if constexpr (is_ruvia_decimal<l_t> && detail::is_model_integer<r_t>) {
         return left < decimal(right);
@@ -90,14 +100,11 @@ template <typename left_type, typename right_type>
 [[nodiscard]] bool validation_greater(const left_type& left, const right_type& right) {
     using l_t = std::remove_cvref_t<left_type>;
     using r_t = std::remove_cvref_t<right_type>;
-    if constexpr (!is_ruvia_decimal<l_t> && !is_ruvia_decimal<r_t> && (!is_validation_number<l_t> || !is_validation_number<r_t>)) {
-        if constexpr (requires { left > right; }) {
-            return left > right;
-        } else {
-            return right < left;
-        }
-    } else {
+    if constexpr ((is_chrono_timestamp<l_t> && is_chrono_timestamp<r_t>) ||
+        (is_validation_number<l_t> && is_validation_number<r_t>) || is_ruvia_decimal<l_t> || is_ruvia_decimal<r_t>) {
         return validation_less(right, left);
+    } else {
+        return left > right;
     }
 }
 

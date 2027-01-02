@@ -202,6 +202,23 @@ TEST(RuviaHttpModel, boolean_array_clone_mutation_and_promoted_validation_rules)
     EXPECT_EQ(bad_flag.error().issues()[0].field(), "flags[1]");
 }
 
+TEST(RuviaHttpModel, timestamp_validation_compares_mixed_precisions_without_overflow) {
+    constexpr auto low = ruvia::utc_seconds::min();
+    constexpr auto high = ruvia::utc_milliseconds::max();
+    constexpr ruvia::utc_microseconds epoch{};
+    ruvia::validator valid;
+    valid.value(low, "low").lt(epoch);
+    valid.value(high, "high").gt(epoch);
+    valid.value(epoch, "at").between(low, high);
+    EXPECT_TRUE(valid.ok());
+
+    ruvia::validator invalid;
+    invalid.value(epoch, "at").max(low).min(high);
+    ASSERT_EQ(invalid.issues().size(), 2U);
+    EXPECT_EQ(invalid.issues()[0].code(), "too_big");
+    EXPECT_EQ(invalid.issues()[1].code(), "too_small");
+}
+
 TEST(RuviaHttpModel, timestamp_precision_conversion_checks_before_scaling) {
     using namespace std::chrono;
     timestamp_model model;
