@@ -866,20 +866,8 @@ public:
     app_configuration& operator=(app_configuration&&) = delete;
 
     void add_worker_state(worker_state_definition&& definition);
-    [[nodiscard]] std::vector<worker_state_definition> clear_worker_states() noexcept;
     void on_error(callback_registration<http_error_handler>&& handler);
-    void on_error(scoped_fallback<http_error_handler>&& registration);
-    // Returns the cleared handler so the caller destroys it after releasing its lock.
-    [[nodiscard]] callback_registration<http_error_handler> on_error(std::nullptr_t) noexcept;
-    [[nodiscard]] std::vector<scoped_fallback<http_error_handler>> clear_scoped_errors() noexcept;
     void on_not_found(callback_registration<http_not_found_handler>&& handler);
-    void on_not_found(scoped_fallback<http_not_found_handler>&& registration);
-    [[nodiscard]] callback_registration<http_not_found_handler> on_not_found(std::nullptr_t) noexcept;
-    [[nodiscard]] std::vector<scoped_fallback<http_not_found_handler>> clear_scoped_not_found() noexcept;
-    // The rule every request of the host passes; validated before it replaces
-    // the previous one.
-    void rate_limit(const rate_limit_config& config);
-    void rate_limit(std::nullptr_t) noexcept;
 
     [[nodiscard]] worker_capability_definitions compile_capabilities() const&;
     [[nodiscard]] bool requires_static_root_scan() const noexcept;

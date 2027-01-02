@@ -37,32 +37,6 @@
 namespace ruvia::detail {
 namespace {
 
-[[nodiscard]] std::size_t write_joined_route_path(char* destination, std::string_view prefix, std::string_view path) noexcept {
-    std::size_t length = 0;
-    if (!prefix.empty() && prefix != "/") {
-        if (prefix.front() != '/') {
-            destination[length++] = '/';
-        }
-        prefix.copy(destination + length, prefix.size());
-        length += prefix.size();
-        if (length > 1 && destination[length - 1] == '/') {
-            --length;
-        }
-    }
-    if (path.empty() || path == "/") {
-        if (length == 0) {
-            destination[length++] = '/';
-        }
-        return length;
-    }
-    if (path.front() == '/') {
-        path.remove_prefix(1);
-    }
-    destination[length++] = '/';
-    path.copy(destination + length, path.size());
-    return length + path.size();
-}
-
 template <typename handler_type>
 [[nodiscard]] scoped_fallback<handler_type> own_scoped_fallback(borrowed_text prefix, handler_type&& handler) {
     return {.prefix_ = std::string(prefix.view()), .handler_ = own_callback(std::move(handler))};
@@ -88,16 +62,24 @@ void insert_scoped_fallback(std::vector<scoped_fallback<handler_type>>& handlers
 }  // namespace
 
 std::string join_route_group_path(std::string_view prefix, std::string_view path) {
-    if (prefix.empty() || prefix == "/") {
-        if (path.empty()) {
-            return "/";
-        }
-        if (path.front() == '/') {
-            return std::string(path);
-        }
+    if (prefix.ends_with('/')) {
+        prefix.remove_suffix(1);
     }
-    std::string result(prefix.size() + path.size() + 2U, '\0');
-    result.resize(write_joined_route_path(result.data(), prefix, path));
+    if (path.starts_with('/')) {
+        path.remove_prefix(1);
+    }
+    const bool leading_slash = !prefix.empty() && !prefix.starts_with('/');
+    const bool separator = prefix.empty() || !path.empty();
+    std::string result;
+    result.reserve(prefix.size() + path.size() + leading_slash + separator);
+    if (leading_slash) {
+        result += '/';
+    }
+    result += prefix;
+    if (separator) {
+        result += '/';
+        result += path;
+    }
     return result;
 }
 
@@ -223,12 +205,6 @@ void app_configuration::add_worker_state(worker_state_definition&& definition) {
     worker_states_.push_back(std::move(definition));
 }
 
-std::vector<worker_state_definition> app_configuration::clear_worker_states() noexcept {
-    std::vector<worker_state_definition> retired;
-    retired.swap(worker_states_);
-    return retired;
-}
-
 void app_configuration::on_error(callback_registration<http_error_handler>&& handler) {
     if (!handler) {
         throw std::invalid_argument("error handler must not be null");
@@ -239,20 +215,6 @@ void app_configuration::on_error(callback_registration<http_error_handler>&& han
     error_handler_ = std::move(handler);
 }
 
-callback_registration<http_error_handler> app_configuration::on_error(std::nullptr_t) noexcept {
-    return std::exchange(error_handler_, nullptr);
-}
-
-void app_configuration::on_error(scoped_fallback<http_error_handler>&& registration) {
-    insert_scoped_fallback(prefix_error_handlers_, std::move(registration));
-}
-
-std::vector<scoped_fallback<http_error_handler>> app_configuration::clear_scoped_errors() noexcept {
-    std::vector<scoped_fallback<http_error_handler>> retired;
-    retired.swap(prefix_error_handlers_);
-    return retired;
-}
-
 void app_configuration::on_not_found(callback_registration<http_not_found_handler>&& handler) {
     if (!handler) {
         throw std::invalid_argument("not found handler must not be null");
@@ -261,29 +223,6 @@ void app_configuration::on_not_found(callback_registration<http_not_found_handle
         throw std::invalid_argument("duplicate app-wide not found handler");
     }
     not_found_handler_ = std::move(handler);
-}
-
-callback_registration<http_not_found_handler> app_configuration::on_not_found(std::nullptr_t) noexcept {
-    return std::exchange(not_found_handler_, nullptr);
-}
-
-void app_configuration::on_not_found(scoped_fallback<http_not_found_handler>&& registration) {
-    insert_scoped_fallback(prefix_not_found_handlers_, std::move(registration));
-}
-
-std::vector<scoped_fallback<http_not_found_handler>> app_configuration::clear_scoped_not_found() noexcept {
-    std::vector<scoped_fallback<http_not_found_handler>> retired;
-    retired.swap(prefix_not_found_handlers_);
-    return retired;
-}
-
-void app_configuration::rate_limit(const rate_limit_config& config) {
-    validate_rate_limit_config(config);
-    rate_limit_ = config;
-}
-
-void app_configuration::rate_limit(std::nullptr_t) noexcept {
-    rate_limit_.reset();
 }
 
 }  // namespace ruvia::detail
@@ -380,6 +319,7 @@ host_type& dispatch_configuration<host_type>::on_not_found(http_not_found_handle
     });
 }
 
+// Swap owners out during edit so user objects are destroyed after the host unlocks.
 template <typename host_type>
 host_type& dispatch_configuration<host_type>::clear_middlewares() & {
     std::vector<detail::host_middleware_registration> retired;
@@ -392,7 +332,7 @@ template <typename host_type>
 host_type& dispatch_configuration<host_type>::clear_worker_states() & {
     std::vector<detail::worker_state_definition> retired;
     return edit([&retired](detail::app_configuration& configuration) {
-        retired = configuration.clear_worker_states();
+        retired.swap(configuration.worker_states_);
     });
 }
 
@@ -400,7 +340,7 @@ template <typename host_type>
 host_type& dispatch_configuration<host_type>::clear_error_handler() & {
     detail::callback_registration<http_error_handler> retired;
     return edit([&retired](detail::app_configuration& configuration) {
-        retired = configuration.on_error(nullptr);
+        retired.swap(configuration.error_handler_);
     });
 }
 
@@ -408,7 +348,7 @@ template <typename host_type>
 host_type& dispatch_configuration<host_type>::clear_not_found_handler() & {
     detail::callback_registration<http_not_found_handler> retired;
     return edit([&retired](detail::app_configuration& configuration) {
-        retired = configuration.on_not_found(nullptr);
+        retired.swap(configuration.not_found_handler_);
     });
 }
 
@@ -417,8 +357,8 @@ host_type& dispatch_configuration<host_type>::clear_error_handlers() & {
     detail::callback_registration<http_error_handler> retired_global;
     std::vector<detail::scoped_fallback<http_error_handler>> retired_scoped;
     return edit([&](detail::app_configuration& configuration) {
-        retired_global = configuration.on_error(nullptr);
-        retired_scoped = configuration.clear_scoped_errors();
+        retired_global.swap(configuration.error_handler_);
+        retired_scoped.swap(configuration.prefix_error_handlers_);
     });
 }
 
@@ -427,8 +367,8 @@ host_type& dispatch_configuration<host_type>::clear_not_found_handlers() & {
     detail::callback_registration<http_not_found_handler> retired_global;
     std::vector<detail::scoped_fallback<http_not_found_handler>> retired_scoped;
     return edit([&](detail::app_configuration& configuration) {
-        retired_global = configuration.on_not_found(nullptr);
-        retired_scoped = configuration.clear_scoped_not_found();
+        retired_global.swap(configuration.not_found_handler_);
+        retired_scoped.swap(configuration.prefix_not_found_handlers_);
     });
 }
 
@@ -437,7 +377,7 @@ host_type& dispatch_configuration<host_type>::on_error_at(scoped_error_handler_o
     require_editable();
     auto owned = detail::own_scoped_fallback(options.prefix_, std::move(options.handler_));
     return edit([&owned](detail::app_configuration& configuration) {
-        configuration.on_error(std::move(owned));
+        detail::insert_scoped_fallback(configuration.prefix_error_handlers_, std::move(owned));
     });
 }
 
@@ -446,7 +386,7 @@ host_type& dispatch_configuration<host_type>::on_not_found_at(scoped_not_found_h
     require_editable();
     auto owned = detail::own_scoped_fallback(options.prefix_, std::move(options.handler_));
     return edit([&owned](detail::app_configuration& configuration) {
-        configuration.on_not_found(std::move(owned));
+        detail::insert_scoped_fallback(configuration.prefix_not_found_handlers_, std::move(owned));
     });
 }
 
@@ -484,14 +424,15 @@ host_type& dispatch_configuration<host_type>::clear_static_root() & {
 template <typename host_type>
 host_type& dispatch_configuration<host_type>::set_rate_limit(rate_limit_config config) & {
     return edit([&config](detail::app_configuration& configuration) {
-        configuration.rate_limit(config);
+        detail::validate_rate_limit_config(config);
+        configuration.rate_limit_ = config;
     });
 }
 
 template <typename host_type>
 host_type& dispatch_configuration<host_type>::clear_rate_limit() & {
     return edit([](detail::app_configuration& configuration) {
-        configuration.rate_limit(nullptr);
+        configuration.rate_limit_.reset();
     });
 }
 
