@@ -195,7 +195,7 @@ task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(redi
     const operation_deadline timeout_value(override_operation_options(options_, {.timeout_ = operation.timeout_}).timeout_);
     // Release the previous event's storage before checking the deadline or
     // attempting to receive another reply.
-    current_reply = redis_types_access::null_value();
+    current_reply = redis_value{};
     bool buffered_reply = false;
     try {
         for (;;) {

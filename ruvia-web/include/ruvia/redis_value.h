@@ -233,6 +233,7 @@ struct redis_set_options final {
 
 namespace detail {
 struct redis_types_access;
+class redis_reply_builder;
 template <typename>
 class redis_typed_direct_sink;
 }  // namespace detail
@@ -809,64 +810,44 @@ public:
 private:
     friend class detail::redis_pool;
     friend struct detail::redis_types_access;
-    friend struct redis_map_entry;
+    friend class detail::redis_reply_builder;
 
-    struct big_number_node final {
+    template <kind_type kind>
+    struct text_node final {
+        explicit text_node(std::string_view text) :
+            value_(text) {}
         std::string value_;
-        [[nodiscard]] friend bool operator==(const big_number_node&, const big_number_node&) = default;
+        friend bool operator==(const text_node&, const text_node&) = default;
     };
-    struct simple_string_node final {
-        std::string value_;
-        [[nodiscard]] friend bool operator==(const simple_string_node&, const simple_string_node&) = default;
-    };
-    struct bulk_string_node final {
-        std::string value_;
-        [[nodiscard]] friend bool operator==(const bulk_string_node&, const bulk_string_node&) = default;
-    };
+    using big_number_node = text_node<kind_type::big_number>;
+    using simple_string_node = text_node<kind_type::simple_string>;
+    using bulk_string_node = text_node<kind_type::bulk_string>;
+    using error_node = text_node<kind_type::error_reply>;
+
     struct verbatim_string_node final {
-        std::array<char, 3> format_{'t', 'x', 't'};
-        std::string value_{};
-        [[nodiscard]] friend bool operator==(const verbatim_string_node&, const verbatim_string_node&) = default;
-    };
-    struct error_node final {
-        std::string message_;
-        [[nodiscard]] friend bool operator==(const error_node&, const error_node&) = default;
-    };
-    struct array_tag final {};
-    struct set_tag final {};
-    struct pushed_tag final {};
-
-    struct vector_node_storage {
-        std::vector<redis_value> items_;
-        vector_node_storage() noexcept = default;
-        explicit vector_node_storage(std::size_t capacity);
-        vector_node_storage(const vector_node_storage&);
-        vector_node_storage(vector_node_storage&&) noexcept;
-        vector_node_storage& operator=(const vector_node_storage&);
-        vector_node_storage& operator=(vector_node_storage&&) noexcept;
-        ~vector_node_storage();
+        verbatim_string_node(std::array<char, 3> format, std::string_view text) :
+            format_(format),
+            value_(text) {}
+        std::array<char, 3> format_;
+        std::string value_;
+        friend bool operator==(const verbatim_string_node&, const verbatim_string_node&) = default;
     };
 
-    template <typename tag_type>
-    class vector_node final : public vector_node_storage {
-    public:
-        using vector_node_storage::vector_node_storage;
-        vector_node() noexcept = default;
+    template <kind_type kind, typename item_type = redis_value>
+    struct vector_node final {
+        explicit vector_node(std::size_t capacity) {
+            value_.reserve(capacity);
+        }
+        std::vector<item_type> value_;
+        // Defer comparison until the recursive element type is complete.
+        friend bool operator==(const vector_node& left, const vector_node& right) {
+            return left.value_ == right.value_;
+        }
     };
-    using array_node = vector_node<array_tag>;
-    using set_node = vector_node<set_tag>;
-    using pushed_node = vector_node<pushed_tag>;
-
-    struct map_node final {
-        std::vector<redis_map_entry> entries_;
-        map_node() noexcept = default;
-        explicit map_node(std::size_t capacity);
-        map_node(const map_node&);
-        map_node(map_node&&) noexcept;
-        map_node& operator=(const map_node&);
-        map_node& operator=(map_node&&) noexcept;
-        ~map_node();
-    };
+    using array_node = vector_node<kind_type::array>;
+    using set_node = vector_node<kind_type::set>;
+    using pushed_node = vector_node<kind_type::pushed>;
+    using map_node = vector_node<kind_type::map, redis_map_entry>;
 
     using storage_type = std::variant<
         std::monostate,
@@ -882,20 +863,6 @@ private:
         set_node,
         pushed_node,
         map_node>;
-
-    [[nodiscard]] static redis_value null_value() noexcept;
-    [[nodiscard]] static redis_value boolean_value(bool value) noexcept;
-    [[nodiscard]] static redis_value integer_value(std::int64_t value) noexcept;
-    [[nodiscard]] static redis_value double_value_of(double value) noexcept;
-    [[nodiscard]] static redis_value big_number_value(std::string_view value);
-    [[nodiscard]] static redis_value simple_string_value(std::string_view value);
-    [[nodiscard]] static redis_value bulk_string_value(std::string_view value);
-    [[nodiscard]] static redis_value verbatim_string_value(std::array<char, 3> format, std::string_view value);
-    [[nodiscard]] static redis_value error_value(std::string_view value);
-    [[nodiscard]] static redis_value array_value(std::size_t capacity);
-    [[nodiscard]] static redis_value set_value(std::size_t capacity);
-    [[nodiscard]] static redis_value pushed_value(std::size_t capacity);
-    [[nodiscard]] static redis_value map_value(std::size_t capacity);
 
     storage_type storage_;
 };

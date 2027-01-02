@@ -345,28 +345,30 @@ redis_value redis_reply_builder::take(void* reply) noexcept {
 // keeps no pointer to its earlier, completed elements, so a reallocation never
 // invalidates a node the reader still refers to. The root stays in this
 // connection's builder and hiredis only passes that root to free_object().
-template <typename factory_type>
-void* redis_reply_builder::place(const redisReadTask* task_value, factory_type&& factory) noexcept {
+template <typename node_type, typename... args_type>
+void* redis_reply_builder::place(const redisReadTask* task_value, args_type... args) noexcept {
     try {
+        redis_value value;
+        value.storage_.emplace<node_type>(args...);
         if (task_value->parent != nullptr) {
             auto* parent = task_value->parent->parent == nullptr ? &*root_ : static_cast<redis_value*>(task_value->parent->obj);
             if (parent->is_map()) {
                 auto& entries = redis_types_access::map_entries(*parent);
                 if ((task_value->idx % 2) == 0) {
-                    entries.push_back(redis_map_entry{factory(), redis_types_access::null_value()});
+                    entries.push_back(redis_map_entry{std::move(value), {}});
                     return &entries.back().key_;
                 }
                 if (entries.empty()) {
                     throw redis_error(backend_error_code::protocol_error, "malformed redis map value without key");
                 }
-                entries.back().value_ = factory();
+                entries.back().value_ = std::move(value);
                 return &entries.back().value_;
             }
             auto& siblings = redis_types_access::elements(*parent);
-            siblings.push_back(factory());
+            siblings.push_back(std::move(value));
             return &siblings.back();
         }
-        root_.emplace(factory());
+        root_.emplace(std::move(value));
         return this;
     } catch (...) {
         rejection_ = rejection_type::failed;
@@ -414,21 +416,18 @@ void* redis_reply_builder::create_string(const redisReadTask* task_value, char* 
     if (builder.direct_sink_ != nullptr || builder.direct_discarding_) {
         return builder.dispatch_direct(task_value, text);
     }
-    return builder.place(task_value, [&]() -> redis_value {
-        switch (task_value->type) {
-            case REDIS_REPLY_ERROR:
-                return redis_types_access::error_value(text);
-            case REDIS_REPLY_STATUS:
-                return redis_types_access::simple_string_value(text);
-            case REDIS_REPLY_BIGNUM:
-                return redis_types_access::big_number_value(text);
-            case REDIS_REPLY_VERB:
-                return redis_types_access::verbatim_string_value(verb_format, text);
-            case REDIS_REPLY_STRING:
-            default:
-                return redis_types_access::string_value(text);
-        }
-    });
+    switch (task_value->type) {
+        case REDIS_REPLY_ERROR:
+            return builder.place<redis_value::error_node>(task_value, text);
+        case REDIS_REPLY_STATUS:
+            return builder.place<redis_value::simple_string_node>(task_value, text);
+        case REDIS_REPLY_BIGNUM:
+            return builder.place<redis_value::big_number_node>(task_value, text);
+        case REDIS_REPLY_VERB:
+            return builder.place<redis_value::verbatim_string_node>(task_value, verb_format, text);
+        default:
+            return builder.place<redis_value::bulk_string_node>(task_value, text);
+    }
 }
 
 void* redis_reply_builder::create_array(const redisReadTask* task_value, std::size_t elements) noexcept {
@@ -457,20 +456,17 @@ void* redis_reply_builder::create_array(const redisReadTask* task_value, std::si
         };
         return builder.dispatch_direct(task_value, container);
     }
-    return builder.place(task_value, [&]() -> redis_value {
-        switch (task_value->type) {
-            case REDIS_REPLY_MAP:
-            case REDIS_REPLY_ATTR:
-                return redis_types_access::map_value(capacity / 2);
-            case REDIS_REPLY_SET:
-                return redis_types_access::set_value(capacity);
-            case REDIS_REPLY_PUSH:
-                return redis_types_access::pushed_value(capacity);
-            case REDIS_REPLY_ARRAY:
-            default:
-                return redis_types_access::array_value(capacity);
-        }
-    });
+    switch (task_value->type) {
+        case REDIS_REPLY_MAP:
+        case REDIS_REPLY_ATTR:
+            return builder.place<redis_value::map_node>(task_value, capacity / 2);
+        case REDIS_REPLY_SET:
+            return builder.place<redis_value::set_node>(task_value, capacity);
+        case REDIS_REPLY_PUSH:
+            return builder.place<redis_value::pushed_node>(task_value, capacity);
+        default:
+            return builder.place<redis_value::array_node>(task_value, capacity);
+    }
 }
 
 void* redis_reply_builder::create_integer(const redisReadTask* task_value, long long value) noexcept {
@@ -478,9 +474,7 @@ void* redis_reply_builder::create_integer(const redisReadTask* task_value, long 
     if (builder.direct_sink_ != nullptr || builder.direct_discarding_) {
         return builder.dispatch_direct(task_value, static_cast<std::int64_t>(value));
     }
-    return builder.place(task_value, [&] {
-        return redis_types_access::integer_value(static_cast<std::int64_t>(value));
-    });
+    return builder.place<std::int64_t>(task_value, static_cast<std::int64_t>(value));
 }
 
 void* redis_reply_builder::create_double(const redisReadTask* task_value, double value, char* data, std::size_t size) noexcept {
@@ -490,9 +484,7 @@ void* redis_reply_builder::create_double(const redisReadTask* task_value, double
     if (builder.direct_sink_ != nullptr || builder.direct_discarding_) {
         return builder.dispatch_direct(task_value, parsed);
     }
-    return builder.place(task_value, [&] {
-        return redis_types_access::double_value(parsed);
-    });
+    return builder.place<double>(task_value, parsed);
 }
 
 void* redis_reply_builder::create_nil(const redisReadTask* task_value) noexcept {
@@ -503,9 +495,7 @@ void* redis_reply_builder::create_nil(const redisReadTask* task_value) noexcept 
     if (builder.direct_sink_ != nullptr || builder.direct_discarding_) {
         return builder.dispatch_direct(task_value, std::monostate{});
     }
-    return builder.place(task_value, [&] {
-        return redis_types_access::null_value();
-    });
+    return builder.place<std::monostate>(task_value);
 }
 
 void* redis_reply_builder::create_bool(const redisReadTask* task_value, int value) noexcept {
@@ -513,9 +503,7 @@ void* redis_reply_builder::create_bool(const redisReadTask* task_value, int valu
     if (builder.direct_sink_ != nullptr || builder.direct_discarding_) {
         return builder.dispatch_direct(task_value, value != 0);
     }
-    return builder.place(task_value, [&] {
-        return redis_types_access::boolean_value(value != 0);
-    });
+    return builder.place<bool>(task_value, value != 0);
 }
 
 void redis_reply_builder::free_object(void* reply) noexcept {
@@ -526,32 +514,16 @@ void redis_reply_builder::free_object(void* reply) noexcept {
 
 std::vector<redis_value>& redis_types_access::elements(redis_value& value) noexcept {
     if (auto* arr = std::get_if<redis_value::array_node>(&value.storage_)) {
-        return arr->items_;
+        return arr->value_;
     }
     if (auto* set_val = std::get_if<redis_value::set_node>(&value.storage_)) {
-        return set_val->items_;
+        return set_val->value_;
     }
-    return std::get<redis_value::pushed_node>(value.storage_).items_;
+    return std::get<redis_value::pushed_node>(value.storage_).value_;
 }
 
 std::vector<redis_map_entry>& redis_types_access::map_entries(redis_value& value) noexcept {
-    return std::get<redis_value::map_node>(value.storage_).entries_;
-}
-
-std::string& redis_types_access::text(redis_value& value) noexcept {
-    if (auto* bulk = std::get_if<redis_value::bulk_string_node>(&value.storage_)) {
-        return bulk->value_;
-    }
-    if (auto* simple = std::get_if<redis_value::simple_string_node>(&value.storage_)) {
-        return simple->value_;
-    }
-    if (auto* verb = std::get_if<redis_value::verbatim_string_node>(&value.storage_)) {
-        return verb->value_;
-    }
-    if (auto* bignum = std::get_if<redis_value::big_number_node>(&value.storage_)) {
-        return bignum->value_;
-    }
-    return std::get<redis_value::error_node>(value.storage_).message_;
+    return std::get<redis_value::map_node>(value.storage_).value_;
 }
 
 namespace {
@@ -1101,24 +1073,6 @@ redis_error::redis_error(backend_error_code code, std::string_view message, redi
     kind_(info.kind_),
     server_prefix_(info.server_prefix_.empty() ? nullptr : std::make_shared<const std::string>(info.server_prefix_)) {}
 
-redis_value::vector_node_storage::vector_node_storage(std::size_t capacity) {
-    items_.reserve(capacity);
-}
-redis_value::vector_node_storage::vector_node_storage(const vector_node_storage&) = default;
-redis_value::vector_node_storage::vector_node_storage(vector_node_storage&&) noexcept = default;
-redis_value::vector_node_storage& redis_value::vector_node_storage::operator=(const vector_node_storage&) = default;
-redis_value::vector_node_storage& redis_value::vector_node_storage::operator=(vector_node_storage&&) noexcept = default;
-redis_value::vector_node_storage::~vector_node_storage() = default;
-
-redis_value::map_node::map_node(std::size_t capacity) {
-    entries_.reserve(capacity);
-}
-redis_value::map_node::map_node(const map_node&) = default;
-redis_value::map_node::map_node(map_node&&) noexcept = default;
-redis_value::map_node& redis_value::map_node::operator=(const map_node&) = default;
-redis_value::map_node& redis_value::map_node::operator=(map_node&&) noexcept = default;
-redis_value::map_node::~map_node() = default;
-
 redis_value::redis_value() noexcept = default;
 redis_value::redis_value(const redis_value&) = default;
 redis_value::redis_value(redis_value&&) noexcept = default;
@@ -1159,46 +1113,42 @@ redis_value::kind_type redis_value::kind() const noexcept {
     return kinds[storage_.index()];
 }
 
-bool redis_value::boolean() const {
-    const auto* value = std::get_if<bool>(&storage_);
-    if (value == nullptr) {
-        throw std::logic_error("redis value is not a boolean");
+namespace {
+
+template <typename node_type>
+[[nodiscard]] auto& require_node(auto& storage, const char* message) {
+    if (auto* node = std::get_if<node_type>(&storage)) {
+        return *node;
     }
-    return *value;
+    throw std::logic_error(message);
+}
+
+[[nodiscard]] auto take_payload(auto& storage, auto& payload) {
+    auto taken = std::move(payload);
+    storage.template emplace<std::monostate>();
+    return taken;
+}
+
+}  // namespace
+
+bool redis_value::boolean() const {
+    return require_node<bool>(storage_, "redis value is not a boolean");
 }
 
 std::int64_t redis_value::integer() const {
-    const auto* value = std::get_if<std::int64_t>(&storage_);
-    if (value == nullptr) {
-        throw std::logic_error("redis value is not an integer");
-    }
-    return *value;
+    return require_node<std::int64_t>(storage_, "redis value is not an integer");
 }
 
 double redis_value::double_value() const {
-    const auto* value = std::get_if<double>(&storage_);
-    if (value == nullptr) {
-        throw std::logic_error("redis value is not a double");
-    }
-    return *value;
+    return require_node<double>(storage_, "redis value is not a double");
 }
 
 std::string_view redis_value::big_number() const& {
-    const auto* node = std::get_if<big_number_node>(&storage_);
-    if (node == nullptr) {
-        throw std::logic_error("redis value is not a big number");
-    }
-    return node->value_;
+    return require_node<big_number_node>(storage_, "redis value is not a big number").value_;
 }
 
 std::string redis_value::take_big_number() && {
-    auto* node = std::get_if<big_number_node>(&storage_);
-    if (node == nullptr) {
-        throw std::logic_error("redis value is not a big number");
-    }
-    auto taken = std::move(node->value_);
-    storage_.emplace<std::monostate>();
-    return taken;
+    return take_payload(storage_, require_node<big_number_node>(storage_, "redis value is not a big number").value_);
 }
 
 std::string_view redis_value::string() const& {
@@ -1208,123 +1158,62 @@ std::string_view redis_value::string() const& {
     if (const auto* simple = std::get_if<simple_string_node>(&storage_)) {
         return simple->value_;
     }
-    if (const auto* verb = std::get_if<verbatim_string_node>(&storage_)) {
-        return verb->value_;
-    }
-    throw std::logic_error("redis value is not a string");
+    return require_node<verbatim_string_node>(storage_, "redis value is not a string").value_;
 }
 
 std::string redis_value::take_string() && {
-    std::string taken;
     if (auto* bulk = std::get_if<bulk_string_node>(&storage_)) {
-        taken = std::move(bulk->value_);
-    } else if (auto* simple = std::get_if<simple_string_node>(&storage_)) {
-        taken = std::move(simple->value_);
-    } else if (auto* verb = std::get_if<verbatim_string_node>(&storage_)) {
-        taken = std::move(verb->value_);
-    } else {
-        throw std::logic_error("redis value is not a string");
+        return take_payload(storage_, bulk->value_);
     }
-    storage_.emplace<std::monostate>();
-    return taken;
+    if (auto* simple = std::get_if<simple_string_node>(&storage_)) {
+        return take_payload(storage_, simple->value_);
+    }
+    return take_payload(storage_, require_node<verbatim_string_node>(storage_, "redis value is not a string").value_);
 }
 
 std::string_view redis_value::verbatim_format() const& {
-    const auto* verb = std::get_if<verbatim_string_node>(&storage_);
-    if (verb == nullptr) {
-        throw std::logic_error("redis value is not a verbatim string");
-    }
-    return {verb->format_.data(), verb->format_.size()};
+    const auto& format = require_node<verbatim_string_node>(storage_, "redis value is not a verbatim string").format_;
+    return {format.data(), format.size()};
 }
 
 std::string_view redis_value::error() const& {
-    const auto* node = std::get_if<error_node>(&storage_);
-    if (node == nullptr) {
-        throw std::logic_error("redis value is not an error");
-    }
-    return node->message_;
+    return require_node<error_node>(storage_, "redis value is not an error").value_;
 }
 
 std::string redis_value::take_error() && {
-    auto* node = std::get_if<error_node>(&storage_);
-    if (node == nullptr) {
-        throw std::logic_error("redis value is not an error");
-    }
-    auto taken = std::move(node->message_);
-    storage_.emplace<std::monostate>();
-    return taken;
+    return take_payload(storage_, require_node<error_node>(storage_, "redis value is not an error").value_);
 }
 
 std::span<const redis_value> redis_value::array() const& {
-    const auto* node = std::get_if<array_node>(&storage_);
-    if (node == nullptr) {
-        throw std::logic_error("redis value is not an array");
-    }
-    return node->items_;
+    return require_node<array_node>(storage_, "redis value is not an array").value_;
 }
 
 std::vector<redis_value> redis_value::take_array() && {
-    auto* node = std::get_if<array_node>(&storage_);
-    if (node == nullptr) {
-        throw std::logic_error("redis value is not an array");
-    }
-    auto taken = std::move(node->items_);
-    storage_.emplace<std::monostate>();
-    return taken;
+    return take_payload(storage_, require_node<array_node>(storage_, "redis value is not an array").value_);
 }
 
 std::span<const redis_map_entry> redis_value::map() const& {
-    const auto* node = std::get_if<map_node>(&storage_);
-    if (node == nullptr) {
-        throw std::logic_error("redis value is not a map");
-    }
-    return node->entries_;
+    return require_node<map_node>(storage_, "redis value is not a map").value_;
 }
 
 std::vector<redis_map_entry> redis_value::take_map() && {
-    auto* node = std::get_if<map_node>(&storage_);
-    if (node == nullptr) {
-        throw std::logic_error("redis value is not a map");
-    }
-    auto taken = std::move(node->entries_);
-    storage_.emplace<std::monostate>();
-    return taken;
+    return take_payload(storage_, require_node<map_node>(storage_, "redis value is not a map").value_);
 }
 
 std::span<const redis_value> redis_value::set() const& {
-    const auto* node = std::get_if<set_node>(&storage_);
-    if (node == nullptr) {
-        throw std::logic_error("redis value is not a set");
-    }
-    return node->items_;
+    return require_node<set_node>(storage_, "redis value is not a set").value_;
 }
 
 std::vector<redis_value> redis_value::take_set() && {
-    auto* node = std::get_if<set_node>(&storage_);
-    if (node == nullptr) {
-        throw std::logic_error("redis value is not a set");
-    }
-    auto taken = std::move(node->items_);
-    storage_.emplace<std::monostate>();
-    return taken;
+    return take_payload(storage_, require_node<set_node>(storage_, "redis value is not a set").value_);
 }
 
 std::span<const redis_value> redis_value::pushed() const& {
-    const auto* node = std::get_if<pushed_node>(&storage_);
-    if (node == nullptr) {
-        throw std::logic_error("redis value is not a push reply");
-    }
-    return node->items_;
+    return require_node<pushed_node>(storage_, "redis value is not a push reply").value_;
 }
 
 std::vector<redis_value> redis_value::take_pushed() && {
-    auto* node = std::get_if<pushed_node>(&storage_);
-    if (node == nullptr) {
-        throw std::logic_error("redis value is not a push reply");
-    }
-    auto taken = std::move(node->items_);
-    storage_.emplace<std::monostate>();
-    return taken;
+    return take_payload(storage_, require_node<pushed_node>(storage_, "redis value is not a push reply").value_);
 }
 
 bool operator==(const redis_map_entry& left, const redis_map_entry& right) {
@@ -1332,114 +1221,7 @@ bool operator==(const redis_map_entry& left, const redis_map_entry& right) {
 }
 
 bool operator==(const redis_value& left, const redis_value& right) {
-    if (left.kind() != right.kind()) {
-        return false;
-    }
-    switch (left.kind()) {
-        case redis_value::kind_type::null:
-            return true;
-        case redis_value::kind_type::boolean:
-            return std::get<bool>(left.storage_) == std::get<bool>(right.storage_);
-        case redis_value::kind_type::integer:
-            return std::get<std::int64_t>(left.storage_) == std::get<std::int64_t>(right.storage_);
-        case redis_value::kind_type::double_:
-            return std::get<double>(left.storage_) == std::get<double>(right.storage_);
-        case redis_value::kind_type::big_number:
-            return std::get<redis_value::big_number_node>(left.storage_) == std::get<redis_value::big_number_node>(right.storage_);
-        case redis_value::kind_type::simple_string:
-            return std::get<redis_value::simple_string_node>(left.storage_) == std::get<redis_value::simple_string_node>(right.storage_);
-        case redis_value::kind_type::bulk_string:
-            return std::get<redis_value::bulk_string_node>(left.storage_) == std::get<redis_value::bulk_string_node>(right.storage_);
-        case redis_value::kind_type::verbatim_string:
-            return std::get<redis_value::verbatim_string_node>(left.storage_) == std::get<redis_value::verbatim_string_node>(right.storage_);
-        case redis_value::kind_type::error_reply:
-            return std::get<redis_value::error_node>(left.storage_) == std::get<redis_value::error_node>(right.storage_);
-        case redis_value::kind_type::array:
-            return std::get<redis_value::array_node>(left.storage_).items_ == std::get<redis_value::array_node>(right.storage_).items_;
-        case redis_value::kind_type::set:
-            return std::get<redis_value::set_node>(left.storage_).items_ == std::get<redis_value::set_node>(right.storage_).items_;
-        case redis_value::kind_type::pushed:
-            return std::get<redis_value::pushed_node>(left.storage_).items_ == std::get<redis_value::pushed_node>(right.storage_).items_;
-        case redis_value::kind_type::map:
-            return std::get<redis_value::map_node>(left.storage_).entries_ == std::get<redis_value::map_node>(right.storage_).entries_;
-    }
-    return false;
-}
-
-redis_value redis_value::null_value() noexcept {
-    return {};
-}
-
-redis_value redis_value::boolean_value(bool input) noexcept {
-    redis_value value;
-    value.storage_.emplace<bool>(input);
-    return value;
-}
-
-redis_value redis_value::integer_value(std::int64_t input) noexcept {
-    redis_value value;
-    value.storage_.emplace<std::int64_t>(input);
-    return value;
-}
-
-redis_value redis_value::double_value_of(double input) noexcept {
-    redis_value value;
-    value.storage_.emplace<double>(input);
-    return value;
-}
-
-redis_value redis_value::big_number_value(std::string_view input) {
-    redis_value value;
-    value.storage_.emplace<big_number_node>(std::string(input.data(), input.size()));
-    return value;
-}
-
-redis_value redis_value::simple_string_value(std::string_view input) {
-    redis_value value;
-    value.storage_.emplace<simple_string_node>(std::string(input.data(), input.size()));
-    return value;
-}
-
-redis_value redis_value::bulk_string_value(std::string_view input) {
-    redis_value value;
-    value.storage_.emplace<bulk_string_node>(std::string(input.data(), input.size()));
-    return value;
-}
-
-redis_value redis_value::verbatim_string_value(std::array<char, 3> format, std::string_view input) {
-    redis_value value;
-    value.storage_.emplace<verbatim_string_node>(format, std::string(input.data(), input.size()));
-    return value;
-}
-
-redis_value redis_value::error_value(std::string_view input) {
-    redis_value value;
-    value.storage_.emplace<error_node>(std::string(input.data(), input.size()));
-    return value;
-}
-
-redis_value redis_value::array_value(std::size_t capacity) {
-    redis_value value;
-    value.storage_.emplace<array_node>(capacity);
-    return value;
-}
-
-redis_value redis_value::set_value(std::size_t capacity) {
-    redis_value value;
-    value.storage_.emplace<set_node>(capacity);
-    return value;
-}
-
-redis_value redis_value::pushed_value(std::size_t capacity) {
-    redis_value value;
-    value.storage_.emplace<pushed_node>(capacity);
-    return value;
-}
-
-redis_value redis_value::map_value(std::size_t capacity) {
-    redis_value value;
-    value.storage_.emplace<map_node>(capacity);
-    return value;
+    return left.storage_ == right.storage_;
 }
 
 }  // namespace ruvia

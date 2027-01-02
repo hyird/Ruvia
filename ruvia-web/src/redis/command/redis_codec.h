@@ -115,8 +115,8 @@ private:
         missing_digits,
         failed };
 
-    template <typename factory_type>
-    void* place(const redisReadTask* task_value, factory_type&& factory) noexcept;
+    template <typename node_type, typename... args_type>
+    void* place(const redisReadTask* task_value, args_type... args) noexcept;
     void* dispatch_direct(const redisReadTask* task_value, const redis_direct_token& token) noexcept;
 
     static void* create_string(const redisReadTask* task_value, char* data, std::size_t size) noexcept;
@@ -308,61 +308,8 @@ struct redis_types_access final {
         return redis_pubsub_event(redis_pubsub_message(channel, pattern, payload));
     }
 
-    [[nodiscard]] static redis_value null_value() noexcept {
-        return redis_value::null_value();
-    }
-
-    [[nodiscard]] static redis_value boolean_value(bool value) noexcept {
-        return redis_value::boolean_value(value);
-    }
-
-    [[nodiscard]] static redis_value integer_value(std::int64_t value) noexcept {
-        return redis_value::integer_value(value);
-    }
-
-    [[nodiscard]] static redis_value double_value(double value) noexcept {
-        return redis_value::double_value_of(value);
-    }
-
-    [[nodiscard]] static redis_value big_number_value(std::string_view value) {
-        return redis_value::big_number_value(value);
-    }
-
-    [[nodiscard]] static redis_value simple_string_value(std::string_view value) {
-        return redis_value::simple_string_value(value);
-    }
-
-    [[nodiscard]] static redis_value string_value(std::string_view value) {
-        return redis_value::bulk_string_value(value);
-    }
-
-    [[nodiscard]] static redis_value verbatim_string_value(std::array<char, 3> format, std::string_view value) {
-        return redis_value::verbatim_string_value(format, value);
-    }
-
-    [[nodiscard]] static redis_value error_value(std::string_view value) {
-        return redis_value::error_value(value);
-    }
-
-    [[nodiscard]] static redis_value array_value(std::size_t capacity) {
-        return redis_value::array_value(capacity);
-    }
-
-    [[nodiscard]] static redis_value set_value(std::size_t capacity) {
-        return redis_value::set_value(capacity);
-    }
-
-    [[nodiscard]] static redis_value pushed_value(std::size_t capacity) {
-        return redis_value::pushed_value(capacity);
-    }
-
-    [[nodiscard]] static redis_value map_value(std::size_t capacity) {
-        return redis_value::map_value(capacity);
-    }
-
     [[nodiscard]] static std::vector<redis_value>& elements(redis_value& value) noexcept;
     [[nodiscard]] static std::vector<redis_map_entry>& map_entries(redis_value& value) noexcept;
-    [[nodiscard]] static std::string& text(redis_value& value) noexcept;
 };
 
 // Moves the reply's string storage out after checking it is a string reply.
