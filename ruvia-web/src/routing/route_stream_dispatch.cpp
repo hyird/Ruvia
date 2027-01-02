@@ -71,7 +71,7 @@ task<response_stream_dispatch_result> dispatch_response_stream_with(response_str
         }
         co_return result;
     }
-    rethrow_if_inbound_request_cancellation(exception, services);
+    rethrow_if_request_terminated(exception, services);
     if (state.committed()) {
         // A committed head cannot be replaced by an error response.
         co_return response_stream_failed_after_commit{committed_response_stream_status(state), std::move(exception)};

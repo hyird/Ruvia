@@ -85,6 +85,7 @@ namespace {
 }  // namespace
 
 std::vector<ip_endpoint> http_client_pool::dns_snapshot() const {
+    require_fixed_dial();
     std::vector<ip_endpoint> result;
     const auto append = [&result](const asio::ip::tcp::endpoint& endpoint) {
         result.emplace_back(to_ip_address(endpoint.address()).normalized_ipv4(), endpoint.port());
@@ -253,7 +254,6 @@ std::optional<http_client_failure> http_client_pool::dns_operation::failure(cons
 }
 
 task<tl::expected<void, http_client_failure>> http_client_pool::refresh_dns(std::shared_ptr<http_client_pool> self, operation_options options, stop_token host_stop) {
-    self->require_fixed_dial();
     try {
         self->require_accepting();
         if (self->closing_) {

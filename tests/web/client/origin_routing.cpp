@@ -884,6 +884,9 @@ TEST(Ruvia, http_client_redirect_ranking_dynamic_host_tracking_and_origin_less_a
         p1.redirect_location_ = "http://" + a2 + "/landing";
         run_client(att, {&p1, &p2}, {.base_url_ = "http://", .address_validator_ = loopback, .request_timeout_ = 5s}, [&](ruvia::http_client& client, const ruvia::worker_ref&) -> ruvia::task<void> {
             const auto ref = client.executor();
+            EXPECT_THROW((void)ref.dns_snapshot(), std::logic_error);
+            EXPECT_THROW((void)ref.refresh_dns(), std::logic_error);
+            EXPECT_THROW((void)ref.resolve_dns(), std::logic_error);
             EXPECT_TRUE(co_await throws_on_await<std::invalid_argument>(ref.get("/").send()));
             auto r1 = unwrap_client(co_await ref.get("/direct").configure(route(a1)).send());
             EXPECT_EQ(response_text(unwrap_client(co_await r1.bytes())), "/direct");
@@ -893,6 +896,15 @@ TEST(Ruvia, http_client_redirect_ranking_dynamic_host_tracking_and_origin_less_a
                 co_return true;
             }).send());
             EXPECT_EQ(response_text(unwrap_client(co_await followed.bytes())), "/landing");
+
+            ruvia::http_client_config dynamic_port{.base_url_ = "http://", .dial_host_ = "127.0.0.1", .address_validator_ = loopback};
+            co_await client.upsert(dynamic_port);
+            const auto by_host = client.executor();
+            EXPECT_THROW((void)by_host.dns_snapshot(), std::logic_error);
+            EXPECT_THROW((void)by_host.refresh_dns(), std::logic_error);
+            EXPECT_THROW(by_host.update_dns({ruvia::ip_endpoint(ruvia::ip_address("127.0.0.1"), p1.port())}), std::logic_error);
+            const auto addresses = unwrap_client(co_await by_host.resolve_dns());
+            EXPECT_TRUE(addresses.size() == 1 && addresses.front() == ruvia::ip_address("127.0.0.1"));
         });
     }
 }

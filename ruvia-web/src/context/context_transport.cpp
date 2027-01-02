@@ -199,9 +199,14 @@ void apply_alternative_service(http_response& response, std::string_view value) 
     }
 }
 
-void rethrow_if_inbound_request_cancellation(const std::exception_ptr& exception, const context_services& services) {
+void rethrow_if_request_terminated(const std::exception_ptr& exception, const context_services& services) {
     if (is_inbound_request_cancellation(exception, services)) {
         throw inbound_transport_error(asio::error::operation_aborted, "inbound request cancelled");
+    }
+    // A reset or abort is terminal even before a head was committed. Pass
+    // independent failures to the driver, not to a replacement response.
+    if (exception && (services.connection_aborted() || services.io().request_reset())) {
+        std::rethrow_exception(exception);
     }
 }
 

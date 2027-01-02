@@ -128,8 +128,30 @@ redis_connection::request_buffer_guard::~request_buffer_guard() noexcept {
     http_clear_string_retaining_small(buffer_, redis_retained_write_buffer_bytes);
 }
 
+client_idle_transport_status redis_connection::idle_status() noexcept {
+    if (!connected_) {
+        return client_idle_transport_status::closed;
+    }
+    if (reply_in_progress_ || (reader_ != nullptr && reader_->len != reader_->pos)) {
+        return client_idle_transport_status::pending_input;
+    }
+    return transport_.idle_status();
+}
+
 bool redis_connection::reusable_idle() noexcept {
-    return connected_ && (reader_ == nullptr || reader_->len == reader_->pos) && transport_.idle_status() == client_idle_transport_status::reusable;
+    return idle_status() == client_idle_transport_status::reusable;
+}
+
+void redis_connection::require_idle() {
+    switch (idle_status()) {
+        case client_idle_transport_status::reusable:
+            return;
+        case client_idle_transport_status::closed:
+            throw redis_error(backend_error_code::io_error, "redis connection is closed");
+        case client_idle_transport_status::pending_input:
+            throw redis_error(backend_error_code::protocol_error, "unexpected input between redis commands");
+    }
+    std::terminate();
 }
 
 void redis_connection::close() noexcept {
@@ -374,6 +396,7 @@ task<void> redis_connection::exchange_control_command(std::span<const std::strin
     } else {
         decode_redis_ok(std::move(reply));
     }
+    require_idle();
 }
 
 }  // namespace ruvia::detail

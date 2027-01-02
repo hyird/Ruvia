@@ -460,6 +460,6 @@ inline context_services connection_context_services::make_request_services() con
 
 void apply_alternative_service(http_response& response, std::string_view value);
 [[nodiscard]] bool is_inbound_request_cancellation(const std::exception_ptr& exception, const context_services& services) noexcept;
-void rethrow_if_inbound_request_cancellation(const std::exception_ptr& exception, const context_services& services);
+void rethrow_if_request_terminated(const std::exception_ptr& exception, const context_services& services);
 
 }  // namespace ruvia::detail

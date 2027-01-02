@@ -69,7 +69,6 @@ public:
     [[nodiscard]] task<redis_value> execute_raw(redis_owned_command command) {
         auto lane = acquire_command();
         try {
-            slots_.require_active(stop_.stop_requested());
             redis_pool::prepare_write_buffer(connection_.write_buffer(), command);
             co_await connection_.write_request(deadline_);
             redis_value reply;
@@ -91,7 +90,6 @@ public:
         auto lane = acquire_command();
         std::exception_ptr sink_failure;
         try {
-            slots_.require_active(stop_.stop_requested());
             redis_pool::prepare_write_buffer(connection_.write_buffer(), command);
             co_await connection_.write_request(deadline_);
             if (!connection_.try_read_buffered_reply_direct(&sink, sink_failure)) {
@@ -158,6 +156,14 @@ private:
         if (connection_tainted_) {
             throw redis_error(backend_error_code::io_error, "watched transaction connection was tainted by an earlier failure");
         }
+        try {
+            slots_.require_active(stop_.stop_requested());
+            connection_.require_idle();
+        } catch (...) {
+            connection_tainted_ = true;
+            connection_.close();
+            throw;
+        }
         return lane;
     }
 
@@ -211,6 +217,9 @@ task<redis_pool::transaction_reply> redis_pool::execute_transaction(std::size_t 
             co_return transaction_reply{0, std::move(reply)};
         }
         decode_redis_ok(std::move(reply));
+        // No queued command has been sent yet. An extra frame cannot be
+        // its QUEUED acknowledgement or the result of EXEC.
+        connection.require_idle();
     }
 
     connection.write_buffer() = std::move(body);

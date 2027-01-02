@@ -195,6 +195,8 @@ public:
         bool early_data_{false};
         // QUIC FIN can precede HTTP message completion while QPACK is blocked.
         bool received_fin_{false};
+        // nghttp3 can retain a complete response past QUIC retirement.
+        bool transport_retired_{false};
 
         // The first abort owns the close source, even if QUIC later reports
         // an error on the opposite half or echoes a local cancellation.
@@ -239,14 +241,15 @@ public:
 
     using stream_table = detail::indexed_stream_table<std::int64_t, stream_state>;
 
-    // RFC 9114 §4.1: a retired stream cannot carry a second request.
-    // The transport can open several IDs before submitting their heads
-    // in any order. Sequential submissions need only the high-water mark.
+    // RFC 9000 §2.1, RFC 9114 §4.1: request IDs cannot be reused. Clients
+    // record submission or earlier termination, servers record retirement.
+    // In-order IDs need only the high-water mark.
     class request_id_history final {
     public:
+        [[nodiscard]] std::optional<std::size_t> available_slot(std::int64_t id) const noexcept;
         [[nodiscard]] std::optional<std::size_t> prepare(std::int64_t id);
         void commit(std::int64_t id, std::size_t index) noexcept;
-        [[nodiscard]] bool retire_before_submission(std::int64_t id);
+        [[nodiscard]] bool record(std::int64_t id);
 
     private:
         struct gap final {
@@ -466,7 +469,7 @@ public:
     std::optional<detail::binary_header_decoder> inline_header_;
     std::optional<detail::binary_trailer_decoder> inline_trailers_;
     stream_table streams_;
-    request_id_history submitted_requests_;
+    request_id_history request_ids_;
     std::optional<std::int64_t> control_stream_id_;
     struct local_unidirectional_output final {
         std::int64_t id_{-1};

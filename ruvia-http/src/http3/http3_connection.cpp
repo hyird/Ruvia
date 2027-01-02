@@ -367,7 +367,7 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
             auto* existing = (*native_id & 3) == 0 ? impl_->find_stream(*native_id) : nullptr;
             // QUIC delivers contiguous bytes once. A FIN fixes the final size
             // even while QPACK still owes us the head (RFC 9000 §4.5).
-            if (existing && existing->received_fin_) {
+            if (existing ? existing->received_fin_ || existing->transport_retired_ : (*native_id & 3) == 0 && !impl_->request_ids_.available_slot(*native_id)) {
                 return {.status_ = bytes.empty() ? http3_transport_status::accepted : http3_transport_status::invalid_state};
             }
             const bool track_bidi = impl_->role_ == http_connection_role::server || existing != nullptr;
@@ -847,6 +847,24 @@ http3_transport_status http3_connection::close_stream(http_stream_id stream_id, 
     if (!impl_->accept_peer_stream(*native_id)) {
         return http3_transport_status::protocol_error;
     }
+    std::optional<std::size_t> retirement;
+    if ((*native_id & 3) == 0) {
+        const auto* stream = impl_->find_stream(*native_id);
+        if (stream && stream->transport_retired_) {
+            return http3_transport_status::accepted;
+        }
+        if (impl_->role_ == http_connection_role::server || !stream) {
+            try {
+                retirement = impl_->request_ids_.prepare(*native_id);
+            } catch (const std::bad_alloc&) {
+                (void)impl_->fail(http3_error_code::internal_error);
+                throw;
+            }
+            if (!retirement) {
+                return http3_transport_status::accepted;
+            }
+        }
+    }
     impl_->discard_output_offer(*native_id);
     std::uint32_t flags = 0;
     if (receive_error) {
@@ -875,11 +893,10 @@ http3_transport_status http3_connection::close_stream(http_stream_id stream_id, 
     const int result = nghttp3_conn_close_stream2(impl_->connection_.get(), flags, *native_id, static_cast<std::uint64_t>(receive_error.value_or(http3_error_code::no_error)), static_cast<std::uint64_t>(send_error.value_or(http3_error_code::no_error)));
     impl_->rethrow_callback_error();
     impl_->throw_if_no_memory(result);
+    if (retirement && (result == 0 || result == NGHTTP3_ERR_STREAM_NOT_FOUND)) {
+        impl_->request_ids_.commit(*native_id, *retirement);
+    }
     if (result == NGHTTP3_ERR_STREAM_NOT_FOUND) {
-        // QUIC may retire the ID before submission, or repeat a previous close.
-        if (impl_->role_ == http_connection_role::client && (*native_id & 3) == 0) {
-            (void)impl_->submitted_requests_.retire_before_submission(*native_id);
-        }
         impl_->retire_stream(*native_id);
         return http3_transport_status::accepted;
     }
@@ -887,6 +904,7 @@ http3_transport_status http3_connection::close_stream(http_stream_id stream_id, 
         // nghttp3 can defer stream_close2 until a complete response unblocks
         // (RFC 9204 §2.2.1). Keep its decoder and callback state until then.
         if (auto* stream = impl_->find_stream(*native_id)) {
+            stream->transport_retired_ = true;
             impl_->mark_stream_write_aborted(*stream);
         }
     }
@@ -1003,7 +1021,7 @@ bool http3_connection::events_pending() const noexcept {
 
 http3_connection::impl::stream_state* http3_connection::impl::stream_for_shutdown(std::int64_t stream_id) {
     if (auto* stream = find_stream(stream_id)) {
-        return stream;
+        return stream->transport_retired_ ? nullptr : stream;
     }
     if ((stream_id & 3) != 0) {
         return nullptr;
@@ -1011,7 +1029,7 @@ http3_connection::impl::stream_state* http3_connection::impl::stream_for_shutdow
     // Either endpoint can learn of termination before the request head.
     // Retain both directions until retirement, but never reopen a retired ID.
     try {
-        if (role_ == http_connection_role::client && !submitted_requests_.retire_before_submission(stream_id)) {
+        if (role_ == http_connection_role::client ? !request_ids_.record(stream_id) : !request_ids_.available_slot(stream_id)) {
             return nullptr;
         }
         return &ensure_stream(stream_id);

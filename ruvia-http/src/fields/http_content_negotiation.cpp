@@ -89,6 +89,12 @@ namespace {
     return read_quoted_text(right, rhs, rhs_char) != quoted_text_step::byte;
 }
 
+// RFC 6350 §§3.1, 10.1: a vCard charset constraint cannot override UTF-8.
+// An absent parameter is distinct from an explicitly empty quoted value.
+[[nodiscard]] bool valid_vcard_charset(std::string_view value) noexcept {
+    return value.empty() || http_media_parameter_value_equals(value, "utf-8", true);
+}
+
 enum class parameter_role : std::uint8_t { media_type,
     range,
     generated_range };
@@ -1027,9 +1033,15 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
     if (!parameters.parse(suffix, parts, role)) {
         return false;
     }
-    if (use != http_media_type_use::syntax && parts.equals("text", "csv")) {
+    if (use == http_media_type_use::syntax) {
+        return true;
+    }
+    if (parts.equals("text", "csv")) {
         const auto header = parameters.value_for("header");
         return header.empty() || valid_http_csv_header(header);
+    }
+    if (parts.equals("text", "vcard")) {
+        return valid_vcard_charset(parameters.value_for("charset"));
     }
     if (use != http_media_type_use::content_type) {
         return true;
@@ -1040,11 +1052,6 @@ bool valid_http_media_type(std::string_view value, http_media_type_use use, std:
     // RFC 7763 §2: Markdown has no default charset.
     if (parts.equals("text", "markdown")) {
         return nonempty(parameters.value_for("charset"));
-    }
-    // RFC 6350 §§3.1, 10.1: a vCard cannot override UTF-8.
-    if (parts.equals("text", "vcard")) {
-        const auto charset = parameters.value_for("charset");
-        return charset.empty() || http_media_parameter_value_equals(charset, "utf-8", true);
     }
     if (!http_ascii_equals_ignore_case(parts.type_, "message")) {
         return true;
@@ -1084,6 +1091,9 @@ bool valid_generated_accept_query(std::string_view value) noexcept {
             }
             if (multipart) {
                 return multipart->accept(key, argument);
+            }
+            if (key == "charset" && range.equals("text", "vcard")) {
+                return valid_vcard_charset(argument);
             }
             return key != "header" || !range.equals("text", "csv") || valid_http_csv_header(argument);
         };

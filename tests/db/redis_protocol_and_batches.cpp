@@ -473,8 +473,9 @@ TEST(Ruvia, redis_result_types_ownership_moves_and_zero_copy_take) {
 
 TEST(Ruvia, redis_hello_requires_unambiguous_negotiated_protocol) {
     using enum ruvia::redis_protocol_version;
-    for (const auto& [version, reply] : std::array<std::pair<ruvia::redis_protocol_version, const char*>, 5>{{
+    for (const auto& [version, reply] : std::array<std::pair<ruvia::redis_protocol_version, const char*>, 6>{{
              {resp2, "*3\r\n+proto\r\n:2\r\n+server\r\n"},
+             {resp2, "*2\r\n+proto\r\n:2\r\n+OK\r\n"},
              {resp3, "*2\r\n+proto\r\n:3\r\n"},
              {resp3, "%1\r\n+proto\r\n:2\r\n"},
              {resp3, "%1\r\n+server\r\n+redis\r\n"},

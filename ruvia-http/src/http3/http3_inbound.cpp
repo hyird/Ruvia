@@ -450,7 +450,7 @@ http3_transport_status http3_connection::impl::shutdown_stream(std::int64_t stre
     }
     const stream_halves halves{.read_ = action == http3_transport_action::reset_stream, .write_ = action == http3_transport_action::stop_sending};
     auto* stream = stream_for_shutdown(stream_id);
-    if (!stream && role_ == http_connection_role::client && (stream_id & 3) == 0) {
+    if (!stream && (stream_id & 3) == 0) {
         return http3_transport_status::accepted;
     }
     // Evaluate before RESET_STREAM aborts the read half. A later STOP_SENDING

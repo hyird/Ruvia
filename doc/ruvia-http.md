@@ -3088,7 +3088,7 @@ Fail-Closed 默认语义：
 - `text/markdown` 没有默认字符集。生成 `Content-Type` 或解析 multipart 分段时须提供非空 `charset`，例如 `text/markdown; charset=utf-8`。`Accept` 和 `Accept-Patch` 可省略它；协商时 `variant` 忽略 ASCII 大小写（[RFC 7763 §2](https://www.rfc-editor.org/rfc/rfc7763.html#section-2)）。
 - `text/csv` 的 `header` 可省略。生成 `Content-Type`、`Accept`、`Accept-Patch`、`Accept-Query` 或解析 multipart 分段时，若提供该参数，解码后的值只能是 `present` 或 `absent`（[RFC 7111 §5.1](https://www.rfc-editor.org/rfc/rfc7111.html#section-5.1)）。
 - `Accept-Query` 不要求列出 multipart 参数，但会校验显式提供的 `boundary` 及对应子类型的 `type`、`protocol`、`micalg`、`report-type`。例如 `multipart/related;type=text/html` 和 `multipart/related;type="text/html"` 等价（[RFC 10008 §3](https://www.rfc-editor.org/rfc/rfc10008.html#section-3)）。
-- `text/vcard` 固定使用 UTF-8。生成 `Content-Type` 或解析 multipart 分段时，可省略 `charset`；若提供，解码后的值必须是 `UTF-8`（忽略 ASCII 大小写），不得为空或指定其他字符集（[RFC 6350 §3.1](https://www.rfc-editor.org/rfc/rfc6350.html#section-3.1)）。
+- `text/vcard` 固定使用 UTF-8。生成 `Content-Type`、`Accept`、`Accept-Patch`、`Accept-Query` 或解析 multipart 分段时，可省略 `charset`；若明确指定 `text/vcard` 并提供 `charset`，解码后的值必须是 `UTF-8`（忽略 ASCII 大小写），不得为空或指定其他字符集。此限制不适用于 `text/*`（[RFC 6350 §3.1](https://www.rfc-editor.org/rfc/rfc6350.html#section-3.1)）。
 - `message/partial` 的 `Content-Type` 须有非空 `id` 和从 1 开始的十进制 `number`。若提供 `total`，不得小于 `number`；发送最后一片时须由调用方提供 `total`。`message/external-body` 须有非空 `access-type`。`Accept` 和 `Accept-Patch` 可省略这些参数（[RFC 2046 §§5.2.2–5.2.3](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.2.2)）。
 - 所有 `multipart` 子类型的 `Content-Type` 必须带一个合法的 `boundary`。去引号并解转义后长度为 1–70 字节，字符集按 [RFC 2046 §5.1.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.1.1)，不能以空格结尾。响应头写入时即检查，不限于 `206`；`Accept` 中的媒体范围不受此要求约束（[RFC 9110 §8.3.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.3.3)）。
 - 生成 `multipart/signed` 和 `multipart/encrypted` 的 `Content-Type` 时还须提供 `protocol="类型/子类型"`；前者另须 `micalg`，多个算法写成带引号的逗号列表。`Accept` 不要求列出这些参数；匹配这两种媒体类型时，`protocol` 忽略 ASCII 大小写，`boundary` 仍区分大小写（[RFC 1847 §2](https://www.rfc-editor.org/rfc/rfc1847.html#section-2)）。
@@ -4667,7 +4667,7 @@ nghttp3 在帧层识别的格式错误（伪首部缺失或非法、连接专属
 | `set_max_client_streams_bidi(max_streams)` | 仅服务端：QUIC 授予的客户端双向流累计绝对上限（不是增量或并发流数），只增不减。独立编解码器以 `max_concurrent_streams_` 为初值；QUIC 驱动使用传输层的初始额度和后续 `MAX_STREAMS`。客户端调用无效果（RFC 9000 §§4.6、19.11）。 |
 | `close_stream(id, receive_error, send_error)` | QUIC 流最终退役时调用一次，分别报告接收、发送半边的应用错误码（如有）。正常 FIN+FIN 不发布关闭事件；已收齐但仍被 QPACK 阻塞的响应在解阻后交付。若此时首次报告接收重置，即使已收到 FIN 也取消未完成的字段节，之后解阻不再交付响应（[RFC 9204 §2.2.2.2](https://www.rfc-editor.org/rfc/rfc9204.html#section-2.2.2.2)）。异常退役通常发布 `http3_event::stream_closed_type`；首次报告的 `H3_REQUEST_REJECTED` 与 `shutdown_stream_read()` 使用相同的未处理判定。 |
 
-同一请求流的两个方向独立终止。已中止的半边再次收到终止通知时不重复发布事件；退役时补报的接收错误也不会把已中止的接收半边重新判为未处理请求。
+同一请求流的两个方向独立终止。已中止的半边再次收到终止通知时不重复发布事件；退役时补报的接收错误也不会把已中止的接收半边重新判为未处理请求。请求流退役后，重复的关闭或半关闭通知不再产生事件、计入复位预算或取消待解阻的完整响应；`read_stream()` 再交付非空数据返回 `invalid_state`。
 
 `shutdown_stream_read()`、`shutdown_stream_write()`、`close_stream()` 的应用错误码须在 QUIC 62 位整数范围内，允许未知码。`close_stream()` 对本地发起的单向流只能报告发送错误，对对端发起的单向流只能报告接收错误。错误码越界或向不存在的半边报告错误时返回 `invalid_state`，不退役流。
 

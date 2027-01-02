@@ -153,6 +153,7 @@ public:
     void close_now() noexcept;
     [[nodiscard]] task<void> join();
     [[nodiscard]] http_client_stats stats() const noexcept;
+    void require_fixed_dial() const;
     [[nodiscard]] std::vector<ip_endpoint> dns_snapshot() const;
     void update_dns(std::span<const ip_endpoint> addresses);
     class dns_operation final {
@@ -262,7 +263,6 @@ private:
     struct request_admission;
     void require_accepting() const;
     void require_open() const;
-    void require_fixed_dial() const;
     void validate_addresses(const dns_resolve_result& result) const;
     enum class dns_update_policy : std::uint8_t {
         replace,

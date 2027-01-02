@@ -499,8 +499,10 @@ void http_client_pool::require_accepting() const {
 }
 
 void http_client_pool::require_fixed_dial() const {
-    if (config_.dial_host_.empty()) {
-        throw std::logic_error("HTTP client alias without a fixed origin or dial host has no DNS snapshot");
+    // Snapshot lookup matches both host and port. A port taken from each
+    // request's authority cannot identify a single snapshot for the alias.
+    if (config_.dial_host_.empty() || config_.dial_port_ == 0) {
+        throw std::logic_error("HTTP client DNS snapshot requires a fixed dial host and port");
     }
 }
 

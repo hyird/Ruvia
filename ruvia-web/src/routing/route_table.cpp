@@ -945,7 +945,7 @@ task<http_response> detail::route_table::respond_exception(const http_request& r
     if (services.handler_timed_out()) {
         co_return make_handler_timeout_response();
     }
-    detail::rethrow_if_inbound_request_cancellation(exception, services);
+    detail::rethrow_if_request_terminated(exception, services);
     if (error_handler == nullptr) {
         auto answer = make_default_exception_response(exception);
         if (answer.unexpected_) {

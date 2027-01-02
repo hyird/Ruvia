@@ -1532,7 +1532,7 @@ ruvia::task<ruvia::http_response> login(ruvia::buffered_context& c) {
 
 - **选择且只选择一次**：回调必须在 `response().set(...)`、`response().send(...)` / `send_file(...)` / `send_static_file(...)`、`response().stream().commit()` / `finish()`、`accept_tunnel()`、`accept_websocket()`、终结性的 `transport().reset_stream()` / `transport().abort()` 中选择一种。`response().set(...)` 在回调返回后发送；[`send()` / `send_file()` / `send_static_file()`](#api-response-send-h) 在回调内等待本地写出。创建冷任务不预留选择权；已有响应后再启动选择操作抛 `std::logic_error`，不会覆盖已选响应。
 - **未选择**：回调正常返回而未选择响应时回 `500`；已提交但未 `finish()` 的响应流在返回后被正常结束。
-- **失败归属**：线面提交前，回调失败用框架错误回答替换所选响应并释放其文件/正文资源；线面提交后，回调异常中止该流（HTTP/1 为整条连接）并上报到 `connection_failure_`。
+- **失败归属**：线面提交前，回调失败用框架错误回答替换所选响应并释放其文件/正文资源；线面提交后，回调异常中止该流（HTTP/1 为整条连接）并上报到 `connection_failure_`。显式重置或断连后，即使尚未提交响应，路由和回调的非取消异常也交给 `connection_failure_`，不再调用 `on_error` 生成响应。
 - **隧道拒绝**：拒绝隧道请求时使用同一个 `response().stream()` writer 作答；成功的 CONNECT 2xx 或 `101` 只能经 `accept_tunnel()` 发送。
 - **只取消读取**：`body().stream().read(operation)` 的超时/停止与 `transport().reset_stream()` 互相独立，读取中断后仍可发送拒绝响应。
 - **握手归属**：WebSocket/隧道路由统一以 `(upgraded_context&, websocket&)` / `(upgraded_context&, http_tunnel&)` 接收已协商会话；`accept_websocket()` / `accept_tunnel()` 是请求流上的显式握手。
@@ -2381,13 +2381,12 @@ co_return ruvia::response::text(std::move(*body).take_text());
 
 携带的 `operation_options` 默认空令牌。
 
-- 执行器不可跨请求留存；作用域失效、跨 Worker 或无固定源却调用无参 DNS 操作抛 `std::logic_error`。`configure()` 拒绝非法 authority、拨号主机、SNI 或非正期限。无固定源且缺 `authority_`、明文路由设 SNI 或只开 H3，在任务启动选路时抛 `std::invalid_argument`。普通请求方法、目标或首部语法错误则返回 `invalid_request`，池关闭返回 `closing`。
+- 执行器不可跨请求留存；作用域失效、跨 Worker 或未配置固定拨号主机却调用无参 DNS 操作抛 `std::logic_error`。`configure()` 拒绝非法 authority、拨号主机、SNI 或非正期限。无固定源且缺 `authority_`、明文路由设 SNI 或只开 H3，在任务启动选路时抛 `std::invalid_argument`。普通请求方法、目标或首部语法错误则返回 `invalid_request`，池关闭返回 `closing`。
 
 - `with_options`：派生句柄：提供的令牌替换用户取消，超时只能收紧；累积用 `linked_operation_options`；请求宿主取消独立且不可替换
 - `migrate`：只迁移已认证的 HTTP/3 会话，不重连、不重放；取消与操作/建连期限中更紧者覆盖握手确认、CID 可用与路径验证
-- `update_dns`：同步校验并发布外部地址快照；出口 alias 抛 `std::logic_error`
-- `refresh_dns`：主动解析拨号名并淘汰地址已变的连接；已失效句柄或出口 alias 同步抛 `std::logic_error`
-- `resolve_dns`：非破坏性解析 alias 拨号主机，返回排序去重的地址，不退役现有连接或 WebSocket
+- `dns_snapshot`、`update_dns`、`refresh_dns`：分别读取快照、同步校验并发布外部快照、主动解析并淘汰地址已变的连接。快照按拨号主机与端口匹配，任一由请求决定时同步抛 `std::logic_error`。
+- `resolve_dns`：非破坏性解析 alias 的固定拨号主机，无需固定端口；返回排序去重的地址，不退役现有连接或 WebSocket
 - `resolve_dns`：同上，解析指定主机（空/非法主机名同步抛 `std::invalid_argument`）
 - `close_connection`：按物理连接 id 关闭（旧 id 不命中新连接）；共享多路复用连接上的流一并终止
 

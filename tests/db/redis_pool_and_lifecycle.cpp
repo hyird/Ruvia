@@ -619,6 +619,32 @@ TEST(Ruvia, redis_transaction_queue_error_identifies_command_and_drains_execabor
     }
 }
 
+TEST(Ruvia, redis_unsolicited_transaction_replies_retire_before_followup_writes) {
+    using namespace ruvia;
+    for (const bool watched : {false, true}) {
+        two_pool_redis_peer peer({watched ? "+OK\r\n+OK\r\n" : "+OK\r\n+QUEUED\r\n*1\r\n+OK\r\n"}, {"+PONG\r\n"});
+        decltype(auto) io = test::new_test_io_context();
+        worker_attachment worker(io);
+        redis_client client(worker.worker(), test::redis_peer_config(peer.port()));
+        test::drive_backend_client(worker, client, [watched](redis_client& connected) -> task<void> {
+            const auto redis = connected.executor();
+            if (watched) {
+                auto transaction = redis.in_watched_transaction("k", [](redis_watch_session& tx) -> task<void> {
+                    co_await tx.discard();
+                });
+                co_await expect_redis_error(std::move(transaction), backend_error_code::protocol_error);
+            } else {
+                co_await expect_redis_error(redis.multi().set("k", "v").exec(), backend_error_code::protocol_error);
+            }
+            co_await redis.ping();
+        });
+        peer.stop();
+        const std::vector<std::string> first = watched ? std::vector<std::string>{"WATCH", "k"} : std::vector<std::string>{"MULTI"};
+        EXPECT_EQ(peer.scripts_[0].commands_, (std::vector<std::vector<std::string>>{first}));
+        EXPECT_EQ(peer.scripts_[1].commands_, (std::vector<std::vector<std::string>>{{"PING"}}));
+    }
+}
+
 TEST(Ruvia, redis_rejected_exec_retires_the_transaction_connection) {
     using namespace ruvia;
     for (const bool watched : {false, true}) {

@@ -92,6 +92,8 @@ public:
         }
     }
     [[nodiscard]] bool reusable_idle() noexcept;
+    // A pinned transaction cannot reconnect between exchanges.
+    void require_idle();
     void retain_dns_during_shutdown() noexcept {
         client_transport_retained_io_access::enable_during_shutdown(transport_);
     }
@@ -136,6 +138,7 @@ public:
     void throw_if_aborted() const;
 
 private:
+    [[nodiscard]] client_idle_transport_status idle_status() noexcept;
     [[nodiscard]] std::array<char, redis_read_buffer_bytes>& ensure_read_buffer();
     void ensure_reader();
     [[nodiscard]] bool step_buffered_reply(redis_direct_sink* sink, std::optional<redis_value>* value_out, std::exception_ptr* sink_failure);

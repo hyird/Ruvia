@@ -212,20 +212,21 @@ http_finish_status http3_connection::impl::end_body_stream(stream_state& stream,
     return http_finish_status::accepted;
 }
 
-std::optional<std::size_t> http3_connection::impl::request_id_history::prepare(std::int64_t id) {
-    // Reserve a new or split gap before the irreversible native submission.
+std::optional<std::size_t> http3_connection::impl::request_id_history::available_slot(std::int64_t id) const noexcept {
     if (id >= next_) {
-        if (id > next_) {
-            detail::reserve_geometric(gaps_, gaps_.size() + 1);
-        }
         return gaps_.size();
     }
     const auto it = std::ranges::lower_bound(gaps_, id, {}, &gap::last_);
     if (it == gaps_.end() || id < it->first_) {
         return std::nullopt;
     }
-    const auto index = static_cast<std::size_t>(it - gaps_.begin());
-    if (id != it->first_ && id != it->last_) {
+    return static_cast<std::size_t>(it - gaps_.begin());
+}
+
+std::optional<std::size_t> http3_connection::impl::request_id_history::prepare(std::int64_t id) {
+    // Reserve a new or split gap before the irreversible native operation.
+    const auto index = available_slot(id);
+    if (index && (id > next_ || (id < next_ && id != gaps_[*index].first_ && id != gaps_[*index].last_))) {
         detail::reserve_geometric(gaps_, gaps_.size() + 1);
     }
     return index;
@@ -252,7 +253,7 @@ void http3_connection::impl::request_id_history::commit(std::int64_t id, std::si
     }
 }
 
-bool http3_connection::impl::request_id_history::retire_before_submission(std::int64_t id) {
+bool http3_connection::impl::request_id_history::record(std::int64_t id) {
     // QUIC can reset a stream in Ready, before any HEADERS (RFC 9000 §3.1).
     const auto slot = prepare(id);
     if (!slot) {
@@ -289,7 +290,7 @@ http_submit_status http3_connection::impl::submit_request_head(http_stream_id st
     if (plan.declared_length_ > max_data_length) {
         return http_submit_status::invalid_message;
     }
-    const auto slot = submitted_requests_.prepare(*native_id);
+    const auto slot = request_ids_.prepare(*native_id);
     if (!slot) {
         return http_submit_status::invalid_state;
     }
@@ -310,7 +311,7 @@ http_submit_status http3_connection::impl::submit_request_head(http_stream_id st
     if (result != 0) {
         return submit_status_from(result);
     }
-    submitted_requests_.commit(*native_id, *slot);
+    request_ids_.commit(*native_id, *slot);
     stream->message_.send_request_head(plan);
     return http_submit_status::accepted;
 }

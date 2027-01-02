@@ -1395,14 +1395,24 @@ TEST(Ruvia, csv_header_is_optional_and_uses_registered_values) {
     EXPECT_TRUE(is_valid_http_content_type_field_value("text/plain;header=yes"));
 }
 
-TEST(Ruvia, vcard_content_type_cannot_override_utf8) {
+TEST(Ruvia, vcard_content_and_advertisements_cannot_override_utf8) {
     for (const auto type : {"text/vcard", "text/vcard;version=4.0;charset=UTF-8", R"(Text/VCard;Charset="Ut\F-8")"}) {
         EXPECT_TRUE(is_valid_http_content_type_field_value(type)) << type;
+        EXPECT_TRUE(is_valid_http_request_application_field("Accept", type)) << type;
+        EXPECT_TRUE(is_valid_http_response_field("Accept-Patch", type)) << type;
     }
     for (const auto type : {"text/vcard;charset=us-ascii", R"(text/vcard;charset="")", R"(TEXT/VCARD;CHARSET="utf-16")"}) {
+        EXPECT_FALSE(is_valid_http_request_application_field("Accept", type)) << type;
+        EXPECT_FALSE(is_valid_http_response_field("Accept", type)) << type;
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Patch", type)) << type;
         EXPECT_FALSE(is_valid_http_request_application_field("Content-Type", type)) << type;
         EXPECT_FALSE(is_valid_http_response_field("Content-Type", type)) << type;
     }
+    for (const auto type : {"text/vcard;charset=us-ascii", R"(text/vcard;charset="")", R"("TEXT/VCARD";charset="utf-16")"}) {
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Query", type)) << type;
+    }
+    EXPECT_TRUE(is_valid_http_response_field("Accept-Query", R"("Text/VCard";charset="UtF-8", text/vcard;charset=UTF-8)"));
+    EXPECT_TRUE(is_valid_http_request_application_field("Accept", "text/*;charset=us-ascii, text/vcard;q=0.8"));
 }
 
 TEST(Ruvia, markdown_requires_charset_only_for_content_and_matches_variant_without_case) {

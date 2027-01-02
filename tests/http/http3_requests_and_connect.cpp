@@ -761,6 +761,15 @@ TEST(Ruvia, http3_retired_request_ids_stay_used_without_blocking_out_of_order_re
         ASSERT_EQ(peers.client_.close_stream(id, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
         ASSERT_EQ(peers.server_.close_stream(id, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
         EXPECT_EQ(peers.client_.submit_request_head(id, get_request_head), ruvia::http_submit_status::invalid_state);
+        for (auto* endpoint : {&peers.client_, &peers.server_}) {
+            constexpr auto cancelled = ruvia::http3_error_code::request_cancelled;
+            constexpr auto accepted = ruvia::http3_transport_status::accepted;
+            ASSERT_EQ(endpoint->shutdown_stream_read(id, cancelled), accepted);
+            ASSERT_EQ(endpoint->shutdown_stream_write(id, cancelled), accepted);
+            ASSERT_EQ(endpoint->close_stream(id, cancelled, cancelled), accepted);
+            EXPECT_FALSE(endpoint->next_event());
+            EXPECT_EQ(endpoint->read_stream(id, ruvia::as_bytes("late"), ruvia::http_stream_end::end_stream, peers.timestamp_++).status_, ruvia::http3_transport_status::invalid_state);
+        }
     }
     server.clear();
     ASSERT_TRUE(peers.to_server(server));

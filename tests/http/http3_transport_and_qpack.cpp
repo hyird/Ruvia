@@ -891,6 +891,10 @@ TEST(Ruvia, http3_quic_retirement_preserves_a_complete_qpack_blocked_response) {
     EXPECT_FALSE(peers.client_.next_event());
     ASSERT_EQ(peers.client_.close_stream(0, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
     ASSERT_TRUE(peers.client_.header_block_in_progress());
+    constexpr auto cancelled = ruvia::http3_error_code::request_cancelled;
+    ASSERT_EQ(peers.client_.shutdown_stream_read(0, cancelled), ruvia::http3_transport_status::accepted);
+    ASSERT_EQ(peers.client_.close_stream(0, cancelled, std::nullopt), ruvia::http3_transport_status::accepted);
+    ASSERT_FALSE(peers.client_.next_event());
     ASSERT_EQ(peers.client_.finish_drain(), ruvia::http_submit_status::accepted);
     ASSERT_TRUE(peers.to_server(request));
     EXPECT_FALSE(peers.client_.drained());
@@ -1078,6 +1082,7 @@ TEST(Ruvia, http3_rapid_reset_debt_counts_streams_and_only_refunds_the_second_fi
             drain_events(server);
         };
         // No native stream exists for this reset, reported only at retirement.
+        ASSERT_EQ(server.close_stream(20, cancelled, std::nullopt), status::accepted);
         ASSERT_EQ(server.close_stream(20, cancelled, std::nullopt), status::accepted);
         ruvia::http_stream_id next = 24;
         for (std::uint32_t i = 1; i < ruvia::max_unprocessed_stream_resets; ++i, next += 4) {

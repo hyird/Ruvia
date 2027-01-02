@@ -35,15 +35,13 @@ void complete_request_stream(context& context_value, std::exception_ptr failure)
     if (services.handler_timed_out()) {
         return;
     }
-    rethrow_if_inbound_request_cancellation(failure, services);
-    if (services.connection_aborted() || services.io().request_reset() || context_access::output_committed(context_value)) {
-        if (failure != nullptr) {
+    if (failure != nullptr) {
+        rethrow_if_request_terminated(failure, services);
+        if (context_access::output_committed(context_value)) {
             std::rethrow_exception(failure);
         }
-        return;
-    }
-    if (failure == nullptr) {
-        if (context_access::has_response(context_value)) {
+    } else {
+        if (services.connection_aborted() || services.io().request_reset() || context_access::output_committed(context_value) || context_access::has_response(context_value)) {
             return;
         }
         failure = std::make_exception_ptr(std::logic_error("request stream callback completed without a response"));

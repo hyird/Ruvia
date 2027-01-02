@@ -1090,9 +1090,7 @@ task<tl::expected<void, http_client_failure>> http_executor::refresh_dns() const
     if (!pool_->worker().is_current()) {
         throw std::logic_error("HTTP DNS refresh requires its owner worker");
     }
-    if (pool_->config().dial_host_.empty()) {
-        throw std::logic_error("HTTP client alias without a fixed origin or dial host has no DNS snapshot");
-    }
+    pool_->require_fixed_dial();
     return registration_.attach(detail::http_client_pool::refresh_dns(pool_owner_, options_, host_stop_token_));
 }
 task<tl::expected<std::vector<ip_address>, http_client_failure>> http_executor::resolve_dns(operation_options options) const {

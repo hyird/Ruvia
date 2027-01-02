@@ -6,6 +6,7 @@
 
 #include "request_stream_fixture.h"
 #include "ruvia/app.h"
+#include "ruvia/http_error.h"
 #include "ruvia/http_server.h"
 #include "ruvia/model_binding.h"
 #include "ruvia/model_json.h"
@@ -118,6 +119,7 @@ ruvia::task<void> run_dispatch_and_client_aliases(asio::io_context& io, const ru
     ruvia::http_client first(loop, {.base_url_ = origin, .versions_ = {.http2_ = false}}), second(loop, {.base_url_ = origin, .versions_ = {.http2_ = false}});
     ruvia::router routes(loop);
     unsigned errors = 0, single_shot = 0, conn_failures = 0;
+    std::exception_ptr last_failure;
     std::optional<ruvia::task<ruvia::http_response>> raw_file;
     routes.install(ruvia::bind_client(first, "one")).install(ruvia::bind_client(second, "two")).install(ruvia::bind_client(first));
     EXPECT_THROW(routes.install(ruvia::bind_client(second, "one")), std::invalid_argument);
@@ -190,6 +192,16 @@ ruvia::task<void> run_dispatch_and_client_aliases(asio::io_context& io, const ru
             throw ruvia::http_protocol_error(ruvia::http_status::conflict, ruvia::static_text{"conflict"}, "conflict");
             co_return;
         });
+        r.get("/api/abort-fail", [](ruvia::stream_context& c) -> ruvia::task<void> {
+            c.transport().abort();
+            throw std::runtime_error("failure after abort");
+            co_return;
+        });
+        r.get("/buffered-abort-fail", [](ruvia::buffered_context& c) -> ruvia::task<ruvia::http_response> {
+            c.transport().abort();
+            throw std::runtime_error("failure after abort");
+            co_return ruvia::http_response{};
+        });
         r.get("/api/committed-fail", [](ruvia::stream_context& c) -> ruvia::task<void> {
             if (auto writer = co_await c.response().stream().commit()) {
                 co_await writer->write("partial");
@@ -234,7 +246,8 @@ ruvia::task<void> run_dispatch_and_client_aliases(asio::io_context& io, const ru
         if (s.request().path() == "/outer-body") {
             EXPECT_EQ(co_await read_all_text(s.body().stream()), "four");
         }
-    }, .connection_failure_ = [&](const ruvia::connection_failure_record&) noexcept {
+    }, .connection_failure_ = [&](const ruvia::connection_failure_record& record) noexcept {
+        last_failure = record.exception();
         ++conn_failures;
     }});
     server.append_listener({.address_ = "127.0.0.1", .service_ = ruvia::http_service{.port_ = port.endpoint().port(), .dispatch_ = ruvia::http_dispatch::request_stream}});
@@ -276,6 +289,18 @@ ruvia::task<void> run_dispatch_and_client_aliases(asio::io_context& io, const ru
         (void)unwrap_client(co_await absent.bytes());
         auto cf = co_await first.executor().get("/api/committed-fail").send();
         EXPECT_TRUE((!cf || !(co_await cf->bytes()).has_value()) && conn_failures == 1U);
+        const auto errors_before_abort = errors;
+        for (const auto path : {"/api/abort-fail", "/buffered-abort-fail"}) {
+            last_failure = nullptr;
+            const auto result = co_await first.executor().get(path).configure({.allow_replay_ = false}).send();
+            EXPECT_FALSE(result);
+            if (!result) {
+                EXPECT_EQ(result.error().code(), ruvia::make_error_code(ruvia::http_client_errc::io_error));
+            }
+            EXPECT_EQ(ruvia::exception_text(last_failure), "failure after abort");
+        }
+        EXPECT_EQ(errors, errors_before_abort);
+        EXPECT_EQ(conn_failures, 3U);
     } catch (...) {
         err = std::current_exception();
     }

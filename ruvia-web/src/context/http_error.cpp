@@ -245,7 +245,7 @@ task<detail::error_handler_outcome> detail::invoke_error_handler_outcome(context
     http_error_view error;
     std::optional<classified_error> initial_exception;
     if (const auto* exception = std::get_if<std::exception_ptr>(&failure)) {
-        rethrow_if_inbound_request_cancellation(*exception, context_access::services(context_value));
+        rethrow_if_request_terminated(*exception, context_access::services(context_value));
         initial_exception.emplace(classify_exception(*exception));
         context_access::set_error(context_value, *exception);
         if (initial_exception->unexpected_ && handler == nullptr) {
@@ -266,7 +266,7 @@ task<detail::error_handler_outcome> detail::invoke_error_handler_outcome(context
             if (context_access::services(context_value).handler_timed_out()) {
                 co_return error_handler_outcome{.response_ = make_handler_timeout_response(), .handler_failed_ = true};
             }
-            rethrow_if_inbound_request_cancellation(nested, context_access::services(context_value));
+            rethrow_if_request_terminated(nested, context_access::services(context_value));
             if (context_access::output_committed(context_value)) {
                 throw;
             }
