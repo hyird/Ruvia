@@ -511,11 +511,11 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
         // Only split stream types and ignored streams need a table entry.
         // A completed entry ensures later payload cannot be mistaken for a type.
         auto* pending = uni_scanners_ ? uni_scanners_->find(stream_id) : nullptr;
-        if (pending && !pending->partial()) {
+        if (pending && !pending->type_.partial()) {
             return;
         }
-        http3_varint_reader initial;
-        const auto type = (pending ? *pending : initial).take(bytes);
+        uni_stream_state initial;
+        const auto type = (pending ? *pending : initial).type_.take(bytes);
         if (!type || *type > 3) {
             if (!pending) {
                 if (!uni_scanners_) {
@@ -636,9 +636,23 @@ void http3_raw_header_inspector::inspect_unidirectional(std::int64_t stream_id, 
     }
 }
 
-bool http3_raw_header_inspector::incomplete_stream_type(std::int64_t stream_id) const noexcept {
-    const auto* reader = uni_scanners_ ? uni_scanners_->find(stream_id) : nullptr;
-    return reader && reader->partial();
+bool http3_raw_header_inspector::unidirectional_finished(std::int64_t stream_id) const noexcept {
+    const auto* stream = uni_scanners_ ? uni_scanners_->find(stream_id) : nullptr;
+    return stream && stream->finished_;
+}
+
+bool http3_raw_header_inspector::finish_before_stream_type(std::int64_t stream_id) {
+    if (stream_id == peer_control_stream_id_ || stream_id == qpack_encoder_stream_id_ || stream_id == peer_qpack_decoder_stream_id_) {
+        return false;
+    }
+    // Keep the final size fixed until QUIC retires the stream. An empty
+    // stream has no scanner yet; an ignored type has already been decoded.
+    if (!uni_scanners_) {
+        uni_scanners_ = std::make_unique<uni_scanner_table>();
+    }
+    const auto [stream, inserted] = uni_scanners_->try_emplace(stream_id);
+    stream->finished_ = true;
+    return inserted || stream->type_.partial();
 }
 
 bool http3_raw_header_inspector::fin_before_final_headers(std::int64_t stream_id) const noexcept {

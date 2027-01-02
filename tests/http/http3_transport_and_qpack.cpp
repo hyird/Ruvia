@@ -199,6 +199,24 @@ TEST(Ruvia, http3_fin_distinguishes_incomplete_stream_types_from_critical_stream
     }
 }
 
+TEST(Ruvia, http3_fin_prevents_reopening_an_untyped_or_ignored_stream) {
+    for (const auto prefix : {std::string_view{}, std::string_view{"\x40"}, std::string_view{"\x21"}}) {
+        http3_peers peers;
+        http3_event_log log;
+        auto& server = peers.server_;
+        const auto first = receive_http3_wire(server, 14, prefix, true, peers.timestamp_, log);
+        ASSERT_EQ(first.status_, ruvia::http3_transport_status::accepted);
+        EXPECT_EQ(first.credit_bytes_, prefix.size());
+        EXPECT_EQ(receive_http3_wire(server, 14, {}, true, peers.timestamp_, log).status_, ruvia::http3_transport_status::accepted);
+        // A late byte cannot turn the empty or partial type into a control stream.
+        const auto late = receive_http3_wire(server, 14, std::string_view("\0", 1), false, peers.timestamp_, log);
+        EXPECT_EQ(late.status_, ruvia::http3_transport_status::invalid_state);
+        EXPECT_EQ(late.credit_bytes_, 0U);
+        ASSERT_EQ(server.close_stream(14, std::nullopt, std::nullopt), ruvia::http3_transport_status::accepted);
+        EXPECT_TRUE(peers.exchange_settings());
+    }
+}
+
 TEST(Ruvia, http3_fin_does_not_mask_an_earlier_control_frame_error) {
     for (const bool fin : {false, true}) {
         auto client = ruvia::http3_connection::client();

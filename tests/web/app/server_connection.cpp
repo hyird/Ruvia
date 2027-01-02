@@ -220,13 +220,13 @@ TEST(Ruvia, raw_connection_abort_cancels_outputs_without_reporting_faults) {
             }
             if (cmd == 'f') {
                 c.abort();
-                res->closed_reads_ += co_await throws_as<std::system_error>(c.read());
-                res->closed_writes_ += co_await throws_as<std::system_error>(c.write(bytes_of("closed")));
-                EXPECT_TRUE(co_await throws_as<std::system_error>(c.write(bytes_of(""))));
+                res->closed_reads_ += co_await fails_with_errc(c.read(), std::errc::operation_canceled);
+                res->closed_writes_ += co_await fails_with_errc(c.write(bytes_of("closed")), std::errc::operation_canceled);
+                EXPECT_TRUE(co_await fails_with_errc(c.write(bytes_of("")), std::errc::operation_canceled));
                 try {
                     co_await c.finish();
-                } catch (const std::system_error&) {
-                    ++res->canceled_finishes_;
+                } catch (const std::system_error& error) {
+                    res->canceled_finishes_ += error.code() == std::errc::operation_canceled;
                     throw;
                 }
                 co_return;
@@ -513,7 +513,7 @@ TEST(Ruvia, raw_connection_operation_options_bound_each_wait) {
             if (cancel) {
                 cancel->join();
             }
-            res->aborted_after_ += co_await throws_as<std::system_error>(c.write(bytes_of("after")));
+            res->aborted_after_ += co_await fails_with_errc(c.write(bytes_of("after")), std::errc::operation_canceled);
             ++res->handled_;
         }};
     },

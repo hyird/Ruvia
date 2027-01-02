@@ -358,6 +358,11 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
     if (!native_id) {
         return {.status_ = native_id.error(), .error_code_ = impl_->connection_error_};
     }
+    // A FIN fixes the final size, even with an incomplete stream type
+    // or while QPACK still owes us the head (RFC 9000 §4.5).
+    if ((*native_id & 2) != 0 && impl_->raw_header_inspector_.unidirectional_finished(*native_id)) {
+        return {.status_ = bytes.empty() ? http3_transport_status::accepted : http3_transport_status::invalid_state};
+    }
     int inspector_error = 0;
     nghttp3_ssize result = 0;
     std::size_t credit = 0;
@@ -365,8 +370,6 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
         do {
             detail::http3_raw_header_inspector::stream_input input;
             auto* existing = (*native_id & 3) == 0 ? impl_->find_stream(*native_id) : nullptr;
-            // QUIC delivers contiguous bytes once. A FIN fixes the final size
-            // even while QPACK still owes us the head (RFC 9000 §4.5).
             if (existing ? existing->received_fin_ || existing->transport_retired_ : (*native_id & 3) == 0 && !impl_->request_ids_.available_slot(*native_id)) {
                 return {.status_ = bytes.empty() ? http3_transport_status::accepted : http3_transport_status::invalid_state};
             }
@@ -389,7 +392,7 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
                 break;
             }
             // RFC 9114 §6.2 permits FIN before a complete stream type.
-            if (fin && (*native_id & 2) != 0 && impl_->raw_header_inspector_.incomplete_stream_type(*native_id)) {
+            if (fin && (*native_id & 2) != 0 && inspector_error == 0 && impl_->raw_header_inspector_.finish_before_stream_type(*native_id)) {
                 return {.credit_bytes_ = bytes.size()};
             }
             // Do not let nghttp3 downgrade a field budget violation to a stream reset.

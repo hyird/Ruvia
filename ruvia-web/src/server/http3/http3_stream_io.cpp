@@ -139,6 +139,9 @@ task<bool> http3_tunnel_transport::write_datagram(std::string_view payload) {
 }
 
 void http3_tunnel_transport::require_live() const {
+    if (aborted_) {
+        throw inbound_transport_error(std::make_error_code(std::errc::operation_canceled), "HTTP/3 tunnel aborted");
+    }
     if (io_.stream_aborted()) {
         throw inbound_transport_error(signal_.terminated() ? signal_.terminal_error() : std::make_error_code(std::errc::connection_reset), "HTTP/3 tunnel read");
     }

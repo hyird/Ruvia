@@ -160,6 +160,7 @@ public:
         r.get("/worker", &http3_controller::worker);
         r.get("/slow", &http3_controller::slow);
         r.connect("echo.test:443", &http3_controller::tcp_tunnel);
+        r.connect("abort.test:443", &http3_controller::abort_tunnel);
         r.connect_protocol("connect-udp", "/.well-known/masque/udp/echo.test/53/", &http3_controller::udp_tunnel);
         r.websocket("/websocket", &http3_controller::websocket, ruvia::websocket_route_config{.deflate_ = {.enabled_ = true}});
     }
@@ -230,6 +231,19 @@ private:
         slow_entered = true;
         (void)co_await ruvia::sleep_for(c.worker(), 1h, c.stop_token());
         co_return ruvia::response::text("slow-done");
+    }
+    ruvia::task<void> abort_tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& tunnel) {
+        // Wait until the client has observed the accepted tunnel, then
+        // abort locally while the next read is suspended.
+        const auto ready = unwrap_client(co_await tunnel.read_text());
+        EXPECT_TRUE(ready && *ready == "x");
+        ruvia::task_group readers(tunnel.worker());
+        readers.spawn([](ruvia::http_tunnel& stream) -> ruvia::task<void> {
+            const auto read = co_await stream.read({.timeout_ = client_timeout});
+            EXPECT_TRUE(!read && read.error() == std::errc::operation_canceled);
+        }(tunnel));
+        tunnel.abort();
+        co_await readers.join();
     }
     ruvia::task<void> tcp_tunnel(ruvia::upgraded_context&, ruvia::http_tunnel& tunnel) {
         while (auto chunk = unwrap_client(co_await tunnel.read())) {
@@ -505,6 +519,9 @@ TEST(Ruvia, independent_http3_connect_retained_read_views_obey_inbound_budget) {
                     req.transport().reset_stream();
                     co_return;
                 }
+                if (!*b) {
+                    throw std::runtime_error("unexpected EOF before retained tunnel data");
+                }
                 held_views[idx] = **b;
                 check_client(co_await t.write("held"));
                 co_await rel_sig.wait();
@@ -630,6 +647,11 @@ TEST(Ruvia, a_multi_worker_app_serves_http3_and_closes_it_on_stop) {
         const std::string payload(128 * 1024, 't');
         client.send_stream_data(tun, byte_view(payload), true);
         EXPECT_EQ(client.finish_response(tun).body_, payload);
+
+        const auto aborted = client.start_tunnel({.method_ = "CONNECT", .authority_ = "abort.test:443"});
+        ASSERT_EQ(client.wait_for_response_head(aborted).status_, 200);
+        client.send_stream_data(aborted, byte_view("x"));
+        EXPECT_TRUE(client.finish_response(aborted).reset_error_.has_value());
 
         constexpr std::array ws_fields{ruvia::http_header_view{"sec-websocket-version", "13"}};
         const auto ws = client.start_tunnel({.method_ = "CONNECT", .protocol_ = "websocket", .authority_ = "localhost", .target_ = "/websocket", .headers_ = ws_fields});
@@ -922,19 +944,11 @@ TEST(Ruvia, http3_client_udp_tunnel_shutdown_and_reused_connection_retry) {
                             out = res.error();
                         }
                     }(u1, suspended_err));
-                    (void)co_await ruvia::sleep_for(worker, 15ms);
                     co_await udp_client.shutdown();
                     co_await readers.join();
                     EXPECT_TRUE(suspended_err == std::make_error_code(std::errc::operation_canceled) || suspended_err == ruvia::make_error_code(ruvia::http_client_errc::closing));
-                    const auto fails = [](auto op) -> ruvia::task<bool> {
-                        try {
-                            const auto res = co_await std::move(op);
-                            co_return !res.has_value();
-                        } catch (const std::exception&) {
-                            co_return true;
-                        }
-                    };
-                    EXPECT_TRUE(co_await fails(std::move(def_read)) && co_await fails(std::move(def_write)));
+                    EXPECT_THROW((void)co_await std::move(def_read), std::logic_error);
+                    EXPECT_THROW((void)co_await std::move(def_write), std::logic_error);
                 } else {
                     co_await udp_client.shutdown();
                 }

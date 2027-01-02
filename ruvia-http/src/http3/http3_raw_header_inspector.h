@@ -193,7 +193,8 @@ public:
 
     // Returns 0 or a negative nghttp3 error code from frame or QPACK inspection.
     [[nodiscard]] int inspect_stream(std::int64_t stream_id, std::span<const std::byte> bytes, const binary_stream_state* message, bool awaiting_response, stream_input& input);
-    [[nodiscard]] bool incomplete_stream_type(std::int64_t stream_id) const noexcept;
+    [[nodiscard]] bool unidirectional_finished(std::int64_t stream_id) const noexcept;
+    [[nodiscard]] bool finish_before_stream_type(std::int64_t stream_id);
     [[nodiscard]] bool fin_before_final_headers(std::int64_t stream_id) const noexcept;
     [[nodiscard]] int inspect_fin(std::int64_t stream_id) const noexcept;
     [[nodiscard]] bool has_request_streams() const noexcept {
@@ -207,7 +208,11 @@ public:
     [[nodiscard]] section_report take_section(std::int64_t stream_id) noexcept;
 
 private:
-    using uni_scanner_table = indexed_stream_table<std::int64_t, http3_varint_reader>;
+    struct uni_stream_state final {
+        http3_varint_reader type_;
+        bool finished_{false};
+    };
+    using uni_scanner_table = indexed_stream_table<std::int64_t, uni_stream_state>;
 
     struct qpack_decoder_deleter final {
         void operator()(nghttp3_qpack_decoder* decoder) const noexcept {
