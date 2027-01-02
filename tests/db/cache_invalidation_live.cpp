@@ -519,7 +519,8 @@ TEST(Ruvia, db_query_result_cache_postgresql_explicit_batch_keeps_committed_pref
         (void)co_await outside.execute("CREATE TABLE " + prefix + " AS SELECT 'old'::text AS v");
         std::exception_ptr failure;
         try {
-            (void)co_await outside.execute("CREATE TABLE " + tail + " AS SELECT 'cached'::text AS v");
+            (void)co_await outside.execute("CREATE TABLE " + tail + " (v TEXT UNIQUE DEFERRABLE INITIALLY DEFERRED)");
+            (void)co_await outside.execute("INSERT INTO " + tail + " VALUES ('cached')");
             (void)co_await outside.execute("CREATE TABLE " + mixed + " AS SELECT decode('00ff','hex') AS payload, ''::text AS blank, 'warm'::text AS label, NULL::text AS missing");
             auto exercise = [&](db_client& cr) -> task<void> {
                 const auto db = cr.executor().with_options({.timeout_ = std::chrono::seconds(5)});
@@ -537,6 +538,31 @@ TEST(Ruvia, db_query_result_cache_postgresql_explicit_batch_keeps_committed_pref
                 EXPECT_TRUE(first_cell_str(co_await reads.query(cp)) == "committed" && first_cell_str(co_await reads.query(ct)) == "cached");
                 EXPECT_THROW((void)co_await db.pipeline().query("UPDATE " + tail + " SET v = 'd'").query("SELECT 1 / 0").flush(), std::invalid_argument);
                 EXPECT_TRUE(first_cell_str(co_await reads.query(ct)) == "cached" && first_cell_str(co_await db.query("SELECT v FROM " + tail)) == "outside");
+
+                // RETURNING precedes deferred uniqueness checks. Only reading
+                // through Sync distinguishes a rejection from an unknown outcome.
+                const auto pid = co_await pg_pid_table(db, "");
+                for (const bool close_early : {false, true}) {
+                    auto stream = co_await db.query_stream("INSERT INTO " + tail + " VALUES ('outside') RETURNING v");
+                    const auto row = co_await stream.read();
+                    EXPECT_TRUE(row && row->at("v").raw_text() == "outside");
+                    if (close_early) {
+                        co_await stream.close();
+                        EXPECT_NE(co_await pg_pid_table(db, ""), pid);
+                        EXPECT_EQ(first_cell_str(co_await reads.query(ct)), "outside");
+                    } else {
+                        try {
+                            (void)co_await stream.read();
+                            ADD_FAILURE() << "expected deferred unique violation";
+                        } catch (const db_error& error) {
+                            EXPECT_EQ(error.code(), backend_error_code::command_failed);
+                            EXPECT_EQ(error.sqlstate(), "23505");
+                        }
+                        EXPECT_EQ(co_await pg_pid_table(db, ""), pid);
+                        EXPECT_EQ(first_cell_str(co_await reads.query(ct)), "cached");
+                    }
+                    EXPECT_FALSE(stream.active());
+                }
 
                 // Exact encoded size limit on mixed bytea/empty/text/NULL row.
                 co_await db.query_result_cache().clear();

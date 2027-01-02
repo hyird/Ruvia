@@ -194,13 +194,13 @@ void http2_client_session::fail(const client_transport_result& transport, std::e
     fail(generation_, transport, std::move(failure));
 }
 
-bool http2_client_session::begin_close(const client_transport_result& transport) noexcept {
-    if (closing()) {
-        return true;
+void http2_client_session::begin_close(const client_transport_result& transport) noexcept {
+    if (closing() || failed_) {
+        return;
     }
-    if (!connection_.has_value() || session_tasks_ == 0 || failed_) {
+    if (!connection_ || session_tasks_ == 0) {
         fail(transport);
-        return false;
+        return;
     }
     const auto generation = generation_;
     close_result_ = transport;
@@ -212,16 +212,15 @@ bool http2_client_session::begin_close(const client_transport_result& transport)
             fail(generation, close_result_, {});
         })) {
             fail(generation, transport, {});
-            return false;
+            return;
         }
     } catch (...) {
-        fail(generation, transport, {});
-        return false;
+        fail(generation, transport, std::current_exception());
+        return;
     }
     closing_ = true;
     mark_draining();
     write_signal_.notify();
-    return true;
 }
 
 void http2_client_session::submit_reset(http_stream_id stream_id, http2_error_code error) noexcept {
@@ -465,7 +464,7 @@ task<void> http2_client_session::run_reader(std::uint64_t generation) {
                     // A tunnel FIN may still be completing locally. Let the
                     // writer settle it, but stop admission now: there can be
                     // no more responses, even with an unbounded write timeout.
-                    (void)begin_close(read);
+                    begin_close(read);
                 } else {
                     fail(generation, read, {});
                 }

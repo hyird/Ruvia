@@ -282,7 +282,7 @@ void http_client_connection::close_idle() noexcept {
 #ifdef RUVIA_ENABLE_HTTP2
 void http_client_connection::close_http2_session() noexcept {
     const client_transport_result closed{.status_ = client_transport_status::io_failed, .error_ = std::make_error_code(std::errc::operation_canceled)};
-    (void)http2_.begin_close(closed);
+    http2_.begin_close(closed);
 }
 #endif
 

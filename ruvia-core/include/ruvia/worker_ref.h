@@ -131,20 +131,6 @@ public:
         return taken;
     }
 
-    void splice_back(intrusive_fifo& other) noexcept {
-        if (this == &other || other.head_ == nullptr) {
-            return;
-        }
-        if (tail_ == nullptr) {
-            head_ = other.head_;
-        } else {
-            tail_->*next_member = other.head_;
-        }
-        tail_ = other.tail_;
-        other.head_ = nullptr;
-        other.tail_ = nullptr;
-    }
-
     void splice_front(intrusive_fifo& other) noexcept {
         if (this == &other || other.head_ == nullptr) {
             return;

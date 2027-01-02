@@ -92,7 +92,7 @@ public:
     [[nodiscard]] worker_signal& capacity_signal() noexcept;
 
     void fail(const client_transport_result& transport, std::exception_ptr failure = {}) noexcept;
-    bool begin_close(const client_transport_result& transport) noexcept;
+    void begin_close(const client_transport_result& transport) noexcept;
     void submit_reset(http_stream_id stream_id, http2_error_code error = http2_error_code::cancel) noexcept;
 
     [[nodiscard]] task<http2_client_data_status> send_data(http2_client_stream& stream, std::string_view bytes, http_stream_end end_stream, std::size_t chunk_bytes, const http_client_output_queue* output = nullptr);

@@ -349,7 +349,7 @@ public:
     task<std::vector<db_pipeline_result>> execute_pipeline(db_pipeline_batch& batch, operation_options options, request_io_metrics* io_metrics = nullptr);
     task<db_stream_result> stream(std::string sql, std::vector<db_value> params, operation_options options, db_statement_commit& commit);
     // A null output closes the stream without materializing another row.
-    task<std::optional<db_row>> advance_stream(db_connection_lease& connection, db_rows_storage* output, const operation_options& options);
+    task<std::optional<db_row>> advance_stream(db_connection_lease& connection, db_rows_storage* output, const operation_options& options, db_write_set& writes);
     task<db_rows> query_on_transaction_slot(db_transaction_statement& transaction, prepared_db_statement statement, const operation_options& options, std::optional<db_statement_policy> policy = std::nullopt);
     task<db_exec_result> execute_on_transaction_slot(db_transaction_statement& transaction, prepared_db_statement statement, const operation_options& options, std::optional<db_statement_policy> policy = std::nullopt);
     task<std::vector<db_pipeline_result>> execute_pipeline_on_transaction_slot(db_transaction_statement& transaction, db_pipeline_batch& batch, const operation_options& options);

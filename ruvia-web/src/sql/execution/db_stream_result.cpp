@@ -136,7 +136,7 @@ task<std::conditional_t<reading, std::optional<db_row>, void>> db_stream_result:
         linked_operation_options linked(effective, replaces_user_stop ? request_stop : stop_token{});
         auto& connection = lease.connection_;
         auto row = co_await detail::visit_db_pool(connection.pool(), [&](auto& client) {
-            return client.advance_stream(connection, reading ? &state.row_storage_ : nullptr, linked.options());
+            return client.advance_stream(connection, reading ? &state.row_storage_ : nullptr, linked.options(), state.writes_);
         });
         if constexpr (reading) {
             if (row) {

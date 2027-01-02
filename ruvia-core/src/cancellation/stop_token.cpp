@@ -540,9 +540,13 @@ void stop_registration::replace_callback(const detail::stop_state_ref& state, ca
         }
         return;
     }
+    // The last release of a displaced source can rebind or destroy this
+    // registration. Publish the replacement before allowing that reentry.
+    detail::stop_state_ref retired;
     switch (claim_reset()) {
         case reset_claim::retire:
             detail::as_stop_state(state_.operator->())->unlink(node_);
+            retired = std::move(state_);
             if (retire_callback(retirement::reuse)) {
                 break;
             }

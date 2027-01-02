@@ -678,6 +678,35 @@ TEST(RuviaDeathTest, attached_worker_allows_nested_stop_registration_during_list
     ASSERT_EXIT(verify(), ::testing::ExitedWithCode(EXIT_SUCCESS), "");
 }
 
+TEST(Ruvia, stop_registration_rebind_during_displaced_source_release_takes_precedence) {
+    ruvia::stop_source original, replacement, nested;
+    ruvia::stop_registration registration;
+    original.token().register_callback(registration, []() noexcept {});
+    {
+        // Only the first source stays pinned as the invocation anchor.
+        ruvia::stop_source displaced;
+        displaced.token().register_callback(registration, []() noexcept {});
+    }
+
+    int calls = 0;
+    const auto rebind = [&registration, token = nested.token(), &calls] {
+        token.register_callback(registration, [&calls]() noexcept {
+            ++calls;
+        });
+    };
+    const auto token = replacement.token();
+    before_deallocation = rebind;
+    token.register_callback(registration, []() noexcept {
+        ADD_FAILURE() << "nested rebind must replace the outer callback";
+    });
+    before_deallocation = nullptr;
+    EXPECT_TRUE(registration.registered());
+    replacement.request_stop();
+    EXPECT_EQ(calls, 0);
+    nested.request_stop();
+    EXPECT_EQ(calls, 1);
+}
+
 TEST(RuviaDeathTest, rebound_stop_callback_can_request_stop_during_state_retirement) {
     const auto verify = [] {
         ruvia::test::arm_death_watchdog();

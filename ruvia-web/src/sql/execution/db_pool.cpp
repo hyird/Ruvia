@@ -1264,7 +1264,7 @@ task<db_stream_result> db_pool<driver_type>::stream(std::string sql, std::vector
 }
 
 template <typename driver_type>
-task<std::optional<db_row>> db_pool<driver_type>::advance_stream(db_connection_lease& connection, db_rows_storage* output, const operation_options& options) {
+task<std::optional<db_row>> db_pool<driver_type>::advance_stream(db_connection_lease& connection, db_rows_storage* output, const operation_options& options, db_write_set& writes) {
     const auto index = connection.slot();
     const auto deadline = lease_operation_timeout(index, operation_deadline(options.timeout_)).constrained_by(config_.command_timeout_);
     db_stream_step step;
@@ -1290,6 +1290,9 @@ task<std::optional<db_row>> db_pool<driver_type>::advance_stream(db_connection_l
         }
     } catch (const db_error& error) {
         if (driver_type::driver == db_driver::postgresql && error.code() == backend_error_code::command_failed) {
+            // RETURNING can deliver rows before Sync rejects the write. As at
+            // stream startup, only a definite rejection rules out a commit.
+            writes = {};
             connection.finish(db_connection_lease::outcome::drained);
         }
         throw;

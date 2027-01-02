@@ -261,12 +261,12 @@ task<tl::expected<void, std::error_code>> http_tunnel_session_core::finish(opera
     if (lane_.aborted()) {
         co_return tl::unexpected(std::make_error_code(std::errc::operation_canceled));
     }
-    if (!lane_.send_ended()) {
-        try {
-            auto abort_output = [this]() noexcept {
-                abort();
-            };
-            auto interrupt = lane_.arm_write_interrupt(operation, abort_output, "HTTP tunnel finish");
+    try {
+        auto abort_output = [this]() noexcept {
+            abort();
+        };
+        auto interrupt = lane_.arm_write_interrupt(operation, abort_output, "HTTP tunnel finish");
+        if (!lane_.send_ended()) {
             const auto error = co_await transport_.write_bytes({}, http_stream_end::end_stream);
             interrupt.throw_if_interrupted();
             if (error) {
@@ -274,9 +274,9 @@ task<tl::expected<void, std::error_code>> http_tunnel_session_core::finish(opera
                 co_return tl::unexpected(error);
             }
             lane_.mark_send_ended();
-        } catch (const std::system_error& error) {
-            co_return tl::unexpected(error.code());
         }
+    } catch (const std::system_error& error) {
+        co_return tl::unexpected(error.code());
     }
     co_return tl::expected<void, std::error_code>{};
 }

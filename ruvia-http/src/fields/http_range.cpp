@@ -117,11 +117,21 @@ void append_multipart_range_end(sink_type& sink, std::string_view boundary) {
     sink.append(multipart_end);
 }
 
+[[nodiscard]] constexpr std::size_t multipart_end_size(std::size_t boundary_bytes) noexcept {
+    return boundary_prefix.size() + boundary_bytes + multipart_end.size();
+}
+
+// Excludes the variable-width bounds and the media type value. Account for
+// the latter separately so measuring a plan can check addition for overflow.
+[[nodiscard]] constexpr std::size_t fixed_part_head_size(std::size_t boundary_bytes, std::uint64_t representation_length, std::size_t media_type_bytes) noexcept {
+    return boundary_prefix.size() + boundary_bytes + (media_type_bytes == 0 ? 0 : part_type_prefix.size()) + part_range_prefix.size() + detail::http_content_range_fixed_size(representation_length) + part_head_end.size();
+}
+
 struct multipart_range_size final {
     multipart_range_size(std::size_t boundary_bytes, std::uint64_t representation_length, std::size_t media_type_bytes) noexcept :
-        metadata_(boundary_prefix.size() + boundary_bytes + multipart_end.size()),
+        metadata_(multipart_end_size(boundary_bytes)),
         total_(metadata_),
-        fixed_part_bytes_(boundary_prefix.size() + boundary_bytes + (media_type_bytes == 0 ? 0 : part_type_prefix.size()) + part_range_prefix.size() + detail::http_content_range_fixed_size(representation_length) + part_head_end.size() + part_end.size()),
+        fixed_part_bytes_(fixed_part_head_size(boundary_bytes, representation_length, media_type_bytes) + part_end.size()),
         media_type_bytes_(media_type_bytes) {}
 
     [[nodiscard]] bool add(http_byte_range range) noexcept {
@@ -579,12 +589,11 @@ struct byte_content_range final {
 }  // namespace
 
 std::optional<http_content_range> parse_http_content_range(std::string_view field_value) noexcept {
-    constexpr std::string_view prefix = "bytes ";
     field_value = http_trim_ows(field_value);
-    if (!http_ascii_starts_with_ignore_case(field_value, prefix)) {
+    if (!http_ascii_starts_with_ignore_case(field_value, detail::http_content_range_prefix)) {
         return std::nullopt;
     }
-    const auto range = parse_byte_content_range(field_value.substr(prefix.size()));
+    const auto range = parse_byte_content_range(field_value.substr(detail::http_content_range_prefix.size()));
     if (!range || !range->total_.exact()) {
         return std::nullopt;
     }
@@ -809,7 +818,7 @@ void http_byte_range_slicer::write(std::uint64_t chunk_offset, std::string_view 
         }
         planned_bytes += bytes;
     };
-    const auto fixed_part_head = boundary_prefix.size() + boundary_.size() + (media_type_.empty() ? 0 : part_type_prefix.size() + media_type_.size()) + part_range_prefix.size() + detail::http_content_range_fixed_size(representation_length_) + part_head_end.size();
+    const auto fixed_part_head = fixed_part_head_size(boundary_.size(), representation_length_, media_type_.size()) + media_type_.size();
     auto index = range_index_;
     auto progress = range_progress_;
     while (index < total_ranges && ranges_[index].offset_ < chunk_end) {
@@ -830,7 +839,7 @@ void http_byte_range_slicer::write(std::uint64_t chunk_offset, std::string_view 
         progress = 0;
     }
     if (index == total_ranges) {
-        add_planned(boundary_prefix.size() + boundary_.size() + multipart_end.size());
+        add_planned(multipart_end_size(boundary_.size()));
     }
     output.reserve(output_size + planned_bytes);
     detail::http_string_wire_sink sink(output);
