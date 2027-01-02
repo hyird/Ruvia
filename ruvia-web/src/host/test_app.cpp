@@ -208,10 +208,8 @@ struct test_app::impl_type final {
 
     ~impl_type() {
         if (capabilities_.has_value()) {
-            const bool stop_started = lifecycle_ == lifecycle_type::ready;
-            if (stop_started) {
-                stop_source_.request_stop();
-            }
+            // Failed startup already cleared the capabilities on their owner.
+            stop_source_.request_stop();
             if (worker_.is_current()) {
                 capabilities_->retire_immediately();
                 capabilities_.reset();
@@ -221,8 +219,8 @@ struct test_app::impl_type final {
                     // A full application queue is not worker retirement. Teardown
                     // must still close and join capabilities on their owner.
                     auto stopped = std::make_shared<detail::root_result_state<void>>(worker_);
-                    if (worker_.defer_cleanup([this, stopped, stop_started]() noexcept {
-                        detail::worker_task(stop_capabilities_on_worker(*this, stop_started), [stopped](std::exception_ptr failure) noexcept {
+                    if (worker_.defer_cleanup([this, stopped]() noexcept {
+                        detail::worker_task(stop_capabilities_on_worker(*this), [stopped](std::exception_ptr failure) noexcept {
                             if (failure) {
                                 stopped->complete_failure(std::move(failure));
                             } else {
@@ -274,13 +272,11 @@ struct test_app::impl_type final {
         }
     }
 
-    [[nodiscard]] static task<void> stop_capabilities_on_worker(impl_type& self, bool stop_started) noexcept {
-        if (stop_started) {
-            try {
-                co_await self.capabilities_->stop();
-            } catch (...) {
-                report_unhandled_failure("test_app shutdown", std::current_exception());
-            }
+    [[nodiscard]] static task<void> stop_capabilities_on_worker(impl_type& self) noexcept {
+        try {
+            co_await self.capabilities_->stop();
+        } catch (...) {
+            report_unhandled_failure("test_app shutdown", std::current_exception());
         }
         self.capabilities_.reset();
         self.table_.reset();
