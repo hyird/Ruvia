@@ -936,6 +936,34 @@ TEST(Ruvia, http3_cancel_after_fin_abandons_blocked_qpack_without_stopping_the_c
     }
 }
 
+TEST(Ruvia, http3_stop_before_first_request_byte_discards_crossing_qpack_without_blocking) {
+    http3_peers peers({.settings_ = {.qpack_blocked_streams_ = 1}});
+    ASSERT_TRUE(peers.exchange_settings());
+    auto& server = peers.server_;
+    constexpr auto accepted = ruvia::http3_transport_status::accepted;
+    ASSERT_EQ(server.shutdown_stream_read(0), accepted);
+
+    // Required Insert Count 1. The insertion is still in flight, as are
+    // the request bytes on the stream whose references we just released.
+    std::string wire;
+    append_http3_wire_frame(wire, 1, std::string_view("\x02\0\xd1\xd7\xc1\x50\x01x\x80", 9));
+    http3_event_log log;
+    const auto discarded = receive_http3_wire(server, 0, wire, true, peers.timestamp_, log);
+    ASSERT_EQ(discarded.status_, accepted);
+    EXPECT_EQ(discarded.credit_bytes_, wire.size());
+    EXPECT_FALSE(log.names_message(0));
+    EXPECT_EQ(receive_http3_wire(server, 0, "late", false, peers.timestamp_, log).status_, ruvia::http3_transport_status::invalid_state);
+
+    // The only blocked-stream slot remains available for a live request.
+    ASSERT_EQ(receive_http3_wire(server, 4, wire, true, peers.timestamp_, log).status_, accepted);
+    std::string encoder;
+    append_qpack_integer(encoder, 4096, 5, 0x20);
+    encoder.append("\x41x\x01y");
+    ASSERT_EQ(receive_http3_wire(server, 6, encoder, false, peers.timestamp_, log).status_, accepted);
+    EXPECT_TRUE(log.ended(4));
+    EXPECT_FALSE(log.names_message(0));
+}
+
 TEST(Ruvia, http3_reset_first_reported_at_retirement_cancels_incomplete_qpack) {
     // A partial field section and a QPACK-blocked one each need one cancellation.
     for (const auto wire : {std::string_view("\x01\x04\0", 3), std::string_view("\x01\x04\x02\0", 4), std::string_view("\x01\x04\x02\0\xd9\x80", 6)}) {

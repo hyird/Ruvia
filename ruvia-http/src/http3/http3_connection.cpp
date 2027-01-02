@@ -380,6 +380,14 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
             if (awaiting_response && input.saw_headers_) {
                 impl_->note_response(*existing);
             }
+            if (read_aborted) {
+                // STOP_SENDING can precede the first request byte. In that
+                // case nghttp3 had no stream to mark shut down. Return credit
+                // without reopening QPACK after Stream Cancellation (RFC 9000
+                // §3.5, RFC 9204 §2.2.2.2). Still record FIN below.
+                credit += bytes.size();
+                break;
+            }
             // RFC 9114 §6.2 permits FIN before a complete stream type.
             if (fin && (*native_id & 2) != 0 && impl_->raw_header_inspector_.incomplete_stream_type(*native_id)) {
                 return {.credit_bytes_ = bytes.size()};
@@ -412,7 +420,7 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
             // nghttp3 skips zero-length trailers. Never let it publish a
             // successful end for a field section the inspector failed to decode.
             const bool at_fin = fin && bytes.empty() && inspector_error == 0;
-            const bool missing_head = at_fin && track_bidi && !read_aborted && impl_->raw_header_inspector_.fin_before_final_headers(*native_id);
+            const bool missing_head = at_fin && track_bidi && impl_->raw_header_inspector_.fin_before_final_headers(*native_id);
             auto* incomplete = missing_head ? (existing ? existing : &impl_->ensure_stream(*native_id)) : nullptr;
             const detail::scoped_value_guard input_scope(impl_->input_, impl::stream_input{*native_id, fin});
             result = nghttp3_conn_read_stream2(impl_->connection_.get(), *native_id, reinterpret_cast<const std::uint8_t*>(chunk.data()), chunk.size(), at_fin && !incomplete ? 1 : 0, ts_nanoseconds);
