@@ -173,7 +173,7 @@ public:
     [[nodiscard]] task<dns_resolve_result> resolve_addresses(std::string_view host, port_number port, dns_resolver& resolver, const operation_deadline& timeout, const client_request_execution& execution);
     [[nodiscard]] task<void> acquire_websocket_opening(client_websocket_opening& opening, const dns_resolve_result& endpoints, const client_request_execution& execution);
     void release_websocket_opening(client_websocket_opening& opening) noexcept;
-    [[nodiscard]] task<void> prepare_tls(const operation_deadline& timeout, stop_token stop);
+    [[nodiscard]] task<void> prepare_tls(const operation_deadline& timeout, stop_token stop, http_client_response_state& response);
     [[nodiscard]] std::optional<http_client_advertisement> next_advertisement() {
         return advertisement_inbox_.next();
     }

@@ -761,6 +761,26 @@ TEST(Ruvia, concurrent_initial_tls_preparation_singleflight_cancel_and_failure) 
     exercise_concurrent_tls_preparation(std::nullopt, true);
 }
 
+TEST(Ruvia, http_client_interrupted_upload_releases_tls_follower_before_leader_finishes) {
+    ruvia::test::tls_identity identity("localhost");
+    run_dns_loop([&](const ruvia::worker_ref& worker, ruvia::blocking_pool& blocking) -> ruvia::task<void> {
+        ruvia::http_client_config cfg{.base_url_ = "https://127.0.0.1:443"};
+        cfg.tls_.options_.trust_ = ruvia::tls_ca_file{.path_ = identity.ca_file_};
+        cfg.max_buffered_requests_ = 2;
+        co_await with_http_client(worker, cfg, [&](ruvia::http_client& client) -> ruvia::task<void> {
+            scoped_blocking_gate gate;
+            EXPECT_TRUE(gate.block(blocking));
+            auto leader = unwrap_client(co_await client.executor().post("/leader").upload({}));
+            auto follower = unwrap_client(co_await client.executor().post("/follower").upload({}));
+            EXPECT_EQ(client.executor().stats().buffered_requests_, 2U);
+            EXPECT_EQ(co_await client_error_code(follower.body().write("x", {.timeout_ = 5ms})), std::make_error_code(std::errc::timed_out));
+            EXPECT_EQ(co_await client_error_code(follower.response({.timeout_ = 1s})), std::make_error_code(std::errc::operation_canceled));
+            EXPECT_EQ(client.executor().stats().buffered_requests_, 1U);
+            EXPECT_TRUE(leader.body().writable());
+        });
+    });
+}
+
 TEST(Ruvia, tls_admission_rejection_leaves_credentials_available_for_preparation) {
     ruvia::test::tls_identity identity("localhost");
     run_dns_loop([&](const ruvia::worker_ref& loop, const ruvia::worker_ref& worker, ruvia::blocking_pool& blocking) -> ruvia::task<void> {

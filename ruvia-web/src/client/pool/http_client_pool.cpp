@@ -221,11 +221,15 @@ http_client_pool::http_client_pool(asio::io_context& io_context, const worker_re
     response_memory_ = http_client_response_memory_domain::create(worker_, result_budget_domain_);
 }
 
-task<void> http_client_pool::prepare_tls(const operation_deadline& timeout, stop_token stop) {
-    if (config_.scheme_ != http_scheme::https || tls_ready_) {
-        co_return;
-    }
-    const linked_operation_options linked({.timeout_ = timeout.timeout(), .stop_token_ = std::move(stop)}, dns_stop_.token());
+task<void> http_client_pool::prepare_tls(const operation_deadline& timeout, stop_token stop, http_client_response_state& response) {
+    // Only an upload exposes a handle before TLS preparation finishes.
+    // Abandoning a follower must not wait for the leader's blocking read.
+    stop_source abandoned;
+    const auto cancel = [&abandoned]() noexcept {
+        abandoned.request_stop();
+    };
+    http_client_response_cancellation waiter(response, cancel);
+    const linked_operation_options linked({.timeout_ = timeout.timeout(), .stop_token_ = std::move(stop)}, dns_stop_.token(), response.upload() ? abandoned.token() : stop_token{});
     const stop_token& cancellation = linked.options().stop_token_;
     std::optional<client_tls_config_storage> prepared;
     std::exception_ptr failure;
@@ -435,7 +439,7 @@ task<void> http_client_pool::execute_into(http_client_request_storage request, o
         request_admission admission{*this};
         require_open();
         if (config_.scheme_ == http_scheme::https && !tls_ready_) {
-            co_await prepare_tls(timeout, cancellation);
+            co_await prepare_tls(timeout, cancellation, *state_value);
         }
         client_request_execution execution(request, *state_value, cancellation, timeout, config_, advertisement_inbox_);
         client_attempt_result result;
