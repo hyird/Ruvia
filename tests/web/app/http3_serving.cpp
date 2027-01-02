@@ -91,8 +91,11 @@ struct refused_connect_hold final {
 
 [[nodiscard]] std::string udp_capsule(std::string_view payload) {
     std::array<std::byte, 16> prefix{};
-    const auto n = ruvia::encode_http_capsule_header(prefix, ruvia::http_datagram_capsule_type, payload.size() + 1).value();
-    std::string out(reinterpret_cast<const char*>(prefix.data()), n);
+    const auto n = ruvia::encode_http_capsule_header(prefix, ruvia::http_datagram_capsule_type, payload.size() + 1);
+    if (!n) {
+        throw std::runtime_error("UDP capsule header encoding failed: " + testing::PrintToString(n.error()));
+    }
+    std::string out(reinterpret_cast<const char*>(prefix.data()), *n);
     return out.append(1, '\0').append(payload);
 }
 

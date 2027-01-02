@@ -1421,6 +1421,13 @@ TEST(Ruvia, testing_facade_extensions_rollback_nested_groups_headers_and_outboun
             std::invalid_argument);
         EXPECT_EQ(body_of(app, ruvia::test_request::get("/t-ext/ping")), "plugin:ok");
         EXPECT_THROW(app.install([](ruvia::worker_capability_catalog&) {}), std::logic_error);
+        bool invoked = false;
+        EXPECT_THROW(app.install([&invoked](ruvia::test_app& host) {
+            invoked = true;
+            host.clear_routes();
+        }),
+            std::logic_error);
+        EXPECT_FALSE(invoked);
     }
     EXPECT_EQ(ev1.log_, (std::vector<std::string>{"create", "connect", "request", "close", "join", "destroy"}));
 

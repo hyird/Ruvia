@@ -103,28 +103,6 @@ ruvia::task<bool> exercise_stalled_write(const ruvia::worker_ref& w, writer_t& w
     co_return is_errc(err, timeout ? std::errc::timed_out : std::errc::operation_canceled);
 }
 
-ruvia::task<std::string> read_stream_at_least(auto& reader, std::size_t n) {
-    std::string out;
-    while (out.size() < n) {
-        const auto raw = co_await reader.read_text();
-        if constexpr (requires { raw.has_value(); raw.error(); }) {
-            if (!raw) {
-                throw std::system_error(raw.error());
-            }
-            if (!*raw) {
-                break;
-            }
-            out.append(**raw);
-        } else {
-            if (!raw) {
-                break;
-            }
-            out.append(*raw);
-        }
-    }
-    co_return out;
-}
-
 ruvia::task<std::optional<std::error_code>> pipe_error_code(ruvia::task<tl::expected<void, ruvia::http_client_failure>> fwd) {
     const auto res = co_await std::move(fwd);
     co_return res ? std::nullopt : std::optional(res.error().code());
@@ -340,7 +318,7 @@ ruvia::task<void> run_stream_tunnel_and_pipe_bounds(asio::io_context& io, const 
             // 2) Pipe upstream read & downstream write bounds.
             {
                 auto r = unwrap_client(co_await client.executor().get("/proxy/upstream-stalled").send());
-                auto body = co_await read_client_at_least(r.body(), 6);
+                auto body = co_await read_stream_at_least(r.body(), 6);
                 EXPECT_EQ(body, "first-") << tgt.label_;
                 if (fwd_stop != nullptr) {
                     stop_on_foreign_thread(*fwd_stop);
@@ -531,7 +509,7 @@ struct proxy_scenario final {
         }
         {
             auto reply = unwrap_client(co_await client.post("/cut").send());
-            EXPECT_EQ(co_await read_client_at_least(reply.body(), 6), "prefix");
+            EXPECT_EQ(co_await read_stream_at_least(reply.body(), 6), "prefix");
             cut_.request_stop();
             EXPECT_TRUE(co_await expect_client_body_truncated(reply.body()));
             EXPECT_TRUE(co_await await_condition(downstream.worker(), [this] {
@@ -542,7 +520,7 @@ struct proxy_scenario final {
         auto ex = unwrap_client(co_await client.post("/duplex").configure({.versions_ = ruvia::http_client_versions{.http1_ = false}}).upload());
         check_client(co_await ex.body().write("first"));
         auto reply = unwrap_client(co_await ex.response());
-        EXPECT_EQ(co_await read_client_at_least(reply.body(), 5), "ready");
+        EXPECT_EQ(co_await read_stream_at_least(reply.body(), 5), "ready");
         check_client(co_await ex.body().write("last"));
         check_client(co_await ex.body().finish());
         EXPECT_EQ(co_await read_response_text(reply), "");
@@ -601,15 +579,9 @@ ruvia::task<void> run_pipe_forwarding_builders_and_sse(asio::io_context& io, con
             auto resp = unwrap_client(co_await upstream.executor().get("/trunc-src").send());
             if (path == "/preflight") {
                 stop.request_stop();
-                for (;;) {
-                    const auto part = co_await resp.body().read();
-                    if (!part) {
-                        break;
-                    }
-                    if (!*part) {
-                        ADD_FAILURE() << "truncated upstream response ended with clean EOF";
-                        co_return;
-                    }
+                if (!(co_await expect_client_body_truncated(resp.body()))) {
+                    ADD_FAILURE() << "truncated upstream response ended with clean EOF";
+                    co_return;
                 }
                 EXPECT_FALSE(co_await resp.pipe_to(req));
                 if (auto w = co_await req.response().stream().commit()) {
@@ -751,11 +723,13 @@ ruvia::task<void> run_pipe_forwarding_builders_and_sse(asio::io_context& io, con
                 break_src = stop.token();
                 auto r = unwrap_client(co_await downstream.executor().get(p).configure({.versions_ = v}).send());
                 EXPECT_TRUE(r.protocol_version() == (v.http2_ ? ruvia::http_protocol_version::http2 : ruvia::http_protocol_version::http11) && (!v.http1_ || r.framing() == ruvia::http_client_response_framing::chunked));
-                EXPECT_EQ(co_await read_client_at_least(r.body(), 6), "prefix");
+                EXPECT_EQ(co_await read_stream_at_least(r.body(), 6), "prefix");
                 stop.request_stop();
                 const auto end = co_await r.body().read_text({.timeout_ = 2s});
                 auto ping = unwrap_client(co_await downstream.executor().get("/ping").configure({.versions_ = v}).send());
-                EXPECT_TRUE(!end && end.error().code() != std::errc::timed_out && (ping.connection_info().id_ == r.connection_info().id_) == v.http2_ && unwrap_client(co_await ping.bytes()).empty());
+                EXPECT_TRUE(!end && is_truncation(end.error()));
+                EXPECT_EQ(ping.connection_info().id_ == r.connection_info().id_, v.http2_);
+                EXPECT_TRUE(unwrap_client(co_await ping.bytes()).empty());
             }
         }
         constexpr ruvia::http_client_versions h1{.http2_ = false};
@@ -1079,8 +1053,16 @@ TEST(Ruvia, response_options_preserve_forwarded_expiry_and_cookie_fields) {
             fields.forward("Set-Cookie", "id=; Path=/old; Max-Age=0");
             fields.forward("Set-Cookie", last);
             const auto cookie = ruvia::parse_set_cookie(fields[2].value());
-            const auto rewritten = cookie.value().rewrite({.path_ = "/new"});
-            fields.replace_at(2, "Set-Cookie", rewritten.value());
+            if (!cookie) {
+                ADD_FAILURE() << "Invalid upstream Set-Cookie field";
+                co_return;
+            }
+            const auto rewritten = cookie->rewrite({.path_ = "/new"});
+            if (!rewritten) {
+                ADD_FAILURE() << "Set-Cookie rewrite failed: " << testing::PrintToString(rewritten.error());
+                co_return;
+            }
+            fields.replace_at(2, "Set-Cookie", *rewritten);
             fields.forward("X-Source", "upstream");
             if (req.tunnel_requested()) {
                 fields.append("Connection", "close");

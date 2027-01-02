@@ -24,6 +24,7 @@
 #endif
 
 #include <asio/buffer.hpp>
+#include <asio/error.hpp>
 #include <asio/io_context.hpp>
 #include <asio/ip/tcp.hpp>
 #include <asio/ssl/context.hpp>
@@ -335,10 +336,18 @@ inline ruvia::task<std::string> read_response_text(ruvia::http_client_response& 
     const auto bytes = ruvia::http_client_test::unwrap_client(co_await resp.bytes());
     co_return std::string(bytes.text());
 }
+inline bool is_truncation(const ruvia::http_client_failure& failure) {
+    // An incomplete HTTP/1 message is a framing error; a transport close
+    // or multiplexed stream reset is an I/O failure, not a client timeout.
+    return failure.code() == ruvia::http_client_errc::protocol_error || failure.code() == ruvia::http_client_errc::io_error;
+}
 inline ruvia::task<bool> expect_client_body_truncated(ruvia::http_client_response_body& body) {
     for (;;) {
         const auto chunk = co_await body.read();
         if (!chunk) {
+            if (!is_truncation(chunk.error())) {
+                ruvia::http_client_test::check_client(chunk);
+            }
             co_return true;
         }
         if (!*chunk) {
@@ -369,8 +378,11 @@ inline ruvia::task<std::string> async_read_eof(asio::ip::tcp::socket& sock) {
         const auto rd = co_await ruvia::async_asio<std::size_t>([&](auto h) {
             sock.async_read_some(asio::buffer(buf), std::move(h));
         });
-        if (!rd.ok() || rd.value() == 0) {
+        if (rd.code() == asio::error::eof) {
             break;
+        }
+        if (!rd.ok()) {
+            throw std::system_error(rd.code(), "reading raw HTTP response");
         }
         reply.append(buf.data(), rd.value());
     }
@@ -454,37 +466,25 @@ inline unsigned throws_invalid_arg(fn_type&& fn) {
     }
     return 0U;
 }
-inline ruvia::task<std::string> read_all_text(auto& stream) {
+inline ruvia::task<std::string> read_stream_at_least(auto& stream, std::size_t minimum) {
     std::string out;
-    for (;;) {
-        auto res = co_await stream.read_text();
-        if constexpr (requires { res.has_value(); std::error_code(res.error()); }) {
-            if (!res) {
-                throw std::system_error(res.error(), "stream read_text failed");
-            }
-            if (!*res) {
-                break;
-            }
-            out.append(**res);
+    while (out.size() < minimum) {
+        auto result = co_await stream.read_text();
+        std::optional<std::string_view> chunk;
+        if constexpr (requires { result.error(); }) {
+            chunk = ruvia::http_client_test::unwrap_client(std::move(result));
         } else {
-            if (!res) {
-                break;
-            }
-            out.append(*res);
+            chunk = result;
         }
+        if (!chunk) {
+            break;
+        }
+        out.append(*chunk);
     }
     co_return out;
 }
-inline ruvia::task<std::string> read_client_at_least(ruvia::http_client_response_body& body, std::size_t n) {
-    std::string out;
-    while (out.size() < n) {
-        const auto c = ruvia::http_client_test::unwrap_client(co_await body.read_text());
-        if (!c) {
-            break;
-        }
-        out.append(*c);
-    }
-    co_return out;
+inline ruvia::task<std::string> read_all_text(auto& stream) {
+    return read_stream_at_least(stream, std::string::npos);
 }
 template <typename fn_type>
 inline ruvia::task<std::size_t> with_multi_proto_server(asio::io_context& io, const ruvia::worker_ref& loop, ruvia::http_server_callbacks callbacks, bool include_tls_h1, std::chrono::seconds timeout, fn_type fn) {

@@ -623,14 +623,12 @@ ruvia::task<void> exercise_target(ruvia::http_executor client, ruvia::http_proto
         (void)unwrap_client(co_await r.bytes());
     }
     {
-        bool aborted = false;
         auto r = co_await client.get("/abort").send();
         if (!r) {
-            aborted = true;
+            EXPECT_TRUE(is_truncation(r.error())) << label << ' ' << r.error().code() << ' ' << r.error().message();
         } else {
-            aborted = co_await expect_client_body_truncated(r->body());
+            EXPECT_TRUE(co_await expect_client_body_truncated(r->body())) << label;
         }
-        EXPECT_TRUE(aborted) << label;
     }
     if (auto op = unwrap_client(co_await client.connect("echo.test:443").open()); auto* t = op.tunnel()) {
         const std::string msg = "tunnel bytes over " + label;

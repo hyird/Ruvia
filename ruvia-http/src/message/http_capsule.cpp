@@ -10,6 +10,7 @@
 #include <variant>
 
 #include "fields/http_sf_parser.h"
+#include "message/http_stream_end.h"
 #include "ruvia/quic_varint.h"
 
 namespace ruvia {
@@ -167,13 +168,10 @@ http_capsule_decoder::step_outcome http_capsule_decoder::deliver_payload(byte_vi
 }
 
 http_capsule_feed_result http_capsule_decoder::feed_impl(byte_view input, http_stream_end end_stream, http_capsule_callback callback_value, void* context_value, bool one, http_capsule_retention retention) {
-    if (end_stream != http_stream_end::keep_open && end_stream != http_stream_end::end_stream) {
-        throw std::invalid_argument("invalid HTTP stream end flag");
-    }
+    const bool fin = detail::checked_stream_ends(end_stream);
     if (retention != http_capsule_retention::all && retention != http_capsule_retention::datagrams && retention != http_capsule_retention::udp_payloads) {
         throw std::invalid_argument("invalid HTTP capsule retention");
     }
-    const bool fin = http_stream_ends(end_stream);
     if (feeding_) {
         throw std::logic_error("recursive capsule feed");
     }

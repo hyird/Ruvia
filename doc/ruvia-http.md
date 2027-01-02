@@ -4251,7 +4251,7 @@ HTTP/2 帧层词汇：连接前言、帧头常量与编解码、帧类型/错误
 
 - `http2_output_batch_status` / `http2_output_batch_result`：`drained` 表示本次向 `output` 追加了 `bytes_` 字节，`empty` 表示无待写输出（`bytes_` 为 0）。
 - `http2_data_output_observer`：`drain_output_batch()` 的 DATA 观察回调 `void(void* context, http_stream_id stream_id, std::size_t payload_bytes) noexcept`。**回调三要素**：仅在单次 `drain_output_batch()` 调用栈内借用 `observer` 与 `observer_context`（连接不留存）；在本批输出游标已按帧边界提交之后，在当前调用线程同步对本批取出的每段 DATA 载荷调用一次，用于 socket 写完成记账；`noexcept` 不得抛异常，但**不同于 `feed()` 观察器**，允许在回调内继续调用本连接的 `submit_*` 或 `drain_output_batch()`（新排队的帧不计入本批）。
-- `submit_data()` 的流结束枚举 `http_stream_end` 与 `http_stream_ends()` 定义于 [`"ruvia/http_protocol.h"`](#api-http-protocol-h)（经 [`"ruvia/http_multiplexed_stream.h"`](#api-http-multiplexed-stream-h) 公开包含）。
+- HTTP/2 和 HTTP/3 的 `submit_data()` 使用 [`http_stream_end`](#api-http-protocol-h) 指定是否结束发送。非法枚举值抛 `std::invalid_argument`，不消费输入，也不结束流。
 
 #### 11.4.2 帧与字段观察
 
@@ -5114,7 +5114,7 @@ Extended CONNECT 请求头由连接成员 `submit_websocket_request_head` 发起
 | 构造函数 | 校验选项：`role_` 不是合法枚举值、`compression_` 窗口位越界、`client` 角色缺少 `mask_key_generator_`，或 `deflater_` 未通过无条件执行的 `validate_websocket_zlib_options()`（`compression_level_` 不在 `0..9` 或 `mem_level_` 不在 `1..9`，即使未启用压缩也校验）时抛 `std::invalid_argument` |
 | `feed(input)` | 追加输入（`std::string_view` 或 `byte_view`，复制进连接输入缓冲，仅左值连接可调用）。`input` 可以借用上一事件的负载：回收已消费输入前先取必要快照。返回 [`websocket_feed_status`](#api-websocket-protocol-h) |
 | `next_event()` | 解析下一事件：完整消息、Ping、Pong、Close、协议错误或传输结束；输入不足返回 `std::nullopt` 并更新 `needed_input_bytes()`。自动排队 Pong 与 Close 应答；协议违规时排队对应 Close 并返回 `protocol_error()` 事件。只能对左值调用，事件借用连接（`RUVIA_LIFETIMEBOUND`） |
-| `needed_input_bytes()` | 每次 `next_event()` 开始时清零；已知完整帧头但缺少帧内容时，返回尚缺的字节数。帧头不完整时返回 0，仍需更多输入。 |
+| `needed_input_bytes()` | `next_event()` 读到完整帧头后，返回当前帧仍缺的内容字节数；追加输入后立即扣减。帧头不完整、内容已齐或输入已结束时返回 0。 |
 | `output_plan()` | 当前待写输出，见 `websocket_output_plan`；只能对左值调用 |
 | `consume_output(bytes)` | 确认传输已写出 `bytes` 字节（先 `frame_bytes()` 后 `borrowed_payload_bytes()`），推进输出游标并计入 `bytes_sent()`；写完全部自有字节时释放超过 16 KiB 保留量的存储。全部输出确认后返回 `drained` 并推进关闭阶段：仅本端 Close 已排队则进入 `awaiting_peer_close`；关闭握手完成时，尚未收到读 EOF 的客户端进入 `awaiting_peer_eof`，其他情况进入传输结束（`output_plan().disposition()` 为 `end_transport`）。传输结束或已关闭后确认 0 字节返回 `drained`。超出待发总量返回 `out_of_range` 且不变 |
 | `commit_transport_end()` | 驱动已按 `end_transport` 结束传输后调用，连接进入已关闭状态 |

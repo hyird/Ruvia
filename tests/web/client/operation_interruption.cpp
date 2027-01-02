@@ -1,4 +1,5 @@
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -39,9 +40,13 @@ TEST(Ruvia, http_client_operations_end_one_wait_or_abort_their_stream_over_http1
                 if (tunnel != nullptr) {
                     EXPECT_FALSE(ruvia::http_client_test::unwrap_client(co_await tunnel->stream().read()));
                     EXPECT_TRUE(tunnel->stream().connected());
+                    auto pending = tunnel->stream().write("before");
                     (void)co_await ruvia::sleep_for(worker, ruvia::test::client_operations::server_stall);
                     EXPECT_TRUE(tunnel->stream().aborted());
                     EXPECT_EQ(co_await ruvia::test::client_operations::failure_of(tunnel->stream().read()), ruvia::test::client_operations::timed_out);
+                    EXPECT_EQ(co_await ruvia::test::client_operations::failure_of(std::move(pending)), ruvia::test::client_operations::timed_out);
+                    EXPECT_EQ(co_await ruvia::test::client_operations::failure_of(tunnel->stream().write("after")), ruvia::test::client_operations::timed_out);
+                    EXPECT_EQ(co_await ruvia::test::client_operations::failure_of(tunnel->stream().finish()), ruvia::test::client_operations::timed_out);
                 }
             });
         });

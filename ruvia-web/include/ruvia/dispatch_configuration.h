@@ -65,6 +65,7 @@ public:
     host_type& install(installer_type&& installer) & RUVIA_LIFETIMEBOUND {
         auto& self = static_cast<host_type&>(*this);
         if constexpr (std::invocable<installer_type&&, host_type&>) {
+            require_editable();
             std::invoke(std::forward<installer_type>(installer), self);
         } else {
             for (;;) {

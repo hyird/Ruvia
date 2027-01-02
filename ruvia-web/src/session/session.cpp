@@ -138,8 +138,8 @@ private:
     // Borrows the request cookie for the duration of run_session. Only a
     // successful load grants authority to update, rotate or destroy this ID.
     std::string_view loaded_id_;
+    // A pending ID alongside a loaded one means rotation, not an update.
     std::string pending_id_;
-    bool rotate_requested_{false};
     change change_{change::none};
     std::string raw_;
     mutable payload_form form_{payload_form::raw};
@@ -285,21 +285,13 @@ void context_session_state::clear_payload() noexcept {
     std::string().swap(raw_);
     std::string().swap(serialized_);
     pending_id_.clear();
-    rotate_requested_ = false;
     form_ = payload_form::raw;
     change_ = change::clear;
 }
 
 void context_session_state::prepare_write_identity() {
-    if (loaded_id_.empty()) {
-        if (pending_id_.empty()) {
-            pending_id_ = session_cookie_policy::generate_id();
-        }
-    } else if (change_ == change::clear || rotate_requested_) {
-        rotate_requested_ = true;
-        if (pending_id_.empty()) {
-            pending_id_ = session_cookie_policy::generate_id();
-        }
+    if (pending_id_.empty() && (loaded_id_.empty() || change_ == change::clear)) {
+        pending_id_ = session_cookie_policy::generate_id();
     }
     change_ = change::write;
 }
@@ -386,12 +378,10 @@ void context_session_state::regenerate() {
     }
     if (change_ == change::clear || is_empty()) {
         pending_id_.clear();
-        rotate_requested_ = false;
         change_ = change::clear;
         return;
     }
     pending_id_ = session_cookie_policy::generate_id();
-    rotate_requested_ = true;
     change_ = change::write;
 }
 
@@ -836,27 +826,20 @@ task<void> detail::session_access::commit(context& context_value, context_sessio
         } else {
             const auto& payload = state_value.payload();
             auto& store = state_value.store(context_value);
-            std::optional<task<bool>> operation;
-            if (loaded_id.empty()) {
-                if (state_value.pending_id_.empty()) {
-                    state_value.pending_id_ = session_cookie_policy::generate_id();
-                }
-                const auto cookie = policy.format_cookie_value(state_value.pending_id_);
+            {
+                const auto cookie = policy.format_cookie_value(state_value.id());
                 staged.set_cookie(set_cookie_plan(cookie_name, cookie, policy.cookie_attributes(scheme)));
-                operation.emplace(store.save(std::string(state_value.pending_id_), payload, policy.ttl(), store_options));
-            } else if (state_value.rotate_requested_) {
-                if (state_value.pending_id_.empty()) {
-                    state_value.pending_id_ = session_cookie_policy::generate_id();
-                }
-                const auto cookie = policy.format_cookie_value(state_value.pending_id_);
-                staged.set_cookie(set_cookie_plan(cookie_name, cookie, policy.cookie_attributes(scheme)));
-                operation.emplace(store.rotate(std::string(loaded_id), std::string(state_value.pending_id_), payload, policy.ttl(), store_options));
-            } else {
-                const auto cookie = policy.format_cookie_value(loaded_id);
-                staged.set_cookie(set_cookie_plan(cookie_name, cookie, policy.cookie_attributes(scheme)));
-                operation.emplace(store.update(std::string(loaded_id), payload, policy.ttl(), store_options));
             }
-            if (!(co_await std::move(*operation))) {
+            auto operation = [&]() {
+                if (loaded_id.empty()) {
+                    return store.save(std::string(state_value.pending_id_), payload, policy.ttl(), store_options);
+                }
+                if (!state_value.pending_id_.empty()) {
+                    return store.rotate(std::string(loaded_id), std::string(state_value.pending_id_), payload, policy.ttl(), store_options);
+                }
+                return store.update(std::string(loaded_id), payload, policy.ttl(), store_options);
+            }();
+            if (!(co_await std::move(operation))) {
                 const http_protocol_error conflict(http_status::conflict, static_text{"session_conflict"}, "session expired or was revoked; retry with a new session");
                 if (target == commit_target::stream_or_upgrade_head) {
                     // Let the head transaction render the failure before sending bytes.

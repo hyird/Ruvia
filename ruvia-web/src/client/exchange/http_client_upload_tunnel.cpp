@@ -557,47 +557,22 @@ task<tl::expected<http_client_response, http_client_failure>> http_client_exchan
     return state_value->upload()->response_.receive(http_client_response(state_value), "HTTP request failed before response head", std::move(operation));
 }
 namespace {
-enum class tunnel_operation { write,
-    finish };
-
-[[nodiscard]] std::optional<std::error_code> check_output_closed(detail::http_client_response_state& state, tunnel_operation operation) {
-    state.require_owner_worker("HTTP client tunnel requires its owner worker");
-    // Normal retirement stops the queue after both directions complete, but
-    // cannot invalidate a finish that has already succeeded. Writes and failed
-    // or abandoned tunnels still reject terminal output operations.
-    auto& tunnel = *state.tunnel();
-    const auto& output = tunnel.output_;
-    const bool completed_finish = operation == tunnel_operation::finish && output.ended_ && state.flags_.complete_;
-    if (((!state.pool_ || output.stopped_) && !completed_finish) || !tunnel.accepted_ || state.flags_.abandoned_ || state.failure_ || state.flags_.pool_closed_) {
-        if (state.flags_.pool_closed_) {
-            return make_error_code(http_client_errc::closing);
-        }
-        return std::make_error_code(std::errc::operation_canceled);
-    }
-    if (operation == tunnel_operation::write && (output.ended_ || output.end_requested_)) {
-        return std::make_error_code(std::errc::operation_canceled);
-    }
-    return std::nullopt;
-}
-[[nodiscard]] task<tl::expected<void, std::error_code>> make_tunnel_error_task(std::error_code error) {
-    co_return tl::unexpected(error);
-}
 struct tunnel_output_policy final {
+    // Check terminal state when the cold operation starts. A task created
+    // after retirement must report the same failure as one queued before it.
     static void require_write(detail::http_client_response_state& state_value) {
         const auto& queue = state_value.tunnel()->output_;
-        if (queue.stopped_ || queue.end_requested_ || state_value.flags_.abandoned_) {
+        if (queue.stopped_ || queue.ended_ || queue.end_requested_ || state_value.flags_.abandoned_ || state_value.failure_) {
             throw_stopped(state_value);
         }
     }
     static bool begin_finish(detail::http_client_response_state& state_value, http_client_response&) {
         const auto& queue = state_value.tunnel()->output_;
-        if (queue.ended_) {
-            return false;
-        }
-        if (queue.stopped_ || state_value.flags_.abandoned_) {
+        // Normal retirement stops the queue but preserves a successful FIN.
+        if (state_value.failure_ || state_value.flags_.abandoned_ || state_value.flags_.pool_closed_ || (queue.stopped_ && !(queue.ended_ && state_value.flags_.complete_))) {
             throw_stopped(state_value);
         }
-        return true;
+        return !queue.ended_;
     }
     [[noreturn]] static void throw_stopped(detail::http_client_response_state& state_value) {
         if (state_value.failure_) {
@@ -683,10 +658,8 @@ task<tl::expected<std::optional<std::span<const std::byte>>, std::error_code>> h
 }
 task<tl::expected<void, std::error_code>> http_client_tunnel_state::write(void* target, outbound_bytes&& bytes, operation_options operation) {
     auto& state_value = *static_cast<http_client_response_state*>(target);
+    state_value.require_owner_worker("HTTP client tunnel requires its owner worker");
     auto& tunnel = *state_value.tunnel();
-    if (const auto closed = check_output_closed(state_value, tunnel_operation::write)) {
-        return make_tunnel_error_task(*closed);
-    }
     if (bytes.size() > tunnel.config_.max_chunk_bytes_.value()) {
         throw std::length_error("HTTP client tunnel chunk exceeds configured bound");
     }
@@ -694,10 +667,8 @@ task<tl::expected<void, std::error_code>> http_client_tunnel_state::write(void* 
 }
 task<tl::expected<void, std::error_code>> http_client_tunnel_state::finish(void* target, operation_options operation) {
     auto& state_value = *static_cast<http_client_response_state*>(target);
+    state_value.require_owner_worker("HTTP client tunnel requires its owner worker");
     auto& tunnel = *state_value.tunnel();
-    if (const auto closed = check_output_closed(state_value, tunnel_operation::finish)) {
-        return make_tunnel_error_task(*closed);
-    }
     return tunnel.output_.output_scope_.attach(finish_client_output<tunnel_output_policy, http_client_response, std::error_code>(&state_value, http_client_response(&state_value), std::move(operation)));
 }
 void http_client_tunnel_state::abort(void* target, bool malformed) noexcept {

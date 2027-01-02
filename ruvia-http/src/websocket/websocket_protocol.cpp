@@ -676,7 +676,14 @@ std::optional<websocket_event> websocket_protocol::next_event() & {
 }
 
 std::size_t websocket_protocol::needed_input_bytes() const noexcept {
-    return impl_->needed_input_bytes_;
+    if (impl_->needed_input_bytes_ == 0 || impl_->eof_received_ || !impl_->can_read_frames()) {
+        return 0;
+    }
+    // Either feed() or the owner of a borrowed input buffer can append
+    // bytes since the last incomplete frame was inspected.
+    const auto frame_size = impl_->stalled_input_size_ + impl_->needed_input_bytes_;
+    const auto available = impl_->pending_input_bytes();
+    return available < frame_size ? frame_size - available : 0;
 }
 
 bool websocket_protocol::message_pending() const noexcept {

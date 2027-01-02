@@ -17,6 +17,7 @@
 #include "http1/http1_client_request_fields.h"
 #include "message/http_connection_fields.h"
 #include "message/http_message_access.h"
+#include "message/http_stream_end.h"
 #include "ruvia/borrowed_text.h"
 #include "ruvia/detail/http1_client_output.h"
 #include "ruvia/http1_client_request.h"
@@ -264,13 +265,11 @@ tl::expected<websocket_client_negotiation_result_view, error_type> websocket_cli
 }
 
 tl::expected<websocket_client_negotiation_result_view, error_type> validate_extended_connect_websocket_client_response(const websocket_client_negotiation& negotiation, const http_client_response_head& head, http_stream_end end_stream) {
-    if (end_stream != http_stream_end::keep_open && end_stream != http_stream_end::end_stream) {
-        throw std::invalid_argument("invalid HTTP stream end");
-    }
+    const bool fin = detail::checked_stream_ends(end_stream);
     if (!head.status().is_successful()) {
         return tl::unexpected(error_type::response_status);
     }
-    if (http_stream_ends(end_stream)) {
+    if (fin) {
         return tl::unexpected(error_type::stream_closed);
     }
     return detail::validate_websocket_client_selection(negotiation, head.headers(), true);

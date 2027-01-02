@@ -580,7 +580,7 @@ task<void> http1_client_exchange::write_tunnel_output(http_client_output_queue& 
             }
             pool_.wire_counters().sent_ += completed_bytes;
             write_timer.cancel();
-            if (shared_inactivity_armed_) {
+            if (shared_inactivity_armed_ && completed_bytes != 0) {
                 deadlines_.on_send_progress(false);
                 restart_inactivity();
             }
@@ -651,7 +651,8 @@ task<void> http1_client_exchange::run_tunnel(http_client_response_state& state_v
                 continue;
             }
             const auto read = co_await read_append(read_buffer, (std::min)(read_chunk_bytes, room), false);
-            if (shared_inactivity_armed_) {
+            // FIN leaves the opposite lane on the existing idle deadline.
+            if (shared_inactivity_armed_ && read.bytes_ != 0) {
                 deadlines_.on_read_progress(false);
                 restart_inactivity();
             }

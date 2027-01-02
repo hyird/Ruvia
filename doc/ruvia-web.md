@@ -1879,7 +1879,7 @@ ruvia::task<void> handle_udp(ruvia::upgraded_context&, ruvia::http_tunnel& tunne
 - **通道**：一个读取与一个输出操作可并发；操作在启动时占用通道，未启动冷任务可共存。
 - **读取中断**：`operation` 超时/停止只结束本次读取并返回 `std::errc::timed_out` / `operation_canceled`，不丢输入，半个 Capsule 留给下一次读取。客户端显式 `abort()` 则终止隧道，后续字节流读取返回错误，不再交付缓冲数据或正常 EOF。
 - **输出中断**：`write()` / `finish()` 中的超时或停止中止隧道（部分写出无法撤回）并返回错误码；启动前已停止则不发送任何内容。
-- **半关闭**：`finish()` 只关闭发送方向，读取继续到对端 EOF；成功后幂等。HTTP/1 客户端收到对端 FIN 后，若发送方向仍未结束且隧道因空闲超时中止，后续读取返回 `std::errc::timed_out`，不再报告正常 EOF。
+- **半关闭**：`finish()` 只关闭发送方向，读取继续到对端 EOF；成功后幂等。HTTP/1 客户端仅收到对端 FIN 不会延长空闲期限。发送方向仍未结束时，若隧道因空闲超时中止，后续 `read()`、`write()` 和 `finish()` 均返回 `std::errc::timed_out`。
 - **原生数据报**：HTTP/3 在协商 `SETTINGS_H3_DATAGRAM` 与 QUIC DATAGRAM 且在路径上限内时使用原生数据报，否则使用可靠 DATAGRAM Capsule。正常 `finish()` 不会让 FIN 在本地越过该流已排队的数据报；原生数据报不重传，成功 `write()` 或 `finish()` 均不代表对端已收到。
 - **畸形输入**：读取方不使用的 Capsule 类型被静默跳过；保留的 Capsule 超过上限、流在 Capsule 中途结束或 DATAGRAM 格式错误按畸形消息处理（RFC 9297 §3.3），只终止本隧道。
 - **借用顺序**：适配器借用 `http_tunnel`，须先于路由处理器返回或客户端 `http_client_tunnel` 销毁而销毁；客户端适配器晚于拥有者存活即视为已关闭（操作抛 `std::logic_error`，`abort()` 无操作），已返回的 `http_capsule` / `http_datagram` 仍有效。`abort()` 唤醒挂起 I/O，销毁前须收束已启动操作。示例见 [`realtime_tunnels.cpp`](../examples/realtime_tunnels.cpp)。
@@ -3497,6 +3497,7 @@ auto page = co_await cached.repository<user>().find_and_count({.limit_ = 20});
 
 - **读依赖**：回填前以 `compare_and_set` 校验全局代际和所有依赖标签。依赖包括 `FROM` / `JOIN` 读取的表（含 CTE 定义中的实际表，不含 CTE 别名）和 `db_cache_options::tags_`。
 - **写入与失效（先释槽位再失效）**：所有自动缓存代际失效一律在**释放或关闭数据库池槽位之后**，使用 `db_cache_config::invalidation_timeout_`（默认 `5s`，不因调用方 `stop_token_` 取消而跳过）独立预算执行。单条池化写、池化 `db_pipeline::flush()` 即使因结果形状或转换错误不能交付，也会失效已提交的写入；确定未执行的语句不失效，断连等导致提交结果不明时保守失效，不替换原错误。`clear()` 和无法精确定位写表的失效都会推进全局代际。普通事务在 `commit()` 后（以及 `COMMIT` 遭遇结果未知的 I/O/超时/取消失败时）先释/关槽位再失效，纯回滚不失效；MariaDB 事务内发生隐式 DDL 提交后，即使后续失败或显式 `rollback()`，也在释放/关闭槽位后推进已隐式提交表的代际。
+- PostgreSQL 事务回调内若直接执行 SQL `COMMIT` 或 `ROLLBACK` 提前结束事务，之后自动提交的写入仍会使对应表的缓存失效，外层 `rollback()` 不会撤销这些写入。
 - **写表范围**：可确定写表的结构化 `db_query` 在普通执行、事务和流水线中使用相同的失效范围。例如 PostgreSQL `DELETE FROM target USING source` 只写入 `target`，不会因读取 `source` 而使它的缓存失效。原始 SQL 或含不透明 SQL 片段的查询按 SQL 文本保守判定。
 - **显式失效**：`remove()`、`invalidate_tags()` 和 `clear()` 的任务在执行时才生效。存储错误不是代际失配，且显式失效始终上报存储错误（不受 `ignore_errors_` 吞没）。
 

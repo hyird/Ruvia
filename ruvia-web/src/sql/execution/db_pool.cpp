@@ -1013,7 +1013,9 @@ task<result_type> db_pool<driver_type>::run_on_transaction_slot(db_transaction_s
         if (transaction.tracks_writes() || transaction.retry_allowed_ != nullptr) {
             if constexpr (driver_type::driver == db_driver::postgresql) {
                 pg_boundary = driver_type::classify_transaction_boundary(sql);
-                if (transaction.retry_allowed_ != nullptr && !driver_type::transaction_open(*slot(index).connection_).value_or(false)) {
+                // A raw COMMIT or ROLLBACK can leave this lease in autocommit
+                // mode. Later writes survive rollback even without retries.
+                if (!driver_type::transaction_open(*slot(index).connection_).value_or(false)) {
                     progress = &commit;
                 }
             } else {

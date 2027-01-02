@@ -13,6 +13,7 @@
 #include "fields/http_capsule_fields.h"
 #include "fields/http_field_validation.h"
 #include "message/http_response_framing.h"
+#include "message/http_stream_end.h"
 #include "multiplexed/http_binary_message.h"
 #include "ruvia/http_client_response_head.h"
 #include "ruvia/http_header_views.h"
@@ -187,6 +188,7 @@ http_request_content_release_status binary_stream_state::release_request_content
 }
 
 http_data_submit_status binary_stream_state::check_data(std::size_t bytes, http_stream_end end) const {
+    const bool fin = checked_stream_ends(end);
     if (send_ == send_phase::awaiting_continue) {
         return http_data_submit_status::expectation_pending;
     }
@@ -196,7 +198,7 @@ http_data_submit_status binary_stream_state::check_data(std::size_t bytes, http_
     if (!data_allowed() && !(send_ == send_phase::connect_pending && bytes == 0)) {
         throw std::logic_error("HTTP stream is not open for DATA submission");
     }
-    if (bytes > remaining_ || (exact_ && http_stream_ends(end) && bytes != remaining_)) {
+    if (bytes > remaining_ || (exact_ && fin && bytes != remaining_)) {
         return http_data_submit_status::invalid_message;
     }
     return http_data_submit_status::complete;

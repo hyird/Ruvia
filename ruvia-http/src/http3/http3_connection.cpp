@@ -20,6 +20,7 @@
 #include "fields/http_advertisement_payload.h"
 #include "fields/http_field_validation.h"
 #include "http3/http3_connection_impl.h"
+#include "message/http_stream_end.h"
 #include "multiplexed/http_c_library_memory.h"
 #include "ruvia/byte_view.h"
 #include "ruvia/http3_observation.h"
@@ -346,9 +347,7 @@ http3_transport_status http3_connection::bind_control_streams(http_stream_id con
 }
 
 http3_transport_result http3_connection::read_stream(http_stream_id stream_id, std::span<const std::byte> bytes, http_stream_end end_stream, std::uint64_t ts_nanoseconds) & {
-    if (end_stream != http_stream_end::keep_open && end_stream != http_stream_end::end_stream) {
-        throw std::invalid_argument("invalid HTTP/3 stream end");
-    }
+    const bool fin = detail::checked_stream_ends(end_stream);
     if (events_pending() && !impl_->packet_input_) {
         return {.status_ = http3_transport_status::events_pending};
     }
@@ -356,7 +355,6 @@ http3_transport_result http3_connection::read_stream(http_stream_id stream_id, s
     if (!native_id) {
         return {.status_ = native_id.error(), .error_code_ = impl_->connection_error_};
     }
-    const bool fin = http_stream_ends(end_stream);
     int inspector_error = 0;
     nghttp3_ssize result = 0;
     std::size_t credit = 0;

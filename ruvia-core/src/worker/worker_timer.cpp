@@ -324,14 +324,23 @@ bool worker_timer_queue::schedule(worker_dispatcher& dispatcher, worker_timer_re
             // Arming cancelled the previous wait before failing. Withdraw the
             // new entry so the caller sees a clean failure, then re-arm for the
             // entries that were pending before this call.
-            registration.release();
-            release_slot(slot_index, std::nullopt);
+            // Initiation can allocate and reenter cancellation, even
+            // destroying the registration and recycling this slot.
+            if (guard.registration_) {
+                registration.release();
+            }
+            if (has_occupied_timer_on_worker(slot_index, generation)) {
+                release_slot(slot_index, std::nullopt);
+            }
             try {
                 arm(dispatcher);
             } catch (...) {
                 fail("worker timer arm", std::current_exception());
             }
             throw;
+        }
+        if (!guard.registration_) {
+            return false;
         }
     }
     return true;
@@ -577,7 +586,16 @@ void worker_timer_queue::arm(worker_dispatcher& dispatcher) {
     timer_->async_wait([self = dispatcher.shared_from_this(), generation](const std::error_code& error) {
         self->timers().on_wait_complete(*self, generation, error);
     });
-    // Initiation may allocate and throw; only a successful wait is armed.
+    if (generation != arm_generation_) {
+        return;  // A nested arm or shutdown owns the native wait now.
+    }
+    // The last registration can retire during initiation, when armed_ is
+    // still false and erase_heap_entry cannot cancel the new native wait.
+    if (heap_.empty()) {
+        ++arm_generation_;
+        timer_->cancel();
+        return;
+    }
     armed_ = true;
 }
 

@@ -195,6 +195,7 @@ template <typename stop_pred_type>
     db_driver dialect,
     stop_pred_type is_stop_word) {
     std::size_t depth = 0;
+    std::vector<std::size_t> table_groups;
     bool found_any = false;
     auto read_factor = [&]() {
         for (;;) {
@@ -208,6 +209,9 @@ template <typename stop_pred_type>
                 if (is_subquery_starter(next_sql_token(inside, dialect))) {
                     return;
                 }
+                // MariaDB allows a comma-separated table list inside a join
+                // factor. Commas in ON expressions are not table separators.
+                table_groups.push_back(depth);
                 continue;
             }
             if (read_table_reference(cursor, out_tags, dialect, {}, &out_wildcard)) {
@@ -237,8 +241,11 @@ template <typename stop_pred_type>
         if (tok.is_punct("(")) {
             ++depth;
         } else if (tok.is_punct(")")) {
+            if (!table_groups.empty() && table_groups.back() == depth) {
+                table_groups.pop_back();
+            }
             --depth;
-        } else if ((depth == 0 && tok.is_punct(",")) || tok.is_word("JOIN") || tok.is_word("STRAIGHT_JOIN")) {
+        } else if ((tok.is_punct(",") && (depth == 0 || (!table_groups.empty() && table_groups.back() == depth))) || tok.is_word("JOIN") || tok.is_word("STRAIGHT_JOIN")) {
             read_factor();
         }
     }
@@ -408,13 +415,12 @@ void extract_sql_write_tags(std::string_view cursor, std::vector<std::string>& o
                 if (!after_dml_modifier) {
                     std::string_view probe = cursor;
                     auto next_tok = next_sql_token(probe, dialect, &out_wildcard);
-                    while (next_tok.kind_ == sql_token::kind_type::word && (sql_ascii_iequals(next_tok.text_, "IGNORE") || sql_ascii_iequals(next_tok.text_, "LOW_PRIORITY") || sql_ascii_iequals(next_tok.text_, "HIGH_PRIORITY") || sql_ascii_iequals(next_tok.text_, "DELAYED") || sql_ascii_iequals(next_tok.text_, "OR") || sql_ascii_iequals(next_tok.text_, "INTO"))) {
+                    while (dialect != db_driver::postgresql && (next_tok.is_word("IGNORE") || next_tok.is_word("LOW_PRIORITY") || next_tok.is_word("HIGH_PRIORITY") || next_tok.is_word("DELAYED"))) {
                         cursor = probe;
-                        if (sql_ascii_iequals(next_tok.text_, "OR")) {
-                            (void)next_sql_token(cursor, dialect, &out_wildcard);
-                        }
-                        probe = cursor;
                         next_tok = next_sql_token(probe, dialect, &out_wildcard);
+                    }
+                    if (next_tok.is_word("INTO")) {
+                        cursor = probe;
                     }
                     read_target();
                 }
@@ -422,7 +428,7 @@ void extract_sql_write_tags(std::string_view cursor, std::vector<std::string>& o
                 if (!after_dml_modifier) {
                     std::string_view probe = cursor;
                     auto next_tok = next_sql_token(probe, dialect, &out_wildcard);
-                    while (next_tok.kind_ == sql_token::kind_type::word && (sql_ascii_iequals(next_tok.text_, "LOW_PRIORITY") || sql_ascii_iequals(next_tok.text_, "IGNORE"))) {
+                    while (dialect != db_driver::postgresql && (next_tok.is_word("LOW_PRIORITY") || next_tok.is_word("IGNORE"))) {
                         cursor = probe;
                         next_tok = next_sql_token(probe, dialect, &out_wildcard);
                     }
@@ -446,7 +452,9 @@ void extract_sql_write_tags(std::string_view cursor, std::vector<std::string>& o
                         const auto stopped = parse_write_table_list(cursor, out_tags, out_wildcard, dialect, [](std::string_view word) noexcept {
                             return sql_ascii_iequals(word, "WHERE") || sql_ascii_iequals(word, "USING") || sql_ascii_iequals(word, "ORDER") || sql_ascii_iequals(word, "LIMIT") || sql_ascii_iequals(word, "RETURNING");
                         });
-                        if (stopped.is_word("USING")) {
+                        // PostgreSQL USING lists only sources; MariaDB may
+                        // resolve a target alias through its USING clause.
+                        if (stopped.is_word("USING") && dialect != db_driver::postgresql) {
                             (void)parse_write_table_list(cursor, out_tags, out_wildcard, dialect, [](std::string_view word) noexcept {
                                 return sql_ascii_iequals(word, "WHERE") || sql_ascii_iequals(word, "ORDER") || sql_ascii_iequals(word, "LIMIT") || sql_ascii_iequals(word, "RETURNING");
                             });

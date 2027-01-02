@@ -815,18 +815,35 @@ TEST(Ruvia, db_query_result_cache_postgresql_cancelled_or_timed_out_write_invali
 TEST(Ruvia, db_query_result_cache_postgresql_raw_commit_inside_transaction_invalidates_writes_after_drop) {
     using namespace ruvia;
     using peer_type = test::backend_startup_peer;
-    peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle,
-        {{.rows_ = {"old"}}, {.column_ = "", .command_ = "BEGIN", .status_ = 'T'}, {.column_ = "", .command_ = "UPDATE 1", .status_ = 'T'}, {.column_ = "", .command_ = "COMMIT", .status_ = 'I'}, {.column_ = "", .command_ = "ROLLBACK", .status_ = 'I'}, {.rows_ = {"new"}}});
-    run_cached_client(peer.config(), [](db_client& c) -> task<void> {
-        const auto db = c.executor().with_options({.timeout_ = std::chrono::seconds(5)});
-        EXPECT_EQ(co_await read_one(db), "old");
-        co_await db.in_transaction([](db_transaction& tx) -> task<void> {
-            (void)co_await tx.execute("UPDATE records SET v = 'new'");
-            (void)co_await tx.execute("COMMIT");
-            co_await tx.rollback();
+    for (const bool autocommit : {false, true}) {
+        std::vector<peer_type::postgres_reply> replies{
+            {.rows_ = {"old"}},
+            {.column_ = "", .command_ = "BEGIN", .status_ = 'T'},
+            {.column_ = "", .command_ = "UPDATE 1", .status_ = autocommit ? 'I' : 'T'},
+            {.column_ = "", .command_ = "COMMIT", .status_ = 'I'},
+            {.column_ = "", .command_ = "ROLLBACK", .status_ = 'I'},
+            {.rows_ = {"new"}},
+        };
+        if (autocommit) {
+            std::swap(replies[2], replies[3]);
+        }
+        peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::move(replies));
+        run_cached_client(peer.config(), [autocommit](db_client& c) -> task<void> {
+            const auto db = c.executor().with_options({.timeout_ = std::chrono::seconds(5)});
+            EXPECT_EQ(co_await read_one(db), "old");
+            co_await db.in_transaction([autocommit](db_transaction& tx) -> task<void> {
+                if (autocommit) {
+                    (void)co_await tx.execute("COMMIT");
+                }
+                (void)co_await tx.execute("UPDATE records SET v = 'new'");
+                if (!autocommit) {
+                    (void)co_await tx.execute("COMMIT");
+                }
+                co_await tx.rollback();
+            });
+            EXPECT_EQ(co_await read_one(db), "new");
         });
-        EXPECT_EQ(co_await read_one(db), "new");
-    });
+    }
 }
 
 TEST(Ruvia, db_query_result_cache_store_tags_cte_drain_and_decimal_roundtrip) {
@@ -1198,7 +1215,14 @@ TEST(Ruvia, db_query_result_cache_sql_lexer_invalidates_affected_tables) {
     using peer_type = test::backend_startup_peer;
 #ifdef RUVIA_ENABLE_POSTGRESQL
     {
-        const std::array<std::string_view, 5> non_inv{"SELECT v FROM other WHERE v = 'INTO'", "SELECT /* INTO records */ v FROM other", R"(SELECT "into" FROM other)", "SELECT o.into FROM other o", "SELECT * INTO unrelated_archive FROM other"};
+        const std::array<std::string_view, 6> non_inv{
+            "SELECT v FROM other WHERE v = 'INTO'",
+            "SELECT /* INTO records */ v FROM other",
+            R"(SELECT "into" FROM other)",
+            "SELECT o.into FROM other o",
+            "SELECT * INTO unrelated_archive FROM other",
+            "DELETE FROM other USING records WHERE other.id = records.id",
+        };
         const std::array<std::string_view, 10> pg_writes{
             "/* /* */ SELECT */ UPDATE records SET v = 'v1'",
             "SELECT '\\'; UPDATE records SET v = 'v2'",
@@ -1218,6 +1242,7 @@ TEST(Ruvia, db_query_result_cache_sql_lexer_invalidates_affected_tables) {
             reps.push_back({.rows_ = {"v" + std::to_string(i + 1)}});
         }
         reps.insert(reps.end(), {{.rows_ = {"u_old"}}, {.column_ = "", .command_ = "UPDATE 1"}, {.rows_ = {"u_new"}}, {.rows_ = {"q_old"}}, {.rows_ = {"q_new"}}});
+        reps.insert(reps.end(), {{.rows_ = {"before"}}, {.column_ = "", .command_ = "UPDATE 1"}, {.rows_ = {"updated"}}, {.column_ = "", .command_ = "INSERT 0 1"}, {.rows_ = {"inserted"}}});
         peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, std::move(reps));
         run_cached_client(peer.config(), [&](db_client& c) -> task<void> {
             const auto db = c.executor().with_options({.timeout_ = std::chrono::seconds(5)});
@@ -1239,17 +1264,26 @@ TEST(Ruvia, db_query_result_cache_sql_lexer_invalidates_affected_tables) {
             EXPECT_EQ(first_cell_str(co_await db.with_cache({.id_ = "doubled-quote"}).query(qq)), "q_old");
             co_await db.query_result_cache().invalidate_tags("my\"tbl");
             EXPECT_EQ(first_cell_str(co_await db.with_cache({.id_ = "doubled-quote"}).query(qq)), "q_new");
+            db_query named_like_modifier;
+            named_like_modifier.select(db_expr::column("v")).from("ignore");
+            const auto reads = db.with_cache({});
+            EXPECT_EQ(first_cell_str(co_await reads.query(named_like_modifier)), "before");
+            (void)co_await db.execute("UPDATE ignore AS t SET v = 'updated'");
+            EXPECT_EQ(first_cell_str(co_await reads.query(named_like_modifier)), "updated");
+            (void)co_await db.execute("INSERT INTO ignore SELECT 'inserted'");
+            EXPECT_EQ(first_cell_str(co_await reads.query(named_like_modifier)), "inserted");
         });
     }
 #endif
 #ifdef RUVIA_ENABLE_MARIADB
     {
-        const std::array<std::string_view, 7> maria_writes{
+        const std::array<std::string_view, 8> maria_writes{
             "# leading comment\nUPDATE records SET v = 'm1'",
             "/*!100000 UPDATE records SET v = 'm2' */",
             "/*M!100000 UPDATE records SET v = 'm3' */",
             "RENAME TABLE records TO records_archive",
             "UPDATE other o JOIN records r ON o.id = r.id SET r.v = 'm5'",
+            "UPDATE other o JOIN (seed s, records r) ON o.id = r.id AND s.id = r.id SET r.v = 'nested'",
             "DELETE r FROM other o JOIN records r ON o.id = r.id",
             "DELETE FROM other USING other JOIN records ON other.id = records.id",
         };

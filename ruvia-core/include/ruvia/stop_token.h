@@ -357,12 +357,6 @@ public:
     stop_token token() const&& = delete;
 
 private:
-    friend class linked_operation_options;
-
-    // linked_operation_options borrows discontiguous tokens only during construction.
-    explicit stop_group(std::span<const stop_token* const> parents);
-    template <typename parent_type>
-    void connect(std::span<const parent_type> parents);
     void attach(std::span<const stop_token* const> distinct);
 
     struct parent_link final {

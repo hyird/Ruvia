@@ -361,6 +361,30 @@ TEST(Ruvia, pool_lease_does_not_publish_before_timer_registration_succeeds) {
     ruvia::test::scoped_spawn_allocation_tests::run_registration_failure_test(ruvia::test::scoped_spawn_allocation_tests::verify_lease_registration_failure);
 }
 
+TEST(Ruvia, linked_options_keep_original_parents_and_deadline_during_allocation) {
+    const auto check = []<typename link_type>() {
+        ruvia::stop_source user, host, replacement;
+        const auto other = replacement.token();
+        ruvia::operation_options options{.timeout_ = std::chrono::seconds(1), .stop_token_ = user.token()};
+        auto host_stop = host.token();
+        const auto replace = [&options, &host_stop, &other] {
+            options = {.stop_token_ = other};
+            host_stop = other;
+        };
+        before_allocation = replace;
+        const link_type link(options, host_stop);
+        before_allocation = nullptr;
+        ASSERT_EQ(host_stop, other);
+        EXPECT_TRUE(link.options().timeout_.has_value());
+        replacement.request_stop();
+        EXPECT_FALSE(link.options().stop_token_.stop_requested());
+        host.request_stop();
+        EXPECT_TRUE(link.options().stop_token_.stop_requested());
+    };
+    check.operator()<ruvia::linked_operation_options>();
+    check.operator()<ruvia::optional_operation_link>();
+}
+
 TEST(Ruvia, operation_abort_guard_keeps_original_stop_during_timer_growth) {
     using namespace ruvia::test::scoped_spawn_allocation_tests;
     ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {
@@ -389,6 +413,28 @@ TEST(Ruvia, operation_abort_guard_keeps_original_stop_during_timer_growth) {
         EXPECT_EQ(rejection, std::errc::operation_canceled);
         EXPECT_EQ(calls, 0U);
     }, 1);
+}
+
+TEST(Ruvia, timer_native_rearm_does_not_publish_a_retired_registration) {
+    using namespace ruvia::test::scoped_spawn_allocation_tests;
+    ruvia::test::post_on_io_loop([](const ruvia::worker_ref& worker) {
+        ruvia::worker_timer_registration pending;
+        ASSERT_TRUE(pending.schedule(worker, pending_deadline, [](ruvia::worker_timer_status) noexcept {}));
+        auto timer = std::make_unique<ruvia::worker_timer_registration>();
+        const auto retire = [&timer] {
+            timer.reset();
+        };
+        // Heap capacity is already available. The earlier deadline forces
+        // native wait initiation before the registration can be returned.
+        before_allocation = retire;
+        const bool scheduled = timer->schedule(worker, (std::chrono::steady_clock::time_point::min)(), [](ruvia::worker_timer_status) noexcept {
+            ADD_FAILURE() << "retired timer fired";
+        });
+        before_allocation = nullptr;
+        EXPECT_FALSE(timer);
+        EXPECT_FALSE(scheduled);
+        EXPECT_TRUE(pending.registered());
+    });
 }
 
 TEST(Ruvia, timer_growth_does_not_publish_a_retired_registration) {

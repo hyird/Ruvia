@@ -643,26 +643,9 @@ stop_group::parent_link::~parent_link() {
 }
 
 stop_group::stop_group(std::span<const stop_token> parents) {
-    connect(parents);
-}
-
-stop_group::stop_group(std::span<const stop_token* const> parents) {
-    connect(parents);
-}
-
-template <typename parent_type>
-void stop_group::connect(std::span<const parent_type> parents) {
-    const auto token = [](const parent_type& entry) noexcept -> const stop_token& {
-        if constexpr (std::is_pointer_v<parent_type>) {
-            return *entry;
-        } else {
-            return entry;
-        }
-    };
-
     // A stopped parent wins before deduplication or any allocation.
     if (const auto stopped = std::ranges::find_if(parents, &stop_token::stop_requested); stopped != parents.end()) {
-        output_ = token(*stopped);
+        output_ = *stopped;
         return;
     }
 
@@ -671,7 +654,7 @@ void stop_group::connect(std::span<const parent_type> parents) {
     std::size_t count = 0;
     std::size_t index = 0;
     for (; index < parents.size(); ++index) {
-        const auto& parent = token(parents[index]);
+        const auto& parent = parents[index];
         const auto matches = [&parent](const stop_token* seen) noexcept {
             return *seen == parent;
         };
@@ -708,7 +691,7 @@ void stop_group::connect(std::span<const parent_type> parents) {
         (void)insert(table, *parent);
     }
     for (; index < parents.size(); ++index) {
-        const auto& parent = token(parents[index]);
+        const auto& parent = parents[index];
         if (!parent.stoppable() || !insert(table, parent)) {
             continue;
         }

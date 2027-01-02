@@ -8,7 +8,8 @@ namespace ruvia {
 
 optional_operation_link::optional_operation_link(const operation_options& options, const stop_token& host_stop) {
     if (options.stop_token_.stoppable() && host_stop.stoppable() && options.stop_token_ != host_stop) {
-        link_ = std::make_unique<const linked_operation_options>(options, host_stop);
+        // The link allocation itself precedes its constructor's snapshot.
+        link_ = std::make_unique<const linked_operation_options>(operation_options(options), stop_token(host_stop));
     } else if (!options.stop_token_.stoppable() && host_stop.stoppable()) {
         inline_options_ = {.timeout_ = options.timeout_, .stop_token_ = host_stop};
     } else {

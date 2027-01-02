@@ -1,7 +1,6 @@
 #pragma once
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <concepts>
 #include <optional>
@@ -149,8 +148,12 @@ public:
     template <typename... extra_type>
         requires(sizeof...(extra_type) >= 1 && (std::same_as<extra_type, stop_token> && ...))
     explicit linked_operation_options(const operation_options& base, const extra_type&... extra) :
-        group_(std::array<const stop_token*, sizeof...(extra_type) + 1>{&base.stop_token_, &extra...}),
-        options_{.timeout_ = base.timeout_, .stop_token_ = group_.token()} {}
+        // Snapshot the inputs before allocating the downstream stop state:
+        // allocation can reenter the caller and replace its options or tokens.
+        options_{.timeout_ = base.timeout_, .stop_token_ = {}},
+        group_({base.stop_token_, extra...}) {
+        options_.stop_token_ = group_.token();
+    }
     linked_operation_options(const linked_operation_options&) = delete;
     linked_operation_options& operator=(const linked_operation_options&) = delete;
     linked_operation_options(linked_operation_options&&) = delete;
@@ -162,9 +165,8 @@ public:
     const operation_options& options() const&& = delete;
 
 private:
-    // Declared first: options_ reads its token.
-    stop_group group_;
     operation_options options_;
+    stop_group group_;
 };
 
 // The resolved deadline of an operation that has started, shared across its

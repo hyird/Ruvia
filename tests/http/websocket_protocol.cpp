@@ -290,6 +290,26 @@ TEST(Ruvia, ws_read_eof_finishes_partially_written_local_close) {
     expect_close(p.srv_, websocket_close_status::normal_closure, "done");
 }
 
+TEST(Ruvia, ws_input_demand_tracks_appends_and_ends_with_the_transport) {
+    websocket_protocol receiver;
+    feed_ok(receiver, "\x82\x83\0\0\0\0"sv);
+    ASSERT_FALSE(receiver.next_event());
+    EXPECT_EQ(receiver.needed_input_bytes(), 3U);
+    feed_ok(receiver, "a");
+    EXPECT_EQ(receiver.needed_input_bytes(), 2U);
+    receiver.notify_transport_eof();
+    EXPECT_EQ(receiver.needed_input_bytes(), 0U);
+    expect_transport_end(receiver, websocket_termination::eof);
+
+    http_io_buffer input;
+    websocket_protocol borrowed(input);
+    input.append("\x82\x83\0\0\0\0"sv);
+    ASSERT_FALSE(borrowed.next_event());
+    input.append("abc"sv);
+    EXPECT_EQ(borrowed.needed_input_bytes(), 0U);
+    expect_message(borrowed, "abc");
+}
+
 TEST(Ruvia, ws_read_eof_discards_borrowed_output_on_incomplete_close) {
     const std::string payload = "pending";
     websocket_protocol receiver;

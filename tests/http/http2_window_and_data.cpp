@@ -172,9 +172,12 @@ TEST(Ruvia, http2_public_empty_end_stream_waits_for_both_send_windows) {
 TEST(Ruvia, http2_public_data_validates_terminal_length_before_partial_consumption) {
     for (const std::size_t allowance : {std::size_t{0}, std::size_t{2}, std::size_t{8}}) {
         auto client = ruvia::http2_connection::client();
-        const auto id = client.submit_request_head({.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::known_length(4)}).value();
+        const auto request = client.submit_request_head({.method_ = "POST", .authority_ = "example.test", .content_ = ruvia::http_request_content_plan::known_length(4)});
+        ASSERT_TRUE(request);
+        const auto id = *request;
         (void)ruvia::test::drain_output(client);
         const auto before = client.send_window_state(id);
+        EXPECT_THROW((void)client.submit_data(id, "abcd", static_cast<ruvia::http_stream_end>(2), allowance), std::invalid_argument);
         for (const std::string_view invalid : {"abc", "abcde"}) {
             const auto rejected = client.submit_data(id, invalid, ruvia::http_stream_end::end_stream, allowance);
             EXPECT_EQ(rejected.status_, ruvia::http_data_submit_status::invalid_message);

@@ -408,6 +408,8 @@ TEST(Ruvia, http3_submit_data_is_bounded_by_unacknowledged_output) {
     ASSERT_TRUE(peers.server_.submit_streaming_response_head(0, ruvia::http_response{}).has_value());
 
     constexpr std::string_view payload = "abcdefghijklmnopqrst";
+    EXPECT_THROW((void)peers.server_.submit_data(0, payload, static_cast<ruvia::http_stream_end>(2)), std::invalid_argument);
+    EXPECT_EQ(peers.server_.unacknowledged_data_bytes(0), 0U);
     const auto first = peers.server_.submit_data(0, payload);
     EXPECT_EQ(first.status_, ruvia::http_data_submit_status::backpressured);
     EXPECT_EQ(first.consumed_bytes_, 8U);

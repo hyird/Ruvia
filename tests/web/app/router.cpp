@@ -1,6 +1,7 @@
 #include <charconv>
 #include <concepts>
 #include <optional>
+#include <system_error>
 #include <utility>
 
 #include "request_stream_fixture.h"
@@ -961,8 +962,8 @@ ruvia::task<void> run_rejections_and_ignored_upgrade(asio::io_context& io, const
                 const auto rd = co_await ruvia::async_asio<std::size_t>([&](auto h) {
                     sock.async_read_some(asio::buffer(buf), std::move(h));
                 });
-                if (!rd.ok() || rd.value() == 0) {
-                    break;
+                if (!rd.ok()) {
+                    throw std::system_error(rd.code(), "reading first keep-alive response");
                 }
                 r1.append(buf.data(), rd.value());
             }
