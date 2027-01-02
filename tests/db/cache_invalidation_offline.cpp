@@ -1215,7 +1215,8 @@ TEST(Ruvia, db_query_result_cache_sql_lexer_invalidates_affected_tables) {
     using peer_type = test::backend_startup_peer;
 #ifdef RUVIA_ENABLE_POSTGRESQL
     {
-        const std::array<std::string_view, 6> non_inv{
+        const std::array<std::string_view, 7> non_inv{
+            "UPDATE app.public.other SET v = 'unrelated'",
             "SELECT v FROM other WHERE v = 'INTO'",
             "SELECT /* INTO records */ v FROM other",
             R"(SELECT "into" FROM other)",
@@ -1223,7 +1224,8 @@ TEST(Ruvia, db_query_result_cache_sql_lexer_invalidates_affected_tables) {
             "SELECT * INTO unrelated_archive FROM other",
             "DELETE FROM other USING records WHERE other.id = records.id",
         };
-        const std::array<std::string_view, 10> pg_writes{
+        const std::array<std::string_view, 11> pg_writes{
+            R"(UPDATE app.public."records" SET v = 'qualified')",
             "/* /* */ SELECT */ UPDATE records SET v = 'v1'",
             "SELECT '\\'; UPDATE records SET v = 'v2'",
             "ALTER TABLE ONLY other RENAME TO records",
@@ -1277,11 +1279,12 @@ TEST(Ruvia, db_query_result_cache_sql_lexer_invalidates_affected_tables) {
 #endif
 #ifdef RUVIA_ENABLE_MARIADB
     {
-        const std::array<std::string_view, 8> maria_writes{
+        const std::array<std::string_view, 9> maria_writes{
             "# leading comment\nUPDATE records SET v = 'm1'",
             "/*!100000 UPDATE records SET v = 'm2' */",
             "/*M!100000 UPDATE records SET v = 'm3' */",
             "RENAME TABLE records TO records_archive",
+            "ALTER TABLE records_archive RENAME records",
             "UPDATE other o JOIN records r ON o.id = r.id SET r.v = 'm5'",
             "UPDATE other o JOIN (seed s, records r) ON o.id = r.id AND s.id = r.id SET r.v = 'nested'",
             "DELETE r FROM other o JOIN records r ON o.id = r.id",
@@ -1369,9 +1372,6 @@ TEST(Ruvia, db_query_result_cache_memory_bounds_generation_keys_monotonically) {
     using namespace ruvia;
     test::run_on_loop([](const worker_ref&) -> task<void> {
         const auto store = make_memory_query_cache_store({.capacity_ = 16, .shard_count_ = 1, .max_generation_keys_ = 2});
-        const std::vector<std::string> g1{"g1"};
-        const std::vector<std::string> g2{"g2"};
-        const std::vector<std::string> g3{"g3"};
         EXPECT_TRUE(co_await store->compare_and_set("k1", "v1", cache_lifetime, {{"g1", 0}}));
         co_await store->advance_generations({"g1"});
         co_await store->advance_generations({"g2"});
@@ -1391,17 +1391,17 @@ TEST(Ruvia, db_query_result_cache_table_shorthand_and_table_functions_fail_close
     using namespace ruvia;
     using peer_type = test::backend_startup_peer;
 #ifdef RUVIA_ENABLE_POSTGRESQL
-    {
-        // `(TABLE records)` shorthand extracts `records` as a read dependency and invalidates on write.
+    for (const auto condition : {"EXISTS (TABLE records)", "EXISTS (TABLE app.public.records)"}) {
+        // Both TABLE shorthands depend on the same table as an unqualified write.
         peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {
                                                                                                    {.rows_ = {"v1"}},
                                                                                                    {.column_ = "", .command_ = "UPDATE 1"},
                                                                                                    {.rows_ = {"v2"}},
                                                                                                });
-        run_cached_client(peer.config(), [](db_client& db) -> task<void> {
+        run_cached_client(peer.config(), [condition](db_client& db) -> task<void> {
             const auto ex = db.executor();
             db_query q;
-            q.select(db_expr::raw_sql("v")).from("seed").where(db_expr::raw_sql("EXISTS (TABLE records)"));
+            q.select(db_expr::raw_sql("v")).from("seed").where(db_expr::raw_sql(condition));
             const auto r1 = co_await ex.with_cache({}).query(q);
             EXPECT_EQ(first_cell_str(r1), "v1");
             const auto r2 = co_await ex.with_cache({}).query(q);

@@ -149,41 +149,40 @@ void skip_optional_only(std::string_view& sql, db_driver dialect, bool* saw_ambi
     bool* saw_ambiguous = nullptr) {
     std::string_view remaining = sql;
     skip_optional_only(remaining, dialect, saw_ambiguous);
-    const auto first = next_sql_token(remaining, dialect, saw_ambiguous);
-    if (first.kind_ != sql_token::kind_type::word && first.kind_ != sql_token::kind_type::quoted_identifier) {
-        return false;
+    // PostgreSQL also accepts current_database.schema.table. The database
+    // is already in the cache namespace; keep the last two components.
+    sql_token schema;
+    sql_token table;
+    for (;;) {
+        table = next_sql_token(remaining, dialect, saw_ambiguous);
+        if (table.kind_ != sql_token::kind_type::word && table.kind_ != sql_token::kind_type::quoted_identifier) {
+            return false;
+        }
+        auto probe = remaining;
+        const auto peek = next_sql_token(probe, dialect, saw_ambiguous);
+        if (!peek.is_punct(".")) {
+            sql = remaining;
+            if (peek.is_punct("(")) {
+                return false;
+            }
+            break;
+        }
+        schema = table;
+        remaining = probe;
     }
-    // Reject subquery `FROM (` or table function `FROM fn(`.
-    std::string_view probe = remaining;
-    const auto peek = next_sql_token(probe, dialect, saw_ambiguous);
-    if (peek.is_punct(".")) {
-        const auto second = next_sql_token(probe, dialect, saw_ambiguous);
-        if (second.kind_ != sql_token::kind_type::word && second.kind_ != sql_token::kind_type::quoted_identifier) {
-            return false;
-        }
-        std::string_view after_second = probe;
-        const auto peek2 = next_sql_token(after_second, dialect);
-        if (peek2.is_punct("(")) {
-            sql = probe;
-            return false;
-        }
-        sql = probe;
-        push_normalized_table_tag(out_tags, first, second);
+    if (!schema.text_.empty()) {
+        push_normalized_table_tag(out_tags, schema, table);
         return true;
-    }
-    sql = remaining;
-    if (peek.is_punct("(")) {
-        return false;
     }
     for (const auto& cte : cte_names) {
         // Quoted identifiers may be case-sensitive. A redundant tag is
         // safe; mistaking a real table for a differently cased CTE is not.
-        if ((!cte.defining_ || cte.recursive_) && first.kind_ == cte.name_.kind_ &&
-            (first.kind_ == sql_token::kind_type::word ? sql_ascii_iequals(first.text_, cte.name_.text_) : first.text_ == cte.name_.text_)) {
+        if ((!cte.defining_ || cte.recursive_) && table.kind_ == cte.name_.kind_ &&
+            (table.kind_ == sql_token::kind_type::word ? sql_ascii_iequals(table.text_, cte.name_.text_) : table.text_ == cte.name_.text_)) {
             return true;
         }
     }
-    push_normalized_table_tag(out_tags, {}, first);
+    push_normalized_table_tag(out_tags, {}, table);
     return true;
 }
 
@@ -313,10 +312,8 @@ bool extract_sql_read_tags(std::string_view cursor, std::vector<std::string>& ou
                     if (sep.is_punct(",") && enter_cte(probe, cte_names, paren_depth, binding.recursive_, dialect)) {
                         cursor = probe;
                         ++paren_depth;
-                        at_query_start = true;
-                    } else {
-                        at_query_start = true;
                     }
+                    at_query_start = true;
                 }
             } else if (token.text_ == ";") {
                 if (paren_depth == 0) {
@@ -525,6 +522,9 @@ void extract_sql_write_tags(std::string_view cursor, std::vector<std::string>& o
                             const auto target = next_sql_token(probe, dialect, &out_wildcard);
                             if (target.is_word("TO") || target.is_word("AS")) {
                                 cursor = probe;
+                                read_target();
+                            } else if (dialect == db_driver::mariadb && !target.is_word("COLUMN") && !target.is_word("INDEX") && !target.is_word("KEY")) {
+                                // MariaDB permits ALTER TABLE old RENAME new.
                                 read_target();
                             }
                         } else if (tail.is_word("SET") && next_sql_token(probe, dialect, &out_wildcard).is_word("SCHEMA")) {
