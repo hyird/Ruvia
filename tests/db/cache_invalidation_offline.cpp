@@ -1339,7 +1339,8 @@ TEST(Ruvia, db_query_result_cache_sql_lexer_invalidates_affected_tables) {
             "SELECT * INTO unrelated_archive FROM other",
             "DELETE FROM other USING records WHERE other.id = records.id",
         };
-        const std::array<std::string_view, 14> pg_writes{
+        const std::array<std::string_view, 15> pg_writes{
+            "UPDATE ONLY add.records SET v = 'qualified'",
             "INSERT INTO public.records (v) VALUES ('added')",
             R"(UPDATE app.public."records" SET v = 'qualified')",
             "/* /* */ SELECT */ UPDATE records SET v = 'v1'",
@@ -1415,6 +1416,7 @@ TEST(Ruvia, db_query_result_cache_sql_lexer_invalidates_affected_tables) {
             reps.push_back({.column_ = "", .affected_rows_ = 1});
             reps.push_back({.rows_ = {"m" + std::to_string(i + 1)}});
         }
+        reps.insert(reps.end(), {{.rows_ = {"before"}}, {.column_ = "", .affected_rows_ = 1}, {.rows_ = {"updated"}}, {.column_ = "", .affected_rows_ = 1}, {.rows_ = {"updated again"}}});
         peer_type peer(std::move(reps), peer_type::after_startup::idle);
         auto cfg = peer.config(db_driver::mariadb);
         cfg.statement_policy_ = db_statement_policy::unnamed_one_shot;
@@ -1425,6 +1427,14 @@ TEST(Ruvia, db_query_result_cache_sql_lexer_invalidates_affected_tables) {
                 (void)co_await db.execute(maria_writes[i]);
                 EXPECT_EQ(co_await read_one(db), "m" + std::to_string(i + 1)) << maria_writes[i];
             }
+            db_query named_like_modifiers;
+            named_like_modifiers.select(db_expr::raw_sql("(SELECT o.v FROM only o JOIN lateral l ON o.id = l.id LIMIT 1)"));
+            const auto reads = db.with_cache({});
+            EXPECT_EQ(first_cell_str(co_await reads.query(named_like_modifiers)), "before");
+            (void)co_await db.execute("UPDATE only t SET t.v = 'updated'");
+            EXPECT_EQ(first_cell_str(co_await reads.query(named_like_modifiers)), "updated");
+            (void)co_await db.execute("UPDATE lateral SET id = id + 1");
+            EXPECT_EQ(first_cell_str(co_await reads.query(named_like_modifiers)), "updated again");
         });
     }
 #endif

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -59,6 +60,20 @@ TEST(Ruvia, db_transaction_pipeline_follows_moves_and_rejects_expired_flushes) {
         EXPECT_THROW((void)co_await std::move(*pending), std::logic_error);
         EXPECT_THROW((void)co_await pipe->query("SELECT 'not pooled'").flush(), std::logic_error);
     });
+}
+
+TEST(Ruvia, db_postgresql_raw_parameter_limit_rejects_oversized_batches_before_execution) {
+    peer_type peer(peer_type::protocol::postgresql, false, peer_type::after_startup::idle, {{.rows_ = {"ok"}}});
+    test::run_db_client(peer.config(), {}, [](db_client& connected) -> task<void> {
+        const auto ex = connected.executor().with_options({.timeout_ = 5s});
+        const std::vector<db_value> params(65536, db_value(nullptr));
+        const std::span<const db_value> bindings(params);
+        EXPECT_THROW((void)co_await ex.query("SELECT $1", bindings), std::invalid_argument);
+        EXPECT_THROW((void)co_await ex.pipeline().query("SELECT 'prefix'").query("SELECT $1", bindings).flush(), std::invalid_argument);
+        const auto rows = co_await ex.query("SELECT 'ok'");
+        EXPECT_EQ(rows.front()[0].as<std::string_view>(), "ok");
+    });
+    EXPECT_EQ(parsed_sql(peer), (std::vector<std::string>{"SELECT 'ok'"}));
 }
 
 TEST(Ruvia, db_postgresql_numeric_bind_preserves_scale_and_group_weights) {

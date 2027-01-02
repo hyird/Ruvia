@@ -186,6 +186,14 @@ void write_be_u64(char* dst, std::uint64_t v) noexcept {
     return static_cast<int>(8U + ndigits * 2U);
 }
 
+void validate_postgresql_param_count(std::size_t count) {
+    // libpq takes int, but Parse and Bind carry only 16 bits. Reject the
+    // statement before a queue failure can tear down unrelated flights.
+    if (count > PQ_QUERY_PARAM_MAX_LIMIT) {
+        throw std::invalid_argument("too many PostgreSQL query parameters");
+    }
+}
+
 void validate_postgresql_string_param(std::string_view value) {
     if (value.find('\0') != std::string_view::npos) {
         throw std::invalid_argument("PostgreSQL string parameter must not contain NUL bytes");
@@ -940,9 +948,7 @@ postgresql_params::postgresql_params(std::span<const db_value> params) {
 }
 
 void postgresql_params::encode_types(std::span<const db_value> params) {
-    if (!std::in_range<int>(params.size())) {
-        throw std::invalid_argument("too many PostgreSQL query parameters");
-    }
+    validate_postgresql_param_count(params.size());
     count_ = params.size();
     inline_scratch_mask_ = 0;
     if (params.empty()) {
@@ -961,9 +967,7 @@ void postgresql_params::encode_types(std::span<const db_value> params) {
 }
 
 void postgresql_params::encode(std::span<const db_value> params) {
-    if (!std::in_range<int>(params.size())) {
-        throw std::invalid_argument("too many PostgreSQL query parameters");
-    }
+    validate_postgresql_param_count(params.size());
     count_ = params.size();
     inline_scratch_mask_ = 0;
     if (params.empty()) {

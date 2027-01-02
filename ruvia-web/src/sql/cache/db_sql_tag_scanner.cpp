@@ -95,29 +95,11 @@ bool enter_cte(std::string_view& sql, std::vector<cte_binding>& names, std::size
     });
 }
 
-[[nodiscard]] bool is_join_keyword(std::string_view word) noexcept {
-    constexpr std::array<std::string_view, 8> join_words{
-        "JOIN", "STRAIGHT_JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL"
-    };
-    return std::ranges::any_of(join_words, [word](std::string_view kw) {
-        return sql_ascii_iequals(word, kw);
-    });
-}
-
-void skip_optional_only(std::string_view& sql, db_driver dialect, bool* saw_ambiguous = nullptr) noexcept {
-    std::string_view probe = sql;
-    const auto tok = next_sql_token(probe, dialect, saw_ambiguous);
-    if (!tok.is_word("ONLY")) {
-        return;
-    }
-    std::string_view after = probe;
-    const auto next = next_sql_token(after, dialect);
-    if (next.kind_ == sql_token::kind_type::quoted_identifier ||
-        next.is_punct("(") ||
-        (next.kind_ == sql_token::kind_type::word && !is_from_clause_terminator(next.text_) && !is_join_keyword(next.text_) &&
-            !sql_ascii_iequals(next.text_, "AS") && !sql_ascii_iequals(next.text_, "ON") && !sql_ascii_iequals(next.text_, "USING") &&
-            !sql_ascii_iequals(next.text_, "RENAME") && !sql_ascii_iequals(next.text_, "ADD") && !sql_ascii_iequals(next.text_, "DROP") &&
-            !sql_ascii_iequals(next.text_, "ALTER") && !sql_ascii_iequals(next.text_, "VALUES"))) {
+void skip_optional_only(std::string_view& sql, db_driver dialect, bool* saw_ambiguous) noexcept {
+    // ONLY is reserved in PostgreSQL, but can be a MariaDB table name.
+    // The following identifier may itself be a non-reserved keyword.
+    auto probe = sql;
+    if (dialect == db_driver::postgresql && next_sql_token(probe, dialect, saw_ambiguous).is_word("ONLY")) {
         sql = probe;
     }
 }
@@ -276,7 +258,7 @@ bool extract_sql_read_tags(std::string_view cursor, std::vector<std::string>& ou
         for (;;) {
             std::string_view probe = cursor;
             auto next = next_sql_token(probe, dialect, &ambiguous);
-            if (next.is_word("LATERAL")) {
+            if (dialect == db_driver::postgresql && next.is_word("LATERAL")) {
                 cursor = probe;
                 continue;
             }
