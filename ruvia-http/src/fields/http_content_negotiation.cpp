@@ -62,11 +62,24 @@ namespace {
         (parts.equals("text", "calendar") || parts.equals("text", "*") || parts.type_ == "*");
 }
 
+// RFC 2017 §3.1: URL-word separators disappear after quoted-pair decoding.
+// Keep the cursor in wire bytes so a continued range can resume in place.
+[[nodiscard]] quoted_text_step read_parameter_byte(std::string_view input, std::size_t& position, unsigned char& byte, parameter_comparison comparison) noexcept {
+    quoted_text_step step;
+    do {
+        step = read_quoted_text(input, position, byte);
+    } while (step == quoted_text_step::byte && comparison == parameter_comparison::external_url && is_http_ows_char(static_cast<char>(byte)));
+    if (step == quoted_text_step::byte && comparison == parameter_comparison::ascii_insensitive) {
+        byte = http_ascii_to_lower(byte);
+    }
+    return step;
+}
+
 // Both values have already passed parameter syntax validation. Compare their
 // decoded bytes without materializing quoted strings.
-[[nodiscard]] inline bool http_media_parameter_value_equals(std::string_view left, std::string_view right, bool ascii_case_insensitive = false) noexcept {
+[[nodiscard]] bool http_media_parameter_value_equals(std::string_view left, std::string_view right, parameter_comparison comparison) noexcept {
     if (left.front() != '"' && right.front() != '"') {
-        return ascii_case_insensitive ? http_ascii_equals_ignore_case(left, right) : left == right;
+        return comparison == parameter_comparison::ascii_insensitive ? http_ascii_equals_ignore_case(left, right) : left == right;
     }
     // Tokens contain neither DQUOTE nor backslash. The same reader can
     // consume both forms, stopping at the closing quote or the token end.
@@ -74,23 +87,16 @@ namespace {
     std::size_t rhs = right.starts_with('"') ? 1 : 0;
     unsigned char lhs_char = 0;
     unsigned char rhs_char = 0;
-    while (read_quoted_text(left, lhs, lhs_char) == quoted_text_step::byte) {
-        if (read_quoted_text(right, rhs, rhs_char) != quoted_text_step::byte) {
-            return false;
-        }
-        if (ascii_case_insensitive) {
-            lhs_char = http_ascii_to_lower(lhs_char);
-            rhs_char = http_ascii_to_lower(rhs_char);
-        }
-        if (lhs_char != rhs_char) {
+    while (read_parameter_byte(left, lhs, lhs_char, comparison) == quoted_text_step::byte) {
+        if (read_parameter_byte(right, rhs, rhs_char, comparison) != quoted_text_step::byte || lhs_char != rhs_char) {
             return false;
         }
     }
-    return read_quoted_text(right, rhs, rhs_char) != quoted_text_step::byte;
+    return read_parameter_byte(right, rhs, rhs_char, comparison) != quoted_text_step::byte;
 }
 
 [[nodiscard]] bool parameter_is(std::string_view actual, std::string_view expected) noexcept {
-    return !actual.empty() && http_media_parameter_value_equals(actual, expected, true);
+    return !actual.empty() && http_media_parameter_value_equals(actual, expected, parameter_comparison::ascii_insensitive);
 }
 
 enum class parameter_role : std::uint8_t { media_type,
@@ -334,6 +340,13 @@ struct http_media_type_parameters final {
         return consume_http_parameters(suffix, read_parameter, field_role);
     }
 
+    [[nodiscard]] parameter_comparison comparison_for(std::string_view name, const http_media_type_parts& parts) const noexcept {
+        if (http_ascii_equals_ignore_case(name, "url") && parts.equals("message", "external-body") && parameter_is(value_for("access-type"), "url")) {
+            return parameter_comparison::external_url;
+        }
+        return parts.folds_parameter(name) ? parameter_comparison::ascii_insensitive : parameter_comparison::literal;
+    }
+
     [[nodiscard]] bool contains(std::string_view name, std::string_view value, const http_media_type_parts& parts, std::uint64_t slots) const noexcept {
         const auto take_value = [&]() noexcept {
             const auto index = first_ + static_cast<std::size_t>(std::countr_zero(slots));
@@ -383,8 +396,8 @@ struct http_media_type_parameters final {
         // Parameter value semantics depend on the offered media type. See RFC
         // 2978 section 2.3, RFC 5023 section 12.1, RFC 2387 section 3.1,
         // RFC 5545 section 8.1 and RFC 6047 section 2.4.
-        const bool ascii_case_insensitive = parts.folds_parameter(name);
-        if (http_media_parameter_value_equals(parameter_value, value, ascii_case_insensitive)) {
+        const auto comparison = comparison_for(name, parts);
+        if (http_media_parameter_value_equals(parameter_value, value, comparison)) {
             return true;
         }
         if (charset) {
@@ -392,7 +405,7 @@ struct http_media_type_parameters final {
             return mib != 0 && mib == http_media_charset_mib(parameter_value);
         }
         while (slots != 0) {
-            if (http_media_parameter_value_equals(take_value(), value, ascii_case_insensitive)) {
+            if (http_media_parameter_value_equals(take_value(), value, comparison)) {
                 return true;
             }
         }
@@ -912,6 +925,7 @@ bool media_offer::match_fragment(std::string_view& input) noexcept {
         const auto& parameter = parameters_.storage_->values_[parameters_.first_ + slot];
         const std::string_view pair(parameter.data_, parameter.size_);
         const auto offered = pair.substr(pair.find('=') + 1);
+        const auto comparison = state.comparison_;
         if (!offered.starts_with('"')) {
             continue;
         }
@@ -931,23 +945,22 @@ bool media_offer::match_fragment(std::string_view& input) noexcept {
             continue;
         }
         const auto matches = [&](unsigned char byte) noexcept {
-            return read_quoted_text(offered, offset, expected) == quoted_text_step::byte &&
-                (state.fold_case_ ? http_ascii_to_lower(byte) == http_ascii_to_lower(expected) : byte == expected);
+            return read_parameter_byte(offered, offset, expected, comparison) == quoted_text_step::byte && byte == expected;
         };
         std::size_t pos = 0;
         std::size_t count = 0;
         unsigned char byte = 0;
-        auto step = read_quoted_text(input, pos, byte);
+        auto step = read_parameter_byte(input, pos, byte, comparison);
         while (step == quoted_text_step::byte && matches(byte)) {
             ++count;
-            step = read_quoted_text(input, pos, byte);
+            step = read_parameter_byte(input, pos, byte, comparison);
         }
         if (step == quoted_text_step::closed) {
-            if (read_quoted_text(offered, offset, expected) != quoted_text_step::closed) {
+            if (read_parameter_byte(offered, offset, expected, comparison) != quoted_text_step::closed) {
                 continue;
             }
             closed = true;
-        } else if (step != quoted_text_step::incomplete || !matches(',') || !matches(' ')) {
+        } else if (step != quoted_text_step::incomplete || !matches(',') || (comparison != parameter_comparison::external_url && !matches(' '))) {
             continue;
         }
         kept |= std::uint64_t{1} << slot;
@@ -995,7 +1008,7 @@ bool media_offer::constrain(std::string_view name, std::string_view value, bool 
     }
     state.values_ = slots;
     state.position_ = std::has_single_bit(slots) ? 1 : 0;
-    state.fold_case_ = parts_.folds_parameter(name);
+    state.comparison_ = parameters_.comparison_for(name, parts_);
     return match_fragment(value) && state.values_ != 0;
 }
 

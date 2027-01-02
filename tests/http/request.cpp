@@ -1331,6 +1331,15 @@ TEST(Ruvia, external_body_url_requires_a_retrieval_scheme_and_encoded_octets) {
     EXPECT_TRUE(is_valid_http_content_type_field_value(full + "x\""));
 }
 
+TEST(Ruvia, external_body_accept_compares_url_words_after_decoding) {
+    constexpr std::string_view offer = R"(message/external-body;url="https://example.org/A,%2 0B";access-type="U\RL")";
+    EXPECT_EQ(media_quality({"*/*, message/*;url=\"https://exa\tmple.org/A,%20B\";q=0"}, offer), 0);
+    EXPECT_EQ(media_quality({R"(message/external-body;url="https://example.org/A)", R"(%20\ B";q=0.4)"}, offer), 400);
+    EXPECT_EQ(media_quality({R"(message/*;url="https://example.org/a,%20B")"}, offer), 0);
+    EXPECT_EQ(media_quality({R"(message/*;url="https://example.org/A, B")"}, offer), 0);
+    EXPECT_EQ(media_quality({R"(message/*;url="ab")"}, R"(message/external-body;access-type=x-custom;url="a b")"), 0);
+}
+
 TEST(Ruvia, external_body_requires_the_locator_for_its_access_type) {
     for (const auto value : {"message/external-body;access-type=ftp;name=x", "message/external-body;access-type=anon-ftp;site=example.org", R"(message/external-body;access-type="T\FTP";site="";name=x)", "message/external-body;access-type=local-file", "message/external-body;access-type=mail-server;subject=x", "message/external-body;access-type=url"}) {
         EXPECT_FALSE(is_valid_http_request_application_field("Content-Type", value)) << value;

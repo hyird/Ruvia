@@ -46,6 +46,10 @@ enum class http_accept_token_match_mode : std::uint8_t {
 
 namespace detail {
 
+enum class parameter_comparison : std::uint8_t { literal,
+    ascii_insensitive,
+    external_url };
+
 // A continued range is relative to the same offer on each call. Keep
 // parameter slots and a cursor, never views into a previous field or offer.
 struct http_partial_media_match final {
@@ -56,7 +60,7 @@ struct http_partial_media_match final {
     int quality_{-1};
     std::uint8_t count_{0};
     std::uint8_t defaults_{0};
-    bool fold_case_{false};
+    parameter_comparison comparison_{parameter_comparison::literal};
 };
 
 }  // namespace detail
