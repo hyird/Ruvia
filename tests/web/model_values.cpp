@@ -758,6 +758,20 @@ TEST(Ruvia, model_ownership_take_and_container_replacement_safety) {
     check_owned(ch1.get<resource_json_node>(), orig_c);
 }
 
+TEST(Ruvia, model_nullable_array_resize_preserves_unused_aliased_fill) {
+    ruvia::model_array<std::optional<ruvia::model_array<int>>> rows;
+    rows.emplace_back().emplace().push_back(7);
+    rows.emplace_back();
+    rows.resize(2, std::move(*rows.front()));
+    EXPECT_EQ(ruvia::to_json(rows), "[[7],null]");
+    rows.resize(1, std::move(*rows.front()));
+    EXPECT_EQ(ruvia::to_json(rows), "[[7]]");
+    ruvia::model_array<int> fill;
+    fill.push_back(9);
+    rows.resize(3, std::move(fill));
+    EXPECT_EQ(ruvia::to_json(rows), "[[7],[9],[9]]");
+}
+
 TEST(Ruvia, model_recursive_moves_promote_children_and_reject_owned_ancestors) {
     const std::string text(160, 'e'), second(160, 'b');
     resource_node root;

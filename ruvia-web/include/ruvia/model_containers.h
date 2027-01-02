@@ -292,32 +292,26 @@ public:
     template <typename source_type>
         requires detail::wraps_model_move<t_type, source_type>
     void resize(size_type count, source_type&& value) & {
-        resize(count, detail::prepare_model_element<t_type>(*this, std::move(value)));
+        // Check ownership now, but do not consume a retained element when
+        // shrinking or keeping the current size.
+        auto prepared = detail::prepare_model_element<t_type>(*this, std::move(value));
+        if (count <= this->size()) {
+            items_.resize(count);
+            return;
+        }
+        grow_to(count, std::move(prepared));
     }
 
     void resize(size_type count, const t_type& value) &
         requires(!detail::is_model_output_view<t_type>)
     {
-        const auto old_size = this->size();
-        if (count <= old_size) {
+        if (count <= this->size()) {
             while (this->size() > count) {
                 items_.pop_back();
             }
             return;
         }
-        t_type stable = detail::clone_model_value(value);
-        reserve(count);
-        try {
-            while (this->size() < count - 1) {
-                items_.emplace_back(detail::clone_model_value(std::as_const(stable)));
-            }
-            items_.emplace_back(std::move(stable));
-        } catch (...) {
-            while (this->size() > old_size) {
-                items_.pop_back();
-            }
-            throw;
-        }
+        grow_to(count, detail::clone_model_value(value));
     }
 
     [[nodiscard]] t_type* data() & noexcept RUVIA_LIFETIMEBOUND {
@@ -360,6 +354,22 @@ private:
         requires(!detail::nothrow_model_move_leaf<t_type>)
     {
         return detail::model_move_guard::owns(items_, address);
+    }
+
+    void grow_to(size_type count, t_type stable) {
+        const auto old_size = this->size();
+        reserve(count);
+        try {
+            while (this->size() < count - 1) {
+                items_.emplace_back(detail::clone_model_value(std::as_const(stable)));
+            }
+            items_.emplace_back(std::move(stable));
+        } catch (...) {
+            while (this->size() > old_size) {
+                items_.pop_back();
+            }
+            throw;
+        }
     }
 
     void emplace_parsed(t_type&& value) {
