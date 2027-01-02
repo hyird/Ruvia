@@ -1,5 +1,6 @@
 #include "realtime/websocket_runtime.h"
 
+#include <chrono>
 #include <exception>
 #include <optional>
 #include <stdexcept>
@@ -17,6 +18,7 @@
 
 #include "http_client_result.h"
 #include "ruvia/asio_bridge.h"
+#include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/websocket.h"
@@ -112,6 +114,31 @@ TEST(Ruvia, websocket_session_runs_over_caller_owned_tcp_sockets) {
     };
     ruvia::test::run_worker_tasks(att, serve(srv_sock, srv_end, close_reason), connect(cli_sock, echoed, cli_end, close_reason));
     EXPECT_TRUE(echoed == "composed" && srv_end == ruvia::websocket_termination::peer_close && cli_end == ruvia::websocket_termination::local_close);
+}
+
+TEST(Ruvia, websocket_expired_operations_preserve_buffered_input_and_do_not_send_frames) {
+    decltype(auto) io = ruvia::test::new_test_io_context();
+    ruvia::worker_attachment att(io);
+    auto [client, peer] = make_socket_pair(io);
+    auto run = [](asio::ip::tcp::socket& socket) -> ruvia::task<void> {
+        ruvia::native_duplex_byte_transport<asio::ip::tcp::socket> transport(socket);
+        ruvia::websocket_runtime session(transport.transport(), ruvia::worker_ref::current(), {.protocol_ = {.role_ = ruvia::websocket_protocol_role::client}, .initial_bytes_ = "\x81\x02ok"});
+        auto ws = session.open();
+        const ruvia::operation_options expired{.timeout_ = ruvia::operation_timeout(ruvia::operation_timeout::clock_type::time_point{})};
+        const auto read = co_await ws.read(expired);
+        EXPECT_TRUE(!read && read.error() == std::errc::timed_out);
+        const auto write = co_await ws.text("lost", {}, expired);
+        EXPECT_TRUE(!write && write.error() == std::errc::timed_out);
+        const auto close = co_await ws.close({}, expired);
+        EXPECT_TRUE(!close && close.error() == std::errc::timed_out);
+        EXPECT_TRUE(ws.connected());
+        EXPECT_EQ(ws.bytes_sent(), 0U);
+        const auto next = co_await ws.read({.timeout_ = std::chrono::seconds(1)});
+        EXPECT_TRUE(next && *next && (*next)->text() == "ok");
+        co_await session.join();
+    };
+    ruvia::test::run_worker_tasks(att, run(client));
+    EXPECT_EQ(peer.available(), 0U);
 }
 
 TEST(Ruvia, websocket_cancelled_final_fragment_cannot_absorb_the_next_message) {

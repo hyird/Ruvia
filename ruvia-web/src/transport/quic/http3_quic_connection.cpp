@@ -222,7 +222,9 @@ public:
         while (1 + quic_varint_size(data) + data > frame) {
             --data;
         }
-        return data;
+        // Even an empty queue must fit the entire datagram. Only transient
+        // occupancy can be relieved by waiting for the packet writer.
+        return (std::min)(data, max_pending_datagram_bytes_);
     }
 
     impl(const http3_quic_client_options& options) :

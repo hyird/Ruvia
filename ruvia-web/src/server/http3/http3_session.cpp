@@ -283,8 +283,7 @@ http3_quic_status http3_session::submit_datagram(http_stream_id stream_id, std::
     const auto status = connection_->submit_datagram(stream_id, payload);
     if (status == http3_quic_status::would_block) {
         datagram_output_blocked_ = true;
-    }
-    if (status == http3_quic_status::accepted || status == http3_quic_status::would_block) {
+    } else if (status == http3_quic_status::accepted) {
         wake_writer();
     }
     return status;

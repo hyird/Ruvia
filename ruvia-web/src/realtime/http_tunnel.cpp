@@ -19,6 +19,7 @@
 #include "ruvia/http_connect_udp.h"
 #include "ruvia/lane_lease.h"
 #include "ruvia/operation_abort.h"
+#include "ruvia/operation_options.h"
 #include "ruvia/server_observation.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
@@ -299,6 +300,20 @@ private:
     http_capsule_stream_state* state_;
 };
 namespace {
+// A buffered read may never enter the tunnel, and an expired output has
+// not started a frame. Reject both before claiming the lane or abort guard.
+[[nodiscard]] std::error_code capsule_admission_error(const operation_options& operation) noexcept {
+    if (operation.stop_token_.stop_requested()) {
+        return std::make_error_code(std::errc::operation_canceled);
+    }
+    if (operation.timeout_) {
+        if (const auto deadline = operation.timeout_->deadline(); deadline && *deadline <= operation_timeout::clock_type::now()) {
+            return std::make_error_code(std::errc::timed_out);
+        }
+    }
+    return {};
+}
+
 struct capsule_write_input final {
     capsule_state_pin pin_;
     std::string bytes_;
@@ -480,8 +495,8 @@ task<tl::expected<std::optional<http_capsule>, std::error_code>> http_capsule_st
 }
 task<tl::expected<std::optional<http_capsule>, std::error_code>> http_capsule_stream::read_owned(detail::capsule_state_pin pin, operation_options operation) {
     auto& state_value = pin.state();
-    if (operation.stop_token_.stop_requested()) {
-        co_return tl::unexpected(std::make_error_code(std::errc::operation_canceled));
+    if (const auto error = detail::capsule_admission_error(operation)) {
+        co_return tl::unexpected(error);
     }
     const ruvia::operation_steps steps(std::move(operation));
     detail::running_capsule_operation running(state_value, false);
@@ -532,8 +547,8 @@ namespace {
 
 [[nodiscard]] task<tl::expected<void, std::error_code>> write_capsule_frame(detail::capsule_write_input input) {
     auto& state_value = input.pin_.state();
-    if (input.operation_.stop_token_.stop_requested()) {
-        co_return tl::unexpected(std::make_error_code(std::errc::operation_canceled));
+    if (const auto error = detail::capsule_admission_error(input.operation_)) {
+        co_return tl::unexpected(error);
     }
     const ruvia::operation_steps steps(std::move(input.operation_));
     // A cold write may start after finish(). Reject it before arming the
@@ -580,8 +595,8 @@ namespace {
 
 [[nodiscard]] task<tl::expected<void, std::error_code>> finish_capsule_stream(detail::capsule_state_pin pin, operation_options finish_operation) {
     auto& state_value = pin.state();
-    if (finish_operation.stop_token_.stop_requested()) {
-        co_return tl::unexpected(std::make_error_code(std::errc::operation_canceled));
+    if (const auto error = detail::capsule_admission_error(finish_operation)) {
+        co_return tl::unexpected(error);
     }
     detail::running_capsule_operation running(state_value, true);
     if (!state_value.lane_.send_ended()) {
@@ -636,8 +651,8 @@ task<tl::expected<std::optional<http_datagram>, std::error_code>> http_datagram_
 }
 task<tl::expected<std::optional<http_datagram>, std::error_code>> http_datagram_stream::read_owned(detail::capsule_state_pin pin, http_datagram_mode mode, operation_options operation) {
     auto& state_value = pin.state();
-    if (operation.stop_token_.stop_requested()) {
-        co_return tl::unexpected(std::make_error_code(std::errc::operation_canceled));
+    if (const auto error = detail::capsule_admission_error(operation)) {
+        co_return tl::unexpected(error);
     }
     const ruvia::operation_steps steps(std::move(operation));
     detail::running_capsule_operation running(state_value, false);

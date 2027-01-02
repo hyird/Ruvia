@@ -38,7 +38,7 @@ namespace {
     return {.status_ = client_transport_status::io_failed, .error_ = std::make_error_code(std::errc::protocol_error)};
 }
 
-constexpr std::chrono::milliseconds http2_client_goaway_flush_time{1000};
+constexpr std::chrono::milliseconds http2_client_close_flush_time{1000};
 
 }  // namespace
 
@@ -205,11 +205,11 @@ bool http2_client_session::begin_close(const client_transport_result& transport)
     const auto generation = generation_;
     close_result_ = transport;
     try {
-        (void)connection_->begin_drain();
-        if (!close_timer_.schedule(worker_, deadline_after(http2_client_goaway_flush_time), [this, generation](worker_timer_status outcome) noexcept {
-            if (outcome == worker_timer_status::expired) {
-                fail(generation, close_result_, {});
-            }
+        if (transport.status_ != client_transport_status::eof) {
+            (void)connection_->begin_drain();
+        }
+        if (!close_timer_.schedule(worker_, deadline_after(http2_client_close_flush_time), [this, generation](worker_timer_status) noexcept {
+            fail(generation, close_result_, {});
         })) {
             fail(generation, transport, {});
             return false;
@@ -447,15 +447,14 @@ task<void> http2_client_session::run_reader(std::uint64_t generation) {
         while (generation_ == generation && !failed_) {
             const auto read = co_await transport_.read_some(input, unbounded);
             if (!read.ok()) {
-                if (read.status_ == client_transport_status::eof) {
-                    while (generation_ == generation && writing_ && !failed_) {
-                        co_await state_signal_.wait();
-                    }
-                    if (generation_ != generation || failed_) {
-                        co_return;
-                    }
+                if (read.status_ == client_transport_status::eof && writing_ && !ended(generation)) {
+                    // A tunnel FIN may still be completing locally. Let the
+                    // writer settle it, but stop admission now: there can be
+                    // no more responses, even with an unbounded write timeout.
+                    (void)begin_close(read);
+                } else {
+                    fail(generation, read, {});
                 }
-                fail(generation, read, {});
                 co_return;
             }
             if (generation_ != generation || failed_) {

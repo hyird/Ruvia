@@ -26,7 +26,6 @@
 #include "ruvia/task_group.h"
 #include "ruvia/websocket.h"
 #include "ruvia/websocket_protocol.h"
-#include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_ref.h"
 #include "ruvia/worker_signal.h"
 #include "ruvia/worker_timer.h"

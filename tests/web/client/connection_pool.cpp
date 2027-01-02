@@ -30,6 +30,7 @@
 #include "ruvia/http_header.h"
 #include "ruvia/http_request.h"
 #include "ruvia/json_value.h"
+#include "ruvia/operation_options.h"
 #include "ruvia/stop_token.h"
 #include "ruvia/task.h"
 #include "ruvia/task_group.h"
@@ -491,7 +492,10 @@ TEST(Ruvia, http_capsule_client_retains_payloads_across_reads_and_rejects_trunca
         const auto append_capsule = [&](std::uint64_t type, std::string_view payload) {
             std::array<std::byte, 16> header;
             const auto encoded = ruvia::encode_http_capsule_header(header, type, payload.size());
-            wire.append(ruvia::as_chars(std::span<const std::byte>(header)).data(), encoded.value());
+            if (!encoded) {
+                throw std::runtime_error("invalid test capsule header");
+            }
+            wire.append(ruvia::as_chars(std::span<const std::byte>(header)).data(), *encoded);
             wire.append(payload);
         };
         append_capsule(17, first_payload);
@@ -517,9 +521,14 @@ TEST(Ruvia, http_capsule_client_retains_payloads_across_reads_and_rejects_trunca
                     EXPECT_TRUE(!second_res && second_res.error() == std::errc::protocol_error);
                 } else {
                     EXPECT_TRUE(second_res && *second_res && (*second_res)->type() == 18 && (*second_res)->text() == second_payload);
+                    const ruvia::operation_options expired{.timeout_ = ruvia::operation_timeout(std::chrono::steady_clock::time_point{})};
+                    const auto missed = co_await stream.read(expired);
+                    EXPECT_TRUE(!missed && missed.error() == std::errc::timed_out);
                     const auto empty = unwrap_client(co_await stream.read());
                     EXPECT_TRUE(empty && empty->type() == 19 && empty->text().empty());
                     EXPECT_FALSE(unwrap_client(co_await stream.read()).has_value());
+                    const auto late = co_await stream.finish(expired);
+                    EXPECT_TRUE(!late && late.error() == std::errc::timed_out);
                     check_client(co_await stream.finish());
                 }
             }

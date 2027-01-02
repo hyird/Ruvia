@@ -725,9 +725,10 @@ TEST(Ruvia, http3_quic_engine_handshake_datagrams_credit_and_stateless_reset) {
         const auto s0 = *client.open_request_stream();
         ASSERT_EQ(client.submit_request_head(s0, udp), ruvia::http_submit_status::accepted);
         pair.exchange();
-        const auto max_sz = client.max_datagram_payload_size(s0);
-        ASSERT_GT(max_sz, 0U);
-        std::string pkt(max_sz + 1, 'x');
+        // The first Quarter Stream ID costs one byte. A larger packet
+        // cannot become writable even when nothing else is queued.
+        ASSERT_EQ(client.max_datagram_payload_size(s0), pending_bytes - 1);
+        std::string pkt(pending_bytes, 'x');
         EXPECT_EQ(client.submit_datagram(s0, ruvia::as_bytes(pkt)), status::invalid_state);
         for (unsigned i = 0; i < 64; ++i) {
             pkt.assign(i == 0 ? 0U : 1U, static_cast<char>(i));
