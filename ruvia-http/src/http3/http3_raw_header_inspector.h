@@ -171,6 +171,7 @@ public:
     http3_raw_header_inspector& operator=(http3_raw_header_inspector&&) = delete;
 
     struct stream_input final {
+        bool saw_headers_{false};
         std::optional<std::byte> resume_;
         std::size_t deferred_bytes_{0};
         std::size_t trailing_bytes_{0};
@@ -194,7 +195,7 @@ public:
     }
 
     // Returns 0 or a negative nghttp3 error code from frame or QPACK inspection.
-    [[nodiscard]] int inspect_stream(std::int64_t stream_id, std::span<const std::byte> bytes, const binary_stream_state* message, stream_input& input);
+    [[nodiscard]] int inspect_stream(std::int64_t stream_id, std::span<const std::byte> bytes, const binary_stream_state* message, bool awaiting_response, stream_input& input);
     [[nodiscard]] bool incomplete_stream_type(std::int64_t stream_id) const noexcept;
     [[nodiscard]] bool fin_before_final_headers(std::int64_t stream_id) const noexcept;
     [[nodiscard]] int inspect_fin(std::int64_t stream_id) const noexcept;

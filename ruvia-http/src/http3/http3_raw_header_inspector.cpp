@@ -648,7 +648,7 @@ int http3_raw_header_inspector::inspect_fin(std::int64_t stream_id) const noexce
     return 0;
 }
 
-int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span<const std::byte> bytes, const binary_stream_state* message, stream_input& input) {
+int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span<const std::byte> bytes, const binary_stream_state* message, bool awaiting_response, stream_input& input) {
     if (bytes.empty()) {
         return protocol_error_;
     }
@@ -662,7 +662,9 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
     }
     const bool read_aborted = message && message->read_aborted();
     auto* stream = bidi_streams_.find(stream_id);
-    if (observers_.frame_observer_ == nullptr && (read_aborted || (stream != nullptr && stream->read_aborted_))) {
+    // A response can cross STOP_SENDING (RFC 9000 §3.5). Keep scanning
+    // frame boundaries until we see its type, without resuming QPACK.
+    if (!awaiting_response && observers_.frame_observer_ == nullptr && (read_aborted || (stream != nullptr && stream->read_aborted_))) {
         if (stream != nullptr) {
             stream->read_aborted_ = true;
             clear_blocked(*stream);
@@ -685,10 +687,11 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
     const bool accepts_promise = !stream->read_aborted_ && role_ == http_connection_role::client;
     const auto frame_callback = [this, stream, &input](std::uint64_t type, std::uint64_t length) noexcept {
         observe_frame(stream->id_, type, length);
+        const bool headers = type == static_cast<std::uint64_t>(http3_frame_type::headers);
+        input.saw_headers_ |= headers;
         if (stream->read_aborted_) {
             return;
         }
-        const bool headers = type == static_cast<std::uint64_t>(http3_frame_type::headers);
         const bool data = type == static_cast<std::uint64_t>(http3_frame_type::data);
         // RFC 9114 §4.1: DATA needs a final head. Only a pending QPACK
         // section can still supply one before this DATA frame.
@@ -733,6 +736,7 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
         }
         return protocol_error_ == 0;
     });
+    input.saw_headers_ |= stream->frame_scanner_.receiving_headers();
     if (input.deferred_bytes_ != 0 && !stream->frame_scanner_.deferred_push_length_) {
         stream->frame_scanner_.deferred_push_length_ = bytes[bytes.size() - input.deferred_bytes_];
     }
@@ -742,7 +746,7 @@ int http3_raw_header_inspector::inspect_stream(std::int64_t stream_id, std::span
 bool http3_raw_header_inspector::receiving_headers(std::int64_t stream_id) const noexcept {
     const auto* stream = bidi_streams_.find(stream_id);
     // QPACK can be blocked even after the whole frame arrived.
-    return stream && (stream->blocked_ || stream->frame_scanner_.receiving_headers());
+    return stream && !stream->read_aborted_ && (stream->blocked_ || stream->frame_scanner_.receiving_headers());
 }
 
 bool http3_raw_header_inspector::qpack_blocked(std::int64_t stream_id) const noexcept {

@@ -193,7 +193,6 @@ int http3_connection::impl::begin_section(std::int64_t stream_id, stream_state* 
             if (role_ == http_connection_role::server) {
                 decoder.emplace<detail::binary_request_head_decoder>(static_cast<http_stream_id>(stream_id), http_protocol_version::http3, static_cast<bool>(stream->early_data_));
             } else {
-                note_response(*stream);
                 decoder.emplace<detail::binary_response_head_decoder>(http_protocol_version::http3, stream->message_.request_method());
             }
         }

@@ -503,16 +503,30 @@ void http2_engine::on_goaway_frame(const nghttp2_frame& frame) {
 
 void http2_engine::on_alternative_service_frame(std::uint32_t stream_id, byte_view payload) {
     auto* stream = stream_id == 0 ? nullptr : streams_.find(stream_id);
-    if (stream_id != 0 && (stream == nullptr || stream->closed() || stream->push_reservation() != http2_push_reservation::none)) {
+    const bool request = (stream_id & 1U) != 0;
+    const bool discarded = stream_id != 0 && (stream == nullptr || stream->closed() || stream->push_reservation() != http2_push_reservation::none);
+    if (discarded && (!request || stream_id <= highest_processed_request_id_ || stream_id >= nghttp2_session_get_next_stream_id(session_.get()))) {
         return;
     }
     auto advertisement = decode_http2_alternative_service(stream_id, payload);
     if (!advertisement) {
         return;  // Ignore invalid origin associations first (RFC 7838 §4).
     }
+    // A stream-scoped ALTSVC is equivalent to a response field (RFC 7838
+    // §4). Like HEADERS crossing a reset, it still constrains GOAWAY even
+    // when there is no longer a recipient for the advertisement.
+    if (request) {
+        highest_processed_request_id_ = (std::max)(highest_processed_request_id_, stream_id);
+    }
+    if (discarded) {
+        return;
+    }
     if (stream != nullptr && stream->peer_half_closed()) {
         reset_stream_for_peer_error(stream_id, http2_error_code::stream_closed);
         return;
+    }
+    if (stream != nullptr && request) {
+        stream->mark_request_processed();
     }
     if (stream != nullptr && stream->message_.is_connect()) {
         if (stream->message_.tunnel_established()) {
@@ -520,12 +534,6 @@ void http2_engine::on_alternative_service_frame(std::uint32_t stream_id, byte_vi
             reset_stream_for_peer_error(stream_id, http2_error_code::protocol_error);
         }
         return;
-    }
-    // RFC 7838 §4: a stream-scoped ALTSVC is equivalent to an Alt-Svc
-    // response field. A connection advertisement says nothing about a request.
-    if (stream != nullptr && (stream_id & 1U) != 0) {
-        stream->mark_request_processed();
-        highest_processed_request_id_ = (std::max)(highest_processed_request_id_, stream_id);
     }
     events_.push(http2_event(std::move(*advertisement)));
 }

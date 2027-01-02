@@ -1781,6 +1781,28 @@ TEST(Ruvia, http3_split_response_frame_type_prevents_retry_after_rejection_and_r
     EXPECT_TRUE(response.goaways_.empty() && response.unprocessed_.empty());
 }
 
+TEST(Ruvia, http3_goaway_cannot_exclude_headers_crossing_stop_sending) {
+    constexpr auto accepted = ruvia::http3_transport_status::accepted;
+    for (const bool split : {false, true}) {
+        http3_peers peers;
+        ASSERT_TRUE(peers.exchange_settings());
+        http3_event_log server, client;
+        ASSERT_TRUE(peers.send_request(0, get_request_head, true, server));
+        ASSERT_TRUE(peers.send_request(4, get_request_head, true, server));
+        if (split) {
+            ASSERT_EQ(receive_http3_wire_response(peers, 4, "\x40", false, client).status_, accepted);
+        }
+        ASSERT_EQ(peers.client_.shutdown_stream_read(4), accepted);
+        const auto wire = split ? std::string("\x01") : wire_headers({{":status", "200"}});
+        ASSERT_EQ(receive_http3_wire_response(peers, 4, wire, false, client).status_, accepted);
+        EXPECT_TRUE(client.headers_.empty());
+        EXPECT_FALSE(peers.client_.header_block_in_progress());
+        const auto result = receive_http3_wire(peers.client_, 3, wire_goaway(0), false, peers.timestamp_, client);
+        EXPECT_EQ(result.error_code_, ruvia::http3_error_code::id_error);
+        EXPECT_TRUE(client.goaways_.empty() && client.unprocessed_.empty());
+    }
+}
+
 TEST(Ruvia, http3_goaway_cannot_exclude_an_interim_response) {
     http3_peers peers;
     http3_event_log server, client;

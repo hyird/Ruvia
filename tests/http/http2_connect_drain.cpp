@@ -510,6 +510,33 @@ TEST(Ruvia, http2_goaway_cannot_exclude_a_response_crossing_a_client_reset) {
     }
 }
 
+TEST(Ruvia, http2_goaway_checks_stream_alt_svc_crossing_a_client_reset) {
+    for (const auto id : {3U, 5U}) {
+        auto client = client_without_preface();
+        ASSERT_EQ(feed_wire(client, settings_frame()), ruvia::http2_feed_status::accepted);
+        const ruvia::http_request_head_view request{.method_ = "POST", .authority_ = "example.test"};
+        const auto first = client.submit_request_head(request);
+        const auto second = client.submit_request_head(request);
+        ASSERT_TRUE(first && second);
+        ASSERT_EQ(*second, 3U);
+        ASSERT_EQ(client.submit_reset(*second, ruvia::http2_error_code::cancel), ruvia::http_submit_status::accepted);
+        (void)take_frames(client);
+
+        const auto advertisement = make_frame(ruvia::http2_frame_type::alternative_service, 0, id, std::string_view("\0\0clear", 7));
+        const auto result = feed_and_log(client, advertisement + goaway_frame_wire(0));
+        EXPECT_TRUE(result.log_.altsvc_.empty());
+        if (id == *second) {
+            EXPECT_EQ(result.status_, ruvia::http2_feed_status::protocol_failure);
+            EXPECT_EQ(client.connection_error(), ruvia::http2_error_code::protocol_error);
+            EXPECT_TRUE(result.log_.unprocessed_.empty());
+        } else {
+            // An idle ID has no request to which the advertisement can apply.
+            EXPECT_EQ(result.status_, ruvia::http2_feed_status::accepted);
+            EXPECT_EQ(result.log_.unprocessed_, (std::vector<ruvia::http_stream_id>{*first}));
+        }
+    }
+}
+
 TEST(Ruvia, http2_client_descending_goaway_retries_only_unprocessed_requests) {
     using error_code = ruvia::http2_error_code;
     using submission = tl::expected<ruvia::http_stream_id, ruvia::http_submit_status>;
