@@ -493,6 +493,8 @@ TEST(Ruvia, multipart_message_parts_require_their_mime_parameters) {
              "message/external-body; size*=us-ascii''; access-type=x-custom",
              "message/external-body; access-type=url; url*0=relative; url*1=path",
              "message/external-body; access-type=url; url*=us-ascii''https%3A%2F%2Fexample.org%2F%00",
+             "message/external-body; server*1=example.org; server*0=list; access-type=mail-server",
+             "message/external-body; server*=us-ascii''list%00%40example.org; access-type=mail-server",
              "message/external-body; server*1=x; access-type=mail-server", "message/external-body; access-type=local-file; name*=utf-8''"
          }) {
         SCOPED_TRACE(type);
@@ -505,6 +507,7 @@ TEST(Ruvia, multipart_message_parts_require_their_mime_parameters) {
         "--b\r\nContent-Disposition: form-data; name=split\r\nContent-Type: message/partial; id*=utf-8''ab%40c; number*1*=2; total*=us-ascii''%31%32; number*0=1\r\n\r\nsplit\r\n"
         "--b\r\nContent-Disposition: form-data; name=external\r\nContent-Type: message/external-body; Access-Type=local-file; name=x; size*1*=%32; size*0=1\r\n\r\nContent-ID: <x@example.test>\r\n\r\n"
         "--b\r\nContent-Disposition: form-data; name=ftp\r\nContent-Type: message/external-body; site*1=org; site*0*=us-ascii''example%2E; name*1=b; name*0=a; mode*1*=%38; mode*0=LOCAL; permission*=us-ascii''read%2Dwrite; access-type*=us-ascii''%46tp\r\n\r\nfile\r\n"
+        "--b\r\nContent-Disposition: form-data; name=mail\r\nContent-Type: message/external-body; server*1=example.org; server*0*=us-ascii''list%40; access-type=mail-server\r\n\r\nmail\r\n"
         "--b\r\nContent-Disposition: form-data; name=url\r\nContent-Type: message/external-body; access-type=url; url*1=\"s://example.org/%2 0\"; url*0=http\r\n\r\nlink\r\n"
         "--b\r\nContent-Disposition: form-data; name=opaque\r\nContent-Type: message/partial\r\nContent-Transfer-Encoding: x-pack\r\n\r\nbytes\r\n--b--\r\n";
     constexpr std::array parts{
@@ -513,6 +516,7 @@ TEST(Ruvia, multipart_message_parts_require_their_mime_parameters) {
         expected_part{"split", "split", std::nullopt, "message/partial; id*=utf-8''ab%40c; number*1*=2; total*=us-ascii''%31%32; number*0=1"},
         expected_part{"external", "Content-ID: <x@example.test>\r\n", std::nullopt, "message/external-body; Access-Type=local-file; name=x; size*1*=%32; size*0=1"},
         expected_part{"ftp", "file", std::nullopt, "message/external-body; site*1=org; site*0*=us-ascii''example%2E; name*1=b; name*0=a; mode*1*=%38; mode*0=LOCAL; permission*=us-ascii''read%2Dwrite; access-type*=us-ascii''%46tp"},
+        expected_part{"mail", "mail", std::nullopt, "message/external-body; server*1=example.org; server*0*=us-ascii''list%40; access-type=mail-server"},
         expected_part{"url", "link", std::nullopt, "message/external-body; access-type=url; url*1=\"s://example.org/%2 0\"; url*0=http"},
         expected_part{"opaque", "bytes", std::nullopt, "application/octet-stream"}
     };

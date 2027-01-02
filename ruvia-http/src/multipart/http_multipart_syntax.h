@@ -38,6 +38,7 @@ enum class message_count { positive,
 [[nodiscard]] bool equal_http_message_counts(std::string_view left, std::string_view right, message_count kind) noexcept;
 [[nodiscard]] bool valid_http_external_url(std::string_view value, http_field_list_role role) noexcept;
 [[nodiscard]] bool valid_http_external_site(std::string_view value) noexcept;
+[[nodiscard]] bool valid_http_external_server(std::string_view value) noexcept;
 enum class external_transfer { other,
     ftp,
     tftp };

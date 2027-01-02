@@ -1346,6 +1346,21 @@ TEST(Ruvia, external_body_accept_compares_url_words_after_decoding) {
     EXPECT_EQ(media_quality({R"(message/*;url="ab")"}, R"(message/external-body;access-type=x-custom;url="a b")"), 0);
 }
 
+TEST(Ruvia, mail_server_locator_is_one_addr_spec_without_a_display_name) {
+    for (const auto type : {R"(message/external-body;server="list@example.org";access-type=MAIL-SERVER)", R"(message/external-body;access-type=mail-server;server="\"a@b\"@[127.0.0.1]")"}) {
+        EXPECT_TRUE(is_valid_http_content_type_field_value(type)) << type;
+        EXPECT_TRUE(is_valid_http_response_field("Accept-Query", type)) << type;
+    }
+    for (const auto type : {"message/external-body;access-type=mail-server;server=list", R"(message/external-body;server="List <a@b>";access-type=mail-server)", R"(message/external-body;access-type=mail-server;server="a@b,c@d")"}) {
+        EXPECT_FALSE(is_valid_http_content_type_field_value(type)) << type;
+        EXPECT_FALSE(is_valid_http_request_application_field("Accept", type)) << type;
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Patch", type)) << type;
+        EXPECT_FALSE(is_valid_http_response_field("Accept-Query", type)) << type;
+    }
+    EXPECT_TRUE(is_valid_http_response_field("Accept", "message/external-body;access-type=mail-server"));
+    EXPECT_TRUE(is_valid_http_content_type_field_value("message/external-body;access-type=x-custom;server=list"));
+}
+
 TEST(Ruvia, external_body_requires_the_locator_for_its_access_type) {
     for (const auto value : {"message/external-body;access-type=ftp;name=x", "message/external-body;access-type=anon-ftp;site=example.org", R"(message/external-body;access-type="T\FTP";site="";name=x)", "message/external-body;access-type=local-file", "message/external-body;access-type=mail-server;subject=x", "message/external-body;access-type=url"}) {
         EXPECT_FALSE(is_valid_http_request_application_field("Content-Type", value)) << value;

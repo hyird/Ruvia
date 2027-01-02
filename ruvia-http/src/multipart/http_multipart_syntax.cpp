@@ -498,6 +498,13 @@ struct decimal_count final {
     return valid({decoded.data(), size});
 }
 
+// RFC 2046 §5.2.3.5: SERVER is an addr-spec, not a display mailbox.
+[[nodiscard]] bool valid_external_server(message_parameter::cursor server) noexcept {
+    return consume_addr_spec([&server]() noexcept {
+        return server.next();
+    });
+}
+
 // RFC 2046 §§5.2.3.1–5 and RFC 2017 §3. Only FTP and TFTP define MODE here.
 [[nodiscard]] std::optional<external_body_requirements> external_body_parameters(message_parameter::cursor access, message_parameter::cursor permission, message_parameter::cursor mode, message_parameter::cursor size) noexcept {
     if (!size.rest_.empty() && !decimal_count::parse(size, message_count::nonnegative)) {
@@ -612,6 +619,9 @@ struct decimal_count final {
     }
     if (keys->primary_ == "url") {
         return valid_external_url(first.begin_value(), http_field_list_role::recipient);
+    }
+    if (keys->primary_ == "server") {
+        return valid_external_server(first.begin_value());
     }
     return keys->secondary_.empty() || (second.complete() && valid_external_site(second.begin_value()));
 }
@@ -730,6 +740,10 @@ bool valid_http_external_url(std::string_view value, http_field_list_role role) 
 
 bool valid_http_external_site(std::string_view value) noexcept {
     return valid_http_parameter(value, valid_external_site);
+}
+
+bool valid_http_external_server(std::string_view value) noexcept {
+    return valid_http_parameter(value, valid_external_server);
 }
 
 external_transfer http_external_transfer(std::string_view access) noexcept {

@@ -25,6 +25,83 @@ namespace ruvia::detail {
     return status == http_status::no_content || status == http_status::reset_content || status == http_status::partial_content;
 }
 
+// RFC 5322 §§3.2, 3.4.1. Read unfolded bytes through the terminator
+// (-1 for EOF). MIME continuations need not be contiguous.
+inline constexpr std::string_view mailbox_specials = " \t()<>[]:;@\\,.\"";
+
+template <typename reader_type>
+[[nodiscard]] bool consume_addr_spec(reader_type next, int terminator = -1) noexcept {
+    int ch = next();
+    const auto printable = [&] {
+        return ch == '\t' || (ch >= 32 && ch <= 126);
+    };
+    const auto spacing = [&] {
+        std::size_t depth = 0;
+        while (depth || ch == '(' || ch == ' ' || ch == '\t') {
+            if (ch == '(') {
+                ++depth;
+            } else if (ch == ')') {
+                --depth;
+            } else if (ch == '\\') {
+                ch = next();
+            }
+            if (!printable()) {
+                return false;
+            }
+            ch = next();
+        }
+        return true;
+    };
+    const auto dot_atom = [&] {
+        bool atom = false;
+        while (printable()) {
+            if (ch == '.' && atom) {
+                atom = false;
+            } else if (mailbox_specials.find(static_cast<char>(ch)) == std::string_view::npos) {
+                atom = true;
+            } else {
+                break;
+            }
+            ch = next();
+        }
+        return atom;
+    };
+    if (!spacing()) {
+        return false;
+    }
+    if (ch == '"') {
+        while ((ch = next()) != '"') {
+            if (ch == '\\') {
+                ch = next();
+            }
+            if (!printable()) {
+                return false;
+            }
+        }
+        ch = next();
+    } else if (!dot_atom()) {
+        return false;
+    }
+    if (!spacing() || ch != '@') {
+        return false;
+    }
+    ch = next();
+    if (!spacing()) {
+        return false;
+    }
+    if (ch == '[') {
+        while ((ch = next()) != ']') {
+            if (!printable() || ch == '[' || ch == '\\') {
+                return false;
+            }
+        }
+        ch = next();
+    } else if (!dot_atom()) {
+        return false;
+    }
+    return spacing() && ch == terminator;
+}
+
 [[nodiscard]] bool valid_language_tag(std::string_view tag) noexcept;
 [[nodiscard]] bool valid_extended_parameter(std::string_view value) noexcept;
 [[nodiscard]] bool valid_generated_link(std::string_view value) noexcept;

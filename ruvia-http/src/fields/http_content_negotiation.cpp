@@ -147,6 +147,9 @@ enum class parameter_role : std::uint8_t { media_type,
     if (keys->primary_ == "url") {
         return primary.empty() || valid_http_external_url(primary, use == http_media_type_use::content_type ? http_field_list_role::recipient : http_field_list_role::sender);
     }
+    if (keys->primary_ == "server") {
+        return primary.empty() || valid_http_external_server(primary);
+    }
     if (keys->secondary_.empty()) {
         return true;
     }

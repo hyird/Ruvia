@@ -350,46 +350,20 @@ enum class comment_syntax { generated_http,
 // RFC 5322 §3.2.3: atext is printable ASCII other than "specials".
 // A display name contains words, not dot-atoms (obs-phrase is receive-only).
 [[nodiscard]] bool consume_mailbox_atom(std::string_view& input) noexcept {
-    const auto size = (std::min)(input.size(), input.find_first_of(" \t()<>[]:;@\\,.\""));
+    const auto size = (std::min)(input.size(), input.find_first_of(mailbox_specials));
     input.remove_prefix(size);
     return size != 0;
 }
 
-[[nodiscard]] bool consume_mailbox_dot_atom(std::string_view& input) noexcept {
-    if (!consume_mailbox_atom(input)) {
-        return false;
-    }
-    while (input.starts_with('.')) {
+[[nodiscard]] bool consume_mailbox_address(std::string_view& input, int terminator) noexcept {
+    return consume_addr_spec([&input]() noexcept -> int {
+        if (input.empty()) {
+            return -1;
+        }
+        const auto byte = static_cast<unsigned char>(input.front());
         input.remove_prefix(1);
-        if (!consume_mailbox_atom(input)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-[[nodiscard]] bool consume_addr_spec(std::string_view& input) noexcept {
-    if (input.starts_with('"') ? consume_http_parameter_value(input).empty() : !consume_mailbox_dot_atom(input)) {
-        return false;
-    }
-    if (!http_consume_mime_spacing(input) || !input.starts_with('@')) {
-        return false;
-    }
-    input.remove_prefix(1);
-    if (!http_consume_mime_spacing(input)) {
-        return false;
-    }
-    if (input.starts_with('[')) {
-        // A domain-literal allows whitespace, but no nested '[' or quoted-pair.
-        const auto end = input.find_first_of("[]\\", 1);
-        if (end == std::string_view::npos || input[end] != ']') {
-            return false;
-        }
-        input.remove_prefix(end + 1);
-    } else if (!consume_mailbox_dot_atom(input)) {
-        return false;
-    }
-    return http_consume_mime_spacing(input);
+        return byte;
+    }, terminator);
 }
 
 // RFC 9110 §10.1.2 imports one RFC 5322 §3.4 mailbox, not the mail
@@ -402,7 +376,7 @@ enum class comment_syntax { generated_http,
         return false;
     }
     auto bare = value;
-    if (consume_addr_spec(bare) && bare.empty()) {
+    if (consume_mailbox_address(bare, -1)) {
         return true;
     }
     while (!value.starts_with('<')) {
@@ -414,11 +388,7 @@ enum class comment_syntax { generated_http,
         }
     }
     value.remove_prefix(1);
-    if (!http_consume_mime_spacing(value) || !consume_addr_spec(value) || !value.starts_with('>')) {
-        return false;
-    }
-    value.remove_prefix(1);
-    return http_consume_mime_spacing(value) && value.empty();
+    return consume_mailbox_address(value, '>') && http_consume_mime_spacing(value) && value.empty();
 }
 
 // Via comments can contain commas and nested comments, so splitting the
