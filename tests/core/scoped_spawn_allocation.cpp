@@ -29,6 +29,7 @@
 #include "ruvia/worker_cancellation.h"
 #include "ruvia/worker_channel.h"
 #include "ruvia/worker_ref.h"
+#include "ruvia/worker_runtime.h"
 #include "ruvia/worker_timer.h"
 
 namespace {
@@ -384,6 +385,54 @@ TEST(Ruvia, channel_receivers_keep_their_original_worker_during_allocation) {
     EXPECT_EQ(reply.first.worker().id(), owner.worker_.id());
     owner.stop_and_run();
     other.stop_and_run();
+}
+
+TEST(Ruvia, worker_group_stop_during_membership_growth_rejects_uncommitted_member) {
+    ruvia::worker_runtime member;
+    ruvia::worker_group group;
+    const auto stop = [&group] {
+        group.request_stop();
+    };
+    before_allocation = stop;
+    bool rejected = false;
+    try {
+        group.add(member);
+    } catch (const std::logic_error&) {
+        rejected = true;
+    }
+    before_allocation = nullptr;
+    EXPECT_TRUE(rejected);
+    EXPECT_TRUE(group.stop_requested());
+    EXPECT_EQ(group.join(), nullptr);
+    EXPECT_TRUE(member.worker().accepting());
+    ruvia::worker_group other;
+    other.add(member);
+    EXPECT_EQ(other.join(), nullptr);
+}
+
+TEST(Ruvia, stop_group_keeps_selected_parents_during_allocation) {
+    const auto check = []<std::size_t count>() {
+        std::array<ruvia::stop_source, count> sources;
+        std::array<ruvia::stop_token, count> parents;
+        for (std::size_t i = 0; i < count; ++i) {
+            parents[i] = sources[i].token();
+        }
+        ruvia::stop_source replacement;
+        const auto other = replacement.token();
+        const auto replace = [&parents, &other] {
+            parents.fill(other);
+        };
+        before_allocation = replace;
+        const ruvia::stop_group group(parents);
+        before_allocation = nullptr;
+        ASSERT_EQ(parents.front(), other);
+        replacement.request_stop();
+        EXPECT_FALSE(group.token().stop_requested());
+        sources.back().request_stop();
+        EXPECT_TRUE(group.token().stop_requested());
+    };
+    check.operator()<2>();
+    check.operator()<9>();
 }
 
 TEST(Ruvia, linked_options_keep_original_parents_and_deadline_during_allocation) {

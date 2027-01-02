@@ -617,14 +617,15 @@ void worker_runtime::configure(worker_runtime_hooks hooks) {
     impl->hooks_ = std::move(hooks);
 }
 
-void worker_runtime::bind_group(worker_group& group) {
+bool worker_runtime::bind_group(worker_group& group) noexcept {
     const auto impl = impl_;
     const std::lock_guard lock(impl->mutex_);
     if (impl->group_.group_ != nullptr || impl->group_.active_notifications_ != 0 || impl->failure_.error_ || impl->state_locked() != worker_runtime_state::ready) {
-        throw std::logic_error("worker group member must be cold and belong to one group");
+        return false;
     }
     impl->group_.group_ = &group;
     impl->group_.member_ = this;
+    return true;
 }
 
 void worker_runtime::unbind_group(worker_group& group) noexcept {

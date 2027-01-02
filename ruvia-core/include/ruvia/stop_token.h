@@ -357,7 +357,7 @@ public:
     stop_token token() const&& = delete;
 
 private:
-    void attach(std::span<const stop_token* const> distinct);
+    void attach(std::span<stop_token> distinct);
 
     struct parent_link final {
         ~parent_link();

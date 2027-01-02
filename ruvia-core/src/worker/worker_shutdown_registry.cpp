@@ -26,13 +26,14 @@ bool worker_shutdown_registry::register_hook(worker_dispatcher& dispatcher, cons
     // notify_stopping() first takes this mutex on the same thread, so a
     // registration that still observes accepting here is linked before the
     // stopping batch walks the list.
-    const std::lock_guard lock(hooks_mutex_);
+    std::unique_lock lock(hooks_mutex_);
     // Prepare the owning registry before claiming so that the commit cannot
     // throw. A stopped registry checks for a duplicate without taking the claim.
     const bool accepting = accepting_flag.load(std::memory_order_acquire);
     auto registry = accepting ? dispatcher.shared_from_this() : std::shared_ptr<worker_dispatcher>{};
     const bool claimed = accepting ? hook.claimed_.test_and_set(std::memory_order_acq_rel) : hook.claimed_.test(std::memory_order_acquire);
     if (claimed) {
+        lock.unlock();
         throw std::logic_error("worker shutdown registration is already linked");
     }
     if (!accepting) {

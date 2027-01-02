@@ -649,22 +649,21 @@ stop_group::stop_group(std::span<const stop_token> parents) {
         return;
     }
 
-    // Keep the common case dense. Repeated and retired parents consume no slots.
-    std::array<const stop_token*, 8> local;
+    // Own each selected state: allocation of the output or parent links can
+    // reenter the caller and replace tokens in the input span.
+    std::array<stop_token, 8> local;
     std::size_t count = 0;
     std::size_t index = 0;
     for (; index < parents.size(); ++index) {
         const auto& parent = parents[index];
-        const auto matches = [&parent](const stop_token* seen) noexcept {
-            return *seen == parent;
-        };
-        if (std::ranges::any_of(std::span(local).first(count), matches) || !parent.stoppable()) {
+        const auto seen = std::span(local).first(count);
+        if (!parent.stoppable() || std::ranges::find(seen, parent) != seen.end()) {
             continue;
         }
         if (count == local.size()) {
             break;
         }
-        local[count++] = &parent;
+        local[count++] = parent;
     }
     if (index == parents.size()) {
         attach(std::span(local).first(count));
@@ -672,47 +671,50 @@ stop_group::stop_group(std::span<const stop_token> parents) {
     }
 
     // At most half full. The table itself becomes the list of links to install.
-    const auto insert = [](std::span<const stop_token*> table, const stop_token& parent) noexcept {
+    const auto insert = [](std::span<stop_token> table, auto&& parent) noexcept {
         const auto mask = table.size() - 1;
         auto slot = hash_stop_state(parent.state_.operator->()) & mask;
-        while (table[slot] != nullptr) {
-            if (*table[slot] == parent) {
+        while (table[slot].has_state()) {
+            if (table[slot] == parent) {
                 return false;
             }
             slot = (slot + 1) & mask;
         }
-        table[slot] = &parent;
+        table[slot] = std::forward<decltype(parent)>(parent);
         return true;
     };
-    // Bound the initial scratch for large inputs with few distinct sources.
+    // Retain the distinct parent that triggered growth before allocating.
+    auto overflow = parents[index++];
     constexpr std::size_t max_initial_parents = 128;
-    std::vector<const stop_token*> table(2 * std::bit_ceil((std::min)(parents.size(), max_initial_parents)));
-    for (const auto* parent : local) {
-        (void)insert(table, *parent);
+    std::vector<stop_token> table(2 * std::bit_ceil((std::min)(parents.size(), max_initial_parents)));
+    for (auto& parent : local) {
+        (void)insert(table, std::move(parent));
     }
+    (void)insert(table, std::move(overflow));
+    ++count;
     for (; index < parents.size(); ++index) {
         const auto& parent = parents[index];
         if (!parent.stoppable() || !insert(table, parent)) {
             continue;
         }
         if (++count > table.size() / 2) {
-            std::vector<const stop_token*> larger(2 * table.size());
-            for (const auto* entry : table) {
-                if (entry) {
-                    (void)insert(larger, *entry);
+            std::vector<stop_token> larger(2 * table.size());
+            for (auto& entry : table) {
+                if (entry.has_state()) {
+                    (void)insert(larger, std::move(entry));
                 }
             }
             table.swap(larger);
         }
     }
-    std::erase(table, nullptr);
+    std::erase(table, stop_token{});
     attach(table);
 }
 
-void stop_group::attach(std::span<const stop_token* const> distinct) {
+void stop_group::attach(std::span<stop_token> distinct) {
     if (distinct.size() < 2) {
         if (!distinct.empty()) {
-            output_ = *distinct.front();
+            output_ = std::move(distinct.front());
         }
         return;
     }
@@ -722,10 +724,10 @@ void stop_group::attach(std::span<const stop_token* const> distinct) {
     output_ = source_.token();
     for (std::size_t i = 0; i < distinct.size(); ++i) {
         auto& link = i < parents_.size() ? parents_[i] : extra_parents_[i - parents_.size()];
-        const auto& state = distinct[i]->state_;
+        auto& state = distinct[i].state_;
         link.node_.set_state(output_.state_.operator->());
         if (detail::as_stop_state(state.operator->())->link(link.node_)) {
-            link.state_ = state;
+            link.state_ = std::move(state);
         } else if (state->stop_requested()) {
             // A request won the race with publication of this parent link.
             (void)source_.request_stop();

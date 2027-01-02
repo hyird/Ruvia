@@ -103,7 +103,7 @@ private:
     friend struct detail::borrowed_runtime;
     friend struct detail::worker_runtime_access;
     [[nodiscard]] std::exception_ptr recorded_failure() const noexcept;
-    void bind_group(worker_group& group);
+    [[nodiscard]] bool bind_group(worker_group& group) noexcept;
     void unbind_group(worker_group& group) noexcept;
 
     std::shared_ptr<impl_type> impl_;

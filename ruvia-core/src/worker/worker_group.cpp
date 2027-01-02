@@ -48,8 +48,9 @@ struct worker_group::impl_type final {
     };
 
     void seal() {
-        const std::lock_guard lock(mutex_);
+        std::unique_lock lock(mutex_);
         if (sealed_) {
+            lock.unlock();
             throw std::logic_error("worker group can only be started once");
         }
         sealed_ = true;
@@ -164,17 +165,34 @@ worker_group::~worker_group() {
 }
 
 void worker_group::add(worker_runtime& member) {
-    const std::lock_guard lock(impl_->mutex_);
-    if (impl_->sealed_ || impl_->stopping_) {
-        throw std::logic_error("worker group members must be added before start or stop");
+    // Growth can reenter add() or request_stop(). Allocate separate storage
+    // unlocked and recheck admission before committing either side of the link.
+    std::vector<worker_runtime*> grown;
+    std::unique_lock lock(impl_->mutex_);
+    auto& members = impl_->members_;
+    for (;;) {
+        if (impl_->sealed_ || impl_->stopping_) {
+            lock.unlock();
+            throw std::logic_error("worker group members must be added before start or stop");
+        }
+        if (members.size() < members.capacity()) {
+            break;
+        }
+        if (grown.capacity() > members.size()) {
+            grown.assign(members.begin(), members.end());
+            members.swap(grown);
+            break;
+        }
+        const auto capacity = members.size() * 2 + 1;
+        lock.unlock();
+        grown.reserve(capacity);
+        lock.lock();
     }
-    impl_->members_.push_back(&member);
-    try {
-        member.bind_group(*this);
-    } catch (...) {
-        impl_->members_.pop_back();
-        throw;
+    if (!member.bind_group(*this)) {
+        lock.unlock();
+        throw std::logic_error("worker group member must be cold and belong to one group");
     }
+    members.push_back(&member);
 }
 
 void worker_group::launch() {
@@ -207,11 +225,13 @@ bool worker_group::start() {
 
 bool worker_group::serve() {
     {
-        const std::lock_guard lock(impl_->mutex_);
+        std::unique_lock lock(impl_->mutex_);
         if (!impl_->ready_) {
+            lock.unlock();
             throw std::logic_error("worker group must be ready before it serves");
         }
         if (impl_->serve_requested_) {
+            lock.unlock();
             throw std::logic_error("worker group can only serve once");
         }
         impl_->serve_requested_ = true;
