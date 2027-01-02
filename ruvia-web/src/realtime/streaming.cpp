@@ -417,20 +417,25 @@ void multipart_reader::expire_capability() noexcept {
 
 task<std::optional<multipart_stream_part>> multipart_reader::read_task(operation_options operation) {
     auto lease = ruvia::acquire_lane(read_active_, "multipart body read is already in progress");
-    if (std::holds_alternative<finished_state_type>(state_)) {
-        co_return std::nullopt;
-    }
     if (std::holds_alternative<failed_state_type>(state_)) {
         throw std::logic_error("multipart body consumption previously failed");
     }
-    if (!std::holds_alternative<multipart_parser>(state_)) {
+    if (std::holds_alternative<expired_state_type>(state_)) {
         throw std::logic_error("multipart body lifetime has expired");
     }
 
-    if (operation.stop_token_.stop_requested()) {
-        ruvia::operation_abort_guard::throw_cause(ruvia::operation_abort_cause::cancelled, "multipart body read");
-    }
+    // A buffered part or a cached EOF needs no underlying body read. Check
+    // admission before poll() can advance the parser on an expired call.
     const ruvia::operation_steps steps(std::move(operation));
+    if (steps.interrupted_by(operation_abort_cause::cancelled)) {
+        operation_abort_guard::throw_cause(operation_abort_cause::cancelled, "multipart body read");
+    }
+    if (steps.interrupted_by(operation_abort_cause::timed_out)) {
+        operation_abort_guard::throw_cause(operation_abort_cause::timed_out, "multipart body read");
+    }
+    if (std::holds_alternative<finished_state_type>(state_)) {
+        co_return std::nullopt;
+    }
     const auto next_step = [&steps] {
         return ruvia::detail::next_step_or_timeout(steps, "multipart body read");
     };

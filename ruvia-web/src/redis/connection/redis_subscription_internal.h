@@ -69,7 +69,8 @@ private:
 
     using clock_type = std::chrono::steady_clock;
 
-    void throw_if_closed() const;
+    [[nodiscard]] bool observe_closed() noexcept;
+    void throw_if_closed();
     void fail() noexcept;
     [[nodiscard]] bool accept_reply(redis_value& current_reply, redis_value&& reply);
     // Idle probe of one read(); `ping_writes` is that read's scope and

@@ -39,6 +39,7 @@
 #include "ruvia/http_response_stream.h"
 #include "ruvia/http_server.h"
 #include "ruvia/middleware.h"
+#include "ruvia/operation_options.h"
 #include "ruvia/routes.h"
 #include "ruvia/streaming.h"
 #include "ruvia/task_group.h"
@@ -1147,6 +1148,24 @@ TEST(Ruvia, web_request_decode_gzip_stack_stop_eof_and_expired_scope) {
         }(*op, rejected);
     });
     EXPECT_TRUE(rejected);
+}
+
+TEST(Ruvia, multipart_expired_read_preserves_buffered_part_and_eof) {
+    constexpr std::string_view body = "--cut\r\nContent-Disposition: form-data; name=a\r\n\r\none\r\n--cut\r\nContent-Disposition: form-data; name=b\r\n\r\ntwo\r\n--cut--\r\n";
+    const auto response = with_context(ruvia::test_request::post("/").body(std::string(body)), [](ruvia::context& c) -> ruvia::task<void> {
+        ruvia::multipart_reader reader(c.body().stream(), {.boundary_ = make_multipart_boundary("cut")});
+        const ruvia::operation_options expired{.timeout_ = ruvia::operation_timeout(ruvia::operation_timeout::clock_type::time_point{})};
+        const auto first = co_await reader.read();
+        EXPECT_TRUE(first && first->body() == "one");
+        EXPECT_TRUE(co_await co_throws_errc(reader.read(expired), std::errc::timed_out));
+        const auto second = co_await reader.read();
+        EXPECT_TRUE(second && second->body() == "two");
+        EXPECT_FALSE(co_await reader.read());
+        EXPECT_TRUE(co_await co_throws_errc(reader.read(expired), std::errc::timed_out));
+        EXPECT_FALSE(co_await reader.read());
+        c.response().set(ruvia::response::text("done"));
+    });
+    EXPECT_EQ(response.status(), ruvia::http_status::ok);
 }
 
 TEST(Ruvia, request_body_lazy_lanes_interruptions_truncation_and_buffered_exclusion) {

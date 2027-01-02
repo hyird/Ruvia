@@ -66,8 +66,17 @@ const worker_ref& redis_subscription_connection::worker() const noexcept {
     return owner_.worker_;
 }
 
-void redis_subscription_connection::throw_if_closed() const {
-    if (!closed_) {
+bool redis_subscription_connection::observe_closed() noexcept {
+    // A foreign stop is visible before its worker callback runs. Do not
+    // submit another command or consume a buffered push during that gap.
+    if (!closed_ && options_.stop_token_.stop_requested()) {
+        cancel();
+    }
+    return closed_;
+}
+
+void redis_subscription_connection::throw_if_closed() {
+    if (!observe_closed()) {
         return;
     }
     switch (closed_reason_) {
@@ -123,12 +132,13 @@ task<void> redis_subscription_connection::send(redis_owned_command command, bool
         // within one interval or with the connection.
         while (ping_writing_) {
             co_await ping_written_.wait();
+            throw_if_closed();
         }
-        throw_if_closed();
         // A subscribed connection receives pushes at any time, so the pool's
         // idle probe cannot judge it: connect only while still closed.
         if (!connection_.connected()) {
             co_await connection_.connect(&operation_timeout_value, owner_.config_.command_timeout_);
+            throw_if_closed();
         }
         redis_pool::prepare_write_buffer(connection_.write_buffer(), command);
         // Stamped before the write: the reply may arrive before this
@@ -154,7 +164,7 @@ bool redis_subscription_connection::accept_reply(redis_value& current_reply, red
 task<std::optional<redis_pubsub_event>> redis_subscription_connection::read(redis_value& current_reply, operation_options operation) {
     redis_subscription_set::active_operation active(owner_);
     auto lease = acquire_lane(read_active_, "redis subscription read is already in progress");
-    if (closed_) {
+    if (observe_closed()) {
         co_return std::nullopt;
     }
     if (!subscription_written_) {
@@ -308,7 +318,7 @@ void redis_subscription_connection::fail_idle_probe() noexcept {
 // Re-armed lazily: input only records its time, and an expiry that finds
 // newer input moves the deadline instead of acting.
 void redis_subscription_connection::idle_probe_expired() noexcept {
-    if (closed_ || ping_writes_ == nullptr) {
+    if (ping_writes_ == nullptr || observe_closed()) {
         return;
     }
     const auto interval = saturating_duration_cast(owner_.config_.subscription_ping_interval_->value());

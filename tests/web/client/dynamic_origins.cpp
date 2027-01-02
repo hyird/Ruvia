@@ -623,6 +623,9 @@ void expect_connect_fails(const tcp_client_config& cfg) {
     co_await tasks.join();
     EXPECT_EQ(received, std::string(5000, 'a') + std::string(5000, 'b'));
     EXPECT_FALSE(unwrap_client(co_await client.read()).has_value());
+    const operation_options expired{.timeout_ = ruvia::operation_timeout(ruvia::operation_timeout::clock_type::time_point{})};
+    EXPECT_EQ(co_await system_error_code(client.read(expired)), std::make_error_code(std::errc::timed_out));
+    EXPECT_THROW((void)client.write("after timeout"), std::logic_error);
     co_await client.shutdown();
 }
 

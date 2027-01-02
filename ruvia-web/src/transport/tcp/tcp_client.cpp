@@ -258,6 +258,11 @@ private:
                 co_return tl::unexpected(ec);
             }
             if (backend.eof_) {
+                // Cached EOF bypasses the transport's deadline check.
+                if (timeout.expired()) {
+                    state->request_stop();
+                    co_return tl::unexpected(std::make_error_code(std::errc::timed_out));
+                }
                 co_return std::optional<std::span<const std::byte>>{std::nullopt};
             }
             const auto result = co_await backend.transport_.read_some(backend.buffer_, timeout);
